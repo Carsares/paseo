@@ -11,6 +11,7 @@ import { SPACING, type Theme } from "@/styles/theme";
 import type { TurnTiming } from "@/timeline/turn-time";
 import { getStreamItemMessageId, type StreamItem } from "@/types/stream";
 import { getAgentMessage } from "./agent-interactions";
+import { TimelineQuoteButtonScope, useTimelineQuoteSourceTitle } from "./source-header";
 import {
   collectAssistantResponseContentForStreamRenderStrategy,
   collectAssistantResponseMessageIdsForStreamRenderStrategy,
@@ -28,6 +29,7 @@ import type { TurnFooterHost } from "./layout";
 import { AssistantForkMenu } from "@/components/assistant-fork-menu";
 import { SyncedLoader } from "@/components/synced-loader";
 import { useRetainedPanelActive } from "@/components/retained-panel";
+import { useOptionalPaneContext } from "@/panels/pane-context";
 
 const ThemedSyncedLoader = withUnistyles(SyncedLoader);
 const workingIndicatorColorMapping = (theme: Theme) => ({ color: theme.colors.foreground });
@@ -173,17 +175,17 @@ function RunningTurnFooter({
   );
 }
 
-interface TurnTopicHints {
+interface TurnQuoteHints {
   taskIds: Set<string>;
   rootMessageIds: Set<string>;
   humanRootMessageId?: string;
 }
 
-function collectTurnTopicHints(params: {
+function collectTurnQuoteHints(params: {
   strategy: TurnContentStrategy;
   items: StreamItem[];
   startIndex: number;
-}): TurnTopicHints {
+}): TurnQuoteHints {
   const { strategy, items, startIndex } = params;
   const taskIds = new Set<string>();
   const rootMessageIds = new Set<string>();
@@ -214,15 +216,11 @@ function collectTurnTopicHints(params: {
   return { taskIds, rootMessageIds, humanRootMessageId };
 }
 
-function resolveTurnQuoteTopicMetadata(params: {
-  strategy: TurnContentStrategy;
-  items: StreamItem[];
-  startIndex: number;
-}): QuoteTopicSourceMetadata | null {
-  const hostItem = params.items[params.startIndex];
+function resolveTurnQuoteTopicMetadata(
+  hostItem: StreamItem | undefined,
+  { taskIds, rootMessageIds, humanRootMessageId }: TurnQuoteHints,
+): QuoteTopicSourceMetadata | null {
   if (!hostItem) return null;
-
-  const { taskIds, rootMessageIds, humanRootMessageId } = collectTurnTopicHints(params);
   // Batched multi-topic turn: never attribute blindly to one topic.
   if (taskIds.size > 1 || (taskIds.size === 0 && rootMessageIds.size > 1)) {
     return null;
@@ -288,18 +286,35 @@ function CompletedTurnFooter({
     [strategy, items, startIndex],
   );
   const hostItem = items[startIndex];
+  const pane = useOptionalPaneContext();
+  const hints = useMemo(
+    () => collectTurnQuoteHints({ strategy, items, startIndex }),
+    [strategy, items, startIndex],
+  );
+  const paneAgentId = pane?.target.kind === "agent" ? pane.target.agentId : undefined;
+  // Assistant rows belong to this pane's session. Reports delivered to it have their own sender.
+  const paneSender = paneAgentId ? { id: paneAgentId } : undefined;
+  const sourceTitle = useTimelineQuoteSourceTitle(paneSender, pane?.serverId);
   const fallbackMessageId = hostItem ? getStreamItemMessageId(hostItem) : undefined;
   const resolvedMessageIds = useMemo(() => {
     if (messageIds.length > 0) return messageIds;
     return fallbackMessageId ? [fallbackMessageId] : [];
   }, [fallbackMessageId, messageIds]);
   const turnQuoteTopic = useMemo(
-    () => resolveTurnQuoteTopicMetadata({ strategy, items, startIndex }),
-    [items, startIndex, strategy],
+    () => resolveTurnQuoteTopicMetadata(hostItem, hints),
+    [hostItem, hints],
   );
   const resolveQuoteTopicByRowId = useCallback(
-    (rowId: string) => getAssistantQuoteTopic(items.find((item) => item.id === rowId)),
-    [items],
+    (rowId: string) => {
+      const row = items.find((item) => item.id === rowId);
+      const topic = getAssistantQuoteTopic(row);
+      if (topic) return topic;
+      const sourceAgentId = sourceTitle ? undefined : paneAgentId;
+      if (row?.kind === "assistant_message" && (row.messageId || sourceTitle || sourceAgentId)) {
+        return { sourceMessageId: row.messageId, sourceTitle, sourceAgentId };
+      }
+    },
+    [items, paneAgentId, sourceTitle],
   );
   const boundary = resolveAssistantTurnForkBoundary({
     items,
@@ -321,14 +336,16 @@ function CompletedTurnFooter({
         topic={turnQuoteTopic}
         resolveQuoteTopicByRowId={resolveQuoteTopicByRowId}
       >
-        <AssistantTurnFooter
-          getContent={items[startIndex]?.kind === "assistant_message" ? getContent : undefined}
-          messageIds={resolvedMessageIds}
-          completedAt={timing?.completedAt}
-          durationMs={timing?.durationMs}
-          onFork={boundary && onForkAssistantTurn ? handleFork : undefined}
-          metrics={turnMetrics}
-        />
+        <TimelineQuoteButtonScope>
+          <AssistantTurnFooter
+            getContent={items[startIndex]?.kind === "assistant_message" ? getContent : undefined}
+            messageIds={resolvedMessageIds}
+            completedAt={timing?.completedAt}
+            durationMs={timing?.durationMs}
+            onFork={boundary && onForkAssistantTurn ? handleFork : undefined}
+            metrics={turnMetrics}
+          />
+        </TimelineQuoteButtonScope>
       </QuoteTopicProvider>
     </View>
   );

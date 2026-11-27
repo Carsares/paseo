@@ -15,6 +15,7 @@ interface UseWorkspaceTabLayoutInput {
 
 interface UseWorkspaceTabLayoutResult {
   layout: WorkspaceTabLayoutResult;
+  viewportWidth: number;
 }
 
 export function useWorkspaceTabLayout(
@@ -39,5 +40,6 @@ export function useWorkspaceTabLayout(
 
   return {
     layout,
+    viewportWidth: resolvedViewportWidth,
   };
 }

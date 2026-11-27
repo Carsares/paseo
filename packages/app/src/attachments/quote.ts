@@ -20,11 +20,15 @@ export function normalizeQuoteTopicMetadata(
   const rootMessageId = normalizeOptionalQuoteField(input.rootMessageId);
   const taskId = normalizeOptionalQuoteField(input.taskId);
   const sourceMessageId = normalizeOptionalQuoteField(input.sourceMessageId);
+  const sourceTitle = normalizeOptionalQuoteField(input.sourceTitle);
+  const sourceAgentId = normalizeOptionalQuoteField(input.sourceAgentId);
   return {
     ...(topicKey ? { topicKey } : {}),
     ...(rootMessageId ? { rootMessageId } : {}),
     ...(taskId ? { taskId } : {}),
     ...(sourceMessageId ? { sourceMessageId } : {}),
+    ...(sourceTitle ? { sourceTitle } : {}),
+    ...(sourceAgentId ? { sourceAgentId } : {}),
   };
 }
 
@@ -75,6 +79,27 @@ export function resolveSharedQuoteTopic(
     };
   }
   return shared;
+}
+
+export function resolveReplyQuoteSource(
+  rows: readonly (QuoteTopicSourceMetadata | undefined)[],
+): QuoteTopicSourceMetadata | undefined {
+  const topic = resolveSharedQuoteTopic(rows);
+  if (topic) return topic;
+
+  const first = rows[0];
+  // Topic rows may carry legacy row IDs. Keep their existing attribution rules.
+  if (!first || rows.some((row) => row?.topicKey)) return;
+  const { sourceMessageId, sourceTitle, sourceAgentId } = first;
+  const sharedId = sourceMessageId && rows.every((row) => row?.sourceMessageId === sourceMessageId);
+  const sharedTitle = sourceTitle && rows.every((row) => row?.sourceTitle === sourceTitle);
+  const sharedAgent = sourceAgentId && rows.every((row) => row?.sourceAgentId === sourceAgentId);
+  if (!sharedId && !sharedTitle && !sharedAgent) return;
+  return {
+    ...(sharedId ? { sourceMessageId } : {}),
+    ...(sharedTitle ? { sourceTitle } : {}),
+    ...(sharedAgent ? { sourceAgentId } : {}),
+  };
 }
 
 export function normalizeQuoteText(text: string): string {
@@ -145,12 +170,38 @@ export function providerRequiresUnquotedSlashCommand(provider: string | null | u
   );
 }
 
+function formatQuoteForPrompt(attachment: QuoteComposerAttachment): string {
+  const body = formatQuoteAsMarkdownBlockquote(attachment.text);
+  const { sourceTitle, sourceAgentId, ...source } = normalizeQuoteTopicMetadata(attachment);
+  if (!sourceTitle && !sourceAgentId && Object.keys(source).length === 0) return body;
+  const hasTopic = source.topicKey || source.rootMessageId || source.taskId;
+  const label = hasTopic ? normalizeOptionalQuoteField(attachment.label) : undefined;
+  const title = hasTopic ? undefined : sourceTitle;
+  const agentId = hasTopic ? undefined : sourceAgentId;
+  // Keep source values on the quoted metadata line even when they contain a newline.
+  const context = JSON.stringify({
+    ...source,
+    ...(label ? { label } : {}),
+    ...(title ? { sourceTitle: title } : {}),
+    ...(agentId ? { sourceAgentId: agentId } : {}),
+  }).replace(
+    /[\u0085\u2028\u2029]/g,
+    (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+  return `> Quoted source (context only): ${context}\n>\n${body}`;
+}
+
+export type QuotePromptFormat = "with-source" | "blockquote";
+
 export function composePromptTextWithQuotes(
   text: string,
   attachments: readonly ComposerAttachment[],
+  format: QuotePromptFormat = "with-source",
 ): string {
   const quotes = getNonemptyQuoteAttachments(attachments).map((attachment) =>
-    formatQuoteAsMarkdownBlockquote(attachment.text),
+    format === "blockquote"
+      ? formatQuoteAsMarkdownBlockquote(attachment.text)
+      : formatQuoteForPrompt(attachment),
   );
   if (quotes.length === 0) return text;
   const quotedBlock = quotes.join("\n\n");

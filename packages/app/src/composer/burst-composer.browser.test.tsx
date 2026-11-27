@@ -317,7 +317,16 @@ it("stores attachments with their parts and keeps a second target's draft during
       update: (draft) => ({
         ...draft,
         attachments: [
-          { kind: "quote", id: "quote-2", label: "Reviewer", text: "Check edge cases" },
+          {
+            kind: "quote",
+            id: "quote-2",
+            label: "Reviewer",
+            topicKey: "msg:review",
+            rootMessageId: "review",
+            sourceMessageId: "review-note",
+            text: "Check edge cases\n\n保留原文末尾",
+          },
+          { kind: "quote", id: "quote-3", text: "Plain quote" },
         ],
       }),
     }),
@@ -328,8 +337,15 @@ it("stores attachments with their parts and keeps a second target's draft during
   const call = sendAgentMessage.mock.calls[0];
   expect(call[0]).toBe("compact-controller");
   expect(call[1]).toContain('Part 1:\nCheck the file\n\n- Other attachment #1: "src/first.ts"');
-  expect(call[1]).toContain("Part 2:\n> Check edge cases\n\nThen the note");
-  expect(call[1].match(/Check edge cases/g)).toHaveLength(1);
+  expect(call[1]).toContain(
+    'Part 2:\n> Quoted source (context only): {"topicKey":"msg:review","rootMessageId":"review","sourceMessageId":"review-note","label":"Reviewer"}\n>\n> Check edge cases\n>\n> 保留原文末尾\n\n> Plain quote\n\nThen the note',
+  );
+  for (const text of ["Quoted source", "Check edge cases", "Plain quote"]) {
+    expect(call[1].split(text)).toHaveLength(2);
+  }
+  expect(call[2]?.attachments).toEqual([
+    expect.objectContaining({ text: "Workspace file: src/first.ts" }),
+  ]);
 
   view.switchTo("compact-other");
   await waitFor(() => expect(view.editor().disabled).toBe(false));

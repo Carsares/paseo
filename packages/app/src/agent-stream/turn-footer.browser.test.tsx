@@ -176,29 +176,46 @@ it("keeps the timing label on one line beside the quote button", () => {
   });
 });
 
-it("quotes a short reply whole and labels the card", () => {
+it("quotes a short no-topic reply with its existing message ID", () => {
   const addQuoteAttachment = vi.fn();
-  renderCompletedFooter(TIMING, { addQuoteAttachment });
-
-  act(() => quoteButton()?.click());
-
-  expect(addQuoteAttachment).toHaveBeenCalledExactlyOnceWith("Done.", "Quote reply");
-});
-
-it("quotes a summary of a long reply", () => {
-  const addQuoteAttachment = vi.fn();
-  const sentence = `${"a".repeat(58)}. `;
   renderCompletedFooter(TIMING, {
     addQuoteAttachment,
-    item: { ...reply, text: sentence.repeat(10) } as StreamItem,
+    item: { ...reply, messageId: "review-reply" },
   });
 
   act(() => quoteButton()?.click());
 
-  const [quote, label] = addQuoteAttachment.mock.calls[0] as [string, string];
-  expect(label).toBe("Quote reply");
-  expect(quote.endsWith(".…")).toBe(true);
-  expect(Array.from(quote).length).toBeLessThanOrEqual(200);
+  expect(addQuoteAttachment).toHaveBeenCalledExactlyOnceWith(
+    "Done.",
+    "Quote reply",
+    expect.objectContaining({ sourceMessageId: "review-reply" }),
+  );
+  expect(addQuoteAttachment.mock.calls[0]?.[2]).not.toHaveProperty("topicKey");
+});
+
+it("quotes the full text and attribution of a long multiline reply", () => {
+  const addQuoteAttachment = vi.fn();
+  const text = `第一段\n\n${"保留全文和换行。".repeat(48)}\n最后一段。`;
+  renderCompletedFooter(TIMING, {
+    addQuoteAttachment,
+    item: {
+      ...reply,
+      text,
+      messageId: "long-reply",
+      topicKey: "task:quote",
+      taskId: "quote",
+      rootMessageId: "quote-root",
+    },
+  });
+
+  act(() => quoteButton()?.click());
+
+  expect(addQuoteAttachment).toHaveBeenCalledExactlyOnceWith(text, "Quote reply", {
+    sourceMessageId: "long-reply",
+    topicKey: "task:quote",
+    taskId: "quote",
+    rootMessageId: "quote-root",
+  });
 });
 
 function selectInside(element: HTMLElement): void {
@@ -209,7 +226,7 @@ function selectInside(element: HTMLElement): void {
   selection?.addRange(range);
 }
 
-it("prefers the reader's selection inside the reply over the summary", () => {
+it("prefers the reader's selection inside the reply over the full reply", () => {
   const addQuoteAttachment = vi.fn();
   renderCompletedFooter(TIMING, {
     addQuoteAttachment,

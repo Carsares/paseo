@@ -89,9 +89,7 @@ import {
 } from "./topic-decision-slot";
 import { TopicInlineComposer } from "./topic-inline-composer";
 import {
-  buildInlineTopicBurstScope,
   isTopicComposerDraftSubmitting,
-  resolveTopicBurstRecipient,
   type TopicBurstRecipient,
   type TopicReplyControl,
 } from "./submit-topic-reply";
@@ -1623,7 +1621,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
     agentId: agentKey,
     topicKey: topic.topicKey,
   });
-  const [quoteFocusId, setQuoteFocusId] = useState<string>();
+  const [inlineQuote, setInlineQuote] = useState<QuoteComposerAttachment>();
 
   const [suggestion, setSuggestion] = useState<TopicCorrectionRequest>();
   const consumeCorrection = useCallback((accepted: TopicCorrectionRequest) => {
@@ -1845,13 +1843,13 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
 
   const handleActivateCompact = useCallback(
     (routeMode: TopicReplyRouteMode) => {
-      if (canWrite()) onActivateCompactReply(topic, routeMode);
+      onActivateCompactReply(topic, routeMode);
     },
-    [canWrite, onActivateCompactReply, topic],
+    [onActivateCompactReply, topic],
   );
   const handleQuote = useCallback(
     ({ quote, label, topicKey, rootMessageId, taskId, sourceMessageId }: ComposerQuote) => {
-      if (!canWrite() || isReplying) return;
+      if (isReplying) return;
       const attachment = createQuoteAttachment({
         text: quote,
         label,
@@ -1873,36 +1871,14 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
         return;
       }
       if (isTopicComposerDraftSubmitting(inlineReplyDraftKey)) return;
-      const store = useTopicStreamViewStore.getState();
-      const recipient = resolveTopicBurstRecipient({
-        routeMode: store.inlineReplyDrafts[inlineReplyDraftKey]?.routeMode ?? "auto",
-        mainAgentId: mainAgentId ?? agentKey,
-        hasLeadAgent: Boolean(topic.leadAgentId),
-        leadAgentId: topic.leadAgentId,
-        leadServerId: topic.leadServerId,
-        verifiedRecipient: controlEnabled ? route : undefined,
-      });
-      const tailKey = buildInlineTopicBurstScope(
-        inlineReplyDraftKey,
-        topic.taskId,
-        topic.rootMessageId,
-        recipient,
-      );
-      store.updateInlineReplyDraft(tailKey, (draft) => ({
-        ...draft,
-        attachments: [...draft.attachments, attachment],
-      }));
-      setQuoteFocusId(attachment.id);
+      setInlineQuote(attachment);
     },
     [
-      agentKey,
-      canWrite,
       controlEnabled,
       inlineReplyDraftKey,
       isCompact,
       isReplying,
       explicitDelegationId,
-      mainAgentId,
       onActivateCompactReply,
       route,
       topic,
@@ -2010,7 +1986,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
             unreadCountForDivider={topic.unreadReplyCount}
             isRetrying={isReplying}
             isStreaming={isStreamingMainReply(reply, streamingConclusionId) || undefined}
-            onQuote={mayControl ? handleQuote : undefined}
+            onQuote={handleQuote}
             onOpenAgentBeside={handleOpenReplyAgentBeside}
             onConvertToTodo={mayControl ? handleConvertReplyToTodo : undefined}
             onRetryReply={
@@ -2171,29 +2147,28 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
             selectRecipient={chooseRecipient}
           />
 
-          {mayControl ? (
-            <TopicInlineComposer
-              agentKey={agentKey}
-              serverId={serverId}
-              workspaceId={workspaceId}
-              mainAgentId={mainAgentId}
-              topicKey={topic.topicKey}
-              taskId={topic.taskId}
-              rootMessageId={topic.rootMessageId}
-              leadTitle={topic.leadTitle}
-              leadAgentId={topic.leadAgentId}
-              leadServerId={topic.leadServerId}
-              hasLeadAgent={Boolean(topic.leadAgentId)}
-              verifiedRecipient={controlEnabled ? route : undefined}
-              requestedCorrection={suggestion}
-              onCorrectionAccepted={consumeCorrection}
-              isSubmitting={isReplying}
-              canWrite={canWrite}
-              quoteFocusId={quoteFocusId}
-              onSubmitDesktopReply={handleSubmitDesktop}
-              onActivateCompactReply={handleActivateCompact}
-            />
-          ) : null}
+          <TopicInlineComposer
+            agentKey={agentKey}
+            serverId={serverId}
+            workspaceId={workspaceId}
+            mainAgentId={mainAgentId}
+            topicKey={topic.topicKey}
+            taskId={topic.taskId}
+            rootMessageId={topic.rootMessageId}
+            leadTitle={topic.leadTitle}
+            leadAgentId={topic.leadAgentId}
+            leadServerId={topic.leadServerId}
+            hasLeadAgent={Boolean(topic.leadAgentId)}
+            verifiedRecipient={controlEnabled ? route : undefined}
+            explicitDelegationId={explicitDelegationId}
+            requestedCorrection={suggestion}
+            onCorrectionAccepted={consumeCorrection}
+            isSubmitting={isReplying}
+            canWrite={canWrite}
+            quoteToAppend={inlineQuote}
+            onSubmitDesktopReply={handleSubmitDesktop}
+            onActivateCompactReply={handleActivateCompact}
+          />
         </View>
       </View>
     </QuoteTopicProvider>

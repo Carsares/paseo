@@ -9,8 +9,16 @@ import type { WorkspaceTopicReadSnapshot } from "@getpaseo/protocol/messages";
 import { queryClient as sharedQueryClient } from "@/data/query-client";
 import { i18n as testI18n } from "@/i18n/i18next";
 import { useSessionStore, type Agent, type WorkspaceDescriptor } from "@/stores/session-store";
+import { useDecisionRecoveryStore, useDraftStore } from "@/stores/draft-store";
+import { createWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
+import { findPaneContainingTab } from "@/stores/workspace-layout-actions";
+import {
+  navigateToWorkspace,
+  type NavigateToWorkspaceDeps,
+} from "@/stores/navigation-active-workspace-store/navigation";
 import { buildTopicAgentKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
 import { workspaceTopicReadQueryKey } from "@/topic-read/queries";
+import { resolveNavigateToAgent } from "@/utils/navigate-to-agent/resolve";
 import { SidebarUnreadConclusionsSection } from "./sidebar-unread-conclusions-section";
 
 const navigateToAgent = vi.hoisted(() => vi.fn());
@@ -55,6 +63,8 @@ function finishedAgent(id: string, minute: number): Agent {
     title: `Conversation ${id}`,
     workspaceId: "ws-1",
     parentAgentId: null,
+    labels: {},
+    pendingPermissions: [],
     archivedAt: null,
     background: false,
     requiresAttention: true,
@@ -73,16 +83,25 @@ function seed(agentsByServer: Record<string, Agent[]>) {
     projectCustomName: null,
     archivingAt: null,
   } as unknown as WorkspaceDescriptor;
-  const sessions = Object.fromEntries(
-    Object.entries(agentsByServer).map(([serverId, agents]) => [
-      serverId,
-      {
-        agents: new Map(agents.map((agent) => [agent.id, agent])),
-        workspaces: new Map([["ws-1", workspace]]),
-      },
-    ]),
-  );
-  act(() => useSessionStore.setState({ sessions: sessions as never }));
+  act(() => {
+    for (const serverId of Object.keys(agentsByServer)) {
+      useSessionStore.getState().initializeSession(serverId, null as never);
+    }
+    const { sessions } = useSessionStore.getState();
+    useSessionStore.setState({
+      sessions: Object.fromEntries(
+        Object.entries(agentsByServer).map(([serverId, agents]) => [
+          serverId,
+          {
+            ...sessions[serverId],
+            hasHydratedAgents: true,
+            agents: new Map(agents.map((agent) => [agent.id, agent])),
+            workspaces: new Map([["ws-1", workspace]]),
+          },
+        ]),
+      ),
+    });
+  });
 }
 
 function renderSection(onWorkspacePress?: () => void) {
@@ -121,6 +140,7 @@ describe("SidebarUnreadConclusionsSection", () => {
       workspaceId: "ws-1",
       agentId: "newest",
       asTab: true,
+      subagentPreview: true,
     });
     expect(
       useSessionStore.getState().sessions["host-b"]?.agents.get("newest")?.requiresAttention,
@@ -195,7 +215,13 @@ describe("SidebarUnreadConclusionsSection", () => {
         topicKey: "msg:original",
         attention: { kind: "reply", itemId: "reply" },
       });
-      expect(navigateToAgent).toHaveBeenCalledWith({ serverId, workspaceId, agentId, asTab: true });
+      expect(navigateToAgent).toHaveBeenCalledWith({
+        serverId,
+        workspaceId,
+        agentId,
+        asTab: true,
+        subagentPreview: true,
+      });
       expect(sharedQueryClient.getQueryData(key)).toEqual(snapshot);
     } finally {
       const store = useTopicStreamViewStore.getState();
@@ -203,5 +229,86 @@ describe("SidebarUnreadConclusionsSection", () => {
       if (target) store.acknowledgeScrollToTopic(agentKey, target.requestId);
       sharedQueryClient.removeQueries({ queryKey: key, exact: true });
     }
+  });
+
+  it("reuses desktop previews, keeps compact composer tabs, and retains an explicitly placed tab", async () => {
+    await Promise.all([
+      useDraftStore.persist.rehydrate(),
+      useDecisionRecoveryStore.persist.rehydrate(),
+    ]);
+    const serverId = "preview-host";
+    const workspaceId = "ws-1";
+    const workspaceKey = `${serverId}:${workspaceId}`;
+    const parent = { ...finishedAgent("parent", 0), requiresAttention: false };
+    const child = (id: string, minute: number) => ({
+      ...finishedAgent(id, minute),
+      parentAgentId: parent.id,
+    });
+    const one = { ...child("one", 1), backgroundWork: { count: 1, runningCount: 0 } };
+    const two = child("two", 2);
+    const compact = child("compact", 3);
+    const storage = new Map<string, string>();
+    const layoutStore = createWorkspaceLayoutStore(undefined, {
+      getItem: (key) => storage.get(key) ?? null,
+      setItem: (key, value) => void storage.set(key, value),
+      removeItem: (key) => void storage.delete(key),
+    });
+    const layout = layoutStore.getState();
+    const deps: NavigateToWorkspaceDeps = {
+      getSessionWorkspaces: () => useSessionStore.getState().sessions[serverId].workspaces,
+      isWorkspaceLayoutHydrated: () => true,
+      openTab: layout.openTab,
+      deferOpenTab: layout.deferOpenTab,
+      navigateToRoute: vi.fn(),
+      rememberLastWorkspace: vi.fn(),
+      revealTab: vi.fn(),
+      revealWorkspace: vi.fn(),
+    };
+    navigateToAgent.mockImplementation((input) =>
+      resolveNavigateToAgent(input, {
+        readAgentNavTarget: () => ({ agentWorkspaceId: workspaceId }),
+        navigateToHostAgent: vi.fn(),
+        navigateToWorkspace: (request) => navigateToWorkspace(request, deps),
+      }),
+    );
+    const tabs = () =>
+      layout.getWorkspaceTabs(workspaceKey).filter((tab) => tab.target.kind === "agent");
+    const openUnread = () =>
+      act(async () => page.getByRole("button", { name: "Unread conclusions" }).click());
+
+    seed({ [serverId]: [parent, one] });
+    renderSection();
+    await openUnread();
+    expect(tabs()).toMatchObject([{ tabId: "agent_one", subagentPreview: true }]);
+    expect(storage.get("workspace-layout-state")).not.toContain("agent_one");
+
+    seed({ [serverId]: [parent, one, two] });
+    await openUnread();
+    expect(tabs()).toMatchObject([{ tabId: "agent_two", subagentPreview: true }]);
+
+    layout.setLayoutMode("compact");
+    seed({ [serverId]: [parent, one, two, compact] });
+    await openUnread();
+    expect(tabs().find((tab) => tab.tabId === "agent_compact")).toBeDefined();
+    expect(storage.get("workspace-layout-state")).toContain("agent_compact");
+
+    layout.setLayoutMode("split-panes");
+    const sidePaneId = layout.ensureSidePane(workspaceKey);
+    expect(sidePaneId).toBeTruthy();
+    navigateToWorkspace(
+      {
+        serverId,
+        workspaceId,
+        target: { kind: "agent", agentId: two.id },
+        placement: { mode: "pane", paneId: sidePaneId! },
+      },
+      deps,
+    );
+    expect(tabs().find((tab) => tab.tabId === "agent_two")).toMatchObject({
+      keepSubagentTab: true,
+    });
+    expect(storage.get("workspace-layout-state")).toContain("agent_two");
+    const layoutRoot = layoutStore.getState().layoutByWorkspace[workspaceKey].root;
+    expect(findPaneContainingTab(layoutRoot, "agent_two")?.id).toBe(sidePaneId);
   });
 });

@@ -43,12 +43,15 @@ function createFakeNavigators(target: AgentNavTarget): {
 }
 
 describe("resolveNavigateToAgent", () => {
-  it("carries a request for a tab to the workspace navigation", () => {
+  it("carries a request for a temporary tab to the workspace navigation", () => {
     const { deps, tabNavigations } = createFakeNavigators({ agentWorkspaceId: WORKSPACE_ID });
 
-    resolveNavigateToAgent({ serverId: SERVER_ID, agentId: AGENT_ID, asTab: true }, deps);
+    resolveNavigateToAgent(
+      { serverId: SERVER_ID, agentId: AGENT_ID, asTab: true, subagentPreview: true },
+      deps,
+    );
 
-    expect(tabNavigations[0]).toMatchObject({ asTab: true });
+    expect(tabNavigations[0]).toMatchObject({ asTab: true, subagentPreview: true });
   });
 
   it("opens the workspace tab carried by the agent's workspaceId", () => {

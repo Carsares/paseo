@@ -235,7 +235,11 @@ import { useCheckoutPrStatusQuery } from "@/git/use-pr-status-query";
 import { getForgePresentation } from "@/git/forge";
 import { ForgeBrandIcon } from "@/git/forge-icon";
 import { useComposerForgeAutoAttach } from "./forge-auto-attach";
-import { ComposerQuoteCardList, type ComposerQuoteCardEntry } from "./quote-card";
+import {
+  ComposerQuoteCardList,
+  type ComposerQuoteCardEntry,
+  type ComposerReplyContext,
+} from "./quote-card";
 import { readClipboardImage } from "./clipboard-image";
 import { normalizeNativePastedImages, type NativePastedFile } from "./native-pasted-image";
 import { PluginResourceAttachmentPill, usePluginAttachmentPicker } from "@/plugins";
@@ -412,6 +416,7 @@ interface PendingFileAttachment {
 interface RenderAttachmentTrayArgs {
   serverId: string;
   selectedAttachments: ComposerAttachment[];
+  replyContext?: ComposerReplyContext;
   pendingFiles: PendingFileAttachment[];
   isComposerLocked: boolean;
   handleOpenAttachment: (attachment: ComposerAttachment) => void;
@@ -429,6 +434,7 @@ function renderAttachmentTray(args: RenderAttachmentTrayArgs): ReactElement | nu
   const {
     serverId,
     selectedAttachments,
+    replyContext,
     pendingFiles,
     isComposerLocked,
     handleOpenAttachment,
@@ -449,14 +455,20 @@ function renderAttachmentTray(args: RenderAttachmentTrayArgs): ReactElement | nu
       pillAttachments.push({ attachment, index });
     }
   }
-  if (quoteEntries.length === 0 && pillAttachments.length === 0 && pendingFiles.length === 0) {
+  if (
+    !replyContext &&
+    quoteEntries.length === 0 &&
+    pillAttachments.length === 0 &&
+    pendingFiles.length === 0
+  ) {
     return null;
   }
   return (
     <View style={styles.attachmentSlotStack} testID="composer-attachment-tray">
-      {quoteEntries.length > 0 ? (
+      {replyContext || quoteEntries.length > 0 ? (
         <ComposerQuoteCardList
           quotes={quoteEntries}
+          context={replyContext}
           disabled={isComposerLocked}
           onRemove={handleRemoveAttachment}
         />
@@ -1017,6 +1029,8 @@ interface ComposerProps {
   supportsBurstSubmission?: boolean;
   resolveBurstTopicDelivery?: ResolveBurstTopicDelivery;
   topicDraftKey?: string;
+  replyContext?: ComposerReplyContext;
+  getSubmitBlockReason?: (text: string) => string | undefined;
   topicBurstDraftKey?: string;
   topicQueue?: {
     draftKey: string;
@@ -1480,6 +1494,8 @@ function ComposerContentImpl({
   supportsBurstSubmission = false,
   resolveBurstTopicDelivery,
   topicDraftKey,
+  replyContext,
+  getSubmitBlockReason,
   topicBurstDraftKey = topicDraftKey,
   topicQueue,
   onDeliverQueuedTopic,
@@ -2138,6 +2154,28 @@ function ComposerContentImpl({
     textSource,
   );
 
+  const getSendBlockReason = useCallback(
+    (text: string, hasTailAttachments: boolean) => {
+      const firstStagedText = usesBurstSend ? burstSegments[0]?.text : undefined;
+      const intentText = !text.trim() && !hasTailAttachments ? (firstStagedText ?? text) : text;
+      return getSubmitBlockReason?.(intentText);
+    },
+    [burstSegments, getSubmitBlockReason, usesBurstSend],
+  );
+  const subscribeSubmitBlockReason = useCallback(
+    (notify: () => void) => (getSubmitBlockReason ? textSource.subscribe(notify) : () => {}),
+    [getSubmitBlockReason, textSource],
+  );
+  const getLiveSubmitBlockReason = useCallback(
+    () => getSendBlockReason(textSource.getSnapshot(), selectedAttachments.length > 0),
+    [getSendBlockReason, selectedAttachments.length, textSource],
+  );
+  const submitBlockReason = useSyncExternalStore(
+    subscribeSubmitBlockReason,
+    getLiveSubmitBlockReason,
+    getLiveSubmitBlockReason,
+  );
+
   const queueWriter = useMemo<QueueWriter>(
     () => ({
       read: (id) => useSessionStore.getState().sessions[serverId]?.queuedMessages?.get(id) ?? [],
@@ -2148,7 +2186,7 @@ function ComposerContentImpl({
 
   const queueMessage = useCallback(
     (queuedMessage: string, queuedAttachments: ComposerAttachment[]) => {
-      if (topicQueue?.canWrite?.() === false) return false;
+      if (getSubmitBlockReason?.(queuedMessage) || topicQueue?.canWrite?.() === false) return false;
       if (topicQueue?.target.decisionContext) {
         try {
           assertTopicDecisionAttachments(queuedAttachments);
@@ -2188,6 +2226,7 @@ function ComposerContentImpl({
     [
       agentId,
       cwd,
+      getSubmitBlockReason,
       topicQueue,
       workspaceId,
       clearSentAttachments,
@@ -2337,7 +2376,13 @@ function ComposerContentImpl({
   }, [burstScope, t]);
   const handleStageBurst = useCallback(
     (text: string) => {
-      if (!burstEnabled || isBurstBlocked() || isForgePendingForText(text)) return;
+      if (
+        !burstEnabled ||
+        isBurstBlocked() ||
+        isForgePendingForText(text) ||
+        getSubmitBlockReason?.(text)
+      )
+        return;
       const outgoingAttachments = buildOutgoingAttachments(attachments);
       if (handleSubmittedCommand(text, outgoingAttachments)) return;
       if (rejectQuotedSlashCommand(text, outgoingAttachments)) return;
@@ -2361,6 +2406,7 @@ function ComposerContentImpl({
       burstDraftKey,
       burstEnabled,
       burstScope,
+      getSubmitBlockReason,
       handleSubmittedCommand,
       isBurstBlocked,
       isForgePendingForText,
@@ -2394,6 +2440,7 @@ function ComposerContentImpl({
           supportsForgeAttachments: supportsForgeSearch,
         }),
         profile: delivery?.attachmentProfile,
+        quoteFormat: delivery ? "blockquote" : undefined,
       });
       if (payload.count === 0) return;
 
@@ -2481,7 +2528,7 @@ function ComposerContentImpl({
     (id: string, text: string) => {
       if (isBurstBlocked()) return;
       const segment = burstSegments.find((part) => part.id === id);
-      if (segment && resolveBurstTopicDelivery) {
+      if (segment && resolveBurstTopicDelivery && !getSubmitBlockReason?.(text)) {
         const next = resolveBurstTopicDelivery({ ...segment, text });
         if (next === null || (next?.scope ?? null) !== burstDestination) {
           rejectBurstTarget();
@@ -2494,6 +2541,7 @@ function ComposerContentImpl({
       burstDestination,
       burstSegments,
       editBurst,
+      getSubmitBlockReason,
       isBurstBlocked,
       rejectBurstTarget,
       resolveBurstTopicDelivery,
@@ -2542,6 +2590,7 @@ function ComposerContentImpl({
         return;
       }
       const outgoingAttachments = buildOutgoingAttachments(attachments);
+      if (getSendBlockReason(payload.text, outgoingAttachments.length > 0)) return;
       if (handleSubmittedCommand(payload.text, outgoingAttachments)) return;
       if (rejectQuotedSlashCommand(payload.text, outgoingAttachments)) return;
       if (usesBurstSend) {
@@ -2555,6 +2604,7 @@ function ComposerContentImpl({
       attachments,
       blurOnSubmit,
       buildOutgoingAttachments,
+      getSendBlockReason,
       handleSubmitBurst,
       handleSubmittedCommand,
       hasPendingAttachmentWork,
@@ -2886,11 +2936,11 @@ function ComposerContentImpl({
 
   const handleQueue = useCallback(
     (payload: MessagePayload) => {
-      if (isHandoffLocked() || hasPendingAttachmentWork()) return;
+      if (isHandoffLocked() || hasPendingAttachmentWork()) return false;
       const outgoingAttachments = buildOutgoingAttachments(attachments);
-      if (handleSubmittedCommand(payload.text, outgoingAttachments)) return;
-      if (rejectQuotedSlashCommand(payload.text, outgoingAttachments)) return;
-      queueMessage(payload.text, outgoingAttachments);
+      if (handleSubmittedCommand(payload.text, outgoingAttachments)) return true;
+      if (rejectQuotedSlashCommand(payload.text, outgoingAttachments)) return false;
+      return queueMessage(payload.text, outgoingAttachments);
     },
     [
       attachments,
@@ -3244,8 +3294,11 @@ function ComposerContentImpl({
     () =>
       renderAttachmentTray({
         serverId,
-        selectedAttachments,
-        pendingFiles,
+        selectedAttachments: isFullscreen
+          ? selectedAttachments.filter(({ kind }) => kind === "quote")
+          : selectedAttachments,
+        replyContext,
+        pendingFiles: isFullscreen ? [] : pendingFiles,
         isComposerLocked,
         handleOpenAttachment,
         handleRemoveAttachment,
@@ -3263,6 +3316,8 @@ function ComposerContentImpl({
       handleOpenAttachment,
       handleRemoveAttachment,
       isComposerLocked,
+      isFullscreen,
+      replyContext,
       serverId,
       selectedAttachments,
       pendingFiles,
@@ -3306,8 +3361,7 @@ function ComposerContentImpl({
     ],
   );
 
-  // MessageInput clears its text after invoking onQueue. Send unsupported decision payloads
-  // through the draft-preserving submit path, which reports the attachment error.
+  // Route unsupported decision attachments through submit so it can explain the attachment error.
   const canQueue =
     !topicQueue?.target.decisionContext ||
     buildOutgoingAttachments(attachments).every((attachment) => attachment.kind === "quote");
@@ -3339,7 +3393,7 @@ function ComposerContentImpl({
   const messageInputAutoFocus = autoFocus && isDesktopWebBreakpoint && hasFinePointer;
   const submitLoadingPressHandler =
     isAgentRunning && !usesBurstSend && !hasAttachmentWork ? handleCancelAgent : undefined;
-  const displayError = externalError || burstError || sendError;
+  const displayError = submitBlockReason || externalError || burstError || sendError;
   const sendErrorNode = useMemo(
     () =>
       displayError ? (
@@ -3375,6 +3429,9 @@ function ComposerContentImpl({
           dataSet={isFullscreen ? undefined : CHAT_COLUMN_RAIL_DATASET}
         >
           <View style={inputAreaContentStyle}>
+            {isFullscreen && attachmentTray ? (
+              <View style={styles.fullscreenQuoteTray}>{attachmentTray}</View>
+            ) : null}
             {isFullscreen ? null : queueList}
             {!isFullscreen && sendErrorNode}
             {!isFullscreen && burstAvailable && (
@@ -3434,7 +3491,7 @@ function ComposerContentImpl({
                   submitButtonAccessibilityLabel={submitButtonAccessibilityLabel}
                   submitButtonTestID={submitButtonTestID}
                   submitIcon={submitIcon}
-                  isSubmitDisabled={isSubmitDisabled}
+                  isSubmitDisabled={isSubmitDisabled || Boolean(submitBlockReason)}
                   isSubmitLoading={isSubmitLoadingVisible}
                   preserveHeightOnSubmit={
                     usesBurstSend || hostTopicQueueEnabled || submitBehavior === "preserve-and-lock"
@@ -3471,7 +3528,7 @@ function ComposerContentImpl({
                   onFocusChange={handleFocusChange}
                   onHeightChange={onComposerHeightChange}
                   inputWrapperStyle={inputWrapperStyle}
-                  attachmentSlot={attachmentTray}
+                  attachmentSlot={isFullscreen ? undefined : attachmentTray}
                   inputMode={inputMode}
                   readOnly={readOnly}
                   textReplacement={textReplacement}
@@ -3609,6 +3666,10 @@ const styles = StyleSheet.create((theme: Theme) => ({
   },
   discPressed: {
     opacity: 0.7,
+  },
+  fullscreenQuoteTray: {
+    paddingHorizontal: theme.spacing[4],
+    paddingTop: theme.spacing[2],
   },
   attachmentSlotStack: {
     width: "100%",

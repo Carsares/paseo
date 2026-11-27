@@ -11,6 +11,8 @@ export interface NavigateToAgentInput {
   pin?: boolean;
   /** Opens the agent with its composer, where a compact layout would show a sheet without one. */
   asTab?: boolean;
+  /** Reuse the workspace's temporary subagent tab when the target qualifies. */
+  subagentPreview?: boolean;
 }
 
 export interface AgentNavTarget {
@@ -44,6 +46,7 @@ export function resolveNavigateToAgent(
     target: { kind: "agent", agentId: input.agentId },
     pin: input.pin,
     asTab: input.asTab,
+    subagentPreview: input.subagentPreview,
   });
 }
 

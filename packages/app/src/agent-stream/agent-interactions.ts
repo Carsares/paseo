@@ -60,6 +60,7 @@ export interface AgentSourceInfo {
   text: string;
   taskId?: string;
   rootMessageId?: string;
+  sourceMessageId?: string;
   reportStatus?: AgentMessage["reportStatus"];
   status: AgentSourceStatus;
 }
@@ -118,16 +119,26 @@ export function requiresAgentSourceExpansion(status: AgentSourceStatus): boolean
   );
 }
 
-function sourceInfo(message: AgentMessage): AgentSourceInfo {
+function sourceInfo(message: AgentMessage, sourceMessageId?: string): AgentSourceInfo {
   return {
     event: message.event,
     sender: message.sender,
     text: message.text,
     ...(message.taskId ? { taskId: message.taskId } : {}),
     ...(message.rootMessageId ? { rootMessageId: message.rootMessageId } : {}),
+    ...(sourceMessageId ? { sourceMessageId } : {}),
     ...(message.reportStatus ? { reportStatus: message.reportStatus } : {}),
     status: resolveAgentSourceStatus(message),
   };
+}
+
+function getSourceMessageId(item: StreamItem): string | undefined {
+  if (item.kind !== "tool_call" || item.payload.source !== "agent") return;
+  const { callId } = item.payload.data;
+  const prefix = "paseo-agent-message:";
+  // The daemon wraps the original message ID in callId. The stream row ID can
+  // also encode a turn and is only used for rendering.
+  if (callId.startsWith(prefix)) return callId.slice(prefix.length) || undefined;
 }
 
 export function agentSourceKey(source: AgentSourceInfo, fallbackServerId?: string): string {
@@ -177,7 +188,7 @@ function buildAgentSourceGroups(
     if (!message || !sameSourceTurn(run.at(-1), item)) finishRun();
     if (!message) continue;
     run.push(item);
-    infos.push(sourceInfo(message));
+    infos.push(sourceInfo(message, getSourceMessageId(item)));
   }
   finishRun();
   return groups;

@@ -1,13 +1,10 @@
-import { useCallback, useState, type ReactNode } from "react";
-import { View, type LayoutChangeEvent } from "react-native";
+import type { ReactNode } from "react";
+import { useIsCompactFormFactor } from "@/constants/layout";
 import { selectWorkspaceChrome } from "./workspace-tab-layout";
 import { WorkspaceTabMeasurementScope } from "./workspace-desktop-tabs-row";
 import type { WorkspaceTabDescriptor } from "./workspace-tabs-types";
 
-/**
- * Shows `children` (full header and tab rail) or `compactHeader` below the compact width.
- * Without a compact header it always shows `children`, keeping the same tree so they never remount.
- */
+/** Workspace chrome follows the window breakpoint, independent of dock and pane widths. */
 export function AdaptiveWorkspaceChrome({
   compactHeader,
   children,
@@ -15,18 +12,10 @@ export function AdaptiveWorkspaceChrome({
   compactHeader: ReactNode | null;
   children: ReactNode;
 }) {
-  const [width, setWidth] = useState<number | null>(null);
-  const measure = useCallback((event: LayoutChangeEvent) => {
-    const measured = event.nativeEvent.layout.width;
-    if (measured > 0) setWidth(measured);
-  }, []);
+  const isCompact = useIsCompactFormFactor();
   return (
     <WorkspaceTabMeasurementScope>
-      <View onLayout={measure}>
-        {compactHeader === null
-          ? children
-          : selectWorkspaceChrome({ width, compact: compactHeader, full: children })}
-      </View>
+      {selectWorkspaceChrome({ isCompact, compact: compactHeader ?? children, full: children })}
     </WorkspaceTabMeasurementScope>
   );
 }

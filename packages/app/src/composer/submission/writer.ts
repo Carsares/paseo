@@ -1,3 +1,5 @@
+import { collectAllTabs, useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
+import type { WorkspaceSubagentTab } from "@/workspace-tabs/subagent-preview";
 import type { MessageSubmissionWriter } from "@/composer/actions";
 import { useSessionStore } from "@/stores/session-store";
 import {
@@ -34,10 +36,23 @@ function removeUntrackedSubmission(
     );
 }
 
+function keepSubmittedPreview(serverId: string, agentId: string): void {
+  const layout = useWorkspaceLayoutStore.getState();
+  for (const [key, workspace] of Object.entries(layout.layoutByWorkspace)) {
+    if (!key.startsWith(`${serverId}:`)) continue;
+    const tabs: WorkspaceSubagentTab[] = collectAllTabs(workspace.root);
+    for (const tab of tabs) {
+      if (tab.subagentPreview && tab.target.kind === "agent" && tab.target.agentId === agentId) {
+        layout.keepSubagentTab(key, tab.tabId);
+      }
+    }
+  }
+}
+
 function createUntrackedMessageSubmissionWriter(serverId: string): MessageSubmissionWriter {
   return {
     begin: (agentId, message) => appendUntrackedSubmission(serverId, agentId, message),
-    accept: () => undefined,
+    accept: (agentId) => keepSubmittedPreview(serverId, agentId),
     reject: (agentId, clientMessageId) => {
       removeUntrackedSubmission(serverId, agentId, clientMessageId);
       return "rejected";
@@ -56,8 +71,10 @@ export function createMessageSubmissionWriter(serverId: string): MessageSubmissi
   return {
     begin: (agentId, message) =>
       useSessionStore.getState().beginAgentMessageSubmission(serverId, agentId, message),
-    accept: (agentId, clientMessageId) =>
-      useSessionStore.getState().acceptAgentMessageSubmission(serverId, agentId, clientMessageId),
+    accept: (agentId, clientMessageId) => {
+      useSessionStore.getState().acceptAgentMessageSubmission(serverId, agentId, clientMessageId);
+      keepSubmittedPreview(serverId, agentId);
+    },
     reject: (agentId, clientMessageId) =>
       useSessionStore.getState().rejectAgentMessageSubmission(serverId, agentId, clientMessageId),
   };

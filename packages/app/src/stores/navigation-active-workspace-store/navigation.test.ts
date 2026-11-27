@@ -155,7 +155,7 @@ describe("workspace navigation", () => {
     ]);
   });
 
-  it("carries a request for a tab through a deferred open", () => {
+  it("carries a request for a temporary tab through a deferred open", () => {
     const { deps, deferredTabs } = createFakeDeps({ getSessionWorkspaces: () => new Map() });
 
     navigateToWorkspace(
@@ -164,11 +164,12 @@ describe("workspace navigation", () => {
         workspaceId: "workspace-a",
         target: { kind: "agent", agentId: "agent-1" },
         asTab: true,
+        subagentPreview: true,
       },
       deps,
     );
 
-    expect(deferredTabs[0]).toMatchObject({ asTab: true });
+    expect(deferredTabs[0]).toMatchObject({ asTab: true, subagentPreview: true });
   });
 
   it("defers an agent tab until a missing workspace is recovered", () => {

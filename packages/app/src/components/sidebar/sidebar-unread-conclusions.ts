@@ -1,4 +1,8 @@
-import { getParentAddressFromLabels, isMainControlAgent } from "@getpaseo/protocol/agent-labels";
+import {
+  getParentAddressFromLabels,
+  isMainControlAgent,
+  isResidentAgent,
+} from "@getpaseo/protocol/agent-labels";
 import type {
   TopicAnchorSummary,
   TopicThreadEntry,
@@ -6,6 +10,7 @@ import type {
   WorkspaceTopicReadSnapshot,
 } from "@getpaseo/protocol/messages";
 import { classifyTopicCardReplies, projectTopicUnits } from "@/agent-stream/topic-card/model";
+import { hasActiveMessageSubmission } from "@/composer/submission/model";
 import { workspaceTasksQueryPrefix } from "@/composer/workspace-task-ledger/query";
 import { queryClient } from "@/data/query-client";
 import { hostSupportsFeature } from "@/runtime/host-features";
@@ -74,9 +79,10 @@ type AttentionAgent = Pick<
   | "attentionReason"
   | "attentionTimestamp"
   | "updatedAt"
-> & {
-  labels?: Agent["labels"];
-};
+> &
+  Partial<Pick<Agent, "turn" | "pendingPermissions">> & {
+    labels?: Agent["labels"];
+  };
 
 export interface SidebarAttentionSession {
   agents: ReadonlyMap<string, AttentionAgent>;
@@ -85,6 +91,9 @@ export interface SidebarAttentionSession {
   agentStreamTail?: SessionState["agentStreamTail"];
   agentStreamHead?: SessionState["agentStreamHead"];
   clientGeneration?: SessionState["clientGeneration"];
+  queuedMessages?: SessionState["queuedMessages"];
+  initializingAgents?: SessionState["initializingAgents"];
+  messageSubmissions?: SessionState["messageSubmissions"];
 }
 
 interface ScopedChildEntry {
@@ -220,8 +229,44 @@ function isRootCandidateInSession(
   );
 }
 
+function isFinishedChildInWorkspace(
+  agent: AttentionAgent,
+  serverId: string,
+  session: SidebarAttentionSession,
+): boolean {
+  if (
+    agent.status !== "idle" ||
+    isMainControlAgent(agent) ||
+    isResidentAgent(agent) ||
+    hasUnfinishedChildInput(agent, session)
+  ) {
+    return false;
+  }
+  const address = resolveParentAddress(agent, serverId);
+  if (address?.serverId !== serverId) return false;
+  const parent = session.agents.get(address.agentId);
+  const workspaceId = normalizeWorkspaceOpaqueId(agent.workspaceId);
+  return Boolean(
+    parent &&
+    !parent.archivedAt &&
+    workspaceId &&
+    normalizeWorkspaceOpaqueId(parent.workspaceId) === workspaceId,
+  );
+}
+
+function hasUnfinishedChildInput(agent: AttentionAgent, session: SidebarAttentionSession): boolean {
+  return (
+    agent.turn?.phase === "open" ||
+    agent.turn?.cancellationRequestId != null ||
+    (agent.pendingPermissions?.length ?? 0) > 0 ||
+    session.initializingAgents?.get(agent.id) === true ||
+    (session.queuedMessages?.get(agent.id)?.length ?? 0) > 0 ||
+    hasActiveMessageSubmission(session.messageSubmissions?.get(agent.id))
+  );
+}
+
 /**
- * Finished workspace-root conversations, across every host, that the user has not looked at.
+ * Finished workspace conversations and their settled subagents across every host.
  * Newest first.
  */
 export function selectSidebarUnreadConclusions(
@@ -240,7 +285,12 @@ export function selectSidebarUnreadConclusions(
         isMainControlAgent(agent) &&
         hostSupportsFeature(session.serverInfo, "workspaceTopicReadState");
       if (!finished && !topicMain) continue;
-      if (!isRootCandidateInSession(agent, serverId, session)) continue;
+      if (
+        !isRootCandidateInSession(agent, serverId, session) &&
+        !(finished && isFinishedChildInWorkspace(agent, serverId, session))
+      ) {
+        continue;
+      }
 
       const base = createAttentionRow(serverId, session, agent);
       if (!base) continue;

@@ -101,6 +101,8 @@ export const QuoteComposerAttachmentSchema = z.strictObject({
   rootMessageId: z.string().optional(),
   taskId: z.string().optional(),
   sourceMessageId: z.string().optional(),
+  sourceTitle: z.string().optional(),
+  sourceAgentId: z.string().optional(),
 });
 export const UserComposerAttachmentSchema: z.ZodType<UserComposerAttachment> = z.discriminatedUnion(
   "kind",

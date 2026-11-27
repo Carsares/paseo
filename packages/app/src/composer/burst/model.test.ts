@@ -2,8 +2,13 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it } from "vitest";
+import { buildInlineTopicBurstScope } from "@/agent-stream/topic-card/submit-topic-reply";
 import { collectRetainedAttachmentIds } from "@/attachments/gc-retention";
-import { buildBurstPayload, useBurstDraft } from "./model";
+import { createQuoteAttachment } from "@/attachments/quote";
+import { buildComposerBurstPayload } from "@/composer/attachments/submit";
+import { agentBurstScope } from "@/composer/submit";
+import { buildTopicAgentKey, buildTopicReplyDraftKey } from "@/stores/topic-stream-view-store";
+import { buildBurstPayload, hasAgentBurstDraft, useBurstDraft } from "./model";
 
 describe("buildBurstPayload", () => {
   it("keeps attachment references under the part they belong to and in submission order", () => {
@@ -48,11 +53,110 @@ describe("buildBurstPayload", () => {
   });
 });
 
+it("keeps identical replies with different authors and message IDs in their own Burst parts", () => {
+  const text = "Same report\n\n  Original detail\n> Final line";
+  const first = createQuoteAttachment({
+    text,
+    label: "Quote reply",
+    sourceMessageId: "first",
+    sourceTitle: "Reviewer",
+  });
+  const second = createQuoteAttachment({
+    text,
+    label: "Quote selection",
+    sourceMessageId: "second",
+    sourceTitle: "Tester",
+  });
+  expect(
+    buildComposerBurstPayload([{ id: "part-1", text: "Follow up.", attachments: [first] }], {
+      text: "Compare.",
+      attachments: [second],
+    }),
+  ).toEqual({
+    count: 2,
+    attachments: [],
+    text: [
+      'Part 1:\n> Quoted source (context only): {"sourceMessageId":"first","sourceTitle":"Reviewer"}\n>\n> Same report\n>\n>   Original detail\n> > Final line\n\nFollow up.',
+      'Part 2:\n> Quoted source (context only): {"sourceMessageId":"second","sourceTitle":"Tester"}\n>\n> Same report\n>\n>   Original detail\n> > Final line\n\nCompare.',
+    ].join("\n\n"),
+  });
+});
+
 interface Image {
   kind: "image";
   metadata: { id: string };
 }
 type ScopedDraft = ReturnType<typeof useBurstDraft<Image>>;
+
+describe("hasAgentBurstDraft", () => {
+  const owner = { serverId: "host-7", workspaceId: "/repo", agentId: "agent-1" };
+  const otherAgent = { ...owner, agentId: "agent-10" };
+  const otherWorkspace = { ...owner, workspaceId: "/repo-other" };
+  const otherHost = { ...owner, serverId: "host-8" };
+  const topicKey = 'task:note"] :recipient: with delimiters';
+  const compactKey = buildTopicReplyDraftKey({ ...owner, topicKey });
+  const inlineKey = buildTopicReplyDraftKey({
+    ...owner,
+    agentId: buildTopicAgentKey(owner.serverId, owner.agentId),
+    topicKey,
+  });
+  const compactScope = (key: string) => JSON.stringify(["compact-topic-composer", key]);
+  const inlineScope = (recipient: Parameters<typeof buildInlineTopicBurstScope>[3]) =>
+    buildInlineTopicBurstScope(inlineKey, "task-1", "message-1", recipient);
+
+  it.each([
+    ["agent composer", agentBurstScope(owner.serverId, owner.agentId), true],
+    ["compact topic", compactScope(compactKey), false],
+    ["compact recipient", compactScope(`${compactKey}:recipient:["task-1",null,"run"]`), false],
+    [
+      "compact recovery",
+      compactScope(
+        `${buildTopicReplyDraftKey({ ...owner, topicKey, decision: true })}:recovery:entry`,
+      ),
+      false,
+    ],
+    ["inline main", inlineScope({ kind: "main", agentId: owner.agentId }), false],
+    ["inline recipient", inlineScope({ kind: "verified", identity: "specialist-route" }), false],
+    ["inline unverified", inlineScope(null), false],
+    ["inline unverified delegation", JSON.stringify([inlineScope(null), "delegation"]), false],
+  ] as const)("finds %s parts across destinations and undo history", (_name, scope, hostScoped) => {
+    const root = createRoot(document.createElement("div"));
+    let draft!: ScopedDraft;
+    function Composer() {
+      draft = useBurstDraft<Image>(scope);
+      return null;
+    }
+    act(() => root.render(createElement(Composer)));
+    try {
+      expect(hasAgentBurstDraft(owner)).toBe(false);
+      act(() => {
+        draft.stage({ text: "Staged for recipient A", attachments: [] }, "recipient-a");
+        draft.stage({ text: "Staged for recipient B", attachments: [] }, "recipient-b");
+      });
+      expect(hasAgentBurstDraft(owner)).toBe(true);
+      expect(hasAgentBurstDraft(otherAgent)).toBe(false);
+      expect(hasAgentBurstDraft(otherHost)).toBe(false);
+      expect(hasAgentBurstDraft(otherWorkspace)).toBe(hostScoped);
+
+      act(() => draft.reset());
+      expect(hasAgentBurstDraft(owner)).toBe(true);
+      act(() => draft.clear());
+      expect(draft.segments).toEqual([]);
+      expect(draft.canUndo).toBe(true);
+      expect(hasAgentBurstDraft(owner)).toBe(true);
+      act(() => draft.undo());
+      expect(draft.segments[0]?.text).toBe("Staged for recipient A");
+      act(() => draft.reset());
+      expect(hasAgentBurstDraft(owner)).toBe(false);
+    } finally {
+      act(() => {
+        draft.reset();
+        draft.reset();
+        root.unmount();
+      });
+    }
+  });
+});
 
 describe("useBurstDraft", () => {
   const hostA = JSON.stringify(["test", "host-a", "/repo", "topic-1"]);

@@ -854,6 +854,8 @@ export const ko: TranslationResources = {
         closeBelow: "아래쪽 탭 닫기",
         closeLeft: "왼쪽 탭 닫기",
         closeRight: "오른쪽 탭 닫기",
+        closeCompletedSubagents: "완료된 하위 에이전트 탭 닫기",
+        keepPreview: "탭 유지",
         closeOthers: "다른 탭 닫기",
         moveToMain: "기본 패널로 이동",
         moveToNewWorkspace: "새 워크스페이스로 이동",

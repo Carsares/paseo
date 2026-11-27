@@ -235,7 +235,7 @@ describe("selectSidebarUnreadConclusions", () => {
     expect(ids(sessions)).toEqual(["host/finished"]);
   });
 
-  it("keeps only workspace root conversations", () => {
+  it("includes finished children in their parent's workspace and preserves workspace roots", () => {
     const sessions = {
       host: session([
         agent({ id: "root" }),
@@ -247,7 +247,27 @@ describe("selectSidebarUnreadConclusions", () => {
     };
     sessions.host.workspaces.set("ws-2", workspace({ id: "ws-2" }));
 
-    expect(ids(sessions).sort()).toEqual(["host/moved", "host/root"]);
+    expect(ids(sessions).sort()).toEqual(["host/child", "host/moved", "host/root"]);
+  });
+
+  it("skips same-workspace children with unfinished work", () => {
+    const sessions = {
+      host: session([
+        agent({ id: "root", requiresAttention: false }),
+        agent({ id: "ready", parentAgentId: "root" }),
+        agent({ id: "running", parentAgentId: "root", status: "running" }),
+        agent({
+          id: "open-turn",
+          parentAgentId: "root",
+          turn: { phase: "open", turnId: null, startedAt: null, cancellationRequestId: null },
+        }),
+        agent({ id: "waiting", parentAgentId: "root", backgroundWork: { count: 1 } }),
+        agent({ id: "dispatching", parentAgentId: "root" }),
+        agent({ id: "grandchild", parentAgentId: "dispatching", status: "running" }),
+      ]),
+    };
+
+    expect(ids(sessions)).toEqual(["host/ready"]);
   });
 
   it("excludes background, archived, and missing, archiving, or background workspaces", () => {

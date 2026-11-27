@@ -1,7 +1,8 @@
 import { useMemo } from "react";
 import { create } from "zustand";
 import { retainAttachmentForGarbageCollection } from "@/attachments/service";
-import { finishBurstSubmission } from "@/composer/submit";
+import { agentBurstScope, finishBurstSubmission } from "@/composer/submit";
+import { buildTopicAgentKey } from "@/stores/topic-stream-view-store";
 
 export interface BurstInput<A> {
   text: string;
@@ -36,6 +37,65 @@ function hasContent(input: BurstInput<unknown>): boolean {
 
 function readBoxes(scope: string): DraftBoxes {
   return useDrafts.getState().get(scope) ?? EMPTY_BOXES;
+}
+
+function hasStagedParts(boxes: DraftBoxes): boolean {
+  for (const draft of boxes.byDestination.values()) {
+    for (let entry: Draft | undefined = draft; entry; entry = entry.previous) {
+      if (entry.segments.length > 0) return true;
+    }
+  }
+  return false;
+}
+
+function parseScope(scope: string): unknown[] {
+  try {
+    const value: unknown = JSON.parse(scope);
+    if (Array.isArray(value)) return value;
+  } catch {
+    // Some callers use an opaque scope rather than a JSON tuple.
+  }
+  return [];
+}
+
+function topicDraftOwnerPrefix(serverId: string, workspaceId: string, agentId: string) {
+  // Match the first three complete fields of buildTopicReplyDraftKey, including JSON escaping.
+  return `topic:${JSON.stringify([serverId, workspaceId, agentId]).slice(0, -1)},`;
+}
+
+/** Reads staged parts and their undo history even while Burst is turned off. */
+export function hasAgentBurstDraft({
+  serverId,
+  workspaceId,
+  agentId,
+}: {
+  serverId: string;
+  workspaceId: string;
+  agentId: string;
+}): boolean {
+  if (hasStagedParts(readBoxes(agentBurstScope(serverId, agentId)))) return true;
+
+  const compactOwner = topicDraftOwnerPrefix(serverId, workspaceId, agentId);
+  const inlineOwner = topicDraftOwnerPrefix(
+    serverId,
+    workspaceId,
+    buildTopicAgentKey(serverId, agentId),
+  );
+  for (const [scope, boxes] of useDrafts.getState()) {
+    let [kind, draftKey] = parseScope(scope);
+    // Inline drafts awaiting verification wrap their base scope with the chosen delegation ID.
+    if (typeof kind === "string" && kind.startsWith("[")) {
+      [kind, draftKey] = parseScope(kind);
+    }
+    if (typeof draftKey !== "string") continue;
+    if (kind === "compact-topic-composer" && draftKey.startsWith(compactOwner)) {
+      if (hasStagedParts(boxes)) return true;
+    }
+    if (kind === "topic-inline-burst" && draftKey.startsWith(inlineOwner)) {
+      if (hasStagedParts(boxes)) return true;
+    }
+  }
+  return false;
 }
 
 function writeBoxes(scope: string, boxes: DraftBoxes) {

@@ -2,8 +2,9 @@ import { workspaceTabSwitcherPopoverLayout } from "../workspace-tab-layout";
 import { memo, useCallback, useContext, useMemo, useRef, useState, type ContextType } from "react";
 import { Keyboard, Pressable, Text, View } from "react-native";
 import { useTranslation } from "react-i18next";
-import { Crown, SquarePen, SquareTerminal } from "lucide-react-native";
+import { Crown, SquarePen, SquareTerminal, X } from "lucide-react-native";
 import { StyleSheet } from "react-native-unistyles";
+import { ToolbarButton } from "@/components/ui/pane-content-toolbar";
 import { Button } from "@/components/ui/button";
 import { Combobox, type ComboboxOption } from "@/components/ui/combobox";
 import { useIconButtonChromeStyle } from "@/components/ui/icon-button-chrome";
@@ -186,9 +187,11 @@ interface MobileWorkspaceTabSwitcherProps extends MobileWorkspaceTabMenuActions 
   normalizedServerId: string;
   normalizedWorkspaceId: string;
   onSelectSwitcherTab: (key: string) => void;
-  createTerminalDisabled: boolean;
-  onCreateDraftTab: (input?: { paneId?: string }) => void;
-  onCreateTerminal: (input?: { paneId?: string }) => void;
+  desktop?: boolean;
+  onCloseCompletedSubagents?: () => void;
+  createTerminalDisabled?: boolean;
+  onCreateDraftTab?: (input?: { paneId?: string }) => void;
+  onCreateTerminal?: (input?: { paneId?: string }) => void;
 }
 
 type MobileWorkspaceTabMenuInput = MobileWorkspaceTabMenuActions & {
@@ -321,18 +324,32 @@ export function useMobileWorkspaceTabMenu({
   return { menuTestIDBase, menuEntries, openWith };
 }
 
+function renderQuickClose(label: string, tabId: string, closeTab: () => void) {
+  return (
+    <ToolbarButton
+      label={label}
+      testID={`workspace-tab-switcher-close-${tabId}`}
+      onPress={closeTab}
+    >
+      <X size={14} />
+    </ToolbarButton>
+  );
+}
+
 function MobileWorkspaceTabOption({
   selected,
   active,
   onPress,
+  quickClose = false,
   ...menuInput
 }: MobileWorkspaceTabMenuInput & {
+  quickClose?: boolean;
   selected: boolean;
   active: boolean;
   onPress: () => void;
 }) {
-  const { tab, normalizedServerId, normalizedWorkspaceId } = menuInput;
-  const { i18n } = useTranslation();
+  const { tab, normalizedServerId, normalizedWorkspaceId, onCloseTab } = menuInput;
+  const { i18n, t } = useTranslation();
   const mainTab = useContext(WorkspaceMainTabContext);
   const isMain = isWorkspaceMainTab(tab, mainTab?.mainAgentId);
   const badge = getWorkspaceTabHierarchyLabels(i18n.language).badge;
@@ -351,17 +368,39 @@ function MobileWorkspaceTabOption({
     [menuTestIDBase, fallbackLabel, menuEntries, openWith],
   );
 
+  const closeTab = useCallback(() => void onCloseTab(tab.tabId), [onCloseTab, tab.tabId]);
   const renderPresentation = useCallback(
-    (presentation: WorkspaceTabPresentation) => (
-      <WorkspaceTabOptionRow
-        presentation={isMain ? withMainTabBadge(presentation, badge) : presentation}
-        selected={selected}
-        active={active}
-        onPress={onPress}
-        trailingAccessory={trailingAccessory}
-      />
-    ),
-    [selected, active, onPress, trailingAccessory, isMain, badge],
+    (presentation: WorkspaceTabPresentation) => {
+      const accessory =
+        quickClose && presentation.showCloseButton && !isMain
+          ? renderQuickClose(
+              `${t("workspace.tabs.menu.close")} ${presentation.label}`,
+              tab.tabId,
+              closeTab,
+            )
+          : trailingAccessory;
+      return (
+        <WorkspaceTabOptionRow
+          presentation={isMain ? withMainTabBadge(presentation, badge) : presentation}
+          selected={selected}
+          active={active}
+          onPress={onPress}
+          trailingAccessory={accessory}
+        />
+      );
+    },
+    [
+      selected,
+      active,
+      onPress,
+      trailingAccessory,
+      isMain,
+      badge,
+      quickClose,
+      closeTab,
+      tab.tabId,
+      t,
+    ],
   );
 
   return (
@@ -381,6 +420,8 @@ export const MobileWorkspaceTabSwitcher = memo(function MobileWorkspaceTabSwitch
   normalizedServerId,
   normalizedWorkspaceId,
   onSelectSwitcherTab,
+  desktop = false,
+  onCloseCompletedSubagents,
   createTerminalDisabled,
   onCreateDraftTab,
   onCreateTerminal,
@@ -412,7 +453,7 @@ export const MobileWorkspaceTabSwitcher = memo(function MobileWorkspaceTabSwitch
   );
 
   const tabByKey = useMemo(() => new Map(tabs.map((tab) => [tab.key, tab])), [tabs]);
-  const triggerStyle = useIconButtonChromeStyle({ size: "large" });
+  const triggerStyle = useIconButtonChromeStyle({ size: desktop ? "small" : "large" });
   const [isOpen, setIsOpen] = useState(false);
   const anchorRef = useRef<View>(null);
   const tabIndexByKey = useMemo(() => {
@@ -424,22 +465,37 @@ export const MobileWorkspaceTabSwitcher = memo(function MobileWorkspaceTabSwitch
   }, [tabs]);
 
   const handleOpenSwitcher = useCallback(() => {
-    Keyboard.dismiss();
+    if (!desktop) Keyboard.dismiss();
     setIsOpen(true);
-  }, []);
+  }, [desktop]);
 
   const handleNewAgent = useCallback(() => {
     setIsOpen(false);
-    onCreateDraftTab({ paneId });
+    onCreateDraftTab?.({ paneId });
   }, [onCreateDraftTab, paneId]);
 
   const handleNewTerminal = useCallback(() => {
     setIsOpen(false);
-    onCreateTerminal({ paneId });
+    onCreateTerminal?.({ paneId });
   }, [onCreateTerminal, paneId]);
 
-  const footer = useMemo(
-    () => (
+  const footer = useMemo(() => {
+    if (desktop) {
+      if (!onCloseCompletedSubagents) return null;
+      return (
+        <View style={styles.tabSwitcherFooter}>
+          <Button
+            testID="workspace-tab-switcher-close-completed-subagents"
+            style={styles.tabSwitcherFooterButton}
+            variant="secondary"
+            onPress={onCloseCompletedSubagents}
+          >
+            {t("workspace.tabs.menu.closeCompletedSubagents")}
+          </Button>
+        </View>
+      );
+    }
+    return (
       <View style={styles.tabSwitcherFooter}>
         <Button
           testID="workspace-tab-switcher-new-agent"
@@ -461,9 +517,15 @@ export const MobileWorkspaceTabSwitcher = memo(function MobileWorkspaceTabSwitch
           {t("workspace.header.actions.newTerminal")}
         </Button>
       </View>
-    ),
-    [createTerminalDisabled, handleNewAgent, handleNewTerminal, t],
-  );
+    );
+  }, [
+    createTerminalDisabled,
+    desktop,
+    handleNewAgent,
+    handleNewTerminal,
+    onCloseCompletedSubagents,
+    t,
+  ]);
 
   const renderTabOption = useCallback(
     ({
@@ -495,6 +557,7 @@ export const MobileWorkspaceTabSwitcher = memo(function MobileWorkspaceTabSwitch
           normalizedWorkspaceId={normalizedWorkspaceId}
           selected={selected}
           active={active}
+          quickClose={desktop}
           onPress={onPress}
           onCopyResumeCommand={onCopyResumeCommand}
           onCopyAgentId={onCopyAgentId}
@@ -510,6 +573,7 @@ export const MobileWorkspaceTabSwitcher = memo(function MobileWorkspaceTabSwitch
       );
     },
     [
+      desktop,
       tabByKey,
       tabIndexByKey,
       tabs.length,
@@ -533,10 +597,10 @@ export const MobileWorkspaceTabSwitcher = memo(function MobileWorkspaceTabSwitch
     <>
       <Pressable
         ref={anchorRef}
-        testID="workspace-tab-switcher-trigger"
+        testID={desktop ? "workspace-all-tabs-trigger" : "workspace-tab-switcher-trigger"}
         accessibilityRole="button"
         accessibilityLabel={t("workspace.tabs.switcher.trigger", { count: tabs.length })}
-        hitSlop={TAB_SWITCHER_TRIGGER_HIT_SLOP}
+        hitSlop={desktop ? undefined : TAB_SWITCHER_TRIGGER_HIT_SLOP}
         style={triggerStyle}
         onPress={handleOpenSwitcher}
       >

@@ -865,6 +865,8 @@ export const fr: TranslationResources = {
         closeBelow: "Fermer les onglets en dessous",
         closeLeft: "Fermer les onglets à gauche",
         closeRight: "Fermer les onglets à droite",
+        closeCompletedSubagents: "Fermer les onglets des sous-agents terminés",
+        keepPreview: "Conserver l’onglet",
         closeOthers: "Fermer les autres onglets",
         moveToMain: "Déplacer vers le panneau principal",
         moveToNewWorkspace: "Déplacer vers un nouvel espace de travail",

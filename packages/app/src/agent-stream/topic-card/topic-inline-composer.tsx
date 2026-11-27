@@ -15,7 +15,11 @@ import { isWeb } from "@/constants/platform";
 import type { Theme } from "@/styles/theme";
 import { persistAttachmentFromBytes } from "@/attachments/service";
 import { FILE_UPLOAD_MAX_BYTES } from "@/attachments/upload-limit";
-import type { AttachmentMetadata, UserComposerAttachment } from "@/attachments/types";
+import type {
+  AttachmentMetadata,
+  QuoteComposerAttachment,
+  UserComposerAttachment,
+} from "@/attachments/types";
 import { uploadFileAttachments } from "@/composer/actions";
 import {
   buildComposerBurstPayload,
@@ -108,11 +112,12 @@ export interface TopicInlineComposerProps {
   leadServerId?: string;
   hasLeadAgent: boolean;
   verifiedRecipient?: ResolvedTopicRoute | null;
+  explicitDelegationId?: string;
   requestedCorrection?: TopicCorrectionRequest;
   onCorrectionAccepted?: (request: TopicCorrectionRequest) => void;
   isSubmitting?: boolean;
   canWrite?: () => boolean;
-  quoteFocusId?: string;
+  quoteToAppend?: QuoteComposerAttachment;
   /** Returns true only when the message was accepted; false/reject preserves the user's draft and clientMessageId. */
   onSubmitDesktopReply: (
     text: string,
@@ -161,6 +166,73 @@ function topicReplyTargetLabel(
   });
 }
 
+function useInlineReplyScope({
+  draftKey,
+  taskId,
+  rootMessageId,
+  routeMode,
+  mainAgentId,
+  hasLeadAgent,
+  leadAgentId,
+  leadServerId,
+  verifiedRecipient,
+  explicitDelegationId,
+}: Parameters<typeof resolveTopicBurstRecipient>[0] &
+  Pick<TopicInlineComposerProps, "taskId" | "rootMessageId" | "explicitDelegationId"> & {
+    draftKey: string;
+  }) {
+  const burstRecipient = resolveTopicBurstRecipient({
+    routeMode,
+    mainAgentId,
+    hasLeadAgent,
+    leadAgentId,
+    leadServerId,
+    verifiedRecipient,
+  });
+  const selectionKey = JSON.stringify([taskId, rootMessageId, explicitDelegationId]);
+  const [verifiedBySelection, setVerifiedBySelection] = useState<
+    Record<string, ResolvedTopicRoute>
+  >({});
+  useLayoutEffect(() => {
+    if (verifiedRecipient) {
+      setVerifiedBySelection((previous) => ({ ...previous, [selectionKey]: verifiedRecipient }));
+    }
+  }, [selectionKey, verifiedRecipient]);
+  const draftRoute =
+    verifiedRecipient === null ? (verifiedBySelection[selectionKey] ?? null) : verifiedRecipient;
+  const draftRecipient = resolveTopicBurstRecipient({
+    routeMode,
+    mainAgentId,
+    hasLeadAgent,
+    leadAgentId,
+    leadServerId,
+    verifiedRecipient: draftRoute,
+  });
+  const recipientScope = buildInlineTopicBurstScope(
+    draftKey,
+    taskId,
+    rootMessageId,
+    draftRecipient,
+  );
+  const unverifiedScope = buildInlineTopicBurstScope(draftKey, taskId, rootMessageId, null);
+  const pendingScope = explicitDelegationId
+    ? JSON.stringify([unverifiedScope, explicitDelegationId])
+    : unverifiedScope;
+  const pendingDraft = useTopicStreamViewStore((state) => state.inlineReplyDrafts[pendingScope]);
+  const isPendingDraft =
+    verifiedRecipient !== undefined && routeMode !== "main" && pendingDraft !== undefined;
+  const needsRecipientConfirmation = isPendingDraft && verifiedRecipient != null;
+  const tailKey = draftRecipient && !isPendingDraft ? recipientScope : pendingScope;
+  return {
+    burstRecipient,
+    draftRoute: isPendingDraft ? null : draftRoute,
+    needsRecipientConfirmation,
+    pendingScope,
+    recipientScope,
+    tailKey,
+  };
+}
+
 function TopicInlineComposerEditor({
   draftKey,
   agentKey,
@@ -174,11 +246,12 @@ function TopicInlineComposerEditor({
   leadServerId,
   hasLeadAgent,
   verifiedRecipient,
+  explicitDelegationId,
   requestedCorrection,
   onCorrectionAccepted,
   isSubmitting = false,
   canWrite,
-  quoteFocusId,
+  quoteToAppend,
   onSubmitDesktopReply,
   onActivateCompactReply,
 }: TopicInlineComposerProps & { draftKey: string }) {
@@ -187,19 +260,29 @@ function TopicInlineComposerEditor({
   const { settings, updateSettings } = useAppSettings();
   const burstAvailable = !isCompact && verifiedRecipient !== undefined;
   const burstEnabled = burstAvailable && settings.burstDraftEnabled;
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState<boolean>();
   const routeMode = useTopicStreamViewStore(
     (state) => state.inlineReplyDrafts[draftKey]?.routeMode ?? "auto",
   );
-  const burstRecipient = resolveTopicBurstRecipient({
+  const {
+    burstRecipient,
+    draftRoute,
+    needsRecipientConfirmation,
+    pendingScope,
+    recipientScope,
+    tailKey,
+  } = useInlineReplyScope({
+    draftKey,
+    taskId,
+    rootMessageId,
     routeMode,
     mainAgentId,
     hasLeadAgent,
     leadAgentId,
     leadServerId,
     verifiedRecipient,
+    explicitDelegationId,
   });
-  const tailKey = buildInlineTopicBurstScope(draftKey, taskId, rootMessageId, burstRecipient);
   const mainBurstScope = buildInlineTopicBurstScope(draftKey, taskId, rootMessageId, {
     kind: "main",
     agentId: mainAgentId,
@@ -238,15 +321,27 @@ function TopicInlineComposerEditor({
   const sendCount = Number(hasContent) + (burstEnabled ? segments.length : 0);
   const [webPasteEditor, setWebPasteEditor] = useState<HTMLElement | null>(null);
   const inputRef = useRef<EditingTextInputHandle | null>(null);
+  const focusOnMount = useRef(false);
   const assignInput = useCallback((input: EditingTextInputHandle | null) => {
     inputRef.current = input;
     setWebPasteEditor(getWebPasteEditor(input));
+    if (input && focusOnMount.current) {
+      focusOnMount.current = false;
+      input.focus();
+    }
   }, []);
+  const appendedQuoteId = useRef<string>(undefined);
   useLayoutEffect(() => {
-    if (isCompact || !quoteFocusId) return;
+    if (isCompact || !quoteToAppend || appendedQuoteId.current === quoteToAppend.id) return;
+    appendedQuoteId.current = quoteToAppend.id;
+    updateDraft(tailKey, (current) => ({
+      ...current,
+      attachments: [...current.attachments, quoteToAppend],
+    }));
     setExpanded(true);
-    inputRef.current?.focus();
-  }, [isCompact, quoteFocusId]);
+    if (inputRef.current) inputRef.current.focus();
+    else focusOnMount.current = true;
+  }, [isCompact, quoteToAppend, tailKey, updateDraft]);
   const handlePastedImages = useCallback(
     (images: AttachmentMetadata[]) => {
       setAttachmentError(null);
@@ -279,7 +374,7 @@ function TopicInlineComposerEditor({
   const effectiveTargetLabel = topicReplyTargetLabel(
     t,
     routeMode,
-    verifiedRecipient,
+    draftRoute,
     hasLeadAgent,
     leadTitle,
   );
@@ -287,6 +382,24 @@ function TopicInlineComposerEditor({
     () => useTopicStreamViewStore.getState().inlineReplyDrafts[tailKey] ?? EMPTY_TOPIC_REPLY_DRAFT,
     [tailKey],
   );
+  const confirmRecipient = useCallback(() => {
+    if (!needsRecipientConfirmation || canWrite?.() === false || isEditorLocked) return;
+    const pending = getTailDraft();
+    updateDraft(recipientScope, (current) => ({
+      ...current,
+      text: [current.text, pending.text].filter(Boolean).join("\n\n"),
+      attachments: [...current.attachments, ...pending.attachments],
+    }));
+    updateDraft(pendingScope, () => EMPTY_TOPIC_REPLY_DRAFT);
+  }, [
+    canWrite,
+    getTailDraft,
+    isEditorLocked,
+    needsRecipientConfirmation,
+    pendingScope,
+    recipientScope,
+    updateDraft,
+  ]);
 
   const handleChangeText = useCallback(
     (next: string) => {
@@ -385,16 +498,31 @@ function TopicInlineComposerEditor({
   const handleExpandDesktop = useCallback(() => {
     setExpanded(true);
   }, []);
+  const handleCancelDesktop = useCallback(() => {
+    setExpanded(false);
+  }, []);
 
   const canUseDraft = useCallback(
     () =>
-      canWrite?.() !== false &&
       !isSubmitting &&
       !picking.current &&
       !isTopicComposerDraftSubmitting(draftKey) &&
       !hasPendingPaste(),
-    [canWrite, draftKey, hasPendingPaste, isSubmitting],
+    [draftKey, hasPendingPaste, isSubmitting],
   );
+  const maySend = canWrite?.() !== false;
+  const getSendBlockReason = useCallback(
+    (body: string) => {
+      if (canWrite?.() === false) return t("topicWorkbench.control.writeUnavailable");
+      if (!segments.length && hasExplicitMainMention(body)) return null;
+      if (needsRecipientConfirmation) return t("topicWorkbench.topicStream.confirmReplyRecipient");
+      if (!burstRecipient && verifiedRecipient !== undefined)
+        return t("topicWorkbench.control.targetChanged");
+      return null;
+    },
+    [burstRecipient, canWrite, needsRecipientConfirmation, segments.length, t, verifiedRecipient],
+  );
+  const sendBlockReason = getSendBlockReason(text);
 
   const clearSubmittedTail = useCallback(
     (submitted: typeof draft) => {
@@ -446,6 +574,7 @@ function TopicInlineComposerEditor({
     if (!canUseDraft()) return;
     const current = getTailDraft();
     const body = inputRef.current?.getText() ?? current.text;
+    if (getSendBlockReason(body)) return;
     const routeToMain = burstRecipient?.kind !== "main" && hasExplicitMainMention(body);
     if (routeToMain && segments.length) return rejectChangedRecipient();
     if (!routeToMain && !burstRecipient) return rejectChangedRecipient();
@@ -463,6 +592,7 @@ function TopicInlineComposerEditor({
     burstRecipient,
     canUseDraft,
     clearSubmittedTail,
+    getSendBlockReason,
     getTailDraft,
     rejectChangedRecipient,
     segments.length,
@@ -475,6 +605,7 @@ function TopicInlineComposerEditor({
     if (!canUseDraft()) return;
     const current = getTailDraft();
     const body = (inputRef.current?.getText() ?? current.text).trim();
+    if (getSendBlockReason(body)) return;
     if (
       current.requestedCorrection &&
       current.requestedCorrection.delegationId !== verifiedRecipient?.delegationId
@@ -525,7 +656,6 @@ function TopicInlineComposerEditor({
     setIsSending(true);
     setSendError(null);
     const reportSendFailure = (error?: unknown) => {
-      if (!burstEnabled) return;
       setSendError({
         scope: tailKey,
         message: error instanceof Error ? error.message : t("composer.errors.failedToSend"),
@@ -567,6 +697,7 @@ function TopicInlineComposerEditor({
     canUseDraft,
     clearSubmittedTail,
     draftKey,
+    getSendBlockReason,
     getTailDraft,
     leadAgentId,
     leadServerId,
@@ -709,6 +840,7 @@ function TopicInlineComposerEditor({
     burstAvailable,
     burstEnabled,
     handleBurstChange,
+    handleCancelDesktop,
     t,
   });
 
@@ -727,11 +859,20 @@ function TopicInlineComposerEditor({
           onUndo={undoSegmentChange}
         />
       ) : null}
-      {sendError?.scope === tailKey ? (
-        <Text accessibilityRole="alert" style={styles.targetChip}>
-          {sendError.message}
-        </Text>
-      ) : null}
+      {renderTopicReplyStatus({
+        sendBlockReason,
+        sendError,
+        tailKey,
+        needsRecipientConfirmation,
+        maySend,
+        actionDisabled,
+        confirmRecipient,
+        verifiedRecipient,
+        routeMode,
+        hasLeadAgent,
+        leadTitle,
+        t,
+      })}
       {renderTopicReplyAttachments({
         attachments,
         quotes,
@@ -768,7 +909,7 @@ function TopicInlineComposerEditor({
           <ThemedPaperclip size={15} />
         </Button>
         {renderTopicReplySendButton({
-          disabled: actionDisabled || !sendCount,
+          disabled: actionDisabled || !sendCount || Boolean(sendBlockReason),
           topicKey,
           burstEnabled,
           sendCount,
@@ -777,6 +918,55 @@ function TopicInlineComposerEditor({
         })}
       </View>
     </View>
+  );
+}
+
+function renderTopicReplyStatus({
+  sendBlockReason,
+  sendError,
+  tailKey,
+  needsRecipientConfirmation,
+  maySend,
+  actionDisabled,
+  confirmRecipient,
+  verifiedRecipient,
+  routeMode,
+  hasLeadAgent,
+  leadTitle,
+  t,
+}: Pick<TopicInlineComposerProps, "verifiedRecipient" | "hasLeadAgent" | "leadTitle"> & {
+  sendBlockReason: string | null;
+  sendError: { scope: string; message: string } | null;
+  tailKey: string;
+  needsRecipientConfirmation: boolean;
+  maySend: boolean;
+  actionDisabled: boolean;
+  confirmRecipient: () => void;
+  routeMode: TopicReplyRouteMode;
+  t: ReturnType<typeof useTranslation>["t"];
+}) {
+  const message = sendBlockReason ?? (sendError?.scope === tailKey ? sendError.message : null);
+  return (
+    <>
+      {message ? (
+        <Text accessibilityRole="alert" style={styles.targetChip}>
+          {message}
+        </Text>
+      ) : null}
+      {needsRecipientConfirmation && maySend ? (
+        <Button size="sm" variant="ghost" disabled={actionDisabled} onPress={confirmRecipient}>
+          {t("topicWorkbench.topicStream.useVerifiedReplyRecipient", {
+            recipient: topicReplyTargetLabel(
+              t,
+              routeMode,
+              verifiedRecipient,
+              hasLeadAgent,
+              leadTitle,
+            ),
+          })}
+        </Button>
+      ) : null}
+    </>
   );
 }
 
@@ -841,6 +1031,7 @@ function buildInlineTopicReplyPayload(
   if (!recipient) return { ...tail, count: Number(Boolean(tail.text || tail.attachments.length)) };
   return buildComposerBurstPayload(segments, tail, {
     format: resolveComposerAttachmentSubmitFormat({ supportsForgeAttachments }),
+    quoteFormat: "blockquote",
     profile: recipient.kind === "main" && supportsTopicThreads ? "topic-thread" : undefined,
   });
 }
@@ -902,11 +1093,15 @@ function shouldShowReplyTrigger({
   burstEnabled,
   hasSegments,
   canUndo,
-}: Record<
-  "isCompact" | "expanded" | "hasContent" | "burstEnabled" | "hasSegments" | "canUndo",
-  boolean
->) {
-  return isCompact || (!expanded && !hasContent && !(burstEnabled && (hasSegments || canUndo)));
+}: Record<"isCompact" | "hasContent" | "burstEnabled" | "hasSegments" | "canUndo", boolean> & {
+  expanded?: boolean;
+}) {
+  return (
+    isCompact ||
+    (expanded === undefined
+      ? !hasContent && !(burstEnabled && (hasSegments || canUndo))
+      : !expanded)
+  );
 }
 
 function renderTopicReplyAttachments({
@@ -960,6 +1155,7 @@ function renderTopicReplyHeader({
   burstAvailable,
   burstEnabled,
   handleBurstChange,
+  handleCancelDesktop,
   t,
 }: {
   effectiveTargetLabel: string;
@@ -971,6 +1167,7 @@ function renderTopicReplyHeader({
   burstAvailable: boolean;
   burstEnabled: boolean;
   handleBurstChange: (value: boolean) => void;
+  handleCancelDesktop: () => void;
   t: ReturnType<typeof useTranslation>["t"];
 }) {
   return (
@@ -998,6 +1195,16 @@ function renderTopicReplyHeader({
           onChange={handleBurstChange}
         />
       ) : null}
+      <Button
+        size="sm"
+        variant="ghost"
+        accessibilityLabel={t("topicWorkbench.topicStream.collapseReplyKeepDraft")}
+        disabled={actionDisabled}
+        onPress={handleCancelDesktop}
+        testID={`topic-inline-reply-cancel-${topicKey}`}
+      >
+        <ThemedRemove size={13} />
+      </Button>
     </View>
   );
 }

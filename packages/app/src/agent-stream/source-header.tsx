@@ -1,11 +1,16 @@
 import { Columns2, Quote } from "lucide-react-native";
-import { createContext, memo, useCallback, useContext, useMemo } from "react";
+import { createContext, memo, useCallback, useContext, useMemo, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { skipToken } from "@tanstack/react-query";
 import type { WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
-import { useComposerQuote } from "@/assistant-selection-copy/composer-quote";
+import {
+  ComposerQuoteProvider,
+  useComposerQuote,
+  type ComposerQuoteTarget,
+} from "@/assistant-selection-copy/composer-quote";
+import { normalizeQuoteText } from "@/attachments/quote";
 import { workspaceTasksQueryPrefix } from "@/composer/workspace-task-ledger/query";
 import { queryClient } from "@/data/query-client";
 import { useFetchQuery } from "@/data/query";
@@ -26,11 +31,39 @@ import {
   type AgentSourceStatus,
 } from "./agent-interactions";
 import {
-  extractReplyQuoteSummary,
   extractSubagentPreviewText,
+  isUuidLike,
   resolveSourceDisplayTitle,
+  splitSourceReport,
   stripReplyTemplate,
 } from "./reply-quote";
+
+export const TimelineQuoteTargetContext = createContext<ComposerQuoteTarget | undefined>(undefined);
+
+/** The timeline quote buttons append to Main. Selection actions follow the active composer. */
+export function TimelineQuoteButtonScope({ children }: { children: ReactNode }) {
+  const target = useContext(TimelineQuoteTargetContext);
+  if (!target) return children;
+  return <ComposerQuoteProvider target={target}>{children}</ComposerQuoteProvider>;
+}
+
+export function useTimelineQuoteSourceTitle(
+  sender: AgentSourceInfo["sender"] | undefined,
+  fallbackServerId: string | undefined,
+): string | undefined {
+  const host = sender?.serverId ?? fallbackServerId;
+  const id = sender?.id;
+  const liveTitle = useSessionStore((state) => {
+    if (!host || !id) return;
+    const session = state.sessions[host];
+    return session?.agents.get(id)?.title ?? session?.agentDetails.get(id)?.title;
+  });
+  if (!id) return;
+  for (const candidate of [liveTitle, sender?.title]) {
+    const title = candidate?.trim();
+    if (title && title !== id && !isUuidLike(title)) return title;
+  }
+}
 
 const ThemedColumns2 = withUnistyles(Columns2);
 const ThemedQuote = withUnistyles(Quote);
@@ -222,11 +255,8 @@ const SourceEntry = memo(function SourceEntry({
   const paneContext = useOptionalPaneContext();
   const host = source.sender.serverId ?? fallbackServerId;
   const id = source.sender.id;
-  const liveTitle = useSessionStore((state) => {
-    const session = host ? state.sessions[host] : undefined;
-    return session?.agents.get(id)?.title ?? session?.agentDetails.get(id)?.title;
-  });
-  const title = resolveSourceDisplayTitle({ liveTitle, senderTitle: source.sender.title, id });
+  const sourceTitle = useTimelineQuoteSourceTitle(source.sender, fallbackServerId);
+  const title = sourceTitle ?? resolveSourceDisplayTitle({ id });
   const status = sourceStatusLabel(source.status, t);
   let detailsLabel = t("agentStream.source.actions.viewDetails");
   if (details?.expanded) detailsLabel = t("agentStream.source.actions.collapse");
@@ -239,10 +269,17 @@ const SourceEntry = memo(function SourceEntry({
     () => (showPreview ? extractSubagentPreviewText(source.text) : ""),
     [showPreview, source.text],
   );
-  const hasQuotableText = useMemo(
-    () => composerQuote !== null && stripReplyTemplate(source.text).length > 0,
-    [composerQuote, source.text],
-  );
+  const quoteBody = useMemo(() => {
+    const text = normalizeQuoteText(source.text);
+    const report = splitSourceReport(text);
+    if (report) return normalizeQuoteText(report.body);
+    // Older lifecycle notifications can consist entirely of delivery metadata.
+    // The preview also drops fences, so protect code when checking those notifications.
+    const hasFence = /(?:^|\n)[ \t]*(?:`{3,}|~{3,})/.test(text);
+    if (source.status !== "message" && !hasFence && !stripReplyTemplate(text)) return "";
+    return text;
+  }, [source.status, source.text]);
+  const hasQuotableText = composerQuote !== null && quoteBody.length > 0;
   const openSource = useCallback(() => {
     if (!host) return;
     const params = resolveSourceOpenParams({
@@ -282,17 +319,22 @@ const SourceEntry = memo(function SourceEntry({
     workspaceId,
   ]);
   const quoteReply = useCallback(() => {
-    const quote = extractReplyQuoteSummary(source.text, { sourceTitle: title });
-    if (!quote) return;
+    if (!hasQuotableText) return;
     const topicKey = resolveSourceTopicKey(source);
+    const identity = topicKey
+      ? { topicKey }
+      : {
+          ...(sourceTitle ? { sourceTitle } : { sourceAgentId: id }),
+          sourceMessageId: source.sourceMessageId,
+        };
     composerQuote?.addQuote({
-      quote,
+      quote: quoteBody,
       label: title,
-      ...(topicKey ? { topicKey } : {}),
+      ...identity,
       ...(source.rootMessageId ? { rootMessageId: source.rootMessageId } : {}),
       ...(source.taskId ? { taskId: source.taskId } : {}),
     });
-  }, [composerQuote, source, title]);
+  }, [composerQuote, hasQuotableText, id, quoteBody, source, sourceTitle, title]);
 
   return (
     <View style={styles.entry} testID="agent-source-entry">
@@ -399,18 +441,20 @@ export function AgentSourceHeader({
   return (
     <View style={styles.header} testID={onExpandedChange ? "turn-summary" : "agent-source-header"}>
       {unread ? <View style={styles.unreadBar} testID="agent-source-unread" /> : null}
-      {group.sources.map((source, index) => (
-        <SourceEntry
-          key={agentSourceKey(source)}
-          source={source}
-          fallbackServerId={fallbackServerId}
-          mainAgentId={mainAgentId}
-          workspaceId={workspaceId}
-          parentTabId={parentTabId}
-          showPreview={showPreview}
-          details={index === 0 ? details : undefined}
-        />
-      ))}
+      <TimelineQuoteButtonScope>
+        {group.sources.map((source, index) => (
+          <SourceEntry
+            key={agentSourceKey(source)}
+            source={source}
+            fallbackServerId={fallbackServerId}
+            mainAgentId={mainAgentId}
+            workspaceId={workspaceId}
+            parentTabId={parentTabId}
+            showPreview={showPreview}
+            details={index === 0 ? details : undefined}
+          />
+        ))}
+      </TimelineQuoteButtonScope>
     </View>
   );
 }

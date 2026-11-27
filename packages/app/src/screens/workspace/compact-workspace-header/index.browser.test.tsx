@@ -93,7 +93,7 @@ const noLauncher: NewTabLauncher = {
 };
 const emptyList: never[] = [];
 const closingTabIds = new Set<string>();
-const splitStyle = { width: 1100, height: 450, display: "flex" };
+const splitStyle = { width: 780, height: 450, display: "flex" };
 const noPaneContent = () => {
   throw new Error("No tabs in this split");
 };
@@ -337,6 +337,10 @@ it("restores the split when focus leaves a maximized pane", async () => {
   const right = page.getByTestId("workspace-pane-right");
   const maximize = right.getByTestId("workspace-maximize-pane");
   const restore = right.getByTestId("workspace-restore-pane");
+  await expect.element(left.getByTestId("workspace-tabs-row")).toBeVisible();
+  await expect.element(right.getByTestId("workspace-tabs-row")).toBeVisible();
+  expect(left.element().getBoundingClientRect().width).toBeLessThan(500);
+  expect(right.element().getBoundingClientRect().width).toBeLessThan(500);
   await act(async () => maximize.click());
   await expect.element(left).not.toBeVisible();
   await act(async () => restore.click());

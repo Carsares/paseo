@@ -853,6 +853,8 @@ export const zhCN: TranslationResources = {
         closeBelow: "关闭下方标签",
         closeLeft: "关闭左侧标签",
         closeRight: "关闭右侧标签",
+        closeCompletedSubagents: "关闭已完成子会话标签",
+        keepPreview: "固定标签",
         closeOthers: "关闭其他标签",
         moveToMain: "移至主面板",
         moveToNewWorkspace: "移到新工作区",

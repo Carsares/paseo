@@ -864,6 +864,8 @@ export const es: TranslationResources = {
         closeBelow: "Cerrar pestañas a continuación",
         closeLeft: "Cerrar pestañas a la izquierda",
         closeRight: "Cerrar pestañas a la derecha",
+        closeCompletedSubagents: "Cerrar pestañas de subagentes completados",
+        keepPreview: "Conservar pestaña",
         closeOthers: "Cerrar otras pestañas",
         moveToMain: "Mover al panel principal",
         moveToNewWorkspace: "Mover a un nuevo espacio de trabajo",

@@ -9,6 +9,7 @@ export interface PrepareWorkspaceTabInput {
   pin?: boolean;
   placement?: WorkspaceTabPlacement;
   asTab?: boolean;
+  subagentPreview?: boolean;
 }
 
 export interface PrepareWorkspaceTabDeps {
@@ -19,6 +20,7 @@ export interface PrepareWorkspaceTabDeps {
     pin?: boolean;
     placement?: WorkspaceTabPlacement;
     asTab?: boolean;
+    subagentPreview?: boolean;
   }) => string | null;
 }
 
@@ -47,5 +49,6 @@ export function prepareWorkspaceTab(
     pin: input.pin === true && target.kind === "agent",
     placement: input.placement,
     asTab: input.asTab,
+    subagentPreview: input.subagentPreview,
   });
 }

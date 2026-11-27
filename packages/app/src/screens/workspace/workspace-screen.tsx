@@ -1,3 +1,7 @@
+import {
+  areSubagentDraftStoresHydrated,
+  subscribeToSubagentDraftHydration,
+} from "@/workspace-tabs/subagent-preview";
 import { WorkspaceSheetBackToMain } from "./workspace-tab-presentation";
 import {
   AdaptiveWorkspaceChrome,
@@ -48,6 +52,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ContextType,
   type ReactElement,
   type ReactNode,
@@ -1689,6 +1694,11 @@ function WorkspaceScreenContent({
   const unpinWorkspaceAgent = useWorkspaceLayoutStore((state) => state.unpinAgent);
   const hideWorkspaceAgent = useWorkspaceLayoutStore((state) => state.hideAgent);
   const setWorkspaceTabState = useWorkspaceLayoutStore((state) => state.setTabState);
+  const draftsHydrated = useSyncExternalStore(
+    subscribeToSubagentDraftHydration,
+    areSubagentDraftStoresHydrated,
+    areSubagentDraftStoresHydrated,
+  );
   const reconcileWorkspaceTabs = useWorkspaceLayoutStore((state) => state.reconcileTabs);
   const splitWorkspacePane = useWorkspaceLayoutStore((state) => state.splitPane);
   const splitWorkspacePaneEmpty = useWorkspaceLayoutStore((state) => state.splitPaneEmpty);
@@ -1884,9 +1894,8 @@ function WorkspaceScreenContent({
       openWorkspaceTabInBackground(persistenceKey, { kind: "agent", agentId: mainAgentId });
     }
 
-    reconcileWorkspaceTabs(
-      persistenceKey,
-      buildWorkspaceTabSnapshot({
+    reconcileWorkspaceTabs(persistenceKey, {
+      ...buildWorkspaceTabSnapshot({
         agentVisibility: workspaceAgentVisibility,
         agentsHydrated: hasHydratedAgents && !isArchiveUndoRunning,
         terminalsHydrated: terminalsQuery.isSuccess,
@@ -1896,10 +1905,13 @@ function WorkspaceScreenContent({
           createTerminalMutation.isPending || pendingTerminalCreateInput !== null,
         hasActivePendingDraftCreate: hasActivePendingDraftCreateInWorkspace,
       }),
-    );
+      completedSubagentCleanup: draftsHydrated && isConnected ? { mainAgentId } : undefined,
+    });
   }, [
+    draftsHydrated,
     hasHydratedAgents,
     isArchiveUndoRunning,
+    isConnected,
     hasHydratedWorkspaceLayoutStore,
     pendingTerminalCreateInput,
     createTerminalMutation.isPending,

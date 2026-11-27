@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { composePromptTextWithQuotes } from "@/attachments/quote";
+import { composePromptTextWithQuotes, createQuoteAttachment } from "@/attachments/quote";
 import type { AttachmentMetadata, ComposerAttachment } from "@/attachments/types";
 import { buildComposerBurstPayload, splitComposerAttachmentsForSubmit } from "./submit";
 
@@ -169,6 +169,51 @@ describe("buildComposerBurstPayload", () => {
     expect(splitComposerAttachmentsForSubmit(topic.attachments)).toEqual({
       images: [local.metadata],
       attachments: [gifFile.attachment, svgFile.attachment, pdfFile.attachment],
+    });
+  });
+
+  it("uses plain quotes for topic Burst and source metadata for ordinary Burst", () => {
+    const segments = [
+      {
+        id: "one",
+        text: "First note.",
+        attachments: [
+          createQuoteAttachment({
+            id: "topic-quote",
+            text: "Topic reply\n\n  detail",
+            label: "Reviewer",
+            topicKey: "msg:root",
+            rootMessageId: "root",
+            sourceMessageId: "topic-reply",
+          }),
+        ],
+      },
+    ];
+    const tail = {
+      text: "Second note.",
+      attachments: [
+        createQuoteAttachment({
+          id: "ordinary-quote",
+          text: "Independent report",
+          label: "Quote reply",
+          sourceMessageId: "report",
+          sourceTitle: "Tester",
+        }),
+      ],
+    };
+
+    expect(buildComposerBurstPayload(segments, tail, { quoteFormat: "blockquote" })).toEqual({
+      count: 2,
+      attachments: [],
+      text: "Part 1:\n> Topic reply\n>\n>   detail\n\nFirst note.\n\nPart 2:\n> Independent report\n\nSecond note.",
+    });
+    expect(buildComposerBurstPayload(segments, tail)).toEqual({
+      count: 2,
+      attachments: [],
+      text: [
+        'Part 1:\n> Quoted source (context only): {"topicKey":"msg:root","rootMessageId":"root","sourceMessageId":"topic-reply","label":"Reviewer"}\n>\n> Topic reply\n>\n>   detail\n\nFirst note.',
+        'Part 2:\n> Quoted source (context only): {"sourceMessageId":"report","sourceTitle":"Tester"}\n>\n> Independent report\n\nSecond note.',
+      ].join("\n\n"),
     });
   });
 

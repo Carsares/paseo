@@ -222,6 +222,17 @@ describe("translation resources", () => {
     }
   });
 
+  it("localizes completed subagent cleanup and preview retention labels", () => {
+    const keys = ["closeCompletedSubagents", "keepPreview"] as const;
+    for (const key of keys) {
+      expect(en.workspace.tabs.menu[key], key).toMatch(/\S/);
+      for (const resource of [ar, es, fr, ja, ko, ptBR, ru, zhCN]) {
+        expect(resource.workspace.tabs.menu[key], key).toMatch(/\S/);
+        expect(resource.workspace.tabs.menu[key], key).not.toBe(en.workspace.tabs.menu[key]);
+      }
+    }
+  });
+
   it("keeps non-English supported languages translated beyond fallback labels", () => {
     const totalStrings = Object.keys(flattenStrings(en)).length;
     const maxFallbackStrings = Math.floor(totalStrings * 0.25);

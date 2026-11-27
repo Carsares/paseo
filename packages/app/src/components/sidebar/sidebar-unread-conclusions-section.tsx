@@ -61,7 +61,7 @@ export function SidebarUnreadConclusionsSection({
         attention: { kind: "reply", itemId: topic.itemId },
       });
     }
-    navigateToAgent({ serverId, workspaceId, agentId, asTab: true });
+    navigateToAgent({ serverId, workspaceId, agentId, asTab: true, subagentPreview: true });
   }, [firstUnread, onWorkspacePress]);
 
   if (!firstUnread) return null;

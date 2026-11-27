@@ -99,6 +99,7 @@ export function openSubagentFromTopic(input: OpenSubagentFromTopicInput): string
         workspaceKey,
         target: { kind: "agent", agentId: input.targetAgentId },
         location: input.location ?? "side",
+        subagentPreview: true,
         parentTabId: input.parentTabId,
       });
       if (tabId) {

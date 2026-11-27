@@ -861,6 +861,8 @@ export const ar: TranslationResources = {
         closeBelow: "إغلاق علامات التبويب أدناه",
         closeLeft: "بالقرب من اليسار",
         closeRight: "قريب من اليمين",
+        closeCompletedSubagents: "إغلاق علامات تبويب الوكلاء الفرعيين المكتملين",
+        keepPreview: "إبقاء علامة التبويب",
         closeOthers: "أغلق علامات التبويب الأخرى",
         moveToMain: "Move to main panel",
         moveToNewWorkspace: "نقل إلى مساحة عمل جديدة",

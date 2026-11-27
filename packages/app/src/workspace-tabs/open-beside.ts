@@ -1,3 +1,4 @@
+import { canReleaseSubagentTab, type WorkspaceSubagentTab } from "./subagent-preview";
 import { revealWorkspaceTab } from "./navigation";
 import type { OpenInSidePanePreferences } from "@/hooks/use-settings";
 import {
@@ -30,6 +31,8 @@ export interface OpenPreferredWorkspaceTargetInput extends OpenWorkspaceTargetIn
 
 interface OpenWorkspaceTargetAtLocationInput extends OpenWorkspaceTargetInput {
   location: WorkspaceTargetOpenLocation;
+  subagentPreview?: boolean;
+  keepSubagentTab?: boolean;
 }
 
 interface OpenPreferredWorkspacePreviewInput extends OpenPreferredWorkspaceTargetInput {
@@ -94,6 +97,7 @@ export function openPreferredWorkspaceTarget(
     workspaceKey: input.workspaceKey,
     target: input.target,
     location: input.preferences[input.source] ? "side" : "main",
+    subagentPreview: input.source === "subagents",
     parentTabId: input.parentTabId,
   });
 }
@@ -105,13 +109,21 @@ export function openWorkspaceTargetAtLocation(
   if (!input.workspaceKey) return null;
   const store = useWorkspaceLayoutStore.getState();
   const layout = store.layoutByWorkspace[input.workspaceKey];
-  const targetAlreadyExists = Boolean(
-    layout &&
-    collectAllTabs(layout.root).some((tab) => workspaceTabTargetsEqual(tab.target, input.target)),
+  const tabs: WorkspaceSubagentTab[] = layout ? collectAllTabs(layout.root) : [];
+  const targetAlreadyExists = tabs.some((tab) =>
+    workspaceTabTargetsEqual(tab.target, input.target),
+  );
+  const previewAlreadyExists = Boolean(
+    input.subagentPreview &&
+    canReleaseSubagentTab(input.workspaceKey, input.target) &&
+    tabs.some(
+      (tab) =>
+        tab.subagentPreview && canReleaseSubagentTab(input.workspaceKey!, tab.target, tab.tabId),
+    ),
   );
   const shouldOpenBeside = canOpenBeside() && input.location === "side";
   let placement: WorkspaceTabPlacement | undefined;
-  if (shouldOpenBeside && !targetAlreadyExists) {
+  if (shouldOpenBeside && !targetAlreadyExists && !previewAlreadyExists) {
     const paneId = store.ensureSidePane(input.workspaceKey);
     placement = paneId ? { mode: "prefer", paneId } : undefined;
   } else if (!shouldOpenBeside && layout && input.parentTabId) {
@@ -125,6 +137,8 @@ export function openWorkspaceTargetAtLocation(
       workspaceKey: input.workspaceKey,
       target: input.target,
       intent: "reveal",
+      subagentPreview: input.subagentPreview,
+      keepSubagentTab: input.keepSubagentTab,
       placement,
       parentTabId: input.parentTabId ?? undefined,
     }),
@@ -199,7 +213,7 @@ export function openPreferredWorkspacePreview(
 export function openWorkspaceTargetBeside(input: OpenWorkspaceTargetInput): string | null {
   if (!input.workspaceKey) return null;
   if (!canOpenBeside()) {
-    return openWorkspaceTargetAtLocation({ ...input, location: "main" });
+    return openWorkspaceTargetAtLocation({ ...input, location: "main", keepSubagentTab: true });
   }
   const store = useWorkspaceLayoutStore.getState();
   const paneId = store.ensureSidePane(input.workspaceKey);
@@ -209,6 +223,7 @@ export function openWorkspaceTargetBeside(input: OpenWorkspaceTargetInput): stri
       workspaceKey: input.workspaceKey,
       target: input.target,
       intent: "reveal",
+      keepSubagentTab: true,
       placement: paneId ? { mode: "pane", paneId } : undefined,
       parentTabId: input.parentTabId ?? undefined,
     }),

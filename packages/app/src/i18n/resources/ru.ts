@@ -868,6 +868,8 @@ export const ru: TranslationResources = {
         closeBelow: "Закрыть вкладки ниже",
         closeLeft: "Закрыть вкладки слева",
         closeRight: "Закрыть вкладки справа",
+        closeCompletedSubagents: "Закрыть вкладки завершённых подагентов",
+        keepPreview: "Сохранить вкладку",
         closeOthers: "Закрыть другие вкладки",
         moveToMain: "Переместить на основную панель",
         moveToNewWorkspace: "Переместить в новое рабочее пространство",

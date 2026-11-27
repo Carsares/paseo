@@ -209,8 +209,8 @@ export interface MessageInputProps {
    *  lives only in DEFAULT_CLIENT_SETTINGS. */
   defaultSendBehavior: "interrupt" | "steer" | "queue";
   sendShortcut: SendShortcut;
-  /** Callback for queue button when agent is running */
-  onQueue?: (payload: MessagePayload) => void;
+  /** Queues a message while the agent is running. Return false to keep the draft on rejection. */
+  onQueue?: (payload: MessagePayload) => boolean | void;
   /** Optional handler used when submit button is in loading state. */
   onSubmitLoadingPress?: () => void;
   /** Intercept key press events before default handling. Return true to prevent default. */
@@ -1048,7 +1048,7 @@ interface QueueMessageContext {
   value: string;
   attachments: ComposerAttachment[];
   cwd: string;
-  onQueue: ((payload: MessagePayload) => void) | undefined;
+  onQueue: MessageInputProps["onQueue"];
   replaceText: (text: string) => void;
   onMinimizeHeight: () => void;
   exitFullscreen: () => void;
@@ -1058,8 +1058,8 @@ function queueMessageImpl(ctx: QueueMessageContext): void {
   if (!ctx.onQueue) return;
   const trimmed = ctx.value.trim();
   if (!trimmed && ctx.attachments.length === 0) return;
+  if (ctx.onQueue({ text: trimmed, attachments: ctx.attachments, cwd: ctx.cwd }) === false) return;
   ctx.exitFullscreen();
-  ctx.onQueue({ text: trimmed, attachments: ctx.attachments, cwd: ctx.cwd });
   ctx.replaceText("");
   ctx.onMinimizeHeight();
 }
@@ -1182,7 +1182,7 @@ interface ResolvedMessageInputProps {
   isAgentRunning: boolean;
   defaultSendBehavior: "interrupt" | "steer" | "queue";
   sendShortcut: SendShortcut;
-  onQueue: ((payload: MessagePayload) => void) | undefined;
+  onQueue: MessageInputProps["onQueue"];
   onSubmitLoadingPress: (() => void) | undefined;
   onKeyPressCallback: ((event: ComposerKeyPressEvent) => boolean) | undefined;
   onSelectionChangeCallback: ((selection: { start: number; end: number }) => void) | undefined;
@@ -1569,16 +1569,23 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       (text: string, _meta: { requestId: string }) => {
         const autoSend = sendAfterTranscriptRef.current;
         sendAfterTranscriptRef.current = false;
+        const queueTranscript =
+          autoSend && defaultSendBehavior === "queue" && isAgentRunning ? onQueue : undefined;
         applyDictationTranscript(text, {
           value: valueRef.current,
           defaultSendBehavior,
           isAgentRunning,
           onQueue,
           onSubmit,
-          replaceText,
+          replaceText: queueTranscript
+            ? (next) => {
+                replaceText(next);
+                if (queueTranscript({ text: next, attachments, cwd }) !== false) replaceText("");
+              }
+            : replaceText,
           attachments,
           cwd,
-          autoSend,
+          autoSend: autoSend && !queueTranscript,
         });
       },
       [replaceText, onSubmit, onQueue, attachments, cwd, isAgentRunning, defaultSendBehavior],

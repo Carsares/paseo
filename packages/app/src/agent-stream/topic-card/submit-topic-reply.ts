@@ -107,7 +107,7 @@ async function sendLegacyQuotedTopicReply(input: {
     ? payload.attachments.filter((attachment) => attachment.kind !== "quote")
     : payload.attachments;
   const combinedAttachments = topicQuote.text ? [topicQuote, ...userQuotes] : userQuotes;
-  const quotedText = composePromptTextWithQuotes(payload.text, combinedAttachments);
+  const quotedText = composePromptTextWithQuotes(payload.text, combinedAttachments, "blockquote");
   const legacyWire = splitComposerAttachmentsForSubmit(combinedAttachments, { format });
   const imagesData = await encodeTopicImages(legacyWire.images);
   assertTopicReplyWritable(input.control);
@@ -146,7 +146,11 @@ async function submitBlockingDecisionReply(input: {
   clientMessageId: string;
 }): Promise<boolean> {
   assertTopicDecisionAttachments(input.payload.attachments);
-  const note = composePromptTextWithQuotes(input.payload.text, input.payload.attachments).trim();
+  const note = composePromptTextWithQuotes(
+    input.payload.text,
+    input.payload.attachments,
+    "blockquote",
+  ).trim();
   if (!note) return false;
   const response = await decideWorkspaceTopicOnHost({
     queryClient: input.queryClient,
@@ -277,7 +281,7 @@ function assertTopicReplyWritable(control?: TopicReplyControl) {
 function composeTopicReplyText(payload: MessagePayload, control?: TopicReplyControl) {
   const text = control?.burstQuotesInlined
     ? payload.text
-    : composePromptTextWithQuotes(payload.text, payload.attachments);
+    : composePromptTextWithQuotes(payload.text, payload.attachments, "blockquote");
   return text.trim();
 }
 

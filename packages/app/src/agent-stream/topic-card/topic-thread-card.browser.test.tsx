@@ -272,6 +272,21 @@ function observedBrowserCard(client: DaemonClient, topic: TopicUnit) {
   };
 }
 
+it("focuses the mounted desktop editor after quoting from a collapsed topic", async () => {
+  const topic = makeTopic();
+  renderBrowserCard(<TopicThreadCard {...browserCardProps} topic={topic} controlEnabled={false} />);
+  const editor = page.getByTestId("topic-inline-reply-input-task:T-100");
+  await expect.element(editor).not.toBeInTheDocument();
+  await page.getByTestId("topic-reports-toggle-task:T-100").click();
+  await page.getByTestId("topic-reply-quote-rep-1").click();
+  await expect.element(editor).toHaveFocus();
+  await userEvent.keyboard("Follow up");
+  await expect.element(editor).toHaveValue("Follow up");
+  await expect
+    .element(page.getByTestId("composer-quote-card"))
+    .toHaveTextContent("Found missing jitter in reconnect backoff.");
+});
+
 it("shows the current summary and same-run gaps, and opens each long conclusion separately", async () => {
   const topic = makeTopic();
   const original = topic.replies.find((reply) => reply.kind === "main_conclusion");
@@ -773,12 +788,35 @@ it.each([undefined, "read_only"] as const)(
       .mockReturnValueOnce(fresh.promise)
       .mockResolvedValueOnce(listResult(5))
       .mockResolvedValueOnce(listResult(6));
-    vi.spyOn(client, "resolveWorkspaceTopicControlTarget").mockResolvedValue({
-      requestId: "resolve",
-      result: { status: "denied" },
-    });
+    const verifyRecipient = vi
+      .spyOn(client, "resolveWorkspaceTopicControlTarget")
+      .mockResolvedValue({
+        requestId: "resolve",
+        result: {
+          status: "resolved",
+          scope: control.scope,
+          delegationId: "main-run",
+          recipient: browserTurn,
+          allowedIntents: ["queue"],
+          routeRevision: "verified",
+        },
+      });
     const ObservedCard = observedBrowserCard(client, topic);
     renderBrowserCard(<ObservedCard />);
+    const trigger = page.getByTestId("topic-inline-reply-trigger-task:T-100");
+    const editor = page.getByTestId("topic-inline-reply-input-task:T-100");
+    const sendButton = page.getByTestId("topic-inline-reply-send-task:T-100");
+    browserCardProps.onSubmitDesktopReply.mockClear();
+    await trigger.click();
+    await editor.fill("Draft while loading");
+    await expect.element(sendButton).toBeDisabled();
+    await expect
+      .element(
+        page.getByText("Sending to this topic is unavailable. You can keep editing your draft."),
+      )
+      .toBeVisible();
+    await userEvent.keyboard("{Control>}{Enter}{/Control}");
+    expect(browserCardProps.onSubmitDesktopReply).not.toHaveBeenCalled();
     act(() =>
       listener.snapshot({
         ...address,
@@ -791,8 +829,6 @@ it.each([undefined, "read_only"] as const)(
     await expect.element(page.getByText("Current host summary")).toBeVisible();
     expect(view.queryByTestId("permission-request-accept")).toBeNull();
     const expectReadOnlyCard = () => {
-      expect(view.queryByTestId("topic-inline-reply-trigger-task:T-100")).toBeNull();
-      expect(view.queryByTestId("topic-inline-reply-editor-task:T-100")).toBeNull();
       expect(view.queryByTestId("topic-flush-inbox-task:T-100")).toBeNull();
       expect(view.queryByTestId("topic-linked-todo-toggle-reconnect-todo")).toBeNull();
       expect(view.queryByRole("button", { name: "Check reconnect" })).toBeNull();
@@ -825,6 +861,14 @@ it.each([undefined, "read_only"] as const)(
     );
     await act(async () => stale.resolve(listResult(3)));
     expect(view.queryByText("Current host summary")).toBeNull();
+    await expect.element(editor).toHaveValue("Draft while loading");
+    await editor.fill("Draft during invalidation");
+    await expect.element(sendButton).toBeDisabled();
+
+    await page.getByTestId("topic-inline-reply-cancel-task:T-100").click();
+    await expect.element(editor).not.toBeInTheDocument();
+    await trigger.click();
+    await expect.element(editor).toHaveValue("Draft during invalidation");
 
     act(() =>
       listener.snapshot({ ...address, active: true, status: "ok", revision: 4, access: "write" }),
@@ -847,9 +891,12 @@ it.each([undefined, "read_only"] as const)(
     expect(editWithSummary.getByTestId("permission-request-action-approve-file").textContent).toBe(
       "Approve file edit",
     );
-    await page.getByTestId("topic-inline-reply-trigger-task:T-100").click();
-    const editor = page.getByTestId("topic-inline-reply-input-task:T-100");
-    await editor.fill("@main Keep this draft");
+    await expect.element(editor).toHaveValue("Draft during invalidation");
+    await expect.element(sendButton).toBeDisabled();
+    await page.getByRole("button", { name: /^Use recipient:/ }).click();
+    await expect.element(editor).toHaveValue("Draft during invalidation");
+    await expect.element(sendButton).toBeEnabled();
+    await editor.fill("Keep this recipient's draft");
     const flush = view.getByTestId("topic-flush-inbox-task:T-100");
     const complete = view.getByTestId("topic-linked-todo-toggle-reconnect-todo");
     expect(view.getByRole("button", { name: "Check reconnect" })).toBeTruthy();
@@ -881,19 +928,26 @@ it.each([undefined, "read_only"] as const)(
     expect(browserCardProps.onSubmitDesktopReply).not.toHaveBeenCalled();
     expect(view.queryByTestId("permission-request-accept")).toBeNull();
     expect(view.getByText("Current host summary").textContent).toBe("Current host summary");
+    await expect.element(editor).toHaveValue("Keep this recipient's draft");
+    await expect.element(sendButton).toBeDisabled();
+    await editor.fill("Edited while read only");
+    await userEvent.keyboard("{Control>}{Enter}{/Control}");
+    expect(browserCardProps.onSubmitDesktopReply).not.toHaveBeenCalled();
     await act(async () =>
       listener.snapshot({ ...address, active: true, status: "ok", revision: 6, access: "write" }),
     );
-    await expect.element(editor).toHaveValue("@main Keep this draft");
-    await page.getByTestId("topic-inline-reply-send-task:T-100").click();
+    await expect.element(editor).toHaveValue("Edited while read only");
+    await expect.element(sendButton).toBeEnabled();
+    await sendButton.click();
     expect(browserCardProps.onSubmitDesktopReply).toHaveBeenCalledExactlyOnceWith(
       topic,
-      "@main Keep this draft",
-      "main",
+      "Edited while read only",
+      "auto",
       expect.any(String),
       [],
-      expect.any(Object),
+      expect.objectContaining({ route: expect.objectContaining({ delegationId: "main-run" }) }),
     );
+    expect(verifyRecipient).toHaveBeenCalled();
     expect(view.getByTestId("permission-request-accept").textContent).toBe("Approve read");
     expect(list).toHaveBeenCalledTimes(5);
     expect(bootstrap).toHaveBeenCalledOnce();

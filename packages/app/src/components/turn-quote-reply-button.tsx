@@ -3,9 +3,9 @@ import { memo, useCallback, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
-import { extractReplyQuoteSummary, extractScopedWebSelection } from "@/agent-stream/reply-quote";
+import { extractScopedWebSelection } from "@/agent-stream/reply-quote";
 import { useComposerQuote, useQuoteTopicByRow } from "@/assistant-selection-copy/composer-quote";
-import { resolveSharedQuoteTopic } from "@/attachments/quote";
+import { resolveReplyQuoteSource } from "@/attachments/quote";
 import type { QuoteTopicSourceMetadata } from "@/attachments/types";
 import { ToolbarButton } from "@/components/ui/pane-content-toolbar";
 import { isNative, isWeb } from "@/constants/platform";
@@ -89,12 +89,12 @@ function readSelectedTopic(
     if (!rowId) return;
     rows.add(rowId);
   }
-  return resolveSharedQuoteTopic(Array.from(rows, resolveTopic));
+  return resolveReplyQuoteSource(Array.from(rows, resolveTopic));
 }
 
 /**
  * Quotes an assistant reply into the composer: the selected text when the reader selected some
- * of the reply (web), otherwise a short summary of the whole reply. Renders nothing where no
+ * of the reply (web), otherwise the full reply. Renders nothing where no
  * composer accepts quotes, such as read-only panels.
  */
 export const TurnQuoteReplyButton = memo(function TurnQuoteReplyButton({
@@ -147,12 +147,12 @@ export const TurnQuoteReplyButton = memo(function TurnQuoteReplyButton({
       );
       return;
     }
-    const quote = extractReplyQuoteSummary(getContent());
-    if (!quote) return;
+    const quote = getContent();
+    if (!quote.trim()) return;
     const label = t("message.actions.quoteReply");
     if (resolveTopic) {
-      const topic = resolveSharedQuoteTopic((messageIds ?? []).map(resolveTopic));
-      composerQuote.addQuote({ quote, label, ...topic }, SELECTED_QUOTE_OPTIONS);
+      const source = resolveReplyQuoteSource((messageIds ?? []).map(resolveTopic));
+      composerQuote.addQuote({ quote, label, ...source }, SELECTED_QUOTE_OPTIONS);
     } else {
       composerQuote.addQuote({ quote, label });
     }

@@ -1,3 +1,24 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { createElement } from "react";
+import { renderToString } from "react-dom/server";
+import { useBurstDraft } from "@/composer/burst/model";
+import { agentBurstScope } from "@/composer/submit";
+import { prepareWorkspaceTab } from "@/utils/prepare-workspace-tab";
+import { queryClient } from "@/data/query-client";
+import { APP_SETTINGS_QUERY_KEY } from "@/hooks/use-settings/storage";
+import {
+  buildDecisionRecoveryScope,
+  decisionRecoveryHydrated,
+  useDecisionRecoveryStore,
+  useDraftStore,
+} from "@/stores/draft-store";
+import { buildDraftStoreKey } from "@/stores/draft-keys";
+import { createMessageSubmissionWriter } from "@/composer/submission/writer";
+import {
+  openPreferredWorkspaceTarget,
+  openWorkspaceTargetBeside,
+} from "@/workspace-tabs/open-beside";
+import { openSubagentFromTopic } from "@/subagents/open-from-topic";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import {
   parentAddressLabels,
@@ -11,9 +32,13 @@ import {
   type WorkspaceAgentVisibility,
 } from "@/workspace-tabs/agent-visibility";
 import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
+import {
+  areSubagentDraftStoresHydrated,
+  subscribeToSubagentDraftHydration,
+} from "@/workspace-tabs/subagent-preview";
 import { selectSubagentsForParent } from "@/subagents/select";
 import { findPaneById, findPaneContainingTab } from "./workspace-layout-actions";
-import { useWorkspaceLayoutStore } from "./workspace-layout-store";
+import { createWorkspaceLayoutStore, useWorkspaceLayoutStore } from "./workspace-layout-store";
 import { useSessionStore, type Agent } from "./session-store";
 import { normalizeAgentSnapshot, projectAgentSnapshot } from "@/utils/agent-snapshots";
 
@@ -350,5 +375,323 @@ describe("workspace subagents integration", () => {
     expect(findPaneContainingTab(layout.root, tabId!)?.id).toBe(explorerSidebarPaneId);
     expect(findPaneById(layout.root, explorerSidebarPaneId!)?.hidden).toBeUndefined();
     expect(layout.focusedPaneId).toBe("main");
+  });
+  it("shares a preview across topic, track, and sidebar navigation and saves it after a send or split", async () => {
+    await useDraftStore.persist.rehydrate();
+    const workspaceKey = `${SERVER_ID}:${WORKSPACE_ID}`;
+    initializeAgents([
+      makeAgent({ id: "root" }),
+      ...["topic", "track", "sidebar", "sent", "split"].map((id) =>
+        makeAgent({ id, labels: parentAddressLabels({ serverId: SERVER_ID, agentId: "root" }) }),
+      ),
+    ]);
+    useSessionStore.getState().setHasHydratedAgents(SERVER_ID, true);
+    const store = useWorkspaceLayoutStore.getState();
+    store.setLayoutMode("split-panes");
+    const openTopic = (targetAgentId: string) =>
+      openSubagentFromTopic({
+        serverId: SERVER_ID,
+        workspaceId: WORKSPACE_ID,
+        targetAgentId,
+        mainAgentId: "root",
+        topicKey: "topic:test",
+        location: "side",
+      });
+    const durableTabIds = async () => {
+      const stored = await AsyncStorage.getItem("workspace-layout-state");
+      const root = JSON.parse(stored ?? "{}").state?.layoutByWorkspace?.[workspaceKey]?.root;
+      function collect(node: typeof root): string[] {
+        if (!node) return [];
+        return node.kind === "pane" ? node.pane.tabIds : node.group.children.flatMap(collect);
+      }
+      return collect(root);
+    };
+    const topic = openTopic("topic");
+    expect(topic).toBeTruthy();
+    expect(await durableTabIds()).not.toContain(topic);
+    const track = openPreferredWorkspaceTarget({
+      workspaceKey,
+      target: { kind: "agent", agentId: "track" },
+      source: "subagents",
+      preferences: {
+        subagents: false,
+        explorerFiles: false,
+        diffs: false,
+        chatFiles: false,
+        diffFiles: false,
+      },
+    });
+    expect(track).toBeTruthy();
+    expect(getWorkspaceAgentTabIds(workspaceKey)).toEqual([track]);
+    prepareWorkspaceTab(
+      {
+        serverId: SERVER_ID,
+        workspaceId: WORKSPACE_ID,
+        target: { kind: "agent", agentId: "sidebar" },
+        asTab: true,
+        subagentPreview: true,
+      },
+      { openTab: store.openTab },
+    );
+    expect(getWorkspaceAgentTabIds(workspaceKey)).toEqual(["agent_sidebar"]);
+    expect(await durableTabIds()).not.toContain("agent_sidebar");
+    const sent = openTopic("sent");
+    expect(getWorkspaceAgentTabIds(workspaceKey)).toEqual([sent]);
+    createMessageSubmissionWriter(SERVER_ID).accept("sent", "accepted");
+    expect(await durableTabIds()).toContain(sent);
+    const split = openTopic("split");
+    expect(await durableTabIds()).not.toContain(split);
+    expect(
+      openWorkspaceTargetBeside({ workspaceKey, target: { kind: "agent", agentId: "split" } }),
+    ).toBe(split);
+    expect(await durableTabIds()).toEqual(expect.arrayContaining([sent, split]));
+  });
+
+  it("gently prunes oldest restored tabs and protects work from both cleanup commands", async () => {
+    await useDraftStore.persist.rehydrate();
+    const workspaceKey = `${SERVER_ID}:${WORKSPACE_ID}`;
+    const protectedIds = [
+      "root",
+      "fixed",
+      "attachment",
+      "text",
+      "running",
+      "permission",
+      "focused",
+    ];
+    const childIds = [...protectedIds.slice(1), "old-1", "old-2", "recent", "manual"];
+    initializeAgents([
+      makeAgent({ id: "root" }),
+      ...childIds.map((id) =>
+        makeAgent({
+          id,
+          labels: parentAddressLabels({ serverId: SERVER_ID, agentId: "root" }),
+          status: id === "running" ? "running" : "idle",
+          attentionReason: id === "permission" ? "permission" : null,
+        }),
+      ),
+    ]);
+    useSessionStore.getState().setHasHydratedAgents(SERVER_ID, true);
+    const draftKey = (agentId: string) => buildDraftStoreKey({ serverId: SERVER_ID, agentId });
+    useDraftStore.getState().saveDraftInput({
+      draftKey: draftKey("attachment"),
+      draft: {
+        text: "",
+        attachments: [{ kind: "quote", id: "draft-quote", text: "unsent reference" }],
+      },
+    });
+    useDraftStore
+      .getState()
+      .saveDraftInput({ draftKey: draftKey("text"), draft: { text: "unsent", attachments: [] } });
+    const store = useWorkspaceLayoutStore.getState();
+    store.setLayoutMode("single-pane");
+    const open = (agentId: string) =>
+      store.openTab({ workspaceKey, target: { kind: "agent", agentId }, intent: "reveal" })!;
+    const tabs = Object.fromEntries(["root", ...childIds, "unknown"].map((id) => [id, open(id)]));
+    store.keepSubagentTab(workspaceKey, tabs.fixed);
+    store.focusTab(workspaceKey, tabs.focused);
+    const tabIds = () => getWorkspaceAgentTabIds(workspaceKey);
+    const snapshot = {
+      ...buildWorkspaceTabSnapshot({
+        agentVisibility: deriveVisibilityFromSession(),
+        agentsHydrated: true,
+        terminalsHydrated: false,
+        knownTerminalIds: [],
+        standaloneTerminalIds: [],
+        hasActivePendingTerminalCreate: false,
+        hasActivePendingDraftCreate: false,
+      }),
+      completedSubagentCleanup: { mainAgentId: "root" },
+    };
+    store.closeCompletedSubagentTabs(workspaceKey, "main", "root");
+    expect(tabIds()).toEqual(
+      expect.arrayContaining([...protectedIds, "unknown"].map((id) => tabs[id])),
+    );
+    for (const id of ["old-1", "old-2", "recent", "manual"]) open(id);
+    const recent = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10_000);
+    store.focusTab(workspaceKey, tabs["old-1"]);
+    store.focusTab(workspaceKey, tabs.focused);
+    recent.mockRestore();
+    store.reconcileTabs(workspaceKey, snapshot);
+    expect(tabIds()).toHaveLength(8);
+    expect(tabIds()).toEqual(
+      expect.arrayContaining([...protectedIds, "old-1"].map((id) => tabs[id])),
+    );
+    expect(
+      useSessionStore.getState().sessions[SERVER_ID].agents.get("old-2")?.archivedAt,
+    ).toBeNull();
+  });
+
+  it("waits for delayed approval drafts before reclaiming the oldest eligible restored tab", async () => {
+    await Promise.all([useDraftStore.persist.rehydrate(), decisionRecoveryHydrated]);
+    const workspaceKey = `${SERVER_ID}:${WORKSPACE_ID}`;
+    const decisionAgentId = "decision";
+    const eligibleOldest = "oldest-eligible";
+    const childIds = [
+      decisionAgentId,
+      eligibleOldest,
+      ...Array.from({ length: 6 }, (_, i) => `newer-${i}`),
+    ];
+    initializeAgents([
+      makeAgent({ id: "root" }),
+      ...childIds.map((id) =>
+        makeAgent({ id, labels: parentAddressLabels({ serverId: SERVER_ID, agentId: "root" }) }),
+      ),
+    ]);
+    useSessionStore.getState().setHasHydratedAgents(SERVER_ID, true);
+    const layout = createWorkspaceLayoutStore(undefined, {
+      getItem: () => null,
+      setItem: () => {},
+      removeItem: () => {},
+    }).getState();
+    layout.setLayoutMode("single-pane");
+    let selectedAt = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => ++selectedAt);
+    try {
+      for (const agentId of [...childIds, "root"]) {
+        layout.openTab({ workspaceKey, target: { kind: "agent", agentId }, intent: "reveal" });
+      }
+    } finally {
+      clock.mockRestore();
+    }
+    const tabIds = () =>
+      layout
+        .getWorkspaceTabs(workspaceKey)
+        .filter((tab) => tab.target.kind === "agent")
+        .map((tab) => tab.tabId);
+    const snapshot = {
+      ...buildWorkspaceTabSnapshot({
+        agentVisibility: deriveVisibilityFromSession(),
+        agentsHydrated: true,
+        terminalsHydrated: false,
+        knownTerminalIds: [],
+        standaloneTerminalIds: [],
+        hasActivePendingTerminalCreate: false,
+        hasActivePendingDraftCreate: false,
+      }),
+      completedSubagentCleanup: { mainAgentId: "root" },
+    };
+    const scope = buildDecisionRecoveryScope(SERVER_ID, WORKSPACE_ID, decisionAgentId);
+    const approval = {
+      recoveryId: "recover-approval",
+      topicKey: "topic:approval",
+      promptPreview: "Approval needed",
+      routeMode: "auto",
+      decisionContext: { kind: "task_blocking_question", question: "Approve?" },
+    };
+    const delayedRead = Promise.withResolvers<string>();
+    vi.mocked(AsyncStorage.getItem).mockImplementationOnce(() => delayedRead.promise);
+    const hydration = useDecisionRecoveryStore.persist.rehydrate();
+    const unsubscribe = subscribeToSubagentDraftHydration(() => {
+      if (areSubagentDraftStoresHydrated()) layout.reconcileTabs(workspaceKey, snapshot);
+    });
+    const originalTabs = tabIds();
+    try {
+      expect(areSubagentDraftStoresHydrated()).toBe(false);
+      expect(originalTabs).toHaveLength(9);
+      layout.reconcileTabs(workspaceKey, snapshot);
+      expect(tabIds()).toEqual(originalTabs);
+
+      delayedRead.resolve(
+        JSON.stringify({ state: { byScope: { [scope]: [approval] } }, version: 0 }),
+      );
+      await hydration;
+      expect(useDecisionRecoveryStore.getState().byScope[scope]).toEqual([approval]);
+      expect(tabIds()).toEqual(originalTabs.filter((tabId) => tabId !== `agent_${eligibleOldest}`));
+    } finally {
+      unsubscribe();
+      delayedRead.resolve(JSON.stringify({ state: { byScope: {} }, version: 0 }));
+      await hydration;
+      useDecisionRecoveryStore.getState().remove(scope, approval.recoveryId);
+    }
+  });
+
+  it("protects staged Burst drafts after the setting turns off and still reuses and reclaims clean sibling tabs", async () => {
+    await useDraftStore.persist.rehydrate();
+    const workspaceKey = `${SERVER_ID}:${WORKSPACE_ID}`;
+    const burstAgentId = "burst-draft";
+    const previewAgents = ["preview-one", "preview-two"];
+    const oldAgents = Array.from({ length: 7 }, (_, index) => `settled-${index}`);
+    initializeAgents([
+      makeAgent({ id: "root" }),
+      ...[burstAgentId, ...previewAgents, ...oldAgents].map((id) =>
+        makeAgent({ id, labels: parentAddressLabels({ serverId: SERVER_ID, agentId: "root" }) }),
+      ),
+    ]);
+    useSessionStore.getState().setHasHydratedAgents(SERVER_ID, true);
+    const actions: Pick<ReturnType<typeof useBurstDraft<never>>, "stage" | "reset">[] = [];
+    function BurstDraft() {
+      actions.push(useBurstDraft<never>(agentBurstScope(SERVER_ID, burstAgentId)));
+      return null;
+    }
+    renderToString(createElement(BurstDraft));
+    const draft = actions[0];
+    const previousSettings = queryClient.getQueryData(APP_SETTINGS_QUERY_KEY);
+    const layout = createWorkspaceLayoutStore(undefined, {
+      getItem: () => null,
+      setItem: () => {},
+      removeItem: () => {},
+    }).getState();
+    layout.setLayoutMode("single-pane");
+    const open = (agentId: string, subagentPreview = false) =>
+      layout.openTab({
+        workspaceKey,
+        target: { kind: "agent", agentId },
+        intent: "reveal",
+        subagentPreview,
+      })!;
+    const tabIds = () =>
+      layout
+        .getWorkspaceTabs(workspaceKey)
+        .filter((tab) => tab.target.kind === "agent")
+        .map((tab) => tab.tabId);
+
+    try {
+      queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, { burstDraftEnabled: true });
+      draft.stage({ text: "unsent second part", attachments: [] });
+      const previewOne = open(previewAgents[0], true);
+      expect(
+        layout.getWorkspaceTabs(workspaceKey).find((tab) => tab.tabId === previewOne),
+      ).toHaveProperty("subagentPreview", true);
+      queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, { burstDraftEnabled: false });
+      const root = open("root");
+      const burst = open(burstAgentId, true);
+      expect(
+        layout.getWorkspaceTabs(workspaceKey).find((tab) => tab.tabId === burst),
+      ).not.toHaveProperty("subagentPreview");
+      const previewTwo = open(previewAgents[1], true);
+      expect(tabIds()).toContain(burst);
+      expect(tabIds()).toContain(previewTwo);
+      expect(tabIds()).not.toContain(previewOne);
+
+      oldAgents.forEach((agentId) => open(agentId));
+      layout.focusTab(workspaceKey, root);
+      const snapshot = buildWorkspaceTabSnapshot({
+        agentVisibility: deriveVisibilityFromSession(),
+        agentsHydrated: true,
+        terminalsHydrated: false,
+        knownTerminalIds: [],
+        standaloneTerminalIds: [],
+        hasActivePendingTerminalCreate: false,
+        hasActivePendingDraftCreate: false,
+      });
+      layout.reconcileTabs(workspaceKey, {
+        ...snapshot,
+        completedSubagentCleanup: { mainAgentId: "root" },
+      });
+      expect(tabIds()).toHaveLength(8);
+      expect(tabIds()).toContain(burst);
+
+      layout.closeCompletedSubagentTabs(workspaceKey, "main", "root");
+      expect(tabIds()).toEqual(expect.arrayContaining([root, burst]));
+      expect(tabIds()).toHaveLength(2);
+    } finally {
+      draft.reset();
+      if (previousSettings === undefined) {
+        queryClient.removeQueries({ queryKey: APP_SETTINGS_QUERY_KEY, exact: true });
+      } else {
+        queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, previousSettings);
+      }
+    }
   });
 });

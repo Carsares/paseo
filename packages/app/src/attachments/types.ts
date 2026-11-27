@@ -108,6 +108,9 @@ export interface QuoteTopicSourceMetadata {
   rootMessageId?: string;
   taskId?: string;
   sourceMessageId?: string;
+  /** The known author of the quoted text, independent of the card label. */
+  sourceTitle?: string;
+  sourceAgentId?: string;
 }
 
 export interface QuoteComposerAttachment extends QuoteTopicSourceMetadata {

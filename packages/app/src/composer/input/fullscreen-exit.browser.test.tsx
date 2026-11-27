@@ -49,7 +49,7 @@ it("the native entry claims Escape until fullscreen closes", () => {
 
 interface BurstInputHarnessProps {
   stop?: () => void;
-  queue?: (payload: MessagePayload) => void;
+  queue?: (payload: MessagePayload) => boolean | void;
   send: (payload: MessagePayload) => void;
   attachments?: ComposerAttachment[];
   blocked?: boolean;
@@ -205,6 +205,32 @@ it("keeps desktop Stop and Send available after entering fullscreen", async () =
   expect(stop).toHaveBeenCalledTimes(1);
   await expect.element(fullscreen).not.toBeInTheDocument();
   await expect.element(stopButton).toBeVisible();
+});
+
+it("keeps the fullscreen draft and attachment when queueing fails and accepts a void retry", async () => {
+  await page.viewport(390, 720);
+  const text = "第一行\n保留待发送的内容";
+  const attachments: ComposerAttachment[] = [
+    { kind: "workspace_file", path: "src/keep.ts", selection: { kind: "whole_file" } },
+  ];
+  const queue = vi.fn<(payload: MessagePayload) => boolean | void>().mockReturnValueOnce(false);
+  const send = vi.fn();
+  const editingSession = new ComposerEditingSession();
+  editingSession.setFullscreen(true);
+  mountBurstInput({ stop: vi.fn(), queue, send, attachments, editingSession });
+  const editor = page.getByRole("textbox", { name: "Message agent..." });
+  const fullscreen = page.getByTestId("composer-fullscreen");
+  await editor.fill(text);
+  await fullscreen.getByRole("button", { name: "Send 1 part" }).click();
+  expect(queue).toHaveBeenCalledExactlyOnceWith({ text, attachments, cwd: "/" });
+  await expect.element(fullscreen).toBeVisible();
+  await expect.element(editor).toHaveValue(text);
+
+  await fullscreen.getByRole("button", { name: "Send 1 part" }).click();
+  expect(queue).toHaveBeenNthCalledWith(2, { text, attachments, cwd: "/" });
+  expect(send).not.toHaveBeenCalled();
+  await expect.element(fullscreen).not.toBeInTheDocument();
+  await expect.element(editor).toHaveValue("");
 });
 
 it("stores the fullscreen tail and its attachment without leaving the editor", async () => {

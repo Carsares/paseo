@@ -1,5 +1,5 @@
 import type { ComposerAttachment } from "@/attachments/types";
-import { composePromptTextWithQuotes } from "@/attachments/quote";
+import { composePromptTextWithQuotes, type QuotePromptFormat } from "@/attachments/quote";
 import type { BurstInput, BurstSegment } from "@/composer/burst/model";
 import type { ImageAttachment } from "@/composer/types";
 import {
@@ -51,6 +51,7 @@ interface SplitComposerAttachmentsOptions {
 }
 
 interface ComposerBurstPayloadOptions extends SplitComposerAttachmentsOptions {
+  quoteFormat?: QuotePromptFormat;
   /** Topic thread replies upload inline images and decode supported image files as image blocks. */
   profile?: "topic-thread";
 }
@@ -133,7 +134,7 @@ export function buildComposerBurstPayload<A extends ComposerAttachment>(
   if (parts.length <= 1) return singleBurstPayload(parts[0]);
 
   const deliveredParts = parts.flatMap((part) => {
-    const body = composePromptTextWithQuotes(part.text, part.attachments);
+    const body = composePromptTextWithQuotes(part.text, part.attachments, options.quoteFormat);
     const delivered = part.attachments.flatMap((attachment) => {
       const references = describeDeliveredAttachment(attachment, options);
       return references.length ? [{ attachment, references }] : [];

@@ -74,7 +74,7 @@ describe("computeWorkspaceTabLayout", () => {
 
     expect(result.closeButtonPolicy).toBe("all");
     expect(result.requiresHorizontalScrollFallback).toBe(false);
-    expect(result.items.map((item) => item.width)).toEqual([132, 102, 82]);
+    expect(result.items.map((item) => Math.round(item.width))).toEqual([132, 102, 82]);
     expect(result.items.every((item) => item.showLabel)).toBe(true);
   });
 
@@ -110,7 +110,7 @@ describe("computeWorkspaceTabLayout", () => {
     expect(result.items.every((item) => item.showLabel)).toBe(true);
   });
 
-  it("scrolls at natural widths rather than shrinking below the clickable minimum", () => {
+  it("holds desktop tabs at the same minimum width when scrolling starts", () => {
     const result = computeWorkspaceTabLayout({
       viewportWidth: 403,
       tabLabelWidths: [98, 98, 98, 98],
@@ -120,7 +120,7 @@ describe("computeWorkspaceTabLayout", () => {
 
     expect(result.closeButtonPolicy).toBe("all");
     expect(result.requiresHorizontalScrollFallback).toBe(true);
-    expect(result.items.map((item) => item.width)).toEqual([132, 132, 132, 132]);
+    expect(result.items.map((item) => item.width)).toEqual([64, 64, 64, 64]);
     expect(result.items.every((item) => item.showLabel)).toBe(true);
   });
 
@@ -224,25 +224,12 @@ describe("resolveWorkspaceTabChipBackdrop", () => {
   });
 });
 
-import { shouldUseCompactWorkspaceHeader } from "./workspace-tab-layout";
-it.each([
-  [349, true],
-  [499, true],
-  [500, false],
-  [800, false],
-])("workspace width %s selects compact=%s", (width, compact) => {
-  expect(shouldUseCompactWorkspaceHeader(width)).toBe(compact);
-});
-
-describe("desktop pane chrome", () => {
-  it("replaces the pane header and rail together at the pane width boundary", () => {
-    const full = ["workspace header", "pane tab rail"];
-    expect(selectWorkspaceChrome({ width: 440, compact: "pane dropdown", full })).toBe(
-      "pane dropdown",
-    );
-    expect(selectWorkspaceChrome({ width: 500, compact: "pane dropdown", full })).toBe(full);
-    expect(selectWorkspaceChrome({ width: null, compact: "pane dropdown", full })).toBe(full);
-  });
+it("uses the compact header only when the window breakpoint is compact", () => {
+  const full = ["workspace header", "pane tab rail"];
+  expect(selectWorkspaceChrome({ isCompact: false, compact: "pane dropdown", full })).toBe(full);
+  expect(selectWorkspaceChrome({ isCompact: true, compact: "pane dropdown", full })).toBe(
+    "pane dropdown",
+  );
 });
 
 it("gives the tab switcher a readable popover width independent of its 16pt count badge", () => {

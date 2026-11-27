@@ -1,9 +1,3 @@
-import { COMPACT_CONTENT_WIDTH } from "@/constants/layout";
-
-export function shouldUseCompactWorkspaceHeader(width: number): boolean {
-  return width < COMPACT_CONTENT_WIDTH;
-}
-
 export type WorkspaceTabCloseButtonPolicy = "all" | "none";
 
 export interface WorkspaceTabLayoutMetrics {
@@ -92,33 +86,28 @@ export function computeWorkspaceTabLayout(
   );
   const naturalTotalWidth = naturalWidths.reduce((total, width) => total + width, 0);
   const minimumTotalWidth = input.metrics.minTabWidth * tabCount;
-  // A row that scrolls has no reason to truncate: the tabs keep their natural widths and the
-  // viewport pans over them. Pointer layouts first shrink toward the clickable minimum and scroll
-  // only once even that does not fit; compact layouts skip the shrink.
+  // Desktop widths converge on the same minimum on either side of the scroll boundary.
+  // Touch layouts retain natural widths.
   const requiresHorizontalScrollFallback = input.compact
     ? naturalTotalWidth > availableTabsWidth
     : availableTabsWidth < minimumTotalWidth;
 
   let resolvedWidths = naturalWidths;
   if (
-    !requiresHorizontalScrollFallback &&
     !input.compact &&
-    naturalTotalWidth > availableTabsWidth
+    naturalTotalWidth > availableTabsWidth &&
+    naturalTotalWidth > minimumTotalWidth
   ) {
     const widthToRemove = naturalTotalWidth - availableTabsWidth;
     const shrinkCapacity = naturalTotalWidth - minimumTotalWidth;
-    const shrinkRatio = widthToRemove / shrinkCapacity;
+    const shrinkRatio = Math.min(1, widthToRemove / shrinkCapacity);
     resolvedWidths = naturalWidths.map(
       (width) => width - (width - input.metrics.minTabWidth) * shrinkRatio,
     );
   }
 
-  const roundedWidths = resolvedWidths.map((width) =>
-    Math.round(clamp(width, input.metrics.minTabWidth, input.metrics.maxTabWidth)),
-  );
-
   return {
-    items: roundedWidths.map((width) => ({
+    items: resolvedWidths.map((width) => ({
       width,
       showLabel: width > tabChromeWidth,
     })),
@@ -128,12 +117,11 @@ export function computeWorkspaceTabLayout(
 }
 
 export function selectWorkspaceChrome<Compact, Full>(input: {
-  width: number | null;
+  isCompact: boolean;
   compact: Compact;
   full: Full;
 }): Compact | Full {
-  const compact = input.width !== null && shouldUseCompactWorkspaceHeader(input.width);
-  return compact ? input.compact : input.full;
+  return input.isCompact ? input.compact : input.full;
 }
 
 // A count badge is only 16pt wide. Native popovers need a content width floor

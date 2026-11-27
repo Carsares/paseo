@@ -189,6 +189,20 @@ function topicMatchesJumpIntent(topic: TopicUnit, jump: TopicMessageJumpIntent):
  * `rootMessageId` so targets recorded before a topic bound to a task (`msg:<root>` -> `task:<id>`)
  * still resolve cleanly to the upgraded topic card.
  */
+export function compactTopicReplyDraftKey(
+  key: string,
+  target: Parameters<typeof scopeCompactReplyDraftKey>[1],
+  control: Parameters<typeof scopeCompactReplyDraftKey>[2],
+) {
+  return control &&
+    !target.decisionContext &&
+    target.routeMode === "auto" &&
+    !control.explicitDelegationId &&
+    !control.route
+    ? `${key}:unverified-recipient`
+    : scopeCompactReplyDraftKey(key, target, control);
+}
+
 export function topicMatchesScrollTarget(
   topic: TopicUnit,
   target: Pick<PendingTopicScrollTarget, "topicKey" | "taskId" | "rootMessageId">,
@@ -1430,7 +1444,7 @@ export const TopicStreamList = memo(function TopicStreamList({
       suggestedText?: string,
       control?: TopicReplyControl,
     ) => {
-      if (!writeGuardFor(topic)()) return;
+      if ((quote || suggestedText) && !writeGuardFor(topic)()) return;
       const active = useTopicStreamViewStore.getState().activeReplyTopicByAgentKey[agentKey];
       const target = {
         topicKey: topic.topicKey,
@@ -1439,7 +1453,7 @@ export const TopicStreamList = memo(function TopicStreamList({
         leadAgentId: topic.leadAgentId,
         leadServerId: topic.leadServerId,
         leadTitle: topic.leadTitle,
-        promptPreview: topic.rootPrompt.text.slice(0, 60),
+        promptPreview: topic.rootPrompt.text,
         routeMode:
           quote && active?.topicKey === topic.topicKey && !active.decisionContext
             ? active.routeMode
@@ -1448,7 +1462,7 @@ export const TopicStreamList = memo(function TopicStreamList({
       if ((quote || suggestedText) && isHandoffInputLocked(serverId, mainAgentId)) return;
       const draftKey =
         quote || suggestedText
-          ? scopeCompactReplyDraftKey(
+          ? compactTopicReplyDraftKey(
               resolveReplyComposerDraftKey({ serverId, workspaceId, agentId: mainAgentId, target }),
               target,
               control,

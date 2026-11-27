@@ -84,6 +84,8 @@ const WorkspaceTabStorageSchema = z.strictObject({
   tabId: z.string(),
   target: WorkspaceTabTargetStorageSchema,
   createdAt: z.number(),
+  keepSubagentTab: z.literal(true).optional(),
+  lastSelectedAt: z.number().optional(),
   state: z.json().optional(),
 });
 const SplitNodeStorageSchema: z.ZodType<SplitNode> = z.lazy(() =>

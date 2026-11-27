@@ -16,7 +16,7 @@ import type {
 } from "@getpaseo/protocol/messages";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, within } from "@testing-library/dom";
-import { act, type ReactNode, useMemo } from "react";
+import { act, type ReactNode, useLayoutEffect, useMemo } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { View } from "react-native";
 import { KeyboardProvider } from "react-native-keyboard-controller";
@@ -30,6 +30,13 @@ import {
 } from "@/agent-stream/chat-outline/geometry";
 import { TOPIC_VIEWPORT_AUTO_READ_MS } from "@/agent-stream/topic-card/use-topic-viewport-read";
 import { CHAT_COLUMN_RAIL_DATASET, ChatColumnRailSurface } from "@/chat-rail";
+import {
+  ComposerEditingScope,
+  ComposerEditingSessionsProvider,
+  WorkspaceComposerEditingSessionsProvider,
+  useComposerEditingSession,
+  type ComposerEditingSession,
+} from "@/composer/editing-session";
 import { CommandCenterProvider } from "@/command-center/provider";
 import { ToastProvider } from "@/contexts/toast-context";
 import { DiffDocumentWorkspaceCacheProvider } from "@/git/diff-document/workspace-cache";
@@ -394,6 +401,37 @@ function seedRewindWorkspace(
   }
 }
 
+function CaptureComposerSession({
+  capture,
+}: {
+  capture: (session: ComposerEditingSession) => void;
+}) {
+  const session = useComposerEditingSession("chat");
+  useLayoutEffect(() => capture(session), [capture, session]);
+  return null;
+}
+
+function TestAgentConversationPanel({
+  capture,
+}: {
+  capture?: (session: ComposerEditingSession) => void;
+}) {
+  if (!capture) return <AgentConversationPanel />;
+  return (
+    <ComposerEditingSessionsProvider>
+      <WorkspaceComposerEditingSessionsProvider
+        workspaceKey={pane.workspaceId}
+        tabIds={[pane.tabId]}
+      >
+        <ComposerEditingScope tabId={pane.tabId} targetKey={agentId}>
+          <CaptureComposerSession capture={capture} />
+          <AgentConversationPanel />
+        </ComposerEditingScope>
+      </WorkspaceComposerEditingSessionsProvider>
+    </ComposerEditingSessionsProvider>
+  );
+}
+
 async function mountTopicConversation(
   client: DaemonClient,
   hasTopics: boolean,
@@ -408,6 +446,7 @@ async function mountTopicConversation(
     chatOutline?: boolean;
     features?: ServerInfoStatusPayload["features"];
     sameTopicPrompt?: string;
+    captureEditingSession?: (session: ComposerEditingSession) => void;
     renderOpenedSpecialist?: boolean;
     jumpStore?: ReturnType<typeof createTopicMessageJumpStore>;
     renderTodoEditor?: boolean;
@@ -528,7 +567,7 @@ async function mountTopicConversation(
           <TopicMessageJumpProvider store={options?.jumpStore ?? createTopicMessageJumpStore()}>
             <TopicConversationNavigation showSpecialist={options?.renderOpenedSpecialist}>
               <ConversationPane paneHost={options?.paneHost}>
-                <AgentConversationPanel />
+                <TestAgentConversationPanel capture={options?.captureEditingSession} />
               </ConversationPane>
             </TopicConversationNavigation>
             {options?.renderTodoEditor ? <TodoEditorSheet /> : null}
@@ -1467,12 +1506,13 @@ it("keeps a compact topic draft and attachment while write access is revoked", a
     entry: null,
     error: null,
   });
-  const draftKey = buildTopicReplyDraftKey({
-    serverId,
-    workspaceId: pane.workspaceId,
-    agentId,
-    topicKey,
-  });
+  const draftKey =
+    buildTopicReplyDraftKey({
+      serverId,
+      workspaceId: pane.workspaceId,
+      agentId,
+      topicKey,
+    }) + ":unverified-recipient";
   useDraftStore.getState().saveDraftInput({
     draftKey,
     draft: {
@@ -1497,10 +1537,13 @@ it("keeps a compact topic draft and attachment while write access is revoked", a
   });
   await expect.element(page.getByText("Topic a", { exact: true })).toBeVisible();
   const trigger = page.getByTestId("topic-inline-reply-compact-msg:a");
-  await expect.element(trigger).not.toBeInTheDocument();
-
-  await act(async () => accessChange("write", true));
   await trigger.click();
+  const input = page.getByRole("textbox", { name: "Message agent..." });
+  await expect.element(input).toHaveValue("@main Keep this compact draft");
+  await expect
+    .element(page.getByRole("button", { name: "Send message", exact: true }))
+    .toBeDisabled();
+  await act(async () => accessChange("write", true));
   await expect
     .element(page.getByTestId("composer-file-attachment-pill"))
     .toHaveTextContent("kept.txt");
@@ -1508,11 +1551,19 @@ it("keeps a compact topic draft and attachment while write access is revoked", a
   await expect.element(sendButton).toBeEnabled();
 
   await act(async () => accessChange("read_only"));
-  await expect.element(trigger).not.toBeInTheDocument();
-  await expect.element(sendButton).not.toBeInTheDocument();
+  await expect.element(input).toBeEnabled();
+  await expect.element(sendButton).toBeDisabled();
+  await expect
+    .element(page.getByTestId("composer-error"))
+    .toHaveTextContent(i18n.t("topicWorkbench.control.writeUnavailable"));
+  await input.fill("@main Updated while read-only");
+  await userEvent.keyboard("{Control>}{Enter}{/Control}");
   expect(reply).not.toHaveBeenCalled();
-  expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe(
-    "@main Keep this compact draft",
+  await expect.element(input).toHaveValue("@main Updated while read-only");
+  await vi.waitFor(() =>
+    expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe(
+      "@main Updated while read-only",
+    ),
   );
 
   await act(async () => accessChange("write", true));
@@ -1524,13 +1575,78 @@ it("keeps a compact topic draft and attachment while write access is revoked", a
     expect(reply).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         topicKey,
-        text: "@main Keep this compact draft",
+        text: "@main Updated while read-only",
         routeMode: "main",
         attachments: [expect.objectContaining({ id: "kept" })],
       }),
     ),
   );
 });
+
+it.each([
+  { missingTopic: false, topicKey: "msg:a" },
+  { missingTopic: true, topicKey: "msg:b" },
+])(
+  "blocks compact approval sends while allowing edits (missing topic: $missingTopic)",
+  async ({ missingTopic, topicKey }) => {
+    const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+    const { accessChange } = mockTopicWriteAccess(client, "write");
+    const decide = vi.spyOn(client, "decideWorkspaceTopic");
+    const sendOrdinary = vi.spyOn(client, "sendAgentMessage");
+    await mountTopicConversation(client, true, 390, false, [], {
+      features: { workspaceTopicControlV1: true, workspaceButlerV1: true },
+    });
+    const target = {
+      topicKey,
+      rootMessageId: topicKey.slice(4),
+      promptPreview: "Approval topic",
+      routeMode: "auto",
+      decisionContext: {
+        kind: "task_blocking_question",
+        question: "第一行问题\n第二行问题",
+      },
+    } as const;
+    const draftKey = resolveReplyComposerDraftKey({
+      serverId,
+      workspaceId: pane.workspaceId,
+      agentId,
+      target,
+    });
+    const agentKey = buildTopicAgentKey(serverId, agentId);
+    try {
+      await act(async () =>
+        useTopicStreamViewStore.getState().setActiveReplyTopic(agentKey, target),
+      );
+      const input = page.getByRole("textbox", { name: "Message agent..." });
+      const send = page.getByRole("button", { name: "Send message", exact: true });
+      await input.fill("Approval draft");
+      if (!missingTopic) {
+        await expect.element(send).toBeEnabled();
+        await act(async () => accessChange("read_only"));
+      }
+      const context = page.getByTestId("compact-topic-reply-context");
+      await expect.element(context).toHaveTextContent("第一行问题 第二行问题");
+      await expect.element(send).toBeDisabled();
+      await expect.element(input).toBeEnabled();
+      await expect
+        .element(page.getByTestId("composer-error"))
+        .toHaveTextContent(i18n.t("topicWorkbench.control.writeUnavailable"));
+      await input.fill("Edited approval");
+      await userEvent.keyboard("{Control>}{Enter}{/Control}");
+      await expect.element(input).toHaveValue("Edited approval");
+      await vi.waitFor(() =>
+        expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe("Edited approval"),
+      );
+      expect(decide).not.toHaveBeenCalled();
+      expect(sendOrdinary).not.toHaveBeenCalled();
+      await context.getByTestId("compact-topic-reply-cancel").click();
+      await expect.element(context).not.toBeInTheDocument();
+      await expect.element(input).toHaveValue("");
+    } finally {
+      useDraftStore.getState().clearDraftInput({ draftKey, lifecycle: "abandoned" });
+    }
+  },
+);
 
 it("keeps compact reply tails with their recipients across burst toggles", async () => {
   const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
@@ -1629,230 +1745,103 @@ it("keeps compact reply tails with their recipients across burst toggles", async
   }
 });
 
-it.each(["compact reply", "composer quote"] as const)(
-  "sends a legacy topic %s individually with burst drafts enabled",
-  async (entryPoint) => {
-    const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
-    const topicKey = "msg:a";
-    const reply = vi.spyOn(client, "replyWorkspaceTopic").mockResolvedValue({
-      requestId: "reply",
-      workspaceId: pane.workspaceId,
-      topicKey,
-      routedTo: "main",
-      targetAgentId: agentId,
-      entry: null,
-      error: null,
-    });
-    const resolveRecipient = vi.spyOn(client, "resolveWorkspaceTopicControlTarget");
-    const settings = await mountTopicConversation(client, true, 390, false, [quoteAnswer]);
-    const input = page.getByRole("textbox", { name: "Message agent..." });
-    const send = page.getByRole("button", { name: "Send message", exact: true });
-    const storePart = page.getByTestId("composer-burst-store");
-    act(() => {
-      settings.setQueryData(APP_SETTINGS_QUERY_KEY, {
-        ...DEFAULT_APP_SETTINGS,
-        burstDraftEnabled: true,
-      });
-    });
-    if (entryPoint === "compact reply") {
-      await act(async () => {
-        useTopicStreamViewStore.getState().setExplicitControlRecipient(
-          buildTopicControlSelectionKey({
-            serverId,
-            workspaceId: pane.workspaceId,
-            mainAgentId: agentId,
-            topicKey,
-          }),
-          "saved-delegation-from-new-host",
-        );
-      });
-      await page.getByTestId(`topic-inline-reply-compact-${topicKey}`).click();
-    } else {
-      act(() => {
-        useDraftStore.getState().saveDraftInput({
-          draftKey: buildDraftStoreKey({ serverId, agentId }),
-          draft: {
-            text: "",
-            attachments: [
-              {
-                kind: "quote",
-                id: "legacy-topic-quote",
-                label: "Topic reference",
-                text: "Reference from topic A",
-                topicKey,
-                rootMessageId: "a",
-              },
-            ],
-          },
-        });
-      });
-      await expect
-        .element(page.getByTestId("composer-quote-destination"))
-        .toHaveTextContent("Reply to topic");
-    }
-
-    const text = "Legacy topic follow-up";
-    await input.fill(text);
-    await expect.element(storePart).not.toBeInTheDocument();
-    await send.click();
-    await vi.waitFor(() =>
-      expect(reply).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          topicKey,
-          rootMessageId: "a",
-          routeMode: "auto",
-          text: expect.stringContaining(text),
-        }),
-      ),
-    );
-    await expect.element(input).toHaveValue("");
-    expect(resolveRecipient).not.toHaveBeenCalled();
-  },
-);
-
-it("sends an ordinary box while the selected quoted box loses write access", async () => {
+it("sends a legacy explicit reply individually while ordinary burst drafts are enabled", async () => {
   const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
-  const { accessChange, scope, topicKey } = mockTopicWriteAccess(client, "write");
-  const ordinary = vi.spyOn(client, "sendAgentMessage").mockResolvedValue({});
-  const reply = vi.spyOn(client, "replyWorkspaceTopic").mockImplementation(async (request) => ({
+  const topicKey = "msg:a";
+  const reply = vi.spyOn(client, "replyWorkspaceTopic").mockResolvedValue({
     requestId: "reply",
-    workspaceId: scope.workspaceId,
+    workspaceId: pane.workspaceId,
     topicKey,
     routedTo: "main",
     targetAgentId: agentId,
+    entry: null,
     error: null,
-    entry: {
-      ...scope,
-      entryId: "quoted-reply",
-      topicKey,
-      rootMessageId: "a",
-      routedAgentId: agentId,
-      sourceMessageId: request.clientMessageId,
-      text: request.text,
-      role: "user_followup",
-      status: "queued",
-      seq: 1,
-      createdAt: "2026-04-20T00:00:00.000Z",
-      updatedAt: "2026-04-20T00:00:00.000Z",
-    },
-  }));
-  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
-    requestId: "anchors",
-    workspaceId: scope.workspaceId,
-    error: null,
-    entries: [],
-    anchors: [
-      {
-        ...scope,
-        topicKey,
-        rootMessageId: "a",
-        rootPromptText: "Topic a",
-        createdAt: "2026-04-20T00:00:00.000Z",
-        updatedAt: "2026-04-20T00:00:00.000Z",
-      },
-    ],
   });
-  const settings = await mountTopicConversation(client, true, 390, false, [], {
-    features: { workspaceTopicControlV1: true },
-  });
+  const resolveRecipient = vi.spyOn(client, "resolveWorkspaceTopicControlTarget");
+  const settings = await mountTopicConversation(client, true, 390);
   act(() => {
     settings.setQueryData(APP_SETTINGS_QUERY_KEY, {
       ...DEFAULT_APP_SETTINGS,
       burstDraftEnabled: true,
     });
+    useTopicStreamViewStore.getState().setExplicitControlRecipient(
+      buildTopicControlSelectionKey({
+        serverId,
+        workspaceId: pane.workspaceId,
+        mainAgentId: agentId,
+        topicKey,
+      }),
+      "saved-delegation-from-new-host",
+    );
   });
+  await page.getByTestId(`topic-inline-reply-compact-${topicKey}`).click();
   const input = page.getByRole("textbox", { name: "Message agent..." });
-  const storePart = page.getByTestId("composer-burst-store");
-  const tray = page.getByTestId("composer-burst-tray");
-  const send = page.getByRole("button", { name: "Send 1 part", exact: true });
-  const writeUnavailable = page.getByText(i18n.t("topicWorkbench.control.writeUnavailable"));
-  const ordinaryText = "Ordinary root draft";
-  const quotedText = "@main Quoted draft";
-  const draftKey = buildDraftStoreKey({ serverId, agentId });
-  const quote = {
-    kind: "quote" as const,
-    id: "quote-for-topic-a",
-    label: "Topic reference",
-    text: "Reference from topic A",
-    topicKey,
-    rootMessageId: "a",
-  };
-
-  await input.fill(ordinaryText);
-  await storePart.click();
-  await expect.element(tray.getByText(ordinaryText, { exact: true })).toBeVisible();
-  await act(async () => {
-    useDraftStore.getState().saveDraftInput({
-      draftKey,
-      draft: { text: quotedText, attachments: [quote] },
-    });
-  });
-  await expect
-    .element(page.getByTestId("composer-quote-destination"))
-    .toHaveTextContent("Reply to topic");
-  await input.fill(quotedText);
-  await storePart.click();
-  await expect.element(tray.getByRole("button", { name: quotedText, exact: true })).toBeVisible();
-  await expect.element(tray.getByText(quote.label, { exact: true })).toBeVisible();
-
-  await act(async () => accessChange("read_only"));
-  await expect.element(writeUnavailable).toBeVisible();
-  const ordinaryBox = tray.getByRole("button", { name: ordinaryText, exact: true });
-  await expect.element(ordinaryBox).toBeVisible();
-  await send.click();
-  await expect
-    .element(page.getByTestId("composer-error"))
-    .toHaveTextContent(i18n.t("topicWorkbench.control.targetChanged"));
-  expect(reply).not.toHaveBeenCalled();
-  expect(ordinary).not.toHaveBeenCalled();
-  await expect.element(tray.getByText(quote.label, { exact: true })).toBeVisible();
-
-  await ordinaryBox.click();
-  await expect.element(tray.getByText(quote.label, { exact: true })).not.toBeInTheDocument();
-  await send.click();
-  await vi.waitFor(() =>
-    expect(ordinary).toHaveBeenCalledExactlyOnceWith(
-      agentId,
-      ordinaryText,
-      expect.objectContaining({ messageId: expect.any(String) }),
-    ),
-  );
-  expect(reply).not.toHaveBeenCalled();
-  await expect.element(ordinaryBox).not.toBeInTheDocument();
-  await expect.element(tray.getByText(quotedText, { exact: true })).toBeVisible();
-  await expect.element(tray.getByText(quote.label, { exact: true })).toBeVisible();
-  await expect.element(writeUnavailable).toBeVisible();
-
-  await act(async () => accessChange("write", true));
-  await expect.element(writeUnavailable).not.toBeInTheDocument();
-  await send.click();
+  await input.fill("Legacy topic follow-up");
+  await expect.element(page.getByTestId("composer-burst-store")).not.toBeInTheDocument();
+  await page.getByRole("button", { name: "Send message", exact: true }).click();
   await vi.waitFor(() =>
     expect(reply).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         topicKey,
-        routeMode: "main",
-        text: expect.stringMatching(/> Reference from topic A\n\n@main Quoted draft$/),
+        rootMessageId: "a",
+        routeMode: "auto",
+        text: "Legacy topic follow-up",
       }),
     ),
   );
-  await expect.element(tray.getByText(quotedText, { exact: true })).not.toBeInTheDocument();
+  await expect.element(input).toHaveValue("");
+  expect(resolveRecipient).not.toHaveBeenCalled();
+});
 
-  await act(async () => {
-    useDraftStore.getState().saveDraftInput({
-      draftKey,
-      draft: { text: "Unstaged quoted draft", attachments: [quote] },
+it("keeps ordinary quotes and text in one send, across a topic authority loss and burst toggle", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const { accessChange, topicKey } = mockTopicWriteAccess(client, "write");
+  const ordinary = vi.spyOn(client, "sendAgentMessage").mockResolvedValue({});
+  const reply = vi.spyOn(client, "replyWorkspaceTopic");
+  const settings = await mountTopicConversation(client, true, 390, false, [], {
+    features: { workspaceTopicControlV1: true },
+  });
+  const setBurst = (burstDraftEnabled: boolean) =>
+    act(async () => {
+      settings.setQueryData(APP_SETTINGS_QUERY_KEY, { ...DEFAULT_APP_SETTINGS, burstDraftEnabled });
     });
+  await setBurst(true);
+  const input = page.getByRole("textbox", { name: "Message agent..." });
+  const storePart = page.getByTestId("composer-burst-store");
+  const tray = page.getByTestId("composer-burst-tray");
+  const draftKey = buildDraftStoreKey({ serverId, agentId });
+  const quote = {
+    kind: "quote" as const,
+    id: "quote-for-topic-a",
+    label: "参考\n来源",
+    text: "第一行\n第二行\n第三行",
+    topicKey,
+    rootMessageId: "a",
+  };
+  await input.fill("Ordinary first part");
+  await storePart.click();
+  await expect.element(tray.getByText("Ordinary first part", { exact: true })).toBeVisible();
+  await act(async () => accessChange("read_only"));
+  await setBurst(false);
+  await act(async () => {
+    useDraftStore
+      .getState()
+      .saveDraftInput({ draftKey, draft: { text: "", attachments: [quote] } });
   });
   await expect
-    .element(page.getByTestId("composer-quote-destination"))
-    .toHaveTextContent("Reply to topic");
-  await act(async () => accessChange("read_only"));
-  await expect.element(input).not.toBeInTheDocument();
-  expect(useDraftStore.getState().getDraftInput(draftKey)).toEqual({
-    text: "Unstaged quoted draft",
-    attachments: [quote],
+    .element(page.getByTestId("composer-quote-card"))
+    .toHaveTextContent("第一行 第二行 第三行");
+  await input.fill("Ordinary last part");
+  await setBurst(true);
+  await page.getByRole("button", { name: "Send 2 parts", exact: true }).click();
+  await vi.waitFor(() => {
+    expect(ordinary).toHaveBeenCalledOnce();
+    const sent = ordinary.mock.calls[0];
+    expect(sent[0]).toBe(agentId);
+    expect(sent[1]).toContain("Ordinary first part");
+    expect(sent[1]).toContain("> 第一行\n> 第二行\n> 第三行\n\nOrdinary last part");
   });
-  act(() => useDraftStore.getState().clearDraftInput({ draftKey, lifecycle: "abandoned" }));
+  expect(reply).not.toHaveBeenCalled();
 });
 
 it.each(["accepted", "rejected"] as const)(
@@ -1985,12 +1974,133 @@ async function quoteTimelinePassage() {
   act(() => fireEvent.click(quote.element()));
 }
 
-it.each([
-  { bothAttributed: false, destination: "Send to Main as a new conversation" },
-  { bothAttributed: true, destination: "Reply to topic: Browser persistence" },
-])(
-  "sends a Timeline range to the displayed destination ($destination)",
-  async ({ bothAttributed, destination }) => {
+it("quotes the source report intact and can remove it in the narrow fullscreen composer", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const ordinary = vi.spyOn(client, "sendAgentMessage").mockResolvedValue({});
+  const reply = vi.spyOn(client, "replyWorkspaceTopic");
+  const body = `第一行：${"很长的中文原文".repeat(100)}\n\n第二行\n最后一行`;
+  const report: StreamItem = {
+    kind: "tool_call",
+    id: "chinese-report",
+    turnId: "report-turn",
+    timestamp: new Date("2026-04-20T00:01:00.000Z"),
+    timelineCursor: { epoch: "browser-epoch", seq: 2 },
+    payload: {
+      source: "agent",
+      data: {
+        provider: "codex",
+        callId: "chinese-report",
+        name: "agent_message",
+        status: "completed",
+        error: null,
+        detail: { type: "unknown", input: null, output: null },
+        agentMessage: {
+          event: "message",
+          sender: { id: "child", title: "评审\n报告" },
+          reportStatus: "completed",
+          rootMessageId: "a",
+          text: body,
+        },
+      },
+    },
+  };
+  let editor: ComposerEditingSession | undefined;
+  await mountTopicConversation(client, true, 390, false, [report], {
+    captureEditingSession: (session) => {
+      editor = session;
+    },
+  });
+  await page.getByTestId("topic-stream-mode-timeline").click();
+  const quote = page.getByTestId("agent-source-quote");
+  await quote.click();
+  const card = page.getByTestId("composer-quote-card");
+  const remove = card.getByTestId("composer-quote-card-remove");
+  await expect.element(card).toHaveTextContent("最后一行");
+  await expect.element(remove).toBeVisible();
+  const draftKey = buildDraftStoreKey({ serverId, agentId });
+  await vi.waitFor(() =>
+    expect(useDraftStore.getState().getDraftInput(draftKey)?.attachments).toEqual([
+      expect.objectContaining({ text: body, topicKey: "msg:a", rootMessageId: "a" }),
+    ]),
+  );
+  const input = page.getByRole("textbox", { name: "Message agent..." });
+  const draftText = "主控草稿第一行\n主控草稿第二行\n主控草稿第三行\n主控草稿第四行";
+  await input.fill(draftText);
+  act(() => editor!.setFullscreen(true));
+  await expect.element(page.getByTestId("composer-fullscreen")).toBeVisible();
+  const cardBounds = card.element().getBoundingClientRect();
+  const removeBounds = remove.element().getBoundingClientRect();
+  expect(cardBounds.height).toBeLessThanOrEqual(removeBounds.height + 2);
+  expect(removeBounds.right).toBeLessThanOrEqual(cardBounds.right);
+  await remove.click();
+  await expect.element(card).not.toBeInTheDocument();
+  await expect.element(input).toHaveValue(draftText);
+  await page.getByRole("button", { name: "Exit fullscreen" }).click();
+  await quote.click();
+  await page.getByRole("button", { name: "Send message", exact: true }).click();
+  await vi.waitFor(() => {
+    expect(ordinary).toHaveBeenCalledOnce();
+    expect(ordinary.mock.calls[0][1]).toBe(
+      '> Quoted source (context only): {"topicKey":"msg:a","rootMessageId":"a","label":"评审\\n报告"}\n>\n' +
+        body
+          .split("\n")
+          .map((line) => (line ? `> ${line}` : ">"))
+          .join("\n") +
+        `\n\n${draftText}`,
+    );
+  });
+  expect(reply).not.toHaveBeenCalled();
+});
+
+it("cancels a narrow fullscreen topic reply and preserves both drafts", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const reply = vi.spyOn(client, "replyWorkspaceTopic");
+  const title = `多行话题标题\n${"很长的话题预览".repeat(100)}\n结束`;
+  let editor: ComposerEditingSession | undefined;
+  await mountTopicConversation(client, true, 390, false, [], {
+    sameTopicPrompt: title,
+    captureEditingSession: (session) => {
+      editor = session;
+    },
+  });
+  const input = page.getByRole("textbox", { name: "Message agent..." });
+  const rootText = "主控原有草稿";
+  const replyText = "话题专用第一行\n话题专用第二行\n话题专用第三行\n话题专用第四行";
+  await input.fill(rootText);
+  const replyTrigger = page.getByTestId("topic-inline-reply-compact-msg:a");
+  await replyTrigger.click();
+  await input.fill(replyText);
+  act(() => editor!.setFullscreen(true));
+  const context = page.getByTestId("compact-topic-reply-context");
+  const cancel = context.getByTestId("compact-topic-reply-cancel");
+  await expect.element(cancel).toBeVisible();
+  const bounds = context.element().getBoundingClientRect();
+  expect(bounds.height).toBeLessThanOrEqual(cancel.element().getBoundingClientRect().height + 2);
+  expect(cancel.element().getBoundingClientRect().right).toBeLessThanOrEqual(bounds.right);
+  await cancel.click();
+  await expect.element(context).not.toBeInTheDocument();
+  await expect.element(input).toHaveValue(rootText);
+  const exit = page.getByRole("button", { name: "Exit fullscreen" });
+  await exit.click();
+  await replyTrigger.click();
+  await expect.element(input).toHaveValue(replyText);
+  expect(reply).not.toHaveBeenCalled();
+  for (const draftKey of [
+    buildDraftStoreKey({ serverId, agentId }),
+    buildTopicReplyDraftKey({
+      serverId,
+      workspaceId: pane.workspaceId,
+      agentId,
+      topicKey: "msg:a",
+    }),
+  ]) {
+    useDraftStore.getState().clearDraftInput({ draftKey, lifecycle: "abandoned" });
+  }
+});
+
+it.each([false, true])(
+  "sends the Timeline range to Main even when both messages identify one topic (%s)",
+  async (bothAttributed) => {
     const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
     const ordinary = vi.spyOn(client, "sendAgentMessage").mockResolvedValue({});
     const reply = vi.spyOn(client, "replyWorkspaceTopic").mockResolvedValue({
@@ -2028,7 +2138,7 @@ it.each([
       ...quoteAnswer,
       ...topic,
       turnId: "quote-range",
-      text: "First result from Topic B.",
+      text: "话题 B 的完整首行。",
     };
     const second = {
       ...quoteAnswer,
@@ -2037,7 +2147,7 @@ it.each([
       messageId: "quote-second",
       turnId: first.turnId,
       timelineCursor: { ...quoteAnswer.timelineCursor, seq: 3 },
-      text: "Second result in the same turn.",
+      text: "同一轮的第二行。",
     };
     await mountTopicConversation(client, true, 1000, false, [first, second]);
     await userEvent.click(page.getByTestId("topic-stream-mode-timeline"));
@@ -2063,40 +2173,28 @@ it.each([
         selection.removeAllRanges();
         fireEvent.click(quote.element());
       });
-      await expect
-        .element(page.getByTestId("composer-quote-destination"))
-        .toHaveTextContent(destination);
-      if (bothAttributed) {
-        await expect
-          .element(page.getByTestId("composer-quote-destination"))
-          .toHaveTextContent("Lead: Lin");
-      }
+      await expect.element(page.getByTestId("composer-quote-card")).toHaveTextContent(first.text);
+      const attachment = useDraftStore
+        .getState()
+        .getDraftInput(buildDraftStoreKey({ serverId, agentId }))?.attachments[0];
+      expect(attachment).toEqual(
+        expect.objectContaining({
+          kind: "quote",
+          text: quotedText,
+          ...(bothAttributed ? topic : {}),
+        }),
+      );
       await page.getByRole("textbox").fill("Please compare these results.");
       await userEvent.click(page.getByRole("button", { name: "Send message", exact: true }));
-      if (bothAttributed) {
-        await vi.waitFor(() =>
-          expect(reply).toHaveBeenCalledExactlyOnceWith(
-            expect.objectContaining({
-              topicKey: "msg:b",
-              rootMessageId: "b",
-              text: expect.stringContaining("Please compare these results."),
-            }),
-          ),
-        );
-        expect(ordinary).not.toHaveBeenCalled();
-      } else {
-        await vi.waitFor(() =>
-          expect(ordinary).toHaveBeenCalledExactlyOnceWith(
-            agentId,
-            expect.stringContaining("Please compare these results."),
-            expect.any(Object),
-          ),
-        );
-        expect(reply).not.toHaveBeenCalled();
-      }
-      const sentPrompt = bothAttributed
-        ? reply.mock.calls[0]?.[0].text
-        : ordinary.mock.calls[0]?.[1];
+      await vi.waitFor(() =>
+        expect(ordinary).toHaveBeenCalledExactlyOnceWith(
+          agentId,
+          expect.stringContaining("Please compare these results."),
+          expect.any(Object),
+        ),
+      );
+      expect(reply).not.toHaveBeenCalled();
+      const sentPrompt = ordinary.mock.calls[0]?.[1];
       expect(quotedText).toContain(first.text);
       expect(quotedText).toContain(second.text);
       expect(sentPrompt).toContain(first.text);
@@ -2221,6 +2319,436 @@ it("keeps the side chat quote on the Main composer reached through the asTab fal
     useDraftStore.getState().clearDraftInput({ draftKey, lifecycle: "abandoned" });
   }
 });
+
+it.each(["turn-quote-reply", "agent-source-quote"] as const)(
+  "sends the side chat's %s through the ordinary Main composer",
+  async (quoteButton) => {
+    const sourceAgentId = "main-source";
+    const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+    const send = vi.spyOn(client, "sendAgentMessage").mockResolvedValue({});
+    const reply = vi.spyOn(client, "replyWorkspaceTopic");
+    const navigate = vi.mocked(navigateToWorkspace).mockClear().mockReturnValue("/workspace");
+    const target = {
+      topicKey: "msg:source",
+      routeMode: "main" as const,
+      promptPreview: "Source topic",
+    };
+    const sourceKey = buildTopicAgentKey(serverId, sourceAgentId);
+    const draftKey = resolveReplyComposerDraftKey({
+      serverId,
+      workspaceId: pane.workspaceId,
+      agentId: sourceAgentId,
+      target,
+    });
+    const ordinaryKey = buildDraftStoreKey({ serverId, agentId: sourceAgentId });
+    const drafts = useDraftStore.getState();
+    const body = "侧聊原文第一行\n\n第二行\n完整结尾";
+    const answer = {
+      ...quoteAnswer,
+      text: body,
+      turnId: "side-turn",
+      topicKey: "msg:b",
+      rootMessageId: "b",
+    };
+    const report: StreamItem = {
+      kind: "tool_call",
+      id: "side-report",
+      turnId: "side-report-turn",
+      timestamp: quoteAnswer.timestamp,
+      timelineCursor: { epoch: "browser-epoch", seq: 3 },
+      payload: {
+        source: "agent",
+        data: {
+          provider: "codex",
+          callId: "side-report",
+          name: "agent_message",
+          status: "completed",
+          error: null,
+          detail: { type: "unknown", input: null, output: null },
+          agentMessage: {
+            event: "message",
+            sender: { id: "side-specialist", title: "侧聊报告" },
+            reportStatus: "completed",
+            rootMessageId: "b",
+            text: body,
+          },
+        },
+      },
+    };
+    const explicitDraft = { text: "Already selected topic draft", attachments: [] };
+    drafts.saveDraftInput({ draftKey, draft: explicitDraft });
+    drafts.saveDraftInput({
+      draftKey: ordinaryKey,
+      draft: { text: "Compare this", attachments: [] },
+    });
+    try {
+      const settings = await mountTopicConversation(client, true, 390, false, [answer, report], {
+        sideChatSourceId: sourceAgentId,
+      });
+      act(() => {
+        useTopicStreamViewStore.getState().setActiveReplyTopic(sourceKey, target);
+      });
+      await page.getByTestId(quoteButton).click();
+      await vi.waitFor(() =>
+        expect(navigate).toHaveBeenCalledExactlyOnceWith({
+          serverId,
+          workspaceId: pane.workspaceId,
+          target: { kind: "agent", agentId: sourceAgentId },
+          asTab: true,
+        }),
+      );
+      expect(useTopicStreamViewStore.getState().activeReplyTopicByAgentKey[sourceKey]).toBeNull();
+      expect(drafts.getDraftInput(draftKey)).toEqual(explicitDraft);
+      expect(drafts.getDraftInput(ordinaryKey)?.attachments).toEqual([
+        expect.objectContaining({ text: body, topicKey: "msg:b", rootMessageId: "b" }),
+      ]);
+
+      const mainPane = specialistPaneValue(pane, pane.host, "side-source-tab", {
+        kind: "agent",
+        agentId: sourceAgentId,
+      });
+      await act(async () => {
+        store.applyAgentTimelineResponseState(serverId, sourceAgentId, {
+          items: [],
+          head: [],
+          range: null,
+          older: "none",
+          newer: false,
+          synchronized: true,
+          acknowledgedClientMessageIds: [],
+        });
+        root.render(
+          <QueryClientProvider client={settings}>
+            <ConversationShell>
+              <ConversationPane paneValue={mainPane}>
+                <AgentConversationPanel />
+              </ConversationPane>
+            </ConversationShell>
+          </QueryClientProvider>,
+        );
+      });
+      await expect.element(page.getByRole("textbox")).toHaveValue("Compare this");
+      await page.getByRole("button", { name: "Send message", exact: true }).click();
+      await vi.waitFor(() =>
+        expect(send).toHaveBeenCalledExactlyOnceWith(
+          sourceAgentId,
+          `> Quoted source (context only): ${JSON.stringify({
+            topicKey: "msg:b",
+            rootMessageId: "b",
+            ...(quoteButton === "turn-quote-reply" ? { sourceMessageId: "quote-answer" } : {}),
+            label: quoteButton === "turn-quote-reply" ? "Quote reply" : "侧聊报告",
+          })}\n>\n> 侧聊原文第一行\n>\n> 第二行\n> 完整结尾\n\nCompare this`,
+          expect.objectContaining({ attachments: [] }),
+        ),
+      );
+      expect(reply).not.toHaveBeenCalled();
+      expect(drafts.getDraftInput(draftKey)).toEqual(explicitDraft);
+    } finally {
+      navigate.mockRestore();
+      useTopicStreamViewStore.getState().setActiveReplyTopic(sourceKey, null);
+      for (const key of [draftKey, ordinaryKey])
+        drafts.clearDraftInput({ draftKey: key, lifecycle: "abandoned" });
+    }
+  },
+);
+
+function quoteReport(
+  sender: { id: string; title?: string },
+  turnId: string,
+  seq: number,
+  text: string,
+): StreamItem {
+  return {
+    kind: "tool_call",
+    id: `rendered-report-${sender.id}`,
+    turnId,
+    timestamp: quoteAnswer.timestamp,
+    timelineCursor: { ...quoteAnswer.timelineCursor, seq },
+    payload: {
+      source: "agent",
+      data: {
+        provider: "codex",
+        callId: `paseo-agent-message:report-${sender.id}`,
+        name: "agent_message",
+        status: "completed",
+        error: null,
+        detail: { type: "unknown", input: null, output: null },
+        agentMessage: { event: "message", sender, reportStatus: "completed", text },
+      },
+    },
+  };
+}
+
+function readQuotedPrompt(prompt: string) {
+  const sources: Array<Record<string, unknown>> = [];
+  const text = prompt.replace(/^> Quoted source \(context only\): (.+)$/gm, (_, json: string) => {
+    sources.push(JSON.parse(json));
+    return "> Quoted source (context only): [metadata]";
+  });
+  return { text, sources };
+}
+
+function expectedQuotedBlock(body: string) {
+  return [
+    "> Quoted source (context only): [metadata]",
+    ">",
+    ...body.split("\n").map((line) => (line ? `> ${line}` : ">")),
+  ].join("\n");
+}
+
+it.each([
+  ["report header", "single"],
+  ["report header", "burst"],
+  ["turn footer", "single"],
+  ["turn footer", "burst"],
+] as const)("sends no-topic %s quotes intact in %s mode", async (entry, sendMode) => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const send = vi.spyOn(client, "sendAgentMessage").mockResolvedValue({});
+  const reply = vi.spyOn(client, "replyWorkspaceTopic");
+  const senders = [
+    { id: "nora-reviewer", title: "Nora Reviewer" },
+    { id: "mei-verifier-without-a-title" },
+  ] as const;
+  const parentTitle = "Workspace Main";
+  const reportEntry = entry === "report header";
+  const paragraph = "Preserve the complete report. ".repeat(8).trimEnd();
+  const fence = "```";
+  const reportBody = `${fence}txt\n${paragraph}\n\nFinal line.\n${fence}`;
+  const parentBody = `**Main conclusion**\n\n${paragraph}\nFinal line.`;
+  const items = senders.flatMap<StreamItem>((sender, index) => {
+    const turnId = `turn-${index}`;
+    const report = quoteReport(
+      sender,
+      turnId,
+      index * 2 + 1,
+      `Report to parent (completed):\n\n${reportBody}`,
+    );
+    if (reportEntry) return [report];
+    return [
+      report,
+      {
+        ...quoteAnswer,
+        id: `parent-row-${index}`,
+        messageId: `parent-reply-${index}`,
+        turnId,
+        text: index === 0 ? parentBody : quoteAnswer.text,
+        timelineCursor: { ...quoteAnswer.timelineCursor, seq: index * 2 + 2 },
+      },
+    ];
+  });
+  const settings = await mountTopicConversation(client, false, 390, false, items);
+  await act(async () => {
+    store.setAgents(serverId, (agents) =>
+      new Map(agents).set(agentId, {
+        ...agents.get(agentId)!,
+        title: parentTitle,
+      }),
+    );
+    settings.setQueryData(APP_SETTINGS_QUERY_KEY, {
+      ...DEFAULT_APP_SETTINGS,
+      burstDraftEnabled: sendMode === "burst",
+    });
+  });
+  await page.getByTestId("topic-stream-mode-timeline").click();
+
+  const clickQuote = async (index: number) => {
+    if (reportEntry) {
+      await page.getByTestId("agent-source-quote").nth(index).click();
+      return;
+    }
+    const quote = page.getByTestId("turn-quote-reply").nth(index);
+    if (index === 0) {
+      await quote.click();
+      return;
+    }
+    const row = page.getByText(quoteAnswer.text, { exact: true });
+    await expect.element(row).toBeVisible();
+    const text = document.createTreeWalker(row.element(), NodeFilter.SHOW_TEXT).nextNode()!;
+    const range = document.createRange();
+    range.setStart(text, 0);
+    range.setEnd(text, "Quote this passage".length);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    act(() => {
+      fireEvent.pointerDown(quote.element());
+      selection.removeAllRanges();
+      fireEvent.click(quote.element());
+    });
+  };
+  const input = page.getByRole("textbox", { name: "Message agent..." });
+  const card = page.getByTestId("composer-quote-card");
+  const draftKey = buildDraftStoreKey({ serverId, agentId });
+  try {
+    await clickQuote(0);
+    await expect.element(card).toBeVisible();
+    if (sendMode === "burst") {
+      await input.fill("Compare the first quote");
+      await page.getByTestId("composer-burst-store").click();
+      await expect.element(page.getByTestId("composer-burst-count")).toHaveTextContent("1");
+      await expect.element(card).not.toBeInTheDocument();
+    }
+    await clickQuote(1);
+    await input.fill("Compare both quotes");
+    await page
+      .getByRole("button", {
+        name: sendMode === "burst" ? "Send 2 parts" : "Send message",
+        exact: true,
+      })
+      .click();
+
+    await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+    const [recipient, prompt, options] = send.mock.calls[0]!;
+    expect(recipient).toBe(agentId);
+    expect(options).toEqual(expect.objectContaining({ attachments: [] }));
+    expect(reply).not.toHaveBeenCalled();
+
+    const { sources, text } = readQuotedPrompt(prompt);
+    expect
+      .soft(sources.map((source) => source.sourceMessageId))
+      .toEqual(
+        reportEntry
+          ? senders.map(({ id }) => `report-${id}`)
+          : ["parent-reply-0", "parent-reply-1"],
+      );
+    for (const source of sources) expect(source).not.toHaveProperty("topicKey");
+    if (reportEntry) {
+      expect.soft(sources[0]?.sourceTitle).toBe(senders[0].title);
+      expect.soft([sources[1]?.sourceAgentId, sources[1]?.sourceTitle]).toContain(senders[1].id);
+    } else {
+      expect.soft(sources.map((source) => source.sourceTitle)).toEqual([parentTitle, parentTitle]);
+    }
+    const first = expectedQuotedBlock(reportEntry ? reportBody : parentBody);
+    const second = expectedQuotedBlock(reportEntry ? reportBody : "Quote this passage");
+    expect(text).toBe(
+      sendMode === "burst"
+        ? `Part 1:\n${first}\n\nCompare the first quote\n\nPart 2:\n${second}\n\nCompare both quotes`
+        : `${first}\n\n${second}\n\nCompare both quotes`,
+    );
+  } finally {
+    window.getSelection()?.removeAllRanges();
+    useDraftStore.getState().clearDraftInput({ draftKey, lifecycle: "abandoned" });
+  }
+});
+
+it("sends a footer quote with the author of each child conversation", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const send = vi.spyOn(client, "sendAgentMessage").mockResolvedValue({});
+  const reply = vi.spyOn(client, "replyWorkspaceTopic");
+  const settings = await mountTopicConversation(client, false, 390);
+  const children = [
+    { id: "child-quote-reviewer", title: "Reviewer" },
+    { id: "child-quote-verifier", title: "Verifier" },
+  ];
+  const main = useSessionStore.getState().sessions[serverId]!.agents.get(agentId)!;
+  const body = "The same child reply.\n\nKeep the last paragraph.";
+  act(() => {
+    store.setAgents(
+      serverId,
+      new Map([
+        [agentId, main],
+        ...children.map(
+          ({ id, title }) =>
+            [
+              id,
+              {
+                ...main,
+                id,
+                title,
+                labels: { [PARENT_AGENT_ID_LABEL]: agentId, [PARENT_SERVER_ID_LABEL]: serverId },
+              },
+            ] as const,
+        ),
+      ]),
+    );
+    for (const child of children) {
+      store.applyAgentTimelineResponseState(serverId, child.id, {
+        items: [
+          {
+            ...quoteAnswer,
+            id: `row-${child.id}`,
+            messageId: `reply-${child.id}`,
+            text: body,
+          },
+        ],
+        head: [],
+        range: null,
+        older: "none",
+        newer: false,
+        synchronized: true,
+        acknowledgedClientMessageIds: [],
+      });
+    }
+  });
+  await act(async () => root.render(null));
+  for (const child of children) {
+    const childPane = specialistPaneValue(pane, pane.host, child.id, {
+      kind: "agent",
+      agentId: child.id,
+    });
+    const draftKey = buildDraftStoreKey({ serverId, agentId: child.id });
+    try {
+      await act(async () =>
+        root.render(
+          <QueryClientProvider client={settings}>
+            <ConversationShell>
+              <ConversationPane key={child.id} paneValue={childPane}>
+                <AgentConversationPanel />
+              </ConversationPane>
+            </ConversationShell>
+          </QueryClientProvider>,
+        ),
+      );
+      await page.getByTestId("turn-quote-reply").click();
+      await page.getByRole("textbox").fill("Check this reply");
+      await page.getByRole("button", { name: "Send message", exact: true }).click();
+      await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+      const [recipient, prompt] = send.mock.calls[0]!;
+      expect(recipient).toBe(child.id);
+      const { sources, text } = readQuotedPrompt(prompt);
+      expect(sources).toEqual([
+        expect.objectContaining({
+          sourceTitle: child.title,
+          sourceMessageId: `reply-${child.id}`,
+        }),
+      ]);
+      expect(text).toBe(`${expectedQuotedBlock(body)}\n\nCheck this reply`);
+      send.mockClear();
+    } finally {
+      useDraftStore.getState().clearDraftInput({ draftKey, lifecycle: "abandoned" });
+    }
+  }
+  expect(reply).not.toHaveBeenCalled();
+});
+
+it.each([true, false])(
+  "sends an untitled footer quote with its author (message ID present: %s)",
+  async (hasMessageId) => {
+    const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+    const send = vi.spyOn(client, "sendAgentMessage").mockResolvedValue({});
+    const messageId = hasMessageId ? "untitled-footer-reply" : undefined;
+    const draftKey = buildDraftStoreKey({ serverId, agentId });
+    try {
+      await mountTopicConversation(client, false, 390, false, [{ ...quoteAnswer, messageId }]);
+      await page.getByTestId("topic-stream-mode-timeline").click();
+      await page.getByTestId("turn-quote-reply").click();
+      await expect.element(page.getByTestId("composer-quote-card")).toBeVisible();
+      await page.getByRole("textbox", { name: "Message agent..." }).fill("Check this reply");
+      await page.getByRole("button", { name: "Send message", exact: true }).click();
+
+      await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+      const [recipient, prompt] = send.mock.calls[0]!;
+      expect(recipient).toBe(agentId);
+      const { sources, text } = readQuotedPrompt(prompt);
+      expect(sources).toEqual([
+        { sourceAgentId: agentId, ...(messageId ? { sourceMessageId: messageId } : {}) },
+      ]);
+      expect(text).toBe(`${expectedQuotedBlock(quoteAnswer.text)}\n\nCheck this reply`);
+    } finally {
+      useDraftStore.getState().clearDraftInput({ draftKey, lifecycle: "abandoned" });
+    }
+  },
+);
 
 it("does not offer Quote in a read-only sheet without a composer", async () => {
   const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
@@ -2363,6 +2891,43 @@ it("moves a manually rejected queued decision to an editable draft without repla
     useDecisionRecoveryStore
       .getState()
       .remove(buildDecisionRecoveryScope(serverId, pane.workspaceId, agentId), "old-submission");
+  }
+});
+
+it("keeps the message and quote when the running main composer rejects queueing", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const draftKey = buildDraftStoreKey({ serverId, agentId });
+  const quote = {
+    id: "rejected-queue-quote",
+    kind: "quote" as const,
+    text: "保留这一行。\n也保留这一行。",
+    label: "Quoted reply",
+  };
+  const drafts = useDraftStore.getState();
+  drafts.saveDraftInput({ draftKey, draft: { text: "", attachments: [quote] } });
+  try {
+    await mountTopicConversation(client, true, 390, true);
+    const editor = page.getByRole("textbox");
+    const queue = page.getByRole("button", { name: "Queue message", exact: true });
+    const quoteCard = page.getByTestId("composer-quote-card");
+
+    await editor.fill("/review");
+    await queue.click();
+    await expect.element(editor).toHaveValue("/review");
+    await expect.element(quoteCard).toBeVisible();
+    expect(
+      useSessionStore.getState().sessions[serverId]?.queuedMessages.get(agentId) ?? [],
+    ).toEqual([]);
+
+    await editor.fill("Review these lines");
+    await queue.click();
+    await expect.element(editor).toHaveValue("");
+    await expect.element(quoteCard).not.toBeInTheDocument();
+    expect(useSessionStore.getState().sessions[serverId]?.queuedMessages.get(agentId)).toEqual([
+      expect.objectContaining({ text: "Review these lines", attachments: [quote] }),
+    ]);
+  } finally {
+    drafts.clearDraftInput({ draftKey, lifecycle: "abandoned" });
   }
 });
 

@@ -169,6 +169,8 @@ interface BuildWorkspaceTabMenuEntriesInput {
   onCloseTabsBefore: (tabId: string) => Promise<void> | void;
   onCloseTabsAfter: (tabId: string) => Promise<void> | void;
   onCloseOtherTabs: (tabId: string) => Promise<void> | void;
+  onKeepPreview?: () => void;
+  onCloseCompletedSubagents?: () => void;
   labels?: WorkspaceTabMenuLabels;
 }
 
@@ -191,6 +193,8 @@ interface BuildWorkspaceDesktopTabActionsInput {
   onCloseTabsToLeft: (tabId: string) => Promise<void> | void;
   onCloseTabsToRight: (tabId: string) => Promise<void> | void;
   onCloseOtherTabs: (tabId: string) => Promise<void> | void;
+  onKeepPreview?: () => void;
+  onCloseCompletedSubagents?: () => void;
   labels?: WorkspaceTabMenuLabels;
 }
 
@@ -281,6 +285,33 @@ function residentMenuEntries(
     testID: `${menuTestIDBase}-resident-${action}`,
     onSelect,
   }));
+}
+
+function appendSubagentTabActions(
+  entries: WorkspaceTabMenuEntry[],
+  input: BuildWorkspaceTabMenuEntriesInput,
+): void {
+  const { menuTestIDBase } = input;
+  if (input.onKeepPreview) {
+    entries.push({
+      kind: "item",
+      key: "keep-preview",
+      label: i18n.t("workspace.tabs.menu.keepPreview"),
+      icon: "plus",
+      testID: `${menuTestIDBase}-keep-preview`,
+      onSelect: input.onKeepPreview,
+    });
+  }
+  if (input.onCloseCompletedSubagents) {
+    entries.push({
+      kind: "item",
+      key: "close-completed-subagents",
+      label: i18n.t("workspace.tabs.menu.closeCompletedSubagents"),
+      icon: "copy-x",
+      testID: `${menuTestIDBase}-close-completed-subagents`,
+      onSelect: input.onCloseCompletedSubagents,
+    });
+  }
 }
 
 export function buildWorkspaceTabMenuEntries(
@@ -469,6 +500,7 @@ export function buildWorkspaceTabMenuEntries(
       },
     });
   }
+  appendSubagentTabActions(entries, input);
   entries.push({
     kind: "item",
     key: "close",
@@ -510,6 +542,8 @@ export function buildWorkspaceDesktopTabActions(
       onCloseTabsBefore: input.onCloseTabsToLeft,
       onCloseTabsAfter: input.onCloseTabsToRight,
       onCloseOtherTabs: input.onCloseOtherTabs,
+      onKeepPreview: input.onKeepPreview,
+      onCloseCompletedSubagents: input.onCloseCompletedSubagents,
       labels: input.labels,
     }),
     closeButtonTestId: getCloseButtonTestId(input.tab),

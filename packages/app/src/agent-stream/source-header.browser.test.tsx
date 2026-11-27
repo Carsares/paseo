@@ -7,8 +7,13 @@ import { AssistantTurnFooter } from "@/components/message";
 import { workspaceTasksQueryPrefix } from "@/composer/workspace-task-ledger/query";
 import { queryClient } from "@/data/query-client";
 import { KeyboardActionDispatcherProvider } from "@/keyboard/keyboard-action-dispatcher-context";
+import type { StreamItem } from "@/types/stream";
 import { formatMessageTimestamp } from "@/utils/time";
-import type { AgentSourceGroup, AgentSourceInfo } from "./agent-interactions";
+import {
+  createAgentSourceGrouping,
+  type AgentSourceGroup,
+  type AgentSourceInfo,
+} from "./agent-interactions";
 import { AgentSourceHeader, UnreadAgentSourceContext } from "./source-header";
 import { DisclosureRow } from "./disclosure";
 import type { StreamViewportHandle } from "./strategy";
@@ -244,13 +249,15 @@ it("paints the unread stripe only on the newest group while the context names it
 });
 
 it("offers quote reply only inside a composer that accepts quotes", () => {
-  const group = sourceGroup([
-    source({
+  const report = {
+    ...source({
       sender: { id: "child-1", title: "Reviewer" },
       text: "Report to parent (completed):\n\nReviewed the change.",
       status: "completed",
     }),
-  ]);
+    sourceMessageId: "review-report",
+  };
+  const group = sourceGroup([report]);
   act(() => root.render(<AgentSourceHeader group={group} fallbackServerId="server-1" />));
   expect(view().queryByTestId("agent-source-quote")).toBeNull();
 
@@ -267,9 +274,57 @@ it("offers quote reply only inside a composer that accepts quotes", () => {
   expect(quote.getAttribute("aria-label")).toBe("Quote reply");
   act(() => quote.click());
   expect(addQuoteAttachment).toHaveBeenCalledExactlyOnceWith(
-    "[Reviewer] Reviewed the change.",
+    "Reviewed the change.",
     "Reviewer",
+    expect.objectContaining({ sourceTitle: "Reviewer", sourceMessageId: "review-report" }),
   );
+  expect(addQuoteAttachment.mock.calls[0]?.[2]).not.toHaveProperty("topicKey");
+});
+
+it.each([
+  { callId: "paseo-agent-message:known-report", messageId: "known-report" },
+  { callId: "unknown-bare-call-id", messageId: undefined },
+])("keeps an untitled code-only report quotable ($callId)", ({ callId, messageId }) => {
+  const body = "```txt\nreport contents\n```";
+  const report: StreamItem = {
+    kind: "tool_call",
+    id: "rendered-report-row",
+    timestamp: new Date(0),
+    payload: {
+      source: "agent",
+      data: {
+        provider: "codex",
+        callId,
+        name: "agent_message",
+        status: "completed",
+        error: null,
+        detail: { type: "unknown", input: null, output: null },
+        agentMessage: {
+          event: "message",
+          sender: { id: AGENT_UUID },
+          reportStatus: "completed",
+          text: `Report to parent (completed):\n\n${body}`,
+        },
+      },
+    },
+  };
+  const group = createAgentSourceGrouping()([report], []).history.get(report.id)!;
+  act(() =>
+    root.render(
+      <KeyboardActionDispatcherProvider>
+        <ComposerQuoteProvider target={quoteTarget}>
+          <AgentSourceHeader group={group} fallbackServerId="server-1" />
+        </ComposerQuoteProvider>
+      </KeyboardActionDispatcherProvider>,
+    ),
+  );
+
+  act(() => view().getByTestId("agent-source-quote").click());
+  expect(addQuoteAttachment).toHaveBeenCalledOnce();
+  const [text, , metadata] = addQuoteAttachment.mock.calls[0]!;
+  expect(text).toBe(body);
+  expect([metadata?.sourceAgentId, metadata?.sourceTitle]).toContain(AGENT_UUID);
+  expect(metadata?.sourceMessageId).toBe(messageId);
 });
 
 const inertQuoteTarget = { addQuoteAttachment: vi.fn() };
@@ -310,7 +365,7 @@ it("forwards source topic metadata when quoting a topic-linked subagent report",
   const group = sourceGroup([
     source({
       sender: { id: "child-1", title: "Reviewer" },
-      text: "Report to parent (completed):\n\nReviewed the change.",
+      text: "第一行。\n\n第二行。\n第三行。",
       status: "completed",
       taskId: "T-42",
       rootMessageId: "m-42",
@@ -327,7 +382,7 @@ it("forwards source topic metadata when quoting a topic-linked subagent report",
   );
   act(() => view().getByTestId("agent-source-quote").click());
   expect(addQuoteAttachment).toHaveBeenCalledExactlyOnceWith(
-    "[Reviewer] Reviewed the change.",
+    "第一行。\n\n第二行。\n第三行。",
     "Reviewer",
     {
       topicKey: "task:T-42",

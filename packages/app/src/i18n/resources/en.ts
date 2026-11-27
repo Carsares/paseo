@@ -854,6 +854,8 @@ export const en = {
         closeBelow: "Close tabs below",
         closeLeft: "Close to the left",
         closeRight: "Close to the right",
+        closeCompletedSubagents: "Close completed subagent tabs",
+        keepPreview: "Keep tab",
         closeOthers: "Close other tabs",
         moveToMain: "Move to main panel",
         moveToNewWorkspace: "Move to new workspace",

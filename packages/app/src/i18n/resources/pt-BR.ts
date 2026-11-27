@@ -863,6 +863,8 @@ export const ptBR: TranslationResources = {
         closeBelow: "Fechar abas abaixo",
         closeLeft: "Fechar à esquerda",
         closeRight: "Fechar à direita",
+        closeCompletedSubagents: "Fechar abas de subagentes concluídos",
+        keepPreview: "Manter aba",
         closeOthers: "Fechar outras abas",
         moveToMain: "Mover para o painel principal",
         moveToNewWorkspace: "Mover para um novo espaço de trabalho",

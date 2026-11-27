@@ -1,5 +1,6 @@
 import invariant from "tiny-invariant";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import type { WorkspaceSubagentTab } from "@/workspace-tabs/subagent-preview";
 import type { WorkspaceTab, WorkspaceTabTarget } from "@/workspace-tabs/model";
 import { MIN_SPLIT_SIZE } from "@/stores/workspace-layout-constants";
 import { panelResourceKey, panelSupportsHost } from "@/panels/panel-manifest";
@@ -271,6 +272,7 @@ export interface WorkspaceTabReconcileState {
 
 export interface WorkspaceTabSnapshot {
   agentsHydrated: boolean;
+  completedSubagentCleanup?: { mainAgentId: string | null };
   terminalsHydrated: boolean;
   activeAgentIds: Iterable<string>;
   autoOpenAgentIds: Iterable<string>;
@@ -376,7 +378,7 @@ function normalizeWorkspaceTab(value: unknown): WorkspaceTab | null {
     return null;
   }
 
-  const tab = value as WorkspaceTab;
+  const tab = value as WorkspaceSubagentTab;
   const target = normalizeWorkspaceTabTarget(tab.target);
   if (!target) {
     return null;
@@ -389,12 +391,25 @@ function normalizeWorkspaceTab(value: unknown): WorkspaceTab | null {
   if (!tabId) {
     return null;
   }
-  return {
+  const normalized: WorkspaceSubagentTab = {
     tabId,
     target,
     createdAt: typeof tab.createdAt === "number" ? tab.createdAt : Date.now(),
     ...(tab.state !== undefined ? { state: tab.state } : {}),
+    ...((target.kind === "agent" || target.kind === "provider_subagent") &&
+    tab.subagentPreview === true
+      ? { subagentPreview: true }
+      : {}),
+    ...((target.kind === "agent" || target.kind === "provider_subagent") &&
+    tab.keepSubagentTab === true
+      ? { keepSubagentTab: true }
+      : {}),
+    ...((target.kind === "agent" || target.kind === "provider_subagent") &&
+    typeof tab.lastSelectedAt === "number"
+      ? { lastSelectedAt: tab.lastSelectedAt }
+      : {}),
   };
+  return normalized;
 }
 
 function normalizeWorkspaceTabs(input: unknown): WorkspaceTab[] {
@@ -591,6 +606,8 @@ function replaceNodeAtPath(
     childIndex === index ? replaceNodeAtPath(child, rest, updater) : child,
   );
 
+  if (nextChildren.every((child, childIndex) => child === node.group.children[childIndex]))
+    return node;
   return createGroupNode({
     id: node.group.id,
     direction: node.group.direction,
@@ -906,7 +923,15 @@ function replaceTabInTree(
         ...node.pane,
         tabs: node.pane.tabs.map((tab) => {
           if (tab.tabId !== input.tabId) return tab;
+          const subagentTab: WorkspaceSubagentTab = tab;
           return {
+            ...(workspaceTabTargetsEqual(tab.target, input.target)
+              ? {
+                  subagentPreview: subagentTab.subagentPreview,
+                  keepSubagentTab: subagentTab.keepSubagentTab,
+                  lastSelectedAt: subagentTab.lastSelectedAt,
+                }
+              : {}),
             tabId: input.nextTabId,
             target: input.target,
             createdAt: tab.createdAt,
@@ -918,6 +943,32 @@ function replaceTabInTree(
       }),
     };
   });
+}
+
+export function updateSubagentTabInLayout(
+  layout: WorkspaceLayout,
+  tabId: string,
+  update: (tab: WorkspaceSubagentTab) => WorkspaceSubagentTab,
+): WorkspaceLayout {
+  const internal = asInternalLayout(layout);
+  const path = findPanePathContainingTab(internal.root, tabId);
+  if (!path) return layout;
+  const root = replaceNodeAtPath(internal.root, path, (node) => {
+    invariant(node.kind === "pane", "Expected pane while updating tab");
+    let changed = false;
+    const tabs = node.pane.tabs.map((tab) => {
+      if (
+        tab.tabId !== tabId ||
+        (tab.target.kind !== "agent" && tab.target.kind !== "provider_subagent")
+      )
+        return tab;
+      const next = update(tab);
+      changed ||= next !== tab;
+      return next;
+    });
+    return changed ? { ...node, pane: { ...node.pane, tabs } } : node;
+  });
+  return root === internal.root ? layout : { ...layout, root };
 }
 
 function updateGroupSizesInTree(
@@ -1165,8 +1216,12 @@ export function collectAllPanes(root: SplitNode): SplitPane[] {
   return internalRoot.group.children.flatMap((child) => collectAllPanes(child));
 }
 
-function isEphemeralTab(tab: WorkspaceTab): boolean {
-  return tab.target.kind === "commit_diff" || tab.target.kind === "new_tab";
+function isEphemeralTab(tab: WorkspaceSubagentTab): boolean {
+  return (
+    tab.subagentPreview === true ||
+    tab.target.kind === "commit_diff" ||
+    tab.target.kind === "new_tab"
+  );
 }
 
 function stripEphemeralTabsFromNode(node: SplitNodeInternal): SplitNodeInternal {

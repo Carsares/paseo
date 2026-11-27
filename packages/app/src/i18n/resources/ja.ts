@@ -861,6 +861,8 @@ export const ja: TranslationResources = {
         closeBelow: "下のタブを閉じる",
         closeLeft: "左のタブを閉じる",
         closeRight: "右のタブを閉じる",
+        closeCompletedSubagents: "完了したサブエージェントのタブを閉じる",
+        keepPreview: "タブを保持",
         closeOthers: "他のタブを閉じる",
         moveToMain: "メインパネルへ移動",
         moveToNewWorkspace: "新しいワークスペースへ移動",
