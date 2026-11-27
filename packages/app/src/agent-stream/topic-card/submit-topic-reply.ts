@@ -48,14 +48,7 @@ function buildSubmissionSignature(
   routeMode: string,
   attachments: MessagePayload["attachments"],
 ): string {
-  const attachmentKeys = attachments.map((item) => {
-    if (item.kind === "file") return `file:${item.attachment.id}`;
-    if (item.kind === "image") return `image:${item.metadata.id}`;
-    if (item.kind === "quote") return `quote:${item.id}`;
-    if (item.kind === "workspace_file") return `wf:${item.path}`;
-    return item.kind;
-  });
-  return `${trimmedText}\0${routeMode}\0${attachmentKeys.join(",")}`;
+  return JSON.stringify([trimmedText, routeMode, attachments]);
 }
 
 async function encodeTopicImages(
@@ -110,9 +103,10 @@ async function sendLegacyQuotedTopicReply(input: {
     rootMessageId: activeReplyTopic.rootMessageId,
     taskId: activeReplyTopic.taskId,
   });
-  const combinedAttachments = topicQuote.text
-    ? [topicQuote, ...payload.attachments]
+  const userQuotes = input.control?.burstQuotesInlined
+    ? payload.attachments.filter((attachment) => attachment.kind !== "quote")
     : payload.attachments;
+  const combinedAttachments = topicQuote.text ? [topicQuote, ...userQuotes] : userQuotes;
   const quotedText = composePromptTextWithQuotes(payload.text, combinedAttachments);
   const legacyWire = splitComposerAttachmentsForSubmit(combinedAttachments, { format });
   const imagesData = await encodeTopicImages(legacyWire.images);
@@ -183,9 +177,11 @@ async function submitBlockingDecisionReply(input: {
 interface TopicSubmissionIntent {
   signature: string;
   clientMessageId: string;
+  includesInlineTail?: boolean;
 }
 
 const draftIntents = new Map<string, Map<string, TopicSubmissionIntent>>();
+const burstGroupIntents = new Map<string, Map<string, TopicSubmissionIntent>>();
 const submittingTopicDrafts = new Set<string>();
 
 export function beginTopicComposerDraftSubmit(draftKey: string): () => void {
@@ -220,10 +216,57 @@ export function usesHostTopicQueue(
   );
 }
 
-type TopicReplyControl = NonNullable<ActiveTopicReplyTarget["control"]> & {
+export type TopicBurstRecipient =
+  | { kind: "main"; agentId: string }
+  | { kind: "verified"; identity: string }
+  | { kind: "legacy"; identity: string };
+
+export type TopicReplyControl = NonNullable<ActiveTopicReplyTarget["control"]> & {
   signal?: AbortSignal;
   canWrite?: () => boolean;
+  expectedBurstRecipient?: TopicBurstRecipient;
+  burstQuotesInlined?: boolean;
 };
+
+export function resolveTopicBurstRecipient(input: {
+  routeMode: ActiveTopicReplyTarget["routeMode"];
+  mainAgentId: string;
+  hasLeadAgent: boolean;
+  leadAgentId?: string;
+  leadServerId?: string;
+  verifiedRecipient: TopicReplyControl["route"] | undefined;
+}): TopicBurstRecipient | null {
+  const { routeMode, mainAgentId, hasLeadAgent, leadAgentId, leadServerId, verifiedRecipient } =
+    input;
+  if (routeMode === "main") {
+    return { kind: "main", agentId: mainAgentId };
+  }
+  if (verifiedRecipient)
+    return { kind: "verified", identity: verifiedReplyIdentity(verifiedRecipient) };
+  if (verifiedRecipient === undefined && !hasLeadAgent) {
+    return { kind: "main", agentId: mainAgentId };
+  }
+  if (verifiedRecipient === undefined && leadAgentId) {
+    return { kind: "legacy", identity: legacyReplyIdentity(leadServerId, leadAgentId) };
+  }
+  return null;
+}
+
+export function buildInlineTopicBurstScope(
+  draftKey: string,
+  taskId: string | undefined,
+  rootMessageId: string | undefined,
+  recipient: TopicBurstRecipient | null,
+) {
+  return JSON.stringify([
+    "topic-inline-burst",
+    draftKey,
+    taskId,
+    rootMessageId,
+    recipient?.kind,
+    recipient?.kind === "main" ? recipient.agentId : recipient?.identity,
+  ]);
+}
 
 function assertTopicReplyWritable(control?: TopicReplyControl) {
   if (control?.signal?.aborted || control?.canWrite?.() === false) {
@@ -231,12 +274,21 @@ function assertTopicReplyWritable(control?: TopicReplyControl) {
   }
 }
 
-function replyRouteIdentity(target: ActiveTopicReplyTarget, routeMode: string) {
-  if (target.decisionContext)
-    return `decision:${target.decisionContext.blockingQuestionGeneration ?? ""}`;
-  if (routeMode === "main" || !target.control) return routeMode;
-  const resolved = target.control.route;
-  if (!resolved) return JSON.stringify(["unverified", target.control.explicitDelegationId]);
+function composeTopicReplyText(payload: MessagePayload, control?: TopicReplyControl) {
+  const text = control?.burstQuotesInlined
+    ? payload.text
+    : composePromptTextWithQuotes(payload.text, payload.attachments);
+  return text.trim();
+}
+
+function shouldQueueTopicReply(
+  control: TopicReplyControl | undefined,
+  routeMode: ActiveTopicReplyTarget["routeMode"],
+) {
+  return control && routeMode !== "main" && control.expectedBurstRecipient?.kind !== "legacy";
+}
+
+function verifiedReplyIdentity(resolved: NonNullable<TopicReplyControl["route"]>) {
   const { scope, recipient, delegationId } = resolved;
   return JSON.stringify([
     "queue",
@@ -251,12 +303,36 @@ function replyRouteIdentity(target: ActiveTopicReplyTarget, routeMode: string) {
   ]);
 }
 
-function describeTopicSubmission(target: ActiveTopicReplyTarget, payload: MessagePayload) {
+function legacyReplyIdentity(leadServerId: string | undefined, leadAgentId: string) {
+  return JSON.stringify(["legacy", leadServerId ?? "", leadAgentId]);
+}
+
+function replyRouteIdentity(target: ActiveTopicReplyTarget, routeMode: string) {
+  if (target.decisionContext)
+    return `decision:${target.decisionContext.blockingQuestionGeneration ?? ""}`;
+  if (routeMode === "main") return routeMode;
+  if (!target.control) return JSON.stringify([routeMode, target.leadAgentId, target.leadServerId]);
+  const resolved = target.control.route;
+  return resolved
+    ? verifiedReplyIdentity(resolved)
+    : JSON.stringify(["unverified", target.control.explicitDelegationId]);
+}
+
+function describeTopicSubmission(
+  target: ActiveTopicReplyTarget,
+  payload: MessagePayload,
+  routeResolved = false,
+) {
   const trimmed = payload.text.trim();
-  const route = resolveTopicReplyRoute(target, trimmed);
+  const route = routeResolved ? target.routeMode : resolveTopicReplyRoute(target, trimmed);
   const signature = buildSubmissionSignature(
     trimmed,
-    replyRouteIdentity(target, route),
+    JSON.stringify([
+      target.topicKey,
+      target.taskId,
+      target.rootMessageId,
+      replyRouteIdentity(target, route),
+    ]),
     payload.attachments,
   );
   return { route, signature };
@@ -272,29 +348,61 @@ export function rememberTopicSubmission(
   draftKey: string,
   target: ActiveTopicReplyTarget,
   payload: MessagePayload,
+  options?: { burstGroup?: boolean; groupId?: string | null; includesInlineTail?: boolean },
 ): string {
-  const { signature } = describeTopicSubmission(target, payload);
-  const intents = draftIntents.get(draftKey) ?? new Map<string, TopicSubmissionIntent>();
+  const { burstGroup, groupId, includesInlineTail } = options ?? {};
+  const submission = describeTopicSubmission(target, payload, burstGroup);
+  const signature = includesInlineTail
+    ? JSON.stringify([submission.signature, "inline-tail"])
+    : submission.signature;
+  const groups = burstGroup ? burstGroupIntents : draftIntents;
+  const intentKey = burstGroup ? (groupId ?? draftKey) : draftKey;
+  const intents = groups.get(intentKey) ?? new Map<string, TopicSubmissionIntent>();
   const saved = intents.get(signature);
   if (saved) return saved.clientMessageId;
-  const clientMessageId = getTopicSubmissionId(target, signature);
-  intents.set(signature, { signature, clientMessageId });
+  const clientMessageId = burstGroup
+    ? generateMessageId()
+    : getTopicSubmissionId(target, signature);
+  intents.set(signature, { signature, clientMessageId, includesInlineTail });
   // A target switch keeps earlier unconfirmed sends available for reconciliation.
-  if (intents.size > 32) {
+  if (!burstGroup && intents.size > 32) {
     const oldest = intents.keys().next().value;
     if (oldest !== undefined) intents.delete(oldest);
   }
-  draftIntents.set(draftKey, intents);
+  groups.set(intentKey, intents);
   return clientMessageId;
 }
 
-export function finishTopicSubmission(draftKey: string, clientMessageId: string) {
-  const intents = draftIntents.get(draftKey);
+export function finishTopicSubmission(
+  draftKey: string,
+  clientMessageId: string,
+  options?: { burstGroup?: boolean; groupId?: string | null },
+) {
+  const groups = options?.burstGroup ? burstGroupIntents : draftIntents;
+  const intentKey = options?.burstGroup ? (options.groupId ?? draftKey) : draftKey;
+  const intents = groups.get(intentKey);
   if (!intents) return;
   for (const [signature, intent] of intents) {
-    if (intent.clientMessageId === clientMessageId) intents.delete(signature);
+    if (intent.clientMessageId !== clientMessageId) continue;
+    if (options?.burstGroup) {
+      groups.delete(intentKey);
+      return;
+    }
+    intents.delete(signature);
   }
-  if (!intents.size) draftIntents.delete(draftKey);
+  if (!intents.size) groups.delete(intentKey);
+}
+
+export function clearInlineTopicTailSubmission(tailKey: string, groupId: string | null) {
+  draftIntents.delete(tailKey);
+  burstGroupIntents.delete(tailKey);
+  if (!groupId) return;
+  const intents = burstGroupIntents.get(groupId);
+  if (!intents) return;
+  for (const [signature, intent] of intents) {
+    if (intent.includesInlineTail) intents.delete(signature);
+  }
+  if (!intents.size) burstGroupIntents.delete(groupId);
 }
 
 async function submitVerifiedQueueReply(
@@ -337,6 +445,96 @@ async function submitVerifiedQueueReply(
   return true;
 }
 
+function assertBurstRecipient(
+  control: TopicReplyControl | undefined,
+  routeMode: ActiveTopicReplyTarget["routeMode"],
+  agentId: string,
+  target: Pick<ActiveTopicReplyTarget, "leadAgentId" | "leadServerId">,
+) {
+  const recipient = control?.expectedBurstRecipient;
+  if (!recipient) return;
+  let matches = false;
+  if (recipient.kind === "main") {
+    matches = routeMode === "main" && recipient.agentId === agentId;
+  } else if (recipient.kind === "verified") {
+    matches = Boolean(
+      routeMode !== "main" &&
+      control.route &&
+      verifiedReplyIdentity(control.route) === recipient.identity,
+    );
+  } else {
+    matches = Boolean(
+      routeMode !== "main" &&
+      target.leadAgentId !== undefined &&
+      legacyReplyIdentity(target.leadServerId, target.leadAgentId) === recipient.identity,
+    );
+  }
+  if (!matches) throw new Error(i18n.t("topicWorkbench.control.targetChanged"));
+}
+
+async function prepareTopicThreadAttachments({
+  client,
+  payload,
+  baseWire,
+  format,
+  control,
+  disconnectedMessage,
+}: {
+  client: DaemonClient | null;
+  payload: MessagePayload;
+  baseWire: ReturnType<typeof splitComposerAttachmentsForSubmit>;
+  format: ReturnType<typeof resolveComposerAttachmentSubmitFormat>;
+  control?: TopicReplyControl;
+  disconnectedMessage: string;
+}) {
+  if (!baseWire.images.length) return baseWire.attachments;
+  if (!client) throw new Error(disconnectedMessage);
+  const images = await uploadInlineImagesForTopicReply(client, baseWire.images, control);
+  if (!control?.expectedBurstRecipient) return [...baseWire.attachments, ...images];
+  // The draft labels use composer order, including images interleaved with other files.
+  let imageIndex = 0;
+  return payload.attachments.flatMap((attachment) => {
+    const wire = splitComposerAttachmentsForSubmit([attachment], { format });
+    const nextImageIndex = imageIndex + wire.images.length;
+    const ordered = wire.attachments;
+    ordered.unshift(...images.slice(imageIndex, nextImageIndex));
+    imageIndex = nextImageIndex;
+    return ordered;
+  });
+}
+
+function assertBurstThreadReceipt(
+  input: Pick<
+    Parameters<typeof submitActiveTopicReply>[0],
+    "control" | "agentId" | "workspaceId" | "activeReplyTopic"
+  >,
+  receipt: Awaited<ReturnType<typeof replyToWorkspaceTopic>>,
+  clientMessageId: string,
+  submittedText: string,
+) {
+  const recipient = input.control?.expectedBurstRecipient;
+  if (recipient?.kind !== "main") return;
+  const { activeReplyTopic: topic, agentId, workspaceId } = input;
+  const { entry } = receipt;
+  if (
+    receipt.routedTo !== "main" ||
+    receipt.targetAgentId !== recipient.agentId ||
+    receipt.workspaceId !== workspaceId ||
+    receipt.topicKey !== topic.topicKey ||
+    entry?.routedAgentId !== recipient.agentId ||
+    entry.mainAgentId !== agentId ||
+    entry.workspaceId !== workspaceId ||
+    (topic.taskId !== undefined && entry.taskId !== topic.taskId) ||
+    (topic.rootMessageId !== undefined && entry.rootMessageId !== topic.rootMessageId) ||
+    entry.sourceMessageId !== clientMessageId ||
+    entry.text !== submittedText ||
+    entry.role !== "user_followup" ||
+    entry.status === "error"
+  ) {
+    throw new Error(i18n.t("topicWorkbench.control.deliveryState.unknown"));
+  }
+}
+
 export async function submitActiveTopicReply(input: {
   queryClient: QueryClient;
   serverId: string;
@@ -368,7 +566,7 @@ export async function submitActiveTopicReply(input: {
     onPersistSubmissionIntent,
   } = input;
   const format = resolveComposerAttachmentSubmitFormat({ supportsForgeAttachments });
-  const composedText = composePromptTextWithQuotes(payload.text, payload.attachments).trim();
+  const composedText = composeTopicReplyText(payload, input.control);
   const baseWire = splitComposerAttachmentsForSubmit(payload.attachments, { format });
   if (!composedText && baseWire.attachments.length === 0 && baseWire.images.length === 0) {
     return false;
@@ -377,7 +575,9 @@ export async function submitActiveTopicReply(input: {
   const { route: effectiveRouteMode, signature } = describeTopicSubmission(
     input.control ? { ...activeReplyTopic, control: input.control } : activeReplyTopic,
     payload,
+    input.control?.burstQuotesInlined !== undefined,
   );
+  assertBurstRecipient(input.control, effectiveRouteMode, agentId, activeReplyTopic);
   const clientMessageId =
     input.clientMessageId ?? getTopicSubmissionId(activeReplyTopic, signature);
   onPersistSubmissionIntent?.(signature, clientMessageId);
@@ -398,7 +598,7 @@ export async function submitActiveTopicReply(input: {
   const runtimeSnapshot = getHostRuntimeStore().getSnapshot(serverId);
   const client = runtimeSnapshot?.connectionStatus === "online" ? runtimeSnapshot.client : null;
 
-  if (input.control && effectiveRouteMode !== "main") {
+  if (shouldQueueTopicReply(input.control, effectiveRouteMode)) {
     return submitVerifiedQueueReply(input, client, baseWire, composedText, clientMessageId);
   }
 
@@ -415,15 +615,18 @@ export async function submitActiveTopicReply(input: {
     });
   }
 
-  const attachmentsToSend = [...baseWire.attachments];
-  if (baseWire.images.length > 0) {
-    if (!client) throw new Error(disconnectedMessage);
-    const uploaded = await uploadInlineImagesForTopicReply(client, baseWire.images, input.control);
-    attachmentsToSend.push(...uploaded);
-  }
+  const attachmentsToSend = await prepareTopicThreadAttachments({
+    client,
+    payload,
+    baseWire,
+    format,
+    control: input.control,
+    disconnectedMessage,
+  });
 
   assertTopicReplyWritable(input.control);
-  await replyToWorkspaceTopic({
+  const submittedText = composedText || "[attachment]";
+  const receipt = await replyToWorkspaceTopic({
     queryClient,
     serverId,
     workspaceId,
@@ -433,10 +636,11 @@ export async function submitActiveTopicReply(input: {
     rootMessageId: activeReplyTopic.rootMessageId,
     rootPromptPreview: activeReplyTopic.promptPreview || undefined,
     clientMessageId,
-    text: composedText || "[attachment]",
+    text: submittedText,
     routeMode: effectiveRouteMode,
     attachments: attachmentsToSend,
   });
+  assertBurstThreadReceipt(input, receipt, clientMessageId, submittedText);
   return true;
 }
 
@@ -501,6 +705,17 @@ export function resolveReplyComposerDraftKey(input: {
   });
   const recoveryId = getTopicReplyRecoveryId(target);
   return recoveryId ? `${key}:recovery:${recoveryId}` : key;
+}
+
+export function scopeCompactReplyDraftKey(
+  key: string,
+  target: ActiveTopicReplyTarget,
+  control?: ActiveTopicReplyTarget["control"],
+): string {
+  if (target.decisionContext || target.routeMode === "main") return key;
+  const delegationId = control?.explicitDelegationId ?? control?.route?.delegationId;
+  if (!delegationId) return key;
+  return `${key}:recipient:${JSON.stringify([target.taskId, target.rootMessageId, delegationId])}`;
 }
 
 export async function deliverQueuedTopicReply(input: {

@@ -1,5 +1,73 @@
 import { describe, expect, it, vi } from "vitest";
-import { submitAgentInput } from "./submit";
+import {
+  agentBurstScope,
+  beginBurstSubmission,
+  burstTailGroupId,
+  finishBurstSubmission,
+  forgetBurstTail,
+  rememberBurstSubmission,
+  submitAgentInput,
+} from "./submit";
+
+describe("burst submission intent", () => {
+  it("retries the same payload independently of other targets and attachment changes", () => {
+    const scope = agentBurstScope("test-host", "controller");
+    const payload = {
+      text: "Two sentences",
+      attachments: [{ kind: "workspace_file", path: "src/app.ts", selection: { startLine: 1 } }],
+    };
+    const id = rememberBurstSubmission(scope, "topic-a", payload);
+    expect(rememberBurstSubmission(scope, "topic-a", payload)).toBe(id);
+    expect(rememberBurstSubmission("new-group", "topic-a", payload)).not.toBe(id);
+    finishBurstSubmission("new-group");
+    expect(rememberBurstSubmission(scope, "topic-b", payload)).not.toBe(id);
+    expect(
+      rememberBurstSubmission(scope, "topic-a", {
+        ...payload,
+        attachments: [{ ...payload.attachments[0], selection: { startLine: 3 } }],
+      }),
+    ).not.toBe(id);
+    expect(rememberBurstSubmission(scope, "topic-a", payload)).toBe(id);
+    finishBurstSubmission(scope);
+    expect(rememberBurstSubmission(scope, "topic-a", payload)).not.toBe(id);
+    finishBurstSubmission(scope);
+  });
+
+  it("retries the same tail revision and isolates a rebuilt tail from an old receipt", () => {
+    const key = "tail-draft";
+    const payload = { text: "Send again", attachments: [] };
+    const revision = {};
+    const first = burstTailGroupId(key, revision);
+    const firstId = rememberBurstSubmission(first, "main", payload);
+    expect(burstTailGroupId(key, revision)).toBe(first);
+    expect(rememberBurstSubmission(first, "main", payload)).toBe(firstId);
+    const nextRevision = {};
+    const next = burstTailGroupId(key, nextRevision);
+    const nextId = rememberBurstSubmission(next, "main", payload);
+    expect(nextId).not.toBe(firstId);
+    forgetBurstTail(key, first);
+    expect(burstTailGroupId(key, nextRevision)).toBe(next);
+    expect(rememberBurstSubmission(next, "main", payload)).toBe(nextId);
+    forgetBurstTail(key, next);
+    expect(burstTailGroupId(key, nextRevision)).not.toBe(next);
+    forgetBurstTail(key);
+  });
+
+  it("locks one draft without locking drafts for other targets", () => {
+    const one = agentBurstScope("test-host", "one");
+    const other = agentBurstScope("test-host", "other");
+    const unlockOne = beginBurstSubmission(one);
+    const unlockOther = beginBurstSubmission(other);
+    expect(unlockOne).toBeTypeOf("function");
+    expect(unlockOther).toBeTypeOf("function");
+    expect(beginBurstSubmission(one)).toBeNull();
+    unlockOne?.();
+    unlockOther?.();
+    const retry = beginBurstSubmission(one);
+    expect(retry).toBeTypeOf("function");
+    retry?.();
+  });
+});
 
 function createDeferredPromise<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;

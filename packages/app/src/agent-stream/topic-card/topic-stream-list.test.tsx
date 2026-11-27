@@ -22,6 +22,7 @@ import { clearSidebarAttention } from "@/components/sidebar/sidebar-unread-concl
 import { applyWorkspaceTasksUpdateToCache } from "@/composer/workspace-task-ledger/query";
 import { queryClient as sharedQueryClient } from "@/data/query-client";
 import { applyDurableItemUpdateToCache, durableItemsQueryKey } from "@/durable-items/queries";
+import { APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS } from "@/hooks/use-settings/storage";
 import { submitActiveTopicReply, TopicDecisionStaleQuestionError } from "./submit-topic-reply";
 import { PaneProvider, type PaneContextValue } from "@/panels/pane-context";
 import { encodeImages } from "@/utils/encode-images";
@@ -414,12 +415,6 @@ describe("TopicStreamList & read-watermark integration", () => {
         agentId: MAIN_AGENT_ID,
         topicKey,
       });
-      const desktopDraftKey = buildTopicReplyDraftKey({ ...scope, agentId: agentKey, topicKey });
-      const siblingDraftKey = buildTopicReplyDraftKey({
-        ...scope,
-        agentId: agentKey,
-        topicKey: "msg:m-2",
-      });
       const focus = vi.fn(() => {
         expect(
           useTopicStreamViewStore.getState().activeReplyTopicByAgentKey[agentKey]?.topicKey,
@@ -485,19 +480,25 @@ describe("TopicStreamList & read-watermark integration", () => {
       };
       try {
         const topicState = useTopicStreamViewStore.getState();
-        expect(topicState.inlineReplyDrafts[siblingDraftKey]).toBeUndefined();
+        const inlineAttachments = Object.values(topicState.inlineReplyDrafts).flatMap(
+          (draft) => draft.attachments,
+        );
+        expect(
+          within(screen.getByTestId("topic-thread-card-msg:m-2")).queryByTestId(
+            "composer-quote-card",
+          ),
+        ).toBeNull();
         if (compact) {
           expect(focus).toHaveBeenCalledOnce();
-          expect(topicState.inlineReplyDrafts[desktopDraftKey]).toBeUndefined();
+          expect(inlineAttachments).toEqual([]);
           expect(useDraftStore.getState().getDraftInput(compactDraftKey)?.attachments).toEqual([
             expect.objectContaining(attachment),
           ]);
         } else {
           expect(focus).not.toHaveBeenCalled();
           expect(topicState.activeReplyTopicByAgentKey[agentKey]).toBeUndefined();
-          expect(topicState.inlineReplyDrafts[desktopDraftKey]?.attachments).toEqual([
-            expect.objectContaining(attachment),
-          ]);
+          expect(inlineAttachments).toEqual([expect.objectContaining(attachment)]);
+          expect(card.getByTestId("composer-quote-card")).toBeInstanceOf(HTMLElement);
           expect(document.activeElement).toBe(
             screen.getByTestId(`topic-inline-reply-input-${topicKey}`),
           );
@@ -630,6 +631,56 @@ describe("TopicStreamList & read-watermark integration", () => {
     });
   });
 
+  it.each([
+    { leadAgentId: undefined, leadServerId: undefined },
+    { leadAgentId: "lead-1", leadServerId: "lead-host" },
+  ])("keeps the compact reply route and its projected lead metadata (%j)", (lead) => {
+    mockIsCompactFormFactor = true;
+    seedSession({ supportsTopicThreads: true, supportsTopicReadState: false });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const topicKey = "msg:m-1";
+    applyTopicAnchorToCache(queryClient, SERVER_ID, {
+      workspaceId: WORKSPACE_ID,
+      mainAgentId: MAIN_AGENT_ID,
+      anchor: {
+        workspaceId: WORKSPACE_ID,
+        mainAgentId: MAIN_AGENT_ID,
+        topicKey,
+        rootMessageId: "m-1",
+        rootPromptText: "Check API latency spike",
+        createdAt: new Date(1_000).toISOString(),
+        updatedAt: new Date(1_000).toISOString(),
+        ...lead,
+      },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <PaneProvider value={makePaneContextValue()}>
+          <TopicStreamList
+            serverId={SERVER_ID}
+            workspaceId={WORKSPACE_ID}
+            mainAgentId={MAIN_AGENT_ID}
+            streamItems={makeStreamItems()}
+            streamHead={[]}
+            pendingPermissions={[]}
+            isTurnActive={false}
+            isPaneFocused
+          />
+        </PaneProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId(`topic-inline-reply-compact-${topicKey}`));
+    const agentKey = buildTopicAgentKey(SERVER_ID, MAIN_AGENT_ID);
+    expect(useTopicStreamViewStore.getState().activeReplyTopicByAgentKey[agentKey]).toMatchObject({
+      topicKey,
+      rootMessageId: "m-1",
+      routeMode: "auto",
+      ...lead,
+    });
+  });
+
   it("restores the inline draft and transmission ID after unread filtering unmounts the card", async () => {
     seedSession({ supportsTopicThreads: true, supportsTopicReadState: false });
     const replyWorkspaceTopic = vi
@@ -682,6 +733,50 @@ describe("TopicStreamList & read-watermark integration", () => {
       text: "Preserve this answer",
       clientMessageId: replyWorkspaceTopic.mock.calls[0]?.[0]?.clientMessageId,
     });
+  });
+
+  it("sends a single wide topic reply on a legacy host without lead metadata", async () => {
+    seedSession({ supportsTopicThreads: true, supportsTopicReadState: false });
+    const replyWorkspaceTopic = vi.fn().mockResolvedValue({ error: null, entry: null });
+    vi.spyOn(getHostRuntimeStore(), "getSnapshot").mockReturnValue({
+      connectionStatus: "online",
+      client: { replyWorkspaceTopic },
+    } as never);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(APP_SETTINGS_QUERY_KEY, { ...DEFAULT_APP_SETTINGS, burstDraftEnabled: true });
+    render(
+      <QueryClientProvider client={qc}>
+        <PaneProvider value={makePaneContextValue()}>
+          <TopicStreamList
+            serverId={SERVER_ID}
+            workspaceId={WORKSPACE_ID}
+            mainAgentId={MAIN_AGENT_ID}
+            streamItems={makeStreamItems()}
+            streamHead={[]}
+            pendingPermissions={[]}
+            isTurnActive={false}
+            isPaneFocused
+          />
+        </PaneProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("topic-inline-reply-trigger-msg:m-1"));
+    const input = screen.getByTestId("topic-inline-reply-input-msg:m-1");
+    const text = "Legacy wide follow-up";
+    fireEvent.change(input, { target: { value: text } });
+    expect(screen.queryByTestId("composer-burst-toggle")).toBeNull();
+    fireEvent.click(screen.getByTestId("topic-inline-reply-send-msg:m-1"));
+    await vi.waitFor(() =>
+      expect(replyWorkspaceTopic).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          topicKey: "msg:m-1",
+          rootMessageId: "m-1",
+          routeMode: "auto",
+          text,
+        }),
+      ),
+    );
   });
 
   it("marks a single card with the observed epoch and omits sequence from a different epoch", async () => {

@@ -145,6 +145,28 @@ export const ru: TranslationResources = {
     },
   },
   composer: {
+    burst: {
+      toggle: "Черновик из нескольких частей",
+      settingDescription:
+        "Сохраняйте части в поле ввода и отправляйте их вместе, когда будете готовы.",
+      unsentCount: "{{count}} неотправленной части",
+      sendCount: "Отправить {{count}} части",
+      unsentCount_one: "{{count}} неотправленная часть",
+      unsentCount_other: "{{count}} неотправленной части",
+      sendCount_one: "Отправить {{count}} часть",
+      sendCount_other: "Отправить {{count}} части",
+      unsentCount_few: "{{count}} неотправленные части",
+      unsentCount_many: "{{count}} неотправленных частей",
+      sendCount_few: "Отправить {{count}} части",
+      sendCount_many: "Отправить {{count}} частей",
+      store: "Сохранить одну часть",
+      edit: "Изменить",
+      remove: "Удалить",
+      clear: "Очистить",
+      undo: "Отменить действие",
+      save: "Сохранить",
+      cancel: "Отмена",
+    },
     placeholders: {
       desktop: "Напишите агенту сообщение, отметьте @files или используйте /commands и /skills.",
       mobile: "Сообщение,@files,/commands",

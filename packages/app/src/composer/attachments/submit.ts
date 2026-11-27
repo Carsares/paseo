@@ -1,4 +1,6 @@
 import type { ComposerAttachment } from "@/attachments/types";
+import { composePromptTextWithQuotes } from "@/attachments/quote";
+import type { BurstInput, BurstSegment } from "@/composer/burst/model";
 import type { ImageAttachment } from "@/composer/types";
 import {
   isWorkspaceAttachment,
@@ -14,8 +16,152 @@ import { pluginResourceAttachmentToAgentAttachment } from "@/plugins/attachments
 
 export type ComposerAttachmentSubmitFormat = "forge" | "legacy-github";
 
+export function describeBurstAttachment(attachment: ComposerAttachment): string {
+  switch (attachment.kind) {
+    case "image":
+      return attachment.metadata.fileName || attachment.metadata.id;
+    case "file":
+      return attachment.attachment.fileName;
+    case "workspace_file":
+      return attachment.path;
+    case "quote":
+      return attachment.label || attachment.text.trim().split("\n", 1)[0].slice(0, 80);
+    case "plugin_resource":
+      return attachment.item.title;
+    case "browser_element":
+      return attachment.attachment.selector;
+    case "review":
+      return attachment.attachment.cwd;
+    case "chat_history":
+      return attachment.source.agentId;
+    case "forge.change_request_comment":
+    case "forge.change_request_review":
+    case "forge.change_request_check":
+    case "github.pull_request_comment":
+    case "github.pull_request_review":
+    case "github.pull_request_check":
+      return attachment.title;
+    default:
+      return attachment.item.title;
+  }
+}
+
 interface SplitComposerAttachmentsOptions {
   format?: ComposerAttachmentSubmitFormat;
+}
+
+interface ComposerBurstPayloadOptions extends SplitComposerAttachmentsOptions {
+  /** Topic thread replies upload inline images and decode supported image files as image blocks. */
+  profile?: "topic-thread";
+}
+
+const BURST_GROUP_LABELS = {
+  history: "Chat history context",
+  image: "Image",
+  attachment: "Other attachment",
+} as const;
+
+interface BurstAttachmentReference {
+  group: keyof typeof BURST_GROUP_LABELS;
+  name: string;
+}
+
+function topicThreadDecodesFileAsImage(mimeType: string): boolean {
+  // Match the MIME types in resolveTopicPromptAttachments on the host.
+  const normalized = mimeType.split(";", 1)[0]?.trim().toLowerCase();
+  return ["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"].some(
+    (type) => type === normalized,
+  );
+}
+
+function describeWireAttachment(
+  wire: AgentAttachment,
+  original: ComposerAttachment,
+  options: ComposerBurstPayloadOptions,
+): BurstAttachmentReference {
+  if (wire.type === "uploaded_file") {
+    const isImage =
+      options.profile === "topic-thread" && topicThreadDecodesFileAsImage(wire.mimeType);
+    return { group: isImage ? "image" : "attachment", name: wire.fileName };
+  }
+  if (wire.type === "text" && wire.contextKind === "chat_history") {
+    return { group: "history", name: wire.title || describeBurstAttachment(original) };
+  }
+  if (original.kind === "workspace_file") {
+    return { group: "attachment", name: original.path };
+  }
+  return {
+    group: "attachment",
+    name: "title" in wire && wire.title ? wire.title : describeBurstAttachment(original),
+  };
+}
+
+function describeWireImage(image: ImageAttachment, options: ComposerBurstPayloadOptions): string {
+  if (options.profile !== "topic-thread") return image.fileName || image.id;
+  const extension = image.mimeType.split("/")[1] ?? "png";
+  return image.fileName?.trim() || `image-${image.id}.${extension}`;
+}
+
+function describeDeliveredAttachment(
+  attachment: ComposerAttachment,
+  options: ComposerBurstPayloadOptions,
+): BurstAttachmentReference[] {
+  const wire = splitComposerAttachmentsForSubmit([attachment], options);
+  return [
+    ...wire.images.map((image) => ({
+      group: "image" as const,
+      name: describeWireImage(image, options),
+    })),
+    ...wire.attachments.map((value) => describeWireAttachment(value, attachment, options)),
+  ];
+}
+
+function singleBurstPayload<A>(part: BurstInput<A> | undefined) {
+  return {
+    text: part?.text ?? "",
+    attachments: [...(part?.attachments ?? [])],
+    count: part ? 1 : 0,
+  };
+}
+
+export function buildComposerBurstPayload<A extends ComposerAttachment>(
+  segments: readonly BurstSegment<A>[],
+  tail: BurstInput<A>,
+  options: ComposerBurstPayloadOptions = {},
+): { text: string; attachments: A[]; count: number } {
+  const parts = [...segments, tail].filter((part) => part.text.trim() || part.attachments.length);
+  if (parts.length <= 1) return singleBurstPayload(parts[0]);
+
+  const deliveredParts = parts.flatMap((part) => {
+    const body = composePromptTextWithQuotes(part.text, part.attachments);
+    const delivered = part.attachments.flatMap((attachment) => {
+      const references = describeDeliveredAttachment(attachment, options);
+      return references.length ? [{ attachment, references }] : [];
+    });
+    return body.trim() || delivered.length ? [{ part, body, delivered }] : [];
+  });
+  if (deliveredParts.length <= 1) return singleBurstPayload(deliveredParts[0]?.part);
+
+  // The host builds the prompt in groups: history, body, images, then other attachments.
+  // Positions are one-based within each group, including images decoded from topic thread uploads.
+  const positions = { history: 0, image: 0, attachment: 0 };
+  const attachments: A[] = [];
+  const text = deliveredParts
+    .map(({ body, delivered }, index) => {
+      const labels = delivered.flatMap(({ attachment, references }) => {
+        attachments.push(attachment);
+        return references.map(({ group, name }) => {
+          const position = ++positions[group];
+          return `${BURST_GROUP_LABELS[group]} #${position}: ${JSON.stringify(name)}`;
+        });
+      });
+      const heading = `Part ${index + 1}:`;
+      const blocks = [body.trim() ? `${heading}\n${body}` : heading];
+      if (labels.length) blocks.push(labels.map((label) => `- ${label}`).join("\n"));
+      return blocks.join("\n\n");
+    })
+    .join("\n\n");
+  return { text, attachments, count: deliveredParts.length };
 }
 
 export function resolveComposerAttachmentSubmitFormat(input: {

@@ -144,6 +144,23 @@ export const zhCN: TranslationResources = {
     },
   },
   composer: {
+    burst: {
+      toggle: "多句暂存",
+      settingDescription: "在输入框逐句暂存，准备好后一次发送整组。",
+      unsentCount: "尚未发送 {{count}} 句",
+      sendCount: "发送 {{count}} 句",
+      unsentCount_one: "尚未发送 {{count}} 句",
+      unsentCount_other: "尚未发送 {{count}} 句",
+      sendCount_one: "发送 {{count}} 句",
+      sendCount_other: "发送 {{count}} 句",
+      store: "存一句",
+      edit: "编辑",
+      remove: "移除",
+      clear: "清空",
+      undo: "撤销",
+      save: "保存",
+      cancel: "取消",
+    },
     placeholders: {
       desktop: "给 Agent 发消息，标记 @files，或使用 /commands 和 /skills",
       mobile: "发消息，@files，/commands",

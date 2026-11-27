@@ -42,12 +42,21 @@ import {
   getTopicReplyRecoveryId,
   isTopicComposerDraftSubmitting,
   resolveReplyComposerDraftKey,
+  scopeCompactReplyDraftKey,
   rememberTopicSubmission,
+  resolveTopicBurstRecipient,
+  resolveTopicReplyRoute,
+  type TopicReplyControl,
   submitActiveTopicReply,
   TopicDecisionStaleQuestionError,
 } from "@/agent-stream/topic-card/submit-topic-reply";
 import { PressHighlight } from "@/components/ui/press-highlight";
-import type { MessagePayload } from "@/composer/types";
+import type {
+  BurstTopicDelivery,
+  MessagePayload,
+  ResolveBurstTopicDelivery,
+} from "@/composer/types";
+import { useAppSettings } from "@/hooks/use-settings";
 import React, {
   memo,
   type ReactNode,
@@ -116,7 +125,13 @@ import {
   useDraftStore,
   type RecoveredTopicReplyTarget,
 } from "@/stores/draft-store";
-import type { QuoteTopicSourceMetadata, WorkspaceComposerAttachment } from "@/attachments/types";
+import type {
+  ComposerAttachment,
+  QuoteTopicSourceMetadata,
+  WorkspaceComposerAttachment,
+} from "@/attachments/types";
+import { useBurstDraft } from "@/composer/burst/model";
+import { agentBurstScope } from "@/composer/submit";
 import { useWorkspaceAttachmentScopeKey } from "@/attachments/workspace-attachments-store";
 import { COMPACT_CONTENT_WIDTH, useIsCompactFormFactor } from "@/constants/layout";
 import { isNative, isWeb } from "@/constants/platform";
@@ -1478,6 +1493,10 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
     const resolveSourceDraftKey = () =>
       resolveVisibleReplyDraftKey(serverId, workspaceId, sideChatSourceId);
     const draftKey = resolveSourceDraftKey();
+    if (!draftKey) {
+      toastApi.error(t("topicWorkbench.control.targetChanged"));
+      return;
+    }
     const appended = await appendSideChatReplyToDraft({
       draftKey,
       text: quoteText,
@@ -1487,8 +1506,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
         return (
           isSideChatMainAgent(source, workspaceId, serverId) &&
           !isHandoffInputLocked(serverId, sideChatSourceId) &&
-          !isTopicComposerDraftSubmitting(draftKey) &&
-          draftKey === resolveSourceDraftKey()
+          !isTopicComposerDraftSubmitting(draftKey)
         );
       },
     });
@@ -1526,6 +1544,10 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
               const quote = createQuoteAttachment({ text: quoteText, label, ...metadata });
               if (!quote.text) return;
               const draftKey = resolveVisibleReplyDraftKey(serverId, workspaceId, agentId);
+              if (!draftKey) {
+                toastApi.error(t("topicWorkbench.control.targetChanged"));
+                return;
+              }
               if (isTopicComposerDraftSubmitting(draftKey)) {
                 toastApi.error(t("topicWorkbench.topicStream.quoteAfterSending"));
                 return;
@@ -2454,10 +2476,14 @@ function ActiveAgentComposer({
     hasOrdinaryQuotes,
     quotedTopicTitle,
     canEditTopicReply,
+    canShowComposer,
     topicDraftKey,
+    topicBurstDraftKey,
     ordinaryDraftKey,
     submittingTopicDraftKey,
     topicQueue,
+    supportsBurstSubmission,
+    resolveBurstTopicDelivery,
     recoveredTopicDecisions,
     handleOpenRecoveredDecision,
     handleToggleReplyRouteMode,
@@ -2503,10 +2529,11 @@ function ActiveAgentComposer({
         handleToggleReplyRouteMode={canEditTopicReply ? handleToggleReplyRouteMode : undefined}
         handleCancelReplyTopic={handleCancelReplyTopic}
       />
-      {canEditTopicReply ? (
+      {canShowComposer ? (
         <DraftComposer
           key={topicDraftKey ?? agentId}
           topicDraftKey={topicDraftKey}
+          topicBurstDraftKey={topicBurstDraftKey}
           topicQueue={topicQueue}
           onDeliverQueuedTopic={sendQueuedTopicReply}
           agentId={agentId}
@@ -2518,7 +2545,10 @@ function ActiveAgentComposer({
           onChangeText={agentInputDraft.editText}
           textReplacement={agentInputDraft.textReplacement}
           attachments={agentInputDraft.attachments}
-          attachmentScopeKeys={attachmentScopeKeys}
+          attachmentScopeKeys={
+            // Workspace-shared attachments stay in the root draft as topic recipients change.
+            activeReplyTopic && !activeReplyTopic.decisionContext ? undefined : attachmentScopeKeys
+          }
           onOpenWorkspaceAttachment={handleOpenWorkspaceAttachment}
           onChangeAttachments={agentInputDraft.setAttachments}
           cwd={cwd}
@@ -2538,11 +2568,14 @@ function ActiveAgentComposer({
           onComposerHeightChange={onComposerHeightChange}
           onMessageSent={onMessageSent}
           onSubmitMessage={onSubmitMessageOverride}
+          supportsBurstSubmission={supportsBurstSubmission}
+          resolveBurstTopicDelivery={resolveBurstTopicDelivery}
           onClientSlashCommand={handleClientSlashCommand}
           allowSideChat={allowSideChat}
           isCompactLayout={isCompactComposerLayout}
         />
-      ) : (
+      ) : null}
+      {!canEditTopicReply && (
         <Text style={styles.topicReplyContextText} accessibilityLiveRegion="polite">
           {t("topicWorkbench.control.writeUnavailable")}
         </Text>
@@ -2709,12 +2742,59 @@ function CompactTopicReplyContext({
   );
 }
 
+function topicSelectionKey(target: ActiveTopicReplyTarget) {
+  return JSON.stringify([
+    target.topicKey,
+    target.rootMessageId,
+    target.taskId,
+    target.routeMode,
+    target.leadServerId,
+    target.leadAgentId,
+  ]);
+}
+
+// External quote actions resolve the same confirmed scope as the visible composer.
+interface VisibleTopicDraft {
+  selection: string;
+  delegationId?: string;
+  key: string;
+}
+const visibleTopicDrafts = new Map<string, Set<VisibleTopicDraft>>();
+
 function resolveVisibleReplyDraftKey(serverId: string, workspaceId: string, agentId: string) {
-  const target =
-    useTopicStreamViewStore.getState().activeReplyTopicByAgentKey[
-      buildTopicAgentKey(serverId, agentId)
-    ] ?? null;
-  return resolveReplyComposerDraftKey({ serverId, workspaceId, agentId, target });
+  const state = useTopicStreamViewStore.getState();
+  const target = state.activeReplyTopicByAgentKey[buildTopicAgentKey(serverId, agentId)] ?? null;
+  if (!target || target.decisionContext) {
+    return resolveReplyComposerDraftKey({ serverId, workspaceId, agentId, target });
+  }
+  const bindings = visibleTopicDrafts.get(JSON.stringify([serverId, workspaceId, agentId]));
+  const supportsTopicControl = selectHostFeature(
+    useSessionStore.getState(),
+    serverId,
+    "workspaceTopicControlV1",
+  );
+  const delegationId = supportsTopicControl
+    ? state.explicitControlRecipientByTopic[
+        buildTopicControlSelectionKey({
+          serverId,
+          workspaceId,
+          mainAgentId: agentId,
+          topicKey: target.topicKey,
+        })
+      ]
+    : undefined;
+  const selection = topicSelectionKey(target);
+  return (
+    (bindings &&
+      [...bindings].findLast(
+        (binding) => binding.selection === selection && binding.delegationId === delegationId,
+      )?.key) ??
+    scopeCompactReplyDraftKey(
+      resolveReplyComposerDraftKey({ serverId, workspaceId, agentId, target }),
+      target,
+      { route: null, explicitDelegationId: delegationId },
+    )
+  );
 }
 
 function RecoveredDecisionDraft({
@@ -2841,7 +2921,7 @@ function useOrdinaryQuoteDestination({
   agentId: string;
   ordinaryComposer: boolean;
   supportsTopicThreads: boolean;
-  attachments: AgentInputDraft["attachments"];
+  attachments: ComposerAttachment[];
 }) {
   const hasOrdinaryQuotes = useMemo(
     () => ordinaryComposer && getNonemptyQuoteAttachments(attachments).length > 0,
@@ -2909,6 +2989,75 @@ function useOrdinaryQuoteDestination({
   return { quotedReplyTopic, hasOrdinaryQuotes, quotedTopicTitle };
 }
 
+function topicDestinationKey(target: ActiveTopicReplyTarget) {
+  return JSON.stringify([target.topicKey, target.rootMessageId, target.taskId]);
+}
+
+export function resolveCompactTopicDelivery(input: {
+  serverId: string;
+  workspaceId: string;
+  agentId: string;
+  target: ActiveTopicReplyTarget;
+  text: string;
+  supportsTopicThreads: boolean;
+  control?: TopicReplyControl;
+}): BurstTopicDelivery | null {
+  const { target, agentId, serverId, workspaceId, text, supportsTopicThreads, control } = input;
+  if (!control) return null;
+  const recipient = resolveTopicBurstRecipient({
+    routeMode: resolveTopicReplyRoute(target, text),
+    mainAgentId: agentId,
+    hasLeadAgent: supportsTopicThreads && Boolean(target.leadAgentId),
+    verifiedRecipient: control.route,
+  });
+  return (
+    recipient && {
+      scope: JSON.stringify([
+        serverId,
+        workspaceId,
+        agentId,
+        topicDestinationKey(target),
+        recipient.kind,
+        recipient.kind === "main" ? recipient.agentId : recipient.identity,
+      ]),
+      recipient,
+      ...(recipient.kind === "main" && supportsTopicThreads
+        ? { attachmentProfile: "topic-thread" }
+        : {}),
+    }
+  );
+}
+
+export function prepareTopicComposerSubmission(
+  target: ActiveTopicReplyTarget,
+  payload: MessagePayload,
+  control: TopicReplyControl | undefined,
+  resolveDelivery: ResolveBurstTopicDelivery,
+  unavailableMessage: string,
+): { target: ActiveTopicReplyTarget; control?: TopicReplyControl } {
+  if (!payload.burstTopic || target.decisionContext) return { target, control };
+  const { delivery, parts, quotesInlined } = payload.burstTopic;
+  if (
+    !parts.length ||
+    parts.some((part) => {
+      const latest = resolveDelivery(part);
+      return (
+        latest?.scope !== delivery.scope || latest.attachmentProfile !== delivery.attachmentProfile
+      );
+    })
+  ) {
+    throw new Error(unavailableMessage);
+  }
+  return {
+    target: { ...target, routeMode: delivery.recipient.kind === "main" ? "main" : "auto" },
+    control: {
+      ...(control ?? { route: null }),
+      expectedBurstRecipient: delivery.recipient,
+      burstQuotesInlined: quotesInlined,
+    },
+  };
+}
+
 function useActiveTopicComposer({
   serverId,
   workspaceId,
@@ -2937,13 +3086,26 @@ function useActiveTopicComposer({
   const activeReplyTopic = useTopicStreamViewStore(
     (state) => state.activeReplyTopicByAgentKey[topicAgentKey] ?? null,
   );
+  const { settings } = useAppSettings();
+  const { segments: ordinaryBurstSegments, boxes: ordinaryBurstBoxes } =
+    useBurstDraft<ComposerAttachment>(agentBurstScope(serverId, agentId));
+  const ordinaryAttachments = useMemo(
+    () =>
+      !settings.burstDraftEnabled ||
+      resolveQuotedTopicRoutingTarget({ attachments: agentInputDraft.attachments })
+        ? agentInputDraft.attachments
+        : (ordinaryBurstSegments.find(({ attachments }) =>
+            resolveQuotedTopicRoutingTarget({ attachments }),
+          )?.attachments ?? agentInputDraft.attachments),
+    [agentInputDraft.attachments, ordinaryBurstSegments, settings.burstDraftEnabled],
+  );
   const { quotedReplyTopic, hasOrdinaryQuotes, quotedTopicTitle } = useOrdinaryQuoteDestination({
     serverId,
     workspaceId,
     agentId,
     ordinaryComposer: isMainControlStream && !activeReplyTopic,
     supportsTopicThreads,
-    attachments: agentInputDraft.attachments,
+    attachments: ordinaryAttachments,
   });
   const recoveryScope = buildDecisionRecoveryScope(serverId, workspaceId, agentId);
   const recoveredTopicDecisions = useDecisionRecoveryStore((state) => state.byScope[recoveryScope]);
@@ -2962,6 +3124,9 @@ function useActiveTopicComposer({
     controlTarget,
     hasRecoveredDrafts: Boolean(recoveredTopicDecisions?.length),
   });
+  // The selected quote controls its delivery permission, while the root tray owns every box.
+  const hasRootBurstDrafts = settings.burstDraftEnabled && ordinaryBurstBoxes.size > 0;
+  const canShowComposer = canEditTopicReply || (!activeReplyTopic && hasRootBurstDrafts);
   const supportsTopicControl = controlRoute !== undefined;
   const authoritySignal = topicAuthority?.signal;
   const setActiveReplyTopic = useTopicStreamViewStore((state) => state.setActiveReplyTopic);
@@ -2969,9 +3134,78 @@ function useActiveTopicComposer({
     (state) => state.clearActiveReplyTopicIfMatches,
   );
   const setActiveReplyRouteMode = useTopicStreamViewStore((state) => state.setActiveReplyRouteMode);
-  const topicDraftKey = activeReplyTopic
+  const resolveDelivery = useCallback(
+    (target: ActiveTopicReplyTarget, text: string) =>
+      resolveCompactTopicDelivery({
+        serverId,
+        workspaceId,
+        agentId,
+        target,
+        text,
+        supportsTopicThreads,
+        control: controlRoute,
+      }),
+    [agentId, controlRoute, serverId, supportsTopicThreads, workspaceId],
+  );
+  const resolveBurstTopicDelivery = useCallback<ResolveBurstTopicDelivery>(
+    ({ text, attachments }) => {
+      if (activeReplyTopic) return resolveDelivery(activeReplyTopic, text);
+      if (!isMainControlStream || !supportsTopicThreads) return undefined;
+      const attributed = resolveQuotedTopicRoutingTarget({ attachments });
+      if (!attributed) return undefined;
+      if (
+        !canWrite() ||
+        !quotedReplyTopic ||
+        topicDestinationKey(attributed) !== topicDestinationKey(quotedReplyTopic)
+      ) {
+        return null;
+      }
+      return resolveDelivery(quotedReplyTopic, text);
+    },
+    [
+      activeReplyTopic,
+      canWrite,
+      isMainControlStream,
+      quotedReplyTopic,
+      resolveDelivery,
+      supportsTopicThreads,
+    ],
+  );
+  const topicBurstDraftKey = activeReplyTopic
     ? resolveReplyComposerDraftKey({ serverId, workspaceId, agentId, target: activeReplyTopic })
     : undefined;
+  const topicDraftKey =
+    activeReplyTopic && topicBurstDraftKey
+      ? scopeCompactReplyDraftKey(topicBurstDraftKey, activeReplyTopic, controlRoute)
+      : undefined;
+  const selectionKey =
+    activeReplyTopic && !activeReplyTopic.decisionContext
+      ? topicSelectionKey(activeReplyTopic)
+      : undefined;
+  const registrationKey = JSON.stringify([serverId, workspaceId, agentId]);
+  const explicitDelegationId = controlRoute?.explicitDelegationId;
+  useLayoutEffect(() => {
+    if (!selectionKey || !topicDraftKey) return;
+    const binding = {
+      selection: selectionKey,
+      delegationId: explicitDelegationId,
+      key: topicDraftKey,
+    };
+    const bindings = visibleTopicDrafts.get(registrationKey) ?? new Set<VisibleTopicDraft>();
+    bindings.add(binding);
+    visibleTopicDrafts.set(registrationKey, bindings);
+    return () => {
+      bindings.delete(binding);
+      if (!bindings.size) visibleTopicDrafts.delete(registrationKey);
+    };
+  }, [explicitDelegationId, registrationKey, selectionKey, topicDraftKey]);
+
+  const isCurrentTopicDraft = useCallback(
+    () => resolveVisibleReplyDraftKey(serverId, workspaceId, agentId) === topicDraftKey,
+    [agentId, serverId, topicDraftKey, workspaceId],
+  );
+  const compactBurstScope = JSON.stringify(["compact-topic-composer", topicBurstDraftKey]);
+  const { boxes: compactBurstBoxes } = useBurstDraft<ComposerAttachment>(compactBurstScope);
   const canOpenRecovered = useCallback(
     (target: RecoveredTopicReplyTarget) =>
       topicWriteGuard(
@@ -3001,9 +3235,16 @@ function useActiveTopicComposer({
     setActiveReplyRouteMode(topicAgentKey, activeReplyTopic.routeMode === "main" ? "auto" : "main");
   }, [activeReplyTopic, canWrite, setActiveReplyRouteMode, topicAgentKey]);
   const clearSubmittedTarget = useCallback(
-    (clientMessageId: string) => {
+    (clientMessageId: string, submittedDestination?: string | null) => {
       if (!activeReplyTopic || !topicDraftKey) return;
       finishTopicSubmission(topicDraftKey, clientMessageId);
+      if (!activeReplyTopic.decisionContext && !isCurrentTopicDraft()) return;
+      const hasOtherBurstDestination =
+        supportsTopicControl &&
+        [...compactBurstBoxes].some(
+          ([destination, box]) => destination !== submittedDestination && box.segments.length > 0,
+        );
+      if (hasOtherBurstDestination) return;
       const recoveryId = getTopicReplyRecoveryId(activeReplyTopic);
       if (recoveryId) useDecisionRecoveryStore.getState().remove(recoveryScope, recoveryId);
       clearActiveReplyTopicIfMatches(topicAgentKey, {
@@ -3015,7 +3256,16 @@ function useActiveTopicComposer({
         selection: activeReplyTopic,
       });
     },
-    [activeReplyTopic, clearActiveReplyTopicIfMatches, recoveryScope, topicAgentKey, topicDraftKey],
+    [
+      activeReplyTopic,
+      clearActiveReplyTopicIfMatches,
+      compactBurstBoxes,
+      isCurrentTopicDraft,
+      recoveryScope,
+      supportsTopicControl,
+      topicAgentKey,
+      topicDraftKey,
+    ],
   );
 
   const sendQueuedTopicReply = useCallback(
@@ -3049,21 +3299,33 @@ function useActiveTopicComposer({
       if (!canWrite()) throw new Error(t("topicWorkbench.control.writeUnavailable"));
       const submittedTarget = activeReplyTopic;
       if (!submittedTarget || !topicDraftKey) throw new Error(t("composer.errors.failedToSend"));
-      const clientMessageId = rememberTopicSubmission(
-        topicDraftKey,
-        { ...submittedTarget, control: controlRoute },
-        payload,
-      );
+      if (!submittedTarget.decisionContext && !isCurrentTopicDraft()) {
+        throw new Error(t("topicWorkbench.control.targetChanged"));
+      }
+      const clientMessageId =
+        payload.clientMessageId ??
+        rememberTopicSubmission(
+          topicDraftKey,
+          { ...submittedTarget, control: controlRoute },
+          payload,
+        );
       setSubmittingTopicDraftKey(topicDraftKey);
       try {
+        const prepared = prepareTopicComposerSubmission(
+          submittedTarget,
+          payload,
+          controlRoute && { ...controlRoute, signal: authoritySignal, canWrite },
+          resolveBurstTopicDelivery,
+          t("topicWorkbench.control.targetChanged"),
+        );
         const sent = await submitActiveTopicReply({
           queryClient,
           serverId,
           workspaceId,
           agentId,
-          activeReplyTopic: submittedTarget,
+          activeReplyTopic: prepared.target,
           payload,
-          control: controlRoute && { ...controlRoute, signal: authoritySignal, canWrite },
+          control: prepared.control,
           supportsTopicThreads,
           supportsButlerV1,
           supportsForgeAttachments,
@@ -3071,7 +3333,7 @@ function useActiveTopicComposer({
           disconnectedMessage: t("workspace.terminal.hostDisconnected"),
         });
         if (!sent) throw new Error(t("composer.errors.failedToSend"));
-        clearSubmittedTarget(clientMessageId);
+        clearSubmittedTarget(clientMessageId, payload.burstTopic?.delivery.scope);
       } catch (err) {
         if (err instanceof TopicDecisionStaleQuestionError && submittedTarget.decisionContext) {
           const staleMessage = t("topicWorkbench.topicStream.decisionBlockingQuestionStale");
@@ -3105,9 +3367,11 @@ function useActiveTopicComposer({
       activeReplyTopic,
       agentId,
       clearSubmittedTarget,
+      isCurrentTopicDraft,
       onErrorToast,
       queryClient,
       refreshActiveDecisionContext,
+      resolveBurstTopicDelivery,
       serverId,
       supportsButlerV1,
       supportsForgeAttachments,
@@ -3123,15 +3387,12 @@ function useActiveTopicComposer({
     async (payload: MessagePayload) => {
       if (!canWrite()) throw new Error(t("topicWorkbench.control.writeUnavailable"));
       const submittedTarget = resolveQuotedTopicRoutingTarget({
-        attachments: payload.attachments,
-        activeReplyTopic: null,
+        attachments: payload.burstTopic?.parts[0]?.attachments ?? payload.attachments,
       });
       if (
         !submittedTarget ||
         !quotedReplyTopic ||
-        submittedTarget.topicKey !== quotedReplyTopic.topicKey ||
-        submittedTarget.rootMessageId !== quotedReplyTopic.rootMessageId ||
-        submittedTarget.taskId !== quotedReplyTopic.taskId ||
+        topicDestinationKey(submittedTarget) !== topicDestinationKey(quotedReplyTopic) ||
         !workspaceId ||
         (supportsTopicControl &&
           (!controlView ||
@@ -3139,21 +3400,30 @@ function useActiveTopicComposer({
       ) {
         throw new Error(t("composer.errors.failedToSend"));
       }
-      const clientMessageId = rememberTopicSubmission(
-        ordinaryDraftKey,
-        { ...quotedReplyTopic, control: controlRoute },
-        payload,
-      );
+      const clientMessageId =
+        payload.clientMessageId ??
+        rememberTopicSubmission(
+          ordinaryDraftKey,
+          { ...quotedReplyTopic, control: controlRoute },
+          payload,
+        );
       setSubmittingTopicDraftKey(ordinaryDraftKey);
       try {
+        const prepared = prepareTopicComposerSubmission(
+          quotedReplyTopic,
+          payload,
+          controlRoute && { ...controlRoute, signal: authoritySignal, canWrite },
+          resolveBurstTopicDelivery,
+          t("topicWorkbench.control.targetChanged"),
+        );
         const sent = await submitActiveTopicReply({
           queryClient,
           serverId,
           workspaceId,
           agentId,
-          activeReplyTopic: quotedReplyTopic,
+          activeReplyTopic: prepared.target,
           payload,
-          control: controlRoute && { ...controlRoute, signal: authoritySignal, canWrite },
+          control: prepared.control,
           supportsTopicThreads,
           supportsButlerV1,
           supportsForgeAttachments,
@@ -3181,6 +3451,7 @@ function useActiveTopicComposer({
       topicAuthority,
       supportsTopicControl,
       queryClient,
+      resolveBurstTopicDelivery,
       serverId,
       supportsButlerV1,
       supportsForgeAttachments,
@@ -3236,10 +3507,14 @@ function useActiveTopicComposer({
     hasOrdinaryQuotes,
     quotedTopicTitle,
     canEditTopicReply,
+    canShowComposer,
     topicDraftKey,
+    topicBurstDraftKey,
     ordinaryDraftKey,
     submittingTopicDraftKey,
     topicQueue,
+    supportsBurstSubmission: !controlTarget || supportsTopicControl,
+    resolveBurstTopicDelivery,
     recoveredTopicDecisions: recoveredTopicDecisions?.filter(canOpenRecovered),
     handleOpenRecoveredDecision,
     handleToggleReplyRouteMode,
@@ -3260,6 +3535,7 @@ function ScopedTopicDraftComposer({
   return (
     <Composer
       {...props}
+      topicDraftKey={topicDraftKey}
       textSource={draft.textSource}
       onChangeText={draft.editText}
       textReplacement={draft.textReplacement}

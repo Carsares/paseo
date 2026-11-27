@@ -41,6 +41,7 @@ export interface ActiveTopicReplyTarget {
   taskId?: string;
   rootMessageId?: string;
   leadAgentId?: string;
+  leadServerId?: string;
   leadTitle?: string;
   promptPreview: string;
   routeMode: TopicReplyRouteMode;
@@ -61,10 +62,16 @@ export function buildTopicControlSelectionKey(scope: {
   return JSON.stringify([scope.serverId, scope.workspaceId, scope.mainAgentId, scope.topicKey]);
 }
 
+export interface TopicCorrectionRequest {
+  text: string;
+  delegationId: string;
+}
+
 export interface TopicReplyDraft {
   text: string;
   attachments: UserComposerAttachment[];
   routeMode: TopicReplyRouteMode;
+  requestedCorrection?: TopicCorrectionRequest;
 }
 
 export const EMPTY_TOPIC_REPLY_DRAFT: TopicReplyDraft = {

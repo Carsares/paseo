@@ -10,7 +10,7 @@ import type {
   TopicControlView,
 } from "@getpaseo/protocol/topic-control";
 import { buildTopicControlSelectionKey } from "@/stores/topic-stream-view-store";
-import { useVerifiedTopicRoute, type ResolvedTopicRoute } from "./topic-control-actions";
+import { useVerifiedTopicRoute } from "./topic-control-actions";
 import { selectTopicCardConclusion, TopicControlDetails } from "./topic-control-details";
 import { TopicControlOperations } from "./topic-control-operations";
 import { TopicControlPermission } from "./topic-control-permission";
@@ -66,6 +66,7 @@ import {
   buildTopicDisclosureKey,
   buildTopicReplyDraftKey,
   useTopicStreamViewStore,
+  type TopicCorrectionRequest,
 } from "@/stores/topic-stream-view-store";
 import type { Theme } from "@/styles/theme";
 import { formatTodoDueTimestamp, isTodoOverdue } from "@/todos/model";
@@ -87,6 +88,13 @@ import {
   type TopicDecisionSubmitResult,
 } from "./topic-decision-slot";
 import { TopicInlineComposer } from "./topic-inline-composer";
+import {
+  buildInlineTopicBurstScope,
+  isTopicComposerDraftSubmitting,
+  resolveTopicBurstRecipient,
+  type TopicBurstRecipient,
+  type TopicReplyControl,
+} from "./submit-topic-reply";
 import type { MessageImageReader } from "@/components/read-only-message-images";
 import { TopicReplyRow, TopicUserMessage } from "./topic-reply-row";
 import { useTopicAttentionRow } from "./use-topic-attention-row";
@@ -675,12 +683,7 @@ export interface TopicThreadCardProps {
     routeMode: TopicReplyRouteMode,
     clientMessageId?: string,
     attachments?: ComposerAttachment[],
-    control?: {
-      route: ResolvedTopicRoute | null;
-      explicitDelegationId?: string;
-      signal?: AbortSignal;
-      canWrite?: () => boolean;
-    },
+    control?: TopicReplyControl,
   ) => Promise<boolean> | boolean;
   onRetryTopic?: (topic: TopicUnit, retry: TopicRetryCandidate) => void;
   retryUploadNames?: ReadonlyMap<string, string[]>;
@@ -689,6 +692,7 @@ export interface TopicThreadCardProps {
     routeMode: TopicReplyRouteMode,
     quote?: QuoteComposerAttachment,
     suggestedText?: string,
+    control?: TopicReplyControl,
   ) => void;
   onConvertToTodo: (input: {
     topic: TopicUnit;
@@ -1613,9 +1617,18 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
   const { t } = useTranslation();
   const hold = useDisclosureHold();
   const isCompact = useIsCompactFormFactor();
+  const inlineReplyDraftKey = buildTopicReplyDraftKey({
+    serverId: serverId ?? "",
+    workspaceId: workspaceId ?? "",
+    agentId: agentKey,
+    topicKey: topic.topicKey,
+  });
   const [quoteFocusId, setQuoteFocusId] = useState<string>();
 
-  const [suggestion, setSuggestion] = useState<{ text: string; delegationId: string }>();
+  const [suggestion, setSuggestion] = useState<TopicCorrectionRequest>();
+  const consumeCorrection = useCallback((accepted: TopicCorrectionRequest) => {
+    setSuggestion((current) => (current === accepted ? undefined : current));
+  }, []);
   const {
     explicitDelegationId,
     selectRecipient: chooseRecipient,
@@ -1793,8 +1806,17 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
       routeMode: TopicReplyRouteMode,
       clientMessageId: string,
       attachments?: ComposerAttachment[],
+      expectedBurstRecipient?: TopicBurstRecipient,
+      burstQuotesInlined?: boolean,
     ) => {
       if (!canWrite()) return false;
+      if (expectedBurstRecipient) {
+        return onSubmitDesktopReply(topic, text, routeMode, clientMessageId, attachments, {
+          ...(queueRoute ?? { route: null, canWrite }),
+          expectedBurstRecipient,
+          burstQuotesInlined,
+        });
+      }
       return queueRoute
         ? onSubmitDesktopReply(topic, text, routeMode, clientMessageId, attachments, queueRoute)
         : onSubmitDesktopReply(topic, text, routeMode, clientMessageId, attachments);
@@ -1840,16 +1862,33 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
       });
       if (!attachment.text) return;
       if (isCompact) {
-        onActivateCompactReply(topic, "auto", attachment);
+        if (controlEnabled) {
+          onActivateCompactReply(topic, "auto", attachment, undefined, {
+            route,
+            explicitDelegationId,
+          });
+        } else {
+          onActivateCompactReply(topic, "auto", attachment);
+        }
         return;
       }
-      const draftKey = buildTopicReplyDraftKey({
-        serverId: serverId ?? "",
-        workspaceId: workspaceId ?? "",
-        agentId: agentKey,
-        topicKey: topic.topicKey,
+      if (isTopicComposerDraftSubmitting(inlineReplyDraftKey)) return;
+      const store = useTopicStreamViewStore.getState();
+      const recipient = resolveTopicBurstRecipient({
+        routeMode: store.inlineReplyDrafts[inlineReplyDraftKey]?.routeMode ?? "auto",
+        mainAgentId: mainAgentId ?? agentKey,
+        hasLeadAgent: Boolean(topic.leadAgentId),
+        leadAgentId: topic.leadAgentId,
+        leadServerId: topic.leadServerId,
+        verifiedRecipient: controlEnabled ? route : undefined,
       });
-      useTopicStreamViewStore.getState().updateInlineReplyDraft(draftKey, (draft) => ({
+      const tailKey = buildInlineTopicBurstScope(
+        inlineReplyDraftKey,
+        topic.taskId,
+        topic.rootMessageId,
+        recipient,
+      );
+      store.updateInlineReplyDraft(tailKey, (draft) => ({
         ...draft,
         attachments: [...draft.attachments, attachment],
       }));
@@ -1858,12 +1897,15 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
     [
       agentKey,
       canWrite,
+      controlEnabled,
+      inlineReplyDraftKey,
       isCompact,
       isReplying,
+      explicitDelegationId,
+      mainAgentId,
       onActivateCompactReply,
-      serverId,
+      route,
       topic,
-      workspaceId,
     ],
   );
   const topicQuoteContext = useMemo(
@@ -1914,33 +1956,30 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
       chooseRecipient(delegationId);
       const text = t("topicWorkbench.control.conclusionRequest", { turn: turn.turnId });
       if (isCompact) {
-        onActivateCompactReply(topic, "auto", undefined, text);
+        onActivateCompactReply(topic, "auto", undefined, text, {
+          route: null,
+          explicitDelegationId: delegationId,
+        });
         return;
       }
-      const draftKey = buildTopicReplyDraftKey({
-        serverId: serverId ?? "",
-        workspaceId: workspaceId ?? "",
-        agentId: agentKey,
-        topicKey: topic.topicKey,
-      });
-      useTopicStreamViewStore
-        .getState()
-        .updateInlineReplyDraft(draftKey, (draft) =>
-          draft.text || draft.attachments.length ? draft : { ...draft, text, routeMode: "auto" },
-        );
+      const store = useTopicStreamViewStore.getState();
+      if (store.inlineReplyDrafts[inlineReplyDraftKey]?.routeMode === "main") {
+        store.updateInlineReplyDraft(inlineReplyDraftKey, (draft) => ({
+          ...draft,
+          routeMode: "auto",
+        }));
+      }
       setSuggestion({ text, delegationId });
     },
     [
-      agentKey,
       canWrite,
       chooseRecipient,
       control,
+      inlineReplyDraftKey,
       isCompact,
       onActivateCompactReply,
-      serverId,
       t,
       topic,
-      workspaceId,
     ],
   );
 
@@ -2137,11 +2176,17 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
               agentKey={agentKey}
               serverId={serverId}
               workspaceId={workspaceId}
+              mainAgentId={mainAgentId}
               topicKey={topic.topicKey}
+              taskId={topic.taskId}
+              rootMessageId={topic.rootMessageId}
               leadTitle={topic.leadTitle}
+              leadAgentId={topic.leadAgentId}
+              leadServerId={topic.leadServerId}
               hasLeadAgent={Boolean(topic.leadAgentId)}
               verifiedRecipient={controlEnabled ? route : undefined}
               requestedCorrection={suggestion}
+              onCorrectionAccepted={consumeCorrection}
               isSubmitting={isReplying}
               canWrite={canWrite}
               quoteFocusId={quoteFocusId}

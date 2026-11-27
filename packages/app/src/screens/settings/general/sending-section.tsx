@@ -1,6 +1,11 @@
 import { useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { SettingsCard, SettingsSection, SettingsSelect } from "@/components/settings";
+import {
+  SettingsCard,
+  SettingsSection,
+  SettingsSelect,
+  SettingsSwitch,
+} from "@/components/settings";
 import { useAppSettings, type SendShortcut, type SendBehavior } from "@/hooks/use-settings";
 import { useHardwareKeyboardPresent, supportsConfigurableComposerSendKeys } from "@/keyboard";
 import { getShortcutOs } from "@/utils/shortcut-platform";
@@ -36,6 +41,10 @@ export function SendingSection() {
     (sendShortcut: SendShortcut) => void updateSettings({ sendShortcut }),
     [updateSettings],
   );
+  const changeBurstDraft = useCallback(
+    (burstDraftEnabled: boolean) => void updateSettings({ burstDraftEnabled }),
+    [updateSettings],
+  );
   return (
     <SettingsSection title={t("settings.general.sending")}>
       <SettingsCard>
@@ -47,6 +56,12 @@ export function SendingSection() {
             onValueChange={changeSendShortcut}
           />
         ) : null}
+        <SettingsSwitch
+          label={t("composer.burst.toggle")}
+          hint={t("composer.burst.settingDescription")}
+          value={settings.burstDraftEnabled}
+          onValueChange={changeBurstDraft}
+        />
         <SettingsSelect
           label={t("settings.general.defaultSend.label")}
           hint={t(

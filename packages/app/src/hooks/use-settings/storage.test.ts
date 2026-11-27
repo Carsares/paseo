@@ -367,6 +367,40 @@ describe("loadAppSettingsFromStorage", () => {
     expect(result.sendShortcut).toBe("enter");
   });
 
+  it.each([{}, { burstDraftEnabled: "true" }])(
+    "keeps burst drafts disabled for missing or invalid stored preferences (%j)",
+    async (stored) => {
+      const deps = makeDeps({
+        storage: createInMemoryKeyValueStorage({
+          [APP_SETTINGS_KEY]: JSON.stringify({ sendShortcut: "mod-enter", ...stored }),
+        }),
+      });
+
+      const result = await loadAppSettingsFromStorage(deps);
+
+      expect(result.burstDraftEnabled).toBe(false);
+      expect(result.sendShortcut).toBe("mod-enter");
+    },
+  );
+
+  it("persists enabling and disabling burst drafts alongside the existing send shortcut", async () => {
+    const deps = makeDeps({
+      storage: createInMemoryKeyValueStorage({
+        [APP_SETTINGS_KEY]: JSON.stringify({ sendShortcut: "mod-enter" }),
+      }),
+    });
+    const queryClient = new QueryClient();
+
+    for (const burstDraftEnabled of [true, false]) {
+      await saveAppSettings({ deps, queryClient, updates: { burstDraftEnabled } });
+      expect(queryClient.getQueryData(APP_SETTINGS_QUERY_KEY)).toMatchObject({ burstDraftEnabled });
+      expect(await loadAppSettingsFromStorage(deps)).toMatchObject({
+        burstDraftEnabled,
+        sendShortcut: "mod-enter",
+      });
+    }
+  });
+
   it("defaults sidebar navigation items to an empty preference list", async () => {
     const deps = makeDeps();
 

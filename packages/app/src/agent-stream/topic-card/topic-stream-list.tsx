@@ -1,4 +1,3 @@
-import type { ResolvedTopicRoute } from "./topic-control-actions";
 import {
   matchTopicControl,
   originalPermissionKey,
@@ -35,7 +34,9 @@ import { useDraftStore } from "@/stores/draft-store";
 import {
   isTopicComposerDraftSubmitting,
   resolveReplyComposerDraftKey,
+  scopeCompactReplyDraftKey,
   submitActiveTopicReply,
+  type TopicReplyControl,
 } from "./submit-topic-reply";
 import { useRetainedPanelActive } from "@/components/retained-panel";
 import { Button } from "@/components/ui/button";
@@ -1273,14 +1274,16 @@ export const TopicStreamList = memo(function TopicStreamList({
       routeMode: TopicReplyRouteMode,
       clientMessageId?: string,
       attachments: ComposerAttachment[] = [],
-      control?: {
-        route: ResolvedTopicRoute | null;
-        explicitDelegationId?: string;
-        signal?: AbortSignal;
-        canWrite?: () => boolean;
-      },
+      control?: TopicReplyControl,
     ): Promise<boolean> => {
       if (!writeGuardFor(topic)() || submitLocks.current.has(topic.topicKey)) return false;
+      if (
+        control?.expectedBurstRecipient &&
+        (!supportsTopicControl || control.expectedBurstRecipient.kind === "legacy")
+      ) {
+        onErrorToast?.(t("topicWorkbench.control.targetChanged"));
+        return false;
+      }
       submitLocks.current.add(topic.topicKey);
       setReplyingTopics(new Set(submitLocks.current));
       try {
@@ -1294,6 +1297,8 @@ export const TopicStreamList = memo(function TopicStreamList({
             taskId: topic.taskId,
             rootMessageId: topic.rootMessageId,
             promptPreview: topic.rootPrompt.text.slice(0, 240),
+            leadAgentId: topic.leadAgentId,
+            leadServerId: topic.leadServerId,
             leadTitle: topic.leadTitle,
             routeMode,
           },
@@ -1318,6 +1323,7 @@ export const TopicStreamList = memo(function TopicStreamList({
       queryClient,
       serverId,
       supportsForgeAttachments,
+      supportsTopicControl,
       supportsTopicThreads,
       t,
       workspaceId,
@@ -1422,6 +1428,7 @@ export const TopicStreamList = memo(function TopicStreamList({
       routeMode: TopicReplyRouteMode,
       quote?: QuoteComposerAttachment,
       suggestedText?: string,
+      control?: TopicReplyControl,
     ) => {
       if (!writeGuardFor(topic)()) return;
       const active = useTopicStreamViewStore.getState().activeReplyTopicByAgentKey[agentKey];
@@ -1430,6 +1437,7 @@ export const TopicStreamList = memo(function TopicStreamList({
         taskId: topic.taskId,
         rootMessageId: topic.rootMessageId,
         leadAgentId: topic.leadAgentId,
+        leadServerId: topic.leadServerId,
         leadTitle: topic.leadTitle,
         promptPreview: topic.rootPrompt.text.slice(0, 60),
         routeMode:
@@ -1440,7 +1448,11 @@ export const TopicStreamList = memo(function TopicStreamList({
       if ((quote || suggestedText) && isHandoffInputLocked(serverId, mainAgentId)) return;
       const draftKey =
         quote || suggestedText
-          ? resolveReplyComposerDraftKey({ serverId, workspaceId, agentId: mainAgentId, target })
+          ? scopeCompactReplyDraftKey(
+              resolveReplyComposerDraftKey({ serverId, workspaceId, agentId: mainAgentId, target }),
+              target,
+              control,
+            )
           : null;
       if (draftKey && isTopicComposerDraftSubmitting(draftKey)) {
         onErrorToast?.(t("topicWorkbench.topicStream.quoteAfterSending"));

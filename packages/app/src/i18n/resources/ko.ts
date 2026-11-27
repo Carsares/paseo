@@ -144,6 +144,23 @@ export const ko: TranslationResources = {
     },
   },
   composer: {
+    burst: {
+      toggle: "여러 문장 임시 저장",
+      settingDescription: "입력창에서 문장을 하나씩 저장하고 준비되면 한꺼번에 보내세요.",
+      unsentCount: "미전송 {{count}}개",
+      sendCount: "{{count}}개 보내기",
+      unsentCount_one: "미전송 {{count}}개",
+      unsentCount_other: "미전송 {{count}}개",
+      sendCount_one: "{{count}}개 보내기",
+      sendCount_other: "{{count}}개 보내기",
+      store: "한 문장 저장",
+      edit: "편집",
+      remove: "삭제",
+      clear: "모두 지우기",
+      undo: "실행 취소",
+      save: "저장",
+      cancel: "취소",
+    },
     placeholders: {
       desktop: "에이전트에게 메시지를 보내거나 @files 태그, /commands, /skills를 사용하세요",
       mobile: "메시지, @files, /commands",

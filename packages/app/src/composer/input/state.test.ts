@@ -454,6 +454,19 @@ describe("resolveMessageInputEnterAction", () => {
     ).toBe("default-send");
   });
 
+  it("stores a filled tail and sends an empty tail or Mod+Enter in burst mode", () => {
+    const parts = { canStore: true, hasTail: true };
+    const burstMode = enterContext({ sendShortcut: "mod-enter", burst: parts });
+    expect(resolveMessageInputEnterAction(burstMode)).toBe("store");
+    expect(
+      resolveMessageInputEnterAction({ ...burstMode, burst: { ...parts, hasTail: false } }),
+    ).toBe("default-send");
+    expect(resolveMessageInputEnterAction({ ...burstMode, metaKey: true })).toBe("default-send");
+    expect(resolveMessageInputEnterAction({ ...burstMode, ctrlKey: true })).toBe("default-send");
+    expect(resolveMessageInputEnterAction({ ...burstMode, shiftKey: true })).toBeNull();
+    expect(resolveMessageInputEnterAction({ ...burstMode, altKey: true })).toBeNull();
+  });
+
   describe("composed with the send actions", () => {
     function actions() {
       const calls: string[] = [];

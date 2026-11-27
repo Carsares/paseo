@@ -1,4 +1,107 @@
 import { i18n } from "@/i18n/i18next";
+import { generateMessageId } from "@/types/stream";
+import { create } from "zustand";
+import type { ComposerAttachment } from "@/attachments/types";
+import type { BurstInput } from "@/composer/burst/model";
+import type { BurstTopicDelivery, ResolveBurstTopicDelivery } from "@/composer/types";
+
+export function agentBurstScope(serverId: string, agentId: string) {
+  return JSON.stringify(["agent-composer", serverId, agentId]);
+}
+
+export const useBurstSubmissionLocks = create<ReadonlySet<string>>(() => new Set());
+
+export function beginBurstSubmission(scope: string): (() => void) | null {
+  const locks = useBurstSubmissionLocks.getState();
+  if (locks.has(scope)) return null;
+  useBurstSubmissionLocks.setState(new Set([...locks, scope]), true);
+  return () => {
+    const next = new Set(useBurstSubmissionLocks.getState());
+    next.delete(scope);
+    useBurstSubmissionLocks.setState(next, true);
+  };
+}
+
+export const useBurstSubmissionErrors = create<ReadonlyMap<string, string>>(() => new Map());
+
+export function setBurstSubmissionError(scope: string, message?: string): void {
+  useBurstSubmissionErrors.setState((errors) => {
+    if (errors.get(scope) === message) return errors;
+    const next = new Map(errors);
+    if (message === undefined) next.delete(scope);
+    else next.set(scope, message);
+    return next;
+  }, true);
+}
+
+const burstSubmissionIds = new Map<string, Map<string, string>>();
+const burstTails = new Map<string, { revision: object | undefined; groupId: string }>();
+
+export function burstTailGroupId(draftKey: string, revision: object | undefined): string {
+  const previous = burstTails.get(draftKey);
+  if (previous && previous.revision === revision) return previous.groupId;
+  if (previous) finishBurstSubmission(previous.groupId);
+  const groupId = generateMessageId();
+  burstTails.set(draftKey, { revision, groupId });
+  return groupId;
+}
+
+export function forgetBurstTail(draftKey: string, groupId?: string): void {
+  const current = burstTails.get(draftKey);
+  if (!current || (groupId !== undefined && current.groupId !== groupId)) return;
+  burstTails.delete(draftKey);
+  finishBurstSubmission(current.groupId);
+}
+
+interface ResolveBurstGroupDeliveryInput {
+  parts: readonly BurstInput<ComposerAttachment>[];
+  destination: string | null | undefined;
+  resolve: ResolveBurstTopicDelivery | undefined;
+  canWrite: (() => boolean) | undefined;
+}
+
+export function resolveBurstGroupDelivery({
+  parts,
+  destination,
+  resolve,
+  canWrite,
+}: ResolveBurstGroupDeliveryInput): BurstTopicDelivery | null | undefined {
+  const destinations = resolve ? parts.map(resolve) : [];
+  const first = destinations[0];
+  const expected = destination === undefined ? (first?.scope ?? null) : destination;
+  if ((first?.scope ?? null) !== expected) return null;
+  if (first && canWrite?.() === false) return null;
+  if (
+    destinations.some(
+      (target) =>
+        target === null ||
+        (target?.scope ?? null) !== expected ||
+        target?.attachmentProfile !== first?.attachmentProfile,
+    )
+  ) {
+    return null;
+  }
+  return first;
+}
+
+export function rememberBurstSubmission(
+  groupId: string,
+  target: unknown,
+  payload: { text: string; attachments: readonly unknown[] },
+): string {
+  const signature = JSON.stringify([target, payload.text, payload.attachments]);
+  const intents = burstSubmissionIds.get(groupId) ?? new Map<string, string>();
+  const existing = intents.get(signature);
+  if (existing) return existing;
+  const id = generateMessageId();
+  intents.set(signature, id);
+  burstSubmissionIds.set(groupId, intents);
+  return id;
+}
+
+export function finishBurstSubmission(groupId: string): void {
+  burstSubmissionIds.delete(groupId);
+}
 
 export type AgentInputSubmitResult = "noop" | "queued" | "submitted" | "failed";
 

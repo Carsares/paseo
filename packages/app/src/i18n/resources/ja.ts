@@ -146,6 +146,23 @@ export const ja: TranslationResources = {
     },
   },
   composer: {
+    burst: {
+      toggle: "複数文の一時保存",
+      settingDescription: "入力欄で文を一つずつ保存し、準備ができたらまとめて送信します。",
+      unsentCount: "未送信 {{count}} 件",
+      sendCount: "{{count}} 件を送信",
+      unsentCount_one: "未送信 {{count}} 件",
+      unsentCount_other: "未送信 {{count}} 件",
+      sendCount_one: "{{count}} 件を送信",
+      sendCount_other: "{{count}} 件を送信",
+      store: "1 件保存",
+      edit: "編集",
+      remove: "削除",
+      clear: "全消去",
+      undo: "元に戻す",
+      save: "保存",
+      cancel: "キャンセル",
+    },
     placeholders: {
       desktop: "エージェントにメッセージ、@ファイル、/コマンドや/スキルを入力",
       mobile: "メッセージ、@ファイル、/コマンド",

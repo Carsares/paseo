@@ -145,6 +145,26 @@ export const ptBR: TranslationResources = {
     },
   },
   composer: {
+    burst: {
+      toggle: "Rascunhos em partes",
+      settingDescription:
+        "Guarde cada parte no campo de mensagem e envie todas juntas quando estiver pronto.",
+      unsentCount: "{{count}} partes não enviadas",
+      sendCount: "Enviar {{count}} partes",
+      unsentCount_one: "{{count}} parte não enviada",
+      unsentCount_other: "{{count}} partes não enviadas",
+      unsentCount_many: "{{count}} partes não enviadas",
+      sendCount_one: "Enviar {{count}} parte",
+      sendCount_other: "Enviar {{count}} partes",
+      sendCount_many: "Enviar {{count}} partes",
+      store: "Guardar uma parte",
+      edit: "Editar",
+      remove: "Remover",
+      clear: "Limpar tudo",
+      undo: "Desfazer",
+      save: "Salvar",
+      cancel: "Cancelar",
+    },
     placeholders: {
       desktop: "Envie uma mensagem ao agente, marque @files ou use /commands e /skills",
       mobile: "Mensagem, @files, /commands",

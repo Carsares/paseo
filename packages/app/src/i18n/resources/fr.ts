@@ -146,6 +146,26 @@ export const fr: TranslationResources = {
     },
   },
   composer: {
+    burst: {
+      toggle: "Brouillons en plusieurs parties",
+      settingDescription:
+        "Gardez chaque partie dans la zone de saisie, puis envoyez-les ensemble quand vous êtes prêt.",
+      unsentCount: "{{count}} parties non envoyées",
+      sendCount: "Envoyer {{count}} parties",
+      unsentCount_one: "{{count}} partie non envoyée",
+      unsentCount_other: "{{count}} parties non envoyées",
+      unsentCount_many: "{{count}} parties non envoyées",
+      sendCount_one: "Envoyer {{count}} partie",
+      sendCount_other: "Envoyer {{count}} parties",
+      sendCount_many: "Envoyer {{count}} parties",
+      store: "Garder une partie",
+      edit: "Modifier",
+      remove: "Retirer",
+      clear: "Tout effacer",
+      undo: "Annuler l’action",
+      save: "Enregistrer",
+      cancel: "Annuler",
+    },
     placeholders: {
       desktop: "Écrivez à l’agent, mentionnez des @fichiers ou utilisez les /commandes et /skills",
       mobile: "Message, @fichiers, /commandes",

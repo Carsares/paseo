@@ -152,7 +152,7 @@ export function runAlternateSendAction(ctx: SendActionContext): void {
   runDefaultSendAction(ctx);
 }
 
-export type MessageInputEnterAction = "alternate-send" | "default-send";
+export type MessageInputEnterAction = "alternate-send" | "default-send" | "store";
 
 export interface MessageInputEnterContext {
   submitOnEnter: boolean;
@@ -160,6 +160,8 @@ export interface MessageInputEnterContext {
   shiftKey: boolean;
   metaKey: boolean;
   ctrlKey: boolean;
+  altKey?: boolean;
+  burst?: { canStore: boolean; hasTail: boolean };
   isAgentRunning: boolean;
   onQueue: ((payload: MessagePayload) => void) | undefined;
 }
@@ -170,6 +172,11 @@ export function resolveMessageInputEnterAction(
   if (!ctx.submitOnEnter) return null;
   if (ctx.shiftKey) return null;
   const hasModifier = ctx.metaKey || ctx.ctrlKey;
+  if (ctx.burst) {
+    if (ctx.altKey) return null;
+    if (hasModifier) return "default-send";
+    if (ctx.burst.canStore) return ctx.burst.hasTail ? "store" : "default-send";
+  }
   if (ctx.sendShortcut === "mod-enter") return hasModifier ? "default-send" : null;
   if (hasModifier && ctx.isAgentRunning && ctx.onQueue) return "alternate-send";
   return "default-send";

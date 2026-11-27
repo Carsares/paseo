@@ -142,6 +142,24 @@ export const en = {
     },
   },
   composer: {
+    burst: {
+      toggle: "Multi-part drafts",
+      settingDescription:
+        "Store each part in the composer and send them together when you’re ready.",
+      unsentCount: "{{count}} unsent parts",
+      sendCount: "Send {{count}} parts",
+      unsentCount_one: "{{count}} unsent part",
+      unsentCount_other: "{{count}} unsent parts",
+      sendCount_one: "Send {{count}} part",
+      sendCount_other: "Send {{count}} parts",
+      store: "Store one part",
+      edit: "Edit",
+      remove: "Remove",
+      clear: "Clear",
+      undo: "Undo",
+      save: "Save",
+      cancel: "Cancel",
+    },
     placeholders: {
       desktop: "Message the agent, tag @files, or use /commands and /skills",
       mobile: "Message, @files, /commands",
@@ -3961,10 +3979,14 @@ type TranslationResourcesBase = WidenStringLeaves<typeof en>;
 type PluralCategory = "zero" | "one" | "two" | "few" | "many" | "other";
 type DurationPluralKey = `${"days" | "hours" | "minutes"}_${PluralCategory}`;
 type AgoPluralKey = `${"daysAgo" | "hoursAgo" | "minutesAgo"}_${PluralCategory}`;
+type BurstPluralKey = `${"unsentCount" | "sendCount"}_${PluralCategory}`;
 
 // i18next plural categories differ by locale, so locale catalogs may add the
 // explicit v4 suffixes they need while retaining the canonical fallback keys.
 export type TranslationResources = TranslationResourcesBase & {
+  composer: TranslationResourcesBase["composer"] & {
+    burst: TranslationResourcesBase["composer"]["burst"] & Partial<Record<BurstPluralKey, string>>;
+  };
   providerUsage: TranslationResourcesBase["providerUsage"] & {
     duration: TranslationResourcesBase["providerUsage"]["duration"] &
       Partial<Record<DurationPluralKey, string>>;

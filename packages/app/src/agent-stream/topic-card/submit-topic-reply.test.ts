@@ -7,7 +7,11 @@ import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import { encodeImages } from "@/utils/encode-images";
 import { submitAgentInput } from "@/composer/submit";
 import {
+  clearInlineTopicTailSubmission,
   deliverQueuedTopicReply,
+  finishTopicSubmission,
+  rememberTopicSubmission,
+  resolveTopicBurstRecipient,
   submitActiveTopicReply,
   submitQuotedTopicReplyIfMatched,
   usesHostTopicQueue,
@@ -57,6 +61,63 @@ describe("submitQuotedTopicReplyIfMatched", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("requires a receipt for the full main-controller submission", async () => {
+    const topic = { topicKey: "msg:root", rootMessageId: "root" };
+    const quote = createQuoteAttachment({ id: "part-quote", text: "Only inside first part" });
+    const text = "Part 1:\nFirst\n> Only inside first part\n\nPart 2:\nSecond";
+    const receipt = {
+      workspaceId: WORKSPACE_ID,
+      topicKey: topic.topicKey,
+      routedTo: "main",
+      targetAgentId: MAIN_AGENT_ID,
+      error: null,
+    };
+    const entry = {
+      ...topic,
+      workspaceId: WORKSPACE_ID,
+      mainAgentId: MAIN_AGENT_ID,
+      routedAgentId: MAIN_AGENT_ID,
+      sourceMessageId: "burst-message",
+      role: "user_followup",
+      status: "queued",
+      text,
+    };
+    replyWorkspaceTopic
+      .mockResolvedValueOnce({ ...receipt, entry: null })
+      .mockResolvedValueOnce({ ...receipt, entry: { ...entry, text: "First" } })
+      .mockResolvedValueOnce({
+        ...receipt,
+        entry: { ...entry, sourceMessageId: "old-single", text: "First" },
+      })
+      .mockResolvedValueOnce({ ...receipt, entry });
+    const submit = () =>
+      submitActiveTopicReply({
+        queryClient: new QueryClient(),
+        serverId: SERVER_ID,
+        workspaceId: WORKSPACE_ID,
+        agentId: MAIN_AGENT_ID,
+        activeReplyTopic: { ...topic, promptPreview: "", routeMode: "main" },
+        payload: { text, attachments: [quote], cwd: "" },
+        supportsTopicThreads: true,
+        supportsForgeAttachments: true,
+        disconnectedMessage: "Host disconnected",
+        clientMessageId: "burst-message",
+        control: {
+          route: null,
+          expectedBurstRecipient: { kind: "main", agentId: MAIN_AGENT_ID },
+          burstQuotesInlined: true,
+        },
+      });
+    await expect(submit()).rejects.toThrow();
+    await expect(submit()).rejects.toThrow();
+    await expect(submit()).rejects.toThrow();
+    await expect(submit()).resolves.toBe(true);
+    expect(replyWorkspaceTopic).toHaveBeenCalledTimes(4);
+    expect(replyWorkspaceTopic.mock.calls.map(([request]) => request.text)).toEqual(
+      Array.from({ length: 4 }, () => text),
+    );
   });
 
   it("routes a single-topic main composer quote (with files and images) directly into the original topic", async () => {
@@ -295,6 +356,128 @@ describe("submitQuotedTopicReplyIfMatched", () => {
 
     expect(replyWorkspaceTopic).not.toHaveBeenCalled();
   });
+
+  it("keeps a legacy expert destination frozen for burst topic replies", async () => {
+    const target = {
+      topicKey: "msg:legacy",
+      rootMessageId: "legacy-root",
+      leadAgentId: "legacy-specialist",
+      leadServerId: "legacy-host",
+      promptPreview: "Legacy topic",
+      routeMode: "auto" as const,
+    };
+    const expectedBurstRecipient = resolveTopicBurstRecipient({
+      routeMode: "auto",
+      mainAgentId: MAIN_AGENT_ID,
+      hasLeadAgent: true,
+      leadAgentId: target.leadAgentId,
+      leadServerId: target.leadServerId,
+      verifiedRecipient: undefined,
+    });
+    expect(expectedBurstRecipient).toEqual({
+      kind: "legacy",
+      identity: JSON.stringify(["legacy", "legacy-host", "legacy-specialist"]),
+    });
+    expect(
+      resolveTopicBurstRecipient({
+        routeMode: "auto",
+        mainAgentId: MAIN_AGENT_ID,
+        hasLeadAgent: true,
+        leadAgentId: target.leadAgentId,
+        leadServerId: target.leadServerId,
+        verifiedRecipient: null,
+      }),
+    ).toBeNull();
+
+    await expect(
+      submitActiveTopicReply({
+        queryClient: new QueryClient(),
+        serverId: SERVER_ID,
+        workspaceId: WORKSPACE_ID,
+        agentId: MAIN_AGENT_ID,
+        activeReplyTopic: target,
+        payload: { text: "Legacy follow-up", attachments: [], cwd: "" },
+        supportsTopicThreads: true,
+        supportsForgeAttachments: true,
+        disconnectedMessage: "Host disconnected",
+        control: { route: null, expectedBurstRecipient: expectedBurstRecipient! },
+      }),
+    ).resolves.toBe(true);
+    expect(replyWorkspaceTopic).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        topicKey: target.topicKey,
+        rootMessageId: target.rootMessageId,
+        routeMode: "auto",
+        text: "Legacy follow-up",
+      }),
+    );
+  });
+});
+
+it("binds a topic reply intent to content, attachment order and recipient", () => {
+  const draftKey = "topic-intent-test";
+  const target = { topicKey: "msg:root", promptPreview: "", routeMode: "main" as const };
+  const quote = createQuoteAttachment({ id: "same-quote", text: "Before" });
+  const extra = createQuoteAttachment({ id: "other-quote", text: "Other" });
+  const payload = {
+    text: "Part 1:\nFirst\n\nPart 2:\nSecond",
+    attachments: [quote, extra],
+    cwd: "",
+  };
+  const id = rememberTopicSubmission(draftKey, target, payload);
+  expect(rememberTopicSubmission(draftKey, target, payload)).toBe(id);
+  expect(
+    rememberTopicSubmission(draftKey, target, { ...payload, attachments: [extra, quote] }),
+  ).not.toBe(id);
+  expect(
+    rememberTopicSubmission(draftKey, target, {
+      ...payload,
+      attachments: [{ ...quote, text: "After" }, extra],
+    }),
+  ).not.toBe(id);
+  finishTopicSubmission(draftKey, id);
+  expect(rememberTopicSubmission(draftKey, target, payload)).not.toBe(id);
+});
+
+it("separates group and normal submission IDs for a shared draft key", () => {
+  const key = "shared-intent-key";
+  const target = { topicKey: "msg:root", promptPreview: "", routeMode: "main" as const };
+  const payloadA = { text: "Variant A", attachments: [], cwd: "" };
+  const payloadB = { ...payloadA, text: "Variant B" };
+  const options = { burstGroup: true };
+  const ordinary = rememberTopicSubmission(key, target, payloadA);
+  const groupA = rememberTopicSubmission(key, target, payloadA, options);
+  const groupB = rememberTopicSubmission(key, target, payloadB, options);
+  expect(groupA).not.toBe(ordinary);
+  expect(groupB).not.toBe(groupA);
+  finishTopicSubmission(key, ordinary, options);
+  expect(rememberTopicSubmission(key, target, payloadA, options)).toBe(groupA);
+  finishTopicSubmission(key, groupB, options);
+  const nextGroupA = rememberTopicSubmission(key, target, payloadA, options);
+  expect(nextGroupA).not.toBe(groupA);
+  finishTopicSubmission(key, groupA, options);
+  expect(rememberTopicSubmission(key, target, payloadA, options)).toBe(nextGroupA);
+  expect(rememberTopicSubmission(key, target, payloadA)).toBe(ordinary);
+  finishTopicSubmission(key, nextGroupA, options);
+  finishTopicSubmission(key, ordinary);
+});
+
+it("invalidates the deleted tail without forgetting the staged group's send", () => {
+  const key = "inline-tail-scope";
+  const target = { topicKey: "msg:root", promptPreview: "", routeMode: "main" as const };
+  const group = { burstGroup: true, groupId: "staged-group" };
+  const withTail = { ...group, includesInlineTail: true };
+  const staged = { text: "Staged", attachments: [], cwd: "" };
+  const combined = { ...staged, text: "Part 1:\nStaged\n\nPart 2:\nTail" };
+  const groupId = rememberTopicSubmission(key, target, staged, group);
+  const combinedId = rememberTopicSubmission(key, target, combined, withTail);
+  expect(rememberTopicSubmission(key, target, combined, withTail)).toBe(combinedId);
+
+  clearInlineTopicTailSubmission(key, group.groupId);
+
+  expect(rememberTopicSubmission(key, target, staged, group)).toBe(groupId);
+  expect(rememberTopicSubmission(key, target, combined, withTail)).not.toBe(combinedId);
+  finishTopicSubmission(key, groupId, group);
 });
 
 it("submits a busy topic follow-up to the host queue and keeps an unconfirmed draft", async () => {
@@ -344,6 +527,13 @@ it("submits a busy topic follow-up to the host queue and keeps an unconfirmed dr
       routeMode: "auto" as const,
       control: { route },
     };
+    const expectedBurstRecipient =
+      resolveTopicBurstRecipient({
+        routeMode: "auto",
+        mainAgentId: MAIN_AGENT_ID,
+        hasLeadAgent: true,
+        verifiedRecipient: route,
+      }) ?? undefined;
     const message = "Follow up";
     const attachments = [quote];
     const clearDraft = vi.fn();
@@ -375,7 +565,7 @@ it("submits a busy topic follow-up to the host queue and keeps an unconfirmed dr
             supportsTopicThreads: true,
             supportsForgeAttachments: true,
             disconnectedMessage: "Host disconnected",
-            control: target.control,
+            control: { ...target.control, expectedBurstRecipient },
             clientMessageId: "same-id",
           });
         },

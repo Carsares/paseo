@@ -15,6 +15,7 @@ import {
   TextInputKeyPressEventData,
   TextInputSelectionChangeEventData,
   type LayoutChangeEvent,
+  type PointerEvent,
 } from "react-native";
 import {
   useState,
@@ -78,6 +79,7 @@ import { getShortcutOs } from "@/utils/shortcut-platform";
 import type { MessageInputKeyboardActionKind } from "@/keyboard/actions";
 import { isImeComposingKeyboardEvent } from "@/utils/keyboard-ime";
 import { isNative, isWeb } from "@/constants/platform";
+import { Button } from "@/components/ui/button";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { useComposerKeyboardScope } from "@/composer/keyboard-scope";
 import { RenderProfile } from "@/utils/render-profiler";
@@ -86,6 +88,10 @@ import { ComposerInputPresentation } from "./presentation";
 import { resolveComposerInputMode, type ComposerInputMode } from "@/composer/input-mode";
 import { pasteLinkedClipboardText } from "@/composer/pasted-text";
 import { useWebImagePaste } from "./use-web-image-paste";
+import {
+  collectImageFilesFromClipboardData,
+  type ClipboardImageFile,
+} from "@/utils/image-attachments-from-files";
 import type { NativePastedFile } from "@/composer/native-pasted-image";
 import {
   EditingTextInput,
@@ -152,6 +158,11 @@ export interface MessageInputProps {
   value: string;
   onChangeText: (text: string) => void;
   onSubmit: (payload: MessagePayload) => void;
+  burst?: {
+    segmentCount: number;
+    onStage?: (text: string) => void;
+    compact: boolean;
+  };
   /** When true, the submit button is enabled even without text or images (e.g. external attachment selected). */
   hasExternalContent?: boolean;
   /** When true, the submit button stays visible and can submit even with no content. */
@@ -170,6 +181,7 @@ export interface MessageInputProps {
   attachmentMenuItems: AttachmentMenuItem[];
   onAttachButtonRef?: (node: View | null) => void;
   onAddImages?: (images: ImageAttachment[]) => void;
+  onPasteWebImages?: (files: readonly ClipboardImageFile[]) => void;
   onPasteImages?: (files: readonly NativePastedFile[]) => void;
   client: DaemonClient | null;
   /** Dictation start gate from host runtime (socket connected + directory ready). */
@@ -184,8 +196,10 @@ export interface MessageInputProps {
   beforeVoiceContent?: React.ReactNode;
   /** The realtime voice mode button, which takes the trailing disc while there is nothing to send. */
   voiceModeContent?: React.ReactNode;
-  /** Primary action to render when the agent is active and the composer has no sendable content. */
+  /** The stop action for an active agent. Burst mode can show it beside Send. */
   activeActionContent?: React.ReactNode;
+  /** The agent is active, including when submission is routed through the topic queue. */
+  showBurstStop?: boolean;
   voiceServerId?: string;
   voiceAgentId?: string;
   /** When true and there's sendable content, calls onQueue instead of onSubmit */
@@ -247,6 +261,7 @@ type WebTextInputKeyPressEvent = NativeSyntheticEvent<
     ctrlKey?: boolean;
     shiftKey?: boolean;
     altKey?: boolean;
+    repeat?: boolean;
     // Web-only: present on DOM KeyboardEvent during IME composition (CJK input).
     isComposing?: boolean;
     keyCode?: number;
@@ -464,6 +479,8 @@ interface DesktopKeyPressContext {
   isSubmitDisabled: boolean;
   isSubmitLoading: boolean;
   disabled: boolean;
+  burst?: { canStore: boolean; hasTail: boolean };
+  handleStoreAction: () => void;
   handleAlternateSendAction: () => void;
   handleDefaultSendAction: () => void;
 }
@@ -474,33 +491,47 @@ function handleDesktopKeyPressImpl(
 ): void {
   if (isImeComposingKeyboardEvent(event.nativeEvent)) return;
 
-  const { shiftKey, metaKey, ctrlKey, altKey } = event.nativeEvent;
+  const { key, shiftKey, metaKey, ctrlKey, altKey, repeat } = event.nativeEvent;
+  if (key === "Enter" && repeat && ctx.burst) {
+    if (!shiftKey && !altKey) event.preventDefault();
+    return;
+  }
 
-  if (ctx.onKeyPressCallback) {
-    const handled = ctx.onKeyPressCallback({
+  if (
+    ctx.onKeyPressCallback?.({
       key: event.nativeEvent.key,
       hasModifier: Boolean(shiftKey || metaKey || ctrlKey || altKey),
       preventDefault: () => event.preventDefault(),
       input: ctx.input,
-    });
-    if (handled) return;
-  }
+    })
+  )
+    return;
+  if (key !== "Enter") return;
+  runDesktopEnterAction(event, ctx);
+}
 
-  if (event.nativeEvent.key !== "Enter") return;
-
+function runDesktopEnterAction(event: WebTextInputKeyPressEvent, ctx: DesktopKeyPressContext) {
+  const { shiftKey, metaKey, ctrlKey, altKey } = event.nativeEvent;
   const action = resolveMessageInputEnterAction({
     submitOnEnter: ctx.submitOnEnter,
     sendShortcut: ctx.sendShortcut,
     shiftKey: shiftKey ?? false,
     metaKey: metaKey ?? false,
     ctrlKey: ctrlKey ?? false,
+    altKey,
+    burst: ctx.burst,
     isAgentRunning: ctx.isAgentRunning,
     onQueue: ctx.onQueue,
   });
   if (action === null) return;
 
+  if (ctx.burst) event.preventDefault();
   if (ctx.isSubmitDisabled || ctx.isSubmitLoading || ctx.disabled) return;
-  event.preventDefault();
+  if (!ctx.burst) event.preventDefault();
+  if (action === "store") {
+    ctx.handleStoreAction();
+    return;
+  }
   if (action === "alternate-send") {
     ctx.handleAlternateSendAction();
     return;
@@ -1119,6 +1150,7 @@ interface ResolvedMessageInputProps {
   value: string;
   onChangeText: (text: string) => void;
   onSubmit: (payload: MessagePayload) => void;
+  burst: MessageInputProps["burst"];
   hasExternalContent: boolean;
   allowEmptySubmit: boolean;
   submitButtonAccessibilityLabel: string | undefined;
@@ -1132,6 +1164,7 @@ interface ResolvedMessageInputProps {
   attachmentMenuItems: AttachmentMenuItem[];
   onAttachButtonRef: ((node: View | null) => void) | undefined;
   onAddImages: ((images: ImageAttachment[]) => void) | undefined;
+  onPasteWebImages: MessageInputProps["onPasteWebImages"];
   onPasteImages: ((files: readonly NativePastedFile[]) => void) | undefined;
   client: DaemonClient | null;
   isReadyForDictation: boolean | undefined;
@@ -1143,6 +1176,7 @@ interface ResolvedMessageInputProps {
   beforeVoiceContent: React.ReactNode;
   voiceModeContent: React.ReactNode;
   activeActionContent: React.ReactNode;
+  showBurstStop: boolean;
   voiceServerId: string | undefined;
   voiceAgentId: string | undefined;
   isAgentRunning: boolean;
@@ -1167,6 +1201,7 @@ function resolveMessageInputProps(props: MessageInputProps): ResolvedMessageInpu
     value: props.value,
     onChangeText: props.onChangeText,
     onSubmit: props.onSubmit,
+    burst: props.burst,
     hasExternalContent: props.hasExternalContent ?? false,
     allowEmptySubmit: props.allowEmptySubmit ?? false,
     submitButtonAccessibilityLabel: props.submitButtonAccessibilityLabel,
@@ -1180,6 +1215,7 @@ function resolveMessageInputProps(props: MessageInputProps): ResolvedMessageInpu
     attachmentMenuItems: props.attachmentMenuItems,
     onAttachButtonRef: props.onAttachButtonRef,
     onAddImages: props.onAddImages,
+    onPasteWebImages: props.onPasteWebImages,
     onPasteImages: props.onPasteImages,
     client: props.client,
     isReadyForDictation: props.isReadyForDictation,
@@ -1191,6 +1227,7 @@ function resolveMessageInputProps(props: MessageInputProps): ResolvedMessageInpu
     beforeVoiceContent: props.beforeVoiceContent,
     voiceModeContent: props.voiceModeContent,
     activeActionContent: props.activeActionContent,
+    showBurstStop: props.showBurstStop ?? false,
     voiceServerId: props.voiceServerId,
     voiceAgentId: props.voiceAgentId,
     isAgentRunning: props.isAgentRunning ?? false,
@@ -1243,13 +1280,19 @@ function shouldShowFullscreenControl(
   return compact && !readOnly && !overlayVisible && renderedLines > 2;
 }
 
+function keepEditorFocused(event: PointerEvent) {
+  if (isWeb) event.preventDefault();
+}
+
 export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
+  // oxlint-disable-next-line complexity -- renders the composer across input, voice and fullscreen states
   function MessageInput(props, ref) {
     const {
       value,
       onChangeText,
       onSubmit,
-      hasExternalContent,
+      burst,
+      hasExternalContent: externalContent,
       allowEmptySubmit,
       submitButtonAccessibilityLabel,
       submitButtonTestID,
@@ -1262,6 +1305,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       attachmentMenuItems,
       onAttachButtonRef,
       onAddImages,
+      onPasteWebImages,
       onPasteImages,
       client,
       isReadyForDictation,
@@ -1273,6 +1317,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       beforeVoiceContent,
       voiceModeContent,
       activeActionContent,
+      showBurstStop,
       voiceServerId,
       voiceAgentId,
       isAgentRunning,
@@ -1289,8 +1334,9 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       inputMode,
       readOnly,
       textReplacement,
-      submitLabel,
+      submitLabel: customSubmitLabel,
     } = resolveMessageInputProps(props);
+    const hasExternalContent = externalContent || Boolean(burst?.segmentCount);
     const { isPaneFocused } = useComposerKeyboardScope();
     const mode = resolveComposerInputMode(inputMode);
     const { t } = useTranslation();
@@ -1732,11 +1778,24 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       () => toast.error(t("composer.errors.pasteImageFailed")),
       [t, toast],
     );
+    const canPaste = !disabled && !readOnly && !isDictating && !isRealtimeVoiceForCurrentAgent;
+    useLayoutEffect(() => {
+      if (!isWeb || !webTextArea || !canPaste || !isConnected || !onPasteWebImages) return;
+      const receiveImages = (event: ClipboardEvent) => {
+        if (event.defaultPrevented || event.target !== webTextArea) return;
+        const files = collectImageFilesFromClipboardData(event.clipboardData);
+        if (!files.length) return;
+        if (!event.clipboardData?.getData("text/plain")) event.preventDefault();
+        onPasteWebImages(files);
+      };
+      webTextArea.addEventListener("paste", receiveImages);
+      return () => webTextArea.removeEventListener("paste", receiveImages);
+    }, [canPaste, isConnected, onPasteWebImages, webTextArea]);
     const { isPasting, hasPendingPaste } = useWebImagePaste({
       editor: webTextArea,
       scope: textReplacement.key,
-      enabled: ![disabled, readOnly, isDictating, isRealtimeVoiceForCurrentAgent].some(Boolean),
-      onImages: isConnected ? onAddImages : undefined,
+      enabled: canPaste,
+      onImages: isConnected && !onPasteWebImages ? onAddImages : undefined,
       onError: handleWebPasteError,
       onTextPaste: pasteLinkedClipboardText,
     });
@@ -1842,18 +1901,30 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     );
 
     const shouldHandleWebKeyPress = isWeb;
-    const shouldSubmitOnEnter = isWeb && !isCompact;
+    const shouldSubmitOnEnter = isWeb && (!isCompact || Boolean(burst));
+    const stageBurst = burst?.onStage;
+    const isStoreBlocked = isSendBlocked || isSubmitLoading || disabled || readOnly;
+    const handleStoreAction = useCallback(() => {
+      if (!stageBurst || hasPendingPaste() || isStoreBlocked) return;
+      stageBurst(textInputRef.current?.getText() ?? valueRef.current);
+    }, [stageBurst, hasPendingPaste, isStoreBlocked]);
 
     const handleDesktopKeyPress = useCallback(
       (event: WebTextInputKeyPressEvent) => {
         if (!shouldHandleWebKeyPress) return;
+        const input = getComposerInputSnapshot(
+          textInputRef.current,
+          valueRef.current,
+          selectionRef.current,
+        );
         handleDesktopKeyPressImpl(event, {
           onKeyPressCallback,
-          input: getComposerInputSnapshot(
-            textInputRef.current,
-            valueRef.current,
-            selectionRef.current,
-          ),
+          input,
+          burst: burst && {
+            canStore: Boolean(stageBurst),
+            hasTail: Boolean(input.text.trim()) || attachments.length > 0,
+          },
+          handleStoreAction,
           submitOnEnter: shouldSubmitOnEnter,
           sendShortcut,
           isAgentRunning,
@@ -1868,6 +1939,10 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       [
         shouldHandleWebKeyPress,
         onKeyPressCallback,
+        burst,
+        stageBurst,
+        attachments,
+        handleStoreAction,
         shouldSubmitOnEnter,
         sendShortcut,
         isAgentRunning,
@@ -1900,12 +1975,20 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         defaultSendBehavior,
         isAgentRunning,
       });
+    // Native software keyboards retain their newline key. In burst mode, the two visible actions
+    // also avoid using the iOS Return bridge, which does not expose composition or repeat.
     useIosHardwareKeyboardSubmit({
-      isEnabled: isInputFocused && !isSendButtonDisabled,
+      isEnabled: !burst && isInputFocused && !isSendButtonDisabled,
       onSubmit: handleDefaultSendAction,
     });
+    const hasBurstTail = hasLiveText || attachments.length > 0;
+    const burstCount = burst ? burst.segmentCount + Number(hasBurstTail) : 0;
+    const submitLabel =
+      burst && !canPressLoadingButton
+        ? t("composer.burst.sendCount", { count: burstCount })
+        : customSubmitLabel;
     const submitAccessibilityLabel = resolveSubmitAccessibilityLabel({
-      submitButtonAccessibilityLabel,
+      submitButtonAccessibilityLabel: burst ? submitLabel : submitButtonAccessibilityLabel,
       canPressLoadingButton,
       defaultActionQueues,
       defaultSendBehavior,
@@ -1932,7 +2015,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     });
 
     const sendTooltipLabel = resolveSendTooltipLabel({
-      submitButtonAccessibilityLabel,
+      submitButtonAccessibilityLabel: burst ? submitLabel : submitButtonAccessibilityLabel,
       defaultActionQueues,
       t,
     });
@@ -2026,7 +2109,14 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     // Fullscreen always shows Send; without content it is disabled, and looks it.
     // With nothing to send and no voice mode, a disabled Send holds the trailing disc so the row
     // does not shift when typing starts.
-    const sendStandsIn = isFullscreen || primaryActionKind === "none";
+    const showBurstButtons =
+      !isFullscreen && Boolean(burst && (isNative || burst.compact || isCompact));
+    const showSeparateBurstStop = Boolean(burst) && showBurstStop;
+    const burstStop = showSeparateBurstStop ? activeActionContent : null;
+    const fullscreenBurstStop = isFullscreen ? burstStop : null;
+    const stopOwnsSeparateSlot = showSeparateBurstStop && primaryActionKind === "active";
+    const sendStandsIn =
+      isFullscreen || primaryActionKind === "none" || showBurstButtons || stopOwnsSeparateSlot;
     const presentedActionKind: PrimaryActionKind = sendStandsIn ? "send" : primaryActionKind;
     const isPresentedSendDisabled = resolvePresentationSendDisabled({
       standsIn: sendStandsIn,
@@ -2093,7 +2183,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
           submitLabel={submitLabel}
           submitButtonTestID={submitButtonTestID}
           glyph={toolbarGlyph}
-          sendKeys={resolveSendKeys(sendShortcut)}
+          sendKeys={resolveSendKeys(burst ? "mod-enter" : sendShortcut)}
           sendTooltipLabel={sendTooltipLabel}
         />
       ),
@@ -2114,6 +2204,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         submitLabel,
         submitButtonTestID,
         toolbarGlyph,
+        burst,
         sendShortcut,
         sendTooltipLabel,
       ],
@@ -2192,7 +2283,6 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       showsAttach: mode.showAttachments,
       showsAgentControls: leftContent != null,
     });
-    // The trailing control is always a disc: voice mode, then Send or Stop.
     const trailingEdge = "disc";
     const buttonRowStyle = useMemo(
       () => [
@@ -2203,6 +2293,35 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         },
       ],
       [controlSizing, leadingEdge, trailingEdge],
+    );
+    const burstActions = useMemo(
+      () => (
+        <View style={styles.burstActionRow}>
+          {stageBurst && (
+            <Button
+              variant="outline"
+              style={styles.burstAction}
+              disabled={!hasBurstTail || isStoreBlocked}
+              onPointerDown={keepEditorFocused}
+              onPress={handleStoreAction}
+              testID="composer-burst-store"
+            >
+              {t("composer.burst.store")}
+            </Button>
+          )}
+          {fullscreenBurstStop}
+          {sendButton}
+        </View>
+      ),
+      [
+        stageBurst,
+        hasBurstTail,
+        isStoreBlocked,
+        handleStoreAction,
+        t,
+        fullscreenBurstStop,
+        sendButton,
+      ],
     );
     const toolbar = useMemo(
       () => (
@@ -2229,7 +2348,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
               {leftContent}
             </View>
 
-            {/* Right: dictation, then the trailing action (voice mode, send or stop) */}
+            {/* Right: dictation, burst Stop, and the trailing action */}
             {!isFullscreen && (
               <View style={styles.rightButtonGroup}>
                 {beforeVoiceContent}
@@ -2245,13 +2364,18 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
                   voiceMuteToggleKeys={voiceMuteToggleKeys}
                   dictationToggleKeys={dictationToggleKeys}
                 />
-                <View style={styles.trailingDisc}>{sendButton}</View>
+                {burstStop}
+                {!showBurstButtons && <View style={styles.trailingDisc}>{sendButton}</View>}
               </View>
             )}
           </View>
+          {showBurstButtons && burstActions}
         </>
       ),
       [
+        showBurstButtons,
+        burstStop,
+        burstActions,
         buttonRowStyle,
         isFullscreen,
         mode.showAttachments,
@@ -2344,7 +2468,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
           controlSizing={controlSizing}
           surface={textSurface}
           toolbar={toolbar}
-          send={sendButton}
+          send={stageBurst || fullscreenBurstStop ? burstActions : sendButton}
           error={props.submissionError}
           onExit={exitFullscreen}
           inputWrapperRef={inputWrapperRef}
@@ -2483,6 +2607,16 @@ const styles = StyleSheet.create((theme: Theme) => ({
     flexDirection: "row",
     alignItems: "center",
     gap: TOOLBAR_CONTROL_GAP,
+  },
+  burstActionRow: {
+    alignSelf: "stretch",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: theme.spacing[2],
+  },
+  burstAction: {
+    flexGrow: 1,
   },
   rightButtonGroup: {
     flexShrink: 0,

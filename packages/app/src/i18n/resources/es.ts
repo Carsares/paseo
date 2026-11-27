@@ -145,6 +145,26 @@ export const es: TranslationResources = {
     },
   },
   composer: {
+    burst: {
+      toggle: "Borradores por partes",
+      settingDescription:
+        "Guarda cada parte en el cuadro de mensaje y envíalas juntas cuando quieras.",
+      unsentCount: "{{count}} partes sin enviar",
+      sendCount: "Enviar {{count}} partes",
+      unsentCount_one: "{{count}} parte sin enviar",
+      unsentCount_other: "{{count}} partes sin enviar",
+      unsentCount_many: "{{count}} partes sin enviar",
+      sendCount_one: "Enviar {{count}} parte",
+      sendCount_other: "Enviar {{count}} partes",
+      sendCount_many: "Enviar {{count}} partes",
+      store: "Guardar una parte",
+      edit: "Editar",
+      remove: "Quitar",
+      clear: "Borrar todo",
+      undo: "Deshacer",
+      save: "Guardar",
+      cancel: "Cancelar",
+    },
     placeholders: {
       desktop: "Envíe un mensaje al agente, etiquete@fileso use/commandsy/skills",
       mobile: "Mensaje,@files,/commands",

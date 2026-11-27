@@ -52,9 +52,13 @@ import {
   useDraftStore,
 } from "@/stores/draft-store";
 import { buildDraftStoreKey } from "@/stores/draft-keys";
-import { resolveReplyComposerDraftKey } from "@/agent-stream/topic-card/submit-topic-reply";
+import {
+  resolveReplyComposerDraftKey,
+  scopeCompactReplyDraftKey,
+} from "@/agent-stream/topic-card/submit-topic-reply";
 import {
   buildTopicAgentKey,
+  buildTopicControlSelectionKey,
   buildTopicReplyDraftKey,
   useTopicStreamViewStore,
 } from "@/stores/topic-stream-view-store";
@@ -190,6 +194,14 @@ afterEach(() => {
   useTopicStreamViewStore
     .getState()
     .setActiveReplyTopic(buildTopicAgentKey(serverId, agentId), null);
+  useTopicStreamViewStore.getState().setExplicitControlRecipient(
+    buildTopicControlSelectionKey({
+      serverId,
+      workspaceId: pane.workspaceId,
+      mainAgentId: agentId,
+      topicKey: "msg:a",
+    }),
+  );
   useTopicStreamViewStore.getState().closeTodoEditor();
   container.remove();
 });
@@ -534,6 +546,7 @@ async function mountTopicConversation(
       ),
     ).toBeTruthy();
   });
+  return settings;
 }
 
 it.each([
@@ -1367,17 +1380,18 @@ it.each([
   },
 );
 
-it("keeps a compact topic draft and attachment while write access is revoked", async () => {
-  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+function mockTopicWriteAccess(client: DaemonClient, initialAccess: "read_only" | "write") {
   type Listener = Parameters<
     ReturnType<DaemonClient["subscribeWorkspaceTopicControl"]>["subscribe"]
   >[0];
   const listeners = new Map<string, Listener>();
   let nextId = 0;
   let revision = 1;
+  let currentAccess = initialAccess;
   const scope = { workspaceId: pane.workspaceId, mainAgentId: agentId };
   const topicKey = "msg:a";
   const accessChange = (access: "read_only" | "write", fresh = false) => {
+    currentAccess = access;
     revision++;
     for (const [subscriptionId, listener] of listeners) {
       const address = { ...scope, subscriptionId, snapshotEpoch: "epoch", revision };
@@ -1403,7 +1417,7 @@ it("keeps a compact topic draft and attachment while write access is revoked", a
           revision,
           active: true,
           status: "ok",
-          access: nextId === 1 ? "read_only" : "write",
+          access: currentAccess,
         });
         return () => listeners.delete(subscriptionId);
       },
@@ -1438,6 +1452,12 @@ it("keeps a compact topic draft and attachment while write access is revoked", a
     requestId: "target",
     result: { status: "denied" },
   });
+  return { accessChange, scope, topicKey };
+}
+
+it("keeps a compact topic draft and attachment while write access is revoked", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const { accessChange, scope, topicKey } = mockTopicWriteAccess(client, "read_only");
   const reply = vi.spyOn(client, "replyWorkspaceTopic").mockResolvedValue({
     requestId: "reply",
     workspaceId: scope.workspaceId,
@@ -1510,6 +1530,329 @@ it("keeps a compact topic draft and attachment while write access is revoked", a
       }),
     ),
   );
+});
+
+it("keeps compact reply tails with their recipients across burst toggles", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const { scope, topicKey } = mockTopicWriteAccess(client, "write");
+  vi.mocked(client.resolveWorkspaceTopicControlTarget).mockImplementation(
+    async ({ explicitDelegationId }) => ({
+      requestId: "target",
+      result: {
+        status: "resolved",
+        scope: { ...scope, topicKey, rootMessageId: "a" },
+        recipient: {
+          targetServerId: serverId,
+          targetAgentId: explicitDelegationId ?? "specialist-a",
+        },
+        delegationId: explicitDelegationId ?? "specialist-a",
+        allowedIntents: ["queue"],
+        routeRevision: "verified",
+      },
+    }),
+  );
+  const settings = await mountTopicConversation(client, true, 390, false, [], {
+    features: { workspaceTopicControlV1: true },
+  });
+  const target = {
+    topicKey,
+    rootMessageId: "a",
+    promptPreview: "Topic a",
+    routeMode: "auto",
+  } as const;
+  const baseKey = resolveReplyComposerDraftKey({
+    serverId,
+    workspaceId: scope.workspaceId,
+    agentId,
+    target,
+  });
+  const selectionKey = buildTopicControlSelectionKey({ ...scope, serverId, topicKey });
+  const select = (delegationId?: string) =>
+    act(async () => {
+      useTopicStreamViewStore.getState().setExplicitControlRecipient(selectionKey, delegationId);
+    });
+  const setBurst = (burstDraftEnabled: boolean) =>
+    act(async () => {
+      settings.setQueryData(APP_SETTINGS_QUERY_KEY, {
+        ...DEFAULT_APP_SETTINGS,
+        burstDraftEnabled,
+      });
+    });
+  try {
+    await setBurst(true);
+    await act(async () => {
+      useDraftStore.getState().saveDraftInput({
+        draftKey: baseKey,
+        draft: { text: "Existing draft without a recipient", attachments: [] },
+      });
+    });
+    await page.getByTestId(`topic-inline-reply-compact-${topicKey}`).click();
+    const recipient = page.getByTestId("compact-topic-reply-route-toggle");
+    const input = page.getByRole("textbox", { name: "Message agent..." });
+    await expect.element(recipient).toHaveTextContent("specialist-a");
+    await expect.element(input).toHaveValue("");
+    await recipient.click();
+    await expect.element(input).toHaveValue("Existing draft without a recipient");
+    await recipient.click();
+    await expect.element(recipient).toHaveTextContent("specialist-a");
+    await expect.element(input).toHaveValue("");
+    await input.fill("Staged for A");
+    await page.getByTestId("composer-burst-store").click();
+    await expect.element(page.getByText("Staged for A", { exact: true })).toBeVisible();
+    await input.fill("Only for A");
+
+    await setBurst(false);
+    await select("specialist-b");
+    await expect.element(recipient).toHaveTextContent("specialist-b");
+    await expect.element(input).toHaveValue("");
+    await input.fill("Only for B");
+
+    await setBurst(true);
+    await expect.element(input).toHaveValue("Only for B");
+    await select("specialist-a");
+    await expect.element(recipient).toHaveTextContent("specialist-a");
+    await expect.element(input).toHaveValue("Only for A");
+    await expect.element(page.getByText("Staged for A", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Clear", exact: true }).click();
+  } finally {
+    await select();
+    await act(async () => {
+      useDraftStore.getState().clearDraftInput({ draftKey: baseKey, lifecycle: "abandoned" });
+      for (const delegationId of ["specialist-a", "specialist-b"]) {
+        const draftKey = scopeCompactReplyDraftKey(baseKey, target, {
+          route: null,
+          explicitDelegationId: delegationId,
+        });
+        useDraftStore.getState().clearDraftInput({ draftKey, lifecycle: "abandoned" });
+      }
+    });
+  }
+});
+
+it.each(["compact reply", "composer quote"] as const)(
+  "sends a legacy topic %s individually with burst drafts enabled",
+  async (entryPoint) => {
+    const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+    const topicKey = "msg:a";
+    const reply = vi.spyOn(client, "replyWorkspaceTopic").mockResolvedValue({
+      requestId: "reply",
+      workspaceId: pane.workspaceId,
+      topicKey,
+      routedTo: "main",
+      targetAgentId: agentId,
+      entry: null,
+      error: null,
+    });
+    const resolveRecipient = vi.spyOn(client, "resolveWorkspaceTopicControlTarget");
+    const settings = await mountTopicConversation(client, true, 390, false, [quoteAnswer]);
+    const input = page.getByRole("textbox", { name: "Message agent..." });
+    const send = page.getByRole("button", { name: "Send message", exact: true });
+    const storePart = page.getByTestId("composer-burst-store");
+    act(() => {
+      settings.setQueryData(APP_SETTINGS_QUERY_KEY, {
+        ...DEFAULT_APP_SETTINGS,
+        burstDraftEnabled: true,
+      });
+    });
+    if (entryPoint === "compact reply") {
+      await act(async () => {
+        useTopicStreamViewStore.getState().setExplicitControlRecipient(
+          buildTopicControlSelectionKey({
+            serverId,
+            workspaceId: pane.workspaceId,
+            mainAgentId: agentId,
+            topicKey,
+          }),
+          "saved-delegation-from-new-host",
+        );
+      });
+      await page.getByTestId(`topic-inline-reply-compact-${topicKey}`).click();
+    } else {
+      act(() => {
+        useDraftStore.getState().saveDraftInput({
+          draftKey: buildDraftStoreKey({ serverId, agentId }),
+          draft: {
+            text: "",
+            attachments: [
+              {
+                kind: "quote",
+                id: "legacy-topic-quote",
+                label: "Topic reference",
+                text: "Reference from topic A",
+                topicKey,
+                rootMessageId: "a",
+              },
+            ],
+          },
+        });
+      });
+      await expect
+        .element(page.getByTestId("composer-quote-destination"))
+        .toHaveTextContent("Reply to topic");
+    }
+
+    const text = "Legacy topic follow-up";
+    await input.fill(text);
+    await expect.element(storePart).not.toBeInTheDocument();
+    await send.click();
+    await vi.waitFor(() =>
+      expect(reply).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          topicKey,
+          rootMessageId: "a",
+          routeMode: "auto",
+          text: expect.stringContaining(text),
+        }),
+      ),
+    );
+    await expect.element(input).toHaveValue("");
+    expect(resolveRecipient).not.toHaveBeenCalled();
+  },
+);
+
+it("sends an ordinary box while the selected quoted box loses write access", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const { accessChange, scope, topicKey } = mockTopicWriteAccess(client, "write");
+  const ordinary = vi.spyOn(client, "sendAgentMessage").mockResolvedValue({});
+  const reply = vi.spyOn(client, "replyWorkspaceTopic").mockImplementation(async (request) => ({
+    requestId: "reply",
+    workspaceId: scope.workspaceId,
+    topicKey,
+    routedTo: "main",
+    targetAgentId: agentId,
+    error: null,
+    entry: {
+      ...scope,
+      entryId: "quoted-reply",
+      topicKey,
+      rootMessageId: "a",
+      routedAgentId: agentId,
+      sourceMessageId: request.clientMessageId,
+      text: request.text,
+      role: "user_followup",
+      status: "queued",
+      seq: 1,
+      createdAt: "2026-04-20T00:00:00.000Z",
+      updatedAt: "2026-04-20T00:00:00.000Z",
+    },
+  }));
+  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+    requestId: "anchors",
+    workspaceId: scope.workspaceId,
+    error: null,
+    entries: [],
+    anchors: [
+      {
+        ...scope,
+        topicKey,
+        rootMessageId: "a",
+        rootPromptText: "Topic a",
+        createdAt: "2026-04-20T00:00:00.000Z",
+        updatedAt: "2026-04-20T00:00:00.000Z",
+      },
+    ],
+  });
+  const settings = await mountTopicConversation(client, true, 390, false, [], {
+    features: { workspaceTopicControlV1: true },
+  });
+  act(() => {
+    settings.setQueryData(APP_SETTINGS_QUERY_KEY, {
+      ...DEFAULT_APP_SETTINGS,
+      burstDraftEnabled: true,
+    });
+  });
+  const input = page.getByRole("textbox", { name: "Message agent..." });
+  const storePart = page.getByTestId("composer-burst-store");
+  const tray = page.getByTestId("composer-burst-tray");
+  const send = page.getByRole("button", { name: "Send 1 part", exact: true });
+  const writeUnavailable = page.getByText(i18n.t("topicWorkbench.control.writeUnavailable"));
+  const ordinaryText = "Ordinary root draft";
+  const quotedText = "@main Quoted draft";
+  const draftKey = buildDraftStoreKey({ serverId, agentId });
+  const quote = {
+    kind: "quote" as const,
+    id: "quote-for-topic-a",
+    label: "Topic reference",
+    text: "Reference from topic A",
+    topicKey,
+    rootMessageId: "a",
+  };
+
+  await input.fill(ordinaryText);
+  await storePart.click();
+  await expect.element(tray.getByText(ordinaryText, { exact: true })).toBeVisible();
+  await act(async () => {
+    useDraftStore.getState().saveDraftInput({
+      draftKey,
+      draft: { text: quotedText, attachments: [quote] },
+    });
+  });
+  await expect
+    .element(page.getByTestId("composer-quote-destination"))
+    .toHaveTextContent("Reply to topic");
+  await input.fill(quotedText);
+  await storePart.click();
+  await expect.element(tray.getByRole("button", { name: quotedText, exact: true })).toBeVisible();
+  await expect.element(tray.getByText(quote.label, { exact: true })).toBeVisible();
+
+  await act(async () => accessChange("read_only"));
+  await expect.element(writeUnavailable).toBeVisible();
+  const ordinaryBox = tray.getByRole("button", { name: ordinaryText, exact: true });
+  await expect.element(ordinaryBox).toBeVisible();
+  await send.click();
+  await expect
+    .element(page.getByTestId("composer-error"))
+    .toHaveTextContent(i18n.t("topicWorkbench.control.targetChanged"));
+  expect(reply).not.toHaveBeenCalled();
+  expect(ordinary).not.toHaveBeenCalled();
+  await expect.element(tray.getByText(quote.label, { exact: true })).toBeVisible();
+
+  await ordinaryBox.click();
+  await expect.element(tray.getByText(quote.label, { exact: true })).not.toBeInTheDocument();
+  await send.click();
+  await vi.waitFor(() =>
+    expect(ordinary).toHaveBeenCalledExactlyOnceWith(
+      agentId,
+      ordinaryText,
+      expect.objectContaining({ messageId: expect.any(String) }),
+    ),
+  );
+  expect(reply).not.toHaveBeenCalled();
+  await expect.element(ordinaryBox).not.toBeInTheDocument();
+  await expect.element(tray.getByText(quotedText, { exact: true })).toBeVisible();
+  await expect.element(tray.getByText(quote.label, { exact: true })).toBeVisible();
+  await expect.element(writeUnavailable).toBeVisible();
+
+  await act(async () => accessChange("write", true));
+  await expect.element(writeUnavailable).not.toBeInTheDocument();
+  await send.click();
+  await vi.waitFor(() =>
+    expect(reply).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        topicKey,
+        routeMode: "main",
+        text: expect.stringMatching(/> Reference from topic A\n\n@main Quoted draft$/),
+      }),
+    ),
+  );
+  await expect.element(tray.getByText(quotedText, { exact: true })).not.toBeInTheDocument();
+
+  await act(async () => {
+    useDraftStore.getState().saveDraftInput({
+      draftKey,
+      draft: { text: "Unstaged quoted draft", attachments: [quote] },
+    });
+  });
+  await expect
+    .element(page.getByTestId("composer-quote-destination"))
+    .toHaveTextContent("Reply to topic");
+  await act(async () => accessChange("read_only"));
+  await expect.element(input).not.toBeInTheDocument();
+  expect(useDraftStore.getState().getDraftInput(draftKey)).toEqual({
+    text: "Unstaged quoted draft",
+    attachments: [quote],
+  });
+  act(() => useDraftStore.getState().clearDraftInput({ draftKey, lifecycle: "abandoned" }));
 });
 
 it.each(["accepted", "rejected"] as const)(

@@ -420,6 +420,65 @@ describe("pickAndPersistImages", () => {
 });
 
 describe("dispatchComposerAgentMessage", () => {
+  it("does not confirm a burst from local submission state when the host rejects it", async () => {
+    const client = createFakeSendClient();
+    const stream = createFakeStream();
+    const sendAgentMessage = vi
+      .fn<ComposerSendClient["sendAgentMessage"]>()
+      .mockRejectedValueOnce(new Error("Host did not confirm"))
+      .mockResolvedValueOnce({});
+    const reject = vi.fn(() => "accepted" as const);
+    const submission = {
+      agentId: "agent",
+      client: { ...client, sendAgentMessage },
+      submission: { ...stream, reject },
+      text: "Part 1:\n/foo\n\nPart 2:\nFollow up",
+      attachments: [
+        { kind: "workspace_file", path: "src/a.ts", selection: { kind: "whole_file" } },
+      ] as ComposerAttachment[],
+      encodeImages: async () => [],
+      clientMessageId: "burst-id",
+    };
+    await expect(dispatchComposerAgentMessage(submission)).rejects.toThrow("Host did not confirm");
+    expect(reject).toHaveBeenCalledExactlyOnceWith("agent", "burst-id");
+    // Start the retry against the same ID after the failed optimistic row is settled.
+    await dispatchComposerAgentMessage({ ...submission, submission: createFakeStream() });
+    expect(sendAgentMessage.mock.calls).toEqual([
+      [
+        "agent",
+        submission.text,
+        {
+          messageId: "burst-id",
+          images: [],
+          attachments: [
+            {
+              type: "text",
+              text: "Workspace file: src/a.ts",
+              title: "a.ts",
+              mimeType: "text/plain",
+            },
+          ],
+        },
+      ],
+      [
+        "agent",
+        submission.text,
+        {
+          messageId: "burst-id",
+          images: [],
+          attachments: [
+            {
+              type: "text",
+              text: "Workspace file: src/a.ts",
+              title: "a.ts",
+              mimeType: "text/plain",
+            },
+          ],
+        },
+      ],
+    ]);
+  });
+
   it("keeps a quoted Claude command off the wire and sends it unchanged after removing the quote", async () => {
     const client = createFakeSendClient();
     const stream = createFakeStream();

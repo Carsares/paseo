@@ -188,6 +188,29 @@ describe("translation resources", () => {
     }
   });
 
+  it("includes each locale's count forms for unsent parts and sending", () => {
+    for (const [locale, resource] of Object.entries({
+      en,
+      ar,
+      es,
+      fr,
+      ja,
+      ko,
+      "pt-BR": ptBR,
+      ru,
+      "zh-CN": zhCN,
+    })) {
+      const forms = flattenStrings(resource.composer.burst);
+      for (const category of new Intl.PluralRules(locale).resolvedOptions().pluralCategories) {
+        for (const key of ["unsentCount", "sendCount"]) {
+          expect(forms[`${key}_${category}`], `${locale}: ${key}_${category}`).toContain(
+            "{{count}}",
+          );
+        }
+      }
+    }
+  });
+
   it("localizes file link lookup states in every supported language", () => {
     const keys = ["searching", "unconfirmed", "opensFirst"] as const;
     for (const key of keys) {
