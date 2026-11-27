@@ -1313,28 +1313,23 @@ describe("resolveQuotedTopicRoutingTarget", () => {
     });
   });
 
-  it("deduplicates multiple quotes targeting the same topic and merges metadata", () => {
+  const topicA = {
+    kind: "quote" as const,
+    id: "q1",
+    text: "First clue",
+    topicKey: "task:T-100",
+    taskId: "T-100",
+    rootMessageId: "m-100",
+  };
+  const unknown = { kind: "quote" as const, id: "q-plain", text: "Plain selection without topic" };
+
+  it("deduplicates confirmed quotes from the same topic and ignores whitespace-only entries", () => {
     expect(
       resolveQuotedTopicRoutingTarget({
         attachments: [
-          {
-            kind: "quote",
-            id: "q1",
-            text: "First clue",
-            topicKey: "task:T-100",
-          },
-          {
-            kind: "quote",
-            id: "q-plain",
-            text: "Plain selection without topic",
-          },
-          {
-            kind: "quote",
-            id: "q2",
-            text: "Second clue",
-            topicKey: " task:T-100 ",
-            rootMessageId: "m-100",
-          },
+          topicA,
+          { ...unknown, text: " \n\t " },
+          { ...topicA, id: "q2", text: "Second clue", topicKey: " task:T-100 " },
         ],
       }),
     ).toEqual({
@@ -1345,6 +1340,22 @@ describe("resolveQuotedTopicRoutingTarget", () => {
       routeMode: "auto",
     });
   });
+
+  it.each([
+    [topicA, unknown],
+    [unknown, topicA],
+    [topicA, { ...unknown, topicKey: " " }],
+    [topicA, { ...topicA, rootMessageId: undefined }],
+    [topicA, { ...topicA, rootMessageId: "other-root" }],
+    [topicA, { ...topicA, taskId: "other-task" }],
+    [{ ...topicA, topicKey: "msg:other-root" }],
+    [{ ...topicA, topicKey: "selection:multiple-topics" }],
+  ])(
+    "uses the ordinary composer when any excerpt has unconfirmed identity (%#)",
+    (...attachments) => {
+      expect(resolveQuotedTopicRoutingTarget({ attachments })).toBeNull();
+    },
+  );
 
   it("returns null when quotes reference two or more distinct topics (cross-topic coordination)", () => {
     expect(

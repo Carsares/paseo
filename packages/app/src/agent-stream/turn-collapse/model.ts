@@ -9,10 +9,14 @@ import {
 } from "@/types/stream";
 import { summarizeToolCalls, type OverviewSummary } from "@/tool-calls/detail-level/overview/model";
 import {
+  agentSourceKey,
   getAgentSourceGroup,
   setAgentSourceGroup,
+  setAgentSourcePresentation,
   type AgentSourceGroup,
+  type AgentSourceInfo,
 } from "../agent-interactions";
+import { splitSourceReport } from "../reply-quote";
 
 export interface TurnCollapse {
   tail: StreamItem[];
@@ -45,6 +49,81 @@ const EMPTY_IDS: ReadonlySet<string> = new Set();
 const EMPTY_ROWS: ReadonlyMap<string, TurnSummaryItem> = new Map();
 const EMPTY_HOSTS: ReadonlyMap<string, string> = new Map();
 const NO_TOOLS = summarizeToolCalls([]);
+
+export function isTimelineConclusionPreview(item: StreamItem): boolean {
+  return item.kind === "assistant_message";
+}
+
+const sourceModeKey = Symbol("sourceReportMode");
+type SourceReportMode = "delivery" | "original";
+type SourceReportRow = StreamItem & { [sourceModeKey]?: SourceReportMode };
+const projectedReports = new WeakMap<
+  StreamItem,
+  Partial<Record<SourceReportMode, SourceReportRow>>
+>();
+
+export function getTimelineSourceReportMode(item: StreamItem): SourceReportMode | undefined {
+  return (item as SourceReportRow)[sourceModeKey];
+}
+
+function getExplicitReport(item: StreamItem): AgentSourceInfo | undefined {
+  if (item.kind !== "user_message") return undefined;
+  const source = getAgentSourceGroup(item)?.sourcesByItemId?.get(item.id);
+  return source?.status === "completed" && splitSourceReport(source.text) ? source : undefined;
+}
+
+function projectSourceReport(item: StreamItem, source: AgentSourceInfo, mode: SourceReportMode) {
+  let modes = projectedReports.get(item);
+  if (!modes) projectedReports.set(item, (modes = {}));
+  const previous = modes[mode];
+  if (previous) return previous;
+  const group: AgentSourceGroup = {
+    firstItemId: item.id,
+    itemCount: 1,
+    requiresExpansion: false,
+    sources: [source],
+    sourcesByItemId: new Map([[item.id, source]]),
+    ...(mode === "original" ? { opensOriginalReport: true } : {}),
+  };
+  const row = { ...item, [sourceModeKey]: mode };
+  setAgentSourceGroup(row, group);
+  setAgentSourcePresentation(row, { group, isGroupStart: true });
+  modes[mode] = row;
+  return row;
+}
+
+// The timeline does not carry provider commentary/final roles. Require explicit waiting
+// language AND source events on both sides in the same canonical turn before hiding prose.
+const WAITING_FOR_REPORTS =
+  /^(?:(?:i(?:'ll| will) )?wait(?:ing)? for (?:the )?(?:remaining |other )?(?:subagent )?reports|(?:我先|我会|正在)?等(?:待)?(?:其余|其他)?(?:子\s*Agent\s*)?(?:汇报|回报))[.!。！]?$/iu;
+
+function hasReportTransition(item: StreamItem): boolean {
+  return (
+    item.kind === "assistant_message" &&
+    !item.turnMetrics &&
+    !item.turnCanceled &&
+    WAITING_FOR_REPORTS.test(item.text.trim())
+  );
+}
+
+function collectReportEvidence(tail: StreamItem[], start: number, end: number, replyIndex: number) {
+  const reports = new Map<number, AgentSourceInfo>();
+  let lastHuman = start - 1;
+  for (let index = start; index < end; index++) {
+    const item = tail[index]!;
+    const source = getExplicitReport(item);
+    if (source) reports.set(index, source);
+    if (
+      index < replyIndex &&
+      item.kind === "user_message" &&
+      !item.sender &&
+      !getAgentSourceGroup(item)
+    ) {
+      lastHuman = index;
+    }
+  }
+  return { reports, lastHuman };
+}
 
 function summarizeTurn(
   items: readonly StreamItem[],
@@ -121,6 +200,14 @@ function isAssistantReply(item: StreamItem): boolean {
   );
 }
 
+function isStructuredSource(group: AgentSourceGroup | undefined): boolean {
+  return (
+    group?.sources.some(
+      (source) => source.status !== "message" || Boolean(source.taskId || source.rootMessageId),
+    ) ?? false
+  );
+}
+
 function findLastReplyIndex(tail: StreamItem[], start: number, end: number): number {
   for (let index = end - 1; index >= start; index -= 1) {
     const item = tail[index]!;
@@ -150,6 +237,7 @@ export function collapseTurns(input: CollapseTurnsInput): TurnCollapse {
   const nestedItemIds = new Set<string>();
   const hostIdByFoldedMessageId = new Map<string, string>();
   const hostIdByHiddenRowId = new Map<string, string>();
+  let projectedSourceReports = false;
 
   const appendSourceBlocks = (items: StreamItem[], isClosed: boolean, sourceLed: boolean) => {
     for (let index = 0; index < items.length; ) {
@@ -167,9 +255,10 @@ export function collapseTurns(input: CollapseTurnsInput): TurnCollapse {
         continue;
       }
       let end = index + group.itemCount;
-      if (sourceLed && index === 0) {
-        // A source that starts a run owns its response. A source steered into a
-        // human run owns only its incoming messages.
+      const structured = isStructuredSource(group);
+      if (sourceLed && index === 0 && !structured) {
+        // Older source-only runs may include their response. A structured source
+        // owns only the rows backed by its events, including in a source-led turn.
         while (end < items.length && !isTurnTrigger(items[end]!)) end += 1;
       }
       const expanded = input.expandedHostIds.has(host.id);
@@ -186,13 +275,83 @@ export function collapseTurns(input: CollapseTurnsInput): TurnCollapse {
         const revealed = input.getGroupedCalls(row.id) ?? [row];
         for (const item of revealed) {
           hostIdByFoldedMessageId.set(getStreamItemMessageId(item), host.id);
-          if (expanded) nestedItemIds.add(item.id);
-          else hostIdByHiddenRowId.set(item.id, summary.id);
+          if (expanded && !structured) nestedItemIds.add(item.id);
+          else if (!expanded) hostIdByHiddenRowId.set(item.id, summary.id);
         }
         if (expanded) output.push(...revealed);
       }
       index = end;
     }
+  };
+
+  const appendExplicitReports = (
+    runStart: number,
+    runEnd: number,
+    replyIndex: number,
+    isClosed: boolean,
+  ): boolean => {
+    const { reports, lastHuman } = collectReportEvidence(tail, runStart, runEnd, replyIndex);
+    if (!reports.size) return false;
+    projectedSourceReports = true;
+    const finalReply = replyIndex >= 0 ? tail[replyIndex] : undefined;
+    const finalTurnId =
+      isClosed && finalReply && !hasReportTransition(finalReply) ? finalReply.turnId : undefined;
+    const hasMainAnswer = (index: number) =>
+      Boolean(
+        finalTurnId &&
+        index > lastHuman &&
+        index < replyIndex &&
+        tail[index]?.turnId === finalTurnId,
+      );
+    const progressBySource = new Map<string, TurnSummaryItem>();
+    for (let index = runStart; index < runEnd; index++) {
+      const item = tail[index]!;
+      const source = reports.get(index);
+      if (!source) {
+        // Preserve distinct delivery sequences separated by visible timeline rows.
+        progressBySource.clear();
+        output.push(item);
+        continue;
+      }
+      if (!hasMainAnswer(index)) {
+        output.push(projectSourceReport(item, source, "delivery"));
+        continue;
+      }
+      const row = projectSourceReport(item, source, "original");
+      const key = agentSourceKey(source);
+      let summary = progressBySource.get(key);
+      if (!summary) {
+        summary = summaryRow(
+          item,
+          input.expandedHostIds.has(item.id),
+          NO_TOOLS,
+          input.previousSummaryRowsByHostId.get(item.id),
+          getAgentSourceGroup(row),
+        );
+        progressBySource.set(key, summary);
+        output.push(summary);
+        summaryRowsByHostId.set(item.id, summary);
+      }
+      const { hostId, id: summaryId, expanded } = summary;
+      const appendDetail = (detail: StreamItem) => {
+        hostIdByFoldedMessageId.set(getStreamItemMessageId(detail), hostId);
+        if (expanded) output.push(detail);
+        else hostIdByHiddenRowId.set(detail.id, summaryId);
+      };
+      appendDetail(row);
+      const transition = tail[index + 1];
+      if (
+        transition?.turnId === finalTurnId &&
+        transition &&
+        hasReportTransition(transition) &&
+        reports.has(index + 2) &&
+        hasMainAnswer(index + 2)
+      ) {
+        appendDetail(transition);
+        index++;
+      }
+    }
+    return true;
   };
 
   let runStart = 0;
@@ -201,9 +360,10 @@ export function collapseTurns(input: CollapseTurnsInput): TurnCollapse {
     const host = tail[runStart]!;
     const isClosed = runEnd < tail.length || !input.isLatestTurnOpen;
     const replyIndex = findLastReplyIndex(tail, runStart + 1, runEnd);
+    if (appendExplicitReports(runStart, runEnd, replyIndex, isClosed)) return;
     const sourceGroup = getAgentSourceGroup(host);
     const sourceLed = sourceGroup !== undefined;
-    const structuredSourceLed = sourceGroup?.sources.some((source) => source.status !== "message");
+    const structuredSourceLed = isStructuredSource(sourceGroup);
     if (
       input.collapseRegularTurns === false ||
       structuredSourceLed ||
@@ -237,7 +397,7 @@ export function collapseTurns(input: CollapseTurnsInput): TurnCollapse {
         )
       : folded;
     for (const item of revealed) {
-      if (staysVisibleWhenCollapsed(item)) continue;
+      if (staysVisibleWhenCollapsed(item) || getAgentSourceGroup(item)) continue;
       hostIdByFoldedMessageId.set(getStreamItemMessageId(item), host.id);
       if (expanded) nestedItemIds.add(item.id);
       else hostIdByHiddenRowId.set(item.id, host.id);
@@ -260,7 +420,7 @@ export function collapseTurns(input: CollapseTurnsInput): TurnCollapse {
   }
   flushRun(tail.length);
 
-  if (summaryRowsByHostId.size === 0) {
+  if (summaryRowsByHostId.size === 0 && !projectedSourceReports) {
     return {
       tail,
       nestedItemIds: EMPTY_IDS,

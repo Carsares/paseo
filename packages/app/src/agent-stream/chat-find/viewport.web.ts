@@ -1,13 +1,24 @@
 import type { FindUserMessageExpansion } from "@/components/user-message/quote-expansion-context";
 import type { ChatFindOperations } from "./model";
 import type { ChatFindProps } from "./types";
-import { findMessageMatches, findMessageRows, findRenderedMatches } from "./ranges.web";
+import { findMessageRows, findRenderedMatches } from "./ranges.web";
 
 interface ViewportInput {
   getBindings(): Pick<ChatFindProps, "viewportRef" | "revealLoadedMessage" | "visibleMessageIds">;
   getRoot(): HTMLElement | null;
   highlightName: string;
   setUserMessageExpansion?(value: FindUserMessageExpansion | null): void;
+  setSourceOriginalRowId?(rowId: string | null): void;
+}
+
+const originalSelector = '[data-find-source-original="true"]';
+
+function findRowMatches(row: HTMLElement, query: string): Range[] {
+  const all = findRenderedMatches(row, query);
+  const body = all.filter(
+    (range) => !range.startContainer.parentElement?.closest(originalSelector),
+  );
+  return body.length ? body : all;
 }
 
 function rowOf(range: Range): HTMLElement | null {
@@ -48,11 +59,13 @@ export function createFindViewport({
   getRoot,
   highlightName,
   setUserMessageExpansion,
+  setSourceOriginalRowId,
 }: ViewportInput): Pick<ChatFindOperations, "reveal" | "clear"> {
   return {
     clear() {
       CSS.highlights.delete(highlightName);
       setUserMessageExpansion?.(null);
+      setSourceOriginalRowId?.(null);
     },
     // The source message owns navigation; the rendered occurrence owns its position.
     reveal(messageId, query, occurrence, signal) {
@@ -60,8 +73,10 @@ export function createFindViewport({
         let frame = 0;
         let started = false;
         let requestedExpansion = false;
+        let requestedOriginal = false;
         // A different occurrence may live in a different quote in the same message.
         setUserMessageExpansion?.(null);
+        setSourceOriginalRowId?.(null);
         const deadline = performance.now() + 5000;
         const cleanup = () => {
           cancelAnimationFrame(frame);
@@ -70,6 +85,15 @@ export function createFindViewport({
         const cancelled = () => {
           cleanup();
           reject(new Error("Search cancelled"));
+        };
+        const revealOriginal = (rows: HTMLElement[]): boolean => {
+          if (requestedOriginal || !setSourceOriginalRowId) return false;
+          const row = rows.find((candidate) => candidate.querySelector(originalSelector));
+          const rowId = row?.dataset.historyRowId;
+          if (!rowId) return false;
+          requestedOriginal = true;
+          setSourceOriginalRowId(rowId);
+          return true;
         };
         const poll = () => {
           if (signal.aborted) {
@@ -100,10 +124,14 @@ export function createFindViewport({
             frame = requestAnimationFrame(poll);
             return;
           }
-          const ranges = findMessageMatches(getRoot(), messageId, query);
+          const ranges = rows.flatMap((row) => findRowMatches(row, query));
           const index =
             occurrence < 0 ? ranges.length - 1 : Math.min(occurrence, ranges.length - 1);
           const range = ranges[index];
+          if (!range && revealOriginal(rows)) {
+            frame = requestAnimationFrame(poll);
+            return;
+          }
           const expansion = range && setUserMessageExpansion && findUserMessageExpansion(range);
           if (expansion) {
             if (!requestedExpansion) {
@@ -115,6 +143,7 @@ export function createFindViewport({
           }
           cleanup();
           if (!range) {
+            setSourceOriginalRowId?.(null);
             resolve({ occurrence: 0, count: 0 });
             return;
           }
@@ -129,7 +158,7 @@ export function createFindViewport({
           current.viewportRef.current?.scrollToMessage?.(messageId, {
             signal,
             targetTop() {
-              const selected = row ? findRenderedMatches(row, query)[indexInRow] : undefined;
+              const selected = row ? findRowMatches(row, query)[indexInRow] : undefined;
               if (!selected) return null;
               CSS.highlights.set(highlightName, new Highlight(selected));
               const widget = getRoot()?.querySelector<HTMLElement>(

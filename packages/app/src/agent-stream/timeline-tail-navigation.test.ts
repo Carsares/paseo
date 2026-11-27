@@ -20,4 +20,20 @@ describe("returnToTimelineTail", () => {
       })),
     ).resolves.toEqual({ scrolled: 0, errors: 1, warnings: 1 });
   });
+
+  it("ignores a response that finishes after the panel moved on", async () => {
+    const request = new AbortController();
+    const scrollToBottom = vi.fn();
+    const onError = vi.fn();
+    const navigate = returnToTimelineTail({
+      fetchTail: () => Promise.resolve(),
+      scrollToBottom,
+      onError,
+      signal: request.signal,
+    });
+    request.abort();
+    await navigate;
+    expect(scrollToBottom).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  });
 });

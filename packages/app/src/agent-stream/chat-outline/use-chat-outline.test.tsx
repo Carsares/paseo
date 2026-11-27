@@ -23,7 +23,7 @@ const runtime = vi.hoisted(() => ({
 vi.mock("@/constants/platform", () => ({ isWeb: false, isNative: true }));
 vi.mock("lucide-react-native", async (importOriginal) => {
   const icons = await importOriginal<typeof import("lucide-react-native")>();
-  return { ...icons, ChevronUp: icons.ChevronDown };
+  return { ...icons, ChevronUp: icons.ChevronDown, Undo2: icons.ChevronDown };
 });
 
 const connectionListeners = new Set<() => void>();
@@ -188,8 +188,8 @@ describe("useChatOutline", () => {
     }
     const { findByRole, getByRole, getByTestId } = render(<Outline />);
 
-    const prompt = await findByRole("button", { name: "Prompt 3/5: Recovered question" });
-    expect(prompt.textContent).toBe("Prompt 3/5Recovered question");
+    const prompt = await findByRole("button", { name: "Recovered question" });
+    expect(prompt.textContent).toBe("Recovered question");
     const unloaded = getByRole("tab", { name: "2 of 5: Unloaded question" });
     fireEvent.focus(unloaded);
     expect(getByTestId("chat-outline-preview").textContent).toBe("Unloaded question");
@@ -211,6 +211,7 @@ describe("useChatOutline", () => {
         "server-1",
         "agent-1",
         expect.objectContaining({ cursor: { epoch: "epoch", seq: 25 } }),
+        expect.objectContaining({ canApply: expect.any(Function) }),
       ),
     );
   });
@@ -368,6 +369,7 @@ describe("useChatOutline", () => {
       "server-1",
       "agent-1",
       expect.objectContaining({ cursor: { epoch: "epoch-b", seq: 36 } }),
+      expect.objectContaining({ canApply: expect.any(Function) }),
     );
   });
 
@@ -628,7 +630,7 @@ describe("useChatOutline", () => {
 
       const view = render(<NativePromptBar head={isRefresh ? [] : loadedHead} />);
       if (isRefresh) {
-        await view.findByRole("button", { name: "Prompt 1/1: Previous question" });
+        await view.findByRole("button", { name: "Previous question" });
         view.rerender(<NativePromptBar head={loadedHead} />);
       }
       const requestsBeforeDisconnect = isRefresh ? 2 : 1;
@@ -639,7 +641,7 @@ describe("useChatOutline", () => {
         pending.reject(new Error("Client disconnected"));
       });
       expect(runtime.listAgentTimelinePrompts).toHaveBeenCalledTimes(requestsBeforeDisconnect);
-      const currentPrompt = { name: "Prompt 2/3: Current question" };
+      const currentPrompt = { name: "Current question" };
       expect(view.queryByRole("button", currentPrompt)).toBeNull();
 
       // The reconnect uses the same client, feature flag, timeline epoch, and loaded prompt.
@@ -662,12 +664,14 @@ describe("useChatOutline", () => {
         "server-1",
         "agent-1",
         expect.objectContaining({ cursor: { epoch: "epoch-1", seq: 25 } }),
+        expect.objectContaining({ canApply: expect.any(Function) }),
       );
       expect(runtime.fetchAgentTimeline).toHaveBeenNthCalledWith(
         2,
         "server-1",
         "agent-1",
         expect.objectContaining({ cursor: { epoch: "epoch-1", seq: 42 } }),
+        expect.objectContaining({ canApply: expect.any(Function) }),
       );
       expect(runtime.subscribeAgentTimeline).not.toHaveBeenCalled();
     },
@@ -745,7 +749,13 @@ describe("useChatOutline", () => {
     expect(scrollToMessage).not.toHaveBeenCalled();
 
     rerender({ mountedHistoryMessageIds: new Set(["older-prompt"]) });
-    await waitFor(() => expect(scrollToMessage).toHaveBeenCalledWith("older-prompt"));
+    await waitFor(() =>
+      expect(scrollToMessage).toHaveBeenCalledWith(
+        "older-prompt",
+        undefined,
+        expect.objectContaining({ onSettled: expect.any(Function) }),
+      ),
+    );
   });
 
   it("reveals a fetched prompt that lands outside the mounted history window", async () => {
@@ -804,7 +814,11 @@ describe("useChatOutline", () => {
 
     rerender({ tail: [fetchedPrompt], mountedHistoryMessageIds: new Set([fetchedPrompt.id]) });
     await waitFor(() => expect(scrollToMessage).toHaveBeenCalledOnce());
-    expect(scrollToMessage).toHaveBeenCalledWith(fetchedPrompt.id);
+    expect(scrollToMessage).toHaveBeenCalledWith(
+      fetchedPrompt.id,
+      undefined,
+      expect.objectContaining({ onSettled: expect.any(Function) }),
+    );
     await act(async () => fetch.resolve());
   });
 
@@ -846,6 +860,137 @@ describe("useChatOutline", () => {
 
     await waitFor(() => expect(result.current.prompts).toHaveLength(1));
     await act(async () => result.current.jumpToPrompt(2));
-    expect(scrollToMessage).toHaveBeenCalledWith("live-prompt");
+    expect(scrollToMessage).toHaveBeenCalledWith(
+      "live-prompt",
+      undefined,
+      expect.objectContaining({ onSettled: expect.any(Function) }),
+    );
+  });
+
+  it("commits only the first successful origin and restores its exact row offset", async () => {
+    const prompts = [1, 2, 3].map((seq) => ({
+      seq,
+      timestamp: new Date(seq).toISOString(),
+      preview: `Question ${seq}`,
+    }));
+    runtime.listAgentTimelinePrompts.mockResolvedValue({ epoch: "epoch", prompts });
+    const tail: StreamItem[] = prompts.map(({ seq }) => ({
+      kind: "user_message",
+      id: `message-${seq}`,
+      timestamp: new Date(seq),
+      text: `Question ${seq}`,
+      timelineCursor: { epoch: "epoch", seq },
+    }));
+    const saved = { rowId: "segment-3", messageId: "message-3", viewportOffset: -17 };
+    const captureReadingAnchor = vi.fn().mockReturnValue(saved);
+    const scrollToMessage = vi
+      .fn<NonNullable<StreamViewportHandle["scrollToMessage"]>>()
+      .mockReturnValue(true);
+    const error = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ panelId }) =>
+        useChatOutline({
+          agentId: "agent",
+          serverId: "server",
+          timelineEpoch: "epoch",
+          panelId,
+          enabled: true,
+          tail,
+          head: [],
+          viewportRef: {
+            current: {
+              scrollToBottom: vi.fn(),
+              prepareForViewportChange: vi.fn(),
+              holdRow: vi.fn(),
+              scrollToMessage,
+              captureReadingAnchor,
+            },
+          },
+          onJumpError: error,
+        }),
+      { initialProps: { panelId: "first-panel" } },
+    );
+    await waitFor(() => expect(result.current.prompts).toHaveLength(3));
+    act(() => result.current.reportReadingPosition(3));
+    act(() => result.current.jumpToPrompt(1));
+    expect(scrollToMessage.mock.lastCall?.[0]).toBe("message-1");
+    expect(result.current.canReturn).toBe(false);
+    act(() => scrollToMessage.mock.lastCall?.[2]?.onSettled(false));
+    expect(result.current.canReturn).toBe(false);
+    expect(error).toHaveBeenCalledOnce();
+
+    act(() => result.current.jumpToPrompt(1));
+    const interrupted = scrollToMessage.mock.lastCall?.[2];
+    captureReadingAnchor.mockReturnValue({
+      rowId: "message-1",
+      messageId: "message-1",
+      viewportOffset: 8,
+    });
+    act(() => result.current.jumpToPrompt(2));
+    expect(interrupted?.signal.aborted).toBe(true);
+    expect(result.current.canReturn).toBe(false);
+    act(() => scrollToMessage.mock.lastCall?.[2]?.onSettled(true));
+    expect(result.current.returnPromptOrdinal).toBe(3);
+    expect(result.current.canReturn).toBe(true);
+
+    captureReadingAnchor.mockReturnValue({
+      rowId: "message-1",
+      messageId: "message-1",
+      viewportOffset: 8,
+    });
+    act(() => result.current.jumpToPrompt(1));
+    act(() => scrollToMessage.mock.lastCall?.[2]?.onSettled(true));
+    act(() => result.current.returnToReadingPosition());
+    expect(scrollToMessage.mock.lastCall?.[2]?.readingAnchor).toEqual(saved);
+    expect(result.current.canReturn).toBe(true);
+    act(() => scrollToMessage.mock.lastCall?.[2]?.onSettled(true));
+    expect(result.current.canReturn).toBe(false);
+
+    act(() => result.current.jumpToPrompt(1));
+    const stale = scrollToMessage.mock.lastCall?.[2];
+    rerender({ panelId: "second-panel" });
+    expect(stale?.signal.aborted).toBe(true);
+    act(() => stale?.onSettled(true));
+    expect(result.current.canReturn).toBe(false);
+  });
+
+  it("discards an obsolete history response before it can change the viewed transcript", async () => {
+    const page = deferred<void>();
+    runtime.fetchAgentTimeline.mockReturnValue(page.promise);
+    runtime.listAgentTimelinePrompts.mockResolvedValue({
+      epoch: "epoch",
+      prompts: [{ seq: 7, timestamp: new Date(7).toISOString(), preview: "Unloaded question" }],
+    });
+    const error = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ isActive }) =>
+        useChatOutline({
+          agentId: "agent",
+          serverId: "server",
+          timelineEpoch: "epoch",
+          enabled: true,
+          isActive,
+          tail: [],
+          head: [],
+          viewportRef: createRef<StreamViewportHandle>(),
+          onJumpError: error,
+        }),
+      { initialProps: { isActive: true } },
+    );
+    await waitFor(() => expect(result.current.prompts).toHaveLength(1));
+    act(() => result.current.jumpToPrompt(7));
+    const { canApply } = runtime.fetchAgentTimeline.mock.lastCall![3];
+    const response = {
+      epoch: "epoch",
+      error: null,
+      entries: [{ seqStart: 7, seqEnd: 7, item: { type: "user_message" } }],
+    };
+    expect(canApply(response)).toBe(true);
+    expect(canApply({ ...response, entries: [] })).toBe(false);
+    rerender({ isActive: false });
+    expect(canApply(response)).toBe(false);
+    await act(async () => page.reject(new Error("obsolete request")));
+    expect(error).not.toHaveBeenCalled();
+    expect(result.current.canReturn).toBe(false);
   });
 });

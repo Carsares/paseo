@@ -56,6 +56,14 @@ export type DisclosureTriggerEdge = "top" | "bottom";
 export interface StreamMessageScrollCompletion {
   signal: AbortSignal;
   onSettled: (landed: boolean) => void;
+  /** Restore a particular display row to its saved viewport offset. */
+  readingAnchor?: StreamReadingAnchor;
+}
+
+export interface StreamReadingAnchor {
+  rowId: string;
+  messageId: string;
+  viewportOffset: number;
 }
 
 export interface StreamViewportHandle {
@@ -63,6 +71,8 @@ export interface StreamViewportHandle {
   focus?: () => void;
   scrollToBottom: (reason?: BottomAnchorLocalRequest["reason"]) => void;
   prepareForViewportChange: () => void;
+  captureReadingAnchor?: () => StreamReadingAnchor | null;
+  subscribeToScrollIntent?: (listener: () => void) => () => void;
   /**
    * Run a disclosure's state change so the row that owns its trigger keeps the edge the trigger
    * sits on in place. Following output stops; it resumes if the change leaves the list at its end.

@@ -61,8 +61,11 @@ function WorkspaceTaskLedgerTrack({
     if (active && available && !isFetching) void refetch();
   }, [active, available, isFetching, refetch]);
   const title = t("workspaceTaskLedger.title");
-  const count = new Intl.NumberFormat(i18n.resolvedLanguage).format(tasks?.length ?? 0);
-  const label = tasks ? t("workspaceTaskLedger.count", { total: count }) : title;
+  const label = tasks?.length
+    ? t("workspaceTaskLedger.count", {
+        total: new Intl.NumberFormat(i18n.resolvedLanguage).format(tasks.length),
+      })
+    : title;
   const retryLabel = t("common.actions.retry");
   let notice: string | null = null;
   if (!available) {
@@ -159,8 +162,10 @@ function WorkspaceTaskRow({
       <View style={styles.row}>
         <Text style={styles.title}>{task.title}</Text>
         <Text style={styles.detail}>
-          {t(`workspaceTaskLedger.status.${task.status}`)} · {task.tier} ·{" "}
-          {t("workspaceTaskLedger.boundSessions", { total: boundCount })}
+          {t(`workspaceTaskLedger.status.${task.status}`)} · {task.tier}
+          {task.participants.length > 0
+            ? ` · ${t("workspaceTaskLedger.boundSessions", { total: boundCount })}`
+            : ""}
         </Text>
         {recent ? (
           <Text style={styles.detail}>

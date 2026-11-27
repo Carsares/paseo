@@ -28,6 +28,55 @@ export function normalizeQuoteTopicMetadata(
   };
 }
 
+/** The identity each excerpt must establish on its own before it can route a reply. */
+export interface ConfirmedQuoteTopic extends QuoteTopicSourceMetadata {
+  topicKey: string;
+  rootMessageId: string;
+}
+
+function readConfirmedQuoteTopic(source: QuoteTopicSourceMetadata | undefined) {
+  const { topicKey, rootMessageId, taskId, sourceMessageId } = normalizeQuoteTopicMetadata(source);
+  if (topicKey?.startsWith("msg:")) {
+    const root = topicKey.slice(4);
+    if (!root || root !== root.trim() || (rootMessageId && rootMessageId !== root)) return;
+    return { topicKey, rootMessageId: root, taskId, sourceMessageId };
+  }
+  if (topicKey?.startsWith("task:")) {
+    const task = topicKey.slice(5);
+    if (!task || task !== task.trim() || !rootMessageId || (taskId && taskId !== task)) return;
+    return { topicKey, rootMessageId, taskId: task, sourceMessageId };
+  }
+}
+
+export function resolveSharedQuoteTopic(
+  sources: Iterable<QuoteTopicSourceMetadata | undefined>,
+): ConfirmedQuoteTopic | undefined {
+  let shared: ConfirmedQuoteTopic | undefined;
+  for (const source of sources) {
+    const topic = readConfirmedQuoteTopic(source);
+    if (!topic) return;
+    if (!shared) {
+      shared = topic;
+      continue;
+    }
+    if (
+      shared.topicKey !== topic.topicKey ||
+      shared.rootMessageId !== topic.rootMessageId ||
+      (shared.taskId && topic.taskId && shared.taskId !== topic.taskId)
+    ) {
+      return;
+    }
+    shared = {
+      topicKey: shared.topicKey,
+      rootMessageId: shared.rootMessageId,
+      taskId: shared.taskId ?? topic.taskId,
+      sourceMessageId:
+        shared.sourceMessageId === topic.sourceMessageId ? shared.sourceMessageId : undefined,
+    };
+  }
+  return shared;
+}
+
 export function normalizeQuoteText(text: string): string {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const start = lines.findIndex((line) => line.trim().length > 0);
@@ -70,6 +119,15 @@ export function formatQuoteAsMarkdownBlockquote(quoteText: string): string {
     .join("\n");
 }
 
+export function getNonemptyQuoteAttachments(
+  attachments: readonly ComposerAttachment[],
+): QuoteComposerAttachment[] {
+  return attachments.filter(
+    (attachment): attachment is QuoteComposerAttachment =>
+      attachment.kind === "quote" && Boolean(attachment.text.trim()),
+  );
+}
+
 export function hasSlashCommandWithQuotes(
   text: string,
   attachments: readonly ComposerAttachment[],
@@ -91,10 +149,9 @@ export function composePromptTextWithQuotes(
   text: string,
   attachments: readonly ComposerAttachment[],
 ): string {
-  const quotes = attachments
-    .filter((attachment) => attachment.kind === "quote")
-    .filter((attachment) => attachment.text.trim().length > 0)
-    .map((attachment) => formatQuoteAsMarkdownBlockquote(attachment.text));
+  const quotes = getNonemptyQuoteAttachments(attachments).map((attachment) =>
+    formatQuoteAsMarkdownBlockquote(attachment.text),
+  );
   if (quotes.length === 0) return text;
   const quotedBlock = quotes.join("\n\n");
   const prompt = text.trim();

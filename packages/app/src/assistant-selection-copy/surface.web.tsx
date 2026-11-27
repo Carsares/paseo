@@ -24,6 +24,10 @@ export function AssistantSelectionCopySurface({
 }) {
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const composerQuote = useComposerQuote();
+  const addSelectionQuote = useCallback<NonNullable<typeof composerQuote>["addQuote"]>(
+    (quote) => composerQuote?.addQuote(quote, { useAmbientTopic: false }),
+    [composerQuote],
+  );
   const selectionButtons = usePluginSelectionButtons(
     serverId,
     workspaceId ?? undefined,
@@ -57,7 +61,7 @@ export function AssistantSelectionCopySurface({
           agentId={agentId}
           selectionButtons={selectionButtons}
           canSubmitSelection={canSubmitSelection}
-          onQuote={composerQuote?.addQuote}
+          onQuote={composerQuote ? addSelectionQuote : undefined}
           resolveQuoteTopicByRowId={resolveQuoteTopicByRowId}
           subagentSpawnMode={subagentSpawnMode}
           onSpawnSubagentFromSelection={onSpawnSubagentFromSelection}

@@ -144,7 +144,10 @@ export function useComposerQuote(): ComposerQuoteContextValue | null {
     return {
       addQuote: (input, options) =>
         composerQuote.addQuote(
-          options?.useAmbientTopic === false
+          options?.useAmbientTopic === false ||
+            input.topicKey ||
+            input.taskId ||
+            input.rootMessageId
             ? input
             : {
                 ...topicContext,

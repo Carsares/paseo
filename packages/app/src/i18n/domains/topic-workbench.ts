@@ -453,6 +453,10 @@ const en = {
     decisionEvidenceStale: "Related files have changed. Refresh and review before approving.",
     reviewRecoveredDecision: "Review unsent decision",
     quoteAfterSending: "Wait for the current reply to finish before quoting.",
+    quoteReplyToTopic: "Reply to topic: {{title}}",
+    quoteSendToMain: "Send to Main as a new conversation",
+    quoteTopicOwner: "Lead: {{name}}",
+    quoteTopicFallback: "Original topic",
     decisionBlockingQuestionStale:
       "The blocking question has updated. Review the new question before submitting.",
     decisionStandaloneRequiredHint:
@@ -954,6 +958,10 @@ const zhCN = {
     decisionEvidenceStale: "关联代码已变更，请刷新核对后再拍板。",
     reviewRecoveredDecision: "查看未发送的决定",
     quoteAfterSending: "请等当前回复发送完成后再引用。",
+    quoteReplyToTopic: "将回复至话题「{{title}}」",
+    quoteSendToMain: "发给主控（作为新对话）",
+    quoteTopicOwner: "负责人：{{name}}",
+    quoteTopicFallback: "原话题",
     decisionBlockingQuestionStale: "阻塞问题已更新，请核对新问题后再提交。",
     decisionStandaloneRequiredHint: "此待处理项未绑定具体任务，请前往独立审批入口核对处理。",
     decisionAuthorizationStandaloneHint: "权限授权项请在独立审批入口核对处理。",

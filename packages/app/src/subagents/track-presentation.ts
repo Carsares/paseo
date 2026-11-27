@@ -127,6 +127,7 @@ function statusLabel(t: TFunction, bucket: ActiveStatusBucket, count: number): s
 
 /** Nothing is happening, so the pill is back to naming what it opens. */
 function totalLabel(t: TFunction, total: number): string {
+  if (total === 0) return t("subagents.title");
   return total === 1 ? t("subagents.pillLabelOne") : t("subagents.pillLabelMany", { count: total });
 }
 

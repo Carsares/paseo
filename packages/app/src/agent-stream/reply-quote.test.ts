@@ -4,6 +4,7 @@ import {
   extractScopedWebSelection,
   extractSubagentPreviewText,
   resolveSourceDisplayTitle,
+  splitSourceReport,
   stripReplyTemplate,
 } from "./reply-quote";
 
@@ -319,4 +320,13 @@ describe("extractScopedWebSelection", () => {
   it("returns null without a container or in a non-browser environment", () => {
     expect(extractScopedWebSelection(null)).toBeNull();
   });
+});
+it("removes only the explicit report prefix and keeps fenced Markdown byte for byte", () => {
+  const body = "## Result\r\n\r\n~~~ts\r\n  first()\r\n\r\n\r\n    second()\r\n~~~\r\n";
+  const original = `Report to parent (completed):\r\n\r\n${body}`;
+  expect(splitSourceReport(original)).toEqual({ body, original });
+  expect(
+    splitSourceReport("Agent 123 finished.\n\n<agent-response>\nDone\n</agent-response>"),
+  ).toBeNull();
+  expect(splitSourceReport("Example:\nReport to parent (completed): Done")).toBeNull();
 });

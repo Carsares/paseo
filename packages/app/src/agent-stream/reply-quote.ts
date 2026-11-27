@@ -46,6 +46,15 @@ const TRUNCATION_NOTE = /^[ \t]*\[truncated \d+ chars;[^\]\n]*\][ \t]*$/i;
 const HEADING_LINE = /^#{1,3}[ \t]+\S/;
 const FENCE_OPEN_LINE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
 
+/** Display only the explicit report envelope's body, preserving its Markdown verbatim. */
+export function splitSourceReport(raw: string): { body: string; original: string } | null {
+  const prefix = REPORT_PREFIX.exec(raw);
+  if (!prefix) return null;
+  // Consume blank separator lines, but leave indentation on the first content line.
+  const body = raw.slice(prefix[0].length).replace(/^(?:[ \t]*\r?\n)+/, "");
+  return { body, original: raw };
+}
+
 function stripFencedCodeBlocks(text: string): string {
   const lines = text.split("\n");
   const output: string[] = [];

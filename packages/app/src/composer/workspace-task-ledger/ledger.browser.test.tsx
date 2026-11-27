@@ -27,6 +27,11 @@ vi.mock("@/runtime/host-runtime", () => ({
 vi.mock("@/stores/session-store", () => ({
   useSessionStore: () => 1,
 }));
+vi.mock("@/subagents/open-from-topic", () => ({ openSubagentFromTopic: vi.fn() }));
+vi.mock("@/panels/pane-context", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/panels/pane-context")>()),
+  usePaneContext: () => ({ tabId: "test-tab" }),
+}));
 
 const task = (title: string): WorkspaceTaskSummary => ({
   taskId: title,
@@ -83,7 +88,8 @@ describe("workspace task ledger", () => {
     expect(listWorkspaceTasks).not.toHaveBeenCalled();
 
     await render("host", "workspace");
-    await expect.element(trigger()).toHaveTextContent("Workspace tasks · 0");
+    await expect.element(trigger()).toHaveTextContent("Workspace tasks");
+    await expect.element(trigger()).not.toHaveTextContent("· 0");
     await trigger().click();
     await expect.element(page.getByText("No workspace tasks yet")).toBeVisible();
     expect(listWorkspaceTasks).toHaveBeenCalledExactlyOnceWith("workspace");

@@ -68,7 +68,11 @@ export interface AgentSourceGroup {
   firstItemId: string;
   itemCount: number;
   sources: readonly AgentSourceInfo[];
+  /** The exact event for each projected row, including repeats of a source. */
+  sourcesByItemId?: ReadonlyMap<string, AgentSourceInfo>;
   requiresExpansion: boolean;
+  /** An incoming report whose original is opened by its source summary. */
+  opensOriginalReport?: boolean;
 }
 
 export interface AgentSourcePresentation {
@@ -131,6 +135,7 @@ export function agentSourceKey(source: AgentSourceInfo, fallbackServerId?: strin
     source.sender.serverId ?? fallbackServerId,
     source.sender.id,
     source.status,
+    source.taskId ? `task:${source.taskId}` : source.rootMessageId,
   ]);
 }
 
@@ -139,14 +144,14 @@ function sameSourceTurn(previous: StreamItem | undefined, current: StreamItem): 
 }
 
 function makeSourceGroup(
-  firstItemId: string,
-  itemCount: number,
+  run: readonly StreamItem[],
   sources: readonly AgentSourceInfo[],
 ): AgentSourceGroup {
   return {
-    firstItemId,
-    itemCount,
+    firstItemId: run[0]!.id,
+    itemCount: run.length,
     sources: [...new Map(sources.map((source) => [agentSourceKey(source), source])).values()],
+    sourcesByItemId: new Map(run.map((item, index) => [item.id, sources[index]!])),
     requiresExpansion: sources.some((source) => requiresAgentSourceExpansion(source.status)),
   };
 }
@@ -161,7 +166,7 @@ function buildAgentSourceGroups(
   function finishRun() {
     const first = run[0];
     if (!first) return;
-    const group = makeSourceGroup(first.id, run.length, infos);
+    const group = makeSourceGroup(run, infos);
     for (const item of run) groups.set(item.id, group);
     run = [];
     infos = [];

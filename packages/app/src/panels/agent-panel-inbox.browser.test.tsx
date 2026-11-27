@@ -1277,6 +1277,132 @@ async function quoteTimelinePassage() {
   act(() => fireEvent.click(quote.element()));
 }
 
+it.each([
+  { bothAttributed: false, destination: "Send to Main as a new conversation" },
+  { bothAttributed: true, destination: "Reply to topic: Browser persistence" },
+])(
+  "sends a Timeline range to the displayed destination ($destination)",
+  async ({ bothAttributed, destination }) => {
+    const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+    const ordinary = vi.spyOn(client, "sendAgentMessage").mockResolvedValue({});
+    const reply = vi.spyOn(client, "replyWorkspaceTopic").mockResolvedValue({
+      requestId: "quote-reply",
+      workspaceId: pane.workspaceId,
+      topicKey: "msg:b",
+      routedTo: "lead",
+      targetAgentId: "lead",
+      entry: null,
+      error: null,
+    });
+    vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+      requestId: "quote-anchors",
+      workspaceId: pane.workspaceId,
+      entries: [],
+      anchors: [
+        {
+          workspaceId: pane.workspaceId,
+          mainAgentId: agentId,
+          topicKey: "msg:b",
+          rootMessageId: "b",
+          rootPromptText: "Topic b",
+          title: "Browser persistence",
+          leadAgentId: "lead",
+          leadTitle: "Lin",
+          createdAt: "2026-04-20T00:00:00.000Z",
+          updatedAt: "2026-04-20T00:00:00.000Z",
+        },
+      ],
+      error: null,
+    });
+
+    const topic = { topicKey: "msg:b", rootMessageId: "b" };
+    const first = {
+      ...quoteAnswer,
+      ...topic,
+      turnId: "quote-range",
+      text: "First result from Topic B.",
+    };
+    const second = {
+      ...quoteAnswer,
+      ...(bothAttributed ? topic : {}),
+      id: "quote-second",
+      messageId: "quote-second",
+      turnId: first.turnId,
+      timelineCursor: { ...quoteAnswer.timelineCursor, seq: 3 },
+      text: "Second result in the same turn.",
+    };
+    await mountTopicConversation(client, true, 1000, false, [first, second], true);
+    await userEvent.click(page.getByTestId("topic-stream-mode-timeline"));
+    await userEvent.click(page.getByRole("button", { name: "View turn details" }));
+    const firstRow = page.getByText(first.text, { exact: true });
+    const secondRow = page.getByText(second.text, { exact: true });
+    await expect.element(firstRow).toBeVisible();
+    await expect.element(secondRow).toBeVisible();
+    const start = document.createTreeWalker(firstRow.element(), NodeFilter.SHOW_TEXT).nextNode()!;
+    const end = document.createTreeWalker(secondRow.element(), NodeFilter.SHOW_TEXT).nextNode()!;
+    const range = document.createRange();
+    range.setStart(start, 0);
+    range.setEnd(end, second.text.length);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const quotedText = selection.toString().trim();
+    try {
+      const quote = page.getByTestId("turn-quote-reply");
+      await expect.element(quote).toBeVisible();
+      act(() => {
+        fireEvent.pointerDown(quote.element());
+        selection.removeAllRanges();
+        fireEvent.click(quote.element());
+      });
+      await expect
+        .element(page.getByTestId("composer-quote-destination"))
+        .toHaveTextContent(destination);
+      if (bothAttributed) {
+        await expect
+          .element(page.getByTestId("composer-quote-destination"))
+          .toHaveTextContent("Lead: Lin");
+      }
+      await page.getByRole("textbox").fill("Please compare these results.");
+      await userEvent.click(page.getByRole("button", { name: "Send message", exact: true }));
+      if (bothAttributed) {
+        await vi.waitFor(() =>
+          expect(reply).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              topicKey: "msg:b",
+              rootMessageId: "b",
+              text: expect.stringContaining("Please compare these results."),
+            }),
+          ),
+        );
+        expect(ordinary).not.toHaveBeenCalled();
+      } else {
+        await vi.waitFor(() =>
+          expect(ordinary).toHaveBeenCalledExactlyOnceWith(
+            agentId,
+            expect.stringContaining("Please compare these results."),
+            expect.any(Object),
+          ),
+        );
+        expect(reply).not.toHaveBeenCalled();
+      }
+      const sentPrompt = bothAttributed
+        ? reply.mock.calls[0]?.[0].text
+        : ordinary.mock.calls[0]?.[1];
+      expect(quotedText).toContain(first.text);
+      expect(quotedText).toContain(second.text);
+      expect(sentPrompt).toContain(first.text);
+      expect(sentPrompt).toContain(second.text);
+    } finally {
+      selection.removeAllRanges();
+      useDraftStore.getState().clearDraftInput({
+        draftKey: buildDraftStoreKey({ serverId, agentId }),
+        lifecycle: "abandoned",
+      });
+    }
+  },
+);
+
 it.each(["ordinary", "reply", "decision"] as const)(
   "quotes a Timeline selection into the visible %s composer",
   async (kind) => {

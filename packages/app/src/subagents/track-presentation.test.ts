@@ -94,8 +94,8 @@ describe("buildSubagentPillPresentation", () => {
 
   it("has nothing to mark without rows", () => {
     expect(pill([])).toEqual({
-      segments: [{ bucket: null, text: "0 subagents" }],
-      accessibilityLabel: "0 subagents",
+      segments: [{ bucket: null, text: "Subagents" }],
+      accessibilityLabel: "Subagents",
     });
   });
 });

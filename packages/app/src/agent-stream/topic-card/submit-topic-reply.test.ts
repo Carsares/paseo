@@ -94,6 +94,7 @@ describe("submitQuotedTopicReplyIfMatched", () => {
       id: "q-2",
       text: "Second clue from same topic A",
       topicKey: "task:T-1",
+      rootMessageId: "m-1",
     });
 
     const result = await submitQuotedTopicReplyIfMatched({

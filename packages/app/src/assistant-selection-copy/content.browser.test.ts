@@ -18,7 +18,7 @@ import { ToastApiProvider } from "@/contexts/toast-api-context";
 import { i18n } from "@/i18n/i18next";
 import { KeyboardActionDispatcherProvider } from "@/keyboard/keyboard-action-dispatcher-context";
 import { createMarkdownParser } from "@/utils/markdown-parser";
-import { ComposerQuoteProvider } from "./composer-quote";
+import { ComposerQuoteProvider, QuoteTopicProvider } from "./composer-quote";
 import {
   createAssistantSelectionClipboardContent,
   createAssistantSelectionMarkdown,
@@ -197,6 +197,63 @@ describe("assistant selection quote", () => {
     expect(screen.queryByTestId("assistant-selection-quote")).toBeNull();
     expect(screen.queryByTestId("assistant-selection-context-menu")).toBeNull();
   }
+
+  it.each([
+    { secondOffset: 7, secondIsKnown: false, expectedTopic: false },
+    { secondOffset: 7, secondIsKnown: true, expectedTopic: true },
+    { secondOffset: 0, secondIsKnown: false, expectedTopic: true },
+  ])(
+    "routes floating quotes by their selected blocks without inheriting the surrounding topic (%#)",
+    async ({ secondOffset, secondIsKnown, expectedTopic }) => {
+      const { AssistantSelectionCopySurface } = await import("./surface.web");
+      const { ToastProvider } = await import("@/contexts/toast-context");
+      const { viewport } = mountQuoteStream([
+        { messageId: "reply", blocks: ["Selected", "passage."] },
+      ]);
+      const addQuoteAttachment = vi.fn();
+      const known = { topicKey: "msg:confirmed", rootMessageId: "confirmed" };
+      const ambient = { topicKey: "msg:ambient", rootMessageId: "ambient" };
+      const surfaceProps = {
+        resolveQuoteTopicByRowId: (row: string) =>
+          row === "reply:block:0" || secondIsKnown ? known : undefined,
+        children: createElement("div", {
+          dangerouslySetInnerHTML: { __html: viewport.outerHTML },
+        }),
+      };
+      render(
+        createElement(
+          ToastProvider,
+          null,
+          createElement(
+            KeyboardActionDispatcherProvider,
+            null,
+            createElement(
+              ComposerQuoteProvider,
+              { target: { addQuoteAttachment } },
+              createElement(
+                QuoteTopicProvider,
+                { topic: ambient },
+                createElement(AssistantSelectionCopySurface, surfaceProps),
+              ),
+            ),
+          ),
+        ),
+      );
+      viewport.parentElement?.remove();
+      const transcript = screen.getByTestId("agent-chat-scroll");
+      const first = fixtureElement(transcript, "div[data-paseo-markdown-tag=p]");
+      const last = fixtureElement(transcript, "div[data-paseo-markdown-tag=p]", 1);
+      selectRange(first, 0, last, secondOffset);
+      fireEvent.contextMenu(first, { clientX: 15, clientY: 25 });
+      fireEvent.click(await screen.findByTestId("assistant-selection-context-menu-quote"));
+      const quoted = secondOffset ? "Selected\n\npassage" : "Selected";
+      if (expectedTopic) {
+        expect(addQuoteAttachment).toHaveBeenCalledExactlyOnceWith(quoted, undefined, known);
+      } else {
+        expect(addQuoteAttachment).toHaveBeenCalledExactlyOnceWith(quoted, undefined);
+      }
+    },
+  );
 
   async function mountPluginSelection(
     behavior: PluginSelectionButtonBehavior,

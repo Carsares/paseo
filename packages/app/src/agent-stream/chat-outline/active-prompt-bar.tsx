@@ -1,7 +1,7 @@
 import { memo, useCallback, useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
 import { useTranslation } from "react-i18next";
-import { ChevronDown, ChevronUp } from "lucide-react-native";
+import { ChevronDown, ChevronUp, Undo2 } from "lucide-react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { EdgeFade } from "@/components/ui/edge-fade";
 import { ToolbarButton } from "@/components/ui/pane-content-toolbar";
@@ -9,7 +9,8 @@ import { PressHighlight } from "@/components/ui/press-highlight";
 import { isWeb } from "@/constants/platform";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
 import { useStreamTopOverlayInset } from "../top-overlay";
-import type { ActivePromptSource, ChatOutlinePrompt } from "./model";
+import type { ActivePromptSource } from "./model";
+import { PromptDirectory, type PromptDirectoryProps } from "./prompt-directory";
 
 const ThemedChevronUp = withUnistyles(ChevronUp, (theme) => ({
   color: theme.colors.foreground,
@@ -20,16 +21,22 @@ const ThemedChevronDown = withUnistyles(ChevronDown, (theme) => ({
   size: theme.iconSize.sm,
 }));
 
+const ThemedUndo = withUnistyles(Undo2, (theme) => ({
+  color: theme.colors.foreground,
+  size: theme.iconSize.sm,
+}));
+
 const OVERLAY_DATASET = { activePromptOverlay: "true" };
 // On web the prompt bar and the find widget share the same transcript wrapper.
 const HIDE_DURING_CHAT_FIND =
   "[data-active-prompt-overlay]:has(~ [data-chat-find-widget]) { display: none; }";
 
-interface ActivePromptBarProps {
-  prompts: readonly ChatOutlinePrompt[];
+interface ActivePromptBarProps extends PromptDirectoryProps {
   activePrompt: ActivePromptSource;
   contentMaxWidth: number | undefined;
-  onJumpToPrompt: (seq: number) => void;
+  canReturn?: boolean;
+  returnPromptOrdinal?: number | null;
+  onReturn?: () => void;
 }
 
 export const ActivePromptBar = memo(function ActivePromptBar({
@@ -37,10 +44,14 @@ export const ActivePromptBar = memo(function ActivePromptBar({
   activePrompt,
   contentMaxWidth,
   onJumpToPrompt,
+  isPromptLoaded,
+  canReturn,
+  returnPromptOrdinal,
+  onReturn,
 }: ActivePromptBarProps) {
   const readingState = useSyncExternalStore(activePrompt.subscribe, activePrompt.getReadingState);
   const topOverlayInset = useStreamTopOverlayInset();
-  const { i18n } = useTranslation();
+  const { t } = useTranslation();
 
   const activeIndex = readingState.isPromptScrolledAbove
     ? prompts.findIndex((prompt) => prompt.seq === readingState.activeSeq)
@@ -59,10 +70,11 @@ export const ActivePromptBar = memo(function ActivePromptBar({
     if (nextSeq !== undefined) onJumpToPrompt(nextSeq);
   }, [nextSeq, onJumpToPrompt]);
 
-  if (!currentPrompt) return null;
-  const isChinese = i18n.language?.startsWith("zh");
-  const count = `${activeIndex + 1}/${prompts.length}`;
-  const countLabel = isChinese ? `第 ${count} 问` : `Prompt ${count}`;
+  if (!currentPrompt && !canReturn) return null;
+  const returnLabel =
+    returnPromptOrdinal != null
+      ? t("agentStream.returnToPrompt", { ordinal: returnPromptOrdinal })
+      : t("agentStream.returnToReadingPosition");
 
   return (
     <View
@@ -71,49 +83,78 @@ export const ActivePromptBar = memo(function ActivePromptBar({
       style={[styles.overlay, inlineUnistylesStyle({ top: topOverlayInset })]}
     >
       {isWeb ? <style>{HIDE_DURING_CHAT_FIND}</style> : null}
-      {isWeb ? (
+      {isWeb && currentPrompt ? (
         <>
           <View pointerEvents="none" style={styles.backdrop} />
           <EdgeFade edge="top" solidFraction={0} backdrop="surface0" style={styles.backdropFade} />
         </>
       ) : null}
-      <View
-        testID="active-prompt-bar"
-        style={[styles.card, inlineUnistylesStyle({ maxWidth: contentMaxWidth })]}
-      >
-        <PressHighlight
-          testID="active-prompt-bar-jump-current"
-          accessibilityRole="button"
-          accessibilityLabel={`${countLabel}: ${currentPrompt.preview}`}
-          accessibilityHint={isChinese ? "跳到当前提问" : "Jump to current prompt"}
-          style={styles.jump}
-          highlightStyle={styles.highlight}
-          onPress={jumpCurrent}
+      {currentPrompt ? (
+        <View
+          testID="active-prompt-bar"
+          style={[styles.card, inlineUnistylesStyle({ maxWidth: contentMaxWidth })]}
         >
-          <Text style={styles.count}>{countLabel}</Text>
-          <Text style={styles.preview} numberOfLines={1} ellipsizeMode="tail">
-            {currentPrompt.preview}
-          </Text>
-        </PressHighlight>
-        <ToolbarButton
-          compact
-          testID="active-prompt-bar-prev"
-          label={isChinese ? "上一问" : "Previous prompt"}
-          disabled={previousSeq === undefined}
-          onPress={jumpPrevious}
+          <PromptDirectory
+            prompts={prompts}
+            isPromptLoaded={isPromptLoaded}
+            activeOrdinal={activeIndex + 1}
+            onJumpToPrompt={onJumpToPrompt}
+          />
+          <PressHighlight
+            testID="active-prompt-bar-jump-current"
+            accessibilityRole="button"
+            accessibilityLabel={currentPrompt.preview}
+            accessibilityHint={t("agentStream.jumpToCurrentPrompt")}
+            style={styles.jump}
+            highlightStyle={styles.highlight}
+            onPress={jumpCurrent}
+          >
+            <Text style={styles.preview} numberOfLines={1} ellipsizeMode="tail">
+              {currentPrompt.preview}
+            </Text>
+          </PressHighlight>
+          <ToolbarButton
+            compact
+            testID="active-prompt-bar-prev"
+            label={t("agentStream.previousPrompt")}
+            disabled={previousSeq === undefined}
+            onPress={jumpPrevious}
+          >
+            <ThemedChevronUp />
+          </ToolbarButton>
+          <ToolbarButton
+            compact
+            testID="active-prompt-bar-next"
+            label={t("agentStream.nextPrompt")}
+            disabled={nextSeq === undefined}
+            onPress={jumpNext}
+          >
+            <ThemedChevronDown />
+          </ToolbarButton>
+        </View>
+      ) : null}
+      {canReturn ? (
+        <View
+          style={[
+            styles.returnRail,
+            !currentPrompt && styles.returnRailWithoutBar,
+            inlineUnistylesStyle({ maxWidth: contentMaxWidth }),
+          ]}
+          pointerEvents="box-none"
         >
-          <ThemedChevronUp />
-        </ToolbarButton>
-        <ToolbarButton
-          compact
-          testID="active-prompt-bar-next"
-          label={isChinese ? "下一问" : "Next prompt"}
-          disabled={nextSeq === undefined}
-          onPress={jumpNext}
-        >
-          <ThemedChevronDown />
-        </ToolbarButton>
-      </View>
+          <PressHighlight
+            style={styles.returnPill}
+            highlightStyle={styles.highlight}
+            accessibilityRole="button"
+            accessibilityLabel={t("agentStream.returnToReadingPosition")}
+            testID="prompt-directory-return"
+            onPress={onReturn}
+          >
+            <ThemedUndo />
+            <Text style={styles.returnLabel}>{returnLabel}</Text>
+          </PressHighlight>
+        </View>
+      ) : null}
     </View>
   );
 });
@@ -154,8 +195,7 @@ const styles = StyleSheet.create((theme) => ({
     borderLeftWidth: 3,
     borderLeftColor: theme.colors.accentBright,
     borderRadius: theme.borderRadius.lg,
-    paddingRight: theme.spacing[1],
-    overflow: "hidden",
+    paddingHorizontal: theme.spacing[1],
     ...theme.shadow.sm,
   },
   jump: {
@@ -170,11 +210,29 @@ const styles = StyleSheet.create((theme) => ({
   highlight: {
     backgroundColor: theme.colors.interactionHighlight,
   },
-  count: {
-    color: theme.colors.accentBright,
+  returnRail: {
+    width: "100%",
+    alignItems: "flex-end",
+    paddingTop: theme.spacing[1],
+  },
+  returnRailWithoutBar: {
+    alignItems: "flex-start",
+  },
+  returnPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[1],
+    backgroundColor: theme.colors.surface2,
+    borderWidth: theme.borderWidth[1],
+    borderColor: theme.colors.borderAccent,
+    borderRadius: theme.borderRadius.full,
+    paddingHorizontal: theme.spacing[3],
+    minHeight: 34,
+    ...theme.shadow.sm,
+  },
+  returnLabel: {
+    color: theme.colors.foreground,
     fontSize: theme.fontSize.sm,
-    fontWeight: theme.fontWeight.medium,
-    flexShrink: 0,
   },
   preview: {
     color: theme.colors.foreground,

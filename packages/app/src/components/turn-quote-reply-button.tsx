@@ -5,8 +5,8 @@ import { View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { extractReplyQuoteSummary, extractScopedWebSelection } from "@/agent-stream/reply-quote";
 import { useComposerQuote, useQuoteTopicByRow } from "@/assistant-selection-copy/composer-quote";
+import { resolveSharedQuoteTopic } from "@/attachments/quote";
 import type { QuoteTopicSourceMetadata } from "@/attachments/types";
-import { CROSS_TOPIC_QUOTE_KEY } from "@/composer/actions";
 import { ToolbarButton } from "@/components/ui/pane-content-toolbar";
 import { isNative, isWeb } from "@/constants/platform";
 import { ICON_SIZE, SPACING, type Theme } from "@/styles/theme";
@@ -56,44 +56,40 @@ function readReplySelection(
   }
   const text = extractScopedWebSelection(rows);
   if (!text) return null;
-  const range = window.getSelection()?.getRangeAt(0);
-  const topic = range && resolveTopic ? readSelectedTopic(rows, range, resolveTopic) : undefined;
+  const selection = window.getSelection();
+  const topic =
+    selection?.rangeCount === 1 && resolveTopic
+      ? readSelectedTopic(selection.getRangeAt(0), resolveTopic)
+      : undefined;
   return { text, topic };
 }
 
-function rowHasSelectedText(row: HTMLElement, selection: Range): boolean {
-  if (!selection.intersectsNode(row)) return false;
-  const part = row.ownerDocument.createRange();
-  part.selectNodeContents(row);
-  if (row.contains(selection.startContainer)) {
-    part.setStart(selection.startContainer, selection.startOffset);
-  }
-  if (row.contains(selection.endContainer)) {
-    part.setEnd(selection.endContainer, selection.endOffset);
-  }
-  return Boolean(part.toString().trim());
-}
-
 function readSelectedTopic(
-  rows: readonly HTMLElement[],
   range: Range,
   resolveTopic: NonNullable<ReturnType<typeof useQuoteTopicByRow>>,
 ): QuoteTopicSourceMetadata | undefined {
-  let topic: QuoteTopicSourceMetadata | undefined;
-  for (const row of rows) {
-    const rowId = row.dataset.historyRowId ?? row.dataset.messageId;
-    if (!rowId || !rowHasSelectedText(row, range)) continue;
-    const source = resolveTopic(rowId);
-    if (!source?.topicKey) continue;
-    if (topic && topic.topicKey !== source.topicKey) return { topicKey: CROSS_TOPIC_QUOTE_KEY };
-    topic = {
-      topicKey: source.topicKey,
-      taskId: topic?.taskId ?? source.taskId,
-      rootMessageId: topic?.rootMessageId ?? source.rootMessageId,
-      sourceMessageId: topic ? undefined : source.sourceMessageId,
-    };
+  const ancestor = range.commonAncestorContainer;
+  const walker = document.createTreeWalker(ancestor, NodeFilter.SHOW_TEXT);
+  const rows = new Set<string>();
+  // Range.intersectsNode also matches the empty edge at a selection boundary.
+  // Read the selected characters so that edge and whitespace don't contribute a source.
+  for (
+    let node = ancestor.nodeType === Node.TEXT_NODE ? ancestor : walker.nextNode();
+    node;
+    node = walker.nextNode()
+  ) {
+    if (!range.intersectsNode(node)) continue;
+    const start = node === range.startContainer ? range.startOffset : 0;
+    const end = node === range.endContainer ? range.endOffset : undefined;
+    if (!node.textContent?.slice(start, end).trim()) continue;
+    const row = node.parentElement?.closest<HTMLElement>(
+      "[data-history-row-id], [data-message-id]",
+    );
+    const rowId = row?.dataset.historyRowId ?? row?.dataset.messageId;
+    if (!rowId) return;
+    rows.add(rowId);
   }
-  return topic;
+  return resolveSharedQuoteTopic(Array.from(rows, resolveTopic));
 }
 
 /**
@@ -152,7 +148,14 @@ export const TurnQuoteReplyButton = memo(function TurnQuoteReplyButton({
       return;
     }
     const quote = extractReplyQuoteSummary(getContent());
-    if (quote) composerQuote.addQuote({ quote, label: t("message.actions.quoteReply") });
+    if (!quote) return;
+    const label = t("message.actions.quoteReply");
+    if (resolveTopic) {
+      const topic = resolveSharedQuoteTopic((messageIds ?? []).map(resolveTopic));
+      composerQuote.addQuote({ quote, label, ...topic }, SELECTED_QUOTE_OPTIONS);
+    } else {
+      composerQuote.addQuote({ quote, label });
+    }
   }, [clearCapture, composerQuote, getContent, messageIds, resolveTopic, t]);
 
   if (!composerQuote || !hasText) return null;

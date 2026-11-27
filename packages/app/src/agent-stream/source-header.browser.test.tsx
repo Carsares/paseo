@@ -3,7 +3,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { within } from "@testing-library/dom";
 import { ComposerQuoteProvider } from "@/assistant-selection-copy/composer-quote";
+import { AssistantTurnFooter } from "@/components/message";
+import { workspaceTasksQueryPrefix } from "@/composer/workspace-task-ledger/query";
+import { queryClient } from "@/data/query-client";
 import { KeyboardActionDispatcherProvider } from "@/keyboard/keyboard-action-dispatcher-context";
+import { formatMessageTimestamp } from "@/utils/time";
 import type { AgentSourceGroup, AgentSourceInfo } from "./agent-interactions";
 import { AgentSourceHeader, UnreadAgentSourceContext } from "./source-header";
 import { DisclosureRow } from "./disclosure";
@@ -114,6 +118,45 @@ it("renders each source as a card row with its real status and title", () => {
   const entries = view().getAllByTestId("agent-source-entry");
   expect(within(entries[0]!).getByText("Message")).toBeTruthy();
   expect(within(entries[1]!).getByText("Completed")).toBeTruthy();
+  expect(view().queryByTestId("agent-source-topic")).toBeNull();
+});
+
+it("names a source from its explicit task, with its root ID as a fallback", () => {
+  const key = [...workspaceTasksQueryPrefix("server-1", "workspace-1"), undefined];
+  queryClient.setQueryData(key, [{ taskId: "T-42", title: "Browser data" }]);
+  try {
+    const group = sourceGroup([
+      source({ sender: { id: "child-a" }, taskId: "T-42" }),
+      source({ sender: { id: "child-b" }, rootMessageId: "root-b" }),
+    ]);
+    act(() =>
+      root.render(
+        <AgentSourceHeader group={group} fallbackServerId="server-1" workspaceId="workspace-1" />,
+      ),
+    );
+    expect(
+      view()
+        .getAllByTestId("agent-source-topic")
+        .map((label) => label.textContent),
+    ).toEqual(["· Browser data", "· msg:root-b"]);
+  } finally {
+    queryClient.removeQueries({ queryKey: key });
+  }
+});
+
+const footerContent = () => "Done";
+
+it("keeps the completion time and copy action for a subsecond turn", () => {
+  const completedAt = new Date(2026, 0, 1, 12, 10);
+  act(() =>
+    root.render(
+      <AssistantTurnFooter durationMs={750} completedAt={completedAt} getContent={footerContent} />,
+    ),
+  );
+  expect(view().getByTestId("turn-footer-timing-label").textContent).toBe(
+    formatMessageTimestamp(completedAt),
+  );
+  expect(view().getByRole("button", { name: "Copy turn" })).toBeTruthy();
 });
 
 it("routes an old message through the current host and keeps explicit hosts", () => {

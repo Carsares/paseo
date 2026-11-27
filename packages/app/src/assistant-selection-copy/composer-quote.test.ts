@@ -93,6 +93,14 @@ describe("ComposerQuoteProvider", () => {
       rootMessageId: "m-1",
       sourceMessageId: "reply-9",
     });
+
+    result.current?.addQuote({ quote: "Mixed selection" }, { useAmbientTopic: false });
+    expect(addQuoteAttachment).toHaveBeenLastCalledWith("Mixed selection", undefined);
+
+    result.current?.addQuote({ quote: "Unbound task", topicKey: "task:T-2" });
+    expect(addQuoteAttachment).toHaveBeenLastCalledWith("Unbound task", undefined, {
+      topicKey: "task:T-2",
+    });
   });
 });
 

@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
 import type { StreamItem, ToolCallItem } from "@/types/stream";
-import { collapseTurns, type CollapseTurnsInput } from "./model";
+import {
+  getAgentSourceGroup,
+  setAgentSourceGroup,
+  type AgentSourceInfo,
+} from "../agent-interactions";
+import {
+  collapseTurns,
+  getTimelineSourceReportMode,
+  isTimelineConclusionPreview,
+  type CollapseTurnsInput,
+} from "./model";
 
 const at = new Date("2026-01-01T00:00:00.000Z");
 
@@ -64,6 +74,160 @@ function collapse(tail: StreamItem[], options: Partial<CollapseTurnsInput> = {})
 const ids = (items: StreamItem[]) => items.map((item) => item.id);
 
 describe("collapseTurns", () => {
+  function explicitReport(agent: string, turnId = "delegation"): StreamItem {
+    const item = { ...user(`report-${agent}`), turnId };
+    const source: AgentSourceInfo = {
+      event: "message",
+      sender: { id: agent },
+      reportStatus: "completed",
+      status: "completed",
+      text: `Report to parent (completed):\n\nResult from ${agent}`,
+    };
+    setAgentSourceGroup(item, {
+      firstItemId: item.id,
+      itemCount: 1,
+      requiresExpansion: false,
+      sources: [source],
+      sourcesByItemId: new Map([[item.id, source]]),
+    });
+    return item;
+  }
+
+  it("keeps the final answer outside per-agent progress and hides only a confirmed waiting line", () => {
+    const first = explicitReport("review");
+    const second = explicitReport("test");
+    const waiting = {
+      ...reply("waiting"),
+      turnId: "delegation",
+      text: "Waiting for the remaining reports.",
+    };
+    const substantive = {
+      ...reply("partial"),
+      turnId: "delegation",
+      text: "The review found a problem.",
+    };
+    const final = { ...reply("final"), turnId: "delegation" };
+    const rows = [first, waiting, second, substantive, final];
+    const closed = collapse(rows, { collapseRegularTurns: false });
+    expect(ids(closed.tail)).toEqual([
+      "turn-summary:report-review",
+      "turn-summary:report-test",
+      "partial",
+      "final",
+    ]);
+    expect(closed.hostIdByFoldedMessageId.get("waiting")).toBe(first.id);
+    expect(closed.hostIdByFoldedMessageId.has("final")).toBe(false);
+    expect(isTimelineConclusionPreview(closed.tail.at(-1)!)).toBe(true);
+    const open = collapse(rows, { expandedHostIds: new Set([first.id]) });
+    expect(ids(open.tail)).toEqual([
+      "turn-summary:report-review",
+      first.id,
+      "waiting",
+      "turn-summary:report-test",
+      "partial",
+      "final",
+    ]);
+    expect(getTimelineSourceReportMode(open.tail[1]!)).toBe("original");
+  });
+
+  it("shows an independent delivery and keeps a reply from another turn outside its source", () => {
+    const first = explicitReport("review");
+    const second = explicitReport("test");
+    const final = { ...reply("separate"), turnId: "unrelated" };
+    const output = collapse([first, second, final], { collapseRegularTurns: false });
+    expect(ids(output.tail)).toEqual([first.id, second.id, final.id]);
+    expect(output.tail.slice(0, 2).map(getTimelineSourceReportMode)).toEqual([
+      "delivery",
+      "delivery",
+    ]);
+    expect(output.summaryRowsByHostId.size).toBe(0);
+  });
+
+  it("keeps the original order when a source reports again during the same progress sequence", () => {
+    const first = explicitReport("review");
+    const second = explicitReport("test");
+    const repeat = { ...first, id: "report-review-update" };
+    const group = getAgentSourceGroup(first)!;
+    setAgentSourceGroup(repeat, {
+      ...group,
+      firstItemId: repeat.id,
+      sourcesByItemId: new Map([[repeat.id, group.sources[0]!]]),
+    });
+    const final = { ...reply("final"), turnId: "delegation" };
+    const rows = [first, second, repeat, final];
+    const closed = collapse(rows);
+    expect(ids(closed.tail)).toEqual([
+      "turn-summary:report-review",
+      "turn-summary:report-test",
+      "final",
+    ]);
+    expect(closed.hostIdByFoldedMessageId.get(repeat.id)).toBe(first.id);
+    expect(ids(collapse(rows, { expandedHostIds: new Set([first.id, second.id]) }).tail)).toEqual([
+      "turn-summary:report-review",
+      first.id,
+      "turn-summary:report-test",
+      second.id,
+      repeat.id,
+      final.id,
+    ]);
+  });
+
+  it("keeps a delivery visible if the parent has only acknowledged it with a waiting line", () => {
+    const report = explicitReport("review");
+    const waiting = {
+      ...reply("waiting"),
+      turnId: "delegation",
+      text: "Waiting for the remaining reports.",
+    };
+    const output = collapse([report, waiting]);
+    expect(ids(output.tail)).toEqual([report.id, waiting.id]);
+    expect(getTimelineSourceReportMode(output.tail[0]!)).toBe("delivery");
+  });
+
+  it("keeps a source delivery visible when a human prompt intervenes in the same canonical turn", () => {
+    const report = explicitReport("review");
+    const steering = { ...user("follow-up"), turnId: "delegation" };
+    const final = { ...reply("answer"), turnId: "delegation" };
+    const output = collapse([report, steering, final], { collapseRegularTurns: false });
+    expect(ids(output.tail)).toEqual([report.id, steering.id, final.id]);
+    expect(getTimelineSourceReportMode(output.tail[0]!)).toBe("delivery");
+  });
+
+  it("opens only structured sources, leaving the main reply and its tool groups in order", () => {
+    const report = { ...user("report"), turnId: "run" };
+    const source: AgentSourceInfo = {
+      event: "message",
+      sender: { id: "reviewer" },
+      text: "Report to parent (completed): Checked",
+      reportStatus: "completed",
+      status: "completed",
+    };
+    setAgentSourceGroup(report, {
+      firstItemId: report.id,
+      itemCount: 1,
+      requiresExpansion: false,
+      sources: [source],
+    });
+    const rows = [
+      report,
+      { ...thought("thinking"), turnId: "run" },
+      { ...shell("group"), turnId: "run" },
+      { ...reply("main"), turnId: "run" },
+    ];
+    const summaryId = "turn-summary:report";
+    const options = {
+      collapseRegularTurns: false,
+      getGroupedCalls: (id: string) =>
+        id === "group" ? [shell("call1"), shell("call2")] : undefined,
+    };
+    const closed = collapse(rows, options);
+    expect(ids(closed.tail)).toEqual([summaryId, "thinking", "group", "main"]);
+    expect([...closed.hostIdByFoldedMessageId]).toEqual([["report", "report"]]);
+    const open = collapse(rows, { ...options, expandedHostIds: new Set([report.id]) });
+    expect(ids(open.tail)).toEqual([summaryId, "report", "thinking", "group", "main"]);
+    expect(open.nestedItemIds.size).toBe(0);
+  });
+
   it("keeps every card of the final reply outside the folded turn", () => {
     const items = [
       user("prompt"),

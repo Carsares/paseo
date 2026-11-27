@@ -2,8 +2,10 @@ import { retainAttachmentForGarbageCollection } from "@/attachments/service";
 import type { ActiveTopicReplyTarget } from "@/stores/topic-stream-view-store";
 import {
   composePromptTextWithQuotes,
+  getNonemptyQuoteAttachments,
   hasSlashCommandWithQuotes,
   providerRequiresUnquotedSlashCommand,
+  resolveSharedQuoteTopic,
 } from "@/attachments/quote";
 import { BUILTIN_PROVIDER_IDS } from "@getpaseo/protocol/provider-manifest";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
@@ -42,28 +44,9 @@ export interface ResolveQuotedTopicRoutingTargetInput {
   activeReplyTopic?: ActiveTopicReplyTarget | null;
 }
 
-/** Draft-only value for a single quote spanning multiple topics. It never names a reply target. */
-export const CROSS_TOPIC_QUOTE_KEY = "selection:multiple-topics";
-
-function extractQuotePreview(attachment: Extract<ComposerAttachment, { kind: "quote" }>): string {
-  const preview = attachment.text.replace(/\s+/g, " ").trim() || attachment.label?.trim() || "";
-  return preview.slice(0, 120);
-}
-
-function parsePrefixedTopicId(topicKey: string, prefix: "task:" | "msg:"): string | undefined {
-  if (!topicKey.startsWith(prefix)) return undefined;
-  const parsed = topicKey.slice(prefix.length).trim();
-  return parsed || undefined;
-}
-
 /**
- * Resolves a single-topic hard-routing target from quote attachments submitted via the main
- * composer.
- *
- * - Explicit `activeReplyTopic` always keeps its existing card-reply path (returns `null`).
- * - Exactly 1 distinct non-empty `topicKey` across quote attachments routes back into that topic.
- * - 2+ distinct `topicKey`s indicate cross-topic coordination and never pick one blindly (`null`).
- * - 0 topic-attributed quotes preserve standard main composer submission (`null`).
+ * Implicit routing from the main composer needs every excerpt to identify the same topic.
+ * An explicit topic composer already has its own destination.
  */
 export function resolveQuotedTopicRoutingTarget(
   input: ResolveQuotedTopicRoutingTargetInput,
@@ -72,45 +55,16 @@ export function resolveQuotedTopicRoutingTarget(
     return null;
   }
 
-  const attributedQuotes: Array<{
-    topicKey: string;
-    attachment: Extract<ComposerAttachment, { kind: "quote" }>;
-  }> = [];
-  for (const attachment of input.attachments) {
-    if (attachment.kind !== "quote") continue;
-    const topicKey = attachment.topicKey?.trim();
-    if (!topicKey) continue;
-    attributedQuotes.push({ topicKey, attachment });
-  }
-
-  const first = attributedQuotes[0];
-  if (!first) return null;
-
-  const resolvedTopicKey = first.topicKey;
-  if (
-    attributedQuotes.some(
-      (entry) => entry.topicKey === CROSS_TOPIC_QUOTE_KEY || entry.topicKey !== resolvedTopicKey,
-    )
-  ) {
-    return null;
-  }
-
-  let taskId: string | undefined;
-  let rootMessageId: string | undefined;
-  let promptPreview = "";
-  for (const { attachment } of attributedQuotes) {
-    taskId ||= attachment.taskId?.trim() || undefined;
-    rootMessageId ||= attachment.rootMessageId?.trim() || undefined;
-    promptPreview ||= extractQuotePreview(attachment);
-  }
-  taskId ||= parsePrefixedTopicId(resolvedTopicKey, "task:");
-  rootMessageId ||= parsePrefixedTopicId(resolvedTopicKey, "msg:");
+  const quotes = getNonemptyQuoteAttachments(input.attachments);
+  const first = quotes[0];
+  const shared = resolveSharedQuoteTopic(quotes);
+  if (!first || !shared) return null;
 
   return {
-    topicKey: resolvedTopicKey,
-    ...(taskId ? { taskId } : {}),
-    ...(rootMessageId ? { rootMessageId } : {}),
-    promptPreview,
+    topicKey: shared.topicKey,
+    ...(shared.taskId ? { taskId: shared.taskId } : {}),
+    rootMessageId: shared.rootMessageId,
+    promptPreview: first.text.replace(/\s+/g, " ").trim().slice(0, 120),
     routeMode: "auto",
   };
 }

@@ -1,6 +1,7 @@
 import { useDisclosureHold } from "@/agent-stream/disclosure";
 import { markdownCopyDataSet } from "@/assistant-selection-copy/markup";
 import { useAssistantMessageExpansion } from "@/components/assistant-message-expansion/expansion-context";
+import { ConclusionPreview } from "@/agent-stream/conclusion-preview";
 import { Button } from "@/components/ui/button";
 import { MessagePreview, MessageSender } from "@/components/user-message";
 import { UserMessageBody } from "@/components/user-message/message-body";
@@ -762,7 +763,9 @@ export const AssistantTurnFooter = memo(function AssistantTurnFooter({
 
   const durationLabel = useMemo(
     () =>
-      durationMs !== undefined && durationMs !== null ? getTurnDurationLabel(durationMs, t) : "",
+      typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 1000
+        ? getTurnDurationLabel(durationMs, t)
+        : "",
     [durationMs, t],
   );
   const timestampLabel = useMemo(
@@ -897,6 +900,7 @@ export const LiveElapsed = memo(function LiveElapsed({
 interface AssistantMessageProps {
   itemId: string;
   renderFullContent?: boolean;
+  conclusionPreview?: boolean;
   occurrenceKey: string;
   message: string;
   timestamp: number;
@@ -1394,6 +1398,7 @@ function AssistantMessageCappedControls({
 export const AssistantMessage = memo(function AssistantMessage({
   itemId,
   renderFullContent = false,
+  conclusionPreview = false,
   occurrenceKey,
   message,
   timestamp: _timestamp,
@@ -1406,6 +1411,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   const { expandedSteps, showMore, showLess } = useAssistantMessageExpansion(itemId);
   const hold = useDisclosureHold();
   const isComplete = phase === "complete";
+  const useConclusionPreview = conclusionPreview && isComplete;
   const renderedMessage = useMemo(
     () =>
       renderFullContent
@@ -1419,8 +1425,9 @@ export const AssistantMessage = memo(function AssistantMessage({
   const revealedText = useRevealedText(renderedMessage.text, phase);
   const bypassPacedReveal = renderFullContent || expandedSteps > 0;
   const revealedMessage = bypassPacedReveal ? renderedMessage.text : revealedText;
-  const canShowMore = !renderFullContent && isComplete && renderedMessage.capped;
-  const canShowLess = !renderFullContent && isComplete && expandedSteps > 0;
+  const hasByteLimit = !renderFullContent && !useConclusionPreview && isComplete;
+  const canShowMore = hasByteLimit && renderedMessage.capped;
+  const canShowLess = hasByteLimit && expandedSteps > 0;
   const fullMessageByteLength = useMemo(
     () => (canShowMore ? getUtf8ByteLength(message) : null),
     [canShowMore, message],
@@ -1457,6 +1464,18 @@ export const AssistantMessage = memo(function AssistantMessage({
   const measureMessage = useStableEvent((event: import("react-native").LayoutChangeEvent) => {
     setAssistantMessageHeight({ markdown: revealedMessage, ...event.nativeEvent.layout });
   });
+  const renderMarkdown = (expandPreview: boolean) => (
+    <MarkdownRenderer
+      text={expandPreview ? message : revealedMessage}
+      agentCommands
+      streaming={
+        !isComplete || (!expandPreview && revealedMessage.length < renderedMessage.text.length)
+      }
+      client={client}
+      workspaceRoot={workspaceRoot}
+      serverId={serverId}
+    />
+  );
   return (
     <View
       testID="assistant-message"
@@ -1464,14 +1483,13 @@ export const AssistantMessage = memo(function AssistantMessage({
       style={assistantContainerStyle}
       onLayout={measureMessage}
     >
-      <MarkdownRenderer
-        text={revealedMessage}
-        agentCommands
-        streaming={!isComplete || revealedMessage.length < renderedMessage.text.length}
-        client={client}
-        workspaceRoot={workspaceRoot}
-        serverId={serverId}
-      />
+      {useConclusionPreview && !renderFullContent ? (
+        <ConclusionPreview itemId={itemId} hasMore={renderedMessage.capped}>
+          {renderMarkdown}
+        </ConclusionPreview>
+      ) : (
+        renderMarkdown(false)
+      )}
       {canShowMore || canShowLess ? (
         <AssistantMessageCappedControls
           fullMessageByteLength={fullMessageByteLength}

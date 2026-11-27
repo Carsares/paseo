@@ -219,8 +219,11 @@ export function createAssistantSelectionClipboardContent(
  * Markdown, so the code stays code: a fence when the selection spans lines of a block, a code
  * span otherwise.
  */
-export function createAssistantSelectionMarkdown(selection: Selection | null): string | null {
-  const source = readAssistantSelection(selection);
+export function createAssistantSelectionMarkdown(
+  selection: Selection | null,
+  onQuoteMessage?: (message: Element) => void,
+): string | null {
+  const source = readAssistantSelection(selection, onQuoteMessage);
   if (!source) {
     return null;
   }
@@ -230,7 +233,10 @@ export function createAssistantSelectionMarkdown(selection: Selection | null): s
   return source.block ? fencedCode(source.code, source.language) : inlineCode(source.code);
 }
 
-function readAssistantSelection(selection: Selection | null): AssistantSelectionSource | null {
+function readAssistantSelection(
+  selection: Selection | null,
+  onQuoteMessage?: (message: Element) => void,
+): AssistantSelectionSource | null {
   if (!selection || selection.rangeCount !== 1 || selection.isCollapsed) {
     return null;
   }
@@ -244,16 +250,34 @@ function readAssistantSelection(selection: Selection | null): AssistantSelection
   if (parts.length === 1) {
     const partialCode = readPartialCode(range, parts[0]!.message);
     if (partialCode) {
+      onQuoteMessage?.(parts[0]!.message);
       return partialCode;
     }
   }
 
   const container = document.createElement("div");
   for (const part of parts) {
-    container.append(cloneMarkdownSelection(part.range, part.message));
+    const selected = cloneMarkdownSelection(part.range, part.message);
+    if (onQuoteMessage && hasQuotableContent(selected)) {
+      onQuoteMessage(part.message);
+    }
+    container.append(selected);
   }
   restoreMarkdownElements(container);
   return readMarkdownClipboardSource(container);
+}
+
+function hasQuotableContent(selected: Element | DocumentFragment): boolean {
+  const content = selected.cloneNode(true) as typeof selected;
+  const ignored = `[${MARKDOWN_COPY_IGNORE_ATTRIBUTE}]`;
+  if (content instanceof Element && content.matches(ignored)) return false;
+  for (const node of content.querySelectorAll(ignored)) node.remove();
+  const nonText = `img, hr, [${MARKDOWN_COPY_TAG_ATTRIBUTE}="img"], [${MARKDOWN_COPY_TAG_ATTRIBUTE}="hr"]`;
+  return Boolean(
+    content.textContent?.trim() ||
+    (content instanceof Element && content.matches(nonText)) ||
+    content.querySelector(nonText),
+  );
 }
 
 // Both delimiters outrun every backtick run inside the code, so none of it closes them early.
@@ -415,12 +439,12 @@ function flattenClipboardListMarkup(html: string): string {
   return container.innerHTML;
 }
 
-function cloneMarkdownSelection(range: Range, message: Element): Node {
+function cloneMarkdownSelection(range: Range, message: Element): Element | DocumentFragment {
   const clonedMessage = message.cloneNode(true) as Element;
   const clonedRange = cloneRangeInto(range, message, clonedMessage);
   removeUnselectedSemantics(range, message, clonedMessage);
 
-  let selected: Node = clonedRange.cloneContents();
+  let selected: Element | DocumentFragment = clonedRange.cloneContents();
   let ancestor =
     range.commonAncestorContainer instanceof Element
       ? range.commonAncestorContainer

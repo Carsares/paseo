@@ -40,6 +40,7 @@ import type { RegisteredPluginButton } from "@/plugins/buttons/model";
 import { isImeComposingKeyboardEvent } from "@/utils/keyboard-ime";
 import { ICON_SIZE, type Theme } from "@/styles/theme";
 import { copyToClipboard } from "@/utils/copy-to-clipboard";
+import { resolveSharedQuoteTopic } from "@/attachments/quote";
 import type { MarkdownClipboardContent } from "@/utils/rich-clipboard";
 import {
   createAssistantSelectionClipboardContent,
@@ -424,15 +425,17 @@ function readSelectionPassage(
   if (!stream || !selection || selection.rangeCount !== 1 || selection.isCollapsed) return null;
   const range = selection.getRangeAt(0);
   if (!stream.contains(range.commonAncestorContainer)) return null;
-  const quote = createAssistantSelectionMarkdown(selection);
+  const sources: Array<QuoteTopicSourceMetadata | undefined> = [];
+  const quote = createAssistantSelectionMarkdown(selection, (message) => {
+    const row = message.closest<HTMLElement>("[data-history-row-id], [data-message-id]");
+    const rowId = row?.dataset.historyRowId ?? row?.dataset.messageId;
+    sources.push(rowId ? resolveQuoteTopicByRowId?.(rowId) : undefined);
+  });
   // A live Range can retarget to a connected parent when virtualization removes its text.
   const endpoints = [range.startContainer, range.endContainer] as const;
   const row = eventTargetElement(range.startContainer)?.closest<HTMLElement>("[data-message-id]");
   const messageRowId = row?.dataset.messageId?.trim() || null;
-  const historyRowId = row?.dataset.historyRowId;
-  // The Markdown reader accepts one logical message, including its split rows. Resolve the
-  // selected row, never the latest assistant reply or the enclosing turn's topic.
-  const quoteTopic = historyRowId ? resolveQuoteTopicByRowId?.(historyRowId) : undefined;
+  const quoteTopic = resolveSharedQuoteTopic(sources);
   return quote
     ? {
         range: range.cloneRange(),

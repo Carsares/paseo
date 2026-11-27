@@ -11,10 +11,13 @@ import {
 } from "@/agent-stream/topic-card/topic-control-actions";
 import { buildTopicControlSelectionKey } from "@/stores/topic-stream-view-store";
 import { resolveQuotedTopicRoutingTarget, type QueuedTopicReply } from "@/composer/actions";
+import { useWorkspaceTopicEntries } from "@/topic-threads/queries";
+import { useWorkspaceTasks } from "@/composer/workspace-task-ledger/query";
 import { getHostRuntimeStore, isHostRuntimeConnected } from "@/runtime/host-runtime";
 import { Button } from "@/components/ui/button";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import type { TopicAnchorSummary, WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
 import { getParentAddressFromLabels, isMainControlAgent } from "@getpaseo/protocol/agent-labels";
 import type { TFunction } from "i18next";
 import { SquarePen, X } from "lucide-react-native";
@@ -107,7 +110,7 @@ import {
   type ToastApi,
   type ToastState,
 } from "@/components/toast-host";
-import { createQuoteAttachment } from "@/attachments/quote";
+import { createQuoteAttachment, getNonemptyQuoteAttachments } from "@/attachments/quote";
 import {
   buildDecisionRecoveryScope,
   useDecisionRecoveryStore,
@@ -182,7 +185,7 @@ import { openWorkspaceChanges } from "@/workspace-tabs/open-supporting-view";
 import { useSettings } from "@/hooks/use-settings";
 import type { Theme } from "@/styles/theme";
 import type { PendingPermission } from "@/types/shared";
-import type { StreamItem } from "@/types/stream";
+import type { StreamItem, UserMessageItem } from "@/types/stream";
 import type { ViewedTimelineStatus, ViewedTimelineUiBridge } from "@/timeline/viewed-timeline-sync";
 import { getInitDeferred, getInitKey } from "@/utils/agent-initialization";
 import { derivePendingPermissionKey, normalizeAgentSnapshot } from "@/utils/agent-snapshots";
@@ -2433,6 +2436,8 @@ function ActiveAgentComposer({
   const {
     activeReplyTopic,
     quotedReplyTopic,
+    hasOrdinaryQuotes,
+    quotedTopicTitle,
     canEditTopicReply,
     topicDraftKey,
     ordinaryDraftKey,
@@ -2475,6 +2480,8 @@ function ActiveAgentComposer({
         isFullscreen={isComposerFullscreen}
         activeReplyTopic={activeReplyTopic}
         quotedReplyTopic={quotedReplyTopic}
+        hasOrdinaryQuotes={hasOrdinaryQuotes}
+        quotedTopicTitle={quotedTopicTitle}
         topicControlRecipient={topicControlRecipient}
         recoveredTopicDecisions={recoveredTopicDecisions}
         handleOpenRecoveredDecision={handleOpenRecoveredDecision}
@@ -2533,6 +2540,8 @@ function ActiveTopicComposerContext({
   isFullscreen,
   activeReplyTopic,
   quotedReplyTopic,
+  hasOrdinaryQuotes,
+  quotedTopicTitle,
   topicControlRecipient,
   recoveredTopicDecisions,
   handleOpenRecoveredDecision,
@@ -2542,6 +2551,8 @@ function ActiveTopicComposerContext({
   ReturnType<typeof useActiveTopicComposer>,
   | "activeReplyTopic"
   | "quotedReplyTopic"
+  | "hasOrdinaryQuotes"
+  | "quotedTopicTitle"
   | "topicControlRecipient"
   | "recoveredTopicDecisions"
   | "handleOpenRecoveredDecision"
@@ -2549,6 +2560,9 @@ function ActiveTopicComposerContext({
 > & { isFullscreen: boolean; handleToggleReplyRouteMode?: () => void }) {
   const { t } = useTranslation();
   if (isFullscreen) return null;
+  const quoteRecipient = quotedReplyTopic
+    ? quotedTopicRecipientLabel(t, quotedReplyTopic, topicControlRecipient)
+    : undefined;
   return (
     <>
       {activeReplyTopic ? (
@@ -2559,16 +2573,20 @@ function ActiveTopicComposerContext({
           onCancel={handleCancelReplyTopic}
         />
       ) : null}
-      {!activeReplyTopic && quotedReplyTopic && topicControlRecipient !== undefined ? (
-        <View style={styles.topicReplyContextRail}>
-          <Text style={styles.topicReplyContextText} numberOfLines={1}>
-            {topicControlRecipient
-              ? t("topicWorkbench.control.sourceRecipient", {
-                  agent: topicControlRecipient.recipient.targetAgentId,
-                  host: topicControlRecipient.recipient.targetServerId,
-                })
-              : t("topicWorkbench.control.recipientUnavailable")}
-          </Text>
+      {hasOrdinaryQuotes ? (
+        <View style={styles.topicReplyContextRail} testID="composer-quote-destination">
+          <View style={[styles.topicReplyContextBar, styles.quoteDestinationBar]}>
+            <Text style={styles.topicReplyContextText} accessibilityLiveRegion="polite">
+              {quotedReplyTopic
+                ? t("topicWorkbench.topicStream.quoteReplyToTopic", {
+                    title: quotedTopicTitle || t("topicWorkbench.topicStream.quoteTopicFallback"),
+                  })
+                : t("topicWorkbench.topicStream.quoteSendToMain")}
+            </Text>
+            {quoteRecipient ? (
+              <Text style={styles.topicReplyRouteText}>{quoteRecipient}</Text>
+            ) : null}
+          </View>
         </View>
       ) : null}
       {recoveredTopicDecisions?.map((recovery) =>
@@ -2582,6 +2600,21 @@ function ActiveTopicComposerContext({
       )}
     </>
   );
+}
+
+function quotedTopicRecipientLabel(
+  t: ReturnType<typeof useTranslation>["t"],
+  target: ActiveTopicReplyTarget,
+  recipient?: ResolvedTopicRoute | null,
+) {
+  if (
+    recipient !== null &&
+    target.leadTitle &&
+    (!recipient || recipient.recipient.targetAgentId === target.leadAgentId)
+  ) {
+    return t("topicWorkbench.topicStream.quoteTopicOwner", { name: target.leadTitle });
+  }
+  if (recipient !== undefined) return compactReplyRecipientLabel(t, target, recipient);
 }
 
 function compactReplyRecipientLabel(
@@ -2763,6 +2796,104 @@ function useTopicComposerAuthority({
   };
 }
 
+function confirmOrdinaryQuoteDestination(
+  target: ActiveTopicReplyTarget | null,
+  anchor: TopicAnchorSummary | undefined,
+  task: WorkspaceTaskSummary | undefined,
+  hasRootPrompt: boolean,
+): boolean {
+  if (!target?.rootMessageId) return false;
+  const { rootMessageId, taskId } = target;
+  if (anchor?.rootMessageId && anchor.rootMessageId !== rootMessageId) return false;
+  if (taskId && anchor?.taskId && anchor.taskId !== taskId) return false;
+
+  const knownAnchor = anchor?.rootMessageId === rootMessageId;
+  if (!taskId) return hasRootPrompt || knownAnchor;
+  if (task) return task.rootMessageId === rootMessageId;
+  return knownAnchor && (anchor?.taskId === taskId || anchor?.topicKey === `task:${taskId}`);
+}
+
+function useOrdinaryQuoteDestination({
+  serverId,
+  workspaceId,
+  agentId,
+  ordinaryComposer,
+  supportsTopicThreads,
+  attachments,
+}: {
+  serverId: string;
+  workspaceId: string;
+  agentId: string;
+  ordinaryComposer: boolean;
+  supportsTopicThreads: boolean;
+  attachments: AgentInputDraft["attachments"];
+}) {
+  const hasOrdinaryQuotes = useMemo(
+    () => ordinaryComposer && getNonemptyQuoteAttachments(attachments).length > 0,
+    [attachments, ordinaryComposer],
+  );
+  const attributedQuote = useMemo(() => {
+    if (!hasOrdinaryQuotes || !supportsTopicThreads || !workspaceId) {
+      return null;
+    }
+    return resolveQuotedTopicRoutingTarget({ attachments });
+  }, [attachments, hasOrdinaryQuotes, supportsTopicThreads, workspaceId]);
+  const rootId = attributedQuote?.rootMessageId;
+  const taskId = attributedQuote?.taskId;
+  const rootPrompt = useSessionStore((state) => {
+    if (!rootId) return;
+    const session = state.sessions[serverId];
+    const matchesRoot = (item: StreamItem): item is UserMessageItem =>
+      item.kind === "user_message" &&
+      !item.sender &&
+      (item.messageId ?? item.clientMessageId ?? item.id) === rootId;
+    return (
+      session?.agentStreamTail.get(agentId)?.find(matchesRoot) ??
+      session?.agentStreamHead.get(agentId)?.find(matchesRoot)
+    );
+  });
+  const supportsTasks = useHostFeature(serverId, "workspaceTaskLedger");
+  const { query: tasksQuery } = useWorkspaceTasks(
+    serverId,
+    workspaceId,
+    Boolean(taskId && supportsTasks),
+  );
+  const task = tasksQuery.data?.find((item) => item.taskId === taskId);
+  const { anchors } = useWorkspaceTopicEntries(
+    serverId,
+    workspaceId,
+    attributedQuote ? agentId : null,
+  );
+  const anchor = anchors.find((item) => item.topicKey === attributedQuote?.topicKey);
+  const confirmed = confirmOrdinaryQuoteDestination(
+    attributedQuote,
+    anchor,
+    task,
+    Boolean(rootPrompt),
+  );
+  const rootText = rootPrompt?.text.trim();
+  const leadAgentId = task?.leadAgentId ?? anchor?.leadAgentId;
+  const leadServerId = task?.leadServerId ?? anchor?.leadServerId ?? serverId;
+  const leadTitle = useSessionStore((state) =>
+    leadAgentId ? state.sessions[leadServerId]?.agents.get(leadAgentId)?.title : undefined,
+  );
+  const quotedReplyTopic = useMemo(
+    () =>
+      attributedQuote && confirmed
+        ? {
+            ...attributedQuote,
+            promptPreview: (anchor?.rootPromptText.trim() || rootText || "").slice(0, 120),
+            leadAgentId,
+            leadTitle: leadTitle ?? anchor?.leadTitle,
+          }
+        : null,
+    [anchor, attributedQuote, confirmed, leadAgentId, leadTitle, rootText],
+  );
+  const quotedTopicTitle =
+    task?.title.trim() || anchor?.title?.trim() || quotedReplyTopic?.promptPreview;
+  return { quotedReplyTopic, hasOrdinaryQuotes, quotedTopicTitle };
+}
+
 function useActiveTopicComposer({
   serverId,
   workspaceId,
@@ -2791,21 +2922,14 @@ function useActiveTopicComposer({
   const activeReplyTopic = useTopicStreamViewStore(
     (state) => state.activeReplyTopicByAgentKey[topicAgentKey] ?? null,
   );
-  const quotedReplyTopic = useMemo(() => {
-    if (activeReplyTopic || !isMainControlStream || !supportsTopicThreads || !workspaceId) {
-      return null;
-    }
-    return resolveQuotedTopicRoutingTarget({
-      attachments: agentInputDraft.attachments,
-      activeReplyTopic,
-    });
-  }, [
-    activeReplyTopic,
-    agentInputDraft.attachments,
-    isMainControlStream,
-    supportsTopicThreads,
+  const { quotedReplyTopic, hasOrdinaryQuotes, quotedTopicTitle } = useOrdinaryQuoteDestination({
+    serverId,
     workspaceId,
-  ]);
+    agentId,
+    ordinaryComposer: isMainControlStream && !activeReplyTopic,
+    supportsTopicThreads,
+    attachments: agentInputDraft.attachments,
+  });
   const recoveryScope = buildDecisionRecoveryScope(serverId, workspaceId, agentId);
   const recoveredTopicDecisions = useDecisionRecoveryStore((state) => state.byScope[recoveryScope]);
   const controlTarget = activeReplyTopic ?? quotedReplyTopic;
@@ -2989,6 +3113,10 @@ function useActiveTopicComposer({
       });
       if (
         !submittedTarget ||
+        !quotedReplyTopic ||
+        submittedTarget.topicKey !== quotedReplyTopic.topicKey ||
+        submittedTarget.rootMessageId !== quotedReplyTopic.rootMessageId ||
+        submittedTarget.taskId !== quotedReplyTopic.taskId ||
         !workspaceId ||
         (supportsTopicControl &&
           (!controlView ||
@@ -2998,7 +3126,7 @@ function useActiveTopicComposer({
       }
       const clientMessageId = rememberTopicSubmission(
         ordinaryDraftKey,
-        { ...submittedTarget, control: controlRoute },
+        { ...quotedReplyTopic, control: controlRoute },
         payload,
       );
       setSubmittingTopicDraftKey(ordinaryDraftKey);
@@ -3008,7 +3136,7 @@ function useActiveTopicComposer({
           serverId,
           workspaceId,
           agentId,
-          activeReplyTopic: submittedTarget,
+          activeReplyTopic: quotedReplyTopic,
           payload,
           control: controlRoute && { ...controlRoute, signal: authoritySignal, canWrite },
           supportsTopicThreads,
@@ -3033,6 +3161,7 @@ function useActiveTopicComposer({
       agentId,
       onErrorToast,
       ordinaryDraftKey,
+      quotedReplyTopic,
       controlView,
       topicAuthority,
       supportsTopicControl,
@@ -3089,6 +3218,8 @@ function useActiveTopicComposer({
   return {
     activeReplyTopic,
     quotedReplyTopic,
+    hasOrdinaryQuotes,
+    quotedTopicTitle,
     canEditTopicReply,
     topicDraftKey,
     ordinaryDraftKey,
@@ -3355,6 +3486,10 @@ const styles = StyleSheet.create((theme) => ({
     color: theme.colors.foreground,
     fontSize: theme.fontSize.sm,
     fontWeight: theme.fontWeight.medium,
+  },
+  quoteDestinationBar: {
+    flexWrap: "wrap",
+    borderColor: theme.colors.border,
   },
   topicReplyRoutePill: {
     paddingHorizontal: theme.spacing[2],

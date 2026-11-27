@@ -32,7 +32,7 @@ import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import { Button } from "@/components/ui/button";
 import { useRetainedPanelActive } from "@/components/retained-panel";
 import { useTranslation } from "react-i18next";
-import type { StreamItem } from "@/types/stream";
+import { getStreamItemMessageId, type StreamItem } from "@/types/stream";
 import type { Theme } from "@/styles/theme";
 import { useStableEvent } from "@/hooks/use-stable-event";
 import { useIsMobilePanelActive } from "@/mobile-panels/provider";
@@ -200,6 +200,16 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
   const { renderHistoryMountedRow, renderLiveHeadRow, renderLiveAuxiliary } = renderers;
   const listRef = useRef<LegendListRef>(null);
   const pendingMessageScrollRef = useRef<MessageScrollRequest | null>(null);
+  const [scrollIntentListeners] = useState(() => new Set<() => void>());
+  const subscribeToScrollIntent = useCallback(
+    (listener: () => void) => {
+      scrollIntentListeners.add(listener);
+      return () => {
+        scrollIntentListeners.delete(listener);
+      };
+    },
+    [scrollIntentListeners],
+  );
   const [queuedMessageScroll, setQueuedMessageScroll] = useState<MessageScrollRequest | null>(null);
   const cancelMessageScroll = useCallback(() => {
     const request = pendingMessageScrollRef.current;
@@ -549,18 +559,71 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
     (scrollProps: ScrollViewProps) => <EndPinnedScrollView {...scrollProps} pinEnd={pinsEnd} />,
     [pinsEnd],
   );
+  const captureReadingAnchor = useStableEvent(() => {
+    const list = listRef.current;
+    const state = list?.getState();
+    if (!canReadPosition || !list || !state || state.data !== rows) return null;
+    const firstRow = rows[state.start];
+    if (!firstRow) return null;
+    const first = list.anchorVisibleContent({ key: firstRow.id, hold: false });
+    const startPosition = state.positionAtIndex(state.start);
+    if (!first || startPosition === undefined) return null;
+    const viewportStart = startPosition + first.offset;
+    const index = findNativeReadingStartIndex({
+      startIndex: state.start,
+      endIndex: state.end,
+      visibleTop: viewportStart + topOverlayInset,
+      readingLine: viewportStart + readingLineInset,
+      positionAtIndex: state.positionAtIndex,
+      sizeAtIndex: state.sizeAtIndex,
+    });
+    const row = index === null ? undefined : rows[index];
+    if (!row) return null;
+    const anchor = list.anchorVisibleContent({ key: row.id, hold: false });
+    return anchor
+      ? {
+          rowId: row.id,
+          messageId: getStreamItemMessageId(row),
+          viewportOffset: -anchor.offset,
+        }
+      : null;
+  });
+  const resolveScrollRowIndex = useStableEvent(
+    (messageId: string, completion: StreamMessageScrollCompletion | undefined) =>
+      completion?.readingAnchor
+        ? rows.findIndex((row) => row.id === completion.readingAnchor?.rowId)
+        : findNativeMessageRowIndex(rows, messageId),
+  );
+  const verifyMessageScrollLanding = useStableEvent((request: MessageScrollRequest) => {
+    const list = listRef.current;
+    const state = list?.getState();
+    if (!canReadPosition || !list || !state || state.data !== rows) return false;
+    const row = rows[resolveScrollRowIndex(request.messageId, request.completion)];
+    if (!row) return false;
+    const anchor = list.anchorVisibleContent({ key: row.id, hold: false });
+    if (!anchor) return false;
+    const offset = -anchor.offset;
+    const saved = request.completion?.readingAnchor;
+    const desiredOffset = saved?.viewportOffset ?? readingLineInset;
+    if (Math.abs(offset - desiredOffset) <= 1) return true;
+    if (saved || offset < topOverlayInset || offset >= state.scrollLength) return false;
+    return offset > desiredOffset ? state.distanceFromEnd <= AT_END_OFFSET_PX : state.isAtStart;
+  });
+
   const finishMessageScroll = useStableEvent((request: MessageScrollRequest) => {
     if (pendingMessageScrollRef.current !== request) return;
     pendingMessageScrollRef.current = null;
     request.removeAbortListener?.();
     const state = listRef.current?.getState();
-    if (canReadPosition && state && state.distanceFromEnd <= AT_END_OFFSET_PX) {
+    request.completion?.onSettled(verifyMessageScrollLanding(request));
+    if (
+      canReadPosition &&
+      state &&
+      state.distanceFromEnd <= AT_END_OFFSET_PX &&
+      !pendingMessageScrollRef.current
+    ) {
       bottomAnchorController.endUserScroll({ isAtEnd: true });
     }
-    const index = findNativeMessageRowIndex(rows, request.messageId);
-    request.completion?.onSettled(
-      Boolean(canReadPosition && state && index >= 0 && index >= state.start && index <= state.end),
-    );
   });
   const scrollToMessage = useStableEvent(
     (
@@ -573,7 +636,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
         !canReadPosition ||
         !list ||
         completion?.signal.aborted ||
-        findNativeMessageRowIndex(rows, messageId) < 0
+        resolveScrollRowIndex(messageId, completion) < 0
       )
         return false;
 
@@ -605,16 +668,17 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
     setQueuedMessageScroll(null);
     const list = listRef.current;
     // Older rows may have been prepended while the pin was being removed.
-    const index = findNativeMessageRowIndex(rows, request.messageId);
-    if (!canReadPosition || !list || index < 0) {
+    const index = resolveScrollRowIndex(request.messageId, request.completion);
+    const row = rows[index];
+    if (!canReadPosition || !list || !row) {
       cancelMessageScroll();
       return;
     }
-    const scroll = list.scrollToIndex({
-      index,
-      animated: true,
+    const scroll = list.scrollToKey({
+      key: row.id,
+      animated: !request.completion?.readingAnchor,
       viewPosition: 0,
-      viewOffset: readingLineInset,
+      viewOffset: request.completion?.readingAnchor?.viewportOffset ?? readingLineInset,
     });
     void scroll.then(
       () => finishMessageScroll(request),
@@ -670,6 +734,8 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
       },
       holdRow,
       scrollToMessage,
+      captureReadingAnchor,
+      subscribeToScrollIntent,
     };
     viewportRef.current = handle;
     return () => {
@@ -677,7 +743,15 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
         viewportRef.current = null;
       }
     };
-  }, [agentId, bottomAnchorController, holdRow, scrollToMessage, viewportRef]);
+  }, [
+    agentId,
+    bottomAnchorController,
+    captureReadingAnchor,
+    holdRow,
+    scrollToMessage,
+    subscribeToScrollIntent,
+    viewportRef,
+  ]);
 
   // The scroll-to-bottom button shows whenever following would not resume on its own. A detached
   // list resumes only from the end, so the button shows anywhere short of it. While following, the
@@ -771,6 +845,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
   });
 
   const handleScrollBeginDrag = useStableEvent((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    for (const listener of scrollIntentListeners) listener();
     cancelMessageScroll();
     finishInitialFill();
     clearPendingUserScrollEnd();

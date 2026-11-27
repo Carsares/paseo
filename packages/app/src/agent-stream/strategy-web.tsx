@@ -27,7 +27,14 @@ import { WEB_SCROLLBAR_SIZE_PX } from "@/styles/web-scrollbar";
 import { DomOverlayScrollbar } from "@/components/ui/overlay-scrollbar/dom-overlay-scrollbar";
 import { estimateStreamItemHeight } from "./web-virtualization";
 import { createReadingAnchor } from "./reading-anchor";
-import type { StreamRenderInput, StreamStrategy, StreamViewportHandle } from "./strategy";
+import type {
+  ScrollToMessageOccurrence,
+  StreamMessageScrollCompletion,
+  StreamRenderInput,
+  StreamStrategy,
+  StreamViewportHandle,
+} from "./strategy";
+import { PROMPT_JUMP_TOP_INSET_PX } from "./prompt-jump-settle";
 import { useRevisedHistoryRows } from "./history-row-revision";
 import { createStreamStrategy } from "./strategy";
 import {
@@ -729,6 +736,87 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     onNearBottomChange,
   });
 
+  const captureReadingAnchor = useStableEvent(() => {
+    const container = scrollContainerRef.current;
+    if (!container || !isActiveRef.current) return null;
+    const rowId = readingAnchor.getReadingRowId(container.scrollTop);
+    if (!rowId) return null;
+    const row = container.querySelector<HTMLElement>(
+      `[data-history-row-id="${CSS.escape(rowId)}"]`,
+    );
+    const messageId = row?.dataset.messageId;
+    if (!row || !messageId) return null;
+    return {
+      rowId,
+      messageId,
+      viewportOffset: row.getBoundingClientRect().top - container.getBoundingClientRect().top,
+    };
+  });
+  const subscribeToScrollIntent = useStableEvent((listener: () => void) => {
+    const container = scrollContainerRef.current;
+    if (!container) return () => {};
+    const onKey = (event: KeyboardEvent) => {
+      if (
+        !isEditableEventTarget(event.target) &&
+        ["ArrowDown", "ArrowUp", "Home", "End", "PageUp", "PageDown", " "].includes(event.key)
+      ) {
+        listener();
+      }
+    };
+    const onPointer = (event: PointerEvent) => {
+      if (isVerticalScrollbarGutterPress(event, container)) listener();
+    };
+    container.addEventListener("wheel", listener, true);
+    container.addEventListener("touchstart", listener, true);
+    container.addEventListener("keydown", onKey, true);
+    container.addEventListener("pointerdown", onPointer, true);
+    return () => {
+      container.removeEventListener("wheel", listener, true);
+      container.removeEventListener("touchstart", listener, true);
+      container.removeEventListener("keydown", onKey, true);
+      container.removeEventListener("pointerdown", onPointer, true);
+    };
+  });
+  const scrollToDisplayRow = useStableEvent(
+    (
+      messageId: string,
+      occurrence?: ScrollToMessageOccurrence,
+      completion?: StreamMessageScrollCompletion,
+    ) => {
+      const saved = completion?.readingAnchor;
+      if (!saved) return scrollToMessage(messageId, occurrence, completion);
+      const targetTop = () => {
+        const row = scrollContainerRef.current?.querySelector<HTMLElement>(
+          `[data-history-row-id="${CSS.escape(saved.rowId)}"]`,
+        );
+        return row ? row.getBoundingClientRect().top - saved.viewportOffset : null;
+      };
+      return scrollToMessage(
+        messageId,
+        {
+          signal: completion.signal,
+          targetTop: () => {
+            const top = targetTop();
+            return top === null ? null : top + PROMPT_JUMP_TOP_INSET_PX;
+          },
+        },
+        {
+          signal: completion.signal,
+          onSettled: (landed) => {
+            const top = targetTop();
+            const viewportTop = scrollContainerRef.current?.getBoundingClientRect().top;
+            completion.onSettled(
+              landed &&
+                top !== null &&
+                viewportTop !== undefined &&
+                Math.abs(top - viewportTop) <= 1,
+            );
+          },
+        },
+      );
+    },
+  );
+
   // Row tops in content coordinates, which survive scrolling.
   const measureRows = useStableEvent(() => {
     const container = scrollContainerRef.current;
@@ -1209,7 +1297,9 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
         disclosurePendingRef.current = true;
         apply();
       },
-      scrollToMessage,
+      captureReadingAnchor,
+      subscribeToScrollIntent,
+      scrollToMessage: scrollToDisplayRow,
     };
     viewportRef.current = handle;
     return () => {
@@ -1220,11 +1310,13 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     };
   }, [
     cancelPendingStickToBottom,
+    captureReadingAnchor,
     forceStickToBottom,
     measureRows,
     readingAnchor,
     scheduleStickToBottom,
-    scrollToMessage,
+    scrollToDisplayRow,
+    subscribeToScrollIntent,
     viewportRef,
   ]);
 

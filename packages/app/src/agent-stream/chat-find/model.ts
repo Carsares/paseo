@@ -1,8 +1,8 @@
 import type { AgentTimelineSearchPayload } from "@getpaseo/client/internal/daemon-client";
-import { parseUserMessageSegments } from "@getpaseo/protocol/user-message-segments";
 import type { StreamItem } from "@/types/stream";
 import { createMarkdownParser } from "@/utils/markdown-parser";
 import { getAgentMessage, getMergedAssistantFragmentSeqs } from "../agent-interactions";
+import { splitSourceReport } from "../reply-quote";
 
 const markdown = createMarkdownParser({ linkify: false });
 
@@ -17,7 +17,7 @@ function searchPattern(query: string): RegExp {
   );
 }
 
-function countMergedMatches(text: string, pattern: RegExp): number {
+function countMarkdownMatches(text: string, pattern: RegExp): number {
   let visibleCount = 0;
   // Like the host search, count each rendered block separately.
   for (const token of markdown.parse(text.replace(/\r/g, ""), {})) {
@@ -34,8 +34,7 @@ function countMergedMatches(text: string, pattern: RegExp): number {
       visibleCount += [...token.content.matchAll(pattern)].length;
     }
   }
-  // Keep raw matches discoverable without counting the same hit in both forms.
-  return Math.max(visibleCount, [...text.matchAll(pattern)].length);
+  return visibleCount;
 }
 
 /**
@@ -258,7 +257,11 @@ export class ChatFindModel {
       if (!fragments || fragments.length < 2 || fragments.some((seq) => assistantSeqs.has(seq))) {
         continue;
       }
-      const count = countMergedMatches(item.text, pattern);
+      // Keep raw matches discoverable without counting the same hit in both forms.
+      const count = Math.max(
+        countMarkdownMatches(item.text, pattern),
+        [...item.text.matchAll(pattern)].length,
+      );
       if (!count) continue;
       const seq = fragments[0]!;
       assistantSeqs.add(seq);
@@ -276,10 +279,10 @@ export class ChatFindModel {
       if (!cursor || cursor.epoch !== this.resultEpoch || userSeqs.has(cursor.seq)) continue;
       const source = getAgentMessage(item);
       if (!source) continue;
-      const count = parseUserMessageSegments(source.text).reduce(
-        (total, segment) => total + [...segment.text.matchAll(pattern)].length,
-        0,
-      );
+      const report = splitSourceReport(source.text);
+      const count =
+        countMarkdownMatches(report?.body ?? source.text, pattern) ||
+        (report ? [...report.original.matchAll(pattern)].length : 0);
       if (!count) continue;
       userSeqs.add(cursor.seq);
       this.locations.push({ seq: cursor.seq, role: "user", count });

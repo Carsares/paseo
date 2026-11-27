@@ -3,7 +3,12 @@ import { createContext, memo, useCallback, useContext, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
+import { skipToken } from "@tanstack/react-query";
+import type { WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
 import { useComposerQuote } from "@/assistant-selection-copy/composer-quote";
+import { workspaceTasksQueryPrefix } from "@/composer/workspace-task-ledger/query";
+import { queryClient } from "@/data/query-client";
+import { useFetchQuery } from "@/data/query";
 import { Button } from "@/components/ui/button";
 import { ToolbarButton } from "@/components/ui/pane-content-toolbar";
 import { StatusBadge, type StatusBadgeVariant } from "@/components/ui/status-badge";
@@ -11,6 +16,7 @@ import { useOptionalPaneContext } from "@/panels/pane-context";
 import { useSessionStore } from "@/stores/session-store";
 import { ICON_SIZE, type Theme } from "@/styles/theme";
 import { openSubagentFromTopic } from "@/subagents/open-from-topic";
+import type { StreamItem } from "@/types/stream";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
 import { useDisclosureHold } from "./disclosure";
 import {
@@ -39,7 +45,7 @@ const collapsedAccessibilityState = { expanded: false };
  */
 export const UnreadAgentSourceContext = createContext<string | null>(null);
 
-function statusLabel(status: AgentSourceStatus, t: (key: string) => string): string {
+function sourceStatusLabel(status: AgentSourceStatus, t: (key: string) => string): string {
   switch (status) {
     case "message":
       return t("agentStream.source.status.message");
@@ -56,6 +62,76 @@ function statusLabel(status: AgentSourceStatus, t: (key: string) => string): str
     case "closed":
       return t("agentStream.source.status.closed");
   }
+}
+
+const promptTitles = new WeakMap<readonly StreamItem[], ReadonlyMap<string, string>>();
+
+function getPromptTitle(
+  items: StreamItem[] | undefined,
+  rootMessageId: string,
+): string | undefined {
+  if (!items) return undefined;
+  let titles = promptTitles.get(items);
+  if (!titles) {
+    const byId = new Map<string, string>();
+    for (const item of items) {
+      if (item.kind !== "user_message" || item.sender) continue;
+      const title = extractSubagentPreviewText(item.text, 80);
+      if (!title) continue;
+      byId.set(item.id, title);
+      if (item.messageId) byId.set(item.messageId, title);
+    }
+    promptTitles.set(items, byId);
+    titles = byId;
+  }
+  return titles.get(rootMessageId);
+}
+
+function SourceTopicLabel({
+  serverId,
+  mainAgentId,
+  workspaceId,
+  taskId,
+  rootMessageId,
+}: {
+  serverId?: string;
+  mainAgentId?: string;
+  workspaceId?: string;
+  taskId?: string;
+  rootMessageId?: string;
+}) {
+  const clientGeneration = useSessionStore((state) =>
+    serverId ? state.sessions[serverId]?.clientGeneration : undefined,
+  );
+  const rootTitle = useSessionStore((state) => {
+    if (!serverId || !mainAgentId || !rootMessageId) return undefined;
+    const session = state.sessions[serverId];
+    return (
+      getPromptTitle(session?.agentStreamTail.get(mainAgentId), rootMessageId) ??
+      getPromptTitle(session?.agentStreamHead.get(mainAgentId), rootMessageId)
+    );
+  });
+  const select = useCallback(
+    (tasks: WorkspaceTaskSummary[]) => tasks.find((task) => task.taskId === taskId)?.title.trim(),
+    [taskId],
+  );
+  const { data: taskTitle } = useFetchQuery(
+    {
+      queryKey: [...workspaceTasksQueryPrefix(serverId ?? "", workspaceId ?? ""), clientGeneration],
+      queryFn: skipToken,
+      dataShape: "value",
+      staleTimeMs: 0,
+      select,
+      enabled: false,
+    },
+    queryClient,
+  );
+  const title = taskTitle || rootTitle || (taskId ? `task:${taskId}` : `msg:${rootMessageId}`);
+  return (
+    <Text style={styles.topic} numberOfLines={1} testID="agent-source-topic">
+      · {title}
+    </Text>
+  );
 }
 
 function statusVariant(status: AgentSourceStatus): StatusBadgeVariant {
@@ -77,6 +153,7 @@ function statusVariant(status: AgentSourceStatus): StatusBadgeVariant {
 interface SourceDetailsToggle {
   expanded: boolean;
   onToggle: () => void;
+  originalReport?: boolean;
 }
 
 function resolveSourceTopicKey(source: AgentSourceInfo): string | undefined {
@@ -150,7 +227,14 @@ const SourceEntry = memo(function SourceEntry({
     return session?.agents.get(id)?.title ?? session?.agentDetails.get(id)?.title;
   });
   const title = resolveSourceDisplayTitle({ liveTitle, senderTitle: source.sender.title, id });
-  const status = statusLabel(source.status, t);
+  const status = sourceStatusLabel(source.status, t);
+  let detailsLabel = t("agentStream.source.actions.viewDetails");
+  if (details?.expanded) detailsLabel = t("agentStream.source.actions.collapse");
+  else if (details?.originalReport) {
+    detailsLabel = t("agentStream.source.actions.viewOriginalReport", {
+      defaultValue: "View original report",
+    });
+  }
   const preview = useMemo(
     () => (showPreview ? extractSubagentPreviewText(source.text) : ""),
     [showPreview, source.text],
@@ -217,6 +301,18 @@ const SourceEntry = memo(function SourceEntry({
         <Text style={styles.title} numberOfLines={1} testID="agent-source-title">
           {title}
         </Text>
+        {source.taskId || source.rootMessageId ? (
+          <SourceTopicLabel
+            serverId={fallbackServerId ?? host}
+            mainAgentId={
+              mainAgentId ??
+              (paneContext?.target.kind === "agent" ? paneContext.target.agentId : undefined)
+            }
+            workspaceId={workspaceId ?? paneContext?.workspaceId}
+            taskId={source.taskId}
+            rootMessageId={source.rootMessageId}
+          />
+        ) : null}
         <View style={styles.actions}>
           {hasQuotableText ? (
             <ToolbarButton
@@ -247,11 +343,7 @@ const SourceEntry = memo(function SourceEntry({
               }
               testID="agent-source-details"
             >
-              {t(
-                details.expanded
-                  ? "agentStream.source.actions.collapse"
-                  : "agentStream.source.actions.viewDetails",
-              )}
+              {detailsLabel}
             </Button>
           ) : null}
         </View>
@@ -295,17 +387,17 @@ export function AgentSourceHeader({
     hold(() => onExpandedChange(!expanded));
   }, [expanded, hold, onExpandedChange]);
   const details = useMemo<SourceDetailsToggle | undefined>(
-    () => (onExpandedChange && expanded !== undefined ? { expanded, onToggle: toggle } : undefined),
-    [expanded, onExpandedChange, toggle],
+    () =>
+      onExpandedChange && expanded !== undefined
+        ? { expanded, onToggle: toggle, originalReport: group.opensOriginalReport }
+        : undefined,
+    [expanded, group.opensOriginalReport, onExpandedChange, toggle],
   );
   // The expanded body, or the message an inline header sits above, already shows the text.
-  const showPreview = details !== undefined && !details.expanded;
+  const showPreview = details !== undefined && !details.expanded && !group.opensOriginalReport;
 
   return (
-    <View
-      style={[styles.card, !onExpandedChange && styles.inlineCard]}
-      testID={onExpandedChange ? "turn-summary" : "agent-source-header"}
-    >
+    <View style={styles.header} testID={onExpandedChange ? "turn-summary" : "agent-source-header"}>
       {unread ? <View style={styles.unreadBar} testID="agent-source-unread" /> : null}
       {group.sources.map((source, index) => (
         <SourceEntry
@@ -324,25 +416,15 @@ export function AgentSourceHeader({
 }
 
 const styles = StyleSheet.create((theme) => ({
-  card: {
-    backgroundColor: theme.colors.surface1,
-    borderColor: theme.colors.border,
-    borderRadius: theme.borderRadius.lg,
-    borderWidth: theme.borderWidth[1],
-    gap: theme.spacing[2],
+  header: {
+    gap: theme.spacing[1],
     minWidth: 0,
-    overflow: "hidden",
-    paddingHorizontal: theme.spacing[3],
-    paddingVertical: theme.spacing[2],
-  },
-  inlineCard: {
-    alignSelf: "flex-start",
     width: "100%",
   },
   unreadBar: {
     backgroundColor: theme.colors.statusSuccess,
     bottom: 0,
-    left: 0,
+    left: -theme.spacing[1],
     position: "absolute",
     top: 0,
     width: theme.borderWidth[2],
@@ -359,16 +441,22 @@ const styles = StyleSheet.create((theme) => ({
   },
   title: {
     color: theme.colors.foreground,
-    flexGrow: 1,
     flexShrink: 1,
     fontSize: theme.fontSize.sm,
     fontWeight: theme.fontWeight.normal,
+    minWidth: 0,
+  },
+  topic: {
+    color: theme.colors.foregroundMuted,
+    flexShrink: 1,
+    fontSize: theme.fontSize.sm,
     minWidth: 0,
   },
   actions: {
     alignItems: "center",
     flexDirection: "row",
     flexShrink: 0,
+    marginLeft: "auto",
     gap: theme.spacing[1],
   },
   preview: {

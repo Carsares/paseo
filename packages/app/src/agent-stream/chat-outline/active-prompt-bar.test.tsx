@@ -8,8 +8,13 @@ import { createActivePromptPublisher, type ChatOutlinePrompt } from "./model";
 
 vi.mock("lucide-react-native", async (importOriginal) => {
   const icons = await importOriginal<typeof import("lucide-react-native")>();
-  return { ...icons, ChevronUp: icons.ChevronDown };
+  return { ...icons, ChevronUp: icons.ChevronDown, Undo2: icons.ChevronDown };
 });
+
+vi.mock("@/constants/layout", async (original) => ({
+  ...(await original<typeof import("@/constants/layout")>()),
+  useIsCompactFormFactor: () => true,
+}));
 
 const prompts: readonly ChatOutlinePrompt[] = [
   { seq: 4, timestamp: new Date(4).toISOString(), preview: "First question" },
@@ -72,7 +77,7 @@ describe("ActivePromptBar", () => {
       </>
     );
     const { getByRole, queryByRole, rerender } = render(transcript(false));
-    const currentPrompt = { name: "Prompt 2/3: Second question" };
+    const currentPrompt = { name: "Second question" };
 
     expect(getByRole("button", currentPrompt)).toBeTruthy();
     rerender(transcript(true));

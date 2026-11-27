@@ -104,6 +104,7 @@ function mountTimeline(
   };
 
   return {
+    viewportRef,
     render: (segments: Partial<StreamRenderInput["segments"]>) => act(() => render(segments)),
     hold: (rowId: string, apply: () => void, triggerEdge: DisclosureTriggerEdge = "top") =>
       act(() => viewportRef.current!.holdRow(rowId, apply, triggerEdge)),
@@ -137,6 +138,48 @@ function mountTimeline(
       }),
   };
 }
+
+it("restores a captured reading offset after jumping and prepending more history", async () => {
+  const history = Array.from({ length: 36 }, (_, index) => row(index));
+  const timeline = mountTimeline(history);
+  await timeline.settle();
+  timeline.scrollUp(517);
+  await timeline.settle();
+  const viewport = timeline.viewportRef.current!;
+  const anchor = viewport.captureReadingAnchor?.();
+  if (!anchor) throw new Error("Expected a captured reading position");
+  expect(Math.abs(anchor.viewportOffset - 8)).toBeGreaterThan(1);
+
+  let landed: boolean | undefined;
+  const signal = new AbortController().signal;
+  act(() => {
+    viewport.scrollToMessage?.("message-5", undefined, {
+      signal,
+      onSettled: (value) => {
+        landed = value;
+      },
+    });
+  });
+  expect(landed).toBeUndefined();
+  await timeline.settle();
+  expect(landed).toBe(true);
+
+  timeline.render({ historyMounted: [row(-3), row(-2), row(-1), ...history] });
+  await timeline.settle();
+  landed = undefined;
+  act(() => {
+    viewport.scrollToMessage?.(anchor.messageId, undefined, {
+      signal,
+      readingAnchor: anchor,
+      onSettled: (value) => {
+        landed = value;
+      },
+    });
+  });
+  await timeline.settle();
+  expect(landed).toBe(true);
+  expect(timeline.rowTop(anchor.rowId)).toBeCloseTo(anchor.viewportOffset, 0);
+});
 
 describe("web disclosure hold", () => {
   it.each([{ isMobileBreakpoint: true }, { isMobileBreakpoint: false }])(

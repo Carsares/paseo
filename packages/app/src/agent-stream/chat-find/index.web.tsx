@@ -26,6 +26,7 @@ import {
 } from "@/components/user-message/quote-expansion-context";
 import { ChatFindModel, type ChatFindFailure } from "./model";
 import { createFindViewport } from "./viewport.web";
+import { FindSourceOriginalContext } from "../source-message-row";
 import type { ChatFindProps, ChatFindExpansionProps } from "./types";
 
 const SelectedMessage = createContext<string | null>(null);
@@ -77,6 +78,7 @@ export function ChatFind({
   const [userMessageExpansion, setUserMessageExpansion] = useState<FindUserMessageExpansion | null>(
     null,
   );
+  const [sourceOriginalRowId, setSourceOriginalRowId] = useState<string | null>(null);
   const [highlightName] = useState(() => `paseo-chat-find-${++nextHighlightId}`);
   const { isInteractive } = usePaneFocus();
   const active = useRetainedPanelActive();
@@ -106,6 +108,7 @@ export function ChatFind({
           getRoot: () => root.current,
           highlightName,
           setUserMessageExpansion,
+          setSourceOriginalRowId,
         }),
       }),
     [agentId, serverId, highlightName],
@@ -153,7 +156,9 @@ export function ChatFind({
       <style>{`::highlight(${highlightName}) { background-color: ${styles.highlight.backgroundColor}; color: ${styles.highlight.color}; }`}</style>
       <SelectedMessage.Provider value={state.selectedItemId}>
         <FindUserMessageExpansionContext.Provider value={userMessageExpansion}>
-          {children}
+          <FindSourceOriginalContext.Provider value={sourceOriginalRowId}>
+            {children}
+          </FindSourceOriginalContext.Provider>
         </FindUserMessageExpansionContext.Provider>
       </SelectedMessage.Provider>
       {state.open && (

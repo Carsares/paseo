@@ -908,14 +908,18 @@ it("keeps all source links across the live boundary, then folds exactly the sett
   const settled = { ...input, isTurnActive: false, tail: [first, second, reply, human], head: [] };
   const folded = present(settled);
   const summary = folded.tail[0]!;
-  expect(folded.tail.map((row) => row.id)).toEqual([`turn-summary:${first.id}`, human.id]);
+  expect(folded.tail.map((row) => row.id)).toEqual([
+    `turn-summary:${first.id}`,
+    reply.id,
+    human.id,
+  ]);
   expect(getAgentSourceGroup(summary)?.sources.map((source) => source.sender.id)).toEqual([
     "reviewer",
     "tester",
   ]);
   expect(folded.readingRowReplacements.get(second.id)).toBe(summary.id);
   expect(folded.turns.hostIdByFoldedMessageId.get(second.id)).toBe(first.id);
-  expect(folded.turns.hostIdByFoldedMessageId.get(reply.id)).toBe(first.id);
+  expect(folded.turns.hostIdByFoldedMessageId.has(reply.id)).toBe(false);
 
   const opened = present({ ...settled, expandedTurnHostIds: new Set([first.id]) });
   expect(opened.tail.map((row) => row.id)).toEqual([
@@ -931,13 +935,13 @@ it("keeps all source links across the live boundary, then folds exactly the sett
     kind: "user_message",
     text: "Deep match in the second report",
   });
-  expect(opened.turns.nestedItemIds.has(second.id)).toBe(true);
+  expect(opened.turns.nestedItemIds.has(second.id)).toBe(false);
   expect(present(settled).readingRowReplacements.get(second.id)).toBe(summary.id);
 
   const interactions = present({ ...settled, showAgentInteractions: true });
   expect(interactions.tail.find((row) => row.id === second.id)).toBe(second);
   expect(interactions.tail.some((row) => getAgentSourceGroup(row))).toBe(false);
-  expect(present(settled).tail.map((row) => row.id)).toEqual([summary.id, human.id]);
+  expect(present(settled).tail.map((row) => row.id)).toEqual([summary.id, reply.id, human.id]);
 });
 
 it("preserves human turns, warnings from a repeated sender, and independent legacy sources", () => {

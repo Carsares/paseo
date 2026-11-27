@@ -296,6 +296,12 @@ describe("footer quote routing from selected rows", () => {
     text: "Plain update.",
     timestamp: FRIDAY_NIGHT,
   };
+  const sameTopic: StreamItem = {
+    ...older,
+    id: "older-followup-row",
+    messageId: "older-followup-answer",
+    text: "Second detail for the older topic.",
+  };
 
   function renderQuoteRows(items: StreamItem[]) {
     const attachments: ReturnType<typeof createQuoteAttachment>[] = [];
@@ -384,6 +390,28 @@ describe("footer quote routing from selected rows", () => {
       window.getSelection()?.removeAllRanges();
     }
   });
+
+  it.each([
+    { items: [older, unstamped], expectedTopic: null },
+    { items: [unstamped, older], expectedTopic: null },
+    { items: [older, sameTopic], expectedTopic: "msg:older" },
+  ])(
+    "checks the attribution of every row contributing selected text (%#)",
+    ({ items, expectedTopic }) => {
+      const [first, last] = items as [typeof older, typeof older];
+      const attachments = renderQuoteRows(items);
+      try {
+        const text = selectRows(first, last, last.text.length);
+        act(() => quoteButton()?.click());
+        expect(attachments).toEqual([expect.objectContaining({ text, label: "Quote selection" })]);
+        expect(resolveQuotedTopicRoutingTarget({ attachments })?.topicKey ?? null).toBe(
+          expectedTopic,
+        );
+      } finally {
+        window.getSelection()?.removeAllRanges();
+      }
+    },
+  );
 });
 
 it("caps a quoted selection at 500 characters", () => {
@@ -532,7 +560,7 @@ describe("turn stats", () => {
     expect(addQuoteAttachment).toHaveBeenCalledExactlyOnceWith("Done.", "Quote reply");
   });
 
-  it("attaches turn topic metadata when quoting a completed turn linked to a root prompt", () => {
+  it("attaches turn topic metadata when quoting a completed reply with an explicit root", () => {
     const addQuoteAttachment = vi.fn();
     const userPrompt: StreamItem = {
       kind: "user_message",
@@ -548,6 +576,7 @@ describe("turn stats", () => {
       messageId: "a-1",
       turnId: "turn-1",
       text: "Backoff jitter is fixed.",
+      rootMessageId: "m-1",
       timestamp: FRIDAY_NIGHT,
     };
     renderCompletedFooter(TIMING, {
