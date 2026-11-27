@@ -1,3 +1,5 @@
+import { Button } from "@/components/ui/button";
+import { buildTopicAgentKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
 import { PermissionRequestCard } from "./permission-request-card";
 import { NativeReadingEpochContext } from "@/agent-stream/native-reading-position";
 import { getAssistantQuoteTopic } from "@/assistant-selection-copy/composer-quote";
@@ -93,9 +95,9 @@ import { CHAT_COLUMN_RAIL_DATASET, useChatOutlineRail } from "@/chat-rail";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import { planTimelinePromptJump, planTimelineTailFetch } from "@/timeline/timeline-sync-plan";
 import {
-  useOptionalTeamMessageJumpStore,
-  usePendingTeamMessageJump,
-} from "@/subagents/team-directory";
+  useOptionalTopicMessageJumpStore,
+  usePendingTopicMessageJump,
+} from "@/agent-stream/topic-message-jump-store";
 import {
   CompletedTurnFooterRow,
   TurnFooter,
@@ -260,9 +262,9 @@ export interface AgentStreamViewHandle {
 
 type StreamPresentationResult = ReturnType<ReturnType<typeof createStreamPresentation>>;
 
-function findLoadedTeamJumpItem(
+function findLoadedTopicJumpItem(
   presentation: StreamPresentationResult,
-  jump: NonNullable<ReturnType<typeof usePendingTeamMessageJump>>,
+  jump: NonNullable<ReturnType<typeof usePendingTopicMessageJump>>,
 ): StreamItem | undefined {
   const find = (matches: (item: StreamItem) => boolean) =>
     presentation.sourceTail.find(matches) ??
@@ -283,7 +285,7 @@ function findLoadedTeamJumpItem(
   );
 }
 
-function resolveLoadedTeamJumpRowId(
+function resolveLoadedTopicJumpRowId(
   loadedItem: StreamItem,
   presentation: StreamPresentationResult,
   setToolCallGroupExpanded: (groupId: string, expanded: boolean) => void,
@@ -311,7 +313,7 @@ function resolveLoadedTeamJumpRowId(
   return getStreamItemMessageId(loadedItem);
 }
 
-async function runTeamJumpTimelineFetch(input: {
+async function runTopicJumpTimelineFetch(input: {
   resolvedServerId: string;
   agentId: string;
   epoch: string;
@@ -355,7 +357,7 @@ async function runTeamJumpTimelineFetch(input: {
   }
 }
 
-function useTeamMessageJumpEffect(input: {
+function useTopicMessageJumpEffect(input: {
   isActive: boolean;
   resolvedServerId: string;
   agentId: string;
@@ -379,13 +381,13 @@ function useTeamMessageJumpEffect(input: {
     scrollToMessage,
     handleTimelineHistoryLoadError,
   } = input;
-  const teamMessageJumpStore = useOptionalTeamMessageJumpStore();
-  const pendingTeamMessageJump = usePendingTeamMessageJump(resolvedServerId, agentId);
+  const topicMessageJumpStore = useOptionalTopicMessageJumpStore();
+  const pendingTopicMessageJump = usePendingTopicMessageJump(resolvedServerId, agentId, "timeline");
   const inFlightJumpRequestIdRef = useRef<number | null>(null);
   const settledJumpRequestIdRef = useRef<number | null>(null);
   const [jumpFetchTick, setJumpFetchTick] = useState(0);
   const scrollAbort = useRef<AbortController | null>(null);
-  const activeJumpId = pendingTeamMessageJump?.requestId;
+  const activeJumpId = pendingTopicMessageJump?.requestId;
   useEffect(
     () => () => {
       const request = scrollAbort.current;
@@ -396,16 +398,16 @@ function useTeamMessageJumpEffect(input: {
   );
 
   useEffect(() => {
-    if (!pendingTeamMessageJump || !isActive) return;
-    const { requestId, itemId, messageId, epoch, seq } = pendingTeamMessageJump;
+    if (!pendingTopicMessageJump || !isActive) return;
+    const { requestId, itemId, messageId, epoch, seq } = pendingTopicMessageJump;
 
     if (!itemId && !messageId && seq === null) {
       scrollToBottom();
-      teamMessageJumpStore?.acknowledgeJump(requestId);
+      topicMessageJumpStore?.acknowledgeJump(requestId);
       return;
     }
 
-    const loadedItem = findLoadedTeamJumpItem(presentation, pendingTeamMessageJump);
+    const loadedItem = findLoadedTopicJumpItem(presentation, pendingTopicMessageJump);
     if (loadedItem) {
       if (scrollAbort.current) return;
       const loadedMessageId = getStreamItemMessageId(loadedItem);
@@ -415,7 +417,7 @@ function useTeamMessageJumpEffect(input: {
       )
         return;
 
-      const scrollRowMessageId = resolveLoadedTeamJumpRowId(
+      const scrollRowMessageId = resolveLoadedTopicJumpRowId(
         loadedItem,
         presentation,
         setToolCallGroupExpanded,
@@ -428,10 +430,10 @@ function useTeamMessageJumpEffect(input: {
       let retryFrame: number | undefined;
       let attempts = 0;
       const onSettled = (landed: boolean) => {
-        if (request.signal.aborted || teamMessageJumpStore?.getIntent()?.requestId !== requestId)
+        if (request.signal.aborted || topicMessageJumpStore?.getIntent()?.requestId !== requestId)
           return;
-        if (landed) teamMessageJumpStore.acknowledgeJump(requestId);
-        else teamMessageJumpStore.discardJump(requestId);
+        if (landed) topicMessageJumpStore.acknowledgeJump(requestId);
+        else topicMessageJumpStore.discardJump(requestId);
       };
       function startScroll() {
         if (request.signal.aborted) return;
@@ -455,13 +457,13 @@ function useTeamMessageJumpEffect(input: {
 
     if (!epoch || seq === null || settledJumpRequestIdRef.current === requestId) {
       handleTimelineHistoryLoadError();
-      teamMessageJumpStore?.discardJump(requestId);
+      topicMessageJumpStore?.discardJump(requestId);
       return;
     }
 
     if (inFlightJumpRequestIdRef.current !== requestId) {
-      const isCurrentRequest = () => teamMessageJumpStore?.getIntent()?.requestId === requestId;
-      void runTeamJumpTimelineFetch({
+      const isCurrentRequest = () => topicMessageJumpStore?.getIntent()?.requestId === requestId;
+      void runTopicJumpTimelineFetch({
         resolvedServerId,
         agentId,
         epoch,
@@ -473,7 +475,7 @@ function useTeamMessageJumpEffect(input: {
         onSettledSuccess: () => setJumpFetchTick((v) => v + 1),
         onError: () => {
           handleTimelineHistoryLoadError();
-          teamMessageJumpStore?.discardJump(requestId);
+          topicMessageJumpStore?.discardJump(requestId);
         },
       });
     }
@@ -483,15 +485,36 @@ function useTeamMessageJumpEffect(input: {
     isActive,
     jumpFetchTick,
     mountedMessageIds,
-    pendingTeamMessageJump,
+    pendingTopicMessageJump,
     presentation,
     resolvedServerId,
     revealLoadedMessage,
     scrollToBottom,
     scrollToMessage,
     setToolCallGroupExpanded,
-    teamMessageJumpStore,
+    topicMessageJumpStore,
   ]);
+}
+
+function TimelineTopicPrompt({
+  item,
+  onOpen,
+  children,
+}: {
+  item: Extract<StreamItem, { kind: "user_message" }>;
+  onOpen: (item: Extract<StreamItem, { kind: "user_message" }>) => void;
+  children: React.ReactNode;
+}) {
+  const { t } = useTranslation();
+  const open = useCallback(() => onOpen(item), [item, onOpen]);
+  return (
+    <>
+      {children}
+      <Button size="sm" variant="ghost" onPress={open} testID={`timeline-open-topic-${item.id}`}>
+        {t("topicWorkbench.topicStream.openInTopics")}
+      </Button>
+    </>
+  );
 }
 
 export interface AgentStreamViewProps {
@@ -517,6 +540,7 @@ export interface AgentStreamViewProps {
   canSubmitSelection?: (agentId: string, workspaceId: string) => boolean;
   /** Detail panes opt into the complete interaction transcript. */
   showAgentInteractions?: boolean;
+  canOpenTimelineTopic?: boolean;
   historyPagination?: {
     hasOlder: boolean;
     isLoadingOlder: boolean;
@@ -947,6 +971,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       readOnly = false,
       canSubmitSelection,
       showAgentInteractions: showAgentInteractionsOverride,
+      canOpenTimelineTopic,
       historyPagination,
     },
     ref,
@@ -1298,7 +1323,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       (messageId: string, completion: StreamMessageScrollCompletion) =>
         viewportRef.current?.scrollToMessage?.(messageId, undefined, completion) === true,
     );
-    useTeamMessageJumpEffect({
+    useTopicMessageJumpEffect({
       isActive,
       resolvedServerId,
       agentId,
@@ -1310,6 +1335,25 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       scrollToMessage: scrollViewportToMessage,
       handleTimelineHistoryLoadError,
     });
+
+    const topicJumpStore = useOptionalTopicMessageJumpStore();
+    const openTimelineTopic = useStableEvent(
+      (item: Extract<StreamItem, { kind: "user_message" }>) => {
+        if (!topicJumpStore) return;
+        topicJumpStore.requestJump({
+          serverId: resolvedServerId,
+          agentId,
+          destination: "topics",
+          itemId: item.id,
+          messageId: item.messageId ?? null,
+          epoch: item.timelineCursor?.epoch ?? null,
+          seq: item.timelineCursor?.seq ?? null,
+        });
+        useTopicStreamViewStore
+          .getState()
+          .setViewMode(buildTopicAgentKey(resolvedServerId, agentId), "topics");
+      },
+    );
 
     const renderUserMessageItem = useCallback(
       (layoutItem: StreamLayoutItem, item: Extract<StreamItem, { kind: "user_message" }>) => {
@@ -1353,11 +1397,18 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
           />
         );
         const cursor = item.timelineCursor;
-        if (!isMobile || !cursor || cursor.epoch !== timelineEpoch || !prompts.length)
-          return message;
+        const row =
+          canOpenTimelineTopic && topicJumpStore && cursor ? (
+            <TimelineTopicPrompt item={item} onOpen={openTimelineTopic}>
+              {message}
+            </TimelineTopicPrompt>
+          ) : (
+            message
+          );
+        if (!isMobile || !cursor || cursor.epoch !== timelineEpoch || !prompts.length) return row;
         return (
           <>
-            {message}
+            {row}
             <InlinePromptDirectory
               seq={cursor.seq}
               activePrompt={activePrompt}
@@ -1371,6 +1422,9 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       [
         context.capabilities,
         context.workspaceId,
+        canOpenTimelineTopic,
+        openTimelineTopic,
+        topicJumpStore,
         agentId,
         client,
         pendingClientMessageIds,

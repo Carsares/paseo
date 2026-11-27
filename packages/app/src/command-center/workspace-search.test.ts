@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { CommandCenterWorkspaceAgent, CommandCenterWorkspaceResult } from "./results";
 import { createWorkspaceRanker } from "./workspace-search";
 
@@ -319,6 +319,19 @@ describe("workspace ranking", () => {
     const rank = createWorkspaceRanker();
     expect(rank([row], "rece")[0]).toBe(rank([row], "receipt")[0]);
     expect(rank([row], "onboard")[0]).toBe(row);
+  });
+
+  it("opens an archived conversation in a workspace that is still active", () => {
+    const archived = { ...agent("archived-agent", "Archived receipt review"), archived: true };
+    const openAgent = vi.fn();
+    const row = {
+      ...workspace({ id: "working", title: "Payments", agents: [archived] }),
+      openAgent,
+    };
+    const [result] = createWorkspaceRanker()([row], "archived receipt");
+    expect(result?.matchedAgent).toEqual(archived);
+    result?.run();
+    expect(openAgent).toHaveBeenCalledExactlyOnceWith("archived-agent", true);
   });
 
   it("keeps rows the host already matched when asked to, without an agent line", () => {

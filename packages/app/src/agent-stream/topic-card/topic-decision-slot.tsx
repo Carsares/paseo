@@ -3,16 +3,8 @@ import type {
   WorkspaceDurableItem,
   WorkspaceDurableItemEvidence,
 } from "@getpaseo/protocol/messages";
-import {
-  Check,
-  CircleHelp,
-  ExternalLink,
-  RefreshCw,
-  RotateCcw,
-  Send,
-  X,
-} from "lucide-react-native";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Check, CircleHelp, RefreshCw, RotateCcw, Send, X } from "lucide-react-native";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type Ref } from "react";
 import { useTranslation } from "react-i18next";
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -33,12 +25,14 @@ import {
   buildTopicDisclosureKey,
   useTopicStreamViewStore,
   type DurableDecisionIntent,
+  type TopicAttentionTarget,
   type TopicDecisionDraftMeta,
 } from "@/stores/topic-stream-view-store";
 import type { Theme } from "@/styles/theme";
 import { generateMessageId } from "@/types/stream";
 import { useDisclosureHold } from "../disclosure";
 import type { TopicBlockingPrompt, TopicUnit } from "./model";
+import { useTopicAttentionRow } from "./use-topic-attention-row";
 
 const warningIconMapping = (theme: Theme) => ({ color: theme.colors.statusWarning });
 const mutedIconMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
@@ -48,7 +42,6 @@ const ThemedRotate = withUnistyles(RotateCcw, mutedIconMapping);
 const ThemedClose = withUnistyles(X, mutedIconMapping);
 const ThemedSend = withUnistyles(Send, mutedIconMapping);
 const ThemedRefresh = withUnistyles(RefreshCw, mutedIconMapping);
-const ThemedExternalLink = withUnistyles(ExternalLink, mutedIconMapping);
 
 const DECISIONS: readonly DurableItemDecision[] = ["approve", "request_changes", "reject"];
 
@@ -89,7 +82,6 @@ export interface TopicDecisionSlotProps {
   durableItemsConfirmed?: boolean;
   hasPendingDurableDecision?: boolean;
   onRefreshDurableItems?: () => void;
-  onOpenStandaloneDurableItem?: (item: WorkspaceDurableItem) => void;
   readOnly?: boolean;
   onSubmitDecision?: (input: TopicDecisionSubmitInput) => Promise<TopicDecisionSubmitResult>;
   onActivateCompactDecision?: (
@@ -295,60 +287,8 @@ const DurableDecisionButton = memo(function DurableDecisionButton({
   );
 });
 
-const StandaloneDurableItemRedirectSection = memo(function StandaloneDurableItemRedirectSection({
-  topicKey,
-  item,
-  onOpenStandalone,
-}: {
-  topicKey: string;
-  item: WorkspaceDurableItem;
-  onOpenStandalone?: (item: WorkspaceDurableItem) => void;
-}) {
-  const { t } = useTranslation();
-  const handlePress = useCallback(() => {
-    onOpenStandalone?.(item);
-  }, [item, onOpenStandalone]);
-
-  return (
-    <View style={styles.container} testID={`topic-decision-slot-${topicKey}`}>
-      <View style={styles.headerRow}>
-        <StatusBadge
-          size="xs"
-          variant="warning"
-          label={t(`topicWorkbench.durableItems.kind.${item.kind}`)}
-        />
-        <Text style={styles.title} numberOfLines={2}>
-          {item.title}
-        </Text>
-      </View>
-
-      {item.summary ? <MarkdownRenderer text={item.summary} compact /> : null}
-
-      <Text style={styles.legacyNotice} testID={`topic-decision-standalone-hint-${topicKey}`}>
-        {t(
-          item.kind === "authorization"
-            ? "topicWorkbench.topicStream.decisionAuthorizationStandaloneHint"
-            : "topicWorkbench.topicStream.decisionStandaloneRequiredHint",
-        )}
-      </Text>
-
-      <View style={styles.actionsRow}>
-        <Button
-          size="sm"
-          variant="secondary"
-          disabled={!onOpenStandalone}
-          onPress={handlePress}
-          testID={`topic-decision-open-standalone-${topicKey}`}
-        >
-          <ThemedExternalLink size={12} />
-          {t("topicWorkbench.topicStream.decisionOpenStandalone")}
-        </Button>
-      </View>
-    </View>
-  );
-});
-
 const DurableItemDecisionSection = memo(function DurableItemDecisionSection({
+  rowRef,
   serverId,
   workspaceId,
   topic,
@@ -366,6 +306,7 @@ const DurableItemDecisionSection = memo(function DurableItemDecisionSection({
   onRefreshDurableItems,
   onSubmitDurable,
 }: {
+  rowRef?: Ref<View>;
   serverId?: string;
   workspaceId?: string;
   topic: TopicUnit;
@@ -379,7 +320,7 @@ const DurableItemDecisionSection = memo(function DurableItemDecisionSection({
   submittingAction: string | null;
   hasPendingDurableDecision: boolean;
   feedback: string | null;
-  onChangeDraft: (next: string) => void;
+  onChangeDraft?: (next: string) => void;
   onRefreshDurableItems?: () => void;
   onSubmitDurable: (decision: DurableItemDecision) => void;
 }) {
@@ -435,7 +376,12 @@ const DurableItemDecisionSection = memo(function DurableItemDecisionSection({
     (approveBlock === "evidenceStale" || staleEvidenceRevision === item.revision);
 
   return (
-    <View style={styles.container} testID={`topic-decision-slot-${topic.topicKey}`}>
+    <View
+      ref={rowRef}
+      collapsable={rowRef ? false : undefined}
+      style={styles.container}
+      testID={`topic-decision-slot-${topic.topicKey}`}
+    >
       <View style={styles.headerRow}>
         <StatusBadge
           size="xs"
@@ -490,15 +436,17 @@ const DurableItemDecisionSection = memo(function DurableItemDecisionSection({
 
       {!readOnly ? (
         <>
-          <AdaptiveTextInput
-            initialValue={draftText}
-            resetKey={inputResetKey}
-            onChangeText={onChangeDraft}
-            placeholder={t("topicWorkbench.topicStream.decisionNotePlaceholder")}
-            style={styles.textInput}
-            editable={submittingAction === null && !hasPendingDurableDecision}
-            testID={`topic-decision-note-input-${topic.topicKey}`}
-          />
+          {onChangeDraft ? (
+            <AdaptiveTextInput
+              initialValue={draftText}
+              resetKey={inputResetKey}
+              onChangeText={onChangeDraft}
+              placeholder={t("topicWorkbench.topicStream.decisionNotePlaceholder")}
+              style={styles.textInput}
+              editable={submittingAction === null && !hasPendingDurableDecision}
+              testID={`topic-decision-note-input-${topic.topicKey}`}
+            />
+          ) : null}
 
           <View style={styles.actionsRow}>
             {DECISIONS.map((decision) => {
@@ -648,6 +596,34 @@ function resolveBlockingSubmissionGeneration(
   return locked;
 }
 
+function decisionAttentionTarget(prompt: TopicBlockingPrompt): TopicAttentionTarget | undefined {
+  if (prompt.kind === "durable_item") {
+    if (prompt.item.status === "pending") {
+      return { kind: "durable_item", requestId: prompt.item.requestId };
+    }
+  } else if (prompt.blockingQuestionGeneration && prompt.question.trim()) {
+    return {
+      kind: "blocking_question",
+      taskId: prompt.taskId,
+      generation: prompt.blockingQuestionGeneration,
+    };
+  }
+}
+
+function resolveDurableDecisionMode(
+  prompt: TopicBlockingPrompt,
+  readOnly: boolean,
+  hasSubmitHandler: boolean,
+  hasPendingTopicDecision: boolean,
+) {
+  const canDecideInTopic = prompt.kind === "durable_item" && prompt.canDecideInTopic;
+  return {
+    readOnly: readOnly || (!canDecideInTopic && !hasSubmitHandler),
+    showNote: canDecideInTopic,
+    locked: canDecideInTopic && hasPendingTopicDecision,
+  };
+}
+
 export const TopicDecisionSlot = memo(function TopicDecisionSlot({
   agentKey,
   serverId,
@@ -659,7 +635,6 @@ export const TopicDecisionSlot = memo(function TopicDecisionSlot({
   durableItemsConfirmed = true,
   hasPendingDurableDecision = false,
   onRefreshDurableItems,
-  onOpenStandaloneDurableItem,
   readOnly = false,
   onSubmitDecision,
   onActivateCompactDecision,
@@ -695,10 +670,17 @@ export const TopicDecisionSlot = memo(function TopicDecisionSlot({
   const pendingSubmissionKeyRef = useRef<string | null>(null);
 
   const durableItem = prompt.kind === "durable_item" ? prompt.item : null;
+  const durableMode = resolveDurableDecisionMode(
+    prompt,
+    readOnly,
+    Boolean(onSubmitDecision),
+    hasPendingDurableDecision,
+  );
   const durableRevision = durableItem?.revision;
   const blockingTaskId = prompt.kind === "task_blocking_question" ? prompt.taskId : null;
   const blockingGeneration =
     prompt.kind === "task_blocking_question" ? prompt.blockingQuestionGeneration : undefined;
+  const rowRef = useTopicAttentionRow(topic.topicKey, decisionAttentionTarget(prompt));
   useEffect(() => {
     setFeedback(null);
     pendingClientMessageIdRef.current = null;
@@ -764,7 +746,7 @@ export const TopicDecisionSlot = memo(function TopicDecisionSlot({
 
   const handleSubmitDurable = useCallback(
     (decision: DurableItemDecision) => {
-      if (!durableItem || !onSubmitDecision || submittingRef.current || hasPendingDurableDecision) {
+      if (!durableItem || !onSubmitDecision || submittingRef.current || durableMode.locked) {
         return;
       }
       const block = getDurableItemDecisionBlock({
@@ -826,7 +808,7 @@ export const TopicDecisionSlot = memo(function TopicDecisionSlot({
       durableItem,
       durableItemsConfirmed,
       durableItemsOnline,
-      hasPendingDurableDecision,
+      durableMode.locked,
       onSubmitDecision,
       staleEvidenceRevision,
       t,
@@ -921,31 +903,23 @@ export const TopicDecisionSlot = memo(function TopicDecisionSlot({
   }, [disclosureKey, onActivateCompactDecision, prompt, topic]);
 
   if (prompt.kind === "durable_item") {
-    if (!prompt.canDecideInTopic) {
-      return (
-        <StandaloneDurableItemRedirectSection
-          topicKey={topic.topicKey}
-          item={prompt.item}
-          onOpenStandalone={onOpenStandaloneDurableItem}
-        />
-      );
-    }
     return (
       <DurableItemDecisionSection
+        rowRef={rowRef}
         serverId={serverId}
         workspaceId={workspaceId}
         topic={topic}
         item={prompt.item}
         draftText={draftText}
         inputResetKey={inputResetKey}
-        readOnly={readOnly}
+        readOnly={durableMode.readOnly}
         durableItemsOnline={durableItemsOnline}
         durableItemsConfirmed={durableItemsConfirmed}
         staleEvidenceRevision={staleEvidenceRevision}
         submittingAction={submittingAction}
-        hasPendingDurableDecision={hasPendingDurableDecision}
+        hasPendingDurableDecision={durableMode.locked}
         feedback={feedback}
-        onChangeDraft={handleChangeDraft}
+        onChangeDraft={durableMode.showNote ? handleChangeDraft : undefined}
         onRefreshDurableItems={onRefreshDurableItems}
         onSubmitDurable={handleSubmitDurable}
       />
@@ -953,7 +927,12 @@ export const TopicDecisionSlot = memo(function TopicDecisionSlot({
   }
 
   return (
-    <View style={styles.container} testID={`topic-decision-slot-${topic.topicKey}`}>
+    <View
+      ref={rowRef}
+      collapsable={false}
+      style={styles.container}
+      testID={`topic-decision-slot-${topic.topicKey}`}
+    >
       <View style={styles.headerRow}>
         <ThemedHelp size={14} />
         <StatusBadge

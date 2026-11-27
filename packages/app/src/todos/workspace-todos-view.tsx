@@ -1,11 +1,5 @@
-import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import type {
-  WorkspaceDurableItem,
-  WorkspaceTodoChecklistItem,
-  WorkspaceTodoItem,
-} from "@getpaseo/protocol/messages";
+import type { WorkspaceTodoChecklistItem, WorkspaceTodoItem } from "@getpaseo/protocol/messages";
 import {
-  Bot,
   Check,
   ChevronDown,
   ChevronRight,
@@ -26,7 +20,6 @@ import { ToolbarButton } from "@/components/ui/pane-content-toolbar";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { isNative } from "@/constants/platform";
-import { DurableItemCard } from "@/durable-items/card";
 import { buildTopicAgentKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
 import type { Theme } from "@/styles/theme";
 import {
@@ -41,7 +34,6 @@ import {
   useUpsertWorkspaceTodo,
   useWorkspaceTodos,
 } from "@/todos/queries";
-import { generateMessageId } from "@/types/stream";
 
 const mutedIconMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 const successIconMapping = (theme: Theme) => ({ color: theme.colors.statusSuccess });
@@ -51,7 +43,6 @@ const ThemedSquare = withUnistyles(Square, mutedIconMapping);
 const ThemedCheck = withUnistyles(Check, successIconMapping);
 const ThemedClock = withUnistyles(Clock, dangerIconMapping);
 const ThemedCornerUpLeft = withUnistyles(CornerUpLeft, mutedIconMapping);
-const ThemedBot = withUnistyles(Bot, mutedIconMapping);
 const ThemedPencil = withUnistyles(Pencil, mutedIconMapping);
 const ThemedChevronDown = withUnistyles(ChevronDown, mutedIconMapping);
 const ThemedChevronRight = withUnistyles(ChevronRight, mutedIconMapping);
@@ -61,23 +52,17 @@ const UNCHECKED_STATE = { checked: false } as const;
 const EXPANDED_STATE = { expanded: true } as const;
 const COLLAPSED_STATE = { expanded: false } as const;
 
-export interface DirectoryTodosViewProps {
-  serverId: string;
-  workspaceId: string;
-  mainAgentId: string | null;
-  client: DaemonClient | null;
-  durableItems: readonly WorkspaceDurableItem[];
-  onFocusAgentById: (agentId: string) => void;
-}
-
-export const DirectoryTodosView = memo(function DirectoryTodosView({
+export const WorkspaceTodosView = memo(function WorkspaceTodosView({
   serverId,
   workspaceId,
   mainAgentId,
-  client,
-  durableItems,
-  onFocusAgentById,
-}: DirectoryTodosViewProps) {
+  close,
+}: {
+  serverId: string;
+  workspaceId: string;
+  mainAgentId: string;
+  close: () => void;
+}) {
   const { t } = useTranslation();
   const { items: todos, isSupported } = useWorkspaceTodos(serverId, workspaceId);
   const upsertMutation = useUpsertWorkspaceTodo(serverId);
@@ -90,10 +75,6 @@ export const DirectoryTodosView = memo(function DirectoryTodosView({
   const [quickResetKey, setQuickResetKey] = useState(0);
   const [completedExpanded, setCompletedExpanded] = useState(false);
 
-  const pendingDurableItems = useMemo(
-    () => durableItems.filter((item) => item.status === "pending"),
-    [durableItems],
-  );
   const grouped = useMemo(() => groupWorkspaceTodos(todos), [todos]);
 
   const handleQuickAdd = useCallback(async () => {
@@ -120,8 +101,9 @@ export const DirectoryTodosView = memo(function DirectoryTodosView({
   }, []);
 
   const handleOpenNewModal = useCallback(() => {
+    close();
     openTodoEditor({ serverId, workspaceId });
-  }, [openTodoEditor, serverId, workspaceId]);
+  }, [close, openTodoEditor, serverId, workspaceId]);
 
   const handleToggleTodo = useCallback(
     (todo: WorkspaceTodoItem) => {
@@ -163,54 +145,35 @@ export const DirectoryTodosView = memo(function DirectoryTodosView({
 
   const handleJumpToSource = useCallback(
     (todo: WorkspaceTodoItem) => {
-      const targetAgentId = todo.source?.mainAgentId ?? mainAgentId;
-      if (!targetAgentId) return;
-      if (todo.source?.topicKey) {
-        const key = buildTopicAgentKey(serverId, targetAgentId);
-        setViewMode(key, "topics");
-        requestScrollToTopic(key, todo.source.topicKey, true, {
-          taskId: todo.source.taskId,
-          rootMessageId: todo.source.rootMessageId,
-        });
-      }
-      onFocusAgentById(targetAgentId);
+      const source = todo.source;
+      if (!source?.topicKey || source.mainAgentId !== mainAgentId) return;
+      const key = buildTopicAgentKey(serverId, mainAgentId);
+      setViewMode(key, "topics");
+      requestScrollToTopic(key, source.topicKey, true, {
+        workspaceId,
+        taskId: source.taskId,
+        rootMessageId: source.rootMessageId,
+      });
+      close();
     },
-    [mainAgentId, onFocusAgentById, requestScrollToTopic, serverId, setViewMode],
-  );
-
-  const handleDelegateToMain = useCallback(
-    (todo: WorkspaceTodoItem) => {
-      if (!client || !mainAgentId) return;
-      const lines = [
-        `请跟进待办事项：${todo.title}`,
-        todo.note ? `备注：${todo.note}` : null,
-        todo.source?.topicTitlePreview ? `关联话题：${todo.source.topicTitlePreview}` : null,
-      ].filter(Boolean);
-      void client
-        .sendAgentMessage(mainAgentId, lines.join("\n"), {
-          messageId: generateMessageId(),
-        })
-        .catch(() => undefined);
-      onFocusAgentById(mainAgentId);
-    },
-    [client, mainAgentId, onFocusAgentById],
+    [close, mainAgentId, requestScrollToTopic, serverId, setViewMode, workspaceId],
   );
 
   const handleEditTodo = useCallback(
     (todo: WorkspaceTodoItem) => {
+      close();
       openTodoEditor({ serverId, workspaceId, existingTodo: todo });
     },
-    [openTodoEditor, serverId, workspaceId],
+    [close, openTodoEditor, serverId, workspaceId],
   );
 
   const hasAnyItem =
     grouped.overdue.length > 0 ||
     grouped.dueTodayAndPending.length > 0 ||
-    pendingDurableItems.length > 0 ||
     grouped.completed.length > 0;
 
   return (
-    <View style={styles.container} testID="team-directory-todos-view">
+    <View style={styles.container} testID="workspace-todos-view">
       {isSupported ? (
         <View style={styles.quickAddRow}>
           <AdaptiveTextInput
@@ -221,32 +184,32 @@ export const DirectoryTodosView = memo(function DirectoryTodosView({
             style={styles.quickAddInput}
             onSubmitEditing={handleQuickAddSubmit}
             returnKeyType="done"
-            testID="team-directory-todo-quick-add"
+            testID="workspace-todo-quick-add"
           />
           <ToolbarButton
             compact
             label={t("topicWorkbench.todos.addTodo")}
             onPress={handleOpenNewModal}
-            testID="team-directory-todo-open-editor"
+            testID="workspace-todo-open-editor"
           >
             <ThemedPlus size={14} />
           </ToolbarButton>
         </View>
       ) : (
-        <View style={styles.upgradeBanner} testID="team-directory-todos-upgrade">
+        <View style={styles.upgradeBanner} testID="workspace-todos-upgrade">
           <Text style={styles.upgradeText}>{t("topicWorkbench.todos.upgradeHost")}</Text>
         </View>
       )}
 
       {!hasAnyItem ? (
-        <View style={styles.emptyCard} testID="team-directory-todos-empty">
+        <View style={styles.emptyCard} testID="workspace-todos-empty">
           <Text style={styles.emptyTitle}>{t("topicWorkbench.todos.emptyTitle")}</Text>
           <Text style={styles.emptyDescription}>{t("topicWorkbench.todos.emptyDescription")}</Text>
         </View>
       ) : null}
 
       {grouped.overdue.length > 0 ? (
-        <View style={styles.section} testID="team-directory-todos-overdue">
+        <View style={styles.section} testID="workspace-todos-overdue">
           <Text style={[styles.sectionTitle, styles.sectionTitleDanger]}>
             {t("topicWorkbench.todos.overdueSection", { count: grouped.overdue.length })}
           </Text>
@@ -254,12 +217,13 @@ export const DirectoryTodosView = memo(function DirectoryTodosView({
             <TodoListItemRow
               key={todo.todoId}
               todo={todo}
-              canDelegate={Boolean(client && mainAgentId)}
+              canJumpToSource={Boolean(
+                todo.source?.topicKey && todo.source.mainAgentId === mainAgentId,
+              )}
               onToggle={handleToggleTodo}
               onToggleChecklistItem={handleToggleChecklistItem}
               onSnooze={handleSnoozeOneHour}
               onJumpToSource={handleJumpToSource}
-              onDelegate={handleDelegateToMain}
               onEdit={handleEditTodo}
             />
           ))}
@@ -267,7 +231,7 @@ export const DirectoryTodosView = memo(function DirectoryTodosView({
       ) : null}
 
       {grouped.dueTodayAndPending.length > 0 ? (
-        <View style={styles.section} testID="team-directory-todos-pending">
+        <View style={styles.section} testID="workspace-todos-pending">
           <Text style={styles.sectionTitle}>
             {t("topicWorkbench.todos.pendingSection", {
               count: grouped.dueTodayAndPending.length,
@@ -277,31 +241,21 @@ export const DirectoryTodosView = memo(function DirectoryTodosView({
             <TodoListItemRow
               key={todo.todoId}
               todo={todo}
-              canDelegate={Boolean(client && mainAgentId)}
+              canJumpToSource={Boolean(
+                todo.source?.topicKey && todo.source.mainAgentId === mainAgentId,
+              )}
               onToggle={handleToggleTodo}
               onToggleChecklistItem={handleToggleChecklistItem}
               onSnooze={handleSnoozeOneHour}
               onJumpToSource={handleJumpToSource}
-              onDelegate={handleDelegateToMain}
               onEdit={handleEditTodo}
             />
           ))}
         </View>
       ) : null}
 
-      {pendingDurableItems.length > 0 ? (
-        <View style={styles.section} testID="team-directory-todos-durable">
-          <Text style={styles.sectionTitle}>
-            {t("topicWorkbench.todos.durableSection", { count: pendingDurableItems.length })}
-          </Text>
-          {pendingDurableItems.map((item) => (
-            <DurableItemCard key={item.requestId} serverId={serverId} item={item} />
-          ))}
-        </View>
-      ) : null}
-
       {grouped.completed.length > 0 ? (
-        <View style={styles.section} testID="team-directory-todos-completed">
+        <View style={styles.section} testID="workspace-todos-completed">
           <PressHighlight
             accessibilityRole="button"
             accessibilityState={completedExpanded ? EXPANDED_STATE : COLLAPSED_STATE}
@@ -318,12 +272,11 @@ export const DirectoryTodosView = memo(function DirectoryTodosView({
                 <TodoListItemRow
                   key={todo.todoId}
                   todo={todo}
-                  canDelegate={false}
+                  canJumpToSource={false}
                   onToggle={handleToggleTodo}
                   onToggleChecklistItem={handleToggleChecklistItem}
                   onSnooze={handleSnoozeOneHour}
                   onJumpToSource={handleJumpToSource}
-                  onDelegate={handleDelegateToMain}
                   onEdit={handleEditTodo}
                 />
               ))
@@ -367,21 +320,19 @@ const TodoChecklistItemRow = memo(function TodoChecklistItemRow({
 
 const TodoListItemRow = memo(function TodoListItemRow({
   todo,
-  canDelegate,
+  canJumpToSource,
   onToggle,
   onToggleChecklistItem,
   onSnooze,
   onJumpToSource,
-  onDelegate,
   onEdit,
 }: {
   todo: WorkspaceTodoItem;
-  canDelegate: boolean;
+  canJumpToSource: boolean;
   onToggle: (todo: WorkspaceTodoItem) => void;
   onToggleChecklistItem: (todo: WorkspaceTodoItem, itemId: string, completed: boolean) => void;
   onSnooze: (todo: WorkspaceTodoItem) => void;
   onJumpToSource: (todo: WorkspaceTodoItem) => void;
-  onDelegate: (todo: WorkspaceTodoItem) => void;
   onEdit: (todo: WorkspaceTodoItem) => void;
 }) {
   const { t, i18n } = useTranslation();
@@ -391,7 +342,6 @@ const TodoListItemRow = memo(function TodoListItemRow({
   const handleEdit = useCallback(() => onEdit(todo), [onEdit, todo]);
   const handleJump = useCallback(() => onJumpToSource(todo), [onJumpToSource, todo]);
   const handleSnooze = useCallback(() => onSnooze(todo), [onSnooze, todo]);
-  const handleDelegate = useCallback(() => onDelegate(todo), [onDelegate, todo]);
   const showActions = isHovered || isNative || isCompact;
 
   const completed = todo.status === "completed";
@@ -402,7 +352,7 @@ const TodoListItemRow = memo(function TodoListItemRow({
     <HoverEnvelope
       style={styles.rowEnvelope}
       onHoverChange={setIsHovered}
-      testID={`team-directory-todo-row-${todo.todoId}`}
+      testID={`workspace-todo-row-${todo.todoId}`}
     >
       <View style={[styles.todoCard, overdue && styles.todoCardOverdue]}>
         <View style={styles.todoTopRow}>
@@ -411,7 +361,7 @@ const TodoListItemRow = memo(function TodoListItemRow({
             accessibilityState={completed ? CHECKED_STATE : UNCHECKED_STATE}
             onPress={handleToggle}
             style={styles.checkBtn}
-            testID={`team-directory-todo-toggle-${todo.todoId}`}
+            testID={`workspace-todo-toggle-${todo.todoId}`}
           >
             {completed ? <ThemedCheck size={14} /> : <ThemedSquare size={14} />}
           </PressHighlight>
@@ -463,7 +413,7 @@ const TodoListItemRow = memo(function TodoListItemRow({
 
         {!completed ? (
           <View style={styles.footerActions}>
-            {todo.source ? (
+            {canJumpToSource ? (
               <Button size="sm" variant="ghost" onPress={handleJump}>
                 <ThemedCornerUpLeft size={12} />
                 {t("topicWorkbench.todos.jumpToTopic")}
@@ -472,12 +422,6 @@ const TodoListItemRow = memo(function TodoListItemRow({
             {overdue ? (
               <Button size="sm" variant="ghost" onPress={handleSnooze}>
                 {t("topicWorkbench.todos.snoozeOneHour")}
-              </Button>
-            ) : null}
-            {canDelegate ? (
-              <Button size="sm" variant="ghost" onPress={handleDelegate}>
-                <ThemedBot size={12} />
-                {t("topicWorkbench.todos.delegateToMain")}
               </Button>
             ) : null}
           </View>

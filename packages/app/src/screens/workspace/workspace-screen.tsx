@@ -1,12 +1,7 @@
-import {
-  TopicStreamWorkspaceMenuItems,
-  TopicStreamModeHeaderProvider,
-} from "@/agent-stream/topic-card/topic-stream-mode-control";
-import { WorkspaceBackToMain, WorkspaceSheetBackToMain } from "./workspace-tab-presentation";
+import { WorkspaceSheetBackToMain } from "./workspace-tab-presentation";
 import {
   AdaptiveWorkspaceChrome,
   type WorkspaceCompactHeaderTabs,
-  type WorkspaceCompactHeaderActions,
 } from "./adaptive-workspace-chrome";
 import { planTimelineTailFetch } from "@/timeline/timeline-sync-plan";
 import { selectHostFeature, useHostFeature } from "@/runtime/host-features";
@@ -60,7 +55,6 @@ import {
 import { useStoreWithEqualityFn } from "zustand/traditional";
 import { useIsFocused } from "expo-router/react-navigation";
 import { BackHandler, Text, View } from "react-native";
-import { Gesture } from "react-native-gesture-handler";
 import { useQueryClient } from "@tanstack/react-query";
 import { useRouter, type Href } from "expo-router";
 import * as Clipboard from "expo-clipboard";
@@ -70,15 +64,12 @@ import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import type { Theme } from "@/styles/theme";
 import { SidebarMenuToggle } from "@/components/headers/sidebar-menu-toggle";
 import { ScreenHeader } from "@/components/headers/screen-header";
-import { PaneContentToolbar } from "@/components/ui/pane-content-toolbar";
 import { MenuHeader } from "@/components/headers/menu-header";
 import { FloatingHeaderLayout } from "@/components/floating-header";
 import { StreamTopOverlayProvider, supportsStreamTopOverlay } from "@/agent-stream/top-overlay";
 import {
   CompactWorkspaceHeader,
-  WorkspaceTopicHeaderLeading,
   MobileWorkspaceTabSwitcher,
-  TopicWorkspaceExplorerActions,
 } from "@/screens/workspace/compact-workspace-header";
 import { WorkspaceHeaderProjectRow } from "@/screens/workspace/workspace-header-project-row";
 import { ScreenTitle } from "@/components/headers/screen-title";
@@ -87,11 +78,6 @@ import {
   FloatingPanelPortalHostNameProvider,
 } from "@/components/ui/floating-panel-portal";
 import { SplitContainer } from "@/components/split-container";
-import { SidebarResizeHandle } from "@/components/sidebar-resize-handle";
-import {
-  SIDEBAR_RESIZE_ACTIVATION_OFFSET,
-  SIDEBAR_RESIZE_FAIL_OFFSET,
-} from "@/components/sidebar-resize-handle-layout";
 import { RetainedPanel } from "@/components/retained-panel";
 import { WorkspaceActions } from "@/git/workspace-actions";
 import { WorkspaceOpenInEditorButton } from "@/workspace/open-in-editor/button";
@@ -126,7 +112,6 @@ import {
   canDismissPaneInLayout,
   collectAllTabs,
   DEFAULT_PANE_ID,
-  collectAllPanes,
   findPaneById,
   findPaneContainingTab,
   getFocusedBrowserId,
@@ -174,8 +159,7 @@ import {
 import { useWorkspace } from "@/stores/session-store-hooks";
 import type { CheckoutStatusPayload } from "@/git/use-status-query";
 import { confirmDialog } from "@/utils/confirm-dialog";
-import { useArchiveAgent, usePendingArchiveAgentKeys } from "@/hooks/use-archive-agent";
-import { isLiveTeamDirectoryWorkspaceAgent } from "@/subagents/team-directory/model";
+import { useArchiveAgent } from "@/hooks/use-archive-agent";
 import { revealWorkspaceConversation } from "./topic-header/conversation-navigation";
 import { useWorkspaceArchiveUndoRunning } from "@/workspace/archive-undo";
 import { useStableEvent } from "@/hooks/use-stable-event";
@@ -195,7 +179,7 @@ import {
   findWorkspaceMainAgentId,
   hasUnarchivedWorkspaceDescendants,
   isWorkspaceRootAgent,
-} from "@/subagents/main-control-tree/select-tree";
+} from "@/subagents/workspace-root-agent";
 import {
   getWorkspaceBulkCloseTargets,
   getWorkspaceTabHierarchyLabels,
@@ -241,11 +225,7 @@ import {
 } from "@/screens/workspace/workspace-pane-content";
 import { useMountedTabSet } from "@/screens/workspace/use-mounted-tab-set";
 import { ensurePanelsRegistered } from "@/panels/register-panels";
-import {
-  SheetPaneHostProvider,
-  useWorkspaceSheetPages,
-  type SheetPaneHost,
-} from "@/screens/workspace/sheet-pane";
+import { SheetPaneHostProvider, type SheetPaneHost } from "@/screens/workspace/sheet-pane";
 import { SheetTabs } from "@/screens/workspace/sheet-tabs";
 import type { PaneHost } from "@/panels/panel-manifest";
 import { WorkspaceFocusProvider } from "@/workspace/focus";
@@ -268,33 +248,13 @@ import {
   CompactWorkspaceRebaseConflictAction,
   createGitGraphNavigationIntentStore,
   GitGraphNavigationIntentProvider,
-  TopicDirectoryToggle,
-  useTopicHeaderMenuStatus,
   type GitGraphNavigationIntentStore,
 } from "@/screens/workspace/topic-header";
 import {
-  createTeamMessageJumpStore,
-  selectWorkspaceTeamSummary,
-  TeamDirectoryShellProvider,
-  TeamMessageJumpProvider,
-  WorkspaceTeamDirectory,
-  type TeamDirectoryMemberNode,
-  type TeamMessageJumpStore,
-} from "@/subagents/team-directory";
-import {
-  TeamDirectorySheetProvider,
-  useTeamDirectoryShell,
-} from "@/subagents/team-directory/shell-context";
-import {
-  TEAM_DIRECTORY_DEFAULT_WIDTH,
-  TEAM_DIRECTORY_MAX_WIDTH,
-  TEAM_DIRECTORY_MIN_WIDTH,
-  useTeamDirectoryViewStore,
-} from "@/stores/team-directory-view-store";
-import { useContainerWidth, useContainerWidthBelow } from "@/hooks/use-container-width";
-import { PressHighlight } from "@/components/ui/press-highlight";
-import { navigateToAgent } from "@/utils/navigate-to-agent";
-import type { AgentAddress } from "@getpaseo/protocol/addresses";
+  createTopicMessageJumpStore,
+  TopicMessageJumpProvider,
+  type TopicMessageJumpStore,
+} from "@/agent-stream/topic-message-jump-store";
 import type { WorkspaceDescriptorPayload } from "@getpaseo/protocol/messages";
 import {
   discardSideChatIfEmpty,
@@ -314,7 +274,6 @@ import type { TerminalProfile } from "@getpaseo/protocol/messages";
 import {
   WorkspaceHeaderMenuDesktop,
   WorkspaceHeaderMenuMobile,
-  type WorkspaceHeaderTabMenuActions,
 } from "@/screens/workspace/workspace-header-menu";
 import { PluginHeaderButtons } from "@/plugins";
 import {
@@ -608,114 +567,6 @@ export function WorkspaceHeaderTitleBar({
   );
 }
 
-function useWorkspaceTopicNavigation({
-  normalizedServerId,
-  normalizedWorkspaceId,
-  uiTabs,
-  isTopicWorkspace,
-  supportsTopicWorkbench,
-  compact,
-  mainAgentId,
-  desktopFocusModeEnabled,
-  focusedPaneAgentId,
-  activeTabDescriptor,
-  isSpecialistTab,
-  onBackToMain,
-}: {
-  normalizedServerId: string;
-  normalizedWorkspaceId: string;
-  uiTabs: WorkspaceTab[];
-  isTopicWorkspace: boolean;
-  supportsTopicWorkbench: boolean;
-  compact: boolean;
-  mainAgentId: string | null;
-  desktopFocusModeEnabled: boolean;
-  focusedPaneAgentId: string | null;
-  activeTabDescriptor: WorkspaceTabDescriptor | null;
-  isSpecialistTab: (tab: WorkspaceTabDescriptor | null) => boolean;
-  onBackToMain: () => void;
-}) {
-  const directoryAgents = useSessionStore((state) => state.sessions[normalizedServerId]?.agents);
-  const pendingArchiveIds = usePendingArchiveAgentKeys();
-  const duplicatedAgentTabs = useMemo(() => {
-    const seen = new Set<string>();
-    const duplicates = new Set<string>();
-    for (const { target } of uiTabs) {
-      if (target.kind !== "agent") continue;
-      if (seen.has(target.agentId)) duplicates.add(target.agentId);
-      seen.add(target.agentId);
-    }
-    return duplicates;
-  }, [uiTabs]);
-  const isConversationInDirectory = useCallback(
-    (tab: WorkspaceTabDescriptor) => {
-      if (
-        !isTopicWorkspace ||
-        !mainAgentId ||
-        desktopFocusModeEnabled ||
-        tab.target.kind !== "agent"
-      ) {
-        return false;
-      }
-      if (duplicatedAgentTabs.has(tab.target.agentId)) return false;
-      return isLiveTeamDirectoryWorkspaceAgent(
-        directoryAgents?.get(tab.target.agentId),
-        normalizedServerId,
-        normalizedWorkspaceId,
-        pendingArchiveIds,
-      );
-    },
-    [
-      desktopFocusModeEnabled,
-      directoryAgents,
-      duplicatedAgentTabs,
-      isTopicWorkspace,
-      mainAgentId,
-      normalizedServerId,
-      normalizedWorkspaceId,
-      pendingArchiveIds,
-    ],
-  );
-  const activeMainCanSwitchMode = useSessionStore((state) => {
-    const isCompactOrdinaryWorkspace = isWeb && compact && !isTopicWorkspace;
-    if (
-      (!isCompactOrdinaryWorkspace && (!isTopicWorkspace || !supportsTopicWorkbench)) ||
-      !mainAgentId ||
-      focusedPaneAgentId !== mainAgentId
-    ) {
-      return false;
-    }
-    const session = state.sessions[normalizedServerId];
-    const agent = session?.agents.get(mainAgentId) ?? session?.agentDetails?.get(mainAgentId);
-    return Boolean(
-      agent &&
-      isWorkspaceRootAgent(agent, normalizedWorkspaceId) &&
-      isMainControlAgent(agent) &&
-      !agent.archivedAt &&
-      (isCompactOrdinaryWorkspace || !(agent.status === "closed" && !agent.lastUserMessageAt)),
-    );
-  });
-  const specialistTab = useMemo(
-    () => (isSpecialistTab(activeTabDescriptor) ? activeTabDescriptor : null),
-    [activeTabDescriptor, isSpecialistTab],
-  );
-  const specialistTitle = useMemo(
-    () =>
-      specialistTab ? (
-        <WorkspaceBackToMain
-          tab={specialistTab}
-          serverId={normalizedServerId}
-          workspaceId={normalizedWorkspaceId}
-          onPress={onBackToMain}
-          titleTestID="workspace-header-title"
-        />
-      ) : null,
-    [normalizedServerId, normalizedWorkspaceId, onBackToMain, specialistTab],
-  );
-  const modeAgentId = activeMainCanSwitchMode ? mainAgentId : null;
-  return { modeAgentId, specialistTitle, isConversationInDirectory };
-}
-
 type PaneDirection = "left" | "right" | "up" | "down";
 
 function parsePaneDirection(actionId: string): PaneDirection | null {
@@ -734,174 +585,14 @@ function resolveAgentTabCloseKind(
   return isTopicWorkspace ? "layout-only" : null;
 }
 
-function useWorkspaceTeamDirectoryState(input: {
-  serverId: string;
-  workspaceId: string;
-  client: ReturnType<typeof useHostRuntimeClient>;
-  isRouteFocused: boolean;
-  isConnected: boolean;
-  isMobile: boolean;
-  mainAgentId: string | null;
-  desktopFocusModeEnabled: boolean;
-}) {
-  const { workspace: topicWorkspace } = useTopicWorkspace({
-    serverId: input.serverId,
-    workspaceId: input.workspaceId,
-    client: input.client,
-    enabled: input.isRouteFocused && input.isConnected && Boolean(input.workspaceId),
-  });
-  const isTopicWorkspace = Boolean(topicWorkspace?.topic);
-  const hasDirectory = isTopicWorkspace || Boolean(input.mainAgentId);
-  const hasShellTeamWorkbench = !input.isMobile && hasDirectory;
-  const desktopDirectory = useDesktopTeamDirectory({
-    enabled: hasShellTeamWorkbench,
-    focused: input.desktopFocusModeEnabled,
-  });
-  const serverAgentsMap = useSessionStore((state) => state.sessions[input.serverId]?.agents);
-  const teamSummary = useMemo(
-    () =>
-      selectWorkspaceTeamSummary({
-        serverId: input.serverId,
-        workspaceId: input.workspaceId,
-        mainAgentId: input.mainAgentId,
-        agents: serverAgentsMap,
-      }),
-    [input.mainAgentId, input.serverId, input.workspaceId, serverAgentsMap],
-  );
-
-  return {
-    topicWorkspace,
-    isTopicWorkspace,
-    hasShellTeamWorkbench,
-    isTopicWorkspaceHeader: isTopicWorkspace || hasShellTeamWorkbench,
-    ...desktopDirectory,
-    teamSummary,
-  };
-}
-
-export function useDesktopTeamDirectory({
-  enabled,
-  focused,
+function useOpenWorkspaceGitGraph({
+  persistenceKey,
+  lastMainPaneId,
+  gitGraphIntentStore,
+  openWorkspaceTabFocused,
 }: {
-  enabled: boolean;
-  focused: boolean;
-}) {
-  const { isBelow: narrow, onLayout: onCenterColumnLayout } = useContainerWidthBelow(
-    TEAM_DIRECTORY_DOCK_MIN_CENTER_WIDTH,
-    { initialIsBelow: false },
-  );
-  const [open, setOpen] = useState({ dock: true, overlay: false, focus: false });
-  const normalPlacement = narrow ? "overlay" : "dock";
-  const placement = focused ? "focus" : normalPlacement;
-  const visible = enabled && open[placement];
-  const toggleDirectory = useCallback(() => {
-    setOpen((current) => ({ ...current, [placement]: !current[placement] }));
-  }, [placement]);
-  const openDirectory = useCallback(() => {
-    setOpen((current) => (current[placement] ? current : { ...current, [placement]: true }));
-  }, [placement]);
-  const hideTeamDirectory = useCallback(() => {
-    setOpen((current) => (current[placement] ? { ...current, [placement]: false } : current));
-  }, [placement]);
-  const teamDirectoryShellValue = useMemo(
-    () => ({
-      isOwnedByWorkspaceShell: enabled,
-      isDirectoryVisible: visible,
-      toggleDirectory,
-      openDirectory: enabled ? openDirectory : undefined,
-    }),
-    [enabled, openDirectory, toggleDirectory, visible],
-  );
-  return {
-    onCenterColumnLayout,
-    isTeamDirectoryOverlay: placement !== "dock",
-    hideTeamDirectory,
-    teamDirectoryShellValue,
-  };
-}
-
-const TEAM_DIRECTORY_DOCK_MIN_CENTER_WIDTH = 780;
-const WORKSPACE_MAIN_MIN_WIDTH = 400;
-
-function constrainDirectoryWidth(width: number, centerWidth: number) {
-  const maxWidth = Math.min(TEAM_DIRECTORY_MAX_WIDTH, centerWidth - WORKSPACE_MAIN_MIN_WIDTH);
-  return Math.min(Math.max(width, TEAM_DIRECTORY_MIN_WIDTH), maxWidth);
-}
-
-function useDockedDirectoryResize(visible: boolean) {
-  // This row spans centerContent, already excluding the shared Explorer.
-  const { width: centerWidth, onLayout } = useContainerWidth();
-  const preferredWidth = useTeamDirectoryViewStore((state) => state.dockWidth);
-  const enabled = visible && centerWidth >= TEAM_DIRECTORY_DOCK_MIN_CENTER_WIDTH;
-  const [previewWidth, setPreviewWidth] = useState<number | null>(null);
-  const dragStart = useRef<{ x: number; width: number } | null>(null);
-  const clearPreview = useCallback(() => {
-    dragStart.current = null;
-    setPreviewWidth(null);
-  }, []);
-
-  useLayoutEffect(clearPreview, [clearPreview, enabled, centerWidth]);
-  const gesture = useMemo(() => {
-    const pan = Gesture.Pan()
-      .runOnJS(true)
-      .activeOffsetX([-SIDEBAR_RESIZE_ACTIVATION_OFFSET, SIDEBAR_RESIZE_ACTIVATION_OFFSET])
-      .failOffsetY([-SIDEBAR_RESIZE_FAIL_OFFSET, SIDEBAR_RESIZE_FAIL_OFFSET])
-      .onBegin(({ absoluteX }) => {
-        const width = useTeamDirectoryViewStore.getState().dockWidth;
-        dragStart.current = { x: absoluteX, width: constrainDirectoryWidth(width, centerWidth) };
-      })
-      .onStart(({ absoluteX }) => preview(absoluteX))
-      .onUpdate(({ absoluteX }) => preview(absoluteX))
-      .onEnd(({ absoluteX }, success) => {
-        const start = dragStart.current;
-        if (!success || start === null) return;
-        const width = constrainDirectoryWidth(start.width + absoluteX - start.x, centerWidth);
-        if (width !== start.width) useTeamDirectoryViewStore.getState().setDockWidth(width);
-      })
-      .onFinalize(clearPreview);
-    const reset = Gesture.Tap()
-      .runOnJS(true)
-      .numberOfTaps(2)
-      .maxDistance(SIDEBAR_RESIZE_ACTIVATION_OFFSET)
-      .onEnd((_event, success) => {
-        if (success)
-          useTeamDirectoryViewStore.getState().setDockWidth(TEAM_DIRECTORY_DEFAULT_WIDTH);
-      });
-    return Gesture.Exclusive(pan, reset);
-
-    function preview(absoluteX: number) {
-      const start = dragStart.current;
-      if (start) {
-        setPreviewWidth(constrainDirectoryWidth(start.width + absoluteX - start.x, centerWidth));
-      }
-    }
-  }, [centerWidth, clearPreview]);
-
-  return {
-    onLayout: isWeb ? onLayout : undefined,
-    width: enabled
-      ? constrainDirectoryWidth(previewWidth ?? preferredWidth, centerWidth)
-      : undefined,
-    handle: enabled ? (
-      <SidebarResizeHandle
-        edge="right"
-        gesture={gesture}
-        pressed={previewWidth !== null}
-        testID="team-directory-resize-handle"
-        highlightWhilePressed
-      />
-    ) : null,
-  };
-}
-
-function useWorkspaceTeamDirectoryActions(input: {
-  serverId: string;
-  workspaceId: string;
   persistenceKey: string | null;
   lastMainPaneId: string | null;
-  isTeamDirectoryOverlay: boolean;
-  hideTeamDirectory: () => void;
-  openInSidePane: Parameters<typeof openPreferredWorkspaceTarget>[0]["preferences"];
   gitGraphIntentStore: GitGraphNavigationIntentStore;
   openWorkspaceTabFocused: (
     workspaceKey: string,
@@ -909,18 +600,7 @@ function useWorkspaceTeamDirectoryActions(input: {
     placement?: WorkspaceTabPlacement,
   ) => void;
 }) {
-  const {
-    serverId,
-    workspaceId,
-    persistenceKey,
-    lastMainPaneId,
-    isTeamDirectoryOverlay,
-    hideTeamDirectory,
-    openInSidePane,
-    gitGraphIntentStore,
-    openWorkspaceTabFocused,
-  } = input;
-  const handleOpenGitGraph = useCallback(
+  return useCallback(
     (conflictRepoRoot?: string | null) => {
       if (!persistenceKey) return;
       const layout = useWorkspaceLayoutStore.getState();
@@ -952,93 +632,6 @@ function useWorkspaceTeamDirectoryActions(input: {
     },
     [gitGraphIntentStore, lastMainPaneId, openWorkspaceTabFocused, persistenceKey],
   );
-
-  const handleFocusAttentionAgent = useCallback(
-    (agentId: string | null) => {
-      if (agentId && persistenceKey) {
-        openWorkspaceTabFocused(
-          persistenceKey,
-          { kind: "agent", agentId },
-          lastMainPaneId ? { mode: "pane", paneId: lastMainPaneId } : FOCUSED_PANE_PLACEMENT,
-        );
-        return;
-      }
-      useTeamDirectoryViewStore.getState().setActiveTab("messages");
-    },
-    [lastMainPaneId, openWorkspaceTabFocused, persistenceKey],
-  );
-
-  const handleOpenDirectoryAgent = useCallback(
-    (node: TeamDirectoryMemberNode) => {
-      if (isTeamDirectoryOverlay) hideTeamDirectory();
-      if (node.isArchived) {
-        navigateToAgent({
-          serverId: node.serverId,
-          workspaceId: node.serverId === serverId ? workspaceId : undefined,
-          agentId: node.agentId,
-          pin: true,
-          asTab: true,
-        });
-        return;
-      }
-      const liveAgent = useSessionStore
-        .getState()
-        .sessions[node.serverId]?.agents.get(node.agentId);
-      if (
-        node.serverId !== serverId ||
-        (liveAgent?.workspaceId && liveAgent.workspaceId !== workspaceId)
-      ) {
-        navigateToAgent({ serverId: node.serverId, agentId: node.agentId, asTab: true });
-        return;
-      }
-      if (persistenceKey) revealWorkspaceConversation(persistenceKey, node.agentId, lastMainPaneId);
-    },
-    [
-      hideTeamDirectory,
-      isTeamDirectoryOverlay,
-      lastMainPaneId,
-      persistenceKey,
-      serverId,
-      workspaceId,
-    ],
-  );
-
-  const handleOpenDirectoryAgentBeside = useCallback(
-    (address: AgentAddress) => {
-      if (isTeamDirectoryOverlay) hideTeamDirectory();
-      if (address.serverId === serverId && persistenceKey) {
-        openWorkspaceTargetBeside({
-          workspaceKey: persistenceKey,
-          target: { kind: "agent", agentId: address.agentId },
-        });
-        return;
-      }
-      navigateToAgent({ serverId: address.serverId, agentId: address.agentId, asTab: true });
-    },
-    [hideTeamDirectory, isTeamDirectoryOverlay, persistenceKey, serverId],
-  );
-
-  const handleOpenProviderSubrun = useCallback(
-    (parentAgentId: string, subagentId: string) => {
-      if (isTeamDirectoryOverlay) hideTeamDirectory();
-      if (!persistenceKey) return;
-      openPreferredWorkspaceTarget({
-        workspaceKey: persistenceKey,
-        target: { kind: "provider_subagent", parentAgentId, subagentId },
-        source: "subagents",
-        preferences: openInSidePane,
-      });
-    },
-    [hideTeamDirectory, isTeamDirectoryOverlay, openInSidePane, persistenceKey],
-  );
-
-  return {
-    handleOpenGitGraph,
-    handleFocusAttentionAgent,
-    handleOpenDirectoryAgent,
-    handleOpenDirectoryAgentBeside,
-    handleOpenProviderSubrun,
-  };
 }
 
 function useWorkspaceTopicUpgrade({
@@ -1094,43 +687,11 @@ function useWorkspaceTopicUpgrade({
   };
 }
 
-function WorkspaceTeamDirectoryShellBridge({
-  baseValue,
-  compactTeamDirectory,
-  children,
-}: {
-  baseValue: Parameters<typeof TeamDirectoryShellProvider>[0]["value"];
-  compactTeamDirectory?: (close: () => void) => ReactNode;
-  children: ReactNode;
-}) {
-  const sheetPages = useWorkspaceSheetPages();
-  const value = useMemo(
-    () =>
-      isWeb && compactTeamDirectory && sheetPages
-        ? { ...baseValue, isOwnedByWorkspaceShell: true }
-        : baseValue,
-    [baseValue, compactTeamDirectory, sheetPages],
-  );
-  return (
-    <TeamDirectoryShellProvider value={value}>
-      {compactTeamDirectory ? (
-        <TeamDirectorySheetProvider renderDirectory={compactTeamDirectory}>
-          {children}
-        </TeamDirectorySheetProvider>
-      ) : (
-        children
-      )}
-    </TeamDirectoryShellProvider>
-  );
-}
-
 function WorkspaceShellProviders({
   persistenceKey,
   sheetPaneHost,
   mainTabContext,
-  teamDirectoryShellValue,
-  compactTeamDirectory,
-  teamMessageJumpStore,
+  topicMessageJumpStore,
   gitGraphIntentStore,
   workspaceDescriptor,
   client,
@@ -1143,9 +704,7 @@ function WorkspaceShellProviders({
   persistenceKey: string | null;
   sheetPaneHost: Parameters<typeof WorkspaceContentProviders>[0]["sheetPaneHost"];
   mainTabContext: Parameters<typeof WorkspaceContentProviders>[0]["mainTab"];
-  teamDirectoryShellValue: Parameters<typeof TeamDirectoryShellProvider>[0]["value"];
-  compactTeamDirectory?: (close: () => void) => ReactNode;
-  teamMessageJumpStore: TeamMessageJumpStore;
+  topicMessageJumpStore: TopicMessageJumpStore;
   gitGraphIntentStore: GitGraphNavigationIntentStore;
   workspaceDescriptor: WorkspaceDescriptor | null;
   client: ReturnType<typeof useHostRuntimeClient>;
@@ -1162,181 +721,21 @@ function WorkspaceShellProviders({
       sheetPaneHost={sheetPaneHost}
       mainTab={mainTabContext}
     >
-      <WorkspaceTeamDirectoryShellBridge
-        baseValue={teamDirectoryShellValue}
-        compactTeamDirectory={compactTeamDirectory}
-      >
-        <TeamMessageJumpProvider store={teamMessageJumpStore}>
-          <GitGraphNavigationIntentProvider store={gitGraphIntentStore}>
-            <WorkspaceMarkdownLinks
-              workspace={workspaceDescriptor}
-              client={client}
-              serverId={serverId}
-              workspaceRoot={workspaceDirectory ?? undefined}
-              onOpenWorkspaceFile={openMarkdownPath}
-              toast={toast}
-            >
-              {children}
-            </WorkspaceMarkdownLinks>
-          </GitGraphNavigationIntentProvider>
-        </TeamMessageJumpProvider>
-      </WorkspaceTeamDirectoryShellBridge>
-    </WorkspaceContentProviders>
-  );
-}
-
-export function WorkspaceDesktopBody({
-  focusModeEnabled,
-  isTeamDirectoryOverlay,
-  hideLabel,
-  serverId,
-  workspaceId,
-  mainAgentId,
-  isTopicWorkspace,
-  focusedAgentId,
-  focusedProviderSubagentId,
-  onHideDirectory,
-  onOpenAgent,
-  onOpenAgentBeside,
-  onOpenProviderSubrun,
-  onAskFirstQuestion,
-  onCreateConversation,
-  topicEmptyContent,
-  desktopContent,
-}: {
-  focusModeEnabled: boolean;
-  isTeamDirectoryOverlay: boolean;
-  hideLabel: string;
-  serverId: string;
-  workspaceId: string;
-  mainAgentId: string | null;
-  isTopicWorkspace: boolean;
-  focusedAgentId: string | null;
-  focusedProviderSubagentId: string | null;
-  onHideDirectory: () => void;
-  onOpenAgent: (node: TeamDirectoryMemberNode) => void;
-  onOpenAgentBeside: (address: AgentAddress) => void;
-  onOpenProviderSubrun: (parentAgentId: string, subagentId: string) => void;
-  onAskFirstQuestion?: () => void;
-  onCreateConversation?: () => void;
-  topicEmptyContent: ReactNode;
-  desktopContent: ReactNode;
-}) {
-  const { isDirectoryVisible, openDirectory } = useTeamDirectoryShell();
-  const showFocusToggle = focusModeEnabled && Boolean(openDirectory);
-  const directoryResize = useDockedDirectoryResize(
-    isWeb && isDirectoryVisible && !isTeamDirectoryOverlay && !focusModeEnabled,
-  );
-  return (
-    <>
-      {showFocusToggle ? (
-        <PaneContentToolbar style={styles.focusDirectoryToolbar}>
-          <TopicDirectoryToggle />
-        </PaneContentToolbar>
-      ) : null}
-      <View style={styles.workspaceBodyRow} onLayout={directoryResize.onLayout}>
-        {isDirectoryVisible && isTeamDirectoryOverlay ? (
-          <PressHighlight
-            style={styles.teamDirectoryOverlayBackdrop}
-            accessibilityRole="button"
-            accessibilityLabel={hideLabel}
-            onPress={onHideDirectory}
-          />
-        ) : null}
-        {isDirectoryVisible ? (
-          <WorkspaceTeamDirectory
+      <TopicMessageJumpProvider store={topicMessageJumpStore}>
+        <GitGraphNavigationIntentProvider store={gitGraphIntentStore}>
+          <WorkspaceMarkdownLinks
+            workspace={workspaceDescriptor}
+            client={client}
             serverId={serverId}
-            workspaceId={workspaceId}
-            mainAgentId={mainAgentId}
-            isTopicWorkspace={isTopicWorkspace}
-            focusedAgentId={focusedAgentId}
-            focusedProviderSubagentId={focusedProviderSubagentId}
-            overlay={isTeamDirectoryOverlay}
-            dockWidth={directoryResize.width}
-            resizeHandle={directoryResize.handle}
-            onOpenAgent={onOpenAgent}
-            onOpenAgentBeside={onOpenAgentBeside}
-            onOpenProviderSubrun={onOpenProviderSubrun}
-            onAskFirstQuestion={isTopicWorkspace ? onAskFirstQuestion : undefined}
-            onCreateConversation={onCreateConversation}
-          />
-        ) : null}
-        <View style={styles.workspaceMainArea}>
-          <TopicEmptyContentContext value={topicEmptyContent}>
-            {desktopContent}
-          </TopicEmptyContentContext>
-        </View>
-      </View>
-    </>
-  );
-}
-
-function getCompactDirectoryFocus(
-  sheets: readonly SheetTab[],
-  agentId: string | null,
-  providerSubagentId: string | null,
-) {
-  const sheetTarget = sheets.at(-1)?.tab.target;
-  switch (sheetTarget?.kind) {
-    case "agent":
-      return { agentId: sheetTarget.agentId, providerSubagentId: null };
-    case "provider_subagent":
-      return { agentId: null, providerSubagentId: sheetTarget.subagentId };
-    default:
-      return { agentId, providerSubagentId };
-  }
-}
-
-function CompactWorkspaceTeamDirectory({
-  close,
-  onOpenAgent,
-  onOpenAgentBeside,
-  onOpenProviderSubrun,
-  onAskFirstQuestion,
-  onCreateConversation,
-  ...directory
-}: Omit<Parameters<typeof WorkspaceTeamDirectory>[0], "inSheet" | "overlay"> & {
-  close: () => void;
-}) {
-  const openAgent = useCallback(
-    (node: TeamDirectoryMemberNode) => {
-      close();
-      onOpenAgent(node);
-    },
-    [close, onOpenAgent],
-  );
-  const openAgentBeside = useCallback(
-    (address: AgentAddress) => {
-      close();
-      onOpenAgentBeside(address);
-    },
-    [close, onOpenAgentBeside],
-  );
-  const openProviderSubrun = useCallback(
-    (parentAgentId: string, subagentId: string) => {
-      close();
-      onOpenProviderSubrun(parentAgentId, subagentId);
-    },
-    [close, onOpenProviderSubrun],
-  );
-  const askFirstQuestion = useCallback(() => {
-    close();
-    onAskFirstQuestion?.();
-  }, [close, onAskFirstQuestion]);
-  const createConversation = useCallback(() => {
-    close();
-    onCreateConversation?.();
-  }, [close, onCreateConversation]);
-  return (
-    <WorkspaceTeamDirectory
-      {...directory}
-      inSheet
-      onOpenAgent={openAgent}
-      onOpenAgentBeside={openAgentBeside}
-      onOpenProviderSubrun={openProviderSubrun}
-      onAskFirstQuestion={onAskFirstQuestion ? askFirstQuestion : undefined}
-      onCreateConversation={onCreateConversation ? createConversation : undefined}
-    />
+            workspaceRoot={workspaceDirectory ?? undefined}
+            onOpenWorkspaceFile={openMarkdownPath}
+            toast={toast}
+          >
+            {children}
+          </WorkspaceMarkdownLinks>
+        </GitGraphNavigationIntentProvider>
+      </TopicMessageJumpProvider>
+    </WorkspaceContentProviders>
   );
 }
 
@@ -1734,35 +1133,6 @@ function resolveCompactHeaderLayout(input: {
   return { header: input.header, floating: floatsHeaderOverContent(input.activeTab) };
 }
 
-function selectMainToolbarFallback(input: {
-  mainAgentId: string | null;
-  layout: WorkspaceLayout | null;
-  tabs: WorkspaceTab[];
-  focusedPaneOnly: boolean;
-  explorerPaneId: string | null;
-  explorerVisible: boolean;
-}) {
-  const { mainAgentId, layout, tabs } = input;
-  if (!mainAgentId || !layout) return undefined;
-  const mainTabs = tabs.filter(
-    ({ target }) => target.kind === "agent" && target.agentId === mainAgentId,
-  );
-  if (mainTabs.length < 2) return undefined;
-  const panes = collectAllPanes(layout.root).filter((pane) => {
-    if (pane.hidden) return false;
-    if (pane.id === input.explorerPaneId) return input.explorerVisible;
-    return !input.focusedPaneOnly || pane.id === layout.focusedPaneId;
-  });
-  const visibleMainTabs = panes.flatMap((pane) => {
-    const tab = deriveWorkspacePaneState({ pane, tabs }).activeTab?.descriptor;
-    if (!tab || !mainTabs.some(({ tabId }) => tabId === tab.tabId)) return [];
-    return [{ paneId: pane.id, tabId: tab.tabId }];
-  });
-  const owner =
-    visibleMainTabs.find(({ paneId }) => paneId === layout.focusedPaneId) ?? visibleMainTabs[0];
-  return owner ? { agentId: mainAgentId, tabId: owner.tabId } : undefined;
-}
-
 function shouldShowWorkspaceScreenHeader(input: {
   isFocusModeEnabled: boolean;
   isMobile: boolean;
@@ -1938,7 +1308,10 @@ function WorkspaceScreenContent({
   const canRenderDesktopPaneSplits = supportsDesktopPaneSplits();
   const layoutMode = useWorkspaceLayoutStore((state) => state.layoutMode);
   const isFocusModeEnabled = usePanelStore((state) => state.desktop.focusModeEnabled);
-  const desktopFocusModeEnabled = isFocusModeEnabled && !isMobile;
+  const desktopFocusModeEnabled = useMemo(
+    () => isFocusModeEnabled && !isMobile,
+    [isFocusModeEnabled, isMobile],
+  );
   const toggleFocusMode = usePanelStore((state) => state.toggleFocusMode);
 
   const normalizedServerId = useMemo(() => trimNonEmpty(decodeSegment(serverId)) ?? "", [serverId]);
@@ -2258,26 +1631,13 @@ function WorkspaceScreenContent({
   const hierarchyTabState = useSessionStore(selectHierarchyTabState);
   const supportsHierarchyControl = useHostFeature(normalizedServerId, "agentHierarchyControl");
   const mainAgentId = hierarchyTabState.mainAgentId;
-  const {
-    topicWorkspace,
-    isTopicWorkspace,
-    onCenterColumnLayout,
-    hasShellTeamWorkbench,
-    isTopicWorkspaceHeader,
-    isTeamDirectoryOverlay,
-    hideTeamDirectory,
-    teamDirectoryShellValue,
-    teamSummary,
-  } = useWorkspaceTeamDirectoryState({
+  const { workspace: topicWorkspace } = useTopicWorkspace({
     serverId: normalizedServerId,
     workspaceId: normalizedWorkspaceId,
     client,
-    isRouteFocused,
-    isConnected,
-    isMobile,
-    mainAgentId,
-    desktopFocusModeEnabled,
+    enabled: isRouteFocused && isConnected && Boolean(normalizedWorkspaceId),
   });
+  const isTopicWorkspace = Boolean(topicWorkspace?.topic);
   const supportsTopicWorkbench = useHostFeature(normalizedServerId, "topicWorkbenchV1");
   const { onUpgradeToTopic, dialog: topicUpgradeDialog } = useWorkspaceTopicUpgrade({
     client,
@@ -2437,14 +1797,6 @@ function WorkspaceScreenContent({
     }
     return target.terminalId;
   }, [focusedPaneTabState.activeTab]);
-  const focusedProviderSubagentId = useMemo(() => {
-    const target = focusedPaneTabState.activeTab?.descriptor.target;
-    if (target?.kind !== "provider_subagent") {
-      return null;
-    }
-    return target.subagentId;
-  }, [focusedPaneTabState.activeTab]);
-
   useEffect(() => {
     if (!isRouteFocused) {
       return;
@@ -2863,6 +2215,18 @@ function WorkspaceScreenContent({
         }
       };
       if (selection.kind === "target") {
+        if (
+          selection.target.kind === "files" &&
+          destination.kind === "open" &&
+          (!destination.paneId || destination.paneId !== explorerSidebarPaneId)
+        ) {
+          openExplorerSidebarView({
+            workspaceKey: persistenceKey,
+            isCompact: isMobile,
+            view: "files",
+          });
+          return;
+        }
         openTarget(selection.target);
         return;
       }
@@ -2889,6 +2253,8 @@ function WorkspaceScreenContent({
     [
       createTerminal,
       createWorkspaceTab,
+      explorerSidebarPaneId,
+      isMobile,
       persistenceKey,
       replaceWorkspaceTabTarget,
       resolveNewAgentTabSetup,
@@ -4389,32 +3755,21 @@ function WorkspaceScreenContent({
     onAsk: askFirstTopicQuestion,
   });
   const [gitGraphIntentStore] = useState(createGitGraphNavigationIntentStore);
-  const [teamMessageJumpStore] = useState(createTeamMessageJumpStore);
+  const [topicMessageJumpStore] = useState(createTopicMessageJumpStore);
   useEffect(() => {
     if (persistenceKey === null) {
       gitGraphIntentStore.clear();
-      teamMessageJumpStore.clear();
+      topicMessageJumpStore.clear();
       return;
     }
     return () => {
       gitGraphIntentStore.clear();
-      teamMessageJumpStore.clear();
+      topicMessageJumpStore.clear();
     };
-  }, [gitGraphIntentStore, persistenceKey, teamMessageJumpStore]);
-  const {
-    handleOpenGitGraph,
-    handleFocusAttentionAgent,
-    handleOpenDirectoryAgent,
-    handleOpenDirectoryAgentBeside,
-    handleOpenProviderSubrun,
-  } = useWorkspaceTeamDirectoryActions({
-    serverId: normalizedServerId,
-    workspaceId: normalizedWorkspaceId,
+  }, [gitGraphIntentStore, persistenceKey, topicMessageJumpStore]);
+  const handleOpenGitGraph = useOpenWorkspaceGitGraph({
     persistenceKey,
     lastMainPaneId,
-    isTeamDirectoryOverlay,
-    hideTeamDirectory,
-    openInSidePane,
     gitGraphIntentStore,
     openWorkspaceTabFocused,
   });
@@ -4552,23 +3907,11 @@ function WorkspaceScreenContent({
     expanded: isExplorerSidebarShowing,
     onToggle: handleToggleExplorerSidebar,
   });
-  const workspaceHeaderAboveSplit = useMemo(
-    () => hasShellTeamWorkbench && !desktopFocusModeEnabled,
-    [desktopFocusModeEnabled, hasShellTeamWorkbench],
-  );
-  const showInlineWorkspaceScripts = useMemo(
-    () => !workspaceHeaderAboveSplit || !isTeamDirectoryOverlay,
-    [isTeamDirectoryOverlay, workspaceHeaderAboveSplit],
-  );
   const headerRight = useMemo(
     () => (
       <View style={styles.headerRight}>
-        {workspaceHeaderAboveSplit ? null : (
-          <PluginHeaderButtons serverId={normalizedServerId} workspaceId={normalizedWorkspaceId} />
-        )}
-        {showInlineWorkspaceScripts &&
-        workspaceDescriptor &&
-        workspaceDescriptor.scripts.length > 0 ? (
+        <PluginHeaderButtons serverId={normalizedServerId} workspaceId={normalizedWorkspaceId} />
+        {workspaceDescriptor && workspaceDescriptor.scripts.length > 0 ? (
           <WorkspaceScriptsButton
             actions={scriptActions}
             scripts={workspaceDescriptor.scripts}
@@ -4589,9 +3932,7 @@ function WorkspaceScreenContent({
         ) : null}
         {workspaceDirectory ? (
           <>
-            {workspaceHeaderAboveSplit ? null : (
-              <WorkspaceActions serverId={normalizedServerId} cwd={workspaceDirectory} />
-            )}
+            <WorkspaceActions serverId={normalizedServerId} cwd={workspaceDirectory} />
             {workspaceActionsInBar ? null : explorerControls.headerAction}
           </>
         ) : null}
@@ -4609,8 +3950,6 @@ function WorkspaceScreenContent({
       handleOpenUrlInBrowserTab,
       explorerControls.headerAction,
       workspaceActionsInBar,
-      showInlineWorkspaceScripts,
-      workspaceHeaderAboveSplit,
     ],
   );
 
@@ -4623,12 +3962,14 @@ function WorkspaceScreenContent({
     [createTerminalMutation.isPending, pendingTerminalCreateInput],
   );
   const showCreateBrowserTab = getIsElectron();
+  const supportsGitGraph = useHostFeature(normalizedServerId, "checkoutGitGraphV1");
   const newTabLauncher = useMemo<NewTabLauncher>(
     () => ({
       hasMainAgent: Boolean(mainAgentId),
       showChanges: isGitCheckout,
       showPullRequest: hasPullRequest,
       showBrowser: showCreateBrowserTab,
+      showGitGraph: isGitCheckout && supportsGitGraph,
       terminalDisabled: createTerminalDisabled,
       launch: launchWorkspaceTab,
     }),
@@ -4639,6 +3980,7 @@ function WorkspaceScreenContent({
       launchWorkspaceTab,
       mainAgentId,
       showCreateBrowserTab,
+      supportsGitGraph,
     ],
   );
   const focusedPaneIdOrUndefined = useMemo(() => focusedPaneId ?? undefined, [focusedPaneId]);
@@ -4647,58 +3989,6 @@ function WorkspaceScreenContent({
       `${WORKSPACE_FLOATING_PANEL_PORTAL_HOST_PREFIX}:${normalizedServerId}:${normalizedWorkspaceId}`,
     [normalizedServerId, normalizedWorkspaceId],
   );
-  const { modeAgentId, specialistTitle, isConversationInDirectory } = useWorkspaceTopicNavigation({
-    normalizedServerId,
-    normalizedWorkspaceId,
-    uiTabs,
-    isTopicWorkspace,
-    supportsTopicWorkbench,
-    compact: isMobile,
-    mainAgentId,
-    desktopFocusModeEnabled,
-    focusedPaneAgentId,
-    activeTabDescriptor,
-    isSpecialistTab,
-    onBackToMain,
-  });
-  const headerModeAgentId = useMemo(
-    () => (desktopFocusModeEnabled ? null : modeAgentId),
-    [desktopFocusModeEnabled, modeAgentId],
-  );
-  const modeTarget = useMemo(
-    () =>
-      headerModeAgentId
-        ? {
-            serverId: normalizedServerId,
-            workspaceId: normalizedWorkspaceId,
-            agentId: headerModeAgentId,
-          }
-        : undefined,
-    [headerModeAgentId, normalizedServerId, normalizedWorkspaceId],
-  );
-  const topicModeMenuItems = useMemo(
-    () => (modeTarget ? <TopicStreamWorkspaceMenuItems {...modeTarget} /> : null),
-    [modeTarget],
-  );
-  const topicStatus = useTopicHeaderMenuStatus({
-    enabled: isTopicWorkspaceHeader,
-    compact: isMobile,
-    serverId: normalizedServerId,
-    workspaceId: normalizedWorkspaceId,
-    client,
-    isConnected,
-    isRouteFocused,
-    topic: topicWorkspace?.topic,
-    workspaceDirectory,
-    isGitCheckout,
-    currentBranchName,
-    setupStatus: workspaceSetupStatus,
-    showWorkspaceSetup,
-    isCheckoutStatusLoading,
-    teamSummary,
-    onOpenGitGraph: handleOpenGitGraph,
-    onFocusAttentionAgent: handleFocusAttentionAgent,
-  });
   const headerMenuActions = useMemo(
     () => ({
       currentBranchName,
@@ -4723,9 +4013,6 @@ function WorkspaceScreenContent({
       onUpgradeToTopic,
     ],
   );
-  const createTabFromHeader = useStableEvent((paneId?: string) =>
-    handleCreateNewTab({ paneId: paneId ?? focusedPaneIdOrUndefined }),
-  );
   const compactHeaderScripts = useMemo(
     () => ({
       actions: scriptActions,
@@ -4742,104 +4029,36 @@ function WorkspaceScreenContent({
       handleOpenUrlInBrowserTab,
     ],
   );
-  const desktopMenuScope = useMemo(
-    () =>
-      workspaceHeaderAboveSplit
-        ? {
-            serverId: normalizedServerId,
-            workspaceId: normalizedWorkspaceId,
-            cwd: workspaceDirectory,
-            scripts: showInlineWorkspaceScripts
-              ? { ...compactHeaderScripts, scripts: getWorkspaceScripts(null) }
-              : compactHeaderScripts,
-          }
-        : undefined,
-    [
-      compactHeaderScripts,
-      normalizedServerId,
-      normalizedWorkspaceId,
-      workspaceDirectory,
-      showInlineWorkspaceScripts,
-      workspaceHeaderAboveSplit,
-    ],
+  const desktopHeaderMenu = useMemo(
+    () => (workspaceActionsInBar ? null : <WorkspaceHeaderMenuDesktop {...headerMenuActions} />),
+    [headerMenuActions, workspaceActionsInBar],
   );
-  const renderWorkspaceScreenHeader = useCallback(
-    (pane?: WorkspaceCompactHeaderActions["pane"]) => {
-      if (!showScreenHeader) return null;
-      const menu = (
-        <WorkspaceHeaderMenuDesktop
-          {...headerMenuActions}
-          topicStatus={topicStatus}
-          topicModeItems={topicModeMenuItems}
-          foldout={desktopMenuScope}
-          pane={isTopicWorkspace ? pane : undefined}
-          onCreateTab={
-            isTopicWorkspace &&
-            (workspaceHeaderAboveSplit || pane || !canRenderDesktopPaneSplits || topicWithoutTab)
-              ? createTabFromHeader
-              : undefined
-          }
-        />
-      );
-      const title = specialistTitle ?? (
+  const renderWorkspaceScreenHeader = useCallback(() => {
+    if (!showScreenHeader) return null;
+    const left = (
+      <>
+        <SidebarMenuToggle />
         <WorkspaceHeaderTitleBar
           isLoading={isWorkspaceHeaderLoading}
           title={workspaceHeaderTitle}
           subtitle={workspaceHeaderSubtitle}
           isSubtitleDistinct={isWorkspaceHeaderSubtitleDistinct}
           normalizedServerId={normalizedServerId}
-          menu={!hasShellTeamWorkbench && !workspaceActionsInBar ? menu : null}
+          menu={desktopHeaderMenu}
         />
-      );
-      const left = (
-        <>
-          <SidebarMenuToggle />
-          {hasShellTeamWorkbench ? (
-            <WorkspaceTopicHeaderLeading modeTarget={modeTarget}>
-              {title}
-            </WorkspaceTopicHeaderLeading>
-          ) : (
-            title
-          )}
-        </>
-      );
-      const right = (
-        <>
-          {headerRight}
-          {hasShellTeamWorkbench ? menu : null}
-        </>
-      );
-      return (
-        <ScreenHeader
-          testID={isTopicWorkspace ? "workspace-topic-header" : undefined}
-          left={left}
-          right={right}
-        />
-      );
-    },
-    [
-      canRenderDesktopPaneSplits,
-      desktopMenuScope,
-      createTabFromHeader,
-      hasShellTeamWorkbench,
-      headerMenuActions,
-      headerRight,
-      isTopicWorkspace,
-      isWorkspaceHeaderLoading,
-      isWorkspaceHeaderSubtitleDistinct,
-      modeTarget,
-      normalizedServerId,
-      showScreenHeader,
-      specialistTitle,
-      topicModeMenuItems,
-      topicStatus,
-      topicWithoutTab,
-      workspaceActionsInBar,
-      workspaceHeaderSubtitle,
-      workspaceHeaderTitle,
-      workspaceHeaderAboveSplit,
-    ],
-  );
+      </>
+    );
+    return <ScreenHeader left={left} right={headerRight} />;
+  }, [
+    desktopHeaderMenu,
+    headerRight,
+    isWorkspaceHeaderLoading,
+    isWorkspaceHeaderSubtitleDistinct,
+    normalizedServerId,
+    showScreenHeader,
+    workspaceHeaderSubtitle,
+    workspaceHeaderTitle,
+  ]);
   const renderWorkspaceTabSwitcher = useCallback(
     ({
       tabs: headerTabs,
@@ -4886,43 +4105,6 @@ function WorkspaceScreenContent({
       handleCloseTabById,
     ],
   );
-  const { agentId: directoryAgentId, providerSubagentId: directoryProviderSubagentId } =
-    getCompactDirectoryFocus(sheets, focusedPaneAgentId, focusedProviderSubagentId);
-  const handleCreateDirectoryConversation = useMemo(
-    () => (isTopicWorkspace && mainAgentId ? handleCreateDraftTab : undefined),
-    [handleCreateDraftTab, isTopicWorkspace, mainAgentId],
-  );
-  const compactTeamDirectory = useMemo(() => {
-    if (!isTopicWorkspace && !mainAgentId) return undefined;
-    return (close: () => void) => (
-      <CompactWorkspaceTeamDirectory
-        close={close}
-        serverId={normalizedServerId}
-        workspaceId={normalizedWorkspaceId}
-        mainAgentId={mainAgentId}
-        isTopicWorkspace={isTopicWorkspace}
-        focusedAgentId={directoryAgentId}
-        focusedProviderSubagentId={directoryProviderSubagentId}
-        onOpenAgent={handleOpenDirectoryAgent}
-        onOpenAgentBeside={handleOpenDirectoryAgentBeside}
-        onOpenProviderSubrun={handleOpenProviderSubrun}
-        onAskFirstQuestion={isTopicWorkspace ? askFirstTopicQuestion : undefined}
-        onCreateConversation={handleCreateDirectoryConversation}
-      />
-    );
-  }, [
-    askFirstTopicQuestion,
-    directoryAgentId,
-    directoryProviderSubagentId,
-    handleCreateDirectoryConversation,
-    handleOpenDirectoryAgent,
-    handleOpenDirectoryAgentBeside,
-    handleOpenProviderSubrun,
-    isTopicWorkspace,
-    mainAgentId,
-    normalizedServerId,
-    normalizedWorkspaceId,
-  ]);
   const compactConflictAction = useMemo(
     () => (
       <CompactWorkspaceRebaseConflictAction
@@ -4943,41 +4125,9 @@ function WorkspaceScreenContent({
       workspaceDirectory,
     ],
   );
-  const topicHeaderTabMenuActions = useMemo<WorkspaceHeaderTabMenuActions>(
-    () => ({
-      onCopyResumeCommand: handleCopyResumeCommand,
-      onCopyAgentId: handleCopyAgentId,
-      onCopyTerminalId: handleCopyTerminalId,
-      onCopyFilePath: handleCopyFilePath,
-      onReloadAgent: handleReloadAgent,
-      onRenameTab: handleRenameTab,
-      onCloseTab: handleCloseTabById,
-      onCloseTabsAbove: handleCloseTabsToLeftInPane,
-      onCloseTabsBelow: handleCloseTabsToRightInPane,
-      onCloseOtherTabs: handleCloseOtherTabsInPane,
-    }),
-    [
-      handleCloseOtherTabsInPane,
-      handleCloseTabById,
-      handleCloseTabsToLeftInPane,
-      handleCloseTabsToRightInPane,
-      handleCopyAgentId,
-      handleCopyFilePath,
-      handleCopyResumeCommand,
-      handleCopyTerminalId,
-      handleReloadAgent,
-      handleRenameTab,
-    ],
-  );
-  // Without a pane's tabs (above a split) the header carries workspace controls only: split panes
-  // keep their tab rails.
   const renderCompactWorkspaceHeader = useCallback(
     (paneTabs: WorkspaceCompactHeaderTabs | null, actionsOnly = false) => {
-      const tabSwitcher =
-        paneTabs && !isTopicWorkspace ? renderWorkspaceTabSwitcher(paneTabs) : null;
-      const topicMenuTabs = isTopicWorkspace
-        ? paneTabs?.tabs.filter((tab) => !isConversationInDirectory(tab))
-        : undefined;
+      const tabSwitcher = paneTabs ? renderWorkspaceTabSwitcher(paneTabs) : null;
       return (
         <CompactWorkspaceHeader
           headerVariant={actionsOnly ? "full" : "compact"}
@@ -4991,22 +4141,11 @@ function WorkspaceScreenContent({
           subtitle={workspaceHeaderSubtitle}
           isSubtitleDistinct={isWorkspaceHeaderSubtitleDistinct}
           serverId={normalizedServerId}
-          compactConflictAction={isTopicWorkspaceHeader ? null : compactConflictAction}
-          topicHeader={isTopicWorkspaceHeader}
-          showDirectoryToggle={!desktopFocusModeEnabled}
-          titleContent={specialistTitle}
-          modeTarget={modeTarget}
+          compactConflictAction={compactConflictAction}
         >
           <WorkspaceHeaderMenuMobile
             {...headerMenuActions}
             pane={paneTabs?.actions.pane}
-            topicStatus={isTopicWorkspaceHeader ? topicStatus : undefined}
-            topicModeItems={topicModeMenuItems}
-            tabs={topicMenuTabs}
-            activeTabKey={paneTabs?.activeTabKey}
-            onSelectTab={handleSelectSwitcherTab}
-            tabMenuActions={topicMenuTabs?.length ? topicHeaderTabMenuActions : undefined}
-            onCreateTab={isTopicWorkspace ? createTabFromHeader : undefined}
             onExitFocusMode={isFocusModeEnabled ? toggleFocusMode : undefined}
             normalizedServerId={normalizedServerId}
             normalizedWorkspaceId={normalizedWorkspaceId}
@@ -5022,33 +4161,22 @@ function WorkspaceScreenContent({
     [
       compactConflictAction,
       compactHeaderScripts,
-      createTabFromHeader,
       createTerminalDisabled,
-      desktopFocusModeEnabled,
       explorerControls.compactAction,
       explorerControls.inDesktopTitlebar,
       handleCreateBrowserTab,
       handleCreateTerminalWithProfile,
-      handleSelectSwitcherTab,
       headerMenuActions,
-      isConversationInDirectory,
       isFocusModeEnabled,
       isMobile,
       isRouteFocused,
-      isTopicWorkspace,
-      isTopicWorkspaceHeader,
       isWorkspaceHeaderLoading,
       isWorkspaceHeaderSubtitleDistinct,
-      modeTarget,
       normalizedServerId,
       normalizedWorkspaceId,
       renderWorkspaceTabSwitcher,
       showCreateBrowserTab,
-      specialistTitle,
       toggleFocusMode,
-      topicHeaderTabMenuActions,
-      topicModeMenuItems,
-      topicStatus,
       workspaceHeaderSubtitle,
       workspaceHeaderTitle,
     ],
@@ -5068,11 +4196,9 @@ function WorkspaceScreenContent({
   const { compactWorkspaceHeader, fullWorkspaceActions } = useMemo(
     () => ({
       compactWorkspaceHeader: renderCompactWorkspaceHeader(workspaceCompactHeaderTabs),
-      fullWorkspaceActions: isTopicWorkspaceHeader
-        ? null
-        : renderCompactWorkspaceHeader(workspaceCompactHeaderTabs, true),
+      fullWorkspaceActions: renderCompactWorkspaceHeader(workspaceCompactHeaderTabs, true),
     }),
-    [isTopicWorkspaceHeader, renderCompactWorkspaceHeader, workspaceCompactHeaderTabs],
+    [renderCompactWorkspaceHeader, workspaceCompactHeaderTabs],
   );
   // SplitContainer reserves the corner around its own compact headers; this is the column's.
   const centerColumnCompactHeader = useMemo(
@@ -5086,10 +4212,8 @@ function WorkspaceScreenContent({
     return (
       <SplitContainer
         layout={workspaceLayout}
-        workspaceHeaderAboveSplit={workspaceHeaderAboveSplit}
         renderMainHeader={renderWorkspaceScreenHeader}
         renderCompactHeader={renderCompactWorkspaceHeader}
-        isTabInTeamDirectory={isConversationInDirectory}
         focusModeEnabled={desktopFocusModeEnabled}
         onExitFocusMode={toggleFocusMode}
         workspaceKey={persistenceKey}
@@ -5127,9 +4251,7 @@ function WorkspaceScreenContent({
     canRenderDesktopPaneSplits,
     workspaceLayout,
     renderWorkspaceScreenHeader,
-    workspaceHeaderAboveSplit,
     renderCompactWorkspaceHeader,
-    isConversationInDirectory,
     persistenceKey,
     desktopFocusModeEnabled,
     toggleFocusMode,
@@ -5160,12 +4282,8 @@ function WorkspaceScreenContent({
     handleResizePaneSplit,
     handleReorderTabsInPane,
   ]);
-  const visibleDesktopTabRowItems = useMemo(
-    () => desktopTabRowItems.filter(({ tab }) => !isConversationInDirectory(tab)),
-    [desktopTabRowItems, isConversationInDirectory],
-  );
   const fallbackRailActions = useMemo(() => {
-    const visibleTabs = visibleDesktopTabRowItems.map(({ tab }) => tab);
+    const visibleTabs = desktopTabRowItems.map(({ tab }) => tab);
     return {
       closeLeft: (tabId: string) => handleCloseTabsToLeftInPane(tabId, visibleTabs),
       closeRight: (tabId: string) => handleCloseTabsToRightInPane(tabId, visibleTabs),
@@ -5175,16 +4293,10 @@ function WorkspaceScreenContent({
     handleCloseOtherTabsInPane,
     handleCloseTabsToLeftInPane,
     handleCloseTabsToRightInPane,
-    visibleDesktopTabRowItems,
+    desktopTabRowItems,
   ]);
-  const shouldShowFallbackRail = useMemo(
-    () =>
-      shouldRenderDesktopPaneFallback &&
-      (visibleDesktopTabRowItems.length > 0 || desktopTabRowItems.length === 0),
-    [desktopTabRowItems.length, shouldRenderDesktopPaneFallback, visibleDesktopTabRowItems.length],
-  );
   const desktopContent = desktopSplitContent ?? content;
-  const rendersDesktopSplitContent = !isMobile && desktopSplitContent !== null;
+  const rendersDesktopSplitContent = desktopSplitContent !== null;
 
   const workspacePanelTabIds = useMemo(
     () => [...uiTabs.map((tab) => tab.tabId), ...sheets.map((sheet) => sheet.tab.tabId)],
@@ -5230,36 +4342,6 @@ function WorkspaceScreenContent({
     />
   );
 
-  const standaloneHeaderPane = useMemo<WorkspaceCompactHeaderActions["pane"]>(() => {
-    if (!workspaceHeaderAboveSplit || !canRenderDesktopPaneSplits || !focusedPaneId)
-      return undefined;
-    return {
-      id: focusedPaneId,
-      maximized: false,
-      splitRight: () => handleCreateEmptySplit({ targetPaneId: focusedPaneId, position: "right" }),
-      splitDown: () => handleCreateEmptySplit({ targetPaneId: focusedPaneId, position: "bottom" }),
-    };
-  }, [
-    canRenderDesktopPaneSplits,
-    focusedPaneId,
-    handleCreateEmptySplit,
-    workspaceHeaderAboveSplit,
-  ]);
-  const desktopHeaderPlacement = useMemo(
-    () => ({
-      standalone: workspaceHeaderAboveSplit
-        ? renderWorkspaceScreenHeader(standaloneHeaderPane)
-        : null,
-      full: workspaceHeaderAboveSplit ? null : renderWorkspaceScreenHeader(),
-      compact: workspaceHeaderAboveSplit ? null : centerColumnCompactHeader,
-    }),
-    [
-      centerColumnCompactHeader,
-      renderWorkspaceScreenHeader,
-      standaloneHeaderPane,
-      workspaceHeaderAboveSplit,
-    ],
-  );
   // Compact sheets escape to the app overlay host, above both sidebars.
   const workspaceCenterColumn = isMobile ? (
     <View style={styles.centerColumn}>
@@ -5285,19 +4367,18 @@ function WorkspaceScreenContent({
       explorerOpen={isExplorerSidebarShowing}
       focusModeEnabled={desktopFocusModeEnabled}
     >
-      {desktopHeaderPlacement.standalone}
       {rendersDesktopSplitContent ? null : (
-        <AdaptiveWorkspaceChrome compactHeader={desktopHeaderPlacement.compact}>
+        <AdaptiveWorkspaceChrome compactHeader={centerColumnCompactHeader}>
           {fullWorkspaceActions}
-          {desktopHeaderPlacement.full}
+          {renderWorkspaceScreenHeader()}
 
-          {shouldShowFallbackRail ? (
+          {shouldRenderDesktopPaneFallback ? (
             <NewTabLauncherProvider value={newTabLauncher}>
               <WorkspaceDesktopTabsRow
                 paneId={focusedPaneIdOrUndefined}
                 ownsKeyboardShortcuts={false}
                 isFocused={isRouteFocused}
-                tabs={visibleDesktopTabRowItems}
+                tabs={desktopTabRowItems}
                 normalizedServerId={normalizedServerId}
                 normalizedWorkspaceId={normalizedWorkspaceId}
                 setHoveredCloseTabKey={setHoveredCloseTabKey}
@@ -5321,27 +4402,11 @@ function WorkspaceScreenContent({
           ) : null}
         </AdaptiveWorkspaceChrome>
       )}
-      <View style={styles.centerContent} onLayout={onCenterColumnLayout}>
+      <View style={styles.centerContent}>
         {topicQuestionResume}
-        <WorkspaceDesktopBody
-          focusModeEnabled={desktopFocusModeEnabled}
-          isTeamDirectoryOverlay={isTeamDirectoryOverlay}
-          hideLabel={t("topicWorkbench.directory.hide")}
-          serverId={normalizedServerId}
-          workspaceId={normalizedWorkspaceId}
-          mainAgentId={mainAgentId}
-          isTopicWorkspace={isTopicWorkspace}
-          focusedAgentId={focusedPaneAgentId}
-          focusedProviderSubagentId={focusedProviderSubagentId}
-          onHideDirectory={hideTeamDirectory}
-          onOpenAgent={handleOpenDirectoryAgent}
-          onOpenAgentBeside={handleOpenDirectoryAgentBeside}
-          onOpenProviderSubrun={handleOpenProviderSubrun}
-          onAskFirstQuestion={askFirstTopicQuestion}
-          onCreateConversation={handleCreateDirectoryConversation}
-          topicEmptyContent={topicEmptyContent}
-          desktopContent={desktopContent}
-        />
+        <TopicEmptyContentContext value={topicEmptyContent}>
+          {desktopContent}
+        </TopicEmptyContentContext>
       </View>
     </DesktopCenterColumnChrome>
   );
@@ -5474,12 +4539,6 @@ function WorkspaceScreenContent({
           workspaceId={normalizedWorkspaceId}
           isRouteFocused={isRouteFocused}
         />
-        <TopicWorkspaceExplorerActions
-          topicHeader={isTopicWorkspaceHeader}
-          isRouteFocused={isRouteFocused}
-          isCompact={isMobile}
-          explorerAction={explorerControls.compactAction}
-        />
         <WorkspacePanelSurface
           launcher={newTabLauncher}
           workspaceKey={workspacePanelKey}
@@ -5523,52 +4582,12 @@ function WorkspaceScreenContent({
     </RenderProfile>
   );
 
-  const renderedHeaderModeAgentId = useMemo(
-    () => (isMobile && !compactHeaderLayout.header ? null : headerModeAgentId),
-    [compactHeaderLayout.header, headerModeAgentId, isMobile],
-  );
-  const mainToolbarFallback = useMemo(
-    () =>
-      selectMainToolbarFallback({
-        mainAgentId,
-        layout: workspaceLayout,
-        tabs: uiTabs,
-        focusedPaneOnly: syncFocusedPaneOnly,
-        explorerPaneId: explorerSidebarPaneId,
-        explorerVisible: isExplorerSidebarShowing && !desktopFocusModeEnabled,
-      }),
-    [
-      desktopFocusModeEnabled,
-      explorerSidebarPaneId,
-      isExplorerSidebarShowing,
-      mainAgentId,
-      syncFocusedPaneOnly,
-      uiTabs,
-      workspaceLayout,
-    ],
-  );
-  const workspaceWithHeaderMode = (
-    <TopicStreamModeHeaderProvider
-      serverId={normalizedServerId}
-      workspaceId={normalizedWorkspaceId}
-      agentId={renderedHeaderModeAgentId}
-      paneFallback={mainToolbarFallback}
-    >
-      {renderedWorkspaceScreen}
-    </TopicStreamModeHeaderProvider>
-  );
-  const mobileTeamDirectory = useMemo(
-    () => (isMobile ? compactTeamDirectory : undefined),
-    [compactTeamDirectory, isMobile],
-  );
   const workspaceShell = (
     <WorkspaceShellProviders
       persistenceKey={persistenceKey}
       sheetPaneHost={sheetPaneHost}
       mainTabContext={mainTabContext}
-      teamDirectoryShellValue={teamDirectoryShellValue}
-      compactTeamDirectory={mobileTeamDirectory}
-      teamMessageJumpStore={teamMessageJumpStore}
+      topicMessageJumpStore={topicMessageJumpStore}
       gitGraphIntentStore={gitGraphIntentStore}
       workspaceDescriptor={workspaceDescriptor}
       client={client}
@@ -5577,7 +4596,7 @@ function WorkspaceScreenContent({
       openMarkdownPath={openMarkdownPath}
       toast={toast}
     >
-      {workspaceWithHeaderMode}
+      {renderedWorkspaceScreen}
     </WorkspaceShellProviders>
   );
   return (
@@ -5746,33 +4765,6 @@ const styles = StyleSheet.create((theme) => ({
   centerContent: {
     flex: 1,
     minHeight: 0,
-  },
-  focusDirectoryToolbar: {
-    alignItems: "flex-start",
-    justifyContent: "center",
-    paddingHorizontal: theme.spacing[2],
-  },
-  workspaceBodyRow: {
-    flex: 1,
-    flexDirection: "row",
-    minWidth: 0,
-    minHeight: 0,
-    position: "relative",
-  },
-  teamDirectoryOverlayBackdrop: {
-    position: "absolute",
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    zIndex: 3,
-  },
-  workspaceMainArea: {
-    flex: 1,
-    minWidth: 0,
-    minHeight: 0,
-    backgroundColor: theme.colors.surface0,
-    position: "relative",
   },
   tab: {
     paddingHorizontal: theme.spacing[3],

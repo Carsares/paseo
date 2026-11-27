@@ -43,6 +43,7 @@ export interface CommandCenterSectionsInput {
   /** The open workspace's result ID. Recent workspaces leaves it out: the user is already there. */
   currentWorkspaceId: string | null;
   contributions: readonly CommandCenterContribution[];
+  pending?: readonly CommandCenterContribution[];
   files: readonly CommandCenterFileResult[];
   titles: CommandCenterSectionTitles;
 }
@@ -105,8 +106,9 @@ export function buildCommandCenterSections(
   switch (input.tab) {
     case "all": {
       const actions = buildContributionSections(input.contributions, input.query);
-      if (!input.query.trim()) return [recentWorkspacesSection(input), ...actions];
-      return [...actions, workspacesSection(input), filesSection(input)];
+      const pending = buildContributionSections(input.pending ?? [], input.query);
+      if (!input.query.trim()) return [recentWorkspacesSection(input), ...pending, ...actions];
+      return [...actions, ...pending, workspacesSection(input), filesSection(input)];
     }
     case "workspaces":
       return [workspacesSection(input)];

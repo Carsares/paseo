@@ -1,7 +1,7 @@
 import { DaemonConnectionError, type DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useSessionStore, type Agent } from "@/stores/session-store";
-import { deriveWorkspaceHierarchyTabState } from "./main-control-tree/select-tree";
+import { deriveWorkspaceHierarchyTabState } from "./workspace-root-agent";
 import { WORKSPACE_MAIN_ROLE, WORKSPACE_ROLE_LABEL } from "@getpaseo/protocol/agent-labels";
 import {
   canMoveSubagentToWorkspace,

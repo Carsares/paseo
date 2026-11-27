@@ -12,9 +12,8 @@ import { StatusBadge } from "@/components/ui/status-badge";
 import { useFetchQuery } from "@/data/query";
 import { useAppActivelyVisible } from "@/hooks/use-app-visible";
 import { useHostFeature } from "@/runtime/host-features";
-import { deriveTopicHeaderGitStatus } from "./model";
 
-export const EMPTY_REPOS: CheckoutGitRepo[] = [];
+const EMPTY_REPOS: CheckoutGitRepo[] = [];
 const CONFLICT_REFRESH_MS = 10_000;
 
 const ThemedAlertTriangle = withUnistyles(AlertTriangle, (theme) => ({
@@ -36,32 +35,34 @@ interface TopicHeaderGitSource {
   client: Pick<DaemonClient, "checkoutGitReposDiscover"> | null;
 }
 
-export function useTopicHeaderGitRepos(
-  { serverId, client, isConnected, isRouteFocused, workspaceDirectory }: TopicHeaderGitSource,
-  purpose: "summary" | "compact-conflict" = "summary",
-) {
+function useConflictRepos({
+  serverId,
+  client,
+  isConnected,
+  isRouteFocused,
+  workspaceDirectory,
+}: TopicHeaderGitSource) {
   // COMPAT(checkoutGitMultiRepoV1): added in v0.18.0, remove after 2027-06-01 once daemon floor >= v0.18.0.
   const supportsMultiRepo = useHostFeature(serverId, "checkoutGitMultiRepoV1");
   const active = useRetainedPanelActive();
-  const watchConflicts = purpose === "compact-conflict";
   const enabled = Boolean(
     active && isRouteFocused && isConnected && client && workspaceDirectory && supportsMultiRepo,
   );
   const query = useFetchQuery({
-    queryKey: ["topic-header-git-repos", serverId, workspaceDirectory, purpose],
+    queryKey: ["topic-header-git-repos", serverId, workspaceDirectory, "compact-conflict"],
     enabled,
     dataShape: "list",
-    staleTimeMs: watchConflicts ? 0 : 30_000,
+    staleTimeMs: 0,
     // Checkout status pushes don't report per-repository operation state.
-    refetchInterval: watchConflicts && enabled ? CONFLICT_REFRESH_MS : false,
+    refetchInterval: enabled ? CONFLICT_REFRESH_MS : false,
     retry: false,
     queryFn: async () => {
       if (!client || !workspaceDirectory) return EMPTY_REPOS;
-      const result = await client.checkoutGitReposDiscover(
-        watchConflicts
-          ? { cwd: workspaceDirectory, maxDepth: 2, includeWorktrees: true }
-          : { cwd: workspaceDirectory },
-      );
+      const result = await client.checkoutGitReposDiscover({
+        cwd: workspaceDirectory,
+        maxDepth: 2,
+        includeWorktrees: true,
+      });
       if (result.error) throw new Error(result.error);
       return result.repos ?? EMPTY_REPOS;
     },
@@ -82,25 +83,19 @@ export function CompactWorkspaceRebaseConflictAction({
   const supportsGitGraph = useHostFeature(source.serverId, "checkoutGitGraphV1");
   const enabled = supportsRebase && supportsStaging && supportsGitGraph && source.isConnected;
   const appActive = useAppActivelyVisible();
-  const { query: repos, supportsMultiRepo } = useTopicHeaderGitRepos(
-    { ...source, isRouteFocused: enabled && appActive && source.isRouteFocused },
-    "compact-conflict",
-  );
-  const discoveredRepos = repos.isPlaceholderData ? EMPTY_REPOS : (repos.data ?? EMPTY_REPOS);
-  const git = deriveTopicHeaderGitStatus({
-    workspaceDirectory: source.workspaceDirectory,
-    isGitCheckout: false,
-    currentBranchName: null,
-    discoveredRepos,
-    supportsGitGraph,
+  const { query: repos, supportsMultiRepo } = useConflictRepos({
+    ...source,
+    isRouteFocused: enabled && appActive && source.isRouteFocused,
   });
-  const repoRoot = git.kind === "rebase_conflict" ? git.conflictRepoRoot : null;
+  const discoveredRepos = repos.isPlaceholderData ? EMPTY_REPOS : (repos.data ?? EMPTY_REPOS);
+  const conflicts = discoveredRepos.filter((repo) => repo.operationState === "rebase_paused");
+  const repoRoot = conflicts[0]?.repoRoot;
   const openConflict = useCallback(() => {
     if (repoRoot) onOpenGitGraph(repoRoot);
   }, [onOpenGitGraph, repoRoot]);
-  if (!enabled || !supportsMultiRepo || git.kind !== "rebase_conflict" || !repoRoot) return null;
+  if (!enabled || !supportsMultiRepo || !repoRoot) return null;
 
-  const badgeLabel = getRebaseConflictLabel(git.conflictCount, t);
+  const badgeLabel = getRebaseConflictLabel(conflicts.length, t);
   const label = t("topicWorkbench.header.gitOpenConflict");
   return (
     <HeaderToggleButton

@@ -26,20 +26,17 @@ import { submitActiveTopicReply, TopicDecisionStaleQuestionError } from "./submi
 import { PaneProvider, type PaneContextValue } from "@/panels/pane-context";
 import { encodeImages } from "@/utils/encode-images";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
-import { createWorkspaceSheetStack } from "@/screens/workspace/sheet-pane/stack";
 import { useDraftStore } from "@/stores/draft-store";
 import { useSessionStore } from "@/stores/session-store";
-import { useTeamDirectoryViewStore } from "@/stores/team-directory-view-store";
 import {
   buildTopicAgentKey,
   buildTopicReplyDraftKey,
   useTopicStreamViewStore,
 } from "@/stores/topic-stream-view-store";
 import {
-  createTeamMessageJumpStore,
-  TeamMessageJumpProvider,
-} from "@/subagents/team-directory/message-jump-store";
-import { TeamDirectoryShellProvider } from "@/subagents/team-directory/shell-context";
+  createTopicMessageJumpStore,
+  TopicMessageJumpProvider,
+} from "@/agent-stream/topic-message-jump-store";
 import { workspaceTopicReadQueryKey } from "@/topic-read/queries";
 import {
   applyTopicAnchorToCache,
@@ -52,6 +49,11 @@ import {
   TopicStreamList,
   useTopicStreamMarkAllRead,
 } from "./topic-stream-list";
+
+vi.mock("expo-router/react-navigation", async () => {
+  const { createContext } = await import("react");
+  return { NavigationContext: createContext(null), NavigationRouteContext: createContext(null) };
+});
 
 vi.mock("react-i18next", async (original) => ({
   ...(await original<typeof import("react-i18next")>()),
@@ -203,22 +205,6 @@ function makeStreamItems(): StreamItem[] {
   ];
 }
 
-function makeTeamDirectoryShellValue(
-  toggleDirectory: () => void,
-  overrides?: {
-    isOwnedByWorkspaceShell?: boolean;
-    isDirectoryVisible?: boolean;
-    openDirectory?: () => void;
-  },
-) {
-  return {
-    isOwnedByWorkspaceShell: overrides?.isOwnedByWorkspaceShell ?? true,
-    isDirectoryVisible: overrides?.isDirectoryVisible ?? false,
-    toggleDirectory,
-    ...(overrides?.openDirectory ? { openDirectory: overrides.openDirectory } : {}),
-  };
-}
-
 function makePaneContextValue(): PaneContextValue {
   return {
     host: "main",
@@ -239,7 +225,6 @@ function makePaneContextValue(): PaneContextValue {
 describe("TopicStreamList & read-watermark integration", () => {
   beforeEach(() => {
     mockIsCompactFormFactor = false;
-    useTeamDirectoryViewStore.setState({ activeTab: "agents" });
     useTopicStreamViewStore.setState({
       viewModeByAgentKey: {},
       unreadOnlyByAgentKey: {},
@@ -560,7 +545,10 @@ describe("TopicStreamList & read-watermark integration", () => {
     seedSession({ supportsTopicThreads: true, supportsTopicReadState: true });
     const agentKey = buildTopicAgentKey(SERVER_ID, MAIN_AGENT_ID);
     useTopicStreamViewStore.getState().setUnreadOnly(agentKey, true);
-    useTopicStreamViewStore.getState().requestScrollToTopic(agentKey, "msg:m-1", true);
+    useTopicStreamViewStore.getState().requestScrollToTopic(agentKey, "msg:m-1", true, {
+      workspaceId: WORKSPACE_ID,
+      attention: { kind: "reply", itemId: "a-1" },
+    });
 
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
@@ -973,55 +961,57 @@ describe("TopicStreamList & read-watermark integration", () => {
     expect(result.current.totalUnreadTopics).toBeGreaterThan(0);
   });
 
-  it("submits per-workspace observed watermark snapshot in clearSidebarAttention without calling blind clearAgentAttention on topic main", async () => {
+  it("marks only a captured topic conclusion and never clears a permission or unlocated row", async () => {
     seedSession({
       supportsTopicThreads: true,
       supportsTopicReadState: true,
       requiresAttention: true,
     });
-    const markAllWorkspaceTopicsRead = vi.fn().mockResolvedValue({ snapshots: [], error: null });
+    const markWorkspaceTopicRead = vi.fn().mockResolvedValue({ snapshot: null, error: null });
     const clearAgentAttention = vi.fn().mockResolvedValue(undefined);
+    const respondToPermission = vi.fn();
     vi.spyOn(getHostRuntimeStore(), "getSnapshot").mockReturnValue({
       connectionStatus: "online",
-      client: { markAllWorkspaceTopicsRead, clearAgentAttention },
+      client: { markWorkspaceTopicRead, clearAgentAttention, respondToPermission },
     } as never);
 
+    const base = {
+      serverId: SERVER_ID,
+      workspaceId: WORKSPACE_ID,
+      workspaceKey: `${SERVER_ID}:${WORKSPACE_ID}`,
+      agentId: MAIN_AGENT_ID,
+      title: "Main Control",
+      workspaceName: "Topic WS",
+      projectName: "Paseo",
+      timestampMs: 8_000,
+    };
+    const conclusion = {
+      ...base,
+      kind: "finished" as const,
+      topic: {
+        topicKey: "msg:m-1",
+        itemId: "a-1",
+        epoch: "ep-1",
+        markRead: { seq: 2, timestampMs: 0, fallbackItemIds: ["a-1"] },
+      },
+    };
     await clearSidebarAttention([
-      {
-        kind: "finished",
-        serverId: SERVER_ID,
-        workspaceId: WORKSPACE_ID,
-        workspaceKey: `${SERVER_ID}:${WORKSPACE_ID}`,
-        agentId: MAIN_AGENT_ID,
-        title: "Main Control",
-        workspaceName: "Topic WS",
-        projectName: "Paseo",
-        timestampMs: 8_000,
-      },
-      {
-        kind: "permission",
-        serverId: SERVER_ID,
-        workspaceId: WORKSPACE_ID,
-        workspaceKey: `${SERVER_ID}:${WORKSPACE_ID}`,
-        agentId: "perm-agent",
-        title: "Needs approval",
-        workspaceName: "Topic WS",
-        projectName: "Paseo",
-        timestampMs: 9_000,
-      },
+      conclusion,
+      conclusion,
+      { ...base, kind: "finished", navigationOnly: true },
+      { ...base, kind: "permission", agentId: "perm-agent" },
     ]);
 
-    expect(markAllWorkspaceTopicsRead).toHaveBeenCalledTimes(1);
-    expect(markAllWorkspaceTopicsRead).toHaveBeenCalledWith(
-      expect.objectContaining({
-        workspaceId: WORKSPACE_ID,
-        mainAgentId: MAIN_AGENT_ID,
-        epoch: "ep-1",
-        maxSeq: 10,
-        maxTimestampMs: 8_000,
-      }),
-    );
+    expect(markWorkspaceTopicRead).toHaveBeenCalledExactlyOnceWith({
+      workspaceId: WORKSPACE_ID,
+      mainAgentId: MAIN_AGENT_ID,
+      topicKey: "msg:m-1",
+      mode: "read",
+      epoch: "ep-1",
+      seq: 2,
+    });
     expect(clearAgentAttention).not.toHaveBeenCalled();
+    expect(respondToPermission).not.toHaveBeenCalled();
   });
 
   it("forwards attachments on compact topic replies via workspace.topic.reply and via quoted send on legacy hosts", async () => {
@@ -1246,7 +1236,7 @@ describe("TopicStreamList & read-watermark integration", () => {
     const fetchTimeline = vi
       .spyOn(getHostRuntimeStore(), "fetchAgentTimeline")
       .mockRejectedValue(new Error("Connection dropped"));
-    const jumps = createTeamMessageJumpStore();
+    const jumps = createTopicMessageJumpStore();
     const requestId = jumps.requestJump({
       serverId: SERVER_ID,
       agentId: MAIN_AGENT_ID,
@@ -1259,7 +1249,7 @@ describe("TopicStreamList & read-watermark integration", () => {
     render(
       <QueryClientProvider client={new QueryClient()}>
         <PaneProvider value={makePaneContextValue()}>
-          <TeamMessageJumpProvider store={jumps}>
+          <TopicMessageJumpProvider store={jumps}>
             <TopicStreamList
               serverId={SERVER_ID}
               workspaceId={WORKSPACE_ID}
@@ -1270,7 +1260,7 @@ describe("TopicStreamList & read-watermark integration", () => {
               isTurnActive={false}
               isPaneFocused={true}
             />
-          </TeamMessageJumpProvider>
+          </TopicMessageJumpProvider>
         </PaneProvider>
       </QueryClientProvider>,
     );
@@ -1722,6 +1712,7 @@ describe("TopicStreamList & read-watermark integration", () => {
     });
     const gen1 = "11111111-1111-4111-8111-111111111111";
     const gen2 = "22222222-2222-4222-8222-222222222222";
+    const markWorkspaceTopicRead = vi.fn();
     const updatedTask = {
       taskId: "T-stale",
       title: "Stale question test",
@@ -1761,7 +1752,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       });
     vi.spyOn(getHostRuntimeStore(), "getSnapshot").mockReturnValue({
       connectionStatus: "online",
-      client: { decideWorkspaceTopic },
+      client: { decideWorkspaceTopic, markWorkspaceTopicRead },
     } as never);
 
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -1806,6 +1797,19 @@ describe("TopicStreamList & read-watermark integration", () => {
         </PaneProvider>
       </QueryClientProvider>,
     );
+
+    const pending = within(screen.getByTestId("topic-stream-pending-attention"));
+    fireEvent.click(pending.getByRole("button", { name: /Original question v1/ }));
+    const agentKey = buildTopicAgentKey(SERVER_ID, MAIN_AGENT_ID);
+    expect(useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey]).toMatchObject(
+      {
+        workspaceId: WORKSPACE_ID,
+        topicKey: "task:T-stale",
+        attention: { kind: "blocking_question", taskId: "T-stale", generation: gen1 },
+      },
+    );
+    expect(decideWorkspaceTopic).not.toHaveBeenCalled();
+    expect(markWorkspaceTopicRead).not.toHaveBeenCalled();
 
     const input = screen.getByTestId("topic-decision-input-task:T-stale");
     fireEvent.change(input, { target: { value: "My draft decision" } });
@@ -1882,7 +1886,7 @@ describe("TopicStreamList & read-watermark integration", () => {
     );
   });
 
-  it("keeps sibling tasks under one rootMessageId distinct in scroll matching and routes legacy unbound DurableItem to standalone approval view", () => {
+  it("keeps sibling tasks under one rootMessageId distinct in scroll matching and renders the legacy approval only on its owning card", () => {
     seedSession({
       supportsTopicThreads: true,
       supportsTopicReadState: true,
@@ -1967,23 +1971,19 @@ describe("TopicStreamList & read-watermark integration", () => {
       ],
     });
 
-    const toggleDirectory = vi.fn();
-
     render(
       <QueryClientProvider client={qc}>
         <PaneProvider value={makePaneContextValue()}>
-          <TeamDirectoryShellProvider value={makeTeamDirectoryShellValue(toggleDirectory)}>
-            <TopicStreamList
-              serverId={SERVER_ID}
-              workspaceId={WORKSPACE_ID}
-              mainAgentId={MAIN_AGENT_ID}
-              streamItems={[]}
-              streamHead={[]}
-              pendingPermissions={[]}
-              isTurnActive={false}
-              isPaneFocused={true}
-            />
-          </TeamDirectoryShellProvider>
+          <TopicStreamList
+            serverId={SERVER_ID}
+            workspaceId={WORKSPACE_ID}
+            mainAgentId={MAIN_AGENT_ID}
+            streamItems={[]}
+            streamHead={[]}
+            pendingPermissions={[]}
+            isTurnActive={false}
+            isPaneFocused={true}
+          />
         </PaneProvider>
       </QueryClientProvider>,
     );
@@ -1992,12 +1992,13 @@ describe("TopicStreamList & read-watermark integration", () => {
     expect(screen.getByTestId("topic-thread-card-task:T-A")).toBeTruthy();
     expect(screen.getByTestId("topic-thread-card-task:T-B")).toBeTruthy();
 
-    // Legacy unbound DurableItem on task:T-A does NOT render in-card topic decide buttons;
-    // clicking its redirect button opens the Team Directory on the "todos" approval tab.
-    expect(screen.queryByTestId("topic-decision-action-approve-task:T-A")).toBeNull();
-    fireEvent.click(screen.getByTestId("topic-decision-open-standalone-task:T-A"));
-    expect(useTeamDirectoryViewStore.getState().activeTab).toBe("todos");
-    expect(toggleDirectory).toHaveBeenCalledTimes(1);
+    const first = within(screen.getByTestId("topic-thread-card-task:T-A"));
+    const second = within(screen.getByTestId("topic-thread-card-task:T-B"));
+    expect(first.getByTestId("topic-decision-slot-task:T-A").textContent).toContain(
+      "Legacy unbound acceptance",
+    );
+    expect(second.queryByTestId("topic-decision-slot-task:T-B")).toBeNull();
+    expect(first.queryByTestId("topic-decision-note-input-task:T-A")).toBeNull();
     expect(decideWorkspaceTopic).not.toHaveBeenCalled();
 
     // Scroll matching with explicit taskId never collides with sibling sharing rootMessageId.
@@ -2161,34 +2162,43 @@ describe("TopicStreamList & read-watermark integration", () => {
     });
   });
 
-  it("opens a reachable standalone approval sheet/panel in compact mode for a Main Control sourced unbound DurableItem", () => {
+  it("submits a legacy decision from its compact card using the durable item identity", async () => {
     mockIsCompactFormFactor = true;
     seedSession({
       supportsTopicThreads: true,
       supportsTopicReadState: true,
       supportsTaskLedger: true,
       supportsButlerV1: true,
+      supportsDurableItems: true,
     });
     const decideWorkspaceTopic = vi.fn();
+    const decideWorkspaceDurableItem = vi.fn(() => Promise.withResolvers<never>().promise);
+    const item = {
+      workspaceId: WORKSPACE_ID,
+      requestId: "dur-main-unbound",
+      sourceAgentId: MAIN_AGENT_ID,
+      sourceTurnId: "turn-main-1",
+      kind: "decision",
+      title: "Main control unbound decision",
+      evidence: [],
+      createdAt: "2026-06-01T00:01:00.000Z",
+      revision: 1,
+      status: "pending",
+    } satisfies WorkspaceDurableItem;
+    const listWorkspaceDurableItems = vi.fn(async () => ({
+      requestId: "durable-list",
+      items: [item],
+      nextCursor: null,
+      error: null,
+    }));
     vi.spyOn(getHostRuntimeStore(), "getSnapshot").mockReturnValue({
       connectionStatus: "online",
-      client: { decideWorkspaceTopic },
+      client: { decideWorkspaceTopic, decideWorkspaceDurableItem, listWorkspaceDurableItems },
     } as never);
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    qc.setQueryData<WorkspaceDurableItem[]>(durableItemsQueryKey(SERVER_ID, WORKSPACE_ID), [
-      {
-        workspaceId: WORKSPACE_ID,
-        requestId: "dur-main-unbound",
-        sourceAgentId: MAIN_AGENT_ID,
-        sourceTurnId: "turn-main-1",
-        kind: "decision",
-        title: "Main control unbound decision",
-        evidence: [],
-        createdAt: "2026-06-01T00:01:00.000Z",
-        revision: 1,
-        status: "pending",
-      },
-    ]);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    qc.setQueryData(durableItemsQueryKey(SERVER_ID, WORKSPACE_ID), [item]);
     applyWorkspaceTasksUpdateToCache(qc, SERVER_ID, {
       workspaceId: WORKSPACE_ID,
       tasks: [
@@ -2206,78 +2216,39 @@ describe("TopicStreamList & read-watermark integration", () => {
       ],
     });
 
-    // 1) Compact shell with WorkspaceSheetStack opener (real WorkspaceScreen compact path):
-    // clicking opens the "team" sheet page on the stack and selects the "todos" approval tab.
-    const sheetStack = createWorkspaceSheetStack();
-    const openCompactSheet = vi.fn(() => {
-      sheetStack.push({
-        key: "team",
-        title: "Team",
-        render: () => null,
-      });
-    });
-    const toggleDirectory = vi.fn();
-    const firstRender = render(
-      <QueryClientProvider client={qc}>
-        <PaneProvider value={makePaneContextValue()}>
-          <TeamDirectoryShellProvider
-            value={makeTeamDirectoryShellValue(toggleDirectory, {
-              isOwnedByWorkspaceShell: false,
-              isDirectoryVisible: false,
-              openDirectory: openCompactSheet,
-            })}
-          >
-            <TopicStreamList
-              serverId={SERVER_ID}
-              workspaceId={WORKSPACE_ID}
-              mainAgentId={MAIN_AGENT_ID}
-              streamItems={makeStreamItems()}
-              streamHead={[]}
-              pendingPermissions={[]}
-              isTurnActive={false}
-              isPaneFocused={true}
-            />
-          </TeamDirectoryShellProvider>
-        </PaneProvider>
-      </QueryClientProvider>,
-    );
-
-    fireEvent.click(screen.getByTestId("topic-decision-open-standalone-task:T-main"));
-    expect(useTeamDirectoryViewStore.getState().activeTab).toBe("todos");
-    expect(openCompactSheet).toHaveBeenCalledTimes(1);
-    expect(sheetStack.getSnapshot().map((entry) => entry.key)).toEqual(["page:team"]);
-    expect(decideWorkspaceTopic).not.toHaveBeenCalled();
-
-    // 2) Compact host without openDirectory falls back to toggleDirectory when source === main.
-    firstRender.unmount();
-    useTeamDirectoryViewStore.setState({ activeTab: "agents" });
     render(
       <QueryClientProvider client={qc}>
         <PaneProvider value={makePaneContextValue()}>
-          <TeamDirectoryShellProvider
-            value={makeTeamDirectoryShellValue(toggleDirectory, {
-              isOwnedByWorkspaceShell: false,
-              isDirectoryVisible: false,
-            })}
-          >
-            <TopicStreamList
-              serverId={SERVER_ID}
-              workspaceId={WORKSPACE_ID}
-              mainAgentId={MAIN_AGENT_ID}
-              streamItems={makeStreamItems()}
-              streamHead={[]}
-              pendingPermissions={[]}
-              isTurnActive={false}
-              isPaneFocused={true}
-            />
-          </TeamDirectoryShellProvider>
+          <TopicStreamList
+            serverId={SERVER_ID}
+            workspaceId={WORKSPACE_ID}
+            mainAgentId={MAIN_AGENT_ID}
+            streamItems={makeStreamItems()}
+            streamHead={[]}
+            pendingPermissions={[]}
+            isTurnActive={false}
+            isPaneFocused={true}
+          />
         </PaneProvider>
       </QueryClientProvider>,
     );
 
-    fireEvent.click(screen.getByTestId("topic-decision-open-standalone-task:T-main"));
-    expect(useTeamDirectoryViewStore.getState().activeTab).toBe("todos");
-    expect(toggleDirectory).toHaveBeenCalledTimes(1);
+    const slot = within(screen.getByTestId("topic-decision-slot-task:T-main"));
+    expect(slot.getByText("Main control unbound decision")).toBeTruthy();
+    const approve = slot.getByTestId<HTMLButtonElement>(
+      "topic-decision-action-approve-task:T-main",
+    );
+    await vi.waitFor(() => expect(approve.disabled).toBe(false));
+    fireEvent.click(approve);
+    await vi.waitFor(() =>
+      expect(decideWorkspaceDurableItem).toHaveBeenCalledExactlyOnceWith({
+        workspaceId: WORKSPACE_ID,
+        durableItemRequestId: "dur-main-unbound",
+        expectedRevision: 1,
+        decision: "approve",
+      }),
+    );
+    expect(slot.queryByTestId("topic-decision-note-input-task:T-main")).toBeNull();
     expect(decideWorkspaceTopic).not.toHaveBeenCalled();
   });
 

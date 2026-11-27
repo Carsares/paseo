@@ -23,6 +23,7 @@ import { PermissionResponseAdmissionError } from "../agent/permission-response.j
 import { DurableItemEvidenceError } from "../durable-items/evidence.js";
 import type { AgentStorage } from "../agent/agent-storage.js";
 import type { TopicThreadStore } from "../topic-threads/store.js";
+import type { ReportTopicEvidence } from "../agent/finish-subscriptions/artifacts.js";
 import { TopicDecisionError } from "../topic-threads/reply-router.js";
 import {
   cardPermissionActions,
@@ -32,18 +33,22 @@ import {
 import {
   delegationIdentity,
   fingerprint,
+  reportArtifactDigest,
   sameBinding,
   sameTurn,
   TopicControlStore,
+  topicMilestoneSummaries,
   type Evidence,
   type InputRecord,
   type InputRequest,
+  type ObservedTurn,
   type PermissionRecord,
   type Request,
   type Result,
   type TopicControlData,
   type TopicControlObservation,
   type TopicControlObserver,
+  type TopicMilestone,
   type TopicVerificationState,
   type TurnBinding,
 } from "./store.js";
@@ -90,6 +95,7 @@ interface Dependencies {
   available: (scope: WorkspaceScope) => Promise<boolean>;
   logger: Logger;
   publish: (change: TopicControlContentUpdate) => void;
+  onDelegationCompleted?: (binding: TurnBinding) => void;
 }
 
 interface Topic {
@@ -115,6 +121,7 @@ interface RouteGrant {
 }
 
 const pageSize = 32;
+const milestoneLimit = 16;
 const unlocatedPermissionsRefresh = "scope:unlocated-permissions";
 const unknownVerification = "未记录验证证据";
 const unconfirmedInput = "Input was delivered. Effectiveness could not be confirmed.";
@@ -357,10 +364,11 @@ export class TopicControlService implements TopicControlObserver {
   observe(event: TopicControlObservation): void {
     if (this.closed) return;
     const { binding } = event;
+    const observedAt = now();
     const promise =
       event.kind === "permission_resolved"
-        ? this.finishPermission(binding, event.sourceRequestId, event.decision)
-        : this.change(binding.scope, (data, revision) => {
+        ? this.finishPermission(binding, event.sourceRequestId, event.decision, observedAt)
+        : this.change(binding.scope, async (data, revision) => {
             if (event.kind === "input_reply" || event.kind === "input_reply_removed") {
               const turn = data.turns.find((candidate) => sameBinding(candidate, binding));
               if (!turn) return;
@@ -402,32 +410,141 @@ export class TopicControlService implements TopicControlObserver {
               data.permissions.push({
                 binding,
                 sourceRequestId: event.sourceRequestId,
-                requestedAt: now(),
+                requestedAt: observedAt,
                 unreviewableFileChange: event.unreviewableFileChange,
                 state: "pending",
                 revision,
+              });
+              this.recordMilestone(data, binding, {
+                phase: "waiting_permission",
+                sourceId: event.sourceRequestId,
+                revision,
+                observedAt,
               });
               return true;
             }
             if (event.kind === "started") {
               if (data.turns.some((turn) => sameBinding(binding, turn))) return;
-              data.turns.push({ ...binding, state: "running", observedAt: now() });
+              await this.recordMilestoneDispatch(data, binding, revision);
+              data.turns.push({ ...binding, state: "running", observedAt });
+              this.recordMilestone(data, binding, {
+                phase: "started",
+                sourceId: binding.sourceMessageId,
+                revision,
+                observedAt,
+              });
               const input = data.inputs.find(
                 ({ receipt }) => receipt.operationId === binding.operationId,
               );
-              if (input && input.claimed) this.setInput(input, revision, "delivered", binding.turn);
+              if (input?.claimed)
+                this.markInputDelivered(data, input, binding, revision, observedAt);
               return true;
             }
-            return this.observeTerminal(data, event, revision);
+            return this.observeTerminal(data, event, revision, observedAt);
           });
     void promise
-      .then(() => this.wake(binding.scope.workspaceId))
+      .then((changed) => {
+        this.wake(binding.scope.workspaceId);
+        if (
+          changed &&
+          event.kind === "completed" &&
+          event.finishedAttentionTimestamp &&
+          binding.delegationMessageId &&
+          binding.turn.targetAgentId !== binding.scope.mainAgentId
+        ) {
+          return this.deps.onDelegationCompleted?.(binding);
+        }
+        return undefined;
+      })
       .catch((error: unknown) =>
         this.deps.logger.warn(
           { err: error, kind: event.kind },
           "Could not save topic control observation",
         ),
       );
+  }
+
+  private async recordMilestoneDispatch(
+    data: TopicControlData,
+    binding: TurnBinding,
+    revision: number,
+  ): Promise<void> {
+    const { delegationMessageId, sourceMessageId, scope, turn } = binding;
+    if (!delegationMessageId || delegationMessageId !== sourceMessageId || binding.operationId)
+      return;
+    const dispatch = await this.deps.manager.topicDelegations
+      ?.forReport({
+        workspaceId: scope.workspaceId,
+        mainAgentId: scope.mainAgentId,
+        serverId: turn.targetServerId,
+        agentId: turn.targetAgentId,
+        turnId: turn.turnId,
+        messageId: delegationMessageId,
+      })
+      .catch((error: unknown) => {
+        this.deps.logger.warn({ err: error }, "Could not read admitted topic dispatch");
+        return undefined;
+      });
+    if (
+      !dispatch ||
+      dispatch.rootMessageId !== scope.rootMessageId ||
+      dispatch.taskId !== scope.taskId ||
+      dispatch.turnId !== turn.turnId ||
+      dispatch.priorTurnIds?.length
+    )
+      return;
+    this.recordMilestone(data, binding, {
+      phase: "dispatched",
+      sourceId: delegationMessageId,
+      revision,
+      observedAt: dispatch.createdAt,
+    });
+  }
+
+  private recordMilestone(
+    data: TopicControlData,
+    binding: TurnBinding,
+    event: Omit<TopicMilestone, "key" | "binding" | "ref"> & {
+      sourceId: string;
+      ref?: TopicControlEvidenceRef;
+    },
+  ): void {
+    const { phase, sourceId, revision, observedAt, owner } = event;
+    const { scope, delegationId, turn } = binding;
+    const key = fingerprint([
+      "topic-milestone",
+      scope.workspaceId,
+      scope.mainAgentId,
+      scope.rootMessageId,
+      scope.taskId,
+      delegationId,
+      turn,
+      phase,
+      sourceId,
+    ]);
+    const milestones = (data.milestones ??= []);
+    if (milestones.some((item) => item.key === key)) return;
+    const bucket = milestones.filter(
+      (item) =>
+        item.owner === owner &&
+        item.binding.scope.mainAgentId === scope.mainAgentId &&
+        item.binding.scope.rootMessageId === scope.rootMessageId &&
+        item.binding.scope.taskId === scope.taskId,
+    );
+    const oldest = bucket.at(-milestoneLimit);
+    if (oldest) milestones.splice(milestones.indexOf(oldest), 1);
+    milestones.push({
+      key,
+      binding,
+      phase,
+      observedAt,
+      revision,
+      ref:
+        event.ref?.evidenceRevision === revision
+          ? event.ref
+          : { ...turn, evidenceId: key, evidenceRevision: revision },
+      owner,
+    });
   }
 
   private currentVerificationDeliveries(
@@ -521,11 +638,13 @@ export class TopicControlService implements TopicControlObserver {
     data: TopicControlData,
     event: Extract<TopicControlObservation, { kind: "completed" | "failed" | "stopped" }>,
     revision: number,
+    observedAt: string,
   ): true | undefined {
     const { binding } = event;
     const turn = data.turns.find((record) => sameBinding(binding, record));
     if (!turn || turn.state !== "running") return;
     turn.state = event.kind;
+    turn.finishedAttentionTimestamp = event.finishedAttentionTimestamp;
     for (const permission of data.permissions) {
       if (permission.state === "pending" && sameBinding(permission.binding, binding)) {
         permission.state = "expired";
@@ -533,40 +652,13 @@ export class TopicControlService implements TopicControlObserver {
       }
     }
     const input = data.inputs.find(({ receipt }) => receipt.operationId === binding.operationId);
-    if (event.kind === "completed") {
-      const body = event.body?.text.trim();
-      if (body) {
-        const stored = this.addEvidence(
-          data,
-          binding,
-          revision,
-          event.body!.sourceMessageId,
-          body,
-          "body",
-        );
-        turn.conclusion = {
-          resultKind: "final_body",
-          delegationId: binding.delegationId,
-          turn: binding.turn,
-          evidenceRef: stored.ref,
-          preview: stored.text.slice(0, 4096),
-          verificationGaps: this.evidenceVerificationGaps(stored),
-        };
-        if (event.replyToInput !== false && input?.receipt.deliveryState === "delivered") {
-          this.setInput(input, revision, "effective", binding.turn);
-          input.receipt.evidence = stored.ref;
-        }
-      } else if (!turn.conclusion) {
-        turn.conclusion = {
-          resultKind: "missing",
-          delegationId: binding.delegationId,
-          turn: binding.turn,
-          verificationGaps: [
-            "No attributable assistant reply was recorded for this turn.",
-            unknownVerification,
-          ],
-        };
-      }
+    const bodyRef =
+      event.kind === "completed"
+        ? this.recordCompletedConclusion(data, turn, event.body, revision)
+        : undefined;
+    if (bodyRef && event.replyToInput !== false && input?.receipt.deliveryState === "delivered") {
+      this.setInput(input, revision, "effective", binding.turn);
+      input.receipt.evidence = bodyRef;
     }
     if (input?.receipt.deliveryState === "delivered")
       this.setInput(
@@ -590,7 +682,45 @@ export class TopicControlService implements TopicControlObserver {
           "The provider did not confirm use of this input.",
         );
     }
+    this.recordMilestone(data, binding, {
+      phase: event.kind,
+      sourceId: event.body?.sourceMessageId ?? binding.sourceMessageId,
+      revision,
+      observedAt,
+      ref: bodyRef,
+    });
     return true;
+  }
+
+  private recordCompletedConclusion(
+    data: TopicControlData,
+    turn: ObservedTurn,
+    body: { sourceMessageId: string; text: string } | undefined,
+    revision: number,
+  ): TopicControlEvidenceRef | undefined {
+    const text = body?.text.trim();
+    if (body && text) {
+      const stored = this.addEvidence(data, turn, revision, body.sourceMessageId, text, "body");
+      turn.conclusion = {
+        resultKind: "final_body",
+        delegationId: turn.delegationId,
+        turn: turn.turn,
+        evidenceRef: stored.ref,
+        preview: stored.text.slice(0, 4096),
+        verificationGaps: this.evidenceVerificationGaps(stored),
+      };
+      return stored.ref;
+    }
+    turn.conclusion ??= {
+      resultKind: "missing",
+      delegationId: turn.delegationId,
+      turn: turn.turn,
+      verificationGaps: [
+        "No attributable assistant reply was recorded for this turn.",
+        unknownVerification,
+      ],
+    };
+    return undefined;
   }
 
   private addEvidence(
@@ -683,6 +813,7 @@ export class TopicControlService implements TopicControlObserver {
     binding: TurnBinding,
     sourceRequestId: string,
     decision: "allow" | "deny" | "expired" | "unknown" | "rejected",
+    observedAt = now(),
   ): Promise<void> {
     await this.change(binding.scope, (data, revision) => {
       const record = this.findPermission(data, binding, sourceRequestId);
@@ -691,7 +822,7 @@ export class TopicControlService implements TopicControlObserver {
       if (decision === "allow" || decision === "deny") {
         record.state = "resolved";
         record.decision = decision;
-        record.resolvedAt = now();
+        record.resolvedAt = observedAt;
       } else if (decision === "rejected") {
         if (record.state !== "resolving") return;
         record.state = "pending";
@@ -700,6 +831,13 @@ export class TopicControlService implements TopicControlObserver {
       } else {
         record.state = decision;
       }
+      if (record.state === "resolved" || record.state === "expired")
+        this.recordMilestone(data, binding, {
+          phase: record.state === "resolved" ? "permission_resolved" : "permission_expired",
+          sourceId: sourceRequestId,
+          revision,
+          observedAt,
+        });
       return true;
     });
   }
@@ -1005,7 +1143,7 @@ export class TopicControlService implements TopicControlObserver {
             ),
           ).map((input) => this.visibleInputReceipt(input)),
       permissions: newest(permissions),
-      milestones: [],
+      milestones: this.projectMilestones(topic, data, access, reports),
       reportCoverage: {
         revision: data.revision,
         required: reports.length,
@@ -1015,6 +1153,59 @@ export class TopicControlService implements TopicControlObserver {
       acceptance,
       currentSpecialistDelivery: this.currentSpecialistDelivery(topic, data, turns, main),
     };
+  }
+
+  private projectMilestones(
+    topic: Topic,
+    data: TopicControlData,
+    access: TopicControlAccess,
+    reports: Report[],
+  ): TopicControlView["milestones"] {
+    const milestones: TopicControlView["milestones"] = [];
+    const waiting = reports.some(({ state }) => state === "pending");
+    const completedReports = new Set(
+      reports.flatMap(({ state, evidenceRef }) =>
+        state === "received" && evidenceRef ? [evidenceRef.evidenceId] : [],
+      ),
+    );
+    let showedReportWait = false;
+    // Records are appended in revision order. At the same revision, show the last event first.
+    for (let index = (data.milestones?.length ?? 0) - 1; index >= 0; index--) {
+      const milestone = data.milestones![index]!;
+      const { binding, phase, observedAt, ref } = milestone;
+      if (
+        !targetMatches(binding, topic, binding.delegationId) ||
+        !this.canReadMilestone(milestone, access)
+      )
+        continue;
+      const entry = {
+        delegationId: binding.delegationId,
+        turn: binding.turn,
+        observedAt,
+        evidenceRef: ref,
+      };
+      if (
+        waiting &&
+        !showedReportWait &&
+        phase === "report_received" &&
+        completedReports.has(ref.evidenceId)
+      ) {
+        // Coverage is live, but the reference and time belong to the last confirmed report.
+        milestones.push({
+          ...entry,
+          phase: "waiting_reports",
+          summary: "Waiting for other reports.",
+        });
+        showedReportWait = true;
+      }
+      milestones.push({ ...entry, phase, summary: topicMilestoneSummaries[phase] });
+      if (milestones.length >= milestoneLimit) break;
+    }
+    return milestones.slice(0, milestoneLimit);
+  }
+
+  private canReadMilestone(milestone: TopicMilestone, access: TopicControlAccess): boolean {
+    return milestone.owner === undefined || (milestone.owner === access.owner && access.canWrite());
   }
 
   private currentSpecialistDelivery(
@@ -1127,6 +1318,12 @@ export class TopicControlService implements TopicControlObserver {
         recipient,
         state: report.reportState,
         evidenceRef: report.text ? report.ref : undefined,
+        sourceMessageId: report.sourceMessageId,
+        artifacts: report.artifacts?.map(({ kind, label, evidenceRef }) => ({
+          kind,
+          label,
+          evidenceRef,
+        })),
       };
     if (entry.status === "interrupted") return { delegationId, recipient, state: "cancelled" };
     if (entry.status === "ended" || entry.status === "error")
@@ -1492,16 +1689,58 @@ export class TopicControlService implements TopicControlObserver {
   ): Promise<Result<"workspace.topic.control.evidence.get.response">> {
     const topic = await this.resolveTopic(request);
     if (!topic || request.cursor) return { status: "unavailable" };
-    return this.store.run(request.workspaceId, (data) => {
+    return this.store.run(request.workspaceId, async (data) => {
       if (!access.canRead()) return { status: "denied" };
-      const record = data.evidence.find(
+      const records = data.evidence.filter(
         (item) =>
-          targetMatches(item.binding, topic, request.delegationId) &&
-          sameTurn(item.ref, request) &&
-          item.ref.evidenceId === request.evidenceId &&
-          item.ref.evidenceRevision === request.evidenceRevision,
+          targetMatches(item.binding, topic, request.delegationId) && sameTurn(item.ref, request),
       );
-      if (!record) return { status: "unavailable" };
+      const matchesRef = (ref: TopicControlEvidenceRef) =>
+        ref.evidenceId === request.evidenceId && ref.evidenceRevision === request.evidenceRevision;
+      const record = records.find(({ ref }) => matchesRef(ref));
+      if (!record) {
+        const storedArtifact = records
+          .flatMap(({ artifacts }) => artifacts ?? [])
+          .find(({ evidenceRef }) => matchesRef(evidenceRef));
+        if (storedArtifact) {
+          const artifact = await this.store.readReportArtifact(storedArtifact);
+          if (!access.canRead()) return { status: "denied" };
+          if (!artifact) return { status: "unavailable" };
+          const entry = artifact.kind === "screenshot" ? { ...artifact, text: "" } : artifact;
+          return {
+            status: "ok",
+            scope: topic.scope,
+            delegationId: request.delegationId,
+            evidenceRef: storedArtifact.evidenceRef,
+            nextCursor: null,
+            content: { kind: "entries", entries: [entry] },
+          };
+        }
+        const milestone = data.milestones?.find(
+          (item) =>
+            item.key === request.evidenceId &&
+            item.ref.evidenceId === request.evidenceId &&
+            item.revision === request.evidenceRevision &&
+            sameTurn(item.binding.turn, request) &&
+            targetMatches(item.binding, topic, request.delegationId) &&
+            this.canReadMilestone(item, access),
+        );
+        if (!milestone) return { status: "unavailable" };
+        return {
+          status: "ok",
+          scope: topic.scope,
+          delegationId: request.delegationId,
+          evidenceRef: milestone.ref,
+          nextCursor: null,
+          content: {
+            kind: "entries",
+            entries: [
+              { label: "Event", text: topicMilestoneSummaries[milestone.phase] },
+              { label: "Observed at", text: milestone.observedAt },
+            ],
+          },
+        };
+      }
       const { kind, text } = record;
       return {
         status: "ok",
@@ -1537,6 +1776,23 @@ export class TopicControlService implements TopicControlObserver {
       updatedAt: now(),
     };
     if (state !== "queued") input.input = undefined;
+  }
+
+  private markInputDelivered(
+    data: TopicControlData,
+    input: InputRecord,
+    binding: TurnBinding,
+    revision: number,
+    observedAt: string,
+  ): void {
+    this.setInput(input, revision, "delivered", binding.turn);
+    this.recordMilestone(data, binding, {
+      phase: "input_delivered",
+      sourceId: input.receipt.operationId,
+      owner: input.owner,
+      revision,
+      observedAt,
+    });
   }
 
   private visibleInputReceipt({ receipt, claimed }: InputRecord): InputRecord["receipt"] {
@@ -1656,7 +1912,7 @@ export class TopicControlService implements TopicControlObserver {
     const { receipt } = input;
     const active = await this.matchesExpected(topic, request);
     if (!active || active.turn.sessionGeneration !== input.generation) {
-      await this.finishInput(input, "stale", undefined, "The target turn changed.");
+      await this.finishInput(input, "stale", { reason: "The target turn changed." });
       return { status: "target_changed" };
     }
     try {
@@ -1667,11 +1923,11 @@ export class TopicControlService implements TopicControlObserver {
         authorize: access.canWrite,
         admit: () => this.claimInput(input, access),
         accepted: async () => {
-          await this.finishInput(input, "delivered", active.turn);
+          await this.finishInput(input, "delivered", { binding: active });
         },
       });
       if (!steered) {
-        await this.finishInput(input, "failed", undefined, "The provider declined steering.");
+        await this.finishInput(input, "failed", { reason: "The provider declined steering." });
         return { status: "steer_unavailable" };
       }
       const current = await this.readInput(input);
@@ -1680,10 +1936,10 @@ export class TopicControlService implements TopicControlObserver {
         : { status: "unknown", receipt: current };
     } catch (error) {
       if (error instanceof TopicTurnChangedError || error instanceof AgentTurnChangedError) {
-        await this.finishInput(input, "stale", undefined, "The target turn changed.");
+        await this.finishInput(input, "stale", { reason: "The target turn changed." });
         return { status: "target_changed" };
       }
-      const unknown = await this.finishInput(input, "unknown", active.turn);
+      const unknown = await this.finishInput(input, "unknown", { turn: active.turn });
       return { status: "unknown", receipt: unknown };
     }
   }
@@ -1772,9 +2028,13 @@ export class TopicControlService implements TopicControlObserver {
   private finishInput(
     input: InputRecord,
     state: InputRecord["receipt"]["deliveryState"],
-    turn?: TopicControlTurn,
-    reason?: string,
+    {
+      turn,
+      reason,
+      binding,
+    }: { turn?: TopicControlTurn; reason?: string; binding?: TurnBinding } = {},
   ): Promise<InputRecord["receipt"] | undefined> {
+    const observedAt = now();
     return this.change(input.scope, (data, revision) => {
       const current = data.inputs.find(
         ({ receipt }) => receipt.operationId === input.receipt.operationId,
@@ -1783,8 +2043,11 @@ export class TopicControlService implements TopicControlObserver {
       if (
         current.receipt.deliveryState === "queued" ||
         (current.receipt.deliveryState === "delivered" && state === "unknown")
-      )
-        this.setInput(current, revision, state, turn, reason);
+      ) {
+        if (state === "delivered" && binding)
+          this.markInputDelivered(data, current, binding, revision, observedAt);
+        else this.setInput(current, revision, state, turn, reason);
+      }
       return current.receipt;
     });
   }
@@ -1825,13 +2088,13 @@ export class TopicControlService implements TopicControlObserver {
       recipients.add(recipient.targetAgentId);
       const topic = await this.resolveTopic(input.scope);
       if (!topic || !(await this.available(input.scope))) {
-        await this.finishInput(input, "stale", undefined, "The topic is no longer available.");
+        await this.finishInput(input, "stale", { reason: "The topic is no longer available." });
         this.queueAccess.delete(operationId);
         continue;
       }
       const target = await this.queuedTarget(topic, input, access);
       if (!target || (input.implicit && (await this.implicitTarget(topic)) !== delegationId)) {
-        await this.finishInput(input, "stale", undefined, "The saved target session changed.");
+        await this.finishInput(input, "stale", { reason: "The saved target session changed." });
         this.queueAccess.delete(operationId);
         continue;
       }
@@ -2186,6 +2449,34 @@ export class TopicControlService implements TopicControlObserver {
     }
   }
 
+  async listFinishedDelegationReports(scope: WorkspaceScope, agentId?: string) {
+    return this.store.run(scope.workspaceId, (data) => {
+      const reports = [];
+      for (const binding of data.turns) {
+        if (
+          binding.state !== "completed" ||
+          !binding.finishedAttentionTimestamp ||
+          !binding.delegationMessageId ||
+          binding.scope.mainAgentId !== scope.mainAgentId ||
+          binding.turn.targetServerId !== this.deps.serverId ||
+          binding.turn.targetAgentId === scope.mainAgentId ||
+          (agentId !== undefined && binding.turn.targetAgentId !== agentId)
+        )
+          continue;
+        const latest = data.evidence.findLast(
+          (item) => item.reportState !== undefined && sameBinding(item.binding, binding),
+        );
+        if (latest?.reportState !== "received") continue;
+        reports.push({
+          binding,
+          attentionTimestamp: binding.finishedAttentionTimestamp,
+          sourceMessageId: latest.sourceMessageId,
+        });
+      }
+      return reports;
+    });
+  }
+
   async recordReport(input: {
     scope: WorkspaceScope;
     delegationId: string;
@@ -2194,19 +2485,33 @@ export class TopicControlService implements TopicControlObserver {
     sourceMessageId: string;
     text: string;
     status: "completed" | "blocked";
+    observedAt?: string;
+    topicEvidence?: ReportTopicEvidence;
+    rootMessageId?: string;
+    taskId?: string;
   }): Promise<void> {
+    const observedAt = input.observedAt ?? now();
+    const matchesReportTurn = (turn: ObservedTurn) =>
+      turn.scope.mainAgentId === input.scope.mainAgentId &&
+      turn.delegationId === input.delegationId &&
+      turn.turn.turnId === input.turnId &&
+      turn.turn.targetAgentId === input.targetAgentId &&
+      (!input.topicEvidence ||
+        (turn.turn.targetServerId === this.deps.serverId &&
+          turn.turn.sessionGeneration === input.topicEvidence.sessionGeneration &&
+          turn.delegationMessageId === input.topicEvidence.delegationMessageId &&
+          turn.scope.rootMessageId === input.rootMessageId &&
+          turn.scope.taskId === input.taskId));
     const matches = await this.store.run(input.scope.workspaceId, (data) =>
-      data.turns.filter(
-        (turn) =>
-          turn.scope.mainAgentId === input.scope.mainAgentId &&
-          turn.delegationId === input.delegationId &&
-          turn.turn.turnId === input.turnId &&
-          turn.turn.targetAgentId === input.targetAgentId,
-      ),
+      data.turns.filter(matchesReportTurn),
     );
     if (matches.length !== 1) return;
     const binding = matches[0]!;
-    await this.change(binding.scope, (data, revision) => {
+    await this.change(binding.scope, async (data, revision) => {
+      // Recheck after acquiring the write slot in case a session reused the provider's turn ID.
+      const candidates = data.turns.filter(matchesReportTurn);
+      const turn = candidates[0];
+      if (candidates.length !== 1 || !turn || !sameBinding(turn, binding)) return;
       if (
         data.evidence.some(
           (item) =>
@@ -2222,11 +2527,40 @@ export class TopicControlService implements TopicControlObserver {
         input.text.trim(),
         "summary",
       );
+      if (input.topicEvidence) {
+        evidence.artifacts = await Promise.all(
+          input.topicEvidence.artifacts.map(async (artifact, position) => {
+            const digest = reportArtifactDigest(artifact);
+            const evidenceRef = {
+              ...binding.turn,
+              evidenceId: fingerprint([
+                "topic-report-artifact",
+                evidence.ref.evidenceId,
+                position,
+                digest,
+              ]),
+              evidenceRevision: revision,
+            };
+            await this.store.writeReportArtifact(evidenceRef, artifact);
+            return { kind: artifact.kind, label: artifact.label, evidenceRef, digest };
+          }),
+        );
+      }
       evidence.reportState = "empty";
       if (input.status === "blocked") evidence.reportState = "blocked";
       else if (evidence.text) evidence.reportState = "received";
-      const turn = data.turns.find((candidate) => sameBinding(candidate, binding));
-      if (turn && evidence.text && (!turn.conclusion || turn.conclusion.resultKind === "missing"))
+      const current = turn.conclusion;
+      const replacesBlocked =
+        current?.resultKind === "report_summary" &&
+        evidence.reportState === "received" &&
+        data.evidence.some(
+          (item) =>
+            item.reportState === "blocked" &&
+            item.ref.evidenceId === current.evidenceRef.evidenceId &&
+            item.ref.evidenceRevision === current.evidenceRef.evidenceRevision &&
+            sameBinding(item.binding, binding),
+        );
+      if (evidence.text && (!current || current.resultKind === "missing" || replacesBlocked))
         turn.conclusion = {
           resultKind: "report_summary",
           delegationId: binding.delegationId,
@@ -2235,6 +2569,18 @@ export class TopicControlService implements TopicControlObserver {
           preview: evidence.text,
           verificationGaps: this.evidenceVerificationGaps(evidence),
         };
+      const reportPhase = {
+        received: "report_received",
+        blocked: "report_blocked",
+        empty: "report_empty",
+      } as const;
+      this.recordMilestone(data, binding, {
+        phase: reportPhase[evidence.reportState],
+        sourceId: input.sourceMessageId,
+        revision,
+        observedAt,
+        ref: evidence.text ? evidence.ref : undefined,
+      });
       return true;
     });
   }

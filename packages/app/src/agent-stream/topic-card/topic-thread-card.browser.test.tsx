@@ -4,8 +4,9 @@ import { PortalProvider } from "@gorhom/portal";
 import { within } from "@testing-library/dom";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import type { View } from "react-native";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import type { MessageImageReader } from "@/components/read-only-message-images";
 import { DisclosureRow } from "@/agent-stream/disclosure";
 import { PermissionRequestCard } from "@/agent-stream/permission-request-card";
@@ -13,9 +14,12 @@ import type { StreamViewportHandle } from "@/agent-stream/strategy";
 import { type HostRuntimeSnapshot, getHostRuntimeStore } from "@/runtime/host-runtime";
 import { i18n } from "@/i18n/i18next";
 import { useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
+import { collectPendingTopicAttention, topicAttentionKey } from "@/topic-read/attention";
+import { TopicAttentionLayoutContext } from "@/topic-read/attention-layout";
 import type { TopicUnit } from "./model";
 import { TopicThreadCard } from "./topic-thread-card";
 import { TopicControlPermission } from "./topic-control-permission";
+import { TopicControlDetails } from "./topic-control-details";
 import {
   DaemonClient,
   type TopicControlPermissionResponseState,
@@ -25,7 +29,11 @@ import type {
   TopicControlPermissionView,
   TopicControlView,
 } from "@getpaseo/protocol/topic-control";
-import { matchTopicControl, useTopicControlObservation } from "./topic-control-observation";
+import {
+  matchTopicControl,
+  useTopicControlObservation,
+  type TopicControlObservation,
+} from "./topic-control-observation";
 import type { ComponentProps } from "react";
 
 let container: HTMLDivElement;
@@ -175,14 +183,30 @@ const browserCardProps = {
   onEditTodo: vi.fn(),
 } satisfies Omit<ComponentProps<typeof TopicThreadCard>, "topic">;
 
-function renderBrowserCard(card: React.ReactNode) {
+function renderBrowserCard(
+  card: React.ReactNode,
+  registerAttentionRow: ComponentProps<typeof TopicAttentionLayoutContext.Provider>["value"] = null,
+) {
   act(() =>
     root.render(
       <QueryClientProvider client={queryClient}>
-        <PortalProvider>{card}</PortalProvider>
+        <PortalProvider>
+          <TopicAttentionLayoutContext.Provider value={registerAttentionRow}>
+            {card}
+          </TopicAttentionLayoutContext.Provider>
+        </PortalProvider>
       </QueryClientProvider>,
     ),
   );
+}
+
+function observeAttentionRows() {
+  const rows = new Map<string, View>();
+  const register = (key: string, row: View | null) => {
+    if (row) rows.set(key, row);
+    else rows.delete(key);
+  };
+  return { rows, render: (card: React.ReactNode) => renderBrowserCard(card, register) };
 }
 
 const browserScope = { workspaceId: "workspace", mainAgentId: "main" };
@@ -265,8 +289,11 @@ it("shows the current summary and same-run gaps, and opens each long conclusion 
   ];
   const control = browserControl(topic);
   const client = new DaemonClient({ url: "ws://unused.test", clientId: "topic-card-test" });
+  const { rows, render } = observeAttentionRows();
+  const currentKey = topicAttentionKey(topic.topicKey, { kind: "reply", itemId: "current" });
+  const oldKey = topicAttentionKey(topic.topicKey, { kind: "reply", itemId: "old" });
   const renderCard = (next: TopicControlView) =>
-    renderBrowserCard(
+    render(
       <TopicThreadCard {...browserCardProps} topic={topic} controlClient={client} control={next} />,
     );
   renderCard(control);
@@ -277,16 +304,21 @@ it("shows the current summary and same-run gaps, and opens each long conclusion 
   expect(view.getByText("View evidence · v2").textContent).toBe("View evidence · v2");
   expect(view.queryByTestId("topic-reply-conclusion-current")).toBeNull();
   expect(view.queryByTestId("topic-reply-conclusion-old")).toBeNull();
+  expect(rows.size).toBe(0);
 
   act(() => view.getByTestId("topic-conclusions-toggle-task:T-100").click());
   await expect.element(page.getByText("Current body tail", { exact: true })).toBeVisible();
+  expect(rows.get(currentKey)).toContainElement(view.getByTestId("topic-reply-conclusion-current"));
+  expect(rows.has(oldKey)).toBe(false);
   expect(view.queryByTestId("topic-reply-conclusion-old")).toBeNull();
   const historical = view.getByTestId("topic-historical-conclusion-old");
   expect(historical.textContent).toContain("Run earlier-run · Earlier summary");
   act(() => historical.click());
   await expect.element(page.getByText("Earlier body tail", { exact: true })).toBeVisible();
+  expect(rows.get(oldKey)).toBeDefined();
   act(() => historical.click());
   expect(view.queryByTestId("topic-reply-conclusion-old")).toBeNull();
+  expect(rows.has(oldKey)).toBe(false);
 
   const missingTurn = { ...browserTurn, turnId: "new-empty-run" };
   renderCard({
@@ -309,6 +341,46 @@ it("shows the current summary and same-run gaps, and opens each long conclusion 
   );
   expect(view.queryByText("Current host summary")).toBeNull();
   expect(view.queryByTestId("topic-reply-conclusion-current")).toBeNull();
+  expect(rows.size).toBe(0);
+});
+
+it("registers the first-screen summary when it shows the complete current reply", async () => {
+  const topic = makeTopic();
+  const reply = topic.replies.find((item) => item.kind === "main_conclusion")!;
+  topic.replies = [{ ...reply, item: { ...reply.item, turnId: browserTurn.turnId } }];
+  const control = browserControl(topic);
+  const current = control.delegations[0]!;
+  if (current.conclusion?.resultKind !== "final_body") throw new Error("Missing current delivery");
+  control.delegations = [
+    { ...current, conclusion: { ...current.conclusion, preview: reply.text } },
+  ];
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: "attention-summary" });
+  const { rows, render } = observeAttentionRows();
+  const key = topicAttentionKey(topic.topicKey, { kind: "reply", itemId: reply.id });
+  render(
+    <TopicThreadCard
+      {...browserCardProps}
+      topic={topic}
+      controlClient={client}
+      control={control}
+    />,
+  );
+  const summary = view.getByTestId("topic-control-conclusion-main-run");
+  expect(summary).toHaveTextContent(reply.text);
+  expect(rows.get(key)).toBe(summary);
+
+  const toggle = page.getByTestId("topic-conclusions-toggle-task:T-100");
+  const body = page.getByTestId(`topic-reply-conclusion-${reply.id}`);
+  await toggle.click();
+  await expect.element(body).toBeVisible();
+  expect(rows.get(key)).not.toBe(summary);
+  expect(rows.get(key)).toContainElement(body.element());
+  await toggle.click();
+  await expect.element(body).not.toBeInTheDocument();
+  expect(rows.get(key)).toBe(summary);
+
+  render(null);
+  expect(rows.size).toBe(0);
 });
 
 it("prefers the verified current specialist delivery until the main turn concludes", async () => {
@@ -424,7 +496,7 @@ it("prefers the verified current specialist delivery until the main turn conclud
   await expect.element(page.getByTestId("topic-reply-conclusion-new-main")).toBeVisible();
 });
 
-it("counts only the 32 visible required reports and puts auxiliary reports in activity", () => {
+it("counts only the 32 visible required reports and puts auxiliary reports in activity", async () => {
   const topic = makeTopic();
   const rawReport = topic.replies.find((reply) => reply.kind === "subagent_report");
   if (!rawReport) throw new Error("Missing report fixture");
@@ -484,9 +556,10 @@ it("counts only the 32 visible required reports and puts auxiliary reports in ac
   expect(view.queryByText("Auxiliary raw report")).toBeNull();
   act(() => view.getByTestId("topic-reports-toggle-task:T-100").click());
   const required = within(view.getByTestId("topic-required-report-details"));
-  expect(required.getByTestId("topic-control-report-main-run").textContent).toBe(
-    "Recipient: actual-writer @ remote-hostReport received",
-  );
+  const received = within(required.getByTestId("topic-control-report-main-run"));
+  expect(received.getByText("Recipient: actual-writer @ remote-host")).toBeTruthy();
+  expect(received.getByText("Report received")).toBeTruthy();
+  expect(await received.findByText("Duplicate raw report")).toBeTruthy();
   expect(required.getByTestId("topic-control-report-legacy-row").textContent).toBe(
     "Source unavailable · legacy-rowReport blocked",
   );
@@ -494,7 +567,7 @@ it("counts only the 32 visible required reports and puts auxiliary reports in ac
   expect(required.queryByText("Auxiliary raw report")).toBeNull();
   act(() => view.getByTestId("topic-activity-toggle-task:T-100").click());
   expect(view.getByText("Auxiliary raw report")).toBeTruthy();
-  expect(view.queryByText("Duplicate raw report")).toBeNull();
+  expect(view.getAllByText("Duplicate raw report")).toHaveLength(1);
   expect(required.getAllByTestId(/^topic-control-report-/)).toHaveLength(32);
 });
 
@@ -1123,6 +1196,130 @@ function makeConflictDecisionTopic(): TopicUnit {
   };
 }
 
+it("registers the measurable rows for the original permission and current decisions", async () => {
+  const topic = makeConflictDecisionTopic();
+  const prompt = {
+    kind: "task_blocking_question",
+    taskId: topic.taskId!,
+    question: "Approve the canary?",
+    options: ["Canary first"],
+    blockingQuestionGeneration: "question-1",
+  } as const;
+  const approval = {
+    requestId: "release-review",
+    workspaceId: browserScope.workspaceId,
+    taskId: topic.taskId,
+    sourceAgentId: browserTurn.targetAgentId,
+    sourceTurnId: browserTurn.turnId,
+    status: "pending",
+    kind: "acceptance",
+    title: "Review live canary results",
+    summary: "Inspect the canary before accepting.",
+    evidence: [],
+    revision: 2,
+    createdAt: "2026-11-27T02:00:00Z",
+  } satisfies TopicUnit["linkedDurableItems"][number];
+  const currentAcceptance = {
+    state: "awaiting_acceptance",
+    decisionItemId: approval.requestId,
+    decisionRevision: approval.revision,
+    delivery: browserEvidence,
+  } as const;
+  const control = browserControl(topic);
+  const permission = {
+    visibility: "actionable",
+    state: "pending",
+    delegationId: "main-run",
+    turn: browserTurn,
+    sourceRequestId: "canary-read",
+    revision: 2,
+    requestedAt: "2026-11-27T02:00:00Z",
+    request: { id: "canary-read", name: "Read", kind: "tool", provider: "codex" },
+    actions: [{ id: "accept", label: "Read canary report", behavior: "allow", scope: "request" }],
+  } satisfies TopicControlPermissionView;
+  const { rows, render } = observeAttentionRows();
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: "attention-decisions" });
+  const authority = new AbortController();
+  const refreshControl = vi.fn();
+  const submitDecision = vi.fn(async () => ({ outcome: "saved" as const }));
+  const controlObservation = (snapshot: TopicControlView): TopicControlObservation => ({
+    topics: new Map([[topic.topicKey, snapshot]]),
+    access: "write",
+    pending: new Set(),
+    signal: authority.signal,
+    isCurrentTopic: (topicKey) => topicKey === topic.topicKey,
+  });
+  const paint = (nextTopic: TopicUnit, snapshot: TopicControlView) =>
+    render(
+      <TopicThreadCard
+        {...browserCardProps}
+        topic={nextTopic}
+        control={snapshot}
+        controlObservation={controlObservation(snapshot)}
+        controlClient={client}
+        refreshControl={refreshControl}
+        supportsButlerV1
+        onSubmitTopicDecision={submitDecision}
+      />,
+    );
+  const activeTopic: TopicUnit = {
+    ...topic,
+    activeBlockingPrompt: { ...prompt, options: [...prompt.options] },
+    linkedDurableItems: [approval],
+  };
+  const snapshot: TopicControlView = {
+    ...control,
+    permissions: [permission],
+    acceptance: currentAcceptance,
+  };
+  paint(activeTopic, snapshot);
+  const targets = collectPendingTopicAttention(
+    [activeTopic],
+    controlObservation(snapshot).topics,
+    controlObservation(snapshot).isCurrentTopic,
+    true,
+  );
+  expect(targets.map(({ target }) => target.kind)).toEqual([
+    "permission",
+    "blocking_question",
+    "durable_item",
+  ]);
+  const bodyLabels = ["Read canary report", prompt.question, approval.summary];
+  const keys = targets.map(({ target }) => topicAttentionKey(topic.topicKey, target));
+  for (const [index, key] of keys.entries()) {
+    const row = rows.get(key);
+    if (!row) throw new Error(`Missing row for ${key}`);
+    await expect.element(page.getByText(bodyLabels[index]!, { exact: true })).toBeVisible();
+    expect(row).toContainElement(view.getByText(bodyLabels[index]!, { exact: true }));
+    const height = await new Promise<number>((resolve) => {
+      row.measureInWindow((_x, _y, _width, measuredHeight) => resolve(measuredHeight));
+    });
+    expect(height).toBeGreaterThan(0);
+  }
+
+  const decision = {
+    ...approval,
+    requestId: "new-decision",
+    kind: "decision",
+    title: "Check the next rollout stage",
+  } as const;
+  paint(
+    {
+      ...activeTopic,
+      activeBlockingPrompt: { kind: "durable_item", canDecideInTopic: true, item: decision },
+    },
+    { ...snapshot, permissions: [], acceptance: { ...currentAcceptance, decisionRevision: 3 } },
+  );
+  const decisionKey = topicAttentionKey(topic.topicKey, {
+    kind: "durable_item",
+    requestId: decision.requestId,
+  });
+  expect([...rows.keys()]).toEqual([decisionKey]);
+  expect(rows.get(decisionKey)).toContainElement(view.getByText(decision.title));
+  render(null);
+  expect(rows.size).toBe(0);
+});
+
 it("renders conflict banner and blocking decision slot in browser layout", () => {
   const onJumpToPeerTopic = vi.fn();
   const topic = makeConflictDecisionTopic();
@@ -1280,3 +1477,340 @@ it("locks the wide reply recipient during send and retains attachments only on f
   expect(view.queryByText("trace.png")).toBeNull();
   expect(view.queryByText("trace.txt")).toBeNull();
 });
+
+it("opens each report artifact in its own pinned bottom drawer and restores its trigger", async () => {
+  await page.viewport(390, 844);
+  container.style.width = "100%";
+  const topic = makeTopic();
+  const control = browserControl(topic);
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: "fixed-evidence" });
+  const artifacts = [
+    {
+      trigger: "File · src/client.ts",
+      ref: { ...browserEvidence, evidenceId: "fixed-file", evidenceRevision: 3 },
+      entry: { kind: "file", label: "src/client.ts", text: "const delay = 20;" },
+    },
+    {
+      trigger: "Changes · reconnect.patch",
+      ref: { ...browserEvidence, evidenceId: "fixed-diff", evidenceRevision: 4 },
+      entry: { kind: "diff", label: "reconnect.patch", text: "-delay(10)\n+delay(20)" },
+    },
+    {
+      trigger: "Screenshot · Fixed capture",
+      ref: { ...browserEvidence, evidenceId: "fixed-capture", evidenceRevision: 5 },
+      entry: {
+        kind: "screenshot",
+        label: "Fixed capture",
+        text: "",
+        image: {
+          mimeType: "image/png",
+          dataBase64:
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQSFgAAAHcASkY5PBIAAAAAElFTkSuQmCC",
+        },
+      },
+    },
+  ] as const;
+  control.reportCoverage = {
+    revision: 5,
+    required: 1,
+    received: 1,
+    reports: [
+      {
+        delegationId: "main-run",
+        state: "received",
+        recipient: browserTurn,
+        evidenceRef: browserEvidence,
+        artifacts: artifacts.map(({ entry, ref }) => ({
+          kind: entry.kind,
+          label: entry.label,
+          evidenceRef: ref,
+        })),
+      },
+    ],
+  };
+  const read = vi
+    .spyOn(client, "getWorkspaceTopicControlEvidence")
+    .mockImplementation(async ({ evidenceId, cursor }) => {
+      const artifact = artifacts.find(({ ref }) => ref.evidenceId === evidenceId);
+      if (!artifact || cursor) return { requestId: "missing", result: { status: "unavailable" } };
+      const { entry, ref } = artifact;
+      return {
+        requestId: "fixed",
+        result: {
+          status: "ok",
+          scope: control.scope,
+          delegationId: "main-run",
+          evidenceRef: ref,
+          content: {
+            kind: "entries",
+            entries:
+              entry.kind === "screenshot"
+                ? [
+                    entry,
+                    {
+                      kind: "screenshot",
+                      label: "Non-fixed capture",
+                      text: "https://unused.test/live.png",
+                    },
+                  ]
+                : [entry],
+          },
+          nextCursor: entry.kind === "file" ? "p2" : null,
+        },
+      };
+    });
+  const openBeside = vi.fn();
+  renderBrowserCard(
+    <TopicThreadCard
+      {...browserCardProps}
+      topic={topic}
+      control={control}
+      controlClient={client}
+      onOpenAgentBeside={openBeside}
+    />,
+  );
+  await page.getByRole("button", { name: "Required reports (1)" }).click();
+  const sheet = page.getByTestId("topic-control-evidence-sheet");
+  for (const { trigger, ref, entry } of artifacts) {
+    const opener = page.getByRole("button", { name: trigger, exact: true });
+    const request = { ...control.scope, delegationId: "main-run", ...ref };
+    await opener.click();
+    await expect.element(sheet.getByText(trigger, { exact: true })).toBeVisible();
+    expect(read).toHaveBeenLastCalledWith({ ...request, cursor: undefined });
+
+    if (entry.kind === "screenshot") {
+      const preview = sheet.getByAltText(entry.label);
+      await expect
+        .element(preview)
+        .toHaveAttribute("src", `data:image/png;base64,${entry.image.dataBase64}`);
+      await expect.poll(() => (preview.element() as HTMLImageElement).naturalWidth).toBe(1);
+      await expect.element(sheet.getByText("This evidence version is unavailable.")).toBeVisible();
+      await expect.element(sheet.getByAltText("Non-fixed capture")).not.toBeInTheDocument();
+    } else {
+      await expect.element(sheet.getByText(entry.text, { exact: true })).toBeVisible();
+    }
+    await expect.element(sheet.getByRole("link")).not.toBeInTheDocument();
+
+    const panel = sheet.element();
+    const { ownerDocument } = panel;
+    const { clientWidth, clientHeight } = ownerDocument.documentElement;
+    const bounds = panel.getBoundingClientRect();
+    expect([clientWidth, clientHeight]).toEqual([390, 844]);
+    expect(bounds.width).toBe(clientWidth);
+    expect(bounds.bottom).toBe(clientHeight);
+    expect(bounds.top).toBeGreaterThan(0);
+    expect(panel.contains(ownerDocument.elementFromPoint(clientWidth / 2, clientHeight - 1))).toBe(
+      true,
+    );
+
+    if (entry.kind === "file") {
+      await sheet.getByRole("button", { name: "Load more evidence" }).click();
+      await expect.element(sheet.getByText("This evidence version is unavailable.")).toBeVisible();
+      await expect.element(sheet.getByText(entry.text)).not.toBeInTheDocument();
+      expect(read).toHaveBeenLastCalledWith({ ...request, cursor: "p2" });
+    }
+    await sheet.getByRole("button", { name: "Close", exact: true }).click();
+    await expect.element(sheet).not.toBeInTheDocument();
+    await expect.element(opener).toHaveFocus();
+  }
+  expect(read).toHaveBeenCalledTimes(4);
+  expect(openBeside).not.toHaveBeenCalled();
+});
+
+it("discards evidence after revocation and an explicit jump to another topic", async () => {
+  await page.viewport(1000, 760);
+  const control = browserControl(makeTopic());
+  const { scope } = control;
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: "discard-evidence" });
+  const pending =
+    Promise.withResolvers<Awaited<ReturnType<typeof client.getWorkspaceTopicControlEvidence>>>();
+  const response = {
+    requestId: "read",
+    result: {
+      status: "ok",
+      scope,
+      delegationId: "main-run",
+      evidenceRef: browserEvidence,
+      nextCursor: null,
+      content: { kind: "body", text: "Fixed private evidence" },
+    },
+  } as const;
+  const read = vi
+    .spyOn(client, "getWorkspaceTopicControlEvidence")
+    .mockReturnValueOnce(pending.promise)
+    .mockResolvedValue(response);
+  const paint = (authority: AbortSignal) =>
+    renderBrowserCard(
+      <TopicControlDetails
+        client={client}
+        control={control}
+        canOpenEvidence
+        reportsExpanded={false}
+        serverId="srv-1"
+        controlSignal={authority}
+        openSource={vi.fn()}
+      >
+        {null}
+      </TopicControlDetails>,
+    );
+  const authority = new AbortController();
+  paint(authority.signal);
+  const opener = page.getByRole("button", { name: "View evidence · v2" });
+  const sheet = page.getByTestId("topic-control-evidence-sheet");
+  await opener.click();
+  await expect.element(sheet.getByText("Checking with the host…")).toBeVisible();
+  act(() => authority.abort());
+  await act(async () => pending.resolve(response));
+  await expect.element(sheet).not.toBeInTheDocument();
+
+  paint(new AbortController().signal);
+  await expect.element(sheet).not.toBeInTheDocument();
+  await opener.click();
+  await expect.element(sheet.getByText("Fixed private evidence")).toBeVisible();
+  act(() =>
+    useTopicStreamViewStore
+      .getState()
+      .requestScrollToTopic("srv-1:main", "task:another", true, { taskId: "another" }),
+  );
+  await expect.element(sheet).not.toBeInTheDocument();
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it.each([390, 420])(
+  "keeps session approval, correction and stopping in the topic at %ipx",
+  async (width) => {
+    await page.viewport(width, 844);
+    container.style.width = "100%";
+    const topic = makeTopic();
+    const control = browserControl(topic);
+    control.delegations[0] = {
+      ...control.delegations[0]!,
+      conclusion: undefined,
+    };
+    control.permissions = [
+      {
+        visibility: "actionable",
+        state: "pending",
+        delegationId: "main-run",
+        turn: browserTurn,
+        sourceRequestId: "long-command",
+        revision: 2,
+        requestedAt: "2026-11-27T02:00:00Z",
+        request: {
+          id: "long-command",
+          name: "Bash",
+          provider: "codex",
+          kind: "tool",
+          description: `printf %s ${"long-command-argument".repeat(21)}`,
+        },
+        actions: [
+          { id: "accept", label: "Approve once", behavior: "allow", scope: "request" },
+          {
+            id: "allow-session",
+            label: "Allow for session",
+            behavior: "allow",
+            scope: "session",
+            scopeSummary: "Allow bash commands for this session",
+          },
+        ],
+      },
+    ];
+    const client = new DaemonClient({ url: "ws://unused.test", clientId: "compact-topic-card" });
+    const permit = vi.spyOn(client, "respondToWorkspaceTopicPermission").mockResolvedValue({
+      requestId: "permission",
+      result: {
+        status: "applied",
+        decision: "allow",
+        resolvedAt: "2026-11-27T02:01:00Z",
+        revision: 3,
+      },
+    });
+    vi.spyOn(client, "resolveWorkspaceTopicControlTarget").mockImplementation(async () => ({
+      requestId: "resolve",
+      result: { status: "unavailable" },
+    }));
+    const send = vi.spyOn(client, "sendWorkspaceTopicControlInput");
+    const stop = vi.spyOn(client, "stopWorkspaceTopicControl").mockResolvedValue({
+      requestId: "stop",
+      result: { status: "stale" },
+    });
+    const authority = new AbortController();
+    const refreshControl = vi.fn();
+    const observe = (snapshot: TopicControlView): TopicControlObservation => ({
+      topics: new Map([[topic.topicKey, snapshot]]),
+      access: "write",
+      pending: new Set(),
+      signal: authority.signal,
+    });
+    const paint = (snapshot: TopicControlView) => {
+      renderBrowserCard(
+        <TopicThreadCard
+          {...browserCardProps}
+          topic={topic}
+          control={snapshot}
+          controlObservation={observe(snapshot)}
+          controlClient={client}
+          refreshControl={refreshControl}
+        />,
+      );
+    };
+    paint(control);
+    const permission = page.getByTestId("topic-control-permission-long-command");
+    await expect.element(permission.getByRole("button", { name: "Approve once" })).toBeVisible();
+    const allowSession = permission.getByRole("button", { name: "Allow for session" });
+    await allowSession.click();
+    const approval = page.getByTestId("topic-control-permission-confirmation");
+    await expect.element(approval.getByRole("button", { name: "Cancel" })).toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(approval).not.toBeInTheDocument();
+    await expect.element(allowSession).toHaveFocus();
+    expect(permit).not.toHaveBeenCalled();
+    await allowSession.click();
+    await approval.getByRole("button", { name: "Allow for session" }).click();
+    expect(permit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ...control.scope,
+        sourceRequestId: "long-command",
+        delegationId: "main-run",
+        turnId: browserTurn.turnId,
+        actionId: "allow-session",
+      }),
+    );
+    await expect.poll(() => refreshControl.mock.calls.length).toBe(1);
+    paint({
+      ...control,
+      revision: control.revision + 1,
+      delegations: [{ ...control.delegations[0]!, state: "running" }],
+      permissions: [],
+    });
+
+    await page.getByRole("button", { name: "Correct run", exact: true }).click();
+    const sheet = page.getByTestId("topic-control-run-sheet");
+    const draft = sheet.getByPlaceholder("What should change in this run?");
+    await draft.fill("Check the trace first");
+    await sheet.getByRole("button", { name: "Correct run" }).click();
+    await sheet.getByRole("button", { name: "Queue, then interrupt…" }).click();
+    await expect.element(sheet.getByRole("button", { name: "Cancel" })).toHaveFocus();
+    await expect.element(sheet.getByText(/then interrupt run current-run/)).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(draft).toHaveValue("Check the trace first");
+    await expect
+      .element(sheet.getByRole("button", { name: "Queue, then interrupt…" }))
+      .toHaveFocus();
+    expect(send).not.toHaveBeenCalled();
+    await sheet.getByRole("button", { name: "Close", exact: true }).click();
+
+    await page.getByRole("button", { name: "Stop run", exact: true }).click();
+    await expect.element(sheet.getByRole("button", { name: "Cancel" })).toHaveFocus();
+    await sheet.getByRole("button", { name: "Stop run", exact: true }).click();
+    expect(stop).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ...control.scope,
+        delegationId: "main-run",
+        expectedTurnId: browserTurn.turnId,
+        expectedSessionGeneration: browserTurn.sessionGeneration,
+        confirmed: true,
+      }),
+    );
+  },
+);

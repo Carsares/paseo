@@ -1,5 +1,6 @@
 import { buildHostRootRoute } from "@/utils/host-routes";
 import type { NotificationOpenSource, NotificationTap } from "./source";
+import type { TopicAttentionTarget } from "@/stores/topic-stream-view-store";
 
 export const WEB_NOTIFICATION_CLICK_EVENT = "paseo:web-notification-click";
 
@@ -12,13 +13,44 @@ export type NotificationOpenTarget =
       topicKey?: string;
       todoId?: string;
     }
-  | { kind: "agent"; serverId: string; agentId: string; workspaceId?: string; topicKey?: string }
+  | {
+      kind: "agent";
+      serverId: string;
+      agentId: string;
+      workspaceId?: string;
+      topicKey?: string;
+      attention?: TopicAttentionTarget;
+    }
   | { kind: "terminal"; serverId: string; workspaceId: string; terminalId: string }
   | { kind: "host"; serverId: string };
 
 function readId(data: object, key: string): string {
   const value: unknown = Reflect.get(data, key);
   return typeof value === "string" ? value.trim() : "";
+}
+
+function readTopicAttention(
+  data: object,
+  serverId: string,
+  reason: string,
+): TopicAttentionTarget | undefined {
+  const target: unknown = Reflect.get(data, "topicAttention");
+  if (!target || typeof target !== "object" || Array.isArray(target)) return;
+  const kind = readId(target, "kind");
+  if (reason === "finished" && kind === "report") {
+    const entryId = readId(target, "entryId");
+    if (entryId) return { kind: "reply", itemId: `thread:${entryId}` };
+  }
+  if (reason === "permission" && kind === "permission") {
+    const targetAgentId = readId(target, "targetAgentId");
+    const sourceRequestId = readId(target, "sourceRequestId");
+    if (targetAgentId && sourceRequestId) {
+      return {
+        kind: "permission",
+        requestKey: JSON.stringify([serverId, targetAgentId, sourceRequestId]),
+      };
+    }
+  }
 }
 
 export function parseNotificationOpenTarget(data: unknown): NotificationOpenTarget | null {
@@ -45,11 +77,16 @@ export function parseNotificationOpenTarget(data: unknown): NotificationOpenTarg
   const agentId = readId(data, "agentId");
   if (agentId) {
     const topicKey = readId(data, "topicKey");
+    const hasTopic = Boolean(
+      workspaceId && topicKey && (reason === "finished" || reason === "permission"),
+    );
+    const attention = hasTopic ? readTopicAttention(data, serverId, reason) : undefined;
     return {
       kind: "agent",
       serverId,
       agentId,
-      ...(reason === "finished" && workspaceId && topicKey ? { workspaceId, topicKey } : {}),
+      ...(hasTopic ? { workspaceId, topicKey } : {}),
+      ...(attention ? { attention } : {}),
     };
   }
   return { kind: "host", serverId };

@@ -31,13 +31,16 @@ export function ParentAgentCallout({
   serverId,
   parentAgentId,
   childAgentId,
+  paneFocused,
 }: {
   serverId: string;
-  parentAgentId: string;
+  parentAgentId: string | null;
   childAgentId?: string | null;
-}): ReactElement {
+  paneFocused?: boolean;
+}): ReactElement | null {
   const { t } = useTranslation();
-  const parent = useParentAgent(serverId, parentAgentId, childAgentId);
+  const parent = useParentAgent(serverId, parentAgentId, childAgentId, paneFocused);
+  if (!parent) return null;
   const titleText = parent.topicPreview
     ? t("topicWorkbench.topicStream.returnToTopic", { preview: parent.topicPreview })
     : (parent.label ?? t("subagents.parent.parentAgent"));

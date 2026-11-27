@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdir, open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type {
   TopicControlConclusion,
@@ -12,6 +13,10 @@ import type {
 } from "@getpaseo/protocol";
 import { writeJsonFileAtomic } from "../atomic-file.js";
 import type { WorkspaceTask } from "../agent/task-ledger/index.js";
+import {
+  reportArtifactSchema,
+  type ReportArtifact,
+} from "../agent/finish-subscriptions/artifacts.js";
 
 export type TopicVerificationState = NonNullable<
   NonNullable<WorkspaceTask["closure"]>["verification"]
@@ -38,6 +43,7 @@ export interface TurnBinding {
 export interface ObservedTurn extends TurnBinding {
   state: "running" | "completed" | "failed" | "stopped";
   observedAt: string;
+  finishedAttentionTimestamp?: string;
   conclusion?: TopicControlConclusion;
   inputReply?: { text: string; sourceMessageId: string };
 }
@@ -50,6 +56,47 @@ export interface Evidence {
   kind: "body" | "summary";
   verificationState?: TopicVerificationState;
   reportState?: "received" | "blocked" | "empty";
+  artifacts?: ReportArtifactRecord[];
+}
+
+export interface ReportArtifactRecord {
+  kind: ReportArtifact["kind"];
+  label: string;
+  evidenceRef: TopicControlEvidenceRef;
+  digest: string;
+}
+
+export function reportArtifactDigest(artifact: ReportArtifact): string {
+  return fingerprint(
+    artifact.kind === "screenshot"
+      ? [artifact.kind, artifact.label, artifact.image.mimeType, artifact.image.dataBase64]
+      : [artifact.kind, artifact.label, artifact.text],
+  );
+}
+
+export const topicMilestoneSummaries = {
+  dispatched: "The delegation was dispatched.",
+  started: "The turn started.",
+  waiting_permission: "The turn requested permission.",
+  permission_resolved: "The permission request was resolved.",
+  permission_expired: "The permission request expired.",
+  input_delivered: "The input was delivered to this turn.",
+  completed: "The turn completed.",
+  failed: "The turn failed.",
+  stopped: "The turn stopped.",
+  report_received: "A completion report was received.",
+  report_blocked: "A blocked report was received.",
+  report_empty: "A report without a summary was received.",
+} as const;
+
+export interface TopicMilestone {
+  key: string;
+  binding: TurnBinding;
+  phase: keyof typeof topicMilestoneSummaries;
+  observedAt: string;
+  revision: number;
+  ref: TopicControlEvidenceRef;
+  owner?: string;
 }
 
 export interface PermissionRecord {
@@ -96,6 +143,7 @@ export interface TopicControlData {
   permissions: PermissionRecord[];
   inputs: InputRecord[];
   actions: [string, ActionRecord][];
+  milestones?: TopicMilestone[];
   acceptancePins?: [requestId: string, evidence: TopicControlEvidenceRef | null][];
 }
 
@@ -140,6 +188,43 @@ export class TopicControlStore {
     this.directory = join(paseoHome, "topic-control");
   }
 
+  private artifactPath(id: string): string {
+    return join(this.directory, "artifacts", `${fingerprint(id)}.json`);
+  }
+
+  async writeReportArtifact(ref: TopicControlEvidenceRef, artifact: ReportArtifact): Promise<void> {
+    await mkdir(join(this.directory, "artifacts"), { recursive: true, mode: 0o700 });
+    await writeJsonFileAtomic(this.artifactPath(ref.evidenceId), artifact);
+  }
+
+  async readReportArtifact(record: ReportArtifactRecord): Promise<ReportArtifact | undefined> {
+    try {
+      const file = await open(
+        this.artifactPath(record.evidenceRef.evidenceId),
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      try {
+        const stats = await file.stat();
+        if (!stats.isFile() || stats.size === 0 || stats.size > 100 * 1024) return undefined;
+        const bytes = Buffer.alloc(stats.size);
+        let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+          if (!bytesRead) return undefined;
+          offset += bytesRead;
+        }
+        const artifact = reportArtifactSchema.safeParse(JSON.parse(bytes.toString("utf8")));
+        if (artifact.success && reportArtifactDigest(artifact.data) === record.digest)
+          return artifact.data;
+      } finally {
+        await file.close();
+      }
+    } catch {
+      // Unavailable snapshots have no live-file fallback.
+    }
+    return undefined;
+  }
+
   run<T>(
     workspaceId: string,
     operation: (data: TopicControlData, write: () => Promise<void>) => T | Promise<T>,
@@ -181,6 +266,7 @@ export type TopicControlObservation =
       binding: TurnBinding;
       body?: { text: string; sourceMessageId: string };
       replyToInput?: boolean;
+      finishedAttentionTimestamp?: string;
     }
   | {
       kind: "permission";

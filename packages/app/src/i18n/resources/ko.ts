@@ -105,6 +105,8 @@ export const ko: TranslationResources = {
       placeholderWithoutFiles: "워크스페이스 및 작업 검색...",
       filePlaceholder: "파일 검색...",
       workspacePlaceholder: "워크스페이스 검색...",
+      pending: "처리할 항목",
+      pendingPartial: "일부 호스트에 연결할 수 없어 항목이 누락될 수 있습니다.",
       actionPlaceholder: "작업 검색...",
       searchingFiles: "파일 검색 중...",
       noMatches: "일치 항목 없음",

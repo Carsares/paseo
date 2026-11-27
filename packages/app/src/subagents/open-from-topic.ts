@@ -1,6 +1,13 @@
-import { buildTopicAgentKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
+import {
+  buildTopicAgentKey,
+  useTopicStreamViewStore,
+  type ReturnTopicAnchor,
+} from "@/stores/topic-stream-view-store";
+import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
+import { navigateToWorkspace } from "@/stores/navigation-active-workspace-store";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
-import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
+import { revealWorkspaceTab } from "@/workspace-tabs/navigation";
+import { buildWorkspaceTabPersistenceKey, type WorkspaceTabTarget } from "@/workspace-tabs/model";
 import { openWorkspaceTargetAtLocation } from "@/workspace-tabs/open-beside";
 
 export interface OpenSubagentFromTopicInput {
@@ -17,25 +24,70 @@ export interface OpenSubagentFromTopicInput {
   location?: "side" | "main";
 }
 
+export interface TopicDetailTab {
+  serverId: string;
+  workspaceId: string;
+  tabId: string;
+}
+
+function findTab(
+  layout: ReturnType<typeof useWorkspaceLayoutStore.getState>,
+  workspaceKey: string,
+  tabId: string,
+) {
+  return (
+    layout.sheetsByWorkspace[workspaceKey]?.find(({ tab }) => tab.tabId === tabId)?.tab ??
+    layout.getWorkspaceTabs(workspaceKey).find((tab) => tab.tabId === tabId)
+  );
+}
+
+export function topicDetailTabKey(
+  layout: ReturnType<typeof useWorkspaceLayoutStore.getState>,
+  detail: TopicDetailTab,
+  agentId: string,
+) {
+  const workspaceKey = buildWorkspaceTabPersistenceKey(detail);
+  if (!workspaceKey) return null;
+  const tab = findTab(layout, workspaceKey, detail.tabId);
+  return tab?.target.kind === "agent" && tab.target.agentId === agentId
+    ? JSON.stringify([workspaceKey, detail.tabId, tab.createdAt, agentId])
+    : null;
+}
+
+/** The remote route only knows the agent until its focused pane has an actual tab. */
+export function bindTopicReturnAnchorToTab(
+  serverId: string,
+  agentId: string,
+  tabKey: string,
+  expected: ReturnTopicAnchor,
+) {
+  const store = useTopicStreamViewStore.getState();
+  const fallbackKey = buildTopicAgentKey(serverId, agentId);
+  if (store.returnTopicAnchorByAgentKey[fallbackKey] !== expected) return;
+  store.setReturnTopicAnchor(tabKey, expected);
+  store.setReturnTopicAnchor(fallbackKey, null);
+}
+
 /**
- * Unified split-open entry used by topic cards, collaboration rows, task ledger rows, and
- * team directory members. Records a return-to-topic anchor so the specialist header/callout can
+ * Unified split-open entry used by topic cards, collaboration rows, and task ledger rows. Records a return-to-topic anchor so the specialist header/callout can
  * restore the user back to the originating topic card on desktop or compact layouts.
  */
 export function openSubagentFromTopic(input: OpenSubagentFromTopicInput): string | null {
   const destinationServerId = input.targetServerId ?? input.serverId;
-  if (input.mainAgentId && input.topicKey) {
-    const subagentKey = buildTopicAgentKey(destinationServerId, input.targetAgentId);
-    useTopicStreamViewStore.getState().setReturnTopicAnchor(subagentKey, {
-      serverId: input.serverId,
-      workspaceId: input.workspaceId,
-      mainAgentId: input.mainAgentId,
-      topicKey: input.topicKey,
-      ...(input.taskId ? { taskId: input.taskId } : {}),
-      ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
-      promptPreview: input.promptPreview?.trim() || "",
-    });
-  }
+  const anchor =
+    input.mainAgentId && input.topicKey
+      ? {
+          serverId: input.serverId,
+          workspaceId: input.workspaceId,
+          mainAgentId: input.mainAgentId,
+          topicKey: input.topicKey,
+          sourceTabId: input.parentTabId ?? undefined,
+          taskId: input.taskId,
+          rootMessageId: input.rootMessageId,
+          promptPreview: input.promptPreview?.trim() || "",
+        }
+      : null;
+  const store = useTopicStreamViewStore.getState();
 
   if (destinationServerId === input.serverId && input.workspaceId) {
     const workspaceKey = buildWorkspaceTabPersistenceKey({
@@ -43,15 +95,25 @@ export function openSubagentFromTopic(input: OpenSubagentFromTopicInput): string
       workspaceId: input.workspaceId,
     });
     if (workspaceKey) {
-      return openWorkspaceTargetAtLocation({
+      const tabId = openWorkspaceTargetAtLocation({
         workspaceKey,
         target: { kind: "agent", agentId: input.targetAgentId },
         location: input.location ?? "side",
         parentTabId: input.parentTabId,
       });
+      if (tabId) {
+        const key = topicDetailTabKey(
+          useWorkspaceLayoutStore.getState(),
+          { serverId: destinationServerId, workspaceId: input.workspaceId, tabId },
+          input.targetAgentId,
+        );
+        if (key) store.setReturnTopicAnchor(key, anchor);
+      }
+      return tabId;
     }
   }
 
+  store.setReturnTopicAnchor(buildTopicAgentKey(destinationServerId, input.targetAgentId), anchor);
   navigateToAgent({
     serverId: destinationServerId,
     agentId: input.targetAgentId,
@@ -62,24 +124,57 @@ export function openSubagentFromTopic(input: OpenSubagentFromTopicInput): string
 }
 
 /** Navigates from a subagent back to its originating topic card and restores scroll focus. */
-export function returnFromSubagentToTopic(serverId: string, subagentId: string): boolean {
+export function returnFromSubagentToTopic(
+  serverId: string,
+  subagentId: string,
+  detail?: TopicDetailTab | null,
+  leaveSheet?: (destination: WorkspaceTabTarget) => boolean,
+): boolean {
   const store = useTopicStreamViewStore.getState();
-  const subagentKey = buildTopicAgentKey(serverId, subagentId);
-  const anchor = store.returnTopicAnchorByAgentKey[subagentKey];
-  if (!anchor) return false;
+  const layout = useWorkspaceLayoutStore.getState();
+  const key = detail
+    ? detail.serverId === serverId && topicDetailTabKey(layout, detail, subagentId)
+    : buildTopicAgentKey(serverId, subagentId);
+  const anchor = key ? store.returnTopicAnchorByAgentKey[key] : null;
+  if (!key || !anchor) return false;
+  const target = { kind: "agent", agentId: anchor.mainAgentId } as const;
+  const sameWorkspace =
+    detail?.serverId === anchor.serverId && detail.workspaceId === anchor.workspaceId;
+  const workspaceKey = buildWorkspaceTabPersistenceKey(anchor);
+  const sourceTab =
+    workspaceKey && anchor.sourceTabId
+      ? layout
+          .getWorkspaceTabs(workspaceKey)
+          .find(
+            ({ tabId, target: candidate }) =>
+              tabId === anchor.sourceTabId &&
+              candidate.kind === "agent" &&
+              candidate.agentId === anchor.mainAgentId,
+          )
+      : undefined;
 
   const mainKey = buildTopicAgentKey(anchor.serverId, anchor.mainAgentId);
   store.setViewMode(mainKey, "topics");
   store.requestScrollToTopic(mainKey, anchor.topicKey, true, {
+    workspaceId: anchor.workspaceId,
+    tabId: sourceTab?.tabId,
     taskId: anchor.taskId,
     rootMessageId: anchor.rootMessageId,
   });
-  store.setReturnTopicAnchor(subagentKey, null);
+  store.setReturnTopicAnchor(key, null);
 
-  navigateToAgent({
+  const openedFromParent = sameWorkspace && leaveSheet?.(target);
+  if (workspaceKey && sourceTab && revealWorkspaceTab(workspaceKey, sourceTab.tabId)) {
+    if (!sameWorkspace) {
+      navigateToWorkspace({ serverId: anchor.serverId, workspaceId: anchor.workspaceId });
+    }
+    return true;
+  }
+  if (openedFromParent) return true;
+  navigateToWorkspace({
     serverId: anchor.serverId,
-    agentId: anchor.mainAgentId,
     workspaceId: anchor.workspaceId,
+    target,
     asTab: true,
   });
   return true;

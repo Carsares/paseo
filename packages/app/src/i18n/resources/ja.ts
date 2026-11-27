@@ -106,6 +106,9 @@ export const ja: TranslationResources = {
       placeholderWithoutFiles: "ワークスペースとアクションを検索...",
       filePlaceholder: "ファイルを検索...",
       workspacePlaceholder: "ワークスペースを検索...",
+      pending: "要対応",
+      pendingPartial:
+        "一部のホストに接続できないため、すべての項目が表示されていない可能性があります。",
       actionPlaceholder: "アクションを検索...",
       searchingFiles: "ファイルを検索中...",
       noMatches: "一致なし",

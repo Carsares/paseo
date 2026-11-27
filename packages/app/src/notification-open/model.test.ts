@@ -56,6 +56,57 @@ describe("notification open", () => {
       {
         serverId: "h",
         workspaceId: "w",
+        agentId: "main",
+        topicKey: "task:a",
+        reason: "finished",
+        topicAttention: { kind: "report", entryId: "report-a" },
+      },
+      {
+        kind: "agent",
+        serverId: "h",
+        workspaceId: "w",
+        agentId: "main",
+        topicKey: "task:a",
+        attention: { kind: "reply", itemId: "thread:report-a" },
+      },
+    ],
+    [
+      {
+        serverId: "h",
+        workspaceId: "w",
+        agentId: "main",
+        topicKey: "task:b",
+        reason: "permission",
+        topicAttention: {
+          kind: "permission",
+          targetAgentId: "specialist",
+          sourceRequestId: "req-b",
+        },
+      },
+      {
+        kind: "agent",
+        serverId: "h",
+        workspaceId: "w",
+        agentId: "main",
+        topicKey: "task:b",
+        attention: { kind: "permission", requestKey: '["h","specialist","req-b"]' },
+      },
+    ],
+    [
+      {
+        serverId: "h",
+        workspaceId: "w",
+        agentId: "main",
+        topicKey: "task:c",
+        reason: "finished",
+        topicAttention: { kind: "report" },
+      },
+      { kind: "agent", serverId: "h", workspaceId: "w", agentId: "main", topicKey: "task:c" },
+    ],
+    [
+      {
+        serverId: "h",
+        workspaceId: "w",
         agentId: "mc-1",
         topicKey: "task:T-1",
         todoId: "todo-1",

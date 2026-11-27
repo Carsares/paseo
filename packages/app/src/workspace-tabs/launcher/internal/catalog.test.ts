@@ -9,6 +9,7 @@ describe("getBuiltInLaunchOrder", () => {
       "changes",
       "diff",
       "files",
+      "gitGraph",
       "browser",
       "pullRequest",
     ]);
@@ -20,6 +21,7 @@ describe("getBuiltInLaunchOrder", () => {
       "terminal",
       "diff",
       "files",
+      "gitGraph",
       "agent",
       "browser",
       "pullRequest",

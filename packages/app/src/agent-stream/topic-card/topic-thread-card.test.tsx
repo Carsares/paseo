@@ -37,6 +37,11 @@ import {
   TopicThreadCard,
 } from "./topic-thread-card";
 
+vi.mock("expo-router/react-navigation", async () => {
+  const { createContext } = await import("react");
+  return { NavigationContext: createContext(null), NavigationRouteContext: createContext(null) };
+});
+
 vi.mock("react-i18next", async (original) => ({
   ...(await original<typeof import("react-i18next")>()),
   useTranslation: () => ({
@@ -892,9 +897,7 @@ it("forwards expectedBlockingQuestionGeneration, preserves draft on stale_blocki
   );
 });
 
-it("routes legacy DurableItem without exact task binding to standalone approval view instead of in-card topic decide", () => {
-  const onOpenStandaloneDurableItem = vi.fn();
-  const onSubmitTopicDecision = vi.fn();
+it("shows legacy decision details when no submission handler is available", () => {
   const legacyTopic = makeTopicWithLegacyDurableItem();
 
   render(
@@ -903,8 +906,6 @@ it("routes legacy DurableItem without exact task binding to standalone approval 
       topic={legacyTopic}
       isPaneFocused={false}
       supportsButlerV1={true}
-      onOpenStandaloneDurableItem={onOpenStandaloneDurableItem}
-      onSubmitTopicDecision={onSubmitTopicDecision}
       onAutoMarkRead={vi.fn()}
       onMarkTopicMode={vi.fn()}
       onFlushTopicInbox={vi.fn()}
@@ -918,12 +919,9 @@ it("routes legacy DurableItem without exact task binding to standalone approval 
   );
 
   expect(screen.queryByTestId("topic-decision-action-approve-task:T-100")).toBeNull();
-  expect(screen.getByTestId("topic-decision-standalone-hint-task:T-100")).toBeTruthy();
-  fireEvent.click(screen.getByTestId("topic-decision-open-standalone-task:T-100"));
-  expect(onOpenStandaloneDurableItem).toHaveBeenCalledWith(
-    expect.objectContaining({ requestId: "dur-legacy" }),
+  expect(screen.getByTestId("topic-decision-slot-task:T-100").textContent).toContain(
+    "Legacy unbound approval",
   );
-  expect(onSubmitTopicDecision).not.toHaveBeenCalled();
 });
 
 it("preserves original generation across unmount/remount on desktop and never downgrades when stale response lacks a next generation", async () => {

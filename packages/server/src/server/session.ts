@@ -21,7 +21,10 @@ import {
   isSystemInjectedEnvelope,
   parseAgentMessages,
 } from "./agent/agent-messages/envelope.js";
-import { coversFinishedAttention } from "./topic-read-state/attention.js";
+import {
+  coversFinishedAttention,
+  reconcileDelegationFinishedAttention,
+} from "./topic-read-state/attention.js";
 import type { TopicThreadStore } from "./topic-threads/store.js";
 import { AgentDirectory, type BackgroundVisibility } from "./agent/directory.js";
 import { ConnectedHostSession } from "./connected-hosts/index.js";
@@ -4004,6 +4007,26 @@ export class Session {
   private async reconcileFinishedAttention(
     snapshot: WorkspaceTopicReadUpdatedMessage["payload"]["snapshot"],
   ): Promise<void> {
+    if (!this.topicReadState) return;
+    const { mainAgentId, workspaceId } = snapshot;
+    const scope = { workspaceId, mainAgentId };
+    await this.topicReadState.withState(scope, async (current) => {
+      await this.reconcileMainFinishedAttention(current);
+      if (this.topicControl) {
+        await reconcileDelegationFinishedAttention(current, {
+          control: this.topicControl,
+          manager: this.agentManager,
+          storage: this.agentStorage,
+          tasks: this.taskLedger,
+          thread: this.topicThreadStore,
+        });
+      }
+    });
+  }
+
+  private async reconcileMainFinishedAttention(
+    snapshot: WorkspaceTopicReadUpdatedMessage["payload"]["snapshot"],
+  ): Promise<void> {
     const { mainAgentId, workspaceId } = snapshot;
     const live = this.agentManager.getAgent(mainAgentId);
     const stored = live ? null : await this.agentStorage.get(mainAgentId);
@@ -4022,33 +4045,30 @@ export class Session {
       : stored?.attentionTimestamp;
     const attentionAt = currentAttentionTimestamp ? Date.parse(currentAttentionTimestamp) : NaN;
     if (!currentAttentionTimestamp || !Number.isFinite(attentionAt)) return;
-    if (!this.topicReadState) return;
-    await this.topicReadState.withState(snapshot, async (current) => {
-      await this.agentManager.clearTeamConclusionAttention(
-        mainAgentId,
-        { workspaceId, attentionTimestamp: currentAttentionTimestamp, reason: "finished" },
-        async () => {
-          const [tasks, thread] = await Promise.all([
-            this.taskLedger.list(workspaceId),
-            this.topicThreadStore?.list({ workspaceId, mainAgentId }) ?? [],
-          ]);
-          const timeline = live
-            ? this.agentManager.fetchTimeline(mainAgentId, { limit: 0 })
-            : stored && (await this.agentManager.readStoredTimeline(stored, { limit: 0 }));
-          if (!timeline) return false;
-          const completion = live?.lastTurnCompletion?.event;
-          return coversFinishedAttention({
-            snapshot: current,
-            epoch: timeline.epoch,
-            rows: timeline.rows,
-            tasks,
-            thread,
-            attentionAt,
-            completedTurnId: completion?.type === "turn_completed" ? completion.turnId : undefined,
-          });
-        },
-      );
-    });
+    await this.agentManager.clearTeamConclusionAttention(
+      mainAgentId,
+      { workspaceId, attentionTimestamp: currentAttentionTimestamp, reason: "finished" },
+      async () => {
+        const [tasks, thread] = await Promise.all([
+          this.taskLedger.list(workspaceId),
+          this.topicThreadStore?.list({ workspaceId, mainAgentId }) ?? [],
+        ]);
+        const timeline = live
+          ? this.agentManager.fetchTimeline(mainAgentId, { limit: 0 })
+          : stored && (await this.agentManager.readStoredTimeline(stored, { limit: 0 }));
+        if (!timeline) return false;
+        const completion = live?.lastTurnCompletion?.event;
+        return coversFinishedAttention({
+          snapshot,
+          epoch: timeline.epoch,
+          rows: timeline.rows,
+          tasks,
+          thread,
+          attentionAt,
+          completedTurnId: completion?.type === "turn_completed" ? completion.turnId : undefined,
+        });
+      },
+    );
   }
 
   private dispatchMetadataMessage(msg: SessionInboundMessage): Promise<void> | undefined {

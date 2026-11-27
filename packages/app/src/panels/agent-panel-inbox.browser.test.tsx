@@ -1,12 +1,19 @@
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { BottomSheetModalProvider } from "@gorhom/bottom-sheet";
+import { PortalProvider } from "@gorhom/portal";
 import {
   PARENT_AGENT_ID_LABEL,
+  PARENT_SERVER_ID_LABEL,
   SIDE_CHAT_LABEL,
   SIDE_OF_AGENT_ID_LABEL,
   WORKSPACE_MAIN_ROLE,
   WORKSPACE_ROLE_LABEL,
 } from "@getpaseo/protocol/agent-labels";
-import type { PendingSubagentInbox, ServerInfoStatusPayload } from "@getpaseo/protocol/messages";
+import type {
+  PendingSubagentInbox,
+  ServerInfoStatusPayload,
+  TopicThreadEntry,
+} from "@getpaseo/protocol/messages";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, within } from "@testing-library/dom";
 import { act, type ReactNode, useMemo } from "react";
@@ -21,10 +28,6 @@ import {
   CHAT_OUTLINE_GUTTER_INSET,
   CHAT_OUTLINE_MIN_PANEL_WIDTH,
 } from "@/agent-stream/chat-outline/geometry";
-import {
-  TopicStreamModeControl,
-  TopicStreamModeHeaderProvider,
-} from "@/agent-stream/topic-card/topic-stream-mode-control";
 import { TOPIC_VIEWPORT_AUTO_READ_MS } from "@/agent-stream/topic-card/use-topic-viewport-read";
 import { CHAT_COLUMN_RAIL_DATASET, ChatColumnRailSurface } from "@/chat-rail";
 import { CommandCenterProvider } from "@/command-center/provider";
@@ -60,17 +63,50 @@ import { collectAllTabs, useWorkspaceLayoutStore } from "@/stores/workspace-layo
 import { navigateToWorkspace } from "@/stores/navigation-active-workspace-store";
 import { DEFAULT_CONTENT_MAX_WIDTH } from "@/styles/theme";
 import {
-  createTeamMessageJumpStore,
-  TeamMessageJumpProvider,
-} from "@/subagents/team-directory/message-jump-store";
+  createTopicMessageJumpStore,
+  TopicMessageJumpProvider,
+} from "@/agent-stream/topic-message-jump-store";
+import { TodoEditorSheet } from "@/todos/todo-editor-sheet";
 import { workspaceTopicReadQueryKey } from "@/topic-read/queries";
 import type { StreamItem } from "@/types/stream";
 import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
+import { openSubagentFromTopic } from "@/subagents/open-from-topic";
 import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
 import { AgentConversationPanel } from "./agent-panel";
 import { PendingSubagentInboxBar } from "./agent-panel-inbox";
 
 vi.mock("@/stores/navigation-active-workspace-store", { spy: true });
+
+// The shared Vitest alias omits the sheet entirely. Keep the real menu and portal,
+// and model only Gorhom's imperative presentation lifecycle in Chromium.
+vi.mock("@gorhom/bottom-sheet", async (importOriginal) => {
+  const [actual, { Portal }, { createElement, forwardRef, useImperativeHandle, useState }] =
+    await Promise.all([
+      importOriginal<typeof import("@gorhom/bottom-sheet")>(),
+      import("@gorhom/portal"),
+      import("react"),
+    ]);
+  return {
+    ...actual,
+    BottomSheetModal: forwardRef(
+      ({ children, onDismiss }: { children: ReactNode; onDismiss?: () => void }, ref) => {
+        const [presented, setPresented] = useState(false);
+        useImperativeHandle(
+          ref,
+          () => ({
+            present: () => setPresented(true),
+            dismiss: () => {
+              setPresented(false);
+              onDismiss?.();
+            },
+          }),
+          [onDismiss],
+        );
+        return presented ? createElement(Portal, null, children) : null;
+      },
+    ),
+  };
+});
 
 vi.mock("@/styles/theme", async (importOriginal) => {
   const theme = await importOriginal<typeof import("@/styles/theme")>();
@@ -224,7 +260,11 @@ function ConversationShell({ children }: { children: ReactNode }) {
       <ToastProvider>
         <CommandCenterProvider>
           <KeyboardActionDispatcherProvider>
-            <MobilePanelsProvider>{children}</MobilePanelsProvider>
+            <PortalProvider>
+              <BottomSheetModalProvider>
+                <MobilePanelsProvider>{children}</MobilePanelsProvider>
+              </BottomSheetModalProvider>
+            </PortalProvider>
           </KeyboardActionDispatcherProvider>
         </CommandCenterProvider>
       </ToastProvider>
@@ -260,6 +300,15 @@ const topicWorkspaceKey = buildWorkspaceTabPersistenceKey({
   serverId,
   workspaceId: pane.workspaceId,
 });
+
+function specialistPaneValue(
+  address: { serverId: string; workspaceId: string },
+  host: PaneContextValue["host"],
+  tabId: string,
+  target: PaneContextValue["target"],
+): PaneContextValue {
+  return { ...pane, ...address, host, tabId, target };
+}
 
 function OpenedSpecialistPane({ children }: { children: ReactNode }) {
   const tab = useWorkspaceLayoutStore((state) => {
@@ -339,18 +388,17 @@ async function mountTopicConversation(
   width: number,
   queueWhenRunning = false,
   additionalTopicItems: StreamItem[] = [],
-  modeInHeader = false,
   options?: {
     paneHost?: PaneContextValue["host"];
     sideChatSourceId?: string;
     rewindRecovery?: "subagent" | "main";
     workspaceKind?: WorkspaceDescriptor["workspaceKind"];
-    headerWorkspaceId?: string;
-    paneFallback?: { agentId: string; tabId: string };
     chatOutline?: boolean;
     features?: ServerInfoStatusPayload["features"];
     sameTopicPrompt?: string;
     renderOpenedSpecialist?: boolean;
+    jumpStore?: ReturnType<typeof createTopicMessageJumpStore>;
+    renderTodoEditor?: boolean;
   },
 ) {
   compactTestLayout = width < 600;
@@ -426,12 +474,13 @@ async function mountTopicConversation(
   store.applyAgentTimelineResponseState(serverId, agentId, {
     items: [
       ...(hasTopics
-        ? ["a", "b"].map((id) => ({
+        ? ["a", "b"].map((id, index) => ({
             kind: "user_message" as const,
             id,
             messageId: id,
             text: options?.sameTopicPrompt ?? `Topic ${id}`,
             timestamp: new Date("2026-04-20T00:00:00.000Z"),
+            timelineCursor: { epoch: "browser-epoch", seq: index - 1 },
           }))
         : []),
       ...additionalTopicItems,
@@ -464,28 +513,14 @@ async function mountTopicConversation(
     root.render(
       <QueryClientProvider client={settings}>
         <ConversationShell>
-          <TeamMessageJumpProvider store={createTeamMessageJumpStore()}>
+          <TopicMessageJumpProvider store={options?.jumpStore ?? createTopicMessageJumpStore()}>
             <TopicConversationNavigation showSpecialist={options?.renderOpenedSpecialist}>
               <ConversationPane paneHost={options?.paneHost}>
-                <TopicStreamModeHeaderProvider
-                  serverId={serverId}
-                  workspaceId={options?.headerWorkspaceId ?? pane.workspaceId}
-                  agentId={modeInHeader || options?.headerWorkspaceId ? agentId : null}
-                  paneFallback={options?.paneFallback}
-                >
-                  {modeInHeader ? (
-                    <TopicStreamModeControl
-                      serverId={serverId}
-                      agentId={agentId}
-                      workspaceId={pane.workspaceId}
-                      compact={width < 600}
-                    />
-                  ) : null}
-                  <AgentConversationPanel />
-                </TopicStreamModeHeaderProvider>
+                <AgentConversationPanel />
               </ConversationPane>
             </TopicConversationNavigation>
-          </TeamMessageJumpProvider>
+            {options?.renderTodoEditor ? <TodoEditorSheet /> : null}
+          </TopicMessageJumpProvider>
         </ConversationShell>
       </QueryClientProvider>,
     ),
@@ -538,7 +573,6 @@ it.each([
           timestamp: new Date("2026-04-20T00:03:00.000Z"),
         },
       ],
-      false,
       { rewindRecovery: conversation, workspaceKind },
     );
     if (queries) {
@@ -550,48 +584,15 @@ it.each([
   },
 );
 
-it("shows the pane toolbar when the header belongs to another workspace", async () => {
-  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
-  await mountTopicConversation(client, true, 1000, false, [], false, {
-    headerWorkspaceId: "another-workspace",
-  });
-  expect(view.getAllByTestId("topic-stream-mode-switch")).toHaveLength(1);
-  expect(view.getByTestId("topic-stream-top-bar")).toBeTruthy();
-});
-
-it.each([
-  { fallbackTabId: pane.tabId, showsModeSwitch: true },
-  { fallbackTabId: "other-main-tab", showsModeSwitch: false },
-])(
-  "shows the fallback on the selected copy of a split Main tab ($fallbackTabId)",
-  async ({ fallbackTabId, showsModeSwitch }) => {
+it.each([1000, 390, 420])(
+  "switches views and opens scoped workspace todos from the content toolbar at %i px",
+  async (width) => {
     const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
-    await mountTopicConversation(client, true, 1000, false, [], false, {
-      paneFallback: { agentId, tabId: fallbackTabId },
-    });
-    expect(Boolean(view.queryByTestId("topic-stream-top-bar"))).toBe(showsModeSwitch);
-  },
-);
-
-it.each([
-  { width: 1000, language: "en", topicsName: "Topic stream", timelineName: "Full timeline" },
-  { width: 390, language: "en", topicsName: "Topic stream", timelineName: "Full timeline" },
-  { width: 320, language: "zh-CN", topicsName: "任务话题流", timelineName: "完整时间线" },
-])(
-  "switches the active conversation from the header at $width px ($language)",
-  async ({ width, language, topicsName, timelineName }) => {
-    await i18n.changeLanguage(language);
-    const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+    const listTodos = vi
+      .spyOn(client, "listWorkspaceTodos")
+      .mockResolvedValue({ requestId: "list", items: [], error: null });
     vi.spyOn(client, "markWorkspaceTopicRead").mockImplementation(() => new Promise(() => {}));
-    const markAllRead = vi
-      .spyOn(client, "markAllWorkspaceTopicsRead")
-      .mockResolvedValue({ requestId: "mark-all", snapshots: [], error: null });
     const agentKey = buildTopicAgentKey(serverId, agentId);
-    const switcher = page.getByTestId("topic-stream-mode-switch");
-    const topicsOption = page.getByTestId("topic-stream-mode-topics");
-    const timelineOption = page.getByTestId("topic-stream-mode-timeline");
-    const isCompact = width < 600;
-    const actionTrigger = isCompact ? switcher : page.getByTestId("topic-stream-actions");
     await mountTopicConversation(
       client,
       true,
@@ -604,53 +605,135 @@ it.each([
           messageId: "unread-answer",
           text: "Unread answer",
           timestamp: new Date("2026-04-20T00:01:00.000Z"),
-          timelineCursor: { epoch: "browser-epoch", seq: 2 },
+          timelineCursor: { epoch: "browser-epoch", seq: 3 },
         },
       ],
-      true,
+      { features: { workspaceTodos: true }, renderTodoEditor: true },
     );
 
-    expect(view.queryByTestId("topic-stream-top-bar")).toBeNull();
-    expect(view.getAllByTestId("topic-stream-mode-switch")).toHaveLength(1);
-    if (isCompact) {
-      await expect.element(switcher).toHaveAccessibleName(topicsName);
-      const { width: buttonWidth, height: buttonHeight } = switcher
-        .element()
-        .getBoundingClientRect();
-      expect([buttonWidth, buttonHeight]).toEqual([44, 44]);
-      await userEvent.click(switcher);
-      await expect.element(topicsOption).toHaveAttribute("aria-checked", "true");
-      await expect.element(timelineOption).toHaveAttribute("aria-checked", "false");
-    }
-    await userEvent.click(timelineOption);
-    await expect.element(page.getByTestId("topic-stream-list")).not.toBeInTheDocument();
-    expect(useTopicStreamViewStore.getState().viewModeByAgentKey[agentKey]).toBe("timeline");
-
-    if (isCompact) {
-      await expect.element(switcher).toHaveAccessibleName(timelineName);
-    }
-    await userEvent.click(actionTrigger);
-    if (isCompact) {
-      await expect.element(topicsOption).toHaveAttribute("aria-checked", "false");
-      await expect.element(timelineOption).toHaveAttribute("aria-checked", "true");
-    }
-    expect(page.getByTestId("topic-stream-unread-only").query()).toBeNull();
-    await userEvent.click(page.getByTestId("topic-stream-mark-all-read"));
-    expect(markAllRead).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ workspaceId: pane.workspaceId, mainAgentId: agentId, maxSeq: 2 }),
+    const toolbar = page.getByTestId("topic-stream-top-bar");
+    const switcher = toolbar.getByTestId("topic-stream-mode-switch");
+    const topics = switcher.getByTestId("topic-stream-mode-topics");
+    const timeline = switcher.getByTestId("topic-stream-mode-timeline");
+    await expect.element(topics).toHaveAttribute("aria-pressed", "true");
+    const bounds = switcher.element().getBoundingClientRect();
+    expect(bounds.right).toBeLessThanOrEqual(width);
+    expect(topics.element().getBoundingClientRect().width).toBe(
+      timeline.element().getBoundingClientRect().width,
     );
-    await userEvent.click(actionTrigger);
-    await userEvent.click(page.getByTestId("topic-stream-add-todo"));
+    expect(view.queryByTestId("subagents-track-header")).toBeNull();
+
+    await toolbar.getByTestId("topic-stream-unread-only").click();
+    expect(useTopicStreamViewStore.getState().unreadOnlyByAgentKey[agentKey]).toBe(true);
+    await toolbar.getByTestId("topic-stream-unread-only").click();
+    await timeline.click();
+    await expect.element(timeline).toHaveAttribute("aria-pressed", "true");
+    await expect.element(page.getByText("Unread answer", { exact: true })).toBeVisible();
+    expect(toolbar.getByTestId("topic-stream-unread-only").query()).toBeNull();
+    expect(switcher.element().getBoundingClientRect().width).toBe(bounds.width);
+
+    await toolbar.getByTestId("topic-stream-todos").click();
+    await expect.element(page.getByTestId("workspace-todos-view")).toBeVisible();
+    await expect.poll(() => listTodos.mock.calls.length).toBeGreaterThan(0);
+    expect(listTodos).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId: pane.workspaceId }),
+    );
+    const panel = page.getByTestId("topic-stream-todos-panel").element();
+    const { ownerDocument } = panel;
+    const { clientWidth, clientHeight } = ownerDocument.documentElement;
+    expect(clientWidth).toBe(width);
+    if (width < 600) {
+      expect(panel.getAttribute("role")).toBe("dialog");
+      await expect.poll(() => panel.getBoundingClientRect().bottom).toBeCloseTo(clientHeight, 0);
+      expect(panel.getBoundingClientRect().width).toBe(width);
+      expect(panel.contains(ownerDocument.elementFromPoint(width / 2, clientHeight - 1))).toBe(
+        true,
+      );
+    } else {
+      await expect.poll(() => panel.getBoundingClientRect().width).toBeCloseTo(352, 0);
+      expect(panel.getBoundingClientRect().bottom).toBeLessThan(clientHeight);
+    }
+    await page.getByTestId("workspace-todo-open-editor").click();
     expect(useTopicStreamViewStore.getState().todoEditorRequest).toEqual({
       serverId,
       workspaceId: pane.workspaceId,
     });
-    if (isCompact) await userEvent.click(switcher);
-    await userEvent.click(topicsOption);
-    await expect.element(page.getByTestId("topic-stream-list")).toBeInTheDocument();
-    expect(useTopicStreamViewStore.getState().viewModeByAgentKey[agentKey]).toBe("topics");
+    await expect.element(page.getByTestId("workspace-todos-view")).not.toBeInTheDocument();
+    await expect.element(page.getByTestId("todo-editor-sheet")).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByTestId("todo-editor-sheet")).not.toBeInTheDocument();
+    await topics.click();
+    await expect.element(page.getByTestId("topic-stream-list")).toBeVisible();
   },
 );
+
+it("jumps from a topic card to its timeline prompt and back to the same card", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const jumpStore = createTopicMessageJumpStore();
+  const acknowledgeJump = vi.spyOn(jumpStore, "acknowledgeJump");
+  await mountTopicConversation(client, true, 390, false, [], {
+    jumpStore,
+    sameTopicPrompt: "Identical prompts",
+  });
+  const topic = "msg:b";
+  await page.getByTestId(`topic-card-menu-${topic}`).click();
+  await page.getByTestId(`topic-card-open-timeline-${topic}`).click();
+  const returnToTopic = page.getByTestId("timeline-open-topic-b");
+  await expect.element(returnToTopic).toBeVisible();
+  await expect.poll(() => acknowledgeJump.mock.calls.length).toBe(1);
+  await returnToTopic.click();
+  await expect.element(page.getByTestId(`topic-thread-card-${topic}`)).toBeVisible();
+  await expect.poll(() => acknowledgeJump.mock.calls.length).toBe(2);
+  expect(jumpStore.getIntent()).toBeNull();
+  await expect
+    .element(page.getByTestId("topic-stream-mode-topics"))
+    .toHaveAttribute("aria-pressed", "true");
+});
+
+it("shows only running child conversations in the compact composer track", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  await mountTopicConversation(client, true, 390);
+  const main = useSessionStore.getState().sessions[serverId]!.agents.get(agentId)!;
+  const child = {
+    ...main,
+    id: "working-child",
+    title: "Working child",
+    labels: { [PARENT_AGENT_ID_LABEL]: agentId },
+    status: "running" as const,
+    turn: {
+      phase: "open" as const,
+      turnId: "working-turn",
+      startedAt: null,
+      cancellationRequestId: null,
+    },
+  };
+  const idle = {
+    ...child,
+    id: "idle-child",
+    title: "Idle child",
+    status: "idle" as const,
+    turn: main.turn,
+  };
+  const publishChildren = (includeActiveChild: boolean) =>
+    act(() =>
+      store.setAgents(
+        serverId,
+        new Map([
+          [agentId, main],
+          [idle.id, idle],
+          [child.id, includeActiveChild ? child : { ...child, status: "idle", turn: main.turn }],
+        ]),
+      ),
+    );
+  publishChildren(true);
+  const track = page.getByTestId("subagents-track-header");
+  await expect.element(track).toBeVisible();
+  await track.click();
+  await expect.element(page.getByTestId("subagents-track-row-working-child")).toBeVisible();
+  await expect.element(page.getByTestId("subagents-track-row-idle-child")).not.toBeInTheDocument();
+  publishChildren(false);
+  await expect.element(track).not.toBeInTheDocument();
+});
 
 it("preserves a wide draft when the viewport marks its topic read and the filter hides it", async () => {
   const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
@@ -710,7 +793,6 @@ it("preserves a wide draft when the viewport marks its topic read and the filter
     });
     await expect.element(input).not.toBeInTheDocument();
     expect(view.getByTestId("topic-stream-top-bar")).toBeTruthy();
-    await userEvent.click(page.getByTestId("topic-stream-actions"));
     await userEvent.click(page.getByTestId("topic-stream-unread-only"));
     await expect.element(input).toHaveValue("Draft while reading");
   } finally {
@@ -883,7 +965,7 @@ it.each(["settled", "revoked", "invalidated"] as const)(
         },
       });
     };
-    await mountTopicConversation(client, true, 1000, false, [], false, {
+    await mountTopicConversation(client, true, 1000, false, [], {
       features: { workspaceTopicControlV1: true },
       sameTopicPrompt: "Same first question",
       renderOpenedSpecialist: true,
@@ -1002,6 +1084,289 @@ it.each(["settled", "revoked", "invalidated"] as const)(
   },
 );
 
+it("reveals a deduplicated report by its original thread reply ID", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const scope = {
+    workspaceId: pane.workspaceId,
+    mainAgentId: agentId,
+    topicKey: "msg:b",
+    rootMessageId: "b",
+  };
+  const address = {
+    workspaceId: scope.workspaceId,
+    mainAgentId: agentId,
+    subscriptionId: "report-attention",
+    snapshotEpoch: "reports",
+    revision: 1,
+  };
+  const recipient = { targetServerId: "specialist-host", targetAgentId: "specialist" };
+  const makeEntry = (entryId: string, seq: number, text: string): TopicThreadEntry => ({
+    ...scope,
+    entryId,
+    seq,
+    role: "agent_reply",
+    origin: "subagent_report",
+    authorAgentId: recipient.targetAgentId,
+    routedAgentId: recipient.targetAgentId,
+    sourceMessageId: JSON.stringify([recipient.targetServerId, recipient.targetAgentId, entryId]),
+    text,
+    status: "completed",
+    createdAt: `2026-04-20T00:01:0${seq}.000Z`,
+    updatedAt: `2026-04-20T00:01:0${seq}.000Z`,
+  });
+  const report = makeEntry("anchored-report", 1, "**Identical report body**");
+  const sameText = makeEntry("different-report", 2, report.text);
+  const empty = makeEntry("empty-report", 3, " ");
+  const markRead = vi.spyOn(client, "markWorkspaceTopicRead").mockResolvedValue({
+    requestId: "mark",
+    snapshot: null,
+    error: null,
+  });
+  vi.spyOn(client, "getWorkspaceTopicReadState").mockResolvedValue({
+    requestId: "read-state",
+    snapshot: {
+      workspaceId: scope.workspaceId,
+      mainAgentId: scope.mainAgentId,
+      watermarkEpoch: "browser-epoch",
+      watermarkSeq: 0,
+      watermarkTimestampMs: 0,
+      topics: [],
+      revision: 1,
+    },
+    error: null,
+  });
+  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+    ...address,
+    requestId: "entries",
+    entries: [report, sameText, empty],
+    error: null,
+  });
+  vi.spyOn(client, "subscribeWorkspaceTopicControl").mockReturnValue({
+    subscriptionId: address.subscriptionId,
+    ready: new Promise<never>(() => {}),
+    subscribe(listener) {
+      listener.snapshot({ ...address, active: true, status: "ok", access: "read_only" });
+      return () => {};
+    },
+    release: async () => {},
+  });
+  vi.spyOn(client, "listWorkspaceTopicControl").mockResolvedValue({
+    requestId: "list",
+    result: {
+      status: "ok",
+      snapshot: {
+        ...address,
+        nextCursor: null,
+        topics: [
+          {
+            scope,
+            revision: 1,
+            delegations: [],
+            inputs: [],
+            permissions: [],
+            milestones: [],
+            reportCoverage: {
+              revision: 1,
+              required: 2,
+              received: 2,
+              reports: [report, empty].map((entry) => ({
+                delegationId: entry.entryId,
+                state: "received",
+                recipient,
+                sourceMessageId: entry.sourceMessageId,
+              })),
+            },
+            acceptance: { state: "not_requested" },
+          },
+        ],
+      },
+    },
+  });
+  const viewStore = useTopicStreamViewStore.getState();
+  const agentKey = buildTopicAgentKey(serverId, agentId);
+  const request = (itemId: string) => {
+    act(() =>
+      viewStore.requestScrollToTopic(agentKey, scope.topicKey, true, {
+        workspaceId: pane.workspaceId,
+        rootMessageId: scope.rootMessageId,
+        attention: { kind: "reply", itemId },
+      }),
+    );
+  };
+  const pending = () => useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey];
+  await mountTopicConversation(client, true, 780, false, [], {
+    features: { workspaceTopicControlV1: true },
+  });
+  const reports = page.getByRole("button", { name: "Required reports (2)" });
+  await expect.element(reports).toHaveAttribute("aria-expanded", "false");
+  const retained = page.getByTestId("topic-control-report-anchored-report");
+  const otherBody = page.getByTestId("topic-reply-thread-different-report");
+  const realReplyId = `thread:${report.entryId}`;
+  await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 100));
+  expect(markRead).not.toHaveBeenCalled();
+  request(realReplyId);
+  await expect.element(retained.getByText("Identical report body")).toBeVisible();
+  await expect.element(otherBody).not.toBeInTheDocument();
+  await vi.waitFor(() => expect(pending()).toBeNull());
+  await expect.element(reports).toHaveAttribute("aria-expanded", "true");
+  await vi.waitFor(
+    () =>
+      expect(markRead).toHaveBeenCalledWith(
+        expect.objectContaining({
+          topicKey: scope.topicKey,
+          timestampMs: Date.parse(report.updatedAt),
+        }),
+      ),
+    5000,
+  );
+
+  request(`thread:${sameText.entryId}`);
+  await expect.element(otherBody.getByText("Identical report body")).toBeVisible();
+  await vi.waitFor(() => expect(pending()).toBeNull());
+
+  const emptyId = `thread:${empty.entryId}`;
+  request(emptyId);
+  await expect.element(page.getByTestId("topic-control-report-empty-report")).toBeVisible();
+  await expect
+    .element(retained.getByTestId("topic-reply-thread-empty-report"))
+    .not.toBeInTheDocument();
+  expect(pending()?.attention).toEqual({ kind: "reply", itemId: emptyId });
+  expect(
+    markRead.mock.calls.some(([input]) => input.timestampMs === Date.parse(empty.updatedAt)),
+  ).toBe(false);
+  viewStore.acknowledgeScrollToTopic(agentKey, pending()!.requestId);
+});
+
+it.each([
+  { host: "main", hasParentLabels: true },
+  { host: "sheet", hasParentLabels: true },
+  { host: "main", hasParentLabels: false },
+] as const)(
+  "returns from the actual remote specialist $host pane to the source host (parent labels: $hasParentLabels)",
+  async ({ host, hasParentLabels }) => {
+    const runtime = getHostRuntimeStore();
+    const existingSnapshot = runtime.getSnapshot.bind(runtime);
+    const source = { serverId, workspaceId: pane.workspaceId };
+    const sourceClient = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+    await mountTopicConversation(sourceClient, true, 780);
+    const remote = { serverId: "remote-specialist-host", workspaceId: "remote-workspace" };
+    const childId = "remote-specialist";
+    const client = new DaemonClient({ url: "ws://unused.test", clientId: remote.serverId });
+    const runtimeSnapshot = runtime.getSnapshot(serverId)!;
+    const remoteSnapshot = { ...runtimeSnapshot, serverId: remote.serverId, client };
+    vi.spyOn(runtime, "getSnapshot").mockImplementation((id) => {
+      if (id === serverId) return runtimeSnapshot;
+      if (id === remote.serverId) return remoteSnapshot;
+      return existingSnapshot(id);
+    });
+    store.initializeSession(remote.serverId, client);
+    const main = useSessionStore.getState().sessions[serverId]!.agents.get(agentId)!;
+    const child: Agent = {
+      ...main,
+      serverId: remote.serverId,
+      id: childId,
+      workspaceId: remote.workspaceId,
+      parentAgentId: null,
+      labels: hasParentLabels
+        ? { [PARENT_AGENT_ID_LABEL]: agentId, [PARENT_SERVER_ID_LABEL]: serverId }
+        : {},
+    };
+    store.setAgents(
+      remote.serverId,
+      new Map<string, Agent>([
+        [childId, child],
+        [agentId, { ...child, id: agentId, title: "Wrong same-name parent", labels: {} }],
+      ]),
+    );
+    store.applyAgentTimelineResponseState(remote.serverId, childId, {
+      items: [
+        {
+          kind: "assistant_message",
+          id: "remote-report",
+          text: "Remote specialist report",
+          timestamp: new Date("2026-04-20T00:00:00.000Z"),
+        },
+      ],
+      head: [],
+      range: null,
+      older: "none",
+      newer: false,
+      synchronized: true,
+      acknowledgedClientMessageIds: [],
+    });
+    const layout = useWorkspaceLayoutStore.getState();
+    const sourceKey = buildWorkspaceTabPersistenceKey(source)!;
+    const remoteKey = buildWorkspaceTabPersistenceKey(remote)!;
+    const target = { kind: "agent", agentId: childId } as const;
+    const sourceTabId = layout.openTab({
+      workspaceKey: sourceKey,
+      target: pane.target,
+      intent: "new",
+    })!;
+    const tabId = layout.openTab({ workspaceKey: remoteKey, target, intent: "new" })!;
+    const navigate = vi.mocked(navigateToWorkspace).mockReturnValue("/workspace");
+    const agentKey = buildTopicAgentKey(serverId, agentId);
+    try {
+      act(() =>
+        openSubagentFromTopic({
+          ...source,
+          parentTabId: sourceTabId,
+          targetServerId: remote.serverId,
+          targetAgentId: childId,
+          mainAgentId: agentId,
+          topicKey: "msg:b",
+          rootMessageId: "b",
+          promptPreview: "Topic b",
+        }),
+      );
+      expect(navigate).toHaveBeenLastCalledWith(expect.objectContaining(remote));
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const remotePane = specialistPaneValue(remote, host, tabId, target);
+      await act(async () =>
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <ConversationShell>
+              <ConversationPane paneValue={remotePane}>
+                <AgentConversationPanel />
+              </ConversationPane>
+            </ConversationShell>
+          </QueryClientProvider>,
+        ),
+      );
+      const back = page.getByTestId(
+        host === "main" ? "composer-parent-agent-pill" : "parent-agent-callout-open",
+      );
+      await expect.element(back).toBeVisible();
+      await expect.element(page.getByText("Back to topic · Topic b")).toBeVisible();
+      await back.click();
+      expect(navigate).toHaveBeenLastCalledWith(source);
+      expect(
+        useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey],
+      ).toMatchObject({
+        workspaceId: source.workspaceId,
+        tabId: sourceTabId,
+        topicKey: "msg:b",
+      });
+      expect(
+        useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[
+          buildTopicAgentKey(remote.serverId, agentId)
+        ],
+      ).toBeUndefined();
+      if (!hasParentLabels) await expect.element(back).not.toBeInTheDocument();
+    } finally {
+      navigate.mockRestore();
+      act(() => {
+        const topicView = useTopicStreamViewStore.getState();
+        const request = topicView.pendingScrollTopicByAgentKey[agentKey];
+        if (request) topicView.acknowledgeScrollToTopic(agentKey, request.requestId);
+        layout.closeTab(sourceKey, sourceTabId);
+        layout.closeTab(remoteKey, tabId);
+        store.clearSession(remote.serverId);
+      });
+    }
+  },
+);
+
 it("keeps a compact topic draft and attachment while write access is revoked", async () => {
   const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
   type Listener = Parameters<
@@ -1107,7 +1472,7 @@ it("keeps a compact topic draft and attachment while write access is revoked", a
       ],
     },
   });
-  await mountTopicConversation(client, true, 390, false, [], false, {
+  await mountTopicConversation(client, true, 390, false, [], {
     features: { workspaceTopicControlV1: true },
   });
   await expect.element(page.getByText("Topic a", { exact: true })).toBeVisible();
@@ -1331,7 +1696,7 @@ it.each([
       timelineCursor: { ...quoteAnswer.timelineCursor, seq: 3 },
       text: "Second result in the same turn.",
     };
-    await mountTopicConversation(client, true, 1000, false, [first, second], true);
+    await mountTopicConversation(client, true, 1000, false, [first, second]);
     await userEvent.click(page.getByTestId("topic-stream-mode-timeline"));
     await userEvent.click(page.getByRole("button", { name: "View turn details" }));
     const firstRow = page.getByText(first.text, { exact: true });
@@ -1487,7 +1852,7 @@ it("keeps the side chat quote on the Main composer reached through the asTab fal
     target,
   });
   try {
-    await mountTopicConversation(client, true, 390, false, [quoteAnswer], false, {
+    await mountTopicConversation(client, true, 390, false, [quoteAnswer], {
       sideChatSourceId: sourceAgentId,
     });
     useTopicStreamViewStore.getState().setActiveReplyTopic(sourceKey, target);
@@ -1517,7 +1882,7 @@ it("keeps the side chat quote on the Main composer reached through the asTab fal
 it("does not offer Quote in a read-only sheet without a composer", async () => {
   const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
   try {
-    await mountTopicConversation(client, true, 390, false, [quoteAnswer], false, {
+    await mountTopicConversation(client, true, 390, false, [quoteAnswer], {
       paneHost: "sheet",
     });
     act(() => {
@@ -1741,7 +2106,7 @@ it.each(["the historical report", "the composer"])(
     store.initializeSession(serverId, client);
     const settings = new QueryClient();
     settings.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
-    const jumpStore = createTeamMessageJumpStore();
+    const jumpStore = createTopicMessageJumpStore();
     const acknowledgeJump = vi.spyOn(jumpStore, "acknowledgeJump");
     const requestId = jumpStore.requestJump({
       serverId,
@@ -1775,11 +2140,11 @@ it.each(["the historical report", "the composer"])(
       root.render(
         <QueryClientProvider client={settings}>
           <ConversationShell>
-            <TeamMessageJumpProvider store={jumpStore}>
+            <TopicMessageJumpProvider store={jumpStore}>
               <ConversationPane>
                 <AgentConversationPanel />
               </ConversationPane>
-            </TeamMessageJumpProvider>
+            </TopicMessageJumpProvider>
           </ConversationShell>
         </QueryClientProvider>,
       ),
@@ -1931,17 +2296,15 @@ it("aligns topic cards, decisions, tracks and composer while reserving the timel
     width,
     false,
     [],
-    true,
     { chatOutline: true, features: reminderFeatures },
   );
-  await userEvent.click(page.getByRole("button", { name: "Hide team directory" }));
 
   const railSelector = '[data-chat-rail-lane="true"]';
   const topicCard = () => view.getByTestId("topic-thread-card-msg:a");
   const tracks = () => view.getByTestId("composer-track-scroll");
   const decision = await view.findByTestId("durable-item-card");
   const decisionRail = view.getByTestId("agent-durable-items-rail");
-  const task = await view.findByTestId("workspace-task-ledger");
+  expect(view.getByTestId("workspace-task-ledger")).toBeTruthy();
   const composerRail = () => {
     const input: HTMLElement = view.getByRole("textbox", { name: "Message agent..." });
     return input.closest<HTMLElement>(railSelector)!;
@@ -1966,7 +2329,6 @@ it("aligns topic cards, decisions, tracks and composer while reserving the timel
 
   expect(decisionRail.matches(railSelector)).toBe(true);
   expectTracksBelowTopicViewport();
-  expect(decision.getBoundingClientRect().bottom).toBeLessThan(task.getBoundingClientRect().top);
   expectTopicColumns(DEFAULT_CONTENT_MAX_WIDTH);
   await userEvent.click(page.getByTestId("topic-stream-mode-timeline"));
   await vi.waitFor(() => {
@@ -1995,22 +2357,22 @@ it("aligns topic cards, decisions, tracks and composer while reserving the timel
   expectTracksBelowTopicViewport();
 });
 
-it("keeps the task pill clear of the decision evidence in a compact conversation", async () => {
+it("keeps standalone decisions visible and opens the compact task ledger above the composer", async () => {
   await mountTopicConversation(
     createDecisionReminderClient("compact-decision"),
     true,
     390,
     false,
     [],
-    false,
     { features: reminderFeatures },
   );
   const decision = await view.findByTestId("durable-item-card");
-  const task = await view.findByTestId("workspace-task-ledger");
+  expect(view.getByTestId("workspace-task-ledger")).toBeTruthy();
   const textbox = view.getByRole("textbox", { name: "Message agent..." });
   const composerColumn = textbox.closest('[data-chat-rail-lane="true"]')!.firstElementChild!;
   expectColumnsToAlign(decision, composerColumn as HTMLElement);
-  expect(decision.getBoundingClientRect().bottom).toBeLessThan(task.getBoundingClientRect().top);
+  await userEvent.click(page.getByTestId("workspace-task-ledger"));
+  await expect.element(page.getByText(i18n.t("workspaceTaskLedger.empty"))).toBeVisible();
 });
 
 it("aligns to the shared chat column with and without the outline gutter", async () => {

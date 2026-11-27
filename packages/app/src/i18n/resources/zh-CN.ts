@@ -105,6 +105,8 @@ export const zhCN: TranslationResources = {
       placeholderWithoutFiles: "搜索工作区和操作...",
       filePlaceholder: "搜索文件...",
       workspacePlaceholder: "搜索工作区...",
+      pending: "待我处理",
+      pendingPartial: "部分宿主不可用，列表可能不完整。",
       actionPlaceholder: "搜索操作...",
       searchingFiles: "正在搜索文件...",
       noMatches: "没有匹配项",

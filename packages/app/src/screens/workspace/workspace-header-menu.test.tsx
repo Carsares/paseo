@@ -19,7 +19,6 @@ import {
   WorkspaceHeaderMenuMobile,
   type WorkspaceHeaderMenuMobileProps,
 } from "@/screens/workspace/workspace-header-menu";
-import type { WorkspaceTabDescriptor } from "@/screens/workspace/workspace-tabs-types";
 import type { MenuPageDefinition } from "@/components/ui/menu";
 
 void i18n;
@@ -47,11 +46,6 @@ vi.mock("@/hooks/use-active-workspace-archive", () => ({
   useActiveWorkspaceArchive: () => ({ canArchive: false, archive: vi.fn() }),
 }));
 
-vi.mock("@/git/use-actions", () => ({
-  useGitActions: () => ({ gitActions: { primary: null, secondary: [], menu: [] } }),
-  useGitActionRunner: () => vi.fn(),
-}));
-
 vi.mock("@/plugins", () => ({
   usePluginWorkspaceMenu: () => ({ pages: [], rows: [] }),
 }));
@@ -59,88 +53,6 @@ vi.mock("@/plugins", () => ({
 vi.mock("@/screens/workspace/scripts", () => ({
   useWorkspaceScriptsMenuPages: () => ({ trigger: null, pages: [], needsAttention: false }),
 }));
-
-vi.mock("@/subagents/team-directory", () => ({
-  useTeamDirectoryShell: () => ({ openDirectory: vi.fn() }),
-}));
-
-vi.mock("@/subagents/use-move-subagent-to-workspace", () => ({
-  useCanMoveSubagentToWorkspace: () => false,
-  useMoveSubagentToWorkspace: () => vi.fn(),
-}));
-
-vi.mock("@/subagents/resident-dialog", () => ({
-  useResidentActions: () => [],
-}));
-
-vi.mock("@/file-panels", () => ({
-  useFilePanelOpenWithMenu: () => ({ trigger: null, pages: [] }),
-}));
-
-vi.mock("@/screens/workspace/workspace-tab-presentation", () => ({
-  WorkspaceTabIcon: () => null,
-  WorkspaceTabPresentationResolver: ({
-    tab,
-    children,
-  }: {
-    tab: WorkspaceTabDescriptor;
-    children: (presentation: {
-      key: string;
-      kind: WorkspaceTabDescriptor["kind"];
-      label: string;
-      subtitle: string;
-      tooltip: string;
-      modified: boolean;
-      showCloseButton: boolean;
-      titleState: "ready";
-      icon: () => null;
-      statusBucket: null;
-    }) => ReactNode;
-  }) => {
-    let label = tab.tabId;
-    if (tab.target.kind === "terminal") {
-      label = `Terminal ${tab.target.terminalId}`;
-    } else if (tab.target.kind === "file") {
-      label = tab.target.path;
-    }
-    return (
-      <>
-        {children({
-          key: tab.key,
-          kind: tab.kind,
-          label,
-          subtitle: label,
-          tooltip: label,
-          modified: false,
-          showCloseButton: true,
-          titleState: "ready",
-          icon: () => null,
-          statusBucket: null,
-        })}
-      </>
-    );
-  },
-}));
-
-vi.mock("@/components/ui/menu", () => {
-  function useMenuContext() {
-    const ctx = useContext(MockMenuContext);
-    if (!ctx) throw new Error("Missing MockMenuContext");
-    return ctx;
-  }
-  return {
-    useMenuContext,
-    useMenuDepth: () => useContext(MockDepthContext),
-    useMenuSurface: () => ({
-      registerSubAnchor: vi.fn(),
-      hoverOpen: vi.fn(),
-      hoverClose: vi.fn(),
-      cancelHoverClose: vi.fn(),
-    }),
-    isSubPageOpen: (path: readonly string[], sub: { id: string; depth: number }) =>
-      path[sub.depth] === sub.id,
-  };
-});
 
 vi.mock("@/components/ui/dropdown-menu", () => ({
   DropdownMenu: ({ children }: { children: ReactNode }) => {
@@ -271,16 +183,7 @@ const emptyScripts: WorkspaceHeaderMenuMobileProps["scripts"] = {
   onOpenUrlInBrowserTab: noop,
 };
 
-function createTerminalTab(id: string): WorkspaceTabDescriptor {
-  return {
-    key: `terminal_${id}`,
-    tabId: `terminal_${id}`,
-    kind: "terminal",
-    target: { kind: "terminal", terminalId: id },
-  };
-}
-
-describe("WorkspaceHeaderMenuMobile per-tab actions", () => {
+describe("WorkspaceHeaderMenuMobile", () => {
   let container: HTMLDivElement;
   let root: Root;
   let queryClient: QueryClient;
@@ -347,130 +250,5 @@ describe("WorkspaceHeaderMenuMobile per-tab actions", () => {
     });
     clickTestId("workspace-header-menu-trigger");
     expect(action()?.textContent).toBe("Align my messages right");
-  });
-
-  it("copies ID, renames, and closes an unselected background terminal without selecting it", () => {
-    const terminal = createTerminalTab("bg-1");
-    const onSelectTab = vi.fn();
-    const onCopyTerminalId = vi.fn();
-    const onRenameTab = vi.fn();
-    const onCloseTab = vi.fn();
-    const tabMenuActions: NonNullable<WorkspaceHeaderMenuMobileProps["tabMenuActions"]> = {
-      onCopyResumeCommand: vi.fn(),
-      onCopyAgentId: vi.fn(),
-      onCopyTerminalId,
-      onCopyFilePath: vi.fn(),
-      onReloadAgent: vi.fn(),
-      onRenameTab,
-      onCloseTab,
-      onCloseTabsAbove: vi.fn(),
-      onCloseTabsBelow: vi.fn(),
-      onCloseOtherTabs: vi.fn(),
-    };
-
-    renderMenu({
-      tabs: [terminal],
-      activeTabKey: "agent_main",
-      onSelectTab,
-      tabMenuActions,
-    });
-
-    const openBackgroundTerminalActions = () => {
-      clickTestId("workspace-header-menu-trigger");
-      clickTestId("workspace-header-tabs");
-      const tabButton = document.querySelector(
-        '[data-testid="workspace-header-tab-terminal_bg-1"]',
-      );
-      expect(tabButton?.getAttribute("aria-checked")).toBe("false");
-      clickTestId("workspace-header-tab-actions-terminal_bg-1");
-      expect(document.querySelector('[data-testid="mock-menu-sheet-title"]')?.textContent).toBe(
-        "Terminal bg-1",
-      );
-    };
-
-    openBackgroundTerminalActions();
-    clickTestId("workspace-tab-menu-terminal_bg-1-copy-terminal-id");
-    expect(onCopyTerminalId).toHaveBeenCalledExactlyOnceWith("bg-1");
-    expect(onSelectTab).not.toHaveBeenCalled();
-
-    openBackgroundTerminalActions();
-    clickTestId("workspace-tab-menu-terminal_bg-1-rename");
-    expect(onRenameTab).toHaveBeenCalledExactlyOnceWith(terminal);
-    expect(onSelectTab).not.toHaveBeenCalled();
-
-    openBackgroundTerminalActions();
-    clickTestId("workspace-tab-menu-terminal_bg-1-close");
-    expect(onCloseTab).toHaveBeenCalledExactlyOnceWith("terminal_bg-1");
-    expect(onSelectTab).not.toHaveBeenCalled();
-
-    renderMenu({
-      tabs: [],
-      activeTabKey: "agent_main",
-      onSelectTab,
-      tabMenuActions: undefined,
-    });
-    clickTestId("workspace-header-menu-trigger");
-    expect(document.querySelector('[data-testid="workspace-header-tabs"]')).toBeNull();
-  });
-
-  it("scopes bulk close enablement and callbacks to the visible Workspace tabs list", () => {
-    const first = createTerminalTab("first");
-    const second = createTerminalTab("second");
-    const onCloseTabsAbove = vi.fn();
-    const onCloseTabsBelow = vi.fn();
-    const onCloseOtherTabs = vi.fn();
-    const tabMenuActions: NonNullable<WorkspaceHeaderMenuMobileProps["tabMenuActions"]> = {
-      onCopyResumeCommand: vi.fn(),
-      onCopyAgentId: vi.fn(),
-      onCopyTerminalId: vi.fn(),
-      onCopyFilePath: vi.fn(),
-      onReloadAgent: vi.fn(),
-      onRenameTab: vi.fn(),
-      onCloseTab: vi.fn(),
-      onCloseTabsAbove,
-      onCloseTabsBelow,
-      onCloseOtherTabs,
-    };
-
-    renderMenu({
-      tabs: [first, second],
-      activeTabKey: "agent_main",
-      onSelectTab: vi.fn(),
-      tabMenuActions,
-    });
-
-    clickTestId("workspace-header-menu-trigger");
-    clickTestId("workspace-header-tabs");
-    clickTestId("workspace-header-tab-actions-terminal_second");
-
-    const closeAbove = document.querySelector(
-      '[data-testid="workspace-tab-menu-terminal_second-close-above"]',
-    ) as HTMLButtonElement | null;
-    const closeBelow = document.querySelector(
-      '[data-testid="workspace-tab-menu-terminal_second-close-below"]',
-    ) as HTMLButtonElement | null;
-    const closeOthers = document.querySelector(
-      '[data-testid="workspace-tab-menu-terminal_second-close-others"]',
-    ) as HTMLButtonElement | null;
-
-    expect(closeAbove?.disabled).toBe(false);
-    expect(closeBelow?.disabled).toBe(true);
-    expect(closeOthers?.disabled).toBe(false);
-
-    clickTestId("workspace-tab-menu-terminal_second-close-above");
-    expect(onCloseTabsAbove).toHaveBeenCalledExactlyOnceWith("terminal_second", [first, second]);
-    expect(onCloseTabsBelow).not.toHaveBeenCalled();
-
-    clickTestId("workspace-header-menu-trigger");
-    clickTestId("workspace-header-tabs");
-    clickTestId("workspace-header-tab-actions-terminal_first");
-    clickTestId("workspace-tab-menu-terminal_first-close-below");
-    expect(onCloseTabsBelow).toHaveBeenCalledExactlyOnceWith("terminal_first", [first, second]);
-
-    clickTestId("workspace-header-menu-trigger");
-    clickTestId("workspace-header-tabs");
-    clickTestId("workspace-header-tab-actions-terminal_first");
-    clickTestId("workspace-tab-menu-terminal_first-close-others");
-    expect(onCloseOtherTabs).toHaveBeenCalledExactlyOnceWith("terminal_first", [first, second]);
   });
 });

@@ -153,7 +153,11 @@ export function createWorkspaceRanker(): WorkspaceRanker {
     }
     let row = rows.get(agent.id);
     if (!row) {
-      row = { ...workspace, matchedAgent: agent, run: () => workspace.openAgent(agent.id) };
+      row = {
+        ...workspace,
+        matchedAgent: agent,
+        run: () => workspace.openAgent(agent.id, agent.archived),
+      };
       rows.set(agent.id, row);
     }
     return row;

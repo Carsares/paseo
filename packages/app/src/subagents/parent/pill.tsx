@@ -22,13 +22,15 @@ export function ParentAgentPill({
   serverId,
   parentAgentId,
   childAgentId,
+  paneFocused,
 }: {
   serverId: string;
-  parentAgentId: string;
+  parentAgentId: string | null;
   childAgentId?: string | null;
-}): ReactElement {
+  paneFocused?: boolean;
+}): ReactElement | null {
   const { t } = useTranslation();
-  const parent = useParentAgent(serverId, parentAgentId, childAgentId);
+  const parent = useParentAgent(serverId, parentAgentId, childAgentId, paneFocused);
   const [isHovered, setIsHovered] = useState(false);
   const handleHoverIn = useCallback(() => setIsHovered(true), []);
   const handleHoverOut = useCallback(() => setIsHovered(false), []);
@@ -40,6 +42,7 @@ export function ParentAgentPill({
     () => [composerPillStyles.label, styles.label, isHovered && composerPillStyles.labelActive],
     [isHovered],
   );
+  if (!parent) return null;
   const label = parent.topicPreview
     ? t("topicWorkbench.topicStream.returnToTopic", { preview: parent.topicPreview })
     : (parent.label ?? t("subagents.parent.backToParent"));

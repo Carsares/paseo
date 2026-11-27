@@ -1,12 +1,136 @@
 import type { TopicThreadEntry, WorkspaceTopicReadSnapshot } from "@getpaseo/protocol/messages";
 import type { ProjectedTimelineRow } from "../agent/timeline-projection.js";
-import type { WorkspaceTask } from "../agent/task-ledger/index.js";
+import type { AgentManager } from "../agent/agent-manager.js";
+import type { AgentStorage } from "../agent/agent-storage.js";
+import type { WorkspaceTask, WorkspaceTaskLedgerStore } from "../agent/task-ledger/index.js";
+import type { TopicControlService } from "../topic-control/service.js";
+import { sameBinding, type TurnBinding } from "../topic-control/store.js";
+import type { TopicThreadStore } from "../topic-threads/store.js";
+
+export async function reconcileDelegationFinishedAttention(
+  snapshot: WorkspaceTopicReadSnapshot,
+  deps: {
+    control: Pick<TopicControlService, "listFinishedDelegationReports">;
+    manager: AgentManager;
+    storage: AgentStorage;
+    tasks: WorkspaceTaskLedgerStore;
+    thread?: TopicThreadStore;
+  },
+  targetAgentId?: string,
+): Promise<void> {
+  const { workspaceId, mainAgentId } = snapshot;
+  const scope = { workspaceId, mainAgentId };
+  const reports = await deps.control.listFinishedDelegationReports(scope, targetAgentId);
+  for (const { binding, attentionTimestamp, sourceMessageId } of reports) {
+    const agentId = binding.turn.targetAgentId;
+    const live = deps.manager.getAgent(agentId);
+    const attention = live?.attention ?? (await deps.storage.get(agentId));
+    if (
+      !attention?.requiresAttention ||
+      attention.attentionReason !== "finished" ||
+      (attention.attentionTimestamp instanceof Date
+        ? attention.attentionTimestamp.toISOString()
+        : attention.attentionTimestamp) !== attentionTimestamp
+    )
+      continue;
+    await deps.manager.clearTeamConclusionAttention(
+      agentId,
+      { workspaceId, attentionTimestamp, reason: "finished", delegationTurn: binding.turn },
+      async () => {
+        const [tasks, thread, main] = await Promise.all([
+          deps.tasks.list(workspaceId),
+          deps.thread?.list(scope) ?? [],
+          deps.storage.get(mainAgentId),
+        ]);
+        const timeline = deps.manager.getAgent(mainAgentId)
+          ? deps.manager.fetchTimeline(mainAgentId, { limit: 0 })
+          : main && (await deps.manager.readStoredTimeline(main, { limit: 0 }));
+        if (
+          !coversDelegationReport({
+            snapshot,
+            epoch: timeline?.epoch,
+            rows: timeline?.rows ?? [],
+            tasks,
+            thread,
+            binding,
+            sourceMessageId,
+          })
+        )
+          return false;
+        const latest = await deps.control.listFinishedDelegationReports(scope, agentId);
+        return latest.some(
+          (report) =>
+            report.attentionTimestamp === attentionTimestamp &&
+            report.sourceMessageId === sourceMessageId &&
+            sameBinding(report.binding, binding),
+        );
+      },
+    );
+  }
+}
 
 interface VisibleReply {
   topicKey?: string;
   timestamp: string;
   seq?: number;
   turnId?: string;
+}
+
+export function coversDelegationReport(input: {
+  snapshot: WorkspaceTopicReadSnapshot;
+  epoch: string | undefined;
+  rows: readonly ProjectedTimelineRow[];
+  tasks: readonly WorkspaceTask[];
+  thread: readonly TopicThreadEntry[];
+  binding: TurnBinding;
+  sourceMessageId: string;
+}): boolean {
+  const { snapshot, epoch, rows, tasks, thread, binding, sourceMessageId } = input;
+  const { scope, turn } = binding;
+  if (snapshot.workspaceId !== scope.workspaceId || snapshot.mainAgentId !== scope.mainAgentId)
+    return false;
+  const keys = createTopicKeys(rows, tasks, thread);
+  const topicKey = keys.report(scope) ?? scope.topicKey;
+  const mark = snapshot.topics.find((entry) => entry.topicKey === topicKey);
+  if (mark?.markedUnreadAtMs != null) return false;
+  const reports = thread.filter(
+    (entry) =>
+      entry.mainAgentId === scope.mainAgentId &&
+      entry.sourceMessageId === sourceMessageId &&
+      entry.origin === "subagent_report" &&
+      entry.reportStatus === "completed" &&
+      entry.authorAgentId === turn.targetAgentId &&
+      keys.thread(entry) === topicKey &&
+      (!entry.rootMessageId || entry.rootMessageId === scope.rootMessageId) &&
+      (!scope.taskId || !entry.taskId || entry.taskId === scope.taskId),
+  );
+  if (reports.length > 0) {
+    return (
+      reports.length === 1 &&
+      Date.parse(reports[0]!.updatedAt) <=
+        Math.max(snapshot.watermarkTimestampMs, mark?.readUpToTimestampMs ?? 0)
+    );
+  }
+  const timelineReports = rows.filter(
+    ({ item }) =>
+      item.type === "tool_call" &&
+      item.callId === `paseo-agent-message:${sourceMessageId}` &&
+      item.agentMessage?.reportStatus === "completed" &&
+      item.agentMessage.sender.id === turn.targetAgentId &&
+      (item.agentMessage.sender.serverId ?? turn.targetServerId) === turn.targetServerId &&
+      item.agentMessage.rootMessageId === scope.rootMessageId &&
+      (!scope.taskId || item.agentMessage.taskId === scope.taskId) &&
+      keys.report(item.agentMessage) === topicKey,
+  );
+  if (timelineReports.length !== 1) return false;
+  const { seqEnd, timestamp } = timelineReports[0]!;
+  return (
+    (epoch !== undefined &&
+      epoch === snapshot.watermarkEpoch &&
+      seqEnd <= Math.max(snapshot.watermarkSeq, mark?.readUpToSeq ?? -1)) ||
+    Date.parse(timestamp) <=
+      Math.max(snapshot.watermarkTimelineTimestampMs ?? 0, mark?.readUpToTimelineTimestampMs ?? 0)
+  );
 }
 
 type TopicBindings = Map<string, string | null>;

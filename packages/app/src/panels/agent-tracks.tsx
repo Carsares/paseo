@@ -21,7 +21,7 @@ import {
   useSubagentsForParent,
 } from "@/subagents";
 import { ParentAgentPill } from "@/subagents/parent";
-import { isWorkspaceRootAgent } from "@/subagents/main-control-tree/select-tree";
+import { isWorkspaceRootAgent } from "@/subagents/workspace-root-agent";
 import { SubagentsTrack } from "@/subagents/track";
 import type { TodoEntry } from "@/types/stream";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
@@ -41,13 +41,19 @@ export const AgentTracks = memo(function AgentTracks({
   workspaceId,
   agentId,
   parentAgentId,
+  showParent,
+  paneFocused,
   reserveSpace,
+  activeSubagentsOnly = false,
 }: {
   serverId: string;
   workspaceId: string;
   agentId: string;
   parentAgentId: string | null;
+  showParent: boolean;
+  paneFocused: boolean;
   reserveSpace: boolean;
+  activeSubagentsOnly?: boolean;
 }): ReactElement {
   const subagentRows = useSubagentsForParent({ serverId, parentAgentId: agentId });
   const tasks = useSessionStore((state): TodoEntry[] | undefined =>
@@ -135,14 +141,20 @@ export const AgentTracks = memo(function AgentTracks({
   const bar = (
     <ComposerTrackBar>
       <BackgroundWorkTrack model={backgroundModel} count={backgroundWorkCount} />
-      {parentAgentId ? (
-        <ParentAgentPill serverId={serverId} parentAgentId={parentAgentId} childAgentId={agentId} />
+      {showParent ? (
+        <ParentAgentPill
+          serverId={serverId}
+          parentAgentId={parentAgentId}
+          childAgentId={agentId}
+          paneFocused={paneFocused}
+        />
       ) : null}
       {isWorkspaceRoot ? (
         <WorkspaceTaskLedger serverId={serverId} workspaceId={workspaceId} mainAgentId={agentId} />
       ) : null}
       <AgentTaskList tasks={tasks} />
       <SubagentsTrack
+        activeOnly={activeSubagentsOnly}
         serverId={serverId}
         rows={subagentRows}
         onOpenSubagent={handleOpenSubagent}

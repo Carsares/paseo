@@ -24,7 +24,6 @@ import type { SheetTab } from "@/stores/workspace-layout-store";
 import type { SubagentRow } from "./select";
 import { residentActionLabel } from "./resident-actions";
 import { useResidentActions } from "./resident-dialog";
-import { useTeamDirectoryShell } from "./team-directory/shell-context";
 import type { ArchiveFinishedStatus } from "./use-archive-finished";
 import {
   buildSubagentPillPresentation,
@@ -43,6 +42,7 @@ const foregroundMutedColorMapping = (theme: Theme) => ({
 export interface SubagentsTrackProps {
   serverId: string;
   rows: SubagentRow[];
+  activeOnly?: boolean;
   onOpenSubagent: (address: AgentAddress) => void;
   onOpenProviderSubagent: (parentAgentId: string, subagentId: string) => void;
   /**
@@ -74,7 +74,8 @@ function useRowPresentation(row: SubagentRow, serverId: string): WorkspaceTabPre
 
 export function SubagentsTrack({
   serverId,
-  rows,
+  rows: allRows,
+  activeOnly = false,
   onOpenSubagent,
   onOpenProviderSubagent,
   sheetTabFor,
@@ -86,23 +87,18 @@ export function SubagentsTrack({
   const { t } = useTranslation();
   const sheetPanePage = useSheetPanePage();
   const pane = useOptionalPaneContext();
-  const teamDirectoryShell = useTeamDirectoryShell();
-  const actions = useResidentActions(
+  const residentActions = useResidentActions(
     serverId,
     pane?.target.kind === "agent" ? pane.target.agentId : null,
   ).filter(({ action, supported }) => supported && (action === "create" || pane?.host === "sheet"));
 
-  const isArchivingFinished = archiveFinishedStatus.kind === "archiving";
-  const isArchiveFinishedFailed = archiveFinishedStatus.kind === "failed";
-  // When the workspace shell owns and displays the unified team directory on desktop,
-  // suppress the duplicate per-pane floating track pill above the composer.
-  if (
-    teamDirectoryShell.isOwnedByWorkspaceShell &&
-    teamDirectoryShell.isDirectoryVisible &&
-    pane?.host !== "sheet"
-  ) {
-    return null;
-  }
+  const rows = activeOnly
+    ? allRows.filter((row) => buildSubagentRowPresentationData(row).statusBucket === "running")
+    : allRows;
+  const actions = activeOnly ? [] : residentActions;
+  const visibleArchiveStatus = activeOnly ? IDLE_ARCHIVE_FINISHED_STATUS : archiveFinishedStatus;
+  const isArchivingFinished = visibleArchiveStatus.kind === "archiving";
+  const isArchiveFinishedFailed = visibleArchiveStatus.kind === "failed";
   if (
     rows.length === 0 &&
     actions.length === 0 &&
@@ -154,7 +150,7 @@ export function SubagentsTrack({
           ))}
           {showArchiveFinished && onArchiveFinished ? (
             <ArchiveFinishedRow
-              status={archiveFinishedStatus}
+              status={visibleArchiveStatus}
               disabled={isArchivingFinished}
               onPress={onArchiveFinished}
             />

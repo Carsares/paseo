@@ -4,15 +4,21 @@ import type {
   TopicControlTurn,
   TopicControlView,
 } from "@getpaseo/protocol/topic-control";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
-import { Text, View } from "react-native";
+import { Keyboard, Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
-import { AdaptiveModalSheet } from "@/components/adaptive-modal-sheet";
 import { AdaptiveTextInput } from "@/components/adaptive-text-input";
 import { Button } from "@/components/ui/button";
 import { generateMessageId } from "@/types/stream";
 import { confirmDialog } from "@/utils/confirm-dialog";
+import { isWeb } from "@/constants/platform";
+import { TOUCH_TARGET } from "@/components/ui/control-sizing";
+import {
+  focusTopicControl,
+  TopicControlSurface,
+  useTopicControlCompactLayout,
+} from "./topic-control-surface";
 import {
   queueVerifiedTopicInput,
   resolveTopicRoute,
@@ -72,6 +78,14 @@ interface Correction {
   delegation: Delegation;
   turn: TopicControlTurn;
   authority?: AbortSignal;
+  opener: RefObject<View | null>;
+}
+
+interface RunConfirmation {
+  title: string;
+  message: string;
+  finish: (accepted: boolean) => void;
+  opener: RefObject<View | null>;
 }
 
 function isLiveTopicTurn(
@@ -185,7 +199,12 @@ export function TopicControlOperations({
   refresh: () => void;
 }) {
   const { t } = useTranslation();
+  const compact = useTopicControlCompactLayout();
   const [correction, setCorrection] = useState<Correction>();
+  const [confirmation, setConfirmation] = useState<RunConfirmation>();
+  const confirmationRef = useRef<RunConfirmation>(undefined);
+  const cancelFocus = useRef<View>(null);
+  const upgradeFocus = useRef<View>(null);
   const [canFallback, setCanFallback] = useState(false);
   const [draft, setDraft] = useState("");
   const [feedbackResult, setFeedback] = useState<{ result: Feedback; authority?: AbortSignal }>();
@@ -195,6 +214,39 @@ export function TopicControlOperations({
   // Queue admission can announce a refresh before it returns the receipt. Carry the
   // observed turn through that refresh, and recheck the host route before upgrading.
   current.current = active ? observedControl : undefined;
+  const scopeKey = observedControl
+    ? JSON.stringify([
+        observedControl.scope.workspaceId,
+        observedControl.scope.mainAgentId,
+        observedControl.scope.topicKey,
+        observedControl.scope.taskId,
+        observedControl.scope.rootMessageId,
+      ])
+    : undefined;
+  const dismissConfirmation = useCallback((accepted: boolean, restoreFocus = true) => {
+    const request = confirmationRef.current;
+    if (!request) return;
+    confirmationRef.current = undefined;
+    setConfirmation(undefined);
+    request.finish(accepted);
+    if (restoreFocus) requestAnimationFrame(() => focusTopicControl(request.opener.current));
+  }, []);
+  useLayoutEffect(() => {
+    setConfirmation(undefined);
+    setCorrection(undefined);
+    if (!active || controlSignal?.aborted) return;
+    const revoke = () => {
+      dismissConfirmation(false, false);
+      setCorrection(undefined);
+    };
+    controlSignal?.addEventListener("abort", revoke, { once: true });
+    return () => {
+      controlSignal?.removeEventListener("abort", revoke);
+      const request = confirmationRef.current;
+      confirmationRef.current = undefined;
+      request?.finish(false);
+    };
+  }, [active, client, controlSignal, dismissConfirmation, scopeKey]);
   const lock = useRef(false);
   const operationIds = useRef(new Map<string, string>());
   const operationId = useCallback((key: readonly unknown[]) => {
@@ -234,22 +286,38 @@ export function TopicControlOperations({
     (entry) => entry.turn && (entry.state === "running" || entry.state === "waiting_permission"),
   );
   const confirm = useCallback(
-    (turn: TopicControlTurn, interrupts: boolean, queueFirst = false) =>
-      confirmDialog({
-        title: t(interrupts ? "topicWorkbench.control.interrupt" : "topicWorkbench.control.stop"),
-        message: t(operationConfirmationKey(interrupts, queueFirst), {
-          topic: topicTitle,
-          agent: turn.targetAgentId,
-          host: turn.targetServerId,
-          turn: turn.turnId,
-        }),
-        confirmLabel: t(
-          interrupts ? "topicWorkbench.control.interrupt" : "topicWorkbench.control.stop",
-        ),
-        cancelLabel: t("common.actions.cancel"),
-        destructive: true,
-      }),
-    [t, topicTitle],
+    (
+      turn: TopicControlTurn,
+      interrupts: boolean,
+      opener: RefObject<View | null>,
+      queueFirst = false,
+    ) => {
+      if (controlSignal?.aborted || !current.current) return Promise.resolve(false);
+      const title = t(
+        interrupts ? "topicWorkbench.control.interrupt" : "topicWorkbench.control.stop",
+      );
+      const message = t(operationConfirmationKey(interrupts, queueFirst), {
+        topic: topicTitle,
+        agent: turn.targetAgentId,
+        host: turn.targetServerId,
+        turn: turn.turnId,
+      });
+      if (!compact)
+        return confirmDialog({
+          title,
+          message,
+          confirmLabel: title,
+          cancelLabel: t("common.actions.cancel"),
+          destructive: true,
+        });
+      Keyboard.dismiss();
+      return new Promise<boolean>((finish) => {
+        const request = { title, message, finish, opener };
+        confirmationRef.current = request;
+        setConfirmation(request);
+      });
+    },
+    [compact, controlSignal, t, topicTitle],
   );
 
   const withdraw = useCallback(
@@ -272,7 +340,12 @@ export function TopicControlOperations({
   );
 
   const interrupt = useCallback(
-    (view: TopicControlView, receipt: TopicControlInputReceipt, turn: TopicControlTurn) => {
+    (
+      view: TopicControlView,
+      receipt: TopicControlInputReceipt,
+      turn: TopicControlTurn,
+      opener: RefObject<View | null>,
+    ) => {
       if (!client) return;
       void run(async () => {
         const route = await resolveTopicRoute(
@@ -281,8 +354,13 @@ export function TopicControlOperations({
           "interrupt_confirmed",
           receipt.delegationId,
         );
-        if (!route?.turn || !sameTopicTurn(route.turn, turn)) return "stale";
-        if (!(await confirm(turn, true))) return null;
+        if (
+          !route?.turn ||
+          !sameTopicTurn(route.turn, turn) ||
+          !isLiveTopicTurn(current.current, view, receipt.delegationId, turn)
+        )
+          return "stale";
+        if (!(await confirm(turn, true, opener))) return null;
         const actual = current.current?.inputs.find(
           (input) => input.operationId === receipt.operationId,
         );
@@ -325,7 +403,7 @@ export function TopicControlOperations({
           draft.trim(),
           operationId,
           controlSignal,
-          upgrade ? () => confirm(correction.turn, true, true) : undefined,
+          upgrade ? () => confirm(correction.turn, true, upgradeFocus, true) : undefined,
           () => {
             operationIds.current.clear();
             setDraft("");
@@ -401,7 +479,12 @@ export function TopicControlOperations({
   }, [client, controlSignal, correction, draft, operationId, run]);
 
   const handleStop = useCallback(
-    (view: TopicControlView, entry: Delegation, turn: TopicControlTurn) => {
+    (
+      view: TopicControlView,
+      entry: Delegation,
+      turn: TopicControlTurn,
+      opener: RefObject<View | null>,
+    ) => {
       if (!client) return;
       void run(() =>
         stopExactTopicTurn(
@@ -409,7 +492,7 @@ export function TopicControlOperations({
           view,
           entry,
           turn,
-          () => confirm(turn, false),
+          () => confirm(turn, false, opener),
           () => (controlSignal?.aborted ? undefined : current.current),
         ),
       );
@@ -417,15 +500,24 @@ export function TopicControlOperations({
     [client, confirm, controlSignal, run],
   );
   const showCorrection = useCallback(
-    (delegation: Delegation, turn: TopicControlTurn) => {
+    (delegation: Delegation, turn: TopicControlTurn, opener: RefObject<View | null>) => {
       setCanFallback(false);
-      setCorrection({ delegation, turn, authority: controlSignal });
+      setCorrection({ delegation, turn, authority: controlSignal, opener });
     },
     [controlSignal],
   );
-  const closeCorrection = useCallback(() => setCorrection(undefined), []);
-  const header = useMemo(() => ({ title: t("topicWorkbench.control.steer") }), [t]);
+  const closeCorrection = useCallback(() => {
+    setCorrection(undefined);
+    if (!isWeb) requestAnimationFrame(() => focusTopicControl(correction?.opener.current ?? null));
+  }, [correction]);
+  const cancelConfirmation = useCallback(() => dismissConfirmation(false), [dismissConfirmation]);
+  const acceptConfirmation = useCallback(
+    () => dismissConfirmation(true, !correction),
+    [correction, dismissConfirmation],
+  );
   const disableCorrection = pending || !draft.trim() || !control;
+  const showCorrectionSheet =
+    correction && correction.authority === controlSignal && !controlSignal?.aborted && active;
   if (!client) return null;
 
   return (
@@ -460,58 +552,168 @@ export function TopicControlOperations({
           {t(`topicWorkbench.control.feedback.${feedback}`)}
         </Text>
       ) : null}
-      {correction && correction.authority === controlSignal && !controlSignal?.aborted && active ? (
-        <AdaptiveModalSheet visible onClose={closeCorrection} header={header}>
-          <View style={styles.section}>
-            <Text style={styles.meta}>
-              {t("topicWorkbench.control.turnSource", {
-                agent: correction.turn.targetAgentId,
-                host: correction.turn.targetServerId,
-                turn: correction.turn.turnId,
-              })}
-            </Text>
-            <AdaptiveTextInput
-              initialValue={draft}
-              onChangeText={setDraft}
-              multiline
-              editable={!pending}
-              placeholder={t("topicWorkbench.control.correctionPlaceholder")}
-            />
-            {feedback ? (
-              <Text style={styles.meta}>{t(`topicWorkbench.control.feedback.${feedback}`)}</Text>
-            ) : null}
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={disableCorrection}
-              onPress={handleSteer}
-            >
-              {t("topicWorkbench.control.steer")}
-            </Button>
-            {canFallback ? (
-              <>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={disableCorrection}
-                  onPress={handleQueueCorrection}
-                >
-                  {t("topicWorkbench.control.queueCorrection")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={disableCorrection}
-                  onPress={handleInterruptCorrection}
-                >
-                  {t("topicWorkbench.control.queueThenInterrupt")}
-                </Button>
-              </>
-            ) : null}
-          </View>
-        </AdaptiveModalSheet>
-      ) : null}
+      <TopicRunSheet
+        correction={showCorrectionSheet ? correction : undefined}
+        confirmation={confirmation}
+        cancelFocus={cancelFocus}
+        upgradeFocus={upgradeFocus}
+        closeCorrection={closeCorrection}
+        cancelConfirmation={cancelConfirmation}
+        acceptConfirmation={acceptConfirmation}
+        handleSteer={handleSteer}
+        handleQueueCorrection={handleQueueCorrection}
+        handleInterruptCorrection={handleInterruptCorrection}
+        disableCorrection={disableCorrection}
+        canFallback={canFallback}
+        draft={draft}
+        setDraft={setDraft}
+        pending={pending}
+        feedback={feedback}
+      />
     </View>
+  );
+}
+
+function TopicRunSheet({
+  correction,
+  confirmation,
+  cancelFocus,
+  upgradeFocus,
+  closeCorrection,
+  cancelConfirmation,
+  acceptConfirmation,
+  handleSteer,
+  handleQueueCorrection,
+  handleInterruptCorrection,
+  disableCorrection,
+  canFallback,
+  draft,
+  setDraft,
+  pending,
+  feedback,
+}: {
+  correction?: Correction;
+  confirmation?: RunConfirmation;
+  cancelFocus: RefObject<View | null>;
+  upgradeFocus: RefObject<View | null>;
+  closeCorrection: () => void;
+  cancelConfirmation: () => void;
+  acceptConfirmation: () => void;
+  handleSteer: () => void;
+  handleQueueCorrection: () => void;
+  handleInterruptCorrection: () => void;
+  disableCorrection: boolean;
+  canFallback: boolean;
+  draft: string;
+  setDraft: (value: string) => void;
+  pending: boolean;
+  feedback: Feedback | null | undefined;
+}) {
+  const { t } = useTranslation();
+  const footer = useMemo(
+    () =>
+      confirmation ? (
+        <View style={styles.footer}>
+          <Button
+            ref={cancelFocus}
+            size="md"
+            style={styles.touchAction}
+            onPress={cancelConfirmation}
+          >
+            {t("common.actions.cancel")}
+          </Button>
+          <Button
+            size="md"
+            style={styles.touchAction}
+            variant="destructive"
+            onPress={acceptConfirmation}
+          >
+            {confirmation.title}
+          </Button>
+        </View>
+      ) : (
+        <View style={styles.footer}>
+          <Button
+            size="md"
+            style={styles.touchAction}
+            variant="secondary"
+            disabled={disableCorrection}
+            onPress={handleSteer}
+          >
+            {t("topicWorkbench.control.steer")}
+          </Button>
+          {canFallback ? (
+            <>
+              <Button
+                size="md"
+                style={styles.touchAction}
+                variant="outline"
+                disabled={disableCorrection}
+                onPress={handleQueueCorrection}
+              >
+                {t("topicWorkbench.control.queueCorrection")}
+              </Button>
+              <Button
+                ref={upgradeFocus}
+                size="md"
+                style={styles.touchAction}
+                variant="outline"
+                disabled={disableCorrection}
+                onPress={handleInterruptCorrection}
+              >
+                {t("topicWorkbench.control.queueThenInterrupt")}
+              </Button>
+            </>
+          ) : null}
+        </View>
+      ),
+    [
+      acceptConfirmation,
+      canFallback,
+      cancelConfirmation,
+      cancelFocus,
+      confirmation,
+      disableCorrection,
+      handleInterruptCorrection,
+      handleQueueCorrection,
+      handleSteer,
+      t,
+      upgradeFocus,
+    ],
+  );
+  if (!correction && !confirmation) return null;
+  return (
+    <TopicControlSurface
+      title={confirmation?.title ?? t("topicWorkbench.control.steer")}
+      close={confirmation ? cancelConfirmation : closeCorrection}
+      initialFocusRef={confirmation ? cancelFocus : undefined}
+      restoreFocusRef={correction?.opener ?? confirmation?.opener}
+      testID="topic-control-run-sheet"
+      footer={footer}
+    >
+      {confirmation ? <Text style={styles.meta}>{confirmation.message}</Text> : null}
+      {correction ? (
+        <View style={[styles.section, confirmation && styles.hidden]}>
+          <Text style={styles.meta}>
+            {t("topicWorkbench.control.turnSource", {
+              agent: correction.turn.targetAgentId,
+              host: correction.turn.targetServerId,
+              turn: correction.turn.turnId,
+            })}
+          </Text>
+          <AdaptiveTextInput
+            initialValue={draft}
+            onChangeText={setDraft}
+            multiline
+            editable={!pending}
+            placeholder={t("topicWorkbench.control.correctionPlaceholder")}
+          />
+          {feedback ? (
+            <Text style={styles.meta}>{t(`topicWorkbench.control.feedback.${feedback}`)}</Text>
+          ) : null}
+        </View>
+      ) : null}
+    </TopicControlSurface>
   );
 }
 
@@ -527,15 +729,29 @@ function TopicLiveTurn({
   entry: Delegation;
   turn: TopicControlTurn;
   pending: boolean;
-  showCorrection: (delegation: Delegation, turn: TopicControlTurn) => void;
-  stop: (view: TopicControlView, delegation: Delegation, turn: TopicControlTurn) => void;
+  showCorrection: (
+    delegation: Delegation,
+    turn: TopicControlTurn,
+    opener: RefObject<View | null>,
+  ) => void;
+  stop: (
+    view: TopicControlView,
+    delegation: Delegation,
+    turn: TopicControlTurn,
+    opener: RefObject<View | null>,
+  ) => void;
 }) {
   const { t } = useTranslation();
+  const correctionOpener = useRef<View>(null);
+  const stopOpener = useRef<View>(null);
   const handleCorrection = useCallback(
-    () => showCorrection(entry, turn),
+    () => showCorrection(entry, turn, correctionOpener),
     [entry, showCorrection, turn],
   );
-  const handleStop = useCallback(() => stop(view, entry, turn), [entry, stop, turn, view]);
+  const handleStop = useCallback(
+    () => stop(view, entry, turn, stopOpener),
+    [entry, stop, turn, view],
+  );
   return (
     <View style={styles.section}>
       <Text style={styles.meta}>
@@ -547,11 +763,25 @@ function TopicLiveTurn({
       </Text>
       <View style={styles.actions}>
         {entry.state === "running" ? (
-          <Button size="sm" variant="outline" disabled={pending} onPress={handleCorrection}>
+          <Button
+            ref={correctionOpener}
+            size="sm"
+            style={styles.touchAction}
+            variant="outline"
+            disabled={pending}
+            onPress={handleCorrection}
+          >
             {t("topicWorkbench.control.steer")}
           </Button>
         ) : null}
-        <Button size="sm" variant="outline" disabled={pending} onPress={handleStop}>
+        <Button
+          ref={stopOpener}
+          size="sm"
+          style={styles.touchAction}
+          variant="outline"
+          disabled={pending}
+          onPress={handleStop}
+        >
           {t("topicWorkbench.control.stop")}
         </Button>
       </View>
@@ -576,12 +806,14 @@ function TopicInputReceipt({
     view: TopicControlView,
     receipt: TopicControlInputReceipt,
     turn: TopicControlTurn,
+    opener: RefObject<View | null>,
   ) => void;
 }) {
   const { t } = useTranslation();
+  const interruptOpener = useRef<View>(null);
   const handleWithdraw = useCallback(() => withdraw(view, receipt), [receipt, view, withdraw]);
   const handleInterrupt = useCallback(() => {
-    if (turn) interrupt(view, receipt, turn);
+    if (turn) interrupt(view, receipt, turn, interruptOpener);
   }, [interrupt, receipt, turn, view]);
   return (
     <View style={styles.section} testID={`topic-control-receipt-${receipt.operationId}`}>
@@ -599,7 +831,14 @@ function TopicInputReceipt({
             {t("topicWorkbench.control.withdraw")}
           </Button>
           {turn ? (
-            <Button size="sm" variant="outline" disabled={pending} onPress={handleInterrupt}>
+            <Button
+              ref={interruptOpener}
+              size="sm"
+              style={styles.touchAction}
+              variant="outline"
+              disabled={pending}
+              onPress={handleInterrupt}
+            >
               {t("topicWorkbench.control.interrupt")}
             </Button>
           ) : null}
@@ -612,5 +851,8 @@ function TopicInputReceipt({
 const styles = StyleSheet.create((theme) => ({
   section: { gap: theme.spacing[2] },
   actions: { flexDirection: "row", flexWrap: "wrap", gap: theme.spacing[2] },
+  footer: { gap: theme.spacing[2] },
+  hidden: { display: "none" },
+  touchAction: { minHeight: { xs: TOUCH_TARGET, md: undefined } },
   meta: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm },
 }));

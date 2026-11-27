@@ -8,6 +8,7 @@ import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { getOpenAgentTabLabel } from "@getpaseo/protocol/agent-labels";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { FileTransferOpcode } from "@getpaseo/protocol/binary-frames/index";
+import type { TopicControlEvidenceRef } from "@getpaseo/protocol/topic-control";
 import { PARENT_AGENT_ID_LABEL, PARENT_REPORTING_LABEL } from "@getpaseo/protocol/agent-labels";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -2936,11 +2937,154 @@ test(
 );
 
 test(
+  "clears only the specialist finish covered by its source topic through the read RPC",
+  async (context) => {
+    const gates = new Map(
+      ["A", "B", "C"].map((topic) => [`Delegate read ${topic}`, Promise.withResolvers<void>()]),
+    );
+    context.onTestFinished(() => {
+      for (const gate of gates.values()) gate.resolve();
+    });
+    const daemon = await startDaemon(context, {
+      mcpEnabled: true,
+      agentClients: createTestAgentClients({
+        beforeTurnComplete: async (prompt) => {
+          if (typeof prompt === "string") await gates.get(prompt)?.promise;
+        },
+      }),
+    });
+    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+      [CLIENT_CAPS.workspaceTopicControlV1]: true,
+    });
+    const config = { provider: "codex" as const, cwd: daemon.staticDir, modeId: "default" };
+    const { workspace, mainAgent } = await createWorkspace(
+      socket,
+      directoryWorkspace(daemon, {
+        title: "Read specialist conclusions",
+        topic: {},
+        mainAgent: { config },
+      }),
+    );
+    const scope = { workspaceId: workspace.id, mainAgentId: mainAgent!.id };
+    const manager = daemon.daemon.agentManager;
+    const child = await manager.createAgent(config, undefined, {
+      workspaceId: workspace.id,
+      labels: { [PARENT_AGENT_ID_LABEL]: scope.mainAgentId, [PARENT_REPORTING_LABEL]: "explicit" },
+    });
+    const tools = new Client({ name: "read-specialist", version: "1" });
+    context.onTestFinished(() => tools.close());
+    await tools.connect(
+      new StreamableHTTPClientTransport(
+        new URL(`http://127.0.0.1:${daemon.port}/mcp/agents?callerAgentId=${child.id}`),
+        {
+          requestInit: {
+            headers: { Authorization: `Bearer ${manager.getMcpAuthToken(child.id)}` },
+          },
+        },
+      ),
+    );
+    const delegation = manager.topicDelegations!;
+    async function reportAndFinish(
+      topic: string,
+      beforeFinish?: (target: { topicKey: string; timestampMs: number }) => Promise<void>,
+    ) {
+      const messageId = randomUUID();
+      const rootMessageId = `root-${topic}`;
+      const topicKey = `msg:${rootMessageId}`;
+      const prompt = `Delegate read ${topic}`;
+      await delegation.admit({
+        ...scope,
+        rootMessageId,
+        rootPromptText: prompt,
+        messageId,
+        agentId: child.id,
+        serverId: daemon.daemon.getServerId(),
+        explicitlyAssigned: true,
+        reportRequired: true,
+      });
+      const sent = Promise.withResolvers<void>();
+      const run = (async () => {
+        for await (const event of manager.streamAgent(child.id, prompt, {
+          clientMessageId: messageId,
+        })) {
+          if (event.type === "turn_started") sent.resolve();
+        }
+      })();
+      await sent.promise;
+      const report = await tools.callTool({
+        name: "report_to_parent",
+        arguments: { status: "completed", summary: `Finished ${topic}` },
+      });
+      expect(report.isError).toBeFalsy();
+      if (!beforeFinish) {
+        gates.get(prompt)!.resolve();
+        await run;
+      }
+      let timestampMs = 0;
+      await vi.waitFor(async () => {
+        const { payload } = await request(
+          socket,
+          { type: "workspace.topic.list_entries.request", ...scope },
+          "workspace.topic.list_entries.response",
+        );
+        const entry = payload.entries.find(
+          (candidate) => candidate.topicKey === topicKey && candidate.origin === "subagent_report",
+        );
+        expect(entry).toMatchObject({ authorAgentId: child.id, reportStatus: "completed" });
+        timestampMs = Date.parse(entry!.updatedAt);
+      });
+      const target = { topicKey, timestampMs };
+      if (beforeFinish) {
+        await beforeFinish(target);
+        gates.get(prompt)!.resolve();
+        await run;
+      }
+      return target;
+    }
+    const mark = async (target: { topicKey: string; timestampMs: number }) => {
+      const { payload } = await request(
+        socket,
+        { type: "workspace.topic_read.mark.request", ...scope, ...target, mode: "read" },
+        "workspace.topic_read.mark.response",
+      );
+      expect(payload.error).toBeNull();
+    };
+
+    const a = await reportAndFinish("A");
+    const firstAttention = manager.getAgent(child.id)?.attention;
+    expect(firstAttention).toMatchObject({ requiresAttention: true, attentionReason: "finished" });
+    const b = await reportAndFinish("B");
+    const secondAttention = manager.getAgent(child.id)?.attention;
+    expect(secondAttention).toMatchObject({ requiresAttention: true, attentionReason: "finished" });
+    expect(secondAttention).not.toEqual(firstAttention);
+    await mark(a);
+    expect(manager.getAgent(child.id)?.attention).toEqual(secondAttention);
+    const live = manager.getAgent(child.id)!;
+    live.pendingPermissions.set("pending-approval", {} as never);
+    await mark(b);
+    expect(manager.getAgent(child.id)?.attention).toEqual(secondAttention);
+    live.pendingPermissions.clear();
+    await mark(b);
+    expect(manager.getAgent(child.id)?.attention).toEqual({ requiresAttention: false });
+
+    await reportAndFinish("C", async (target) => {
+      expect(manager.getAgent(child.id)?.lifecycle).toBe("running");
+      await mark(target);
+    });
+    await vi.waitFor(() => {
+      expect(manager.getAgent(child.id)?.lifecycle).toBe("idle");
+      expect(manager.getAgent(child.id)?.attention).toEqual({ requiresAttention: false });
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+test(
   "isolates two delegations of one specialist across topic control and direct approvals",
   async (context) => {
     const reportTurn = Promise.withResolvers<void>();
     const finishReportTurn = Promise.withResolvers<void>();
-    const reportDispatch = Promise.withResolvers<void>();
+    const reportDispatch = Promise.withResolvers<string>();
     const deliverReport = Promise.withResolvers<void>();
     const steer = vi.fn(async (): Promise<SteerResult> => ({ status: "unavailable" }));
     const followupGate = Promise.withResolvers<void>();
@@ -3102,9 +3246,26 @@ test(
     const originalDispatch = VoiceAssistantWebSocketServer.prototype.dispatchFinishReport;
     const dispatch = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
     const lateSummary = "A report persisted before B and delivered late. All checks passed.";
+    const attachments = [
+      { kind: "file", label: "a.txt", text: "Versioned file A" },
+      {
+        kind: "diff",
+        label: "a.patch",
+        text: "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old A\n+new A\n",
+      },
+      {
+        kind: "screenshot",
+        label: "a.png",
+        image: {
+          mimeType: "image/png",
+          dataBase64:
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNglzcGAACKAFokgK/UAAAAAElFTkSuQmCC",
+        },
+      },
+    ] as const;
     dispatch.mockImplementation(async function (this: VoiceAssistantWebSocketServer, ...args) {
       if (args[1].prompt.includes(lateSummary)) {
-        reportDispatch.resolve();
+        reportDispatch.resolve(args[1].id);
         await deliverReport.promise;
       }
       return originalDispatch.apply(this, args);
@@ -3124,15 +3285,31 @@ test(
         },
       ),
     );
+    for (const invalid of [
+      { kind: "file", label: "oversized.txt", text: "测".repeat(1366) },
+      { kind: "file", label: "path.txt", path: "a.txt" },
+      {
+        kind: "screenshot",
+        label: "oversized.png",
+        image: { mimeType: "image/png", dataBase64: "AAAA".repeat(21847) },
+      },
+      { ...attachments[2], image: { ...attachments[2].image, mimeType: "image/jpeg" } },
+    ]) {
+      const rejected = await childTools.callTool({
+        name: "report_to_parent",
+        arguments: { summary: "Invalid evidence", artifacts: [invalid] },
+      });
+      expect(rejected.isError).toBe(true);
+    }
     const reportResult = await childTools.callTool({
       name: "report_to_parent",
-      arguments: { status: "completed", summary: lateSummary },
+      arguments: { status: "completed", summary: lateSummary, artifacts: attachments },
     });
     expect(reportResult.structuredContent).toMatchObject({
       success: true,
       deliveryStatus: "queued",
     });
-    await reportDispatch.promise;
+    const reportId = await reportDispatch.promise;
     finishReportTurn.resolve();
     await aRun;
     expect(await event).toMatchObject({ subscriptionId, ...scope });
@@ -3167,6 +3344,75 @@ test(
       });
     });
     const reported = (await list(a)).reportCoverage.reports[0]!.evidenceRef!;
+    async function topicWireResult(messageType: string, address: Record<string, unknown>) {
+      const requestId = randomUUID();
+      const result = waitForJsonFrame(socket, messageType, (frame) => {
+        const message = frame.message;
+        return message?.type === `${messageType}.response` &&
+          message.payload.requestId === requestId
+          ? message.payload.result
+          : undefined;
+      });
+      send(socket, { type: `${messageType}.request`, ...address, requestId });
+      return result;
+    }
+    const wireSnapshot = await topicWireResult("workspace.topic.control.list", a);
+    expect(wireSnapshot).toMatchObject({
+      status: "ok",
+      snapshot: {
+        topics: [
+          {
+            reportCoverage: {
+              reports: [
+                {
+                  sourceMessageId: JSON.stringify([
+                    daemon.daemon.getServerId(),
+                    child.id,
+                    reportId,
+                  ]),
+                  artifacts: attachments.map(({ kind, label }) => ({
+                    kind,
+                    label,
+                    evidenceRef: {
+                      ...done.turn,
+                      evidenceId: expect.any(String),
+                      evidenceRevision: reported.evidenceRevision,
+                    },
+                  })),
+                },
+              ],
+            },
+            milestones: [
+              { phase: "report_received", evidenceRef: reported },
+              { phase: "completed", evidenceRef: evidence },
+              { phase: "started", turn: done.turn },
+              { phase: "dispatched", turn: done.turn },
+            ],
+          },
+        ],
+      },
+    });
+    const artifactRefs: TopicControlEvidenceRef[] =
+      wireSnapshot.snapshot.topics[0].reportCoverage.reports[0].artifacts.map(
+        ({ evidenceRef }: { evidenceRef: TopicControlEvidenceRef }) => evidenceRef,
+      );
+    expect(new Set(artifactRefs.map(({ evidenceId }) => evidenceId)).size).toBe(3);
+    expect(JSON.stringify(wireSnapshot)).not.toContain(attachments[0].text);
+    expect(JSON.stringify(wireSnapshot)).not.toContain(attachments[2].image.dataBase64);
+    for (const [index, artifact] of attachments.entries()) {
+      const ref = artifactRefs[index]!;
+      const requestEvidence = { ...ref, delegationId: done.delegationId };
+      expect(
+        await topicWireResult("workspace.topic.control.evidence.get", { ...a, ...requestEvidence }),
+      ).toMatchObject({
+        status: "ok",
+        evidenceRef: ref,
+        content: { kind: "entries", entries: [{ text: "", ...artifact }] },
+      });
+      expect(
+        await topicWireResult("workspace.topic.control.evidence.get", { ...b, ...requestEvidence }),
+      ).toEqual({ status: "unavailable" });
+    }
     const reportedEvidence = await request(
       socket,
       {

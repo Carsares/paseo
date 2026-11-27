@@ -5,7 +5,7 @@ import { createAgentAttentionController } from "@/utils/agent-attention";
 import { getIsAppActivelyVisible } from "@/utils/app-visibility";
 import { isWeb } from "@/constants/platform";
 import { useStableEvent } from "@/hooks/use-stable-event";
-import { useOptionalTeamMessageJumpStore } from "@/subagents/team-directory/message-jump-store";
+import { useOptionalTopicMessageJumpStore } from "@/agent-stream/topic-message-jump-store";
 
 type AttentionReason = "finished" | "error" | "permission" | null | undefined;
 
@@ -41,7 +41,7 @@ export function useAgentAttentionClear({
   suppressFocusClear = false,
   onError,
 }: UseAgentAttentionClearParams): AgentAttentionClearController {
-  const jumpStore = useOptionalTeamMessageJumpStore();
+  const jumpStore = useOptionalTopicMessageJumpStore();
   const navigationFocusAgent = useRef<string | null>(null);
   const [isAppVisible, setIsAppVisible] = useState<boolean>(() => getIsAppActivelyVisible());
   const clearAttention = useStableEvent(async (id: string) => {

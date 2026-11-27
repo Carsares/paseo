@@ -42,6 +42,7 @@ export interface NewTabLauncher {
   showChanges: boolean;
   showPullRequest: boolean;
   showBrowser: boolean;
+  showGitGraph?: boolean;
   terminalDisabled: boolean;
   launch: (selection: NewTabSelection, destination: WorkspaceTabLaunchDestination) => void;
 }
@@ -85,6 +86,7 @@ const BUILT_IN_SELECTIONS = {
   changes: { kind: "target", target: { kind: "changes_tree" } },
   diff: { kind: "target", target: { kind: "working_diff" } },
   files: { kind: "target", target: { kind: "files" } },
+  gitGraph: { kind: "target", target: { kind: "git_graph" } },
   browser: { kind: "browser" },
   pullRequest: { kind: "target", target: { kind: "pull_request" } },
 } satisfies Record<BuiltInLaunchItemId, NewTabSelection>;
@@ -127,6 +129,7 @@ export function useWorkspaceTabLaunchCatalog(input: {
     const changesPresentation = getLaunchPresentation("changes_tree");
     const diffPresentation = getLaunchPresentation("working_diff");
     const filesPresentation = getLaunchPresentation("files");
+    const gitGraphPresentation = getLaunchPresentation("git_graph");
     const pullRequestPresentation = getLaunchPresentation("pull_request");
     const subagentLabel = isChinese ? "新建子会话" : "New subagent";
     const builtIns: Record<BuiltInLaunchItemId, WorkspaceTabLaunchItem & { hidden?: boolean }> = {
@@ -185,6 +188,15 @@ export function useWorkspaceTabLaunchCatalog(input: {
         panelKind: "files",
         launch: launchSelection(BUILT_IN_SELECTIONS.files),
       },
+      gitGraph: {
+        id: "git-graph",
+        label: gitGraphPresentation.label(t),
+        Icon: gitGraphPresentation.icon,
+        disabled: false,
+        panelKind: "git_graph",
+        hidden: !launcher.showGitGraph,
+        launch: launchSelection(BUILT_IN_SELECTIONS.gitGraph),
+      },
       browser: {
         id: "browser",
         label: t("workspace.tabs.fallback.browser"),
@@ -207,7 +219,10 @@ export function useWorkspaceTabLaunchCatalog(input: {
     };
     const tabItems = getBuiltInLaunchOrder(purpose, showAgentRelationships).flatMap((id) => {
       const item = builtIns[id];
-      return item.hidden || !panelSupportsHost(item.panelKind, host) ? [] : [item];
+      if (item.hidden) return [];
+      // The main pane menu can reveal Files in its dedicated Explorer host.
+      if (id === "files" && host === "main" && surface === "menu") return [item];
+      return panelSupportsHost(item.panelKind, host) ? [item] : [];
     });
 
     const pluginItems: WorkspaceTabLaunchItem[] = [];

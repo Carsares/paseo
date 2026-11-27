@@ -105,6 +105,8 @@ export const ar: TranslationResources = {
       placeholderWithoutFiles: "البحث في مساحات العمل والإجراءات...",
       filePlaceholder: "البحث في الملفات...",
       workspacePlaceholder: "البحث في مساحات العمل...",
+      pending: "بانتظار معالجتي",
+      pendingPartial: "قد لا تظهر كل العناصر. بعض المضيفين غير متاحين.",
       actionPlaceholder: "البحث في الإجراءات...",
       searchingFiles: "جارٍ البحث في الملفات...",
       noMatches: "لا توجد مباريات",

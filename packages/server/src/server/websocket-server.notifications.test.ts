@@ -14,6 +14,7 @@ import { createProviderSnapshotManagerStub } from "./test-utils/session-stubs.js
 import type { PushNotificationSender, PushPayload } from "./push/index.js";
 import type { WorkspaceAutoName } from "./workspace-auto-name.js";
 import type { ClaimedTodoDeadline } from "./todos/store.js";
+import type { TurnBinding } from "./topic-control/store.js";
 
 const WORKSPACE_ID = "workspace-1";
 
@@ -51,10 +52,10 @@ interface WebSocketServerInternals {
   handleTodoDue(trigger: ClaimedTodoDeadline): Promise<void>;
   broadcastAgentAttention(params: {
     agentId: string;
-    reason: string;
-    preview?: string;
-    providerId?: string;
-    timestamp?: string;
+    reason: "finished" | "error" | "permission";
+    provider: "claude";
+    attentionTimestamp: Date | null;
+    sourceRequestId?: string;
   }): Promise<void>;
 }
 
@@ -92,6 +93,7 @@ function createServer(agentManagerOverrides?: Record<string, unknown>) {
     onStop: () => () => {},
     configureRewindCheckpoints: vi.fn(),
     setAgentAttentionCallback: vi.fn(),
+    topicDelegations: undefined,
     getAgent: vi.fn(() => ({ workspaceId: WORKSPACE_ID, pendingPermissions: new Map() })),
     getLastAssistantMessage: vi.fn(async () => null),
     getMetricsSnapshot: vi.fn(() => ({
@@ -331,6 +333,67 @@ describe("VoiceAssistantWebSocketServer notification payloads", () => {
 
     expect(pushNotifications.sent).toHaveLength(1);
     expect(getLastAssistantMessage).toHaveBeenCalledWith("agent-2");
+  });
+
+  it("targets the permission event's exact request and does not infer one from pending requests", async () => {
+    const binding: TurnBinding = {
+      scope: {
+        workspaceId: WORKSPACE_ID,
+        mainAgentId: "main",
+        topicKey: "msg:root",
+        rootMessageId: "root",
+      },
+      delegationId: "delegation",
+      sourceMessageId: "root",
+      turn: {
+        targetAgentId: "agent-1",
+        targetServerId: "srv-test",
+        sessionGeneration: "gen",
+        turnId: "turn",
+      },
+    };
+    const getAgent = vi.fn(() => ({
+      workspaceId: WORKSPACE_ID,
+      pendingPermissions: new Map([
+        ["another-request", {}],
+        ["event-request", {}],
+      ]),
+    }));
+    const readTopicPermissionSettlement = vi.fn(async () => ({
+      state: "pending",
+      binding,
+      sourceRequestId: "event-request",
+    }));
+    const { server, pushNotifications } = createServer({
+      getAgent,
+      readTopicPermissionSettlement,
+      getActiveTopicControlTurn: () => binding,
+    });
+    const attention = {
+      provider: "claude",
+      reason: "permission",
+      agentId: "agent-1",
+      attentionTimestamp: null,
+    } as const;
+    const subject = asInternals<WebSocketServerInternals>(server);
+    await subject.broadcastAgentAttention({ ...attention, sourceRequestId: "event-request" });
+    expect(pushNotifications.sent[0]?.data).toMatchObject({
+      agentId: "main",
+      topicKey: "msg:root",
+      topicAttention: {
+        kind: "permission",
+        targetAgentId: "agent-1",
+        sourceRequestId: "event-request",
+      },
+    });
+    expect(readTopicPermissionSettlement).toHaveBeenCalledExactlyOnceWith(
+      "agent-1",
+      "event-request",
+    );
+    await subject.broadcastAgentAttention(attention);
+    expect(pushNotifications.sent[1]?.data).toMatchObject({ agentId: "agent-1" });
+    expect(pushNotifications.sent[1]?.data).not.toHaveProperty("topicAttention");
+    expect(readTopicPermissionSettlement).toHaveBeenCalledOnce();
   });
 
   it("routes a hidden stale focused browser tab's notification to the present Electron web client", async () => {

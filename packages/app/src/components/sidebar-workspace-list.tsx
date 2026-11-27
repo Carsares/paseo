@@ -108,7 +108,6 @@ import {
 import { useLongPressDragInteraction } from "@/components/sidebar/use-long-press-drag-interaction";
 import { SidebarSectionHeader } from "@/components/sidebar/sidebar-section-header";
 import { SidebarGroupToggleRow } from "@/components/sidebar/sidebar-group-toggle-row";
-import { SidebarDurableItemsSection } from "@/components/sidebar/sidebar-durable-items-section";
 import { SidebarUnreadConclusionsSection } from "@/components/sidebar/sidebar-unread-conclusions-section";
 import { createWorkspaceVisibilityPolicy } from "@/components/sidebar/sidebar-group-visibility";
 import { useLimitedSidebarGroup } from "@/components/sidebar/use-limited-sidebar-group";
@@ -2131,13 +2130,7 @@ export function SidebarWorkspaceList({
 
   const content = (
     <>
-      <SidebarDurableItemsSection />
-      {topicMode ? null : (
-        <SidebarUnreadConclusionsSection
-          hostBadgeByServerId={hostBadgeByServerId}
-          onWorkspacePress={onWorkspacePress}
-        />
-      )}
+      <SidebarUnreadConclusionsSection onWorkspacePress={onWorkspacePress} />
       {groups}
       <SidebarToastClearance />
     </>

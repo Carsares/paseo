@@ -1127,6 +1127,111 @@ describe("generated workspace topic control validators", () => {
     ).toBe(false);
   });
 
+  it("keeps normalized report IDs and extensible milestone phases at the wire boundary", () => {
+    const view = { ...permission, visibility: "status_only" };
+    const sourceMessageId = JSON.stringify([turnA.targetServerId, turnA.targetAgentId, "report"]);
+    const reportCoverage = {
+      ...topic.reportCoverage,
+      reports: [{ ...topic.reportCoverage.reports[0], sourceMessageId }],
+    };
+    const milestone = {
+      delegationId: "a",
+      turn: turnA,
+      observedAt: now,
+      summary: "Report received",
+      evidenceRef: evidence,
+    };
+    const milestones = [{ ...milestone, phase: "report_received" }, milestone];
+    const response = list(view, undefined, { reportCoverage, milestones });
+    expect(validateWSOutboundMessage(response)).toEqual({ success: true, data: response });
+    expect(validateWSOutboundMessage(list(view)).success).toBe(true);
+    expect(
+      validateWSOutboundMessage(
+        list(view, undefined, { milestones: [{ ...milestone, phase: "future_phase" }] }),
+      ).success,
+    ).toBe(true);
+    expect(
+      validateWSOutboundMessage(
+        list(view, undefined, { milestones: [{ ...milestone, phase: "Bad phase" }] }),
+      ).success,
+    ).toBe(false);
+    expect(
+      validateWSOutboundMessage(
+        list(view, undefined, {
+          reportCoverage: {
+            ...reportCoverage,
+            reports: [{ ...reportCoverage.reports[0], sourceMessageId: "" }],
+          },
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      validateWSOutboundMessage(list(view, undefined, { milestones: Array(17).fill(milestone) }))
+        .success,
+    ).toBe(false);
+  });
+
+  it("accepts old evidence entries and bounded images for fixed artifacts", () => {
+    const response = (kind?: string, image?: unknown) => ({
+      type: "session",
+      message: {
+        type: "workspace.topic.control.evidence.get.response",
+        payload: {
+          requestId: "evidence",
+          result: {
+            status: "ok",
+            scope: topic.scope,
+            delegationId: "a",
+            evidenceRef: evidence,
+            nextCursor: null,
+            content: {
+              kind: "entries",
+              entries: [
+                {
+                  label: "Recorded evidence",
+                  text: "Fixed preview",
+                  ...(kind ? { kind } : {}),
+                  ...(image ? { image } : {}),
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+    for (const kind of [undefined, "file", "diff", "screenshot"]) {
+      const message = response(kind);
+      expect(validateWSOutboundMessage(message)).toEqual({ success: true, data: message });
+    }
+    expect(validateWSOutboundMessage(response("live_link")).success).toBe(false);
+    const image = { mimeType: "image/png", dataBase64: "AAAA" };
+    expect(validateWSOutboundMessage(response("screenshot", image)).success).toBe(true);
+    expect(
+      validateWSOutboundMessage(response("screenshot", { ...image, mimeType: "image/svg+xml" }))
+        .success,
+    ).toBe(false);
+    expect(
+      validateWSOutboundMessage(
+        response("screenshot", { ...image, dataBase64: "AAAA".repeat(32769) }),
+      ).success,
+    ).toBe(false);
+    const artifact = { kind: "screenshot", label: "Capture", evidenceRef: evidence };
+    const projection = (artifacts: unknown[]) =>
+      list({ ...permission, visibility: "status_only" }, undefined, {
+        reportCoverage: {
+          ...topic.reportCoverage,
+          reports: [{ ...topic.reportCoverage.reports[0], artifacts }],
+        },
+      });
+    expect(validateWSOutboundMessage(projection([artifact])).success).toBe(true);
+    expect(validateWSOutboundMessage(projection(Array(4).fill(artifact))).success).toBe(false);
+    expect(
+      validateWSOutboundMessage(
+        projection([{ ...artifact, evidenceRef: { ...evidence, turnId: "" } }]),
+      ).success,
+    ).toBe(false);
+  });
+
   it("validates the bounded source-only unlocated approval snapshot", () => {
     const view = { ...permission, visibility: "status_only" };
     const source = {

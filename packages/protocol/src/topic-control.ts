@@ -7,6 +7,14 @@ const revision = z.number().int().nonnegative();
 const timestamp = z.iso.datetime();
 const cursor = z.string().min(1).max(2048);
 const preview = z.string().max(4096);
+const artifactKind = z.enum(["file", "diff", "screenshot"]);
+const artifactImage = z.object({
+  mimeType: z.enum(["image/png", "image/jpeg"]),
+  dataBase64: z
+    .string()
+    .min(1)
+    .max(128 * 1024),
+});
 const workspaceScope = { workspaceId: id, mainAgentId: id };
 const recipient = { targetServerId: id, targetAgentId: id };
 
@@ -163,6 +171,14 @@ export const TopicControlReportCoverageSchema = z.object({
           "cancelled",
         ]),
         evidenceRef: TopicControlEvidenceRefSchema.optional(),
+        // Same normalized key as the original report in the main agent's conversation.
+        sourceMessageId: z.string().min(1).optional(),
+        artifacts: z
+          .array(
+            z.object({ kind: artifactKind, label: id, evidenceRef: TopicControlEvidenceRefSchema }),
+          )
+          .max(3)
+          .optional(),
       }),
     )
     .max(32),
@@ -210,6 +226,11 @@ export const TopicControlViewSchema = z.object({
         observedAt: timestamp,
         summary: preview,
         evidenceRef: TopicControlEvidenceRefSchema,
+        phase: z
+          .string()
+          .max(64)
+          .regex(/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/)
+          .optional(),
       }),
     )
     .max(16),
@@ -440,7 +461,16 @@ export const WorkspaceTopicControlEvidenceGetResponseSchema = response(
           }),
           z.object({
             kind: z.literal("entries"),
-            entries: z.array(z.object({ label: id, text: preview })).max(32),
+            entries: z
+              .array(
+                z.object({
+                  label: id,
+                  text: preview,
+                  kind: artifactKind.optional(),
+                  image: artifactImage.optional(),
+                }),
+              )
+              .max(32),
           }),
         ]),
         nextCursor: cursor.nullable(),

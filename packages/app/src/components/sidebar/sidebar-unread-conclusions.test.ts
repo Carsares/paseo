@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
+import { WORKSPACE_MAIN_ROLE, WORKSPACE_ROLE_LABEL } from "@getpaseo/protocol/agent-labels";
+import { queryClient } from "@/data/query-client";
 import type { Agent, WorkspaceDescriptor } from "@/stores/session-store";
+import type { StreamItem } from "@/types/stream";
+import { workspaceTopicReadQueryKey } from "@/topic-read/queries";
+import { workspaceTopicEntriesQueryKey } from "@/topic-threads/queries";
 import {
   areSidebarAttentionItemsEqual,
+  canMarkSidebarAttentionRead,
   selectSidebarUnreadConclusions,
   type SidebarAttentionItem,
   type SidebarAttentionSession,
@@ -49,6 +55,152 @@ function ids(sessions: Record<string, SidebarAttentionSession>): string[] {
 }
 
 describe("selectSidebarUnreadConclusions", () => {
+  it("projects a loaded topic conclusion and preserves a navigation-only cold-start entry", () => {
+    const main = agent({
+      id: "topic-main",
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    });
+    const scope = { workspaceId: "ws-1", mainAgentId: main.id };
+    const key = workspaceTopicReadQueryKey("host", scope.workspaceId, scope.mainAgentId);
+    const sessions = {
+      host: {
+        ...session([main]),
+        serverInfo: {
+          features: { workspaceTopicReadState: true },
+        } as SidebarAttentionSession["serverInfo"],
+        agentStreamTail: new Map<string, StreamItem[]>([
+          [
+            main.id,
+            [
+              {
+                kind: "user_message",
+                id: "prompt",
+                messageId: "question",
+                text: "Original question",
+                timestamp: new Date(1000),
+                timelineCursor: { epoch: "one", seq: 1 },
+              },
+              {
+                kind: "assistant_message",
+                id: "answer",
+                text: "Final answer",
+                timestamp: new Date(2000),
+                timelineCursor: { epoch: "one", seq: 2 },
+              },
+            ],
+          ],
+        ]),
+      },
+    };
+    try {
+      const cold = selectSidebarUnreadConclusions(sessions);
+      expect(cold).toEqual([expect.objectContaining({ navigationOnly: true })]);
+      expect(canMarkSidebarAttentionRead(cold[0]!)).toBe(false);
+
+      queryClient.setQueryData(key, {
+        ...scope,
+        watermarkEpoch: "one",
+        watermarkSeq: 1,
+        watermarkTimestampMs: 0,
+        topics: [],
+        revision: 2,
+      });
+      const loaded = selectSidebarUnreadConclusions(sessions);
+      expect(loaded).toEqual([
+        expect.objectContaining({
+          title: "Original question",
+          topic: expect.objectContaining({
+            topicKey: "msg:question",
+            itemId: "answer",
+            markRead: { seq: 2, timestampMs: 0, fallbackItemIds: ["answer"] },
+          }),
+        }),
+      ]);
+    } finally {
+      queryClient.removeQueries({ queryKey: key });
+    }
+  });
+
+  it("opens the exact unread specialist report without a main conclusion", () => {
+    const main = agent({
+      id: "report-main",
+      requiresAttention: false,
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    });
+    const scope = { workspaceId: "ws-1", mainAgentId: main.id };
+    const key = workspaceTopicReadQueryKey("host", scope.workspaceId, scope.mainAgentId);
+    const entriesKey = workspaceTopicEntriesQueryKey("host", scope.workspaceId, scope.mainAgentId);
+    const timestampMs = 2000;
+    const timestamp = new Date(timestampMs).toISOString();
+    const sessions = {
+      host: {
+        ...session([main]),
+        serverInfo: {
+          features: { workspaceTopicReadState: true },
+        } as SidebarAttentionSession["serverInfo"],
+        agentStreamTail: new Map<string, StreamItem[]>([
+          [
+            main.id,
+            [
+              {
+                kind: "user_message",
+                id: "prompt",
+                messageId: "question",
+                text: "Original question",
+                timestamp: new Date(1000),
+                timelineCursor: { epoch: "one", seq: 1 },
+              },
+            ],
+          ],
+        ]),
+      },
+    };
+    try {
+      queryClient.setQueryData(key, {
+        ...scope,
+        watermarkEpoch: "one",
+        watermarkSeq: 1,
+        watermarkTimestampMs: 0,
+        topics: [],
+        revision: 2,
+      });
+      queryClient.setQueryData(entriesKey, [
+        {
+          ...scope,
+          topicKey: "msg:question",
+          rootMessageId: "question",
+          entryId: "report-entry",
+          role: "agent_reply",
+          origin: "subagent_report",
+          reportStatus: "completed",
+          authorAgentId: "specialist",
+          routedAgentId: "specialist",
+          sourceMessageId: "report-source",
+          text: "Specialist finished",
+          status: "completed",
+          seq: 1,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        },
+      ]);
+      expect(selectSidebarUnreadConclusions(sessions)).toEqual([
+        expect.objectContaining({
+          title: "Original question",
+          timestampMs,
+          topic: expect.objectContaining({
+            topicKey: "msg:question",
+            itemId: "thread:report-entry",
+            preview: "Specialist finished",
+            markRead: { seq: null, timestampMs, fallbackItemIds: ["thread:report-entry"] },
+          }),
+        }),
+      ]);
+    } finally {
+      queryClient.removeQueries({ queryKey: key });
+      queryClient.removeQueries({ queryKey: entriesKey });
+    }
+  });
+
   it("collects finished root conversations from every host", () => {
     const sessions = {
       "host-a": session([agent({ id: "a1", title: "Fix login" })]),

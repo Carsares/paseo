@@ -103,6 +103,8 @@ export const en = {
       placeholderWithoutFiles: "Search workspaces and actions...",
       filePlaceholder: "Search files...",
       workspacePlaceholder: "Search workspaces...",
+      pending: "Needs my attention",
+      pendingPartial: "Some hosts are unavailable. This list may be incomplete.",
       actionPlaceholder: "Search actions...",
       searchingFiles: "Searching files...",
       noMatches: "No matches",

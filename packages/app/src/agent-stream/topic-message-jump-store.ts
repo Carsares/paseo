@@ -7,28 +7,29 @@ import {
   type ReactNode,
 } from "react";
 
-export interface TeamMessageJumpIntent {
+export interface TopicMessageJumpIntent {
   requestId: number;
   serverId: string;
   agentId: string;
+  destination?: "topics" | "timeline";
   itemId: string | null;
   messageId: string | null;
   epoch: string | null;
   seq: number | null;
 }
 
-export interface TeamMessageJumpStore {
-  getIntent: () => TeamMessageJumpIntent | null;
+export interface TopicMessageJumpStore {
+  getIntent: () => TopicMessageJumpIntent | null;
   subscribe: (listener: () => void) => () => void;
-  requestJump: (input: Omit<TeamMessageJumpIntent, "requestId">) => number;
+  requestJump: (input: Omit<TopicMessageJumpIntent, "requestId">) => number;
   acknowledgeJump: (requestId: number) => void;
   discardJump: (requestId: number) => void;
   consumeNavigationFocus: (agentId: string) => boolean;
   clear: () => void;
 }
 
-export function createTeamMessageJumpStore(): TeamMessageJumpStore {
-  let currentIntent: TeamMessageJumpIntent | null = null;
+export function createTopicMessageJumpStore(): TopicMessageJumpStore {
+  let currentIntent: TopicMessageJumpIntent | null = null;
   let nextRequestId = 0;
   let navigationAgentId: string | null = null;
   const listeners = new Set<() => void>();
@@ -79,30 +80,31 @@ export function createTeamMessageJumpStore(): TeamMessageJumpStore {
   };
 }
 
-const TeamMessageJumpContext = createContext<TeamMessageJumpStore | null>(null);
+const TopicMessageJumpContext = createContext<TopicMessageJumpStore | null>(null);
 
-export function TeamMessageJumpProvider({
+export function TopicMessageJumpProvider({
   store,
   children,
 }: {
-  store: TeamMessageJumpStore;
+  store: TopicMessageJumpStore;
   children: ReactNode;
 }) {
-  return createElement(TeamMessageJumpContext.Provider, { value: store }, children);
+  return createElement(TopicMessageJumpContext.Provider, { value: store }, children);
 }
 
-export function useOptionalTeamMessageJumpStore(): TeamMessageJumpStore | null {
-  return useContext(TeamMessageJumpContext);
+export function useOptionalTopicMessageJumpStore(): TopicMessageJumpStore | null {
+  return useContext(TopicMessageJumpContext);
 }
 
 const noopSubscribe = () => () => {};
 const getNullSnapshot = () => null;
 
-export function usePendingTeamMessageJump(
+export function usePendingTopicMessageJump(
   serverId: string,
   agentId: string,
-): TeamMessageJumpIntent | null {
-  const store = useContext(TeamMessageJumpContext);
+  destination: "topics" | "timeline",
+): TopicMessageJumpIntent | null {
+  const store = useContext(TopicMessageJumpContext);
   const subscribe = useCallback(
     (listener: () => void) => (store ? store.subscribe(listener) : noopSubscribe()),
     [store],
@@ -111,8 +113,12 @@ export function usePendingTeamMessageJump(
     if (!store) return null;
     const intent = store.getIntent();
     if (!intent) return null;
-    return intent.serverId === serverId && intent.agentId === agentId ? intent : null;
-  }, [agentId, serverId, store]);
+    return intent.serverId === serverId &&
+      intent.agentId === agentId &&
+      (!intent.destination || intent.destination === destination)
+      ? intent
+      : null;
+  }, [agentId, destination, serverId, store]);
 
   return useSyncExternalStore(subscribe, getSnapshot, getNullSnapshot);
 }

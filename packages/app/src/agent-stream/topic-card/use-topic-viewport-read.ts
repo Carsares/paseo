@@ -64,25 +64,24 @@ export function useTopicViewportRead({
 
   const seq = seenWatermark?.seq ?? null;
   const timestampMs = seenWatermark?.timestampMs ?? 0;
-  const fallbackIdsKey = seenWatermark ? seenWatermark.fallbackItemIds.join(",") : "";
-  const watermarkToken = `${topicKey}:${epoch ?? "none"}:${seq ?? "none"}:${timestampMs}:${fallbackIdsKey}`;
+  const fallbackIdsKey = JSON.stringify(seenWatermark?.fallbackItemIds ?? []);
+  const watermarkToken = JSON.stringify([topicKey, epoch, seq, timestampMs, fallbackIdsKey]);
 
   useEffect(() => {
-    if (!shouldSchedule || !seenWatermark) return;
+    if (!shouldSchedule) return;
     if (lastMarkedKeyRef.current === watermarkToken) return;
-    const snapshot = seenWatermark;
     const timer = setTimeout(() => {
       lastMarkedKeyRef.current = watermarkToken;
       markRead({
         topicKey,
         ...(epoch === undefined ? {} : { epoch }),
-        seq: snapshot.seq,
-        timestampMs: snapshot.timestampMs,
-        fallbackItemIds: snapshot.fallbackItemIds,
+        seq,
+        timestampMs,
+        fallbackItemIds: JSON.parse(fallbackIdsKey) as string[],
       });
     }, TOPIC_VIEWPORT_AUTO_READ_MS);
     return () => {
       clearTimeout(timer);
     };
-  }, [epoch, markRead, seenWatermark, shouldSchedule, topicKey, watermarkToken]);
+  }, [epoch, fallbackIdsKey, markRead, seq, shouldSchedule, timestampMs, topicKey, watermarkToken]);
 }

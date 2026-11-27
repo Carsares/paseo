@@ -1,5 +1,5 @@
 import { TopicControlService } from "./topic-control/service.js";
-import { delegationIdentity } from "./topic-control/store.js";
+import { delegationIdentity, sameBinding } from "./topic-control/store.js";
 import { mergeTopicDelegationAnchors } from "./agent/tools/topic-delegation.js";
 import { rewindDirectoriesOverlap } from "./agent-rewind-scope.js";
 import { handleHostProxyRequest, isHostProxyRequest } from "./network/host-proxy-rpc.js";
@@ -75,7 +75,8 @@ import type {
 import { CreationService } from "./creation/index.js";
 import { openDurableItemStore } from "./durable-items/requests.js";
 import type { DurableItemStore } from "./durable-items/store.js";
-import { TopicReadStateStore } from "./topic-read-state/store.js";
+import { reconcileDelegationFinishedAttention } from "./topic-read-state/attention.js";
+import { TopicReadStateStore, type TopicReadKey } from "./topic-read-state/store.js";
 import {
   TopicThreadStore,
   type TopicMessageAttributionInput,
@@ -645,6 +646,39 @@ type AgentFinishReportConfirmResult = Pick<
 >;
 
 type ConfirmedAgentFinishReport = NonNullable<AgentFinishReportConfirmResult["confirmedReport"]>;
+
+interface AgentAttentionNotificationParams {
+  agentId: string;
+  provider: AgentProvider;
+  reason: "finished" | "error" | "permission";
+  attentionTimestamp: Date | null;
+  sourceRequestId?: string;
+  teamConclusion?: {
+    workspaceId: string;
+    topicKey: string;
+    summary: string;
+    sourceMessageId?: string;
+  };
+}
+
+function readNotificationPermission(
+  pending: Parameters<typeof findLatestPermissionRequest>[0] | undefined,
+  sourceRequestId?: string,
+) {
+  if (!pending) return null;
+  return sourceRequestId
+    ? (pending.get(sourceRequestId) ?? null)
+    : findLatestPermissionRequest(pending);
+}
+
+function localTopicReportEvidence(record: FinishSubscription, messageId: string) {
+  if (
+    !record.serverId &&
+    !record.callerServerId &&
+    record.topicEvidence?.delegationMessageId === messageId
+  )
+    return record.topicEvidence;
+}
 
 function parentReportFingerprint(report: AgentFinishReport): string {
   // Mixed-version hosts must hash the original fields. Escalation travels separately as a delivery hint.
@@ -1889,6 +1923,8 @@ export class VoiceAssistantWebSocketServer {
         manager: this.agentManager,
         storage: this.agentStorage,
         threads: this.topicThreadStore,
+        onDelegationCompleted: ({ scope, turn }) =>
+          this.reconcileReadDelegationAttention(scope, turn.targetAgentId),
         requireMain: this.topicReplyRouter.requireMain,
         listTasks: (workspaceId) => this.taskLedger.list(workspaceId),
         listItems: async (workspaceId) => {
@@ -1928,6 +1964,28 @@ export class VoiceAssistantWebSocketServer {
         },
       });
     }
+  }
+
+  private reconcileReadDelegationAttention(scope: TopicReadKey, agentId: string): void {
+    const control = this.topicControl;
+    if (!control) return;
+    void this.topicReadState
+      .withState(scope, (snapshot) =>
+        reconcileDelegationFinishedAttention(
+          snapshot,
+          {
+            control,
+            manager: this.agentManager,
+            storage: this.agentStorage,
+            tasks: this.taskLedger,
+            thread: this.topicThreadStore,
+          },
+          agentId,
+        ),
+      )
+      .catch((err: unknown) =>
+        this.logger.warn({ err, agentId }, "Could not reconcile read delegation attention"),
+      );
   }
 
   private registerTopicAcceptanceCapture(): () => void {
@@ -4553,6 +4611,7 @@ export class VoiceAssistantWebSocketServer {
     messageId: string,
     report: AgentFinishReport,
     silentDelivery: boolean,
+    localSpecialistId: string | undefined,
   ): Promise<void> {
     if (report.parentReportStatus !== "completed") return;
     if (!taskId && !rootMessageId) return;
@@ -4560,6 +4619,10 @@ export class VoiceAssistantWebSocketServer {
       this.agentManager.getAgent(mainAgentId)?.workspaceId ??
       (await this.agentStorage.get(mainAgentId))?.workspaceId;
     if (!workspaceId) return;
+    // The receipt has committed the visible report, including recovered deliveries.
+    if (localSpecialistId) {
+      this.reconcileReadDelegationAttention({ workspaceId, mainAgentId }, localSpecialistId);
+    }
     if (taskId) {
       // The ledger marker survives an interruption after the report receipt commits.
       const pending =
@@ -4598,7 +4661,7 @@ export class VoiceAssistantWebSocketServer {
       request: { messageId },
       // Keep the successful send in memory if committing its receipt fails.
       retryIfUnsent: () => false,
-      send: () => this.notifySilentTeamConclusion(mainAgentId, topicKey, prompt),
+      send: () => this.notifySilentTeamConclusion(mainAgentId, topicKey, prompt, messageId),
     });
   }
 
@@ -4641,22 +4704,27 @@ export class VoiceAssistantWebSocketServer {
       reportIdentity.id,
       report.parentReportStatus,
     );
-    await this.topicControl
-      ?.recordReport({
-        scope: { workspaceId: delegation.workspaceId, mainAgentId: delegation.mainAgentId },
-        delegationId: delegationIdentity(
-          delegation.workspaceId,
-          childServerId,
-          record.childAgentId,
-          delegation.messageId,
-        ),
-        turnId,
-        targetAgentId: record.childAgentId,
-        sourceMessageId,
-        text: report.prompt.replace(/^Report to parent \(\w+\):\n\n/, ""),
-        status: report.parentReportStatus,
-      })
-      .catch((err: unknown) =>
+    const topicEvidence = localTopicReportEvidence(record, delegation.messageId);
+    const saveEvidence = this.topicControl?.recordReport({
+      scope: { workspaceId: delegation.workspaceId, mainAgentId: delegation.mainAgentId },
+      delegationId: delegationIdentity(
+        delegation.workspaceId,
+        childServerId,
+        record.childAgentId,
+        delegation.messageId,
+      ),
+      turnId,
+      targetAgentId: record.childAgentId,
+      sourceMessageId,
+      text: report.prompt.replace(/^Report to parent \(\w+\):\n\n/, ""),
+      status: report.parentReportStatus,
+      observedAt: report.reportedAt,
+      ...(topicEvidence ? { topicEvidence, rootMessageId, taskId } : {}),
+    });
+    // The local report remains queued until its supplied snapshots have been saved.
+    if (topicEvidence) await saveEvidence;
+    else
+      await saveEvidence?.catch((err: unknown) =>
         this.logger.warn({ err, sourceMessageId }, "Failed to record topic report evidence"),
       );
   }
@@ -4930,6 +4998,7 @@ export class VoiceAssistantWebSocketServer {
       messageId,
       report,
       silentDelivery,
+      childServerId === this.serverId ? record.childAgentId : undefined,
     );
   }
 
@@ -5484,6 +5553,7 @@ export class VoiceAssistantWebSocketServer {
     agentId: string,
     topicKey: string,
     prompt: string,
+    sourceMessageId: string,
   ): Promise<void> {
     const stored = await this.agentStorage.get(agentId);
     if (!stored?.workspaceId || stored.archivedAt || stored.attentionReason !== "finished") return;
@@ -5496,6 +5566,7 @@ export class VoiceAssistantWebSocketServer {
         workspaceId: stored.workspaceId,
         topicKey,
         summary: prompt.replace(/^Report to parent \(completed\):\n\n/, ""),
+        sourceMessageId,
       },
     });
   }
@@ -5521,13 +5592,58 @@ export class VoiceAssistantWebSocketServer {
     return clientEntries;
   }
 
-  private async broadcastAgentAttention(params: {
-    agentId: string;
-    provider: AgentProvider;
-    reason: "finished" | "error" | "permission";
-    attentionTimestamp: Date | null;
-    teamConclusion?: { workspaceId: string; topicKey: string; summary: string };
-  }): Promise<void> {
+  private async resolveTopicNotificationNavigation(
+    params: AgentAttentionNotificationParams,
+    workspaceId: string,
+  ) {
+    const { teamConclusion } = params;
+    const permissionId = params.reason === "permission" ? params.sourceRequestId : undefined;
+    if (teamConclusion?.sourceMessageId) {
+      const entries = await this.topicThreadStore.list(
+        { workspaceId, mainAgentId: params.agentId },
+        teamConclusion.topicKey,
+      );
+      const reports = entries.filter(
+        (entry) =>
+          entry.topicKey === teamConclusion.topicKey &&
+          entry.sourceMessageId === teamConclusion.sourceMessageId &&
+          entry.origin === "subagent_report" &&
+          entry.reportStatus === "completed",
+      );
+      if (reports.length === 1) {
+        return { topicAttention: { kind: "report" as const, entryId: reports[0].entryId } };
+      }
+    } else if (permissionId) {
+      const permission = await this.agentManager.readTopicPermissionSettlement(
+        params.agentId,
+        permissionId,
+      );
+      const active = this.agentManager.getActiveTopicControlTurn(params.agentId);
+      if (
+        permission?.state === "pending" &&
+        permission.sourceRequestId === permissionId &&
+        active &&
+        sameBinding(permission.binding, active) &&
+        active.scope.workspaceId === workspaceId &&
+        active.turn.targetServerId === this.serverId &&
+        active.turn.targetAgentId === params.agentId &&
+        this.agentManager.getAgent(params.agentId)?.pendingPermissions.has(permissionId)
+      ) {
+        return {
+          agentId: active.scope.mainAgentId,
+          topicKey: active.scope.topicKey,
+          topicAttention: {
+            kind: "permission" as const,
+            targetAgentId: active.turn.targetAgentId,
+            sourceRequestId: permissionId,
+          },
+        };
+      }
+    }
+    return undefined;
+  }
+
+  private async broadcastAgentAttention(params: AgentAttentionNotificationParams): Promise<void> {
     const { teamConclusion } = params;
     const agent = this.agentManager.getAgent(params.agentId);
     const workspaceId = teamConclusion?.workspaceId ?? agent?.workspaceId;
@@ -5540,14 +5656,17 @@ export class VoiceAssistantWebSocketServer {
     const nowMs = Date.now();
     const assistantMessage =
       teamConclusion?.summary ?? (await this.agentManager.getLastAssistantMessage(params.agentId));
-    const notification = buildAgentAttentionNotificationPayload({
+    const baseNotification = buildAgentAttentionNotificationPayload({
       reason: params.reason,
       serverId: this.serverId,
       workspaceId,
       agentId: params.agentId,
       topicKey: readTeamConclusionTopicKey(teamConclusion),
       assistantMessage,
-      permissionRequest: agent ? findLatestPermissionRequest(agent.pendingPermissions) : null,
+      permissionRequest: readNotificationPermission(
+        agent?.pendingPermissions,
+        params.sourceRequestId,
+      ),
     });
 
     const plan = this.planOncePerUnreadFinish(
@@ -5560,54 +5679,78 @@ export class VoiceAssistantWebSocketServer {
       }),
     );
 
+    const navigation =
+      plan.shouldPush || plan.inAppRecipientIndex !== null
+        ? await this.resolveTopicNotificationNavigation(params, workspaceId).catch((err) => {
+            this.logger.warn(
+              { err, agentId: params.agentId },
+              "Failed to locate notification topic content",
+            );
+            return undefined;
+          })
+        : undefined;
+    const notification = navigation
+      ? { ...baseNotification, data: { ...baseNotification.data, ...navigation } }
+      : baseNotification;
+
     const push = plan.shouldPush
       ? this.pushNotificationSender.send(notification).catch((err) => {
           this.logger.warn({ err, agentId: params.agentId }, "Failed to send push notification");
         })
       : undefined;
 
-    for (const { ws } of clientEntries) {
-      const shouldNotify =
-        plan.inAppRecipientIndex !== null &&
-        notificationEntries[plan.inAppRecipientIndex]?.ws === ws;
-      const timestamp = new Date().toISOString();
-      const connection = this.sessions.get(ws);
-      const modern = connection?.session.delivery.isModern(ws);
-      const attentionPayload = {
-        agentId: params.agentId,
-        reason: params.reason,
-        timestamp,
-        shouldNotify,
-        notification,
-      };
-      const message = wrapSessionMessage(
-        modern || connection?.session.supportsForSource(CLIENT_CAPS.selectiveAgentTimeline, ws)
-          ? {
-              type: "agent_attention_required",
-              payload: attentionPayload,
-            }
-          : {
-              type: "agent_stream",
-              payload: {
-                agentId: params.agentId,
-                event: {
-                  type: "attention_required",
-                  provider: params.provider,
-                  reason: params.reason,
-                  timestamp,
-                  shouldNotify,
-                  notification,
-                },
-                timestamp,
-              },
-            },
-      );
+    const recipient =
+      plan.inAppRecipientIndex === null
+        ? undefined
+        : notificationEntries[plan.inAppRecipientIndex]?.ws;
+    for (const { ws } of clientEntries)
+      this.publishAgentAttentionEvent({ ws, params, notification, shouldNotify: ws === recipient });
+    if (teamConclusion) await push;
+  }
 
-      if (message.type === "session" && modern)
-        connection?.session.publishToSource(ws, message.message);
-      else this.sendToClient(ws, message);
-    }
-    if (params.teamConclusion) await push;
+  private publishAgentAttentionEvent(input: {
+    ws: WebSocketLike;
+    params: AgentAttentionNotificationParams;
+    notification: ReturnType<typeof buildAgentAttentionNotificationPayload>;
+    shouldNotify: boolean;
+  }): void {
+    const { ws, params, notification, shouldNotify } = input;
+    const timestamp = new Date().toISOString();
+    const connection = this.sessions.get(ws);
+    const modern = connection?.session.delivery.isModern(ws);
+    const attentionPayload = {
+      agentId: params.agentId,
+      reason: params.reason,
+      timestamp,
+      shouldNotify,
+      notification,
+    };
+    const message = wrapSessionMessage(
+      modern || connection?.session.supportsForSource(CLIENT_CAPS.selectiveAgentTimeline, ws)
+        ? {
+            type: "agent_attention_required",
+            payload: attentionPayload,
+          }
+        : {
+            type: "agent_stream",
+            payload: {
+              agentId: params.agentId,
+              event: {
+                type: "attention_required",
+                provider: params.provider,
+                reason: params.reason,
+                timestamp,
+                shouldNotify,
+                notification,
+              },
+              timestamp,
+            },
+          },
+    );
+
+    if (message.type === "session" && modern)
+      connection?.session.publishToSource(ws, message.message);
+    else this.sendToClient(ws, message);
   }
 
   // An agent can finish many times while its first finish is unread, for example when it

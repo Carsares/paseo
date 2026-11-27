@@ -173,14 +173,12 @@ export function classifyTopicCardReplies(
   const reports: TopicReplyItem[] = [];
   const activity: TopicReplyItem[] = [];
   const reportSection = controlEnabled ? activity : reports;
-  const shownReportSources = new Set(
-    control?.reportCoverage.reports.flatMap((report) => {
-      const { recipient } = report;
-      const source = "sourceMessageId" in report ? report.sourceMessageId : undefined;
-      return recipient && typeof source === "string" && source
-        ? [reportSourceKey(recipient.targetServerId, recipient.targetAgentId, source)]
-        : [];
-    }),
+  const requiredReports =
+    controlEnabled && control
+      ? matchRequiredReportReplies(replies, control, serverId)
+      : new Map<string, RequiredReportReply>();
+  const requiredReportReplyIds = new Set(
+    [...requiredReports.values()].flatMap(({ replyIds }) => replyIds),
   );
   for (const reply of replies) {
     if (
@@ -192,30 +190,98 @@ export function classifyTopicCardReplies(
       reply.text.trim()
     ) {
       conclusions.push(reply);
-    } else if (
-      reply.kind === "subagent_report" ||
-      (reply.kind === "thread_entry" && reply.entry.origin === "subagent_report")
-    ) {
-      const source = rawReportSourceKey(reply, serverId);
-      if (!shownReportSources.has(source)) reportSection.push(reply);
-    } else {
-      activity.push(reply);
+    } else if (!requiredReportReplyIds.has(reply.id)) {
+      (isReportReply(reply) ? reportSection : activity).push(reply);
     }
   }
-  return { conclusions, reports, activity, currentTurn };
+  return { conclusions, reports, activity, currentTurn, requiredReports };
 }
 
-function reportSourceKey(serverId?: string, agentId?: string, messageId?: string) {
+type ReportReply = Extract<TopicReplyItem, { kind: "subagent_report" | "thread_entry" }>;
+
+function isReportReply(reply: TopicReplyItem): reply is ReportReply {
+  return (
+    reply.kind === "subagent_report" ||
+    (reply.kind === "thread_entry" && reply.entry.origin === "subagent_report")
+  );
+}
+
+export interface RequiredReportReply {
+  reply: ReportReply;
+  replyIds: string[];
+  sourceKey: string;
+}
+
+function matchRequiredReportReplies(
+  replies: readonly TopicReplyItem[],
+  control: TopicControlView,
+  serverId?: string,
+): Map<string, RequiredReportReply> {
+  const delegationBySource = new Map<string, string | null>();
+  for (const { delegationId, recipient, sourceMessageId, state } of control.reportCoverage
+    .reports) {
+    if (state !== "received" || !recipient) continue;
+    const { targetServerId, targetAgentId } = recipient;
+    const id = localReportId(sourceMessageId, targetServerId, targetAgentId);
+    if (!id) continue;
+    const key = reportSourceKey(targetServerId, targetAgentId, id);
+    delegationBySource.set(key, delegationBySource.has(key) ? null : delegationId);
+  }
+
+  const matches = new Map<string, RequiredReportReply>();
+  for (const reply of replies) {
+    if (!isReportReply(reply)) continue;
+    const sourceKey = rawReportSourceKey(reply, control.scope, serverId);
+    const delegationId = sourceKey && delegationBySource.get(sourceKey);
+    if (!delegationId || !reportReplyText(reply).trim()) continue;
+    const existing = matches.get(delegationId);
+    if (existing) {
+      existing.replyIds.push(reply.id);
+      if (reply.kind === "thread_entry") existing.reply = reply;
+    } else {
+      matches.set(delegationId, { reply, replyIds: [reply.id], sourceKey });
+    }
+  }
+  return matches;
+}
+
+function reportReplyText(reply: ReportReply) {
+  return reply.kind === "thread_entry" ? reply.entry.text : reply.text;
+}
+
+function reportSourceKey(serverId: string, agentId: string, messageId: string) {
   return JSON.stringify([serverId, agentId, messageId]);
 }
 
 function rawReportSourceKey(
   reply: Extract<TopicReplyItem, { kind: "subagent_report" | "thread_entry" }>,
+  scope: TopicControlView["scope"],
   serverId?: string,
 ) {
-  return reply.kind === "subagent_report"
-    ? reportSourceKey(reply.senderServerId ?? serverId, reply.senderId, reply.reportMessageId)
-    : reportSourceKey(serverId, reply.entry.authorAgentId, reply.entry.sourceMessageId);
+  if (reply.kind === "subagent_report") {
+    const host = reply.senderServerId ?? serverId;
+    if (
+      host &&
+      reply.reportMessageId &&
+      (!reply.taskId || reply.taskId === scope.taskId) &&
+      (!reply.rootMessageId || reply.rootMessageId === scope.rootMessageId)
+    )
+      return reportSourceKey(host, reply.senderId, reply.reportMessageId);
+    return;
+  }
+  const entry = reply.entry;
+  if (
+    entry.workspaceId !== scope.workspaceId ||
+    entry.mainAgentId !== scope.mainAgentId ||
+    (entry.taskId && entry.taskId !== scope.taskId) ||
+    (entry.rootMessageId && entry.rootMessageId !== scope.rootMessageId) ||
+    (entry.topicKey !== scope.topicKey &&
+      !(scope.rootMessageId && entry.topicKey === `msg:${scope.rootMessageId}`))
+  )
+    return;
+  // Thread entries do not otherwise carry the source host. Explicit reports encode it in the ID.
+  const address = explicitReportAddress(entry.sourceMessageId);
+  if (address && address[1] === entry.authorAgentId) return reportSourceKey(...address);
 }
 
 export interface TopicRetryCandidate {
@@ -236,7 +302,7 @@ export type TopicBlockingPrompt =
       /**
        * True only when the item is a non-authorization item with an exact task binding for this
        * topic card so `workspace.topic.decide.*` will accept it. Legacy items without exact task
-       * binding route to the dedicated standalone approval view instead.
+       * binding use the durable-item decision RPC directly.
        */
       canDecideInTopic: boolean;
     }
@@ -629,21 +695,30 @@ function sameChild(
   return delegation.agentId === agentId && delegation.serverId === (serverId ?? localServerId);
 }
 
-function localReportId(id: string | undefined, serverId?: string, agentId?: string) {
-  if (!id?.startsWith("[")) return id;
+function explicitReportAddress(id: string | undefined): [string, string, string] | undefined {
+  if (!id?.startsWith("[")) return;
   try {
     const address: unknown = JSON.parse(id);
     if (
       Array.isArray(address) &&
       address.length === 3 &&
-      address[0] === serverId &&
-      address[1] === agentId &&
-      typeof address[2] === "string"
+      typeof address[0] === "string" &&
+      typeof address[1] === "string" &&
+      typeof address[2] === "string" &&
+      address[0] &&
+      address[1] &&
+      address[2]
     )
-      return address[2];
+      return [address[0], address[1], address[2]];
   } catch {
     return undefined;
   }
+}
+
+function localReportId(id: string | undefined, serverId?: string, agentId?: string) {
+  if (!id?.startsWith("[")) return id;
+  const address = explicitReportAddress(id);
+  if (address && address[0] === serverId && address[1] === agentId) return address[2];
 }
 
 function findDelegationTopic(state: TopicBuilderState, delegation: TopicDelegation) {

@@ -1,10 +1,18 @@
-import { useCallback } from "react";
+import { useCallback, useLayoutEffect } from "react";
+import { getParentAddressFromLabels } from "@getpaseo/protocol/agent-labels";
+import { useShallow } from "zustand/react/shallow";
 import { useAgentDescriptor } from "@/agent-presentation";
+import { useOptionalPaneContext } from "@/panels/pane-context";
 import type { PanelDescriptor } from "@/panels/panel-registry";
 import { useLeaveSheet } from "@/screens/workspace/sheet-pane";
 import { useSessionStore } from "@/stores/session-store";
 import { buildTopicAgentKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
-import { returnFromSubagentToTopic } from "@/subagents/open-from-topic";
+import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
+import {
+  bindTopicReturnAnchorToTab,
+  returnFromSubagentToTopic,
+  topicDetailTabKey,
+} from "@/subagents/open-from-topic";
 import type { SidebarStateBucket } from "@/utils/sidebar-agent-state";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
 
@@ -29,36 +37,59 @@ export function useParentAgentId(serverId: string, agentId: string): string | nu
 /** The parent as its own tab presents it, and the way back to it. */
 export function useParentAgent(
   serverId: string,
-  parentAgentId: string,
+  parentAgentId: string | null,
   childAgentId?: string | null,
-): ParentAgent {
-  const descriptor = useAgentDescriptor({ kind: "agent", agentId: parentAgentId }, { serverId });
+  paneFocused = false,
+): ParentAgent | null {
   const leaveSheet = useLeaveSheet();
-  const returnAnchor = useTopicStreamViewStore((state) =>
-    childAgentId
-      ? (state.returnTopicAnchorByAgentKey[buildTopicAgentKey(serverId, childAgentId)] ?? null)
+  const pane = useOptionalPaneContext();
+  const parentAddress = useSessionStore(
+    useShallow((state) => {
+      const session = state.sessions[serverId];
+      const child = childAgentId
+        ? (session?.agents.get(childAgentId) ?? session?.agentDetails.get(childAgentId))
+        : undefined;
+      return (
+        getParentAddressFromLabels(child?.labels, serverId) ??
+        (parentAgentId ? { serverId, agentId: parentAgentId } : null)
+      );
+    }),
+  );
+  const tabKey = useWorkspaceLayoutStore((layout) =>
+    childAgentId && pane?.serverId === serverId
+      ? topicDetailTabKey(layout, pane, childAgentId)
       : null,
+  );
+  const returnAnchor = useTopicStreamViewStore((state) =>
+    tabKey ? state.returnTopicAnchorByAgentKey[tabKey] : undefined,
+  );
+  const pendingAnchor = useTopicStreamViewStore((state) =>
+    paneFocused && tabKey && childAgentId
+      ? state.returnTopicAnchorByAgentKey[buildTopicAgentKey(serverId, childAgentId)]
+      : undefined,
+  );
+  useLayoutEffect(() => {
+    if (pendingAnchor && tabKey && childAgentId) {
+      bindTopicReturnAnchorToTab(serverId, childAgentId, tabKey, pendingAnchor);
+    }
+  }, [childAgentId, pendingAnchor, serverId, tabKey]);
+  const descriptor = useAgentDescriptor(
+    { kind: "agent", agentId: returnAnchor?.mainAgentId ?? parentAddress?.agentId ?? "" },
+    { serverId: returnAnchor?.serverId ?? parentAddress?.serverId ?? serverId },
   );
   // Going back to the parent leaves the sheet the child is shown in. When the child was chosen
   // from a topic card, also restore the scroll anchor on the originating topic card.
   const open = useCallback(() => {
-    if (childAgentId && returnAnchor) {
-      if (leaveSheet({ kind: "agent", agentId: parentAgentId })) {
-        const mainKey = buildTopicAgentKey(returnAnchor.serverId, returnAnchor.mainAgentId);
-        const store = useTopicStreamViewStore.getState();
-        store.setViewMode(mainKey, "topics");
-        store.requestScrollToTopic(mainKey, returnAnchor.topicKey, true, {
-          taskId: returnAnchor.taskId,
-          rootMessageId: returnAnchor.rootMessageId,
-        });
-        store.setReturnTopicAnchor(buildTopicAgentKey(serverId, childAgentId), null);
-        return;
-      }
-      if (returnFromSubagentToTopic(serverId, childAgentId)) return;
-    }
-    if (leaveSheet({ kind: "agent", agentId: parentAgentId })) return;
-    navigateToAgent({ serverId, agentId: parentAgentId });
-  }, [childAgentId, leaveSheet, parentAgentId, returnAnchor, serverId]);
+    if (childAgentId && returnFromSubagentToTopic(serverId, childAgentId, pane, leaveSheet)) return;
+    if (!parentAddress) return;
+    if (
+      parentAddress.serverId === serverId &&
+      leaveSheet({ kind: "agent", agentId: parentAddress.agentId })
+    )
+      return;
+    navigateToAgent(parentAddress);
+  }, [childAgentId, leaveSheet, pane, parentAddress, serverId]);
+  if (!returnAnchor && !parentAddress) return null;
   return {
     label: descriptor.label || null,
     topicPreview: returnAnchor?.promptPreview || null,

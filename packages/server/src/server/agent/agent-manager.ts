@@ -854,6 +854,7 @@ export type AgentAttentionCallback = (params: {
   reason: "finished" | "error" | "permission";
   /** When the agent's current unread attention started; null when the agent is read. */
   attentionTimestamp: Date | null;
+  sourceRequestId?: string;
 }) => void;
 
 export type AgentArchivedCallback = (agentId: string) => Promise<void> | void;
@@ -1803,6 +1804,7 @@ interface TeamConclusionAttentionExpectation {
   workspaceId: string;
   attentionTimestamp: string;
   reason?: "finished";
+  delegationTurn?: TurnBinding["turn"];
 }
 
 export class AgentManager {
@@ -7725,6 +7727,7 @@ export class AgentManager {
     checkCoverage?: () => Promise<boolean>,
   ): Promise<void> {
     return this.runLifecycleMutation(agentId, async () => {
+      if (expected.delegationTurn && !checkCoverage) return;
       if (checkCoverage && !(await checkCoverage())) return;
       await this.clearAgentAttentionUnlocked(agentId, expected);
     });
@@ -7787,7 +7790,15 @@ export class AgentManager {
   ): boolean {
     return (
       agent.workspaceId === expected.workspaceId &&
-      isMainControlAgentLabels(agent.labels) &&
+      (expected.delegationTurn
+        ? expected.delegationTurn.targetAgentId === agent.id &&
+          expected.delegationTurn.targetServerId === this.serverId &&
+          !!agent.session &&
+          this.topicSessionGenerations.get(agent.session) ===
+            expected.delegationTurn.sessionGeneration &&
+          agent.lastTurnCompletion?.event.type === "turn_completed" &&
+          agent.lastTurnCompletion.event.turnId === expected.delegationTurn.turnId
+        : isMainControlAgentLabels(agent.labels)) &&
       raisesAttention(agent) &&
       (agent.lifecycle === "idle" || agent.lifecycle === "error") &&
       !agent.activeTurnId &&
@@ -7805,7 +7816,10 @@ export class AgentManager {
   ): boolean {
     return (
       record.workspaceId === expected.workspaceId &&
-      isMainControlAgentLabels(record.labels) &&
+      (expected.delegationTurn
+        ? expected.delegationTurn.targetAgentId === record.id &&
+          expected.delegationTurn.targetServerId === this.serverId
+        : isMainControlAgentLabels(record.labels)) &&
       !record.background &&
       (record.lastStatus === "idle" || record.lastStatus === "error") &&
       (record.attentionReason === "finished" || record.attentionReason === "error") &&
@@ -14045,6 +14059,7 @@ export class AgentManager {
 
     if (!options?.fromHistory) {
       if (isTurnTerminalEvent(event)) {
+        const previousAttention = agent.attention;
         const settling = this.settleLiveTerminal(
           agent,
           event,
@@ -14053,7 +14068,13 @@ export class AgentManager {
           terminalDisposition,
         );
         if (settling) await settling;
-        this.observeTopicTerminal(agent, event, eventTurnId, terminalDisposition);
+        this.observeTopicTerminal(
+          agent,
+          event,
+          eventTurnId,
+          terminalDisposition,
+          previousAttention,
+        );
       }
 
       if (flags.shouldDispatchEvent) {
@@ -14071,6 +14092,7 @@ export class AgentManager {
     event: TurnTerminalEvent,
     turnId: string | undefined,
     disposition: ActiveTurnTerminalDisposition,
+    previousAttention: AttentionState,
   ) {
     if (disposition === "stale" || !turnId) return;
     const binding = this.topicControlTurns.get(agent.session)?.get(turnId);
@@ -14085,6 +14107,14 @@ export class AgentManager {
       binding,
       body: event.type === "turn_completed" ? this.topicControlBody(binding) : undefined,
       replyToInput: !this.topicSteeredTurns.has(binding),
+      finishedAttentionTimestamp:
+        event.type === "turn_completed" &&
+        agent.lastTurnCompletion?.event.turnId === turnId &&
+        agent.attention !== previousAttention &&
+        agent.attention.requiresAttention &&
+        agent.attention.attentionReason === "finished"
+          ? agent.attention.attentionTimestamp.toISOString()
+          : undefined,
     });
   }
 
@@ -14678,7 +14708,7 @@ export class AgentManager {
     agent.pendingPermissions.set(event.request.id, event.request);
     this.refreshSessionPersistence(agent);
     if (!hadPendingPermissions && raisesAttention(agent)) {
-      this.broadcastAgentAttention(agent, "permission");
+      this.broadcastAgentAttention(agent, "permission", event.request.id);
     }
     this.emitState(agent);
   }
@@ -15034,10 +15064,10 @@ export class AgentManager {
     if (agent.attention.requiresAttention) {
       if (
         finished &&
-        isMainControlAgentLabels(agent.labels) &&
+        (isMainControlAgentLabels(agent.labels) || getParentAgentIdFromLabels(agent.labels)) &&
         agent.attention.attentionReason !== "permission"
       ) {
-        // A later main conclusion has its own receipt, even if the previous one is unread.
+        // A later team conclusion has its own receipt, even if the previous one is unread.
         agent.attention = {
           requiresAttention: true,
           attentionReason: agent.attention.attentionReason,
@@ -15208,6 +15238,7 @@ export class AgentManager {
   private broadcastAgentAttention(
     agent: ManagedAgent,
     reason: "finished" | "error" | "permission",
+    sourceRequestId?: string,
   ): void {
     if (isDelegatedAgent(agent)) {
       return;
@@ -15220,6 +15251,7 @@ export class AgentManager {
       attentionTimestamp: agent.attention.requiresAttention
         ? agent.attention.attentionTimestamp
         : null,
+      ...(sourceRequestId ? { sourceRequestId } : {}),
     });
   }
 

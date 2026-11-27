@@ -7,14 +7,25 @@ import type {
   TopicControlPermissionView,
   TopicControlScope,
 } from "@getpaseo/protocol/topic-control";
-import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type Ref,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { Button } from "@/components/ui/button";
+import { TOUCH_TARGET } from "@/components/ui/control-sizing";
 import { parseQuestionFormQuestions } from "@/components/question-form-card-core";
 import { generateMessageId } from "@/types/stream";
 import { isPermissionResponseLocked, PermissionRequestCard } from "../permission-request-card";
+import { focusTopicControl, TopicControlSurface } from "./topic-control-surface";
+import { isWeb } from "@/constants/platform";
 
 function questionInput(permission: Actionable) {
   const input = permission.request.input;
@@ -112,11 +123,13 @@ export function topicPermissionAction(permission: Actionable, response: AgentPer
 }
 
 interface TopicControlPermissionProps {
+  rowRef?: Ref<View>;
   client: DaemonClient;
   scope: TopicControlScope;
   permission: TopicControlPermissionView;
   refresh: () => void;
   controlSignal?: AbortSignal;
+  active?: boolean;
   openSource: () => void;
 }
 
@@ -147,6 +160,7 @@ function useControlledTopicPermission({
   permission,
   refresh,
   controlSignal,
+  active = true,
 }: TopicControlPermissionProps) {
   const { targetServerId, targetAgentId, turnId, sessionGeneration } = permission.turn;
   const { sourceRequestId, revision, delegationId } = permission;
@@ -174,6 +188,22 @@ function useControlledTopicPermission({
   const shared = useSyncExternalStore(subscribe, getSnapshot);
   const [outcome, setOutcome] = useState<PermissionFeedback>(null);
   const [sessionAction, setSessionAction] = useState<AgentPermissionResponse | null>(null);
+  useLayoutEffect(() => {
+    setSessionAction(null);
+    if (!active || controlSignal?.aborted) return;
+    const clear = () => setSessionAction(null);
+    controlSignal?.addEventListener("abort", clear, { once: true });
+    return () => controlSignal?.removeEventListener("abort", clear);
+  }, [
+    active,
+    client,
+    controlSignal,
+    delegationId,
+    revision,
+    scope.topicKey,
+    sessionGeneration,
+    sourceRequestId,
+  ]);
   const sending = useRef(false);
   const status = topicPermissionStatus(permission, shared, outcome);
   const pending = shared?.status === "submitting";
@@ -194,6 +224,7 @@ function useControlledTopicPermission({
   }, [permission, sourceRequestId, targetAgentId]);
   const resolved = status === "resolved" || status === "allow" || status === "deny";
   const locked =
+    !active ||
     !sourcePermission ||
     resolved ||
     status === "expired" ||
@@ -282,7 +313,10 @@ function useControlledTopicPermission({
     permission.visibility === "actionable" && sessionAction
       ? topicPermissionAction(permission, sessionAction)?.action
       : undefined;
-  const sessionSelection = selected?.scope === "session" ? selected : null;
+  const sessionSelection =
+    active && !controlSignal?.aborted && !pending && selected?.scope === "session"
+      ? selected
+      : null;
   return {
     status,
     resolved,
@@ -296,8 +330,10 @@ function useControlledTopicPermission({
 }
 
 export function TopicControlPermission(props: TopicControlPermissionProps) {
-  const { permission, refresh, openSource } = props;
+  const { permission, refresh, openSource, rowRef } = props;
   const { t } = useTranslation();
+  const nativePermissionFocus = useRef<View>(null);
+  const cancelFocus = useRef<View>(null);
   const { targetAgentId, targetServerId, turnId } = permission.turn;
   const { sourceRequestId } = permission;
   const {
@@ -310,16 +346,42 @@ export function TopicControlPermission(props: TopicControlPermissionProps) {
     confirmSession,
     cancelSession,
   } = useControlledTopicPermission(props);
+  const closeSession = useCallback(() => {
+    cancelSession();
+    if (!isWeb) requestAnimationFrame(() => focusTopicControl(nativePermissionFocus.current));
+  }, [cancelSession]);
+  const source = t("topicWorkbench.control.permissionSource", {
+    agent: targetAgentId,
+    host: targetServerId,
+    turn: turnId,
+    request: sourceRequestId,
+  });
+  const sessionFooter = useMemo(
+    () =>
+      sessionSelection ? (
+        <View style={styles.section}>
+          <Button ref={cancelFocus} size="md" style={styles.touchAction} onPress={closeSession}>
+            {t("common.actions.cancel")}
+          </Button>
+          <Button size="md" style={styles.touchAction} variant="default" onPress={confirmSession}>
+            {sessionSelection.label}
+          </Button>
+        </View>
+      ) : null,
+    [closeSession, confirmSession, sessionSelection, t],
+  );
   return (
-    <View style={styles.section} testID={`topic-control-permission-${sourceRequestId}`}>
-      <Text style={styles.meta}>
-        {t("topicWorkbench.control.permissionSource", {
-          agent: targetAgentId,
-          host: targetServerId,
-          turn: turnId,
-          request: sourceRequestId,
-        })}
-      </Text>
+    <View
+      ref={rowRef}
+      collapsable={rowRef ? false : undefined}
+      style={styles.section}
+      testID={`topic-control-permission-${sourceRequestId}`}
+    >
+      <View ref={nativePermissionFocus} accessible>
+        <Text selectable style={styles.meta}>
+          {source}
+        </Text>
+      </View>
       <Text style={styles.text} accessibilityLiveRegion="polite">
         {t(`topicWorkbench.control.permissionState.${status}`)}
       </Text>
@@ -337,15 +399,20 @@ export function TopicControlPermission(props: TopicControlPermissionProps) {
         />
       ) : null}
       {!locked && sessionSelection ? (
-        <View>
-          <Text style={styles.text}>{sessionSelection.scopeSummary}</Text>
-          <Button size="sm" onPress={confirmSession}>
-            {sessionSelection.label}
-          </Button>
-          <Button size="sm" variant="ghost" onPress={cancelSession}>
-            {t("common.actions.cancel")}
-          </Button>
-        </View>
+        <TopicControlSurface
+          title={sessionSelection.label}
+          close={closeSession}
+          initialFocusRef={cancelFocus}
+          testID="topic-control-permission-confirmation"
+          footer={sessionFooter}
+        >
+          <View style={styles.section}>
+            <Text style={styles.meta}>{source}</Text>
+            <Text selectable style={styles.text}>
+              {sessionSelection.scopeSummary}
+            </Text>
+          </View>
+        </TopicControlSurface>
       ) : null}
       {!resolved ? (
         <>
@@ -365,6 +432,7 @@ export function TopicControlPermission(props: TopicControlPermissionProps) {
 
 const styles = StyleSheet.create((theme) => ({
   section: { gap: theme.spacing[2] },
+  touchAction: { minHeight: { xs: TOUCH_TARGET, md: undefined } },
   text: { color: theme.colors.foreground, fontSize: theme.fontSize.base },
   meta: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm },
 }));

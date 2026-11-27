@@ -12,6 +12,7 @@ import { TASK_ID_LABEL } from "../hierarchy-policy.js";
 import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
 import { AgentRequestOutcomeUnknownError } from "../../message-receipts/index.js";
 import { decodeParentReportIdentity, encodeParentReportIdentity } from "./report-identity.js";
+import type { ReportTopicEvidence } from "./artifacts.js";
 import {
   formatFinishNotificationBody,
   finishNotificationEvents,
@@ -34,6 +35,8 @@ export interface FinishSubscription {
   /** Authenticated source of a remote observation binding. */
   pullSourceId?: string;
   report?: AgentFinishReport;
+  /** Local explicit reports only. This content is not part of AgentFinishReport. */
+  topicEvidence?: ReportTopicEvidence;
   /** An explicit report covered this watch's current result; keep permission checkpoints. */
   suppressFinished?: boolean;
   /** Carries the suppression across a crash between the two stores. */
@@ -100,6 +103,7 @@ export interface FinishSubscriptions {
       turnId?: string;
       taskId?: string;
       rootMessageId?: string;
+      topicEvidence?: ReportTopicEvidence;
     },
   ): Promise<string>;
   confirmParentReport(
@@ -1359,10 +1363,12 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       }),
     queueParentReport: (
       address,
-      { status, escalateToParent, title, summary, turnId, taskId, rootMessageId },
+      { status, escalateToParent, title, summary, turnId, taskId, rootMessageId, topicEvidence },
     ) =>
       serialize(async () => {
         if (closed || !deps.followups) throw new Error("Parent report delivery is unavailable");
+        if (topicEvidence && address.callerServerId)
+          throw new Error("Report evidence requires a local topic turn");
         const id = randomUUID();
         const report: AgentFinishReport = {
           id,
@@ -1388,6 +1394,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
           reportTurnId: turnId,
           ...(taskId ? { taskId } : {}),
           ...(rootMessageId ? { rootMessageId } : {}),
+          topicEvidence,
           supersedesFinished: covered.map((entry) => entry.id),
         };
         await serializeReports(async () => {

@@ -5,24 +5,34 @@ import {
   navigateToWorkspace,
   useIsLastWorkspaceSelectionHydrated,
 } from "@/stores/navigation-active-workspace-store";
-import { buildTopicAgentKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
+import {
+  buildTopicAgentKey,
+  useTopicStreamViewStore,
+  type TopicAttentionTarget,
+} from "@/stores/topic-stream-view-store";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
 import { createNotificationOpenRouter } from "../model";
 import { createNotificationOpenSource } from "../source";
 
 let ready = false;
 const waiters = new Set<() => void>();
-function focusNotificationTopic(serverId: string, agentId: string, topicKey: string) {
+function focusNotificationTopic(
+  serverId: string,
+  agentId: string,
+  topicKey: string,
+  workspaceId?: string,
+  attention?: TopicAttentionTarget,
+) {
   const store = useTopicStreamViewStore.getState();
   const agentKey = buildTopicAgentKey(serverId, agentId);
   store.setViewMode(agentKey, "topics");
-  store.requestScrollToTopic(agentKey, topicKey, true);
+  store.requestScrollToTopic(agentKey, topicKey, true, { workspaceId, attention });
 }
 
 const notificationRouter = createNotificationOpenRouter({
   source: createNotificationOpenSource(),
-  openAgent: ({ serverId, agentId, workspaceId, topicKey }) => {
-    if (topicKey) focusNotificationTopic(serverId, agentId, topicKey);
+  openAgent: ({ serverId, agentId, workspaceId, topicKey, attention }) => {
+    if (topicKey) focusNotificationTopic(serverId, agentId, topicKey, workspaceId, attention);
     navigateToAgent({ serverId, agentId, workspaceId, pin: true });
   },
   openTerminal: ({ serverId, workspaceId, terminalId }) =>

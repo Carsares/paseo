@@ -58,6 +58,7 @@ export interface CommandCenterWorkspaceAgent {
   id: string;
   title: string;
   provider: string;
+  archived?: boolean;
 }
 
 export interface CommandCenterWorkspaceResult {
@@ -82,7 +83,7 @@ export interface CommandCenterWorkspaceResult {
   /** Opens the workspace and lets its default tab selection apply. */
   run(): void;
   /** Opens the workspace on this agent's tab. */
-  openAgent(agentId: string): void;
+  openAgent(agentId: string, archived?: boolean): void;
 }
 
 export interface CommandCenterFileResult {

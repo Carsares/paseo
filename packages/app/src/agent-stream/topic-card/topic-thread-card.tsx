@@ -1,4 +1,5 @@
 import {
+  originalPermissionKey,
   topicPermissions,
   topicWriteGuard,
   type TopicControlObservation,
@@ -19,13 +20,10 @@ import { QuoteTopicProvider, type ComposerQuote } from "@/assistant-selection-co
 import {
   canDecideDurableItemInTopic,
   classifyTopicCardReplies,
+  type RequiredReportReply,
   type TopicRetryCandidate,
 } from "./model";
-import type {
-  TopicReplyRouteMode,
-  WorkspaceDurableItem,
-  WorkspaceTodoItem,
-} from "@getpaseo/protocol/messages";
+import type { TopicReplyRouteMode, WorkspaceTodoItem } from "@getpaseo/protocol/messages";
 import {
   ArrowUpRight,
   Check,
@@ -42,7 +40,15 @@ import {
   RotateCcw,
   Square,
 } from "lucide-react-native";
-import { memo, useCallback, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  memo,
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useTranslation } from "react-i18next";
 import { Text, View, type LayoutChangeEvent } from "react-native";
@@ -83,6 +89,8 @@ import {
 import { TopicInlineComposer } from "./topic-inline-composer";
 import type { MessageImageReader } from "@/components/read-only-message-images";
 import { TopicReplyRow, TopicUserMessage } from "./topic-reply-row";
+import { useTopicAttentionRow } from "./use-topic-attention-row";
+import { useReplyLayoutOffset } from "./topic-reply-layout-scope";
 import { type SeenTopicWatermark, useTopicViewportRead } from "./use-topic-viewport-read";
 
 const mutedIconMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
@@ -311,30 +319,63 @@ function resolveAccentBarStyle(topic: TopicUnit) {
 }
 
 const ReplyLayoutSlot = memo(function ReplyLayoutSlot({
+  topicKey,
   replyId,
+  requiredReport,
+  hasBody,
   onRecordReplyLayout,
   children,
 }: {
+  topicKey: string;
   replyId: string;
-  onRecordReplyLayout: (replyId: string, event: LayoutChangeEvent) => void;
+  requiredReport?: RequiredReportReply;
+  hasBody: boolean;
+  onRecordReplyLayout: (replyIds: readonly string[], layout: TopicLayoutRect | null) => void;
   children: React.ReactNode;
 }) {
-  const handleLayout = useCallback(
-    (event: LayoutChangeEvent) => onRecordReplyLayout(replyId, event),
-    [onRecordReplyLayout, replyId],
+  const idsKey = JSON.stringify(requiredReport?.replyIds ?? [replyId]);
+  const replyIds = useMemo(() => JSON.parse(idsKey) as string[], [idsKey]);
+  const aliases = useMemo(
+    () => requiredReport && [...requiredReport.replyIds, requiredReport.sourceKey],
+    [requiredReport],
   );
-  return <View onLayout={handleLayout}>{children}</View>;
+  const rowRef = useTopicAttentionRow(
+    topicKey,
+    hasBody ? { kind: "reply", itemId: replyId } : undefined,
+    aliases,
+  );
+  const offset = useReplyLayoutOffset();
+  const [layout, setLayout] = useState<TopicLayoutRect | null>(null);
+  const handleLayout = useCallback((event: LayoutChangeEvent) => {
+    const { y, height } = event.nativeEvent.layout;
+    setLayout((previous) =>
+      previous?.y === y && previous.height === height ? previous : { y, height },
+    );
+  }, []);
+  useLayoutEffect(() => {
+    if (hasBody && layout && offset !== null) {
+      onRecordReplyLayout(replyIds, { y: offset + layout.y, height: layout.height });
+    }
+  }, [hasBody, layout, offset, onRecordReplyLayout, replyIds]);
+  useLayoutEffect(() => () => onRecordReplyLayout(replyIds, null), [onRecordReplyLayout, replyIds]);
+  return (
+    <View ref={rowRef} collapsable={rowRef ? false : undefined} onLayout={handleLayout}>
+      {children}
+    </View>
+  );
 });
 
 const TopicCardHeader = memo(function TopicCardHeader({
   topic,
   onOpenLeadBeside,
   onToggleReadMode,
+  onOpenTimeline,
   onConvertPromptToTodo,
 }: {
   topic: TopicUnit;
   onOpenLeadBeside: () => void;
   onToggleReadMode: () => void;
+  onOpenTimeline?: () => void;
   onConvertPromptToTodo?: () => void;
 }) {
   const { t } = useTranslation();
@@ -391,6 +432,14 @@ const TopicCardHeader = memo(function TopicCardHeader({
               <ThemedMore size={14} />
             </ToolbarButton>
             <DropdownMenuContent align="end">
+              {onOpenTimeline ? (
+                <DropdownMenuItem
+                  onSelect={onOpenTimeline}
+                  testID={`topic-card-open-timeline-${topic.topicKey}`}
+                >
+                  {t("topicWorkbench.topicStream.openInTimeline")}
+                </DropdownMenuItem>
+              ) : null}
               <DropdownMenuItem
                 leading={topic.hasUnread ? MAIL_OPEN_ICON : MAIL_ICON}
                 onSelect={onToggleReadMode}
@@ -595,7 +644,7 @@ export interface TopicThreadCardProps {
   durableItemsOnline?: boolean;
   durableItemsConfirmed?: boolean;
   onRefreshDurableItems?: () => void;
-  onOpenStandaloneDurableItem?: (item: WorkspaceDurableItem) => void;
+  onOpenTimeline?: (topic: TopicUnit) => void;
   onJumpToPeerTopic?: (peerTaskId: string) => void;
   onJumpToTopic?: (target: TopicRedirectTarget) => void;
   onSubmitTopicDecision?: (input: TopicDecisionSubmitInput) => Promise<TopicDecisionSubmitResult>;
@@ -702,7 +751,6 @@ const TopicCardDecision = memo(function TopicCardDecision({
   durableItemsOnline = true,
   durableItemsConfirmed,
   onRefreshDurableItems,
-  onOpenStandaloneDurableItem,
   onSubmitTopicDecision,
   onResumeTopicDecision,
   onActivateCompactDecision,
@@ -718,7 +766,6 @@ const TopicCardDecision = memo(function TopicCardDecision({
   | "durableItemsOnline"
   | "durableItemsConfirmed"
   | "onRefreshDurableItems"
-  | "onOpenStandaloneDurableItem"
   | "onSubmitTopicDecision"
   | "onResumeTopicDecision"
   | "onActivateCompactDecision"
@@ -757,7 +804,6 @@ const TopicCardDecision = memo(function TopicCardDecision({
           durableItemsConfirmed={durableItemsConfirmed}
           hasPendingDurableDecision={supportsButlerV1 && Boolean(decisionIntent)}
           onRefreshDurableItems={onRefreshDurableItems}
-          onOpenStandaloneDurableItem={onOpenStandaloneDurableItem}
           onSubmitDecision={onSubmitTopicDecision}
           onActivateCompactDecision={onActivateCompactDecision}
         />
@@ -845,32 +891,50 @@ const TopicRedirectCard = memo(function TopicRedirectCard({
 type OpenTopicSource = (target: { targetAgentId: string; targetServerId: string }) => void;
 
 function TopicPermissionRow({
+  topicKey,
   permission,
   client,
   scope,
   refresh,
   openSource,
   controlSignal,
+  active,
 }: {
+  topicKey: string;
   permission: TopicControlPermissionView;
   client: DaemonClient;
   scope: TopicControlView["scope"];
   refresh: () => void;
   openSource: OpenTopicSource;
   controlSignal?: AbortSignal;
+  active: boolean;
 }) {
+  const rowRef = useTopicAttentionRow(
+    topicKey,
+    permission.state === "pending"
+      ? {
+          kind: "permission",
+          requestKey: originalPermissionKey({
+            ...permission.turn,
+            sourceRequestId: permission.sourceRequestId,
+          }),
+        }
+      : undefined,
+  );
   const openOriginal = useCallback(
     () => openSource(permission.turn),
     [openSource, permission.turn],
   );
   return (
     <TopicControlPermission
+      rowRef={rowRef}
       client={client}
       scope={scope}
       permission={permission}
       refresh={refresh}
       openSource={openOriginal}
       controlSignal={controlSignal}
+      active={active}
     />
   );
 }
@@ -904,6 +968,7 @@ function TopicRecipientButton({
 }
 
 function TopicCardControlFooter({
+  topicKey,
   control,
   mayControl,
   client,
@@ -916,6 +981,7 @@ function TopicCardControlFooter({
   selectRecipient,
   controlSignal,
 }: {
+  topicKey: string;
   control?: TopicControlView;
   mayControl: boolean;
   client: DaemonClient | null;
@@ -948,12 +1014,14 @@ function TopicCardControlFooter({
                 permission.revision,
                 permission.visibility,
               ])}
+              topicKey={topicKey}
               client={client}
               scope={control.scope}
               permission={permission}
               refresh={refresh}
               openSource={openSource}
               controlSignal={controlSignal}
+              active={active}
             />
           ))
         : null}
@@ -1022,6 +1090,24 @@ function TopicReplyDisclosure({
 
 type FinalReply = ReturnType<typeof classifyTopicCardReplies>["conclusions"][number];
 
+function getCurrentSummaryReplyId(
+  reply: FinalReply | undefined,
+  summary: string,
+  { conclusion, mainConclusion }: ReturnType<typeof selectTopicCardConclusion>,
+) {
+  if (conclusion && (conclusion !== mainConclusion || conclusion.resultKind !== "final_body"))
+    return;
+  // A preview can stand in for the reply only if it shows the complete observed body.
+  if (reply && summary === reply.text.trim()) return reply.id;
+}
+
+function useSummaryAttentionRow(topicKey: string, replyId: string | undefined, expanded: boolean) {
+  return useTopicAttentionRow(
+    topicKey,
+    replyId && !expanded ? { kind: "reply", itemId: replyId } : undefined,
+  );
+}
+
 function historicalDisclosureKey(disclosureKey: string, id: string) {
   return JSON.stringify([disclosureKey, id]);
 }
@@ -1070,6 +1156,7 @@ function TopicCardReplySections({
   visibleReplyIds,
   currentReply,
   currentSummary,
+  currentSummaryReplyId,
   conclusionsExpanded,
   conclusionDisclosureKey,
   reportsExpanded,
@@ -1092,6 +1179,7 @@ function TopicCardReplySections({
   visibleReplyIds: ReadonlySet<string>;
   currentReply?: FinalReply;
   currentSummary?: string;
+  currentSummaryReplyId?: string;
   conclusionsExpanded: boolean;
   conclusionDisclosureKey: string;
   reportsExpanded: boolean;
@@ -1107,10 +1195,18 @@ function TopicCardReplySections({
   isPaneFocused: boolean;
   openSource: OpenTopicSource;
   requestConclusion: (delegationId: string) => void;
-  renderReply: (reply: TopicReplyItem, index: number) => ReactNode;
+  renderReply: (reply: TopicReplyItem, index: number, report?: RequiredReportReply) => ReactNode;
 }) {
   const { t } = useTranslation();
+  const summaryRowRef = useSummaryAttentionRow(
+    topic.topicKey,
+    currentSummaryReplyId,
+    conclusionsExpanded,
+  );
   const conclusionIds = new Set(disclosure.conclusions.map(({ id }) => id));
+  const requiredReportReplyIds = new Set(
+    [...disclosure.requiredReports.values()].flatMap(({ replyIds }) => replyIds),
+  );
   const hasHostConclusion = Boolean(
     client && selectTopicCardConclusion(control, serverId).conclusion,
   );
@@ -1127,10 +1223,21 @@ function TopicCardReplySections({
         expanded={reportsExpanded}
       />
     ) : null;
+  const renderReportBody = useCallback(
+    (delegationId: string) => {
+      const report = disclosure.requiredReports.get(delegationId);
+      if (!report) return null;
+      const unreadIndex = topic.firstUnreadReplyIndex;
+      const hasUnreadDivider =
+        unreadIndex !== null && report.replyIds.includes(topic.replies[unreadIndex]?.id ?? "");
+      return renderReply(report.reply, hasUnreadDivider ? unreadIndex : -1, report);
+    },
+    [disclosure.requiredReports, renderReply, topic.firstUnreadReplyIndex, topic.replies],
+  );
   return (
     <>
       {!hasHostConclusion && currentSummary ? (
-        <View>
+        <View ref={summaryRowRef} collapsable={false}>
           <Text style={styles.retryLabel}>{t("topicWorkbench.control.currentConclusion")}</Text>
           <Text selectable style={styles.conclusionSummary}>
             {currentSummary}
@@ -1142,7 +1249,9 @@ function TopicCardReplySections({
           client={client}
           control={control}
           reportsExpanded={reportsExpanded}
+          renderReportBody={renderReportBody}
           currentSummary={currentSummary}
+          summaryRowRef={summaryRowRef}
           serverId={serverId}
           canOpenEvidence={isPaneFocused}
           openSource={openSource}
@@ -1197,7 +1306,9 @@ function TopicCardReplySections({
         />
       ) : null}
       {topic.replies.map((reply, index) =>
-        visibleReplyIds.has(reply.id) && !conclusionIds.has(reply.id)
+        visibleReplyIds.has(reply.id) &&
+        !conclusionIds.has(reply.id) &&
+        !requiredReportReplyIds.has(reply.id)
           ? renderReply(reply, index)
           : null,
       )}
@@ -1375,11 +1486,8 @@ function useTopicReplyDisclosure(
   const activityExpanded = useTopicStreamViewStore(
     (state) => state.expandedHistoryByTopicKey[activityDisclosureKey] ?? false,
   );
-  const {
-    main: mainTurn,
-    mainConclusion: mainTurnConclusion,
-    conclusion,
-  } = selectTopicCardConclusion(control, serverId);
+  const selection = selectTopicCardConclusion(control, serverId);
+  const { main: mainTurn, mainConclusion: mainTurnConclusion, conclusion } = selection;
   const suppressedTurnId =
     mainTurnConclusion?.resultKind === "final_body" ? undefined : mainTurn?.turn?.turnId;
   const disclosure = useMemo(
@@ -1405,6 +1513,7 @@ function useTopicReplyDisclosure(
       "",
     220,
   );
+  const currentSummaryReplyId = getCurrentSummaryReplyId(currentReply, currentSummary, selection);
   const conclusionDisclosureKey = JSON.stringify([
     disclosureKey,
     "conclusions",
@@ -1433,7 +1542,13 @@ function useTopicReplyDisclosure(
           ...visibleConclusions,
           ...(reportsExpanded ? disclosure.reports : []),
           ...(activityExpanded ? disclosure.activity : []),
-        ].map(({ id }) => id),
+        ]
+          .map(({ id }) => id)
+          .concat(
+            reportsExpanded
+              ? [...disclosure.requiredReports.values()].flatMap(({ replyIds }) => replyIds)
+              : [],
+          ),
       ),
     [activityExpanded, disclosure, reportsExpanded, visibleConclusions],
   );
@@ -1443,6 +1558,7 @@ function useTopicReplyDisclosure(
     visibleReplyIds,
     currentReply,
     currentSummary,
+    currentSummaryReplyId,
     conclusionsExpanded,
     conclusionDisclosureKey,
     reportsExpanded,
@@ -1476,7 +1592,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
   durableItemsOnline,
   durableItemsConfirmed,
   onRefreshDurableItems,
-  onOpenStandaloneDurableItem,
+  onOpenTimeline,
   onJumpToPeerTopic,
   onSubmitTopicDecision,
   onResumeTopicDecision,
@@ -1546,6 +1662,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
     visibleReplyIds,
     currentReply,
     currentSummary,
+    currentSummaryReplyId,
     conclusionsExpanded,
     conclusionDisclosureKey,
     reportsExpanded,
@@ -1570,13 +1687,24 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
     setRailBodyOffsetY((current) => (current === nextY ? current : nextY));
   }, []);
 
-  const handleRecordReplyLayout = useCallback((replyId: string, event: LayoutChangeEvent) => {
-    const { y, height } = event.nativeEvent.layout;
-    const prev = replyLayoutsRef.current.get(replyId);
-    if (prev && prev.y === y && prev.height === height) return;
-    replyLayoutsRef.current.set(replyId, { y, height });
-    setReplyLayoutVersion((v) => v + 1);
-  }, []);
+  const handleRecordReplyLayout = useCallback(
+    (replyIds: readonly string[], layout: TopicLayoutRect | null) => {
+      const rows = replyLayoutsRef.current;
+      let changed = false;
+      for (const id of replyIds) {
+        if (!layout) {
+          changed = rows.delete(id) || changed;
+          continue;
+        }
+        const previous = rows.get(id);
+        if (previous?.y === layout.y && previous.height === layout.height) continue;
+        rows.set(id, layout);
+        changed = true;
+      }
+      if (changed) setReplyLayoutVersion((v) => v + 1);
+    },
+    [],
+  );
 
   const seenWatermark = useMemo(
     () =>
@@ -1627,6 +1755,8 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
       topic,
     });
   }, [onOpenAgentBeside, topic]);
+
+  const handleOpenTimeline = useCallback(() => onOpenTimeline?.(topic), [onOpenTimeline, topic]);
 
   const handleToggleReadMode = useCallback(() => {
     onMarkTopicMode(topic, topic.hasUnread ? "read" : "unread");
@@ -1817,7 +1947,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
   const accentBarStyle = resolveAccentBarStyle(topic);
 
   const renderReply = useCallback(
-    (reply: TopicReplyItem, index: number) => {
+    (reply: TopicReplyItem, index: number, requiredReport?: RequiredReportReply) => {
       const uploadNames =
         reply.kind === "thread_entry" && reply.entry.retryable === true
           ? retryUploadNames?.get(reply.entry.entryId)
@@ -1825,7 +1955,10 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
       return (
         <ReplyLayoutSlot
           key={reply.id}
+          topicKey={topic.topicKey}
           replyId={reply.id}
+          requiredReport={requiredReport}
+          hasBody={Boolean((reply.kind === "thread_entry" ? reply.entry.text : reply.text).trim())}
           onRecordReplyLayout={handleRecordReplyLayout}
         >
           <TopicReplyRow
@@ -1893,6 +2026,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
           topic={topic}
           onOpenLeadBeside={handleOpenLeadBeside}
           onToggleReadMode={handleToggleReadMode}
+          onOpenTimeline={onOpenTimeline ? handleOpenTimeline : undefined}
           onConvertPromptToTodo={mayControl ? handleConvertPromptToTodo : undefined}
         />
 
@@ -1914,6 +2048,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
             visibleReplyIds={visibleReplyIds}
             currentReply={currentReply}
             currentSummary={currentSummary}
+            currentSummaryReplyId={currentSummaryReplyId}
             conclusionsExpanded={conclusionsExpanded}
             conclusionDisclosureKey={conclusionDisclosureKey}
             reportsExpanded={reportsExpanded}
@@ -1973,13 +2108,14 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
             durableItemsOnline={durableItemsOnline}
             durableItemsConfirmed={durableItemsConfirmed}
             onRefreshDurableItems={onRefreshDurableItems}
-            onOpenStandaloneDurableItem={onOpenStandaloneDurableItem}
             onSubmitTopicDecision={onSubmitTopicDecision}
             onResumeTopicDecision={onResumeTopicDecision}
             onActivateCompactDecision={onActivateCompactDecision}
           />
 
           <TopicCardControlFooter
+            key={topic.topicKey}
+            topicKey={topic.topicKey}
             control={control}
             mayControl={mayControl}
             client={controlClient}

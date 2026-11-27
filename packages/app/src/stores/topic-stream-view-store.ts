@@ -18,6 +18,7 @@ export interface ReturnTopicAnchor {
   serverId: string;
   workspaceId: string;
   mainAgentId: string;
+  sourceTabId?: string;
   topicKey: string;
   taskId?: string;
   rootMessageId?: string;
@@ -92,9 +93,18 @@ export interface PendingTopicScrollTarget {
   topicKey: string;
   taskId?: string;
   rootMessageId?: string;
+  workspaceId?: string;
+  tabId?: string;
+  attention?: TopicAttentionTarget;
   requestId: number;
   highlight?: boolean;
 }
+
+export type TopicAttentionTarget =
+  | { kind: "reply"; itemId: string }
+  | { kind: "permission"; requestKey: string }
+  | { kind: "durable_item"; requestId: string }
+  | { kind: "blocking_question"; taskId: string; generation: string };
 
 export interface TodoEditorRequest {
   topicWriteScope?: {
@@ -281,7 +291,10 @@ export interface TopicStreamViewState {
     agentKey: string,
     topicKey: string,
     highlight?: boolean,
-    refs?: { taskId?: string; rootMessageId?: string },
+    refs?: Pick<
+      PendingTopicScrollTarget,
+      "taskId" | "rootMessageId" | "workspaceId" | "tabId" | "attention"
+    >,
   ) => number;
   acknowledgeScrollToTopic: (agentKey: string, requestId: number) => void;
   openTodoEditor: (request: TodoEditorRequest) => void;
@@ -744,8 +757,7 @@ export function createTopicStreamViewStore(backingStorage: StateStorage = AsyncS
               ...state.pendingScrollTopicByAgentKey,
               [agentKey]: {
                 topicKey,
-                ...(refs?.taskId ? { taskId: refs.taskId } : {}),
-                ...(refs?.rootMessageId ? { rootMessageId: refs.rootMessageId } : {}),
+                ...refs,
                 requestId,
                 highlight,
               },

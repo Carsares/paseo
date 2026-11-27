@@ -57,6 +57,8 @@ import {
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { isNative, isWeb } from "@/constants/platform";
 import { useAggregatedAgents, type AggregatedAgent } from "@/hooks/use-aggregated-agents";
+import { useAgentHistory } from "@/hooks/use-agent-history";
+import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { useProjects } from "@/hooks/use-projects";
 import { useTimeAgo } from "@/hooks/use-time-ago";
 import { createProjectIconTarget } from "@/projects/icon-target";
@@ -105,6 +107,7 @@ import {
 } from "./tabs";
 import { createCommandCenterInteraction, type CommandCenterInteraction } from "./interaction";
 import { useWorkspaceFileSearch } from "./workspace-file-search";
+import { usePendingItems } from "./use-pending-items";
 
 const ThemedBottomSheetTextInput = withUnistyles(TextInput, (theme) => ({
   placeholderTextColor: theme.colors.foregroundMuted,
@@ -130,20 +133,26 @@ function createWorkspaceResultAction(serverId: string, workspaceId: string) {
 }
 
 function createAgentResultAction(serverId: string) {
-  return (agentId: string) => {
+  return (agentId: string, archived?: boolean) => {
     clearCommandCenterFocusRestoreElement();
-    navigateToAgent({ serverId, agentId });
+    navigateToAgent({ serverId, agentId, ...(archived ? { pin: true } : {}) });
   };
 }
 
 const NO_WORKSPACE_AGENTS: readonly CommandCenterWorkspaceAgent[] = [];
+const NO_HISTORY_AGENTS: readonly AggregatedAgent[] = [];
 
 /** Each workspace's titled agents, most recent first, keyed `serverId:workspaceId`. */
 function groupWorkspaceAgents(
   agents: readonly AggregatedAgent[],
+  historicalAgents: readonly AggregatedAgent[],
 ): Map<string, CommandCenterWorkspaceAgent[]> {
   const byWorkspace = new Map<string, CommandCenterWorkspaceAgent[]>();
-  const newestFirst = [...agents].sort(
+  const liveAddresses = new Set(agents.map((agent) => JSON.stringify([agent.serverId, agent.id])));
+  const archived = historicalAgents.filter(
+    (agent) => agent.archivedAt && !liveAddresses.has(JSON.stringify([agent.serverId, agent.id])),
+  );
+  const newestFirst = [...agents, ...archived].sort(
     (left, right) => right.lastActivityAt.getTime() - left.lastActivityAt.getTime(),
   );
   for (const agent of newestFirst) {
@@ -151,7 +160,12 @@ function groupWorkspaceAgents(
     if (!agent.workspaceId || !title) continue;
     const key = `${agent.serverId}:${agent.workspaceId}`;
     const list = byWorkspace.get(key) ?? [];
-    list.push({ id: agent.id, title, provider: agent.provider });
+    list.push({
+      id: agent.id,
+      title,
+      provider: agent.provider,
+      ...(agent.archivedAt ? { archived: true } : {}),
+    });
     byWorkspace.set(key, list);
   }
   return byWorkspace;
@@ -189,6 +203,7 @@ interface WorkspaceRows {
 function useWorkspaceRows(
   open: boolean,
   archivedWorkspaces: readonly ArchivedWorkspace[],
+  historicalAgents: readonly AggregatedAgent[],
 ): WorkspaceRows {
   const previousRows = useRef(new Map<string, CommandCenterWorkspaceResult>());
   const { agents, isInitialLoad: agentsLoading } = useAggregatedAgents({ demand: open });
@@ -231,7 +246,7 @@ function useWorkspaceRows(
       nextRows.set(row.id, stable);
       return stable;
     };
-    const agentsByWorkspace = groupWorkspaceAgents(agents);
+    const agentsByWorkspace = groupWorkspaceAgents(agents, historicalAgents);
     const rows: CommandCenterWorkspaceResult[] = [];
     for (const project of projects) {
       const workspaceProject = {
@@ -271,7 +286,7 @@ function useWorkspaceRows(
     }
     previousRows.current = nextRows;
     return rows;
-  }, [agents, iconDataByProjectViewKey, open, projects, showHost]);
+  }, [agents, historicalAgents, iconDataByProjectViewKey, open, projects, showHost]);
 
   const archived = useMemo(() => {
     const activeIds = new Set(active.map((row) => row.id));
@@ -353,9 +368,24 @@ interface CommandCenterState {
   inputRef: React.RefObject<EditingTextInputHandle | null>;
   fileSearchLoading: boolean;
   fileSearchError: string | null;
+  pendingLoading: boolean;
+  pendingIncomplete: boolean;
   close(): void;
   select(result: CommandCenterResult): void;
   key(event: { key: string; shiftKey?: boolean }): boolean;
+}
+
+function useArchivedConversationMatches(query: string, enabled: boolean) {
+  // The archived workspace search makes the same request but excludes active workspaces.
+  const trimmed = query.trim();
+  const search = useDebouncedValue(trimmed, 200);
+  const history = useAgentHistory({
+    search,
+    enabled: enabled && Boolean(trimmed && search),
+    searchableHostsOnly: true,
+    keepPreviousResults: true,
+  });
+  return trimmed && enabled ? history.agents : NO_HISTORY_AGENTS;
 }
 
 function useCommandCenterState(
@@ -376,12 +406,14 @@ function useCommandCenterState(
   const hasWorkspace = activeWorkspace !== null;
   const tabs = useMemo(() => availableCommandCenterTabs({ hasWorkspace }), [hasWorkspace]);
   const tab = resolveCommandCenterTab(requestedTab, tabs);
+  const pending = usePendingItems();
   const showBackground = useSidebarViewStore((state) => state.showBackground);
   const listsWorkspaces = tab === "all" || tab === "workspaces";
   const archivedSearch = useArchivedWorkspaceSearch(query, {
     enabled: open && listsWorkspaces,
   });
-  const workspaceRows = useWorkspaceRows(open, archivedSearch.workspaces);
+  const historicalAgents = useArchivedConversationMatches(query, open && listsWorkspaces);
+  const workspaceRows = useWorkspaceRows(open, archivedSearch.workspaces, historicalAgents);
   const [rankWorkspaces] = useState(createWorkspaceRanker);
   const currentWorkspaceId = activeWorkspace
     ? `workspace:${activeWorkspace.serverId}:${activeWorkspace.workspaceId}`
@@ -423,6 +455,7 @@ function useCommandCenterState(
             showBackground,
             currentWorkspaceId,
             contributions: snapshot.contributions,
+            pending: pending.contributions,
             files,
             titles: {
               recentWorkspaces: t("shell.commandCenter.recentWorkspaces"),
@@ -436,6 +469,7 @@ function useCommandCenterState(
       currentWorkspaceId,
       files,
       open,
+      pending.contributions,
       query,
       rankWorkspaces,
       showBackground,
@@ -450,7 +484,9 @@ function useCommandCenterState(
     [listMetrics, sections],
   );
   const loading =
-    fileSearchLoading || (listsWorkspaces && (archivedSearch.pending || workspaceRows.loading));
+    fileSearchLoading ||
+    (listsWorkspaces && (archivedSearch.pending || workspaceRows.loading)) ||
+    (tab === "all" && pending.loading);
   useLayoutEffect(() => {
     interaction.update({ open, tab, query, projection, loading });
   }, [interaction, open, tab, query, projection, loading]);
@@ -543,6 +579,8 @@ function useCommandCenterState(
     inputRef,
     fileSearchLoading,
     fileSearchError,
+    pendingLoading: tab === "all" && pending.loading,
+    pendingIncomplete: tab === "all" && !query.trim() && pending.incomplete && !pending.loading,
     close,
     select,
     key,
@@ -987,10 +1025,19 @@ export function CommandCenter() {
   const keyExtractor = useCallback((row: CommandCenterListRow) => row.key, []);
   const empty = useMemo(
     () =>
-      state.fileSearchError || state.fileSearchLoading ? null : (
+      state.fileSearchError ||
+      state.fileSearchLoading ||
+      state.pendingLoading ||
+      state.pendingIncomplete ? null : (
         <Text style={styles.emptyText}>{t("shell.commandCenter.noMatches")}</Text>
       ),
-    [state.fileSearchError, state.fileSearchLoading, t],
+    [
+      state.fileSearchError,
+      state.fileSearchLoading,
+      state.pendingLoading,
+      state.pendingIncomplete,
+      t,
+    ],
   );
   const fileSearchError = useMemo(
     () =>
@@ -1030,6 +1077,11 @@ export function CommandCenter() {
       : {}),
     scrollEventThrottle: 16,
   };
+  const pendingStatus = state.pendingIncomplete ? (
+    <Text accessibilityLiveRegion="polite" style={styles.errorText}>
+      {t("shell.commandCenter.pendingPartial")}
+    </Text>
+  ) : null;
   const submit = useCallback(() => state.key({ key: "Enter" }), [state]);
   const handleOverlayKeyDown = useCallback(
     (event: KeyboardInputEvent) => {
@@ -1108,6 +1160,7 @@ export function CommandCenter() {
           </View>
           <View style={styles.tabBar}>{tabs}</View>
           {fileSearchError}
+          {pendingStatus}
           <BottomSheetFlatList ref={bottomSheetListRef} {...commonListProps} />
         </OverlayLayerProvider>
       </IsolatedBottomSheetModal>
@@ -1141,6 +1194,7 @@ export function CommandCenter() {
             </View>
             <View style={styles.tabBar}>{tabs}</View>
             {fileSearchError}
+            {pendingStatus}
             <FlatList ref={listRef} {...commonListProps} />
           </View>
         </View>

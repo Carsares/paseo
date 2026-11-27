@@ -106,6 +106,8 @@ export const fr: TranslationResources = {
       placeholderWithoutFiles: "Rechercher des espaces de travail et des actions…",
       filePlaceholder: "Rechercher des fichiers…",
       workspacePlaceholder: "Rechercher des espaces de travail…",
+      pending: "À traiter",
+      pendingPartial: "Certains hôtes sont indisponibles. La liste peut être incomplète.",
       actionPlaceholder: "Rechercher des actions…",
       searchingFiles: "Recherche de fichiers…",
       noMatches: "Aucun résultat",

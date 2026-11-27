@@ -15,6 +15,11 @@ import type { ChangeRequestWatches } from "../change-request-watches/index.js";
 import { changeRequestStatusSchema } from "../../../services/change-request-source.js";
 import { registerPluginTools } from "./plugin-tools.js";
 import type { FinishSubscriptions, FinishRegistration } from "../finish-subscriptions/index.js";
+import {
+  reportArtifactsSchema,
+  validReportArtifacts,
+  type ReportArtifact,
+} from "../finish-subscriptions/artifacts.js";
 import { resolveReportTitle } from "../report-title.js";
 import type { AgentMessageDelivery } from "../agent-messages/index.js";
 import {
@@ -7985,6 +7990,11 @@ function createToolCatalog(
           .trim()
           .min(1)
           .describe("Concise final report or blocking question for your direct parent agent."),
+        artifacts: reportArtifactsSchema
+          .optional()
+          .describe(
+            "Up to three explicit snapshots for the verified local topic turn. File text and unified diff: up to 4096 UTF-8 bytes each. Screenshot: inline base64 PNG or JPEG up to 64 KiB. The serialized artifact array has a 96 KiB budget. Labels are display text; supply the content directly.",
+          ),
         escalateToParent: z
           .boolean()
           .optional()
@@ -7998,7 +8008,17 @@ function createToolCatalog(
         messageId: z.string().optional(),
       },
     },
-    async ({ status, summary, escalateToParent }) => {
+    async ({
+      status,
+      summary,
+      escalateToParent,
+      artifacts,
+    }: {
+      status: "completed" | "blocked";
+      summary: string;
+      escalateToParent?: boolean;
+      artifacts?: ReportArtifact[];
+    }) => {
       if (!callerAgentId) throw new PaseoToolInputError("Only subagents can report to a parent.");
       const taskReport = agentManager.captureTaskReport(callerAgentId);
       const dispatch = agentManager.captureDelegationReport(callerAgentId);
@@ -8028,6 +8048,9 @@ function createToolCatalog(
         localServer,
       });
       const topic = resolveParentReportTopic(caller, localParent, taskReport, verified, delegation);
+      const topicEvidence = artifacts
+        ? captureTopicReportEvidence(callerAgentId, parent.agentId, topic, delegation, artifacts)
+        : undefined;
       const report = {
         status,
         ...(escalateToParent === true ? { escalateToParent: true } : {}),
@@ -8035,6 +8058,7 @@ function createToolCatalog(
         title: resolveReportTitle(callerAgentId, caller.title),
         turnId: delegation?.turnId ?? turnId,
         ...topic,
+        ...(topicEvidence ? { topicEvidence } : {}),
       };
       const messageId = await finishSubscriptions().queueParentReport(
         {
@@ -8059,6 +8083,36 @@ function createToolCatalog(
       };
     },
   );
+
+  function captureTopicReportEvidence(
+    childId: string,
+    parentId: string,
+    topic: ReportTopic,
+    delegation: Awaited<ReturnType<typeof findDelegationForReport>>,
+    artifacts: ReportArtifact[],
+  ) {
+    const current = agentManager.getActiveTopicControlTurn(childId);
+    if (
+      !delegation ||
+      !current ||
+      current.turn.turnId !== delegation.turnId ||
+      current.delegationMessageId !== delegation.messageId ||
+      current.scope.mainAgentId !== parentId ||
+      current.scope.workspaceId !== delegation.workspaceId ||
+      current.scope.rootMessageId !== topic.rootMessageId ||
+      current.scope.taskId !== topic.taskId
+    )
+      throw new PaseoToolInputError("Report evidence requires a verified local topic turn.");
+    if (!validReportArtifacts(artifacts))
+      throw new PaseoToolInputError(
+        "Report evidence contains invalid or oversized snapshot content.",
+      );
+    return {
+      sessionGeneration: current.turn.sessionGeneration,
+      delegationMessageId: delegation.messageId,
+      artifacts,
+    };
+  }
 
   // Match the WebSocket snapshot: idle agents can still own background work.
   async function projectLiveAgent(agent: ManagedAgent) {

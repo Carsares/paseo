@@ -14,6 +14,8 @@ import {
 } from "./topic-control-observation";
 import { stopExactTopicTurn } from "./topic-control-operations";
 import { topicPermissionAction } from "./topic-control-permission";
+import { milestonesForTopicRun } from "./topic-control-progress";
+import { classifyTopicCardReplies, type TopicReplyItem } from "./model";
 
 const scope = { workspaceId: "workspace", mainAgentId: "main" };
 const time = "2026-11-27T02:00:00Z";
@@ -34,6 +36,111 @@ function topic(topicKey: string, turn: TopicControlTurn): TopicControlView {
     acceptance: { state: "not_requested" },
   };
 }
+
+it("uses the newest confirmed revision for the current delegation and full turn identity", () => {
+  const view = topic("A", turnA);
+  const delegation = view.delegations[0]!;
+  const started = {
+    delegationId: delegation.delegationId,
+    turn: turnA,
+    evidenceRef: evidence,
+    observedAt: time,
+    summary: "Started",
+    phase: "started",
+  };
+  const repeated = { ...started, evidenceRef: { ...evidence, evidenceRevision: 7 } };
+  const stale = {
+    ...started,
+    turn: turnB,
+    evidenceRef: { ...turnB, evidenceId: "old", evidenceRevision: 99 },
+  };
+  const misaddressed = { ...started, evidenceRef: { ...stale.evidenceRef, turnId: turnA.turnId } };
+  const prior = {
+    ...started,
+    summary: "Legacy fact",
+    phase: undefined,
+    evidenceRef: { ...evidence, evidenceId: "legacy", evidenceRevision: 5 },
+    observedAt: "2026-11-27T03:00:00Z",
+  };
+  expect(
+    milestonesForTopicRun([stale, prior, started, misaddressed, repeated], delegation).map(
+      ({ event }) => event,
+    ),
+  ).toEqual([repeated, prior]);
+  expect(milestonesForTopicRun([], delegation)).toEqual([]);
+});
+
+it("deduplicates only exact report addresses within their topic across required reports and activity", () => {
+  const view = topic("A", turnA);
+  const received = {
+    delegationId: "delegation-A",
+    state: "received" as const,
+    recipient,
+    sourceMessageId: JSON.stringify([recipient.targetServerId, recipient.targetAgentId, "report"]),
+  };
+  view.reportCoverage.reports = [received];
+  const raw = {
+    kind: "subagent_report",
+    id: "raw",
+    senderId: recipient.targetAgentId,
+    senderServerId: recipient.targetServerId,
+    senderTitle: "Specialist",
+    reportMessageId: "report",
+    status: "completed",
+    text: "Same text",
+    rootMessageId: view.scope.rootMessageId,
+    epoch: null,
+    seq: null,
+    timestampMs: 0,
+    isUnread: false,
+  } satisfies TopicReplyItem;
+  const thread = {
+    kind: "thread_entry",
+    id: "thread",
+    threadSeq: 1,
+    seq: null,
+    timestampMs: 0,
+    isUnread: false,
+    entry: {
+      ...view.scope,
+      entryId: "thread",
+      seq: 1,
+      role: "agent_reply",
+      origin: "subagent_report",
+      authorAgentId: recipient.targetAgentId,
+      routedAgentId: recipient.targetAgentId,
+      sourceMessageId: received.sourceMessageId,
+      text: raw.text,
+      status: "completed",
+      createdAt: time,
+      updatedAt: time,
+    },
+  } satisfies TopicReplyItem;
+  const inputs = [
+    raw,
+    thread,
+    { ...raw, id: "other-report", reportMessageId: "another-report" },
+    { ...raw, id: "other-host", senderServerId: "other-host" },
+    { ...thread, id: "other-topic", entry: { ...thread.entry, topicKey: "B" } },
+    { ...thread, id: "unknown-host", entry: { ...thread.entry, sourceMessageId: "report" } },
+  ];
+  const classified = classifyTopicCardReplies(inputs, undefined, undefined, view, "host");
+  expect(classified.activity.map(({ id }) => id)).toEqual([
+    "other-report",
+    "other-host",
+    "other-topic",
+    "unknown-host",
+  ]);
+  expect(classified.requiredReports.get(received.delegationId)).toEqual({
+    reply: thread,
+    replyIds: [raw.id, thread.id],
+    sourceKey: received.sourceMessageId,
+  });
+  view.reportCoverage.reports = [{ delegationId: "delegation-A", recipient, state: "received" }];
+  const legacy = classifyTopicCardReplies(inputs, undefined, undefined, view, "host");
+  expect(legacy.activity).toEqual(inputs);
+  expect(legacy.requiredReports.size).toBe(0);
+});
 
 const permission = {
   visibility: "actionable" as const,

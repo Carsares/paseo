@@ -846,6 +846,15 @@ export const AgentTimelineItemPayloadSchema: z.ZodType<AgentTimelineItem, unknow
   }),
 ]);
 
+const NotificationTopicAttentionSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("report"), entryId: z.string().min(1) }),
+  z.object({
+    kind: z.literal("permission"),
+    targetAgentId: z.string().min(1),
+    sourceRequestId: z.string().min(1),
+  }),
+]);
+
 export const AgentStreamEventPayloadSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("thread_started"),
@@ -916,6 +925,7 @@ export const AgentStreamEventPayloadSchema = z.discriminatedUnion("type", [
           workspaceId: z.string().optional(),
           agentId: z.string(),
           topicKey: z.string().min(1).optional(),
+          topicAttention: NotificationTopicAttentionSchema.optional(),
           reason: z.enum(["finished", "error", "permission"]),
         }),
       })
@@ -7204,6 +7214,7 @@ export const AgentAttentionRequiredMessageSchema = z.object({
           workspaceId: z.string().optional(),
           agentId: z.string(),
           topicKey: z.string().min(1).optional(),
+          topicAttention: NotificationTopicAttentionSchema.optional(),
           reason: z.enum(["finished", "error", "permission"]),
         }),
       })

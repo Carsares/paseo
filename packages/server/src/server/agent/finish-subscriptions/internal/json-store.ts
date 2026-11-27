@@ -4,6 +4,7 @@ import { z } from "zod";
 import { AgentFinishReportSchema } from "@getpaseo/protocol/messages";
 import { writeJsonFileAtomic } from "../../../atomic-file.js";
 import type { FinishSubscription, FinishSubscriptionStore } from "../index.js";
+import { reportTopicEvidenceSchema } from "../artifacts.js";
 
 const recordsSchema = z.array(
   z.object({
@@ -17,6 +18,7 @@ const recordsSchema = z.array(
     exceptionalOnly: z.boolean().optional(),
     pullSourceId: z.string().optional(),
     report: AgentFinishReportSchema.optional(),
+    topicEvidence: reportTopicEvidenceSchema.optional(),
     suppressFinished: z.boolean().optional(),
     supersedesFinished: z.array(z.string()).optional(),
     reportTurnId: z.string().optional(),

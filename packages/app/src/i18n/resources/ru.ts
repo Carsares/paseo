@@ -106,6 +106,8 @@ export const ru: TranslationResources = {
       placeholderWithoutFiles: "Поиск рабочих пространств и действий...",
       filePlaceholder: "Поиск файлов...",
       workspacePlaceholder: "Поиск рабочих пространств...",
+      pending: "Требуют внимания",
+      pendingPartial: "Некоторые хосты недоступны. Список может быть неполным.",
       actionPlaceholder: "Поиск действий...",
       searchingFiles: "Поиск файлов...",
       noMatches: "Нет совпадений",

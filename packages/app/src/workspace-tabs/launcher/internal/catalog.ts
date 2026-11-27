@@ -4,6 +4,7 @@ export const PRIMARY_LAUNCH_ORDER = [
   "changes",
   "diff",
   "files",
+  "gitGraph",
   "browser",
   "pullRequest",
 ] as const;
@@ -13,6 +14,7 @@ export const SUPPORTING_LAUNCH_ORDER = [
   "terminal",
   "diff",
   "files",
+  "gitGraph",
   "agent",
   "browser",
   "pullRequest",
