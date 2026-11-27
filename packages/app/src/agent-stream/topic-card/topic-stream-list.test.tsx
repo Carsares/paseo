@@ -398,6 +398,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       </QueryClientProvider>,
     );
 
+    fireEvent.click(screen.getByTestId("topic-activity-toggle-msg:m-1"));
     const status = "topicWorkbench.topicStream.status.dispatching";
     expect(within(screen.getByTestId("topic-reply-thread-first")).getByText(status)).toBeTruthy();
     await act(() => vi.advanceTimersByTimeAsync(2_100));
@@ -409,9 +410,14 @@ describe("TopicStreamList & read-watermark integration", () => {
     expect(within(screen.getByTestId("topic-reply-thread-second")).getByText(status)).toBeTruthy();
   });
 
-  it.each([false, true])(
-    "quotes only into the selected topic draft (compact=%s)",
-    async (compact) => {
+  it.each([
+    { compact: false, historical: false },
+    { compact: false, historical: true },
+    { compact: true, historical: false },
+    { compact: true, historical: true },
+  ])(
+    "quotes only into the selected topic draft (compact=$compact, historical=$historical)",
+    async ({ compact, historical }) => {
       mockIsCompactFormFactor = compact;
       seedSession({ supportsTopicThreads: true, supportsTopicReadState: true });
       const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -434,6 +440,21 @@ describe("TopicStreamList & read-watermark integration", () => {
           useTopicStreamViewStore.getState().activeReplyTopicByAgentKey[agentKey]?.topicKey,
         ).toBe(topicKey);
       });
+      const streamItems = makeStreamItems();
+      const answer = streamItems.find((item) => item.kind === "assistant_message");
+      if (!answer) throw new Error("Missing initial conclusion");
+      answer.turnId = "first-run";
+      if (historical) {
+        streamItems.push({
+          kind: "assistant_message",
+          id: "a-2",
+          messageId: "a-2",
+          turnId: "later-run",
+          rootMessageId: "m-1",
+          text: "Follow-up conclusion",
+          timestamp: new Date(2_500),
+        });
+      }
       render(
         <QueryClientProvider client={qc}>
           <PaneProvider value={makePaneContextValue()}>
@@ -441,7 +462,7 @@ describe("TopicStreamList & read-watermark integration", () => {
               {...scope}
               mainAgentId={MAIN_AGENT_ID}
               streamItems={[
-                ...makeStreamItems(),
+                ...streamItems,
                 {
                   kind: "user_message",
                   id: "u-2",
@@ -460,12 +481,22 @@ describe("TopicStreamList & read-watermark integration", () => {
           </PaneProvider>
         </QueryClientProvider>,
       );
-      fireEvent.click(await screen.findByTestId("topic-reply-quote-a-1"));
+      const card = within(screen.getByTestId("topic-thread-card-msg:m-1"));
+      expect(card.queryByTestId("topic-reply-quote-a-1")).toBeNull();
+      fireEvent.click(
+        card.getByRole("button", { name: "topicWorkbench.control.disclosure.conclusions" }),
+      );
+      if (historical) {
+        expect(card.queryByTestId("topic-reply-quote-a-1")).toBeNull();
+        fireEvent.click(card.getByRole("button", { name: "topicWorkbench.control.historicalRun" }));
+      }
+      fireEvent.click(await card.findByTestId("topic-reply-quote-a-1"));
       const attachment = {
         kind: "quote",
         text: expect.stringContaining("Investigating now"),
         topicKey: "msg:m-1",
         rootMessageId: "m-1",
+        sourceMessageId: "a-1",
       };
       try {
         const topicState = useTopicStreamViewStore.getState();
@@ -788,6 +819,7 @@ describe("TopicStreamList & read-watermark integration", () => {
         </QueryClientProvider>
       );
       const mounted = render(list);
+      fireEvent.click(await screen.findByTestId("topic-activity-toggle-msg:m-1"));
       expect(screen.queryByTestId("topic-reply-retry-unknown-entry")).toBeNull();
       if (scenario === "reupload") {
         const picker = vi
@@ -2328,8 +2360,10 @@ describe("TopicStreamList & read-watermark integration", () => {
     );
 
     const origCard = screen.getByTestId("topic-thread-card-task:T-orig");
-    expect(origCard.textContent).toContain("Also add rollback index");
     expect(origCard.textContent).toContain("Added rollback index to the migration.");
+    expect(within(origCard).queryByText("Also add rollback index")).toBeNull();
+    fireEvent.click(within(origCard).getByTestId("topic-activity-toggle-task:T-orig"));
+    expect(within(origCard).getByText("Also add rollback index")).toBeTruthy();
 
     expect(screen.getByTestId("topic-redirect-card-msg:m-extra")).toBeTruthy();
     expect(screen.queryByTestId("topic-thread-card-msg:m-extra")).toBeNull();

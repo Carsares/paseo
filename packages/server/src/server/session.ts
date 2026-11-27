@@ -1,3 +1,8 @@
+import {
+  isTopicControlRequest,
+  type TopicControlContentUpdate,
+  type TopicControlService,
+} from "./topic-control/service.js";
 import { listActiveAgentsForRepo } from "./git/active-agent-guard.js";
 import { runRewindDirectoryWriter } from "./agent-rewind-scope.js";
 import { DiffSession } from "./diff/index.js";
@@ -137,7 +142,10 @@ import {
   resolveCreateAgentTitles,
   resolveFirstAgentPromptTitle,
 } from "./agent/create-agent-title.js";
-import { respondToAgentPermission } from "./agent/permission-response.js";
+import {
+  PermissionResponseAdmissionError,
+  respondToAgentPermission,
+} from "./agent/permission-response.js";
 import type { VoiceCallerContext, VoiceSpeakHandler } from "./voice-types.js";
 import type { ScriptHealthState } from "./script-health-monitor.js";
 import { spawnWorkspaceScript } from "./worktree-bootstrap.js";
@@ -276,7 +284,8 @@ import { handleTopicReadRequest, type TopicReadRequest } from "./topic-read-stat
 import type { TopicReadScope, TopicReadStateStore } from "./topic-read-state/store.js";
 import { handleTodoRequest, type TodoRequest } from "./todos/requests.js";
 import type { WorkspaceTodoStore } from "./todos/store.js";
-import type { TopicReplyRouter } from "./topic-threads/reply-router.js";
+import { DurableItemEvidenceError } from "./durable-items/evidence.js";
+import { TopicDecisionError, type TopicReplyRouter } from "./topic-threads/reply-router.js";
 import type {
   WorkspaceTopicReadUpdatedMessage,
   WorkspaceTodoUpdatedMessage,
@@ -994,6 +1003,7 @@ export interface SessionOptions {
   projectRegistry: ProjectRegistry;
   workspaceRegistry: WorkspaceRegistry;
   durableItems?: DurableItemStore;
+  topicControl?: TopicControlService;
   topicReadState?: TopicReadStateStore;
   todos?: WorkspaceTodoStore;
   topicReplyRouter?: Pick<TopicReplyRouter, "list" | "reply">;
@@ -1001,6 +1011,7 @@ export interface SessionOptions {
   decideWorkspaceTopic?: (
     request: WorkspaceTopicDecideRequest,
     principalId: string,
+    assertCurrent: () => void,
   ) => Promise<WorkspaceTopicDecideResponse["payload"]>;
   persistTopicAnchor?: (
     anchor: Omit<TopicAnchorSummary, "createdAt" | "updatedAt">,
@@ -1287,11 +1298,22 @@ export class Session {
   }
   private hostSourceId: string;
   setHostSource(sourceId: string): void {
+    const previousAccess = this.topicControlAccess(this.getPermissions());
+    if (this.hostSourceId !== sourceId) {
+      this.workspaceWriteGeneration++;
+      this.topicControlAccessGeneration++;
+    }
     this.hostSourceId = sourceId;
+    this.updateTopicControlAccess(previousAccess);
     this.connectedHostSession?.setSource(sourceId);
   }
   setRouted(routed: boolean): void {
+    if (this.routed === routed) return;
+    const previousAccess = this.topicControlAccess(this.getPermissions());
+    this.workspaceWriteGeneration++;
+    this.topicControlAccessGeneration++;
     this.routed = routed;
+    this.updateTopicControlAccess(previousAccess);
   }
   readonly delivery = new SessionDelivery(
     (source, message) => {
@@ -1367,6 +1389,22 @@ export class Session {
   private workspaceBaseBranch: WorkspaceBaseBranchService | undefined;
   private readonly daemonConfigStore: DaemonConfigStore;
   private readonly pushNotifications: PushNotifications;
+  private readonly topicControl?: TopicControlService;
+  private readonly topicControlSubscriptions = new Map<
+    object,
+    Map<
+      string,
+      {
+        workspaceId: string;
+        mainAgentId: string;
+        owner: OwnedSubscription;
+        revision: number;
+        suspended: boolean;
+      }
+    >
+  >();
+  private topicControlAccessGeneration = 0;
+  private workspaceWriteGeneration = 0;
   private readonly topicReadState: TopicReadStateStore | undefined;
   private readonly todos: WorkspaceTodoStore | undefined;
   private readonly topicReplyRouter: SessionOptions["topicReplyRouter"];
@@ -1523,6 +1561,7 @@ export class Session {
     this.hostSourceId = hostSource(options);
     this.durableItemPrincipalId = this.hostSourceId;
     this.durableItems = options.durableItems;
+    this.topicControl = options.topicControl;
     this.topicReadState = options.topicReadState;
     this.todos = options.todos;
     this.topicReplyRouter = options.topicReplyRouter;
@@ -3165,7 +3204,7 @@ export class Session {
           },
           "agent.session.inbound",
         );
-      if (!this.authorization.allowsInbound(msg)) {
+      if (!this.allowsInbound(msg)) {
         const requestId = sessionRequestId(msg);
         if (requestId) {
           this.emit({
@@ -3231,7 +3270,14 @@ export class Session {
   }
 
   public setPermissions(permissions: readonly DaemonPermission[]): void {
+    const previousAccess = this.topicControlAccess(this.getPermissions());
+    if (
+      this.authorization.allowsPermission("workspace.write") !==
+      permissions.includes("workspace.write")
+    )
+      this.workspaceWriteGeneration++;
     this.authorization.replacePermissions(permissions);
+    this.updateTopicControlAccess(previousAccess);
     this.connectedHostSession?.revoke();
     if (!this.authorization.allowsPermission("workspace.write")) {
       void this.delivery
@@ -3258,7 +3304,10 @@ export class Session {
   }
 
   public allowsInbound(message: SessionInboundMessage): boolean {
-    return this.authorization.allowsInbound(message);
+    return (
+      (message.type === "workspace.topic.control.subscription.set.request" && !message.active) ||
+      this.authorization.allowsInbound(message)
+    );
   }
 
   public allowsPermission(permission: DaemonPermission): boolean {
@@ -3475,13 +3524,7 @@ export class Session {
       msg.type === "workspace.durable_item.list.request" ||
       msg.type === "workspace.durable_item.decide.request"
     ) {
-      if (!this.durableItems || !this.serverId) throw new Error("Durable items are unavailable.");
-      return handleDurableItemRequest(msg, {
-        store: this.durableItems,
-        serverId: this.serverId,
-        principalId: this.durableItemPrincipalId,
-        logger: this.sessionLogger,
-      }).then((response) => this.emitForSource(response, source));
+      return this.handleWorkspaceDurableItem(msg, source);
     }
     if (msg.type === "workspace.tasks.list.request") {
       return listWorkspaceTaskSummaries(msg, {
@@ -3508,13 +3551,292 @@ export class Session {
     );
   }
 
+  private captureWorkspaceWrite(source: object | undefined): () => void {
+    const signal = this.delivery.requestSignal;
+    const generation = this.workspaceWriteGeneration;
+    const originalSource = source && this.clientSources.get(source);
+    return () => {
+      if (
+        signal.aborted ||
+        this.isCleanedUp ||
+        generation !== this.workspaceWriteGeneration ||
+        (source && originalSource !== this.clientSources.get(source)) ||
+        !this.authorization.allowsPermission("workspace.write")
+      )
+        throw new TopicDecisionError("Workspace write access changed. Retry with a fresh request.");
+    };
+  }
+
+  private async handleWorkspaceDurableItem(
+    msg: Parameters<typeof handleDurableItemRequest>[0],
+    source: object | undefined,
+  ): Promise<void> {
+    const { durableItems: store, serverId, topicControl } = this;
+    if (!store || !serverId) throw new Error("Durable items are unavailable.");
+    const assertCurrent =
+      msg.type === "workspace.durable_item.decide.request"
+        ? this.captureWorkspaceWrite(source)
+        : undefined;
+    const decide = (assertEvidenceCurrent?: () => void) =>
+      handleDurableItemRequest(msg, {
+        store,
+        serverId,
+        principalId: this.durableItemPrincipalId,
+        logger: this.sessionLogger,
+        assertCurrent:
+          assertCurrent &&
+          (() => {
+            assertCurrent();
+            assertEvidenceCurrent?.();
+          }),
+      });
+    if (topicControl && msg.type === "workspace.durable_item.decide.request") {
+      const { workspaceId, durableItemRequestId, requestId } = msg;
+      const item = await store.get({ workspaceId, serverId, requestId: durableItemRequestId });
+      if (item?.kind === "acceptance" && item.status === "pending") {
+        const response = await topicControl
+          .withCurrentAcceptance(item, decide, undefined, msg.decision === "approve")
+          .catch((err: unknown) => {
+            if (!(err instanceof TopicDecisionError || err instanceof DurableItemEvidenceError))
+              throw err;
+            return {
+              type: "workspace.durable_item.decide.response" as const,
+              payload: {
+                requestId,
+                workspaceId,
+                durableItemRequestId,
+                item: null,
+                error: err.message,
+                ...(err instanceof DurableItemEvidenceError ? { errorCode: err.errorCode } : {}),
+              },
+            };
+          });
+        this.emitForSource(response, source);
+        return;
+      }
+    }
+    this.emitForSource(await decide(), source);
+  }
+
+  private mayObserveTopicControl(source: object): boolean {
+    return (
+      !this.isCleanedUp &&
+      this.clientSources.get(source)?.capabilities.has(CLIENT_CAPS.workspaceTopicControlV1) ===
+        true &&
+      this.authorization.allowsPermission("workspace.read")
+    );
+  }
+
+  private topicControlAccess(permissions: readonly DaemonPermission[], routed = this.routed) {
+    if (!permissions.includes("workspace.read")) return "none";
+    if (
+      routed ||
+      this.hostSourceId.startsWith("plugin:") ||
+      !permissions.includes("workspace.write")
+    )
+      return "read_only";
+    return "write";
+  }
+
+  private updateTopicControlAccess(previous: ReturnType<Session["topicControlAccess"]>): void {
+    const service = this.topicControl;
+    const access = this.topicControlAccess(this.getPermissions());
+    if (!service || previous === access) return;
+    this.topicControlAccessGeneration++;
+    for (const [source, subscriptions] of this.topicControlSubscriptions) {
+      if (!this.clientSources.get(source)?.capabilities.has(CLIENT_CAPS.workspaceTopicControlV1))
+        continue;
+      for (const [subscriptionId, entry] of subscriptions) {
+        if (access === "none") entry.suspended = true;
+        // The existing owner receives only scope metadata while access is revoked.
+        entry.owner.emit({
+          type: "workspace.topic.control.updated",
+          payload: {
+            workspaceId: entry.workspaceId,
+            mainAgentId: entry.mainAgentId,
+            subscriptionId,
+            snapshotEpoch: service.epoch,
+            revision: entry.revision,
+            topicKey: "*",
+            change: { kind: "access_changed", access },
+          },
+        });
+      }
+    }
+  }
+
+  publishTopicControl(update: TopicControlContentUpdate): void {
+    if (!this.topicControl) return;
+    for (const [source, subscriptions] of this.topicControlSubscriptions) {
+      if (!this.mayObserveTopicControl(source)) continue;
+      for (const [subscriptionId, entry] of subscriptions) {
+        if (
+          !entry.suspended &&
+          entry.workspaceId === update.workspaceId &&
+          entry.mainAgentId === update.mainAgentId
+        ) {
+          entry.revision = Math.max(entry.revision, update.revision);
+          entry.owner.emit({
+            type: "workspace.topic.control.updated",
+            payload: { ...update, subscriptionId },
+          });
+        }
+      }
+    }
+  }
+
+  private async handleTopicControlRequest(
+    msg:
+      | Parameters<TopicControlService["handle"]>[0]
+      | Extract<
+          SessionInboundMessage,
+          { type: "workspace.topic.control.subscription.set.request" }
+        >,
+    source: object | undefined,
+  ): Promise<void> {
+    const service = this.topicControl;
+    if (!source || !service) throw new Error("Workspace topic control is unavailable.");
+    const owner = this.getHostSourceId();
+    const signal = this.delivery.requestSignal;
+    const generation = this.topicControlAccessGeneration;
+    const canRead = () =>
+      !signal.aborted &&
+      generation === this.topicControlAccessGeneration &&
+      this.getHostSourceId() === owner &&
+      this.mayObserveTopicControl(source);
+    // A routed source has read authority through the link. It cannot stand in for
+    // a verified human on the target host when selecting provider actions.
+    const canWrite = () =>
+      canRead() &&
+      !this.isRouted() &&
+      !owner.startsWith("plugin:") &&
+      this.authorization.allowsPermission("workspace.write");
+    if (msg.type === "workspace.topic.control.subscription.set.request")
+      return this.setTopicControlSubscription(service, msg, source, canRead, canWrite);
+    const response = await service.handle(msg, { owner, source, canRead, canWrite });
+    if (canRead()) this.delivery.reply(response);
+    else this.replyTopicAccessChanged(msg);
+  }
+
+  private replyTopicAccessChanged(msg: { type: string; requestId: string }): void {
+    this.delivery.reply({
+      type: "rpc_error",
+      payload: {
+        requestId: msg.requestId,
+        requestType: msg.type,
+        code: "access_denied",
+        error: "Topic access changed.",
+      },
+    });
+  }
+
+  private async setTopicControlSubscription(
+    service: TopicControlService,
+    msg: Extract<
+      SessionInboundMessage,
+      { type: "workspace.topic.control.subscription.set.request" }
+    >,
+    source: object,
+    canRead: () => boolean,
+    canWrite: () => boolean,
+  ): Promise<void> {
+    const { requestId, workspaceId, mainAgentId, subscriptionId, active } = msg;
+    const reply = (
+      result: Extract<
+        SessionOutboundMessage,
+        { type: "workspace.topic.control.subscription.set.response" }
+      >["payload"]["result"],
+    ) =>
+      this.delivery.reply({
+        type: "workspace.topic.control.subscription.set.response",
+        payload: { requestId, result },
+      });
+    if (!active) await this.releaseTopicControlSubscription(source, msg);
+    if (!canRead()) return this.replyTopicAccessChanged(msg);
+    if (!(await service.available({ workspaceId, mainAgentId }))) {
+      reply({ status: "unavailable" });
+      return;
+    }
+    const revision = await service.revision(workspaceId);
+    if (!canRead()) return this.replyTopicAccessChanged(msg);
+    let subscriptions = this.topicControlSubscriptions.get(source);
+    const existing = subscriptions?.get(subscriptionId);
+    if (
+      existing &&
+      (existing.workspaceId !== workspaceId || existing.mainAgentId !== mainAgentId)
+    ) {
+      reply({ status: "denied" });
+      return;
+    }
+    if (active && existing) {
+      existing.suspended = false;
+      existing.revision = Math.max(existing.revision, revision);
+    }
+    if (active && !existing) {
+      if ((subscriptions?.size ?? 0) >= 128) {
+        reply({ status: "unavailable" });
+        return;
+      }
+      const registered = this.delivery.begin(
+        "topic-control",
+        subscriptionId,
+        () => {
+          const current = this.topicControlSubscriptions.get(source);
+          current?.delete(subscriptionId);
+          if (!current?.size) this.topicControlSubscriptions.delete(source);
+        },
+        `topic-control:${subscriptionId}`,
+        true,
+      );
+      if (!subscriptions) this.topicControlSubscriptions.set(source, (subscriptions = new Map()));
+      subscriptions.set(subscriptionId, {
+        workspaceId,
+        mainAgentId,
+        owner: registered,
+        revision,
+        suspended: false,
+      });
+    }
+    reply({
+      status: "ok",
+      workspaceId,
+      mainAgentId,
+      subscriptionId,
+      active,
+      snapshotEpoch: service.epoch,
+      revision,
+      access: canWrite() ? "write" : "read_only",
+    });
+  }
+
+  private async releaseTopicControlSubscription(
+    source: object,
+    {
+      workspaceId,
+      mainAgentId,
+      subscriptionId,
+    }: {
+      workspaceId: string;
+      mainAgentId: string;
+      subscriptionId: string;
+    },
+  ): Promise<void> {
+    const current = this.topicControlSubscriptions.get(source)?.get(subscriptionId);
+    if (current?.workspaceId === workspaceId && current.mainAgentId === mainAgentId)
+      await current.owner.release();
+  }
+
   private dispatchWorkspaceTopicMessage(
     msg: SessionInboundMessage,
     source?: object,
   ): Promise<void> | undefined {
+    if (isTopicControlRequest(msg)) return this.handleTopicControlRequest(msg, source);
     if (msg.type === "workspace.topic.decide.request") {
       const decide = this.decideWorkspaceTopic;
-      if (!decide || !this.supports(CLIENT_CAPS.workspaceButlerV1)) {
+      const eligible = source
+        ? this.supportsForSource(CLIENT_CAPS.workspaceButlerV1, source)
+        : this.supports(CLIENT_CAPS.workspaceButlerV1);
+      if (!decide || !eligible) {
         this.emitForSource(
           {
             type: "workspace.topic.decide.response",
@@ -3535,8 +3857,9 @@ export class Session {
         );
         return Promise.resolve();
       }
-      return decide(msg, this.durableItemPrincipalId).then((payload) =>
-        this.emitForSource({ type: "workspace.topic.decide.response", payload }, source),
+      return decide(msg, this.durableItemPrincipalId, this.captureWorkspaceWrite(source)).then(
+        (payload) =>
+          this.emitForSource({ type: "workspace.topic.decide.response", payload }, source),
       );
     }
     if (
@@ -4628,7 +4951,12 @@ export class Session {
       case "file_download_token_request":
         return this.workspaceFilesSession.handleFileDownloadTokenRequest(msg);
       case "file.upload.request":
-        this.workspaceFilesSession.handleFileUploadRequest(msg, this.delivery, this.hostSourceId);
+        this.workspaceFilesSession.handleFileUploadRequest(
+          msg,
+          this.delivery,
+          this.hostSourceId,
+          this.captureWorkspaceWrite(source),
+        );
         return undefined;
       default:
         return undefined;
@@ -8355,6 +8683,16 @@ export class Session {
     requestId: string,
     response: AgentPermissionResponse,
   ): Promise<void> {
+    const source = this.delivery.currentSource;
+    const assertCurrent = this.captureWorkspaceWrite(source);
+    const authorize = () => {
+      try {
+        assertCurrent();
+        return true;
+      } catch {
+        return false;
+      }
+    };
     try {
       await respondToAgentPermission({
         agentManager: this.agentManager,
@@ -8362,6 +8700,8 @@ export class Session {
         requestId,
         response,
         logger: this.sessionLogger,
+        owner: this.getHostSourceId(),
+        authorize,
       });
       // COMPAT(ownedSubscriptions): added in v0.8.0, remove after 2027-03-09.
       // Legacy clients consume the single domain resolution; modern request outcomes
@@ -8373,6 +8713,44 @@ export class Session {
         });
       }
     } catch (error) {
+      const settlement = await this.agentManager.readTopicPermissionSettlement(agentId, requestId);
+      if (this.delivery.isModern(source)) {
+        if (settlement?.state === "resolved" && settlement.decision && authorize()) {
+          this.delivery.reply({
+            type: "agent_permission_resolved",
+            payload: { agentId, requestId, resolution: { behavior: settlement.decision } },
+          });
+          return;
+        }
+        const expired =
+          settlement?.state === "expired" ||
+          (error instanceof PermissionResponseAdmissionError &&
+            error.code === "permission_response_expired");
+        const rejected =
+          error instanceof PermissionResponseAdmissionError &&
+          error.code === "permission_response_rejected";
+        if (expired || rejected || settlement) {
+          let code: PermissionResponseAdmissionError["code"] | undefined;
+          let detail = "Permission response has not been confirmed.";
+          if (expired) {
+            code = "permission_response_expired";
+            detail = "Permission request expired.";
+          } else if (rejected) {
+            code = error.code;
+            detail = error.message;
+          }
+          this.delivery.reply({
+            type: "rpc_error",
+            payload: {
+              requestId,
+              requestType: "agent_permission_response",
+              code,
+              error: detail,
+            },
+          });
+          return;
+        }
+      }
       this.sessionLogger.error(
         { err: error, agentId, requestId },
         "Failed to respond to permission",

@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
+// Guarded replacements must finish before another event can revoke the commit.
+// oxlint-disable-next-line paseo/no-sync-io
+import { renameSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -21,6 +24,7 @@ export async function writeFileAtomic(
   filePath: string,
   data: string | NodeJS.ArrayBufferView,
   operations: AtomicFileRuntime = runtime,
+  beforeReplace?: () => void,
 ): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const tempPath = path.join(
@@ -29,7 +33,7 @@ export async function writeFileAtomic(
   );
   try {
     await fs.writeFile(tempPath, data, "utf8");
-    await replaceFile(tempPath, filePath, operations);
+    await replaceFile(tempPath, filePath, operations, beforeReplace);
   } catch (error) {
     await fs.rm(tempPath, { force: true });
     throw error;
@@ -40,14 +44,18 @@ async function replaceFile(
   source: string,
   destination: string,
   operations: AtomicFileRuntime,
+  beforeReplace?: () => void,
 ): Promise<void> {
   // Windows readers/scanners can briefly deny replacement. Yield with backoff,
   // but keep interactive persistence failures bounded to a one-second retry budget.
   const deadline = operations.now() + 1000;
   let delay = 10;
   for (;;) {
+    beforeReplace?.();
     try {
-      await operations.rename(source, destination);
+      // Keep guarded commits in the same event-loop turn as the final check.
+      if (beforeReplace && operations === runtime) renameSync(source, destination);
+      else await operations.rename(source, destination);
       return;
     } catch (error) {
       if (
@@ -71,6 +79,7 @@ export async function writeJsonFileAtomic(
   filePath: string,
   value: unknown,
   operations: AtomicFileRuntime = runtime,
+  beforeReplace?: () => void,
 ): Promise<void> {
-  await writeFileAtomic(filePath, JSON.stringify(value, null, 2), operations);
+  await writeFileAtomic(filePath, JSON.stringify(value, null, 2), operations, beforeReplace);
 }

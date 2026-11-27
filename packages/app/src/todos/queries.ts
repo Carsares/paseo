@@ -166,7 +166,11 @@ export function useGlobalTodos() {
 export function useUpsertWorkspaceTodo(serverId: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (input: Omit<WorkspaceTodoUpsertRequest, "type" | "requestId">) => {
+    mutationFn: async ({
+      canWrite,
+      ...input
+    }: Omit<WorkspaceTodoUpsertRequest, "type" | "requestId"> & { canWrite?: () => boolean }) => {
+      if (canWrite?.() === false) throw new Error("Topic write access changed");
       const client = getOnlineTodosClient(serverId);
       if (!client) throw new Error("Host is offline");
       const response = await client.upsertWorkspaceTodo(input);
@@ -187,7 +191,13 @@ export function useUpsertWorkspaceTodo(serverId: string) {
 export function useSetWorkspaceTodoStatus(serverId: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (input: Omit<WorkspaceTodoSetStatusRequest, "type" | "requestId">) => {
+    mutationFn: async ({
+      canWrite,
+      ...input
+    }: Omit<WorkspaceTodoSetStatusRequest, "type" | "requestId"> & {
+      canWrite?: () => boolean;
+    }) => {
+      if (canWrite?.() === false) throw new Error("Topic write access changed");
       const client = getOnlineTodosClient(serverId);
       if (!client) throw new Error("Host is offline");
       const response = await client.setWorkspaceTodoStatus(input);
@@ -208,7 +218,11 @@ export function useSetWorkspaceTodoStatus(serverId: string) {
 export function useDeleteWorkspaceTodo(serverId: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (input: Omit<WorkspaceTodoDeleteRequest, "type" | "requestId">) => {
+    mutationFn: async ({
+      canWrite,
+      ...input
+    }: Omit<WorkspaceTodoDeleteRequest, "type" | "requestId"> & { canWrite?: () => boolean }) => {
+      if (canWrite?.() === false) throw new Error("Topic write access changed");
       const client = getOnlineTodosClient(serverId);
       if (!client) throw new Error("Host is offline");
       const response = await client.deleteWorkspaceTodo(input);

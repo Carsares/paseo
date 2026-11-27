@@ -282,6 +282,7 @@ export class SessionDelivery {
     requestedId: string | undefined,
     stop: (id: string) => void | Promise<void>,
     legacySlot = family,
+    sourceKeyed = false,
   ): OwnedSubscription {
     const request = this.currentRequest;
     if (!request?.active || !request.source.active)
@@ -289,7 +290,7 @@ export class SessionDelivery {
     const source = request.source;
     if (source.modern && (!("requestId" in request.request) || !request.request.requestId))
       throw new Error("Owned subscriptions require a requestId");
-    if (source.modern && requestedId !== undefined)
+    if (source.modern && requestedId !== undefined && !sourceKeyed)
       throw new Error("Subscription IDs are assigned by the host");
     // COMPAT(ownedSubscriptions): added in v0.8.0, remove after 2027-03-09 once client floor >= v0.8.0.
     if (!source.modern) {
@@ -299,7 +300,7 @@ export class SessionDelivery {
       }
     }
     const id = randomUUID();
-    const responseId = source.modern ? id : requestedId?.trim() || id;
+    const responseId = source.modern && !sourceKeyed ? id : requestedId?.trim() || id;
     const owner: SubscriptionOwner = {
       id,
       responseId,

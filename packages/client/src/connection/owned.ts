@@ -21,12 +21,17 @@ export interface OwnedSubscription<T> {
 interface Registration {
   start(): void;
   disconnected(): void;
+  accepts(message: SessionOutboundMessage): boolean;
   receive(message: SessionOutboundMessage): void;
   receiveBinary(payload: Uint8Array): void;
   release(): Promise<void>;
 }
 
 type Update = { message: SessionOutboundMessage } | { binary: Uint8Array };
+export interface SubscriptionSource<T> {
+  isCurrent(): boolean;
+  replaceSnapshot(snapshot?: T, publish?: boolean): void;
+}
 
 export interface OwnedSubscriptionsHost {
   release(subscriptionId: string): Promise<void>;
@@ -45,9 +50,19 @@ export class OwnedSubscriptions {
   constructor(private readonly host: OwnedSubscriptionsHost) {}
 
   observe<T>(
-    request: (accept: (snapshot: T) => void) => Promise<T>,
+    request: (
+      accept: (snapshot: T, publish?: boolean) => void,
+      source: SubscriptionSource<T>,
+    ) => Promise<T>,
     signal?: AbortSignal,
     requestFailed?: () => void,
+    route?: {
+      release(subscriptionId: string): Promise<void>;
+      accepts(message: SessionOutboundMessage): boolean;
+      onUpdate?(message: SessionOutboundMessage, source: SubscriptionSource<T>): boolean;
+      bufferUpdates?: boolean;
+      replaySnapshot?(snapshot: SubscriptionSnapshot<T>): SubscriptionSnapshot<T> | undefined;
+    },
   ): OwnedSubscription<T> {
     let id: string | null = null;
     let snapshot: SubscriptionSnapshot<T> | undefined;
@@ -65,11 +80,15 @@ export class OwnedSubscriptions {
     });
     void ready.catch(() => {});
 
-    const deliver = (observer: SubscriptionObserver<SubscriptionSnapshot<T>>, update?: Update) => {
+    const deliver = (
+      observer: SubscriptionObserver<SubscriptionSnapshot<T>>,
+      update?: Update,
+      value = snapshot,
+    ) => {
       try {
         if (update && "binary" in update) observer.binary?.(update.binary);
         else if (update) observer.update(update.message);
-        else if (snapshot) observer.snapshot(snapshot);
+        else if (value) observer.snapshot(value);
       } catch (error) {
         this.host.failed(error);
       }
@@ -79,7 +98,8 @@ export class OwnedSubscriptions {
       id = null;
       if (!released) return;
       this.routes.delete(released);
-      await this.host.release(released);
+      if (route) await route.release(released);
+      else await this.host.release(released);
     };
     const buffer = (update: Update) => {
       if (buffered.length < MAX_BOOTSTRAP_UPDATES && !overflow) buffered.push(update);
@@ -88,25 +108,41 @@ export class OwnedSubscriptions {
         overflow = true;
       }
     };
+    const replaceSnapshot = (value: SubscriptionSnapshot<T> | undefined, publish: boolean) => {
+      snapshot = value;
+      buffered.length = 0;
+      overflow = false;
+      if (snapshot && publish && !disposed) {
+        for (const observer of observers) deliver(observer);
+      }
+    };
+    const sourceFor = (isCurrent: () => boolean): SubscriptionSource<T> => ({
+      isCurrent,
+      replaceSnapshot: (value, publish = true) => {
+        if (!isCurrent()) return;
+        if (value === undefined) return replaceSnapshot(undefined, false);
+        assertSubscriptionSnapshot(value);
+        if (value.subscriptionId !== id) return;
+        replaceSnapshot(value, publish);
+        if (publish) resolve(value);
+      },
+    });
     const registration: Registration = {
       start: () => {
         if (disposed || pending || id || !this.connected) return;
         const generation = this.generation;
-        pending = request((value) => {
+        const isCurrent = () => !disposed && generation === this.generation;
+        pending = request((value, publish = true) => {
           if (generation !== this.generation) return;
           assertSubscriptionSnapshot(value);
           id = value.subscriptionId;
-          snapshot = value;
-          buffered.length = 0;
-          overflow = false;
-          if (disposed) return;
-          this.routes.set(id, registration);
-          for (const observer of observers) deliver(observer);
-        })
+          if (!disposed) this.routes.set(id, registration);
+          replaceSnapshot(publish ? value : undefined, publish);
+        }, sourceFor(isCurrent))
           .then(() => {
-            if (generation === this.generation && !disposed) {
-              if (!snapshot) throw new Error("The host omitted its subscription snapshot");
-              resolve(snapshot);
+            if (isCurrent()) {
+              if (!id) throw new Error("The host omitted its subscription snapshot");
+              if (snapshot) resolve(snapshot);
             }
             return undefined;
           })
@@ -136,9 +172,16 @@ export class OwnedSubscriptions {
         buffered.length = 0;
         overflow = false;
       },
+      accepts: (message) => route?.accepts(message) ?? true,
       receive: (message) => {
         if (disposed || ("payload" in message && Object.is(message.payload, snapshot))) return;
-        buffer({ message });
+        if (route?.onUpdate) {
+          const sourceId = id;
+          const generation = this.generation;
+          const isCurrent = () => !disposed && id === sourceId && generation === this.generation;
+          if (!route.onUpdate(message, sourceFor(isCurrent)) || !isCurrent()) return;
+        }
+        if (route?.bufferUpdates !== false) buffer({ message });
         for (const observer of observers) deliver(observer, { message });
       },
       receiveBinary: (payload) => {
@@ -187,7 +230,9 @@ export class OwnedSubscriptions {
             })
             .catch(this.host.failed);
         } else {
-          deliver(observer);
+          const replay =
+            snapshot && route?.replaySnapshot ? route.replaySnapshot(snapshot) : snapshot;
+          if (replay) deliver(observer, undefined, replay);
           for (const update of buffered) deliver(observer, update);
         }
         return () => {
@@ -209,14 +254,16 @@ export class OwnedSubscriptions {
     return (
       "subscriptionId" in payload &&
       typeof payload.subscriptionId === "string" &&
-      this.routes.has(payload.subscriptionId)
+      this.routes.get(payload.subscriptionId)?.accepts(message) === true
     );
   }
 
   receive(message: SessionOutboundMessage): void {
     const payload = "payload" in message ? message.payload : message;
-    if ("subscriptionId" in payload && typeof payload.subscriptionId === "string")
-      this.routes.get(payload.subscriptionId)?.receive(message);
+    if ("subscriptionId" in payload && typeof payload.subscriptionId === "string") {
+      const registration = this.routes.get(payload.subscriptionId);
+      if (registration?.accepts(message)) registration.receive(message);
+    }
   }
 
   receiveBinary(subscriptionId: string, payload: Uint8Array): void {

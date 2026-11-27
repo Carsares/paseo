@@ -2202,6 +2202,7 @@ test("advertises client capabilities in hello", async () => {
       workspace_setup_blocked: true,
       workspace_setup_observation: true,
       workspace_topic_threads: true,
+      workspace_topic_control_v1: true,
       workspace_topic_read_state: true,
       workspace_todos: true,
       workspace_butler_v1: true,
@@ -12890,4 +12891,696 @@ test("disposing a route before its deferred close does not reopen it on origin r
   await vi.advanceTimersByTimeAsync(0);
   expect(opened).not.toHaveBeenCalled();
   expect(closed).toHaveBeenCalledTimes(1);
+});
+
+describe("workspace topic control SDK", () => {
+  const features = { ownedSubscriptions: true, workspaceTopicControlV1: true };
+  const scope = { workspaceId: "workspace", mainAgentId: "main" };
+  const topic = { ...scope, topicKey: "task:b", delegationId: "delegation-b" };
+  const address = {
+    targetServerId: "srv_test_1",
+    targetAgentId: "specialist",
+    sourceRequestId: "original-permission",
+  };
+  const approval = {
+    ...topic,
+    ...address,
+    turnId: "turn-b",
+    sessionGeneration: "generation-b",
+    expectedRevision: 1,
+    clientMessageId: "approve-b",
+    actionId: "approve-once",
+  };
+  const instant = "2026-11-27T00:00:00.000Z";
+
+  async function connect(options?: {
+    hostFeatures?: Record<string, boolean>;
+    disableCapability?: boolean;
+  }) {
+    const mock = createMockTransport();
+    const client = new DaemonClient({
+      url: "ws://topic-control-test",
+      clientId: "topic-control-client",
+      transportFactory: () => mock.transport,
+      capabilities: options?.disableCapability
+        ? { [CLIENT_CAPS.workspaceTopicControlV1]: false }
+        : undefined,
+      reconnect: { enabled: false },
+    });
+    clients.push(client);
+    const connecting = client.connect();
+    mock.triggerOpen({ preserveSent: true, features: options?.hostFeatures ?? features });
+    await connecting;
+    const hello = JSON.parse(assertStr(mock.sent.shift()));
+    return { client, mock, hello };
+  }
+
+  function respond(
+    mock: ReturnType<typeof createMockTransport>,
+    request: Record<string, unknown>,
+    result: unknown,
+  ) {
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: String(request.type).replace(/\.request$/, ".response"),
+        payload: { requestId: request.requestId, result },
+      }),
+    );
+  }
+
+  function rejectPermission(
+    mock: ReturnType<typeof createMockTransport>,
+    request: Record<string, unknown>,
+    code: "permission_response_rejected" | "permission_response_expired",
+  ) {
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "rpc_error",
+        payload: {
+          requestId: request.requestId,
+          requestType: request.type,
+          code,
+          error: "Provider did not accept that response",
+        },
+      }),
+    );
+  }
+
+  test.each([{ hostFeatures: { ownedSubscriptions: true } }, { disableCapability: true }])(
+    "rejects topic requests when either side lacks the extension",
+    async (options) => {
+      const { client, mock } = await connect(options);
+      expect(client.supportsWorkspaceTopicControl()).toBe(false);
+      await expect(client.listWorkspaceTopicControl(scope)).rejects.toThrow("Update the host");
+      await expect(client.respondToWorkspaceTopicPermission(approval)).rejects.toThrow(
+        "Update the host",
+      );
+      const observation = client.subscribeWorkspaceTopicControl(scope);
+      await expect(observation.ready).rejects.toThrow("Update the host");
+      expect(mock.sent).toEqual([]);
+      await client.respondToPermission(address.targetAgentId, address.sourceRequestId, {
+        behavior: "deny",
+      });
+      expect(parseSentFrame(mock.sent[0])).toMatchObject({ type: "agent_permission_response" });
+    },
+  );
+
+  test("associates success, stale targets and unknown outcomes with their own transport requests", async () => {
+    const { client, mock, hello } = await connect();
+    expect(hello.capabilities[CLIENT_CAPS.workspaceTopicControlV1]).toBe(true);
+    const first = client.resolveWorkspaceTopicControlTarget({
+      ...topic,
+      intent: "queue",
+      explicitDelegationId: topic.delegationId,
+    });
+    const second = client.resolveWorkspaceTopicControlTarget({
+      ...topic,
+      intent: "steer",
+      explicitDelegationId: topic.delegationId,
+    });
+    const a = parseSentFrame(mock.sent[0]);
+    const b = parseSentFrame(mock.sent[1]);
+    const target = {
+      status: "resolved",
+      scope: { ...scope, topicKey: topic.topicKey },
+      delegationId: topic.delegationId,
+      recipient: { targetServerId: address.targetServerId, targetAgentId: address.targetAgentId },
+      routeRevision: "route-b",
+      allowedIntents: ["queue"],
+    };
+    respond(mock, { ...a, requestId: "foreign" }, { status: "denied" });
+    respond(mock, b, { status: "target_changed" });
+    respond(mock, a, target);
+    await expect(first).resolves.toEqual({ requestId: a.requestId, result: target });
+    await expect(second).resolves.toEqual({
+      requestId: b.requestId,
+      result: { status: "target_changed" },
+    });
+    const stop = client.stopWorkspaceTopicControl({
+      ...topic,
+      clientMessageId: "stop-b",
+      expectedTurnId: "turn-b",
+      expectedSessionGeneration: "generation-b",
+      confirmed: true,
+    });
+    const c = parseSentFrame(mock.sent[2]);
+    respond(mock, c, { status: "unknown" });
+    await expect(stop).resolves.toMatchObject({ result: { status: "unknown" } });
+  });
+
+  test("restores a subscription with a new ID and filters foreign updates before delivery", async () => {
+    const { client, mock } = await connect();
+    const handle = client.subscribeWorkspaceTopicControl(scope);
+    const snapshots = vi.fn();
+    const updates = vi.fn();
+    handle.subscribe({ snapshot: snapshots, update: updates });
+    const ack = (request: Record<string, unknown>, revision: number) =>
+      respond(mock, request, {
+        status: "ok",
+        ...scope,
+        subscriptionId: request.subscriptionId,
+        active: request.active,
+        snapshotEpoch: "epoch",
+        revision,
+      });
+    const emit = (request: Record<string, unknown>, workspaceId = scope.workspaceId) =>
+      mock.triggerMessage(
+        wrapSessionMessage({
+          type: "workspace.topic.control.updated",
+          payload: {
+            ...scope,
+            workspaceId,
+            subscriptionId: request.subscriptionId,
+            snapshotEpoch: "epoch",
+            topicKey: topic.topicKey,
+            revision: 3,
+            change: { kind: "refresh" },
+          },
+        }),
+      );
+    const first = parseSentFrame(mock.sent[0]);
+    expect(first).toMatchObject({
+      ...scope,
+      type: "workspace.topic.control.subscription.set.request",
+      active: true,
+    });
+    emit(first);
+    ack(first, 1);
+    emit(first, "foreign-workspace");
+    emit(first);
+    await handle.ready;
+    expect(snapshots).toHaveBeenCalledTimes(1);
+    expect(updates).toHaveBeenCalledTimes(1);
+
+    mock.triggerClose({ code: 1006 });
+    const reconnect = client.connect();
+    mock.triggerOpen({ features });
+    await reconnect;
+    const second = parseSentFrame(mock.sent[0]);
+    expect(second.subscriptionId).not.toBe(first.subscriptionId);
+    ack(second, 2);
+    emit(first);
+    emit(second);
+    expect(snapshots).toHaveBeenCalledTimes(2);
+    expect(updates).toHaveBeenCalledTimes(2);
+    const release = handle.release();
+    await vi.waitFor(() => expect(mock.sent).toHaveLength(2));
+    const stop = parseSentFrame(mock.sent[1]);
+    expect(stop).toMatchObject({ ...scope, subscriptionId: second.subscriptionId, active: false });
+    ack(stop, 3);
+    await release;
+    emit(second);
+    expect(updates).toHaveBeenCalledTimes(2);
+  });
+
+  test.each([undefined, "read_only"])("honors initial read-only access (%s)", async (access) => {
+    const { client, mock } = await connect();
+    const handle = client.subscribeWorkspaceTopicControl(scope);
+    const request = parseSentFrame(mock.sent[0]);
+    respond(mock, request, {
+      status: "ok",
+      ...scope,
+      subscriptionId: request.subscriptionId,
+      active: true,
+      snapshotEpoch: "epoch",
+      revision: 1,
+      ...(access ? { access } : {}),
+    });
+    await expect(handle.ready).resolves.toMatchObject({ access: "read_only" });
+    await expect(client.respondToWorkspaceTopicPermission(approval)).rejects.toMatchObject({
+      code: "access_denied",
+    });
+    expect(mock.sent).toHaveLength(1);
+    const list = client.listWorkspaceTopicControl(scope);
+    respond(mock, parseSentFrame(mock.sent[1]), { status: "denied" });
+    await expect(list).resolves.toMatchObject({ result: { status: "denied" } });
+  });
+
+  test("keeps the subscription isolated until the latest same-source registration is acknowledged", async () => {
+    const { client, mock } = await connect();
+    const handle = client.subscribeWorkspaceTopicControl(scope);
+    const first = parseSentFrame(mock.sent[0]);
+    const snapshots = vi.fn();
+    const updates = vi.fn();
+    handle.subscribe({ snapshot: snapshots, update: updates });
+    const ack = {
+      status: "ok",
+      ...scope,
+      subscriptionId: first.subscriptionId,
+      active: true,
+      snapshotEpoch: "epoch",
+      revision: 1,
+      access: "read_only",
+    };
+    const emit = (access?: string, override: object = {}) => {
+      mock.triggerMessage(
+        wrapSessionMessage({
+          type: "workspace.topic.control.updated",
+          payload: {
+            ...scope,
+            subscriptionId: first.subscriptionId,
+            snapshotEpoch: "epoch",
+            revision: 2,
+            topicKey: access ? "*" : topic.topicKey,
+            change: access ? { kind: "access_changed", access } : { kind: "refresh" },
+            ...override,
+          },
+        }),
+      );
+    };
+    respond(mock, first, ack);
+    await handle.ready;
+    emit("none");
+    emit();
+    emit("write", { mainAgentId: "wrong-main" });
+    emit("write", { snapshotEpoch: "wrong-epoch" });
+    expect(mock.sent).toHaveLength(1);
+    expect(updates).toHaveBeenCalledTimes(1);
+    const lateSnapshot = vi.fn();
+    handle.subscribe({ snapshot: lateSnapshot, update() {} });
+    expect(lateSnapshot).not.toHaveBeenCalled();
+
+    emit("write");
+    const second = parseSentFrame(mock.sent[1]);
+    expect(second).toEqual({ ...first, requestId: expect.any(String) });
+    expect(second.requestId).not.toBe(first.requestId);
+    emit("write");
+    expect(mock.sent).toHaveLength(2);
+    emit("none");
+    emit("write");
+    respond(mock, second, { ...ack, access: "write" });
+    await vi.waitFor(() => expect(mock.sent).toHaveLength(3));
+    const third = parseSentFrame(mock.sent[2]);
+    expect(third.subscriptionId).toBe(first.subscriptionId);
+    respond(mock, third, { ...ack, access: "write", workspaceId: "wrong-workspace" });
+    respond(mock, second, { ...ack, access: "write" });
+    emit();
+    await expect(client.listWorkspaceTopicControl(scope)).rejects.toMatchObject({
+      code: "access_denied",
+    });
+    expect(snapshots).toHaveBeenCalledTimes(1);
+    expect(lateSnapshot).not.toHaveBeenCalled();
+
+    respond(mock, third, { status: "denied" });
+    // Let the rejected request settle, then repeat the valid recovery signal.
+    await vi.waitFor(() => {
+      emit("write");
+      expect(mock.sent).toHaveLength(4);
+    });
+    const fourth = parseSentFrame(mock.sent[3]);
+    respond(mock, fourth, { status: "unavailable" });
+    await vi.waitFor(() => expect(mock.sent).toHaveLength(5));
+    respond(mock, parseSentFrame(mock.sent[4]), { ...ack, access: "write", revision: 3 });
+    expect(snapshots).toHaveBeenLastCalledWith({ ...ack, access: "write", revision: 3 });
+    expect(lateSnapshot).toHaveBeenCalledTimes(1);
+    const approve = client.respondToWorkspaceTopicPermission(approval);
+    respond(mock, parseSentFrame(mock.sent[5]), { status: "denied" });
+    await expect(approve).resolves.toMatchObject({ result: { status: "denied" } });
+
+    emit("none");
+    emit("write");
+    const inFlight = parseSentFrame(mock.sent[6]);
+    const release = handle.release();
+    respond(mock, inFlight, { ...ack, access: "write", revision: 4 });
+    await vi.waitFor(() => expect(mock.sent).toHaveLength(8));
+    const stop = parseSentFrame(mock.sent[7]);
+    expect(stop).toMatchObject({ subscriptionId: first.subscriptionId, active: false });
+    respond(mock, stop, { ...ack, active: false });
+    await release;
+    expect(snapshots).toHaveBeenCalledTimes(2);
+  });
+
+  test("a sibling's late initial acknowledgement cannot restore revoked scope access", async () => {
+    const { client, mock } = await connect();
+    const first = client.subscribeWorkspaceTopicControl(scope);
+    const firstRequest = parseSentFrame(mock.sent[0]);
+    const ack = {
+      status: "ok",
+      ...scope,
+      active: true,
+      snapshotEpoch: "epoch",
+      revision: 1,
+      access: "write",
+    };
+    respond(mock, firstRequest, { ...ack, subscriptionId: firstRequest.subscriptionId });
+    await first.ready;
+    const sibling = client.subscribeWorkspaceTopicControl(scope);
+    const siblingRequest = parseSentFrame(mock.sent[1]);
+    const snapshots = vi.fn();
+    sibling.subscribe({ snapshot: snapshots, update() {} });
+    const emit = (access: string) =>
+      mock.triggerMessage(
+        wrapSessionMessage({
+          type: "workspace.topic.control.updated",
+          payload: {
+            ...scope,
+            subscriptionId: firstRequest.subscriptionId,
+            snapshotEpoch: "epoch",
+            topicKey: "*",
+            revision: 1,
+            change: { kind: "access_changed", access },
+          },
+        }),
+      );
+    emit("none");
+    emit("write");
+    respond(mock, siblingRequest, { ...ack, subscriptionId: siblingRequest.subscriptionId });
+    expect(snapshots).not.toHaveBeenCalled();
+    const siblingRestore = parseSentFrame(mock.sent[3]);
+    expect(siblingRestore).toMatchObject({
+      subscriptionId: siblingRequest.subscriptionId,
+      active: true,
+    });
+    await expect(client.respondToWorkspaceTopicPermission(approval)).rejects.toMatchObject({
+      code: "access_denied",
+    });
+
+    mock.triggerClose({ code: 1006 });
+    const reconnect = client.connect();
+    mock.triggerOpen({ features });
+    await reconnect;
+    await vi.waitFor(() => expect(mock.sent).toHaveLength(2));
+    const newSibling = parseSentFrame(mock.sent[1]);
+    expect(newSibling.subscriptionId).not.toBe(siblingRequest.subscriptionId);
+    respond(mock, siblingRestore, { ...ack, subscriptionId: siblingRequest.subscriptionId });
+    expect(snapshots).not.toHaveBeenCalled();
+    respond(mock, newSibling, {
+      ...ack,
+      subscriptionId: newSibling.subscriptionId,
+      access: "read_only",
+    });
+    await expect(sibling.ready).resolves.toMatchObject({
+      subscriptionId: newSibling.subscriptionId,
+      access: "read_only",
+    });
+    expect(snapshots).toHaveBeenCalledTimes(1);
+  });
+
+  test("uses the active source to invalidate pending reads and permission responses before notifying observers", async () => {
+    const { client, mock } = await connect();
+    const observation = client.subscribeWorkspaceTopicControl(scope);
+    const sub = parseSentFrame(mock.sent.at(-1));
+    const updates = vi.fn();
+    observation.subscribe({
+      snapshot() {},
+      update: (message) =>
+        updates(message, client.getWorkspaceTopicPermissionResponseState(address)),
+    });
+    const ack = {
+      status: "ok",
+      ...scope,
+      subscriptionId: sub.subscriptionId,
+      active: true,
+      snapshotEpoch: "epoch",
+      revision: 20,
+      access: "write",
+    };
+    respond(mock, sub, ack);
+    await observation.ready;
+
+    const permissionUpdates = vi.fn();
+    client.observeWorkspaceTopicPermissionResponse(address, permissionUpdates);
+    const submit = client.respondToWorkspaceTopicPermission(approval);
+    const submitRequest = parseSentFrame(mock.sent.at(-1));
+    const previouslySettled = {
+      ...approval,
+      sourceRequestId: "settled",
+      clientMessageId: "settled-action",
+    };
+    const settlement = client.respondToWorkspaceTopicPermission(previouslySettled);
+    respond(mock, parseSentFrame(mock.sent.at(-1)), {
+      status: "applied",
+      decision: "allow",
+      revision: 2,
+      resolvedAt: instant,
+    });
+    await settlement;
+    const other = {
+      ...approval,
+      workspaceId: "other-workspace",
+      sourceRequestId: "other-permission",
+      clientMessageId: "other-action",
+    };
+    const otherSettlement = client.respondToWorkspaceTopicPermission(other);
+    respond(mock, parseSentFrame(mock.sent.at(-1)), {
+      status: "applied",
+      decision: "deny",
+      revision: 2,
+      resolvedAt: instant,
+    });
+    await otherSettlement;
+
+    const directAddress = {
+      ...approval,
+      sourceRequestId: "direct-permission",
+      clientMessageId: "direct-action",
+    };
+    const locate = client.respondToWorkspaceTopicPermission(directAddress);
+    respond(mock, parseSentFrame(mock.sent.at(-1)), { status: "denied" });
+    await locate;
+    const direct = client.respondToPermissionAndWait(
+      directAddress.targetAgentId,
+      directAddress.sourceRequestId,
+      { behavior: "deny" },
+    );
+
+    const evidence = {
+      ...topic,
+      targetServerId: address.targetServerId,
+      targetAgentId: address.targetAgentId,
+      turnId: approval.turnId,
+      sessionGeneration: approval.sessionGeneration,
+      evidenceId: "evidence-b",
+      evidenceRevision: 1,
+    };
+    const read = client.getWorkspaceTopicControlEvidence(evidence);
+    const readRequest = parseSentFrame(mock.sent.at(-1));
+    const list = client.listWorkspaceTopicControl(scope);
+    const listRequest = parseSentFrame(mock.sent.at(-1));
+    const emit = (access: string, override: object = {}) => {
+      mock.triggerMessage(
+        wrapSessionMessage({
+          type: "workspace.topic.control.updated",
+          payload: {
+            ...scope,
+            subscriptionId: sub.subscriptionId,
+            snapshotEpoch: "epoch",
+            revision: 1,
+            topicKey: "*",
+            change: { kind: "access_changed", access },
+            ...override,
+          },
+        }),
+      );
+    };
+
+    emit("none", { subscriptionId: "other-source" });
+    emit("none", { workspaceId: "other-workspace" });
+    emit("none", { mainAgentId: "other-main" });
+    emit("invalid");
+    expect(updates).not.toHaveBeenCalled();
+    expect(client.getWorkspaceTopicPermissionResponseState(address)?.status).toBe("submitting");
+
+    const aborted = Promise.all(
+      [submit, direct, read, list].map((pending) =>
+        expect(pending).rejects.toMatchObject({ code: "access_denied" }),
+      ),
+    );
+    emit("read_only"); // Revision 1 must be accepted after acknowledgement at 20.
+    expect(updates).toHaveBeenCalledTimes(1);
+    expect(updates.mock.calls[0]?.[1]).toBeNull();
+    expect(permissionUpdates).toHaveBeenLastCalledWith(null);
+    expect(client.getWorkspaceTopicPermissionResponseState(previouslySettled)).toBeNull();
+    expect(client.getWorkspaceTopicPermissionResponseState(other)).toEqual({
+      status: "resolved",
+      decision: "deny",
+    });
+    await aborted;
+
+    respond(mock, submitRequest, {
+      status: "applied",
+      decision: "allow",
+      revision: 2,
+      resolvedAt: instant,
+    });
+    respond(mock, readRequest, { status: "denied" });
+    respond(mock, listRequest, {
+      status: "ok",
+      snapshot: { ...scope, snapshotEpoch: "epoch", revision: 20, nextCursor: null, topics: [] },
+    });
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "agent_permission_resolved",
+        payload: {
+          requestId: address.sourceRequestId,
+          agentId: address.targetAgentId,
+          resolution: { behavior: "allow" },
+        },
+      }),
+    );
+    expect(client.getWorkspaceTopicPermissionResponseState(address)).toBeNull();
+    const sent = mock.sent.length;
+    await expect(
+      client.respondToPermissionAndWait(address.targetAgentId, address.sourceRequestId, {
+        behavior: "deny",
+      }),
+    ).rejects.toMatchObject({ code: "access_denied" });
+    expect(mock.sent).toHaveLength(sent);
+
+    const allowedRead = client.getWorkspaceTopicControlEvidence(evidence);
+    respond(mock, parseSentFrame(mock.sent.at(-1)), { status: "unavailable" });
+    await expect(allowedRead).resolves.toMatchObject({ result: { status: "unavailable" } });
+
+    const nextRead = client.listWorkspaceTopicControl(scope);
+    const invalidated = expect(nextRead).rejects.toMatchObject({ code: "access_denied" });
+    emit("none");
+    await invalidated;
+    await expect(client.listWorkspaceTopicControl(scope)).rejects.toMatchObject({
+      code: "access_denied",
+    });
+
+    emit("write");
+    respond(mock, parseSentFrame(mock.sent.at(-1)), ack);
+    const retry = client.respondToWorkspaceTopicPermission(approval);
+    respond(mock, parseSentFrame(mock.sent.at(-1)), {
+      status: "already_resolved",
+      decision: "allow",
+      revision: 2,
+      resolvedAt: instant,
+    });
+    await expect(retry).resolves.toMatchObject({ result: { status: "already_resolved" } });
+    expect(updates).toHaveBeenCalledTimes(2);
+
+    const sentBeforeRelease = mock.sent.length;
+    const release = observation.release();
+    await vi.waitFor(() => expect(mock.sent).toHaveLength(sentBeforeRelease + 1));
+    respond(mock, parseSentFrame(mock.sent.at(-1)), { ...ack, active: false });
+    await release;
+  });
+
+  test("uses the direct entry's request lock after unmount and accepts its authoritative settlement", async () => {
+    const { client, mock } = await connect();
+    const seen = vi.fn();
+    const unsubscribe = client.observeWorkspaceTopicPermissionResponse(address, seen);
+    await client.respondToPermission(address.targetAgentId, address.sourceRequestId, {
+      behavior: "deny",
+    });
+    unsubscribe();
+    expect(client.getWorkspaceTopicPermissionResponseState(address)?.status).toBe("submitting");
+    await expect(client.respondToWorkspaceTopicPermission(approval)).rejects.toMatchObject({
+      code: "permission_response_in_progress",
+    });
+    expect(mock.sent).toHaveLength(1);
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "agent_permission_resolved",
+        payload: {
+          requestId: address.sourceRequestId,
+          agentId: "different-specialist",
+          resolution: { behavior: "allow" },
+        },
+      }),
+    );
+    expect(client.getWorkspaceTopicPermissionResponseState(address)?.status).toBe("submitting");
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "agent_permission_resolved",
+        payload: {
+          requestId: address.sourceRequestId,
+          agentId: address.targetAgentId,
+          resolution: { behavior: "deny" },
+        },
+      }),
+    );
+    expect(client.getWorkspaceTopicPermissionResponseState(address)).toEqual({
+      status: "resolved",
+      decision: "deny",
+    });
+    expect(seen).toHaveBeenCalledTimes(2);
+  });
+
+  test("protects an uncertain permission across both entrances and only replays the same topic action", async () => {
+    const { client, mock } = await connect();
+    const pending = client.respondToWorkspaceTopicPermission(approval);
+    await expect(
+      client.respondToPermissionAndWait(address.targetAgentId, address.sourceRequestId, {
+        behavior: "deny",
+      }),
+    ).rejects.toMatchObject({
+      code: "permission_response_in_progress",
+    });
+    const first = parseSentFrame(mock.sent[0]);
+    respond(mock, first, { status: "unknown" });
+    await pending;
+    expect(client.getWorkspaceTopicPermissionResponseState(address)).toEqual({
+      status: "unknown",
+      clientMessageId: approval.clientMessageId,
+    });
+    await expect(
+      client.respondToWorkspaceTopicPermission({ ...approval, actionId: "deny" }),
+    ).rejects.toMatchObject({
+      code: "permission_response_unknown",
+    });
+    const retry = client.respondToWorkspaceTopicPermission(approval);
+    const second = parseSentFrame(mock.sent[1]);
+    expect(second).toEqual({ ...first, requestId: expect.any(String) });
+    expect(second.requestId).not.toBe(first.requestId);
+    respond(mock, second, {
+      status: "already_resolved",
+      decision: "allow",
+      revision: 2,
+      resolvedAt: instant,
+    });
+    await retry;
+    expect(client.getWorkspaceTopicPermissionResponseState(address)).toEqual({
+      status: "resolved",
+      decision: "allow",
+    });
+  });
+
+  test("shares a definite direct rejection with the card and accepts a different published action", async () => {
+    const { client, mock } = await connect();
+    const seen = vi.fn();
+    client.observeWorkspaceTopicPermissionResponse(address, seen);
+    const direct = client.respondToPermissionAndWait(
+      address.targetAgentId,
+      address.sourceRequestId,
+      { behavior: "allow" },
+    );
+    rejectPermission(mock, parseSentFrame(mock.sent[0]), "permission_response_rejected");
+    await expect(direct).rejects.toMatchObject({ code: "permission_response_rejected" });
+    expect(seen).toHaveBeenLastCalledWith({
+      status: "rejected",
+      error: expect.stringContaining("Provider did not accept that response"),
+    });
+    const retry = client.respondToWorkspaceTopicPermission({
+      ...approval,
+      clientMessageId: "deny-b",
+      actionId: "deny",
+    });
+    const request = parseSentFrame(mock.sent[1]);
+    expect(request).toMatchObject({ actionId: "deny" });
+    respond(mock, request, {
+      status: "applied",
+      decision: "deny",
+      revision: 2,
+      resolvedAt: instant,
+    });
+    await retry;
+    expect(seen).toHaveBeenLastCalledWith({ status: "resolved", decision: "deny" });
+  });
+
+  test("settles an explicitly expired request at both entrances", async () => {
+    const { client, mock } = await connect();
+    const pending = client.respondToWorkspaceTopicPermission(approval);
+    rejectPermission(mock, parseSentFrame(mock.sent[0]), "permission_response_expired");
+    await expect(pending).rejects.toMatchObject({ code: "permission_response_expired" });
+    expect(client.getWorkspaceTopicPermissionResponseState(address)).toEqual({ status: "expired" });
+    await expect(
+      client.respondToPermissionAndWait(address.targetAgentId, address.sourceRequestId, {
+        behavior: "deny",
+      }),
+    ).rejects.toMatchObject({ code: "permission_response_expired" });
+    expect(mock.sent).toHaveLength(1);
+  });
 });

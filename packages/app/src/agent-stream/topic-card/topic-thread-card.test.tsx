@@ -1,12 +1,36 @@
 /** @vitest-environment jsdom */
+import type {
+  DaemonClient,
+  TopicControlPermissionResponseState,
+} from "@getpaseo/client/internal/daemon-client";
+import type {
+  TopicControlPermissionView,
+  TopicControlSnapshot,
+  TopicControlView,
+} from "@getpaseo/protocol/topic-control";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render as renderComponent, screen } from "@testing-library/react";
-import type { ReactNode } from "react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render as renderComponent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import type { ComponentProps, ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DisclosureRow } from "@/agent-stream/disclosure";
 import type { StreamViewportHandle } from "@/agent-stream/strategy";
 import { useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
 import type { TopicUnit } from "./model";
+import {
+  matchTopicControl,
+  useTopicControlObservation,
+  type TopicControlObservation,
+} from "./topic-control-observation";
+import { confirmDialog } from "@/utils/confirm-dialog";
+import { TopicControlPermission } from "./topic-control-permission";
 import {
   computeSeenTopicWatermark,
   resolveFlushableTaskId,
@@ -15,8 +39,14 @@ import {
 
 vi.mock("react-i18next", async (original) => ({
   ...(await original<typeof import("react-i18next")>()),
-  useTranslation: () => ({ t: (key: string) => key, i18n: { resolvedLanguage: "en" } }),
+  useTranslation: () => ({
+    t: (key: string, values?: Record<string, string>) =>
+      key.includes("Confirm") ? [key, ...Object.values(values ?? {})].join(" ") : key,
+    i18n: { resolvedLanguage: "en" },
+  }),
 }));
+
+vi.mock("@/utils/confirm-dialog", () => ({ confirmDialog: vi.fn() }));
 
 vi.mock("@/constants/layout", async (original) => ({
   ...(await original<typeof import("@/constants/layout")>()),
@@ -204,6 +234,10 @@ it("renders user prompt first, toggles process via useDisclosureHold, flushes to
   expect(screen.getByTestId("topic-card-root-prompt").textContent).toBe(
     "Audit the WebSocket reconnect path",
   );
+  expect(screen.queryByTestId("topic-reply-subagent-rep-1")).toBeNull();
+  fireEvent.click(screen.getByTestId("topic-reports-toggle-task:T-100"));
+  expect(holdRow).toHaveBeenCalledTimes(1);
+  holdRow.mockClear();
   expect(screen.getByTestId("topic-new-replies-divider")).toBeTruthy();
   const reportText = await screen.findByText("Found missing jitter in reconnect backoff.");
   expect(screen.getByTestId("topic-reply-subagent-rep-1").contains(reportText)).toBe(true);
@@ -377,7 +411,7 @@ it("hides per-topic flush button when no concrete taskId exists and preserves dr
   expect(onSubmitDesktopReply.mock.calls[1]![3]).toBe(firstClientMessageId);
 });
 
-it("persists long subagent report expansion in topic-stream-view-store across remounts", async () => {
+it("keeps a long report behind the reports disclosure and restores the opened group on remount", async () => {
   const longText = "Detailed analysis line. ".repeat(20).trimEnd();
   const topicWithLongReply: TopicUnit = {
     ...makeTopic(),
@@ -408,7 +442,9 @@ it("persists long subagent report expansion in topic-stream-view-store across re
   };
 
   const firstMount = render(<TopicThreadCard {...props} />);
-  fireEvent.click(screen.getByTestId("topic-reply-expand-rep-long"));
+  expect(screen.queryByTestId("topic-reply-subagent-rep-long")).toBeNull();
+  fireEvent.click(screen.getByTestId("topic-reports-toggle-task:T-100"));
+  expect(screen.queryByTestId("topic-reply-expand-rep-long")).toBeNull();
   expect(await screen.findByText(longText)).toBeTruthy();
   firstMount.unmount();
 
@@ -639,7 +675,7 @@ it("renders TopicDecisionSlot for blockingQuestion with quick options, preserves
   expect(onSubmitTopicDecision.mock.calls[1]![0].clientMessageId).toBe(firstClientMessageId);
 });
 
-it("renders TopicDecisionSlot for DurableItem, locks approve on evidenceStale, and renders silent subagent_report entries", async () => {
+it("binds acceptance to the current delivery and keeps the note when the snapshot changes", async () => {
   const onSubmitTopicDecision = vi
     .fn()
     .mockResolvedValueOnce({ outcome: "evidenceStale" as const })
@@ -647,31 +683,81 @@ it("renders TopicDecisionSlot for DurableItem, locks approve on evidenceStale, a
   const onRefreshDurableItems = vi.fn();
   const onOpenAgentBeside = vi.fn();
   const topicWithDurableAndSilentReport = makeTopicWithDurableAndSilentReport();
+  const activePrompt = topicWithDurableAndSilentReport.activeBlockingPrompt;
+  if (activePrompt?.kind !== "durable_item") throw new Error("Expected an acceptance request");
+  const oldItem = { ...activePrompt.item, requestId: "old-request", sourceTurnId: "old-turn" };
+  const topicWithSupersededPrompt: TopicUnit = {
+    ...topicWithDurableAndSilentReport,
+    activeBlockingPrompt: { ...activePrompt, item: oldItem },
+    linkedDurableItems: [oldItem, activePrompt.item],
+  };
+  const acceptance = {
+    state: "awaiting_acceptance" as const,
+    decisionItemId: "dur-1",
+    decisionRevision: 2,
+    delivery: {
+      targetServerId: "srv-1",
+      targetAgentId: "lead-ws",
+      turnId: "turn-1",
+      sessionGeneration: "session-1",
+      evidenceId: "conclusion-1",
+      evidenceRevision: 1,
+    },
+  };
+  const current: TopicControlView = {
+    scope: { workspaceId: "ws-1", mainAgentId: "mc-1", topicKey: "task:T-100" },
+    revision: 3,
+    delegations: [],
+    inputs: [],
+    permissions: [],
+    milestones: [],
+    reportCoverage: { revision: 1, required: 1, received: 1, reports: [] },
+    acceptance,
+  };
 
-  render(
-    <TopicThreadCard
-      agentKey="srv-1:mc-1"
-      serverId="srv-1"
-      workspaceId="ws-1"
-      topic={topicWithDurableAndSilentReport}
-      isPaneFocused={false}
-      supportsButlerV1={true}
-      durableItemsOnline={true}
-      durableItemsConfirmed={true}
-      onRefreshDurableItems={onRefreshDurableItems}
-      onSubmitTopicDecision={onSubmitTopicDecision}
-      onAutoMarkRead={vi.fn()}
-      onMarkTopicMode={vi.fn()}
-      onFlushTopicInbox={vi.fn()}
-      onOpenAgentBeside={onOpenAgentBeside}
-      onSubmitDesktopReply={vi.fn(() => true)}
-      onActivateCompactReply={vi.fn()}
-      onConvertToTodo={vi.fn()}
-      onToggleTodoStatus={vi.fn()}
-      onEditTodo={vi.fn()}
-    />,
-  );
+  const observeTestTopic = (control?: TopicControlView): TopicControlObservation | null =>
+    control
+      ? {
+          topics: new Map([[control.scope.topicKey, control]]),
+          access: "write",
+          pending: new Set(),
+          signal: new AbortController().signal,
+        }
+      : null;
+  const renderCard = (controlEnabled: boolean, control?: TopicControlView) => {
+    const observation = observeTestTopic(control);
+    return (
+      <TopicThreadCard
+        agentKey="srv-1:mc-1"
+        serverId="srv-1"
+        workspaceId="ws-1"
+        topic={controlEnabled ? topicWithSupersededPrompt : topicWithDurableAndSilentReport}
+        controlEnabled={controlEnabled}
+        control={control}
+        controlObservation={observation}
+        isPaneFocused={false}
+        supportsButlerV1={true}
+        durableItemsOnline={true}
+        durableItemsConfirmed={true}
+        onRefreshDurableItems={onRefreshDurableItems}
+        onSubmitTopicDecision={onSubmitTopicDecision}
+        onAutoMarkRead={vi.fn()}
+        onMarkTopicMode={vi.fn()}
+        onFlushTopicInbox={vi.fn()}
+        onOpenAgentBeside={onOpenAgentBeside}
+        onSubmitDesktopReply={vi.fn(() => true)}
+        onActivateCompactReply={vi.fn()}
+        onConvertToTodo={vi.fn()}
+        onToggleTodoStatus={vi.fn()}
+        onEditTodo={vi.fn()}
+      />
+    );
+  };
+  const view = render(renderCard(false));
+  const approve = "topic-decision-action-approve-task:T-100";
+  const note = "topic-decision-note-input-task:T-100";
 
+  fireEvent.click(screen.getByTestId("topic-reports-toggle-task:T-100"));
   expect(screen.getByTestId("topic-reply-thread-te-silent").textContent).toContain(
     "Silent report summary.",
   );
@@ -680,11 +766,24 @@ it("renders TopicDecisionSlot for DurableItem, locks approve on evidenceStale, a
     expect.objectContaining({ targetAgentId: "lead-ws" }),
   );
 
-  // Type optional note and approve -> evidenceStale locks approve but preserves draft & allows request_changes.
-  fireEvent.change(screen.getByTestId("topic-decision-note-input-task:T-100"), {
+  fireEvent.change(screen.getByTestId(note), {
     target: { value: "Please rebase first" },
   });
-  fireEvent.click(screen.getByTestId("topic-decision-action-approve-task:T-100"));
+  view.rerender(renderCard(true));
+  expect(screen.queryByTestId(approve)).toBeNull();
+  for (const stale of [
+    { ...acceptance, decisionItemId: "dur-2" },
+    { ...acceptance, decisionRevision: 1 },
+    { ...acceptance, delivery: { ...acceptance.delivery, turnId: "turn-2" } },
+    { ...acceptance, state: "accepted" as const, resolvedAt: "2026-06-01T00:00:00.000Z" },
+  ]) {
+    view.rerender(renderCard(true, { ...current, acceptance: stale }));
+    expect(screen.queryByTestId(approve)).toBeNull();
+  }
+  expect(onSubmitTopicDecision).not.toHaveBeenCalled();
+  view.rerender(renderCard(true, current));
+  expect((screen.getByTestId(note) as HTMLInputElement).value).toBe("Please rebase first");
+  fireEvent.click(screen.getByTestId(approve));
 
   await vi.waitFor(() => {
     expect(screen.getByTestId("topic-decision-refresh-task:T-100")).toBeTruthy();
@@ -702,6 +801,7 @@ it("renders TopicDecisionSlot for DurableItem, locks approve on evidenceStale, a
   });
   expect(onSubmitTopicDecision.mock.calls[1]![0]).toMatchObject({
     resolutionKind: "durable_item",
+    durableItem: { requestId: "dur-1", revision: 2, sourceTurnId: "turn-1" },
     decision: "request_changes",
     note: "Please rebase first",
   });
@@ -1032,7 +1132,383 @@ it("renders attributed user messages inside the target topic card", () => {
     />,
   );
 
+  fireEvent.click(screen.getByTestId(`topic-activity-toggle-${topicWithAttributed.topicKey}`));
   const attributedRow = screen.getByTestId("topic-reply-attributed-attributed:u-follow-1");
   expect(attributedRow.textContent).toContain("Also verify reconnect backoff ceiling");
   expect(attributedRow.textContent).toContain("topicWorkbench.topicStream.mergedMessageLabel");
 });
+
+it("withdraws the permission controls after the host expires this exact request", async () => {
+  const approved = vi.fn().mockResolvedValue({ result: { status: "stale" } });
+  const shared = (): TopicControlPermissionResponseState | null => null;
+  const client = {
+    getWorkspaceTopicPermissionResponseState: shared,
+    observeWorkspaceTopicPermissionResponse: vi.fn(() => () => {}),
+    respondToWorkspaceTopicPermission: approved,
+  } as unknown as DaemonClient;
+  const scope = { workspaceId: "ws", mainAgentId: "main", topicKey: "msg:B", rootMessageId: "B" };
+  const turn = {
+    targetServerId: "host",
+    targetAgentId: "agent",
+    turnId: "run-B",
+    sessionGeneration: "session-B",
+  };
+  const permission: TopicControlPermissionView = {
+    visibility: "actionable",
+    state: "pending",
+    turn,
+    delegationId: "delegation-B",
+    sourceRequestId: "request-B",
+    revision: 4,
+    requestedAt: "2026-11-27T03:00:00Z",
+    request: {
+      id: "request-B",
+      provider: "codex",
+      kind: "tool",
+      name: "Read files",
+      title: "Read files for B",
+    },
+    actions: [{ id: "accept", label: "Allow once", behavior: "allow", scope: "request" }],
+  };
+  const renderProps = { client, scope, permission, refresh: vi.fn(), openSource: vi.fn() };
+  render(<TopicControlPermission {...renderProps} />);
+  fireEvent.click(screen.getByTestId("permission-request-accept"));
+  expect(await screen.findByText("topicWorkbench.control.permissionState.expired")).toBeTruthy();
+  expect(screen.queryByTestId("permission-request-accept")).toBeNull();
+  expect(screen.queryByText("Read files for B")).toBeNull();
+  expect(approved).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      ...scope,
+      ...turn,
+      delegationId: "delegation-B",
+      sourceRequestId: "request-B",
+      actionId: "accept",
+      expectedRevision: 4,
+    }),
+  );
+});
+
+const controlTopic = makeTopic();
+const controlScope = {
+  workspaceId: "ws",
+  mainAgentId: "mc-1",
+  topicKey: controlTopic.topicKey,
+  taskId: controlTopic.taskId,
+  rootMessageId: controlTopic.rootMessageId,
+};
+const controlTurn = {
+  targetServerId: "srv-1",
+  targetAgentId: controlScope.mainAgentId,
+  turnId: "current-turn",
+  sessionGeneration: "current-session",
+};
+const pinnedRef = { ...controlTurn, evidenceId: "pinned-A", evidenceRevision: 4 };
+const controlDelegation = {
+  delegationId: "A",
+  recipient: controlTurn,
+  turn: controlTurn,
+  state: "running" as const,
+};
+const controlCardProps: ComponentProps<typeof TopicThreadCard> = {
+  agentKey: "srv-1:mc-1",
+  topic: controlTopic,
+  isPaneFocused: true,
+  controlEnabled: true,
+  onAutoMarkRead: vi.fn(),
+  onMarkTopicMode: vi.fn(),
+  onFlushTopicInbox: vi.fn(),
+  onOpenAgentBeside: vi.fn(),
+  onSubmitDesktopReply: vi.fn(() => true),
+  onActivateCompactReply: vi.fn(),
+  onConvertToTodo: vi.fn(),
+  onToggleTodoStatus: vi.fn(),
+  onEditTodo: vi.fn(),
+};
+const action: TopicControlPermissionView = {
+  visibility: "actionable",
+  state: "pending",
+  turn: controlTurn,
+  delegationId: "A",
+  sourceRequestId: "request-A",
+  revision: 4,
+  requestedAt: "2026-11-27T03:00:00Z",
+  request: {
+    id: "request-A",
+    provider: "codex",
+    kind: "tool",
+    name: "Read",
+    title: "Private approval A",
+  },
+  actions: [{ id: "accept", label: "Allow once", behavior: "allow", scope: "request" }],
+};
+const controlView: TopicControlView = {
+  scope: controlScope,
+  revision: 4,
+  delegations: [
+    {
+      ...controlDelegation,
+      conclusion: {
+        resultKind: "report_summary",
+        turn: controlTurn,
+        delegationId: "A",
+        evidenceRef: pinnedRef,
+        preview: "Same round summary A",
+        verificationGaps: ["Unverified on device"],
+      },
+    },
+  ],
+  permissions: [action],
+  inputs: [],
+  reportCoverage: { revision: 4, required: 0, received: 0, reports: [] },
+  milestones: [],
+  acceptance: {
+    state: "accepted",
+    decisionItemId: "decision-A",
+    decisionRevision: 1,
+    delivery: pinnedRef,
+    resolvedAt: "2026-11-27T03:00:00Z",
+  },
+};
+
+function makeControlFeed() {
+  type Listener = Parameters<
+    ReturnType<DaemonClient["subscribeWorkspaceTopicControl"]>["subscribe"]
+  >[0];
+  let listener!: Listener;
+  const remote = {
+    workspaceId: controlScope.workspaceId,
+    mainAgentId: controlScope.mainAgentId,
+    subscriptionId: "sub",
+    snapshotEpoch: "ep",
+  };
+  const payload = (revision: number, topics: TopicControlView[] = [controlView]) => {
+    const snapshot: TopicControlSnapshot = { ...remote, revision, topics, nextCursor: null };
+    return { requestId: "list", result: { status: "ok" as const, snapshot } };
+  };
+  const list = vi
+    .fn()
+    .mockResolvedValueOnce(payload(4))
+    .mockResolvedValueOnce(payload(5, [{ ...controlView, revision: 5 }]));
+  const evidencePage = {
+    result: {
+      status: "ok" as const,
+      scope: controlScope,
+      delegationId: "A",
+      evidenceRef: pinnedRef,
+      content: { kind: "body" as const, text: "Pinned evidence body A" },
+      nextCursor: "page-2",
+    },
+  };
+  const evidence = vi.fn().mockResolvedValueOnce(evidencePage);
+  const client = {
+    subscribeWorkspaceTopicControl: () => ({
+      subscribe: (input: Listener) => {
+        listener = input;
+        return vi.fn();
+      },
+      release: vi.fn().mockResolvedValue(undefined),
+    }),
+    listWorkspaceTopicControl: list,
+    getWorkspaceTopicControlEvidence: evidence,
+    resolveWorkspaceTopicControlTarget: vi.fn().mockResolvedValue({ result: { status: "denied" } }),
+    getWorkspaceTopicPermissionResponseState: () => null,
+    observeWorkspaceTopicPermissionResponse: vi.fn(() => () => {}),
+  } as unknown as DaemonClient;
+  return {
+    client,
+    evidence,
+    evidencePage,
+    list,
+    payload,
+    acknowledge: () =>
+      listener.snapshot({ ...remote, revision: 4, active: true, status: "ok", access: "write" }),
+    update: (topicKey: string, revision: number, change: object) =>
+      listener.update({
+        type: "workspace.topic.control.updated",
+        payload: { ...remote, topicKey, revision, change },
+      } as Parameters<Listener["update"]>[0]),
+  };
+}
+
+function ObservedControlCard({ client }: { client: DaemonClient }) {
+  const { view, refresh } = useTopicControlObservation(client, "ws", "mc-1", true);
+  return (
+    <TopicThreadCard
+      {...controlCardProps}
+      controlClient={client}
+      control={matchTopicControl(view?.topics ?? null, controlTopic)}
+      controlObservation={view}
+      refreshControl={refresh}
+    />
+  );
+}
+
+it("keeps A's pinned evidence through B's refresh and clears old reads on lower-revision access changes", async () => {
+  const feed = makeControlFeed();
+  const laterSnapshot = Promise.withResolvers<ReturnType<typeof feed.payload>>();
+  const readOnlySnapshot = Promise.withResolvers<ReturnType<typeof feed.payload>>();
+  const laterEvidence = Promise.withResolvers<typeof feed.evidencePage>();
+  feed.list
+    .mockReturnValueOnce(laterSnapshot.promise)
+    .mockReturnValueOnce(readOnlySnapshot.promise);
+  feed.evidence.mockReturnValueOnce(laterEvidence.promise);
+  render(<ObservedControlCard client={feed.client} />);
+  act(() => feed.acknowledge());
+  expect(await screen.findByText("Same round summary A")).toBeTruthy();
+  expect(screen.getByTestId("topic-conclusions-toggle-task:T-100")).toBeTruthy();
+  expect(screen.queryByText("topicWorkbench.control.currentConclusion")).toBeNull();
+  expect(screen.getByTestId("permission-request-accept")).toBeTruthy();
+  fireEvent.click(screen.getByText("topicWorkbench.control.evidenceVersion"));
+  expect(await screen.findByText("Pinned evidence body A")).toBeTruthy();
+
+  act(() => feed.update("B", 5, { kind: "refresh" }));
+  await waitFor(() => expect(feed.list).toHaveBeenCalledTimes(2));
+  expect(screen.getByText("Pinned evidence body A")).toBeTruthy();
+  expect(feed.evidence).toHaveBeenCalledOnce();
+
+  fireEvent.click(screen.getByText("topicWorkbench.control.loadMore"));
+  expect(feed.evidence).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ...pinnedRef, cursor: "page-2" }),
+  );
+  act(() => feed.update(controlScope.topicKey, 6, { kind: "refresh" }));
+  await act(async () => {
+    feed.update("*", 1, { kind: "access_changed", access: "read_only" });
+    laterSnapshot.resolve(feed.payload(7));
+    laterEvidence.resolve({
+      result: { ...feed.evidencePage.result, content: { kind: "body", text: "Late private page" } },
+    });
+  });
+  expect(screen.queryByTestId("topic-control-evidence-sheet")).toBeNull();
+  expect(screen.queryByTestId("permission-request-accept")).toBeNull();
+  expect(screen.queryByText("Same round summary A")).toBeNull();
+  expect(screen.queryByText("Late private page")).toBeNull();
+
+  await act(async () => readOnlySnapshot.resolve(feed.payload(6)));
+  expect(await screen.findByText("Same round summary A")).toBeTruthy();
+  expect(screen.queryByTestId("permission-request-accept")).toBeNull();
+
+  feed.evidence.mockResolvedValueOnce(feed.evidencePage);
+  fireEvent.click(screen.getByText("topicWorkbench.control.evidenceVersion"));
+  expect(await screen.findByText("Pinned evidence body A")).toBeTruthy();
+  act(() => feed.update("*", 0, { kind: "access_changed", access: "none" }));
+  expect(screen.queryByTestId("topic-control-evidence-sheet")).toBeNull();
+  expect(screen.queryByText("Same round summary A")).toBeNull();
+  expect(feed.list).toHaveBeenCalledTimes(4);
+});
+
+const runningCorrectionView = { ...controlView, permissions: [] };
+const changedCorrectionView = {
+  ...runningCorrectionView,
+  delegations: [{ ...controlDelegation, turn: { ...controlTurn, turnId: "replacement" } }],
+};
+it.each(["confirmed", "changed while confirming"])(
+  "keeps the failed correction and checks the exact queued operation before interrupting when %s",
+  async (scenario) => {
+    const confirm = vi.mocked(confirmDialog);
+    confirm.mockResolvedValueOnce(false);
+    const confirmation = Promise.withResolvers<boolean>();
+    confirm.mockReturnValueOnce(confirmation.promise);
+    const resolve = vi.fn(async ({ intent }: { intent: string }) => ({
+      result: {
+        status: "resolved",
+        scope: controlScope,
+        recipient: controlTurn,
+        turn: controlTurn,
+        delegationId: "A",
+        routeRevision: "verified",
+        allowedIntents: [intent],
+      },
+    }));
+    const admitted = Promise.withResolvers<void>();
+    const send = vi.fn(async (input: { intent: string; clientMessageId: string }) => {
+      if (input.intent === "steer") return { result: { status: "steer_unavailable" } };
+      if (input.intent === "queue") await admitted.promise;
+      return {
+        result: {
+          status: "accepted",
+          receipt: {
+            operationId: "original-queue-operation",
+            clientMessageId: input.clientMessageId,
+            delegationId: "A",
+            recipient: controlTurn,
+            deliveryState: "queued",
+          },
+        },
+      };
+    });
+    const client = {
+      resolveWorkspaceTopicControlTarget: resolve,
+      sendWorkspaceTopicControlInput: send,
+    } as unknown as DaemonClient;
+    const props = { ...controlCardProps, controlClient: client, refreshControl: vi.fn() };
+    const signal = new AbortController().signal;
+    const observation = (pending: boolean): TopicControlObservation => ({
+      access: "write",
+      topics: null,
+      signal,
+      pending: new Set(pending ? [controlScope.topicKey] : []),
+    });
+    const cardWith = (control: TopicControlView, controlObservation: TopicControlObservation) => (
+      <TopicThreadCard {...props} control={control} controlObservation={controlObservation} />
+    );
+    const card = render(cardWith(runningCorrectionView, observation(false)));
+    fireEvent.click(screen.getByText("topicWorkbench.control.steer"));
+    const draft = await screen.findByPlaceholderText(
+      "topicWorkbench.control.correctionPlaceholder",
+    );
+    fireEvent.change(draft, { target: { value: "Check the trace first" } });
+    const sheet = await screen.findByRole("dialog");
+    fireEvent.click(within(sheet).getByRole("button", { name: "topicWorkbench.control.steer" }));
+    const upgrade = await within(sheet).findByText("topicWorkbench.control.queueThenInterrupt");
+    expect(within(sheet).getByText("topicWorkbench.control.queueCorrection")).toBeTruthy();
+    expect(draft).toHaveProperty("value", "Check the trace first");
+
+    await act(async () => fireEvent.click(upgrade));
+    expect(send).toHaveBeenCalledOnce();
+    expect(draft).toHaveProperty("value", "Check the trace first");
+
+    fireEvent.click(upgrade);
+    expect(confirm).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        message: expect.stringMatching(
+          /queueThenInterruptConfirm.*Audit the WebSocket reconnect path.*mc-1.*srv-1.*current-turn/,
+        ),
+      }),
+    );
+    expect(send).toHaveBeenCalledOnce();
+    if (scenario === "changed while confirming") {
+      card.rerender(cardWith(changedCorrectionView, observation(false)));
+      await act(async () => confirmation.resolve(true));
+      expect(send).toHaveBeenCalledOnce();
+      expect(draft).toHaveProperty("value", "Check the trace first");
+    } else {
+      await act(async () => confirmation.resolve(true));
+      expect(send.mock.calls.map(([request]) => request.intent)).toEqual(["steer", "queue"]);
+      card.rerender(cardWith(runningCorrectionView, observation(true)));
+      expect(screen.queryByText("topicWorkbench.control.queueThenInterrupt")).toBeTruthy();
+      await act(async () => admitted.resolve());
+      expect(send.mock.calls.map(([request]) => request.intent)).toEqual([
+        "steer",
+        "queue",
+        "interrupt_confirmed",
+      ]);
+      expect(send).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          ...controlScope,
+          intent: "queue",
+          text: "Check the trace first",
+        }),
+      );
+      expect(send).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          ...controlScope,
+          intent: "interrupt_confirmed",
+          queuedOperationId: "original-queue-operation",
+          expectedTurnId: controlTurn.turnId,
+          expectedSessionGeneration: controlTurn.sessionGeneration,
+        }),
+      );
+    }
+  },
+);

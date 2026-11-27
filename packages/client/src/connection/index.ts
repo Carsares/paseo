@@ -99,11 +99,13 @@ export class ConnectionSubscriptions extends OwnedSubscriptions {
   }
 
   override owns(message: SessionOutboundMessage): boolean {
+    if (message.type === "workspace.topic.control.updated") return super.owns(message);
     return this.legacy ? this.legacy.owns(message) : super.owns(message);
   }
 
   override receive(message: SessionOutboundMessage): void {
-    if (this.legacy) this.legacy.receive(message, (update) => super.receive(update));
+    if (this.legacy && message.type !== "workspace.topic.control.updated")
+      this.legacy.receive(message, (update) => super.receive(update));
     else super.receive(message);
   }
 
@@ -149,6 +151,7 @@ export const DEFAULT_CLIENT_CAPABILITIES = {
   [CLIENT_CAPS.backgroundAgents]: true,
   [CLIENT_CAPS.explicitEventSubscriptions]: true,
   [CLIENT_CAPS.workspaceTopicThreads]: true,
+  [CLIENT_CAPS.workspaceTopicControlV1]: true,
   [CLIENT_CAPS.workspaceTopicReadState]: true,
   [CLIENT_CAPS.workspaceTodos]: true,
   [CLIENT_CAPS.workspaceButlerV1]: true,

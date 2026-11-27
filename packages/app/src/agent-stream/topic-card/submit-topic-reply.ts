@@ -1,3 +1,10 @@
+import type { ComposerAttachment } from "@/attachments/types";
+import { queueVerifiedTopicInput, sameTopicScope } from "./topic-control-actions";
+import {
+  matchTopicControl,
+  observeTopicControl,
+  topicWriteGuard,
+} from "./topic-control-observation";
 import { resolveQuotedTopicRoutingTarget, type QueuedTopicReply } from "@/composer/actions";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
@@ -65,10 +72,12 @@ async function encodeTopicImages(
 async function uploadInlineImagesForTopicReply(
   client: DaemonClient,
   images: ReturnType<typeof splitComposerAttachmentsForSubmit>["images"],
+  control?: TopicReplyControl,
 ) {
   const uploaded = [];
   const encodedImages = await encodeTopicImages(images);
   for (const [i, encoded] of encodedImages.entries()) {
+    assertTopicReplyWritable(control);
     const meta = images[i];
     const ext = encoded.mimeType.split("/")[1] ?? "png";
     const response = await client.uploadFile({
@@ -91,6 +100,7 @@ async function sendLegacyQuotedTopicReply(input: {
   payload: MessagePayload;
   format: ReturnType<typeof resolveComposerAttachmentSubmitFormat>;
   clientMessageId: string;
+  control?: TopicReplyControl;
 }): Promise<boolean> {
   const { client, agentId, activeReplyTopic, payload, format, clientMessageId } = input;
   const topicQuote = createQuoteAttachment({
@@ -106,6 +116,7 @@ async function sendLegacyQuotedTopicReply(input: {
   const quotedText = composePromptTextWithQuotes(payload.text, combinedAttachments);
   const legacyWire = splitComposerAttachmentsForSubmit(combinedAttachments, { format });
   const imagesData = await encodeTopicImages(legacyWire.images);
+  assertTopicReplyWritable(input.control);
   await client.sendAgentMessage(agentId, quotedText, {
     messageId: clientMessageId,
     images: imagesData,
@@ -174,7 +185,7 @@ interface TopicSubmissionIntent {
   clientMessageId: string;
 }
 
-const draftIntents = new Map<string, TopicSubmissionIntent>();
+const draftIntents = new Map<string, Map<string, TopicSubmissionIntent>>();
 const submittingTopicDrafts = new Set<string>();
 
 export function beginTopicComposerDraftSubmit(draftKey: string): () => void {
@@ -188,15 +199,64 @@ export function isTopicComposerDraftSubmitting(draftKey: string): boolean {
   return submittingTopicDrafts.has(draftKey);
 }
 
+export function resolveTopicReplyRoute(
+  target: Pick<ActiveTopicReplyTarget, "routeMode">,
+  text: string,
+) {
+  const trimmed = text.trim();
+  return trimmed.startsWith("@主控") || trimmed.startsWith("@main") ? "main" : target.routeMode;
+}
+
+export function usesHostTopicQueue(
+  target: ActiveTopicReplyTarget | undefined,
+  text: string,
+  attachments: readonly ComposerAttachment[],
+) {
+  return Boolean(
+    target?.control &&
+    !target.decisionContext &&
+    resolveTopicReplyRoute(target, text) !== "main" &&
+    attachments.every(({ kind }) => kind === "image" || kind === "quote"),
+  );
+}
+
+type TopicReplyControl = NonNullable<ActiveTopicReplyTarget["control"]> & {
+  signal?: AbortSignal;
+  canWrite?: () => boolean;
+};
+
+function assertTopicReplyWritable(control?: TopicReplyControl) {
+  if (control?.signal?.aborted || control?.canWrite?.() === false) {
+    throw new Error(i18n.t("topicWorkbench.control.writeUnavailable"));
+  }
+}
+
+function replyRouteIdentity(target: ActiveTopicReplyTarget, routeMode: string) {
+  if (target.decisionContext)
+    return `decision:${target.decisionContext.blockingQuestionGeneration ?? ""}`;
+  if (routeMode === "main" || !target.control) return routeMode;
+  const resolved = target.control.route;
+  if (!resolved) return JSON.stringify(["unverified", target.control.explicitDelegationId]);
+  const { scope, recipient, delegationId } = resolved;
+  return JSON.stringify([
+    "queue",
+    scope.workspaceId,
+    scope.mainAgentId,
+    scope.topicKey,
+    scope.rootMessageId,
+    scope.taskId,
+    delegationId,
+    recipient.targetServerId,
+    recipient.targetAgentId,
+  ]);
+}
+
 function describeTopicSubmission(target: ActiveTopicReplyTarget, payload: MessagePayload) {
   const trimmed = payload.text.trim();
-  const directToMain = trimmed.startsWith("@主控") || trimmed.startsWith("@main");
-  const route = directToMain ? "main" : target.routeMode;
+  const route = resolveTopicReplyRoute(target, trimmed);
   const signature = buildSubmissionSignature(
     trimmed,
-    target.decisionContext
-      ? `decision:${target.decisionContext.blockingQuestionGeneration ?? ""}`
-      : route,
+    replyRouteIdentity(target, route),
     payload.attachments,
   );
   return { route, signature };
@@ -214,17 +274,67 @@ export function rememberTopicSubmission(
   payload: MessagePayload,
 ): string {
   const { signature } = describeTopicSubmission(target, payload);
-  const saved = draftIntents.get(draftKey);
-  if (saved?.signature === signature) return saved.clientMessageId;
+  const intents = draftIntents.get(draftKey) ?? new Map<string, TopicSubmissionIntent>();
+  const saved = intents.get(signature);
+  if (saved) return saved.clientMessageId;
   const clientMessageId = getTopicSubmissionId(target, signature);
-  draftIntents.set(draftKey, { signature, clientMessageId });
+  intents.set(signature, { signature, clientMessageId });
+  // A target switch keeps earlier unconfirmed sends available for reconciliation.
+  if (intents.size > 32) {
+    const oldest = intents.keys().next().value;
+    if (oldest !== undefined) intents.delete(oldest);
+  }
+  draftIntents.set(draftKey, intents);
   return clientMessageId;
 }
 
 export function finishTopicSubmission(draftKey: string, clientMessageId: string) {
-  if (draftIntents.get(draftKey)?.clientMessageId === clientMessageId) {
-    draftIntents.delete(draftKey);
+  const intents = draftIntents.get(draftKey);
+  if (!intents) return;
+  for (const [signature, intent] of intents) {
+    if (intent.clientMessageId === clientMessageId) intents.delete(signature);
   }
+  if (!intents.size) draftIntents.delete(draftKey);
+}
+
+async function submitVerifiedQueueReply(
+  input: Parameters<typeof submitActiveTopicReply>[0],
+  client: DaemonClient | null,
+  wire: ReturnType<typeof splitComposerAttachmentsForSubmit>,
+  text: string,
+  clientMessageId: string,
+) {
+  if (!client) throw new Error(input.disconnectedMessage);
+  const { workspaceId, agentId, activeReplyTopic, control } = input;
+  if (
+    !control?.route ||
+    !sameTopicScope(
+      {
+        workspaceId,
+        mainAgentId: agentId,
+        topicKey: activeReplyTopic.topicKey,
+        taskId: activeReplyTopic.taskId,
+        rootMessageId: activeReplyTopic.rootMessageId,
+      },
+      control.route.scope,
+    )
+  ) {
+    throw new Error(i18n.t("topicWorkbench.control.targetChanged"));
+  }
+  if (wire.attachments.length > 0) throw new Error(i18n.t("topicWorkbench.control.filesNeedMain"));
+  const images = await encodeTopicImages(wire.images);
+  if (images.length > 4 || images.some((image) => image.data.length > 2 * 1024 * 1024)) {
+    throw new Error(i18n.t("topicWorkbench.control.imagesTooLarge"));
+  }
+  assertTopicReplyWritable(control);
+  await queueVerifiedTopicInput(
+    client,
+    control.route,
+    { clientMessageId, text, images: images.length ? images : undefined },
+    control.explicitDelegationId,
+    control.signal,
+  );
+  return true;
 }
 
 export async function submitActiveTopicReply(input: {
@@ -238,10 +348,12 @@ export async function submitActiveTopicReply(input: {
   supportsButlerV1?: boolean;
   supportsForgeAttachments: boolean;
   disconnectedMessage: string;
+  control?: TopicReplyControl;
   /** Persists the allocated idempotency key on the active draft intent so retries reuse it. */
   onPersistSubmissionIntent?: (signature: string, clientMessageId: string) => void;
   clientMessageId?: string;
 }): Promise<boolean> {
+  assertTopicReplyWritable(input.control);
   const {
     queryClient,
     serverId,
@@ -263,7 +375,7 @@ export async function submitActiveTopicReply(input: {
   }
 
   const { route: effectiveRouteMode, signature } = describeTopicSubmission(
-    activeReplyTopic,
+    input.control ? { ...activeReplyTopic, control: input.control } : activeReplyTopic,
     payload,
   );
   const clientMessageId =
@@ -286,6 +398,10 @@ export async function submitActiveTopicReply(input: {
   const runtimeSnapshot = getHostRuntimeStore().getSnapshot(serverId);
   const client = runtimeSnapshot?.connectionStatus === "online" ? runtimeSnapshot.client : null;
 
+  if (input.control && effectiveRouteMode !== "main") {
+    return submitVerifiedQueueReply(input, client, baseWire, composedText, clientMessageId);
+  }
+
   if (!supportsTopicThreads) {
     if (!client) throw new Error(disconnectedMessage);
     return sendLegacyQuotedTopicReply({
@@ -295,16 +411,18 @@ export async function submitActiveTopicReply(input: {
       payload,
       format,
       clientMessageId,
+      control: input.control,
     });
   }
 
   const attachmentsToSend = [...baseWire.attachments];
   if (baseWire.images.length > 0) {
     if (!client) throw new Error(disconnectedMessage);
-    const uploaded = await uploadInlineImagesForTopicReply(client, baseWire.images);
+    const uploaded = await uploadInlineImagesForTopicReply(client, baseWire.images, input.control);
     attachmentsToSend.push(...uploaded);
   }
 
+  assertTopicReplyWritable(input.control);
   await replyToWorkspaceTopic({
     queryClient,
     serverId,
@@ -398,11 +516,38 @@ export async function deliverQueuedTopicReply(input: {
   const { topicReply, ...scope } = input;
   const { serverId, agentId, payload } = scope;
   const { target, workspaceId, clientMessageId } = topicReply;
+  const online = getHostRuntimeStore().getSnapshot(serverId);
+  const client = online?.connectionStatus === "online" ? online.client : null;
+  let watcher: ReturnType<typeof observeTopicControl> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    let control: TopicReplyControl | undefined;
+    if (target.control || client?.supportsWorkspaceTopicControl?.()) {
+      if (!client) throw new Error(i18n.t("workspace.terminal.hostDisconnected"));
+      // Queue entries retain a recipient choice, never permission to write.
+      control = await new Promise<TopicReplyControl>((resolve, reject) => {
+        const deny = () => reject(new Error(i18n.t("topicWorkbench.control.writeUnavailable")));
+        timer = setTimeout(deny, 10_000);
+        watcher = observeTopicControl(client, { workspaceId, mainAgentId: agentId }, (view) => {
+          if (view.access !== "write") {
+            deny();
+            return;
+          }
+          if (!view.topics) return;
+          const canWrite = topicWriteGuard(true, view, matchTopicControl(view.topics, target));
+          if (!canWrite()) {
+            deny();
+            return;
+          }
+          resolve({ ...(target.control ?? { route: null }), canWrite, signal: view.signal });
+        });
+      });
+    }
     const sent = await submitActiveTopicReply({
       ...scope,
       workspaceId,
       activeReplyTopic: target,
+      control,
       clientMessageId,
       disconnectedMessage: i18n.t("workspace.terminal.hostDisconnected"),
     });
@@ -441,5 +586,8 @@ export async function deliverQueuedTopicReply(input: {
       .getState()
       .add(buildDecisionRecoveryScope(serverId, workspaceId, agentId), recovered);
     return "recovered" as const;
+  } finally {
+    clearTimeout(timer);
+    watcher?.stop();
   }
 }

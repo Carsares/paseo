@@ -61,6 +61,7 @@ export const CLIENT_CAPS = {
   // CLIs and connected hosts send an explicit steer for every default agent send.
   agentActiveTurnBehaviors: "agent_active_turn_behaviors",
   workspaceTopicThreads: "workspace_topic_threads",
+  workspaceTopicControlV1: "workspace_topic_control_v1",
   workspaceTopicReadState: "workspace_topic_read_state",
   workspaceTodos: "workspace_todos",
   workspaceButlerV1: "workspace_butler_v1",

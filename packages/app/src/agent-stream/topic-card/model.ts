@@ -1,3 +1,4 @@
+import type { TopicControlView } from "@getpaseo/protocol/topic-control";
 import type { MessageImageAttachment } from "@getpaseo/protocol/agent-types";
 import type {
   PendingSubagentInboxItem,
@@ -144,7 +145,78 @@ type TopicMainReply = (
   timestampMs: number;
   isUnread: boolean;
   item: AssistantMessageItem;
+  cardTurnKey?: string;
 };
+
+function topicReplyTurnKey(reply: TopicMainReply) {
+  return reply.item.turnId ?? reply.cardTurnKey ?? reply.id;
+}
+
+export function classifyTopicCardReplies(
+  replies: readonly TopicReplyItem[],
+  streamingId?: string,
+  suppressedTurnId?: string,
+  control?: TopicControlView,
+  serverId?: string,
+  controlEnabled = Boolean(control),
+) {
+  const latestByTurn = new Map<string, TopicMainReply>();
+  for (const reply of replies) {
+    if (reply.kind === "main_conclusion" || reply.kind === "main_progress") {
+      latestByTurn.set(topicReplyTurnKey(reply), reply);
+    }
+  }
+  const currentTurn = replies.findLast(
+    (reply) => reply.kind === "main_conclusion" || reply.kind === "main_progress",
+  );
+  const conclusions: Extract<TopicMainReply, { kind: "main_conclusion" }>[] = [];
+  const reports: TopicReplyItem[] = [];
+  const activity: TopicReplyItem[] = [];
+  const reportSection = controlEnabled ? activity : reports;
+  const shownReportSources = new Set(
+    control?.reportCoverage.reports.flatMap((report) => {
+      const { recipient } = report;
+      const source = "sourceMessageId" in report ? report.sourceMessageId : undefined;
+      return recipient && typeof source === "string" && source
+        ? [reportSourceKey(recipient.targetServerId, recipient.targetAgentId, source)]
+        : [];
+    }),
+  );
+  for (const reply of replies) {
+    if (
+      reply.kind === "main_conclusion" &&
+      latestByTurn.get(topicReplyTurnKey(reply)) === reply &&
+      reply.item.id !== streamingId &&
+      (!suppressedTurnId || reply.item.turnId !== suppressedTurnId) &&
+      !reply.item.turnCanceled &&
+      reply.text.trim()
+    ) {
+      conclusions.push(reply);
+    } else if (
+      reply.kind === "subagent_report" ||
+      (reply.kind === "thread_entry" && reply.entry.origin === "subagent_report")
+    ) {
+      const source = rawReportSourceKey(reply, serverId);
+      if (!shownReportSources.has(source)) reportSection.push(reply);
+    } else {
+      activity.push(reply);
+    }
+  }
+  return { conclusions, reports, activity, currentTurn };
+}
+
+function reportSourceKey(serverId?: string, agentId?: string, messageId?: string) {
+  return JSON.stringify([serverId, agentId, messageId]);
+}
+
+function rawReportSourceKey(
+  reply: Extract<TopicReplyItem, { kind: "subagent_report" | "thread_entry" }>,
+  serverId?: string,
+) {
+  return reply.kind === "subagent_report"
+    ? reportSourceKey(reply.senderServerId ?? serverId, reply.senderId, reply.reportMessageId)
+    : reportSourceKey(serverId, reply.entry.authorAgentId, reply.entry.sourceMessageId);
+}
 
 export interface TopicRetryCandidate {
   text: string;
@@ -266,7 +338,6 @@ export interface ProjectTopicUnitsInput {
   pendingInboxItems?: readonly PendingSubagentInboxItem[];
   todos?: readonly WorkspaceTodoItem[];
   durableItems?: readonly WorkspaceDurableItem[];
-  pendingPermissions?: readonly PendingPermission[];
   readSnapshot?: WorkspaceTopicReadSnapshot | null;
   legacyReadScope?: TopicInboxReadScope;
   isTurnActive?: boolean;
@@ -683,8 +754,7 @@ function findUnitByRootFallback(
 ): MutableTopicUnit | undefined {
   if (!rootId) return undefined;
   const units = state.unitsByRootMessageId.get(rootId);
-  if (!units || units.length === 0) return undefined;
-  return units.find((unit) => !unit.taskId) ?? units[0];
+  return units?.length === 1 ? units[0] : undefined;
 }
 
 /**
@@ -1496,6 +1566,33 @@ function readTopicReport(item: StreamItem): TopicReport | undefined {
   }
 }
 
+function matchReportHint(state: TopicBuilderState, hint: TopicUnmatchedRef) {
+  const taskId = extractHintTaskId(hint);
+  const rootId = extractHintRootId(hint);
+  const target = findMatchingTopic(state, hint);
+  if (
+    !target ||
+    (taskId && target.taskId !== taskId) ||
+    (rootId && target.rootMessageId !== rootId)
+  )
+    return;
+  if (hint.topicKey && !reportTopicKeyMatches(hint.topicKey, target)) return;
+  if (taskId) return target;
+  if (!rootId || hasUniqueReportRoot(state, rootId)) return target;
+}
+
+function hasUniqueReportRoot(state: TopicBuilderState, rootId: string) {
+  // Tasks are known before timeline ingestion has created all of the sibling cards.
+  return (
+    (state.tasksByRootMessageId.get(rootId)?.length ?? 0) <= 1 &&
+    (state.unitsByRootMessageId.get(rootId)?.length ?? 0) <= 1
+  );
+}
+
+function reportTopicKeyMatches(topicKey: string, target: MutableTopicUnit) {
+  return topicKey === target.topicKey || topicKey === `msg:${target.rootMessageId}`;
+}
+
 function matchTopicReport(state: TopicBuilderState, report: TopicReport, recordUnmatched = true) {
   const { sender, hint } = report;
   const reportMessageId = localReportId(
@@ -1519,12 +1616,12 @@ function matchTopicReport(state: TopicBuilderState, report: TopicReport, recordU
       !matched ||
       (hint.rootMessageId && hint.rootMessageId !== dispatch.rootMessageId) ||
       (hint.taskId && hint.taskId !== dispatch.taskId) ||
-      (hint.topicKey && findMatchingTopic(state, hint) !== matched)
+      (hint.topicKey && !reportTopicKeyMatches(hint.topicKey, matched))
     )
       return;
     return { matched, reportMessageId, exactDispatch: true };
   }
-  const matched = findMatchingTopic(state, hint);
+  const matched = matchReportHint(state, hint);
   if (!matched) {
     if (recordUnmatched) recordUnmatchedRef(state, hint);
     return;
@@ -1621,6 +1718,7 @@ function ingestTopicReport(
 }
 
 interface TopicTurn {
+  cardTurnKey: string;
   reportOnly: boolean;
   reportTopic?: MutableTopicUnit;
   hasAuthoritativeStamp: boolean;
@@ -1639,13 +1737,7 @@ function uniqueReportTopic(
   state: TopicBuilderState,
   report: TopicReport,
 ): MutableTopicUnit | undefined {
-  const match = matchTopicReport(state, report, false);
-  if (!match) return;
-  const { hint } = report;
-  if (match.exactDispatch || extractHintTaskId(hint)) return match.matched;
-  const rootId = extractHintRootId(hint);
-  if (!rootId || (state.unitsByRootMessageId.get(rootId)?.length ?? 0) <= 1) return match.matched;
-  if (hint.topicKey && state.byTopicKey.get(hint.topicKey) === match.matched) return match.matched;
+  return matchTopicReport(state, report, false)?.matched;
 }
 
 function startTopicTurn(
@@ -1684,6 +1776,7 @@ function startTopicTurn(
 
   const reportOnly = startedByReport && !humanInput;
   return {
+    cardTurnKey: items[first]!.id,
     reportOnly,
     reportTopic: reportOnly && !ambiguous ? reportTopic : undefined,
     hasAuthoritativeStamp,
@@ -1761,6 +1854,7 @@ function ingestMainReply(
     timestampMs,
     isUnread: false,
     item,
+    cardTurnKey: turn.cardTurnKey,
   };
   if (reply.kind === "main_conclusion") {
     turn.hasConclusion = true;
@@ -1891,6 +1985,13 @@ function unitHasParticipant(unit: MutableTopicUnit, agentId: string): boolean {
   return Boolean(unit.task?.participants.some((participant) => participant.agentId === agentId));
 }
 
+function matchHistoricalUserFollowup(state: TopicBuilderState, entry: TopicThreadEntry) {
+  if (entry.role !== "user_followup" || entry.taskId || !entry.rootMessageId) return;
+  if (entry.topicKey !== `msg:${entry.rootMessageId}`) return;
+  // Preserve the existing placement of a user's pre-split follow-up. It cannot authorize a report.
+  return state.unitsByRootMessageId.get(entry.rootMessageId)?.[0];
+}
+
 function attachThreadEntries(state: TopicBuilderState, entries: readonly TopicThreadEntry[]): void {
   for (const entry of entries) {
     // Only hide the thread copy when its timeline copy was actually assigned to a topic.
@@ -1902,11 +2003,10 @@ function attachThreadEntries(state: TopicBuilderState, entries: readonly TopicTh
       continue;
     }
 
-    const target = findMatchingTopic(state, {
-      topicKey: entry.topicKey,
-      taskId: entry.taskId,
-      rootMessageId: entry.rootMessageId,
-    });
+    const target =
+      entry.origin === "subagent_report"
+        ? matchReportHint(state, entry)
+        : (findMatchingTopic(state, entry) ?? matchHistoricalUserFollowup(state, entry));
     if (!target) {
       recordUnmatchedRef(state, {
         topicKey: entry.topicKey,
@@ -1951,9 +2051,7 @@ function attachPendingInboxItems(
       )
     )
       continue;
-    const target = hasExplicitRef
-      ? findMatchingTopic(state, inboxItem)
-      : (state.activeTopic ?? state.topics.findLast((unit) => !unit.redirectedTargetUnit));
+    const target = hasExplicitRef ? matchReportHint(state, inboxItem) : undefined;
     if (target) {
       target.pendingInboxItems.push(inboxItem);
     } else if (hasExplicitRef) {
@@ -2009,14 +2107,6 @@ function attachExternalCollections(state: TopicBuilderState, input: ProjectTopic
   attachPendingInboxItems(state, input.pendingInboxItems ?? []);
   attachLinkedTodos(state, input.todos ?? []);
   attachDurableItems(state, input.durableItems ?? []);
-
-  for (const perm of input.pendingPermissions ?? []) {
-    const target =
-      state.topics.findLast(
-        (unit) => !unit.redirectedTargetUnit && unitHasParticipant(unit, perm.agentId),
-      ) ?? state.topics.findLast((unit) => !unit.redirectedTargetUnit);
-    if (target) target.linkedPermissions.push(perm);
-  }
 }
 
 function isManuallyUnreadReply(

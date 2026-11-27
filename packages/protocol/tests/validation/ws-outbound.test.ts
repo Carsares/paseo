@@ -1012,3 +1012,294 @@ it("accepts omitted RPC output so the receiving client can apply schema defaults
   const message = { type: "plugin.rpc.invoke.response", payload: { requestId: "default-output" } };
   expect(PluginRpcInvokeResponseSchema.safeParse(message).success).toBe(true);
 });
+
+describe("generated workspace topic control validators", () => {
+  const scope = { workspaceId: "workspace", mainAgentId: "main" };
+  const turnA = {
+    targetServerId: "host",
+    targetAgentId: "specialist",
+    sessionGeneration: "generation",
+    turnId: "a",
+  };
+  const turnB = { ...turnA, turnId: "b" };
+  const evidence = { ...turnA, evidenceId: "deliverable-a", evidenceRevision: 4 };
+  const now = "2026-11-27T00:00:00.000Z";
+  const topic = {
+    scope: { ...scope, topicKey: "task:a" },
+    revision: 5,
+    inputs: [],
+    milestones: [],
+    permissions: [],
+    delegations: [
+      {
+        delegationId: "a",
+        recipient: { targetServerId: "host", targetAgentId: "specialist" },
+        state: "completed",
+        turn: turnA,
+        conclusion: {
+          resultKind: "final_body",
+          delegationId: "a",
+          turn: turnA,
+          evidenceRef: evidence,
+          preview: "Desktop verified",
+          verificationGaps: ["Mobile"],
+        },
+      },
+    ],
+    reportCoverage: {
+      revision: 1,
+      required: 2,
+      received: 1,
+      reports: [
+        { delegationId: "a", state: "received", evidenceRef: evidence },
+        {
+          delegationId: "b",
+          recipient: { targetServerId: "host", targetAgentId: "required-reporter" },
+          state: "pending",
+        },
+      ],
+    },
+    acceptance: {
+      state: "awaiting_acceptance",
+      decisionItemId: "accept-a",
+      decisionRevision: 1,
+      delivery: evidence,
+    },
+  };
+  const permission = {
+    delegationId: "b",
+    turn: turnB,
+    sourceRequestId: "original-permission-b",
+    revision: 1,
+    requestedAt: now,
+    state: "pending",
+  };
+  const list = (view: unknown, snapshotFields?: object, topicFields?: object) => ({
+    type: "session",
+    message: {
+      type: "workspace.topic.control.list.response",
+      payload: {
+        requestId: "list",
+        result: {
+          status: "ok",
+          snapshot: {
+            ...scope,
+            snapshotEpoch: "epoch",
+            revision: 7,
+            nextCursor: null,
+            ...snapshotFields,
+            topics: [
+              { ...topic, ...topicFields },
+              {
+                ...topic,
+                scope: { ...scope, topicKey: "task:b" },
+                delegations: [],
+                reportCoverage: { revision: 1, required: 1, received: 0, reports: [] },
+                acceptance: { state: "not_requested" },
+                permissions: [view],
+              },
+            ],
+          },
+        },
+      },
+    },
+  });
+
+  it("validates the optional specialist delivery and its originating Main Control turn", () => {
+    const view = { ...permission, visibility: "status_only" };
+    const delivery = {
+      mainTurn: { ...turnA, targetAgentId: "main", turnId: "main-turn" },
+      delegationId: "a",
+      turn: turnA,
+      conclusion: topic.delegations[0]!.conclusion,
+    };
+    const response = list(view, undefined, { currentSpecialistDelivery: delivery });
+    expect(validateWSOutboundMessage(response)).toEqual({ success: true, data: response });
+    expect(
+      validateWSOutboundMessage(
+        list(view, undefined, {
+          currentSpecialistDelivery: {
+            ...delivery,
+            mainTurn: { ...delivery.mainTurn, sessionGeneration: "" },
+          },
+        }),
+      ).success,
+    ).toBe(false);
+  });
+
+  it("validates the bounded source-only unlocated approval snapshot", () => {
+    const view = { ...permission, visibility: "status_only" };
+    const source = {
+      targetServerId: "host",
+      targetAgentId: "specialist",
+      sourceRequestId: "request",
+    };
+    const response = list(view, { unlocatedPermissions: [source] });
+    expect(validateWSOutboundMessage(response)).toEqual({ success: true, data: response });
+    expect(
+      validateWSOutboundMessage(
+        list(view, { unlocatedPermissions: [{ ...source, targetServerId: "" }] }),
+      ).success,
+    ).toBe(false);
+    expect(
+      validateWSOutboundMessage(list(view, { unlocatedPermissions: Array(33).fill(source) }))
+        .success,
+    ).toBe(false);
+  });
+
+  it("validates separate A/B records and strips no type-relevant data from the fixed delivery", () => {
+    const response = list({ ...permission, visibility: "status_only" });
+    expect(validateWSOutboundMessage(response)).toEqual({ success: true, data: response });
+    const actionable = {
+      ...permission,
+      visibility: "actionable",
+      request: { id: permission.sourceRequestId, provider: "codex", kind: "tool", name: "read" },
+      actions: [{ id: "once", label: "Approve once", behavior: "allow", scope: "request" }],
+    };
+    expect(validateWSOutboundMessage(list(actionable)).success).toBe(true);
+    expect(
+      validateWSOutboundMessage(list({ ...actionable, visibility: "status_only" })).success,
+    ).toBe(false);
+    expect(
+      validateWSOutboundMessage(
+        list({
+          ...actionable,
+          actions: [{ ...actionable.actions[0], scope: "session" }],
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      validateWSOutboundMessage(
+        list({
+          ...actionable,
+          request: { ...actionable.request, metadata: { providerInternalId: "private-id" } },
+        }),
+      ).success,
+    ).toBe(false);
+  });
+
+  it.each([
+    ["list", { status: "stale_cursor" }],
+    ["target.resolve", { status: "target_changed" }],
+    ["input", { status: "steer_unavailable" }],
+    ["stop", { status: "stale" }],
+    ["withdraw", { status: "unknown" }],
+    ["evidence.get", { status: "unavailable" }],
+    [
+      "permission.respond",
+      { status: "already_resolved", revision: 2, decision: "allow", resolvedAt: now },
+    ],
+    [
+      "subscription.set",
+      {
+        status: "ok",
+        ...scope,
+        subscriptionId: "source-sub",
+        active: true,
+        snapshotEpoch: "epoch",
+        revision: 7,
+      },
+    ],
+  ])("dispatches its own generated validator for %s", (operation, result) => {
+    const response = {
+      type: "session",
+      message: {
+        type: `workspace.topic.control.${operation}.response`,
+        payload: { requestId: "request", result },
+      },
+    };
+    expect(validateWSOutboundMessage(response).success).toBe(true);
+    expect(
+      validateWSOutboundMessage({
+        ...response,
+        message: {
+          ...response.message,
+          payload: { requestId: "request", result: { status: "invalid" } },
+        },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("checks access changes through the generated WebSocket boundary", () => {
+    const parse = (topicKey: string, change: object) =>
+      validateWSOutboundMessage({
+        type: "session",
+        message: {
+          type: "workspace.topic.control.updated",
+          payload: {
+            ...scope,
+            subscriptionId: "own-sub",
+            snapshotEpoch: "epoch",
+            revision: 0,
+            topicKey,
+            change,
+          },
+        },
+      });
+    for (const access of ["none", "read_only", "write"]) {
+      expect(parse("*", { kind: "access_changed", access }).success).toBe(true);
+    }
+    expect(parse("*", { kind: "access_changed", access: "invalid" }).success).toBe(false);
+    expect(parse("task:b", { kind: "access_changed", access: "none" }).success).toBe(false);
+    expect(parse("*", { kind: "refresh" }).success).toBe(false);
+    expect(
+      parse("*", { kind: "access_changed", access: "read_only", sourceRequestIds: ["private"] })
+        .success,
+    ).toBe(false);
+  });
+
+  it.each([undefined, "read_only", "write", "none", "owner"])(
+    "validates optional acknowledged access %s",
+    (access) => {
+      const response = {
+        type: "session",
+        message: {
+          type: "workspace.topic.control.subscription.set.response",
+          payload: {
+            requestId: "subscribe",
+            result: {
+              status: "ok",
+              ...scope,
+              subscriptionId: "own-sub",
+              active: true,
+              snapshotEpoch: "epoch",
+              revision: 1,
+              ...(access === undefined ? {} : { access }),
+            },
+          },
+        },
+      };
+      const parsed = validateWSOutboundMessage(response);
+      if (access === "none" || access === "owner") expect(parsed.success).toBe(false);
+      else expect(parsed).toEqual({ success: true, data: response });
+    },
+  );
+
+  it("validates update references and accepts fields added by future hosts", () => {
+    const updated = {
+      type: "session",
+      message: {
+        type: "workspace.topic.control.updated",
+        payload: {
+          ...scope,
+          subscriptionId: "own-sub",
+          snapshotEpoch: "epoch",
+          revision: 8,
+          topicKey: "task:b",
+          change: { kind: "refresh", sourceRequestIds: [permission.sourceRequestId] },
+          futureOptional: true,
+        },
+      },
+    };
+    expect(validateWSOutboundMessage(updated).success).toBe(true);
+    expect(
+      validateWSOutboundMessage({
+        ...updated,
+        message: {
+          ...updated.message,
+          payload: { ...updated.message.payload, subscriptionId: "" },
+        },
+      }).success,
+    ).toBe(false);
+  });
+});

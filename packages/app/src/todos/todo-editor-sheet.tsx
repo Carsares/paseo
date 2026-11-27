@@ -11,6 +11,12 @@ import {
 } from "@/components/adaptive-modal-sheet";
 import { Button } from "@/components/ui/button";
 import { PressHighlight } from "@/components/ui/press-highlight";
+import {
+  matchTopicControl,
+  topicWriteGuard,
+  useTopicControlObservation,
+} from "@/agent-stream/topic-card/topic-control-observation";
+import { useHostRuntimeClient, useHostRuntimeIsConnected } from "@/runtime/host-runtime";
 import { useHostFeature } from "@/runtime/host-features";
 import { useTopicStreamViewStore, type TodoEditorRequest } from "@/stores/topic-stream-view-store";
 import type { Theme } from "@/styles/theme";
@@ -217,6 +223,27 @@ export const TodoEditorSheet = memo(function TodoEditorSheet() {
   return request ? <TodoEditorForm request={request} /> : null;
 });
 
+function useTodoEditorWriteGuard(request: TodoEditorRequest) {
+  const { serverId, workspaceId, topicWriteScope: topicScope } = request;
+  const client = useHostRuntimeClient(serverId);
+  const online = useHostRuntimeIsConnected(serverId);
+  const { view: topicAuthority } = useTopicControlObservation(
+    client,
+    workspaceId,
+    topicScope?.mainAgentId ?? "",
+    online && Boolean(topicScope),
+  );
+  return useMemo(
+    () =>
+      topicWriteGuard(
+        Boolean(topicScope),
+        topicAuthority,
+        topicScope ? matchTopicControl(topicAuthority?.topics ?? null, topicScope) : undefined,
+      ),
+    [topicAuthority, topicScope],
+  );
+}
+
 function TodoEditorForm({ request }: { request: TodoEditorRequest }) {
   const { t, i18n } = useTranslation();
   const { serverId, workspaceId, existingTodo } = request;
@@ -224,6 +251,8 @@ function TodoEditorForm({ request }: { request: TodoEditorRequest }) {
     const state = useTopicStreamViewStore.getState();
     if (state.todoEditorRequest === request) state.closeTodoEditor();
   }, [request]);
+  const canWrite = useTodoEditorWriteGuard(request);
+  const mayEdit = canWrite();
   const supportsTodos = useHostFeature(serverId, "workspaceTodos");
   const upsertMutation = useUpsertWorkspaceTodo(serverId);
   const deleteMutation = useDeleteWorkspaceTodo(serverId);
@@ -319,7 +348,7 @@ function TodoEditorForm({ request }: { request: TodoEditorRequest }) {
   }, []);
 
   const handleSave = useCallback(async () => {
-    if (!supportsTodos) return;
+    if (!supportsTodos || !canWrite()) return;
     const trimmedTitle = title.trim();
     if (!trimmedTitle) return;
 
@@ -342,6 +371,7 @@ function TodoEditorForm({ request }: { request: TodoEditorRequest }) {
     setErrorText(null);
     try {
       await upsertMutation.mutateAsync({
+        canWrite,
         workspaceId,
         ...(request.existingTodo
           ? {
@@ -362,6 +392,7 @@ function TodoEditorForm({ request }: { request: TodoEditorRequest }) {
       }
     }
   }, [
+    canWrite,
     checklist,
     closeTodoEditor,
     customDueText,
@@ -381,10 +412,11 @@ function TodoEditorForm({ request }: { request: TodoEditorRequest }) {
   ]);
 
   const handleDelete = useCallback(async () => {
-    if (!request.existingTodo) return;
+    if (!request.existingTodo || !canWrite()) return;
     setErrorText(null);
     try {
       await deleteMutation.mutateAsync({
+        canWrite,
         workspaceId,
         todoId: request.existingTodo.todoId,
       });
@@ -394,7 +426,7 @@ function TodoEditorForm({ request }: { request: TodoEditorRequest }) {
         setErrorText(err instanceof Error ? err.message : String(err));
       }
     }
-  }, [closeTodoEditor, deleteMutation, request, workspaceId]);
+  }, [canWrite, closeTodoEditor, deleteMutation, request, workspaceId]);
 
   const handleSavePress = useCallback(() => {
     void handleSave();
@@ -421,7 +453,7 @@ function TodoEditorForm({ request }: { request: TodoEditorRequest }) {
 
   const isSaveDisabled = upsertMutation.isPending || title.trim().length === 0;
   const footer = useMemo(() => {
-    if (!supportsTodos) {
+    if (!supportsTodos || !mayEdit) {
       return (
         <View style={styles.footerRight}>
           <Button size="sm" variant="secondary" onPress={closeTodoEditor}>
@@ -468,6 +500,7 @@ function TodoEditorForm({ request }: { request: TodoEditorRequest }) {
     handleSavePress,
     isEditing,
     isSaveDisabled,
+    mayEdit,
     supportsTodos,
     t,
   ]);
@@ -481,9 +514,18 @@ function TodoEditorForm({ request }: { request: TodoEditorRequest }) {
       desktopMaxWidth={480}
       testID="todo-editor-sheet"
     >
-      {!supportsTodos ? (
-        <View style={styles.upgradeNotice} testID="todo-editor-upgrade-host">
-          <Text style={styles.upgradeText}>{t("topicWorkbench.todos.upgradeHost")}</Text>
+      {!supportsTodos || !mayEdit ? (
+        <View
+          style={styles.upgradeNotice}
+          testID={supportsTodos ? undefined : "todo-editor-upgrade-host"}
+        >
+          <Text style={styles.upgradeText} accessibilityLiveRegion="polite">
+            {t(
+              supportsTodos
+                ? "topicWorkbench.control.writeUnavailable"
+                : "topicWorkbench.todos.upgradeHost",
+            )}
+          </Text>
         </View>
       ) : (
         <View style={styles.formBody}>
@@ -532,7 +574,7 @@ function TodoEditorForm({ request }: { request: TodoEditorRequest }) {
             ))}
             <View style={styles.checklistAddRow}>
               <AdaptiveTextInput
-                initialValue=""
+                initialValue={newStepText}
                 resetKey={stepResetKey}
                 onChangeText={setNewStepText}
                 placeholder={t("topicWorkbench.todos.checklistAddPlaceholder")}

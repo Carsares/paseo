@@ -1,7 +1,26 @@
+import {
+  topicPermissions,
+  topicWriteGuard,
+  type TopicControlObservation,
+} from "./topic-control-observation";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import type {
+  TopicControlPermissionView,
+  TopicControlView,
+} from "@getpaseo/protocol/topic-control";
+import { buildTopicControlSelectionKey } from "@/stores/topic-stream-view-store";
+import { useVerifiedTopicRoute, type ResolvedTopicRoute } from "./topic-control-actions";
+import { selectTopicCardConclusion, TopicControlDetails } from "./topic-control-details";
+import { TopicControlOperations } from "./topic-control-operations";
+import { TopicControlPermission } from "./topic-control-permission";
 import type { ComposerAttachment } from "@/attachments/types";
 import { createQuoteAttachment, type QuoteComposerAttachment } from "@/attachments/quote";
 import { QuoteTopicProvider, type ComposerQuote } from "@/assistant-selection-copy/composer-quote";
-import type { TopicRetryCandidate } from "./model";
+import {
+  canDecideDurableItemInTopic,
+  classifyTopicCardReplies,
+  type TopicRetryCandidate,
+} from "./model";
 import type {
   TopicReplyRouteMode,
   WorkspaceDurableItem,
@@ -23,7 +42,8 @@ import {
   RotateCcw,
   Square,
 } from "lucide-react-native";
-import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState, type ReactNode } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useTranslation } from "react-i18next";
 import { Text, View, type LayoutChangeEvent } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -44,8 +64,15 @@ import {
 import type { Theme } from "@/styles/theme";
 import { formatTodoDueTimestamp, isTodoOverdue } from "@/todos/model";
 import { useDisclosureHold } from "../disclosure";
+import { extractSubagentPreviewText } from "../reply-quote";
 import { HoverEnvelope } from "./hover-envelope";
-import type { TopicLifecycleStatus, TopicRedirectTarget, TopicReplyItem, TopicUnit } from "./model";
+import type {
+  TopicBlockingPrompt,
+  TopicLifecycleStatus,
+  TopicRedirectTarget,
+  TopicReplyItem,
+  TopicUnit,
+} from "./model";
 import { TopicConflictBanner } from "./topic-conflict-banner";
 import {
   TopicDecisionSlot,
@@ -308,7 +335,7 @@ const TopicCardHeader = memo(function TopicCardHeader({
   topic: TopicUnit;
   onOpenLeadBeside: () => void;
   onToggleReadMode: () => void;
-  onConvertPromptToTodo: () => void;
+  onConvertPromptToTodo?: () => void;
 }) {
   const { t } = useTranslation();
   const isCompact = useIsCompactFormFactor();
@@ -375,13 +402,15 @@ const TopicCardHeader = memo(function TopicCardHeader({
                     : "topicWorkbench.topicStream.markUnread",
                 )}
               </DropdownMenuItem>
-              <DropdownMenuItem
-                leading={CHECK_SQUARE_ICON}
-                onSelect={onConvertPromptToTodo}
-                testID={`topic-card-convert-todo-${topic.topicKey}`}
-              >
-                {t("topicWorkbench.topicStream.convertToTodo")}
-              </DropdownMenuItem>
+              {onConvertPromptToTodo ? (
+                <DropdownMenuItem
+                  leading={CHECK_SQUARE_ICON}
+                  onSelect={onConvertPromptToTodo}
+                  testID={`topic-card-convert-todo-${topic.topicKey}`}
+                >
+                  {t("topicWorkbench.topicStream.convertToTodo")}
+                </DropdownMenuItem>
+              ) : null}
               {topic.leadAgentId ? (
                 <DropdownMenuItem
                   leading={COLUMNS2_ICON}
@@ -435,79 +464,102 @@ const TopicLinkedTodoRow = memo(function TopicLinkedTodoRow({
   onEditTodo,
 }: {
   todo: WorkspaceTodoItem;
-  onToggleTodoStatus: (todo: WorkspaceTodoItem) => void;
-  onEditTodo: (todo: WorkspaceTodoItem) => void;
+  onToggleTodoStatus?: (todo: WorkspaceTodoItem) => void;
+  onEditTodo?: (todo: WorkspaceTodoItem) => void;
 }) {
   const { i18n } = useTranslation();
   const overdue = isTodoOverdue(todo);
   const completed = todo.status === "completed";
-  const handleToggle = useCallback(() => onToggleTodoStatus(todo), [onToggleTodoStatus, todo]);
-  const handleEdit = useCallback(() => onEditTodo(todo), [onEditTodo, todo]);
+  const handleToggle = useCallback(() => onToggleTodoStatus?.(todo), [onToggleTodoStatus, todo]);
+  const handleEdit = useCallback(() => onEditTodo?.(todo), [onEditTodo, todo]);
+
+  const title = (
+    <>
+      <Text style={[styles.todoTitle, completed && styles.todoTitleCompleted]} numberOfLines={1}>
+        {todo.title}
+      </Text>
+      {todo.dueAt ? (
+        <View style={styles.todoDueChip}>
+          {overdue ? <ThemedClock size={12} /> : null}
+          <Text style={[styles.todoDueText, overdue && styles.todoDueOverdueText]}>
+            {formatTodoDueTimestamp(todo.dueAt, i18n.resolvedLanguage)}
+          </Text>
+        </View>
+      ) : null}
+    </>
+  );
 
   return (
     <View
       style={[styles.todoRow, overdue && styles.todoRowOverdue]}
       testID={`topic-linked-todo-${todo.todoId}`}
     >
-      <PressHighlight
-        accessibilityRole="checkbox"
-        accessibilityState={completed ? CHECKED_STATE : UNCHECKED_STATE}
-        onPress={handleToggle}
-        style={styles.todoCheckButton}
-        testID={`topic-linked-todo-toggle-${todo.todoId}`}
-      >
-        {completed ? <ThemedCheck size={14} /> : <ThemedSquare size={14} />}
-      </PressHighlight>
-      <PressHighlight accessibilityRole="button" onPress={handleEdit} style={styles.todoTextButton}>
-        <Text style={[styles.todoTitle, completed && styles.todoTitleCompleted]} numberOfLines={1}>
-          {todo.title}
-        </Text>
-        {todo.dueAt ? (
-          <View style={styles.todoDueChip}>
-            {overdue ? <ThemedClock size={12} /> : null}
-            <Text style={[styles.todoDueText, overdue && styles.todoDueOverdueText]}>
-              {formatTodoDueTimestamp(todo.dueAt, i18n.resolvedLanguage)}
-            </Text>
-          </View>
-        ) : null}
-      </PressHighlight>
+      {onToggleTodoStatus ? (
+        <PressHighlight
+          accessibilityRole="checkbox"
+          accessibilityState={completed ? CHECKED_STATE : UNCHECKED_STATE}
+          onPress={handleToggle}
+          style={styles.todoCheckButton}
+          testID={`topic-linked-todo-toggle-${todo.todoId}`}
+        >
+          {completed ? <ThemedCheck size={14} /> : <ThemedSquare size={14} />}
+        </PressHighlight>
+      ) : (
+        <View style={styles.todoCheckButton}>
+          {completed ? <ThemedCheck size={14} /> : <ThemedSquare size={14} />}
+        </View>
+      )}
+      {onEditTodo ? (
+        <PressHighlight
+          accessibilityRole="button"
+          onPress={handleEdit}
+          style={styles.todoTextButton}
+        >
+          {title}
+        </PressHighlight>
+      ) : (
+        <View style={styles.todoTextButton}>{title}</View>
+      )}
     </View>
   );
 });
 
 const TopicProcessDisclosure = memo(function TopicProcessDisclosure({
   topicKey,
+  kind,
   processSteps,
   expanded,
   onToggle,
 }: {
   topicKey: string;
+  kind: "thought" | "tool_call";
   processSteps: TopicUnit["processSteps"];
   expanded: boolean;
   onToggle: () => void;
 }) {
   const { t } = useTranslation();
   if (processSteps.length === 0) return null;
+  const sectionKey = kind === "thought" ? topicKey : `${topicKey}:tools`;
 
   return (
-    <View style={styles.processContainer} testID={`topic-process-card-${topicKey}`}>
+    <View style={styles.processContainer} testID={`topic-process-card-${sectionKey}`}>
       <PressHighlight
         accessibilityRole="button"
         accessibilityState={expanded ? EXPANDED_STATE : COLLAPSED_STATE}
         onPress={onToggle}
         style={styles.processToggle}
-        testID={`topic-process-toggle-${topicKey}`}
+        testID={`topic-process-toggle-${sectionKey}`}
       >
         {expanded ? <ThemedChevronDown size={14} /> : <ThemedChevronRight size={14} />}
         <Text style={styles.processSummaryText} numberOfLines={1}>
-          {t("topicWorkbench.topicStream.processSummary", { count: processSteps.length })}
+          {t(`topicWorkbench.control.disclosure.${kind}`, { count: processSteps.length })}
         </Text>
       </PressHighlight>
       {expanded ? (
-        <View style={styles.processList} testID={`topic-process-steps-${topicKey}`}>
+        <View style={styles.processList} testID={`topic-process-steps-${sectionKey}`}>
           {processSteps.map((step) => (
             <View key={step.id} style={styles.processStepRow}>
-              <Text style={styles.processStepText} numberOfLines={2}>
+              <Text style={styles.processStepText}>
                 {step.kind === "tool_call" ? `${step.toolName} (${step.status})` : step.text}
               </Text>
             </View>
@@ -524,6 +576,12 @@ export interface TopicThreadCardProps {
   serverId?: string;
   workspaceId?: string;
   topic: TopicUnit;
+  mainAgentId?: string;
+  controlEnabled?: boolean;
+  controlClient?: DaemonClient | null;
+  control?: TopicControlView;
+  controlObservation?: TopicControlObservation | null;
+  refreshControl?: () => void;
   isPaneFocused: boolean;
   /** Optional explicit override for isolated tests; production passes viewportBounds + cardLayout. */
   isVisibleInViewport?: boolean;
@@ -568,6 +626,12 @@ export interface TopicThreadCardProps {
     routeMode: TopicReplyRouteMode,
     clientMessageId?: string,
     attachments?: ComposerAttachment[],
+    control?: {
+      route: ResolvedTopicRoute | null;
+      explicitDelegationId?: string;
+      signal?: AbortSignal;
+      canWrite?: () => boolean;
+    },
   ) => Promise<boolean> | boolean;
   onRetryTopic?: (topic: TopicUnit, retry: TopicRetryCandidate) => void;
   retryUploadNames?: ReadonlyMap<string, string[]>;
@@ -575,6 +639,7 @@ export interface TopicThreadCardProps {
     topic: TopicUnit,
     routeMode: TopicReplyRouteMode,
     quote?: QuoteComposerAttachment,
+    suggestedText?: string,
   ) => void;
   onConvertToTodo: (input: {
     topic: TopicUnit;
@@ -583,8 +648,46 @@ export interface TopicThreadCardProps {
     sourceMessageId?: string;
     authorAgentId?: string;
   }) => void;
-  onToggleTodoStatus: (todo: WorkspaceTodoItem) => void;
-  onEditTodo: (todo: WorkspaceTodoItem) => void;
+  onToggleTodoStatus?: (todo: WorkspaceTodoItem, topic: TopicUnit) => void;
+  onEditTodo?: (todo: WorkspaceTodoItem, topic: TopicUnit) => void;
+}
+
+function selectDecisionPrompts(
+  topic: TopicUnit,
+  controlEnabled: boolean,
+  control?: TopicControlView,
+) {
+  const prompt = topic.activeBlockingPrompt;
+  const acceptance = control?.acceptance;
+  const currentAcceptance =
+    controlEnabled && acceptance?.state === "awaiting_acceptance"
+      ? topic.linkedDurableItems.find(
+          (item) =>
+            item.kind === "acceptance" &&
+            item.status === "pending" &&
+            item.workspaceId === control?.scope.workspaceId &&
+            item.requestId === acceptance.decisionItemId &&
+            item.revision === acceptance.decisionRevision &&
+            item.sourceAgentId === acceptance.delivery.targetAgentId &&
+            item.sourceTurnId === acceptance.delivery.turnId,
+        )
+      : undefined;
+  const hasLegacyAcceptancePrompt =
+    prompt?.kind === "durable_item" && prompt.item.kind === "acceptance";
+  const prompts: TopicBlockingPrompt[] =
+    prompt && !(controlEnabled && hasLegacyAcceptancePrompt) ? [prompt] : [];
+  if (currentAcceptance) {
+    prompts.push({
+      kind: "durable_item",
+      item: currentAcceptance,
+      canDecideInTopic: canDecideDurableItemInTopic(currentAcceptance, topic.taskId),
+    });
+  }
+  const unconfirmedAcceptance =
+    controlEnabled &&
+    !currentAcceptance &&
+    (hasLegacyAcceptancePrompt || acceptance?.state === "awaiting_acceptance");
+  return { prompts, unconfirmedAcceptance };
 }
 
 const TopicCardDecision = memo(function TopicCardDecision({
@@ -592,6 +695,9 @@ const TopicCardDecision = memo(function TopicCardDecision({
   serverId,
   workspaceId,
   topic,
+  controlEnabled = false,
+  mayWrite,
+  control,
   supportsButlerV1 = false,
   durableItemsOnline = true,
   durableItemsConfirmed,
@@ -606,6 +712,8 @@ const TopicCardDecision = memo(function TopicCardDecision({
   | "serverId"
   | "workspaceId"
   | "topic"
+  | "controlEnabled"
+  | "control"
   | "supportsButlerV1"
   | "durableItemsOnline"
   | "durableItemsConfirmed"
@@ -614,22 +722,28 @@ const TopicCardDecision = memo(function TopicCardDecision({
   | "onSubmitTopicDecision"
   | "onResumeTopicDecision"
   | "onActivateCompactDecision"
->) {
+> & { mayWrite: boolean }) {
+  const { t } = useTranslation();
   const decisionKey = buildDurableDecisionKey(serverId, workspaceId, agentKey, topic.topicKey);
   const decisionIntent = useTopicStreamViewStore(
     (state) => state.durableDecisionIntents[decisionKey],
   );
-  const prompt = topic.activeBlockingPrompt;
+  const { prompts, unconfirmedAcceptance } = selectDecisionPrompts(topic, controlEnabled, control);
   return (
     <>
-      {supportsButlerV1 && decisionIntent && onResumeTopicDecision ? (
+      {mayWrite && supportsButlerV1 && decisionIntent && onResumeTopicDecision ? (
         <TopicDecisionResume
           intent={decisionIntent}
           online={durableItemsOnline}
           onResume={onResumeTopicDecision}
         />
       ) : null}
-      {prompt ? (
+      {unconfirmedAcceptance ? (
+        <Text style={styles.retryLabel} testID={`topic-acceptance-unconfirmed-${topic.topicKey}`}>
+          {t("topicWorkbench.control.acceptanceUnconfirmed")}
+        </Text>
+      ) : null}
+      {prompts.map((prompt) => (
         <TopicDecisionSlot
           key={prompt.kind === "durable_item" ? `durable:${prompt.item.requestId}` : "blocking"}
           agentKey={agentKey}
@@ -637,6 +751,7 @@ const TopicCardDecision = memo(function TopicCardDecision({
           workspaceId={workspaceId}
           topic={topic}
           prompt={prompt}
+          readOnly={!mayWrite}
           supportsButlerV1={supportsButlerV1}
           durableItemsOnline={durableItemsOnline}
           durableItemsConfirmed={durableItemsConfirmed}
@@ -646,7 +761,7 @@ const TopicCardDecision = memo(function TopicCardDecision({
           onSubmitDecision={onSubmitTopicDecision}
           onActivateCompactDecision={onActivateCompactDecision}
         />
-      ) : null}
+      ))}
     </>
   );
 });
@@ -727,11 +842,627 @@ const TopicRedirectCard = memo(function TopicRedirectCard({
   );
 });
 
+type OpenTopicSource = (target: { targetAgentId: string; targetServerId: string }) => void;
+
+function TopicPermissionRow({
+  permission,
+  client,
+  scope,
+  refresh,
+  openSource,
+  controlSignal,
+}: {
+  permission: TopicControlPermissionView;
+  client: DaemonClient;
+  scope: TopicControlView["scope"];
+  refresh: () => void;
+  openSource: OpenTopicSource;
+  controlSignal?: AbortSignal;
+}) {
+  const openOriginal = useCallback(
+    () => openSource(permission.turn),
+    [openSource, permission.turn],
+  );
+  return (
+    <TopicControlPermission
+      client={client}
+      scope={scope}
+      permission={permission}
+      refresh={refresh}
+      openSource={openOriginal}
+      controlSignal={controlSignal}
+    />
+  );
+}
+
+function TopicRecipientButton({
+  entry,
+  selected,
+  select,
+}: {
+  entry: TopicControlView["delegations"][number];
+  selected: boolean;
+  select: (delegationId?: string) => void;
+}) {
+  const { t } = useTranslation();
+  const { delegationId, recipient, turn } = entry;
+  const choose = useCallback(() => select(delegationId), [delegationId, select]);
+  return (
+    <Button size="sm" variant={selected ? "secondary" : "ghost"} onPress={choose}>
+      {turn
+        ? t("topicWorkbench.control.turnSource", {
+            agent: recipient.targetAgentId,
+            host: recipient.targetServerId,
+            turn: turn.turnId,
+          })
+        : t("topicWorkbench.control.sourceRecipient", {
+            agent: recipient.targetAgentId,
+            host: recipient.targetServerId,
+          })}
+    </Button>
+  );
+}
+
+function TopicCardControlFooter({
+  control,
+  mayControl,
+  client,
+  enabled,
+  refresh,
+  topicTitle,
+  active,
+  openSource,
+  selectedRecipient,
+  selectRecipient,
+  controlSignal,
+}: {
+  control?: TopicControlView;
+  mayControl: boolean;
+  client: DaemonClient | null;
+  enabled: boolean;
+  refresh?: () => void;
+  topicTitle: string;
+  active: boolean;
+  controlSignal?: AbortSignal;
+  openSource: OpenTopicSource;
+  selectedRecipient?: string;
+  selectRecipient: (delegationId?: string) => void;
+}) {
+  const { t } = useTranslation();
+  const automatic = useCallback(() => selectRecipient(), [selectRecipient]);
+  const writable = mayControl ? control : undefined;
+  const permissions = control
+    ? topicPermissions(control).filter(
+        ({ visibility }) => mayControl || visibility === "status_only",
+      )
+    : [];
+  return (
+    <>
+      {control && client && refresh
+        ? permissions.map((permission) => (
+            <TopicPermissionRow
+              key={JSON.stringify([
+                permission.delegationId,
+                permission.turn,
+                permission.sourceRequestId,
+                permission.revision,
+                permission.visibility,
+              ])}
+              client={client}
+              scope={control.scope}
+              permission={permission}
+              refresh={refresh}
+              openSource={openSource}
+              controlSignal={controlSignal}
+            />
+          ))
+        : null}
+      {enabled && refresh ? (
+        <TopicControlOperations
+          client={client}
+          control={writable}
+          observedControl={control}
+          topicTitle={topicTitle}
+          active={active}
+          controlSignal={controlSignal}
+          refresh={refresh}
+        />
+      ) : null}
+      {writable && (writable.delegations.length > 1 || selectedRecipient) ? (
+        <View style={styles.retryBar}>
+          <Button size="sm" variant={selectedRecipient ? "ghost" : "secondary"} onPress={automatic}>
+            {t("topicWorkbench.control.automatic")}
+          </Button>
+          {writable.delegations.map((entry) => (
+            <TopicRecipientButton
+              key={entry.delegationId}
+              entry={entry}
+              selected={entry.delegationId === selectedRecipient}
+              select={selectRecipient}
+            />
+          ))}
+        </View>
+      ) : null}
+    </>
+  );
+}
+
+function TopicReplyDisclosure({
+  topicKey,
+  disclosureKey,
+  kind,
+  count,
+  expanded,
+}: {
+  topicKey: string;
+  disclosureKey: string;
+  kind: "conclusions" | "reports" | "requiredReports" | "activity";
+  count: number;
+  expanded: boolean;
+}) {
+  const { t } = useTranslation();
+  const hold = useDisclosureHold();
+  const setExpanded = useTopicStreamViewStore((state) => state.setHistoryExpanded);
+  const toggle = useCallback(
+    () => hold(() => setExpanded(disclosureKey, !expanded)),
+    [disclosureKey, expanded, hold, setExpanded],
+  );
+  return (
+    <Button
+      size="sm"
+      variant="ghost"
+      aria-expanded={expanded}
+      onPress={toggle}
+      testID={`topic-${kind === "requiredReports" ? "reports" : kind}-toggle-${topicKey}`}
+    >
+      {t(`topicWorkbench.control.disclosure.${kind}`, { count })}
+    </Button>
+  );
+}
+
+type FinalReply = ReturnType<typeof classifyTopicCardReplies>["conclusions"][number];
+
+function historicalDisclosureKey(disclosureKey: string, id: string) {
+  return JSON.stringify([disclosureKey, id]);
+}
+
+function HistoricalTopicConclusion({
+  reply,
+  disclosureKey,
+  expanded,
+  children,
+}: {
+  reply: FinalReply;
+  disclosureKey: string;
+  expanded: boolean;
+  children: ReactNode;
+}) {
+  const { t } = useTranslation();
+  const hold = useDisclosureHold();
+  const setExpanded = useTopicStreamViewStore((state) => state.setHistoryExpanded);
+  const toggle = useCallback(
+    () => hold(() => setExpanded(disclosureKey, !expanded)),
+    [disclosureKey, expanded, hold, setExpanded],
+  );
+  const preview = extractSubagentPreviewText(reply.text, 100);
+  // Reply layout coordinates must stay relative to the card's reply rail.
+  return (
+    <>
+      <Button
+        size="sm"
+        variant="ghost"
+        aria-expanded={expanded}
+        onPress={toggle}
+        testID={`topic-historical-conclusion-${reply.id}`}
+      >
+        {reply.item.turnId
+          ? t("topicWorkbench.control.historicalRun", { turn: reply.item.turnId, preview })
+          : t("topicWorkbench.control.historicalPreview", { preview })}
+      </Button>
+      {expanded ? children : null}
+    </>
+  );
+}
+
+function TopicCardReplySections({
+  topic,
+  disclosure,
+  visibleReplyIds,
+  currentReply,
+  currentSummary,
+  conclusionsExpanded,
+  conclusionDisclosureKey,
+  reportsExpanded,
+  activityExpanded,
+  reportDisclosureKey,
+  activityDisclosureKey,
+  controlEnabled,
+  control,
+  client,
+  isPaneFocused,
+  openSource,
+  requestConclusion,
+  controlSignal,
+  serverId,
+  canRequestConclusion,
+  renderReply,
+}: {
+  topic: TopicUnit;
+  disclosure: ReturnType<typeof classifyTopicCardReplies>;
+  visibleReplyIds: ReadonlySet<string>;
+  currentReply?: FinalReply;
+  currentSummary?: string;
+  conclusionsExpanded: boolean;
+  conclusionDisclosureKey: string;
+  reportsExpanded: boolean;
+  activityExpanded: boolean;
+  reportDisclosureKey: string;
+  activityDisclosureKey: string;
+  controlEnabled: boolean;
+  control?: TopicControlView;
+  client: DaemonClient | null;
+  controlSignal?: AbortSignal;
+  serverId?: string;
+  canRequestConclusion: boolean;
+  isPaneFocused: boolean;
+  openSource: OpenTopicSource;
+  requestConclusion: (delegationId: string) => void;
+  renderReply: (reply: TopicReplyItem, index: number) => ReactNode;
+}) {
+  const { t } = useTranslation();
+  const conclusionIds = new Set(disclosure.conclusions.map(({ id }) => id));
+  const hasHostConclusion = Boolean(
+    client && selectTopicCardConclusion(control, serverId).conclusion,
+  );
+  const reportCount = controlEnabled
+    ? (control?.reportCoverage.reports.length ?? 0)
+    : disclosure.reports.length;
+  const reportDisclosure =
+    reportCount > 0 ? (
+      <TopicReplyDisclosure
+        topicKey={topic.topicKey}
+        disclosureKey={reportDisclosureKey}
+        kind={controlEnabled ? "requiredReports" : "reports"}
+        count={reportCount}
+        expanded={reportsExpanded}
+      />
+    ) : null;
+  return (
+    <>
+      {!hasHostConclusion && currentSummary ? (
+        <View>
+          <Text style={styles.retryLabel}>{t("topicWorkbench.control.currentConclusion")}</Text>
+          <Text selectable style={styles.conclusionSummary}>
+            {currentSummary}
+          </Text>
+        </View>
+      ) : null}
+      {control && client ? (
+        <TopicControlDetails
+          client={client}
+          control={control}
+          reportsExpanded={reportsExpanded}
+          currentSummary={currentSummary}
+          serverId={serverId}
+          canOpenEvidence={isPaneFocused}
+          openSource={openSource}
+          requestConclusion={canRequestConclusion ? requestConclusion : undefined}
+          controlSignal={controlSignal}
+        >
+          {reportDisclosure}
+        </TopicControlDetails>
+      ) : null}
+      {controlEnabled && !control ? (
+        <Text style={styles.conclusionSummary} testID="topic-required-reports-unavailable">
+          {t("topicWorkbench.control.reportStatusUnavailable")}
+        </Text>
+      ) : null}
+      {disclosure.conclusions.length ? (
+        <TopicReplyDisclosure
+          topicKey={topic.topicKey}
+          disclosureKey={conclusionDisclosureKey}
+          kind="conclusions"
+          count={disclosure.conclusions.length}
+          expanded={conclusionsExpanded}
+        />
+      ) : null}
+      {conclusionsExpanded && currentReply
+        ? renderReply(currentReply, topic.replies.indexOf(currentReply))
+        : null}
+      {conclusionsExpanded
+        ? disclosure.conclusions
+            .filter((reply) => reply !== currentReply)
+            .map((reply) => {
+              const expanded = visibleReplyIds.has(reply.id);
+              return (
+                <HistoricalTopicConclusion
+                  key={reply.id}
+                  reply={reply}
+                  expanded={expanded}
+                  disclosureKey={historicalDisclosureKey(conclusionDisclosureKey, reply.id)}
+                >
+                  {expanded ? renderReply(reply, topic.replies.indexOf(reply)) : null}
+                </HistoricalTopicConclusion>
+              );
+            })
+        : null}
+      {!controlEnabled ? reportDisclosure : null}
+      {disclosure.activity.length ? (
+        <TopicReplyDisclosure
+          topicKey={topic.topicKey}
+          disclosureKey={activityDisclosureKey}
+          kind="activity"
+          count={disclosure.activity.length}
+          expanded={activityExpanded}
+        />
+      ) : null}
+      {topic.replies.map((reply, index) =>
+        visibleReplyIds.has(reply.id) && !conclusionIds.has(reply.id)
+          ? renderReply(reply, index)
+          : null,
+      )}
+    </>
+  );
+}
+
+function TopicCardTaskIndicators({
+  topic,
+  mayRetry,
+  retryUploadNames,
+  isReplying,
+  retry,
+  flush,
+  hasFlushTarget,
+  isFlushingInbox,
+  onToggleTodoStatus,
+  onEditTodo,
+  mayWrite,
+}: Pick<TopicThreadCardProps, "topic"> & {
+  onToggleTodoStatus?: (todo: WorkspaceTodoItem) => void;
+  onEditTodo?: (todo: WorkspaceTodoItem) => void;
+  mayWrite: boolean;
+  mayRetry: boolean;
+  retryUploadNames?: ReadonlyMap<string, string[]>;
+  isReplying: boolean;
+  retry: () => void;
+  flush: () => void;
+  hasFlushTarget: boolean;
+  isFlushingInbox: boolean;
+}) {
+  const { t } = useTranslation();
+  const showRetryBanner =
+    mayWrite &&
+    mayRetry &&
+    (topic.lifecycleStatus === "error" || topic.lifecycleStatus === "interrupted") &&
+    topic.retryCandidate !== null &&
+    !retryUploadNames?.has(topic.retryCandidate.entryId);
+  return (
+    <>
+      {showRetryBanner ? (
+        <View style={styles.retryBar} testID={`topic-card-retry-bar-${topic.topicKey}`}>
+          <Text style={styles.retryLabel} numberOfLines={1}>
+            {t(`topicWorkbench.topicStream.status.${topic.lifecycleStatus}`)}
+          </Text>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={isReplying}
+            onPress={retry}
+            testID={`topic-card-retry-${topic.topicKey}`}
+          >
+            <ThemedRetry size={12} />
+            {t("topicWorkbench.topicStream.retryInTopic")}
+          </Button>
+        </View>
+      ) : null}
+
+      {topic.pendingInboxItems.length > 0 ? (
+        <View style={styles.aggregatingBar} testID={`topic-pending-inbox-${topic.topicKey}`}>
+          <ThemedInbox size={14} />
+          <Text style={styles.aggregatingText} numberOfLines={1}>
+            {t("topicWorkbench.topicStream.aggregatingPending", {
+              count: topic.pendingInboxItems.length,
+            })}
+          </Text>
+          {mayWrite && hasFlushTarget ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={isFlushingInbox}
+              onPress={flush}
+              testID={`topic-flush-inbox-${topic.topicKey}`}
+            >
+              {t("topicWorkbench.topicStream.flushTopicNow")}
+            </Button>
+          ) : null}
+        </View>
+      ) : null}
+
+      {topic.linkedTodos.length > 0 ? (
+        <View style={styles.todoStrip} testID={`topic-linked-todos-${topic.topicKey}`}>
+          {topic.linkedTodos.map((todo) => (
+            <TopicLinkedTodoRow
+              key={todo.todoId}
+              todo={todo}
+              onToggleTodoStatus={mayWrite ? onToggleTodoStatus : undefined}
+              onEditTodo={mayWrite ? onEditTodo : undefined}
+            />
+          ))}
+        </View>
+      ) : null}
+    </>
+  );
+}
+
+function useTopicCardRoute({
+  serverId,
+  workspaceId,
+  mainAgentId,
+  topicKey,
+  controlEnabled,
+  controlClient,
+  control,
+  controlObservation,
+  isPaneFocused,
+}: Pick<
+  TopicThreadCardProps,
+  "serverId" | "workspaceId" | "mainAgentId" | "control" | "controlObservation" | "isPaneFocused"
+> & {
+  topicKey: string;
+  controlEnabled: boolean;
+  controlClient: DaemonClient | null;
+}) {
+  const selectionKey = buildTopicControlSelectionKey({
+    serverId: serverId ?? "",
+    workspaceId: workspaceId ?? "",
+    mainAgentId: mainAgentId ?? "",
+    topicKey,
+  });
+  const explicitDelegationId = useTopicStreamViewStore(
+    (state) => state.explicitControlRecipientByTopic[selectionKey],
+  );
+  const selectRecipient = useTopicStreamViewStore((state) => state.setExplicitControlRecipient);
+  const canWrite = useMemo(
+    () => topicWriteGuard(controlEnabled, controlObservation, control),
+    [controlEnabled, controlObservation, control],
+  );
+  const mayControl = canWrite();
+  const controlSignal = controlObservation?.signal;
+  const route = useVerifiedTopicRoute(
+    controlClient,
+    control?.scope ?? null,
+    controlEnabled && isPaneFocused && mayControl,
+    explicitDelegationId,
+    control?.revision,
+    control,
+  );
+  const queueRoute = useMemo(
+    () =>
+      controlEnabled ? { route, explicitDelegationId, signal: controlSignal, canWrite } : undefined,
+    [canWrite, controlEnabled, controlSignal, explicitDelegationId, route],
+  );
+
+  const chooseRecipient = useCallback(
+    (delegationId?: string) => {
+      if (canWrite()) selectRecipient(selectionKey, delegationId);
+    },
+    [canWrite, selectRecipient, selectionKey],
+  );
+  return {
+    explicitDelegationId,
+    selectRecipient: chooseRecipient,
+    mayControl,
+    canWrite,
+    controlSignal,
+    route,
+    queueRoute,
+  };
+}
+
+function useTopicReplyDisclosure(
+  disclosureKey: string,
+  replies: TopicUnit["replies"],
+  streamingConclusionId: string | undefined,
+  control: TopicControlView | undefined,
+  controlEnabled: boolean,
+  serverId: string | undefined,
+) {
+  const reportDisclosureKey = `${disclosureKey}:${controlEnabled ? "required-reports" : "reports"}`;
+  const activityDisclosureKey = `${disclosureKey}:activity`;
+  const reportsExpanded = useTopicStreamViewStore(
+    (state) => state.expandedHistoryByTopicKey[reportDisclosureKey] ?? false,
+  );
+  const activityExpanded = useTopicStreamViewStore(
+    (state) => state.expandedHistoryByTopicKey[activityDisclosureKey] ?? false,
+  );
+  const {
+    main: mainTurn,
+    mainConclusion: mainTurnConclusion,
+    conclusion,
+  } = selectTopicCardConclusion(control, serverId);
+  const suppressedTurnId =
+    mainTurnConclusion?.resultKind === "final_body" ? undefined : mainTurn?.turn?.turnId;
+  const disclosure = useMemo(
+    () =>
+      classifyTopicCardReplies(
+        replies,
+        streamingConclusionId,
+        suppressedTurnId,
+        control,
+        serverId,
+        controlEnabled,
+      ),
+    [control, controlEnabled, streamingConclusionId, suppressedTurnId, replies, serverId],
+  );
+  const currentReply = disclosure.conclusions.find((reply) =>
+    mainTurn?.turn
+      ? reply.item.turnId === mainTurn.turn.turnId
+      : !controlEnabled && reply === disclosure.currentTurn,
+  );
+  const currentSummary = extractSubagentPreviewText(
+    (conclusion && "preview" in conclusion && conclusion.preview?.trim()) ||
+      (conclusion === mainTurnConclusion ? currentReply?.text : undefined) ||
+      "",
+    220,
+  );
+  const conclusionDisclosureKey = JSON.stringify([
+    disclosureKey,
+    "conclusions",
+    mainTurn?.turn?.turnId ?? disclosure.currentTurn?.id,
+  ]);
+  const conclusionsExpanded = useTopicStreamViewStore(
+    (state) => state.expandedHistoryByTopicKey[conclusionDisclosureKey] ?? false,
+  );
+  const visibleConclusions = useTopicStreamViewStore(
+    useShallow((state) =>
+      conclusionsExpanded
+        ? disclosure.conclusions.filter(
+            (reply) =>
+              reply === currentReply ||
+              state.expandedHistoryByTopicKey[
+                historicalDisclosureKey(conclusionDisclosureKey, reply.id)
+              ],
+          )
+        : [],
+    ),
+  );
+  const visibleReplyIds = useMemo(
+    () =>
+      new Set(
+        [
+          ...visibleConclusions,
+          ...(reportsExpanded ? disclosure.reports : []),
+          ...(activityExpanded ? disclosure.activity : []),
+        ].map(({ id }) => id),
+      ),
+    [activityExpanded, disclosure, reportsExpanded, visibleConclusions],
+  );
+
+  return {
+    disclosure,
+    visibleReplyIds,
+    currentReply,
+    currentSummary,
+    conclusionsExpanded,
+    conclusionDisclosureKey,
+    reportsExpanded,
+    activityExpanded,
+    reportDisclosureKey,
+    activityDisclosureKey,
+  };
+}
+
 const TopicFullThreadCard = memo(function TopicFullThreadCard({
   agentKey,
   serverId,
   workspaceId,
   topic,
+  mainAgentId,
+  controlEnabled = false,
+  controlClient = null,
+  control,
+  controlObservation,
+  refreshControl,
   imageReader,
   isPaneFocused,
   isVisibleInViewport,
@@ -768,11 +1499,67 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
   const isCompact = useIsCompactFormFactor();
   const [quoteFocusId, setQuoteFocusId] = useState<string>();
 
+  const [suggestion, setSuggestion] = useState<{ text: string; delegationId: string }>();
+  const {
+    explicitDelegationId,
+    selectRecipient: chooseRecipient,
+    mayControl,
+    canWrite,
+    controlSignal,
+    route,
+    queueRoute,
+  } = useTopicCardRoute({
+    serverId,
+    workspaceId,
+    mainAgentId,
+    topicKey: topic.topicKey,
+    controlEnabled,
+    controlClient,
+    control,
+    controlObservation,
+    isPaneFocused,
+  });
+
   const disclosureKey = buildTopicDisclosureKey(agentKey, topic.topicKey);
   const processExpanded = useTopicStreamViewStore(
     (state) => state.expandedProcessByTopicKey[disclosureKey] ?? false,
   );
   const setProcessExpanded = useTopicStreamViewStore((state) => state.setProcessExpanded);
+  const toolsDisclosureKey = `${disclosureKey}:tools`;
+  const toolsExpanded = useTopicStreamViewStore(
+    (state) => state.expandedProcessByTopicKey[toolsDisclosureKey] ?? false,
+  );
+  const thoughtSteps = useMemo(
+    () => topic.processSteps.filter((step) => step.kind === "thought"),
+    [topic.processSteps],
+  );
+  const toolSteps = useMemo(
+    () => topic.processSteps.filter((step) => step.kind === "tool_call"),
+    [topic.processSteps],
+  );
+  const toggleTools = useCallback(() => {
+    hold(() => setProcessExpanded(toolsDisclosureKey, !toolsExpanded));
+  }, [hold, setProcessExpanded, toolsDisclosureKey, toolsExpanded]);
+
+  const {
+    disclosure,
+    visibleReplyIds,
+    currentReply,
+    currentSummary,
+    conclusionsExpanded,
+    conclusionDisclosureKey,
+    reportsExpanded,
+    activityExpanded,
+    reportDisclosureKey,
+    activityDisclosureKey,
+  } = useTopicReplyDisclosure(
+    disclosureKey,
+    topic.replies,
+    streamingConclusionId,
+    control,
+    controlEnabled,
+    serverId,
+  );
 
   const [railBodyOffsetY, setRailBodyOffsetY] = useState(0);
   const replyLayoutsRef = useRef<Map<string, TopicLayoutRect>>(new Map());
@@ -798,7 +1585,9 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
         viewportBounds,
         cardLayout,
         railBodyOffsetY,
-        replyLayouts: replyLayoutsRef.current,
+        replyLayouts: new Map(
+          [...replyLayoutsRef.current].filter(([id]) => visibleReplyIds.has(id)),
+        ),
         isVisibleInViewport,
         epoch: readEpoch,
       }),
@@ -812,6 +1601,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
       replyLayoutVersion,
       topic,
       viewportBounds,
+      visibleReplyIds,
     ],
   );
 
@@ -850,6 +1640,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
   );
 
   const handleConvertPromptToTodo = useCallback(() => {
+    if (!canWrite()) return;
     const raw = topic.rootPrompt.text.trim();
     const title = raw.length > 90 ? `${raw.slice(0, 89)}…` : raw;
     onConvertToTodo({
@@ -857,13 +1648,13 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
       title,
       sourceMessageId: topic.rootMessageId,
     });
-  }, [onConvertToTodo, topic]);
+  }, [canWrite, onConvertToTodo, topic]);
 
   const handleConvertReplyToTodo = useCallback(
     (input: { title: string; note?: string; sourceMessageId?: string; authorAgentId?: string }) => {
-      onConvertToTodo({ topic, ...input });
+      if (canWrite()) onConvertToTodo({ topic, ...input });
     },
-    [onConvertToTodo, topic],
+    [canWrite, onConvertToTodo, topic],
   );
 
   const handleSubmitDesktop = useCallback(
@@ -872,30 +1663,43 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
       routeMode: TopicReplyRouteMode,
       clientMessageId: string,
       attachments?: ComposerAttachment[],
-    ) => onSubmitDesktopReply(topic, text, routeMode, clientMessageId, attachments),
-    [onSubmitDesktopReply, topic],
+    ) => {
+      if (!canWrite()) return false;
+      return queueRoute
+        ? onSubmitDesktopReply(topic, text, routeMode, clientMessageId, attachments, queueRoute)
+        : onSubmitDesktopReply(topic, text, routeMode, clientMessageId, attachments);
+    },
+    [canWrite, onSubmitDesktopReply, queueRoute, topic],
   );
 
   const handleRetryTopic = useCallback(() => {
-    if (!topic.retryCandidate || isReplying) return;
+    if (!canWrite() || !topic.retryCandidate || isReplying) return;
     onRetryTopic?.(topic, topic.retryCandidate);
-  }, [isReplying, onRetryTopic, topic]);
+  }, [canWrite, isReplying, onRetryTopic, topic]);
 
   const handleRetryReply = useCallback(
     (reply: TopicReplyItem) => {
-      if (isReplying || reply.kind !== "thread_entry" || reply.entry.retryable !== true) return;
+      if (
+        !canWrite() ||
+        isReplying ||
+        reply.kind !== "thread_entry" ||
+        reply.entry.retryable !== true
+      )
+        return;
       onRetryTopic?.(topic, { entryId: reply.entry.entryId, text: reply.entry.text });
     },
-    [isReplying, onRetryTopic, topic],
+    [canWrite, isReplying, onRetryTopic, topic],
   );
 
   const handleActivateCompact = useCallback(
-    (routeMode: TopicReplyRouteMode) => onActivateCompactReply(topic, routeMode),
-    [onActivateCompactReply, topic],
+    (routeMode: TopicReplyRouteMode) => {
+      if (canWrite()) onActivateCompactReply(topic, routeMode);
+    },
+    [canWrite, onActivateCompactReply, topic],
   );
   const handleQuote = useCallback(
     ({ quote, label, topicKey, rootMessageId, taskId, sourceMessageId }: ComposerQuote) => {
-      if (isReplying) return;
+      if (!canWrite() || isReplying) return;
       const attachment = createQuoteAttachment({
         text: quote,
         label,
@@ -921,7 +1725,16 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
       }));
       setQuoteFocusId(attachment.id);
     },
-    [agentKey, isCompact, isReplying, onActivateCompactReply, serverId, topic, workspaceId],
+    [
+      agentKey,
+      canWrite,
+      isCompact,
+      isReplying,
+      onActivateCompactReply,
+      serverId,
+      topic,
+      workspaceId,
+    ],
   );
   const topicQuoteContext = useMemo(
     () => ({
@@ -933,17 +1746,138 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
   );
 
   const flushableTaskId = resolveFlushableTaskId(topic);
+  const handleToggleTodoStatus = useCallback(
+    (todo: WorkspaceTodoItem) => {
+      if (canWrite()) onToggleTodoStatus?.(todo, topic);
+    },
+    [canWrite, onToggleTodoStatus, topic],
+  );
+  const handleEditTodo = useCallback(
+    (todo: WorkspaceTodoItem) => {
+      if (canWrite()) onEditTodo?.(todo, topic);
+    },
+    [canWrite, onEditTodo, topic],
+  );
+
   const handleFlushInbox = useCallback(() => {
-    if (!flushableTaskId) return;
+    if (!canWrite() || !flushableTaskId) return;
     onFlushTopicInbox(topic);
-  }, [flushableTaskId, onFlushTopicInbox, topic]);
+  }, [canWrite, flushableTaskId, onFlushTopicInbox, topic]);
+
+  const openTopicSource = useCallback<OpenTopicSource>(
+    ({ targetAgentId, targetServerId }) => {
+      if (targetAgentId === mainAgentId && targetServerId === serverId) {
+        useTopicStreamViewStore.getState().setViewMode(agentKey, "timeline");
+        return;
+      }
+      handleOpenReplyAgentBeside(targetAgentId, targetServerId);
+    },
+    [agentKey, handleOpenReplyAgentBeside, mainAgentId, serverId],
+  );
+  const requestConclusion = useCallback(
+    (delegationId: string) => {
+      if (!canWrite()) return;
+      const turn = control?.delegations.find(
+        (delegation) => delegation.delegationId === delegationId,
+      )?.turn;
+      if (!turn) return;
+      chooseRecipient(delegationId);
+      const text = t("topicWorkbench.control.conclusionRequest", { turn: turn.turnId });
+      if (isCompact) {
+        onActivateCompactReply(topic, "auto", undefined, text);
+        return;
+      }
+      const draftKey = buildTopicReplyDraftKey({
+        serverId: serverId ?? "",
+        workspaceId: workspaceId ?? "",
+        agentId: agentKey,
+        topicKey: topic.topicKey,
+      });
+      useTopicStreamViewStore
+        .getState()
+        .updateInlineReplyDraft(draftKey, (draft) =>
+          draft.text || draft.attachments.length ? draft : { ...draft, text, routeMode: "auto" },
+        );
+      setSuggestion({ text, delegationId });
+    },
+    [
+      agentKey,
+      canWrite,
+      chooseRecipient,
+      control,
+      isCompact,
+      onActivateCompactReply,
+      serverId,
+      t,
+      topic,
+      workspaceId,
+    ],
+  );
 
   const accentBarStyle = resolveAccentBarStyle(topic);
-  const showRetryBanner =
-    (topic.lifecycleStatus === "error" || topic.lifecycleStatus === "interrupted") &&
-    topic.retryCandidate !== null &&
-    !retryUploadNames?.has(topic.retryCandidate.entryId) &&
-    Boolean(onRetryTopic);
+
+  const renderReply = useCallback(
+    (reply: TopicReplyItem, index: number) => {
+      const uploadNames =
+        reply.kind === "thread_entry" && reply.entry.retryable === true
+          ? retryUploadNames?.get(reply.entry.entryId)
+          : undefined;
+      return (
+        <ReplyLayoutSlot
+          key={reply.id}
+          replyId={reply.id}
+          onRecordReplyLayout={handleRecordReplyLayout}
+        >
+          <TopicReplyRow
+            agentKey={agentKey}
+            topicKey={topic.topicKey}
+            reply={reply}
+            showFullReport
+            imageReader={imageReader}
+            showNewDivider={topic.firstUnreadReplyIndex === index}
+            unreadCountForDivider={topic.unreadReplyCount}
+            isRetrying={isReplying}
+            isStreaming={isStreamingMainReply(reply, streamingConclusionId) || undefined}
+            onQuote={mayControl ? handleQuote : undefined}
+            onOpenAgentBeside={handleOpenReplyAgentBeside}
+            onConvertToTodo={mayControl ? handleConvertReplyToTodo : undefined}
+            onRetryReply={
+              mayControl &&
+              onRetryTopic &&
+              !uploadNames &&
+              reply.kind === "thread_entry" &&
+              reply.entry.retryable === true
+                ? handleRetryReply
+                : undefined
+            }
+          />
+          {mayControl && uploadNames && onRetryTopic && reply.kind === "thread_entry" ? (
+            <RetryUploadBar
+              names={uploadNames}
+              reply={reply}
+              disabled={isReplying}
+              onRetry={handleRetryReply}
+            />
+          ) : null}
+        </ReplyLayoutSlot>
+      );
+    },
+    [
+      agentKey,
+      handleConvertReplyToTodo,
+      handleOpenReplyAgentBeside,
+      handleQuote,
+      handleRecordReplyLayout,
+      handleRetryReply,
+      imageReader,
+      isReplying,
+      mayControl,
+      onRetryTopic,
+      retryUploadNames,
+      streamingConclusionId,
+      topic,
+    ],
+  );
 
   return (
     <QuoteTopicProvider topic={topicQuoteContext}>
@@ -959,7 +1893,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
           topic={topic}
           onOpenLeadBeside={handleOpenLeadBeside}
           onToggleReadMode={handleToggleReadMode}
-          onConvertPromptToTodo={handleConvertPromptToTodo}
+          onConvertPromptToTodo={mayControl ? handleConvertPromptToTodo : undefined}
         />
 
         <TopicRootPrompt topic={topic} imageReader={imageReader} />
@@ -974,115 +1908,67 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
             />
           ) : null}
 
+          <TopicCardReplySections
+            topic={topic}
+            disclosure={disclosure}
+            visibleReplyIds={visibleReplyIds}
+            currentReply={currentReply}
+            currentSummary={currentSummary}
+            conclusionsExpanded={conclusionsExpanded}
+            conclusionDisclosureKey={conclusionDisclosureKey}
+            reportsExpanded={reportsExpanded}
+            activityExpanded={activityExpanded}
+            reportDisclosureKey={reportDisclosureKey}
+            activityDisclosureKey={activityDisclosureKey}
+            controlEnabled={controlEnabled}
+            control={control}
+            client={controlClient}
+            isPaneFocused={isPaneFocused}
+            openSource={openTopicSource}
+            requestConclusion={requestConclusion}
+            controlSignal={controlSignal}
+            serverId={serverId}
+            canRequestConclusion={mayControl}
+            renderReply={renderReply}
+          />
+
           <TopicProcessDisclosure
             topicKey={topic.topicKey}
-            processSteps={topic.processSteps}
+            kind="thought"
+            processSteps={thoughtSteps}
             expanded={processExpanded}
             onToggle={toggleProcess}
           />
+          <TopicProcessDisclosure
+            topicKey={topic.topicKey}
+            kind="tool_call"
+            processSteps={toolSteps}
+            expanded={toolsExpanded}
+            onToggle={toggleTools}
+          />
 
-          {topic.replies.map((reply, index) => {
-            const uploadNames =
-              reply.kind === "thread_entry" && reply.entry.retryable === true
-                ? retryUploadNames?.get(reply.entry.entryId)
-                : undefined;
-            return (
-              <ReplyLayoutSlot
-                key={reply.id}
-                replyId={reply.id}
-                onRecordReplyLayout={handleRecordReplyLayout}
-              >
-                <TopicReplyRow
-                  agentKey={agentKey}
-                  topicKey={topic.topicKey}
-                  reply={reply}
-                  imageReader={imageReader}
-                  showNewDivider={topic.firstUnreadReplyIndex === index}
-                  unreadCountForDivider={topic.unreadReplyCount}
-                  isRetrying={isReplying}
-                  isStreaming={isStreamingMainReply(reply, streamingConclusionId) || undefined}
-                  onQuote={handleQuote}
-                  onOpenAgentBeside={handleOpenReplyAgentBeside}
-                  onConvertToTodo={handleConvertReplyToTodo}
-                  onRetryReply={
-                    onRetryTopic &&
-                    !uploadNames &&
-                    reply.kind === "thread_entry" &&
-                    reply.entry.retryable === true
-                      ? handleRetryReply
-                      : undefined
-                  }
-                />
-                {uploadNames && onRetryTopic && reply.kind === "thread_entry" ? (
-                  <RetryUploadBar
-                    names={uploadNames}
-                    reply={reply}
-                    disabled={isReplying}
-                    onRetry={handleRetryReply}
-                  />
-                ) : null}
-              </ReplyLayoutSlot>
-            );
-          })}
-
-          {showRetryBanner ? (
-            <View style={styles.retryBar} testID={`topic-card-retry-bar-${topic.topicKey}`}>
-              <Text style={styles.retryLabel} numberOfLines={1}>
-                {t(`topicWorkbench.topicStream.status.${topic.lifecycleStatus}`)}
-              </Text>
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={isReplying}
-                onPress={handleRetryTopic}
-                testID={`topic-card-retry-${topic.topicKey}`}
-              >
-                <ThemedRetry size={12} />
-                {t("topicWorkbench.topicStream.retryInTopic")}
-              </Button>
-            </View>
-          ) : null}
-
-          {topic.pendingInboxItems.length > 0 ? (
-            <View style={styles.aggregatingBar} testID={`topic-pending-inbox-${topic.topicKey}`}>
-              <ThemedInbox size={14} />
-              <Text style={styles.aggregatingText} numberOfLines={1}>
-                {t("topicWorkbench.topicStream.aggregatingPending", {
-                  count: topic.pendingInboxItems.length,
-                })}
-              </Text>
-              {flushableTaskId ? (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={isFlushingInbox}
-                  onPress={handleFlushInbox}
-                  testID={`topic-flush-inbox-${topic.topicKey}`}
-                >
-                  {t("topicWorkbench.topicStream.flushTopicNow")}
-                </Button>
-              ) : null}
-            </View>
-          ) : null}
-
-          {topic.linkedTodos.length > 0 ? (
-            <View style={styles.todoStrip} testID={`topic-linked-todos-${topic.topicKey}`}>
-              {topic.linkedTodos.map((todo) => (
-                <TopicLinkedTodoRow
-                  key={todo.todoId}
-                  todo={todo}
-                  onToggleTodoStatus={onToggleTodoStatus}
-                  onEditTodo={onEditTodo}
-                />
-              ))}
-            </View>
-          ) : null}
+          <TopicCardTaskIndicators
+            topic={topic}
+            mayWrite={mayControl}
+            mayRetry={Boolean(onRetryTopic)}
+            retryUploadNames={retryUploadNames}
+            isReplying={isReplying}
+            retry={handleRetryTopic}
+            flush={handleFlushInbox}
+            hasFlushTarget={Boolean(flushableTaskId)}
+            isFlushingInbox={isFlushingInbox}
+            onToggleTodoStatus={onToggleTodoStatus ? handleToggleTodoStatus : undefined}
+            onEditTodo={onEditTodo ? handleEditTodo : undefined}
+          />
 
           <TopicCardDecision
             agentKey={agentKey}
             serverId={serverId}
             workspaceId={workspaceId}
             topic={topic}
+            controlEnabled={controlEnabled}
+            control={control}
+            mayWrite={mayControl}
             supportsButlerV1={supportsButlerV1}
             durableItemsOnline={durableItemsOnline}
             durableItemsConfirmed={durableItemsConfirmed}
@@ -1093,18 +1979,40 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
             onActivateCompactDecision={onActivateCompactDecision}
           />
 
-          <TopicInlineComposer
-            agentKey={agentKey}
-            serverId={serverId}
-            workspaceId={workspaceId}
-            topicKey={topic.topicKey}
-            leadTitle={topic.leadTitle}
-            hasLeadAgent={Boolean(topic.leadAgentId)}
-            isSubmitting={isReplying}
-            quoteFocusId={quoteFocusId}
-            onSubmitDesktopReply={handleSubmitDesktop}
-            onActivateCompactReply={handleActivateCompact}
+          <TopicCardControlFooter
+            control={control}
+            mayControl={mayControl}
+            client={controlClient}
+            enabled={controlEnabled}
+            controlSignal={controlSignal}
+            refresh={refreshControl}
+            topicTitle={topic.rootPrompt.text.slice(0, 100)}
+            active={
+              isPaneFocused &&
+              (controlObservation === undefined || controlObservation?.access === "write")
+            }
+            openSource={openTopicSource}
+            selectedRecipient={explicitDelegationId}
+            selectRecipient={chooseRecipient}
           />
+
+          {mayControl ? (
+            <TopicInlineComposer
+              agentKey={agentKey}
+              serverId={serverId}
+              workspaceId={workspaceId}
+              topicKey={topic.topicKey}
+              leadTitle={topic.leadTitle}
+              hasLeadAgent={Boolean(topic.leadAgentId)}
+              verifiedRecipient={controlEnabled ? route : undefined}
+              requestedCorrection={suggestion}
+              isSubmitting={isReplying}
+              canWrite={canWrite}
+              quoteFocusId={quoteFocusId}
+              onSubmitDesktopReply={handleSubmitDesktop}
+              onActivateCompactReply={handleActivateCompact}
+            />
+          ) : null}
         </View>
       </View>
     </QuoteTopicProvider>
@@ -1252,6 +2160,10 @@ const styles = StyleSheet.create((theme) => ({
     borderWidth: theme.borderWidth[1],
     borderColor: theme.colors.statusWarning,
     backgroundColor: theme.colors.surface0,
+  },
+  conclusionSummary: {
+    color: theme.colors.foreground,
+    fontSize: theme.fontSize.base,
   },
   retryLabel: {
     flex: 1,

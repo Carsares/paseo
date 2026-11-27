@@ -1,3 +1,5 @@
+import { TopicControlService } from "./topic-control/service.js";
+import { delegationIdentity } from "./topic-control/store.js";
 import { mergeTopicDelegationAnchors } from "./agent/tools/topic-delegation.js";
 import { rewindDirectoriesOverlap } from "./agent-rewind-scope.js";
 import { handleHostProxyRequest, isHostProxyRequest } from "./network/host-proxy-rpc.js";
@@ -280,6 +282,7 @@ export interface ServerFeatureOverrides {
   relayConfig?: boolean;
   topicWorkbenchV1?: boolean;
   topicPromptRetryV1?: boolean;
+  workspaceTopicControlV1?: boolean;
   workspaceTopicThreads?: boolean;
   workspaceTopicReadState?: boolean;
   workspaceTodos?: boolean;
@@ -822,6 +825,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly unsubscribeTopicDelegations?: () => void;
   private readonly pendingTaskUpdates = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly durableItems: DurableItemStore;
+  private readonly stopAcceptanceCapture: () => void;
   private readonly unsubscribeDurableItems: () => void;
   private readonly workspaceBaseBranch: WorkspaceBaseBranchService;
   private readonly workspaceLabelService: WorkspaceLabelService | null;
@@ -884,6 +888,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly hubRelationships: HubRelationshipManagement | null;
   private connectionLifecycle: "starting" | "accepting" | "stopping" = "accepting";
   private readonly featureOverrides: ServerFeatureOverrides;
+  private readonly topicControl?: TopicControlService;
   private readonly topicThreadStore: TopicThreadStore;
   readonly decideTopicAction: ReturnType<typeof createTopicDecisionService>;
   private readonly topicReadState: TopicReadStateStore;
@@ -1186,15 +1191,11 @@ export class VoiceAssistantWebSocketServer {
       workspaceRegistry: this.workspaceRegistry,
       agentStorage: this.agentStorage,
     });
-    this.unsubscribeDurableItems = this.durableItems.subscribe((item) => {
-      if (this.featureOverrides.workspaceButlerV1 === false) return;
-      this.broadcast(
-        wrapSessionMessage({
-          type: "workspace.durable_item.updated",
-          payload: { workspaceId: item.workspaceId, item },
-        }),
-      );
-    });
+    this.topicControl = this.openTopicControl(paseoHome, serverId);
+    this.stopAcceptanceCapture = this.registerTopicAcceptanceCapture();
+    this.unsubscribeDurableItems = this.durableItems.subscribe((item) =>
+      this.publishDurableItem(item),
+    );
     this.decideTopicAction = createTopicDecisionService({
       serverId,
       store: this.topicThreadStore,
@@ -1202,6 +1203,8 @@ export class VoiceAssistantWebSocketServer {
       workspaceRegistry: this.workspaceRegistry,
       taskLedger: this.taskLedger,
       durableItems: this.durableItems,
+      withCurrentAcceptance: (scope, item, commit, approve) =>
+        this.topicControl?.withCurrentAcceptance(item, commit, scope, approve) ?? commit(),
       broadcast: (message) => {
         if (
           message.type === "workspace.topic.thread.updated" ||
@@ -1660,6 +1663,11 @@ export class VoiceAssistantWebSocketServer {
   private observeTopicDelegations() {
     const delegations = this.agentManager.topicDelegations;
     return delegations?.subscribe((scope) => {
+      void this.topicControl
+        ?.refresh(scope)
+        .catch((err: unknown) =>
+          this.logger.warn({ err, ...scope }, "Failed to refresh topic control"),
+        );
       void this.publishTopicDelegations(delegations, scope).catch((err) =>
         this.logger.warn({ err, ...scope }, "Failed to publish topic delegation"),
       );
@@ -1694,6 +1702,14 @@ export class VoiceAssistantWebSocketServer {
       knownTasks ??
       (anchor.taskId && anchor.rootMessageId ? await this.taskLedger.list(anchor.workspaceId) : []);
     const stored = await this.topicThreadStore.upsertAnchor(anchor, undefined, tasks);
+    await this.topicControl
+      ?.refresh(anchor)
+      .catch((err: unknown) =>
+        this.logger.warn(
+          { err, workspaceId: anchor.workspaceId },
+          "Failed to refresh topic control",
+        ),
+      );
     this.broadcast(
       wrapSessionMessage({
         type: "workspace.topic.anchor.updated",
@@ -1836,7 +1852,95 @@ export class VoiceAssistantWebSocketServer {
     );
   }
 
+  private publishDurableItem(
+    item: Parameters<Parameters<DurableItemStore["subscribe"]>[0]>[0],
+  ): void {
+    if (item.kind === "acceptance") {
+      void this.topicControl
+        ?.refreshWorkspace(item.workspaceId)
+        .catch((err: unknown) =>
+          this.logger.warn(
+            { err, workspaceId: item.workspaceId },
+            "Failed to refresh topic acceptance",
+          ),
+        );
+    }
+    if (this.featureOverrides.workspaceButlerV1 === false) return;
+    this.broadcast(
+      wrapSessionMessage({
+        type: "workspace.durable_item.updated",
+        payload: { workspaceId: item.workspaceId, item },
+      }),
+    );
+  }
+
+  private openTopicControl(paseoHome: string, serverId: string): TopicControlService | undefined {
+    if (
+      this.featureOverrides.workspaceTopicControlV1 !== false &&
+      this.featureOverrides.workspaceTopicThreads !== false &&
+      this.featureOverrides.topicWorkbenchV1 !== false &&
+      this.featureOverrides.workspaceButlerV1 !== false &&
+      this.featureOverrides.workspaceDurableItemsV1 !== false &&
+      this.agentManager.topicDelegations
+    ) {
+      return new TopicControlService({
+        paseoHome,
+        serverId,
+        manager: this.agentManager,
+        storage: this.agentStorage,
+        threads: this.topicThreadStore,
+        requireMain: this.topicReplyRouter.requireMain,
+        listTasks: (workspaceId) => this.taskLedger.list(workspaceId),
+        listItems: async (workspaceId) => {
+          const items = [];
+          let cursor: string | undefined;
+          do {
+            const page = await this.durableItems.list({
+              serverId,
+              workspaceId,
+              cursor,
+              limit: 100,
+            });
+            items.push(...page.items);
+            cursor = page.nextCursor ?? undefined;
+          } while (cursor);
+          return items;
+        },
+        available: async ({ workspaceId, mainAgentId }) => {
+          const workspace = await this.workspaceRegistry.get(workspaceId);
+          if (
+            !workspace?.topic ||
+            workspace.archivedAt ||
+            workspace.untrustedSource ||
+            workspace.background
+          )
+            return false;
+          const records = await this.agentStorage.listByWorkspaces(new Set([workspaceId]));
+          const candidates = records.filter(
+            (agent) =>
+              !agent.internal && !agent.archivedAt && isMainControlAgentLabels(agent.labels),
+          );
+          return candidates.length === 1 && candidates[0]?.id === mainAgentId;
+        },
+        logger: this.logger,
+        publish: (update) => {
+          for (const session of this.listSessions()) session.publishTopicControl(update);
+        },
+      });
+    }
+  }
+
+  private registerTopicAcceptanceCapture(): () => void {
+    const controls = this.topicControl;
+    return controls
+      ? this.durableItems.registerAcceptanceCapture((source, create) =>
+          controls.captureAcceptance(source, create),
+        )
+      : () => {};
+  }
+
   private workspaceTopicFeatures(): {
+    workspaceTopicControlV1?: true;
     workspaceTopicThreads?: true;
     workspaceTopicReplyRetry?: true;
     workspaceTopicReadState?: true;
@@ -1845,6 +1949,7 @@ export class VoiceAssistantWebSocketServer {
     workspaceTopicAnchorEvents?: true;
   } {
     const features: {
+      workspaceTopicControlV1?: true;
       workspaceTopicThreads?: true;
       workspaceTopicReplyRetry?: true;
       workspaceTopicReadState?: true;
@@ -1861,6 +1966,7 @@ export class VoiceAssistantWebSocketServer {
       features.workspaceTopicReadState = true;
     if (this.featureOverrides.workspaceTodos !== false) features.workspaceTodos = true;
     if (this.featureOverrides.workspaceButlerV1 !== false) features.workspaceButlerV1 = true;
+    if (this.topicControl) features.workspaceTopicControlV1 = true;
     return features;
   }
 
@@ -1954,24 +2060,27 @@ export class VoiceAssistantWebSocketServer {
     principalId: string,
     permissions: readonly DaemonPermission[],
   ): void {
-    for (const [socket, link] of this.hostLinks) {
-      if (this.sessions.get(socket)?.principalId === principalId) {
-        link.close("permission_denied");
-        this.hostLinks.delete(socket);
-      }
-    }
     for (const pending of this.pendingConnections.values()) {
       if (pending.admission?.principalId === principalId) {
         pending.admission = { ...pending.admission, permissions };
       }
     }
-    for (const connection of new Set(this.externalSessionsByKey.values())) {
+    for (const connection of new Set([
+      ...this.externalSessionsByKey.values(),
+      ...this.sessions.values(),
+    ])) {
       if (connection.principalId === principalId) {
         connection.session.setPermissions(
           connection.permissionCeiling
             ? permissions.filter((permission) => connection.permissionCeiling!.includes(permission))
             : permissions,
         );
+      }
+    }
+    for (const [socket, link] of this.hostLinks) {
+      if (this.sessions.get(socket)?.principalId === principalId) {
+        link.close("permission_denied");
+        this.hostLinks.delete(socket);
       }
     }
   }
@@ -1991,6 +2100,8 @@ export class VoiceAssistantWebSocketServer {
     this.unsubscribeTaskLedger();
     this.unsubscribeTopicDelegations?.();
     this.unsubscribeDurableItems();
+    this.stopAcceptanceCapture();
+    this.topicControl?.close();
     for (const timer of this.pendingTaskUpdates.values()) clearTimeout(timer);
     this.pendingTaskUpdates.clear();
     await this.topicReplyRouter.close();
@@ -2612,15 +2723,17 @@ export class VoiceAssistantWebSocketServer {
         },
       },
       topicThreadStore: this.topicThreadStore,
+      topicControl: this.topicControl,
       persistTopicAnchor: (anchor) => this.persistTopicAnchor(anchor),
       decideWorkspaceTopic:
         this.featureOverrides.workspaceButlerV1 === false
           ? undefined
-          : (request, principalId) =>
+          : (request, principalId, assertCurrent) =>
               this.decideTopicAction(request, {
                 origin: "decision_reply",
                 serverId: this.serverId,
                 principalId,
+                assertCurrent,
               }),
       publishTopicReadUpdate: (message) => this.broadcast({ type: "session", message }),
       publishTodoUpdate: (message) => this.broadcast({ type: "session", message }),
@@ -4496,6 +4609,7 @@ export class VoiceAssistantWebSocketServer {
     childServerId: string,
     taskId: string | undefined,
     rootMessageId: string | undefined,
+    sourceMessageId: string,
   ) {
     const store = this.agentManager.topicDelegations;
     if (!store || !report.parentReportStatus || !rootMessageId || childServerId !== this.serverId)
@@ -4503,6 +4617,12 @@ export class VoiceAssistantWebSocketServer {
     const reportIdentity = decodeParentReportIdentity(report.id);
     const turnId = record.reportTurnId ?? reportIdentity.turnId;
     if (!turnId) return;
+    const matchesSource = [
+      [reportIdentity.turnId, turnId],
+      [reportIdentity.rootMessageId, rootMessageId],
+      [reportIdentity.taskId, taskId],
+    ].every(([observed, expected]) => observed === undefined || observed === expected);
+    if (!matchesSource) return;
     const main =
       this.agentManager.getAgent(record.callerAgentId) ??
       (await this.agentStorage.get(record.callerAgentId));
@@ -4521,6 +4641,24 @@ export class VoiceAssistantWebSocketServer {
       reportIdentity.id,
       report.parentReportStatus,
     );
+    await this.topicControl
+      ?.recordReport({
+        scope: { workspaceId: delegation.workspaceId, mainAgentId: delegation.mainAgentId },
+        delegationId: delegationIdentity(
+          delegation.workspaceId,
+          childServerId,
+          record.childAgentId,
+          delegation.messageId,
+        ),
+        turnId,
+        targetAgentId: record.childAgentId,
+        sourceMessageId,
+        text: report.prompt.replace(/^Report to parent \(\w+\):\n\n/, ""),
+        status: report.parentReportStatus,
+      })
+      .catch((err: unknown) =>
+        this.logger.warn({ err, sourceMessageId }, "Failed to record topic report evidence"),
+      );
   }
 
   private resolveSilentReportTopicKey(
@@ -4719,7 +4857,14 @@ export class VoiceAssistantWebSocketServer {
           : report.reportedAt;
         if (explicit && record.serverId)
           await this.applyRemoteReportSupersession(record, report.id);
-        await this.recordDelegationReport(record, report, childServerId, taskId, rootMessageId);
+        await this.recordDelegationReport(
+          record,
+          report,
+          childServerId,
+          taskId,
+          rootMessageId,
+          messageId,
+        );
         if (
           await this.tryHandleSilentFinishReport({
             record,

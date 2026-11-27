@@ -2055,3 +2055,200 @@ describe("topic isolation attribution stamps and escalation fields", () => {
     expect(validatedAnchor.success).toBe(true);
   });
 });
+
+describe("workspace topic control compatibility", () => {
+  const address = {
+    workspaceId: "workspace",
+    mainAgentId: "main",
+    topicKey: "task:task-b",
+    delegationId: "delegation-b",
+    requestId: "rpc-1",
+    clientMessageId: "user-action-1",
+    routeRevision: "route-1",
+  };
+  const turn = { expectedTurnId: "turn-b", expectedSessionGeneration: "generation-b" };
+
+  test("accepts old snapshots and preserves source-only unlocated approvals", () => {
+    const snapshot = {
+      workspaceId: address.workspaceId,
+      mainAgentId: address.mainAgentId,
+      snapshotEpoch: "epoch",
+      revision: 1,
+      topics: [],
+      nextCursor: null,
+    };
+    const parse = (value: object) =>
+      SessionOutboundMessageSchema.safeParse({
+        type: "workspace.topic.control.list.response",
+        payload: { requestId: address.requestId, result: { status: "ok", snapshot: value } },
+      });
+    expect(parse(snapshot)).toMatchObject({
+      success: true,
+      data: { payload: { result: { snapshot } } },
+    });
+    const updated = {
+      ...snapshot,
+      unlocatedPermissions: [
+        { targetServerId: "host", targetAgentId: "specialist", sourceRequestId: "source" },
+      ],
+    };
+    expect(parse(updated)).toMatchObject({
+      success: true,
+      data: { payload: { result: { snapshot: updated } } },
+    });
+  });
+
+  test("accepts old subscription acknowledgements and newer acknowledgements with actual access", () => {
+    const result = {
+      workspaceId: address.workspaceId,
+      mainAgentId: address.mainAgentId,
+      subscriptionId: "source-sub",
+      active: true,
+      status: "ok",
+      snapshotEpoch: "epoch",
+      revision: 1,
+    };
+    const parse = (value: object) =>
+      SessionOutboundMessageSchema.safeParse({
+        type: "workspace.topic.control.subscription.set.response",
+        payload: { requestId: address.requestId, result: value },
+      });
+    expect(parse(result)).toMatchObject({ success: true, data: { payload: { result } } });
+    expect(parse({ ...result, access: "write" })).toMatchObject({
+      success: true,
+      data: { payload: { result: { ...result, access: "write" } } },
+    });
+    expect(parse({ ...result, access: "none" }).success).toBe(false);
+  });
+
+  test("reserves the wildcard for subscription-wide access changes", () => {
+    const payload = {
+      workspaceId: address.workspaceId,
+      mainAgentId: address.mainAgentId,
+      subscriptionId: "source-sub",
+      snapshotEpoch: "epoch",
+      revision: 0,
+    };
+    const parse = (fields: object) =>
+      SessionOutboundMessageSchema.safeParse({
+        type: "workspace.topic.control.updated",
+        payload: { ...payload, ...fields },
+      });
+    for (const access of ["none", "read_only", "write"]) {
+      expect(parse({ topicKey: "*", change: { kind: "access_changed", access } }).success).toBe(
+        true,
+      );
+    }
+    expect(
+      parse({ topicKey: "*", change: { kind: "access_changed", access: "owner" } }).success,
+    ).toBe(false);
+    expect(
+      parse({ topicKey: address.topicKey, change: { kind: "access_changed", access: "none" } })
+        .success,
+    ).toBe(false);
+    for (const kind of ["refresh", "removed"]) {
+      expect(parse({ topicKey: address.topicKey, change: { kind } }).success).toBe(true);
+      expect(parse({ topicKey: "*", change: { kind } }).success).toBe(false);
+    }
+    expect(
+      SessionInboundMessageSchema.safeParse({
+        ...address,
+        type: "workspace.topic.control.list.request",
+        topicKey: "*",
+      }).success,
+    ).toBe(false);
+  });
+
+  test("accepts both negotiation shapes and preserves the direct permission wire request", () => {
+    const legacy = { status: "server_info", serverId: "host", hostname: null, version: null };
+    expect(ServerInfoStatusPayloadSchema.parse(legacy)).toMatchObject(legacy);
+    expect(
+      ServerInfoStatusPayloadSchema.parse({
+        ...legacy,
+        features: { workspaceTopicControlV1: true },
+      }).features?.workspaceTopicControlV1,
+    ).toBe(true);
+    const hello = {
+      type: "hello",
+      clientId: "sdk",
+      clientType: "cli",
+      protocolVersion: 1,
+    };
+    expect(WSHelloMessageSchema.safeParse(hello).success).toBe(true);
+    expect(
+      WSHelloMessageSchema.parse({
+        ...hello,
+        capabilities: { [CLIENT_CAPS.workspaceTopicControlV1]: true },
+      }).capabilities?.[CLIENT_CAPS.workspaceTopicControlV1],
+    ).toBe(true);
+    const direct = {
+      type: "agent_permission_response",
+      requestId: "original-permission",
+      agentId: "shared-specialist",
+      response: { behavior: "allow", updatedInput: { answers: { question: "Yes" } } },
+    };
+    expect(SessionInboundMessageSchema.parse(direct)).toEqual(direct);
+  });
+
+  test("routes all input intents under the same inbound type without accepting crossed branches", () => {
+    const base = { ...address, type: "workspace.topic.control.input.request" };
+    for (const message of [
+      { ...base, intent: "queue", text: "Follow up" },
+      { ...base, intent: "steer", ...turn, text: "Correct the approach" },
+      { ...base, intent: "interrupt_confirmed", ...turn, queuedOperationId: "operation-1" },
+    ])
+      expect(SessionInboundMessageSchema.parse(message)).toEqual(message);
+    for (const message of [
+      { ...base, intent: "queue", text: "Too large".repeat(9000) },
+      { ...base, intent: "queue", ...turn, text: "Wrong branch" },
+      { ...base, intent: "steer", text: "Missing turn" },
+      { ...base, intent: "interrupt_confirmed", ...turn, text: "No saved input" },
+      {
+        ...base,
+        intent: "interrupt_confirmed",
+        ...turn,
+        queuedOperationId: "saved",
+        text: "Different input",
+      },
+      { ...address, type: "workspace.topic.control.stop.request", ...turn, confirmed: false },
+    ])
+      expect(SessionInboundMessageSchema.safeParse(message).success).toBe(false);
+  });
+
+  test("validates the exact permission target and accepts only bounded question answers", () => {
+    const permission = {
+      type: "workspace.topic.control.permission.respond.request",
+      workspaceId: address.workspaceId,
+      mainAgentId: address.mainAgentId,
+      topicKey: address.topicKey,
+      delegationId: address.delegationId,
+      requestId: "transport-request",
+      clientMessageId: address.clientMessageId,
+      sourceRequestId: "original-permission",
+      expectedRevision: 2,
+      targetServerId: "target-host",
+      targetAgentId: "shared-specialist",
+      sessionGeneration: turn.expectedSessionGeneration,
+      turnId: turn.expectedTurnId,
+      actionId: "choose",
+      answers: [{ questionId: "q", value: "Yes" }],
+    };
+    expect(SessionInboundMessageSchema.parse(permission)).toEqual(permission);
+    expect(
+      SessionInboundMessageSchema.safeParse({ ...permission, sessionGeneration: undefined })
+        .success,
+    ).toBe(false);
+    expect(
+      SessionInboundMessageSchema.safeParse({
+        ...permission,
+        answers: Array(17).fill(permission.answers[0]),
+      }).success,
+    ).toBe(false);
+    expect(
+      SessionInboundMessageSchema.safeParse({
+        ...permission,
+        answers: [{ ...permission.answers[0], updatedPermissions: [] }],
+      }).success,
+    ).toBe(false);
+  });
+});

@@ -1,3 +1,12 @@
+import type { ResolvedTopicRoute } from "./topic-control-actions";
+import {
+  matchTopicControl,
+  originalPermissionKey,
+  topicWriteGuard,
+  type UnlocatedPermission,
+  type WatchUnlocatedPermission,
+  useTopicControlObservation,
+} from "./topic-control-observation";
 import { useMessageImageReader } from "@/components/user-message/image-reader";
 import type {
   AgentAttachment,
@@ -246,6 +255,11 @@ export interface TopicStreamListProps {
   streamHead: readonly StreamItem[];
   pendingPermissions: readonly PendingPermission[];
   pendingPermissionsNode?: React.ReactNode;
+  renderOriginalPermissions?: (permissions: readonly PendingPermission[]) => React.ReactNode;
+  onOpenOriginalPermission?: (
+    permission: UnlocatedPermission,
+    watch: WatchUnlocatedPermission,
+  ) => void;
   isTurnActive: boolean;
   isPaneFocused: boolean;
   bottomClearance?: number;
@@ -575,6 +589,8 @@ export const TopicStreamList = memo(function TopicStreamList({
   streamHead,
   pendingPermissions,
   pendingPermissionsNode,
+  renderOriginalPermissions,
+  onOpenOriginalPermission,
   isTurnActive,
   isPaneFocused,
   bottomClearance = 0,
@@ -606,6 +622,24 @@ export const TopicStreamList = memo(function TopicStreamList({
   const openTodoEditor = useTopicStreamViewStore((state) => state.openTodoEditor);
 
   const supportsTopicThreads = useHostFeature(serverId, "workspaceTopicThreads");
+  // COMPAT(workspaceTopicControlV1): added in v0.18.0, remove gate after 2027-06-01.
+  const supportsTopicControl = useHostFeature(serverId, "workspaceTopicControlV1");
+  const { view: controlObservation, refresh: refreshControl } = useTopicControlForPane(
+    client,
+    workspaceId,
+    mainAgentId,
+    { online, supportsTopicControl, paneActive, appVisible },
+  );
+  const controlTopics = controlObservation?.topics ?? null;
+  const writeGuardFor = useCallback(
+    (topic: Pick<TopicUnit, "topicKey" | "taskId" | "rootMessageId">) =>
+      topicWriteGuard(
+        supportsTopicControl,
+        controlObservation,
+        matchTopicControl(controlTopics, topic),
+      ),
+    [controlObservation, controlTopics, supportsTopicControl],
+  );
   const supportsForgeAttachments = useHostFeature(serverId, "forgeSearch");
   const supportsTaskLedger = useHostFeature(serverId, "workspaceTaskLedger");
   // COMPAT(workspaceButlerV1): added in v0.18.0, remove gate after 2027-06-01.
@@ -773,7 +807,6 @@ export const TopicStreamList = memo(function TopicStreamList({
         pendingInboxItems,
         todos: workspaceTodos,
         durableItems: durableResult.data,
-        pendingPermissions,
         readSnapshot,
         legacyReadScope,
         isTurnActive,
@@ -790,7 +823,6 @@ export const TopicStreamList = memo(function TopicStreamList({
       isTurnActive,
       legacyReadScope,
       pendingInboxItems,
-      pendingPermissions,
       readAgentRuntime,
       readSnapshot,
       serverId,
@@ -980,7 +1012,7 @@ export const TopicStreamList = memo(function TopicStreamList({
   const handleFlushTopicInbox = useCallback(
     (topic: TopicUnit) => {
       const taskId = resolveFlushableTaskId(topic);
-      if (!client || !taskId || flushingTopicKey) return;
+      if (!writeGuardFor(topic)() || !client || !taskId || flushingTopicKey) return;
       setFlushingTopicKey(topic.topicKey);
       void client
         .flushAgentInbox(mainAgentId, { taskId })
@@ -991,7 +1023,7 @@ export const TopicStreamList = memo(function TopicStreamList({
           setFlushingTopicKey(null);
         });
     },
-    [client, flushingTopicKey, mainAgentId, onErrorToast],
+    [client, flushingTopicKey, mainAgentId, onErrorToast, writeGuardFor],
   );
 
   const handleOpenAgentBeside = useCallback(
@@ -1021,8 +1053,14 @@ export const TopicStreamList = memo(function TopicStreamList({
       routeMode: TopicReplyRouteMode,
       clientMessageId?: string,
       attachments: ComposerAttachment[] = [],
+      control?: {
+        route: ResolvedTopicRoute | null;
+        explicitDelegationId?: string;
+        signal?: AbortSignal;
+        canWrite?: () => boolean;
+      },
     ): Promise<boolean> => {
-      if (submitLocks.current.has(topic.topicKey)) return false;
+      if (!writeGuardFor(topic)() || submitLocks.current.has(topic.topicKey)) return false;
       submitLocks.current.add(topic.topicKey);
       setReplyingTopics(new Set(submitLocks.current));
       try {
@@ -1040,6 +1078,7 @@ export const TopicStreamList = memo(function TopicStreamList({
             routeMode,
           },
           payload: { text, attachments, cwd: "" },
+          control,
           clientMessageId,
           supportsTopicThreads,
           supportsForgeAttachments,
@@ -1062,29 +1101,33 @@ export const TopicStreamList = memo(function TopicStreamList({
       supportsTopicThreads,
       t,
       workspaceId,
+      writeGuardFor,
     ],
   );
 
   const pickRetryAttachments = useCallback(
-    async (names: string[]) => {
+    async (names: string[], canWrite: () => boolean) => {
       if (!client) throw new Error(t("workspace.terminal.hostDisconnected"));
       // The picker must start during the retry button's press on web.
       const files = await pickFiles();
-      if (!files) return;
+      if (!files || !canWrite()) return;
       if (files.length !== names.length) {
         onErrorToast?.(
           t("topicWorkbench.topicStream.retryUploadFiles", { files: names.join(", ") }),
         );
         return;
       }
-      return (await uploadFileAttachments({ client, files })).map(({ attachment }) => attachment);
+      return (await uploadFileAttachments({ client, files, canUpload: canWrite })).map(
+        ({ attachment }) => attachment,
+      );
     },
     [client, onErrorToast, pickFiles, t],
   );
 
   const handleRetryTopic = useCallback(
     async (topic: TopicUnit, retry: { entryId: string; text: string }) => {
-      if (!supportsTopicThreads || submitLocks.current.has(topic.topicKey)) return;
+      const canWrite = writeGuardFor(topic);
+      if (!canWrite() || !supportsTopicThreads || submitLocks.current.has(topic.topicKey)) return;
       const key = JSON.stringify([
         serverId,
         workspaceId,
@@ -1099,13 +1142,14 @@ export const TopicStreamList = memo(function TopicStreamList({
       try {
         const names = retryUploadNames.get(retry.entryId);
         if (names && !intent?.attachments) {
-          const attachments = await pickRetryAttachments(names);
+          const attachments = await pickRetryAttachments(names, canWrite);
           if (!attachments) return;
           intent = {
             clientMessageId: intent?.clientMessageId ?? generateMessageId(),
             attachments,
           };
         }
+        if (!canWrite()) return;
         intent ??= { clientMessageId: generateMessageId() };
         retryIntents.set(key, intent);
         await replyToWorkspaceTopic({
@@ -1148,11 +1192,18 @@ export const TopicStreamList = memo(function TopicStreamList({
       serverId,
       supportsTopicThreads,
       workspaceId,
+      writeGuardFor,
     ],
   );
 
   const handleActivateCompactReply = useCallback(
-    (topic: TopicUnit, routeMode: TopicReplyRouteMode, quote?: QuoteComposerAttachment) => {
+    (
+      topic: TopicUnit,
+      routeMode: TopicReplyRouteMode,
+      quote?: QuoteComposerAttachment,
+      suggestedText?: string,
+    ) => {
+      if (!writeGuardFor(topic)()) return;
       const active = useTopicStreamViewStore.getState().activeReplyTopicByAgentKey[agentKey];
       const target = {
         topicKey: topic.topicKey,
@@ -1166,19 +1217,24 @@ export const TopicStreamList = memo(function TopicStreamList({
             ? active.routeMode
             : routeMode,
       };
-      if (quote && isHandoffInputLocked(serverId, mainAgentId)) return;
-      const draftKey = quote
-        ? resolveReplyComposerDraftKey({ serverId, workspaceId, agentId: mainAgentId, target })
-        : null;
+      if ((quote || suggestedText) && isHandoffInputLocked(serverId, mainAgentId)) return;
+      const draftKey =
+        quote || suggestedText
+          ? resolveReplyComposerDraftKey({ serverId, workspaceId, agentId: mainAgentId, target })
+          : null;
       if (draftKey && isTopicComposerDraftSubmitting(draftKey)) {
         onErrorToast?.(t("topicWorkbench.topicStream.quoteAfterSending"));
         return;
       }
       setActiveReplyTopic(agentKey, target);
-      if (quote && draftKey) {
+      if ((quote || suggestedText) && draftKey) {
         useDraftStore.getState().updateDraftInput({
           draftKey,
-          update: (draft) => ({ ...draft, attachments: [...draft.attachments, quote] }),
+          update: (draft) => ({
+            ...draft,
+            text: draft.text || suggestedText || "",
+            attachments: quote ? [...draft.attachments, quote] : draft.attachments,
+          }),
         });
       }
       onFocusCompactComposer?.();
@@ -1192,11 +1248,13 @@ export const TopicStreamList = memo(function TopicStreamList({
       setActiveReplyTopic,
       t,
       workspaceId,
+      writeGuardFor,
     ],
   );
 
   const handleActivateCompactDecision = useCallback(
     (topic: TopicUnit, question: string, blockingQuestionGeneration?: string) => {
+      if (!writeGuardFor(topic)()) return;
       setActiveReplyTopic(agentKey, {
         topicKey: topic.topicKey,
         taskId: topic.taskId,
@@ -1214,7 +1272,7 @@ export const TopicStreamList = memo(function TopicStreamList({
       });
       onFocusCompactComposer?.();
     },
-    [agentKey, onFocusCompactComposer, setActiveReplyTopic],
+    [agentKey, onFocusCompactComposer, setActiveReplyTopic, writeGuardFor],
   );
 
   const handleOpenStandaloneDurableItem = useCallback(
@@ -1289,6 +1347,7 @@ export const TopicStreamList = memo(function TopicStreamList({
 
   const handleResumeTopicDecision = useCallback(
     (topicKey: string) => {
+      if (!writeGuardFor({ topicKey })()) return;
       const scopeKey = buildDurableDecisionKey(serverId, workspaceId, agentKey, topicKey);
       const intent = useTopicStreamViewStore.getState().durableDecisionIntents[scopeKey];
       if (!supportsButlerV1 || !intent || intent.status === "sending") return;
@@ -1297,11 +1356,22 @@ export const TopicStreamList = memo(function TopicStreamList({
         return undefined;
       });
     },
-    [agentKey, onErrorToast, sendDurableDecision, serverId, supportsButlerV1, workspaceId],
+    [
+      agentKey,
+      onErrorToast,
+      sendDurableDecision,
+      serverId,
+      supportsButlerV1,
+      workspaceId,
+      writeGuardFor,
+    ],
   );
 
   const handleSubmitTopicDecision = useCallback(
     async (input: TopicDecisionSubmitInput): Promise<TopicDecisionSubmitResult> => {
+      if (!writeGuardFor(input.topic)()) {
+        return { outcome: "error", message: t("topicWorkbench.control.targetChanged") };
+      }
       const unconfirmedMessage = t("topicWorkbench.durableItems.unconfirmed");
       if (input.resolutionKind === "durable_item" && input.durableItem && input.decision) {
         if (
@@ -1376,9 +1446,15 @@ export const TopicStreamList = memo(function TopicStreamList({
       supportsButlerV1,
       t,
       workspaceId,
+      writeGuardFor,
     ],
   );
 
+  const todoWriteScope = useCallback(
+    ({ topicKey, taskId, rootMessageId }: TopicUnit) =>
+      supportsTopicControl ? { mainAgentId, topicKey, taskId, rootMessageId } : undefined,
+    [mainAgentId, supportsTopicControl],
+  );
   const handleConvertToTodo = useCallback(
     (input: {
       topic: TopicUnit;
@@ -1387,9 +1463,11 @@ export const TopicStreamList = memo(function TopicStreamList({
       sourceMessageId?: string;
       authorAgentId?: string;
     }) => {
+      if (!writeGuardFor(input.topic)()) return;
       openTodoEditor({
         serverId,
         workspaceId,
+        topicWriteScope: todoWriteScope(input.topic),
         initialTitle: input.title,
         initialNote: input.note,
         source: {
@@ -1403,30 +1481,35 @@ export const TopicStreamList = memo(function TopicStreamList({
         },
       });
     },
-    [mainAgentId, openTodoEditor, serverId, workspaceId],
+    [mainAgentId, openTodoEditor, serverId, todoWriteScope, workspaceId, writeGuardFor],
   );
 
   const handleToggleTodoStatus = useCallback(
-    (todo: WorkspaceTodoItem) => {
+    (todo: WorkspaceTodoItem, topic: TopicUnit) => {
+      const canWrite = writeGuardFor(topic);
+      if (!canWrite()) return;
       setTodoStatus.mutate({
+        canWrite,
         workspaceId,
         todoId: todo.todoId,
         expectedRevision: todo.revision,
         status: todo.status === "completed" ? "pending" : "completed",
       });
     },
-    [setTodoStatus, workspaceId],
+    [setTodoStatus, workspaceId, writeGuardFor],
   );
 
   const handleEditTodo = useCallback(
-    (todo: WorkspaceTodoItem) => {
+    (todo: WorkspaceTodoItem, topic: TopicUnit) => {
+      if (!writeGuardFor(topic)()) return;
       openTodoEditor({
+        topicWriteScope: todoWriteScope(topic),
         serverId,
         workspaceId,
         existingTodo: todo,
       });
     },
-    [openTodoEditor, serverId, workspaceId],
+    [openTodoEditor, serverId, todoWriteScope, workspaceId, writeGuardFor],
   );
 
   const handleShowAllTopics = useCallback(() => {
@@ -1458,6 +1541,11 @@ export const TopicStreamList = memo(function TopicStreamList({
         onScroll={handleScroll}
         scrollEventThrottle={120}
       >
+        {online && !supportsTopicControl ? (
+          <View style={styles.loadOlderBar}>
+            <Text>{t("topicWorkbench.control.updateHost")}</Text>
+          </View>
+        ) : null}
         {hasOlder ? (
           <View style={styles.loadOlderBar}>
             <Button
@@ -1513,6 +1601,12 @@ export const TopicStreamList = memo(function TopicStreamList({
                   serverId={serverId}
                   workspaceId={workspaceId}
                   topic={topic}
+                  mainAgentId={mainAgentId}
+                  controlEnabled={supportsTopicControl}
+                  controlClient={online ? client : null}
+                  control={matchTopicControl(controlTopics, topic)}
+                  controlObservation={controlObservation}
+                  refreshControl={refreshControl}
                   imageReader={imageReader}
                   isPaneFocused={isPaneFocused}
                   viewportBounds={viewportBounds}
@@ -1548,11 +1642,152 @@ export const TopicStreamList = memo(function TopicStreamList({
             </DisclosureRow>
           ))
         )}
-        {pendingPermissionsNode}
+        <TopicOriginalPermissions
+          controlObservation={controlObservation}
+          onOpenOriginalPermission={onOpenOriginalPermission}
+          pendingPermissions={pendingPermissions}
+          serverId={serverId}
+          online={online}
+          supportsTopicControl={supportsTopicControl}
+          agentKey={agentKey}
+          refresh={refreshControl}
+          renderOriginalPermissions={renderOriginalPermissions}
+          pendingPermissionsNode={pendingPermissionsNode}
+        />
       </ScrollView>
     </View>
   );
 });
+
+function UnlocatedPermissionLink({
+  permission,
+  open,
+  watch,
+}: {
+  permission: UnlocatedPermission;
+  open: NonNullable<TopicStreamListProps["onOpenOriginalPermission"]>;
+  watch: WatchUnlocatedPermission;
+}) {
+  const { t } = useTranslation();
+  const handlePress = useCallback(() => {
+    open(permission, watch);
+  }, [open, permission, watch]);
+  return (
+    <Button variant="ghost" size="sm" onPress={handlePress}>
+      {t("topicWorkbench.control.openUnlocatedPermission", {
+        agent: permission.targetAgentId,
+        host: permission.targetServerId,
+        request: permission.sourceRequestId,
+      })}
+    </Button>
+  );
+}
+
+function TopicOriginalPermissions({
+  controlObservation,
+  onOpenOriginalPermission,
+  pendingPermissions,
+  serverId,
+  online,
+  supportsTopicControl,
+  agentKey,
+  refresh,
+  renderOriginalPermissions,
+  pendingPermissionsNode,
+}: Pick<
+  TopicStreamListProps,
+  | "serverId"
+  | "pendingPermissions"
+  | "renderOriginalPermissions"
+  | "pendingPermissionsNode"
+  | "onOpenOriginalPermission"
+> & {
+  controlObservation: ReturnType<typeof useTopicControlObservation>["view"];
+  online: boolean;
+  supportsTopicControl: boolean;
+  agentKey: string;
+  refresh: () => void;
+}) {
+  const { t } = useTranslation();
+  const setTopicStreamMode = useTopicStreamViewStore((state) => state.setViewMode);
+  const openSource = useCallback(
+    () => setTopicStreamMode(agentKey, "timeline"),
+    [agentKey, setTopicStreamMode],
+  );
+  if (!online) return null;
+  if (!supportsTopicControl) {
+    return renderOriginalPermissions?.(pendingPermissions) ?? pendingPermissionsNode;
+  }
+
+  const located = new Set<string>();
+  for (const control of controlObservation?.topics?.values() ?? []) {
+    for (const { turn, sourceRequestId } of control.permissions) {
+      located.add(originalPermissionKey({ ...turn, sourceRequestId }));
+    }
+  }
+  const unlocated = new Map<string, UnlocatedPermission>();
+  for (const permission of controlObservation?.unlocatedPermissions ?? []) {
+    const key = originalPermissionKey(permission);
+    if (!located.has(key)) unlocated.set(key, permission);
+  }
+  const hasUnlocatedMain = pendingPermissions.some(({ agentId, request }) => {
+    const key = originalPermissionKey({
+      targetAgentId: agentId,
+      targetServerId: serverId,
+      sourceRequestId: request.id,
+    });
+    return !located.has(key) && !unlocated.has(key);
+  });
+  const watch = controlObservation?.watchUnlocatedPermission;
+  if (!hasUnlocatedMain && unlocated.size === 0) return null;
+  return (
+    <View style={styles.loadOlderBar} testID="topic-unlocated-permissions">
+      <Text>{t("topicWorkbench.control.pendingLocation")}</Text>
+      <Button variant="ghost" size="sm" onPress={refresh}>
+        {t("topicWorkbench.control.refresh")}
+      </Button>
+      {hasUnlocatedMain ? (
+        <Button variant="ghost" size="sm" onPress={openSource}>
+          {t("topicWorkbench.control.openSource")}
+        </Button>
+      ) : null}
+      {watch && onOpenOriginalPermission
+        ? [...unlocated].map(([key, permission]) => (
+            <UnlocatedPermissionLink
+              key={key}
+              permission={permission}
+              open={onOpenOriginalPermission}
+              watch={watch}
+            />
+          ))
+        : null}
+    </View>
+  );
+}
+
+function useTopicControlForPane(
+  client: Parameters<typeof useTopicControlObservation>[0],
+  workspaceId: string,
+  mainAgentId: string,
+  {
+    online,
+    supportsTopicControl,
+    paneActive,
+    appVisible,
+  }: {
+    online: boolean;
+    supportsTopicControl: boolean;
+    paneActive: boolean;
+    appVisible: boolean;
+  },
+) {
+  return useTopicControlObservation(
+    client,
+    workspaceId,
+    mainAgentId,
+    online && supportsTopicControl && paneActive && appVisible,
+  );
+}
 
 export function useTopicStreamMarkAllRead(input: {
   serverId: string;

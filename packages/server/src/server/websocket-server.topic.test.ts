@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { getOpenAgentTabLabel } from "@getpaseo/protocol/agent-labels";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
+import { FileTransferOpcode } from "@getpaseo/protocol/binary-frames/index";
 import { PARENT_AGENT_ID_LABEL, PARENT_REPORTING_LABEL } from "@getpaseo/protocol/agent-labels";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -18,21 +19,27 @@ import {
 import { expect, test, vi, type TestContext } from "vitest";
 import { createTestLogger } from "../test-utils/test-logger.js";
 import { WebSocket, type RawData } from "ws";
-import type { AgentPromptInput } from "./agent/agent-sdk-types.js";
+import type { AgentPromptInput, SteerResult } from "./agent/agent-sdk-types.js";
 import { AgentManager } from "./agent/agent-manager.js";
 import { ensureAgentLoaded } from "./agent/agent-loading.js";
 import { QueuedPromptLoadError } from "./agent/agent-prompt.js";
 import { TASK_ID_LABEL, TOPIC_ROOT_MESSAGE_ID_LABEL } from "./agent/hierarchy-policy.js";
+import { mapClaudeRunningToolCall } from "./agent/providers/claude/tool-call-mapper.js";
 import { WorkspaceTaskLedgerStore } from "./agent/task-ledger/index.js";
+import * as durableEvidence from "./durable-items/evidence.js";
 import { openDurableItemStore } from "./durable-items/requests.js";
 import { resetInMemoryPeerDispatchStateForTest } from "./agent/agent-messages/envelope.js";
 import { MessageReceipts } from "./message-receipts/index.js";
+import { Session } from "./session.js";
 import { createTestAgentClients } from "./test-utils/fake-agent-client.js";
 import { createTestPaseoDaemon, type TestPaseoDaemon } from "./test-utils/paseo-daemon.js";
 import { TopicThreadStore } from "./topic-threads/store.js";
 import { FileUploadStore } from "./file-upload/index.js";
 import { WorkspaceAutoName } from "./workspace-auto-name.js";
 import { FileBackedWorkspaceRegistry } from "./workspace-registry.js";
+import { VoiceAssistantWebSocketServer } from "./websocket-server.js";
+import { TopicControlStore } from "./topic-control/store.js";
+import { TopicControlService } from "./topic-control/service.js";
 
 const LEGACY_CLIENT = "topic-tests-legacy";
 const CURRENT_CLIENT = "topic-tests-current";
@@ -195,6 +202,116 @@ test(
     const refreshed = await cold.listWorkspaceTopicEntries(address);
     expect(refreshed.anchors[0]?.imageAttachments).toEqual([rootImage]);
     expect(refreshed.entries[0]?.imageAttachments).toEqual([replyImage]);
+  },
+  TEST_TIMEOUT,
+);
+
+test.for(["disconnect", "revoke and restore"] as const)(
+  "does not publish an attachment if its upload authorization changes at registration (%s)",
+  async (condition, context) => {
+    const daemon = await startDaemon(context);
+    const connect = async (clientId: string) => {
+      const client = new DaemonClient({
+        url: `ws://127.0.0.1:${daemon.port}/ws`,
+        clientId,
+        appVersion: CURRENT_APP_VERSION,
+      });
+      context.onTestFinished(() => client.close());
+      await client.connect();
+      return client;
+    };
+    const client = await connect("pending-attachment");
+    const peer = await connect("independent-attachment");
+    const ready = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<void>();
+    const disconnected = Promise.withResolvers<void>();
+    const requestId = randomUUID();
+    let route: { session: Session; source: object } | undefined;
+    const handleBinary = Session.prototype.handleBinaryFrame;
+    const clearSource = Session.prototype.clearAgentTimelineSubscription;
+    const frames = vi
+      .spyOn(Session.prototype, "handleBinaryFrame")
+      .mockImplementation(async function (this: Session, frame, from) {
+        if (
+          frame.kind !== "file_transfer" ||
+          frame.frame.opcode !== FileTransferOpcode.FileEnd ||
+          frame.frame.requestId !== requestId
+        )
+          return handleBinary.call(this, frame, from);
+        route = { session: this, source: from };
+        try {
+          await handleBinary.call(this, frame, from);
+        } finally {
+          finished.resolve();
+        }
+      });
+    const closes = vi
+      .spyOn(Session.prototype, "clearAgentTimelineSubscription")
+      .mockImplementation(function (this: Session, from) {
+        clearSource.call(this, from);
+        if (this === route?.session && from === route.source) disconnected.resolve();
+      });
+    const writeRegistration = fs.writeFile;
+    const receiptsDir = join(daemon.paseoHome, "upload-receipts");
+    const uploadsDir = join(daemon.paseoHome, "uploads");
+    const hold = vi.spyOn(fs, "writeFile").mockImplementation(async (...args) => {
+      await writeRegistration(...args);
+      if (dirname(String(args[0])) !== receiptsDir || !String(args[1]).includes("pending.txt"))
+        return;
+      ready.resolve();
+      await release.promise;
+    });
+    try {
+      const upload = {
+        fileName: "pending.txt",
+        mimeType: "text/plain",
+        bytes: Buffer.from("attachment"),
+      };
+      const pending = client.uploadFile({ ...upload, requestId }).then(
+        (result) => ({ result }),
+        (error: unknown) => ({ error }),
+      );
+      await Promise.race([
+        ready.promise,
+        pending.then(() => {
+          throw new Error("Upload finished before preparing the registration");
+        }),
+      ]);
+      if (!route) throw new Error("Upload did not enter the session's file transfer handler");
+      const [pendingId] = await readdir(uploadsDir);
+      expect(pendingId).toBeDefined();
+      const independent = await peer.uploadFile({ ...upload, fileName: "independent.txt" });
+      expect(independent.file?.id).toBeDefined();
+
+      if (condition === "disconnect") {
+        await client.close();
+        await disconnected.promise;
+      } else {
+        const { session: sender } = route;
+        const permissions = sender.getPermissions();
+        expect(permissions).toContain("workspace.write");
+        sender.setPermissions(permissions.filter((permission) => permission !== "workspace.write"));
+        sender.setPermissions(permissions);
+      }
+      release.resolve();
+      await finished.promise;
+      if (condition === "disconnect") {
+        expect(await pending).toHaveProperty("error");
+      } else {
+        expect(await pending).toMatchObject({
+          result: { file: null, error: expect.stringContaining("Workspace write access changed") },
+        });
+      }
+      expect(await readdir(uploadsDir)).toEqual([independent.file!.id]);
+      expect(await readdir(receiptsDir)).toEqual([independent.file!.id + ".json"]);
+      expect(await readFile(independent.file!.path)).toEqual(upload.bytes);
+    } finally {
+      release.resolve();
+      frames.mockRestore();
+      closes.mockRestore();
+      hold.mockRestore();
+    }
   },
   TEST_TIMEOUT,
 );
@@ -491,6 +608,23 @@ function waitForSession<T>(
   select: (message: SessionOutboundMessage) => T | undefined,
   timeoutMs = 6_000,
 ): Promise<T> {
+  return waitForJsonFrame(
+    socket,
+    description,
+    (frame) => {
+      const parsed = WSOutboundMessageSchema.safeParse(frame);
+      if (parsed.success && parsed.data.type === "session") return select(parsed.data.message);
+    },
+    timeoutMs,
+  );
+}
+
+function waitForJsonFrame<T>(
+  socket: WebSocket,
+  description: string,
+  select: (frame: ReturnType<typeof JSON.parse>) => T | undefined,
+  timeoutMs = 6_000,
+): Promise<T> {
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
       cleanup();
@@ -498,9 +632,7 @@ function waitForSession<T>(
     }, timeoutMs);
     const onMessage = (data: RawData, isBinary: boolean) => {
       if (isBinary) return;
-      const parsed = WSOutboundMessageSchema.safeParse(JSON.parse(data.toString()));
-      if (!parsed.success || parsed.data.type !== "session") return;
-      const selected = select(parsed.data.message);
+      const selected = select(JSON.parse(data.toString()));
       if (selected === undefined) return;
       cleanup();
       resolve(selected);
@@ -624,6 +756,33 @@ async function openInteractiveAgent(socket: WebSocket, agentId: string): Promise
   );
   send(socket, { type: "refresh_agent_request", agentId, requestId });
   await refreshed;
+}
+
+async function connectTopicTaskTools(
+  context: TestContext,
+  daemon: TestPaseoDaemon,
+  mainAgentId: string,
+) {
+  await ensureAgentLoaded(mainAgentId, {
+    agentManager: daemon.daemon.agentManager,
+    agentStorage: daemon.daemon.agentStorage,
+    logger: createTestLogger(),
+  });
+  const tools = new Client({ name: "topic-task-verification", version: "1" });
+  context.onTestFinished(() => tools.close());
+  await tools.connect(
+    new StreamableHTTPClientTransport(
+      new URL(`http://127.0.0.1:${daemon.port}/mcp/agents?callerAgentId=${mainAgentId}`),
+      {
+        requestInit: {
+          headers: {
+            Authorization: `Bearer ${daemon.daemon.agentManager.getMcpAuthToken(mainAgentId)}`,
+          },
+        },
+      },
+    ),
+  );
+  return tools;
 }
 
 async function createEmptySideChat(
@@ -2772,6 +2931,2624 @@ test(
         }),
       }),
     );
+  },
+  TEST_TIMEOUT,
+);
+
+test(
+  "isolates two delegations of one specialist across topic control and direct approvals",
+  async (context) => {
+    const reportTurn = Promise.withResolvers<void>();
+    const finishReportTurn = Promise.withResolvers<void>();
+    const reportDispatch = Promise.withResolvers<void>();
+    const deliverReport = Promise.withResolvers<void>();
+    const steer = vi.fn(async (): Promise<SteerResult> => ({ status: "unavailable" }));
+    const followupGate = Promise.withResolvers<void>();
+    const interruptedTurn = Promise.withResolvers<void>();
+    const approvedTurn = Promise.withResolvers<void>();
+    const finishQuickSteer = Promise.withResolvers<void>();
+    const finishUncertainSteer = Promise.withResolvers<void>();
+    const finishAcceptanceTurn = Promise.withResolvers<void>();
+    const finishUnreviewableTurn = Promise.withResolvers<void>();
+    const startTurn = vi.fn();
+    const interrupt = vi.fn(() => interruptedTurn.resolve());
+    context.onTestFinished(() => {
+      finishReportTurn.resolve();
+      deliverReport.resolve();
+      followupGate.resolve();
+      interruptedTurn.resolve();
+      approvedTurn.resolve();
+      finishQuickSteer.resolve();
+      finishUncertainSteer.resolve();
+      finishAcceptanceTurn.resolve();
+      finishUnreviewableTurn.resolve();
+    });
+    const daemon = await startDaemon(context, {
+      mcpEnabled: true,
+      agentClients: createTestAgentClients({
+        onInterrupt: interrupt,
+        onStartTurn: startTurn,
+        steerActiveTurn: steer,
+        beforeTurnComplete: async (prompt) => {
+          if (typeof prompt !== "string") return;
+          if (prompt.includes("Please say timeline test")) {
+            reportTurn.resolve();
+            await finishReportTurn.promise;
+          }
+          if (prompt.includes("Keep the receipt delivered")) await followupGate.promise;
+          if (prompt.includes("Turn awaiting confirmed interruption"))
+            await interruptedTurn.promise;
+          if (prompt.includes("resume-proof.txt")) await approvedTurn.promise;
+          if (prompt === "Quick steer target") await finishQuickSteer.promise;
+          if (prompt === "Uncertain steer target") await finishUncertainSteer.promise;
+          if (prompt === "Respond with exactly: Initial same-turn delivery")
+            await finishAcceptanceTurn.promise;
+          if (prompt === "Respond with exactly: File output") await finishUnreviewableTurn.promise;
+        },
+      }),
+    });
+    const capabilities = {
+      [CLIENT_CAPS.workspaceTopicControlV1]: true,
+      [CLIENT_CAPS.ownedSubscriptions]: true,
+      [CLIENT_CAPS.workspaceButlerV1]: true,
+    };
+    const { socket, info } = await daemon.connect(
+      CURRENT_CLIENT,
+      CURRENT_APP_VERSION,
+      capabilities,
+    );
+    expect(info.features?.workspaceTopicControlV1).toBe(true);
+    const { socket: second } = await daemon.connect(
+      CURRENT_CLIENT,
+      CURRENT_APP_VERSION,
+      capabilities,
+    );
+    const { socket: legacy } = await daemon.connect(LEGACY_CLIENT);
+    const config = { provider: "codex" as const, cwd: daemon.staticDir, modeId: "default" };
+    const workspace = await createWorkspace(
+      socket,
+      directoryWorkspace(daemon, {
+        title: "Topic control isolation",
+        topic: { summary: "Keep the specialist's deliveries separate" },
+        mainAgent: { config },
+      }),
+    );
+    const mainAgentId = workspace.mainAgent!.id;
+    const workspaceId = workspace.workspace.id;
+    const scope = { workspaceId, mainAgentId };
+    const manager = daemon.daemon.agentManager;
+    const child = await manager.createAgent(config, undefined, {
+      workspaceId,
+      labels: { [PARENT_AGENT_ID_LABEL]: mainAgentId, [PARENT_REPORTING_LABEL]: "explicit" },
+    });
+    const delegationStore = manager.topicDelegations!;
+    const topicAddress = (rootMessageId: string) => ({
+      ...scope,
+      rootMessageId,
+      topicKey: `msg:${rootMessageId}`,
+    });
+    const a = topicAddress("control-root-a");
+    const b = topicAddress("control-root-b");
+    const start = async (address: typeof a, text: string) => {
+      const messageId = randomUUID();
+      await delegationStore.admit({
+        ...scope,
+        rootMessageId: address.rootMessageId,
+        rootPromptText: text,
+        messageId,
+        agentId: child.id,
+        serverId: daemon.daemon.getServerId(),
+        explicitlyAssigned: true,
+        reportRequired: true,
+      });
+      // Use the same admitted message ID and manager stream used by peer delivery.
+      const iterator = manager.streamAgent(child.id, text, { clientMessageId: messageId });
+      return (async () => {
+        for await (const _event of iterator) {
+          /* drain */
+        }
+      })();
+    };
+    const list = async (address: typeof a, client = socket) => {
+      const {
+        payload: { result },
+      } = await request(
+        client,
+        {
+          type: "workspace.topic.control.list.request",
+          ...address,
+        },
+        "workspace.topic.control.list.response",
+      );
+      if (result.status !== "ok") throw new Error(`List failed: ${result.status}`);
+      return result.snapshot.topics[0]!;
+    };
+    const legacyUpdates: string[] = [];
+    legacy.on("message", (raw: RawData, binary) => {
+      if (binary) return;
+      const message = JSON.parse(raw.toString()).message;
+      if (message?.type === "workspace.topic.control.updated") legacyUpdates.push(message.type);
+    });
+    const subscriptionId = randomUUID();
+    const {
+      payload: { result: subscription },
+    } = await request(
+      socket,
+      {
+        type: "workspace.topic.control.subscription.set.request",
+        ...scope,
+        subscriptionId,
+        active: true,
+      },
+      "workspace.topic.control.subscription.set.response",
+    );
+    expect(subscription).toMatchObject({ status: "ok", subscriptionId, access: "write" });
+    // A sibling source knows the client-selected ID and still cannot release it.
+    await request(
+      second,
+      {
+        type: "workspace.topic.control.subscription.set.request",
+        ...scope,
+        subscriptionId,
+        active: false,
+      },
+      "workspace.topic.control.subscription.set.response",
+    );
+    const event = waitForSession(socket, "topic A control event", (message) =>
+      message.type === "workspace.topic.control.updated" && message.payload.topicKey === a.topicKey
+        ? message.payload
+        : undefined,
+    );
+    const originalDispatch = VoiceAssistantWebSocketServer.prototype.dispatchFinishReport;
+    const dispatch = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
+    const lateSummary = "A report persisted before B and delivered late. All checks passed.";
+    dispatch.mockImplementation(async function (this: VoiceAssistantWebSocketServer, ...args) {
+      if (args[1].prompt.includes(lateSummary)) {
+        reportDispatch.resolve();
+        await deliverReport.promise;
+      }
+      return originalDispatch.apply(this, args);
+    });
+    context.onTestFinished(() => dispatch.mockRestore());
+    const aRun = start(a, "Please say timeline test");
+    await reportTurn.promise;
+    const childTools = new Client({ name: "topic-control-reporter", version: "1" });
+    context.onTestFinished(() => childTools.close());
+    await childTools.connect(
+      new StreamableHTTPClientTransport(
+        new URL(`http://127.0.0.1:${daemon.port}/mcp/agents?callerAgentId=${child.id}`),
+        {
+          requestInit: {
+            headers: { Authorization: `Bearer ${manager.getMcpAuthToken(child.id)}` },
+          },
+        },
+      ),
+    );
+    const reportResult = await childTools.callTool({
+      name: "report_to_parent",
+      arguments: { status: "completed", summary: lateSummary },
+    });
+    expect(reportResult.structuredContent).toMatchObject({
+      success: true,
+      deliveryStatus: "queued",
+    });
+    await reportDispatch.promise;
+    finishReportTurn.resolve();
+    await aRun;
+    expect(await event).toMatchObject({ subscriptionId, ...scope });
+    const first = await list(a);
+    const done = first.delegations[0]!;
+    expect(done).toMatchObject({ state: "completed", conclusion: { resultKind: "final_body" } });
+    if (!done.conclusion || !("evidenceRef" in done.conclusion))
+      throw new Error("Missing A evidence");
+    const evidence = done.conclusion.evidenceRef;
+
+    const running = start(
+      b,
+      'Create a file named "topic-permission.txt" with the content "B only"',
+    );
+    let permission: Awaited<ReturnType<typeof list>>["permissions"][number] | undefined;
+    await vi.waitFor(async () => {
+      permission = (await list(b)).permissions[0];
+      expect(permission).toMatchObject({ visibility: "actionable", state: "pending" });
+    });
+    if (!permission || permission.visibility !== "actionable")
+      throw new Error("Missing B permission");
+    const bPermission = permission;
+    const unchanged = await list(a);
+    expect(unchanged.permissions).toEqual([]);
+    expect(unchanged.delegations).toEqual(first.delegations);
+    expect(unchanged.reportCoverage.received).toBe(0);
+    deliverReport.resolve();
+    await vi.waitFor(async () => {
+      expect(await list(a)).toMatchObject({
+        reportCoverage: { required: 1, received: 1, reports: [{ state: "received" }] },
+        acceptance: { state: "not_requested" },
+      });
+    });
+    const reported = (await list(a)).reportCoverage.reports[0]!.evidenceRef!;
+    const reportedEvidence = await request(
+      socket,
+      {
+        type: "workspace.topic.control.evidence.get.request",
+        ...a,
+        ...reported,
+        delegationId: done.delegationId,
+      },
+      "workspace.topic.control.evidence.get.response",
+    );
+    expect(reportedEvidence.payload.result).toMatchObject({
+      status: "ok",
+      content: { kind: "summary", verificationGaps: ["未记录验证证据"] },
+    });
+    expect(first.delegations[0]?.conclusion?.verificationGaps).toEqual(["未记录验证证据"]);
+    expect((await list(b)).reportCoverage.received).toBe(0);
+    const getEvidence = (address: typeof a, evidenceRevision = evidence.evidenceRevision) =>
+      request(
+        socket,
+        {
+          type: "workspace.topic.control.evidence.get.request",
+          ...address,
+          ...evidence,
+          evidenceRevision,
+          delegationId: done.delegationId,
+        },
+        "workspace.topic.control.evidence.get.response",
+      );
+    expect((await getEvidence(a)).payload.result).toMatchObject({
+      status: "ok",
+      evidenceRef: evidence,
+      content: { kind: "body", text: "timeline test" },
+    });
+    expect((await getEvidence(b)).payload.result).toMatchObject({ status: "unavailable" });
+    expect((await getEvidence(a, evidence.evidenceRevision + 1)).payload.result).toMatchObject({
+      status: "unavailable",
+    });
+
+    const routeResult = (
+      await request(
+        socket,
+        {
+          type: "workspace.topic.control.target.resolve.request",
+          ...a,
+          intent: "queue",
+          explicitDelegationId: done.delegationId,
+        },
+        "workspace.topic.control.target.resolve.response",
+      )
+    ).payload.result;
+    if (routeResult.status !== "resolved")
+      throw new Error(`Queue route failed: ${routeResult.status}`);
+    expect(routeResult).toMatchObject({
+      recipient: { targetAgentId: child.id },
+      allowedIntents: ["queue"],
+    });
+    const followup = {
+      type: "workspace.topic.control.input.request",
+      ...a,
+      delegationId: done.delegationId,
+      clientMessageId: randomUUID(),
+      intent: "queue",
+      text: "A follow-up waits for the specialist",
+      routeRevision: routeResult.routeRevision,
+    };
+    expect(
+      (await request(second, followup, "workspace.topic.control.input.response")).payload.result,
+    ).toMatchObject({ status: "target_changed" });
+    const queued = (await request(socket, followup, "workspace.topic.control.input.response"))
+      .payload.result;
+    if (queued.status !== "accepted") throw new Error(`Queue failed: ${queued.status}`);
+    expect(queued.receipt.deliveryState).toBe("queued");
+    expect((await list(b)).inputs).toEqual([]);
+    const staleStop = (
+      await request(
+        socket,
+        {
+          type: "workspace.topic.control.stop.request",
+          ...a,
+          delegationId: done.delegationId,
+          clientMessageId: randomUUID(),
+          confirmed: true,
+          expectedTurnId: evidence.turnId,
+          expectedSessionGeneration: evidence.sessionGeneration,
+        },
+        "workspace.topic.control.stop.response",
+      )
+    ).payload.result;
+    expect(staleStop).toEqual({ status: "stale" });
+    const withdrawn = (
+      await request(
+        socket,
+        {
+          type: "workspace.topic.control.withdraw.request",
+          ...a,
+          delegationId: done.delegationId,
+          clientMessageId: randomUUID(),
+          queuedOperationId: queued.receipt.operationId,
+          expectedRevision: queued.receipt.revision,
+        },
+        "workspace.topic.control.withdraw.response",
+      )
+    ).payload.result;
+    expect(withdrawn).toMatchObject({
+      status: "withdrawn",
+      receipt: { deliveryState: "withdrawn" },
+    });
+    expect(steer).not.toHaveBeenCalled();
+    expect(interrupt).not.toHaveBeenCalled();
+    const direct = vi.spyOn(manager, "respondToPermission");
+    context.onTestFinished(() => direct.mockRestore());
+    const session = manager.getAgent(child.id)?.session;
+    expect(session).toBeDefined();
+    const testProvider = session!;
+    const respond = testProvider.respondToPermission.bind(testProvider);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    context.onTestFinished(() => release());
+    const providerResponse = vi
+      .spyOn(testProvider, "respondToPermission")
+      .mockImplementation(async (...args) => {
+        await gate;
+        return respond(...args);
+      });
+    const decision = {
+      type: "workspace.topic.control.permission.respond.request",
+      ...b,
+      ...bPermission.turn,
+      delegationId: bPermission.delegationId,
+      sourceRequestId: bPermission.sourceRequestId,
+      expectedRevision: bPermission.revision,
+      clientMessageId: randomUUID(),
+      actionId: "deny",
+    };
+    const card = request(socket, decision, "workspace.topic.control.permission.respond.response");
+    await vi.waitFor(() => expect(providerResponse).toHaveBeenCalledOnce());
+    send(legacy, {
+      type: "agent_permission_response",
+      agentId: child.id,
+      requestId: bPermission.sourceRequestId,
+      response: { behavior: "allow", selectedActionId: "accept" },
+    });
+    await vi.waitFor(() => expect(direct).toHaveBeenCalledTimes(2));
+    expect(providerResponse).toHaveBeenCalledExactlyOnceWith(
+      expect.any(String),
+      expect.objectContaining({ behavior: "deny" }),
+    );
+    release();
+    expect((await card).payload.result).toMatchObject({ status: "applied", decision: "deny" });
+    await running;
+    expect((await list(b)).permissions[0]).toMatchObject({
+      state: "resolved",
+      visibility: "decision",
+      decision: "deny",
+    });
+    expect((await list(a)).permissions).toEqual([]);
+    const route = async (intent: "queue" | "steer" | "interrupt_confirmed") => {
+      const {
+        payload: { result },
+      } = await request(
+        socket,
+        {
+          type: "workspace.topic.control.target.resolve.request",
+          ...b,
+          intent,
+          explicitDelegationId: bPermission.delegationId,
+        },
+        "workspace.topic.control.target.resolve.response",
+      );
+      if (result.status !== "resolved")
+        throw new Error(`Expected ${intent} route: ${result.status}`);
+      return result;
+    };
+    const next = await route("queue");
+    const nextInput = {
+      ...followup,
+      ...b,
+      delegationId: bPermission.delegationId,
+      routeRevision: next.routeRevision,
+      clientMessageId: randomUUID(),
+      text: "Keep the receipt delivered",
+    };
+    const newReceipt = (await request(socket, nextInput, "workspace.topic.control.input.response"))
+      .payload.result;
+    expect(newReceipt).toMatchObject({ status: "accepted", receipt: { deliveryState: "queued" } });
+    await vi.waitFor(async () => {
+      expect((await list(b)).inputs[0]).toMatchObject({ deliveryState: "delivered" });
+    });
+    const steering = await route("steer");
+    expect(steering.turn?.turnId).not.toBe(bPermission.turn.turnId);
+    const declined = (
+      await request(
+        socket,
+        {
+          ...nextInput,
+          intent: "steer",
+          text: "Steer the running B turn",
+          routeRevision: steering.routeRevision,
+          clientMessageId: randomUUID(),
+          expectedTurnId: steering.turn!.turnId,
+          expectedSessionGeneration: steering.turn!.sessionGeneration,
+        },
+        "workspace.topic.control.input.response",
+      )
+    ).payload.result;
+    expect(declined).toEqual({ status: "steer_unavailable" });
+    expect(steer).toHaveBeenCalledOnce();
+    expect(interrupt).not.toHaveBeenCalled();
+    const oldConfirmation = await route("interrupt_confirmed");
+    followupGate.resolve();
+    await vi.waitFor(async () => {
+      expect(
+        (await list(b)).inputs.find((input) => input.clientMessageId === nextInput.clientMessageId),
+      ).toMatchObject({ deliveryState: "effective", evidence: { turnId: steering.turn!.turnId } });
+    });
+    const replay = (await request(socket, nextInput, "workspace.topic.control.input.response"))
+      .payload.result;
+    expect(replay).toMatchObject({ status: "accepted", receipt: { deliveryState: "effective" } });
+    const taskId = "control-b-acceptance";
+    const topicKey = `task:${taskId}`;
+    const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
+    await ledger.upsert(workspaceId, {
+      taskId,
+      title: "Accept B delivery",
+      status: "verifying",
+      rootMessageId: b.rootMessageId,
+      leadAgentId: child.id,
+      participants: [{ agentId: child.id, boundBy: mainAgentId }],
+    });
+    const serverId = daemon.daemon.getServerId();
+    const items = openDurableItemStore({
+      paseoHome: daemon.paseoHome,
+      serverId,
+      workspaceRegistry: new FileBackedWorkspaceRegistry(
+        join(daemon.paseoHome, "projects", "workspaces.json"),
+        createTestLogger(),
+      ),
+      agentStorage: daemon.daemon.agentStorage,
+    });
+    await writeFile(join(daemon.staticDir, "b-delivery.txt"), "B's original delivery");
+    const pending = await items.create({
+      serverId,
+      workspaceId,
+      topicKey,
+      taskId,
+      rootMessageId: b.rootMessageId,
+      requestId: randomUUID(),
+      sourceAgentId: child.id,
+      sourceTurnId: steering.turn!.turnId,
+      kind: "acceptance",
+      title: "Accept B delivery",
+      evidence: [{ type: "file", path: "b-delivery.txt" }],
+    });
+    expect(await list(b)).toMatchObject({
+      scope: { topicKey, taskId },
+      acceptance: {
+        state: "awaiting_acceptance",
+        decisionItemId: pending.requestId,
+        delivery: { turnId: steering.turn!.turnId },
+      },
+    });
+    const queueB = async (text: string) => {
+      const input = {
+        ...nextInput,
+        clientMessageId: randomUUID(),
+        routeRevision: (await route("queue")).routeRevision,
+        text,
+      };
+      const { payload } = await request(socket, input, "workspace.topic.control.input.response");
+      if (payload.result.status !== "accepted") throw new Error("Expected an accepted input");
+      return payload.result.receipt;
+    };
+    const activeInput = await queueB("Turn awaiting confirmed interruption");
+    await vi.waitFor(async () => {
+      expect((await list(b)).inputs).toContainEqual(
+        expect.objectContaining({
+          operationId: activeInput.operationId,
+          deliveryState: "delivered",
+        }),
+      );
+    });
+    const replacement = await queueB("Send this saved text after interruption");
+    const confirm = (target: Awaited<ReturnType<typeof route>>, clientMessageId: string) =>
+      request(
+        socket,
+        {
+          type: "workspace.topic.control.input.request",
+          ...b,
+          delegationId: bPermission.delegationId,
+          clientMessageId,
+          intent: "interrupt_confirmed",
+          routeRevision: target.routeRevision,
+          expectedTurnId: target.turn!.turnId,
+          expectedSessionGeneration: target.turn!.sessionGeneration,
+          queuedOperationId: replacement.operationId,
+        },
+        "workspace.topic.control.input.response",
+      );
+    expect((await confirm(oldConfirmation, randomUUID())).payload.result).toEqual({
+      status: "target_changed",
+    });
+    expect(interrupt).not.toHaveBeenCalled();
+    const currentConfirmation = await route("interrupt_confirmed");
+    const confirmationId = randomUUID();
+    expect((await confirm(currentConfirmation, confirmationId)).payload.result).toMatchObject({
+      status: "accepted",
+      receipt: { operationId: replacement.operationId },
+    });
+    await vi.waitFor(async () => {
+      const receipt = (await list(b)).inputs.find(
+        ({ operationId }) => operationId === replacement.operationId,
+      );
+      expect(receipt).toMatchObject({ deliveryState: "effective" });
+      expect(receipt?.turn?.turnId).not.toBe(currentConfirmation.turn?.turnId);
+    });
+    expect((await confirm(currentConfirmation, confirmationId)).payload.result).toMatchObject({
+      status: "accepted",
+      receipt: { operationId: replacement.operationId, deliveryState: "effective" },
+    });
+    expect(interrupt).toHaveBeenCalledOnce();
+    expect((await list(b)).acceptance).toEqual({ state: "not_requested" });
+    const staleDecision = {
+      workspaceId,
+      durableItemRequestId: pending.requestId,
+      expectedRevision: pending.revision,
+      decision: "approve",
+    };
+    const cardAcceptance = await request(
+      socket,
+      {
+        type: "workspace.topic.decide.request",
+        ...staleDecision,
+        mainAgentId,
+        topicKey,
+        taskId,
+        rootMessageId: b.rootMessageId,
+        resolutionKind: "durable_item",
+        clientMessageId: randomUUID(),
+      },
+      "workspace.topic.decide.response",
+    );
+    expect(cardAcceptance.payload).toMatchObject({
+      accepted: false,
+      error: "The delivery changed. Refresh it before deciding.",
+    });
+    const directAcceptance = await request(
+      second,
+      { type: "workspace.durable_item.decide.request", ...staleDecision },
+      "workspace.durable_item.decide.response",
+    );
+    expect(directAcceptance.payload).toMatchObject({
+      item: null,
+      error: "The delivery changed. Refresh it before deciding.",
+    });
+    expect(await items.get({ serverId, workspaceId, requestId: pending.requestId })).toEqual(
+      pending,
+    );
+    expect(await ledger.list(workspaceId)).toContainEqual(
+      expect.objectContaining({ taskId, status: "verifying" }),
+    );
+    const resumedBody = "B resumed after approval";
+    const resumeText = `Respond with exactly: ${resumedBody}`;
+    providerResponse.mockImplementationOnce(async (...args) => {
+      await respond(...args);
+      return { followUpPrompt: resumeText };
+    });
+    await queueB('Create a file named "resume-proof.txt" with the content "approved"');
+    let resumedPermission: Awaited<ReturnType<typeof list>>["permissions"][number] | undefined;
+    await vi.waitFor(async () => {
+      resumedPermission = (await list(b)).permissions.find(({ state }) => state === "pending");
+      expect(resumedPermission).toMatchObject({ visibility: "actionable" });
+    });
+    if (!resumedPermission || resumedPermission.visibility !== "actionable")
+      throw new Error("Missing B approval request");
+    send(legacy, {
+      type: "agent_permission_response",
+      agentId: child.id,
+      requestId: resumedPermission.sourceRequestId,
+      response: {
+        behavior: "allow",
+        selectedActionId: "accept",
+        updatedInput: { file: "unapproved-input" },
+      },
+    });
+    await vi.waitFor(async () => {
+      expect((await list(b)).permissions).toContainEqual(
+        expect.objectContaining({
+          sourceRequestId: resumedPermission!.sourceRequestId,
+          state: "resolved",
+          decision: "allow",
+        }),
+      );
+    });
+    expect(providerResponse.mock.calls.at(-1)?.[1]).toEqual({
+      behavior: "allow",
+      selectedActionId: undefined,
+    });
+    expect(manager.hasInFlightRun(child.id)).toBe(true);
+    expect(startTurn.mock.calls.some(([prompt]) => prompt === resumeText)).toBe(false);
+    expect(interrupt).toHaveBeenCalledOnce();
+    approvedTurn.resolve();
+    await vi.waitFor(async () => {
+      expect(startTurn.mock.calls.filter(([prompt]) => prompt === resumeText)).toHaveLength(1);
+      expect((await list(b)).delegations[0]?.conclusion).toMatchObject({
+        resultKind: "final_body",
+        preview: resumedBody,
+      });
+    });
+    expect(interrupt).toHaveBeenCalledOnce();
+    await queueB('Create a file named "legacy-rejected.txt" with the content "denied"');
+    const legacyReject = await vi.waitFor(async () => {
+      const openRequest = (await list(b)).permissions.find(({ state }) => state === "pending");
+      if (!openRequest || openRequest.visibility !== "actionable")
+        throw new Error("Missing B request");
+      return openRequest;
+    });
+    send(legacy, {
+      type: "agent_permission_response",
+      agentId: child.id,
+      requestId: legacyReject.sourceRequestId,
+      response: { behavior: "deny", selectedActionId: "reject" },
+    });
+    await vi.waitFor(async () => {
+      expect((await list(b)).permissions).toContainEqual(
+        expect.objectContaining({
+          sourceRequestId: legacyReject.sourceRequestId,
+          state: "resolved",
+          decision: "deny",
+        }),
+      );
+      expect(manager.hasInFlightRun(child.id)).toBe(false);
+    });
+    expect(providerResponse.mock.calls.at(-1)?.[1]).toMatchObject({ behavior: "deny" });
+    await expect(fs.stat(join(daemon.staticDir, "legacy-rejected.txt"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    await queueB('Create a file named "stopped-before-approval.txt" with the content "stop"');
+    await vi.waitFor(async () => {
+      expect((await list(b)).permissions).toContainEqual(
+        expect.objectContaining({ visibility: "actionable", state: "pending" }),
+      );
+    });
+    const stoppable = await route("interrupt_confirmed");
+    const stopped = await request(
+      socket,
+      {
+        type: "workspace.topic.control.stop.request",
+        ...b,
+        delegationId: bPermission.delegationId,
+        clientMessageId: randomUUID(),
+        confirmed: true,
+        expectedTurnId: stoppable.turn!.turnId,
+        expectedSessionGeneration: stoppable.turn!.sessionGeneration,
+      },
+      "workspace.topic.control.stop.response",
+    );
+    expect(stopped.payload.result).toMatchObject({
+      status: "stopped",
+      turn: stoppable.turn,
+      evidence: { turnId: stoppable.turn!.turnId },
+    });
+    expect((await list(b)).delegations[0]).toMatchObject({ state: "stopped" });
+    expect(interrupt).toHaveBeenCalledTimes(2);
+    await expect(
+      fs.stat(join(daemon.staticDir, "stopped-before-approval.txt")),
+    ).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(legacyUpdates).toEqual([]);
+    await expect(fs.stat(join(daemon.staticDir, "topic-permission.txt"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+
+    await queueB("Respond with exactly: Initial same-turn delivery");
+    const acceptanceRoute = await vi.waitFor(() => route("steer"));
+    const emitProviderEvent: (event: unknown) => void = Reflect.get(
+      testProvider,
+      "notifySubscribers",
+    ).bind(testProvider);
+    emitProviderEvent({
+      type: "permission_requested",
+      provider: "codex",
+      turnId: acceptanceRoute.turn!.turnId,
+      request: {
+        id: randomUUID(),
+        kind: "question",
+        provider: "codex",
+        name: "request_user_input",
+        input: {
+          questions: [
+            { id: "choice", header: "Choice", question: "Choose", options: [{ label: "Safe" }] },
+            {
+              id: "details",
+              header: "Details",
+              question: "Explain",
+              isOther: true,
+              options: [{ label: "Standard" }],
+            },
+          ],
+        },
+      },
+    });
+    const question = await vi.waitFor(async () => {
+      const current = (await list(b)).permissions.find(({ state }) => state === "pending");
+      if (current?.visibility !== "actionable") throw new Error("Missing question");
+      return current;
+    });
+    const answerQuestion = (answers: Record<string, string>) =>
+      request(
+        second,
+        {
+          type: "agent_permission_response",
+          agentId: child.id,
+          requestId: question.sourceRequestId,
+          response: { behavior: "allow", updatedInput: { answers, unrelated: true } },
+        },
+        "agent_permission_resolved",
+      );
+    const beforeQuestion = providerResponse.mock.calls.length;
+    await expect(answerQuestion({ Choice: "Unpublished", Details: "My answer" })).rejects.toThrow(
+      /permission_response_rejected/,
+    );
+    await expect(
+      answerQuestion({ Choice: "Safe", Details: "My answer", Extra: "Injected" }),
+    ).rejects.toThrow(/rpc error/i);
+    expect(providerResponse).toHaveBeenCalledTimes(beforeQuestion);
+    providerResponse.mockResolvedValueOnce(undefined);
+    await answerQuestion({ Choice: "Safe", Details: "My answer" });
+    expect(providerResponse.mock.calls.at(-1)?.[1]).toEqual({
+      behavior: "allow",
+      selectedActionId: undefined,
+      updatedInput: { answers: { Choice: "Safe", Details: "My answer" } },
+    });
+    await vi.waitFor(() => {
+      const active = manager.getActiveTopicControlTurn(child.id);
+      expect(active?.turn).toEqual(acceptanceRoute.turn);
+      expect(active && manager.getCurrentTopicControlBody(active)?.text).toContain(
+        "Initial same-turn delivery",
+      );
+    });
+    const pinned = await childTools.callTool({
+      name: "request_human_decision",
+      arguments: {
+        kind: "acceptance",
+        title: "Same-turn acceptance",
+        evidence: [{ type: "file", path: "b-delivery.txt" }],
+      },
+    });
+    expect(pinned.isError, JSON.stringify(pinned)).not.toBe(true);
+    const sameTurnItem = (await items.list({ serverId, workspaceId })).items.find(
+      ({ title }) => title === "Same-turn acceptance",
+    );
+    expect(sameTurnItem).toMatchObject({ sourceTurnId: acceptanceRoute.turn!.turnId });
+    expect(sameTurnItem).toBeDefined();
+    async function checkAcceptanceRaces() {
+      const mainTools = await connectTopicTaskTools(context, daemon, mainAgentId);
+      const verificationDeliveries = await mainTools.callTool({
+        name: "list_workspace_tasks",
+        arguments: {},
+      });
+      const deliveries = verificationDeliveries.structuredContent?.topicVerificationDeliveries as
+        | { taskId: string; evidenceId: string; preview: string }[]
+        | undefined;
+      const originalDelivery = deliveries?.find(
+        ({ taskId: id, preview }) =>
+          id === taskId && preview.includes("Initial same-turn delivery"),
+      );
+      expect(originalDelivery).toBeDefined();
+      const verifyOriginal = (state: "passed" | "failed") =>
+        mainTools.callTool({
+          name: "upsert_workspace_task",
+          arguments: {
+            taskId,
+            topicEvidenceId: originalDelivery!.evidenceId,
+            closure: { verification: { state } },
+          },
+        });
+      const verifiedOriginal = await verifyOriginal("passed");
+      expect(verifiedOriginal.isError, JSON.stringify(verifiedOriginal)).not.toBe(true);
+      const decisionItem = {
+        ...staleDecision,
+        durableItemRequestId: sameTurnItem!.requestId,
+        expectedRevision: sameTurnItem!.revision,
+      };
+      const decisionMessage = (entry: "direct" | "topic") =>
+        entry === "direct"
+          ? { type: "workspace.durable_item.decide.request" as const, ...decisionItem }
+          : {
+              type: "workspace.topic.decide.request",
+              ...decisionItem,
+              mainAgentId,
+              topicKey,
+              taskId,
+              rootMessageId: b.rootMessageId,
+              resolutionKind: "durable_item",
+              clientMessageId: randomUUID(),
+            };
+      const decide = (entry: "direct" | "topic") =>
+        entry === "direct"
+          ? request(socket, decisionMessage(entry), "workspace.durable_item.decide.response")
+          : request(socket, decisionMessage(entry), "workspace.topic.decide.response");
+      const dispatchServer = dispatch.mock.contexts.find(
+        (candidate) => candidate instanceof VoiceAssistantWebSocketServer,
+      );
+      expect(dispatchServer).toBeDefined();
+      const updates: SessionOutboundMessage[] = [];
+      const recordUpdates = (raw: RawData, binary: boolean) => {
+        if (binary) return;
+        const message = JSON.parse(raw.toString()).message;
+        if (
+          message?.type === "workspace.durable_item.updated" ||
+          message?.type === "workspace.topic.thread.updated"
+        )
+          updates.push(message);
+      };
+      socket.on("message", recordUpdates);
+      const originalCapture = durableEvidence.captureDurableItemEvidence;
+      const capture = vi.spyOn(durableEvidence, "captureDurableItemEvidence");
+      context.onTestFinished(() => capture.mockRestore());
+      const reopenItems = () =>
+        openDurableItemStore({
+          paseoHome: daemon.paseoHome,
+          serverId,
+          workspaceRegistry: new FileBackedWorkspaceRegistry(
+            join(daemon.paseoHome, "projects", "workspaces.json"),
+            createTestLogger(),
+          ),
+          agentStorage: daemon.daemon.agentStorage,
+        });
+      async function duringEvidence(
+        entry: "direct" | "topic",
+        act: () => void | Promise<void>,
+        error: string,
+        expected = sameTurnItem!,
+      ) {
+        const readStarted = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        capture.mockImplementationOnce(async (...args) => {
+          const result = await originalCapture(...args);
+          readStarted.resolve();
+          await resume.promise;
+          return result;
+        });
+        const result = decide(entry);
+        try {
+          await Promise.race([
+            readStarted.promise,
+            result.then(() => {
+              throw new Error("Decision returned before reading evidence");
+            }),
+          ]);
+          await act();
+        } finally {
+          resume.resolve();
+        }
+        expect((await result).payload).toMatchObject(
+          entry === "direct"
+            ? { item: null, error }
+            : { accepted: false, durableItem: null, entry: null, error },
+        );
+        expect(
+          await reopenItems().get({ serverId, workspaceId, requestId: expected.requestId }),
+        ).toEqual(expected);
+        expect(updates).toEqual([]);
+      }
+      for (const entry of ["direct", "topic"] as const) {
+        await duringEvidence(
+          entry,
+          () => {
+            dispatchServer!.updatePrincipalPermissions("owner", ["workspace.read"]);
+            dispatchServer!.updatePrincipalPermissions("owner", [
+              "workspace.read",
+              "workspace.write",
+            ]);
+          },
+          "Workspace write access changed. Retry with a fresh request.",
+        );
+      }
+      async function checkDisconnectedAcceptance(entry: "direct" | "topic") {
+        const { socket: original } = await daemon.connect(
+          randomUUID(),
+          CURRENT_APP_VERSION,
+          capabilities,
+        );
+        const requestId = randomUUID();
+        const entered = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        const detached = Promise.withResolvers<void>();
+        const finished = Promise.withResolvers<void>();
+        let originalSource: object | undefined;
+        const handle = Session.prototype.handleMessage;
+        const onRequest = vi
+          .spyOn(Session.prototype, "handleMessage")
+          .mockImplementation(async function (this: Session, msg, source) {
+            if (!("requestId" in msg) || msg.requestId !== requestId)
+              return handle.call(this, msg, source);
+            originalSource = source;
+            try {
+              await handle.call(this, msg, source);
+            } finally {
+              finished.resolve();
+            }
+          });
+        const clear = Session.prototype.clearAgentTimelineSubscription;
+        const onDetach = vi
+          .spyOn(Session.prototype, "clearAgentTimelineSubscription")
+          .mockImplementation(function (this: Session, source) {
+            clear.call(this, source);
+            if (originalSource && source === originalSource) detached.resolve();
+          });
+        capture.mockImplementationOnce(async (...args) => {
+          const result = await originalCapture(...args);
+          entered.resolve();
+          await resume.promise;
+          return result;
+        });
+        second.on("message", recordUpdates);
+        try {
+          send(original, { ...decisionMessage(entry), requestId });
+          await Promise.race([
+            entered.promise,
+            finished.promise.then(() => {
+              throw new Error("Decision finished before reading evidence");
+            }),
+          ]);
+          original.close();
+          await detached.promise;
+          resume.resolve();
+          await finished.promise;
+          await list(b, second);
+          expect(
+            await reopenItems().get({ serverId, workspaceId, requestId: sameTurnItem!.requestId }),
+          ).toEqual(sameTurnItem);
+          expect(updates).toEqual([]);
+        } finally {
+          resume.resolve();
+          onRequest.mockRestore();
+          onDetach.mockRestore();
+          second.off("message", recordUpdates);
+        }
+      }
+      await checkDisconnectedAcceptance("direct");
+      await checkDisconnectedAcceptance("topic");
+      for (const entry of ["direct", "topic"] as const) {
+        let expected = sameTurnItem;
+        if (entry === "topic") {
+          const created = await childTools.callTool({
+            name: "request_human_decision",
+            arguments: {
+              kind: "acceptance",
+              title: "Second same-turn acceptance",
+              evidence: [{ type: "file", path: "b-delivery.txt" }],
+            },
+          });
+          expect(created.isError, JSON.stringify(created)).not.toBe(true);
+          expected = (await items.list({ serverId, workspaceId })).items.find(
+            ({ title }) => title === "Second same-turn acceptance",
+          );
+          expect(expected).toBeDefined();
+          decisionItem.durableItemRequestId = expected!.requestId;
+          decisionItem.expectedRevision = expected!.revision;
+          updates.length = 0;
+        }
+        await duringEvidence(
+          entry,
+          async () => {
+            const text = "New text in the same turn for " + entry;
+            emitProviderEvent({
+              type: "timeline",
+              provider: "codex",
+              item: { type: "assistant_message", text, messageId: randomUUID() },
+            });
+            await vi.waitFor(() => {
+              const active = manager.getActiveTopicControlTurn(child.id);
+              expect(active && manager.getCurrentTopicControlBody(active)?.text).toContain(text);
+            });
+          },
+          "The delivery changed. Refresh it before deciding.",
+          expected,
+        );
+      }
+      capture.mockRestore();
+      socket.off("message", recordUpdates);
+      expect((await verifyOriginal("failed")).isError).toBe(true);
+      expect(
+        (await ledger.list(workspaceId)).find((task) => task.taskId === taskId)?.closure
+          ?.verification,
+      ).toMatchObject({ state: "passed" });
+      finishAcceptanceTurn.resolve();
+      await vi.waitFor(async () => {
+        expect((await list(b)).delegations[0]?.conclusion).toMatchObject({
+          resultKind: "final_body",
+          preview: expect.stringContaining("New text in the same turn"),
+          turn: { turnId: sameTurnItem!.sourceTurnId },
+          verificationGaps: ["未记录验证证据"],
+        });
+      });
+    }
+    await checkAcceptanceRaces();
+
+    await queueB("Respond with exactly: File output");
+    const fileTurn = (await vi.waitFor(() => route("steer"))).turn!;
+    async function checkFilePermissions() {
+      emitProviderEvent({
+        type: "permission_requested",
+        provider: "codex",
+        turnId: fileTurn.turnId,
+        request: {
+          id: randomUUID(),
+          provider: "codex",
+          name: "CodexFileChange",
+          kind: "tool",
+          title: "Apply file changes",
+          detail: { type: "unknown", input: { reason: null }, output: null },
+        },
+      });
+      const fileRequest = await vi.waitFor(async () => {
+        const openFileRequest = (await list(b)).permissions.find(
+          ({ state }) => state === "pending",
+        );
+        expect(openFileRequest).toMatchObject({ visibility: "status_only", turn: fileTurn });
+        return openFileRequest!;
+      });
+      const cardFileAction = (sourceRequest: typeof fileRequest, actionId: string) =>
+        request(
+          socket,
+          {
+            ...b,
+            ...sourceRequest.turn,
+            type: "workspace.topic.control.permission.respond.request",
+            delegationId: sourceRequest.delegationId,
+            sourceRequestId: sourceRequest.sourceRequestId,
+            expectedRevision: sourceRequest.revision,
+            clientMessageId: randomUUID(),
+            actionId,
+          },
+          "workspace.topic.control.permission.respond.response",
+        );
+      expect((await cardFileAction(fileRequest, "allow")).payload.result).toEqual({
+        status: "denied",
+      });
+      const attemptsBeforeFile = providerResponse.mock.calls.length;
+      await expect(
+        request(
+          socket,
+          {
+            type: "agent_permission_response",
+            agentId: child.id,
+            requestId: fileRequest.sourceRequestId,
+            response: { behavior: "allow", selectedActionId: "accept" },
+          },
+          "agent_permission_resolved",
+        ),
+      ).rejects.toThrow(/permission_response_rejected/);
+      expect(providerResponse).toHaveBeenCalledTimes(attemptsBeforeFile);
+      expect((await list(b)).permissions).toContainEqual(
+        expect.objectContaining({
+          sourceRequestId: fileRequest.sourceRequestId,
+          state: "pending",
+          visibility: "status_only",
+        }),
+      );
+      const unreviewable = await childTools.callTool({
+        name: "request_human_decision",
+        arguments: {
+          kind: "acceptance",
+          title: "File change with no summary",
+          evidence: [{ type: "file", path: "b-delivery.txt" }],
+        },
+      });
+      expect(unreviewable.isError, JSON.stringify(unreviewable)).not.toBe(true);
+      const unreviewableItem = (await items.list({ serverId, workspaceId })).items.find(
+        ({ title }) => title === "File change with no summary",
+      )!;
+      const fileApproval = await request(
+        socket,
+        {
+          type: "workspace.durable_item.decide.request",
+          workspaceId,
+          durableItemRequestId: unreviewableItem.requestId,
+          expectedRevision: unreviewableItem.revision,
+          decision: "approve",
+        },
+        "workspace.durable_item.decide.response",
+      );
+      expect(fileApproval.payload).toMatchObject({
+        item: null,
+        errorCode: "DURABLE_ITEM_STALE_EVIDENCE",
+      });
+      providerResponse.mockResolvedValueOnce(undefined);
+      await request(
+        socket,
+        {
+          type: "agent_permission_response",
+          agentId: child.id,
+          requestId: fileRequest.sourceRequestId,
+          response: { behavior: "deny", selectedActionId: "reject" },
+        },
+        "agent_permission_resolved",
+      );
+      const openCodeActions = [
+        { id: "once", label: "Allow once", behavior: "allow" },
+        { id: "always", label: "Always allow", behavior: "allow" },
+        { id: "reject", label: "Deny", behavior: "deny" },
+      ];
+      // OpenCode v2 permission.list projects action and resources, without edit contents.
+      emitProviderEvent({
+        type: "permission_requested",
+        provider: "opencode",
+        turnId: fileTurn.turnId,
+        request: {
+          id: randomUUID(),
+          provider: "opencode",
+          name: "edit",
+          kind: "tool",
+          description: "b-delivery.txt",
+          actions: openCodeActions,
+        },
+      });
+      const openCode = await vi.waitFor(async () => {
+        const openPermission = (await list(b)).permissions.find(({ state }) => state === "pending");
+        expect(openPermission).toMatchObject({ visibility: "status_only", turn: fileTurn });
+        return openPermission!;
+      });
+      const beforeOpenCode = providerResponse.mock.calls.length;
+      expect((await cardFileAction(openCode, "once")).payload.result).toEqual({ status: "denied" });
+      expect(providerResponse).toHaveBeenCalledTimes(beforeOpenCode);
+      providerResponse.mockResolvedValueOnce(undefined);
+      await request(
+        socket,
+        {
+          type: "agent_permission_response",
+          agentId: child.id,
+          requestId: openCode.sourceRequestId,
+          response: { behavior: "deny", selectedActionId: "reject" },
+        },
+        "agent_permission_resolved",
+      );
+      expect(providerResponse).toHaveBeenCalledTimes(beforeOpenCode + 1);
+      expect(providerResponse.mock.calls.at(-1)?.[1]).toMatchObject({
+        behavior: "deny",
+        selectedActionId: "reject",
+      });
+      const writeInput = { file_path: "b-delivery.txt", content: "Complete new contents" };
+      const writeId = randomUUID();
+      emitProviderEvent({
+        type: "permission_requested",
+        provider: "claude",
+        turnId: fileTurn.turnId,
+        request: {
+          id: writeId,
+          provider: "claude",
+          name: "Write",
+          kind: "tool",
+          input: writeInput,
+          detail: mapClaudeRunningToolCall({
+            name: "Write",
+            callId: writeId,
+            input: writeInput,
+            output: null,
+          })?.detail,
+        },
+      });
+      const completeWrite = await vi.waitFor(async () => {
+        const openPermission = (await list(b)).permissions.find(({ state }) => state === "pending");
+        expect(openPermission).toMatchObject({
+          visibility: "actionable",
+          request: {
+            description: "File changes:\nb-delivery.txt\n\nNew contents:\nComplete new contents",
+          },
+          actions: expect.arrayContaining([expect.objectContaining({ id: "allow" })]),
+        });
+        return openPermission!;
+      });
+      providerResponse.mockResolvedValueOnce(undefined);
+      expect((await cardFileAction(completeWrite, "allow")).payload.result).toMatchObject({
+        status: "applied",
+        decision: "allow",
+      });
+      const codexDiff = "@@ -1 +1 @@\n-before\n+after\n";
+      emitProviderEvent({
+        type: "permission_requested",
+        provider: "codex",
+        turnId: fileTurn.turnId,
+        request: {
+          id: randomUUID(),
+          provider: "codex",
+          name: "CodexFileChange",
+          kind: "tool",
+          title: "Apply file changes: b-delivery.txt",
+          detail: { type: "edit", filePath: "b-delivery.txt", unifiedDiff: codexDiff },
+        },
+      });
+      const completePatch = await vi.waitFor(async () => {
+        const openPermission = (await list(b)).permissions.find(({ state }) => state === "pending");
+        expect(openPermission).toMatchObject({
+          visibility: "actionable",
+          request: { description: "File changes:\nb-delivery.txt\n\n" + codexDiff },
+        });
+        return openPermission!;
+      });
+      providerResponse.mockResolvedValueOnce(undefined);
+      expect((await cardFileAction(completePatch, "allow")).payload.result).toMatchObject({
+        status: "applied",
+        decision: "allow",
+      });
+    }
+    await checkFilePermissions();
+    finishUnreviewableTurn.resolve();
+    await vi.waitFor(async () =>
+      expect((await list(b)).delegations[0]).toMatchObject({
+        state: "completed",
+        turn: fileTurn,
+      }),
+    );
+
+    await queueB("Quick steer target");
+    const quickRoute = await vi.waitFor(() => route("steer"));
+    const steerRequest = {
+      ...nextInput,
+      intent: "steer",
+      text: "A quick correction",
+      clientMessageId: randomUUID(),
+      routeRevision: quickRoute.routeRevision,
+      expectedTurnId: quickRoute.turn!.turnId,
+      expectedSessionGeneration: quickRoute.turn!.sessionGeneration,
+    };
+    steer.mockImplementationOnce(async () => {
+      const terminal = Promise.withResolvers<void>();
+      const unsubscribe = testProvider.subscribe((providerEvent) => {
+        if (providerEvent.type === "turn_completed") terminal.resolve();
+      });
+      try {
+        finishQuickSteer.resolve();
+        await terminal.promise;
+        return { status: "accepted" };
+      } finally {
+        unsubscribe();
+      }
+    });
+    const quick = await request(socket, steerRequest, "workspace.topic.control.input.response");
+    expect(quick.payload.result).toMatchObject({
+      status: "unknown",
+      receipt: { deliveryState: "unknown", turn: quickRoute.turn },
+    });
+    expect(
+      (await request(socket, steerRequest, "workspace.topic.control.input.response")).payload
+        .result,
+    ).toEqual(quick.payload.result);
+
+    const uncertainOriginal = await queueB("Uncertain steer target");
+    const uncertainRoute = await vi.waitFor(() => route("steer"));
+    const uncertainRequest = {
+      ...steerRequest,
+      text: "A correction with an uncertain handoff",
+      clientMessageId: randomUUID(),
+      routeRevision: uncertainRoute.routeRevision,
+      expectedTurnId: uncertainRoute.turn!.turnId,
+      expectedSessionGeneration: uncertainRoute.turn!.sessionGeneration,
+    };
+    steer.mockRejectedValueOnce(new Error("Provider stopped responding after handoff"));
+    const attempts = steer.mock.calls.length;
+    const uncertain = await request(
+      socket,
+      uncertainRequest,
+      "workspace.topic.control.input.response",
+    );
+    expect(uncertain.payload.result).toMatchObject({
+      status: "unknown",
+      receipt: { deliveryState: "unknown", turn: uncertainRoute.turn },
+    });
+    expect(
+      (await request(socket, uncertainRequest, "workspace.topic.control.input.response")).payload
+        .result,
+    ).toEqual(uncertain.payload.result);
+    expect(steer).toHaveBeenCalledTimes(attempts + 1);
+    expect(interrupt).toHaveBeenCalledTimes(2);
+    finishUncertainSteer.resolve();
+    await vi.waitFor(async () => {
+      expect((await list(b)).inputs).toContainEqual(
+        expect.objectContaining({
+          operationId: uncertainOriginal.operationId,
+          deliveryState: "unknown",
+        }),
+      );
+    });
+
+    await queueB('Create a file named "recovery-blocker.txt" with the content "blocked"');
+    await vi.waitFor(async () => {
+      expect((await list(b)).permissions).toContainEqual(
+        expect.objectContaining({ state: "pending" }),
+      );
+    });
+    const oldGeneration = manager.getTopicSessionGeneration(child.id);
+    const recover = await queueB("Respond with exactly: Recovered after provider reset");
+    await manager.resetAgentSession(child.id, { interrupt: true });
+    await vi.waitFor(
+      async () => {
+        const receipt = (await list(b)).inputs.find(
+          ({ operationId }) => operationId === recover.operationId,
+        );
+        expect(receipt).toMatchObject({ deliveryState: "effective" });
+        expect(receipt?.turn?.sessionGeneration).not.toBe(oldGeneration);
+      },
+      { timeout: 3000 },
+    );
+
+    const server = dispatch.mock.contexts.find(
+      (candidate) => candidate instanceof VoiceAssistantWebSocketServer,
+    );
+    expect(server).toBeDefined();
+    const {
+      payload: { routeId },
+    } = await request(
+      second,
+      { type: "hosts.link.open.request", channelId: randomUUID() },
+      "hosts.link.open.response",
+    );
+    const sendRouted = (envelope: object) =>
+      send(second, {
+        type: "hosts.route.frame.request",
+        routeId,
+        binary: false,
+        data: JSON.stringify(envelope),
+      });
+    const waitRouted = <T>(
+      description: string,
+      select: (message: ReturnType<typeof JSON.parse>) => T | undefined,
+    ) =>
+      waitForSession(second, description, (message) => {
+        if (message.type !== "hosts.route.frame" || message.payload.subscriptionId !== routeId)
+          return;
+        const frame = JSON.parse(message.payload.data);
+        if (frame.type === "session") return select(frame.message);
+      });
+    const routedReady = waitRouted("routed server info", (message) =>
+      message.type === "status" && message.payload.status === "server_info"
+        ? message.payload
+        : undefined,
+    );
+    sendRouted({
+      type: "hello",
+      clientId: randomUUID(),
+      clientType: "browser",
+      protocolVersion: 1,
+      appVersion: CURRENT_APP_VERSION,
+      capabilities,
+    });
+    expect(await routedReady).toMatchObject({ features: { workspaceTopicControlV1: true } });
+    const routedSubscriptionId = randomUUID();
+    const routedSubscribed = waitRouted("routed topic control subscription", (message) =>
+      message.type === "workspace.topic.control.subscription.set.response"
+        ? message.payload.result
+        : undefined,
+    );
+    sendRouted({
+      type: "session",
+      message: {
+        type: "workspace.topic.control.subscription.set.request",
+        ...scope,
+        requestId: randomUUID(),
+        subscriptionId: routedSubscriptionId,
+        active: true,
+      },
+    });
+    expect(await routedSubscribed).toMatchObject({
+      status: "ok",
+      subscriptionId: routedSubscriptionId,
+      access: "read_only",
+    });
+    const processed = Promise.withResolvers<void>();
+    const replyAfterRevocation = Promise.withResolvers<void>();
+    context.onTestFinished(() => replyAfterRevocation.resolve());
+    const originalHandle = TopicControlService.prototype.handle;
+    const handle = vi
+      .spyOn(TopicControlService.prototype, "handle")
+      .mockImplementationOnce(async function (this: TopicControlService, ...args) {
+        const result = await originalHandle.apply(this, args);
+        processed.resolve();
+        await replyAfterRevocation.promise;
+        return result;
+      });
+    context.onTestFinished(() => handle.mockRestore());
+    const readRequestId = randomUUID();
+    send(socket, { type: "workspace.topic.control.list.request", ...b, requestId: readRequestId });
+    await processed.promise;
+    const accessChanged = (client: WebSocket, access: "none" | "read_only" | "write") =>
+      waitForJsonFrame(client, `topic control access ${access}`, (frame) => {
+        const message = frame.type === "session" ? frame.message : undefined;
+        if (
+          message?.type === "workspace.topic.control.updated" &&
+          message.payload.change.kind === "access_changed" &&
+          message.payload.change.access === access
+        )
+          return message.payload;
+      });
+    const readOnly = accessChanged(socket, "read_only");
+    const unrelated: string[] = [];
+    second.on("message", (raw: RawData, binary) => {
+      if (binary) return;
+      const message = JSON.parse(raw.toString()).message;
+      if (message?.payload?.topicKey === "*") unrelated.push(message.payload.subscriptionId);
+    });
+    const routedClosed = waitForSession(second, "routed authority lost", (message) =>
+      message.type === "hosts.route.closed" && message.payload.subscriptionId === routeId
+        ? message.payload
+        : undefined,
+    );
+    server!.updatePrincipalPermissions("owner", ["workspace.read"]);
+    expect(await readOnly).toEqual({
+      ...scope,
+      subscriptionId,
+      topicKey: "*",
+      snapshotEpoch: subscription.snapshotEpoch,
+      revision: expect.any(Number),
+      change: { kind: "access_changed", access: "read_only" },
+    });
+    expect(await routedClosed).toMatchObject({ code: "permission_denied" });
+    const rejectedRead = waitForSession(socket, "old read rejected", (message) =>
+      message.type === "rpc_error" && message.payload.requestId === readRequestId
+        ? message.payload
+        : undefined,
+    );
+    replyAfterRevocation.resolve();
+    expect(await rejectedRead).toMatchObject({ code: "access_denied" });
+    const canReadAgain = await list(b);
+    expect(canReadAgain.permissions.every((record) => record.visibility === "status_only")).toBe(
+      true,
+    );
+    expect(canReadAgain.inputs).toEqual([]);
+    const write = accessChanged(socket, "write");
+    server!.updatePrincipalPermissions("owner", ["workspace.read", "workspace.write"]);
+    expect(await write).toMatchObject({ ...scope, subscriptionId, topicKey: "*" });
+    const revoked = accessChanged(socket, "none");
+    server!.updatePrincipalPermissions("owner", ["daemon.read"]);
+    expect(await revoked).toMatchObject({ ...scope, subscriptionId, topicKey: "*" });
+    await expect(list(b)).rejects.toThrow(/access_denied/);
+    const restored = accessChanged(socket, "write");
+    server!.updatePrincipalPermissions("owner", ["workspace.read", "workspace.write"]);
+    expect(await restored).toMatchObject({ ...scope, subscriptionId, topicKey: "*" });
+    const refreshed = await request(
+      socket,
+      {
+        type: "workspace.topic.control.subscription.set.request",
+        ...scope,
+        subscriptionId,
+        active: true,
+      },
+      "workspace.topic.control.subscription.set.response",
+    );
+    expect(refreshed.payload.result).toMatchObject({
+      status: "ok",
+      subscriptionId,
+      access: "write",
+    });
+    expect((await list(b)).delegations).not.toHaveLength(0);
+    expect(unrelated).toEqual([]);
+  },
+  TEST_TIMEOUT,
+);
+
+test(
+  "counts only required reports and explicitly replaces a dispatch through Main Control tools",
+  async (context) => {
+    const mainActive = Promise.withResolvers<void>();
+    const releaseMain = Promise.withResolvers<void>();
+    const humanPrompt = "Please coordinate the report requirements";
+    context.onTestFinished(() => releaseMain.resolve());
+    const daemon = await startDaemon(context, {
+      mcpEnabled: true,
+      agentClients: createTestAgentClients({
+        beforeTurnComplete: async (prompt) => {
+          const text = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
+          if (!text.includes(humanPrompt)) return;
+          mainActive.resolve();
+          await releaseMain.promise;
+        },
+      }),
+    });
+    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+      [CLIENT_CAPS.workspaceTopicControlV1]: true,
+    });
+    const config = { provider: "codex" as const, cwd: daemon.staticDir };
+    const workspace = await createWorkspace(
+      socket,
+      directoryWorkspace(daemon, {
+        title: "Required reports",
+        topic: { summary: "Required reports" },
+        mainAgent: { config },
+      }),
+    );
+    const mainAgentId = workspace.mainAgent!.id;
+    const workspaceId = workspace.workspace.id;
+    const manager = daemon.daemon.agentManager;
+    const child = await manager.createAgent(config, undefined, {
+      workspaceId,
+      labels: { [PARENT_AGENT_ID_LABEL]: mainAgentId, [PARENT_REPORTING_LABEL]: "explicit" },
+    });
+    const rootMessageId = randomUUID();
+    const sent = await request(
+      socket,
+      {
+        type: "send_agent_message_request",
+        agentId: mainAgentId,
+        messageId: rootMessageId,
+        text: humanPrompt,
+      },
+      "send_agent_message_response",
+    );
+    expect(sent.payload.accepted).toBe(true);
+    await mainActive.promise;
+    const mainTools = new Client({ name: "report-requirements", version: "1" });
+    context.onTestFinished(() => mainTools.close());
+    await mainTools.connect(
+      new StreamableHTTPClientTransport(
+        new URL(`http://127.0.0.1:${daemon.port}/mcp/agents?callerAgentId=${mainAgentId}`),
+        {
+          requestInit: {
+            headers: { Authorization: `Bearer ${manager.getMcpAuthToken(mainAgentId)}` },
+          },
+        },
+      ),
+    );
+    const dispatch = async (
+      prompt: string,
+      fields: { reportRequired?: boolean; replacesDelegationMessageId?: string } = {},
+    ) => {
+      const result = await mainTools.callTool({
+        name: "send_agent_prompt",
+        arguments: { agentId: child.id, prompt, ...fields },
+      });
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+      const messageId = result.structuredContent?.messageId;
+      if (typeof messageId !== "string") throw new Error("Missing delegation message ID");
+      return messageId;
+    };
+    const original = await dispatch("Original result required", { reportRequired: true });
+    await dispatch("Auxiliary read only lookup");
+    const observe = async () => {
+      const { payload } = await request(
+        socket,
+        {
+          type: "workspace.topic.control.list.request",
+          workspaceId,
+          mainAgentId,
+          topicKey: `msg:${rootMessageId}`,
+        },
+        "workspace.topic.control.list.response",
+      );
+      if (payload.result.status !== "ok")
+        throw new Error(`Unexpected snapshot: ${payload.result.status}`);
+      return payload.result.snapshot.topics[0];
+    };
+    const initial = await observe();
+    expect(initial?.reportCoverage).toMatchObject({
+      required: 1,
+      reports: [
+        {
+          delegationId: expect.any(String),
+          recipient: {
+            targetAgentId: child.id,
+            targetServerId: daemon.daemon.getServerId(),
+          },
+        },
+      ],
+    });
+    const replacement = await dispatch("Replacement result required", {
+      replacesDelegationMessageId: original,
+    });
+    expect(replacement).not.toBe(original);
+    const updated = await observe();
+    expect(updated?.reportCoverage.required).toBe(1);
+    expect(updated?.reportCoverage.reports[0]?.delegationId).not.toBe(
+      initial?.reportCoverage.reports[0]?.delegationId,
+    );
+    expect(updated?.delegations.length).toBeGreaterThanOrEqual(3);
+    releaseMain.resolve();
+  },
+  TEST_TIMEOUT,
+);
+
+test(
+  "keeps exact task tracks with one root and counts reports beyond the visible delegations",
+  async (context) => {
+    const daemon = await startDaemon(context, { mcpEnabled: true });
+    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+      [CLIENT_CAPS.workspaceTopicControlV1]: true,
+    });
+    const config = { provider: "codex" as const, cwd: daemon.staticDir };
+    const workspace = await createWorkspace(
+      socket,
+      directoryWorkspace(daemon, {
+        title: "Same root task projections",
+        topic: { summary: "Track verification" },
+        mainAgent: { config },
+      }),
+    );
+    const scope = { workspaceId: workspace.workspace.id, mainAgentId: workspace.mainAgent!.id };
+    const rootMessageId = randomUUID();
+    const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
+    const manager = daemon.daemon.agentManager;
+    const child = await manager.createAgent(config, undefined, {
+      workspaceId: scope.workspaceId,
+      labels: { [PARENT_AGENT_ID_LABEL]: scope.mainAgentId },
+    });
+    for (const taskId of ["a", "b"]) {
+      await ledger.upsert(scope.workspaceId, {
+        taskId,
+        rootMessageId,
+        title: taskId,
+        status: "verifying",
+        leadAgentId: child.id,
+        participants: [{ agentId: child.id, boundBy: scope.mainAgentId }],
+        closure: { verification: { state: taskId === "a" ? "failed" : "passed" } },
+      });
+    }
+    const serverId = daemon.daemon.getServerId();
+    const dispatches = manager.topicDelegations!;
+    const admit = (messageId: string, taskId: string | undefined, reportRequired: boolean) =>
+      dispatches.admit({
+        ...scope,
+        taskId,
+        rootMessageId,
+        rootPromptText: "Shared root",
+        messageId,
+        agentId: child.id,
+        serverId,
+        explicitlyAssigned: true,
+        reportRequired,
+      });
+    for (let i = 0; i < 33; i++) await admit("aux-" + i, "a", false);
+    for (let i = 0; i < 33; i++) await admit("required-" + i, "a", true);
+    await admit("for-b", "b", true);
+    await admit("unattributed", undefined, true);
+    const iterator = manager.streamAgent(child.id, "Respond with exactly: All checks passed", {
+      clientMessageId: "required-32",
+    });
+    for await (const _event of iterator) {
+      // Drain the production run.
+    }
+    const read = async () => {
+      const {
+        payload: { result },
+      } = await request(
+        socket,
+        {
+          type: "workspace.topic.control.list.request",
+          ...scope,
+        },
+        "workspace.topic.control.list.response",
+      );
+      if (result.status !== "ok") throw new Error(result.status);
+      return result.snapshot.topics;
+    };
+    const runB = manager.streamAgent(child.id, "Respond with exactly: Checks failed", {
+      clientMessageId: "for-b",
+    });
+    for await (const _event of runB) {
+      // Drain the production run.
+    }
+    const topics = await vi.waitFor(async () => {
+      const views = await read();
+      expect(views[1]?.delegations[0]?.conclusion).toMatchObject({
+        resultKind: "final_body",
+        preview: "Checks failed",
+        verificationGaps: ["未记录验证证据"],
+      });
+      return views;
+    });
+    expect(topics.map((topic) => topic.scope.topicKey)).toEqual(["task:a", "task:b"]);
+    const trackA = topics[0]!;
+    const trackB = topics[1]!;
+    expect(trackA.reportCoverage).toMatchObject({ required: 33, received: 0 });
+    expect(trackA.reportCoverage.reports).toHaveLength(32);
+    expect(trackA.delegations).toHaveLength(32);
+    expect(
+      trackA.reportCoverage.reports.every(
+        (report) =>
+          report.recipient?.targetAgentId === child.id &&
+          report.recipient.targetServerId === serverId,
+      ),
+    ).toBe(true);
+    expect(
+      trackA.reportCoverage.reports.some(
+        ({ delegationId }) =>
+          !trackA.delegations.some((entry) => entry.delegationId === delegationId),
+      ),
+    ).toBe(true);
+    expect(trackB).toMatchObject({
+      scope: { taskId: "b", rootMessageId },
+      reportCoverage: { required: 1, received: 0 },
+    });
+    const selected = await request(
+      socket,
+      {
+        type: "workspace.topic.control.list.request",
+        ...scope,
+        topicKey: "msg:" + rootMessageId,
+      },
+      "workspace.topic.control.list.response",
+    );
+    expect(selected.payload.result).toMatchObject({ status: "ok", snapshot: { topics: [] } });
+    // The same recipient and first question do not give track B track A's results.
+    expect(
+      trackA.delegations.every(
+        ({ conclusion }) =>
+          !conclusion || !("preview" in conclusion) || conclusion.preview !== "Checks failed",
+      ),
+    ).toBe(true);
+    const evidence = trackB.delegations[0]?.conclusion;
+    if (!evidence || evidence.resultKind !== "final_body") throw new Error("Missing B delivery");
+    const tools = await connectTopicTaskTools(context, daemon, scope.mainAgentId);
+    const verify = await tools.callTool({
+      name: "upsert_workspace_task",
+      arguments: {
+        taskId: "b",
+        topicEvidenceId: evidence.evidenceRef.evidenceId,
+        closure: { verification: { state: "passed" } },
+      },
+    });
+    expect(verify.isError, JSON.stringify(verify)).not.toBe(true);
+    expect((await read())[1]?.delegations[0]?.conclusion).toMatchObject({
+      preview: "Checks failed",
+      verificationGaps: [],
+    });
+    const nextDispatch = "for-b-next";
+    await admit(nextDispatch, "b", true);
+    const next = manager.streamAgent(child.id, "Respond with exactly: New delivery", {
+      clientMessageId: nextDispatch,
+    });
+    for await (const _event of next) {
+      // Drain the later turn under the same task and root.
+    }
+    await vi.waitFor(async () => {
+      const revised = (await read())[1]?.delegations.find(
+        ({ conclusion }) =>
+          conclusion?.resultKind === "final_body" && conclusion.preview === "New delivery",
+      )?.conclusion;
+      expect(revised).toMatchObject({
+        verificationGaps: ["未记录验证证据"],
+        evidenceRef: { turnId: expect.not.stringMatching(evidence.turn.turnId) },
+      });
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+test(
+  "shows the latest verified specialist delivery from the current Main Control turn",
+  async (context) => {
+    const first = "Coordinate first specialist result";
+    const next = "Coordinate next specialist result";
+    const old = "Hold the prior specialist report";
+    const lateSummary = "A late report from the first dispatch";
+    const firstMain = Promise.withResolvers<void>();
+    const nextMain = Promise.withResolvers<void>();
+    const oldChild = Promise.withResolvers<void>();
+    const releases = [firstMain, nextMain, oldChild].map(() => Promise.withResolvers<void>());
+    const reportWaiting = Promise.withResolvers<void>();
+    const deliverReport = Promise.withResolvers<void>();
+    context.onTestFinished(() => {
+      for (const gate of releases) gate.resolve();
+      deliverReport.resolve();
+    });
+    const daemon = await startDaemon(context, {
+      mcpEnabled: true,
+      agentClients: createTestAgentClients({
+        beforeTurnComplete: async (prompt) => {
+          const value = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
+          const index = [first, next, old].findIndex((marker) => value.includes(marker));
+          if (index < 0) return;
+          [firstMain, nextMain, oldChild][index]!.resolve();
+          await releases[index]!.promise;
+        },
+      }),
+    });
+    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+      [CLIENT_CAPS.workspaceTopicControlV1]: true,
+      [CLIENT_CAPS.workspaceButlerV1]: true,
+      [CLIENT_CAPS.workspaceTopicThreads]: true,
+    });
+    const config = { provider: "codex" as const, cwd: daemon.staticDir };
+    const workspace = await createWorkspace(
+      socket,
+      directoryWorkspace(daemon, {
+        title: "Current Main Control delivery",
+        topic: { summary: "Match Main Control rounds" },
+        mainAgent: { config },
+      }),
+    );
+    const manager = daemon.daemon.agentManager;
+    const serverId = daemon.daemon.getServerId();
+    const rootMessageId = randomUUID();
+    const scope = { workspaceId: workspace.workspace.id, mainAgentId: workspace.mainAgent!.id };
+    const topicKey = "msg:" + rootMessageId;
+    const createChild = () =>
+      manager.createAgent(config, undefined, {
+        workspaceId: scope.workspaceId,
+        labels: {
+          [PARENT_AGENT_ID_LABEL]: scope.mainAgentId,
+          [PARENT_REPORTING_LABEL]: "explicit",
+        },
+      });
+    const child = await createChild();
+    const otherChild = await createChild();
+    const reporter = await createChild();
+    const mainTools = await connectTopicTaskTools(context, daemon, scope.mainAgentId);
+    const reporterTools = await connectTopicTaskTools(context, daemon, reporter.id);
+    const read = async () => {
+      const {
+        payload: { result },
+      } = await request(
+        socket,
+        { type: "workspace.topic.control.list.request", ...scope, topicKey },
+        "workspace.topic.control.list.response",
+      );
+      if (result.status !== "ok") throw new Error(result.status);
+      return result.snapshot.topics[0];
+    };
+    const dispatch = async (agentId: string, prompt: string) => {
+      const result = await mainTools.callTool({
+        name: "send_agent_prompt",
+        arguments: { agentId, prompt, reportRequired: true },
+      });
+      expect(result.isError, JSON.stringify(result)).not.toBe(true);
+    };
+    const direct = await request(
+      socket,
+      {
+        type: "send_agent_message_request",
+        agentId: scope.mainAgentId,
+        messageId: rootMessageId,
+        text: first,
+      },
+      "send_agent_message_response",
+    );
+    expect(direct.payload.accepted).toBe(true);
+    await firstMain.promise;
+    const firstTurn = manager.getActiveTopicControlTurn(scope.mainAgentId)?.turn;
+    expect(firstTurn).toBeDefined();
+    const legacyMessageId = randomUUID();
+    await manager.topicDelegations!.admit({
+      ...scope,
+      rootMessageId,
+      rootPromptText: first,
+      messageId: legacyMessageId,
+      agentId: child.id,
+      serverId,
+      explicitlyAssigned: true,
+    });
+    for await (const _event of manager.streamAgent(
+      child.id,
+      "Respond with exactly: Legacy delivery",
+      { clientMessageId: legacyMessageId },
+    )) {
+      // Drain the historical shape through the real manager.
+    }
+    const legacy = await read();
+    expect(
+      legacy?.delegations.some(({ conclusion }) => conclusion?.resultKind === "final_body"),
+    ).toBe(true);
+    expect(legacy?.currentSpecialistDelivery).toBeUndefined();
+
+    await dispatch(child.id, "Respond with exactly: First specialist delivery");
+    await vi.waitFor(
+      async () => {
+        expect(await manager.topicDelegations!.specialistDeliveryOrigins(scope)).toContainEqual(
+          expect.objectContaining({ mainTurn: firstTurn, agentId: child.id, rootMessageId }),
+        );
+        expect((await read())?.currentSpecialistDelivery).toMatchObject({
+          mainTurn: firstTurn,
+          turn: { targetAgentId: child.id, targetServerId: serverId },
+          conclusion: {
+            resultKind: "final_body",
+            preview: "First specialist delivery",
+            evidenceRef: { targetAgentId: child.id },
+            verificationGaps: ["未记录验证证据"],
+          },
+        });
+      },
+      { timeout: 8000 },
+    );
+    await dispatch(otherChild.id, "Respond with exactly: Second specialist delivery");
+    await vi.waitFor(
+      async () => {
+        expect(await manager.topicDelegations!.specialistDeliveryOrigins(scope)).toContainEqual(
+          expect.objectContaining({ mainTurn: firstTurn, agentId: otherChild.id, rootMessageId }),
+        );
+        const view = await read();
+        expect(view?.delegations).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              conclusion: expect.objectContaining({
+                resultKind: "final_body",
+                preview: "First specialist delivery",
+              }),
+            }),
+            expect.objectContaining({
+              conclusion: expect.objectContaining({
+                resultKind: "final_body",
+                preview: "Second specialist delivery",
+              }),
+            }),
+          ]),
+        );
+        expect(view?.currentSpecialistDelivery).toMatchObject({
+          mainTurn: firstTurn,
+          turn: { targetAgentId: otherChild.id, targetServerId: serverId },
+          conclusion: {
+            resultKind: "final_body",
+            preview: "Second specialist delivery",
+            evidenceRef: { targetAgentId: otherChild.id },
+          },
+        });
+      },
+      { timeout: 8000 },
+    );
+    const originalDispatch = VoiceAssistantWebSocketServer.prototype.dispatchFinishReport;
+    const hold = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
+    hold.mockImplementation(async function (this: VoiceAssistantWebSocketServer, ...args) {
+      if (args[1].prompt.includes(lateSummary)) {
+        reportWaiting.resolve();
+        await deliverReport.promise;
+      }
+      return originalDispatch.apply(this, args);
+    });
+    context.onTestFinished(() => hold.mockRestore());
+    await dispatch(reporter.id, old);
+    await oldChild.promise;
+    const report = await reporterTools.callTool({
+      name: "report_to_parent",
+      arguments: { status: "completed", summary: lateSummary },
+    });
+    expect(report.isError, JSON.stringify(report)).not.toBe(true);
+    await reportWaiting.promise;
+    releases[0]!.resolve();
+    await vi.waitFor(async () => {
+      const result = await read();
+      expect(result?.delegations[0]?.conclusion).toMatchObject({
+        resultKind: "final_body",
+        turn: firstTurn,
+      });
+      expect(result?.currentSpecialistDelivery).toBeUndefined();
+    });
+    const followUp = await request(
+      socket,
+      {
+        type: "workspace.topic.reply.request",
+        ...scope,
+        rootMessageId,
+        topicKey,
+        clientMessageId: randomUUID(),
+        text: next,
+        routeMode: "main",
+      },
+      "workspace.topic.reply.response",
+    );
+    expect(followUp.payload.error).toBeNull();
+    await nextMain.promise;
+    const nextTurn = manager.getActiveTopicControlTurn(scope.mainAgentId)?.turn;
+    expect(nextTurn?.turnId).toBeDefined();
+    expect(nextTurn?.turnId).not.toBe(firstTurn?.turnId);
+    deliverReport.resolve();
+    await vi.waitFor(async () => {
+      const result = await read();
+      expect(result?.reportCoverage.received).toBe(1);
+      expect(result?.currentSpecialistDelivery).toBeUndefined();
+    });
+    await dispatch(child.id, "Respond with exactly: Current specialist delivery");
+    await vi.waitFor(
+      async () =>
+        expect((await read())?.currentSpecialistDelivery).toMatchObject({
+          mainTurn: nextTurn,
+          conclusion: { resultKind: "final_body", preview: "Current specialist delivery" },
+        }),
+      { timeout: 8000 },
+    );
+    releases[1]!.resolve();
+    releases[2]!.resolve();
+    await vi.waitFor(async () => {
+      const result = await read();
+      expect(result?.delegations[0]?.conclusion).toMatchObject({
+        resultKind: "final_body",
+        turn: nextTurn,
+      });
+      expect(result?.currentSpecialistDelivery).toBeUndefined();
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+test(
+  "keeps the first Main Control turn with its confirmed task binding among sibling tasks",
+  async (context) => {
+    const mainPrompt = "Respond with exactly: Main Control accepted the promoted task";
+    const mainReady = Promise.withResolvers<void>();
+    const finishMain = Promise.withResolvers<void>();
+    context.onTestFinished(() => finishMain.resolve());
+    const daemon = await startDaemon(context, {
+      mcpEnabled: true,
+      agentClients: createTestAgentClients({
+        beforeTurnComplete: async (prompt) => {
+          if (!JSON.stringify(prompt).includes(mainPrompt)) return;
+          mainReady.resolve();
+          await finishMain.promise;
+        },
+      }),
+    });
+    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+      [CLIENT_CAPS.workspaceTopicControlV1]: true,
+      [CLIENT_CAPS.workspaceButlerV1]: true,
+      [CLIENT_CAPS.workspaceTopicThreads]: true,
+    });
+    const config = { provider: "codex" as const, cwd: daemon.staticDir };
+    const workspace = await createWorkspace(
+      socket,
+      directoryWorkspace(daemon, {
+        title: "First question promotion",
+        topic: { summary: "Bind the initial Main Control turn" },
+        mainAgent: { config },
+      }),
+    );
+    const scope = { workspaceId: workspace.workspace.id, mainAgentId: workspace.mainAgent!.id };
+    const manager = daemon.daemon.agentManager;
+    const rootMessageId = randomUUID();
+    const mainTools = await connectTopicTaskTools(context, daemon, scope.mainAgentId);
+    const dispatch = async (taskId: string, text: string) => {
+      const agent = await manager.createAgent(config, undefined, {
+        workspaceId: scope.workspaceId,
+        labels: {
+          [PARENT_AGENT_ID_LABEL]: scope.mainAgentId,
+          [PARENT_REPORTING_LABEL]: "explicit",
+        },
+      });
+      const result = await mainTools.callTool({
+        name: "send_agent_prompt",
+        arguments: {
+          agentId: agent.id,
+          prompt: "Respond with exactly: " + text,
+          requireParentOwnership: true,
+          taskBinding: { taskId, title: taskId },
+        },
+      });
+      expect(result.structuredContent).toMatchObject({ success: true, taskId });
+      expect(result.structuredContent).not.toHaveProperty("taskBindingError");
+      return agent.id;
+    };
+    const read = async (taskId: string) => {
+      const {
+        payload: { result },
+      } = await request(
+        socket,
+        { type: "workspace.topic.control.list.request", ...scope, topicKey: `task:${taskId}` },
+        "workspace.topic.control.list.response",
+      );
+      if (result.status !== "ok" || !result.snapshot.topics[0]) throw new Error("Missing task");
+      return result.snapshot.topics[0];
+    };
+    const sent = await request(
+      socket,
+      {
+        type: "send_agent_message_request",
+        agentId: scope.mainAgentId,
+        messageId: rootMessageId,
+        text: mainPrompt,
+      },
+      "send_agent_message_response",
+    );
+    expect(sent.payload.accepted).toBe(true);
+    await mainReady.promise;
+    const origin = manager.getActiveTopicControlTurn(scope.mainAgentId);
+    expect(origin?.scope).toMatchObject({ rootMessageId });
+    expect(origin?.scope.taskId).toBeUndefined();
+    const leadA = await dispatch("task-a", "Promoted task delivery");
+    const leadB = await dispatch("task-b", "Sibling task delivery");
+    await vi.waitFor(async () => {
+      const a = await read("task-a");
+      const b = await read("task-b");
+      expect(a.scope.rootMessageId).toBe(rootMessageId);
+      expect(b.scope.rootMessageId).toBe(rootMessageId);
+      expect(a.currentSpecialistDelivery).toMatchObject({
+        mainTurn: origin!.turn,
+        turn: { targetAgentId: leadA },
+        conclusion: {
+          resultKind: "final_body",
+          preview: "Promoted task delivery",
+          evidenceRef: { targetAgentId: leadA },
+          verificationGaps: ["未记录验证证据"],
+        },
+      });
+      expect(a.delegations.some(({ recipient }) => recipient.targetAgentId === leadB)).toBe(false);
+      expect(b.delegations).toMatchObject([
+        { recipient: { targetAgentId: leadB }, conclusion: { preview: "Sibling task delivery" } },
+      ]);
+      expect(b.currentSpecialistDelivery).toBeUndefined();
+    });
+    finishMain.resolve();
+    await vi.waitFor(async () => {
+      const a = await read("task-a");
+      const b = await read("task-b");
+      expect(a.delegations[0]).toMatchObject({
+        turn: origin!.turn,
+        conclusion: {
+          resultKind: "final_body",
+          preview: "Main Control accepted the promoted task",
+        },
+      });
+      expect(a.currentSpecialistDelivery).toBeUndefined();
+      expect(
+        b.delegations.some(({ recipient }) => recipient.targetAgentId === scope.mainAgentId),
+      ).toBe(false);
+    });
+    const main = (await read("task-a")).delegations[0]!;
+    if (!main.conclusion || !("evidenceRef" in main.conclusion))
+      throw new Error("Missing evidence");
+    const { evidenceRef } = main.conclusion;
+    const getEvidence = (taskId: string) =>
+      request(
+        socket,
+        {
+          type: "workspace.topic.control.evidence.get.request",
+          ...scope,
+          topicKey: `task:${taskId}`,
+          delegationId: main.delegationId,
+          ...evidenceRef,
+        },
+        "workspace.topic.control.evidence.get.response",
+      );
+    expect((await getEvidence("task-a")).payload.result.status).toBe("ok");
+    expect((await getEvidence("task-b")).payload.result.status).toBe("unavailable");
+  },
+  TEST_TIMEOUT,
+);
+
+test(
+  "refreshes source-only unlocated approvals without attaching them to another topic or main",
+  async (context) => {
+    const daemon = await startDaemon(context);
+    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+      [CLIENT_CAPS.workspaceTopicControlV1]: true,
+      [CLIENT_CAPS.ownedSubscriptions]: true,
+    });
+    const config = { provider: "codex" as const, cwd: daemon.staticDir, modeId: "default" };
+    const createMain = (title: string) =>
+      createWorkspace(
+        socket,
+        directoryWorkspace(daemon, { title, topic: { summary: title }, mainAgent: { config } }),
+      );
+    const workspace = await createMain("Unlocated approvals");
+    const other = await createMain("Separate Main Control");
+    const scope = { workspaceId: workspace.workspace.id, mainAgentId: workspace.mainAgent!.id };
+    const manager = daemon.daemon.agentManager;
+    const serverId = daemon.daemon.getServerId();
+    const createChild = (workspaceId: string, parentId: string) =>
+      manager.createAgent(config, undefined, {
+        workspaceId,
+        labels: { [PARENT_AGENT_ID_LABEL]: parentId },
+      });
+    const specialist = await createChild(scope.workspaceId, scope.mainAgentId);
+    const unrelated = await createChild(other.workspace.id, other.mainAgent!.id);
+    const roots = ["approval-a", ...Array.from({ length: 32 }, (_, i) => `approval-b-${i}`)];
+    const dispatchIds = roots.map(() => randomUUID());
+    for (const [i, rootMessageId] of roots.entries()) {
+      await manager.topicDelegations!.admit({
+        ...scope,
+        rootMessageId,
+        rootPromptText: rootMessageId,
+        messageId: dispatchIds[i]!,
+        agentId: specialist.id,
+        serverId,
+        explicitlyAssigned: true,
+      });
+    }
+    const list = (fields: { topicKey?: string; cursor?: string; mainAgentId?: string } = {}) =>
+      request(
+        socket,
+        { type: "workspace.topic.control.list.request", ...scope, ...fields },
+        "workspace.topic.control.list.response",
+      ).then(({ payload }) => payload.result);
+    const snapshot = async (fields?: Parameters<typeof list>[0]) => {
+      const result = await list(fields);
+      if (result.status !== "ok") throw new Error(result.status);
+      return result.snapshot;
+    };
+    const start = (agentId: string, messageId: string = randomUUID()) =>
+      (async () => {
+        for await (const _event of manager.streamAgent(
+          agentId,
+          'Create a file named "approval.txt" with the content "example"',
+          { clientMessageId: messageId },
+        )) {
+          // Drain the production fake provider.
+        }
+      })();
+    const pending = (id: string) =>
+      vi.waitFor(() => {
+        const [permission] = manager.getPendingPermissions(id);
+        if (!permission) throw new Error("Waiting for current permission");
+        return permission.id;
+      });
+    const deny = (agentId: string, requestId: string) =>
+      request(
+        socket,
+        {
+          type: "agent_permission_response",
+          agentId,
+          requestId,
+          response: { behavior: "deny" },
+        },
+        "agent_permission_resolved",
+      );
+    const subscriptionId = randomUUID();
+    await request(
+      socket,
+      {
+        type: "workspace.topic.control.subscription.set.request",
+        ...scope,
+        subscriptionId,
+        active: true,
+      },
+      "workspace.topic.control.subscription.set.response",
+    );
+    const nextScopeRefresh = () =>
+      waitForSession(socket, "unlocated approval scope refresh", (message) =>
+        message.type === "workspace.topic.control.updated" &&
+        message.payload.subscriptionId === subscriptionId &&
+        message.payload.topicKey === "scope:unlocated-permissions" &&
+        message.payload.change.kind === "refresh"
+          ? message.payload
+          : undefined,
+      );
+    const bound = async (index: number) => {
+      const running = start(specialist.id, dispatchIds[index]);
+      const id = await pending(specialist.id);
+      await vi.waitFor(async () => {
+        const view = await snapshot({ topicKey: "msg:" + roots[index] });
+        expect(view.topics[0]?.permissions).toContainEqual(
+          expect.objectContaining({ sourceRequestId: id, state: "pending" }),
+        );
+        expect(view.unlocatedPermissions).toEqual([]);
+      });
+      expect((await snapshot()).unlocatedPermissions).toEqual([]);
+      await deny(specialist.id, id);
+      await running;
+      return id;
+    };
+    const approvalA = await bound(0);
+    const approvalB = await bound(32);
+    expect(approvalB).not.toBe(approvalA);
+    const otherRun = start(unrelated.id);
+    const otherId = await pending(unrelated.id);
+    const before = await snapshot();
+    expect(before.nextCursor).not.toBeNull();
+    expect(before.unlocatedPermissions).toEqual([]);
+    expect((await list({ mainAgentId: other.mainAgent!.id })).status).toBe("denied");
+
+    const added = nextScopeRefresh();
+    const activeRun = start(specialist.id);
+    const id = await pending(specialist.id);
+    const expected = [
+      { targetServerId: serverId, targetAgentId: specialist.id, sourceRequestId: id },
+    ];
+    await added;
+    expect((await list({ cursor: before.nextCursor! })).status).toBe("stale_cursor");
+    const first = await snapshot();
+    const last = await snapshot({ cursor: first.nextCursor! });
+    expect(first.topics).toHaveLength(32);
+    expect(last.topics).toHaveLength(1);
+    expect(last.unlocatedPermissions).toEqual([]);
+    for (const page of [first, await snapshot({ topicKey: "msg:" + roots[0] })]) {
+      expect(page.unlocatedPermissions).toEqual(expected);
+      expect(
+        page.topics
+          .flatMap(({ permissions }) => permissions)
+          .map(({ sourceRequestId }) => sourceRequestId),
+      ).not.toContain(id);
+    }
+    const removed = nextScopeRefresh();
+    await deny(specialist.id, id);
+    await removed;
+    expect((await snapshot()).unlocatedPermissions).toEqual([]);
+    await deny(unrelated.id, otherId);
+    await Promise.all([activeRun, otherRun]);
+  },
+  TEST_TIMEOUT,
+);
+
+test(
+  "paginates source-only approvals past page one even when the last page has no topics",
+  async (context) => {
+    const daemon = await startDaemon(context);
+    const caps = { [CLIENT_CAPS.workspaceTopicControlV1]: true };
+    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, caps);
+    const config = { provider: "codex" as const, cwd: daemon.staticDir, modeId: "default" };
+    const createMain = (title: string) =>
+      createWorkspace(
+        socket,
+        directoryWorkspace(daemon, { title, topic: { summary: title }, mainAgent: { config } }),
+      );
+    const workspace = await createMain("Paginate approvals");
+    const other = await createMain("Separate approvals");
+    const scope = { workspaceId: workspace.workspace.id, mainAgentId: workspace.mainAgent!.id };
+    const manager = daemon.daemon.agentManager;
+    const targetServerId = daemon.daemon.getServerId();
+    const startApproval = async (workspaceId: string, parentId: string) => {
+      const agent = await manager.createAgent(config, undefined, {
+        workspaceId,
+        labels: { [PARENT_AGENT_ID_LABEL]: parentId },
+      });
+      const done = (async () => {
+        for await (const _event of manager.streamAgent(
+          agent.id,
+          'Create a file named "approval.txt" with the content "example"',
+          { clientMessageId: randomUUID() },
+        )) {
+          // Drain the normal provider turn after it receives a decision.
+        }
+      })();
+      const sourceRequestId = await vi.waitFor(
+        () => {
+          const [permission] = manager.getPendingPermissions(agent.id);
+          if (!permission) throw new Error("Waiting for current permission");
+          return permission.id;
+        },
+        { timeout: 5000 },
+      );
+      return { done, source: { targetServerId, targetAgentId: agent.id, sourceRequestId } };
+    };
+    const pending = await Promise.all(
+      Array.from({ length: 33 }, () => startApproval(scope.workspaceId, scope.mainAgentId)),
+    );
+    pending.sort((a, b) => a.source.targetAgentId.localeCompare(b.source.targetAgentId));
+    const foreign = await startApproval(other.workspace.id, other.mainAgent!.id);
+    const expected = pending.map(({ source }) => source);
+    const list = (cursor?: string, from = socket, mainAgentId = scope.mainAgentId) =>
+      request(
+        from,
+        {
+          type: "workspace.topic.control.list.request",
+          ...scope,
+          mainAgentId,
+          ...(cursor ? { cursor } : {}),
+        },
+        "workspace.topic.control.list.response",
+      ).then(({ payload }) => payload.result);
+    const snapshot = async (cursor?: string) => {
+      const result = await list(cursor);
+      if (result.status !== "ok") throw new Error(result.status);
+      return result.snapshot;
+    };
+    const empty = await snapshot();
+    expect(empty.topics).toEqual([]);
+    expect(empty.unlocatedPermissions).toEqual(expected.slice(0, 32));
+    expect(empty.nextCursor).not.toBeNull();
+    const tail = await snapshot(empty.nextCursor!);
+    expect(tail).toMatchObject({
+      topics: [],
+      unlocatedPermissions: [expected[32]],
+      nextCursor: null,
+      revision: empty.revision,
+      snapshotEpoch: empty.snapshotEpoch,
+    });
+    expect((await list(undefined, socket, other.mainAgent!.id)).status).toBe("denied");
+    const peer = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, caps);
+    expect((await list(empty.nextCursor!, peer.socket)).status).toBe("stale_cursor");
+
+    await manager.topicDelegations!.admit({
+      ...scope,
+      rootMessageId: "one-topic",
+      rootPromptText: "One topic",
+      messageId: randomUUID(),
+      agentId: expected[0]!.targetAgentId,
+      serverId: targetServerId,
+      explicitlyAssigned: true,
+    });
+    const one = await snapshot();
+    expect(one.topics).toHaveLength(1);
+    expect(one.unlocatedPermissions).toEqual(expected.slice(0, 32));
+    expect(one.nextCursor).not.toBeNull();
+    expect(await snapshot(one.nextCursor!)).toMatchObject({
+      topics: [],
+      unlocatedPermissions: [expected[32]],
+      nextCursor: null,
+    });
+    const settle = async ({ source, done }: (typeof pending)[number]) => {
+      await manager.respondToPermission(source.targetAgentId, source.sourceRequestId, {
+        behavior: "deny",
+      });
+      await done;
+    };
+    // Settle the last entry so validating only the first page cannot detect the change.
+    await settle(pending[32]!);
+    expect((await list(one.nextCursor!)).status).toBe("stale_cursor");
+    expect(await snapshot()).toMatchObject({
+      topics: [expect.anything()],
+      unlocatedPermissions: expected.slice(0, 32),
+      nextCursor: null,
+    });
+    await Promise.all([...pending.slice(0, 32), foreign].map(settle));
+  },
+  TEST_TIMEOUT,
+);
+
+test(
+  "reconciles delivered topic input against a restarted daemon's persisted timeline",
+  async (context) => {
+    const blocked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    context.onTestFinished(() => release.resolve());
+    const initial = await startDaemon(context, {
+      agentClients: createTestAgentClients({
+        beforeTurnComplete: async (prompt) => {
+          if (prompt === "Respond with exactly: Stored reply") {
+            blocked.resolve();
+            await release.promise;
+          }
+        },
+      }),
+    });
+    const capabilities = {
+      [CLIENT_CAPS.workspaceTopicControlV1]: true,
+      [CLIENT_CAPS.ownedSubscriptions]: true,
+    };
+    const { socket } = await initial.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, capabilities);
+    const config = { provider: "codex" as const, cwd: initial.staticDir };
+    const created = await createWorkspace(
+      socket,
+      directoryWorkspace(initial, {
+        title: "Durable delivered input",
+        topic: { summary: "Recover receipts" },
+        mainAgent: { config },
+      }),
+    );
+    const rootMessageId = randomUUID();
+    const scope = {
+      workspaceId: created.workspace.id,
+      mainAgentId: created.mainAgent!.id,
+      rootMessageId,
+      topicKey: "msg:" + rootMessageId,
+    };
+    const manager = initial.daemon.agentManager;
+    const child = await manager.createAgent(config, undefined, {
+      workspaceId: scope.workspaceId,
+      labels: { [PARENT_AGENT_ID_LABEL]: scope.mainAgentId },
+    });
+    const messageId = randomUUID();
+    await manager.topicDelegations!.admit({
+      ...scope,
+      rootPromptText: "Initial handoff",
+      messageId,
+      agentId: child.id,
+      serverId: initial.daemon.getServerId(),
+      explicitlyAssigned: true,
+    });
+    const run = manager.streamAgent(child.id, "Initial handoff", { clientMessageId: messageId });
+    for await (const _event of run) {
+      // Drain the initial dispatch.
+    }
+    const list = async (client: WebSocket) => {
+      const {
+        payload: { result },
+      } = await request(
+        client,
+        {
+          type: "workspace.topic.control.list.request",
+          ...scope,
+        },
+        "workspace.topic.control.list.response",
+      );
+      if (result.status !== "ok") throw new Error(result.status);
+      return result.snapshot.topics[0]!;
+    };
+    const explicitDelegationId = (await list(socket)).delegations[0]!.delegationId;
+    const {
+      payload: { result: route },
+    } = await request(
+      socket,
+      {
+        type: "workspace.topic.control.target.resolve.request",
+        ...scope,
+        explicitDelegationId,
+        intent: "queue",
+      },
+      "workspace.topic.control.target.resolve.response",
+    );
+    if (route.status !== "resolved") throw new Error(route.status);
+    const {
+      payload: { result: input },
+    } = await request(
+      socket,
+      {
+        type: "workspace.topic.control.input.request",
+        ...scope,
+        ...route.recipient,
+        delegationId: explicitDelegationId,
+        clientMessageId: randomUUID(),
+        routeRevision: route.routeRevision,
+        intent: "queue",
+        text: "Respond with exactly: Stored reply",
+      },
+      "workspace.topic.control.input.response",
+    );
+    if (input.status !== "accepted") throw new Error(input.status);
+    await blocked.promise;
+    const delivered = await vi.waitFor(async () => {
+      const observed = (await list(socket)).inputs.find(
+        ({ operationId }) => operationId === input.receipt.operationId,
+      );
+      if (observed?.deliveryState !== "delivered") throw new Error("Missing delivered receipt");
+      return observed;
+    });
+    await vi.waitFor(async () =>
+      expect(await manager.getTimelineRows(child.id)).toContainEqual(
+        expect.objectContaining({
+          turnId: delivered.turn!.turnId,
+          item: expect.objectContaining({
+            type: "assistant_message",
+            text: expect.stringContaining("Stored reply"),
+          }),
+        }),
+      ),
+    );
+    const initialStore = new TopicControlStore(initial.paseoHome);
+    const findInput = (turn: { operationId?: string }) =>
+      turn.operationId === delivered.operationId;
+    await vi.waitFor(async () => {
+      const binding = await initialStore.run(scope.workspaceId, ({ turns }) =>
+        turns.find(findInput),
+      );
+      expect(binding?.inputReply).toMatchObject({ sourceMessageId: expect.any(String) });
+    });
+    const restartRoot = await mkdtemp(join(tmpdir(), "paseo-topic-receipt-restart-"));
+    context.onTestFinished(() => rm(restartRoot, { recursive: true, force: true }));
+    await cp(initial.paseoHome, join(restartRoot, ".paseo"), { recursive: true });
+    const recoveredStore = new TopicControlStore(join(restartRoot, ".paseo"));
+    const unverifiedId = randomUUID();
+    await recoveredStore.run(scope.workspaceId, async (data, write) => {
+      const existing = data.inputs.find(
+        ({ receipt }) => receipt.operationId === delivered.operationId,
+      )!;
+      // Simulate a second delivered handoff with the same turn ID but no matching user message.
+      data.inputs.push({
+        ...existing,
+        receipt: { ...existing.receipt, operationId: unverifiedId },
+      });
+      await write();
+    });
+    const started = vi.fn();
+    const restarted = await startDaemon(context, {
+      paseoHomeRoot: restartRoot,
+      staticDir: initial.staticDir,
+      resumeOnStartup: false,
+      agentClients: createTestAgentClients({ onStartTurn: started }),
+    });
+    const { socket: recovered } = await restarted.connect(
+      CURRENT_CLIENT,
+      CURRENT_APP_VERSION,
+      capabilities,
+    );
+    const view = await list(recovered);
+    expect(view.inputs).toContainEqual(
+      expect.objectContaining({
+        operationId: delivered.operationId,
+        deliveryState: "effective",
+        evidence: expect.objectContaining({ turnId: delivered.turn!.turnId }),
+      }),
+    );
+    expect(view.inputs).toContainEqual(
+      expect.objectContaining({
+        operationId: unverifiedId,
+        deliveryState: "delivered",
+        reason: "Input was delivered. Effectiveness could not be confirmed.",
+      }),
+    );
+    expect(started).not.toHaveBeenCalled();
+    const items = await recoveredStore.run(scope.workspaceId, (data) =>
+      data.inputs.map(({ receipt }) => receipt),
+    );
+    expect(items).toEqual(expect.arrayContaining(view.inputs));
+    release.resolve();
   },
   TEST_TIMEOUT,
 );

@@ -598,7 +598,7 @@ export class TopicThreadStore {
         data.entries = migrateLegacyReplies(data, anchor, removedMessageKey, knownTasks);
       data.anchors = anchors;
       assertCurrent?.();
-      await writeJsonFileAtomic(file, data);
+      await writeJsonFileAtomic(file, data, undefined, assertCurrent);
       return anchor;
     });
   }
@@ -612,7 +612,7 @@ export class TopicThreadStore {
     return this.run(input.workspaceId, async (data, file) => {
       const result = applyMessageAttributionsToFile(data, parsed, knownTasks);
       assertCurrent?.();
-      await writeJsonFileAtomic(file, data);
+      await writeJsonFileAtomic(file, data, undefined, assertCurrent);
       return result;
     });
   }
@@ -734,7 +734,7 @@ export class TopicThreadStore {
             updatedAt: new Date().toISOString(),
           });
           assertCurrent?.();
-          await writeJsonFileAtomic(file, data);
+          await writeJsonFileAtomic(file, data, undefined, assertCurrent);
           return { entry: publicEntry(previous), changed: true, followupSuppressed };
         }
         if (
@@ -748,7 +748,7 @@ export class TopicThreadStore {
       const entry = this.newEntry(data, input, "completed");
       data.entries.push(entry);
       assertCurrent?.();
-      await writeJsonFileAtomic(file, data);
+      await writeJsonFileAtomic(file, data, undefined, assertCurrent);
       return { entry, changed: true };
     });
   }
@@ -787,7 +787,7 @@ export class TopicThreadStore {
       const stored = storedDecisionSchema.parse({ ...decision, operationId: randomUUID() });
       decisions.push(stored);
       assertCurrent?.();
-      await writeJsonFileAtomic(file, data);
+      await writeJsonFileAtomic(file, data, undefined, assertCurrent);
       return stored;
     });
   }
@@ -929,7 +929,7 @@ export class TopicThreadStore {
         source.updatedAt = now;
       }
       assertCurrent?.();
-      await writeJsonFileAtomic(file, data);
+      await writeJsonFileAtomic(file, data, undefined, assertCurrent);
       return {
         entry,
         changed: true,
@@ -980,7 +980,7 @@ export class TopicThreadStore {
       retryAttachments: savedRetryAttachments,
     };
     assertCurrent?.();
-    await writeJsonFileAtomic(file, data);
+    await writeJsonFileAtomic(file, data, undefined, assertCurrent);
     return {
       entry,
       changed: true,

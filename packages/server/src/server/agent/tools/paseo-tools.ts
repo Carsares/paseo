@@ -3597,6 +3597,7 @@ function createToolCatalog(
     return {
       workspaceId,
       rootMessageId,
+      taskId: input.taskId,
       run<T>(operation: () => T, messageId?: string) {
         admission.messageId = messageId;
         return runWithTaskDispatchAdmission(admission, operation);
@@ -3703,6 +3704,11 @@ function createToolCatalog(
                 participants: [{ agentId, boundBy: callerId }],
               },
               events,
+            );
+            await bindDelegation(
+              { workspaceId: id, mainAgentId: callerId, ...task },
+              agentId,
+              messageId,
             );
             if (options.upsertTopicAnchor) {
               try {
@@ -4001,7 +4007,24 @@ function createToolCatalog(
       .strict()
       .describe("Create a new workspace for the agent."),
   ]);
+  const topicReportFields = {
+    reportRequired: z
+      .boolean()
+      .optional()
+      .describe(
+        "Main Control only. Require a final report for this topic delegation. Task dispatches require one by default.",
+      ),
+    replacesDelegationMessageId: z
+      .string()
+      .min(1)
+      .max(512)
+      .optional()
+      .describe(
+        "Main Control only. Replace one required delegation in this topic using its original message ID.",
+      ),
+  };
   const commonCreateAgentFields = {
+    ...topicReportFields,
     taskBinding: WorkspaceTaskToolInputSchema.optional().describe(
       "Main Control only. Upsert a task in your workspace and add the created agent as a participant.",
     ),
@@ -4137,6 +4160,7 @@ function createToolCatalog(
     .object(legacyTopLevelCreateAgentInputSchema)
     .strict();
   const commonSendAgentPromptInputSchema = {
+    ...topicReportFields,
     taskBinding: WorkspaceTaskToolInputSchema.optional().describe(
       "Main Control only. Wait for the prompt to dispatch, then add the local recipient to a task in your workspace.",
     ),
@@ -4539,16 +4563,43 @@ function createToolCatalog(
         description: "Create or update a task in your current workspace. Omitted fields are kept.",
         inputSchema: WorkspaceTaskToolInputSchema.extend({
           workspaceId: workspaceIdSchema,
+          topicEvidenceId: z
+            .string()
+            .regex(/^[a-f0-9]{64}$/)
+            .optional()
+            .describe(
+              "Exact delivery from list_workspace_tasks verified by this closure.verification result.",
+            ),
         }).strict(),
       },
-      async ({ workspaceId: requestedWorkspaceId, ...input }) => {
+      async ({ workspaceId: requestedWorkspaceId, topicEvidenceId, ...input }) => {
         if (callerAgentId && getActivePeerTurnContext(callerAgentId)) {
           throw new PaseoToolInputError(
             "Cross-workspace peer messages are read-only (A0 READ) and cannot mutate the workspace task ledger.",
           );
         }
         return withTaskLedger(requestedWorkspaceId, async (ledger, workspaceId) => {
-          const task = await ledger.upsert(workspaceId, input);
+          const updateTask = () => ledger.upsert(workspaceId, input);
+          if (topicEvidenceId) {
+            const verification = input.closure?.verification;
+            if (!verification)
+              throw new PaseoToolInputError("topicEvidenceId requires closure.verification.");
+            const current = (await ledger.list(workspaceId)).find(
+              ({ taskId }) => taskId === input.taskId,
+            );
+            if (!current)
+              throw new PaseoToolInputError("The task for this verification no longer exists.");
+            const task = await agentManager.recordTopicVerification(
+              workspaceId,
+              callerAgentId!,
+              current,
+              topicEvidenceId,
+              verification.state,
+              updateTask,
+            );
+            return { content: [], structuredContent: ensureValidJson({ workspaceId, task }) };
+          }
+          const task = await updateTask();
           return { content: [], structuredContent: ensureValidJson({ workspaceId, task }) };
         });
       },
@@ -4568,11 +4619,17 @@ function createToolCatalog(
             workspaceId,
             tasks,
           );
+          const topicVerificationDeliveries = await agentManager.listTopicVerificationDeliveries(
+            workspaceId,
+            callerAgentId!,
+            tasks,
+          );
           return {
             content: [],
             structuredContent: ensureValidJson({
               workspaceId,
               tasks: projectTaskParticipantReuse(tasks, reuse),
+              ...(topicVerificationDeliveries?.length ? { topicVerificationDeliveries } : {}),
             }),
           };
         }),
@@ -5028,6 +5085,7 @@ function createToolCatalog(
     const main = agentManager.getAgent(callerAgentId);
     const turnId = main?.activeForegroundTurnId ?? main?.activeTurnId;
     if (!main?.workspaceId || !isMainControlAgentLabels(main.labels) || !turnId) return;
+    const origin = agentManager.getActiveTopicControlTurn(callerAgentId);
     if (getActivePeerTurnContext(callerAgentId)) return;
     const workspaceId = main.workspaceId;
     const topic = await resolveDelegationTopic(
@@ -5049,14 +5107,67 @@ function createToolCatalog(
       },
     );
     if (!isCurrentDelegatingTurn(callerAgentId, workspaceId, turnId)) return;
+    const taskId = binding ? undefined : topic.taskId;
+    const currentOrigin = confirmDelegationMainTurn(origin, {
+      mainAgentId: callerAgentId,
+      serverId: options.serverId,
+      workspaceId,
+      turnId,
+      rootMessageId,
+    });
     return {
       workspaceId,
       mainAgentId: callerAgentId,
       rootMessageId,
       rootPromptText,
-      taskId: binding ? undefined : topic.taskId,
+      taskId,
+      ...delegationTurnProvenance(currentOrigin, taskId, binding),
       ...(topic.explicitlyAssigned ? { explicitlyAssigned: true } : {}),
     };
+  }
+
+  function delegationTurnProvenance(
+    origin: ReturnType<AgentManager["getActiveTopicControlTurn"]>,
+    taskId?: string,
+    binding?: Pick<
+      Awaited<ReturnType<typeof prepareTaskBinding>>,
+      "workspaceId" | "rootMessageId" | "taskId"
+    >,
+  ): Pick<TopicDelegationScope, "mainTurn" | "pendingMainTurnPromotion"> {
+    if (!origin) return {};
+    const { scope: originScope, turn, sourceMessageId } = origin;
+    if (originScope.taskId === (binding?.taskId ?? taskId)) return { mainTurn: turn };
+    if (
+      originScope.taskId === undefined &&
+      binding?.workspaceId === originScope.workspaceId &&
+      binding.rootMessageId === originScope.rootMessageId &&
+      sourceMessageId === originScope.rootMessageId
+    )
+      return { pendingMainTurnPromotion: { taskId: binding.taskId, turn } };
+    return {};
+  }
+
+  function confirmDelegationMainTurn(
+    origin: ReturnType<AgentManager["getActiveTopicControlTurn"]>,
+    target: {
+      mainAgentId: string;
+      serverId: string;
+      workspaceId: string;
+      turnId: string;
+      rootMessageId: string;
+    },
+  ) {
+    if (!origin || origin !== agentManager.getActiveTopicControlTurn(target.mainAgentId)) return;
+    const { scope: originScope, turn } = origin;
+    if (
+      turn.turnId === target.turnId &&
+      turn.targetServerId === target.serverId &&
+      turn.targetAgentId === target.mainAgentId &&
+      originScope.workspaceId === target.workspaceId &&
+      originScope.mainAgentId === target.mainAgentId &&
+      originScope.rootMessageId === target.rootMessageId
+    )
+      return origin;
   }
 
   function isCurrentDelegatingTurn(agentId: string, workspaceId: string, turnId: string) {
@@ -5079,16 +5190,18 @@ function createToolCatalog(
   }
 
   async function bindDelegation(
-    delegationScope: TopicDelegationScope | undefined,
+    task: { workspaceId: string; mainAgentId: string; rootMessageId?: string; taskId: string },
     agentId: string,
     messageId: string,
-    taskId?: string,
   ) {
-    if (!delegationScope || !options.serverId || !taskId) return;
+    const { workspaceId, mainAgentId, rootMessageId, taskId } = task;
+    if (!options.serverId || !rootMessageId) return;
     await agentManager.topicDelegations
       ?.bindTask(
         {
-          workspaceId: delegationScope.workspaceId,
+          workspaceId,
+          mainAgentId,
+          rootMessageId,
           serverId: options.serverId,
           agentId,
           messageId,
@@ -5220,7 +5333,11 @@ function createToolCatalog(
       const effectiveProviderSettings = activePeerTurn
         ? await enforcePeerReadOnlyCreateSettings(parsedArgs, baseProviderSettings)
         : baseProviderSettings;
-      const delegationScope = await readDelegationScope(taskBinding);
+      const delegationScope = delegationReportScope(
+        await readDelegationScope(taskBinding),
+        parsedArgs,
+        Boolean(taskBinding),
+      );
       const bindingMessageId = taskBinding || delegationScope ? randomUUID() : undefined;
       let admittedDelegation:
         | { workspaceId: string; serverId: string; agentId: string; messageId: string }
@@ -5346,13 +5463,6 @@ function createToolCatalog(
                     : "The initial prompt did not start.",
               };
         }
-        if (bindingMessageId)
-          await bindDelegation(
-            delegationScope,
-            creation.snapshot.id,
-            bindingMessageId,
-            recordedBinding && "taskId" in recordedBinding ? recordedBinding.taskId : undefined,
-          );
         return { ...creation, bindingResult: recordedBinding };
       })().finally(() => taskBinding?.close());
       const delegation = initialPromptStarted
@@ -6100,6 +6210,26 @@ function createToolCatalog(
     return behavior ?? "queue";
   }
 
+  function delegationReportScope(
+    delegation: TopicDelegationScope | undefined,
+    request: { reportRequired?: boolean; replacesDelegationMessageId?: string },
+    taskDispatch: boolean,
+  ): TopicDelegationScope | undefined {
+    const { reportRequired, replacesDelegationMessageId } = request;
+    if (!delegation) {
+      if (reportRequired !== undefined || replacesDelegationMessageId)
+        throw new PaseoToolInputError("Report requirements need a verified topic delegation.");
+      return;
+    }
+    if (replacesDelegationMessageId && reportRequired === false)
+      throw new PaseoToolInputError("A replacement must require a report.");
+    return {
+      ...delegation,
+      reportRequired: reportRequired ?? (taskDispatch || !!replacesDelegationMessageId),
+      replacesDelegationMessageId,
+    };
+  }
+
   function resolveInheritedTargetTask(
     labels: Record<string, string> | undefined,
     taskBinding: Awaited<ReturnType<typeof prepareTaskBinding>> | undefined,
@@ -6120,6 +6250,8 @@ function createToolCatalog(
       requireParentOwnership,
       notifyOnFinish,
       activeTurnBehavior,
+      reportRequired,
+      replacesDelegationMessageId,
     }: z.infer<z.ZodObject<typeof commonSendAgentPromptInputSchema>> & {
       requireParentOwnership: boolean;
       notifyOnFinish?: boolean;
@@ -6135,9 +6267,11 @@ function createToolCatalog(
       throw new PaseoToolInputError("Task binding requires a local direct subagent.");
     }
     const inheritedTargetTask = resolveInheritedTargetTask(target.labels, taskBinding);
-    const delegationScope = mainControl
-      ? await readDelegationScope(taskBinding, inheritedTargetTask)
-      : undefined;
+    const delegationScope = delegationReportScope(
+      mainControl ? await readDelegationScope(taskBinding, inheritedTargetTask) : undefined,
+      { reportRequired, replacesDelegationMessageId },
+      Boolean(taskBinding),
+    );
     await taskBinding?.validateDispatch(agentId);
     taskBinding?.prepareRecipient(agentId);
     const notifying = notifyOnFinish ?? !isExplicitParentReportingLabels(target.labels);
@@ -6209,12 +6343,6 @@ function createToolCatalog(
         : response;
     }
     const bindingResult = await taskBinding.record(agentId, messageId);
-    await bindDelegation(
-      delegationScope,
-      agentId,
-      messageId,
-      "taskId" in bindingResult ? bindingResult.taskId : undefined,
-    );
     return {
       content: [],
       structuredContent: {
@@ -6259,6 +6387,8 @@ function createToolCatalog(
       notifyOnFinish,
       taskBinding: taskBindingInput,
       activeTurnBehavior,
+      reportRequired,
+      replacesDelegationMessageId,
     }) => {
       const taskBinding = taskBindingInput ? await prepareTaskBinding(taskBindingInput) : undefined;
       if (callerAgentId) {
@@ -6271,10 +6401,13 @@ function createToolCatalog(
             requireParentOwnership,
             notifyOnFinish,
             activeTurnBehavior,
+            reportRequired,
+            replacesDelegationMessageId,
           },
           taskBinding,
         ).finally(() => taskBinding?.close());
       }
+      delegationReportScope(undefined, { reportRequired, replacesDelegationMessageId }, false);
       if (activeTurnBehavior === "queue") {
         throw new PaseoToolInputError('activeTurnBehavior "queue" needs an agent caller');
       }

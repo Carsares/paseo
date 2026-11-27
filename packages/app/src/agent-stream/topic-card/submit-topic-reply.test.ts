@@ -1,10 +1,17 @@
+import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createQuoteAttachment } from "@/attachments/quote";
 import type { ComposerAttachment } from "@/attachments/types";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import { encodeImages } from "@/utils/encode-images";
-import { submitActiveTopicReply, submitQuotedTopicReplyIfMatched } from "./submit-topic-reply";
+import { submitAgentInput } from "@/composer/submit";
+import {
+  deliverQueuedTopicReply,
+  submitActiveTopicReply,
+  submitQuotedTopicReplyIfMatched,
+  usesHostTopicQueue,
+} from "./submit-topic-reply";
 
 vi.mock("@/utils/encode-images", () => ({
   encodeImages: vi.fn(),
@@ -287,4 +294,221 @@ describe("submitQuotedTopicReplyIfMatched", () => {
 
     expect(replyWorkspaceTopic).not.toHaveBeenCalled();
   });
+});
+
+it("submits a busy topic follow-up to the host queue and keeps an unconfirmed draft", async () => {
+  const scope = {
+    workspaceId: WORKSPACE_ID,
+    mainAgentId: MAIN_AGENT_ID,
+    topicKey: "msg:root",
+    rootMessageId: "root",
+  };
+  const recipient = { targetServerId: SERVER_ID, targetAgentId: "specialist" };
+  const route = {
+    status: "resolved" as const,
+    scope,
+    recipient,
+    delegationId: "delegation",
+    routeRevision: "route-5",
+    allowedIntents: ["queue" as const],
+  };
+  const resolveWorkspaceTopicControlTarget = vi.fn().mockResolvedValue({ result: route });
+  const sendWorkspaceTopicControlInput = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("No acknowledgement"))
+    .mockResolvedValueOnce({
+      result: {
+        status: "accepted",
+        receipt: {
+          clientMessageId: "same-id",
+          delegationId: route.delegationId,
+          recipient,
+          deliveryState: "queued",
+        },
+      },
+    });
+  const host = vi.spyOn(getHostRuntimeStore(), "getSnapshot").mockReturnValue({
+    connectionStatus: "online",
+    client: { resolveWorkspaceTopicControlTarget, sendWorkspaceTopicControlInput },
+  } as never);
+  try {
+    const quote = createQuoteAttachment({
+      id: "q",
+      text: "Earlier context",
+      topicKey: scope.topicKey,
+    });
+    const target = {
+      ...scope,
+      promptPreview: "Original question",
+      routeMode: "auto" as const,
+      control: { route },
+    };
+    const message = "Follow up";
+    const attachments = [quote];
+    const clearDraft = vi.fn();
+    const setUserInput = vi.fn();
+    const setAttachments = vi.fn();
+    const queueMessage = vi.fn();
+    const setSendError = vi.fn();
+    const hostQueues = usesHostTopicQueue(target, message, attachments);
+    expect(hostQueues).toBe(true);
+    expect(usesHostTopicQueue(target, "@main Follow up", attachments)).toBe(false);
+    expect(usesHostTopicQueue({ ...target, control: undefined }, message, attachments)).toBe(false);
+    const submit = () =>
+      submitAgentInput({
+        message,
+        attachments,
+        isAgentRunning: true,
+        forceSend: hostQueues,
+        submitBehavior: "preserve-and-lock",
+        canSubmit: true,
+        queueMessage,
+        submitMessage: async ({ message: text, attachments: selected }) => {
+          await submitActiveTopicReply({
+            queryClient: new QueryClient(),
+            serverId: SERVER_ID,
+            workspaceId: WORKSPACE_ID,
+            agentId: MAIN_AGENT_ID,
+            activeReplyTopic: target,
+            payload: { text, attachments: selected, cwd: "/repo" },
+            supportsTopicThreads: true,
+            supportsForgeAttachments: true,
+            disconnectedMessage: "Host disconnected",
+            control: target.control,
+            clientMessageId: "same-id",
+          });
+        },
+        clearDraft,
+        setUserInput,
+        setAttachments,
+        setSendError,
+        setIsProcessing: vi.fn(),
+        onSubmitError: vi.fn(),
+      });
+    await expect(submit()).resolves.toBe("failed");
+    expect(setSendError).toHaveBeenLastCalledWith(expect.any(String));
+    expect(clearDraft).not.toHaveBeenCalled();
+    expect(setUserInput).not.toHaveBeenCalled();
+    expect(setAttachments).not.toHaveBeenCalled();
+    await expect(submit()).resolves.toBe("submitted");
+    expect(queueMessage).not.toHaveBeenCalled();
+    expect(clearDraft).toHaveBeenCalledExactlyOnceWith("sent");
+    expect(sendWorkspaceTopicControlInput).toHaveBeenCalledTimes(2);
+    expect(sendWorkspaceTopicControlInput).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        ...scope,
+        delegationId: route.delegationId,
+        intent: "queue",
+        clientMessageId: "same-id",
+        text: expect.stringContaining("Earlier context"),
+      }),
+    );
+    expect(sendWorkspaceTopicControlInput.mock.calls[0]).toEqual(
+      sendWorkspaceTopicControlInput.mock.calls[1],
+    );
+  } finally {
+    host.mockRestore();
+  }
+});
+
+it("keeps a queued @main reply from sending without current write access", async () => {
+  const scope = { workspaceId: WORKSPACE_ID, mainAgentId: MAIN_AGENT_ID };
+  const topic = { topicKey: "msg:root", rootMessageId: "root" };
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: "queued-topic-test" });
+  const host = vi.spyOn(getHostRuntimeStore(), "getSnapshot").mockReturnValue({
+    connectionStatus: "online",
+    client,
+  } as never);
+  let access: "read_only" | "write" = "read_only";
+  const release = vi.fn(async () => {});
+  vi.spyOn(client, "subscribeWorkspaceTopicControl").mockImplementation(() => {
+    const ack = {
+      ...scope,
+      subscriptionId: "sub",
+      snapshotEpoch: "epoch",
+      revision: 1,
+      active: true,
+      status: "ok" as const,
+      access,
+    };
+    return {
+      subscriptionId: ack.subscriptionId,
+      ready: Promise.resolve(ack),
+      subscribe(listener) {
+        listener.snapshot(ack);
+        return () => {};
+      },
+      release,
+    };
+  });
+  vi.spyOn(client, "listWorkspaceTopicControl").mockResolvedValue({
+    requestId: "list",
+    result: {
+      status: "ok",
+      snapshot: {
+        ...scope,
+        snapshotEpoch: "epoch",
+        revision: 1,
+        nextCursor: null,
+        topics: [
+          {
+            scope: { ...scope, ...topic },
+            revision: 1,
+            delegations: [],
+            inputs: [],
+            permissions: [],
+            milestones: [],
+            reportCoverage: { revision: 1, required: 0, received: 0, reports: [] },
+            acceptance: { state: "not_requested" },
+          },
+        ],
+      },
+    },
+  });
+  const reply = vi.spyOn(client, "replyWorkspaceTopic").mockResolvedValue({
+    ...scope,
+    topicKey: topic.topicKey,
+    requestId: "reply",
+    routedTo: "main",
+    targetAgentId: MAIN_AGENT_ID,
+    entry: null,
+    error: null,
+  });
+  const send = () =>
+    deliverQueuedTopicReply({
+      queryClient: new QueryClient(),
+      serverId: SERVER_ID,
+      agentId: MAIN_AGENT_ID,
+      topicReply: {
+        workspaceId: WORKSPACE_ID,
+        clientMessageId: "queued-id",
+        target: {
+          ...topic,
+          promptPreview: "Original",
+          routeMode: "auto",
+          control: { route: null },
+        },
+      },
+      payload: { text: "@main Keep me", attachments: [], cwd: "/repo" },
+      supportsTopicThreads: true,
+      supportsButlerV1: false,
+      supportsForgeAttachments: false,
+    });
+  try {
+    await expect(send()).rejects.toThrow();
+    expect(reply).not.toHaveBeenCalled();
+    access = "write";
+    await expect(send()).resolves.toBeUndefined();
+    expect(reply).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        topicKey: topic.topicKey,
+        clientMessageId: "queued-id",
+        routeMode: "main",
+      }),
+    );
+    expect(release).toHaveBeenCalledTimes(2);
+  } finally {
+    host.mockRestore();
+    vi.restoreAllMocks();
+  }
 });

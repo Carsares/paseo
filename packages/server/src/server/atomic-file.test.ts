@@ -145,3 +145,34 @@ it("creates parent directories and replaces binary and JSON files through the de
   expect(await fs.readFile(file, "utf8")).toBe('{\n  "state": "completed"\n}');
   expect(await fs.readdir(path.dirname(file))).toEqual(["file"]);
 });
+
+it("checks authority again after a transient Windows replacement failure", async () => {
+  const file = path.join(directory, "receipt.json");
+  await writeJsonFileAtomic(file, { state: "pending" });
+  const revoked = new Error("Write access changed");
+  let allowed = true;
+  let attempts = 0;
+  await expect(
+    writeJsonFileAtomic(
+      file,
+      { state: "decided" },
+      {
+        platform: "win32",
+        now: () => 0,
+        sleep: async () => {
+          allowed = false;
+        },
+        rename: async () => {
+          attempts++;
+          throw Object.assign(new Error("destination held open"), { code: "EPERM" });
+        },
+      },
+      () => {
+        if (!allowed) throw revoked;
+      },
+    ),
+  ).rejects.toBe(revoked);
+  expect(attempts).toBe(1);
+  expect(JSON.parse(await fs.readFile(file, "utf8"))).toEqual({ state: "pending" });
+  expect(await fs.readdir(directory)).toEqual(["receipt.json"]);
+});

@@ -13,6 +13,7 @@ import { TURN_LIVENESS_IDLE } from "@/timeline/turn-liveness";
 import { reduceStreamUpdate, type StreamItem } from "@/types/stream";
 import {
   canDecideDurableItemInTopic,
+  classifyTopicCardReplies,
   extractQuickReplyOptions,
   projectTopicUnits,
   type TopicAgentRuntime,
@@ -382,6 +383,34 @@ describe("main replies in topic turns", () => {
       },
       "human",
     );
+
+  it("keeps only the final body of each round and keeps reports and progress in the second layer", () => {
+    const root = human("human", 1, "old");
+    const first = projectTopicUnits({
+      items: [
+        root,
+        answer("older-progress", 2, "old"),
+        answer("old-final", 3, "old"),
+        { ...human("follow", 4, "current"), rootMessageId: "human" },
+        {
+          ...answer("current-progress", 5, "current"),
+          topicKey: "msg:human",
+          rootMessageId: "human",
+        },
+        { ...answer("current-final", 6, "current"), topicKey: "msg:human", rootMessageId: "human" },
+        report("short-report", "human", 7),
+      ],
+    }).topics[0]!;
+    const visible = classifyTopicCardReplies(first.replies);
+    expect(visible.conclusions.map(({ id }) => id)).toEqual(["old-final", "current-final"]);
+    expect(visible.activity.map(({ id }) => id)).toEqual(
+      expect.arrayContaining(["older-progress", "current-progress"]),
+    );
+    expect(visible.reports.map(({ id }) => id)).toContain("paseo-agent-message:short-report");
+    expect(
+      classifyTopicCardReplies(first.replies, undefined, "current").conclusions.map(({ id }) => id),
+    ).toEqual(["old-final"]);
+  });
 
   const anchor = (id: string, timestampMs: number): TopicAnchorSummary => ({
     workspaceId: "workspace",
@@ -2107,6 +2136,26 @@ describe("projectTopicUnits", () => {
       }),
     ];
 
+    threadEntries.push({
+      ...threadEntries[0]!,
+      entryId: "ambiguous-report",
+      taskId: undefined,
+      topicKey: "msg:m-shared",
+      seq: 5,
+    });
+    liveItems.push(
+      makeSubagentReport({
+        id: "paseo-agent-message:ambiguous",
+        senderId: "lead-a",
+        senderTitle: "Lead A",
+        text: "A familiar sender cannot identify this task",
+        rootMessageId: "m-shared",
+        reportStatus: "completed",
+        seq: 5,
+        ts: 5000,
+      }),
+    );
+
     for (const items of [liveItems, [] as StreamItem[]]) {
       const projected = projectTopicUnits({
         items,
@@ -2115,7 +2164,9 @@ describe("projectTopicUnits", () => {
         threadEntries,
       });
       expect(projected.topics.map((t) => t.topicKey)).toEqual(["task:T-A", "task:T-B"]);
-      expect(projected.unmatchedExplicitRefs).toEqual([]);
+      expect(projected.unmatchedExplicitRefs).toContainEqual(
+        expect.objectContaining({ rootMessageId: "m-shared", taskId: undefined }),
+      );
       expect(projected.topics[0]!.replies.map((r) => r.id)).toEqual([
         "thread:e-a-promoted",
         "thread:e-msg-retained",

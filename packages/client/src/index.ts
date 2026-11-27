@@ -16,6 +16,28 @@ import type { OwnedSubscription } from "./connection/index.js";
 export type { OwnedSubscription, SubscriptionObserver } from "./connection/index.js";
 import type { DaemonClientConfig } from "./daemon-client.js";
 export type {
+  TopicControlPermissionAddress,
+  TopicControlPermissionResponseState,
+  TopicControlRequestOptions,
+  TopicControlResponsePayload,
+  TopicControlSubscriptionScope,
+  TopicControlSubscriptionSnapshot,
+} from "./daemon-client.js";
+export type {
+  TopicControlAcceptance,
+  TopicControlAccess,
+  TopicControlConclusion,
+  TopicControlEvidenceRef,
+  TopicControlInputReceipt,
+  TopicControlPermissionView,
+  TopicControlReportCoverage,
+  TopicControlScope,
+  TopicControlSnapshot,
+  TopicControlTurn,
+  TopicControlView,
+  WorkspaceTopicControlUpdatedMessage,
+} from "@getpaseo/protocol/topic-control";
+export type {
   SetAgentLimitRecoveryParameters,
   SetWorkspaceDeferralParameters,
   WorkbenchRequestOptions,

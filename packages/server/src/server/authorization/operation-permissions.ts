@@ -285,6 +285,14 @@ const INBOUND_PERMISSION = {
   "workspace.topic.update.request": "workspace.manage",
   "workspace.topic.reply.request": "workspace.write",
   "workspace.topic.decide.request": "workspace.write",
+  "workspace.topic.control.list.request": "workspace.read",
+  "workspace.topic.control.target.resolve.request": "workspace.read",
+  "workspace.topic.control.input.request": "workspace.write",
+  "workspace.topic.control.stop.request": "workspace.write",
+  "workspace.topic.control.withdraw.request": "workspace.write",
+  "workspace.topic.control.evidence.get.request": "workspace.read",
+  "workspace.topic.control.permission.respond.request": "workspace.write",
+  "workspace.topic.control.subscription.set.request": "workspace.read",
   "workspace.topic.list_entries.request": "workspace.read",
   "workspace.topic_read.get_state.request": "workspace.read",
   "workspace.topic_read.mark.request": "workspace.write",
@@ -615,6 +623,15 @@ const OUTBOUND_PERMISSION = {
   "workspace.topic.update.response": "workspace.manage",
   "workspace.topic.reply.response": "workspace.write",
   "workspace.topic.decide.response": "workspace.write",
+  "workspace.topic.control.list.response": "workspace.read",
+  "workspace.topic.control.target.resolve.response": "workspace.read",
+  "workspace.topic.control.input.response": "workspace.write",
+  "workspace.topic.control.stop.response": "workspace.write",
+  "workspace.topic.control.withdraw.response": "workspace.write",
+  "workspace.topic.control.evidence.get.response": "workspace.read",
+  "workspace.topic.control.permission.respond.response": "workspace.write",
+  "workspace.topic.control.subscription.set.response": "workspace.read",
+  "workspace.topic.control.updated": "workspace.read",
   "workspace.topic.list_entries.response": "workspace.read",
   "workspace.topic.thread.updated": "workspace.read",
   "workspace.topic.anchor.updated": "workspace.read",
@@ -675,6 +692,13 @@ export function requiredPermissionForOutbound(
       message.type === "daemon.network.test_proxy.response" ||
       message.type === "daemon.network.set_proxy.response") &&
     message.payload.result.status === "denied"
+  )
+    return null;
+  // Only an existing, source-owned topic subscription can emit scope access changes.
+  if (
+    message.type === "workspace.topic.control.updated" &&
+    message.payload.topicKey === "*" &&
+    message.payload.change.kind === "access_changed"
   )
     return null;
   // The legacy status envelope carries both agent RPC results and daemon configuration.

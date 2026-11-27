@@ -1,4 +1,12 @@
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  promises as fs,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -86,6 +94,74 @@ describe("file uploads", () => {
     await expect(owned.lookup(id)).resolves.toEqual(response?.payload.file);
     await expect(reopened.getUploadAccess("other-principal").lookup(id)).resolves.toBeNull();
   });
+
+  it.each(["cancelled", "authorization changed"])(
+    "cleans the prepared upload when it is %s before registration",
+    async (condition) => {
+      const paseoHome = makePaseoHome();
+      const uploads = new FileUploadStore({ paseoHome });
+      const source = {};
+      const registrationReady = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const onFinished = vi.fn();
+      const writeFile = fs.writeFile;
+      const pause = vi.spyOn(fs, "writeFile").mockImplementation(async (...args) => {
+        await writeFile(...args);
+        if (String(args[0]).includes(join("upload-receipts", "."))) {
+          registrationReady.resolve();
+          await resume.promise;
+        }
+      });
+      let generation = 0;
+      const cancel = uploads.beginUpload(
+        {
+          type: "file.upload.request",
+          fileName: "notes.txt",
+          mimeType: "text/plain",
+          size: 5,
+          modifiedAt: "2026-05-02T00:00:00.000Z",
+          requestId: "pending",
+        },
+        source,
+        onFinished,
+        "upload-owner",
+        () => {
+          if (generation !== 0) throw new Error("Upload authorization changed.");
+        },
+      );
+      try {
+        await uploads.receiveFrame(uploadBegins("pending"), source);
+        await uploads.receiveFrame(uploadChunk("pending", "hello"), source);
+        const [id] = readdirSync(join(paseoHome, "uploads"));
+        const complete = uploads.receiveFrame(uploadEnds("pending"), source);
+        await Promise.race([
+          registrationReady.promise,
+          complete.then(() => {
+            throw new Error("Upload returned before preparing registration");
+          }),
+        ]);
+        const lookup = new FileUploadStore({ paseoHome }).getUploadAccess("upload-owner").lookup;
+        expect(await lookup(id!)).toBeNull();
+        const cleanup = condition === "cancelled" ? cancel() : undefined;
+        if (!cleanup) generation++;
+        resume.resolve();
+        expect((await complete)?.payload).toMatchObject({
+          file: null,
+          error: expect.stringContaining(condition),
+        });
+        await cleanup;
+        expect(await lookup(id!)).toBeNull();
+        expect(readdirSync(join(paseoHome, "uploads"))).toEqual([]);
+        expect(readdirSync(join(paseoHome, "upload-receipts"))).toEqual([]);
+        expect(onFinished).not.toHaveBeenCalledWith(
+          expect.objectContaining({ payload: expect.objectContaining({ error: null }) }),
+        );
+      } finally {
+        resume.resolve();
+        pause.mockRestore();
+      }
+    },
+  );
 
   it("keeps the original file name for non-ASCII and punctuated names", async () => {
     const uploads = new FileUploadStore({ paseoHome: makePaseoHome() });

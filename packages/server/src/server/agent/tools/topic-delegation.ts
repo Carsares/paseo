@@ -2,8 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { TopicAnchorSummary, TopicDelegationSummary } from "@getpaseo/protocol/messages";
+import { TopicControlTurnSchema } from "@getpaseo/protocol/topic-control";
 import { z } from "zod";
 import { writeJsonFileAtomic } from "../../atomic-file.js";
+import { sameTurn } from "../../topic-control/store.js";
 
 export const topicDelegationScopeSchema = z.object({
   workspaceId: z.string().min(1),
@@ -12,6 +14,12 @@ export const topicDelegationScopeSchema = z.object({
   rootPromptText: z.string(),
   taskId: z.string().min(1).optional(),
   explicitlyAssigned: z.literal(true).optional(),
+  reportRequired: z.boolean().optional(),
+  replacesDelegationMessageId: z.string().min(1).max(512).optional(),
+  mainTurn: TopicControlTurnSchema.optional(),
+  pendingMainTurnPromotion: z
+    .object({ taskId: z.string().min(1), turn: TopicControlTurnSchema })
+    .optional(),
 });
 export type TopicDelegationScope = z.infer<typeof topicDelegationScopeSchema>;
 
@@ -21,10 +29,12 @@ const recordSchema = topicDelegationScopeSchema.extend({
   serverId: z.string().min(1),
   title: z.string().optional(),
   turnId: z.string().optional(),
+  priorTurnIds: z.array(z.string()).optional(),
   runToken: z.string().optional(),
   recoverable: z.boolean().optional(),
   runOwner: z.string().optional(),
   reportIds: z.array(z.string()).optional(),
+  promotedMainTurn: z.literal(true).optional(),
   status: z.enum(["queued", "starting", "running", "ended", "completed", "interrupted", "error"]),
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
@@ -123,7 +133,10 @@ export class TopicDelegationStore {
       if (existing) {
         if (
           existing.mainAgentId !== dispatch.mainAgentId ||
-          existing.rootMessageId !== dispatch.rootMessageId
+          existing.rootMessageId !== dispatch.rootMessageId ||
+          (existing.taskId !== undefined &&
+            dispatch.taskId !== undefined &&
+            existing.taskId !== dispatch.taskId)
         )
           throw new Error("A delegation message cannot be reused for another topic.");
         if (restoring && existing.status === "starting") {
@@ -132,6 +145,26 @@ export class TopicDelegationStore {
           return this.write(records, file, existing);
         }
         return;
+      }
+      if (dispatch.replacesDelegationMessageId) {
+        const sameTopic = (entry: Record) =>
+          entry.mainAgentId === dispatch.mainAgentId &&
+          entry.rootMessageId === dispatch.rootMessageId &&
+          entry.taskId === dispatch.taskId;
+        const originals = records.filter(
+          (entry) =>
+            sameTopic(entry) &&
+            entry.messageId === dispatch.replacesDelegationMessageId &&
+            entry.reportRequired === true,
+        );
+        const replacementExists = records.some(
+          (entry) =>
+            sameTopic(entry) &&
+            entry.replacesDelegationMessageId === dispatch.replacesDelegationMessageId &&
+            (entry.status !== "error" || entry.turnId !== undefined),
+        );
+        if (dispatch.reportRequired !== true || originals.length !== 1 || replacementExists)
+          throw new Error("Choose exactly one unreplaced required delegation in this topic.");
       }
       const now = new Date().toISOString();
       const entry: Record = {
@@ -149,13 +182,13 @@ export class TopicDelegationStore {
   private update(
     workspaceId: string,
     select: (entry: Record) => boolean,
-    change: (entry: Record) => void,
+    change: (entry: Record, records: Record[]) => void,
   ): Promise<void> {
     return this.run(workspaceId, (records, file) => {
       const matching = records.filter(select);
       if (matching.length !== 1) return;
       const entry = matching[0]!;
-      change(entry);
+      change(entry, records);
       entry.updatedAt = new Date(
         Math.max(Date.now(), Date.parse(entry.updatedAt) + 1),
       ).toISOString();
@@ -240,6 +273,7 @@ export class TopicDelegationStore {
       original.workspaceId,
       (entry) => this.matchesRecovery(entry, original) && entry.runToken === runToken,
       (entry) => {
+        if (entry.turnId && entry.turnId !== turnId) (entry.priorTurnIds ??= []).push(entry.turnId);
         entry.turnId = turnId;
         entry.runOwner = this.runOwner;
         if (entry.status !== "completed") entry.status = "running";
@@ -287,6 +321,23 @@ export class TopicDelegationStore {
     );
   }
 
+  bindControlFollowup(
+    dispatch: TopicDelegationTurn & Pick<Scope, "mainAgentId"> & { rootMessageId: string },
+  ) {
+    return this.update(
+      dispatch.workspaceId,
+      (entry) =>
+        sameDispatch(entry, dispatch) &&
+        entry.mainAgentId === dispatch.mainAgentId &&
+        entry.rootMessageId === dispatch.rootMessageId &&
+        entry.turnId !== dispatch.turnId &&
+        !entry.priorTurnIds?.includes(dispatch.turnId),
+      (entry) => {
+        (entry.priorTurnIds ??= []).push(dispatch.turnId);
+      },
+    );
+  }
+
   async forReport(
     turn: Turn & Pick<Scope, "mainAgentId"> & { messageId?: string },
   ): Promise<Record | undefined> {
@@ -294,7 +345,9 @@ export class TopicDelegationStore {
       const matches = records.filter(
         (entry) =>
           sameRecipient(entry, turn) &&
-          (entry.turnId === turn.turnId || entry.runToken === turn.turnId) &&
+          (entry.turnId === turn.turnId ||
+            entry.runToken === turn.turnId ||
+            entry.priorTurnIds?.includes(turn.turnId)) &&
           (!turn.messageId || entry.messageId === turn.messageId) &&
           entry.mainAgentId === turn.mainAgentId,
       );
@@ -302,12 +355,34 @@ export class TopicDelegationStore {
     });
   }
 
-  bindTask(dispatch: Dispatch, taskId: string) {
+  bindTask(dispatch: Dispatch & Pick<Record, "mainAgentId" | "rootMessageId">, taskId: string) {
     return this.update(
       dispatch.workspaceId,
-      (entry) => sameDispatch(entry, dispatch) && !entry.taskId,
-      (entry) => {
+      (entry) =>
+        sameDispatch(entry, dispatch) &&
+        entry.mainAgentId === dispatch.mainAgentId &&
+        entry.rootMessageId === dispatch.rootMessageId &&
+        !entry.taskId,
+      (entry, records) => {
         entry.taskId = taskId;
+        const pending = entry.pendingMainTurnPromotion;
+        delete entry.pendingMainTurnPromotion;
+        if (pending?.taskId !== taskId) return;
+        // The first confirmed task owns this initially unscoped Main Control turn.
+        if (
+          records.some(
+            (other) =>
+              other.promotedMainTurn &&
+              other.mainAgentId === entry.mainAgentId &&
+              other.rootMessageId === entry.rootMessageId &&
+              other.taskId !== taskId &&
+              other.mainTurn &&
+              sameTurn(other.mainTurn, pending.turn),
+          )
+        )
+          return;
+        entry.mainTurn = pending.turn;
+        entry.promotedMainTurn = true;
       },
     );
   }
@@ -322,7 +397,9 @@ export class TopicDelegationStore {
       (entry) =>
         sameDispatch(entry, dispatch) &&
         entry.mainAgentId === dispatch.mainAgentId &&
-        (entry.turnId === dispatch.turnId || entry.runToken === dispatch.turnId) &&
+        (entry.turnId === dispatch.turnId ||
+          entry.runToken === dispatch.turnId ||
+          entry.priorTurnIds?.includes(dispatch.turnId) === true) &&
         !entry.reportIds?.includes(reportId),
       (entry) => {
         (entry.reportIds ??= []).push(reportId);
@@ -353,6 +430,67 @@ export class TopicDelegationStore {
     );
   }
 
+  reportRequirements(scope: Scope) {
+    return this.run(scope.workspaceId, (records) =>
+      records
+        .filter(
+          (entry) =>
+            entry.mainAgentId === scope.mainAgentId &&
+            entry.reportRequired === true &&
+            (!entry.replacesDelegationMessageId || entry.status !== "error" || entry.turnId),
+        )
+        .map(
+          ({
+            rootMessageId,
+            taskId,
+            messageId,
+            serverId,
+            agentId,
+            replacesDelegationMessageId,
+          }) => ({
+            rootMessageId,
+            taskId,
+            messageId,
+            serverId,
+            agentId,
+            replacesDelegationMessageId,
+          }),
+        ),
+    );
+  }
+
+  specialistDeliveryOrigins(scope: Scope) {
+    return this.run(scope.workspaceId, (records) =>
+      records.flatMap(
+        ({
+          mainAgentId,
+          mainTurn,
+          turnId,
+          rootMessageId,
+          taskId,
+          messageId,
+          agentId,
+          serverId,
+          promotedMainTurn,
+        }) =>
+          mainAgentId === scope.mainAgentId && mainTurn && turnId
+            ? [
+                {
+                  mainTurn,
+                  turnId,
+                  rootMessageId,
+                  taskId,
+                  messageId,
+                  agentId,
+                  serverId,
+                  promotedMainTurn,
+                },
+              ]
+            : [],
+      ),
+    );
+  }
+
   anchors(scope: Scope): Promise<TopicAnchorSummary[]> {
     return this.run(scope.workspaceId, (records) => {
       const anchors = new Map<string, TopicAnchorSummary>();
@@ -370,12 +508,13 @@ export class TopicDelegationStore {
           updatedAt: entry.updatedAt,
           status: this.projectStatus(entry),
         };
-        const anchor = anchors.get(key);
+        const binding = JSON.stringify([key, entry.rootMessageId]);
+        const anchor = anchors.get(binding);
         if (anchor) {
           anchor.delegations!.push(record);
           if (entry.updatedAt > anchor.updatedAt) anchor.updatedAt = entry.updatedAt;
         } else {
-          anchors.set(key, {
+          anchors.set(binding, {
             ...scope,
             topicKey: key,
             taskId: entry.taskId,
@@ -398,14 +537,35 @@ export function mergeTopicDelegationAnchors(
   delegations: readonly TopicAnchorSummary[],
 ) {
   const result = new Map(anchors.map((anchor) => [anchor.topicKey, anchor]));
+  const taskTracks = new Map<string, Set<string>>();
+  for (const { taskId, rootMessageId, topicKey: trackKey } of [...anchors, ...delegations]) {
+    if (!taskId || !rootMessageId) continue;
+    const matches = taskTracks.get(rootMessageId) ?? new Set<string>();
+    matches.add(trackKey);
+    taskTracks.set(rootMessageId, matches);
+  }
   for (const incoming of delegations) {
-    const promoted = incoming.taskId
-      ? undefined
-      : anchors.find((anchor) => anchor.taskId && anchor.rootMessageId === incoming.rootMessageId);
-    const key = promoted?.topicKey ?? incoming.topicKey;
+    const matches =
+      !incoming.taskId && incoming.rootMessageId
+        ? taskTracks.get(incoming.rootMessageId)
+        : undefined;
+    const promotedKey = matches?.size === 1 ? matches.values().next().value : undefined;
+    const key = promotedKey ?? incoming.topicKey;
     const existing = result.get(key);
     if (!existing) {
-      result.set(key, incoming);
+      const promoted =
+        promotedKey &&
+        delegations.find(
+          (anchor) =>
+            anchor.topicKey === promotedKey && anchor.rootMessageId === incoming.rootMessageId,
+        );
+      if (promoted)
+        result.set(key, {
+          ...promoted,
+          rootPromptText: incoming.rootPromptText,
+          delegations: incoming.delegations,
+        });
+      else result.set(key, incoming);
       continue;
     }
     result.set(key, {

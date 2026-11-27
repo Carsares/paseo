@@ -1,8 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import React from "react";
+import React, { type ComponentProps } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AttachmentMetadata } from "@/attachments/types";
+import type { ResolvedTopicRoute } from "./topic-control-actions";
 import { TopicInlineComposer } from "./topic-inline-composer";
 import { buildTopicReplyDraftKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
 import { filesToImageAttachments } from "@/utils/image-attachments-from-files";
@@ -53,14 +54,17 @@ function imageClipboard(type = "image/png") {
   return clipboard;
 }
 
-function composer(topicKey: string, submit = vi.fn(() => true)) {
+type TopicInlineSubmit = ComponentProps<typeof TopicInlineComposer>["onSubmitDesktopReply"];
+
+function composer(topicKey: string, submit = vi.fn<TopicInlineSubmit>(() => true)) {
   const queryClient = new QueryClient();
-  const renderTopic = (key: string) => (
+  const renderTopic = (key: string, route?: ResolvedTopicRoute) => (
     <QueryClientProvider client={queryClient}>
       <TopicInlineComposer
         agentKey="controller"
         topicKey={key}
         hasLeadAgent={false}
+        verifiedRecipient={route}
         onSubmitDesktopReply={submit}
         onActivateCompactReply={vi.fn()}
       />
@@ -70,7 +74,8 @@ function composer(topicKey: string, submit = vi.fn(() => true)) {
   return {
     ...view,
     submit,
-    switchTopic: (key: string) => view.rerender(renderTopic(key)),
+    switchTopic: (key: string, route?: ResolvedTopicRoute) =>
+      view.rerender(renderTopic(key, route)),
     open: (key: string) => {
       fireEvent.click(view.getByTestId(`topic-inline-reply-trigger-${key}`));
       return view.getByTestId(`topic-inline-reply-input-${key}`) as HTMLInputElement;
@@ -163,4 +168,39 @@ it("rejects invalid sizes and reports a conversion failure without locking the d
   });
   expect(view.getByRole("alert")).toBeTruthy();
   expect(editor.value).toBe("draft");
+});
+
+it("retries the same desktop draft with the ID of each verified recipient", async () => {
+  const submit = vi.fn<TopicInlineSubmit>(() => false);
+  submit.mockReturnValueOnce(false).mockReturnValueOnce(false).mockReturnValueOnce(true);
+  const view = composer("retry-topic", submit);
+  const route = (agentId: string): ResolvedTopicRoute => ({
+    status: "resolved",
+    scope: { workspaceId: "ws", mainAgentId: "main", topicKey: "retry-topic" },
+    recipient: { targetServerId: "host", targetAgentId: agentId },
+    delegationId: "delegation-" + agentId,
+    allowedIntents: ["queue"],
+    routeRevision: "verified",
+  });
+  const first = route("first");
+  view.switchTopic("retry-topic", first);
+  const editor = view.open("retry-topic");
+  const send = view.getByTestId("topic-inline-reply-send-retry-topic");
+  fireEvent.change(editor, { target: { value: "Use the same draft" } });
+  await act(async () => fireEvent.click(send));
+  expect(editor.value).toBe("Use the same draft");
+  view.switchTopic("retry-topic", route("second"));
+  await act(async () => fireEvent.click(send));
+  expect(editor.value).toBe("Use the same draft");
+  view.switchTopic("retry-topic", { ...first, routeRevision: "verified-again" });
+  await act(async () => fireEvent.click(send));
+  const [initial, changed, retry] = submit.mock.calls.map((args) => args.at(2));
+  expect(initial).toEqual(expect.any(String));
+  expect(changed).not.toBe(initial);
+  expect(retry).toBe(initial);
+  const reopened =
+    view.queryByTestId("topic-inline-reply-input-retry-topic") ?? view.open("retry-topic");
+  fireEvent.change(reopened, { target: { value: "Use the same draft" } });
+  await act(async () => fireEvent.click(view.getByTestId("topic-inline-reply-send-retry-topic")));
+  expect(submit.mock.lastCall?.at(2)).not.toBe(initial);
 });

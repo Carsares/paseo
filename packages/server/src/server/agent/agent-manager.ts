@@ -26,7 +26,11 @@ import {
   AgentReadRequiresLaunchError,
   ensureAgentLoaded,
 } from "./agent-loading.js";
-import { AgentTurnChangedError, peerRecipientRequiresOpenSession } from "./agent-prompt.js";
+import {
+  AgentTurnBusyError,
+  AgentTurnChangedError,
+  peerRecipientRequiresOpenSession,
+} from "./agent-prompt.js";
 import {
   continuesAssistantMessage,
   projectTimelineRows,
@@ -209,10 +213,25 @@ import {
 import { limitAgentTimelineItemContent } from "./agent-timeline-content.js";
 import {
   AgentRunState,
-  type ForegroundPromptStart,
+  ForegroundPromptStart,
   type ForegroundTurnWaiter,
   type PendingForegroundRun,
+  type TrackedAgentRun,
 } from "./agent-run-state.js";
+import {
+  delegationIdentity,
+  fingerprint,
+  sameBinding,
+  type TopicControlObserver,
+  type TopicVerificationState,
+  type TurnBinding,
+} from "../topic-control/store.js";
+import { PermissionResponseAdmissionError } from "./permission-response.js";
+import {
+  cardFileChangeSummary,
+  isFileChange,
+  normalizeTopicPermissionResponse,
+} from "../topic-control/permission.js";
 import type { TopicDelegationStore, TopicDelegationTurn } from "./tools/topic-delegation.js";
 import { invokeRewindCapability, type RewindMode } from "./rewind/rewind.js";
 import {
@@ -345,6 +364,14 @@ function submittedPromptText(prompt: AgentPromptInput): string {
 
 const directHumanPrompt = Symbol("directHumanPrompt");
 const topicFollowup = Symbol("topicFollowup");
+const topicControlRun = Symbol("topicControlRun");
+
+export class TopicTurnChangedError extends Error {
+  constructor() {
+    super("The topic target changed.");
+  }
+}
+
 const restartDelegation = Symbol("restartDelegation");
 const backgroundReportReplacement = Symbol("backgroundReportReplacement");
 
@@ -447,6 +474,12 @@ function attachTurnTopicAttributionToEvent(
 type ForegroundRunMetadata = AgentRunOptions & {
   [directHumanPrompt]?: true;
   [topicFollowup]?: TopicTaskScope;
+  [topicControlRun]?: {
+    scope: TurnBinding["scope"];
+    delegationId: string;
+    delegationMessageId?: string;
+    operationId?: string;
+  };
   [restartDelegation]?: TopicDelegationTurn;
   [backgroundReportReplacement]?: {
     turnId: string | undefined;
@@ -1773,6 +1806,16 @@ interface TeamConclusionAttentionExpectation {
 }
 
 export class AgentManager {
+  private topicControlObserver?: TopicControlObserver;
+  private readonly topicSessionGenerations = new WeakMap<AgentSession, string>();
+  private readonly topicControlTurns = new WeakMap<AgentSession, Map<string, TurnBinding>>();
+  private readonly topicSteeredTurns = new WeakSet<TurnBinding>();
+  private readonly topicInputReplyObservations = new WeakSet<TurnBinding>();
+  private readonly topicTurnTimelineStarts = new WeakMap<
+    TurnBinding,
+    { epoch: string; seq: number }
+  >();
+  private readonly topicControlPermissions = new WeakMap<AgentSession, Map<string, TurnBinding>>();
   private readonly permissionSessionGenerations = new WeakMap<AgentSession, string>();
   private readonly timelinePrefixes: TimelinePrefixStore;
   private readonly contextHandoffs = new Map<string, PendingContextHandoff>();
@@ -8627,7 +8670,8 @@ export class AgentManager {
     const run = this.runs.getPendingRun(agentId);
     const agent = this.agents.get(agentId);
     if (!run || run.settled || !agent?.workspaceId) return;
-    const messageId = this.foregroundDispatchIds.get(run);
+    const addressed = this.getActiveTopicControlTurn(agentId);
+    const messageId = this.foregroundDispatchIds.get(run) ?? addressed?.delegationMessageId;
     if (!messageId || run.start.status === "failed") return;
     return {
       workspaceId: agent.workspaceId,
@@ -8912,6 +8956,430 @@ export class AgentManager {
         "Could not associate pending delegation",
       );
     }
+  }
+
+  setTopicControlObserver(observer: TopicControlObserver | undefined): void {
+    this.topicControlObserver = observer;
+  }
+
+  listTopicVerificationDeliveries(
+    workspaceId: string,
+    mainAgentId: string,
+    tasks: WorkspaceTask[],
+  ) {
+    return this.topicControlObserver?.listVerificationDeliveries(
+      { workspaceId, mainAgentId },
+      tasks,
+    );
+  }
+
+  async recordTopicVerification(
+    workspaceId: string,
+    mainAgentId: string,
+    task: Pick<WorkspaceTask, "taskId" | "rootMessageId">,
+    evidenceId: string,
+    state: TopicVerificationState,
+    updateTask: () => Promise<WorkspaceTask>,
+  ) {
+    if (!this.topicControlObserver || !task.rootMessageId)
+      throw new Error("Topic verification delivery is unavailable.");
+    const { taskId, rootMessageId } = task;
+    return this.topicControlObserver.recordVerification(
+      { workspaceId, mainAgentId, taskId, rootMessageId, topicKey: `task:${taskId}` },
+      evidenceId,
+      state,
+      updateTask,
+    );
+  }
+
+  getTopicSessionGeneration(agentId: string): string | undefined {
+    const session = this.agents.get(agentId)?.session;
+    if (!session) return;
+    let generation = this.topicSessionGenerations.get(session);
+    if (!generation) {
+      generation = randomUUID();
+      this.topicSessionGenerations.set(session, generation);
+    }
+    return generation;
+  }
+
+  getActiveTopicControlTurn(agentId: string): TurnBinding | undefined {
+    const agent = this.agents.get(agentId);
+    if (!agent?.session || !agent.activeForegroundTurnId || this.providerSwitches.has(agentId))
+      return;
+    if (agent.activeTurnId !== agent.activeForegroundTurnId) return;
+    return this.topicControlTurns.get(agent.session)?.get(agent.activeForegroundTurnId);
+  }
+
+  private recordTopicControlStart(
+    agent: ActiveManagedAgent,
+    turnId: string,
+    options: ForegroundRunMetadata | undefined,
+    attribution: AuthoritativeTopicAttribution | undefined,
+  ): void {
+    const observer = this.topicControlObserver;
+    const addresses = this.topicControlAddress(agent, options, attribution);
+    if (!observer || !addresses) return;
+    const {
+      workspaceId,
+      mainAgentId,
+      generation,
+      sourceMessageId,
+      rootMessageId,
+      topicKey,
+      taskId,
+    } = addresses;
+    const addressed = options?.[topicControlRun];
+    const dispatch = agent.activeForegroundDelegation;
+    const serverId = this.serverId ?? "self";
+    const binding: TurnBinding = {
+      scope: { workspaceId, mainAgentId, topicKey, rootMessageId, taskId },
+      delegationId:
+        addressed?.delegationId ??
+        delegationIdentity(workspaceId, serverId, agent.id, dispatch?.messageId ?? rootMessageId),
+      sourceMessageId,
+      delegationMessageId: dispatch?.messageId ?? addressed?.delegationMessageId,
+      operationId: addressed?.operationId,
+      turn: {
+        targetServerId: serverId,
+        targetAgentId: agent.id,
+        sessionGeneration: generation,
+        turnId,
+      },
+    };
+    let byTurn = this.topicControlTurns.get(agent.session);
+    if (!byTurn) {
+      this.topicControlTurns.set(agent.session, (byTurn = new Map()));
+    }
+    byTurn.set(turnId, binding);
+    if (byTurn.size > 128) byTurn.delete(byTurn.keys().next().value!);
+    const timeline = this.getLoadedTimelineHead(agent.id);
+    if (timeline) this.topicTurnTimelineStarts.set(binding, timeline);
+    if (addressed?.delegationMessageId) {
+      const write = this.topicDelegations?.bindControlFollowup({
+        workspaceId,
+        serverId,
+        agentId: agent.id,
+        turnId,
+        mainAgentId,
+        rootMessageId,
+        messageId: addressed.delegationMessageId,
+      });
+      if (write)
+        this.trackBackgroundTask(
+          write.catch((err: unknown) =>
+            this.logger.warn(
+              { err, agentId: agent.id, turnId },
+              "Could not associate topic follow-up report",
+            ),
+          ),
+        );
+    }
+    observer.observe({ kind: "started", binding });
+  }
+
+  private topicControlAddress(
+    agent: ActiveManagedAgent,
+    options: ForegroundRunMetadata | undefined,
+    attribution: AuthoritativeTopicAttribution | undefined,
+  ) {
+    const workspaceId = agent.workspaceId;
+    const sourceMessageId = options?.clientMessageId;
+    const rootMessageId = attribution?.rootMessageId;
+    if (!workspaceId || !sourceMessageId || !rootMessageId) return;
+    const generation = this.getTopicSessionGeneration(agent.id);
+    if (!generation) return;
+    const addressed = options?.[topicControlRun];
+    if (addressed && addressed.scope.workspaceId !== workspaceId) return;
+    let mainAgentId: string | null | undefined = addressed?.scope.mainAgentId;
+    if (!mainAgentId && agent.activeForegroundDelegation) {
+      mainAgentId = this.localHierarchyParentId(agent.labels);
+    }
+    if (
+      !mainAgentId &&
+      isMainControlAgentLabels(agent.labels) &&
+      this.isMainTopicControlTurn(agent.id, workspaceId, sourceMessageId, attribution, options)
+    )
+      mainAgentId = agent.id;
+    if (!mainAgentId) return;
+    return {
+      workspaceId,
+      mainAgentId,
+      generation,
+      sourceMessageId,
+      rootMessageId,
+      topicKey: attribution.topicKey,
+      taskId: attribution.taskId,
+    };
+  }
+
+  private isMainTopicControlTurn(
+    agentId: string,
+    workspaceId: string,
+    messageId: string,
+    attribution: AuthoritativeTopicAttribution,
+    options: ForegroundRunMetadata | undefined,
+  ): boolean {
+    if (options?.[directHumanPrompt] && messageId === attribution.rootMessageId) return true;
+    const followup = options?.[topicFollowup];
+    return (
+      followup?.workspaceId === workspaceId &&
+      followup.mainAgentId === agentId &&
+      followup.rootMessageId === attribution.rootMessageId &&
+      followup.taskId === attribution.taskId
+    );
+  }
+
+  private topicControlBody(
+    binding: TurnBinding,
+  ): { text: string; sourceMessageId: string } | undefined {
+    const { turnId, targetAgentId } = binding.turn;
+    const start = this.topicTurnTimelineStarts.get(binding);
+    if (!start || this.getLoadedTimelineHead(targetAgentId)?.epoch !== start.epoch) return;
+    const rows = this.timelineStore
+      .getRows(targetAgentId)
+      .filter(
+        (row) =>
+          row.seq > start.seq &&
+          row.turnId === turnId &&
+          row.rootMessageId === binding.scope.rootMessageId,
+      );
+    const source = rows.findLast(({ item }) => item.type === "assistant_message");
+    const text = this.getLastAssistantMessageSegmentFromTimeline(rows)?.text;
+    if (!source || source.item.type !== "assistant_message" || !text?.trim()) return;
+    return {
+      text,
+      sourceMessageId:
+        source.item.messageId ?? source.providerMessageId ?? `${start.epoch}:${source.seq}`,
+    };
+  }
+
+  getCurrentTopicControlBody(binding: TurnBinding) {
+    const session = this.agents.get(binding.turn.targetAgentId)?.session;
+    const current = session && this.topicControlTurns.get(session)?.get(binding.turn.turnId);
+    if (current && sameBinding(binding, current)) return this.topicControlBody(current);
+  }
+
+  private observeTopicInputReply(agentId: string, row: AgentTimelineRow): void {
+    if (row.item.type !== "assistant_message") return;
+    const binding = this.getActiveTopicControlTurn(agentId);
+    if (
+      !binding?.operationId ||
+      row.turnId !== binding.turn.turnId ||
+      row.rootMessageId !== binding.scope.rootMessageId ||
+      row.taskId !== binding.scope.taskId ||
+      this.topicSteeredTurns.has(binding) ||
+      this.topicInputReplyObservations.has(binding)
+    )
+      return;
+    const submitted = this.timelineStore.getSubmittedUserMessage(agentId, binding.operationId);
+    if (!submitted || submitted.seq >= row.seq || submitted.turnId !== row.turnId) return;
+    const body = this.topicControlBody(binding);
+    if (!body || body.text.startsWith(SYSTEM_ERROR_PREFIX)) return;
+    this.topicInputReplyObservations.add(binding);
+    this.topicControlObserver?.observe({ kind: "input_reply", binding, body });
+  }
+
+  async readTopicInputReply(binding: TurnBinding) {
+    const { turnId } = binding.turn;
+    if (!binding.operationId || binding.sourceMessageId !== binding.operationId) return;
+    const timeline = await this.readTopicInputTimeline(binding);
+    const rows = timeline.filter(
+      (row) =>
+        row.turnId === turnId &&
+        row.rootMessageId === binding.scope.rootMessageId &&
+        row.taskId === binding.scope.taskId,
+    );
+    const users = rows.filter(({ item }) => item.type === "user_message");
+    if (users.length !== 1) return;
+    const user = users[0]!;
+    if (
+      user.item.type !== "user_message" ||
+      (user.item.clientMessageId ?? user.item.messageId) !== binding.operationId
+    )
+      return;
+    const reply = rows.filter((row) => row.seq > user.seq);
+    const replyRow = reply.findLast(({ item }) => item.type === "assistant_message");
+    const text = this.getLastAssistantMessageSegmentFromTimeline(reply)?.text.trim();
+    if (
+      !text ||
+      text.startsWith(SYSTEM_ERROR_PREFIX) ||
+      !replyRow ||
+      replyRow.item.type !== "assistant_message"
+    )
+      return;
+    const sourceMessageId =
+      replyRow.item.messageId ??
+      replyRow.providerMessageId ??
+      fingerprint([binding.operationId, replyRow.seq]);
+    return { text, sourceMessageId };
+  }
+
+  private async readTopicInputTimeline(binding: TurnBinding): Promise<AgentTimelineRow[]> {
+    const { targetAgentId } = binding.turn;
+    const live = this.agents.get(targetAgentId);
+    if (live) {
+      if (live.workspaceId !== binding.scope.workspaceId) return [];
+      return this.getTimelineRows(targetAgentId);
+    }
+    const stored = await this.registry?.get(targetAgentId);
+    if (!stored || stored.archivedAt || stored.workspaceId !== binding.scope.workspaceId) return [];
+    return (await this.readStoredTimeline(stored)).rows;
+  }
+
+  private observeTopicControlPermission(
+    agent: ActiveManagedAgent,
+    event: Extract<AgentStreamEvent, { type: "permission_requested" }>,
+  ): void {
+    // Codex command/file approvals already carry the provider's source turn in metadata.
+    const sourceTurn =
+      (this.adapterOf(agent.provider) === "codex" &&
+      event.request.metadata?.threadId === agent.persistence?.sessionId &&
+      typeof event.request.metadata?.turnId === "string"
+        ? event.request.metadata.turnId
+        : undefined) ?? event.turnId;
+    const current = this.getActiveTopicControlTurn(agent.id);
+    if (!sourceTurn || current?.turn.turnId !== sourceTurn || !this.topicControlObserver) return;
+    let byRequest = this.topicControlPermissions.get(agent.session);
+    if (!byRequest) {
+      this.topicControlPermissions.set(agent.session, (byRequest = new Map()));
+    }
+    if (byRequest.has(event.request.id)) return;
+    byRequest.set(event.request.id, current);
+    this.topicControlObserver.observe({
+      kind: "permission",
+      binding: current,
+      sourceRequestId: event.request.id,
+      unreviewableFileChange: isFileChange(event.request) && !cardFileChangeSummary(event.request),
+    });
+  }
+
+  assertTopicControlTurn(binding: TurnBinding): void {
+    const current = this.getActiveTopicControlTurn(binding.turn.targetAgentId);
+    if (!current || !sameBinding(binding, current)) throw new TopicTurnChangedError();
+  }
+
+  async stopTopicControlTurn(
+    binding: TurnBinding,
+    authorize: () => boolean,
+  ): Promise<AgentRunCancellationResult> {
+    const agentId = binding.turn.targetAgentId;
+    return this.runForegroundMutation(agentId, async () => {
+      await this.drainSessionEvents(agentId);
+      const validate = () => {
+        if (!authorize()) throw new TopicTurnChangedError();
+        this.assertTopicControlTurn(binding);
+      };
+      validate();
+      return this.cancelAgentRunNow(agentId, "stop", validate, true);
+    });
+  }
+
+  runTopicControlInput(input: {
+    target: TurnBinding["turn"]["targetAgentId"];
+    generation: string;
+    scope: TurnBinding["scope"];
+    delegationId: string;
+    delegationMessageId?: string;
+    operationId?: string;
+    prompt: AgentPromptInput;
+    expected?: TurnBinding;
+    authorize: () => boolean;
+    admit: () => Promise<void>;
+  }): Promise<AsyncGenerator<AgentStreamEvent>> {
+    const {
+      target,
+      generation,
+      scope,
+      delegationId,
+      delegationMessageId,
+      operationId,
+      prompt,
+      expected,
+      authorize,
+      admit,
+    } = input;
+    return this.runForegroundMutation(target, async () => {
+      await this.drainSessionEvents(target);
+      const agent = this.requireSessionAgent(target);
+      const validate = () => {
+        if (
+          !authorize() ||
+          this.getTopicSessionGeneration(target) !== generation ||
+          this.agents.get(target) !== agent ||
+          agent.workspaceId !== scope.workspaceId ||
+          this.providerSwitches.has(target)
+        )
+          throw new TopicTurnChangedError();
+      };
+      validate();
+      if (expected) this.assertTopicControlTurn(expected);
+      else if (this.hasInFlightRun(target) || agent.pendingPermissions.size)
+        throw new AgentTurnBusyError("The topic target is busy.");
+      await admit();
+      validate();
+      const options: ForegroundRunMetadata = {
+        ...topicFollowupRunOptions(scope),
+        [topicControlRun]: { scope, delegationId, delegationMessageId, operationId },
+        clientMessageId: operationId ?? randomUUID(),
+        waitForProviderPrompt: true,
+      };
+      const handoff = new ForegroundPromptStart(
+        target,
+        () => {
+          validate();
+          return true;
+        },
+        async () => {
+          validate();
+        },
+      );
+      return expected
+        ? this.interruptAndReserveRun(
+            agent,
+            prompt,
+            options,
+            handoff,
+            () => {
+              validate();
+              this.assertTopicControlTurn(expected);
+            },
+            validate,
+            true,
+          )
+        : this.reserveAgentRun(target, prompt, options, handoff);
+    });
+  }
+
+  async steerTopicControlTurn(input: {
+    binding: TurnBinding;
+    prompt: AgentPromptInput;
+    operationId: string;
+    authorize: () => boolean;
+    admit: () => Promise<void>;
+    accepted: () => Promise<void>;
+  }): Promise<boolean> {
+    const { binding, prompt, operationId, authorize, admit, accepted } = input;
+    const agentId = binding.turn.targetAgentId;
+    const result = await this.steerOrReplaceActiveTurn(
+      agentId,
+      prompt,
+      { clientMessageId: operationId },
+      new ForegroundPromptStart(agentId, () => {
+        this.assertTopicControlTurn(binding);
+        return authorize();
+      }),
+      async () => {
+        this.assertTopicControlTurn(binding);
+        if (!authorize() || this.requireAgent(agentId).pendingPermissions.size) return false;
+        await admit();
+        this.assertTopicControlTurn(binding);
+        return authorize();
+      },
+      undefined,
+      accepted,
+    );
+    return result.status === "steered";
   }
 
   private recordDelegationStart(
@@ -10151,6 +10619,7 @@ export class AgentManager {
         prompt,
         options,
       );
+      this.recordTopicControlStart(agent, turnId, options, turnTopicAttribution);
       // AgentManager owns the accepted-turn boundary. Publish liveness before the canonical
       // prompt so clients can retire optimistic activity without painting an idle frame.
       // The provider's duplicate start for this turn is suppressed at the ingestion boundary.
@@ -10357,6 +10826,7 @@ export class AgentManager {
     promptStart?: ForegroundPromptStart,
     admitSteer?: () => Promise<boolean>,
     onSteerDeclined?: () => Promise<void>,
+    onSteerAccepted?: () => Promise<void>,
   ): Promise<ActiveTurnSteerDispatchResult> {
     this.assertAcceptingAgentRuns();
     // A turn that is still starting has no id to steer yet. Replacing it would drop its
@@ -10384,15 +10854,31 @@ export class AgentManager {
               if (promptStart?.admit?.() === false) throw new AgentTurnStartCanceledError();
               if (taskAdmission) assertTaskDispatchAdmission(taskAdmission, agentId);
             };
+            let handedToProvider = false;
+            const handleSteerFailure = async (error: unknown) => {
+              if (
+                isStaleProviderSessionError(error) ||
+                error instanceof TaskDispatchRejectedError ||
+                error instanceof AgentTurnStartCanceledError
+              ) {
+                await onSteerDeclined?.();
+              } else if (handedToProvider && onSteerAccepted) {
+                // An uncertain correction can also make the original input's reply ambiguous.
+                const binding = this.topicControlTurns.get(agent.session)?.get(expectedTurnId);
+                if (binding) this.topicSteeredTurns.add(binding);
+              }
+            };
             const steer = (beforeProviderDispatch?: () => Promise<void>) => {
               const send = (providerPrompt: AgentPromptInput) => {
                 if (!isDirectHumanPrompt(options, promptStart, prompt))
                   this.revokeHumanPromptRun(agentId);
+                handedToProvider = true;
                 return agent.session.steerActiveTurn!(providerPrompt, {
                   ...options,
                   expectedTurnId,
                   beforeProviderDispatch,
-                  assertProviderDispatchAllowed: taskAdmission ? assertSteerAllowed : undefined,
+                  assertProviderDispatchAllowed:
+                    taskAdmission || admitSteer ? assertSteerAllowed : undefined,
                 });
               };
               const topicPrompt = this.prepareTopicProviderPrompt(agent, prompt, promptStart);
@@ -10413,13 +10899,7 @@ export class AgentManager {
                 admission = await steer();
               }
             } catch (error) {
-              if (
-                isStaleProviderSessionError(error) ||
-                error instanceof TaskDispatchRejectedError ||
-                error instanceof AgentTurnStartCanceledError
-              ) {
-                await onSteerDeclined?.();
-              }
+              await handleSteerFailure(error);
               throw error;
             }
             if (admission.status === "unavailable") await onSteerDeclined?.();
@@ -10433,6 +10913,7 @@ export class AgentManager {
                 admission.providerMessageId,
                 options?.imageAttachments,
               );
+              await onSteerAccepted?.();
               const accepted = this.notifyAgentRunAccepted(
                 agentId,
                 options,
@@ -10670,6 +11151,8 @@ export class AgentManager {
     options?: AgentRunOptions,
     promptStart?: ForegroundPromptStart,
     assertInterrupt?: () => void,
+    assertReplacement?: () => void,
+    requireObservedSettlement = false,
   ) {
     assertInterrupt?.();
     const replacement = (options as ForegroundRunMetadata | undefined)?.[
@@ -10682,11 +11165,17 @@ export class AgentManager {
     this.touchUpdatedAt(agent);
     this.emitState(agent);
     try {
-      const result = await this.cancelAgentRunNow(agent.id, "replace", assertInterrupt);
+      const result = await this.cancelAgentRunNow(
+        agent.id,
+        "replace",
+        assertInterrupt,
+        requireObservedSettlement,
+      );
       if (result.status === "refused") throw new AgentRunCancellationError(agent.id, "replace");
       if (result.status === "settled" && replacement && replacement.turnId === interruptedTurnId) {
         replacement.onInterrupted();
       }
+      assertReplacement?.();
       return this.reserveAgentRun(agent.id, prompt, options, promptStart);
     } catch (error) {
       agent.pendingReplacement = false;
@@ -10718,6 +11207,8 @@ export class AgentManager {
     providerMessageId: string | undefined,
     imageAttachments?: AgentRunOptions["imageAttachments"],
   ): Promise<void> {
+    const binding = this.topicControlTurns.get(agent.session)?.get(expectedTurnId);
+    if (binding) this.topicSteeredTurns.add(binding);
     if (!clientMessageId) {
       return;
     }
@@ -10844,53 +11335,250 @@ export class AgentManager {
     });
   }
 
+  readTopicPermissionSettlement(agentId: string, requestId: string) {
+    const session = this.agents.get(agentId)?.session;
+    const binding = session && this.topicControlPermissions.get(session)?.get(requestId);
+    return binding
+      ? this.topicControlObserver?.permissionSettlement(binding, requestId)
+      : undefined;
+  }
+
   async respondToPermission(
     agentId: string,
     requestId: string,
     response: AgentPermissionResponse,
+    expected?: {
+      binding?: TurnBinding;
+      authorize: () => boolean;
+      owner?: string;
+      request?: AgentPermissionRequest;
+    },
   ): Promise<AgentPermissionResult | void> {
-    const agent = this.requireAgent(agentId);
+    const agent = this.requireSessionAgent(agentId);
     const request = agent.pendingPermissions.get(requestId);
-    if (!request) throw new Error("Permission request is no longer pending.");
-    if (this.providerSwitches.has(agentId)) throw new Error("Agent session is changing.");
+    if (!request)
+      throw new PermissionResponseAdmissionError(
+        "permission_response_expired",
+        "Permission request is no longer pending.",
+      );
+    if (this.providerSwitches.has(agentId))
+      throw new PermissionResponseAdmissionError(
+        "permission_response_rejected",
+        "Agent session is changing.",
+      );
     if (
       response.behavior === "allow" &&
       isMainControlAgentLabels(agent.labels) &&
       isMainControlWritePermissionBlocked(request)
     ) {
-      throw new Error(MAIN_CONTROL_WRITE_DENIAL);
+      throw new PermissionResponseAdmissionError(
+        "permission_response_rejected",
+        MAIN_CONTROL_WRITE_DENIAL,
+      );
     }
     if (agent.inFlightPermissionResponses.has(requestId)) {
-      throw new Error("A response to this permission request is already being submitted");
+      throw new PermissionResponseAdmissionError(
+        "permission_response_rejected",
+        "A response to this permission request is already being submitted",
+      );
     }
     agent.inFlightPermissionResponses.add(requestId);
-
     try {
-      const generation = this.permissionSessionGenerations.get(agent.session);
-      const providerRequestId = generation ? requestId.slice(generation.length + 1) : requestId;
-      const result = await agent.session.respondToPermission(providerRequestId, response);
-      agent.pendingPermissions.delete(requestId);
-
-      try {
-        await this.refreshSessionState(agent);
-      } catch {
-        // Ignore refresh errors - state sync after permission approval is best effort.
-      }
-
-      this.touchUpdatedAt(agent);
-      await this.persistSnapshot(agent);
-      this.emitState(agent);
-
-      const bufferedResolution = agent.bufferedPermissionResolutions.get(requestId);
-      if (bufferedResolution) {
-        agent.bufferedPermissionResolutions.delete(requestId);
-        this.dispatchStream(agent.id, bufferedResolution, { timestamp: new Date().toISOString() });
-      }
-
-      return result;
+      return await this.consumePermissionResponse(agent, request, response, expected);
     } finally {
       agent.inFlightPermissionResponses.delete(requestId);
       agent.bufferedPermissionResolutions.delete(requestId);
+    }
+  }
+
+  private async consumePermissionResponse(
+    agent: ActiveManagedAgent,
+    request: AgentPermissionRequest,
+    response: AgentPermissionResponse,
+    expected: Parameters<AgentManager["respondToPermission"]>[3],
+  ): Promise<AgentPermissionResult | void> {
+    const { id: agentId } = agent;
+    const { id: requestId } = request;
+    const session = agent.session;
+    const binding = this.topicControlPermissions.get(session)?.get(requestId);
+    const observer = this.topicControlObserver;
+    const permissionRun = binding ? this.runs.getRun(agentId) : undefined;
+    const checkPermission = () =>
+      this.checkPermissionResponse(agent, session, request, binding, expected);
+
+    response = await this.admitPermissionResponse({
+      agent,
+      request,
+      response,
+      binding,
+      observer,
+      owner: expected?.owner,
+      checkPermission,
+    });
+    try {
+      checkPermission();
+    } catch (error) {
+      return this.rejectPermissionHandoff(binding, requestId, observer, error);
+    }
+    const generation = this.permissionSessionGenerations.get(agent.session);
+    const providerRequestId = generation ? requestId.slice(generation.length + 1) : requestId;
+    let result: AgentPermissionResult | void;
+    try {
+      result = await session.respondToPermission(providerRequestId, response);
+    } catch (error) {
+      if (binding) await observer?.finishPermission(binding, requestId, "unknown");
+      throw error;
+    }
+    agent.pendingPermissions.delete(requestId);
+    if (binding) await observer?.finishPermission(binding, requestId, response.behavior);
+
+    try {
+      await this.refreshSessionState(agent);
+    } catch {
+      // Ignore refresh errors - state sync after permission approval is best effort.
+    }
+
+    this.touchUpdatedAt(agent);
+    await this.persistSnapshot(agent);
+    this.emitState(agent);
+
+    const bufferedResolution = agent.bufferedPermissionResolutions.get(requestId);
+    if (bufferedResolution) {
+      agent.bufferedPermissionResolutions.delete(requestId);
+      this.dispatchStream(agent.id, bufferedResolution, { timestamp: new Date().toISOString() });
+    }
+
+    if (binding && result?.followUpPrompt) {
+      this.trackBackgroundTask(
+        this.resumeTopicPermission(
+          binding,
+          result.followUpPrompt,
+          permissionRun?.settledPromise,
+          expected?.authorize,
+        ),
+      );
+      return;
+    }
+    return result;
+  }
+
+  private async rejectPermissionHandoff(
+    binding: TurnBinding | undefined,
+    requestId: string,
+    observer: TopicControlObserver | undefined,
+    error: unknown,
+  ): Promise<never> {
+    if (binding && error instanceof PermissionResponseAdmissionError) {
+      await observer?.finishPermission(
+        binding,
+        requestId,
+        error.code === "permission_response_expired" ? "expired" : "rejected",
+      );
+    }
+    throw error;
+  }
+
+  private checkPermissionResponse(
+    agent: ActiveManagedAgent,
+    session: AgentSession,
+    request: AgentPermissionRequest,
+    binding: TurnBinding | undefined,
+    expected: Parameters<AgentManager["respondToPermission"]>[3],
+  ): void {
+    const { id: agentId } = agent;
+    const { id: requestId } = request;
+    if (
+      this.agents.get(agentId)?.session !== session ||
+      agent.pendingPermissions.get(requestId) !== request ||
+      (expected?.request && expected.request !== request)
+    )
+      throw new PermissionResponseAdmissionError(
+        "permission_response_expired",
+        "Permission request is no longer pending.",
+      );
+    if (this.providerSwitches.has(agentId))
+      throw new PermissionResponseAdmissionError(
+        "permission_response_rejected",
+        "Agent session is changing.",
+      );
+    if (
+      expected &&
+      (!expected.authorize() ||
+        (expected.binding && (!binding || !sameBinding(binding, expected.binding))))
+    )
+      throw new PermissionResponseAdmissionError(
+        "permission_response_rejected",
+        "Permission response authorization changed.",
+      );
+    if (binding) {
+      const active = this.getActiveTopicControlTurn(agentId);
+      if (!active || !sameBinding(binding, active))
+        throw new PermissionResponseAdmissionError(
+          "permission_response_expired",
+          "Permission request belongs to a previous turn.",
+        );
+    }
+  }
+
+  private async admitPermissionResponse(input: {
+    agent: ActiveManagedAgent;
+    request: AgentPermissionRequest;
+    response: AgentPermissionResponse;
+    binding: TurnBinding | undefined;
+    observer: TopicControlObserver | undefined;
+    owner: string | undefined;
+    checkPermission: () => void;
+  }): Promise<AgentPermissionResponse> {
+    const { agent, request, binding, observer, checkPermission, owner } = input;
+    const requestId = request.id;
+    let response = input.response;
+    checkPermission();
+    const workspace =
+      agent.workspaceId && (await this.getWorkspaceForTopicPolicy(agent.workspaceId));
+    if (binding || (workspace && workspace.topic)) {
+      const scoped = normalizeTopicPermissionResponse(request, response);
+      if (!scoped)
+        throw new PermissionResponseAdmissionError(
+          "permission_response_rejected",
+          "This permission exceeds the current topic request.",
+        );
+      response = scoped;
+    }
+    checkPermission();
+    if (binding && observer)
+      await observer.claimPermission(binding, requestId, fingerprint(response), owner);
+    return response;
+  }
+
+  private async resumeTopicPermission(
+    binding: TurnBinding,
+    prompt: AgentPromptInput,
+    settled: Promise<unknown> | undefined,
+    authorize: () => boolean = () => true,
+  ): Promise<void> {
+    const agentId = binding.turn.targetAgentId;
+    try {
+      await settled;
+      const iterator = await this.runTopicControlInput({
+        target: agentId,
+        generation: binding.turn.sessionGeneration,
+        scope: binding.scope,
+        delegationId: binding.delegationId,
+        delegationMessageId: binding.delegationMessageId,
+        prompt,
+        authorize,
+        admit: async () => {
+          const agent = this.requireSessionAgent(agentId);
+          const turns = this.topicControlTurns.get(agent.session);
+          const latest = turns && [...turns.values()].at(-1);
+          if (!latest || !sameBinding(latest, binding)) throw new TopicTurnChangedError();
+        },
+      });
+      for await (const _event of iterator) {
+        /* manager publishes the turn */
+      }
+    } catch (error) {
+      this.logger.warn({ agentId, err: error }, "Topic permission continuation failed");
     }
   }
 
@@ -10921,6 +11609,7 @@ export class AgentManager {
     agentId: string,
     cause: RunCancellationCause,
     assertInterruptAllowed?: () => void,
+    requireObservedSettlement = false,
   ): Promise<AgentRunCancellationResult> {
     assertInterruptAllowed?.();
     const agent = this.requireSessionAgent(agentId);
@@ -10953,40 +11642,10 @@ export class AgentManager {
     if (this.agents.get(agentId) !== agent || this.runs.getRun(agentId) !== run) {
       return { status: "settled" };
     }
-    const runTurnId = this.runs.getTurnId(agentId);
-    if (settlement === "timed_out" && runTurnId) {
-      this.logger.warn(
-        { agentId, turnId: runTurnId, kind: run.kind },
-        "cancelAgentRun: acknowledged turn still active after timeout, force-canceling",
-      );
-      await this.dispatchSessionEvent(agent, {
-        type: "turn_canceled",
-        provider: agent.provider,
-        reason: "interrupted",
-        turnId: runTurnId,
-      });
-      await run.settledPromise;
-    } else if (settlement === "timed_out" && run.kind === "foreground") {
-      this.logger.warn(
-        { agentId, kind: run.kind },
-        "cancelAgentRun: acknowledged pending turn still active after timeout, clearing it",
-      );
-      this.runs.settleForegroundRun(agentId, run.token);
-      if (!agent.pendingReplacement) {
-        agent.lifecycle = "idle";
-        this.touchUpdatedAt(agent);
-        this.emitState(agent);
-      }
-    } else if (settlement === "timed_out" && run.kind === "autonomous") {
-      this.logger.warn(
-        { agentId, kind: run.kind },
-        "cancelAgentRun: acknowledged turn still active after timeout, force-canceling",
-      );
-      await this.dispatchSessionEvent(agent, {
-        type: "turn_canceled",
-        provider: agent.provider,
-        reason: "interrupted",
-      });
+    if (settlement === "timed_out") {
+      // A topic operation cannot treat a local timeout as provider termination.
+      if (requireObservedSettlement) return { status: "refused" };
+      await this.forceCancelStalledRun(agent, run);
     }
 
     if (agent.pendingPermissions.size > 0) {
@@ -11000,6 +11659,48 @@ export class AgentManager {
       this.emitState(agent);
     }
     return { status: "settled" };
+  }
+
+  private async forceCancelStalledRun(
+    agent: ActiveManagedAgent,
+    run: TrackedAgentRun,
+  ): Promise<void> {
+    const agentId = agent.id;
+    const runTurnId = this.runs.getTurnId(agentId);
+    if (runTurnId) {
+      this.logger.warn(
+        { agentId, turnId: runTurnId, kind: run.kind },
+        "cancelAgentRun: acknowledged turn still active after timeout, force-canceling",
+      );
+      await this.dispatchSessionEvent(agent, {
+        type: "turn_canceled",
+        provider: agent.provider,
+        reason: "interrupted",
+        turnId: runTurnId,
+      });
+      await run.settledPromise;
+    } else if (run.kind === "foreground") {
+      this.logger.warn(
+        { agentId, kind: run.kind },
+        "cancelAgentRun: acknowledged pending turn still active after timeout, clearing it",
+      );
+      this.runs.settleForegroundRun(agentId, run.token);
+      if (!agent.pendingReplacement) {
+        agent.lifecycle = "idle";
+        this.touchUpdatedAt(agent);
+        this.emitState(agent);
+      }
+    } else {
+      this.logger.warn(
+        { agentId, kind: run.kind },
+        "cancelAgentRun: acknowledged turn still active after timeout, force-canceling",
+      );
+      await this.dispatchSessionEvent(agent, {
+        type: "turn_canceled",
+        provider: agent.provider,
+        reason: "interrupted",
+      });
+    }
   }
 
   private async cancelAgentRunBefore(
@@ -11038,7 +11739,11 @@ export class AgentManager {
       }
       return true;
     } catch (error) {
-      if (assertCurrent && error instanceof TaskDispatchRejectedError) throw error;
+      if (
+        assertCurrent &&
+        (error instanceof TaskDispatchRejectedError || error instanceof TopicTurnChangedError)
+      )
+        throw error;
       this.logger.error({ err: error, agentId }, "Failed to interrupt session");
       return false;
     }
@@ -11047,6 +11752,23 @@ export class AgentManager {
   getPendingPermissions(agentId: string): AgentPermissionRequest[] {
     const agent = this.requireSessionAgent(agentId);
     return Array.from(agent.pendingPermissions.values());
+  }
+
+  getUnboundTopicPermissionIds(agentId: string): string[] {
+    const agent = this.agents.get(agentId);
+    if (!agent?.session || !agent.pendingPermissions.size || this.providerSwitches.has(agentId))
+      return [];
+    const bindings = this.topicControlPermissions.get(agent.session);
+    try {
+      // Confirm pending state with the current provider session. Timeline replay alone
+      // cannot make a historical request actionable through the original permission UI.
+      return agent.session.getPendingPermissions().flatMap(({ id }) => {
+        const source = this.scopePermissionId(agent.session, id);
+        return agent.pendingPermissions.has(source) && !bindings?.has(source) ? [source] : [];
+      });
+    } catch {
+      return [];
+    }
   }
 
   private peekPendingPermission(agent: ManagedAgent): AgentPermissionRequest | null {
@@ -12643,6 +13365,7 @@ export class AgentManager {
       pendingRun.stagedEvents.push(event);
       return;
     }
+    const sourceSession = this.agents.get(agentId)?.session;
     const previous = this.sessionEventTails.get(agentId) ?? Promise.resolve();
     const next = previous
       .catch(() => undefined)
@@ -12651,7 +13374,7 @@ export class AgentManager {
         if (!current) {
           return;
         }
-        if (current.session == null) {
+        if (current.session == null || current.session !== sourceSession) {
           return;
         }
         this.logger.trace(
@@ -12719,6 +13442,14 @@ export class AgentManager {
       return;
     }
     if (event.type === "permission_requested") {
+      // A legacy permission button has only the normalized request ID. Do not
+      // let an ID reused by a rebuilt provider session name its new request.
+      if (
+        this.getActiveTopicControlTurn(agent.id) &&
+        !this.permissionSessionGenerations.has(agent.session) &&
+        !agent.pendingPermissions.size
+      )
+        this.permissionSessionGenerations.set(agent.session, randomUUID());
       event = { ...event, request: this.scopePermissionRequest(agent.session, event.request) };
     } else if (event.type === "permission_resolved") {
       event = { ...event, requestId: this.scopePermissionId(agent.session, event.requestId) };
@@ -13322,6 +14053,7 @@ export class AgentManager {
           terminalDisposition,
         );
         if (settling) await settling;
+        this.observeTopicTerminal(agent, event, eventTurnId, terminalDisposition);
       }
 
       if (flags.shouldDispatchEvent) {
@@ -13332,6 +14064,28 @@ export class AgentManager {
     this.traceHandleStreamEventEnd(agent, event, eventTurnId, flags);
 
     return flags.shouldNotifyWaiters;
+  }
+
+  private observeTopicTerminal(
+    agent: ActiveManagedAgent,
+    event: TurnTerminalEvent,
+    turnId: string | undefined,
+    disposition: ActiveTurnTerminalDisposition,
+  ) {
+    if (disposition === "stale" || !turnId) return;
+    const binding = this.topicControlTurns.get(agent.session)?.get(turnId);
+    if (!binding) return;
+    const kind = {
+      turn_completed: "completed",
+      turn_canceled: "stopped",
+      turn_failed: "failed",
+    } as const;
+    this.topicControlObserver?.observe({
+      kind: kind[event.type],
+      binding,
+      body: event.type === "turn_completed" ? this.topicControlBody(binding) : undefined,
+      replyToInput: !this.topicSteeredTurns.has(binding),
+    });
   }
 
   private settleLiveTerminal(
@@ -13639,6 +14393,11 @@ export class AgentManager {
       );
     }
     if (!this.timelineStore.removeAssistantMessages(agentId, turnId, messageIds)) return;
+    const session = this.agents.get(agentId)?.session;
+    const binding = session && this.topicControlTurns.get(session)?.get(turnId);
+    if (binding && this.topicInputReplyObservations.delete(binding)) {
+      this.topicControlObserver?.observe({ kind: "input_reply_removed", binding });
+    }
     this.dispatch({
       type: "timeline_replacement",
       agentId,
@@ -13913,6 +14672,7 @@ export class AgentManager {
     }
     const hadPendingPermissions = agent.pendingPermissions.size > 0;
     if (!options?.fromHistory && !agent.pendingPermissions.has(event.request.id)) {
+      this.observeTopicControlPermission(agent, event);
       this.wakeDeferredWorkspace(agent);
     }
     agent.pendingPermissions.set(event.request.id, event.request);
@@ -13931,6 +14691,18 @@ export class AgentManager {
   }): void {
     const { agent, event, options, flags } = params;
     agent.pendingPermissions.delete(event.requestId);
+    const binding = this.topicControlPermissions.get(agent.session)?.get(event.requestId);
+    if (binding && !options?.fromHistory) {
+      this.topicControlObserver?.observe({
+        kind: "permission_resolved",
+        binding,
+        sourceRequestId: event.requestId,
+        decision:
+          event.resolution.behavior === "deny" && event.resolution.interrupt
+            ? "expired"
+            : event.resolution.behavior,
+      });
+    }
     this.refreshSessionPersistence(agent);
     if (!options?.fromHistory && agent.inFlightPermissionResponses.has(event.requestId)) {
       agent.bufferedPermissionResolutions.set(event.requestId, event);
@@ -13979,6 +14751,7 @@ export class AgentManager {
   ): AgentStreamEvent {
     const row = this.recordTimeline(agentId, item, { ...options, turnId });
     this.rememberReplayTopicStamp(agentId, row);
+    this.observeTopicInputReply(agentId, row);
     const event: AgentStreamEvent = {
       type: "timeline",
       item: row.item,

@@ -222,6 +222,7 @@ export async function pickAndPersistImages(input: {
 export async function uploadFileAttachments(input: {
   client: ComposerSendClient;
   files: SelectedFile[];
+  canUpload?: () => boolean;
 }): Promise<Extract<ComposerAttachment, { kind: "file" }>[]> {
   const result: Extract<ComposerAttachment, { kind: "file" }>[] = [];
   const prepared: Array<{ fileName: string; mimeType: string; bytes: Uint8Array }> = [];
@@ -241,6 +242,8 @@ export async function uploadFileAttachments(input: {
   }
 
   for (const file of prepared) {
+    if (input.canUpload?.() === false)
+      throw new Error(i18n.t("topicWorkbench.control.writeUnavailable"));
     const response = await input.client.uploadFile(file);
     if (response.error || !response.file) {
       throw new Error(response.error ?? "Upload failed.");

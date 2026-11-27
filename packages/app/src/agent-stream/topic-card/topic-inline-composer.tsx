@@ -1,3 +1,4 @@
+import type { ResolvedTopicRoute } from "./topic-control-actions";
 import type { TopicReplyRouteMode } from "@getpaseo/protocol/messages";
 import { MessageSquareReply, Paperclip, Send, X } from "lucide-react-native";
 import { memo, useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -79,7 +80,10 @@ export interface TopicInlineComposerProps {
   topicKey: string;
   leadTitle?: string;
   hasLeadAgent: boolean;
+  verifiedRecipient?: ResolvedTopicRoute | null;
+  requestedCorrection?: { text: string; delegationId: string };
   isSubmitting?: boolean;
+  canWrite?: () => boolean;
   quoteFocusId?: string;
   /** Returns true only when the message was accepted; false/reject preserves the user's draft and clientMessageId. */
   onSubmitDesktopReply: (
@@ -103,13 +107,36 @@ export const TopicInlineComposer = memo(function TopicInlineComposer(
   return <TopicInlineComposerEditor key={draftKey} draftKey={draftKey} {...props} />;
 });
 
+function topicReplyTargetLabel(
+  t: ReturnType<typeof useTranslation>["t"],
+  routeMode: TopicReplyRouteMode,
+  recipient: TopicInlineComposerProps["verifiedRecipient"],
+  hasLeadAgent: boolean,
+  leadTitle?: string,
+) {
+  if (routeMode !== "main" && recipient !== undefined) {
+    if (!recipient) return t("topicWorkbench.control.recipientUnavailable");
+    return t("topicWorkbench.control.sourceRecipient", {
+      agent: recipient.recipient.targetAgentId,
+      host: recipient.recipient.targetServerId,
+    });
+  }
+  if (routeMode === "main" || !hasLeadAgent) return t("topicWorkbench.topicStream.replyToMain");
+  return t("topicWorkbench.topicStream.replyToLead", {
+    name: leadTitle?.trim() || t("topicWorkbench.topicStream.leadFallbackName"),
+  });
+}
+
 function TopicInlineComposerEditor({
   draftKey,
   serverId,
   topicKey,
   leadTitle,
   hasLeadAgent,
+  verifiedRecipient,
+  requestedCorrection,
   isSubmitting = false,
+  canWrite,
   quoteFocusId,
   onSubmitDesktopReply,
   onActivateCompactReply,
@@ -171,12 +198,18 @@ function TopicInlineComposerEditor({
     attachment.kind === "quote" ? [{ ...attachment, attachmentIndex }] : [],
   );
 
-  const effectiveTargetLabel =
-    routeMode === "main" || !hasLeadAgent
-      ? t("topicWorkbench.topicStream.replyToMain")
-      : t("topicWorkbench.topicStream.replyToLead", {
-          name: leadTitle?.trim() || t("topicWorkbench.topicStream.leadFallbackName"),
-        });
+  useLayoutEffect(() => {
+    if (isCompact || !requestedCorrection) return;
+    setExpanded(true);
+    inputRef.current?.focus();
+  }, [isCompact, requestedCorrection]);
+  const effectiveTargetLabel = topicReplyTargetLabel(
+    t,
+    routeMode,
+    verifiedRecipient,
+    hasLeadAgent,
+    leadTitle,
+  );
 
   const handleChangeText = useCallback(
     (next: string) => {
@@ -195,13 +228,21 @@ function TopicInlineComposerEditor({
   }, [draftKey, isSubmitting, updateDraft]);
 
   const addAttachments = useCallback(async () => {
-    if (isSubmitting || isPicking || submitting.current || hasPendingPaste()) return;
+    if (
+      canWrite?.() === false ||
+      isSubmitting ||
+      isPicking ||
+      submitting.current ||
+      hasPendingPaste()
+    )
+      return;
     setIsPicking(true);
     setAttachmentError(null);
     try {
       const files = await pickFiles();
       if (!files?.length) return;
       for (const file of files) {
+        if (canWrite?.() === false) return;
         let attachment: UserComposerAttachment;
         if (file.mimeType.startsWith("image/")) {
           const bytes = await file.readBytes();
@@ -218,7 +259,11 @@ function TopicInlineComposerEditor({
           attachment = { kind: "image", metadata };
         } else {
           if (!client) throw new Error(t("workspace.terminal.hostDisconnected"));
-          const [uploaded] = await uploadFileAttachments({ client, files: [file] });
+          const [uploaded] = await uploadFileAttachments({
+            client,
+            files: [file],
+            canUpload: canWrite,
+          });
           if (!uploaded) continue;
           attachment = uploaded;
         }
@@ -234,7 +279,17 @@ function TopicInlineComposerEditor({
     } finally {
       setIsPicking(false);
     }
-  }, [client, draftKey, hasPendingPaste, isPicking, isSubmitting, pickFiles, t, updateDraft]);
+  }, [
+    canWrite,
+    client,
+    draftKey,
+    hasPendingPaste,
+    isPicking,
+    isSubmitting,
+    pickFiles,
+    t,
+    updateDraft,
+  ]);
 
   const handleOpenCompact = useCallback(() => {
     onActivateCompactReply(routeMode);
@@ -245,13 +300,26 @@ function TopicInlineComposerEditor({
   }, []);
 
   const handleSend = useCallback(async () => {
-    if (!hasContent || isSubmitting || isPicking || submitting.current || hasPendingPaste()) return;
+    if (
+      canWrite?.() === false ||
+      !hasContent ||
+      isSubmitting ||
+      isPicking ||
+      submitting.current ||
+      hasPendingPaste()
+    )
+      return;
     const trimmed = text.trim();
     const explicitMain = trimmed.startsWith("@主控") || trimmed.startsWith("@main");
     const effectiveMode: TopicReplyRouteMode = explicitMain ? "main" : routeMode;
     const clientMessageId = rememberTopicSubmission(
       draftKey,
-      { topicKey, routeMode: effectiveMode, promptPreview: "" },
+      {
+        topicKey,
+        routeMode: effectiveMode,
+        promptPreview: "",
+        control: verifiedRecipient === undefined ? undefined : { route: verifiedRecipient },
+      },
       { text: trimmed, attachments, cwd: "" },
     );
     submitting.current = true;
@@ -284,11 +352,13 @@ function TopicInlineComposerEditor({
     hasPendingPaste,
     isPicking,
     isSubmitting,
+    canWrite,
     onSubmitDesktopReply,
     routeMode,
     text,
     topicKey,
     updateDraft,
+    verifiedRecipient,
   ]);
 
   const removeAttachment = useCallback(
@@ -359,7 +429,7 @@ function TopicInlineComposerEditor({
     <View style={styles.expandedBox} testID={`topic-inline-reply-editor-${topicKey}`}>
       <View style={styles.editorHeader}>
         <Text style={styles.targetChip}>{effectiveTargetLabel}</Text>
-        {hasLeadAgent ? (
+        {hasLeadAgent || verifiedRecipient !== undefined ? (
           <PressHighlight
             accessibilityRole="button"
             disabled={isEditorLocked}

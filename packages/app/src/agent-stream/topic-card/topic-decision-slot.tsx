@@ -90,6 +90,7 @@ export interface TopicDecisionSlotProps {
   hasPendingDurableDecision?: boolean;
   onRefreshDurableItems?: () => void;
   onOpenStandaloneDurableItem?: (item: WorkspaceDurableItem) => void;
+  readOnly?: boolean;
   onSubmitDecision?: (input: TopicDecisionSubmitInput) => Promise<TopicDecisionSubmitResult>;
   onActivateCompactDecision?: (
     topic: TopicUnit,
@@ -354,6 +355,7 @@ const DurableItemDecisionSection = memo(function DurableItemDecisionSection({
   item,
   draftText,
   inputResetKey,
+  readOnly,
   durableItemsOnline,
   durableItemsConfirmed,
   staleEvidenceRevision,
@@ -370,6 +372,7 @@ const DurableItemDecisionSection = memo(function DurableItemDecisionSection({
   item: WorkspaceDurableItem;
   draftText: string;
   inputResetKey: number;
+  readOnly: boolean;
   durableItemsOnline: boolean;
   durableItemsConfirmed: boolean;
   staleEvidenceRevision?: number;
@@ -485,40 +488,44 @@ const DurableItemDecisionSection = memo(function DurableItemDecisionSection({
         </View>
       ) : null}
 
-      <AdaptiveTextInput
-        initialValue={draftText}
-        resetKey={inputResetKey}
-        onChangeText={onChangeDraft}
-        placeholder={t("topicWorkbench.topicStream.decisionNotePlaceholder")}
-        style={styles.textInput}
-        editable={submittingAction === null && !hasPendingDurableDecision}
-        testID={`topic-decision-note-input-${topic.topicKey}`}
-      />
+      {!readOnly ? (
+        <>
+          <AdaptiveTextInput
+            initialValue={draftText}
+            resetKey={inputResetKey}
+            onChangeText={onChangeDraft}
+            placeholder={t("topicWorkbench.topicStream.decisionNotePlaceholder")}
+            style={styles.textInput}
+            editable={submittingAction === null && !hasPendingDurableDecision}
+            testID={`topic-decision-note-input-${topic.topicKey}`}
+          />
 
-      <View style={styles.actionsRow}>
-        {DECISIONS.map((decision) => {
-          const decisionBlock = getDurableItemDecisionBlock({
-            item,
-            online: durableItemsOnline,
-            confirmed: durableItemsConfirmed,
-            staleEvidenceRevision,
-            decision,
-          });
-          return (
-            <DurableDecisionButton
-              key={decision}
-              topicKey={topic.topicKey}
-              decision={decision}
-              isAcceptance={item.kind === "acceptance"}
-              loading={submittingAction === decision}
-              disabled={
-                submittingAction !== null || hasPendingDurableDecision || Boolean(decisionBlock)
-              }
-              onPress={onSubmitDurable}
-            />
-          );
-        })}
-      </View>
+          <View style={styles.actionsRow}>
+            {DECISIONS.map((decision) => {
+              const decisionBlock = getDurableItemDecisionBlock({
+                item,
+                online: durableItemsOnline,
+                confirmed: durableItemsConfirmed,
+                staleEvidenceRevision,
+                decision,
+              });
+              return (
+                <DurableDecisionButton
+                  key={decision}
+                  topicKey={topic.topicKey}
+                  decision={decision}
+                  isAcceptance={item.kind === "acceptance"}
+                  loading={submittingAction === decision}
+                  disabled={
+                    submittingAction !== null || hasPendingDurableDecision || Boolean(decisionBlock)
+                  }
+                  onPress={onSubmitDurable}
+                />
+              );
+            })}
+          </View>
+        </>
+      ) : null}
 
       {feedback ? (
         <Text
@@ -653,6 +660,7 @@ export const TopicDecisionSlot = memo(function TopicDecisionSlot({
   hasPendingDurableDecision = false,
   onRefreshDurableItems,
   onOpenStandaloneDurableItem,
+  readOnly = false,
   onSubmitDecision,
   onActivateCompactDecision,
 }: TopicDecisionSlotProps) {
@@ -930,6 +938,7 @@ export const TopicDecisionSlot = memo(function TopicDecisionSlot({
         item={prompt.item}
         draftText={draftText}
         inputResetKey={inputResetKey}
+        readOnly={readOnly}
         durableItemsOnline={durableItemsOnline}
         durableItemsConfirmed={durableItemsConfirmed}
         staleEvidenceRevision={staleEvidenceRevision}
@@ -958,7 +967,7 @@ export const TopicDecisionSlot = memo(function TopicDecisionSlot({
         <MarkdownRenderer text={prompt.question} compact />
       </View>
 
-      {prompt.options.length > 0 ? (
+      {!readOnly && prompt.options.length > 0 ? (
         <View style={styles.optionsWrap} testID={`topic-decision-options-${topic.topicKey}`}>
           {prompt.options.map((option, index) => (
             <DecisionOptionPill
@@ -973,18 +982,20 @@ export const TopicDecisionSlot = memo(function TopicDecisionSlot({
         </View>
       ) : null}
 
-      <BlockingQuestionInputArea
-        topicKey={topic.topicKey}
-        supportsButlerV1={supportsButlerV1}
-        isCompact={isCompact}
-        draftText={draftText}
-        inputResetKey={inputResetKey}
-        submitting={submittingAction === "blocking"}
-        canSubmit={Boolean(onSubmitDecision)}
-        onChangeDraft={handleChangeDraft}
-        onSubmit={handleTriggerBlockingSubmit}
-        onOpenCompact={handleOpenCompactDecision}
-      />
+      {!readOnly ? (
+        <BlockingQuestionInputArea
+          topicKey={topic.topicKey}
+          supportsButlerV1={supportsButlerV1}
+          isCompact={isCompact}
+          draftText={draftText}
+          inputResetKey={inputResetKey}
+          submitting={submittingAction === "blocking"}
+          canSubmit={Boolean(onSubmitDecision)}
+          onChangeDraft={handleChangeDraft}
+          onSubmit={handleTriggerBlockingSubmit}
+          onOpenCompact={handleOpenCompactDecision}
+        />
+      ) : null}
 
       {feedback ? (
         <Text

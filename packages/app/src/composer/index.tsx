@@ -2,6 +2,7 @@ import {
   assertTopicDecisionAttachments,
   beginTopicComposerDraftSubmit,
   rememberTopicSubmission,
+  usesHostTopicQueue,
 } from "@/agent-stream/topic-card/submit-topic-reply";
 import {
   useComposerEditingSession,
@@ -981,6 +982,7 @@ interface ComposerProps {
   topicQueue?: {
     draftKey: string;
     target: QueuedTopicReply["target"];
+    canWrite?: () => boolean;
     onQueued: (clientMessageId: string) => void;
     onEditOrdinary: (text: string, attachments: UserComposerAttachment[]) => void;
   };
@@ -1056,6 +1058,29 @@ interface ComposerProps {
   editingSession?: ComposerEditingSession;
   /** Caller-owned submission error rendered in the composer's shared error slot. */
   error?: string | null;
+}
+
+function useHostTopicQueue(
+  target: QueuedTopicReply["target"] | undefined,
+  onSubmitMessage: ComposerProps["onSubmitMessage"],
+  selectedAttachments: readonly ComposerAttachment[],
+  source: ComposerTextSource,
+) {
+  const eligible = useCallback(
+    (text: string, attachments: readonly ComposerAttachment[]) =>
+      Boolean(onSubmitMessage && usesHostTopicQueue(target, text, attachments)),
+    [onSubmitMessage, target],
+  );
+  const subscribe = useCallback(
+    (notify: () => void) =>
+      onSubmitMessage && target?.control ? source.subscribe(notify) : () => {},
+    [onSubmitMessage, source, target?.control],
+  );
+  const getSnapshot = useCallback(
+    () => eligible(source.getSnapshot(), selectedAttachments),
+    [eligible, selectedAttachments, source],
+  );
+  return { eligible, enabled: useSyncExternalStore(subscribe, getSnapshot, getSnapshot) };
 }
 
 const EMPTY_ARRAY: readonly QueuedMessage[] = [];
@@ -1906,6 +1931,13 @@ function ComposerContentImpl({
   );
   const hasAgent = agentState.status !== null;
 
+  const { eligible: isHostQueueSubmission, enabled: hostTopicQueueEnabled } = useHostTopicQueue(
+    topicQueue?.target,
+    onSubmitMessage,
+    selectedAttachments,
+    textSource,
+  );
+
   const queueWriter = useMemo<QueueWriter>(
     () => ({
       read: (id) => useSessionStore.getState().sessions[serverId]?.queuedMessages?.get(id) ?? [],
@@ -1916,6 +1948,7 @@ function ComposerContentImpl({
 
   const queueMessage = useCallback(
     (queuedMessage: string, queuedAttachments: ComposerAttachment[]) => {
+      if (topicQueue?.canWrite?.() === false) return false;
       if (topicQueue?.target.decisionContext) {
         try {
           assertTopicDecisionAttachments(queuedAttachments);
@@ -1975,13 +2008,14 @@ function ComposerContentImpl({
       if (!finish) return;
       const unlockTopicDraft = topicQueue && beginTopicComposerDraftSubmit(topicQueue.draftKey);
       try {
+        const hostQueues = isHostQueueSubmission(outgoingMessage, outgoingAttachments);
         const result = await submitAgentInput({
           message: outgoingMessage,
           attachments: outgoingAttachments,
           hasExternalContent,
           allowEmptySubmit,
-          forceSend,
-          submitBehavior,
+          forceSend: forceSend || hostQueues,
+          submitBehavior: hostQueues ? "preserve-and-lock" : submitBehavior,
           isAgentRunning,
           // Parent-managed submits are still valid submit paths even when the
           // transport is disconnected, because the parent decides the failure mode.
@@ -2022,6 +2056,7 @@ function ComposerContentImpl({
       clearDraft,
       completeSubmit,
       hasExternalContent,
+      isHostQueueSubmission,
       isAgentRunning,
       queueMessage,
       setSelectedAttachments,
@@ -2139,7 +2174,7 @@ function ComposerContentImpl({
 
   const uploadSelectedFiles = useCallback(
     async (files: SelectedFile[]) => {
-      if (files.length === 0) return;
+      if (files.length === 0 || topicQueue?.canWrite?.() === false) return;
       if (!client) {
         toastErrorRef.current(t("composer.errors.daemonClientDisconnected"));
         return;
@@ -2150,7 +2185,11 @@ function ComposerContentImpl({
       const placeholders = files.map((file) => ({ id: nextPendingFileId.current++, file }));
       setPendingFiles((pending) => [...pending, ...placeholders]);
       try {
-        const uploaded = await uploadFileAttachments({ client, files });
+        const uploaded = await uploadFileAttachments({
+          client,
+          files,
+          canUpload: topicQueue?.canWrite,
+        });
         addFiles(uploaded);
       } catch (error) {
         console.error("[Composer] Failed to upload file:", error);
@@ -2162,7 +2201,7 @@ function ComposerContentImpl({
         setPendingFiles((pending) => pending.filter((entry) => !placeholders.includes(entry)));
       }
     },
-    [addFiles, agentId, client, serverId, t],
+    [addFiles, agentId, client, serverId, t, topicQueue],
   );
 
   const handlePickFile = useCallback(async () => {
@@ -2872,7 +2911,9 @@ function ComposerContentImpl({
                   submitIcon={submitIcon}
                   isSubmitDisabled={isSubmitDisabled}
                   isSubmitLoading={isSubmitLoadingVisible}
-                  preserveHeightOnSubmit={submitBehavior === "preserve-and-lock"}
+                  preserveHeightOnSubmit={
+                    hostTopicQueueEnabled || submitBehavior === "preserve-and-lock"
+                  }
                   attachments={selectedAttachments}
                   cwd={cwd}
                   attachmentMenuItems={attachmentMenuItems}
@@ -2891,10 +2932,10 @@ function ComposerContentImpl({
                   activeActionContent={activeActionContent}
                   voiceServerId={serverId}
                   voiceAgentId={agentId}
-                  isAgentRunning={isAgentRunning}
+                  isAgentRunning={isAgentRunning && !hostTopicQueueEnabled}
                   defaultSendBehavior={activeSendBehavior}
                   sendShortcut={appSettings.sendShortcut}
-                  onQueue={canQueue ? handleQueue : undefined}
+                  onQueue={canQueue && !hostTopicQueueEnabled ? handleQueue : undefined}
                   onSubmitLoadingPress={submitLoadingPressHandler}
                   onKeyPress={handleCommandKeyPress}
                   onSelectionChange={handleSelectionChange}
@@ -2905,7 +2946,9 @@ function ComposerContentImpl({
                   inputMode={inputMode}
                   readOnly={readOnly}
                   textReplacement={textReplacement}
-                  submitLabel={submitLabel}
+                  submitLabel={
+                    hostTopicQueueEnabled ? t("topicWorkbench.control.queueSubmit") : submitLabel
+                  }
                 />
               </RenderProfile>
               <Combobox

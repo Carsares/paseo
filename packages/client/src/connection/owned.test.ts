@@ -147,3 +147,56 @@ test("a late listener after bounded replay overflow gets a fresh snapshot", asyn
   expect(late).toEqual(["fresh", "update"]);
   await handle.release();
 });
+
+test("a custom route receives only its own updates and releases its scoped membership", async () => {
+  const c = connection();
+  const released: string[] = [];
+  const handle = c.subscriptions.observe<Snapshot>(
+    async (accept) => {
+      const snapshot = { subscriptionId: "topic", requestId: "request" };
+      accept(snapshot);
+      return snapshot;
+    },
+    undefined,
+    undefined,
+    {
+      accepts: (message) =>
+        message.type === "workspace.topic.control.updated" &&
+        message.payload.workspaceId === "workspace-a",
+      release: async (id) => {
+        released.push(id);
+      },
+    },
+  );
+  const seen: SessionOutboundMessage[] = [];
+  handle.subscribe({
+    snapshot: () => {},
+    update: (message) => {
+      seen.push(message);
+    },
+  });
+  await handle.ready;
+  const own = {
+    type: "workspace.topic.control.updated",
+    payload: {
+      subscriptionId: "topic",
+      workspaceId: "workspace-a",
+      mainAgentId: "main",
+      snapshotEpoch: "epoch",
+      revision: 1,
+      topicKey: "task:a",
+      change: { kind: "removed" },
+    },
+  } as const;
+  const foreign = { ...own, payload: { ...own.payload, workspaceId: "workspace-b" } };
+  expect(c.subscriptions.owns(foreign)).toBe(false);
+  c.subscriptions.receive(foreign);
+  c.subscriptions.receive(update("topic", 2));
+  expect(c.subscriptions.owns(own)).toBe(true);
+  c.subscriptions.receive(own);
+  expect(seen).toEqual([own]);
+  await handle.release();
+  expect(released).toEqual(["topic"]);
+  expect(c.released).toEqual([]);
+  expect(c.subscriptions.owns(own)).toBe(false);
+});

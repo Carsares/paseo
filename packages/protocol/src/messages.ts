@@ -1,3 +1,4 @@
+import { workspaceTopicControlOutbound, workspaceTopicControlRequests } from "./topic-control.js";
 import { AgentMessageSchema, AgentReportStatusSchema } from "./agent-message.js";
 import {
   HostsListRequestSchema,
@@ -5238,6 +5239,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceTasksListRequestSchema,
   WorkspaceTopicReplyRequestSchema,
   WorkspaceTopicDecideRequestSchema,
+  ...workspaceTopicControlRequests,
   WorkspaceTopicListEntriesRequestSchema,
   WorkspaceTopicReadGetStateRequestSchema,
   WorkspaceTopicReadMarkRequestSchema,
@@ -5849,6 +5851,8 @@ export const ServerInfoStatusPayloadSchema = z
         workspaceDurableItemsV1: z.boolean().optional(),
         // COMPAT(workspaceTopicThreads): added in v0.18.0, remove gate after 2027-06-01.
         workspaceTopicThreads: z.boolean().optional(),
+        // COMPAT(workspaceTopicControlV1): added in v0.18.0, remove gate after 2027-06-01.
+        workspaceTopicControlV1: z.boolean().optional(),
         // COMPAT(workspaceTopicReadState): added in v0.18.0, remove gate after 2027-06-01.
         workspaceTopicReadState: z.boolean().optional(),
         // COMPAT(workspaceTodos): added in v0.18.0, remove gate after 2027-06-01.
@@ -10216,6 +10220,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceTopicDecideResponseSchema,
   WorkspaceTopicListEntriesResponseSchema,
   WorkspaceTopicThreadUpdatedMessageSchema,
+  ...workspaceTopicControlOutbound,
   WorkspaceTopicAnchorUpdatedMessageSchema,
   WorkspaceTopicReadGetStateResponseSchema,
   WorkspaceTopicReadMarkResponseSchema,
@@ -10971,6 +10976,7 @@ export const WSHelloMessageSchema = z.object({
       [CLIENT_CAPS.timelineReplacementInvalidation]: z.boolean().optional(),
       [CLIENT_CAPS.timelineNotifications]: z.boolean().optional(),
       [CLIENT_CAPS.backgroundAgents]: z.boolean().optional(),
+      [CLIENT_CAPS.workspaceTopicControlV1]: z.boolean().optional(),
       [CLIENT_CAPS.browserHost]: BrowserAutomationHostCapabilitySchema.optional(),
     })
     .passthrough()

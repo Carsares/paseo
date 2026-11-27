@@ -1,3 +1,10 @@
+import { WorkspaceTopicControlPermissionRespondRequestSchema } from "@getpaseo/protocol/topic-control";
+import type {
+  TopicControlAccess,
+  TopicControlSnapshot,
+  WorkspaceTopicControlOutbound,
+  WorkspaceTopicControlRequest,
+} from "@getpaseo/protocol/topic-control";
 import { isExplicitParentReportingLabels } from "@getpaseo/protocol/agent-labels";
 import {
   DiffStreamRouter,
@@ -27,6 +34,7 @@ import {
   DEFAULT_CLIENT_CAPABILITIES,
   type TimelineSubscription,
 } from "./connection/index.js";
+import type { SubscriptionSource } from "./connection/owned.js";
 import { CreationClient } from "./creation/index.js";
 import type { CreationSnapshot } from "@getpaseo/protocol/messages";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
@@ -41,6 +49,7 @@ import {
   AgentCreatedStatusPayloadSchema,
   AgentRefreshedStatusPayloadSchema,
   AgentResumedStatusPayloadSchema,
+  AgentPermissionResponseMessageSchema,
   CheckoutRenameBranchResponseSchema,
   CHECKOUT_GIT_MAX_PATCH_BYTES,
   parseServerInfoStatusPayload,
@@ -1199,6 +1208,64 @@ type CorrelatedResponsePayloads = {
 type CorrelatedResponsePayload<TType extends CorrelatedResponseType> =
   CorrelatedResponsePayloads[TType];
 
+type TopicControlRequestType = WorkspaceTopicControlRequest["type"];
+type TopicControlResponseType<T extends TopicControlRequestType> = T extends `${infer P}.request`
+  ? `${P}.response`
+  : never;
+type TopicControlRequestInput<T> = T extends WorkspaceTopicControlRequest
+  ? Omit<T, "type" | "requestId"> & { requestId?: string }
+  : never;
+export type TopicControlRequestOptions<T extends TopicControlRequestType> =
+  TopicControlRequestInput<Extract<WorkspaceTopicControlRequest, { type: T }>>;
+export type TopicControlResponsePayload<
+  T extends Extract<WorkspaceTopicControlOutbound, { payload: { requestId: string } }>["type"],
+> = CorrelatedResponsePayload<T>;
+
+type TopicControlSubscriptionResult =
+  TopicControlResponsePayload<"workspace.topic.control.subscription.set.response">["result"];
+export type TopicControlSubscriptionSnapshot = Extract<
+  TopicControlSubscriptionResult,
+  { status: "ok" }
+>;
+export type TopicControlSubscriptionScope = Pick<
+  TopicControlSubscriptionSnapshot,
+  "workspaceId" | "mainAgentId"
+>;
+
+export interface TopicControlPermissionAddress {
+  targetServerId: string;
+  targetAgentId: string;
+  sourceRequestId: string;
+}
+
+export type TopicControlPermissionResponseState =
+  | { status: "submitting"; clientMessageId?: string }
+  | { status: "unknown"; clientMessageId?: string }
+  | { status: "rejected"; error: string }
+  | { status: "resolved"; decision?: AgentPermissionResponse["behavior"] }
+  | { status: "expired" };
+
+interface TopicControlAccessState {
+  access?: TopicControlAccess;
+  announcedAccess?: TopicControlAccess;
+  revision: number;
+  pending: Set<AbortController>;
+}
+
+const TOPIC_CONTROL_READ_REQUESTS = new Set<TopicControlRequestType>([
+  "workspace.topic.control.list.request",
+  "workspace.topic.control.target.resolve.request",
+  "workspace.topic.control.evidence.get.request",
+]);
+
+function topicControlScopeKey(scope: TopicControlSubscriptionScope): string {
+  return JSON.stringify([scope.workspaceId, scope.mainAgentId]);
+}
+
+function topicControlPermissionKey(address: TopicControlPermissionAddress): string {
+  return JSON.stringify([address.targetServerId, address.targetAgentId, address.sourceRequestId]);
+}
+
 type WorkbenchRequest = Extract<
   SessionInboundMessage,
   {
@@ -1639,6 +1706,18 @@ export class DaemonClient {
     },
     failed: (error) => this.logger.error({ err: error }, "Subscription failed"),
   });
+  private readonly topicControlAccess = new Map<string, TopicControlAccessState>();
+  private readonly topicPermissionScopes = new Map<string, string>();
+  private readonly directTopicPermissionRequests = new Map<string, AbortController>();
+  private readonly topicPermissionSubmissions = new Map<string, string>();
+  private readonly topicPermissionResponses = new Map<
+    string,
+    TopicControlPermissionResponseState
+  >();
+  private readonly topicPermissionListeners = new Map<
+    string,
+    Set<(state: TopicControlPermissionResponseState | null) => void>
+  >();
   private transport: DaemonTransport | null = null;
   private chunkedTransport: ChunkedTransport | null = null;
   private helloAuth: HelloAuth;
@@ -2594,11 +2673,13 @@ export class DaemonClient {
     requestId: string;
     message: SessionInboundMessage;
     timeout?: number;
+    signal?: AbortSignal;
     select: (msg: SessionOutboundMessage) => T | null;
     options?: { skipQueue?: boolean };
     /** Sends the request in another form, such as a binary frame; defaults to `message`. */
     transmit?: () => Promise<void>;
   }): Promise<T> {
+    params.signal?.throwIfAborted();
     const wire = this.owned.prepareRequest(params.message);
     const timeout = params.timeout ?? DEFAULT_SESSION_RPC_TIMEOUT_MS;
     const { promise, cancel } = this.waitForWithCancel<RpcWaitResult<T>>(
@@ -2625,6 +2706,8 @@ export class DaemonClient {
       { ...params.options, requestId: params.requestId, requestType: params.message.type },
     );
 
+    const abort = () => cancel(params.signal?.reason ?? new Error("Request aborted"));
+    params.signal?.addEventListener("abort", abort, { once: true });
     // The response deadline still applies while the transport waits for drain.
     void promise.catch(() => undefined);
     try {
@@ -2639,6 +2722,7 @@ export class DaemonClient {
       cancel(err);
       throw err;
     } finally {
+      params.signal?.removeEventListener("abort", abort);
       await wire.finish();
     }
   }
@@ -2650,6 +2734,7 @@ export class DaemonClient {
     requestId: string;
     message: SessionInboundMessage;
     timeout?: number;
+    signal?: AbortSignal;
     responseType: TResponseType;
     options?: { skipQueue?: boolean };
     selectPayload?: (payload: CorrelatedResponsePayload<TResponseType>) => TResult | null;
@@ -2659,6 +2744,7 @@ export class DaemonClient {
       requestId: params.requestId,
       message: params.message,
       timeout: params.timeout,
+      signal: params.signal,
       options: params.options,
       ...(params.transmit ? { transmit: params.transmit } : {}),
       select: (msg) => {
@@ -2686,6 +2772,7 @@ export class DaemonClient {
     message: { type: SessionInboundMessage["type"] } & Record<string, unknown>;
     responseType: TResponseType;
     timeout?: number;
+    signal?: AbortSignal;
     selectPayload?: (payload: CorrelatedResponsePayload<TResponseType>) => TResult | null;
   }): Promise<TResult> {
     const resolvedRequestId = this.createRequestId(params.requestId);
@@ -2698,6 +2785,7 @@ export class DaemonClient {
       message,
       responseType: params.responseType,
       timeout: params.timeout,
+      signal: params.signal,
       options: { skipQueue: true },
       ...(params.selectPayload ? { selectPayload: params.selectPayload } : {}),
     });
@@ -3679,6 +3767,370 @@ export class DaemonClient {
       "workspace.setup.subscribe.response",
       { type: "workspace.setup.subscribe.request", workspaceId },
       options,
+    );
+  }
+
+  supportsWorkspaceTopicControl(): boolean {
+    return (
+      this.isConnected &&
+      this.lastServerInfoMessage?.features?.workspaceTopicControlV1 === true &&
+      this.config.capabilities?.[CLIENT_CAPS.workspaceTopicControlV1] !== false
+    );
+  }
+
+  private requireWorkspaceTopicControl(): void {
+    if (!this.isConnected) throw this.unavailableError();
+    if (!this.supportsWorkspaceTopicControl()) {
+      throw new Error("Update the host to use workspace topic control");
+    }
+  }
+
+  private topicControlAccessError(): Error {
+    return Object.assign(new Error("Workspace topic control access changed"), {
+      code: "access_denied",
+    });
+  }
+
+  private assertTopicControlAccess(scopeKey: string, write: boolean): void {
+    const access = this.topicControlAccess.get(scopeKey)?.access;
+    if (access === "none" || (write && access === "read_only")) {
+      throw this.topicControlAccessError();
+    }
+  }
+
+  private getTopicControlAccessState(scopeKey: string): TopicControlAccessState {
+    let state = this.topicControlAccess.get(scopeKey);
+    if (!state) {
+      state = { revision: 0, pending: new Set() };
+      this.topicControlAccess.set(scopeKey, state);
+    }
+    return state;
+  }
+
+  private async withTopicControlAccess<T>(
+    scopeKey: string,
+    write: boolean,
+    send: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    this.assertTopicControlAccess(scopeKey, write);
+    const state = this.getTopicControlAccessState(scopeKey);
+    const controller = new AbortController();
+    state.pending.add(controller);
+    try {
+      const result = await send(controller.signal);
+      controller.signal.throwIfAborted();
+      return result;
+    } finally {
+      state.pending.delete(controller);
+      if (!state.access && !state.pending.size && this.topicControlAccess.get(scopeKey) === state) {
+        this.topicControlAccess.delete(scopeKey);
+      }
+    }
+  }
+
+  private updateTopicControlAccess(scopeKey: string, access: TopicControlAccess): void {
+    const state = this.getTopicControlAccessState(scopeKey);
+    if (state.access === access) return;
+    state.access = access;
+    for (const controller of state.pending) controller.abort(this.topicControlAccessError());
+    for (const [key, permissionScope] of this.topicPermissionScopes) {
+      if (permissionScope !== scopeKey) continue;
+      if (access !== "write") {
+        this.directTopicPermissionRequests.get(key)?.abort(this.topicControlAccessError());
+      }
+      if (this.topicPermissionResponses.has(key)) this.publishTopicPermissionResponse(key);
+    }
+  }
+
+  private async sendTopicControlRequest<
+    T extends TopicControlRequestType,
+    R extends TopicControlResponseType<T>,
+  >(
+    type: T,
+    { requestId, ...options }: TopicControlRequestOptions<T>,
+    responseType: R,
+    selectPayload?: (
+      payload: TopicControlResponsePayload<R>,
+    ) => TopicControlResponsePayload<R> | null,
+  ): Promise<TopicControlResponsePayload<R>> {
+    this.requireWorkspaceTopicControl();
+    const send = (signal?: AbortSignal) =>
+      this.sendCorrelatedSessionRequest({
+        requestId,
+        message: { ...options, type },
+        responseType,
+        selectPayload,
+        signal,
+      });
+    if (type === "workspace.topic.control.subscription.set.request") return send();
+    return this.withTopicControlAccess(
+      topicControlScopeKey(options),
+      !TOPIC_CONTROL_READ_REQUESTS.has(type),
+      send,
+    );
+  }
+
+  listWorkspaceTopicControl(
+    options: TopicControlRequestOptions<"workspace.topic.control.list.request">,
+  ) {
+    return this.sendTopicControlRequest(
+      "workspace.topic.control.list.request",
+      options,
+      "workspace.topic.control.list.response",
+      (payload) => {
+        if (payload.result.status === "ok") {
+          const snapshot = payload.result.snapshot;
+          if (
+            snapshot.workspaceId !== options.workspaceId ||
+            snapshot.mainAgentId !== options.mainAgentId
+          )
+            return null;
+          this.reconcileTopicPermissionSnapshot(snapshot);
+        }
+        return payload;
+      },
+    );
+  }
+
+  resolveWorkspaceTopicControlTarget(
+    options: TopicControlRequestOptions<"workspace.topic.control.target.resolve.request">,
+  ) {
+    return this.sendTopicControlRequest(
+      "workspace.topic.control.target.resolve.request",
+      options,
+      "workspace.topic.control.target.resolve.response",
+    );
+  }
+
+  sendWorkspaceTopicControlInput(
+    options: TopicControlRequestOptions<"workspace.topic.control.input.request">,
+  ) {
+    return this.sendTopicControlRequest(
+      "workspace.topic.control.input.request",
+      options,
+      "workspace.topic.control.input.response",
+    );
+  }
+
+  stopWorkspaceTopicControl(
+    options: TopicControlRequestOptions<"workspace.topic.control.stop.request">,
+  ) {
+    return this.sendTopicControlRequest(
+      "workspace.topic.control.stop.request",
+      options,
+      "workspace.topic.control.stop.response",
+    );
+  }
+
+  withdrawWorkspaceTopicControlInput(
+    options: TopicControlRequestOptions<"workspace.topic.control.withdraw.request">,
+  ) {
+    return this.sendTopicControlRequest(
+      "workspace.topic.control.withdraw.request",
+      options,
+      "workspace.topic.control.withdraw.response",
+    );
+  }
+
+  getWorkspaceTopicControlEvidence(
+    options: TopicControlRequestOptions<"workspace.topic.control.evidence.get.request">,
+  ) {
+    return this.sendTopicControlRequest(
+      "workspace.topic.control.evidence.get.request",
+      options,
+      "workspace.topic.control.evidence.get.response",
+    );
+  }
+
+  /**
+   * Owns topic updates on this connection. Read listWorkspaceTopicControl after each
+   * snapshot callback, then reconcile updates using snapshotEpoch and revision.
+   * A reconnect registers a fresh ID before delivering a new snapshot callback.
+   */
+  subscribeWorkspaceTopicControl(
+    scope: TopicControlSubscriptionScope,
+    options?: { signal?: AbortSignal },
+  ): OwnedSubscription<TopicControlSubscriptionSnapshot> {
+    const { workspaceId, mainAgentId } = scope;
+    const scopeKey = topicControlScopeKey(scope);
+    const matchesScope = (payload: TopicControlSubscriptionScope) =>
+      payload.workspaceId === workspaceId && payload.mainAgentId === mainAgentId;
+    const changeMembership = async (
+      subscriptionId: string,
+      active: boolean,
+      accept?: (snapshot: TopicControlSubscriptionSnapshot) => void,
+    ) => {
+      let acknowledged: TopicControlSubscriptionSnapshot | undefined;
+      await this.sendTopicControlRequest(
+        "workspace.topic.control.subscription.set.request",
+        { workspaceId, mainAgentId, subscriptionId, active },
+        "workspace.topic.control.subscription.set.response",
+        (value) => {
+          const { result } = value;
+          if (result.status !== "ok") {
+            throw new DaemonRpcError({
+              requestId: value.requestId,
+              requestType: "workspace.topic.control.subscription.set.request",
+              error: result.reason ?? result.status,
+              code: result.status,
+            });
+          }
+          if (
+            result.subscriptionId !== subscriptionId ||
+            result.active !== active ||
+            !matchesScope(result)
+          )
+            return null;
+          acknowledged = result;
+          accept?.(result);
+          return value;
+        },
+      );
+      if (!acknowledged) throw new Error("Topic control subscription was not acknowledged");
+      return acknowledged;
+    };
+    let bootstrapTransport: DaemonTransport | null = null;
+    const resetSource = (transport: DaemonTransport | null) => {
+      if (!transport || transport !== this.transport) return;
+      this.disposeTransport(1001, "Topic control subscription failed");
+      this.scheduleReconnect({ reason: "Topic control subscription failed" });
+    };
+    const withAccess = (snapshot: TopicControlSubscriptionSnapshot) => ({
+      ...snapshot,
+      // COMPAT(topicControlAckAccess): added in v0.17.4, remove once all topic-control hosts report access.
+      access: snapshot.access ?? ("read_only" as const),
+    });
+    let current: ReturnType<typeof withAccess> | undefined;
+    let isolated = false;
+    let reauthorize: Promise<void> | undefined;
+    const restoreAccess = (
+      source: SubscriptionSource<TopicControlSubscriptionSnapshot>,
+      retry = true,
+    ) => {
+      if (!current || !isolated || reauthorize || !source.isCurrent()) return;
+      const state = this.getTopicControlAccessState(scopeKey);
+      if (!state.announcedAccess || state.announcedAccess === "none") return;
+      const revision = state.revision;
+      const subscriptionId = current.subscriptionId;
+      let retryUnavailable = false;
+      const attempt = changeMembership(subscriptionId, true, (result) => {
+        if (!source.isCurrent() || state.revision !== revision) return;
+        current = withAccess(result);
+        isolated = false;
+        this.updateTopicControlAccess(scopeKey, current.access);
+        source.replaceSnapshot(current);
+      })
+        .then(() => undefined)
+        .catch((error) => {
+          if (source.isCurrent() && state.revision === revision) {
+            retryUnavailable =
+              retry && error instanceof DaemonRpcError && error.code === "unavailable";
+            this.logger.debug({ err: error }, "Topic control access restoration failed");
+          }
+        })
+        .finally(() => {
+          if (reauthorize !== attempt) return;
+          reauthorize = undefined;
+          if (state.revision !== revision) restoreAccess(source);
+          else if (retryUnavailable) restoreAccess(source, false);
+        });
+      reauthorize = attempt;
+    };
+    return this.owned.observe(
+      async (accept, source) => {
+        bootstrapTransport = null;
+        this.requireWorkspaceTopicControl();
+        const transport = this.transport;
+        const subscriptionId = this.createRequestId();
+        const revision = this.topicControlAccess.get(scopeKey)?.revision ?? 0;
+        current = undefined;
+        isolated = false;
+        reauthorize = undefined;
+        try {
+          // Attach routing before any update ordered after the acknowledgement can arrive.
+          return await changeMembership(subscriptionId, true, (result) => {
+            if (!source.isCurrent()) {
+              accept(result, false);
+              return;
+            }
+            const state = this.getTopicControlAccessState(scopeKey);
+            const access = state.revision === revision ? withAccess(result).access : state.access;
+            isolated = access === "none";
+            current = { ...result, access: access && access !== "none" ? access : "read_only" };
+            if (!isolated) this.updateTopicControlAccess(scopeKey, current.access);
+            accept(current, !isolated);
+            if (isolated) restoreAccess(source);
+          });
+        } catch (error) {
+          if (!(error instanceof DaemonRpcError)) bootstrapTransport = transport;
+          throw error;
+        }
+      },
+      options?.signal,
+      () => resetSource(bootstrapTransport),
+      {
+        accepts: (message) =>
+          message.type === "workspace.topic.control.updated" &&
+          matchesScope(message.payload) &&
+          message.payload.snapshotEpoch === current?.snapshotEpoch &&
+          (message.payload.change.kind === "access_changed" ||
+            (!isolated && this.topicControlAccess.get(scopeKey)?.access !== "none")),
+        // A new observer reads from the current acknowledgement. Do not replay updates
+        // from a previous access level or restart registration due to a stale update queue.
+        bufferUpdates: false,
+        replaySnapshot: (snapshot) => {
+          const access = this.topicControlAccess.get(scopeKey)?.access;
+          if (isolated || !access || access === "none") return undefined;
+          return { ...snapshot, access };
+        },
+        onUpdate: (message, source) => {
+          if (message.type !== "workspace.topic.control.updated" || !current) return false;
+          const { change, revision } = message.payload;
+          if (change.kind !== "access_changed") return true;
+          const state = this.getTopicControlAccessState(scopeKey);
+          if (state.announcedAccess !== change.access) {
+            state.announcedAccess = change.access;
+            state.revision++;
+          }
+          if (change.access === "none") {
+            const wasIsolated = isolated;
+            isolated = true;
+            source.replaceSnapshot();
+            this.updateTopicControlAccess(scopeKey, "none");
+            return !wasIsolated;
+          }
+          if (isolated || state.access === "none") {
+            isolated = true;
+            restoreAccess(source);
+            return false;
+          }
+          const access = change.access;
+          const changed = current.access !== access;
+          current = { ...current, access, revision: Math.max(current.revision, revision) };
+          this.updateTopicControlAccess(scopeKey, access);
+          source.replaceSnapshot(current, false);
+          return changed;
+        },
+        release: async (subscriptionId) => {
+          if (!this.isConnected) return;
+          const transport = this.transport;
+          await reauthorize;
+          if (transport !== this.transport || !this.isConnected) return;
+          try {
+            await changeMembership(subscriptionId, false);
+          } catch (error) {
+            if (transport !== this.transport) return;
+            if (
+              this.topicControlAccess.get(topicControlScopeKey(scope))?.access === "none" &&
+              error instanceof DaemonRpcError &&
+              (error.code === "denied" || error.code === "access_denied")
+            )
+              return;
+            resetSource(transport);
+            throw error;
+          }
+        },
+      },
     );
   }
 
@@ -8027,11 +8479,237 @@ export class DaemonClient {
   // Permissions
   // ============================================================================
 
+  getWorkspaceTopicPermissionResponseState(
+    address: TopicControlPermissionAddress,
+  ): TopicControlPermissionResponseState | null {
+    return this.visibleTopicPermissionResponse(topicControlPermissionKey(address));
+  }
+
+  observeWorkspaceTopicPermissionResponse(
+    address: TopicControlPermissionAddress,
+    listener: (state: TopicControlPermissionResponseState | null) => void,
+  ): () => void {
+    const key = topicControlPermissionKey(address);
+    const listeners = this.topicPermissionListeners.get(key) ?? new Set();
+    this.topicPermissionListeners.set(key, listeners);
+    listeners.add(listener);
+    this.notifyTopicPermissionListener(listener, this.visibleTopicPermissionResponse(key));
+    return () => {
+      listeners.delete(listener);
+      if (!listeners.size) this.topicPermissionListeners.delete(key);
+    };
+  }
+
+  private notifyTopicPermissionListener(
+    listener: (state: TopicControlPermissionResponseState | null) => void,
+    state: TopicControlPermissionResponseState | null,
+  ): void {
+    try {
+      listener(state);
+    } catch (error) {
+      this.logger.error({ err: error }, "Topic permission observer failed");
+    }
+  }
+
+  private setTopicPermissionResponse(
+    key: string,
+    state: TopicControlPermissionResponseState | null,
+  ): void {
+    if (state) this.topicPermissionResponses.set(key, state);
+    else this.topicPermissionResponses.delete(key);
+    if (!state || state.status === "expired" || state.status === "rejected") {
+      this.topicPermissionSubmissions.delete(key);
+    }
+    this.publishTopicPermissionResponse(key);
+  }
+
+  private visibleTopicPermissionResponse(key: string): TopicControlPermissionResponseState | null {
+    const scope = this.topicPermissionScopes.get(key);
+    const access = scope ? this.topicControlAccess.get(scope)?.access : undefined;
+    if (scope && (!this.isConnected || access === "none" || access === "read_only")) return null;
+    return this.topicPermissionResponses.get(key) ?? null;
+  }
+
+  private publishTopicPermissionResponse(key: string): void {
+    const state = this.visibleTopicPermissionResponse(key);
+    for (const listener of this.topicPermissionListeners.get(key) ?? []) {
+      this.notifyTopicPermissionListener(listener, state);
+    }
+  }
+
+  private beginTopicPermissionResponse(
+    key: string,
+    topicSubmission?: { clientMessageId: string; signature: string },
+  ): {
+    previous: TopicControlPermissionResponseState | null;
+    submitting: TopicControlPermissionResponseState;
+  } {
+    const existing = this.topicPermissionResponses.get(key) ?? null;
+    const replay =
+      topicSubmission &&
+      (existing?.status === "unknown" || existing?.status === "resolved") &&
+      this.topicPermissionSubmissions.get(key) === topicSubmission.signature;
+    if (existing && existing.status !== "rejected" && !replay) {
+      const code =
+        existing.status === "submitting"
+          ? "permission_response_in_progress"
+          : `permission_response_${existing.status}`;
+      throw Object.assign(
+        new Error("Check the original permission request before responding again"),
+        { code },
+      );
+    }
+    if (topicSubmission) this.topicPermissionSubmissions.set(key, topicSubmission.signature);
+    const submitting = {
+      status: "submitting",
+      clientMessageId: topicSubmission?.clientMessageId,
+    } as const;
+    this.setTopicPermissionResponse(key, submitting);
+    return { previous: existing, submitting };
+  }
+
+  private finishTopicPermissionResponse(
+    key: string,
+    submitting: TopicControlPermissionResponseState,
+    state: TopicControlPermissionResponseState | null,
+  ): void {
+    if (this.topicPermissionResponses.get(key) === submitting)
+      this.setTopicPermissionResponse(key, state);
+  }
+
+  private topicPermissionFailure(
+    error: unknown,
+    previous: TopicControlPermissionResponseState | null,
+    clientMessageId?: string,
+  ): TopicControlPermissionResponseState | null {
+    if (error instanceof DaemonRpcError) {
+      if (error.code === "permission_response_expired") return { status: "expired" };
+      if (error.code === "permission_response_rejected") {
+        if (previous?.status === "unknown" || previous?.status === "resolved") return previous;
+        return { status: "rejected", error: error.message };
+      }
+      if (error.code === "access_denied") return previous;
+    }
+    if (previous?.status === "unknown" || previous?.status === "resolved") return previous;
+    return { status: "unknown", ...(clientMessageId ? { clientMessageId } : {}) };
+  }
+
+  private reconcileDirectPermissionResolution({
+    agentId,
+    requestId,
+    resolution,
+  }: AgentPermissionResolvedPayload): boolean {
+    if (!this.destinationServerId) return true;
+    const key = topicControlPermissionKey({
+      targetServerId: this.destinationServerId,
+      targetAgentId: agentId,
+      sourceRequestId: requestId,
+    });
+    const scope = this.topicPermissionScopes.get(key);
+    const access = scope ? this.topicControlAccess.get(scope)?.access : undefined;
+    if (access === "none" || access === "read_only") return false;
+    if (this.topicPermissionResponses.has(key) || this.topicPermissionListeners.has(key)) {
+      this.setTopicPermissionResponse(key, { status: "resolved", decision: resolution.behavior });
+    }
+    return true;
+  }
+
+  private reconcileTopicPermissionSnapshot(snapshot: TopicControlSnapshot): void {
+    const scopeKey = topicControlScopeKey(snapshot);
+    const access = this.topicControlAccess.get(scopeKey)?.access;
+    for (const topic of snapshot.topics) {
+      if (topicControlScopeKey(topic.scope) !== scopeKey) continue;
+      for (const permission of topic.permissions) {
+        const key = topicControlPermissionKey({
+          ...permission.turn,
+          sourceRequestId: permission.sourceRequestId,
+        });
+        this.topicPermissionScopes.set(key, scopeKey);
+        if (access === "none" || access === "read_only") continue;
+        const existing = this.topicPermissionResponses.get(key);
+        if (!existing || existing.status === "resolved" || existing.status === "expired") continue;
+        if (permission.state === "resolved") {
+          this.setTopicPermissionResponse(key, {
+            status: "resolved",
+            decision: permission.visibility === "decision" ? permission.decision : undefined,
+          });
+        } else if (permission.state === "expired") {
+          this.setTopicPermissionResponse(key, { status: "expired" });
+        }
+      }
+    }
+  }
+
+  async respondToWorkspaceTopicPermission(
+    options: TopicControlRequestOptions<"workspace.topic.control.permission.respond.request">,
+  ) {
+    this.requireWorkspaceTopicControl();
+    const message = WorkspaceTopicControlPermissionRespondRequestSchema.parse({
+      ...options,
+      type: "workspace.topic.control.permission.respond.request",
+      requestId: this.createRequestId(options.requestId),
+    });
+    const key = topicControlPermissionKey(message);
+    const scopeKey = topicControlScopeKey(message);
+    this.assertTopicControlAccess(scopeKey, true);
+    this.topicPermissionScopes.set(key, scopeKey);
+    // The destination host is the only authority able to reconcile an uncertain result.
+    const { requestId, ...submission } = message;
+    const { previous, submitting } = this.beginTopicPermissionResponse(key, {
+      clientMessageId: message.clientMessageId,
+      signature: JSON.stringify(submission),
+    });
+    try {
+      const payload = await this.sendTopicControlRequest(
+        message.type,
+        { ...submission, requestId },
+        "workspace.topic.control.permission.respond.response",
+      );
+      const { result } = payload;
+      this.assertTopicControlAccess(scopeKey, true);
+      if (result.status === "applied" || result.status === "already_resolved") {
+        this.finishTopicPermissionResponse(key, submitting, {
+          status: "resolved",
+          decision: result.decision,
+        });
+      } else if (result.status === "unknown") {
+        this.finishTopicPermissionResponse(
+          key,
+          submitting,
+          previous?.status === "unknown" || previous?.status === "resolved"
+            ? previous
+            : { status: "unknown", clientMessageId: message.clientMessageId },
+        );
+      } else {
+        this.finishTopicPermissionResponse(key, submitting, previous);
+      }
+      return payload;
+    } catch (error) {
+      this.finishTopicPermissionResponse(
+        key,
+        submitting,
+        this.topicPermissionFailure(error, previous, message.clientMessageId),
+      );
+      throw error;
+    }
+  }
+
   async respondToPermission(
     agentId: string,
     requestId: string,
     response: AgentPermissionResponse,
   ): Promise<void> {
+    if (this.supportsWorkspaceTopicControl()) {
+      return new Promise<void>((resolve, reject) => {
+        void this.submitDirectPermissionResponse(
+          agentId,
+          requestId,
+          response,
+          15000,
+          resolve,
+        ).catch(reject);
+      });
+    }
     this.sendSessionMessage({
       type: "agent_permission_response",
       agentId,
@@ -8426,30 +9104,90 @@ export class DaemonClient {
     response: AgentPermissionResponse,
     timeout = 15000,
   ): Promise<AgentPermissionResolvedPayload> {
-    const message = SessionInboundMessageSchema.parse({
+    return this.submitDirectPermissionResponse(agentId, requestId, response, timeout);
+  }
+
+  private sendDirectPermissionResponse(
+    message: Extract<SessionInboundMessage, { type: "agent_permission_response" }>,
+    timeout: number,
+    onSent?: () => void,
+    signal?: AbortSignal,
+  ): Promise<AgentPermissionResolvedPayload> {
+    return this.sendRequest({
+      requestId: message.requestId,
+      message,
+      timeout,
+      signal,
+      options: { skipQueue: true },
+      ...(onSent
+        ? {
+            transmit: async () => {
+              await this.sendSessionMessageOrThrow(message);
+              onSent();
+            },
+          }
+        : {}),
+      select: (msg) =>
+        msg.type === "agent_permission_resolved" &&
+        msg.payload.requestId === message.requestId &&
+        msg.payload.agentId === message.agentId
+          ? msg.payload
+          : null,
+    });
+  }
+
+  private async submitDirectPermissionResponse(
+    agentId: string,
+    requestId: string,
+    response: AgentPermissionResponse,
+    timeout: number,
+    onSent?: () => void,
+  ): Promise<AgentPermissionResolvedPayload> {
+    const message = AgentPermissionResponseMessageSchema.parse({
       type: "agent_permission_response",
       agentId,
       requestId,
       response,
     });
-    return this.sendRequest({
-      requestId,
-      message,
-      timeout,
-      options: { skipQueue: true },
-      select: (msg) => {
-        if (msg.type !== "agent_permission_resolved") {
-          return null;
-        }
-        if (msg.payload.requestId !== requestId) {
-          return null;
-        }
-        if (msg.payload.agentId !== agentId) {
-          return null;
-        }
-        return msg.payload;
-      },
+    if (!this.supportsWorkspaceTopicControl() || !this.destinationServerId) {
+      return this.sendDirectPermissionResponse(message, timeout, onSent);
+    }
+    const key = topicControlPermissionKey({
+      targetServerId: this.destinationServerId,
+      targetAgentId: agentId,
+      sourceRequestId: requestId,
     });
+    const scope = this.topicPermissionScopes.get(key);
+    if (scope) this.assertTopicControlAccess(scope, true);
+    const { previous, submitting } = this.beginTopicPermissionResponse(key);
+    const controller = new AbortController();
+    this.directTopicPermissionRequests.set(key, controller);
+    try {
+      if (scope) this.assertTopicControlAccess(scope, true);
+      const result = await this.sendDirectPermissionResponse(
+        message,
+        timeout,
+        onSent,
+        controller.signal,
+      );
+      controller.signal.throwIfAborted();
+      this.finishTopicPermissionResponse(key, submitting, {
+        status: "resolved",
+        decision: result.resolution.behavior,
+      });
+      return result;
+    } catch (error) {
+      this.finishTopicPermissionResponse(
+        key,
+        submitting,
+        this.topicPermissionFailure(error, previous),
+      );
+      throw error;
+    } finally {
+      if (this.directTopicPermissionRequests.get(key) === controller) {
+        this.directTopicPermissionRequests.delete(key);
+      }
+    }
   }
 
   // ============================================================================
@@ -9037,6 +9775,7 @@ export class DaemonClient {
     this.chunkedTransport?.close();
     this.chunkedTransport = null;
     this.owned.disconnected();
+    this.topicControlAccess.clear();
     this.diffStreams.disconnected();
     this.providerSnapshotUpdates.clear();
     this.stopLivenessHeartbeat();
@@ -9435,6 +10174,7 @@ export class DaemonClient {
     }
 
     this.owned.disconnected();
+    this.topicControlAccess.clear();
     this.diffStreams.disconnected();
     this.providerSnapshotUpdates.clear();
 
@@ -9594,6 +10334,15 @@ export class DaemonClient {
       if (this.owned.owns(msg)) this.providerSnapshotUpdates.receive(msg);
       return;
     }
+    if (msg.type === "workspace.topic.control.updated") {
+      if (!this.supportsWorkspaceTopicControl() || !this.owned.owns(msg)) return;
+      this.owned.receive(msg);
+    }
+    if (
+      msg.type === "agent_permission_resolved" &&
+      !this.reconcileDirectPermissionResolution(msg.payload)
+    )
+      return;
     this.deliverSessionMessage(msg);
   }
 
@@ -9665,13 +10414,11 @@ export class DaemonClient {
       }
     }
 
-    if (this.rawMessageListeners.size > 0) {
-      for (const handler of this.rawMessageListeners) {
-        try {
-          handler(consumerMessage);
-        } catch {
-          // no-op
-        }
+    for (const handler of this.rawMessageListeners) {
+      try {
+        handler(consumerMessage);
+      } catch {
+        // no-op
       }
     }
 
@@ -9700,7 +10447,9 @@ export class DaemonClient {
       if (!consumerMessage.payload.subscriptionId) this.creations.receive(consumerMessage.payload);
     }
     this.resolveWaiters(consumerMessage);
-    this.owned.receive(consumerMessage);
+    if (consumerMessage.type !== "workspace.topic.control.updated") {
+      this.owned.receive(consumerMessage);
+    }
   }
 
   private resolveWaiters(msg: SessionOutboundMessage): void {

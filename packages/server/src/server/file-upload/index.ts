@@ -25,6 +25,7 @@ interface PendingUpload {
   id: string;
   source: object;
   owner?: string;
+  assertCurrent?: () => void;
   completed: boolean;
   finished(response: FileUploadResponse | null): void;
   fileName: string;
@@ -57,6 +58,7 @@ export class FileUploadStore {
     source: object = this.defaultSource,
     finished: (response: FileUploadResponse | null) => void = () => {},
     owner?: string,
+    assertCurrent?: () => void,
   ): () => Promise<void> {
     const existingUpload = this.pending.get(source)?.get(request.requestId);
     if (existingUpload) void this.cancel(existingUpload).catch(() => {});
@@ -68,6 +70,7 @@ export class FileUploadStore {
       id,
       source,
       owner,
+      assertCurrent,
       completed: false,
       finished,
       fileName,
@@ -164,6 +167,7 @@ export class FileUploadStore {
     }
 
     try {
+      upload.assertCurrent?.();
       if (frame.opcode === FileTransferOpcode.FileBegin) {
         await this.startWriting(upload);
         return null;
@@ -200,22 +204,32 @@ export class FileUploadStore {
   }
 
   private async completeUpload(upload: PendingUpload): Promise<FileUploadResponse> {
-    this.clearPendingUpload(upload);
     if (upload.receivedBytes !== upload.size) {
-      await this.removeUploadDirectory(upload);
+      await this.removeFailedUpload(upload);
       return buildUploadResponse(
         upload,
         `Upload size mismatch: expected ${upload.size}, received ${upload.receivedBytes}.`,
       );
     }
     const response = buildUploadResponse(upload, null);
+    const assertCurrent = () => {
+      if (this.pending.get(upload.source)?.get(upload.requestId) !== upload)
+        throw new Error("Upload was cancelled.");
+      upload.assertCurrent?.();
+    };
     if (upload.owner !== undefined && response.payload.file) {
-      await writeJsonFileAtomic(this.registrationPath(upload.id), {
-        owner: upload.owner,
-        file: response.payload.file,
-      });
-    }
+      await writeJsonFileAtomic(
+        this.registrationPath(upload.id),
+        {
+          owner: upload.owner,
+          file: response.payload.file,
+        },
+        undefined,
+        assertCurrent,
+      );
+    } else assertCurrent();
     upload.completed = true;
+    this.clearPendingUpload(upload);
     return response;
   }
 

@@ -1,5 +1,17 @@
+import {
+  matchTopicControl,
+  topicWriteGuard,
+  useTopicControlObservation,
+  type UnlocatedPermission,
+  type WatchUnlocatedPermission,
+} from "@/agent-stream/topic-card/topic-control-observation";
+import {
+  useVerifiedTopicRoute,
+  type ResolvedTopicRoute,
+} from "@/agent-stream/topic-card/topic-control-actions";
+import { buildTopicControlSelectionKey } from "@/stores/topic-stream-view-store";
 import { resolveQuotedTopicRoutingTarget, type QueuedTopicReply } from "@/composer/actions";
-import { getHostRuntimeStore } from "@/runtime/host-runtime";
+import { getHostRuntimeStore, isHostRuntimeConnected } from "@/runtime/host-runtime";
 import { Button } from "@/components/ui/button";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
@@ -14,6 +26,8 @@ import {
   useTopicStreamToolbarInPane,
   useTopicStreamMode,
 } from "@/agent-stream/topic-card/topic-stream-mode-control";
+import { AdaptiveModalSheet } from "@/components/adaptive-modal-sheet";
+import { openSubagentFromTopic } from "@/subagents/open-from-topic";
 import { PaneContentToolbar } from "@/components/ui/pane-content-toolbar";
 import {
   buildTopicAgentKey,
@@ -37,6 +51,7 @@ import React, {
   type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -47,6 +62,7 @@ import { StyleSheet as RNStyleSheet, Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import invariant from "tiny-invariant";
 import { shallow, useShallow } from "zustand/shallow";
+import { create } from "zustand";
 import { useStoreWithEqualityFn } from "zustand/traditional";
 import { useAgentStreamTail } from "@/agent-stream/use-agent-stream-tail";
 import {
@@ -442,6 +458,13 @@ export function AgentConversationPanel() {
         isPaneFocused={isInteractive}
         onOpenWorkspaceFile={openFileInWorkspace}
       />
+      {target.kind === "agent" ? (
+        <OriginalPermissionSheet
+          serverId={serverId}
+          agentId={target.agentId}
+          active={isInteractive}
+        />
+      ) : null}
     </RetainedChatContent>
   );
 }
@@ -1840,6 +1863,139 @@ function resolveAgentTrackClearances(
   };
 }
 
+// The navigation target carries the request identity alongside the existing agent tab route.
+interface OriginalPermissionTarget {
+  permission: UnlocatedPermission;
+  close: () => void;
+}
+
+const useOriginalPermissionTarget = create<{
+  target: OriginalPermissionTarget | null;
+  verified: boolean;
+}>(() => ({ target: null, verified: false }));
+
+function selectOriginalPermission(
+  sourceServerId: string,
+  permission: UnlocatedPermission,
+  watch: WatchUnlocatedPermission,
+) {
+  const selection = useOriginalPermissionTarget;
+  const runtime = getHostRuntimeStore();
+  const source = runtime.getSnapshot(sourceServerId);
+  if (!source?.client || !isHostRuntimeConnected(source)) return false;
+  const target: OriginalPermissionTarget = { permission, close };
+  const release = watch(permission, (status) => {
+    if (selection.getState().target !== target) return;
+    if (status === "invalid") close();
+    else selection.setState({ verified: status === "verified" });
+  });
+  if (!release) return false;
+  const unsubscribe = runtime.subscribe(sourceServerId, () => {
+    const current = runtime.getSnapshot(sourceServerId);
+    if (
+      !isHostRuntimeConnected(current) ||
+      current?.client !== source.client ||
+      current.connectionEpoch !== source.connectionEpoch ||
+      current.clientGeneration !== source.clientGeneration
+    )
+      close();
+  });
+  selection.getState().target?.close();
+  selection.setState({ target, verified: true });
+  return true;
+
+  function close() {
+    release?.();
+    unsubscribe();
+    if (selection.getState().target === target)
+      selection.setState({ target: null, verified: false });
+  }
+}
+
+function OriginalPermissionSheet({
+  serverId,
+  agentId,
+  active,
+}: {
+  serverId: string;
+  agentId: string;
+  active: boolean;
+}) {
+  const { t } = useTranslation();
+  const target = useOriginalPermissionTarget((state) =>
+    state.target?.permission.targetServerId === serverId &&
+    state.target.permission.targetAgentId === agentId
+      ? state.target
+      : null,
+  );
+  const verified = useOriginalPermissionTarget((state) => state.verified);
+  const request = useSessionStore((state) => {
+    if (!target) return undefined;
+    for (const permission of state.sessions[serverId]?.pendingPermissions?.values() ?? []) {
+      if (
+        permission.agentId === agentId &&
+        permission.request.id === target.permission.sourceRequestId
+      ) {
+        return permission;
+      }
+    }
+    return undefined;
+  });
+  const client = useHostRuntimeClient(serverId);
+  const connected = useHostRuntimeIsConnected(serverId);
+  const address = target?.permission;
+  const subscribeResponse = useCallback(
+    (notify: () => void) =>
+      client && address
+        ? client.observeWorkspaceTopicPermissionResponse(address, notify)
+        : () => {},
+    [address, client],
+  );
+  const readResponse = useCallback(
+    () => (client && address ? client.getWorkspaceTopicPermissionResponseState(address) : null),
+    [address, client],
+  );
+  const response = useSyncExternalStore(subscribeResponse, readResponse);
+  const knownRequest = useRef<OriginalPermissionTarget | null>(null);
+  useLayoutEffect(() => {
+    if (!target) return;
+    if (request) knownRequest.current = target;
+    if (
+      (!request && knownRequest.current === target) ||
+      response?.status === "resolved" ||
+      response?.status === "expired"
+    )
+      target.close();
+  }, [request, response, target]);
+  useLayoutEffect(() => {
+    if (!active || !target) return;
+    if (!connected || !client) {
+      target.close();
+      return;
+    }
+    return target.close;
+  }, [active, client, connected, target]);
+  const header = useMemo(
+    () => ({ title: address?.sourceRequestId ?? "" }),
+    [address?.sourceRequestId],
+  );
+  if (!active || !target || !verified || !connected) return null;
+  return (
+    <AdaptiveModalSheet
+      visible
+      onClose={target.close}
+      header={header}
+      testID="topic-original-permission"
+    >
+      {request && client ? (
+        renderPendingPermissionsNode({ pendingPermissions: [request], client })
+      ) : (
+        <Text>{t("topicWorkbench.control.originalPermissionUnavailable")}</Text>
+      )}
+    </AdaptiveModalSheet>
+  );
+}
+
 const AgentStreamSection = memo(function AgentStreamSection({
   isSubagent,
   useTopicCards = false,
@@ -1883,6 +2039,21 @@ const AgentStreamSection = memo(function AgentStreamSection({
   onOpenWorkspaceFile?: (request: WorkspaceFileOpenRequest) => void;
   onFocusCompactComposer?: () => void;
 }) {
+  const { tabId } = usePaneContext();
+  const handleOpenOriginalPermission = useCallback(
+    (target: UnlocatedPermission, watch: WatchUnlocatedPermission) => {
+      if (!workspaceId || !selectOriginalPermission(serverId, target, watch)) return;
+      openSubagentFromTopic({
+        serverId,
+        workspaceId,
+        targetServerId: target.targetServerId,
+        targetAgentId: target.targetAgentId,
+        parentTabId: tabId,
+        location: "side",
+      });
+    },
+    [serverId, tabId, workspaceId],
+  );
   const streamItemsRaw = useAgentStreamTail(serverId, agentId);
   const streamHeadRaw = useSessionStore((state) =>
     useTopicCards && agentId ? state.sessions[serverId]?.agentStreamHead.get(agentId) : undefined,
@@ -1931,6 +2102,11 @@ const AgentStreamSection = memo(function AgentStreamSection({
     }
     return new Map(pendingPermissionList.map((permission) => [permission.key, permission]));
   }, [pendingPermissionList]);
+  const renderOriginalPermissions = useCallback(
+    (permissions: readonly PendingPermission[]) =>
+      renderPendingPermissionsNode({ pendingPermissions: permissions, client: permissionClient }),
+    [permissionClient],
+  );
   // A draft's timeline exists only while its first prompt creates the agent. The created agent's
   // timeline then replaces this input in the same mounted view.
   const draftTimeline = useDraftTimeline({ serverId, draft });
@@ -1966,10 +2142,8 @@ const AgentStreamSection = memo(function AgentStreamSection({
           streamItems={streamItems}
           streamHead={streamHeadRaw ?? EMPTY_STREAM_ITEMS}
           pendingPermissions={pendingPermissionList}
-          pendingPermissionsNode={renderPendingPermissionsNode({
-            pendingPermissions: pendingPermissionList,
-            client: permissionClient,
-          })}
+          renderOriginalPermissions={renderOriginalPermissions}
+          onOpenOriginalPermission={handleOpenOriginalPermission}
           isTurnActive={turnPresentation.isActive}
           isPaneFocused={isPaneFocused}
           bottomClearance={bottomOverlayTailClearance}
@@ -2259,6 +2433,7 @@ function ActiveAgentComposer({
   const {
     activeReplyTopic,
     quotedReplyTopic,
+    canEditTopicReply,
     topicDraftKey,
     ordinaryDraftKey,
     submittingTopicDraftKey,
@@ -2266,6 +2441,7 @@ function ActiveAgentComposer({
     recoveredTopicDecisions,
     handleOpenRecoveredDecision,
     handleToggleReplyRouteMode,
+    topicControlRecipient,
     handleCancelReplyTopic,
     handleSubmitTopicReply,
     handleSubmitQuotedTopicReply,
@@ -2295,74 +2471,145 @@ function ActiveAgentComposer({
         agentId={agentId}
         hidden={isComposerFullscreen || hidePendingInboxBar}
       />
-      {activeReplyTopic && !isComposerFullscreen ? (
-        <CompactTopicReplyContext
-          activeReplyTopic={activeReplyTopic}
-          onToggleRoute={handleToggleReplyRouteMode}
-          onCancel={handleCancelReplyTopic}
-        />
-      ) : null}
-      {!isComposerFullscreen
-        ? recoveredTopicDecisions?.map((recovery) =>
-            recovery.recoveryId !==
-            (activeReplyTopic && getTopicReplyRecoveryId(activeReplyTopic)) ? (
-              <RecoveredDecisionDraft
-                key={recovery.recoveryId}
-                recovery={recovery}
-                onOpen={handleOpenRecoveredDecision}
-              />
-            ) : null,
-          )
-        : null}
-      <DraftComposer
-        key={topicDraftKey ?? agentId}
-        topicDraftKey={topicDraftKey}
-        topicQueue={topicQueue}
-        onDeliverQueuedTopic={sendQueuedTopicReply}
-        agentId={agentId}
-        serverId={serverId}
-        workspaceId={workspaceId}
-        blurOnSubmit={isNative}
-        isPaneFocused={isPaneFocused}
-        textSource={agentInputDraft.textSource}
-        onChangeText={agentInputDraft.editText}
-        textReplacement={agentInputDraft.textReplacement}
-        attachments={agentInputDraft.attachments}
-        attachmentScopeKeys={attachmentScopeKeys}
-        onOpenWorkspaceAttachment={handleOpenWorkspaceAttachment}
-        onChangeAttachments={agentInputDraft.setAttachments}
-        cwd={cwd}
-        clearDraft={agentInputDraft.clear}
-        editingSession={editingSession}
-        autoFocus
-        autoFocusKey={String(agentInputDraft.attachmentFocusRequestId)}
-        isSubmitLoading={
-          isSubmitLoading ||
-          Boolean(
-            (topicDraftKey && submittingTopicDraftKey === topicDraftKey) ||
-            (quotedReplyTopic && submittingTopicDraftKey === ordinaryDraftKey),
-          )
-        }
-        onAttentionInputFocus={onAttentionInputFocus}
-        onAttentionPromptSend={onAttentionPromptSend}
-        onComposerHeightChange={onComposerHeightChange}
-        onMessageSent={onMessageSent}
-        onSubmitMessage={onSubmitMessageOverride}
-        onClientSlashCommand={handleClientSlashCommand}
-        allowSideChat={allowSideChat}
-        isCompactLayout={isCompactComposerLayout}
+      <ActiveTopicComposerContext
+        isFullscreen={isComposerFullscreen}
+        activeReplyTopic={activeReplyTopic}
+        quotedReplyTopic={quotedReplyTopic}
+        topicControlRecipient={topicControlRecipient}
+        recoveredTopicDecisions={recoveredTopicDecisions}
+        handleOpenRecoveredDecision={handleOpenRecoveredDecision}
+        handleToggleReplyRouteMode={canEditTopicReply ? handleToggleReplyRouteMode : undefined}
+        handleCancelReplyTopic={handleCancelReplyTopic}
       />
+      {canEditTopicReply ? (
+        <DraftComposer
+          key={topicDraftKey ?? agentId}
+          topicDraftKey={topicDraftKey}
+          topicQueue={topicQueue}
+          onDeliverQueuedTopic={sendQueuedTopicReply}
+          agentId={agentId}
+          serverId={serverId}
+          workspaceId={workspaceId}
+          blurOnSubmit={isNative}
+          isPaneFocused={isPaneFocused}
+          textSource={agentInputDraft.textSource}
+          onChangeText={agentInputDraft.editText}
+          textReplacement={agentInputDraft.textReplacement}
+          attachments={agentInputDraft.attachments}
+          attachmentScopeKeys={attachmentScopeKeys}
+          onOpenWorkspaceAttachment={handleOpenWorkspaceAttachment}
+          onChangeAttachments={agentInputDraft.setAttachments}
+          cwd={cwd}
+          clearDraft={agentInputDraft.clear}
+          editingSession={editingSession}
+          autoFocus
+          autoFocusKey={String(agentInputDraft.attachmentFocusRequestId)}
+          isSubmitLoading={
+            isSubmitLoading ||
+            Boolean(
+              (topicDraftKey && submittingTopicDraftKey === topicDraftKey) ||
+              (quotedReplyTopic && submittingTopicDraftKey === ordinaryDraftKey),
+            )
+          }
+          onAttentionInputFocus={onAttentionInputFocus}
+          onAttentionPromptSend={onAttentionPromptSend}
+          onComposerHeightChange={onComposerHeightChange}
+          onMessageSent={onMessageSent}
+          onSubmitMessage={onSubmitMessageOverride}
+          onClientSlashCommand={handleClientSlashCommand}
+          allowSideChat={allowSideChat}
+          isCompactLayout={isCompactComposerLayout}
+        />
+      ) : (
+        <Text style={styles.topicReplyContextText} accessibilityLiveRegion="polite">
+          {t("topicWorkbench.control.writeUnavailable")}
+        </Text>
+      )}
     </View>
   );
 }
 
+function ActiveTopicComposerContext({
+  isFullscreen,
+  activeReplyTopic,
+  quotedReplyTopic,
+  topicControlRecipient,
+  recoveredTopicDecisions,
+  handleOpenRecoveredDecision,
+  handleToggleReplyRouteMode,
+  handleCancelReplyTopic,
+}: Pick<
+  ReturnType<typeof useActiveTopicComposer>,
+  | "activeReplyTopic"
+  | "quotedReplyTopic"
+  | "topicControlRecipient"
+  | "recoveredTopicDecisions"
+  | "handleOpenRecoveredDecision"
+  | "handleCancelReplyTopic"
+> & { isFullscreen: boolean; handleToggleReplyRouteMode?: () => void }) {
+  const { t } = useTranslation();
+  if (isFullscreen) return null;
+  return (
+    <>
+      {activeReplyTopic ? (
+        <CompactTopicReplyContext
+          activeReplyTopic={activeReplyTopic}
+          onToggleRoute={handleToggleReplyRouteMode}
+          verifiedRecipient={topicControlRecipient}
+          onCancel={handleCancelReplyTopic}
+        />
+      ) : null}
+      {!activeReplyTopic && quotedReplyTopic && topicControlRecipient !== undefined ? (
+        <View style={styles.topicReplyContextRail}>
+          <Text style={styles.topicReplyContextText} numberOfLines={1}>
+            {topicControlRecipient
+              ? t("topicWorkbench.control.sourceRecipient", {
+                  agent: topicControlRecipient.recipient.targetAgentId,
+                  host: topicControlRecipient.recipient.targetServerId,
+                })
+              : t("topicWorkbench.control.recipientUnavailable")}
+          </Text>
+        </View>
+      ) : null}
+      {recoveredTopicDecisions?.map((recovery) =>
+        recovery.recoveryId !== (activeReplyTopic && getTopicReplyRecoveryId(activeReplyTopic)) ? (
+          <RecoveredDecisionDraft
+            key={recovery.recoveryId}
+            recovery={recovery}
+            onOpen={handleOpenRecoveredDecision}
+          />
+        ) : null,
+      )}
+    </>
+  );
+}
+
+function compactReplyRecipientLabel(
+  t: ReturnType<typeof useTranslation>["t"],
+  target: ActiveTopicReplyTarget,
+  recipient?: ResolvedTopicRoute | null,
+) {
+  if (target.routeMode === "main") return t("topicWorkbench.topicStream.replyToMain");
+  if (recipient === null) return t("topicWorkbench.control.recipientUnavailable");
+  if (recipient)
+    return t("topicWorkbench.control.sourceRecipient", {
+      agent: recipient.recipient.targetAgentId,
+      host: recipient.recipient.targetServerId,
+    });
+  return t("topicWorkbench.topicStream.replyToLead", {
+    name: target.leadTitle || t("topicWorkbench.topicStream.leadFallbackName"),
+  });
+}
+
 function CompactTopicReplyContext({
   activeReplyTopic,
+  verifiedRecipient,
   onToggleRoute,
   onCancel,
 }: {
   activeReplyTopic: ActiveTopicReplyTarget;
-  onToggleRoute: () => void;
+  verifiedRecipient?: ResolvedTopicRoute | null;
+  onToggleRoute?: () => void;
   onCancel: () => void;
 }) {
   const { t } = useTranslation();
@@ -2381,7 +2628,9 @@ function CompactTopicReplyContext({
                 preview: activeReplyTopic.promptPreview || activeReplyTopic.topicKey,
               })}
         </Text>
-        {activeReplyTopic.leadAgentId && !activeReplyTopic.decisionContext ? (
+        {onToggleRoute &&
+        (activeReplyTopic.leadAgentId || verifiedRecipient !== undefined) &&
+        !activeReplyTopic.decisionContext ? (
           <PressHighlight
             accessibilityRole="button"
             onPress={onToggleRoute}
@@ -2389,13 +2638,7 @@ function CompactTopicReplyContext({
             testID="compact-topic-reply-route-toggle"
           >
             <Text style={styles.topicReplyRouteText}>
-              {activeReplyTopic.routeMode === "main"
-                ? t("topicWorkbench.topicStream.replyToMain")
-                : t("topicWorkbench.topicStream.replyToLead", {
-                    name:
-                      activeReplyTopic.leadTitle ||
-                      t("topicWorkbench.topicStream.leadFallbackName"),
-                  })}
+              {compactReplyRecipientLabel(t, activeReplyTopic, verifiedRecipient)}
             </Text>
           </PressHighlight>
         ) : null}
@@ -2455,6 +2698,71 @@ function RecoveredDecisionDraft({
   );
 }
 
+function useTopicComposerAuthority({
+  serverId,
+  workspaceId,
+  agentId,
+  controlTarget,
+  hasRecoveredDrafts,
+}: {
+  serverId: string;
+  workspaceId: string;
+  agentId: string;
+  controlTarget: ActiveTopicReplyTarget | null;
+  hasRecoveredDrafts: boolean;
+}) {
+  const supportsTopicControl = useHostFeature(serverId, "workspaceTopicControlV1");
+  const topicControlClient = useHostRuntimeClient(serverId);
+  const topicControlOnline = useHostRuntimeIsConnected(serverId);
+  const controlTopicKey = controlTarget?.topicKey;
+  const explicitDelegationId = useTopicStreamViewStore((state) =>
+    controlTopicKey
+      ? state.explicitControlRecipientByTopic[
+          buildTopicControlSelectionKey({
+            serverId,
+            workspaceId,
+            mainAgentId: agentId,
+            topicKey: controlTopicKey,
+          })
+        ]
+      : undefined,
+  );
+  const { view: topicAuthority } = useTopicControlObservation(
+    topicControlClient,
+    workspaceId,
+    agentId,
+    supportsTopicControl && topicControlOnline && Boolean(controlTopicKey || hasRecoveredDrafts),
+  );
+  const topics = topicAuthority?.topics ?? null;
+  const controlView = controlTarget ? matchTopicControl(topics, controlTarget) : undefined;
+  const canWrite = useMemo(
+    () => topicWriteGuard(supportsTopicControl, topicAuthority, controlView),
+    [controlView, supportsTopicControl, topicAuthority],
+  );
+  const canEditTopicReply = !controlTarget || canWrite();
+  const verifiedTopicRoute = useVerifiedTopicRoute(
+    topicControlClient,
+    controlView?.scope ?? null,
+    Boolean(controlTarget && !controlTarget.decisionContext && canEditTopicReply),
+    explicitDelegationId,
+    controlView?.revision,
+    controlView,
+  );
+  const topicControlRecipient = supportsTopicControl ? verifiedTopicRoute : undefined;
+  const controlRoute = useMemo(
+    () => (supportsTopicControl ? { route: verifiedTopicRoute, explicitDelegationId } : undefined),
+    [explicitDelegationId, supportsTopicControl, verifiedTopicRoute],
+  );
+  return {
+    canWrite,
+    canEditTopicReply,
+    controlView,
+    topicAuthority,
+    controlRoute,
+    topicControlRecipient,
+  };
+}
+
 function useActiveTopicComposer({
   serverId,
   workspaceId,
@@ -2498,6 +2806,25 @@ function useActiveTopicComposer({
     supportsTopicThreads,
     workspaceId,
   ]);
+  const recoveryScope = buildDecisionRecoveryScope(serverId, workspaceId, agentId);
+  const recoveredTopicDecisions = useDecisionRecoveryStore((state) => state.byScope[recoveryScope]);
+  const controlTarget = activeReplyTopic ?? quotedReplyTopic;
+  const {
+    canWrite,
+    canEditTopicReply,
+    controlView,
+    topicAuthority,
+    controlRoute,
+    topicControlRecipient,
+  } = useTopicComposerAuthority({
+    serverId,
+    workspaceId,
+    agentId,
+    controlTarget,
+    hasRecoveredDrafts: Boolean(recoveredTopicDecisions?.length),
+  });
+  const supportsTopicControl = controlRoute !== undefined;
+  const authoritySignal = topicAuthority?.signal;
   const setActiveReplyTopic = useTopicStreamViewStore((state) => state.setActiveReplyTopic);
   const clearActiveReplyTopicIfMatches = useTopicStreamViewStore(
     (state) => state.clearActiveReplyTopicIfMatches,
@@ -2506,13 +2833,22 @@ function useActiveTopicComposer({
   const topicDraftKey = activeReplyTopic
     ? resolveReplyComposerDraftKey({ serverId, workspaceId, agentId, target: activeReplyTopic })
     : undefined;
-  const recoveryScope = buildDecisionRecoveryScope(serverId, workspaceId, agentId);
-  const recoveredTopicDecisions = useDecisionRecoveryStore((state) => state.byScope[recoveryScope]);
+  const canOpenRecovered = useCallback(
+    (target: RecoveredTopicReplyTarget) =>
+      topicWriteGuard(
+        supportsTopicControl,
+        topicAuthority,
+        matchTopicControl(topicAuthority?.topics ?? null, target),
+      )(),
+    [supportsTopicControl, topicAuthority],
+  );
   const handleOpenRecoveredDecision = useCallback(
     (recovery: RecoveredTopicReplyTarget) => {
-      if (!isHandoffInputLocked(serverId, agentId)) setActiveReplyTopic(topicAgentKey, recovery);
+      if (canOpenRecovered(recovery) && !isHandoffInputLocked(serverId, agentId)) {
+        setActiveReplyTopic(topicAgentKey, recovery);
+      }
     },
-    [agentId, serverId, setActiveReplyTopic, topicAgentKey],
+    [agentId, canOpenRecovered, serverId, setActiveReplyTopic, topicAgentKey],
   );
   const [submittingTopicDraftKey, setSubmittingTopicDraftKey] = useState<string>();
   const refreshActiveDecisionContext = useTopicStreamViewStore(
@@ -2522,9 +2858,9 @@ function useActiveTopicComposer({
     setActiveReplyTopic(topicAgentKey, null);
   }, [setActiveReplyTopic, topicAgentKey]);
   const handleToggleReplyRouteMode = useCallback(() => {
-    if (!activeReplyTopic) return;
+    if (!activeReplyTopic || !canWrite()) return;
     setActiveReplyRouteMode(topicAgentKey, activeReplyTopic.routeMode === "main" ? "auto" : "main");
-  }, [activeReplyTopic, setActiveReplyRouteMode, topicAgentKey]);
+  }, [activeReplyTopic, canWrite, setActiveReplyRouteMode, topicAgentKey]);
   const clearSubmittedTarget = useCallback(
     (clientMessageId: string) => {
       if (!activeReplyTopic || !topicDraftKey) return;
@@ -2571,9 +2907,14 @@ function useActiveTopicComposer({
 
   const handleSubmitTopicReply = useCallback(
     async (payload: MessagePayload) => {
+      if (!canWrite()) throw new Error(t("topicWorkbench.control.writeUnavailable"));
       const submittedTarget = activeReplyTopic;
       if (!submittedTarget || !topicDraftKey) throw new Error(t("composer.errors.failedToSend"));
-      const clientMessageId = rememberTopicSubmission(topicDraftKey, submittedTarget, payload);
+      const clientMessageId = rememberTopicSubmission(
+        topicDraftKey,
+        { ...submittedTarget, control: controlRoute },
+        payload,
+      );
       setSubmittingTopicDraftKey(topicDraftKey);
       try {
         const sent = await submitActiveTopicReply({
@@ -2583,6 +2924,7 @@ function useActiveTopicComposer({
           agentId,
           activeReplyTopic: submittedTarget,
           payload,
+          control: controlRoute && { ...controlRoute, signal: authoritySignal, canWrite },
           supportsTopicThreads,
           supportsButlerV1,
           supportsForgeAttachments,
@@ -2618,6 +2960,9 @@ function useActiveTopicComposer({
       }
     },
     [
+      authoritySignal,
+      canWrite,
+      controlRoute,
       activeReplyTopic,
       agentId,
       clearSubmittedTarget,
@@ -2637,14 +2982,25 @@ function useActiveTopicComposer({
 
   const handleSubmitQuotedTopicReply = useCallback(
     async (payload: MessagePayload) => {
+      if (!canWrite()) throw new Error(t("topicWorkbench.control.writeUnavailable"));
       const submittedTarget = resolveQuotedTopicRoutingTarget({
         attachments: payload.attachments,
         activeReplyTopic: null,
       });
-      if (!submittedTarget || !workspaceId) {
+      if (
+        !submittedTarget ||
+        !workspaceId ||
+        (supportsTopicControl &&
+          (!controlView ||
+            matchTopicControl(topicAuthority?.topics ?? null, submittedTarget) !== controlView))
+      ) {
         throw new Error(t("composer.errors.failedToSend"));
       }
-      const clientMessageId = rememberTopicSubmission(ordinaryDraftKey, submittedTarget, payload);
+      const clientMessageId = rememberTopicSubmission(
+        ordinaryDraftKey,
+        { ...submittedTarget, control: controlRoute },
+        payload,
+      );
       setSubmittingTopicDraftKey(ordinaryDraftKey);
       try {
         const sent = await submitActiveTopicReply({
@@ -2654,6 +3010,7 @@ function useActiveTopicComposer({
           agentId,
           activeReplyTopic: submittedTarget,
           payload,
+          control: controlRoute && { ...controlRoute, signal: authoritySignal, canWrite },
           supportsTopicThreads,
           supportsButlerV1,
           supportsForgeAttachments,
@@ -2670,9 +3027,15 @@ function useActiveTopicComposer({
       }
     },
     [
+      authoritySignal,
+      canWrite,
+      controlRoute,
       agentId,
       onErrorToast,
       ordinaryDraftKey,
+      controlView,
+      topicAuthority,
+      supportsTopicControl,
       queryClient,
       serverId,
       supportsButlerV1,
@@ -2687,7 +3050,8 @@ function useActiveTopicComposer({
     if (activeReplyTopic && topicDraftKey) {
       return {
         draftKey: topicDraftKey,
-        target: activeReplyTopic,
+        canWrite,
+        target: controlRoute ? { ...activeReplyTopic, control: controlRoute } : activeReplyTopic,
         onQueued: clearSubmittedTarget,
         onEditOrdinary: (text: string, attachments: AgentInputDraft["attachments"]) => {
           agentInputDraft.replaceText(text);
@@ -2699,7 +3063,8 @@ function useActiveTopicComposer({
     if (quotedReplyTopic) {
       return {
         draftKey: ordinaryDraftKey,
-        target: quotedReplyTopic,
+        canWrite,
+        target: controlRoute ? { ...quotedReplyTopic, control: controlRoute } : quotedReplyTopic,
         onQueued: (clientMessageId: string) => {
           finishTopicSubmission(ordinaryDraftKey, clientMessageId);
         },
@@ -2713,7 +3078,9 @@ function useActiveTopicComposer({
   }, [
     activeReplyTopic,
     agentInputDraft,
+    canWrite,
     clearSubmittedTarget,
+    controlRoute,
     handleCancelReplyTopic,
     ordinaryDraftKey,
     quotedReplyTopic,
@@ -2722,13 +3089,15 @@ function useActiveTopicComposer({
   return {
     activeReplyTopic,
     quotedReplyTopic,
+    canEditTopicReply,
     topicDraftKey,
     ordinaryDraftKey,
     submittingTopicDraftKey,
     topicQueue,
-    recoveredTopicDecisions,
+    recoveredTopicDecisions: recoveredTopicDecisions?.filter(canOpenRecovered),
     handleOpenRecoveredDecision,
     handleToggleReplyRouteMode,
+    topicControlRecipient,
     handleCancelReplyTopic,
     handleSubmitTopicReply,
     handleSubmitQuotedTopicReply,

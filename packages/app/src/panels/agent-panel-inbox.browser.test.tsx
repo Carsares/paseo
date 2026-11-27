@@ -9,7 +9,7 @@ import {
 import type { PendingSubagentInbox, ServerInfoStatusPayload } from "@getpaseo/protocol/messages";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, within } from "@testing-library/dom";
-import { act, type ReactNode } from "react";
+import { act, type ReactNode, useMemo } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { View } from "react-native";
 import { KeyboardProvider } from "react-native-keyboard-controller";
@@ -25,6 +25,7 @@ import {
   TopicStreamModeControl,
   TopicStreamModeHeaderProvider,
 } from "@/agent-stream/topic-card/topic-stream-mode-control";
+import { TOPIC_VIEWPORT_AUTO_READ_MS } from "@/agent-stream/topic-card/use-topic-viewport-read";
 import { CHAT_COLUMN_RAIL_DATASET, ChatColumnRailSurface } from "@/chat-rail";
 import { CommandCenterProvider } from "@/command-center/provider";
 import { ToastProvider } from "@/contexts/toast-context";
@@ -55,6 +56,7 @@ import {
   useTopicStreamViewStore,
 } from "@/stores/topic-stream-view-store";
 import { useSessionStore, type Agent, type WorkspaceDescriptor } from "@/stores/session-store";
+import { collectAllTabs, useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
 import { navigateToWorkspace } from "@/stores/navigation-active-workspace-store";
 import { DEFAULT_CONTENT_MAX_WIDTH } from "@/styles/theme";
 import {
@@ -64,6 +66,7 @@ import {
 import { workspaceTopicReadQueryKey } from "@/topic-read/queries";
 import type { StreamItem } from "@/types/stream";
 import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
+import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
 import { AgentConversationPanel } from "./agent-panel";
 import { PendingSubagentInboxBar } from "./agent-panel-inbox";
 
@@ -232,12 +235,14 @@ function ConversationShell({ children }: { children: ReactNode }) {
 function ConversationPane({
   children,
   paneHost = pane.host,
+  paneValue = paneHost === "sheet" ? sheetPane : pane,
 }: {
   children: ReactNode;
   paneHost?: PaneContextValue["host"];
+  paneValue?: PaneContextValue;
 }) {
   return (
-    <PaneProvider value={paneHost === "sheet" ? sheetPane : pane}>
+    <PaneProvider value={paneValue}>
       <PaneFocusProvider value={paneFocus}>
         <DiffDocumentWorkspaceCacheProvider>
           <SheetPaneHostProvider value={sheetHost}>
@@ -249,6 +254,43 @@ function ConversationPane({
       </PaneFocusProvider>
     </PaneProvider>
   );
+}
+
+const topicWorkspaceKey = buildWorkspaceTabPersistenceKey({
+  serverId,
+  workspaceId: pane.workspaceId,
+});
+
+function OpenedSpecialistPane({ children }: { children: ReactNode }) {
+  const tab = useWorkspaceLayoutStore((state) => {
+    const layout = state.layoutByWorkspace[topicWorkspaceKey!];
+    return (
+      layout &&
+      collectAllTabs(layout.root).find(
+        ({ target }) => target.kind === "agent" && target.agentId !== agentId,
+      )
+    );
+  });
+  const paneValue = useMemo(
+    () => (tab ? { ...pane, tabId: tab.tabId, target: tab.target } : null),
+    [tab],
+  );
+  if (!paneValue) return children;
+  return (
+    <ConversationPane paneValue={paneValue}>
+      <AgentConversationPanel />
+    </ConversationPane>
+  );
+}
+
+function TopicConversationNavigation({
+  showSpecialist,
+  children,
+}: {
+  showSpecialist?: boolean;
+  children: ReactNode;
+}) {
+  return showSpecialist ? <OpenedSpecialistPane>{children}</OpenedSpecialistPane> : children;
 }
 
 function seedRewindWorkspace(
@@ -307,6 +349,8 @@ async function mountTopicConversation(
     paneFallback?: { agentId: string; tabId: string };
     chatOutline?: boolean;
     features?: ServerInfoStatusPayload["features"];
+    sameTopicPrompt?: string;
+    renderOpenedSpecialist?: boolean;
   },
 ) {
   compactTestLayout = width < 600;
@@ -386,7 +430,7 @@ async function mountTopicConversation(
             kind: "user_message" as const,
             id,
             messageId: id,
-            text: `Topic ${id}`,
+            text: options?.sameTopicPrompt ?? `Topic ${id}`,
             timestamp: new Date("2026-04-20T00:00:00.000Z"),
           }))
         : []),
@@ -421,24 +465,26 @@ async function mountTopicConversation(
       <QueryClientProvider client={settings}>
         <ConversationShell>
           <TeamMessageJumpProvider store={createTeamMessageJumpStore()}>
-            <ConversationPane paneHost={options?.paneHost}>
-              <TopicStreamModeHeaderProvider
-                serverId={serverId}
-                workspaceId={options?.headerWorkspaceId ?? pane.workspaceId}
-                agentId={modeInHeader || options?.headerWorkspaceId ? agentId : null}
-                paneFallback={options?.paneFallback}
-              >
-                {modeInHeader ? (
-                  <TopicStreamModeControl
-                    serverId={serverId}
-                    agentId={agentId}
-                    workspaceId={pane.workspaceId}
-                    compact={width < 600}
-                  />
-                ) : null}
-                <AgentConversationPanel />
-              </TopicStreamModeHeaderProvider>
-            </ConversationPane>
+            <TopicConversationNavigation showSpecialist={options?.renderOpenedSpecialist}>
+              <ConversationPane paneHost={options?.paneHost}>
+                <TopicStreamModeHeaderProvider
+                  serverId={serverId}
+                  workspaceId={options?.headerWorkspaceId ?? pane.workspaceId}
+                  agentId={modeInHeader || options?.headerWorkspaceId ? agentId : null}
+                  paneFallback={options?.paneFallback}
+                >
+                  {modeInHeader ? (
+                    <TopicStreamModeControl
+                      serverId={serverId}
+                      agentId={agentId}
+                      workspaceId={pane.workspaceId}
+                      compact={width < 600}
+                    />
+                  ) : null}
+                  <AgentConversationPanel />
+                </TopicStreamModeHeaderProvider>
+              </ConversationPane>
+            </TopicConversationNavigation>
           </TeamMessageJumpProvider>
         </ConversationShell>
       </QueryClientProvider>,
@@ -629,6 +675,17 @@ it("preserves a wide draft when the viewport marks its topic read and the filter
     await userEvent.click(page.getByTestId("topic-inline-reply-trigger-msg:b"));
     const input = page.getByTestId("topic-inline-reply-input-msg:b");
     await input.fill("Draft while reading");
+    const disclosure = page.getByRole("button", { name: "Final conclusions (1)" });
+    const body = page.getByTestId("topic-reply-conclusion-visible-answer");
+    await expect.element(disclosure).toHaveAttribute("aria-expanded", "false");
+    await expect.element(body).not.toBeInTheDocument();
+    await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 100));
+    expect(markRead).not.toHaveBeenCalled();
+
+    await userEvent.click(disclosure);
+    await expect.element(disclosure).toHaveAttribute("aria-expanded", "true");
+    await expect.element(body).toBeVisible();
+    body.element().scrollIntoView({ block: "center" });
     await vi.waitFor(
       () =>
         expect(markRead).toHaveBeenCalledWith(
@@ -704,6 +761,391 @@ it.each([
     );
   },
 );
+
+it.each(["settled", "revoked", "invalidated"] as const)(
+  "opens the 33rd unlocated request after navigation and clears it when %s",
+  async (outcome) => {
+    const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+    const scope = { workspaceId: pane.workspaceId, mainAgentId: agentId };
+    const specialistId = "unlocated-specialist";
+    const requestId = "unlocated-request";
+    const recipient = { targetServerId: serverId, targetAgentId: specialistId };
+    const boundTurn = { ...recipient, turnId: "b-turn", sessionGeneration: "one" };
+    const address = { ...scope, subscriptionId: "scope-sub", snapshotEpoch: "epoch" };
+    let observer!: Parameters<
+      ReturnType<DaemonClient["subscribeWorkspaceTopicControl"]>["subscribe"]
+    >[0];
+    let revision = 1;
+    let waiting = true;
+    const nextPage = Promise.withResolvers<void>();
+    const latePage = Promise.withResolvers<void>();
+    let holdRefresh = false;
+    const release = vi.fn(async () => {});
+    const unsubscribe = vi.fn();
+    const firstPage = Array.from({ length: 32 }, (_, index) => ({
+      ...recipient,
+      sourceRequestId: `page-one-${index + 1}`,
+    }));
+    const snapshot = () =>
+      observer.snapshot({
+        ...address,
+        revision,
+        active: true,
+        status: "ok",
+        access: "write",
+      });
+    vi.spyOn(client, "subscribeWorkspaceTopicControl").mockReturnValue({
+      subscriptionId: address.subscriptionId,
+      ready: new Promise<never>(() => {}),
+      subscribe(listener) {
+        observer = listener;
+        snapshot();
+        return unsubscribe;
+      },
+      release,
+    });
+    const list = vi
+      .spyOn(client, "listWorkspaceTopicControl")
+      .mockImplementation(async ({ cursor }) => {
+        const listedRevision = revision;
+        const listedWaiting = waiting;
+        if (cursor && listedRevision === 1) await nextPage.promise;
+        if (holdRefresh) await latePage.promise;
+        if (outcome === "invalidated" && listedRevision > 1) {
+          return { requestId: "list", result: { status: "denied" } };
+        }
+        return {
+          requestId: "list",
+          result: {
+            status: "ok",
+            snapshot: {
+              ...scope,
+              snapshotEpoch: address.snapshotEpoch,
+              revision: listedRevision,
+              nextCursor: cursor ? null : "offset-32",
+              unlocatedPermissions: cursor
+                ? [
+                    firstPage[0]!,
+                    ...(listedWaiting ? [{ ...recipient, sourceRequestId: requestId }] : []),
+                  ]
+                : firstPage,
+              topics: (cursor ? [] : ["a", "b"]).map((id) => ({
+                scope: { ...scope, topicKey: `msg:${id}`, rootMessageId: id },
+                revision,
+                delegations:
+                  id === "b"
+                    ? [
+                        {
+                          delegationId: "bound-to-b",
+                          recipient,
+                          turn: boundTurn,
+                          state: "waiting_permission",
+                        },
+                      ]
+                    : [],
+                inputs: [],
+                permissions:
+                  id === "b"
+                    ? [
+                        {
+                          visibility: "status_only",
+                          state: "pending",
+                          delegationId: "bound-to-b",
+                          turn: boundTurn,
+                          sourceRequestId: "bound-request",
+                          revision,
+                          requestedAt: "2026-04-20T00:00:00.000Z",
+                        },
+                      ]
+                    : [],
+                milestones: [],
+                reportCoverage: { revision, required: 0, received: 0, reports: [] },
+                acceptance: { state: "not_requested" },
+              })),
+            },
+          },
+        };
+      });
+    const respond = vi.spyOn(client, "respondToPermissionAndWait").mockResolvedValue({
+      agentId: specialistId,
+      requestId,
+      resolution: { behavior: "allow" },
+    });
+    const refresh = (next: boolean, topicKey = "scope:unlocated-permissions") => {
+      waiting = next;
+      observer.update({
+        type: "workspace.topic.control.updated",
+        payload: {
+          ...address,
+          revision: ++revision,
+          topicKey,
+          change: { kind: "refresh" },
+        },
+      });
+    };
+    await mountTopicConversation(client, true, 1000, false, [], false, {
+      features: { workspaceTopicControlV1: true },
+      sameTopicPrompt: "Same first question",
+      renderOpenedSpecialist: true,
+    });
+    await act(async () => {
+      const main = useSessionStore.getState().sessions[serverId]!.agents.get(agentId)!;
+      store.setAgents(
+        serverId,
+        new Map([
+          [agentId, main],
+          [
+            specialistId,
+            { ...main, id: specialistId, labels: { [PARENT_AGENT_ID_LABEL]: agentId } },
+          ],
+        ]),
+      );
+      const requests = [
+        [specialistId, requestId, "Exact original specialist request"],
+        [specialistId, "bound-request", "Other specialist request"],
+        ["other-agent", requestId, "Same request ID on another agent"],
+      ];
+      store.setPendingPermissions(
+        serverId,
+        new Map(
+          requests.map(([owner, id, name]) => {
+            const key = `${owner}:${id}`;
+            return [
+              key,
+              { key, agentId: owner, request: { id, name, kind: "tool", provider: "codex" } },
+            ];
+          }),
+        ),
+      );
+    });
+    const hint = page.getByTestId("topic-unlocated-permissions");
+    const open = hint.getByRole("button", {
+      name: `Open request ${requestId} · ${specialistId} @ ${serverId}`,
+    });
+    const previousLayoutMode = useWorkspaceLayoutStore.getState().layoutMode;
+    act(() => useWorkspaceLayoutStore.getState().setLayoutMode("split-panes"));
+    try {
+      await vi.waitFor(() => expect(list).toHaveBeenCalledWith({ ...scope, cursor: "offset-32" }));
+      await expect.element(hint).not.toBeInTheDocument();
+      await act(async () => nextPage.resolve());
+      await expect.element(open).toBeVisible();
+      expect(
+        view.getByTestId("topic-unlocated-permissions").querySelectorAll("button"),
+      ).toHaveLength(34);
+      const a = view.getByTestId("topic-thread-card-msg:a");
+      const b = view.getByTestId("topic-thread-card-msg:b");
+      expect(within(a).queryByText(/Open request/)).toBeNull();
+      expect(within(b).queryByText(/Open request/)).toBeNull();
+      expect(a.querySelector('[data-testid*="bound-request"]')).toBeNull();
+      expect(b.querySelector('[data-testid*="bound-request"]')).not.toBeNull();
+      await open.click();
+      const openedLayout = useWorkspaceLayoutStore.getState().layoutByWorkspace[topicWorkspaceKey!];
+      expect(
+        openedLayout && collectAllTabs(openedLayout.root).map(({ target }) => target),
+      ).toContainEqual({
+        kind: "agent",
+        agentId: specialistId,
+      });
+      const original = page.getByTestId("topic-original-permission");
+      await expect.element(original.getByText("Exact original specialist request")).toBeVisible();
+      await expect.element(original.getByText("Other specialist request")).not.toBeInTheDocument();
+      await expect
+        .element(original.getByText("Same request ID on another agent"))
+        .not.toBeInTheDocument();
+      await expect.element(page.getByTestId("topic-stream-list")).not.toBeInTheDocument();
+      expect(release).not.toHaveBeenCalled();
+      if (outcome === "settled") {
+        await original.getByTestId("permission-request-accept").click();
+        expect(respond).toHaveBeenCalledExactlyOnceWith(
+          specialistId,
+          requestId,
+          expect.objectContaining({ behavior: "allow" }),
+          15000,
+        );
+        await act(async () => refresh(false));
+      } else if (outcome === "invalidated") {
+        await act(async () => refresh(true));
+      } else {
+        holdRefresh = true;
+        await act(async () => refresh(true, "msg:a"));
+        await expect.element(original.getByText("Exact original specialist request")).toBeVisible();
+        await act(async () =>
+          observer.update({
+            type: "workspace.topic.control.updated",
+            payload: {
+              ...address,
+              revision: ++revision,
+              topicKey: "*",
+              change: { kind: "access_changed", access: "none" },
+            },
+          }),
+        );
+        await act(async () => latePage.resolve());
+      }
+      await expect.element(original).not.toBeInTheDocument();
+      await expect
+        .element(original.getByText("Exact original specialist request"))
+        .not.toBeInTheDocument();
+      expect(release).toHaveBeenCalledExactlyOnceWith();
+      expect(unsubscribe).toHaveBeenCalledExactlyOnceWith();
+    } finally {
+      const layout = useWorkspaceLayoutStore.getState();
+      const workspaceRoot = layout.layoutByWorkspace[topicWorkspaceKey!]?.root;
+      if (workspaceRoot)
+        for (const tab of collectAllTabs(workspaceRoot)) {
+          if (tab.target.kind === "agent" && tab.target.agentId === specialistId) {
+            act(() => layout.closeTab(topicWorkspaceKey!, tab.tabId));
+          }
+        }
+      act(() => layout.setLayoutMode(previousLayoutMode));
+    }
+  },
+);
+
+it("keeps a compact topic draft and attachment while write access is revoked", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  type Listener = Parameters<
+    ReturnType<DaemonClient["subscribeWorkspaceTopicControl"]>["subscribe"]
+  >[0];
+  const listeners = new Map<string, Listener>();
+  let nextId = 0;
+  let revision = 1;
+  const scope = { workspaceId: pane.workspaceId, mainAgentId: agentId };
+  const topicKey = "msg:a";
+  const accessChange = (access: "read_only" | "write", fresh = false) => {
+    revision++;
+    for (const [subscriptionId, listener] of listeners) {
+      const address = { ...scope, subscriptionId, snapshotEpoch: "epoch", revision };
+      if (fresh) listener.snapshot({ ...address, active: true, status: "ok", access });
+      else
+        listener.update({
+          type: "workspace.topic.control.updated",
+          payload: { ...address, topicKey: "*", change: { kind: "access_changed", access } },
+        });
+    }
+  };
+  vi.spyOn(client, "subscribeWorkspaceTopicControl").mockImplementation(() => {
+    const subscriptionId = String(++nextId);
+    return {
+      subscriptionId,
+      ready: new Promise<never>(() => {}),
+      subscribe(listener) {
+        listeners.set(subscriptionId, listener);
+        listener.snapshot({
+          ...scope,
+          subscriptionId,
+          snapshotEpoch: "epoch",
+          revision,
+          active: true,
+          status: "ok",
+          access: nextId === 1 ? "read_only" : "write",
+        });
+        return () => listeners.delete(subscriptionId);
+      },
+      release: async () => {},
+    };
+  });
+  vi.spyOn(client, "listWorkspaceTopicControl").mockImplementation(async () => ({
+    requestId: "list",
+    result: {
+      status: "ok",
+      snapshot: {
+        ...scope,
+        snapshotEpoch: "epoch",
+        revision,
+        nextCursor: null,
+        topics: [
+          {
+            scope: { ...scope, topicKey, rootMessageId: "a" },
+            revision,
+            delegations: [],
+            inputs: [],
+            permissions: [],
+            milestones: [],
+            reportCoverage: { revision, required: 0, received: 0, reports: [] },
+            acceptance: { state: "not_requested" },
+          },
+        ],
+      },
+    },
+  }));
+  vi.spyOn(client, "resolveWorkspaceTopicControlTarget").mockResolvedValue({
+    requestId: "target",
+    result: { status: "denied" },
+  });
+  const reply = vi.spyOn(client, "replyWorkspaceTopic").mockResolvedValue({
+    requestId: "reply",
+    workspaceId: scope.workspaceId,
+    topicKey,
+    routedTo: "main",
+    targetAgentId: agentId,
+    entry: null,
+    error: null,
+  });
+  const draftKey = buildTopicReplyDraftKey({
+    serverId,
+    workspaceId: pane.workspaceId,
+    agentId,
+    topicKey,
+  });
+  useDraftStore.getState().saveDraftInput({
+    draftKey,
+    draft: {
+      text: "@main Keep this compact draft",
+      attachments: [
+        {
+          kind: "file",
+          attachment: {
+            type: "uploaded_file",
+            id: "kept",
+            path: "/tmp/kept.txt",
+            fileName: "kept.txt",
+            mimeType: "text/plain",
+            size: 1,
+          },
+        },
+      ],
+    },
+  });
+  await mountTopicConversation(client, true, 390, false, [], false, {
+    features: { workspaceTopicControlV1: true },
+  });
+  await expect.element(page.getByText("Topic a", { exact: true })).toBeVisible();
+  const trigger = page.getByTestId("topic-inline-reply-compact-msg:a");
+  await expect.element(trigger).not.toBeInTheDocument();
+
+  await act(async () => accessChange("write", true));
+  await trigger.click();
+  await expect
+    .element(page.getByTestId("composer-file-attachment-pill"))
+    .toHaveTextContent("kept.txt");
+  const sendButton = page.getByRole("button", { name: "Send message", exact: true });
+  await expect.element(sendButton).toBeEnabled();
+
+  await act(async () => accessChange("read_only"));
+  await expect.element(trigger).not.toBeInTheDocument();
+  await expect.element(sendButton).not.toBeInTheDocument();
+  expect(reply).not.toHaveBeenCalled();
+  expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe(
+    "@main Keep this compact draft",
+  );
+
+  await act(async () => accessChange("write", true));
+  await expect
+    .element(page.getByTestId("composer-file-attachment-pill"))
+    .toHaveTextContent("kept.txt");
+  await sendButton.click();
+  await vi.waitFor(() =>
+    expect(reply).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        topicKey,
+        text: "@main Keep this compact draft",
+        routeMode: "main",
+        attachments: [expect.objectContaining({ id: "kept" })],
+      }),
+    ),
+  );
+});
 
 it.each(["accepted", "rejected"] as const)(
   "keeps compact drafts and attachments isolated when A is %s after switching to B",

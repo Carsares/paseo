@@ -4,6 +4,7 @@ import type { AgentStorage } from "../agent/agent-storage.js";
 import type { SessionInboundMessage, SessionOutboundMessage } from "../messages.js";
 import type { WorkspaceRegistry } from "../workspace-registry.js";
 import { DurableItemEvidenceError } from "./evidence.js";
+import { TopicDecisionError } from "../topic-threads/reply-router.js";
 import { DurableItemConflictError, DurableItemStore } from "./store.js";
 
 type DurableItemRequest = Extract<
@@ -36,6 +37,7 @@ export async function handleDurableItemRequest(
     serverId: string;
     principalId: string;
     logger: Logger;
+    assertCurrent?: () => void;
   },
 ): Promise<DurableItemResponse> {
   const { type, requestId, ...input } = request;
@@ -58,15 +60,18 @@ export async function handleDurableItemRequest(
   const { workspaceId, durableItemRequestId } = request;
   const reply = { requestId, workspaceId, durableItemRequestId };
   try {
-    const item = await context.store.decide({
-      workspaceId,
-      durableItemRequestId,
-      expectedRevision: request.expectedRevision,
-      decision: request.decision,
-      note: request.note,
-      serverId: context.serverId,
-      principalId: context.principalId,
-    });
+    const item = await context.store.decide(
+      {
+        workspaceId,
+        durableItemRequestId,
+        expectedRevision: request.expectedRevision,
+        decision: request.decision,
+        note: request.note,
+        serverId: context.serverId,
+        principalId: context.principalId,
+      },
+      context.assertCurrent,
+    );
     return {
       type: "workspace.durable_item.decide.response",
       payload: { ...reply, item, error: null },
@@ -76,6 +81,12 @@ export async function handleDurableItemRequest(
       return {
         type: "workspace.durable_item.decide.response",
         payload: { ...reply, item: null, error: error.message, errorCode: error.errorCode },
+      };
+    }
+    if (error instanceof TopicDecisionError) {
+      return {
+        type: "workspace.durable_item.decide.response",
+        payload: { ...reply, item: null, error: error.message },
       };
     }
     if (error instanceof DurableItemConflictError) {

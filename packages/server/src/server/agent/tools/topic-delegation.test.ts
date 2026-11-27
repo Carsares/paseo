@@ -16,9 +16,15 @@ test("an early explicit report survives turn acknowledgement and store reconstru
     serverId: "local",
     agentId: "resident",
   };
+  const mainTurn = {
+    targetServerId: "local",
+    targetAgentId: "main",
+    sessionGeneration: "generation-a",
+    turnId: "main-a",
+  };
   const second = { ...first, rootMessageId: "second", rootPromptText: "Second", serverId: "other" };
   const store = new TopicDelegationStore(home);
-  await store.admit(first);
+  await store.admit({ ...first, mainTurn });
   await store.admit(second);
   await store.submitting(first);
   await store.associateRun(first, "pending-turn");
@@ -29,6 +35,16 @@ test("an early explicit report survives turn acknowledgement and store reconstru
   await store.finish({ ...first, turnId: "accepted-turn" }, "ended");
   await store.start({ ...second, turnId: "accepted-turn" });
   const restarted = new TopicDelegationStore(home);
+  expect(await restarted.specialistDeliveryOrigins(scope)).toEqual([
+    {
+      mainTurn,
+      turnId: "accepted-turn",
+      rootMessageId: "first",
+      messageId: "dispatch",
+      agentId: "resident",
+      serverId: "local",
+    },
+  ]);
   expect(await restarted.anchors(scope)).toMatchObject([
     {
       topicKey: "msg:first",
@@ -38,7 +54,7 @@ test("an early explicit report survives turn acknowledgement and store reconstru
   ]);
 });
 
-test("sibling tasks under one root keep their own dispatches when the message anchor is promoted", async () => {
+test("sibling tasks keep their exact dispatches and leave an ambiguous first-message dispatch unassigned", async () => {
   const home = await mkdtemp(join(tmpdir(), "paseo-topic-task-"));
   onTestFinished(() => rm(home, { recursive: true, force: true }));
   const scope = { workspaceId: "workspace", mainAgentId: "main" };
@@ -58,7 +74,8 @@ test("sibling tasks under one root keep their own dispatches when the message an
     .filter(({ taskId }) => taskId)
     .map((anchor) => Object.assign({}, anchor, { delegations: undefined }));
   expect(mergeTopicDelegationAnchors(taskAnchors, summaries)).toMatchObject([
-    { taskId: "task-a", delegations: [{ messageId: "first" }, { messageId: "unbound" }] },
+    { taskId: "task-a", delegations: [{ messageId: "first" }] },
     { taskId: "task-b", delegations: [{ messageId: "second" }] },
+    { topicKey: "msg:root", taskId: undefined, delegations: [{ messageId: "unbound" }] },
   ]);
 });

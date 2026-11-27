@@ -1,3 +1,4 @@
+import type { ResolvedTopicRoute } from "@/agent-stream/topic-card/topic-control-actions";
 import type { UserComposerAttachment } from "@/attachments/types";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import type {
@@ -43,9 +44,20 @@ export interface ActiveTopicReplyTarget {
   promptPreview: string;
   routeMode: TopicReplyRouteMode;
   decisionContext?: ActiveTopicDecisionContext;
+  /** Captures the shown recipient of a compact reply put into the existing composer queue. */
+  control?: { route: ResolvedTopicRoute | null; explicitDelegationId?: string };
   /** Stable idempotency key bound to the current draft submission intent until acknowledged or edited. */
   pendingClientMessageId?: string;
   pendingSubmissionSignature?: string;
+}
+
+export function buildTopicControlSelectionKey(scope: {
+  serverId: string;
+  workspaceId: string;
+  mainAgentId: string;
+  topicKey: string;
+}) {
+  return JSON.stringify([scope.serverId, scope.workspaceId, scope.mainAgentId, scope.topicKey]);
 }
 
 export interface TopicReplyDraft {
@@ -85,6 +97,12 @@ export interface PendingTopicScrollTarget {
 }
 
 export interface TodoEditorRequest {
+  topicWriteScope?: {
+    mainAgentId: string;
+    topicKey: string;
+    taskId?: string;
+    rootMessageId?: string;
+  };
   serverId: string;
   workspaceId: string;
   existingTodo?: WorkspaceTodoItem;
@@ -183,6 +201,8 @@ export interface RefreshActiveDecisionContextUpdate {
 }
 
 export interface TopicStreamViewState {
+  explicitControlRecipientByTopic: Record<string, string>;
+  setExplicitControlRecipient: (key: string, delegationId?: string) => void;
   viewModeByAgentKey: Record<string, TopicStreamViewMode>;
   unreadOnlyByAgentKey: Record<string, boolean>;
   expandedProcessByTopicKey: Record<string, boolean>;
@@ -421,6 +441,14 @@ export function createTopicStreamViewStore(backingStorage: StateStorage = AsyncS
   return create<TopicStreamViewState>()(
     persist(
       (set) => ({
+        explicitControlRecipientByTopic: {},
+        setExplicitControlRecipient: (key, delegationId) =>
+          set((state) => {
+            const next = { ...state.explicitControlRecipientByTopic };
+            if (delegationId) next[key] = delegationId;
+            else delete next[key];
+            return { explicitControlRecipientByTopic: next };
+          }),
         viewModeByAgentKey: {},
         unreadOnlyByAgentKey: {},
         expandedProcessByTopicKey: {},

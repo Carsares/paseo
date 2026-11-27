@@ -206,10 +206,11 @@ export interface TopicReplyRowProps {
   unreadCountForDivider?: number;
   isRetrying?: boolean;
   isStreaming?: boolean;
+  showFullReport?: boolean;
   quoteLabel?: string;
   onQuote?: (input: ComposerQuote) => void;
   onOpenAgentBeside: (agentId: string, serverId?: string) => void;
-  onConvertToTodo: (input: {
+  onConvertToTodo?: (input: {
     title: string;
     note?: string;
     sourceMessageId?: string;
@@ -330,6 +331,7 @@ const SubagentReportRow = memo(function SubagentReportRow({
   showActions,
   isRetrying,
   isStreaming,
+  showFullReport,
   quoteLabel,
   quoteTopicMetadata,
   onQuote,
@@ -343,11 +345,12 @@ const SubagentReportRow = memo(function SubagentReportRow({
   showActions: boolean;
   isRetrying: boolean;
   isStreaming?: boolean;
+  showFullReport?: boolean;
   quoteLabel?: string;
   quoteTopicMetadata?: QuoteTopicSourceMetadata;
   onQuote?: TopicReplyRowProps["onQuote"];
   onHoverChange: (hovered: boolean) => void;
-  onConvertToTodo: () => void;
+  onConvertToTodo?: () => void;
   onOpenBeside: () => void;
   onRetry?: () => void;
 }) {
@@ -373,7 +376,7 @@ const SubagentReportRow = memo(function SubagentReportRow({
     );
   }, [disclosureKey, expanded, hold, setHistoryExpanded]);
 
-  const isLong = reply.text.length > COLLAPSE_THRESHOLD_CHARS;
+  const isLong = !showFullReport && reply.text.length > COLLAPSE_THRESHOLD_CHARS;
   const canRetry = Boolean(onRetry && (reply.status === "error" || reply.status === "closed"));
 
   return (
@@ -408,14 +411,16 @@ const SubagentReportRow = memo(function SubagentReportRow({
               topicMetadata={quoteTopicMetadata}
               onQuote={onQuote}
             />
-            <ToolbarButton
-              compact
-              label={t("topicWorkbench.topicStream.convertToTodo")}
-              onPress={onConvertToTodo}
-              testID={`topic-reply-todo-${reply.id}`}
-            >
-              <ThemedCheckSquare size={13} />
-            </ToolbarButton>
+            {onConvertToTodo ? (
+              <ToolbarButton
+                compact
+                label={t("topicWorkbench.topicStream.convertToTodo")}
+                onPress={onConvertToTodo}
+                testID={`topic-reply-todo-${reply.id}`}
+              >
+                <ThemedCheckSquare size={13} />
+              </ToolbarButton>
+            ) : null}
             <ToolbarButton
               compact
               label={t("topicWorkbench.topicStream.openLeadBeside")}
@@ -531,7 +536,7 @@ const ThreadEntryActions = memo(function ThreadEntryActions({
   entry: ThreadEntryValue;
   showActions: boolean;
   children?: React.ReactNode;
-  onConvertToTodo: () => void;
+  onConvertToTodo?: () => void;
   onOpenBeside: () => void;
 }) {
   const { t } = useTranslation();
@@ -544,7 +549,7 @@ const ThreadEntryActions = memo(function ThreadEntryActions({
       pointerEvents={showActions ? "auto" : "none"}
     >
       {children}
-      {!isUserFollowup && !isSystemNote ? (
+      {onConvertToTodo && !isUserFollowup && !isSystemNote ? (
         <ToolbarButton
           compact
           label={t("topicWorkbench.topicStream.convertToTodo")}
@@ -630,6 +635,7 @@ const ThreadEntryRow = memo(function ThreadEntryRow({
   showActions,
   isRetrying,
   isStreaming,
+  showFullReport,
   quoteLabel,
   quoteTopicMetadata,
   onQuote,
@@ -644,11 +650,12 @@ const ThreadEntryRow = memo(function ThreadEntryRow({
   showActions: boolean;
   isRetrying: boolean;
   isStreaming?: boolean;
+  showFullReport?: boolean;
   quoteLabel?: string;
   quoteTopicMetadata?: QuoteTopicSourceMetadata;
   onQuote?: TopicReplyRowProps["onQuote"];
   onHoverChange: (hovered: boolean) => void;
-  onConvertToTodo: () => void;
+  onConvertToTodo?: () => void;
   onOpenBeside: () => void;
   onRetry?: () => void;
 }) {
@@ -679,7 +686,7 @@ const ThreadEntryRow = memo(function ThreadEntryRow({
   const isUserFollowup = entry.role === "user_followup";
   const reportStatus = resolveThreadReportStatus(entry);
   const authorLabel = resolveThreadAuthorLabel(entry, t);
-  const isLong = isSilentReport && entry.text.length > COLLAPSE_THRESHOLD_CHARS;
+  const isLong = !showFullReport && isSilentReport && entry.text.length > COLLAPSE_THRESHOLD_CHARS;
   const hasMarkdownBody =
     !isUserFollowup &&
     entry.role !== "system_note" &&
@@ -803,7 +810,7 @@ function MainReplyRow({
   quoteTopicMetadata?: QuoteTopicSourceMetadata;
   onHoverChange: (hovered: boolean) => void;
   showActions: boolean;
-  onConvertToTodo: () => void;
+  onConvertToTodo?: () => void;
 }) {
   const { t } = useTranslation();
   const bodyRef = useRef<View>(null);
@@ -859,14 +866,16 @@ function MainReplyRow({
                 topicMetadata={quoteTopicMetadata}
                 onQuote={onQuote}
               />
-              <ToolbarButton
-                compact
-                label={t("topicWorkbench.topicStream.convertToTodo")}
-                onPress={onConvertToTodo}
-                testID={`topic-conclusion-todo-${reply.id}`}
-              >
-                <ThemedCheckSquare size={13} />
-              </ToolbarButton>
+              {onConvertToTodo ? (
+                <ToolbarButton
+                  compact
+                  label={t("topicWorkbench.topicStream.convertToTodo")}
+                  onPress={onConvertToTodo}
+                  testID={`topic-conclusion-todo-${reply.id}`}
+                >
+                  <ThemedCheckSquare size={13} />
+                </ToolbarButton>
+              ) : null}
             </View>
           </View>
           <TopicReportBody
@@ -890,6 +899,7 @@ export const TopicReplyRow = memo(function TopicReplyRow({
   unreadCountForDivider = 0,
   isRetrying = false,
   isStreaming,
+  showFullReport,
   quoteLabel,
   onQuote,
   onOpenAgentBeside,
@@ -910,15 +920,16 @@ export const TopicReplyRow = memo(function TopicReplyRow({
     }
   }, [onOpenAgentBeside, reply]);
 
-  const handleConvertToTodo = useCallback(() => {
+  const convertToTodo = useCallback(() => {
     const rawText = reply.kind === "thread_entry" ? reply.entry.text : reply.text;
-    onConvertToTodo({
+    onConvertToTodo?.({
       title: extractFirstTodoLine(rawText),
       note: rawText.length > 90 ? rawText.slice(0, 600) : undefined,
       sourceMessageId: resolveReplySourceMessageId(reply),
       authorAgentId: resolveReplyAuthorAgentId(reply),
     });
   }, [onConvertToTodo, reply]);
+  const handleConvertToTodo = onConvertToTodo ? convertToTodo : undefined;
 
   const handleRetry = useCallback(() => {
     onRetryReply?.(reply);
@@ -934,6 +945,7 @@ export const TopicReplyRow = memo(function TopicReplyRow({
       <View>
         {showNewDivider ? <NewRepliesDivider count={unreadCountForDivider} /> : null}
         <SubagentReportRow
+          showFullReport={showFullReport}
           disclosureKey={replyDisclosureKey}
           reply={reply}
           showActions={showActions}
@@ -995,6 +1007,7 @@ export const TopicReplyRow = memo(function TopicReplyRow({
     <View>
       {showNewDivider ? <NewRepliesDivider count={unreadCountForDivider} /> : null}
       <ThreadEntryRow
+        showFullReport={showFullReport}
         disclosureKey={threadDisclosureKey}
         reply={reply}
         imageReader={imageReader}

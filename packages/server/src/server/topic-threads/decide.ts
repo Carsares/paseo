@@ -48,6 +48,12 @@ export interface TopicDecisionDependencies {
   workspaceRegistry: Pick<WorkspaceRegistry, "get">;
   taskLedger: Pick<WorkspaceTaskLedgerStore, "list" | "syncFromTurnOutcome" | "withTaskSnapshot">;
   durableItems: Pick<DurableItemStore, "get" | "getCommittedTopicDecision" | "decide">;
+  withCurrentAcceptance?: <T>(
+    scope: Pick<DecisionInput, "workspaceId" | "mainAgentId" | "topicKey" | "rootMessageId">,
+    item: WorkspaceDurableItem,
+    commit: (assertEvidenceCurrent?: () => void) => Promise<T>,
+    approve: boolean,
+  ) => Promise<T>;
   broadcast: (event: DecisionEvent) => void;
   logger: Pick<Logger, "warn">;
 }
@@ -374,13 +380,30 @@ export function createTopicDecisionService(deps: TopicDecisionDependencies) {
     result: DecisionResult,
     assertCurrent: TopicDecisionActor["assertCurrent"],
     committed: WorkspaceDurableItem | undefined,
+    pending: WorkspaceDurableItem | undefined,
   ) {
     assertCurrent?.();
+    const commit = (assertEvidenceCurrent?: () => void) =>
+      durableItems.decide(
+        durableDecisionInput(record, fields),
+        () => {
+          assertCurrent?.();
+          assertEvidenceCurrent?.();
+        },
+        {
+          deferNotification: true,
+        },
+      );
     const item =
       committed ??
-      (await durableItems.decide(durableDecisionInput(record, fields), assertCurrent, {
-        deferNotification: true,
-      }));
+      (await (pending?.kind === "acceptance" && deps.withCurrentAcceptance
+        ? deps.withCurrentAcceptance(
+            { ...record.input, rootMessageId: record.rootMessageId },
+            pending,
+            commit,
+            fields.decision === "approve",
+          )
+        : commit()));
     result.durableItem = item;
     return record.durableItem ? record : store.saveDecisionProgress(record, { durableItem: item });
   }
@@ -489,7 +512,14 @@ export function createTopicDecisionService(deps: TopicDecisionDependencies) {
       durableFields
         ? {
             beforeCommit: async () => {
-              applied = await applyDurable(record, durableFields, result, assertCurrent, committed);
+              applied = await applyDurable(
+                record,
+                durableFields,
+                result,
+                assertCurrent,
+                committed,
+                item,
+              );
             },
           }
         : undefined,

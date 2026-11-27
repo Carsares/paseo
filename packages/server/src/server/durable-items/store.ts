@@ -64,6 +64,10 @@ type CreateInput = z.input<typeof CreateInputSchema> & {
   serverId: string;
   evidence: readonly DurableEvidenceTarget[];
 };
+type CaptureAcceptance = (
+  source: z.output<typeof CreateInputSchema>,
+  create: () => Promise<WorkspaceDurableItem>,
+) => Promise<WorkspaceDurableItem>;
 type ListInput = z.input<typeof ListInputSchema> & { serverId: string };
 type DecideInput = z.input<typeof DecideInputSchema> & { serverId: string };
 type DurableItemChangeListener = (item: WorkspaceDurableItem) => void;
@@ -78,6 +82,7 @@ export class DurableItemConflictError extends Error {
 // Store instances in the daemon share the same serial write lane for this file.
 const writeTails = new Map<string, Promise<unknown>>();
 const listenersByFile = new Map<string, Set<DurableItemChangeListener>>();
+const acceptanceCaptureByFile = new Map<string, CaptureAcceptance>();
 
 function publishChange(filePath: string, item: WorkspaceDurableItem): void {
   const listeners = Array.from(listenersByFile.get(filePath) ?? []);
@@ -142,38 +147,50 @@ export class DurableItemStore {
     };
   }
 
+  registerAcceptanceCapture(capture: CaptureAcceptance): () => void {
+    const { filePath } = this.options;
+    acceptanceCaptureByFile.set(filePath, capture);
+    return () => {
+      if (acceptanceCaptureByFile.get(filePath) === capture)
+        acceptanceCaptureByFile.delete(filePath);
+    };
+  }
+
   async create(input: CreateInput, validateSource?: () => void): Promise<WorkspaceDurableItem> {
     this.assertLocalHost(input.serverId);
     const itemInput = CreateInputSchema.parse(input);
     const targets = structuredClone(input.evidence);
-    return this.write(async (data) => {
-      const workspace = await this.requireWorkspace(itemInput.workspaceId);
-      const source = await this.options.getSourceAgent(itemInput.sourceAgentId);
-      if (
-        !source ||
-        source.workspaceId !== workspace.workspaceId ||
-        source.archivedAt ||
-        source.internal
-      ) {
-        throw new Error("Durable item source is unavailable in this workspace.");
-      }
-      const existing = findItem(data, itemInput);
-      if (existing) throw new DurableItemConflictError(existing.item);
-      const evidence: WorkspaceDurableItem["evidence"] = [];
-      for (const target of targets) {
-        evidence.push(await captureDurableItemEvidence(workspace.cwd, target));
-      }
-      validateSource?.();
-      const item = WorkspaceDurableItemSchema.parse({
-        ...itemInput,
-        evidence,
-        revision: 0,
-        status: "pending",
-        createdAt: this.timestamp(),
+    const create = () =>
+      this.write(async (data) => {
+        const workspace = await this.requireWorkspace(itemInput.workspaceId);
+        const source = await this.options.getSourceAgent(itemInput.sourceAgentId);
+        if (
+          !source ||
+          source.workspaceId !== workspace.workspaceId ||
+          source.archivedAt ||
+          source.internal
+        ) {
+          throw new Error("Durable item source is unavailable in this workspace.");
+        }
+        const existing = findItem(data, itemInput);
+        if (existing) throw new DurableItemConflictError(existing.item);
+        const evidence: WorkspaceDurableItem["evidence"] = [];
+        for (const target of targets) {
+          evidence.push(await captureDurableItemEvidence(workspace.cwd, target));
+        }
+        validateSource?.();
+        const item = WorkspaceDurableItemSchema.parse({
+          ...itemInput,
+          evidence,
+          revision: 0,
+          status: "pending",
+          createdAt: this.timestamp(),
+        });
+        data.items.push({ item });
+        return item;
       });
-      data.items.push({ item });
-      return item;
-    });
+    const capture = acceptanceCaptureByFile.get(this.options.filePath);
+    return itemInput.kind === "acceptance" && capture ? capture(itemInput, create) : create();
   }
 
   async list(
@@ -269,47 +286,51 @@ export class DurableItemStore {
   ): Promise<WorkspaceDurableItem> {
     this.assertLocalHost(input.serverId);
     const decision = DecideInputSchema.parse(input);
-    return this.write(async (data, skipPersist) => {
-      const workspace = await this.requireWorkspace(decision.workspaceId);
-      const entry = findItem(data, {
-        workspaceId: decision.workspaceId,
-        requestId: decision.durableItemRequestId,
-      });
-      if (!entry) throw new Error("Durable item does not exist in this workspace.");
-      const { item } = entry;
-      if (decision.topicDecisionOperationId && item.kind === "authorization")
-        throw new Error("System authorizations cannot be decided through a topic.");
-      assertCurrent?.();
-      if (isTopicDecisionReplay(entry, decision)) {
-        skipPersist();
-        return item;
-      }
-      if (item.status !== "pending" || item.revision !== decision.expectedRevision) {
-        throw new DurableItemConflictError(item);
-      }
-      if (decision.decision === "approve") {
-        if (item.kind === "acceptance" && item.evidence.length === 0)
-          throw new DurableItemEvidenceError();
-        for (const expected of item.evidence) {
-          const current = await captureDurableItemEvidence(workspace.cwd, expected);
-          if (!isDeepStrictEqual(expected, current)) throw new DurableItemEvidenceError();
+    return this.write(
+      async (data, skipPersist) => {
+        const workspace = await this.requireWorkspace(decision.workspaceId);
+        const entry = findItem(data, {
+          workspaceId: decision.workspaceId,
+          requestId: decision.durableItemRequestId,
+        });
+        if (!entry) throw new Error("Durable item does not exist in this workspace.");
+        const { item } = entry;
+        if (decision.topicDecisionOperationId && item.kind === "authorization")
+          throw new Error("System authorizations cannot be decided through a topic.");
+        assertCurrent?.();
+        if (isTopicDecisionReplay(entry, decision)) {
+          skipPersist();
+          return item;
         }
-        const latest = await this.requireWorkspace(item.workspaceId);
-        if (latest.cwd !== workspace.cwd) throw new DurableItemEvidenceError();
-      }
-      assertCurrent?.();
-      entry.item = {
-        ...item,
-        status: "decided",
-        decision: decision.decision,
-        note: decision.note,
-        decidedAt: this.timestamp(),
-        revision: item.revision + 1,
-      };
-      entry.decidedByPrincipalId = decision.principalId;
-      entry.topicDecisionOperationId = decision.topicDecisionOperationId;
-      return entry.item;
-    }, !options?.deferNotification);
+        if (item.status !== "pending" || item.revision !== decision.expectedRevision) {
+          throw new DurableItemConflictError(item);
+        }
+        if (decision.decision === "approve") {
+          if (item.kind === "acceptance" && item.evidence.length === 0)
+            throw new DurableItemEvidenceError();
+          for (const expected of item.evidence) {
+            const current = await captureDurableItemEvidence(workspace.cwd, expected);
+            if (!isDeepStrictEqual(expected, current)) throw new DurableItemEvidenceError();
+          }
+          const latest = await this.requireWorkspace(item.workspaceId);
+          if (latest.cwd !== workspace.cwd) throw new DurableItemEvidenceError();
+        }
+        assertCurrent?.();
+        entry.item = {
+          ...item,
+          status: "decided",
+          decision: decision.decision,
+          note: decision.note,
+          decidedAt: this.timestamp(),
+          revision: item.revision + 1,
+        };
+        entry.decidedByPrincipalId = decision.principalId;
+        entry.topicDecisionOperationId = decision.topicDecisionOperationId;
+        return entry.item;
+      },
+      !options?.deferNotification,
+      assertCurrent,
+    );
   }
 
   /** A daemon producer can invalidate a pending item when its originating action expires. */
@@ -367,6 +388,7 @@ export class DurableItemStore {
   private write(
     update: (data: StoreFile, skipPersist: () => void) => Promise<WorkspaceDurableItem>,
     notify = true,
+    assertCurrent?: () => void,
   ): Promise<WorkspaceDurableItem> {
     return this.withWriteLane(async () => {
       const data = await this.read();
@@ -375,7 +397,7 @@ export class DurableItemStore {
         changed = false;
       });
       if (changed) {
-        await writeJsonFileAtomic(this.filePath, data);
+        await writeJsonFileAtomic(this.filePath, data, undefined, assertCurrent);
         if (notify) publishChange(this.filePath, value);
       }
       return value;

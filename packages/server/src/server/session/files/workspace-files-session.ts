@@ -455,6 +455,7 @@ export class WorkspaceFilesSession {
     request: FileUploadRequest,
     ownership: SessionDelivery,
     owner?: string,
+    assertCurrent?: () => void,
   ): void {
     let cancel: (() => Promise<void>) | undefined;
     const operation = ownership.operation(
@@ -472,6 +473,7 @@ export class WorkspaceFilesSession {
           .catch((error) => this.logger.error({ err: error }, "Upload cleanup failed"));
       },
       owner,
+      assertCurrent,
     );
   }
 
