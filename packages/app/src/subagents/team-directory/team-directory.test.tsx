@@ -318,6 +318,116 @@ it("lets a selected specialist switch to main without expanding inactive convers
   expect(onOpenAgent).toHaveBeenCalledWith(expect.objectContaining({ agentId: "main-1" }));
 });
 
+it.each([
+  { mode: "activity", toggleId: "team-directory-toggle-inactive" },
+  { mode: "attribute", toggleId: "team-directory-toggle-l2-inactive" },
+])(
+  "folds quiet Level-2 seats and keeps actionable rows visible in $mode mode",
+  ({ mode, toggleId }) => {
+    const unreadFinish = { requiresAttention: true, attentionReason: "finished" } as const;
+    const quietSeat = (id: string, overrides: Partial<Agent> = {}) =>
+      makeAgent(id, {
+        labels: { [PARENT_AGENT_ID_LABEL]: "task-idle" },
+        status: "closed",
+        lastUserMessageAt: null,
+        ...overrides,
+      });
+    const unreadAssignmentIds = [
+      "parent-assigned-one",
+      "parent-assigned-two",
+      "parent-assigned-three",
+    ];
+    const quietId = "quiet-no-unread";
+    const focusedAgentId = "parent-assigned-selected";
+    const { onOpenAgent } = setupDirectory({
+      supportsIdleArchive: false,
+      focusedAgentId,
+      extraAgents: [
+        ...unreadAssignmentIds.map((id) => quietSeat(id, unreadFinish)),
+        quietSeat(quietId),
+        quietSeat(focusedAgentId, unreadFinish),
+        quietSeat("quiet-running", { status: "running" }),
+        quietSeat("quiet-initializing", { status: "initializing" }),
+        quietSeat("closed-working", {
+          ...unreadFinish,
+          turn: {
+            phase: "open",
+            turnId: "turn-1",
+            startedAt: new Date(1),
+            cancellationRequestId: null,
+          },
+        }),
+        quietSeat("closed-failed", { requiresAttention: true, attentionReason: "error" }),
+        quietSeat("closed-approval", {
+          ...unreadFinish,
+          pendingPermissions: [
+            {
+              id: "approval",
+              provider: "codex",
+              name: "edit",
+              kind: "tool",
+              title: "Edit",
+              description: "",
+            },
+          ],
+        }),
+        quietSeat("ordinary-unread-l2", { ...unreadFinish, lastUserMessageAt: new Date(1) }),
+        quietSeat("quiet-unread-l1", {
+          ...unreadFinish,
+          labels: { [PARENT_AGENT_ID_LABEL]: "main-1" },
+        }),
+      ],
+    });
+    if (mode === "attribute") fireEvent.click(screen.getByTestId("team-directory-group-attribute"));
+
+    const rowTestId = (id: string) => `team-directory-row-${id}`;
+    const expectStatus = (id: string, status: string, color: string) => {
+      const row = screen.getByTestId(rowTestId(id));
+      expect(row.getAttribute("aria-label")).toMatch(
+        new RegExp(`, topicWorkbench\\.directory\\.${status}$`),
+      );
+      const dot = row.firstElementChild;
+      expect(dot && getComputedStyle(dot).backgroundColor).toBe(color);
+      return row;
+    };
+    const expectQuietUnread = (id: string) => {
+      const row = expectStatus(id, "statusUnread", "rgb(228, 228, 231)");
+      expect(row.getAttribute("aria-label")).toContain(
+        "topicWorkbench.directory.silentRegistered, topicWorkbench.directory.statusUnread",
+      );
+      expect(screen.getByTestId(`team-directory-parent-${id}`).textContent).toBe(
+        "topicWorkbench.directory.statusUnread · topicWorkbench.directory.parentPrefix",
+      );
+    };
+    const toggle = screen.getByTestId(toggleId);
+    const hiddenIds = [...unreadAssignmentIds, quietId];
+    for (const id of hiddenIds) expect(screen.queryByTestId(rowTestId(id))).toBeNull();
+    expectQuietUnread(focusedAgentId);
+    expectStatus("quiet-running", "statusRunning", "rgb(38, 138, 224)");
+    expectStatus("quiet-initializing", "statusRunning", "rgb(38, 138, 224)");
+    expectStatus("closed-working", "statusRunning", "rgb(38, 138, 224)");
+    expectStatus("closed-failed", "statusFailed", "rgb(241, 46, 47)");
+    expectStatus("closed-approval", "statusNeedsInput", "rgb(179, 120, 36)");
+    expectStatus("ordinary-unread-l2", "statusUnread", "rgb(41, 159, 81)");
+    expectStatus("quiet-unread-l1", "statusUnread", "rgb(41, 159, 81)");
+
+    fireEvent.click(toggle);
+    for (const id of unreadAssignmentIds) expectQuietUnread(id);
+    expectStatus(quietId, "silentRegistered", "rgb(228, 228, 231)");
+    expect(screen.getByTestId(`team-directory-parent-${quietId}`).textContent).toBe(
+      "topicWorkbench.directory.parentPrefix",
+    );
+    fireEvent.click(screen.getByTestId(rowTestId(unreadAssignmentIds[0])));
+    expect(onOpenAgent).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ serverId: SERVER_ID, agentId: unreadAssignmentIds[0] }),
+    );
+
+    fireEvent.click(toggle);
+    for (const id of hiddenIds) expect(screen.queryByTestId(rowTestId(id))).toBeNull();
+    expectQuietUnread(focusedAgentId);
+  },
+);
+
 it("archives cleanable idle subagents via client.archiveAgent(..., { onlyIfIdle: true }) directly from the inactive header", async () => {
   const { archiveAgent } = setupDirectory({ supportsIdleArchive: true });
 

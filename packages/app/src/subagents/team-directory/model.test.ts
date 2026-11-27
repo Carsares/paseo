@@ -474,4 +474,115 @@ describe("selectTeamDirectoryData", () => {
     const attribute = selectTeamAttributeGroups(data, null);
     expect(attribute.levelTwo.expandedMembers.map((node) => node.agentId)).toEqual(["res-l2"]);
   });
+
+  it("folds quiet Level-2 seats and completed parent assignments without clearing unread status", () => {
+    const standby: Partial<TeamDirectoryAgent> = { status: "closed", lastUserMessageAt: null };
+    const unread: Partial<TeamDirectoryAgent> = {
+      requiresAttention: true,
+      attentionReason: "finished",
+    };
+    const l1 = makeAgent("l1", { ...standby, ...unread, labels: parentLabel(main.id) });
+    const idleL1 = makeAgent("idle-l1", { labels: parentLabel(main.id) });
+    const labels = parentLabel(l1.id);
+    const archived = makeAgent("archived-l2", {
+      ...standby,
+      ...unread,
+      archivedAt: new Date(2_000),
+      labels,
+    });
+    const agents = [
+      main,
+      l1,
+      idleL1,
+      makeAgent("silent-l2", { ...standby, labels }),
+      makeAgent("parent-assigned-unread-l2", { ...standby, ...unread, labels }),
+      makeAgent("ordinary-unread-l2", { status: "closed", ...unread, labels }),
+      makeAgent("running-l2", {
+        ...standby,
+        ...unread,
+        labels,
+        turn: {
+          phase: "open",
+          turnId: "turn-1",
+          startedAt: new Date(1_000),
+          cancellationRequestId: null,
+        },
+      }),
+      makeAgent("initializing-l2", { ...standby, status: "initializing", labels }),
+      makeAgent("failed-l2", {
+        ...standby,
+        requiresAttention: true,
+        attentionReason: "error",
+        labels,
+      }),
+      makeAgent("permission-l2", {
+        ...standby,
+        ...unread,
+        labels,
+        pendingPermissions: [
+          { id: "approval", provider: "codex", name: "tool", kind: "tool", title: "Approve" },
+        ],
+      }),
+      makeAgent("input-l2", { ...standby, attentionReason: "permission", labels }),
+      archived,
+    ];
+    const data = selectTeamDirectoryData({
+      serverId: "host",
+      workspaceId: "ws-1",
+      mainAgentId: main.id,
+      agentMaps: { host: new Map(agents.map((agent) => [agent.id, agent])) },
+      archivedAgents: [archived],
+      fallbackTitle: "Agent",
+    });
+
+    const foldedSeats = [
+      { agentId: "parent-assigned-unread-l2", depth: 2, isSilentSeat: true, bucket: "attention" },
+      { agentId: "silent-l2", depth: 2, isSilentSeat: true, bucket: "done" },
+    ];
+    const activity = selectTeamActivityGroups(data, null);
+    expect(activity.collapsibleInactiveMembers.filter((node) => node.depth === 2)).toMatchObject(
+      foldedSeats,
+    );
+    expect(activity.activeMembers.map((node) => node.agentId)).toEqual([
+      "input-l2",
+      "permission-l2",
+      "initializing-l2",
+      "running-l2",
+    ]);
+    expect(activity.pinnedInactiveMembers.map((node) => node.agentId)).toEqual([
+      "failed-l2",
+      "l1",
+      "ordinary-unread-l2",
+    ]);
+
+    const attribute = selectTeamAttributeGroups(data, null);
+    expect(attribute.levelTwo.foldedInactiveMembers).toMatchObject(foldedSeats);
+    expect(attribute.levelTwo.expandedMembers.map((node) => node.agentId)).toEqual([
+      "failed-l2",
+      "input-l2",
+      "permission-l2",
+      "initializing-l2",
+      "running-l2",
+      "ordinary-unread-l2",
+    ]);
+    expect(attribute.levelOne.expandedMembers.map((node) => node.agentId)).toEqual(["l1"]);
+    expect(attribute.levelOne.foldedInactiveMembers.map((node) => node.agentId)).toEqual([
+      "idle-l1",
+    ]);
+    expect(data.historyMembers.map((node) => node.agentId)).toEqual(["archived-l2"]);
+
+    const focused = { serverId: "host", agentId: "parent-assigned-unread-l2" };
+    const focusedActivity = selectTeamActivityGroups(data, focused);
+    const focusedAttribute = selectTeamAttributeGroups(data, focused);
+    expect(
+      focusedActivity.pinnedInactiveMembers.find((node) => node.agentId === focused.agentId),
+    ).toMatchObject(foldedSeats[0]);
+    expect(
+      focusedAttribute.levelTwo.expandedMembers.find((node) => node.agentId === focused.agentId),
+    ).toMatchObject(foldedSeats[0]);
+    expect(
+      focusedActivity.collapsibleInactiveMembers.filter((node) => node.depth === 2),
+    ).toMatchObject([foldedSeats[1]]);
+    expect(focusedAttribute.levelTwo.foldedInactiveMembers).toMatchObject([foldedSeats[1]]);
+  });
 });

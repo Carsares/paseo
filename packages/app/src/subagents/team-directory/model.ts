@@ -135,15 +135,24 @@ export function isMemberActivelyWorking(
   return node.isRunning || node.bucket === "needs_input";
 }
 
+// A closed Level-2 session can be quiet after completing a parent's assignment.
+// It folds by default and keeps its unread status for when the row is shown.
+export function isQuietLevelTwoMember(
+  node: Pick<TeamDirectoryMemberNode, "depth" | "isSilentSeat" | "bucket">,
+): boolean {
+  return (
+    node.depth === 2 && node.isSilentSeat && (node.bucket === "done" || node.bucket === "attention")
+  );
+}
+
 export function shouldKeepMemberExpanded(
   node: Pick<
     TeamDirectoryMemberNode,
-    "serverId" | "agentId" | "isRunning" | "bucket" | "isArchived"
+    "serverId" | "agentId" | "isRunning" | "bucket" | "isArchived" | "depth" | "isSilentSeat"
   >,
   focusedAddress: AgentAddress | null,
 ): boolean {
   if (isMemberActivelyWorking(node)) return true;
-  if (!node.isArchived && (node.bucket === "failed" || node.bucket === "attention")) return true;
   if (
     focusedAddress &&
     node.serverId === focusedAddress.serverId &&
@@ -151,7 +160,9 @@ export function shouldKeepMemberExpanded(
   ) {
     return true;
   }
-  return false;
+  if (node.isArchived) return false;
+  if (node.bucket === "failed") return true;
+  return node.bucket === "attention" && !isQuietLevelTwoMember(node);
 }
 
 export function teamDirectoryNodeKey({ serverId, agentId }: AgentAddress): string {

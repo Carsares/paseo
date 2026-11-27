@@ -99,6 +99,7 @@ import { DirectoryTodosView } from "./todos-view";
 import { useWorkspaceTodos } from "@/todos/queries";
 import {
   isDirectlyCleanableTaskMember,
+  isQuietLevelTwoMember,
   selectTeamActivityGroups,
   selectTeamAttributeGroups,
   selectTeamDirectoryData,
@@ -2104,15 +2105,23 @@ const TeamMemberRow = memo(function TeamMemberRow({
     node,
     rowActions,
   );
+  const isQuietLevelTwo = isQuietLevelTwoMember(node);
+  const hasQuietUnread = isQuietLevelTwo && node.bucket === "attention";
   const statusText = resolveMemberStatusText(node, t);
   const trailingTag = resolveMemberRoleTag(node, groupMode, t);
   const parentLine =
     showParentSubtitle && node.parentTitle
       ? t("topicWorkbench.directory.parentPrefix", { parent: node.parentTitle })
       : null;
-  const accessibilityLabel = parentLine
-    ? `${label}, ${parentLine}, ${statusText}`
-    : `${label}, ${statusText}`;
+  const subtitle = [hasQuietUnread ? statusText : null, parentLine].filter(Boolean).join(" · ");
+  const accessibilityLabel = [
+    label,
+    parentLine,
+    hasQuietUnread ? t("topicWorkbench.directory.silentRegistered") : null,
+    statusText,
+  ]
+    .filter(Boolean)
+    .join(", ");
 
   return (
     <HoverEnvelope
@@ -2132,7 +2141,7 @@ const TeamMemberRow = memo(function TeamMemberRow({
         highlightStyle={styles.rowHighlight}
         onPress={handlePress}
       >
-        <StatusDot bucket={node.bucket} />
+        <StatusDot bucket={isQuietLevelTwo ? "done" : node.bucket} />
         <View style={styles.rowTextColumn}>
           <Text
             numberOfLines={1}
@@ -2141,14 +2150,14 @@ const TeamMemberRow = memo(function TeamMemberRow({
           >
             {label}
           </Text>
-          {parentLine ? (
+          {subtitle ? (
             <Text
               numberOfLines={1}
               ellipsizeMode="tail"
               style={styles.rowSubtitle}
               testID={`team-directory-parent-${node.agentId}`}
             >
-              {parentLine}
+              {subtitle}
             </Text>
           ) : null}
         </View>
