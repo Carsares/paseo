@@ -58,6 +58,7 @@ import { createNewRowEstimates } from "./new-row-estimates";
 import { createInitialDrawDistanceExpansion } from "./initial-draw-distance";
 import type {
   DisclosureTriggerEdge,
+  StreamReadingAnchor,
   StreamRenderInput,
   StreamStrategy,
   StreamViewportHandle,
@@ -74,6 +75,7 @@ import {
   createHistoryStartSettleScheduler,
   type HistoryStartSettleScheduler,
 } from "./history-start-settle-scheduler";
+import type { ReadingRowReplacements } from "./reading-anchor";
 
 const ThemedLoadingSpinner = withUnistyles(LoadingSpinner);
 const foregroundMutedColorMapping = (theme: Theme) => ({
@@ -104,7 +106,62 @@ type RowLayoutSyncRegistry = Map<string, () => void>;
 interface MessageScrollRequest {
   messageId: string;
   completion?: StreamMessageScrollCompletion;
+  readingRestore?: NativeReadingRestore;
   removeAbortListener?: () => void;
+}
+
+interface NativeReadingScope {
+  agentId: string;
+  epoch: string | null;
+  routeRequestKey: string | undefined;
+}
+
+interface NativeReadingRestoreState extends NativeReadingScope {
+  followingEnd: boolean;
+  userScrolling: boolean;
+  blocked: boolean;
+}
+
+interface NativeReadingRestore {
+  scope: NativeReadingScope;
+  sourceRowId: string;
+  anchor: StreamReadingAnchor;
+}
+
+function canRestoreReading(state: NativeReadingRestoreState): boolean {
+  return !state.followingEnd && !state.userScrolling && !state.blocked;
+}
+
+function sameReadingScope(a: NativeReadingScope, b: NativeReadingScope): boolean {
+  return a.agentId === b.agentId && a.epoch === b.epoch && a.routeRequestKey === b.routeRequestKey;
+}
+
+export function resolveNativeReadingRestore(input: {
+  previous: { scope: NativeReadingScope; anchor: StreamReadingAnchor };
+  current: NativeReadingRestoreState;
+  rows: readonly StreamItem[];
+  replacements: ReadingRowReplacements | undefined;
+}): NativeReadingRestore | null {
+  const { previous, current, rows, replacements } = input;
+  if (!canRestoreReading(current) || !sameReadingScope(previous.scope, current)) return null;
+  const { rowId: sourceRowId, viewportOffset } = previous.anchor;
+  const replacementId = replacements?.get(sourceRowId);
+  if (!replacementId || rows.some((row) => row.id === sourceRowId)) return null;
+  const replacement = rows.find((row) => row.id === replacementId);
+  if (!replacement) return null;
+  return {
+    scope: previous.scope,
+    sourceRowId,
+    anchor: {
+      rowId: replacement.id,
+      messageId: getStreamItemMessageId(replacement),
+      viewportOffset,
+    },
+  };
+}
+
+function messageScrollAnchor(request: MessageScrollRequest): StreamReadingAnchor | undefined {
+  return request.completion?.readingAnchor ?? request.readingRestore?.anchor;
 }
 
 // A disclosure toggle changes a row from the row's own state, so LegendList's container does not
@@ -234,6 +291,17 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
   });
   const scrollOffsetYRef = useRef(0);
   const isUserScrollActiveRef = useRef(false);
+  const isMomentumScrollingRef = useRef(false);
+  const readingSnapshotRef = useRef<{
+    rows: StreamItem[];
+    scope: NativeReadingScope;
+    anchor: StreamReadingAnchor | null;
+  } | null>(null);
+  const interruptReadingRestore = useCallback(() => {
+    const snapshot = readingSnapshotRef.current;
+    if (snapshot) snapshot.anchor = null;
+    if (pendingMessageScrollRef.current?.readingRestore) cancelMessageScroll();
+  }, [cancelMessageScroll]);
   const scrollKeyboardDismiss = useScrollKeyboardDismiss();
   const userScrollEndFrameIdRef = useRef<number | null>(null);
   const isReleasedAtEndRef = useRef(false);
@@ -301,6 +369,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
   const readingLineInset = topOverlayInset + PROMPT_JUMP_TOP_INSET_PX;
   const handleViewableItemsChanged = useStableEvent(
     (info?: Pick<OnViewableItemsChangedInfo<StreamItem>, "start" | "end" | "viewableItems">) => {
+      refreshReadingSnapshot();
       if (!canReadPosition || readingAgentIdRef.current !== agentId || !onReadingPositionChange) {
         return;
       }
@@ -398,6 +467,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
 
   const scrollToBottom = useCallback(
     (animated: boolean) => {
+      interruptReadingRestore();
       pendingMessageScrollRef.current = null;
       programmaticScrollEventBudgetRef.current = 3;
       const metrics = streamViewportMetricsRef.current;
@@ -421,7 +491,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
       streamViewportMetricsRef.current = { ...metrics, offsetY: endOffsetY };
       onNearBottomChange(true);
     },
-    [onNearBottomChange],
+    [interruptReadingRestore, onNearBottomChange],
   );
 
   const bottomAnchorController = useBottomAnchorController({
@@ -456,6 +526,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
     bottomAnchorController.releaseDisclosure({
       isAtEnd: endHold ? endHold.distance.current() <= AT_END_OFFSET_PX : isAtEnd(),
     });
+    refreshReadingSnapshot();
   });
   const [disclosureHold] = useState(() =>
     createNativeDisclosureHold({
@@ -484,6 +555,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
   );
   const holdRow = useStableEvent(
     (rowId: string, apply: () => void, triggerEdge: DisclosureTriggerEdge) => {
+      interruptReadingRestore();
       cancelMessageScroll();
       const applyAndMeasure = () => {
         apply();
@@ -588,6 +660,35 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
         }
       : null;
   });
+  const readRestoreState = useStableEvent(
+    (): NativeReadingRestoreState => ({
+      agentId,
+      epoch: readingEpoch,
+      routeRequestKey: routeBottomAnchorRequest?.requestKey,
+      followingEnd: isFollowingEnd,
+      userScrolling: isUserScrollActiveRef.current || isMomentumScrollingRef.current,
+      blocked:
+        !canReadPosition ||
+        !scrollEnabled ||
+        endHold !== null ||
+        disclosureHold.anchorRowId() !== null,
+    }),
+  );
+  const measureReadingSnapshot = useStableEvent((state: NativeReadingRestoreState) => {
+    if (!canRestoreReading(state) || pendingMessageScrollRef.current) return null;
+    const measurement = listRef.current?.getState();
+    if (!measurement || measurement.distanceFromEnd <= AT_END_OFFSET_PX) return null;
+    return captureReadingAnchor();
+  });
+  const refreshReadingSnapshot = useStableEvent(() => {
+    const snapshot = readingSnapshotRef.current;
+    const current = readRestoreState();
+    // LegendList can report new visibility before the parent's layout effect consumes the old
+    // reading position. Only refresh observations for the data already recorded by that effect.
+    if (snapshot?.rows === rows && sameReadingScope(snapshot.scope, current)) {
+      snapshot.anchor = measureReadingSnapshot(current);
+    }
+  });
   const resolveScrollRowIndex = useStableEvent(
     (messageId: string, completion: StreamMessageScrollCompletion | undefined) =>
       completion?.readingAnchor
@@ -617,6 +718,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
     const state = listRef.current?.getState();
     request.completion?.onSettled(verifyMessageScrollLanding(request));
     if (
+      !request.readingRestore &&
       canReadPosition &&
       state &&
       state.distanceFromEnd <= AT_END_OFFSET_PX &&
@@ -624,6 +726,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
     ) {
       bottomAnchorController.endUserScroll({ isAtEnd: true });
     }
+    refreshReadingSnapshot();
   });
   const scrollToMessage = useStableEvent(
     (
@@ -631,6 +734,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
       _occurrence?: ScrollToMessageOccurrence,
       completion?: StreamMessageScrollCompletion,
     ) => {
+      interruptReadingRestore();
       const list = listRef.current;
       if (
         !canReadPosition ||
@@ -668,17 +772,31 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
     setQueuedMessageScroll(null);
     const list = listRef.current;
     // Older rows may have been prepended while the pin was being removed.
-    const index = resolveScrollRowIndex(request.messageId, request.completion);
+    const restore = request.readingRestore;
+    const saved = messageScrollAnchor(request);
+    const index = saved
+      ? rows.findIndex((row) => row.id === saved.rowId)
+      : resolveScrollRowIndex(request.messageId, request.completion);
     const row = rows[index];
-    if (!canReadPosition || !list || !row) {
+    const state = readRestoreState();
+    if (
+      !canReadPosition ||
+      !list ||
+      !row ||
+      (restore &&
+        (list.getState().data !== rows ||
+          !canRestoreReading(state) ||
+          !sameReadingScope(restore.scope, state) ||
+          rows.some((item) => item.id === restore.sourceRowId)))
+    ) {
       cancelMessageScroll();
       return;
     }
     const scroll = list.scrollToKey({
       key: row.id,
-      animated: !request.completion?.readingAnchor,
+      animated: !saved,
       viewPosition: 0,
-      viewOffset: request.completion?.readingAnchor?.viewportOffset ?? readingLineInset,
+      viewOffset: saved?.viewportOffset ?? readingLineInset,
     });
     void scroll.then(
       () => finishMessageScroll(request),
@@ -687,7 +805,57 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
       },
     );
   });
-  useLayoutEffect(() => cancelMessageScroll, [agentId, canReadPosition, cancelMessageScroll]);
+  useLayoutEffect(
+    () => cancelMessageScroll,
+    [agentId, canReadPosition, readingEpoch, cancelMessageScroll],
+  );
+  useLayoutEffect(() => {
+    const previous = readingSnapshotRef.current;
+    const current = readRestoreState();
+    const activeRestore = pendingMessageScrollRef.current?.readingRestore;
+    if (
+      activeRestore &&
+      (!canRestoreReading(current) ||
+        !sameReadingScope(activeRestore.scope, current) ||
+        (previous?.rows !== rows &&
+          (!rows.some((row) => row.id === activeRestore.anchor.rowId) ||
+            rows.some((row) => row.id === activeRestore.sourceRowId))))
+    ) {
+      cancelMessageScroll();
+    }
+    if (previous?.anchor && previous.rows !== rows && !pendingMessageScrollRef.current) {
+      const restore = resolveNativeReadingRestore({
+        previous: { scope: previous.scope, anchor: previous.anchor },
+        current,
+        rows,
+        replacements: readingRowReplacements,
+      });
+      if (restore) {
+        const request = { messageId: restore.anchor.messageId, readingRestore: restore };
+        pendingMessageScrollRef.current = request;
+        setQueuedMessageScroll(request);
+      }
+    }
+    readingSnapshotRef.current = {
+      rows,
+      scope: current,
+      anchor: measureReadingSnapshot(current),
+    };
+  }, [
+    agentId,
+    canReadPosition,
+    cancelMessageScroll,
+    endHold,
+    isFollowingEnd,
+    measureReadingSnapshot,
+    readingEpoch,
+    readingLineInset,
+    readingRowReplacements,
+    readRestoreState,
+    routeBottomAnchorRequest?.requestKey,
+    rows,
+    scrollEnabled,
+  ]);
   useLayoutEffect(() => {
     if (
       pinsEnd ||
@@ -724,6 +892,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
   useEffect(() => {
     const handle: StreamViewportHandle = {
       scrollToBottom: (reason = "jump-to-bottom") => {
+        interruptReadingRestore();
         bottomAnchorController.requestLocalAnchor({
           agentId,
           reason,
@@ -748,6 +917,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
     bottomAnchorController,
     captureReadingAnchor,
     holdRow,
+    interruptReadingRestore,
     scrollToMessage,
     subscribeToScrollIntent,
     viewportRef,
@@ -849,6 +1019,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
     cancelMessageScroll();
     finishInitialFill();
     clearPendingUserScrollEnd();
+    isMomentumScrollingRef.current = false;
     isUserScrollActiveRef.current = true;
     scrollKeyboardDismiss.onScrollBeginDrag(event);
     // The gesture takes the viewport from a disclosure hold. Size changes from a streaming row can
@@ -883,16 +1054,20 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
       bottomAnchorController.endUserScroll({
         isAtEnd: isReleasedAtEndRef.current || isAtEnd(),
       });
+      refreshReadingSnapshot();
       drawDistanceExpansion.resumeAfterScroll();
     });
   });
 
   const handleMomentumScrollBegin = useStableEvent(() => {
+    isMomentumScrollingRef.current = true;
+    interruptReadingRestore();
     clearPendingUserScrollEnd();
   });
 
   const handleMomentumScrollEnd = useStableEvent(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      isMomentumScrollingRef.current = false;
       // Android can emit momentum-end after a programmatic anchor correction.
       // Only momentum that still owns the user gesture may settle scroll intent.
       if (!isUserScrollActiveRef.current) {
@@ -903,6 +1078,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
       bottomAnchorController.endUserScroll({
         isAtEnd: isReleasedAtEndRef.current || isScrollEventAtEnd(event),
       });
+      refreshReadingSnapshot();
       drawDistanceExpansion.resumeAfterScroll();
     },
   );
@@ -925,6 +1101,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
       previousViewportHeight,
       viewportHeight,
     });
+    refreshReadingSnapshot();
     evaluateHistoryStart();
   });
 
@@ -938,6 +1115,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
     };
     endHold?.distance.noteContentSize(streamViewportMetricsRef.current);
     bottomAnchorController.handleContentSizeChange();
+    refreshReadingSnapshot();
     // Content growing below a detached viewport moves the end away without a scroll event.
     if (
       bottomAnchorController.mode === "detached" &&
@@ -1050,6 +1228,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
         style={[listStyle, { opacity: historyStartPaginationState.visible ? 1 : 0 }]}
         onLayout={handleListLayout}
         onScroll={handleScroll}
+        onUserScroll={interruptReadingRestore}
         onViewableItemsChanged={handleViewableItemsChanged}
         onScrollBeginDrag={handleScrollBeginDrag}
         onScrollEndDrag={handleScrollEndDrag}

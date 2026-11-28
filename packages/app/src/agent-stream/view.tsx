@@ -16,7 +16,8 @@ import React, {
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { useShallow } from "zustand/shallow";
+import { shallow, useShallow } from "zustand/shallow";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { View, Text, Pressable, Platform, type StyleProp, type ViewStyle } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useIsCompactFormFactor } from "@/constants/layout";
@@ -42,11 +43,15 @@ import type { TurnPresentation } from "@/timeline/turn-liveness";
 import type { PendingPermission } from "@/types/shared";
 import type { AgentCapabilityFlags } from "@getpaseo/protocol/agent-types";
 import type { AgentScreenAgent } from "@/hooks/use-agent-screen-state-machine";
-import { selectAgentTurnPresentation, useSessionStore } from "@/stores/session-store";
+import {
+  selectAgentTurnPresentation,
+  selectAgentUnsettledTurn,
+  useSessionStore,
+} from "@/stores/session-store";
 import { useRevealedText } from "@/hooks/use-revealed-text";
 import { useFileExplorerActions } from "@/hooks/use-file-explorer-actions";
 import { useLoadOlderAgentHistory } from "@/hooks/use-load-older-agent-history";
-import { resolveContentMaxWidth, useSettings } from "@/hooks/use-settings";
+import { resolveContentMaxWidth, useSettings, type ChatDisplay } from "@/hooks/use-settings";
 import type { ToastApi } from "@/components/toast-host";
 import { returnToTimelineTail } from "./timeline-tail-navigation";
 import { createUnreadTimelineReplies } from "./timeline-navigation-state";
@@ -70,6 +75,12 @@ import { OverviewToolCallGroupView } from "@/tool-calls/detail-level/overview/vi
 import { IndentRail } from "@/components/indent-rail";
 import { isTimelineConclusionPreview } from "./turn-collapse/model";
 import { TurnSummaryLine } from "./turn-collapse/summary-line";
+import {
+  createScopedZenTurnObserver,
+  createZenBoundaryStorage,
+  createZenTurnObserver,
+  getResultVisibilitySummary,
+} from "./result-visibility/model";
 import { findLatestAgentSourceGroupId, getAgentSourcePresentation } from "./agent-interactions";
 import { UnreadAgentSourceContext } from "./source-header";
 import { AgentSourceMessageRow } from "./source-message-row";
@@ -148,6 +159,39 @@ function useTimelineCoverage(serverId: string, agentId: string) {
     state.sessions[serverId]?.agentTimelineCursor.get(agentId),
   );
   return { coverage, epoch: coverage?.epoch ?? null };
+}
+
+const zenBoundaryStorage = createZenBoundaryStorage(AsyncStorage);
+
+function subscribeZenTurnBoundaries(
+  scope: { serverId: string; agentId: string; timelineEpoch: string | null },
+  observer: ReturnType<typeof createScopedZenTurnObserver>,
+) {
+  const { serverId, agentId, timelineEpoch } = scope;
+  return useSessionStore.subscribe(
+    (state) => {
+      const session = state.sessions[serverId];
+      if (!session || session.agentTimelineCursor.get(agentId)?.epoch !== timelineEpoch)
+        return null;
+      return {
+        sourceTail: session.agentStreamTail.get(agentId) ?? EMPTY_STREAM_HEAD,
+        sourceHead: session.agentStreamHead.get(agentId) ?? EMPTY_STREAM_HEAD,
+        detached: session.agentTimelineHasNewer.get(agentId) === true,
+        startedAt: selectAgentUnsettledTurn(session, agentId)?.startedAt ?? null,
+      };
+    },
+    (snapshot) => {
+      if (!snapshot) return;
+      observer.observe({
+        // A detached history page and the live head do not form adjacent rows.
+        sourceTail: snapshot.detached ? EMPTY_STREAM_HEAD : snapshot.sourceTail,
+        sourceHead: snapshot.sourceHead,
+        isTurnActive: snapshot.startedAt !== null,
+        activeTurnStartedAt: snapshot.startedAt,
+      });
+    },
+    { equalityFn: shallow, fireImmediately: true },
+  );
 }
 
 function renderLiveAuxiliaryNode(input: {
@@ -326,7 +370,7 @@ function resolveLoadedTopicJumpRowId(
     setToolCallGroupExpanded(group.run.id, true);
     return getStreamItemMessageId(row);
   }
-  const replacementRowId = presentation.readingRowReplacements.get(loadedItem.id);
+  const replacementRowId = presentation.readingRowReplacements.getExplicit(loadedItem.id);
   if (replacementRowId) {
     const replacementRow = displayedRows.find((row) => row.id === replacementRowId);
     if (replacementRow) {
@@ -576,12 +620,12 @@ const AGENT_CAPABILITY_FLAG_KEYS: (keyof AgentCapabilityFlags)[] = [
 
 const EMPTY_STREAM_HEAD: StreamItem[] = [];
 
-function useRetainedValue<T>(value: T, active: boolean): T {
-  const retainedRef = useRef(value);
-  if (active) {
-    retainedRef.current = value;
+function useRetainedValue<T>(value: T, active: boolean, scope: object): T {
+  const retainedRef = useRef({ scope, value });
+  if (active || retainedRef.current.scope !== scope) {
+    retainedRef.current = { scope, value };
   }
-  return active ? value : retainedRef.current;
+  return retainedRef.current.value;
 }
 const EMPTY_PENDING_MESSAGE_SUBMISSIONS: readonly PendingMessageSubmission[] = [];
 const GROUPED_TOOL_CALL_DETAIL_MAX_HEIGHT = 200;
@@ -962,6 +1006,67 @@ function useStreamTailNavigation({
   return { scrollToBottom, cancelTailRequest };
 }
 
+function useChatFindReveal({
+  serverId,
+  agentId,
+  epoch,
+  isActive,
+  display,
+}: {
+  serverId: string;
+  agentId: string;
+  epoch: string | null;
+  isActive: boolean;
+  display: ChatDisplay;
+}) {
+  const scope = useMemo(
+    () => ({ serverId, agentId, epoch, isActive }),
+    [serverId, agentId, epoch, isActive],
+  );
+  const [reveal, setReveal] = useState<{ scope: typeof scope; messageId: string } | null>(null);
+  const onRevealedMessageChange = useCallback(
+    (messageId: string | null) => {
+      setReveal(messageId && isActive ? { scope, messageId } : null);
+    },
+    [isActive, scope],
+  );
+  return {
+    revealedMessageId:
+      (display === "zen" || display === "hideSuccessful") && reveal?.scope === scope
+        ? reveal.messageId
+        : null,
+    webFindProps: isWeb ? { onRevealedMessageChange } : {},
+  };
+}
+
+function useFindVisibleHistory(
+  history: StreamItem[],
+  fold: Pick<ReturnType<typeof useMainHistoryFold>, "visibleHistory" | "replacements">,
+  revealedMessageId: string | null,
+) {
+  const { visibleHistory, replacements } = fold;
+  return useMemo(() => {
+    if (revealedMessageId === null || visibleHistory === history) {
+      return { visibleHistory, replacements };
+    }
+    const visibleIds = new Set(visibleHistory.map((row) => row.id));
+    const revealedIds = new Set<string>();
+    const rows = history.filter((row) => {
+      if (visibleIds.has(row.id)) return true;
+      if (getStreamItemMessageId(row) !== revealedMessageId) return false;
+      revealedIds.add(row.id);
+      return true;
+    });
+    if (revealedIds.size === 0) return { visibleHistory, replacements };
+    return {
+      visibleHistory: rows,
+      replacements: {
+        get: (id: string) => (revealedIds.has(id) ? undefined : replacements.get(id)),
+      },
+    };
+  }, [history, replacements, revealedMessageId, visibleHistory]);
+}
+
 const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamViewProps>(
   function AgentStreamView(
     {
@@ -1135,13 +1240,58 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       handleInlinePathPress({ raw: filePath, path: filePath }, "preferred");
     });
 
+    const usesSessionTimeline = providedStreamHead === undefined;
+    const presenters = useMemo(() => {
+      const storageKey =
+        resolvedServerId && timelineEpoch && usesSessionTimeline
+          ? JSON.stringify([resolvedServerId, agentId, timelineEpoch])
+          : null;
+      const observer = storageKey
+        ? createScopedZenTurnObserver((boundary) => {
+            void zenBoundaryStorage.remember(storageKey, boundary);
+          })
+        : null;
+      const observeTurn = observer?.read ?? createZenTurnObserver();
+      return {
+        scope: { serverId: resolvedServerId, agentId, timelineEpoch },
+        storageKey,
+        observer,
+        current: createStreamPresentation(observeTurn),
+        withoutFind: createStreamPresentation(observeTurn),
+      };
+    }, [resolvedServerId, agentId, timelineEpoch, usesSessionTimeline]);
+    const [zenRestoration, setZenRestoration] = useState<{
+      observer: NonNullable<typeof presenters.observer>;
+      boundaries: Awaited<ReturnType<typeof zenBoundaryStorage.read>>;
+    }>();
+    useEffect(() => {
+      const { scope, observer } = presenters;
+      if (observer) return subscribeZenTurnBoundaries(scope, observer);
+    }, [presenters]);
+    useEffect(() => {
+      const { storageKey, observer } = presenters;
+      if (!isActive || chatDisplay !== "zen" || !storageKey || !observer) return;
+      let disposed = false;
+      const restore = async () => {
+        const boundaries = await zenBoundaryStorage.read(storageKey);
+        if (!disposed && boundaries.length > 0) setZenRestoration({ observer, boundaries });
+      };
+      void restore();
+      return () => {
+        disposed = true;
+      };
+    }, [presenters, isActive, chatDisplay]);
     // Freeze stream presentation while this tab slot is hidden to prevent offscreen
     // cell-window and turn-lifecycle renders from background agents.
     // When isActive flips back to true, the context change triggers a re-render and
     // the component reads the current (fresh) streamItems/streamHead from props.
-    const effectiveStreamItems = useRetainedValue(streamItems, isActive);
-    const effectiveStreamHead = useRetainedValue(streamHead, isActive);
-    const effectiveTurnPresentation = useRetainedValue(turnPresentation, isActive);
+    const effectiveStreamItems = useRetainedValue(streamItems, isActive, presenters.scope);
+    const effectiveStreamHead = useRetainedValue(streamHead, isActive, presenters.scope);
+    const effectiveTurnPresentation = useRetainedValue(
+      turnPresentation,
+      isActive,
+      presenters.scope,
+    );
     const subagentsByRootMessageId = useTimelineSubagentIndex({
       active: isActive,
       enabled: canOpenTimelineTopic,
@@ -1155,35 +1305,62 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       head: effectiveStreamHead,
     });
     const isTurnActive = effectiveTurnPresentation.isActive;
-    const presentStream = useMemo(() => createStreamPresentation(), []);
-    const presentation = useMemo(
-      () =>
-        presentStream({
-          tail: effectiveStreamItems,
-          head: effectiveStreamHead ?? EMPTY_STREAM_HEAD,
-          transform: transformTimelineItem,
-          display: chatDisplay,
-          autoExpandReasoning,
-          expandedTurnHostIds,
-          isTurnActive,
-          activeTurnId: effectiveTurnPresentation.turnId,
-          keepTurnDetailVisible: canOpenTimelineTopic ? keepsMainTimelineDetailVisible : undefined,
-          showAgentInteractions,
-        }),
-      [
-        presentStream,
-        effectiveStreamItems,
-        effectiveStreamHead,
-        transformTimelineItem,
-        chatDisplay,
+    const { revealedMessageId, webFindProps } = useChatFindReveal({
+      serverId: resolvedServerId,
+      agentId,
+      epoch: timelineEpoch,
+      isActive,
+      display: chatDisplay,
+    });
+    const { presentation, persistentHistory, findHistory } = useMemo(() => {
+      if (zenRestoration?.observer === presenters.observer) {
+        zenRestoration.observer.restore(zenRestoration.boundaries);
+      }
+      const input = {
+        tail: effectiveStreamItems,
+        head: effectiveStreamHead ?? EMPTY_STREAM_HEAD,
+        transform: transformTimelineItem,
+        display: chatDisplay,
         autoExpandReasoning,
         expandedTurnHostIds,
         isTurnActive,
-        effectiveTurnPresentation.turnId,
-        canOpenTimelineTopic,
+        activeTurnId: effectiveTurnPresentation.turnId,
+        activeTurnStartedAt: effectiveTurnPresentation.startedAt,
+        keepTurnDetailVisible: canOpenTimelineTopic ? keepsMainTimelineDetailVisible : undefined,
         showAgentInteractions,
-      ],
-    );
+        revealedMessageId,
+      };
+      const current = presenters.current(input);
+      // Keep a separate projection so Find cannot split the rows we page through,
+      // and the viewport still reconciles against its actual previous rows.
+      if (revealedMessageId === null) {
+        return { presentation: current, persistentHistory: current };
+      }
+      return {
+        presentation: current,
+        persistentHistory: presenters.withoutFind({ ...input, revealedMessageId: null }),
+        findHistory: {
+          items: current.tail,
+          replacements: current.readingRowReplacements,
+          messageId: revealedMessageId,
+        },
+      };
+    }, [
+      presenters,
+      zenRestoration,
+      effectiveStreamItems,
+      effectiveStreamHead,
+      transformTimelineItem,
+      chatDisplay,
+      autoExpandReasoning,
+      expandedTurnHostIds,
+      isTurnActive,
+      effectiveTurnPresentation.turnId,
+      effectiveTurnPresentation.startedAt,
+      canOpenTimelineTopic,
+      showAgentInteractions,
+      revealedMessageId,
+    ]);
     const unreadSourceGroupId = useMemo(
       () =>
         hasUnreadFinished && !isTimelineDetached
@@ -1193,16 +1370,21 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     );
     const {
       start: historyWindowStart,
+      persistentStart: persistentHistoryStart,
       hasLocalHistory,
       revealLoadedHistory,
       loadOlder,
     } = useStreamHistoryWindow({
-      items: presentation.tail,
+      items: persistentHistory.tail,
+      sourceItems: effectiveStreamItems,
+      scope: presenters.scope,
+      replacements: persistentHistory.readingRowReplacements,
       loadRemoteOlder,
+      find: findHistory,
     });
     const isLoadingOlder = remoteIsLoadingOlder;
     const hasOlder = hasLocalHistory || remoteHasOlder;
-    const progressKey = `${remoteProgressKey ?? "local"}:${historyWindowStart}`;
+    const progressKey = `${remoteProgressKey ?? "local"}:${persistentHistoryStart}`;
 
     const baseRenderModel = useMemo(() => {
       return buildAgentStreamRenderModel({
@@ -1222,13 +1404,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       effectiveTurnPresentation.startedAt,
       historyWindowStart,
     ]);
-    const {
-      control: foldControl,
-      toggle: toggleHistoryFold,
-      revealMessage: revealHistoryFold,
-      replacements: readingRowReplacements,
-      visibleHistory,
-    } = useMainHistoryFold({
+    const historyFold = useMainHistoryFold({
       enabled: canOpenTimelineTopic,
       serverId: resolvedServerId,
       agentId,
@@ -1240,6 +1416,16 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       hasPendingPermission: pendingPermissionItems.length > 0,
       onCollapse: nearBottom.preserveReadingOnLayout,
     });
+    const {
+      control: foldControl,
+      toggle: toggleHistoryFold,
+      revealMessage: revealHistoryFold,
+    } = historyFold;
+    const { visibleHistory, replacements: readingRowReplacements } = useFindVisibleHistory(
+      baseRenderModel.history,
+      historyFold,
+      revealedMessageId,
+    );
     useEffect(() => {
       if (!canOpenTimelineTopic || !isActive) return;
       return viewportRef.current?.subscribeToScrollIntent?.(nearBottom.confirmReadingIntent);
@@ -1369,6 +1555,14 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
         return true;
       }
       return revealLoadedHistory(messageId);
+    });
+    const revealFindMessage = useStableEvent((messageId: string) => {
+      if (chatDisplay === "hideSuccessful" || chatDisplay === "zen") {
+        // Projection restores this hit once committed. While waiting, let Find
+        // page older history without opening any of the user's saved folds.
+        return revealLoadedHistory(messageId);
+      }
+      return revealLoadedMessage(messageId);
     });
     // Read through a stable event so a collapse rerun does not change the renderer identity;
     // nested rows are revised through `historyRowRevision`.
@@ -1659,7 +1853,9 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     );
 
     const renderStreamItemContent = useCallback(
-      (item: StreamItem, layoutItem: StreamLayoutItem) => {
+      (row: StreamItem, layoutItem: StreamLayoutItem) => {
+        // The viewport revises row identities. The summary belongs to the original layout item.
+        const item = getResultVisibilitySummary(layoutItem.item) ?? row;
         switch (item.kind) {
           case "user_message":
             return renderUserMessageItem(layoutItem, item);
@@ -1971,13 +2167,14 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     });
     return (
       <ChatFind
+        {...webFindProps}
         agentId={agentId}
         serverId={resolvedServerId}
         epoch={timelineEpoch}
         items={findItems}
         showAgentInteractions={showAgentInteractions}
         viewportRef={viewportRef}
-        revealLoadedMessage={revealLoadedMessage}
+        revealLoadedMessage={revealFindMessage}
         visibleMessageIds={mountedMessageIds}
       >
         <ToolCallSheetProvider>

@@ -1,4 +1,4 @@
-import type { TestInfo } from "@playwright/test";
+import type { Locator, TestInfo } from "@playwright/test";
 import { expect, test, type Page } from "../support/fixtures";
 import {
   openAgentRoute,
@@ -6,7 +6,9 @@ import {
   type MockAgentWorkspace,
 } from "../support/helpers/mock-agent";
 import { waitForTimelineGeometryToSettle } from "../support/helpers/timeline-pagination";
+import { readScrollMetrics } from "../support/helpers/agent-bottom-anchor";
 import { installDaemonWebSocketGate } from "../support/helpers/daemon-websocket-gate";
+import { seedWorkspace } from "../support/helpers/seed-client";
 import {
   expectReconnectingToastGone,
   expectReconnectingToastVisible,
@@ -22,6 +24,7 @@ import {
 import { openCommandCenter, closeCommandCenter } from "../support/helpers/command-center";
 import {
   expectPromptsDrawnByPlugin,
+  withDirectoryPlugin,
   withPromptTimelinePlugin,
 } from "../support/helpers/plugin-timeline";
 
@@ -138,6 +141,335 @@ async function expectChatKeyboardScroll(page: Page, key: "PageUp" | "PageDown") 
     )
     .toBeGreaterThan(100);
 }
+
+for (const display of ["hideSuccessful", "zen"] as const) {
+  test(`Find preserves the Main Control history fold in ${display}`, async ({ page }) => {
+    test.setTimeout(90_000);
+    const workspace = await seedWorkspace({ repoPrefix: "chat-find-folded-main-" });
+    const prefix = "Find the folded question";
+    const firstPrompt = `${prefix} one.`;
+    const secondPrompt = `${prefix} two.`;
+    const unrelatedPrompt = "Keep this other old question folded.";
+    const reply = "Here is the answer.";
+    try {
+      const agent = await workspace.client.createAgent({
+        workspaceId: workspace.workspaceId,
+        cwd: workspace.repoPath,
+        workspaceRole: "main",
+        provider: "mock",
+        modeId: "load-test",
+        model: "e2e-fast-stream",
+        title: "Main Control with folded questions",
+        initialPrompt: firstPrompt,
+        featureValues: { mockAssistantResponse: reply },
+      });
+      await workspace.client.waitForFinish(agent.id, 15_000);
+      const recent = Array.from({ length: 5 }, (_, index) => `Recent question ${index}`);
+      for (const prompt of [secondPrompt, unrelatedPrompt, ...recent]) {
+        await workspace.client.sendAgentMessage(agent.id, prompt);
+        await workspace.client.waitForFinish(agent.id, 15_000);
+      }
+      await page.addInitScript((chatDisplay) => {
+        const key = "@paseo:app-settings";
+        const settings = JSON.parse(localStorage.getItem(key) ?? "{}");
+        localStorage.setItem(key, JSON.stringify({ ...settings, chatDisplay }));
+      }, display);
+      await openAgentRoute(page, { workspaceId: workspace.workspaceId, agentId: agent.id });
+      const chat = page.getByTestId("agent-chat-scroll").filter({ visible: true });
+      const fold = chat.getByTestId("main-history-fold");
+      const first = chat.getByText(firstPrompt, { exact: true });
+      const second = chat.getByText(secondPrompt, { exact: true });
+      const unrelated = chat.getByText(unrelatedPrompt, { exact: true });
+      await expect(chat.getByText(recent.at(-1)!, { exact: true })).toBeVisible();
+      await expect(fold).toHaveAccessibleName(/Collapse earlier items/);
+      await fold.click();
+      await expect(fold).toHaveAccessibleName(/earlier items collapsed/);
+      const originalLabel = await fold.textContent();
+      await expect(first).toHaveCount(0);
+      await expect(second).toHaveCount(0);
+      await expect(unrelated).toHaveCount(0);
+
+      await searchChat(page, prefix);
+      await expect(status(page)).toHaveText("1 of 2");
+      await expectHighlight(page, prefix);
+      await expect(first).toBeInViewport();
+      await expect(second).toHaveCount(0);
+      await expect(unrelated).toHaveCount(0);
+      await expect(fold).toHaveText(originalLabel!);
+
+      await expectNextMatch(page, "2 of 2", prefix);
+      await expect(second).toBeInViewport();
+      await expect(first).toHaveCount(0);
+      await expect(unrelated).toHaveCount(0);
+      await expect(fold).toHaveText(originalLabel!);
+      await closeFind(page);
+      await expect(second).toHaveCount(0);
+      await expect(fold).toHaveText(originalLabel!);
+
+      await page.reload();
+      await expect(fold).toHaveText(originalLabel!);
+      await expect(first).toHaveCount(0);
+      await expect(second).toHaveCount(0);
+      await expect(unrelated).toHaveCount(0);
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+}
+
+test("Zen reveals only the current Find match and keeps the older reading position", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const olderPrompt = "Emit 3 assistant messages before synthetic user message.";
+  const lastPrompt = "Keep this latest turn visible.";
+  const agent = await seedMockAgentWorkspace({
+    repoPrefix: "chat-find-zen-",
+    title: "Zen history",
+    initialPrompt: olderPrompt,
+    featureValues: { mockAssistantResponse: TALL_RESPONSE },
+  });
+  try {
+    const other = await agent.client.createAgent({
+      workspaceId: agent.workspaceId,
+      cwd: agent.cwd,
+      provider: "mock",
+      modeId: "load-test",
+      model: "e2e-fast-stream",
+      title: "Other conversation",
+      initialPrompt: "Open the other chat.",
+      featureValues: { mockAssistantResponse: "Other conversation reply." },
+    });
+    await agent.client.waitForFinish(other.id, 15_000);
+    await agent.client.waitForFinish(agent.agentId, 15_000);
+    for (const prompt of [
+      ...Array.from({ length: 10 }, (_, index) => `Reading turn ${index}`),
+      lastPrompt,
+    ]) {
+      await agent.client.sendAgentMessage(agent.agentId, prompt);
+      await agent.client.waitForFinish(agent.agentId, 15_000);
+    }
+    await page.addInitScript(() => {
+      const key = "@paseo:app-settings";
+      const settings = JSON.parse(localStorage.getItem(key) ?? "{}");
+      localStorage.setItem(key, JSON.stringify({ ...settings, chatDisplay: "zen" }));
+    });
+    const gate = await installDaemonWebSocketGate(page);
+    await openAgentRoute(page, { ...agent, agentId: other.id });
+    await expect(page.getByText("Other conversation reply.", { exact: true })).toBeVisible();
+    await openAgentRoute(page, agent);
+    const chat = page.getByTestId("agent-chat-scroll").filter({ visible: true });
+    const first = chat.getByText("Synthetic pre-echo message 1", { exact: true });
+    const second = chat.getByText("Synthetic pre-echo message 2", { exact: true });
+    const final = chat.getByText("Synthetic pre-echo message 3", { exact: true });
+    const otherTab = page.getByTestId(`workspace-tab-agent_${other.id}`);
+    const originalTab = page.getByTestId(`workspace-tab-agent_${agent.agentId}`);
+    await expect(chat.getByText(lastPrompt, { exact: true })).toBeVisible();
+    await expect(
+      chat.getByText("Closing paragraph with span-needle.", { exact: false }).last(),
+    ).toBeVisible();
+    await expect(first).toHaveCount(0);
+    await expect(second).toHaveCount(0);
+
+    const term = "Synthetic pre-echo message";
+    await searchChat(page, term);
+    await expect(status(page)).toHaveText("1 of 3", { timeout: 15_000 });
+    await expectHighlight(page, term);
+    await expect(first).toBeInViewport();
+    await expect(final).toBeVisible();
+    await expect(chat.getByText(olderPrompt, { exact: true })).toBeVisible();
+    await expect(second).toHaveCount(0);
+    await expectNextMatch(page, "2 of 3", term);
+    await expect(second).toBeInViewport();
+    await expect(first).toHaveCount(0);
+    await waitForTimelineGeometryToSettle(page);
+    await closeFind(page);
+    await expect(second).toHaveCount(0);
+    await expect(final).toBeInViewport();
+    await expect
+      .poll(async () => (await readScrollMetrics(page)).distanceFromBottom)
+      .toBeGreaterThan(300);
+
+    await page.keyboard.press("ControlOrMeta+f");
+    await expect(query(page)).toBeFocused();
+    await expect(status(page)).toHaveText("1 of 3");
+    await expect(first).toBeInViewport();
+    gate.holdNextServerMessage("agent.timeline.search.response");
+    await query(page).fill("Synthetic pre-echo message 2");
+    await gate.waitForHeldServerMessage("agent.timeline.search.response");
+    await otherTab.click();
+    await expect(query(page)).toHaveCount(0);
+    await expect(chat.getByText("Other conversation reply.", { exact: true })).toBeVisible();
+    gate.releaseHeldServerMessage("agent.timeline.search.response");
+    await originalTab.click();
+    await expect(query(page)).toHaveCount(0);
+    await expect(first).toHaveCount(0);
+    await expect(second).toHaveCount(0);
+  } finally {
+    await agent.cleanup();
+  }
+});
+
+async function openChatWithClippedHistory(
+  page: Page,
+  display: "full" | "zen",
+  olderPrompt: string,
+  olderReply?: string,
+): Promise<MockAgentWorkspace> {
+  const agent = await seedMockAgentWorkspace({
+    repoPrefix: "chat-find-clipped-history-",
+    title: "Find and clipped history",
+    initialPrompt: olderPrompt,
+    featureValues: {
+      mockAssistantResponse: TALL_RESPONSE,
+      ...(olderReply ? { mockAssistantResponses: [olderReply] } : {}),
+    },
+  });
+  try {
+    await agent.client.waitForFinish(agent.agentId, 15_000);
+    const recent = Array.from({ length: 12 }, (_, index) => `Recent clipped history ${index}`);
+    for (const prompt of recent) {
+      await agent.client.sendAgentMessage(agent.agentId, prompt);
+      await agent.client.waitForFinish(agent.agentId, 15_000);
+    }
+    await page.addInitScript((chatDisplay) => {
+      const key = "@paseo:app-settings";
+      const settings = JSON.parse(localStorage.getItem(key) ?? "{}");
+      localStorage.setItem(key, JSON.stringify({ ...settings, chatDisplay }));
+    }, display);
+    await openAgentRoute(page, agent);
+    const chat = page.getByTestId("agent-chat-scroll").filter({ visible: true });
+    await expect(chat.getByText(recent.at(-1)!, { exact: true })).toBeVisible();
+    await expect(chat.getByText(olderPrompt, { exact: true })).toHaveCount(0);
+    return agent;
+  } catch (error) {
+    await agent.cleanup();
+    throw error;
+  }
+}
+
+test("switches from Full to Zen at an older reading position whose first row is hidden", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const prompt = "Emit 3 assistant messages before synthetic user message.";
+  const agent = await openChatWithClippedHistory(page, "full", prompt);
+  try {
+    const chat = page.getByTestId("agent-chat-scroll").filter({ visible: true });
+    const hidden = chat.getByText("Synthetic pre-echo message 1", { exact: true });
+    const replacement = chat.getByText("Synthetic pre-echo message 3", { exact: true });
+    await searchChat(page, "Synthetic pre-echo message 1");
+    await expectHighlight(page, "Synthetic pre-echo message 1");
+    await closeFind(page);
+    await expect(hidden).toBeInViewport();
+    await waitForTimelineGeometryToSettle(page);
+
+    const header = page.getByTestId("workspace-screen-header").filter({ visible: true });
+    await header.getByTestId("workspace-header-menu-trigger").click();
+    await page
+      .getByTestId("workspace-header-menu")
+      .filter({ visible: true })
+      .getByRole("menuitem", { name: "Zen", exact: true })
+      .click();
+    await expect(hidden).toHaveCount(0);
+    await expect(replacement).toBeInViewport();
+    await expect(chat.getByText(prompt, { exact: true })).toBeInViewport();
+  } finally {
+    await agent.cleanup();
+  }
+});
+
+test("closing Find in Zen keeps an older visible hit at the start of the window", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const prompt = "Keep this old prompt visible after Find";
+  const agent = await openChatWithClippedHistory(page, "zen", prompt);
+  try {
+    const chat = page.getByTestId("agent-chat-scroll").filter({ visible: true });
+    const hit = chat.getByText(prompt, { exact: true });
+    await searchChat(page, prompt);
+    await expectHighlight(page, prompt);
+    await expect(hit).toBeInViewport();
+    await waitForTimelineGeometryToSettle(page);
+
+    await closeFind(page);
+    await expect(hit).toBeInViewport();
+    await expect
+      .poll(async () => (await readScrollMetrics(page)).distanceFromBottom)
+      .toBeGreaterThan(300);
+  } finally {
+    await agent.cleanup();
+  }
+});
+
+async function timelineRowOffset(content: Locator): Promise<number> {
+  return content.evaluate((element) => {
+    const row = element.closest("[data-history-row-id]");
+    const viewport = element.closest('[data-testid="agent-chat-scroll"]');
+    if (!row || !viewport) throw new Error("Expected a timeline row in the chat viewport");
+    return row.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+  });
+}
+
+test("closing Find preserves the reading offset of an old reply omitted by a plugin", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const promptText = "Read the old deployment notes.";
+  const omittedText = "The old deployment passed verification.";
+  await withDirectoryPlugin({
+    pluginId: "timeline-omit-reply-e2e",
+    source: `
+      export default function contribute(client) {
+        client.addTimelineTransformer({
+          id: "omit-reply",
+          query: { itemType: "assistant_message" },
+          transform({ item }) {
+            if (item.text === ${JSON.stringify(omittedText)}) return { items: [] };
+            return undefined;
+          },
+        });
+        return () => {};
+      }`,
+    run: async () => {
+      const agent = await openChatWithClippedHistory(page, "zen", promptText, omittedText);
+      try {
+        const chat = page.getByTestId("agent-chat-scroll").filter({ visible: true });
+        const oldPrompt = chat.getByText(promptText, { exact: true });
+        const hit = chat.getByText(omittedText, { exact: true });
+        await searchChat(page, promptText);
+        await expectHighlight(page, promptText);
+        await expect(hit).toHaveCount(0);
+
+        await query(page).fill(omittedText);
+        await expect(status(page)).toHaveText("1 of 1");
+        await expectHighlight(page, omittedText);
+        await waitForTimelineGeometryToSettle(page);
+        // Make the reply, rather than the row just above it, own the reading line.
+        await chat.evaluate(
+          (viewport, delta) => {
+            viewport.scrollTop += delta;
+          },
+          (await timelineRowOffset(hit)) + 12,
+        );
+        await waitForTimelineGeometryToSettle(page);
+        const readingOffset = await timelineRowOffset(hit);
+        expect(Math.abs(readingOffset + 12)).toBeLessThanOrEqual(2);
+        expect(await timelineRowOffset(oldPrompt)).toBeLessThan(readingOffset - 24);
+
+        await closeFind(page);
+        await expect(hit).toHaveCount(0);
+        await expect(oldPrompt).toBeInViewport();
+        await expect
+          .poll(async () => Math.abs((await timelineRowOffset(oldPrompt)) - readingOffset))
+          .toBeLessThanOrEqual(4);
+      } finally {
+        await agent.cleanup();
+      }
+    },
+  });
+});
 
 test("keeps keyboard scrolling the chat after closing Find", async ({ page }, testInfo) => {
   const agent = await seedMockAgentWorkspace({

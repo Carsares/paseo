@@ -1,6 +1,7 @@
 import { useCallback, useMemo } from "react";
 import { View } from "react-native";
 import { useTranslation } from "react-i18next";
+import { ChatResultVisibilityControl } from "@/agent-stream/result-visibility/control";
 import {
   SettingsCard,
   SettingsSection,
@@ -10,8 +11,6 @@ import {
 import { isNative } from "@/constants/platform";
 import { useAppSettings, type ChatDisplay, type UserMessageAlignment } from "@/hooks/use-settings";
 import { getUserMessageAlignmentCopy } from "@/i18n/domains/settings";
-
-const CHAT_DISPLAYS: readonly ChatDisplay[] = ["full", "collapseToolCalls", "collapseTurns"];
 
 export function ChatSection() {
   const { t, i18n } = useTranslation();
@@ -29,15 +28,6 @@ export function ChatSection() {
   const changeAlignment = useCallback(
     (userMessageAlignment: UserMessageAlignment) => void updateSettings({ userMessageAlignment }),
     [updateSettings],
-  );
-
-  const chatDisplayOptions = useMemo(
-    () =>
-      CHAT_DISPLAYS.map((value) => ({
-        value,
-        label: t(`settings.general.chatDisplay.options.${value}`),
-      })),
-    [t],
   );
 
   const changeChatDisplay = useCallback(
@@ -87,11 +77,8 @@ export function ChatSection() {
             value={settings.defaultWorkspaceMainAgent}
             onValueChange={changeDefaultWorkspaceMainAgent}
           />
-          <SettingsSelect
-            label={t("settings.general.chatDisplay.label")}
-            hint={t("settings.general.chatDisplay.description")}
+          <ChatResultVisibilityControl
             value={settings.chatDisplay}
-            options={chatDisplayOptions}
             onValueChange={changeChatDisplay}
           />
           <SettingsSelect

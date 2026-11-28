@@ -1,9 +1,15 @@
 import type { AgentMetric } from "@getpaseo/protocol/agent-types";
 import type { TurnTiming } from "@/timeline/turn-time";
 import type { StreamItem } from "@/types/stream";
+import { getResultVisibilityPluginMetrics } from "./result-visibility/model";
 import { getAssistantMessageSpacing, getGapBetweenStreamItems } from "./spacing";
 import type { StreamFrameChildOrder, StreamStrategy } from "./strategy";
-import { continuesResponse, continuesTurn, isResponseBoundary } from "./turn-membership";
+import {
+  continuesResponse,
+  continuesTurn,
+  isResponseBoundary,
+  isTurnTrigger,
+} from "./turn-membership";
 
 export type StreamToolSequence = "single" | "first" | "middle" | "last" | "none";
 
@@ -65,22 +71,64 @@ interface TurnFooterSource {
   index: number;
 }
 
-function createTurnFooterHost(input: {
-  item: StreamItem;
-  items: StreamItem[];
-  index: number;
-  timingByItemId: Map<string, TurnTiming>;
-}): TurnFooterHost {
-  const turnMetrics =
-    input.item.kind === "assistant_message" || input.item.kind === "tool_call"
-      ? input.item.turnMetrics
-      : undefined;
+interface TurnFooterBoundary {
+  boundaryAboveItems?: StreamItem[] | null;
+  boundaryAboveIndex?: number | null;
+}
+
+function pluginFooterTiming(
+  source: TurnFooterSource,
+  strategy: StreamStrategy,
+  boundary: TurnFooterBoundary,
+): TurnTiming {
+  // The timing index recognizes the original tool, but the plugin row replaced it.
+  // Walk the same response across the history/head seam to recover its start.
+  let first = source.item;
+  let items = source.items;
+  let index = strategy.getNeighborIndex(source.index, "above");
+  let canCross = true;
+  while (true) {
+    const previous = items[index];
+    if (!previous) {
+      if (!canCross || !boundary.boundaryAboveItems || boundary.boundaryAboveIndex == null) break;
+      items = boundary.boundaryAboveItems;
+      index = boundary.boundaryAboveIndex;
+      canCross = false;
+      continue;
+    }
+    if (!continuesResponse(previous, first)) break;
+    first = previous;
+    index = strategy.getNeighborIndex(index, "above");
+  }
   return {
-    itemId: input.item.id,
-    items: input.items,
-    timing: input.timingByItemId.get(input.item.id),
+    completedAt: source.item.timestamp,
+    durationMs: isTurnTrigger(first)
+      ? Math.max(0, source.item.timestamp.getTime() - first.timestamp.getTime())
+      : null,
+  };
+}
+
+function createTurnFooterHost(
+  input: {
+    source: TurnFooterSource;
+    strategy: StreamStrategy;
+    timingByItemId: Map<string, TurnTiming>;
+  } & TurnFooterBoundary,
+): TurnFooterHost {
+  const { source, strategy } = input;
+  const pluginMetrics = getResultVisibilityPluginMetrics(source.item);
+  const turnMetrics =
+    source.item.kind === "assistant_message" || source.item.kind === "tool_call"
+      ? source.item.turnMetrics
+      : pluginMetrics;
+  return {
+    itemId: source.item.id,
+    items: source.items,
+    timing:
+      input.timingByItemId.get(source.item.id) ??
+      (pluginMetrics ? pluginFooterTiming(source, strategy, input) : undefined),
     ...(turnMetrics ? { turnMetrics } : {}),
-    startIndex: input.index,
+    startIndex: source.index,
   };
 }
 
@@ -93,7 +141,9 @@ function findTurnFooterSource(input: {
 }): TurnFooterSource | null {
   const last = input.items[input.startIndex];
   const toolFallback: TurnFooterSource | null =
-    last?.kind === "tool_call" ? { item: last, items: input.items, index: input.startIndex } : null;
+    last && (last.kind === "tool_call" || getResultVisibilityPluginMetrics(last))
+      ? { item: last, items: input.items, index: input.startIndex }
+      : null;
   let items = input.items;
   let index = input.startIndex;
   let canCrossBoundary = true;
@@ -151,10 +201,11 @@ function resolveAuxiliaryTurnFooter(input: StreamLayoutInput): TurnFooterHost | 
   }
 
   return createTurnFooterHost({
-    item: source.item,
-    items: source.items,
-    index: source.index,
+    source,
+    strategy: input.strategy,
     timingByItemId: input.timingByItemId,
+    boundaryAboveItems: input.liveHead.length > 0 ? input.history : null,
+    boundaryAboveIndex: input.strategy.getHistoryLiveBoundaryIndex(input.history),
   });
 }
 
@@ -184,10 +235,11 @@ function resolveCompletedFooter(input: {
     return null;
   }
   return createTurnFooterHost({
-    item: source.item,
-    items: source.items,
-    index: source.index,
+    source,
+    strategy: input.strategy,
     timingByItemId: input.timingByItemId,
+    boundaryAboveItems: source.items === input.items ? input.boundaryAboveItems : null,
+    boundaryAboveIndex: input.boundaryAboveIndex,
   });
 }
 

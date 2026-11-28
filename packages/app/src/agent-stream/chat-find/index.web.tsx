@@ -67,13 +67,16 @@ export function ChatFind({
   revealLoadedMessage,
   visibleMessageIds,
   showAgentInteractions,
+  onRevealedMessageChange,
   children,
-}: ChatFindProps) {
+}: ChatFindProps & { onRevealedMessageChange?: (messageId: string | null) => void }) {
   const { t } = useTranslation();
   const widget = useRef<PaneFindHandle>(null);
   const root = useRef<HTMLDivElement>(null);
   const bindings = useRef({ viewportRef, revealLoadedMessage, visibleMessageIds });
   bindings.current = { viewportRef, revealLoadedMessage, visibleMessageIds };
+  const onRevealChange = useRef(onRevealedMessageChange);
+  const historyEpoch = useRef(epoch);
   const showInteractions = useRef(showAgentInteractions);
   const [userMessageExpansion, setUserMessageExpansion] = useState<FindUserMessageExpansion | null>(
     null,
@@ -82,46 +85,63 @@ export function ChatFind({
   const [highlightName] = useState(() => `paseo-chat-find-${++nextHighlightId}`);
   const { isInteractive } = usePaneFocus();
   const active = useRetainedPanelActive();
-  const model = useMemo(
-    () =>
-      new ChatFindModel({
-        search(query, cursor) {
-          const client = getHostRuntimeStore().getClient(serverId);
-          if (!client) return Promise.reject(new Error("Host disconnected"));
-          return client.searchAgentTimeline({
-            agentId,
-            query,
-            cursor,
-            hideAgentInteractions: !showInteractions.current,
-            includeAgentSourceBodies: !showInteractions.current || undefined,
-          });
-        },
-        load(targetEpoch, seq) {
-          return getHostRuntimeStore().fetchAgentTimeline(
-            serverId,
-            agentId,
-            planTimelinePromptJump({ epoch: targetEpoch, seq }),
-          );
-        },
-        ...createFindViewport({
-          getBindings: () => bindings.current,
-          getRoot: () => root.current,
-          highlightName,
-          setUserMessageExpansion,
-          setSourceOriginalRowId,
-        }),
-      }),
-    [agentId, serverId, highlightName],
-  );
+  const model = useMemo(() => {
+    let loadGeneration = 0;
+    const viewport = createFindViewport({
+      getBindings: () => bindings.current,
+      getRoot: () => root.current,
+      highlightName,
+      setUserMessageExpansion,
+      setSourceOriginalRowId,
+    });
+    return new ChatFindModel({
+      search(query, cursor) {
+        const client = getHostRuntimeStore().getClient(serverId);
+        if (!client) return Promise.reject(new Error("Host disconnected"));
+        return client.searchAgentTimeline({
+          agentId,
+          query,
+          cursor,
+          hideAgentInteractions: !showInteractions.current,
+          includeAgentSourceBodies: !showInteractions.current || undefined,
+        });
+      },
+      load(targetEpoch, seq) {
+        const generation = loadGeneration;
+        return getHostRuntimeStore().fetchAgentTimeline(
+          serverId,
+          agentId,
+          planTimelinePromptJump({ epoch: targetEpoch, seq }),
+          { canApply: () => generation === loadGeneration },
+        );
+      },
+      reveal(messageId, query, occurrence, signal) {
+        if (!signal.aborted) onRevealChange.current?.(messageId);
+        return viewport.reveal(messageId, query, occurrence, signal);
+      },
+      clear() {
+        loadGeneration++;
+        onRevealChange.current?.(null);
+        viewport.clear();
+      },
+    });
+  }, [agentId, serverId, highlightName]);
   const state = useSyncExternalStore(model.subscribe, model.getSnapshot, model.getSnapshot);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    onRevealChange.current = onRevealedMessageChange;
+  }, [onRevealedMessageChange]);
+  useLayoutEffect(() => {
+    // A cleared history invalidates a selection too. A replacement with a new
+    // epoch is reported by the model as changed history.
+    if (historyEpoch.current !== null && epoch === null) model.close();
+    historyEpoch.current = epoch;
     model.updateHistory(epoch, items, !showAgentInteractions);
   }, [model, epoch, items, showAgentInteractions]);
   useLayoutEffect(() => {
     showInteractions.current = showAgentInteractions;
     return () => model.close();
   }, [model, showAgentInteractions]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active) model.close();
   }, [active, model]);
   useEffect(() => {

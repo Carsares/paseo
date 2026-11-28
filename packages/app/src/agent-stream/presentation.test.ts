@@ -18,6 +18,17 @@ import { createStreamPresentation } from "./presentation";
 import { createReadingAnchor } from "./reading-anchor";
 import { getAgentSourceGroup } from "./agent-interactions";
 import type { AgentMessage } from "@getpaseo/protocol/agent-message";
+import { keepsMainTimelineDetailVisible } from "./history-fold/model";
+import { indexTimelineSubagents, resolveTimelineSubagentAction } from "./timeline-subagents";
+import { createZenTurnObserver, getResultVisibilitySummary } from "./result-visibility/model";
+import { layoutStream } from "./layout";
+import { resolveStreamRenderStrategy } from "./strategy-resolver";
+import { resolveNativeReadingRestore } from "./strategy-native";
+import {
+  indexHistoryWindowRows,
+  indexHistoryWindowSource,
+  resolveHistoryWindowStart,
+} from "./use-stream-history-window";
 
 const runtime = {
   paseo: {},
@@ -35,6 +46,103 @@ const runtime = {
     return { update() {}, remove() {} };
   },
 } as unknown as PluginClientRuntime;
+
+it("starts at the first projected row of the boundary message or its replacement", () => {
+  const timestamp = new Date(0);
+  const message = (id: string): StreamItem => ({
+    kind: "assistant_message",
+    id,
+    timestamp,
+    text: id,
+  });
+  const pluginRow = (id: string, sourceId: string): StreamItem => ({
+    kind: "plugin",
+    id,
+    sourceId,
+    sourceKind: "assistant_message",
+    timestamp,
+    pluginId: "test-plugin",
+    pluginItemId: id,
+    itemKind: "message",
+    version: 1,
+    data: {},
+  });
+  const prefix = message("prefix");
+  const hit = message("hidden-hit");
+  const answer = message("visible-answer");
+  const tail = message("tail");
+  const source = indexHistoryWindowSource([prefix, hit, answer, tail]);
+  const first = pluginRow("answer-first", answer.id);
+  const second = pluginRow("answer-second", answer.id);
+  const replacements = new Map([[hit.id, second.id]]);
+  const boundary = source.byMessage.get(hit.id)!;
+  const firstHit = pluginRow("hit-first", hit.id);
+  const secondHit = pluginRow("hit-second", hit.id);
+
+  const projectedRows = [prefix, first, second, tail];
+  const findRows = [prefix, firstHit, secondHit, first, second, tail];
+  function boundaryRow(items: StreamItem[]) {
+    const indexedRows = indexHistoryWindowRows(source, items);
+    const start = resolveHistoryWindowStart({ source, rows: indexedRows, replacements, boundary });
+    return items[start]?.id;
+  }
+
+  expect(boundaryRow(findRows)).toBe(firstHit.id);
+  expect(boundaryRow(projectedRows)).toBe(first.id);
+});
+
+describe("Native reading position after a projected row disappears", () => {
+  const scope = { agentId: "agent", epoch: "first", routeRequestKey: "entry" };
+  const current = { ...scope, followingEnd: false, userScrolling: false, blocked: false };
+  const timestamp = new Date(0);
+  const oldRow: StreamItem = {
+    kind: "assistant_message",
+    id: "intermediate-row",
+    text: "Working on it",
+    timestamp,
+  };
+  const target: StreamItem = {
+    kind: "user_message",
+    id: "prompt-row",
+    text: "Review the patch",
+    timestamp,
+  };
+  const previous = {
+    scope,
+    anchor: { rowId: oldRow.id, messageId: oldRow.id, viewportOffset: -27.5 },
+  };
+  const input = {
+    previous,
+    current,
+    rows: [target],
+    replacements: new Map([[oldRow.id, target.id]]),
+  };
+
+  it("selects the replacement row and keeps the old viewport offset", () => {
+    expect(resolveNativeReadingRestore(input)).toEqual({
+      scope,
+      sourceRowId: oldRow.id,
+      anchor: { rowId: target.id, messageId: target.id, viewportOffset: -27.5 },
+    });
+  });
+
+  it.each([
+    ["following new messages", { followingEnd: true }],
+    ["a gesture owns the viewport", { userScrolling: true }],
+    ["the viewport cannot restore", { blocked: true }],
+    ["the session changed", { agentId: "other-agent" }],
+    ["the history epoch changed", { epoch: "second" }],
+    ["an explicit route jump arrived", { routeRequestKey: "return" }],
+  ])("leaves scrolling alone when %s", (_condition, state) => {
+    expect(resolveNativeReadingRestore({ ...input, current: { ...current, ...state } })).toBeNull();
+  });
+
+  it("requires the old row to be absent and the mapped target to be in the list", () => {
+    expect(resolveNativeReadingRestore({ ...input, rows: [oldRow, target] })).toBeNull();
+    expect(resolveNativeReadingRestore({ ...input, rows: [] })).toBeNull();
+    expect(resolveNativeReadingRestore({ ...input, replacements: undefined })).toBeNull();
+  });
+});
 
 function installProbe(
   itemType: "user_message" | "assistant_message" | "tool_call" | "reasoning",
@@ -1284,4 +1392,622 @@ describe("interaction reading positions through display projections", () => {
   function ids(items: StreamItem[]): string[] {
     return items.map((item) => item.id);
   }
+});
+
+describe("result visibility projection", () => {
+  const timestamp = new Date();
+  const prompt: StreamItem = { kind: "user_message", id: "prompt", text: "Work", timestamp };
+  const reply: StreamItem = { kind: "assistant_message", id: "reply", text: "Done", timestamp };
+  const process: StreamItem = {
+    kind: "assistant_message",
+    id: "process",
+    text: "Progress",
+    timestamp,
+  };
+
+  function successfulCall(id: string) {
+    const item = toolCall(id, "Bash");
+    if (item.payload.source !== "agent") throw new Error("Expected agent tool");
+    item.payload.data.detail = { type: "shell", command: "pwd", exitCode: 0 };
+    return item;
+  }
+
+  it("keeps the expanded summary host when an adjacent call succeeds or history is prepended", () => {
+    const present = createStreamPresentation();
+    const a = successfulCall("a");
+    const b = successfulCall("b");
+    const earlier = successfulCall("earlier");
+    const running = successfulCall("a");
+    if (running.payload.source !== "agent") throw new Error("Expected agent tool");
+    running.payload.data.status = "running";
+    const input = {
+      ...presentationOptions,
+      display: "hideSuccessful" as const,
+      expandedTurnHostIds: new Set([b.id]),
+      transform: undefined,
+      head: [],
+    };
+    const active = present({ ...input, tail: [prompt, running, b] });
+    expect(active.tail.map((row) => row.id)).toEqual([
+      prompt.id,
+      a.id,
+      "turn-summary:tool-b",
+      b.id,
+    ]);
+    const settled = present({ ...input, tail: [prompt, a, b] });
+    expect(settled.tail.map((row) => row.id)).toEqual([
+      prompt.id,
+      "turn-summary:tool-b",
+      a.id,
+      b.id,
+    ]);
+    const prepended = [prompt, earlier, a, b];
+    const searched = present({ ...input, tail: prepended, revealedMessageId: b.id });
+    expect(searched.tail.map((row) => row.id)).toEqual([
+      prompt.id,
+      "turn-summary:tool-earlier",
+      b.id,
+    ]);
+    const restored = present({ ...input, tail: prepended });
+    expect(restored.readingRowReplacements.get("turn-summary:tool-earlier")).toBe(
+      "turn-summary:tool-b",
+    );
+    expect(restored.tail.map((row) => row.id)).toEqual([
+      prompt.id,
+      "turn-summary:tool-b",
+      earlier.id,
+      a.id,
+      b.id,
+    ]);
+    const closed = present({ ...input, tail: prepended, expandedTurnHostIds: new Set() });
+    expect(closed.tail.map((row) => row.id)).toEqual([prompt.id, "turn-summary:tool-b"]);
+    expect(closed.readingRowReplacements.get(a.id)).toBe("turn-summary:tool-b");
+  });
+
+  it("maps a replaced summary to the surviving expanded summary when two groups merge", () => {
+    const present = createStreamPresentation();
+    const a = successfulCall("a");
+    const running = successfulCall("middle");
+    if (running.payload.source !== "agent") throw new Error("Expected agent tool");
+    running.payload.data.status = "running";
+    const b = successfulCall("b");
+    const input = {
+      ...presentationOptions,
+      display: "hideSuccessful" as const,
+      expandedTurnHostIds: new Set([b.id]),
+      head: [],
+      transform: undefined,
+    };
+    const active = present({ ...input, tail: [prompt, a, running, b] });
+    expect(active.tail.map((row) => row.id)).toEqual([
+      prompt.id,
+      "turn-summary:tool-a",
+      running.id,
+      "turn-summary:tool-b",
+      b.id,
+    ]);
+    const tail = [prompt, a, successfulCall("middle"), b];
+    const merged = present({ ...input, tail });
+    expect(merged.tail.map((row) => row.id)).toEqual([
+      prompt.id,
+      "turn-summary:tool-b",
+      a.id,
+      running.id,
+      b.id,
+    ]);
+    expect(merged.readingRowReplacements.get("turn-summary:tool-a")).toBe("turn-summary:tool-b");
+  });
+
+  it("moves the tool-only footer to its collapsed summary and shows it once in either state", () => {
+    const present = createStreamPresentation();
+    const first = successfulCall("first");
+    first.timestamp = new Date(timestamp.getTime() + 1_000);
+    const last = successfulCall("last");
+    last.timestamp = new Date(timestamp.getTime() + 5_000);
+    last.turnMetrics = [{ label: "Model", value: "Codex" }];
+    const input = {
+      ...presentationOptions,
+      display: "hideSuccessful" as const,
+      tail: [prompt, first, last],
+      head: [],
+      transform: undefined,
+      isTurnActive: false,
+      keepTurnDetailVisible: keepsMainTimelineDetailVisible,
+    };
+    const platform = "web";
+    const isMobileBreakpoint = false;
+    const strategy = resolveStreamRenderStrategy({ platform, isMobileBreakpoint });
+    for (const expanded of [false, true]) {
+      const result = present({
+        ...input,
+        expandedTurnHostIds: new Set(expanded ? [first.id] : []),
+      });
+      const summary = result.tail[1]!;
+      const expectedHost = expanded ? last.id : summary.id;
+      expect(result.sourceTail.at(-1)).toBe(last);
+      if (!expanded) {
+        expect(getResultVisibilitySummary(summary)).toMatchObject({
+          kind: "turn_summary",
+          expanded,
+        });
+      }
+      const rendered = buildAgentStreamRenderModel({
+        isTurnActive: false,
+        activeTurnStartedAt: null,
+        tail: result.tail,
+        head: result.head,
+        platform,
+        isMobileBreakpoint,
+      });
+      const layout = layoutStream({
+        strategy,
+        isTurnActive: false,
+        history: rendered.history,
+        liveHead: rendered.segments.liveHead,
+        timingByItemId: rendered.turnTiming.byItemId,
+      });
+      expect(layout.auxiliaryTurnFooter).toMatchObject({
+        itemId: expectedHost,
+        turnMetrics: last.turnMetrics,
+        timing: { completedAt: last.timestamp, durationMs: 5_000 },
+      });
+      expect(layout.history.filter((row) => row.completedFooter)).toEqual([]);
+    }
+  });
+
+  it.each(["latest", "historical"] as const)(
+    "keeps one original tool statistic when a plugin replaces the %s terminal tool",
+    (position) => {
+      const present = createStreamPresentation();
+      const terminal = successfulCall("terminal");
+      terminal.turnMetrics = [{ label: "Completed work", value: "12 files" }];
+      const input = {
+        ...presentationOptions,
+        display: "hideSuccessful" as const,
+        tail: [prompt, terminal],
+        head: position === "latest" ? [] : [{ ...prompt, id: "next", turnId: "next" }, reply],
+        transform: installedTransform(installProbe("tool_call")),
+        isTurnActive: false,
+      };
+      const platform = "web";
+      const isMobileBreakpoint = false;
+      const strategy = resolveStreamRenderStrategy({ platform, isMobileBreakpoint });
+      for (const expanded of [false, true, false]) {
+        const result = present({
+          ...input,
+          expandedTurnHostIds: new Set(expanded ? [terminal.id] : []),
+        });
+        const displayedTail = result.tail;
+        expect(displayedTail.filter((row) => row.kind === "plugin")).toHaveLength(expanded ? 1 : 0);
+        const rendered = buildAgentStreamRenderModel({
+          isTurnActive: false,
+          activeTurnStartedAt: null,
+          tail: displayedTail,
+          head: result.head,
+          platform,
+          isMobileBreakpoint,
+        });
+        const layout = layoutStream({
+          strategy,
+          isTurnActive: false,
+          history: rendered.history,
+          liveHead: rendered.segments.liveHead,
+          timingByItemId: rendered.turnTiming.byItemId,
+        });
+        const inline = [...layout.history, ...layout.liveHead].flatMap((row) =>
+          row.completedFooter?.turnMetrics?.length ? [row.completedFooter] : [],
+        );
+        const auxiliary = layout.auxiliaryTurnFooter;
+        const footers = auxiliary?.turnMetrics?.length ? [...inline, auxiliary] : inline;
+        expect(footers).toMatchObject([
+          {
+            itemId: expanded ? `probe-plugin/${terminal.id}/0` : `turn-summary:${terminal.id}`,
+            turnMetrics: terminal.turnMetrics,
+          },
+        ]);
+        expect(inline).toHaveLength(position === "latest" ? 0 : 1);
+      }
+    },
+  );
+
+  it("hides Main Control process replies with stats and preserves explicit exceptional rows", () => {
+    const present = createStreamPresentation();
+    const failure = successfulCall("failure");
+    const unverified = successfulCall("unverified");
+    if (failure.payload.source !== "agent" || unverified.payload.source !== "agent") {
+      throw new Error("Expected agent tools");
+    }
+    failure.payload.data.status = "failed";
+    unverified.payload.data.metadata = { verified: false };
+    const canceled = { ...process, id: "canceled", turnCanceled: true as const };
+    const preliminary = { ...process, turnMetrics: [{ label: "Model", value: "Codex" }] };
+    const result = present({
+      ...presentationOptions,
+      display: "zen",
+      tail: [prompt, preliminary, failure, canceled, unverified],
+      head: [reply],
+      transform: undefined,
+      isTurnActive: false,
+      keepTurnDetailVisible: keepsMainTimelineDetailVisible,
+    });
+    expect(result.tail).toEqual([prompt, failure, canceled, unverified]);
+    expect(result.head).toEqual([reply]);
+  });
+
+  it("keeps both legacy replies when first entering Zen after a background turn finished in Full", () => {
+    const observeTurn = createZenTurnObserver();
+    const present = createStreamPresentation(observeTurn);
+    const startedAt = new Date(timestamp.getTime() + 1_000);
+    const draft = { ...process, timestamp: startedAt };
+    const final = { ...reply, id: "background-final", timestamp: startedAt };
+    const full = {
+      ...presentationOptions,
+      display: "full" as const,
+      transform: undefined,
+      tail: [reply],
+      head: [draft, final],
+      isTurnActive: false,
+    };
+    expect(rows(present({ ...full, isTurnActive: true, activeTurnStartedAt: startedAt }))).toEqual([
+      reply,
+      draft,
+      final,
+    ]);
+    const settled = { ...full, tail: [reply, draft, final], head: [] };
+    expect(rows(present(settled))).toEqual([reply, draft, final]);
+    const zen = { ...settled, display: "zen" as const };
+    for (const project of [present, createStreamPresentation(observeTurn)]) {
+      expect(rows(project(zen))).toEqual([reply, final]);
+    }
+    expect(rows(createStreamPresentation()(zen))).toEqual([final]);
+  });
+
+  it("leaves an omitted canonical final reply omitted instead of promoting its process", () => {
+    const present = createStreamPresentation();
+    const transform: TimelineItemTransform = ({ sourceId }) =>
+      sourceId === reply.id ? [] : undefined;
+    const input = {
+      ...presentationOptions,
+      display: "zen" as const,
+      tail: [prompt, process],
+      head: [reply],
+      transform,
+      isTurnActive: false,
+    };
+    const hidden = present(input);
+    expect(hidden.tail).toEqual([prompt]);
+    expect(hidden.head).toEqual([]);
+    expect(hidden.sourceHead).toEqual([reply]);
+    const selected = present({ ...input, revealedMessageId: reply.id });
+    expect(selected.tail).toEqual([prompt]);
+    expect(selected.head).toEqual([reply]);
+    expect(present(input).head).toEqual([]);
+  });
+
+  it("preserves the reading row through running, success, and a single search hit", () => {
+    const present = createStreamPresentation();
+    const before = successfulCall("before");
+    const call = successfulCall("same");
+    const running = successfulCall("same");
+    if (running.payload.source !== "agent") throw new Error("Expected agent tool");
+    running.payload.data.status = "running";
+    const transform = installedTransform(installProbe("tool_call"));
+    const input = {
+      ...presentationOptions,
+      display: "hideSuccessful" as const,
+      transform,
+      head: [],
+    };
+    const anchor = createReadingAnchor();
+    const active = present({ ...input, tail: [prompt, before, running] });
+    const activeRow = active.tail[2]!;
+    expect(getStreamItemMessageId(activeRow)).toBe(call.id);
+    anchor.reconcile(0, [{ id: activeRow.id, top: 32, height: 100 }]);
+
+    const tail = [prompt, before, call, reply];
+    const settled = present({ ...input, tail, isTurnActive: false });
+    expect(settled.tail.map((row) => row.id)).toEqual([
+      prompt.id,
+      "turn-summary:tool-before",
+      reply.id,
+    ]);
+    expect(settled.sourceTail).toEqual(tail);
+    expect(anchor.getRowId(settled.readingRowReplacements)).toBe("turn-summary:tool-before");
+
+    const selected = present({ ...input, tail, isTurnActive: false, revealedMessageId: call.id });
+    expect(selected.tail.map(getStreamItemMessageId)).toEqual([
+      prompt.id,
+      "turn-summary:tool-before",
+      call.id,
+      reply.id,
+    ]);
+    expect(selected.tail[2]?.id).toBe(activeRow.id);
+    expect(selected.groupsByHostId.has(activeRow.id)).toBe(false);
+
+    const closed = present({ ...input, tail, isTurnActive: false, revealedMessageId: null });
+    expect(closed.tail.map((row) => row.id)).toEqual(settled.tail.map((row) => row.id));
+    expect(closed.readingRowReplacements.get(activeRow.id)).toBe("turn-summary:tool-before");
+  });
+
+  it("keeps split plugin replies addressable and restores only the selected source a plugin removed", () => {
+    const present = createStreamPresentation();
+    const hiddenByPlugin = { ...process, id: "omitted" };
+    const transform: TimelineItemTransform = ({ item, sourceId }) => {
+      if (sourceId === hiddenByPlugin.id) return [];
+      if (item.type !== "assistant_message") return undefined;
+      return ["first", "second"].map((fragment) => ({
+        type: "plugin",
+        pluginId: "cards",
+        id: `${sourceId}-${fragment}`,
+        kind: "card",
+        version: 1,
+        data: {},
+      }));
+    };
+    const tail = [prompt, process, hiddenByPlugin, reply];
+    const input = {
+      ...presentationOptions,
+      display: "zen" as const,
+      tail,
+      head: [],
+      transform,
+      isTurnActive: false,
+    };
+
+    expect(present(input).tail.map(getStreamItemMessageId)).toEqual([
+      prompt.id,
+      reply.id,
+      reply.id,
+    ]);
+    const selected = present({ ...input, revealedMessageId: process.id });
+    expect(selected.tail.map(getStreamItemMessageId)).toEqual([
+      prompt.id,
+      process.id,
+      process.id,
+      reply.id,
+      reply.id,
+    ]);
+    const switched = present({ ...input, revealedMessageId: hiddenByPlugin.id });
+    expect(switched.tail.map(getStreamItemMessageId)).toEqual([
+      prompt.id,
+      hiddenByPlugin.id,
+      reply.id,
+      reply.id,
+    ]);
+    expect(switched.sourceTail).toEqual(tail);
+    expect(switched.readingRowReplacements.get("cards/process-first")).toBe(prompt.id);
+  });
+
+  it("keeps the same reading offset and window boundary after Find restores an omitted reply", () => {
+    const present = createStreamPresentation();
+    const oldPrompt = { ...prompt, turnId: "old" };
+    const omittedReply = { ...reply, turnId: "old" };
+    const nextPrompt = { ...prompt, id: "next", turnId: "next" };
+    const tail = [oldPrompt, omittedReply, nextPrompt];
+    const input = {
+      ...presentationOptions,
+      display: "zen" as const,
+      tail,
+      head: [],
+      transform: (({ sourceId }) => {
+        if (sourceId === omittedReply.id) return [];
+        if (sourceId !== oldPrompt.id) return undefined;
+        return ["first", "second"].map((part) => ({
+          type: "plugin",
+          pluginId: "cards",
+          id: part,
+          kind: "card",
+          version: 1,
+          data: {},
+        }));
+      }) satisfies TimelineItemTransform,
+      isTurnActive: false,
+    };
+
+    for (const display of ["zen", "full", "zen"] as const) {
+      const reading = createReadingAnchor();
+      const found = present({ ...input, revealedMessageId: omittedReply.id });
+      expect(found.tail.map((row) => row.id)).toEqual([
+        "cards/first",
+        "cards/second",
+        omittedReply.id,
+        nextPrompt.id,
+      ]);
+      const oldScrollTop = 200;
+      reading.reconcile(oldScrollTop, [{ id: omittedReply.id, top: 176, height: 80 }]);
+      const closed = present({ ...input, display, revealedMessageId: null });
+      expect(closed.tail.map((row) => row.id)).toEqual([
+        "cards/first",
+        "cards/second",
+        nextPrompt.id,
+      ]);
+      expect(closed.readingRowReplacements.getExplicit(omittedReply.id)).toBeUndefined();
+      expect(reading.getRowId(closed.readingRowReplacements)).toBe("cards/first");
+      const scrollTop = reading.reconcile(
+        oldScrollTop,
+        [{ id: "cards/first", top: 50, height: 80 }],
+        false,
+        closed.readingRowReplacements,
+      );
+      expect(50 - scrollTop).toBe(176 - oldScrollTop);
+
+      // The paging projection has never displayed the restored row.
+      const permanent = createStreamPresentation()({ ...input, display });
+      const source = indexHistoryWindowSource(tail);
+      const start = resolveHistoryWindowStart({
+        source,
+        rows: indexHistoryWindowRows(source, permanent.tail),
+        replacements: permanent.readingRowReplacements,
+        boundary: 1,
+      });
+      expect(permanent.tail[start]?.id).toBe("cards/first");
+    }
+  });
+
+  it("keeps the reading offset on the adjacent live row when Find closes", () => {
+    const present = createStreamPresentation();
+    const omittedReply = { ...reply, timelineCursor: { epoch: "current", seq: 1 } };
+    const liveReply = {
+      ...reply,
+      id: "live-reply",
+      timelineCursor: { epoch: "current", seq: 2 },
+    };
+    const input = {
+      ...presentationOptions,
+      display: "zen" as const,
+      tail: [omittedReply],
+      head: [liveReply],
+      transform: (({ sourceId }) =>
+        sourceId === omittedReply.id ? [] : undefined) satisfies TimelineItemTransform,
+      isTurnActive: false,
+    };
+    const reading = createReadingAnchor();
+    const found = present({ ...input, revealedMessageId: omittedReply.id });
+    expect(found.tail).toEqual([omittedReply]);
+    reading.reconcile(200, [{ id: omittedReply.id, top: 176, height: 80 }]);
+
+    const closed = present({ ...input, revealedMessageId: null });
+    expect(closed.tail).toEqual([]);
+    expect(closed.head).toEqual([liveReply]);
+    expect(closed.readingRowReplacements.get(omittedReply.id)).toBe(liveReply.id);
+    expect(closed.readingRowReplacements.getExplicit(omittedReply.id)).toBeUndefined();
+    const scrollTop = reading.reconcile(
+      200,
+      [{ id: liveReply.id, top: 50, height: 80 }],
+      false,
+      closed.readingRowReplacements,
+    );
+    expect(50 - scrollTop).toBe(176 - 200);
+
+    const differentEpoch = present({
+      ...input,
+      head: [{ ...liveReply, timelineCursor: { epoch: "next", seq: 1 } }],
+    });
+    expect(differentEpoch.head.map((row) => row.id)).toEqual([liveReply.id]);
+    expect(differentEpoch.readingRowReplacements.get(omittedReply.id)).toBeUndefined();
+
+    const interveningReply = {
+      ...reply,
+      id: "intervening-reply",
+      timelineCursor: { epoch: "different", seq: 1 },
+    };
+    const transform: TimelineItemTransform = ({ sourceId }) =>
+      sourceId === omittedReply.id || sourceId === interveningReply.id ? [] : undefined;
+    const historyPrompt = { ...prompt, timelineCursor: { epoch: "current", seq: 2 } };
+    for (const [sourceSegment, tail, head, candidate] of [
+      ["tail", [omittedReply, interveningReply], [liveReply], liveReply],
+      ["head", [historyPrompt], [interveningReply, omittedReply], historyPrompt],
+    ] as const) {
+      const segmentInput = { ...input, tail: [...tail], head: [...head], transform };
+      const selected = present({ ...segmentInput, revealedMessageId: omittedReply.id });
+      expect(selected[sourceSegment]).toEqual([omittedReply]);
+      const afterFind = present({ ...segmentInput, revealedMessageId: null });
+      expect(afterFind[sourceSegment]).toEqual([]);
+      expect([...afterFind.tail, ...afterFind.head]).toEqual([candidate]);
+      expect
+        .soft(afterFind.readingRowReplacements.get(omittedReply.id), `from ${sourceSegment}`)
+        .toBeUndefined();
+    }
+  });
+
+  it("uses a following source at the front of the window and leaves unknown sources unmapped", () => {
+    const present = createStreamPresentation();
+    const input = {
+      ...presentationOptions,
+      display: "zen" as const,
+      tail: [reply, prompt],
+      head: [],
+      transform: (({ sourceId }) =>
+        sourceId === reply.id ? [] : undefined) satisfies TimelineItemTransform,
+      isTurnActive: false,
+    };
+    expect(present(input).readingRowReplacements.get(reply.id)).toBe(prompt.id);
+    const empty = present({ ...input, tail: [reply] });
+    expect(empty.tail).toEqual([]);
+    expect(empty.readingRowReplacements.get(reply.id)).toBeUndefined();
+    const reset = createStreamPresentation()({ ...input, tail: [prompt] });
+    expect(reset.readingRowReplacements.get(reply.id)).toBeUndefined();
+  });
+
+  it.each(["hideSuccessful", "zen"] as const)(
+    "preserves a Main Control prompt, its protected action, and already-hidden interactions in %s",
+    (display) => {
+      const protectedCall = successfulCall("protected");
+      const dispatch = toolCall("dispatch", "paseo.send_agent_prompt");
+      const tail = [prompt, protectedCall, dispatch, reply];
+      const result = createStreamPresentation()({
+        ...presentationOptions,
+        display,
+        tail,
+        head: [],
+        transform: undefined,
+        isTurnActive: false,
+        keepTurnDetailVisible: (item) => item.id === protectedCall.id,
+        revealedMessageId: dispatch.id,
+      });
+      expect(result.tail).toEqual([prompt, protectedCall, reply]);
+      expect(result.sourceTail).toEqual([prompt, protectedCall, reply]);
+    },
+  );
+
+  it.each(["hideSuccessful", "zen"] as const)(
+    "keeps the Open subagent action on its own legacy Main Control prompt in %s",
+    (display) => {
+      const ownPrompt: UserMessageItem = {
+        ...prompt,
+        messageId: "root",
+        turnId: "first",
+        timelineCursor: { epoch: "epoch", seq: 1 },
+      };
+      const otherPrompt: UserMessageItem = {
+        ...prompt,
+        id: "other",
+        messageId: "other-root",
+        turnId: "second",
+        timelineCursor: { epoch: "epoch", seq: 3 },
+      };
+      const dispatch = toolCall("receipt", "paseo.create_agent");
+      if (dispatch.payload.source !== "agent") throw new Error("Expected agent tool");
+      dispatch.turnId = "first";
+      dispatch.timelineCursor = { epoch: "epoch", seq: 2 };
+      dispatch.payload.data.detail = {
+        type: "unknown",
+        input: {},
+        output: {
+          topicDelegation: {
+            rootMessageId: "root",
+            messageId: "dispatch",
+            serverId: "host",
+            agentId: "child",
+          },
+        },
+      };
+      const tail = [ownPrompt, dispatch, otherPrompt, { ...reply, turnId: "second" }];
+      // The view builds the subagent index from canonical rows, then resolves the action
+      // against the rendered prompt. Reuse that boundary for legacy prompts with no topic.
+      const indexed = indexTimelineSubagents({
+        serverId: "host",
+        workspaceId: "workspace",
+        mainAgentId: "main",
+        timeline: [tail],
+        coverage: { epoch: "epoch", startSeq: 1, endSeq: 3 },
+      });
+      const presented = createStreamPresentation()({
+        ...presentationOptions,
+        display,
+        tail,
+        head: [],
+        transform: undefined,
+        isTurnActive: false,
+        keepTurnDetailVisible: keepsMainTimelineDetailVisible,
+      });
+      const prompts = presented.tail.filter((row) => row.kind === "user_message");
+      expect(prompts).toEqual([ownPrompt, otherPrompt]);
+      expect(resolveTimelineSubagentAction(indexed, prompts[0]!)).toMatchObject({
+        kind: "open",
+        target: { serverId: "host", agentId: "child" },
+      });
+      expect(resolveTimelineSubagentAction(indexed, prompts[1]!)).toBeUndefined();
+    },
+  );
 });

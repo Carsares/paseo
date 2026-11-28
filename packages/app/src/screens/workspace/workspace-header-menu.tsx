@@ -23,6 +23,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { ChatResultVisibilityMenuItems } from "@/agent-stream/result-visibility/control";
 import { TopicControlSurface } from "@/agent-stream/topic-card/topic-control-surface";
 import { WorkspaceAutopilotDefaultMenuItem } from "@/panels/main-control-autopilot";
 import { WorkspaceTodosView } from "@/todos/workspace-todos-view";
@@ -335,6 +336,7 @@ function WorkspaceHeaderMenuDesktopContent({
           {todos.item}
           <WorkspaceAutopilotDefaultMenuItem />
           <UserMessageAlignmentMenuItem />
+          <ChatResultVisibilityMenuItems />
           {extras}
           <WorkspaceHeaderWorkspaceActionItems {...props} />
         </DropdownMenuContent>
@@ -465,6 +467,7 @@ export function WorkspaceHeaderMenuMobile({
             </DropdownMenuItem>
           ) : null}
           <UserMessageAlignmentMenuItem />
+          <ChatResultVisibilityMenuItems />
           <WorkspacePaneActionItems pane={pane} />
           {scriptsMenu.trigger}
           {pluginMenu.rows}

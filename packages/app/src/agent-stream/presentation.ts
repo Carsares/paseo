@@ -13,6 +13,11 @@ import { getStreamItemMessageId, type StreamItem, type UserMessageItem } from "@
 import { collapseTurns, type TurnCollapse } from "./turn-collapse/model";
 import type { ReadingRowReplacements } from "./reading-anchor";
 import {
+  createResultVisibility,
+  getResultVisibilitySummary,
+  type createZenTurnObserver,
+} from "./result-visibility/model";
+import {
   createAgentInteractionProjection,
   createAgentSourceGrouping,
   getAgentMessage,
@@ -31,7 +36,9 @@ interface PresentationInput {
   expandedTurnHostIds: ReadonlySet<string>;
   isTurnActive: boolean;
   activeTurnId?: string | null;
+  activeTurnStartedAt?: Date | null;
   keepTurnDetailVisible?: (item: StreamItem) => boolean;
+  revealedMessageId?: string | null;
   /** Main chats hide agent lifecycle rows by default; detail panes pass true explicitly. */
   showAgentInteractions?: boolean;
 }
@@ -42,7 +49,10 @@ export interface StreamPresentation extends ToolCallDetailProjection {
   sourceHead: StreamItem[];
   hiddenItemIds: HiddenItemIds;
   turns: Omit<TurnCollapse, "tail">;
-  readingRowReplacements: ReadingRowReplacements;
+  readingRowReplacements: ReadingRowReplacements & {
+    /** Resolve an addressed message through its projections, without changing messages. */
+    getExplicit(id: string): string | undefined;
+  };
 }
 
 function groupedRowHosts(
@@ -78,7 +88,9 @@ function createRowIdentityIndex() {
     const rowIdBySourceId = new Map<string, string>();
     const sourceIdByRowId = new Map<string, string>();
     for (const item of rows) {
-      const sourceId = item.kind === "turn_summary" ? item.hostId : getStreamItemMessageId(item);
+      const displayed = getResultVisibilitySummary(item) ?? item;
+      const sourceId =
+        displayed.kind === "turn_summary" ? displayed.hostId : getStreamItemMessageId(displayed);
       // A plugin can split one source into several rows. Enter at the first row.
       if (!rowIdBySourceId.has(sourceId)) rowIdBySourceId.set(sourceId, item.id);
       sourceIdByRowId.set(item.id, sourceId);
@@ -103,25 +115,148 @@ interface ReadingProjectionInput {
   beforeGrouping: StreamRowIdentities;
   interactions: ReadingRowReplacements;
   groups: ReadingRowReplacements;
+  visibility?: ReadingRowReplacements;
+  omittedSources: {
+    tail: OmittedSourceProjection;
+    head: OmittedSourceProjection;
+  };
+  revealedMessageId: string | null | undefined;
   turns: StreamPresentation["turns"];
 }
 
-function readingRowReplacements(input: ReadingProjectionInput): ReadingRowReplacements {
+interface OmittedSourceProjection {
+  source: StreamItem[];
+  positions: ReadonlyMap<string, number>;
+}
+
+function omittedSourceReplacement(
+  projection: OmittedSourceProjection,
+  displayed: RowIdentities,
+  sourceId: string,
+  revealedMessageId: string | null | undefined,
+): string | undefined {
+  const { source, positions } = projection;
+  const position = positions.get(sourceId);
+  if (position === undefined) return undefined;
+  const epoch = source[position]?.timelineCursor?.epoch;
+  const visibleRowAt = (item: StreamItem) => {
+    const id = getStreamItemMessageId(item);
+    if (id === revealedMessageId) return undefined;
+    const candidateEpoch = item.timelineCursor?.epoch;
+    if (epoch && candidateEpoch && epoch !== candidateEpoch) return undefined;
+    return displayed.rowIdBySourceId.get(id);
+  };
+
+  // Prefer the earlier part of the same turn so its prompt can take over a removed
+  // answer. Otherwise stay at the next surviving source, or the preceding one at the end.
+  let earlier: string | undefined;
+  let sameTurn = true;
+  for (let index = position - 1; index >= 0; index--) {
+    const item = source[index]!;
+    sameTurn = sameTurn && !isTurnBoundary(item, source[index + 1]!);
+    earlier = visibleRowAt(item);
+    if (earlier) break;
+  }
+  if (earlier && sameTurn) return earlier;
+  for (let index = position + 1; index < source.length; index++) {
+    const next = visibleRowAt(source[index]!);
+    if (next) return next;
+  }
+  return earlier;
+}
+
+function staysInEpochToSegmentEdge(
+  source: StreamItem[],
+  position: number,
+  step: 1 | -1,
+  epoch: string,
+): boolean {
+  // An omitted row can still mark an epoch boundary before the segment edge.
+  for (let i = position + step; i >= 0 && i < source.length; i += step) {
+    const candidateEpoch = source[i]!.timelineCursor?.epoch;
+    if (candidateEpoch !== undefined && candidateEpoch !== epoch) return false;
+  }
+  return true;
+}
+
+function adjacentOmittedSourceReplacement(
+  input: ReadingProjectionInput,
+  sourceId: string,
+): string | undefined {
+  const { tail, head } = input.omittedSources;
+  const tailPosition = tail.positions.get(sourceId);
+  const fromTail = tailPosition !== undefined;
+  const position = tailPosition ?? head.positions.get(sourceId);
+  if (position === undefined) return undefined;
+  const source = fromTail ? tail.source : head.source;
+  const epoch = source[position]?.timelineCursor?.epoch;
+  // Keep legacy rows eligible for same-segment replacement only.
+  if (epoch === undefined) return undefined;
+
+  const step = fromTail ? 1 : -1;
+  if (!staysInEpochToSegmentEdge(source, position, step, epoch)) return undefined;
+
+  const adjacent = fromTail ? head.source : tail.source;
+  const displayed = fromTail ? input.displayed.head : input.displayed.tail;
+  for (let i = fromTail ? 0 : adjacent.length - 1; i >= 0 && i < adjacent.length; i += step) {
+    const item = adjacent[i]!;
+    const candidateEpoch = item.timelineCursor?.epoch;
+    if (candidateEpoch === undefined) continue;
+    if (candidateEpoch !== epoch) break;
+    const id = getStreamItemMessageId(item);
+    if (id === input.revealedMessageId) continue;
+    const row = displayed.rowIdBySourceId.get(id);
+    if (row !== undefined) return row;
+  }
+  return undefined;
+}
+
+function readingRowReplacements(
+  input: ReadingProjectionInput,
+): StreamPresentation["readingRowReplacements"] {
+  const getSourceId = (id: string) =>
+    sourceIdForRow(input.previous, id) ?? sourceIdForRow(input.beforeGrouping, id) ?? id;
+  const getExplicit = (id: string) => {
+    if (sourceIdForRow(input.displayed, id) !== undefined) return undefined;
+    const visibilityTarget = input.visibility?.get(id);
+    if (visibilityTarget && sourceIdForRow(input.displayed, visibilityTarget) !== undefined) {
+      return visibilityTarget;
+    }
+    const sourceId = getSourceId(id);
+    const interactionHost = input.interactions.get(sourceId) ?? sourceId;
+    const currentRow = rowIdForSource(input.beforeGrouping, interactionHost) ?? interactionHost;
+    // Expanded turns render individual calls; their earlier group must not capture them.
+    const groupHost = input.turns.nestedItemIds.has(currentRow)
+      ? currentRow
+      : (input.groups.get(currentRow) ?? currentRow);
+    const foldedHost = input.turns.hostIdByHiddenRowId.get(groupHost) ?? groupHost;
+    const visibilityHost = input.visibility?.get(foldedHost);
+    const target = visibilityHost ?? rowIdForSource(input.displayed, foldedHost) ?? foldedHost;
+    const targetExists = sourceIdForRow(input.displayed, target) !== undefined;
+    return target !== id && targetExists ? target : undefined;
+  };
   return {
+    getExplicit,
     get(id) {
       if (sourceIdForRow(input.displayed, id) !== undefined) return undefined;
-      const sourceId =
-        sourceIdForRow(input.previous, id) ?? sourceIdForRow(input.beforeGrouping, id) ?? id;
-      const interactionHost = input.interactions.get(sourceId) ?? sourceId;
-      const currentRow = rowIdForSource(input.beforeGrouping, interactionHost) ?? interactionHost;
-      // Expanded turns render individual calls; their earlier group must not capture them.
-      const groupHost = input.turns.nestedItemIds.has(currentRow)
-        ? currentRow
-        : (input.groups.get(currentRow) ?? currentRow);
-      const foldedHost = input.turns.hostIdByHiddenRowId.get(groupHost) ?? groupHost;
-      const target = rowIdForSource(input.displayed, foldedHost) ?? foldedHost;
-      const targetExists = sourceIdForRow(input.displayed, target) !== undefined;
-      return target !== id && targetExists ? target : undefined;
+      const target = getExplicit(id);
+      if (target !== undefined) return target;
+      const sourceId = getSourceId(id);
+      return (
+        omittedSourceReplacement(
+          input.omittedSources.tail,
+          input.displayed.tail,
+          sourceId,
+          input.revealedMessageId,
+        ) ??
+        omittedSourceReplacement(
+          input.omittedSources.head,
+          input.displayed.head,
+          sourceId,
+          input.revealedMessageId,
+        ) ??
+        adjacentOmittedSourceReplacement(input, sourceId)
+      );
     },
   };
 }
@@ -150,11 +285,94 @@ const NO_COLLAPSED_TURNS: StreamPresentation["turns"] = collapseTurns({
   previousSummaryRowsByHostId: new Map(),
 });
 
+type DisplayProjection = Omit<
+  StreamPresentation,
+  "readingRowReplacements" | "sourceTail" | "sourceHead" | "hiddenItemIds"
+>;
+
+function mergeMaps<K, V>(a: ReadonlyMap<K, V>, b: ReadonlyMap<K, V>): ReadonlyMap<K, V> {
+  if (a.size === 0) return b;
+  if (b.size === 0) return a;
+  return new Map([...a, ...b]);
+}
+
+function mergeTurns(
+  a: StreamPresentation["turns"],
+  b: StreamPresentation["turns"],
+): StreamPresentation["turns"] {
+  if (!b.summaryRowsByHostId.size) return a;
+  if (!a.summaryRowsByHostId.size) return b;
+  const nestedItemIds =
+    b.nestedItemIds.size === 0
+      ? a.nestedItemIds
+      : new Set([...a.nestedItemIds, ...b.nestedItemIds]);
+  return {
+    summaryRowsByHostId: mergeMaps(a.summaryRowsByHostId, b.summaryRowsByHostId),
+    hostIdByFoldedMessageId: mergeMaps(a.hostIdByFoldedMessageId, b.hostIdByFoldedMessageId),
+    hostIdByHiddenRowId: mergeMaps(a.hostIdByHiddenRowId, b.hostIdByHiddenRowId),
+    nestedItemIds,
+  };
+}
+
+function createSelectedSourceProjection() {
+  let lastRows: StreamItem[] | undefined;
+  let lastSource: StreamItem[] | undefined;
+  let lastMessageId: string | null | undefined;
+  let output: StreamItem[] = [];
+  return (rows: StreamItem[], source: StreamItem[], messageId: string | null | undefined) => {
+    if (!messageId) return rows;
+    if (rows === lastRows && source === lastSource && messageId === lastMessageId) return output;
+    lastRows = rows;
+    lastSource = source;
+    lastMessageId = messageId;
+    output = rows;
+    if (rows.some((item) => getStreamItemMessageId(item) === messageId)) return output;
+    // An explicit empty plugin replacement still has a searchable source row. Insert only
+    // the selected source at its original place, using the already filtered timeline.
+    const index = source.findIndex((item) => getStreamItemMessageId(item) === messageId);
+    const item = source[index];
+    if (!item) return output;
+    const followingIds = new Set(source.slice(index + 1).map(getStreamItemMessageId));
+    const next = rows.findIndex((row) => followingIds.has(getStreamItemMessageId(row)));
+    const insertion = next < 0 ? rows.length : next;
+    output = [...rows.slice(0, insertion), item, ...rows.slice(insertion)];
+    return output;
+  };
+}
+
+function createSelectedFoldProjection() {
+  let lastResult: DisplayProjection | undefined;
+  let lastTail: StreamItem[] | undefined;
+  let lastMessageId: string | null | undefined;
+  let output: StreamItem[] = [];
+  return (result: DisplayProjection, tail: StreamItem[], messageId: string | null | undefined) => {
+    if (!messageId) return result.tail;
+    const hostId = result.turns.hostIdByFoldedMessageId.get(messageId);
+    const summary = hostId ? result.turns.summaryRowsByHostId.get(hostId) : undefined;
+    if (!summary || summary.expanded) return result.tail;
+    if (lastResult?.tail === result.tail && lastTail === tail && lastMessageId === messageId)
+      return output;
+    lastResult = result;
+    lastTail = tail;
+    lastMessageId = messageId;
+    // A hit inside an existing source fold reveals only the matching rows.
+    const selected = tail.filter((row) => getStreamItemMessageId(row) === messageId);
+    output = result.tail.flatMap((row) => (row === summary ? [row, ...selected] : [row]));
+    return output;
+  };
+}
+
 /** Source messages reach plugins before display projection. */
-export function createStreamPresentation() {
+export function createStreamPresentation(observeTurn?: ReturnType<typeof createZenTurnObserver>) {
   const projectAgentInteractions = createAgentInteractionProjection();
   const groupAgentSources = createAgentSourceGrouping();
   const userMessageCache = new WeakMap<UserMessageItem, UserMessageItem>();
+  const pluginSources = new WeakMap<StreamItem, StreamItem>();
+  const getSource = (row: StreamItem) => pluginSources.get(row) ?? row;
+  const projectVisibility = createResultVisibility(observeTurn);
+  const selectHistorySource = createSelectedSourceProjection();
+  const selectHeadSource = createSelectedSourceProjection();
+  const selectFoldedSource = createSelectedFoldProjection();
 
   function presentUserMessage(item: UserMessageItem): UserMessageItem {
     const cached = userMessageCache.get(item);
@@ -176,6 +394,7 @@ export function createStreamPresentation() {
   let historyShowInteractions: boolean | undefined;
   let historySourceBoundary: ReadonlyMap<string, AgentSourceGroup> | undefined;
   let historyRows: StreamItem[] = [];
+  let historyOmittedSources: OmittedSourceProjection = { source: [], positions: new Map() };
   let hasHistorySources = false;
   let preparedTail: StreamItem[] | undefined;
   let preparedAutoExpandReasoning: boolean | undefined;
@@ -242,7 +461,7 @@ export function createStreamPresentation() {
     showInteractions: boolean,
     getSourceGroup: (id: string) => AgentSourceGroup | undefined,
     streaming = false,
-  ): StreamItem[] {
+  ): { rows: StreamItem[]; omitted: OmittedSourceProjection } {
     // In simplified mode an incoming event is a prompt. Preserve provenance even
     // if an installed plugin handles the underlying tool type.
     const transformable = projectPluginTimelineItems(
@@ -250,18 +469,34 @@ export function createStreamPresentation() {
       showInteractions ? transform : withoutSourceTransform(transform),
       streaming ? "streaming" : "complete",
     );
-    return transformable.flatMap((item) =>
-      presentRows(item, getSourceGroup(item.id), showInteractions),
-    );
+    const omitted = new Map<string, number>();
+    if (transformable !== items) {
+      const originals = new Map(items.map((item) => [getStreamItemMessageId(item), item]));
+      const represented = new Set<string>();
+      for (const row of transformable) {
+        const messageId = getStreamItemMessageId(row);
+        represented.add(messageId);
+        if (row.kind !== "plugin" || !row.sourceId) continue;
+        const source = originals.get(messageId);
+        if (source) pluginSources.set(row, source);
+      }
+      for (const [index, item] of items.entries()) {
+        const messageId = getStreamItemMessageId(item);
+        if (!represented.has(messageId)) omitted.set(messageId, index);
+      }
+    }
+    return {
+      rows: transformable.flatMap((item) =>
+        presentRows(item, getSourceGroup(item.id), showInteractions),
+      ),
+      omitted: { source: items, positions: omitted },
+    };
   }
 
   function collapse(
     projection: ToolCallDetailProjection,
     input: PresentationInput,
-  ): Omit<
-    StreamPresentation,
-    "readingRowReplacements" | "sourceTail" | "sourceHead" | "hiddenItemIds"
-  > {
+  ): DisplayProjection {
     const collapseRegularTurns = input.display === "collapseTurns";
     if (!collapseRegularTurns && (input.showAgentInteractions || !hasHistorySources)) {
       return { ...projection, turns: NO_COLLAPSED_TURNS };
@@ -310,6 +545,46 @@ export function createStreamPresentation() {
     };
   }
 
+  function projectResults(
+    projection: DisplayProjection,
+    input: PresentationInput,
+    streams: { unfoldedTail: StreamItem[]; sourceTail: StreamItem[]; sourceHead: StreamItem[] },
+  ) {
+    const { display, revealedMessageId } = input;
+    if (display !== "hideSuccessful" && display !== "zen") {
+      // A legacy background turn may start and finish before the reader first opens Zen.
+      projectVisibility.observeTurn({
+        sourceTail: streams.sourceTail,
+        sourceHead: streams.sourceHead,
+        isTurnActive: input.isTurnActive,
+        activeTurnStartedAt: input.activeTurnStartedAt,
+      });
+      return { result: projection, visibility: undefined };
+    }
+    const tail = selectFoldedSource(projection, streams.unfoldedTail, revealedMessageId);
+    const projected = projectVisibility({
+      display,
+      tail,
+      head: projection.head,
+      sourceTail: streams.sourceTail,
+      sourceHead: streams.sourceHead,
+      getSource,
+      keepDetailVisible: input.keepTurnDetailVisible,
+      revealedMessageId,
+      expandedHostIds: input.expandedTurnHostIds,
+      isTurnActive: input.isTurnActive,
+      activeTurnId: input.activeTurnId,
+      activeTurnStartedAt: input.activeTurnStartedAt,
+    });
+    const turns = mergeTurns(projection.turns, mergeTurns(projected.tail, projected.head));
+    const result = { ...projection, tail: projected.tail.rows, head: projected.head.rows, turns };
+    const visibility: ReadingRowReplacements = {
+      get: (id) =>
+        projected.head.hostIdByHiddenRowId.get(id) ?? projected.tail.hostIdByHiddenRowId.get(id),
+    };
+    return { result, visibility };
+  }
+
   return (input: PresentationInput): StreamPresentation => {
     // Interaction rows are removed before plugin transforms, tool grouping, and turn folding.
     // Keep the source projection alongside the display projection so search and the outline
@@ -323,9 +598,11 @@ export function createStreamPresentation() {
     const sourceHead = interactionProjection.head;
     const showInteractions = input.showAgentInteractions === true;
     const sources = showInteractions ? undefined : groupAgentSources(sourceTail, sourceHead);
+    const usesResultVisibility = input.display === "hideSuccessful" || input.display === "zen";
     // In Main Control, the turn summary owns tool folding so a completed call
     // cannot become the visible host of a group containing a failed or opaque one.
-    const canGroupTools = input.display !== "full" && !input.keepTurnDetailVisible;
+    const canGroupTools =
+      !usesResultVisibility && input.display !== "full" && !input.keepTurnDetailVisible;
     const level: ToolCallDetailLevel = canGroupTools ? "overview" : "detailed";
     // Retained history is not reprojected or regrouped on each live text update.
     if (
@@ -334,25 +611,30 @@ export function createStreamPresentation() {
       historyShowInteractions !== showInteractions ||
       historySourceBoundary !== sources?.boundary
     ) {
-      historyRows = projectRows(
+      const history = projectRows(
         sourceTail,
         input.transform,
         showInteractions,
         (id) => sources?.boundary.get(id) ?? sources?.history.get(id),
       );
+      historyRows = history.rows;
+      historyOmittedSources = history.omitted;
       historySource = sourceTail;
       historyTransform = input.transform;
       historyShowInteractions = showInteractions;
       historySourceBoundary = sources?.boundary;
       hasHistorySources = historyRows.some((item) => sources?.history.has(item.id));
     }
-    const head = projectRows(
+    const projectedHead = projectRows(
       sourceHead,
       input.transform,
       showInteractions,
       (id) => sources?.boundary.get(id) ?? sources?.live.get(id),
       true,
     );
+    const revealedMessageId = usesResultVisibility ? input.revealedMessageId : undefined;
+    const visibleHistory = selectHistorySource(historyRows, sourceTail, revealedMessageId);
+    const head = selectHeadSource(projectedHead.rows, sourceHead, revealedMessageId);
     if (
       preparedTail !== historyRows ||
       preparedLevel !== level ||
@@ -368,12 +650,17 @@ export function createStreamPresentation() {
     }
     const projection = projectToolCallDetailLevel({
       level,
-      tail: historyRows,
+      tail: visibleHistory,
       head,
       preparedHistory,
       isTurnActive: input.isTurnActive,
     });
-    const result = collapse(projection, input);
+    const collapsedResult = collapse(projection, input);
+    const { result, visibility } = projectResults(collapsedResult, input, {
+      unfoldedTail: projection.tail,
+      sourceTail,
+      sourceHead,
+    });
     // Only the trailing retained group can absorb head rows. Reuse the retained
     // index across streaming updates rather than walking the full history again.
     const last = projection.tail.at(-1);
@@ -382,7 +669,7 @@ export function createStreamPresentation() {
       projection.groupsByHostId,
     );
     const retainedGroupHosts = historyGroupHosts;
-    const beforeGrouping = { tail: indexHistory(historyRows), head: indexHead(head) };
+    const beforeGrouping = { tail: indexHistory(visibleHistory), head: indexHead(head) };
     const displayed = {
       tail: indexDisplayedTail(result.tail),
       head: indexDisplayedHead(result.head),
@@ -393,7 +680,10 @@ export function createStreamPresentation() {
       beforeGrouping,
       interactions: interactionProjection.readingRowReplacements,
       groups: { get: (id) => liveGroupHosts.get(id) ?? retainedGroupHosts.get(id) },
-      turns: result.turns,
+      turns: collapsedResult.turns,
+      visibility,
+      omittedSources: { tail: historyOmittedSources, head: projectedHead.omitted },
+      revealedMessageId,
     });
     previousDisplayedRows = displayed;
     return {
