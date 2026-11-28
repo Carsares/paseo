@@ -7,9 +7,11 @@ import { PortalProvider } from "@gorhom/portal";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { cdp, page, userEvent } from "vitest/browser";
 import { ToastApiProvider } from "@/contexts/toast-api-context";
 import { KeyboardActionDispatcherProvider } from "@/keyboard/keyboard-action-dispatcher-context";
 import { KeyboardShiftProvider } from "@/keyboard/shift";
+import { CommandCenterProvider } from "@/command-center/provider";
 import { APP_SETTINGS_QUERY_KEY, DEFAULT_CLIENT_SETTINGS } from "@/hooks/use-settings/storage";
 import { createMessageSubmissionWriter } from "./submission/writer";
 import { dispatchComposerAgentMessage, type ComposerSendClient } from "./actions";
@@ -25,12 +27,32 @@ import { createUserMessage } from "@/types/stream";
 import { buildDraftStoreKey } from "@/stores/draft-keys";
 import { useDraftStore } from "@/stores/draft-store";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
+import { DirectorySync } from "@/runtime/directory-sync";
+import { SendingSection } from "@/screens/settings/general/sending-section";
+import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
 import { useAgentInputDraft } from "./draft/input-draft";
 import { Composer } from "./index";
 import type { MainControlRouteScope } from "./main-control-route";
 
+// The browser suite's Unistyles substitute does not report an active breakpoint.
+vi.mock("@/constants/layout", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@/constants/layout")>();
+  return {
+    ...original,
+    useIsCompactFormFactor: () => {
+      const compact = original.useIsCompactFormFactor();
+      return compact || window.innerWidth <= 320;
+    },
+  };
+});
+
 const sendAgentMessage = vi.fn<ComposerSendClient["sendAgentMessage"]>();
 const fakeClient: ComposerSendClient = { sendAgentMessage, uploadFile: vi.fn() };
+const sendingSettings = (
+  <section aria-label="Sending settings">
+    <SendingSection />
+  </section>
+);
 
 beforeEach(() => {
   vi.stubGlobal("React", React);
@@ -54,6 +76,7 @@ interface ComposerTestOptions {
   resolveBurstTopicDelivery?: ResolveBurstTopicDelivery;
   onSubmit?: (payload: MessagePayload) => Promise<void>;
   onSide?: () => Promise<void>;
+  showSendingSettings?: boolean;
 }
 
 function DraftComposer({
@@ -110,6 +133,22 @@ function createToast() {
   return { success: vi.fn(), error: vi.fn(), show: vi.fn(), copied: vi.fn() };
 }
 
+function ComposerTestProviders({ children }: React.PropsWithChildren) {
+  return (
+    <SafeAreaProvider>
+      <KeyboardProvider>
+        <KeyboardActionDispatcherProvider>
+          <KeyboardShiftProvider>
+            <CommandCenterProvider>
+              <PortalProvider>{children}</PortalProvider>
+            </CommandCenterProvider>
+          </KeyboardShiftProvider>
+        </KeyboardActionDispatcherProvider>
+      </KeyboardProvider>
+    </SafeAreaProvider>
+  );
+}
+
 function mount(agentId: string, compact = false, options: ComposerTestOptions = {}) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, {
@@ -130,19 +169,13 @@ function mount(agentId: string, compact = false, options: ComposerTestOptions = 
         options={nextOptions}
       />
     );
-    const dropZone = <FileDropZone>{editor}</FileDropZone>;
     return (
       <QueryClientProvider client={queryClient}>
         <ToastApiProvider api={toast}>
-          <SafeAreaProvider>
-            <KeyboardProvider>
-              <KeyboardActionDispatcherProvider>
-                <KeyboardShiftProvider>
-                  <PortalProvider>{dropZone}</PortalProvider>
-                </KeyboardShiftProvider>
-              </KeyboardActionDispatcherProvider>
-            </KeyboardProvider>
-          </SafeAreaProvider>
+          <ComposerTestProviders>
+            <FileDropZone>{editor}</FileDropZone>
+            {nextOptions.showSendingSettings && sendingSettings}
+          </ComposerTestProviders>
         </ToastApiProvider>
       </QueryClientProvider>
     );
@@ -150,6 +183,7 @@ function mount(agentId: string, compact = false, options: ComposerTestOptions = 
   const view = render(tree(agentId));
   return {
     ...view,
+    queryClient,
     switchTo: (target: string, nextOptions?: ComposerTestOptions) =>
       view.rerender(tree(target, nextOptions)),
     editor: () => view.container.querySelector("textarea")!,
@@ -177,13 +211,13 @@ it("stages three ordered parts without sending, isolates targets, and commits on
   expect(sendAgentMessage).not.toHaveBeenCalled();
 
   view.switchTo("another-target");
-  await waitFor(() => expect(view.getByTestId("composer-burst-count").textContent).toContain("0"));
+  await waitFor(() => expect(view.queryByTestId("composer-burst-tray")).toBeNull());
   expect(sendAgentMessage).not.toHaveBeenCalled();
   view.switchTo("controller");
   await waitFor(() => expect(view.getByTestId("composer-burst-count").textContent).toContain("3"));
 
   enter(view.editor());
-  await waitFor(() => expect(view.getByTestId("composer-burst-count").textContent).toContain("0"));
+  await waitFor(() => expect(view.queryByTestId("composer-burst-tray")).toBeNull());
   expect(sendAgentMessage).toHaveBeenCalledExactlyOnceWith(
     "controller",
     "Part 1:\n第一句\n\nPart 2:\n第二句\n\nPart 3:\n第三句",
@@ -201,7 +235,7 @@ it("ignores composing and repeated Enter, preserves a failed group and retries i
   enter(view.editor(), { isComposing: true });
   fireEvent.keyDown(view.editor(), { key: "Enter", keyCode: 229 });
   expect(view.editor().value).toBe("candidate");
-  expect(view.getByTestId("composer-burst-count").textContent).toContain("0");
+  expect(view.queryByTestId("composer-burst-tray")).toBeNull();
 
   enter(view.editor());
   enter(view.editor(), { repeat: true });
@@ -219,7 +253,7 @@ it("ignores composing and repeated Enter, preserves a failed group and retries i
   expect(view.getByTestId("composer-burst-count").textContent).toContain("1");
 
   fireEvent.click(view.getByTestId("burst-browser-send"));
-  await waitFor(() => expect(view.getByTestId("composer-burst-count").textContent).toContain("0"));
+  await waitFor(() => expect(view.queryByTestId("composer-burst-tray")).toBeNull());
   expect(view.editor().value).toBe("");
   expect(sendAgentMessage).toHaveBeenCalledTimes(2);
   expect(sendAgentMessage.mock.calls[1]).toEqual(sendAgentMessage.mock.calls[0]);
@@ -255,9 +289,7 @@ it("reuses the ID after undoing a clear and gives an identical rebuilt group a n
   clear();
   stage();
   send();
-  await waitFor(() =>
-    expect(view.getByTestId("composer-burst-count").textContent).toBe("0 unsent parts"),
-  );
+  await waitFor(() => expect(view.queryByTestId("composer-burst-tray")).toBeNull());
   expect(submit.mock.calls[2][0].clientMessageId).not.toBe(first);
 });
 
@@ -363,8 +395,8 @@ it("stores attachments with their parts and keeps a second target's draft during
   expect(sendAgentMessage).toHaveBeenCalledTimes(1);
 
   view.switchTo("compact-controller");
-  await waitFor(() => expect(view.getByTestId("composer-burst-count").textContent).toContain("0"));
-  expect(view.editor().value).toBe("");
+  await waitFor(() => expect(view.editor().value).toBe(""));
+  await waitFor(() => expect(view.queryByTestId("composer-burst-tray")).toBeNull());
 });
 
 function setAttachments(draftKey: string, attachments: UserComposerAttachment[]) {
@@ -576,13 +608,19 @@ it("keeps the two compact recipient drafts separate and rechecks @main before pa
 
 it("sends only the current tail with the configured shortcut while the tray is off", async () => {
   sendAgentMessage.mockResolvedValue({});
-  const view = mount("toggle-target");
+  const view = mount("toggle-target", false, { showSendingSettings: true });
   await waitFor(() => expect(view.editor().disabled).toBe(false));
   type(view.editor(), "Keep me staged");
   enter(view.editor());
-  const toggle = view.getByTestId("composer-burst-toggle");
-  fireEvent.click(toggle);
+  const toggle = page.getByTestId("composer-burst-toggle");
+  const setting = page.getByRole("region", { name: "Sending settings" }).getByRole("switch");
+  await toggle.click();
+  await expect.element(setting).toHaveAttribute("aria-checked", "false");
   await waitFor(() => expect(view.queryByTestId("composer-burst-tray")).toBeNull());
+  expect(view.queryByTestId("composer-burst-toggle-badge")).toBeNull();
+  expect(view.queryClient.getQueryData(APP_SETTINGS_QUERY_KEY)).toMatchObject({
+    burstDraftEnabled: false,
+  });
 
   type(view.editor(), "Fast send");
   enter(view.editor());
@@ -596,10 +634,57 @@ it("sends only the current tail with the configured shortcut while the tray is o
       "true",
     ),
   );
-  fireEvent.click(view.getByTestId("composer-burst-toggle"));
+  await setting.click();
+  await expect.element(toggle).toHaveAttribute("aria-checked", "true");
   await waitFor(() =>
     expect(view.getByTestId("composer-burst-tray").textContent).toContain("Keep me staged"),
   );
+});
+
+it("keeps a single toolbar switch and counts only staged parts through edits and undo", async () => {
+  await page.viewport(1024, 768);
+  const view = mount("toolbar-badge");
+  await waitFor(() => expect(view.editor().disabled).toBe(false));
+  const editor = view.editor();
+  const toolbar = within(view.getByTestId("message-input-root"));
+  const toggle = toolbar.getByRole("switch", { name: /Multi-part drafts/ });
+  expect(view.getAllByRole("switch")).toEqual([toggle]);
+  expect(view.queryByTestId("composer-burst-tray")).toBeNull();
+  expect(view.queryByTestId("composer-burst-toggle-badge")).toBeNull();
+  expect(view.getByTestId("burst-browser-send").textContent).toBe("");
+
+  for (const [sentence, count] of [
+    ["First part", "1"],
+    ["Second part", "2"],
+  ]) {
+    type(editor, sentence);
+    enter(editor);
+    expect(view.getByTestId("composer-burst-toggle-badge").textContent).toBe(count);
+  }
+  type(editor, "Unstaged tail");
+  expect(view.getByRole("button", { name: "Send 3 parts" }).textContent).toBe("");
+  expect(view.getByTestId("composer-burst-toggle-badge").textContent).toBe("2");
+
+  fireEvent.click(view.getAllByRole("button", { name: "Edit" })[0]);
+  fireEvent.change(view.getByRole("textbox", { name: "Edit" }), {
+    target: { value: "Revised first part" },
+  });
+  fireEvent.click(view.getByRole("button", { name: "Save" }));
+  await expect.element(page.getByText("Revised first part", { exact: true })).toBeVisible();
+  expect(view.getByTestId("composer-burst-toggle-badge").textContent).toBe("2");
+  fireEvent.click(view.getAllByRole("button", { name: "Remove" })[0]);
+  expect(view.getByTestId("composer-burst-toggle-badge").textContent).toBe("1");
+  fireEvent.click(view.getByRole("button", { name: "Undo" }));
+  expect(view.queryByText("Revised first part")).not.toBeNull();
+  expect(view.getByTestId("composer-burst-toggle-badge").textContent).toBe("2");
+
+  act(() => editor.focus());
+  await page.getByTestId("composer-burst-toggle").click();
+  expect(document.activeElement).toBe(editor);
+  expect(view.editor()).toBe(editor);
+  expect(toolbar.getByRole("switch", { name: /Multi-part drafts/ })).toBe(toggle);
+  expect(editor.value).toBe("Unstaged tail");
+  expect(sendAgentMessage).not.toHaveBeenCalled();
 });
 
 it("runs the client slash action from both burst entry points and retains the staged group", async () => {
@@ -622,29 +707,170 @@ it("runs the client slash action from both burst entry points and retains the st
   expect(sendAgentMessage).not.toHaveBeenCalled();
 });
 
-it("keeps compact Stop distinct from Send during an active turn with a staged part", async () => {
+it("cancels and sends from separate controls during an active turn with a staged part", async () => {
   const agentId = "stop-target";
-  useSessionStore.getState().initializeSession(serverId, null);
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const cancellation = Promise.withResolvers<void>();
+  const cancel = vi.spyOn(client, "cancelAgent").mockReturnValue(cancellation.promise);
+  attachRuntimeClient(client);
+  useSessionStore.getState().initializeSession(serverId, client);
+  const directory = new DirectorySync(serverId, {
+    onAgentStoppedRunning: () => {},
+    markAgentLoading: () => {},
+    markAgentReady: () => {},
+    markAgentError: () => {},
+  });
+  const runtime = getHostRuntimeStore();
+  const forwardTransition = runtime.applyAgentTurnLiveness.bind(runtime);
+  vi.spyOn(runtime, "applyAgentTurnLiveness").mockImplementation((host, target, transition) => {
+    if (host === serverId) directory.applyAgentTurnLiveness(target, transition);
+    else forwardTransition(host, target, transition);
+  });
+  const now = new Date().toISOString();
+  directory.acceptAgent(
+    normalizeAgentSnapshot(
+      {
+        id: agentId,
+        provider: "codex",
+        cwd: "/test",
+        createdAt: now,
+        updatedAt: now,
+        lastUserMessageAt: null,
+        status: "running",
+        model: null,
+        capabilities: {
+          supportsStreaming: true,
+          supportsSessionPersistence: true,
+          supportsDynamicModes: true,
+          supportsMcpServers: true,
+          supportsReasoningStream: true,
+          supportsToolInvocations: true,
+        },
+        currentModeId: null,
+        availableModes: [],
+        pendingPermissions: [],
+        persistence: null,
+        title: null,
+        labels: {},
+      },
+      serverId,
+    ),
+  );
+  sendAgentMessage.mockResolvedValue({});
   const view = mount(agentId, true);
   await waitFor(() => expect(view.editor().disabled).toBe(false));
   type(view.editor(), "Part to send");
   fireEvent.click(view.getByTestId("composer-burst-store"));
-  act(() =>
-    useSessionStore.getState().beginAgentMessageSubmission(
-      serverId,
-      agentId,
-      createUserMessage({
-        clientMessageId: "active-turn",
-        text: "Previous message",
-        timestamp: new Date(),
-      }),
-    ),
-  );
-  const stop = view.getByRole("button", { name: "Stop agent" });
-  expect(stop).not.toBe(view.getByTestId("burst-browser-send"));
-  expect(view.getByRole("button", { name: "Send 1 part" })).toBe(
-    view.getByTestId("burst-browser-send"),
-  );
+  expect(view.getAllByRole("button", { name: "Stop agent" })).toHaveLength(1);
+  const send = view.getByRole("button", { name: "Send 1 part" });
+  expect(send).toBe(view.getByTestId("burst-browser-send"));
+  await page.getByRole("button", { name: "Stop agent" }).click();
+  expect(cancel).toHaveBeenCalledExactlyOnceWith(agentId);
+  expect(sendAgentMessage).not.toHaveBeenCalled();
+  const canceling = page.getByRole("button", { name: "Canceling agent" });
+  await expect.element(canceling).toBeDisabled();
+  await canceling.click({ force: true });
+  expect(cancel).toHaveBeenCalledTimes(1);
+  const sendButton = page.getByRole("button", { name: "Send 1 part" });
+  await expect.element(sendButton).toBeEnabled();
+  await sendButton.click();
+  await waitFor(() => expect(sendAgentMessage).toHaveBeenCalledTimes(1));
+  expect(sendAgentMessage.mock.calls[0].slice(0, 2)).toEqual([agentId, "Part to send"]);
+  expect(cancel).toHaveBeenCalledTimes(1);
+  await act(async () => cancellation.resolve());
+  await expect.element(page.getByRole("button", { name: "Stop agent" })).toBeEnabled();
+});
+
+it.for([
+  { name: "the mouse moved away", moveMouseAway: true },
+  { name: "the mouse still hovers", moveMouseAway: false },
+])(
+  "hides the compact send tooltip during touch when $name",
+  async ({ moveMouseAway }, { onTestFinished }) => {
+    const { innerWidth, innerHeight } = window;
+    onTestFinished(() => page.viewport(innerWidth, innerHeight));
+    await page.viewport(320, 720);
+    const finePointer = window.matchMedia("(hover: hover) and (pointer: fine)");
+    expect(window.innerWidth).toBe(320);
+    expect(finePointer.matches).toBe(true);
+
+    mount("mixed-pointer-send", true);
+    const editor = page.getByRole("textbox", { name: "Message agent..." });
+    await editor.fill("One part");
+    const send = page.getByRole("button", { name: "Send 1 part", exact: true });
+    const tooltip = page.getByRole("tooltip").getByText("Send 1 part", { exact: true });
+    await expect.element(send).toBeEnabled();
+    await send.hover();
+    await expect.element(tooltip).toBeVisible();
+    if (moveMouseAway) {
+      await editor.hover();
+      await expect.element(tooltip).not.toBeInTheDocument();
+    }
+
+    const button = send.element();
+    const { left, top, width, height } = button.getBoundingClientRect();
+    const frame = window.frameElement?.getBoundingClientRect();
+    const x = (frame?.left ?? 0) + left + width / 2;
+    const y = (frame?.top ?? 0) + top + height / 2;
+    const pointerDown = vi.fn();
+    const pointerEnd = vi.fn();
+    button.addEventListener("pointerdown", pointerDown, { once: true });
+    button.addEventListener("pointerup", pointerEnd, { once: true });
+    button.addEventListener("pointercancel", pointerEnd, { once: true });
+    try {
+      // CDP dispatches a real touch without changing the primary pointer's media queries.
+      await cdp().send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+      expect(pointerDown).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ pointerType: "touch", isTrusted: true }),
+      );
+      expect(finePointer.matches).toBe(true);
+      expect(button).toBeInstanceOf(HTMLElement);
+      (button as HTMLElement).focus();
+      expect(button).toHaveFocus();
+      // A compatibility mouse event has no pointerType and must not reopen the tooltip.
+      button.dispatchEvent(
+        new MouseEvent("mouseover", { bubbles: true, relatedTarget: editor.element() }),
+      );
+      // Keep the finger down through tooltip layout and its 80ms enter animation.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(pointerEnd).not.toHaveBeenCalled();
+      expect(tooltip.query()).toBeNull();
+    } finally {
+      await cdp().send("Input.dispatchTouchEvent", { type: "touchCancel", touchPoints: [] });
+      button.removeEventListener("pointerdown", pointerDown);
+      button.removeEventListener("pointerup", pointerEnd);
+      button.removeEventListener("pointercancel", pointerEnd);
+    }
+
+    await editor.hover();
+    await send.hover();
+    await expect.element(tooltip).toBeVisible();
+  },
+);
+
+it("shows the wide send tooltip on keyboard focus with a touch primary pointer", async ({
+  onTestFinished,
+}) => {
+  const { innerWidth, innerHeight } = window;
+  onTestFinished(async () => {
+    await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: false });
+    await page.viewport(innerWidth, innerHeight);
+  });
+  await page.viewport(1024, 768);
+  await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await vi.waitFor(() => expect(window.matchMedia("(pointer: coarse)").matches).toBe(true));
+  expect(window.matchMedia("(hover: hover) and (pointer: fine)").matches).toBe(false);
+
+  mount("touch-primary-keyboard-send");
+  await page.getByRole("textbox", { name: "Message agent..." }).fill("One part");
+  const send = page.getByRole("button", { name: "Send 1 part", exact: true });
+  const tooltip = page.getByRole("tooltip").getByText("Send 1 part", { exact: true });
+  await expect.element(send).toBeEnabled();
+  for (let step = 0; step < 12 && document.activeElement !== send.element(); step++) {
+    await userEvent.tab();
+  }
+  await expect.element(send).toHaveFocus();
+  await expect.element(tooltip).toBeVisible();
 });
 
 it("blocks both actions during image persistence and attaches to the initiating draft after switching", async () => {
@@ -679,7 +905,7 @@ it("blocks both actions during image persistence and attaches to the initiating 
   enter(view.editor(), { ctrlKey: true });
   fireEvent.click(view.getByTestId("composer-burst-store"));
   fireEvent.click(view.getByTestId("burst-browser-send"));
-  expect(view.getByTestId("composer-burst-count").textContent).toContain("0");
+  expect(view.queryByTestId("composer-burst-tray")).toBeNull();
   expect(view.editor().value).toBe("Keep for A");
   expect(sendAgentMessage).not.toHaveBeenCalled();
 

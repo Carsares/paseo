@@ -1186,7 +1186,8 @@ it.each([
   });
   expect(rows).toHaveLength(16);
   expect(visible.length).toBeGreaterThanOrEqual(6);
-  if (width >= 819) expect(visible.length).toBeLessThanOrEqual(8);
+  // Putting the burst switch beside Send leaves room for one more overview row.
+  if (width >= 819) expect(visible.length).toBeLessThanOrEqual(9);
   if (width === 390) {
     expect(rows.every((row) => row.getBoundingClientRect().height >= 44)).toBe(true);
   }
@@ -3027,6 +3028,7 @@ it("routes explicit root sends with previews disabled and keeps file mentions an
   await act(async () => addRouteSpecialists(["reviewer"]));
   const input = page.getByRole("textbox", { name: "Message agent..." });
   const sendButton = page.getByRole("button", { name: "Send message", exact: true });
+  const burstToggle = page.getByRole("switch", { name: /Multi-part drafts/ });
   await input.fill("@reviewer check the implementation");
   await sendButton.click();
   await vi.waitFor(() =>
@@ -3061,16 +3063,17 @@ it("routes explicit root sends with previews disabled and keeps file mentions an
   await vi.waitFor(() => expect(send.mock.calls[3]?.[0]).toBe(agentId));
   await expect.element(input).toHaveValue("");
 
-  await act(async () =>
-    settings.setQueryData(APP_SETTINGS_QUERY_KEY, {
-      ...DEFAULT_APP_SETTINGS,
-      burstDraftEnabled: true,
-    }),
-  );
+  await expect.element(burstToggle).toHaveAttribute("aria-checked", "false");
+  await burstToggle.click();
+  await expect.element(burstToggle).toHaveAttribute("aria-checked", "true");
+  expect(settings.getQueryData(APP_SETTINGS_QUERY_KEY)).toMatchObject({ burstDraftEnabled: true });
   await input.fill("@reviewer first part");
   await page.getByTestId("composer-burst-store").click();
   await input.fill("@reviewer second part");
-  await page.getByRole("button", { name: "Send 2 parts", exact: true }).click();
+  const burstSend = page.getByRole("button", { name: "Send 2 parts", exact: true });
+  await expect.element(burstSend).toBeEnabled();
+  expect(burstSend.element().textContent).toBe("");
+  await burstSend.click();
   await vi.waitFor(() => expect(send.mock.calls[4]?.[0]).toBe("reviewer"));
   await expect.element(input).toHaveValue("");
   await input.fill("@reviewer first part");

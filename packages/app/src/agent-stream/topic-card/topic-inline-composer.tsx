@@ -9,6 +9,15 @@ import { AdaptiveTextInput } from "@/components/adaptive-text-input";
 import { AttachmentFrame, AttachmentThumbnail } from "@/components/attachment-pill";
 import type { EditingTextInputHandle } from "@/components/ui/text-input";
 import { Button } from "@/components/ui/button";
+import {
+  bySizing,
+  controlSizingForLayout,
+  TOOLBAR_CONTROL_GAP,
+  TOOLBAR_CONTROL_HEIGHT,
+  TOOLBAR_DISC_SIZE,
+  toolbarGlyphsFor,
+  toolbarSlot,
+} from "@/components/ui/control-geometry";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { isWeb } from "@/constants/platform";
@@ -850,9 +859,6 @@ function TopicInlineComposerEditor({
     toggleRouteMode,
     routeMode,
     topicKey,
-    burstAvailable,
-    burstEnabled,
-    handleBurstChange,
     handleCancelDesktop,
     t,
   });
@@ -911,21 +917,16 @@ function TopicInlineComposerEditor({
           editable={!isEditorLocked}
           testID={`topic-inline-reply-input-${topicKey}`}
         />
-        <Button
-          size="sm"
-          variant="ghost"
-          accessibilityLabel={t("composer.attachments.addFile")}
-          disabled={actionDisabled}
-          onPress={addAttachments}
-          testID={`topic-inline-reply-attach-${topicKey}`}
-        >
-          <ThemedPaperclip size={15} />
-        </Button>
-        {renderTopicReplySendButton({
-          disabled: actionDisabled || !sendCount || Boolean(sendBlockReason),
+        {renderTopicReplyToolbar({
           topicKey,
+          actionDisabled,
+          sendBlockReason,
+          burstAvailable,
           burstEnabled,
+          segmentCount: segments.length,
           sendCount,
+          addAttachments,
+          handleBurstChange,
           handleTriggerSend,
           t,
         })}
@@ -1068,34 +1069,71 @@ function resolveInlineBurstSubmissionRecipient({
   return segments.length ? null : { kind: "main", agentId: mainAgentId };
 }
 
-function renderTopicReplySendButton({
-  disabled,
+function renderTopicReplyToolbar({
   topicKey,
+  actionDisabled,
+  sendBlockReason,
+  burstAvailable,
   burstEnabled,
+  segmentCount,
   sendCount,
+  addAttachments,
+  handleBurstChange,
   handleTriggerSend,
   t,
 }: {
-  disabled: boolean;
   topicKey: string;
+  actionDisabled: boolean;
+  sendBlockReason: string | null;
+  burstAvailable: boolean;
   burstEnabled: boolean;
+  segmentCount: number;
   sendCount: number;
+  addAttachments: () => void;
+  handleBurstChange: (enabled: boolean) => void;
   handleTriggerSend: () => void;
   t: ReturnType<typeof useTranslation>["t"];
 }) {
+  const glyph = toolbarGlyphsFor(controlSizingForLayout(false)).icon;
+  const sendDisabled = actionDisabled || !sendCount || Boolean(sendBlockReason);
+  const sendLabel =
+    burstEnabled && sendCount
+      ? t("composer.burst.sendCount", { count: sendCount })
+      : t("topicWorkbench.topicStream.sendReply");
+
   return (
-    <Button
-      size="sm"
-      variant="default"
-      disabled={disabled}
-      onPress={handleTriggerSend}
-      testID={`topic-inline-reply-send-${topicKey}`}
-    >
-      <ThemedSend size={13} />
-      {burstEnabled && sendCount
-        ? t("composer.burst.sendCount", { count: sendCount })
-        : t("topicWorkbench.topicStream.sendReply")}
-    </Button>
+    <View style={styles.toolbarActions}>
+      <PressHighlight
+        accessibilityRole="button"
+        accessibilityLabel={t("composer.attachments.addFile")}
+        disabled={actionDisabled}
+        onPress={addAttachments}
+        style={[styles.toolbarAttachment, actionDisabled && styles.toolbarDisabled]}
+        highlightStyle={styles.toolbarPressed}
+        testID={`topic-inline-reply-attach-${topicKey}`}
+      >
+        <ThemedPaperclip size={glyph.size} strokeWidth={glyph.strokeWidth} />
+      </PressHighlight>
+      {burstAvailable ? (
+        <BurstToggle
+          enabled={burstEnabled}
+          disabled={actionDisabled}
+          onChange={handleBurstChange}
+          segmentCount={segmentCount}
+        />
+      ) : null}
+      <Button
+        size="sm"
+        variant="default"
+        disabled={sendDisabled}
+        onPress={handleTriggerSend}
+        style={styles.toolbarSend}
+        testID={`topic-inline-reply-send-${topicKey}`}
+      >
+        <ThemedSend size={13} />
+        {sendLabel}
+      </Button>
+    </View>
   );
 }
 
@@ -1165,9 +1203,6 @@ function renderTopicReplyHeader({
   toggleRouteMode,
   routeMode,
   topicKey,
-  burstAvailable,
-  burstEnabled,
-  handleBurstChange,
   handleCancelDesktop,
   t,
 }: {
@@ -1177,9 +1212,6 @@ function renderTopicReplyHeader({
   toggleRouteMode: () => void;
   routeMode: TopicReplyRouteMode;
   topicKey: string;
-  burstAvailable: boolean;
-  burstEnabled: boolean;
-  handleBurstChange: (value: boolean) => void;
   handleCancelDesktop: () => void;
   t: ReturnType<typeof useTranslation>["t"];
 }) {
@@ -1200,13 +1232,6 @@ function renderTopicReplyHeader({
               : t("topicWorkbench.topicStream.switchToMain")}
           </Text>
         </PressHighlight>
-      ) : null}
-      {burstAvailable ? (
-        <BurstToggle
-          enabled={burstEnabled}
-          disabled={actionDisabled}
-          onChange={handleBurstChange}
-        />
       ) : null}
       <Button
         size="sm"
@@ -1340,6 +1365,28 @@ const styles = StyleSheet.create((theme) => ({
     flexDirection: "row",
     alignItems: "center",
     gap: theme.spacing[2],
+  },
+  toolbarActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    minHeight: TOOLBAR_CONTROL_HEIGHT,
+    gap: TOOLBAR_CONTROL_GAP,
+  },
+  toolbarAttachment: {
+    ...toolbarSlot(),
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: theme.borderRadius.full,
+  },
+  toolbarPressed: {
+    backgroundColor: theme.colors.surface2,
+  },
+  toolbarDisabled: {
+    opacity: theme.opacity[50],
+  },
+  toolbarSend: {
+    height: TOOLBAR_DISC_SIZE,
+    marginLeft: bySizing({ touch: theme.spacing[1.5], pointer: 0 }),
   },
   textInput: {
     flex: 1,

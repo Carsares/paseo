@@ -36,6 +36,7 @@ import {
   TOOLBAR_CONTROL_HEIGHT,
   TOOLBAR_DISC_GLYPH_SIZES,
   TOOLBAR_DISC_SIZE,
+  toolbarContentSlot,
   toolbarGlyphsFor,
   toolbarGlyphTone,
   type ToolbarGlyph,
@@ -53,7 +54,7 @@ import {
 import { ArrowUp, Mic, MicOff, CornerDownLeft, Plus, Square } from "lucide-react-native";
 import * as Haptics from "expo-haptics";
 import { useDictation } from "@/hooks/use-dictation";
-import { hasFinePointer } from "@/hooks/pointer-capabilities";
+import { hasFinePointer, usePointerCapabilities } from "@/hooks/pointer-capabilities";
 import { DictationOverlay } from "@/components/dictation-controls";
 import { RealtimeVoiceOverlay } from "@/components/realtime-voice-overlay";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
@@ -65,6 +66,7 @@ import type { ComposerAttachment } from "@/attachments/types";
 import type { ImageAttachment, MessagePayload, TextReplacement } from "@/composer/types";
 import { focusWithRetries } from "@/utils/web-focus";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { PressHighlight } from "@/components/ui/press-highlight";
 import { Shortcut } from "@/components/ui/shortcut";
 import {
   DropdownMenu,
@@ -163,6 +165,8 @@ export interface MessageInputProps {
     onStage?: (text: string) => void;
     compact: boolean;
   };
+  /** Shortcut beside the primary action, available even while burst mode is off. */
+  burstToggle?: React.ReactNode;
   /** When true, the submit button is enabled even without text or images (e.g. external attachment selected). */
   hasExternalContent?: boolean;
   /** When true, the submit button stays visible and can submit even with no content. */
@@ -196,10 +200,8 @@ export interface MessageInputProps {
   beforeVoiceContent?: React.ReactNode;
   /** The realtime voice mode button, which takes the trailing disc while there is nothing to send. */
   voiceModeContent?: React.ReactNode;
-  /** The stop action for an active agent. Burst mode can show it beside Send. */
+  /** The available stop action, including while submission is routed through the topic queue. */
   activeActionContent?: React.ReactNode;
-  /** The agent is active, including when submission is routed through the topic queue. */
-  showBurstStop?: boolean;
   voiceServerId?: string;
   voiceAgentId?: string;
   /** When true and there's sendable content, calls onQueue instead of onSubmit */
@@ -822,6 +824,32 @@ function VoiceButtonTooltip({
   );
 }
 
+function WebSendTooltipTrigger({
+  hoverEnabled,
+  onPointerEnter,
+  onPointerLeave,
+  ...props
+}: React.ComponentPropsWithRef<typeof PressHighlight> & { hoverEnabled: boolean }) {
+  // Replace the tooltip's hover fallbacks with pointer events that distinguish mouse and pen from touch.
+  const hoverProps = {
+    onPointerEnter: (event: PointerEvent) => {
+      if (hoverEnabled && event.nativeEvent.pointerType !== "touch") onPointerEnter?.(event);
+    },
+    onPointerLeave: (event: PointerEvent) => {
+      if (event.nativeEvent.pointerType !== "touch") onPointerLeave?.(event);
+    },
+    onPointerDown: (event: PointerEvent) => {
+      // The mouse can still be over the button when a finger lands. Close without consuming the press.
+      if (event.nativeEvent.pointerType === "touch") onPointerLeave?.(event);
+    },
+    onHoverIn: undefined,
+    onHoverOut: undefined,
+    onMouseEnter: undefined,
+    onMouseLeave: undefined,
+  };
+  return <PressHighlight {...props} {...hoverProps} collapsable={false} />;
+}
+
 function SendButtonTooltip({
   shouldShow,
   canPressLoadingButton,
@@ -857,28 +885,37 @@ function SendButtonTooltip({
   sendKeys: ShortcutChord | null | undefined;
   sendTooltipLabel: string;
 }) {
+  const { finePointer } = usePointerCapabilities();
   if (!shouldShow) return null;
+  const triggerProps: React.ComponentProps<typeof TooltipTrigger> = {
+    onPress: canPressLoadingButton ? onSubmitLoadingPress : onDefaultSendAction,
+    onLongPress: canPressLoadingButton ? undefined : onLongPressSend,
+    disabled: isSendButtonDisabled,
+    accessibilityLabel: submitAccessibilityLabel,
+    accessibilityHint: submitAccessibilityHint,
+    accessibilityRole: "button",
+    testID: submitButtonTestID,
+    style: sendButtonCombinedStyle,
+    children: (
+      <View style={submitLabel ? styles.sendButtonDiscLabeled : styles.sendButtonDisc}>
+        <SendButtonContent
+          isSubmitLoading={isSubmitLoading}
+          submitIcon={submitIcon}
+          submitLabel={submitLabel}
+          glyph={glyph}
+        />
+      </View>
+    ),
+  };
   return (
-    <Tooltip delayDuration={0} enabledOnDesktop enabledOnMobile={false}>
-      <TooltipTrigger
-        onPress={canPressLoadingButton ? onSubmitLoadingPress : onDefaultSendAction}
-        onLongPress={canPressLoadingButton ? undefined : onLongPressSend}
-        disabled={isSendButtonDisabled}
-        accessibilityLabel={submitAccessibilityLabel}
-        accessibilityHint={submitAccessibilityHint}
-        accessibilityRole="button"
-        testID={submitButtonTestID}
-        style={sendButtonCombinedStyle}
-      >
-        <View style={submitLabel ? styles.sendButtonDiscLabeled : styles.sendButtonDisc}>
-          <SendButtonContent
-            isSubmitLoading={isSubmitLoading}
-            submitIcon={submitIcon}
-            submitLabel={submitLabel}
-            glyph={glyph}
-          />
-        </View>
-      </TooltipTrigger>
+    <Tooltip delayDuration={0} enabledOnCompactWeb={finePointer}>
+      {isWeb ? (
+        <TooltipTrigger asChild>
+          <WebSendTooltipTrigger {...triggerProps} hoverEnabled={finePointer} />
+        </TooltipTrigger>
+      ) : (
+        <TooltipTrigger {...triggerProps} />
+      )}
       <TooltipContent side="top" align="center" offset={8}>
         <SendTooltipBody label={sendTooltipLabel} sendKeys={sendKeys} />
       </TooltipContent>
@@ -899,12 +936,12 @@ function hasSendableComposerContent(input: {
 function resolvePrimaryActionKind(input: {
   hasSendableContent: boolean;
   allowEmptySubmit: boolean;
-  isAgentRunning: boolean;
+  hasActiveStop: boolean;
   isSubmitLoading: boolean;
   offersVoiceMode: boolean;
 }): PrimaryActionKind {
   if (input.hasSendableContent || input.allowEmptySubmit) return "send";
-  if (input.isAgentRunning) return "active";
+  if (input.hasActiveStop) return "active";
   if (input.isSubmitLoading) return "send";
   return input.offersVoiceMode ? "voiceMode" : "none";
 }
@@ -1151,6 +1188,7 @@ interface ResolvedMessageInputProps {
   onChangeText: (text: string) => void;
   onSubmit: (payload: MessagePayload) => void;
   burst: MessageInputProps["burst"];
+  burstToggle: React.ReactNode;
   hasExternalContent: boolean;
   allowEmptySubmit: boolean;
   submitButtonAccessibilityLabel: string | undefined;
@@ -1176,7 +1214,6 @@ interface ResolvedMessageInputProps {
   beforeVoiceContent: React.ReactNode;
   voiceModeContent: React.ReactNode;
   activeActionContent: React.ReactNode;
-  showBurstStop: boolean;
   voiceServerId: string | undefined;
   voiceAgentId: string | undefined;
   isAgentRunning: boolean;
@@ -1202,6 +1239,7 @@ function resolveMessageInputProps(props: MessageInputProps): ResolvedMessageInpu
     onChangeText: props.onChangeText,
     onSubmit: props.onSubmit,
     burst: props.burst,
+    burstToggle: props.burstToggle,
     hasExternalContent: props.hasExternalContent ?? false,
     allowEmptySubmit: props.allowEmptySubmit ?? false,
     submitButtonAccessibilityLabel: props.submitButtonAccessibilityLabel,
@@ -1227,7 +1265,6 @@ function resolveMessageInputProps(props: MessageInputProps): ResolvedMessageInpu
     beforeVoiceContent: props.beforeVoiceContent,
     voiceModeContent: props.voiceModeContent,
     activeActionContent: props.activeActionContent,
-    showBurstStop: props.showBurstStop ?? false,
     voiceServerId: props.voiceServerId,
     voiceAgentId: props.voiceAgentId,
     isAgentRunning: props.isAgentRunning ?? false,
@@ -1292,6 +1329,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       onChangeText,
       onSubmit,
       burst,
+      burstToggle,
       hasExternalContent: externalContent,
       allowEmptySubmit,
       submitButtonAccessibilityLabel,
@@ -1317,7 +1355,6 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       beforeVoiceContent,
       voiceModeContent,
       activeActionContent,
-      showBurstStop,
       voiceServerId,
       voiceAgentId,
       isAgentRunning,
@@ -1969,7 +2006,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         hasExternalContent,
       }),
       allowEmptySubmit,
-      isAgentRunning,
+      hasActiveStop: activeActionContent != null,
       isSubmitLoading,
       offersVoiceMode: voiceModeContent != null,
     });
@@ -1990,12 +2027,10 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     });
     const hasBurstTail = hasLiveText || attachments.length > 0;
     const burstCount = burst ? burst.segmentCount + Number(hasBurstTail) : 0;
-    const submitLabel =
-      burst && !canPressLoadingButton
-        ? t("composer.burst.sendCount", { count: burstCount })
-        : customSubmitLabel;
+    const burstSendLabel = burst ? t("composer.burst.sendCount", { count: burstCount }) : undefined;
+    const submitLabel = burst ? undefined : customSubmitLabel;
     const submitAccessibilityLabel = resolveSubmitAccessibilityLabel({
-      submitButtonAccessibilityLabel: burst ? submitLabel : submitButtonAccessibilityLabel,
+      submitButtonAccessibilityLabel: burstSendLabel ?? submitButtonAccessibilityLabel,
       canPressLoadingButton,
       defaultActionQueues,
       defaultSendBehavior,
@@ -2022,7 +2057,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     });
 
     const sendTooltipLabel = resolveSendTooltipLabel({
-      submitButtonAccessibilityLabel: burst ? submitLabel : submitButtonAccessibilityLabel,
+      submitButtonAccessibilityLabel: burstSendLabel ?? submitButtonAccessibilityLabel,
       defaultActionQueues,
       t,
     });
@@ -2116,15 +2151,15 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     // Fullscreen always shows Send; without content it is disabled, and looks it.
     // With nothing to send and no voice mode, a disabled Send holds the trailing disc so the row
     // does not shift when typing starts.
-    const showBurstButtons =
-      !isFullscreen && Boolean(burst && (isNative || burst.compact || isCompact));
-    const showSeparateBurstStop = Boolean(burst) && showBurstStop;
-    const burstStop = showSeparateBurstStop ? activeActionContent : null;
-    const fullscreenBurstStop = isFullscreen ? burstStop : null;
-    const stopOwnsSeparateSlot = showSeparateBurstStop && primaryActionKind === "active";
+    const showStore = Boolean(
+      stageBurst && (isFullscreen || isNative || burst?.compact || isCompact),
+    );
     const sendStandsIn =
-      isFullscreen || primaryActionKind === "none" || showBurstButtons || stopOwnsSeparateSlot;
+      isFullscreen ||
+      primaryActionKind === "none" ||
+      (showStore && primaryActionKind === "voiceMode");
     const presentedActionKind: PrimaryActionKind = sendStandsIn ? "send" : primaryActionKind;
+    const separateStop = presentedActionKind === "send" ? activeActionContent : null;
     const isPresentedSendDisabled = resolvePresentationSendDisabled({
       standsIn: sendStandsIn,
       disabled: isSendButtonDisabled,
@@ -2186,7 +2221,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
           submitAccessibilityHint={submitAccessibilityHint}
           sendButtonCombinedStyle={sendButtonCombinedStyle}
           isSubmitLoading={isSubmitLoading}
-          submitIcon={submitIcon}
+          submitIcon={burst ? "arrow" : submitIcon}
           submitLabel={submitLabel}
           submitButtonTestID={submitButtonTestID}
           glyph={toolbarGlyph}
@@ -2301,13 +2336,14 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       ],
       [controlSizing, leadingEdge, trailingEdge],
     );
-    const burstActions = useMemo(
+    const trailingActions = useMemo(
       () => (
-        <View style={styles.burstActionRow}>
-          {stageBurst && (
+        <View style={styles.trailingActions}>
+          {showStore && (
             <Button
               variant="outline"
-              style={styles.burstAction}
+              size="sm"
+              style={styles.storeButton}
               disabled={!hasBurstTail || isStoreBlocked}
               onPointerDown={keepEditorFocused}
               onPress={handleStoreAction}
@@ -2316,17 +2352,19 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
               {t("composer.burst.store")}
             </Button>
           )}
-          {fullscreenBurstStop}
-          {sendButton}
+          {separateStop}
+          {burstToggle}
+          <View style={styles.trailingDisc}>{sendButton}</View>
         </View>
       ),
       [
-        stageBurst,
+        showStore,
         hasBurstTail,
         isStoreBlocked,
         handleStoreAction,
         t,
-        fullscreenBurstStop,
+        separateStop,
+        burstToggle,
         sendButton,
       ],
     );
@@ -2339,26 +2377,23 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
             </Text>
           ) : null}
           <View style={isFullscreen ? styles.hiddenToolbar : buttonRowStyle}>
-            {/* Toolbar left: attachment button + agent controls */}
-            <View style={styles.leftButtonGroup}>
+            <View style={styles.leadingActions}>
+              <View style={styles.leftButtonGroup}>
+                {!isFullscreen && (
+                  <AttachmentDropdown
+                    visible={mode.showAttachments}
+                    isConnected={isConnected}
+                    disabled={disabled}
+                    attachButtonStyle={attachButtonStyle}
+                    renderAttachButtonIcon={renderAttachButtonIcon}
+                    attachmentMenuItems={attachmentMenuItems}
+                    addAttachmentLabel={t("composer.input.addAttachment")}
+                  />
+                )}
+                {leftContent}
+              </View>
+              {!isFullscreen && beforeVoiceContent}
               {!isFullscreen && (
-                <AttachmentDropdown
-                  visible={mode.showAttachments}
-                  isConnected={isConnected}
-                  disabled={disabled}
-                  attachButtonStyle={attachButtonStyle}
-                  renderAttachButtonIcon={renderAttachButtonIcon}
-                  attachmentMenuItems={attachmentMenuItems}
-                  addAttachmentLabel={t("composer.input.addAttachment")}
-                />
-              )}
-              {leftContent}
-            </View>
-
-            {/* Right: dictation, burst Stop, and the trailing action */}
-            {!isFullscreen && (
-              <View style={styles.rightButtonGroup}>
-                {beforeVoiceContent}
                 <VoiceButtonTooltip
                   visible={mode.showVoice}
                   onVoicePress={handleVoicePress}
@@ -2371,18 +2406,14 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
                   voiceMuteToggleKeys={voiceMuteToggleKeys}
                   dictationToggleKeys={dictationToggleKeys}
                 />
-                {burstStop}
-                {!showBurstButtons && <View style={styles.trailingDisc}>{sendButton}</View>}
-              </View>
-            )}
+              )}
+            </View>
+            {!isFullscreen && trailingActions}
           </View>
-          {showBurstButtons && burstActions}
         </>
       ),
       [
-        showBurstButtons,
-        burstStop,
-        burstActions,
+        trailingActions,
         buttonRowStyle,
         isFullscreen,
         mode.showAttachments,
@@ -2406,7 +2437,6 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         isRealtimeVoiceForCurrentAgent,
         voiceMuteToggleKeys,
         dictationToggleKeys,
-        sendButton,
       ],
     );
     const voiceOverlay = useMemo(
@@ -2475,7 +2505,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
           controlSizing={controlSizing}
           surface={textSurface}
           toolbar={toolbar}
-          send={stageBurst || fullscreenBurstStop ? burstActions : sendButton}
+          send={trailingActions}
           error={props.submissionError}
           onExit={exitFullscreen}
           inputWrapperRef={inputWrapperRef}
@@ -2595,17 +2625,26 @@ const styles = StyleSheet.create((theme: Theme) => ({
   hiddenToolbar: { display: "none" },
   // The row keeps a full touch target's height; its disc-sized controls centre in it.
   buttonRow: {
-    minHeight: TOOLBAR_CONTROL_HEIGHT,
     flexShrink: 0,
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
-    justifyContent: "space-between",
+    gap: TOOLBAR_CONTROL_GAP,
   },
   dictationStartError: {
     alignSelf: "flex-end",
     textAlign: "right",
     color: theme.colors.destructive,
     fontSize: theme.fontSize.sm,
+  },
+  leadingActions: {
+    minHeight: TOOLBAR_CONTROL_HEIGHT,
+    minWidth: 0,
+    flexShrink: 1,
+    flexGrow: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: TOOLBAR_CONTROL_GAP,
   },
   leftButtonGroup: {
     minWidth: 0,
@@ -2615,17 +2654,12 @@ const styles = StyleSheet.create((theme: Theme) => ({
     alignItems: "center",
     gap: TOOLBAR_CONTROL_GAP,
   },
-  burstActionRow: {
-    alignSelf: "stretch",
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "flex-end",
-    gap: theme.spacing[2],
+  storeButton: {
+    ...toolbarContentSlot(),
   },
-  burstAction: {
-    flexGrow: 1,
-  },
-  rightButtonGroup: {
+  trailingActions: {
+    minHeight: TOOLBAR_CONTROL_HEIGHT,
+    marginLeft: "auto",
     flexShrink: 0,
     flexDirection: "row",
     alignItems: "center",
@@ -2634,7 +2668,7 @@ const styles = StyleSheet.create((theme: Theme) => ({
   // Touch-sized the row's highlights touch, but the disc is always painted, so a pressed neighbour
   // keeps clear of it instead of merging with it.
   trailingDisc: {
-    marginLeft: bySizing({ touch: theme.spacing[1.5], pointer: 0 }),
+    marginLeft: bySizing({ touch: 6, pointer: 0 }),
   },
   // Touch-sized the plus is all thin arms, so beside the picker's glyph the same gap reads wider.
   // Its highlight can overlap the picker's: only one control is ever pressed.
@@ -2653,6 +2687,7 @@ const styles = StyleSheet.create((theme: Theme) => ({
   },
   voiceButton: {
     ...toolbarSlot(),
+    flexShrink: 0,
     borderRadius: theme.borderRadius.full,
     alignItems: "center",
     justifyContent: "center",

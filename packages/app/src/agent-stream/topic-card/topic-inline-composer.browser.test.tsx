@@ -4,7 +4,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import React, { type ComponentProps } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { page, userEvent } from "vitest/browser";
 import type { AttachmentMetadata } from "@/attachments/types";
+import { BurstToggle } from "@/composer/burst/tray";
 import { APP_SETTINGS_QUERY_KEY, DEFAULT_CLIENT_SETTINGS } from "@/hooks/use-settings/storage";
 import { i18n } from "@/i18n/i18next";
 import { getHostRuntimeStore, type HostRuntimeSnapshot } from "@/runtime/host-runtime";
@@ -15,6 +17,12 @@ import type { ResolvedTopicRoute } from "./topic-control-actions";
 import { TopicInlineComposer } from "./topic-inline-composer";
 import { buildTopicReplyDraftKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
 import { filesToImageAttachments } from "@/utils/image-attachments-from-files";
+
+// The test Unistyles adapter resolves responsive styles when their modules load.
+await vi.hoisted(async () => {
+  const { page: browserPage } = await import("vitest/browser");
+  await browserPage.viewport(1000, 760);
+});
 
 vi.mock("@/constants/layout", async (original) => ({
   ...(await original<typeof import("@/constants/layout")>()),
@@ -31,6 +39,14 @@ vi.mock("@/attachments/use-attachment-preview-url", () => ({
 }));
 
 vi.mock("@/utils/encode-images", () => ({ encodeImages: vi.fn() }));
+
+vi.mock("lucide-react-native", async (original) => ({
+  ...(await original<typeof import("lucide-react-native")>()),
+  // The browser project's react-native-svg adapter renders nothing.
+  Layers: ({ size, strokeWidth }: { size?: number; strokeWidth?: number }) => (
+    <svg width={size} height={size} strokeWidth={strokeWidth} />
+  ),
+}));
 
 beforeEach(() => {
   vi.stubGlobal("React", React);
@@ -94,8 +110,9 @@ function composer(
     view.getByTestId(`topic-inline-reply-input-${key}`) as HTMLInputElement;
   return {
     ...view,
+    queryClient,
     submit,
-    switchTopic: (key: string, route?: ResolvedTopicRoute) =>
+    switchTopic: (key: string, route?: ResolvedTopicRoute | null) =>
       view.rerender(renderTopic(key, route)),
     open: (key: string) => {
       fireEvent.click(view.getByTestId(`topic-inline-reply-trigger-${key}`));
@@ -374,8 +391,11 @@ it("keeps attachments with their edited part through removal and undo", async ()
   fireEvent.click(view.getByRole("button", { name: i18n.t("composer.burst.save") }));
   fireEvent.click(view.getByRole("button", { name: i18n.t("composer.burst.remove") }));
   expect(view.queryByText("clip.png")).toBeNull();
+  expect(view.queryByTestId("composer-burst-toggle-badge")).toBeNull();
+  expect(view.getByTestId("composer-burst-tray")).toBeInstanceOf(HTMLElement);
   fireEvent.click(view.getByRole("button", { name: i18n.t("composer.burst.undo") }));
   expect(view.getByText("Edited screenshot")).toBeInstanceOf(HTMLElement);
+  expect(view.getByTestId("composer-burst-toggle-badge").textContent).toBe("1");
   fireEvent.keyDown(editor, { key: "Enter" });
   fireEvent.keyDown(editor, { key: "Enter" });
   expect(submit).toHaveBeenCalledExactlyOnceWith(
@@ -388,6 +408,7 @@ it("keeps attachments with their edited part through removal and undo", async ()
   );
   await act(async () => receipt.resolve(true));
   expect(view.queryByText("clip.png")).toBeNull();
+  expect(view.queryByTestId("composer-burst-tray")).toBeNull();
 });
 
 it("reuses failed variants only until the current group is accepted", async () => {
@@ -440,8 +461,10 @@ it("keeps hidden parts through a normal single send and restores them when reena
   const editor = view.openMain("burst-toggle");
   fireEvent.change(editor, { target: { value: "Keep staged" } });
   fireEvent.keyDown(editor, { key: "Enter" });
+  expect(view.getByTestId("composer-burst-toggle-badge").textContent).toBe("1");
   fireEvent.click(view.getByTestId("composer-burst-toggle"));
   await waitFor(() => expect(view.queryByText("Keep staged")).toBeNull());
+  expect(view.queryByTestId("composer-burst-toggle-badge")).toBeNull();
   const single = view.getByTestId("topic-inline-reply-input-burst-toggle");
   fireEvent.change(single, { target: { value: "Independent single reply" } });
   await act(async () => fireEvent.keyDown(single, { key: "Enter" }));
@@ -453,6 +476,92 @@ it("keeps hidden parts through a normal single send and restores them when reena
   );
   fireEvent.click(view.getByTestId("composer-burst-toggle"));
   await view.findByText("Keep staged");
+  expect(view.getByTestId("composer-burst-toggle-badge").textContent).toBe("1");
+});
+
+it("puts the only burst switch between attach and send and keeps the editor focused", async () => {
+  expect(matchMedia("(pointer: fine)").matches).toBe(true);
+  const key = "burst-toolbar";
+  const view = composer(key, undefined, { ...DEFAULT_CLIENT_SETTINGS, burstDraftEnabled: false });
+  view.switchTopic(key, null);
+  const editor = view.openMain(key);
+  const title = i18n.t("composer.burst.toggle");
+  const toggle = view.getByRole("switch", { name: title });
+  const toggleLocator = page.getByTestId("composer-burst-toggle");
+  const attach = view.getByTestId(`topic-inline-reply-attach-${key}`);
+  const send = view.getByTestId(`topic-inline-reply-send-${key}`);
+  expect(view.getAllByRole("switch")).toEqual([toggle]);
+  expect(view.queryByText(title)).toBeNull();
+  expect(toggle.getAttribute("aria-checked")).toBe("false");
+  expect(view.queryByTestId("composer-burst-tray")).toBeNull();
+
+  const attachRect = attach.getBoundingClientRect();
+  const toggleRect = toggle.getBoundingClientRect();
+  const sendRect = send.getBoundingClientRect();
+  expect(toggleRect.width).toBe(28);
+  expect(toggleRect.height).toBe(28);
+  expect(toggle.querySelector("svg")?.getAttribute("width")).toBe("16");
+  expect(toggle.querySelector("svg")?.getAttribute("stroke-width")).toBe("1.5");
+  expect(toggleRect.left - attachRect.right).toBeCloseTo(4);
+  expect(sendRect.left - toggleRect.right).toBeCloseTo(4);
+  expect(getComputedStyle(toggle).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+
+  await toggleLocator.hover();
+  const description = i18n.t("composer.burst.settingDescription");
+  await view.findByText(description);
+  expect(view.getByRole("tooltip").textContent).toContain(title);
+
+  act(() => editor.focus());
+  await userEvent.click(toggleLocator);
+  await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+  expect(view.getByTestId(`topic-inline-reply-input-${key}`)).toBe(editor);
+  expect(document.activeElement).toBe(editor);
+  expect(view.queryByTestId("composer-burst-tray")).toBeNull();
+  expect(view.queryByTestId("composer-burst-toggle-badge")).toBeNull();
+  expect(getComputedStyle(toggle).backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+  await waitFor(() => expect(view.queryByText(description)).toBeNull());
+  expect(view.queryClient.getQueryData(APP_SETTINGS_QUERY_KEY)).toMatchObject({
+    burstDraftEnabled: true,
+  });
+
+  fireEvent.change(editor, { target: { value: "First part" } });
+  fireEvent.keyDown(editor, { key: "Enter" });
+  fireEvent.change(editor, { target: { value: "Still editing" } });
+  expect(view.getByTestId("composer-burst-toggle-badge").textContent).toBe("1");
+  const count = i18n.t("composer.burst.unsentCount", { count: 1 });
+  expect(view.getByRole("switch", { name: `${title}, ${count}` })).toBe(toggle);
+  await toggleLocator.unhover();
+  await toggleLocator.hover();
+  await waitFor(() => expect(view.getByRole("tooltip").textContent).toContain(count));
+
+  act(() => {
+    view.queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_CLIENT_SETTINGS);
+  });
+  await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
+  expect(view.queryByTestId("composer-burst-toggle-badge")).toBeNull();
+  expect(view.queryByTestId("composer-burst-tray")).toBeNull();
+  expect(document.activeElement).toBe(editor);
+  expect(editor.value).toBe("Still editing");
+  expect(view.submit).not.toHaveBeenCalled();
+});
+
+it("caps the burst badge at 99+ and announces the exact number of unsent parts", async () => {
+  const title = i18n.t("composer.burst.toggle");
+  const count = i18n.t("composer.burst.unsentCount", { count: 101 });
+  const onChange = vi.fn();
+  const view = render(
+    <BurstToggle enabled disabled={false} onChange={onChange} segmentCount={101} />,
+  );
+  const toggle = view.getByRole("switch", { name: `${title}, ${count}` });
+  expect(within(toggle).getByTestId("composer-burst-toggle-badge").textContent).toBe("99+");
+  act(() => toggle.focus());
+  await userEvent.keyboard("[Space]");
+  expect(onChange).toHaveBeenCalledExactlyOnceWith(false);
+  view.rerender(
+    <BurstToggle enabled={false} disabled={false} onChange={onChange} segmentCount={101} />,
+  );
+  expect(view.getByRole("switch", { name: title })).toBe(toggle);
+  expect(within(toggle).queryByTestId("composer-burst-toggle-badge")).toBeNull();
 });
 
 it.each([false, true])(
@@ -691,6 +800,10 @@ it("routes raw main mentions and rejects rerouting a previously staged specialis
   expect(view.submit).not.toHaveBeenCalled();
 
   fireEvent.click(view.getByRole("button", { name: i18n.t("composer.burst.clear") }));
+  expect(view.queryByTestId("composer-burst-toggle-badge")).toBeNull();
+  expect(view.getByRole("button", { name: i18n.t("composer.burst.undo") })).toBeInstanceOf(
+    HTMLElement,
+  );
   fireEvent.change(editor, { target: { value: "@主控 staged main part" } });
   fireEvent.keyDown(editor, { key: "Enter" });
   const mainEditor = view.getByTestId(`topic-inline-reply-input-${key}`);

@@ -3742,8 +3742,18 @@ function ComposerContentImpl({
 
   // Focusing the composer on a touch screen raises the on-screen keyboard over the conversation.
   const messageInputAutoFocus = autoFocus && isDesktopWebBreakpoint && hasFinePointer;
-  const submitLoadingPressHandler =
-    isAgentRunning && !usesBurstSend && !hasAttachmentWork ? handleCancelAgent : undefined;
+  const burstToggle = useMemo(
+    () =>
+      burstAvailable ? (
+        <BurstToggle
+          enabled={burstEnabled}
+          disabled={isSubmitDisabled}
+          onChange={handleToggleBurst}
+          segmentCount={burstSegments.length}
+        />
+      ) : null,
+    [burstAvailable, burstEnabled, burstSegments.length, handleToggleBurst, isSubmitDisabled],
+  );
   const displayError = submitBlockReason || externalError || burstError || sendError;
   const sendErrorNode = useMemo(
     () =>
@@ -3794,29 +3804,20 @@ function ComposerContentImpl({
                 onDismiss={routePreview.dismiss}
               />
             ) : null}
-            {!isFullscreen && burstAvailable && (
-              <>
-                <BurstToggle
-                  enabled={burstEnabled}
-                  disabled={isSubmitDisabled}
-                  onChange={handleToggleBurst}
-                />
-                {burstEnabled && (
-                  <BurstTray
-                    key={burstScope}
-                    boxes={burstBoxes}
-                    destination={burstDestination}
-                    onSelectDestination={handleSelectBurstDestination}
-                    segments={burstSegments}
-                    canUndo={canUndoBurst}
-                    disabled={isSubmitDisabled}
-                    onEdit={handleEditBurst}
-                    onRemove={handleRemoveBurst}
-                    onClear={handleClearBurst}
-                    onUndo={handleUndoBurst}
-                  />
-                )}
-              </>
+            {!isFullscreen && burstEnabled && (
+              <BurstTray
+                key={burstScope}
+                boxes={burstBoxes}
+                destination={burstDestination}
+                onSelectDestination={handleSelectBurstDestination}
+                segments={burstSegments}
+                canUndo={canUndoBurst}
+                disabled={isSubmitDisabled}
+                onEdit={handleEditBurst}
+                onRemove={handleRemoveBurst}
+                onClear={handleClearBurst}
+                onUndo={handleUndoBurst}
+              />
             )}
 
             <ComposerAutocompleteBinding
@@ -3846,6 +3847,7 @@ function ComposerContentImpl({
                   onChangeText={setUserInput}
                   onSubmit={handleSubmit}
                   burst={burstInput}
+                  burstToggle={burstToggle}
                   hasExternalContent={hasExternalContent}
                   allowEmptySubmit={allowEmptySubmit}
                   submitButtonAccessibilityLabel={submitButtonAccessibilityLabel}
@@ -3872,8 +3874,7 @@ function ComposerContentImpl({
                   leftContent={leftContent}
                   beforeVoiceContent={beforeVoiceContent}
                   voiceModeContent={voiceModeContent}
-                  activeActionContent={activeActionContent}
-                  showBurstStop={isAgentRunning}
+                  activeActionContent={isAgentRunning ? activeActionContent : null}
                   voiceServerId={serverId}
                   voiceAgentId={agentId}
                   isAgentRunning={isAgentRunning && !hostTopicQueueEnabled}
@@ -3882,7 +3883,6 @@ function ComposerContentImpl({
                   onQueue={
                     canQueue && !hostTopicQueueEnabled && !usesBurstSend ? handleQueue : undefined
                   }
-                  onSubmitLoadingPress={submitLoadingPressHandler}
                   onKeyPress={handleCommandKeyPress}
                   onSelectionChange={handleSelectionChange}
                   onFocusChange={handleFocusChange}

@@ -1,17 +1,36 @@
 import { Layers, Pencil, X } from "lucide-react-native";
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useMemo,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import { useTranslation } from "react-i18next";
-import { ScrollView, View } from "react-native";
+import { ScrollView, View, type PressableStateCallbackType } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { AppearanceText as Text } from "@/appearance/text";
 import { Button } from "@/components/ui/button";
+import {
+  controlSizingForLayout,
+  toolbarGlyphsFor,
+  toolbarSlot,
+} from "@/components/ui/control-geometry";
+import { PressHighlight } from "@/components/ui/press-highlight";
 import { EditingTextInput } from "@/components/ui/text-input/text-input";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useIsCompactFormFactor } from "@/constants/layout";
+import { isWeb } from "@/constants/platform";
 import type { Theme } from "@/styles/theme";
 import type { BurstSegment } from "./model";
 
 const ThemedEditingTextInput = withUnistyles(EditingTextInput, (theme: Theme) => ({
   selectionColor: theme.colors.accent,
 }));
+const ThemedLayers = withUnistyles(Layers);
+const foregroundLayers = (theme: Theme) => ({ color: theme.colors.foreground });
+const mutedLayers = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 
 function fields(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
@@ -253,11 +272,14 @@ export function BurstTray<A>({
     setEditingId(null);
   }
 
+  const selectableBoxes = boxes && boxes.size > 1 && onSelectDestination ? boxes : null;
+  if (segments.length === 0 && !canUndo && !selectableBoxes) return null;
+
   return (
     <View style={styles.tray} testID="composer-burst-tray">
-      {boxes && boxes.size > 1 && onSelectDestination ? (
+      {selectableBoxes && onSelectDestination ? (
         <ScrollView horizontal keyboardShouldPersistTaps="handled">
-          {[...boxes].map(([target, box]) => (
+          {[...selectableBoxes].map(([target, box]) => (
             <BurstBoxButton
               key={target ?? "ordinary"}
               destination={target}
@@ -311,30 +333,133 @@ interface BurstToggleProps {
   enabled: boolean;
   disabled: boolean;
   onChange: (enabled: boolean) => void;
+  segmentCount: number;
 }
 
-export function BurstToggle({ enabled, disabled, onChange }: BurstToggleProps) {
+function keepEditorFocused(event: MouseEvent) {
+  event.preventDefault();
+}
+
+// React Native Web only handles Space for buttons. A switch needs to handle it too.
+function activateSwitchOnSpace(event: KeyboardEvent<HTMLElement>) {
+  if (event.key !== " ") return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (!event.repeat) event.currentTarget.click();
+}
+
+// Cancel mouse focus without suppressing the mouse events that paint the pressed highlight.
+const webToggleProps = isWeb
+  ? { onMouseDown: keepEditorFocused, onKeyDown: activateSwitchOnSpace }
+  : null;
+
+export function BurstToggle({ enabled, disabled, onChange, segmentCount }: BurstToggleProps) {
   const { t } = useTranslation();
+  const compact = useIsCompactFormFactor();
+  const glyph = toolbarGlyphsFor(controlSizingForLayout(compact)).icon;
+  const title = t("composer.burst.toggle");
+  const unsentCount = t("composer.burst.unsentCount", { count: segmentCount });
+  const subtitle = enabled ? unsentCount : t("composer.burst.settingDescription");
+  const badge = segmentCount > 99 ? "99+" : segmentCount;
+  const showBadge = enabled && segmentCount > 0;
   const toggle = useCallback(() => onChange(!enabled), [enabled, onChange]);
-  const accessibilityState = useMemo(() => ({ checked: enabled }), [enabled]);
+  const accessibilityState = useMemo(() => ({ checked: enabled, disabled }), [enabled, disabled]);
+  const renderGlyph = ({ hovered, pressed }: PressableStateCallbackType) => (
+    <>
+      <ThemedLayers
+        size={glyph.size}
+        strokeWidth={glyph.strokeWidth}
+        uniProps={enabled || hovered || pressed ? foregroundLayers : mutedLayers}
+      />
+      {showBadge ? (
+        <View
+          style={styles.toggleBadge}
+          pointerEvents="none"
+          aria-hidden
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          testID="composer-burst-toggle-badge"
+        >
+          <Text style={styles.toggleBadgeText}>{badge}</Text>
+        </View>
+      ) : null}
+    </>
+  );
+
   return (
-    <Button
-      variant={enabled ? "secondary" : "ghost"}
-      size="sm"
-      leftIcon={Layers}
-      accessibilityRole="switch"
-      accessibilityState={accessibilityState}
-      aria-checked={enabled}
-      disabled={disabled}
-      onPress={toggle}
-      testID="composer-burst-toggle"
-    >
-      {t("composer.burst.toggle")}
-    </Button>
+    <Tooltip enabledOnCompactWeb>
+      <TooltipTrigger asChild disabled={disabled}>
+        <PressHighlight
+          {...webToggleProps}
+          accessibilityRole="switch"
+          accessibilityLabel={enabled ? `${title}, ${unsentCount}` : title}
+          accessibilityState={accessibilityState}
+          aria-checked={enabled}
+          onPress={toggle}
+          style={[
+            styles.toggle,
+            enabled && styles.toggleEnabled,
+            disabled && styles.toggleDisabled,
+          ]}
+          highlightStyle={styles.togglePressed}
+          testID="composer-burst-toggle"
+        >
+          {renderGlyph}
+        </PressHighlight>
+      </TooltipTrigger>
+      <TooltipContent side="top" align="center" offset={8}>
+        <Text style={styles.tooltipTitle}>{title}</Text>
+        <Text style={styles.tooltipText}>{subtitle}</Text>
+      </TooltipContent>
+    </Tooltip>
   );
 }
 
 const styles = StyleSheet.create((theme) => ({
+  toggle: {
+    ...toolbarSlot(),
+    flexShrink: 0,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: theme.borderRadius.full,
+  },
+  toggleEnabled: {
+    backgroundColor: theme.colors.surface3,
+  },
+  toggleDisabled: {
+    opacity: theme.opacity[50],
+  },
+  togglePressed: {
+    backgroundColor: theme.colors.surface2,
+  },
+  toggleBadge: {
+    position: "absolute",
+    top: 1,
+    right: 1,
+    minWidth: 10,
+    height: 10,
+    paddingHorizontal: 2,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: theme.colors.accent,
+  },
+  toggleBadgeText: {
+    color: theme.colors.accentForeground,
+    fontSize: 8,
+    lineHeight: 10,
+    fontWeight: theme.fontWeight.bold,
+    includeFontPadding: false,
+  },
+  tooltipTitle: {
+    color: theme.colors.popoverForeground,
+    fontSize: theme.fontSize.base,
+    fontWeight: theme.fontWeight.semibold,
+  },
+  tooltipText: {
+    color: theme.colors.popoverForeground,
+    fontSize: theme.fontSize.sm,
+  },
   tray: {
     backgroundColor: theme.colors.surface1,
     borderColor: theme.colors.border,
