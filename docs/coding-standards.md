@@ -34,6 +34,8 @@ For testing rules, see [testing.md](testing.md).
 - No defensive checks for conditions the type system already rules out (`if (!agent) return` on a non-nullable parameter).
 - No `try/catch` "just in case." If you can't say what you're catching and why, don't catch.
 - Optionality is a design decision, not a migration shortcut. Distinct valid states → discriminated union. Intentionally empty → explicit `null`. Keep optionality at real boundaries.
+- Carry machine intent you control in structured protocol fields. Do not add regex parsers or strippers longer than 20 lines for message bodies, or use `findLast` as a fallback to guess ownership.
+- Cover each new persisted field with a write/read round-trip unit test. At the store boundary, compare each async write's generation with the current generation immediately before commit. Advance the generation monotonically and discard stale writes.
 
 ## Types
 
@@ -72,6 +74,7 @@ For testing rules, see [testing.md](testing.md).
 - Pass-through modules fail the deletion test — if removing the module makes callers go straight to what they wanted, delete it.
 - Centralize policy. The same discriminator (`plan`, `provider`, `kind`, `status`) branched in 3+ files → policy table, not another `else if` per case.
 - New features get a home before implementation. A feature smeared across 5 shared files is the same slop as a flat-peer namespace.
+- Put new feature logic that touches `agent-manager.ts`, `websocket-server.ts`, `session.ts`, `agent-panel.tsx`, or `packages/protocol/src/messages.ts` in a dedicated submodule. Keep the host files to thin delegation.
 - Don't drop new files at the nearest root just because placement is unclear — say so and ask.
 
 ## Refactoring is a bolt-on test

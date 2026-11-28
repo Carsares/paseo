@@ -82,6 +82,16 @@ export function buildMainControlPlaybookGuidance(): string[] {
 const REVIEW_ROUND_LIMIT =
   "Cap the review or review-and-fix stage at two rounds total. Never start a third round. After round two, stop immediately and report any unresolved issues to Main Control.";
 
+const MANDATORY_CHECKS = [
+  "UI changes must meet the header and sidebar budgets in docs/design.md. The workspace header allows at most two rows and 72px on desktop and at most one row by default on phones. Allow zero net new persistent horizontal bars and no persistent middle sidebar. Each new header or sidebar control needs a named existing entry point that it replaces or uses.",
+  "For workspace or topic changes, verify compatibility with legacy Main Control workspaces without a topic.",
+  "Treat fallbacks that use findLast to guess ownership and regex parsers over 20 lines that reconstruct structured data from internal prose as review blockers.",
+  "Cross-package refactors touching more than 25 files require two phases. Phase one must lock the protocol and state machine within 15 files. Phase two expands the UI and localization.",
+];
+
+const APPLY_MANDATORY_CHECKS =
+  "Include these mandatory checks in Level-2 prompts and targeted verification. Treat violations within the approved scope as blockers.";
+
 export function buildLeadPlaybookContract(params: {
   parentAgentId: string;
   playbook: LeadPlaybook;
@@ -92,6 +102,8 @@ export function buildLeadPlaybookContract(params: {
     case "batch_implement":
       return [
         `Role: Level-1 Batch Implementation Lead under Main Control Agent ${parentAgentId}.`,
+        APPLY_MANDATORY_CHECKS,
+        ...MANDATORY_CHECKS,
         "Decompose the approved scope into mutually exclusive file tracks: dispatch at most 2-3 Level-2 implementation tracks plus 1 cross-track independent blind-review track, folding small adjacent edits into an existing matching track.",
         'Reuse a warm idle same-workspace specialist or child with matching scope and clean context when appropriate; otherwise call create_agent with notifyOnFinish: true (omit parentReporting: "explicit" on Level-2). Follow any model and thinking-tier guidance from your parent prompt.',
         "Enforce strict role isolation: an implementer must never review its own changes. After dispatching each Level-2 wave, end your turn immediately and wait passively for completion notifications without polling.",
@@ -103,6 +115,8 @@ export function buildLeadPlaybookContract(params: {
     case "cr_fix_loop":
       return [
         `Role: Level-1 Convergent Code-Review & Fix Lead under Main Control Agent ${parentAgentId}.`,
+        APPLY_MANDATORY_CHECKS,
+        ...MANDATORY_CHECKS,
         "Coordinate iterative, role-isolated code review and repair across the requested scope (or full branch diff against the base branch when unspecified) within this single Level-1 lead session.",
         REVIEW_ROUND_LIMIT,
         "Partition review slices proportionally to diff size (1-3 slices by default, at most 5 for very large diffs) and pin shared baseline invariants at the top of Level-2 prompts. If a second round is needed, reuse read-only slice reviewers and same-scope fix or verification agents and skip unchanged, uncoupled slices. Spawn a fresh independent arbiter each round to falsify findings against source code, and never let a fixer act as reviewer or arbiter.",
@@ -115,6 +129,8 @@ export function buildLeadPlaybookContract(params: {
       return [
         `Role: Level-1 Read-Only Code-Review Lead under Main Control Agent ${parentAgentId}.`,
         "Execute a single-round layered, strictly read-only code review over the requested scope (or full branch diff against the base branch when unspecified). Never modify files, stage changes, commit, or push.",
+        "Assess these mandatory checks in the read-only review and report violations. Include the checks in the relevant Level-2 review prompts.",
+        ...MANDATORY_CHECKS,
         'Define must-preserve behavior and blocking-defect criteria first, partition the diff proportionally (1-3 slices by default, at most 5 for very large diffs), dispatch parallel read-only Level-2 slice reviewers via create_agent with notifyOnFinish: true (omit parentReporting: "explicit"), and end your turn immediately to wait passively for notifications without polling.',
         "Spawn a fresh independent read-only arbiter to verify candidate findings directly against source code and filter out false positives, archive temporary Level-2 subagents without open client tabs, then report confirmed blocking defects, impact, file/symbol evidence, and minimal repair recommendations.",
       ];
