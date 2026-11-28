@@ -3592,6 +3592,76 @@ export const WorkspaceTodoItemSchema = z.object({
 });
 export type WorkspaceTodoItem = z.infer<typeof WorkspaceTodoItemSchema>;
 
+export const MainControlAutopilotScopeSchema = z.object({
+  workspaceId: z.string().min(1),
+  topicKey: z
+    .string()
+    .regex(/^(?:task|msg):.+$/)
+    .optional(),
+});
+export type MainControlAutopilotScope = z.infer<typeof MainControlAutopilotScopeSchema>;
+
+export const MainControlAutopilotPauseReasonSchema = z.enum([
+  "manual_pause",
+  "redline_gate",
+  "autopilot_budget_exhausted",
+]);
+export type MainControlAutopilotPauseReason = z.infer<typeof MainControlAutopilotPauseReasonSchema>;
+
+export const MainControlAutopilotStateSchema = MainControlAutopilotScopeSchema.extend({
+  status: z.enum(["off", "active", "paused"]),
+  pauseReason: MainControlAutopilotPauseReasonSchema.optional(),
+  inherited: z.boolean().optional(),
+  requestedTopicKey: MainControlAutopilotScopeSchema.shape.topicKey,
+  pausePending: z.boolean().optional(),
+  supported: z.boolean().optional(),
+});
+export type MainControlAutopilotState = z.infer<typeof MainControlAutopilotStateSchema>;
+
+export const MainControlAutopilotActionSchema = z.enum([
+  "enable",
+  "disable",
+  "pause",
+  "resume",
+  "inherit",
+]);
+export type MainControlAutopilotAction = z.infer<typeof MainControlAutopilotActionSchema>;
+
+export const MainControlGetAutopilotRequestSchema = MainControlAutopilotScopeSchema.extend({
+  type: z.literal("main_control.get_autopilot.request"),
+  requestId: z.string(),
+});
+export const MainControlUpdateAutopilotRequestSchema = MainControlAutopilotScopeSchema.extend({
+  type: z.literal("main_control.update_autopilot.request"),
+  requestId: z.string(),
+  action: MainControlAutopilotActionSchema,
+});
+const MainControlAutopilotResultSchema = z.object({
+  requestId: z.string(),
+  state: MainControlAutopilotStateSchema.nullable(),
+  error: z.string().nullable(),
+});
+export const MainControlGetAutopilotResponseSchema = z.object({
+  type: z.literal("main_control.get_autopilot.response"),
+  payload: MainControlAutopilotResultSchema,
+});
+export const MainControlUpdateAutopilotResponseSchema = z.object({
+  type: z.literal("main_control.update_autopilot.response"),
+  payload: MainControlAutopilotResultSchema,
+});
+export const MainControlAutopilotSubscribeRequestSchema = z.object({
+  type: z.literal("main_control.autopilot.subscribe.request"),
+  requestId: z.string(),
+});
+export const MainControlAutopilotSubscribeResponseSchema = z.object({
+  type: z.literal("main_control.autopilot.subscribe.response"),
+  payload: z.object({ requestId: z.string(), subscriptionId: z.string() }),
+});
+export const MainControlAutopilotChangedMessageSchema = z.object({
+  type: z.literal("main_control.autopilot.changed"),
+  payload: MainControlAutopilotStateSchema.extend({ subscriptionId: z.string() }),
+});
+
 export const WorkspaceTodoListRequestSchema = z.object({
   type: z.literal("workspace.todo.list.request"),
   requestId: z.string(),
@@ -5254,6 +5324,9 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceTopicReadGetStateRequestSchema,
   WorkspaceTopicReadMarkRequestSchema,
   WorkspaceTopicReadMarkAllRequestSchema,
+  MainControlAutopilotSubscribeRequestSchema,
+  MainControlGetAutopilotRequestSchema,
+  MainControlUpdateAutopilotRequestSchema,
   WorkspaceTodoListRequestSchema,
   WorkspaceTodoUpsertRequestSchema,
   WorkspaceTodoSetStatusRequestSchema,
@@ -5868,6 +5941,7 @@ export const ServerInfoStatusPayloadSchema = z
         // COMPAT(workspaceTodos): added in v0.18.0, remove gate after 2027-06-01.
         workspaceTodos: z.boolean().optional(),
         // COMPAT(workspaceButlerV1): added in v0.18.0, remove gate after 2027-06-01.
+        mainControlAutopilot: z.boolean().optional(),
         workspaceButlerV1: z.boolean().optional(),
         workspaceTopicAnchorEvents: z.boolean().optional(),
         workspaceTopicReplyRetry: z.boolean().optional(),
@@ -10237,6 +10311,10 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceTopicReadMarkResponseSchema,
   WorkspaceTopicReadMarkAllResponseSchema,
   WorkspaceTopicReadUpdatedMessageSchema,
+  MainControlAutopilotSubscribeResponseSchema,
+  MainControlGetAutopilotResponseSchema,
+  MainControlUpdateAutopilotResponseSchema,
+  MainControlAutopilotChangedMessageSchema,
   WorkspaceTodoListResponseSchema,
   WorkspaceTodoUpsertResponseSchema,
   WorkspaceTodoSetStatusResponseSchema,
@@ -10987,6 +11065,7 @@ export const WSHelloMessageSchema = z.object({
       [CLIENT_CAPS.timelineReplacementInvalidation]: z.boolean().optional(),
       [CLIENT_CAPS.timelineNotifications]: z.boolean().optional(),
       [CLIENT_CAPS.backgroundAgents]: z.boolean().optional(),
+      [CLIENT_CAPS.mainControlAutopilot]: z.boolean().optional(),
       [CLIENT_CAPS.workspaceTopicControlV1]: z.boolean().optional(),
       [CLIENT_CAPS.browserHost]: BrowserAutomationHostCapabilitySchema.optional(),
     })

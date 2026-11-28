@@ -1599,6 +1599,32 @@ describe("Codex app-server provider", () => {
     expect(request).toHaveBeenCalledTimes(2);
   });
 
+  test("autopilot reaches Codex through turn/start instructions without changing user text", async () => {
+    const appServer = createFakeCodexAppServer({
+      "collaborationMode/list": () => ({
+        data: [{ name: "Default", mode: "default", developer_instructions: "Base policy" }],
+      }),
+    });
+    const session = await createProviderWithFakeAppServer(appServer).createSession(createConfig());
+    try {
+      expect(session.supportsMainControlAutopilot?.()).toBe(true);
+      await session.startTurn("unchanged user text", {
+        getMainControlAutopilotInstructions: () => "Single-turn policy",
+      });
+      expect(await appServer.waitForTurnStart()).toMatchObject({
+        input: [{ type: "text", text: "unchanged user text" }],
+        collaborationMode: {
+          mode: "default",
+          settings: {
+            developer_instructions: "Base policy\n\nSingle-turn policy",
+          },
+        },
+      });
+    } finally {
+      await session.close();
+    }
+  });
+
   test("keeps built-in Plan instructions while sending plugin instructions to the thread", async () => {
     const appServer = createFakeCodexAppServer({
       "collaborationMode/list": () => ({
@@ -1615,7 +1641,10 @@ describe("Codex app-server provider", () => {
       }),
     );
     try {
-      await session.startTurn("make a plan");
+      expect(session.supportsMainControlAutopilot?.()).toBe(false);
+      const policy = vi.fn(() => "Single-turn policy");
+      await session.startTurn("make a plan", { getMainControlAutopilotInstructions: policy });
+      expect(policy).not.toHaveBeenCalled();
       const start = appServer.requests().find((request) => request.method === "thread/start");
       expect(start?.params).toMatchObject({ developerInstructions: "Plugin instructions" });
       expect(await appServer.waitForTurnStart()).toMatchObject({
@@ -2168,6 +2197,104 @@ describe("Codex app-server provider", () => {
     });
     appServer.assertNoErrors();
     await session.close();
+  });
+
+  test("keeps Codex approval turn metadata separate from workspace approvals", async () => {
+    const appServer = createFakeCodexAppServer();
+    const { session, paseoTurnId } = await startPublicSteeringSession(appServer);
+    try {
+      for (const [nativeTurnId, expectedTurnId] of [
+        ["native-A", paseoTurnId],
+        ["native-old", "native-old"],
+        [null, undefined],
+      ] as const) {
+        const requested = waitForNextPermission(session);
+        appServer.requestMcpElicitation({
+          threadId: "thread-1",
+          turnId: nativeTurnId,
+          serverName: "browser",
+          message: "Allow this action?",
+          requestedSchema: { type: "object", properties: {} },
+        });
+        const { request, turnId } = await requested;
+        expect(request.metadata).toMatchObject({ threadId: "thread-1", turnId: nativeTurnId });
+        expect(turnId).toBe(expectedTurnId);
+        const resolved = waitForNextEvent(session, "permission_resolved");
+        await session.respondToPermission(request.id, { behavior: "deny" });
+        expect(await resolved).toMatchObject({ requestId: request.id });
+        expect((await resolved).turnId).toBe(expectedTurnId);
+        await expect(appServer.waitForMcpElicitationDecision()).resolves.toMatchObject({
+          action: "decline",
+        });
+      }
+    } finally {
+      await session.close();
+    }
+    appServer.assertNoErrors();
+  });
+
+  test.each(["idle", "active", "notLoaded"] as const)(
+    "Codex requires an idle thread status to recover automatic advancement (%s)",
+    async (status) => {
+      const appServer = createFakeCodexAppServer({
+        "thread/read": () => ({ thread: { id: "thread-1", status: { type: status } } }),
+      });
+      const session = new CodexAppServerAgentSession(
+        createConfig({ cwd: "/workspace/project" }),
+        { sessionId: "thread-1" },
+        createTestLogger(),
+        async () => appServer.child,
+      );
+      try {
+        await session.connect();
+        expect(await session.confirmAutopilotSessionIdle()).toBe(status === "idle");
+      } finally {
+        await session.close();
+      }
+      appServer.assertNoErrors();
+    },
+  );
+
+  test("Codex confirms a saved turn ended while a different native turn is active", async () => {
+    const appServer = createFakeCodexAppServer({
+      "thread/read": () => ({
+        thread: {
+          id: "thread-1",
+          status: { type: "active" },
+          turns: [
+            { id: "previous-completed", status: "completed" },
+            { id: "previous-interrupted", status: "interrupted" },
+            { id: "previous-failed", status: "failed" },
+            { id: "native-A", status: "inProgress" },
+          ],
+        },
+      }),
+    });
+    const { session, paseoTurnId } = await startPublicSteeringSession(appServer);
+    if (!(session instanceof CodexAppServerAgentSession)) throw new Error("Missing Codex session");
+    try {
+      expect(session.getAutopilotTurnIdentity(paseoTurnId)).toEqual({
+        providerSessionId: "thread-1",
+        turnId: "native-A",
+      });
+      expect(
+        await session.confirmAutopilotTurnsEnded([
+          "previous-completed",
+          "previous-interrupted",
+          "previous-failed",
+          "native-A",
+          "missing",
+        ]),
+      ).toEqual(new Set(["previous-completed", "previous-interrupted", "previous-failed"]));
+      expect(await appServer.waitForRequest("thread/read")).toEqual({
+        threadId: "thread-1",
+        includeTurns: true,
+      });
+      expect(appServer.requests().filter(({ method }) => method === "turn/interrupt")).toEqual([]);
+    } finally {
+      await session.close();
+    }
+    appServer.assertNoErrors();
   });
 
   test("answers each concurrent command approval callback that shares one item", async () => {

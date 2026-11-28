@@ -2,7 +2,7 @@
 
 import { AgentTurnStartCanceledError, AgentTurnStartRejectedError } from "../../agent-sdk-types.js";
 import { mapCustomMessageToToolCall } from "../custom-message.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, resolve as resolvePath } from "node:path";
@@ -291,6 +291,7 @@ interface PiRpcAgentSessionOptions {
   currentModeId?: string | null;
   persistedSessionFile?: string;
   cleanup?: () => void;
+  autopilotPolicyPath?: string;
   closeAfterHistory?: boolean;
   extensionTimeoutMs?: number;
   logger: Logger;
@@ -653,12 +654,16 @@ async function createPiSessionCopy(sessionFile: string, cwd: string): Promise<Pi
 function createPiPaseoExtensionFile({
   systemPrompt,
   mcpServers = {},
-}: PiPaseoExtensionOptions): PiTempFile {
+}: PiPaseoExtensionOptions): PiTempFile & { autopilotPolicyPath: string } {
   const dir = mkdtempSync(join(tmpdir(), "paseo-pi-extension-"));
   const filePath = join(dir, "paseo-integration.mjs");
+  const autopilotPolicyPath = join(dir, "autopilot.json");
   writeFileSync(
     filePath,
     `
+  import { createHash } from "node:crypto";
+  import { readFileSync, rmSync } from "node:fs";
+
 	function decodePayload(encoded) {
 	  return JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
 	}
@@ -740,13 +745,23 @@ function createPiPaseoExtensionFile({
 	    }
 	  }
 
-	  ${
-      systemPrompt
-        ? `pi.on("before_agent_start", async (event) => ({
-	    systemPrompt: event.systemPrompt + "\\n\\n" + ${JSON.stringify(systemPrompt)},
-	  }));`
-        : ""
-    }
+	  pi.on("before_agent_start", async (event) => {
+	    const path = ${JSON.stringify(autopilotPolicyPath)};
+	    let policy;
+	    try {
+	      policy = JSON.parse(readFileSync(path, "utf8"));
+	      rmSync(path, { force: true });
+	    } catch (error) {
+	      if (error.code !== "ENOENT") throw error;
+	    }
+	    const promptHash = typeof event.prompt === "string"
+	      ? createHash("sha256").update(event.prompt).digest("hex")
+	      : undefined;
+	    const additions = [${JSON.stringify(systemPrompt ?? "")}];
+	    if (promptHash && policy?.promptHash === promptHash) additions.push(policy.instructions);
+	    const append = additions.filter(Boolean).join("\\n\\n");
+	    if (append) return { systemPrompt: event.systemPrompt + "\\n\\n" + append };
+	  });
 
 	  pi.on("session_start", async (_event, ctx) => {
 	    emitEntryCapture(ctx, "session_start");
@@ -821,6 +836,7 @@ function createPiPaseoExtensionFile({
   );
   return {
     path: filePath,
+    autopilotPolicyPath,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
@@ -1223,6 +1239,9 @@ function createRuntime(
 }
 
 export class PiRpcAgentSession implements AgentSession {
+  supportsMainControlAutopilot(): boolean {
+    return true;
+  }
   readonly provider: AgentProvider;
   readonly capabilities: AgentCapabilityFlags;
 
@@ -1230,6 +1249,8 @@ export class PiRpcAgentSession implements AgentSession {
   private readonly activeToolCalls = new Map<string, PiTrackedToolCall>();
   private readonly pendingExtensionUiRequests = new Map<string, AgentPermissionRequest>();
   private readonly extensionHost: ReturnType<typeof createPiExtensionHost>;
+  private readonly autopilotPolicyPath?: string;
+  private autopilotPolicyPending = false;
   private activeTurnId: string | null = null;
   private activeClientMessageId: string | null = null;
   private activeAssistantMessageId: string | null = null;
@@ -1292,6 +1313,7 @@ export class PiRpcAgentSession implements AgentSession {
     this.currentModeId = options.currentModeId ?? null;
     this.persistedSessionFile = options.persistedSessionFile;
     this.cleanup = options.cleanup;
+    this.autopilotPolicyPath = options.autopilotPolicyPath;
     this.closeAfterHistory = options.closeAfterHistory ?? false;
     this.extensionTimeoutMs = options.extensionTimeoutMs ?? DEFAULT_PI_EXTENSION_RESULT_TIMEOUT_MS;
     this.logger = options.logger;
@@ -1413,6 +1435,16 @@ export class PiRpcAgentSession implements AgentSession {
     if (options?.beforeProviderDispatch) await options.beforeProviderDispatch();
     options?.assertProviderDispatchAllowed?.();
     if (options?.waitForProviderPrompt && !stillCurrent()) throw new AgentTurnStartCanceledError();
+    if (this.autopilotPolicyPath) {
+      const instructions = options?.getMainControlAutopilotInstructions?.();
+      if (instructions) {
+        const promptHash = createHash("sha256").update(payload.text).digest("hex");
+        writeFileSync(this.autopilotPolicyPath, JSON.stringify({ promptHash, instructions }), {
+          mode: 0o600,
+        });
+        this.autopilotPolicyPending = true;
+      }
+    }
     return this.runtimeSession.prompt(payload.text, payload.images);
   }
 
@@ -1876,6 +1908,10 @@ export class PiRpcAgentSession implements AgentSession {
   }
 
   private clearNoTurnBuffers(): void {
+    if (this.autopilotPolicyPending && this.autopilotPolicyPath) {
+      this.autopilotPolicyPending = false;
+      rmSync(this.autopilotPolicyPath, { force: true });
+    }
     this.activeNoTurnPromptText = null;
     this.activePromptRequestId = null;
     this.pendingNoTurnOutputs.splice(0, this.pendingNoTurnOutputs.length);
@@ -2793,6 +2829,7 @@ export class PiRpcAgentClient implements AgentClient {
         config,
         initialState: await runtimeSession.getState(),
         capabilities: capabilitiesForSession(mcp !== null),
+        autopilotPolicyPath: paseoExtension.autopilotPolicyPath,
         cleanup: combineCleanup([mcpConfigFile?.cleanup, paseoExtension?.cleanup]),
         extensionTimeoutMs: providerOptions.extensionTimeoutMs,
         logger: this.logger,
@@ -2876,6 +2913,7 @@ export class PiRpcAgentClient implements AgentClient {
         },
         initialState,
         capabilities: capabilitiesForSession(mcp !== null),
+        autopilotPolicyPath: paseoExtension.autopilotPolicyPath,
         persistedSessionFile: sessionCopy ? sessionFile : undefined,
         cleanup: cleanupTempFiles,
         closeAfterHistory: options?.purpose === "history",

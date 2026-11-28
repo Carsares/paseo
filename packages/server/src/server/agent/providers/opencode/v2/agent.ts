@@ -251,6 +251,7 @@ export class OpenCodeV2AgentClient implements AgentClient {
       env: launch?.env ?? {},
       tools: launch?.paseoTools,
       mcp,
+      currentAutopilot: () => session.currentAutopilot(),
       adoptDescendant: async (childId) => {
         await session.adoptBridgeDescendant(childId);
       },
@@ -272,7 +273,7 @@ export class OpenCodeV2AgentClient implements AgentClient {
         if (owner === ownedConnection) this.connections.set(id, next);
       ownedConnection = next;
     };
-    const session = new OpenCodeV2Session({
+    const session: OpenCodeV2Session = new OpenCodeV2Session({
       connection,
       info,
       config,

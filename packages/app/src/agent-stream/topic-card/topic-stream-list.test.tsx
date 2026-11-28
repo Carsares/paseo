@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 import { WORKSPACE_MAIN_ROLE, WORKSPACE_ROLE_LABEL } from "@getpaseo/protocol/agent-labels";
+import type { MainControlAutopilotState } from "@getpaseo/client";
 import type {
   TopicThreadEntry,
   WorkspaceDurableItem,
@@ -107,6 +108,7 @@ const MAIN_AGENT_ID = "mc-list-1";
 function seedSession(options: {
   supportsTopicThreads: boolean;
   supportsTopicReadState: boolean;
+  supportsAutopilot?: boolean;
   supportsButlerV1?: boolean;
   supportsTaskLedger?: boolean;
   supportsDurableItems?: boolean;
@@ -172,6 +174,7 @@ function seedSession(options: {
           features: {
             workspaceTopicThreads: options.supportsTopicThreads,
             workspaceTopicReadState: options.supportsTopicReadState,
+            mainControlAutopilot: options.supportsAutopilot,
             workspaceTaskLedger: options.supportsTaskLedger ?? false,
             workspaceDurableItemsV1: options.supportsDurableItems ?? false,
             workspaceTodos: false,
@@ -248,6 +251,194 @@ describe("TopicStreamList & read-watermark integration", () => {
     cleanup();
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  it("keeps a topic brake pending until the host confirms and rereads after reconnect", async () => {
+    seedSession({
+      supportsTopicThreads: false,
+      supportsTopicReadState: false,
+      supportsAutopilot: true,
+    });
+    const scope = { workspaceId: WORKSPACE_ID, topicKey: "msg:m-1" };
+    const initial: MainControlAutopilotState = { ...scope, status: "active", inherited: true };
+    const pause: MainControlAutopilotState = {
+      ...scope,
+      status: "paused",
+      pauseReason: "manual_pause",
+      inherited: false,
+    };
+    const failingPause = Promise.withResolvers<MainControlAutopilotState>();
+    const staleRead = Promise.withResolvers<MainControlAutopilotState>();
+    const getMainControlAutopilot = vi
+      .fn()
+      .mockResolvedValueOnce(initial)
+      .mockReturnValueOnce(staleRead.promise)
+      .mockResolvedValueOnce(pause);
+    const updateMainControlAutopilot = vi.fn().mockReturnValue(failingPause.promise);
+    const listeners = new Set<(state: MainControlAutopilotState) => void>();
+    const onMainControlAutopilotChanged = vi.fn(
+      (handler: (state: MainControlAutopilotState) => void) => {
+        listeners.add(handler);
+        return () => listeners.delete(handler);
+      },
+    );
+    const runtime = getHostRuntimeStore();
+    const snapshot = {
+      connectionStatus: "online",
+      clientGeneration: 1,
+      connectionEpoch: 1,
+      client: {
+        getMainControlAutopilot,
+        updateMainControlAutopilot,
+        onMainControlAutopilotChanged,
+      },
+    };
+    vi.spyOn(runtime, "getSnapshot").mockImplementation(() => snapshot as never);
+    const subscribers = new Set<() => void>();
+    vi.spyOn(runtime, "subscribe").mockImplementation((_serverId, handler) => {
+      subscribers.add(handler);
+      return () => subscribers.delete(handler);
+    });
+    const queryClient = new QueryClient();
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <PaneProvider value={makePaneContextValue()}>
+          <TopicStreamList
+            serverId={SERVER_ID}
+            workspaceId={WORKSPACE_ID}
+            mainAgentId={MAIN_AGENT_ID}
+            streamItems={makeStreamItems()}
+            streamHead={[]}
+            pendingPermissions={[]}
+            isTurnActive={false}
+            isPaneFocused
+          />
+        </PaneProvider>
+      </QueryClientProvider>,
+    );
+
+    const card = within(await screen.findByTestId("topic-thread-card-msg:m-1"));
+    fireEvent.click(await card.findByRole("button", { name: "mainControlAutopilot.pause" }));
+    expect(updateMainControlAutopilot).toHaveBeenCalledExactlyOnceWith({
+      ...scope,
+      action: "pause",
+    });
+    expect(card.getByText("mainControlAutopilot.pausing")).toBeTruthy();
+    expect(card.queryByText("mainControlAutopilot.paused")).toBeNull();
+    await act(async () => failingPause.reject(new Error("request interrupted")));
+    expect(card.getByText("mainControlAutopilot.pauseError")).toBeTruthy();
+    expect(card.queryByText("mainControlAutopilot.paused")).toBeNull();
+
+    const oldListener = [...listeners][0];
+    if (!oldListener) throw new Error("Expected the topic to observe autopilot updates");
+    act(() => oldListener({ workspaceId: WORKSPACE_ID, status: "off" }));
+    expect(getMainControlAutopilot).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      snapshot.connectionEpoch = 2;
+      for (const notify of subscribers) notify();
+    });
+    expect(await card.findByText("mainControlAutopilot.paused")).toBeTruthy();
+    await act(async () => {
+      staleRead.resolve(initial);
+      oldListener(initial);
+      for (const listener of listeners) {
+        listener({ ...initial, workspaceId: "other-workspace" });
+        listener({ ...initial, topicKey: "task:T-other" });
+      }
+    });
+    expect(card.getByText("mainControlAutopilot.paused")).toBeTruthy();
+    expect(getMainControlAutopilot.mock.calls).toEqual([[scope], [scope], [scope]]);
+  });
+
+  it("verifies an alias from a read before applying task updates and retries an unconfirmed stop", async () => {
+    seedSession({
+      supportsTopicThreads: false,
+      supportsTopicReadState: false,
+      supportsAutopilot: true,
+    });
+    const messageScope = { workspaceId: WORKSPACE_ID, topicKey: "msg:m-1" };
+    const taskScope = { workspaceId: WORKSPACE_ID, topicKey: "task:T-1" };
+    const cancelled: MainControlAutopilotState = {
+      ...taskScope,
+      status: "paused",
+      pauseReason: "manual_pause",
+    };
+    const pausing = { ...cancelled, pausePending: true };
+    const readAlias = Promise.withResolvers<MainControlAutopilotState>();
+    const getMainControlAutopilot = vi
+      .fn()
+      .mockResolvedValueOnce({ ...taskScope, requestedTopicKey: "msg:other", status: "active" })
+      .mockReturnValueOnce(readAlias.promise)
+      .mockResolvedValueOnce(pausing);
+    const updateMainControlAutopilot = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("not yet stopped"))
+      .mockResolvedValueOnce(cancelled);
+    let publish: (state: MainControlAutopilotState) => void = () => {};
+    vi.spyOn(getHostRuntimeStore(), "getSnapshot").mockReturnValue({
+      connectionStatus: "online",
+      clientGeneration: 1,
+      connectionEpoch: 1,
+      client: {
+        getMainControlAutopilot,
+        updateMainControlAutopilot,
+        onMainControlAutopilotChanged: (callback: typeof publish) => {
+          publish = callback;
+          return () => {};
+        },
+      },
+    } as never);
+    const queryClient = new QueryClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <PaneProvider value={makePaneContextValue()}>
+          <TopicStreamList
+            serverId={SERVER_ID}
+            workspaceId={WORKSPACE_ID}
+            mainAgentId={MAIN_AGENT_ID}
+            streamItems={makeStreamItems()}
+            streamHead={[]}
+            pendingPermissions={[]}
+            isTurnActive={false}
+            isPaneFocused
+          />
+        </PaneProvider>
+      </QueryClientProvider>,
+    );
+
+    const card = within(await screen.findByTestId("topic-thread-card-msg:m-1"));
+    expect(await card.findByText("mainControlAutopilot.readError")).toBeTruthy();
+    fireEvent.click(card.getByRole("button", { name: "mainControlAutopilot.retry" }));
+    await act(async () => {
+      publish(pausing);
+      readAlias.resolve({
+        ...taskScope,
+        requestedTopicKey: messageScope.topicKey,
+        status: "active",
+      });
+    });
+    expect(await card.findByText("mainControlAutopilot.pausing")).toBeTruthy();
+    expect(getMainControlAutopilot.mock.calls).toEqual([
+      [messageScope],
+      [messageScope],
+      [taskScope],
+    ]);
+    expect(card.queryByRole("button", { name: "mainControlAutopilot.resume" })).toBeNull();
+    expect(card.queryByRole("switch")).toBeNull();
+    fireEvent.click(card.getByRole("button", { name: "mainControlAutopilot.retryPause" }));
+    expect(await card.findByText("mainControlAutopilot.pauseError")).toBeTruthy();
+    expect(card.queryByText("mainControlAutopilot.paused")).toBeNull();
+    fireEvent.click(card.getByRole("button", { name: "mainControlAutopilot.retryPause" }));
+    expect(await card.findByText("mainControlAutopilot.paused")).toBeTruthy();
+    expect(updateMainControlAutopilot.mock.calls).toEqual([
+      [{ ...taskScope, action: "pause" }],
+      [{ ...taskScope, action: "pause" }],
+    ]);
+    act(() => publish({ ...taskScope, status: "paused", supported: false }));
+    expect(card.getByText("mainControlAutopilot.unsupported")).toBeTruthy();
+    expect(card.queryByRole("button", { name: "mainControlAutopilot.resume" })).toBeNull();
+    expect(card.queryByRole("switch")).toBeNull();
   });
 
   it("previews topic images through the host's authenticated file API", async () => {

@@ -131,102 +131,129 @@ test("workspace deferral RPC publishes durable state through the workspace direc
   }
 });
 
-test("a real manual send withdraws a delayed continuation before provider handoff", async () => {
-  const resetsAt = new Date(Date.now() + 60_000).toISOString();
-  const originalPrompt = "Emit a turn failure";
-  const automaticPrompt = "Continue from where you left off.";
-  const manualPrompt = "Continue manually from the client";
-  const manualMessageId = "manual-message";
-  const model = "test-quota-model";
-  const reachedHandoff = Promise.withResolvers<void>();
-  const releaseHandoff = Promise.withResolvers<void>();
-  const received: string[] = [];
-  const clients = createTestAgentClients({
-    onStartTurn: (prompt) => received.push(String(prompt)),
-  });
-  const provider = clients.codex!;
-  const createSession = provider.createSession.bind(provider);
-  vi.spyOn(provider, "createSession").mockImplementation(async (...args) => {
-    const session = await createSession(...args);
-    Object.defineProperty(session, "capabilities", {
-      value: { ...session.capabilities, defersPromptHandoff: true },
+test.each(["manual send", "topic pause and resume"])(
+  "a %s withdraws a delayed continuation before provider handoff",
+  async (scenario) => {
+    const resetsAt = new Date(Date.now() + 60_000).toISOString();
+    const originalPrompt = "Emit a turn failure";
+    const automaticPrompt = "Continue from where you left off.";
+    const manualPrompt = "Continue manually from the client";
+    const manualMessageId = "manual-message";
+    const model = "test-quota-model";
+    const reachedHandoff = Promise.withResolvers<void>();
+    const releaseHandoff = Promise.withResolvers<void>();
+    const received: string[] = [];
+    const clients = createTestAgentClients({
+      onStartTurn: (prompt) => received.push(String(prompt)),
     });
-    const subscribe = session.subscribe.bind(session);
-    session.subscribe = (callback) =>
-      subscribe((event) => {
-        if (event.type !== "turn_failed") return callback(event);
-        callback({
-          ...event,
-          conversationLimit: {
-            limitId: "conversation",
-            providerTurnId: event.turnId,
-            model,
-            resetsAt,
-          },
-        });
+    const provider = clients.codex!;
+    const createSession = provider.createSession.bind(provider);
+    vi.spyOn(provider, "createSession").mockImplementation(async (...args) => {
+      const session = await createSession(...args);
+      Object.defineProperty(session, "capabilities", {
+        value: { ...session.capabilities, defersPromptHandoff: true },
       });
-    const startTurn = session.startTurn.bind(session);
-    session.startTurn = async (prompt, options) => {
-      if (prompt === automaticPrompt) {
-        reachedHandoff.resolve();
-        await releaseHandoff.promise;
+      const subscribe = session.subscribe.bind(session);
+      session.subscribe = (callback) =>
+        subscribe((event) => {
+          if (event.type !== "turn_failed") return callback(event);
+          callback({
+            ...event,
+            conversationLimit: {
+              limitId: "conversation",
+              providerTurnId: event.turnId,
+              model,
+              resetsAt,
+            },
+          });
+        });
+      const startTurn = session.startTurn.bind(session);
+      session.startTurn = async (prompt, options) => {
+        if (prompt === automaticPrompt) {
+          reachedHandoff.resolve();
+          await releaseHandoff.promise;
+        }
+        await options?.beforeProviderDispatch?.();
+        return startTurn(prompt, options);
+      };
+      return session;
+    });
+    const ctx = await createDaemonTestContext({ mcpEnabled: false, agentClients: clients });
+    try {
+      const main = scenario === "topic pause and resume";
+      const workspace = await ctx.client.createWorkspace({
+        source: { kind: "directory", path: ctx.daemon.staticDir },
+        ...(main
+          ? {
+              title: "Scheduled Main Control",
+              topic: { summary: "Scheduled Main Control topic" },
+              mainAgent: { config: { provider: "codex", cwd: ctx.daemon.staticDir, model } },
+            }
+          : {}),
+      });
+      if (!workspace.workspace) throw new Error(workspace.error ?? "Missing workspace");
+      const workspaceId = workspace.workspace.id;
+      const agent =
+        workspace.mainAgent ??
+        (await ctx.client.createAgent({
+          provider: "codex",
+          cwd: ctx.daemon.staticDir,
+          model,
+          workspaceId,
+        }));
+      const scope = { workspaceId, topicKey: "msg:original-message" };
+      if (main) await ctx.client.updateMainControlAutopilot({ workspaceId, action: "enable" });
+      await ctx.client.sendMessage(agent.id, originalPrompt, { messageId: "original-message" });
+      const { agentStorage, agentManager } = ctx.daemon.daemon;
+      const failureTurnId = async () =>
+        (await agentStorage.get(agent.id))?.failedConversationLimit?.turnId;
+      await expect.poll(failureTurnId).toEqual(expect.any(String));
+      const turnId = (await failureTurnId())!;
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      vi.setSystemTime(Date.parse(resetsAt) - 100);
+      await ctx.client.setAgentLimitRecovery({
+        agentId: agent.id,
+        workspaceId,
+        turnId,
+        action: "continue",
+      });
+      const scheduled = (await agentStorage.get(agent.id))?.limitContinuation;
+      expect(scheduled).toMatchObject({ status: "scheduled", turnId, runAt: resetsAt });
+      if (main) {
+        expect(scheduled?.topic?.topicKey).toBe(scope.topicKey);
+        await agentManager.mainControlAutopilot?.update(scope, "pause");
+        await agentManager.mainControlAutopilot?.update(scope, "resume");
+        await vi.advanceTimersByTimeAsync(101);
+        await vi.waitFor(async () => {
+          expect((await agentStorage.get(agent.id))?.limitContinuation?.status).toBe("failed");
+        });
+        expect(received).toEqual([expect.stringContaining(originalPrompt)]);
+        return;
       }
-      await options?.beforeProviderDispatch?.();
-      return startTurn(prompt, options);
-    };
-    return session;
-  });
-  const ctx = await createDaemonTestContext({ mcpEnabled: false, agentClients: clients });
-  try {
-    const workspace = await ctx.client.createWorkspace({
-      source: { kind: "directory", path: ctx.daemon.staticDir },
-    });
-    if (!workspace.workspace) throw new Error(workspace.error ?? "Missing workspace");
-    const workspaceId = workspace.workspace.id;
-    const agent = await ctx.client.createAgent({
-      provider: "codex",
-      cwd: ctx.daemon.staticDir,
-      model,
-      workspaceId,
-    });
-    await ctx.client.sendMessage(agent.id, originalPrompt, { messageId: "original-message" });
-    const { agentStorage, agentManager } = ctx.daemon.daemon;
-    const failureTurnId = async () =>
-      (await agentStorage.get(agent.id))?.failedConversationLimit?.turnId;
-    await expect.poll(failureTurnId).toEqual(expect.any(String));
-    const turnId = (await failureTurnId())!;
-    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-    vi.setSystemTime(Date.parse(resetsAt) - 100);
-    await ctx.client.setAgentLimitRecovery({
-      agentId: agent.id,
-      workspaceId,
-      turnId,
-      action: "continue",
-    });
-    const scheduled = (await agentStorage.get(agent.id))?.limitContinuation;
-    expect(scheduled).toMatchObject({ status: "scheduled", turnId, runAt: resetsAt });
-    await vi.advanceTimersByTimeAsync(101);
-    await reachedHandoff.promise;
-    const manual = ctx.client.sendMessage(agent.id, manualPrompt, { messageId: manualMessageId });
-    void manual.catch(() => undefined);
-    await expect
-      .poll(async () => (await agentStorage.get(agent.id))?.limitContinuation?.status)
-      .toBe("cancelled");
-    releaseHandoff.resolve();
-    await manual;
-    expect(received).toEqual([originalPrompt, manualPrompt]);
-    const messages = agentManager
-      .getTimeline(agent.id)
-      .filter((entry) => entry.type === "user_message")
-      .map((entry) => entry.messageId);
-    expect(messages).toContain(manualMessageId);
-    expect(messages).not.toContain(scheduled?.messageId);
-  } finally {
-    releaseHandoff.resolve();
-    vi.useRealTimers();
-    await ctx.cleanup();
-  }
-}, 20_000);
+      await vi.advanceTimersByTimeAsync(101);
+      await reachedHandoff.promise;
+      const manual = ctx.client.sendMessage(agent.id, manualPrompt, { messageId: manualMessageId });
+      void manual.catch(() => undefined);
+      await expect
+        .poll(async () => (await agentStorage.get(agent.id))?.limitContinuation?.status)
+        .toBe("cancelled");
+      releaseHandoff.resolve();
+      await manual;
+      expect(received).toEqual([originalPrompt, manualPrompt]);
+      const messages = agentManager
+        .getTimeline(agent.id)
+        .filter((entry) => entry.type === "user_message")
+        .map((entry) => entry.messageId);
+      expect(messages).toContain(manualMessageId);
+      expect(messages).not.toContain(scheduled?.messageId);
+    } finally {
+      releaseHandoff.resolve();
+      vi.useRealTimers();
+      await ctx.cleanup();
+    }
+  },
+  20_000,
+);
 
 test.each([
   ["absent", "accepted"],

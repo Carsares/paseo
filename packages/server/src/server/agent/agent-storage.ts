@@ -43,20 +43,37 @@ const confirmedRewindSchema = z.object({
 
 export type ConfirmedRewind = z.infer<typeof confirmedRewindSchema>;
 
-function projectRestartTopicDelegation(agent: ManagedAgent, existing: StoredAgentRecord | null) {
-  if (agent.lifecycle === "running") return agent.activeForegroundDelegation;
-  if (
+function canRetainRestartTopic(agent: ManagedAgent, existing: StoredAgentRecord | null) {
+  return !(
     !existing ||
     (!existing.resumeOnStartup && existing.lastStatus === "running") ||
     existing.workspaceId !== agent.workspaceId ||
     existing.resetEpoch !== agent.resetEpoch
-  ) {
-    return undefined;
-  }
+  );
+}
+
+function projectRestartTopicDelegation(agent: ManagedAgent, existing: StoredAgentRecord | null) {
+  if (agent.lifecycle === "running") return agent.activeForegroundDelegation;
   // Recovery can open an idle session before the provider accepts a turn.
   // Keep the original dispatch through that window and shutdown closure.
-  return existing.restartTopicDelegation;
+  return canRetainRestartTopic(agent, existing) ? existing?.restartTopicDelegation : undefined;
 }
+
+function projectRestartMainControlTopic(agent: ManagedAgent, existing: StoredAgentRecord | null) {
+  if (agent.lifecycle === "running") return agent.activeMainControlTopic;
+  return canRetainRestartTopic(agent, existing) ? existing?.restartMainControlTopic : undefined;
+}
+
+const restartMainControlTopicSchema = z.object({
+  workspaceId: z.string().min(1),
+  topicKey: z.string().min(1),
+  taskId: z.string().min(1).optional(),
+  rootMessageId: z.string().min(1).optional(),
+  generation: z.number().int().nonnegative().optional(),
+  correction: z.literal(true).optional(),
+});
+
+export type RestartMainControlTopic = z.infer<typeof restartMainControlTopicSchema>;
 
 function appendConfirmedRewind(
   agent: ManagedAgent,
@@ -142,6 +159,7 @@ const RAW_STORED_AGENT_SCHEMA = z.object({
   consecutiveErrors: z.number().int().nonnegative().optional(),
   resumeOnStartup: z.boolean().optional(),
   restartTopicDelegation: topicDelegationTurnSchema.optional(),
+  restartMainControlTopic: restartMainControlTopicSchema.optional(),
   lastModeId: z.string().nullable().optional(),
   config: SERIALIZABLE_CONFIG_SCHEMA,
   launchEnv: z.record(z.string(), z.string()).optional(),
@@ -503,12 +521,17 @@ export class AgentStorage {
     await this.queueRecordMutation(agentId, (record) => {
       if (!record) return null;
       const keepActiveDelegation = record.lastStatus === "running";
-      if (!record.resumeOnStartup && (keepActiveDelegation || !record.restartTopicDelegation))
+      if (
+        !record.resumeOnStartup &&
+        (keepActiveDelegation ||
+          (!record.restartTopicDelegation && !record.restartMainControlTopic))
+      )
         return null;
       return {
         ...record,
         resumeOnStartup: false,
         restartTopicDelegation: keepActiveDelegation ? record.restartTopicDelegation : undefined,
+        restartMainControlTopic: keepActiveDelegation ? record.restartMainControlTopic : undefined,
       };
     });
   }
@@ -871,6 +894,7 @@ export class AgentStorage {
         record.resumeOnStartup =
           existing?.resumeOnStartup && agent.lifecycle !== "idle" && agent.lifecycle !== "error";
         record.restartTopicDelegation = projectRestartTopicDelegation(agent, existing);
+        record.restartMainControlTopic = projectRestartMainControlTopic(agent, existing);
         return record;
       },
       options?.requireWritable,

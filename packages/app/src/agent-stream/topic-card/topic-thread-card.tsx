@@ -14,6 +14,7 @@ import { useVerifiedTopicRoute } from "./topic-control-actions";
 import { selectTopicCardConclusion, TopicControlDetails } from "./topic-control-details";
 import { TopicControlOperations } from "./topic-control-operations";
 import { TopicControlPermission } from "./topic-control-permission";
+import { MainControlAutopilot } from "@/panels/main-control-autopilot";
 import type { ComposerAttachment } from "@/attachments/types";
 import { createQuoteAttachment, type QuoteComposerAttachment } from "@/attachments/quote";
 import { QuoteTopicProvider, type ComposerQuote } from "@/assistant-selection-copy/composer-quote";
@@ -1570,6 +1571,21 @@ function useTopicReplyDisclosure(
   };
 }
 
+function TopicCardAutopilot({
+  serverId,
+  workspaceId,
+  mainAgentId,
+  topic,
+}: Pick<TopicThreadCardProps, "serverId" | "workspaceId" | "mainAgentId" | "topic">) {
+  if (!serverId || !workspaceId || !mainAgentId) return null;
+  const { topicKey, taskId, rootMessageId } = topic;
+  const hasAddress = taskId
+    ? topicKey === `task:${taskId}`
+    : rootMessageId && topicKey === `msg:${rootMessageId}`;
+  if (!hasAddress) return null;
+  return <MainControlAutopilot serverId={serverId} workspaceId={workspaceId} topicKey={topicKey} />;
+}
+
 const TopicFullThreadCard = memo(function TopicFullThreadCard({
   agentKey,
   serverId,
@@ -2043,6 +2059,13 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
           onToggleReadMode={handleToggleReadMode}
           onOpenTimeline={onOpenTimeline ? handleOpenTimeline : undefined}
           onConvertPromptToTodo={mayControl ? handleConvertPromptToTodo : undefined}
+        />
+
+        <TopicCardAutopilot
+          serverId={serverId}
+          workspaceId={workspaceId}
+          mainAgentId={mainAgentId}
+          topic={topic}
         />
 
         <TopicRootPrompt topic={topic} imageReader={imageReader} />

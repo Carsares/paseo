@@ -1,4 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type {
+  MainControlAutopilotAction,
+  MainControlAutopilotScope,
+  MainControlAutopilotState,
+} from "@getpaseo/client";
 import { APP_SETTINGS_QUERY_KEY, DEFAULT_CLIENT_SETTINGS } from "@/hooks/use-settings/storage";
 import { PortalProvider } from "@gorhom/portal";
 import { within } from "@testing-library/dom";
@@ -14,6 +19,8 @@ import type { StreamViewportHandle } from "@/agent-stream/strategy";
 import { type HostRuntimeSnapshot, getHostRuntimeStore } from "@/runtime/host-runtime";
 import { i18n } from "@/i18n/i18next";
 import { useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
+import { useSessionStore } from "@/stores/session-store";
+import { MainControlAutopilot } from "@/panels/main-control-autopilot";
 import { collectPendingTopicAttention, topicAttentionKey } from "@/topic-read/attention";
 import { TopicAttentionLayoutContext } from "@/topic-read/attention-layout";
 import type { TopicUnit } from "./model";
@@ -199,6 +206,378 @@ function renderBrowserCard(
     ),
   );
 }
+
+function makeMessageTopic(): TopicUnit {
+  return {
+    ...makeTopic(),
+    topicKey: "msg:m-200",
+    taskId: undefined,
+    rootMessageId: "m-200",
+    rootItemId: "u-200",
+    replies: [],
+    pendingInboxItems: [],
+  };
+}
+
+function makeOnlineHostSnapshot(serverId: string, client: DaemonClient): HostRuntimeSnapshot {
+  return {
+    serverId,
+    activeConnectionId: null,
+    activeConnection: null,
+    connectionStatus: "online",
+    client,
+    lastError: null,
+    lastOnlineAt: null,
+    agentDirectoryStatus: "idle",
+    agentDirectoryError: null,
+    hasEverLoadedAgentDirectory: false,
+    probeByConnectionId: new Map(),
+    clientGeneration: 1,
+    connectionEpoch: 1,
+  };
+}
+
+it.each([1000, 390])(
+  "controls workspace auto-progress and brakes a single topic at %ipx",
+  async (width) => {
+    await page.viewport(width, 844);
+    container.style.width = "100%";
+    const serverId = "autopilot-browser-host";
+    const workspaceId = "autopilot-browser-workspace";
+    const first = makeTopic();
+    const second = makeMessageTopic();
+    const states = new Map<string | undefined, MainControlAutopilotState>([
+      [undefined, { workspaceId, status: "off" }],
+    ]);
+    const listeners = new Set<(state: MainControlAutopilotState) => void>();
+    const pause = Promise.withResolvers<void>();
+    const read = (scope: MainControlAutopilotScope): MainControlAutopilotState =>
+      states.get(scope.topicKey) ?? {
+        ...scope,
+        status: states.get(undefined)?.status ?? "off",
+        inherited: true,
+      };
+    const publish = (state: MainControlAutopilotState) => {
+      states.set(state.topicKey, state);
+      for (const handler of listeners) handler(state);
+    };
+    const getMainControlAutopilot = vi.fn(async (scope: MainControlAutopilotScope) => read(scope));
+    const updateMainControlAutopilot = vi.fn(
+      async ({
+        action,
+        ...scope
+      }: MainControlAutopilotScope & { action: MainControlAutopilotAction }) => {
+        if (action === "inherit") {
+          states.delete(scope.topicKey);
+          const next = read(scope);
+          for (const handler of listeners) handler(next);
+          return next;
+        }
+        let status: MainControlAutopilotState["status"] = "active";
+        if (action === "pause") {
+          await pause.promise;
+          status = "paused";
+        }
+        if (action === "disable") status = "off";
+        const state: MainControlAutopilotState = {
+          ...scope,
+          status,
+          ...(action === "pause" ? { pauseReason: "manual_pause" } : {}),
+          ...(scope.topicKey ? { inherited: false } : {}),
+        };
+        publish(state);
+        return state;
+      },
+    );
+    const client = Object.assign(
+      new DaemonClient({ url: "ws://unused.test", clientId: serverId }),
+      {
+        getMainControlAutopilot,
+        updateMainControlAutopilot,
+        onMainControlAutopilotChanged: (handler: (state: MainControlAutopilotState) => void) => {
+          listeners.add(handler);
+          return () => listeners.delete(handler);
+        },
+      },
+    );
+    const respondToPermission = vi
+      .spyOn(client, "respondToWorkspaceTopicPermission")
+      .mockResolvedValue({
+        requestId: "approval",
+        result: {
+          status: "applied",
+          decision: "allow",
+          resolvedAt: "2026-11-27T02:01:00Z",
+          revision: 3,
+        },
+      });
+    const refreshControl = vi.fn();
+    const paint = (control?: TopicControlView, observation?: TopicControlObservation) =>
+      renderBrowserCard(
+        <>
+          <MainControlAutopilot serverId={serverId} workspaceId={workspaceId} />
+          <TopicThreadCard
+            {...browserCardProps}
+            serverId={serverId}
+            workspaceId={workspaceId}
+            topic={first}
+            control={control}
+            controlObservation={observation}
+            controlClient={control ? client : undefined}
+            refreshControl={refreshControl}
+          />
+          <TopicThreadCard
+            {...browserCardProps}
+            serverId={serverId}
+            workspaceId={workspaceId}
+            topic={second}
+          />
+        </>,
+      );
+    const runtime = getHostRuntimeStore();
+    const getSnapshot = runtime.getSnapshot.bind(runtime);
+    const snapshot = makeOnlineHostSnapshot(serverId, client);
+    vi.spyOn(runtime, "getSnapshot").mockImplementation((id) =>
+      id === serverId ? snapshot : getSnapshot(id),
+    );
+    const { sessions: previousSessions, initializeSession } = useSessionStore.getState();
+    function setSupport(enabled: boolean) {
+      useSessionStore.setState(({ sessions }) => ({
+        sessions: {
+          ...sessions,
+          [serverId]: {
+            ...sessions[serverId],
+            serverInfo: {
+              serverId,
+              hostname: null,
+              version: null,
+              features: enabled ? { mainControlAutopilot: true } : {},
+            },
+          },
+        },
+      }));
+    }
+
+    try {
+      initializeSession(serverId, client);
+      setSupport(false);
+      paint();
+      expect(view.queryByTestId("workspace-autopilot")).toBeNull();
+      expect(view.queryAllByTestId("topic-autopilot")).toHaveLength(0);
+      expect(getMainControlAutopilot).not.toHaveBeenCalled();
+
+      act(() => setSupport(true));
+      const workspaceControl = page.getByTestId("workspace-autopilot");
+      const firstCard = page.getByTestId(`topic-thread-card-${first.topicKey}`);
+      const secondCard = page.getByTestId(`topic-thread-card-${second.topicKey}`);
+      await workspaceControl
+        .getByRole("switch", { name: "Workspace automatic progression" })
+        .click();
+      expect(updateMainControlAutopilot).toHaveBeenLastCalledWith({
+        workspaceId,
+        action: "enable",
+      });
+      await expect.element(firstCard.getByText("Auto-progress on")).toBeVisible();
+      await expect.element(secondCard.getByText("Auto-progress on")).toBeVisible();
+      expect(listeners.size).toBe(1);
+
+      await firstCard.getByRole("button", { name: "Pause and take over" }).click();
+      expect(updateMainControlAutopilot).toHaveBeenLastCalledWith({
+        workspaceId,
+        topicKey: first.topicKey,
+        action: "pause",
+      });
+      await expect.element(firstCard.getByText("Pausing…")).toBeVisible();
+      await expect.element(secondCard.getByText("Auto-progress on")).toBeVisible();
+      await act(async () => pause.resolve());
+      await expect.element(firstCard.getByText("Paused for manual control")).toBeVisible();
+      await firstCard.getByRole("button", { name: "Resume auto-progress" }).click();
+      expect(updateMainControlAutopilot).toHaveBeenLastCalledWith({
+        workspaceId,
+        topicKey: first.topicKey,
+        action: "resume",
+      });
+      await expect.element(firstCard.getByText("Auto-progress on")).toBeVisible();
+
+      await workspaceControl
+        .getByRole("switch", { name: "Workspace automatic progression" })
+        .click();
+      await expect.element(secondCard.getByText("Auto-progress off")).toBeVisible();
+      await expect.element(firstCard.getByText("Auto-progress on")).toBeVisible();
+      await firstCard.getByRole("button", { name: "Use workspace default" }).click();
+      expect(updateMainControlAutopilot).toHaveBeenLastCalledWith({
+        workspaceId,
+        topicKey: first.topicKey,
+        action: "inherit",
+      });
+      await expect.element(firstCard.getByText("Auto-progress off")).toBeVisible();
+      await firstCard.getByRole("switch", { name: "Automatic progression for this topic" }).click();
+      expect(updateMainControlAutopilot).toHaveBeenLastCalledWith({
+        workspaceId,
+        topicKey: first.topicKey,
+        action: "enable",
+      });
+      await expect.element(firstCard.getByText("Auto-progress on")).toBeVisible();
+      await expect.element(secondCard.getByText("Auto-progress off")).toBeVisible();
+
+      act(() => {
+        publish({
+          workspaceId,
+          topicKey: first.topicKey,
+          status: "paused",
+          pauseReason: "redline_gate",
+        });
+        publish({
+          workspaceId,
+          topicKey: second.topicKey,
+          status: "paused",
+          pauseReason: "autopilot_budget_exhausted",
+        });
+      });
+      await expect.element(firstCard.getByText("Waiting for authorization")).toBeVisible();
+      await expect
+        .element(firstCard.getByRole("button", { name: "Resume auto-progress" }))
+        .not.toBeInTheDocument();
+      const control = browserControl(first);
+      control.scope.workspaceId = workspaceId;
+      control.permissions = [
+        {
+          visibility: "actionable",
+          state: "pending",
+          delegationId: "main-run",
+          turn: browserTurn,
+          sourceRequestId: "autopilot-approval",
+          revision: 2,
+          requestedAt: "2026-11-27T02:00:00Z",
+          request: {
+            id: "autopilot-approval",
+            name: "Permission",
+            provider: "codex",
+            kind: "tool",
+          },
+          actions: [{ id: "accept", label: "Approve once", behavior: "allow", scope: "request" }],
+        },
+      ];
+      paint(control, {
+        topics: new Map([[first.topicKey, control]]),
+        access: "write",
+        pending: new Set(),
+        signal: new AbortController().signal,
+      });
+      const updateCount = updateMainControlAutopilot.mock.calls.length;
+      await firstCard.getByRole("button", { name: "Approve once" }).click();
+      expect(respondToPermission).toHaveBeenCalledOnce();
+      expect(updateMainControlAutopilot).toHaveBeenCalledTimes(updateCount);
+      await expect.element(secondCard.getByText("Correction limit reached")).toBeVisible();
+      await expect
+        .element(secondCard.getByRole("button", { name: "Resume auto-progress" }))
+        .toBeEnabled();
+    } finally {
+      act(() => useSessionStore.setState({ sessions: previousSessions }));
+      await page.viewport(1000, 760);
+    }
+  },
+);
+
+it("reconciles a message pause after its card remounts under the task key", async () => {
+  const { serverId, workspaceId } = browserCardProps;
+  const message = makeMessageTopic();
+  const task = { ...makeTopic(), rootMessageId: message.rootMessageId };
+  const messageScope = { workspaceId, topicKey: message.topicKey };
+  const taskScope = { workspaceId, topicKey: task.topicKey };
+  const ready: MainControlAutopilotState = { ...taskScope, status: "active" };
+  const stopped: MainControlAutopilotState = {
+    ...taskScope,
+    status: "paused",
+    pauseReason: "manual_pause",
+  };
+  const delayed = Promise.withResolvers<MainControlAutopilotState>();
+  const stale = Promise.withResolvers<MainControlAutopilotState>();
+  const getMainControlAutopilot = vi
+    .fn()
+    .mockResolvedValueOnce({ ...messageScope, status: "active" })
+    .mockResolvedValueOnce(ready)
+    .mockReturnValueOnce(stale.promise)
+    .mockResolvedValueOnce({ ...taskScope, status: "off" });
+  const updateMainControlAutopilot = vi.fn().mockReturnValue(delayed.promise);
+  let push: (state: MainControlAutopilotState) => void = () => {};
+  const client = Object.assign(new DaemonClient({ url: "ws://unused.test", clientId: serverId }), {
+    getMainControlAutopilot,
+    updateMainControlAutopilot,
+    onMainControlAutopilotChanged: (listener: typeof push) => {
+      push = listener;
+      return () => {};
+    },
+  });
+  const runtime = getHostRuntimeStore();
+  const getSnapshot = runtime.getSnapshot.bind(runtime);
+  const host = makeOnlineHostSnapshot(serverId, client);
+  vi.spyOn(runtime, "getSnapshot").mockImplementation((id) =>
+    id === serverId ? host : getSnapshot(id),
+  );
+  const subscribe = runtime.subscribe.bind(runtime);
+  const connectionListeners = new Set<() => void>();
+  vi.spyOn(runtime, "subscribe").mockImplementation((id, notify) => {
+    if (id !== serverId) return subscribe(id, notify);
+    connectionListeners.add(notify);
+    return () => connectionListeners.delete(notify);
+  });
+  const { sessions: previousSessions, initializeSession } = useSessionStore.getState();
+  const paint = (topic: TopicUnit) =>
+    renderBrowserCard(<TopicThreadCard key={topic.topicKey} {...browserCardProps} topic={topic} />);
+  try {
+    initializeSession(serverId, client);
+    useSessionStore.setState(({ sessions }) => ({
+      sessions: {
+        ...sessions,
+        [serverId]: {
+          ...sessions[serverId],
+          serverInfo: {
+            serverId,
+            hostname: null,
+            version: null,
+            features: { mainControlAutopilot: true },
+          },
+        },
+      },
+    }));
+    paint(message);
+    const msgCard = page.getByTestId(`topic-thread-card-${message.topicKey}`);
+    await msgCard.getByRole("button", { name: "Pause and take over" }).click();
+    expect(updateMainControlAutopilot).toHaveBeenCalledExactlyOnceWith({
+      ...messageScope,
+      action: "pause",
+    });
+    await expect.element(msgCard.getByText("Pausing…")).toBeVisible();
+
+    paint(task);
+    const taskCard = page.getByTestId(`topic-thread-card-${task.topicKey}`);
+    await expect.element(taskCard.getByText("Auto-progress on")).toBeVisible();
+    await act(async () =>
+      delayed.resolve({ ...stopped, pausePending: true, requestedTopicKey: message.topicKey }),
+    );
+    expect(getMainControlAutopilot.mock.calls).toEqual([[messageScope], [taskScope], [taskScope]]);
+    act(() => push({ ...stopped, pausePending: true }));
+    await expect.element(taskCard.getByText("Pausing…")).toBeVisible();
+    await expect
+      .element(taskCard.getByRole("button", { name: "Resume auto-progress" }))
+      .not.toBeInTheDocument();
+    act(() => push(stopped));
+    await act(async () => stale.resolve(ready));
+    await expect.element(taskCard.getByText("Paused for manual control")).toBeVisible();
+
+    const previousPush = push;
+    await act(async () => {
+      host.connectionEpoch += 1;
+      for (const notify of connectionListeners) notify();
+    });
+    expect(getMainControlAutopilot).toHaveBeenLastCalledWith(taskScope);
+    act(() => previousPush(stopped));
+    await expect.element(taskCard.getByText("Auto-progress off")).toBeVisible();
+  } finally {
+    act(() => useSessionStore.setState({ sessions: previousSessions }));
+  }
+});
 
 function observeAttentionRows() {
   const rows = new Map<string, View>();

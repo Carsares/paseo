@@ -175,6 +175,7 @@ import {
   AgentManagerShuttingDownError,
   restartRecoveryRunOptions,
 } from "./agent/agent-manager.js";
+import { MainControlAutopilot } from "./agent/main-control-autopilot.js";
 import { WorkspaceTaskLedgerStore } from "./agent/task-ledger/index.js";
 import { AgentStorage } from "./agent/agent-storage.js";
 import { recoverAgentWorkspaceMove } from "./agent/agent-workspace-move-journal.js";
@@ -1094,6 +1095,9 @@ export async function createPaseoDaemon(
     if (git) configureGitProcessPolicy(git);
   });
   const initialAgentManagerState = providerSnapshotManager.getAgentManagerProviderState();
+  const mainControlAutopilot = new MainControlAutopilot(config.paseoHome);
+  await mainControlAutopilot.load();
+  mainControlAutopilot.observe(() => wsServer?.refreshAutopilotWakeups());
   const taskLedger = new WorkspaceTaskLedgerStore(config.paseoHome);
   const topicDelegations = new TopicDelegationStore(config.paseoHome);
   const agentManager = new AgentManager({
@@ -1103,6 +1107,9 @@ export async function createPaseoDaemon(
     clients: initialAgentManagerState.clients,
     providerDefinitions: initialAgentManagerState.providerDefinitions,
     registry: agentStorage,
+    mainControlAutopilot,
+    hasPendingAutopilotReport: (agentId, topicKey) =>
+      wsServer?.hasPendingAutopilotReport(agentId, topicKey) ?? false,
     taskLedger,
     topicDelegations,
     topicHistoryDirectory: path.join(config.paseoHome, "timeline-topic-attribution"),
@@ -1176,15 +1183,37 @@ export async function createPaseoDaemon(
       !record.workspaceId || !(await workspaceRegistry?.get(record.workspaceId))?.archivedAt,
     dispatch: async (agentId, prompt, canDispatch) => {
       let withdrawn = false;
-      const assertDispatchAllowed = canDispatch
-        ? () => {
-            if (canDispatch()) return;
-            withdrawn = true;
-            throw new AgentTurnStartCanceledError();
-          }
-        : undefined;
       try {
         const record = await agentStorage.get(agentId);
+        const topic = record?.restartMainControlTopic;
+        if (topic)
+          mainControlAutopilot.bindTopics(
+            topic.workspaceId,
+            await taskLedger.list(topic.workspaceId),
+          );
+        const topicCanContinue = () => {
+          if (!topic) return true;
+          const live = agentManager.getAgent(agentId);
+          return (
+            record?.workspaceId === topic.workspaceId &&
+            (!live || live.workspaceId === topic.workspaceId) &&
+            !topic.correction &&
+            mainControlAutopilot.mayWake(topic) &&
+            (topic.generation === undefined ||
+              mainControlAutopilot.generation(topic) === topic.generation)
+          );
+        };
+        // A startup prompt can be an out-of-band command (such as /compact).
+        // Check the original topic for both command and foreground handoffs.
+        if (!topicCanContinue()) return;
+        const assertDispatchAllowed =
+          canDispatch || topic
+            ? () => {
+                if (canDispatch?.() !== false && topicCanContinue()) return;
+                withdrawn = true;
+                throw new AgentTurnStartCanceledError();
+              }
+            : undefined;
         const result = await sendPromptToAgent({
           agentId,
           prompt,
@@ -1196,7 +1225,7 @@ export async function createPaseoDaemon(
           idleOnly: canDispatch !== undefined,
           assertDispatchAllowed,
           waitForCommandOutcome: true,
-          runOptions: restartRecoveryRunOptions(record?.restartTopicDelegation),
+          runOptions: restartRecoveryRunOptions(record?.restartTopicDelegation, topic),
         });
         if (result.disposition !== "turn_started") return;
         try {
@@ -2285,6 +2314,7 @@ export async function createPaseoDaemon(
             pluginRuntime.bindPaseoSessionHost(wsServer);
             await pluginRuntime.start();
             providerSnapshotManager.settlePluginProviders();
+            agentManager.startMainControlAutopilotRecovery();
             restartRecovery.resumePending();
             let releaseFinishRecovery!: () => void;
             finishRecoveryReady = new Promise<void>((release) => {

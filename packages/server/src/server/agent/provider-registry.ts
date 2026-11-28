@@ -443,6 +443,7 @@ type ForwardedAgentSession = { [K in keyof Required<AgentSession>]: AgentSession
 export function wrapSessionProvider(provider: AgentProvider, inner: AgentSession): AgentSession {
   return {
     provider,
+    supportsMainControlAutopilot: inner.supportsMainControlAutopilot?.bind(inner),
     get id() {
       return inner.id;
     },
@@ -484,6 +485,7 @@ export function wrapSessionProvider(provider: AgentProvider, inner: AgentSession
     stopBackgroundWork: inner.stopBackgroundWork?.bind(inner),
     close: () => inner.close(),
     canStopRuntime: inner.canStopRuntime?.bind(inner),
+    confirmAutopilotApprovalSessionIdle: inner.confirmAutopilotApprovalSessionIdle?.bind(inner),
     listCommands: inner.listCommands?.bind(inner),
     setModel: inner.setModel?.bind(inner),
     setThinkingOption: inner.setThinkingOption?.bind(inner),

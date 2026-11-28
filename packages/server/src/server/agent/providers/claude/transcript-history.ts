@@ -28,11 +28,12 @@ interface RecordLocation {
   timestamp: string | null;
 }
 
-/** Chunk in bytes so UTF-8 and multi-chunk records are decoded once, at a line boundary. */
+/** Decode at line boundaries so UTF-8 records can span chunks.
+ * Null marks a nonblank record that cannot be replayed or a short read. */
 async function* locatedRecords(
   file: string,
   fd: FileHandle,
-): AsyncGenerator<{ entry: TranscriptEntry; location: RecordLocation }> {
+): AsyncGenerator<{ entry: TranscriptEntry; location: RecordLocation } | null> {
   const stat = await fd.stat();
   // Opening a directory succeeds on some platforms; it must never look like empty history.
   if (stat.isDirectory()) {
@@ -61,7 +62,8 @@ async function* locatedRecords(
       }
       pieces.push(buffer.subarray(start, end));
       length += end - start;
-      const entry = parseRecord(Buffer.concat(pieces, length).toString("utf8"));
+      const line = Buffer.concat(pieces, length).toString("utf8");
+      const entry = parseRecord(line);
       const location = {
         file,
         offset,
@@ -72,6 +74,7 @@ async function* locatedRecords(
       pieces = [];
       length = 0;
       if (entry) yield { entry, location };
+      else if (line.trim()) yield null;
       start = end + 1;
     }
     if (start < count) {
@@ -79,7 +82,8 @@ async function* locatedRecords(
       length += count - start;
     }
   }
-  const entry = parseRecord(Buffer.concat(pieces, length).toString("utf8"));
+  const line = Buffer.concat(pieces, length).toString("utf8");
+  const entry = parseRecord(line);
   if (entry)
     yield {
       entry,
@@ -90,6 +94,7 @@ async function* locatedRecords(
         timestamp: normalizeProviderReplayTimestamp(entry.timestamp),
       },
     };
+  if (remaining > 0 || (!entry && line.trim())) yield null;
 }
 
 /** Indexed sources parse only their own records using descriptors owned by this replay. */
@@ -179,6 +184,7 @@ async function readOptionalFile(file: string): Promise<string | null> {
  * by the replay ownership resolver; workflow children retain their separate run ownership. */
 export interface ClaudeReplayHistory {
   parentEntries: AsyncIterable<TranscriptEntry>;
+  parentHasInvalidTail: boolean;
   subagents: {
     agentId: string;
     meta: ClaudeSubagentMeta | null;
@@ -252,19 +258,26 @@ async function indexHistory(
   async function scan(
     file: string,
     visit: (entry: TranscriptEntry, location: RecordLocation) => void,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const fd = await fs.open(file, "r");
     descriptors.set(file, fd);
-    for await (const { entry, location } of locatedRecords(file, fd)) visit(entry, location);
+    let hasInvalidTail = false;
+    for await (const record of locatedRecords(file, fd)) {
+      hasInvalidTail = record === null;
+      if (record) visit(record.entry, record.location);
+    }
+    return hasInvalidTail;
   }
+  let parentHasInvalidTail = false;
   for (const file of sidechainFiles) {
-    await scan(file, (entry, location) => {
+    const hasInvalidTail = await scan(file, (entry, location) => {
       if (file === historyPath && entry.isSidechain !== true) parentLocations.push(location);
       if (entry.isSidechain !== true || typeof entry.agentId !== "string") return;
       const locations = locationsByAgentId.get(entry.agentId) ?? [];
       locations.push(location);
       locationsByAgentId.set(entry.agentId, locations);
     });
+    if (file === historyPath) parentHasInvalidTail = hasInvalidTail;
   }
   const workflowEntriesByRunId = new Map<string, AsyncIterable<TranscriptEntry>>();
   for (const [runId, files] of workflowFiles) {
@@ -283,6 +296,7 @@ async function indexHistory(
   }
   return {
     parentEntries: indexedRecords(parentLocations, descriptors),
+    parentHasInvalidTail,
     subagents: [...locationsByAgentId].map(([agentId, locations]) => ({
       agentId,
       meta: metaByAgentId.get(agentId) ?? null,

@@ -86,6 +86,7 @@ import { ArchivedAgentCallout } from "@/components/archived-agent-callout";
 import { ComposerDock } from "@/composer/dock";
 import { FileDropZone } from "@/components/file-drop/file-drop-zone";
 import { useRetainedPanelActive } from "@/components/retained-panel";
+import { MainControlAutopilot } from "@/panels/main-control-autopilot";
 import { RetainedChatContent } from "./retained-chat-content";
 import { Composer } from "@/composer";
 import type { ComposerReplyContext } from "@/composer/quote-card";
@@ -838,14 +839,17 @@ function MainControlToolbar({
   const compact = useIsCompactFormFactor();
   if (!enabled || !active) return null;
   return (
-    <PaneContentToolbar testID="topic-stream-top-bar">
-      <TopicStreamModeControl
-        serverId={serverId}
-        agentId={agentId}
-        workspaceId={workspaceId}
-        compact={compact}
-      />
-    </PaneContentToolbar>
+    <>
+      <MainControlAutopilot serverId={serverId} workspaceId={workspaceId} />
+      <PaneContentToolbar testID="topic-stream-top-bar">
+        <TopicStreamModeControl
+          serverId={serverId}
+          agentId={agentId}
+          workspaceId={workspaceId}
+          compact={compact}
+        />
+      </PaneContentToolbar>
+    </>
   );
 }
 

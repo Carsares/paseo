@@ -715,6 +715,7 @@ describe("ClaudeAgentSession features", () => {
     const queryMock = {
       close: vi.fn(),
       return: queryReturn,
+      interrupt: vi.fn(async () => undefined),
       applyFlagSettings: vi.fn(async () => undefined),
       setModel: vi.fn(async () => undefined),
       getContextUsage: vi.fn(async () => undefined),

@@ -3385,6 +3385,165 @@ export class Session {
     }
   }
 
+  private async subscribeMainControlAutopilot(requestId: string, source?: object): Promise<void> {
+    const store = this.agentManager.mainControlAutopilot;
+    const canRead = () =>
+      source !== undefined &&
+      this.clientSources.get(source)?.capabilities.has(CLIENT_CAPS.mainControlAutopilot) === true &&
+      this.authorization.allowsPermission("workspace.read") &&
+      !this.isCleanedUp;
+    if (!store || !source || !canRead() || !this.delivery.isModern(source))
+      throw new Error("Automatic advancement observation is unavailable.");
+    let unsubscribe: (() => void) | undefined;
+    const owner = this.delivery.begin("main-control-autopilot", undefined, () => unsubscribe?.());
+    unsubscribe = store.observe((state) => {
+      if (!canRead()) return;
+      const main = this.agentManager
+        .listAgents()
+        .find(
+          (agent) =>
+            agent.workspaceId === state.workspaceId &&
+            !agent.internal &&
+            isMainControlAgentLabels(agent.labels),
+        );
+      const supported = main ? this.agentManager.supportsMainControlAutopilot(main.id) : undefined;
+      void owner.emit({
+        type: "main_control.autopilot.changed",
+        payload: { ...state, supported, subscriptionId: owner.id },
+      });
+    });
+    this.emitForSource(
+      {
+        type: "main_control.autopilot.subscribe.response",
+        payload: { requestId, subscriptionId: owner.id },
+      },
+      source,
+    );
+  }
+
+  private async handleMainControlAutopilot(
+    msg: Extract<
+      SessionInboundMessage,
+      {
+        type: "main_control.get_autopilot.request" | "main_control.update_autopilot.request";
+      }
+    >,
+    source?: object,
+  ): Promise<void> {
+    const store = this.agentManager.mainControlAutopilot;
+    const write = msg.type === "main_control.update_autopilot.request";
+    const type = write
+      ? "main_control.update_autopilot.response"
+      : "main_control.get_autopilot.response";
+    const assertWrite = this.captureWorkspaceWrite(source);
+    try {
+      if (
+        !store ||
+        !source ||
+        this.clientSources.get(source)?.capabilities.has(CLIENT_CAPS.mainControlAutopilot) !==
+          true ||
+        !this.authorization.allowsPermission("workspace.read")
+      )
+        throw new Error("Automatic advancement is unavailable on this connection.");
+      const scope = await this.resolveMainControlAutopilotScope(msg);
+      const enabling = write && (msg.action === "enable" || msg.action === "resume");
+      if (enabling) assertWrite();
+      const supported = await this.getMainControlAutopilotSupport(scope.workspaceId, enabling);
+      if (enabling && supported !== true)
+        throw new Error(
+          "The current Main Control provider or mode does not support automatic advancement.",
+        );
+      let stop: ReturnType<typeof this.agentManager.captureMainControlAutopilotStop> | undefined;
+      const state = write
+        ? await store.update(
+            scope,
+            msg.action,
+            assertWrite,
+            () => this.agentManager.stopMainControlAutopilot(scope, stop),
+            () => {
+              stop = this.agentManager.captureMainControlAutopilotStop(scope);
+              return stop.targets;
+            },
+          )
+        : store.get(scope);
+      if (!this.authorization.allowsPermission("workspace.read")) return;
+      const requestedTopicKey = msg.topicKey !== state.topicKey ? msg.topicKey : undefined;
+      this.emitForSource(
+        {
+          type,
+          payload: {
+            requestId: msg.requestId,
+            state: { ...state, requestedTopicKey, supported },
+            error: null,
+          },
+        },
+        source,
+      );
+    } catch (error) {
+      this.emitForSource(
+        {
+          type,
+          payload: {
+            requestId: msg.requestId,
+            state: null,
+            error: error instanceof Error ? error.message : "Automatic advancement request failed.",
+          },
+        },
+        source,
+      );
+    }
+  }
+
+  private async getMainControlAutopilotSupport(
+    workspaceId: string,
+    initialize: boolean,
+  ): Promise<boolean | undefined> {
+    const workspace = await this.workspaceRegistry.get(workspaceId);
+    if (!workspace || workspace.archivedAt) return false;
+    const main = (await this.describeWorkspaceMain(workspace)).topic?.mainAgentId;
+    if (!main) return undefined;
+    return initialize
+      ? this.agentManager.requireMainControlAutopilotSupport(main)
+      : this.agentManager.supportsMainControlAutopilot(main);
+  }
+
+  private async resolveMainControlAutopilotScope({
+    workspaceId,
+    topicKey,
+  }: {
+    workspaceId: string;
+    topicKey?: string;
+  }): Promise<{ workspaceId: string; topicKey?: string }> {
+    const workspace = await this.workspaceRegistry.get(workspaceId);
+    if (!workspace || workspace.archivedAt) throw new Error("Workspace is unavailable.");
+    const autopilot = this.agentManager.mainControlAutopilot;
+    const tasks = await this.taskLedger.withTaskSnapshot(workspaceId, async (current) => {
+      autopilot?.bindTopics(workspaceId, current);
+      await autopilot?.syncBlockers(workspaceId, current);
+      return current;
+    });
+    if (!topicKey) return { workspaceId };
+    const mainAgentId = (await this.describeWorkspaceMain(workspace)).topic?.mainAgentId;
+    if (!mainAgentId) throw new Error("Main Control is unavailable.");
+    if (topicKey.startsWith("task:")) {
+      if (tasks.some((task) => topicKey === `task:${task.taskId}`))
+        return { workspaceId, topicKey };
+    } else {
+      const rootMessageId = topicKey.slice("msg:".length);
+      const scope = { workspaceId, mainAgentId };
+      if (
+        (await this.topicThreadStore?.listWithAnchors(scope, topicKey))?.anchors.length ||
+        (await this.agentManager.getTimelineRows(mainAgentId)).some(
+          ({ item }) =>
+            item.type === "user_message" &&
+            (item.messageId === rootMessageId || item.clientMessageId === rootMessageId),
+        )
+      )
+        return autopilot?.canonicalScope({ workspaceId, topicKey }) ?? { workspaceId, topicKey };
+    }
+    throw new Error("Topic is unavailable.");
+  }
+
   private async subscribeWorkspaceSetup(
     request: Extract<SessionInboundMessage, { type: "workspace.setup.subscribe.request" }>,
   ): Promise<void> {
@@ -3453,6 +3612,8 @@ export class Session {
     msg: SessionInboundMessage,
     source?: object,
   ): Promise<void> | undefined {
+    if (msg.type === "main_control.autopilot.subscribe.request")
+      return this.subscribeMainControlAutopilot(msg.requestId, source);
     if (msg.type === "workspace.setup.subscribe.request") return this.subscribeWorkspaceSetup(msg);
     if (msg.type === "browser.host.register.request") return this.registerBrowserHost(msg);
     if (msg.type === "provider.installation.update.subscribe.request")
@@ -3833,6 +3994,11 @@ export class Session {
     msg: SessionInboundMessage,
     source?: object,
   ): Promise<void> | undefined {
+    if (
+      msg.type === "main_control.get_autopilot.request" ||
+      msg.type === "main_control.update_autopilot.request"
+    )
+      return this.handleMainControlAutopilot(msg, source);
     if (isTopicControlRequest(msg)) return this.handleTopicControlRequest(msg, source);
     if (msg.type === "workspace.topic.decide.request") {
       const decide = this.decideWorkspaceTopic;

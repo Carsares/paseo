@@ -8,7 +8,9 @@ import {
   SIDE_CHAT_LABEL,
 } from "@getpaseo/protocol/agent-labels";
 import { type WSOutboundMessage, WSOutboundMessageSchema } from "@getpaseo/protocol/messages";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { promises as fs } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, onTestFinished, test, vi } from "vitest";
@@ -29,6 +31,7 @@ import {
 import {
   AgentManager,
   directHumanPromptRunOptions,
+  restartRecoveryRunOptions,
   topicFollowupRunOptions,
 } from "./agent-manager.js";
 import { formatAgentMessage } from "./agent-messages/index.js";
@@ -43,7 +46,13 @@ import { AgentStorage } from "./agent-storage.js";
 import { createJsonFinishSubscriptionStore } from "./finish-subscriptions/index.js";
 import { TopicMainArchiveError } from "./hierarchy-policy.js";
 import { archiveAgentCommand } from "./lifecycle-command.js";
+import { autopilotGateId } from "./main-control-autopilot.js";
 import { mergeProviderOptions } from "./provider-options.js";
+import { ClaudeAgentClient } from "./providers/claude/agent.js";
+import { claudeProjectDirSync } from "./providers/claude/project-dir.js";
+import type { ClaudeQueryFactory, ClaudeQueryInput } from "./providers/claude/query.js";
+import { CodexAppServerAgentSession } from "./providers/codex-app-server-agent.js";
+import { createFakeCodexAppServer } from "./providers/codex/test-utils/fake-app-server.js";
 import { ProviderSnapshotManager } from "./provider-snapshot-manager.js";
 import { WorkspaceTaskLedgerStore } from "./task-ledger/index.js";
 
@@ -1910,6 +1919,1137 @@ test("daemon startup recovers a topic dispatch from its queued receipt without a
     await rm(root, { recursive: true, force: true });
   }
 }, 30_000);
+
+test.each(["continue", "paused", "resumed"] as const)(
+  "autopilot startup keeps the Main Control topic after %s",
+  async (action) => {
+    const root = await mkdtemp(join(tmpdir(), "paseo-autopilot-restart-topic-"));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const staticDir = join(root, "project");
+    await mkdir(staticDir);
+    const held = deferred();
+    const resumePrompt = action === "paused" ? "/compact" : "Continue the interrupted topic.";
+    const options = {
+      paseoHomeRoot: root,
+      staticDir,
+      cleanup: false,
+      resumeOnStartup: true,
+      resumePrompt,
+    };
+    const first = await createTestPaseoDaemon({
+      ...options,
+      agentClients: {
+        codex: createTestAgentClient("codex", {
+          onStartTurn(_prompt, _config, opts) {
+            opts?.getMainControlAutopilotInstructions?.();
+          },
+          beforeTurnComplete: () => held.promise,
+        }),
+      },
+    });
+    const client = new DaemonClient({ url: `ws://127.0.0.1:${first.port}/ws` });
+    const messageId = randomUUID();
+    let agentId: string;
+    let workspaceId: string;
+    try {
+      await client.connect();
+      const { workspace, mainAgent } = await client.createWorkspace({
+        source: { kind: "directory", path: staticDir },
+        title: "Restart original topic",
+        topic: { hideFromModel: true },
+        mainAgent: { config: { provider: "codex", cwd: staticDir } },
+      });
+      if (!workspace || !mainAgent) throw new Error("Missing Main Control");
+      agentId = mainAgent.id;
+      workspaceId = workspace.id;
+      await client.updateMainControlAutopilot({ workspaceId, action: "enable" });
+      await client.sendMessage(agentId, "Hold this turn", { messageId, waitForDispatch: true });
+      const topic = { workspaceId, topicKey: `msg:${messageId}` };
+      if (action !== "continue") {
+        const paused = await client.updateMainControlAutopilot({ ...topic, action: "pause" });
+        expect(paused.status).toBe("paused");
+        expect(paused.pausePending).toBeUndefined();
+        if (action === "resumed")
+          await client.updateMainControlAutopilot({ ...topic, action: "resume" });
+      }
+    } finally {
+      await client.close();
+      try {
+        await first.close();
+      } finally {
+        held.resolve();
+      }
+    }
+    const storage = new AgentStorage(join(first.paseoHome, "agents"), createTestLogger());
+    expect(await storage.get(agentId)).toMatchObject({
+      resumeOnStartup: true,
+      restartMainControlTopic: {
+        workspaceId,
+        topicKey: `msg:${messageId}`,
+        generation: expect.any(Number),
+      },
+    });
+    const start = vi.fn();
+    const fake = createTestAgentClient("codex", {
+      onStartTurn(prompt, _config, opts) {
+        start(prompt, opts?.getMainControlAutopilotInstructions?.());
+      },
+    });
+    const resume = vi.spyOn(fake, "resumeSession");
+    const second = await createTestPaseoDaemon({ ...options, agentClients: { codex: fake } });
+    try {
+      await expect
+        .poll(async () => (await second.daemon.agentStorage.get(agentId))?.resumeOnStartup)
+        .toBe(false);
+      if (action === "continue") {
+        expect(start).toHaveBeenCalledExactlyOnceWith(
+          expect.stringContaining(resumePrompt),
+          expect.stringContaining("active for this turn only"),
+        );
+        expect(
+          second.daemon.agentManager.getTurnTopicAttribution(agentId, "fake-turn-0"),
+        ).toMatchObject({
+          topicKey: `msg:${messageId}`,
+        });
+      } else {
+        expect(resume).not.toHaveBeenCalled();
+        expect(start).not.toHaveBeenCalled();
+      }
+    } finally {
+      await second.close();
+    }
+  },
+  25_000,
+);
+
+test.each(["idle", "active", "unknown"] as const)(
+  "autopilot recovers a pending stop when the provider starts %s",
+  async (initialState) => {
+    const root = await mkdtemp(join(tmpdir(), "paseo-autopilot-restart-stop-"));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const staticDir = join(root, "project");
+    await mkdir(staticDir);
+    const options = { paseoHomeRoot: root, staticDir, cleanup: false };
+    let scope: { workspaceId: string; topicKey: string };
+    const hold = deferred();
+    const first = await createTestPaseoDaemon({
+      ...options,
+      agentClients: {
+        codex: createTestAgentClient("codex", { beforeTurnComplete: () => hold.promise }),
+      },
+    });
+    const firstClient = new DaemonClient({ url: `ws://127.0.0.1:${first.port}/ws` });
+    try {
+      await firstClient.connect();
+      const { workspace, mainAgent } = await firstClient.createWorkspace({
+        source: { kind: "directory", path: staticDir },
+        title: "Restore a pending stop",
+        topic: { hideFromModel: true },
+        mainAgent: { config: { provider: "codex", cwd: staticDir } },
+      });
+      if (!workspace || !mainAgent) throw new Error("Missing Main Control");
+      const messageId = randomUUID();
+      scope = { workspaceId: workspace.id, topicKey: `msg:${messageId}` };
+      await firstClient.updateMainControlAutopilot({ workspaceId: workspace.id, action: "enable" });
+      await firstClient.sendMessage(mainAgent.id, "Hold the original turn", {
+        messageId,
+        waitForDispatch: true,
+      });
+      // Persist the checkpoint where the stop request was accepted but the provider never confirmed it.
+      const checkpoint = await first.daemon.agentManager.mainControlAutopilot!.update(
+        scope,
+        "pause",
+        undefined,
+        async () => false,
+      );
+      expect(checkpoint).toMatchObject({ status: "paused", pausePending: true });
+    } finally {
+      await firstClient.close();
+      try {
+        await first.close();
+      } finally {
+        hold.resolve();
+      }
+    }
+
+    const restartedProvider = createTestAgentClient("codex");
+    const resume = restartedProvider.resumeSession.bind(restartedProvider);
+    let providerIdle = initialState === "idle";
+    vi.spyOn(restartedProvider, "resumeSession").mockImplementation(async (...args) => {
+      const session = await resume(...args);
+      session.canStopRuntime = async () => {
+        if (providerIdle || initialState === "active") return providerIdle;
+        throw new Error("Provider status unavailable");
+      };
+      return session;
+    });
+    const second = await createTestPaseoDaemon({
+      ...options,
+      agentClients: { codex: restartedProvider },
+    });
+    const client = new DaemonClient({ url: `ws://127.0.0.1:${second.port}/ws` });
+    try {
+      await client.connect();
+      if (initialState === "idle") {
+        await expect
+          .poll(async () => (await client.getMainControlAutopilot(scope)).pausePending)
+          .toBeUndefined();
+        expect(await client.getMainControlAutopilot(scope)).toMatchObject({
+          status: "paused",
+          pauseReason: "manual_pause",
+        });
+        return;
+      }
+      await expect(
+        client.updateMainControlAutopilot({ ...scope, action: "resume" }),
+      ).rejects.toThrow("Retry the pause until the provider confirms it stopped.");
+      expect(await client.updateMainControlAutopilot({ ...scope, action: "pause" })).toMatchObject({
+        status: "paused",
+        pausePending: true,
+      });
+      providerIdle = true;
+      const reconciled = await client.updateMainControlAutopilot({ ...scope, action: "resume" });
+      expect(reconciled.status).toBe("active");
+      expect(reconciled.pausePending).toBeUndefined();
+    } finally {
+      await client.close();
+      await second.close();
+    }
+  },
+);
+
+test.each(["same provider", "replacement provider", "legacy target"] as const)(
+  "autopilot RPC recovers the original turn only with matching authority (%s)",
+  async (authority) => {
+    const root = await mkdtemp(join(tmpdir(), "paseo-autopilot-exact-stop-"));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const staticDir = join(root, "project");
+    await mkdir(staticDir);
+    const options = { paseoHomeRoot: root, staticDir, cleanup: false };
+    const hold = deferred();
+    const originalTurnId = "native-original";
+    const newTurnId = "native-new";
+    const firstProvider = createTestAgentClient("codex", {
+      beforeTurnComplete: (prompt) =>
+        String(prompt).includes("Automatic original") ? hold.promise : Promise.resolve(),
+    });
+    const create = firstProvider.createSession.bind(firstProvider);
+    vi.spyOn(firstProvider, "createSession").mockImplementation(async (...args) => {
+      const session = await create(...args);
+      return Object.assign(session, {
+        getAutopilotTurnIdentity: () => ({
+          providerSessionId: session.id!,
+          turnId: originalTurnId,
+        }),
+      });
+    });
+    const first = await createTestPaseoDaemon({
+      ...options,
+      agentClients: { codex: firstProvider },
+    });
+    const firstClient = new DaemonClient({ url: `ws://127.0.0.1:${first.port}/ws` });
+    let scope: { workspaceId: string; topicKey: string };
+    let agentId: string;
+    let providerSessionId: string;
+    try {
+      await firstClient.connect();
+      const { workspace, mainAgent } = await firstClient.createWorkspace({
+        source: { kind: "directory", path: staticDir },
+        title: "Recover the original turn",
+        topic: { hideFromModel: true },
+        mainAgent: { config: { provider: "codex", cwd: staticDir } },
+      });
+      if (!workspace || !mainAgent) throw new Error("Missing Main Control");
+      agentId = mainAgent.id;
+      const messageId = randomUUID();
+      scope = { workspaceId: workspace.id, topicKey: `msg:${messageId}` };
+      await firstClient.updateMainControlAutopilot({ workspaceId: workspace.id, action: "enable" });
+      const { agentManager, agentStorage } = first.daemon;
+      await firstClient.sendMessage(agentId, "Create a topic", {
+        messageId,
+        waitForDispatch: true,
+      });
+      await expect.poll(() => agentManager.hasInFlightRun(agentId)).toBe(false);
+      const started = await sendPromptToAgent({
+        agentId,
+        agentManager,
+        agentStorage,
+        logger: createTestLogger(),
+        unarchive: false,
+        prompt: "Automatic original",
+        runOptions: restartRecoveryRunOptions(undefined, { ...scope, rootMessageId: messageId }),
+      });
+      if (started.disposition !== "turn_started") throw new Error("Missing automatic turn");
+      await started.started;
+      const live = agentManager.getAgent(agentId);
+      if (!live?.persistence) throw new Error("Missing provider session");
+      providerSessionId = live.persistence.sessionId;
+      // An open approval makes the original stop unconfirmed without waiting for a timeout.
+      live.pendingPermissions.set("held-approval", {
+        id: "held-approval",
+        provider: "codex",
+        name: "CodexBash",
+        kind: "tool",
+      });
+      const paused = await firstClient.updateMainControlAutopilot({ ...scope, action: "pause" });
+      expect(paused).toMatchObject({ status: "paused", pausePending: true });
+    } finally {
+      await firstClient.close();
+      try {
+        await first.close();
+      } finally {
+        hold.resolve();
+      }
+    }
+
+    if (authority === "replacement provider") {
+      const { agentStorage } = first.daemon;
+      const record = await agentStorage.get(agentId);
+      if (!record?.persistence) throw new Error("Missing stored provider session");
+      await agentStorage.upsert({
+        ...record,
+        config: { ...record.config, provider: "claude" },
+        persistence: { ...record.persistence, provider: "claude" },
+      });
+    } else if (authority === "legacy target") {
+      const snapshotPath = join(first.paseoHome, "main-control-autopilot.json");
+      const snapshot = JSON.parse(await readFile(snapshotPath, "utf8"));
+      for (const stop of snapshot.pendingStops)
+        for (const target of stop.targets ?? []) delete target.provider;
+      await writeFile(snapshotPath, JSON.stringify(snapshot));
+    }
+
+    let originalEnded = false;
+    const emit = Promise.withResolvers<(event: AgentStreamEvent) => void>();
+    const interrupt = vi.fn();
+    const probe = vi.fn(
+      async (turns: readonly string[]) =>
+        new Set(originalEnded ? turns.filter((turnId) => turnId === originalTurnId) : []),
+    );
+    const restartedProviderId = authority === "replacement provider" ? "claude" : "codex";
+    const idleProbe = vi.fn(async () => authority !== "same provider");
+    const restartedProvider = createTestAgentClient(restartedProviderId, {
+      onInterrupt: interrupt,
+    });
+    const resume = restartedProvider.resumeSession.bind(restartedProvider);
+    vi.spyOn(restartedProvider, "resumeSession").mockImplementation(async (...args) => {
+      const session = await resume(...args);
+      const subscribe = session.subscribe.bind(session);
+      session.subscribe = (callback) => {
+        emit.resolve(callback);
+        return subscribe(callback);
+      };
+      return Object.assign(session, {
+        confirmAutopilotSessionIdle: idleProbe,
+        confirmAutopilotTurnsEnded: probe,
+      });
+    });
+    const second = await createTestPaseoDaemon({
+      ...options,
+      agentClients: { [restartedProviderId]: restartedProvider },
+    });
+    const client = new DaemonClient({ url: `ws://127.0.0.1:${second.port}/ws` });
+    try {
+      await client.connect();
+      const { agentManager } = second.daemon;
+      expect(agentManager.mainControlAutopilot!.getRestoredStops()).toEqual([
+        {
+          ...scope,
+          generation: expect.any(Number),
+          targets: [
+            {
+              agentId,
+              provider: authority === "legacy target" ? "" : "codex",
+              providerSessionId,
+              turnId: originalTurnId,
+            },
+          ],
+        },
+      ]);
+      if (authority !== "same provider") {
+        await expect(
+          client.updateMainControlAutopilot({ ...scope, action: "resume" }),
+        ).rejects.toThrow("Retry the pause until the provider confirms it stopped.");
+        expect(probe).not.toHaveBeenCalled();
+        expect(idleProbe).not.toHaveBeenCalled();
+        expect(interrupt).not.toHaveBeenCalled();
+        return;
+      }
+      (await emit.promise)({ type: "turn_started", provider: "codex", turnId: newTurnId });
+      await expect.poll(() => agentManager.getAgent(agentId)?.activeTurnId).toBe(newTurnId);
+      await expect(
+        client.updateMainControlAutopilot({ ...scope, action: "resume" }),
+      ).rejects.toThrow("Retry the pause until the provider confirms it stopped.");
+      expect(await client.updateMainControlAutopilot({ ...scope, action: "pause" })).toMatchObject({
+        status: "paused",
+        pausePending: true,
+      });
+      originalEnded = true;
+      const restored = await client.updateMainControlAutopilot({ ...scope, action: "resume" });
+      expect(restored.status).toBe("active");
+      expect(restored.pausePending).toBeUndefined();
+      expect(
+        probe.mock.calls.every(([turns]) => turns.length === 1 && turns[0] === originalTurnId),
+      ).toBe(true);
+      expect(agentManager.getAgent(agentId)?.activeTurnId).toBe(newTurnId);
+      expect(interrupt).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+      await second.close();
+    }
+  },
+);
+
+test.each(["exact original approval", "legacy approval ID"] as const)(
+  "autopilot permission RPC keeps a restored workspace approval separate from a reused topic ID (%s)",
+  async (evidence) => {
+    const root = await mkdtemp(join(tmpdir(), "paseo-autopilot-restart-approval-"));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const staticDir = join(root, "project");
+    await mkdir(staticDir);
+    const options = { paseoHomeRoot: root, staticDir, cleanup: false };
+    const first = await createTestPaseoDaemon({
+      ...options,
+      agentClients: { codex: createTestAgentClient("codex") },
+    });
+    const firstClient = new DaemonClient({ url: `ws://127.0.0.1:${first.port}/ws` });
+    let scope: { workspaceId: string };
+    let agentId: string;
+    let topicKey: string;
+    let sessionId: string;
+    let oldGate: string;
+    let liveGate: string;
+    try {
+      await firstClient.connect();
+      const { workspace, mainAgent } = await firstClient.createWorkspace({
+        source: { kind: "directory", path: staticDir },
+        title: "Restore permissions",
+        topic: { hideFromModel: true },
+        mainAgent: { config: { provider: "codex", cwd: staticDir } },
+      });
+      if (!workspace || !mainAgent) throw new Error("Missing Main Control");
+      scope = { workspaceId: workspace.id };
+      agentId = mainAgent.id;
+      const messageId = randomUUID();
+      topicKey = `msg:${messageId}`;
+      await firstClient.updateMainControlAutopilot({ ...scope, action: "enable" });
+      await firstClient.sendMessage(agentId, "Create a topic", {
+        messageId,
+        waitForDispatch: true,
+      });
+      const persistence = first.daemon.agentManager.getAgent(agentId)?.persistence;
+      if (!persistence) throw new Error("Missing provider session");
+      sessionId = persistence.sessionId;
+      await firstClient.updateMainControlAutopilot({ ...scope, topicKey, action: "enable" });
+      const store = first.daemon.agentManager.mainControlAutopilot!;
+      const gateId = (id: string, turnId: string | null) =>
+        autopilotGateId(
+          "permission",
+          agentId,
+          id,
+          randomUUID(),
+          "v1",
+          persistence.provider,
+          sessionId,
+          JSON.stringify(turnId),
+          JSON.stringify([scope.workspaceId, null]),
+        );
+      oldGate =
+        evidence === "exact original approval"
+          ? gateId("reused", "original-native-turn")
+          : autopilotGateId("permission", agentId, "reused");
+      liveGate = gateId("live", null);
+      await store.registerGate(scope, oldGate);
+      await store.registerGate(scope, liveGate);
+    } finally {
+      await firstClient.close();
+      await first.close();
+    }
+
+    const request: AgentPermissionRequest = {
+      id: "live",
+      provider: "codex",
+      name: "CodexBash",
+      kind: "tool",
+      metadata: { scope: "workspace" },
+    };
+    const restartedProvider = createTestAgentClient("codex");
+    const resume = restartedProvider.resumeSession.bind(restartedProvider);
+    const pending = new Map([[request.id, request]]);
+    const emit = Promise.withResolvers<(event: AgentStreamEvent) => void>();
+    let originalTurnEnded = false;
+    const probeStarted = deferred();
+    const confirmIdle = deferred();
+    const confirmTurns = vi.fn(
+      async () => new Set(originalTurnEnded ? ["original-native-turn"] : []),
+    );
+    const respond = vi.fn(async (id: string) => {
+      pending.delete(id);
+    });
+    vi.spyOn(restartedProvider, "resumeSession").mockImplementation(async (...args) => {
+      const session = await resume(...args);
+      const subscribe = session.subscribe.bind(session);
+      session.subscribe = (callback) => {
+        emit.resolve(callback);
+        return subscribe(callback);
+      };
+      session.canStopRuntime = async () => {
+        probeStarted.resolve();
+        await confirmIdle.promise;
+        return false;
+      };
+      session.getPendingPermissions = () => [...pending.values()];
+      session.respondToPermission = respond;
+      return Object.assign(session, {
+        confirmAutopilotTurnsEnded: confirmTurns,
+        hasResolvedAutopilotPermission: (requestId: string) => requestId === "reused",
+      });
+    });
+    const second = await createTestPaseoDaemon({
+      ...options,
+      agentClients: { codex: restartedProvider },
+    });
+    const client = new DaemonClient({ url: `ws://127.0.0.1:${second.port}/ws` });
+    try {
+      await client.connect();
+      const store = second.daemon.agentManager.mainControlAutopilot!;
+      await probeStarted.promise;
+      expect(await client.getMainControlAutopilot({ ...scope, topicKey })).toMatchObject({
+        pauseReason: "redline_gate",
+      });
+      expect(store.getRestoredPermissionGates()).toHaveLength(2);
+      const manager = second.daemon.agentManager;
+      const publish = await emit.promise;
+      const turnId = "different-native-turn";
+      publish({ type: "turn_started", provider: "codex", turnId });
+      await expect.poll(() => manager.getAgent(agentId)?.activeTurnId).toBe(turnId);
+      expect(
+        manager.setActiveTurnTopicAttribution(
+          agentId,
+          {
+            topicKey,
+            rootMessageId: topicKey.slice(4),
+          },
+          turnId,
+        ),
+      ).toBeTruthy();
+      const reused = {
+        ...request,
+        id: "reused",
+        metadata: { threadId: sessionId, turnId },
+      };
+      pending.set(reused.id, reused);
+      publish({ type: "permission_requested", provider: "codex", turnId, request: reused });
+      await expect
+        .poll(
+          () =>
+            manager
+              .getPendingPermissions(agentId)
+              .find(({ metadata }) => metadata?.turnId === turnId)?.id,
+        )
+        .toBeDefined();
+      confirmIdle.resolve();
+      await expect(
+        client.updateMainControlAutopilot({ ...scope, topicKey, action: "resume" }),
+      ).rejects.toThrow("Resolve the pending authorization");
+      const topicApproval = manager
+        .getPendingPermissions(agentId)
+        .find(({ metadata }) => metadata?.turnId === turnId)!;
+      await client.respondToPermissionAndWait(agentId, topicApproval.id, { behavior: "deny" });
+      expect(respond).toHaveBeenCalledWith("reused", expect.objectContaining({ behavior: "deny" }));
+      expect(store.getRestoredPermissionGates().map(({ id }) => id)).toEqual([oldGate, liveGate]);
+      expect(await client.getMainControlAutopilot(scope)).toMatchObject({
+        pauseReason: "redline_gate",
+      });
+      await expect(
+        client.updateMainControlAutopilot({ ...scope, topicKey, action: "resume" }),
+      ).rejects.toThrow("Resolve the pending authorization");
+      const liveApproval = manager
+        .getPendingPermissions(agentId)
+        .find(({ metadata }) => metadata?.scope === "workspace")!;
+      await client.respondToPermissionAndWait(agentId, liveApproval.id, { behavior: "deny" });
+      await expect
+        .poll(() => store.getRestoredPermissionGates().map(({ id }) => id))
+        .toEqual([oldGate]);
+      if (evidence === "legacy approval ID") {
+        expect(confirmTurns).not.toHaveBeenCalled();
+        return;
+      }
+      expect(confirmTurns).toHaveBeenCalledWith(["original-native-turn"]);
+      originalTurnEnded = true;
+      expect(
+        await client.updateMainControlAutopilot({ ...scope, topicKey, action: "resume" }),
+      ).toMatchObject({ status: "active" });
+    } finally {
+      confirmIdle.resolve();
+      await client.close();
+      await second.close();
+    }
+  },
+);
+
+test.each([
+  "different turn",
+  "unknown approval turn",
+  "unknown canceled turn",
+  "still pending",
+  "pending list unavailable",
+  "expired",
+] as const)("canceling an active turn preserves unrelated approvals (%s)", async (scenario) => {
+  const codex = createTestAgentClient("codex");
+  const create = codex.createSession.bind(codex);
+  const events = Promise.withResolvers<(event: AgentStreamEvent) => void>();
+  const canceledTurn = "canceled-turn";
+  const request: AgentPermissionRequest = {
+    id: "workspace-approval",
+    provider: "codex",
+    name: "Workspace approval",
+    kind: "question",
+    metadata: { scope: "workspace" },
+  };
+  let readFailure = false;
+  let pending: AgentPermissionRequest[] = [];
+  vi.spyOn(codex, "createSession").mockImplementation(async (...args) => {
+    const session = await create(...args);
+    const subscribe = session.subscribe.bind(session);
+    session.subscribe = (callback) => {
+      events.resolve(callback);
+      return subscribe(callback);
+    };
+    session.getPendingPermissions = () => {
+      if (readFailure) throw new Error("Pending approvals unavailable");
+      return pending;
+    };
+    return session;
+  });
+  const daemon = await createTestPaseoDaemon({ agentClients: { codex } });
+  const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  try {
+    await client.connect();
+    const { workspace, mainAgent } = await client.createWorkspace({
+      source: { kind: "directory", path: daemon.staticDir },
+      title: "Workspace authorization",
+      topic: { hideFromModel: true },
+      mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+    });
+    if (!workspace || !mainAgent) throw new Error("Missing Main Control");
+    const scope = { workspaceId: workspace.id };
+    await client.updateMainControlAutopilot({ ...scope, action: "enable" });
+    const publish = await events.promise;
+    const manager = daemon.daemon.agentManager;
+    publish({ type: "turn_started", provider: "codex", turnId: canceledTurn });
+    await expect.poll(() => manager.getAgent(mainAgent.id)?.activeTurnId).toBe(canceledTurn);
+    let approvalTurnId: string | undefined = canceledTurn;
+    if (scenario === "unknown approval turn") approvalTurnId = undefined;
+    if (scenario === "different turn") approvalTurnId = "different-turn";
+    pending = [request];
+    publish({
+      type: "permission_requested",
+      provider: "codex",
+      request,
+      turnId: approvalTurnId,
+    });
+    await expect
+      .poll(() => client.getMainControlAutopilot(scope))
+      .toMatchObject({ status: "paused", pauseReason: "redline_gate" });
+    expect(manager.getPendingPermissions(mainAgent.id)).toHaveLength(1);
+    pending = scenario === "still pending" ? [request] : [];
+    readFailure = scenario === "pending list unavailable";
+    publish({
+      type: "turn_canceled",
+      provider: "codex",
+      reason: "interrupted",
+      turnId: scenario === "unknown canceled turn" ? undefined : canceledTurn,
+    });
+    await expect.poll(() => manager.hasInFlightRun(mainAgent.id)).toBe(false);
+    const resume = client.updateMainControlAutopilot({ ...scope, action: "resume" });
+    if (scenario === "expired") {
+      await expect(resume).resolves.toMatchObject({ status: "active" });
+      expect(manager.getPendingPermissions(mainAgent.id)).toEqual([]);
+    } else {
+      await expect(resume).rejects.toThrow("Resolve the pending authorization");
+      expect(manager.getPendingPermissions(mainAgent.id).map(({ id }) => id)).toEqual([request.id]);
+      expect(await client.getMainControlAutopilot(scope)).toMatchObject({
+        status: "paused",
+        pauseReason: "redline_gate",
+      });
+    }
+  } finally {
+    await client.close();
+    await daemon.close();
+  }
+});
+
+test("Claude Stop keeps the topic approval when the SDK rejects interruption", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-claude-stop-approval-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const launch = Promise.withResolvers<ClaudeQueryInput>();
+  const closeQuery = deferred();
+  const interrupt = vi
+    .fn<() => Promise<void>>()
+    .mockRejectedValueOnce(new Error("SDK stop failed"))
+    .mockResolvedValueOnce(undefined);
+  const sessionId = randomUUID();
+  const queryFactory: ClaudeQueryFactory = (input) => {
+    launch.resolve(input);
+    return {
+      interrupt,
+      close: closeQuery.resolve,
+      return: async () => closeQuery.resolve(),
+      applyFlagSettings: async () => undefined,
+      [Symbol.asyncIterator]: async function* () {
+        yield {
+          type: "system",
+          subtype: "init",
+          permissionMode: "default",
+          model: "claude-sonnet-4-6",
+          session_id: sessionId,
+          uuid: randomUUID(),
+        };
+        await closeQuery.promise;
+      },
+    } as unknown as ReturnType<ClaudeQueryFactory>;
+  };
+  const claude = new ClaudeAgentClient({
+    logger: createTestLogger(),
+    queryFactory,
+    resolveBinary: async () => process.execPath,
+    resolveVersion: async () => "2.1.220",
+  });
+  const daemon = await createTestPaseoDaemon({
+    paseoHomeRoot: root,
+    agentClients: { claude },
+  });
+  const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  try {
+    await client.connect();
+    const { workspace, mainAgent } = await client.createWorkspace({
+      source: { kind: "directory", path: daemon.staticDir },
+      title: "Stop with an approval",
+      topic: { hideFromModel: true },
+      mainAgent: { config: { provider: "claude", cwd: daemon.staticDir } },
+    });
+    if (!workspace || !mainAgent) throw new Error("Missing Main Control");
+    const messageId = randomUUID();
+    const scope = { workspaceId: workspace.id };
+    const topic = { ...scope, topicKey: `msg:${messageId}` };
+    await client.updateMainControlAutopilot({ ...scope, action: "enable" });
+    await client.sendMessage(mainAgent.id, "Start the topic", { messageId, waitForDispatch: true });
+    const manager = daemon.daemon.agentManager;
+    await expect.poll(() => manager.getAgent(mainAgent.id)?.persistence?.sessionId).toBe(sessionId);
+    const { options } = await launch.promise;
+    const signal = new AbortController();
+    const permission = options.canUseTool!(
+      "Bash",
+      { command: "pwd" },
+      {
+        signal: signal.signal,
+        toolUseID: "ordinary-approval",
+      },
+    ).catch((error) => error);
+    await expect
+      .poll(() => client.getMainControlAutopilot(topic))
+      .toMatchObject({ pauseReason: "redline_gate" });
+    await expect(client.cancelAgent(mainAgent.id)).rejects.toThrow(
+      "cancellation was not acknowledged",
+    );
+    expect(interrupt).toHaveBeenCalledTimes(1);
+    expect(manager.getPendingPermissions(mainAgent.id)).toHaveLength(1);
+    expect(await client.getMainControlAutopilot(topic)).toMatchObject({
+      pauseReason: "redline_gate",
+    });
+    // The SDK can withdraw its callback without confirming the turn ended.
+    signal.abort();
+    await expect(permission).resolves.toEqual(new Error("Permission request aborted"));
+    await expect(client.updateMainControlAutopilot({ ...topic, action: "resume" })).rejects.toThrow(
+      "Resolve the pending authorization",
+    );
+    await client.cancelAgent(mainAgent.id);
+    expect(interrupt).toHaveBeenCalledTimes(2);
+    await expect(
+      client.updateMainControlAutopilot({ ...topic, action: "resume" }),
+    ).resolves.toMatchObject({ status: "active" });
+    expect(manager.getPendingPermissions(mainAgent.id)).toEqual([]);
+  } finally {
+    closeQuery.resolve();
+    await client.close();
+    await daemon.close();
+  }
+});
+
+test.each([
+  "idle transcript",
+  "idle transcript without final newline",
+  "idle transcript with trailing blank lines",
+  "truncated tail transcript",
+  "malformed tail transcript with trailing blank lines",
+  "missing transcript",
+  "unmatched transcript",
+  "unfinished transcript",
+  "busy",
+  "pending",
+  "different session",
+  "missing session",
+  "pending list unavailable",
+  "approval reused during storage write",
+] as const)(
+  "restarts with a Claude topic approval without a native turn (%s)",
+  async (evidence) => {
+    const root = await mkdtemp(join(tmpdir(), "paseo-claude-approval-restart-"));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const staticDir = join(root, "project");
+    await mkdir(staticDir);
+    const options = { paseoHomeRoot: root, staticDir, cleanup: false };
+    const hold = deferred();
+    const claude = createTestAgentClient("claude", { beforeTurnComplete: () => hold.promise });
+    const create = claude.createSession.bind(claude);
+    const events = Promise.withResolvers<(event: AgentStreamEvent) => void>();
+    vi.spyOn(claude, "createSession").mockImplementation(async (...args) => {
+      const session = await create(...args);
+      const subscribe = session.subscribe.bind(session);
+      session.subscribe = (callback) => {
+        events.resolve(callback);
+        return subscribe(callback);
+      };
+      return session;
+    });
+    const first = await createTestPaseoDaemon({ ...options, agentClients: { claude } });
+    const firstClient = new DaemonClient({ url: `ws://127.0.0.1:${first.port}/ws` });
+    let topic: { workspaceId: string; topicKey: string };
+    let sessionId: string;
+    let agentId: string;
+    const request: AgentPermissionRequest = {
+      id: "claude-approval",
+      provider: "claude",
+      name: "Bash",
+      kind: "tool",
+      metadata: { toolUseId: "ordinary-claude-tool" },
+    };
+    try {
+      await firstClient.connect();
+      const { workspace, mainAgent } = await firstClient.createWorkspace({
+        source: { kind: "directory", path: staticDir },
+        title: "Claude topic authorization",
+        topic: { hideFromModel: true },
+        mainAgent: { config: { provider: "claude", cwd: staticDir } },
+      });
+      if (!workspace || !mainAgent) throw new Error("Missing Main Control");
+      agentId = mainAgent.id;
+      const messageId = randomUUID();
+      topic = { workspaceId: workspace.id, topicKey: `msg:${messageId}` };
+      const scope = { workspaceId: workspace.id };
+      await firstClient.updateMainControlAutopilot({ ...scope, action: "enable" });
+      await firstClient.sendMessage(mainAgent.id, "Start a topic", {
+        messageId,
+        waitForDispatch: true,
+      });
+      const turnId = first.daemon.agentManager.getAgent(mainAgent.id)?.activeForegroundTurnId;
+      if (!turnId) throw new Error("Missing live turn");
+      const persistence = first.daemon.agentManager.getAgent(mainAgent.id)?.persistence;
+      if (!persistence) throw new Error("Missing provider session");
+      sessionId = persistence.sessionId;
+      (await events.promise)({ type: "permission_requested", provider: "claude", request, turnId });
+      await expect
+        .poll(() => firstClient.getMainControlAutopilot(topic))
+        .toMatchObject({ status: "paused", pauseReason: "redline_gate" });
+      expect(await firstClient.getMainControlAutopilot(scope)).toMatchObject({ status: "active" });
+    } finally {
+      hold.resolve();
+      await firstClient.close();
+      await first.close();
+    }
+
+    const claudeConfigDir = join(root, "claude-config");
+    const coldAdapter = evidence.includes("transcript");
+    const idleTranscript = evidence.startsWith("idle transcript");
+    const queryFactory = vi.fn<ClaudeQueryFactory>(() => {
+      throw new Error("Cold recovery should only read Claude history");
+    });
+    const restarted = coldAdapter
+      ? new ClaudeAgentClient({
+          logger: createTestLogger(),
+          queryFactory,
+          resolveBinary: async () => process.execPath,
+          resolveVersion: async () => "2.1.220",
+        })
+      : createTestAgentClient("claude");
+    if (coldAdapter && evidence !== "missing transcript") {
+      const dir = claudeProjectDirSync(staticDir, { configDir: claudeConfigDir });
+      await mkdir(dir, { recursive: true });
+      const record = JSON.stringify({
+        uuid: randomUUID(),
+        type: "assistant",
+        sessionId: evidence === "unmatched transcript" ? randomUUID() : sessionId,
+        message: {
+          stop_reason: evidence === "unfinished transcript" ? "tool_use" : "end_turn",
+          content: [{ type: "text", text: "Restored Claude history" }],
+        },
+      });
+      const transcriptSuffixes: Partial<Record<typeof evidence, string>> = {
+        "idle transcript without final newline": "",
+        "idle transcript with trailing blank lines": "\n\n \t\r\n",
+        "truncated tail transcript": '\n{"type":"user"',
+        "malformed tail transcript with trailing blank lines": "\nnot-json\n\n \t\r\n",
+      };
+      const suffix = transcriptSuffixes[evidence] ?? "\n";
+      await writeFile(join(dir, `${sessionId}.jsonl`), record + suffix);
+    }
+    const resumeSession = restarted.resumeSession.bind(restarted);
+    const idleProbeStarted = deferred();
+    const finishIdleProbe = deferred();
+    const confirmIdle = vi.fn(async () => {
+      idleProbeStarted.resolve();
+      if (evidence === "pending") await finishIdleProbe.promise;
+      return evidence === "busy" ? undefined : () => !pendingRequest;
+    });
+    // A different request arrives while the idle probe is in flight.
+    const pending = { ...request, id: "another-approval" };
+    let pendingRequest: AgentPermissionRequest | undefined;
+    const eventsFromRestart = Promise.withResolvers<(event: AgentStreamEvent) => void>();
+    vi.spyOn(restarted, "resumeSession").mockImplementation(async (...args) => {
+      const [handle] = args;
+      const session = await resumeSession(handle, args[1], {
+        ...args[2],
+        env: { ...args[2]?.env, CLAUDE_CONFIG_DIR: claudeConfigDir },
+      });
+      if (coldAdapter) return session;
+      if (evidence === "different session")
+        session.describePersistence = () => ({ ...handle, sessionId: "replacement-session" });
+      if (evidence === "missing session") session.describePersistence = () => null;
+      const subscribe = session.subscribe.bind(session);
+      session.subscribe = (callback) => {
+        eventsFromRestart.resolve(callback);
+        return subscribe(callback);
+      };
+      session.confirmAutopilotApprovalSessionIdle = confirmIdle;
+      session.getPendingPermissions = () => {
+        if (evidence === "pending list unavailable") throw new Error("Pending list unavailable");
+        return pendingRequest ? [pendingRequest] : [];
+      };
+      return session;
+    });
+    const writeEntered = deferred();
+    const finishWrite = deferred();
+    const originalWrite = fs.writeFile.bind(fs);
+    const writeSpy = vi.spyOn(fs, "writeFile").mockImplementation(async (...args) => {
+      if (
+        evidence === "approval reused during storage write" &&
+        String(args[0]).includes(".main-control-autopilot.json.") &&
+        JSON.parse(String(args[1])).gates.length === 0
+      ) {
+        writeEntered.resolve();
+        await finishWrite.promise;
+      }
+      return originalWrite(...args);
+    });
+    onTestFinished(() => writeSpy.mockRestore());
+    const second = await createTestPaseoDaemon({ ...options, agentClients: { claude: restarted } });
+    const client = new DaemonClient({ url: `ws://127.0.0.1:${second.port}/ws` });
+    try {
+      await client.connect();
+      const manager = second.daemon.agentManager;
+      const store = manager.mainControlAutopilot!;
+      if (evidence === "pending") {
+        await idleProbeStarted.promise;
+        pendingRequest = pending;
+        finishIdleProbe.resolve();
+      }
+      if (evidence === "approval reused during storage write") {
+        await writeEntered.promise;
+        const emit = await eventsFromRestart.promise;
+        pendingRequest = request;
+        emit({ type: "permission_requested", provider: "claude", request });
+        await expect.poll(() => manager.getPendingPermissions(agentId)).toHaveLength(1);
+        pendingRequest = undefined;
+        emit({
+          type: "permission_resolved",
+          provider: "claude",
+          requestId: request.id,
+          resolution: { behavior: "deny" },
+        });
+        await expect.poll(() => manager.getPendingPermissions(agentId)).toEqual([]);
+        finishWrite.resolve();
+        // This unrelated write waits behind the original recovery transaction.
+        const barrier = autopilotGateId("permission", "test-write-barrier");
+        await store.registerGate({ workspaceId: topic.workspaceId }, barrier);
+        await store.resolveGate(barrier);
+        expect(store.getRestoredPermissionGates()).toHaveLength(1);
+        expect(await client.getMainControlAutopilot(topic)).toMatchObject({
+          pauseReason: "redline_gate",
+        });
+        return;
+      }
+      if (idleTranscript) {
+        await expect.poll(() => store.getRestoredPermissionGates()).toEqual([]);
+      }
+      const resume = client.updateMainControlAutopilot({ ...topic, action: "resume" });
+      if (idleTranscript) {
+        await expect(resume).resolves.toMatchObject({ status: "active" });
+      } else {
+        await expect(resume).rejects.toThrow("Resolve the pending authorization");
+        expect(store.getRestoredPermissionGates()).toHaveLength(1);
+        expect(await client.getMainControlAutopilot(topic)).toMatchObject({
+          status: "paused",
+          pauseReason: "redline_gate",
+        });
+      }
+      if (coldAdapter) {
+        const snapshot = JSON.parse(
+          await readFile(join(second.paseoHome, "main-control-autopilot.json"), "utf8"),
+        );
+        expect(snapshot.gates).toHaveLength(idleTranscript ? 0 : 1);
+      }
+      expect(queryFactory).not.toHaveBeenCalled();
+    } finally {
+      finishIdleProbe.resolve();
+      finishWrite.resolve();
+      await client.close();
+      await second.close();
+    }
+  },
+);
+
+test("autopilot scopes an early Codex approval after its native turn is identified", async () => {
+  const appServer = createFakeCodexAppServer({
+    "collaborationMode/list": () => ({
+      data: [{ name: "Default", mode: "default", developer_instructions: "Base policy" }],
+    }),
+  });
+  const codexClient = createTestAgentClient("codex");
+  const created = Promise.withResolvers<CodexAppServerAgentSession>();
+  vi.spyOn(codexClient, "createSession").mockImplementation(async (config) => {
+    const session = new CodexAppServerAgentSession(
+      config,
+      null,
+      createTestLogger(),
+      async () => appServer.child,
+    );
+    created.resolve(session);
+    return session;
+  });
+  const daemon = await createTestPaseoDaemon({ agentClients: { codex: codexClient } });
+  const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  try {
+    await client.connect();
+    const { workspace, mainAgent } = await client.createWorkspace({
+      source: { kind: "directory", path: daemon.staticDir },
+      title: "Early Codex approval",
+      topic: { hideFromModel: true },
+      mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+    });
+    if (!workspace || !mainAgent) throw new Error("Missing Main Control");
+    const manager = daemon.daemon.agentManager;
+    const scope = { workspaceId: workspace.id };
+    const siblingId = randomUUID();
+    const sibling = { ...scope, topicKey: `msg:${siblingId}` };
+    await client.sendMessage(mainAgent.id, "Sibling topic", {
+      messageId: siblingId,
+      waitForDispatch: true,
+    });
+    const session = await created.promise;
+    appServer.startsTurn({ threadId: "thread-1", turnId: "sibling" });
+    appServer.completeTurn();
+    await expect.poll(() => manager.hasInFlightRun(mainAgent.id)).toBe(false);
+    await client.updateMainControlAutopilot({ ...scope, action: "enable" });
+
+    const targetId = randomUUID();
+    const target = { ...scope, topicKey: `msg:${targetId}` };
+    await client.sendMessage(mainAgent.id, "Target topic", {
+      messageId: targetId,
+      waitForDispatch: true,
+    });
+    const active = { status: "active" };
+    const gated = { status: "paused", pauseReason: "redline_gate" };
+    appServer.requestCommandApproval({
+      itemId: "early",
+      threadId: "thread-1",
+      turnId: "target-native",
+      command: "pwd",
+    });
+    await expect
+      .poll(() => session.getPendingPermissions().map(({ id }) => id))
+      .toEqual(["permission-early"]);
+    expect(await client.getMainControlAutopilot(sibling)).toMatchObject(active);
+    expect(await client.getMainControlAutopilot(scope)).toMatchObject(active);
+    appServer.startsTurn({ threadId: "thread-1", turnId: "target-native" });
+    await expect.poll(() => client.getMainControlAutopilot(target)).toMatchObject(gated);
+    expect(await client.getMainControlAutopilot(sibling)).toMatchObject(active);
+    expect(await client.getMainControlAutopilot(scope)).toMatchObject(active);
+
+    appServer.requestMcpElicitation({
+      threadId: "thread-1",
+      turnId: null,
+      serverName: "browser",
+      message: "Approve workspace action?",
+      requestedSchema: { type: "object", properties: {} },
+    });
+    await expect.poll(() => client.getMainControlAutopilot(scope)).toMatchObject(gated);
+    expect(await client.getMainControlAutopilot(sibling)).toMatchObject(gated);
+    expect(await client.getMainControlAutopilot(target)).toMatchObject(gated);
+    appServer.assertNoErrors();
+  } finally {
+    await client.close();
+    await daemon.close();
+  }
+});
+
+test("autopilot attributes metadata-only Codex approvals to the originating topic", async () => {
+  const hold = deferred();
+  const testProvider = createTestAgentClient("codex", { beforeTurnComplete: () => hold.promise });
+  const create = testProvider.createSession.bind(testProvider);
+  const capture = Promise.withResolvers<(event: AgentStreamEvent) => void>();
+  vi.spyOn(testProvider, "createSession").mockImplementation(async (...args) => {
+    const session = await create(...args);
+    const subscribe = session.subscribe.bind(session);
+    session.subscribe = (callback) => {
+      capture.resolve(callback);
+      return subscribe(callback);
+    };
+    return session;
+  });
+  const daemon = await createTestPaseoDaemon({ agentClients: { codex: testProvider } });
+  const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  try {
+    await client.connect();
+    const { workspace, mainAgent } = await client.createWorkspace({
+      source: { kind: "directory", path: daemon.staticDir },
+      title: "Codex approval scope",
+      topic: { hideFromModel: true },
+      mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+    });
+    if (!workspace || !mainAgent) throw new Error("Missing Main Control");
+    const scope = { workspaceId: workspace.id };
+    const messageId = randomUUID();
+    const topic = { ...scope, topicKey: `msg:${messageId}` };
+    await client.updateMainControlAutopilot({ ...scope, action: "enable" });
+    await client.sendMessage(mainAgent.id, "Hold this topic", { messageId, waitForDispatch: true });
+    const live = daemon.daemon.agentManager.getAgent(mainAgent.id);
+    if (!live?.persistence || !live.activeForegroundTurnId) throw new Error("Missing live turn");
+    const emit = await capture.promise;
+    emit({
+      type: "permission_requested",
+      provider: "codex",
+      request: {
+        id: "metadata-only",
+        provider: "codex",
+        name: "CodexBash",
+        kind: "tool",
+        metadata: { threadId: live.persistence.sessionId, turnId: live.activeForegroundTurnId },
+      },
+    });
+    await expect
+      .poll(() => client.getMainControlAutopilot(topic))
+      .toMatchObject({
+        status: "paused",
+        pauseReason: "redline_gate",
+      });
+    expect(await client.getMainControlAutopilot(scope)).toMatchObject({ status: "active" });
+  } finally {
+    hold.resolve();
+    await client.close();
+    await daemon.close();
+  }
+});
 
 test("daemon startup resumes an accepted delegation and reports only to its original topic", async () => {
   const root = await mkdtemp(join(tmpdir(), "paseo-accepted-delegation-"));

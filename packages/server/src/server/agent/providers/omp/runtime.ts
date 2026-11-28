@@ -41,12 +41,14 @@ export interface OmpStartSessionInput {
   noSession?: boolean;
   systemPrompt?: string;
   extraArgs?: string[];
+  enableAutopilotExtension?: boolean;
 }
 
 export interface OmpPromptInput {
   message: string;
   images?: Array<{ type: "image"; data: string; mimeType: string }>;
   streamingBehavior?: "steer" | "followUp";
+  getAutopilotInstructions?: () => string | undefined;
 }
 
 export interface OmpRuntimeSession {

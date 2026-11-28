@@ -16,6 +16,7 @@ import {
   type JsonlRpcLaunch,
 } from "../jsonl-rpc-process.js";
 import { establishOmpProtocol } from "./protocol-session.js";
+import { createOmpAutopilotExtension } from "./autopilot-extension.js";
 import {
   buildOmpLaunch,
   type OmpRuntime,
@@ -53,6 +54,7 @@ import {
 } from "./rpc-types.js";
 
 const DEFAULT_COMMANDS_RPC_NAME = "get_available_commands";
+type AutopilotExtension = Awaited<ReturnType<typeof createOmpAutopilotExtension>>;
 
 export function resolveOmpBinaryCommand(): string {
   return process.env.OMP_COMMAND ?? "omp";
@@ -80,6 +82,24 @@ export class OmpCliRuntime implements OmpRuntime {
   }
 
   async startSession(input: OmpStartSessionInput): Promise<OmpRuntimeSession> {
+    if (!input.enableAutopilotExtension) return this.startRuntime(input);
+    input.signal?.throwIfAborted();
+    const autopilot = await createOmpAutopilotExtension();
+    try {
+      return await this.startRuntime(
+        { ...input, extraArgs: [...(input.extraArgs ?? []), "--extension", autopilot.extension] },
+        autopilot,
+      );
+    } catch (error) {
+      await autopilot.close();
+      throw error;
+    }
+  }
+
+  private async startRuntime(
+    input: OmpStartSessionInput,
+    autopilot?: AutopilotExtension,
+  ): Promise<OmpRuntimeSession> {
     const scope = currentCustomProviderLaunch();
     const spawnProcess = this.spawnProcess;
     if (scope && (!input.catalogDiscovery || spawnProcess)) {
@@ -143,7 +163,7 @@ export class OmpCliRuntime implements OmpRuntime {
         requestTimeoutMs: this.options.requestTimeoutMs,
       });
       input.signal?.throwIfAborted();
-      return new OmpCliRuntimeSession(process, this.commandsRpcName, launch.env);
+      return new OmpCliRuntimeSession(process, this.commandsRpcName, launch.env, autopilot);
     } catch (error) {
       const startupError = error instanceof Error ? error : new Error(String(error));
       await closeStartup(startupError);
@@ -162,6 +182,7 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
     private readonly process: JsonlRpcProcess,
     private readonly commandsRpcName: "get_available_commands",
     private readonly launchEnvironment: Record<string, string>,
+    private readonly autopilot?: AutopilotExtension,
   ) {
     process.onMessage((message) => {
       const event = parseOmpRuntimeEvent(message);
@@ -170,6 +191,7 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
       }
     });
     process.onExit(({ error }) => {
+      void this.autopilot?.close().catch(() => undefined);
       this.emit({ type: "process_exit", error: error.message });
     });
   }
@@ -185,15 +207,36 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
     };
   }
 
-  async prompt({ message, images, streamingBehavior }: OmpPromptInput): Promise<OmpPromptAck> {
+  async prompt({
+    message,
+    images,
+    streamingBehavior,
+    getAutopilotInstructions,
+  }: OmpPromptInput): Promise<OmpPromptAck> {
+    const instructions = !streamingBehavior && this.autopilot && getAutopilotInstructions?.();
+    if (this.autopilot && instructions) {
+      try {
+        await this.autopilot.prepare(message, instructions);
+        if (!getAutopilotInstructions?.()) await this.autopilot.clear();
+      } catch (error) {
+        await this.autopilot.clear();
+        throw error;
+      }
+    }
     const { id: requestId, promise } = this.process.startRequest({
       type: "prompt",
       message,
       ...(images?.length ? { images } : {}),
       ...(streamingBehavior ? { streamingBehavior: streamingBehavior } : {}),
     });
-    const ack = OmpPromptAckSchema.parse(await promise) ?? {};
-    return { requestId, ...ack };
+    try {
+      const ack = OmpPromptAckSchema.parse(await promise) ?? {};
+      if (instructions && ack.agentInvoked === false) await this.autopilot?.clear();
+      return { requestId, ...ack };
+    } catch (error) {
+      if (instructions) await this.autopilot?.clear();
+      throw error;
+    }
   }
 
   async compact(customInstructions?: string): Promise<void> {
@@ -342,7 +385,11 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
   }
 
   async close(): Promise<void> {
-    await this.process.close(new Error("OMP RPC session is closed"));
+    try {
+      await this.process.close(new Error("OMP RPC session is closed"));
+    } finally {
+      await this.autopilot?.close();
+    }
   }
 
   private request(command: OmpRpcCommand, timeoutMs?: number | null): Promise<unknown> {

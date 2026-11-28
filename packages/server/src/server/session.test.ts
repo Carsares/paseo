@@ -1060,6 +1060,7 @@ test.each(["live", "closed", "archived"] as const)(
       expect(onStartTurn).toHaveBeenCalledWith(
         expect.stringContaining('<paseo-context-handoff version="1">'),
         expect.anything(),
+        { clientMessageId: "next-message" },
       );
       expect(onStartTurn.mock.calls[0]?.[0]).toContain("Original answer");
       expect(
@@ -1488,6 +1489,7 @@ test.each([undefined, "Start at the checkpoint"])(
         expect(onStartTurn).toHaveBeenCalledWith(
           expect.stringContaining('<paseo-context-handoff version="1">'),
           expect.anything(),
+          { clientMessageId: "fork-prompt" },
         );
       } else {
         expect(onStartTurn).not.toHaveBeenCalled();
@@ -3457,7 +3459,9 @@ test("creation preserves the human first prompt while assigning validated local 
     });
     const human = findByType(messages, "status")?.payload;
     expect(human).toMatchObject({ status: "agent_created" });
-    expect(onStartTurn).toHaveBeenCalledExactlyOnceWith("Written by the user", expect.anything());
+    expect(onStartTurn).toHaveBeenCalledExactlyOnceWith("Written by the user", expect.anything(), {
+      clientMessageId: undefined,
+    });
     expect(await storage.get(human!.agentId!)).toMatchObject({
       cwd: parentCwd,
       labels: {

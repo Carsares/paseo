@@ -469,6 +469,7 @@ function buildResumeStartInput(input: {
     protocolMode: "rpc-ui",
     env: input.launchContext?.env,
     session: input.sessionFile,
+    enableAutopilotExtension: !input.resumeConfig.config.internal,
     thinkingOptionId: normalizeOmpThinkingOption(input.resumeConfig.thinkingOptionId) ?? undefined,
     ...(input.launchMode.modeId ? { modeId: input.launchMode.modeId } : {}),
     ...(input.launchMode.extraArgs ? { extraArgs: input.launchMode.extraArgs } : {}),
@@ -703,6 +704,9 @@ class OmpHistorySession implements AgentSession {
 }
 
 export class OmpAgentSession implements AgentSession {
+  supportsMainControlAutopilot(): boolean {
+    return this.live;
+  }
   readonly provider: AgentProvider = OMP_PROVIDER;
   readonly capabilities: AgentCapabilityFlags = withOmpCapabilities();
 
@@ -1060,6 +1064,7 @@ export class OmpAgentSession implements AgentSession {
         message: payload.text,
         images: payload.images,
         streamingBehavior,
+        getAutopilotInstructions: options?.getMainControlAutopilotInstructions,
       });
     if (!commandContext) {
       if (options?.beforeProviderDispatch) await options.beforeProviderDispatch();
@@ -2575,6 +2580,7 @@ export class OmpAgentClient implements AgentClient {
       model: config.model,
       thinkingOptionId: normalizeOmpThinkingOption(config.thinkingOptionId) ?? undefined,
       noSession: config.internal === true,
+      enableAutopilotExtension: !config.internal,
       modeId: launchMode.modeId,
       extraArgs: launchMode.extraArgs,
       systemPrompt: composeSystemPromptParts(

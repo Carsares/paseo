@@ -118,14 +118,99 @@ describe("workspace topic, read state and todo requests", () => {
       ...SessionOutboundMessageSchema.options,
     ];
     for (const schema of schemas) {
+      const type = schema instanceof z.ZodObject ? schema.shape.type?.value : undefined;
       if (
+        typeof type === "string" &&
         /^workspace\.(topic\.(reply|list_entries|thread|decide|anchor)\.|topic_read\.|todo\.|tasks\.updated$|durable_item\.updated$)/.test(
-          schema.shape.type.value,
+          type,
         )
       ) {
         assertStructuralSchema(schema);
       }
     }
+  });
+});
+
+describe("main control autopilot protocol compatibility", () => {
+  const workspace = { workspaceId: "ws-1" };
+  const topic = { ...workspace, topicKey: "task:T-1" };
+  const pausedState = {
+    ...topic,
+    status: "paused" as const,
+    pauseReason: "manual_pause" as const,
+    inherited: false,
+    requestedTopicKey: topic.topicKey,
+    pausePending: false,
+    supported: true,
+  };
+
+  test.each(["pause", "resume"] as const)("accepts the %s RPC request", (action) => {
+    const request = {
+      type: "main_control.update_autopilot.request",
+      ...topic,
+      requestId: "request-1",
+      action,
+    };
+
+    expect(SessionInboundMessageSchema.parse(request)).toEqual(request);
+  });
+
+  test("accepts the workspace read and subscription requests", () => {
+    expect(
+      SessionInboundMessageSchema.parse({
+        type: "main_control.get_autopilot.request",
+        ...workspace,
+        requestId: "request-1",
+      }),
+    ).toEqual({
+      type: "main_control.get_autopilot.request",
+      ...workspace,
+      requestId: "request-1",
+    });
+    expect(
+      SessionInboundMessageSchema.parse({
+        type: "main_control.autopilot.subscribe.request",
+        requestId: "request-2",
+      }),
+    ).toEqual({
+      type: "main_control.autopilot.subscribe.request",
+      requestId: "request-2",
+    });
+  });
+
+  test("accepts pause and resume responses plus the confirmed status push", () => {
+    const messages = [
+      {
+        type: "main_control.update_autopilot.response",
+        payload: { requestId: "request-1", state: pausedState, error: null },
+      },
+      {
+        type: "main_control.update_autopilot.response",
+        payload: { requestId: "request-2", state: { ...topic, status: "active" }, error: null },
+      },
+      {
+        type: "main_control.autopilot.changed",
+        payload: { ...pausedState, subscriptionId: "subscription-1" },
+      },
+      {
+        type: "main_control.autopilot.subscribe.response",
+        payload: { requestId: "request-3", subscriptionId: "subscription-1" },
+      },
+    ];
+
+    for (const message of messages) {
+      expect(SessionOutboundMessageSchema.parse(message)).toEqual(message);
+    }
+  });
+
+  test("accepts old-shaped responses with omitted optional state fields", () => {
+    const oldState = { ...workspace, status: "active" as const };
+    const response = {
+      type: "main_control.get_autopilot.response",
+      payload: { requestId: "request-1", state: oldState, error: null },
+    };
+
+    expect(SessionOutboundMessageSchema.parse(response)).toEqual(response);
   });
 });
 

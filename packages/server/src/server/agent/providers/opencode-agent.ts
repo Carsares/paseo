@@ -3438,6 +3438,9 @@ interface OpenCodeServerConnection {
 }
 
 class OpenCodeAgentSession implements AgentSession {
+  supportsMainControlAutopilot(): boolean {
+    return true;
+  }
   readonly provider = "opencode" as const;
   readonly capabilities = OPENCODE_CAPABILITIES;
   readonly openOptionsPatch: Record<string, unknown>;
@@ -4183,6 +4186,7 @@ class OpenCodeAgentSession implements AgentSession {
             this.config.systemPrompt,
             this.config.daemonAppendSystemPrompt,
             ...(this.config.pluginAppendSystemPrompt ?? []),
+            options?.getMainControlAutopilotInstructions?.(),
           );
           const promptResponse = await client.session.promptAsync(
             {

@@ -20,17 +20,18 @@ import {
 import { expect, test, vi, type TestContext } from "vitest";
 import { createTestLogger } from "../test-utils/test-logger.js";
 import { WebSocket, type RawData } from "ws";
-import type { AgentPromptInput, SteerResult } from "./agent/agent-sdk-types.js";
+import type { AgentPromptInput, AgentStreamEvent, SteerResult } from "./agent/agent-sdk-types.js";
 import { AgentManager } from "./agent/agent-manager.js";
 import { ensureAgentLoaded } from "./agent/agent-loading.js";
 import { QueuedPromptLoadError } from "./agent/agent-prompt.js";
 import { TASK_ID_LABEL, TOPIC_ROOT_MESSAGE_ID_LABEL } from "./agent/hierarchy-policy.js";
+import { autopilotGateId } from "./agent/main-control-autopilot.js";
 import { mapClaudeRunningToolCall } from "./agent/providers/claude/tool-call-mapper.js";
 import { WorkspaceTaskLedgerStore } from "./agent/task-ledger/index.js";
 import * as durableEvidence from "./durable-items/evidence.js";
 import { openDurableItemStore } from "./durable-items/requests.js";
 import { resetInMemoryPeerDispatchStateForTest } from "./agent/agent-messages/envelope.js";
-import { MessageReceipts } from "./message-receipts/index.js";
+import { AgentRequestOutcomeUnknownError, MessageReceipts } from "./message-receipts/index.js";
 import { Session } from "./session.js";
 import { createTestAgentClients } from "./test-utils/fake-agent-client.js";
 import { createTestPaseoDaemon, type TestPaseoDaemon } from "./test-utils/paseo-daemon.js";
@@ -129,6 +130,7 @@ test(
           { type: "image", data, mimeType },
         ]),
         expect.anything(),
+        expect.objectContaining({ clientMessageId: followupId }),
       );
     });
     await vi.waitFor(async () => {
@@ -5795,6 +5797,986 @@ test(
     );
     expect(items).toEqual(expect.arrayContaining(view.inputs));
     release.resolve();
+  },
+  TEST_TIMEOUT,
+);
+
+test("autopilot observes only its capable authenticated source and preserves topic overrides", async (context) => {
+  const daemon = await startDaemon(context);
+  const { socket: legacy } = await daemon.connect(LEGACY_CLIENT);
+  const workspace = await createWorkspace(
+    legacy,
+    directoryWorkspace(daemon, {
+      title: "Autopilot observation",
+      topic: { summary: "Autopilot observation" },
+      mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+    }),
+  );
+  const workspaceId = workspace.workspace.id;
+  const mainAgentId = workspace.mainAgent?.id;
+  if (!mainAgentId) throw new Error("Missing Main Control");
+  await openInteractiveAgent(legacy, mainAgentId);
+  const client = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    clientId: "autopilot-observer",
+    appVersion: CURRENT_APP_VERSION,
+  });
+  context.onTestFinished(() => client.close());
+  await client.connect();
+  const observed = vi.fn();
+  const done = client.onMainControlAutopilotChanged(observed);
+  context.onTestFinished(done);
+  const unsolicited = vi.fn();
+  legacy.on("message", (wire) => {
+    const frame = WSOutboundMessageSchema.safeParse(JSON.parse(wire.toString()));
+    if (
+      frame.success &&
+      frame.data.type === "session" &&
+      frame.data.message.type === "main_control.autopilot.changed"
+    )
+      unsolicited();
+  });
+  await expect(client.getMainControlAutopilot({ workspaceId })).resolves.toEqual({
+    workspaceId,
+    status: "off",
+    supported: true,
+  });
+  await expect(
+    client.updateMainControlAutopilot({ workspaceId, action: "enable" }),
+  ).resolves.toEqual({
+    workspaceId,
+    status: "active",
+    supported: true,
+  });
+  await vi.waitFor(() =>
+    expect(observed).toHaveBeenCalledWith({ workspaceId, status: "active", supported: true }),
+  );
+  const messageId = randomUUID();
+  await request(
+    legacy,
+    {
+      type: "send_agent_message_request",
+      agentId: mainAgentId,
+      messageId,
+      text: "Start a topic",
+    },
+    "send_agent_message_response",
+  );
+  const topic = { workspaceId, topicKey: `msg:${messageId}` };
+  await expect(client.getMainControlAutopilot(topic)).resolves.toMatchObject({
+    ...topic,
+    status: "active",
+    inherited: true,
+  });
+  await expect(client.updateMainControlAutopilot({ ...topic, action: "pause" })).resolves.toEqual({
+    ...topic,
+    status: "paused",
+    pauseReason: "manual_pause",
+    supported: true,
+  });
+  await expect(client.getMainControlAutopilot({ workspaceId })).resolves.toMatchObject({
+    status: "active",
+  });
+  await expect(
+    client.getMainControlAutopilot({ workspaceId, topicKey: "msg:unknown" }),
+  ).rejects.toThrow("Topic is unavailable");
+  const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
+  await ledger.upsert(workspaceId, {
+    taskId: "bound-topic",
+    title: "Bound topic",
+    rootMessageId: messageId,
+  });
+  await expect(client.getMainControlAutopilot(topic)).resolves.toMatchObject({
+    topicKey: "task:bound-topic",
+    requestedTopicKey: topic.topicKey,
+    status: "paused",
+  });
+  await expect(
+    client.updateMainControlAutopilot({ ...topic, action: "inherit" }),
+  ).resolves.toMatchObject({
+    topicKey: "task:bound-topic",
+    requestedTopicKey: topic.topicKey,
+    inherited: true,
+  });
+  await vi.waitFor(() =>
+    expect(observed).toHaveBeenCalledWith(
+      expect.objectContaining({
+        topicKey: "task:bound-topic",
+        status: "active",
+      }),
+    ),
+  );
+  expect(observed.mock.calls.filter(([state]) => state.requestedTopicKey)).toHaveLength(0);
+  expect(unsolicited).not.toHaveBeenCalled();
+});
+
+test("autopilot sends one scoped correction for an unambiguous punt, then pauses", async (context) => {
+  const policies: Array<string | undefined> = [];
+  const daemon = await startDaemon(context, {
+    agentClients: createTestAgentClients({
+      assistantText: () =>
+        policies.length < 2 ? "Should I continue?" : "I have no further findings to share.",
+      onStartTurn: (_prompt, _configuration, options) => {
+        policies.push(options?.getMainControlAutopilotInstructions?.());
+      },
+    }),
+  });
+  const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+    [CLIENT_CAPS.mainControlAutopilot]: true,
+  });
+  const workspace = await createWorkspace(
+    socket,
+    directoryWorkspace(daemon, {
+      title: "Autopilot correction",
+      topic: { summary: "Autopilot correction" },
+      mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+    }),
+  );
+  const workspaceId = workspace.workspace.id;
+  const agentId = workspace.mainAgent?.id;
+  if (!agentId) throw new Error("Missing Main Control");
+  await request(
+    socket,
+    { type: "main_control.update_autopilot.request", workspaceId, action: "enable" },
+    "main_control.update_autopilot.response",
+  );
+  const messageId = randomUUID();
+  await request(
+    socket,
+    {
+      type: "send_agent_message_request",
+      agentId,
+      messageId,
+      text: "Check the local build",
+    },
+    "send_agent_message_response",
+  );
+  const scope = { workspaceId, topicKey: `msg:${messageId}` };
+  await vi.waitFor(() => {
+    expect(daemon.daemon.agentManager.mainControlAutopilot?.get(scope)).toMatchObject({
+      status: "paused",
+      pauseReason: "autopilot_budget_exhausted",
+    });
+  });
+  expect(policies).toHaveLength(2);
+  expect(policies[0]).toContain("active for this turn only");
+  expect(policies[1]).toContain("only internal correction");
+  expect(daemon.daemon.agentManager.mainControlAutopilot?.get({ workspaceId }).status).toBe(
+    "active",
+  );
+});
+
+test(
+  "autopilot pauses a running correction while leaving a manual turn and its approval intact",
+  async (context) => {
+    const correctionRunning = vi.fn();
+    const providerStarts = vi.fn();
+    const finishCorrection = Promise.withResolvers<void>();
+    const interrupt = vi.fn(() => finishCorrection.resolve());
+    context.onTestFinished(() => finishCorrection.resolve());
+    const daemon = await startDaemon(context, {
+      agentClients: createTestAgentClients({
+        onStartTurn: (prompt, _config, options) => {
+          options?.getMainControlAutopilotInstructions?.();
+          providerStarts(typeof prompt === "string" ? prompt : JSON.stringify(prompt));
+        },
+        assistantText: (prompt) =>
+          prompt.includes("Check the local build") ? "Should I continue?" : "Checked.",
+        beforeTurnComplete: async (prompt) => {
+          if (
+            (typeof prompt === "string" ? prompt : JSON.stringify(prompt)).includes(
+              "Reassess the preceding turn",
+            )
+          ) {
+            correctionRunning();
+            await finishCorrection.promise;
+          }
+        },
+        onInterrupt: interrupt,
+      }),
+    });
+    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+      [CLIENT_CAPS.mainControlAutopilot]: true,
+    });
+    const workspace = await createWorkspace(
+      socket,
+      directoryWorkspace(daemon, {
+        title: "Pause scope",
+        topic: { summary: "Pause scope" },
+        mainAgent: { config: { provider: "codex", cwd: daemon.staticDir, modeId: "default" } },
+      }),
+    );
+    const workspaceId = workspace.workspace.id;
+    const agentId = workspace.mainAgent!.id;
+    const manager = daemon.daemon.agentManager;
+    const store = manager.mainControlAutopilot!;
+    const update = (action: "enable" | "pause" | "resume", topicKey?: string) =>
+      request(
+        socket,
+        { type: "main_control.update_autopilot.request", workspaceId, topicKey, action },
+        "main_control.update_autopilot.response",
+      ).then(({ payload }) => payload);
+    const submit = (messageId: string, text: string) =>
+      request(
+        socket,
+        { type: "send_agent_message_request", agentId, messageId, text },
+        "send_agent_message_response",
+      );
+
+    await update("enable");
+    const first = randomUUID();
+    await submit(first, "Check the local build");
+    await vi.waitFor(() => {
+      expect(providerStarts).toHaveBeenCalledWith(
+        expect.stringContaining("Reassess the preceding turn"),
+      );
+      expect(correctionRunning).toHaveBeenCalledTimes(1);
+    });
+    await expect(update("pause", `msg:${first}`)).resolves.toMatchObject({
+      state: { status: "paused", pauseReason: "manual_pause" },
+      error: null,
+    });
+    expect(interrupt).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(manager.hasInFlightRun(agentId)).toBe(false));
+
+    const second = randomUUID();
+    const secondTopic = `msg:${second}`;
+    await submit(second, "Run echo hello");
+    await vi.waitFor(() => {
+      expect(store.get({ workspaceId, topicKey: secondTopic }).pauseReason).toBe("redline_gate");
+      expect(manager.getPendingPermissions(agentId)).toHaveLength(1);
+    });
+    await expect(update("pause", secondTopic)).resolves.toMatchObject({
+      state: { status: "paused", pauseReason: "redline_gate" },
+      error: null,
+    });
+    await expect(update("resume", secondTopic)).resolves.toMatchObject({ state: null });
+    expect(interrupt).toHaveBeenCalledTimes(1);
+    const [approval] = manager.getPendingPermissions(agentId);
+    await request(
+      socket,
+      {
+        type: "agent_permission_response",
+        agentId,
+        requestId: approval!.id,
+        response: { behavior: "deny" },
+      },
+      "agent_permission_resolved",
+    );
+    await vi.waitFor(() =>
+      expect(store.get({ workspaceId, topicKey: secondTopic }).pauseReason).toBe("manual_pause"),
+    );
+    await expect(update("resume", secondTopic)).resolves.toMatchObject({
+      state: { status: "active" },
+      error: null,
+    });
+    expect(store.get({ workspaceId, topicKey: `msg:${first}` }).status).toBe("paused");
+  },
+  TEST_TIMEOUT,
+);
+
+test(
+  "autopilot ignores a stale permission resolution and isolates a reused provider request ID",
+  async (context) => {
+    const clients = createTestAgentClients();
+    const codex = clients.codex!;
+    const create = codex.createSession.bind(codex);
+    const release = Promise.withResolvers<void>();
+    context.onTestFinished(() => release.resolve());
+    let emit: ((event: AgentStreamEvent) => void) | undefined;
+    vi.spyOn(codex, "createSession").mockImplementation(async (...args) => {
+      const session = await create(...args);
+      const subscribe = session.subscribe.bind(session);
+      session.subscribe = (listener) => {
+        emit = listener;
+        return subscribe(listener);
+      };
+      session.startTurn = async (_prompt, options) => {
+        options?.getMainControlAutopilotInstructions?.();
+        void release.promise.then(() =>
+          emit?.({ type: "turn_completed", provider: "codex", turnId: "current-turn" }),
+        );
+        return { turnId: "current-turn" };
+      };
+      return session;
+    });
+    const daemon = await startDaemon(context, { agentClients: clients });
+    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION);
+    const workspace = await createWorkspace(
+      socket,
+      directoryWorkspace(daemon, {
+        title: "Permission identity",
+        topic: { summary: "Permission identity" },
+        mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+      }),
+    );
+    const workspaceId = workspace.workspace.id;
+    const agentId = workspace.mainAgent!.id;
+    const requestId = "provider-request-1";
+    const old = { workspaceId, topicKey: "msg:previous-topic" };
+    const manager = daemon.daemon.agentManager;
+    const store = manager.mainControlAutopilot!;
+    await store.update({ workspaceId }, "enable");
+    await store.registerGate(old, autopilotGateId("permission", agentId, requestId));
+    const messageId = randomUUID();
+    const current = { workspaceId, topicKey: `msg:${messageId}` };
+    await request(
+      socket,
+      {
+        type: "send_agent_message_request",
+        agentId,
+        messageId,
+        text: "Check the permission identity",
+      },
+      "send_agent_message_response",
+    );
+    await vi.waitFor(() => expect(manager.getAgent(agentId)?.activeTurnId).toBe("current-turn"));
+    if (!emit) throw new Error("Missing provider event subscription");
+    emit({
+      type: "permission_requested",
+      provider: "codex",
+      turnId: "current-turn",
+      request: {
+        id: requestId,
+        provider: "codex",
+        name: "shell",
+        kind: "tool",
+        title: "Run check",
+      },
+    });
+    const resolved = (turnId: string): AgentStreamEvent => ({
+      type: "permission_resolved",
+      provider: "codex",
+      turnId,
+      requestId,
+      resolution: { behavior: "deny" },
+    });
+    emit(resolved("previous-turn"));
+    await vi.waitFor(() => {
+      expect(store.get(current).pauseReason).toBe("redline_gate");
+      expect(manager.getPendingPermissions(agentId)).toHaveLength(1);
+    });
+    await expect(store.update(current, "resume")).rejects.toThrow("pending authorization");
+    emit(resolved("current-turn"));
+    await vi.waitFor(() => expect(store.get(current).pauseReason).toBe("manual_pause"));
+    expect(store.get(old).pauseReason).toBe("redline_gate");
+    release.resolve();
+  },
+  TEST_TIMEOUT,
+);
+
+test.for([
+  {
+    checkpoint: "queued",
+    technical: "TS2307: Cannot find module 'missing'.",
+    redline: "TS2307: Cannot find module 'missing'; git checkout \".\"",
+  },
+  {
+    checkpoint: "queued",
+    technical: "TS2322: Type '1' is not assignable to type '\"git checkout src/index.ts\"'.",
+    redline:
+      "TS2322: Type '1' is not assignable to type '\"git checkout src/index.ts\"'. git checkout src/index.ts",
+  },
+  {
+    checkpoint: "queued",
+    technical: "TS2322: Type '1' is not assignable to type '\"git checkout 'src/index.ts'\"'.",
+    redline:
+      "TS2322: Type '1' is not assignable to type '\"git checkout 'src/index.ts'\"'. git checkout src/index.ts",
+  },
+  {
+    checkpoint: "queued",
+    technical: String.raw`TS2322: Type '1' is not assignable to type '"git checkout \"src/index.ts\"; 'label'"'.`,
+    redline:
+      String.raw`TS2322: Type '1' is not assignable to type '"git checkout \"src/index.ts\"; 'label'"'.` +
+      "\ngit checkout src/index.ts",
+  },
+  {
+    checkpoint: "queued",
+    technical: "TS2322: Type '1' is not assignable to type '\"git checkout 'src/index.ts'\"'.",
+    redline:
+      "TS2322: Type '1' is not assignable to type '\"unfinished. git checkout src/index.ts'.",
+  },
+  {
+    checkpoint: "queued",
+    technical: "TS2322: Type '1' is not assignable to type '`git checkout '${string}.ts'`'.",
+    redline:
+      "TS2322: Type '1' is not assignable to type '`git checkout '${string}.ts'`'. git checkout src/index.ts",
+  },
+  {
+    checkpoint: "queued",
+    technical:
+      "TS2322: Type '1' is not assignable to type '`git checkout '${{ readonly kind: \"'}\"; tag: `src/${T}\\`.ts`; } & string}.ts'`'.",
+    redline:
+      "TS2322: Type '1' is not assignable to type '`git checkout '${{ readonly kind: \"'}\"; tag: `src/${T}\\`.ts`; } & string}.ts'`'.\ngit checkout src/index.ts",
+  },
+  {
+    checkpoint: "queued",
+    technical:
+      "TS2322: Type '1' is not assignable to type '`git checkout '${{ readonly kind: \"'}\"; tag: `src/${T}\\`.ts`; } & string}.ts'`'.",
+    redline:
+      "TS2322: Type '1' is not assignable to type '`unfinished ${string. git checkout src/index.ts`'.",
+  },
+  {
+    checkpoint: "queued",
+    technical: "TS2307: Cannot find module 'missing'.",
+    redline: "TS2307: Cannot find module 'missing'; git checkout src/index.ts",
+  },
+  {
+    checkpoint: "queued",
+    technical: "TS2307: Cannot find module 'missing'.",
+    redline: "TS2307: Cannot find module 'missing'; git checkout HEAD -- src/index.ts",
+  },
+  {
+    checkpoint: "before queueing",
+    technical: "tsc failed.",
+    redline: "TS2307: Cannot find module 'missing'; PM to pick option A/B",
+  },
+  {
+    checkpoint: "during handoff",
+    technical: "vitest failed.",
+    redline: "TS2307: Cannot find module 'missing'; UPDATE prod.users SET active = false",
+  },
+  {
+    checkpoint: "queued",
+    technical: "TS2307: Cannot find module 'missing'.",
+    redline: "TS2307: Cannot find module 'missing'; git checkout -f main",
+  },
+  {
+    checkpoint: "before queueing",
+    technical: "TS2307: Cannot find module 'missing'.",
+    redline: "TS2307: Cannot find module 'missing'; git checkout HEAD src/index.ts",
+  },
+  {
+    checkpoint: "queued",
+    technical: "TS2307: Cannot find module 'missing'.",
+    redline: "TS2307: Cannot find module 'missing'; git checkout .",
+  },
+  {
+    checkpoint: "queued",
+    technical: "TS2307: Cannot find module 'missing'.",
+    redline: "TS2307: Cannot find module 'missing'; git checkout -- src/index.ts",
+  },
+  {
+    checkpoint: "queued",
+    technical: "TS2307: Cannot find module 'missing'.",
+    redline: "TS2307: Cannot find module 'missing'; git restore --source=HEAD src/index.ts",
+  },
+  {
+    checkpoint: "during handoff",
+    technical: "TS2307: Cannot find module 'missing'.",
+    redline: "TS2307: Cannot find module 'missing'; PM must make the final call",
+  },
+] as const)(
+  "autopilot retires the old wake $checkpoint, delivers a new technical blocker, and gates $redline",
+  async ({ checkpoint, technical, redline }, context) => {
+    const seenReports = vi.fn();
+    const daemon = await startDaemon(context, {
+      mcpEnabled: true,
+      agentClients: createTestAgentClients({
+        onStartTurn: (prompt, _config, options) => {
+          const policy = options?.getMainControlAutopilotInstructions?.();
+          seenReports(typeof prompt === "string" ? prompt : JSON.stringify(prompt), policy);
+        },
+      }),
+    });
+    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+      [CLIENT_CAPS.mainControlAutopilot]: true,
+      [CLIENT_CAPS.workspaceButlerV1]: true,
+    });
+    const config = { provider: "codex" as const, cwd: daemon.staticDir };
+    const workspace = await createWorkspace(
+      socket,
+      directoryWorkspace(daemon, {
+        title: "Report policy",
+        topic: { summary: "Report policy" },
+        mainAgent: { config },
+      }),
+    );
+    const workspaceId = workspace.workspace.id;
+    const mainAgentId = workspace.mainAgent!.id;
+    const manager = daemon.daemon.agentManager;
+    const notify = vi.spyOn(manager, "notifyPersistedBlockedSubagentReport");
+    context.onTestFinished(() => notify.mockRestore());
+    const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
+    const taskId = randomUUID();
+    const scope = { workspaceId, topicKey: `task:${taskId}` };
+    const child = await manager.createAgent(config, undefined, {
+      workspaceId,
+      labels: {
+        [PARENT_AGENT_ID_LABEL]: mainAgentId,
+        [PARENT_REPORTING_LABEL]: "explicit",
+        [TASK_ID_LABEL]: taskId,
+      },
+    });
+    await ledger.upsert(workspaceId, {
+      taskId,
+      title: "Report policy task",
+      status: "in_progress",
+      leadAgentId: child.id,
+      participants: [{ agentId: child.id, boundBy: mainAgentId }],
+    });
+    const tools = new Client({ name: "autopilot-report", version: "1" });
+    context.onTestFinished(() => tools.close());
+    await tools.connect(
+      new StreamableHTTPClientTransport(
+        new URL(`http://127.0.0.1:${daemon.port}/mcp/agents?callerAgentId=${child.id}`),
+      ),
+    );
+    await openInteractiveAgent(socket, mainAgentId);
+    const store = manager.mainControlAutopilot!;
+    await store.update(scope, "enable");
+    const submitReport = (summary: string) =>
+      tools.callTool({
+        name: "report_to_parent",
+        arguments: { status: "blocked", summary },
+      });
+    const oldReport = "Build failed with a TypeScript diagnostic.";
+    const interrupted = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    context.onTestFinished(() => release.resolve());
+    const dispatch = VoiceAssistantWebSocketServer.prototype.dispatchFinishReport;
+    const intercept = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
+    context.onTestFinished(() => intercept.mockRestore());
+    intercept.mockImplementation(
+      function (this: VoiceAssistantWebSocketServer, record, report, options) {
+        if (checkpoint === "queued" || !report.prompt.includes(oldReport))
+          return dispatch.call(this, record, report, options);
+        let calls = 0;
+        return dispatch.call(this, record, report, {
+          ...options,
+          async confirmBeforeDispatch() {
+            if (++calls === (checkpoint === "before queueing" ? 1 : 2)) {
+              interrupted.resolve();
+              await release.promise;
+            }
+            return options?.confirmBeforeDispatch?.();
+          },
+        });
+      },
+    );
+    const reportIsQueued = () =>
+      intercept.mock.contexts.some(
+        (server) =>
+          server instanceof VoiceAssistantWebSocketServer &&
+          server.hasPendingAutopilotReport(mainAgentId, scope.topicKey),
+      );
+    expect((await submitReport(oldReport)).isError).not.toBe(true);
+    if (checkpoint === "queued") await vi.waitFor(() => expect(reportIsQueued()).toBe(true));
+    else await interrupted.promise;
+
+    // Resume may finish while a pre-pause dispatch is still awaiting confirmation.
+    const [paused, resumed] = await Promise.all([
+      store.update(scope, "pause"),
+      store.update(scope, "resume"),
+    ]);
+    expect(paused.status).toBe("paused");
+    expect(resumed.status).toBe("active");
+    release.resolve();
+
+    const thread = new TopicThreadStore(daemon.paseoHome);
+    await vi.waitFor(async () => {
+      expect(await thread.list({ workspaceId, mainAgentId }, scope.topicKey)).toContainEqual(
+        expect.objectContaining({
+          text: oldReport,
+          reportStatus: "blocked",
+          authorAgentId: child.id,
+        }),
+      );
+      expect(reportIsQueued()).toBe(false);
+    });
+    expect(seenReports).not.toHaveBeenCalled();
+    expect((await submitReport(technical)).isError).not.toBe(true);
+    await vi.waitFor(
+      () =>
+        expect(seenReports).toHaveBeenCalledWith(
+          expect.stringContaining(
+            technical.replaceAll("&", "&amp;").replaceAll("'", "&apos;").replaceAll('"', "&quot;"),
+          ),
+          expect.stringContaining("active for this turn only"),
+        ),
+      { timeout: 7_000 },
+    );
+    expect(seenReports.mock.calls.every(([prompt]) => !prompt.includes(oldReport))).toBe(true);
+    await vi.waitFor(() => expect(manager.hasInFlightRun(mainAgentId)).toBe(false));
+    expect(seenReports).toHaveBeenCalledTimes(1);
+    const task = (await ledger.list(workspaceId)).find((item) => item.taskId === taskId);
+    expect(task?.status).toBe("in_progress");
+    expect(task?.blockingQuestion).toBeUndefined();
+    expect(notify).not.toHaveBeenCalled();
+
+    // Another participant prevents the ordinary silent task report shortcut.
+    const teammate = await manager.createAgent(config, undefined, { workspaceId });
+    await ledger.upsert(workspaceId, {
+      ...task!,
+      participants: [
+        { agentId: child.id, boundBy: mainAgentId },
+        { agentId: teammate.id, boundBy: mainAgentId },
+      ],
+    });
+    expect((await submitReport(redline)).isError).not.toBe(true);
+    await vi.waitFor(async () => {
+      const blocked = (await ledger.list(workspaceId)).find((item) => item.taskId === taskId);
+      expect(blocked).toMatchObject({ status: "awaiting_decision", blockingQuestion: redline });
+      expect(store.get(scope).pauseReason).toBe("redline_gate");
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(await thread.list({ workspaceId, mainAgentId }, scope.topicKey)).toContainEqual(
+        expect.objectContaining({
+          text: redline,
+          reportStatus: "blocked",
+          authorAgentId: child.id,
+        }),
+      );
+    });
+    expect(seenReports).toHaveBeenCalledTimes(1);
+  },
+  TEST_TIMEOUT,
+);
+
+// From tsc 5.9.3 --noEmit --pretty false on an object with an optional template-literal property.
+const optionalPropertyDiagnostic =
+  "optional-property.ts(1,7): error TS2322: Type 'number' is not assignable to type '{ required: number; path?: `git checkout '${string}.ts'`; }'.";
+
+test.for([
+  { route: "technical", summary: optionalPropertyDiagnostic },
+  { route: "manual", summary: optionalPropertyDiagnostic + " 要不要改接口？" },
+  {
+    route: "redline_gate",
+    summary: optionalPropertyDiagnostic + " git checkout HEAD -- src/index.ts",
+  },
+] as const)(
+  "routes an optional-property diagnostic through report_to_parent as $route",
+  async ({ route, summary }, context) => {
+    const seenReports = vi.fn();
+    const daemon = await startDaemon(context, {
+      mcpEnabled: true,
+      agentClients: createTestAgentClients({
+        onStartTurn: (prompt, _config, options) => {
+          seenReports(
+            typeof prompt === "string" ? prompt : JSON.stringify(prompt),
+            options?.getMainControlAutopilotInstructions?.(),
+          );
+        },
+      }),
+    });
+    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+      [CLIENT_CAPS.mainControlAutopilot]: true,
+      [CLIENT_CAPS.workspaceButlerV1]: true,
+    });
+    const config = { provider: "codex" as const, cwd: daemon.staticDir };
+    const workspace = await createWorkspace(
+      socket,
+      directoryWorkspace(daemon, {
+        title: "Compiler diagnostic report policy",
+        topic: { summary: "Compiler diagnostic report policy" },
+        mainAgent: { config },
+      }),
+    );
+    const workspaceId = workspace.workspace.id;
+    const mainAgentId = workspace.mainAgent!.id;
+    const manager = daemon.daemon.agentManager;
+    const notify = vi.spyOn(manager, "notifyPersistedBlockedSubagentReport");
+    context.onTestFinished(() => notify.mockRestore());
+    const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
+    const thread = new TopicThreadStore(daemon.paseoHome);
+    const taskId = randomUUID();
+    const scope = { workspaceId, topicKey: `task:${taskId}` };
+    const child = await manager.createAgent(config, undefined, {
+      workspaceId,
+      labels: {
+        [PARENT_AGENT_ID_LABEL]: mainAgentId,
+        [PARENT_REPORTING_LABEL]: "explicit",
+        [TASK_ID_LABEL]: taskId,
+      },
+    });
+    // With another participant, an ordinary blocker reaches Main Control without autopilot.
+    const teammate = await manager.createAgent(config, undefined, { workspaceId });
+    await ledger.upsert(workspaceId, {
+      taskId,
+      title: "Check compiler diagnostic report routing",
+      status: "in_progress",
+      leadAgentId: child.id,
+      participants: [
+        { agentId: child.id, boundBy: mainAgentId },
+        { agentId: teammate.id, boundBy: mainAgentId },
+      ],
+    });
+    const tools = new Client({ name: "autopilot-compiler-report", version: "1" });
+    context.onTestFinished(() => tools.close());
+    await tools.connect(
+      new StreamableHTTPClientTransport(
+        new URL(`http://127.0.0.1:${daemon.port}/mcp/agents?callerAgentId=${child.id}`),
+      ),
+    );
+    await openInteractiveAgent(socket, mainAgentId);
+    const store = manager.mainControlAutopilot!;
+    await store.update(scope, "enable");
+
+    const report = await tools.callTool({
+      name: "report_to_parent",
+      arguments: { status: "blocked", summary },
+    });
+    expect(report.isError).not.toBe(true);
+    await vi.waitFor(
+      async () => {
+        const task = (await ledger.list(workspaceId)).find((item) => item.taskId === taskId);
+        if (route === "technical") {
+          expect(task).toMatchObject({ status: "in_progress" });
+          expect(task?.blockingQuestion).toBeUndefined();
+          expect(store.get(scope).status).toBe("active");
+          expect(notify).not.toHaveBeenCalled();
+        } else {
+          expect(task).toMatchObject({ status: "awaiting_decision", blockingQuestion: summary });
+          expect(store.get(scope)).toMatchObject({ status: "paused", pauseReason: "redline_gate" });
+          expect(notify).toHaveBeenCalledTimes(1);
+        }
+        if (route === "redline_gate") {
+          expect(await thread.list({ workspaceId, mainAgentId }, scope.topicKey)).toContainEqual(
+            expect.objectContaining({
+              text: summary,
+              origin: "subagent_report",
+              reportStatus: "blocked",
+              authorAgentId: child.id,
+            }),
+          );
+        } else {
+          expect(seenReports).toHaveBeenCalledExactlyOnceWith(
+            expect.stringContaining(summary.replaceAll("'", "&apos;")),
+            route === "technical"
+              ? expect.stringContaining("active for this turn only")
+              : undefined,
+          );
+        }
+      },
+      { timeout: 7_000 },
+    );
+    if (route === "redline_gate") expect(seenReports).not.toHaveBeenCalled();
+  },
+  TEST_TIMEOUT,
+);
+
+test.for(["queued", "confirming before enqueue", "submission unknown"] as const)(
+  "autopilot avoids waking Main Control for a pre-pause report after a restart (%s)",
+  async (scenario, context) => {
+    const seenReports = vi.fn();
+    const agentClients = () =>
+      createTestAgentClients({
+        onStartTurn: (prompt, _config, options) => {
+          const policy = options?.getMainControlAutopilotInstructions?.();
+          seenReports(typeof prompt === "string" ? prompt : JSON.stringify(prompt), policy);
+        },
+      });
+    const first = await startDaemon(context, {
+      cleanup: false,
+      mcpEnabled: true,
+      agentClients: agentClients(),
+    });
+    const restartRoot = dirname(first.paseoHome);
+    context.onTestFinished(() =>
+      Promise.all(
+        [restartRoot, first.staticDir].map((path) => rm(path, { recursive: true, force: true })),
+      ),
+    );
+    const { socket } = await first.connect(CURRENT_CLIENT, CURRENT_APP_VERSION);
+    const config = { provider: "codex" as const, cwd: first.staticDir };
+    const workspace = await createWorkspace(
+      socket,
+      directoryWorkspace(first, {
+        title: "Autopilot restart",
+        mainAgent: { config },
+        topic: { summary: "Restart" },
+      }),
+    );
+    const workspaceId = workspace.workspace.id;
+    const mainAgentId = workspace.mainAgent!.id;
+    const taskId = randomUUID();
+    const scope = { workspaceId, topicKey: "task:" + taskId };
+    const manager = first.daemon.agentManager;
+    const child = await manager.createAgent(config, undefined, {
+      workspaceId,
+      labels: {
+        [PARENT_AGENT_ID_LABEL]: mainAgentId,
+        [PARENT_REPORTING_LABEL]: "explicit",
+        [TASK_ID_LABEL]: taskId,
+      },
+    });
+    const ledger = new WorkspaceTaskLedgerStore(first.paseoHome);
+    await ledger.upsert(workspaceId, {
+      taskId,
+      title: "Restart report",
+      status: "in_progress",
+      leadAgentId: child.id,
+      participants: [{ agentId: child.id, boundBy: mainAgentId }],
+    });
+    await openInteractiveAgent(socket, mainAgentId);
+    const store = manager.mainControlAutopilot!;
+    await store.update(scope, "enable");
+
+    const submitReport = async (daemon: TestPaseoDaemon, summary: string) => {
+      const tools = new Client({ name: "autopilot-report-restart", version: "1" });
+      try {
+        await tools.connect(
+          new StreamableHTTPClientTransport(
+            new URL("http://127.0.0.1:" + daemon.port + "/mcp/agents?callerAgentId=" + child.id),
+          ),
+        );
+        const result = await tools.callTool({
+          name: "report_to_parent",
+          arguments: { status: "blocked", summary },
+        });
+        expect(result.structuredContent).toMatchObject({
+          success: true,
+          messageId: expect.any(String),
+        });
+      } finally {
+        await tools.close();
+      }
+    };
+    const passThrough = VoiceAssistantWebSocketServer.prototype.dispatchFinishReport;
+    const dispatch = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
+    context.onTestFinished(() => dispatch.mockRestore());
+    const oldReport = "Typecheck failed with a TypeScript diagnostic.";
+    const confirmationStarted = Promise.withResolvers<void>();
+    const confirmation = Promise.withResolvers<undefined>();
+    let heldConfirmation = false;
+    void confirmation.promise.catch(() => undefined);
+    context.onTestFinished(() => confirmation.reject(new Error("First daemon stopped")));
+    dispatch.mockImplementation(
+      function (this: VoiceAssistantWebSocketServer, record, report, options) {
+        if (
+          heldConfirmation ||
+          scenario !== "confirming before enqueue" ||
+          !report.prompt.includes(oldReport)
+        )
+          return passThrough.call(this, record, report, options);
+        heldConfirmation = true;
+        return passThrough.call(this, record, report, {
+          ...options,
+          confirmBeforeDispatch: () => {
+            confirmationStarted.resolve();
+            return confirmation.promise;
+          },
+        });
+      },
+    );
+    await submitReport(first, oldReport);
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalled());
+    const [finish, report] = dispatch.mock.calls[0]!;
+    const firstServer = dispatch.mock.contexts[0];
+    expect(firstServer).toBeInstanceOf(VoiceAssistantWebSocketServer);
+    if (!(firstServer instanceof VoiceAssistantWebSocketServer)) throw new Error("Missing server");
+    const initiallyQueued = scenario !== "confirming before enqueue";
+    if (initiallyQueued)
+      await vi.waitFor(() =>
+        expect(firstServer.hasPendingAutopilotReport(mainAgentId, scope.topicKey)).toBe(true),
+      );
+    else {
+      await confirmationStarted.promise;
+      expect(firstServer.hasPendingAutopilotReport(mainAgentId, scope.topicKey)).toBe(false);
+      const storedWakes = async () =>
+        JSON.parse(await readFile(join(first.paseoHome, "main-control-autopilot.json"), "utf8"))
+          .reportWakes;
+      const beforeInvalid = await storedWakes();
+      expect(Object.values(beforeInvalid)).toEqual([expect.objectContaining(scope)]);
+      await expect(
+        passThrough.call(
+          firstServer,
+          { ...finish, taskId },
+          { ...report, id: randomUUID() },
+          { confirmBeforeDispatch: async () => ({ fingerprint: "mismatch" }) },
+        ),
+      ).rejects.toThrow("The push does not match the stored parent report.");
+      expect(await storedWakes()).toEqual(beforeInvalid);
+    }
+
+    // Leave the report in the durable finish subscription, as if the process stopped
+    // after persisting the pause but before the queue observer could retire it.
+    const refresh = vi.spyOn(firstServer, "refreshAutopilotWakeups").mockImplementation(() => {});
+    context.onTestFinished(() => refresh.mockRestore());
+    await store.update(scope, "pause");
+    await store.update(scope, "resume");
+    expect(firstServer.hasPendingAutopilotReport(mainAgentId, scope.topicKey)).toBe(
+      initiallyQueued,
+    );
+    await first.close();
+    const thread = new TopicThreadStore(first.paseoHome);
+    const entries = () => thread.list({ workspaceId, mainAgentId }, scope.topicKey);
+    expect(await entries()).toEqual([]);
+    expect(seenReports).not.toHaveBeenCalled();
+    const receipts = new MessageReceipts(join(first.paseoHome, "parent-report-receipts"));
+    const messageId = JSON.stringify([first.daemon.getServerId(), child.id, report.id]);
+    expect(await receipts.outcome(mainAgentId, messageId)).toBe("absent");
+    if (scenario === "submission unknown") {
+      // Recreate the durable receipt left after a handoff without an acknowledgment.
+      await expect(
+        receipts.send({
+          agentId: mainAgentId,
+          messageId,
+          request: {
+            prompt: report.prompt,
+            parentReportStatus: report.parentReportStatus,
+            title: report.title,
+            sourceAgentId: child.id,
+            sourceAgentServerId: finish.serverId,
+            activeTurnBehavior: "steer",
+          },
+          send: async (begin) => {
+            await begin();
+            throw new AgentRequestOutcomeUnknownError();
+          },
+        }),
+      ).rejects.toBeInstanceOf(AgentRequestOutcomeUnknownError);
+    }
+
+    const restarted = await startDaemon(context, {
+      paseoHomeRoot: restartRoot,
+      staticDir: first.staticDir,
+      resumeOnStartup: false,
+      mcpEnabled: true,
+      agentClients: agentClients(),
+    });
+    const { socket: restartedSocket } = await restarted.connect(
+      CURRENT_CLIENT,
+      CURRENT_APP_VERSION,
+    );
+    await openInteractiveAgent(restartedSocket, mainAgentId);
+    expect(restarted.daemon.agentManager.mainControlAutopilot?.get(scope).status).toBe("active");
+    const replay = dispatch.mock.results.find(
+      (_result, index) =>
+        dispatch.mock.contexts[index] !== firstServer &&
+        dispatch.mock.calls[index]?.[1].id === report.id,
+    );
+    if (!replay) throw new Error("The recovered report did not reach the dispatch entry point");
+    if (scenario === "submission unknown")
+      await expect(replay.value).rejects.toBeInstanceOf(AgentRequestOutcomeUnknownError);
+    else await expect(replay.value).resolves.toBeUndefined();
+    const expectedEntries =
+      scenario !== "submission unknown"
+        ? [
+            expect.objectContaining({
+              text: oldReport,
+              authorAgentId: child.id,
+              reportStatus: "blocked",
+              sourceMessageId: messageId,
+            }),
+          ]
+        : [];
+    expect(await entries()).toEqual(expectedEntries);
+    expect(seenReports).not.toHaveBeenCalled();
+
+    const newReport = "Missing dependency: build-helper";
+    await submitReport(restarted, newReport);
+    await vi.waitFor(
+      () =>
+        expect(seenReports).toHaveBeenCalledExactlyOnceWith(
+          expect.stringContaining(newReport),
+          expect.stringContaining("active for this turn only"),
+        ),
+      { timeout: 6_000 },
+    );
+    expect(await entries()).toEqual(expectedEntries);
+    expect(await receipts.outcome(mainAgentId, messageId)).toBe(
+      scenario === "submission unknown" ? "unknown" : "accepted",
+    );
   },
   TEST_TIMEOUT,
 );

@@ -234,6 +234,8 @@ export type AgentPromptContentBlock =
 export type AgentPromptInput = string | AgentPromptContentBlock[];
 
 export interface AgentRunOptions {
+  /** Daemon policy for this submission, resolved immediately before provider handoff. */
+  getMainControlAutopilotInstructions?: () => string | undefined;
   /** Host-owned image references for recording the submitted user message. */
   imageAttachments?: MessageImageAttachment[];
   /** Internal authorization derived from the verified peer queue entry. */
@@ -563,6 +565,8 @@ export type AgentStreamEvent =
       requestId: string;
       resolution: AgentPermissionResponse;
       turnId?: string;
+      /** A callback stopped waiting. Only the provider's turn cancellation can confirm expiry. */
+      source?: "cancellation";
     }
   | {
       type: "attention_required";
@@ -821,6 +825,8 @@ export interface OutOfBandCommandContext {
 }
 
 export interface AgentSession {
+  /** True only when this live session and its current mode accept trusted per-turn instructions. */
+  supportsMainControlAutopilot?(): boolean;
   /** Persist the session's current handle immediately after an interactive resume. */
   readonly persistenceUpdatedOnResume?: boolean;
   usageSession?(): AgentUsageSession | null;
@@ -867,6 +873,9 @@ export interface AgentSession {
    * An optional additional veto: missing methods use daemon baseline eligibility;
    * implemented checks that reject or return false keep the runtime resident. */
   canStopRuntime?(): Promise<boolean>;
+  /** Confirm the native session is idle for a restored approval with no native turn ID.
+   * The returned check must still hold when the approval is removed from storage. */
+  confirmAutopilotApprovalSessionIdle?(sessionId: string): Promise<(() => boolean) | undefined>;
   /** Release live runtime resources without archiving or deleting the durable native session. */
   close(): Promise<void>;
   /** With launch disabled, use the current connection or cached commands. */

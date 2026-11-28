@@ -62,6 +62,7 @@ interface OpenCodeSessionBinding {
   /** Prepares a descendant session before its first model request. */
   adoptDescendant?: (sessionId: string) => Promise<void>;
   toolApproval?: { resource: string; tools: readonly string[] };
+  currentAutopilot?: () => { turnId: string; instructions: string } | undefined;
 }
 
 export function createOpenCodeBridgeToolApproval(
@@ -141,6 +142,7 @@ export class OpenCodeBridge {
       env: { ...input.env },
       ...(input.tools ? { tools: input.tools } : {}),
       toolApproval: input.toolApproval,
+      currentAutopilot: input.currentAutopilot,
       ...(input.mcp ? { mcp: input.mcp } : {}),
       ...(input.adoptDescendant ? { adoptDescendant: input.adoptDescendant } : {}),
     };
@@ -512,6 +514,7 @@ function sessionContext(binding: OpenCodeSessionBinding, withTools: boolean) {
     tools: [...(binding.tools?.tools.keys() ?? [])],
     mcpTools: binding.mcp?.tools ?? [],
     mcpInstructions: binding.mcp?.instructions,
+    autopilot: binding.currentAutopilot?.(),
   };
 }
 

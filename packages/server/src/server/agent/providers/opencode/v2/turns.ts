@@ -81,6 +81,7 @@ interface Turn {
   accepted: boolean;
   startError?: Error;
   requestDenied: boolean;
+  autopilotInstructions?: string;
 }
 
 export class SessionTurns {
@@ -102,6 +103,12 @@ export class SessionTurns {
   }
   get hasStructuredOutput() {
     return Boolean(this.turn?.output);
+  }
+  currentAutopilot() {
+    const turn = this.turn;
+    return turn?.autopilotInstructions
+      ? { turnId: turn.id, instructions: turn.autopilotInstructions }
+      : undefined;
   }
   fail(error: Error) {
     const turn = this.turn;
@@ -308,6 +315,7 @@ export class SessionTurns {
       );
       return;
     }
+    const metadata = this.promptMetadata(turn, options);
     await awaitPromptSubmission(
       this.options.client().session.prompt(
         {
@@ -319,14 +327,19 @@ export class SessionTurns {
                 text: command?.[2] ?? `Use the ${selected.name} skill.`,
               }
             : {}),
-          metadata: {
-            ...(options.clientMessageId ? { paseoClientMessageId: options.clientMessageId } : {}),
-            ...(turn.output ? { paseoOutputSchema: turn.output.schema } : {}),
-          },
+          metadata,
         },
         request,
       ),
     );
+  }
+  private promptMetadata(turn: Turn, options: AgentRunOptions) {
+    turn.autopilotInstructions = options.getMainControlAutopilotInstructions?.();
+    return {
+      ...(options.clientMessageId ? { paseoClientMessageId: options.clientMessageId } : {}),
+      ...(turn.output ? { paseoOutputSchema: turn.output.schema } : {}),
+      ...(turn.autopilotInstructions ? { paseoAutopilotTurnId: turn.id } : {}),
+    };
   }
   private assertStartCurrent(turn: Turn) {
     if (turn.startError) throw turn.startError;

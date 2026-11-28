@@ -4175,7 +4175,8 @@ export class CodexAppServerAgentSession implements AgentSession {
   private pendingPermissions = new Map<string, AgentPermissionRequest>();
   private mcpElicitationPermissionIds = new Map<number, string>();
   private pendingPermissionHandlers = new Map<string, CodexPendingPermissionHandler>();
-  private resolvedPermissionRequests = new Set<string>();
+  private readonly approvalTurns = new WeakMap<AgentPermissionRequest, string | null>();
+  private readonly approvalsAwaitingTurn = new WeakSet<AgentPermissionRequest>();
   private pendingAgentMessages = new Map<string, string>();
   private pendingRootAgentMessageIds = new Set<string>();
   private discardedRootAgentMessageIds = new Set<string>();
@@ -5307,6 +5308,37 @@ export class CodexAppServerAgentSession implements AgentSession {
     return threadId;
   }
 
+  private applyAutopilotInstructions(
+    params: Record<string, unknown>,
+    getInstructions: AgentRunOptions["getMainControlAutopilotInstructions"],
+  ): void {
+    const collaborationMode = this.resolvedCollaborationMode;
+    if (collaborationMode && this.supportsMainControlAutopilot()) {
+      const base = collaborationMode.settings.developer_instructions;
+      const policy = getInstructions?.();
+      if (policy) {
+        params.collaborationMode = {
+          mode: collaborationMode.mode,
+          settings: {
+            ...collaborationMode.settings,
+            developer_instructions:
+              typeof base === "string" && base ? `${base}\n\n${policy}` : policy,
+          },
+        };
+      }
+    }
+  }
+
+  supportsMainControlAutopilot(): boolean {
+    const mode = this.resolvedCollaborationMode;
+    // Null asks Codex for its built-in plan restrictions.
+    return (
+      !!mode &&
+      (!this.planModeEnabled || typeof mode.settings.developer_instructions === "string") &&
+      (mode.mode !== "plan" || typeof mode.settings.developer_instructions === "string")
+    );
+  }
+
   private async submitProviderTurn(
     client: CodexAppServerClient,
     params: Record<string, unknown>,
@@ -5319,6 +5351,8 @@ export class CodexAppServerAgentSession implements AgentSession {
     await options?.beforeProviderDispatch?.();
     if (peerThreadId) await this.verifyFreshReadOnlyPeerTurn(client, peerThreadId, false);
     this.assertTurnStartAllowed(pendingStart, options);
+    if (!peerThreadId)
+      this.applyAutopilotInstructions(params, options?.getMainControlAutopilotInstructions);
     if (peerThreadId) options?.onPeerPromptSubmitting?.();
     try {
       if (peerThreadId) this.restoreNormalTurnPolicy = true;
@@ -5891,7 +5925,6 @@ export class CodexAppServerAgentSession implements AgentSession {
 
     this.pendingPermissionHandlers.delete(requestId);
     this.pendingPermissions.delete(requestId);
-    this.resolvedPermissionRequests.add(requestId);
 
     if (response.behavior === "deny" && pendingRequest?.kind === "tool") {
       this.emitDeniedToolCallTimelineEvent({ requestId, response, pendingRequest });
@@ -5902,6 +5935,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       provider: CODEX_PROVIDER,
       requestId,
       resolution: response,
+      turnId: this.approvalTurnId(pendingRequest),
     });
 
     if (pending.kind === "command") {
@@ -6041,15 +6075,16 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private resolvePlanPermission(requestId: string, resolution: AgentPermissionResponse): void {
+    const turnId = this.approvalTurnId(this.pendingPermissions.get(requestId));
     this.recordPlanOutcome(requestId, resolution.behavior === "allow" ? "approved" : "rejected");
     this.pendingPermissionHandlers.delete(requestId);
     this.pendingPermissions.delete(requestId);
-    this.resolvedPermissionRequests.add(requestId);
     this.emitEvent({
       type: "permission_resolved",
       provider: CODEX_PROVIDER,
       requestId,
       resolution,
+      turnId,
     });
   }
 
@@ -6304,6 +6339,72 @@ export class CodexAppServerAgentSession implements AgentSession {
     return !this.client.hasPendingRequests();
   }
 
+  async confirmAutopilotSessionIdle(): Promise<boolean> {
+    const { client, currentThreadId: threadId } = this;
+    if (!client || !threadId) return false;
+    const canInspect = () =>
+      !this.closed &&
+      this.connectionState === "connected" &&
+      this.client === client &&
+      this.currentThreadId === threadId &&
+      !this.activeForegroundTurnId &&
+      !this.currentTurnId &&
+      !this.pendingForegroundStart;
+    if (!canInspect()) return false;
+    const result = await client.request("thread/read", { threadId, includeTurns: false }, 10_000);
+    await this.pendingNotifications;
+    const thread = toObjectRecord(toObjectRecord(result)?.thread);
+    return (
+      canInspect() && thread?.id === threadId && toObjectRecord(thread.status)?.type === "idle"
+    );
+  }
+
+  getAutopilotTurnIdentity(
+    turnId: string,
+  ): { providerSessionId: string; turnId: string } | undefined {
+    const providerSessionId = this.savedCurrentThreadId();
+    const nativeTurnId = this.currentTurnId;
+    if (!providerSessionId || !nativeTurnId || this.activeForegroundTurnId !== turnId)
+      return undefined;
+    return { providerSessionId, turnId: nativeTurnId };
+  }
+
+  async confirmAutopilotTurnsEnded(turnIds: readonly string[]): Promise<ReadonlySet<string>> {
+    const { client, currentThreadId: threadId } = this;
+    if (!client || !threadId || this.connectionState !== "connected") return new Set();
+    const result = await client.request("thread/read", { threadId, includeTurns: true }, 10_000);
+    await this.pendingNotifications;
+    const thread = toObjectRecord(toObjectRecord(result)?.thread);
+    if (
+      this.closed ||
+      this.client !== client ||
+      this.currentThreadId !== threadId ||
+      this.connectionState !== "connected" ||
+      thread?.id !== threadId
+    )
+      return new Set();
+    const turns = Array.isArray(thread.turns) ? thread.turns.map(toObjectRecord) : [];
+    return new Set(
+      turnIds.filter((turnId) => {
+        if (turnId === this.currentTurnId) return false;
+        const matches = turns.filter((turn) => turn?.id === turnId);
+        if (!matches.length) {
+          return (
+            toObjectRecord(thread.status)?.type === "idle" &&
+            !this.currentTurnId &&
+            !this.activeForegroundTurnId &&
+            !this.pendingForegroundStart
+          );
+        }
+        const status = matches[0]?.status;
+        return (
+          matches.length === 1 &&
+          (status === "completed" || status === "failed" || status === "interrupted")
+        );
+      }),
+    );
+  }
+
   // Remember which turn started a command, so an interrupt ends that turn's commands and
   // no other turn's. Only the root thread's: a subagent's commands live on its own thread.
   // A command that starts after its turn's interrupt was accepted is ended as soon as it
@@ -6466,7 +6567,6 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.pendingPermissions.delete(requestId);
     }
     this.mcpElicitationPermissionIds.clear();
-    this.resolvedPermissionRequests.clear();
   }
 
   private async disposeClient(): Promise<void> {
@@ -6847,8 +6947,43 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.notifySubscribers(event);
   }
 
+  private approvalTurnId(request: AgentPermissionRequest | null | undefined): string | undefined {
+    if (!request) return undefined;
+    if (this.approvalTurns.has(request)) return this.approvalTurns.get(request) ?? undefined;
+    const { metadata } = request;
+    if (metadata?.scope === "workspace" || metadata?.turnId === null) return undefined;
+    if (typeof metadata?.threadId === "string" && metadata.threadId !== this.currentThreadId)
+      return undefined;
+    if (typeof metadata?.turnId !== "string") return this.activeForegroundTurnId ?? undefined;
+    return metadata.turnId === this.currentTurnId
+      ? (this.activeForegroundTurnId ?? metadata.turnId)
+      : metadata.turnId;
+  }
+
+  getAutopilotPermissionTurnId(request: AgentPermissionRequest): string | undefined {
+    return this.approvalsAwaitingTurn.has(request) ? undefined : this.approvalTurnId(request);
+  }
+
   private notifySubscribers(event: AgentStreamEvent): void {
-    const turnId = getAgentStreamEventTurnId(event) ?? this.activeForegroundTurnId;
+    let turnId = getAgentStreamEventTurnId(event);
+    if (!turnId && event.type === "permission_requested") {
+      const { metadata } = event.request;
+      if (
+        metadata?.scope !== "workspace" &&
+        typeof metadata?.turnId === "string" &&
+        metadata.threadId === this.currentThreadId &&
+        this.pendingForegroundTurnIdentification &&
+        this.currentTurnId !== metadata.turnId
+      ) {
+        // Keep the provider callback pending until its native turn can be attributed.
+        this.approvalsAwaitingTurn.add(event.request);
+        return;
+      }
+      turnId = this.approvalTurnId(event.request);
+      this.approvalTurns.set(event.request, turnId ?? null);
+    } else if (!turnId && event.type !== "permission_resolved") {
+      turnId = this.activeForegroundTurnId ?? undefined;
+    }
     const tagged = turnId ? { ...event, turnId } : event;
     if (this.startupEvents) {
       this.startupEvents.push(tagged);
@@ -6905,6 +7040,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         if (!pending) {
           return;
         }
+        const request = this.pendingPermissions.get(requestId);
         this.pendingPermissions.delete(requestId);
         this.pendingPermissionHandlers.delete(requestId);
         pending.resolve({ action: "cancel", content: null, _meta: null });
@@ -6913,6 +7049,7 @@ export class CodexAppServerAgentSession implements AgentSession {
           provider: CODEX_PROVIDER,
           requestId,
           resolution: { behavior: "deny", interrupt: true },
+          turnId: this.approvalTurnId(request),
         });
       }
       return;
@@ -7672,7 +7809,21 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.pendingForegroundTurnIdentification = null;
     }
     this.resetTurnTrackingState();
-    this.emitEvent({ type: "turn_started", provider: CODEX_PROVIDER });
+    this.emitEvent({
+      type: "turn_started",
+      provider: CODEX_PROVIDER,
+      turnId: this.activeForegroundTurnId ?? parsed.turnId,
+    });
+    for (const request of this.getPendingPermissions()) {
+      if (
+        !this.approvalsAwaitingTurn.has(request) ||
+        request.metadata?.threadId !== this.currentThreadId ||
+        request.metadata?.turnId !== parsed.turnId
+      )
+        continue;
+      this.approvalsAwaitingTurn.delete(request);
+      this.emitEvent({ type: "permission_requested", provider: CODEX_PROVIDER, request });
+    }
   }
 
   // Codex has written the rollout by the time it announces a thread's turn, including a
@@ -7701,6 +7852,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.emitSubAgentActivityUpdate(subAgentCallId, status);
       return;
     }
+    const turnId = this.activeForegroundTurnId ?? this.currentTurnId ?? undefined;
     this.completePendingRootCompactions();
     // What a turn that was not interrupted leaves running, it left on purpose; no later
     // interrupt may end it.
@@ -7711,11 +7863,16 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.retractPendingRootAssistantMessages();
       const error = parsed.errorMessage ?? "Codex turn failed";
       this.settleStreamRetry({ status: "failed", error });
-      this.emitEvent({ type: "turn_failed", provider: CODEX_PROVIDER, error });
+      this.emitEvent({ type: "turn_failed", provider: CODEX_PROVIDER, error, turnId });
     } else if (parsed.status === "interrupted") {
       this.settleStreamRetry({ status: "canceled" });
       this.dismissInterruptedAsyncQuestions();
-      this.emitEvent({ type: "turn_canceled", provider: CODEX_PROVIDER, reason: "interrupted" });
+      this.emitEvent({
+        type: "turn_canceled",
+        provider: CODEX_PROVIDER,
+        reason: "interrupted",
+        turnId,
+      });
     } else {
       this.settleStreamRetry({ status: "completed" });
       if (this.planModeEnabled && this.latestPlanResult?.text) {
@@ -7725,6 +7882,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         type: "turn_completed",
         provider: CODEX_PROVIDER,
         usage: this.latestUsage,
+        turnId,
       });
     }
     this.activeForegroundTurnId = null;

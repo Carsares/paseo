@@ -14,6 +14,12 @@ export type { PaseoHostActions } from "./hosts/index.js";
 export type { HostAdd, HostUpdate, HostSummary, HostDirectory } from "@getpaseo/protocol/hosts";
 import type { OwnedSubscription } from "./connection/index.js";
 export type { OwnedSubscription, SubscriptionObserver } from "./connection/index.js";
+export type {
+  MainControlAutopilotAction,
+  MainControlAutopilotPauseReason,
+  MainControlAutopilotScope,
+  MainControlAutopilotState,
+} from "@getpaseo/protocol/messages";
 import type { DaemonClientConfig } from "./daemon-client.js";
 export type {
   TopicControlPermissionAddress,

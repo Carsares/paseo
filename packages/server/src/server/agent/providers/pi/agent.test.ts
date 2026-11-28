@@ -332,6 +332,29 @@ async function createSession(
   return { pi, session, events };
 }
 
+test("applies automatic advancement only to the matching Pi foreground prompt", async () => {
+  const { pi, session } = await createSession();
+  onTestFinished(() => session.close());
+  const extensionPath = pi.recordedLaunches[0]?.extensionPaths?.[0];
+  if (!extensionPath) throw new Error("Paseo extension was not loaded");
+  const listeners = await loadPaseoExtensionListeners(extensionPath);
+  const beforeStart = listeners.get("before_agent_start")!;
+  const runtime = pi.latestSession();
+  const original = runtime.prompt.bind(runtime);
+  vi.spyOn(runtime, "prompt").mockImplementationOnce(async (message, images) => {
+    expect(message).toBe("Check the build");
+    await expect(beforeStart({ prompt: message, systemPrompt: "Base" })).resolves.toEqual({
+      systemPrompt: "Base\n\nContinue the task",
+    });
+    await expect(beforeStart({ prompt: message, systemPrompt: "Base" })).resolves.toBeUndefined();
+    return original(message, images);
+  });
+  await session.startTurn("Check the build", {
+    waitForProviderPrompt: true,
+    getMainControlAutopilotInstructions: () => "Continue the task",
+  });
+});
+
 test.each(["accept", "reject", "ordinary"] as const)(
   "Pi prompt acknowledgement controls only confirmed starts (%s)",
   async (scenario) => {

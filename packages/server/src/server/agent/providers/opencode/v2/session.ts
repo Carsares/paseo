@@ -66,6 +66,9 @@ export interface OpenCodeV2SessionOptions {
 }
 
 export class OpenCodeV2Session implements AgentSession {
+  supportsMainControlAutopilot(): boolean {
+    return !this.historyOnly && this.requiresPaseoPlugin;
+  }
   readonly provider = "opencode";
   readonly capabilities = V2_CAPABILITIES;
   private readonly listeners = new Set<(event: AgentStreamEvent) => void>();
@@ -184,6 +187,9 @@ export class OpenCodeV2Session implements AgentSession {
   }
   get id() {
     return this.info.id;
+  }
+  currentAutopilot() {
+    return this.turns.currentAutopilot();
   }
   get controls() {
     return controls;
@@ -513,7 +519,12 @@ export class OpenCodeV2Session implements AgentSession {
   async startTurn(prompt: AgentPromptInput, options?: AgentRunOptions) {
     await this.reconnectIfExited();
     await this.connection.bindSession(this.id, this.config.cwd);
-    return this.turns.startTurn(prompt, options);
+    return this.turns.startTurn(
+      prompt,
+      this.requiresPaseoPlugin
+        ? options
+        : { ...options, getMainControlAutopilotInstructions: undefined },
+    );
   }
   steerActiveTurn(prompt: AgentPromptInput, options: SteerActiveTurnOptions): Promise<SteerResult> {
     return this.turns.steerActiveTurn(prompt, options);

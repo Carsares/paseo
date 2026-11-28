@@ -1002,6 +1002,10 @@ test("dispatches the registered image to the agent and does not resend an accept
         { type: "image", mimeType: "image/png", data: pngData },
       ],
       expect.anything(),
+      expect.objectContaining({
+        clientMessageId: followup.clientMessageId,
+        imageAttachments,
+      }),
     );
     await router.close();
     const [accepted] = await store.list(followup);

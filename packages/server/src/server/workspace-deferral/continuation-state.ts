@@ -6,6 +6,14 @@ export const AgentLimitContinuationSchema = z.object({
   workspaceId: z.string(),
   workspaceRevision: z.string(),
   turnId: z.string(),
+  topic: z
+    .object({
+      topicKey: z.string(),
+      taskId: z.string().optional(),
+      rootMessageId: z.string().optional(),
+    })
+    .optional(),
+  autopilotGeneration: z.number().int().nonnegative().optional(),
   fingerprint: z.string(),
   messageId: z.string(),
   runAt: z.iso.datetime(),

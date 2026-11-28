@@ -139,6 +139,9 @@ import type {
   WorkspaceTopicReadGetStateRequest,
   WorkspaceTopicReadMarkRequest,
   WorkspaceTopicReadMarkAllRequest,
+  MainControlAutopilotAction,
+  MainControlAutopilotScope,
+  MainControlAutopilotState,
   WorkspaceTodoListRequest,
   WorkspaceTodoUpsertRequest,
   WorkspaceTodoSetStatusRequest,
@@ -1284,6 +1287,7 @@ type WorkbenchFeature =
   | "workspaceTopicThreads"
   | "workspaceTopicReadState"
   | "workspaceTodos"
+  | "mainControlAutopilot"
   | "workspaceButlerV1"
   | "workspaceTopicReplyRetry"
   | "checkoutGitStagingV1"
@@ -3197,6 +3201,8 @@ export class DaemonClient {
       message,
       async (query, accept) => {
         resetSource = false;
+        if (query.type === "main_control.autopilot.subscribe.request")
+          this.requireWorkbenchFeature("mainControlAutopilot");
         if (query.type === "workspace.setup.subscribe.request")
           this.requireWorkspaceSetupObservation();
         if (query.type === "plugin.rpc.subscribe.request") this.requirePluginSubscriptions();
@@ -6647,6 +6653,48 @@ export class DaemonClient {
     return this.sendNamespacedCorrelatedSessionRequest<"workspace.topic.decide.response">({
       message: { ...input, type: "workspace.topic.decide.request" },
     });
+  }
+
+  async getMainControlAutopilot(
+    input: MainControlAutopilotScope,
+  ): Promise<MainControlAutopilotState> {
+    this.requireWorkbenchFeature("mainControlAutopilot");
+    const { state, error } =
+      await this.sendNamespacedCorrelatedSessionRequest<"main_control.get_autopilot.response">({
+        message: { ...input, type: "main_control.get_autopilot.request" },
+      });
+    if (error || !state) throw new Error(error ?? "Missing autopilot state.");
+    return state;
+  }
+
+  async updateMainControlAutopilot(
+    input: MainControlAutopilotScope & { action: MainControlAutopilotAction },
+  ): Promise<MainControlAutopilotState> {
+    this.requireWorkbenchFeature("mainControlAutopilot");
+    const { state, error } =
+      await this.sendNamespacedCorrelatedSessionRequest<"main_control.update_autopilot.response">({
+        message: { ...input, type: "main_control.update_autopilot.request" },
+      });
+    if (error || !state) throw new Error(error ?? "Missing autopilot state.");
+    return state;
+  }
+
+  onMainControlAutopilotChanged(listener: (state: MainControlAutopilotState) => void): () => void {
+    const subscription = this.observe("main_control.autopilot.subscribe.response", {
+      type: "main_control.autopilot.subscribe.request",
+    });
+    subscription.subscribe({
+      snapshot: () => {},
+      update: (message) => {
+        if (message.type !== "main_control.autopilot.changed") return;
+        const { subscriptionId: _subscriptionId, ...state } = message.payload;
+        listener(state);
+      },
+    });
+    void subscription.ready.catch(() => {});
+    return () => {
+      void subscription.release().catch(() => {});
+    };
   }
 
   getWorkspaceTopicReadState(input: Omit<WorkspaceTopicReadGetStateRequest, "type" | "requestId">) {

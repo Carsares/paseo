@@ -1002,6 +1002,7 @@ export function extractUserMessageText(content: unknown): string | null {
 
 interface PendingPermission {
   request: AgentPermissionRequest;
+  turnId?: string;
   resolve: (result: PermissionResult) => void;
   reject: (error: Error) => void;
   cleanup?: () => void;
@@ -2572,6 +2573,9 @@ class ClaudeContextUsageState {
 }
 
 class ClaudeAgentSession implements AgentSession {
+  supportsMainControlAutopilot(): boolean {
+    return true;
+  }
   readonly provider = "claude" as const;
   readonly capabilities = CLAUDE_CAPABILITIES;
 
@@ -2597,6 +2601,18 @@ class ClaudeAgentSession implements AgentSession {
   private input: AsyncMessageInput<SDKUserMessage> | null = null;
   /** The exact SDK query/input pair that owns the current foreground turn. */
   private activeForegroundQuery: Query | null = null;
+  private autopilotInstructions: { turnId: string; instructions: string } | null = null;
+  private readonly injectAutopilotInstructions: HookCallback = async () => {
+    const policy = this.autopilotInstructions;
+    if (!policy || this.activeForegroundTurnId !== policy.turnId) return {};
+    this.autopilotInstructions = null;
+    return {
+      hookSpecificOutput: {
+        hookEventName: "UserPromptSubmit",
+        additionalContext: policy.instructions,
+      },
+    };
+  };
   private activeForegroundInput: AsyncMessageInput<SDKUserMessage> | null = null;
   /**
    * Messages pushed into the live SDK input (steers, and a foreground turn's own prompt) whose
@@ -2673,6 +2689,7 @@ class ClaudeAgentSession implements AgentSession {
   // Readiness never rejects; history/rebind failures are logged at their owning boundary.
   private historyReady: Promise<void> | null = null;
   private historySessionId: string | null = null;
+  private idleHistorySessionId: string | null = null;
   private replayingHistory = false;
   private turnState: TurnState = "idle";
   private readonly turnNamespace = randomUUID();
@@ -2890,26 +2907,21 @@ class ClaudeAgentSession implements AgentSession {
       // mainTurnInFlight after Claude started it, so the message's own lifecycle counts too.
       const claudeStartedTurn =
         this.mainTurnInFlight ||
+        [...this.pendingPermissions.values()].some((pending) => pending.turnId === turnId) ||
         (sdkUserMessageId !== null && !this.unstartedMessageUuids.has(sdkUserMessageId));
       const finish = () => {
         if (this.cancelCurrentTurn !== requestCancel) return;
         cancelIssued = true;
         this.cancelCurrentTurn = null;
-        this.rejectAllPendingPermissions(new Error("Permission request canceled"));
+        this.rejectAllPendingPermissions(new Error("Permission request canceled"), turnId);
         this.finishForegroundTurn({
           type: "turn_canceled",
           provider: "claude",
           reason: "Interrupted",
         });
       };
-      if (assertCurrent) {
-        // Publishing cancellation first would remove the run used to authorize the SDK interrupt.
-        return this.interruptActiveTurn(claudeStartedTurn, assertCurrent).then(finish);
-      }
-      finish();
-      void this.interruptActiveTurn(claudeStartedTurn).catch((error) => {
-        this.logger.warn({ err: error }, "Failed to interrupt during cancel");
-      });
+      // Leave approvals pending until the SDK confirms the interruption.
+      return this.interruptActiveTurn(claudeStartedTurn, assertCurrent).then(finish);
     };
     this.cancelCurrentTurn = requestCancel;
 
@@ -2951,6 +2963,10 @@ class ClaudeAgentSession implements AgentSession {
       if (!input) {
         throw new Error("Claude session input stream not initialized");
       }
+      const setAutopilotPolicy = () => {
+        const instructions = options?.getMainControlAutopilotInstructions?.();
+        this.autopilotInstructions = instructions ? { turnId, instructions } : null;
+      };
       this.activeForegroundQuery = this.query;
       this.activeForegroundInput = input;
       this.startQueryPump();
@@ -2969,6 +2985,7 @@ class ClaudeAgentSession implements AgentSession {
           turnId,
           assertAllowed: () => {
             assertCurrent();
+            setAutopilotPolicy();
             this.runtimeSafety.notePromptSent();
           },
           onWithdrawn: () => {
@@ -2976,6 +2993,7 @@ class ClaudeAgentSession implements AgentSession {
           },
         });
       } else {
+        setAutopilotPolicy();
         this.runtimeSafety.notePromptSent();
         input.push(sdkMessage);
       }
@@ -3131,22 +3149,12 @@ class ClaudeAgentSession implements AgentSession {
       return this.cancelCurrentTurn(assertCurrent);
     }
 
-    if (assertCurrent) {
-      const turn = this.autonomousTurn;
-      await this.interruptActiveTurn(this.mainTurnInFlight, assertCurrent);
-      if (turn && this.autonomousTurn === turn) {
-        this.flushPendingToolCalls();
-        this.completeAutonomousTurn();
-      }
-      return;
-    }
-
-    if (this.autonomousTurn) {
+    const turn = this.autonomousTurn;
+    await this.interruptActiveTurn(this.mainTurnInFlight, assertCurrent);
+    if (turn && this.autonomousTurn === turn) {
       this.flushPendingToolCalls();
       this.completeAutonomousTurn();
     }
-
-    await this.interruptActiveTurn();
   }
 
   async *streamHistory(): AsyncGenerator<AgentStreamEvent> {
@@ -3553,6 +3561,24 @@ class ClaudeAgentSession implements AgentSession {
   }
 
   async canStopRuntime(): Promise<boolean> {
+    return this.isRuntimeIdle();
+  }
+
+  async confirmAutopilotApprovalSessionIdle(
+    sessionId: string,
+  ): Promise<(() => boolean) | undefined> {
+    await this.ensureHistoryReady();
+    const check = () =>
+      this.idleHistorySessionId === sessionId &&
+      this.claudeSessionId === sessionId &&
+      !this.closed &&
+      !this.query &&
+      !this.queryStarting &&
+      this.isRuntimeIdle();
+    return check() ? check : undefined;
+  }
+
+  private isRuntimeIdle(): boolean {
     return (
       !this.activeForegroundTurnId &&
       !this.autonomousTurn &&
@@ -4119,6 +4145,7 @@ class ClaudeAgentSession implements AgentSession {
     this.logger.debug({ options: summarizeClaudeOptionsForLog(options) }, "claude query");
     this.input = input;
     this.runtimeSafety.reset();
+    this.idleHistorySessionId = null;
     this.dispatchEvents([{ type: "background_work", provider: "claude", items: null }]);
     // A fresh Claude process has no turn of its own in flight.
     this.mainTurnInFlight = false;
@@ -4339,7 +4366,11 @@ class ClaudeAgentSession implements AgentSession {
       // subagents keep running. Without this declaration an interrupt kills every one of them.
       // Claude stops a helper itself with its TaskStop tool.
       perTaskStopAffordance: true,
-      hooks: { ...this.buildSubagentEffortHooks(), Stop: [{ hooks: [this.observeStopHook] }] },
+      hooks: {
+        ...this.buildSubagentEffortHooks(),
+        Stop: [{ hooks: [this.observeStopHook] }],
+        UserPromptSubmit: [{ hooks: [this.injectAutopilotInstructions] }],
+      },
       ...(this.persistSession === undefined ? {} : { persistSession: this.persistSession }),
       env: sdkEnv,
     };
@@ -5175,7 +5206,11 @@ class ClaudeAgentSession implements AgentSession {
     assertCurrent?: () => void,
   ): Promise<void> {
     const queryToInterrupt = this.query;
+    const sessionId = this.claudeSessionId;
     if (!queryToInterrupt || typeof queryToInterrupt.interrupt !== "function") {
+      if (this.pendingPermissions.size > 0) {
+        throw new Error("Claude has pending approvals but no SDK interrupt is available");
+      }
       this.logger.trace(
         {
           agentId: this.agentId,
@@ -5209,14 +5244,19 @@ class ClaudeAgentSession implements AgentSession {
       if (await this.withdrawUnstartedMessages(queryToInterrupt)) return;
       this.pendingInterruptAbort = true;
     }
+    await this.interruptSdkQuery(queryToInterrupt, sessionId);
+  }
+
+  private async interruptSdkQuery(query: Query, sessionId: string | null): Promise<void> {
+    const sameSession = () => this.query === query && this.claudeSessionId === sessionId;
+    if (!sameSession()) throw new Error("Claude session changed before interruption");
     try {
-      await this.awaitWithTimeout(
-        queryToInterrupt.interrupt(),
-        "interruptActiveTurn query.interrupt()",
-      );
+      await withTimeout(query.interrupt(), 3_000, "interruptActiveTurn query.interrupt()");
     } catch (error) {
-      this.logger.warn({ err: error }, "Failed to interrupt active turn");
+      if (sameSession()) this.pendingInterruptAbort = false;
+      throw error;
     }
+    if (!sameSession()) throw new Error("Claude session changed during interruption");
   }
 
   /**
@@ -5970,10 +6010,12 @@ class ClaudeAgentSession implements AgentSession {
       metadata: Object.keys(metadata).length ? metadata : undefined,
     };
 
+    const turnId = this.activeForegroundTurnId ?? this.autonomousTurn?.id;
     this.pushEvent({
       type: "permission_requested",
       provider: "claude",
       request,
+      turnId,
     });
 
     if (this.permissionClearingSteerUuids.size > 0) {
@@ -6003,6 +6045,8 @@ class ClaudeAgentSession implements AgentSession {
           type: "permission_resolved",
           provider: "claude",
           requestId,
+          source: "cancellation",
+          turnId,
           resolution: { behavior: "deny", message: "Permission request canceled" },
         });
         reject(new Error("Permission request aborted"));
@@ -6019,6 +6063,7 @@ class ClaudeAgentSession implements AgentSession {
 
       this.pendingPermissions.set(requestId, {
         request,
+        turnId,
         resolve,
         reject,
         cleanup,
@@ -6116,7 +6161,11 @@ class ClaudeAgentSession implements AgentSession {
 
   private notifySubscribers(event: AgentStreamEvent): void {
     const turnId =
-      getAgentStreamEventTurnId(event) ?? this.activeForegroundTurnId ?? this.autonomousTurn?.id;
+      event.type === "permission_resolved" && event.source === "cancellation"
+        ? event.turnId
+        : (getAgentStreamEventTurnId(event) ??
+          this.activeForegroundTurnId ??
+          this.autonomousTurn?.id);
     const tagged = turnId ? { ...event, turnId } : event;
     this.logger.trace(
       {
@@ -6147,8 +6196,9 @@ class ClaudeAgentSession implements AgentSession {
     return normalized.length > 0 ? normalized : undefined;
   }
 
-  private rejectAllPendingPermissions(error: Error) {
+  private rejectAllPendingPermissions(error: Error, turnId?: string) {
     for (const [id, pending] of this.pendingPermissions) {
+      if (turnId && pending.turnId !== turnId) continue;
       pending.cleanup?.();
       pending.reject(error);
       this.pendingPermissions.delete(id);
@@ -6156,6 +6206,8 @@ class ClaudeAgentSession implements AgentSession {
         type: "permission_resolved",
         provider: "claude",
         requestId: id,
+        source: "cancellation",
+        turnId: pending.turnId,
         resolution: { behavior: "deny", message: error.message },
       });
     }
@@ -6172,6 +6224,7 @@ class ClaudeAgentSession implements AgentSession {
 
   private async loadPersistedHistory(sessionId: string): Promise<void> {
     let historyPath: string | null = null;
+    this.idleHistorySessionId = null;
     this.replayingHistory = true;
     try {
       this.taskState.reset();
@@ -6183,10 +6236,16 @@ class ClaudeAgentSession implements AgentSession {
         );
         return;
       }
-      await withClaudeReplayHistory(historyPath, async (history) => {
+      const idle = await withClaudeReplayHistory(historyPath, async (history) => {
         const replay = await this.ingestPersistedSidechains(history);
-        await this.ingestPersistedHistory(history.parentEntries, replay);
+        const turnEnded = await this.ingestPersistedHistory(
+          history.parentEntries,
+          replay,
+          sessionId,
+        );
+        return turnEnded && !history.parentHasInvalidTail;
       });
+      if (idle && !this.hasUnfinishedHistoryWork()) this.idleHistorySessionId = sessionId;
     } catch (error) {
       this.logger.warn(
         { err: error, sessionId, historyPath },
@@ -6200,9 +6259,17 @@ class ClaudeAgentSession implements AgentSession {
   private async ingestPersistedHistory(
     entries: Iterable<ClaudeHistoryEntry> | AsyncIterable<ClaudeHistoryEntry>,
     replay: ClaudeReplayOwnership,
-  ): Promise<void> {
+    sessionId: string,
+  ): Promise<boolean> {
     const timeline: PersistedTimelineEntry[] = [];
+    let idle = false;
     for await (const entry of entries) {
+      if (entry.type === "assistant" || entry.type === "user") {
+        idle =
+          entry.sessionId === sessionId &&
+          entry.type === "assistant" &&
+          entry.message?.stop_reason === "end_turn";
+      }
       await this.ingestPersistedHistoryEntry(entry, timeline, replay);
     }
 
@@ -6210,6 +6277,16 @@ class ClaudeAgentSession implements AgentSession {
       this.persistedHistory = [...this.persistedHistory, ...timeline];
       this.historyPending = true;
     }
+    return idle;
+  }
+
+  private hasUnfinishedHistoryWork(): boolean {
+    const work = new Map<string, ProviderSubagentStatus>();
+    for (const { event } of this.persistedProviderSubagentEvents) {
+      if (event.type === "upsert")
+        work.set(event.id, event.status ?? work.get(event.id) ?? "running");
+    }
+    return [...work.values()].includes("running");
   }
 
   private async ingestPersistedSidechains(

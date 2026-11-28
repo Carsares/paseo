@@ -311,12 +311,21 @@ export async function registerSharedBridge(context) {
     // descendants. OpenCode loads instruction entries before this hook runs, so an entry written
     // when a child is adopted would miss the child's first request.
     if (scope?.mcpInstructions) input.system.push({ type: "text", text: scope.mcpInstructions });
+    await addAutopilotInstructions(context, input, binding, scope?.autopilot);
   });
   return async () => {
     await filter.dispose();
     await rpc.dispose();
     await Promise.all([...registrations.values()].map((registration) => registration.dispose()));
   };
+}
+
+async function addAutopilotInstructions(context, input, binding, autopilot) {
+  if (!autopilot || binding?.sessionID !== input.sessionID) return;
+  const history = await context.session.context({ sessionID: input.sessionID });
+  const prompt = history.findLast((message) => message.type === "user");
+  if (prompt?.metadata?.paseoAutopilotTurnId === autopilot.turnId)
+    input.system.push({ type: "text", text: autopilot.instructions });
 }
 
 // Paseo's MCP tool declares no output schema, so a same-named tool's output becomes content.

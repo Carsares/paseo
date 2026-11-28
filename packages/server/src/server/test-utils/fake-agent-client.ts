@@ -80,7 +80,12 @@ interface FakeAgentSessionOptions {
   sessionId?: string;
   memoryMarker?: string | null;
   closeSession?: () => Promise<void>;
-  onStartTurn?: (prompt: AgentPromptInput, config: AgentSessionConfig) => void;
+  onStartTurn?: (
+    prompt: AgentPromptInput,
+    config: AgentSessionConfig,
+    options?: AgentRunOptions,
+  ) => void;
+  assistantText?: (prompt: string) => string;
   beforeTurnComplete?: (prompt: AgentPromptInput) => Promise<void>;
   steerActiveTurn?: AgentSession["steerActiveTurn"];
   onInterrupt?: () => void;
@@ -92,7 +97,12 @@ export interface TestAgentClientOptions {
   beforeCreateSession?: (config: AgentSessionConfig) => Promise<void>;
   beforeResumeSession?: (handle: AgentPersistenceHandle) => Promise<void>;
   closeSession?: () => Promise<void>;
-  onStartTurn?: (prompt: AgentPromptInput, config: AgentSessionConfig) => void;
+  onStartTurn?: (
+    prompt: AgentPromptInput,
+    config: AgentSessionConfig,
+    options?: AgentRunOptions,
+  ) => void;
+  assistantText?: (prompt: string) => string;
   beforeTurnComplete?: (prompt: AgentPromptInput) => Promise<void>;
   steerActiveTurn?: AgentSession["steerActiveTurn"];
   onInterrupt?: () => void;
@@ -356,6 +366,9 @@ function buildLargeTimelineItem(input: {
 }
 
 class FakeAgentSession implements AgentSession {
+  supportsMainControlAutopilot(): boolean {
+    return true;
+  }
   readonly capabilities: AgentCapabilityFlags;
   readonly id: string;
   private readonly providerName: string;
@@ -373,6 +386,7 @@ class FakeAgentSession implements AgentSession {
   private readonly onInterrupt: (() => void) | undefined;
   private readonly beforeSetMode: ((modeId: string) => Promise<void>) | undefined;
   private readonly closeSession: (() => Promise<void>) | undefined;
+  private readonly assistantText: NonNullable<FakeAgentSessionOptions["assistantText"]>;
   private readonly onStartTurn: TestAgentClientOptions["onStartTurn"];
   private readonly beforeTurnComplete: ((prompt: AgentPromptInput) => Promise<void>) | undefined;
   private readonly historyEvents: readonly AgentStreamEvent[] | undefined;
@@ -390,6 +404,7 @@ class FakeAgentSession implements AgentSession {
     this.onInterrupt = options.onInterrupt;
     this.beforeSetMode = options.beforeSetMode;
     this.closeSession = options.closeSession;
+    this.assistantText = options.assistantText ?? ((prompt) => this.buildAssistantText(prompt));
     this.onStartTurn = options.onStartTurn;
     this.beforeTurnComplete = options.beforeTurnComplete;
     this.historyEvents = options.historyEvents;
@@ -469,20 +484,23 @@ class FakeAgentSession implements AgentSession {
     }
     const timeline: AgentRunResult["timeline"] = [];
     const textPrompt = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
-    const resultText = this.buildAssistantText(textPrompt);
+    const resultText = this.assistantText(textPrompt);
     timeline.push({ type: "assistant_message", text: resultText });
     const usage: AgentUsage | undefined = options ? { inputTokens: 1, outputTokens: 1 } : undefined;
     return { sessionId: this.id, finalText: resultText, timeline, usage };
   }
 
-  async startTurn(prompt: AgentPromptInput): Promise<{ turnId: string }> {
+  async startTurn(
+    prompt: AgentPromptInput,
+    options?: AgentRunOptions,
+  ): Promise<{ turnId: string }> {
     if (this.activeForegroundTurnId) {
       throw new Error("A foreground turn is already active");
     }
 
     const turnId = `fake-turn-${this.nextTurnOrdinal++}`;
     this.activeForegroundTurnId = turnId;
-    this.onStartTurn?.(prompt, this.config);
+    this.onStartTurn?.(prompt, this.config, options);
 
     void this.emitTurnEvents(prompt);
 
@@ -868,7 +886,7 @@ class FakeAgentSession implements AgentSession {
         }
       }
 
-      const assistantText = this.buildAssistantText(textPrompt);
+      const assistantText = this.assistantText(textPrompt);
       const assistantChunkA: AgentStreamEvent = {
         type: "timeline",
         provider: this.providerName,
@@ -1313,6 +1331,7 @@ class FakeAgentClient implements AgentClient {
       supportsMcpServers: this.options.supportsMcpServers,
       closeSession: this.options.closeSession,
       onStartTurn: this.options.onStartTurn,
+      assistantText: this.options.assistantText,
       beforeTurnComplete: this.options.beforeTurnComplete,
       steerActiveTurn: this.options.steerActiveTurn,
       onInterrupt: this.options.onInterrupt,
@@ -1344,6 +1363,7 @@ class FakeAgentClient implements AgentClient {
       memoryMarker: typeof marker === "string" ? marker : null,
       closeSession: this.options.closeSession,
       onStartTurn: this.options.onStartTurn,
+      assistantText: this.options.assistantText,
       beforeTurnComplete: this.options.beforeTurnComplete,
       steerActiveTurn: this.options.steerActiveTurn,
       onInterrupt: this.options.onInterrupt,

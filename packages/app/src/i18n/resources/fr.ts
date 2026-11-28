@@ -6,6 +6,32 @@ import { pluginSettings } from "./plugin-settings";
 
 export const fr: TranslationResources = {
   topicWorkbench: topicWorkbench["fr"],
+  mainControlAutopilot: {
+    unsupported:
+      "Le fournisseur ou le mode actuel ne prend pas en charge la progression automatique.",
+    retryPause: "Réessayer la mise en pause",
+    pauseError: "Impossible de confirmer l’arrêt.",
+    workspace: "Réglage de l’espace de travail",
+    topic: "Ce sujet",
+    inherited: "Hérite du réglage de l’espace de travail",
+    workspaceSwitch: "Progression automatique de l’espace de travail",
+    topicSwitch: "Progression automatique de ce sujet",
+    off: "Progression automatique désactivée",
+    active: "Progression automatique activée",
+    pause: "Mettre en pause et reprendre la main",
+    pausing: "Mise en pause…",
+    paused: "En pause pour reprise manuelle",
+    waitingApproval: "En attente d’autorisation",
+    budgetExhausted: "Limite de corrections atteinte",
+    reviewApproval: "Examinez la demande d’autorisation en attente pour continuer.",
+    resume: "Reprendre la progression automatique",
+    inheritAction: "Utiliser le réglage de l’espace de travail",
+    loading: "Chargement de la progression automatique…",
+    offline: "Connectez-vous à l’hôte pour gérer la progression automatique.",
+    readError: "Impossible de charger la progression automatique.",
+    updateError: "Impossible de confirmer la modification. Vérifiez la connexion et réessayez.",
+    retry: "Réessayer",
+  },
   gitWorkbench: gitWorkbench["fr"],
   workspaceTaskLedger: workspaceTaskLedger["fr"],
   pluginCombobox: {

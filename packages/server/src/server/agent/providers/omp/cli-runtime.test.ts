@@ -1,6 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
+import { pathToFileURL } from "node:url";
 import pino from "pino";
 import { describe, expect, test, vi } from "vitest";
 
@@ -162,6 +163,38 @@ describe("OMP CLI runtime", () => {
       await result;
     }
     await session.close();
+  });
+  test("passes automatic advancement to OMP's system hook once without changing the prompt", async () => {
+    const child = createOmpChild();
+    const launches: OmpRuntimeLaunch[] = [];
+    const session = await createRuntime(child, launches).startSession({
+      cwd: "/workspace/project",
+      enableAutopilotExtension: true,
+    });
+    try {
+      const argv = launches[0]!.argv;
+      const path = argv[argv.indexOf("--extension") + 1]!;
+      const extension = await import(pathToFileURL(path).href);
+      const hooks = new Map<string, (input: unknown) => unknown>();
+      extension.default({
+        on: (name: string, hook: (input: unknown) => unknown) => hooks.set(name, hook),
+      });
+      const beforeStart = hooks.get("before_agent_start")!;
+      const prompt = "Check local build";
+      const pending = capturePendingCommand(child, "prompt");
+      replyToCommands(child, () => undefined);
+      const result = session.prompt({
+        message: prompt,
+        getAutopilotInstructions: () => "Continue",
+      });
+      expect(withoutRequestId(await pending)).toEqual({ type: "prompt", message: prompt });
+      const event = { prompt, systemPrompt: ["Base"] };
+      expect(beforeStart(event)).toEqual({ systemPrompt: ["Base", "Continue"] });
+      expect(beforeStart(event)).toBeUndefined();
+      await result;
+    } finally {
+      await session.close();
+    }
   });
   test("uses the configured RPC timeout and attributes the pending phase", async () => {
     vi.useFakeTimers();

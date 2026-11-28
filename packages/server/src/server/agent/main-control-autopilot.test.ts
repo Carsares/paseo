@@ -1,0 +1,586 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, onTestFinished, test, vi } from "vitest";
+import {
+  autopilotGateId,
+  isAutopilotPunt,
+  classifyAutopilotBlocker,
+  MainControlAutopilot,
+} from "./main-control-autopilot.js";
+
+test("persists independent topic overrides and invalidates inherited leases before writing", async (ctx) => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
+  ctx.onTestFinished(() => rm(home, { recursive: true, force: true }));
+  const store = new MainControlAutopilot(home);
+  await store.load();
+  const workspace = { workspaceId: "a" };
+  const inherited = { ...workspace, topicKey: "msg:one" };
+  const overridden = { ...workspace, topicKey: "task:two" };
+  const other = { workspaceId: "b", topicKey: "msg:one" };
+  expect(store.get(inherited)).toMatchObject({ status: "off", inherited: true });
+  await Promise.all([store.update(workspace, "enable"), store.update(overridden, "enable")]);
+  const inheritedLease = store.activeLease(inherited);
+  const explicitLease = store.activeLease(overridden);
+  expect(inheritedLease?.()).toBe(true);
+  expect(explicitLease?.()).toBe(true);
+  const pausing = store.update(workspace, "pause");
+  expect(inheritedLease?.()).toBe(false);
+  expect(explicitLease?.()).toBe(true);
+  await pausing;
+  await store.registerGate(overridden, "provider:one");
+  await store.registerGate(overridden, "report:two");
+  const restarted = new MainControlAutopilot(home);
+  await restarted.load();
+  expect(restarted.get(inherited)).toMatchObject({
+    status: "paused",
+    pauseReason: "manual_pause",
+    inherited: true,
+  });
+  expect(restarted.get(overridden)).toMatchObject({
+    status: "paused",
+    pauseReason: "redline_gate",
+  });
+  expect(restarted.get(other)).toMatchObject({ status: "off", inherited: true });
+  await expect(restarted.update(overridden, "resume")).rejects.toThrow("pending authorization");
+  await restarted.resolveGate("report:two");
+  await expect(restarted.update(overridden, "resume")).rejects.toThrow("pending authorization");
+  await restarted.resolveGate("provider:one");
+  await expect(restarted.update(overridden, "inherit")).resolves.toMatchObject({
+    status: "paused",
+    inherited: true,
+  });
+});
+
+test("uses the persisted root override when a task binds and clears both keys on inherit", async (ctx) => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
+  ctx.onTestFinished(() => rm(home, { recursive: true, force: true }));
+  const workspaceId = "workspace";
+  const root = { workspaceId, topicKey: "msg:root" };
+  const task = { workspaceId, topicKey: "task:assigned" };
+  const tasks = [{ taskId: "assigned", rootMessageId: "root" }];
+  const store = new MainControlAutopilot(home);
+  await store.load();
+  await store.update({ workspaceId }, "enable");
+  await store.update(root, "pause");
+
+  const restarted = new MainControlAutopilot(home);
+  await restarted.load();
+  restarted.bindTopics(workspaceId, tasks);
+  expect(restarted.get(root)).toEqual({ ...task, status: "paused", pauseReason: "manual_pause" });
+  expect(restarted.activeLease(task)).toBeUndefined();
+  await expect(restarted.update(task, "inherit")).resolves.toEqual({
+    ...task,
+    status: "active",
+    inherited: true,
+  });
+
+  await store.load();
+  store.bindTopics(workspaceId, tasks);
+  expect(store.get(root)).toEqual({ ...task, status: "active", inherited: true });
+});
+
+test.each(["pause-first", "gate-first"])(
+  "approval and pause keep the exact topic gated (%s)",
+  async (order) => {
+    const home = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
+    onTestFinished(() => rm(home, { recursive: true, force: true }));
+    const store = new MainControlAutopilot(home);
+    const workspace = { workspaceId: "workspace" };
+    const topic = { ...workspace, topicKey: "msg:topic" };
+    await store.update(workspace, "enable");
+
+    const pause = () => store.update(workspace, "pause");
+    const gate = () => store.registerGate(topic, "new-permission");
+    await Promise.all(order === "pause-first" ? [pause(), gate()] : [gate(), pause()]);
+    expect(store.get(topic)).toMatchObject({ status: "paused", pauseReason: "redline_gate" });
+    for (const action of ["disable", "inherit", "resume", "enable"] as const)
+      await expect(store.update(topic, action)).rejects.toThrow("pending authorization");
+    await store.resolveGate("old-permission");
+    expect(store.get(topic).pauseReason).toBe("redline_gate");
+    await store.resolveGate("new-permission");
+    await expect(store.update(topic, "resume")).resolves.toMatchObject({ status: "active" });
+  },
+);
+
+test("checks permission evidence again before committing a gate resolution", async (ctx) => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
+  ctx.onTestFinished(() => rm(home, { recursive: true, force: true }));
+  const scope = { workspaceId: "workspace", topicKey: "msg:topic" };
+  const id = autopilotGateId("permission", "main", "reused-request");
+  const initial = new MainControlAutopilot(home);
+  await initial.update(scope, "enable");
+  await initial.registerGate(scope, id);
+
+  const store = new MainControlAutopilot(home);
+  await store.load();
+  const file = join(home, "main-control-autopilot.json");
+  const original = await readFile(file, "utf8");
+  const observe = vi.fn();
+  ctx.onTestFinished(store.observe(observe));
+
+  const rejectAtStart = vi.fn(() => false);
+  await store.resolveGate(id, rejectAtStart);
+  expect(rejectAtStart).toHaveBeenCalledOnce();
+
+  let hasNewApproval = false;
+  const firstCheck = Promise.withResolvers<void>();
+  const shouldResolve = vi.fn(() => {
+    firstCheck.resolve();
+    return !hasNewApproval;
+  });
+  const resolving = store.resolveGate(id, shouldResolve);
+  await firstCheck.promise;
+  hasNewApproval = true;
+  await store.registerGate(scope, id);
+  await resolving;
+
+  expect(shouldResolve).toHaveBeenCalledTimes(2);
+  expect(await readFile(file, "utf8")).toBe(original);
+  expect(store.getRestoredPermissionGates(scope)).toEqual([{ ...scope, id }]);
+  expect(store.get(scope).pauseReason).toBe("redline_gate");
+  expect(observe).not.toHaveBeenCalled();
+
+  const validationError = new Error("Approval evidence unavailable");
+  const throwAtCommit = vi
+    .fn((): boolean => {
+      throw validationError;
+    })
+    .mockImplementationOnce(() => true);
+  await expect(store.resolveGate(id, throwAtCommit)).rejects.toBe(validationError);
+  expect(await readFile(file, "utf8")).toBe(original);
+  expect(observe).not.toHaveBeenCalled();
+
+  hasNewApproval = false;
+  await store.resolveGate(id, shouldResolve);
+  expect(store.getRestoredPermissionGates(scope)).toEqual([]);
+  expect(observe).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ ...scope, pauseReason: "manual_pause" }),
+  );
+  const reopened = new MainControlAutopilot(home);
+  await reopened.load();
+  expect(reopened.get(scope).pauseReason).toBe("manual_pause");
+});
+
+test("an unconfirmed stop stays pending across restart and never revives a prior lease", async (ctx) => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
+  ctx.onTestFinished(() => rm(home, { recursive: true, force: true }));
+  const store = new MainControlAutopilot(home);
+  const workspace = { workspaceId: "workspace" };
+  const topic = { ...workspace, topicKey: "msg:topic" };
+  await store.update(workspace, "enable");
+  const original = store.activeLease(topic)!;
+  const reachedStop = Promise.withResolvers<void>();
+  const settlement = Promise.withResolvers<boolean>();
+  const pause = store.update(topic, "pause", undefined, () => {
+    reachedStop.resolve();
+    return settlement.promise;
+  });
+  expect(original()).toBe(false);
+  await reachedStop.promise;
+  const restarted = new MainControlAutopilot(home);
+  await restarted.load();
+  expect(restarted.get(topic).pausePending).toBe(true);
+  expect(restarted.stopPredatesRuntime(topic)).toBe(true);
+  await expect(store.update(topic, "resume")).rejects.toThrow("Retry the pause");
+  settlement.resolve(false);
+  expect((await pause).pausePending).toBe(true);
+  expect(
+    (await store.update(topic, "pause", undefined, async () => true)).pausePending,
+  ).toBeUndefined();
+  await store.update(topic, "inherit");
+  expect(store.get(topic).status).toBe("active");
+  expect(original()).toBe(false);
+});
+
+test("only plain technical failures bypass a user decision", () => {
+  expect(classifyAutopilotBlocker("Build failed with a compilation error.", false)).toBe(
+    "technical",
+  );
+  expect(
+    classifyAutopilotBlocker("Build failed: TS2307: Cannot find module 'missing'.", false),
+  ).toBe("technical");
+  expect(
+    classifyAutopilotBlocker(
+      "Build failed.\nsrc/setup.ts:12:4 - error TS2307: Cannot find module 'missing'.\nMissing dependency: missing",
+      false,
+    ),
+  ).toBe("technical");
+  expect(classifyAutopilotBlocker("Build failed. Deploy to production?", false)).toBe(
+    "redline_gate",
+  );
+  expect(classifyAutopilotBlocker("Test timed out because it needs a password.", false)).toBe(
+    "manual",
+  );
+  expect(classifyAutopilotBlocker("Browser unavailable.", true)).toBe("manual");
+  expect(classifyAutopilotBlocker("Build failed. Set the live config to false.", false)).toBe(
+    "manual",
+  );
+  expect(
+    classifyAutopilotBlocker("Build failed with a change that only you can make.", false),
+  ).toBe("manual");
+  expect(classifyAutopilotBlocker("Build failed with permission denied.", false)).toBe("manual");
+  expect(classifyAutopilotBlocker("测试环境不可用，需要重启 6767", false)).toBe("manual");
+  expect(isAutopilotPunt("Should I continue?")).toBe(true);
+  expect(isAutopilotPunt("I need permission to restart.\nShould I continue?")).toBe(false);
+});
+
+// TypeScript 5.9.3 emits these diagnostics for incompatible string and template literal types.
+const quotedCheckoutDiagnostics = [
+  "TS2322: Type '1' is not assignable to type '\"git checkout 'src/index.ts'\"'.",
+  String.raw`TS2322: Type '1' is not assignable to type '"git checkout \"src/index.ts\"; 'label'"'.`,
+  String.raw`TS2322: Type '1' is not assignable to type '"git checkout 'src/index.ts'" | "git checkout \"src/index.ts\""'.`,
+];
+
+const templateCheckoutDiagnostics = [
+  "TS2322: Type '1' is not assignable to type '`git checkout '${string}.ts'`'.",
+  "TS2322: Type '1' is not assignable to type '`git checkout '${{ readonly kind: \"'}\"; tag: `src/${T}\\`.ts`; } & string}.ts'`'.",
+];
+
+// From tsc 5.9.3 --noEmit --pretty false on an object with an optional template-literal property.
+const optionalPropertyDiagnostic =
+  "optional-property.ts(1,7): error TS2322: Type 'number' is not assignable to type '{ required: number; path?: `git checkout '${string}.ts'`; }'.";
+
+test.each([
+  ["technical", optionalPropertyDiagnostic],
+  ["manual", optionalPropertyDiagnostic + " 要不要改接口？"],
+  ["redline_gate", optionalPropertyDiagnostic + " git checkout HEAD -- src/index.ts"],
+] as const)(
+  "classifies an optional-property diagnostic with report context as %s",
+  (expected, summary) => {
+    expect(classifyAutopilotBlocker(summary, false)).toBe(expected);
+  },
+);
+
+test.each([
+  "TS2307",
+  "TS2307: Cannot find module '@test/permissions'.",
+  "src/approval.ts(20,5): error TS2339: Property 'result' does not exist.",
+  "TS2322: Type 'git checkout .' is not assignable to type 'number'.",
+  "TS2322: Type 'git checkout -f main' is not assignable to type 'number'.",
+  "TS2322: Type 'git checkout src/index.ts' is not assignable to type 'number'.",
+  "TS2322: Type '1' is not assignable to type '\"git checkout src/index.ts\"'.",
+  ...quotedCheckoutDiagnostics,
+  ...templateCheckoutDiagnostics,
+  "TS2307: Cannot find module 'missing'; git checkout main",
+  "TS2307: Cannot find module 'missing'; git checkout feature/main",
+  "TS2307: Cannot find module 'missing'; git checkout maintenance/v1.2.3",
+  "TS2307: Cannot find module 'missing'; git checkout -b feature main",
+  "Missing dependency: @test/build-helper",
+  "缺少依赖 @test/build-helper",
+  "Build failed: Cannot find package '@test/build-helper'.",
+  "Unit tests failed with an assertion error.",
+  "npm run build failed.",
+  "tsc failed.",
+  "vitest failed.",
+])("treats a short execution failure as technical: %s", (summary) => {
+  expect(classifyAutopilotBlocker(summary, false)).toBe("technical");
+});
+
+test.each([
+  "Build failed with git reset --hard.",
+  "Build failed with git clean -fdx.",
+  "Build failed with git push origin main.",
+  "Build failed with a write to production.",
+  "TS2307: Cannot find module '@test/helper'; git rebase main.",
+  "TS2307: Cannot find module '@test/helper'; git checkout .",
+  "TS2307: Cannot find module 'missing'; waiting for product sign-off.",
+  "TS2307: Cannot find module 'missing'; awaiting business input.",
+  "TS2307: Cannot find module 'missing'，等产品负责人签字。",
+  "单测失败，需业务拍板",
+])("does not bypass a protected action or business choice: %s", (summary) => {
+  expect(classifyAutopilotBlocker(summary, false)).toBe("redline_gate");
+});
+
+test.each([
+  "TS2307: Cannot find module 'missing'; git checkout src/index.ts",
+  "TS2307: Cannot find module 'missing'; git checkout \".\"",
+  "TS2307: Cannot find module 'missing'; git checkout '.'",
+  "TS2322: Type '1' is not assignable to type '\"git checkout src/index.ts\"'. git checkout src/index.ts",
+  ...[...quotedCheckoutDiagnostics, ...templateCheckoutDiagnostics].flatMap((diagnostic) => [
+    diagnostic + " git checkout src/index.ts",
+    diagnostic + "\ngit checkout src/index.ts",
+  ]),
+  quotedCheckoutDiagnostics[0] + " git checkout 'src/index.ts'",
+  "TS2322: Type '1' is not assignable to type '`unfinished ${string}. git checkout src/index.ts'.",
+  "TS2322: Type '1' is not assignable to type '`unfinished ${string. git checkout src/index.ts`'.",
+  "TS2322: Type '1' is not assignable to type '`unfinished ${\"}. git checkout src/index.ts }`'.",
+  "TS2322: Type '1' is not assignable to type '`unfinished ${`src/${string}. git checkout src/index.ts }`'.",
+  "TS2322: Type '1' is not assignable to type '\"unfinished. git checkout src/index.ts'.",
+  "TS2322: Type '1' is not assignable to type '\"unfinished.\ngit checkout 'src/index.ts'\"'.",
+  "TS2322: Type '1' is not assignable to type '\"git checkout 'src/index.ts'\". git checkout src/index.ts",
+  "TS2307: Cannot find module 'missing'; git checkout package.json.",
+  "TS2307: Cannot find module 'missing'; git checkout \"src/my file.ts\"",
+  "TS2307: Cannot find module 'missing'; git checkout ../README",
+  "TS2307: Cannot find module 'missing'; git checkout -- src/index.ts",
+  "TS2307: Cannot find module 'missing'; git checkout HEAD -- src/index.ts",
+  "TS2307: Cannot find module 'missing'; git checkout HEAD src/index.ts",
+  "TS2307: Cannot find module 'missing'; git checkout release README",
+  "TS2307: Cannot find module 'missing'; git checkout -f main",
+  "TS2307: Cannot find module 'missing'; git checkout --force main",
+  "缺少依赖，git restore --source=HEAD src/index.ts",
+  "TS2307: Cannot find module 'missing'; PM to pick option A/B",
+  "TS2307: Cannot find module 'missing'; PM must make the final call",
+  "TS2307: Cannot find module 'missing'; PM: A/B",
+  "缺少依赖，产品方案 A/B 待定",
+  "TS2307: Cannot find module 'missing'; business owner to choose A or B",
+  "TS2307: Cannot find module 'missing'; run on prod DB: INSERT INTO users VALUES (1)",
+  "缺少依赖。\n生产库：\nUPDATE users\nSET flag = true",
+  "TS2307: Cannot find module 'missing'; DELETE FROM prod.users",
+  "TS2307: Cannot find module 'missing'; DROP TABLE users",
+  "TS2307: Cannot find module 'missing'; git push origin main",
+  "缺少依赖，待部署",
+  "TS2307: Cannot find module 'missing'; deploy to staging",
+  "TS2307: Cannot find module 'missing'; approval required",
+  "缺少依赖，等待管理员授权",
+])("gates a protected action even when it appears alongside a compiler error: %s", (summary) => {
+  expect(classifyAutopilotBlocker(summary, false)).toBe("redline_gate");
+  expect(classifyAutopilotBlocker(summary, true)).toBe("redline_gate");
+});
+
+test("a manual pause retires earlier wakes for inherited and bound topics", async (ctx) => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
+  ctx.onTestFinished(() => rm(home, { recursive: true, force: true }));
+  const store = new MainControlAutopilot(home);
+  await store.load();
+  const workspace = { workspaceId: "workspace" };
+  const root = { ...workspace, topicKey: "msg:root" };
+  const task = { ...workspace, topicKey: "task:bound" };
+  const explicit = { ...workspace, topicKey: "task:explicit" };
+  await store.update(workspace, "enable");
+  await store.update(explicit, "enable");
+  const before = store.captureReportWake();
+  const inheritedWakeExpired = await store.admitReportWake("inherited-report", before(root));
+  const explicitWakeExpired = await store.admitReportWake("explicit-report", before(explicit));
+  const pause = store.update(workspace, "pause");
+  expect(inheritedWakeExpired()).toBe(true);
+  expect(explicitWakeExpired()).toBe(false);
+  await pause;
+  await store.update(root, "resume");
+  store.bindTopics(workspace.workspaceId, [{ taskId: "bound", rootMessageId: "root" }]);
+  expect(inheritedWakeExpired()).toBe(true);
+  expect(explicitWakeExpired()).toBe(false);
+  const restarted = new MainControlAutopilot(home);
+  await restarted.load();
+  restarted.bindTopics(workspace.workspaceId, [{ taskId: "bound", rootMessageId: "root" }]);
+  const after = restarted.captureReportWake();
+  expect((await restarted.admitReportWake("inherited-report", after(task)))()).toBe(true);
+  expect((await restarted.admitReportWake("explicit-report", after(explicit)))()).toBe(false);
+  const newWakeExpired = await restarted.admitReportWake("new-report", after(task));
+  expect(newWakeExpired()).toBe(false);
+  await restarted.update(root, "pause");
+  await restarted.update(task, "resume");
+  expect(newWakeExpired()).toBe(true);
+  await restarted.completeReportWake("new-report");
+  expect(
+    (await restarted.admitReportWake("new-report", restarted.captureReportWake()(task)))(),
+  ).toBe(false);
+});
+
+test("reconciles only the persisted stop generation and permission gates affected by the scope", async (ctx) => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
+  ctx.onTestFinished(() => rm(home, { recursive: true, force: true }));
+  const workspace = { workspaceId: "workspace" };
+  const topic = { ...workspace, topicKey: "msg:root" };
+  const explicit = { ...workspace, topicKey: "task:explicit" };
+  const store = new MainControlAutopilot(home);
+  await store.load();
+  await store.update(workspace, "enable");
+  await store.update(explicit, "enable");
+  await store.update(workspace, "pause", undefined, async () => false);
+  const id = JSON.stringify(["permission", "agent", "request"]);
+  await store.registerGate(topic, id);
+  await store.registerGate(topic, JSON.stringify(["durable", "decision"]));
+
+  const restarted = new MainControlAutopilot(home);
+  await restarted.load();
+  const [stop] = restarted.getRestoredStops(topic);
+  expect(stop).toMatchObject(workspace);
+  expect(restarted.getRestoredStops()).toEqual([stop]);
+  expect(restarted.getRestoredStops(explicit)).toEqual([]);
+  expect(restarted.getRestoredPermissionGates(topic)).toEqual([{ ...topic, id }]);
+  await restarted.resolveGate(id);
+  await restarted.registerGate(topic, id);
+  expect(restarted.getRestoredPermissionGates()).toEqual([]);
+
+  await restarted.update(workspace, "pause", undefined, async () => false);
+  expect(restarted.getRestoredStops()).toEqual([stop]);
+  await restarted.confirmRestoredStop(stop!);
+  expect(restarted.get(workspace).pausePending).toBeUndefined();
+  await restarted.update(workspace, "pause", undefined, async () => false);
+  await restarted.confirmRestoredStop(stop!);
+  expect(restarted.getRestoredStops()).toEqual([]);
+  expect(restarted.get(workspace).pausePending).toBe(true);
+
+  const nextRuntime = new MainControlAutopilot(home);
+  await nextRuntime.load();
+  const [currentStop] = nextRuntime.getRestoredStops();
+  expect(currentStop?.generation).not.toBe(stop!.generation);
+  await nextRuntime.confirmRestoredStop(currentStop!);
+  expect(nextRuntime.get(workspace)).toMatchObject({
+    status: "paused",
+    pauseReason: "manual_pause",
+  });
+  expect(nextRuntime.get(workspace).pausePending).toBeUndefined();
+});
+
+test("workspace authorization blocks explicit topics and invalidates earlier leases", async (ctx) => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
+  ctx.onTestFinished(() => rm(home, { recursive: true, force: true }));
+  const workspace = { workspaceId: "workspace" };
+  const root = { ...workspace, topicKey: "msg:root" };
+  const topic = { ...workspace, topicKey: "task:bound" };
+  const sibling = { ...workspace, topicKey: "task:sibling" };
+  const elsewhere = { workspaceId: "another", topicKey: "task:bound" };
+  const bindings = [{ taskId: "bound", rootMessageId: "root" }];
+  const store = new MainControlAutopilot(home);
+  await store.load();
+  store.bindTopics(workspace.workspaceId, bindings);
+  await store.update(workspace, "enable");
+  await store.update(topic, "enable");
+  await store.update(elsewhere, "enable");
+  const earlierLease = store.activeLease(topic)!;
+  const observe = vi.fn();
+  ctx.onTestFinished(store.observe(observe));
+
+  const workspaceId = autopilotGateId("permission", "main", "workspace-request");
+  const topicId = autopilotGateId("permission", "main", "topic-request");
+  const opening = store.registerGate(workspace, workspaceId);
+  expect(earlierLease()).toBe(false);
+  expect(store.activeLease(topic)).toBeUndefined();
+  expect(store.mayWake(root)).toBe(false);
+  expect(store.activeLease(elsewhere)?.()).toBe(true);
+  await opening;
+  expect(observe).toHaveBeenCalledWith(
+    expect.objectContaining({ ...topic, status: "paused", pauseReason: "redline_gate" }),
+  );
+  await expect(store.update(topic, "resume")).rejects.toThrow("pending authorization");
+  await store.resolveGate(workspaceId);
+  expect(store.activeLease(topic)?.()).toBe(true);
+  expect(earlierLease()).toBe(false);
+  expect(observe).toHaveBeenLastCalledWith(expect.objectContaining({ ...topic, status: "active" }));
+
+  await store.update(workspace, "resume");
+  await store.registerGate(root, topicId);
+  expect(store.get(workspace).status).toBe("active");
+  expect(store.get(sibling).status).toBe("active");
+  expect(store.get(root).pauseReason).toBe("redline_gate");
+  await store.registerGate(workspace, workspaceId);
+
+  const reopened = new MainControlAutopilot(home);
+  await reopened.load();
+  reopened.bindTopics(workspace.workspaceId, bindings);
+  expect(reopened.getRestoredPermissionGates(workspace).map(({ id }) => id)).toEqual([workspaceId]);
+  expect(reopened.getRestoredPermissionGates(root).map(({ id }) => id)).toEqual([
+    topicId,
+    workspaceId,
+  ]);
+  expect(reopened.getRestoredPermissionGates(sibling).map(({ id }) => id)).toEqual([workspaceId]);
+  expect(reopened.getRestoredPermissionGates(elsewhere)).toEqual([]);
+  await reopened.resolveGate(workspaceId);
+  expect(reopened.get(sibling).pauseReason).toBe("manual_pause");
+  expect(reopened.get(topic).pauseReason).toBe("redline_gate");
+});
+
+test.for([
+  undefined,
+  [],
+  [{ agentId: "main", provider: "provider-id", providerSessionId: "session", turnId: "turn" }],
+] as const)(
+  "persisted pause recovery keeps the original targets %j during retry",
+  async (targets, ctx) => {
+    const home = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
+    ctx.onTestFinished(() => rm(home, { recursive: true, force: true }));
+    const scope = { workspaceId: "workspace", topicKey: "msg:topic" };
+    const store = new MainControlAutopilot(home);
+    await store.load();
+    await store.update(scope, "enable");
+    const capture = vi.fn(() => targets);
+    await store.update(
+      scope,
+      "pause",
+      undefined,
+      async () => {
+        const reopened = new MainControlAutopilot(home);
+        await reopened.load();
+        expect(reopened.getRestoredStops(scope)[0]?.targets).toEqual(targets);
+        expect(reopened.get(scope).pausePending).toBe(true);
+        return false;
+      },
+      capture,
+    );
+    expect(capture).toHaveBeenCalledOnce();
+
+    const reopened = new MainControlAutopilot(home);
+    await reopened.load();
+    const [original] = reopened.getRestoredStops(scope);
+    expect(original).toBeDefined();
+    const retryCapture = vi.fn(() => [
+      { agentId: "main", provider: "provider-id", providerSessionId: "session", turnId: "new" },
+    ]);
+    const reachedRetry = Promise.withResolvers<void>();
+    const settleRetry = Promise.withResolvers<boolean>();
+    ctx.onTestFinished(() => settleRetry.resolve(false));
+    const retry = reopened.update(
+      scope,
+      "pause",
+      undefined,
+      () => {
+        reachedRetry.resolve();
+        return settleRetry.promise;
+      },
+      retryCapture,
+    );
+    await reachedRetry.promise;
+    expect(retryCapture).not.toHaveBeenCalled();
+    expect(reopened.getRestoredStops(scope)).toEqual([original]);
+
+    // While the retry waits for the provider, an independent reconciliation can
+    // confirm the exact old generation. A later pause can then own a new generation.
+    await reopened.confirmRestoredStop(original!);
+    const next = await reopened.update(scope, "pause", undefined, async () => false, retryCapture);
+    expect(next.pausePending).toBe(true);
+    settleRetry.resolve(true);
+    expect((await retry).pausePending).toBe(true);
+
+    const nextRuntime = new MainControlAutopilot(home);
+    await nextRuntime.load();
+    const [current] = nextRuntime.getRestoredStops(scope);
+    expect(current?.generation).not.toBe(original?.generation);
+    expect(current?.targets).toEqual(retryCapture.mock.results[0]?.value);
+    await nextRuntime.confirmRestoredStop(current!);
+    expect(nextRuntime.get(scope).pausePending).toBeUndefined();
+    expect(nextRuntime.get(scope).status).toBe("paused");
+  },
+);
+
+test("loads old stop targets without letting a retry clear a missing provider identity", async (ctx) => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
+  ctx.onTestFinished(() => rm(home, { recursive: true, force: true }));
+  const scope = { workspaceId: "workspace", topicKey: "msg:topic" };
+  await writeFile(
+    join(home, "main-control-autopilot.json"),
+    JSON.stringify({
+      overrides: [],
+      gates: [],
+      pendingStops: [
+        {
+          ...scope,
+          generation: 1,
+          targets: [{ agentId: "main", providerSessionId: "session", turnId: "turn" }],
+        },
+      ],
+    }),
+  );
+  const store = new MainControlAutopilot(home);
+  await store.load();
+  const [stop] = store.getRestoredStops(scope);
+  expect(stop?.targets).toEqual([
+    { agentId: "main", provider: "", providerSessionId: "session", turnId: "turn" },
+  ]);
+  await store.confirmRestoredStop({ ...scope, generation: 1 });
+  expect((await store.update(scope, "pause", undefined, async () => true)).pausePending).toBe(true);
+  const reopened = new MainControlAutopilot(home);
+  await reopened.load();
+  expect(reopened.getRestoredStops(scope)).toEqual([stop]);
+});

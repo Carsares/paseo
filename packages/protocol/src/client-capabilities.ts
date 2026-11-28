@@ -64,6 +64,7 @@ export const CLIENT_CAPS = {
   workspaceTopicControlV1: "workspace_topic_control_v1",
   workspaceTopicReadState: "workspace_topic_read_state",
   workspaceTodos: "workspace_todos",
+  mainControlAutopilot: "main_control_autopilot",
   workspaceButlerV1: "workspace_butler_v1",
 } as const;
 

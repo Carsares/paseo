@@ -145,7 +145,7 @@ const WorkspaceIdSchema = z
   );
 const WorkspaceTasksSchema = z.array(WorkspaceTaskSchema);
 const pendingByFile = new Map<string, Promise<void>>();
-type TaskLedgerListener = (workspaceId: string) => void;
+type TaskLedgerListener = (workspaceId: string, tasks: readonly WorkspaceTask[]) => void;
 const listenersByDirectory = new Map<string, Set<TaskLedgerListener>>();
 const terminalLimit = 50;
 
@@ -354,7 +354,7 @@ export class WorkspaceTaskLedgerStore {
   subscribe(listener: TaskLedgerListener): () => void {
     const directory = this.tasksDirectory;
     const listeners = listenersByDirectory.get(directory) ?? new Set<TaskLedgerListener>();
-    const registration: TaskLedgerListener = (workspaceId) => listener(workspaceId);
+    const registration: TaskLedgerListener = (workspaceId, tasks) => listener(workspaceId, tasks);
     listeners.add(registration);
     listenersByDirectory.set(directory, listeners);
     return () => {
@@ -371,7 +371,7 @@ export class WorkspaceTaskLedgerStore {
     const listeners = Array.from(listenersByDirectory.get(this.tasksDirectory) ?? []);
     for (const listener of listeners) {
       try {
-        listener(workspaceId);
+        listener(workspaceId, tasks);
       } catch {
         // A publisher failure must never report an already committed write as failed.
         process.emitWarning("Workspace task ledger change listener failed");

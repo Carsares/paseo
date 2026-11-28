@@ -57,6 +57,10 @@ interface Message {
   messageId?: string;
   source: AgentPromptSource;
   childReported?: boolean;
+  /** Checked at batch selection and at the final handoff. */
+  allowAutopilotWake?: () => boolean;
+  /** A manual pause retired this report's automatic wake, even after resume. */
+  autopilotWakeExpired?: () => boolean;
   subagentInbox?: "ordinary" | "urgent";
   validateDispatch?: () => Promise<void>;
   beforeProviderDispatch?: () => Promise<void>;
@@ -174,6 +178,8 @@ export interface InterruptedBackgroundBatch {
     | "messageId"
     | "source"
     | "childReported"
+    | "allowAutopilotWake"
+    | "autopilotWakeExpired"
     | "validateDispatch"
     | "beforeProviderDispatch"
     | "prompt"
@@ -233,6 +239,12 @@ interface Dependencies {
   /** Return a cancellation function. Production uses the daemon's event loop. */
   schedule?: (delayMs: number, callback: () => void) => () => void;
 }
+export class AutopilotReportWakeExpiredError extends Error {
+  constructor() {
+    super("A manual pause retired the automatic report wake.");
+  }
+}
+
 export class AgentMessageAdmissionError extends Error {
   constructor(message: string) {
     super(message);
@@ -289,11 +301,11 @@ export interface AgentMessageDelivery {
 
 const isQueued = (message: Admitted): boolean => message.state === "queued";
 const isRunnable = (message: Admitted): boolean =>
-  isQueued(message) && !message.waitingForPeerRecipient;
+  isQueued(message) && !message.waitingForPeerRecipient && (message.allowAutopilotWake?.() ?? true);
 const isWithdrawn = (message: Admitted): boolean => message.state === "withdrawn";
 const isUrgent = (message: Admitted): boolean => isQueued(message) && message.urgency !== null;
 const isOfferable = (message: Admitted): boolean =>
-  isQueued(message) &&
+  isRunnable(message) &&
   !message.outOfBandDeclined &&
   message.sessionMode === undefined &&
   !message.subagentInbox &&
@@ -335,7 +347,7 @@ function normalizeTopicId(value: string | undefined): string | undefined {
 
 function sourceTopicKey(source: AgentPromptSource | undefined): string | undefined {
   if (!source) return undefined;
-  if (source.kind === "agent-message") {
+  if (isChildSource(source)) {
     const taskId = normalizeTopicId(source.taskId);
     if (taskId) return `task:${taskId}`;
     const rootMessageId = normalizeTopicId(source.rootMessageId);
@@ -392,6 +404,7 @@ function modeGroups(messages: Admitted[]): Admitted[][] {
  */
 export function createAgentMessageDelivery(dependencies: Dependencies): AgentMessageDelivery & {
   /** Explicit reports still buffered or awaiting provider admission for the recipient's task. */
+  refreshAutopilotWakeups(): void;
   hasPendingTaskReport(recipientId: string, taskId: string, excludeMessageId?: string): boolean;
   /** Explicit untasked reports still buffered or awaiting admission for the recipient's msg:<root>. */
   hasPendingTopicReport(
@@ -499,6 +512,20 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     stopped: () => boolean,
   ): DispatchRequest {
     const peerOnly = messages.some((message) => message.peerTurnAuthorization);
+    const checkCurrent = () => {
+      if (stopped()) throw new DOMException("Agent message withdrawn", "AbortError");
+    };
+    const validate = checkMessages(messages, (message) => message.validateDispatch?.());
+    let validateDispatch = messages.some((message) => message.validateDispatch)
+      ? validate
+      : undefined;
+    if (messages.some((message) => message.autopilotWakeExpired)) {
+      validateDispatch = async () => {
+        checkCurrent();
+        await validate();
+        checkCurrent();
+      };
+    }
     return {
       recipientId,
       idleOnly: idleOnly || peerOnly,
@@ -512,12 +539,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       ),
       canSteerDuringDrain:
         idleOnly && !peerOnly && messages.every(maySteerDuringDrain) ? preparing : undefined,
-      validateDispatch: messages.some((message) => message.validateDispatch)
-        ? checkMessages(messages, (message) => message.validateDispatch?.())
-        : undefined,
-      beforeProviderDispatch: checkMessages(messages, (message) =>
-        message.beforeProviderDispatch?.(),
-      ),
+      validateDispatch,
+      async beforeProviderDispatch() {
+        checkCurrent();
+        await checkMessages(messages, (message) => message.beforeProviderDispatch?.())();
+        checkCurrent();
+      },
       waitForProviderOutcome: messages.some((message) => message.waitForProviderOutcome),
       handoff: combineHandoffs(messages),
       admit() {
@@ -631,6 +658,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
 
   /** After an operation, a waiting queue keeps polling for the turn to end. */
   function rest(recipientId: string): void {
+    expireAutopilotReports(recipientId);
     const inbox = inboxes.get(recipientId);
     if (
       closed ||
@@ -948,16 +976,18 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       const stateVersion = inbox.recipientStateVersion;
       await prepareDispatchAttempt(messages);
       const hasSubagentInbox = hasSubagentInboxBatch(messages);
+      const withdrawn = () =>
+        stopped() || messages.some((message) => message.allowAutopilotWake?.() === false);
       const request = requestFor(
         recipientId,
         messages,
         isBatchIdleOnly(idleOnly, hasSubagentInbox),
-        stopped,
+        withdrawn,
       );
       let enteredProviderSubmission = false;
       try {
         await request.validateDispatch?.();
-        if (!messages.every(isQueued)) {
+        if (!messages.every(isRunnable)) {
           throw new DOMException("Agent message withdrawn", "AbortError");
         }
         for (const message of messages) message.beforeDispatch?.();
@@ -974,7 +1004,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           failBatch(messages, error);
           throw error;
         }
-        const isStopped = stopped();
+        const isStopped = withdrawn();
         if (isStopped || messages.some(isWithdrawn)) {
           await returnUnsubmittedBatch(messages, request);
           if (isStopped) return;
@@ -1010,7 +1040,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       if (closed || stopped() || !stillDue()) return;
       if (!isOfferable(message)) continue;
       await prepareDispatchAttempt([message]);
-      const request = requestFor(recipientId, [message], true, stopped);
+      const withdrawn = () => stopped() || message.allowAutopilotWake?.() === false;
+      const request = requestFor(recipientId, [message], true, withdrawn);
       try {
         await request.validateDispatch?.();
         const accepted = await runWithTaskDispatchAdmission(message.taskAdmission, () =>
@@ -1021,7 +1052,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
               message.beforeDispatch?.();
               await request.handoff?.begin();
               await request.validateDispatch?.();
-              if (stopped()) throw new Error("Queued agent message was stopped");
+              if (withdrawn()) throw new Error("Queued agent message was stopped");
             },
             {
               waitForProviderOutcome: request.waitForProviderOutcome,
@@ -1038,7 +1069,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       } catch (error) {
         if (isWithdrawn(message)) continue;
         await request.handoff?.declined();
-        if (stopped()) {
+        if (withdrawn()) {
           handBack([message]);
           await message.onReturnedToQueue?.();
           return;
@@ -1111,11 +1142,18 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   /** The quiet window closed, a retry came due, or the recipient settled. */
   function attempt(recipientId: string): void {
     const inbox = inboxes.get(recipientId);
-    if (!inbox || inbox.phase === "held" || !inbox.messages.some(isRunnable)) return;
+    if (!inbox || inbox.phase === "held") return;
+    if (
+      !inbox.messages.some(isRunnable) &&
+      !inbox.messages.some(
+        (message) => isQueued(message) && message.allowAutopilotWake?.() === false,
+      )
+    )
+      return;
     inbox.cancelTimer();
     inbox.cancelCap();
     inbox.phase = "waiting";
-    if (isBackgroundDeliveryHeld(recipientId)) return;
+    if (!inbox.messages.some(isRunnable) || isBackgroundDeliveryHeld(recipientId)) return;
     const running = isRunning(recipientId);
     if (running)
       inbox.cancelTimer = schedule(preparing() ? 100 : QUIET_MS, () => attempt(recipientId));
@@ -1366,7 +1404,19 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     return batch?.every(({ source }) => isChildSource(source)) ? batch : undefined;
   }
 
-  function withdrawPending(recipientId: string, matches: (message: Admitted) => boolean): number {
+  function expireAutopilotReports(recipientId: string): void {
+    withdrawPending(
+      recipientId,
+      (message) => !message.outcomeUnknown && message.autopilotWakeExpired?.() === true,
+      () => new AutopilotReportWakeExpiredError(),
+    );
+  }
+
+  function withdrawPending(
+    recipientId: string,
+    matches: (message: Admitted) => boolean,
+    error: () => Error = () => new DOMException("Agent message withdrawn", "AbortError"),
+  ): number {
     const parent = parentInboxes.get(recipientId);
     const removedParent = parent?.filter((message) => isQueued(message) && matches(message)) ?? [];
     if (parent && removedParent.length) {
@@ -1376,7 +1426,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       syncParentInboxCaps(recipientId);
       for (const message of removedParent) {
         message.state = "withdrawn";
-        message.reject(new DOMException("Agent message withdrawn", "AbortError"));
+        message.reject(error());
       }
       dependencies.onInboxChange?.(recipientId);
     }
@@ -1385,7 +1435,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     );
     for (const message of withdrawn) {
       settle(message, "withdrawn");
-      message.reject(new DOMException("Agent message withdrawn", "AbortError"));
+      message.reject(error());
     }
     // Without the message that reopened it after a Stop, the queue is held again.
     const inbox = inboxes.get(recipientId);
@@ -1404,6 +1454,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   }
 
   function waitForRunnableMessage(message: Admitted): Promise<unknown> {
+    if (message.allowAutopilotWake?.() === false) return Promise.resolve();
     if (!message.peerTurnAuthorization || !message.handoff?.retryQueued)
       return message.receipt.dispatched;
     if (message.waitingForPeerRecipient) return Promise.resolve();
@@ -1481,6 +1532,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           messageId: message.receipt.messageId,
           source: { ...message.source },
           childReported: message.childReported,
+          allowAutopilotWake: message.allowAutopilotWake,
+          autopilotWakeExpired: message.autopilotWakeExpired,
           validateDispatch: message.validateDispatch,
           beforeProviderDispatch: message.beforeProviderDispatch,
           prompt: message.prompt,
@@ -1501,11 +1554,14 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       let requeued = 0;
       for (const message of batch.messages) {
         if (message.messageId && existingIds.has(message.messageId)) continue;
+        if (message.autopilotWakeExpired?.()) continue;
         this.enqueue({
           recipientId: batch.recipientId,
           messageId: message.messageId,
           source: { ...message.source },
           childReported: message.childReported,
+          allowAutopilotWake: message.allowAutopilotWake,
+          autopilotWakeExpired: message.autopilotWakeExpired,
           validateDispatch: message.validateDispatch,
           beforeProviderDispatch: message.beforeProviderDispatch,
           prompt: message.prompt,
@@ -1537,6 +1593,18 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         if (!isRunning(recipientId)) attempt(recipientId);
         else rest(recipientId);
       };
+    },
+    refreshAutopilotWakeups() {
+      for (const recipientId of new Set([...parentInboxes.keys(), ...inboxes.keys()]))
+        expireAutopilotReports(recipientId);
+      refreshInbox();
+      for (const [recipientId, inbox] of inboxes) {
+        if (
+          inbox.phase === "waiting" &&
+          inbox.messages.some((message) => message.allowAutopilotWake)
+        )
+          attempt(recipientId);
+      }
     },
     hasPendingTaskReport(recipientId, taskId, excludeMessageId) {
       const matches = ({ source, childReported, receipt }: Admitted) =>

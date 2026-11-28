@@ -84,6 +84,8 @@ const sourceSchema = z.discriminatedUnion("kind", [
     serverId: z.string().min(1).optional(),
     title: z.string().min(1).optional(),
     event: z.enum(["finished", "errored", "permission-required", "closed"]),
+    taskId: z.string().min(1).optional(),
+    rootMessageId: z.string().min(1).optional(),
   }),
 ]);
 export type AgentPromptSource = z.infer<typeof sourceSchema>;
@@ -812,7 +814,7 @@ export function formatAgentMessage(rawMessage: AgentMessage, recipientId?: strin
       ? ' escalate-to-parent="true"'
       : "";
   const topic =
-    source?.kind === "agent-message"
+    source?.kind === "agent-message" || source?.kind === "agent-notification"
       ? xmlAttr("task-id", source.taskId) + xmlAttr("root-message-id", source.rootMessageId)
       : "";
   return `<paseo-system version="1" ${attributes} message-id="${escapeXml(message.id)}"${server}${title}${event}${status}${escalate}${topic}>\n${escapeXml(text)}\n</paseo-system>`;

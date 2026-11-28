@@ -2066,6 +2066,9 @@ export class ACPAgentClient implements AgentClient {
 }
 
 export class ACPAgentSession implements AgentSession, ACPClient {
+  supportsMainControlAutopilot(): boolean {
+    return false;
+  }
   readonly provider: string;
   readonly capabilities: AgentCapabilityFlags;
 

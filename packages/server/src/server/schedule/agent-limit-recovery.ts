@@ -1,6 +1,7 @@
 import type { AgentLimitRecoveryRequest } from "@getpaseo/protocol/messages";
+import { isMainControlAgentLabels } from "@getpaseo/protocol/agent-labels";
 import type { Logger } from "pino";
-import type { AgentManager } from "../agent/agent-manager.js";
+import { delayedLimitRecoveryRunOptions, type AgentManager } from "../agent/agent-manager.js";
 import { sendPromptToAgent, waitForAgentRunStartWithTimeout } from "../agent/agent-prompt.js";
 import type { AgentStorage, StoredAgentRecord } from "../agent/agent-storage.js";
 import type { MessageReceipts } from "../message-receipts/index.js";
@@ -188,11 +189,22 @@ export class AgentLimitRecovery {
     workspaceRevision: string,
     limit: NonNullable<StoredAgentRecord["failedConversationLimit"]>,
   ): Promise<AgentLimitContinuation> {
+    const topic = this.deps.manager.getTurnTopicAttribution(agentId, turnId);
+    const agent = this.deps.manager.getAgent(agentId);
+    const autopilotGeneration =
+      agent && isMainControlAgentLabels(agent.labels)
+        ? this.deps.manager.mainControlAutopilot?.generation({
+            workspaceId,
+            topicKey: topic?.topicKey,
+          })
+        : undefined;
     const task: AgentLimitContinuation = {
       serverId: this.deps.serverId,
       workspaceId,
       workspaceRevision,
       turnId,
+      topic,
+      autopilotGeneration,
       fingerprint: limit.fingerprint,
       messageId: `rate-limit-continuation:${limitFingerprint([this.deps.serverId, workspaceId, agentId, turnId, limit.limitId, workspaceRevision])}`,
       runAt: limit.resetsAt,
@@ -282,7 +294,11 @@ export class AgentLimitRecovery {
             unarchive: false,
             idleOnly: true,
             logger,
-            runOptions: { recoveryIntent: "delayed-limit" },
+            runOptions: delayedLimitRecoveryRunOptions({
+              workspaceId: task.workspaceId,
+              mainAgentId: agentId,
+              ...task.topic,
+            }),
             validateDispatch: () =>
               this.validateHandoff(agentId, task, began ? "unknown" : "scheduled"),
             waitForCommandOutcome: true,
@@ -375,6 +391,19 @@ export class AgentLimitRecovery {
         "The original conversation or its delayed continuation is no longer eligible.",
       );
     await assertWorkspaceAutomationAllowedForWorkspace(this.deps.workspaces, task.workspaceId);
+    if (isMainControlAgentLabels(record.labels)) this.assertAutopilotGeneration(task);
+  }
+
+  private assertAutopilotGeneration(task: AgentLimitContinuation): void {
+    const autopilot = this.deps.manager.mainControlAutopilot;
+    const scope = { workspaceId: task.workspaceId, topicKey: task.topic?.topicKey };
+    if (
+      autopilot &&
+      (!autopilot.mayWake(scope) ||
+        (task.autopilotGeneration !== undefined &&
+          autopilot.generation(scope) !== task.autopilotGeneration))
+    )
+      throw new Error("Automatic advancement changed after this continuation was scheduled.");
   }
 
   private async requireAgent(
