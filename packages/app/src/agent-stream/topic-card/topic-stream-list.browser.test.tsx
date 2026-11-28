@@ -3,12 +3,28 @@ import {
   DaemonClient,
   MainControlAutopilotRequestError,
 } from "@getpaseo/client/internal/daemon-client";
-import type { WorkspaceDurableItem, WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
+import type {
+  TopicThreadEntry,
+  WorkspaceDurableItem,
+  WorkspaceTaskSummary,
+  WorkspaceTodoItem,
+} from "@getpaseo/protocol/messages";
 import type { TopicControlView } from "@getpaseo/protocol/topic-control";
 import { PortalProvider } from "@gorhom/portal";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act } from "react";
+import {
+  act,
+  createContext,
+  Profiler,
+  StrictMode,
+  useCallback,
+  useContext,
+  useLayoutEffect,
+  useRef,
+} from "react";
 import { createRoot, type Root } from "react-dom/client";
+import type { View, ViewProps, ViewStyle } from "react-native";
+import { getWebProps } from "react-native-unistyles/web";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
 import { applyWorkspaceTasksUpdateToCache } from "@/composer/workspace-task-ledger/query";
@@ -18,6 +34,11 @@ import { PaneProvider, type PaneContextValue } from "@/panels/pane-context";
 import { getHostRuntimeStore, type HostRuntimeSnapshot } from "@/runtime/host-runtime";
 import { useSessionStore } from "@/stores/session-store";
 import { buildTopicAgentKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
+import { workspaceTodosQueryKey } from "@/todos/queries";
+import {
+  workspaceTopicAnchorsQueryKey,
+  workspaceTopicEntriesQueryKey,
+} from "@/topic-threads/queries";
 import type { StreamItem } from "@/types/stream";
 import { resolveReplyComposerDraftKey } from "./submit-topic-reply";
 import { TopicStreamList } from "./topic-stream-list";
@@ -68,6 +89,153 @@ let root: Root;
 let queryClient: QueryClient;
 let previousSessions: ReturnType<typeof useSessionStore.getState>["sessions"];
 let compactTestLayout = false;
+const RefRefresh = createContext("0:0");
+const observedViewId = "observed-topic-layout-view";
+const observedViewStyle = { minWidth: 1 };
+let refObservation: ReturnType<typeof observeRefs> | undefined;
+let cardRenders: number | undefined;
+let previousCardProps: Record<string, unknown> | undefined;
+let changedCardProps: string[] = [];
+
+function observeRefs() {
+  return {
+    calls: 0,
+    listCommits: 0,
+    forwardingRef: false,
+    strictLifecycle: [] as string[],
+    sameNodeReattaches: new Map<Element, number>(),
+    detached: new Set<Element>(),
+  };
+}
+
+function recordListCommit() {
+  if (refObservation) refObservation.listCommits++;
+}
+
+function StrictLifecycleProbe() {
+  useLayoutEffect(() => {
+    const observation = refObservation;
+    observation?.strictLifecycle.push("setup");
+    return () => {
+      observation?.strictLifecycle.push("cleanup");
+    };
+  }, []);
+  return null;
+}
+
+function ObservedLayoutView({
+  observation,
+  baseView,
+  ref,
+  ...props
+}: ViewProps & {
+  ref: (node: View | null) => void;
+  observation: ReturnType<typeof observeRefs>;
+  baseView: typeof View;
+}) {
+  // Exercise the wrapper on every unrelated parent update, even if the real memo card bails out.
+  const [nodeVersion] = useContext(RefRefresh).split(":");
+  const BaseView = baseView;
+  const lastNode = useRef<Element | null>(null);
+  const setRef = useCallback(
+    (node: View | null) => {
+      const element = node as unknown as Element | null;
+      const previous = lastNode.current;
+      if (element) {
+        if (++observation.calls > 120) throw new Error("Topic ref attachments did not settle");
+        if (previous === element && observation.detached.has(element)) {
+          const repeats = observation.sameNodeReattaches.get(element) ?? 0;
+          observation.sameNodeReattaches.set(element, repeats + 1);
+        }
+        observation.detached.delete(element);
+        lastNode.current = element;
+      } else if (previous) {
+        observation.detached.add(previous);
+      }
+      observation.forwardingRef = true;
+      try {
+        ref(node);
+      } finally {
+        observation.forwardingRef = false;
+      }
+    },
+    [observation, ref],
+  );
+  // This public web API uses the same ref factory and CSS registry as Metro's View wrapper.
+  const { className, ref: styledRef } = getWebProps(observedViewStyle, setRef);
+  const style = { $$css: true, unistyles: className } as ViewStyle;
+  return (
+    <BaseView
+      key={nodeVersion}
+      {...props}
+      ref={styledRef}
+      testID={observedViewId}
+      style={[props.style, style]}
+    />
+  );
+}
+
+vi.mock("react-native", async (importOriginal) => {
+  const original = await importOriginal<typeof import("react-native")>();
+  return {
+    ...original,
+    View: function TestView(props: ViewProps & { ref?: React.Ref<View> }) {
+      if (
+        refObservation &&
+        props.testID === undefined &&
+        props.collapsable === false &&
+        props.onLayout &&
+        typeof props.ref === "function"
+      ) {
+        return (
+          <ObservedLayoutView
+            {...props}
+            ref={props.ref}
+            observation={refObservation}
+            baseView={original.View}
+          />
+        );
+      }
+      return <original.View {...props} />;
+    },
+  };
+});
+
+vi.mock("lucide-react-native", async (importOriginal) => {
+  const original = await importOriginal<typeof import("lucide-react-native")>();
+  return {
+    ...original,
+    // The browser stub renders no icon, leaving this icon-only button without a hit area.
+    Square: () => (cardRenders === undefined ? null : <span aria-hidden>□</span>),
+    Check: () => (cardRenders === undefined ? null : <span aria-hidden>✓</span>),
+  };
+});
+
+vi.mock("./topic-thread-card", async (importOriginal) => {
+  const original = await importOriginal<typeof import("./topic-thread-card")>();
+  type Props = React.ComponentProps<typeof original.TopicThreadCard>;
+  const memoCard = original.TopicThreadCard as React.MemoExoticComponent<
+    React.ComponentType<Props>
+  >;
+  const RenderCard = memoCard.type;
+  return {
+    ...original,
+    TopicThreadCard: {
+      ...memoCard,
+      // Count inside the original memo boundary so parent commits are not counted as card renders.
+      type: function ObservedTopicThreadCard(props: Props) {
+        if (cardRenders !== undefined) {
+          cardRenders++;
+          changedCardProps = Object.entries(props)
+            .filter(([key, value]) => !Object.is(previousCardProps?.[key], value))
+            .map(([key]) => key);
+          previousCardProps = { ...props };
+        }
+        return <RenderCard {...props} />;
+      },
+    },
+  };
+});
 
 vi.mock("@/constants/layout", async (importOriginal) => {
   const layout = await importOriginal<typeof import("@/constants/layout")>();
@@ -98,6 +266,8 @@ afterEach(async () => {
     root.unmount();
   });
   queryClient.clear();
+  refObservation = undefined;
+  cardRenders = undefined;
   useSessionStore.setState({ sessions: previousSessions });
   vi.restoreAllMocks();
   container.remove();
@@ -108,6 +278,8 @@ function setup(
     workspaceDurableItemsV1?: true;
     mainControlAutopilot?: true;
     workspaceTopicControlV1?: true;
+    workspaceTopicThreads?: true;
+    workspaceTodos?: true;
   },
   tasks: WorkspaceTaskSummary[] = [task],
 ) {
@@ -157,34 +329,54 @@ function topicTestPane(tabId = pane.tabId) {
   return { ...pane, tabId };
 }
 
+const empty = [] as const;
+
 async function paint(
   streamItems: readonly StreamItem[] = messages,
-  options: { unmount?: boolean; tabId?: string; onErrorToast?: (message: string) => void } = {},
+  options: {
+    unmount?: boolean;
+    tabId?: string;
+    onErrorToast?: (message: string) => void;
+    refresh?: number;
+    nodeVersion?: number;
+  } = {},
 ) {
   const paneValue = topicTestPane(options.tabId);
+  const viewRevision = `${options.nodeVersion ?? 0}:${options.refresh ?? 0}`;
+  const list = options.unmount ? null : (
+    <TopicStreamList
+      serverId={serverId}
+      workspaceId={workspaceId}
+      mainAgentId={mainAgentId}
+      workspaceHasTopic
+      streamItems={streamItems}
+      streamHead={empty}
+      pendingPermissions={empty}
+      isTurnActive={false}
+      isPaneFocused
+      onErrorToast={options.onErrorToast}
+    />
+  );
   await act(async () => {
-    root.render(
+    const tree = (
       <QueryClientProvider client={queryClient}>
         <PortalProvider>
           <PaneProvider value={paneValue}>
-            {options.unmount ? null : (
-              <TopicStreamList
-                serverId={serverId}
-                workspaceId={workspaceId}
-                mainAgentId={mainAgentId}
-                workspaceHasTopic
-                streamItems={streamItems}
-                streamHead={[]}
-                pendingPermissions={[]}
-                isTurnActive={false}
-                isPaneFocused
-                onErrorToast={options.onErrorToast}
-              />
-            )}
+            <RefRefresh.Provider value={viewRevision}>
+              {refObservation && list ? (
+                <Profiler id="topic-stream-list" onRender={recordListCommit}>
+                  {list}
+                  <StrictLifecycleProbe />
+                </Profiler>
+              ) : (
+                list
+              )}
+            </RefRefresh.Provider>
           </PaneProvider>
         </PortalProvider>
-      </QueryClientProvider>,
+      </QueryClientProvider>
     );
+    root.render(refObservation ? <StrictMode>{tree}</StrictMode> : tree);
   });
 }
 
@@ -252,6 +444,279 @@ it("sends an edited decision note to the legacy durable-item API", async () => {
   });
   expect(topicDecide).not.toHaveBeenCalled();
   await expect.element(slot).not.toBeInTheDocument();
+});
+
+it("keeps the real memoized topic card stable while its parent updates and can still complete a todo", async () => {
+  const client = setup({
+    workspaceTodos: true,
+    workspaceDurableItemsV1: true,
+    workspaceTopicThreads: true,
+  });
+  queryClient.setQueryData(workspaceTopicEntriesQueryKey(serverId, workspaceId, mainAgentId), []);
+  queryClient.setQueryData(workspaceTopicAnchorsQueryKey(serverId, workspaceId, mainAgentId), []);
+  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+    requestId: "list-topic-entries",
+    workspaceId,
+    entries: [],
+    error: null,
+  });
+  vi.spyOn(client, "listWorkspaceDurableItems").mockResolvedValue({
+    requestId: "list-durable-items",
+    nextCursor: null,
+    items: [],
+    error: null,
+  });
+  queryClient.setQueryData(durableItemsQueryKey(serverId, workspaceId), []);
+  const todo: WorkspaceTodoItem = {
+    todoId: "canary-todo",
+    workspaceId,
+    title: "Verify the canary",
+    status: "pending",
+    checklist: [],
+    dueAt: null,
+    remindBeforeMinutes: null,
+    snoozedUntil: null,
+    lastDueNotifiedAt: null,
+    source: { mainAgentId, topicKey, taskId: task.taskId, topicTitlePreview: task.title },
+    assignedAgentId: null,
+    revision: 1,
+    createdAt,
+    updatedAt: createdAt,
+    completedAt: null,
+  };
+  const completed = { ...todo, status: "completed" as const, revision: 2, completedAt: createdAt };
+  queryClient.setQueryData(workspaceTodosQueryKey(serverId, workspaceId), [todo]);
+  vi.spyOn(client, "listWorkspaceTodos").mockResolvedValue({
+    requestId: "list-todos",
+    items: [todo],
+    error: null,
+  });
+  const setStatus = vi.spyOn(client, "setWorkspaceTodoStatus").mockResolvedValue({
+    requestId: "complete-todo",
+    item: completed,
+    error: null,
+  });
+  cardRenders = 0;
+  await paint();
+  await page.getByTestId(`topic-overview-row-${topicKey}`).click();
+  const toggle = page.getByTestId(`topic-linked-todo-toggle-${todo.todoId}`);
+  await expect.element(toggle).toBeVisible();
+  await expect.element(toggle).toHaveTextContent("□");
+  const mountedRenders = cardRenders;
+  expect(mountedRenders).toBeGreaterThan(0);
+
+  for (let update = 1; update <= 16; update++) await paint();
+  expect(cardRenders, changedCardProps.join(", ")).toBe(mountedRenders);
+
+  await toggle.click();
+  expect(setStatus).toHaveBeenCalledExactlyOnceWith({
+    workspaceId,
+    todoId: todo.todoId,
+    expectedRevision: 1,
+    status: "completed",
+  });
+  await expect.element(toggle).toHaveTextContent("✓");
+});
+
+it("settles real Unistyles ref churn and jumps to a late report by its source alias", async () => {
+  setListViewport(310);
+  const client = setup({ workspaceTopicThreads: true, workspaceTopicControlV1: true });
+  const observation = observeRefs();
+  refObservation = observation;
+  const authorAgentId = "canary-reporter";
+  const sourceMessageId = JSON.stringify([serverId, authorAgentId, "canary-report"]);
+  const entry: TopicThreadEntry = {
+    entryId: "report-entry",
+    workspaceId,
+    mainAgentId,
+    topicKey,
+    taskId: task.taskId,
+    rootMessageId: task.rootMessageId,
+    role: "agent_reply",
+    authorAgentId,
+    routedAgentId: mainAgentId,
+    sourceMessageId,
+    text: "Canary metrics verified",
+    status: "completed",
+    origin: "subagent_report",
+    seq: 1,
+    createdAt,
+    updatedAt: createdAt,
+  };
+  const scope = { workspaceId, mainAgentId };
+  const address = { ...scope, subscriptionId: "report-control", snapshotEpoch: "report-epoch" };
+  vi.spyOn(client, "subscribeWorkspaceTopicControl").mockReturnValue({
+    subscriptionId: address.subscriptionId,
+    ready: new Promise<never>(() => {}),
+    subscribe(listener) {
+      listener.snapshot({
+        ...address,
+        active: true,
+        status: "ok",
+        revision: 1,
+        access: "read_only",
+      });
+      return noop;
+    },
+    release: async () => {},
+  });
+  const paddingReports = Array.from({ length: 6 }, (_, index) => ({
+    delegationId: `other-report-${index}`,
+    state: "pending" as const,
+  }));
+  const control: TopicControlView = {
+    scope: { ...scope, topicKey, taskId: task.taskId, rootMessageId: task.rootMessageId },
+    revision: 1,
+    delegations: [],
+    reportCoverage: {
+      revision: 1,
+      required: 13,
+      received: 1,
+      reports: [
+        ...paddingReports,
+        {
+          delegationId: "target-report",
+          state: "received",
+          recipient: { targetAgentId: authorAgentId, targetServerId: serverId },
+          sourceMessageId,
+        },
+        ...paddingReports.map(({ delegationId, state }) => ({
+          delegationId: `${delegationId}-after`,
+          state,
+        })),
+      ],
+    },
+    acceptance: { state: "not_requested" },
+    inputs: [],
+    permissions: [],
+    milestones: [],
+  };
+  vi.spyOn(client, "listWorkspaceTopicControl").mockResolvedValue({
+    requestId: "list-report-control",
+    result: {
+      status: "ok",
+      snapshot: {
+        ...scope,
+        snapshotEpoch: address.snapshotEpoch,
+        revision: 1,
+        topics: [control],
+        nextCursor: null,
+      },
+    },
+  });
+  const entriesKey = workspaceTopicEntriesQueryKey(serverId, workspaceId, mainAgentId);
+  queryClient.setQueryData(entriesKey, []);
+  queryClient.setQueryData(workspaceTopicAnchorsQueryKey(serverId, workspaceId, mainAgentId), []);
+  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+    requestId: "list-report-entries",
+    workspaceId,
+    entries: [],
+    error: null,
+  });
+  const pendingScroll = () =>
+    useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[mainKey];
+  const jumpToSource = () =>
+    useTopicStreamViewStore.getState().requestScrollToTopic(mainKey, topicKey, false, {
+      workspaceId,
+      attention: { kind: "reply", itemId: sourceMessageId },
+    });
+  const publishEntry = (entries: TopicThreadEntry[]) =>
+    act(async () => {
+      queryClient.setQueryData(entriesKey, entries);
+    });
+  await paint();
+  expect(observation.strictLifecycle).toEqual(["setup", "cleanup", "setup"]);
+  await page.getByTestId(`topic-overview-row-${topicKey}`).click();
+  const disclosure = page.getByTestId(`topic-reports-toggle-${topicKey}`);
+  await expect.element(disclosure).toBeVisible();
+  const scroller = page.getByTestId("topic-detail").element() as HTMLElement;
+  const report = page.getByTestId(`topic-reply-thread-${entry.entryId}`);
+  const observedSelector = `[data-testid="${observedViewId}"]`;
+  const currentSlot = () => {
+    const slot = report.element().closest(observedSelector);
+    if (!(slot instanceof HTMLElement)) throw new Error("Expected the styled ReplyLayoutSlot");
+    return slot;
+  };
+
+  // Keep scroll events out of the commit-count assertions below.
+  await act(async () => (disclosure.element() as HTMLElement).click());
+  await publishEntry([entry]);
+  await expect.element(report).toBeInTheDocument();
+  const slot = currentSlot();
+  expect(getComputedStyle(slot).minWidth).toBe("1px");
+  await act(async () => {
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+  });
+  const repeats = observation.sameNodeReattaches.get(slot) ?? 0;
+  const calls = observation.calls;
+  const commits = observation.listCommits;
+  for (let refresh = 1; refresh <= 16; refresh++) await paint(messages, { refresh });
+  await new Promise(requestAnimationFrame);
+  expect((observation.sameNodeReattaches.get(slot) ?? 0) - repeats).toBe(16);
+  expect(observation.calls - calls).toBeLessThan(48);
+  expect(observation.listCommits - commits, "one list commit per parent refresh").toBe(16);
+
+  expect([...scroller.querySelectorAll(observedSelector)]).toEqual([slot]);
+  const queued: VoidFunction[] = [];
+  const queue = globalThis.queueMicrotask;
+  let holdRefNotifications = true;
+  vi.spyOn(globalThis, "queueMicrotask").mockImplementation((callback) => {
+    if (holdRefNotifications && observation.forwardingRef) queued.push(callback);
+    else queue(callback);
+  });
+  const beforeReplacement = observation.listCommits;
+  await paint(messages, { nodeVersion: 1 });
+  const replacement = currentSlot();
+  expect(replacement).not.toBe(slot);
+  expect(slot.isConnected).toBe(false);
+  expect(observation.detached.has(slot)).toBe(true);
+  expect([...scroller.querySelectorAll(observedSelector)]).toEqual([replacement]);
+  expect(queued).toHaveLength(1);
+  expect(observation.listCommits - beforeReplacement).toBe(1);
+
+  holdRefNotifications = false;
+  const beforePublish = observation.listCommits;
+  await act(async () => queued.shift()?.());
+  expect(observation.listCommits - beforePublish, "one layout commit for the new DOM node").toBe(1);
+  expect(queued).toHaveLength(0);
+
+  await publishEntry([]);
+  await expect.element(report).not.toBeInTheDocument();
+  expect(replacement.isConnected).toBe(false);
+  expect(observation.detached.has(replacement)).toBe(true);
+  let requestId: number | undefined;
+  await act(async () => {
+    requestId = jumpToSource();
+  });
+  expect(pendingScroll()?.requestId).toBe(requestId);
+  await publishEntry([entry]);
+  await expect.element(report).toBeInViewport();
+  await expect.poll(pendingScroll).toBeNull();
+  const remounted = currentSlot();
+  expect(remounted).not.toBe(replacement);
+  const reportOffset = () =>
+    remounted.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+  await expect.poll(() => Math.abs(reportOffset() - 12)).toBeLessThanOrEqual(1);
+
+  holdRefNotifications = true;
+  await paint(messages, { nodeVersion: 2 });
+  expect(currentSlot()).not.toBe(remounted);
+  expect(queued).toHaveLength(1);
+  await paint(messages, { unmount: true });
+  await expect.element(report).not.toBeInTheDocument();
+  expect(observation.strictLifecycle).toEqual(["setup", "cleanup", "setup", "cleanup"]);
+  expect(queued).toHaveLength(1);
+
+  // React ignores updates after unmount. Look for a snapshot read inside the stale callback
+  // itself so a silent dispatch cannot pass merely because the profiler sees no commit.
+  const readMapSize = vi.spyOn(Map.prototype, "size", "get");
+  try {
+    queued.shift()?.();
+    expect(readMapSize).not.toHaveBeenCalled();
+  } finally {
+    readMapSize.mockRestore();
+  }
 });
 
 it("locates the exact read-only approval without exposing write actions", async () => {

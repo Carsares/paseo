@@ -1012,7 +1012,7 @@ export const TopicStreamList = memo(function TopicStreamList({
     isPaneFocused,
   );
   const durableItemsConfirmed = isDurableQueryConfirmed(durableResult);
-  const setTodoStatus = useSetWorkspaceTodoStatus(serverId);
+  const { mutate: setTodoStatus } = useSetWorkspaceTodoStatus(serverId);
   const { hasOlder, isLoadingOlder, loadOlder } = useLoadOlderAgentHistory({
     serverId,
     agentId: mainAgentId,
@@ -1229,16 +1229,49 @@ export const TopicStreamList = memo(function TopicStreamList({
   const scrollViewRef = useRef<ScrollView>(null);
   const attentionViewportRef = useRef<View>(null);
   const attentionRowsRef = useRef(new Map<string, View>());
+  const publishedAttentionRowsRef = useRef(new Map<string, View>());
+  const scheduleAttentionLayoutRef = useRef<(() => void) | null>(null);
   const [attentionLayoutVersion, updateAttentionLayout] = useReducer(
     (version: number) => version + 1,
     0,
   );
+  useLayoutEffect(() => {
+    let queued = false;
+    const schedule = () => {
+      if (queued) return;
+      queued = true;
+      // Unistyles can detach and reattach the same node during a single commit.
+      queueMicrotask(() => {
+        if (scheduleAttentionLayoutRef.current !== schedule) return;
+        queued = false;
+        const rows = attentionRowsRef.current;
+        const published = publishedAttentionRowsRef.current;
+        if (rows.size === published.size) {
+          let unchanged = true;
+          for (const [key, row] of rows) {
+            if (published.get(key) !== row) {
+              unchanged = false;
+              break;
+            }
+          }
+          if (unchanged) return;
+        }
+        publishedAttentionRowsRef.current = new Map(rows);
+        updateAttentionLayout();
+      });
+    };
+    scheduleAttentionLayoutRef.current = schedule;
+    schedule(); // Include refs attached before setup, including after a StrictMode replay.
+    return () => {
+      scheduleAttentionLayoutRef.current = null;
+    };
+  }, []);
   const registerAttentionRow = useCallback((key: string, row: View | null) => {
     const rows = attentionRowsRef.current;
     if (row ? rows.get(key) === row : !rows.has(key)) return;
     if (row) rows.set(key, row);
     else rows.delete(key);
-    updateAttentionLayout();
+    scheduleAttentionLayoutRef.current?.();
   }, []);
   const cardLayoutsRef = useRef<Map<string, TopicLayoutRect>>(new Map());
   const viewportBoundsRef = useRef<TopicViewportBounds>({ scrollY: 0, height: 0, measured: false });
@@ -1735,9 +1768,10 @@ export const TopicStreamList = memo(function TopicStreamList({
     [agentKey, requestScrollToTopic],
   );
 
+  const { refetch: refetchDurableItems } = durableResult;
   const handleRefreshDurableItems = useCallback(() => {
-    void durableResult.refetch?.();
-  }, [durableResult]);
+    void refetchDurableItems?.();
+  }, [refetchDurableItems]);
 
   const sendDurableDecision = useCallback(
     (scopeKey: string, request: DurableTopicDecisionRequest) =>
@@ -1896,7 +1930,7 @@ export const TopicStreamList = memo(function TopicStreamList({
     (todo: WorkspaceTodoItem, topic: TopicUnit) => {
       const canWrite = writeGuardFor(topic);
       if (!canWrite()) return;
-      setTodoStatus.mutate({
+      setTodoStatus({
         canWrite,
         workspaceId,
         todoId: todo.todoId,
