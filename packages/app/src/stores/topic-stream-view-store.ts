@@ -38,6 +38,7 @@ export interface ActiveTopicDecisionContext {
 
 export interface ActiveTopicReplyTarget {
   topicKey: string;
+  draftTopicKey?: string;
   taskId?: string;
   rootMessageId?: string;
   leadAgentId?: string;
@@ -135,6 +136,9 @@ const MAX_PERSISTED_AGENT_KEYS = 200;
 const TopicStreamViewPersistedSchema = z.strictObject({
   viewModeByAgentKey: z.record(z.string(), z.enum(["topics", "timeline"])).optional(),
   unreadOnlyByAgentKey: z.record(z.string(), z.boolean()).optional(),
+  archivedTopicsByScope: z.record(z.string(), z.record(z.string(), z.literal(true))).optional(),
+  topicDraftAliasesByScope: z.record(z.string(), z.record(z.string(), z.string())).optional(),
+  archivedOnlyByScope: z.record(z.string(), z.boolean()).optional(),
 });
 
 type TopicStreamViewPersistedState = z.infer<typeof TopicStreamViewPersistedSchema>;
@@ -232,6 +236,10 @@ export interface TopicStreamViewState {
   setExplicitControlRecipient: (key: string, delegationId?: string) => void;
   viewModeByAgentKey: Record<string, TopicStreamViewMode>;
   unreadOnlyByAgentKey: Record<string, boolean>;
+  archivedTopicsByScope: Record<string, Record<string, true>>;
+  topicDraftAliasesByScope: Record<string, Record<string, string>>;
+  rememberTopicDraftAliases: (scope: string, aliases: Record<string, string>) => void;
+  archivedOnlyByScope: Record<string, boolean>;
   expandedProcessByTopicKey: Record<string, boolean>;
   expandedHistoryByTopicKey: Record<string, boolean>;
   expandedConflictsByTopicKey: Record<string, boolean>;
@@ -246,6 +254,8 @@ export interface TopicStreamViewState {
   setViewMode: (agentKey: string, mode: TopicStreamViewMode) => void;
   setUnreadOnly: (agentKey: string, unreadOnly: boolean) => void;
   toggleUnreadOnly: (agentKey: string) => void;
+  setTopicArchived: (scopeKey: string, topicKeys: readonly string[], archived: boolean) => void;
+  setArchivedOnly: (scopeKey: string, archivedOnly: boolean) => void;
   setDurableDecisionIntent: (key: string, intent: DurableDecisionIntent | null) => void;
   setProcessExpanded: (disclosureKey: string, expanded: boolean) => void;
   setHistoryExpanded: (disclosureKey: string, expanded: boolean) => void;
@@ -482,6 +492,9 @@ export function createTopicStreamViewStore(backingStorage: StateStorage = AsyncS
           }),
         viewModeByAgentKey: {},
         unreadOnlyByAgentKey: {},
+        archivedTopicsByScope: {},
+        topicDraftAliasesByScope: {},
+        archivedOnlyByScope: {},
         expandedProcessByTopicKey: {},
         expandedHistoryByTopicKey: {},
         expandedConflictsByTopicKey: {},
@@ -529,6 +542,38 @@ export function createTopicStreamViewStore(backingStorage: StateStorage = AsyncS
             unreadOnlyByAgentKey: boundRecord({
               ...state.unreadOnlyByAgentKey,
               [agentKey]: !(state.unreadOnlyByAgentKey[agentKey] ?? false),
+            }),
+          })),
+
+        rememberTopicDraftAliases: (scope, aliases) =>
+          set((state) => ({
+            topicDraftAliasesByScope: {
+              ...state.topicDraftAliasesByScope,
+              [scope]: { ...state.topicDraftAliasesByScope[scope], ...aliases },
+            },
+          })),
+
+        setTopicArchived: (scopeKey, topicKeys, archived) =>
+          set((state) => {
+            const previous = state.archivedTopicsByScope[scopeKey];
+            const changed = topicKeys.filter((key) => Boolean(previous?.[key]) !== archived);
+            if (!changed.length) return state;
+            const topics = { ...previous };
+            for (const key of changed) {
+              if (archived) topics[key] = true;
+              else delete topics[key];
+            }
+            const scopes = { ...state.archivedTopicsByScope };
+            if (Object.keys(topics).length) scopes[scopeKey] = topics;
+            else delete scopes[scopeKey];
+            return { archivedTopicsByScope: scopes };
+          }),
+
+        setArchivedOnly: (scopeKey, archivedOnly) =>
+          set((state) => ({
+            archivedOnlyByScope: boundRecord({
+              ...state.archivedOnlyByScope,
+              [scopeKey]: archivedOnly,
             }),
           })),
 
@@ -828,6 +873,9 @@ export function createTopicStreamViewStore(backingStorage: StateStorage = AsyncS
         partialize: (state) => ({
           viewModeByAgentKey: state.viewModeByAgentKey,
           unreadOnlyByAgentKey: state.unreadOnlyByAgentKey,
+          archivedTopicsByScope: state.archivedTopicsByScope,
+          topicDraftAliasesByScope: state.topicDraftAliasesByScope,
+          archivedOnlyByScope: state.archivedOnlyByScope,
         }),
       },
     ),

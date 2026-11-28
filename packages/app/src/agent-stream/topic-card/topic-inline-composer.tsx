@@ -105,6 +105,7 @@ export interface TopicInlineComposerProps {
   workspaceId?: string;
   mainAgentId?: string;
   topicKey: string;
+  draftTopicKey?: string;
   taskId?: string;
   rootMessageId?: string;
   leadTitle?: string;
@@ -141,7 +142,7 @@ export const TopicInlineComposer = memo(function TopicInlineComposer(
     serverId: props.serverId ?? "",
     workspaceId: props.workspaceId ?? "",
     agentId: props.agentKey,
-    topicKey: props.topicKey,
+    topicKey: props.draftTopicKey ?? props.topicKey,
   });
   return <TopicInlineComposerEditor key={draftKey} draftKey={draftKey} {...props} />;
 });
@@ -233,8 +234,13 @@ function useInlineReplyScope({
   };
 }
 
+function isPromotedTopicDraft(draftTopicKey: string | undefined, currentTopicKey: string) {
+  return draftTopicKey !== undefined && draftTopicKey !== currentTopicKey;
+}
+
 function TopicInlineComposerEditor({
   draftKey,
+  draftTopicKey,
   agentKey,
   serverId,
   mainAgentId = agentKey,
@@ -261,9 +267,20 @@ function TopicInlineComposerEditor({
   const burstAvailable = !isCompact && verifiedRecipient !== undefined;
   const burstEnabled = burstAvailable && settings.burstDraftEnabled;
   const [expanded, setExpanded] = useState<boolean>();
-  const routeMode = useTopicStreamViewStore(
-    (state) => state.inlineReplyDrafts[draftKey]?.routeMode ?? "auto",
-  );
+  const fromUnboundTopic = isPromotedTopicDraft(draftTopicKey, topicKey);
+  const draftTaskId = fromUnboundTopic ? undefined : taskId;
+  const mainBurstScope = buildInlineTopicBurstScope(draftKey, draftTaskId, rootMessageId, {
+    kind: "main",
+    agentId: mainAgentId,
+  });
+  const routeMode = useTopicStreamViewStore((state) => {
+    const saved = state.inlineReplyDrafts[draftKey]?.routeMode;
+    const mainDraft = state.inlineReplyDrafts[mainBurstScope];
+    return (
+      saved ??
+      (fromUnboundTopic && (mainDraft?.text || mainDraft?.attachments.length) ? "main" : "auto")
+    );
+  });
   const {
     burstRecipient,
     draftRoute,
@@ -273,7 +290,7 @@ function TopicInlineComposerEditor({
     tailKey,
   } = useInlineReplyScope({
     draftKey,
-    taskId,
+    taskId: draftTaskId,
     rootMessageId,
     routeMode,
     mainAgentId,
@@ -282,10 +299,6 @@ function TopicInlineComposerEditor({
     leadServerId,
     verifiedRecipient,
     explicitDelegationId,
-  });
-  const mainBurstScope = buildInlineTopicBurstScope(draftKey, taskId, rootMessageId, {
-    kind: "main",
-    agentId: mainAgentId,
   });
   const {
     segments,
@@ -421,9 +434,9 @@ function TopicInlineComposerEditor({
     if (isSubmitting || isTopicComposerDraftSubmitting(draftKey)) return;
     updateDraft(draftKey, (current) => ({
       ...current,
-      routeMode: current.routeMode === "main" ? "auto" : "main",
+      routeMode: routeMode === "main" ? "auto" : "main",
     }));
-  }, [draftKey, isSubmitting, updateDraft]);
+  }, [draftKey, isSubmitting, updateDraft, routeMode]);
 
   const addAttachments = useCallback(async () => {
     if (

@@ -75,7 +75,14 @@ import { TurnSummaryLine } from "./turn-collapse/summary-line";
 import { findLatestAgentSourceGroupId, getAgentSourcePresentation } from "./agent-interactions";
 import { UnreadAgentSourceContext } from "./source-header";
 import { AgentSourceMessageRow } from "./source-message-row";
-import { type AgentStreamRenderModel, buildAgentStreamRenderModel } from "./model";
+import {
+  type AgentStreamRenderModel,
+  buildAgentStreamRenderModel,
+  withVisibleStreamHistory,
+} from "./model";
+import { MainHistoryFoldControl } from "./history-fold/control";
+import { keepsMainTimelineDetailVisible } from "./history-fold/model";
+import { useMainHistoryFold } from "./history-fold/use-history-fold";
 import { resolveStreamRenderStrategy } from "./strategy-resolver";
 import type {
   StreamMessageScrollCompletion,
@@ -265,6 +272,7 @@ type StreamPresentationResult = ReturnType<ReturnType<typeof createStreamPresent
 function findLoadedTopicJumpItem(
   presentation: StreamPresentationResult,
   jump: NonNullable<ReturnType<typeof usePendingTopicMessageJump>>,
+  canOpenTimelineTopic: boolean | undefined,
 ): StreamItem | undefined {
   const find = (matches: (item: StreamItem) => boolean) =>
     presentation.sourceTail.find(matches) ??
@@ -280,9 +288,19 @@ function findLoadedTopicJumpItem(
         )
       : undefined) ??
     (jump.messageId !== null
-      ? find((item) => getStreamItemMessageId(item) === jump.messageId)
+      ? (find((item) => getStreamItemMessageId(item) === jump.messageId) ??
+        (canOpenTimelineTopic
+          ? find((item) => matchesMainMessageReference(item, jump.messageId))
+          : undefined))
       : undefined)
   );
+}
+
+function matchesMainMessageReference(item: StreamItem, messageId: string | null): boolean {
+  if (messageId === null) return false;
+  if (item.kind === "assistant_message") return item.messageId === messageId;
+  if (item.kind !== "user_message") return false;
+  return item.messageId === messageId || item.clientMessageId === messageId;
 }
 
 function resolveLoadedTopicJumpRowId(
@@ -359,6 +377,7 @@ async function runTopicJumpTimelineFetch(input: {
 
 function useTopicMessageJumpEffect(input: {
   isActive: boolean;
+  canOpenTimelineTopic: boolean | undefined;
   resolvedServerId: string;
   agentId: string;
   presentation: StreamPresentationResult;
@@ -371,6 +390,7 @@ function useTopicMessageJumpEffect(input: {
 }): void {
   const {
     isActive,
+    canOpenTimelineTopic,
     resolvedServerId,
     agentId,
     presentation,
@@ -407,7 +427,11 @@ function useTopicMessageJumpEffect(input: {
       return;
     }
 
-    const loadedItem = findLoadedTopicJumpItem(presentation, pendingTopicMessageJump);
+    const loadedItem = findLoadedTopicJumpItem(
+      presentation,
+      pendingTopicMessageJump,
+      canOpenTimelineTopic,
+    );
     if (loadedItem) {
       if (scrollAbort.current) return;
       const loadedMessageId = getStreamItemMessageId(loadedItem);
@@ -481,6 +505,7 @@ function useTopicMessageJumpEffect(input: {
     }
   }, [
     agentId,
+    canOpenTimelineTopic,
     handleTimelineHistoryLoadError,
     isActive,
     jumpFetchTick,
@@ -1037,6 +1062,10 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     const isTimelineDetached = useSessionStore(
       (state) => state.sessions[resolvedServerId]?.agentTimelineHasNewer.get(agentId) === true,
     );
+    const pendingPermissionItems = useMemo(
+      () => Array.from(pendingPermissions.values()).filter((perm) => perm.agentId === agentId),
+      [pendingPermissions, agentId],
+    );
 
     const workspaceRoot = context.cwd?.trim() || "";
     const { revealDirectory } = useFileExplorerActions({
@@ -1135,6 +1164,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
           expandedTurnHostIds,
           isTurnActive,
           activeTurnId: effectiveTurnPresentation.turnId,
+          keepTurnDetailVisible: canOpenTimelineTopic ? keepsMainTimelineDetailVisible : undefined,
           showAgentInteractions,
         }),
       [
@@ -1147,6 +1177,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
         expandedTurnHostIds,
         isTurnActive,
         effectiveTurnPresentation.turnId,
+        canOpenTimelineTopic,
         showAgentInteractions,
       ],
     );
@@ -1188,6 +1219,28 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       effectiveTurnPresentation.startedAt,
       historyWindowStart,
     ]);
+    const {
+      control: foldControl,
+      toggle: toggleHistoryFold,
+      revealMessage: revealHistoryFold,
+      replacements: readingRowReplacements,
+      visibleHistory,
+    } = useMainHistoryFold({
+      enabled: canOpenTimelineTopic,
+      serverId: resolvedServerId,
+      agentId,
+      epoch: timelineEpoch,
+      source: effectiveStreamItems,
+      history: baseRenderModel.history,
+      presentation,
+      turn: effectiveTurnPresentation,
+      hasPendingPermission: pendingPermissionItems.length > 0,
+      onCollapse: nearBottom.preserveReadingOnLayout,
+    });
+    useEffect(() => {
+      if (!canOpenTimelineTopic || !isActive) return;
+      return viewportRef.current?.subscribeToScrollIntent?.(nearBottom.confirmReadingIntent);
+    }, [canOpenTimelineTopic, isActive, nearBottom]);
     const streamLayout = useMemo(
       () =>
         layoutStream({
@@ -1212,8 +1265,8 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     // group of block rows, so these hold message ids and never row ids. Only the head
     // changes per streamed delta, so the history set is keyed on mounted history alone.
     const mountedHistoryMessageIds = useMemo(
-      () => new Set(baseRenderModel.history.map(getStreamItemMessageId)),
-      [baseRenderModel.history],
+      () => new Set(visibleHistory.map(getStreamItemMessageId)),
+      [visibleHistory],
     );
     const mountedMessageIds = useMemo(() => {
       const liveHeadMessageIds = new Set(
@@ -1224,6 +1277,9 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
           mountedHistoryMessageIds.has(messageId) || liveHeadMessageIds.has(messageId),
       };
     }, [baseRenderModel.segments.liveHead, mountedHistoryMessageIds]);
+    const revealOutlineMessage = useStableEvent(
+      (messageId: string) => revealHistoryFold(messageId) || revealLoadedHistory(messageId),
+    );
     const outlineRail = useChatOutlineRail();
     const supportsPromptIndex = useSessionStore(
       (state) =>
@@ -1246,16 +1302,20 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       viewportRef,
       onJumpError: handleTimelineHistoryLoadError,
       mountedHistoryMessageIds,
-      revealLoadedMessage: revealLoadedHistory,
+      revealLoadedMessage: revealOutlineMessage,
     });
     const { activePrompt, prompts, jumpToPrompt, isPromptLoaded, cancelJump } = chatOutline;
-    const { scrollToBottom, cancelTailRequest } = useStreamTailNavigation({
+    const { scrollToBottom: navigateToTail, cancelTailRequest } = useStreamTailNavigation({
       readingScope,
       isActive,
       isTimelineDetached,
       viewportRef,
       cancelJump,
       onError: handleTimelineHistoryLoadError,
+    });
+    const scrollToBottom = useStableEvent(() => {
+      nearBottom.confirmReadingIntent();
+      navigateToTail();
     });
     const jumpToOutlinePrompt = useStableEvent((seq: number) => {
       cancelTailRequest();
@@ -1297,8 +1357,9 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       [streamRenderStrategy],
     );
 
-    // Chat find reveals a match inside a collapsed turn by opening the turn first.
+    // Reveal the history fold before opening a built-in turn disclosure or paging.
     const revealLoadedMessage = useStableEvent((messageId: string): boolean => {
+      if (revealHistoryFold(messageId)) return true;
       const hostId = presentation.turns.hostIdByFoldedMessageId.get(messageId);
       if (hostId && presentation.turns.summaryRowsByHostId.get(hostId)?.expanded === false) {
         setTurnExpanded(hostId, true);
@@ -1325,6 +1386,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     );
     useTopicMessageJumpEffect({
       isActive,
+      canOpenTimelineTopic,
       resolvedServerId,
       agentId,
       presentation,
@@ -1716,7 +1778,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     const renderStreamItem = useCallback<RenderStreamItem>(
       (item, layoutItem) => {
         const content = renderStreamItemContent(item, layoutItem);
-        return renderStreamItemWithTurnFooter({
+        const row = renderStreamItemWithTurnFooter({
           content,
           layoutItem,
           turnIndent: getTurnIndent(layoutItem),
@@ -1724,20 +1786,28 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
           supportsTimelineCursor: supportsAgentForkContextCursor,
           onForkAssistantTurn: readOnly ? undefined : handleForkAssistantTurn,
         });
+        if (foldControl?.rowId !== item.id) return row;
+        return (
+          <>
+            <MainHistoryFoldControl
+              count={foldControl.count}
+              collapsed={foldControl.collapsed}
+              onToggle={toggleHistoryFold}
+            />
+            {row}
+          </>
+        );
       },
       [
+        foldControl,
         getTurnIndent,
         handleForkAssistantTurn,
         readOnly,
         renderStreamItemContent,
         streamRenderStrategy,
         supportsAgentForkContextCursor,
+        toggleHistoryFold,
       ],
-    );
-
-    const pendingPermissionItems = useMemo(
-      () => Array.from(pendingPermissions.values()).filter((perm) => perm.agentId === agentId),
-      [pendingPermissions, agentId],
     );
 
     const pendingPermissionsNode = useMemo(
@@ -1773,15 +1843,18 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       ],
     );
     const renderModel = useMemo<AgentStreamRenderModel>(() => {
+      const visibleModel = withVisibleStreamHistory(baseRenderModel, visibleHistory, {
+        platform: isWeb ? "web" : "native",
+        isMobileBreakpoint: isMobile,
+      });
       return {
-        ...baseRenderModel,
-        boundary: baseRenderModel.boundary,
+        ...visibleModel,
         auxiliary: {
           pendingPermissions: pendingPermissionsNode,
           turnFooter: turnFooterNode,
         },
       };
-    }, [baseRenderModel, pendingPermissionsNode, turnFooterNode]);
+    }, [baseRenderModel, isMobile, pendingPermissionsNode, turnFooterNode, visibleHistory]);
 
     const emptyStateStyle = useMemo(() => [stylesheet.emptyState, stylesheet.contentWrapper], []);
     const scrollToBottomOffset = resolveBottomOverlayControlOffset(bottomOverlayControlClearance);
@@ -1943,7 +2016,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
                 >
                   <NativeReadingEpochContext.Provider value={timelineEpoch}>
                     {streamRenderStrategy.render({
-                      readingRowReplacements: presentation.readingRowReplacements,
+                      readingRowReplacements,
                       agentId,
                       segments: renderModel.segments,
                       historyRowRevision,
@@ -2085,6 +2158,15 @@ function historyPaginationPropsEqual(
   );
 }
 
+function collectStreamDisplayDiffs(left: AgentStreamViewProps, right: AgentStreamViewProps) {
+  const reasons: string[] = [];
+  if (left.canOpenTimelineTopic !== right.canOpenTimelineTopic)
+    reasons.push("canOpenTimelineTopic");
+  if (left.showAgentInteractions !== right.showAgentInteractions)
+    reasons.push("showAgentInteractions");
+  return reasons;
+}
+
 function agentStreamViewPropsEqual(
   left: AgentStreamViewProps,
   right: AgentStreamViewProps,
@@ -2124,9 +2206,9 @@ function agentStreamViewPropsEqual(
   if (left.onOpenWorkspaceFile !== right.onOpenWorkspaceFile) reasons.push("onOpenWorkspaceFile");
   if (left.readOnly !== right.readOnly) reasons.push("readOnly");
   if (left.canSubmitSelection !== right.canSubmitSelection) reasons.push("canSubmitSelection");
-  if (left.showAgentInteractions !== right.showAgentInteractions) {
-    reasons.push("showAgentInteractions");
-  }
+  if (left.canOpenTimelineTopic !== right.canOpenTimelineTopic)
+    reasons.push("canOpenTimelineTopic");
+  reasons.push(...collectStreamDisplayDiffs(left, right));
   if (!historyPaginationPropsEqual(left.historyPagination, right.historyPagination)) {
     reasons.push("historyPagination");
   }

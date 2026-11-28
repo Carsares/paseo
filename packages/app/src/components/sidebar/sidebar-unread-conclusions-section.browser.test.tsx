@@ -114,6 +114,58 @@ function renderSection(onWorkspacePress?: () => void) {
   );
 }
 
+function topicMain(serverId: string, agentId: string, minute: number) {
+  return {
+    serverId,
+    agent: {
+      ...finishedAgent(agentId, minute),
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    },
+  };
+}
+
+function enableTopicRead({ serverId, agent }: ReturnType<typeof topicMain>, withHistory = true) {
+  act(() => {
+    const { sessions } = useSessionStore.getState();
+    const session = sessions[serverId];
+    useSessionStore.setState({
+      sessions: {
+        ...sessions,
+        [serverId]: {
+          ...session,
+          serverInfo: {
+            features: { workspaceTopicReadState: true },
+          } as typeof session.serverInfo,
+          agentStreamTail: withHistory
+            ? new Map([
+                [
+                  agent.id,
+                  [
+                    {
+                      kind: "user_message",
+                      id: "prompt",
+                      messageId: "original",
+                      text: "Topic",
+                      timestamp: new Date(1000),
+                      timelineCursor: { epoch: "one", seq: 1 },
+                    },
+                    {
+                      kind: "assistant_message",
+                      id: "reply",
+                      text: "Done",
+                      timestamp: new Date(2000),
+                      timelineCursor: { epoch: "one", seq: 2 },
+                    },
+                  ],
+                ],
+              ])
+            : session.agentStreamTail,
+        },
+      },
+    });
+  });
+}
+
 describe("SidebarUnreadConclusionsSection", () => {
   it("renders nothing when no conversation is waiting to be read", () => {
     seed({ "host-a": [{ ...finishedAgent("quiet", 1), requiresAttention: false } as Agent] });
@@ -133,7 +185,8 @@ describe("SidebarUnreadConclusionsSection", () => {
     const view = within(container);
     expect(view.getAllByRole("button")).toHaveLength(1);
     expect(view.queryByText("Conversation older")).toBeNull();
-    await act(async () => page.getByRole("button", { name: "Unread conclusions" }).click());
+    expect(view.getByText("3")).toBeTruthy();
+    await act(async () => page.getByTestId("sidebar-unread-conclusions-section").click());
     expect(onWorkspacePress).toHaveBeenCalledOnce();
     expect(navigateToAgent).toHaveBeenCalledWith({
       serverId: "host-b",
@@ -207,7 +260,7 @@ describe("SidebarUnreadConclusionsSection", () => {
     sharedQueryClient.setQueryData(key, snapshot);
     try {
       renderSection();
-      await act(async () => page.getByRole("button", { name: "Unread conclusions" }).click());
+      await act(async () => page.getByTestId("sidebar-unread-conclusions-section").click());
       expect(
         useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey],
       ).toMatchObject({
@@ -229,6 +282,102 @@ describe("SidebarUnreadConclusionsSection", () => {
       if (target) store.acknowledgeScrollToTopic(agentKey, target.requestId);
       sharedQueryClient.removeQueries({ queryKey: key, exact: true });
     }
+  });
+
+  it("reaches a verified reply when a newer conversation only has a navigation address", async () => {
+    const newest = topicMain("offline-newest", "pending", 4);
+    const alsoOffline = topicMain("offline-middle", "also-pending", 3);
+    const older = topicMain("loading-older", "becomes-ready", 2);
+    const { serverId, agent } = older;
+    const agentKey = buildTopicAgentKey(serverId, agent.id);
+    const newestKey = buildTopicAgentKey(newest.serverId, newest.agent.id);
+    const key = workspaceTopicReadQueryKey(serverId, agent.workspaceId!, agent.id);
+    const snapshot: WorkspaceTopicReadSnapshot = {
+      workspaceId: agent.workspaceId!,
+      mainAgentId: agent.id,
+      watermarkEpoch: "one",
+      watermarkSeq: 1,
+      watermarkTimestampMs: 0,
+      topics: [],
+      revision: 2,
+    };
+    const openUnread = () =>
+      act(async () => page.getByTestId("sidebar-unread-conclusions-section").click());
+
+    seed({
+      [newest.serverId]: [newest.agent],
+      [alsoOffline.serverId]: [alsoOffline.agent],
+      [serverId]: [agent],
+    });
+    enableTopicRead(newest);
+    enableTopicRead(alsoOffline);
+    enableTopicRead(older, false);
+    const store = useTopicStreamViewStore.getState();
+    store.setViewMode(newestKey, "timeline");
+    try {
+      renderSection();
+      await openUnread();
+      expect(navigateToAgent).toHaveBeenLastCalledWith(
+        expect.objectContaining({ serverId: newest.serverId }),
+      );
+      expect(
+        useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[newestKey],
+      ).toBeUndefined();
+      expect(sharedQueryClient.getQueryData(key)).toBeUndefined();
+
+      act(() => sharedQueryClient.setQueryData(key, snapshot));
+      expect(within(container).getByText("3")).toBeTruthy();
+
+      enableTopicRead(older);
+      await openUnread();
+      expect(navigateToAgent).toHaveBeenLastCalledWith(
+        expect.objectContaining({ serverId, agentId: agent.id }),
+      );
+      expect(
+        useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey],
+      ).toMatchObject({
+        topicKey: "msg:original",
+        attention: { kind: "reply", itemId: "reply" },
+      });
+      expect(sharedQueryClient.getQueryData(key)).toEqual(snapshot);
+      expect(useTopicStreamViewStore.getState().viewModeByAgentKey[newestKey]).toBe("topics");
+      expect(within(container).getByText("3")).toBeTruthy();
+      expect(
+        useSessionStore.getState().sessions[newest.serverId]?.agents.get(newest.agent.id)
+          ?.requiresAttention,
+      ).toBe(true);
+      act(() => sharedQueryClient.setQueryData(key, { ...snapshot, watermarkSeq: 2, revision: 3 }));
+      expect(within(container).getByText("2")).toBeTruthy();
+    } finally {
+      const target = useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey];
+      if (target) store.acknowledgeScrollToTopic(agentKey, target.requestId);
+      store.setViewMode(newestKey, "timeline");
+      store.setViewMode(agentKey, "timeline");
+      act(() => sharedQueryClient.removeQueries({ queryKey: key, exact: true }));
+    }
+  });
+
+  it("cycles through conversation addresses when both hosts lack a verified reply", async () => {
+    const newest = topicMain("offline-a", "same-agent", 5);
+    const older = topicMain("offline-b", "same-agent", 3);
+    seed({ [newest.serverId]: [newest.agent], [older.serverId]: [older.agent] });
+    enableTopicRead(newest);
+    enableTopicRead(older);
+    renderSection();
+    for (const { serverId, agent } of [newest, older, newest]) {
+      await act(async () => page.getByTestId("sidebar-unread-conclusions-section").click());
+      expect(navigateToAgent).toHaveBeenLastCalledWith(
+        expect.objectContaining({ serverId, agentId: agent.id }),
+      );
+      const agentKey = buildTopicAgentKey(serverId, agent.id);
+      expect(
+        useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey],
+      ).toBeUndefined();
+      expect(
+        useSessionStore.getState().sessions[serverId]?.agents.get(agent.id)?.requiresAttention,
+      ).toBe(true);
+    }
+    expect(within(container).getByText("2")).toBeTruthy();
   });
 
   it("reuses desktop previews, keeps compact composer tabs, and retains an explicitly placed tab", async () => {
@@ -274,7 +423,7 @@ describe("SidebarUnreadConclusionsSection", () => {
     const tabs = () =>
       layout.getWorkspaceTabs(workspaceKey).filter((tab) => tab.target.kind === "agent");
     const openUnread = () =>
-      act(async () => page.getByRole("button", { name: "Unread conclusions" }).click());
+      act(async () => page.getByTestId("sidebar-unread-conclusions-section").click());
 
     seed({ [serverId]: [parent, one] });
     renderSection();

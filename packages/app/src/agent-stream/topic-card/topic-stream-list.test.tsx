@@ -227,11 +227,20 @@ function makePaneContextValue(): PaneContextValue {
   };
 }
 
+function openTopic(topicKey: string) {
+  fireEvent.click(screen.getByTestId(`topic-overview-row-${topicKey}`));
+}
+function closeTopic() {
+  fireEvent.click(screen.getByTestId("topic-detail-back"));
+}
+
 describe("TopicStreamList & read-watermark integration", () => {
   beforeEach(() => {
     mockIsCompactFormFactor = false;
     useTopicStreamViewStore.setState({
       viewModeByAgentKey: {},
+      archivedTopicsByScope: {},
+      archivedOnlyByScope: {},
       unreadOnlyByAgentKey: {},
       expandedProcessByTopicKey: {},
       expandedHistoryByTopicKey: {},
@@ -327,6 +336,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       </QueryClientProvider>,
     );
 
+    openTopic("msg:m-1");
     const card = within(await screen.findByTestId("topic-thread-card-msg:m-1"));
     fireEvent.click(await card.findByRole("button", { name: "mainControlAutopilot.pause" }));
     expect(updateMainControlAutopilot).toHaveBeenCalledExactlyOnceWith({
@@ -422,6 +432,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       </QueryClientProvider>,
     );
 
+    openTopic("msg:m-1");
     const card = within(await screen.findByTestId("topic-thread-card-msg:m-1"));
     expect(await card.findByText("mainControlAutopilot.readError")).toBeTruthy();
     fireEvent.click(card.getByRole("button", { name: "mainControlAutopilot.retry" }));
@@ -526,6 +537,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       </QueryClientProvider>,
     );
 
+    openTopic("msg:m-1");
     await vi.waitFor(() =>
       expect(readFile).toHaveBeenCalledExactlyOnceWith(
         workspaceDirectory,
@@ -608,6 +620,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       </QueryClientProvider>,
     );
 
+    openTopic("msg:m-1");
     fireEvent.click(screen.getByTestId("topic-activity-toggle-msg:m-1"));
     const status = "topicWorkbench.topicStream.status.dispatching";
     expect(within(screen.getByTestId("topic-reply-thread-first")).getByText(status)).toBeTruthy();
@@ -686,6 +699,7 @@ describe("TopicStreamList & read-watermark integration", () => {
           </PaneProvider>
         </QueryClientProvider>,
       );
+      openTopic("msg:m-1");
       const card = within(screen.getByTestId("topic-thread-card-msg:m-1"));
       expect(card.queryByTestId("topic-reply-quote-a-1")).toBeNull();
       fireEvent.click(
@@ -708,12 +722,8 @@ describe("TopicStreamList & read-watermark integration", () => {
         const inlineAttachments = Object.values(topicState.inlineReplyDrafts).flatMap(
           (draft) => draft.attachments,
         );
-        expect(
-          within(screen.getByTestId("topic-thread-card-msg:m-2")).queryByTestId(
-            "composer-quote-card",
-          ),
-        ).toBeNull();
         if (compact) {
+          expect(screen.queryByTestId("composer-quote-card")).toBeNull();
           expect(focus).toHaveBeenCalledOnce();
           expect(inlineAttachments).toEqual([]);
           expect(useDraftStore.getState().getDraftInput(compactDraftKey)?.attachments).toEqual([
@@ -758,17 +768,18 @@ describe("TopicStreamList & read-watermark integration", () => {
     );
 
     expect(screen.getByTestId("topic-stream-list")).toBeTruthy();
-    expect(screen.getByTestId("topic-thread-card-msg:m-1")).toBeTruthy();
-    expect(screen.getByTestId("topic-card-root-prompt").textContent).toBe(
+    expect(screen.getByTestId("topic-overview-row-msg:m-1").textContent).toContain(
       "Check API latency spike",
     );
+    expect(screen.queryByTestId("topic-card-root-prompt")).toBeNull();
+    expect(screen.queryByTestId("topic-inline-reply-trigger-msg:m-1")).toBeNull();
     const snapshotWarnings = consoleErrorSpy.mock.calls.filter((args) =>
       String(args[0] ?? "").includes("getSnapshot"),
     );
     expect(snapshotWarnings).toHaveLength(0);
   });
 
-  it("does not prematurely acknowledge pendingScroll before card layout is measured, and clears unreadOnly to reveal target", () => {
+  it("does not prematurely acknowledge pendingScroll before card layout is measured, and preserves the unread filter while revealing the target", () => {
     seedSession({ supportsTopicThreads: true, supportsTopicReadState: true });
     const agentKey = buildTopicAgentKey(SERVER_ID, MAIN_AGENT_ID);
     useTopicStreamViewStore.getState().setUnreadOnly(agentKey, true);
@@ -800,8 +811,9 @@ describe("TopicStreamList & read-watermark integration", () => {
     expect(
       useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey],
     ).not.toBeNull();
-    // And unreadOnly was turned off so the target card is mounted.
-    expect(useTopicStreamViewStore.getState().unreadOnlyByAgentKey[agentKey]).toBe(false);
+    expect(screen.getByTestId("topic-thread-card-msg:m-1")).toBeInstanceOf(HTMLElement);
+    closeTopic();
+    expect(useTopicStreamViewStore.getState().unreadOnlyByAgentKey[agentKey]).toBe(true);
   });
 
   it("sends a real quoted message on legacy hosts and preserves draft when send fails", async () => {
@@ -836,6 +848,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       </QueryClientProvider>,
     );
 
+    openTopic("msg:m-1");
     fireEvent.click(screen.getByTestId("topic-inline-reply-trigger-msg:m-1"));
     const input = screen.getByTestId("topic-inline-reply-input-msg:m-1");
     fireEvent.change(input, { target: { value: "Follow up on latency" } });
@@ -900,6 +913,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       </QueryClientProvider>,
     );
 
+    openTopic(topicKey);
     fireEvent.click(screen.getByTestId(`topic-inline-reply-compact-${topicKey}`));
     const agentKey = buildTopicAgentKey(SERVER_ID, MAIN_AGENT_ID);
     expect(useTopicStreamViewStore.getState().activeReplyTopicByAgentKey[agentKey]).toMatchObject({
@@ -910,7 +924,7 @@ describe("TopicStreamList & read-watermark integration", () => {
     });
   });
 
-  it("restores the inline draft and transmission ID after unread filtering unmounts the card", async () => {
+  it("restores the inline draft and transmission ID after reopening the detail", async () => {
     seedSession({ supportsTopicThreads: true, supportsTopicReadState: false });
     const replyWorkspaceTopic = vi
       .fn()
@@ -921,7 +935,6 @@ describe("TopicStreamList & read-watermark integration", () => {
       client: { replyWorkspaceTopic },
     } as never);
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const agentKey = buildTopicAgentKey(SERVER_ID, MAIN_AGENT_ID);
     const onErrorToast = vi.fn();
     render(
       <QueryClientProvider client={qc}>
@@ -943,18 +956,15 @@ describe("TopicStreamList & read-watermark integration", () => {
     );
     const inputId = "topic-inline-reply-input-msg:m-1";
     const sendId = "topic-inline-reply-send-msg:m-1";
+    openTopic("msg:m-1");
     fireEvent.click(screen.getByTestId("topic-inline-reply-trigger-msg:m-1"));
     fireEvent.change(screen.getByTestId(inputId), { target: { value: "Preserve this answer" } });
     fireEvent.click(screen.getByTestId(sendId));
     await vi.waitFor(() => expect(onErrorToast).toHaveBeenCalledWith("Acknowledgement missing"));
 
-    await act(async () => {
-      useTopicStreamViewStore.getState().setUnreadOnly(agentKey, true);
-    });
+    closeTopic();
     expect(screen.queryByTestId(inputId)).toBeNull();
-    await act(async () => {
-      useTopicStreamViewStore.getState().setUnreadOnly(agentKey, false);
-    });
+    openTopic("msg:m-1");
     expect((screen.getByTestId(inputId) as HTMLTextAreaElement).value).toBe("Preserve this answer");
     fireEvent.click(screen.getByTestId(sendId));
     await vi.waitFor(() => expect(replyWorkspaceTopic).toHaveBeenCalledTimes(2));
@@ -992,6 +1002,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       </QueryClientProvider>,
     );
 
+    openTopic("msg:m-1");
     fireEvent.click(screen.getByTestId("topic-inline-reply-trigger-msg:m-1"));
     const input = screen.getByTestId("topic-inline-reply-input-msg:m-1");
     const text = "Legacy wide follow-up";
@@ -1053,6 +1064,7 @@ describe("TopicStreamList & read-watermark integration", () => {
         </PaneProvider>
       </QueryClientProvider>,
     );
+    openTopic("msg:m-1");
     fireEvent.click(screen.getByTestId("topic-card-toggle-read-msg:m-1"));
     expect(markWorkspaceTopicRead).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
@@ -1135,6 +1147,7 @@ describe("TopicStreamList & read-watermark integration", () => {
         </QueryClientProvider>
       );
       const mounted = render(list);
+      openTopic("msg:m-1");
       fireEvent.click(await screen.findByTestId("topic-activity-toggle-msg:m-1"));
       expect(screen.queryByTestId("topic-reply-retry-unknown-entry")).toBeNull();
       if (scenario === "reupload") {
@@ -1173,6 +1186,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       await vi.waitFor(() => expect(onErrorToast).toHaveBeenCalledWith("No acknowledgement"));
       mounted.unmount();
       render(list);
+      openTopic("msg:m-1");
       const retry = screen.getByTestId("topic-reply-retry-safe-entry");
       fireEvent.click(retry);
       await vi.waitFor(() => expect(onErrorToast).toHaveBeenCalledWith("Refused"));
@@ -1774,8 +1788,8 @@ describe("TopicStreamList & read-watermark integration", () => {
       </QueryClientProvider>,
     );
 
-    expect(screen.getByTestId("topic-thread-card-task:T-pushed")).toBeTruthy();
-    expect(screen.getByTestId("topic-thread-card-task:T-peer-2")).toBeTruthy();
+    expect(screen.getByTestId("topic-overview-row-task:T-peer-2")).toBeInstanceOf(HTMLElement);
+    openTopic("task:T-pushed");
     expect(screen.getAllByTestId("topic-card-root-prompt")[0]!.textContent).toBe(
       "Restored topic after session reset",
     );
@@ -1786,6 +1800,9 @@ describe("TopicStreamList & read-watermark integration", () => {
       useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey]?.topicKey,
     ).toBe("task:T-peer-2");
 
+    expect(screen.getByTestId("topic-thread-card-task:T-peer-2")).toBeInstanceOf(HTMLElement);
+    closeTopic();
+    openTopic("task:T-pushed");
     fireEvent.click(screen.getByTestId("topic-decision-option-0"));
     fireEvent.click(screen.getByTestId("topic-decision-submit-task:T-pushed"));
 
@@ -1968,6 +1985,7 @@ describe("TopicStreamList & read-watermark integration", () => {
         </QueryClientProvider>
       );
       const mounted = render(list);
+      fireEvent.click(await screen.findByTestId(`topic-overview-row-${topicKey}`));
       const approveId = `topic-decision-action-approve-${topicKey}`;
       const resumeId = `topic-decision-resume-${topicKey}`;
       const questionInputId = `topic-decision-input-${topicKey}`;
@@ -2019,6 +2037,7 @@ describe("TopicStreamList & read-watermark integration", () => {
         tasks: [newQuestion],
       });
       render(list);
+      openTopic(topicKey);
       const questionInput = screen.getByTestId(questionInputId) as HTMLTextAreaElement;
       expect(questionInput.value).toBe("");
       fireEvent.change(questionInput, { target: { value: "Draft for the new question" } });
@@ -2132,8 +2151,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       </QueryClientProvider>,
     );
 
-    const pending = within(screen.getByTestId("topic-stream-pending-attention"));
-    fireEvent.click(pending.getByRole("button", { name: /Original question v1/ }));
+    openTopic("task:T-stale");
     const agentKey = buildTopicAgentKey(SERVER_ID, MAIN_AGENT_ID);
     expect(useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey]).toMatchObject(
       {
@@ -2218,6 +2236,78 @@ describe("TopicStreamList & read-watermark integration", () => {
         note: "Compact draft",
       }),
     );
+  });
+
+  it("keeps exact overview slots when a shared root becomes unambiguous", async () => {
+    seedSession({
+      supportsTopicThreads: false,
+      supportsTopicReadState: false,
+      supportsTaskLedger: true,
+    });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const streamItems: StreamItem[] = ["b", "a"].map((messageId, index) => ({
+      kind: "user_message",
+      id: messageId,
+      messageId,
+      text: `Topic ${messageId}`,
+      timestamp: new Date((index + 1) * 1000),
+    }));
+    render(
+      <QueryClientProvider client={qc}>
+        <PaneProvider value={makePaneContextValue()}>
+          <TopicStreamList
+            workspaceHasTopic
+            serverId={SERVER_ID}
+            workspaceId={WORKSPACE_ID}
+            mainAgentId={MAIN_AGENT_ID}
+            streamItems={streamItems}
+            streamHead={[]}
+            pendingPermissions={[]}
+            isTurnActive={false}
+            isPaneFocused
+          />
+        </PaneProvider>
+      </QueryClientProvider>,
+    );
+    const rowOrder = () =>
+      within(screen.getByTestId("topic-overview-section-active"))
+        .getAllByTestId(/^topic-overview-row-/)
+        .map((row) => row.getAttribute("data-testid")?.replace("topic-overview-row-", ""));
+    expect(rowOrder()).toEqual(["msg:a", "msg:b"]);
+    openTopic("msg:a");
+    closeTopic();
+
+    const task: WorkspaceTaskSummary = {
+      taskId: "T-shared-root-a",
+      title: "Shared root task A",
+      tier: "T1",
+      status: "in_progress",
+      participants: [{ agentId: MAIN_AGENT_ID }],
+      rootMessageId: "a",
+      createdAt: new Date(2_000).toISOString(),
+      updatedAt: new Date(2_000).toISOString(),
+    };
+    const sibling: WorkspaceTaskSummary = {
+      ...task,
+      taskId: "T-shared-root-b",
+      title: "Shared root task B",
+      status: "awaiting_decision",
+      blockingQuestion: "Approve task B?",
+    };
+    const siblingTestId = `topic-overview-row-task:${sibling.taskId}`;
+    const publish = (tasks: WorkspaceTaskSummary[]) =>
+      act(() =>
+        applyWorkspaceTasksUpdateToCache(qc, SERVER_ID, { workspaceId: WORKSPACE_ID, tasks }),
+      );
+    publish([task, sibling]);
+    await within(await screen.findByTestId("topic-overview-section-needs-you")).findByTestId(
+      siblingTestId,
+    );
+    expect(rowOrder()).toEqual(["msg:b", `task:${task.taskId}`]);
+
+    publish([task]);
+    await vi.waitFor(() => expect(screen.queryByTestId(siblingTestId)).toBeNull());
+    expect(rowOrder()).toEqual(["msg:b", `task:${task.taskId}`]);
   });
 
   it("keeps sibling tasks under one rootMessageId distinct in scroll matching and renders the legacy approval only on its owning card", () => {
@@ -2323,17 +2413,16 @@ describe("TopicStreamList & read-watermark integration", () => {
       </QueryClientProvider>,
     );
 
-    // Both sibling task cards render simultaneously.
-    expect(screen.getByTestId("topic-thread-card-task:T-A")).toBeTruthy();
-    expect(screen.getByTestId("topic-thread-card-task:T-B")).toBeTruthy();
-
+    openTopic("task:T-A");
     const first = within(screen.getByTestId("topic-thread-card-task:T-A"));
-    const second = within(screen.getByTestId("topic-thread-card-task:T-B"));
     expect(first.getByTestId("topic-decision-slot-task:T-A").textContent).toContain(
       "Legacy unbound acceptance",
     );
-    expect(second.queryByTestId("topic-decision-slot-task:T-B")).toBeNull();
     expect(first.queryByTestId("topic-decision-note-input-task:T-A")).toBeNull();
+    closeTopic();
+    openTopic("task:T-B");
+    const second = within(screen.getByTestId("topic-thread-card-task:T-B"));
+    expect(second.queryByTestId("topic-decision-slot-task:T-B")).toBeNull();
     expect(decideWorkspaceTopic).not.toHaveBeenCalled();
 
     // Scroll matching with explicit taskId never collides with sibling sharing rootMessageId.
@@ -2570,6 +2659,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       </QueryClientProvider>,
     );
 
+    openTopic("task:T-main");
     const slot = within(screen.getByTestId("topic-decision-slot-task:T-main"));
     expect(slot.getByText("Main control decision")).toBeTruthy();
     const approve = slot.getByTestId<HTMLButtonElement>(
@@ -2671,16 +2761,17 @@ describe("TopicStreamList & read-watermark integration", () => {
       </QueryClientProvider>,
     );
 
+    openTopic("task:T-orig");
     const origCard = screen.getByTestId("topic-thread-card-task:T-orig");
     expect(origCard.textContent).toContain("Added rollback index to the migration.");
     expect(within(origCard).queryByText("Also add rollback index")).toBeNull();
     fireEvent.click(within(origCard).getByTestId("topic-activity-toggle-task:T-orig"));
     expect(within(origCard).getByText("Also add rollback index")).toBeTruthy();
 
-    expect(screen.getByTestId("topic-redirect-card-msg:m-extra")).toBeTruthy();
+    closeTopic();
+    openTopic("msg:m-extra");
     expect(screen.queryByTestId("topic-thread-card-msg:m-extra")).toBeNull();
-
-    fireEvent.click(screen.getByTestId("topic-redirect-jump-msg:m-extra"));
+    expect(screen.getByTestId("topic-thread-card-task:T-orig")).toBeInstanceOf(HTMLElement);
     expect(useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey]).toMatchObject(
       {
         topicKey: "task:T-orig",

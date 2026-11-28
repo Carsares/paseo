@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { TFunction } from "i18next";
+import type { WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
 import type { SidebarWorkspaceEntry } from "@/hooks/use-sidebar-workspaces-list";
 import { resolveActiveTopicCompletedAt } from "@/stores/sidebar-topic-completion-store";
 import {
   buildTopicGroups,
   buildWorkspaceTopicFacts,
   deriveTopicStatusClassification,
+  getTaskActionBucket,
   type TopicWorkspaceFacts,
 } from "./sidebar-topic-view-model";
 
@@ -59,7 +61,24 @@ function makeFacts(overrides: Partial<TopicWorkspaceFacts> = {}): TopicWorkspace
 }
 
 describe("sidebar-topic-view-model", () => {
-  it("classifies approvals, subagent permissions, errors, unread conclusions, and fresh quiet topics into pending_action", () => {
+  it("keeps task blockers and failures until their authoritative state changes", () => {
+    const task: WorkspaceTaskSummary = {
+      taskId: "task-a",
+      title: "Verify export",
+      status: "in_progress",
+      tier: "T1",
+      participants: [],
+      createdAt: "2026-11-25T08:00:00.000Z",
+      updatedAt: "2026-11-25T08:00:00.000Z",
+    };
+    const failed = { ...task, verificationState: "failed" } as const;
+    const blocked = { ...task, taskId: "task-b", status: "awaiting_decision" } as const;
+    expect(getTaskActionBucket([failed, blocked])).toBe("needs_input");
+    expect(getTaskActionBucket([failed, { ...blocked, status: "canceled" }])).toBe("failed");
+    expect(getTaskActionBucket([{ ...failed, verificationState: "passed" }])).toBeNull();
+  });
+
+  it("reserves pending action for actionable states and topics awaiting their first prompt", () => {
     expect(
       deriveTopicStatusClassification(
         makeEntry("perm", { statusBucket: "done" }),
@@ -86,7 +105,21 @@ describe("sidebar-topic-view-model", () => {
         makeEntry("unread", { statusBucket: "attention" }),
         makeFacts(),
       ),
-    ).toMatchObject({ bucket: "pending_action", pendingReason: "unread_conclusion" });
+    ).toMatchObject({ bucket: "in_progress", pendingReason: null });
+
+    expect(
+      deriveTopicStatusClassification(
+        makeEntry("read-failure", { statusBucket: "done" }),
+        makeFacts({ hasUnresolvedFailure: true, completedAt: new Date() }),
+      ),
+    ).toMatchObject({ bucket: "pending_action", pendingReason: "failed" });
+
+    expect(
+      deriveTopicStatusClassification(
+        makeEntry("read-blocker", { statusBucket: "done" }),
+        makeFacts({ taskActionBucket: "needs_input", completedAt: new Date() }),
+      ),
+    ).toMatchObject({ bucket: "pending_action", pendingReason: "approval" });
 
     expect(
       deriveTopicStatusClassification(
@@ -229,12 +262,12 @@ describe("sidebar-topic-view-model", () => {
       "in_progress",
       "completed",
     ]);
-    expect(groups[0]?.rows.map((row) => row.workspaceId)).toEqual([
-      "t-approval",
+    expect(groups[0]?.rows.map((row) => row.workspaceId)).toEqual(["t-approval", "t-quiet"]);
+    expect(groups[1]?.rows.map((row) => row.workspaceId)).toEqual([
+      "t-running",
+      "t-idle-progress",
       "t-unread",
-      "t-quiet",
     ]);
-    expect(groups[1]?.rows.map((row) => row.workspaceId)).toEqual(["t-running", "t-idle-progress"]);
     expect(groups[2]?.rows.map((row) => row.workspaceId)).toEqual(["t-completed"]);
   });
 });

@@ -26,6 +26,21 @@ export const ko: TranslationResources = {
     },
     topicStream: {
       ...topicWorkbench["ko"].topicStream,
+      overview: {
+        needsYou: "내 조치 필요",
+        archived: "보관됨",
+        archive: "보관",
+        restore: "복원",
+        enter: "열기",
+        newChanges: "새 변경 사항",
+        reviewRequest: "검토 요청",
+        active: "진행 중",
+        inboxCount: "읽지 않은 결론: {{total}}건",
+      },
+      historyFold: {
+        collapse: "이전 항목 접기 ({{count}}개)",
+        expand: "이전 항목 {{count}}개 접힘 · 펼치기",
+      },
       modeTopics: "주제 스트림",
       modeTimeline: "전체 타임라인",
       unreadOnly: "읽지 않은 항목만",

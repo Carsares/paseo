@@ -1,4 +1,5 @@
 import type { TFunction } from "i18next";
+import type { WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
 import type { WorkspaceSort } from "@/projects/workspace-structure";
 import type { SidebarWorkspaceEntry } from "@/hooks/use-sidebar-workspaces-list";
 import type { Agent, WorkspaceDescriptor } from "@/stores/session-store";
@@ -13,11 +14,7 @@ export const TOPIC_STATUS_BUCKET_ORDER: readonly TopicStatusBucket[] = [
   "completed",
 ];
 
-export type TopicPendingReason =
-  | "approval"
-  | "failed"
-  | "unread_conclusion"
-  | "awaiting_first_prompt";
+export type TopicPendingReason = "approval" | "failed" | "awaiting_first_prompt";
 
 export interface TopicWorkspaceFacts {
   isTopic: boolean;
@@ -30,6 +27,8 @@ export interface TopicWorkspaceFacts {
   overdueTodoCount?: number;
   hasSubagentPendingPermission: boolean;
   hasActiveWorkspaceAgent: boolean;
+  hasUnresolvedFailure?: boolean;
+  taskActionBucket?: "needs_input" | "failed" | null;
 }
 
 export interface TopicStatusClassification {
@@ -53,9 +52,27 @@ const TOPIC_BUCKET_LABEL_KEYS: Record<TopicStatusBucket, string> = {
 const PENDING_REASON_PRIORITY: Record<TopicPendingReason, number> = {
   approval: 0,
   failed: 1,
-  unread_conclusion: 2,
-  awaiting_first_prompt: 3,
+  awaiting_first_prompt: 2,
 };
+
+export function getTaskActionBucket(
+  tasks: readonly WorkspaceTaskSummary[] | undefined,
+): "needs_input" | "failed" | null {
+  let failed = false;
+  for (const task of tasks ?? []) {
+    if (task.status === "completed" || task.status === "deferred" || task.status === "canceled")
+      continue;
+    if (
+      task.status === "awaiting_decision" ||
+      task.blockingQuestion?.trim() ||
+      task.verificationState === "blocked"
+    ) {
+      return "needs_input";
+    }
+    if (task.verificationState === "failed") failed = true;
+  }
+  return failed ? "failed" : null;
+}
 
 export function getTopicStatusBucketLabel(bucket: TopicStatusBucket, t: TFunction): string {
   return t(TOPIC_BUCKET_LABEL_KEYS[bucket]);
@@ -111,8 +128,7 @@ function resolveDescriptorWorkSignalMs(workspace: WorkspaceDescriptor | undefine
   if (
     workspace.status === "running" ||
     workspace.status === "needs_input" ||
-    workspace.status === "failed" ||
-    workspace.status === "attention"
+    workspace.status === "failed"
   ) {
     maxMs = maxNullableMs(maxMs, workspace.statusEnteredAt?.getTime());
   }
@@ -133,11 +149,13 @@ export function resolveWorkspaceLatestWorkSignalMs(input: {
     latestMs = maxNullableMs(latestMs, Date.parse(input.lastWorkAtIso));
   }
   for (const agent of input.workspaceAgents) {
-    if (hasAgentPendingPermission(agent) || isAgentLiveWorking(agent)) {
+    if (
+      hasAgentPendingPermission(agent) ||
+      isAgentLiveWorking(agent) ||
+      (!agent.archivedAt && !agent.background && agent.status === "error")
+    ) {
       const signalDate = agent.attentionTimestamp ?? agent.updatedAt;
       latestMs = maxNullableMs(latestMs, signalDate?.getTime());
-    } else if (!agent.archivedAt && !agent.background && agent.requiresAttention === true) {
-      latestMs = maxNullableMs(latestMs, agent.attentionTimestamp?.getTime());
     }
   }
   return latestMs;
@@ -153,6 +171,7 @@ export function buildWorkspaceTopicFacts(input: {
   overdueTodoCount?: number;
   latestPendingDurableCreatedAtMs?: number | null;
   isDispatchInProgress?: boolean;
+  tasks?: readonly WorkspaceTaskSummary[];
 }): TopicWorkspaceFacts {
   const {
     workspace,
@@ -168,9 +187,12 @@ export function buildWorkspaceTopicFacts(input: {
   const agentList = Array.from(workspaceAgents);
   let hasSubagentPendingPermission = false;
   let hasActiveWorkspaceAgent = isDispatchInProgress;
+  let hasUnresolvedFailure = false;
   for (const agent of agentList) {
     if (hasAgentPendingPermission(agent)) hasSubagentPendingPermission = true;
     if (isAgentLiveWorking(agent)) hasActiveWorkspaceAgent = true;
+    if (!agent.archivedAt && !agent.background && agent.status === "error")
+      hasUnresolvedFailure = true;
   }
   const latestReactivationAtMs = resolveWorkspaceLatestWorkSignalMs({
     workspace,
@@ -194,6 +216,8 @@ export function buildWorkspaceTopicFacts(input: {
     overdueTodoCount,
     hasSubagentPendingPermission,
     hasActiveWorkspaceAgent,
+    hasUnresolvedFailure,
+    taskActionBucket: getTaskActionBucket(input.tasks),
   };
 }
 
@@ -216,15 +240,30 @@ function isPendingApprovalTopic(
   return (
     entry.statusBucket === "needs_input" ||
     Boolean(facts?.hasSubagentPendingPermission) ||
+    facts?.taskActionBucket === "needs_input" ||
     (facts?.pendingDurableCount ?? 0) > 0
   );
 }
 
 function isFailedTopic(
   entry: Pick<SidebarWorkspaceEntry, "statusBucket">,
-  setupStatus: WorkspaceDescriptor["setupStatus"],
+  facts: TopicWorkspaceFacts | undefined,
 ): boolean {
-  return entry.statusBucket === "failed" || setupStatus === "failed" || setupStatus === "blocked";
+  return (
+    entry.statusBucket === "failed" ||
+    facts?.setupStatus === "failed" ||
+    facts?.setupStatus === "blocked" ||
+    facts?.taskActionBucket === "failed" ||
+    facts?.hasUnresolvedFailure === true
+  );
+}
+
+export function resolveWorkspaceActionBucket(
+  entry: Pick<SidebarWorkspaceEntry, "statusBucket">,
+  facts: TopicWorkspaceFacts | undefined,
+): "needs_input" | "failed" | null {
+  if (isPendingApprovalTopic(entry, facts)) return "needs_input";
+  return isFailedTopic(entry, facts) ? "failed" : null;
 }
 
 export function deriveTopicStatusClassification(
@@ -237,7 +276,7 @@ export function deriveTopicStatusClassification(
   if (isPendingApprovalTopic(entry, facts)) {
     return { bucket: "pending_action", pendingReason: "approval", isActivelyWorking };
   }
-  if (isFailedTopic(entry, setupStatus)) {
+  if (isFailedTopic(entry, facts)) {
     return { bucket: "pending_action", pendingReason: "failed", isActivelyWorking };
   }
   if (isActivelyWorking) {
@@ -247,14 +286,6 @@ export function deriveTopicStatusClassification(
   const completedAt = facts?.completedAt ?? null;
   if (completedAt !== null) {
     return { bucket: "completed", pendingReason: null, isActivelyWorking: false };
-  }
-
-  if (entry.statusBucket === "attention") {
-    return {
-      bucket: "pending_action",
-      pendingReason: "unread_conclusion",
-      isActivelyWorking: false,
-    };
   }
 
   const lastUserMessageAt = facts?.lastUserMessageAt ?? null;

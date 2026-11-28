@@ -246,11 +246,7 @@ function WorkspaceStatusIndicator({
   }
 
   if (bucket === "attention") {
-    return (
-      <View style={styles.workspaceStatusDot} testID="workspace-status-indicator-attention">
-        <View style={styles.standaloneStatusDot} />
-      </View>
-    );
+    return reserveIdleSpace ? <View style={styles.workspaceStatusDot} /> : null;
   }
 
   if (bucket === "done") {
@@ -292,7 +288,6 @@ function getStatusDotColorStyle(bucket: SidebarStateBucket) {
     case "running":
       return styles.statusDotRunning;
     case "attention":
-      return styles.statusDotAttention;
     case "done":
       return null;
   }
@@ -551,12 +546,6 @@ const styles = StyleSheet.create((theme) => ({
     borderRadius: theme.borderRadius.full,
     borderWidth: 1,
   },
-  standaloneStatusDot: {
-    width: STATUS_INDICATOR_FILLED_DOT_SIZE,
-    height: STATUS_INDICATOR_FILLED_DOT_SIZE,
-    borderRadius: theme.borderRadius.full,
-    backgroundColor: getStatusDotColor({ theme, bucket: "attention" }) ?? undefined,
-  },
   idleStatusDot: {
     width: STATUS_INDICATOR_FILLED_DOT_SIZE,
     height: STATUS_INDICATOR_FILLED_DOT_SIZE,
@@ -596,10 +585,6 @@ const styles = StyleSheet.create((theme) => ({
   },
   statusDotRunning: {
     backgroundColor: getStatusDotColor({ theme, bucket: "running" }) ?? undefined,
-    borderColor: theme.colors.surface0,
-  },
-  statusDotAttention: {
-    backgroundColor: getStatusDotColor({ theme, bucket: "attention" }) ?? undefined,
     borderColor: theme.colors.surface0,
   },
 }));

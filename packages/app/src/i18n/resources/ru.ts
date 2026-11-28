@@ -25,6 +25,21 @@ export const ru: TranslationResources = {
     },
     topicStream: {
       ...topicWorkbench["ru"].topicStream,
+      overview: {
+        needsYou: "Требует вашего действия",
+        archived: "В архиве",
+        archive: "Архивировать",
+        restore: "Восстановить",
+        enter: "Открыть",
+        newChanges: "Новые изменения",
+        reviewRequest: "Запрошена проверка",
+        active: "Активно",
+        inboxCount: "Непрочитанные итоги: {{total}}",
+      },
+      historyFold: {
+        collapse: "Свернуть предыдущие записи ({{count}})",
+        expand: "Предыдущие записи свёрнуты ({{count}}) · Развернуть",
+      },
       modeTopics: "Лента тем",
       modeTimeline: "Полная хронология",
       unreadOnly: "Только непрочитанные",

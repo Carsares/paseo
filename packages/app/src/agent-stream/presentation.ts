@@ -31,6 +31,7 @@ interface PresentationInput {
   expandedTurnHostIds: ReadonlySet<string>;
   isTurnActive: boolean;
   activeTurnId?: string | null;
+  keepTurnDetailVisible?: (item: StreamItem) => boolean;
   /** Main chats hide agent lifecycle rows by default; detail panes pass true explicitly. */
   showAgentInteractions?: boolean;
 }
@@ -184,6 +185,7 @@ export function createStreamPresentation() {
   let collapsedSource: StreamItem[] | undefined;
   let collapsedIsLatestTurnOpen = false;
   let collapsedRegularTurns = false;
+  let collapsedKeepDetailVisible: PresentationInput["keepTurnDetailVisible"];
   let collapsedExpandedHostIds: ReadonlySet<string> | undefined;
   let collapsed: TurnCollapse | undefined;
   const indexHistory = createRowIdentityIndex();
@@ -272,12 +274,14 @@ export function createStreamPresentation() {
       collapsedSource !== projection.tail ||
       collapsedIsLatestTurnOpen !== isLatestTurnOpen ||
       collapsedRegularTurns !== collapseRegularTurns ||
+      collapsedKeepDetailVisible !== input.keepTurnDetailVisible ||
       collapsedExpandedHostIds !== input.expandedTurnHostIds
     ) {
       collapsed = collapseTurns({
         tail: projection.tail,
         isLatestTurnOpen,
         collapseRegularTurns,
+        keepDetailVisible: input.keepTurnDetailVisible,
         expandedHostIds: input.expandedTurnHostIds,
         getGroupedCalls: (itemId) => projection.groupsByHostId.get(itemId)?.run.calls,
         previousSummaryRowsByHostId:
@@ -286,6 +290,7 @@ export function createStreamPresentation() {
       collapsedSource = projection.tail;
       collapsedIsLatestTurnOpen = isLatestTurnOpen;
       collapsedRegularTurns = collapseRegularTurns;
+      collapsedKeepDetailVisible = input.keepTurnDetailVisible;
       collapsedExpandedHostIds = input.expandedTurnHostIds;
     }
     const { tail, ...turns } = collapsed;
@@ -318,7 +323,10 @@ export function createStreamPresentation() {
     const sourceHead = interactionProjection.head;
     const showInteractions = input.showAgentInteractions === true;
     const sources = showInteractions ? undefined : groupAgentSources(sourceTail, sourceHead);
-    const level: ToolCallDetailLevel = input.display === "full" ? "detailed" : "overview";
+    // In Main Control, the turn summary owns tool folding so a completed call
+    // cannot become the visible host of a group containing a failed or opaque one.
+    const canGroupTools = input.display !== "full" && !input.keepTurnDetailVisible;
+    const level: ToolCallDetailLevel = canGroupTools ? "overview" : "detailed";
     // Retained history is not reprojected or regrouped on each live text update.
     if (
       historySource !== sourceTail ||

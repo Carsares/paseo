@@ -681,6 +681,33 @@ function mockConversationHost(client: DaemonClient, capture?: CaptureHostConnect
   }
 }
 
+type TestInitialTopicMode = "topics" | "timeline" | "default";
+
+function setTestInitialTopicMode(
+  mode: TestInitialTopicMode | undefined,
+  sideChatSourceId?: string,
+) {
+  const key = buildTopicAgentKey(serverId, agentId);
+  const topicView = useTopicStreamViewStore.getState();
+  if (mode === "default") {
+    const { [key]: _previous, ...remaining } = topicView.viewModeByAgentKey;
+    useTopicStreamViewStore.setState({ viewModeByAgentKey: remaining });
+  } else {
+    topicView.setViewMode(key, mode ?? (sideChatSourceId ? "timeline" : "topics"));
+  }
+}
+
+function topicMountTestId(options: {
+  initialMode?: TestInitialTopicMode;
+  sideChatSourceId?: string;
+  rewindRecovery?: "subagent" | "main";
+}) {
+  if (options.sideChatSourceId || options.rewindRecovery === "subagent") return "assistant-message";
+  if (options.initialMode === "default" || options.initialMode === "timeline")
+    return "user-message-content";
+  return "topic-stream-list";
+}
+
 async function mountTopicConversation(
   client: DaemonClient,
   hasTopics: boolean,
@@ -703,12 +730,18 @@ async function mountTopicConversation(
     omitWorkspaceDescriptor?: boolean;
     captureHostConnection?: CaptureHostConnection;
     authorization?: TestWorkspaceAuthorizationOptions;
+    initialMode?: TestInitialTopicMode;
+    height?: number;
   } = {},
 ) {
   compactTestLayout = width < 600;
-  await page.viewport(width, 760);
+  await page.viewport(width, options.height ?? 760);
   container.style.width = `${width}px`;
-  container.style.height = "640px";
+  container.style.height = `${options.height ? options.height - 72 : 640}px`;
+  if (options.height) {
+    container.style.display = "flex";
+    container.style.flexDirection = "column";
+  }
   mockConversationHost(client, options.captureHostConnection);
   store.initializeSession(serverId, client);
   store.updateSessionServerInfo(serverId, {
@@ -756,12 +789,7 @@ async function mountTopicConversation(
       ]),
     );
   }
-  useTopicStreamViewStore
-    .getState()
-    .setViewMode(
-      buildTopicAgentKey(serverId, agentId),
-      options.sideChatSourceId ? "timeline" : "topics",
-    );
+  setTestInitialTopicMode(options.initialMode, options.sideChatSourceId);
   store.applyAgentTimelineResponseState(serverId, agentId, {
     items: [
       ...(hasTopics
@@ -834,15 +862,8 @@ async function mountTopicConversation(
       </QueryClientProvider>,
     ),
   );
-  await vi.waitFor(() => {
-    expect(
-      view.getByTestId(
-        options.sideChatSourceId || options.rewindRecovery === "subagent"
-          ? "assistant-message"
-          : "topic-stream-list",
-      ),
-    ).toBeTruthy();
-  });
+  const streamTestId = topicMountTestId(options);
+  await vi.waitFor(() => expect(view.getAllByTestId(streamTestId)).not.toHaveLength(0));
   return settings;
 }
 
@@ -1116,6 +1137,161 @@ it.each([
   },
 );
 
+async function openOverviewTopic(topicKey: string) {
+  const current = view.queryByTestId(`topic-thread-card-${topicKey}`);
+  if (current) return;
+  if (view.queryByTestId("topic-detail-back")) await page.getByTestId("topic-detail-back").click();
+  await page.getByTestId(`topic-overview-row-${topicKey}`).click();
+}
+
+it("defaults an existing Main Control without a topic descriptor to the linear timeline", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  await mountTopicConversation(client, true, 1000, false, [], {
+    legacyWorkspace: true,
+    initialMode: "default",
+  });
+  await expect.element(page.getByText("Topic b", { exact: true })).toBeVisible();
+  await expect
+    .element(modeTrigger())
+    .toHaveAccessibleName(i18n.t("topicWorkbench.topicStream.modeTimeline"));
+  await expect.element(page.getByTestId("topic-overview")).not.toBeInTheDocument();
+  await selectTopicStreamMode("topics");
+  await expect.element(page.getByTestId("topic-overview-row-msg:b")).toBeVisible();
+});
+
+it.each([
+  { width: 819, height: 800 },
+  { width: 821, height: 800 },
+  { width: 1280, height: 800 },
+  { width: 390, height: 844 },
+])("fits the overview at $width × $height with full row buttons", async ({ width, height }) => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const items: StreamItem[] = Array.from({ length: 16 }, (_, index) => ({
+    kind: "user_message",
+    id: `overview-${index}`,
+    messageId: `overview-${index}`,
+    text: `Task ${index} with a title long enough to verify single-line truncation across layouts`,
+    timestamp: new Date(`2026-04-20T00:${String(index).padStart(2, "0")}:00.000Z`),
+    timelineCursor: { epoch: "browser-epoch", seq: index + 1 },
+  }));
+  await mountTopicConversation(client, false, width, false, items, { height });
+  const overview = page.getByTestId("topic-overview").element();
+  const rows = Array.from(
+    overview.querySelectorAll<HTMLElement>("[data-testid^='topic-overview-row-']"),
+  );
+  const bounds = overview.getBoundingClientRect();
+  const visible = rows.filter((row) => {
+    const rect = row.getBoundingClientRect();
+    return rect.top >= bounds.top && rect.bottom <= bounds.bottom;
+  });
+  expect(rows).toHaveLength(16);
+  expect(visible.length).toBeGreaterThanOrEqual(6);
+  if (width >= 819) expect(visible.length).toBeLessThanOrEqual(8);
+  if (width === 390) {
+    expect(rows.every((row) => row.getBoundingClientRect().height >= 44)).toBe(true);
+  }
+  expect(overview.querySelector("[data-testid^='topic-inline-reply-']")).toBeNull();
+  const scrollNode = overview as HTMLElement;
+  scrollNode.scrollTop = scrollNode.scrollHeight;
+  await expect.poll(() => scrollNode.scrollTop).toBeGreaterThan(0);
+  const before = scrollNode.scrollTop;
+  await page.getByTestId("topic-overview-row-msg:overview-0").click();
+  await expect.element(page.getByTestId("topic-thread-card-msg:overview-0")).toBeVisible();
+  await page.getByTestId("topic-detail-back").click();
+  expect(scrollNode.scrollTop).toBe(before);
+});
+
+it("fits 6–8 rows from three overview groups in the first screen at 1280 × 800", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const timestamp = "2026-04-20T00:00:00.000Z";
+  const prompts: StreamItem[] = Array.from({ length: 14 }, (_, index) => ({
+    kind: "user_message",
+    id: `mixed-${index}`,
+    messageId: `mixed-${index}`,
+    text: `Topic ${index}`,
+    timestamp: new Date(Date.parse(timestamp) + 1000 * index),
+    timelineCursor: { epoch: "browser-epoch", seq: index + 1 },
+  }));
+  vi.spyOn(client, "listWorkspaceTasks").mockResolvedValue([
+    {
+      taskId: "mixed-blocked",
+      rootMessageId: "mixed-0",
+      title: "Topic 0",
+      status: "awaiting_decision",
+      blockingQuestion: "Approve the scope?",
+      blockingQuestionGeneration: "f0f04760-855f-4160-a1bb-f01373731be8",
+      tier: "T1",
+      participants: [],
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    },
+    ...Array.from({ length: 11 }, (_, index) => ({
+      taskId: `completed-${index}`,
+      rootMessageId: `mixed-${index + 1}`,
+      title: `Topic ${index + 1}`,
+      status: "completed" as const,
+      tier: "T1" as const,
+      participants: [],
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    })),
+  ]);
+  await mountTopicConversation(client, false, 1280, false, prompts, {
+    height: 800,
+    features: { workspaceTaskLedger: true },
+  });
+  const groups = ["needs-you", "active", "completed"].map((key) => `topic-overview-section-${key}`);
+  for (const group of groups) await expect.element(page.getByTestId(group)).toBeVisible();
+  const scroll = page.getByTestId("topic-overview").element() as HTMLElement;
+  scroll.scrollTop = 0;
+  const bounds = scroll.getBoundingClientRect();
+  const visible = [...scroll.querySelectorAll("[data-testid^='topic-overview-row-']")].filter(
+    (row) => {
+      const rect = row.getBoundingClientRect();
+      return rect.top >= bounds.top && rect.bottom <= bounds.bottom;
+    },
+  );
+  expect(visible.length).toBeGreaterThanOrEqual(6);
+  expect(visible.length).toBeLessThanOrEqual(8);
+  expect(
+    new Set(
+      visible.map((row) =>
+        row.closest("[data-testid^='topic-overview-section-']")?.getAttribute("data-testid"),
+      ),
+    ),
+  ).toEqual(new Set(groups));
+});
+
+it("does not reopen a withdrawn request after switching Timeline and Topics", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const pendingList =
+    Promise.withResolvers<Awaited<ReturnType<DaemonClient["listWorkspaceDurableItems"]>>>();
+  vi.spyOn(client, "listWorkspaceDurableItems").mockReturnValue(pendingList.promise);
+  await mountTopicConversation(client, true, 1000, false, [], {
+    features: { workspaceDurableItemsV1: true },
+  });
+  await openOverviewTopic("msg:a");
+  const agentKey = buildTopicAgentKey(serverId, agentId);
+  await act(async () => {
+    useTopicStreamViewStore.getState().requestScrollToTopic(agentKey, "msg:b", true, {
+      workspaceId: pane.workspaceId,
+      rootMessageId: "b",
+      attention: { kind: "durable_item", requestId: "withdrawn-before-layout" },
+    });
+  });
+  await expect.element(page.getByTestId("topic-thread-card-msg:a")).toBeVisible();
+  await act(async () => {
+    pendingList.resolve({ requestId: "list", nextCursor: null, items: [], error: null });
+  });
+  await expect.element(page.getByText("This request is no longer available.")).toBeVisible();
+  await expect.element(page.getByTestId("topic-thread-card-msg:a")).toBeVisible();
+  await selectTopicStreamMode("timeline");
+  await selectTopicStreamMode("topics");
+  await expect.element(page.getByTestId("topic-overview-row-msg:b")).toBeVisible();
+  await expect.element(page.getByTestId("topic-thread-card-msg:b")).not.toBeInTheDocument();
+  expect(useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey]).toBeNull();
+});
+
 it("jumps from a topic card to its timeline prompt and back to the same card", async () => {
   const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
   const jumpStore = createTopicMessageJumpStore();
@@ -1125,6 +1301,7 @@ it("jumps from a topic card to its timeline prompt and back to the same card", a
     sameTopicPrompt: "Identical prompts",
   });
   const topic = "msg:b";
+  await openOverviewTopic(topic);
   await page.getByTestId(`topic-card-menu-${topic}`).click();
   await page.getByTestId(`topic-card-open-timeline-${topic}`).click();
   const returnToTopic = page.getByTestId("timeline-open-topic-b");
@@ -1184,7 +1361,7 @@ it("shows only running child conversations in the compact composer track", async
   await expect.element(track).not.toBeInTheDocument();
 });
 
-it("preserves a wide draft when the viewport marks its topic read and the filter hides it", async () => {
+it("preserves a wide detail draft after reading removes the topic from the unread filter", async () => {
   const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
   const response =
     Promise.withResolvers<Awaited<ReturnType<DaemonClient["markWorkspaceTopicRead"]>>>();
@@ -1204,6 +1381,10 @@ it("preserves a wide draft when the viewport marks its topic read and the filter
         timelineCursor: { epoch: "browser-epoch", seq: 2 },
       },
     ]);
+    await expect.element(page.getByTestId("topic-overview-row-msg:b")).toBeVisible();
+    await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 100));
+    expect(markRead).not.toHaveBeenCalled();
+    await openOverviewTopic("msg:b");
     await userEvent.click(page.getByTestId("topic-inline-reply-trigger-msg:b"));
     const input = page.getByTestId("topic-inline-reply-input-msg:b");
     await input.fill("Draft while reading");
@@ -1240,10 +1421,14 @@ it("preserves a wide draft when the viewport marks its topic read and the filter
         error: null,
       });
     });
-    await expect.element(input).not.toBeInTheDocument();
+    await expect.element(input).toHaveValue("Draft while reading");
+    await page.getByTestId("topic-detail-back").click();
+    await expect.element(page.getByTestId("topic-overview-row-msg:b")).not.toBeInTheDocument();
     await modeTrigger().click();
     await expect.element(page.getByTestId("topic-stream-mark-all-read")).toBeDisabled();
     await userEvent.click(page.getByTestId("topic-stream-unread-only"));
+    await userEvent.keyboard("{Escape}");
+    await openOverviewTopic("msg:b");
     await expect.element(input).toHaveValue("Draft while reading");
   } finally {
     topicView.setUnreadOnly(agentKey, false);
@@ -1504,12 +1689,11 @@ it.each([
         expect(
           view.getByTestId("topic-unlocated-permissions").querySelectorAll("button"),
         ).toHaveLength(34);
-        const a = view.getByTestId("topic-thread-card-msg:a");
-        const b = view.getByTestId("topic-thread-card-msg:b");
-        expect(within(a).queryByText(/Open request/)).toBeNull();
-        expect(within(b).queryByText(/Open request/)).toBeNull();
-        expect(a.querySelector('[data-testid*="bound-request"]')).toBeNull();
-        expect(b.querySelector('[data-testid*="bound-request"]')).not.toBeNull();
+        const section = page.getByTestId("topic-overview-section-needs-you");
+        await expect
+          .element(section.getByTestId("topic-overview-row-msg:a"))
+          .not.toBeInTheDocument();
+        await expect.element(section.getByTestId("topic-overview-row-msg:b")).toBeVisible();
       }
       await open.click();
       const openedLayout = useWorkspaceLayoutStore.getState().layoutByWorkspace[topicWorkspaceKey!];
@@ -1934,8 +2118,13 @@ it("scrolls from the authorization drawer to the second pending decision in a to
   await mountTopicConversation(client, true, 1000, false, [], {
     features,
     authorization: { topicKey: "msg:a" },
+    initialMode: "default",
   });
-  const stream = page.getByTestId("topic-stream-list");
+  await page.getByRole("button", { name: "Open workspace authorizations" }).click();
+  const drawer = page.getByTestId("workspace-autopilot-authorization");
+  await drawer.getByRole("button", { name: "First decision" }).click();
+  await expect.element(drawer).not.toBeInTheDocument();
+  const stream = page.getByTestId("topic-detail");
   const card = stream.getByTestId("topic-thread-card-msg:a");
   const first = card.getByText("First decision", { exact: true });
   const second = card.getByText("Second decision", { exact: true });
@@ -1958,7 +2147,6 @@ it("scrolls from the authorization drawer to the second pending decision in a to
   const secondY = () => second.element().getBoundingClientRect().top;
   expect(secondY()).toBeGreaterThan(stream.element().getBoundingClientRect().bottom);
   await page.getByRole("button", { name: "Open workspace authorizations" }).click();
-  const drawer = page.getByTestId("workspace-autopilot-authorization");
   await drawer.getByRole("button", { name: "Second decision" }).click();
   await expect.element(drawer).not.toBeInTheDocument();
   await vi.waitFor(() => {
@@ -2178,6 +2366,7 @@ it("reveals a deduplicated report by its original thread reply ID", async () => 
   await mountTopicConversation(client, true, 780, false, [], {
     features: { workspaceTopicControlV1: true },
   });
+  await openOverviewTopic(scope.topicKey);
   const reports = page.getByRole("button", { name: "Required reports (2)" });
   await expect.element(reports).toHaveAttribute("aria-expanded", "false");
   const retained = page.getByTestId("topic-control-report-anchored-report");
@@ -2451,8 +2640,8 @@ it.each([true, false])(
         mainControlAutopilot: true,
       },
     });
-    await expect.element(page.getByTestId("topic-thread-card-msg:a")).toBeVisible();
-    await expect.element(page.getByTestId("topic-thread-card-msg:b")).toBeVisible();
+    await expect.element(page.getByTestId("topic-overview-row-msg:a")).toBeVisible();
+    await expect.element(page.getByTestId("topic-overview-row-msg:b")).toBeVisible();
     expect(subscribe).not.toHaveBeenCalled();
     expect(list).not.toHaveBeenCalled();
     expect(readAutopilot).not.toHaveBeenCalled();
@@ -2491,7 +2680,7 @@ it.each(["loading", "missing", "denied", "transport"] as const)(
     await mountTopicConversation(client, true, 1000, false, [], {
       features: { workspaceTopicControlV1: true },
     });
-    await expect.element(page.getByTestId("topic-thread-card-msg:b")).toBeVisible();
+    await expect.element(page.getByTestId("topic-overview-row-msg:b")).toBeVisible();
     expect(list).toHaveBeenCalled();
     if (outcome === "transport")
       await expect.element(page.getByTestId("topic-control-transport-error")).toBeVisible();
@@ -2580,7 +2769,7 @@ it("keeps a disconnected report warning until a replacement snapshot finishes", 
       setStatus = set;
     },
   });
-  await expect.element(page.getByTestId("topic-thread-card-msg:b")).toBeVisible();
+  await expect.element(page.getByTestId("topic-overview-row-msg:b")).toBeVisible();
   expect(view.queryByTestId("topic-control-transport-error")).toBeNull();
   act(() => {
     disconnect();
@@ -3177,6 +3366,7 @@ it("keeps a compact topic draft and attachment while write access is revoked", a
     features: { workspaceTopicControlV1: true },
   });
   await expect.element(page.getByText("Topic a", { exact: true })).toBeVisible();
+  await openOverviewTopic("msg:a");
   const trigger = page.getByTestId("topic-inline-reply-compact-msg:a");
   await trigger.click();
   const input = page.getByRole("textbox", { name: "Message agent..." });
@@ -3343,6 +3533,7 @@ it("keeps compact reply tails with their recipients across burst toggles", async
         draft: { text: "Existing draft without a recipient", attachments: [] },
       });
     });
+    await openOverviewTopic(topicKey);
     await page.getByTestId(`topic-inline-reply-compact-${topicKey}`).click();
     const recipient = page.getByTestId("compact-topic-reply-route-toggle");
     const input = page.getByRole("textbox", { name: "Message agent..." });
@@ -3415,6 +3606,7 @@ it("sends a legacy explicit reply individually while ordinary burst drafts are e
       "saved-delegation-from-new-host",
     );
   });
+  await openOverviewTopic(topicKey);
   await page.getByTestId(`topic-inline-reply-compact-${topicKey}`).click();
   const input = page.getByRole("textbox", { name: "Message agent..." });
   await input.fill("Legacy topic follow-up");
@@ -3522,6 +3714,7 @@ it.each(["accepted", "rejected"] as const)(
       });
     }
     await mountTopicConversation(client, true, 390, false, [quoteAnswer]);
+    await openOverviewTopic("msg:a");
     await userEvent.click(page.getByTestId("topic-inline-reply-compact-msg:a"));
     await vi.waitFor(() =>
       expect(view.getByTestId("composer-file-attachment-pill").textContent).toContain("a.txt"),
@@ -3552,6 +3745,7 @@ it.each(["accepted", "rejected"] as const)(
         useTopicStreamViewStore.getState().setViewMode(agentKey, "topics");
       });
     }
+    await openOverviewTopic("msg:b");
     await userEvent.click(page.getByTestId("topic-inline-reply-compact-msg:b"));
     await act(async () => {
       response.resolve({
@@ -3568,6 +3762,7 @@ it.each(["accepted", "rejected"] as const)(
     expect(b?.text).toBe("Draft b");
     expect(b?.attachments).toHaveLength(1);
     expect(view.getByTestId("composer-file-attachment-pill").textContent).toContain("b.txt");
+    await openOverviewTopic("msg:a");
     await userEvent.click(page.getByTestId("topic-inline-reply-compact-msg:a"));
     const a = drafts.getDraftInput(draftKey("msg:a"));
     expect(a?.text ?? "").toBe(result === "accepted" ? "" : "Draft a");
@@ -3708,6 +3903,7 @@ it("cancels a narrow fullscreen topic reply and preserves both drafts", async ()
   const rootText = "主控原有草稿";
   const replyText = "话题专用第一行\n话题专用第二行\n话题专用第三行\n话题专用第四行";
   await input.fill(rootText);
+  await openOverviewTopic("msg:a");
   const replyTrigger = page.getByTestId("topic-inline-reply-compact-msg:a");
   await replyTrigger.click();
   await input.fill(replyText);
@@ -3792,7 +3988,6 @@ it.each([false, true])(
     };
     await mountTopicConversation(client, true, 1000, false, [first, second]);
     await selectTopicStreamMode("timeline");
-    await userEvent.click(page.getByRole("button", { name: "View turn details" }));
     const firstRow = page.getByText(first.text, { exact: true });
     const secondRow = page.getByText(second.text, { exact: true });
     await expect.element(firstRow).toBeVisible();
@@ -3887,6 +4082,7 @@ it.each(["ordinary", "reply", "decision"] as const)(
     try {
       await mountTopicConversation(client, true, 390, false, [quoteAnswer]);
       if (kind === "reply") {
+        await openOverviewTopic("msg:a");
         await userEvent.click(page.getByTestId("topic-inline-reply-compact-msg:a"));
       } else if (target) {
         act(() => {
@@ -4594,9 +4790,11 @@ it("sends queued topic A and an ordinary message to their own targets while B is
     .getState()
     .saveDraftInput({ draftKey, draft: { text: "Queued for topic A", attachments: [] } });
   await mountTopicConversation(client, true, 390, true);
+  await openOverviewTopic("msg:a");
   await userEvent.click(page.getByTestId("topic-inline-reply-compact-msg:a"));
   await userEvent.click(page.getByRole("button", { name: "Queue message", exact: true }));
   expect(reply).not.toHaveBeenCalled();
+  await openOverviewTopic("msg:b");
   await userEvent.click(page.getByTestId("topic-inline-reply-compact-msg:b"));
   await userEvent.click(page.getByRole("button", { name: "Send queued message now" }));
   expect(reply).toHaveBeenCalledExactlyOnceWith(
@@ -4613,6 +4811,7 @@ it("sends queued topic A and an ordinary message to their own targets while B is
   await page.getByRole("textbox").fill("Queued for the main conversation");
   await userEvent.click(page.getByRole("button", { name: "Queue message", exact: true }));
   expect(sendOrdinary).not.toHaveBeenCalled();
+  await openOverviewTopic("msg:b");
   await userEvent.click(page.getByTestId("topic-inline-reply-compact-msg:b"));
   await userEvent.click(page.getByRole("button", { name: "Send queued message now" }));
   await vi.waitFor(() =>
@@ -4643,6 +4842,7 @@ it("sends a queued topic reply before its workspace descriptor loads", async () 
     omitWorkspaceDescriptor: true,
     features: { workspaceTopicControlV1: true },
   });
+  await openOverviewTopic("msg:a");
   await userEvent.click(page.getByTestId("topic-inline-reply-compact-msg:a"));
   await page.getByRole("textbox").fill("Send before workspace metadata arrives");
   await userEvent.click(page.getByRole("button", { name: "Queue message", exact: true }));
@@ -4905,7 +5105,8 @@ it("aligns topic cards, decisions, tracks and composer while reserving the timel
   );
 
   const railSelector = '[data-chat-rail-lane="true"]';
-  const topicCard = () => view.getByTestId("topic-thread-card-msg:a");
+  const topicCard = () =>
+    view.getByTestId("topic-overview-section-active").lastElementChild as HTMLElement;
   const tracks = () => view.getByTestId("composer-track-scroll");
   const decision = await view.findByTestId("durable-item-card");
   const decisionRail = view.getByTestId("agent-durable-items-rail");

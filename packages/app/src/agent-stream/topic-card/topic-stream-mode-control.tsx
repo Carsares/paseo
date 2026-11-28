@@ -33,7 +33,7 @@ export function useTopicStreamMode(
 ): TopicStreamViewMode {
   const agentKey = agentId ? buildTopicAgentKey(serverId, agentId) : null;
   return useTopicStreamViewStore((state) =>
-    agentKey ? (state.viewModeByAgentKey[agentKey] ?? "topics") : "topics",
+    agentKey ? (state.viewModeByAgentKey[agentKey] ?? "timeline") : "timeline",
   );
 }
 

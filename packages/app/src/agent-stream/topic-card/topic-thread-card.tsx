@@ -628,6 +628,7 @@ const TopicProcessDisclosure = memo(function TopicProcessDisclosure({
 });
 
 export interface TopicThreadCardProps {
+  localTopicKey?: string;
   imageReader?: MessageImageReader;
   agentKey: string;
   serverId?: string;
@@ -721,7 +722,7 @@ function findConfirmedAcceptance(topic: TopicUnit, control?: TopicControlView) {
   );
 }
 
-function selectDecisionPrompts(
+export function selectDecisionPrompts(
   topic: TopicUnit,
   controlEnabled: boolean,
   control?: TopicControlView,
@@ -1677,6 +1678,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
   onAutoMarkRead,
   onMarkTopicMode,
   onFlushTopicInbox,
+  localTopicKey,
   onOpenAgentBeside,
   onSubmitDesktopReply,
   onRetryTopic,
@@ -1685,7 +1687,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
   onConvertToTodo,
   onToggleTodoStatus,
   onEditTodo,
-}: TopicThreadCardProps) {
+}: TopicThreadCardProps & { localTopicKey: string }) {
   const { t } = useTranslation();
   const hold = useDisclosureHold();
   const isCompact = useIsCompactFormFactor();
@@ -1693,7 +1695,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
     serverId: serverId ?? "",
     workspaceId: workspaceId ?? "",
     agentId: agentKey,
-    topicKey: topic.topicKey,
+    topicKey: localTopicKey,
   });
   const [inlineQuote, setInlineQuote] = useState<QuoteComposerAttachment>();
 
@@ -1721,7 +1723,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
     isPaneFocused,
   });
 
-  const disclosureKey = buildTopicDisclosureKey(agentKey, topic.topicKey);
+  const disclosureKey = buildTopicDisclosureKey(agentKey, localTopicKey);
   const processExpanded = useTopicStreamViewStore(
     (state) => state.expandedProcessByTopicKey[disclosureKey] ?? false,
   );
@@ -2234,6 +2236,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
           />
 
           <TopicInlineComposer
+            draftTopicKey={localTopicKey}
             agentKey={agentKey}
             serverId={serverId}
             workspaceId={workspaceId}
@@ -2271,7 +2274,9 @@ export const TopicThreadCard = memo(function TopicThreadCard(props: TopicThreadC
       />
     );
   }
-  return <TopicFullThreadCard {...props} />;
+  return (
+    <TopicFullThreadCard {...props} localTopicKey={props.localTopicKey ?? props.topic.topicKey} />
+  );
 });
 
 const styles = StyleSheet.create((theme) => ({

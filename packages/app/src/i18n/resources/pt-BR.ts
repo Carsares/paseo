@@ -26,6 +26,21 @@ export const ptBR: TranslationResources = {
     },
     topicStream: {
       ...topicWorkbench["pt-BR"].topicStream,
+      overview: {
+        needsYou: "Requer sua ação",
+        archived: "Arquivado",
+        archive: "Arquivar",
+        restore: "Restaurar",
+        enter: "Abrir",
+        newChanges: "Novas alterações",
+        reviewRequest: "Revisão solicitada",
+        active: "Ativo",
+        inboxCount: "Conclusões não lidas: {{total}}",
+      },
+      historyFold: {
+        collapse: "Recolher itens anteriores ({{count}})",
+        expand: "Itens anteriores recolhidos ({{count}}) · Expandir",
+      },
       modeTopics: "Fluxo de tópicos",
       modeTimeline: "Linha do tempo completa",
       unreadOnly: "Apenas não lidos",

@@ -708,7 +708,8 @@ export function resolveReplyComposerDraftKey(input: {
   if (!target) return buildDraftStoreKey(scope);
   const key = buildTopicReplyDraftKey({
     ...scope,
-    topicKey: target.topicKey,
+    topicKey:
+      target.routeMode === "main" ? (target.draftTopicKey ?? target.topicKey) : target.topicKey,
     decision: Boolean(target.decisionContext),
   });
   const recoveryId = getTopicReplyRecoveryId(target);

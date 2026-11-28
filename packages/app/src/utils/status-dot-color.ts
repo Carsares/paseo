@@ -1,6 +1,16 @@
 import type { Theme } from "@/styles/theme";
 import type { SidebarStateBucket } from "@/utils/sidebar-agent-state";
 
+/** Ordinary unread attention lives in the sidebar inbox. Errors follow lifecycle until recovery. */
+export function resolveStatusIndicatorBucket(
+  bucket: SidebarStateBucket | null,
+  status?: string | null,
+): Exclude<SidebarStateBucket, "attention"> | null {
+  if (bucket === "needs_input" || bucket === "running") return bucket;
+  if (status === "error") return "failed";
+  return bucket === "attention" ? null : bucket;
+}
+
 export function getStatusDotColor(input: {
   theme: Theme;
   bucket: SidebarStateBucket;

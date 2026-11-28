@@ -97,7 +97,7 @@ import { SidebarToastClearance } from "@/components/sidebar/sidebar-toast-region
 import { getForgePresentation, normalizeForge } from "@/git/forge";
 import { hasVisibleOrderChanged, mergeWithRemainder } from "@/utils/sidebar-reorder";
 import { confirmDialog } from "@/utils/confirm-dialog";
-import type { SidebarStateBucket } from "@/utils/sidebar-agent-state";
+import { aggregateSidebarStateBuckets, type SidebarStateBucket } from "@/utils/sidebar-agent-state";
 import { SidebarStatusWorkspaceList } from "@/components/sidebar/sidebar-status-list";
 import type { SidebarWorkspaceGroup } from "@/components/sidebar/sidebar-labels";
 import type { TopicWorkspaceFacts } from "@/components/sidebar/sidebar-topic-view-model";
@@ -1611,10 +1611,19 @@ function ProjectBlock({
 
   // Collapsed rows hide their workspace rows, so the project row carries the most urgent
   // status among them; expanded rows leave the signal to the child rows themselves.
-  const aggregateStatusBucket = useSidebarProjectStatusBucket({
+  const hostStatusBucket = useSidebarProjectStatusBucket({
     workspaces: project.workspaces,
     enabled: collapsed,
   });
+  const aggregateStatusBucket = useMemo(() => {
+    if (!collapsed) return null;
+    const buckets = project.workspaces.flatMap(({ workspaceKey }) => {
+      const statusBucket = workspaceEntriesByKey.get(workspaceKey)?.statusBucket;
+      return statusBucket ? [statusBucket] : [];
+    });
+    if (hostStatusBucket) buckets.push(hostStatusBucket);
+    return buckets.length > 0 ? aggregateSidebarStateBuckets(buckets) : null;
+  }, [collapsed, hostStatusBucket, project.workspaces, workspaceEntriesByKey]);
 
   const active = isProjectSelectedByRoute({
     selection: activeWorkspaceSelection,

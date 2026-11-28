@@ -134,7 +134,8 @@ export function ProjectStatusIndicator({
   // A row that's still starting up and a row that's working are both "busy", and at this size
   // there's no room to draw the difference — so `loading` just resolves to the running bucket
   // and they share one badge.
-  const badgeBucket = loading ? "running" : statusBucket;
+  const visibleBucket = statusBucket === "attention" ? null : statusBucket;
+  const badgeBucket = loading ? "running" : visibleBucket;
   const badgeContent = getProjectStatusBadgeContent(badgeBucket);
 
   return (
@@ -142,8 +143,8 @@ export function ProjectStatusIndicator({
       style={styles.projectLeadingVisualSlot}
       testID={
         testID ??
-        (statusBucket && statusBucket !== "done"
-          ? `project-status-indicator-${statusBucket}`
+        (badgeBucket && badgeBucket !== "done"
+          ? `project-status-indicator-${badgeBucket}`
           : "project-icon-only")
       }
     >

@@ -1,6 +1,7 @@
 import {
   matchTopicControl,
   originalPermissionKey,
+  topicPermissions,
   topicWriteGuard,
   type UnlocatedPermission,
   type WatchUnlocatedPermission,
@@ -14,7 +15,16 @@ import type {
   WorkspaceTodoItem,
 } from "@getpaseo/protocol/messages";
 import { useQueryClient } from "@tanstack/react-query";
-import { memo, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import {
   ScrollView,
@@ -41,6 +51,7 @@ import {
 import { useRetainedPanelActive } from "@/components/retained-panel";
 import { Button } from "@/components/ui/button";
 import { useWorkspaceTasks } from "@/composer/workspace-task-ledger/query";
+import { isWeb } from "@/constants/platform";
 import { submitDurableItemDecision } from "@/durable-items/model";
 import {
   getOnlineDurableItemsClient,
@@ -70,6 +81,7 @@ import {
   useTopicStreamViewStore,
   type DurableTopicDecisionRequest,
   type PendingTopicScrollTarget,
+  type TopicAttentionTarget,
 } from "@/stores/topic-stream-view-store";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
 import { openSubagentFromTopic } from "@/subagents/open-from-topic";
@@ -105,6 +117,7 @@ import type { DisclosureTriggerEdge, StreamViewportHandle } from "../strategy";
 import {
   canDecideDurableItemInTopic,
   classifyTopicCardReplies,
+  getHumanPromptRootIdentity,
   projectTopicUnits,
   getTopicProjectionAgentAddresses,
   type TopicAgentRuntime,
@@ -113,9 +126,17 @@ import {
 } from "./model";
 import { selectTopicCardConclusion } from "./topic-control-details";
 import type { TopicDecisionSubmitInput, TopicDecisionSubmitResult } from "./topic-decision-slot";
+import { useStreamTopOverlayInset } from "../top-overlay";
+import { TOPIC_NAVIGATION_HEIGHT, TopicOverview } from "./topic-overview";
+import {
+  buildTopicOverviewItems,
+  isOverviewItemVisible,
+  type TopicOverviewItem,
+} from "./topic-overview-model";
 import {
   resolveFlushableTaskId,
   computeTopicReadSequence,
+  selectDecisionPrompts,
   TopicThreadCard,
   type TopicLayoutRect,
   type TopicViewportBounds,
@@ -316,14 +337,6 @@ function matchScrollTopic(topics: readonly TopicUnit[], target: PendingTopicScro
   return target.attention && candidates.length !== 1 ? undefined : candidates[0];
 }
 
-function isTopicHiddenByUnreadFilter(
-  topic: TopicUnit,
-  unreadOnly: boolean,
-  visibleTopics: readonly TopicUnit[],
-) {
-  return unreadOnly && !visibleTopics.some((visible) => visible.topicKey === topic.topicKey);
-}
-
 function canFetchOlderForJump(isLoadingOlder: boolean, attempts: number) {
   return !isLoadingOlder && attempts < MAX_JUMP_HISTORY_FETCHES;
 }
@@ -351,6 +364,22 @@ function revealMeasuredAttention({
   isCurrent: () => boolean;
   onReveal: () => void;
 }) {
+  if (isWeb) {
+    const scroller: unknown = scroll.getScrollableNode();
+    if (scroller instanceof HTMLElement && row instanceof HTMLElement) {
+      const bounds = scroller.getBoundingClientRect();
+      const target = row.getBoundingClientRect();
+      if (bounds.height > 0 && target.height > 0 && isCurrent()) {
+        // Scroll events are throttled, so read the offset with the row's current position.
+        scroll.scrollTo({
+          y: Math.max(0, target.top - bounds.top + scroller.scrollTop - 12),
+          animated: true,
+        });
+        onReveal();
+      }
+      return;
+    }
+  }
   let cancelled = false;
   viewport.measureInWindow((_left, viewportY, _viewportWidth, viewportHeight) => {
     if (cancelled || !(viewportHeight > 0) || !isCurrent()) return;
@@ -366,6 +395,142 @@ function revealMeasuredAttention({
   };
 }
 
+function useTopicAttentionState({
+  pendingAttention,
+  control,
+  supportsTopicControl,
+  durableItemsOnline,
+  durableResult,
+  tasksQuery,
+}: {
+  pendingAttention: readonly PendingTopicAttention[];
+  control: ReturnType<typeof useTopicControlObservation>["view"];
+  supportsTopicControl: boolean;
+  durableItemsOnline: boolean;
+  durableResult: ReturnType<typeof useWorkspaceDurableItems>["result"];
+  tasksQuery: ReturnType<typeof useWorkspaceTasks>["query"];
+}) {
+  const durableItems =
+    durableItemsOnline && isDurableQueryConfirmed(durableResult) ? durableResult.data : undefined;
+  const tasks =
+    tasksQuery.isSuccess && tasksQuery.fetchStatus === "idle" ? tasksQuery.data : undefined;
+  return useCallback(
+    (target: TopicAttentionTarget, topic?: TopicUnit): "ready" | "waiting" | "gone" => {
+      if (target.kind === "reply") return "ready";
+      const authority = getAttentionAuthority(target, control, durableItems, tasks);
+      if (authority !== "ready") return authority;
+      if (!topic || topic.redirectedTo) return "waiting";
+      if (target.kind === "durable_item") {
+        // The authorization drawer also opens decisions beyond the overview's primary action.
+        const { prompts } = selectDecisionPrompts(
+          topic,
+          supportsTopicControl,
+          matchTopicControl(control?.topics ?? null, topic),
+        );
+        return prompts.some(
+          (prompt) =>
+            prompt.kind === "durable_item" &&
+            prompt.item.requestId === target.requestId &&
+            prompt.item.status === "pending" &&
+            Boolean(prompt.item.topicKey || prompt.item.taskId || prompt.item.rootMessageId),
+        )
+          ? "ready"
+          : "waiting";
+      }
+      const identity = topicAttentionKey("", target);
+      return pendingAttention.some(
+        (item) => item.topic === topic && topicAttentionKey("", item.target) === identity,
+      )
+        ? "ready"
+        : "waiting";
+    },
+    [control, durableItems, pendingAttention, supportsTopicControl, tasks],
+  );
+}
+
+function getAttentionAuthority(
+  target: Exclude<TopicAttentionTarget, { kind: "reply" }>,
+  control: ReturnType<typeof useTopicControlObservation>["view"],
+  durableItems: readonly WorkspaceDurableItem[] | undefined,
+  tasks: ReturnType<typeof useWorkspaceTasks>["query"]["data"],
+): TopicRequestState {
+  // A projected row can still be stale while its source refetches.
+  if (target.kind === "durable_item") {
+    if (!durableItems) return "waiting";
+    return durableItems.some(
+      ({ requestId, status }) => requestId === target.requestId && status === "pending",
+    )
+      ? "ready"
+      : "gone";
+  }
+  if (target.kind === "blocking_question") {
+    if (!tasks) return "waiting";
+    return tasks.some(
+      ({ taskId, status, blockingQuestionGeneration, blockingQuestion }) =>
+        taskId === target.taskId &&
+        blockingQuestionGeneration === target.generation &&
+        !["completed", "canceled", "deferred"].includes(status) &&
+        Boolean(blockingQuestion?.trim()),
+    )
+      ? "ready"
+      : "gone";
+  }
+  return permissionRequestState(control, target.requestKey);
+}
+
+function permissionRequestState(
+  observation: ReturnType<typeof useTopicControlObservation>["view"],
+  requestKey: string,
+) {
+  if (
+    !observation?.topics ||
+    observation.signal.aborted ||
+    observation.transportFailed ||
+    observation.pending.size ||
+    observation.access === "none"
+  )
+    return "waiting";
+  const isPending = [...observation.topics.values()].some((topic) =>
+    topicPermissions(topic).some(
+      (item) =>
+        item.state === "pending" &&
+        originalPermissionKey({ ...item.turn, sourceRequestId: item.sourceRequestId }) ===
+          requestKey,
+    ),
+  );
+  return isPending ? "ready" : "gone";
+}
+
+type TopicRequestState = "ready" | "waiting" | "gone";
+
+function getScrollRequestState(
+  request: PendingTopicScrollTarget,
+  topic: TopicUnit | undefined,
+  resolve: (target: TopicAttentionTarget, topic?: TopicUnit) => TopicRequestState,
+): TopicRequestState {
+  return request.attention ? resolve(request.attention, topic) : "ready";
+}
+
+function shouldDeferTopicJump(
+  state: TopicRequestState,
+  topic: TopicUnit | undefined,
+  onGone: () => void,
+) {
+  if (state === "gone") {
+    onGone();
+    return true;
+  }
+  return state === "waiting" && Boolean(topic);
+}
+
+function canHandleTopicTab(tabId: string, requestedTabId: string | undefined) {
+  return !requestedTabId || tabId === requestedTabId;
+}
+
+function canFinishUnmatchedJump(loading: boolean, state: TopicRequestState) {
+  return !loading && state === "ready";
+}
+
 function useTopicStreamScrollTargets(input: {
   serverId: string;
   workspaceId: string;
@@ -374,8 +539,8 @@ function useTopicStreamScrollTargets(input: {
   agentKey: string;
   active: boolean;
   topics: readonly TopicUnit[];
-  visibleTopics: readonly TopicUnit[];
-  unreadOnly: boolean;
+  detailTopicKey: string | undefined;
+  openDetail: (topicKey: string) => void;
   isTimelineSynced: boolean;
   hasOlder: boolean;
   isLoadingOlder: boolean;
@@ -388,8 +553,9 @@ function useTopicStreamScrollTargets(input: {
   viewportRef: React.RefObject<View | null>;
   viewportBoundsRef: React.RefObject<TopicViewportBounds>;
   scrollViewRef: React.RefObject<ScrollView | null>;
-  setUnreadOnly: (agentKey: string, unreadOnly: boolean) => void;
   setHighlightedTopicKey: (topicKey: string | null) => void;
+  attentionState: (target: TopicAttentionTarget, topic?: TopicUnit) => "ready" | "waiting" | "gone";
+  onMissingRequest: () => void;
 }) {
   const {
     serverId,
@@ -399,8 +565,8 @@ function useTopicStreamScrollTargets(input: {
     agentKey,
     active,
     topics,
-    visibleTopics,
-    unreadOnly,
+    detailTopicKey,
+    openDetail,
     isTimelineSynced,
     hasOlder,
     isLoadingOlder,
@@ -413,8 +579,9 @@ function useTopicStreamScrollTargets(input: {
     viewportRef,
     viewportBoundsRef,
     scrollViewRef,
-    setUnreadOnly,
     setHighlightedTopicKey,
+    attentionState,
+    onMissingRequest,
   } = input;
 
   const pendingScroll = useTopicStreamViewStore(
@@ -435,8 +602,8 @@ function useTopicStreamScrollTargets(input: {
     const candidates = topics.filter((topic) => topicMatchesJumpIntent(topic, pendingTopicJump));
     const matchedTopic = candidates.length === 1 ? candidates[0] : undefined;
     if (matchedTopic) {
-      if (isTopicHiddenByUnreadFilter(matchedTopic, unreadOnly, visibleTopics)) {
-        setUnreadOnly(agentKey, false);
+      if (detailTopicKey !== matchedTopic.topicKey) {
+        openDetail(matchedTopic.topicKey);
         return;
       }
       const layout = cardLayoutsRef.current.get(matchedTopic.topicKey);
@@ -494,8 +661,8 @@ function useTopicStreamScrollTargets(input: {
     }
   }, [
     active,
-    agentKey,
     cardLayoutsRef,
+    detailTopicKey,
     hasOlder,
     isLoadingOlder,
     isTimelineSynced,
@@ -503,15 +670,13 @@ function useTopicStreamScrollTargets(input: {
     layoutVersion,
     loadOlder,
     mainAgentId,
+    openDetail,
     pendingTopicJump,
     scrollViewRef,
     serverId,
     setHighlightedTopicKey,
-    setUnreadOnly,
     topicPromptJumpSettled,
     topics,
-    unreadOnly,
-    visibleTopics,
   ]);
 
   // Direct topic scroll consumption (from Todo jump, Notification deep-link, Return-to-topic):
@@ -522,13 +687,21 @@ function useTopicStreamScrollTargets(input: {
       !active ||
       !pendingScroll ||
       !canHandleTopicScroll(workspaceId, pendingScroll.workspaceId) ||
-      (pendingScroll.tabId && pendingScroll.tabId !== tabId)
+      !canHandleTopicTab(tabId, pendingScroll.tabId)
     )
       return;
     const matchedTopic = matchScrollTopic(topics, pendingScroll);
+    const requestState = getScrollRequestState(pendingScroll, matchedTopic, attentionState);
+    if (
+      shouldDeferTopicJump(requestState, matchedTopic, () => {
+        acknowledgeScroll(agentKey, pendingScroll.requestId);
+        onMissingRequest();
+      })
+    )
+      return;
     if (matchedTopic) {
-      if (isTopicHiddenByUnreadFilter(matchedTopic, unreadOnly, visibleTopics)) {
-        setUnreadOnly(agentKey, false);
+      if (detailTopicKey !== matchedTopic.topicKey) {
+        openDetail(matchedTopic.topicKey);
         return;
       }
       const layout = cardLayoutsRef.current.get(matchedTopic.topicKey);
@@ -578,7 +751,7 @@ function useTopicStreamScrollTargets(input: {
       return;
     }
 
-    if (!isLoadingOlder) {
+    if (canFinishUnmatchedJump(isLoadingOlder, requestState)) {
       acknowledgeScroll(agentKey, pendingScroll.requestId);
     }
   }, [
@@ -587,21 +760,22 @@ function useTopicStreamScrollTargets(input: {
     agentKey,
     attentionLayoutVersion,
     attentionRowsRef,
+    attentionState,
     cardLayoutsRef,
+    detailTopicKey,
     hasOlder,
     isLoadingOlder,
     isTimelineSynced,
     layoutVersion,
     loadOlder,
+    onMissingRequest,
+    openDetail,
     pendingScroll,
     revealReply,
     scrollViewRef,
     setHighlightedTopicKey,
-    setUnreadOnly,
     tabId,
     topics,
-    unreadOnly,
-    visibleTopics,
     viewportBoundsRef,
     viewportRef,
     workspaceId,
@@ -770,15 +944,14 @@ export const TopicStreamList = memo(function TopicStreamList({
   const appVisible = useAppVisible();
   const paneActive = useRetainedPanelActive();
   const { tabId } = usePaneContext();
+  const topOverlayInset = useStreamTopOverlayInset();
 
   const agentKey = buildTopicAgentKey(serverId, mainAgentId);
-  const lastLiveItem = isTurnActive ? streamHead.at(-1) : undefined;
-  const streamingConclusionId =
-    lastLiveItem?.kind === "assistant_message" ? lastLiveItem.id : undefined;
+  const streamingConclusionId = getStreamingConclusionId(streamHead, isTurnActive);
   const unreadOnly = useTopicStreamViewStore(
     (state) => state.unreadOnlyByAgentKey[agentKey] ?? false,
   );
-  const durableDecisionIntents = useTopicStreamViewStore((state) => state.durableDecisionIntents);
+  const [detailTopicKey, setDetailTopicKey] = useState<string>();
   const setUnreadOnly = useTopicStreamViewStore((state) => state.setUnreadOnly);
   const setActiveReplyTopic = useTopicStreamViewStore((state) => state.setActiveReplyTopic);
   const requestScrollToTopic = useTopicStreamViewStore((state) => state.requestScrollToTopic);
@@ -817,57 +990,15 @@ export const TopicStreamList = memo(function TopicStreamList({
     workspaceId,
     paneActive && supportsTaskLedger,
   );
-  const {
-    entries: threadEntries,
-    anchors: topicAnchors,
-    refetch: refetchTopicEntries,
-  } = useWorkspaceTopicEntries(serverId, workspaceId, mainAgentId, paneActive);
-  const hasPendingFollowup = threadEntries.some(
-    (entry) =>
-      entry.role === "user_followup" &&
-      !entry.retryable &&
-      (entry.status === "queued" || entry.status === "running"),
-  );
-  useEffect(() => {
-    if (!online || !paneActive || !appVisible || !hasPendingFollowup) return;
-    // The initial response is queued and later delivery updates can be missed.
-    // Read the persisted entries so a different turn cannot settle this follow-up.
-    const interval = setInterval(() => {
-      void refetchTopicEntries({ cancelRefetch: false });
-    }, PENDING_FOLLOWUP_REFRESH_MS);
-    return () => clearInterval(interval);
-  }, [appVisible, hasPendingFollowup, online, paneActive, refetchTopicEntries]);
-  const supportsTopicAnchorEvents = useHostFeature(serverId, "workspaceTopicAnchorEvents");
-  useEffect(() => {
-    // COMPAT(workspaceTopicAnchorEvents): added in v0.18.0, remove gate after 2027-06-01.
-    if (!supportsTopicAnchorEvents || !client || !paneActive) return;
-    const observation = client.observeEvents(["workspace.topic.anchor.updated"]);
-    const unsubscribe = observation.subscribe({
-      snapshot: () => {
-        void refetchTopicEntries().catch(() => undefined);
-      },
-      update: (message) => {
-        if (message.type !== "workspace.topic.anchor.updated") return;
-        const { payload } = message;
-        if (payload.workspaceId !== workspaceId || payload.mainAgentId !== mainAgentId) return;
-        applyTopicAnchorToCache(queryClient, serverId, payload);
-      },
-    });
-    void observation.ready.catch(() => undefined);
-    return () => {
-      unsubscribe();
-      void observation.release().catch(() => undefined);
-    };
-  }, [
-    client,
+  const { threadEntries, topicAnchors, entriesLoading } = useTopicStreamEntries({
+    serverId,
+    workspaceId,
     mainAgentId,
     paneActive,
-    queryClient,
-    refetchTopicEntries,
-    serverId,
-    supportsTopicAnchorEvents,
-    workspaceId,
-  ]);
+    appVisible,
+    online,
+    client,
+  });
   const { snapshot: readSnapshot } = useWorkspaceTopicReadState(
     serverId,
     workspaceId,
@@ -880,10 +1011,7 @@ export const TopicStreamList = memo(function TopicStreamList({
     workspaceId,
     isPaneFocused,
   );
-  const durableItemsConfirmed =
-    durableResult.isSuccess === undefined
-      ? true
-      : durableResult.isSuccess && durableResult.fetchStatus === "idle";
+  const durableItemsConfirmed = isDurableQueryConfirmed(durableResult);
   const setTodoStatus = useSetWorkspaceTodoStatus(serverId);
   const { hasOlder, isLoadingOlder, loadOlder } = useLoadOlderAgentHistory({
     serverId,
@@ -1010,9 +1138,21 @@ export const TopicStreamList = memo(function TopicStreamList({
       ),
     [controlObservation, controlTopics, projection.topics, supportsTopicControl],
   );
+  const overviewScope = JSON.stringify([serverId, workspaceId, mainAgentId]);
+  const topicAliases = useTopicDraftAliases(overviewScope, projection.topics);
+  const openDetail = useCallback(
+    (key?: string) => {
+      rememberOpenedRoot(overviewScope, projection.topics, key);
+      setDetailTopicKey(key);
+    },
+    [overviewScope, projection.topics],
+  );
   const revealReply = useCallback(
     (topic: TopicUnit, itemId: string) => {
-      const disclosureKey = buildTopicDisclosureKey(agentKey, topic.topicKey);
+      const disclosureKey = buildTopicDisclosureKey(
+        agentKey,
+        topicAliases.get(topic.topicKey) ?? topic.topicKey,
+      );
       const control = matchTopicControl(controlTopics, topic);
       const { main, mainConclusion } = selectTopicCardConclusion(control, serverId);
       const suppressedTurnId =
@@ -1049,38 +1189,39 @@ export const TopicStreamList = memo(function TopicStreamList({
         store.setHistoryExpanded(`${disclosureKey}:activity`, true);
       }
     },
-    [agentKey, controlTopics, serverId, streamingConclusionId, supportsTopicControl],
+    [agentKey, controlTopics, serverId, streamingConclusionId, supportsTopicControl, topicAliases],
   );
 
-  const visibleTopics = useMemo(
-    () =>
-      unreadOnly
-        ? projection.topics.filter(
-            (topic) =>
-              topic.hasUnread ||
-              (supportsButlerV1 &&
-                durableDecisionIntents[
-                  buildDurableDecisionKey(serverId, workspaceId, agentKey, topic.topicKey)
-                ]),
-          )
-        : projection.topics,
-    [
-      agentKey,
-      durableDecisionIntents,
-      projection.topics,
-      serverId,
-      supportsButlerV1,
-      unreadOnly,
-      workspaceId,
-    ],
-  );
+  const {
+    archivedOnly,
+    detailTopic,
+    detailArchived,
+    canArchiveDetail,
+    visibleTopics,
+    visibleItems,
+    toggleArchivedOnly,
+    toggleDetailArchive,
+  } = useTopicOverviewState({
+    overviewScope,
+    topicAliases,
+    serverId,
+    workspaceId,
+    agentKey,
+    detailTopicKey,
+    supportsButlerV1,
+    unreadOnly,
+    topics: projection.topics,
+    pendingAttention,
+  });
+  const detailUiKey = localTopicKey(detailTopic, topicAliases);
+  useRebindTopicReply(agentKey, detailTopic, detailUiKey, supportsTopicControl);
   useReportClaimedDecisions({
     supportsButlerV1,
     durableItemsOnline,
     durableItemsConfirmed,
     paneActive,
     pendingAttention,
-    visibleTopics,
+    visibleTopics: detailTopic ? [detailTopic] : visibleTopics,
     writeGuardFor,
     onClaimedDecisionIds,
   });
@@ -1189,16 +1330,29 @@ export const TopicStreamList = memo(function TopicStreamList({
     }
   }, []);
 
+  const isPaneActive = paneActive && isPaneFocused && appVisible;
+  const attentionState = useTopicAttentionState({
+    pendingAttention,
+    control: controlObservation,
+    supportsTopicControl,
+    durableItemsOnline,
+    durableResult,
+    tasksQuery,
+  });
+  const notifyMissingRequest = useCallback(
+    () => onErrorToast?.(t("topicWorkbench.durableItems.unavailable")),
+    [onErrorToast, t],
+  );
   useTopicStreamScrollTargets({
     serverId,
     workspaceId,
     tabId,
     mainAgentId,
     agentKey,
-    active: paneActive && isPaneFocused && appVisible,
+    active: isPaneActive,
     topics: projection.topics,
-    visibleTopics,
-    unreadOnly,
+    detailTopicKey: detailCanonicalKey(detailTopic),
+    openDetail,
     isTimelineSynced,
     hasOlder,
     isLoadingOlder,
@@ -1211,8 +1365,9 @@ export const TopicStreamList = memo(function TopicStreamList({
     viewportRef: attentionViewportRef,
     viewportBoundsRef,
     scrollViewRef,
-    setUnreadOnly,
     setHighlightedTopicKey,
+    attentionState,
+    onMissingRequest: notifyMissingRequest,
   });
 
   const handleAutoMarkRead = useCallback(
@@ -1461,8 +1616,10 @@ export const TopicStreamList = memo(function TopicStreamList({
     ) => {
       if ((quote || suggestedText) && !writeGuardFor(topic)()) return;
       const active = useTopicStreamViewStore.getState().activeReplyTopicByAgentKey[agentKey];
+      const draftTopicKey = topicAliases.get(topic.topicKey);
       const target = {
         topicKey: topic.topicKey,
+        draftTopicKey,
         taskId: topic.taskId,
         rootMessageId: topic.rootMessageId,
         leadAgentId: topic.leadAgentId,
@@ -1472,7 +1629,12 @@ export const TopicStreamList = memo(function TopicStreamList({
         routeMode:
           quote && active?.topicKey === topic.topicKey && !active.decisionContext
             ? active.routeMode
-            : routeMode,
+            : compactReplyRouteForTopic(
+                routeMode,
+                Boolean(draftTopicKey),
+                supportsTopicControl,
+                control,
+              ),
       };
       if ((quote || suggestedText) && isHandoffInputLocked(serverId, mainAgentId)) return;
       const draftKey =
@@ -1507,7 +1669,9 @@ export const TopicStreamList = memo(function TopicStreamList({
       onFocusCompactComposer,
       serverId,
       setActiveReplyTopic,
+      supportsTopicControl,
       t,
+      topicAliases,
       workspaceId,
       writeGuardFor,
     ],
@@ -1770,143 +1934,596 @@ export const TopicStreamList = memo(function TopicStreamList({
     return new Map(cardLayoutsRef.current);
   }, [layoutVersion]);
 
-  const hasBottomClearance = bottomClearance > 0;
+  const handleOpenOverviewItem = useCallback(
+    ({ topic, attention }: TopicOverviewItem) => {
+      if (topic.redirectedTo) {
+        handleJumpToRedirectTarget(topic.redirectedTo);
+        return;
+      }
+      openDetail(topic.topicKey);
+      if (attention) {
+        requestScrollToTopic(agentKey, topic.topicKey, true, {
+          workspaceId,
+          tabId,
+          taskId: topic.taskId,
+          rootMessageId: topic.rootMessageId,
+          attention: attention.target,
+        });
+      }
+    },
+    [agentKey, handleJumpToRedirectTarget, openDetail, requestScrollToTopic, tabId, workspaceId],
+  );
+  const handleCloseDetail = useCallback(() => {
+    const store = useTopicStreamViewStore.getState();
+    const pending = store.pendingScrollTopicByAgentKey[agentKey];
+    if (
+      pending &&
+      detailTopic &&
+      canHandleTopicScroll(workspaceId, pending.workspaceId) &&
+      (!pending.tabId || pending.tabId === tabId) &&
+      topicMatchesScrollTarget(detailTopic, pending)
+    ) {
+      store.acknowledgeScrollToTopic(agentKey, pending.requestId);
+    }
+    const reply = store.activeReplyTopicByAgentKey[agentKey];
+    if (reply && detailTopic && topicMatchesScrollTarget(detailTopic, reply)) {
+      // The compact composer keeps its scoped draft, but the overview sends to Main.
+      store.setActiveReplyTopic(agentKey, null);
+    }
+    openDetail(undefined);
+  }, [agentKey, detailTopic, openDetail, tabId, workspaceId]);
+  const handleArchiveDetail = useCallback(() => {
+    if (toggleDetailArchive()) handleCloseDetail();
+  }, [handleCloseDetail, toggleDetailArchive]);
+  const originalPermissions = (
+    <TopicOriginalPermissions
+      controlObservation={controlObservation}
+      onOpenOriginalPermission={onOpenOriginalPermission}
+      pendingPermissions={pendingPermissions}
+      serverId={serverId}
+      online={online}
+      supportsTopicControl={supportsTopicControl}
+      agentKey={agentKey}
+      refresh={refreshControl}
+      renderOriginalPermissions={renderOriginalPermissions}
+      pendingPermissionsNode={pendingPermissionsNode}
+    />
+  );
+  const notice = (
+    <TopicControlNotice
+      workspaceHasTopic={workspaceHasTopic}
+      online={online}
+      hostSupportsTopicControl={hostSupportsTopicControl}
+      observation={controlObservation}
+      refresh={refreshControl}
+    />
+  );
+  const overviewFooter = useMemo(
+    () => (
+      <LoadOlderTopicsButton
+        hasOlder={hasOlder}
+        loading={isLoadingOlder}
+        onPress={handleLoadOlderPress}
+      />
+    ),
+    [hasOlder, isLoadingOlder, handleLoadOlderPress],
+  );
+  const empty = useMemo(
+    () => (
+      <TopicOverviewEmpty isUnread={unreadOnly && !archivedOnly} onShowAll={handleShowAllTopics} />
+    ),
+    [archivedOnly, handleShowAllTopics, unreadOnly],
+  );
+  const overviewPaneKey = JSON.stringify([overviewScope, tabId, archivedOnly, unreadOnly]);
+  const card = detailTopic && (
+    <DisclosureRow
+      key={detailUiKey}
+      rowId={detailTopic.topicKey}
+      viewportRef={disclosureViewportRef}
+    >
+      <TopicCardLayoutSlot
+        topicKey={detailTopic.topicKey}
+        onRecordLayout={recordCardLayout}
+        onClearLayout={clearCardLayout}
+      >
+        <TopicAttentionLayoutContext.Provider value={registerAttentionRow}>
+          <TopicThreadCard
+            agentKey={agentKey}
+            serverId={serverId}
+            workspaceId={workspaceId}
+            workspaceHasTopic={workspaceHasTopic}
+            topic={detailTopic}
+            localTopicKey={detailUiKey}
+            mainAgentId={mainAgentId}
+            controlEnabled={supportsTopicControl}
+            controlClient={online ? client : null}
+            control={matchTopicControl(controlTopics, detailTopic)}
+            controlObservation={controlObservation}
+            refreshControl={refreshControl}
+            imageReader={imageReader}
+            isPaneFocused={isPaneFocused}
+            viewportBounds={viewportBounds}
+            cardLayout={measuredLayoutSnapshot.get(detailTopic.topicKey) ?? null}
+            isHighlighted={highlightedTopicKey === detailTopic.topicKey}
+            isReplying={replyingTopics.has(detailTopic.topicKey)}
+            streamingConclusionId={streamingConclusionId}
+            isFlushingInbox={flushingTopicKey === detailTopic.topicKey}
+            supportsButlerV1={supportsButlerV1}
+            durableItemsOnline={durableItemsOnline}
+            durableItemsConfirmed={durableItemsConfirmed}
+            onRefreshDurableItems={handleRefreshDurableItems}
+            onOpenTimeline={timelineJumpStore ? handleOpenTimeline : undefined}
+            onJumpToPeerTopic={handleJumpToPeerTopic}
+            onJumpToTopic={handleJumpToRedirectTarget}
+            onSubmitTopicDecision={handleSubmitTopicDecision}
+            onResumeTopicDecision={handleResumeTopicDecision}
+            onActivateCompactDecision={handleActivateCompactDecision}
+            readEpoch={projection.watermark.epoch}
+            onAutoMarkRead={handleAutoMarkRead}
+            onMarkTopicMode={handleMarkTopicMode}
+            onFlushTopicInbox={handleFlushTopicInbox}
+            onOpenAgentBeside={handleOpenAgentBeside}
+            onSubmitDesktopReply={handleSubmitDesktopReply}
+            onRetryTopic={supportsTopicThreads ? handleRetryTopic : undefined}
+            retryUploadNames={retryUploadNames}
+            onActivateCompactReply={handleActivateCompactReply}
+            onConvertToTodo={handleConvertToTodo}
+            onToggleTodoStatus={handleToggleTodoStatus}
+            onEditTodo={handleEditTodo}
+          />
+        </TopicAttentionLayoutContext.Provider>
+      </TopicCardLayoutSlot>
+    </DisclosureRow>
+  );
   return (
     <View
-      ref={attentionViewportRef}
-      collapsable={false}
-      style={styles.root}
-      onLayout={handleViewportLayout}
+      style={[styles.root, inlineUnistylesStyle({ paddingTop: topOverlayInset })]}
       testID="topic-stream-list"
     >
-      <ScrollView
-        ref={scrollViewRef}
-        style={styles.scroll}
-        contentContainerStyle={[
-          styles.contentContainer,
-          hasBottomClearance && inlineUnistylesStyle({ paddingBottom: bottomClearance + 24 }),
-        ]}
-        keyboardShouldPersistTaps="handled"
-        onScroll={handleScroll}
-        scrollEventThrottle={120}
-      >
-        <TopicPendingAttentionList
-          items={pendingAttention}
-          agentKey={agentKey}
-          workspaceId={workspaceId}
-        />
-        <TopicControlNotice
-          workspaceHasTopic={workspaceHasTopic}
-          online={online}
-          hostSupportsTopicControl={hostSupportsTopicControl}
-          observation={controlObservation}
-          refresh={refreshControl}
-        />
-        <LoadOlderTopicsButton
-          hasOlder={hasOlder}
-          loading={isLoadingOlder}
-          onPress={handleLoadOlderPress}
-        />
-
-        {visibleTopics.length === 0 ? (
-          <View style={styles.emptyCard} testID="topic-stream-empty">
-            <Text style={styles.emptyTitle}>
-              {t(
-                unreadOnly
-                  ? "topicWorkbench.topicStream.emptyUnreadTitle"
-                  : "topicWorkbench.topicStream.emptyQuietTitle",
-              )}
-            </Text>
-            <Text style={styles.emptyDescription}>
-              {t(
-                unreadOnly
-                  ? "topicWorkbench.topicStream.emptyUnreadDescription"
-                  : "topicWorkbench.topicStream.emptyQuietDescription",
-              )}
-            </Text>
-            {unreadOnly ? (
-              <Button size="sm" variant="secondary" onPress={handleShowAllTopics}>
-                {t("topicWorkbench.topicStream.showAllTopics")}
+      <TopicOverview
+        key={overviewPaneKey}
+        paneKey={overviewPaneKey}
+        items={visibleItems}
+        topicAliases={topicAliases}
+        archivedOnly={archivedOnly}
+        hidden={Boolean(detailTopic)}
+        active={isPaneActive}
+        bottomClearance={bottomClearance}
+        historyComplete={historyIsComplete(
+          isTimelineSynced,
+          hasOlder,
+          isLoadingOlder,
+          tasksQuery.isFetching,
+          entriesLoading,
+        )}
+        onArchivedOnlyChange={toggleArchivedOnly}
+        onOpen={handleOpenOverviewItem}
+        notice={
+          <>
+            {notice}
+            {detailTopic ? null : originalPermissions}
+          </>
+        }
+        footer={overviewFooter}
+        empty={empty}
+      />
+      {detailTopic ? (
+        <>
+          <View style={styles.detailHeader}>
+            <Button
+              variant="ghost"
+              size="sm"
+              style={styles.detailButton}
+              onPress={handleCloseDetail}
+              testID="topic-detail-back"
+            >
+              ‹ {t("topicWorkbench.topicStream.modeTopics")}
+            </Button>
+            {canArchiveDetail ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                style={styles.detailButton}
+                onPress={handleArchiveDetail}
+                testID={detailArchived ? "topic-detail-restore" : "topic-detail-archive"}
+              >
+                {t(
+                  detailArchived
+                    ? "topicWorkbench.topicStream.overview.restore"
+                    : "topicWorkbench.topicStream.overview.archive",
+                )}
               </Button>
             ) : null}
           </View>
-        ) : (
-          visibleTopics.map((topic) => (
-            <DisclosureRow
-              key={topic.topicKey}
-              rowId={topic.topicKey}
-              viewportRef={disclosureViewportRef}
+          <View
+            ref={attentionViewportRef}
+            collapsable={false}
+            style={styles.scroll}
+            onLayout={handleViewportLayout}
+          >
+            <ScrollView
+              key={detailUiKey}
+              ref={scrollViewRef}
+              style={styles.scroll}
+              contentContainerStyle={[
+                styles.contentContainer,
+                bottomClearance > 0 &&
+                  inlineUnistylesStyle({ paddingBottom: bottomClearance + 24 }),
+              ]}
+              keyboardShouldPersistTaps="handled"
+              onScroll={handleScroll}
+              scrollEventThrottle={120}
+              testID="topic-detail"
             >
-              <TopicCardLayoutSlot
-                topicKey={topic.topicKey}
-                onRecordLayout={recordCardLayout}
-                onClearLayout={clearCardLayout}
-              >
-                <TopicAttentionLayoutContext.Provider value={registerAttentionRow}>
-                  <TopicThreadCard
-                    agentKey={agentKey}
-                    serverId={serverId}
-                    workspaceId={workspaceId}
-                    workspaceHasTopic={workspaceHasTopic}
-                    topic={topic}
-                    mainAgentId={mainAgentId}
-                    controlEnabled={supportsTopicControl}
-                    controlClient={online ? client : null}
-                    control={matchTopicControl(controlTopics, topic)}
-                    controlObservation={controlObservation}
-                    refreshControl={refreshControl}
-                    imageReader={imageReader}
-                    isPaneFocused={isPaneFocused}
-                    viewportBounds={viewportBounds}
-                    cardLayout={measuredLayoutSnapshot.get(topic.topicKey) ?? null}
-                    isHighlighted={highlightedTopicKey === topic.topicKey}
-                    isReplying={replyingTopics.has(topic.topicKey)}
-                    streamingConclusionId={streamingConclusionId}
-                    isFlushingInbox={flushingTopicKey === topic.topicKey}
-                    supportsButlerV1={supportsButlerV1}
-                    durableItemsOnline={durableItemsOnline}
-                    durableItemsConfirmed={durableItemsConfirmed}
-                    onRefreshDurableItems={handleRefreshDurableItems}
-                    onOpenTimeline={timelineJumpStore ? handleOpenTimeline : undefined}
-                    onJumpToPeerTopic={handleJumpToPeerTopic}
-                    onJumpToTopic={handleJumpToRedirectTarget}
-                    onSubmitTopicDecision={handleSubmitTopicDecision}
-                    onResumeTopicDecision={handleResumeTopicDecision}
-                    onActivateCompactDecision={handleActivateCompactDecision}
-                    readEpoch={projection.watermark.epoch}
-                    onAutoMarkRead={handleAutoMarkRead}
-                    onMarkTopicMode={handleMarkTopicMode}
-                    onFlushTopicInbox={handleFlushTopicInbox}
-                    onOpenAgentBeside={handleOpenAgentBeside}
-                    onSubmitDesktopReply={handleSubmitDesktopReply}
-                    onRetryTopic={supportsTopicThreads ? handleRetryTopic : undefined}
-                    retryUploadNames={retryUploadNames}
-                    onActivateCompactReply={handleActivateCompactReply}
-                    onConvertToTodo={handleConvertToTodo}
-                    onToggleTodoStatus={handleToggleTodoStatus}
-                    onEditTodo={handleEditTodo}
-                  />
-                </TopicAttentionLayoutContext.Provider>
-              </TopicCardLayoutSlot>
-            </DisclosureRow>
-          ))
-        )}
-        <TopicOriginalPermissions
-          controlObservation={controlObservation}
-          onOpenOriginalPermission={onOpenOriginalPermission}
-          pendingPermissions={pendingPermissions}
-          serverId={serverId}
-          online={online}
-          supportsTopicControl={supportsTopicControl}
-          agentKey={agentKey}
-          refresh={refreshControl}
-          renderOriginalPermissions={renderOriginalPermissions}
-          pendingPermissionsNode={pendingPermissionsNode}
-        />
-      </ScrollView>
+              <TopicPendingAttentionList
+                items={pendingAttention.filter(({ topic }) => topic === detailTopic)}
+                agentKey={agentKey}
+                workspaceId={workspaceId}
+              />
+              {card}
+              {originalPermissions}
+            </ScrollView>
+          </View>
+        </>
+      ) : null}
     </View>
   );
 });
+
+function detailCanonicalKey(topic: TopicUnit | undefined) {
+  return topic?.topicKey;
+}
+
+function localTopicKey(topic: TopicUnit | undefined, aliases: ReadonlyMap<string, string>) {
+  return topic && (aliases.get(topic.topicKey) ?? topic.topicKey);
+}
+
+function historyIsComplete(
+  timelineSynced: boolean,
+  hasOlder: boolean,
+  loading: boolean,
+  fetchingTasks: boolean,
+  entriesLoading: boolean,
+) {
+  return timelineSynced && !hasOlder && !loading && !fetchingTasks && !entriesLoading;
+}
+
+function isDurableQueryConfirmed(result: ReturnType<typeof useWorkspaceDurableItems>["result"]) {
+  return result.isSuccess === undefined || (result.isSuccess && result.fetchStatus === "idle");
+}
+
+function getStreamingConclusionId(streamHead: readonly StreamItem[], isTurnActive: boolean) {
+  if (!isTurnActive) return undefined;
+  const lastLiveItem = streamHead.at(-1);
+  return lastLiveItem?.kind === "assistant_message" ? lastLiveItem.id : undefined;
+}
+
+function useTopicStreamEntries({
+  serverId,
+  workspaceId,
+  mainAgentId,
+  paneActive,
+  appVisible,
+  online,
+  client,
+}: {
+  serverId: string;
+  workspaceId: string;
+  mainAgentId: string;
+  paneActive: boolean;
+  appVisible: boolean;
+  online: boolean;
+  client: ReturnType<typeof useHostRuntimeClient>;
+}) {
+  const queryClient = useQueryClient();
+  const {
+    entries: threadEntries,
+    anchors: topicAnchors,
+    refetch: refetchTopicEntries,
+    isLoading: entriesLoading,
+  } = useWorkspaceTopicEntries(serverId, workspaceId, mainAgentId, paneActive);
+  const hasPendingFollowup = threadEntries.some(
+    (entry) =>
+      entry.role === "user_followup" &&
+      !entry.retryable &&
+      (entry.status === "queued" || entry.status === "running"),
+  );
+  useEffect(() => {
+    if (!online || !paneActive || !appVisible || !hasPendingFollowup) return;
+    // The initial response is queued and later delivery updates can be missed.
+    // Read the persisted entries so a different turn cannot settle this follow-up.
+    const interval = setInterval(() => {
+      void refetchTopicEntries({ cancelRefetch: false });
+    }, PENDING_FOLLOWUP_REFRESH_MS);
+    return () => clearInterval(interval);
+  }, [appVisible, hasPendingFollowup, online, paneActive, refetchTopicEntries]);
+  const supportsTopicAnchorEvents = useHostFeature(serverId, "workspaceTopicAnchorEvents");
+  useEffect(() => {
+    // COMPAT(workspaceTopicAnchorEvents): added in v0.18.0, remove gate after 2027-06-01.
+    if (!supportsTopicAnchorEvents || !client || !paneActive) return;
+    const observation = client.observeEvents(["workspace.topic.anchor.updated"]);
+    const unsubscribe = observation.subscribe({
+      snapshot: () => {
+        void refetchTopicEntries().catch(() => undefined);
+      },
+      update: (message) => {
+        if (message.type !== "workspace.topic.anchor.updated") return;
+        const { payload } = message;
+        if (payload.workspaceId !== workspaceId || payload.mainAgentId !== mainAgentId) return;
+        applyTopicAnchorToCache(queryClient, serverId, payload);
+      },
+    });
+    void observation.ready.catch(() => undefined);
+    return () => {
+      unsubscribe();
+      void observation.release().catch(() => undefined);
+    };
+  }, [
+    client,
+    mainAgentId,
+    paneActive,
+    queryClient,
+    refetchTopicEntries,
+    serverId,
+    supportsTopicAnchorEvents,
+    workspaceId,
+  ]);
+  return { threadEntries, topicAnchors, entriesLoading };
+}
+
+function getTopicRootIdentity(topic: TopicUnit) {
+  return topic.rootPrompt.item
+    ? getHumanPromptRootIdentity(topic.rootPrompt.item)
+    : { preferredId: topic.rootMessageId, ids: [topic.rootMessageId] };
+}
+
+function getUnambiguousRootAlias(
+  topic: TopicUnit,
+  root: ReturnType<typeof getTopicRootIdentity>,
+  counts: ReadonlyMap<string, number>,
+) {
+  const taskRoot = topic.task?.rootMessageId;
+  if (!topic.taskId || topic.redirectedTo || !root.preferredId || !taskRoot) return;
+  if (!root.ids.includes(taskRoot)) return;
+  if (counts.get(root.preferredId) === 1 && counts.get(taskRoot) === 1) {
+    return `msg:${root.preferredId}`;
+  }
+}
+
+function rememberOpenedRoot(scope: string, topics: readonly TopicUnit[], key?: string) {
+  if (!key?.startsWith("msg:")) return;
+  const root = key.slice(4);
+  const roots = topics.filter((topic) => getTopicRootIdentity(topic).ids.includes(root));
+  if (roots.length !== 1 || roots[0]?.topicKey !== key || roots[0].redirectedTo) return;
+  const store = useTopicStreamViewStore.getState();
+  if (store.topicDraftAliasesByScope[scope]?.[key] !== key) {
+    store.rememberTopicDraftAliases(scope, { [key]: key });
+  }
+}
+
+function compactReplyRouteForTopic(
+  routeMode: TopicReplyRouteMode,
+  promoted: boolean,
+  supportsTopicControl: boolean,
+  requestedControl?: TopicReplyControl,
+): TopicReplyRouteMode {
+  // An unbound legacy topic routed to Main. Keep that draft and an explicit
+  // reply to the newly discovered lead in separate composer scopes.
+  return promoted && !supportsTopicControl && !requestedControl ? "main" : routeMode;
+}
+
+function hasRememberedRoot(
+  root: string,
+  canonical: string,
+  saved: Record<string, string> | undefined,
+  previous: ReadonlySet<string> | undefined,
+  archived: Record<string, true> | undefined,
+) {
+  return (
+    saved?.[canonical] === root || saved?.[root] === root || previous?.has(root) || archived?.[root]
+  );
+}
+
+function useTopicDraftAliases(scope: string, topics: readonly TopicUnit[]) {
+  const saved = useTopicStreamViewStore((state) => state.topicDraftAliasesByScope[scope]);
+  const archived = useTopicStreamViewStore((state) => state.archivedTopicsByScope[scope]);
+  const previous = useRef<{ scope: string; keys: Set<string> }>(null);
+  const resolved = useMemo(() => {
+    const aliases = new Map<string, string>();
+    const additions: Record<string, string> = {};
+    const oldKeys = previous.current?.scope === scope ? previous.current.keys : undefined;
+    const topicKeys = new Set(topics.map(({ topicKey }) => topicKey));
+    const rootedTopics = topics.map((topic) => ({ topic, root: getTopicRootIdentity(topic) }));
+    const rootCounts = new Map<string, number>();
+    for (const { root } of rootedTopics) {
+      for (const id of new Set(root.ids)) {
+        if (id) rootCounts.set(id, (rootCounts.get(id) ?? 0) + 1);
+      }
+    }
+    for (const { topic, root } of rootedTopics) {
+      const { topicKey } = topic;
+      const previousKey = getUnambiguousRootAlias(topic, root, rootCounts);
+      if (!previousKey || topicKeys.has(previousKey)) continue;
+      if (hasRememberedRoot(previousKey, topicKey, saved, oldKeys, archived)) {
+        aliases.set(topicKey, previousKey);
+        if (saved?.[topicKey] !== previousKey) additions[topicKey] = previousKey;
+      }
+    }
+    return { aliases, additions };
+  }, [archived, saved, scope, topics]);
+
+  useLayoutEffect(() => {
+    previous.current = { scope, keys: new Set(topics.map(({ topicKey }) => topicKey)) };
+    if (Object.keys(resolved.additions).length) {
+      useTopicStreamViewStore.getState().rememberTopicDraftAliases(scope, resolved.additions);
+    }
+  }, [resolved, scope, topics]);
+  return resolved.aliases;
+}
+
+function useRebindTopicReply(
+  agentKey: string,
+  topic: TopicUnit | undefined,
+  draftTopicKey: string | undefined,
+  supportsTopicControl: boolean,
+) {
+  useLayoutEffect(() => {
+    if (!topic || !draftTopicKey || topic.topicKey === draftTopicKey) return;
+    const store = useTopicStreamViewStore.getState();
+    const active = store.activeReplyTopicByAgentKey[agentKey];
+    if (active?.topicKey !== draftTopicKey || active.decisionContext) return;
+    store.setActiveReplyTopic(agentKey, {
+      ...active,
+      draftTopicKey,
+      topicKey: topic.topicKey,
+      taskId: topic.taskId,
+      rootMessageId: topic.rootMessageId,
+      routeMode: compactReplyRouteForTopic(active.routeMode, true, supportsTopicControl),
+      leadAgentId: topic.leadAgentId,
+      leadServerId: topic.leadServerId,
+      leadTitle: topic.leadTitle,
+      control: undefined,
+    });
+  }, [agentKey, draftTopicKey, supportsTopicControl, topic]);
+}
+
+function useTopicOverviewState({
+  overviewScope,
+  topicAliases,
+  serverId,
+  workspaceId,
+  agentKey,
+  detailTopicKey,
+  supportsButlerV1,
+  unreadOnly,
+  topics,
+  pendingAttention,
+}: {
+  overviewScope: string;
+  topicAliases: ReadonlyMap<string, string>;
+  serverId: string;
+  workspaceId: string;
+  agentKey: string;
+  detailTopicKey: string | undefined;
+  supportsButlerV1: boolean;
+  unreadOnly: boolean;
+  topics: readonly TopicUnit[];
+  pendingAttention: readonly PendingTopicAttention[];
+}) {
+  const archived = useTopicStreamViewStore((state) => state.archivedTopicsByScope[overviewScope]);
+  const archivedOnly = useTopicStreamViewStore(
+    (state) => state.archivedOnlyByScope[overviewScope] ?? false,
+  );
+  const setArchivedOnly = useTopicStreamViewStore((state) => state.setArchivedOnly);
+  const setTopicArchived = useTopicStreamViewStore((state) => state.setTopicArchived);
+  const durableDecisionIntents = useTopicStreamViewStore((state) => state.durableDecisionIntents);
+  const overviewItems = useMemo(
+    () => buildTopicOverviewItems(topics, pendingAttention),
+    [topics, pendingAttention],
+  );
+  const detailTopic = detailTopicKey
+    ? (topics.find(({ topicKey }) => topicKey === detailTopicKey) ??
+      topics.find(({ topicKey }) => topicAliases.get(topicKey) === detailTopicKey))
+    : undefined;
+  const archiveKeys = useCallback(
+    (key: string) => [key, topicAliases.get(key)].filter((value) => value !== undefined),
+    [topicAliases],
+  );
+  const isArchived = useCallback(
+    (key: string) => archiveKeys(key).some((candidate) => archived?.[candidate]),
+    [archiveKeys, archived],
+  );
+  const detailItem = overviewItems.find(({ topic }) => topic === detailTopic);
+  const visibleItems = useMemo(
+    () =>
+      overviewItems.filter((item) =>
+        isOverviewItemVisible(item, {
+          archivedOnly,
+          unreadOnly,
+          archived: isArchived(item.topic.topicKey),
+          hasUnconfirmedDecision: Boolean(
+            supportsButlerV1 &&
+            durableDecisionIntents[
+              buildDurableDecisionKey(serverId, workspaceId, agentKey, item.topic.topicKey)
+            ],
+          ),
+        }),
+      ),
+    [
+      agentKey,
+      isArchived,
+      archivedOnly,
+      durableDecisionIntents,
+      overviewItems,
+      serverId,
+      supportsButlerV1,
+      unreadOnly,
+      workspaceId,
+    ],
+  );
+  useEffect(() => {
+    const reopened = overviewItems
+      .filter(({ topic, urgent }) => urgent && isArchived(topic.topicKey))
+      .flatMap(({ topic }) => archiveKeys(topic.topicKey));
+    if (reopened.length) setTopicArchived(overviewScope, reopened, false);
+  }, [archiveKeys, isArchived, overviewItems, overviewScope, setTopicArchived]);
+
+  const visibleTopics = useMemo(() => visibleItems.map(({ topic }) => topic), [visibleItems]);
+  const detailArchived = Boolean(
+    detailItem && !detailItem.urgent && isArchived(detailItem.topic.topicKey),
+  );
+  const canArchiveDetail = Boolean(detailItem?.completed || detailArchived);
+  const toggleDetailArchive = useCallback(() => {
+    if (!detailItem || detailItem.urgent || !canArchiveDetail) return false;
+    setTopicArchived(
+      overviewScope,
+      detailArchived ? archiveKeys(detailItem.topic.topicKey) : [detailItem.topic.topicKey],
+      !detailArchived,
+    );
+    return true;
+  }, [archiveKeys, canArchiveDetail, detailArchived, detailItem, overviewScope, setTopicArchived]);
+  const toggleArchivedOnly = useCallback(
+    () => setArchivedOnly(overviewScope, !archivedOnly),
+    [archivedOnly, overviewScope, setArchivedOnly],
+  );
+  return {
+    archivedOnly,
+    detailTopic,
+    detailArchived,
+    canArchiveDetail,
+    visibleTopics,
+    visibleItems,
+    toggleArchivedOnly,
+    toggleDetailArchive,
+  };
+}
+
+function TopicOverviewEmpty({ isUnread, onShowAll }: { isUnread: boolean; onShowAll: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <View style={styles.emptyCard} testID="topic-stream-empty">
+      <Text style={styles.emptyTitle}>
+        {t(
+          isUnread
+            ? "topicWorkbench.topicStream.emptyUnreadTitle"
+            : "topicWorkbench.topicStream.emptyQuietTitle",
+        )}
+      </Text>
+      <Text style={styles.emptyDescription}>
+        {t(
+          isUnread
+            ? "topicWorkbench.topicStream.emptyUnreadDescription"
+            : "topicWorkbench.topicStream.emptyQuietDescription",
+        )}
+      </Text>
+      {isUnread ? (
+        <Button size="sm" variant="secondary" onPress={onShowAll} style={styles.detailButton}>
+          {t("topicWorkbench.topicStream.showAllTopics")}
+        </Button>
+      ) : null}
+    </View>
+  );
+}
 
 function LoadOlderTopicsButton({
   hasOlder,
@@ -1925,6 +2542,7 @@ function LoadOlderTopicsButton({
         size="sm"
         variant="ghost"
         disabled={loading}
+        style={styles.detailButton}
         onPress={onPress}
         testID="topic-stream-load-older"
       >
@@ -2027,7 +2645,13 @@ function TopicPendingAttentionRow({
     });
   }, [agentKey, target, topic, workspaceId]);
   return (
-    <Button variant="ghost" size="sm" onPress={open}>
+    <Button
+      variant="ghost"
+      size="sm"
+      style={styles.detailButton}
+      onPress={open}
+      testID="topic-detail-locate-request"
+    >
       {t(
         kind === "permission"
           ? "topicWorkbench.directory.permissionTag"
@@ -2323,6 +2947,13 @@ const styles = StyleSheet.create((theme) => ({
     paddingVertical: theme.spacing[3],
     gap: theme.spacing[3],
   },
+  detailHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    paddingHorizontal: theme.spacing[4],
+  },
+  detailButton: { minHeight: TOPIC_NAVIGATION_HEIGHT },
   loadOlderBar: {
     alignItems: "center",
     paddingVertical: theme.spacing[1],

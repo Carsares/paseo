@@ -1,12 +1,12 @@
 import { useMemo } from "react";
 import { View } from "react-native";
-import { StyleSheet, useUnistyles } from "react-native-unistyles";
+import { StyleSheet } from "react-native-unistyles";
 import {
   AGENT_LIFECYCLE_STATUSES,
   type AgentLifecycleStatus,
 } from "@getpaseo/protocol/agent-lifecycle";
 import { deriveSidebarStateBucket } from "@/utils/sidebar-agent-state";
-import { getStatusDotColor } from "@/utils/status-dot-color";
+import { getStatusDotColor, resolveStatusIndicatorBucket } from "@/utils/status-dot-color";
 import { STATUS_INDICATOR_FILLED_DOT_SIZE } from "@/utils/status-indicator-geometry";
 
 export function AgentStatusDot({
@@ -22,8 +22,6 @@ export function AgentStatusDot({
   pendingPermissionCount?: number;
   showInactive?: boolean;
 }) {
-  const { theme } = useUnistyles();
-
   if (!status) {
     return null;
   }
@@ -37,17 +35,13 @@ export function AgentStatusDot({
     attentionReason: attentionReason ?? null,
     pendingPermissionCount: pendingPermissionCount ?? 0,
   });
-  const color = getStatusDotColor({ theme, bucket, showDoneAsInactive: showInactive });
-
-  if (!color) {
-    return null;
-  }
-
-  return <AgentStatusDotView color={color} />;
+  const visible = resolveStatusIndicatorBucket(bucket, status);
+  if (!visible || (visible === "done" && !showInactive)) return null;
+  return <AgentStatusDotView bucket={visible} />;
 }
 
-function AgentStatusDotView({ color }: { color: string }) {
-  const dotStyle = useMemo(() => [styles.dot, { backgroundColor: color }], [color]);
+function AgentStatusDotView({ bucket }: { bucket: "needs_input" | "failed" | "running" | "done" }) {
+  const dotStyle = useMemo(() => [styles.dot, styles[bucket]], [bucket]);
   return <View style={dotStyle} />;
 }
 
@@ -60,5 +54,14 @@ const styles = StyleSheet.create((theme) => ({
     width: STATUS_INDICATOR_FILLED_DOT_SIZE,
     height: STATUS_INDICATOR_FILLED_DOT_SIZE,
     borderRadius: theme.borderRadius.full,
+  },
+  needs_input: {
+    backgroundColor: getStatusDotColor({ theme, bucket: "needs_input" }) ?? undefined,
+  },
+  failed: { backgroundColor: getStatusDotColor({ theme, bucket: "failed" }) ?? undefined },
+  running: { backgroundColor: getStatusDotColor({ theme, bucket: "running" }) ?? undefined },
+  done: {
+    backgroundColor:
+      getStatusDotColor({ theme, bucket: "done", showDoneAsInactive: true }) ?? undefined,
   },
 }));

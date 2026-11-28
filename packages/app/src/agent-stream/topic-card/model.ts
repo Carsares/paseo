@@ -900,13 +900,20 @@ function bindTaskToTopic(state: TopicBuilderState, target: MutableTopicUnit, tas
   }
 }
 
+export function getHumanPromptRootIdentity({ messageId, clientMessageId, id }: UserMessageItem) {
+  return {
+    preferredId: messageId ?? clientMessageId ?? id,
+    ids: [messageId, clientMessageId, id],
+  };
+}
+
 function findTasksForHumanPrompt(
   state: TopicBuilderState,
   item: UserMessageItem,
+  keys: readonly (string | undefined)[],
 ): WorkspaceTaskSummary[] {
   const found: WorkspaceTaskSummary[] = [];
   const seen = new Set<string>();
-  const keys = [item.messageId, item.clientMessageId, item.id];
   for (const key of keys) {
     if (!key) continue;
     for (const task of state.tasksByRootMessageId.get(key) ?? []) {
@@ -1512,8 +1519,8 @@ function ingestHumanPrompt(state: TopicBuilderState, item: UserMessageItem, turn
   if (ingestAttributedPrompt(state, item, turn)) return;
   if (ingestMirroredPrompt(state, item, turn)) return;
 
-  const messageId = item.messageId ?? item.clientMessageId ?? item.id;
-  const matchedTasks = findTasksForHumanPrompt(state, item);
+  const { preferredId: messageId, ids } = getHumanPromptRootIdentity(item);
+  const matchedTasks = findTasksForHumanPrompt(state, item, ids);
 
   if (matchedTasks.length > 0) {
     const multiTask = matchedTasks.length > 1;

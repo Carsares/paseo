@@ -13,6 +13,21 @@ export const zhCN: TranslationResources = {
     },
     topicStream: {
       ...topicWorkbench["zh-CN"].topicStream,
+      overview: {
+        needsYou: "待我处理",
+        archived: "已归档",
+        archive: "归档",
+        restore: "恢复",
+        enter: "进入",
+        newChanges: "有新动态",
+        reviewRequest: "待评审",
+        active: "活跃",
+        inboxCount: "待读结论 {{total}} 项",
+      },
+      historyFold: {
+        collapse: "收起之前 {{count}} 条",
+        expand: "已收起之前 {{count}} 条 · 展开恢复",
+      },
       modeTopicsShort: "话题",
       modeTimelineShort: "时间线",
       modeUnreadTopics: "未读话题",

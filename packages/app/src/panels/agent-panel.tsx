@@ -44,6 +44,7 @@ import {
   TopicStreamList,
 } from "@/agent-stream/topic-card/topic-stream-list";
 import { useTopicStreamMode } from "@/agent-stream/topic-card/topic-stream-mode-control";
+import { TOPIC_NAVIGATION_HEIGHT } from "@/agent-stream/topic-card/topic-overview";
 import { AdaptiveModalSheet } from "@/components/adaptive-modal-sheet";
 import { openSubagentFromTopic } from "@/subagents/open-from-topic";
 import {
@@ -1656,7 +1657,12 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
         </View>
       ) : null}
 
-      <TimelineSyncStatus sync={timelineSync} toast={toast} onDismiss={dismiss} />
+      <AgentPanelStatus
+        topicView={useTopicCards}
+        sync={timelineSync}
+        toast={toast}
+        onDismiss={dismiss}
+      />
     </>
   );
 
@@ -1712,6 +1718,18 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
     children: content,
   });
 });
+
+function AgentPanelStatus({
+  topicView,
+  ...status
+}: React.ComponentProps<typeof TimelineSyncStatus> & { topicView: boolean }) {
+  if (!topicView) return <TimelineSyncStatus {...status} />;
+  return (
+    <View pointerEvents="box-none" style={styles.topicStatusOverlay}>
+      <TimelineSyncStatus {...status} />
+    </View>
+  );
+}
 
 function AgentPendingRewindFiles({
   agent,
@@ -3892,6 +3910,13 @@ const styles = StyleSheet.create((theme) => ({
     flex: 1,
     overflow: "hidden",
     ...(isWeb ? { userSelect: "none" as const } : {}),
+  },
+  topicStatusOverlay: {
+    position: "absolute",
+    top: TOPIC_NAVIGATION_HEIGHT,
+    right: 0,
+    bottom: 0,
+    left: 0,
   },
   timelineSyncCalloutRail: {
     width: "100%",

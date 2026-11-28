@@ -26,6 +26,21 @@ export const es: TranslationResources = {
     },
     topicStream: {
       ...topicWorkbench["es"].topicStream,
+      overview: {
+        needsYou: "Requiere tu atención",
+        archived: "Archivado",
+        archive: "Archivar",
+        restore: "Restaurar",
+        enter: "Abrir",
+        newChanges: "Nuevos cambios",
+        reviewRequest: "Revisión solicitada",
+        active: "Activo",
+        inboxCount: "Conclusiones sin leer: {{total}}",
+      },
+      historyFold: {
+        collapse: "Contraer elementos anteriores ({{count}})",
+        expand: "Elementos anteriores contraídos ({{count}}) · Expandir",
+      },
       modeTopics: "Flujo de temas",
       modeTimeline: "Cronología completa",
       unreadOnly: "Solo no leídos",

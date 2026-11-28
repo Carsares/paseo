@@ -4,7 +4,7 @@ import { CircleAlert } from "lucide-react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import type { SidebarStateBucket } from "@/utils/sidebar-agent-state";
 import type { SurfaceBackdrop } from "@/styles/surface-backdrop";
-import { getStatusDotColor } from "@/utils/status-dot-color";
+import { getStatusDotColor, resolveStatusIndicatorBucket } from "@/utils/status-dot-color";
 import { StatusRing } from "@/components/status-ring";
 import { getStatusRingOffset } from "@/components/status-ring/geometry";
 import {
@@ -35,11 +35,9 @@ export function StatusIcon({
   statusDotBorderColor,
   backdrop,
 }: StatusIconProps): ReactElement {
-  const bucket = statusBucket;
+  const bucket = resolveStatusIndicatorBucket(statusBucket);
   const isRunning = bucket === "running";
-  let statusDotColor: string | undefined;
-  if (bucket === "failed") statusDotColor = styles.statusDotFailed.color;
-  else if (bucket === "attention") statusDotColor = styles.statusDotAttention.color;
+  const statusDotColor = bucket === "failed" ? styles.statusDotFailed.color : undefined;
   const showNeedsInputAlert = bucket === "needs_input";
   const agentIconWrapperStyle = useMemo(
     () => [styles.agentIconWrapper, { width: size, height: size }],
@@ -112,8 +110,5 @@ const styles = StyleSheet.create((theme) => ({
   },
   statusDotFailed: {
     color: getStatusDotColor({ theme, bucket: "failed" }) ?? undefined,
-  },
-  statusDotAttention: {
-    color: getStatusDotColor({ theme, bucket: "attention" }) ?? undefined,
   },
 }));

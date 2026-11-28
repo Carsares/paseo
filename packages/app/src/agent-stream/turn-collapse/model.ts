@@ -38,6 +38,7 @@ export interface CollapseTurnsInput {
   /** The latest turn is still producing output, so it stays unfolded. */
   isLatestTurnOpen: boolean;
   collapseRegularTurns?: boolean;
+  keepDetailVisible?: (item: StreamItem) => boolean;
   expandedHostIds: ReadonlySet<string>;
   /** The calls a tool-call group row stands for; undefined for a single call. */
   getGroupedCalls: (itemId: string) => readonly (ToolCallItem | ThoughtItem)[] | undefined;
@@ -157,6 +158,15 @@ function hasSameCounts(a: Record<string, number>, b: Record<string, number>): bo
   return keys.length === Object.keys(b).length && keys.every((key) => a[key] === b[key]);
 }
 
+function hasProtectedDetail(
+  folded: readonly StreamItem[],
+  { getGroupedCalls, keepDetailVisible }: CollapseTurnsInput,
+): boolean {
+  if (!keepDetailVisible) return false;
+  // A group's latest call doesn't prove what the other calls contain.
+  return folded.some((item) => (getGroupedCalls(item.id) ?? [item]).some(keepDetailVisible));
+}
+
 function summaryRow(
   host: StreamItem,
   expanded: boolean,
@@ -222,6 +232,14 @@ function findLastReplyIndex(tail: StreamItem[], start: number, end: number): num
     return index;
   }
   return -1;
+}
+
+function shouldKeepTurnDetails(
+  folded: readonly StreamItem[],
+  tools: OverviewSummary,
+  input: CollapseTurnsInput,
+): boolean {
+  return hasProtectedDetail(folded, input) || (!hasWork(tools) && !folded.some(isAssistantReply));
 }
 
 /**
@@ -377,7 +395,7 @@ export function collapseTurns(input: CollapseTurnsInput): TurnCollapse {
     }
     const folded = tail.slice(runStart + 1, replyIndex);
     const tools = summarizeTurn(folded, input.getGroupedCalls);
-    if (!hasWork(tools) && !folded.some(isAssistantReply)) {
+    if (shouldKeepTurnDetails(folded, tools, input)) {
       appendSourceBlocks(tail.slice(runStart, runEnd), isClosed, false);
       return;
     }

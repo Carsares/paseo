@@ -25,6 +25,21 @@ export const ja: TranslationResources = {
     },
     topicStream: {
       ...topicWorkbench["ja"].topicStream,
+      overview: {
+        needsYou: "要対応",
+        archived: "アーカイブ済み",
+        archive: "アーカイブ",
+        restore: "復元",
+        enter: "開く",
+        newChanges: "新しい更新",
+        reviewRequest: "レビュー依頼",
+        active: "進行中",
+        inboxCount: "未読の結論：{{total}} 件",
+      },
+      historyFold: {
+        collapse: "以前の項目を折りたたむ（{{count}} 件）",
+        expand: "以前の {{count}} 件を折りたたみました · 展開",
+      },
       modeTopics: "トピックストリーム",
       modeTimeline: "すべてのタイムライン",
       unreadOnly: "未読のみ",

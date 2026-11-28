@@ -1,5 +1,6 @@
 import {
   getParentAddressFromLabels,
+  isExplicitParentReportingLabels,
   isMainControlAgent,
   isResidentAgent,
 } from "@getpaseo/protocol/agent-labels";
@@ -9,7 +10,12 @@ import type {
   WorkspaceTaskSummary,
   WorkspaceTopicReadSnapshot,
 } from "@getpaseo/protocol/messages";
-import { classifyTopicCardReplies, projectTopicUnits } from "@/agent-stream/topic-card/model";
+import {
+  classifyTopicCardReplies,
+  projectTopicUnits,
+  type TopicReplyItem,
+  type TopicUnit,
+} from "@/agent-stream/topic-card/model";
 import { hasActiveMessageSubmission } from "@/composer/submission/model";
 import { workspaceTasksQueryPrefix } from "@/composer/workspace-task-ledger/query";
 import { queryClient } from "@/data/query-client";
@@ -23,6 +29,7 @@ import {
   type WorkspaceDescriptor,
 } from "@/stores/session-store";
 import { readWatermarkForConclusion } from "@/topic-read/attention";
+import type { AssistantMessageItem } from "@/types/stream";
 import type { SeenTopicWatermark } from "@/agent-stream/topic-card/use-topic-viewport-read";
 import { markTopicReadOnHost, workspaceTopicReadQueryKey } from "@/topic-read/queries";
 import {
@@ -90,6 +97,8 @@ export interface SidebarAttentionSession {
   serverInfo?: SessionState["serverInfo"];
   agentStreamTail?: SessionState["agentStreamTail"];
   agentStreamHead?: SessionState["agentStreamHead"];
+  agentAuthoritativeHistoryApplied?: SessionState["agentAuthoritativeHistoryApplied"];
+  agentTimelineUnsettledTurn?: SessionState["agentTimelineUnsettledTurn"];
   clientGeneration?: SessionState["clientGeneration"];
   queuedMessages?: SessionState["queuedMessages"];
   initializingAgents?: SessionState["initializingAgents"];
@@ -234,12 +243,7 @@ function isFinishedChildInWorkspace(
   serverId: string,
   session: SidebarAttentionSession,
 ): boolean {
-  if (
-    agent.status !== "idle" ||
-    isMainControlAgent(agent) ||
-    isResidentAgent(agent) ||
-    hasUnfinishedChildInput(agent, session)
-  ) {
+  if (isMainControlAgent(agent) || isResidentAgent(agent)) {
     return false;
   }
   const address = resolveParentAddress(agent, serverId);
@@ -254,14 +258,101 @@ function isFinishedChildInWorkspace(
   );
 }
 
-function hasUnfinishedChildInput(agent: AttentionAgent, session: SidebarAttentionSession): boolean {
+function hasUnfinishedInput(agent: AttentionAgent, session: SidebarAttentionSession): boolean {
   return (
     agent.turn?.phase === "open" ||
     agent.turn?.cancellationRequestId != null ||
+    session.agentTimelineUnsettledTurn?.has(agent.id) === true ||
     (agent.pendingPermissions?.length ?? 0) > 0 ||
     session.initializingAgents?.get(agent.id) === true ||
     (session.queuedMessages?.get(agent.id)?.length ?? 0) > 0 ||
     hasActiveMessageSubmission(session.messageSubmissions?.get(agent.id))
+  );
+}
+
+function isSettledFinished(agent: AttentionAgent, session: SidebarAttentionSession): boolean {
+  return (
+    agent.status === "idle" &&
+    agent.requiresAttention === true &&
+    agent.attentionReason === "finished" &&
+    !hasUnfinishedInput(agent, session)
+  );
+}
+
+function topicInboxTaskKey(item: SidebarAttentionItem): string {
+  return JSON.stringify([
+    item.serverId,
+    item.workspaceId,
+    item.topic?.taskId
+      ? ["task", item.topic.taskId]
+      : ["topic", item.agentId, item.topic?.topicKey],
+  ]);
+}
+
+function topicSourceKey(
+  parent: SidebarAttentionItem,
+  serverId: string,
+  agentId: string,
+  id: string,
+) {
+  return JSON.stringify([parent.serverId, parent.agentId, serverId, agentId, id]);
+}
+
+function latestChildConclusion(session: SidebarAttentionSession, agentId: string) {
+  let latest: AssistantMessageItem | undefined;
+  for (const items of [
+    session.agentStreamTail?.get(agentId),
+    session.agentStreamHead?.get(agentId),
+  ]) {
+    for (const item of items ?? []) {
+      if (item.kind !== "assistant_message") continue;
+      if (!latest || item.timestamp >= latest.timestamp) latest = item;
+    }
+  }
+  return latest && !latest.turnCanceled ? latest : undefined;
+}
+
+function retainNewestTopicRows(
+  rows: Map<string, SidebarAttentionItem>,
+  projected: readonly SidebarAttentionItem[],
+) {
+  for (const item of projected) {
+    const key = topicInboxTaskKey(item);
+    const existing = rows.get(key);
+    if (!existing || compareAttentionItems(item, existing) < 0) rows.set(key, item);
+  }
+}
+
+function isStandaloneConclusion(
+  item: SidebarAttentionItem,
+  sessions: Readonly<Record<string, SidebarAttentionSession | undefined>>,
+  mirroredSources: ReadonlySet<string>,
+): boolean {
+  const session = sessions[item.serverId];
+  const agent = session?.agents.get(item.agentId);
+  if (!agent || !session) return false;
+  const parent = resolveParentAddress(agent, item.serverId);
+  const parentSession = parent && sessions[parent.serverId];
+  const parentAgent = parent && parentSession?.agents.get(parent.agentId);
+  if (
+    !parent ||
+    !parentAgent ||
+    !isMainControlAgent(parentAgent) ||
+    parentAgent.archivedAt ||
+    !hostSupportsFeature(parentSession?.serverInfo, "workspaceTopicReadState") ||
+    (parent.serverId === item.serverId && parentAgent.workspaceId !== agent.workspaceId)
+  )
+    return true;
+
+  // An explicit-report child can finish many intermediate turns before delivering its result.
+  if (isExplicitParentReportingLabels(agent.labels)) return false;
+  const conclusion = latestChildConclusion(session, item.agentId);
+  return ![conclusion?.messageId, conclusion?.id].some(
+    (id) =>
+      id &&
+      mirroredSources.has(
+        JSON.stringify([parent.serverId, parent.agentId, item.serverId, item.agentId, id]),
+      ),
   );
 }
 
@@ -272,7 +363,9 @@ function hasUnfinishedChildInput(agent: AttentionAgent, session: SidebarAttentio
 export function selectSidebarUnreadConclusions(
   sessions: Readonly<Record<string, SidebarAttentionSession | undefined>>,
 ): SidebarAttentionItem[] {
-  const items: SidebarAttentionItem[] = [];
+  const topicRows = new Map<string, SidebarAttentionItem>();
+  const finishedRows: SidebarAttentionItem[] = [];
+  const mirroredSources = new Set<string>();
   let childrenByParent: ReadonlyMap<string, ScopedChildEntry[]> | null = null;
 
   for (const [serverId, session] of Object.entries(sessions)) {
@@ -280,7 +373,7 @@ export function selectSidebarUnreadConclusions(
 
     for (const agent of session.agents.values()) {
       if (agent.archivedAt || agent.background) continue;
-      const finished = agent.requiresAttention === true && agent.attentionReason === "finished";
+      const finished = isSettledFinished(agent, session);
       const topicMain =
         isMainControlAgent(agent) &&
         hostSupportsFeature(session.serverInfo, "workspaceTopicReadState");
@@ -294,19 +387,24 @@ export function selectSidebarUnreadConclusions(
 
       const base = createAttentionRow(serverId, session, agent);
       if (!base) continue;
-      const projected = topicMain ? projectSidebarConclusions(session, base) : null;
+      const projected = topicMain
+        ? projectSidebarConclusions(session, base, mirroredSources)
+        : null;
       if (projected) {
-        items.push(...projected);
+        retainNewestTopicRows(topicRows, projected);
         continue;
       }
       if (!finished) continue;
       childrenByParent ??= indexChildrenAcrossHosts(sessions);
       if (isDispatchInProgress({ rootServerId: serverId, root: agent, childrenByParent })) continue;
-      items.push(topicMain ? { ...base, navigationOnly: true } : base);
+      finishedRows.push(topicMain ? { ...base, navigationOnly: true } : base);
     }
   }
 
-  return items.sort(compareAttentionItems);
+  const standalone = finishedRows.filter((item) =>
+    isStandaloneConclusion(item, sessions, mirroredSources),
+  );
+  return [...topicRows.values(), ...standalone].sort(compareAttentionItems);
 }
 
 function createAttentionRow(
@@ -384,15 +482,30 @@ export function sidebarAttentionKey(item: SidebarAttentionItem): string {
   return JSON.stringify([item.serverId, item.workspaceId, item.agentId, item.topic?.topicKey]);
 }
 
-function projectSidebarConclusions(session: SidebarAttentionSession, base: SidebarAttentionItem) {
+function projectSidebarConclusions(
+  session: SidebarAttentionSession,
+  base: SidebarAttentionItem,
+  mirroredSources: Set<string>,
+) {
   const projection = projectSidebarTopics(session, base);
-  if (!projection || projection.topics.length === 0) return null;
+  if (!projection) return null;
+  // Read state can arrive before history. Until there is something to inspect, keep the address.
+  if (
+    projection.topics.length === 0 &&
+    !session.agentAuthoritativeHistoryApplied?.get(base.agentId)
+  ) {
+    return null;
+  }
   const rows: SidebarAttentionItem[] = [];
   for (const topic of projection.topics) {
-    if (topic.redirectedTo || !topic.hasUnread) continue;
+    if (topic.redirectedTo) continue;
     const { conclusions, reports } = classifyTopicCardReplies(topic.replies);
+    const readableReports = reports.filter(isReadableReport);
+    for (const reply of readableReports) recordMirroredReport(mirroredSources, base, topic, reply);
+    if (!topic.hasUnread || !canNotifyTopicConclusion(topic)) continue;
     const conclusion =
-      conclusions.find((reply) => reply.isUnread) ?? reports.find((reply) => reply.isUnread);
+      conclusions.find((reply) => reply.isUnread) ??
+      readableReports.find((reply) => reply.isUnread);
     if (!conclusion) continue;
     rows.push({
       ...base,
@@ -409,7 +522,74 @@ function projectSidebarConclusions(session: SidebarAttentionSession, base: Sideb
       },
     });
   }
-  return rows.length > 0 || projection.watermark.maxTimestampMs >= base.timestampMs ? rows : null;
+  return rows;
+}
+
+type SidebarReport = Extract<TopicReplyItem, { kind: "subagent_report" | "thread_entry" }>;
+
+function isReadableReport(reply: TopicReplyItem): reply is SidebarReport {
+  if (reply.kind === "subagent_report")
+    return reply.status === "completed" && Boolean(reply.text.trim());
+  return (
+    reply.kind === "thread_entry" &&
+    reply.entry.role === "agent_reply" &&
+    reply.entry.status === "completed" &&
+    reply.entry.reportStatus === "completed" &&
+    Boolean(reply.entry.text.trim())
+  );
+}
+
+function canNotifyTopicConclusion(topic: TopicUnit): boolean {
+  return (
+    topic.lifecycleStatus !== "dispatching" &&
+    topic.lifecycleStatus !== "aggregating" &&
+    topic.lifecycleStatus !== "awaitingReport" &&
+    topic.lifecycleStatus !== "blocked" &&
+    topic.lifecycleStatus !== "interrupted" &&
+    topic.lifecycleStatus !== "error" &&
+    topic.task?.status !== "deferred" &&
+    topic.task?.status !== "canceled"
+  );
+}
+
+function recordMirroredReport(
+  sources: Set<string>,
+  base: SidebarAttentionItem,
+  topic: TopicUnit,
+  report: SidebarReport,
+) {
+  if (report.kind === "subagent_report") {
+    if (report.reportMessageId)
+      sources.add(
+        topicSourceKey(
+          base,
+          report.senderServerId ?? base.serverId,
+          report.senderId,
+          report.reportMessageId,
+        ),
+      );
+    return;
+  }
+  const { sourceMessageId, authorAgentId } = report.entry;
+  if (!sourceMessageId || !authorAgentId) return;
+  if (sourceMessageId.startsWith("[")) {
+    try {
+      const address: unknown = JSON.parse(sourceMessageId);
+      if (
+        Array.isArray(address) &&
+        address.length === 3 &&
+        typeof address[0] === "string" &&
+        address[1] === authorAgentId &&
+        typeof address[2] === "string"
+      ) {
+        sources.add(topicSourceKey(base, address[0], authorAgentId, address[2]));
+      }
+    } catch {
+      return;
+    }
+  } else if (authorAgentId === topic.leadAgentId && topic.leadServerId) {
+    sources.add(topicSourceKey(base, topic.leadServerId, authorAgentId, sourceMessageId));
+  }
 }
 
 function projectSidebarTopics(session: SidebarAttentionSession, item: SidebarAttentionItem) {
@@ -418,6 +598,7 @@ function projectSidebarTopics(session: SidebarAttentionSession, item: SidebarAtt
     workspaceTopicReadQueryKey(serverId, workspaceId, agentId),
   );
   if (!readSnapshot) return null;
+  const agent = session.agents.get(agentId);
   return projectTopicUnits({
     items: [
       ...(session.agentStreamTail?.get(agentId) ?? []),
@@ -435,6 +616,8 @@ function projectSidebarTopics(session: SidebarAttentionSession, item: SidebarAtt
     ),
     readSnapshot,
     localServerId: serverId,
+    pendingInboxItems: agent?.pendingSubagentInbox?.items,
+    isTurnActive: Boolean(agent && (isActiveStatus(agent.status) || agent.turn?.phase === "open")),
   });
 }
 
@@ -467,10 +650,11 @@ export async function clearSidebarAttention(items: readonly SidebarAttentionItem
       }
       const session = sessions[serverId];
       const agent = session?.agents.get(agentId) ?? session?.agentDetails.get(agentId);
+      if (!session || !agent || !isSettledFinished(agent, session)) return;
+      if ((agent.attentionTimestamp ?? agent.updatedAt).getTime() !== item.timestampMs) return;
       if (
-        agent &&
         isMainControlAgent(agent) &&
-        hostSupportsFeature(session?.serverInfo, "workspaceTopicReadState")
+        hostSupportsFeature(session.serverInfo, "workspaceTopicReadState")
       )
         return;
       const client = runtime.getSnapshot(serverId)?.client;

@@ -4,10 +4,14 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useReducer,
   useRef,
   type ReactNode,
 } from "react";
 import { useShallow } from "zustand/shallow";
+import type { WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
+import { workspaceTasksQueryPrefix } from "@/composer/workspace-task-ledger/query";
+import { queryClient } from "@/data/query-client";
 import { useGlobalDurableItems } from "@/durable-items/queries";
 import { countPendingTodosByWorkspace } from "@/todos/model";
 import { useGlobalTodos } from "@/todos/queries";
@@ -39,6 +43,7 @@ import { filterWorkspacesByLabels, type SidebarWorkspaceGroup } from "./sidebar-
 import { filterWorkspacesByProjects, resolveActiveProjectFilters } from "./sidebar-project-filter";
 import {
   buildWorkspaceTopicFacts,
+  resolveWorkspaceActionBucket,
   resolveWorkspaceLatestWorkSignalMs,
   type TopicWorkspaceFacts,
 } from "./sidebar-topic-view-model";
@@ -293,6 +298,29 @@ export function SidebarModelProvider({
     ),
   );
   const { items: pendingDurableItems } = useGlobalDurableItems();
+  const [taskLedgerRevision, bumpTaskLedgerRevision] = useReducer((value: number) => value + 1, 0);
+  useEffect(
+    () =>
+      queryClient.getQueryCache().subscribe(({ type, query }) => {
+        if (
+          (type === "updated" || type === "removed") &&
+          query.queryKey[0] === "workspace-task-ledger"
+        ) {
+          bumpTaskLedgerRevision();
+        }
+      }),
+    [],
+  );
+  const generationByServer = useSessionStore(
+    useShallow((state) =>
+      Object.fromEntries(
+        Object.entries(state.sessions).map(([serverId, session]) => [
+          serverId,
+          session.clientGeneration,
+        ]),
+      ),
+    ),
+  );
   const { items: pendingTodoItems } = useGlobalTodos();
   const pendingTodoStatsByIdentity = useMemo(
     () => countPendingTodosByWorkspace(pendingTodoItems),
@@ -339,6 +367,7 @@ export function SidebarModelProvider({
   }, [globalWorkSignalsByWorkspaceKey, recordTopicWorkSignals]);
 
   const topicFactsByWorkspaceKey = useMemo(() => {
+    void taskLedgerRevision;
     const factsMap = new Map<string, TopicWorkspaceFacts>();
     for (const placement of list.workspacePlacements) {
       const descriptor = workspacesByServer[placement.serverId]?.get(placement.workspaceId);
@@ -356,6 +385,10 @@ export function SidebarModelProvider({
         overdueTodoCount: todoStats?.overdueCount ?? 0,
         latestPendingDurableCreatedAtMs: durableStats?.latestCreatedAtMs ?? null,
         isDispatchInProgress: activity?.status === "running",
+        tasks: queryClient.getQueryData<WorkspaceTaskSummary[]>([
+          ...workspaceTasksQueryPrefix(placement.serverId, placement.workspaceId),
+          generationByServer[placement.serverId],
+        ]),
       });
       factsMap.set(placement.workspaceKey, facts);
     }
@@ -364,10 +397,12 @@ export function SidebarModelProvider({
     activityByServer,
     agentsByWorkspaceIdentity,
     completedAtByWorkspaceKey,
+    generationByServer,
     lastWorkAtByWorkspaceKey,
     list.workspacePlacements,
     pendingDurableStatsByIdentity,
     pendingTodoStatsByIdentity,
+    taskLedgerRevision,
     workspacesByServer,
   ]);
 
@@ -409,10 +444,19 @@ export function SidebarModelProvider({
   // for a filter that does not need it costs a retained-but-inactive sidebar real work.
   // Hardware keyboard navigation needs the same filtered targets while the sidebar is hidden.
   const needsWorkspaceEntries = groupMode !== "project" || hasActiveLabelFilter;
-  const workspaceEntriesByKey = useSidebarWorkspaceEntries(
+  const rawWorkspaceEntriesByKey = useSidebarWorkspaceEntries(
     list.workspacePlacements,
     modelActive || needsWorkspaceEntries,
   );
+  const workspaceEntriesByKey = useMemo(() => {
+    const entries = new Map(rawWorkspaceEntriesByKey);
+    for (const [key, entry] of entries) {
+      const statusBucket = resolveWorkspaceActionBucket(entry, topicFactsByWorkspaceKey.get(key));
+      if (statusBucket && statusBucket !== entry.statusBucket)
+        entries.set(key, { ...entry, statusBucket });
+    }
+    return entries;
+  }, [rawWorkspaceEntriesByKey, topicFactsByWorkspaceKey]);
   const { filteredWorkspaceEntriesByKey, hiddenNonTopicCount, hasAnyTopicsBeforeFilter } =
     useMemo(() => {
       const nonDeferred = [...workspaceEntriesByKey.values()].filter(

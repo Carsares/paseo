@@ -13,6 +13,8 @@ import type { SidebarStateBucket } from "@/utils/sidebar-agent-state";
 import type { SurfaceBackdrop } from "@/styles/surface-backdrop";
 import { usePanelInstanceAttributes } from "@/panels/panel-instance-attributes";
 import { useLeaveSheet } from "@/screens/workspace/sheet-pane";
+import { useSessionStore } from "@/stores/session-store";
+import { resolveStatusIndicatorBucket } from "@/utils/status-dot-color";
 
 export interface WorkspaceTabPresentation {
   key: string;
@@ -73,6 +75,14 @@ function WorkspaceTabPresentationResolverInner({
     tabId: tab.tabId,
   });
   const attributes = usePanelInstanceAttributes({ serverId, workspaceId, tabId: tab.tabId });
+  const target = tab.target;
+  const agentStatus = useSessionStore((state) => {
+    if (target.kind !== "agent") return null;
+    const session = state.sessions[serverId];
+    return (session?.agents.get(target.agentId) ?? session?.agentDetails.get(target.agentId))
+      ?.status;
+  });
+  const statusBucket = resolveStatusIndicatorBucket(descriptor.statusBucket, agentStatus);
 
   const presentation = useMemo(
     () => ({
@@ -85,13 +95,13 @@ function WorkspaceTabPresentationResolverInner({
       showCloseButton: registration.showCloseButton,
       titleState: descriptor.titleState,
       icon: descriptor.icon,
-      statusBucket: descriptor.statusBucket,
+      statusBucket,
     }),
     [
       descriptor.icon,
       descriptor.label,
       descriptor.tooltip,
-      descriptor.statusBucket,
+      statusBucket,
       descriptor.subtitle,
       descriptor.titleState,
       tab.key,

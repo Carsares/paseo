@@ -124,7 +124,6 @@ describe("selectSidebarUnreadConclusions", () => {
   it("opens the exact unread specialist report without a main conclusion", () => {
     const main = agent({
       id: "report-main",
-      requiresAttention: false,
       labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
     });
     const scope = { workspaceId: "ws-1", mainAgentId: main.id };
@@ -134,11 +133,31 @@ describe("selectSidebarUnreadConclusions", () => {
     const timestamp = new Date(timestampMs).toISOString();
     const sessions = {
       host: {
-        ...session([main]),
+        ...session([
+          main,
+          agent({ id: "specialist", parentAgentId: main.id }),
+          agent({
+            id: "working-specialist",
+            parentAgentId: main.id,
+            labels: { "paseo.parent-reporting": "explicit" },
+          }),
+        ]),
         serverInfo: {
           features: { workspaceTopicReadState: true },
         } as SidebarAttentionSession["serverInfo"],
         agentStreamTail: new Map<string, StreamItem[]>([
+          [
+            "specialist",
+            [
+              {
+                kind: "assistant_message",
+                id: "local-item",
+                messageId: "report-source",
+                timestamp: new Date(2000),
+                text: "Specialist finished",
+              },
+            ],
+          ],
           [
             main.id,
             [
@@ -175,7 +194,7 @@ describe("selectSidebarUnreadConclusions", () => {
           reportStatus: "completed",
           authorAgentId: "specialist",
           routedAgentId: "specialist",
-          sourceMessageId: "report-source",
+          sourceMessageId: JSON.stringify(["host", "specialist", "report-source"]),
           text: "Specialist finished",
           status: "completed",
           seq: 1,
@@ -195,6 +214,15 @@ describe("selectSidebarUnreadConclusions", () => {
           }),
         }),
       ]);
+      queryClient.setQueryData(key, {
+        ...scope,
+        watermarkEpoch: "one",
+        watermarkSeq: 1,
+        watermarkTimestampMs: timestampMs,
+        topics: [],
+        revision: 3,
+      });
+      expect(selectSidebarUnreadConclusions(sessions)).toEqual([]);
     } finally {
       queryClient.removeQueries({ queryKey: key });
       queryClient.removeQueries({ queryKey: entriesKey });
@@ -268,6 +296,21 @@ describe("selectSidebarUnreadConclusions", () => {
     };
 
     expect(ids(sessions)).toEqual(["host/ready"]);
+  });
+
+  it("excludes finished root notifications whose turn is not settled", () => {
+    const active = agent({ id: "work", status: "running" });
+    const open = agent({
+      id: "open",
+      turn: { phase: "open", turnId: null, startedAt: null, cancellationRequestId: null },
+    });
+    const waiting = agent({
+      id: "waiting",
+      pendingPermissions: [{ id: "approval" }] as Agent["pendingPermissions"],
+    });
+    expect(ids({ host: session([active, open, waiting, agent({ id: "settled" })]) })).toEqual([
+      "host/settled",
+    ]);
   });
 
   it("excludes background, archived, and missing, archiving, or background workspaces", () => {

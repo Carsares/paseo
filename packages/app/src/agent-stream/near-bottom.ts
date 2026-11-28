@@ -9,16 +9,24 @@ export interface NearBottom {
   set: (value: boolean) => void;
   subscribe: (listener: () => void) => () => void;
   get: () => boolean;
+  preserveReadingOnLayout: () => void;
+  confirmReadingIntent: () => void;
 }
 
-function createNearBottom(): NearBottom {
-  let value = true;
+export function createNearBottom(): NearBottom {
+  let atEnd = true;
+  let preserveReading = false;
   const listeners = new Set<() => void>();
+  const get = () => atEnd && !preserveReading;
+  function notifyIfChanged(previous: boolean) {
+    if (previous === get()) return;
+    for (const listener of listeners) listener();
+  }
   return {
     set: (next) => {
-      if (next === value) return;
-      value = next;
-      for (const listener of listeners) listener();
+      const previous = get();
+      atEnd = next;
+      notifyIfChanged(previous);
     },
     subscribe: (listener) => {
       listeners.add(listener);
@@ -26,7 +34,16 @@ function createNearBottom(): NearBottom {
         listeners.delete(listener);
       };
     },
-    get: () => value,
+    get,
+    preserveReadingOnLayout: () => {
+      // A shorter history can hit the scroll limit even when the reader didn't go to the end.
+      if (!atEnd) preserveReading = true;
+    },
+    confirmReadingIntent: () => {
+      const previous = get();
+      preserveReading = false;
+      notifyIfChanged(previous);
+    },
   };
 }
 

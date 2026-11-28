@@ -25,6 +25,21 @@ export const ar: TranslationResources = {
     },
     topicStream: {
       ...topicWorkbench["ar"].topicStream,
+      overview: {
+        needsYou: "يتطلب إجراءك",
+        archived: "مؤرشف",
+        archive: "أرشفة",
+        restore: "استعادة",
+        enter: "فتح",
+        newChanges: "تغييرات جديدة",
+        reviewRequest: "مراجعة مطلوبة",
+        active: "نشط",
+        inboxCount: "الاستنتاجات غير المقروءة: {{total}}",
+      },
+      historyFold: {
+        collapse: "طي العناصر السابقة ({{count}})",
+        expand: "العناصر السابقة مطوية ({{count}}) · توسيع",
+      },
       modeTopics: "موجز المواضيع",
       modeTimeline: "الخط الزمني الكامل",
       unreadOnly: "غير المقروءة فقط",

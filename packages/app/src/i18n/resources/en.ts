@@ -12,6 +12,21 @@ export const en = {
     },
     topicStream: {
       ...topicWorkbench["en"].topicStream,
+      overview: {
+        needsYou: "Needs you",
+        archived: "Archived",
+        archive: "Archive",
+        restore: "Restore",
+        enter: "Open",
+        newChanges: "New changes",
+        reviewRequest: "Review requested",
+        active: "Active",
+        inboxCount: "Unread conclusions: {{total}}",
+      },
+      historyFold: {
+        collapse: "Collapse earlier items ({{count}})",
+        expand: "{{count}} earlier items collapsed · Expand",
+      },
       modeTopicsShort: "Topics",
       modeTimelineShort: "Timeline",
       modeUnreadTopics: "Unread topics",

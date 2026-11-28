@@ -207,3 +207,22 @@ export function buildAgentStreamRenderModel(
     auxiliary: EMPTY_AUXILIARY,
   };
 }
+
+export function withVisibleStreamHistory(
+  model: AgentStreamRenderModel,
+  history: StreamItem[],
+  viewport: Pick<BuildAgentStreamRenderModelInput, "platform" | "isMobileBreakpoint">,
+): AgentStreamRenderModel {
+  if (history === model.history) return model;
+  const split = splitOrderedTail({ orderedTail: history, ...viewport });
+  return {
+    ...model,
+    history,
+    segments: { ...split.segments, liveHead: model.segments.liveHead },
+    boundary: {
+      ...model.boundary,
+      hasVirtualizedHistory: split.segments.historyVirtualized.length > 0,
+      hasMountedHistory: split.segments.historyMounted.length > 0,
+    },
+  };
+}
