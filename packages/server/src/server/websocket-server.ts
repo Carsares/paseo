@@ -124,7 +124,11 @@ import type { AgentStorage } from "./agent/agent-storage.js";
 import type { DownloadTokenStore } from "./file-download/token-store.js";
 import type { TerminalManager } from "../terminal/terminal-manager.js";
 import type pino from "pino";
-import type { ProjectRegistry, WorkspaceRegistry } from "./workspace-registry.js";
+import {
+  subscribeToWorkspaceArchiveStarts,
+  type ProjectRegistry,
+  type WorkspaceRegistry,
+} from "./workspace-registry.js";
 import type { ProjectUpdate } from "./workspace-reconciliation-service.js";
 import type { ScheduleService } from "./schedule/service.js";
 import type { CheckoutDiffManager, CheckoutDiffMetrics } from "./checkout-diff-manager.js";
@@ -655,17 +659,26 @@ type AgentFinishReportConfirmResult = Pick<
 
 type ConfirmedAgentFinishReport = NonNullable<AgentFinishReportConfirmResult["confirmedReport"]>;
 
-interface FinishReportAutopilotInput {
+interface FinishReportWake {
+  scope?: { workspaceId: string; topicKey: string };
+  wakeExpired?: () => boolean;
+  autopilotDisabled?: () => boolean;
+  autopilotPermit?: () => boolean;
+  blocker?: ReturnType<typeof classifyAutopilotBlocker>;
+  configuredAtAdmission?: boolean;
+}
+
+interface FinishReportAutopilotInput extends FinishReportWake {
   record: FinishSubscription;
   report: AgentFinishReport;
   taskId?: string;
   rootMessageId?: string;
   childServerId: string;
   reportedAt?: string;
-  scope?: { workspaceId: string; topicKey: string };
-  wakeExpired?: () => boolean;
-  blocker?: ReturnType<typeof classifyAutopilotBlocker>;
+  internalTaskBlocker: boolean;
 }
+
+type FinishReportDisposition = "silent" | "internal_blocker" | "normal";
 
 interface AgentAttentionNotificationParams {
   agentId: string;
@@ -874,6 +887,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly creationService: CreationService;
   private readonly projectRegistry: ProjectRegistry;
   private readonly workspaceRegistry: WorkspaceRegistry;
+  private readonly unsubscribeWorkspaceArchiveStarts: () => void;
   private readonly taskLedger: WorkspaceTaskLedgerStore;
   private readonly unsubscribeTaskLedger: () => void;
   private readonly unsubscribeTopicDelegations?: () => void;
@@ -1207,16 +1221,30 @@ export class VoiceAssistantWebSocketServer {
     );
     this.projectRegistry = projectRegistry ?? createNoopProjectRegistry();
     this.workspaceRegistry = workspaceRegistry ?? createNoopWorkspaceRegistry();
+    this.unsubscribeWorkspaceArchiveStarts = subscribeToWorkspaceArchiveStarts(
+      this.workspaceRegistry,
+      (workspaceId) => this.agentMessages.expireWorkspaceAutopilotReports(workspaceId),
+    );
     this.taskLedger = new WorkspaceTaskLedgerStore(paseoHome);
     this.unsubscribeTaskLedger = this.taskLedger.subscribe((workspaceId, tasks) => {
+      this.scheduleWorkspaceTaskUpdate(workspaceId);
       const autopilot = this.agentManager.mainControlAutopilot;
-      autopilot?.bindTopics(workspaceId, tasks);
-      void autopilot
-        ?.syncBlockers(workspaceId, tasks)
+      if (!autopilot) return;
+      void this.workspaceRegistry
+        .get(workspaceId)
+        .then((workspace) => {
+          if (
+            !workspace?.topic ||
+            workspace.archivedAt ||
+            isWorkspaceArchivePending(this.workspaceRegistry, workspaceId)
+          )
+            return;
+          autopilot.bindTopics(workspaceId, tasks, true);
+          return autopilot.syncBlockers(workspaceId, tasks);
+        })
         .catch((err) =>
           this.logger.warn({ err, workspaceId }, "Could not synchronize autopilot blockers"),
         );
-      this.scheduleWorkspaceTaskUpdate(workspaceId);
     });
     this.topicThreadStore = new TopicThreadStore(paseoHome);
     this.unsubscribeTopicDelegations = this.observeTopicDelegations();
@@ -2226,6 +2254,7 @@ export class VoiceAssistantWebSocketServer {
   public async close(options?: { waitForAgentMessages?: boolean }): Promise<void> {
     this.prepareForShutdown();
     this.mainControlAuxiliaryModel.close();
+    this.unsubscribeWorkspaceArchiveStarts();
     this.unsubscribeTaskLedger();
     this.unsubscribeTopicDelegations?.();
     this.unsubscribeDurableItems();
@@ -4364,12 +4393,13 @@ export class VoiceAssistantWebSocketServer {
     taskId: string;
     rootMessageId?: string;
     title?: string;
-  }): Promise<boolean> {
-    const { record, report, childServerId, messageId, taskId, rootMessageId, title } = input;
+    wake: FinishReportWake;
+  }): Promise<FinishReportDisposition> {
+    const { record, report, childServerId, messageId, taskId, rootMessageId, title, wake } = input;
     const status = report.parentReportStatus;
-    if (!status || this.featureOverrides.workspaceButlerV1 === false) return false;
+    if (!status || this.featureOverrides.workspaceButlerV1 === false) return "normal";
     const context = await this.readTaskReportContext(record, taskId, childServerId, rootMessageId);
-    if (!context) return false;
+    if (!context) return "normal";
     const { workspaceId, mainAgentId, workspace, task, ownedTask, parentAgent } = context;
 
     const topicKey = `task:${taskId}`;
@@ -4437,13 +4467,13 @@ export class VoiceAssistantWebSocketServer {
       });
     const autopilotScope = { workspaceId, topicKey };
     const autopilot = this.agentManager.mainControlAutopilot;
-    if (autopilot) autopilot.bindTopics(workspaceId, await this.taskLedger.list(workspaceId));
-    const autopilotConfigured = () =>
-      autopilot !== undefined &&
-      this.agentManager.supportsMainControlAutopilot(mainAgentId) === true &&
-      autopilot.setting(autopilotScope).status !== "off";
-    const technical = this.classifyFinishReportBlocker(report) === "technical";
+    const autopilotConfigured = await this.taskReportAutopilotConfigured(
+      wake,
+      autopilotScope,
+      mainAgentId,
+    );
     let pendingTaskDecision = false;
+    let internalBlocker = false;
     const updatedTask = await this.taskLedger.syncFromTurnOutcome(
       workspaceId,
       taskId,
@@ -4452,9 +4482,10 @@ export class VoiceAssistantWebSocketServer {
         // finish writing the card without reapplying an old completion to a newer task state.
         if (current.silentReportIds?.includes(messageId) || alreadyLanded) return {};
         if (!ownedTask(current) || !isActiveWorkspaceTask(current)) return null;
-        const internalBlocker =
-          technical &&
-          autopilotConfigured() &&
+        internalBlocker =
+          wake.blocker === "technical" &&
+          autopilotConfigured &&
+          autopilot?.setting(autopilotScope).status !== "off" &&
           !pendingTaskDecision &&
           current.status !== "awaiting_decision" &&
           !current.blockingQuestion;
@@ -4472,7 +4503,7 @@ export class VoiceAssistantWebSocketServer {
       },
       {
         reportId: messageId,
-        withRelatedStore: this.shouldCheckReportDecision(status, autopilotConfigured())
+        withRelatedStore: this.shouldCheckReportDecision(status, autopilotConfigured)
           ? (commit) =>
               this.durableItems.withPendingWorkspaceItems(
                 { workspaceId, serverId: this.serverId },
@@ -4514,7 +4545,8 @@ export class VoiceAssistantWebSocketServer {
     if (bypassMainControl && status === "completed") {
       await this.agentManager.markTeamConclusionUnread(mainAgentId, workspaceId);
     }
-    return bypassMainControl;
+    if (bypassMainControl) return "silent";
+    return internalBlocker ? "internal_blocker" : "normal";
   }
 
   private async readRootPromptTextFromMain(
@@ -4876,13 +4908,23 @@ export class VoiceAssistantWebSocketServer {
     rootMessageId: string | undefined;
     title: string | undefined;
     reportedAt: string | undefined;
-  }): Promise<boolean> {
-    const { record, report, childServerId, messageId, taskId, rootMessageId, title, reportedAt } =
-      input;
-    if (report.parentReportStatus === undefined) return false;
-    let handledSilently = false;
+    wake: FinishReportWake;
+  }): Promise<FinishReportDisposition> {
+    const {
+      record,
+      report,
+      childServerId,
+      messageId,
+      taskId,
+      rootMessageId,
+      title,
+      reportedAt,
+      wake,
+    } = input;
+    if (report.parentReportStatus === undefined) return "normal";
+    let disposition: FinishReportDisposition = "normal";
     if (taskId) {
-      handledSilently = await this.syncTaskFinishReport({
+      disposition = await this.syncTaskFinishReport({
         record,
         report,
         childServerId,
@@ -4890,18 +4932,22 @@ export class VoiceAssistantWebSocketServer {
         taskId,
         rootMessageId,
         title,
+        wake,
       });
     } else if (rootMessageId && report.parentReportStatus === "completed") {
-      handledSilently = await this.syncLightweightTopicFinishReport({
-        record,
-        report,
-        childServerId,
-        messageId,
-        rootMessageId,
-        title,
-      });
+      if (
+        await this.syncLightweightTopicFinishReport({
+          record,
+          report,
+          childServerId,
+          messageId,
+          rootMessageId,
+          title,
+        })
+      )
+        disposition = "silent";
     }
-    if (handledSilently && report.parentReportStatus === "blocked" && reportedAt) {
+    if (disposition === "silent" && report.parentReportStatus === "blocked" && reportedAt) {
       await this.agentManager.notifyPersistedBlockedSubagentReport(
         record.callerAgentId,
         JSON.stringify([
@@ -4912,7 +4958,7 @@ export class VoiceAssistantWebSocketServer {
         reportedAt,
       );
     }
-    return handledSilently;
+    return disposition;
   }
 
   private shouldCheckReportDecision(
@@ -4930,6 +4976,27 @@ export class VoiceAssistantWebSocketServer {
     );
   }
 
+  private async taskReportAutopilotConfigured(
+    wake: FinishReportWake,
+    scope: NonNullable<FinishReportWake["scope"]>,
+    mainAgentId: string,
+  ): Promise<boolean> {
+    if (wake.scope?.workspaceId !== scope.workspaceId || wake.scope.topicKey !== scope.topicKey)
+      return false;
+    // Keep the admission classification if archive revokes the workspace permit.
+    // The ledger separately checks whether the user has disabled automatic advancement.
+    if (wake.configuredAtAdmission) return true;
+    const store = this.agentManager.mainControlAutopilot;
+    if (!store || !wake.autopilotPermit?.()) return false;
+    const tasks = await this.taskLedger.list(scope.workspaceId);
+    if (!wake.autopilotPermit()) return false;
+    store.bindTopics(scope.workspaceId, tasks);
+    return (
+      this.agentManager.supportsMainControlAutopilot(mainAgentId) === true &&
+      store.setting(scope).status !== "off"
+    );
+  }
+
   private async admitFinishReportAutopilotWake(input: {
     recipientId: string;
     report: AgentFinishReport;
@@ -4937,7 +5004,7 @@ export class VoiceAssistantWebSocketServer {
     reportWakeId: string;
     fingerprint: string;
     observeWake?: ReturnType<MainControlAutopilot["captureReportWake"]>;
-  }): Promise<Pick<FinishReportAutopilotInput, "scope" | "blocker" | "wakeExpired">> {
+  }): Promise<FinishReportWake> {
     const { recipientId, report, topicKey, reportWakeId, fingerprint, observeWake } = input;
     const store = this.agentManager.mainControlAutopilot;
     if (!store || !observeWake || !topicKey) return {};
@@ -4945,15 +5012,41 @@ export class VoiceAssistantWebSocketServer {
       this.agentManager.getAgent(recipientId) ?? (await this.agentStorage.get(recipientId));
     if (!recipient?.workspaceId || !isMainControlAgentLabels(recipient.labels)) return {};
     const scope = { workspaceId: recipient.workspaceId, topicKey };
+    let wasConfigured = store.setting(scope).status !== "off";
+    const autopilotPermit = await this.agentManager.authorizeWorkspaceAutopilot(
+      scope.workspaceId,
+      recipientId,
+    );
+    if (!autopilotPermit()) {
+      if (store.setting(scope).status === "off") return {};
+      return { scope, autopilotPermit, wakeExpired: () => true };
+    }
     const blocker = this.classifyFinishReportBlocker(report);
+    const admitted: FinishReportWake = { scope, blocker, autopilotPermit };
+    if (report.parentReportStatus === "blocked" && topicKey.startsWith("task:")) {
+      admitted.configuredAtAdmission = await this.taskReportAutopilotConfigured(
+        admitted,
+        scope,
+        recipientId,
+      );
+    }
     if (
       report.event === "permission-required" ||
       (report.parentReportStatus === "blocked" && blocker !== "technical")
     )
-      return { scope, blocker };
+      return admitted;
     // Save the first observation before validation or confirmation can outlive this daemon.
     const wakeExpired = await store.admitReportWake(reportWakeId, observeWake(scope), fingerprint);
-    return { scope, blocker, wakeExpired };
+    return {
+      ...admitted,
+      wakeExpired,
+      autopilotDisabled: () => {
+        // Reports that arrive with autopilot off still use ordinary delivery.
+        const configured = store.setting(scope).status !== "off";
+        wasConfigured ||= configured;
+        return wasConfigured && !configured;
+      },
+    };
   }
 
   private async finishReportAutopilotPolicy(input: FinishReportAutopilotInput) {
@@ -4980,11 +5073,25 @@ export class VoiceAssistantWebSocketServer {
     rootMessageId,
     scope,
     wakeExpired,
+    autopilotDisabled,
+    autopilotPermit,
     blocker,
+    internalTaskBlocker,
   }: FinishReportAutopilotInput) {
     const store = this.agentManager.mainControlAutopilot;
     if (!store || !scope) return undefined;
-    store.bindTopics(scope.workspaceId, await this.taskLedger.list(scope.workspaceId));
+    if (autopilotPermit?.()) {
+      const tasks = await this.taskLedger.list(scope.workspaceId);
+      if (autopilotPermit()) store.bindTopics(scope.workspaceId, tasks);
+    }
+    if (autopilotPermit?.() !== true) {
+      return {
+        scope,
+        wakeExpired: () => true,
+        mayWake: () => false,
+        suppressBlocker: internalTaskBlocker,
+      };
+    }
     if (!wakeExpired) {
       if (!taskId && rootMessageId && report.parentReportStatus === "blocked")
         await this.recordUntaskedAutopilotDecision(
@@ -5000,11 +5107,12 @@ export class VoiceAssistantWebSocketServer {
         );
       return undefined;
     }
+    const cannotWake = () => !autopilotPermit() || wakeExpired() || autopilotDisabled?.() === true;
     return {
       scope,
-      wakeExpired,
+      wakeExpired: cannotWake,
       mayWake: () => {
-        if (wakeExpired() || store.get(scope).pausePending) return false;
+        if (cannotWake() || store.get(scope).pausePending) return false;
         return (
           store.setting(scope).status === "off" ||
           (store.mayWake(scope) &&
@@ -5259,18 +5367,18 @@ export class VoiceAssistantWebSocketServer {
             rootMessageId,
             messageId,
           );
-          if (
-            await this.tryHandleSilentFinishReport({
-              record,
-              report,
-              childServerId,
-              messageId,
-              taskId,
-              rootMessageId,
-              title,
-              reportedAt,
-            })
-          ) {
+          const disposition = await this.tryHandleSilentFinishReport({
+            record,
+            report,
+            childServerId,
+            messageId,
+            taskId,
+            rootMessageId,
+            title,
+            reportedAt,
+            wake,
+          });
+          if (disposition === "silent") {
             // There is no provider handoff to mark pending. All silent effects are already durable.
             silentDelivery = true;
             return;
@@ -5289,6 +5397,7 @@ export class VoiceAssistantWebSocketServer {
             rootMessageId,
             childServerId,
             reportedAt,
+            internalTaskBlocker: disposition === "internal_blocker",
             ...wake,
           });
           if (redlineScope) {
@@ -5302,6 +5411,7 @@ export class VoiceAssistantWebSocketServer {
           const receipt = this.agentMessages.enqueue({
             recipientId: record.callerAgentId,
             allowAutopilotWake: policy?.mayWake,
+            autopilotWorkspaceId: policy?.scope.workspaceId,
             autopilotWakeExpired: policy?.wakeExpired,
             messageId,
             prompt: report.prompt,

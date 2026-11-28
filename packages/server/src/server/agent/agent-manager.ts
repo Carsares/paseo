@@ -34,6 +34,7 @@ import {
   AgentNotFoundError,
   AgentReadRequiresLaunchError,
   ensureAgentLoaded,
+  ensureUnarchivedAgentLoaded,
 } from "./agent-loading.js";
 import {
   AgentTurnBusyError,
@@ -103,6 +104,8 @@ import type { ProviderPaseoToolsPolicy } from "@getpaseo/protocol/provider-confi
 import { z } from "zod";
 import type { TerminalManager } from "../../terminal/terminal-manager.js";
 import {
+  captureWorkspaceArchivePermit,
+  isWorkspaceArchivePending,
   resolveWorkspaceDisplayName,
   updateWorkspaceTopic as persistWorkspaceTopic,
   type PersistedWorkspaceRecord,
@@ -1056,7 +1059,7 @@ export interface AgentManagerOptions {
   topicDelegations?: TopicDelegationStore;
   topicHistoryDirectory?: string;
   reportSummaryStore?: AgentReportSummaryStore;
-  workspaceRegistry?: Pick<WorkspaceRegistry, "get">;
+  workspaceRegistry?: Pick<WorkspaceRegistry, "get" | "getCommitted">;
   preserveTopicHistory?: (
     scope: { workspaceId: string; mainAgentId: string },
     rows: readonly AgentTimelineRow[],
@@ -2019,9 +2022,10 @@ export class AgentManager {
   }
 
   private readonly stopListeners = new Set<(agentId: string) => void>();
+  private readonly mainWorkspaceListeners = new Set<(workspaceIds: readonly string[]) => void>();
   private readonly idFactory: () => string;
   private readonly registry?: AgentStorage;
-  private readonly workspaceRegistry?: Pick<WorkspaceRegistry, "get">;
+  private readonly workspaceRegistry?: AgentManagerOptions["workspaceRegistry"];
   private readonly preserveTopicHistory?: AgentManagerOptions["preserveTopicHistory"];
   private registerExceptionalParentFinish?: (
     agent: ManagedAgent,
@@ -2121,6 +2125,7 @@ export class AgentManager {
   ) => ProviderPaseoToolsPolicy | undefined;
   private appendSystemPrompt: string;
   readonly mainControlAutopilot?: MainControlAutopilot;
+  private readonly autopilotMainChanges = new Map<string, object>();
   private readonly hasPendingAutopilotReport?: AgentManagerOptions["hasPendingAutopilotReport"];
   private readonly autopilotTurns = new Map<string, AutopilotTurn>();
   private readonly capturedAutopilotStops = new Map<string, CapturedAutopilotStop>();
@@ -2184,6 +2189,7 @@ export class AgentManager {
     this.resolvePaseoToolPolicy = options.resolvePaseoToolPolicy ?? (() => undefined);
     this.appendSystemPrompt = options.appendSystemPrompt ?? "";
     this.mainControlAutopilot = options.mainControlAutopilot;
+    this.observeAutopilotMainChanges();
     this.hasPendingAutopilotReport = options.hasPendingAutopilotReport;
     this.mainControlAppendSystemPrompt = options.mainControlAppendSystemPrompt ?? "";
     this.logger = options.logger.child({ module: "agent", component: "agent-manager" });
@@ -2766,11 +2772,15 @@ export class AgentManager {
     config: AgentSessionConfig,
     context?: AgentLaunchContext,
     options?: AgentCreateSessionOptions,
+    canLaunchForRead?: (provider: AgentProvider) => boolean,
   ): Promise<AgentSession> {
     return this.openWithInstallationActivity(
       client,
       { cwd: config.cwd, env: context?.env },
-      () => client.createSession(config, context, options),
+      () => {
+        assertCanLaunchForRead(client.provider, canLaunchForRead);
+        return client.createSession(config, context, options);
+      },
       (session) => session,
     );
   }
@@ -2781,14 +2791,19 @@ export class AgentManager {
     config: AgentSessionConfig,
     context?: AgentLaunchContext,
     options?: AgentResumeSessionOptions,
+    canLaunchForRead?: (provider: AgentProvider) => boolean,
   ): Promise<AgentSession> {
-    if (options?.purpose === "history" && this.adapterOf(client.provider) === "omp") {
+    const open = () => {
+      assertCanLaunchForRead(client.provider, canLaunchForRead);
       return client.resumeSession(handle, config, context, options);
+    };
+    if (options?.purpose === "history" && this.adapterOf(client.provider) === "omp") {
+      return open();
     }
     return this.openWithInstallationActivity(
       client,
       { cwd: config.cwd, env: context?.env },
-      () => client.resumeSession(handle, config, context, options),
+      open,
       (session) => session,
     );
   }
@@ -3598,6 +3613,7 @@ export class AgentManager {
       providerLaunchConfig,
       launchContext,
       createOptions,
+      canLaunchForRead,
     );
     await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
     await this.assertOpeningChildHasActiveParent(options.labels, session);
@@ -3793,6 +3809,7 @@ export class AgentManager {
       providerLaunchConfig,
       launchContext,
       currentResumeOptions,
+      canLaunchForRead,
     );
     if (purpose === "history") this.historySessions.add(session);
     await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
@@ -3958,10 +3975,12 @@ export class AgentManager {
       rehydrateFromDisk = false,
       mainControlRole,
       refreshHierarchy = false,
+      canLaunchForRead,
     }: {
       rehydrateFromDisk?: boolean;
       mainControlRole?: MainControlRoleUpdate;
       refreshHierarchy?: boolean;
+      canLaunchForRead?: (provider: AgentProvider) => boolean;
     } = {},
   ): Promise<ManagedAgent> {
     this.assertAcceptingAgentRegistrations();
@@ -3986,7 +4005,7 @@ export class AgentManager {
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
       refreshConfig,
       agentId,
-      { env: existing.launchEnv, labels, mainControlSystemPrompt },
+      { env: existing.launchEnv, labels, mainControlSystemPrompt, canLaunchForRead },
     );
     const hadPreviousPaseoToolPolicy = this.paseoToolPolicies.has(agentId);
     const previousPaseoToolPolicy = this.paseoToolPolicies.get(agentId);
@@ -4014,6 +4033,7 @@ export class AgentManager {
       throw this.unsupportedMcpError(providerLaunchConfig, launchContext);
     }
 
+    assertCanLaunchForRead(provider, canLaunchForRead);
     let session: AgentSession | undefined;
     let closedExisting: ManagedAgentClosed | undefined;
     let handedToRegistration = false;
@@ -4034,8 +4054,21 @@ export class AgentManager {
         own: providerLaunchConfig.providerOptions,
       });
       session = handle
-        ? await this.resumeProviderSession(client, handle, providerLaunchConfig, launchContext)
-        : await this.openProviderSession(client, providerLaunchConfig, launchContext);
+        ? await this.resumeProviderSession(
+            client,
+            handle,
+            providerLaunchConfig,
+            launchContext,
+            undefined,
+            canLaunchForRead,
+          )
+        : await this.openProviderSession(
+            client,
+            providerLaunchConfig,
+            launchContext,
+            undefined,
+            canLaunchForRead,
+          );
       await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
       this.assertAcceptingAgentRegistrations();
 
@@ -4301,6 +4334,7 @@ export class AgentManager {
       return existing;
     }
 
+    const closingAgent = this.agents.get(agentId);
     const close = this.runLifecycleMutation(agentId, async () => {
       // A preceding reload or archive may already have closed the durable agent.
       if (this.agents.has(agentId)) await this.closeAgentRuntime(agentId);
@@ -4309,6 +4343,7 @@ export class AgentManager {
     const clearClose = () => {
       if (this.inFlightAgentCloses.get(agentId) === close) {
         this.inFlightAgentCloses.delete(agentId);
+        this.notifyMainWorkspaceRuntimeChanged(this.agents.get(agentId) ?? closingAgent);
       }
     };
     void close.then(clearClose, clearClose);
@@ -4990,6 +5025,7 @@ export class AgentManager {
           return result;
         } finally {
           this.providerSwitches.delete(agentId);
+          this.notifyMainWorkspaceRuntimeChanged(this.agents.get(agentId));
         }
       }),
     );
@@ -5033,6 +5069,7 @@ export class AgentManager {
             await this.recordTaskSessionReset(agentId);
           } finally {
             this.providerSwitches.delete(agentId);
+            this.notifyMainWorkspaceRuntimeChanged(this.agents.get(agentId));
           }
         }),
       ),
@@ -7286,15 +7323,22 @@ export class AgentManager {
   }
 
   subscribeToMainWorkspaceChanges(listener: (workspaceIds: readonly string[]) => void): () => void {
-    let subscribed = true;
+    this.mainWorkspaceListeners.add(listener);
     const unsubscribe = this.registry?.subscribeToMainWorkspaceChanges((ids) => {
       // During handoff or a staged move, only publish after the hierarchy lane settles.
-      void this.hierarchyMutationTail.then(() => (subscribed ? listener(ids) : undefined));
+      void this.hierarchyMutationTail.then(() =>
+        this.mainWorkspaceListeners.has(listener) ? listener(ids) : undefined,
+      );
     });
     return () => {
-      subscribed = false;
+      this.mainWorkspaceListeners.delete(listener);
       unsubscribe?.();
     };
+  }
+
+  private notifyMainWorkspaceRuntimeChanged(agent: ManagedAgent | undefined): void {
+    if (!agent?.workspaceId || !this.isAutopilotCandidateRecord(agent)) return;
+    for (const listener of this.mainWorkspaceListeners) listener([agent.workspaceId]);
   }
 
   reserveRemoteChild(parentId: string, destination: string, idempotencyKey?: string) {
@@ -10127,7 +10171,8 @@ export class AgentManager {
 
   private async readAutopilotTaskBindings(ledger: WorkspaceTaskLedgerStore, workspaceId: string) {
     const tasks = await ledger.list(workspaceId);
-    this.mainControlAutopilot?.bindTopics(workspaceId, tasks);
+    if (this.isCommittedTopic(workspaceId))
+      this.mainControlAutopilot?.bindTopics(workspaceId, tasks);
     return tasks;
   }
 
@@ -10338,8 +10383,12 @@ export class AgentManager {
       params.options?.turnAuthorization === "peer-read-only"
         ? undefined
         : this.prepareRewindTurnCapture(params);
-    const dispatch = () =>
-      this.dispatchAdmittedProviderTurn(params, providerPrompt, ledgerIsCurrent);
+    const dispatch = () => {
+      const prepared = this.prepareMainControlAutopilotTurn(params);
+      const send = (autopilot?: AutopilotTurn) =>
+        this.dispatchAdmittedProviderTurn(params, providerPrompt, ledgerIsCurrent, autopilot);
+      return prepared ? prepared.then(send) : send();
+    };
     // Skipping checkpoint collection must not defer provider dispatch.
     return capture ? capture.then(dispatch) : dispatch();
   }
@@ -10352,6 +10401,7 @@ export class AgentManager {
     params: Parameters<AgentManager["startPendingForegroundTurn"]>[0],
     providerPrompt: AgentPromptInput,
     ledgerIsCurrent?: () => boolean,
+    autopilot?: AutopilotTurn,
   ) {
     const { agent, agentId, pendingRun, options, promptStart } = params;
     assertNoFileRewind(this, agent.cwd);
@@ -10381,7 +10431,7 @@ export class AgentManager {
       );
     };
     if (peerReadOnly) verifyPeerSession();
-    const autopilot = this.prepareMainControlAutopilotTurn(params);
+    if (autopilot?.automatic && !autopilot.lease()) throw new AgentTurnStartCanceledError();
     const start = (runOptions = options) =>
       (peerReadOnly ? session : agent.session).startTurn(
         providerPrompt,
@@ -10475,7 +10525,9 @@ export class AgentManager {
     prompt,
     options,
     promptStart,
-  }: Parameters<AgentManager["startPendingForegroundTurn"]>[0]): AutopilotTurn | undefined {
+  }: Parameters<AgentManager["startPendingForegroundTurn"]>[0]):
+    | Promise<AutopilotTurn | undefined>
+    | undefined {
     const store = this.mainControlAutopilot;
     const workspaceId = agent.workspaceId;
     if (!store || !workspaceId || !this.isAutopilotCandidate(agent, options)) return undefined;
@@ -10495,34 +10547,112 @@ export class AgentManager {
       messages,
     });
     if (!scope) return undefined;
+    const reportWake = this.isAutomaticReportWake(promptStart, messages);
+    if (!this.mayPrepareAutopilotTurn(store, scope, Boolean(isCorrection), reportWake))
+      return undefined;
     const lease =
       isCorrection?.current ?? this.autopilotTurnLease(store, scope, options?.recoveryIntent);
     if (!lease) return undefined;
-    const automatic = Boolean(
-      isCorrection || options?.recoveryIntent || this.isAutomaticReportWake(promptStart, messages),
-    );
+    const automatic = Boolean(isCorrection || options?.recoveryIntent || reportWake);
     if (!agent.session.supportsMainControlAutopilot?.()) {
       if (automatic) throw new AgentTurnStartCanceledError();
       return undefined;
     }
-    const run: AutopilotTurn = {
-      scope,
-      session: agent.session,
-      run: pendingRun,
-      lease: () => lease() && agent.session.supportsMainControlAutopilot?.() === true,
-      generation: store.generation(scope),
-      automatic,
-      correction: Boolean(isCorrection),
-      taskEvidence: isCorrection?.taskEvidence,
-      applied: false,
-      redline: false,
+    const session = agent.session;
+    return this.authorizeWorkspaceAutopilot(workspaceId, agent.id).then((permit) => {
+      if (!permit() || !lease()) {
+        if (automatic) throw new AgentTurnStartCanceledError();
+        return undefined;
+      }
+      const run: AutopilotTurn = {
+        scope,
+        session,
+        run: pendingRun,
+        lease: () =>
+          permit() &&
+          lease() &&
+          agent.session === session &&
+          this.getWorkspaceAutopilotSupport(agent.id, workspaceId) === true,
+        generation: store.generation(scope),
+        automatic,
+        correction: Boolean(isCorrection),
+        taskEvidence: isCorrection?.taskEvidence,
+        applied: false,
+        redline: false,
+      };
+      this.autopilotTurns.set(agent.id, run);
+      return run;
+    });
+  }
+
+  private isCommittedTopic(workspaceId: string): boolean {
+    const registry = this.workspaceRegistry;
+    if (!registry) return false;
+    const workspace = registry.getCommitted?.(workspaceId);
+    return (
+      !!workspace?.topic &&
+      !workspace.archivedAt &&
+      !isWorkspaceArchivePending(registry, workspaceId)
+    );
+  }
+
+  private mayPrepareAutopilotTurn(
+    store: MainControlAutopilot,
+    scope: MainControlAutopilotScope,
+    correction: boolean,
+    reportWake: boolean,
+  ): boolean {
+    if (this.isCommittedTopic(scope.workspaceId)) return true;
+    if (correction || (reportWake && store.setting(scope).status === "active"))
+      throw new AgentTurnStartCanceledError();
+    return false;
+  }
+
+  private observeAutopilotMainChanges(): void {
+    if (this.mainControlAutopilot && this.workspaceRegistry) {
+      this.registry?.subscribeToMainWorkspaceChanges((ids) => {
+        for (const id of ids) this.autopilotMainChanges.delete(id);
+      });
+    }
+  }
+
+  async getWorkspaceAutopilotMain(workspaceId: string): Promise<StoredAgentRecord | null> {
+    if (!this.registry) return null;
+    const records = await this.registry.listByWorkspaces([workspaceId]);
+    const candidates = records.filter(
+      (record) => !record.internal && !record.archivedAt && isMainControlAgentLabels(record.labels),
+    );
+    return candidates.length === 1 ? (candidates[0] ?? null) : null;
+  }
+
+  async authorizeWorkspaceAutopilot(workspaceId: string, agentId: string): Promise<() => boolean> {
+    const registry = this.workspaceRegistry;
+    if (!registry?.getCommitted) return () => false;
+    const archivePermit = captureWorkspaceArchivePermit(registry, workspaceId);
+    const workspace = await registry.get(workspaceId);
+    if (!archivePermit() || !workspace?.topic || workspace.archivedAt) return () => false;
+    const marker = this.autopilotMainChanges.get(workspaceId) ?? {};
+    this.autopilotMainChanges.set(workspaceId, marker);
+    if ((await this.getWorkspaceAutopilotMain(workspaceId))?.id !== agentId) return () => false;
+    return () => {
+      const live = this.agents.get(agentId);
+      return (
+        archivePermit() &&
+        this.isCommittedTopic(workspaceId) &&
+        this.autopilotMainChanges.get(workspaceId) === marker &&
+        !this.pendingSubagentMoveSnapshots.has(agentId) &&
+        !this.pendingHierarchyArchives.has(agentId) &&
+        (!live || (live.workspaceId === workspaceId && this.isAutopilotCandidateRecord(live)))
+      );
     };
-    this.autopilotTurns.set(agent.id, run);
-    return run;
+  }
+
+  private isAutopilotCandidateRecord(agent: Pick<ManagedAgent, "labels" | "internal">): boolean {
+    return !agent.internal && isMainControlAgentLabels(agent.labels);
   }
 
   private isAutopilotCandidate(agent: ActiveManagedAgent, options?: AgentRunOptions): boolean {
-    return !agent.internal && isMainControlAgentLabels(agent.labels) && !options?.turnAuthorization;
+    return this.isAutopilotCandidateRecord(agent) && !options?.turnAuthorization;
   }
 
   private autopilotTurnScope({
@@ -10585,20 +10715,81 @@ export class AgentManager {
     return session ? session.supportsMainControlAutopilot?.() === true : undefined;
   }
 
-  async requireMainControlAutopilotSupport(agentId: string): Promise<boolean> {
-    if (!this.agents.get(agentId)?.session) {
-      await ensureAgentLoaded(agentId, {
+  getWorkspaceAutopilotSupport(agentId: string, workspaceId: string): boolean | undefined {
+    const agent = this.agents.get(agentId);
+    if (
+      !agent?.session ||
+      agent.lifecycle === "initializing" ||
+      agent.workspaceId !== workspaceId ||
+      !this.isAutopilotCandidate(agent) ||
+      this.providerSwitches.has(agentId) ||
+      this.hierarchySessionUpdates.has(agentId) ||
+      this.pendingHierarchyArchives.has(agentId) ||
+      this.inFlightAgentCloses?.has(agentId) ||
+      this.historySessions.has(agent.session)
+    )
+      return undefined;
+    return agent.session.supportsMainControlAutopilot?.() === true;
+  }
+
+  canPrepareWorkspaceAutopilot(record: StoredAgentRecord): boolean {
+    const { id, provider } = record;
+    const session = this.agents.get(id)?.session;
+    return (
+      this.clients.has(provider) &&
+      !this.providerSwitches.has(id) &&
+      !this.pendingHierarchyArchives.has(id) &&
+      !this.inFlightAgentCloses.has(id) &&
+      (!session || this.historySessions.has(session))
+    );
+  }
+
+  async requireMainControlAutopilotSupport(
+    agentId: string,
+    workspaceId: string,
+    assertCurrent: () => void,
+    reconcile = true,
+  ): Promise<() => boolean | undefined> {
+    assertCurrent();
+    const permit = await this.authorizeWorkspaceAutopilot(workspaceId, agentId);
+    const assertAllowed = () => {
+      assertCurrent();
+      if (!permit()) throw new AgentNotFoundError(agentId);
+    };
+    const canLaunchForRead = () => {
+      try {
+        assertAllowed();
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    assertAllowed();
+    const current = this.agents.get(agentId);
+    if (
+      !current?.session ||
+      current.lifecycle === "initializing" ||
+      current.historyPrimed === false
+    ) {
+      await ensureUnarchivedAgentLoaded(agentId, {
         agentManager: this,
         agentStorage: this.requireRegistry(),
         logger: this.logger,
+        canLaunchForRead,
       });
     }
-    const agent = await this.ensureInteractiveSession(agentId);
-    if (agent.session.supportsMainControlAutopilot?.() !== true) return false;
-    if (agent.workspaceId) {
-      await this.reconcileRestoredMainControlAutopilot(agent.workspaceId);
-    }
-    return true;
+    assertAllowed();
+    const agent = await this.ensureInteractiveSession(agentId, canLaunchForRead);
+    assertAllowed();
+    const supported = this.getWorkspaceAutopilotSupport(agentId, workspaceId);
+    if (supported === undefined) throw new AgentNotFoundError(agentId);
+    const session = agent.session;
+    if (supported && reconcile) await this.reconcileRestoredMainControlAutopilot(workspaceId);
+    return () => {
+      if (!permit() || this.agents.get(agentId)?.session !== session) return undefined;
+      const currentSupport = this.getWorkspaceAutopilotSupport(agentId, workspaceId);
+      return currentSupport && !supported ? undefined : currentSupport;
+    };
   }
 
   startMainControlAutopilotRecovery(): void {
@@ -10609,52 +10800,61 @@ export class AgentManager {
     );
   }
 
-  private async reconcileRestoredMainControlAutopilot(workspaceId?: string): Promise<void> {
+  private async reconcileRestoredMainControlAutopilot(onlyWorkspaceId?: string): Promise<void> {
     const store = this.mainControlAutopilot;
     const registry = this.registry;
     if (!store || !registry) return;
     const inWorkspace = (entry: MainControlAutopilotScope) =>
-      !workspaceId || entry.workspaceId === workspaceId;
+      !onlyWorkspaceId || entry.workspaceId === onlyWorkspaceId;
     const stops = store.getRestoredStops().filter(inWorkspace);
     const gates = store.getRestoredPermissionGates().filter(inWorkspace);
     if (stops.length === 0 && gates.length === 0) return;
 
     const workspaceIds = [...new Set([...stops, ...gates].map((entry) => entry.workspaceId))];
     const records = await registry.listByWorkspaces(workspaceIds);
-    const mainsByWorkspace = new Map<string, string[]>();
-    for (const record of records) {
-      if (!record.workspaceId || !isMainControlAgentLabels(record.labels)) continue;
-      const mains = mainsByWorkspace.get(record.workspaceId) ?? [];
-      mains.push(record.id);
-      mainsByWorkspace.set(record.workspaceId, mains);
-    }
     const confirmedTargets = new Set<AutopilotStopTarget>();
     const confirmedLegacyStops = new Set<RestoredAutopilotStop>();
     await Promise.all(
       records.map(async (record) => {
-        if (!record.workspaceId || !record.persistence) return;
-        const mains = mainsByWorkspace.get(record.workspaceId);
-        const ownStops =
-          mains?.length === 1 && mains[0] === record.id
-            ? stops.filter((stop) => !stop.targets && stop.workspaceId === record.workspaceId)
-            : [];
+        const { workspaceId, id, persistence } = record;
+        if (!workspaceId || !persistence || record.internal) return;
         const ownTargets = stops.flatMap((stop) =>
-          stop.workspaceId === record.workspaceId
+          stop.workspaceId === workspaceId
             ? (stop.targets ?? []).filter(
                 (target) =>
-                  target.agentId === record.id &&
+                  target.agentId === id &&
                   target.provider &&
-                  target.provider === record.persistence?.provider &&
-                  target.providerSessionId === record.persistence?.sessionId,
+                  target.provider === persistence.provider &&
+                  target.providerSessionId === persistence.sessionId,
               )
             : [],
         );
+        const main = this.isAutopilotCandidateRecord(record)
+          ? await this.authorizeWorkspaceAutopilot(workspaceId, id)
+          : () => false;
+        const ownStops = main()
+          ? stops.filter((stop) => !stop.targets && stop.workspaceId === workspaceId)
+          : [];
         const ownGates = gates.flatMap((gate) => {
-          if (gate.workspaceId !== record.workspaceId) return [];
+          if (!main() || gate.workspaceId !== workspaceId) return [];
           const permission = this.restoredAutopilotPermission(gate, record, store);
           return permission ? [permission] : [];
         });
         if (!ownStops.length && !ownTargets.length && !ownGates.length) return;
+        // An exact target can still be inspected after handoff. Legacy stops and
+        // approval gates require the current canonical Main Control.
+        const permit =
+          ownStops.length || ownGates.length
+            ? main
+            : () => {
+                const live = this.agents.get(id);
+                return (
+                  this.isCommittedTopic(workspaceId) &&
+                  !this.pendingSubagentMoveSnapshots.has(id) &&
+                  !this.pendingHierarchyArchives.has(id) &&
+                  (!live || (live.workspaceId === workspaceId && !live.internal))
+                );
+              };
         try {
           const evidence = await this.reconcileAgentAutopilot({
             record,
@@ -10662,8 +10862,9 @@ export class AgentManager {
             targets: ownTargets,
             needsIdle: ownStops.length > 0,
             gates: ownGates,
+            permit,
           });
-          if (!evidence) return;
+          if (!evidence || !permit()) return;
           for (const target of evidence.targets) confirmedTargets.add(target);
           if (evidence.legacyIdle) for (const stop of ownStops) confirmedLegacyStops.add(stop);
         } catch (err) {
@@ -10691,21 +10892,26 @@ export class AgentManager {
     targets,
     needsIdle,
     gates,
+    permit,
   }: {
     record: StoredAgentRecord;
     store: MainControlAutopilot;
     targets: readonly AutopilotStopTarget[];
     needsIdle: boolean;
     gates: readonly RestoredAutopilotPermission[];
+    permit: () => boolean;
   }): Promise<{ targets: readonly AutopilotStopTarget[]; legacyIdle: boolean } | undefined> {
+    if (!permit()) return undefined;
     await ensureAgentLoaded(record.id, {
       agentManager: this,
       agentStorage: this.requireRegistry(),
       logger: this.logger,
     });
+    if (!permit()) return undefined;
     const agent = await this.ensureInteractiveSession(record.id);
     const session: AutopilotRecoverySession = agent.session;
     const current = () =>
+      permit() &&
       this.acceptingAgentRegistrations &&
       this.agents.get(record.id) === agent &&
       agent.session === session &&
@@ -11153,6 +11359,7 @@ export class AgentManager {
   private async refreshHierarchySessionUnlocked(
     agentId: string,
     beforeTurn = false,
+    canLaunchForRead?: (provider: AgentProvider) => boolean,
   ): Promise<void> {
     const agent = this.agents.get(agentId);
     if (!agent?.persistence || !agent.capabilities.supportsSessionPersistence) {
@@ -11167,7 +11374,10 @@ export class AgentManager {
     this.hierarchySessionUpdates.add(agentId);
     try {
       await this.trackAgentRegistrationOperation(
-        this.reloadAgentSessionInternal(agentId, undefined, { refreshHierarchy: true }),
+        this.reloadAgentSessionInternal(agentId, undefined, {
+          refreshHierarchy: true,
+          canLaunchForRead,
+        }),
       );
     } catch (error) {
       this.logger.warn(
@@ -11237,7 +11447,10 @@ export class AgentManager {
     }
   }
 
-  private async ensureInteractiveSession(agentId: string): Promise<ActiveManagedAgent> {
+  private async ensureInteractiveSession(
+    agentId: string,
+    canLaunchForRead?: (provider: AgentProvider) => boolean,
+  ): Promise<ActiveManagedAgent> {
     while (this.hierarchySessionUpdates.has(agentId) || this.providerSwitches.has(agentId)) {
       await this.waitForAgentClose(agentId);
     }
@@ -11250,16 +11463,22 @@ export class AgentManager {
     }
     if (this.historySessions.has(agent.session) || this.needsHierarchySessionReload(agentId)) {
       await this.runLifecycleMutation(agentId, () =>
-        this.ensureInteractiveSessionUnlocked(agentId),
+        this.ensureInteractiveSessionUnlocked(agentId, canLaunchForRead),
       );
     }
-    return this.requireSessionAgent(agentId);
+    agent = this.requireSessionAgent(agentId);
+    assertCanLaunchForRead(agent.provider, canLaunchForRead);
+    return agent;
   }
 
   /** Inside the agent's lane: a history session is upgraded before anything is applied to it. */
-  private async ensureInteractiveSessionUnlocked(agentId: string): Promise<ActiveManagedAgent> {
+  private async ensureInteractiveSessionUnlocked(
+    agentId: string,
+    canLaunchForRead?: (provider: AgentProvider) => boolean,
+  ): Promise<ActiveManagedAgent> {
+    assertCanLaunchForRead(this.requireSessionAgent(agentId).provider, canLaunchForRead);
     if (this.needsHierarchySessionReload(agentId)) {
-      await this.refreshHierarchySessionUnlocked(agentId, true);
+      await this.refreshHierarchySessionUnlocked(agentId, true, canLaunchForRead);
     }
     const agent = this.requireSessionAgent(agentId);
     if (
@@ -11268,15 +11487,18 @@ export class AgentManager {
     ) {
       throw new Error(`Agent is archived: ${agentId}`);
     }
-    return this.upgradeHistorySessionUnlocked(agent);
+    return this.upgradeHistorySessionUnlocked(agent, canLaunchForRead);
   }
 
   private async upgradeHistorySessionUnlocked(
     agent: ActiveManagedAgent,
+    canLaunchForRead?: (provider: AgentProvider) => boolean,
   ): Promise<ActiveManagedAgent> {
     if (!this.historySessions.has(agent.session)) return agent;
     // Reload validates the directory before releasing readable history.
-    await this.trackAgentRegistrationOperation(this.reloadAgentSessionInternal(agent.id));
+    await this.trackAgentRegistrationOperation(
+      this.reloadAgentSessionInternal(agent.id, undefined, { canLaunchForRead }),
+    );
     return this.requireSessionAgent(agent.id);
   }
 

@@ -10,6 +10,8 @@ import {
 import { z } from "zod";
 import { writeJsonFileAtomic } from "../atomic-file.js";
 
+type AutopilotSettingAction = Exclude<MainControlAutopilotAction, "prepare">;
+
 const overrideSchema = MainControlAutopilotScopeSchema.extend({
   status: z.enum(["off", "active", "paused"]),
   pauseReason: MainControlAutopilotPauseReasonSchema.optional(),
@@ -65,7 +67,7 @@ function samePendingStop(a: PendingStop, b: PendingStop) {
 
 function nextOverride(
   scope: MainControlAutopilotScope,
-  action: MainControlAutopilotAction,
+  action: AutopilotSettingAction,
 ): Override | undefined {
   switch (action) {
     case "inherit":
@@ -148,6 +150,7 @@ export class MainControlAutopilot {
   bindTopics(
     workspaceId: string,
     tasks: readonly { taskId: string; rootMessageId?: string }[],
+    publishStopKeys = false,
   ): void {
     const bindings = new Map<string, string>();
     const ambiguous = new Set<string>();
@@ -158,13 +161,48 @@ export class MainControlAutopilot {
       bindings.set(root, "task:" + taskId);
     }
     for (const root of ambiguous) bindings.delete(root);
+    const previous = this.taskBindings.get(workspaceId);
+    if (
+      previous?.size === bindings.size &&
+      [...bindings].every(([root, task]) => previous.get(root) === task)
+    )
+      return;
+    const before = publishStopKeys ? this.topicStopKeys(workspaceId).join("\0") : undefined;
     this.taskBindings.set(workspaceId, bindings);
+    if (before !== undefined && before !== this.topicStopKeys(workspaceId).join("\0"))
+      this.publish({ workspaceId });
   }
 
   canonicalScope(scope: MainControlAutopilotScope): MainControlAutopilotScope {
     const { workspaceId, topicKey } = scope;
     const taskKey = topicKey && this.taskBindings.get(workspaceId)?.get(topicKey);
     return taskKey ? { workspaceId, topicKey: taskKey } : scope;
+  }
+
+  topicStopKeys(workspaceId: string): string[] {
+    const overrides = new Map<string, Override>();
+    for (const entry of this.snapshot.overrides) {
+      if (entry.workspaceId !== workspaceId || !entry.topicKey) continue;
+      const scope = this.canonicalScope(entry);
+      if (scope.topicKey && (scope.topicKey === entry.topicKey || !overrides.has(scope.topicKey)))
+        overrides.set(scope.topicKey, entry);
+    }
+    const keys = new Set<string>();
+    for (const [key, entry] of overrides) if (entry.status === "active") keys.add(key);
+    for (const entry of this.snapshot.pendingStops) {
+      if (entry.workspaceId !== workspaceId) continue;
+      const { topicKey } = this.canonicalScope(entry);
+      if (topicKey) keys.add(topicKey);
+    }
+    return [...keys].sort();
+  }
+
+  hasPersistedTopicStop(scope: MainControlAutopilotScope): boolean {
+    if (!scope.topicKey || !MainControlAutopilotScopeSchema.safeParse(scope).success) return false;
+    return (
+      this.explicitOverride(scope)?.status === "active" ||
+      this.snapshot.pendingStops.some((stop) => stop.topicKey && this.sameScope(stop, scope))
+    );
   }
 
   private keys(scope: MainControlAutopilotScope): string[] {
@@ -398,10 +436,11 @@ export class MainControlAutopilot {
 
   async update(
     scope: MainControlAutopilotScope,
-    action: MainControlAutopilotAction,
+    action: AutopilotSettingAction,
     assertCurrent?: () => void,
     stop?: () => Promise<boolean>,
     captureStopTargets?: () => readonly AutopilotStopTarget[] | undefined,
+    assertInheritedActive?: () => void,
   ): Promise<MainControlAutopilotState> {
     assertCurrent?.();
     const braking = action === "pause" || action === "disable" || action === "inherit";
@@ -422,7 +461,14 @@ export class MainControlAutopilot {
     const pendingStop = await this.serialize(async () => {
       try {
         assertCurrent?.();
-        return await this.applyUpdate(scope, action, assertCurrent, !!stop, captureStopTargets);
+        return await this.applyUpdate(
+          scope,
+          action,
+          assertCurrent,
+          !!stop,
+          captureStopTargets,
+          assertInheritedActive,
+        );
       } finally {
         release();
       }
@@ -435,10 +481,11 @@ export class MainControlAutopilot {
 
   private async applyUpdate(
     scope: MainControlAutopilotScope,
-    action: MainControlAutopilotAction,
+    action: AutopilotSettingAction,
     assertCurrent: (() => void) | undefined,
     canStop: boolean,
     captureStopTargets?: () => readonly AutopilotStopTarget[] | undefined,
+    assertInheritedActive?: () => void,
   ): Promise<PendingStop | undefined> {
     if (action === "inherit" && !scope.topicKey)
       throw new Error("Only a topic can inherit automatic advancement.");
@@ -457,15 +504,19 @@ export class MainControlAutopilot {
     const before = this.setting(scope).status;
     const overrides = this.overridesWith(target, nextOverride(target, action));
     const next = { ...this.snapshot, overrides };
+    const after = this.setting(scope, next).status;
+    const validate = () => {
+      assertCurrent?.();
+      if (action === "inherit" && after === "active") assertInheritedActive?.();
+    };
+    validate();
     if (action === "pause" && this.snapshot.reportWakes) {
       // Save the pause and its effect on queued reports together. No history of
       // pause generations is needed on disk once their report receipts settle.
       next.reportWakes = this.retireReportWakes();
     }
     const needsStop =
-      canStop &&
-      (action === "pause" ||
-        (before === "active" && this.setting(scope, next).status !== "active"));
+      canStop && (action === "pause" || (before === "active" && after !== "active"));
     const generation = this.fence(scope);
     let pendingStop: PendingStop | undefined;
     if (needsStop) {
@@ -478,7 +529,7 @@ export class MainControlAutopilot {
         next.pendingStops = [...next.pendingStops, pendingStop];
       }
     }
-    await this.persist(next, assertCurrent);
+    await this.persist(next, validate);
     return pendingStop;
   }
 

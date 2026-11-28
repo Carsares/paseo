@@ -1269,9 +1269,10 @@ const controlView: TopicControlView = {
 };
 
 function makeControlFeed() {
-  type Listener = Parameters<
-    ReturnType<DaemonClient["subscribeWorkspaceTopicControl"]>["subscribe"]
-  >[0];
+  type Subscription = ReturnType<DaemonClient["subscribeWorkspaceTopicControl"]>;
+  type Listener = Parameters<Subscription["subscribe"]>[0];
+  const ready = Promise.withResolvers<Awaited<Subscription["ready"]>>();
+  let subscriptionId: Subscription["subscriptionId"] = null;
   let listener!: Listener;
   const remote = {
     workspaceId: controlScope.workspaceId,
@@ -1299,7 +1300,11 @@ function makeControlFeed() {
   };
   const evidence = vi.fn().mockResolvedValueOnce(evidencePage);
   const client = {
-    subscribeWorkspaceTopicControl: () => ({
+    subscribeWorkspaceTopicControl: (): Subscription => ({
+      get subscriptionId() {
+        return subscriptionId;
+      },
+      ready: ready.promise,
       subscribe: (input: Listener) => {
         listener = input;
         return vi.fn();
@@ -1318,8 +1323,18 @@ function makeControlFeed() {
     evidencePage,
     list,
     payload,
-    acknowledge: () =>
-      listener.snapshot({ ...remote, revision: 4, active: true, status: "ok", access: "write" }),
+    acknowledge: () => {
+      const snapshot = {
+        ...remote,
+        revision: 4,
+        active: true,
+        status: "ok",
+        access: "write",
+      } as const;
+      subscriptionId = snapshot.subscriptionId;
+      listener.snapshot(snapshot);
+      ready.resolve(snapshot);
+    },
     update: (topicKey: string, revision: number, change: object) =>
       listener.update({
         type: "workspace.topic.control.updated",

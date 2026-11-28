@@ -6,6 +6,7 @@ import {
   PARENT_AGENT_ID_LABEL,
   RESIDENT_AGENT_LABEL,
   SIDE_CHAT_LABEL,
+  WORKSPACE_ROLE_LABEL,
 } from "@getpaseo/protocol/agent-labels";
 import { type WSOutboundMessage, WSOutboundMessageSchema } from "@getpaseo/protocol/messages";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -2118,7 +2119,51 @@ test.each(["idle", "active", "unknown"] as const)(
   },
 );
 
-test.each(["same provider", "replacement provider", "legacy target"] as const)(
+type RestartStopAuthority =
+  | "same provider"
+  | "replacement provider"
+  | "legacy target"
+  | "former main";
+
+async function changeStoppedAgentBeforeRestart({
+  authority,
+  agentId,
+  daemon,
+}: {
+  authority: RestartStopAuthority;
+  agentId: string;
+  daemon: Awaited<ReturnType<typeof createTestPaseoDaemon>>;
+}) {
+  if (authority === "replacement provider" || authority === "former main") {
+    const { agentStorage } = daemon.daemon;
+    const record = await agentStorage.get(agentId);
+    if (!record?.persistence) throw new Error("Missing stored provider session");
+    if (authority === "former main") {
+      const labels = { ...record.labels };
+      delete labels[WORKSPACE_ROLE_LABEL];
+      await agentStorage.upsert({ ...record, labels });
+    } else {
+      await agentStorage.upsert({
+        ...record,
+        config: { ...record.config, provider: "claude" },
+        persistence: { ...record.persistence, provider: "claude" },
+      });
+    }
+  } else if (authority === "legacy target") {
+    const snapshotPath = join(daemon.paseoHome, "main-control-autopilot.json");
+    const snapshot = JSON.parse(await readFile(snapshotPath, "utf8"));
+    for (const stop of snapshot.pendingStops)
+      for (const target of stop.targets ?? []) delete target.provider;
+    await writeFile(snapshotPath, JSON.stringify(snapshot));
+  }
+}
+
+test.each<RestartStopAuthority>([
+  "same provider",
+  "replacement provider",
+  "legacy target",
+  "former main",
+])(
   "autopilot RPC recovers the original turn only with matching authority (%s)",
   async (authority) => {
     const root = await mkdtemp(join(tmpdir(), "paseo-autopilot-exact-stop-"));
@@ -2202,24 +2247,9 @@ test.each(["same provider", "replacement provider", "legacy target"] as const)(
       }
     }
 
-    if (authority === "replacement provider") {
-      const { agentStorage } = first.daemon;
-      const record = await agentStorage.get(agentId);
-      if (!record?.persistence) throw new Error("Missing stored provider session");
-      await agentStorage.upsert({
-        ...record,
-        config: { ...record.config, provider: "claude" },
-        persistence: { ...record.persistence, provider: "claude" },
-      });
-    } else if (authority === "legacy target") {
-      const snapshotPath = join(first.paseoHome, "main-control-autopilot.json");
-      const snapshot = JSON.parse(await readFile(snapshotPath, "utf8"));
-      for (const stop of snapshot.pendingStops)
-        for (const target of stop.targets ?? []) delete target.provider;
-      await writeFile(snapshotPath, JSON.stringify(snapshot));
-    }
+    await changeStoppedAgentBeforeRestart({ authority, agentId, daemon: first });
 
-    let originalEnded = false;
+    let originalEnded = authority === "former main";
     const emit = Promise.withResolvers<(event: AgentStreamEvent) => void>();
     const interrupt = vi.fn();
     const probe = vi.fn(
@@ -2252,6 +2282,12 @@ test.each(["same provider", "replacement provider", "legacy target"] as const)(
     try {
       await client.connect();
       const { agentManager } = second.daemon;
+      if (authority === "former main") {
+        await expect.poll(() => agentManager.mainControlAutopilot!.getRestoredStops()).toEqual([]);
+        expect(probe).toHaveBeenCalledWith([originalTurnId]);
+        expect(interrupt).not.toHaveBeenCalled();
+        return;
+      }
       expect(agentManager.mainControlAutopilot!.getRestoredStops()).toEqual([
         {
           ...scope,

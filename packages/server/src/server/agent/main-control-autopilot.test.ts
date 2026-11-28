@@ -9,6 +9,59 @@ import {
   MainControlAutopilot,
 } from "./main-control-autopilot.js";
 
+test("checks inherited activation against the queued workspace update", async (ctx) => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
+  ctx.onTestFinished(() => rm(home, { recursive: true, force: true }));
+  const store = new MainControlAutopilot(home);
+  await store.load();
+  const workspace = { workspaceId: "workspace" };
+  const topic = { ...workspace, topicKey: "task:topic" };
+  const refuseActivation = vi.fn(() => {
+    throw new Error("Unsupported");
+  });
+  await store.update(topic, "disable");
+  await expect(
+    store.update(topic, "inherit", undefined, undefined, undefined, refuseActivation),
+  ).resolves.toMatchObject({ status: "off", inherited: true });
+  expect(refuseActivation).not.toHaveBeenCalled();
+  await store.update(topic, "disable");
+  const enabling = store.update(workspace, "enable");
+  const inherited = store.update(
+    topic,
+    "inherit",
+    undefined,
+    undefined,
+    undefined,
+    refuseActivation,
+  );
+  await expect(inherited).rejects.toThrow("Unsupported");
+  await enabling;
+  expect(store.get(topic)).toMatchObject({ status: "off" });
+  expect(store.get(topic).inherited).toBeUndefined();
+});
+
+test("lists only canonical independent settings and unconfirmed topic stops", async (ctx) => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
+  ctx.onTestFinished(() => rm(home, { recursive: true, force: true }));
+  const store = new MainControlAutopilot(home);
+  await store.load();
+  const workspace = { workspaceId: "workspace" };
+  const active = { ...workspace, topicKey: "msg:root" };
+  const pending = { ...workspace, topicKey: "msg:pending" };
+  await store.update(workspace, "enable");
+  await store.update(active, "enable");
+  await store.update(pending, "pause", undefined, async () => false);
+  await store.update({ workspaceId: "another", topicKey: "task:outside" }, "enable");
+  store.bindTopics(workspace.workspaceId, [
+    { taskId: "active", rootMessageId: "root" },
+    { taskId: "pending", rootMessageId: "pending" },
+  ]);
+  expect(store.topicStopKeys(workspace.workspaceId)).toEqual(["task:active", "task:pending"]);
+  await store.update(pending, "pause", undefined, async () => true);
+  await store.update(active, "disable");
+  expect(store.topicStopKeys(workspace.workspaceId)).toEqual([]);
+});
+
 test("persists independent topic overrides and invalidates inherited leases before writing", async (ctx) => {
   const home = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
   ctx.onTestFinished(() => rm(home, { recursive: true, force: true }));

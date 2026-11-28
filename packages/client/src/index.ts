@@ -1,4 +1,5 @@
 export { classifyMainControlRouteDraft } from "./main-control-route-draft.js";
+export { MainControlAutopilotRequestError } from "./daemon-client.js";
 import { workspaceLabelKey } from "@getpaseo/protocol/workspace-labels";
 export type { TerminalReplayEvent, TerminalStreamEvent } from "./terminal-stream-router.js";
 import type { AgentAddress } from "@getpaseo/protocol/addresses";
@@ -31,6 +32,7 @@ export type {
   TopicControlPermissionResponseState,
   TopicControlRequestOptions,
   TopicControlResponsePayload,
+  TopicControlSubscriptionOptions,
   TopicControlSubscriptionScope,
   TopicControlSubscriptionSnapshot,
 } from "./daemon-client.js";

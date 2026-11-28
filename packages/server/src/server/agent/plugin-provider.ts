@@ -67,6 +67,7 @@ import type {
   SteerResult,
   AgentClientDiagnosticContext,
 } from "./agent-sdk-types.js";
+import { AgentTurnStartRejectedError } from "./agent-sdk-types.js";
 import {
   resolveProviderLaunch,
   createProviderEnv,
@@ -1419,6 +1420,12 @@ class PluginAgentSession implements AgentSession {
     return readPluginOptionState(this.bridge.config).controls;
   }
 
+  supportsMainControlAutopilot(): boolean {
+    // The plugin protocol has neither trusted turn instructions nor a turn-scoped stop
+    // confirmation. Session system prompts and runtime cleanup do not provide either.
+    return false;
+  }
+
   async run(prompt: AgentPromptInput, options?: AgentRunOptions): Promise<AgentRunResult> {
     return await runProviderTurn({
       prompt,
@@ -1434,6 +1441,11 @@ class PluginAgentSession implements AgentSession {
     options: AgentRunOptions = {},
   ): Promise<{ turnId: string }> {
     this.assertReplayComplete();
+    if (options.getMainControlAutopilotInstructions) {
+      throw new AgentTurnStartRejectedError(
+        `${this.provider} does not support automatic advancement for this session`,
+      );
+    }
     const clientMessageId = options.clientMessageId ?? randomUUID();
     const result = await this.bridge.prompt({
       clientMessageId,

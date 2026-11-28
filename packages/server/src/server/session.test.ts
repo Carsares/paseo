@@ -91,6 +91,7 @@ import { createPaseoToolCatalog } from "./agent/tools/paseo-tools.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import { WorkspaceLabelError, type WorkspaceLabelService } from "./workspace-labels/index.js";
 import {
+  captureWorkspaceArchivePermit,
   createPersistedProjectRecord,
   createPersistedWorkspaceRecord,
   FileBackedWorkspaceRegistry,
@@ -396,6 +397,7 @@ interface SessionForTestOptions {
   };
   workspaceRegistry?: FileBackedWorkspaceRegistry | { get: ReturnType<typeof vi.fn> };
   projectRegistry?: Partial<SessionOptions["projectRegistry"]>;
+  publishWorkspaceArchiveUpdates?: SessionOptions["publishWorkspaceArchiveUpdates"];
   terminalManager?: SessionOptions["terminalManager"];
   serviceProxy?: SessionOptions["serviceProxy"];
   scriptRuntimeStore?: SessionOptions["scriptRuntimeStore"];
@@ -517,6 +519,7 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
       get: vi.fn(),
       list: vi.fn().mockResolvedValue([]),
     },
+    publishWorkspaceArchiveUpdates: options.publishWorkspaceArchiveUpdates,
     workspaceLabelService: options.workspaceLabelService,
     scheduleService: asScheduleService(),
     checkoutDiffManager: asCheckoutDiffManager(checkoutDiffManager),
@@ -3585,7 +3588,10 @@ describe("agent move to workspace RPC", () => {
     }
   });
 
-  async function setup(parentWorkspaceId = sourceWorkspaceId) {
+  async function setup(
+    parentWorkspaceId = sourceWorkspaceId,
+    publishWorkspaceArchiveUpdates?: SessionOptions["publishWorkspaceArchiveUpdates"],
+  ) {
     const cwd = realpathSync(mkdtempSync(join(tmpdir(), "paseo-session-move-agent-")));
     tempDirs.push(cwd);
     const logger = pino({ level: "silent" });
@@ -3690,6 +3696,7 @@ describe("agent move to workspace RPC", () => {
             agentStorage.lastUserMessageAtByWorkspace.bind(agentStorage),
         },
         workspaceRegistry,
+        publishWorkspaceArchiveUpdates,
         projectRegistry: {
           get: vi.fn().mockResolvedValue(project),
           list: vi.fn().mockResolvedValue([project]),
@@ -4274,7 +4281,7 @@ describe("agent move to workspace RPC", () => {
     const workspacesBefore = await registry.listAll();
     const checkout = getCheckout(cwd);
     getCheckout.mockImplementationOnce(() => {
-      archiveSession.markWorkspaceArchivingForExternalMutation([sourceWorkspaceId], timestamp);
+      archiveSession.markWorkspaceArchiving([sourceWorkspaceId], timestamp);
       return checkout;
     });
 
@@ -4295,7 +4302,7 @@ describe("agent move to workspace RPC", () => {
         error: `Workspace is archiving: ${sourceWorkspaceId}`,
       });
     } finally {
-      archiveSession.clearWorkspaceArchivingForExternalMutation([sourceWorkspaceId]);
+      archiveSession.clearWorkspaceArchiving([sourceWorkspaceId]);
     }
   });
 
@@ -4465,6 +4472,64 @@ describe("agent move to workspace RPC", () => {
       accepted: true,
       removedWorkspaceIds: expect.arrayContaining([sourceWorkspaceId, workspaceId]),
     });
+  });
+
+  test("a failed workspace archive keeps autopilot blocked during project removal on the same session", async () => {
+    const removalStarted = deferred<void>();
+    const releaseRemoval = deferred<void>();
+    const publishArchiveUpdates = vi
+      .fn(async () => {})
+      .mockImplementationOnce(async () => {
+        removalStarted.resolve();
+        await releaseRemoval.promise;
+        throw new Error("Project removal interrupted");
+      })
+      .mockRejectedValueOnce(new Error("Workspace archive interrupted"));
+    const { session, messages, project, workspaceRegistry } = await setup(
+      undefined,
+      publishArchiveUpdates,
+    );
+    const hasArchivePermit = () =>
+      captureWorkspaceArchivePermit(workspaceRegistry, sourceWorkspaceId)();
+    expect(hasArchivePermit()).toBe(true);
+
+    const removal = session.handleMessage({
+      type: "project.remove.request",
+      projectId: project.projectId,
+      requestId: "remove-project",
+    });
+    try {
+      await Promise.race([
+        removalStarted.promise,
+        removal.then(() => {
+          throw new Error("Project removal finished before publishing its archive mark");
+        }),
+      ]);
+      expect(hasArchivePermit()).toBe(false);
+
+      await session.handleMessage({
+        type: "archive_workspace_request",
+        workspaceId: sourceWorkspaceId,
+        requestId: "archive-workspace",
+      });
+
+      expect(findByType(messages, "archive_workspace_response")?.payload).toMatchObject({
+        requestId: "archive-workspace",
+        archivedAt: null,
+        error: "Workspace archive interrupted",
+      });
+      expect(findByType(messages, "project.remove.response")).toBeUndefined();
+      expect(hasArchivePermit()).toBe(false);
+    } finally {
+      releaseRemoval.resolve();
+      await removal;
+    }
+    expect(findByType(messages, "project.remove.response")?.payload).toMatchObject({
+      requestId: "remove-project",
+      accepted: false,
+      error: "Project removal interrupted",
+    });
+    expect(hasArchivePermit()).toBe(true);
   });
 
   test("a failed project removal releases the lock for a move on another connection", async () => {

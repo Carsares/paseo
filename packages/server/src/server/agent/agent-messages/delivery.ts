@@ -59,7 +59,9 @@ interface Message {
   childReported?: boolean;
   /** Checked at batch selection and at the final handoff. */
   allowAutopilotWake?: () => boolean;
-  /** A manual pause retired this report's automatic wake, even after resume. */
+  /** The original workspace of a report whose automatic wake can be retired. */
+  autopilotWorkspaceId?: string;
+  /** A pause or archive retired this report's automatic wake. */
   autopilotWakeExpired?: () => boolean;
   subagentInbox?: "ordinary" | "urgent";
   validateDispatch?: () => Promise<void>;
@@ -179,6 +181,7 @@ export interface InterruptedBackgroundBatch {
     | "source"
     | "childReported"
     | "allowAutopilotWake"
+    | "autopilotWorkspaceId"
     | "autopilotWakeExpired"
     | "validateDispatch"
     | "beforeProviderDispatch"
@@ -405,6 +408,7 @@ function modeGroups(messages: Admitted[]): Admitted[][] {
 export function createAgentMessageDelivery(dependencies: Dependencies): AgentMessageDelivery & {
   /** Explicit reports still buffered or awaiting provider admission for the recipient's task. */
   refreshAutopilotWakeups(): void;
+  expireWorkspaceAutopilotReports(workspaceId: string): void;
   hasPendingTaskReport(recipientId: string, taskId: string, excludeMessageId?: string): boolean;
   /** Explicit untasked reports still buffered or awaiting admission for the recipient's msg:<root>. */
   hasPendingTopicReport(
@@ -1404,10 +1408,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     return batch?.every(({ source }) => isChildSource(source)) ? batch : undefined;
   }
 
-  function expireAutopilotReports(recipientId: string): void {
+  function expireAutopilotReports(recipientId: string, workspaceId?: string): void {
     withdrawPending(
       recipientId,
-      (message) => !message.outcomeUnknown && message.autopilotWakeExpired?.() === true,
+      (message) =>
+        (workspaceId === undefined || message.autopilotWorkspaceId === workspaceId) &&
+        !message.outcomeUnknown &&
+        message.autopilotWakeExpired?.() === true,
       () => new AutopilotReportWakeExpiredError(),
     );
   }
@@ -1533,6 +1540,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           source: { ...message.source },
           childReported: message.childReported,
           allowAutopilotWake: message.allowAutopilotWake,
+          autopilotWorkspaceId: message.autopilotWorkspaceId,
           autopilotWakeExpired: message.autopilotWakeExpired,
           validateDispatch: message.validateDispatch,
           beforeProviderDispatch: message.beforeProviderDispatch,
@@ -1561,6 +1569,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           source: { ...message.source },
           childReported: message.childReported,
           allowAutopilotWake: message.allowAutopilotWake,
+          autopilotWorkspaceId: message.autopilotWorkspaceId,
           autopilotWakeExpired: message.autopilotWakeExpired,
           validateDispatch: message.validateDispatch,
           beforeProviderDispatch: message.beforeProviderDispatch,
@@ -1593,6 +1602,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         if (!isRunning(recipientId)) attempt(recipientId);
         else rest(recipientId);
       };
+    },
+    expireWorkspaceAutopilotReports(workspaceId) {
+      for (const recipientId of new Set([...parentInboxes.keys(), ...inboxes.keys()]))
+        expireAutopilotReports(recipientId, workspaceId);
     },
     refreshAutopilotWakeups() {
       for (const recipientId of new Set([...parentInboxes.keys(), ...inboxes.keys()]))

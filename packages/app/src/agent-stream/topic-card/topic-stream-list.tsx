@@ -287,6 +287,8 @@ const TopicCardLayoutSlot = memo(function TopicCardLayoutSlot({
 export interface TopicStreamListProps {
   serverId: string;
   workspaceId: string;
+  workspaceHasTopic: boolean;
+  topicControl?: ReturnType<typeof useTopicControlObservation>;
   mainAgentId: string;
   streamItems: readonly StreamItem[];
   streamHead: readonly StreamItem[];
@@ -737,6 +739,8 @@ function mapTopicBlockingDecideResponse(
 export const TopicStreamList = memo(function TopicStreamList({
   serverId,
   workspaceId,
+  workspaceHasTopic,
+  topicControl,
   mainAgentId,
   streamItems,
   streamHead,
@@ -774,14 +778,18 @@ export const TopicStreamList = memo(function TopicStreamList({
   const openTodoEditor = useTopicStreamViewStore((state) => state.openTodoEditor);
 
   const supportsTopicThreads = useHostFeature(serverId, "workspaceTopicThreads");
-  // COMPAT(workspaceTopicControlV1): added in v0.18.0, remove gate after 2027-06-01.
-  const supportsTopicControl = useHostFeature(serverId, "workspaceTopicControlV1");
-  const { view: controlObservation, refresh: refreshControl } = useTopicControlForPane(
-    client,
-    workspaceId,
-    mainAgentId,
-    { online, supportsTopicControl, paneActive, appVisible },
-  );
+  const {
+    view: controlObservation,
+    refresh: refreshControl,
+    supportsTopicControl,
+    hostSupportsTopicControl,
+  } = useTopicControlForPane(client, workspaceId, mainAgentId, {
+    serverId,
+    workspaceHasTopic,
+    topicControl,
+    paneActive,
+    appVisible,
+  });
   const controlTopics = controlObservation?.topics ?? null;
   const writeGuardFor = useCallback(
     (topic: Pick<TopicUnit, "topicKey" | "taskId" | "rootMessageId">) =>
@@ -1779,11 +1787,13 @@ export const TopicStreamList = memo(function TopicStreamList({
           agentKey={agentKey}
           workspaceId={workspaceId}
         />
-        {online && !supportsTopicControl ? (
-          <View style={styles.loadOlderBar}>
-            <Text>{t("topicWorkbench.control.updateHost")}</Text>
-          </View>
-        ) : null}
+        <TopicControlNotice
+          workspaceHasTopic={workspaceHasTopic}
+          online={online}
+          hostSupportsTopicControl={hostSupportsTopicControl}
+          observation={controlObservation}
+          refresh={refreshControl}
+        />
         <LoadOlderTopicsButton
           hasOlder={hasOlder}
           loading={isLoadingOlder}
@@ -1829,6 +1839,7 @@ export const TopicStreamList = memo(function TopicStreamList({
                     agentKey={agentKey}
                     serverId={serverId}
                     workspaceId={workspaceId}
+                    workspaceHasTopic={workspaceHasTopic}
                     topic={topic}
                     mainAgentId={mainAgentId}
                     controlEnabled={supportsTopicControl}
@@ -2125,28 +2136,85 @@ function TopicOriginalPermissions({
   );
 }
 
+function TopicControlNotice({
+  workspaceHasTopic,
+  online,
+  hostSupportsTopicControl,
+  observation,
+  refresh,
+}: {
+  workspaceHasTopic: boolean;
+  online: boolean;
+  hostSupportsTopicControl: boolean;
+  observation: ReturnType<typeof useTopicControlObservation>["view"];
+  refresh: () => void;
+}) {
+  const { t } = useTranslation();
+  if (!workspaceHasTopic) return null;
+  if (!hostSupportsTopicControl) {
+    if (!online) return null;
+    return (
+      <View style={styles.loadOlderBar}>
+        <Text>{t("topicWorkbench.control.updateHost")}</Text>
+      </View>
+    );
+  }
+  return <TopicControlTransportNotice observation={observation} refresh={refresh} />;
+}
+
+export function TopicControlTransportNotice({
+  observation,
+  refresh,
+}: {
+  observation: ReturnType<typeof useTopicControlObservation>["view"];
+  refresh: () => void;
+}) {
+  const { t } = useTranslation();
+  if (!observation?.transportFailed) return null;
+  return (
+    <View
+      style={styles.loadOlderBar}
+      accessibilityLiveRegion="polite"
+      testID="topic-control-transport-error"
+    >
+      <Text>{t("topicWorkbench.control.reportStatusUnavailable")}</Text>
+      {observation.access !== "none" ? (
+        <Button variant="ghost" size="sm" onPress={refresh}>
+          {t("mainControlAutopilot.retry")}
+        </Button>
+      ) : null}
+    </View>
+  );
+}
+
 function useTopicControlForPane(
   client: Parameters<typeof useTopicControlObservation>[0],
   workspaceId: string,
   mainAgentId: string,
   {
-    online,
-    supportsTopicControl,
+    serverId,
+    workspaceHasTopic,
+    topicControl,
     paneActive,
     appVisible,
   }: {
-    online: boolean;
-    supportsTopicControl: boolean;
+    serverId: string;
+    workspaceHasTopic: boolean;
+    topicControl?: ReturnType<typeof useTopicControlObservation>;
     paneActive: boolean;
     appVisible: boolean;
   },
 ) {
-  return useTopicControlObservation(
+  // COMPAT(workspaceTopicControlV1): added in v0.18.0, remove gate after 2027-06-01.
+  const hostSupportsTopicControl = useHostFeature(serverId, "workspaceTopicControlV1");
+  const supportsTopicControl = workspaceHasTopic && hostSupportsTopicControl;
+  const observation = useTopicControlObservation(
     client,
     workspaceId,
     mainAgentId,
-    online && supportsTopicControl && paneActive && appVisible,
+    !topicControl && supportsTopicControl && paneActive && appVisible,
   );
+  return { ...(topicControl ?? observation), supportsTopicControl, hostSupportsTopicControl };
 }
 
 export function useTopicStreamMarkAllRead(input: {

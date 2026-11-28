@@ -219,6 +219,26 @@ function makeMessageTopic(): TopicUnit {
   };
 }
 
+function makeHistoricalTopic(): TopicUnit {
+  return {
+    ...makeTopic(),
+    topicKey: "msg:old-report",
+    taskId: undefined,
+    rootMessageId: "old-report",
+    lifecycleStatus: "completed",
+  };
+}
+
+function grantAutopilotWrite(client: DaemonClient, serverId: string) {
+  vi.spyOn(client, "getLastServerInfoMessage").mockReturnValue({
+    status: "server_info",
+    serverId,
+    version: null,
+    hostname: null,
+    permissions: ["workspace.write"],
+  });
+}
+
 function makeOnlineHostSnapshot(serverId: string, client: DaemonClient): HostRuntimeSnapshot {
   return {
     serverId,
@@ -247,7 +267,7 @@ it.each([1000, 390])(
     const first = makeTopic();
     const second = makeMessageTopic();
     const states = new Map<string | undefined, MainControlAutopilotState>([
-      [undefined, { workspaceId, status: "off" }],
+      [undefined, { workspaceId, status: "off", supported: true }],
     ]);
     const listeners = new Set<(state: MainControlAutopilotState) => void>();
     const pause = Promise.withResolvers<void>();
@@ -256,6 +276,7 @@ it.each([1000, 390])(
         ...scope,
         status: states.get(undefined)?.status ?? "off",
         inherited: true,
+        supported: true,
       };
     const publish = (state: MainControlAutopilotState) => {
       states.set(state.topicKey, state);
@@ -282,6 +303,7 @@ it.each([1000, 390])(
         const state: MainControlAutopilotState = {
           ...scope,
           status,
+          supported: true,
           ...(action === "pause" ? { pauseReason: "manual_pause" } : {}),
           ...(scope.topicKey ? { inherited: false } : {}),
         };
@@ -300,6 +322,7 @@ it.each([1000, 390])(
         },
       },
     );
+    grantAutopilotWrite(client, serverId);
     const respondToPermission = vi
       .spyOn(client, "respondToWorkspaceTopicPermission")
       .mockResolvedValue({
@@ -312,6 +335,7 @@ it.each([1000, 390])(
         },
       });
     const refreshControl = vi.fn();
+    const historical = makeHistoricalTopic();
     const paint = (control?: TopicControlView, observation?: TopicControlObservation) =>
       renderBrowserCard(
         <>
@@ -320,6 +344,8 @@ it.each([1000, 390])(
             {...browserCardProps}
             serverId={serverId}
             workspaceId={workspaceId}
+            workspaceHasTopic
+            controlEnabled={Boolean(control)}
             topic={first}
             control={control}
             controlObservation={observation}
@@ -330,7 +356,16 @@ it.each([1000, 390])(
             {...browserCardProps}
             serverId={serverId}
             workspaceId={workspaceId}
+            workspaceHasTopic
+            controlEnabled={false}
             topic={second}
+          />
+          <TopicThreadCard
+            {...browserCardProps}
+            serverId={serverId}
+            workspaceId={workspaceId}
+            workspaceHasTopic
+            topic={historical}
           />
         </>,
       );
@@ -380,6 +415,15 @@ it.each([1000, 390])(
       await expect.element(firstCard.getByText("Auto-progress on")).toBeVisible();
       await expect.element(secondCard.getByText("Auto-progress on")).toBeVisible();
       expect(listeners.size).toBe(1);
+      expect(getMainControlAutopilot).not.toHaveBeenCalledWith({
+        workspaceId,
+        topicKey: historical.topicKey,
+      });
+      const historicalCard = page.getByTestId(`topic-thread-card-${historical.topicKey}`);
+      await historicalCard.getByTestId(`topic-activity-toggle-${historical.topicKey}`).click();
+      await expect
+        .element(historicalCard.getByText("Found missing jitter in reconnect backoff."))
+        .toBeVisible();
 
       await firstCard.getByRole("button", { name: "Pause and take over" }).click();
       expect(updateMainControlAutopilot).toHaveBeenLastCalledWith({
@@ -425,12 +469,14 @@ it.each([1000, 390])(
           workspaceId,
           topicKey: first.topicKey,
           status: "paused",
+          supported: true,
           pauseReason: "redline_gate",
         });
         publish({
           workspaceId,
           topicKey: second.topicKey,
           status: "paused",
+          supported: true,
           pauseReason: "autopilot_budget_exhausted",
         });
       });
@@ -485,10 +531,11 @@ it("reconciles a message pause after its card remounts under the task key", asyn
   const task = { ...makeTopic(), rootMessageId: message.rootMessageId };
   const messageScope = { workspaceId, topicKey: message.topicKey };
   const taskScope = { workspaceId, topicKey: task.topicKey };
-  const ready: MainControlAutopilotState = { ...taskScope, status: "active" };
+  const ready: MainControlAutopilotState = { ...taskScope, status: "active", supported: true };
   const stopped: MainControlAutopilotState = {
     ...taskScope,
     status: "paused",
+    supported: true,
     pauseReason: "manual_pause",
   };
   const delayed = Promise.withResolvers<MainControlAutopilotState>();
@@ -498,7 +545,7 @@ it("reconciles a message pause after its card remounts under the task key", asyn
     .mockResolvedValueOnce({ ...messageScope, status: "active" })
     .mockResolvedValueOnce(ready)
     .mockReturnValueOnce(stale.promise)
-    .mockResolvedValueOnce({ ...taskScope, status: "off" });
+    .mockResolvedValueOnce({ ...taskScope, status: "off", supported: true });
   const updateMainControlAutopilot = vi.fn().mockReturnValue(delayed.promise);
   let push: (state: MainControlAutopilotState) => void = () => {};
   const client = Object.assign(new DaemonClient({ url: "ws://unused.test", clientId: serverId }), {
@@ -509,6 +556,7 @@ it("reconciles a message pause after its card remounts under the task key", asyn
       return () => {};
     },
   });
+  grantAutopilotWrite(client, serverId);
   const runtime = getHostRuntimeStore();
   const getSnapshot = runtime.getSnapshot.bind(runtime);
   const host = makeOnlineHostSnapshot(serverId, client);
@@ -524,7 +572,15 @@ it("reconciles a message pause after its card remounts under the task key", asyn
   });
   const { sessions: previousSessions, initializeSession } = useSessionStore.getState();
   const paint = (topic: TopicUnit) =>
-    renderBrowserCard(<TopicThreadCard key={topic.topicKey} {...browserCardProps} topic={topic} />);
+    renderBrowserCard(
+      <TopicThreadCard
+        key={topic.topicKey}
+        {...browserCardProps}
+        workspaceHasTopic
+        controlEnabled={false}
+        topic={topic}
+      />,
+    );
   try {
     initializeSession(serverId, client);
     useSessionStore.setState(({ sessions }) => ({
@@ -995,7 +1051,7 @@ it("keeps raw reports in activity while the control snapshot is pending or revok
   const ObservedCard = observedBrowserCard(client, topic);
   renderBrowserCard(<ObservedCard />);
   expect(listControl).toHaveBeenCalledExactlyOnceWith({ ...browserScope, cursor: undefined });
-  expect(view.getByTestId("topic-required-reports-unavailable")).toBeTruthy();
+  expect(view.queryByText("Required report status unavailable")).toBeNull();
   expect(view.queryByTestId("topic-reports-toggle-task:T-100")).toBeNull();
   expect(view.queryByTestId("topic-control-report-coverage")).toBeNull();
   act(() => view.getByTestId("topic-activity-toggle-task:T-100").click());
@@ -1023,7 +1079,7 @@ it("keeps raw reports in activity while the control snapshot is pending or revok
       },
     }),
   );
-  expect(view.queryByTestId("topic-required-reports-unavailable")).toBeNull();
+  expect(view.queryByText("Required report status unavailable")).toBeNull();
   expect(view.getByTestId("topic-control-report-coverage").textContent).toBe(
     "Reports received 1/1",
   );
@@ -1046,7 +1102,7 @@ it("keeps raw reports in activity while the control snapshot is pending or revok
       },
     }),
   );
-  expect(view.getByTestId("topic-required-reports-unavailable")).toBeTruthy();
+  expect(view.queryByText("Required report status unavailable")).toBeNull();
   expect(view.queryByTestId("topic-reports-toggle-task:T-100")).toBeNull();
   expect(view.queryByTestId("topic-control-report-coverage")).toBeNull();
   expect(view.getByTestId("topic-reply-subagent-rep-1")).toBeTruthy();

@@ -1,5 +1,9 @@
 import { MutableDaemonConfigSchema } from "@getpaseo/protocol/messages";
-import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import {
+  DaemonClient,
+  DaemonConnectionError,
+  MainControlAutopilotRequestError,
+} from "@getpaseo/client/internal/daemon-client";
 import { BottomSheetModalProvider } from "@gorhom/bottom-sheet";
 import { PortalProvider } from "@gorhom/portal";
 import {
@@ -11,6 +15,7 @@ import {
   WORKSPACE_ROLE_LABEL,
 } from "@getpaseo/protocol/agent-labels";
 import type {
+  MainControlAutopilotState,
   PendingSubagentInbox,
   ServerInfoStatusPayload,
   TopicThreadEntry,
@@ -71,6 +76,7 @@ import {
   useTopicStreamViewStore,
 } from "@/stores/topic-stream-view-store";
 import { useSessionStore, type Agent, type WorkspaceDescriptor } from "@/stores/session-store";
+import { selectWorkspace } from "@/stores/session-store-hooks/selectors";
 import { collectAllTabs, useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
 import { navigateToWorkspace } from "@/stores/navigation-active-workspace-store";
 import { DEFAULT_CONTENT_MAX_WIDTH } from "@/styles/theme";
@@ -362,9 +368,10 @@ function TopicConversationNavigation({
   return showSpecialist ? <OpenedSpecialistPane>{children}</OpenedSpecialistPane> : children;
 }
 
-function seedRewindWorkspace(
+function seedConversationWorkspace(
   conversation?: "subagent" | "main",
   workspaceKind?: WorkspaceDescriptor["workspaceKind"],
+  legacyWorkspace = false,
 ) {
   if (conversation === "subagent") {
     store.setAgents(serverId, (agents) => {
@@ -379,27 +386,29 @@ function seedRewindWorkspace(
       ]);
     });
   }
-  if (workspaceKind) {
-    store.mergeWorkspaces(serverId, [
-      {
-        id: pane.workspaceId,
-        projectId: "project",
-        projectDisplayName: "Repo",
-        projectRootPath: "/repo",
-        workspaceDirectory: "/repo",
-        projectKind: workspaceKind === "directory" ? "directory" : "git",
-        workspaceKind: workspaceKind,
-        name: "Workspace",
-        createdAt: null,
-        lastUserMessageAt: null,
-        status: "done",
-        statusEnteredAt: null,
-        archivingAt: null,
-        diffStat: null,
-        scripts: [],
-      },
-    ]);
-  }
+  if (conversation && !workspaceKind) return;
+  store.mergeWorkspaces(serverId, [
+    {
+      id: pane.workspaceId,
+      projectId: "project",
+      projectDisplayName: "Repo",
+      projectRootPath: "/repo",
+      workspaceDirectory: "/repo",
+      projectKind: workspaceKind && workspaceKind !== "directory" ? "git" : "directory",
+      workspaceKind: workspaceKind ?? "directory",
+      name: "Workspace",
+      createdAt: null,
+      lastUserMessageAt: null,
+      status: "done",
+      statusEnteredAt: null,
+      archivingAt: null,
+      diffStat: null,
+      scripts: [],
+      ...(legacyWorkspace || conversation
+        ? {}
+        : { topic: { revision: 1, summary: null, hideFromModel: false, mainAgentId: agentId } }),
+    },
+  ]);
 }
 
 function CaptureComposerSession({
@@ -433,31 +442,12 @@ function TestAgentConversationPanel({
   );
 }
 
-async function mountTopicConversation(
-  client: DaemonClient,
-  hasTopics: boolean,
-  width: number,
-  queueWhenRunning = false,
-  additionalTopicItems: StreamItem[] = [],
-  options?: {
-    paneHost?: PaneContextValue["host"];
-    sideChatSourceId?: string;
-    rewindRecovery?: "subagent" | "main";
-    workspaceKind?: WorkspaceDescriptor["workspaceKind"];
-    chatOutline?: boolean;
-    features?: ServerInfoStatusPayload["features"];
-    sameTopicPrompt?: string;
-    captureEditingSession?: (session: ComposerEditingSession) => void;
-    renderOpenedSpecialist?: boolean;
-    jumpStore?: ReturnType<typeof createTopicMessageJumpStore>;
-    renderTodoEditor?: boolean;
-  },
-) {
-  compactTestLayout = width < 600;
-  await page.viewport(width, 760);
-  container.style.width = `${width}px`;
-  container.style.height = "640px";
-  const snapshot: HostRuntimeSnapshot = {
+type CaptureHostConnection = (
+  setStatus: (status: HostRuntimeSnapshot["connectionStatus"]) => void,
+) => void;
+
+function mockConversationHost(client: DaemonClient, capture?: CaptureHostConnection) {
+  let snapshot: HostRuntimeSnapshot = {
     serverId,
     client,
     connectionStatus: "online",
@@ -477,6 +467,49 @@ async function mountTopicConversation(
   vi.spyOn(runtime, "getSnapshot").mockImplementation((id) =>
     id === serverId ? snapshot : getSnapshot(id),
   );
+  if (capture) {
+    const listeners = new Set<() => void>();
+    const subscribe = runtime.subscribe.bind(runtime);
+    vi.spyOn(runtime, "subscribe").mockImplementation((id, listener) => {
+      if (id !== serverId) return subscribe(id, listener);
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    });
+    capture((connectionStatus) => {
+      snapshot = { ...snapshot, connectionStatus };
+      for (const listener of listeners) listener();
+    });
+  }
+}
+
+async function mountTopicConversation(
+  client: DaemonClient,
+  hasTopics: boolean,
+  width: number,
+  queueWhenRunning = false,
+  additionalTopicItems: StreamItem[] = [],
+  options: {
+    paneHost?: PaneContextValue["host"];
+    sideChatSourceId?: string;
+    rewindRecovery?: "subagent" | "main";
+    workspaceKind?: WorkspaceDescriptor["workspaceKind"];
+    chatOutline?: boolean;
+    features?: ServerInfoStatusPayload["features"];
+    sameTopicPrompt?: string;
+    captureEditingSession?: (session: ComposerEditingSession) => void;
+    renderOpenedSpecialist?: boolean;
+    jumpStore?: ReturnType<typeof createTopicMessageJumpStore>;
+    renderTodoEditor?: boolean;
+    legacyWorkspace?: boolean;
+    omitWorkspaceDescriptor?: boolean;
+    captureHostConnection?: CaptureHostConnection;
+  } = {},
+) {
+  compactTestLayout = width < 600;
+  await page.viewport(width, 760);
+  container.style.width = `${width}px`;
+  container.style.height = "640px";
+  mockConversationHost(client, options.captureHostConnection);
   store.initializeSession(serverId, client);
   store.updateSessionServerInfo(serverId, {
     serverId,
@@ -485,20 +518,26 @@ async function mountTopicConversation(
     features: {
       workspaceTopicReadState: true,
       workspaceTopicThreads: true,
-      rewindPendingFiles: Boolean(options?.rewindRecovery),
-      agentTimelinePromptIndex: Boolean(options?.chatOutline),
-      ...options?.features,
+      rewindPendingFiles: Boolean(options.rewindRecovery),
+      agentTimelinePromptIndex: Boolean(options.chatOutline),
+      ...options.features,
     },
   });
   publishAgent(
-    options?.rewindRecovery !== "subagent",
+    options.rewindRecovery !== "subagent",
     undefined,
     false,
     pane.workspaceId,
     queueWhenRunning ? "running" : "idle",
   );
-  seedRewindWorkspace(options?.rewindRecovery, options?.workspaceKind);
-  if (options?.sideChatSourceId) {
+  if (!options.omitWorkspaceDescriptor) {
+    seedConversationWorkspace(
+      options.rewindRecovery,
+      options.workspaceKind,
+      options.legacyWorkspace,
+    );
+  }
+  if (options.sideChatSourceId) {
     const main = useSessionStore.getState().sessions[serverId]!.agents.get(agentId)!;
     store.setAgents(
       serverId,
@@ -521,7 +560,7 @@ async function mountTopicConversation(
     .getState()
     .setViewMode(
       buildTopicAgentKey(serverId, agentId),
-      options?.sideChatSourceId ? "timeline" : "topics",
+      options.sideChatSourceId ? "timeline" : "topics",
     );
   store.applyAgentTimelineResponseState(serverId, agentId, {
     items: [
@@ -530,7 +569,7 @@ async function mountTopicConversation(
             kind: "user_message" as const,
             id,
             messageId: id,
-            text: options?.sameTopicPrompt ?? `Topic ${id}`,
+            text: options.sameTopicPrompt ?? `Topic ${id}`,
             timestamp: new Date("2026-04-20T00:00:00.000Z"),
             timelineCursor: { epoch: "browser-epoch", seq: index - 1 },
           }))
@@ -559,19 +598,19 @@ async function mountTopicConversation(
   settings.setQueryData(APP_SETTINGS_QUERY_KEY, {
     ...DEFAULT_APP_SETTINGS,
     ...(queueWhenRunning ? { sendBehavior: "queue" } : {}),
-    ...(options?.chatOutline ? { chatOutlineEnabled: true } : {}),
+    ...(options.chatOutline ? { chatOutlineEnabled: true } : {}),
   });
   await act(async () =>
     root.render(
       <QueryClientProvider client={settings}>
         <ConversationShell>
-          <TopicMessageJumpProvider store={options?.jumpStore ?? createTopicMessageJumpStore()}>
-            <TopicConversationNavigation showSpecialist={options?.renderOpenedSpecialist}>
-              <ConversationPane paneHost={options?.paneHost}>
-                <TestAgentConversationPanel capture={options?.captureEditingSession} />
+          <TopicMessageJumpProvider store={options.jumpStore ?? createTopicMessageJumpStore()}>
+            <TopicConversationNavigation showSpecialist={options.renderOpenedSpecialist}>
+              <ConversationPane paneHost={options.paneHost}>
+                <TestAgentConversationPanel capture={options.captureEditingSession} />
               </ConversationPane>
             </TopicConversationNavigation>
-            {options?.renderTodoEditor ? <TodoEditorSheet /> : null}
+            {options.renderTodoEditor ? <TodoEditorSheet /> : null}
           </TopicMessageJumpProvider>
         </ConversationShell>
       </QueryClientProvider>,
@@ -580,7 +619,7 @@ async function mountTopicConversation(
   await vi.waitFor(() => {
     expect(
       view.getByTestId(
-        options?.sideChatSourceId || options?.rewindRecovery === "subagent"
+        options.sideChatSourceId || options.rewindRecovery === "subagent"
           ? "assistant-message"
           : "topic-stream-list",
       ),
@@ -1429,6 +1468,7 @@ function mockTopicWriteAccess(
     ReturnType<DaemonClient["subscribeWorkspaceTopicControl"]>["subscribe"]
   >[0];
   const listeners = new Map<string, Listener>();
+  const transportFailures = new Set<(error: DaemonConnectionError) => void>();
   let nextId = 0;
   let revision = 1;
   let currentAccess = initialAccess;
@@ -1447,8 +1487,10 @@ function mockTopicWriteAccess(
         });
     }
   };
-  vi.spyOn(client, "subscribeWorkspaceTopicControl").mockImplementation(() => {
+  vi.spyOn(client, "subscribeWorkspaceTopicControl").mockImplementation((_scope, options) => {
     const subscriptionId = String(++nextId);
+    const onTransportFailure = options?.onTransportFailure;
+    if (onTransportFailure) transportFailures.add(onTransportFailure);
     return {
       subscriptionId,
       ready: new Promise<never>(() => {}),
@@ -1465,7 +1507,9 @@ function mockTopicWriteAccess(
         });
         return () => listeners.delete(subscriptionId);
       },
-      release: async () => {},
+      release: async () => {
+        if (onTransportFailure) transportFailures.delete(onTransportFailure);
+      },
     };
   });
   vi.spyOn(client, "listWorkspaceTopicControl").mockImplementation(async () => ({
@@ -1496,8 +1540,311 @@ function mockTopicWriteAccess(
     requestId: "target",
     result: { status: "denied" },
   });
-  return { accessChange, scope, topicKey };
+  const disconnect = () => {
+    for (const notify of transportFailures) notify(new DaemonConnectionError("connection lost"));
+  };
+  return { accessChange, disconnect, scope, topicKey };
 }
+
+it.each([true, false])(
+  "leaves legacy topic cards local with topic control advertised: %s",
+  async (control) => {
+    const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+    const subscribe = vi.spyOn(client, "subscribeWorkspaceTopicControl");
+    const list = vi.spyOn(client, "listWorkspaceTopicControl");
+    const readAutopilot = vi.spyOn(client, "getMainControlAutopilot");
+    await mountTopicConversation(client, true, 1000, false, [], {
+      legacyWorkspace: true,
+      features: {
+        topicWorkbenchV1: true,
+        mainControlAuxiliaryModel: true,
+        workspaceTopicControlV1: control,
+        mainControlAutopilot: true,
+      },
+    });
+    await expect.element(page.getByTestId("topic-thread-card-msg:a")).toBeVisible();
+    await expect.element(page.getByTestId("topic-thread-card-msg:b")).toBeVisible();
+    expect(subscribe).not.toHaveBeenCalled();
+    expect(list).not.toHaveBeenCalled();
+    expect(readAutopilot).not.toHaveBeenCalled();
+    expect(view.queryByTestId("workspace-autopilot")).toBeNull();
+    expect(view.queryAllByTestId("topic-autopilot")).toHaveLength(0);
+    for (const label of [
+      "topicWorkbench.control.updateHost",
+      "topicWorkbench.control.reportStatusUnavailable",
+      "mainControlAutopilot.readError",
+      "mainControlAutopilot.offline",
+    ] as const) {
+      expect(view.queryByText(i18n.t(label))).toBeNull();
+    }
+  },
+);
+
+it.each(["loading", "missing", "denied", "transport"] as const)(
+  "shows a single report warning only for topic snapshot transport failure (%s)",
+  async (outcome) => {
+    const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+    const { scope } = mockTopicWriteAccess(client, "write");
+    const list = vi.mocked(client.listWorkspaceTopicControl);
+    if (outcome === "loading") list.mockReturnValue(new Promise<never>(() => {}));
+    if (outcome === "missing")
+      list.mockResolvedValue({
+        requestId: "list",
+        result: {
+          status: "ok",
+          snapshot: { ...scope, snapshotEpoch: "epoch", revision: 1, nextCursor: null, topics: [] },
+        },
+      });
+    if (outcome === "denied")
+      list.mockResolvedValue({ requestId: "list", result: { status: "denied" } });
+    if (outcome === "transport")
+      list.mockRejectedValue(new DaemonConnectionError("connection lost"));
+    await mountTopicConversation(client, true, 1000, false, [], {
+      features: { workspaceTopicControlV1: true },
+    });
+    await expect.element(page.getByTestId("topic-thread-card-msg:b")).toBeVisible();
+    expect(list).toHaveBeenCalled();
+    if (outcome === "transport")
+      await expect.element(page.getByTestId("topic-control-transport-error")).toBeVisible();
+    expect(
+      view.queryAllByText(i18n.t("topicWorkbench.control.reportStatusUnavailable")),
+    ).toHaveLength(outcome === "transport" ? 1 : 0);
+  },
+);
+
+it.each([
+  [
+    new MainControlAutopilotRequestError("no provider", "main_control_unsupported"),
+    "当前提供方或模式不支持自动推进。",
+  ],
+  [new MainControlAutopilotRequestError("legacy host rejection"), "暂时无法使用自动推进。"],
+  [
+    new MainControlAutopilotRequestError("write revoked", "access_denied"),
+    "你没有管理自动推进的权限。",
+  ],
+  [new DaemonConnectionError("connection lost"), "未能确认更改，请检查连接后重试。"],
+] as const)(
+  "shows the correct Chinese feedback for an autopilot update rejection (%s)",
+  async (failure, label) => {
+    await i18n.changeLanguage("zh-CN");
+    const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+    mockTopicWriteAccess(client, "write");
+    vi.spyOn(client, "onMainControlAutopilotChanged").mockReturnValue(() => {});
+    const read = vi.spyOn(client, "getMainControlAutopilot").mockResolvedValue({
+      workspaceId: pane.workspaceId,
+      status: "off",
+      supported: true,
+    });
+    const update = vi.spyOn(client, "updateMainControlAutopilot").mockRejectedValue(failure);
+    await mountTopicConversation(client, true, 1000, false, [], {
+      features: { mainControlAutopilot: true, workspaceTopicControlV1: true },
+    });
+    const toolbar = page.getByTestId("workspace-autopilot");
+    await toolbar.getByRole("switch").click();
+    await expect.element(toolbar.getByText(label, { exact: true })).toBeVisible();
+    expect(read.mock.calls).toEqual([[{ workspaceId: pane.workspaceId }]]);
+    expect(update).toHaveBeenCalledExactlyOnceWith({
+      workspaceId: pane.workspaceId,
+      action: "enable",
+    });
+    const connectionLabels = view.queryAllByText(i18n.t("mainControlAutopilot.updateError"));
+    expect(connectionLabels).toHaveLength(failure instanceof DaemonConnectionError ? 1 : 0);
+    if (failure instanceof MainControlAutopilotRequestError && failure.reason === "access_denied") {
+      await expect.element(toolbar.getByRole("switch")).not.toBeInTheDocument();
+    }
+  },
+);
+
+it("keeps a disconnected report warning until a replacement snapshot finishes", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const { accessChange, disconnect, scope } = mockTopicWriteAccess(client, "write");
+  const list = vi.mocked(client.listWorkspaceTopicControl);
+  let setStatus = (_status: HostRuntimeSnapshot["connectionStatus"]) => {};
+  await mountTopicConversation(client, true, 1000, false, [], {
+    features: { workspaceTopicControlV1: true },
+    captureHostConnection: (set) => {
+      setStatus = set;
+    },
+  });
+  await expect.element(page.getByTestId("topic-thread-card-msg:b")).toBeVisible();
+  expect(view.queryByTestId("topic-control-transport-error")).toBeNull();
+  act(() => {
+    disconnect();
+    setStatus("offline");
+  });
+  const warning = page.getByTestId("topic-control-transport-error");
+  await expect.element(warning).toBeVisible();
+  expect(view.queryAllByTestId("topic-control-transport-error")).toHaveLength(1);
+
+  const replacement =
+    Promise.withResolvers<Awaited<ReturnType<typeof client.listWorkspaceTopicControl>>>();
+  list.mockReturnValueOnce(replacement.promise);
+  act(() => {
+    setStatus("online");
+    accessChange("write", true);
+  });
+  await expect.element(warning).toBeVisible();
+  expect(view.queryAllByTestId("topic-control-transport-error")).toHaveLength(1);
+  await act(async () =>
+    replacement.resolve({
+      requestId: "recovered",
+      result: {
+        status: "ok",
+        snapshot: { ...scope, snapshotEpoch: "epoch", revision: 2, nextCursor: null, topics: [] },
+      },
+    }),
+  );
+  await expect.element(warning).not.toBeInTheDocument();
+});
+
+it("prepares Main Control only with write access and starts only after support is confirmed", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const { accessChange } = mockTopicWriteAccess(client, "read_only");
+  const scope = { workspaceId: pane.workspaceId };
+  vi.spyOn(client, "onMainControlAutopilotChanged").mockReturnValue(() => {});
+  vi.spyOn(client, "getMainControlAutopilot").mockResolvedValue({
+    ...scope,
+    status: "off",
+    supported: false,
+    canPrepare: true,
+    unavailableReason: "main_control_unavailable",
+  });
+  const update = vi
+    .spyOn(client, "updateMainControlAutopilot")
+    .mockResolvedValueOnce({ ...scope, status: "off", supported: true })
+    .mockResolvedValueOnce({ ...scope, status: "active", supported: true });
+  await mountTopicConversation(client, true, 1000, false, [], {
+    features: { mainControlAutopilot: true, workspaceTopicControlV1: true },
+  });
+  const toolbar = page.getByTestId("workspace-autopilot");
+  const prepare = toolbar.getByRole("button", { name: i18n.t("mainControlAutopilot.prepare") });
+  await expect
+    .element(toolbar.getByText(i18n.t("mainControlAutopilot.mainControlUnavailable")))
+    .toBeVisible();
+  await expect.element(prepare).not.toBeInTheDocument();
+  await expect.element(toolbar.getByRole("switch")).not.toBeInTheDocument();
+  act(() => accessChange("write"));
+  await prepare.click();
+  expect(update.mock.calls).toEqual([[{ ...scope, action: "prepare" }]]);
+  await toolbar.getByRole("switch").click();
+  expect(update.mock.calls).toEqual([
+    [{ ...scope, action: "prepare" }],
+    [{ ...scope, action: "enable" }],
+  ]);
+  act(() => accessChange("read_only"));
+  await expect.element(toolbar.getByRole("switch")).not.toBeInTheDocument();
+  await expect
+    .element(toolbar.getByRole("button", { name: i18n.t("mainControlAutopilot.pause") }))
+    .not.toBeInTheDocument();
+});
+
+it("pauses and retries an independent historical topic from the panel after snapshot details are lost", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const { accessChange } = mockTopicWriteAccess(client, "write");
+  const scope = { workspaceId: pane.workspaceId };
+  const topicKey = "task:outside-visible-cards";
+  const topicScope = { ...scope, topicKey };
+  const rootKey = "msg:outside-visible-cards";
+  const unknownKeys = ["task:missing-one", "task:missing-two"];
+  let keys = [topicKey, rootKey, ...unknownKeys];
+  const date = "2026-04-20T00:00:00.000Z";
+  vi.spyOn(client, "listWorkspaceTasks").mockResolvedValue([
+    {
+      taskId: "outside-visible-cards",
+      title: "Prepare the historical rollout",
+      status: "in_progress",
+      tier: "T1",
+      participants: [],
+      createdAt: date,
+      updatedAt: date,
+    },
+  ]);
+  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+    ...scope,
+    requestId: "historical-topics",
+    entries: [],
+    error: null,
+    anchors: [
+      {
+        ...scope,
+        mainAgentId: agentId,
+        topicKey: rootKey,
+        rootMessageId: "outside-visible-cards",
+        rootPromptText: "Review the older deployment",
+        createdAt: date,
+        updatedAt: date,
+      },
+    ],
+  });
+  let topicState: MainControlAutopilotState = { ...topicScope, status: "active", supported: false };
+  let publish = (_state: MainControlAutopilotState) => {};
+  vi.spyOn(client, "onMainControlAutopilotChanged").mockImplementation((listener) => {
+    publish = listener;
+    return () => {};
+  });
+  const firstRead = Promise.withResolvers<MainControlAutopilotState>();
+  const get = vi
+    .spyOn(client, "getMainControlAutopilot")
+    .mockImplementationOnce(() => firstRead.promise)
+    .mockImplementation(async ({ topicKey: requested }) => {
+      if (requested === topicKey) return topicState;
+      if (requested) return { ...scope, topicKey: requested, status: "active", supported: false };
+      return { ...scope, status: "off", supported: false, topicStopKeys: keys };
+    });
+  const update = vi.spyOn(client, "updateMainControlAutopilot").mockImplementation(async () => {
+    if (!topicState.pausePending) {
+      topicState = { ...topicState, pausePending: true };
+      publish({ ...topicState, topicStopKeys: keys });
+      throw new DaemonConnectionError("pause not confirmed");
+    }
+    keys = keys.filter((key) => key !== topicKey);
+    topicState = { ...topicState, status: "paused", pausePending: false };
+    publish({ ...topicState, topicStopKeys: keys });
+    return topicState;
+  });
+  await mountTopicConversation(client, true, 1000, false, [], {
+    features: { mainControlAutopilot: true, workspaceTopicControlV1: true },
+  });
+  await expect.poll(() => get.mock.calls).toEqual([[scope]]);
+  act(() => publish({ ...topicState, topicStopKeys: keys }));
+  await act(async () =>
+    firstRead.resolve({ ...scope, status: "off", supported: false, topicStopKeys: [] }),
+  );
+  const menu = page.getByTestId("autopilot-topic-stops");
+  await expect.element(menu).toBeVisible();
+  expect(get).not.toHaveBeenCalledWith(topicScope);
+  // Keep the acknowledged write grant while the topic controls are reloading.
+  vi.mocked(client.listWorkspaceTopicControl).mockReturnValue(new Promise<never>(() => {}));
+  act(() => accessChange("write", true));
+  await menu.click();
+  const stop = page.getByTestId(`autopilot-topic-stop-${topicKey}`);
+  await expect.element(stop.getByText("Prepare the historical rollout")).toBeVisible();
+  await expect
+    .element(
+      page.getByTestId(`autopilot-topic-stop-${rootKey}`).getByText("Review the older deployment"),
+    )
+    .toBeVisible();
+  for (const [index, key] of unknownKeys.entries()) {
+    await expect
+      .element(
+        page.getByTestId(`autopilot-topic-stop-${key}`).getByText(`Untitled topic ${index + 3}`),
+      )
+      .toBeVisible();
+  }
+  await stop.getByRole("button", { name: i18n.t("mainControlAutopilot.pause") }).click();
+  const retry = stop.getByRole("button", { name: i18n.t("mainControlAutopilot.retryPause") });
+  await expect.element(retry).toBeVisible();
+  act(() => accessChange("read_only"));
+  await expect.element(retry).not.toBeInTheDocument();
+  act(() => accessChange("write"));
+  await retry.click();
+  expect(update.mock.calls).toEqual([
+    [{ ...topicScope, action: "pause" }],
+    [{ ...topicScope, action: "pause" }],
+  ]);
+  await expect.element(stop).not.toBeInTheDocument();
+  await expect.element(menu).toHaveTextContent("Topics to stop (3)");
+});
 
 function addRouteSpecialists(ids: readonly string[]) {
   const main = useSessionStore.getState().sessions[serverId]!.agents.get(agentId)!;
@@ -3341,6 +3688,62 @@ it("sends queued topic A and an ordinary message to their own targets while B is
     ),
   );
   expect(reply).toHaveBeenCalledTimes(1);
+});
+
+it("sends a queued topic reply before its workspace descriptor loads", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  vi.spyOn(client, "supportsWorkspaceTopicControl").mockReturnValue(true);
+  const subscribe = vi.spyOn(client, "subscribeWorkspaceTopicControl");
+  const sendOrdinary = vi.spyOn(client, "sendAgentMessage").mockResolvedValue({});
+  const reply = vi.spyOn(client, "replyWorkspaceTopic").mockResolvedValue({
+    requestId: "request",
+    workspaceId: pane.workspaceId,
+    topicKey: "msg:a",
+    routedTo: "main",
+    targetAgentId: agentId,
+    entry: null,
+    error: null,
+  });
+  await mountTopicConversation(client, true, 390, true, [], {
+    omitWorkspaceDescriptor: true,
+    features: { workspaceTopicControlV1: true },
+  });
+  await userEvent.click(page.getByTestId("topic-inline-reply-compact-msg:a"));
+  await page.getByRole("textbox").fill("Send before workspace metadata arrives");
+  await userEvent.click(page.getByRole("button", { name: "Queue message", exact: true }));
+
+  const snapshot = useSessionStore.getState();
+  expect(selectWorkspace(snapshot, serverId, pane.workspaceId)).toBeNull();
+  const queued = snapshot.sessions[serverId]?.queuedMessages.get(agentId);
+  expect(queued).toEqual([
+    expect.objectContaining({
+      topicReply: expect.objectContaining({
+        workspaceId: pane.workspaceId,
+        clientMessageId: expect.any(String),
+        target: expect.objectContaining({ topicKey: "msg:a", rootMessageId: "a" }),
+      }),
+    }),
+  ]);
+  expect(reply).not.toHaveBeenCalled();
+
+  await userEvent.click(page.getByRole("button", { name: "Send queued message now" }));
+  await vi.waitFor(() =>
+    expect(reply).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        workspaceId: pane.workspaceId,
+        topicKey: "msg:a",
+        rootMessageId: "a",
+        text: "Send before workspace metadata arrives",
+        clientMessageId: queued?.[0]?.topicReply?.clientMessageId,
+      }),
+    ),
+  );
+  await expect
+    .element(page.getByRole("button", { name: "Send queued message now" }))
+    .not.toBeInTheDocument();
+  expect(selectWorkspace(useSessionStore.getState(), serverId, pane.workspaceId)).toBeNull();
+  expect(subscribe).not.toHaveBeenCalled();
+  expect(sendOrdinary).not.toHaveBeenCalled();
 });
 
 it.each(["the historical report", "the composer"])(

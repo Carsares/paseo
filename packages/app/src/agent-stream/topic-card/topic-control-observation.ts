@@ -1,5 +1,5 @@
 import { sameTopicTurn } from "./topic-control-actions";
-import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { DaemonConnectionError, type DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { TopicControlSnapshot, TopicControlView } from "@getpaseo/protocol/topic-control";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 
@@ -30,6 +30,7 @@ export interface TopicControlObservation {
   access: Access;
   pending: ReadonlySet<string>;
   signal: AbortSignal;
+  transportFailed?: true;
   isCurrentTopic?: (topicKey: string) => boolean;
   watchUnlocatedPermission?: WatchUnlocatedPermission;
 }
@@ -75,7 +76,6 @@ export function observeTopicControl(
   scope: Scope,
   publish: (observation: TopicControlObservation) => void,
 ) {
-  const subscription = client.subscribeWorkspaceTopicControl(scope);
   let current: (Watermark & { subscriptionId: string }) | null = null;
   let access: Access = "none";
   let stopped = false;
@@ -91,6 +91,7 @@ export function observeTopicControl(
   }>();
   let permissionsPending = false;
   let listedRevision: number | undefined;
+  let transportFailed = false;
 
   const hasUnlocatedPermission = (key: string) =>
     unlocatedPermissions.some((permission) => originalPermissionKey(permission) === key) &&
@@ -121,6 +122,7 @@ export function observeTopicControl(
         access,
         pending: new Set(pending),
         signal,
+        ...(transportFailed ? { transportFailed: true } : {}),
         isCurrentTopic: (topicKey) =>
           !signal.aborted && Boolean(topics?.has(topicKey)) && !pending.has(topicKey),
         watchUnlocatedPermission,
@@ -142,6 +144,15 @@ export function observeTopicControl(
     pending.clear();
     emit();
   };
+  const transportFailure = (_error: DaemonConnectionError) => {
+    if (stopped) return;
+    transportFailed = true;
+    current = null;
+    reset("none");
+  };
+  const subscription = client.subscribeWorkspaceTopicControl(scope, {
+    onTransportFailure: transportFailure,
+  });
 
   const refresh = (expected: Watermark) => {
     if (access === "none") return;
@@ -166,6 +177,7 @@ export function observeTopicControl(
             break;
           }
           if (result.status !== "ok") {
+            transportFailed = false;
             reset("none");
             return;
           }
@@ -196,6 +208,7 @@ export function observeTopicControl(
             unlocatedPermissions = [...nextUnlocated.values()];
             permissionsPending = false;
             pending.clear();
+            transportFailed = false;
             emit();
             return;
           }
@@ -203,17 +216,26 @@ export function observeTopicControl(
           visited.add(cursor);
         } while (cursor);
       }
-      if (!signal.aborted) reset("none");
-    })().catch(() => {
-      if (!signal.aborted) reset("none");
+      if (!signal.aborted) reset(access);
+    })().catch((error: unknown) => {
+      if (signal.aborted) return;
+      if (error instanceof DaemonConnectionError) {
+        // The snapshot RPC can time out while the subscription is still valid.
+        transportFailed = true;
+        reset(access);
+      } else {
+        reset("none");
+      }
     });
   };
 
   const updateAccess = (change: unknown, expected: Watermark) => {
     const next = readAccessChange(change);
     // Recovery from no read access needs a new SDK acknowledgement.
-    if (next === "none") reset("none");
-    else if (next && access !== "none" && next !== access) {
+    if (next === "none") {
+      transportFailed = false;
+      reset("none");
+    } else if (next && access !== "none" && next !== access) {
       reset(next);
       refresh(expected);
     }
@@ -266,12 +288,18 @@ export function observeTopicControl(
       emit();
       refresh(current);
     },
-    error() {
+    error(error) {
       if (stopped) return;
+      if (error instanceof DaemonConnectionError) {
+        transportFailure(error);
+        return;
+      }
       current = null;
+      transportFailed = false;
       reset("none");
     },
   });
+  void subscription.ready.catch(() => {});
 
   function stopIfUnused() {
     if (stopped || paneObserving || permissionWatchers.size) return;

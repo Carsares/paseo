@@ -35,6 +35,7 @@ import { AgentLimitRecovery } from "./agent-limit-recovery";
 import { PendingSubagentInboxBar } from "./agent-panel-inbox";
 import {
   compactTopicReplyDraftKey,
+  TopicControlTransportNotice,
   TopicStreamList,
 } from "@/agent-stream/topic-card/topic-stream-list";
 import {
@@ -99,7 +100,9 @@ import { ArchivedAgentCallout } from "@/components/archived-agent-callout";
 import { ComposerDock } from "@/composer/dock";
 import { FileDropZone } from "@/components/file-drop/file-drop-zone";
 import { useRetainedPanelActive } from "@/components/retained-panel";
+import { useAppVisible } from "@/hooks/use-app-visible";
 import { MainControlAutopilot } from "@/panels/main-control-autopilot";
+import { selectWorkspace } from "@/stores/session-store-hooks/selectors";
 import { RetainedChatContent } from "./retained-chat-content";
 import { Composer } from "@/composer";
 import type { ComposerReplyContext } from "@/composer/quote-card";
@@ -842,18 +845,37 @@ function MainControlToolbar({
   workspaceId,
   agentId,
   enabled,
+  workspaceHasTopic,
+  topicControl,
+  useTopicCards,
 }: {
   serverId: string;
   workspaceId: string;
   agentId: string;
   enabled: boolean;
+  workspaceHasTopic: boolean;
+  topicControl: ReturnType<typeof useMainTopicControl>;
+  useTopicCards: boolean;
 }) {
   const active = useRetainedPanelActive();
   const compact = useIsCompactFormFactor();
   if (!enabled || !active) return null;
   return (
     <>
-      <MainControlAutopilot serverId={serverId} workspaceId={workspaceId} />
+      {workspaceHasTopic ? (
+        <MainControlAutopilot
+          serverId={serverId}
+          workspaceId={workspaceId}
+          mainAgentId={agentId}
+          controlAuthority={topicControl.authority}
+        />
+      ) : null}
+      {!useTopicCards ? (
+        <TopicControlTransportNotice
+          observation={topicControl.observation.view}
+          refresh={topicControl.observation.refresh}
+        />
+      ) : null}
       <PaneContentToolbar testID="topic-stream-top-bar">
         <TopicStreamModeControl
           serverId={serverId}
@@ -1328,6 +1350,9 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       ? agent.id
       : null;
   });
+  const workspaceHasTopic = useSessionStore((state) =>
+    Boolean(selectWorkspace(state, serverId, workspaceId)?.topic),
+  );
   const composerEditingSession = useComposerEditingSession("chat");
   const isComposerFullscreen = useComposerFullscreen(composerEditingSession);
   const hasActiveComposer = !agentState.archivedAt && !isArchivingCurrentAgent;
@@ -1426,6 +1451,11 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       showHistorySyncError,
     });
   const useTopicCards = useTopicStreamMode(serverId, agentId) === "topics" && isMainControlStream;
+  const topicControl = useMainTopicControl(serverId, workspaceId, agentId, {
+    workspaceHasTopic,
+    isMainControlStream,
+    useTopicCards,
+  });
   const [claimedTopicDecisionIds, setClaimedTopicDecisionIds] = useState<readonly string[]>([]);
   const updateClaimedTopicDecisions = useCallback((ids: readonly string[]) => {
     setClaimedTopicDecisionIds((previous) => (sameDecisionIds(previous, ids) ? previous : ids));
@@ -1467,6 +1497,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
         agentInputDraft={agentInputDraft}
         editingSession={composerEditingSession}
         hidePendingInboxBar={useTopicCards}
+        workspaceHasTopic={workspaceHasTopic}
         onAttentionInputFocus={onAttentionInputFocus}
         onAttentionPromptSend={onAttentionPromptSend}
         onComposerHeightChange={handleComposerHeightChange}
@@ -1597,6 +1628,9 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       {showsComposer ? null : <SheetAgentFacts serverId={serverId} agentId={agentId} />}
       <MainControlToolbar
         enabled={isMainControlStream}
+        workspaceHasTopic={workspaceHasTopic}
+        topicControl={topicControl}
+        useTopicCards={useTopicCards}
         serverId={serverId}
         workspaceId={workspaceId}
         agentId={agentId}
@@ -1605,6 +1639,8 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
         <AgentStreamSection
           isSubagent={isSubagent}
           useTopicCards={useTopicCards}
+          workspaceHasTopic={workspaceHasTopic}
+          topicControl={topicControl.observation}
           canOpenTimelineTopic={isMainControlStream}
           isPaneFocused={isPaneFocused}
           workspaceId={workspaceId}
@@ -2048,9 +2084,36 @@ function OriginalPermissionSheet({
   );
 }
 
+function useMainTopicControl(
+  serverId: string,
+  workspaceId: string,
+  agentId: string,
+  {
+    workspaceHasTopic,
+    isMainControlStream,
+    useTopicCards,
+  }: { workspaceHasTopic: boolean; isMainControlStream: boolean; useTopicCards: boolean },
+) {
+  const client = useHostRuntimeClient(serverId);
+  const supported = useHostFeature(serverId, "workspaceTopicControlV1");
+  const supportsAutopilot = useHostFeature(serverId, "mainControlAutopilot");
+  const active = useRetainedPanelActive();
+  const appVisible = useAppVisible();
+  const enabled = workspaceHasTopic && isMainControlStream && (useTopicCards || supportsAutopilot);
+  const observation = useTopicControlObservation(
+    client,
+    workspaceId,
+    agentId,
+    enabled && supported && active && appVisible,
+  );
+  return { observation, authority: supported ? observation.view : undefined };
+}
+
 const AgentStreamSection = memo(function AgentStreamSection({
   isSubagent,
   useTopicCards = false,
+  workspaceHasTopic,
+  topicControl,
   canOpenTimelineTopic = false,
   isPaneFocused = true,
   workspaceId = "",
@@ -2075,6 +2138,8 @@ const AgentStreamSection = memo(function AgentStreamSection({
 }: {
   isSubagent: boolean;
   useTopicCards?: boolean;
+  workspaceHasTopic: boolean;
+  topicControl: ReturnType<typeof useTopicControlObservation>;
   canOpenTimelineTopic?: boolean;
   isPaneFocused?: boolean;
   workspaceId?: string;
@@ -2196,6 +2261,8 @@ const AgentStreamSection = memo(function AgentStreamSection({
         <TopicStreamList
           serverId={serverId}
           workspaceId={workspaceId}
+          workspaceHasTopic={workspaceHasTopic}
+          topicControl={topicControl}
           mainAgentId={agent.id}
           streamItems={streamItems}
           streamHead={streamHeadRaw ?? EMPTY_STREAM_ITEMS}
@@ -2290,6 +2357,7 @@ const AgentComposerSection = memo(function AgentComposerSection({
   agentInputDraft,
   editingSession,
   hidePendingInboxBar = false,
+  workspaceHasTopic,
   onAttentionInputFocus,
   onAttentionPromptSend,
   onComposerHeightChange,
@@ -2306,6 +2374,7 @@ const AgentComposerSection = memo(function AgentComposerSection({
   agentInputDraft: AgentInputDraft;
   editingSession: ComposerEditingSession;
   hidePendingInboxBar?: boolean;
+  workspaceHasTopic: boolean;
   onAttentionInputFocus: () => void;
   onAttentionPromptSend: () => void;
   onComposerHeightChange: (height: number) => void;
@@ -2332,6 +2401,7 @@ const AgentComposerSection = memo(function AgentComposerSection({
       agentInputDraft={agentInputDraft}
       editingSession={editingSession}
       hidePendingInboxBar={hidePendingInboxBar}
+      workspaceHasTopic={workspaceHasTopic}
       onAttentionInputFocus={onAttentionInputFocus}
       onAttentionPromptSend={onAttentionPromptSend}
       onComposerHeightChange={onComposerHeightChange}
@@ -2350,6 +2420,7 @@ function ActiveAgentComposer({
   agentInputDraft,
   editingSession,
   hidePendingInboxBar = false,
+  workspaceHasTopic,
   onAttentionInputFocus,
   onAttentionPromptSend,
   onComposerHeightChange,
@@ -2364,6 +2435,7 @@ function ActiveAgentComposer({
   agentInputDraft: AgentInputDraft;
   editingSession: ComposerEditingSession;
   hidePendingInboxBar?: boolean;
+  workspaceHasTopic: boolean;
   onAttentionInputFocus: () => void;
   onAttentionPromptSend: () => void;
   onComposerHeightChange: (height: number) => void;
@@ -2500,6 +2572,7 @@ function ActiveAgentComposer({
   } = useActiveTopicComposer({
     serverId,
     workspaceId,
+    workspaceHasTopic,
     agentId,
     agentInputDraft,
     onErrorToast,
@@ -2510,6 +2583,7 @@ function ActiveAgentComposer({
     workspaceId,
     agentId,
     isCurrentAgentTab && isPaneFocused && !activeReplyTopic,
+    workspaceHasTopic,
   );
   const DraftComposer = topicDraftKey ? ScopedTopicDraftComposer : Composer;
 
@@ -2585,6 +2659,7 @@ function useMainControlRouteScope(
   workspaceId: string,
   agentId: string,
   active: boolean,
+  workspaceHasTopic: boolean,
 ): MainControlRouteScope | undefined {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -2606,7 +2681,12 @@ function useMainControlRouteScope(
   const client = useHostRuntimeClient(serverId);
   const online = useHostRuntimeIsConnected(serverId);
   const observe =
-    main && online && supportsAuxiliaryModel && supportsTopicThreads && supportsTopicControl;
+    workspaceHasTopic &&
+    main &&
+    online &&
+    supportsAuxiliaryModel &&
+    supportsTopicThreads &&
+    supportsTopicControl;
   const { view } = useTopicControlObservation(client, workspaceId, agentId, observe);
   const { query: tasksQuery } = useWorkspaceTasks(serverId, workspaceId, observe);
   const topicAgentKey = buildTopicAgentKey(serverId, agentId);
@@ -2980,11 +3060,10 @@ function resolveVisibleReplyDraftKey(serverId: string, workspaceId: string, agen
     return resolveReplyComposerDraftKey({ serverId, workspaceId, agentId, target });
   }
   const bindings = visibleTopicDrafts.get(JSON.stringify([serverId, workspaceId, agentId]));
-  const supportsTopicControl = selectHostFeature(
-    useSessionStore.getState(),
-    serverId,
-    "workspaceTopicControlV1",
-  );
+  const session = useSessionStore.getState();
+  const supportsTopicControl =
+    Boolean(selectWorkspace(session, serverId, workspaceId)?.topic) &&
+    selectHostFeature(session, serverId, "workspaceTopicControlV1");
   const delegationId = supportsTopicControl
     ? state.explicitControlRecipientByTopic[
         buildTopicControlSelectionKey({
@@ -3052,17 +3131,20 @@ function isCheckingTopicWriteAccess(
 function useTopicComposerAuthority({
   serverId,
   workspaceId,
+  workspaceHasTopic,
   agentId,
   controlTarget,
   hasRecoveredDrafts,
 }: {
   serverId: string;
   workspaceId: string;
+  workspaceHasTopic: boolean;
   agentId: string;
   controlTarget: ActiveTopicReplyTarget | null;
   hasRecoveredDrafts: boolean;
 }) {
-  const supportsTopicControl = useHostFeature(serverId, "workspaceTopicControlV1");
+  const supportsTopicControl =
+    useHostFeature(serverId, "workspaceTopicControlV1") && workspaceHasTopic;
   const topicControlClient = useHostRuntimeClient(serverId);
   const topicControlOnline = useHostRuntimeIsConnected(serverId);
   const controlTopicKey = controlTarget?.topicKey;
@@ -3347,6 +3429,7 @@ function compactTopicSubmitBlockReason({
 function useActiveTopicComposer({
   serverId,
   workspaceId,
+  workspaceHasTopic,
   agentId,
   agentInputDraft,
   onErrorToast,
@@ -3354,6 +3437,7 @@ function useActiveTopicComposer({
 }: {
   serverId: string;
   workspaceId: string;
+  workspaceHasTopic: boolean;
   agentId: string;
   agentInputDraft: AgentInputDraft;
   onErrorToast?: (message: string) => void;
@@ -3380,6 +3464,7 @@ function useActiveTopicComposer({
   } = useTopicComposerAuthority({
     serverId,
     workspaceId,
+    workspaceHasTopic,
     agentId,
     controlTarget: activeReplyTopic,
     hasRecoveredDrafts: Boolean(recoveredTopicDecisions?.length),

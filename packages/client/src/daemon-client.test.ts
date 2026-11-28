@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   DaemonClient,
   DaemonConnectionError,
+  MainControlAutopilotRequestError,
   supportsUsageReports,
   type DaemonClientTrace,
   type CreateAgentRequestOptions,
@@ -2753,6 +2754,142 @@ test.each([false, true])(
     await clearing;
   },
 );
+
+test("autopilot distinguishes business refusals on old and new daemons from transport errors", async () => {
+  const transport = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "autopilot-error-test",
+    reconnect: { enabled: false },
+    transportFactory: () => transport.transport,
+  });
+  clients.push(client);
+  const connected = client.connect();
+  transport.triggerOpen({ features: { mainControlAutopilot: true } });
+  await connected;
+  const scope = { workspaceId: "workspace-1", topicKey: "task:task-1" };
+  const legacy = client.getMainControlAutopilot(scope).catch((err: unknown) => err);
+  const get = parseSentFrame(transport.sent.at(-1));
+  expect(get).toMatchObject({ ...scope, type: "main_control.get_autopilot.request" });
+  transport.triggerMessage(
+    wrapSessionMessage({
+      type: "main_control.get_autopilot.response",
+      payload: { requestId: get.requestId, state: null, error: "Old rejection" },
+    }),
+  );
+  expect(await legacy).toBeInstanceOf(MainControlAutopilotRequestError);
+  expect(await legacy).toMatchObject({ reason: undefined, message: "Old rejection" });
+
+  const structured = client
+    .updateMainControlAutopilot({ ...scope, action: "enable" })
+    .catch((err: unknown) => err);
+  const update = parseSentFrame(transport.sent.at(-1));
+  expect(update).toMatchObject({
+    ...scope,
+    type: "main_control.update_autopilot.request",
+    action: "enable",
+  });
+  transport.triggerMessage(
+    wrapSessionMessage({
+      type: "main_control.update_autopilot.response",
+      payload: {
+        requestId: update.requestId,
+        state: null,
+        error: "Provider rejected autopilot",
+        unavailableReason: "main_control_unsupported",
+      },
+    }),
+  );
+  expect(await structured).toBeInstanceOf(MainControlAutopilotRequestError);
+  expect(await structured).toMatchObject({
+    reason: "main_control_unsupported",
+    message: "Provider rejected autopilot",
+  });
+
+  for (const request of [
+    () => client.getMainControlAutopilot(scope),
+    () => client.updateMainControlAutopilot({ ...scope, action: "enable" }),
+  ]) {
+    const result = request().catch((error: unknown) => error);
+    const wire = parseSentFrame(transport.sent.at(-1));
+    transport.triggerMessage(
+      wrapSessionMessage({
+        type: "rpc_error",
+        payload: {
+          requestId: wire.requestId,
+          requestType: wire.type,
+          code: "access_denied",
+          error: "Workspace access revoked",
+        },
+      }),
+    );
+    expect(await result).toBeInstanceOf(MainControlAutopilotRequestError);
+    expect(await result).toMatchObject({
+      reason: "access_denied",
+      message: "Workspace access revoked",
+    });
+  }
+
+  const unrelated = client.getMainControlAutopilot(scope).catch((error: unknown) => error);
+  const unknownRequest = parseSentFrame(transport.sent.at(-1));
+  transport.triggerMessage(
+    wrapSessionMessage({
+      type: "rpc_error",
+      payload: {
+        requestId: unknownRequest.requestId,
+        code: "invalid_request",
+        error: "Bad request",
+      },
+    }),
+  );
+  expect(await unrelated).toMatchObject({ name: "DaemonRpcError", code: "invalid_request" });
+
+  const disconnected = client.getMainControlAutopilot(scope).catch((err: unknown) => err);
+  transport.triggerClose();
+  expect(await disconnected).toBeInstanceOf(DaemonConnectionError);
+});
+
+test("autopilot prepares through the existing update request after an advertised state", async () => {
+  const transport = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "autopilot-prepare-test",
+    reconnect: { enabled: false },
+    transportFactory: () => transport.transport,
+  });
+  clients.push(client);
+  const connected = client.connect();
+  transport.triggerOpen({ features: { mainControlAutopilot: true } });
+  await connected;
+
+  const scope = { workspaceId: "workspace-1" };
+  const state = { ...scope, status: "off", canPrepare: true, topicStopKeys: ["task:stop"] };
+  const read = client.getMainControlAutopilot(scope);
+  const get = parseSentFrame(transport.sent.at(-1));
+  transport.triggerMessage(
+    wrapSessionMessage({
+      type: "main_control.get_autopilot.response",
+      payload: { requestId: get.requestId, state, error: null },
+    }),
+  );
+  await expect(read).resolves.toEqual(state);
+
+  const prepare = client.updateMainControlAutopilot({ ...scope, action: "prepare" });
+  const update = parseSentFrame(transport.sent.at(-1));
+  expect(update).toMatchObject({
+    ...scope,
+    type: "main_control.update_autopilot.request",
+    action: "prepare",
+  });
+  const prepared = { ...state, canPrepare: false };
+  transport.triggerMessage(
+    wrapSessionMessage({
+      type: "main_control.update_autopilot.response",
+      payload: { requestId: update.requestId, state: prepared, error: null },
+    }),
+  );
+  await expect(prepare).resolves.toEqual(prepared);
+});
 
 test("identifies the request when marking an agent as read times out", async () => {
   useHeartbeatClock();
@@ -13050,6 +13187,206 @@ describe("workspace topic control SDK", () => {
     );
   }
 
+  function acknowledge(
+    mock: ReturnType<typeof createMockTransport>,
+    request: Record<string, unknown>,
+    snapshotEpoch = "epoch",
+  ) {
+    respond(mock, request, {
+      status: "ok",
+      ...scope,
+      subscriptionId: request.subscriptionId,
+      active: request.active,
+      snapshotEpoch,
+      revision: 1,
+      access: "write",
+    });
+  }
+
+  test.each([false, true])(
+    "reports physical disconnect once even with immediate reconnect (acknowledged: %s)",
+    async (acknowledged) => {
+      const { client, mock } = await connect();
+      const events: string[] = [];
+      const onTransportFailure = vi.fn((error: DaemonConnectionError) => {
+        events.push(error.code);
+        throw new Error("Observer failed");
+      });
+      const handle = client.subscribeWorkspaceTopicControl(scope, { onTransportFailure });
+      handle.subscribe({ snapshot: (s) => events.push(s.snapshotEpoch), update() {} });
+      const old = parseSentFrame(mock.sent[0]);
+      if (acknowledged) {
+        acknowledge(mock, old, "old");
+        await handle.ready;
+      }
+      mock.triggerClose({ code: 1006 });
+      const reconnect = client.connect();
+      mock.triggerOpen({ features });
+      await reconnect;
+      await vi.waitFor(() => expect(mock.sent).toHaveLength(1));
+      const fresh = parseSentFrame(mock.sent[0]);
+      expect(fresh.subscriptionId).not.toBe(old.subscriptionId);
+      acknowledge(mock, old, "stale");
+      acknowledge(mock, fresh, "fresh");
+      await handle.ready;
+      expect(events).toEqual([...(acknowledged ? ["old"] : []), "DAEMON_CONNECTION_LOST", "fresh"]);
+      expect(onTransportFailure).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ name: "DaemonConnectionError", serverId: "srv_test_1" }),
+      );
+    },
+  );
+
+  test.each(["release", "abort"] as const)(
+    "suppresses a queued physical disconnect notification after %s",
+    async (method) => {
+      const { client, mock } = await connect();
+      const controller = new AbortController();
+      const onTransportFailure = vi.fn();
+      const handle = client.subscribeWorkspaceTopicControl(scope, {
+        signal: controller.signal,
+        onTransportFailure,
+      });
+      mock.triggerClose({ code: 1006 });
+      if (method === "abort") controller.abort(new DaemonConnectionError("User canceled"));
+      else await handle.release();
+      await expect(handle.ready).rejects.toThrow("Subscription released");
+      expect(onTransportFailure).not.toHaveBeenCalled();
+      await handle.release();
+    },
+  );
+
+  test("reports an actual registration send failure", async () => {
+    const { client, mock } = await connect();
+    const cause = new Error("Socket write failed");
+    mock.transport.send = () => {
+      throw cause;
+    };
+    const onTransportFailure = vi.fn();
+    const handle = client.subscribeWorkspaceTopicControl(scope, { onTransportFailure });
+    const error = await handle.ready.catch((failure: unknown) => failure);
+    expect(error).toBeInstanceOf(DaemonConnectionError);
+    expect(error).toMatchObject({ code: "DAEMON_CONNECTION_LOST", cause });
+    expect(onTransportFailure).toHaveBeenCalledExactlyOnceWith(error);
+  });
+
+  test("classifies a synchronous topic snapshot send failure and cleans up before retry", async () => {
+    useHeartbeatClock();
+    const { client, mock } = await connect();
+    const cause = new Error("Socket write failed");
+    const send = vi.spyOn(mock.transport, "send").mockImplementationOnce(() => {
+      throw cause;
+    });
+    const options = { ...scope, requestId: "snapshot-request" };
+    const timers = vi.getTimerCount();
+    const error = await client
+      .listWorkspaceTopicControl(options)
+      .catch((failure: unknown) => failure);
+    expect(parseSentFrame(send.mock.calls[0]?.[0])).toMatchObject({
+      ...options,
+      type: "workspace.topic.control.list.request",
+    });
+    expect(error).toBeInstanceOf(DaemonConnectionError);
+    expect(error).toMatchObject({ code: "DAEMON_CONNECTION_LOST", serverId: "srv_test_1" });
+    expect(error instanceof Error && error.cause).toBe(cause);
+    expect(vi.getTimerCount()).toBe(timers);
+    expect(client.isConnected).toBe(true);
+
+    const retry = client.listWorkspaceTopicControl(options);
+    const snapshot = {
+      ...scope,
+      snapshotEpoch: "epoch",
+      revision: 1,
+      nextCursor: null,
+      topics: [],
+    };
+    respond(mock, parseSentFrame(mock.sent[0]), { status: "ok", snapshot });
+    await expect(retry).resolves.toEqual({
+      requestId: options.requestId,
+      result: { status: "ok", snapshot },
+    });
+  });
+
+  test("classifies a topic snapshot network failure after the request is sent", async () => {
+    const { client, mock } = await connect();
+    const cause = new Error("Socket closed while reading the snapshot");
+    const read = client.listWorkspaceTopicControl(scope).catch((failure: unknown) => failure);
+    expect(parseSentFrame(mock.sent[0])).toMatchObject({
+      ...scope,
+      type: "workspace.topic.control.list.request",
+    });
+    mock.triggerError(cause);
+    const error = await read;
+    expect(error).toBeInstanceOf(DaemonConnectionError);
+    expect(error).toMatchObject({ code: "DAEMON_CONNECTION_LOST", serverId: "srv_test_1" });
+    expect(error instanceof Error && error.cause).toBe(cause);
+  });
+
+  test("topic snapshot requests preserve validation and daemon refusal errors", async () => {
+    const { client, mock } = await connect();
+    await expect(
+      client.listWorkspaceTopicControl({ ...scope, workspaceId: "" }),
+    ).rejects.toMatchObject({
+      name: "ZodError",
+    });
+    expect(mock.sent).toHaveLength(0);
+
+    const read = client.listWorkspaceTopicControl(scope);
+    const request = parseSentFrame(mock.sent[0]);
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "rpc_error",
+        payload: { requestId: request.requestId, code: "access_denied", error: "Denied" },
+      }),
+    );
+    await expect(read).rejects.toMatchObject({ name: "DaemonRpcError", code: "access_denied" });
+  });
+
+  test.each(["initial", "restore"] as const)(
+    "reports a registration timeout during %s without granting new access",
+    async (phase) => {
+      useHeartbeatClock();
+      const { client, mock } = await connect();
+      const onTransportFailure = vi.fn();
+      const snapshots = vi.fn();
+      const handle = client.subscribeWorkspaceTopicControl(scope, { onTransportFailure });
+      handle.subscribe({ snapshot: snapshots, update() {} });
+      const first = parseSentFrame(mock.sent[0]);
+      if (phase === "restore") {
+        acknowledge(mock, first);
+        await handle.ready;
+        for (const access of ["none", "write"]) {
+          mock.triggerMessage(
+            wrapSessionMessage({
+              type: "workspace.topic.control.updated",
+              payload: {
+                ...scope,
+                subscriptionId: first.subscriptionId,
+                snapshotEpoch: "epoch",
+                revision: 2,
+                topicKey: "*",
+                change: { kind: "access_changed", access },
+              },
+            }),
+          );
+        }
+        expect(parseSentFrame(mock.sent.at(-1))).toMatchObject({ ...scope, active: true });
+      }
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(onTransportFailure).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ name: "DaemonConnectionError", code: "DAEMON_REQUEST_TIMEOUT" }),
+      );
+      if (phase === "restore") {
+        expect(snapshots).toHaveBeenCalledTimes(1);
+        await expect(client.respondToWorkspaceTopicPermission(approval)).rejects.toMatchObject({
+          code: "access_denied",
+        });
+      } else {
+        await expect(handle.ready).rejects.toBeInstanceOf(DaemonConnectionError);
+        expect(snapshots).not.toHaveBeenCalled();
+      }
+    },
+  );
+
   function rejectPermission(
     mock: ReturnType<typeof createMockTransport>,
     request: Record<string, unknown>,
@@ -13220,7 +13557,8 @@ describe("workspace topic control SDK", () => {
 
   test("keeps the subscription isolated until the latest same-source registration is acknowledged", async () => {
     const { client, mock } = await connect();
-    const handle = client.subscribeWorkspaceTopicControl(scope);
+    const onTransportFailure = vi.fn();
+    const handle = client.subscribeWorkspaceTopicControl(scope, { onTransportFailure });
     const first = parseSentFrame(mock.sent[0]);
     const snapshots = vi.fn();
     const updates = vi.fn();
@@ -13310,6 +13648,7 @@ describe("workspace topic control SDK", () => {
     respond(mock, stop, { ...ack, active: false });
     await release;
     expect(snapshots).toHaveBeenCalledTimes(2);
+    expect(onTransportFailure).not.toHaveBeenCalled();
   });
 
   test("a sibling's late initial acknowledgement cannot restore revoked scope access", async () => {

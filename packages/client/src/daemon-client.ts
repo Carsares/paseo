@@ -1169,6 +1169,11 @@ interface WaitOptions {
   requestType?: SessionInboundMessage["type"];
 }
 
+interface FrameSendOptions {
+  submitted(): void;
+  classifySendThrow?(cause: unknown): Error;
+}
+
 interface CorrelatedResponseIdentity {
   requestId: string;
   responseType?: string;
@@ -1236,6 +1241,12 @@ export type TopicControlSubscriptionScope = Pick<
   TopicControlSubscriptionSnapshot,
   "workspaceId" | "mainAgentId"
 >;
+
+export interface TopicControlSubscriptionOptions {
+  signal?: AbortSignal;
+  /** Reports transport loss or registration failure for this observation. */
+  onTransportFailure?: (error: DaemonConnectionError) => void;
+}
 
 export interface TopicControlPermissionAddress {
   targetServerId: string;
@@ -1323,12 +1334,22 @@ export class DaemonConnectionError extends Error {
   constructor(
     message: string,
     readonly code: "DAEMON_CONNECTION_LOST" | "DAEMON_REQUEST_TIMEOUT" = "DAEMON_CONNECTION_LOST",
-    context?: { serverId?: string; outcome?: "unknown"; cause?: Error },
+    context?: { serverId?: string; outcome?: "unknown"; cause?: unknown },
   ) {
-    super(message, context?.cause ? { cause: context.cause } : undefined);
+    super(message, context?.cause === undefined ? undefined : { cause: context.cause });
     this.serverId = context?.serverId;
     this.outcome = context?.outcome;
     this.name = "DaemonConnectionError";
+  }
+}
+
+export class MainControlAutopilotRequestError extends Error {
+  constructor(
+    message: string,
+    readonly reason: MainControlAutopilotState["unavailableReason"] | "access_denied" = undefined,
+  ) {
+    super(message);
+    this.name = "MainControlAutopilotRequestError";
   }
 }
 
@@ -1357,6 +1378,13 @@ class DaemonRpcError extends Error {
     this.serverId = params.serverId;
     this.userMessage = params.error;
   }
+}
+
+function rethrowMainControlAutopilotError(error: unknown): never {
+  if (error instanceof DaemonRpcError && error.code === "access_denied") {
+    throw new MainControlAutopilotRequestError(error.userMessage, "access_denied");
+  }
+  throw error;
 }
 
 class DaemonProtocolError extends Error {
@@ -2486,7 +2514,7 @@ export class DaemonClient {
     envelopeType: string,
     messageType: string,
     message: unknown,
-    submitted?: () => void,
+    options?: FrameSendOptions,
   ): Promise<void> {
     const isOpen =
       this.config.trace?.isEnabled() === true &&
@@ -2496,7 +2524,7 @@ export class DaemonClient {
         ...describeRequestIdentity(message),
       });
     try {
-      return this.sendTransportFrame(JSON.stringify(message), submitted);
+      return this.sendTransportFrame(JSON.stringify(message), options);
     } finally {
       this.endTraceSection(isOpen);
     }
@@ -2504,17 +2532,39 @@ export class DaemonClient {
 
   private sendSessionPayload(payload: SessionInboundMessage): Promise<void> {
     const wire = this.legacyProviderOptions()?.prepare(payload) ?? payload;
-    return this.sendJsonMessage("session", payload.type, { type: "session", message: wire }, () => {
-      if (!("requestId" in payload) || typeof payload.requestId !== "string") return;
-      for (const waiter of this.waiters) {
-        if (waiter.requestId === payload.requestId) waiter.submitted = true;
-      }
-    });
+    const serverId = this.destinationServerId;
+    return this.sendJsonMessage(
+      "session",
+      payload.type,
+      { type: "session", message: wire },
+      {
+        submitted: () => {
+          if (!("requestId" in payload) || typeof payload.requestId !== "string") return;
+          for (const waiter of this.waiters) {
+            if (waiter.requestId === payload.requestId) waiter.submitted = true;
+          }
+        },
+        classifySendThrow:
+          payload.type === "workspace.topic.control.list.request"
+            ? (cause) =>
+                cause instanceof DaemonConnectionError
+                  ? cause
+                  : new DaemonConnectionError(
+                      "Failed to send topic control snapshot request",
+                      undefined,
+                      {
+                        serverId,
+                        cause,
+                      },
+                    )
+            : undefined,
+      },
+    );
   }
 
   private sendTransportFrame(
     frame: string | Uint8Array | ArrayBuffer,
-    submitted?: () => void,
+    options?: FrameSendOptions,
   ): Promise<void> {
     if (!this.transport) {
       throw this.unavailableError();
@@ -2527,9 +2577,13 @@ export class DaemonClient {
       sizeUnit: typeof frame === "string" ? "utf16-code-units" : "bytes",
     });
     try {
-      submitted?.();
+      options?.submitted();
       const payload = typeof frame === "string" ? frame : asUint8Array(frame)!;
-      return this.chunkedTransport!.send(payload);
+      try {
+        return this.chunkedTransport!.send(payload);
+      } catch (cause) {
+        throw options?.classifySendThrow ? options.classifySendThrow(cause) : cause;
+      }
     } finally {
       this.endTraceSection(isOpen);
     }
@@ -2781,8 +2835,10 @@ export class DaemonClient {
     timeout?: number;
     signal?: AbortSignal;
     selectPayload?: (payload: CorrelatedResponsePayload<TResponseType>) => TResult | null;
+    transmit?: (message: SessionInboundMessage) => Promise<void>;
   }): Promise<TResult> {
     const resolvedRequestId = this.createRequestId(params.requestId);
+    const { transmit } = params;
     const message = SessionInboundMessageSchema.parse({
       ...params.message,
       requestId: resolvedRequestId,
@@ -2795,6 +2851,7 @@ export class DaemonClient {
       signal: params.signal,
       options: { skipQueue: true },
       ...(params.selectPayload ? { selectPayload: params.selectPayload } : {}),
+      ...(transmit ? { transmit: () => transmit(message) } : {}),
     });
   }
 
@@ -3905,7 +3962,6 @@ export class DaemonClient {
         selectPayload,
         signal,
       });
-    if (type === "workspace.topic.control.subscription.set.request") return send();
     return this.withTopicControlAccess(
       topicControlScopeKey(options),
       !TOPIC_CONTROL_READ_REQUESTS.has(type),
@@ -3992,23 +4048,52 @@ export class DaemonClient {
    */
   subscribeWorkspaceTopicControl(
     scope: TopicControlSubscriptionScope,
-    options?: { signal?: AbortSignal },
+    options?: TopicControlSubscriptionOptions,
   ): OwnedSubscription<TopicControlSubscriptionSnapshot> {
     const { workspaceId, mainAgentId } = scope;
     const scopeKey = topicControlScopeKey(scope);
     const matchesScope = (payload: TopicControlSubscriptionScope) =>
       payload.workspaceId === workspaceId && payload.mainAgentId === mainAgentId;
+    const reportTransportFailure = (error: DaemonConnectionError) => {
+      if (options?.signal?.aborted || !this.shouldReconnect) return;
+      try {
+        options?.onTransportFailure?.(error);
+      } catch (failure) {
+        this.logger.error({ err: failure }, "Topic control transport failure callback failed");
+      }
+    };
     const changeMembership = async (
       subscriptionId: string,
       active: boolean,
       accept?: (snapshot: TopicControlSubscriptionSnapshot) => void,
     ) => {
+      this.requireWorkspaceTopicControl();
       let acknowledged: TopicControlSubscriptionSnapshot | undefined;
-      await this.sendTopicControlRequest(
-        "workspace.topic.control.subscription.set.request",
-        { workspaceId, mainAgentId, subscriptionId, active },
-        "workspace.topic.control.subscription.set.response",
-        (value) => {
+      await this.sendCorrelatedSessionRequest({
+        message: {
+          type: "workspace.topic.control.subscription.set.request",
+          workspaceId,
+          mainAgentId,
+          subscriptionId,
+          active,
+        },
+        responseType: "workspace.topic.control.subscription.set.response",
+        transmit: async (message) => {
+          try {
+            await this.sendSessionMessageOrThrow(message);
+          } catch (error) {
+            if (error instanceof DaemonConnectionError) throw error;
+            throw new DaemonConnectionError(
+              "Failed to send topic control registration",
+              undefined,
+              {
+                serverId: this.destinationServerId,
+                cause: error instanceof Error ? error : undefined,
+              },
+            );
+          }
+        },
+        selectPayload: (value) => {
           const { result } = value;
           if (result.status !== "ok") {
             throw new DaemonRpcError({
@@ -4028,11 +4113,12 @@ export class DaemonClient {
           accept?.(result);
           return value;
         },
-      );
+      });
       if (!acknowledged) throw new Error("Topic control subscription was not acknowledged");
       return acknowledged;
     };
     let bootstrapTransport: DaemonTransport | null = null;
+    let sourceServerId: string | undefined;
     const resetSource = (transport: DaemonTransport | null) => {
       if (!transport || transport !== this.transport) return;
       this.disposeTransport(1001, "Topic control subscription failed");
@@ -4066,6 +4152,7 @@ export class DaemonClient {
         .then(() => undefined)
         .catch((error) => {
           if (source.isCurrent() && state.revision === revision) {
+            if (error instanceof DaemonConnectionError) reportTransportFailure(error);
             retryUnavailable =
               retry && error instanceof DaemonRpcError && error.code === "unavailable";
             this.logger.debug({ err: error }, "Topic control access restoration failed");
@@ -4082,7 +4169,9 @@ export class DaemonClient {
     return this.owned.observe(
       async (accept, source) => {
         bootstrapTransport = null;
+        sourceServerId = undefined;
         this.requireWorkspaceTopicControl();
+        sourceServerId = this.destinationServerId;
         const transport = this.transport;
         const subscriptionId = this.createRequestId();
         const revision = this.topicControlAccess.get(scopeKey)?.revision ?? 0;
@@ -4106,12 +4195,25 @@ export class DaemonClient {
           });
         } catch (error) {
           if (!(error instanceof DaemonRpcError)) bootstrapTransport = transport;
+          if (source.isCurrent() && error instanceof DaemonConnectionError) {
+            reportTransportFailure(error);
+          }
           throw error;
         }
       },
       options?.signal,
       () => resetSource(bootstrapTransport),
       {
+        onDisconnected: options?.onTransportFailure
+          ? () => {
+              if (!sourceServerId) return;
+              reportTransportFailure(
+                new DaemonConnectionError("Topic control connection lost", undefined, {
+                  serverId: sourceServerId,
+                }),
+              );
+            }
+          : undefined,
         accepts: (message) =>
           message.type === "workspace.topic.control.updated" &&
           matchesScope(message.payload) &&
@@ -6696,11 +6798,15 @@ export class DaemonClient {
     input: MainControlAutopilotScope,
   ): Promise<MainControlAutopilotState> {
     this.requireWorkbenchFeature("mainControlAutopilot");
-    const { state, error } =
+    const { state, error, unavailableReason } =
       await this.sendNamespacedCorrelatedSessionRequest<"main_control.get_autopilot.response">({
         message: { ...input, type: "main_control.get_autopilot.request" },
-      });
-    if (error || !state) throw new Error(error ?? "Missing autopilot state.");
+      }).catch(rethrowMainControlAutopilotError);
+    if (error !== null || !state)
+      throw new MainControlAutopilotRequestError(
+        error ?? "Missing autopilot state.",
+        unavailableReason,
+      );
     return state;
   }
 
@@ -6708,11 +6814,15 @@ export class DaemonClient {
     input: MainControlAutopilotScope & { action: MainControlAutopilotAction },
   ): Promise<MainControlAutopilotState> {
     this.requireWorkbenchFeature("mainControlAutopilot");
-    const { state, error } =
+    const { state, error, unavailableReason } =
       await this.sendNamespacedCorrelatedSessionRequest<"main_control.update_autopilot.response">({
         message: { ...input, type: "main_control.update_autopilot.request" },
-      });
-    if (error || !state) throw new Error(error ?? "Missing autopilot state.");
+      }).catch(rethrowMainControlAutopilotError);
+    if (error !== null || !state)
+      throw new MainControlAutopilotRequestError(
+        error ?? "Missing autopilot state.",
+        unavailableReason,
+      );
     return state;
   }
 

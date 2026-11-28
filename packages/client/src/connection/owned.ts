@@ -60,6 +60,7 @@ export class OwnedSubscriptions {
       release(subscriptionId: string): Promise<void>;
       accepts(message: SessionOutboundMessage): boolean;
       onUpdate?(message: SessionOutboundMessage, source: SubscriptionSource<T>): boolean;
+      onDisconnected?(): void;
       bufferUpdates?: boolean;
       replaySnapshot?(snapshot: SubscriptionSnapshot<T>): SubscriptionSnapshot<T> | undefined;
     },
@@ -69,6 +70,8 @@ export class OwnedSubscriptions {
     let pending: Promise<void> | null = null;
     let teardown: Promise<void> | null = null;
     let disposed = false;
+    let started = false;
+    let disconnected = false;
     let overflow = false;
     const buffered: Update[] = [];
     const observers = new Set<SubscriptionObserver<SubscriptionSnapshot<T>>>();
@@ -127,9 +130,24 @@ export class OwnedSubscriptions {
         if (publish) resolve(value);
       },
     });
+    const notifyDisconnected = () => {
+      if (!disconnected) return;
+      disconnected = false;
+      if (disposed) return;
+      try {
+        route?.onDisconnected?.();
+      } catch (error) {
+        this.host.failed(error);
+      }
+    };
     const registration: Registration = {
       start: () => {
         if (disposed || pending || id || !this.connected) return;
+        // A reconnect can complete before the queued notification. Deliver the loss
+        // first so it cannot invalidate a snapshot from the replacement source.
+        notifyDisconnected();
+        if (disposed || pending || id || !this.connected) return;
+        started = true;
         const generation = this.generation;
         const isCurrent = () => !disposed && generation === this.generation;
         pending = request((value, publish = true) => {
@@ -167,6 +185,12 @@ export class OwnedSubscriptions {
           });
       },
       disconnected: () => {
+        if (started && !disposed && route?.onDisconnected) {
+          disconnected = true;
+          // Let the host finish clearing the transport and its waiters first.
+          queueMicrotask(notifyDisconnected);
+        }
+        started = false;
         id = null;
         snapshot = undefined;
         buffered.length = 0;

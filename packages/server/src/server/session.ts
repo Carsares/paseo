@@ -40,6 +40,9 @@ import {
   type WorkspaceBaseBranchService,
 } from "./session/workspace-base-branch/service.js";
 import type {
+  MainControlAutopilotAction,
+  MainControlAutopilotScope,
+  MainControlAutopilotState,
   TopicAnchorSummary,
   WorkspaceBaseBranchSetRequest,
   WorkspaceTopicDecideRequest,
@@ -308,10 +311,13 @@ import {
 } from "./workspace-registry-model.js";
 import { resolveWorkspaceIdForPath } from "./resolve-workspace-id-for-path.js";
 import {
+  captureWorkspaceArchivePermit,
+  isWorkspaceArchivePending,
   resolveProjectDisplayName,
   resolveWorkspaceDisplayName,
   resolveWorkspaceName,
   resolveWorkspaceTopic,
+  trackWorkspaceArchive,
   type PersistedProjectRecord,
   type PersistedWorkspaceRecord,
   type ProjectMutation,
@@ -441,7 +447,6 @@ import { SessionAuthorization, type DaemonPermission } from "./authorization/ind
 // WorkspaceDirectory tracks what each session displays. Move admission needs to see
 // archive operations from every session sharing the registry.
 interface WorkspaceArchiveActivity {
-  archives: Map<string, Set<object | symbol>>;
   moves: Map<string, Set<Promise<void>>>;
   moveQueues: Map<string, Promise<void>>;
   removingProjects: Set<string>;
@@ -457,7 +462,6 @@ function getWorkspaceArchiveActivity(registry: WorkspaceRegistry): WorkspaceArch
   const existing = workspaceArchiveActivityByRegistry.get(registry);
   if (existing) return existing;
   const activity = {
-    archives: new Map(),
     moves: new Map(),
     moveQueues: new Map(),
     removingProjects: new Set<string>(),
@@ -466,37 +470,15 @@ function getWorkspaceArchiveActivity(registry: WorkspaceRegistry): WorkspaceArch
   return activity;
 }
 
-export function isWorkspaceArchivePending(
-  registry: WorkspaceRegistry,
-  workspaceId: string,
-): boolean {
-  return getWorkspaceArchiveActivity(registry).archives.has(workspaceId);
-}
+export { isWorkspaceArchivePending } from "./workspace-registry.js";
 
 export function trackExternalWorkspaceArchive(
   registry: WorkspaceRegistry,
   workspaceIds: Iterable<string>,
   active: boolean,
 ): void {
-  const { archives } = getWorkspaceArchiveActivity(registry);
   for (const workspaceId of workspaceIds) {
-    trackWorkspaceArchive(archives, workspaceId, externalWorkspaceArchive, active);
-  }
-}
-
-function trackWorkspaceArchive(
-  archives: WorkspaceArchiveActivity["archives"],
-  workspaceId: string,
-  source: object | symbol,
-  active: boolean,
-): void {
-  const sources = archives.get(workspaceId);
-  if (active) {
-    if (sources) sources.add(source);
-    else archives.set(workspaceId, new Set([source]));
-  } else if (sources) {
-    sources.delete(source);
-    if (sources.size === 0) archives.delete(workspaceId);
+    trackWorkspaceArchive(registry, workspaceId, externalWorkspaceArchive, active);
   }
 }
 
@@ -705,6 +687,28 @@ interface WorkspaceUpdatesSubscriptionState {
   pendingUpdatesByWorkspaceId: Map<string, WorkspaceUpdatePayload>;
   lastEmittedByWorkspaceId: Map<string, WorkspaceUpdatePayload>;
   visibleEmptyProjectIds?: Set<string>;
+}
+
+type AutopilotUnavailableReason = NonNullable<MainControlAutopilotState["unavailableReason"]>;
+
+const autopilotUnavailableMessages: Record<AutopilotUnavailableReason, string> = {
+  workspace_not_topic: "Automatic advancement requires a topic workspace.",
+  main_control_unsupported:
+    "The current Main Control provider or mode does not support automatic advancement.",
+  main_control_unavailable: "Main Control is unavailable.",
+  workspace_unavailable: "Workspace is unavailable.",
+  topic_unavailable: "Topic is unavailable.",
+  access_denied: "Automatic advancement access changed. Retry with a fresh request.",
+};
+
+class AutopilotUnavailableError extends Error {
+  constructor(readonly reason: AutopilotUnavailableReason) {
+    super(autopilotUnavailableMessages[reason]);
+  }
+}
+
+function autopilotMainUnavailableReason(supported: false | undefined): AutopilotUnavailableReason {
+  return supported === false ? "main_control_unsupported" : "main_control_unavailable";
 }
 
 class SessionRequestError extends Error {
@@ -1311,6 +1315,7 @@ export class Session {
     const previousAccess = this.topicControlAccess(this.getPermissions());
     if (this.hostSourceId !== sourceId) {
       this.workspaceWriteGeneration++;
+      this.workspaceReadGeneration++;
       this.topicControlAccessGeneration++;
     }
     this.hostSourceId = sourceId;
@@ -1321,6 +1326,7 @@ export class Session {
     if (this.routed === routed) return;
     const previousAccess = this.topicControlAccess(this.getPermissions());
     this.workspaceWriteGeneration++;
+    this.workspaceReadGeneration++;
     this.topicControlAccessGeneration++;
     this.routed = routed;
     this.updateTopicControlAccess(previousAccess);
@@ -1415,6 +1421,11 @@ export class Session {
   >();
   private topicControlAccessGeneration = 0;
   private workspaceWriteGeneration = 0;
+  private workspaceReadGeneration = 0;
+  private readonly autopilotReadScopes = new WeakMap<
+    object,
+    Map<string, MainControlAutopilotScope>
+  >();
   private readonly topicReadState: TopicReadStateStore | undefined;
   private readonly todos: WorkspaceTodoStore | undefined;
   private readonly topicReplyRouter: SessionOptions["topicReplyRouter"];
@@ -3306,6 +3317,11 @@ export class Session {
       permissions.includes("workspace.write")
     )
       this.workspaceWriteGeneration++;
+    if (
+      this.authorization.allowsPermission("workspace.read") !==
+      permissions.includes("workspace.read")
+    )
+      this.workspaceReadGeneration++;
     this.authorization.replacePermissions(permissions);
     this.updateTopicControlAccess(previousAccess);
     this.connectedHostSession?.revoke();
@@ -3414,31 +3430,105 @@ export class Session {
 
   private async subscribeMainControlAutopilot(requestId: string, source?: object): Promise<void> {
     const store = this.agentManager.mainControlAutopilot;
-    const canRead = () =>
-      source !== undefined &&
-      this.clientSources.get(source)?.capabilities.has(CLIENT_CAPS.mainControlAutopilot) === true &&
-      this.authorization.allowsPermission("workspace.read") &&
-      !this.isCleanedUp;
+    const canRead = this.captureAutopilotRead(source);
     if (!store || !source || !canRead() || !this.delivery.isModern(source))
       throw new Error("Automatic advancement observation is unavailable.");
-    let unsubscribe: (() => void) | undefined;
-    const owner = this.delivery.begin("main-control-autopilot", undefined, () => unsubscribe?.());
-    unsubscribe = store.observe((state) => {
-      if (!canRead()) return;
-      const main = this.agentManager
-        .listAgents()
-        .find(
-          (agent) =>
-            agent.workspaceId === state.workspaceId &&
-            !agent.internal &&
-            isMainControlAgentLabels(agent.labels),
-        );
-      const supported = main ? this.agentManager.supportsMainControlAutopilot(main.id) : undefined;
-      void owner.emit({
-        type: "main_control.autopilot.changed",
-        payload: { ...state, supported, subscriptionId: owner.id },
-      });
+    const releases: (() => void)[] = [];
+    const owner = this.delivery.begin("main-control-autopilot", undefined, () => {
+      for (const release of releases) release();
     });
+    const scopes = () => this.autopilotReadScopes.get(source)?.values() ?? [];
+    const observesWorkspace = (id: string) => {
+      for (const scope of scopes()) if (scope.workspaceId === id) return true;
+      return false;
+    };
+    const pending = new Map<string, { scope: MainControlAutopilotScope; generation: number }>();
+    let flushing = false;
+    const emit = async (scope: MainControlAutopilotScope, generation: number) => {
+      const eligibility = await this.describeAutopilotWorkspace(scope.workspaceId);
+      if (
+        !canRead() ||
+        owner.signal.aborted ||
+        generation !== this.workspaceReadGeneration ||
+        !observesWorkspace(scope.workspaceId)
+      )
+        return;
+      const state = this.projectAutopilotState(store, scope, eligibility);
+      owner.emit({
+        type: "main_control.autopilot.changed",
+        payload: { ...state, subscriptionId: owner.id },
+      });
+    };
+    const flush = async () => {
+      try {
+        for (const [key, { scope, generation }] of pending) {
+          pending.delete(key);
+          if (!canRead() || owner.signal.aborted) {
+            pending.clear();
+            return;
+          }
+          if (generation !== this.workspaceReadGeneration || !observesWorkspace(scope.workspaceId))
+            continue;
+          await emit(scope, generation).catch((err) =>
+            this.sessionLogger.warn(
+              { err, workspaceId: scope.workspaceId },
+              "Could not publish automatic advancement state",
+            ),
+          );
+        }
+      } finally {
+        flushing = false;
+      }
+    };
+    const queue = ({ workspaceId, topicKey }: MainControlAutopilotScope) => {
+      if (!canRead() || owner.signal.aborted) return;
+      pending.set(JSON.stringify([workspaceId, topicKey]), {
+        scope: { workspaceId, topicKey },
+        generation: this.workspaceReadGeneration,
+      });
+      if (flushing) return;
+      flushing = true;
+      void flush();
+    };
+    const refresh = (workspaceId: string) => {
+      for (const scope of scopes()) if (scope.workspaceId === workspaceId) queue(scope);
+    };
+    releases.push(
+      store.observe((scope) => {
+        if (observesWorkspace(scope.workspaceId)) queue(scope);
+      }),
+    );
+    const releaseWorkspaces = this.workspaceRegistry.subscribeToMutations?.(({ workspaceId }) =>
+      refresh(workspaceId),
+    );
+    if (releaseWorkspaces) releases.push(releaseWorkspaces);
+    releases.push(
+      this.agentManager.subscribeToMainWorkspaceChanges((workspaceIds) => {
+        for (const workspaceId of workspaceIds) refresh(workspaceId);
+      }),
+    );
+    const lastSupport = new Map<string, boolean | undefined>();
+    releases.push(
+      this.agentManager.subscribe(
+        (event) => {
+          if (
+            event.type === "agent_removed" &&
+            event.workspaceId &&
+            lastSupport.delete(event.workspaceId)
+          )
+            refresh(event.workspaceId);
+          if (event.type !== "agent_state") return;
+          const { id, workspaceId, labels } = event.agent;
+          if (!workspaceId || !isMainControlAgentLabels(labels) || !observesWorkspace(workspaceId))
+            return;
+          const supported = this.agentManager.getWorkspaceAutopilotSupport(id, workspaceId);
+          if (lastSupport.has(workspaceId) && lastSupport.get(workspaceId) === supported) return;
+          lastSupport.set(workspaceId, supported);
+          refresh(workspaceId);
+        },
+        { replayState: false },
+      ),
+    );
     this.emitForSource(
       {
         type: "main_control.autopilot.subscribe.response",
@@ -3446,6 +3536,19 @@ export class Session {
       },
       source,
     );
+  }
+
+  private captureAutopilotRead(source: object | undefined): () => boolean {
+    const client = source && this.clientSources.get(source);
+    const host = this.getHostSourceId();
+    return () =>
+      !!client &&
+      !!source &&
+      this.clientSources.get(source) === client &&
+      client.capabilities.has(CLIENT_CAPS.mainControlAutopilot) &&
+      this.getHostSourceId() === host &&
+      this.authorization.allowsPermission("workspace.read") &&
+      !this.isCleanedUp;
   }
 
   private async handleMainControlAutopilot(
@@ -3458,55 +3561,140 @@ export class Session {
     source?: object,
   ): Promise<void> {
     const store = this.agentManager.mainControlAutopilot;
-    const write = msg.type === "main_control.update_autopilot.request";
+    const action = msg.type === "main_control.update_autopilot.request" ? msg.action : undefined;
+    const write = action !== undefined;
     const type = write
       ? "main_control.update_autopilot.response"
       : "main_control.get_autopilot.response";
+    const canReadSource = this.captureAutopilotRead(source);
+    const generation = this.workspaceReadGeneration;
+    const canRead = () => canReadSource() && generation === this.workspaceReadGeneration;
+    const { workspaceId, topicKey } = msg;
+    const scope = { workspaceId, topicKey };
+    const signal = this.delivery.requestSignal;
     const assertWrite = this.captureWorkspaceWrite(source);
-    try {
+    const assertAccess = () => {
+      if (!canRead() || signal.aborted) throw new AutopilotUnavailableError("access_denied");
+      if (write) {
+        try {
+          assertWrite();
+        } catch (err) {
+          if (err instanceof TopicDecisionError)
+            throw new AutopilotUnavailableError("access_denied");
+          throw err;
+        }
+      }
+    };
+    let workspaceChanged = false;
+    let mainChanged = false;
+    const archivePermit = captureWorkspaceArchivePermit(this.workspaceRegistry, workspaceId);
+    const assertWorkspace = () => {
+      assertAccess();
+      if (workspaceChanged || !archivePermit())
+        throw new AutopilotUnavailableError("workspace_unavailable");
+    };
+    const releaseWorkspace = this.workspaceRegistry.subscribeToMutations?.((mutation) => {
       if (
-        !store ||
-        !source ||
-        this.clientSources.get(source)?.capabilities.has(CLIENT_CAPS.mainControlAutopilot) !==
-          true ||
-        !this.authorization.allowsPermission("workspace.read")
+        mutation.workspaceId === workspaceId &&
+        (mutation.kind === "remove" || !mutation.workspace?.topic || mutation.workspace.archivedAt)
       )
-        throw new Error("Automatic advancement is unavailable on this connection.");
-      const scope = await this.resolveMainControlAutopilotScope(msg);
-      const enabling = write && (msg.action === "enable" || msg.action === "resume");
-      if (enabling) assertWrite();
-      const supported = await this.getMainControlAutopilotSupport(scope.workspaceId, enabling);
-      if (enabling && supported !== true)
-        throw new Error(
-          "The current Main Control provider or mode does not support automatic advancement.",
-        );
-      let stop: ReturnType<typeof this.agentManager.captureMainControlAutopilotStop> | undefined;
-      const state = write
-        ? await store.update(
-            scope,
-            msg.action,
-            assertWrite,
-            () => this.agentManager.stopMainControlAutopilot(scope, stop),
-            () => {
-              stop = this.agentManager.captureMainControlAutopilotStop(scope);
-              return stop.targets;
-            },
-          )
-        : store.get(scope);
-      if (!this.authorization.allowsPermission("workspace.read")) return;
-      const requestedTopicKey = msg.topicKey !== state.topicKey ? msg.topicKey : undefined;
+        workspaceChanged = true;
+    });
+    const preparing = action === "prepare";
+    const releaseMain =
+      action && ["enable", "resume", "inherit", "prepare"].includes(action)
+        ? this.agentStorage.subscribeToMainWorkspaceChanges((ids) => {
+            if (ids.includes(workspaceId)) mainChanged = true;
+          })
+        : undefined;
+    const respond = (state: MainControlAutopilotState) => {
+      assertAccess();
+      if (source) {
+        this.rememberAutopilotScope(source, {
+          workspaceId,
+          topicKey: state.unavailableReason === "workspace_not_topic" ? undefined : state.topicKey,
+        });
+      }
+      const requestedTopicKey = topicKey !== state.topicKey ? topicKey : undefined;
       this.emitForSource(
         {
           type,
           payload: {
             requestId: msg.requestId,
-            state: { ...state, requestedTopicKey, supported },
+            state: { ...state, requestedTopicKey },
             error: null,
           },
         },
         source,
       );
-    } catch (error) {
+    };
+    try {
+      assertAccess();
+      if (!store) throw new Error("Automatic advancement is unavailable on this connection.");
+      let eligibility = await this.describeAutopilotWorkspace(workspaceId);
+      assertWorkspace();
+      if (eligibility.reason) {
+        if (eligibility.reason === "workspace_not_topic" && !write) {
+          respond({ ...scope, status: "off", ...this.autopilotSupport(workspaceId, eligibility) });
+          return;
+        }
+        throw new AutopilotUnavailableError(eligibility.reason);
+      }
+
+      const assertMain = () => {
+        assertWorkspace();
+        if (mainChanged) throw new AutopilotUnavailableError("main_control_unavailable");
+      };
+      await this.applyAutopilotRequest(
+        store,
+        scope,
+        action,
+        eligibility.mainAgentId,
+        assertWorkspace,
+        assertMain,
+      );
+      eligibility = await this.describeAutopilotWorkspace(workspaceId);
+      if (eligibility.reason === "workspace_unavailable")
+        throw new AutopilotUnavailableError(eligibility.reason);
+      const state = this.projectAutopilotState(store, scope, eligibility);
+      if (preparing) this.assertPreparedAutopilot(state, assertMain);
+      respond(state);
+    } catch (err) {
+      if (signal.aborted) return;
+      const error = canRead() ? err : new AutopilotUnavailableError("access_denied");
+      this.emitAutopilotRejection(msg, type, source, error);
+    } finally {
+      releaseMain?.();
+      releaseWorkspace?.();
+    }
+  }
+
+  private assertPreparedAutopilot(state: MainControlAutopilotState, assertMain: () => void): void {
+    assertMain();
+    if (state.supported !== true)
+      throw new AutopilotUnavailableError(state.unavailableReason ?? "main_control_unavailable");
+  }
+
+  private emitAutopilotRejection(
+    msg: { requestId: string; type: string },
+    type: "main_control.update_autopilot.response" | "main_control.get_autopilot.response",
+    source: object | undefined,
+    error: unknown,
+  ): void {
+    if (error instanceof AutopilotUnavailableError && error.reason === "access_denied") {
+      this.emitForSource(
+        {
+          type: "rpc_error",
+          payload: {
+            requestId: msg.requestId,
+            requestType: msg.type,
+            code: "access_denied",
+            error: error.message,
+          },
+        },
+        source,
+      );
+    } else {
       this.emitForSource(
         {
           type,
@@ -3514,6 +3702,9 @@ export class Session {
             requestId: msg.requestId,
             state: null,
             error: error instanceof Error ? error.message : "Automatic advancement request failed.",
+            ...(error instanceof AutopilotUnavailableError
+              ? { unavailableReason: error.reason }
+              : {}),
           },
         },
         source,
@@ -3521,54 +3712,209 @@ export class Session {
     }
   }
 
-  private async getMainControlAutopilotSupport(
-    workspaceId: string,
-    initialize: boolean,
-  ): Promise<boolean | undefined> {
-    const workspace = await this.workspaceRegistry.get(workspaceId);
-    if (!workspace || workspace.archivedAt) return false;
-    const main = (await this.describeWorkspaceMain(workspace)).topic?.mainAgentId;
-    if (!main) return undefined;
-    return initialize
-      ? this.agentManager.requireMainControlAutopilotSupport(main)
-      : this.agentManager.supportsMainControlAutopilot(main);
+  private rememberAutopilotScope(source: object, scope: MainControlAutopilotScope): void {
+    const scopes =
+      this.autopilotReadScopes.get(source) ?? new Map<string, MainControlAutopilotScope>();
+    const key = JSON.stringify([scope.workspaceId, scope.topicKey]);
+    scopes.delete(key);
+    scopes.set(key, scope);
+    if (scopes.size > 128) {
+      const oldest = scopes.keys().next().value;
+      if (oldest !== undefined) scopes.delete(oldest);
+    }
+    this.autopilotReadScopes.set(source, scopes);
   }
 
-  private async resolveMainControlAutopilotScope({
-    workspaceId,
-    topicKey,
-  }: {
-    workspaceId: string;
-    topicKey?: string;
-  }): Promise<{ workspaceId: string; topicKey?: string }> {
-    const workspace = await this.workspaceRegistry.get(workspaceId);
-    if (!workspace || workspace.archivedAt) throw new Error("Workspace is unavailable.");
-    const autopilot = this.agentManager.mainControlAutopilot;
-    const tasks = await this.taskLedger.withTaskSnapshot(workspaceId, async (current) => {
-      autopilot?.bindTopics(workspaceId, current);
-      await autopilot?.syncBlockers(workspaceId, current);
-      return current;
+  private async applyAutopilotRequest(
+    store: NonNullable<AgentManager["mainControlAutopilot"]>,
+    scope: MainControlAutopilotScope,
+    action: MainControlAutopilotAction | undefined,
+    mainAgentId: string | null,
+    assertWorkspace: () => void,
+    assertMain: () => void,
+  ): Promise<void> {
+    const { workspaceId } = scope;
+    if (action === "prepare") {
+      if (scope.topicKey) throw new AutopilotUnavailableError("topic_unavailable");
+      const assertSupported = await this.prepareAutopilotEnable(
+        workspaceId,
+        mainAgentId,
+        assertMain,
+        false,
+      );
+      assertSupported();
+      return;
+    }
+    await this.taskLedger.withTaskSnapshot(workspaceId, async (tasks) => {
+      assertWorkspace();
+      store.bindTopics(workspaceId, tasks);
+      const persistedStop = (!action || action === "pause") && store.hasPersistedTopicStop(scope);
+      if (!persistedStop) await this.assertAutopilotTopic(scope, mainAgentId, tasks);
+      assertWorkspace();
+      await store.syncBlockers(workspaceId, tasks);
     });
-    if (!topicKey) return { workspaceId };
-    const mainAgentId = (await this.describeWorkspaceMain(workspace)).topic?.mainAgentId;
-    if (!mainAgentId) throw new Error("Main Control is unavailable.");
+    if (!action) return;
+    const assertUpdate =
+      action === "enable" || action === "resume"
+        ? await this.prepareAutopilotEnable(workspaceId, mainAgentId, assertMain)
+        : assertWorkspace;
+    const permit =
+      action === "inherit" && mainAgentId
+        ? await this.agentManager.authorizeWorkspaceAutopilot(workspaceId, mainAgentId)
+        : undefined;
+    let stop: ReturnType<typeof this.agentManager.captureMainControlAutopilotStop> | undefined;
+    await store.update(
+      scope,
+      action,
+      assertUpdate,
+      () => this.agentManager.stopMainControlAutopilot(scope, stop),
+      () => {
+        stop = this.agentManager.captureMainControlAutopilotStop(scope);
+        return stop.targets;
+      },
+      () => {
+        assertMain();
+        const supported =
+          mainAgentId && permit?.()
+            ? this.agentManager.getWorkspaceAutopilotSupport(mainAgentId, workspaceId)
+            : undefined;
+        if (supported !== true)
+          throw new AutopilotUnavailableError(autopilotMainUnavailableReason(supported));
+      },
+    );
+  }
+
+  private async prepareAutopilotEnable(
+    workspaceId: string,
+    mainAgentId: string | null,
+    assertCurrent: () => void,
+    reconcile = true,
+  ): Promise<() => void> {
+    assertCurrent();
+    if (!mainAgentId) throw new AutopilotUnavailableError("main_control_unavailable");
+    let support: Awaited<ReturnType<AgentManager["requireMainControlAutopilotSupport"]>>;
+    try {
+      support = await this.agentManager.requireMainControlAutopilotSupport(
+        mainAgentId,
+        workspaceId,
+        assertCurrent,
+        reconcile,
+      );
+    } catch (err) {
+      assertCurrent();
+      this.sessionLogger.warn({ err, workspaceId, mainAgentId }, "Could not open Main Control");
+      throw new AutopilotUnavailableError("main_control_unavailable");
+    }
+    const eligibility = await this.describeAutopilotWorkspace(workspaceId);
+    assertCurrent();
+    if (eligibility.reason) throw new AutopilotUnavailableError(eligibility.reason);
+    if (eligibility.mainAgentId !== mainAgentId)
+      throw new AutopilotUnavailableError("main_control_unavailable");
+    const assertSupported = () => {
+      assertCurrent();
+      const current = support();
+      if (current !== true)
+        throw new AutopilotUnavailableError(autopilotMainUnavailableReason(current));
+    };
+    assertSupported();
+    return assertSupported;
+  }
+
+  private async describeAutopilotWorkspace(
+    workspaceId: string,
+  ): Promise<
+    | { reason: "workspace_unavailable" | "workspace_not_topic"; mainAgentId?: never }
+    | { reason?: never; mainAgentId: string | null; canPrepare: boolean }
+  > {
+    const workspace = await this.workspaceRegistry.get(workspaceId);
+    if (
+      !workspace ||
+      workspace.archivedAt ||
+      isWorkspaceArchivePending(this.workspaceRegistry, workspaceId)
+    )
+      return { reason: "workspace_unavailable" };
+    if (!workspace.topic) return { reason: "workspace_not_topic" };
+    const main = await this.agentManager.getWorkspaceAutopilotMain(workspaceId);
+    const latest = await this.workspaceRegistry.get(workspaceId);
+    if (
+      !latest ||
+      latest.archivedAt ||
+      isWorkspaceArchivePending(this.workspaceRegistry, workspaceId)
+    )
+      return { reason: "workspace_unavailable" };
+    if (!latest.topic) return { reason: "workspace_not_topic" };
+    return {
+      mainAgentId: main?.id ?? null,
+      canPrepare: !!main && this.agentManager.canPrepareWorkspaceAutopilot(main),
+    };
+  }
+
+  private autopilotSupport(
+    workspaceId: string,
+    { reason, mainAgentId }: Awaited<ReturnType<Session["describeAutopilotWorkspace"]>>,
+  ): { supported: boolean; unavailableReason?: AutopilotUnavailableReason } {
+    if (reason) return { supported: false, unavailableReason: reason };
+    const supported = mainAgentId
+      ? this.agentManager.getWorkspaceAutopilotSupport(mainAgentId, workspaceId)
+      : undefined;
+    if (supported === true) return { supported: true };
+    return {
+      supported: false,
+      unavailableReason: autopilotMainUnavailableReason(supported),
+    };
+  }
+
+  private projectAutopilotState(
+    store: NonNullable<AgentManager["mainControlAutopilot"]>,
+    scope: MainControlAutopilotScope,
+    eligibility: Awaited<ReturnType<Session["describeAutopilotWorkspace"]>>,
+  ): MainControlAutopilotState {
+    const support = this.autopilotSupport(scope.workspaceId, eligibility);
+    if (eligibility.reason) return { ...scope, status: "off", ...support };
+    return {
+      ...store.get(scope),
+      ...support,
+      ...(!scope.topicKey &&
+      eligibility.canPrepare &&
+      support.unavailableReason === "main_control_unavailable"
+        ? { canPrepare: true }
+        : {}),
+      topicStopKeys: store.topicStopKeys(scope.workspaceId),
+    };
+  }
+
+  private async assertAutopilotTopic(
+    { workspaceId, topicKey }: MainControlAutopilotScope,
+    mainAgentId: string | null,
+    tasks: readonly { taskId: string; rootMessageId?: string }[],
+  ): Promise<void> {
+    if (!topicKey) return;
     if (topicKey.startsWith("task:")) {
-      if (tasks.some((task) => topicKey === `task:${task.taskId}`))
-        return { workspaceId, topicKey };
+      if (tasks.some((task) => topicKey === `task:${task.taskId}`)) return;
     } else {
       const rootMessageId = topicKey.slice("msg:".length);
+      if (!mainAgentId) {
+        if (tasks.filter((task) => task.rootMessageId === rootMessageId).length === 1) return;
+        throw new AutopilotUnavailableError("main_control_unavailable");
+      }
       const scope = { workspaceId, mainAgentId };
+      if ((await this.topicThreadStore?.listWithAnchors(scope, topicKey))?.anchors.length) return;
+      const record = await this.agentStorage.get(mainAgentId);
+      if (!record || record.archivedAt || record.workspaceId !== workspaceId)
+        throw new AutopilotUnavailableError("main_control_unavailable");
+      const rows = this.agentManager.getAgent(mainAgentId)
+        ? await this.agentManager.getTimelineRows(mainAgentId)
+        : (await this.agentManager.readStoredTimeline(record, { limit: 0 })).rows;
       if (
-        (await this.topicThreadStore?.listWithAnchors(scope, topicKey))?.anchors.length ||
-        (await this.agentManager.getTimelineRows(mainAgentId)).some(
+        rows.some(
           ({ item }) =>
             item.type === "user_message" &&
             (item.messageId === rootMessageId || item.clientMessageId === rootMessageId),
         )
       )
-        return autopilot?.canonicalScope({ workspaceId, topicKey }) ?? { workspaceId, topicKey };
+        return;
     }
-    throw new Error("Topic is unavailable.");
+    throw new AutopilotUnavailableError("topic_unavailable");
   }
 
   private async subscribeWorkspaceSetup(
@@ -6439,7 +6785,7 @@ export class Session {
   }
 
   private assertWorkspaceNotArchiving(workspaceId: string): void {
-    if (this.workspaceArchiveActivity.archives.has(workspaceId)) {
+    if (isWorkspaceArchivePending(this.workspaceRegistry, workspaceId)) {
       throw new Error(`Workspace is archiving: ${workspaceId}`);
     }
   }
@@ -6788,6 +7134,7 @@ export class Session {
       const resolvedProjectId = project?.projectId ?? projectId;
       this.assertProjectNotRemoving(resolvedProjectId);
       const { removingProjects, moves } = this.workspaceArchiveActivity;
+      const archiveSource = Symbol("project removal");
       removingProjects.add(resolvedProjectId);
       const listProjectWorkspaces = async () =>
         (await this.workspaceRegistry.listActive()).filter(
@@ -6805,7 +7152,7 @@ export class Session {
         await Promise.all(pendingMoves);
         activeWorkspaceIds = (await listProjectWorkspaces()).map(({ workspaceId }) => workspaceId);
         if (activeWorkspaceIds.length > 0) {
-          this.markWorkspaceArchiving(activeWorkspaceIds, new Date().toISOString());
+          this.markWorkspaceArchiving(activeWorkspaceIds, new Date().toISOString(), archiveSource);
           await this.publishWorkspaceArchiveUpdates(activeWorkspaceIds);
         }
         for (const workspaceId of activeWorkspaceIds) {
@@ -6848,7 +7195,7 @@ export class Session {
             : [archivedWorkspace?.workspaceId ?? projectId];
         await this.emitWorkspaceUpdatesForWorkspaceIds(updateIds, { removedProjectId: projectId });
       } finally {
-        this.clearWorkspaceArchiving(activeWorkspaceIds);
+        this.clearWorkspaceArchiving(activeWorkspaceIds, archiveSource);
         removingProjects.delete(resolvedProjectId);
         if (activeWorkspaceIds.length > 0) {
           await this.publishWorkspaceArchiveUpdates(activeWorkspaceIds);
@@ -7118,7 +7465,7 @@ export class Session {
       if (readDirectParentRoute(this.getHostSourceId())) {
         throw new Error("Workspace deferral requires a workspace client.");
       }
-      if (this.workspaceArchiveActivity.archives.has(request.workspaceId)) {
+      if (isWorkspaceArchivePending(this.workspaceRegistry, request.workspaceId)) {
         throw new Error("Workspace is being archived.");
       }
       if (request.type === "workspace.deferral.set.request") {
@@ -9923,16 +10270,21 @@ export class Session {
     source: object | symbol,
     active: boolean,
   ): void {
-    const { archives } = this.workspaceArchiveActivity;
-    const newlyArchiving = active && !archives.has(workspaceId);
-    trackWorkspaceArchive(archives, workspaceId, source, active);
+    const newlyArchiving = trackWorkspaceArchive(
+      this.workspaceRegistry,
+      workspaceId,
+      source,
+      active,
+    );
     if (newlyArchiving) this.agentManager.limitRecovery?.onWorkspaceArchiveStarted(workspaceId);
   }
 
   private async emitWorkspaceArchiveUpdates(workspaceIds: Iterable<string>): Promise<void> {
     const ids = Array.from(workspaceIds);
-    const { archives, moves } = this.workspaceArchiveActivity;
-    const pendingMoves = ids.flatMap((id) => (archives.has(id) ? [...(moves.get(id) ?? [])] : []));
+    const { moves } = this.workspaceArchiveActivity;
+    const pendingMoves = ids.flatMap((id) =>
+      isWorkspaceArchivePending(this.workspaceRegistry, id) ? [...(moves.get(id) ?? [])] : [],
+    );
     if (pendingMoves.length > 0) {
       await this.agentManager.recoverPendingWorkspaceMove();
       await Promise.all(pendingMoves);
@@ -12051,6 +12403,8 @@ export class Session {
   private async handleArchiveWorkspaceRequest(
     request: Extract<SessionInboundMessage, { type: "archive_workspace_request" }>,
   ): Promise<void> {
+    // The archive service clears its mark before this request finishes.
+    const archiveSource = Symbol("workspace archive");
     this.trackWorkspaceArchive(request.workspaceId, request, true);
     try {
       // Claim the archive queue before any await, so an undo sent right behind this request
@@ -12079,8 +12433,9 @@ export class Session {
                 this.archiveWorkspaceRecord(workspaceId, archivedAt),
               emitWorkspaceUpdatesForWorkspaceIds: this.publishWorkspaceArchiveUpdates,
               markWorkspaceArchiving: (workspaceIds, archivingAt) =>
-                this.markWorkspaceArchiving(workspaceIds, archivingAt),
-              clearWorkspaceArchiving: (workspaceIds) => this.clearWorkspaceArchiving(workspaceIds),
+                this.markWorkspaceArchiving(workspaceIds, archivingAt, archiveSource),
+              clearWorkspaceArchiving: (workspaceIds) =>
+                this.clearWorkspaceArchiving(workspaceIds, archiveSource),
               assertWorkspaceAutomationAllowed: (workspaceId) =>
                 assertWorkspaceAutomationAllowedForWorkspace(this.workspaceRegistry, workspaceId),
               isCheckoutUntrusted: (checkoutPath) =>

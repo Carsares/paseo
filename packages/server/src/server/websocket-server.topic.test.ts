@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { promises as fs } from "node:fs";
-import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
@@ -25,7 +26,7 @@ import { AgentManager } from "./agent/agent-manager.js";
 import { ensureAgentLoaded } from "./agent/agent-loading.js";
 import { QueuedPromptLoadError } from "./agent/agent-prompt.js";
 import { TASK_ID_LABEL, TOPIC_ROOT_MESSAGE_ID_LABEL } from "./agent/hierarchy-policy.js";
-import { autopilotGateId } from "./agent/main-control-autopilot.js";
+import { autopilotGateId, classifyAutopilotBlocker } from "./agent/main-control-autopilot.js";
 import { mapClaudeRunningToolCall } from "./agent/providers/claude/tool-call-mapper.js";
 import { WorkspaceTaskLedgerStore } from "./agent/task-ledger/index.js";
 import * as durableEvidence from "./durable-items/evidence.js";
@@ -5801,6 +5802,535 @@ test(
   TEST_TIMEOUT,
 );
 
+test("autopilot refuses an ordinary local checkout even when it has Main Control", async (context) => {
+  const policies = vi.fn();
+  const daemon = await startDaemon(context, {
+    mcpEnabled: true,
+    agentClients: createTestAgentClients({
+      onStartTurn: (_prompt, _config, options) =>
+        policies(options?.getMainControlAutopilotInstructions?.()),
+      assistantText: () => "Should I continue?",
+    }),
+  });
+  execFileSync("git", ["init", "--quiet", daemon.staticDir]);
+  const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+    [CLIENT_CAPS.workspaceTopicControlV1]: true,
+  });
+  const { workspace, mainAgent } = await createWorkspace(
+    socket,
+    directoryWorkspace(daemon, {
+      title: "Legacy checkout",
+      mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+    }),
+  );
+  if (!mainAgent) throw new Error("Expected the persisted Main Control agent");
+  expect(workspace).toMatchObject({ workspaceKind: "local_checkout", hasActiveMainAgent: true });
+  expect(workspace.topic).toBeUndefined();
+  await openInteractiveAgent(socket, mainAgent.id);
+  const client = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    clientId: "autopilot-legacy-checkout",
+    appVersion: CURRENT_APP_VERSION,
+  });
+  context.onTestFinished(() => client.close());
+  await client.connect();
+  const scope = { workspaceId: workspace.id };
+  const topic = { ...scope, topicKey: "msg:legacy-root" };
+  const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
+  await ledger.upsert(workspace.id, {
+    taskId: "legacy-task",
+    title: "Legacy task",
+    rootMessageId: "legacy-root",
+  });
+
+  const unsupportedLegacy = {
+    status: "off",
+    supported: false,
+    unavailableReason: "workspace_not_topic",
+  };
+  await expect(client.getMainControlAutopilot(scope)).resolves.toMatchObject({
+    ...scope,
+    ...unsupportedLegacy,
+  });
+  await expect(client.getMainControlAutopilot(topic)).resolves.toMatchObject({
+    ...topic,
+    ...unsupportedLegacy,
+  });
+  for (const action of ["enable", "resume", "pause", "disable", "inherit"] as const) {
+    await expect(client.updateMainControlAutopilot({ ...topic, action })).rejects.toMatchObject({
+      reason: "workspace_not_topic",
+    });
+  }
+  const store = daemon.daemon.agentManager.mainControlAutopilot!;
+  expect(store.canonicalScope(topic)).toEqual(topic);
+  expect(store.get(topic).status).toBe("off");
+
+  const observed = vi.fn();
+  context.onTestFinished(client.onMainControlAutopilotChanged(observed));
+  await client.getMainControlAutopilot(scope);
+  // Simulate a change from an older host path that wrote state for this checkout.
+  await store.update(scope, "enable");
+  await vi.waitFor(() => expect(observed).toHaveBeenCalledWith({ ...scope, ...unsupportedLegacy }));
+  await request(
+    socket,
+    {
+      type: "send_agent_message_request",
+      agentId: mainAgent.id,
+      text: "An ordinary prompt",
+      messageId: randomUUID(),
+    },
+    "send_agent_message_response",
+  );
+  await vi.waitFor(() =>
+    expect(daemon.daemon.agentManager.hasInFlightRun(mainAgent.id)).toBe(false),
+  );
+  expect(policies.mock.calls).toEqual([[undefined]]);
+  const manager = daemon.daemon.agentManager;
+  const child = await manager.createAgent({ provider: "codex", cwd: daemon.staticDir }, undefined, {
+    workspaceId: workspace.id,
+    labels: {
+      [PARENT_AGENT_ID_LABEL]: mainAgent.id,
+      [PARENT_REPORTING_LABEL]: "explicit",
+      [TASK_ID_LABEL]: "legacy-task",
+    },
+  });
+  const reporter = new Client({ name: "legacy-autopilot-report", version: "1" });
+  context.onTestFinished(() => reporter.close());
+  await reporter.connect(
+    new StreamableHTTPClientTransport(
+      new URL(`http://127.0.0.1:${daemon.port}/mcp/agents?callerAgentId=${child.id}`),
+    ),
+  );
+  expect(
+    (
+      await reporter.callTool({
+        name: "report_to_parent",
+        arguments: { status: "blocked", summary: "The build failed with a TypeScript diagnostic." },
+      })
+    ).isError,
+  ).not.toBe(true);
+  const thread = new TopicThreadStore(daemon.paseoHome);
+  await vi.waitFor(async () =>
+    expect(
+      await thread.list(
+        { workspaceId: workspace.id, mainAgentId: mainAgent.id },
+        "task:legacy-task",
+      ),
+    ).toContainEqual(
+      expect.objectContaining({
+        authorAgentId: child.id,
+        reportStatus: "blocked",
+      }),
+    ),
+  );
+  expect(policies.mock.calls).toEqual([[undefined]]);
+  const { payload } = await request(
+    socket,
+    { type: "workspace.topic.control.list.request", ...scope, mainAgentId: mainAgent.id },
+    "workspace.topic.control.list.response",
+  );
+  expect(payload.result.status).toBe("denied");
+});
+
+test("autopilot distinguishes a missing or unopenable Main Control from an unsupported mode", async (context) => {
+  const daemon = await startDaemon(context);
+  const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION);
+  const client = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    clientId: "autopilot-topic-capability",
+    appVersion: CURRENT_APP_VERSION,
+  });
+  context.onTestFinished(() => client.close());
+  await client.connect();
+  const missing = await createWorkspace(
+    socket,
+    directoryWorkspace(daemon, {
+      title: "Topic without Main Control",
+      topic: { summary: "No Main Control" },
+    }),
+  );
+  const missingScope = { workspaceId: missing.workspace.id };
+  await expect(client.getMainControlAutopilot(missingScope)).resolves.toMatchObject({
+    ...missingScope,
+    status: "off",
+    supported: false,
+    unavailableReason: "main_control_unavailable",
+  });
+  await expect(
+    client.updateMainControlAutopilot({ ...missingScope, action: "enable" }),
+  ).rejects.toMatchObject({
+    reason: "main_control_unavailable",
+  });
+  await expect(
+    client.getMainControlAutopilot({ workspaceId: "missing-workspace" }),
+  ).rejects.toMatchObject({
+    reason: "workspace_unavailable",
+  });
+
+  const { workspace, mainAgent } = await createWorkspace(
+    socket,
+    directoryWorkspace(daemon, {
+      title: "Topic with Main Control",
+      topic: { summary: "Main Control capability" },
+      mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+    }),
+  );
+  if (!mainAgent) throw new Error("Expected Main Control");
+  const scope = { workspaceId: workspace.id };
+  const manager = daemon.daemon.agentManager;
+  const open = vi
+    .spyOn(manager, "createAgentFromRecord")
+    .mockRejectedValueOnce(new Error("Provider is offline"));
+  context.onTestFinished(() => open.mockRestore());
+  await expect(
+    client.updateMainControlAutopilot({ ...scope, action: "enable" }),
+  ).rejects.toMatchObject({
+    reason: "main_control_unavailable",
+  });
+  expect(open).toHaveBeenCalledWith(mainAgent.id, expect.any(Function));
+  const observed = vi.fn();
+  context.onTestFinished(client.onMainControlAutopilotChanged(observed));
+  await expect(client.getMainControlAutopilot(scope)).resolves.toMatchObject({
+    status: "off",
+    supported: false,
+    canPrepare: true,
+  });
+  expect(open).toHaveBeenCalledOnce();
+  const store = manager.mainControlAutopilot!;
+  const prepareUpdate = vi.spyOn(store, "update");
+  context.onTestFinished(() => prepareUpdate.mockRestore());
+  await expect(
+    client.updateMainControlAutopilot({ ...scope, action: "prepare" }),
+  ).resolves.toMatchObject({
+    status: "off",
+    supported: true,
+    topicStopKeys: [],
+  });
+  expect(prepareUpdate).not.toHaveBeenCalled();
+  await vi.waitFor(() =>
+    expect(observed).toHaveBeenCalledWith(
+      expect.objectContaining({ ...scope, status: "off", supported: true }),
+    ),
+  );
+  observed.mockClear();
+  await manager.closeAgent(mainAgent.id);
+  await vi.waitFor(() =>
+    expect(observed).toHaveBeenCalledWith(
+      expect.objectContaining({ ...scope, status: "off", supported: false, canPrepare: true }),
+    ),
+  );
+  prepareUpdate.mockRestore();
+  await expect(
+    client.updateMainControlAutopilot({ ...scope, action: "enable" }),
+  ).resolves.toMatchObject({
+    status: "active",
+    supported: true,
+  });
+  const agent = manager.getAgent(mainAgent.id);
+  if (!agent?.session?.supportsMainControlAutopilot)
+    throw new Error("Expected a live fake provider");
+  const support = vi
+    .spyOn(agent.session, "supportsMainControlAutopilot")
+    .mockImplementation(() => manager.getAgent(mainAgent.id)?.currentModeId !== "always-ask");
+  context.onTestFinished(() => support.mockRestore());
+  const unsupported = { supported: false, unavailableReason: "main_control_unsupported" };
+  await manager.setAgentMode(mainAgent.id, "always-ask");
+  await vi.waitFor(() =>
+    expect(observed).toHaveBeenCalledWith(
+      expect.objectContaining({ ...scope, status: "active", ...unsupported }),
+    ),
+  );
+  await expect(client.getMainControlAutopilot(scope)).resolves.toMatchObject({
+    status: "active",
+    ...unsupported,
+  });
+  await expect(
+    client.updateMainControlAutopilot({ ...scope, action: "pause" }),
+  ).resolves.toMatchObject({ status: "paused", ...unsupported });
+  await vi.waitFor(() =>
+    expect(observed).toHaveBeenCalledWith(
+      expect.objectContaining({ ...scope, status: "paused", ...unsupported }),
+    ),
+  );
+  await expect(
+    client.updateMainControlAutopilot({ ...scope, action: "resume" }),
+  ).rejects.toMatchObject({
+    reason: "main_control_unsupported",
+  });
+  const update = store.update.bind(store);
+  support.mockReturnValue(true);
+  const changeModeBeforeUpdate = vi.spyOn(store, "update").mockImplementationOnce((...args) => {
+    support.mockReturnValue(false);
+    return update(...args);
+  });
+  context.onTestFinished(() => changeModeBeforeUpdate.mockRestore());
+  await expect(
+    client.updateMainControlAutopilot({ ...scope, action: "resume" }),
+  ).rejects.toMatchObject({ reason: "main_control_unsupported" });
+  expect(changeModeBeforeUpdate).toHaveBeenCalledOnce();
+  expect(store.get(scope).status).toBe("paused");
+  const task = { ...scope, topicKey: "task:missing" };
+  await expect(
+    client.updateMainControlAutopilot({ ...task, action: "disable" }),
+  ).rejects.toMatchObject({
+    reason: "topic_unavailable",
+  });
+});
+
+test("autopilot reports access_denied when write access changes during prepare", async (context) => {
+  const daemon = await startDaemon(context);
+  const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+    [CLIENT_CAPS.mainControlAutopilot]: true,
+  });
+  const { workspace, mainAgent } = await createWorkspace(
+    socket,
+    directoryWorkspace(daemon, {
+      title: "Autopilot permission",
+      topic: { summary: "Autopilot permission" },
+      mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+    }),
+  );
+  const manager = daemon.daemon.agentManager;
+  const received = vi.spyOn(Session.prototype, "handleMessage");
+  const requireSupport = manager.requireMainControlAutopilotSupport.bind(manager);
+  const prepare = vi
+    .spyOn(manager, "requireMainControlAutopilotSupport")
+    .mockImplementationOnce((...args) => {
+      const index = received.mock.calls.findIndex(
+        ([msg]) => msg.type === "main_control.update_autopilot.request",
+      );
+      const session = received.mock.contexts[index];
+      if (!session) throw new Error("Expected the requesting session");
+      session.setPermissions(["workspace.read"]);
+      return requireSupport(...args);
+    });
+  context.onTestFinished(() => {
+    received.mockRestore();
+    prepare.mockRestore();
+  });
+  const scope = { workspaceId: workspace.id };
+  const { payload } = await request(
+    socket,
+    {
+      type: "main_control.update_autopilot.request",
+      ...scope,
+      action: "prepare",
+    },
+    "rpc_error",
+  );
+  expect(payload).toMatchObject({
+    code: "access_denied",
+    requestType: "main_control.update_autopilot.request",
+  });
+  expect(prepare).toHaveBeenCalledOnce();
+  expect(manager.getAgent(mainAgent!.id)?.session).toBeFalsy();
+  expect(manager.mainControlAutopilot?.get(scope).status).toBe("off");
+});
+
+test.for(["create", "resume", "upgrade history", "join history load"] as const)(
+  "autopilot prepare cannot launch the provider after write access is revoked (%s)",
+  async (path, context) => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const wait = async () => {
+      entered.resolve();
+      await release.promise;
+    };
+    const clients = createTestAgentClients();
+    const codex = clients.codex!;
+    const existingResume = codex.resumeSession.bind(codex);
+    const create = vi.spyOn(codex, "createSession");
+    const resume = vi.spyOn(codex, "resumeSession");
+    const daemon = await startDaemon(context, { agentClients: clients });
+    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+      [CLIENT_CAPS.mainControlAutopilot]: true,
+    });
+    const cwd = join(daemon.staticDir, "cold-main");
+    const moved = cwd + "-offline";
+    await mkdir(cwd);
+    const { workspace, mainAgent } = await createWorkspace(socket, {
+      ...directoryWorkspace(daemon, {
+        title: "Cold prepare authorization",
+        topic: { summary: "Cold prepare authorization" },
+        mainAgent: { config: { provider: "codex", cwd } },
+      }),
+      source: { kind: "directory", path: cwd },
+    });
+    if (!mainAgent) throw new Error("Expected Main Control");
+    const agentId = mainAgent.id;
+    const { agentManager: manager, agentStorage: storage } = daemon.daemon;
+    if (path !== "create") {
+      await openInteractiveAgent(socket, agentId);
+      await manager.closeAgent(agentId);
+      expect((await storage.get(agentId))?.persistence).toBeTruthy();
+    }
+    const loadHistory = () =>
+      ensureAgentLoaded(agentId, {
+        agentManager: manager,
+        agentStorage: storage,
+        logger: createTestLogger(),
+        purpose: "history",
+      });
+    if (path === "upgrade history") {
+      await rename(cwd, moved);
+      const history = await loadHistory();
+      await rename(moved, cwd);
+      if (!history.session) throw new Error("Expected history session");
+      const close = history.session.close.bind(history.session);
+      vi.spyOn(history.session, "close").mockImplementationOnce(async () => {
+        await wait();
+        await close();
+      });
+    }
+    create.mockClear();
+    resume.mockClear();
+    const enteredSupport = Promise.withResolvers<void>();
+    const requireSupport = manager.requireMainControlAutopilotSupport.bind(manager);
+    const support = vi.spyOn(manager, "requireMainControlAutopilotSupport");
+    support.mockImplementationOnce((...args) => {
+      enteredSupport.resolve();
+      return requireSupport(...args);
+    });
+    const received = vi.spyOn(Session.prototype, "handleMessage");
+    const available = vi.spyOn(codex, "isAvailable");
+    const loaderWaiting = Promise.withResolvers<void>();
+    const waitForClose = manager.waitForAgentClose.bind(manager);
+    let historyLoad: ReturnType<typeof loadHistory> | undefined;
+    if (path === "join history load") {
+      await rename(cwd, moved);
+      resume.mockImplementationOnce(async (...args) => {
+        await wait();
+        return existingResume(...args);
+      });
+      historyLoad = loadHistory();
+    } else if (path !== "upgrade history") {
+      available.mockImplementationOnce(async () => {
+        await wait();
+        return true;
+      });
+    }
+    try {
+      if (historyLoad) {
+        await Promise.race([entered.promise, historyLoad]);
+        await rename(moved, cwd);
+        vi.spyOn(manager, "waitForAgentClose").mockImplementationOnce((...args) => {
+          loaderWaiting.resolve();
+          return waitForClose(...args);
+        });
+      }
+      const preparing = request(
+        socket,
+        {
+          type: "main_control.update_autopilot.request",
+          workspaceId: workspace.id,
+          action: "prepare",
+        },
+        "rpc_error",
+      );
+      const settledEarly = preparing.then(() => {
+        throw new Error("Prepare replied before the authorization checkpoint");
+      });
+      await Promise.race([enteredSupport.promise, settledEarly]);
+      const index = received.mock.calls.findIndex(
+        ([msg]) => msg.type === "main_control.update_autopilot.request",
+      );
+      const session = received.mock.contexts[index];
+      if (!session) throw new Error("Expected requesting session");
+      await Promise.race([entered.promise, settledEarly]);
+      if (historyLoad) await Promise.race([loaderWaiting.promise, settledEarly]);
+      session.setPermissions(["workspace.read"]);
+      release.resolve();
+      await expect(preparing).resolves.toMatchObject({ payload: { code: "access_denied" } });
+      await historyLoad;
+      expect(create).not.toHaveBeenCalled();
+      expect(resume).toHaveBeenCalledTimes(path === "join history load" ? 1 : 0);
+      expect(manager.mainControlAutopilot?.get({ workspaceId: workspace.id }).status).toBe("off");
+    } finally {
+      release.resolve();
+      received.mockRestore();
+      available.mockRestore();
+    }
+  },
+);
+
+test("autopilot gets and retries pause for an independent task evicted from the ledger", async (context) => {
+  const daemon = await startDaemon(context);
+  const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+    [CLIENT_CAPS.mainControlAutopilot]: true,
+  });
+  const { workspace } = await createWorkspace(
+    socket,
+    directoryWorkspace(daemon, {
+      title: "Retained automatic advancement",
+      topic: { summary: "Retained automatic advancement" },
+      mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+    }),
+  );
+  const workspaceId = workspace.id;
+  const client = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    clientId: "autopilot-evicted-task",
+    appVersion: CURRENT_APP_VERSION,
+  });
+  context.onTestFinished(() => client.close());
+  await client.connect();
+  const manager = daemon.daemon.agentManager;
+  const store = manager.mainControlAutopilot!;
+  const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
+  const scope = { workspaceId, topicKey: "task:retired" };
+  await ledger.upsert(workspaceId, { taskId: "retired", title: "Retired", status: "completed" });
+  await expect(
+    client.updateMainControlAutopilot({ ...scope, action: "enable" }),
+  ).resolves.toMatchObject({
+    status: "active",
+  });
+  for (let i = 0; i < 50; i++) {
+    await ledger.upsert(workspaceId, {
+      taskId: `newer-${i}`,
+      title: "Newer terminal task",
+      status: "completed",
+    });
+  }
+  expect(await ledger.list(workspaceId)).not.toContainEqual(
+    expect.objectContaining({ taskId: "retired" }),
+  );
+  await expect(client.getMainControlAutopilot(scope)).resolves.toMatchObject({ status: "active" });
+  for (const action of ["enable", "resume"] as const) {
+    await expect(client.updateMainControlAutopilot({ ...scope, action })).rejects.toMatchObject({
+      reason: "topic_unavailable",
+    });
+  }
+  await store.update({ workspaceId }, "enable");
+  await store.update({ workspaceId, topicKey: "task:off" }, "disable");
+  await store.update({ workspaceId: "different-workspace", topicKey: "task:foreign" }, "enable");
+  await store.registerGate({ workspaceId, topicKey: "task:gate" }, "unrelated-gate");
+  for (const topicKey of ["task:missing", "task:off", "task:gate", "task:foreign"]) {
+    const other = { workspaceId, topicKey };
+    await expect(client.getMainControlAutopilot(other)).rejects.toMatchObject({
+      reason: "topic_unavailable",
+    });
+    await expect(
+      client.updateMainControlAutopilot({ ...other, action: "pause" }),
+    ).rejects.toMatchObject({
+      reason: "topic_unavailable",
+    });
+  }
+  const stop = vi.spyOn(manager, "stopMainControlAutopilot").mockResolvedValueOnce(false);
+  const pause = () => client.updateMainControlAutopilot({ ...scope, action: "pause" });
+  await expect(pause()).resolves.toMatchObject({ status: "paused", pausePending: true });
+  await expect(client.getMainControlAutopilot(scope)).resolves.toMatchObject({
+    status: "paused",
+    pausePending: true,
+  });
+  const retried = await pause();
+  expect(retried.status).toBe("paused");
+  expect(retried.pausePending).toBeUndefined();
+  expect(stop).toHaveBeenCalledTimes(2);
+  await expect(client.getMainControlAutopilot(scope)).rejects.toMatchObject({
+    reason: "topic_unavailable",
+  });
+});
+
 test("autopilot observes only its capable authenticated source and preserves topic overrides", async (context) => {
   const daemon = await startDaemon(context);
   const { socket: legacy } = await daemon.connect(LEGACY_CLIENT);
@@ -5840,16 +6370,39 @@ test("autopilot observes only its capable authenticated source and preserves top
     workspaceId,
     status: "off",
     supported: true,
+    topicStopKeys: [],
   });
+  const writer = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    clientId: "autopilot-writer",
+    appVersion: CURRENT_APP_VERSION,
+  });
+  context.onTestFinished(() => writer.close());
+  await writer.connect();
+  const other = await createWorkspace(
+    legacy,
+    directoryWorkspace(daemon, {
+      title: "Unobserved autopilot workspace",
+      topic: { summary: "Outside the observer's scope" },
+      mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+    }),
+  );
+  await writer.updateMainControlAutopilot({ workspaceId: other.workspace.id, action: "enable" });
   await expect(
     client.updateMainControlAutopilot({ workspaceId, action: "enable" }),
   ).resolves.toEqual({
     workspaceId,
     status: "active",
     supported: true,
+    topicStopKeys: [],
   });
   await vi.waitFor(() =>
-    expect(observed).toHaveBeenCalledWith({ workspaceId, status: "active", supported: true }),
+    expect(observed).toHaveBeenCalledWith({
+      workspaceId,
+      status: "active",
+      supported: true,
+      topicStopKeys: [],
+    }),
   );
   const messageId = randomUUID();
   await request(
@@ -5873,13 +6426,14 @@ test("autopilot observes only its capable authenticated source and preserves top
     status: "paused",
     pauseReason: "manual_pause",
     supported: true,
+    topicStopKeys: [],
   });
   await expect(client.getMainControlAutopilot({ workspaceId })).resolves.toMatchObject({
     status: "active",
   });
   await expect(
     client.getMainControlAutopilot({ workspaceId, topicKey: "msg:unknown" }),
-  ).rejects.toThrow("Topic is unavailable");
+  ).rejects.toMatchObject({ message: "Topic is unavailable.", reason: "topic_unavailable" });
   const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
   await ledger.upsert(workspaceId, {
     taskId: "bound-topic",
@@ -5906,7 +6460,24 @@ test("autopilot observes only its capable authenticated source and preserves top
       }),
     ),
   );
+  const store = daemon.daemon.agentManager.mainControlAutopilot!;
+  await store.update(topic, "enable");
+  await vi.waitFor(() =>
+    expect(observed).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workspaceId,
+        topicKey: "task:bound-topic",
+        topicStopKeys: ["task:bound-topic"],
+      }),
+    ),
+  );
+  await expect(client.getMainControlAutopilot({ workspaceId })).resolves.toMatchObject({
+    topicStopKeys: ["task:bound-topic"],
+  });
   expect(observed.mock.calls.filter(([state]) => state.requestedTopicKey)).toHaveLength(0);
+  expect(observed).not.toHaveBeenCalledWith(
+    expect.objectContaining({ workspaceId: other.workspace.id }),
+  );
   expect(unsolicited).not.toHaveBeenCalled();
 });
 
@@ -5965,6 +6536,147 @@ test("autopilot sends one scoped correction for an unambiguous punt, then pauses
     "active",
   );
 });
+
+function holdWorkspaceArchive(socket: WebSocket, workspaceId: string, fail: boolean) {
+  const entered = Promise.withResolvers<FileBackedWorkspaceRegistry>();
+  const release = Promise.withResolvers<void>();
+  const get = FileBackedWorkspaceRegistry.prototype.get;
+  let held = false;
+  const read = vi
+    .spyOn(FileBackedWorkspaceRegistry.prototype, "get")
+    .mockImplementation(async function (this: FileBackedWorkspaceRegistry, id) {
+      if (!held && id === workspaceId) {
+        held = true;
+        entered.resolve(this);
+        await release.promise;
+        if (fail) throw new Error("Archive could not read the workspace");
+      }
+      return get.call(this, id);
+    });
+  const outcome = request(
+    socket,
+    { type: "archive_workspace_request", workspaceId },
+    "archive_workspace_response",
+  ).finally(() => read.mockRestore());
+  const checkpoint = Promise.race([
+    entered.promise,
+    outcome.then(() => {
+      throw new Error("Archive replied before reaching its first workspace read");
+    }),
+  ]);
+  return { checkpoint, release: release.resolve, outcome };
+}
+
+test.for(["provider handoff", "correction"] as const)(
+  "autopilot stops %s at workspace archive start before archivedAt is saved",
+  async (path, context) => {
+    const reached = Promise.withResolvers<void>();
+    const continueTurn = Promise.withResolvers<void>();
+    const policies: Array<string | undefined> = [];
+    const daemon = await startDaemon(context, {
+      agentClients: createTestAgentClients({
+        onStartTurn: (_prompt, _config, options) => {
+          policies.push(options?.getMainControlAutopilotInstructions?.());
+        },
+        assistantText: () => "Should I continue?",
+        beforeTurnComplete:
+          path === "correction"
+            ? async () => {
+                reached.resolve();
+                await continueTurn.promise;
+              }
+            : undefined,
+      }),
+    });
+    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+      [CLIENT_CAPS.mainControlAutopilot]: true,
+    });
+    const { socket: archiveSocket } = await daemon.connect("archive-control", CURRENT_APP_VERSION);
+    const { workspace, mainAgent } = await createWorkspace(
+      socket,
+      directoryWorkspace(daemon, {
+        title: "Autopilot during workspace archive",
+        topic: { summary: "Archive takes effect before the record changes" },
+        mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+      }),
+    );
+    if (!mainAgent) throw new Error("Expected Main Control");
+    const workspaceId = workspace.id;
+    const manager = daemon.daemon.agentManager;
+    const enabled = await request(
+      socket,
+      { type: "main_control.update_autopilot.request", workspaceId, action: "enable" },
+      "main_control.update_autopilot.response",
+    );
+    expect(enabled.payload.state).toMatchObject({ status: "active" });
+    const providerSession = manager.getAgent(mainAgent.id)?.session;
+    if (!providerSession) throw new Error("Expected an interactive provider session");
+    if (path === "provider handoff") {
+      const start = providerSession.startTurn.bind(providerSession);
+      vi.spyOn(providerSession, "startTurn").mockImplementationOnce(async (...args) => {
+        reached.resolve();
+        await continueTurn.promise;
+        return start(...args);
+      });
+    }
+    const oldPermit = await manager.authorizeWorkspaceAutopilot(workspaceId, mainAgent.id);
+    expect(oldPermit()).toBe(true);
+    const submitted = request(
+      socket,
+      {
+        type: "send_agent_message_request",
+        agentId: mainAgent.id,
+        messageId: randomUUID(),
+        text: "Check the build",
+      },
+      "send_agent_message_response",
+    );
+    const failArchive = path === "provider handoff";
+    let archive: ReturnType<typeof holdWorkspaceArchive> | undefined;
+    try {
+      await Promise.race([
+        submitted.then(({ payload }) => {
+          if (!payload.accepted) throw new Error(payload.error ?? "Prompt was not accepted");
+          return reached.promise;
+        }),
+        reached.promise,
+      ]);
+      archive = holdWorkspaceArchive(archiveSocket, workspaceId, failArchive);
+      const registry = await archive.checkpoint;
+      expect(registry.getCommitted(workspaceId)?.archivedAt).toBeNull();
+      expect(oldPermit()).toBe(false);
+      const duringArchive = await manager.authorizeWorkspaceAutopilot(workspaceId, mainAgent.id);
+      expect(duringArchive()).toBe(false);
+      continueTurn.resolve();
+      await expect(submitted).resolves.toMatchObject({ payload: { accepted: true } });
+      await vi.waitFor(() => expect(manager.hasInFlightRun(mainAgent.id)).toBe(false));
+      await manager.flush();
+      expect(policies).toEqual([
+        path === "correction" ? expect.stringContaining("active for this turn only") : undefined,
+      ]);
+      archive.release();
+      const { payload } = await archive.outcome;
+      if (failArchive) {
+        expect(payload.error).toBe("Archive could not read the workspace");
+      } else {
+        expect(payload.archivedAt).toEqual(expect.any(String));
+        const restored = await request(
+          archiveSocket,
+          { type: "workspace.archive.undo.request", workspaceId },
+          "workspace.archive.undo.response",
+        );
+        expect(restored.payload.accepted).toBe(true);
+      }
+      expect(registry.getCommitted(workspaceId)?.archivedAt).toBeNull();
+      expect(oldPermit()).toBe(false);
+      expect(duringArchive()).toBe(false);
+      expect((await manager.authorizeWorkspaceAutopilot(workspaceId, mainAgent.id))()).toBe(true);
+    } finally {
+      continueTurn.resolve();
+      archive?.release();
+    }
+  },
+);
 
 test(
   "autopilot pauses a running correction while leaving a manual turn and its approval intact",
@@ -6266,8 +6978,18 @@ test.for([
     technical: "TS2307: Cannot find module 'missing'.",
     redline: "TS2307: Cannot find module 'missing'; PM must make the final call",
   },
+  {
+    checkpoint: "during workspace archive",
+    technical: "TS2307: Cannot find module 'missing'.",
+    redline: "TS2307: Cannot find module 'missing'; PM must make the final call",
+  },
+  {
+    checkpoint: "queued when workspace archive fails",
+    technical: "TS2307: Cannot find module 'missing'.",
+    redline: "TS2307: Cannot find module 'missing'; PM must make the final call",
+  },
 ] as const)(
-  "autopilot retires the old wake $checkpoint, delivers a new technical blocker, and gates $redline",
+  "autopilot retires the old wake $checkpoint ($redline)",
   async ({ checkpoint, technical, redline }, context) => {
     const seenReports = vi.fn();
     const daemon = await startDaemon(context, {
@@ -6331,21 +7053,40 @@ test.for([
         arguments: { status: "blocked", summary },
       });
     const oldReport = "Build failed with a TypeScript diagnostic.";
+    expect(classifyAutopilotBlocker(oldReport, false)).toBe("technical");
+    const archivesBeforeLedgerWrite = checkpoint === "during workspace archive";
+    const archivesQueuedReport = checkpoint === "queued when workspace archive fails";
+    const archives = archivesBeforeLedgerWrite || archivesQueuedReport;
+    const queued = checkpoint === "queued" || archivesQueuedReport;
     const interrupted = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     context.onTestFinished(() => release.resolve());
+    if (archivesBeforeLedgerWrite) {
+      const sync = WorkspaceTaskLedgerStore.prototype.syncFromTurnOutcome;
+      const write = vi.spyOn(WorkspaceTaskLedgerStore.prototype, "syncFromTurnOutcome");
+      context.onTestFinished(() => write.mockRestore());
+      let holdFirstReport = true;
+      write.mockImplementation(async function (this: WorkspaceTaskLedgerStore, ...args) {
+        if (holdFirstReport && args[0] === workspaceId && args[1] === taskId && args[3]?.reportId) {
+          holdFirstReport = false;
+          interrupted.resolve();
+          await release.promise;
+        }
+        return sync.apply(this, args);
+      });
+    }
     const dispatch = VoiceAssistantWebSocketServer.prototype.dispatchFinishReport;
     const intercept = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
     context.onTestFinished(() => intercept.mockRestore());
     intercept.mockImplementation(
       function (this: VoiceAssistantWebSocketServer, record, report, options) {
-        if (checkpoint === "queued" || !report.prompt.includes(oldReport))
+        if (queued || archivesBeforeLedgerWrite || !report.prompt.includes(oldReport))
           return dispatch.call(this, record, report, options);
         let calls = 0;
         return dispatch.call(this, record, report, {
           ...options,
           async confirmBeforeDispatch() {
-            if (++calls === (checkpoint === "before queueing" ? 1 : 2)) {
+            if (++calls === (checkpoint === "during handoff" ? 2 : 1)) {
               interrupted.resolve();
               await release.promise;
             }
@@ -6361,29 +7102,61 @@ test.for([
           server.hasPendingAutopilotReport(mainAgentId, scope.topicKey),
       );
     expect((await submitReport(oldReport)).isError).not.toBe(true);
-    if (checkpoint === "queued") await vi.waitFor(() => expect(reportIsQueued()).toBe(true));
+    if (queued) await vi.waitFor(() => expect(reportIsQueued()).toBe(true));
     else await interrupted.promise;
 
-    // Resume may finish while a pre-pause dispatch is still awaiting confirmation.
-    const [paused, resumed] = await Promise.all([
-      store.update(scope, "pause"),
-      store.update(scope, "resume"),
-    ]);
-    expect(paused.status).toBe("paused");
-    expect(resumed.status).toBe("active");
-    release.resolve();
-
     const thread = new TopicThreadStore(daemon.paseoHome);
-    await vi.waitFor(async () => {
-      expect(await thread.list({ workspaceId, mainAgentId }, scope.topicKey)).toContainEqual(
-        expect.objectContaining({
-          text: oldReport,
-          reportStatus: "blocked",
-          authorAgentId: child.id,
-        }),
-      );
-      expect(reportIsQueued()).toBe(false);
-    });
+    const oldPermit = await manager.authorizeWorkspaceAutopilot(workspaceId, mainAgentId);
+    expect(oldPermit()).toBe(true);
+    let archive: ReturnType<typeof holdWorkspaceArchive> | undefined;
+    try {
+      if (archives) {
+        const { socket: archiveSocket } = await daemon.connect(
+          "archive-control",
+          CURRENT_APP_VERSION,
+        );
+        archive = holdWorkspaceArchive(archiveSocket, workspaceId, true);
+        expect((await archive.checkpoint).getCommitted(workspaceId)?.archivedAt).toBeNull();
+        expect(oldPermit()).toBe(false);
+        if (archivesQueuedReport) {
+          archive.release();
+          expect((await archive.outcome).payload.error).toBe(
+            "Archive could not read the workspace",
+          );
+        }
+      } else {
+        // Resume may finish while a pre-pause dispatch is still awaiting confirmation.
+        const [paused, resumed] = await Promise.all([
+          store.update(scope, "pause"),
+          store.update(scope, "resume"),
+        ]);
+        expect(paused.status).toBe("paused");
+        expect(resumed.status).toBe("active");
+      }
+      release.resolve();
+      await vi.waitFor(async () => {
+        expect(await thread.list({ workspaceId, mainAgentId }, scope.topicKey)).toContainEqual(
+          expect.objectContaining({
+            text: oldReport,
+            reportStatus: "blocked",
+            authorAgentId: child.id,
+          }),
+        );
+        expect(reportIsQueued()).toBe(false);
+      });
+    } finally {
+      archive?.release();
+    }
+    if (archive) {
+      expect((await archive.outcome).payload.error).toBe("Archive could not read the workspace");
+      expect(oldPermit()).toBe(false);
+      expect((await manager.authorizeWorkspaceAutopilot(workspaceId, mainAgentId))()).toBe(true);
+      const entries = await thread.list({ workspaceId, mainAgentId }, scope.topicKey);
+      expect(entries.filter(({ text }) => text === oldReport)).toHaveLength(1);
+      const task = (await ledger.list(workspaceId)).find((item) => item.taskId === taskId);
+      expect(task?.status).toBe("in_progress");
+      expect(task?.blockingQuestion).toBeUndefined();
+    }
     expect(seenReports).not.toHaveBeenCalled();
     expect((await submitReport(technical)).isError).not.toBe(true);
     await vi.waitFor(
@@ -6397,6 +7170,19 @@ test.for([
       { timeout: 7_000 },
     );
     expect(seenReports.mock.calls.every(([prompt]) => !prompt.includes(oldReport))).toBe(true);
+    if (archives) {
+      const reportIds = (summary: string) =>
+        new Set(
+          intercept.mock.calls
+            .filter(([, report]) => report.prompt.includes(summary))
+            .map(([, report]) => report.id),
+        );
+      const oldIds = reportIds(oldReport);
+      const newIds = reportIds(technical);
+      expect(oldIds.size).toBe(1);
+      expect(newIds.size).toBe(1);
+      expect([...newIds].every((id) => !oldIds.has(id))).toBe(true);
+    }
     await vi.waitFor(() => expect(manager.hasInFlightRun(mainAgentId)).toBe(false));
     expect(seenReports).toHaveBeenCalledTimes(1);
     const task = (await ledger.list(workspaceId)).find((item) => item.taskId === taskId);
@@ -6438,6 +7224,7 @@ const optionalPropertyDiagnostic =
 
 test.for([
   { route: "technical", summary: optionalPropertyDiagnostic },
+  { route: "off", summary: optionalPropertyDiagnostic },
   { route: "manual", summary: optionalPropertyDiagnostic + " 要不要改接口？" },
   {
     route: "redline_gate",
@@ -6509,7 +7296,7 @@ test.for([
     );
     await openInteractiveAgent(socket, mainAgentId);
     const store = manager.mainControlAutopilot!;
-    await store.update(scope, "enable");
+    if (route !== "off") await store.update(scope, "enable");
 
     const report = await tools.callTool({
       name: "report_to_parent",
@@ -6528,6 +7315,7 @@ test.for([
           expect(task).toMatchObject({ status: "awaiting_decision", blockingQuestion: summary });
           expect(store.get(scope)).toMatchObject({ status: "paused", pauseReason: "redline_gate" });
           expect(notify).toHaveBeenCalledTimes(1);
+          if (route === "off") expect(store.setting(scope).status).toBe("off");
         }
         if (route === "redline_gate") {
           expect(await thread.list({ workspaceId, mainAgentId }, scope.topicKey)).toContainEqual(
@@ -6550,6 +7338,155 @@ test.for([
       { timeout: 7_000 },
     );
     if (route === "redline_gate") expect(seenReports).not.toHaveBeenCalled();
+  },
+  TEST_TIMEOUT,
+);
+
+test.for([
+  {
+    checkpoint: "before the task ledger decision",
+    status: "blocked",
+    taskStatus: "awaiting_decision",
+  },
+  { checkpoint: "after ordinary delivery queues", status: "completed", taskStatus: "in_progress" },
+] as const)(
+  "autopilot respects disable $checkpoint",
+  async ({ status, taskStatus }, context) => {
+    const mainPrompt = "Keep the current turn open until the report queues.";
+    const mainStarted = Promise.withResolvers<void>();
+    const releaseMain = Promise.withResolvers<void>();
+    const onStartTurn = vi.fn();
+    const daemon = await startDaemon(context, {
+      mcpEnabled: true,
+      agentClients: createTestAgentClients({
+        onStartTurn,
+        beforeTurnComplete: async (prompt) => {
+          if (!JSON.stringify(prompt).includes(mainPrompt)) return;
+          mainStarted.resolve();
+          await releaseMain.promise;
+        },
+      }),
+    });
+    context.onTestFinished(() => releaseMain.resolve());
+    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+      [CLIENT_CAPS.mainControlAutopilot]: true,
+      [CLIENT_CAPS.workspaceButlerV1]: true,
+    });
+    const config = { provider: "codex" as const, cwd: daemon.staticDir };
+    const { workspace, mainAgent } = await createWorkspace(
+      socket,
+      directoryWorkspace(daemon, {
+        title: "Disable automatic advancement during report delivery",
+        topic: { summary: "Report delivery" },
+        mainAgent: { config },
+      }),
+    );
+    const workspaceId = workspace.id;
+    const mainAgentId = mainAgent!.id;
+    const taskId = randomUUID();
+    const topicKey = `task:${taskId}`;
+    const manager = daemon.daemon.agentManager;
+    const child = await manager.createAgent(config, undefined, {
+      workspaceId,
+      labels: {
+        [PARENT_AGENT_ID_LABEL]: mainAgentId,
+        [PARENT_REPORTING_LABEL]: "explicit",
+        [TASK_ID_LABEL]: taskId,
+      },
+    });
+    const participants = [{ agentId: child.id, boundBy: mainAgentId }];
+    if (status === "completed") {
+      // A second participant makes this an ordinary delivery that needs to wake Main Control.
+      const teammate = await manager.createAgent(config, undefined, { workspaceId });
+      participants.push({ agentId: teammate.id, boundBy: mainAgentId });
+    }
+    const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
+    await ledger.upsert(workspaceId, {
+      taskId,
+      title: "Report task",
+      status: "in_progress",
+      leadAgentId: child.id,
+      participants,
+    });
+    const tools = new Client({ name: "autopilot-disable-report", version: "1" });
+    context.onTestFinished(() => tools.close());
+    await tools.connect(
+      new StreamableHTTPClientTransport(
+        new URL(`http://127.0.0.1:${daemon.port}/mcp/agents?callerAgentId=${child.id}`),
+      ),
+    );
+    await openInteractiveAgent(socket, mainAgentId);
+    const setAutopilot = (action: "enable" | "disable") =>
+      request(
+        socket,
+        { type: "main_control.update_autopilot.request", workspaceId, topicKey, action },
+        "main_control.update_autopilot.response",
+      );
+    expect((await setAutopilot("enable")).payload.state?.status).toBe("active");
+
+    const ledgerReached = Promise.withResolvers<void>();
+    const releaseLedger = Promise.withResolvers<void>();
+    context.onTestFinished(() => releaseLedger.resolve());
+    if (status === "blocked") {
+      const sync = WorkspaceTaskLedgerStore.prototype.syncFromTurnOutcome;
+      const write = vi.spyOn(WorkspaceTaskLedgerStore.prototype, "syncFromTurnOutcome");
+      context.onTestFinished(() => write.mockRestore());
+      write.mockImplementation(async function (this: WorkspaceTaskLedgerStore, ...args) {
+        if (args[0] === workspaceId && args[1] === taskId && args[3]?.reportId) {
+          ledgerReached.resolve();
+          await releaseLedger.promise;
+        }
+        return sync.apply(this, args);
+      });
+    } else {
+      const started = await request(
+        socket,
+        {
+          type: "send_agent_message_request",
+          agentId: mainAgentId,
+          text: mainPrompt,
+          messageId: randomUUID(),
+        },
+        "send_agent_message_response",
+      );
+      expect(started.payload.accepted).toBe(true);
+      await mainStarted.promise;
+    }
+    const dispatch = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
+    context.onTestFinished(() => dispatch.mockRestore());
+    const summary =
+      status === "blocked" ? "Build failed with a TypeScript diagnostic." : "Build passed.";
+    const existingTurns = onStartTurn.mock.calls.length;
+    try {
+      expect(
+        (await tools.callTool({ name: "report_to_parent", arguments: { status, summary } }))
+          .isError,
+      ).not.toBe(true);
+      if (status === "blocked") await ledgerReached.promise;
+      else
+        await vi.waitFor(() =>
+          expect(
+            dispatch.mock.contexts.some(
+              (server) =>
+                server instanceof VoiceAssistantWebSocketServer &&
+                server.hasPendingAutopilotReport(mainAgentId, topicKey),
+            ),
+          ).toBe(true),
+        );
+      expect((await setAutopilot("disable")).payload.state?.status).toBe("off");
+    } finally {
+      releaseLedger.resolve();
+      releaseMain.resolve();
+    }
+    await expect(dispatch.mock.results[0]?.value).resolves.toBeUndefined();
+    const task = (await ledger.list(workspaceId)).find((item) => item.taskId === taskId);
+    expect(task).toMatchObject({ status: taskStatus });
+    expect(task?.blockingQuestion).toBe(status === "blocked" ? summary : undefined);
+    expect(onStartTurn).toHaveBeenCalledTimes(existingTurns);
+    const thread = new TopicThreadStore(daemon.paseoHome);
+    expect(await thread.list({ workspaceId, mainAgentId }, topicKey)).toContainEqual(
+      expect.objectContaining({ text: summary, reportStatus: status, authorAgentId: child.id }),
+    );
   },
   TEST_TIMEOUT,
 );

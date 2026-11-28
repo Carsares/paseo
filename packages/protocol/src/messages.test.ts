@@ -144,7 +144,7 @@ describe("main control autopilot protocol compatibility", () => {
     supported: true,
   };
 
-  test.each(["pause", "resume"] as const)("accepts the %s RPC request", (action) => {
+  test.each(["pause", "resume", "prepare"] as const)("accepts the %s RPC request", (action) => {
     const request = {
       type: "main_control.update_autopilot.request",
       ...topic,
@@ -211,6 +211,54 @@ describe("main control autopilot protocol compatibility", () => {
     };
 
     expect(SessionOutboundMessageSchema.parse(response)).toEqual(response);
+    const rejection = {
+      type: "main_control.update_autopilot.response",
+      payload: { requestId: "request-2", state: null, error: "Old server rejection" },
+    };
+    expect(SessionOutboundMessageSchema.parse(rejection)).toEqual(rejection);
+  });
+
+  test("accepts structured reasons on state, observation, and a rejected update", () => {
+    const state = {
+      ...workspace,
+      status: "off",
+      supported: false,
+      unavailableReason: "workspace_not_topic",
+    };
+    const messages = [
+      {
+        type: "main_control.get_autopilot.response",
+        payload: { requestId: "request-1", state, error: null },
+      },
+      {
+        type: "main_control.autopilot.changed",
+        payload: { ...state, subscriptionId: "subscription-1" },
+      },
+      {
+        type: "main_control.update_autopilot.response",
+        payload: {
+          requestId: "request-2",
+          state: null,
+          error: "Main Control is unavailable.",
+          unavailableReason: "main_control_unavailable",
+        },
+      },
+      {
+        type: "main_control.autopilot.changed",
+        payload: {
+          ...workspace,
+          status: "off",
+          supported: false,
+          canPrepare: true,
+          unavailableReason: "main_control_unavailable",
+          topicStopKeys: ["task:T-1"],
+          subscriptionId: "subscription-1",
+        },
+      },
+    ];
+    for (const message of messages) {
+      expect(SessionOutboundMessageSchema.parse(message)).toEqual(message);
+    }
   });
 });
 

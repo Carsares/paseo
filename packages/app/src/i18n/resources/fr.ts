@@ -23,6 +23,16 @@ export const fr: TranslationResources = {
     hideEvidence: "Masquer le passage source",
   },
   mainControlAutopilot: {
+    accessDenied: "Vous n’avez pas l’autorisation de gérer la progression automatique.",
+    prepare: "Préparer le contrôle principal",
+    topicStops: "Sujets à arrêter ({{count}})",
+    untitledTopic: "Sujet sans titre {{number}}",
+    workspaceNotTopic: "Cet espace de travail n’est pas configuré en tant que sujet.",
+    mainControlUnavailable: "Le contrôle principal est actuellement indisponible.",
+    workspaceUnavailable: "Cet espace de travail n’est plus disponible.",
+    topicUnavailable: "Ce sujet n’est plus disponible.",
+    requestUnavailable: "La progression automatique est actuellement indisponible.",
+    changeUnconfirmed: "Impossible de confirmer la modification.",
     unsupported:
       "Le fournisseur ou le mode actuel ne prend pas en charge la progression automatique.",
     retryPause: "Réessayer la mise en pause",

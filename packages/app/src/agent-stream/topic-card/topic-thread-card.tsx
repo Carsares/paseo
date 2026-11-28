@@ -13,6 +13,7 @@ import { buildTopicControlSelectionKey } from "@/stores/topic-stream-view-store"
 import { useVerifiedTopicRoute } from "./topic-control-actions";
 import { selectTopicCardConclusion, TopicControlDetails } from "./topic-control-details";
 import { TopicControlOperations } from "./topic-control-operations";
+import { isActiveTopicRun } from "./topic-control-progress";
 import { TopicControlPermission } from "./topic-control-permission";
 import { MainControlAutopilot } from "@/panels/main-control-autopilot";
 import type { ComposerAttachment } from "@/attachments/types";
@@ -633,6 +634,7 @@ export interface TopicThreadCardProps {
   workspaceId?: string;
   topic: TopicUnit;
   mainAgentId?: string;
+  workspaceHasTopic?: boolean;
   controlEnabled?: boolean;
   controlClient?: DaemonClient | null;
   control?: TopicControlView;
@@ -1264,11 +1266,6 @@ function TopicCardReplySections({
           {reportDisclosure}
         </TopicControlDetails>
       ) : null}
-      {controlEnabled && !control ? (
-        <Text style={styles.conclusionSummary} testID="topic-required-reports-unavailable">
-          {t("topicWorkbench.control.reportStatusUnavailable")}
-        </Text>
-      ) : null}
       {disclosure.conclusions.length ? (
         <TopicReplyDisclosure
           topicKey={topic.topicKey}
@@ -1571,19 +1568,67 @@ function useTopicReplyDisclosure(
   };
 }
 
+function isActiveAutopilotTopic(topic: TopicUnit, control?: TopicControlView): boolean {
+  const { topicKey, taskId, rootMessageId, lifecycleStatus } = topic;
+  if (
+    topicKey !== (taskId ? `task:${taskId}` : `msg:${rootMessageId}`) ||
+    (!taskId && !rootMessageId)
+  )
+    return false;
+  if (topic.task) {
+    return (
+      topic.task.status !== "completed" &&
+      topic.task.status !== "deferred" &&
+      topic.task.status !== "canceled"
+    );
+  }
+  return (
+    lifecycleStatus === "dispatching" ||
+    lifecycleStatus === "aggregating" ||
+    lifecycleStatus === "blocked" ||
+    lifecycleStatus === "awaitingReport" ||
+    (control?.delegations.some(isActiveTopicRun) ?? false)
+  );
+}
+
 function TopicCardAutopilot({
   serverId,
   workspaceId,
   mainAgentId,
+  workspaceHasTopic,
+  isPaneFocused,
+  mayControl,
   topic,
-}: Pick<TopicThreadCardProps, "serverId" | "workspaceId" | "mainAgentId" | "topic">) {
-  if (!serverId || !workspaceId || !mainAgentId) return null;
-  const { topicKey, taskId, rootMessageId } = topic;
-  const hasAddress = taskId
-    ? topicKey === `task:${taskId}`
-    : rootMessageId && topicKey === `msg:${rootMessageId}`;
-  if (!hasAddress) return null;
-  return <MainControlAutopilot serverId={serverId} workspaceId={workspaceId} topicKey={topicKey} />;
+  control,
+  controlAuthority,
+}: Pick<
+  TopicThreadCardProps,
+  | "serverId"
+  | "workspaceId"
+  | "mainAgentId"
+  | "topic"
+  | "control"
+  | "workspaceHasTopic"
+  | "isPaneFocused"
+> & { mayControl: boolean; controlAuthority?: TopicControlObservation | null }) {
+  if (!workspaceHasTopic || !isPaneFocused || !mayControl) return null;
+  if (!serverId || !workspaceId || !mainAgentId || !isActiveAutopilotTopic(topic, control))
+    return null;
+  return (
+    <MainControlAutopilot
+      serverId={serverId}
+      workspaceId={workspaceId}
+      topicKey={topic.topicKey}
+      controlAuthority={controlAuthority}
+    />
+  );
+}
+
+function autopilotControlAuthority(
+  controlEnabled: boolean,
+  observation: TopicControlObservation | null | undefined,
+) {
+  return controlEnabled ? (observation ?? null) : undefined;
 }
 
 const TopicFullThreadCard = memo(function TopicFullThreadCard({
@@ -1592,6 +1637,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
   workspaceId,
   topic,
   mainAgentId,
+  workspaceHasTopic = false,
   controlEnabled = false,
   controlClient = null,
   control,
@@ -2065,7 +2111,12 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
           serverId={serverId}
           workspaceId={workspaceId}
           mainAgentId={mainAgentId}
+          workspaceHasTopic={workspaceHasTopic}
+          isPaneFocused={isPaneFocused}
+          mayControl={mayControl}
+          controlAuthority={autopilotControlAuthority(controlEnabled, controlObservation)}
           topic={topic}
+          control={control}
         />
 
         <TopicRootPrompt topic={topic} imageReader={imageReader} />

@@ -25,7 +25,7 @@ function connection() {
     released,
     failures,
     requests,
-    observe: (signal?: AbortSignal) =>
+    observe: (signal?: AbortSignal, onDisconnected?: () => void) =>
       subscriptions.observe<Snapshot>(
         (accept) =>
           new Promise((resolve) => {
@@ -36,6 +36,10 @@ function connection() {
             });
           }),
         signal,
+        undefined,
+        onDisconnected
+          ? { accepts: () => true, release: async (id) => void released.push(id), onDisconnected }
+          : undefined,
       ),
   };
 }
@@ -122,6 +126,33 @@ test("surviving handles use new remote IDs after reconnect and released handles 
   expect(seen).toEqual(["old-a", "new-a", "update"]);
   expect(a.subscriptionId).toBe("new-a");
   await a.release();
+});
+
+test("reports scoped disconnect before a synchronous replacement snapshot", async () => {
+  const c = connection();
+  const generic = c.observe();
+  const events: string[] = [];
+  const scoped = c.observe(undefined, () => events.push("connection lost"));
+  scoped.subscribe({ snapshot: (s) => events.push(s.subscriptionId), update() {} });
+  generic.subscribe({
+    snapshot() {},
+    update() {},
+    error: () => events.push("generic error"),
+  });
+  c.requests[0]!("old-generic");
+  c.requests[1]!("old-scoped");
+  await Promise.all([generic.ready, scoped.ready]);
+  // Readiness settles before the registration promise clears its pending slot.
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  c.subscriptions.disconnected();
+  c.subscriptions.disconnected();
+  c.subscriptions.restore();
+  c.requests[2]!("new-generic");
+  c.requests[3]!("new-scoped");
+  expect(events).toEqual(["old-scoped", "connection lost", "new-scoped"]);
+  await c.subscriptions.close();
+  expect(events).toHaveLength(3);
+  expect(c.failures).toEqual([]);
 });
 
 test("a late listener after bounded replay overflow gets a fresh snapshot", async () => {

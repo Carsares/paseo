@@ -27,7 +27,7 @@ import {
   resetInMemoryPeerDispatchStateForTest,
   type PeerDispatchTerminalOutcome,
 } from "./envelope.js";
-import { MAX_SUBAGENT_INBOX_WAIT_MS } from "./delivery.js";
+import { AutopilotReportWakeExpiredError, MAX_SUBAGENT_INBOX_WAIT_MS } from "./delivery.js";
 import { buildAgentPrompt } from "../prompt-attachments.js";
 import {
   PeerRecipientNotReadyError,
@@ -55,6 +55,39 @@ function createClock() {
     },
   };
 }
+
+test("archive expires queued and buffered autopilot reports only in its workspace", async () => {
+  const scenario = inboxScenario();
+  let expired = false;
+  const queued = scenario.report("queued", {
+    subagentInbox: "urgent",
+    autopilotWorkspaceId: "archiving",
+    allowAutopilotWake: () => !expired,
+    autopilotWakeExpired: () => expired,
+  });
+  const buffered = scenario.report("buffered", {
+    autopilotWorkspaceId: "archiving",
+    allowAutopilotWake: () => !expired,
+    autopilotWakeExpired: () => expired,
+  });
+  const unrelated = scenario.report("unrelated", {
+    autopilotWorkspaceId: "other",
+    allowAutopilotWake: () => !expired,
+    autopilotWakeExpired: () => expired,
+  });
+  expired = true;
+  scenario.delivery.expireWorkspaceAutopilotReports("archiving");
+  await expect(queued.dispatched).rejects.toBeInstanceOf(AutopilotReportWakeExpiredError);
+  await expect(buffered.dispatched).rejects.toBeInstanceOf(AutopilotReportWakeExpiredError);
+  expect(scenario.delivery.getInbox?.("main")?.items).toMatchObject([{ agentId: "unrelated" }]);
+  expect(scenario.dispatch).not.toHaveBeenCalled();
+  scenario.delivery.withdrawPending(
+    "main",
+    (source) => source.kind === "agent-message" && source.agentId === "unrelated",
+  );
+  await expect(unrelated.dispatched).rejects.toMatchObject({ name: "AbortError" });
+  await scenario.delivery.close();
+});
 
 function inboxScenario(activeChildrenByTask?: ReadonlyMap<string | undefined, Set<string>>) {
   const clock = createClock();

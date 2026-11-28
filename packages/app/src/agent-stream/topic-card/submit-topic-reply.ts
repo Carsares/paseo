@@ -25,6 +25,8 @@ import {
   type RecoveredTopicReplyTarget,
 } from "@/stores/draft-store";
 import { buildDraftStoreKey } from "@/stores/draft-keys";
+import { useSessionStore } from "@/stores/session-store";
+import { selectWorkspace } from "@/stores/session-store-hooks/selectors";
 import { userAttachmentsOnly } from "@/attachments/workspace-attachment-utils";
 import {
   buildTopicReplyDraftKey,
@@ -743,7 +745,8 @@ export async function deliverQueuedTopicReply(input: {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     let control: TopicReplyControl | undefined;
-    if (target.control || client?.supportsWorkspaceTopicControl?.()) {
+    const workspace = selectWorkspace(useSessionStore.getState(), serverId, workspaceId);
+    if (target.control || (workspace?.topic && client?.supportsWorkspaceTopicControl?.())) {
       if (!client) throw new Error(i18n.t("workspace.terminal.hostDisconnected"));
       // Queue entries retain a recipient choice, never permission to write.
       control = await new Promise<TopicReplyControl>((resolve, reject) => {

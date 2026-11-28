@@ -185,6 +185,8 @@ export interface WorkspaceRegistry {
   listAll(): Promise<PersistedWorkspaceRecord[]>;
   listActive(): Promise<PersistedWorkspaceRecord[]>;
   get(workspaceId: string): Promise<PersistedWorkspaceRecord | null>;
+  /** Inspect the current committed record after the registry has been loaded. */
+  getCommitted?(workspaceId: string): PersistedWorkspaceRecord | null;
   update(
     workspaceId: string,
     updater: (record: PersistedWorkspaceRecord) => PersistedWorkspaceRecord,
@@ -200,6 +202,87 @@ export interface WorkspaceRegistry {
   subscribeToMutations?(
     listener: (mutation: WorkspaceMutation) => void | Promise<void>,
   ): () => void;
+}
+
+type WorkspaceArchiveRegistry = Pick<WorkspaceRegistry, "get" | "getCommitted">;
+
+const workspaceArchives = new WeakMap<
+  WorkspaceArchiveRegistry,
+  Map<string, { sources: Set<object | symbol>; permit?: object }>
+>();
+const workspaceArchiveStartListeners = new WeakMap<
+  WorkspaceArchiveRegistry,
+  Set<(workspaceId: string) => void>
+>();
+
+export function subscribeToWorkspaceArchiveStarts(
+  registry: WorkspaceArchiveRegistry,
+  listener: (workspaceId: string) => void,
+): () => void {
+  const listeners = workspaceArchiveStartListeners.get(registry) ?? new Set();
+  listeners.add(listener);
+  workspaceArchiveStartListeners.set(registry, listeners);
+  return () => {
+    if (listeners.delete(listener) && !listeners.size)
+      workspaceArchiveStartListeners.delete(registry);
+  };
+}
+
+function getWorkspaceArchives(registry: WorkspaceArchiveRegistry) {
+  let archives = workspaceArchives.get(registry);
+  if (!archives) {
+    archives = new Map();
+    workspaceArchives.set(registry, archives);
+  }
+  return archives;
+}
+
+export function isWorkspaceArchivePending(registry: WorkspaceArchiveRegistry, workspaceId: string) {
+  return (workspaceArchives.get(registry)?.get(workspaceId)?.sources.size ?? 0) > 0;
+}
+
+export function captureWorkspaceArchivePermit(
+  registry: WorkspaceArchiveRegistry,
+  workspaceId: string,
+) {
+  const archives = getWorkspaceArchives(registry);
+  const current = archives.get(workspaceId) ?? {
+    sources: new Set<object | symbol>(),
+    permit: undefined,
+  };
+  if (current.sources.size) return () => false;
+  const permit = (current.permit ??= {});
+  archives.set(workspaceId, current);
+  return () => archives.get(workspaceId)?.permit === permit;
+}
+
+export function trackWorkspaceArchive(
+  registry: WorkspaceArchiveRegistry,
+  workspaceId: string,
+  source: object | symbol,
+  active: boolean,
+): boolean {
+  const archives = getWorkspaceArchives(registry);
+  const current = archives.get(workspaceId);
+  if (!active) {
+    if (current?.sources.delete(source) && !current.sources.size) archives.delete(workspaceId);
+    return false;
+  }
+  const sources = current?.sources ?? new Set<object | symbol>();
+  const starting = sources.size === 0;
+  sources.add(source);
+  // Starting an archive retires existing permits even if the archive later fails or is undone.
+  archives.set(workspaceId, { sources });
+  if (starting) {
+    for (const listener of workspaceArchiveStartListeners.get(registry) ?? []) {
+      try {
+        listener(workspaceId);
+      } catch {
+        process.emitWarning("Workspace archive start listener failed");
+      }
+    }
+  }
+  return starting;
 }
 
 type RegistryRecord = PersistedProjectRecord | PersistedWorkspaceRecord;
@@ -259,6 +342,10 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
 
   async get(id: string): Promise<TRecord | null> {
     await this.load();
+    return this.getCommitted(id);
+  }
+
+  getCommitted(id: string): TRecord | null {
     return this.cache.get(id) ?? null;
   }
 

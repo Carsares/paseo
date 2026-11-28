@@ -3628,6 +3628,15 @@ export const MainControlAutopilotPauseReasonSchema = z.enum([
 ]);
 export type MainControlAutopilotPauseReason = z.infer<typeof MainControlAutopilotPauseReasonSchema>;
 
+const MainControlAutopilotUnavailableReasonSchema = z.enum([
+  "workspace_not_topic",
+  "main_control_unsupported",
+  "main_control_unavailable",
+  "workspace_unavailable",
+  "topic_unavailable",
+  "access_denied",
+]);
+
 export const MainControlAutopilotStateSchema = MainControlAutopilotScopeSchema.extend({
   status: z.enum(["off", "active", "paused"]),
   pauseReason: MainControlAutopilotPauseReasonSchema.optional(),
@@ -3635,6 +3644,9 @@ export const MainControlAutopilotStateSchema = MainControlAutopilotScopeSchema.e
   requestedTopicKey: MainControlAutopilotScopeSchema.shape.topicKey,
   pausePending: z.boolean().optional(),
   supported: z.boolean().optional(),
+  unavailableReason: MainControlAutopilotUnavailableReasonSchema.optional(),
+  canPrepare: z.boolean().optional(),
+  topicStopKeys: z.array(z.string()).optional(),
 });
 export type MainControlAutopilotState = z.infer<typeof MainControlAutopilotStateSchema>;
 
@@ -3644,6 +3656,7 @@ export const MainControlAutopilotActionSchema = z.enum([
   "pause",
   "resume",
   "inherit",
+  "prepare",
 ]);
 export type MainControlAutopilotAction = z.infer<typeof MainControlAutopilotActionSchema>;
 
@@ -3660,6 +3673,7 @@ const MainControlAutopilotResultSchema = z.object({
   requestId: z.string(),
   state: MainControlAutopilotStateSchema.nullable(),
   error: z.string().nullable(),
+  unavailableReason: MainControlAutopilotUnavailableReasonSchema.optional(),
 });
 export const MainControlGetAutopilotResponseSchema = z.object({
   type: z.literal("main_control.get_autopilot.response"),

@@ -18,7 +18,11 @@ import { sendPreparedPromptToAgent } from "./agent-prompt.js";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { describe, expect, test } from "vitest";
 import { createTestLogger } from "../../test-utils/test-logger.js";
-import type { AgentClient, AgentStreamEvent } from "./agent-sdk-types.js";
+import {
+  AgentTurnStartRejectedError,
+  type AgentClient,
+  type AgentStreamEvent,
+} from "./agent-sdk-types.js";
 import { toStoredAgentRecord } from "./agent-projections.js";
 import { AgentManager } from "./agent-manager.js";
 import { buildProviderRegistry } from "./provider-registry.js";
@@ -275,6 +279,62 @@ function createProviderHarness(options: ProviderHarnessOptions = {}) {
 function eventsOfType(events: AgentStreamEvent[], type: AgentStreamEvent["type"]) {
   return events.filter((event) => event.type === type);
 }
+
+test.each([
+  { provider: "antigravity", mode: "full-access" },
+  { provider: "antigravity", mode: "plan" },
+  { provider: "plugin-direct", mode: "full-access" },
+])("keeps $provider in $mode ineligible for automatic advancement", async ({ provider, mode }) => {
+  const harness = createProviderHarness({
+    capabilities: [...CAPABILITIES, "session.can_stop_runtime"],
+    completeTurn: false,
+  });
+  const registry = new PluginAgentClientRegistry(createTestLogger());
+  registry.replace([{ ...harness.registration, id: provider }]);
+  try {
+    const session = await registry.clients()[provider].createSession({ provider, cwd: tmpdir() });
+    const open = harness.inputs.find((input) => input.type === "session.open")!;
+    harness.emit({
+      type: "session.config",
+      sessionId: open.sessionId,
+      config: { mode, models: [], modes: [{ id: mode, label: mode }], thinkingOptions: [] },
+    });
+    expect(await session.getCurrentMode()).toBe(mode);
+    expect(session.supportsMainControlAutopilot?.()).toBe(false);
+    await expect(
+      session.startTurn("manual prompt", { clientMessageId: "manual" }),
+    ).resolves.toEqual({ turnId: "turn-1" });
+
+    let instructionReads = 0;
+    await expect(
+      session.startTurn("automatic prompt", {
+        getMainControlAutopilotInstructions: () => {
+          instructionReads++;
+          return "trusted per-turn instructions";
+        },
+      }),
+    ).rejects.toBeInstanceOf(AgentTurnStartRejectedError);
+    expect(instructionReads).toBe(0);
+    expect(
+      harness.inputs.filter(
+        (input) => input.type === "session.prompt" || input.type === "session.interrupt",
+      ),
+    ).toEqual([
+      {
+        type: "session.prompt",
+        sessionId: open.sessionId,
+        prompt: {
+          clientMessageId: "manual",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "manual prompt" }] },
+        },
+      },
+    ]);
+    await session.close();
+  } finally {
+    await registry.shutdown();
+  }
+});
 
 test("preserves skills in a plugin session's command list", async () => {
   const harness = createProviderHarness();

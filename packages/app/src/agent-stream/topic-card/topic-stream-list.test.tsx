@@ -260,9 +260,15 @@ describe("TopicStreamList & read-watermark integration", () => {
       supportsAutopilot: true,
     });
     const scope = { workspaceId: WORKSPACE_ID, topicKey: "msg:m-1" };
-    const initial: MainControlAutopilotState = { ...scope, status: "active", inherited: true };
+    const initial: MainControlAutopilotState = {
+      ...scope,
+      status: "active",
+      inherited: true,
+      supported: true,
+    };
     const pause: MainControlAutopilotState = {
       ...scope,
+      supported: true,
       status: "paused",
       pauseReason: "manual_pause",
       inherited: false,
@@ -288,6 +294,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       clientGeneration: 1,
       connectionEpoch: 1,
       client: {
+        getLastServerInfoMessage: () => ({ permissions: ["workspace.write"] }),
         getMainControlAutopilot,
         updateMainControlAutopilot,
         onMainControlAutopilotChanged,
@@ -305,13 +312,14 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={queryClient}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}
-            streamItems={makeStreamItems()}
+            streamItems={makeStreamItems().slice(0, 1)}
             streamHead={[]}
             pendingPermissions={[]}
-            isTurnActive={false}
+            isTurnActive
             isPaneFocused
           />
         </PaneProvider>
@@ -361,6 +369,7 @@ describe("TopicStreamList & read-watermark integration", () => {
     const taskScope = { workspaceId: WORKSPACE_ID, topicKey: "task:T-1" };
     const cancelled: MainControlAutopilotState = {
       ...taskScope,
+      supported: true,
       status: "paused",
       pauseReason: "manual_pause",
     };
@@ -381,6 +390,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       clientGeneration: 1,
       connectionEpoch: 1,
       client: {
+        getLastServerInfoMessage: () => ({ permissions: ["workspace.write"] }),
         getMainControlAutopilot,
         updateMainControlAutopilot,
         onMainControlAutopilotChanged: (callback: typeof publish) => {
@@ -394,13 +404,14 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={queryClient}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}
-            streamItems={makeStreamItems()}
+            streamItems={makeStreamItems().slice(0, 1)}
             streamHead={[]}
             pendingPermissions={[]}
-            isTurnActive={false}
+            isTurnActive
             isPaneFocused
           />
         </PaneProvider>
@@ -435,9 +446,19 @@ describe("TopicStreamList & read-watermark integration", () => {
       [{ ...taskScope, action: "pause" }],
       [{ ...taskScope, action: "pause" }],
     ]);
-    act(() => publish({ ...taskScope, status: "paused", supported: false }));
-    expect(card.getByText("mainControlAutopilot.unsupported")).toBeTruthy();
+    act(() => publish({ ...taskScope, status: "paused" }));
+    expect(card.getByText("mainControlAutopilot.requestUnavailable")).toBeTruthy();
     expect(card.queryByRole("button", { name: "mainControlAutopilot.resume" })).toBeNull();
+    expect(card.getByRole("switch").getAttribute("aria-checked")).toBe("true");
+    act(() =>
+      publish({
+        ...taskScope,
+        status: "off",
+        supported: false,
+        unavailableReason: "main_control_unsupported",
+      }),
+    );
+    expect(card.getByText("mainControlAutopilot.unsupported")).toBeTruthy();
     expect(card.queryByRole("switch")).toBeNull();
   });
 
@@ -481,6 +502,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={qc}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}
@@ -562,6 +584,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={qc}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}
@@ -631,6 +654,7 @@ describe("TopicStreamList & read-watermark integration", () => {
           <PaneProvider value={makePaneContextValue()}>
             <TopicStreamList
               {...scope}
+              workspaceHasTopic
               mainAgentId={MAIN_AGENT_ID}
               streamItems={[
                 ...streamItems,
@@ -709,6 +733,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={qc}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}
@@ -747,6 +772,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={qc}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}
@@ -785,6 +811,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={qc}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}
@@ -849,6 +876,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={queryClient}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}
@@ -889,6 +917,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={qc}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}
@@ -939,6 +968,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={qc}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}
@@ -1000,6 +1030,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={qc}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}
@@ -1079,6 +1110,7 @@ describe("TopicStreamList & read-watermark integration", () => {
         <QueryClientProvider client={qc}>
           <PaneProvider value={makePaneContextValue()}>
             <TopicStreamList
+              workspaceHasTopic
               serverId={SERVER_ID}
               workspaceId={WORKSPACE_ID}
               mainAgentId={MAIN_AGENT_ID}
@@ -1489,6 +1521,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={qc}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}
@@ -1537,6 +1570,7 @@ describe("TopicStreamList & read-watermark integration", () => {
         <PaneProvider value={makePaneContextValue()}>
           <TopicMessageJumpProvider store={jumps}>
             <TopicStreamList
+              workspaceHasTopic
               serverId={SERVER_ID}
               workspaceId={WORKSPACE_ID}
               mainAgentId={MAIN_AGENT_ID}
@@ -1581,6 +1615,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={new QueryClient()}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}
@@ -1715,6 +1750,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={qc}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}
@@ -1907,6 +1943,7 @@ describe("TopicStreamList & read-watermark integration", () => {
         <QueryClientProvider client={qc}>
           <PaneProvider value={makePaneContextValue()}>
             <TopicStreamList
+              workspaceHasTopic
               serverId={SERVER_ID}
               workspaceId={WORKSPACE_ID}
               mainAgentId={MAIN_AGENT_ID}
@@ -2071,6 +2108,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={qc}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}
@@ -2261,6 +2299,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={qc}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}
@@ -2506,6 +2545,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={qc}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}
@@ -2603,6 +2643,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       <QueryClientProvider client={qc}>
         <PaneProvider value={makePaneContextValue()}>
           <TopicStreamList
+            workspaceHasTopic
             serverId={SERVER_ID}
             workspaceId={WORKSPACE_ID}
             mainAgentId={MAIN_AGENT_ID}

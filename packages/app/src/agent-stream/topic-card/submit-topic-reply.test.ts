@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createQuoteAttachment } from "@/attachments/quote";
 import type { ComposerAttachment } from "@/attachments/types";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
+import { useSessionStore } from "@/stores/session-store";
 import { encodeImages } from "@/utils/encode-images";
 import { submitAgentInput } from "@/composer/submit";
 import {
@@ -599,6 +600,79 @@ it("submits a busy topic follow-up to the host queue and keeps an unconfirmed dr
     );
   } finally {
     host.mockRestore();
+  }
+});
+
+it("sends an ordinary workspace's queued reply without subscribing to topic control", async () => {
+  const scope = { workspaceId: WORKSPACE_ID, mainAgentId: MAIN_AGENT_ID };
+  const topic = { topicKey: "msg:root", rootMessageId: "root" };
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: "legacy-queue" });
+  const runtime = vi.spyOn(getHostRuntimeStore(), "getSnapshot").mockReturnValue({
+    connectionStatus: "online",
+    client,
+  } as never);
+  const previousSessions = useSessionStore.getState().sessions;
+  const supportsControl = vi.spyOn(client, "supportsWorkspaceTopicControl").mockReturnValue(true);
+  const subscribe = vi.spyOn(client, "subscribeWorkspaceTopicControl");
+  const reply = vi.spyOn(client, "replyWorkspaceTopic").mockResolvedValue({
+    ...scope,
+    topicKey: topic.topicKey,
+    requestId: "reply",
+    routedTo: "main",
+    targetAgentId: MAIN_AGENT_ID,
+    entry: null,
+    error: null,
+  });
+  try {
+    const store = useSessionStore.getState();
+    store.initializeSession(SERVER_ID, client);
+    store.mergeWorkspaces(SERVER_ID, [
+      {
+        id: WORKSPACE_ID,
+        projectId: "project",
+        projectDisplayName: "Repo",
+        projectRootPath: "/repo",
+        workspaceDirectory: "/repo",
+        projectKind: "directory",
+        workspaceKind: "directory",
+        name: "Workspace",
+        createdAt: null,
+        lastUserMessageAt: null,
+        status: "done",
+        statusEnteredAt: null,
+        archivingAt: null,
+        diffStat: null,
+        scripts: [],
+      },
+    ]);
+    await deliverQueuedTopicReply({
+      queryClient: new QueryClient(),
+      serverId: SERVER_ID,
+      agentId: MAIN_AGENT_ID,
+      topicReply: {
+        workspaceId: WORKSPACE_ID,
+        clientMessageId: "legacy-id",
+        target: { ...topic, promptPreview: "Original", routeMode: "main" },
+      },
+      payload: { text: "Keep me", attachments: [], cwd: "/repo" },
+      supportsTopicThreads: true,
+      supportsButlerV1: false,
+      supportsForgeAttachments: false,
+    });
+    expect(reply).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        ...scope,
+        topicKey: topic.topicKey,
+        routeMode: "main",
+        clientMessageId: "legacy-id",
+      }),
+    );
+    expect(supportsControl).not.toHaveBeenCalled();
+    expect(subscribe).not.toHaveBeenCalled();
+  } finally {
+    useSessionStore.setState({ sessions: previousSessions });
+    runtime.mockRestore();
+    vi.restoreAllMocks();
   }
 });
 
