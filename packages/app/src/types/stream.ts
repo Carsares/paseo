@@ -587,6 +587,7 @@ function mergeRetainedLifecycleItem(tail: StreamItem[], retained: StreamItem): S
       retained.timestamp,
       retained.timelineCursor,
       pickTopicAttribution(retained),
+      retained.toolStartCursor,
     );
     return next;
   }
@@ -897,6 +898,8 @@ export interface ToolCallItem {
   kind: "tool_call";
   id: string;
   timelineCursor?: TimelinePosition;
+  /** First known tool start, separate from the latest lifecycle update. */
+  toolStartCursor?: TimelinePosition;
   turnId?: string;
   topicKey?: string;
   taskId?: string;
@@ -1022,6 +1025,11 @@ export interface TodoListItem {
 }
 
 export type StreamUpdateSource = "live" | "canonical";
+
+export type StreamUpdateEvent = AgentStreamEventPayload & {
+  /** Evidence from the local timeline hydration path. */
+  toolStartCursor?: TimelinePosition;
+};
 
 interface StreamUpdateOptions {
   source?: StreamUpdateSource;
@@ -1322,6 +1330,7 @@ export function mergeAgentToolCallItem(
   timestamp: Date,
   timelineCursor?: TimelinePosition,
   topicAttribution?: TimelineTopicAttribution,
+  toolStartCursor?: TimelinePosition,
 ): AgentToolCallItem {
   const mergedStatus = mergeAgentToolCallStatus(existing.payload.data.status, data.status);
   const mergedError =
@@ -1330,11 +1339,17 @@ export function mergeAgentToolCallItem(
       : null;
   const mergedMetadata = mergeToolCallMetadata(existing.payload.data.metadata, data.metadata);
   const mergedDetail = mergeToolCallDetail(existing.payload.data.detail, data.detail);
+  const start = earlierToolStart(
+    existing.toolStartCursor,
+    toolStartCursor,
+    timelineCursor ?? existing.timelineCursor,
+  );
 
   return {
     ...existing,
     ...pickTopicAttribution(topicAttribution),
     ...(timelineCursor ? { timelineCursor } : {}),
+    ...(start !== existing.toolStartCursor ? { toolStartCursor: start } : {}),
     timestamp,
     payload: {
       source: "agent",
@@ -1350,17 +1365,31 @@ export function mergeAgentToolCallItem(
   };
 }
 
+function earlierToolStart(
+  previous: TimelinePosition | undefined,
+  incoming: TimelinePosition | undefined,
+  latest: TimelinePosition | undefined,
+) {
+  if (!latest) return;
+  const start =
+    previous?.epoch === latest.epoch && previous.seq <= latest.seq ? previous : undefined;
+  if (incoming?.epoch !== latest.epoch || incoming.seq > latest.seq) return start;
+  return start && start.seq <= incoming.seq ? start : incoming;
+}
+
 interface AppendAgentToolCallInput {
   state: StreamItem[];
   data: AgentToolCallData;
   timestamp: Date;
   turnId?: string;
   timelineCursor?: TimelinePosition;
+  toolStartCursor?: TimelinePosition;
   topicAttribution?: TimelineTopicAttribution;
 }
 
 function appendAgentToolCall(input: AppendAgentToolCallInput): StreamItem[] {
-  const { state, data, timestamp, turnId, timelineCursor, topicAttribution } = input;
+  const { state, data, timestamp, turnId, timelineCursor, toolStartCursor, topicAttribution } =
+    input;
   const identity = agentToolCallIdentity({ callId: data.callId, turnId });
   const existingIndex = findExistingTimelineIdentityIndex(state, identity);
 
@@ -1375,6 +1404,7 @@ function appendAgentToolCall(input: AppendAgentToolCallInput): StreamItem[] {
       timestamp,
       timelineCursor,
       topicAttribution,
+      toolStartCursor,
     );
 
     if (
@@ -1388,6 +1418,7 @@ function appendAgentToolCall(input: AppendAgentToolCallInput): StreamItem[] {
       merged.topicKey === existing.topicKey &&
       merged.taskId === existing.taskId &&
       merged.rootMessageId === existing.rootMessageId &&
+      merged.toolStartCursor === existing.toolStartCursor &&
       merged.timelineCursor === existing.timelineCursor
     ) {
       return state;
@@ -1402,6 +1433,7 @@ function appendAgentToolCall(input: AppendAgentToolCallInput): StreamItem[] {
     kind: "tool_call",
     id: `agent_tool_${identity}`,
     ...(timelineCursor ? { timelineCursor } : {}),
+    ...(toolStartCursor ? { toolStartCursor } : {}),
     ...(turnId ? { turnId } : {}),
     ...pickTopicAttribution(topicAttribution),
     timestamp,
@@ -1564,7 +1596,7 @@ function deriveTaskActivities(
 
 function reduceTimelineToolCall(
   state: StreamItem[],
-  event: Extract<AgentStreamEventPayload, { type: "timeline" }>,
+  event: Extract<StreamUpdateEvent, { type: "timeline" }>,
   item: Extract<
     Extract<AgentStreamEventPayload, { type: "timeline" }>["item"],
     { type: "tool_call" }
@@ -1627,6 +1659,8 @@ function reduceTimelineToolCall(
     },
     timestamp,
     timelineCursor,
+    toolStartCursor:
+      event.toolStartCursor ?? (item.status === "running" ? timelineCursor : undefined),
     turnId: event.turnId,
     topicAttribution: pickTopicAttribution(event),
   });
@@ -1672,7 +1706,7 @@ function reduceTimelineCompaction(
 
 function reduceTimelineEvent(
   state: StreamItem[],
-  event: Extract<AgentStreamEventPayload, { type: "timeline" }>,
+  event: Extract<StreamUpdateEvent, { type: "timeline" }>,
   timestamp: Date,
   source: StreamUpdateSource,
   reservedItemIds?: ReadonlySet<string>,
@@ -1791,7 +1825,7 @@ function stampTurnCanceled(items: StreamItem[], turnId: string | undefined): Str
  */
 export function reduceStreamUpdate(
   state: StreamItem[],
-  event: AgentStreamEventPayload,
+  event: StreamUpdateEvent,
   timestamp: Date,
   options?: StreamUpdateOptions,
 ): StreamItem[] {
@@ -1898,7 +1932,7 @@ function reconcileCanonicalUserTurnMembership(
  */
 export function hydrateStreamState(
   events: Array<{
-    event: AgentStreamEventPayload;
+    event: StreamUpdateEvent;
     timestamp: Date;
     timelineCursor?: TimelinePosition;
   }>,
@@ -2216,7 +2250,7 @@ function applyCanonicalUserMessageEvent(params: {
 export function applyStreamEvent(params: {
   tail: StreamItem[];
   head: StreamItem[];
-  event: AgentStreamEventPayload;
+  event: StreamUpdateEvent;
   timestamp: Date;
   source?: StreamUpdateSource;
   timelineCursor?: TimelinePosition;

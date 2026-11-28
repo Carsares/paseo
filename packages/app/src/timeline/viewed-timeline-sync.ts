@@ -286,6 +286,7 @@ function finalizeProcessedTimeline(input: {
 function applyAuthoritativeTimelineResponse(input: {
   serverId: string;
   payload: TimelineResponsePayload;
+  wholeTurnPage?: boolean;
   cachedCursor?: AgentTimelineCursorState;
   recoverGap: (agentId: string, cursor: { epoch: string; endSeq: number }) => void;
   drainQueuedAgentMessage: (agentId: string) => void;
@@ -300,6 +301,7 @@ function applyAuthoritativeTimelineResponse(input: {
     timeline.status === "synced" ? (timeline.range ?? undefined) : input.cachedCursor;
   const result = processTimelineResponse({
     payload,
+    wholeTurnPage: input.wholeTurnPage,
     currentTail: timeline.status === "cold" ? [] : timeline.items,
     currentHead: session?.agentStreamHead.get(agentId) ?? [],
     currentCursor,
@@ -456,7 +458,7 @@ export type ViewedTimelineOwnerPorts = Omit<
 >;
 
 export interface ViewedTimelineOwner extends ViewedTimelineSync {
-  applyTimelineResponse(payload: TimelineResponsePayload): void;
+  applyTimelineResponse(payload: TimelineResponsePayload, wholeTurnPage?: boolean): void;
   /**
    * Accepts one live stream event. Content is coalesced to the next frame; a turn boundary
    * commits the turn's queued content before its liveness changes, so the view never shows
@@ -505,10 +507,11 @@ export function createViewedTimelineOwner(input: {
   });
   return {
     ...sync,
-    applyTimelineResponse(payload) {
+    applyTimelineResponse(payload, wholeTurnPage) {
       const accepted = applyAuthoritativeTimelineResponse({
         serverId: input.serverId,
         payload,
+        wholeTurnPage,
         cachedCursor: input.replica.readRange(payload.agentId),
         recoverGap: (agentId, cursor) => sync.recoverGap(agentId, cursor),
         drainQueuedAgentMessage: input.drainQueuedAgentMessage,

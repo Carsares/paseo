@@ -1,7 +1,13 @@
 import type { AgentMetric, AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import type { AgentStreamEventPayload } from "@getpaseo/protocol/messages";
 import { selectAgentTimelineState, useSessionStore } from "@/stores/session-store";
-import type { AssistantMessageItem, StreamItem, TodoEntry } from "@/types/stream";
+import type {
+  AgentToolCallItem,
+  AssistantMessageItem,
+  StreamItem,
+  StreamUpdateEvent,
+  TodoEntry,
+} from "@/types/stream";
 import type { TurnLivenessTransition } from "@/timeline/turn-liveness";
 import { stampTimelineTurnMetrics } from "@/timeline/turn-metrics";
 import {
@@ -27,13 +33,13 @@ const AGENT_STREAM_REDUCER_FLUSH_DELAY_MS = 16 * 3;
 export interface TimelineLoadedRange {
   startSeq: number;
   endSeq: number;
+  /** Earliest proven start of a whole turn in this continuous range. */
+  turnBoundarySeq?: number;
   hasOlder?: boolean;
 }
 
-export interface TimelineCursor {
+export interface TimelineCursor extends Omit<TimelineLoadedRange, "hasOlder"> {
   epoch: string;
-  startSeq: number;
-  endSeq: number;
   retainedRanges?: TimelineLoadedRange[];
 }
 
@@ -77,7 +83,13 @@ function mergeTimelineCoverage(
   added: TimelineLoadedRange,
 ): TimelineCursor {
   const ranges = [
-    { startSeq: current.startSeq, endSeq: current.endSeq },
+    {
+      startSeq: current.startSeq,
+      endSeq: current.endSeq,
+      ...(current.turnBoundarySeq !== undefined
+        ? { turnBoundarySeq: current.turnBoundarySeq }
+        : {}),
+    },
     ...(current.retainedRanges ?? []),
     added,
   ].sort((left, right) => left.startSeq - right.startSeq || left.endSeq - right.endSeq);
@@ -89,6 +101,12 @@ function mergeTimelineCoverage(
       continue;
     }
     previous.endSeq = Math.max(previous.endSeq, range.endSeq);
+    if (range.turnBoundarySeq !== undefined) {
+      previous.turnBoundarySeq = Math.min(
+        previous.turnBoundarySeq ?? range.turnBoundarySeq,
+        range.turnBoundarySeq,
+      );
+    }
   }
   const contiguousIndex = merged.findIndex(
     (range) => range.startSeq <= current.endSeq && range.endSeq >= current.endSeq,
@@ -100,6 +118,9 @@ function mergeTimelineCoverage(
     epoch: current.epoch,
     startSeq: contiguous.startSeq,
     endSeq: contiguous.endSeq,
+    ...(contiguous.turnBoundarySeq !== undefined
+      ? { turnBoundarySeq: contiguous.turnBoundarySeq }
+      : {}),
     ...(retainedRanges.length > 0 ? { retainedRanges } : {}),
   };
 }
@@ -108,7 +129,8 @@ function timelineCursorEquals(left: TimelineCursor, right: TimelineCursor): bool
   if (
     left.epoch !== right.epoch ||
     left.startSeq !== right.startSeq ||
-    left.endSeq !== right.endSeq
+    left.endSeq !== right.endSeq ||
+    left.turnBoundarySeq !== right.turnBoundarySeq
   ) {
     return false;
   }
@@ -120,6 +142,7 @@ function timelineCursorEquals(left: TimelineCursor, right: TimelineCursor): bool
       (range, index) =>
         range.startSeq === rightRanges[index]?.startSeq &&
         range.endSeq === rightRanges[index]?.endSeq &&
+        range.turnBoundarySeq === rightRanges[index]?.turnBoundarySeq &&
         range.hasOlder === rightRanges[index]?.hasOlder,
     )
   );
@@ -141,6 +164,8 @@ interface TimelineResponseEntry {
 }
 
 export interface ProcessTimelineResponseInput {
+  /** True when this request negotiated whole-turn paging with the host. */
+  wholeTurnPage?: boolean;
   payload: {
     agentId: string;
     direction: TimelineDirection;
@@ -165,6 +190,39 @@ export interface ProcessTimelineResponseInput {
   sendingClientMessageIds: readonly string[];
 }
 
+function recordPageTurnBoundary(
+  result: TimelinePathResult,
+  input: ProcessTimelineResponseInput,
+  discarded: boolean,
+) {
+  const { cursor } = result;
+  const { payload, wholeTurnPage } = input;
+  const boundary = payload.startCursor?.seq;
+  if (
+    discarded ||
+    !cursor ||
+    !wholeTurnPage ||
+    payload.projection !== "projected" ||
+    (payload.direction === "after" && !payload.reset) ||
+    cursor.epoch !== payload.epoch ||
+    boundary === undefined
+  ) {
+    return result;
+  }
+  const stamp = <T extends TimelineLoadedRange>(range: T) =>
+    boundary >= range.startSeq &&
+    boundary <= range.endSeq &&
+    (range.turnBoundarySeq === undefined || boundary < range.turnBoundarySeq)
+      ? { ...range, turnBoundarySeq: boundary }
+      : range;
+  const primary = stamp(cursor);
+  const retained = cursor.retainedRanges?.map(stamp);
+  const nextCursor = retained?.some((range, index) => range !== cursor.retainedRanges?.[index])
+    ? { ...primary, retainedRanges: retained }
+    : primary;
+  return nextCursor === cursor ? result : { ...result, cursor: nextCursor, cursorChanged: true };
+}
+
 export interface ProcessTimelineResponseOutput {
   commit: "apply" | "discard";
   tail: StreamItem[];
@@ -183,7 +241,7 @@ interface TimelineUnit {
   seq: number;
   seqEnd: number;
   sourceSeqRanges: TimelineSeqRange[];
-  event: AgentStreamEventPayload;
+  event: StreamUpdateEvent;
   timestamp: Date;
 }
 
@@ -217,6 +275,26 @@ function matchesProjectedRow(existing: StreamItem, incoming: StreamItem): boolea
   );
 }
 
+function mergeTimelineToolRows(existing: AgentToolCallItem, incoming: AgentToolCallItem) {
+  const left = existing.timelineCursor;
+  const right = incoming.timelineCursor;
+  const isEarlier = left && right && left.epoch === right.epoch && right.seq < left.seq;
+  const older = isEarlier ? incoming : existing;
+  const newer = isEarlier ? existing : incoming;
+  return {
+    ...mergeAgentToolCallItem(
+      older,
+      newer.payload.data,
+      newer.timestamp,
+      newer.timelineCursor,
+      newer,
+      newer.toolStartCursor,
+    ),
+    ...(newer.turnMetrics !== undefined ? { turnMetrics: newer.turnMetrics } : {}),
+    id: existing.id,
+  };
+}
+
 function reconcilePromptWindowItems(input: {
   hydrated: StreamItem[];
   tail: StreamItem[];
@@ -243,12 +321,7 @@ function reconcilePromptWindowItems(input: {
         const next = [...lane];
         next[index] =
           isAgentToolCallItem(existing) && isAgentToolCallItem(item)
-            ? mergeAgentToolCallItem(
-                existing,
-                item.payload.data,
-                item.timestamp,
-                item.timelineCursor,
-              )
+            ? mergeTimelineToolRows(existing, item)
             : { ...item, id: existing.id };
         if (tailIndex >= 0) tail = next;
         else head = next;
@@ -444,12 +517,20 @@ function mergeTimelineWindow(args: {
     head: retainedHead,
   });
   const tail = [...reconciled.tail, ...reconciled.page]
-    .map((item, order) => ({ item, order }))
-    .sort((left, right) => {
-      const leftSeq = left.item.timelineCursor?.seq ?? Number.POSITIVE_INFINITY;
-      const rightSeq = right.item.timelineCursor?.seq ?? Number.POSITIVE_INFINITY;
-      return leftSeq - rightSeq || left.order - right.order;
+    .map((item, order) => {
+      const cursor = item.timelineCursor;
+      const start = isAgentToolCallItem(item) ? item.toolStartCursor : undefined;
+      const hasKnownStart =
+        start &&
+        cursor &&
+        start.epoch === cursor.epoch &&
+        Number.isSafeInteger(start.seq) &&
+        start.seq >= 0 &&
+        start.seq <= cursor.seq;
+      const seq = hasKnownStart ? start.seq : (cursor?.seq ?? Number.POSITIVE_INFINITY);
+      return { item, order, seq };
     })
+    .sort((left, right) => left.seq - right.seq || left.order - right.order)
     .map(({ item }) => item);
   const cursor = mergeTimelineCoverage(currentCursor, {
     startSeq,
@@ -669,6 +750,24 @@ function mergePrependedCanonicalTail(olderTail: StreamItem[], currentTail: Strea
   const remainingOlder: StreamItem[] = [];
   let reconciledCurrent = currentTail;
   for (const item of olderTail) {
+    if (isAgentToolCallItem(item) && item.toolStartCursor && item.timelineCursor) {
+      const identity = streamTimelineItemIdentity(item);
+      const epoch = item.timelineCursor.epoch;
+      const index = reconciledCurrent.findIndex(
+        (current) =>
+          current.timelineCursor?.epoch === epoch &&
+          streamTimelineItemIdentity(current) === identity,
+      );
+      const matching = reconciledCurrent[index];
+      if (matching && isAgentToolCallItem(matching)) {
+        remainingOlder.push(mergeTimelineToolRows(item, matching));
+        reconciledCurrent = [
+          ...reconciledCurrent.slice(0, index),
+          ...reconciledCurrent.slice(index + 1),
+        ];
+        continue;
+      }
+    }
     if (item.kind !== "user_message") {
       remainingOlder.push(item);
       continue;
@@ -732,7 +831,7 @@ function mergeTimelineIdentityBoundary(
   if (!isAgentToolCallItem(olderLast) || !isAgentToolCallItem(currentFirst)) return null;
   return [
     ...olderTail.slice(0, -1),
-    mergeAgentToolCallItem(olderLast, currentFirst.payload.data, currentFirst.timestamp),
+    mergeTimelineToolRows(olderLast, currentFirst),
     ...currentTail.slice(1),
   ];
 }
@@ -1325,7 +1424,12 @@ export function processTimelineResponse(
       ...(entry.topicKey ? { topicKey: entry.topicKey } : {}),
       ...(entry.taskId ? { taskId: entry.taskId } : {}),
       ...(entry.rootMessageId ? { rootMessageId: entry.rootMessageId } : {}),
-    } as AgentStreamEventPayload,
+      // A standalone completion may be all an older page contains. Only a
+      // projected lifecycle with multiple source positions proves an earlier start.
+      ...(entry.item.type === "tool_call" && entry.seqStart < entry.seqEnd
+        ? { toolStartCursor: { epoch: payload.epoch, seq: entry.seqStart } }
+        : {}),
+    } as StreamUpdateEvent,
     timestamp: new Date(entry.timestamp),
   }));
 
@@ -1426,8 +1530,11 @@ export function processTimelineResponse(
 
   const nextTail = stampTimelineTurnMetrics(timelineResult.tail, payload.epoch, pageEntries);
   const nextHead = stampTimelineTurnMetrics(timelineResult.head, payload.epoch, pageEntries);
-  const nextCursor = timelineResult.cursor;
-  const cursorChanged = timelineResult.cursorChanged;
+  const { cursor: nextCursor, cursorChanged } = recordPageTurnBoundary(
+    timelineResult,
+    input,
+    discard,
+  );
   sideEffects.push(...timelineResult.sideEffects);
 
   // ------------------------------------------------------------------

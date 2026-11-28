@@ -1,5 +1,3 @@
-import { Button } from "@/components/ui/button";
-import { buildTopicAgentKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
 import { PermissionRequestCard } from "./permission-request-card";
 import { NativeReadingEpochContext } from "@/agent-stream/native-reading-position";
 import { getAssistantQuoteTopic } from "@/assistant-selection-copy/composer-quote";
@@ -142,6 +140,15 @@ import { useRetainedPanelActive } from "@/components/retained-panel";
 import { useStreamHistoryWindow } from "./use-stream-history-window";
 import { resolveSelectionForkBoundary, resolveSubagentSpawnTarget } from "./turn-boundary";
 import { PluginTimelineItemView, useInstalledTimelineTransform } from "@/plugins/timeline";
+import { TimelineSubagentPrompt } from "./timeline-subagent-action";
+import { resolveTimelineSubagentAction, useTimelineSubagentIndex } from "./timeline-subagents";
+
+function useTimelineCoverage(serverId: string, agentId: string) {
+  const coverage = useSessionStore((state) =>
+    state.sessions[serverId]?.agentTimelineCursor.get(agentId),
+  );
+  return { coverage, epoch: coverage?.epoch ?? null };
+}
 
 function renderLiveAuxiliaryNode(input: {
   pendingPermissions: ReactNode;
@@ -521,27 +528,6 @@ function useTopicMessageJumpEffect(input: {
   ]);
 }
 
-function TimelineTopicPrompt({
-  item,
-  onOpen,
-  children,
-}: {
-  item: Extract<StreamItem, { kind: "user_message" }>;
-  onOpen: (item: Extract<StreamItem, { kind: "user_message" }>) => void;
-  children: React.ReactNode;
-}) {
-  const { t } = useTranslation();
-  const open = useCallback(() => onOpen(item), [item, onOpen]);
-  return (
-    <>
-      {children}
-      <Button size="sm" variant="ghost" onPress={open} testID={`timeline-open-topic-${item.id}`}>
-        {t("topicWorkbench.topicStream.openInTopics")}
-      </Button>
-    </>
-  );
-}
-
 export interface AgentStreamViewProps {
   agentId: string;
   serverId?: string;
@@ -566,6 +552,8 @@ export interface AgentStreamViewProps {
   /** Detail panes opt into the complete interaction transcript. */
   showAgentInteractions?: boolean;
   canOpenTimelineTopic?: boolean;
+  timelineSubagentAnchors?: Parameters<typeof useTimelineSubagentIndex>[0]["anchors"];
+  timelineSubagentTasks?: Parameters<typeof useTimelineSubagentIndex>[0]["tasks"];
   historyPagination?: {
     hasOlder: boolean;
     isLoadingOlder: boolean;
@@ -997,6 +985,8 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       canSubmitSelection,
       showAgentInteractions: showAgentInteractionsOverride,
       canOpenTimelineTopic,
+      timelineSubagentAnchors,
+      timelineSubagentTasks,
       historyPagination,
     },
     ref,
@@ -1041,8 +1031,9 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       (state) =>
         state.sessions[resolvedServerId]?.serverInfo?.features?.agentForkContextCursor === true,
     );
-    const timelineEpoch = useSessionStore(
-      (state) => state.sessions[resolvedServerId]?.agentTimelineCursor.get(agentId)?.epoch ?? null,
+    const { coverage: timelineCoverage, epoch: timelineEpoch } = useTimelineCoverage(
+      resolvedServerId,
+      agentId,
     );
     const {
       toolCallExpansion,
@@ -1151,6 +1142,18 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     const effectiveStreamItems = useRetainedValue(streamItems, isActive);
     const effectiveStreamHead = useRetainedValue(streamHead, isActive);
     const effectiveTurnPresentation = useRetainedValue(turnPresentation, isActive);
+    const subagentsByRootMessageId = useTimelineSubagentIndex({
+      active: isActive,
+      enabled: canOpenTimelineTopic,
+      serverId: resolvedServerId,
+      workspaceId: context.workspaceId,
+      mainAgentId: agentId,
+      anchors: timelineSubagentAnchors,
+      tasks: timelineSubagentTasks,
+      coverage: timelineCoverage,
+      tail: effectiveStreamItems,
+      head: effectiveStreamHead,
+    });
     const isTurnActive = effectiveTurnPresentation.isActive;
     const presentStream = useMemo(() => createStreamPresentation(), []);
     const presentation = useMemo(
@@ -1398,25 +1401,6 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       handleTimelineHistoryLoadError,
     });
 
-    const topicJumpStore = useOptionalTopicMessageJumpStore();
-    const openTimelineTopic = useStableEvent(
-      (item: Extract<StreamItem, { kind: "user_message" }>) => {
-        if (!topicJumpStore) return;
-        topicJumpStore.requestJump({
-          serverId: resolvedServerId,
-          agentId,
-          destination: "topics",
-          itemId: item.id,
-          messageId: item.messageId ?? null,
-          epoch: item.timelineCursor?.epoch ?? null,
-          seq: item.timelineCursor?.seq ?? null,
-        });
-        useTopicStreamViewStore
-          .getState()
-          .setViewMode(buildTopicAgentKey(resolvedServerId, agentId), "topics");
-      },
-    );
-
     const renderUserMessageItem = useCallback(
       (layoutItem: StreamLayoutItem, item: Extract<StreamItem, { kind: "user_message" }>) => {
         const sourcePresentation = getAgentSourcePresentation(item);
@@ -1459,18 +1443,21 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
           />
         );
         const cursor = item.timelineCursor;
-        const row =
-          canOpenTimelineTopic && topicJumpStore && cursor ? (
-            <TimelineTopicPrompt item={item} onOpen={openTimelineTopic}>
-              {message}
-            </TimelineTopicPrompt>
-          ) : (
-            message
-          );
-        if (!isMobile || !cursor || cursor.epoch !== timelineEpoch || !prompts.length) return row;
+        const subagentAction =
+          subagentsByRootMessageId && resolveTimelineSubagentAction(subagentsByRootMessageId, item);
+        const showPromptDirectory =
+          isMobile && cursor && cursor.epoch === timelineEpoch && prompts.length > 0;
+        const prompt = subagentsByRootMessageId ? (
+          <TimelineSubagentPrompt itemId={item.id} action={subagentAction}>
+            {message}
+          </TimelineSubagentPrompt>
+        ) : (
+          message
+        );
+        if (!showPromptDirectory) return prompt;
         return (
           <>
-            {row}
+            {prompt}
             <InlinePromptDirectory
               seq={cursor.seq}
               activePrompt={activePrompt}
@@ -1484,9 +1471,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       [
         context.capabilities,
         context.workspaceId,
-        canOpenTimelineTopic,
-        openTimelineTopic,
-        topicJumpStore,
+        subagentsByRootMessageId,
         agentId,
         client,
         pendingClientMessageIds,
@@ -2164,6 +2149,10 @@ function collectStreamDisplayDiffs(left: AgentStreamViewProps, right: AgentStrea
     reasons.push("canOpenTimelineTopic");
   if (left.showAgentInteractions !== right.showAgentInteractions)
     reasons.push("showAgentInteractions");
+  if (left.timelineSubagentAnchors !== right.timelineSubagentAnchors)
+    reasons.push("timelineSubagentAnchors");
+  if (left.timelineSubagentTasks !== right.timelineSubagentTasks)
+    reasons.push("timelineSubagentTasks");
   return reasons;
 }
 

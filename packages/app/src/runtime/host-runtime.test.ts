@@ -2842,6 +2842,96 @@ async function readRegistry(storage: HostRuntimeStorage): Promise<unknown> {
 }
 
 describe("HostRuntimeStore", () => {
+  it.each([
+    { capable: true, requested: true, boundary: 5 },
+    { capable: true, requested: false, boundary: undefined },
+    { capable: false, requested: true, boundary: undefined },
+  ])(
+    "only records whole-turn coverage when negotiated ($capable, $requested)",
+    async ({ capable, requested, boundary }) => {
+      const host = makeHost();
+      const agentId = "timeline-agent";
+      const fake = new FakeDaemonClient();
+      const serverInfo = fake.getLastServerInfoMessage()!;
+      vi.spyOn(fake, "getLastServerInfoMessage").mockReturnValue({
+        ...serverInfo,
+        features: { ...serverInfo.features, wholeTurnTimeline: capable },
+      });
+      const page = {
+        requestId: "tail",
+        agentId,
+        agent: null,
+        direction: "tail",
+        projection: "projected",
+        epoch: "timeline-epoch",
+        reset: false,
+        staleCursor: false,
+        gap: false,
+        window: { minSeq: 1, maxSeq: 5, nextSeq: 6 },
+        startCursor: { epoch: "timeline-epoch", seq: 5 },
+        endCursor: { epoch: "timeline-epoch", seq: 5 },
+        hasOlder: true,
+        hasNewer: false,
+        entries: [
+          {
+            seqStart: 5,
+            seqEnd: 5,
+            sourceSeqRanges: [{ startSeq: 5, endSeq: 5 }],
+            collapsed: [],
+            provider: "codex",
+            timestamp: new Date(0).toISOString(),
+            turnId: "turn-1",
+            item: { type: "user_message", messageId: "page-prompt", text: "Dispatch this" },
+          },
+        ],
+        error: null,
+      } satisfies Awaited<ReturnType<DaemonClient["fetchAgentTimeline"]>>;
+      const client = Object.assign(fake, {
+        fetchAgentTimeline: vi.fn(async () => page),
+      }) as unknown as DaemonClient;
+      fake.setConnectionState({ status: "connected" });
+      const store = new HostRuntimeStore({
+        deps: {
+          createClient: () => client,
+          connectToDaemon: async () => ({ client, serverId: host.serverId, hostname: null }),
+          getClientId: async () => "cid_test_runtime",
+        },
+      });
+      store.syncHosts([host]);
+      await waitForHostOnline(store, host.serverId);
+      const owner = store.createViewedTimelineOwner(host.serverId, {
+        canCheckFreshness: () => false,
+        observe: () => ({ ready: Promise.resolve(), release: async () => {} }),
+        readCursor: () => undefined,
+        fetchPage: async () => page,
+        fetchLatestTail: async () => page,
+        reportError: (error) => {
+          throw error;
+        },
+      });
+      useSessionStore.getState().setViewedTimelineSync(host.serverId, owner);
+      try {
+        await store.fetchAgentTimeline(host.serverId, agentId, {
+          direction: "tail",
+          wholeTurns: requested,
+        });
+        const coverage = useSessionStore
+          .getState()
+          .sessions[host.serverId]?.agentTimelineCursor.get(agentId);
+        expect(coverage).toEqual({
+          epoch: "timeline-epoch",
+          startSeq: 5,
+          endSeq: 5,
+          ...(boundary !== undefined ? { turnBoundarySeq: boundary } : {}),
+        });
+      } finally {
+        owner.dispose();
+        store.syncHosts([]);
+        useSessionStore.getState().clearSession(host.serverId);
+      }
+    },
+  );
+
   function gatewayRecoveryFixture() {
     const parent = new FakeDaemonClient();
     parent.connectedHosts = true;

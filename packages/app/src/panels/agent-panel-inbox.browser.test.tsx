@@ -46,6 +46,7 @@ import {
   useComposerEditingSession,
   type ComposerEditingSession,
 } from "@/composer/editing-session";
+import { applyWorkspaceTasksUpdateToCache } from "@/composer/workspace-task-ledger/query";
 import { CommandCenterProvider } from "@/command-center/provider";
 import { ToastProvider } from "@/contexts/toast-context";
 import { DiffDocumentWorkspaceCacheProvider } from "@/git/diff-document/workspace-cache";
@@ -88,7 +89,11 @@ import {
 } from "@/stores/topic-stream-view-store";
 import { useSessionStore, type Agent, type WorkspaceDescriptor } from "@/stores/session-store";
 import { selectWorkspace } from "@/stores/session-store-hooks/selectors";
-import { collectAllTabs, useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
+import {
+  collectAllTabs,
+  findPaneById,
+  useWorkspaceLayoutStore,
+} from "@/stores/workspace-layout-store";
 import {
   navigateToWorkspace,
   useWorkspaceNavigationOwner,
@@ -113,7 +118,11 @@ import {
 import { WorkspaceAutopilotAuthorization } from "@/screens/workspace/workspace-autopilot-authorization";
 import { TodoEditorSheet } from "@/todos/todo-editor-sheet";
 import { workspaceTopicReadQueryKey } from "@/topic-read/queries";
-import type { StreamItem } from "@/types/stream";
+import {
+  createSessionAgentStreamReducerQueue,
+  type AgentStreamReducerEvent,
+} from "@/timeline/session-stream-reducers";
+import { hydrateStreamState, type StreamItem } from "@/types/stream";
 import { normalizeAgentSnapshot, projectAgentSnapshot } from "@/utils/agent-snapshots";
 import { openSubagentFromTopic } from "@/subagents/open-from-topic";
 import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
@@ -122,8 +131,7 @@ import { PendingSubagentInboxBar } from "./agent-panel-inbox";
 
 vi.mock("@/stores/navigation-active-workspace-store", { spy: true });
 
-// The shared Vitest alias omits the sheet entirely. Keep the real menu and portal,
-// and model only Gorhom's imperative presentation lifecycle in Chromium.
+// The default Vitest config stubs Gorhom. The isolated browser config can run with the real sheet.
 vi.mock("@gorhom/bottom-sheet", async (importOriginal) => {
   const [actual, { Portal }, { createElement, forwardRef, useImperativeHandle, useState }] =
     await Promise.all([
@@ -379,25 +387,39 @@ function specialistPaneValue(
 }
 
 function OpenedSpecialistPane({ children }: { children: ReactNode }) {
-  const tab = useWorkspaceLayoutStore((state) => {
-    const layout = state.layoutByWorkspace[topicWorkspaceKey!];
-    return (
-      layout &&
-      collectAllTabs(layout.root).find(
-        ({ target }) => target.kind === "agent" && target.agentId !== agentId,
-      )
-    );
-  });
+  const tab = useWorkspaceLayoutStore(selectFocusedConversation);
   const paneValue = useMemo(
-    () => (tab ? { ...pane, tabId: tab.tabId, target: tab.target } : null),
+    () =>
+      tab?.target.kind === "agent" && tab.target.agentId !== agentId
+        ? {
+            ...pane,
+            tabId: tab.tabId,
+            target: tab.target,
+            host:
+              useWorkspaceLayoutStore.getState().getTabDestination(topicWorkspaceKey!, tab.tabId)
+                ?.kind === "sheet"
+                ? ("sheet" as const)
+                : ("main" as const),
+          }
+        : null,
     [tab],
   );
   if (!paneValue) return children;
   return (
     <ConversationPane paneValue={paneValue}>
-      <AgentConversationPanel />
+      <AgentConversationPanel key={paneValue.tabId} />
     </ConversationPane>
   );
+}
+
+function selectFocusedConversation(state: ReturnType<typeof useWorkspaceLayoutStore.getState>) {
+  const workspaceKey = topicWorkspaceKey!;
+  const sheet = state.sheetsByWorkspace[workspaceKey]?.at(-1);
+  if (sheet) return sheet.tab;
+  const layout = state.layoutByWorkspace[workspaceKey];
+  if (!layout) return undefined;
+  const focusedPane = findPaneById(layout.root, layout.focusedPaneId);
+  return collectAllTabs(layout.root).find(({ tabId }) => tabId === focusedPane?.focusedTabId);
 }
 
 function TopicConversationNavigation({
@@ -731,6 +753,8 @@ async function mountTopicConversation(
     captureHostConnection?: CaptureHostConnection;
     authorization?: TestWorkspaceAuthorizationOptions;
     initialMode?: TestInitialTopicMode;
+    lastPromptTurnId?: string;
+    initialTasks?: Awaited<ReturnType<DaemonClient["listWorkspaceTasks"]>>;
     height?: number;
   } = {},
 ) {
@@ -797,6 +821,7 @@ async function mountTopicConversation(
             kind: "user_message" as const,
             id,
             messageId: id,
+            turnId: id === "b" ? options.lastPromptTurnId : undefined,
             text: options.sameTopicPrompt ?? `Topic ${id}`,
             timestamp: new Date("2026-04-20T00:00:00.000Z"),
             timelineCursor: { epoch: "browser-epoch", seq: index - 1 },
@@ -812,6 +837,12 @@ async function mountTopicConversation(
     acknowledgedClientMessageIds: [],
   });
   const settings = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  if (options.initialTasks) {
+    applyWorkspaceTasksUpdateToCache(settings, serverId, {
+      workspaceId: pane.workspaceId,
+      tasks: options.initialTasks,
+    });
+  }
   if (additionalTopicItems.length > 0) {
     settings.setQueryData(workspaceTopicReadQueryKey(serverId, pane.workspaceId, agentId), {
       workspaceId: pane.workspaceId,
@@ -1213,7 +1244,7 @@ it("fits 6–8 rows from three overview groups in the first screen at 1280 × 80
     timestamp: new Date(Date.parse(timestamp) + 1000 * index),
     timelineCursor: { epoch: "browser-epoch", seq: index + 1 },
   }));
-  vi.spyOn(client, "listWorkspaceTasks").mockResolvedValue([
+  const tasks: Awaited<ReturnType<DaemonClient["listWorkspaceTasks"]>> = [
     {
       taskId: "mixed-blocked",
       rootMessageId: "mixed-0",
@@ -1236,10 +1267,13 @@ it("fits 6–8 rows from three overview groups in the first screen at 1280 × 80
       createdAt: timestamp,
       updatedAt: timestamp,
     })),
-  ]);
+  ];
+  vi.spyOn(client, "listWorkspaceTasks").mockResolvedValue(tasks);
   await mountTopicConversation(client, false, 1280, false, prompts, {
     height: 800,
     features: { workspaceTaskLedger: true },
+    // This layout case starts with the task groups loaded before the overview captures its order.
+    initialTasks: tasks,
   });
   const groups = ["needs-you", "active", "completed"].map((key) => `topic-overview-section-${key}`);
   for (const group of groups) await expect.element(page.getByTestId(group)).toBeVisible();
@@ -1293,9 +1327,10 @@ it("does not reopen a withdrawn request after switching Timeline and Topics", as
   expect(useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey]).toBeNull();
 });
 
-it("jumps from a topic card to its timeline prompt and back to the same card", async () => {
+it("jumps from a topic card to the correct timeline prompt among identical prompts", async () => {
   const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
   const jumpStore = createTopicMessageJumpStore();
+  const requestJump = vi.spyOn(jumpStore, "requestJump");
   const acknowledgeJump = vi.spyOn(jumpStore, "acknowledgeJump");
   await mountTopicConversation(client, true, 390, false, [], {
     jumpStore,
@@ -1305,16 +1340,450 @@ it("jumps from a topic card to its timeline prompt and back to the same card", a
   await openOverviewTopic(topic);
   await page.getByTestId(`topic-card-menu-${topic}`).click();
   await page.getByTestId(`topic-card-open-timeline-${topic}`).click();
-  const returnToTopic = page.getByTestId("timeline-open-topic-b");
-  await expect.element(returnToTopic).toBeVisible();
-  await expect.poll(() => acknowledgeJump.mock.calls.length).toBe(1);
-  await returnToTopic.click();
-  await expect.element(page.getByTestId(`topic-thread-card-${topic}`)).toBeVisible();
-  await expect.poll(() => acknowledgeJump.mock.calls.length).toBe(2);
+  const prompts = page
+    .getByTestId("agent-chat-scroll")
+    .getByText("Identical prompts", { exact: true });
+  await expect
+    .poll(() =>
+      prompts
+        .elements()
+        .map((node) => node.closest("[data-message-id]")?.getAttribute("data-message-id")),
+    )
+    .toEqual(["a", "b"]);
+  await expect.element(prompts.nth(1)).toBeVisible();
+  expect(requestJump).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ destination: "timeline", messageId: "b" }),
+  );
+  await expect
+    .poll(() => acknowledgeJump.mock.calls)
+    .toEqual([[requestJump.mock.results[0]?.value]]);
   expect(jumpStore.getIntent()).toBeNull();
   await expect
     .element(modeTrigger())
-    .toHaveAccessibleName(i18n.t("topicWorkbench.topicStream.modeTopics"));
+    .toHaveAccessibleName(i18n.t("topicWorkbench.topicStream.modeTimeline"));
+});
+
+const timelineReviewer = {
+  id: "review-specialist",
+  title: "Review specialist",
+  message: "The reviewer checked the encryption settings.",
+};
+const timelineBuilder = {
+  id: "build-specialist",
+  title: "Build specialist",
+  message: "The builder produced a signed app package.",
+};
+const timelineUnrelated = {
+  id: "unrelated-specialist",
+  title: "Unrelated specialist",
+  message: "The unrelated child updated its workspace.",
+};
+
+async function mountTimelineChildNavigation({
+  width,
+  legacyWorkspace = false,
+  reports,
+  dispatched = [],
+  lead,
+  sameTitle = false,
+  lastPromptTurnId = "prompt-b-turn",
+}: {
+  width: number;
+  legacyWorkspace?: boolean;
+  reports: StreamItem[];
+  dispatched?: (typeof timelineReviewer)[];
+  lead?: typeof timelineReviewer;
+  sameTitle?: boolean;
+  lastPromptTurnId?: string;
+}) {
+  const layout = useWorkspaceLayoutStore.getState();
+  const previousMode = layout.layoutMode;
+  layout.setLayoutMode(width < 600 ? "compact" : "split-panes");
+  const cleanup = () => {
+    act(() => {
+      layout.purgeWorkspace(topicWorkspaceKey!);
+      layout.setLayoutMode(previousMode);
+    });
+  };
+  try {
+    const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+    vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+      requestId: "timeline-child-navigation",
+      workspaceId: pane.workspaceId,
+      entries: [],
+      anchors: lead
+        ? [
+            {
+              workspaceId: pane.workspaceId,
+              mainAgentId: agentId,
+              topicKey: "msg:b",
+              rootMessageId: "b",
+              rootPromptText: "Topic b",
+              leadAgentId: lead.id,
+              leadTitle: lead.title,
+              createdAt: "2026-04-20T00:00:00.000Z",
+              updatedAt: "2026-04-20T00:00:00.000Z",
+            },
+          ]
+        : [],
+      error: null,
+    });
+    const receipts = hydrateStreamState(
+      dispatched.map((child, index) => {
+        const { epoch, seq, timestamp, event } = timelineDispatchEvent({
+          child,
+          turnId: lastPromptTurnId,
+          seq: index + 1,
+          tool: "create_agent",
+          status: "completed",
+        });
+        return { event, timestamp, timelineCursor: { epoch, seq } };
+      }),
+      { source: "canonical" },
+    );
+    await mountTopicConversation(client, true, width, false, [...receipts, ...reports], {
+      legacyWorkspace,
+      initialMode: legacyWorkspace ? "default" : "timeline",
+      renderOpenedSpecialist: true,
+      lastPromptTurnId,
+    });
+    await act(async () => {
+      store.setAgentTimelineCursor(serverId, (current) =>
+        new Map(current).set(agentId, {
+          epoch: "browser-epoch",
+          startSeq: 0,
+          endSeq: dispatched.length,
+        }),
+      );
+      const main = useSessionStore.getState().sessions[serverId]!.agents.get(agentId)!;
+      const children = [timelineReviewer, timelineBuilder, timelineUnrelated].map(
+        ({ id, title }) =>
+          [
+            id,
+            {
+              ...main,
+              id,
+              title: sameTitle ? "Specialist" : title,
+              labels: { [PARENT_AGENT_ID_LABEL]: agentId },
+              parentAgentId: agentId,
+            },
+          ] as const,
+      );
+      store.setAgents(serverId, new Map([[agentId, main], ...children]));
+      for (const { id, message } of [timelineReviewer, timelineBuilder, timelineUnrelated]) {
+        store.applyAgentTimelineResponseState(serverId, id, {
+          items: [{ ...quoteAnswer, id: `${id}-answer`, messageId: `${id}-answer`, text: message }],
+          head: [],
+          range: null,
+          older: "none",
+          newer: false,
+          synchronized: true,
+          acknowledgedClientMessageIds: [],
+        });
+      }
+    });
+    return cleanup;
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
+async function expectTimelineChild(child: typeof timelineReviewer, other: typeof timelineReviewer) {
+  const activeChat = page.getByTestId("agent-chat-scroll");
+  await expect.element(activeChat.getByText(child.message, { exact: true })).toBeVisible();
+  await expect
+    .element(activeChat.getByText(other.message, { exact: true }))
+    .not.toBeInTheDocument();
+  expect(selectFocusedConversation(useWorkspaceLayoutStore.getState())?.target).toEqual({
+    kind: "agent",
+    agentId: child.id,
+  });
+}
+
+it.each([
+  { scenario: "one child", legacyWorkspace: false, lead: undefined },
+  { scenario: "one child in a legacy workspace", legacyWorkspace: true, lead: undefined },
+  {
+    scenario: "multiple children with one explicit lead",
+    legacyWorkspace: false,
+    lead: timelineReviewer,
+  },
+])(
+  "opens a child directly from its timeline prompt with $scenario",
+  async ({ legacyWorkspace, lead }) => {
+    const child = timelineReviewer;
+    const cleanup = await mountTimelineChildNavigation({
+      width: 1000,
+      legacyWorkspace,
+      lead,
+      dispatched: lead ? [child, timelineBuilder] : [child],
+      reports: [
+        ...(lead
+          ? [quoteReport(timelineBuilder, "prompt-b-turn", 2, "Build is complete.", "b")]
+          : []),
+        quoteReport(child, "prompt-b-turn", 3, "Review is complete.", "b"),
+        quoteReport(timelineUnrelated, "prompt-b-turn", 4, "Unattributed report."),
+      ],
+    });
+    try {
+      const trigger = page.getByTestId("timeline-open-subagents-b");
+      await expect.element(trigger).toBeVisible();
+      await expect.element(page.getByText("Topic a", { exact: true })).toBeVisible();
+      await expect.element(page.getByTestId("timeline-open-subagents-a")).not.toBeInTheDocument();
+      await expect.element(page.getByTestId(/^timeline-open-topic-/)).not.toBeInTheDocument();
+      await expect
+        .element(modeTrigger())
+        .toHaveAccessibleName(i18n.t("topicWorkbench.topicStream.modeTimeline"));
+
+      const button = trigger.element();
+      const promptRow = button.closest('[data-message-id="b"]')!;
+      const report = page.getByText("Review is complete.", { exact: true });
+      await expect.element(report).toBeVisible();
+      const triggerBounds = button.getBoundingClientRect();
+      const rowBounds = promptRow.getBoundingClientRect();
+      expect(triggerBounds.left).toBeCloseTo(report.element().getBoundingClientRect().left, 0);
+      expect(triggerBounds.right).toBeLessThan(rowBounds.left + rowBounds.width / 2);
+
+      await trigger.click();
+      await expectTimelineChild(child, timelineBuilder);
+      await expect.element(page.getByRole("menuitem")).not.toBeInTheDocument();
+      await expect.element(page.getByTestId("topic-thread-card-msg:b")).not.toBeInTheDocument();
+    } finally {
+      cleanup();
+    }
+  },
+);
+
+it.each([1000, 390])(
+  "lists both same-name children and opens the one picked by its visible label at %i px",
+  async (width) => {
+    const reviewer = timelineReviewer;
+    const builder = timelineBuilder;
+    const cleanup = await mountTimelineChildNavigation({
+      width,
+      sameTitle: true,
+      dispatched: [reviewer, builder],
+      reports: [
+        quoteReport(reviewer, "prompt-b-turn", 2, "Review is complete.", "b"),
+        quoteReport(builder, "prompt-b-turn", 3, "Build is complete.", "b"),
+        quoteReport(timelineUnrelated, "prompt-b-turn", 4, "Unattributed report."),
+      ],
+    });
+    try {
+      await page.getByTestId("timeline-open-subagents-b").click();
+      const menuItems = page.getByRole("menuitem");
+      await expect.poll(() => menuItems.elements()).toHaveLength(2);
+      const labels: string[] = [];
+      for (const child of [reviewer, builder]) {
+        const item = page.getByTestId(`timeline-open-subagent-${child.id}`);
+        await expect.element(item).toBeVisible();
+        labels.push(item.element().textContent!.trim());
+      }
+      expect(labels).toEqual([
+        expect.stringContaining("Specialist"),
+        expect.stringContaining("Specialist"),
+      ]);
+      expect(labels[0]).not.toBe(labels[1]);
+      expect(menuItems.elements().map((item) => item.textContent?.trim())).toEqual(labels);
+      await expect.element(page.getByText("Topic b", { exact: true }).first()).toBeVisible();
+      await page.getByText(labels[1]!, { exact: true }).click();
+      await expect.poll(() => menuItems.elements()).toHaveLength(0);
+      await expectTimelineChild(builder, reviewer);
+    } finally {
+      cleanup();
+    }
+  },
+);
+
+const dispatchFollowUpId = "follow-up-dispatch";
+const originalDispatchTurn = "original-prompt-turn";
+const dispatchTurn = "turn-after-original-prompt";
+const dispatchTaskId = "inherited-task";
+
+function timelineDispatchEvent({
+  child,
+  turnId,
+  seq,
+  tool,
+  status,
+}: {
+  child: typeof timelineReviewer;
+  turnId: string;
+  seq: number;
+  tool: "create_agent" | "send_agent_prompt";
+  status: "running" | "completed";
+}): AgentStreamReducerEvent & { epoch: string; seq: number } {
+  return {
+    epoch: "browser-epoch",
+    seq,
+    timestamp: new Date(`2026-04-20T00:01:0${seq}.000Z`),
+    event: {
+      type: "timeline",
+      provider: "codex",
+      turnId,
+      rootMessageId: "b",
+      taskId: dispatchTaskId,
+      item: {
+        type: "tool_call",
+        callId: `dispatch-${child.id}`,
+        name: `mcp__paseo__${tool}`,
+        status,
+        detail: {
+          type: "unknown",
+          input: null,
+          output:
+            status === "completed"
+              ? {
+                  content: [],
+                  structuredContent: {
+                    agentId: child.id,
+                    topicDelegation: {
+                      rootMessageId: "b",
+                      taskId: dispatchTaskId,
+                      agentId: child.id,
+                      serverId,
+                      messageId: `delivered-${child.id}`,
+                    },
+                  },
+                }
+              : null,
+        },
+        error: null,
+      },
+    },
+  };
+}
+
+it("routes two dispatch turns sharing an old root before either child reports in a legacy workspace", async () => {
+  const cleanup = await mountTimelineChildNavigation({
+    width: 1000,
+    legacyWorkspace: true,
+    reports: [],
+    lastPromptTurnId: originalDispatchTurn,
+  });
+  const stream = createSessionAgentStreamReducerQueue({
+    serverId,
+    setAgentStreamState: store.setAgentStreamState,
+    setAgentTimelineCursor: store.setAgentTimelineCursor,
+    recoverTimelineGap: (_id, cursor) => {
+      throw new Error(`Unexpected timeline gap after ${cursor.endSeq}`);
+    },
+  });
+  store.setAgentTimelineCursor(serverId, (current) =>
+    new Map(current).set(agentId, { epoch: "browser-epoch", startSeq: 0, endSeq: 0 }),
+  );
+  async function receive(...events: AgentStreamReducerEvent[]) {
+    await act(async () => {
+      for (const event of events) stream.enqueue(agentId, event);
+      stream.flush();
+    });
+  }
+  try {
+    const trigger = page.getByTestId("timeline-open-subagents-b");
+    const followUp = page.getByTestId(`timeline-open-subagents-${dispatchFollowUpId}`);
+    const openSubagentLabel = i18n.t("topicWorkbench.topicStream.openSubagent");
+    function firstTwoPromptGeometry() {
+      const first = page.getByTestId("agent-chat-scroll").getByText("Topic a", { exact: true });
+      const second = page.getByTestId("agent-chat-scroll").getByText("Topic b", { exact: true });
+      const a = first.element().closest('[data-message-id="a"]')!.getBoundingClientRect();
+      const b = second.element().closest('[data-message-id="b"]')!.getBoundingClientRect();
+      return [b.height, b.top - a.top];
+    }
+    await expect.element(trigger).not.toBeInTheDocument();
+    const previousGeometry = firstTwoPromptGeometry();
+    await receive(
+      timelineDispatchEvent({
+        child: timelineReviewer,
+        turnId: originalDispatchTurn,
+        seq: 1,
+        tool: "create_agent",
+        status: "completed",
+      }),
+    );
+    await expect.element(trigger).toHaveAccessibleName(openSubagentLabel);
+    expect(firstTwoPromptGeometry()).toEqual(previousGeometry);
+    await receive(
+      {
+        epoch: "browser-epoch",
+        seq: 2,
+        timestamp: new Date("2026-04-20T00:01:02.000Z"),
+        event: {
+          type: "timeline",
+          provider: "codex",
+          turnId: dispatchTurn,
+          rootMessageId: "b",
+          taskId: dispatchTaskId,
+          item: {
+            type: "user_message",
+            messageId: dispatchFollowUpId,
+            text: "A later request in the same topic",
+          },
+        },
+      },
+      timelineDispatchEvent({
+        child: timelineBuilder,
+        turnId: dispatchTurn,
+        seq: 3,
+        tool: "send_agent_prompt",
+        status: "running",
+      }),
+    );
+    await expect
+      .element(page.getByText("A later request in the same topic", { exact: true }))
+      .toBeVisible();
+    await expect.element(trigger).toHaveAccessibleName(openSubagentLabel);
+    await expect.element(followUp).not.toBeInTheDocument();
+    await receive(
+      timelineDispatchEvent({
+        child: timelineBuilder,
+        turnId: dispatchTurn,
+        seq: 4,
+        tool: "send_agent_prompt",
+        status: "completed",
+      }),
+    );
+    await expect.element(trigger).toHaveAccessibleName(openSubagentLabel);
+    await expect.element(followUp).toHaveAccessibleName(openSubagentLabel);
+
+    await receive({
+      epoch: "browser-epoch",
+      seq: 5,
+      timestamp: new Date("2026-04-20T00:01:05.000Z"),
+      event: {
+        type: "timeline",
+        provider: "codex",
+        turnId: dispatchTurn,
+        rootMessageId: "b",
+        taskId: dispatchTaskId,
+        item: {
+          type: "tool_call",
+          callId: "paseo-agent-message:dispatch-builder-report",
+          name: "agent_message",
+          status: "completed",
+          detail: { type: "unknown", input: null, output: null },
+          error: null,
+          agentMessage: {
+            event: "message",
+            sender: timelineBuilder,
+            rootMessageId: "b",
+            taskId: dispatchTaskId,
+            reportStatus: "completed",
+            text: "The builder replied after accepting the request.",
+          },
+        },
+      },
+    });
+    await expect
+      .element(page.getByText("The builder replied after accepting the request.", { exact: true }))
+      .toBeVisible();
+    await expect.element(trigger).toHaveAccessibleName(openSubagentLabel);
+    await followUp.click();
+    await expectTimelineChild(timelineBuilder, timelineReviewer);
+  } finally {
+    stream.dispose();
+    cleanup();
+  }
 });
 
 it("shows only running child conversations in the compact composer track", async () => {
@@ -4297,6 +4766,7 @@ function quoteReport(
   turnId: string,
   seq: number,
   text: string,
+  rootMessageId?: string,
 ): StreamItem {
   return {
     kind: "tool_call",
@@ -4313,7 +4783,13 @@ function quoteReport(
         status: "completed",
         error: null,
         detail: { type: "unknown", input: null, output: null },
-        agentMessage: { event: "message", sender, reportStatus: "completed", text },
+        agentMessage: {
+          event: "message",
+          sender,
+          reportStatus: "completed",
+          text,
+          ...(rootMessageId ? { rootMessageId } : {}),
+        },
       },
     },
   };

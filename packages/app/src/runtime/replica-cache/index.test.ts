@@ -1,10 +1,23 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { WorkspaceDescriptorPayload } from "@getpaseo/protocol/messages";
+import {
+  indexTimelineSubagents,
+  resolveTimelineSubagentAction,
+} from "@/agent-stream/timeline-subagents";
 import {
   normalizeProjectDescriptor,
   normalizeWorkspaceDescriptor,
+  selectAgentTimelineState,
+  selectAgentUnsettledTurn,
+  useSessionStore,
   type Agent,
 } from "@/stores/session-store";
+import {
+  createTimelineReplica,
+  createViewedTimelineOwner,
+  type TimelineResponsePayload,
+  type ViewedTimelineOwnerPorts,
+} from "@/timeline/viewed-timeline-sync";
 import type { StreamItem } from "@/types/stream";
 import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
 import { ReplicaCache } from ".";
@@ -991,6 +1004,269 @@ describe("ReplicaCache", () => {
 
     const reader = createCache(storage);
     expect((await reader.readTimeline(SERVER_ID, "agent-1"))?.items).toEqual([answer]);
+  });
+
+  it("round-trips dispatch timing and whole-turn evidence", async () => {
+    const storage = new MemoryStorage();
+    const writer = createCache(storage);
+    const tool: StreamItem = {
+      kind: "tool_call",
+      id: "dispatch",
+      turnId: "turn-1",
+      timestamp: new Date("2026-07-18T08:02:00.000Z"),
+      timelineCursor: { epoch: "epoch-1", seq: 12 },
+      toolStartCursor: { epoch: "epoch-1", seq: 10 },
+      payload: {
+        source: "agent",
+        data: {
+          provider: "codex",
+          name: "paseo.create_agent",
+          callId: "dispatch",
+          status: "completed",
+          detail: { type: "unknown", input: {}, output: {} },
+          error: null,
+        },
+      },
+    };
+    const cached = {
+      ...timeline(),
+      items: [tool],
+      range: { epoch: "epoch-1", startSeq: 8, endSeq: 12, turnBoundarySeq: 8 },
+    };
+    writer.commitTimeline(SERVER_ID, "agent-1", cached);
+    await writer.flush();
+    expect(await createCache(storage).readTimeline(SERVER_ID, "agent-1")).toEqual(cached);
+  });
+
+  it("paints an unversioned timeline offline without dropping the row or trusting its range", async () => {
+    const storage = new MemoryStorage();
+    const cache = createCache(storage);
+    const cached = {
+      ...timeline(),
+      unsettledTurn: { turnId: "turn-1", startedAt: new Date("2026-07-18T08:02:00.000Z") },
+    };
+    cache.commitTimeline(SERVER_ID, cached.agentId, cached);
+    await cache.flush();
+    const row = requireTimelineRow(storage);
+    const payload = JSON.parse(row.payload);
+    delete payload.version;
+    const legacyRow = { ...row, payload: JSON.stringify(payload) };
+    const key = `${row.serverId}:${row.kind}:${row.id}`;
+    storage.rows.set(key, legacyRow);
+
+    const replica = createTimelineReplica({
+      serverId: SERVER_ID,
+      storage: createCache(storage),
+      prepareAgent: async () => undefined,
+    });
+    useSessionStore.getState().initializeSession(SERVER_ID, null);
+    try {
+      await replica.prepare(cached.agentId);
+      const session = useSessionStore.getState().sessions[SERVER_ID];
+      expect(selectAgentTimelineState(session, cached.agentId)).toEqual({
+        status: "painted",
+        items: cached.items,
+      });
+      expect(selectAgentUnsettledTurn(session, cached.agentId)).toEqual(cached.unsettledTurn);
+      expect(replica.readRange(cached.agentId)).toBeUndefined();
+      expect(replica.readCursor(cached.agentId)).toBeUndefined();
+      expect(storage.rows.get(key)).toEqual(legacyRow);
+    } finally {
+      useSessionStore.getState().clearSession(SERVER_ID);
+    }
+  });
+
+  it.each([
+    { kind: "malformed unversioned", overrides: { version: undefined, items: null } },
+    { kind: "future-version", overrides: { version: 2 } },
+  ])("discards a $kind timeline row", async ({ overrides }) => {
+    const storage = new MemoryStorage();
+    const writer = createCache(storage);
+    const cached = timeline();
+    writer.commitTimeline(SERVER_ID, cached.agentId, cached);
+    await writer.flush();
+    const row = requireTimelineRow(storage);
+    const key = `${row.serverId}:${row.kind}:${row.id}`;
+    storage.rows.set(key, {
+      ...row,
+      payload: JSON.stringify({ ...JSON.parse(row.payload), ...overrides }),
+    });
+
+    expect(await createCache(storage).readTimeline(SERVER_ID, cached.agentId)).toBeUndefined();
+    expect(storage.rows.has(key)).toBe(false);
+  });
+
+  it("refetches an unversioned timeline on open and restores the dispatch without another fetch on reopen", async () => {
+    const storage = new MemoryStorage();
+    const writer = createCache(storage);
+    const agentId = "agent-1";
+    const epoch = "epoch-1";
+    const turnId = "dispatch-turn";
+    const timestamp = "2026-07-18T08:02:00.000Z";
+    const child = { serverId: SERVER_ID, agentId: "child" };
+    const tool = {
+      type: "tool_call" as const,
+      callId: "dispatch",
+      name: "paseo.create_agent",
+      status: "completed" as const,
+      detail: {
+        type: "unknown" as const,
+        input: {},
+        output: { topicDelegation: { ...child, messageId: "dispatch", rootMessageId: "a" } },
+      },
+      error: null,
+    };
+    const prompt = (messageId: string, seq: number) => ({
+      kind: "user_message" as const,
+      id: messageId,
+      messageId,
+      text: messageId,
+      turnId,
+      timestamp: new Date(timestamp),
+      timelineCursor: { epoch, seq },
+    });
+    const b = prompt("b", 3);
+    const c = prompt("c", 5);
+    const range = { epoch, startSeq: 3, endSeq: 6 };
+    const completion: StreamItem = {
+      kind: "tool_call",
+      id: "dispatch",
+      turnId,
+      timestamp: new Date(timestamp),
+      timelineCursor: { epoch, seq: 6 },
+      payload: { source: "agent", data: { ...tool, provider: "codex" } },
+    };
+    writer.commitTimeline(SERVER_ID, agentId, {
+      agentId,
+      items: [b, c, completion],
+      range,
+      hasOlder: true,
+    });
+    await writer.flush();
+    const row = requireTimelineRow(storage);
+    const legacy = JSON.parse(row.payload);
+    delete legacy.version;
+    storage.rows.set(`${SERVER_ID}:timeline:${agentId}`, {
+      ...row,
+      payload: JSON.stringify(legacy),
+    });
+
+    const entry = (
+      seqStart: number,
+      seqEnd: number,
+      item: TimelineResponsePayload["entries"][number]["item"],
+    ): TimelineResponsePayload["entries"][number] => ({
+      seqStart,
+      seqEnd,
+      item,
+      provider: "codex",
+      turnId,
+      timestamp,
+      collapsed: [],
+      sourceSeqRanges:
+        seqStart === seqEnd
+          ? [{ startSeq: seqStart, endSeq: seqEnd }]
+          : [
+              { startSeq: seqStart, endSeq: seqStart },
+              { startSeq: seqEnd, endSeq: seqEnd },
+            ],
+    });
+    const page: TimelineResponsePayload = {
+      requestId: "tail",
+      agentId,
+      agent: null,
+      direction: "tail",
+      projection: "projected",
+      epoch,
+      reset: false,
+      staleCursor: false,
+      gap: false,
+      window: { minSeq: 1, maxSeq: 6, nextSeq: 7 },
+      startCursor: { epoch, seq: 3 },
+      endCursor: { epoch, seq: 6 },
+      hasOlder: true,
+      hasNewer: false,
+      error: null,
+      entries: [
+        entry(3, 3, { type: "user_message", messageId: "b", text: "b" }),
+        entry(5, 5, { type: "user_message", messageId: "c", text: "c" }),
+        entry(4, 6, tool),
+      ],
+    };
+    const observe = vi.fn<ViewedTimelineOwnerPorts["observe"]>((_ids, cursors) => ({
+      ready: Promise.resolve(
+        cursors?.[agentId]?.epoch === epoch && cursors[agentId].seq === 6
+          ? { timelines: { [agentId]: "current" } }
+          : {},
+      ),
+      release: async () => undefined,
+    }));
+    const fetchPage = vi.fn<ViewedTimelineOwnerPorts["fetchPage"]>();
+    const readState = () =>
+      selectAgentTimelineState(useSessionStore.getState().sessions[SERVER_ID], agentId);
+
+    async function reopen(expectedFetches: number) {
+      useSessionStore.getState().initializeSession(SERVER_ID, null);
+      const cache = createCache(storage);
+      const owner = createViewedTimelineOwner({
+        serverId: SERVER_ID,
+        replica: createTimelineReplica({
+          serverId: SERVER_ID,
+          storage: cache,
+          prepareAgent: async () => undefined,
+        }),
+        replaceDemandedAgentIds: () => undefined,
+        drainQueuedAgentMessage: () => undefined,
+        applyTurnLiveness: () => undefined,
+        ports: {
+          canCheckFreshness: () => true,
+          observe,
+          readCursor: () => {
+            const state = readState();
+            return state.status === "synced" ? (state.range ?? undefined) : undefined;
+          },
+          fetchPage,
+          fetchLatestTail: async () => {
+            throw new Error("Unexpected replacement request");
+          },
+          reportError: (error) => {
+            throw error;
+          },
+        },
+      });
+      fetchPage.mockImplementation(async (_id, request, canApply) => {
+        expect(request.direction).toBe("tail");
+        const result = { epoch, hasNewer: false, endCursor: { epoch, seq: 6 } };
+        if (canApply(result)) owner.applyTimelineResponse(page, true);
+        return result;
+      });
+      try {
+        owner.setConnected(true);
+        owner.replaceVisibleAgentIds("workspace", [agentId]);
+        await vi.waitFor(() => expect(owner.getAgentTimelineStatus(agentId)).toBe("ready"));
+        const state = readState();
+        expect(state.status).toBe("synced");
+        if (state.status !== "synced") throw new Error("Timeline did not synchronize");
+        expect(state.range).toEqual({ ...range, turnBoundarySeq: 3 });
+        const index = indexTimelineSubagents({
+          serverId: SERVER_ID,
+          mainAgentId: agentId,
+          timeline: [state.items],
+          coverage: state.range ?? undefined,
+        });
+        expect(resolveTimelineSubagentAction(index, b)).toEqual({ kind: "open", target: child });
+        expect(resolveTimelineSubagentAction(index, c)).toBeUndefined();
+        expect(fetchPage).toHaveBeenCalledTimes(expectedFetches);
+        await cache.flush();
+      } finally {
+        owner.dispose();
+        useSessionStore.getState().clearSession(SERVER_ID);
+      }
+    }
+    await reopen(1);
+    expect(observe).toHaveBeenLastCalledWith([agentId], {});
+    await reopen(1);
+    expect(observe).toHaveBeenLastCalledWith([agentId], { [agentId]: { epoch, seq: 6 } });
   });
 
   it("round-trips plugin timeline items", async () => {

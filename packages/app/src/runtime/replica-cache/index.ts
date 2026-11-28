@@ -14,7 +14,6 @@ import {
   normalizeProjectDescriptor,
   normalizeWorkspaceDescriptor,
   type Agent,
-  type AgentTimelineCursorState,
   type ProjectDescriptor,
   type WorkspaceDescriptor,
 } from "@/stores/session-store";
@@ -27,6 +26,7 @@ import {
   type StreamItem,
 } from "@/types/stream";
 import type { UnsettledTurn } from "@/timeline/turn-liveness";
+import type { TimelineCursor } from "@/timeline/session-stream-reducers";
 import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
 import { clearLegacyReplicaCache } from "./legacy-cleanup";
 import {
@@ -72,7 +72,7 @@ export interface DirectoryCheckpoint {
 export interface CachedTimeline {
   agentId: string;
   items: StreamItem[];
-  range: AgentTimelineCursorState | null;
+  range: TimelineCursor | null;
   hasOlder: boolean;
   /** Set when these messages were captured while a turn was open and not yet caught up. */
   unsettledTurn?: UnsettledTurn;
@@ -175,6 +175,7 @@ const StoredTimelineItemSchema = z.discriminatedUnion("kind", [
     ...TimelineItemBaseShape,
     kind: z.literal("tool_call"),
     provider: AgentProviderSchema,
+    toolStartCursor: TimelinePositionSchema.optional(),
     turnMetrics: z.array(AgentMetricSchema).optional(),
     item: AgentTimelineItemPayloadSchema.refine((item) => item.type === "tool_call"),
   }),
@@ -380,7 +381,11 @@ const StoredProjectSchema = z.strictObject({
   projectKind: z.enum(["git", "non_git", "directory"]),
 });
 
+// Unversioned rows are display-only because they can lack the evidence that locates a dispatch.
+const TIMELINE_CACHE_VERSION = 1;
+
 const StoredTimelineSchema = z.strictObject({
+  version: z.literal(TIMELINE_CACHE_VERSION).optional(),
   agentId: z.string(),
   items: z.array(StoredTimelineItemSchema),
   range: z
@@ -388,6 +393,7 @@ const StoredTimelineSchema = z.strictObject({
       epoch: z.string(),
       startSeq: z.number().int().nonnegative(),
       endSeq: z.number().int().nonnegative(),
+      turnBoundarySeq: z.number().int().nonnegative().optional(),
     })
     .nullable(),
   hasOlder: z.boolean(),
@@ -452,11 +458,12 @@ function deserializeTimeline(stored: StoredTimeline | null): CachedTimeline | nu
   if (!stored) {
     return null;
   }
+  const versioned = stored.version === TIMELINE_CACHE_VERSION;
   return {
     agentId: stored.agentId,
     items: stored.items.map(deserializeTimelineItem),
-    range: stored.range,
-    hasOlder: stored.hasOlder,
+    range: versioned ? stored.range : null,
+    hasOlder: versioned && stored.hasOlder,
     ...(stored.unsettledTurn
       ? {
           unsettledTurn: {
@@ -564,6 +571,7 @@ function serializeTimelineItem(item: StreamItem): StoredTimelineItem | null {
         ...base,
         kind: item.kind,
         provider: item.payload.data.provider,
+        ...(item.toolStartCursor ? { toolStartCursor: item.toolStartCursor } : {}),
         ...(item.turnMetrics ? { turnMetrics: item.turnMetrics } : {}),
         item: serializeAgentToolCall(item.payload.data),
       };
@@ -682,6 +690,7 @@ function deserializeBuiltinTimelineItem(
       return {
         ...base,
         kind: item.kind,
+        ...(item.toolStartCursor ? { toolStartCursor: item.toolStartCursor } : {}),
         ...(item.turnMetrics ? { turnMetrics: item.turnMetrics } : {}),
         payload: deserializeToolCallPayload(item),
       };
@@ -899,10 +908,18 @@ function serializeTimeline(timeline: CachedTimeline): StoredTimeline | null {
     ) &&
     canonicalItems.some((item) => item.timelineCursor?.seq === range.endSeq);
   return {
+    version: TIMELINE_CACHE_VERSION,
     agentId: timeline.agentId,
     items,
     range: canPersistCoverage
-      ? { epoch: range.epoch, startSeq: range.startSeq, endSeq: range.endSeq }
+      ? {
+          epoch: range.epoch,
+          startSeq: range.startSeq,
+          endSeq: range.endSeq,
+          ...(range.turnBoundarySeq !== undefined
+            ? { turnBoundarySeq: range.turnBoundarySeq }
+            : {}),
+        }
       : null,
     hasOlder: canPersistCoverage ? timeline.hasOlder : false,
     ...(timeline.unsettledTurn

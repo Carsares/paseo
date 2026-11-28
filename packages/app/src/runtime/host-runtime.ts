@@ -3153,6 +3153,20 @@ export class HostRuntimeStore {
     await replica.prepare(agentId);
   }
 
+  private captureWholeTurnTimelineRequest(serverId: string) {
+    const connection = this.getSnapshot(serverId);
+    if (connection?.client?.getLastServerInfoMessage()?.features?.wholeTurnTimeline !== true) {
+      return;
+    }
+    return () => {
+      const current = this.getSnapshot(serverId);
+      return (
+        current?.client === connection.client &&
+        current.connectionEpoch === connection.connectionEpoch
+      );
+    };
+  }
+
   async fetchAgentTimeline(
     serverId: string,
     agentId: string,
@@ -3165,6 +3179,9 @@ export class HostRuntimeStore {
     const directory = this.directorySyncByServer.get(serverId);
     if (!directory) throw new Error(`Unknown host runtime for serverId ${serverId}`);
     const owner = useSessionStore.getState().sessions[serverId]?.viewedTimelineSync;
+    const confirmWholeTurnRequest = request?.wholeTurns
+      ? this.captureWholeTurnTimelineRequest(serverId)
+      : undefined;
     const page = await directory.fetchTimeline(agentId, request);
     if (
       owner &&
@@ -3176,6 +3193,7 @@ export class HostRuntimeStore {
         options?.forceTailReplacement && page.direction === "tail"
           ? { ...page, reset: true }
           : page,
+        confirmWholeTurnRequest?.(),
       );
     }
     return page;

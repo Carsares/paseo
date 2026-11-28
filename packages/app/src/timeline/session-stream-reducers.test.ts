@@ -391,6 +391,42 @@ const baseStreamInput: ProcessAgentStreamEventInput = {
 // ---------------------------------------------------------------------------
 
 describe("processTimelineResponse", () => {
+  it("keeps the projected tool start when live events advance the tool cursor", () => {
+    const detail = { type: "read" as const, filePath: "/tmp/example.ts" };
+    const tool = makeToolCallTimelineEntry(4, "call-1", "running", detail, "turn-1");
+    const { tail, head, cursor } = processTimelineResponse({
+      ...baseTimelineInput,
+      payload: {
+        ...baseTimelineInput.payload,
+        direction: "tail",
+        startCursor: { seq: 4 },
+        endCursor: { seq: 5 },
+        entries: [{ ...tool, seqEnd: 5 }],
+        hasOlder: true,
+      },
+    });
+    const { tail: completed } = processAgentStreamEvent({
+      ...baseStreamInput,
+      currentTail: tail,
+      currentHead: head,
+      currentCursor: cursor ?? undefined,
+      epoch: "epoch-1",
+      seq: 6,
+      event: {
+        type: "timeline",
+        provider: "claude",
+        turnId: "turn-1",
+        item: makeToolCallTimelineEntry(6, "call-1", "completed", detail).item,
+      },
+    });
+    expect(getAgentToolCalls(completed)).toEqual([
+      expect.objectContaining({
+        toolStartCursor: { epoch: "epoch-1", seq: 4 },
+        timelineCursor: { epoch: "epoch-1", seq: 6 },
+      }),
+    ]);
+  });
+
   it("discards an unchanged resume tail without replacing timeline state", () => {
     const canonical = createUserMessage({
       id: "canonical-prompt",
@@ -3043,6 +3079,61 @@ describe("processTimelineResponse", () => {
     ]);
   });
 
+  it("orders a completed tool by the start supplied by a late prompt-jump window", () => {
+    const detail = { type: "read" as const, filePath: "/tmp/example.ts" };
+    const turnMetrics = [{ label: "Model", value: "sonnet" }];
+    const current = processTimelineResponse({
+      ...baseTimelineInput,
+      payload: {
+        ...baseTimelineInput.payload,
+        direction: "tail",
+        startCursor: { seq: 5 },
+        endCursor: { seq: 6 },
+        entries: [
+          makeTimelineEntry(5, "Follow-up", "user_message"),
+          {
+            ...makeToolCallTimelineEntry(6, "call-1", "completed", detail, "turn-1"),
+            turnMetrics,
+          },
+        ],
+        hasOlder: true,
+      },
+    });
+
+    const result = processTimelineResponse({
+      ...baseTimelineInput,
+      currentTail: current.tail,
+      currentHead: current.head,
+      currentCursor: current.cursor ?? undefined,
+      payload: {
+        ...baseTimelineInput.payload,
+        direction: "before",
+        mergeWindow: true,
+        startCursor: { seq: 4 },
+        endCursor: { seq: 4 },
+        entries: [makeToolCallTimelineEntry(4, "call-1", "running", detail, "turn-1")],
+      },
+    });
+
+    expect(result.tail).toEqual([
+      expect.objectContaining({
+        kind: "tool_call",
+        id: "agent_tool_turn:turn-1/call-1",
+        toolStartCursor: { epoch: "epoch-1", seq: 4 },
+        timelineCursor: { epoch: "epoch-1", seq: 6 },
+        payload: expect.objectContaining({
+          data: expect.objectContaining({ callId: "call-1", status: "completed" }),
+        }),
+        turnMetrics,
+      }),
+      expect.objectContaining({
+        kind: "user_message",
+        text: "Follow-up",
+        timelineCursor: { epoch: "epoch-1", seq: 5 },
+      }),
+    ]);
+  });
+
   it("does not duplicate a projected assistant row that spans a prompt-jump window", () => {
     const timestamp = new Date(500);
     const currentTail: StreamItem[] = [
@@ -3323,6 +3414,53 @@ describe("processTimelineResponse", () => {
         status: "completed",
         detailType: "read",
       },
+    ]);
+  });
+
+  it("keeps completed tool metrics when an older page supplies its start", () => {
+    const detail = { type: "read" as const, filePath: "/tmp/example.ts" };
+    const turnMetrics = [{ label: "Model", value: "sonnet" }];
+    const completed = processTimelineResponse({
+      ...baseTimelineInput,
+      payload: {
+        ...baseTimelineInput.payload,
+        direction: "tail",
+        startCursor: { seq: 6 },
+        endCursor: { seq: 6 },
+        entries: [
+          {
+            ...makeToolCallTimelineEntry(6, "call-1", "completed", detail, "turn-1"),
+            turnMetrics,
+          },
+        ],
+        hasOlder: true,
+      },
+    });
+
+    const result = processTimelineResponse({
+      ...baseTimelineInput,
+      currentTail: completed.tail,
+      currentHead: completed.head,
+      currentCursor: completed.cursor ?? undefined,
+      payload: {
+        ...baseTimelineInput.payload,
+        direction: "before",
+        startCursor: { seq: 4 },
+        endCursor: { seq: 5 },
+        entries: [makeToolCallTimelineEntry(4, "call-1", "running", detail, "turn-1")],
+      },
+    });
+
+    expect(getAgentToolCalls(result.tail)).toEqual([
+      expect.objectContaining({
+        id: "agent_tool_turn:turn-1/call-1",
+        toolStartCursor: { epoch: "epoch-1", seq: 4 },
+        timelineCursor: { epoch: "epoch-1", seq: 6 },
+        payload: expect.objectContaining({
+          data: expect.objectContaining({ callId: "call-1", status: "completed" }),
+        }),
+        turnMetrics,
+      }),
     ]);
   });
 

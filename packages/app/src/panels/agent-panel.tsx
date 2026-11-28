@@ -166,6 +166,7 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { TopicEmptyState, useTopicWorkspace } from "@/panels/topic-empty-state";
 import { useHostFeature } from "@/runtime/host-features";
+import { applyTopicAnchorToCache, useWorkspaceTopicEntries } from "@/topic-threads/queries";
 import { isAgentArchiving, useArchiveAgent } from "@/hooks/use-archive-agent";
 import { useStableEvent } from "@/hooks/use-stable-event";
 import { useContainerWidthBelow } from "@/hooks/use-container-width";
@@ -2151,6 +2152,55 @@ function TimelineTopicControlNotice({
   ) : null;
 }
 
+function useTimelineSubagentSources(
+  serverId: string,
+  workspaceId: string,
+  mainAgentId: string | null,
+) {
+  const paneActive = useRetainedPanelActive();
+  const appVisible = useAppVisible();
+  const active = Boolean(mainAgentId && workspaceId && paneActive && appVisible);
+  const supportsTaskLedger = useHostFeature(serverId, "workspaceTaskLedger");
+  const { query: tasks } = useWorkspaceTasks(serverId, workspaceId, active && supportsTaskLedger);
+  const { anchors, refetch } = useWorkspaceTopicEntries(serverId, workspaceId, mainAgentId, active);
+  const client = useHostRuntimeClient(serverId);
+  const supportsAnchorEvents = useHostFeature(serverId, "workspaceTopicAnchorEvents");
+  const queryClient = useQueryClient();
+  useEffect(() => {
+    if (!active || !client || !supportsAnchorEvents) return;
+    const observation = client.observeEvents(["workspace.topic.anchor.updated"]);
+    const unsubscribe = observation.subscribe({
+      snapshot: () => {
+        void refetch({ cancelRefetch: false }).catch(() => undefined);
+      },
+      update: (message) => {
+        if (message.type !== "workspace.topic.anchor.updated") return;
+        const { payload } = message;
+        if (payload.workspaceId !== workspaceId || payload.mainAgentId !== mainAgentId) return;
+        applyTopicAnchorToCache(queryClient, serverId, payload);
+      },
+    });
+    void observation.ready.catch(() => undefined);
+    return () => {
+      unsubscribe();
+      void observation.release().catch(() => undefined);
+    };
+  }, [
+    active,
+    client,
+    mainAgentId,
+    queryClient,
+    refetch,
+    serverId,
+    supportsAnchorEvents,
+    workspaceId,
+  ]);
+  return {
+    anchors: anchors.length > 0 ? anchors : undefined,
+    tasks: supportsTaskLedger ? tasks.data : undefined,
+  };
+}
+
 const AgentStreamSection = memo(function AgentStreamSection({
   isSubagent,
   useTopicCards = false,
@@ -2205,6 +2255,11 @@ const AgentStreamSection = memo(function AgentStreamSection({
   onClaimedDecisionIds?: (ids: readonly string[]) => void;
 }) {
   const { tabId } = usePaneContext();
+  const timelineSources = useTimelineSubagentSources(
+    serverId,
+    workspaceId,
+    canOpenTimelineTopic && !useTopicCards ? (agent?.id ?? null) : null,
+  );
   const handleOpenOriginalPermission = useCallback(
     (target: UnlocatedPermission, watch: WatchUnlocatedPermission) => {
       if (!workspaceId || !selectOriginalPermission(serverId, target, watch)) return;
@@ -2343,6 +2398,8 @@ const AgentStreamSection = memo(function AgentStreamSection({
           turnPresentation={turnPresentation}
           showAgentInteractions={isSubagent ? true : undefined}
           canOpenTimelineTopic={canOpenTimelineTopic}
+          timelineSubagentAnchors={timelineSources.anchors}
+          timelineSubagentTasks={timelineSources.tasks}
           canSubmitSelection={quoteTarget ? canSubmitSelection : undefined}
           onOpenWorkspaceFile={onOpenWorkspaceFile}
         />
