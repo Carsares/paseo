@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 import { WORKSPACE_MAIN_ROLE, WORKSPACE_ROLE_LABEL } from "@getpaseo/protocol/agent-labels";
 import type { MainControlAutopilotState } from "@getpaseo/client";
+import { MainControlAutopilotRequestError } from "@getpaseo/client/internal/daemon-client";
 import type {
   TopicThreadEntry,
   WorkspaceDurableItem,
@@ -359,7 +360,7 @@ describe("TopicStreamList & read-watermark integration", () => {
     expect(getMainControlAutopilot.mock.calls).toEqual([[scope], [scope], [scope]]);
   });
 
-  it("verifies an alias from a read before applying task updates and retries an unconfirmed stop", async () => {
+  it("verifies the topic alias and requires another click after the host rejects an old revision", async () => {
     seedSession({
       supportsTopicThreads: false,
       supportsTopicReadState: false,
@@ -372,17 +373,20 @@ describe("TopicStreamList & read-watermark integration", () => {
       supported: true,
       status: "paused",
       pauseReason: "manual_pause",
+      revision: 7,
     };
-    const pausing = { ...cancelled, pausePending: true };
+    const pausing = { ...cancelled, pausePending: true, revision: 5 };
+    const retrying = { ...pausing, revision: 6 };
     const readAlias = Promise.withResolvers<MainControlAutopilotState>();
     const getMainControlAutopilot = vi
       .fn()
       .mockResolvedValueOnce({ ...taskScope, requestedTopicKey: "msg:other", status: "active" })
       .mockReturnValueOnce(readAlias.promise)
-      .mockResolvedValueOnce(pausing);
+      .mockResolvedValueOnce(pausing)
+      .mockResolvedValueOnce(retrying);
     const updateMainControlAutopilot = vi
       .fn()
-      .mockRejectedValueOnce(new Error("not yet stopped"))
+      .mockRejectedValueOnce(new MainControlAutopilotRequestError("Autopilot changed"))
       .mockResolvedValueOnce(cancelled);
     let publish: (state: MainControlAutopilotState) => void = () => {};
     vi.spyOn(getHostRuntimeStore(), "getSnapshot").mockReturnValue({
@@ -440,11 +444,17 @@ describe("TopicStreamList & read-watermark integration", () => {
     fireEvent.click(card.getByRole("button", { name: "mainControlAutopilot.retryPause" }));
     expect(await card.findByText("mainControlAutopilot.pauseError")).toBeTruthy();
     expect(card.queryByText("mainControlAutopilot.paused")).toBeNull();
+    expect(updateMainControlAutopilot).toHaveBeenCalledExactlyOnceWith({
+      ...taskScope,
+      action: "pause",
+      expectedRevision: 5,
+    });
+    expect(getMainControlAutopilot).toHaveBeenCalledTimes(4);
     fireEvent.click(card.getByRole("button", { name: "mainControlAutopilot.retryPause" }));
     expect(await card.findByText("mainControlAutopilot.paused")).toBeTruthy();
     expect(updateMainControlAutopilot.mock.calls).toEqual([
-      [{ ...taskScope, action: "pause" }],
-      [{ ...taskScope, action: "pause" }],
+      [{ ...taskScope, action: "pause", expectedRevision: 5 }],
+      [{ ...taskScope, action: "pause", expectedRevision: 6 }],
     ]);
     act(() => publish({ ...taskScope, status: "paused" }));
     expect(card.getByText("mainControlAutopilot.requestUnavailable")).toBeTruthy();
@@ -2487,24 +2497,25 @@ describe("TopicStreamList & read-watermark integration", () => {
     });
   });
 
-  it("submits a legacy decision from its compact card using the durable item identity", async () => {
+  it("submits the draft note and durable item identity on an older host", async () => {
     mockIsCompactFormFactor = true;
     seedSession({
       supportsTopicThreads: true,
       supportsTopicReadState: true,
       supportsTaskLedger: true,
-      supportsButlerV1: true,
+      supportsButlerV1: false,
       supportsDurableItems: true,
     });
     const decideWorkspaceTopic = vi.fn();
     const decideWorkspaceDurableItem = vi.fn(() => Promise.withResolvers<never>().promise);
     const item = {
       workspaceId: WORKSPACE_ID,
-      requestId: "dur-main-unbound",
+      requestId: "dur-main-decision",
+      taskId: "T-main",
       sourceAgentId: MAIN_AGENT_ID,
       sourceTurnId: "turn-main-1",
       kind: "decision",
-      title: "Main control unbound decision",
+      title: "Main control decision",
       evidence: [],
       createdAt: "2026-06-01T00:01:00.000Z",
       revision: 1,
@@ -2560,21 +2571,24 @@ describe("TopicStreamList & read-watermark integration", () => {
     );
 
     const slot = within(screen.getByTestId("topic-decision-slot-task:T-main"));
-    expect(slot.getByText("Main control unbound decision")).toBeTruthy();
+    expect(slot.getByText("Main control decision")).toBeTruthy();
     const approve = slot.getByTestId<HTMLButtonElement>(
       "topic-decision-action-approve-task:T-main",
     );
     await vi.waitFor(() => expect(approve.disabled).toBe(false));
+    fireEvent.change(slot.getByTestId("topic-decision-note-input-task:T-main"), {
+      target: { value: "  Ready for the canary  " },
+    });
     fireEvent.click(approve);
     await vi.waitFor(() =>
       expect(decideWorkspaceDurableItem).toHaveBeenCalledExactlyOnceWith({
         workspaceId: WORKSPACE_ID,
-        durableItemRequestId: "dur-main-unbound",
+        durableItemRequestId: "dur-main-decision",
         expectedRevision: 1,
         decision: "approve",
+        note: "Ready for the canary",
       }),
     );
-    expect(slot.queryByTestId("topic-decision-note-input-task:T-main")).toBeNull();
     expect(decideWorkspaceTopic).not.toHaveBeenCalled();
   });
 

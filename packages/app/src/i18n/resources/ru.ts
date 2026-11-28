@@ -5,7 +5,37 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const ru: TranslationResources = {
-  topicWorkbench: topicWorkbench["ru"],
+  topicWorkbench: {
+    ...topicWorkbench["ru"],
+    header: {
+      ...topicWorkbench["ru"].header,
+      actionLoadFailed: "Не удалось загрузить ожидающие запросы.",
+      actionPending: "Требуют действий: {{count}}",
+      actionPendingPartial: "Требуют действий: {{count}}+ (список загружен не полностью)",
+      actionPendingTruncated: "Результаты по запросам на разрешение могут быть неполными.",
+    },
+    control: {
+      ...topicWorkbench["ru"].control,
+      originalPermissionUnavailable: "Этот запрос больше не ожидает одобрения или недоступен.",
+      openUnlocatedPermission: "Открыть запрос {{request}} · {{agent}} @ {{host}}",
+    },
+    directory: {
+      ...topicWorkbench["ru"].directory,
+      permissionTag: "Разрешение",
+    },
+    topicStream: {
+      ...topicWorkbench["ru"].topicStream,
+      modeTopics: "Лента тем",
+      modeTimeline: "Полная хронология",
+      unreadOnly: "Только непрочитанные",
+      markAllRead: "Отметить всё как прочитанное",
+      decisionNeedsInputBadge: "Требуется ваше решение",
+      modeTopicsShort: "Темы",
+      modeTimelineShort: "Хронология",
+      modeUnreadTopics: "Непрочитанные темы",
+      topicActions: "Действия с темой",
+    },
+  },
   mainControlAuxiliary: {
     model: "Идентификатор модели API OpenAI",
     modelHint:
@@ -24,9 +54,19 @@ export const ru: TranslationResources = {
     hideEvidence: "Скрыть цитату",
   },
   mainControlAutopilot: {
+    settings: "Автоматическое продвижение",
+    workspaceActive: "Автопродвижение включено для пространства",
+    independentTopics: "Независимые темы",
+    readOnly: "Автопродвижение только для чтения",
+    oldHost: "Обновите хост для автопродвижения",
+    authorizationUnlocated: "Проверьте запрос на разрешение в исходном разговоре.",
+    pauseTopic: "Приостановить тему: {{title}}",
+    retryPauseTopic: "Повторить приостановку: {{title}}",
     accessDenied: "У вас нет прав на управление автоматическим продолжением.",
     prepare: "Подготовить основное управление",
-    topicStops: "Темы для остановки ({{count}})",
+    topicStops: "К остановке: {{count}}",
+    topicStopsUnknown: "Список тем для остановки недоступен",
+    viewPermission: "Открыть",
     untitledTopic: "Тема без названия {{number}}",
     workspaceNotTopic: "Для этого рабочего пространства не настроена тема.",
     mainControlUnavailable: "Основное управление сейчас недоступно.",

@@ -5,7 +5,38 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const ptBR: TranslationResources = {
-  topicWorkbench: topicWorkbench["pt-BR"],
+  topicWorkbench: {
+    ...topicWorkbench["pt-BR"],
+    header: {
+      ...topicWorkbench["pt-BR"].header,
+      actionLoadFailed: "Não foi possível carregar as solicitações pendentes.",
+      actionPending: "Ações pendentes: {{count}}",
+      actionPendingPartial: "{{count}}+ ações pendentes (não foi possível carregar toda a lista)",
+      actionPendingTruncated: "Os resultados de autorização podem estar incompletos.",
+    },
+    control: {
+      ...topicWorkbench["pt-BR"].control,
+      originalPermissionUnavailable:
+        "Esta solicitação não está mais aguardando aprovação ou não está disponível.",
+      openUnlocatedPermission: "Abrir solicitação {{request}} · {{agent}} @ {{host}}",
+    },
+    directory: {
+      ...topicWorkbench["pt-BR"].directory,
+      permissionTag: "Permissão",
+    },
+    topicStream: {
+      ...topicWorkbench["pt-BR"].topicStream,
+      modeTopics: "Fluxo de tópicos",
+      modeTimeline: "Linha do tempo completa",
+      unreadOnly: "Apenas não lidos",
+      markAllRead: "Marcar tudo como lido",
+      decisionNeedsInputBadge: "Requer sua decisão",
+      modeTopicsShort: "Tópicos",
+      modeTimelineShort: "Linha do tempo",
+      modeUnreadTopics: "Tópicos não lidos",
+      topicActions: "Ações do tópico",
+    },
+  },
   mainControlAuxiliary: {
     model: "ID do modelo da API da OpenAI",
     modelHint:
@@ -24,9 +55,19 @@ export const ptBR: TranslationResources = {
     hideEvidence: "Ocultar evidência",
   },
   mainControlAutopilot: {
+    settings: "Avanço automático",
+    workspaceActive: "Avanço automático ativo no espaço",
+    independentTopics: "Tópicos independentes",
+    readOnly: "Avanço automático somente leitura",
+    oldHost: "Atualize o host para usar o avanço automático",
+    authorizationUnlocated: "Confira a autorização na conversa original.",
+    pauseTopic: "Pausar tópico: {{title}}",
+    retryPauseTopic: "Tentar pausar novamente: {{title}}",
     accessDenied: "Você não tem permissão para gerenciar o avanço automático.",
     prepare: "Preparar o controle principal",
-    topicStops: "Tópicos a interromper ({{count}})",
+    topicStops: "A pausar ({{count}})",
+    topicStopsUnknown: "Lista de tópicos para pausar indisponível",
+    viewPermission: "Ver",
     untitledTopic: "Tópico sem título {{number}}",
     workspaceNotTopic: "Este espaço de trabalho não está configurado como tópico.",
     mainControlUnavailable: "O controle principal está indisponível no momento.",

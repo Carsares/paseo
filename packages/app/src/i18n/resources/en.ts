@@ -4,7 +4,20 @@ import { workspaceTaskLedger } from "../domains/workspace-task-ledger";
 import { pluginGallery } from "./plugin-gallery";
 
 export const en = {
-  topicWorkbench: topicWorkbench["en"],
+  topicWorkbench: {
+    ...topicWorkbench["en"],
+    header: {
+      ...topicWorkbench["en"].header,
+      actionPendingTruncated: "Authorization results may be incomplete.",
+    },
+    topicStream: {
+      ...topicWorkbench["en"].topicStream,
+      modeTopicsShort: "Topics",
+      modeTimelineShort: "Timeline",
+      modeUnreadTopics: "Unread topics",
+      topicActions: "Topic actions",
+    },
+  },
   mainControlAuxiliary: {
     model: "OpenAI API model ID",
     modelHint: "Enter the exact model ID. Set OPENAI_API_KEY in the host service environment.",
@@ -20,9 +33,19 @@ export const en = {
     hideEvidence: "Hide evidence",
   },
   mainControlAutopilot: {
+    settings: "Automatic progression",
+    workspaceActive: "Workspace auto-progress on",
+    independentTopics: "Independent topics",
+    readOnly: "Read-only auto-progress",
+    oldHost: "Update host for auto-progress",
+    authorizationUnlocated: "Review authorization in the original conversation.",
+    pauseTopic: "Pause topic: {{title}}",
+    retryPauseTopic: "Retry pause: {{title}}",
     accessDenied: "You don’t have permission to manage automatic progression.",
     prepare: "Prepare Main Control",
     topicStops: "Topics to stop ({{count}})",
+    topicStopsUnknown: "Topic stop list unavailable",
+    viewPermission: "View",
     untitledTopic: "Untitled topic {{number}}",
     workspaceNotTopic: "This workspace hasn’t been set up as a topic.",
     mainControlUnavailable: "Main Control is currently unavailable.",

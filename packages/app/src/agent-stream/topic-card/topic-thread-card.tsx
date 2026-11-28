@@ -706,30 +706,42 @@ export interface TopicThreadCardProps {
   onEditTodo?: (todo: WorkspaceTodoItem, topic: TopicUnit) => void;
 }
 
+function findConfirmedAcceptance(topic: TopicUnit, control?: TopicControlView) {
+  if (!control || control.acceptance.state !== "awaiting_acceptance") return;
+  const { acceptance, scope } = control;
+  return topic.linkedDurableItems.find(
+    (item) =>
+      item.kind === "acceptance" &&
+      item.status === "pending" &&
+      item.workspaceId === scope.workspaceId &&
+      item.requestId === acceptance.decisionItemId &&
+      item.revision === acceptance.decisionRevision &&
+      item.sourceAgentId === acceptance.delivery.targetAgentId &&
+      item.sourceTurnId === acceptance.delivery.turnId,
+  );
+}
+
 function selectDecisionPrompts(
   topic: TopicUnit,
   controlEnabled: boolean,
   control?: TopicControlView,
 ) {
   const prompt = topic.activeBlockingPrompt;
-  const acceptance = control?.acceptance;
-  const currentAcceptance =
-    controlEnabled && acceptance?.state === "awaiting_acceptance"
-      ? topic.linkedDurableItems.find(
-          (item) =>
-            item.kind === "acceptance" &&
-            item.status === "pending" &&
-            item.workspaceId === control?.scope.workspaceId &&
-            item.requestId === acceptance.decisionItemId &&
-            item.revision === acceptance.decisionRevision &&
-            item.sourceAgentId === acceptance.delivery.targetAgentId &&
-            item.sourceTurnId === acceptance.delivery.turnId,
-        )
-      : undefined;
+  const currentAcceptance = controlEnabled ? findConfirmedAcceptance(topic, control) : undefined;
   const hasLegacyAcceptancePrompt =
     prompt?.kind === "durable_item" && prompt.item.kind === "acceptance";
-  const prompts: TopicBlockingPrompt[] =
-    prompt && !(controlEnabled && hasLegacyAcceptancePrompt) ? [prompt] : [];
+  const preferred = prompt?.kind === "durable_item" ? prompt.item.requestId : undefined;
+  const prompts: TopicBlockingPrompt[] = [];
+  if (prompt && !(controlEnabled && hasLegacyAcceptancePrompt)) prompts.push(prompt);
+  for (const item of topic.linkedDurableItems) {
+    if (item.status !== "pending" || item.requestId === preferred) continue;
+    if (controlEnabled && item.kind === "acceptance") continue;
+    prompts.push({
+      kind: "durable_item",
+      item,
+      canDecideInTopic: canDecideDurableItemInTopic(item, topic.taskId),
+    });
+  }
   if (currentAcceptance) {
     prompts.push({
       kind: "durable_item",
@@ -740,7 +752,7 @@ function selectDecisionPrompts(
   const unconfirmedAcceptance =
     controlEnabled &&
     !currentAcceptance &&
-    (hasLegacyAcceptancePrompt || acceptance?.state === "awaiting_acceptance");
+    (hasLegacyAcceptancePrompt || control?.acceptance.state === "awaiting_acceptance");
   return { prompts, unconfirmedAcceptance };
 }
 

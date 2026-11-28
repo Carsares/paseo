@@ -6333,7 +6333,8 @@ test("autopilot gets and retries pause for an independent task evicted from the 
 
 test("autopilot observes only its capable authenticated source and preserves topic overrides", async (context) => {
   const daemon = await startDaemon(context);
-  const { socket: legacy } = await daemon.connect(LEGACY_CLIENT);
+  const { socket: legacy, info } = await daemon.connect(LEGACY_CLIENT);
+  expect(info.features?.mainControlAutopilotRevision).toBe(true);
   const workspace = await createWorkspace(
     legacy,
     directoryWorkspace(daemon, {
@@ -6369,6 +6370,7 @@ test("autopilot observes only its capable authenticated source and preserves top
   await expect(client.getMainControlAutopilot({ workspaceId })).resolves.toEqual({
     workspaceId,
     status: "off",
+    revision: expect.any(Number),
     supported: true,
     topicStopKeys: [],
   });
@@ -6393,6 +6395,7 @@ test("autopilot observes only its capable authenticated source and preserves top
   ).resolves.toEqual({
     workspaceId,
     status: "active",
+    revision: expect.any(Number),
     supported: true,
     topicStopKeys: [],
   });
@@ -6400,6 +6403,7 @@ test("autopilot observes only its capable authenticated source and preserves top
     expect(observed).toHaveBeenCalledWith({
       workspaceId,
       status: "active",
+      revision: expect.any(Number),
       supported: true,
       topicStopKeys: [],
     }),
@@ -6416,18 +6420,27 @@ test("autopilot observes only its capable authenticated source and preserves top
     "send_agent_message_response",
   );
   const topic = { workspaceId, topicKey: `msg:${messageId}` };
-  await expect(client.getMainControlAutopilot(topic)).resolves.toMatchObject({
+  const active = await client.getMainControlAutopilot(topic);
+  expect(active).toMatchObject({
     ...topic,
     status: "active",
     inherited: true,
+    revision: expect.any(Number),
   });
-  await expect(client.updateMainControlAutopilot({ ...topic, action: "pause" })).resolves.toEqual({
+  const paused = await client.updateMainControlAutopilot({
+    ...topic,
+    action: "pause",
+    expectedRevision: active.revision,
+  });
+  expect(paused).toEqual({
     ...topic,
     status: "paused",
+    revision: expect.any(Number),
     pauseReason: "manual_pause",
     supported: true,
     topicStopKeys: [],
   });
+  expect(paused.revision).toBeGreaterThan(active.revision ?? Number.NaN);
   await expect(client.getMainControlAutopilot({ workspaceId })).resolves.toMatchObject({
     status: "active",
   });

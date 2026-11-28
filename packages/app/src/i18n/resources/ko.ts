@@ -5,7 +5,38 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const ko: TranslationResources = {
-  topicWorkbench: topicWorkbench["ko"],
+  topicWorkbench: {
+    ...topicWorkbench["ko"],
+    header: {
+      ...topicWorkbench["ko"].header,
+      actionLoadFailed: "대기 중인 요청을 불러오지 못했습니다.",
+      actionPending: "처리 대기: {{count}}건",
+      actionPendingPartial: "{{count}}건 이상 처리 대기 (일부 항목을 불러오지 못함)",
+      actionPendingTruncated: "승인 결과가 일부 누락되었을 수 있습니다.",
+    },
+    control: {
+      ...topicWorkbench["ko"].control,
+      originalPermissionUnavailable:
+        "이 요청은 더 이상 승인 대기 중이 아니거나 현재 확인할 수 없습니다.",
+      openUnlocatedPermission: "요청 {{request}} 열기 · {{agent}} @ {{host}}",
+    },
+    directory: {
+      ...topicWorkbench["ko"].directory,
+      permissionTag: "권한 요청",
+    },
+    topicStream: {
+      ...topicWorkbench["ko"].topicStream,
+      modeTopics: "주제 스트림",
+      modeTimeline: "전체 타임라인",
+      unreadOnly: "읽지 않은 항목만",
+      markAllRead: "모두 읽음으로 표시",
+      decisionNeedsInputBadge: "결정 필요",
+      modeTopicsShort: "주제",
+      modeTimelineShort: "타임라인",
+      modeUnreadTopics: "읽지 않은 주제",
+      topicActions: "주제 작업",
+    },
+  },
   mainControlAuxiliary: {
     model: "OpenAI API 모델 ID",
     modelHint: "정확한 모델 ID를 입력하고 호스트 서비스 환경에 OPENAI_API_KEY를 설정하세요.",
@@ -21,9 +52,19 @@ export const ko: TranslationResources = {
     hideEvidence: "근거 숨기기",
   },
   mainControlAutopilot: {
+    settings: "자동 진행",
+    workspaceActive: "작업 공간에서 자동 진행 중",
+    independentTopics: "독립 주제",
+    readOnly: "자동 진행 읽기 전용",
+    oldHost: "자동 진행을 사용하려면 호스트 업데이트",
+    authorizationUnlocated: "원래 대화에서 승인 요청을 확인하세요.",
+    pauseTopic: "주제 일시 중지: {{title}}",
+    retryPauseTopic: "일시 중지 재시도: {{title}}",
     accessDenied: "자동 진행을 관리할 권한이 없습니다.",
     prepare: "메인 제어 준비",
-    topicStops: "중지할 주제 ({{count}})",
+    topicStops: "중지 대상 {{count}}개",
+    topicStopsUnknown: "중지할 주제 목록을 확인할 수 없음",
+    viewPermission: "보기",
     untitledTopic: "제목 없는 주제 {{number}}",
     workspaceNotTopic: "이 작업 공간은 주제로 설정되어 있지 않습니다.",
     mainControlUnavailable: "현재 메인 제어를 사용할 수 없습니다.",

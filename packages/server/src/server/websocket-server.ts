@@ -2101,6 +2101,7 @@ export class VoiceAssistantWebSocketServer {
     workspaceButlerV1?: true;
     workspaceTopicAnchorEvents?: true;
     mainControlAutopilot?: true;
+    mainControlAutopilotRevision?: true;
   } {
     const features: {
       workspaceTopicControlV1?: true;
@@ -2111,6 +2112,7 @@ export class VoiceAssistantWebSocketServer {
       workspaceButlerV1?: true;
       workspaceTopicAnchorEvents?: true;
       mainControlAutopilot?: true;
+      mainControlAutopilotRevision?: true;
     } = {};
     if (this.featureOverrides.workspaceTopicThreads !== false)
       features.workspaceTopicThreads =
@@ -2122,7 +2124,8 @@ export class VoiceAssistantWebSocketServer {
     if (this.featureOverrides.workspaceTodos !== false) features.workspaceTodos = true;
     if (this.featureOverrides.workspaceButlerV1 !== false) features.workspaceButlerV1 = true;
     if (this.topicControl) features.workspaceTopicControlV1 = true;
-    if (this.agentManager.mainControlAutopilot) features.mainControlAutopilot = true;
+    if (this.agentManager.mainControlAutopilot)
+      features.mainControlAutopilot = features.mainControlAutopilotRevision = true;
     return features;
   }
 

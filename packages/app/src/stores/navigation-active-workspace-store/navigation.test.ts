@@ -1,15 +1,190 @@
 import { describe, expect, it } from "vitest";
+import {
+  reconcileRetainedWorkspaceSelections,
+  resolveWorkspaceDeckRetentionLimit,
+  type RetainedWorkspaceSelection,
+} from "@/screens/workspace/workspace-deck-retention";
 import type { ActiveWorkspaceSelection } from "@/stores/last-workspace-selection";
-import type { WorkspaceTabTarget } from "@/workspace-tabs/model";
+import { useWorkspaceLayoutStore, watchWorkspaceTabOpen } from "@/stores/workspace-layout-store";
+import { buildWorkspaceTabPersistenceKey, type WorkspaceTabTarget } from "@/workspace-tabs/model";
 import { parseHostWorkspaceRouteFromPathname } from "@/utils/host-routes";
+import { createWorkspaceNavigationOwner } from "./index";
 import {
   navigateToLastWorkspace,
   navigateToWorkspace,
   parseActiveWorkspaceSelection,
+  watchWorkspaceNavigation,
   type NavigateToLastWorkspaceDeps,
   type NavigateToWorkspaceDeps,
 } from "./navigation";
 import type { WorkspaceDescriptor } from "@/stores/session-store";
+
+describe("workspace navigation handoff", () => {
+  const source = { serverId: "host", workspaceId: "source" };
+  const destination = { serverId: "other-host", workspaceId: "destination" };
+  const other = { serverId: "host", workspaceId: "other" };
+
+  it.each([
+    { destination, beforeExit: [source], exit: null },
+    { destination, beforeExit: [source], exit: other },
+    { destination, beforeExit: [source, destination, destination], exit: source },
+    { destination: source, beforeExit: [source, source], exit: other },
+  ])(
+    "cancels on $exit after staying on the intended route",
+    ({ destination: target, beforeExit, exit }) => {
+      let current: ActiveWorkspaceSelection | null = source;
+      const listeners = new Set<() => void>();
+      let cancelled = 0;
+      const stop = watchWorkspaceNavigation(
+        {
+          getSelection: () => current,
+          subscribe(listener) {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+        },
+        source,
+        target,
+        () => cancelled++,
+      );
+      const navigate = (selection: ActiveWorkspaceSelection | null) => {
+        current = selection;
+        for (const listener of listeners) listener();
+      };
+      for (const selection of beforeExit) navigate({ ...selection });
+      expect(cancelled).toBe(0);
+      navigate(exit);
+      expect(cancelled).toBe(1);
+      expect(listeners.size).toBe(0);
+      navigate(target);
+      stop();
+      expect(cancelled).toBe(1);
+    },
+  );
+
+  it("rejects a handoff if the source route has already been left", () => {
+    let cancelled = 0;
+    watchWorkspaceNavigation(
+      {
+        getSelection: () => destination,
+        subscribe: () => {
+          throw new Error("A stale handoff must not subscribe");
+        },
+      },
+      source,
+      destination,
+      () => cancelled++,
+    );
+    expect(cancelled).toBe(1);
+  });
+
+  it.each([
+    { end: "the target claims it", leave: null },
+    { end: "the route changes before the tab opens", leave: "route-before-open" },
+    { end: "the route changes before the tab claims it", leave: "route-before-claim" },
+    { end: "the navigation owner unmounts", leave: "owner" },
+    { end: "another pending tab supersedes the request", leave: "tab" },
+  ] as const)(
+    "keeps the deferred authorization past native source eviction until $end",
+    ({ leave }) => {
+      let current: ActiveWorkspaceSelection | null = source;
+      const routeListeners = new Set<() => void>();
+      const owner = createWorkspaceNavigationOwner({
+        getSelection: () => current,
+        subscribe(listener) {
+          routeListeners.add(listener);
+          return () => routeListeners.delete(listener);
+        },
+      });
+      let mountedWorkspaces: RetainedWorkspaceSelection[] = [
+        { selection: source, inactiveSince: null },
+      ];
+      const navigate = (selection: ActiveWorkspaceSelection | null) => {
+        current = selection;
+        mountedWorkspaces = reconcileRetainedWorkspaceSelections({
+          currentEntries: mountedWorkspaces,
+          activeSelection: selection,
+          maxMountedWorkspaces: resolveWorkspaceDeckRetentionLimit({ isNative: true }),
+          now: 0,
+        });
+        for (const listener of routeListeners) listener();
+      };
+
+      const workspaceKey = buildWorkspaceTabPersistenceKey(destination)!;
+      const openRequestId = Symbol();
+      const target = { kind: "agent", agentId: "handoff-agent" } as const;
+      const layout = useWorkspaceLayoutStore.getState();
+      const openedTabs: string[] = [];
+      let releases = 0;
+      const stopRoute = watchWorkspaceNavigation(owner, source, destination, close);
+      const stopTab = watchWorkspaceTabOpen(
+        workspaceKey,
+        openRequestId,
+        (tabId) => openedTabs.push(tabId),
+        close,
+      );
+      const stopOwner = owner.onDispose(close);
+      function claim() {
+        stopRoute();
+        stopTab();
+        stopOwner();
+      }
+      function close() {
+        claim();
+        releases++;
+      }
+
+      try {
+        const pendingOpen = {
+          workspaceKey,
+          target,
+          intent: "reveal" as const,
+          asTab: true,
+          openRequestId,
+        };
+        layout.deferOpenTab(pendingOpen);
+        navigate(destination);
+        expect(mountedWorkspaces).toEqual([{ selection: destination, inactiveSince: null }]);
+        expect(layout.getWorkspaceTabs(workspaceKey).map((tab) => tab.target)).not.toContainEqual(
+          target,
+        );
+        expect(openedTabs).toEqual([]);
+        expect(releases).toBe(0);
+
+        if (leave === "route-before-open") navigate(other);
+        if (leave === "owner") owner.dispose();
+        if (leave === "tab") {
+          layout.deferOpenTab({ ...pendingOpen, openRequestId: Symbol() });
+          // Deliver the original open late, after the watcher has stopped.
+          layout.deferOpenTab(pendingOpen);
+        }
+        const opensWhileObserved = leave === null || leave === "route-before-claim";
+        const releasesBeforeOpen = opensWhileObserved ? 0 : 1;
+        expect(releases).toBe(releasesBeforeOpen);
+        const tabId = layout.consumePendingOpen(workspaceKey);
+        expect(tabId).toEqual(expect.any(String));
+        expect(openedTabs).toEqual(opensWhileObserved ? [tabId] : []);
+        expect(releases).toBe(releasesBeforeOpen);
+
+        if (leave === "route-before-claim") {
+          navigate(null);
+          expect(releases).toBe(1);
+        }
+        if (leave === null) claim();
+        owner.dispose();
+        expect(releases).toBe(leave === null ? 0 : 1);
+        if (leave === null) close();
+        navigate(destination);
+        owner.dispose();
+        expect(releases).toBe(1);
+        expect(routeListeners.size).toBe(0);
+      } finally {
+        claim();
+        useWorkspaceLayoutStore.setState(layout, true);
+      }
+    },
+  );
+});
 
 interface RecordedTab {
   workspaceKey: string;

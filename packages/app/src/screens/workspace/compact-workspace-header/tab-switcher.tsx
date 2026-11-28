@@ -1,13 +1,25 @@
 import { workspaceTabSwitcherPopoverLayout } from "../workspace-tab-layout";
-import { memo, useCallback, useContext, useMemo, useRef, useState, type ContextType } from "react";
+import {
+  memo,
+  useCallback,
+  useContext,
+  useMemo,
+  useRef,
+  useState,
+  type ContextType,
+  type ReactNode,
+} from "react";
 import { Keyboard, Pressable, Text, View } from "react-native";
 import { useTranslation } from "react-i18next";
-import { Crown, SquarePen, SquareTerminal, X } from "lucide-react-native";
-import { StyleSheet } from "react-native-unistyles";
+import { ChevronDown, Crown, SquarePen, SquareTerminal, X } from "lucide-react-native";
+import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { ToolbarButton } from "@/components/ui/pane-content-toolbar";
 import { Button } from "@/components/ui/button";
 import { Combobox, type ComboboxOption } from "@/components/ui/combobox";
-import { useIconButtonChromeStyle } from "@/components/ui/icon-button-chrome";
+import {
+  mutedIconColorMapping,
+  useIconButtonChromeStyle,
+} from "@/components/ui/icon-button-chrome";
 import {
   WorkspaceTabPresentationResolver,
   WorkspaceTabOptionRow,
@@ -29,8 +41,7 @@ import {
 } from "@/subagents/use-move-subagent-to-workspace";
 import { useResidentActions } from "@/subagents/resident-dialog";
 
-// The trigger draws at 32pt beside its island neighbours, so only vertical slop is free.
-const TAB_SWITCHER_TRIGGER_HIT_SLOP = { top: 8, bottom: 8 } as const;
+const ThemedChevronDown = withUnistyles(ChevronDown, mutedIconColorMapping);
 
 function withMainTabBadge(
   presentation: WorkspaceTabPresentation,
@@ -188,6 +199,10 @@ interface MobileWorkspaceTabSwitcherProps extends MobileWorkspaceTabMenuActions 
   normalizedWorkspaceId: string;
   onSelectSwitcherTab: (key: string) => void;
   desktop?: boolean;
+  renderDesktopTrigger?: (open: () => void) => ReactNode;
+  labelsByKey?: ReadonlyMap<string, string>;
+  compactTitle?: ReactNode;
+  titleLabel?: string;
   onCloseCompletedSubagents?: () => void;
   createTerminalDisabled?: boolean;
   onCreateDraftTab?: (input?: { paneId?: string }) => void;
@@ -421,6 +436,10 @@ export const MobileWorkspaceTabSwitcher = memo(function MobileWorkspaceTabSwitch
   normalizedWorkspaceId,
   onSelectSwitcherTab,
   desktop = false,
+  renderDesktopTrigger,
+  labelsByKey,
+  compactTitle,
+  titleLabel,
   onCloseCompletedSubagents,
   createTerminalDisabled,
   onCreateDraftTab,
@@ -446,14 +465,17 @@ export const MobileWorkspaceTabSwitcher = memo(function MobileWorkspaceTabSwitch
     () =>
       tabs.map((tab) => ({
         id: tab.key,
-        label: getFallbackTabOptionLabel(tab, tabFallbackLabels),
+        label: labelsByKey?.get(tab.key) ?? getFallbackTabOptionLabel(tab, tabFallbackLabels),
         description: getFallbackTabOptionDescription(tab, tabFallbackLabels),
       })),
-    [tabFallbackLabels, tabs],
+    [labelsByKey, tabFallbackLabels, tabs],
   );
 
   const tabByKey = useMemo(() => new Map(tabs.map((tab) => [tab.key, tab])), [tabs]);
-  const triggerStyle = useIconButtonChromeStyle({ size: desktop ? "small" : "large" });
+  const triggerStyle = useIconButtonChromeStyle({
+    size: desktop ? "small" : "large",
+    style: compactTitle ? styles.titleTrigger : undefined,
+  });
   const [isOpen, setIsOpen] = useState(false);
   const anchorRef = useRef<View>(null);
   const tabIndexByKey = useMemo(() => {
@@ -595,26 +617,43 @@ export const MobileWorkspaceTabSwitcher = memo(function MobileWorkspaceTabSwitch
 
   return (
     <>
-      <Pressable
-        ref={anchorRef}
-        testID={desktop ? "workspace-all-tabs-trigger" : "workspace-tab-switcher-trigger"}
-        accessibilityRole="button"
-        accessibilityLabel={t("workspace.tabs.switcher.trigger", { count: tabs.length })}
-        hitSlop={desktop ? undefined : TAB_SWITCHER_TRIGGER_HIT_SLOP}
-        style={triggerStyle}
-        onPress={handleOpenSwitcher}
-      >
-        <View style={styles.tabCountBadge}>
-          <Text style={styles.tabCountText}>{tabs.length}</Text>
+      {desktop && renderDesktopTrigger ? (
+        <View ref={anchorRef} collapsable={false}>
+          {renderDesktopTrigger(handleOpenSwitcher)}
         </View>
-      </Pressable>
+      ) : (
+        <Pressable
+          ref={anchorRef}
+          testID={desktop ? "workspace-all-tabs-trigger" : "workspace-tab-switcher-trigger"}
+          accessibilityRole="button"
+          accessibilityLabel={[
+            titleLabel,
+            t("workspace.tabs.switcher.trigger", { count: tabs.length }),
+          ]
+            .filter(Boolean)
+            .join(", ")}
+          style={triggerStyle}
+          onPress={handleOpenSwitcher}
+        >
+          {compactTitle ? (
+            <>
+              <View style={styles.titleContent}>{compactTitle}</View>
+              <ThemedChevronDown size={14} />
+            </>
+          ) : (
+            <View style={styles.tabCountBadge}>
+              <Text style={styles.tabCountText}>{tabs.length}</Text>
+            </View>
+          )}
+        </Pressable>
+      )}
 
       <Combobox
         {...workspaceTabSwitcherPopoverLayout}
         options={tabSwitcherOptions}
         value={activeTabKey}
         onSelect={onSelectSwitcherTab}
-        searchable={false}
+        searchable={desktop}
         title={t("workspace.tabs.switcher.title")}
         searchPlaceholder={t("workspace.tabs.switcher.searchPlaceholder")}
         open={isOpen}
@@ -628,6 +667,16 @@ export const MobileWorkspaceTabSwitcher = memo(function MobileWorkspaceTabSwitch
 });
 
 const styles = StyleSheet.create((theme) => ({
+  titleTrigger: {
+    width: "100%",
+    minWidth: 44,
+    height: 44,
+    borderRadius: theme.borderRadius.md,
+    flexDirection: "row",
+    justifyContent: "flex-start",
+    gap: theme.spacing[1],
+  },
+  titleContent: { minWidth: 0, flexShrink: 1 },
   tabSwitcherFooter: {
     flexDirection: "row",
     gap: theme.spacing[3],

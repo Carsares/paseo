@@ -37,12 +37,14 @@ const reportWakeSchema = MainControlAutopilotScopeSchema.extend({
   fingerprint: z.string().optional(),
 });
 const MAX_PENDING_REPORT_WAKES = 4096;
+const REVISION_BLOCK_SIZE = 2 ** 32;
 const persistedSchema = z.object({
   overrides: z.array(overrideSchema),
   gates: z.array(gateSchema),
   pendingStops: z.array(stopSchema),
   generations: z.record(z.string(), z.number().int().nonnegative()).optional(),
   reportWakes: z.record(z.string(), reportWakeSchema).optional(),
+  revisionCeiling: z.number().int().nonnegative().optional(),
 });
 type Override = z.infer<typeof overrideSchema>;
 type Gate = z.infer<typeof gateSchema>;
@@ -94,6 +96,10 @@ export class MainControlAutopilot {
   private epoch = 0;
   private readonly fenced = new Map<string, number>();
   private readonly manualPauses = new Map<string, number>();
+  private revisionBase = 0;
+  private revision = 0;
+  private revisionCeiling = REVISION_BLOCK_SIZE - 1;
+  private readonly revisions = new Map<string, number>();
   private readonly observers = new Set<(state: MainControlAutopilotState) => void>();
   private readonly file: string;
 
@@ -108,9 +114,19 @@ export class MainControlAutopilot {
     });
     const input: unknown = JSON.parse(data);
     // COMPAT(autopilot-array): added in v0.18.0, remove after 2027-05-28.
-    this.snapshot = Array.isArray(input)
+    const snapshot: StoredState = Array.isArray(input)
       ? { overrides: z.array(overrideSchema).parse(input), gates: [], pendingStops: [] }
       : persistedSchema.parse(input);
+    // Reserve the whole range before serving any state. In-memory changes such as
+    // topic bindings and in-flight stops must not reuse a revision after a restart.
+    this.revisionBase = (snapshot.revisionCeiling ?? -1) + 1;
+    this.revision = this.revisionBase;
+    this.revisionCeiling = this.revisionBase + REVISION_BLOCK_SIZE - 1;
+    if (!Number.isSafeInteger(this.revisionCeiling))
+      throw new Error("Automatic advancement revision range exhausted.");
+    await writeJsonFileAtomic(this.file, { ...snapshot, revisionCeiling: this.revisionCeiling });
+    this.snapshot = snapshot;
+    this.revisions.clear();
     for (const [key, generation] of Object.entries(this.snapshot.generations ?? {})) {
       this.fenced.set(key, generation);
       this.epoch = Math.max(this.epoch, generation);
@@ -124,13 +140,14 @@ export class MainControlAutopilot {
     }
   }
 
-  get(scope: MainControlAutopilotScope): MainControlAutopilotState {
+  get(scope: MainControlAutopilotScope): MainControlAutopilotState & { revision: number } {
     scope = this.canonicalScope(scope);
     const base = this.setting(scope);
     const gate = this.hasGate(scope);
     const pending = this.hasPendingStop(scope);
     return {
       ...base,
+      revision: this.currentRevision(scope),
       ...(pending ? { status: "paused", pausePending: true, pauseReason: "manual_pause" } : {}),
       ...(gate ? { status: "paused", pauseReason: "redline_gate" } : {}),
     };
@@ -162,13 +179,22 @@ export class MainControlAutopilot {
     }
     for (const root of ambiguous) bindings.delete(root);
     const previous = this.taskBindings.get(workspaceId);
-    if (
-      previous?.size === bindings.size &&
-      [...bindings].every(([root, task]) => previous.get(root) === task)
-    )
-      return;
+    const changed = new Set<string>();
+    for (const root of new Set([...(previous?.keys() ?? []), ...bindings.keys()])) {
+      const oldTask = previous?.get(root);
+      const newTask = bindings.get(root);
+      if (oldTask === newTask) continue;
+      changed.add(root);
+      if (oldTask) changed.add(oldTask);
+      if (newTask) changed.add(newTask);
+    }
+    if (!changed.size) return;
     const before = publishStopKeys ? this.topicStopKeys(workspaceId).join("\0") : undefined;
     this.taskBindings.set(workspaceId, bindings);
+    const scopes = [...changed].map((topicKey) => ({ workspaceId, topicKey }));
+    this.advanceRevision(scopes.map(scopeKey));
+    for (const topicKey of new Set(scopes.map((scope) => this.canonicalScope(scope).topicKey)))
+      this.publish({ workspaceId, topicKey });
     if (before !== undefined && before !== this.topicStopKeys(workspaceId).join("\0"))
       this.publish({ workspaceId });
   }
@@ -236,6 +262,32 @@ export class MainControlAutopilot {
     if (scope.topicKey && !this.explicitOverride(scope, state))
       keys.push(scopeKey({ workspaceId: scope.workspaceId }));
     return keys;
+  }
+
+  private currentRevision(scope: MainControlAutopilotScope): number {
+    return Math.max(
+      this.revisionBase,
+      this.revisions.get(workspaceGateKey(scope.workspaceId)) ?? 0,
+      ...this.affectedKeys(scope).map((key) => this.revisions.get(key) ?? 0),
+    );
+  }
+
+  assertRevision(scope: MainControlAutopilotScope, expectedRevision?: number): void {
+    if (expectedRevision !== undefined && this.currentRevision(scope) !== expectedRevision)
+      throw new Error("Automatic advancement changed. Refresh its status and try again.");
+  }
+
+  private advanceRevision(keys: string[]): void {
+    if (this.revision === this.revisionCeiling)
+      throw new Error("Automatic advancement revision range exhausted.");
+    ++this.revision;
+    for (const key of keys) this.revisions.set(key, this.revision);
+  }
+
+  private advanceScopeRevision(scope: MainControlAutopilotScope, workspaceGate = false): void {
+    const keys = this.keys(scope);
+    if (workspaceGate && !scope.topicKey) keys.push(workspaceGateKey(scope.workspaceId));
+    this.advanceRevision(keys);
   }
 
   private hasGate(scope: MainControlAutopilotScope) {
@@ -375,8 +427,11 @@ export class MainControlAutopilot {
     const current = pendingStops.find((entry) => samePendingStop(entry, stop));
     if (!current || current.targets?.some(({ provider }) => !provider)) return;
     const remaining = pendingStops.filter((entry) => !samePendingStop(entry, stop));
-    await this.persist({ ...this.snapshot, pendingStops: remaining });
-    this.publish({ workspaceId: stop.workspaceId, topicKey: stop.topicKey });
+    const scope = { workspaceId: stop.workspaceId, topicKey: stop.topicKey };
+    await this.persist({ ...this.snapshot, pendingStops: remaining }, undefined, () =>
+      this.advanceScopeRevision(scope),
+    );
+    this.publish(scope);
   }
 
   getRestoredPermissionGates(scope?: MainControlAutopilotScope): readonly Gate[] {
@@ -418,14 +473,19 @@ export class MainControlAutopilot {
     return result;
   }
 
-  private async persist(next: StoredState, assertCurrent?: () => void) {
+  private async persist(next: StoredState, assertCurrent?: () => void, onCommit?: () => void) {
     await writeJsonFileAtomic(
       this.file,
-      { ...next, generations: Object.fromEntries(this.fenced) },
+      {
+        ...next,
+        generations: Object.fromEntries(this.fenced),
+        revisionCeiling: this.revisionCeiling,
+      },
       undefined,
       assertCurrent,
     );
     this.snapshot = next;
+    onCommit?.();
   }
 
   private overridesWith(scope: MainControlAutopilotScope, override?: Override) {
@@ -441,26 +501,33 @@ export class MainControlAutopilot {
     stop?: () => Promise<boolean>,
     captureStopTargets?: () => readonly AutopilotStopTarget[] | undefined,
     assertInheritedActive?: () => void,
+    expectedRevision?: number,
   ): Promise<MainControlAutopilotState> {
     assertCurrent?.();
     const braking = action === "pause" || action === "disable" || action === "inherit";
-    const mark = scopeKey(this.canonicalScope(scope));
-    if (braking) {
+    const beginBrake = () => {
+      const mark = scopeKey(this.canonicalScope(scope));
       const epoch = this.fence(scope);
       if (action === "pause") {
         for (const key of this.keys(scope)) this.manualPauses.set(key, epoch);
       }
       this.startingStops.set(mark, (this.startingStops.get(mark) ?? 0) + 1);
-    }
-    const release = () => {
-      if (!braking) return;
-      const remaining = (this.startingStops.get(mark) ?? 1) - 1;
-      if (remaining) this.startingStops.set(mark, remaining);
-      else this.startingStops.delete(mark);
+      this.advanceScopeRevision(scope);
+      return () => {
+        const remaining = (this.startingStops.get(mark) ?? 1) - 1;
+        if (remaining) this.startingStops.set(mark, remaining);
+        else this.startingStops.delete(mark);
+        this.advanceRevision([mark, ...this.keys(scope)]);
+      };
     };
+    // Existing callers brake immediately. A revision-bearing update must first
+    // wait for preceding writes, then compare and claim the pause together.
+    let release = braking && expectedRevision === undefined ? beginBrake() : undefined;
     const pendingStop = await this.serialize(async () => {
       try {
         assertCurrent?.();
+        this.assertRevision(scope, expectedRevision);
+        if (braking && !release) release = beginBrake();
         return await this.applyUpdate(
           scope,
           action,
@@ -470,7 +537,7 @@ export class MainControlAutopilot {
           assertInheritedActive,
         );
       } finally {
-        release();
+        release?.();
       }
     });
     this.publish(scope);
@@ -529,7 +596,7 @@ export class MainControlAutopilot {
         next.pendingStops = [...next.pendingStops, pendingStop];
       }
     }
-    await this.persist(next, validate);
+    await this.persist(next, validate, () => this.advanceScopeRevision(target));
     return pendingStop;
   }
 
@@ -545,7 +612,9 @@ export class MainControlAutopilot {
         pauseReason: reason,
       });
       this.fence(scope);
-      await this.persist({ ...this.snapshot, overrides });
+      await this.persist({ ...this.snapshot, overrides }, undefined, () =>
+        this.advanceScopeRevision(target),
+      );
       return this.publish(scope);
     });
   }
@@ -558,6 +627,7 @@ export class MainControlAutopilot {
     const generation = this.fence(scope);
     if (!scope.topicKey) this.fenced.set(workspaceGateKey(scope.workspaceId), generation);
     this.addingGates.set(id, gate);
+    this.advanceScopeRevision(scope, true);
     const result = this.serialize(async () => {
       const target = this.canonicalScope(scope);
       const overrides =
@@ -568,12 +638,18 @@ export class MainControlAutopilot {
               pauseReason: "manual_pause",
             })
           : this.snapshot.overrides;
-      await this.persist({
-        ...this.snapshot,
-        overrides,
-        gates: [...this.snapshot.gates, { ...target, id }],
-      });
-      this.addingGates.delete(id);
+      await this.persist(
+        { ...this.snapshot, overrides, gates: [...this.snapshot.gates, { ...target, id }] },
+        undefined,
+        () => {
+          this.addingGates.delete(id);
+          this.advanceRevision([
+            ...this.keys(scope),
+            ...this.keys(target),
+            ...(!scope.topicKey ? [workspaceGateKey(scope.workspaceId)] : []),
+          ]);
+        },
+      );
       this.publishGateChange(scope);
     }).finally(() => {
       this.gateWrites.delete(id);
@@ -588,6 +664,11 @@ export class MainControlAutopilot {
       const persisted = this.snapshot.gates.find((entry) => entry.id === id);
       const gate = persisted ?? this.addingGates.get(id);
       if (!gate) return;
+      const resolved = () => {
+        this.addingGates.delete(id);
+        this.restoredPermissionGates.delete(id);
+        this.advanceScopeRevision(gate, true);
+      };
       if (persisted) {
         const gates = this.snapshot.gates.filter((entry) => entry.id !== id);
         const declined = new Error("Gate resolution declined before replacement.");
@@ -598,14 +679,13 @@ export class MainControlAutopilot {
               (() => {
                 if (!shouldResolve()) throw declined;
               }),
+            resolved,
           );
         } catch (error) {
           if (error === declined) return;
           throw error;
         }
-      }
-      this.addingGates.delete(id);
-      this.restoredPermissionGates.delete(id);
+      } else resolved();
       this.publishGateChange({ workspaceId: gate.workspaceId, topicKey: gate.topicKey });
     });
   }

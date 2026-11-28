@@ -19,6 +19,55 @@ export interface RouteSelectionInput {
   };
 }
 
+export interface WorkspaceNavigationFocus {
+  getSelection(): ActiveWorkspaceSelection | null;
+  subscribe(listener: () => void): () => void;
+}
+
+export interface WorkspaceNavigationOwner extends WorkspaceNavigationFocus {
+  onDispose(listener: () => void): () => void;
+}
+
+function matchesWorkspace(
+  current: ActiveWorkspaceSelection | null,
+  expected: ActiveWorkspaceSelection,
+): boolean {
+  return current?.serverId === expected.serverId && current.workspaceId === expected.workspaceId;
+}
+
+// The source remains valid until the requested destination takes focus. The first unrelated
+// route ends the handoff, even if the pending tab is opened later by layout hydration.
+export function watchWorkspaceNavigation(
+  focus: WorkspaceNavigationFocus,
+  source: ActiveWorkspaceSelection,
+  destination: ActiveWorkspaceSelection,
+  onLeave: () => void,
+): () => void {
+  if (!matchesWorkspace(focus.getSelection(), source)) {
+    onLeave();
+    return () => {};
+  }
+
+  let reachedDestination = matchesWorkspace(source, destination);
+  let stopped = false;
+  const unsubscribe = focus.subscribe(() => {
+    const current = focus.getSelection();
+    if (matchesWorkspace(current, destination)) {
+      reachedDestination = true;
+    } else if (reachedDestination || !matchesWorkspace(current, source)) {
+      stop();
+      onLeave();
+    }
+  });
+  return stop;
+
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    unsubscribe();
+  }
+}
+
 export interface NavigateToWorkspaceInput {
   serverId: string;
   workspaceId: string;
@@ -28,6 +77,7 @@ export interface NavigateToWorkspaceInput {
   placement?: WorkspaceTabPlacement;
   asTab?: boolean;
   subagentPreview?: boolean;
+  openRequestId?: symbol;
 }
 
 export interface NavigateToWorkspaceDeps extends PrepareWorkspaceTabDeps {
@@ -94,8 +144,11 @@ export function navigateToWorkspace(
   });
   const shouldDeferOpen = !resolvedWorkspaceId || !deps.isWorkspaceLayoutHydrated();
   const openTab: NavigateToWorkspaceDeps["openTab"] = (request) => {
-    if (shouldDeferOpen) return deps.deferOpenTab(request);
-    const tabId = deps.openTab(request);
+    const openRequest = input.openRequestId
+      ? { ...request, openRequestId: input.openRequestId }
+      : request;
+    if (shouldDeferOpen) return deps.deferOpenTab(openRequest);
+    const tabId = deps.openTab(openRequest);
     deps.revealTab(request.workspaceKey, tabId);
     return tabId;
   };

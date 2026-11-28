@@ -20,6 +20,11 @@ import {
   AgentFinishReportSchema,
   AgentStreamEventPayloadSchema,
   AgentTimelineItemPayloadSchema,
+  MainControlAutopilotChangedMessageSchema,
+  MainControlAutopilotStateSchema,
+  MainControlGetAutopilotResponseSchema,
+  MainControlUpdateAutopilotRequestSchema,
+  MainControlUpdateAutopilotResponseSchema,
   TopicAnchorSummarySchema,
   ServerInfoStatusPayloadSchema,
   SessionInboundMessageSchema,
@@ -45,6 +50,68 @@ import {
   WorkspaceTopicThreadUpdatedMessageSchema,
 } from "./messages.js";
 import { validateWSOutboundMessage } from "./validation/ws-outbound.js";
+
+test("optional autopilot revisions preserve old reads, events, and update requests", () => {
+  const scope = { workspaceId: "ws-1", topicKey: "task:topic" };
+  const legacyRequest = {
+    ...scope,
+    type: "main_control.update_autopilot.request",
+    requestId: "pause",
+    action: "pause",
+  };
+  const request = { ...legacyRequest, expectedRevision: 0 };
+  expect(SessionInboundMessageSchema.parse(legacyRequest)).toEqual(legacyRequest);
+  expect(SessionInboundMessageSchema.parse(request)).toEqual(request);
+  expect(
+    MainControlUpdateAutopilotRequestSchema.omit({ expectedRevision: true }).parse(request),
+  ).toEqual(legacyRequest);
+  for (const expectedRevision of [-1, 0.5])
+    expect(SessionInboundMessageSchema.safeParse({ ...request, expectedRevision }).success).toBe(
+      false,
+    );
+
+  const legacyState = { ...scope, status: "active" };
+  const state = { ...legacyState, revision: 0 };
+  const oldState = MainControlAutopilotStateSchema.omit({ revision: true });
+  const oldResults = [
+    MainControlGetAutopilotResponseSchema,
+    MainControlUpdateAutopilotResponseSchema,
+  ];
+  for (const schema of oldResults) {
+    const type = schema.shape.type.value;
+    const legacy = { type, payload: { requestId: "pause", state: legacyState, error: null } };
+    const current = { type, payload: { ...legacy.payload, state } };
+    const oldSchema = schema.extend({
+      payload: schema.shape.payload.extend({ state: oldState.nullable() }),
+    });
+    expect(oldSchema.parse(current)).toEqual(legacy);
+    for (const message of [legacy, current]) {
+      const frame = { type: "session", message };
+      expect(validateWSOutboundMessage(frame)).toMatchObject({ success: true, data: frame });
+    }
+  }
+
+  const legacy = {
+    type: "main_control.autopilot.changed",
+    payload: { ...legacyState, subscriptionId: "sub" },
+  };
+  const current = { ...legacy, payload: { ...legacy.payload, revision: 0 } };
+  expect(
+    MainControlAutopilotChangedMessageSchema.extend({
+      payload: oldState.extend({ subscriptionId: z.string() }),
+    }).parse(current),
+  ).toEqual(legacy);
+  for (const message of [legacy, current]) {
+    const frame = { type: "session", message };
+    expect(validateWSOutboundMessage(frame)).toMatchObject({ success: true, data: frame });
+  }
+  expect(
+    validateWSOutboundMessage({
+      type: "session",
+      message: { ...current, payload: { ...current.payload, revision: -1 } },
+    }).success,
+  ).toBe(false);
+});
 
 test("blocking question generations extend the existing request and task summary", () => {
   const generation = "7e36bce6-a062-45cf-97f2-20de0c6591ad";

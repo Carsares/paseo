@@ -57,11 +57,13 @@ export const WorkspaceTodosView = memo(function WorkspaceTodosView({
   workspaceId,
   mainAgentId,
   close,
+  onRevealMainAgent,
 }: {
   serverId: string;
   workspaceId: string;
-  mainAgentId: string;
+  mainAgentId?: string | null;
   close: () => void;
+  onRevealMainAgent?: (agentId: string) => void;
 }) {
   const { t } = useTranslation();
   const { items: todos, isSupported } = useWorkspaceTodos(serverId, workspaceId);
@@ -146,7 +148,8 @@ export const WorkspaceTodosView = memo(function WorkspaceTodosView({
   const handleJumpToSource = useCallback(
     (todo: WorkspaceTodoItem) => {
       const source = todo.source;
-      if (!source?.topicKey || source.mainAgentId !== mainAgentId) return;
+      if (!mainAgentId || !source?.topicKey || source.mainAgentId !== mainAgentId) return;
+      onRevealMainAgent?.(mainAgentId);
       const key = buildTopicAgentKey(serverId, mainAgentId);
       setViewMode(key, "topics");
       requestScrollToTopic(key, source.topicKey, true, {
@@ -156,7 +159,15 @@ export const WorkspaceTodosView = memo(function WorkspaceTodosView({
       });
       close();
     },
-    [close, mainAgentId, requestScrollToTopic, serverId, setViewMode, workspaceId],
+    [
+      close,
+      mainAgentId,
+      onRevealMainAgent,
+      requestScrollToTopic,
+      serverId,
+      setViewMode,
+      workspaceId,
+    ],
   );
 
   const handleEditTodo = useCallback(

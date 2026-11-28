@@ -6811,12 +6811,23 @@ export class DaemonClient {
   }
 
   async updateMainControlAutopilot(
-    input: MainControlAutopilotScope & { action: MainControlAutopilotAction },
+    input: MainControlAutopilotScope & {
+      action: MainControlAutopilotAction;
+      expectedRevision?: number;
+    },
   ): Promise<MainControlAutopilotState> {
     this.requireWorkbenchFeature("mainControlAutopilot");
+    const { expectedRevision, ...update } = input;
+    // COMPAT(mainControlAutopilotRevision): added in v0.18.0, remove after 2027-05-28.
+    const compareRevision =
+      this.lastServerInfoMessage?.features?.mainControlAutopilotRevision === true;
     const { state, error, unavailableReason } =
       await this.sendNamespacedCorrelatedSessionRequest<"main_control.update_autopilot.response">({
-        message: { ...input, type: "main_control.update_autopilot.request" },
+        message: {
+          ...update,
+          type: "main_control.update_autopilot.request",
+          ...(compareRevision && expectedRevision !== undefined ? { expectedRevision } : {}),
+        },
       }).catch(rethrowMainControlAutopilotError);
     if (error !== null || !state)
       throw new MainControlAutopilotRequestError(

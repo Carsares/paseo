@@ -5,6 +5,8 @@ import {
 } from "./workspace-runtime-store/index.js";
 import { createAgentMessageDeliveryStub } from "./test-utils/session-stubs.js";
 import { createTestAgentClient } from "./test-utils/fake-agent-client.js";
+import { MainControlAutopilot } from "./agent/main-control-autopilot.js";
+import { WorkspaceTaskLedgerStore } from "./agent/task-ledger/index.js";
 import {
   createMessageReceiptsStub,
   createTestCreationService,
@@ -554,6 +556,136 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
   if (options.sendToSource) sessionOptions.onMessageToSource = options.sendToSource;
   return new Session(sessionOptions);
 }
+
+test("a coalesced autopilot event still retires the visible pause revision", async (context) => {
+  const paseoHome = mkdtempSync(join(tmpdir(), "paseo-session-autopilot-"));
+  context.onTestFinished(() => rmSync(paseoHome, { recursive: true, force: true }));
+  const workspace = { workspaceId: "workspace" };
+  const topic = { ...workspace, topicKey: "task:topic" };
+  const store = new MainControlAutopilot(paseoHome);
+  await store.load();
+  await new WorkspaceTaskLedgerStore(paseoHome).upsert(workspace.workspaceId, {
+    taskId: "topic",
+    title: "Independent task",
+  });
+  await store.update(workspace, "enable");
+  const capture = vi.fn(() => ({ targets: [] }));
+  const stop = vi.fn(async () => true);
+  const messages: SessionOutboundMessage[] = [];
+  const changed =
+    Promise.withResolvers<
+      Extract<SessionOutboundMessage, { type: "main_control.autopilot.changed" }>
+    >();
+  let workspaceRead: (() => Promise<void>) | undefined;
+  const holdWorkspaceRead = () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    workspaceRead = () => {
+      entered.resolve();
+      return release.promise;
+    };
+    context.onTestFinished(() => release.resolve());
+    return { entered: entered.promise, release: release.resolve };
+  };
+  const session = createSessionForTest({
+    paseoHome,
+    workspaceRegistry: {
+      get: vi.fn(async () => {
+        const read = workspaceRead;
+        workspaceRead = undefined;
+        await read?.();
+        return { topic: { summary: "Topic workspace" } };
+      }),
+    },
+    agentManager: {
+      mainControlAutopilot: store,
+      getWorkspaceAutopilotMain: async () => ({ id: "main" }),
+      canPrepareWorkspaceAutopilot: () => true,
+      getWorkspaceAutopilotSupport: () => true,
+      subscribeToMainWorkspaceChanges: () => () => {},
+      captureMainControlAutopilotStop: capture,
+      stopMainControlAutopilot: stop,
+    },
+    sendToSource: (_source, message) => {
+      messages.push(message);
+      if (message.type === "main_control.autopilot.changed") changed.resolve(message);
+    },
+  });
+  const source = {};
+  session.updateClientCapabilities(
+    { [CLIENT_CAPS.mainControlAutopilot]: true, [CLIENT_CAPS.ownedSubscriptions]: true },
+    source,
+  );
+  await session.handleMessage(
+    { type: "main_control.autopilot.subscribe.request", requestId: "observe" },
+    source,
+  );
+  await session.handleMessage(
+    { type: "main_control.get_autopilot.request", requestId: "read", ...topic },
+    source,
+  );
+  const visible = messages.find(
+    (message) => message.type === "main_control.get_autopilot.response",
+  );
+  expect(visible?.payload.state).toMatchObject({
+    ...topic,
+    status: "active",
+    inherited: true,
+    revision: store.get(topic).revision,
+  });
+
+  const pause = {
+    ...topic,
+    type: "main_control.update_autopilot.request",
+    action: "pause",
+  } as const;
+  const eligibility = holdWorkspaceRead();
+  const stale = session.handleMessage(
+    { ...pause, requestId: "stale", expectedRevision: visible?.payload.state?.revision },
+    source,
+  );
+  await eligibility.entered;
+  const projection = holdWorkspaceRead();
+  await store.update(topic, "pause");
+  await projection.entered;
+  await store.update(topic, "resume");
+  projection.release();
+  const resumed = await changed.promise;
+  expect(resumed.payload).toMatchObject({
+    ...topic,
+    status: "active",
+    revision: store.get(topic).revision,
+  });
+  expect(resumed.payload.revision).toBeGreaterThan(visible?.payload.state?.revision ?? Number.NaN);
+
+  eligibility.release();
+  await stale;
+  expect(messages).toContainEqual({
+    type: "main_control.update_autopilot.response",
+    payload: {
+      requestId: "stale",
+      state: null,
+      error: "Automatic advancement changed. Refresh its status and try again.",
+    },
+  });
+  expect(store.get(topic)).toMatchObject({ status: "active", revision: resumed.payload.revision });
+  expect(capture).not.toHaveBeenCalled();
+  expect(stop).not.toHaveBeenCalled();
+
+  await session.handleMessage({ ...pause, requestId: "legacy" }, source);
+  expect(messages).toContainEqual(
+    expect.objectContaining({
+      type: "main_control.update_autopilot.response",
+      payload: {
+        requestId: "legacy",
+        state: expect.objectContaining({ status: "paused", revision: store.get(topic).revision }),
+        error: null,
+      },
+    }),
+  );
+  expect(capture).toHaveBeenCalledExactlyOnceWith(topic);
+  expect(stop).toHaveBeenCalledExactlyOnceWith(topic, { targets: [] });
+});
 
 const CONTEXT_HANDOFF_ITEMS: AgentTimelineItem[] = [
   { type: "user_message", text: "Original question", clientMessageId: "original" },

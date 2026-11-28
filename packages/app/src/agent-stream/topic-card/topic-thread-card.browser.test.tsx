@@ -18,9 +18,12 @@ import { PermissionRequestCard } from "@/agent-stream/permission-request-card";
 import type { StreamViewportHandle } from "@/agent-stream/strategy";
 import { type HostRuntimeSnapshot, getHostRuntimeStore } from "@/runtime/host-runtime";
 import { i18n } from "@/i18n/i18next";
-import { useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
+import { buildTopicDisclosureKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
 import { useSessionStore } from "@/stores/session-store";
-import { MainControlAutopilot } from "@/panels/main-control-autopilot";
+import {
+  WorkspaceAutopilotProvider,
+  WorkspaceAutopilotStatus,
+} from "@/panels/main-control-autopilot";
 import { collectPendingTopicAttention, topicAttentionKey } from "@/topic-read/attention";
 import { TopicAttentionLayoutContext } from "@/topic-read/attention-layout";
 import type { TopicUnit } from "./model";
@@ -56,6 +59,7 @@ beforeEach(async () => {
     expandedHistoryByTopicKey: {},
     expandedConflictsByTopicKey: {},
     decisionDraftByTopicKey: {},
+    decisionDraftMetaByTopicKey: {},
     inlineReplyDrafts: {},
   });
   container = document.body.appendChild(document.createElement("div"));
@@ -258,7 +262,7 @@ function makeOnlineHostSnapshot(serverId: string, client: DaemonClient): HostRun
 }
 
 it.each([1000, 390])(
-  "controls workspace auto-progress and brakes a single topic at %ipx",
+  "shares workspace observation and brakes a single topic at %ipx",
   async (width) => {
     await page.viewport(width, 844);
     container.style.width = "100%";
@@ -322,7 +326,6 @@ it.each([1000, 390])(
         },
       },
     );
-    grantAutopilotWrite(client, serverId);
     const respondToPermission = vi
       .spyOn(client, "respondToWorkspaceTopicPermission")
       .mockResolvedValue({
@@ -338,8 +341,8 @@ it.each([1000, 390])(
     const historical = makeHistoricalTopic();
     const paint = (control?: TopicControlView, observation?: TopicControlObservation) =>
       renderBrowserCard(
-        <>
-          <MainControlAutopilot serverId={serverId} workspaceId={workspaceId} />
+        <WorkspaceAutopilotProvider serverId={serverId} workspaceId={workspaceId} enabled>
+          <WorkspaceAutopilotStatus compact={width < 600} />
           <TopicThreadCard
             {...browserCardProps}
             serverId={serverId}
@@ -367,7 +370,7 @@ it.each([1000, 390])(
             workspaceHasTopic
             topic={historical}
           />
-        </>,
+        </WorkspaceAutopilotProvider>,
       );
     const runtime = getHostRuntimeStore();
     const getSnapshot = runtime.getSnapshot.bind(runtime);
@@ -377,6 +380,15 @@ it.each([1000, 390])(
     );
     const { sessions: previousSessions, initializeSession } = useSessionStore.getState();
     function setSupport(enabled: boolean) {
+      client["handleSessionMessage"]({
+        type: "status",
+        payload: {
+          status: "server_info",
+          serverId,
+          features: enabled ? { mainControlAutopilot: true } : {},
+          permissions: ["workspace.read", "workspace.write"],
+        },
+      });
       useSessionStore.setState(({ sessions }) => ({
         sessions: {
           ...sessions,
@@ -397,7 +409,7 @@ it.each([1000, 390])(
       initializeSession(serverId, client);
       setSupport(false);
       paint();
-      expect(view.queryByTestId("workspace-autopilot")).toBeNull();
+      await expect.element(page.getByText("Update host for auto-progress")).toBeVisible();
       expect(view.queryAllByTestId("topic-autopilot")).toHaveLength(0);
       expect(getMainControlAutopilot).not.toHaveBeenCalled();
 
@@ -405,13 +417,8 @@ it.each([1000, 390])(
       const workspaceControl = page.getByTestId("workspace-autopilot");
       const firstCard = page.getByTestId(`topic-thread-card-${first.topicKey}`);
       const secondCard = page.getByTestId(`topic-thread-card-${second.topicKey}`);
-      await workspaceControl
-        .getByRole("switch", { name: "Workspace automatic progression" })
-        .click();
-      expect(updateMainControlAutopilot).toHaveBeenLastCalledWith({
-        workspaceId,
-        action: "enable",
-      });
+      act(() => publish({ workspaceId, status: "active", supported: true, topicStopKeys: [] }));
+      await expect.element(workspaceControl.getByText("Workspace auto-progress on")).toBeVisible();
       await expect.element(firstCard.getByText("Auto-progress on")).toBeVisible();
       await expect.element(secondCard.getByText("Auto-progress on")).toBeVisible();
       expect(listeners.size).toBe(1);
@@ -443,9 +450,8 @@ it.each([1000, 390])(
       });
       await expect.element(firstCard.getByText("Auto-progress on")).toBeVisible();
 
-      await workspaceControl
-        .getByRole("switch", { name: "Workspace automatic progression" })
-        .click();
+      act(() => publish({ workspaceId, status: "off", supported: true, topicStopKeys: [] }));
+      await expect.element(workspaceControl).not.toBeInTheDocument();
       await expect.element(secondCard.getByText("Auto-progress off")).toBeVisible();
       await expect.element(firstCard.getByText("Auto-progress on")).toBeVisible();
       await firstCard.getByRole("button", { name: "Use workspace default" }).click();
@@ -1684,6 +1690,81 @@ function makeConflictDecisionTopic(): TopicUnit {
     },
   };
 }
+
+it("retains a legacy decision note when another request arrives and submits each note separately", async () => {
+  const topic = makeConflictDecisionTopic();
+  const makeDecision = (
+    requestId: string,
+    title: string,
+  ): TopicUnit["linkedDurableItems"][number] => ({
+    requestId,
+    title,
+    workspaceId: browserCardProps.workspaceId,
+    taskId: topic.taskId,
+    sourceAgentId: browserCardProps.mainAgentId,
+    sourceTurnId: "test-turn",
+    createdAt: "2026-11-27T02:00:00Z",
+    revision: 1,
+    kind: "decision",
+    status: "pending",
+    evidence: [],
+  });
+  const first = makeDecision("legacy-first", "Legacy first decision");
+  const second = makeDecision("legacy-second", "Legacy second decision");
+  const submit = vi.fn(async () => ({ outcome: "saved" as const }));
+  const paint = (projected: TopicUnit) => {
+    renderBrowserCard(
+      <TopicThreadCard
+        {...browserCardProps}
+        topic={projected}
+        controlEnabled={false}
+        onSubmitTopicDecision={submit}
+      />,
+    );
+  };
+  const withItems = (items: TopicUnit["linkedDurableItems"]): TopicUnit => ({
+    ...topic,
+    linkedDurableItems: items,
+    activeBlockingPrompt: { kind: "durable_item", canDecideInTopic: true, item: first },
+  });
+  const legacyKey = buildTopicDisclosureKey(browserCardProps.agentKey, topic.topicKey);
+  await act(async () => {
+    useTopicStreamViewStore.getState().setDecisionDraft(legacyKey, "Earlier saved note");
+  });
+  paint(withItems([first]));
+  const rows = page.getByTestId(`topic-decision-slot-${topic.topicKey}`);
+  const firstRow = rows.filter({ hasText: first.title });
+  const secondRow = rows.filter({ hasText: second.title });
+  const note = `topic-decision-note-input-${topic.topicKey}`;
+  await expect.element(firstRow.getByTestId(note)).toHaveValue("Earlier saved note");
+  await firstRow.getByTestId(note).fill("Edited note for the first decision");
+
+  paint(withItems([first, second]));
+  await expect
+    .element(firstRow.getByTestId(note))
+    .toHaveValue("Edited note for the first decision");
+  await expect.element(secondRow.getByTestId(note)).toHaveValue("");
+  await secondRow.getByTestId(note).fill("Separate note for the second decision");
+  const approve = `topic-decision-action-approve-${topic.topicKey}`;
+  await secondRow.getByTestId(approve).click();
+  await firstRow.getByTestId(approve).click();
+  expect(submit).toHaveBeenNthCalledWith(
+    1,
+    expect.objectContaining({
+      durableItem: second,
+      decision: "approve",
+      note: "Separate note for the second decision",
+    }),
+  );
+  expect(submit).toHaveBeenNthCalledWith(
+    2,
+    expect.objectContaining({
+      durableItem: first,
+      decision: "approve",
+      note: "Edited note for the first decision",
+    }),
+  );
+});
 
 it("registers the measurable rows for the original permission and current decisions", async () => {
   const topic = makeConflictDecisionTopic();

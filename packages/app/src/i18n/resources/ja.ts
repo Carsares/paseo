@@ -5,7 +5,37 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const ja: TranslationResources = {
-  topicWorkbench: topicWorkbench["ja"],
+  topicWorkbench: {
+    ...topicWorkbench["ja"],
+    header: {
+      ...topicWorkbench["ja"].header,
+      actionLoadFailed: "承認待ちのリクエストを読み込めませんでした。",
+      actionPending: "要対応：{{count}} 件",
+      actionPendingPartial: "要対応：{{count}} 件以上（一部の項目を読み込めませんでした）",
+      actionPendingTruncated: "承認結果がすべて表示されていない可能性があります。",
+    },
+    control: {
+      ...topicWorkbench["ja"].control,
+      originalPermissionUnavailable: "このリクエストは承認待ちではないか、現在参照できません。",
+      openUnlocatedPermission: "リクエスト {{request}} を開く · {{agent}} @ {{host}}",
+    },
+    directory: {
+      ...topicWorkbench["ja"].directory,
+      permissionTag: "権限リクエスト",
+    },
+    topicStream: {
+      ...topicWorkbench["ja"].topicStream,
+      modeTopics: "トピックストリーム",
+      modeTimeline: "すべてのタイムライン",
+      unreadOnly: "未読のみ",
+      markAllRead: "すべて既読にする",
+      decisionNeedsInputBadge: "あなたの判断が必要",
+      modeTopicsShort: "トピック",
+      modeTimelineShort: "タイムライン",
+      modeUnreadTopics: "未読トピック",
+      topicActions: "トピックの操作",
+    },
+  },
   mainControlAuxiliary: {
     model: "OpenAI API のモデル ID",
     modelHint:
@@ -22,9 +52,19 @@ export const ja: TranslationResources = {
     hideEvidence: "根拠を非表示",
   },
   mainControlAutopilot: {
+    settings: "自動進行",
+    workspaceActive: "ワークスペースで自動進行中",
+    independentTopics: "独立トピック",
+    readOnly: "自動進行（読み取り専用）",
+    oldHost: "自動進行を使うにはホストを更新",
+    authorizationUnlocated: "元の会話で承認リクエストを確認してください。",
+    pauseTopic: "トピックを一時停止：{{title}}",
+    retryPauseTopic: "一時停止を再試行：{{title}}",
     accessDenied: "自動進行を管理する権限がありません。",
     prepare: "メインコントロールを準備",
-    topicStops: "停止するトピック（{{count}}）",
+    topicStops: "停止対象 {{count}} 件",
+    topicStopsUnknown: "停止対象の一覧を確認できません",
+    viewPermission: "表示",
     untitledTopic: "無題のトピック {{number}}",
     workspaceNotTopic: "このワークスペースはトピックとして設定されていません。",
     mainControlUnavailable: "現在、メインコントロールを利用できません。",

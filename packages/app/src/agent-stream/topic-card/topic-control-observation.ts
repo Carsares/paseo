@@ -103,7 +103,14 @@ export function observeTopicControl(
 
   const watchUnlocatedPermission: WatchUnlocatedPermission = (permission, onStatus) => {
     const key = originalPermissionKey(permission);
-    if (!paneObserving || stopped || permissionsPending || !hasUnlocatedPermission(key)) return;
+    if (
+      !paneObserving ||
+      stopped ||
+      access !== "write" ||
+      permissionsPending ||
+      !hasUnlocatedPermission(key)
+    )
+      return;
     const watcher = { key, onStatus };
     permissionWatchers.add(watcher);
     // The destination can outlive the topic pane. Keep this exact source observed until it closes.
@@ -128,7 +135,7 @@ export function observeTopicControl(
         watchUnlocatedPermission,
       });
     for (const { key, onStatus } of permissionWatchers) {
-      if (!hasUnlocatedPermission(key)) onStatus("invalid");
+      if (access !== "write" || !hasUnlocatedPermission(key)) onStatus("invalid");
       else onStatus(permissionsPending ? "checking" : "verified");
     }
   };

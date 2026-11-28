@@ -2891,6 +2891,52 @@ test("autopilot prepares through the existing update request after an advertised
   await expect(prepare).resolves.toEqual(prepared);
 });
 
+test.each([
+  {
+    features: { mainControlAutopilot: true, mainControlAutopilotRevision: true },
+    fields: { expectedRevision: 0 },
+  },
+  { features: { mainControlAutopilot: true }, fields: {} },
+])(
+  "autopilot sends the observed revision only to a capable host ($features)",
+  async ({ features, fields }) => {
+    const transport = createMockTransport();
+    const client = new DaemonClient({
+      url: "ws://test",
+      clientId: "autopilot-revision-test",
+      reconnect: { enabled: false },
+      transportFactory: () => transport.transport,
+    });
+    clients.push(client);
+    const connected = client.connect();
+    transport.triggerOpen({ features });
+    await connected;
+
+    const scope = { workspaceId: "workspace-1", topicKey: "task:topic" };
+    const pause = client.updateMainControlAutopilot({
+      ...scope,
+      action: "pause",
+      expectedRevision: 0,
+    });
+    const update = parseSentFrame(transport.sent.at(-1));
+    expect(update).toEqual({
+      ...scope,
+      type: "main_control.update_autopilot.request",
+      requestId: expect.any(String),
+      action: "pause",
+      ...fields,
+    });
+    const state = { ...scope, status: "paused" };
+    transport.triggerMessage(
+      wrapSessionMessage({
+        type: "main_control.update_autopilot.response",
+        payload: { requestId: update.requestId, state, error: null },
+      }),
+    );
+    await expect(pause).resolves.toEqual(state);
+  },
+);
+
 test("identifies the request when marking an agent as read times out", async () => {
   useHeartbeatClock();
   const transport = createMockTransport();

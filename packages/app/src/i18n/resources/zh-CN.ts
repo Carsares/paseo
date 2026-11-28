@@ -5,7 +5,20 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const zhCN: TranslationResources = {
-  topicWorkbench: topicWorkbench["zh-CN"],
+  topicWorkbench: {
+    ...topicWorkbench["zh-CN"],
+    header: {
+      ...topicWorkbench["zh-CN"].header,
+      actionPendingTruncated: "授权结果可能不完整。",
+    },
+    topicStream: {
+      ...topicWorkbench["zh-CN"].topicStream,
+      modeTopicsShort: "话题",
+      modeTimelineShort: "时间线",
+      modeUnreadTopics: "未读话题",
+      topicActions: "话题操作",
+    },
+  },
   mainControlAuxiliary: {
     model: "OpenAI API 模型 ID",
     modelHint: "填写准确的模型 ID，并在主机服务进程的环境中设置 OPENAI_API_KEY。",
@@ -21,9 +34,19 @@ export const zhCN: TranslationResources = {
     hideEvidence: "收起原文依据",
   },
   mainControlAutopilot: {
+    settings: "自动推进",
+    workspaceActive: "工作区自动推进中",
+    independentTopics: "独立推进的话题",
+    readOnly: "自动推进只读",
+    oldHost: "更新宿主后可用",
+    authorizationUnlocated: "请回到原对话查看授权。",
+    pauseTopic: "暂停话题：{{title}}",
+    retryPauseTopic: "重试暂停：{{title}}",
     accessDenied: "你没有管理自动推进的权限。",
     prepare: "准备主控会话",
-    topicStops: "待停止的专题（{{count}}）",
+    topicStops: "待停止 {{count}}",
+    topicStopsUnknown: "无法确认待停话题",
+    viewPermission: "查看",
     untitledTopic: "未命名专题 {{number}}",
     workspaceNotTopic: "此工作区还未启用专题。",
     mainControlUnavailable: "当前无法使用主控。",

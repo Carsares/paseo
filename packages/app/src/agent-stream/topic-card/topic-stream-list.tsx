@@ -625,6 +625,7 @@ async function submitLegacyDurableDecisionResult(input: {
   workspaceId: string;
   durableItem: WorkspaceDurableItem;
   decision: NonNullable<TopicDecisionSubmitInput["decision"]>;
+  note?: string;
   disconnectedMessage: string;
   unconfirmedMessage: string;
 }): Promise<TopicDecisionSubmitResult> {
@@ -633,7 +634,13 @@ async function submitLegacyDurableDecisionResult(input: {
     return { outcome: "error", message: input.disconnectedMessage };
   }
   const legacyResult = await submitDurableItemDecision(
-    onlineClient,
+    {
+      decideWorkspaceDurableItem: (request) =>
+        onlineClient.decideWorkspaceDurableItem({
+          ...request,
+          ...(input.note !== undefined ? { note: input.note } : {}),
+        }),
+    },
     input.durableItem,
     input.decision,
   );
@@ -1620,6 +1627,7 @@ export const TopicStreamList = memo(function TopicStreamList({
             workspaceId,
             durableItem: input.durableItem,
             decision: input.decision,
+            note: input.note,
             disconnectedMessage: t("workspace.terminal.hostDisconnected"),
             unconfirmedMessage,
           });

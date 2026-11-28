@@ -3562,6 +3562,8 @@ export class Session {
   ): Promise<void> {
     const store = this.agentManager.mainControlAutopilot;
     const action = msg.type === "main_control.update_autopilot.request" ? msg.action : undefined;
+    const expectedRevision =
+      msg.type === "main_control.update_autopilot.request" ? msg.expectedRevision : undefined;
     const write = action !== undefined;
     const type = write
       ? "main_control.update_autopilot.response"
@@ -3649,6 +3651,7 @@ export class Session {
         store,
         scope,
         action,
+        expectedRevision,
         eligibility.mainAgentId,
         assertWorkspace,
         assertMain,
@@ -3729,6 +3732,7 @@ export class Session {
     store: NonNullable<AgentManager["mainControlAutopilot"]>,
     scope: MainControlAutopilotScope,
     action: MainControlAutopilotAction | undefined,
+    expectedRevision: number | undefined,
     mainAgentId: string | null,
     assertWorkspace: () => void,
     assertMain: () => void,
@@ -3739,7 +3743,10 @@ export class Session {
       const assertSupported = await this.prepareAutopilotEnable(
         workspaceId,
         mainAgentId,
-        assertMain,
+        () => {
+          assertMain();
+          store.assertRevision(scope, expectedRevision);
+        },
         false,
       );
       assertSupported();
@@ -3751,6 +3758,7 @@ export class Session {
       const persistedStop = (!action || action === "pause") && store.hasPersistedTopicStop(scope);
       if (!persistedStop) await this.assertAutopilotTopic(scope, mainAgentId, tasks);
       assertWorkspace();
+      store.assertRevision(scope, expectedRevision);
       await store.syncBlockers(workspaceId, tasks);
     });
     if (!action) return;
@@ -3781,6 +3789,7 @@ export class Session {
         if (supported !== true)
           throw new AutopilotUnavailableError(autopilotMainUnavailableReason(supported));
       },
+      expectedRevision,
     );
   }
 

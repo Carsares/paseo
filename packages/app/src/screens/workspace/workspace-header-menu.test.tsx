@@ -16,6 +16,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "@/i18n/i18next";
 import {
+  WorkspaceHeaderMenuDesktop,
   WorkspaceHeaderMenuMobile,
   type WorkspaceHeaderMenuMobileProps,
 } from "@/screens/workspace/workspace-header-menu";
@@ -52,6 +53,35 @@ vi.mock("@/plugins", () => ({
 
 vi.mock("@/screens/workspace/scripts", () => ({
   useWorkspaceScriptsMenuPages: () => ({ trigger: null, pages: [], needsAttention: false }),
+}));
+
+vi.mock("@/panels/main-control-autopilot", () => ({
+  WorkspaceAutopilotDefaultMenuItem: () => null,
+}));
+
+vi.mock("@/agent-stream/topic-card/topic-control-surface", () => ({
+  TopicControlSurface: ({ children, close }: { children: ReactNode; close: () => void }) => (
+    <div role="dialog">
+      {children}
+      <button type="button" onClick={close}>
+        Close todos
+      </button>
+    </div>
+  ),
+}));
+
+vi.mock("@/todos/workspace-todos-view", () => ({
+  WorkspaceTodosView: ({
+    workspaceId,
+    mainAgentId,
+  }: {
+    workspaceId: string;
+    mainAgentId?: string;
+  }) => (
+    <span>
+      {workspaceId}/{mainAgentId}
+    </span>
+  ),
 }));
 
 vi.mock("@/components/ui/dropdown-menu", () => ({
@@ -166,6 +196,12 @@ vi.mock("@/components/ui/dropdown-menu", () => ({
 }));
 
 const noop = () => {};
+const todos = {
+  serverId: "server-1",
+  workspaceId: "workspace-1",
+  mainAgentId: "main-1",
+  onRevealMainAgent: noop,
+};
 const emptyScripts: WorkspaceHeaderMenuMobileProps["scripts"] = {
   scripts: [],
   liveTerminalIds: [],
@@ -250,5 +286,32 @@ describe("WorkspaceHeaderMenuMobile", () => {
     });
     clickTestId("workspace-header-menu-trigger");
     expect(action()?.textContent).toBe("Align my messages right");
+  });
+
+  it.each(["desktop", "mobile"])("opens and closes workspace todos from the %s menu", (surface) => {
+    if (surface === "mobile") renderMenu({ todos });
+    else
+      act(() =>
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <WorkspaceHeaderMenuDesktop
+              currentBranchName={null}
+              showWorkspaceSetup={false}
+              importAgentDisabled
+              copyPathDisabled
+              onOpenImportSheet={noop}
+              onCopyWorkspacePath={noop}
+              onCopyBranchName={noop}
+              onOpenSetupTab={noop}
+              todos={todos}
+            />
+          </QueryClientProvider>,
+        ),
+      );
+    clickTestId("workspace-header-menu-trigger");
+    clickTestId("workspace-header-todos");
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain("workspace-1/main-1");
+    act(() => fireEvent.click(container.querySelector('[role="dialog"] button')!));
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
   });
 });

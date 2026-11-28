@@ -192,6 +192,7 @@ let nextScrollRequestId = 1;
 
 export interface TopicDecisionDraftMeta {
   taskId?: string;
+  legacyDurableOwnerAmbiguous?: true;
   /** Blocking question generation UUID locked when the user authored this draft. */
   blockingQuestionGeneration?: string;
   /** Generation explicitly rejected as stale by the server (permits adopting a newer non-empty generation). */
@@ -199,6 +200,15 @@ export interface TopicDecisionDraftMeta {
   /** Stable idempotency key bound to the current draft submission intent. */
   pendingClientMessageId?: string;
   pendingSubmissionKey?: string;
+}
+
+export function isUnassignedLegacyDurableDraft(meta: TopicDecisionDraftMeta | undefined) {
+  return (
+    !meta?.taskId &&
+    !meta?.blockingQuestionGeneration &&
+    !meta?.legacyDurableOwnerAmbiguous &&
+    !meta?.pendingSubmissionKey
+  );
 }
 
 export interface ActiveTopicDecisionTargetMatch {
@@ -249,6 +259,7 @@ export interface TopicStreamViewState {
       forceGeneration?: boolean;
     },
   ) => void;
+  moveLegacyDurableDecisionDraft: (topicDraftKey: string, requestDraftKey: string | null) => void;
   setDecisionDraftSubmissionIntent: (
     disclosureKey: string,
     submissionKey: string,
@@ -580,6 +591,25 @@ export function createTopicStreamViewStore(backingStorage: StateStorage = AsyncS
             const nextMeta = resolveNextDecisionDraftMeta(prevMeta, text.trim(), meta);
             nextDrafts[disclosureKey] = text;
             nextMetas[disclosureKey] = nextMeta;
+            return {
+              decisionDraftByTopicKey: nextDrafts,
+              decisionDraftMetaByTopicKey: nextMetas,
+            };
+          }),
+
+        moveLegacyDurableDecisionDraft: (topicDraftKey, requestDraftKey) =>
+          set((state) => {
+            const draft = state.decisionDraftByTopicKey[topicDraftKey];
+            const meta = state.decisionDraftMetaByTopicKey[topicDraftKey];
+            if (!draft || !isUnassignedLegacyDurableDraft(meta)) return state;
+            const nextMetas = { ...state.decisionDraftMetaByTopicKey };
+            if (!requestDraftKey || state.decisionDraftByTopicKey[requestDraftKey]) {
+              nextMetas[topicDraftKey] = { ...meta, legacyDurableOwnerAmbiguous: true };
+              return { decisionDraftMetaByTopicKey: nextMetas };
+            }
+            const nextDrafts = { ...state.decisionDraftByTopicKey, [requestDraftKey]: draft };
+            delete nextDrafts[topicDraftKey];
+            delete nextMetas[topicDraftKey];
             return {
               decisionDraftByTopicKey: nextDrafts,
               decisionDraftMetaByTopicKey: nextMetas,

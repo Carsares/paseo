@@ -1,32 +1,31 @@
-import { CheckCheck, ListTodo, Mail } from "lucide-react-native";
-import { useCallback, useState } from "react";
+import { ChevronDown } from "lucide-react-native";
+import { useCallback } from "react";
 import { useTranslation } from "react-i18next";
-import { Text, View } from "react-native";
+import { Text } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { useAgentStreamTail } from "@/agent-stream/use-agent-stream-tail";
+import { useRetainedPanelActive } from "@/components/retained-panel";
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
-  useDropdownMenuClose,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
 import { mutedIconColorMapping } from "@/components/ui/icon-button-chrome";
-import { ToolbarButton, ToolbarControls } from "@/components/ui/pane-content-toolbar";
-import { PressHighlight } from "@/components/ui/press-highlight";
+import { ToolbarButton } from "@/components/ui/pane-content-toolbar";
 import { useSessionStore } from "@/stores/session-store";
 import {
   buildTopicAgentKey,
   useTopicStreamViewStore,
   type TopicStreamViewMode,
 } from "@/stores/topic-stream-view-store";
-import { WorkspaceTodosView } from "@/todos/workspace-todos-view";
 import type { StreamItem } from "@/types/stream";
-import { TopicControlSurface } from "./topic-control-surface";
 import { useTopicStreamMarkAllRead } from "./topic-stream-list";
 
 const EMPTY_STREAM_ITEMS: readonly StreamItem[] = [];
-const ThemedTodos = withUnistyles(ListTodo, mutedIconColorMapping);
-const ThemedUnread = withUnistyles(Mail, mutedIconColorMapping);
-const ThemedMarkRead = withUnistyles(CheckCheck, mutedIconColorMapping);
+const ThemedChevron = withUnistyles(ChevronDown, mutedIconColorMapping);
 
 export function useTopicStreamMode(
   serverId: string,
@@ -44,49 +43,23 @@ interface ModeControlScope {
   agentId: string;
 }
 
-function WorkspaceTodosPanel({ serverId, workspaceId, agentId }: ModeControlScope) {
-  const close = useDropdownMenuClose();
-  return (
-    <WorkspaceTodosView
-      serverId={serverId}
-      workspaceId={workspaceId}
-      mainAgentId={agentId}
-      close={close}
-    />
-  );
+export function TopicStreamModeControl(
+  props: ModeControlScope & { compact: boolean; narrow?: boolean },
+) {
+  const { serverId, workspaceId, agentId } = props;
+  const active = useRetainedPanelActive();
+  return active ? (
+    <TopicStreamModeMenu key={JSON.stringify([serverId, workspaceId, agentId])} {...props} />
+  ) : null;
 }
 
-function CompactWorkspaceTodosControl({ serverId, workspaceId, agentId }: ModeControlScope) {
-  const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
-  const show = useCallback(() => setOpen(true), []);
-  const close = useCallback(() => setOpen(false), []);
-  const title = t("topicWorkbench.todos.title");
-  return (
-    <>
-      <ToolbarButton compact label={title} testID="topic-stream-todos" onPress={show}>
-        <ThemedTodos size={16} />
-      </ToolbarButton>
-      {open ? (
-        <TopicControlSurface drawer title={title} close={close} testID="topic-stream-todos-panel">
-          <WorkspaceTodosView
-            serverId={serverId}
-            workspaceId={workspaceId}
-            mainAgentId={agentId}
-            close={close}
-          />
-        </TopicControlSurface>
-      ) : null}
-    </>
-  );
-}
-
-export function TopicStreamModeControl({
+function TopicStreamModeMenu({
   serverId,
+  workspaceId,
   agentId,
   compact,
-  workspaceId,
-}: ModeControlScope & { compact: boolean }) {
+  narrow = false,
+}: ModeControlScope & { compact: boolean; narrow?: boolean }) {
   const { t } = useTranslation();
   const agentKey = buildTopicAgentKey(serverId, agentId);
   const viewMode = useTopicStreamMode(serverId, agentId);
@@ -95,15 +68,6 @@ export function TopicStreamModeControl({
   );
   const setViewMode = useTopicStreamViewStore((state) => state.setViewMode);
   const toggleUnreadOnly = useTopicStreamViewStore((state) => state.toggleUnreadOnly);
-  const openTopics = useCallback(() => setViewMode(agentKey, "topics"), [agentKey, setViewMode]);
-  const openTimeline = useCallback(
-    () => setViewMode(agentKey, "timeline"),
-    [agentKey, setViewMode],
-  );
-  const toggleUnreadFilter = useCallback(
-    () => toggleUnreadOnly(agentKey),
-    [agentKey, toggleUnreadOnly],
-  );
   const streamItems = useAgentStreamTail(serverId, agentId);
   const streamHead = useSessionStore((state) =>
     state.sessions[serverId]?.agentStreamHead.get(agentId),
@@ -116,117 +80,86 @@ export function TopicStreamModeControl({
     streamHead: streamHead ?? EMPTY_STREAM_ITEMS,
   });
   const isTopics = viewMode === "topics";
+  const isFiltered = isTopics && unreadOnly;
+  const topicsLabel = t("topicWorkbench.topicStream.modeTopics");
+  const timelineLabel = t("topicWorkbench.topicStream.modeTimeline");
+  const unreadOnlyLabel = t("topicWorkbench.topicStream.unreadOnly");
+  const modeLabel = isTopics ? topicsLabel : timelineLabel;
+  let triggerText = modeLabel;
+  if (isFiltered) {
+    triggerText = t("topicWorkbench.topicStream.modeUnreadTopics");
+  } else if (narrow) {
+    triggerText = isTopics
+      ? t("topicWorkbench.topicStream.modeTopicsShort")
+      : t("topicWorkbench.topicStream.modeTimelineShort");
+  }
+  const openTopics = useCallback(() => setViewMode(agentKey, "topics"), [agentKey, setViewMode]);
+  const openTimeline = useCallback(
+    () => setViewMode(agentKey, "timeline"),
+    [agentKey, setViewMode],
+  );
+  const toggleUnread = useCallback(() => toggleUnreadOnly(agentKey), [agentKey, toggleUnreadOnly]);
   return (
-    <ToolbarControls>
-      <View style={styles.modeSwitch} testID="topic-stream-mode-switch">
-        <ModeSegment
-          label={t("topicWorkbench.topicStream.modeTopics")}
-          selected={isTopics}
-          mode="topics"
-          onPress={openTopics}
-        />
-        <ModeSegment
-          label={t("topicWorkbench.topicStream.modeTimeline")}
-          selected={!isTopics}
-          mode="timeline"
-          onPress={openTimeline}
-        />
-      </View>
-      {isTopics ? (
-        <ToolbarButton
-          compact={compact}
-          selected={unreadOnly}
-          label={t("topicWorkbench.topicStream.unreadOnly")}
-          testID="topic-stream-unread-only"
-          onPress={toggleUnreadFilter}
-        >
-          <ThemedUnread size={16} />
-        </ToolbarButton>
-      ) : null}
+    <DropdownMenu compactMode="popover">
       <ToolbarButton
         compact={compact}
-        disabled={totalUnreadTopics === 0}
-        label={t("topicWorkbench.topicStream.markAllRead")}
-        testID="topic-stream-mark-all-read"
-        onPress={markAllRead}
+        kind="menu"
+        label={isFiltered ? `${topicsLabel} · ${unreadOnlyLabel}` : modeLabel}
+        selected={isFiltered}
+        style={styles.trigger}
+        testID="topic-stream-mode-trigger"
       >
-        <ThemedMarkRead size={16} />
+        <Text numberOfLines={1} style={styles.label}>
+          {triggerText}
+        </Text>
+        <ThemedChevron size={12} />
       </ToolbarButton>
-      {compact ? (
-        <CompactWorkspaceTodosControl
-          serverId={serverId}
-          workspaceId={workspaceId}
-          agentId={agentId}
-        />
-      ) : (
-        <DropdownMenu compactMode="popover">
-          <ToolbarButton
-            compact={compact}
-            kind="menu"
-            label={t("topicWorkbench.todos.title")}
-            testID="topic-stream-todos"
+      <DropdownMenuContent align="end" sheetTitle={modeLabel} testID="topic-stream-mode-menu">
+        <DropdownMenuItem
+          selected={isTopics}
+          onSelect={openTopics}
+          testID="topic-stream-mode-topics"
+        >
+          {topicsLabel}
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          selected={!isTopics}
+          onSelect={openTimeline}
+          testID="topic-stream-mode-timeline"
+        >
+          {timelineLabel}
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        {isTopics ? (
+          <DropdownMenuCheckboxItem
+            checked={unreadOnly}
+            disabled={!unreadOnly && totalUnreadTopics === 0}
+            onToggle={toggleUnread}
+            testID="topic-stream-unread-only"
           >
-            <ThemedTodos size={16} />
-          </ToolbarButton>
-          <DropdownMenuContent
-            align="end"
-            width={352}
-            maxHeight={480}
-            scrollable
-            sheetTitle={t("topicWorkbench.todos.title")}
-            testID="topic-stream-todos-panel"
-          >
-            <WorkspaceTodosPanel serverId={serverId} workspaceId={workspaceId} agentId={agentId} />
-          </DropdownMenuContent>
-        </DropdownMenu>
-      )}
-    </ToolbarControls>
-  );
-}
-
-function ModeSegment({
-  label,
-  mode,
-  selected,
-  onPress,
-}: {
-  label: string;
-  mode: TopicStreamViewMode;
-  selected: boolean;
-  onPress: () => void;
-}) {
-  return (
-    <PressHighlight
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      aria-pressed={selected}
-      onPress={onPress}
-      style={selected ? [styles.segment, styles.selected] : styles.segment}
-      testID={`topic-stream-mode-${mode}`}
-    >
-      <Text numberOfLines={1} style={styles.label}>
-        {label}
-      </Text>
-    </PressHighlight>
+            {unreadOnlyLabel}
+          </DropdownMenuCheckboxItem>
+        ) : (
+          <DropdownMenuLabel>{t("topicWorkbench.topicStream.topicActions")}</DropdownMenuLabel>
+        )}
+        <DropdownMenuItem
+          disabled={totalUnreadTopics === 0}
+          onSelect={markAllRead}
+          testID="topic-stream-mark-all-read"
+        >
+          {t("topicWorkbench.topicStream.markAllRead")}
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
 const styles = StyleSheet.create((theme) => ({
-  modeSwitch: {
+  trigger: {
+    width: "auto",
+    paddingHorizontal: theme.spacing[2],
     flexDirection: "row",
-    borderRadius: theme.borderRadius.md,
-    padding: theme.spacing[0.5],
-    gap: theme.spacing[0.5],
-    backgroundColor: theme.colors.surface1,
+    gap: theme.spacing[1],
   },
-  segment: {
-    width: 106,
-    minHeight: 28,
-    alignItems: "center",
-    justifyContent: "center",
-    paddingHorizontal: theme.spacing[1],
-    borderRadius: theme.borderRadius.sm,
-  },
-  selected: { backgroundColor: theme.colors.surface3 },
   label: { color: theme.colors.foreground, fontSize: theme.fontSize.sm },
 }));

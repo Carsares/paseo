@@ -37,6 +37,7 @@ interface ScreenHeaderProps {
   borderless?: boolean;
   testID?: string;
   onRowLayout?: (event: LayoutChangeEvent) => void;
+  rowHeight?: number;
 }
 
 /**
@@ -51,6 +52,7 @@ export function ScreenHeader({
   borderless,
   testID,
   onRowLayout,
+  rowHeight,
 }: ScreenHeaderProps) {
   const insets = useSafeAreaInsets();
   const isMobile = useIsCompactFormFactor();
@@ -61,7 +63,14 @@ export function ScreenHeader({
     () => [styles.inner, { paddingTop: insets.top + topPadding }],
     [insets.top, topPadding],
   );
-  const rowStyle = useMemo(() => [styles.row, borderless && styles.borderless], [borderless]);
+  const rowStyle = useMemo(
+    () => [
+      styles.row,
+      borderless && styles.borderless,
+      rowHeight === undefined ? null : { height: rowHeight },
+    ],
+    [borderless, rowHeight],
+  );
   const leftCombinedStyle = useMemo(() => [styles.left, leftStyle], [leftStyle]);
   const rightCombinedStyle = useMemo(() => [styles.right, rightStyle], [rightStyle]);
 

@@ -4,7 +4,16 @@ import type {
   WorkspaceDurableItemEvidence,
 } from "@getpaseo/protocol/messages";
 import { Check, CircleHelp, RefreshCw, RotateCcw, Send, X } from "lucide-react-native";
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type Ref } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Ref,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -23,6 +32,7 @@ import {
   buildDurableDecisionDraftKey,
   buildDurableDecisionKey,
   buildTopicDisclosureKey,
+  isUnassignedLegacyDurableDraft,
   useTopicStreamViewStore,
   type DurableDecisionIntent,
   type TopicAttentionTarget,
@@ -624,6 +634,45 @@ function resolveDurableDecisionMode(
   };
 }
 
+function useDecisionDraftKey({
+  agentKey,
+  serverId,
+  workspaceId,
+  topic,
+  prompt,
+}: Pick<TopicDecisionSlotProps, "agentKey" | "serverId" | "workspaceId" | "topic" | "prompt">) {
+  const legacyKey = buildTopicDisclosureKey(agentKey, topic.topicKey);
+  const requestId = prompt.kind === "durable_item" ? prompt.item.requestId : null;
+  const requestKey = requestId
+    ? buildDurableDecisionDraftKey(
+        buildDurableDecisionKey(serverId, workspaceId, agentKey, topic.topicKey),
+        requestId,
+      )
+    : null;
+  const legacyOwnerConfirmed =
+    topic.linkedDurableItems.length === 1 && topic.linkedDurableItems[0]?.requestId === requestId;
+  useLayoutEffect(() => {
+    if (requestKey) {
+      useTopicStreamViewStore
+        .getState()
+        .moveLegacyDurableDecisionDraft(legacyKey, legacyOwnerConfirmed ? requestKey : null);
+    }
+  }, [legacyKey, legacyOwnerConfirmed, requestKey]);
+  const disclosureKey = requestKey ?? legacyKey;
+  const draftText = useTopicStreamViewStore((state) => {
+    const draft = state.decisionDraftByTopicKey[disclosureKey];
+    const legacyMeta = state.decisionDraftMetaByTopicKey[legacyKey];
+    if (!requestKey && legacyMeta?.legacyDurableOwnerAmbiguous) return "";
+    if (draft !== undefined) return draft;
+    // The uncontrolled input needs the old text on its first render, before the store moves it.
+    if (requestKey && legacyOwnerConfirmed && isUnassignedLegacyDurableDraft(legacyMeta)) {
+      return state.decisionDraftByTopicKey[legacyKey] ?? "";
+    }
+    return "";
+  });
+  return { disclosureKey, draftText };
+}
+
 export const TopicDecisionSlot = memo(function TopicDecisionSlot({
   agentKey,
   serverId,
@@ -642,16 +691,13 @@ export const TopicDecisionSlot = memo(function TopicDecisionSlot({
   const { t } = useTranslation();
   const isCompact = useIsCompactFormFactor();
 
-  const disclosureKey =
-    prompt.kind === "durable_item" && supportsButlerV1
-      ? buildDurableDecisionDraftKey(
-          buildDurableDecisionKey(serverId, workspaceId, agentKey, topic.topicKey),
-          prompt.item.requestId,
-        )
-      : buildTopicDisclosureKey(agentKey, topic.topicKey);
-  const draftText = useTopicStreamViewStore(
-    (state) => state.decisionDraftByTopicKey[disclosureKey] ?? "",
-  );
+  const { disclosureKey, draftText } = useDecisionDraftKey({
+    agentKey,
+    serverId,
+    workspaceId,
+    topic,
+    prompt,
+  });
   const setDecisionDraft = useTopicStreamViewStore((state) => state.setDecisionDraft);
   const setDecisionDraftSubmissionIntent = useTopicStreamViewStore(
     (state) => state.setDecisionDraftSubmissionIntent,

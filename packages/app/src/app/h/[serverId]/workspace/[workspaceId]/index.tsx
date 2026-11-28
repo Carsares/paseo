@@ -6,7 +6,9 @@ import { HostRouteBootstrapBoundary } from "@/components/host-route-bootstrap-bo
 import { RetainedPanel } from "@/components/retained-panel";
 import {
   type ActiveWorkspaceSelection,
+  type WorkspaceNavigationOwner,
   useActiveWorkspaceSelection,
+  useWorkspaceNavigationFocus,
 } from "@/stores/navigation-active-workspace-store";
 import { useHasHydratedWorkspaces, useWorkspaceExists } from "@/stores/session-store-hooks";
 import { useDirectoryDemand } from "@/hooks/use-directory-demand";
@@ -148,6 +150,8 @@ function HostWorkspaceRouteContent() {
 
 function WorkspaceDeck() {
   const activeSelection = useActiveWorkspaceSelection();
+  // The root keeps the request alive across workspace route and entry replacement.
+  const navigationFocus = useWorkspaceNavigationFocus();
   const [retainedSelections, setRetainedSelections] = useState<RetainedWorkspaceSelection[]>(() =>
     activeSelection ? [{ selection: activeSelection, inactiveSince: null }] : [],
   );
@@ -217,6 +221,7 @@ function WorkspaceDeck() {
               key={getWorkspaceSelectionKey(selection)}
               selection={selection}
               active={active}
+              navigationFocus={navigationFocus}
               onUnmountInactive={unmountWorkspaceSelection}
             />
           );
@@ -229,10 +234,12 @@ function WorkspaceDeck() {
 function WorkspaceDeckEntry({
   selection,
   active,
+  navigationFocus,
   onUnmountInactive,
 }: {
   selection: ActiveWorkspaceSelection;
   active: boolean;
+  navigationFocus: WorkspaceNavigationOwner;
   onUnmountInactive: (selection: ActiveWorkspaceSelection) => void;
 }) {
   const hasHydratedWorkspaces = useHasHydratedWorkspaces(selection.serverId);
@@ -262,6 +269,7 @@ function WorkspaceDeckEntry({
         serverId={selection.serverId}
         workspaceId={selection.workspaceId}
         isRouteFocused={active}
+        navigationFocus={navigationFocus}
       />
     </RetainedPanel>
   );

@@ -1,6 +1,11 @@
 import type { TopicControlView } from "@getpaseo/protocol/topic-control";
 import { classifyMainControlRouteDraft } from "@getpaseo/client";
-import type { MutableDaemonConfig, WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
+import {
+  parseServerInfoStatusPayload,
+  type MutableDaemonConfig,
+  type ServerInfoStatusPayload,
+  type WorkspaceTaskSummary,
+} from "@getpaseo/protocol/messages";
 import type { MainControlRouteScope } from "@/composer/main-control-route";
 import {
   useWorkspaceTasks,
@@ -38,13 +43,9 @@ import {
   TopicControlTransportNotice,
   TopicStreamList,
 } from "@/agent-stream/topic-card/topic-stream-list";
-import {
-  TopicStreamModeControl,
-  useTopicStreamMode,
-} from "@/agent-stream/topic-card/topic-stream-mode-control";
+import { useTopicStreamMode } from "@/agent-stream/topic-card/topic-stream-mode-control";
 import { AdaptiveModalSheet } from "@/components/adaptive-modal-sheet";
 import { openSubagentFromTopic } from "@/subagents/open-from-topic";
-import { PaneContentToolbar } from "@/components/ui/pane-content-toolbar";
 import {
   buildTopicAgentKey,
   type ActiveTopicReplyTarget,
@@ -101,7 +102,6 @@ import { ComposerDock } from "@/composer/dock";
 import { FileDropZone } from "@/components/file-drop/file-drop-zone";
 import { useRetainedPanelActive } from "@/components/retained-panel";
 import { useAppVisible } from "@/hooks/use-app-visible";
-import { MainControlAutopilot } from "@/panels/main-control-autopilot";
 import { selectWorkspace } from "@/stores/session-store-hooks/selectors";
 import { RetainedChatContent } from "./retained-chat-content";
 import { Composer } from "@/composer";
@@ -470,7 +470,7 @@ function resolveConversationAgentId(target: ConversationTarget): string | undefi
  * first prompt creates the agent and the tab retargets. The agent gates are idle for a draft.
  */
 export function AgentConversationPanel() {
-  const { serverId, workspaceId, target, openFileInWorkspace } = usePaneContext();
+  const { serverId, workspaceId, tabId, target, openFileInWorkspace } = usePaneContext();
   const { isInteractive } = usePaneFocus();
   invariant(
     target.kind === "agent" || target.kind === "draft",
@@ -489,6 +489,8 @@ export function AgentConversationPanel() {
       {target.kind === "agent" ? (
         <OriginalPermissionSheet
           serverId={serverId}
+          workspaceId={workspaceId}
+          tabId={tabId}
           agentId={target.agentId}
           active={isInteractive}
         />
@@ -838,54 +840,6 @@ function useSuppressTopicFocusClear(
   const supportsTopicReadState = useHostFeature(serverId, "workspaceTopicReadState");
   const topicViewMode = useTopicStreamMode(serverId, agentId);
   return isTopicMainControl && supportsTopicReadState && topicViewMode === "topics";
-}
-
-function MainControlToolbar({
-  serverId,
-  workspaceId,
-  agentId,
-  enabled,
-  workspaceHasTopic,
-  topicControl,
-  useTopicCards,
-}: {
-  serverId: string;
-  workspaceId: string;
-  agentId: string;
-  enabled: boolean;
-  workspaceHasTopic: boolean;
-  topicControl: ReturnType<typeof useMainTopicControl>;
-  useTopicCards: boolean;
-}) {
-  const active = useRetainedPanelActive();
-  const compact = useIsCompactFormFactor();
-  if (!enabled || !active) return null;
-  return (
-    <>
-      {workspaceHasTopic ? (
-        <MainControlAutopilot
-          serverId={serverId}
-          workspaceId={workspaceId}
-          mainAgentId={agentId}
-          controlAuthority={topicControl.authority}
-        />
-      ) : null}
-      {!useTopicCards ? (
-        <TopicControlTransportNotice
-          observation={topicControl.observation.view}
-          refresh={topicControl.observation.refresh}
-        />
-      ) : null}
-      <PaneContentToolbar testID="topic-stream-top-bar">
-        <TopicStreamModeControl
-          serverId={serverId}
-          agentId={agentId}
-          workspaceId={workspaceId}
-          compact={compact}
-        />
-      </PaneContentToolbar>
-    </>
-  );
 }
 
 function ChatAgentContent({
@@ -1626,21 +1580,12 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   const streamContent = (
     <View style={animatedStaticStyles.content}>
       {showsComposer ? null : <SheetAgentFacts serverId={serverId} agentId={agentId} />}
-      <MainControlToolbar
-        enabled={isMainControlStream}
-        workspaceHasTopic={workspaceHasTopic}
-        topicControl={topicControl}
-        useTopicCards={useTopicCards}
-        serverId={serverId}
-        workspaceId={workspaceId}
-        agentId={agentId}
-      />
       <RenderProfile id={`AgentStreamSection:${agentId}`}>
         <AgentStreamSection
           isSubagent={isSubagent}
           useTopicCards={useTopicCards}
           workspaceHasTopic={workspaceHasTopic}
-          topicControl={topicControl.observation}
+          topicControl={topicControl}
           canOpenTimelineTopic={isMainControlStream}
           isPaneFocused={isPaneFocused}
           workspaceId={workspaceId}
@@ -1954,65 +1899,133 @@ function resolveAgentTrackClearances(
 // The navigation target carries the request identity alongside the existing agent tab route.
 interface OriginalPermissionTarget {
   permission: UnlocatedPermission;
+  workspaceId?: string;
   close: () => void;
+  claim: () => void;
+}
+
+interface OriginalPermissionNavigation {
+  workspaceId: string;
+  watchNavigation(onOpen: (tabId: string) => void, onLeave: () => void): () => void;
 }
 
 const useOriginalPermissionTarget = create<{
   target: OriginalPermissionTarget | null;
   verified: boolean;
-}>(() => ({ target: null, verified: false }));
+  tabId: string | null;
+}>(() => ({ target: null, verified: false, tabId: null }));
 
-function selectOriginalPermission(
+function mayAccessOriginalPermission(permissions: ServerInfoStatusPayload["permissions"]) {
+  return (
+    !permissions ||
+    (permissions.includes("workspace.read") && permissions.includes("workspace.write"))
+  );
+}
+
+export function selectOriginalPermission(
   sourceServerId: string,
   permission: UnlocatedPermission,
   watch: WatchUnlocatedPermission,
+  navigation?: OriginalPermissionNavigation,
 ) {
   const selection = useOriginalPermissionTarget;
   const runtime = getHostRuntimeStore();
   const source = runtime.getSnapshot(sourceServerId);
+  const destination = runtime.getSnapshot(permission.targetServerId);
   if (!source?.client || !isHostRuntimeConnected(source)) return false;
-  const target: OriginalPermissionTarget = { permission, close };
+  if (!destination?.client || !isHostRuntimeConnected(destination)) return false;
+  if (!mayAccessOriginalPermission(source.client.getLastServerInfoMessage()?.permissions))
+    return false;
+  if (!mayAccessOriginalPermission(destination.client.getLastServerInfoMessage()?.permissions))
+    return false;
+  const target: OriginalPermissionTarget = {
+    permission,
+    workspaceId: navigation?.workspaceId,
+    close,
+    claim,
+  };
+  let stopWatchingNavigation: (() => void) | undefined;
+  let closed = false;
   const release = watch(permission, (status) => {
     if (selection.getState().target !== target) return;
     if (status === "invalid") close();
     else selection.setState({ verified: status === "verified" });
   });
   if (!release) return false;
-  const unsubscribe = runtime.subscribe(sourceServerId, () => {
-    const current = runtime.getSnapshot(sourceServerId);
-    if (
-      !isHostRuntimeConnected(current) ||
-      current?.client !== source.client ||
-      current.connectionEpoch !== source.connectionEpoch ||
-      current.clientGeneration !== source.clientGeneration
-    )
-      close();
-  });
+  const watchHost = (serverId: string, expected: typeof source) =>
+    runtime.subscribe(serverId, () => {
+      const current = runtime.getSnapshot(serverId);
+      if (
+        !isHostRuntimeConnected(current) ||
+        current?.client !== expected.client ||
+        current.connectionEpoch !== expected.connectionEpoch ||
+        current.clientGeneration !== expected.clientGeneration
+      )
+        close();
+    });
+  const unsubscribeSource = watchHost(sourceServerId, source);
+  const unsubscribeDestination =
+    permission.targetServerId === sourceServerId
+      ? undefined
+      : watchHost(permission.targetServerId, destination);
+  const watchAccess = (client: DaemonClient) =>
+    client.on("status", ({ payload }) => {
+      if (payload.status !== "server_info") return;
+      const info = parseServerInfoStatusPayload(payload);
+      if (info && !mayAccessOriginalPermission(info.permissions)) close();
+    });
+  const unsubscribeSourceAccess = watchAccess(source.client);
+  const unsubscribeDestinationAccess =
+    source.client === destination.client ? undefined : watchAccess(destination.client);
+  stopWatchingNavigation = navigation?.watchNavigation((tabId) => {
+    if (selection.getState().target === target) selection.setState({ tabId });
+  }, close);
+  if (closed) {
+    stopWatchingNavigation?.();
+    return false;
+  }
   selection.getState().target?.close();
-  selection.setState({ target, verified: true });
+  selection.setState({ target, verified: true, tabId: null });
   return true;
 
+  function claim() {
+    stopWatchingNavigation?.();
+    stopWatchingNavigation = undefined;
+  }
+
   function close() {
+    if (closed) return;
+    closed = true;
+    claim();
     release?.();
-    unsubscribe();
+    unsubscribeSource();
+    unsubscribeDestination?.();
+    unsubscribeSourceAccess();
+    unsubscribeDestinationAccess?.();
     if (selection.getState().target === target)
-      selection.setState({ target: null, verified: false });
+      selection.setState({ target: null, verified: false, tabId: null });
   }
 }
 
 function OriginalPermissionSheet({
   serverId,
+  workspaceId,
+  tabId,
   agentId,
   active,
 }: {
   serverId: string;
+  workspaceId: string;
+  tabId: string;
   agentId: string;
   active: boolean;
 }) {
   const { t } = useTranslation();
   const target = useOriginalPermissionTarget((state) =>
     state.target?.permission.targetServerId === serverId &&
-    state.target.permission.targetAgentId === agentId
+    state.target.permission.targetAgentId === agentId &&
+    (state.target.workspaceId === undefined ||
+      (state.target.workspaceId === workspaceId && state.tabId === tabId))
       ? state.target
       : null,
   );
@@ -2061,6 +2074,7 @@ function OriginalPermissionSheet({
       target.close();
       return;
     }
+    target.claim();
     return target.close;
   }, [active, client, connected, target]);
   const header = useMemo(
@@ -2097,16 +2111,26 @@ function useMainTopicControl(
   const client = useHostRuntimeClient(serverId);
   const supported = useHostFeature(serverId, "workspaceTopicControlV1");
   const supportsAutopilot = useHostFeature(serverId, "mainControlAutopilot");
+  const enabled = workspaceHasTopic && isMainControlStream && (useTopicCards || supportsAutopilot);
   const active = useRetainedPanelActive();
   const appVisible = useAppVisible();
-  const enabled = workspaceHasTopic && isMainControlStream && (useTopicCards || supportsAutopilot);
-  const observation = useTopicControlObservation(
+  return useTopicControlObservation(
     client,
     workspaceId,
     agentId,
     enabled && supported && active && appVisible,
   );
-  return { observation, authority: supported ? observation.view : undefined };
+}
+
+function TimelineTopicControlNotice({
+  control,
+}: {
+  control: ReturnType<typeof useTopicControlObservation>;
+}) {
+  const active = useRetainedPanelActive();
+  return active ? (
+    <TopicControlTransportNotice observation={control.view} refresh={control.refresh} />
+  ) : null;
 }
 
 const AgentStreamSection = memo(function AgentStreamSection({
@@ -2282,6 +2306,7 @@ const AgentStreamSection = memo(function AgentStreamSection({
   return (
     <ComposerQuoteProvider target={quoteTarget}>
       <TimelineQuoteTargetContext.Provider value={timelineQuoteTarget}>
+        <TimelineTopicControlNotice control={topicControl} />
         <AgentStreamView
           ref={streamViewRef}
           agentId={agent.id}

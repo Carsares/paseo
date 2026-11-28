@@ -124,6 +124,8 @@ export interface OpenWorkspaceTabInput {
   insertionPosition?: WorkspaceTabInsertionPosition;
   parentTabId?: string;
   state?: JsonValue;
+  /** Identifies a navigation request through deferral and tab placement. Never persisted. */
+  openRequestId?: symbol;
 }
 
 /**
@@ -145,7 +147,7 @@ export type WorkspaceTabDestination =
 
 interface WorkspaceLayoutStore {
   /** Deliberate focus, including reselecting the current tab. Never persisted. */
-  focusRequest: { workspaceKey: string; tabId: string } | null;
+  focusRequest: { workspaceKey: string; tabId: string; openRequestId?: symbol } | null;
   panelRevisionByWorkspace: Record<string, Record<string, number>>;
   /** Published once by the app shell; callers never pass a form factor to open a tab. */
   layoutMode: WorkspaceLayoutMode;
@@ -1366,7 +1368,7 @@ export function createWorkspaceLayoutStore(
                   });
             set((state) => ({
               ...withSheets(state, normalizedWorkspaceKey, next),
-              focusRequest: { workspaceKey: normalizedWorkspaceKey, tabId: sheet.tab.tabId },
+              focusRequest: requestedTabFocus(normalizedWorkspaceKey, sheet.tab.tabId, input),
               ...advancePanelRevision(
                 state,
                 normalizedWorkspaceKey,
@@ -1447,7 +1449,7 @@ export function createWorkspaceLayoutStore(
             ...advancePanelRevision(state, normalizedWorkspaceKey, result.tabId, normalizedTarget),
             ...(input.intent === "background"
               ? {}
-              : { focusRequest: { workspaceKey: normalizedWorkspaceKey, tabId: result.tabId } }),
+              : { focusRequest: requestedTabFocus(normalizedWorkspaceKey, result.tabId, input) }),
             // A tab brought to the front dismisses the sheet over it.
             ...(input.intent === "background" ? {} : dismissSheets(state, normalizedWorkspaceKey)),
             hiddenAgentIdsByWorkspace:
@@ -2836,6 +2838,44 @@ interface PendingWorkspaceOpenReadiness {
   hasHydratedWorkspaces: boolean;
   workspaceExists: boolean;
   onOpened: (workspaceKey: string, tabId: string | null) => void;
+}
+
+function requestedTabFocus(workspaceKey: string, tabId: string, input: OpenWorkspaceTabInput) {
+  return input.openRequestId
+    ? { workspaceKey, tabId, openRequestId: input.openRequestId }
+    : { workspaceKey, tabId };
+}
+
+export function watchWorkspaceTabOpen(
+  workspaceKey: string,
+  openRequestId: symbol,
+  onOpen: (tabId: string) => void,
+  onSuperseded: () => void,
+): () => void {
+  let tabId: string | null = null;
+  return useWorkspaceLayoutStore.subscribe((state, previous) => {
+    const pending = state.pendingOpenByWorkspace[workspaceKey];
+    if (
+      pending &&
+      pending !== previous.pendingOpenByWorkspace[workspaceKey] &&
+      pending.openRequestId !== openRequestId
+    ) {
+      onSuperseded();
+      return;
+    }
+
+    const focus = state.focusRequest;
+    if (focus !== previous.focusRequest && focus?.workspaceKey === workspaceKey) {
+      if (focus.openRequestId === openRequestId) {
+        tabId = focus.tabId;
+        onOpen(tabId);
+      } else if (focus.tabId !== tabId) {
+        onSuperseded();
+      }
+    } else if (tabId && !state.getTabDestination(workspaceKey, tabId)) {
+      onSuperseded();
+    }
+  });
 }
 
 export function usePendingWorkspaceOpen({

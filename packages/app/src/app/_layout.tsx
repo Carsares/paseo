@@ -9,7 +9,11 @@ import {
 } from "@/window-layout";
 import { AddHostProvider, AddHostFlowHost } from "@/hosts/add-host";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useActiveWorkspaceSelection } from "@/stores/navigation-active-workspace-store";
+import {
+  useActiveWorkspaceSelection,
+  useRootWorkspaceNavigationOwner,
+  WorkspaceNavigationOwnerContext,
+} from "@/stores/navigation-active-workspace-store";
 import { useIsExplorerSidebarOpen } from "@/workspace-tabs/explorer-sidebar";
 import { ComposerEditingSessionsProvider } from "@/composer/editing-session";
 import { SheetHostScope } from "@/components/ui/isolated-bottom-sheet-modal";
@@ -87,7 +91,6 @@ import {
   bindHostRuntimeAppState,
   type StartupBlocker,
 } from "@/navigation/host-runtime-bootstrap";
-import { registerWorkspaceRouteNavigationRef } from "@/navigation/workspace-route-navigation";
 import {
   useSettingsRouteEntry,
   useSettingsSidebarPresentation,
@@ -944,14 +947,15 @@ function RootStack() {
   );
 }
 
-function WorkspaceRouteNavigationBridge() {
+function WorkspaceRouteNavigationBridge({ children }: { children: ReactNode }) {
   const navigationRef = useNavigationContainerRef();
+  const owner = useRootWorkspaceNavigationOwner(navigationRef);
 
-  useEffect(() => {
-    return registerWorkspaceRouteNavigationRef(navigationRef);
-  }, [navigationRef]);
-
-  return null;
+  return (
+    <WorkspaceNavigationOwnerContext.Provider value={owner}>
+      {children}
+    </WorkspaceNavigationOwnerContext.Provider>
+  );
 }
 
 function AppShell() {
@@ -964,7 +968,6 @@ function AppShell() {
         <OpenProjectListener />
         <AgentNavigationListener />
         <AppWithSidebar>
-          <WorkspaceRouteNavigationBridge />
           <RootStack />
         </AppWithSidebar>
         <TodoEditorSheet />
@@ -1053,7 +1056,12 @@ export default function RootLayout() {
     return () => subscription.remove();
   }, []);
 
-  return <RootAppTree />;
+  // A pending authorization can outlive both the source route and its workspace deck.
+  return (
+    <WorkspaceRouteNavigationBridge>
+      <RootAppTree />
+    </WorkspaceRouteNavigationBridge>
+  );
 }
 
 const layoutStyles = StyleSheet.create((theme) => ({

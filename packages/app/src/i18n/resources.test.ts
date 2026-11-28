@@ -179,6 +179,56 @@ describe("translation resources", () => {
     expect(canonicalKeys(zhCN)).toEqual(englishKeys);
   });
 
+  it("translates the topic mode controls and authorization list in every supported language", () => {
+    const keys = [
+      "topicWorkbench.topicStream.modeTopics",
+      "topicWorkbench.topicStream.modeTimeline",
+      "topicWorkbench.topicStream.modeTopicsShort",
+      "topicWorkbench.topicStream.modeTimelineShort",
+      "topicWorkbench.topicStream.modeUnreadTopics",
+      "topicWorkbench.topicStream.unreadOnly",
+      "topicWorkbench.topicStream.markAllRead",
+      "topicWorkbench.topicStream.topicActions",
+      "topicWorkbench.topicStream.decisionNeedsInputBadge",
+      "topicWorkbench.directory.permissionTag",
+      "topicWorkbench.control.openUnlocatedPermission",
+      "topicWorkbench.control.originalPermissionUnavailable",
+      "topicWorkbench.header.actionPending",
+      "topicWorkbench.header.actionPendingPartial",
+      "topicWorkbench.header.actionLoadFailed",
+      "topicWorkbench.header.actionPendingTruncated",
+      "shell.commandCenter.pending",
+      "common.loading",
+      "mainControlAutopilot.offline",
+      "mainControlAutopilot.accessDenied",
+      "mainControlAutopilot.waitingApproval",
+      "mainControlAutopilot.viewPermission",
+    ];
+    const english = flattenStrings(en);
+    for (const key of keys) {
+      expect(english[key] ?? "", `en: ${key}`).toMatch(/\S/);
+    }
+    expect(english["topicWorkbench.header.actionPendingTruncated"]).toBe(
+      "Authorization results may be incomplete.",
+    );
+    for (const [locale, resource] of Object.entries({
+      ar,
+      es,
+      fr,
+      ja,
+      ko,
+      "pt-BR": ptBR,
+      ru,
+      "zh-CN": zhCN,
+    })) {
+      const strings = flattenStrings(resource);
+      for (const key of keys) {
+        expect(strings[key] ?? "", `${locale}: ${key}`).toMatch(/\S/);
+        expect(strings[key], `${locale}: ${key}`).not.toBe(english[key]);
+      }
+    }
+  });
+
   it("includes every Arabic form for provider-usage durations", () => {
     const arabicStrings = flattenStrings(ar);
     for (const key of arabicProviderUsagePluralKeys) {

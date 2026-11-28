@@ -5,7 +5,37 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const ar: TranslationResources = {
-  topicWorkbench: topicWorkbench["ar"],
+  topicWorkbench: {
+    ...topicWorkbench["ar"],
+    header: {
+      ...topicWorkbench["ar"].header,
+      actionLoadFailed: "تعذّر تحميل الطلبات المعلّقة.",
+      actionPending: "بانتظار الإجراء: {{count}}",
+      actionPendingPartial: "{{count}}+ بانتظار الإجراء (تعذّر تحميل القائمة كاملةً)",
+      actionPendingTruncated: "قد تكون نتائج التفويض غير مكتملة.",
+    },
+    control: {
+      ...topicWorkbench["ar"].control,
+      originalPermissionUnavailable: "لم يعد هذا الطلب في انتظار الموافقة، أو لا يمكن الوصول إليه.",
+      openUnlocatedPermission: "فتح الطلب {{request}} · {{agent}} @ {{host}}",
+    },
+    directory: {
+      ...topicWorkbench["ar"].directory,
+      permissionTag: "إذن",
+    },
+    topicStream: {
+      ...topicWorkbench["ar"].topicStream,
+      modeTopics: "موجز المواضيع",
+      modeTimeline: "الخط الزمني الكامل",
+      unreadOnly: "غير المقروءة فقط",
+      markAllRead: "تحديد الكل كمقروء",
+      decisionNeedsInputBadge: "يتطلّب قرارك",
+      modeTopicsShort: "المواضيع",
+      modeTimelineShort: "الخط الزمني",
+      modeUnreadTopics: "المواضيع غير المقروءة",
+      topicActions: "إجراءات الموضوع",
+    },
+  },
   mainControlAuxiliary: {
     model: "معرّف نموذج واجهة OpenAI API",
     modelHint: "أدخل معرّف النموذج الدقيق واضبط OPENAI_API_KEY في بيئة خدمة المضيف.",
@@ -21,9 +51,19 @@ export const ar: TranslationResources = {
     hideEvidence: "إخفاء الاقتباس",
   },
   mainControlAutopilot: {
+    settings: "التقدّم التلقائي",
+    workspaceActive: "التقدّم التلقائي مفعّل لمساحة العمل",
+    independentTopics: "المواضيع المستقلة",
+    readOnly: "التقدّم التلقائي للقراءة فقط",
+    oldHost: "حدّث المضيف لاستخدام التقدّم التلقائي",
+    authorizationUnlocated: "راجِع التفويض في المحادثة الأصلية.",
+    pauseTopic: "أوقِف الموضوع مؤقتًا: {{title}}",
+    retryPauseTopic: "أعِد محاولة الإيقاف: {{title}}",
     accessDenied: "ليس لديك إذن لإدارة المتابعة التلقائية.",
     prepare: "تجهيز التحكم الرئيسي",
-    topicStops: "المواضيع المطلوب إيقافها ({{count}})",
+    topicStops: "بانتظار الإيقاف ({{count}})",
+    topicStopsUnknown: "قائمة المواضيع المطلوب إيقافها غير متاحة",
+    viewPermission: "عرض",
     untitledTopic: "موضوع بلا عنوان {{number}}",
     workspaceNotTopic: "لم تُضبط مساحة العمل هذه كموضوع.",
     mainControlUnavailable: "التحكم الرئيسي غير متاح حاليًا.",

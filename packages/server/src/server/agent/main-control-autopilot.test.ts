@@ -40,6 +40,83 @@ test("checks inherited activation against the queued workspace update", async (c
   expect(store.get(topic).inherited).toBeUndefined();
 });
 
+test("checks the expected revision before a queued pause fences or stops an inherited topic", async (ctx) => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
+  ctx.onTestFinished(() => rm(home, { recursive: true, force: true }));
+  const store = new MainControlAutopilot(home);
+  await store.load();
+  const workspace = { workspaceId: "workspace" };
+  const topic = { ...workspace, topicKey: "msg:topic" };
+  await store.update(workspace, "enable");
+  const active = store.get(topic);
+  await store.update(workspace, "pause");
+  const paused = store.get(topic);
+  expect(paused.revision).toBeGreaterThan(active.revision);
+  const resume = store.update(workspace, "resume");
+  const stop = vi.fn(async () => true);
+  const capture = vi.fn(() => []);
+  const stale = store.update(topic, "pause", undefined, stop, capture, undefined, paused.revision);
+  await expect(stale).rejects.toThrow("Automatic advancement changed.");
+  await resume;
+  const resumed = store.get(topic);
+  expect(resumed).toMatchObject({ status: "active", inherited: true });
+  expect(resumed.revision).toBeGreaterThan(paused.revision);
+  expect(store.generation(topic)).toBe(store.generation(workspace));
+  expect(capture).not.toHaveBeenCalled();
+  expect(stop).not.toHaveBeenCalled();
+
+  const state = await store.update(
+    topic,
+    "pause",
+    undefined,
+    stop,
+    capture,
+    undefined,
+    resumed.revision,
+  );
+  expect(state).toMatchObject({ status: "paused", pauseReason: "manual_pause" });
+  expect(state.revision).toBeGreaterThan(resumed.revision);
+  expect(state.pausePending).toBeUndefined();
+  expect(capture).toHaveBeenCalledOnce();
+  expect(stop).toHaveBeenCalledOnce();
+});
+
+test("topic promotion and restart each retire revisions without changing the effective setting", async (ctx) => {
+  const home = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
+  ctx.onTestFinished(() => rm(home, { recursive: true, force: true }));
+  const store = new MainControlAutopilot(home);
+  await store.load();
+  const workspace = { workspaceId: "workspace" };
+  const root = { ...workspace, topicKey: "msg:root" };
+  const task = { ...workspace, topicKey: "task:assigned" };
+  const sibling = { ...workspace, topicKey: "task:other" };
+  const tasks = [{ taskId: "assigned", rootMessageId: "root" }];
+  await store.update(workspace, "enable");
+  const observed = store.get(root);
+  const other = store.get(sibling);
+  store.bindTopics(workspace.workspaceId, tasks);
+  const promoted = store.get(root);
+  expect(promoted).toMatchObject({ ...task, status: "active", inherited: true });
+  expect(promoted.revision).toBeGreaterThan(observed.revision);
+  expect(store.get(task)).toEqual(promoted);
+  expect(store.get(sibling)).toEqual(other);
+  await expect(
+    store.update(root, "pause", undefined, undefined, undefined, undefined, observed.revision),
+  ).rejects.toThrow("Automatic advancement changed.");
+
+  const reopened = new MainControlAutopilot(home);
+  await reopened.load();
+  expect(reopened.get(root).revision).toBeGreaterThan(promoted.revision);
+  reopened.bindTopics(workspace.workspaceId, tasks);
+  await expect(
+    reopened.update(root, "pause", undefined, undefined, undefined, undefined, promoted.revision),
+  ).rejects.toThrow("Automatic advancement changed.");
+  await expect(reopened.update(root, "pause")).resolves.toMatchObject({
+    ...task,
+    status: "paused",
+  });
+});
+
 test("lists only canonical independent settings and unconfirmed topic stops", async (ctx) => {
   const home = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
   ctx.onTestFinished(() => rm(home, { recursive: true, force: true }));
@@ -120,17 +197,28 @@ test("uses the persisted root override when a task binds and clears both keys on
   const restarted = new MainControlAutopilot(home);
   await restarted.load();
   restarted.bindTopics(workspaceId, tasks);
-  expect(restarted.get(root)).toEqual({ ...task, status: "paused", pauseReason: "manual_pause" });
+  expect(restarted.get(root)).toEqual({
+    ...task,
+    status: "paused",
+    pauseReason: "manual_pause",
+    revision: expect.any(Number),
+  });
   expect(restarted.activeLease(task)).toBeUndefined();
   await expect(restarted.update(task, "inherit")).resolves.toEqual({
     ...task,
     status: "active",
     inherited: true,
+    revision: expect.any(Number),
   });
 
   await store.load();
   store.bindTopics(workspaceId, tasks);
-  expect(store.get(root)).toEqual({ ...task, status: "active", inherited: true });
+  expect(store.get(root)).toEqual({
+    ...task,
+    status: "active",
+    inherited: true,
+    revision: expect.any(Number),
+  });
 });
 
 test.each(["pause-first", "gate-first"])(

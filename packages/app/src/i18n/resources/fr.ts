@@ -5,7 +5,38 @@ import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const fr: TranslationResources = {
-  topicWorkbench: topicWorkbench["fr"],
+  topicWorkbench: {
+    ...topicWorkbench["fr"],
+    header: {
+      ...topicWorkbench["fr"].header,
+      actionLoadFailed: "Impossible de charger les demandes en attente.",
+      actionPending: "À traiter : {{count}}",
+      actionPendingPartial: "{{count}}+ à traiter (liste chargée partiellement)",
+      actionPendingTruncated: "Les résultats d’autorisation peuvent être incomplets.",
+    },
+    control: {
+      ...topicWorkbench["fr"].control,
+      originalPermissionUnavailable:
+        "Cette demande n’est plus en attente d’approbation ou n’est pas accessible.",
+      openUnlocatedPermission: "Ouvrir la demande {{request}} · {{agent}} @ {{host}}",
+    },
+    directory: {
+      ...topicWorkbench["fr"].directory,
+      permissionTag: "Autorisation",
+    },
+    topicStream: {
+      ...topicWorkbench["fr"].topicStream,
+      modeTopics: "Flux de sujets",
+      modeTimeline: "Chronologie complète",
+      unreadOnly: "Uniquement les sujets non lus",
+      markAllRead: "Tout marquer comme lu",
+      decisionNeedsInputBadge: "Votre décision est requise",
+      modeTopicsShort: "Sujets",
+      modeTimelineShort: "Chronologie",
+      modeUnreadTopics: "Sujets non lus",
+      topicActions: "Actions du sujet",
+    },
+  },
   mainControlAuxiliary: {
     model: "Identifiant du modèle de l’API OpenAI",
     modelHint:
@@ -23,9 +54,19 @@ export const fr: TranslationResources = {
     hideEvidence: "Masquer le passage source",
   },
   mainControlAutopilot: {
+    settings: "Progression automatique",
+    workspaceActive: "Progression automatique active dans l’espace",
+    independentTopics: "Sujets indépendants",
+    readOnly: "Progression automatique en lecture seule",
+    oldHost: "Mettez à jour l’hôte pour activer la progression automatique",
+    authorizationUnlocated: "Consultez l’autorisation dans la conversation d’origine.",
+    pauseTopic: "Mettre le sujet en pause : {{title}}",
+    retryPauseTopic: "Réessayer la mise en pause : {{title}}",
     accessDenied: "Vous n’avez pas l’autorisation de gérer la progression automatique.",
     prepare: "Préparer le contrôle principal",
-    topicStops: "Sujets à arrêter ({{count}})",
+    topicStops: "À arrêter ({{count}})",
+    topicStopsUnknown: "Liste des sujets à arrêter indisponible",
+    viewPermission: "Voir",
     untitledTopic: "Sujet sans titre {{number}}",
     workspaceNotTopic: "Cet espace de travail n’est pas configuré en tant que sujet.",
     mainControlUnavailable: "Le contrôle principal est actuellement indisponible.",

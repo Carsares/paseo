@@ -3639,6 +3639,7 @@ const MainControlAutopilotUnavailableReasonSchema = z.enum([
 
 export const MainControlAutopilotStateSchema = MainControlAutopilotScopeSchema.extend({
   status: z.enum(["off", "active", "paused"]),
+  revision: z.number().int().nonnegative().optional(),
   pauseReason: MainControlAutopilotPauseReasonSchema.optional(),
   inherited: z.boolean().optional(),
   requestedTopicKey: MainControlAutopilotScopeSchema.shape.topicKey,
@@ -3668,6 +3669,7 @@ export const MainControlUpdateAutopilotRequestSchema = MainControlAutopilotScope
   type: z.literal("main_control.update_autopilot.request"),
   requestId: z.string(),
   action: MainControlAutopilotActionSchema,
+  expectedRevision: z.number().int().nonnegative().optional(),
 });
 const MainControlAutopilotResultSchema = z.object({
   requestId: z.string(),
@@ -5978,6 +5980,7 @@ export const ServerInfoStatusPayloadSchema = z
         workspaceTodos: z.boolean().optional(),
         // COMPAT(workspaceButlerV1): added in v0.18.0, remove gate after 2027-06-01.
         mainControlAutopilot: z.boolean().optional(),
+        mainControlAutopilotRevision: z.boolean().optional(),
         workspaceButlerV1: z.boolean().optional(),
         workspaceTopicAnchorEvents: z.boolean().optional(),
         workspaceTopicReplyRetry: z.boolean().optional(),

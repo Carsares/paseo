@@ -68,6 +68,8 @@ interface SplitContainerProps {
   layout: WorkspaceLayout;
   /** The full workspace header: title, project row and workspace actions. */
   renderMainHeader?: () => ReactNode;
+  focusModeHeaderActions?: ReactNode;
+  topicViewMainAgentId?: string | null;
   /**
    * The compact workspace header. With one presented pane it carries that pane's tab switcher in
    * place of its tab rail; above a split it carries workspace controls only.
@@ -191,6 +193,8 @@ export function SplitContainer({
   focusModeEnabled,
   onExitFocusMode,
   renderMainHeader,
+  focusModeHeaderActions,
+  topicViewMainAgentId,
   renderCompactHeader,
 }: SplitContainerProps) {
   const inheritedWindowChromeCorners = useWindowChromeCorners();
@@ -230,8 +234,14 @@ export function SplitContainer({
       : inheritedWindowChromeCorners;
   const mainColumnStyle = styles.mainColumn;
   const renderRoot = useMemo(() => wrapRootPaneForStableMount(splitRoot.root), [splitRoot.root]);
-  const panesShareWorkspaceHeader = hasMultipleVisiblePanes(splitRoot.root);
-  const rendersSharedHeader = panesShareWorkspaceHeader;
+  const focusPanePresented =
+    focusModeEnabled === true &&
+    splitRoot.root.kind === "pane" &&
+    splitRoot.root.pane.id === layout.focusedPaneId &&
+    splitRoot.root.pane.hidden !== true;
+  const visiblePanes = collectAllPanes(splitRoot.root).filter((pane) => !pane.hidden);
+  const rendersSharedHeader = !focusPanePresented && visiblePanes.length !== 1;
+  const rendersFallbackStrip = splitRoot.usesFallbackStrip && !renderMainHeader;
   const sharedCompactHeader = useMemo(
     () =>
       rendersSharedHeader ? (
@@ -252,7 +262,7 @@ export function SplitContainer({
                 {renderMainHeader?.()}
               </AdaptiveWorkspaceChrome>
             ) : null}
-            {splitRoot.usesFallbackStrip && <WindowChromeSafeArea placement="below" />}
+            {rendersFallbackStrip && <WindowChromeSafeArea placement="below" />}
             {renderRoot ? (
               <SplitNodeView
                 node={renderRoot}
@@ -288,17 +298,17 @@ export function SplitContainer({
                 dropPreview={dropPreview}
                 tabDropPreview={tabDropPreview}
                 windowChromeCorners={
-                  splitRoot.usesFallbackStrip || panesShareWorkspaceHeader
-                    ? "none"
-                    : windowChromeCorners
+                  rendersFallbackStrip || rendersSharedHeader ? "none" : windowChromeCorners
                 }
-                ownsWorkspaceHeader={!panesShareWorkspaceHeader}
+                ownsWorkspaceHeader={!rendersSharedHeader && !focusPanePresented}
                 maximizedPaneId={maximizedPaneId}
                 workspaceHasMultiplePanes={workspaceHasMultiplePanes}
                 onTogglePaneMaximized={handleTogglePaneMaximized}
                 focusModeEnabled={focusModeEnabled}
                 onExitFocusMode={onExitFocusMode}
                 renderMainHeader={renderMainHeader}
+                focusModeHeaderActions={focusPanePresented ? focusModeHeaderActions : undefined}
+                topicViewMainAgentId={topicViewMainAgentId}
                 renderCompactHeader={renderCompactHeader}
               />
             ) : null}
@@ -485,6 +495,8 @@ function SplitNodeView({
   onExitFocusMode,
   ownsWorkspaceHeader,
   renderMainHeader,
+  focusModeHeaderActions,
+  topicViewMainAgentId,
   renderCompactHeader,
 }: SplitNodeViewProps) {
   const [groupContainerSize, setGroupContainerSize] = useState(0);
@@ -576,8 +588,10 @@ function SplitNodeView({
             onTogglePaneMaximized={onTogglePaneMaximized}
             focusModeEnabled={focusModeEnabled}
             onExitFocusMode={onExitFocusMode}
-            ownsWorkspaceHeader={ownsWorkspaceHeader}
+            ownsWorkspaceHeader={ownsWorkspaceHeader && !node.pane.hidden}
             renderMainHeader={renderMainHeader}
+            focusModeHeaderActions={focusModeHeaderActions}
+            topicViewMainAgentId={topicViewMainAgentId}
             renderCompactHeader={renderCompactHeader}
           />
         </WindowChromeRegion>
@@ -646,6 +660,8 @@ function SplitNodeView({
               onExitFocusMode={onExitFocusMode}
               ownsWorkspaceHeader={ownsWorkspaceHeader}
               renderMainHeader={renderMainHeader}
+              focusModeHeaderActions={focusModeHeaderActions}
+              topicViewMainAgentId={topicViewMainAgentId}
               renderCompactHeader={renderCompactHeader}
             />
           </SplitGroupChild>
@@ -707,6 +723,8 @@ const SplitPaneView = memo(function SplitPaneView({
   onExitFocusMode,
   ownsWorkspaceHeader,
   renderMainHeader,
+  focusModeHeaderActions,
+  topicViewMainAgentId,
   renderCompactHeader,
 }: SplitPaneViewProps) {
   recordRenderProfileReasons(`SplitPaneView:${pane.id}`, ["render"]);
@@ -869,7 +887,9 @@ const SplitPaneView = memo(function SplitPaneView({
       >
         <AdaptiveWorkspaceChrome compactHeader={compactHeader}>
           {ownsWorkspaceHeader ? renderMainHeader?.() : null}
-          <WindowChromeRegion corners={focusModeEnabled ? "both" : "none"}>
+          <WindowChromeRegion
+            corners={focusModeEnabled && isFocused && !ownsWorkspaceHeader ? "both" : "none"}
+          >
             <WindowChromeSafeArea placement="inline" style={styles.paneTabs}>
               <TitlebarDragRegion />
               <WorkspaceDesktopTabsRow
@@ -902,6 +922,10 @@ const SplitPaneView = memo(function SplitPaneView({
                 onTogglePaneMaximized={handleTogglePaneMaximized}
                 onSplitRight={handleSplitRight}
                 onSplitDown={handleSplitDown}
+                topicViewMainAgentId={topicViewMainAgentId}
+                focusModeHeaderActions={
+                  focusModeEnabled && isFocused ? focusModeHeaderActions : undefined
+                }
                 focusModeEnabled={Boolean(focusModeEnabled)}
                 onExitFocusMode={onExitFocusMode}
               />

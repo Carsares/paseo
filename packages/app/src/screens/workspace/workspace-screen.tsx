@@ -44,6 +44,7 @@ import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { getOpenAgentTabLabel, isMainControlAgent } from "@getpaseo/protocol/agent-labels";
 import {
   createContext,
+  createElement,
   memo,
   useCallback,
   useContext,
@@ -72,6 +73,13 @@ import { ScreenHeader } from "@/components/headers/screen-header";
 import { MenuHeader } from "@/components/headers/menu-header";
 import { FloatingHeaderLayout } from "@/components/floating-header";
 import { StreamTopOverlayProvider, supportsStreamTopOverlay } from "@/agent-stream/top-overlay";
+import { TopicStreamModeControl } from "@/agent-stream/topic-card/topic-stream-mode-control";
+import {
+  WorkspaceAutopilotProvider,
+  WorkspaceAutopilotStatus,
+} from "@/panels/main-control-autopilot";
+import { WorkspaceAutopilotAuthorization } from "./workspace-autopilot-authorization";
+import type { WorkspaceNavigationOwner } from "@/stores/navigation-active-workspace-store";
 import {
   CompactWorkspaceHeader,
   MobileWorkspaceTabSwitcher,
@@ -86,7 +94,7 @@ import { SplitContainer } from "@/components/split-container";
 import { RetainedPanel } from "@/components/retained-panel";
 import { WorkspaceActions } from "@/git/workspace-actions";
 import { WorkspaceOpenInEditorButton } from "@/workspace/open-in-editor/button";
-import { WorkspaceScriptsButton, useWorkspaceScriptActions } from "@/screens/workspace/scripts";
+import { useWorkspaceScriptActions } from "@/screens/workspace/scripts";
 import { ImportSessionSheet } from "@/components/import-session-sheet";
 import { useNavigateToImportedAgent } from "@/hooks/use-import-session";
 import { useToast } from "@/contexts/toast-context";
@@ -342,6 +350,7 @@ interface WorkspaceScreenProps {
   serverId: string;
   workspaceId: string;
   isRouteFocused?: boolean;
+  navigationFocus: WorkspaceNavigationOwner;
 }
 
 type WorkspaceScreenContentProps = WorkspaceScreenProps & {
@@ -488,6 +497,7 @@ export const WorkspaceScreen = memo(function WorkspaceScreen({
   serverId,
   workspaceId,
   isRouteFocused,
+  navigationFocus,
 }: WorkspaceScreenProps) {
   // Every reader of the panel registry renders inside the workspace screen, so it registers the
   // panels before any of them renders. A reader importing the registration instead would import
@@ -505,6 +515,7 @@ export const WorkspaceScreen = memo(function WorkspaceScreen({
       serverId={serverId}
       workspaceId={workspaceId}
       isRouteFocused={isRouteFocused ?? navigationFocused}
+      navigationFocus={navigationFocus}
     />
   );
 });
@@ -542,14 +553,12 @@ export function WorkspaceHeaderTitleBar({
   subtitle,
   isSubtitleDistinct,
   normalizedServerId,
-  menu,
 }: {
   isLoading: boolean;
   title: string;
   subtitle: string;
   isSubtitleDistinct: boolean;
   normalizedServerId: string;
-  menu?: ReactNode;
 }) {
   return (
     <View style={styles.headerTitleContainer}>
@@ -567,7 +576,6 @@ export function WorkspaceHeaderTitleBar({
           />
         </View>
       )}
-      {menu ? <View style={styles.compactHeaderMenuCluster}>{menu}</View> : null}
     </View>
   );
 }
@@ -1138,11 +1146,28 @@ function resolveCompactHeaderLayout(input: {
   return { header: input.header, floating: floatsHeaderOverContent(input.activeTab) };
 }
 
-function shouldShowWorkspaceScreenHeader(input: {
-  isFocusModeEnabled: boolean;
-  isMobile: boolean;
-}): boolean {
-  return !input.isFocusModeEnabled || input.isMobile;
+function resolveWorkspaceHeaderScope(
+  isRouteFocused: boolean,
+  isTopicWorkspace: boolean,
+  supportsTopicWorkbench: boolean,
+  mainAgentId: string | null,
+) {
+  return {
+    autopilotEnabled: isRouteFocused && isTopicWorkspace,
+    topicViewMainAgentId: isTopicWorkspace && supportsTopicWorkbench ? mainAgentId : null,
+  };
+}
+
+function renderFallbackWorkspaceHeader(
+  renderHeader: () => ReactNode,
+  rendersTabs: boolean,
+  focusMode: boolean,
+) {
+  return rendersTabs && focusMode ? null : renderHeader();
+}
+
+function focusHeaderActions(enabled: boolean, actions: ReactNode) {
+  return enabled ? actions : undefined;
 }
 
 /**
@@ -1295,10 +1320,59 @@ function DesktopCenterColumnChrome({
   );
 }
 
+function useWorkspaceAutopilotAuthorization({
+  isRouteFocused,
+  serverId,
+  workspaceId,
+  mainAgentId,
+  persistenceKey,
+  lastMainPaneId,
+  navigationFocus,
+}: {
+  isRouteFocused: boolean;
+  serverId: string;
+  workspaceId: string;
+  mainAgentId: string | null;
+  persistenceKey: string | null;
+  lastMainPaneId: string | null;
+  navigationFocus: WorkspaceNavigationOwner;
+}) {
+  const [authorization, setAuthorization] = useState<{ topicKey?: string } | null>(null);
+  const closeAutopilotAuthorization = useCallback(() => setAuthorization(null), []);
+  const openAutopilotPermission = useStableEvent((topicKey?: string) => {
+    if (isRouteFocused) setAuthorization({ topicKey });
+  });
+  useEffect(() => {
+    if (!isRouteFocused) closeAutopilotAuthorization();
+  }, [closeAutopilotAuthorization, isRouteFocused]);
+  const revealMainAgent = useStableEvent((agentId: string) => {
+    if (!isRouteFocused || !persistenceKey || agentId !== mainAgentId) return false;
+    revealWorkspaceConversation(persistenceKey, agentId, lastMainPaneId);
+    return true;
+  });
+  return {
+    openAutopilotPermission,
+    revealMainAgent,
+    authorizationList:
+      isRouteFocused && authorization ? (
+        <WorkspaceAutopilotAuthorization
+          serverId={serverId}
+          workspaceId={workspaceId}
+          mainAgentId={mainAgentId}
+          topicKey={authorization.topicKey}
+          navigationFocus={navigationFocus}
+          close={closeAutopilotAuthorization}
+          revealMainAgent={revealMainAgent}
+        />
+      ) : null,
+  };
+}
+
 function WorkspaceScreenContent({
   serverId,
   workspaceId,
   isRouteFocused,
+  navigationFocus,
 }: WorkspaceScreenContentProps) {
   const { t, i18n } = useTranslation();
   const hierarchyLabels = useMemo(
@@ -1644,6 +1718,12 @@ function WorkspaceScreenContent({
   });
   const isTopicWorkspace = Boolean(topicWorkspace?.topic);
   const supportsTopicWorkbench = useHostFeature(normalizedServerId, "topicWorkbenchV1");
+  const { autopilotEnabled, topicViewMainAgentId } = resolveWorkspaceHeaderScope(
+    isRouteFocused,
+    isTopicWorkspace,
+    supportsTopicWorkbench,
+    mainAgentId,
+  );
   const { onUpgradeToTopic, dialog: topicUpgradeDialog } = useWorkspaceTopicUpgrade({
     client,
     isRouteFocused,
@@ -3664,6 +3744,16 @@ function WorkspaceScreenContent({
     if (!mainAgentId || !persistenceKey) return;
     revealWorkspaceConversation(persistenceKey, mainAgentId, lastMainPaneId);
   });
+  const { authorizationList, openAutopilotPermission, revealMainAgent } =
+    useWorkspaceAutopilotAuthorization({
+      isRouteFocused,
+      serverId: normalizedServerId,
+      workspaceId: normalizedWorkspaceId,
+      mainAgentId,
+      persistenceKey,
+      lastMainPaneId,
+      navigationFocus,
+    });
   const isSpecialistTab = useCallback(
     (tab: WorkspaceTabDescriptor | null) =>
       isTopicWorkspace &&
@@ -3919,20 +4009,10 @@ function WorkspaceScreenContent({
     expanded: isExplorerSidebarShowing,
     onToggle: handleToggleExplorerSidebar,
   });
-  const headerRight = useMemo(
+  const headerDirectActions = useMemo(
     () => (
       <View style={styles.headerRight}>
         <PluginHeaderButtons serverId={normalizedServerId} workspaceId={normalizedWorkspaceId} />
-        {workspaceDescriptor && workspaceDescriptor.scripts.length > 0 ? (
-          <WorkspaceScriptsButton
-            actions={scriptActions}
-            scripts={workspaceDescriptor.scripts}
-            liveTerminalIds={liveTerminalIds}
-            onViewTerminal={handleViewScriptTerminal}
-            onOpenUrlInBrowserTab={handleOpenUrlInBrowserTab}
-            hideLabels
-          />
-        ) : null}
         {workspaceDirectory ? (
           <WorkspaceOpenInEditorButton
             serverId={normalizedServerId}
@@ -3943,10 +4023,7 @@ function WorkspaceScreenContent({
           />
         ) : null}
         {workspaceDirectory ? (
-          <>
-            <WorkspaceActions serverId={normalizedServerId} cwd={workspaceDirectory} />
-            {workspaceActionsInBar ? null : explorerControls.headerAction}
-          </>
+          <WorkspaceActions serverId={normalizedServerId} cwd={workspaceDirectory} />
         ) : null}
       </View>
     ),
@@ -3956,19 +4033,9 @@ function WorkspaceScreenContent({
       normalizedWorkspaceId,
       workspaceDirectory,
       activeFileLocation,
-      liveTerminalIds,
-      scriptActions,
-      handleViewScriptTerminal,
-      handleOpenUrlInBrowserTab,
-      explorerControls.headerAction,
-      workspaceActionsInBar,
     ],
   );
 
-  const showScreenHeader = useMemo(
-    () => shouldShowWorkspaceScreenHeader({ isFocusModeEnabled, isMobile }),
-    [isFocusModeEnabled, isMobile],
-  );
   const createTerminalDisabled = useMemo(
     () => createTerminalMutation.isPending || pendingTerminalCreateInput !== null,
     [createTerminalMutation.isPending, pendingTerminalCreateInput],
@@ -4012,6 +4079,15 @@ function WorkspaceScreenContent({
       onCopyBranchName: handleCopyBranchName,
       onOpenSetupTab: handleOpenSetupTab,
       onUpgradeToTopic,
+      todos:
+        isRouteFocused && normalizedWorkspaceId
+          ? {
+              serverId: normalizedServerId,
+              workspaceId: normalizedWorkspaceId,
+              mainAgentId,
+              onRevealMainAgent: revealMainAgent,
+            }
+          : undefined,
     }),
     [
       currentBranchName,
@@ -4023,6 +4099,11 @@ function WorkspaceScreenContent({
       handleCopyBranchName,
       handleOpenSetupTab,
       onUpgradeToTopic,
+      isRouteFocused,
+      normalizedServerId,
+      normalizedWorkspaceId,
+      mainAgentId,
+      revealMainAgent,
     ],
   );
   const compactHeaderScripts = useMemo(
@@ -4041,12 +4122,34 @@ function WorkspaceScreenContent({
       handleOpenUrlInBrowserTab,
     ],
   );
-  const desktopHeaderMenu = useMemo(
-    () => (workspaceActionsInBar ? null : <WorkspaceHeaderMenuDesktop {...headerMenuActions} />),
-    [headerMenuActions, workspaceActionsInBar],
+  const menuPluginScope = useMemo(
+    () => ({ serverId: normalizedServerId, workspaceId: normalizedWorkspaceId }),
+    [normalizedServerId, normalizedWorkspaceId],
+  );
+  const compactWorkspaceStatus = useMemo(() => <WorkspaceAutopilotStatus compact />, []);
+  const desktopWorkspaceActions = useMemo(
+    () => (
+      <View style={styles.headerRight}>
+        <WorkspaceAutopilotStatus />
+        {headerDirectActions}
+        <WorkspaceHeaderMenuDesktop
+          {...headerMenuActions}
+          scripts={compactHeaderScripts}
+          pluginScope={menuPluginScope}
+        />
+        {workspaceActionsInBar ? null : explorerControls.headerAction}
+      </View>
+    ),
+    [
+      compactHeaderScripts,
+      explorerControls.headerAction,
+      headerDirectActions,
+      headerMenuActions,
+      menuPluginScope,
+      workspaceActionsInBar,
+    ],
   );
   const renderWorkspaceScreenHeader = useCallback(() => {
-    if (!showScreenHeader) return null;
     const left = (
       <>
         <SidebarMenuToggle />
@@ -4056,32 +4159,38 @@ function WorkspaceScreenContent({
           subtitle={workspaceHeaderSubtitle}
           isSubtitleDistinct={isWorkspaceHeaderSubtitleDistinct}
           normalizedServerId={normalizedServerId}
-          menu={desktopHeaderMenu}
         />
       </>
     );
-    return <ScreenHeader left={left} right={headerRight} />;
+    return (
+      <ScreenHeader
+        left={left}
+        right={desktopWorkspaceActions}
+        rowHeight={36}
+        testID="workspace-screen-header"
+      />
+    );
   }, [
-    desktopHeaderMenu,
-    headerRight,
+    desktopWorkspaceActions,
     isWorkspaceHeaderLoading,
     isWorkspaceHeaderSubtitleDistinct,
     normalizedServerId,
-    showScreenHeader,
     workspaceHeaderSubtitle,
     workspaceHeaderTitle,
   ]);
   const renderWorkspaceTabSwitcher = useCallback(
-    ({
-      tabs: headerTabs,
-      activeTabKey: headerActiveTabKey,
-      actions,
-    }: WorkspaceCompactHeaderTabs) => {
+    (
+      { tabs: headerTabs, activeTabKey: headerActiveTabKey, actions }: WorkspaceCompactHeaderTabs,
+      titleContent?: ReactNode,
+      titleLabel?: string,
+    ) => {
       return (
         <MobileWorkspaceTabSwitcher
           paneId={actions.pane?.id}
           tabs={headerTabs}
           activeTabKey={headerActiveTabKey}
+          compactTitle={titleContent}
+          titleLabel={titleLabel}
           normalizedServerId={normalizedServerId}
           normalizedWorkspaceId={normalizedWorkspaceId}
           onSelectSwitcherTab={handleSelectSwitcherTab}
@@ -4140,6 +4249,25 @@ function WorkspaceScreenContent({
   const renderCompactWorkspaceHeader = useCallback(
     (paneTabs: WorkspaceCompactHeaderTabs | null, actionsOnly = false) => {
       const tabSwitcher = paneTabs ? renderWorkspaceTabSwitcher(paneTabs) : null;
+      const tab = paneTabs?.tabs.find((item) => item.key === paneTabs.activeTabKey);
+      const modeMainAgent =
+        tab?.target.kind === "agent" && tab.target.agentId === topicViewMainAgentId
+          ? topicViewMainAgentId
+          : null;
+      const modeControl = modeMainAgent
+        ? createElement(TopicStreamModeControl, {
+            serverId: normalizedServerId,
+            workspaceId: normalizedWorkspaceId,
+            agentId: modeMainAgent,
+            compact: true,
+            narrow: true,
+          })
+        : null;
+      function renderTitleSwitcher(titleContent: ReactNode) {
+        return paneTabs
+          ? renderWorkspaceTabSwitcher(paneTabs, titleContent, workspaceHeaderTitle)
+          : null;
+      }
       return (
         <CompactWorkspaceHeader
           headerVariant={actionsOnly ? "full" : "compact"}
@@ -4154,25 +4282,31 @@ function WorkspaceScreenContent({
           isSubtitleDistinct={isWorkspaceHeaderSubtitleDistinct}
           serverId={normalizedServerId}
           compactConflictAction={compactConflictAction}
+          modeControl={modeControl}
+          workspaceStatus={compactWorkspaceStatus}
+          renderTitleSwitcher={paneTabs ? renderTitleSwitcher : undefined}
         >
-          <WorkspaceHeaderMenuMobile
-            {...headerMenuActions}
-            pane={paneTabs?.actions.pane}
-            onExitFocusMode={isFocusModeEnabled ? toggleFocusMode : undefined}
-            normalizedServerId={normalizedServerId}
-            normalizedWorkspaceId={normalizedWorkspaceId}
-            scripts={compactHeaderScripts}
-            showCreateBrowserTab={showCreateBrowserTab}
-            createTerminalDisabled={createTerminalDisabled}
-            onCreateTerminalWithProfile={handleCreateTerminalWithProfile}
-            onCreateBrowser={handleCreateBrowserTab}
-          />
+          {!actionsOnly ? (
+            <WorkspaceHeaderMenuMobile
+              {...headerMenuActions}
+              pane={paneTabs?.actions.pane}
+              onExitFocusMode={isFocusModeEnabled ? toggleFocusMode : undefined}
+              normalizedServerId={normalizedServerId}
+              normalizedWorkspaceId={normalizedWorkspaceId}
+              scripts={compactHeaderScripts}
+              showCreateBrowserTab={showCreateBrowserTab}
+              createTerminalDisabled={createTerminalDisabled}
+              onCreateTerminalWithProfile={handleCreateTerminalWithProfile}
+              onCreateBrowser={handleCreateBrowserTab}
+            />
+          ) : null}
         </CompactWorkspaceHeader>
       );
     },
     [
       compactConflictAction,
       compactHeaderScripts,
+      compactWorkspaceStatus,
       createTerminalDisabled,
       explorerControls.compactAction,
       explorerControls.inDesktopTitlebar,
@@ -4189,6 +4323,7 @@ function WorkspaceScreenContent({
       renderWorkspaceTabSwitcher,
       showCreateBrowserTab,
       toggleFocusMode,
+      topicViewMainAgentId,
       workspaceHeaderSubtitle,
       workspaceHeaderTitle,
     ],
@@ -4226,6 +4361,8 @@ function WorkspaceScreenContent({
         layout={workspaceLayout}
         renderMainHeader={renderWorkspaceScreenHeader}
         renderCompactHeader={renderCompactWorkspaceHeader}
+        focusModeHeaderActions={desktopWorkspaceActions}
+        topicViewMainAgentId={topicViewMainAgentId}
         focusModeEnabled={desktopFocusModeEnabled}
         onExitFocusMode={toggleFocusMode}
         workspaceKey={persistenceKey}
@@ -4264,6 +4401,8 @@ function WorkspaceScreenContent({
     workspaceLayout,
     renderWorkspaceScreenHeader,
     renderCompactWorkspaceHeader,
+    desktopWorkspaceActions,
+    topicViewMainAgentId,
     persistenceKey,
     desktopFocusModeEnabled,
     toggleFocusMode,
@@ -4332,7 +4471,7 @@ function WorkspaceScreenContent({
     createNewTab: createFallbackTab,
   });
   const compactHeaderLayout = resolveCompactHeaderLayout({
-    header: compactWorkspaceHeader,
+    header: centerColumnCompactHeader,
     activeTab: activeTabDescriptor,
     composerFullscreen: useComposerTabFullscreen(workspacePanelKey, activeTabId),
   });
@@ -4382,7 +4521,11 @@ function WorkspaceScreenContent({
       {rendersDesktopSplitContent ? null : (
         <AdaptiveWorkspaceChrome compactHeader={centerColumnCompactHeader}>
           {fullWorkspaceActions}
-          {renderWorkspaceScreenHeader()}
+          {renderFallbackWorkspaceHeader(
+            renderWorkspaceScreenHeader,
+            shouldRenderDesktopPaneFallback,
+            desktopFocusModeEnabled,
+          )}
 
           {shouldRenderDesktopPaneFallback ? (
             <NewTabLauncherProvider value={newTabLauncher}>
@@ -4409,6 +4552,11 @@ function WorkspaceScreenContent({
                 onReorderTabs={handleReorderTabsInFocusedPane}
                 focusModeEnabled={desktopFocusModeEnabled}
                 onExitFocusMode={toggleFocusMode}
+                focusModeHeaderActions={focusHeaderActions(
+                  desktopFocusModeEnabled,
+                  desktopWorkspaceActions,
+                )}
+                topicViewMainAgentId={topicViewMainAgentId}
               />
             </NewTabLauncherProvider>
           ) : null}
@@ -4608,7 +4756,16 @@ function WorkspaceScreenContent({
       openMarkdownPath={openMarkdownPath}
       toast={toast}
     >
-      {renderedWorkspaceScreen}
+      <WorkspaceAutopilotProvider
+        serverId={normalizedServerId}
+        workspaceId={normalizedWorkspaceId}
+        mainAgentId={mainAgentId}
+        enabled={autopilotEnabled}
+        onViewPermission={openAutopilotPermission}
+      >
+        {renderedWorkspaceScreen}
+        {authorizationList}
+      </WorkspaceAutopilotProvider>
     </WorkspaceShellProviders>
   );
   return (
@@ -4705,15 +4862,6 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     gap: {
       xs: theme.spacing[1],
-      md: theme.spacing[2],
-    },
-  },
-  compactHeaderMenuCluster: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexShrink: 0,
-    gap: {
-      xs: 0,
       md: theme.spacing[2],
     },
   },

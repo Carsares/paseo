@@ -2,7 +2,15 @@ import { revealWorkspaceTab } from "@/workspace-tabs/navigation";
 import { usePanelStore } from "@/stores/panel-store";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useLocalSearchParams, usePathname } from "expo-router";
-import { useEffect, useSyncExternalStore } from "react";
+import type { NavigationContainerRefWithCurrent } from "expo-router/react-navigation";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useSyncExternalStore,
+} from "react";
 import {
   createLastWorkspaceSelectionStore,
   LAST_WORKSPACE_SELECTION_STORAGE_KEY,
@@ -15,14 +23,20 @@ import {
   parseActiveWorkspaceSelection,
   type NavigateToWorkspaceDeps,
   type NavigateToWorkspaceInput,
+  type WorkspaceNavigationFocus,
+  type WorkspaceNavigationOwner,
 } from "./navigation";
 import { useSessionStore } from "@/stores/session-store";
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
 import { stripHostWorkspaceRouteEchoSearchFromBrowserUrlAfterCommit } from "@/utils/host-route-browser";
-import { navigateToHostWorkspaceRoute } from "@/navigation/workspace-route-navigation";
+import {
+  getFocusedWorkspaceSelection,
+  navigateToHostWorkspaceRoute,
+  registerWorkspaceRouteNavigationRef,
+} from "@/navigation/workspace-route-navigation";
 
 export type { ActiveWorkspaceSelection } from "@/stores/last-workspace-selection";
-export type { NavigateToWorkspaceInput } from "./navigation";
+export type { NavigateToWorkspaceInput, WorkspaceNavigationOwner } from "./navigation";
 
 const lastWorkspaceSelectionStorage: LastWorkspaceSelectionStorage = {
   read: () => AsyncStorage.getItem(LAST_WORKSPACE_SELECTION_STORAGE_KEY),
@@ -93,6 +107,54 @@ export function useActiveWorkspaceSelection(): ActiveWorkspaceSelection | null {
     lastWorkspaceSelectionStore.remember({ serverId, workspaceId });
   }, [serverId, workspaceId]);
   return selection;
+}
+
+export const WorkspaceNavigationOwnerContext = createContext<WorkspaceNavigationOwner | null>(null);
+
+export function useWorkspaceNavigationFocus(): WorkspaceNavigationOwner {
+  const owner = useContext(WorkspaceNavigationOwnerContext);
+  if (!owner) throw new Error("Workspace navigation requires a root navigation owner");
+  return owner;
+}
+
+export function useRootWorkspaceNavigationOwner(
+  navigation: NavigationContainerRefWithCurrent<ReactNavigation.RootParamList>,
+): WorkspaceNavigationOwner {
+  const focus = useMemo<WorkspaceNavigationFocus>(
+    () => ({
+      getSelection: getFocusedWorkspaceSelection,
+      subscribe: (listener) => navigation.addListener("state", listener),
+    }),
+    [navigation],
+  );
+  const owner = useWorkspaceNavigationOwner(focus);
+  useEffect(() => registerWorkspaceRouteNavigationRef(navigation), [navigation]);
+  return owner;
+}
+
+export function useWorkspaceNavigationOwner(
+  focus: WorkspaceNavigationFocus,
+): WorkspaceNavigationOwner {
+  const owner = useMemo(() => createWorkspaceNavigationOwner(focus), [focus]);
+  useLayoutEffect(() => () => owner.dispose(), [owner]);
+  return owner;
+}
+
+export function createWorkspaceNavigationOwner(
+  focus: WorkspaceNavigationFocus,
+): WorkspaceNavigationOwner & { dispose(): void } {
+  const listeners = new Set<() => void>();
+  return {
+    ...focus,
+    onDispose(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    dispose() {
+      for (const listener of listeners) listener();
+      listeners.clear();
+    },
+  };
 }
 
 export function useLastWorkspaceSelection(): ActiveWorkspaceSelection | null {
