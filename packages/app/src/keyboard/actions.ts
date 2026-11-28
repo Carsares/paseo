@@ -18,6 +18,8 @@ export type MessageInputKeyboardActionKind =
   | "model-toggle"
   | "effort-cycle";
 
+export type ComposerEditorShortcut = "paste-inline" | "recall-queued";
+
 export type KeyboardActionId =
   | "agent.interrupt"
   | "agent.new"

@@ -1,14 +1,84 @@
 /** @vitest-environment jsdom */
+import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { buildInlineTopicBurstScope } from "@/agent-stream/topic-card/submit-topic-reply";
 import { collectRetainedAttachmentIds } from "@/attachments/gc-retention";
 import { createQuoteAttachment } from "@/attachments/quote";
 import { buildComposerBurstPayload } from "@/composer/attachments/submit";
 import { agentBurstScope } from "@/composer/submit";
 import { buildTopicAgentKey, buildTopicReplyDraftKey } from "@/stores/topic-stream-view-store";
-import { buildBurstPayload, hasAgentBurstDraft, useBurstDraft } from "./model";
+import {
+  buildBurstPayload,
+  createBurstTextStash,
+  hasAgentBurstDraft,
+  useBurstDraft,
+} from "./model";
+
+describe("single text stash", () => {
+  async function localStash() {
+    const directory = await mkdtemp(join(tmpdir(), "paseo-stash-test-"));
+    onTestFinished(() => rm(directory, { recursive: true, force: true }));
+    const storage = {
+      getItem: async (key: string) => {
+        try {
+          return await readFile(join(directory, encodeURIComponent(key)), "utf8");
+        } catch (error) {
+          if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
+          throw error;
+        }
+      },
+      setItem: (key: string, value: string) =>
+        writeFile(join(directory, encodeURIComponent(key)), value),
+      removeItem: (key: string) => unlink(join(directory, encodeURIComponent(key))),
+    };
+    return { storage, stash: createBurstTextStash(storage) };
+  }
+
+  it("round-trips text without overwriting the slot or sharing it across drafts", async () => {
+    const { storage, stash } = await localStash();
+    expect(await stash.write("host-a", "  first draft\n")).toBe("written");
+    expect(await stash.write("host-a", "replacement")).toBe("occupied");
+    expect(await stash.write("host-b", "separate")).toBe("written");
+
+    const reloaded = createBurstTextStash(storage);
+    const restored: string[] = [];
+    await reloaded.load("host-a");
+    expect(reloaded.useSlots.getState().get("host-a")).toBe("  first draft\n");
+    expect(await reloaded.restore("host-a", "  first draft\n", () => false)).toBe("changed");
+    expect(
+      await reloaded.restore("host-a", "  first draft\n", (text) => {
+        restored.push(text);
+        return true;
+      }),
+    ).toBe("written");
+    expect(restored).toEqual(["  first draft\n"]);
+    await reloaded.load("host-a");
+    await reloaded.load("host-b");
+    expect(reloaded.useSlots.getState().get("host-a")).toBeUndefined();
+    expect(reloaded.useSlots.getState().get("host-b")).toBe("separate");
+    await reloaded.restore("host-b", "separate", () => true);
+  });
+
+  it("leaves the slot empty when writing fails and retains it on a failed removal", async () => {
+    const { storage } = await localStash();
+    const failure = async () => {
+      throw new Error("storage unavailable");
+    };
+    const failingWrite = createBurstTextStash({ ...storage, setItem: failure });
+    expect(await failingWrite.write("failed", "keep draft")).toBe("failed");
+    expect(failingWrite.useSlots.getState().get("failed")).toBeUndefined();
+
+    const failingRemove = createBurstTextStash({ ...storage, removeItem: failure });
+    expect(await failingRemove.write("failed", "keep stash")).toBe("written");
+    expect(await failingRemove.restore("failed", "keep stash", () => true)).toBe("failed");
+    expect(failingRemove.useSlots.getState().get("failed")).toBe("keep stash");
+    await storage.removeItem("paseo:composer-stash:failed");
+  });
+});
 
 describe("buildBurstPayload", () => {
   it("keeps attachment references under the part they belong to and in submission order", () => {

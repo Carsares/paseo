@@ -79,6 +79,8 @@ import { useIosHardwareKeyboardSubmit } from "@/hooks/use-ios-hardware-keyboard-
 import { formatShortcut, type ShortcutKey } from "@/utils/format-shortcut";
 import { getShortcutOs } from "@/utils/shortcut-platform";
 import type { MessageInputKeyboardActionKind } from "@/keyboard/actions";
+import { resolveComposerEditorShortcut } from "@/keyboard/keyboard-shortcuts";
+import { isRasterImageFile } from "@/attachments/file-types";
 import { isImeComposingKeyboardEvent } from "@/utils/keyboard-ime";
 import { isNative, isWeb } from "@/constants/platform";
 import { Button } from "@/components/ui/button";
@@ -186,6 +188,10 @@ export interface MessageInputProps {
   onAttachButtonRef?: (node: View | null) => void;
   onAddImages?: (images: ImageAttachment[]) => void;
   onPasteWebImages?: (files: readonly ClipboardImageFile[]) => void;
+  onPasteWebFiles?: (files: File[]) => void;
+  onPasteWebText?: (text: string) => boolean;
+  onRecallQueued?: (input: ComposerInputSnapshot) => boolean;
+  hasPendingAttachmentWork?: () => boolean;
   onPasteImages?: (files: readonly NativePastedFile[]) => void;
   client: DaemonClient | null;
   /** Dictation start gate from host runtime (socket connected + directory ready). */
@@ -263,6 +269,7 @@ type WebTextInputKeyPressEvent = NativeSyntheticEvent<
     ctrlKey?: boolean;
     shiftKey?: boolean;
     altKey?: boolean;
+    code?: string;
     repeat?: boolean;
     // Web-only: present on DOM KeyboardEvent during IME composition (CJK input).
     isComposing?: boolean;
@@ -473,6 +480,7 @@ function SendButtonContent({
 
 interface DesktopKeyPressContext {
   onKeyPressCallback: ((event: ComposerKeyPressEvent) => boolean) | undefined;
+  onRecallQueued: MessageInputProps["onRecallQueued"];
   input: ComposerKeyPressEvent["input"];
   submitOnEnter: boolean;
   sendShortcut: SendShortcut;
@@ -481,6 +489,7 @@ interface DesktopKeyPressContext {
   isSubmitDisabled: boolean;
   isSubmitLoading: boolean;
   disabled: boolean;
+  attachmentWorkPending: boolean;
   burst?: { canStore: boolean; hasTail: boolean };
   handleStoreAction: () => void;
   handleAlternateSendAction: () => void;
@@ -494,6 +503,15 @@ function handleDesktopKeyPressImpl(
   if (isImeComposingKeyboardEvent(event.nativeEvent)) return;
 
   const { key, shiftKey, metaKey, ctrlKey, altKey, repeat } = event.nativeEvent;
+  if (
+    ctx.onRecallQueued &&
+    resolveComposerEditorShortcut(event.nativeEvent, getShortcutOs() === "mac") ===
+      "recall-queued" &&
+    ctx.onRecallQueued(ctx.input)
+  ) {
+    event.preventDefault();
+    return;
+  }
   if (key === "Enter" && repeat && ctx.burst) {
     if (!shiftKey && !altKey) event.preventDefault();
     return;
@@ -527,7 +545,8 @@ function runDesktopEnterAction(event: WebTextInputKeyPressEvent, ctx: DesktopKey
   });
   if (action === null) return;
 
-  if (ctx.burst) event.preventDefault();
+  if (ctx.burst || ctx.attachmentWorkPending) event.preventDefault();
+  if (ctx.attachmentWorkPending) return;
   if (ctx.isSubmitDisabled || ctx.isSubmitLoading || ctx.disabled) return;
   if (!ctx.burst) event.preventDefault();
   if (action === "store") {
@@ -1203,6 +1222,10 @@ interface ResolvedMessageInputProps {
   onAttachButtonRef: ((node: View | null) => void) | undefined;
   onAddImages: ((images: ImageAttachment[]) => void) | undefined;
   onPasteWebImages: MessageInputProps["onPasteWebImages"];
+  onPasteWebFiles: MessageInputProps["onPasteWebFiles"];
+  onPasteWebText: MessageInputProps["onPasteWebText"];
+  onRecallQueued: MessageInputProps["onRecallQueued"];
+  hasPendingAttachmentWork: MessageInputProps["hasPendingAttachmentWork"];
   onPasteImages: ((files: readonly NativePastedFile[]) => void) | undefined;
   client: DaemonClient | null;
   isReadyForDictation: boolean | undefined;
@@ -1254,6 +1277,10 @@ function resolveMessageInputProps(props: MessageInputProps): ResolvedMessageInpu
     onAttachButtonRef: props.onAttachButtonRef,
     onAddImages: props.onAddImages,
     onPasteWebImages: props.onPasteWebImages,
+    onPasteWebFiles: props.onPasteWebFiles,
+    onPasteWebText: props.onPasteWebText,
+    onRecallQueued: props.onRecallQueued,
+    hasPendingAttachmentWork: props.hasPendingAttachmentWork,
     onPasteImages: props.onPasteImages,
     client: props.client,
     isReadyForDictation: props.isReadyForDictation,
@@ -1344,6 +1371,10 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       onAttachButtonRef,
       onAddImages,
       onPasteWebImages,
+      onPasteWebFiles,
+      onPasteWebText,
+      onRecallQueued,
+      hasPendingAttachmentWork,
       onPasteImages,
       client,
       isReadyForDictation,
@@ -1823,6 +1854,50 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       [t, toast],
     );
     const canPaste = !disabled && !readOnly && !isDictating && !isRealtimeVoiceForCurrentAgent;
+    const forceInlinePaste = useRef(false);
+    useLayoutEffect(() => {
+      if (!isWeb || !webTextArea || !canPaste) return;
+      const resetInlinePaste = () => {
+        forceInlinePaste.current = false;
+      };
+      const onKeyDown = (event: KeyboardEvent) => {
+        if (event.repeat) return;
+        forceInlinePaste.current =
+          !isImeComposingKeyboardEvent(event) &&
+          resolveComposerEditorShortcut(event, getShortcutOs() === "mac") === "paste-inline";
+      };
+      const receiveFiles = (event: ClipboardEvent) => {
+        const data = event.clipboardData;
+        if (!data || event.defaultPrevented || event.target !== webTextArea) return;
+        const files = Array.from(data.files).filter((file) => !isRasterImageFile(file));
+        if (!files.length || !onPasteWebFiles) return;
+        onPasteWebFiles(files);
+        // Leave the image listener a chance to consume a mixed clipboard payload.
+        if (!collectImageFilesFromClipboardData(data).length) event.preventDefault();
+      };
+      webTextArea.addEventListener("keydown", onKeyDown, true);
+      webTextArea.addEventListener("keyup", resetInlinePaste);
+      webTextArea.addEventListener("blur", resetInlinePaste);
+      webTextArea.addEventListener("paste", receiveFiles);
+      return () => {
+        resetInlinePaste();
+        webTextArea.removeEventListener("keydown", onKeyDown, true);
+        webTextArea.removeEventListener("keyup", resetInlinePaste);
+        webTextArea.removeEventListener("blur", resetInlinePaste);
+        webTextArea.removeEventListener("paste", receiveFiles);
+      };
+    }, [canPaste, onPasteWebFiles, webTextArea]);
+    const handleWebTextPaste = useCallback(
+      (editor: HTMLElement, data: DataTransfer | null) => {
+        const inline = forceInlinePaste.current;
+        forceInlinePaste.current = false;
+        if (inline || data?.files.length) return false;
+        const text = data?.getData("text/plain");
+        if (text && onPasteWebText?.(text)) return true;
+        return pasteLinkedClipboardText(editor, data);
+      },
+      [onPasteWebText],
+    );
     useLayoutEffect(() => {
       if (!isWeb || !webTextArea || !canPaste || !isConnected || !onPasteWebImages) return;
       const receiveImages = (event: ClipboardEvent) => {
@@ -1841,12 +1916,12 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       enabled: canPaste,
       onImages: isConnected && !onPasteWebImages ? onAddImages : undefined,
       onError: handleWebPasteError,
-      onTextPaste: pasteLinkedClipboardText,
+      onTextPaste: handleWebTextPaste,
     });
     const isSendBlocked = isSubmitDisabled || isPasting;
 
     const handleSendMessage = useCallback(() => {
-      if (hasPendingPaste()) return;
+      if (hasPendingPaste() || hasPendingAttachmentWork?.()) return;
       const liveValue = textInputRef.current?.getText() ?? valueRef.current;
       if (!preserveHeightOnSubmit) {
         updateLiveTextPresence("");
@@ -1868,6 +1943,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       attachments,
       cwd,
       hasPendingPaste,
+      hasPendingAttachmentWork,
       onSubmit,
       isAgentRunning,
       hasExternalContent,
@@ -1878,7 +1954,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     ]);
 
     const handleQueueMessage = useCallback(() => {
-      if (hasPendingPaste()) return;
+      if (hasPendingPaste() || hasPendingAttachmentWork?.()) return;
       queueMessageImpl({
         value: textInputRef.current?.getText() ?? valueRef.current,
         attachments,
@@ -1892,6 +1968,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       attachments,
       cwd,
       hasPendingPaste,
+      hasPendingAttachmentWork,
       onQueue,
       replaceText,
       minimizeInputHeight,
@@ -1963,6 +2040,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         );
         handleDesktopKeyPressImpl(event, {
           onKeyPressCallback,
+          onRecallQueued: disabled || readOnly || isSendBlocked ? undefined : onRecallQueued,
           input,
           burst: burst && {
             canStore: Boolean(stageBurst),
@@ -1976,6 +2054,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
           isSubmitDisabled: isSendBlocked,
           isSubmitLoading,
           disabled,
+          attachmentWorkPending: hasPendingPaste() || Boolean(hasPendingAttachmentWork?.()),
           handleAlternateSendAction,
           handleDefaultSendAction,
         });
@@ -1983,6 +2062,8 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       [
         shouldHandleWebKeyPress,
         onKeyPressCallback,
+        onRecallQueued,
+        readOnly,
         burst,
         stageBurst,
         attachments,
@@ -1994,6 +2075,8 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         isSendBlocked,
         isSubmitLoading,
         disabled,
+        hasPendingAttachmentWork,
+        hasPendingPaste,
         handleAlternateSendAction,
         handleDefaultSendAction,
       ],

@@ -6,7 +6,7 @@ export interface ReviewCommentWriter {
   saveComment: (input: {
     key: string;
     id: string | null;
-    comment: Pick<ReviewDraftComment, "filePath" | "side" | "lineNumber" | "body">;
+    comment: Pick<ReviewDraftComment, "filePath" | "side" | "lineNumber" | "body" | "anchor">;
   }) => void;
   deleteComment: (input: { key: string; id: string }) => void;
 }
@@ -18,9 +18,11 @@ export function createReviewEditor(key: string, writer: ReviewCommentWriter) {
 
 function buildReviewEditor(key: string, writer: ReviewCommentWriter, onUnused: () => void) {
   let editor: InlineReviewEditorState | null = null;
+  let anchor: ReviewDraftComment["anchor"];
   const listeners = new Set<() => void>();
   function publish(next: InlineReviewEditorState | null) {
     editor = next;
+    if (!next) anchor = undefined;
     listeners.forEach((listener) => listener());
     if (!editor && listeners.size === 0) onUnused();
   }
@@ -35,9 +37,14 @@ function buildReviewEditor(key: string, writer: ReviewCommentWriter, onUnused: (
         });
       };
     },
-    start: (target: ReviewableDiffTarget) => publish({ target, commentId: null, body: "" }),
-    edit: (target: ReviewableDiffTarget, comment: ReviewDraftComment) =>
-      publish({ target, commentId: comment.id, body: comment.body }),
+    start: (target: ReviewableDiffTarget, targetAnchor?: ReviewDraftComment["anchor"]) => {
+      anchor = targetAnchor;
+      publish({ target, commentId: null, body: "" });
+    },
+    edit: (target: ReviewableDiffTarget, comment: ReviewDraftComment) => {
+      anchor = comment.anchor;
+      publish({ target, commentId: comment.id, body: comment.body });
+    },
     setBody: (body: string) => {
       if (editor) publish({ ...editor, body });
     },
@@ -53,6 +60,7 @@ function buildReviewEditor(key: string, writer: ReviewCommentWriter, onUnused: (
           side: editor.target.side,
           lineNumber: editor.target.lineNumber,
           body: trimmedBody,
+          ...(anchor === undefined ? {} : { anchor }),
         },
       });
       publish(null);

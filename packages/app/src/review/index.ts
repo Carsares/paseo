@@ -1,6 +1,9 @@
 export {
   buildReviewAttachmentSnapshot,
   buildReviewDraftKey,
+  buildStagingReviewDraftKey,
+  getStagingReviewRenameSource,
+  useStagingReviewRename,
   getReviewDraftComments,
   resetReviewDraftStore,
   useClearReviewDraft,
@@ -30,9 +33,11 @@ export {
   InlineReviewThread,
   SMALL_ACTION_HIT_SLOP,
   useInlineReviewController,
+  useReviewDiffTargets,
+  type ReviewSurfaceActions,
 } from "./surface";
 
-export { ReviewCommentSheet } from "./comment-sheet";
+export { ReviewCommentListAction, ReviewCommentSheet } from "./comment-sheet";
 
 export { useReviewFeedback } from "./feedback/use-feedback";
 export { ReviewFeedbackAction } from "./feedback/surface";

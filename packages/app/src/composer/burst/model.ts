@@ -1,4 +1,5 @@
-import { useMemo } from "react";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { useEffect, useMemo } from "react";
 import { create } from "zustand";
 import { retainAttachmentForGarbageCollection } from "@/attachments/service";
 import { agentBurstScope, finishBurstSubmission } from "@/composer/submit";
@@ -28,6 +29,70 @@ interface DraftBoxes<A = unknown> {
 const EMPTY_DRAFT: Draft<never> = { groupId: null, segments: [] };
 const EMPTY_BOXES: DraftBoxes = { selected: null, byDestination: new Map() };
 const useDrafts = create<ReadonlyMap<string, DraftBoxes>>(() => new Map());
+
+type StashResult = "written" | "occupied" | "busy" | "changed" | "failed";
+type StashStorage = Pick<typeof AsyncStorage, "getItem" | "setItem" | "removeItem">;
+
+export function createBurstTextStash(storage: StashStorage) {
+  const useSlots = create<ReadonlyMap<string, string>>(() => new Map());
+  const working = new Set<string>();
+  const key = (owner: string) => `paseo:composer-stash:${owner}`;
+  function publish(owner: string, text: string | null) {
+    useSlots.setState((slots) => {
+      if ((slots.get(owner) ?? null) === text) return slots;
+      const next = new Map(slots);
+      if (text === null) next.delete(owner);
+      else next.set(owner, text);
+      return next;
+    }, true);
+  }
+  async function run(owner: string, update?: (text: string | null) => Promise<StashResult>) {
+    if (working.has(owner)) return "busy";
+    working.add(owner);
+    try {
+      const current = await storage.getItem(key(owner));
+      publish(owner, current);
+      return update ? await update(current) : "written";
+    } catch {
+      return "failed";
+    } finally {
+      working.delete(owner);
+    }
+  }
+  return {
+    useSlots,
+    load: (owner: string) => run(owner),
+    write: (owner: string, text: string) =>
+      run(owner, async (current) => {
+        if (current !== null) return "occupied";
+        await storage.setItem(key(owner), text);
+        publish(owner, text);
+        return "written";
+      }),
+    restore: (owner: string, expected: string, apply: (text: string) => boolean) =>
+      run(owner, async (current) => {
+        if (current !== expected || !apply(current)) return "changed";
+        // Apply first so a storage failure leaves a recoverable copy instead of losing text.
+        await storage.removeItem(key(owner));
+        publish(owner, null);
+        return "written";
+      }),
+  };
+}
+
+const burstTextStash = createBurstTextStash(AsyncStorage);
+
+export function useBurstTextStash(owner: string, enabled: boolean) {
+  const text = burstTextStash.useSlots((slots) => slots.get(owner));
+  useEffect(() => {
+    if (enabled) void burstTextStash.load(owner);
+  }, [enabled, owner]);
+  return {
+    text,
+    write: burstTextStash.write,
+    restore: burstTextStash.restore,
+  };
+}
 let nextSegmentId = 0;
 let nextGroupId = 0;
 

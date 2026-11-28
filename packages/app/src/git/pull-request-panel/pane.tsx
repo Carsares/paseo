@@ -30,7 +30,16 @@ import {
 import { MarkdownRenderer } from "@/components/markdown/renderer";
 import { getDefaultMarkdownClipboardEnvironment } from "@/utils/rich-clipboard-default-environment";
 import { writeMarkdownToRichClipboard } from "@/utils/rich-clipboard";
-import { useHostRuntimeClient } from "@/runtime/host-runtime";
+import { useHostRuntimeClient, useHostRuntimeIsConnected } from "@/runtime/host-runtime";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import type { CheckoutCheckDetails } from "@getpaseo/protocol/messages";
+import { useStableEvent } from "@/hooks/use-stable-event";
+import { useCheckoutStatusQuery } from "@/git/use-status-query";
+import { GitRecoveryPreview } from "@/git/recovery/preview";
+import { captureRecoveryScope, verifyRecoveryBranch } from "@/git/recovery/target";
+import { makeRecoveryDraft, type RecoveryDraft } from "@/git/recovery/draft";
+import { classifyCheck } from "@/git/check-presentation";
+import { useOptionalPaneContext } from "@/panels/pane-context";
 import { useSessionStore } from "@/stores/session-store";
 import { useWorkspaceAttachmentsStore } from "@/attachments/workspace-attachments-store";
 import { useToast } from "@/contexts/toast-context";
@@ -63,7 +72,7 @@ import {
   canAddPullRequestActivityToChat,
 } from "./context-attachment";
 import { ChecksSection, getCheckIdentity } from "./checks-section";
-import { getActivityVerbKey, getStateLabelKey } from "./data";
+import { getActivityVerbKey, getStateLabelKey, mapPrPaneData } from "./data";
 import type { PrPaneActivity, PrPaneCheck, PrPaneData, PrState } from "./data";
 import type { ForgeSpecificStatusFacts } from "@/git/merge-capability";
 import { CheckPresentationIcon } from "@/git/check-presentation.view";
@@ -188,6 +197,32 @@ function removeLoadingCheck(current: ReadonlySet<string>, checkKey: string): Rea
   return next;
 }
 
+interface CheckRecovery {
+  key: string;
+  draft: RecoveryDraft;
+  loading: boolean;
+  branchKnown: boolean;
+}
+
+function checkRecoveryKey(data: PrPaneData, check: PrPaneCheck) {
+  return JSON.stringify([
+    data.forge,
+    data.number,
+    data.url,
+    data.headSha,
+    data.state,
+    getCheckIdentity(check),
+    check.detailRef?.workflowRunId,
+    classifyCheck(check),
+  ]);
+}
+
+function matchesFailedCheck(data: PrPaneData, key: string) {
+  return data.checks.some(
+    (check) => classifyCheck(check) === "failure" && checkRecoveryKey(data, check) === key,
+  );
+}
+
 export function PullRequestPane({
   serverId,
   cwd,
@@ -211,6 +246,11 @@ export function PullRequestPane({
   );
   const toast = useToast();
   const daemonClient = useHostRuntimeClient(serverId);
+  const isConnected = useHostRuntimeIsConnected(serverId);
+  const pane = useOptionalPaneContext();
+  const { status: checkoutStatus } = useCheckoutStatusQuery({ serverId, cwd });
+  const [recovery, setRecovery] = useState<CheckRecovery | null>(null);
+  const closeRecovery = useCallback(() => setRecovery(null), []);
   // COMPAT(githubCheckDetailsRpc): recognize the legacy capability on daemons
   // predating checkout.forge.get_check_details.*. Remove after 2027-01-17 once
   // the supported daemon floor is >= v0.2.0.
@@ -370,82 +410,161 @@ export function PullRequestPane({
     }
   }, [handleAddActivityToChat, handleAddThreadToChat, visibleEntries]);
 
-  const handleAddCheckLogsToChat = useCallback(
-    async (check: PrPaneCheck) => {
-      if (!workspaceAttachmentScopeKey) {
-        return;
-      }
-      const checkKey = getCheckIdentity(check);
-      setLoadingCheckKeys((current) => addLoadingCheck(current, checkKey));
-
-      let details = null;
+  const fetchCheckDetails = useStableEvent(
+    async (check: PrPaneCheck): Promise<CheckoutCheckDetails | null> => {
+      const ref = check.detailRef;
+      const canFetchDetail =
+        canFetchForgeCheckDetails || (check.provider === "github" && canFetchGitHubCheckDetails);
+      if (
+        !canFetchDetail ||
+        !daemonClient ||
+        !ref ||
+        (ref.checkRunId === undefined && ref.workflowRunId === undefined) ||
+        !data.repoOwner ||
+        !data.repoName
+      )
+        return null;
       try {
-        const ref = check.detailRef;
-        // The neutral forge RPC fetches detail for any forge; fall back to the
-        // legacy github-only RPC only for GitHub against a daemon that predates
-        // it. A non-GitHub forge therefore needs the neutral capability present.
-        const canFetchDetail =
-          canFetchForgeCheckDetails || (check.provider === "github" && canFetchGitHubCheckDetails);
-        if (
-          canFetchDetail &&
-          daemonClient &&
-          (ref?.checkRunId !== undefined || ref?.workflowRunId !== undefined) &&
-          data.repoOwner &&
-          data.repoName
-        ) {
-          try {
-            const request = {
-              cwd,
-              repoOwner: data.repoOwner,
-              repoName: data.repoName,
-              checkRunId: ref.checkRunId,
-              workflowRunId: ref.workflowRunId,
-              changeRequestNumber: data.number,
-            };
-            // COMPAT(githubCheckDetailsRpc): use the legacy GitHub RPC with
-            // daemons predating checkout.forge.get_check_details.*. Remove after
-            // 2027-01-17 once the supported daemon floor is >= v0.2.0.
-            const payload = canFetchForgeCheckDetails
-              ? await daemonClient.checkoutForgeGetCheckDetails(request)
-              : await daemonClient.checkoutGithubGetCheckDetails(request);
-            details = payload.success ? payload.details : null;
-          } catch {
-            details = null;
-          }
-        }
-        const attachment = buildPullRequestCheckContextAttachment({
-          provider: data.provider,
-          forge: data.forge,
-          pullRequest: { number: data.number, title: data.title, url: data.url },
-          check,
-          githubDetails: details,
-        });
-        addWorkspaceAttachment({
-          scopeKey: workspaceAttachmentScopeKey,
-          attachment,
-        });
+        const request = {
+          cwd,
+          repoOwner: data.repoOwner,
+          repoName: data.repoName,
+          checkRunId: ref.checkRunId,
+          workflowRunId: ref.workflowRunId,
+          changeRequestNumber: data.number,
+        };
+        // COMPAT(githubCheckDetailsRpc): use the legacy GitHub RPC with daemons
+        // predating checkout.forge.get_check_details.*. Remove after 2027-01-17 once
+        // the supported daemon floor is >= v0.2.0.
+        const payload = canFetchForgeCheckDetails
+          ? await daemonClient.checkoutForgeGetCheckDetails(request)
+          : await daemonClient.checkoutGithubGetCheckDetails(request);
+        return payload.success ? payload.details : null;
       } catch {
-        // The check row should recover even if attachment formatting or insertion fails.
-      } finally {
-        setLoadingCheckKeys((current) => removeLoadingCheck(current, checkKey));
+        // Keep the current check metadata readable when the forge cannot supply logs.
+        return null;
       }
     },
-    [
-      addWorkspaceAttachment,
-      canFetchForgeCheckDetails,
-      canFetchGitHubCheckDetails,
-      cwd,
-      daemonClient,
-      data.forge,
-      data.number,
-      data.provider,
-      data.repoName,
-      data.repoOwner,
-      data.title,
-      data.url,
-      workspaceAttachmentScopeKey,
-    ],
   );
+  const checkAttachment = useStableEvent(
+    (check: PrPaneCheck, details: CheckoutCheckDetails | null) =>
+      buildPullRequestCheckContextAttachment({
+        provider: data.provider,
+        forge: data.forge,
+        pullRequest: { number: data.number, title: data.title, url: data.url },
+        check,
+        githubDetails: details,
+      }),
+  );
+
+  const handleAddCheckLogsToChat = useStableEvent(async (check: PrPaneCheck) => {
+    if (!workspaceAttachmentScopeKey) return;
+    const checkKey = getCheckIdentity(check);
+    setLoadingCheckKeys((current) => addLoadingCheck(current, checkKey));
+    // Capture the PR metadata before the request so a refresh cannot relabel its logs.
+    const attachmentInput = {
+      provider: data.provider,
+      forge: data.forge,
+      pullRequest: { number: data.number, title: data.title, url: data.url },
+      check,
+    };
+    try {
+      const details = await fetchCheckDetails(check);
+      const attachment = buildPullRequestCheckContextAttachment({
+        ...attachmentInput,
+        githubDetails: details,
+      });
+      addWorkspaceAttachment({ scopeKey: workspaceAttachmentScopeKey, attachment });
+    } catch {
+      // The check row should recover even if attachment formatting or insertion fails.
+    } finally {
+      setLoadingCheckKeys((current) => removeLoadingCheck(current, checkKey));
+    }
+  });
+
+  const openRecovery = useStableEvent(async (check: PrPaneCheck) => {
+    const key = checkRecoveryKey(data, check);
+    if (!matchesFailedCheck(data, key)) return;
+    const status = checkoutStatus;
+    const branchKnown = status?.isGit === true && !status.error;
+    const scope = captureRecoveryScope(
+      {
+        serverId,
+        cwd,
+        repoRoot: branchKnown ? status.repoRoot : cwd,
+        branch: branchKnown ? status.currentBranch : null,
+      },
+      pane?.workspaceId,
+    );
+    const subject = t("gitRecovery.checkSubject", {
+      defaultValue: "PR #{{number}} · {{check}}",
+      number: data.number,
+      check: check.name,
+    });
+    const base = { scope, kind: "check" as const, subject };
+    const request: CheckRecovery = {
+      key,
+      branchKnown,
+      loading: isConnected,
+      draft: makeRecoveryDraft({
+        ...base,
+        evidence: checkAttachment(check, null).text,
+        missingLogs: !isConnected,
+      }),
+    };
+    setRecovery(request);
+    if (!isConnected) return;
+    // Keep the actual preview pinned to the exact check whose logs were requested.
+    const attachmentInput = {
+      provider: data.provider,
+      forge: data.forge,
+      pullRequest: { number: data.number, title: data.title, url: data.url },
+      check,
+    };
+    const details = await fetchCheckDetails(check);
+    const attachment = buildPullRequestCheckContextAttachment({
+      ...attachmentInput,
+      githubDetails: details,
+    });
+    const jobs = details?.failedJobs ?? [];
+    const missingLogs = jobs.length === 0 || jobs.some((job) => !job.logTail?.trim());
+    setRecovery((current) =>
+      current === request
+        ? {
+            ...request,
+            loading: false,
+            draft: makeRecoveryDraft({ ...base, evidence: attachment.text, missingLogs }),
+          }
+        : current,
+    );
+  });
+
+  const isRecoveryCurrent = useStableEvent(() => {
+    if (!recovery || recovery.draft.scope.cwd !== cwd || recovery.draft.scope.serverId !== serverId)
+      return false;
+    const status = checkoutStatus;
+    if (
+      recovery.branchKnown &&
+      (!status?.isGit ||
+        status.error ||
+        status.repoRoot !== recovery.draft.scope.repoRoot ||
+        status.currentBranch !== recovery.draft.scope.branch)
+    )
+      return false;
+    return matchesFailedCheck(data, recovery.key);
+  });
+  const verifyRecovery = useStableEvent(async (client: DaemonClient) => {
+    if (
+      !recovery ||
+      !recovery.branchKnown ||
+      !(await verifyRecoveryBranch(client, recovery.draft.scope))
+    )
+      return false;
+    const response = await client.checkoutPrStatus(cwd);
+    if (response.error) return false;
+    const latest = mapPrPaneData(response.status, null, Date.now(), data.forge);
+    return !!latest && matchesFailedCheck(latest, recovery.key);
+  });
 
   const handleToggleEntryCollapsed = useCallback(
     (entryId: string, collapsed: boolean) => {
@@ -569,8 +688,21 @@ export function PullRequestPane({
             attachEnabled={attachEnabled}
             loadingCheckKeys={loadingCheckKeys}
             onAddLogsToChat={handleAddCheckLogsToChat}
+            onInvestigate={openRecovery}
           />
         )}
+        {recovery ? (
+          <GitRecoveryPreview
+            key={recovery.key}
+            draft={recovery.draft}
+            isCurrent={isRecoveryCurrent}
+            verify={verifyRecovery}
+            canSend={recovery.branchKnown}
+            branchKnown={recovery.branchKnown}
+            evidenceLoading={recovery.loading}
+            onClose={closeRecovery}
+          />
+        ) : null}
         <ReviewGuideSlot
           connection={reviewGuide}
           serverId={serverId}

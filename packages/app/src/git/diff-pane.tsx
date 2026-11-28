@@ -36,11 +36,17 @@ import { type ParsedDiffFile } from "@/git/use-diff-query";
 import type { ChangesState } from "@/panels/changes/state";
 import { defaultChangesState } from "@/panels/changes/state";
 import {
+  buildStagingReviewDraftKey,
+  getStagingReviewRenameSource,
   ReviewCommentSheet,
+  ReviewCommentListAction,
   ReviewFeedbackAction,
+  type ReviewSurfaceActions,
   useInlineReviewController,
   useReviewAttachmentSnapshot,
+  useReviewDiffTargets,
   useReviewFeedback,
+  useStagingReviewRename,
 } from "@/review";
 import type { CheckoutGitWorkingTree } from "@getpaseo/protocol/messages";
 import { buildHunkPatch, type PatchAction, type StagingLayer } from "@/git/staging/model";
@@ -448,11 +454,13 @@ type ChangesToolbarMode =
       onOpenDiff: () => void;
       inlineDiff: ChangesToolbarInlineDiffToggle | null;
       refresh: ChangesToolbarRefreshAction | null;
+      reviewNotes: ReactNode;
     }
   | {
       kind: "diff";
       options: ChangesToolbarDiffOptions;
       refresh: ChangesToolbarRefreshAction | null;
+      reviewNotes: ReactNode;
     }
   | {
       kind: "combined";
@@ -460,6 +468,7 @@ type ChangesToolbarMode =
       refresh: ChangesToolbarRefreshAction | null;
       treeToggle: { visible: boolean; onToggle: () => void } | null;
       inlineDiff: ChangesToolbarInlineDiffToggle | null;
+      reviewNotes: ReactNode;
     };
 
 function buildChangesToolbarMode(input: {
@@ -483,6 +492,7 @@ function buildChangesToolbarMode(input: {
   onToggleHideWhitespace?: () => void;
   onToggleWrapLines: () => void;
   onToggleTree: () => void;
+  reviewNotes: ReactNode;
 }): ChangesToolbarMode {
   const refresh = input.refreshSupported
     ? { isRefreshing: input.isRefreshing, onRefresh: input.onRefresh }
@@ -493,6 +503,7 @@ function buildChangesToolbarMode(input: {
       onOpenDiff: input.onOpenDiff,
       inlineDiff: input.inlineDiff,
       refresh,
+      reviewNotes: input.reviewNotes,
     };
   }
   const options: ChangesToolbarDiffOptions = {
@@ -512,7 +523,7 @@ function buildChangesToolbarMode(input: {
     onToggleWrapLines: input.onToggleWrapLines,
   };
   if (input.presentation === "diff") {
-    return { kind: "diff", options, refresh };
+    return { kind: "diff", options, refresh, reviewNotes: input.reviewNotes };
   }
   return {
     kind: "combined",
@@ -523,6 +534,7 @@ function buildChangesToolbarMode(input: {
         ? { visible: input.treeVisible, onToggle: input.onToggleTree }
         : null,
     inlineDiff: input.inlineDiff,
+    reviewNotes: input.reviewNotes,
   };
 }
 
@@ -873,6 +885,7 @@ function ChangesToolbarActions({ mode, compact }: { mode: ChangesToolbarMode; co
       <>
         {mode.refresh ? <ChangesRefreshButton refresh={mode.refresh} compact={compact} /> : null}
         <ChangesOptionsMenu mode={mode} compact={compact} />
+        {mode.reviewNotes}
       </>
     );
   }
@@ -881,6 +894,7 @@ function ChangesToolbarActions({ mode, compact }: { mode: ChangesToolbarMode; co
       <>
         {mode.refresh ? <ChangesRefreshButton refresh={mode.refresh} compact={compact} /> : null}
         <ChangesDiffToolbar options={mode.options} compact={compact} />
+        {mode.reviewNotes}
       </>
     );
   }
@@ -895,6 +909,7 @@ function ChangesToolbarActions({ mode, compact }: { mode: ChangesToolbarMode; co
       ) : null}
       {mode.refresh ? <ChangesRefreshButton refresh={mode.refresh} compact={compact} /> : null}
       <ChangesOptionsMenu mode={mode} compact={compact} />
+      {mode.reviewNotes}
     </>
   );
 }
@@ -1740,6 +1755,69 @@ function ChangesNotices({
   );
 }
 
+function useStagingFileReview({
+  serverId,
+  workspaceId,
+  tree,
+  active,
+  layer,
+  path,
+  selectedFile,
+  files,
+}: {
+  serverId: string;
+  workspaceId: string;
+  tree: CheckoutGitWorkingTree;
+  active: boolean;
+  layer: StagingLayer;
+  path: string;
+  selectedFile: ParsedDiffFile | undefined;
+  files: ParsedDiffFile[];
+}) {
+  const { repoRoot } = tree;
+  const scope = { serverId, workspaceId, repoRoot, layer };
+  const oldPath = active
+    ? getStagingReviewRenameSource(tree[layer], path, selectedFile?.oldPath)
+    : undefined;
+  const renameSource =
+    layer === "unstaged" && oldPath && tree.untracked.includes(oldPath) ? undefined : oldPath;
+  const reviewReady = useStagingReviewRename(
+    scope,
+    tree,
+    active,
+    selectedFile?.path === path ? selectedFile : undefined,
+  );
+  const pathKey = buildStagingReviewDraftKey(scope, path);
+  const draftKey = reviewReady ? pathKey : `pending:${pathKey}`;
+  const reviewFiles = useMemo(() => {
+    if (!reviewReady) return [];
+    return renameSource && selectedFile && !selectedFile.oldPath
+      ? [{ ...selectedFile, oldPath: renameSource }]
+      : files;
+  }, [files, renameSource, reviewReady, selectedFile]);
+  const controller = useInlineReviewController({
+    reviewDraftKey: draftKey,
+    presentation:
+      layer === "staged"
+        ? JSON.stringify(["staged", tree.headSha, tree.currentBranch, renameSource ?? path])
+        : undefined,
+  });
+  const reviewActions = useReviewDiffTargets(controller, reviewFiles);
+  const reviewAttachment = useReviewAttachmentSnapshot({
+    key: draftKey,
+    diffFiles: reviewFiles,
+    cwd: repoRoot,
+    mode: "uncommitted",
+  });
+  const feedback = useReviewFeedback({
+    reviewDraftKey: draftKey,
+    serverId,
+    workspaceId,
+    attachment: reviewAttachment,
+  });
+  return { reviewActions, sheetEditor: controller.sheetEditor, feedback };
+}
+
 export function StagingDiffPane({
   serverId,
   workspaceId,
@@ -1776,19 +1854,15 @@ export function StagingDiffPane({
   liveDiff.current = diff;
   const matchesDiff = useCallback(() => liveDiff.current === diff, [diff]);
   const files = useMemo(() => (selectedFile ? [selectedFile] : []), [selectedFile]);
-  const draftKey = JSON.stringify(["staging-review", serverId, workspaceId, repoRoot, layer, path]);
-  const reviewActions = useInlineReviewController({ reviewDraftKey: draftKey });
-  const reviewAttachment = useReviewAttachmentSnapshot({
-    key: draftKey,
-    diffFiles: files,
-    cwd: repoRoot,
-    mode: "uncommitted",
-  });
-  const feedback = useReviewFeedback({
-    reviewDraftKey: draftKey,
+  const { reviewActions, sheetEditor, feedback } = useStagingFileReview({
     serverId,
     workspaceId,
-    attachment: reviewAttachment,
+    tree,
+    active,
+    layer,
+    path,
+    selectedFile,
+    files,
   });
   const hasFile = tree[layer].some((file) => file.path === path && file.status === "modified");
   const canApply =
@@ -1846,6 +1920,17 @@ export function StagingDiffPane({
         matchesDiff,
       ),
   });
+  const hunkReviewNotes = useMemo(
+    () =>
+      p2Enabled ? null : (
+        <ReviewCommentListAction
+          enabled={active}
+          compact={isCompact}
+          reviewActions={reviewActions}
+        />
+      ),
+    [active, isCompact, p2Enabled, reviewActions],
+  );
   const renderHunkActions = useCallback(
     (file: ParsedDiffFile, hunkIndex: number) => (
       <StagingHunkActions
@@ -1857,9 +1942,10 @@ export function StagingDiffPane({
         mutate={mutate}
         matchesDiff={matchesDiff}
         tree={tree}
+        reviewNotes={hunkIndex === 0 ? hunkReviewNotes : null}
       />
     ),
-    [canApply, hasFile, layer, matchesDiff, mutate, tree],
+    [canApply, hasFile, hunkReviewNotes, layer, matchesDiff, mutate, tree],
   );
   const collapseState = useMemo(
     () => ({ paths: collapsedPaths, onChange: setCollapsedPaths }),
@@ -1875,6 +1961,11 @@ export function StagingDiffPane({
         <Text style={styles.hunkUnavailable}>
           {error ?? t(diff?.phase === "ready" ? "gitWorkbench.hunkUnavailable" : "common.loading")}
         </Text>
+        <ReviewCommentListAction
+          enabled={active}
+          compact={isCompact}
+          reviewActions={reviewActions}
+        />
       </View>
     );
   }
@@ -1886,6 +1977,9 @@ export function StagingDiffPane({
           toggleBlame={toggleBlame}
           canSelectLines={Boolean(lineSelection)}
           status={blameStatus}
+          enabled={active}
+          compact={isCompact}
+          reviewActions={reviewActions}
         />
       ) : null}
       <DiffDocument
@@ -1906,7 +2000,7 @@ export function StagingDiffPane({
       />
       <ReviewCommentSheet
         enabled={active}
-        editor={reviewActions.sheetEditor}
+        editor={sheetEditor}
         reviewActions={reviewActions}
         onChangeBody={reviewActions.onChangeEditorBody}
       />
@@ -1919,11 +2013,17 @@ function StagingP2Toolbar({
   toggleBlame,
   canSelectLines,
   status,
+  enabled,
+  compact,
+  reviewActions,
 }: {
   showBlame: boolean;
   toggleBlame: () => void;
   canSelectLines: boolean;
   status: string | null;
+  enabled: boolean;
+  compact: boolean;
+  reviewActions: ReviewSurfaceActions;
 }) {
   const copy = useGitP2Copy();
   return (
@@ -1940,6 +2040,7 @@ function StagingP2Toolbar({
         <Text style={styles.hunkUnavailable}>{copy.selectRange}</Text>
       ) : null}
       {showBlame && status ? <Text style={styles.hunkUnavailable}>{status}</Text> : null}
+      <ReviewCommentListAction enabled={enabled} compact={compact} reviewActions={reviewActions} />
     </View>
   );
 }
@@ -1953,6 +2054,7 @@ function StagingHunkActions({
   mutate,
   matchesDiff,
   tree,
+  reviewNotes,
 }: {
   file: ParsedDiffFile;
   hunkIndex: number;
@@ -1962,6 +2064,7 @@ function StagingHunkActions({
   mutate: ReturnType<typeof useStaging>["mutate"];
   matchesDiff: () => boolean;
   tree: CheckoutGitWorkingTree;
+  reviewNotes: ReactNode;
 }) {
   const { t } = useTranslation();
   const patch = useMemo(
@@ -1988,8 +2091,14 @@ function StagingHunkActions({
   const stage = useCallback(() => apply("stage"), [apply]);
   const unstage = useCallback(() => apply("unstage"), [apply]);
   const discard = useCallback(() => apply("discard"), [apply]);
-  if (!patch)
-    return <Text style={styles.hunkUnavailable}>{t("gitWorkbench.hunkUnavailable")}</Text>;
+  if (!patch) {
+    return (
+      <View style={styles.hunkActions}>
+        <Text style={styles.hunkUnavailable}>{t("gitWorkbench.hunkUnavailable")}</Text>
+        {reviewNotes}
+      </View>
+    );
+  }
   return (
     <View style={styles.hunkActions}>
       {layer === "staged" ? (
@@ -2006,6 +2115,7 @@ function StagingHunkActions({
           </Button>
         </>
       )}
+      {reviewNotes}
     </View>
   );
 }
@@ -2131,7 +2241,7 @@ export function ChangesSurface({
     baseRef,
     currentBranchName,
     diffMode,
-    reviewActions,
+    reviewActions: reviewController,
     reviewAttachment,
     reviewFeedback,
   } = live;
@@ -2145,6 +2255,7 @@ export function ChangesSurface({
     statusErrorMessage,
     notGit,
   } = display;
+  const reviewActions = useReviewDiffTargets(reviewController, files);
   usePublishWorkingDiffAttachment({
     serverId,
     workspaceId: workspaceId ?? undefined,
@@ -2464,6 +2575,13 @@ export function ChangesSurface({
         onToggleHideWhitespace: historicalRange ? undefined : handleToggleHideWhitespace,
         onToggleWrapLines: handleToggleWrapLines,
         onToggleTree: handleToggleDesktopTree,
+        reviewNotes: historicalRange ? null : (
+          <ReviewCommentListAction
+            enabled={enabled}
+            compact={isMobile}
+            reviewActions={reviewActions}
+          />
+        ),
       }),
     [
       allFilesCollapsed,
@@ -2487,6 +2605,8 @@ export function ChangesSurface({
       isRefreshing,
       presentation,
       refreshSupported,
+      reviewActions,
+      enabled,
       wrapLines,
     ],
   );
@@ -2571,7 +2691,7 @@ export function ChangesSurface({
         <>
           <ReviewCommentSheet
             enabled={enabled}
-            editor={reviewActions.sheetEditor}
+            editor={reviewController.sheetEditor}
             reviewActions={reviewActions}
             onChangeBody={reviewActions.onChangeEditorBody}
           />

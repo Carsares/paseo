@@ -73,6 +73,29 @@ describe("checkout-git-actions-store", () => {
     expect(store.getStatus({ serverId, cwd, actionId: "commit" })).toBe("idle");
   });
 
+  it("preserves a generic commit error and invalidates its recovery target on the next attempt", async () => {
+    const original = "pre-commit: sample output";
+    const client = {
+      checkoutCommit: vi
+        .fn()
+        .mockResolvedValueOnce({ success: false, error: { code: "UNKNOWN", message: original } })
+        .mockResolvedValueOnce({ success: true, error: null }),
+    };
+    useSessionStore.getState().initializeSession(serverId, client as unknown as DaemonClient);
+    const store = useCheckoutGitActionsStore.getState();
+    const checkout = { serverId, cwd };
+    await expect(store.commit(checkout)).rejects.toMatchObject({
+      code: "UNKNOWN",
+      message: original,
+    });
+    const failedAttempt = store.getCommitAttempt(checkout);
+    expect(failedAttempt).toBeDefined();
+    await store.commit(checkout);
+    expect(store.getCommitAttempt(checkout)).not.toBe(failedAttempt);
+    expect(store.getStatus({ ...checkout, actionId: "commit" })).toBe("success");
+    expect(client.checkoutCommit).toHaveBeenCalledTimes(2);
+  });
+
   it("runs pull then push sequentially for pull-and-push", async () => {
     const order: string[] = [];
     const client = {

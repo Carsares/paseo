@@ -2,7 +2,11 @@ import { createElement, useEffect, useMemo, useRef, useSyncExternalStore } from 
 import {
   useReviewDraftComments,
   getReviewDraftComments,
-  clearSentReviewDraftComments,
+  getReviewAttachmentSourceComments,
+  beginReviewDraftSubmission,
+  selectReviewDraftSubmissionPhase,
+  settleReviewDraftSubmission,
+  useReviewDraftStore,
 } from "../store";
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
 import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
@@ -46,6 +50,9 @@ export function useReviewFeedback(input: {
   const connected = useHostRuntimeIsConnected(serverId);
   const { settings } = useAppSettings();
   const comments = useReviewDraftComments(reviewDraftKey);
+  const submissionPhase = useReviewDraftStore((state) =>
+    selectReviewDraftSubmissionPhase(state, reviewDraftKey),
+  );
   const agents = useSessionStore((state) => state.sessions[serverId]?.agents);
   const supportsStaging = useHostFeature(serverId, "checkoutGitStagingV1");
   const supportsTopic = useHostFeature(serverId, "topicWorkbenchV1");
@@ -95,8 +102,14 @@ export function useReviewFeedback(input: {
     () =>
       feedbackScope.connect(reviewDraftKey, {
         read: () => ({
-          comments: getReviewDraftComments(reviewDraftKey) ?? [],
-          attachment: live.current.attachment,
+          comments: (getReviewDraftComments(reviewDraftKey) ?? []).filter(
+            (comment) => !comment.resolvedAt,
+          ),
+          attachment:
+            selectReviewDraftSubmissionPhase(useReviewDraftStore.getState(), reviewDraftKey)
+              ?.kind === "sending"
+              ? null
+              : live.current.attachment,
           connected: live.current.connected,
           recipients: readRecipients(
             serverId,
@@ -108,8 +121,16 @@ export function useReviewFeedback(input: {
         send: async (recipient, attachment) => {
           const { client: targetClient, sendBehavior } = live.current;
           if (!targetClient) throw new Error(i18n.t("workspace.terminal.hostDisconnected"));
+          const batchId = beginReviewDraftSubmission({
+            key: reviewDraftKey,
+            comments: getReviewAttachmentSourceComments(attachment),
+            recipient,
+          });
+          if (!batchId) throw new Error(i18n.t("review.feedback.failed"));
           const activeTurnBehavior = sendBehavior === "steer" ? "steer" : "interrupt";
-          await dispatchComposerAgentMessage({
+          // The store owns the asynchronous phase because the draft can move to another path.
+          // The view model only needs to finish handling the current chooser action.
+          void dispatchComposerAgentMessage({
             client: targetClient,
             agentId: recipient.agentId,
             text: i18n.t("review.feedback.prompt"),
@@ -124,26 +145,53 @@ export function useReviewFeedback(input: {
                     recipient.agentId,
                   ).turnId ?? undefined)
                 : undefined,
-          });
-          live.current.toast.show(
-            createElement(FeedbackSentMessage, {
-              recipient,
-              serverId,
-              workspaceId: workspaceId ?? "",
-            }),
-            { variant: "success" },
+          }).then(
+            () => {
+              settleReviewDraftSubmission(batchId, { kind: "accepted" });
+              return live.current.toast.show(
+                createElement(FeedbackSentMessage, {
+                  recipient,
+                  serverId,
+                  workspaceId: workspaceId ?? "",
+                }),
+                { variant: "success" },
+              );
+            },
+            (error: unknown) => {
+              settleReviewDraftSubmission(batchId, {
+                kind: "failed",
+                message: error instanceof Error ? error.message : i18n.t("review.feedback.failed"),
+              });
+            },
           );
         },
-        clearSent: (sentComments) =>
-          clearSentReviewDraftComments({ key: reviewDraftKey, comments: sentComments }),
+        // The asynchronous receipt settles the batch using its local comment IDs.
+        clearSent: () => {},
         failedMessage: () => i18n.t("review.feedback.failed"),
       }),
     [reviewDraftKey, serverId, workspaceKey, workspaceId],
   );
   useEffect(() => {
     model.refresh();
-  }, [model, comments, layout, agents, connected, input.attachment, recipientScope]);
-  const state = useSyncExternalStore(model.subscribe, model.getState, model.getState);
+  }, [
+    model,
+    comments,
+    layout,
+    agents,
+    connected,
+    input.attachment,
+    recipientScope,
+    submissionPhase,
+  ]);
+  const view = useSyncExternalStore(model.subscribe, model.getState, model.getState);
+  const state =
+    submissionPhase && (submissionPhase.kind === "sending" || view.phase.kind !== "choosing")
+      ? {
+          ...view,
+          phase: submissionPhase,
+          ...(submissionPhase.kind === "sending" ? { canSend: false, disabledReason: null } : {}),
+        }
+      : view;
   return {
     model,
     state,

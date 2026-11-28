@@ -1,9 +1,22 @@
-import React, { useCallback, useMemo, type ReactNode } from "react";
+import React, { useCallback, useMemo, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { CircleCheck, ExternalLink } from "lucide-react-native";
 import { useTranslation } from "react-i18next";
-import type { CheckoutPipelineJob, CheckoutPipelineStage } from "@getpaseo/protocol/messages";
+import type {
+  CheckoutPipeline,
+  CheckoutPipelineJob,
+  CheckoutPipelineStage,
+} from "@getpaseo/protocol/messages";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { Button } from "@/components/ui/button";
+import { useStableEvent } from "@/hooks/use-stable-event";
+import { useOptionalPaneContext } from "@/panels/pane-context";
+import { GitRecoveryPreview } from "@/git/recovery/preview";
+import { captureRecoveryScope, verifyRecoveryBranch } from "@/git/recovery/target";
+import { makeRecoveryDraft, type RecoveryDraft } from "@/git/recovery/draft";
+import { useCheckoutPrStatusQuery } from "@/git/use-pr-status-query";
+import { useCheckoutStatusQuery } from "@/git/use-status-query";
 import { GitLabIcon } from "@/components/icons/gitlab-icon";
 import {
   definePaneContribution,
@@ -29,6 +42,7 @@ import {
   countGitlabPipelineJobs,
   GitlabMergeFactsSchema,
   isPipelineActiveStatus,
+  mapPipelineStatus,
   type GitlabApprovals,
   type GitlabMergeFacts,
   type GitlabPipelineSummary,
@@ -83,8 +97,8 @@ function GitlabApprovalsBadge({ approvals }: { approvals: GitlabApprovals }) {
   );
 }
 
-function rowPressableStyle({ hovered }: { hovered?: boolean }) {
-  return [sectionKitStyles.checkRow, Boolean(hovered) && styles.hoverable];
+function pipelineLinkStyle({ hovered }: { hovered?: boolean }) {
+  return [sectionKitStyles.checkRow, styles.link, Boolean(hovered) && styles.hoverable];
 }
 
 function jobRowPressableStyle({ hovered }: { hovered?: boolean }) {
@@ -125,20 +139,23 @@ function GitLabPipelineSection({
     live: isPipelineActiveStatus(summary.rawStatus),
   });
 
+  const currentPipeline = !isPlaceholderData && pipeline?.id === summary.id ? pipeline : null;
   const counts = useMemo(
-    () => countGitlabPipelineJobs((pipeline?.stages ?? []).flatMap((stage) => stage.jobs)),
-    [pipeline],
+    () => countGitlabPipelineJobs((currentPipeline?.stages ?? []).flatMap((stage) => stage.jobs)),
+    [currentPipeline],
   );
+  const recovery = usePipelineRecovery({
+    serverId,
+    cwd,
+    changeRequestNumber,
+    summary,
+    pipeline: currentPipeline,
+    open,
+  });
 
   const totalCounted = Object.values(counts).reduce((total, count) => total + count, 0);
   const showBreakdown = !isPlaceholderData && totalCounted > 0;
   const displayCounts = showBreakdown ? counts : countGitlabPipelineJobs([]);
-
-  const handleOpenPipeline = useCallback(() => {
-    if (summary.url) {
-      void openExternalUrl(summary.url);
-    }
-  }, [summary.url]);
 
   const sectionSummary = (
     <>
@@ -161,9 +178,48 @@ function GitLabPipelineSection({
       onToggle={onToggle}
       summary={sectionSummary}
     >
+      <PipelineSummaryRow
+        summary={summary}
+        onInvestigate={!isLoading ? recovery.openPipeline : undefined}
+      />
+      {isLoading ? (
+        <Text style={sectionKitStyles.emptyText}>
+          {t("workspace.git.pr.empty.loadingPipeline")}
+        </Text>
+      ) : null}
+      {!isLoading && pipeline && pipeline.stages.length === 0 ? (
+        <Text style={sectionKitStyles.emptyText}>{t("workspace.git.pr.empty.noJobs")}</Text>
+      ) : null}
+      {!isLoading && currentPipeline
+        ? currentPipeline.stages.map((stage) => (
+            <PipelineStageGroup key={stage.name} stage={stage} onInvestigate={recovery.openJob} />
+          ))
+        : null}
+      {!isLoading && !pipeline && error ? (
+        <Text style={sectionKitStyles.emptyText}>
+          {t("workspace.git.pr.empty.pipelineJobsLoadFailed")}
+        </Text>
+      ) : null}
+      {recovery.preview}
+    </Section>
+  );
+}
+
+function PipelineSummaryRow({
+  summary,
+  onInvestigate,
+}: {
+  summary: GitlabPipelineSummary;
+  onInvestigate?: () => void;
+}) {
+  const open = useCallback(() => {
+    if (summary.url) void openExternalUrl(summary.url);
+  }, [summary.url]);
+  return (
+    <View style={styles.recoveryRow}>
       <Pressable
-        onPress={handleOpenPipeline}
-        style={rowPressableStyle}
+        onPress={open}
+        style={pipelineLinkStyle}
         disabled={!summary.url}
         testID="pr-pane-pipeline-link"
       >
@@ -182,27 +238,20 @@ function GitLabPipelineSection({
           </View>
         ) : null}
       </Pressable>
-      {isLoading ? (
-        <Text style={sectionKitStyles.emptyText}>
-          {t("workspace.git.pr.empty.loadingPipeline")}
-        </Text>
+      {summary.status === "failure" && onInvestigate ? (
+        <PipelineRecoveryButton onPress={onInvestigate} />
       ) : null}
-      {!isLoading && pipeline && pipeline.stages.length === 0 ? (
-        <Text style={sectionKitStyles.emptyText}>{t("workspace.git.pr.empty.noJobs")}</Text>
-      ) : null}
-      {!isLoading && pipeline && pipeline.stages.length > 0
-        ? pipeline.stages.map((stage) => <PipelineStageGroup key={stage.name} stage={stage} />)
-        : null}
-      {!isLoading && !pipeline && error ? (
-        <Text style={sectionKitStyles.emptyText}>
-          {t("workspace.git.pr.empty.pipelineJobsLoadFailed")}
-        </Text>
-      ) : null}
-    </Section>
+    </View>
   );
 }
 
-function PipelineStageGroup({ stage }: { stage: CheckoutPipelineStage }) {
+function PipelineStageGroup({
+  stage,
+  onInvestigate,
+}: {
+  stage: CheckoutPipelineStage;
+  onInvestigate: (job: CheckoutPipelineJob) => void;
+}) {
   return (
     <View>
       <View style={styles.pipelineStageHeader}>
@@ -212,13 +261,19 @@ function PipelineStageGroup({ stage }: { stage: CheckoutPipelineStage }) {
         </Text>
       </View>
       {stage.jobs.map((job) => (
-        <PipelineJobRow key={job.id} job={job} />
+        <PipelineJobRow key={job.id} job={job} onInvestigate={onInvestigate} />
       ))}
     </View>
   );
 }
 
-function PipelineJobRow({ job }: { job: CheckoutPipelineJob }) {
+function PipelineJobRow({
+  job,
+  onInvestigate,
+}: {
+  job: CheckoutPipelineJob;
+  onInvestigate: (job: CheckoutPipelineJob) => void;
+}) {
   const { t } = useTranslation();
   const handlePress = useCallback(() => {
     if (job.url) {
@@ -226,22 +281,196 @@ function PipelineJobRow({ job }: { job: CheckoutPipelineJob }) {
     }
   }, [job.url]);
   const duration = formatPipelineDuration(job.durationSeconds);
+  const investigate = useStableEvent(() => onInvestigate(job));
   return (
-    <Pressable onPress={handlePress} style={jobRowPressableStyle} disabled={!job.url}>
-      <GitLabPipelineStatusIcon status={job.status} allowFailure={job.allowFailure} />
-      <Text style={sectionKitStyles.checkName} numberOfLines={1}>
-        {job.name}
-      </Text>
-      {job.allowFailure ? (
-        <Text style={sectionKitStyles.checkWorkflow} numberOfLines={1}>
-          {t("workspace.git.pr.empty.allowedToFail")}
+    <View style={styles.recoveryRow}>
+      <Pressable onPress={handlePress} style={jobRowPressableStyle} disabled={!job.url}>
+        <GitLabPipelineStatusIcon status={job.status} allowFailure={job.allowFailure} />
+        <Text style={sectionKitStyles.checkName} numberOfLines={1}>
+          {job.name}
         </Text>
+        {job.allowFailure ? (
+          <Text style={sectionKitStyles.checkWorkflow} numberOfLines={1}>
+            {t("workspace.git.pr.empty.allowedToFail")}
+          </Text>
+        ) : null}
+        <View style={sectionKitStyles.checkTrailing}>
+          {duration ? <Text style={sectionKitStyles.checkDuration}>{duration}</Text> : null}
+        </View>
+      </Pressable>
+      {classifyGitlabPipelineJob(job) === "failure" ? (
+        <PipelineRecoveryButton onPress={investigate} />
       ) : null}
-      <View style={sectionKitStyles.checkTrailing}>
-        {duration ? <Text style={sectionKitStyles.checkDuration}>{duration}</Text> : null}
-      </View>
-    </Pressable>
+    </View>
   );
+}
+
+function PipelineRecoveryButton({ onPress }: { onPress: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <Button variant="ghost" size="sm" onPress={onPress} testID="git-recovery-open-gitlab">
+      {t("gitRecovery.title", { defaultValue: "Investigate with Agent" })}
+    </Button>
+  );
+}
+
+type PrStatus = Awaited<ReturnType<DaemonClient["checkoutPrStatus"]>>["status"];
+
+function currentPipelineKey(status: PrStatus, number: number, pipelineId: number) {
+  const facts = GitlabMergeFactsSchema.safeParse(status?.forgeSpecific);
+  if (!status || status.number !== number || !facts.success) return null;
+  const summary = deriveGitlabPipelineSummary(facts.data);
+  if (!summary || summary.id !== pipelineId) return null;
+  return JSON.stringify([status.number, status.url, status.headSha, status.state, summary]);
+}
+
+function failedJobKey(pipeline: CheckoutPipeline | null, jobId: number) {
+  const job = pipeline?.stages.flatMap((stage) => stage.jobs).find(({ id }) => id === jobId);
+  if (!pipeline || !job || classifyGitlabPipelineJob(job) !== "failure") return null;
+  return JSON.stringify([pipeline.id, pipeline.sha, pipeline.ref, job.id, job.stage, job.name]);
+}
+
+function failedPipelineKey(pipeline: CheckoutPipeline | null) {
+  if (!pipeline || mapPipelineStatus(pipeline.status) !== "failure") return null;
+  return JSON.stringify([pipeline.id, pipeline.sha, pipeline.ref]);
+}
+
+interface PipelineRecovery {
+  draft: RecoveryDraft;
+  prKey: string | null;
+  jobId: number | null;
+  jobKey: string | null;
+  pipelineKey: string | null;
+  branchKnown: boolean;
+}
+
+function usePipelineRecovery({
+  serverId,
+  cwd,
+  changeRequestNumber,
+  summary,
+  pipeline,
+  open,
+}: {
+  serverId: string;
+  cwd: string;
+  changeRequestNumber: number;
+  summary: GitlabPipelineSummary;
+  pipeline: CheckoutPipeline | null;
+  open: boolean;
+}) {
+  const { t } = useTranslation();
+  const pane = useOptionalPaneContext();
+  const { status } = useCheckoutStatusQuery({ serverId, cwd });
+  const { status: request } = useCheckoutPrStatusQuery({ serverId, cwd });
+  const branchKnown = status?.isGit === true && !status.error;
+  const prKey = currentPipelineKey(request, changeRequestNumber, summary.id);
+  const [recovery, setRecovery] = useState<PipelineRecovery | null>(null);
+  const close = useCallback(() => setRecovery(null), []);
+  const openRecovery = useStableEvent((job: CheckoutPipelineJob | null) => {
+    const jobId = job?.id ?? null;
+    const jobKey = jobId === null ? null : failedJobKey(pipeline, jobId);
+    const pipelineKey = failedPipelineKey(pipeline);
+    if (job ? !jobKey : summary.status !== "failure" || (pipeline && !pipelineKey)) return;
+    const scope = captureRecoveryScope(
+      {
+        serverId,
+        cwd,
+        repoRoot: branchKnown ? status.repoRoot : cwd,
+        branch: branchKnown ? status.currentBranch : null,
+      },
+      pane?.workspaceId,
+    );
+    const subject = t("gitRecovery.pipelineSubject", {
+      defaultValue: "MR !{{request}} · Pipeline #{{pipeline}}",
+      request: changeRequestNumber,
+      pipeline: summary.id,
+    });
+    const evidence = JSON.stringify(
+      {
+        mergeRequest: { number: changeRequestNumber, url: request?.url },
+        pipeline: {
+          id: summary.id,
+          url: summary.url,
+          status: summary.rawStatus,
+          sha: pipeline?.sha,
+        },
+        job: job && {
+          id: job.id,
+          name: job.name,
+          stage: job.stage,
+          status: job.status,
+          url: job.url,
+        },
+      },
+      null,
+      2,
+    );
+    setRecovery({
+      draft: makeRecoveryDraft({ scope, kind: "check", subject, evidence, missingLogs: true }),
+      prKey,
+      jobId,
+      jobKey,
+      pipelineKey,
+      branchKnown,
+    });
+  });
+  const openPipeline = useCallback(() => openRecovery(null), [openRecovery]);
+  const isCurrent = useStableEvent(() => {
+    if (!open || !recovery || prKey !== recovery.prKey) return false;
+    if (recovery.draft.scope.serverId !== serverId || recovery.draft.scope.cwd !== cwd) {
+      return false;
+    }
+    if (recovery.jobId === null) {
+      return (
+        summary.status === "failure" &&
+        (recovery.pipelineKey === null || failedPipelineKey(pipeline) === recovery.pipelineKey)
+      );
+    }
+    return failedJobKey(pipeline, recovery.jobId) === recovery.jobKey;
+  });
+  const verify = useStableEvent(async (client: DaemonClient) => {
+    if (!recovery?.prKey || !(await verifyRecoveryBranch(client, recovery.draft.scope)))
+      return false;
+    const response = await client.checkoutPrStatus(cwd);
+    if (
+      response.error ||
+      currentPipelineKey(response.status, changeRequestNumber, summary.id) !== recovery.prKey
+    ) {
+      return false;
+    }
+    if (recovery.jobId === null && recovery.pipelineKey === null) return true;
+    const result = await client.checkoutForgeGetCheckDetails({
+      cwd,
+      checkRunId: summary.id,
+      changeRequestNumber,
+    });
+    if (!result.success || result.details?.checkRunId !== summary.id) return false;
+    const current = result.details.pipeline ?? null;
+    return recovery.jobId === null
+      ? failedPipelineKey(current) === recovery.pipelineKey
+      : failedJobKey(current, recovery.jobId) === recovery.jobKey;
+  });
+  const preview = recovery ? (
+    <GitRecoveryPreview
+      standalone
+      draft={recovery.draft}
+      isCurrent={isCurrent}
+      verify={verify}
+      canSend={recovery.branchKnown && !!recovery.prKey}
+      branchKnown={recovery.branchKnown}
+      onClose={close}
+    />
+  ) : null;
+  const hasFailedJobs = pipeline?.stages.some(({ jobs }) =>
+    jobs.some((job) => classifyGitlabPipelineJob(job) === "failure"),
+  );
+  const canOpenPipeline = !hasFailedJobs && (!pipeline || failedPipelineKey(pipeline) !== null);
+  return {
+    preview,
+    openJob: openRecovery,
+    openPipeline: canOpenPipeline ? openPipeline : undefined,
+  };
 }
 
 function GitLabPipelineStatusIcon({
@@ -271,6 +500,8 @@ export const gitlabForgeView = {
 } satisfies ClientForgeViewModule;
 
 const styles = StyleSheet.create((theme) => ({
+  recoveryRow: { flexDirection: "row", alignItems: "center", paddingRight: theme.spacing[2] },
+  link: { flex: 1, minWidth: 0 },
   approvalsBadge: {
     flexDirection: "row",
     alignItems: "center",
@@ -300,6 +531,8 @@ const styles = StyleSheet.create((theme) => ({
     flexShrink: 1,
   },
   pipelineJobRow: {
+    flex: 1,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     gap: theme.spacing[2],

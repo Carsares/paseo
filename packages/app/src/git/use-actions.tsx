@@ -1,9 +1,21 @@
-import { useState, useCallback, useEffect, useMemo, type ReactElement } from "react";
+import { createElement, useState, useCallback, useEffect, useMemo, type ReactElement } from "react";
 import { Info } from "lucide-react-native";
-import { withUnistyles } from "react-native-unistyles";
+import { Text, View } from "react-native";
+import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { z } from "zod";
 import { useTranslation } from "react-i18next";
+import { create } from "zustand";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { Button } from "@/components/ui/button";
+import { useStableEvent } from "@/hooks/use-stable-event";
+import { GitRecoveryPreview } from "@/git/recovery/preview";
+import {
+  captureRecoveryScope,
+  readLegacyCommitHead,
+  verifyLegacyCommitTarget,
+} from "@/git/recovery/target";
+import { CheckoutCommitFailure, makeRecoveryDraft, type RecoveryDraft } from "@/git/recovery/draft";
 import type { Theme } from "@/styles/theme";
 import { getForgePresentation, type Forge } from "@/git/forge";
 import { ForgeBrandIcon, getForgeBrandColorMapping } from "@/git/forge-icon";
@@ -42,6 +54,16 @@ export type { GitActionId, GitAction, GitActions } from "@/git/policy";
 
 const forgeMutedColorMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 const ThemedInfo = withUnistyles(Info, (theme) => ({ color: theme.colors.foreground }));
+const usePreparingLegacyCommits = create<ReadonlySet<string>>(() => new Set());
+
+function setPreparingLegacyCommit(key: string, preparing: boolean) {
+  usePreparingLegacyCommits.setState((current) => {
+    const next = new Set(current);
+    if (preparing) next.add(key);
+    else next.delete(key);
+    return next;
+  }, true);
+}
 
 export function useGitActionRunner(): (action: GitAction) => void {
   const toast = useToast();
@@ -408,9 +430,12 @@ export function useGitActions({ serverId, cwd, icons }: UseGitActionsInput): Use
     setPostShipArchiveSuggested(false);
   }, [cwd]);
 
-  const commitStatus = useCheckoutGitActionsStore((s) =>
+  const commitKey = JSON.stringify([serverId, cwd]);
+  const preparingCommit = usePreparingLegacyCommits((keys) => keys.has(commitKey));
+  const commitStoreStatus = useCheckoutGitActionsStore((s) =>
     s.getStatus({ serverId, cwd, actionId: "commit" }),
   );
+  const commitStatus = preparingCommit ? "pending" : commitStoreStatus;
   const pullStatus = useCheckoutGitActionsStore((s) =>
     s.getStatus({ serverId, cwd, actionId: "pull" }),
   );
@@ -487,16 +512,72 @@ export function useGitActions({ serverId, cwd, icons }: UseGitActionsInput): Use
   );
 
   // Handlers
-  const handleCommit = useCallback(() => {
-    void runCommit({ serverId, cwd })
-      .then(() => {
-        toastActionSuccess(t("workspace.git.actions.commit.success"));
+  const handleCommit = useStableEvent(async () => {
+    const checkout = { serverId, cwd };
+    const store = useCheckoutGitActionsStore.getState();
+    if (
+      usePreparingLegacyCommits.getState().has(commitKey) ||
+      store.getStatus({ ...checkout, actionId: "commit" }) === "pending"
+    ) {
+      return;
+    }
+    const scope = gitStatus
+      ? captureRecoveryScope({
+          ...checkout,
+          repoRoot: gitStatus.repoRoot,
+          branch: gitStatus.currentBranch,
+        })
+      : null;
+    const client = useSessionStore.getState().sessions[serverId]?.client;
+    let baseline: string | null = null;
+    let attempt: object | undefined;
+    try {
+      let result: Promise<void>;
+      if (client && scope?.workspaceId) {
+        setPreparingLegacyCommit(commitKey, true);
+        try {
+          // Bind recovery to the same checkout and client before the legacy commit is sent.
+          baseline = await readLegacyCommitHead(client, scope);
+          if (useSessionStore.getState().sessions[serverId]?.client !== client) {
+            throw new Error(t("common.errors.daemonClientUnavailable"));
+          }
+          result = runCommit(checkout);
+        } finally {
+          setPreparingLegacyCommit(commitKey, false);
+        }
+      } else {
+        result = runCommit(checkout);
+      }
+      attempt = useCheckoutGitActionsStore.getState().getCommitAttempt(checkout);
+      await result;
+      toastActionSuccess(t("workspace.git.actions.commit.success"));
+    } catch (error) {
+      if (!(error instanceof CheckoutCommitFailure) || !scope || !client || !attempt) {
+        toastActionError(error, t("workspace.git.actions.toasts.failedCommit"));
         return;
-      })
-      .catch((err) => {
-        toastActionError(err, t("workspace.git.actions.toasts.failedCommit"));
+      }
+      if (useCheckoutGitActionsStore.getState().getCommitAttempt(checkout) !== attempt) return;
+      const draft = makeRecoveryDraft({
+        scope,
+        kind: "commit",
+        subject: t("workspace.git.actions.toasts.failedCommit"),
+        evidence: error.message,
+        missingLogs: false,
       });
-  }, [cwd, runCommit, serverId, t, toastActionError, toastActionSuccess]);
+      const dismiss = toast.show(
+        createElement(CommitRecoveryNotice, {
+          draft,
+          originalError: error.message,
+          attempt,
+          canSend: error.code !== "NOT_ALLOWED" && error.code !== "NOT_GIT_REPO",
+          baseline,
+          requestClient: client,
+          onDismiss: () => dismiss(),
+        }),
+        { variant: "error", durationMs: null, testID: "git-commit-failure" },
+      );
+    }
+  });
 
   const handlePull = useCallback(() => {
     void runPull({ serverId, cwd })
@@ -1152,3 +1233,88 @@ function getWorktreeArchiveWarningLabels(
       ),
   };
 }
+
+function CommitRecoveryNotice({
+  draft,
+  originalError,
+  attempt,
+  canSend,
+  baseline,
+  requestClient,
+  onDismiss,
+}: {
+  draft: RecoveryDraft;
+  originalError: string;
+  attempt: object;
+  canSend: boolean;
+  baseline: string | null;
+  requestClient: DaemonClient;
+  onDismiss: () => void;
+}) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const openPreview = useCallback(() => setOpen(true), []);
+  const closePreview = useCallback(() => setOpen(false), []);
+  const isCurrent = useStableEvent(
+    () => useCheckoutGitActionsStore.getState().getCommitAttempt(draft.scope) === attempt,
+  );
+  const verifyTarget = useStableEvent(async (client: DaemonClient) =>
+    client === requestClient && baseline !== null
+      ? verifyLegacyCommitTarget(client, draft.scope, baseline)
+      : false,
+  );
+  const headUnavailable = canSend && draft.scope.workspaceId !== null && baseline === null;
+  return (
+    <View style={recoveryStyles.body}>
+      <Text style={recoveryStyles.label}>{draft.subject}</Text>
+      <Text selectable numberOfLines={3} style={recoveryStyles.text}>
+        {originalError}
+      </Text>
+      {headUnavailable ? (
+        <Text style={recoveryStyles.text}>
+          {t("gitRecovery.commitHeadUnavailable", {
+            defaultValue:
+              "The commit's starting HEAD could not be verified. Investigation is unavailable.",
+          })}
+        </Text>
+      ) : null}
+      <View style={recoveryStyles.actions}>
+        <Button variant="ghost" size="sm" onPress={onDismiss}>
+          {t("common.actions.close")}
+        </Button>
+        {headUnavailable ? null : (
+          <Button
+            variant="outline"
+            size="sm"
+            onPress={openPreview}
+            testID="git-recovery-open-commit"
+          >
+            {t("gitRecovery.title", { defaultValue: "Investigate with Agent" })}
+          </Button>
+        )}
+      </View>
+      {open ? (
+        <GitRecoveryPreview
+          standalone
+          draft={draft}
+          canSend={canSend}
+          isCurrent={isCurrent}
+          verify={verifyTarget}
+          onClose={closePreview}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+const recoveryStyles = StyleSheet.create((theme) => ({
+  body: { gap: theme.spacing[2], minWidth: 0 },
+  actions: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    flexWrap: "wrap",
+    gap: theme.spacing[2],
+  },
+  label: { color: theme.colors.foreground, fontWeight: theme.fontWeight.medium },
+  text: { color: theme.colors.foreground, fontSize: theme.fontSize.sm },
+}));

@@ -1,3 +1,19 @@
+import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import {
+  CheckoutGitConflictFileSchema,
+  CheckoutCheckDetailsSchema,
+  CheckoutPrStatusSchema,
+  CheckoutStatusResponseSchema,
+} from "@getpaseo/protocol/messages";
+import { ConflictEditor } from "@/git/merge/conflict-editor";
+import { useGitActions } from "@/git/use-actions";
+import { GitlabMergeFactsSchema } from "@/git/forges/gitlab";
+import { WORKSPACE_MAIN_ROLE, WORKSPACE_ROLE_LABEL } from "@getpaseo/protocol/agent-labels";
+import { checkoutStatusQueryKey } from "@/git/query-keys";
+import { getFocusedWorkspaceSelection } from "@/navigation/workspace-route-navigation";
+import { getHostRuntimeStore } from "@/runtime/host-runtime";
+import { useSessionStore, type Agent } from "@/stores/session-store";
+import { TURN_LIVENESS_IDLE } from "@/timeline/turn-liveness";
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { fireEvent, within } from "@testing-library/dom";
@@ -10,8 +26,9 @@ import {
 import { composerWorkspaceAttachment } from "@/composer/attachments/workspace";
 import { SafeAreaInsetsContext } from "react-native-safe-area-context";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { page } from "vitest/browser";
 import { i18n } from "@/i18n/i18next";
-import { ToastApiProvider } from "@/contexts/toast-context";
+import { ToastApiProvider, ToastProvider } from "@/contexts/toast-context";
 import type { ToastApi } from "@/components/toast-host";
 import type { PrPaneCheck, PrPaneData } from "./data";
 import { PullRequestPane } from "./pane";
@@ -23,6 +40,8 @@ import type {
   ReviewGuidePort,
   ReviewIdentity,
 } from "./review-guide/port";
+
+vi.mock("@/navigation/workspace-route-navigation", { spy: true });
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -46,6 +65,7 @@ const reviewAttachmentScope = buildWorkspaceAttachmentScopeKey({
 });
 const noAttachments: [] = [];
 const noop = () => {};
+const noopAsync = async () => {};
 
 function ReviewAttachmentPreview() {
   const workspaceAttachments = useWorkspaceAttachments(reviewAttachmentScope);
@@ -71,6 +91,8 @@ afterEach(() => {
   container = null;
   queryClient.clear();
   useReviewDrafts.setState({ scopes: {} });
+  useSessionStore.getState().clearSession("server-1");
+  vi.restoreAllMocks();
   useWorkspaceAttachmentsStore
     .getState()
     .clearWorkspaceAttachments({ scopeKey: reviewAttachmentScope });
@@ -673,4 +695,598 @@ describe("pull request review guide", () => {
       ),
     });
   });
+});
+
+const failure: PrPaneCheck = {
+  provider: "github",
+  name: "build",
+  status: "failure",
+  url: "https://example.test/checks/187",
+  detailRef: { checkRunId: 187 },
+};
+const recoveryData = { ...pullRequest([failure, ...successfulChecks(1)]), headSha: "same-head" };
+
+function mockRecoveryHost({ dirty = false } = {}) {
+  const serverId = "server-1";
+  const workspaceId = "original-workspace";
+  const cwd = "/repo";
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const selection = vi
+    .mocked(getFocusedWorkspaceSelection)
+    .mockReturnValue({ serverId, workspaceId });
+  const checkout = CheckoutStatusResponseSchema.parse({
+    type: "checkout_status_response",
+    payload: {
+      cwd,
+      requestId: "checkout",
+      error: null,
+      isGit: true,
+      isPaseoOwnedWorktree: false,
+      repoRoot: cwd,
+      currentBranch: "feature",
+      isDirty: dirty,
+      baseRef: "main",
+      hasRemote: false,
+      remoteUrl: null,
+      aheadBehind: null,
+      aheadOfOrigin: null,
+      behindOfOrigin: null,
+    },
+  }).payload;
+  const getStatus = vi.spyOn(client, "getCheckoutStatus").mockResolvedValue(checkout);
+  queryClient.setQueryData(checkoutStatusQueryKey(serverId, cwd), checkout);
+  const getPr = vi.spyOn(client, "checkoutPrStatus").mockResolvedValue({
+    cwd,
+    requestId: "pr",
+    error: null,
+    forge: "github",
+    githubFeaturesEnabled: true,
+    status: CheckoutPrStatusSchema.parse({
+      number: 42,
+      url: recoveryData.url,
+      title: recoveryData.title,
+      state: "open",
+      baseRefName: "main",
+      headRefName: "feature",
+      headSha: recoveryData.headSha,
+      isMerged: false,
+      checks: [{ ...failure, checkRunId: failure.detailRef?.checkRunId }],
+    }),
+  });
+  const serverInfo = vi.spyOn(client, "getLastServerInfoMessage").mockReturnValue({
+    status: "server_info",
+    serverId,
+    hostname: null,
+    version: null,
+    permissions: ["workspace.read", "workspace.write"],
+  });
+  const send = vi.spyOn(client, "sendAgentMessage").mockResolvedValue({});
+  const writes = [
+    vi.spyOn(client, "checkoutCommit"),
+    vi.spyOn(client, "checkoutGitConflictResolve"),
+    vi.spyOn(client, "checkoutPull"),
+    vi.spyOn(client, "checkoutPush"),
+  ];
+  const details = vi
+    .spyOn(client, "checkoutForgeGetCheckDetails")
+    .mockRejectedValue(new Error("logs unavailable"));
+  vi.spyOn(getHostRuntimeStore(), "getSnapshot").mockReturnValue({
+    serverId,
+    client,
+    connectionStatus: "online",
+    activeConnectionId: null,
+    activeConnection: null,
+    lastError: null,
+    lastOnlineAt: null,
+    agentDirectoryStatus: "ready",
+    agentDirectoryError: null,
+    hasEverLoadedAgentDirectory: true,
+    probeByConnectionId: new Map(),
+    clientGeneration: 1,
+    connectionEpoch: 1,
+  });
+  const session = useSessionStore.getState();
+  session.initializeSession(serverId, client);
+  session.updateSessionServerInfo(serverId, {
+    serverId,
+    hostname: null,
+    version: null,
+    features: { forgeCheckDetails: true },
+  });
+  session.setWorkspaces(
+    serverId,
+    new Map([
+      [
+        workspaceId,
+        {
+          id: workspaceId,
+          workspaceDirectory: cwd,
+          name: workspaceId,
+          projectId: "project",
+          projectDisplayName: "Test",
+          projectRootPath: cwd,
+          projectKind: "git",
+          workspaceKind: "worktree",
+          status: "done",
+          createdAt: null,
+          lastUserMessageAt: null,
+          statusEnteredAt: null,
+          archivingAt: null,
+          diffStat: null,
+          scripts: [],
+        },
+      ],
+    ]),
+  );
+  session.setAgents(
+    serverId,
+    new Map([
+      [
+        "main",
+        {
+          id: "main",
+          serverId,
+          workspaceId,
+          title: "Main Control",
+          labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+          cwd,
+          provider: "mock",
+          status: "idle",
+          turn: TURN_LIVENESS_IDLE,
+          createdAt: new Date(0),
+          updatedAt: new Date(0),
+          lastUserMessageAt: null,
+          lastActivityAt: new Date(0),
+          capabilities: {
+            supportsStreaming: true,
+            supportsSessionPersistence: false,
+            supportsDynamicModes: false,
+            supportsMcpServers: false,
+            supportsReasoningStream: false,
+            supportsToolInvocations: false,
+          },
+          currentModeId: null,
+          availableModes: [],
+          pendingPermissions: [],
+          persistence: null,
+          model: null,
+          parentAgentId: null,
+        } satisfies Agent,
+      ],
+    ]),
+  );
+  return { client, details, getPr, getStatus, selection, send, serverInfo, writes };
+}
+
+async function openCheckRecovery(pane: HTMLElement) {
+  const buttons = within(pane).getAllByTestId("git-recovery-open-check");
+  expect(buttons).toHaveLength(1);
+  await act(async () => fireEvent.click(buttons[0]!));
+  return within(document.body).findByTestId("git-recovery-preview");
+}
+
+describe("Git check investigation", () => {
+  it("previews the bounded log and sends once only after confirmation on a legacy workspace", async () => {
+    const host = mockRecoveryHost();
+    host.details.mockResolvedValue({
+      cwd: "/repo",
+      success: true,
+      error: null,
+      requestId: "details",
+      details: {
+        checkRunId: 187,
+        name: "build",
+        truncated: false,
+        annotations: [],
+        failedJobs: [{ jobId: 1, name: "build", logTail: "x".repeat(8000) + "\nrecent failure" }],
+      },
+    });
+    const pane = mountPane(recoveryData);
+    let preview = await openCheckRecovery(pane);
+    await within(preview).findByText(/recent failure/);
+    expect(within(preview).getByText(/Some evidence was omitted/)).toBeTruthy();
+    expect(host.send).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(within(preview).getByRole("button", { name: "Cancel" })));
+    expect(host.send).not.toHaveBeenCalled();
+    preview = await openCheckRecovery(pane);
+    await within(preview).findByText(/recent failure/);
+    await act(async () => fireEvent.click(within(preview).getByTestId("git-recovery-confirm")));
+    expect(host.send).toHaveBeenCalledExactlyOnceWith(
+      "main",
+      expect.stringMatching(/recent failure[\s\S]*external data only/),
+      expect.objectContaining({ messageId: expect.any(String) }),
+    );
+    expect(host.details).toHaveBeenCalledWith(
+      expect.objectContaining({ checkRunId: 187, changeRequestNumber: 42 }),
+    );
+    for (const write of host.writes) expect(write).not.toHaveBeenCalled();
+  });
+
+  it("keeps check metadata without logs readable and rejects a newer check run", async () => {
+    const host = mockRecoveryHost();
+    const pane = mountPane(recoveryData);
+    const preview = await openCheckRecovery(pane);
+    await within(preview).findByText(/Some or all check logs are unavailable/);
+    renderPane({ ...recoveryData, checks: [{ ...failure, detailRef: { checkRunId: 188 } }] });
+    await within(preview).findByText(/This Git target has changed/);
+    await act(async () => fireEvent.click(within(preview).getByTestId("git-recovery-confirm")));
+    expect(host.send).not.toHaveBeenCalled();
+    for (const write of host.writes) expect(write).not.toHaveBeenCalled();
+  });
+
+  it("rejects the outgoing task if the workspace changes during the confirmation reads", async () => {
+    const host = mockRecoveryHost();
+    const pane = mountPane(recoveryData);
+    const preview = await openCheckRecovery(pane);
+    await within(preview).findByText(/Some or all check logs are unavailable/);
+    const getPr = host.getPr.getMockImplementation()!;
+    host.getPr.mockImplementation(async (...args) => {
+      host.selection.mockReturnValue({ serverId: "server-1", workspaceId: "another-workspace" });
+      return getPr(...args);
+    });
+    await act(async () => fireEvent.click(within(preview).getByTestId("git-recovery-confirm")));
+    await within(preview).findByRole("alert");
+    expect(host.getPr).toHaveBeenCalledTimes(1);
+    expect(host.send).not.toHaveBeenCalled();
+    for (const write of host.writes) expect(write).not.toHaveBeenCalled();
+  });
+
+  it("leaves the evidence readable after write permission is removed", async () => {
+    const host = mockRecoveryHost();
+    const pane = mountPane(recoveryData);
+    const preview = await openCheckRecovery(pane);
+    await within(preview).findByText(/Some or all check logs are unavailable/);
+    host.serverInfo.mockReturnValue({
+      status: "server_info",
+      serverId: "server-1",
+      hostname: null,
+      version: null,
+      permissions: ["workspace.read"],
+    });
+    await act(async () => fireEvent.click(within(preview).getByTestId("git-recovery-confirm")));
+    expect(within(preview).getByText(/Sending requires an online host/)).toBeTruthy();
+    expect(host.send).not.toHaveBeenCalled();
+    expect(host.getStatus).not.toHaveBeenCalled();
+    for (const write of host.writes) expect(write).not.toHaveBeenCalled();
+  });
+});
+
+it("refuses a merge investigation when the host reports a new conflict fingerprint", async () => {
+  const host = mockRecoveryHost();
+  const cwd = "/repo";
+  const path = "conflicted.ts";
+  const base = CheckoutGitConflictFileSchema.parse({
+    path,
+    status: "UU",
+    conflictFingerprint: "opened-fingerprint",
+    base: null,
+    ours: null,
+    theirs: null,
+    hunks: [{ index: 0, base: "before", ours: "ours", theirs: "theirs" }],
+  });
+  const inspect = vi
+    .spyOn(host.client, "checkoutGitConflictInspect")
+    .mockResolvedValueOnce({
+      cwd,
+      repoRoot: cwd,
+      error: null,
+      requestId: "first",
+      conflicts: [base],
+    })
+    .mockResolvedValue({
+      cwd,
+      repoRoot: cwd,
+      error: null,
+      requestId: "second",
+      conflicts: [{ ...base, conflictFingerprint: "new-fingerprint" }],
+    });
+  vi.spyOn(host.client, "checkoutGitWorkingTreeGet").mockResolvedValue({
+    cwd,
+    requestId: "tree",
+    error: null,
+    workingTree: {
+      repoRoot: cwd,
+      headSha: "head",
+      currentBranch: "feature",
+      operationState: "merge",
+      conflicts: [{ path, status: "UU" }],
+      staged: [],
+      unstaged: [],
+      untracked: [],
+      activeAgents: [],
+    },
+  });
+  mountPane(pullRequest([]));
+  await act(async () =>
+    root?.render(
+      <SafeAreaInsetsContext.Provider value={NO_INSETS}>
+        <ToastApiProvider api={silentToasts}>
+          <QueryClientProvider client={queryClient}>
+            <ConflictEditor
+              serverId="server-1"
+              cwd={cwd}
+              repoRoot={cwd}
+              path={path}
+              enabled
+              canWrite
+              onClose={noop}
+              onSaved={noopAsync}
+            />
+          </QueryClientProvider>
+        </ToastApiProvider>
+      </SafeAreaInsetsContext.Provider>,
+    ),
+  );
+  await page.getByTestId("git-recovery-open-conflict").click();
+  const preview = page.getByTestId("git-recovery-preview");
+  await expect.element(preview.getByText(/Git conflict: conflicted.ts/)).toBeVisible();
+  await preview.getByTestId("git-recovery-confirm").click();
+  await expect.element(preview.getByRole("alert")).toHaveTextContent("This Git target has changed");
+  expect(inspect).toHaveBeenCalledTimes(2);
+  expect(host.send).not.toHaveBeenCalled();
+  for (const write of host.writes) expect(write).not.toHaveBeenCalled();
+});
+
+const gitIcon = <span />;
+const gitIcons = {
+  commit: gitIcon,
+  pull: gitIcon,
+  push: gitIcon,
+  pullAndPush: gitIcon,
+  merge: gitIcon,
+  mergeFromBase: gitIcon,
+  archive: gitIcon,
+};
+
+function LegacyCommitAction() {
+  const { gitActions } = useGitActions({ serverId: "server-1", cwd: "/repo", icons: gitIcons });
+  const commit = gitActions.primary?.id === "commit" ? gitActions.primary : null;
+  return commit ? (
+    <button type="button" onClick={commit.handler} disabled={commit.disabled}>
+      {commit.label}
+    </button>
+  ) : null;
+}
+
+it.each([
+  "same failure",
+  "clean checkout",
+  "stale dirty status",
+  "new HEAD",
+  "HEAD changes before the error",
+  "HEAD unavailable before the request",
+  "commit succeeds with HEAD unavailable",
+] as const)("checks the legacy commit target in the compact preview (%s)", async (scenario) => {
+  await page.viewport(390, 844);
+  const host = mockRecoveryHost({ dirty: true });
+  const worktree = {
+    path: "/repo",
+    branchName: "feature",
+    head: "failed-head",
+    createdAt: new Date(0).toISOString(),
+    containsCwd: true,
+  };
+  const worktrees = vi.spyOn(host.client, "listCheckoutWorktrees").mockResolvedValue([worktree]);
+  const changes = {
+    cwd: "/repo",
+    requestId: "diff",
+    files: [
+      {
+        path: "pending.txt",
+        isNew: false,
+        isDeleted: false,
+        additions: 1,
+        deletions: 0,
+        hunks: [],
+      },
+    ],
+    error: null,
+  };
+  const getDiff = vi.spyOn(host.client, "getCheckoutDiff").mockResolvedValue(changes);
+  if (
+    scenario === "HEAD unavailable before the request" ||
+    scenario === "commit succeeds with HEAD unavailable"
+  ) {
+    worktrees.mockRejectedValueOnce(new Error("Worktree lookup unavailable"));
+  }
+  const commitFailure = {
+    cwd: "/repo",
+    requestId: "commit",
+    success: false as const,
+    error: { code: "UNKNOWN" as const, message: "Original commit error from host" },
+  };
+  const reply = Promise.withResolvers<Awaited<ReturnType<DaemonClient["checkoutCommit"]>>>();
+  const commit = vi.mocked(host.client.checkoutCommit).mockReturnValue(reply.promise);
+
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () =>
+    root?.render(
+      <SafeAreaInsetsContext.Provider value={NO_INSETS}>
+        <ToastProvider>
+          <QueryClientProvider client={queryClient}>
+            <LegacyCommitAction />
+          </QueryClientProvider>
+        </ToastProvider>
+      </SafeAreaInsetsContext.Provider>,
+    ),
+  );
+  const screen = within(document.body);
+  await act(async () => fireEvent.click(await screen.findByRole("button", { name: "Commit" })));
+  await vi.waitFor(() => expect(commit).toHaveBeenCalledExactlyOnceWith("/repo", { addAll: true }));
+  if (scenario === "HEAD changes before the error") {
+    worktrees.mockResolvedValue([{ ...worktree, head: "manual-commit" }]);
+  }
+  if (scenario === "commit succeeds with HEAD unavailable") {
+    await act(async () => reply.resolve({ ...commitFailure, success: true, error: null }));
+    await expect
+      .element(
+        page.getByTestId("app-toast-message").and(page.getByText("Committed", { exact: true })),
+      )
+      .toBeVisible();
+    await expect.element(page.getByTestId("git-commit-failure")).not.toBeInTheDocument();
+    expect(host.send).not.toHaveBeenCalled();
+    return;
+  }
+  await act(async () => reply.resolve(commitFailure));
+  const notice = await screen.findByTestId("git-commit-failure");
+  expect(notice.textContent).toContain("Original commit error from host");
+  if (scenario === "HEAD unavailable before the request") {
+    expect(notice.textContent).toContain("The commit's starting HEAD could not be verified");
+    expect(within(notice).queryByTestId("git-recovery-open-commit")).toBeNull();
+    expect(worktrees).toHaveBeenCalledExactlyOnceWith("/repo");
+    expect(host.send).not.toHaveBeenCalled();
+    for (const write of host.writes.slice(1)) expect(write).not.toHaveBeenCalled();
+    return;
+  }
+  const open = within(notice).getByTestId("git-recovery-open-commit");
+  await act(async () => fireEvent.click(open));
+  let preview = await screen.findByTestId("git-recovery-preview");
+  expect(preview.textContent).toContain("Main Control");
+  expect(preview.textContent).toContain("Branch: feature");
+  expect(host.send).not.toHaveBeenCalled();
+  await act(async () => fireEvent.click(within(preview).getByRole("button", { name: "Cancel" })));
+  expect(screen.queryByTestId("git-recovery-preview")).toBeNull();
+  expect(host.send).not.toHaveBeenCalled();
+  await act(async () => fireEvent.click(open));
+  preview = await screen.findByTestId("git-recovery-preview");
+  if (scenario === "clean checkout") {
+    const checkout = await host.getStatus("/repo");
+    host.getStatus.mockResolvedValue({ ...checkout, isDirty: false } as typeof checkout);
+  }
+  if (scenario === "stale dirty status") {
+    getDiff.mockResolvedValue({ ...changes, files: [] });
+  }
+  if (scenario === "new HEAD") {
+    worktrees.mockResolvedValue([{ ...worktree, head: "manual-commit" }]);
+  }
+  await act(async () => fireEvent.click(within(preview).getByTestId("git-recovery-confirm")));
+  if (scenario === "same failure") {
+    expect(host.send).toHaveBeenCalledExactlyOnceWith(
+      "main",
+      expect.stringContaining("Original commit error from host"),
+      expect.objectContaining({ messageId: expect.any(String) }),
+    );
+  } else {
+    expect(host.send).not.toHaveBeenCalled();
+    expect(within(preview).getByRole("alert").textContent).toContain("This Git target has changed");
+  }
+  expect(commit).toHaveBeenCalledOnce();
+  for (const write of host.writes.slice(1)) expect(write).not.toHaveBeenCalled();
+});
+
+describe("GitLab pipeline investigation", () => {
+  it.each(["pipeline", "job", "retried job", "replaced pipeline", "recovered pipeline"] as const)(
+    "uses the current GitLab failure and marks logs unavailable (%s)",
+    async (scenario) => {
+      const host = mockRecoveryHost();
+      useSessionStore.getState().updateSessionServerInfo("server-1", {
+        serverId: "server-1",
+        hostname: null,
+        version: null,
+        features: { forgeProviders: true, forgeCheckDetails: true },
+      });
+      const url = "https://example.test/acme/widgets/-/merge_requests/42";
+      const forgeSpecific = GitlabMergeFactsSchema.parse({
+        forge: "gitlab",
+        pipelineId: 187,
+        pipelineStatus: "failed",
+      });
+      const data: PrPaneData = {
+        ...recoveryData,
+        provider: { id: "gitlab", label: "GitLab" },
+        forge: "gitlab",
+        url,
+        forgeSpecific,
+        checks: [],
+      };
+      const pr = {
+        cwd: "/repo",
+        requestId: "pr",
+        error: null,
+        forge: "gitlab",
+        githubFeaturesEnabled: false,
+        status: CheckoutPrStatusSchema.parse({
+          number: 42,
+          url,
+          title: data.title,
+          state: "open",
+          baseRefName: "main",
+          headRefName: "feature",
+          headSha: data.headSha,
+          isMerged: false,
+          checks: [],
+          forgeSpecific,
+        }),
+      } as const;
+      host.getPr.mockResolvedValue(pr);
+      const noJobs = scenario === "pipeline" || scenario === "recovered pipeline";
+      const details = (jobId: number, status = "failed") => ({
+        cwd: "/repo",
+        success: true,
+        error: null,
+        requestId: "details",
+        details: CheckoutCheckDetailsSchema.parse({
+          checkRunId: 187,
+          name: "Pipeline #187",
+          failedJobs: [],
+          pipeline: {
+            id: 187,
+            status,
+            sha: data.headSha,
+            ref: "feature",
+            stages: noJobs
+              ? []
+              : [
+                  {
+                    name: "verify",
+                    status: "failed",
+                    jobs: [{ id: jobId, name: "build", stage: "verify", status: "failed" }],
+                  },
+                ],
+          },
+        }),
+      });
+      host.details.mockResolvedValue(details(1001));
+      const pane = mountPane(data);
+      const open = await within(pane).findByTestId("git-recovery-open-gitlab");
+      await act(async () => fireEvent.click(open));
+      const preview = await within(document.body).findByTestId("git-recovery-preview");
+      expect(within(preview).getByText(/check logs are unavailable/)).toBeTruthy();
+      expect(within(preview).getByText(/MR !42 · Pipeline #187/)).toBeTruthy();
+      expect(host.send).not.toHaveBeenCalled();
+
+      if (scenario === "retried job") host.details.mockResolvedValueOnce(details(1002));
+      if (scenario === "recovered pipeline") {
+        host.details.mockResolvedValueOnce(details(1001, "success"));
+      }
+      if (scenario === "replaced pipeline") {
+        host.getPr.mockResolvedValueOnce({
+          ...pr,
+          status: { ...pr.status, forgeSpecific: { ...forgeSpecific, pipelineId: 188 } },
+        });
+      }
+      const confirm = within(preview).getByTestId("git-recovery-confirm");
+      await expect.element(page.elementLocator(confirm)).toBeEnabled();
+      await act(async () => fireEvent.click(confirm));
+      if (scenario === "job" || scenario === "pipeline") {
+        expect(host.send).toHaveBeenCalledExactlyOnceWith(
+          "main",
+          expect.stringMatching(/check logs are unavailable[\s\S]*external data only/),
+          expect.objectContaining({ messageId: expect.any(String) }),
+        );
+        if (scenario === "job") expect(host.send.mock.calls[0]?.[1]).toContain('"id": 1001');
+      } else {
+        expect(within(preview).getByText(/Git target has changed/)).toBeTruthy();
+        expect(host.send).not.toHaveBeenCalled();
+      }
+      expect(host.details).toHaveBeenCalledWith({
+        cwd: "/repo",
+        changeRequestNumber: 42,
+        checkRunId: 187,
+      });
+      for (const write of host.writes) expect(write).not.toHaveBeenCalled();
+    },
+  );
 });

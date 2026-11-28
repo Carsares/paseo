@@ -40,7 +40,7 @@ export function getCheckIdentity(check: PrPaneCheck): string {
     return `${check.provider}:check-run:${check.detailRef.checkRunId}`;
   }
   if (check.detailRef?.workflowRunId !== undefined) {
-    return `${check.provider}:workflow-run:${check.detailRef.workflowRunId}`;
+    return `${check.provider}:workflow-run:${check.detailRef.workflowRunId}:${check.name}:${check.url}`;
   }
   return `${check.provider}:${check.name}:${check.url}`;
 }
@@ -52,6 +52,7 @@ interface ChecksSectionProps {
   attachEnabled: boolean;
   loadingCheckKeys: ReadonlySet<string>;
   onAddLogsToChat: (check: PrPaneCheck) => void;
+  onInvestigate?: (check: PrPaneCheck) => void;
 }
 
 /**
@@ -65,6 +66,7 @@ export function ChecksSection({
   attachEnabled,
   loadingCheckKeys,
   onAddLogsToChat,
+  onInvestigate,
 }: ChecksSectionProps) {
   const { t } = useTranslation();
   const summary = useMemo(() => summarizeChecks(checks, t), [checks, t]);
@@ -116,6 +118,7 @@ export function ChecksSection({
               attachEnabled={attachEnabled}
               loadingCheckKeys={loadingCheckKeys}
               onAddLogsToChat={onAddLogsToChat}
+              onInvestigate={onInvestigate}
             />
           ))}
         </View>
@@ -131,6 +134,7 @@ function CheckGroup({
   attachEnabled,
   loadingCheckKeys,
   onAddLogsToChat,
+  onInvestigate,
 }: {
   group: ChecksGroup;
   collapsed: boolean;
@@ -138,6 +142,7 @@ function CheckGroup({
   attachEnabled: boolean;
   loadingCheckKeys: ReadonlySet<string>;
   onAddLogsToChat: (check: PrPaneCheck) => void;
+  onInvestigate?: (check: PrPaneCheck) => void;
 }) {
   const handlePress = useCallback(() => onToggle(group.status), [group.status, onToggle]);
   return (
@@ -161,6 +166,7 @@ function CheckGroup({
                 attachEnabled={attachEnabled}
                 isAddingLogsToChat={loadingCheckKeys.has(checkKey)}
                 onAddLogsToChat={onAddLogsToChat}
+                onInvestigate={onInvestigate}
               />
             );
           })}
@@ -173,11 +179,13 @@ function CheckRow({
   attachEnabled,
   isAddingLogsToChat,
   onAddLogsToChat,
+  onInvestigate,
 }: {
   check: PrPaneCheck;
   attachEnabled: boolean;
   isAddingLogsToChat: boolean;
   onAddLogsToChat: (check: PrPaneCheck) => void;
+  onInvestigate?: (check: PrPaneCheck) => void;
 }) {
   const { t } = useTranslation();
   const handlePress = useCallback(() => {
@@ -190,9 +198,17 @@ function CheckRow({
     },
     [check, onAddLogsToChat],
   );
+  const handleInvestigate = useCallback(
+    (event: GestureResponderEvent) => {
+      event.stopPropagation();
+      onInvestigate?.(check);
+    },
+    [check, onInvestigate],
+  );
+  const presentation = classifyCheck(check);
   return (
     <Pressable onPress={handlePress} style={rowPressableStyle} testID="pr-pane-check-row">
-      <CheckPresentationIcon presentation={classifyCheck(check)} size={14} />
+      <CheckPresentationIcon presentation={presentation} size={14} />
       <Text style={sectionKitStyles.checkName} numberOfLines={1}>
         {check.name}
       </Text>
@@ -214,6 +230,17 @@ function CheckRow({
             {isAddingLogsToChat
               ? t("workspace.git.pr.actions.addingToChat")
               : t("workspace.git.pr.actions.addToChat")}
+          </Button>
+        ) : null}
+        {onInvestigate && presentation === "failure" ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            onPress={handleInvestigate}
+            style={styles.addButton}
+            testID="git-recovery-open-check"
+          >
+            {t("gitRecovery.title", { defaultValue: "Investigate with Agent" })}
           </Button>
         ) : null}
         {check.timing && <Text style={sectionKitStyles.checkDuration}>{check.timing}</Text>}

@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { resolveComposerEditorShortcut } from "@/keyboard/keyboard-shortcuts";
+import { isImeComposingKeyboardEvent } from "@/utils/keyboard-ime";
 import {
   applyDictationTranscript,
   computeCanStartDictation,
@@ -15,6 +17,33 @@ import {
   runMessageInputKeyboardAction,
   stopRealtimeVoice,
 } from "./state";
+
+describe("composer editor shortcuts", () => {
+  it("claims only an unmodified-by-other-keys Alt/Option+Up press for queued recall", () => {
+    const up = { key: "ArrowUp", altKey: true };
+    expect(resolveComposerEditorShortcut(up, true)).toBe("recall-queued");
+    expect(resolveComposerEditorShortcut(up, false)).toBe("recall-queued");
+    expect(resolveComposerEditorShortcut({ key: "ArrowUp" }, false)).toBeUndefined();
+    expect(resolveComposerEditorShortcut({ ...up, shiftKey: true }, false)).toBeUndefined();
+    expect(resolveComposerEditorShortcut({ ...up, repeat: true }, false)).toBeUndefined();
+  });
+
+  it("matches the platform's plain text paste chord without stealing ordinary paste", () => {
+    const v = { key: "v", code: "KeyV", shiftKey: true };
+    expect(resolveComposerEditorShortcut({ ...v, metaKey: true }, true)).toBe("paste-inline");
+    expect(resolveComposerEditorShortcut({ ...v, ctrlKey: true }, false)).toBe("paste-inline");
+    expect(resolveComposerEditorShortcut({ ...v, ctrlKey: true }, true)).toBeUndefined();
+    expect(
+      resolveComposerEditorShortcut({ ...v, shiftKey: false, ctrlKey: true }, false),
+    ).toBeUndefined();
+  });
+
+  it("recognizes composition confirmation from both modern and legacy keyboard events", () => {
+    expect(isImeComposingKeyboardEvent({ isComposing: true, keyCode: 13 })).toBe(true);
+    expect(isImeComposingKeyboardEvent({ isComposing: false, keyCode: 229 })).toBe(true);
+    expect(isImeComposingKeyboardEvent({ isComposing: false, keyCode: 13 })).toBe(false);
+  });
+});
 
 const connected = { isConnected: true } as never;
 const disconnected = { isConnected: false } as never;

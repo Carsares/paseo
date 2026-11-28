@@ -9,7 +9,19 @@ import type {
   WorkbenchErrorCode,
 } from "@getpaseo/protocol/messages";
 import { useFetchQuery } from "@/data/query";
-import { useHostRuntimeClient, useHostRuntimeIsConnected } from "@/runtime/host-runtime";
+import { captureRecoveryScope } from "@/git/recovery/target";
+import {
+  isCommitRecoveryFailure,
+  makeRecoveryDraft,
+  stagingRecoveryKey,
+  type RecoveryDraft,
+  type RecoveryScope,
+} from "@/git/recovery/draft";
+import {
+  getHostRuntimeStore,
+  useHostRuntimeClient,
+  useHostRuntimeIsConnected,
+} from "@/runtime/host-runtime";
 import { confirmDialog } from "@/utils/confirm-dialog";
 import type { PatchAction } from "./model";
 import { stagedDiffCompare } from "./use-layer-diff";
@@ -45,13 +57,26 @@ interface Notice {
   backupRef?: string;
   operation?: CheckoutGitOperationState;
   lockOperation?: string;
+  recovery?: { draft: RecoveryDraft; treeKey: string; baseline: CommitBaseline };
+}
+
+interface CommitBaseline {
+  requestId: string;
+  startedAt: number;
+  connectionEpoch: number;
 }
 
 const STASH_QUERY = "staging-stash";
 const TREE_QUERY = "staging-working-tree";
 const STAGED_DIFF_TIMEOUT_MS = 15_000;
 
-export function useStaging(serverId: string, cwd: string, active: boolean, showStash: boolean) {
+export function useStaging(
+  serverId: string,
+  workspaceId: string,
+  cwd: string,
+  active: boolean,
+  showStash: boolean,
+) {
   const { t } = useTranslation();
   const client = useHostRuntimeClient(serverId);
   const connected = useHostRuntimeIsConnected(serverId);
@@ -66,7 +91,10 @@ export function useStaging(serverId: string, cwd: string, active: boolean, showS
     staleTimeMs: 0,
     queryFn: async () => {
       if (!client) throw new Error(t("workspace.terminal.hostDisconnected"));
-      return fetchWorkingTree(client, cwd, t("gitWorkbench.noRepository"));
+      const connectionEpoch = getHostRuntimeStore().getSnapshot(serverId)?.connectionEpoch;
+      const startedAt = performance.now();
+      const result = await fetchWorkingTree(client, cwd, t("gitWorkbench.noRepository"));
+      return { ...result, startedAt, connectionEpoch };
     },
     enabled: active && connected && Boolean(client),
     refetchInterval: 5_000,
@@ -74,6 +102,8 @@ export function useStaging(serverId: string, cwd: string, active: boolean, showS
   });
   const tree = treeQuery.data?.workingTree;
   const statusRequestId = treeQuery.data?.requestId;
+  const statusStartedAt = treeQuery.data?.startedAt;
+  const statusConnectionEpoch = treeQuery.data?.connectionEpoch;
   const repoRoot = tree?.repoRoot;
   const stashQuery = useFetchQuery({
     queryKey: [STASH_QUERY, serverId, cwd, repoRoot],
@@ -134,6 +164,23 @@ export function useStaging(serverId: string, cwd: string, active: boolean, showS
         // Polling can replace the status ID while the displayed file list stays identical.
         // Bind the commit to the read that backed the button when it was pressed.
         if (action.kind === "commit" && !statusRequestId) return false;
+        const recoveryContext =
+          action.kind === "commit" &&
+          statusRequestId &&
+          statusStartedAt !== undefined &&
+          statusConnectionEpoch !== undefined
+            ? {
+                scope: captureRecoveryScope(
+                  { serverId, cwd, repoRoot: snapshot.repoRoot, branch: snapshot.currentBranch },
+                  workspaceId,
+                ),
+                baseline: {
+                  requestId: statusRequestId,
+                  startedAt: statusStartedAt,
+                  connectionEpoch: statusConnectionEpoch,
+                },
+              }
+            : null;
         const approved = await confirmAction(action, snapshot, t);
         if (!approved) return false;
         if (!sameSnapshot(live.current, client, snapshot) || matchesDiff?.() === false) {
@@ -153,10 +200,22 @@ export function useStaging(serverId: string, cwd: string, active: boolean, showS
           // The host may have written even if its response was lost.
           await refresh();
         }
-        setNotice(mutationNotice(response, t));
+        setNotice(noticeWithRecovery(response, snapshot, recoveryContext, t));
         return response.success;
       }),
-    [client, cwd, exclusively, refresh, statusRequestId, t, tree],
+    [
+      client,
+      cwd,
+      exclusively,
+      refresh,
+      serverId,
+      statusRequestId,
+      statusStartedAt,
+      statusConnectionEpoch,
+      t,
+      tree,
+      workspaceId,
+    ],
   );
 
   const generate = useCallback(
@@ -236,6 +295,40 @@ export function useStaging(serverId: string, cwd: string, active: boolean, showS
     mutate,
     generate,
     show,
+  };
+}
+
+function noticeWithRecovery(
+  response: MutationResult,
+  tree: CheckoutGitWorkingTree,
+  context: { scope: RecoveryScope; baseline: CommitBaseline } | null,
+  t: Translate,
+): Notice {
+  const notice = mutationNotice(response, t);
+  if (!context) return notice;
+  const { scope, baseline } = context;
+  if (
+    response.cwd !== scope.cwd ||
+    response.repoRoot !== scope.repoRoot ||
+    !isCommitRecoveryFailure(response)
+  ) {
+    return notice;
+  }
+  if (response.actualHeadSha !== undefined && response.actualHeadSha !== tree.headSha)
+    return notice;
+  return {
+    ...notice,
+    recovery: {
+      treeKey: stagingRecoveryKey(tree),
+      baseline,
+      draft: makeRecoveryDraft({
+        scope,
+        kind: "commit",
+        subject: t("workspace.git.actions.toasts.failedCommit"),
+        evidence: notice.message,
+        missingLogs: false,
+      }),
+    },
   };
 }
 

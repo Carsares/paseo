@@ -21,6 +21,11 @@ import {
 import { isWeb } from "@/constants/platform";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { useHostFeature } from "@/runtime/host-features";
+import { useStableEvent } from "@/hooks/use-stable-event";
+import { GitRecoveryPreview } from "@/git/recovery/preview";
+import { stagingRecoveryKey } from "@/git/recovery/draft";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import { useOptionalPaneContext } from "@/panels/pane-context";
 import { CompactGitExplorerTabs, type CompactGitExplorerView } from "@/git/compact/explorer-tabs";
 import { ConflictEditor } from "@/git/merge/conflict-editor";
@@ -68,7 +73,7 @@ export function StagingPanel({
   const [selectedTab, setTab] = useState<Tab>("commit");
   const tab = selectedTab === "refs" && !refsEnabled ? "commit" : selectedTab;
   const [selection, setSelection] = useState<Selection | null>(null);
-  const staging = useStaging(serverId, cwd, active, tab === "stash");
+  const staging = useStaging(serverId, workspaceId, cwd, active, tab === "stash");
   const { tree, treeQuery, connected, busy, refresh, mutate, canWrite } = staging;
   const onTabChange = useCallback(
     (value: Tab) => {
@@ -93,7 +98,7 @@ export function StagingPanel({
         p2Enabled={p2Enabled}
         onTabChange={onTabChange}
       />
-      <StagingStatus staging={staging} />
+      <StagingStatus staging={staging} active={active && tab === "commit"} />
       {showLoading ? <Text style={styles.summary}>{t("common.loading")}</Text> : null}
       {tree && tab === "refs" ? (
         <RepoRefActions
@@ -377,7 +382,7 @@ function ConflictRow({
   );
 }
 
-function StagingStatus({ staging }: { staging: Staging }) {
+function StagingStatus({ staging, active }: { staging: Staging; active: boolean }) {
   const { t } = useTranslation();
   const { tree, treeQuery, connected, notice } = staging;
   const agents = notice?.agents ?? tree?.activeAgents ?? [];
@@ -417,7 +422,69 @@ function StagingStatus({ staging }: { staging: Staging }) {
             .join(" · ")}
         </Text>
       ) : null}
+      {active && notice?.recovery ? (
+        <StagingRecovery recovery={notice.recovery} staging={staging} />
+      ) : null}
     </View>
+  );
+}
+
+function StagingRecovery({
+  recovery,
+  staging,
+}: {
+  recovery: NonNullable<NonNullable<Staging["notice"]>["recovery"]>;
+  staging: Staging;
+}) {
+  const { t } = useTranslation();
+  const [opened, setOpened] = useState<typeof recovery | null>(null);
+  const open = useStableEvent(() => setOpened(recovery));
+  const close = useCallback(() => setOpened(null), []);
+  const isCurrent = useStableEvent(
+    () =>
+      opened === recovery &&
+      !staging.busy &&
+      !!staging.tree &&
+      stagingRecoveryKey(staging.tree) === recovery.treeKey,
+  );
+  const verify = useStableEvent(async (client: DaemonClient) => {
+    if (!opened) return false;
+    const { serverId, cwd, repoRoot } = opened.draft.scope;
+    const { requestId, startedAt, connectionEpoch } = opened.baseline;
+    const host = getHostRuntimeStore().getSnapshot(serverId);
+    // Stay inside the host's ten-minute baseline lifetime and its original session.
+    if (host?.connectionEpoch !== connectionEpoch || performance.now() - startedAt >= 9 * 60_000) {
+      return false;
+    }
+    // Replaying the working-tree read compares the reviewed index in the host's
+    // temporary snapshot. A new ID would silently accept changed staged content.
+    const result = await client.checkoutGitWorkingTreeGet({
+      cwd,
+      targetRepoRoot: repoRoot,
+      requestId,
+    });
+    return (
+      result.cwd === cwd &&
+      !result.error &&
+      !!result.workingTree &&
+      stagingRecoveryKey(result.workingTree) === opened.treeKey
+    );
+  });
+  return (
+    <>
+      <Button variant="outline" size="sm" onPress={open} testID="git-recovery-open-staged-commit">
+        {t("gitRecovery.title", { defaultValue: "Investigate with Agent" })}
+      </Button>
+      {opened ? (
+        <GitRecoveryPreview
+          standalone
+          draft={opened.draft}
+          isCurrent={isCurrent}
+          verify={verify}
+          onClose={close}
+        />
+      ) : null}
+    </>
   );
 }
 

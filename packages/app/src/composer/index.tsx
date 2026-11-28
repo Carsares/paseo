@@ -60,6 +60,8 @@ import {
   toolbarSlot,
 } from "@/components/ui/control-geometry";
 import { buildDraftStoreKey } from "@/stores/draft-keys";
+import { Button } from "@/components/ui/button";
+import { confirmDialog } from "@/utils/confirm-dialog";
 import { useDraftStore } from "@/stores/draft-store";
 import { usePanelStore, type MobilePanelView } from "@/stores/panel-store";
 import { usePointerCapabilities } from "@/hooks/pointer-capabilities";
@@ -98,6 +100,7 @@ import {
   type AttachmentMenuItem,
   type ComposerKeyPressEvent,
   type MessageInputRef,
+  type ComposerInputSnapshot,
 } from "./input/input";
 import type {
   ImageAttachment,
@@ -157,6 +160,7 @@ import {
   persistAttachmentFromBlob,
   persistAttachmentFromDataUrl,
   persistAttachmentFromFileUri,
+  retainAttachmentForGarbageCollection,
 } from "@/attachments/service";
 import { resolveAgentControlsMode } from "@/composer/agent-controls/mode";
 import { resolveComposerInputMode, type ComposerInputMode } from "@/composer/input-mode";
@@ -180,6 +184,7 @@ import {
 import {
   isCurrentBurstSelection,
   useBurstDraft,
+  useBurstTextStash,
   type BurstInput,
   type BurstSegment,
 } from "@/composer/burst/model";
@@ -213,6 +218,13 @@ import {
   resolveComposerAttachmentSubmitFormat,
 } from "@/composer/attachments/submit";
 import { getAttachmentKey } from "@/composer/attachments/workspace-cleanup";
+import {
+  consumeTextPaste,
+  prepareLargeTextPaste,
+  reservePastedTextFile,
+  retainTextPaste,
+  useRecoveredTextPaste,
+} from "@/composer/attachments/large-text-paste";
 import { ComposerInputProvider, type ComposerInput } from "@/composer/session";
 import {
   assertComposerInputUnlocked,
@@ -430,6 +442,7 @@ function renderLeftContent(args: RenderLeftContentArgs): ReactElement | null {
 interface PendingFileAttachment {
   id: number;
   file: SelectedFile;
+  owner: string;
 }
 
 interface RenderAttachmentTrayArgs {
@@ -1057,7 +1070,6 @@ interface ComposerProps {
     target: QueuedTopicReply["target"];
     canWrite?: () => boolean;
     onQueued: (clientMessageId: string) => void;
-    onEditOrdinary: (text: string, attachments: UserComposerAttachment[]) => void;
   };
   onDeliverQueuedTopic?: (
     reply: QueuedTopicReply,
@@ -1422,7 +1434,12 @@ function moveWorkspaceAttachmentsToBurst(
   scopeKeys: readonly string[],
   attachments: readonly ComposerAttachment[],
 ) {
-  const keys = new Set(attachments.filter(composerWorkspaceAttachment.is).map(getAttachmentKey));
+  const keys = new Set(
+    attachments
+      .filter(composerWorkspaceAttachment.is)
+      .filter(isLiveWorkspaceAttachment)
+      .map(getAttachmentKey),
+  );
   if (!keys.size) return;
   const { attachmentsByScope, setWorkspaceAttachments } = useWorkspaceAttachmentsStore.getState();
   for (const scopeKey of scopeKeys) {
@@ -1435,13 +1452,70 @@ function moveWorkspaceAttachmentsToBurst(
   }
 }
 
+// Queue snapshots belong to the receiving draft, not the shared workspace context.
+const NO_RECALLED_CONTEXT: readonly WorkspaceComposerAttachment[] = [];
+const recalledContext = createStore<ReadonlyMap<string, readonly WorkspaceComposerAttachment[]>>(
+  () => new Map(),
+);
+const recalledWorkspaceSnapshots = new WeakMap<WorkspaceComposerAttachment, (() => void) | null>();
+
+function isLiveWorkspaceAttachment(attachment: ComposerAttachment): boolean {
+  return !composerWorkspaceAttachment.is(attachment) || !recalledWorkspaceSnapshots.has(attachment);
+}
+
+function removeRecalledWorkspaceAttachments(
+  owner: string,
+  attachments: readonly ComposerAttachment[],
+) {
+  const context = recalledContext.getState();
+  const current = context.get(owner);
+  if (!current) return;
+  const remaining = current.filter((attachment) => !attachments.includes(attachment));
+  if (remaining.length === current.length) return;
+  const next = new Map(context);
+  if (remaining.length) next.set(owner, remaining);
+  else next.delete(owner);
+  recalledContext.setState(next, true);
+  for (const attachment of current) {
+    if (attachments.includes(attachment)) {
+      recalledWorkspaceSnapshots.get(attachment)?.();
+      recalledWorkspaceSnapshots.set(attachment, null);
+    }
+  }
+}
+
+function retainRecalledWorkspaceAttachments(
+  owner: string,
+  attachments: WorkspaceComposerAttachment[],
+) {
+  if (!attachments.length) return;
+  const next = new Map(recalledContext.getState());
+  const snapshots = attachments.map((attachment) => {
+    const snapshot = { ...attachment };
+    const screenshot = attachment.kind === "browser_element" && attachment.attachment.screenshot;
+    recalledWorkspaceSnapshots.set(
+      snapshot,
+      screenshot ? retainAttachmentForGarbageCollection(screenshot.id) : null,
+    );
+    return snapshot;
+  });
+  next.set(owner, [...(next.get(owner) ?? NO_RECALLED_CONTEXT), ...snapshots]);
+  recalledContext.setState(next, true);
+}
+
 interface BurstTailReceiptInput {
   draftKey: string;
+  draftOwner: string;
   text: string;
   attachmentScopeKeys: readonly string[];
 }
 
-function captureBurstTail({ draftKey, text, attachmentScopeKeys }: BurstTailReceiptInput) {
+function captureBurstTail({
+  draftKey,
+  draftOwner,
+  text,
+  attachmentScopeKeys,
+}: BurstTailReceiptInput) {
   const store = useDraftStore.getState();
   // The editor publishes after paint. Pin the submitted text before capturing its revision.
   if (text !== (store.getDraftInput(draftKey)?.text ?? "")) {
@@ -1450,6 +1524,7 @@ function captureBurstTail({ draftKey, text, attachmentScopeKeys }: BurstTailRece
   const revision = useDraftStore.getState().drafts[draftKey];
   const replacement = store.textReplacementRequestByDraftKey[draftKey];
   const workspace = useWorkspaceAttachmentsStore.getState().attachmentsByScope;
+  const recalled = recalledContext.getState().get(draftOwner);
   return {
     revision,
     accept(clearDraft: ComposerContentProps["clearDraft"], clearAttachments: () => void): void {
@@ -1459,7 +1534,10 @@ function captureBurstTail({ draftKey, text, attachmentScopeKeys }: BurstTailRece
       if (text.trim()) current.replaceDraftText({ draftKey, text: "" });
       clearDraft("sent");
       const currentWorkspace = useWorkspaceAttachmentsStore.getState().attachmentsByScope;
-      if (attachmentScopeKeys.every((scope) => currentWorkspace[scope] === workspace[scope])) {
+      if (
+        recalledContext.getState().get(draftOwner) === recalled &&
+        attachmentScopeKeys.every((scope) => currentWorkspace[scope] === workspace[scope])
+      ) {
         clearAttachments();
       }
     },
@@ -1495,6 +1573,15 @@ function beginComposerBurst({
 }
 
 const composerAttachmentWork = createStore<ReadonlyMap<string, number>>(() => new Map());
+
+function agentHasPendingPermission(serverId: string, agentId: string) {
+  const permissions = useSessionStore.getState().sessions[serverId]?.pendingPermissions;
+  if (!permissions) return false;
+  for (const permission of permissions.values()) {
+    if (permission.agentId === agentId) return true;
+  }
+  return false;
+}
 
 function changeAttachmentWork(draftKey: string, delta: number) {
   composerAttachmentWork.setState((current) => {
@@ -1632,6 +1719,7 @@ function ComposerContentImpl({
     resetIfCurrent: resetBurstIfCurrent,
   } = useBurstDraft<ComposerAttachment>(burstScope);
   const burstDraftKey = topicDraftKey ?? buildDraftStoreKey({ serverId, agentId });
+  const draftOwner = JSON.stringify([workspaceId, burstDraftKey, topicBurstDraftKey]);
   const burstLockScope = JSON.stringify(["composer-draft", topicBurstDraftKey ?? burstDraftKey]);
   const burstLocked = useBurstSubmissionLocks((locks) => locks.has(burstLockScope));
   const burstError = useBurstSubmissionErrors((errors) => errors.get(burstScope));
@@ -1701,35 +1789,49 @@ function ComposerContentImpl({
     ],
   );
   const workspaceAttachmentsForScopes = useWorkspaceAttachmentsForScopes(attachmentScopeKeys);
+  const recalledWorkspaceAttachments = useStore(
+    recalledContext,
+    (context) => context.get(draftOwner) ?? NO_RECALLED_CONTEXT,
+  );
   const workspaceAttachments = useMemo(() => {
-    if (!burstEnabled) return workspaceAttachmentsForScopes;
+    if (!burstEnabled) return [...workspaceAttachmentsForScopes, ...recalledWorkspaceAttachments];
     const stagedKeys = new Set(
       [...burstBoxes.values()].flatMap(({ segments }) =>
         segments.flatMap(({ attachments: stagedAttachments }) =>
-          stagedAttachments.filter(composerWorkspaceAttachment.is).map(getAttachmentKey),
+          stagedAttachments
+            .filter(composerWorkspaceAttachment.is)
+            .filter(isLiveWorkspaceAttachment)
+            .map(getAttachmentKey),
         ),
       ),
     );
-    return stagedKeys.size
+    const live = stagedKeys.size
       ? workspaceAttachmentsForScopes.filter(
           (attachment) => !stagedKeys.has(getAttachmentKey(attachment)),
         )
       : workspaceAttachmentsForScopes;
-  }, [burstBoxes, burstEnabled, workspaceAttachmentsForScopes]);
+    return [...live, ...recalledWorkspaceAttachments];
+  }, [burstBoxes, burstEnabled, recalledWorkspaceAttachments, workspaceAttachmentsForScopes]);
   const {
     selectedAttachments,
     buildOutgoingAttachments,
     removeAttachment,
     openAttachment,
     beginSubmit,
-    clearSentAttachments,
-    completeSubmit,
+    clearSentAttachments: clearSentLiveAttachments,
     resetSuppression,
   } = composerWorkspaceAttachment.useBinding({
     normalAttachments: attachments,
     workspaceAttachments,
     onOpenWorkspaceAttachment,
   });
+  const clearSentAttachments = useCallback(
+    (sent: readonly ComposerAttachment[]) => {
+      removeRecalledWorkspaceAttachments(draftOwner, sent);
+      clearSentLiveAttachments(sent.filter(isLiveWorkspaceAttachment));
+    },
+    [clearSentLiveAttachments, draftOwner],
+  );
   const setSelectedAttachments = useCallback<ComposerContentProps["onChangeAttachments"]>(
     (updater) => {
       if (!isHandoffLocked() && !useBurstSubmissionLocks.getState().has(burstLockScope)) {
@@ -1784,7 +1886,11 @@ function ComposerContentImpl({
   const autocompleteRef = useRef<ComposerAutocompleteHandle>(null);
   const recall = useMemo(() => new ComposerRecall(), []);
   const [isProcessing, setIsProcessing] = useState(false);
-  const [pendingFiles, setPendingFiles] = useState<PendingFileAttachment[]>([]);
+  const [uploadingFiles, setUploadingFiles] = useState<PendingFileAttachment[]>([]);
+  const pendingFiles = useMemo(
+    () => uploadingFiles.filter((entry) => entry.owner === draftOwner),
+    [draftOwner, uploadingFiles],
+  );
   const nextPendingFileId = useRef(0);
   const isUploadingFile = pendingFiles.length > 0;
   const [pendingNativeImagePastes, setPendingNativeImagePastes] = useState(0);
@@ -2201,6 +2307,39 @@ function ComposerContentImpl({
     }
     return false;
   });
+  const allowsDraftTools = mode.showAttachments && !readOnly && !topicQueue?.target.decisionContext;
+  const {
+    text: stashedText,
+    write: writeStash,
+    restore: restoreStash,
+  } = useBurstTextStash(draftOwner, allowsDraftTools && inputRevealed);
+  const recoveredPaste = useRecoveredTextPaste(draftOwner);
+  const draftVisit = useMemo(
+    () => ({
+      current: false,
+      owner: draftOwner,
+      source: textSource,
+      canEdit: inputRevealed && !hasPendingPermission && !readOnly,
+    }),
+    [draftOwner, textSource, inputRevealed, hasPendingPermission, readOnly],
+  );
+  useLayoutEffect(() => {
+    draftVisit.current = draftVisit.canEdit;
+    return () => {
+      draftVisit.current = false;
+    };
+  }, [draftVisit]);
+  const canMutateDraft = useCallback(
+    () =>
+      draftVisit.current &&
+      isInputRevealed() &&
+      !agentHasPendingPermission(serverId, agentId) &&
+      !isComposerLockedRef.current &&
+      !isHandoffLocked() &&
+      !useBurstSubmissionLocks.getState().has(burstLockScope) &&
+      topicQueue?.canWrite?.() !== false,
+    [agentId, burstLockScope, draftVisit, isHandoffLocked, isInputRevealed, serverId, topicQueue],
+  );
   const activeSendBehavior = resolveActiveSendBehavior(
     appSettings.sendBehavior,
     hasPendingPermission,
@@ -2342,7 +2481,9 @@ function ComposerContentImpl({
           },
           failedToSendMessage: t("composer.errors.failedToSend"),
         });
-        completeSubmit({ result, outgoingAttachments });
+        if (result === "submitted") clearSentAttachments(outgoingAttachments);
+        if (result === "queued" || result === "submitted" || result === "failed")
+          resetSuppression();
       } finally {
         unlockTopicDraft?.();
         finish();
@@ -2353,11 +2494,12 @@ function ComposerContentImpl({
       allowEmptySubmit,
       beginSubmit,
       clearDraft,
-      completeSubmit,
+      clearSentAttachments,
       hasExternalContent,
       isHostQueueSubmission,
       isAgentRunning,
       queueMessage,
+      resetSuppression,
       setSelectedAttachments,
       replaceUserInput,
       serverId,
@@ -2487,6 +2629,7 @@ function ComposerContentImpl({
       return items?.length ? items : undefined;
     };
     const ownAttachments = readOwnAttachments();
+    const recalled = recalledContext.getState().get(draftOwner);
     const currentWorkspace = useWorkspaceAttachmentsStore.getState().attachmentsByScope;
     const isCurrent = () => {
       const latest = useWorkspaceAttachmentsStore.getState().attachmentsByScope;
@@ -2496,6 +2639,7 @@ function ComposerContentImpl({
         !hasPendingAttachmentWork() &&
         (!usesBurstSend || isCurrentBurstSelection(burstScope, burstDestination, routeSegments)) &&
         readOwnAttachments() === ownAttachments &&
+        recalledContext.getState().get(draftOwner) === recalled &&
         attachmentScopeKeys.every((scope) => currentWorkspace[scope] === latest[scope])
       );
     };
@@ -2518,6 +2662,7 @@ function ComposerContentImpl({
     burstScope,
     canRequestRoute,
     client,
+    draftOwner,
     explicitRouteTarget,
     handoffInputLocked,
     hasAttachmentWork,
@@ -2563,6 +2708,7 @@ function ComposerContentImpl({
       setBurstSubmissionError(burstScope);
       forgetBurstTail(burstDraftKey);
       moveWorkspaceAttachmentsToBurst(attachmentScopeKeys, outgoingAttachments);
+      removeRecalledWorkspaceAttachments(draftOwner, outgoingAttachments);
       replaceUserInput("");
       setSelectedAttachments([]);
     },
@@ -2573,6 +2719,7 @@ function ComposerContentImpl({
       burstDraftKey,
       burstEnabled,
       burstScope,
+      draftOwner,
       getSubmitBlockReason,
       handleSubmittedCommand,
       isBurstBlocked,
@@ -2616,6 +2763,7 @@ function ComposerContentImpl({
       try {
         const receipt = captureBurstTail({
           draftKey: burstDraftKey,
+          draftOwner,
           text: tail.text,
           attachmentScopeKeys,
         });
@@ -2651,6 +2799,7 @@ function ComposerContentImpl({
       burstScope,
       clearDraft,
       clearSentAttachments,
+      draftOwner,
       resetBurstIfCurrent,
       serverId,
       t,
@@ -3044,36 +3193,208 @@ function ComposerContentImpl({
   );
 
   const uploadSelectedFiles = useCallback(
-    async (files: SelectedFile[]) => {
-      if (files.length === 0 || topicQueue?.canWrite?.() === false) return;
+    async (files: SelectedFile[], canCommitPaste?: () => boolean): Promise<boolean> => {
+      if (files.length === 0 || topicQueue?.canWrite?.() === false) return false;
       if (!client) {
         toastErrorRef.current(t("composer.errors.daemonClientDisconnected"));
-        return;
+        return false;
       }
       const finish = beginAttachmentWork();
-      if (!finish) return;
+      if (!finish) return false;
 
-      const placeholders = files.map((file) => ({ id: nextPendingFileId.current++, file }));
-      setPendingFiles((pending) => [...pending, ...placeholders]);
+      const placeholders = files.map((file) => ({
+        id: nextPendingFileId.current++,
+        file,
+        owner: draftOwner,
+      }));
+      setUploadingFiles((pending) => [...pending, ...placeholders]);
       try {
         const uploaded = await uploadFileAttachments({
           client,
           files,
-          canUpload: topicQueue?.canWrite,
+          canUpload: canCommitPaste ?? topicQueue?.canWrite,
         });
+        if (canCommitPaste && !canCommitPaste()) return false;
         addFiles(uploaded);
+        return true;
       } catch (error) {
-        console.error("[Composer] Failed to upload file:", error);
-        toastErrorRef.current(
-          error instanceof Error ? error.message : t("composer.errors.uploadFailed"),
-        );
+        if (!canCommitPaste) {
+          console.error("[Composer] Failed to upload file:", error);
+          toastErrorRef.current(
+            error instanceof Error ? error.message : t("composer.errors.uploadFailed"),
+          );
+        }
+        return false;
       } finally {
         finish();
-        setPendingFiles((pending) => pending.filter((entry) => !placeholders.includes(entry)));
+        setUploadingFiles((pending) => pending.filter((entry) => !placeholders.includes(entry)));
       }
     },
-    [addFiles, beginAttachmentWork, client, t, topicQueue],
+    [addFiles, beginAttachmentWork, client, draftOwner, t, topicQueue],
   );
+
+  const handleWebPasteFiles = useCallback(
+    (files: File[]) => {
+      if (client?.getConnectionState().status !== "connected") {
+        toastErrorRef.current(t("composer.errors.daemonClientDisconnected"));
+        return;
+      }
+      const selected = droppedItemsToSelectedFiles(
+        files.map((file) => ({ kind: "web-file", file })),
+      );
+      void uploadSelectedFiles(selected);
+    },
+    [client, t, uploadSelectedFiles],
+  );
+
+  const handleWebTextPaste = useCallback(
+    (text: string) => {
+      const bytes = prepareLargeTextPaste(text, false);
+      if (!bytes) return false;
+      const canCommit = () =>
+        canMutateDraft() && client?.getConnectionState().status === "connected";
+      if (!canCommit()) {
+        retainTextPaste(draftOwner, text);
+        return true;
+      }
+      const latest =
+        useDraftStore.getState().getDraftInput(burstDraftKey)?.attachments ?? attachments;
+      const names = latest.flatMap((attachment) =>
+        attachment.kind === "file" ? [attachment.attachment.fileName] : [],
+      );
+      const { file, release } = reservePastedTextFile(draftOwner, bytes, names);
+      const attach = async () => {
+        try {
+          if (!(await uploadSelectedFiles([file], canCommit))) retainTextPaste(draftOwner, text);
+        } finally {
+          release();
+        }
+      };
+      void attach();
+      return true;
+    },
+    [attachments, burstDraftKey, canMutateDraft, client, draftOwner, uploadSelectedFiles],
+  );
+
+  const handleRecoverTextPaste = useCallback(() => {
+    const input = messageInputRef.current;
+    if (!input || !recoveredPaste || !canMutateDraft() || hasPendingAttachmentWork()) return;
+    const snapshot = input.getInputSnapshot();
+    // Recovery inserts after the selection, so the text that was selected survives.
+    const at = snapshot.selection.end;
+    const inserted = insertAtSelection(
+      { ...snapshot, selection: { start: at, end: at } },
+      recoveredPaste.text,
+    );
+    if (consumeTextPaste(draftOwner, recoveredPaste)) {
+      replaceUserInput(inserted.text, snapshot.selection);
+    }
+  }, [canMutateDraft, draftOwner, hasPendingAttachmentWork, recoveredPaste, replaceUserInput]);
+
+  const hasStashAttachments = useRef(selectedAttachments.length > 0);
+  hasStashAttachments.current = selectedAttachments.length > 0;
+  const handleStashText = useCallback(async () => {
+    const input = messageInputRef.current;
+    if (!input || !canMutateDraft() || hasPendingAttachmentWork()) return;
+    if (hasStashAttachments.current) {
+      toastErrorRef.current(
+        t("composer.burst.stashAttachments", {
+          defaultValue:
+            "This draft has attachments. Keep it in the composer or store it as a part.",
+        }),
+      );
+      return;
+    }
+    const { text } = input.getInputSnapshot();
+    if (!text.trim()) {
+      toastErrorRef.current(
+        t("composer.burst.stashEmpty", { defaultValue: "Enter some text to stash." }),
+      );
+      return;
+    }
+    const finish = beginAttachmentWork();
+    if (!finish) return;
+    try {
+      const result = await writeStash(draftOwner, text);
+      if (!canMutateDraft()) return;
+      if (result === "occupied") {
+        toastErrorRef.current(
+          t("composer.burst.stashOccupied", {
+            defaultValue: "Restore the stashed text before stashing another draft.",
+          }),
+        );
+      } else if (result === "failed") {
+        toastErrorRef.current(
+          t("composer.burst.stashWriteFailed", {
+            defaultValue: "Could not stash this draft. Its text is still in the composer.",
+          }),
+        );
+      } else if (
+        result === "written" &&
+        messageInputRef.current?.getInputSnapshot().text === text &&
+        !hasStashAttachments.current
+      ) {
+        replaceUserInput("");
+      }
+    } finally {
+      finish();
+    }
+  }, [
+    beginAttachmentWork,
+    canMutateDraft,
+    draftOwner,
+    hasPendingAttachmentWork,
+    replaceUserInput,
+    t,
+    writeStash,
+  ]);
+
+  const handleRestoreStash = useCallback(async () => {
+    const input = messageInputRef.current;
+    if (!input || stashedText === undefined || !canMutateDraft() || hasPendingAttachmentWork())
+      return;
+    const original = input.getInputSnapshot().text;
+    if (original.length) {
+      const confirmed = await confirmDialog({
+        title: t("composer.burst.stashAppendTitle", { defaultValue: "Append stashed text?" }),
+        message: t("composer.burst.stashAppendBody", {
+          defaultValue:
+            "Your current draft will stay in the composer. The stashed text will go after it.",
+        }),
+        confirmLabel: t("composer.burst.stashAppend", { defaultValue: "Append" }),
+      });
+      if (!confirmed) return;
+    }
+    if (!canMutateDraft() || hasPendingAttachmentWork()) return;
+    const finish = beginAttachmentWork();
+    if (!finish) return;
+    try {
+      const result = await restoreStash(draftOwner, stashedText, (text) => {
+        if (!canMutateDraft()) return false;
+        if (messageInputRef.current?.getInputSnapshot().text !== original) return false;
+        replaceUserInput(original.length ? `${original}\n\n${text}` : text);
+        return true;
+      });
+      if (result === "failed" && canMutateDraft()) {
+        toastErrorRef.current(
+          t("composer.burst.stashRestoreFailed", {
+            defaultValue: "Could not finish restoring the text. The stash is still available.",
+          }),
+        );
+      }
+    } finally {
+      finish();
+    }
+  }, [
+    beginAttachmentWork,
+    canMutateDraft,
+    draftOwner,
+    hasPendingAttachmentWork,
+    replaceUserInput,
+    restoreStash,
+    stashedText,
+    t,
+  ]);
 
   const handlePickFile = useCallback(async () => {
     if (!client) {
@@ -3152,7 +3473,12 @@ function ComposerContentImpl({
 
   const handleRemoveAttachment = useCallback(
     (index: number) => {
-      forgeAutoAttachRef.current?.markForgeAttachmentRemoved(selectedAttachments[index]);
+      const attachment = selectedAttachments[index];
+      if (composerWorkspaceAttachment.is(attachment) && !isLiveWorkspaceAttachment(attachment)) {
+        removeRecalledWorkspaceAttachments(draftOwner, [attachment]);
+        return;
+      }
+      forgeAutoAttachRef.current?.markForgeAttachmentRemoved(attachment);
       const didRemoveWorkspaceAttachment = removeAttachment({
         selectedAttachments,
         index,
@@ -3164,7 +3490,7 @@ function ComposerContentImpl({
         removeComposerAttachmentAtIndex({ attachments: prev, index, deleteAttachments }),
       );
     },
-    [removeAttachment, selectedAttachments, setSelectedAttachments],
+    [draftOwner, removeAttachment, selectedAttachments, setSelectedAttachments],
   );
 
   const handleOpenAttachment = useCallback(
@@ -3223,22 +3549,99 @@ function ComposerContentImpl({
   }, [agentId, hasAgent, isConnected, serverId, voice]);
 
   const handleEditQueuedMessage = useCallback(
-    (id: string) => {
-      if (isHandoffLocked()) return;
-      const result = editQueuedComposerMessage({
+    (id: string, fromShortcut = false) => {
+      const input = messageInputRef.current;
+      if (!input || !canMutateDraft() || hasPendingAttachmentWork()) return false;
+      const edited = editQueuedComposerMessage({
         agentId,
         messageId: id,
         queue: queueWriter,
+        acceptDraft: (item) => {
+          // Ordinary entries have no topic owner. Leave either kind queued if the
+          // active draft cannot represent its delivery target and full content.
+          if (item.topicReply || topicDraftKey || topicQueue || input.getInputSnapshot().text) {
+            return false;
+          }
+          const workspace = item.attachments.filter(composerWorkspaceAttachment.is);
+          const currentContext = useWorkspaceAttachmentsStore.getState().attachmentsByScope;
+          const keys = new Set(
+            [
+              ...attachmentScopeKeys.flatMap((scope) => currentContext[scope] ?? []),
+              ...(recalledContext.getState().get(draftOwner) ?? NO_RECALLED_CONTEXT),
+            ].map(getAttachmentKey),
+          );
+          for (const attachment of workspace) {
+            const key = getAttachmentKey(attachment);
+            if (keys.has(key)) return false;
+            keys.add(key);
+          }
+          // A pending send can still restore its own draft on rejection.
+          const finish = beginComposerWork(serverId, agentId, "submit");
+          if (!finish) return false;
+          try {
+            const user = composerWorkspaceAttachment.userAttachmentsOnly(item.attachments);
+            setSelectedAttachments((current) => [...current, ...user]);
+            retainRecalledWorkspaceAttachments(draftOwner, workspace);
+            // Web normally publishes editor text after paint. Save it before removing the item.
+            useDraftStore.getState().editDraftText({ draftKey: burstDraftKey, text: item.text });
+            input.replaceText(item.text);
+            return true;
+          } finally {
+            finish();
+          }
+        },
       });
-      if (!result) return;
-      if (topicQueue) {
-        topicQueue.onEditOrdinary(result.text, result.attachments);
-      } else {
-        replaceUserInput(result.text);
-        setSelectedAttachments(result.attachments);
+      if (!edited && !fromShortcut) {
+        toastErrorRef.current(
+          t("composer.errors.clearDraftToEditQueue", {
+            defaultValue: "Open the matching empty draft to edit this queued message.",
+          }),
+        );
       }
+      return edited;
     },
-    [agentId, isHandoffLocked, queueWriter, replaceUserInput, setSelectedAttachments, topicQueue],
+    [
+      agentId,
+      attachmentScopeKeys,
+      burstDraftKey,
+      canMutateDraft,
+      draftOwner,
+      hasPendingAttachmentWork,
+      queueWriter,
+      serverId,
+      setSelectedAttachments,
+      t,
+      topicDraftKey,
+      topicQueue,
+    ],
+  );
+
+  const handleRecallQueued = useCallback(
+    ({ text, selection }: ComposerInputSnapshot) => {
+      if (
+        text.length ||
+        selection.start !== 0 ||
+        selection.end !== 0 ||
+        topicDraftKey ||
+        !canMutateDraft()
+      )
+        return false;
+      if (hasPendingAttachmentWork() || !messageInputRef.current?.isFocused()) return false;
+      const queue = queueWriter.read(agentId);
+      for (let index = queue.length - 1; index >= 0; index--) {
+        const item = queue[index];
+        if (!item.topicReply && handleEditQueuedMessage(item.id, true)) return true;
+      }
+      return false;
+    },
+    [
+      agentId,
+      canMutateDraft,
+      handleEditQueuedMessage,
+      hasPendingAttachmentWork,
+      queueWriter,
+      topicDraftKey,
+    ],
   );
 
   const handleSendQueuedNow = useCallback(
@@ -3508,13 +3911,37 @@ function ComposerContentImpl({
         },
       },
     );
+    if (allowsDraftTools) {
+      items.push({
+        id: "stash-text",
+        label: t("composer.burst.stashText", { defaultValue: "Stash draft text" }),
+        icon: <ThemedFileText size={ICON_SIZE.md} uniProps={iconForegroundMutedMapping} />,
+        onSelect: () => {
+          void handleStashText();
+        },
+      });
+      if (stashedText !== undefined) {
+        items.push({
+          id: "restore-text",
+          label: t("composer.burst.restoreText", { defaultValue: "Restore stashed text" }),
+          icon: <ThemedClipboardPaste size={ICON_SIZE.md} uniProps={iconForegroundMutedMapping} />,
+          onSelect: () => {
+            void handleRestoreStash();
+          },
+        });
+      }
+    }
     return items;
   }, [
+    allowsDraftTools,
     forgePresentation,
     handlePasteImage,
     handlePickFile,
     handlePickImage,
+    handleRestoreStash,
+    handleStashText,
     pluginAttachments.menuItems,
+    stashedText,
     t,
   ]);
 
@@ -3755,13 +4182,42 @@ function ComposerContentImpl({
     [burstAvailable, burstEnabled, burstSegments.length, handleToggleBurst, isSubmitDisabled],
   );
   const displayError = submitBlockReason || externalError || burstError || sendError;
-  const sendErrorNode = useMemo(
-    () =>
-      displayError ? (
-        <Alert variant="error" size="sm" description={displayError} testID="composer-error" />
-      ) : null,
-    [displayError],
-  );
+  const sendErrorNode = useMemo(() => {
+    if (!displayError && !recoveredPaste) return null;
+    return (
+      <>
+        {displayError ? (
+          <Alert variant="error" size="sm" description={displayError} testID="composer-error" />
+        ) : null}
+        {recoveredPaste ? (
+          <Alert
+            variant="warning"
+            size="sm"
+            description={t("composer.attachments.pastedTextNotAttached", {
+              defaultValue: "Clipboard text could not be attached.",
+            })}
+            testID="composer-pasted-text-recovery"
+          >
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={isSubmitDisabled || hasPendingPermission}
+              onPress={handleRecoverTextPaste}
+            >
+              {t("composer.attachments.insertPastedText", { defaultValue: "Insert as text" })}
+            </Button>
+          </Alert>
+        ) : null}
+      </>
+    );
+  }, [
+    displayError,
+    handleRecoverTextPaste,
+    hasPendingPermission,
+    isSubmitDisabled,
+    recoveredPaste,
+    t,
+  ]);
   const githubEmptyText = githubSearchResultsQuery.isFetching
     ? t("composer.github.searching")
     : t("composer.github.noResults");
@@ -3817,6 +4273,7 @@ function ComposerContentImpl({
                 onRemove={handleRemoveBurst}
                 onClear={handleClearBurst}
                 onUndo={handleUndoBurst}
+                onRestoreText={stashedText === undefined ? undefined : handleRestoreStash}
               />
             )}
 
@@ -3864,6 +4321,10 @@ function ComposerContentImpl({
                   onAttachButtonRef={handleAttachButtonRef}
                   onAddImages={addImages}
                   onPasteWebImages={burstAvailable ? handleWebPasteImages : undefined}
+                  onPasteWebFiles={allowsDraftTools ? handleWebPasteFiles : undefined}
+                  onPasteWebText={allowsDraftTools ? handleWebTextPaste : undefined}
+                  onRecallQueued={allowsDraftTools ? handleRecallQueued : undefined}
+                  hasPendingAttachmentWork={hasPendingAttachmentWork}
                   onPasteImages={handleNativePasteImages}
                   client={client}
                   isReadyForDictation={isDictationReady}

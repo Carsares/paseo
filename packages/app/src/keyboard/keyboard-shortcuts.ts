@@ -1,5 +1,6 @@
 import type { ShortcutKey } from "@/utils/format-shortcut";
 import type {
+  ComposerEditorShortcut,
   KeyboardActionId,
   KeyboardFocusScope,
   KeyboardShortcutPayload,
@@ -1443,6 +1444,29 @@ function matchesCombo(combo: KeyCombo, event: KeyboardShortcutInput, isMac: bool
     return parseDigit(event) !== null;
   }
   return matchesKeyOrCode(combo, event);
+}
+
+// The editor claims these keys only when it can act on the focused draft synchronously.
+const COMPOSER_EDITOR_SHORTCUTS = [
+  { action: "paste-inline", chord: parseBindingChord("Mod+Shift+V")[0] },
+  { action: "recall-queued", chord: parseBindingChord("Alt+ArrowUp")[0] },
+] satisfies ReadonlyArray<{ action: ComposerEditorShortcut; chord: KeyCombo }>;
+
+export function resolveComposerEditorShortcut(
+  event: Pick<KeyboardShortcutInput, "key"> & Partial<Omit<KeyboardShortcutInput, "key">>,
+  isMac: boolean,
+): ComposerEditorShortcut | undefined {
+  if (event.repeat) return;
+  const key = {
+    key: event.key,
+    code: event.code || event.key,
+    altKey: Boolean(event.altKey),
+    ctrlKey: Boolean(event.ctrlKey),
+    metaKey: Boolean(event.metaKey),
+    shiftKey: Boolean(event.shiftKey),
+    repeat: false,
+  };
+  return COMPOSER_EDITOR_SHORTCUTS.find(({ chord }) => matchesCombo(chord, key, isMac))?.action;
 }
 
 export function matchesKeyboardShortcutContext(

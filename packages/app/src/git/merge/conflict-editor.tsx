@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
@@ -13,6 +13,12 @@ import { Modal } from "@/components/ui/modal";
 import { useStableEvent } from "@/hooks/use-stable-event";
 import { useIsLocalDaemon } from "@/hooks/use-is-local-daemon";
 import { openDesktopTarget, useDesktopOpenTargets } from "@/workspace/desktop-open-targets";
+import { GitRecoveryPreview } from "@/git/recovery/preview";
+import { captureRecoveryScope } from "@/git/recovery/target";
+import { makeRecoveryDraft, recoveryConflictKey, type RecoveryDraft } from "@/git/recovery/draft";
+import { buildConflictQuote } from "@/git/rebase/delegation";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { useOptionalPaneContext } from "@/panels/pane-context";
 import { useGitP2Copy } from "../p2-copy";
 import { MergeEditor, type MergeContents } from "./editor";
 
@@ -69,6 +75,20 @@ export function ConflictEditor({
       if (response.error) throw new Error(response.error);
       return response.conflicts.find((conflict) => conflict.path === path) ?? null;
     },
+  });
+  const canSave =
+    canWrite && enabled && connected && !saving && !query.isFetching && !query.isError;
+  const recovery = useMergeRecovery({
+    file: query.data,
+    serverId,
+    cwd,
+    repoRoot,
+    path,
+    enabled,
+    connected,
+    saving,
+    client,
+    canSave,
   });
   const live = useRef({ enabled, connected, canWrite, client, conflict: query.data });
   live.current = { enabled, connected, canWrite, client, conflict: query.data };
@@ -154,14 +174,25 @@ export function ConflictEditor({
             {status}
           </Text>
         ) : null}
+        {conflict ? (
+          <View style={styles.notice}>
+            <Button
+              size="sm"
+              variant="outline"
+              onPress={recovery.open}
+              disabled={recovery.disabled}
+              testID="git-recovery-open-conflict"
+            >
+              {t("gitRecovery.title", { defaultValue: "Investigate with Agent" })}
+            </Button>
+          </View>
+        ) : null}
         {awaiting ? <Text style={styles.notice}>{t("common.loading")}</Text> : null}
         {conflict?.contents ? (
           <MergeDraft
             conflict={conflict}
             contents={conflict.contents}
-            canSave={
-              canWrite && enabled && connected && !saving && !query.isFetching && !query.isError
-            }
+            canSave={canSave}
             saving={saving}
             save={save}
           />
@@ -170,8 +201,159 @@ export function ConflictEditor({
           <Text style={styles.notice}>{copy.mergeUnavailable}</Text>
         ) : null}
       </View>
+      {recovery.preview}
     </Modal>
   );
+}
+
+function useMergeRecovery({
+  file,
+  serverId,
+  cwd,
+  repoRoot,
+  path,
+  enabled,
+  connected,
+  saving,
+  client,
+  canSave,
+}: {
+  file: CheckoutGitConflictFile | null | undefined;
+  serverId: string;
+  cwd: string;
+  repoRoot: string;
+  path: string;
+  enabled: boolean;
+  connected: boolean;
+  saving: boolean;
+  client: DaemonClient | null;
+  canSave: boolean;
+}) {
+  const { t } = useTranslation();
+  const pane = useOptionalPaneContext();
+  const [handoff, setHandoff] = useState<MergeHandoff | null>(null);
+  const close = useCallback(() => setHandoff(null), []);
+  const treeQuery = useFetchQuery({
+    queryKey: ["git-merge-recovery-tree", serverId, cwd, repoRoot],
+    dataShape: "value",
+    enabled: enabled && connected && Boolean(client),
+    staleTimeMs: 0,
+    retry: false,
+    queryFn: async () => {
+      if (!client) throw new Error(t("workspace.terminal.hostDisconnected"));
+      const result = await client.checkoutGitWorkingTreeGet({ cwd, targetRepoRoot: repoRoot });
+      if (result.error) throw new Error(result.error);
+      return result.workingTree;
+    },
+  });
+  const tree = treeQuery.data;
+  const openRecovery = useStableEvent(() => {
+    if (!file) return;
+    const scope = captureRecoveryScope(
+      {
+        serverId,
+        cwd,
+        repoRoot,
+        branch: tree?.currentBranch ?? null,
+      },
+      pane?.workspaceId,
+    );
+    const operation = tree?.operationState ?? null;
+    const operationLabel = operation ? t(`gitWorkbench.operation.${operation}`) : null;
+    const rebaseId = tree?.rebaseId ?? null;
+    const subject = t("gitRecovery.conflictSubject", {
+      defaultValue: "Git conflict: {{path}}",
+      path,
+    });
+    const draft = makeRecoveryDraft({
+      scope,
+      kind: "merge",
+      subject: operationLabel ? `${subject} · ${operationLabel}` : subject,
+      evidence: buildConflictQuote({
+        targetRepoRoot: repoRoot,
+        branch: scope.branch,
+        rebaseId,
+        backupRef: null,
+        plannedSteps: null,
+        file,
+      }),
+      missingLogs: false,
+    });
+    setHandoff({
+      draft,
+      conflictKey: operation
+        ? recoveryConflictKey({
+            operation,
+            rebaseId,
+            path,
+            fingerprint: file.conflictFingerprint,
+          })
+        : null,
+    });
+  });
+
+  const isRecoveryCurrent = useStableEvent(() => {
+    if (!enabled || saving || !file || !tree || !handoff?.conflictKey) return false;
+    const scope = handoff.draft.scope;
+    if (
+      scope.serverId !== serverId ||
+      scope.cwd !== cwd ||
+      scope.repoRoot !== repoRoot ||
+      scope.branch !== tree.currentBranch
+    )
+      return false;
+    return (
+      recoveryConflictKey({
+        operation: tree.operationState,
+        rebaseId: tree.rebaseId ?? null,
+        path,
+        fingerprint: file.conflictFingerprint,
+      }) === handoff.conflictKey
+    );
+  });
+  const verifyRecovery = useStableEvent(async (liveClient: DaemonClient) => {
+    if (!handoff?.conflictKey) return false;
+    const target = { cwd, targetRepoRoot: repoRoot };
+    const head = await liveClient.checkoutGitWorkingTreeGet(target);
+    const latest = head.workingTree;
+    if (
+      head.error ||
+      !latest ||
+      latest.repoRoot !== repoRoot ||
+      latest.currentBranch !== handoff.draft.scope.branch
+    )
+      return false;
+    const result = await liveClient.checkoutGitConflictInspect({ ...target, path });
+    const latestFile = result.conflicts.find((conflict) => conflict.path === path);
+    if (result.error || result.repoRoot !== repoRoot || !latestFile) return false;
+    return (
+      recoveryConflictKey({
+        operation: latest.operationState,
+        rebaseId: latest.rebaseId ?? null,
+        path,
+        fingerprint: latestFile.conflictFingerprint,
+      }) === handoff.conflictKey
+    );
+  });
+
+  const preview = handoff ? (
+    <GitRecoveryPreview
+      standalone
+      insideModal
+      draft={handoff.draft}
+      isCurrent={isRecoveryCurrent}
+      verify={verifyRecovery}
+      canSend={canSave && !treeQuery.isError}
+      branchKnown={!!tree}
+      onClose={close}
+    />
+  ) : null;
+  return { open: openRecovery, disabled: saving || treeQuery.isFetching, preview };
+}
+
+interface MergeHandoff {
+  draft: RecoveryDraft;
+  conflictKey: string | null;
 }
 
 function MergeDraft({

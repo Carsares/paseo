@@ -7,8 +7,9 @@ import React, {
   useSyncExternalStore,
 } from "react";
 import type { ReactNode } from "react";
+import type { ParsedDiffFile } from "@/git/use-diff-query";
 import { useTranslation } from "react-i18next";
-import { Pencil, Plus, Trash2 } from "lucide-react-native";
+import { Check, Pencil, Plus, RotateCcw, Trash2 } from "lucide-react-native";
 import {
   Pressable,
   type PressableStateCallbackType,
@@ -26,12 +27,16 @@ import {
 } from "@/components/ui/text-input";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { createReviewEditorScope } from "./editor";
+import { buildReviewCommentAnchor, isReviewCommentUnlocated } from "./anchor";
 import { isWeb } from "@/constants/platform";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
 import type { Theme } from "@/styles/theme";
 import {
   useReviewDraftComments,
   useReviewDraftStore,
+  rebindReviewDraftComment,
+  resolveReviewDraftComment,
+  restoreReviewDraftComment,
   saveReviewDraftComment,
   type ReviewDraftComment,
 } from "./store";
@@ -71,6 +76,18 @@ const accentForegroundIconColorMapping = (theme: Theme) => ({
 const ThemedPencil = withUnistyles(Pencil);
 const ThemedPlus = withUnistyles(Plus);
 const ThemedTrash2 = withUnistyles(Trash2);
+const ThemedCheck = withUnistyles(Check);
+const ThemedRotateCcw = withUnistyles(RotateCcw);
+
+export type ReviewSurfaceActions = InlineReviewActions & {
+  onStartComment: (target: ReviewableDiffTarget, anchor?: ReviewDraftComment["anchor"]) => void;
+  onResolveComment?: (id: string) => void;
+  onRestoreComment?: (id: string) => void;
+  onStartRebind?: (id: string) => void;
+  onCancelRebind?: () => void;
+  attentionComments?: ReviewDraftComment[];
+  rebindingCommentId?: string | null;
+};
 
 function InlineReviewAddIcon({ style, testID }: { style?: StyleProp<ViewStyle>; testID?: string }) {
   return (
@@ -106,6 +123,7 @@ export function groupInlineReviewCommentsByTarget(
 ): Map<string, ReviewDraftComment[]> {
   const grouped = new Map<string, ReviewDraftComment[]>();
   for (const comment of comments) {
+    if (isReviewCommentUnlocated(comment)) continue;
     const key = buildReviewableDiffTargetKey(comment);
     grouped.set(key, [...(grouped.get(key) ?? []), comment]);
   }
@@ -117,10 +135,27 @@ const reviewEditors = createReviewEditorScope({
   deleteComment: (input) => useReviewDraftStore.getState().deleteComment(input),
 });
 
+export function useReviewDiffTargets(
+  actions: ReviewSurfaceActions,
+  files: readonly ParsedDiffFile[],
+): ReviewSurfaceActions {
+  return useMemo(
+    () => ({
+      ...actions,
+      onStartComment: (target: ReviewableDiffTarget) => {
+        const file = files.find((candidate) => candidate.path === target.filePath);
+        const anchor = file && buildReviewCommentAnchor(file, target);
+        if (anchor) actions.onStartComment(target, anchor);
+      },
+    }),
+    [actions, files],
+  );
+}
+
 export function useInlineReviewController(input: {
   reviewDraftKey: string;
   presentation?: string;
-}): InlineReviewActions & {
+}): ReviewSurfaceActions & {
   sheetEditor: InlineReviewEditorState | null;
   onChangeEditorBody: (body: string) => void;
 } {
@@ -135,19 +170,73 @@ export function useInlineReviewController(input: {
     [input.reviewDraftKey, input.presentation],
   );
   const editor = useSyncExternalStore(model.subscribe, model.getState, model.getState);
+  const [rebinding, setRebinding] = useState<{ key: string; id: string } | null>(null);
+  const rebindingCommentId = rebinding?.key === input.reviewDraftKey ? rebinding.id : null;
+  const onStartComment = useCallback(
+    (target: ReviewableDiffTarget, anchor?: ReviewDraftComment["anchor"]) => {
+      if (rebindingCommentId) {
+        if (!anchor) return;
+        rebindReviewDraftComment({
+          key: input.reviewDraftKey,
+          id: rebindingCommentId,
+          anchor,
+        });
+        setRebinding(null);
+        return;
+      }
+      model.start(target, anchor);
+    },
+    [input.reviewDraftKey, model, rebindingCommentId],
+  );
+  const onResolveComment = useCallback(
+    (id: string) => resolveReviewDraftComment({ key: input.reviewDraftKey, id }),
+    [input.reviewDraftKey],
+  );
+  const onRestoreComment = useCallback(
+    (id: string) => restoreReviewDraftComment({ key: input.reviewDraftKey, id }),
+    [input.reviewDraftKey],
+  );
+  const attentionComments = useMemo(
+    () =>
+      reviewComments.filter(
+        (comment) =>
+          Boolean(comment.resolvedAt) ||
+          comment.locationStatus === "missing" ||
+          comment.locationStatus === "ambiguous" ||
+          comment.locationStatus === "legacy",
+      ),
+    [reviewComments],
+  );
   return useMemo(
     () => ({
       commentsByTarget,
       editor: isCompact ? null : editor,
       sheetEditor: isCompact ? editor : null,
       onChangeEditorBody: model.setBody,
-      onStartComment: model.start,
+      onStartComment,
       onEditComment: model.edit,
       onCancelEditor: model.cancel,
       onSaveEditor: model.save,
       onDeleteComment: model.delete,
+      onResolveComment,
+      onRestoreComment,
+      onStartRebind: (id: string) => setRebinding({ key: input.reviewDraftKey, id }),
+      onCancelRebind: () => setRebinding(null),
+      attentionComments,
+      rebindingCommentId,
     }),
-    [commentsByTarget, editor, isCompact, model],
+    [
+      attentionComments,
+      commentsByTarget,
+      editor,
+      isCompact,
+      input.reviewDraftKey,
+      model,
+      onResolveComment,
+      onRestoreComment,
+      onStartComment,
+      rebindingCommentId,
+    ],
   );
 }
 
@@ -268,7 +357,7 @@ export function InlineReviewThread({
   testID,
 }: {
   reviewTarget: ReviewableDiffTarget;
-  reviewActions: InlineReviewActions;
+  reviewActions: ReviewSurfaceActions;
   height: number;
   viewportWidth?: number;
   pinToViewport?: boolean;
@@ -315,6 +404,8 @@ export function InlineReviewThread({
             reviewTarget={reviewTarget}
             onEditComment={reviewActions.onEditComment}
             onDeleteComment={reviewActions.onDeleteComment}
+            onResolveComment={reviewActions.onResolveComment}
+            onRestoreComment={reviewActions.onRestoreComment}
           />
         );
       })}
@@ -328,11 +419,15 @@ function CommentRow({
   reviewTarget,
   onEditComment,
   onDeleteComment,
+  onResolveComment,
+  onRestoreComment,
 }: {
   comment: ReviewDraftComment;
   reviewTarget: ReviewableDiffTarget;
   onEditComment: (target: ReviewableDiffTarget, comment: ReviewDraftComment) => void;
   onDeleteComment: (id: string) => void;
+  onResolveComment?: (id: string) => void;
+  onRestoreComment?: (id: string) => void;
 }) {
   const { t } = useTranslation();
   const handleEdit = useCallback(
@@ -344,13 +439,42 @@ function CommentRow({
     () => onDeleteComment(comment.id),
     [onDeleteComment, comment.id],
   );
+  const resolved = Boolean(comment.resolvedAt);
+  const handleResolve = useCallback(
+    () => (resolved ? onRestoreComment?.(comment.id) : onResolveComment?.(comment.id)),
+    [comment.id, onResolveComment, onRestoreComment, resolved],
+  );
 
   return (
-    <View style={styles.commentBlock}>
-      <Text style={styles.commentBody} numberOfLines={2}>
+    <View style={[styles.commentBlock, resolved && styles.commentBlockResolved]}>
+      <Text style={[styles.commentBody, resolved && styles.commentBodyResolved]} numberOfLines={2}>
         {comment.body}
       </Text>
       <View style={styles.commentActions}>
+        {onResolveComment || onRestoreComment ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={
+              resolved
+                ? t("review.comment.restoreAccessibility", {
+                    defaultValue: "Restore review comment",
+                  })
+                : t("review.comment.resolveAccessibility", {
+                    defaultValue: "Resolve review comment",
+                  })
+            }
+            testID={`review-comment-resolve-${comment.id}`}
+            hitSlop={SMALL_ACTION_HIT_SLOP}
+            onPress={handleResolve}
+            style={iconButtonStyle}
+          >
+            {resolved ? (
+              <ThemedRotateCcw size={14} uniProps={foregroundMutedIconColorMapping} />
+            ) : (
+              <ThemedCheck size={14} uniProps={foregroundMutedIconColorMapping} />
+            )}
+          </Pressable>
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("review.comment.edit")}
@@ -559,6 +683,10 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     gap: theme.spacing[2],
   },
+  commentBlockResolved: {
+    backgroundColor: theme.colors.surface1,
+    borderColor: theme.colors.border,
+  },
   commentBody: {
     flex: 1,
     minWidth: 0,
@@ -566,6 +694,7 @@ const styles = StyleSheet.create((theme) => ({
     fontSize: theme.fontSize.content,
     lineHeight: theme.fontSize.content * 1.4,
   },
+  commentBodyResolved: { color: theme.colors.foregroundMuted },
   commentActions: {
     flexDirection: "row",
     alignItems: "center",

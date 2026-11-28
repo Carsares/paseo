@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { CheckoutGitWorkingTree, ParsedDiffFile } from "@getpaseo/protocol/messages";
+import { WORKSPACE_MAIN_ROLE, WORKSPACE_ROLE_LABEL } from "@getpaseo/protocol/agent-labels";
 import { SafeAreaInsetsContext } from "react-native-safe-area-context";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
@@ -14,9 +15,13 @@ import {
   type ChangesPreferences,
 } from "@/hooks/use-changes-preferences/storage";
 import { i18n } from "@/i18n/i18next";
+import { getFocusedWorkspaceSelection } from "@/navigation/workspace-route-navigation";
 import { StagingPanel } from "@/panels/changes/staging-panel";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import { useSessionStore } from "@/stores/session-store";
+import { TURN_LIVENESS_IDLE } from "@/timeline/turn-liveness";
+
+vi.mock("@/navigation/workspace-route-navigation", { spy: true });
 
 vi.mock("lucide-react-native", async (importOriginal) => {
   const icons = await importOriginal<typeof import("lucide-react-native")>();
@@ -161,6 +166,77 @@ async function mount(
 
 function workingTreeResponse(workingTree = tree) {
   return { requestId: crypto.randomUUID(), cwd: repoRoot, error: null, workingTree };
+}
+
+function registerRecoveryWorkspace(methods: Partial<DaemonClient>) {
+  const focus = vi
+    .mocked(getFocusedWorkspaceSelection)
+    .mockReturnValue({ serverId: "test", workspaceId: "worktree" });
+  const session = useSessionStore.getState();
+  session.initializeSession("test", methods as DaemonClient);
+  session.setWorkspaces(
+    "test",
+    new Map([
+      [
+        "worktree",
+        {
+          id: "worktree",
+          workspaceDirectory: repoRoot,
+          name: "Workspace",
+          projectId: "project",
+          projectDisplayName: "Test",
+          projectRootPath: repoRoot,
+          projectKind: "git",
+          workspaceKind: "worktree",
+          status: "done",
+          createdAt: null,
+          lastUserMessageAt: null,
+          statusEnteredAt: null,
+          archivingAt: null,
+          diffStat: null,
+          scripts: [],
+        },
+      ],
+    ]),
+  );
+  session.setAgents(
+    "test",
+    new Map([
+      [
+        "main",
+        {
+          id: "main",
+          serverId: "test",
+          workspaceId: "worktree",
+          title: "Main Control",
+          labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+          cwd: repoRoot,
+          provider: "mock",
+          status: "idle",
+          turn: TURN_LIVENESS_IDLE,
+          createdAt: new Date(0),
+          updatedAt: new Date(0),
+          lastUserMessageAt: null,
+          lastActivityAt: new Date(0),
+          capabilities: {
+            supportsStreaming: true,
+            supportsSessionPersistence: false,
+            supportsDynamicModes: false,
+            supportsMcpServers: false,
+            supportsReasoningStream: false,
+            supportsToolInvocations: false,
+          },
+          currentModeId: null,
+          availableModes: [],
+          pendingPermissions: [],
+          persistence: null,
+          model: null,
+          parentAgentId: null,
+        },
+      ],
+    ]),
+  );
+  onTestFinished(() => focus.mockRestore());
 }
 
 function readyDiff(files: ParsedDiffFile[]): DaemonClient["observeDiff"] {
@@ -873,7 +949,112 @@ describe("Git staging Explorer", () => {
       .element(page.getByText("Commit created. Push failed: " + reason, { exact: true }))
       .toBeVisible();
     await expect.element(message).toHaveValue("");
+    await expect
+      .element(page.getByTestId("git-recovery-open-staged-commit"))
+      .not.toBeInTheDocument();
     expect(checkoutGitCommitCreate).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    "branch",
+    "staged files",
+    "permissions",
+    "current",
+    "HEAD moved before failure",
+  ] as const)("checks the staged commit target before sending (%s)", async (change) => {
+    const checkoutGitWorkingTreeGet = vi.fn<DaemonClient["checkoutGitWorkingTreeGet"]>(async () =>
+      workingTreeResponse(),
+    );
+    const failure = {
+      requestId: "commit",
+      cwd: repoRoot,
+      repoRoot,
+      success: false as const,
+      error: "Commit rejected by the environment",
+    };
+    const commitReply = Promise.withResolvers<typeof failure>();
+    const checkoutGitCommitCreate = vi.fn<DaemonClient["checkoutGitCommitCreate"]>(
+      () => commitReply.promise,
+    );
+    const sendAgentMessage = vi.fn<DaemonClient["sendAgentMessage"]>(async () => ({}));
+    const uploadFile = vi.fn<DaemonClient["uploadFile"]>();
+    const getLastServerInfoMessage = vi.fn<DaemonClient["getLastServerInfoMessage"]>(() => ({
+      status: "server_info",
+      serverId: "test",
+      hostname: null,
+      version: null,
+      permissions: ["workspace.read", "workspace.write"],
+    }));
+    const methods = {
+      checkoutGitWorkingTreeGet,
+      checkoutGitCommitCreate,
+      getLastServerInfoMessage,
+      sendAgentMessage,
+      uploadFile,
+    };
+    await mount(methods);
+    await act(async () => registerRecoveryWorkspace(methods));
+    const message = page.getByRole("textbox", { name: "Commit message", exact: true });
+    await message.fill("Keep this message");
+    await page.getByRole("button", { name: "Commit staged", exact: true }).click();
+    await expect.poll(() => checkoutGitCommitCreate.mock.calls.length).toBe(1);
+    if (change === "HEAD moved before failure") {
+      checkoutGitWorkingTreeGet.mockResolvedValue(
+        workingTreeResponse({ ...tree, headSha: "external-commit" }),
+      );
+    }
+    commitReply.resolve(failure);
+    await expect.element(page.getByText("Commit rejected by the environment")).toBeVisible();
+    await expect.element(message).toHaveValue("Keep this message");
+    await page.getByTestId("git-recovery-open-staged-commit").click();
+    const preview = page.getByTestId("git-recovery-preview");
+    const confirm = preview.getByTestId("git-recovery-confirm");
+    await expect.element(preview.getByText("Main Control", { exact: true })).toBeVisible();
+    expect(sendAgentMessage).not.toHaveBeenCalled();
+    if (change === "HEAD moved before failure") {
+      await expect.element(preview.getByText(/This Git target has changed/)).toBeVisible();
+      await expect.element(confirm).toBeDisabled();
+      expect(checkoutGitCommitCreate).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          expectedHeadSha: tree.headSha,
+          snapshotRequestId: expect.any(String),
+        }),
+      );
+      expect(sendAgentMessage).not.toHaveBeenCalled();
+      expect(uploadFile).not.toHaveBeenCalled();
+      return;
+    }
+    const currentTree = { ...tree };
+    if (change === "branch") currentTree.currentBranch = "other";
+    if (change === "staged files") currentTree.staged = [];
+    const reply = workingTreeResponse(currentTree);
+    if (change === "permissions") {
+      checkoutGitWorkingTreeGet.mockImplementationOnce(async () => {
+        getLastServerInfoMessage.mockReturnValue({
+          ...getLastServerInfoMessage()!,
+          permissions: ["workspace.read"],
+        });
+        return reply;
+      });
+    } else {
+      checkoutGitWorkingTreeGet.mockResolvedValueOnce(reply);
+    }
+    await confirm.click();
+    if (change === "current") {
+      await expect.element(preview).not.toBeInTheDocument();
+      expect(sendAgentMessage).toHaveBeenCalledOnce();
+    } else {
+      await expect
+        .element(
+          preview.getByText(
+            change === "permissions" ? /Sending requires/ : /Git target has changed/,
+          ),
+        )
+        .toBeVisible();
+      expect(sendAgentMessage).not.toHaveBeenCalled();
+    }
+    expect(checkoutGitCommitCreate).toHaveBeenCalledOnce();
+    expect(uploadFile).not.toHaveBeenCalled();
   });
 
   it("applies by SHA and keeps the stash visible after refreshing", async () => {

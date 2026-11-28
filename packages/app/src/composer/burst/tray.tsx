@@ -200,6 +200,7 @@ interface BurstTrayProps<A> {
   onRemove: (id: string) => void;
   onClear: () => void;
   onUndo: () => void;
+  onRestoreText?: () => void;
 }
 
 interface BurstTrayBox {
@@ -255,6 +256,7 @@ export function BurstTray<A>({
   onRemove,
   onClear,
   onUndo,
+  onRestoreText,
 }: BurstTrayProps<A>) {
   const { t } = useTranslation();
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -296,6 +298,11 @@ export function BurstTray<A>({
           {t("composer.burst.unsentCount", { count: segments.length })}
         </Text>
         <View style={styles.actions}>
+          {onRestoreText ? (
+            <Button variant="ghost" size="sm" disabled={disabled} onPress={onRestoreText}>
+              {t("composer.burst.restoreText", { defaultValue: "Restore stashed text" })}
+            </Button>
+          ) : null}
           <Button variant="ghost" size="sm" disabled={disabled || !canUndo} onPress={undo}>
             {t("composer.burst.undo")}
           </Button>

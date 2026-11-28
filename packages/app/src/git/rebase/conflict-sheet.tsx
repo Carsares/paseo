@@ -1,5 +1,5 @@
 import { useFetchQuery } from "@/data/query";
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { useTranslation } from "react-i18next";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
@@ -8,9 +8,9 @@ import { GraphSheet } from "../graph/sheet";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { Button } from "@/components/ui/button";
 import { SelectField } from "@/components/ui/select-field";
-import { createQuoteAttachment } from "@/attachments/quote";
-import { dispatchComposerAgentMessage } from "@/composer/actions";
-import { createMessageSubmissionWriter } from "@/composer/submission/writer";
+import { GitRecoveryPreview } from "@/git/recovery/preview";
+import { captureRecoveryScope } from "@/git/recovery/target";
+import { makeRecoveryDraft, recoveryConflictKey, type RecoveryDraft } from "@/git/recovery/draft";
 import { useStableEvent } from "@/hooks/use-stable-event";
 import { confirmDialog } from "@/utils/confirm-dialog";
 import { usePaneContext } from "@/panels/pane-context";
@@ -57,7 +57,7 @@ export function ConflictSheet({
   onChangedWhileHidden: () => void;
 }) {
   const { t } = useTranslation();
-  const { serverId, tabId } = usePaneContext();
+  const { serverId, tabId, workspaceId, openTab } = usePaneContext();
   const compact = useIsCompactFormFactor();
   const sheetStack = useWorkspaceSheetPages();
   const compactSheet = compact && !!sheetStack;
@@ -70,6 +70,7 @@ export function ConflictSheet({
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; error: boolean }>();
   const [stale, setStale] = useState(false);
+  const [handoff, setHandoff] = useState<RebaseHandoff | null>(null);
   const pending = useRef(false);
   const liveEnabled = useLiveEnabled(enabled);
   const recipient = useGraphRecipients(enabled);
@@ -178,40 +179,84 @@ export function ConflictSheet({
     });
   }
 
+  const sourceKey = file && rebaseId ? rebaseConflictKey(file, rebaseId) : null;
+  const isCurrent = useStableEvent(
+    () =>
+      !!handoff &&
+      ready &&
+      handoff.draft.scope.serverId === serverId &&
+      handoff.draft.scope.cwd === cwd &&
+      handoff.draft.scope.repoRoot === repo.repoRoot &&
+      handoff.draft.scope.branch === branch &&
+      sourceKey === handoff.conflictKey &&
+      (handoff.bindMain ? recipient.unbound : selectedRecipient?.id === handoff.recipientId),
+  );
+
   function delegate(focusedFile: CheckoutGitConflictFile, bindMain: boolean) {
-    if (!ready || !rebaseId) return;
-    return run(async () => {
-      const metadata = snapshot?.rebaseId === rebaseId ? snapshot : null;
-      const quote = buildConflictQuote({
-        targetRepoRoot: repo.repoRoot,
-        branch: metadata?.branch ?? branch,
-        backupRef: metadata?.backupRef ?? null,
-        plannedSteps: metadata?.plannedSteps ?? null,
-        rebaseId,
-        file: focusedFile,
-      });
-      const label = focusedFile.path;
-      if (bindMain) {
-        await recipient.appendDraft(
-          { quote, label },
-          null,
-          t("gitWorkbench.graph.delegateMainPrompt"),
-        );
-        if (liveEnabled.current) onClose();
-        return;
-      }
-      if (!selectedRecipient) return;
-      await dispatchComposerAgentMessage({
-        client,
-        agentId: selectedRecipient.id,
-        text: t("gitWorkbench.graph.delegateMainPrompt"),
-        attachments: [createQuoteAttachment({ text: quote, label })],
-        encodeImages: async () => [],
-        submission: createMessageSubmissionWriter(serverId),
-      });
-      setNotice({ text: t("gitWorkbench.graph.delegated"), error: false });
+    if (!rebaseId || !sourceKey) return;
+    const metadata = snapshot?.rebaseId === rebaseId ? snapshot : null;
+    const scope = captureRecoveryScope(
+      {
+        serverId,
+        cwd,
+        repoRoot: repo.repoRoot,
+        branch,
+      },
+      workspaceId,
+    );
+    const evidence = buildConflictQuote({
+      targetRepoRoot: repo.repoRoot,
+      branch: metadata?.branch ?? branch,
+      backupRef: metadata?.backupRef ?? null,
+      plannedSteps: metadata?.plannedSteps ?? null,
+      rebaseId,
+      file: focusedFile,
+    });
+    const draft = makeRecoveryDraft({
+      scope,
+      kind: "rebase",
+      subject: t("gitRecovery.rebaseSubject", {
+        defaultValue: "Rebase conflict: {{path}}",
+        path: focusedFile.path,
+      }),
+      evidence,
+      missingLogs: false,
+    });
+    setHandoff({
+      draft,
+      conflictKey: sourceKey,
+      path: focusedFile.path,
+      bindMain,
+      recipientId: selectedRecipient?.id,
     });
   }
+
+  const verifyHandoff = useStableEvent(async (liveClient: DaemonClient) => {
+    if (!handoff) return false;
+    const request = { cwd, targetRepoRoot: repo.repoRoot };
+    const head = await liveClient.checkoutGitWorkingTreeGet(request);
+    const tree = head.workingTree;
+    if (head.error || !tree || !isRebasePaused(tree.operationState) || !tree.rebaseId) return false;
+    if (
+      tree.repoRoot !== repo.repoRoot ||
+      (tree.currentBranch ?? repo.currentBranch) !== handoff.draft.scope.branch
+    )
+      return false;
+    const result = await liveClient.checkoutGitConflictInspect({ ...request, path: handoff.path });
+    const currentFile = result.conflicts.find((entry) => entry.path === handoff.path);
+    return (
+      !result.error &&
+      result.repoRoot === repo.repoRoot &&
+      !!currentFile &&
+      rebaseConflictKey(currentFile, tree.rebaseId) === handoff.conflictKey
+    );
+  });
+
+  const closeRecovery = useCallback(() => setHandoff(null), []);
+  const openRecoveryDraftTab = useStableEvent((draftId: string) => {
+    openTab({ kind: "draft", draftId });
+    onClose();
+  });
 
   const canClose = useStableEvent(() => !pending.current);
   const close = useStableEvent(() => {
@@ -250,47 +295,81 @@ export function ConflictSheet({
   );
 
   return (
-    <GraphSheet
-      visible
-      workspacePageKey={workspacePageKey}
-      canClose={canClose}
-      header={header}
-      testID="git-rebase-conflicts"
-      onClose={close}
-      desktopMaxWidth={820}
-      snapPoints={CONFLICT_SNAP_POINTS}
-      scrollable
-      footer={footer}
-    >
-      <View style={styles.stack}>
-        <Text style={styles.heading}>{repo.displayName}</Text>
-        <ConflictStatus
-          refreshing={refreshing}
-          noFiles={files.length === 0}
-          awaitingId={!rebaseId}
-          changed={changed || stale}
-          notice={notice}
-          readError={readError}
-        />
-        {activePath ? (
-          <ConflictFilePicker path={activePath} files={files} onChange={setPath} disabled={busy} />
-        ) : null}
-        {file ? (
-          <ConflictFile file={file} disabled={!ready} onResolve={onResolve}>
-            <DelegationControls
-              available={available}
-              selected={selectedRecipient}
-              unbound={recipient.unbound}
-              disabled={!ready}
-              onChange={setRecipientId}
-              onBind={onBind}
-              onDelegate={onDelegate}
+    <>
+      <GraphSheet
+        visible
+        workspacePageKey={workspacePageKey}
+        canClose={canClose}
+        header={header}
+        testID="git-rebase-conflicts"
+        onClose={close}
+        desktopMaxWidth={820}
+        snapPoints={CONFLICT_SNAP_POINTS}
+        scrollable
+        footer={footer}
+      >
+        <View style={styles.stack}>
+          <Text style={styles.heading}>{repo.displayName}</Text>
+          <ConflictStatus
+            refreshing={refreshing}
+            noFiles={files.length === 0}
+            awaitingId={!rebaseId}
+            changed={changed || stale}
+            notice={notice}
+            readError={readError}
+          />
+          {activePath ? (
+            <ConflictFilePicker
+              path={activePath}
+              files={files}
+              onChange={setPath}
+              disabled={busy}
             />
-          </ConflictFile>
-        ) : null}
-      </View>
-    </GraphSheet>
+          ) : null}
+          {file ? (
+            <ConflictFile file={file} disabled={!ready} onResolve={onResolve}>
+              <DelegationControls
+                available={available}
+                selected={selectedRecipient}
+                unbound={recipient.unbound}
+                disabled={busy || refreshing}
+                onChange={setRecipientId}
+                onBind={onBind}
+                onDelegate={onDelegate}
+              />
+            </ConflictFile>
+          ) : null}
+        </View>
+      </GraphSheet>
+      {handoff ? (
+        <GitRecoveryPreview
+          draft={handoff.draft}
+          isCurrent={isCurrent}
+          verify={verifyHandoff}
+          preferredAgentId={handoff.recipientId}
+          openDraftTab={handoff.bindMain ? openRecoveryDraftTab : undefined}
+          onClose={closeRecovery}
+        />
+      ) : null}
+    </>
   );
+}
+
+interface RebaseHandoff {
+  draft: RecoveryDraft;
+  conflictKey: string;
+  path: string;
+  bindMain: boolean;
+  recipientId?: string;
+}
+
+function rebaseConflictKey(file: CheckoutGitConflictFile, rebaseId: string) {
+  return recoveryConflictKey({
+    operation: "rebase",
+    rebaseId,
+    path: file.path,
+    fingerprint: file.conflictFingerprint,
+  });
 }
 
 const CONFLICT_SNAP_POINTS = ["90%"];
@@ -627,7 +706,7 @@ function DelegationControls({
             disabled={disabled}
           />
           <Button disabled={disabled} onPress={onDelegate}>
-            {t("gitWorkbench.graph.delegate")}
+            {t("gitRecovery.title", { defaultValue: "Investigate with Agent" })}
           </Button>
         </View>
       ) : null}

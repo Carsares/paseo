@@ -1,9 +1,10 @@
-import { expect, test } from "../support/fixtures";
+import { expect, test, type Page } from "../support/fixtures";
 import { clickNewChat } from "../support/helpers/launcher";
 import { expectComposerVisible } from "../support/helpers/composer";
 import { expectAgentIdle } from "../support/helpers/agent-stream";
 import {
   openAttachmentMenu,
+  composerLocator,
   expectAttachmentSheetRowsOnTitleRail,
   openGithubPickerFromMenu,
   attachImageFromMenu,
@@ -39,6 +40,11 @@ import { hasGithubAuth, createTempGithubRepo } from "../support/helpers/github-f
 import { getServerId } from "../support/helpers/server-id";
 import { openFileExplorer } from "../support/helpers/file-explorer";
 import { attachFileFromMenu, controlFileUploadCompletion } from "../support/helpers/composer";
+import { daemonWsRoutePattern } from "../support/helpers/daemon-port";
+import { openAgentRoute, seedMockAgentWorkspace } from "../support/helpers/mock-agent";
+import { installDaemonWebSocketGate } from "../support/helpers/daemon-websocket-gate";
+
+test.use({ e2eDaemonEnvironment: { PASEO_WORKBENCH_COMPAT: "1" } });
 
 const MINIMAL_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
@@ -51,6 +57,314 @@ const TEST_JSON = {
   mimeType: "application/json",
   buffer: Buffer.from(JSON.stringify({ composer: "drop" })),
 };
+
+const LARGE_CLIPBOARD_TEXT = "中".repeat(10922) + "ab";
+
+async function pasteIntoComposer(
+  page: Page,
+  options: { image?: boolean; inline?: boolean; text?: string } = {},
+) {
+  const input = composerLocator(page);
+  await input.focus();
+  await input.evaluate(
+    (editor, { text, image, inline, png }) => {
+      const data = new DataTransfer();
+      data.setData("text/plain", text);
+      if (image) {
+        const bytes = Uint8Array.from(atob(png), (ch) => ch.charCodeAt(0));
+        data.items.add(new File([bytes], "paste.png", { type: "image/png" }));
+      }
+      if (inline) {
+        const mac = navigator.platform.startsWith("Mac");
+        editor.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "V",
+            code: "KeyV",
+            metaKey: mac,
+            ctrlKey: !mac,
+            shiftKey: true,
+            bubbles: true,
+          }),
+        );
+      }
+      const useBrowserDefault = editor.dispatchEvent(
+        new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: data }),
+      );
+      // Synthetic paste events have no browser default in headless Chromium.
+      if (inline && useBrowserDefault) document.execCommand("insertText", false, text);
+    },
+    { text: LARGE_CLIPBOARD_TEXT, ...options, png: MINIMAL_PNG.toString("base64") },
+  );
+}
+
+async function rejectNextFileUpload(page: Page) {
+  let reject = false;
+  await page.routeWebSocket(daemonWsRoutePattern(), (browser) => {
+    const server = browser.connectToServer();
+    server.onMessage((raw) => {
+      if (!reject || typeof raw !== "string") {
+        browser.send(raw);
+        return;
+      }
+      const envelope = JSON.parse(raw);
+      const message = envelope.message ?? envelope;
+      if (message.type === "file.upload.response") {
+        reject = false;
+        message.payload.file = null;
+        message.payload.error = "Test upload rejected";
+      }
+      browser.send(JSON.stringify(envelope));
+    });
+  });
+  return () => {
+    reject = true;
+  };
+}
+
+test.describe("Large text paste in the legacy workspace", () => {
+  test("two large pastes wait for both uploads and send both files", async ({ page }) => {
+    const upload = await controlFileUploadCompletion(page);
+    const session = await seedMockAgentWorkspace({
+      repoPrefix: "attach-two-pastes-",
+      title: "Two clipboard files",
+    });
+    const requests: unknown[] = [];
+    const captureSend = ({ payload }: { payload: string | Buffer }) => {
+      if (typeof payload !== "string") return;
+      const envelope = JSON.parse(payload);
+      if (envelope.message?.type === "send_agent_message_request") requests.push(envelope.message);
+    };
+    page.on("websocket", (socket) => socket.on("framesent", captureSend));
+    try {
+      await openAgentRoute(page, { workspaceId: session.workspaceId, agentId: session.agentId });
+      await fillComposerDraft(page, "Read both clipboard files");
+      const input = composerLocator(page);
+      const ready = page.getByTestId("composer-file-attachment-pill");
+      const pending = page.getByTestId("composer-pending-file-attachment");
+
+      upload.hold();
+      await pasteIntoComposer(page);
+      await upload.waitForUpload();
+      await pasteIntoComposer(page, { text: "b".repeat(32768) });
+      await expect(ready).toContainText("pasted-text-2.txt");
+      await expect(pending).toContainText("pasted-text.txt");
+      await input.press("Enter");
+      await expect(input).toHaveValue("Read both clipboard files");
+      expect(requests).toHaveLength(0);
+
+      upload.complete();
+      await expect(pending).toHaveCount(0);
+      await expect(ready).toHaveCount(2);
+      await expect(page.getByTestId("composer-pasted-text-recovery")).toHaveCount(0);
+      await input.press("Enter");
+      await expect(
+        page.getByTestId("user-message").filter({ hasText: "Read both clipboard files" }),
+      ).toBeVisible();
+      await expect.poll(() => requests.length).toBe(1);
+      expect(requests[0]).toMatchObject({
+        agentId: session.agentId,
+        attachments: expect.arrayContaining([
+          expect.objectContaining({
+            type: "uploaded_file",
+            fileName: "pasted-text.txt",
+            size: 32768,
+          }),
+          expect.objectContaining({
+            type: "uploaded_file",
+            fileName: "pasted-text-2.txt",
+            size: 32768,
+          }),
+        ]),
+      });
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  test("large paste blocks a rapid send until its file is acknowledged and preserves the selection", async ({
+    page,
+    withWorkspace,
+  }) => {
+    const upload = await controlFileUploadCompletion(page);
+    const workspace = await withWorkspace({ prefix: "attach-large-paste-" });
+    await workspace.navigateTo();
+    await clickNewChat(page);
+    const input = composerLocator(page);
+    await input.fill("retained draft");
+    await input.evaluate((editor: HTMLTextAreaElement) => editor.setSelectionRange(0, 8));
+    upload.hold();
+    await pasteIntoComposer(page);
+    await input.press("Enter");
+    await upload.waitForUpload();
+    await expect(page.getByTestId("composer-pending-file-attachment")).toContainText(
+      "pasted-text.txt",
+    );
+    await expect(input).toHaveValue("retained draft");
+    await expect(
+      page.getByTestId("user-message").filter({ hasText: "retained draft" }),
+    ).toHaveCount(0);
+    upload.complete();
+
+    const files = page.getByTestId("composer-file-attachment-pill");
+    await expect(files).toHaveCount(1);
+    await expect(files).toContainText("pasted-text.txt");
+    await expect(input).toHaveValue("retained draft");
+    expect(
+      await input.evaluate((editor: HTMLTextAreaElement) => [
+        editor.selectionStart,
+        editor.selectionEnd,
+      ]),
+    ).toEqual([0, 8]);
+
+    await pasteIntoComposer(page, { image: true });
+    await expect(page.getByTestId("composer-image-attachment-pill")).toHaveCount(1);
+    await expect(files).toHaveCount(1);
+  });
+
+  test("large paste rejection leaves the draft, selection and old attachments intact", async ({
+    page,
+    withWorkspace,
+  }) => {
+    const reject = await rejectNextFileUpload(page);
+    const workspace = await withWorkspace({ prefix: "attach-large-rejection-" });
+    await workspace.navigateTo();
+    await clickNewChat(page);
+    await attachFileFromMenu(page, TEST_JSON);
+    const files = page.getByTestId("composer-file-attachment-pill");
+    await expect(files).toHaveCount(1);
+
+    const input = composerLocator(page);
+    await input.fill("before after");
+    await input.evaluate((editor: HTMLTextAreaElement) => editor.setSelectionRange(0, 6));
+    reject();
+    await pasteIntoComposer(page);
+    const recovery = page.getByTestId("composer-pasted-text-recovery");
+    await expect(recovery).toBeVisible();
+    await expect(input).toHaveValue("before after");
+    expect(
+      await input.evaluate((editor: HTMLTextAreaElement) => [
+        editor.selectionStart,
+        editor.selectionEnd,
+      ]),
+    ).toEqual([0, 6]);
+    await recovery.getByRole("button", { name: "Insert as text" }).click();
+    await expect(input).toHaveValue("before" + LARGE_CLIPBOARD_TEXT + " after");
+    await expect(recovery).toHaveCount(0);
+    await expect(files).toHaveCount(1);
+    await expect(files).toContainText(TEST_JSON.name);
+  });
+
+  test("the browser paste-as-text chord keeps a large clipboard paste inline", async ({
+    page,
+    withWorkspace,
+  }) => {
+    const workspace = await withWorkspace({ prefix: "attach-large-inline-" });
+    await workspace.navigateTo();
+    await clickNewChat(page);
+    const input = composerLocator(page);
+    await pasteIntoComposer(page, { inline: true });
+    await expect(input).toHaveValue(LARGE_CLIPBOARD_TEXT);
+    await expect(page.getByTestId("composer-pending-file-attachment")).toHaveCount(0);
+    await expect(page.getByTestId("composer-file-attachment-pill")).toHaveCount(0);
+  });
+
+  test("late large paste completion after switching workspaces leaves recovery with the original draft", async ({
+    page,
+  }) => {
+    const upload = await controlFileUploadCompletion(page);
+    const first = await seedWorkspace({ repoPrefix: "attach-large-original-" });
+    const second = await seedMockAgentWorkspace({
+      repoPrefix: "attach-large-elsewhere-",
+      title: "Other paste owner",
+    });
+    try {
+      const main = await first.client.createAgent({
+        provider: "mock",
+        cwd: first.repoPath,
+        workspaceId: first.workspaceId,
+        workspaceRole: "main",
+        modeId: "load-test",
+        model: "e2e-fast-stream",
+        title: "Original paste owner",
+      });
+      await openAgentRoute(page, { workspaceId: first.workspaceId, agentId: main.id });
+      await waitForSidebarHydration(page);
+      await fillComposerDraft(page, "original draft");
+      upload.hold();
+      await pasteIntoComposer(page);
+      await upload.waitForUpload();
+      const openWorkspace = (workspaceId: string) =>
+        switchWorkspaceViaSidebar({ page, serverId: getServerId(), workspaceId });
+      await openWorkspace(second.workspaceId);
+      await fillComposerDraft(page, "other draft");
+      upload.complete();
+      await expectComposerDraft(page, "other draft");
+      await expect(page.getByTestId("composer-file-attachment-pill")).toHaveCount(0);
+      await expect(page.getByTestId("composer-pasted-text-recovery")).toHaveCount(0);
+
+      await openWorkspace(first.workspaceId);
+      await expectComposerDraft(page, "original draft");
+      await expect(page.getByTestId("composer-pasted-text-recovery")).toBeVisible();
+      await expect(page.getByTestId("composer-file-attachment-pill")).toHaveCount(0);
+    } finally {
+      await second.cleanup();
+      await first.cleanup();
+    }
+  });
+  test("large paste remains recoverable when the host drops during upload", async ({ page }) => {
+    const gate = await installDaemonWebSocketGate(page);
+    const session = await seedMockAgentWorkspace({
+      repoPrefix: "attach-paste-disconnected-",
+      title: "Disconnected paste",
+    });
+    try {
+      await openAgentRoute(page, session);
+      await fillComposerDraft(page, "keep this draft");
+      gate.holdNextServerMessage("file.upload.response");
+      await pasteIntoComposer(page);
+      await gate.waitForHeldServerMessage("file.upload.response");
+      await gate.drop();
+      await gate.waitForBlockedConnection();
+      gate.restore();
+      const recovery = page.getByTestId("composer-pasted-text-recovery");
+      await expect(recovery).toBeVisible({ timeout: 30_000 });
+      await expectComposerDraft(page, "keep this draft");
+      await expect(page.getByTestId("composer-file-attachment-pill")).toHaveCount(0);
+    } finally {
+      gate.restore();
+      await session.cleanup();
+    }
+  });
+
+  test("large paste cannot attach while the agent is waiting on permission questions", async ({
+    page,
+  }) => {
+    const upload = await controlFileUploadCompletion(page);
+    const session = await seedMockAgentWorkspace({
+      repoPrefix: "attach-paste-permission-",
+      title: "Permission paste",
+    });
+    try {
+      await openAgentRoute(page, session);
+      await fillComposerDraft(page, "draft for after the questions");
+      upload.hold();
+      await pasteIntoComposer(page);
+      await upload.waitForUpload();
+      await session.client.sendAgentMessage(session.agentId, "Emit synthetic questions.");
+      await expect(
+        page.getByText("Which surface should this apply to?", { exact: true }).first(),
+      ).toBeVisible();
+      upload.complete();
+      await expect(page.getByTestId("composer-pending-file-attachment")).toHaveCount(0);
+      await session.client.cancelAgent(session.agentId);
+      await expect(page.getByTestId("composer-pasted-text-recovery")).toBeVisible();
+      await expectComposerDraft(page, "draft for after the questions");
+      await expect(page.getByTestId("composer-file-attachment-pill")).toHaveCount(0);
+    } finally {
+      await session.cleanup();
+    }
+  });
+});
 
 test.describe("Composer attachments", () => {
   test("selected file shows a loading attachment until upload is acknowledged", async ({

@@ -916,45 +916,65 @@ describe("editQueuedComposerMessage", () => {
     });
     if (!queued) throw new Error("Expected a quote-only message to be queued");
 
-    expect(editQueuedComposerMessage({ agentId: "agent", messageId: queued.id, queue })).toEqual({
-      text: "",
-      attachments: [quote],
-    });
+    const acceptDraft = vi.fn(() => true);
+    expect(
+      editQueuedComposerMessage({ agentId: "agent", messageId: queued.id, queue, acceptDraft }),
+    ).toBe(true);
+    expect(acceptDraft).toHaveBeenCalledWith(queued);
+    expect(queue.state.get("agent")).toEqual([]);
   });
 
-  it("returns null and leaves the queue untouched when the message id is missing", () => {
+  it("leaves the queue untouched when the message id is missing", () => {
     const queue = createFakeQueue(
       new Map([["agent", [{ id: "other", text: "other", attachments: [] }]]]),
     );
-    const result = editQueuedComposerMessage({ agentId: "agent", messageId: "missing", queue });
-    expect(result).toBeNull();
+    const acceptDraft = vi.fn(() => true);
+    expect(
+      editQueuedComposerMessage({ agentId: "agent", messageId: "missing", queue, acceptDraft }),
+    ).toBe(false);
+    expect(acceptDraft).not.toHaveBeenCalled();
     expect(queue.state.get("agent")).toHaveLength(1);
   });
 
-  it("returns the text and only user attachments, removing the queued entry", () => {
+  it("keeps the full item queued until the draft accepts the review and user attachments", () => {
     const review = reviewWorkspaceAttachment("Queued snapshot.");
     const image = imageWithId("img-queued-edit");
+    const item: QueuedComposerMessage = {
+      id: "msg-1",
+      text: "queued draft",
+      attachments: [{ kind: "image", metadata: image }, review],
+    };
     const queue = createFakeQueue(
       new Map([
-        [
-          "agent",
-          [
-            {
-              id: "msg-1",
-              text: "queued draft",
-              attachments: [{ kind: "image", metadata: image }, review],
-            },
-          ],
-        ],
+        ["agent", [item]],
+        ["other", [item]],
       ]),
     );
 
-    const result = editQueuedComposerMessage({ agentId: "agent", messageId: "msg-1", queue });
-    expect(result).toEqual({
-      text: "queued draft",
-      attachments: [{ kind: "image", metadata: image }],
-    });
+    expect(
+      editQueuedComposerMessage({
+        agentId: "agent",
+        messageId: item.id,
+        queue,
+        acceptDraft: () => false,
+      }),
+    ).toBe(false);
+    expect(queue.state.get("agent")).toEqual([item]);
+
+    expect(
+      editQueuedComposerMessage({
+        agentId: "agent",
+        messageId: item.id,
+        queue,
+        acceptDraft: (draft) => {
+          expect(queue.state.get("agent")).toEqual([item]);
+          expect(draft).toBe(item);
+          return true;
+        },
+      }),
+    ).toBe(true);
     expect(queue.state.get("agent")).toEqual([]);
+    expect(queue.state.get("other")).toEqual([item]);
   });
 });
 

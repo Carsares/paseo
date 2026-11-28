@@ -340,30 +340,23 @@ export interface EditQueuedComposerMessageInput {
   agentId: string;
   messageId: string;
   queue: QueueWriter;
+  acceptDraft: (item: QueuedComposerMessage) => boolean;
 }
 
-export interface EditQueuedComposerMessageResult {
-  text: string;
-  attachments: UserComposerAttachment[];
-}
-
-export function editQueuedComposerMessage(
-  input: EditQueuedComposerMessageInput,
-): EditQueuedComposerMessageResult | null {
+export function editQueuedComposerMessage(input: EditQueuedComposerMessageInput): boolean {
   const item = input.queue.read(input.agentId).find((q) => q.id === input.messageId);
-  if (!item) return null;
+  if (!item || !input.acceptDraft(item)) return false;
   input.queue.write((prev) => {
+    const entries = prev.get(input.agentId);
+    if (!entries?.includes(item)) return prev;
     const next = new Map(prev);
     next.set(
       input.agentId,
-      (prev.get(input.agentId) ?? []).filter((q) => q.id !== input.messageId),
+      entries.filter((q) => q !== item),
     );
     return next;
   });
-  return {
-    text: item.text,
-    attachments: userAttachmentsOnly(item.attachments),
-  };
+  return true;
 }
 
 export interface SendQueuedComposerMessageNowInput {

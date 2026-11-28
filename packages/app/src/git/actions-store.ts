@@ -3,6 +3,7 @@ import { create } from "zustand";
 import { queryClient as appQueryClient } from "@/data/query-client";
 import { useSessionStore } from "@/stores/session-store";
 import { invalidateCheckoutGitQueriesForClient } from "@/git/query-keys";
+import { CheckoutCommitFailure } from "@/git/recovery/draft";
 import { i18n } from "@/i18n/i18next";
 
 const SUCCESS_DISPLAY_MS = 1000;
@@ -95,6 +96,8 @@ function inFlightKey(key: CheckoutKey, actionId: CheckoutGitAsyncActionId): stri
 
 interface CheckoutGitActionsStoreState {
   statusByCheckout: Record<CheckoutKey, StatusMap>;
+  commitAttemptByCheckout: Record<CheckoutKey, object>;
+  getCommitAttempt: (scope: { serverId: string; cwd: string }) => object | undefined;
 
   getStatus: (params: {
     serverId: string;
@@ -150,6 +153,11 @@ async function runCheckoutAction({
     successTimers.delete(inflightId);
   }
 
+  if (actionId === "commit") {
+    useCheckoutGitActionsStore.setState((state) => ({
+      commitAttemptByCheckout: { ...state.commitAttemptByCheckout, [key]: {} },
+    }));
+  }
   setStatus(key, actionId, "pending");
 
   const promise = (async () => {
@@ -176,6 +184,9 @@ async function runCheckoutAction({
 
 export const useCheckoutGitActionsStore = create<CheckoutGitActionsStoreState>()((set, get) => ({
   statusByCheckout: {},
+  commitAttemptByCheckout: {},
+  getCommitAttempt: ({ serverId, cwd }) =>
+    get().commitAttemptByCheckout[checkoutKey(serverId, cwd)],
 
   getStatus: ({ serverId, cwd, actionId }) => {
     const key = checkoutKey(serverId, cwd);
@@ -191,7 +202,13 @@ export const useCheckoutGitActionsStore = create<CheckoutGitActionsStoreState>()
         const client = resolveClient(serverId);
         const payload = await client.checkoutCommit(cwd, { addAll: true });
         if (payload.error) {
-          throw new Error(payload.error.message);
+          throw new CheckoutCommitFailure(payload.error.message, payload.error.code);
+        }
+        if (payload.success === false) {
+          throw new CheckoutCommitFailure(
+            i18n.t("workspace.git.actions.toasts.failedCommit"),
+            null,
+          );
         }
       },
     });
@@ -396,5 +413,5 @@ export function __resetCheckoutGitActionsStoreForTests() {
   }
   successTimers.clear();
   inFlight.clear();
-  useCheckoutGitActionsStore.setState({ statusByCheckout: {} });
+  useCheckoutGitActionsStore.setState({ statusByCheckout: {}, commitAttemptByCheckout: {} });
 }
