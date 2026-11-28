@@ -39,6 +39,16 @@ function readBoxes(scope: string): DraftBoxes {
   return useDrafts.getState().get(scope) ?? EMPTY_BOXES;
 }
 
+export function isCurrentBurstSelection(
+  scope: string,
+  destination: string | null,
+  segments: readonly BurstSegment<unknown>[],
+): boolean {
+  const boxes = readBoxes(scope);
+  const selected = boxes.byDestination.get(boxes.selected) ?? EMPTY_DRAFT;
+  return boxes.selected === destination && selected.segments === segments;
+}
+
 function hasStagedParts(boxes: DraftBoxes): boolean {
   for (const draft of boxes.byDestination.values()) {
     for (let entry: Draft | undefined = draft; entry; entry = entry.previous) {

@@ -1,3 +1,4 @@
+import { MutableDaemonConfigSchema } from "@getpaseo/protocol/messages";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { BottomSheetModalProvider } from "@gorhom/bottom-sheet";
 import { PortalProvider } from "@gorhom/portal";
@@ -1419,7 +1420,11 @@ it.each([
   },
 );
 
-function mockTopicWriteAccess(client: DaemonClient, initialAccess: "read_only" | "write") {
+function mockTopicWriteAccess(
+  client: DaemonClient,
+  initialAccess: "read_only" | "write",
+  delegations: import("@getpaseo/protocol/topic-control").TopicControlView["delegations"] = [],
+) {
   type Listener = Parameters<
     ReturnType<DaemonClient["subscribeWorkspaceTopicControl"]>["subscribe"]
   >[0];
@@ -1476,7 +1481,7 @@ function mockTopicWriteAccess(client: DaemonClient, initialAccess: "read_only" |
           {
             scope: { ...scope, topicKey, rootMessageId: "a" },
             revision,
-            delegations: [],
+            delegations,
             inputs: [],
             permissions: [],
             milestones: [],
@@ -1493,6 +1498,360 @@ function mockTopicWriteAccess(client: DaemonClient, initialAccess: "read_only" |
   });
   return { accessChange, scope, topicKey };
 }
+
+function addRouteSpecialists(ids: readonly string[]) {
+  const main = useSessionStore.getState().sessions[serverId]!.agents.get(agentId)!;
+  store.setAgents(
+    serverId,
+    new Map([
+      [agentId, main],
+      ...ids.map(
+        (id) =>
+          [
+            id,
+            {
+              ...main,
+              id,
+              title: id,
+              labels: {},
+              parentAgentId: agentId,
+            },
+          ] as const,
+      ),
+    ]),
+  );
+}
+
+function enableRoutePreviews(client: DaemonClient) {
+  allowRouteAgentSend(client);
+  vi.spyOn(client, "getDaemonConfig").mockResolvedValue({
+    requestId: "route-preview-config",
+    config: MutableDaemonConfigSchema.parse({
+      mcp: { injectIntoAgents: false },
+      mainControlAuxiliaryModel: {
+        provider: "openai",
+        model: "test-model",
+        fastRouteEnabled: true,
+      },
+    }),
+  });
+}
+
+function allowRouteAgentSend(client: DaemonClient) {
+  return vi.spyOn(client, "getLastServerInfoMessage").mockReturnValue({
+    status: "server_info",
+    serverId,
+    hostname: null,
+    version: null,
+    permissions: ["workspace.write", "hub.execute"],
+  });
+}
+
+it("routes explicit root sends with previews disabled and keeps file mentions and conflicting parts on Main", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  allowRouteAgentSend(client);
+  const send = vi.spyOn(client, "sendAgentMessage").mockResolvedValue({});
+  const preview = vi.spyOn(client, "recommendMainControlRoute");
+  const settings = await mountTopicConversation(client, true, 390);
+  await act(async () => addRouteSpecialists(["reviewer"]));
+  const input = page.getByRole("textbox", { name: "Message agent..." });
+  const sendButton = page.getByRole("button", { name: "Send message", exact: true });
+  await input.fill("@reviewer check the implementation");
+  await sendButton.click();
+  await vi.waitFor(() =>
+    expect(send.mock.calls[0]?.slice(0, 2)).toEqual([
+      "reviewer",
+      "@reviewer check the implementation",
+    ]),
+  );
+  await expect.element(input).toHaveValue("");
+  await input.fill("@主控 read the result");
+  await sendButton.click();
+  await vi.waitFor(() => expect(send.mock.calls[1]?.[0]).toBe(agentId));
+  await expect.element(input).toHaveValue("");
+  await input.fill("status");
+  await sendButton.click();
+  await vi.waitFor(() => expect(send.mock.calls[2]?.[0]).toBe(agentId));
+  await expect.element(input).toHaveValue("");
+
+  await act(async () => {
+    useDraftStore.getState().saveDraftInput({
+      draftKey: buildDraftStoreKey({ serverId, agentId }),
+      draft: {
+        text: "",
+        attachments: [
+          { kind: "workspace_file", path: "reviewer.txt", selection: { kind: "whole_file" } },
+        ],
+      },
+    });
+  });
+  await input.fill("@reviewer.txt read this file");
+  await sendButton.click();
+  await vi.waitFor(() => expect(send.mock.calls[3]?.[0]).toBe(agentId));
+  await expect.element(input).toHaveValue("");
+
+  await act(async () =>
+    settings.setQueryData(APP_SETTINGS_QUERY_KEY, {
+      ...DEFAULT_APP_SETTINGS,
+      burstDraftEnabled: true,
+    }),
+  );
+  await input.fill("@reviewer first part");
+  await page.getByTestId("composer-burst-store").click();
+  await input.fill("@reviewer second part");
+  await page.getByRole("button", { name: "Send 2 parts", exact: true }).click();
+  await vi.waitFor(() => expect(send.mock.calls[4]?.[0]).toBe("reviewer"));
+  await expect.element(input).toHaveValue("");
+  await input.fill("@reviewer first part");
+  await page.getByTestId("composer-burst-store").click();
+  await input.fill("@main second part");
+  await page.getByRole("button", { name: "Send 2 parts", exact: true }).click();
+  await vi.waitFor(() => expect(send.mock.calls[5]?.[0]).toBe(agentId));
+  expect(preview).not.toHaveBeenCalled();
+});
+
+it("sends a recommended specialist the staged snapshot once and keeps its attachment across a failed retry", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  enableRoutePreviews(client);
+  const response = Promise.withResolvers<Awaited<ReturnType<DaemonClient["sendAgentMessage"]>>>();
+  const send = vi
+    .spyOn(client, "sendAgentMessage")
+    .mockReturnValueOnce(response.promise)
+    .mockResolvedValue({});
+  const target = { kind: "agent", id: "reviewer" } as const;
+  const recommend = vi
+    .spyOn(client, "recommendMainControlRoute")
+    .mockImplementation(async (draft) => ({
+      requestId: draft.draftVersion,
+      draftVersion: draft.draftVersion,
+      recommendations: [{ target, title: "Reviewer", reason: "Owns the tests" }],
+    }));
+  const settings = await mountTopicConversation(client, true, 390, false, [], {
+    features: { mainControlAuxiliaryModel: true },
+  });
+  await act(async () => {
+    addRouteSpecialists(["reviewer"]);
+    settings.setQueryData(APP_SETTINGS_QUERY_KEY, {
+      ...DEFAULT_APP_SETTINGS,
+      sendBehavior: "steer",
+      burstDraftEnabled: true,
+    });
+  });
+  const input = page.getByRole("textbox", { name: "Message agent..." });
+  const attachment = {
+    kind: "workspace_file" as const,
+    path: "private/source.ts",
+    selection: { kind: "whole_file" as const },
+  };
+  await act(async () =>
+    useDraftStore.getState().saveDraftInput({
+      draftKey: buildDraftStoreKey({ serverId, agentId }),
+      draft: { text: "", attachments: [attachment] },
+    }),
+  );
+  await input.fill("Check the tests\n\nwith their attachments");
+  await page.getByTestId("composer-burst-store").click();
+  await input.fill("Then report the result");
+  const choice = page.getByTestId("main-control-route-agent-reviewer");
+  await expect.element(choice).toBeVisible();
+  expect(recommend.mock.lastCall?.[0]).toEqual(
+    expect.objectContaining({
+      parts: ["Check the tests\n\nwith their attachments", "Then report the result"],
+      hasAttachments: true,
+    }),
+  );
+  expect(JSON.stringify(recommend.mock.calls)).not.toContain(attachment.path);
+  const sends = page.getByRole("button", { name: "Send 2 parts", exact: true });
+  const oldChoice = choice.element();
+  const sendElement = sends.element();
+  await act(async () => {
+    oldChoice.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    oldChoice.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    sendElement.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+  const first = send.mock.calls[0]!;
+  expect(first[0]).toBe("reviewer");
+  expect(first[1]).toContain("Then report the result");
+  expect(first[2]).toEqual(
+    expect.objectContaining({
+      messageId: expect.any(String),
+      activeTurnBehavior: "steer",
+      attachments: [expect.objectContaining({ text: `Workspace file: ${attachment.path}` })],
+    }),
+  );
+  await act(async () => response.reject(new Error("delivery failed")));
+  await expect.element(input).toHaveValue("Then report the result");
+  await expect.element(choice).toBeVisible();
+  await choice.click();
+  await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+  expect(send.mock.calls[1]).toEqual(first);
+  await expect.element(input).toHaveValue("");
+});
+
+it("uses the verified topic specialist and keeps the draft if the target changes to Main", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  enableRoutePreviews(client);
+  const recipient = { targetServerId: serverId, targetAgentId: "reviewer" };
+  const delegationId = "review-delegation";
+  const { scope, topicKey } = mockTopicWriteAccess(client, "write", [
+    { delegationId, recipient, state: "running" },
+  ]);
+  const ordinary = vi.spyOn(client, "sendAgentMessage");
+  const thread = vi.spyOn(client, "replyWorkspaceTopic");
+  const route = vi.mocked(client.resolveWorkspaceTopicControlTarget);
+  const target = { kind: "topic", id: topicKey } as const;
+  vi.spyOn(client, "listWorkspaceTasks").mockResolvedValue([]);
+  vi.spyOn(client, "recommendMainControlRoute").mockImplementation(async (draft) => ({
+    requestId: draft.draftVersion,
+    draftVersion: draft.draftVersion,
+    recommendations: [{ target, title: "Topic a", reason: "Owns the tests" }],
+  }));
+  const resolved = {
+    status: "resolved",
+    scope: { ...scope, rootMessageId: "a", topicKey },
+    recipient,
+    delegationId,
+    allowedIntents: ["queue"],
+    routeRevision: "verified",
+  } as const;
+  route.mockImplementation(async () => ({
+    requestId: "target",
+    result: { ...resolved, allowedIntents: ["queue"] },
+  }));
+  const deliver = vi
+    .spyOn(client, "sendWorkspaceTopicControlInput")
+    .mockImplementation(async (request) => ({
+      requestId: "send",
+      result: {
+        status: "accepted",
+        receipt: {
+          clientMessageId: request.clientMessageId,
+          delegationId,
+          recipient,
+          operationId: "route-send",
+          deliveryState: "queued",
+          revision: 1,
+          updatedAt: "2026-04-20T00:00:00.000Z",
+        },
+      },
+    }));
+  await mountTopicConversation(client, true, 390, false, [], {
+    features: { mainControlAuxiliaryModel: true, workspaceTopicControlV1: true },
+  });
+  await act(async () => {
+    addRouteSpecialists(["reviewer"]);
+    useTopicStreamViewStore
+      .getState()
+      .setExplicitControlRecipient(
+        buildTopicControlSelectionKey({ ...scope, serverId, topicKey }),
+        delegationId,
+      );
+  });
+  const input = page.getByRole("textbox", { name: "Message agent..." });
+  const choice = page.getByTestId("main-control-route-topic-msg:a");
+  await input.fill("Check the tests in this topic");
+  await expect.element(choice).toBeVisible();
+  route.mockImplementationOnce(async () => ({
+    requestId: "changed",
+    result: {
+      ...resolved,
+      allowedIntents: ["queue"],
+      recipient: { ...recipient, targetAgentId: agentId },
+    },
+  }));
+  await choice.click();
+  await expect.element(input).toHaveValue("Check the tests in this topic");
+  await expect.element(choice).toBeVisible();
+  expect(deliver).not.toHaveBeenCalled();
+  expect(thread).not.toHaveBeenCalled();
+
+  await choice.click();
+  await vi.waitFor(() =>
+    expect(deliver).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        ...scope,
+        topicKey,
+        delegationId,
+        routeRevision: "verified",
+        text: "Check the tests in this topic",
+      }),
+    ),
+  );
+  await expect.element(input).toHaveValue("");
+  expect(ordinary).not.toHaveBeenCalled();
+  expect(thread).not.toHaveBeenCalled();
+});
+
+it("invalidates old recommendations on preference and topic changes and sends while a preview is pending", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  enableRoutePreviews(client);
+  const send = vi.spyOn(client, "sendAgentMessage").mockResolvedValue({});
+  const drafts: Array<
+    ReturnType<
+      typeof Promise.withResolvers<Awaited<ReturnType<DaemonClient["recommendMainControlRoute"]>>>
+    >
+  > = [];
+  const recommend = vi.spyOn(client, "recommendMainControlRoute").mockImplementation(() => {
+    const response =
+      Promise.withResolvers<Awaited<ReturnType<DaemonClient["recommendMainControlRoute"]>>>();
+    drafts.push(response);
+    return response.promise;
+  });
+  const settings = await mountTopicConversation(client, true, 390, false, [], {
+    features: { mainControlAuxiliaryModel: true },
+  });
+  await act(async () => addRouteSpecialists(["reviewer"]));
+  const input = page.getByRole("textbox", { name: "Message agent..." });
+  await input.fill("Review the change");
+  await vi.waitFor(() => expect(recommend).toHaveBeenCalledTimes(1));
+  const target = { kind: "agent", id: "reviewer" } as const;
+  const resolve = (index: number) => {
+    const [draft] = recommend.mock.calls[index]!;
+    drafts[index]!.resolve({
+      requestId: draft.draftVersion,
+      draftVersion: draft.draftVersion,
+      recommendations: [{ target, title: "Reviewer", reason: "Owns the tests" }],
+    });
+  };
+  await act(async () => resolve(0));
+  const bar = page.getByTestId("main-control-route-recommendations");
+  await expect.element(bar).toBeVisible();
+  const staleChoice = page.getByTestId("main-control-route-agent-reviewer").element();
+  await act(async () => {
+    settings.setQueryData(APP_SETTINGS_QUERY_KEY, {
+      ...DEFAULT_APP_SETTINGS,
+      sendBehavior: "interrupt",
+    });
+    staleChoice.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await expect.element(bar).not.toBeInTheDocument();
+  expect(send).not.toHaveBeenCalled();
+  await vi.waitFor(() => expect(recommend).toHaveBeenCalledTimes(2));
+  const topicAgentKey = buildTopicAgentKey(serverId, agentId);
+  await act(async () =>
+    useTopicStreamViewStore.getState().setActiveReplyTopic(topicAgentKey, {
+      topicKey: "msg:a",
+      rootMessageId: "a",
+      promptPreview: "Topic a",
+      routeMode: "main",
+    }),
+  );
+  expect(recommend.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
+  await act(async () => resolve(1));
+  await expect.element(bar).not.toBeInTheDocument();
+  await act(async () =>
+    useTopicStreamViewStore.getState().setActiveReplyTopic(topicAgentKey, null),
+  );
+  await vi.waitFor(() => expect(recommend).toHaveBeenCalledTimes(3));
+  await page.getByRole("button", { name: "Send message", exact: true }).click();
+  await vi.waitFor(() =>
+    expect(send.mock.calls[0]?.slice(0, 2)).toEqual([agentId, "Review the change"]),
+  );
+  expect(recommend.mock.calls[2]?.[1]?.signal?.aborted).toBe(true);
+  await act(async () => resolve(2));
+  await expect.element(bar).not.toBeInTheDocument();
+});
 
 it("keeps a compact topic draft and attachment while write access is revoked", async () => {
   const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });

@@ -217,6 +217,8 @@ import type {
 } from "@getpaseo/protocol/agent-types";
 import type {
   AgentConfigApply,
+  MainControlRouteInput,
+  MainControlRouteResponse,
   MutableDaemonConfig,
   MutableDaemonConfigPatch,
 } from "@getpaseo/protocol/messages";
@@ -1288,6 +1290,7 @@ type WorkbenchFeature =
   | "workspaceTopicReadState"
   | "workspaceTodos"
   | "mainControlAutopilot"
+  | "mainControlAuxiliaryModel"
   | "workspaceButlerV1"
   | "workspaceTopicReplyRetry"
   | "checkoutGitStagingV1"
@@ -3774,6 +3777,40 @@ export class DaemonClient {
       { type: "workspace.setup.subscribe.request", workspaceId },
       options,
     );
+  }
+
+  async recommendMainControlRoute(
+    input: MainControlRouteInput,
+    { signal }: { signal?: AbortSignal } = {},
+  ): Promise<MainControlRouteResponse> {
+    signal?.throwIfAborted();
+    this.requireWorkbenchFeature("mainControlAuxiliaryModel");
+    const requestId = this.createRequestId();
+    const transport = this.transport;
+    const cancel = () => {
+      if (this.transport !== transport) return;
+      try {
+        void this.sendSessionMessageStrict({
+          type: "workspace.main_control.recommend_route.cancel",
+          requestId,
+        }).catch(() => {});
+      } catch {
+        // A closed source releases its outstanding requests on the daemon.
+      }
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      return await this.sendCorrelatedSessionRequest({
+        requestId,
+        message: { ...input, type: "workspace.main_control.recommend_route.request" },
+        responseType: "workspace.main_control.recommend_route.response",
+        timeout: 1_000,
+        signal,
+        selectPayload: (payload) => (payload.draftVersion === input.draftVersion ? payload : null),
+      });
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+    }
   }
 
   supportsWorkspaceTopicControl(): boolean {

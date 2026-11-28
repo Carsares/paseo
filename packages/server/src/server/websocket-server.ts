@@ -12,6 +12,8 @@ import {
 } from "@getpaseo/protocol/chunked-transport";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import { createAgentMessageDelivery } from "./agent/agent-messages/index.js";
+import { MainControlAuxiliaryModel } from "./agent/main-control-auxiliary-model.js";
+import type { TopicThreadEntry } from "@getpaseo/protocol/messages";
 import { AutopilotReportWakeExpiredError } from "./agent/agent-messages/delivery.js";
 import {
   TASK_PENDING_SILENT_REPORT_LIMIT,
@@ -897,6 +899,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly credentialSource: DaemonAuthConfig | undefined;
   private readonly worktreesRoot: string | undefined;
   private readonly daemonConfigStore: DaemonConfigStore;
+  private readonly mainControlAuxiliaryModel: MainControlAuxiliaryModel;
   private readonly pushNotifications: PushNotifications;
   private readonly pushNotificationSender: PushNotificationSender;
   // Per agent, the unread finish (by its attention timestamp) that a notification was delivered for.
@@ -1304,6 +1307,12 @@ export class VoiceAssistantWebSocketServer {
     this.hostProxy = wsConfig.hostProxy;
     this.passwordHash = auth?.password;
     this.daemonConfigStore = daemonConfigStore;
+    this.mainControlAuxiliaryModel = new MainControlAuxiliaryModel(
+      this.daemonConfigStore.get().mainControlAuxiliaryModel,
+    );
+    this.agentManager.setMainControlReportSummarizer((text) =>
+      this.mainControlAuxiliaryModel.summarize(text),
+    );
     this.mcpBaseUrl = mcpBaseUrl;
     this.assignOptionalServices({
       speech,
@@ -1336,6 +1345,7 @@ export class VoiceAssistantWebSocketServer {
       updateProviderRegistry: (state) => this.agentManager.updateProviderRegistry(state),
     });
     const unsubscribeChange = this.daemonConfigStore.onChange((config) => {
+      this.mainControlAuxiliaryModel.configure(config.mainControlAuxiliaryModel);
       this.broadcastDaemonConfigChanged(config);
     });
     this.unsubscribeDaemonConfigChange = () => {
@@ -2215,6 +2225,7 @@ export class VoiceAssistantWebSocketServer {
 
   public async close(options?: { waitForAgentMessages?: boolean }): Promise<void> {
     this.prepareForShutdown();
+    this.mainControlAuxiliaryModel.close();
     this.unsubscribeTaskLedger();
     this.unsubscribeTopicDelegations?.();
     this.unsubscribeDurableItems();
@@ -2816,6 +2827,7 @@ export class VoiceAssistantWebSocketServer {
       todos: this.todos,
       topicReplyRouter: {
         reply: this.topicReplyRouter.reply,
+        requireMain: this.topicReplyRouter.requireMain,
         list: async (request) => {
           const delegations = this.agentManager.topicDelegations;
           if (!delegations) return this.topicReplyRouter.list(request);
@@ -2841,6 +2853,7 @@ export class VoiceAssistantWebSocketServer {
         },
       },
       topicThreadStore: this.topicThreadStore,
+      mainControlAuxiliaryModel: this.mainControlAuxiliaryModel,
       topicControl: this.topicControl,
       persistTopicAnchor: (anchor) => this.persistTopicAnchor(anchor),
       decideWorkspaceTopic:
@@ -3302,6 +3315,7 @@ export class VoiceAssistantWebSocketServer {
         // COMPAT(workspaceSetupRun): added in v0.7.3, remove gate after 2027-09-02.
         workspaceSetupRun: true,
         workspaceSetupObservation: true,
+        mainControlAuxiliaryModel: true,
         workspaceTaskLedger: true,
         workspaceFixedStartPoint: true,
         workspaceSortTimes: true,
@@ -3861,6 +3875,7 @@ export class VoiceAssistantWebSocketServer {
     ws: WebSocketLike,
     data: Buffer | ArrayBuffer | Buffer[] | string,
   ): void {
+    const receivedAt = performance.now();
     if (
       this.connectionLifecycle === "stopping" ||
       (this.connectionLifecycle === "starting" && !this.pluginSocketIds.has(ws))
@@ -3945,9 +3960,11 @@ export class VoiceAssistantWebSocketServer {
       }
 
       if (message.type === "session") {
-        void this.dispatchSessionMessage(ws, activeConnection, message).catch((error: unknown) => {
-          this.handleRawMessageError({ ws, data, error, log: activeConnection.connectionLogger });
-        });
+        void this.dispatchSessionMessage(ws, activeConnection, message, receivedAt).catch(
+          (error: unknown) => {
+            this.handleRawMessageError({ ws, data, error, log: activeConnection.connectionLogger });
+          },
+        );
       }
     } catch (error) {
       this.handleRawMessageError({ ws, data, error, log });
@@ -4475,7 +4492,7 @@ export class VoiceAssistantWebSocketServer {
     const bypassMainControl =
       alreadyLanded || updatedTask?.silentReportIds?.includes(messageId) === true;
     if (bypassMainControl && !alreadyLanded) {
-      const { entry } = await this.topicThreadStore.appendReportEntry({
+      const { entry, changed } = await this.topicThreadStore.appendReportEntry({
         ...scope,
         topicKey,
         taskId,
@@ -4492,6 +4509,7 @@ export class VoiceAssistantWebSocketServer {
           payload: { ...scope, entry },
         }),
       );
+      if (changed) this.enrichTopicReport(entry);
     }
     if (bypassMainControl && status === "completed") {
       await this.agentManager.markTeamConclusionUnread(mainAgentId, workspaceId);
@@ -4627,7 +4645,7 @@ export class VoiceAssistantWebSocketServer {
       );
     }
 
-    const { entry } = await this.topicThreadStore.appendReportEntry({
+    const { entry, changed } = await this.topicThreadStore.appendReportEntry({
       ...scope,
       topicKey,
       rootMessageId,
@@ -4643,6 +4661,7 @@ export class VoiceAssistantWebSocketServer {
         payload: { ...scope, entry },
       }),
     );
+    if (changed) this.enrichTopicReport(entry);
     await this.agentManager.markTeamConclusionUnread(mainAgentId, workspaceId);
     return true;
   }
@@ -4658,6 +4677,27 @@ export class VoiceAssistantWebSocketServer {
         (task) => task.rootMessageId === reporting.rootMessageId && isActiveWorkspaceTask(task),
       ) || (await this.agentManager.topicDelegations?.hasOtherTopicParticipant(reporting)) === true
     );
+  }
+
+  private enrichTopicReport(original: TopicThreadEntry): void {
+    void this.mainControlAuxiliaryModel
+      .summarize(original.text)
+      .then(async (summary) => {
+        if (!summary || summary.signal.aborted) return undefined;
+        const entry = await this.topicThreadStore.enrichReportEntry(
+          original,
+          summary.points,
+          summary.signal,
+        );
+        if (!entry) return undefined;
+        return this.broadcast(
+          wrapSessionMessage({
+            type: "workspace.topic.thread.updated",
+            payload: { workspaceId: entry.workspaceId, mainAgentId: entry.mainAgentId, entry },
+          }),
+        );
+      })
+      .catch(() => {});
   }
 
   private isRemoteFinishedSuperseded(
@@ -5146,6 +5186,7 @@ export class VoiceAssistantWebSocketServer {
             payload: { workspaceId, mainAgentId, entry },
           }),
         );
+      if (changed) this.enrichTopicReport(entry);
       if (report.parentReportStatus === "completed")
         await this.agentManager.markTeamConclusionUnread(mainAgentId, workspaceId);
       silentDelivery = true;
@@ -5591,6 +5632,7 @@ export class VoiceAssistantWebSocketServer {
     ws: WebSocketLike,
     activeConnection: SessionConnection,
     message: Extract<WSInboundMessage, { type: "session" }>,
+    receivedAt: number,
   ): Promise<void> {
     if (message.message.type === "agent.finish_reports.confirm.response") {
       if (
@@ -5677,7 +5719,7 @@ export class VoiceAssistantWebSocketServer {
       );
     }
     const startMs = performance.now();
-    await activeConnection.session.handleMessage(message.message, ws);
+    await activeConnection.session.handleMessage(message.message, ws, receivedAt);
     const durationMs = performance.now() - startMs;
     this.recordRequestLatency(message.message.type, durationMs);
 

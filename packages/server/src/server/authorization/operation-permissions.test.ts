@@ -3,6 +3,18 @@ import type { SessionOutboundMessage } from "../messages.js";
 import { SessionAuthorization } from "./index.js";
 import { requiredPermissionForOutbound } from "./operation-permissions.js";
 
+test("route recommendations and cancellation require workspace read and confer no write authority", () => {
+  const recommend = { type: "workspace.main_control.recommend_route.request" } as const;
+  const cancel = { type: "workspace.main_control.recommend_route.cancel" } as const;
+  const readOnly = new SessionAuthorization(["workspace.read"]);
+  const writeOnly = new SessionAuthorization(["workspace.write"]);
+  expect(readOnly.allowsInbound(recommend)).toBe(true);
+  expect(readOnly.allowsInbound(cancel)).toBe(true);
+  expect(readOnly.allowsInbound({ type: "workspace.topic.reply.request" })).toBe(false);
+  expect(writeOnly.allowsInbound(recommend)).toBe(false);
+  expect(writeOnly.allowsInbound(cancel)).toBe(false);
+});
+
 test("workspace deferral and delayed agent messages require their host write permissions", () => {
   const deferral = { type: "workspace.deferral.set.request" } as const;
   const recovery = { type: "agent.limit.recovery.request" } as const;

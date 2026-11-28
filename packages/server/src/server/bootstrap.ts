@@ -1,4 +1,5 @@
 import { WorkspaceDeferral } from "./workspace-deferral/deferral.js";
+import type { MainControlAuxiliaryModelConfig } from "@getpaseo/protocol/messages";
 import { onLegacyControlRoute } from "./network/host-proxy-dispatch.js";
 import type { HostProxyRuntime } from "./network/proxy-runtime.js";
 import { AgentLimitRecovery } from "./schedule/agent-limit-recovery.js";
@@ -178,6 +179,7 @@ import {
 import { MainControlAutopilot } from "./agent/main-control-autopilot.js";
 import { WorkspaceTaskLedgerStore } from "./agent/task-ledger/index.js";
 import { AgentStorage } from "./agent/agent-storage.js";
+import { AgentReportSummaryStore } from "./agent/agent-timeline-store.js";
 import { recoverAgentWorkspaceMove } from "./agent/agent-workspace-move-journal.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
 import { createAgentMcpServer } from "./agent/mcp-server.js";
@@ -482,6 +484,7 @@ export interface PaseoDaemonConfig {
   enableTerminalAgentHooks?: boolean;
   appendSystemPrompt?: string;
   mainControlAppendSystemPrompt?: string;
+  mainControlAuxiliaryModel?: MainControlAuxiliaryModelConfig;
   terminalProfiles?: TerminalProfile[];
   agentProfiles?: AgentProfile[];
   skillSelection?: AgentSkillSelection;
@@ -631,6 +634,7 @@ function createInitialAppendSystemPrompts(config: ResolvedDaemonSettings) {
   return {
     appendSystemPrompt: config.appendSystemPrompt ?? "",
     mainControlAppendSystemPrompt: config.mainControlAppendSystemPrompt ?? "",
+    mainControlAuxiliaryModel: config.mainControlAuxiliaryModel,
   };
 }
 
@@ -1113,6 +1117,9 @@ export async function createPaseoDaemon(
     taskLedger,
     topicDelegations,
     topicHistoryDirectory: path.join(config.paseoHome, "timeline-topic-attribution"),
+    reportSummaryStore: new AgentReportSummaryStore(
+      path.join(config.paseoHome, "agent-report-summaries"),
+    ),
     workspaceRegistry,
     preserveTopicHistory: (scope, rows) => {
       if (!wsServer) throw new Error("Topic history storage is unavailable.");

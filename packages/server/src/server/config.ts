@@ -523,6 +523,7 @@ function resolveAppendSystemPrompts(persisted: PersistedConfig) {
   return {
     appendSystemPrompt: persisted.daemon?.appendSystemPrompt ?? "",
     mainControlAppendSystemPrompt: persisted.daemon?.mainControlAppendSystemPrompt ?? "",
+    mainControlAuxiliaryModel: persisted.daemon?.mainControlAuxiliaryModel,
   };
 }
 
@@ -591,6 +592,7 @@ export type ResolvedDaemonSettings = Pick<
   | "enableTerminalAgentHooks"
   | "appendSystemPrompt"
   | "mainControlAppendSystemPrompt"
+  | "mainControlAuxiliaryModel"
   | "terminalProfiles"
   | "agentProfiles"
   | "skillSelection"

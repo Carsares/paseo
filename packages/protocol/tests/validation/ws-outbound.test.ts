@@ -5,7 +5,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createJiti } from "jiti";
 import type { z } from "zod";
 import { describe, expect, it } from "vitest";
+import { AgentMessageSchema } from "../../src/agent-message.js";
 import {
+  MutableDaemonConfigSchema,
   parseServerInfoStatusPayload,
   PluginRpcInvokeResponseSchema,
   WSInboundMessageSchema,
@@ -69,6 +71,63 @@ async function compileInlineSchema(sourceSchema: string): Promise<GeneratedSchem
 }
 
 describe("WS outbound zod-aot validation", () => {
+  it("keeps auxiliary model fields optional for existing config and report messages", () => {
+    const config = { mcp: { injectIntoAgents: false } };
+    const legacyConfig = MutableDaemonConfigSchema.omit({ mainControlAuxiliaryModel: true });
+    expect(MutableDaemonConfigSchema.parse(config)).toEqual(legacyConfig.parse(config));
+    expect(
+      legacyConfig.parse({
+        ...config,
+        mainControlAuxiliaryModel: { provider: "openai", model: "model", fastRouteEnabled: true },
+      }),
+    ).toMatchObject(config);
+
+    const report = {
+      event: "message",
+      sender: { id: "child" },
+      text: "Tests did not run.",
+      reportStatus: "completed",
+    } as const;
+    const legacyReport = AgentMessageSchema.omit({ reportSummary: true });
+    expect(AgentMessageSchema.parse(report)).toEqual(report);
+    const points = [{ text: report.text, evidence: report.text }];
+    expect(legacyReport.parse({ ...report, reportSummary: points })).toEqual(report);
+    expect(
+      AgentMessageSchema.safeParse({
+        ...report,
+        reportSummary: [...points, ...points, ...points, ...points],
+      }).success,
+    ).toBe(false);
+  });
+
+  it("accepts correlated Main Control recommendations and rejects an oversized result", () => {
+    const frame = {
+      type: "session",
+      message: {
+        type: "workspace.main_control.recommend_route.response",
+        payload: {
+          requestId: "request",
+          draftVersion: "opaque-draft",
+          recommendations: [
+            { target: { kind: "topic", id: "task:build" }, title: "Build", reason: "Same task" },
+          ],
+        },
+      },
+    };
+    expect(validateWSOutboundMessage(frame)).toMatchObject({ success: true, data: frame });
+    const { recommendations } = frame.message.payload;
+    const oversized = {
+      ...frame,
+      message: {
+        ...frame.message,
+        payload: {
+          ...frame.message.payload,
+          recommendations: [...recommendations, ...recommendations, ...recommendations],
+        },
+      },
+    };
+    expect(validateWSOutboundMessage(oversized).success).toBe(false);
+  });
   describe("workspace topic, read state and todo messages", () => {
     const timestamp = "2026-11-26T00:00:00.000Z";
     const workspaceId = "ws-1";

@@ -445,6 +445,8 @@ async function submitVerifiedQueueReply(
     { clientMessageId, text, images: images.length ? images : undefined },
     control.explicitDelegationId,
     control.signal,
+    undefined,
+    control.canWrite,
   );
   return true;
 }

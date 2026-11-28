@@ -260,6 +260,12 @@ import type { AgentForkSource } from "@getpaseo/protocol/messages";
 import { buildAgentPrompt } from "./agent/prompt-attachments.js";
 import type { StructuredGenerationDaemonConfig } from "./agent/structured-generation-providers.js";
 import {
+  isDeterministicRoute,
+  ROUTE_DEADLINE_MS,
+  untilAbort,
+  type MainControlAuxiliaryModel,
+} from "./agent/main-control-auxiliary-model.js";
+import {
   getAgentStreamEventTurnId,
   type AgentPersistenceHandle,
   type AgentPermissionResponse,
@@ -1009,8 +1015,9 @@ export interface SessionOptions {
   topicControl?: TopicControlService;
   topicReadState?: TopicReadStateStore;
   todos?: WorkspaceTodoStore;
-  topicReplyRouter?: Pick<TopicReplyRouter, "list" | "reply">;
+  topicReplyRouter?: Pick<TopicReplyRouter, "list" | "reply" | "requireMain">;
   topicThreadStore?: TopicThreadStore;
+  mainControlAuxiliaryModel?: MainControlAuxiliaryModel;
   decideWorkspaceTopic?: (
     request: WorkspaceTopicDecideRequest,
     principalId: string,
@@ -1412,6 +1419,14 @@ export class Session {
   private readonly todos: WorkspaceTodoStore | undefined;
   private readonly topicReplyRouter: SessionOptions["topicReplyRouter"];
   private readonly topicThreadStore: TopicThreadStore | undefined;
+  private readonly mainControlAuxiliaryModel: MainControlAuxiliaryModel | undefined;
+  private readonly routeRequests = new WeakMap<
+    object,
+    {
+      requestId: string;
+      controller: AbortController;
+    }
+  >();
   private readonly decideWorkspaceTopic: SessionOptions["decideWorkspaceTopic"];
   private readonly persistTopicAnchor: SessionOptions["persistTopicAnchor"];
   private readonly publishTopicReadUpdate: SessionOptions["publishTopicReadUpdate"];
@@ -1569,6 +1584,7 @@ export class Session {
     this.todos = options.todos;
     this.topicReplyRouter = options.topicReplyRouter;
     this.topicThreadStore = options.topicThreadStore;
+    this.mainControlAuxiliaryModel = options.mainControlAuxiliaryModel;
     this.decideWorkspaceTopic = options.decideWorkspaceTopic;
     this.persistTopicAnchor = options.persistTopicAnchor;
     this.publishTopicReadUpdate = options.publishTopicReadUpdate;
@@ -2138,6 +2154,7 @@ export class Session {
     void this.delivery
       .detach(source)
       .catch((err) => this.sessionLogger.error({ err }, "Failed to release source subscriptions"));
+    this.routeRequests.get(source)?.controller.abort();
     this.clientSources.delete(source);
     this.refreshObservationProducers();
   }
@@ -3188,11 +3205,19 @@ export class Session {
   /**
    * Main entry point for processing session messages
    */
-  public async handleMessage(msg: SessionInboundMessage, source?: object): Promise<void> {
-    return this.delivery.request(source, msg, () => this.handleRequest(msg, source));
+  public async handleMessage(
+    msg: SessionInboundMessage,
+    source?: object,
+    receivedAt = performance.now(),
+  ): Promise<void> {
+    return this.delivery.request(source, msg, () => this.handleRequest(msg, source, receivedAt));
   }
 
-  private async handleRequest(msg: SessionInboundMessage, source?: object): Promise<void> {
+  private async handleRequest(
+    msg: SessionInboundMessage,
+    source: object | undefined,
+    receivedAt: number,
+  ): Promise<void> {
     this.inflightRequests++;
     if (this.inflightRequests > this.peakInflightRequests) {
       this.peakInflightRequests = this.inflightRequests;
@@ -3223,7 +3248,9 @@ export class Session {
         return;
       }
       try {
-        await this.dispatchInboundMessage(msg, source);
+        if (msg.type === "workspace.main_control.recommend_route.request")
+          await this.handleMainControlRoute(msg, source, receivedAt);
+        else await this.dispatchInboundMessage(msg, source);
       } catch (error) {
         const configRequest =
           msg.type === "set_daemon_config_request" || msg.type === "get_daemon_config_request";
@@ -3807,6 +3834,8 @@ export class Session {
     const access = this.topicControlAccess(this.getPermissions());
     if (!service || previous === access) return;
     this.topicControlAccessGeneration++;
+    for (const source of this.clientSources.keys())
+      this.routeRequests.get(source)?.controller.abort();
     for (const [source, subscriptions] of this.topicControlSubscriptions) {
       if (!this.clientSources.get(source)?.capabilities.has(CLIENT_CAPS.workspaceTopicControlV1))
         continue;
@@ -3994,6 +4023,11 @@ export class Session {
     msg: SessionInboundMessage,
     source?: object,
   ): Promise<void> | undefined {
+    if (msg.type === "workspace.main_control.recommend_route.cancel") {
+      const current = source && this.routeRequests.get(source);
+      if (current && current.requestId === msg.requestId) current.controller.abort();
+      return Promise.resolve();
+    }
     if (
       msg.type === "main_control.get_autopilot.request" ||
       msg.type === "main_control.update_autopilot.request"
@@ -4047,6 +4081,87 @@ export class Session {
           )
         : this.topicReplyRouter.list(msg);
     return response.then((value) => this.emitForSource(value, source));
+  }
+
+  private async handleMainControlRoute(
+    msg: Extract<SessionInboundMessage, { type: "workspace.main_control.recommend_route.request" }>,
+    source: object | undefined,
+    started: number,
+  ): Promise<void> {
+    if (!source) return;
+    const previous = this.routeRequests.get(source);
+    if (previous?.requestId === msg.requestId) return;
+    previous?.controller.abort();
+    const { requestId, draftVersion, workspaceId, mainAgentId } = msg;
+    const respond = (
+      recommendations: Awaited<ReturnType<MainControlAuxiliaryModel["recommend"]>>,
+    ) =>
+      this.delivery.reply({
+        type: "workspace.main_control.recommend_route.response",
+        payload: { requestId, draftVersion, recommendations },
+      });
+    const model = this.mainControlAuxiliaryModel;
+    const control = this.topicControl;
+    const featureSignal = model?.signalFor("fastRouteEnabled");
+    if (!model || !control || !featureSignal || isDeterministicRoute(msg)) {
+      respond([]);
+      return;
+    }
+    const remaining = ROUTE_DEADLINE_MS - (performance.now() - started);
+    if (remaining <= 0) {
+      respond([]);
+      return;
+    }
+    const request = { requestId, controller: new AbortController() };
+    this.routeRequests.set(source, request);
+    const deadline = new AbortController();
+    const owner = this.getHostSourceId();
+    const connection = this.delivery.requestSignal;
+    const timer = setTimeout(() => deadline.abort(), remaining);
+    const signal = AbortSignal.any([
+      connection,
+      request.controller.signal,
+      deadline.signal,
+      featureSignal,
+    ]);
+    const generation = this.topicControlAccessGeneration;
+    const canRead = () =>
+      !connection.aborted &&
+      !this.isCleanedUp &&
+      this.clientSources.has(source) &&
+      generation === this.topicControlAccessGeneration &&
+      this.getHostSourceId() === owner &&
+      this.authorization.allowsPermission("workspace.read");
+    const canContinue = () =>
+      !signal.aborted && canRead() && performance.now() - started < ROUTE_DEADLINE_MS;
+    const scope = { workspaceId, mainAgentId };
+    try {
+      const recommendations = await untilAbort(signal, async () => {
+        if (!canContinue()) return [];
+        const directory = await control.mainControlRouteDirectory(scope, signal);
+        if (!canContinue() || !directory.length) return [];
+        const proposed = await model.recommend(msg, directory, signal);
+        if (!canContinue() || !proposed.length) return [];
+        const current = await control.mainControlRouteDirectory(scope, signal);
+        const keyFor = ({ target }: Pick<(typeof directory)[number], "target">) =>
+          JSON.stringify([target.kind, target.id]);
+        const original = new Map(directory.map((entry) => [keyFor(entry), entry.identity]));
+        const eligible = new Map(current.map((entry) => [keyFor(entry), entry]));
+        const checked: typeof proposed = [];
+        for (const item of proposed) {
+          const key = keyFor(item);
+          const entry = eligible.get(key);
+          if (!entry || original.get(key) !== entry.identity) return [];
+          checked.push({ target: entry.target, title: entry.title, reason: item.reason });
+        }
+        return checked;
+      }).catch(() => undefined);
+      if (canRead()) respond(canContinue() ? (recommendations ?? []) : []);
+      else if (!connection.aborted) this.replyTopicAccessChanged(msg);
+    } finally {
+      clearTimeout(timer);
+      if (this.routeRequests.get(source) === request) this.routeRequests.delete(source);
+    }
   }
 
   private dispatchWorkspaceTopicReadMessage(

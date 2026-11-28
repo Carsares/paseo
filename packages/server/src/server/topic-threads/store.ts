@@ -673,6 +673,28 @@ export class TopicThreadStore {
     });
   }
 
+  enrichReportEntry(
+    original: TopicThreadEntry,
+    reportSummary: NonNullable<TopicThreadEntry["reportSummary"]>,
+    signal: AbortSignal,
+  ): Promise<TopicThreadEntry | undefined> {
+    return this.run(original.workspaceId, async (data, file) => {
+      if (signal.aborted) return undefined;
+      const entry = data.entries.find(
+        (current) =>
+          sameThreadScope(current, original) &&
+          current.entryId === original.entryId &&
+          current.origin === "subagent_report" &&
+          current.text === original.text &&
+          current.sourceMessageId === original.sourceMessageId,
+      );
+      if (!entry || entry.reportSummary) return undefined;
+      entry.reportSummary = reportSummary;
+      await writeJsonFileAtomic(file, data, undefined, () => signal.throwIfAborted());
+      return publicEntry(entry);
+    });
+  }
+
   appendDecisionEntry(
     input: Followup,
     assertCurrent?: () => void,

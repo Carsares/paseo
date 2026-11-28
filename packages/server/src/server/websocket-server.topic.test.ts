@@ -6780,3 +6780,594 @@ test.for(["queued", "confirming before enqueue", "submission unknown"] as const)
   },
   TEST_TIMEOUT,
 );
+
+test("auxiliary route verifies the workspace and cancels only requests from the owning source", async (context) => {
+  const starts = vi.fn();
+  const daemon = await startDaemon(context, {
+    agentClients: createTestAgentClients({ onStartTurn: starts }),
+  });
+  const { socket, info } = await daemon.connect("route-source", CURRENT_APP_VERSION);
+  const { socket: peer } = await daemon.connect("route-peer", CURRENT_APP_VERSION);
+  const { socket: legacy } = await daemon.connect(LEGACY_CLIENT, "0.2.0");
+  const unsolicited: unknown[] = [];
+  legacy.on("message", (raw: RawData, binary) => {
+    if (binary) return;
+    const frame = JSON.parse(raw.toString());
+    if (frame.message?.type === "workspace.main_control.recommend_route.response")
+      unsolicited.push(frame.message);
+  });
+  expect(info.features?.mainControlAuxiliaryModel).toBe(true);
+  const workspace = await createWorkspace(
+    socket,
+    directoryWorkspace(daemon, {
+      title: "Build checks",
+      topic: { summary: "Build checks" },
+      mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+    }),
+  );
+  const mainAgentId = workspace.mainAgent?.id;
+  if (!mainAgentId) throw new Error("Expected Main Control");
+  const workspaceId = workspace.workspace.id;
+  await openInteractiveAgent(socket, mainAgentId);
+  const rootMessageId = randomUUID();
+  const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
+  const threads = new TopicThreadStore(daemon.paseoHome);
+  await ledger.upsert(workspaceId, {
+    taskId: "build",
+    rootMessageId,
+    title: "Build checks",
+    status: "in_progress",
+  });
+  const route = {
+    type: "workspace.main_control.recommend_route.request",
+    workspaceId,
+    mainAgentId,
+    draftVersion: "draft-v1",
+    text: "Continue investigating the build",
+  } as const;
+  const result = "workspace.main_control.recommend_route.response";
+  await expect(request(socket, route, result)).resolves.toMatchObject({
+    payload: { draftVersion: "draft-v1", recommendations: [] },
+  });
+  await request(
+    socket,
+    {
+      type: "set_daemon_config_request",
+      config: {
+        mainControlAuxiliaryModel: { provider: "openai", model: "testing", fastRouteEnabled: true },
+      },
+    },
+    "set_daemon_config_response",
+  );
+  vi.stubEnv("OPENAI_API_KEY", "local-test-key");
+  context.onTestFinished(() => vi.unstubAllEnvs());
+  const realFetch = globalThis.fetch;
+  const requests: Array<{
+    signal: AbortSignal;
+    complete: (value: globalThis.Response) => void;
+    input: unknown;
+  }> = [];
+  const intercepted = vi.spyOn(globalThis, "fetch").mockImplementation((url, options) => {
+    if (String(url) !== "https://api.openai.com/v1/responses") return realFetch(url, options);
+    return new Promise((complete, reject) => {
+      const signal = options?.signal;
+      if (!signal) throw new Error("Expected abortable generation");
+      requests.push({
+        signal,
+        complete,
+        input: JSON.parse(JSON.parse(String(options?.body)).input),
+      });
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  });
+  context.onTestFinished(() => intercepted.mockRestore());
+  for (const input of [
+    { ...route, workspaceId: "another-workspace" },
+    { ...route, explicitTarget: true },
+    { ...route, text: "ordinary\n\n/status", parts: ["ordinary", "/status"] },
+    {
+      ...route,
+      text: "@stable-target take this\n\n@main coordinate",
+      parts: ["@stable-target take this", "@main coordinate"],
+    },
+    { ...route, text: "this task has no replyable topic yet" },
+    { ...route, text: "@Build checks please continue" },
+  ])
+    await expect(request(socket, input, result)).resolves.toMatchObject({
+      payload: { recommendations: [] },
+    });
+  expect(requests).toHaveLength(0);
+
+  await threads.upsertAnchor({
+    workspaceId,
+    mainAgentId,
+    topicKey: "task:build",
+    taskId: "build",
+    rootMessageId,
+    rootPromptText: "Start build checks",
+    title: "Build checks",
+  });
+  const specialist = await daemon.daemon.agentManager.createAgent(
+    { provider: "codex", cwd: daemon.staticDir },
+    undefined,
+    {
+      workspaceId,
+      initialTitle: "Build specialist",
+      labels: { [PARENT_AGENT_ID_LABEL]: mainAgentId },
+    },
+  );
+  const firstId = randomUUID();
+  const first = waitForSession(socket, "superseded draft", (message) =>
+    message.type === result && message.payload.requestId === firstId ? message.payload : undefined,
+  );
+  send(socket, { ...route, requestId: firstId });
+  await vi.waitFor(() => expect(requests).toHaveLength(1));
+  send(peer, { type: "workspace.main_control.recommend_route.cancel", requestId: firstId });
+  await request(peer, { type: "ping" }, "pong");
+  expect(requests[0]?.signal.aborted).toBe(false);
+
+  const latest = request(socket, { ...route, draftVersion: "draft-v2" }, result);
+  await vi.waitFor(() => expect(requests).toHaveLength(2));
+  expect(requests[0]?.signal.aborted).toBe(true);
+  await expect(first).resolves.toMatchObject({ recommendations: [] });
+  expect(requests[1]?.input).toMatchObject({
+    candidates: [
+      { title: "Build checks", kind: "topic" },
+      { title: "Build specialist", kind: "agent" },
+    ],
+  });
+  requests[1]?.complete(
+    Response.json({
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          content: [
+            {
+              type: "output_text",
+              text: JSON.stringify({
+                confidence: "high",
+                choices: [{ candidate: 0, reason: "Continuation of the build checks" }],
+              }),
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  await expect(latest).resolves.toMatchObject({
+    payload: {
+      draftVersion: "draft-v2",
+      recommendations: [{ title: "Build checks", target: { kind: "topic", id: "task:build" } }],
+    },
+  });
+  const direct = request(socket, { ...route, draftVersion: "specialist" }, result);
+  await vi.waitFor(() => expect(requests).toHaveLength(3));
+  requests[2]?.complete(
+    auxiliaryModelResponse({
+      confidence: "high",
+      choices: [{ candidate: 1, reason: "Build specialist" }],
+    }),
+  );
+  await expect(direct).resolves.toMatchObject({
+    payload: {
+      recommendations: [
+        { title: "Build specialist", target: { kind: "agent", id: specialist.id } },
+      ],
+    },
+  });
+  const explicitCancel = randomUUID();
+  const canceled = waitForSession(socket, "canceled draft", (message) =>
+    message.type === result && message.payload.requestId === explicitCancel
+      ? message.payload
+      : undefined,
+  );
+  send(socket, { ...route, requestId: explicitCancel });
+  await vi.waitFor(() => expect(requests).toHaveLength(4));
+  send(socket, {
+    type: "workspace.main_control.recommend_route.cancel",
+    requestId: explicitCancel,
+  });
+  await vi.waitFor(() => expect(requests[3]?.signal.aborted).toBe(true));
+  await expect(canceled).resolves.toMatchObject({ recommendations: [] });
+  expect(starts).not.toHaveBeenCalled();
+
+  const timedOut = request(socket, { ...route, draftVersion: "deadline" }, result);
+  await expect(timedOut).resolves.toMatchObject({
+    payload: { draftVersion: "deadline", recommendations: [] },
+  });
+  expect(requests[4]?.signal.aborted).toBe(true);
+
+  const revokedTarget = request(socket, { ...route, draftVersion: "recipient-moved" }, result);
+  await vi.waitFor(() => expect(requests).toHaveLength(6));
+  await ledger.upsert(workspaceId, { taskId: "build", status: "completed" });
+  requests[5]?.complete(
+    auxiliaryModelResponse({
+      confidence: "high",
+      choices: [{ candidate: 0, reason: "Old topic" }],
+    }),
+  );
+  await expect(revokedTarget).resolves.toMatchObject({ payload: { recommendations: [] } });
+  const configure = async (settings: {
+    fastRouteEnabled?: boolean;
+    reportSummaryEnabled?: boolean;
+    model?: string;
+  }) => {
+    const { payload } = await request(
+      socket,
+      {
+        type: "set_daemon_config_request",
+        config: { mainControlAuxiliaryModel: settings },
+      },
+      "set_daemon_config_response",
+    );
+    expect(payload.config.mainControlAuxiliaryModel).toMatchObject(settings);
+  };
+  const routeWithoutSummary = request(socket, { ...route, draftVersion: "independent" }, result);
+  await vi.waitFor(() => expect(requests).toHaveLength(7));
+  await configure({ reportSummaryEnabled: true });
+  expect(requests[6]?.signal.aborted).toBe(false);
+  requests[6]?.complete(
+    auxiliaryModelResponse({
+      confidence: "high",
+      choices: [{ candidate: 0, reason: "Current specialist" }],
+    }),
+  );
+  await expect(routeWithoutSummary).resolves.toMatchObject({
+    payload: { recommendations: [{ target: { kind: "agent", id: specialist.id } }] },
+  });
+  for (const [disable, restore] of [
+    [{ fastRouteEnabled: false }, { fastRouteEnabled: true }],
+    [{ model: "replacement" }, { model: "testing" }],
+  ] as const) {
+    const count = requests.length;
+    const stale = request(socket, { ...route, draftVersion: "obsolete" }, result);
+    await vi.waitFor(() => expect(requests).toHaveLength(count + 1));
+    const canceledSignal = requests[count]?.signal;
+    await configure(disable);
+    expect(canceledSignal?.aborted).toBe(true);
+    await configure(restore);
+    requests[count]?.complete(
+      auxiliaryModelResponse({
+        confidence: "high",
+        choices: [{ candidate: 0, reason: "Obsolete" }],
+      }),
+    );
+    await expect(stale).resolves.toMatchObject({ payload: { recommendations: [] } });
+  }
+  const handle = vi.spyOn(Session.prototype, "handleMessage");
+  context.onTestFinished(() => handle.mockRestore());
+  const revokedId = randomUUID();
+  const revoked = waitForSession(socket, "denied route", (message) =>
+    message.type === "rpc_error" && message.payload.requestId === revokedId
+      ? message.payload
+      : undefined,
+  );
+  const count = requests.length;
+  send(socket, { ...route, draftVersion: "revoked", requestId: revokedId });
+  await vi.waitFor(() => expect(requests).toHaveLength(count + 1));
+  const session =
+    handle.mock.contexts[
+      handle.mock.calls.findIndex(([msg]) => msg.type === route.type && msg.requestId === revokedId)
+    ];
+  expect(session).toBeInstanceOf(Session);
+  const originalPermissions = session!.getPermissions();
+  session!.setPermissions(["daemon.read"]);
+  expect(requests[count]?.signal.aborted).toBe(true);
+  session!.setPermissions(originalPermissions);
+  requests[count]?.complete(
+    auxiliaryModelResponse({
+      confidence: "high",
+      choices: [{ candidate: 0, reason: "Previous authority" }],
+    }),
+  );
+  await expect(revoked).resolves.toMatchObject({ code: "access_denied" });
+  await request(legacy, { type: "ping" }, "pong");
+  expect(unsolicited).toEqual([]);
+  expect(starts).not.toHaveBeenCalled();
+});
+
+test("auxiliary route discards a topic recommendation when its lead moves to a remote host", async (context) => {
+  const daemon = await startDaemon(context, { agentClients: createTestAgentClients() });
+  const { socket, info } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION);
+  const { workspace, mainAgent } = await createWorkspace(
+    socket,
+    directoryWorkspace(daemon, {
+      title: "Build checks",
+      topic: { summary: "Build checks" },
+      mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+    }),
+  );
+  if (!mainAgent) throw new Error("Expected Main Control");
+  const workspaceId = workspace.id;
+  const mainAgentId = mainAgent.id;
+  await openInteractiveAgent(socket, mainAgentId);
+  const lead = await daemon.daemon.agentManager.createAgent(
+    { provider: "codex", cwd: daemon.staticDir },
+    undefined,
+    {
+      workspaceId,
+      initialTitle: "Build specialist",
+      labels: { [PARENT_AGENT_ID_LABEL]: mainAgentId },
+    },
+  );
+  const rootMessageId = randomUUID();
+  const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
+  await ledger.upsert(workspaceId, {
+    taskId: "build",
+    rootMessageId,
+    title: "Build checks",
+    status: "in_progress",
+    leadAgentId: lead.id,
+    leadServerId: info.serverId,
+  });
+  await new TopicThreadStore(daemon.paseoHome).upsertAnchor({
+    workspaceId,
+    mainAgentId,
+    topicKey: "task:build",
+    taskId: "build",
+    rootMessageId,
+    rootPromptText: "Start build checks",
+    title: "Build checks",
+  });
+
+  await request(
+    socket,
+    {
+      type: "set_daemon_config_request",
+      config: {
+        mainControlAuxiliaryModel: { provider: "openai", model: "testing", fastRouteEnabled: true },
+      },
+    },
+    "set_daemon_config_response",
+  );
+  vi.stubEnv("OPENAI_API_KEY", "local-test-key");
+  context.onTestFinished(() => vi.unstubAllEnvs());
+  const started = Promise.withResolvers<{ input: unknown; signal: AbortSignal }>();
+  const modelResponse = Promise.withResolvers<globalThis.Response>();
+  const realFetch = globalThis.fetch;
+  const intercepted = vi.spyOn(globalThis, "fetch").mockImplementation((url, options) => {
+    if (String(url) !== "https://api.openai.com/v1/responses") return realFetch(url, options);
+    const signal = options?.signal;
+    if (!signal) throw new Error("Expected abortable generation");
+    started.resolve({ input: JSON.parse(JSON.parse(String(options?.body)).input), signal });
+    return modelResponse.promise;
+  });
+  context.onTestFinished(() => intercepted.mockRestore());
+
+  const recommendation = request(
+    socket,
+    {
+      type: "workspace.main_control.recommend_route.request",
+      workspaceId,
+      mainAgentId,
+      draftVersion: "lead-moved",
+      text: "Continue investigating the build",
+    },
+    "workspace.main_control.recommend_route.response",
+  );
+  const { input, signal } = await started.promise;
+  expect(input).toMatchObject({
+    candidates: [
+      { candidate: 0, title: "Build checks", kind: "topic" },
+      { candidate: 1, title: "Build specialist", kind: "agent" },
+    ],
+  });
+  await ledger.upsert(workspaceId, { taskId: "build", leadServerId: "remote-build-host" });
+  modelResponse.resolve(
+    auxiliaryModelResponse({
+      confidence: "high",
+      choices: [{ candidate: 0, reason: "Continuation of the build checks" }],
+    }),
+  );
+  await expect(recommendation).resolves.toMatchObject({
+    payload: { draftVersion: "lead-moved", recommendations: [] },
+  });
+  expect(signal.aborted).toBe(false);
+});
+
+function auxiliaryModelResponse(output: unknown): globalThis.Response {
+  return Response.json({
+    status: "completed",
+    output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(output) }] }],
+  });
+}
+
+test.for([
+  { scenario: "sole lead", change: "fast route only" },
+  { scenario: "multiple tracks", change: "fast route only" },
+  { scenario: "sole lead", change: "report reset during commit" },
+  { scenario: "multiple tracks", change: "model reset" },
+  { scenario: "sole lead", change: "invalid evidence" },
+  { scenario: "multiple tracks", change: "invalid evidence" },
+] as const)(
+  "auxiliary summary consumes the original $scenario report with $change",
+  async ({ scenario, change }, context) => {
+    const { daemon, socket, mainAgentId, workspaceId, taskId, manager, ledger, report } =
+      await prepareCompletedReport(scenario, context);
+    const reportText =
+      change === "invalid evidence"
+        ? "以下为预期输出，未观察到。\n\nTests passed.\n\n未跑测试。"
+        : "The build succeeded. No automated checks ran.";
+    const evidence = change === "invalid evidence" ? "Tests passed." : reportText;
+    const points = [{ text: evidence, evidence }];
+    await request(
+      socket,
+      {
+        type: "set_daemon_config_request",
+        config: {
+          mainControlAuxiliaryModel: {
+            provider: "openai",
+            model: "testing",
+            reportSummaryEnabled: true,
+          },
+        },
+      },
+      "set_daemon_config_response",
+    );
+    vi.stubEnv("OPENAI_API_KEY", "local-test-key");
+    context.onTestFinished(() => vi.unstubAllEnvs());
+    const response = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<AbortSignal>();
+    const realFetch = globalThis.fetch;
+    const intercepted = vi.spyOn(globalThis, "fetch").mockImplementation((url, options) => {
+      if (String(url) !== "https://api.openai.com/v1/responses") return realFetch(url, options);
+      if (!options?.signal) throw new Error("Expected abortable generated summary");
+      started.resolve(options.signal);
+      return response.promise;
+    });
+    context.onTestFinished(() => intercepted.mockRestore());
+    const readReports = async (from: WebSocket) => {
+      if (scenario === "sole lead") {
+        const { payload } = await request(
+          from,
+          {
+            type: "workspace.topic.list_entries.request",
+            workspaceId,
+            mainAgentId,
+            topicKey: `task:${taskId}`,
+          },
+          "workspace.topic.list_entries.response",
+        );
+        expect(payload.error).toBeNull();
+        return payload.entries
+          .filter((entry) => entry.origin === "subagent_report")
+          .map((entry) => ({
+            id: entry.entryId,
+            text: entry.text,
+            reportSummary: entry.reportSummary,
+          }));
+      }
+      const { payload } = await request(
+        from,
+        { type: "fetch_agent_timeline_request", agentId: mainAgentId },
+        "fetch_agent_timeline_response",
+      );
+      return payload.entries.flatMap(({ item }) =>
+        item.type === "tool_call" && item.agentMessage?.reportStatus === "completed"
+          ? [
+              {
+                id: item.callId,
+                text: item.agentMessage.text,
+                reportSummary: item.agentMessage.reportSummary,
+              },
+            ]
+          : [],
+      );
+    };
+    const observe = (isSummary: boolean) =>
+      waitForSession(
+        socket,
+        isSummary ? "summary increment" : "original report",
+        (event) => {
+          if (scenario === "sole lead") {
+            if (event.type !== "workspace.topic.thread.updated") return;
+            const { entry } = event.payload;
+            if (
+              entry.origin !== "subagent_report" ||
+              entry.taskId !== taskId ||
+              !!entry.reportSummary !== isSummary
+            )
+              return;
+            return { id: entry.entryId, text: entry.text, reportSummary: entry.reportSummary };
+          }
+          if (event.type !== "agent_stream" || event.payload.agentId !== mainAgentId) return;
+          const stream = event.payload.event;
+          if (stream.type !== "timeline" || stream.item.type !== "tool_call") return;
+          const { agentMessage, callId } = stream.item;
+          if (
+            agentMessage?.reportStatus !== "completed" ||
+            !!agentMessage.reportSummary !== isSummary
+          )
+            return;
+          return { id: callId, text: agentMessage.text, reportSummary: agentMessage.reportSummary };
+        },
+        8_000,
+      );
+    const configure = async (settings: {
+      fastRouteEnabled?: boolean;
+      reportSummaryEnabled?: boolean;
+      model?: string;
+    }) => {
+      const { payload } = await request(
+        socket,
+        {
+          type: "set_daemon_config_request",
+          config: { mainControlAuxiliaryModel: settings },
+        },
+        "set_daemon_config_response",
+      );
+      expect(payload.config.mainControlAuxiliaryModel).toMatchObject(settings);
+    };
+
+    const delivered = observe(false);
+    const increment = change === "fast route only" ? observe(true) : undefined;
+    expect((await report("completed", reportText)).isError).not.toBe(true);
+    const original = await delivered;
+    expect(original.text).toContain(reportText);
+    expect(await readReports(socket)).toEqual([original]);
+    const signal = await started.promise;
+    let expected = original;
+    if (change === "fast route only") {
+      await configure({ fastRouteEnabled: true });
+      expect(signal.aborted).toBe(false);
+      response.resolve(auxiliaryModelResponse({ points }));
+      expected = { ...original, reportSummary: points };
+      expect(await increment).toEqual(expected);
+    } else if (change === "model reset") {
+      await configure({ model: "replacement" });
+      expect(signal.aborted).toBe(true);
+      await configure({ model: "testing" });
+      response.resolve(auxiliaryModelResponse({ points }));
+    } else if (change === "report reset during commit") {
+      const readyToReplace = Promise.withResolvers<void>();
+      const releaseWrite = Promise.withResolvers<void>();
+      const originalWrite = fs.writeFile;
+      const pause = vi.spyOn(fs, "writeFile").mockImplementation(async (...args) => {
+        await originalWrite(...args);
+        if (
+          String(args[0]).includes("topic-threads") &&
+          String(args[1]).includes('"reportSummary"')
+        ) {
+          readyToReplace.resolve();
+          await releaseWrite.promise;
+        }
+      });
+      context.onTestFinished(() => {
+        releaseWrite.resolve();
+        pause.mockRestore();
+      });
+      response.resolve(auxiliaryModelResponse({ points }));
+      await readyToReplace.promise;
+      await configure({ reportSummaryEnabled: false });
+      expect(signal.aborted).toBe(true);
+      await configure({ reportSummaryEnabled: true });
+      releaseWrite.resolve();
+    } else {
+      response.resolve(auxiliaryModelResponse({ points }));
+    }
+    const { socket: reconnected } = await daemon.connect(
+      "reconnected-report-reader",
+      CURRENT_APP_VERSION,
+      {
+        [CLIENT_CAPS.workspaceButlerV1]: true,
+        [CLIENT_CAPS.workspaceTopicThreads]: true,
+      },
+    );
+    expect(await readReports(reconnected)).toEqual([expected]);
+    if (scenario === "sole lead") {
+      expect(manager.hasInFlightRun(mainAgentId)).toBe(false);
+      expect((await ledger.list(workspaceId)).find((task) => task.taskId === taskId)).toMatchObject(
+        {
+          status: "completed",
+          handoffSummary: reportText,
+        },
+      );
+    }
+    expect(
+      intercepted.mock.calls.filter(
+        ([url]) => String(url) === "https://api.openai.com/v1/responses",
+      ),
+    ).toHaveLength(1);
+  },
+);

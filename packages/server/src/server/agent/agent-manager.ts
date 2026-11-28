@@ -208,6 +208,7 @@ import type { AgentWorkspaceMoveJournal } from "./agent-workspace-move-journal.j
 import type { AgentOwner } from "./agent-owner.js";
 import {
   InMemoryAgentTimelineStore,
+  type AgentReportSummaryStore,
   type SeedAgentTimelineOptions,
 } from "./agent-timeline-store.js";
 import type {
@@ -1054,6 +1055,7 @@ export interface AgentManagerOptions {
   taskLedger?: WorkspaceTaskLedgerStore;
   topicDelegations?: TopicDelegationStore;
   topicHistoryDirectory?: string;
+  reportSummaryStore?: AgentReportSummaryStore;
   workspaceRegistry?: Pick<WorkspaceRegistry, "get">;
   preserveTopicHistory?: (
     scope: { workspaceId: string; mainAgentId: string },
@@ -1909,6 +1911,10 @@ export class AgentManager {
   private readonly agents = new Map<string, LiveManagedAgent>();
   private readonly timelineStore: InMemoryAgentTimelineStore;
   private readonly summaryLocalReads = new SummaryTimelineReadPool();
+  private mainControlReportSummarizer?: (
+    text: string,
+  ) => Promise<import("./main-control-auxiliary-model.js").MainControlReportEnrichment | undefined>;
+  private readonly pendingMainControlReportSummaries = new Set<string>();
   private readonly summaryProviderReads = new SummaryTimelineReadPool();
   private readonly summaryProviderLifecycle = new Set<string>();
   private readonly summaryLifecycleWaits = new WeakMap<Promise<void>, Set<() => void>>();
@@ -2021,6 +2027,7 @@ export class AgentManager {
     agent: ManagedAgent,
   ) => Promise<FinishRegistration | undefined>;
   private readonly durableTimelineStore?: AgentTimelineStore;
+  private readonly reportSummaryStore?: AgentReportSummaryStore;
   private readonly durableTimelineWriteTails = new Map<string, Promise<void>>();
   private readonly topicHistoryDirectory?: string;
   private readonly topicHistoryWrites = new Map<string, Promise<void>>();
@@ -2161,6 +2168,7 @@ export class AgentManager {
     this.taskLedger = options.taskLedger;
     this.topicDelegations = options.topicDelegations;
     this.topicHistoryDirectory = options.topicHistoryDirectory;
+    this.reportSummaryStore = options.reportSummaryStore;
     this.workspaceRegistry = options.workspaceRegistry;
     this.preserveTopicHistory = options.preserveTopicHistory;
     if (options.rewindDirectories) this.configureRewindCheckpoints(options.rewindDirectories);
@@ -3161,6 +3169,7 @@ export class AgentManager {
           events.push({ ...event, item });
         }
       }
+      await this.restoreReportSummaries(record.id, handle, events);
       return events;
     } finally {
       try {
@@ -9064,6 +9073,18 @@ export class AgentManager {
     }
   }
 
+  private async restoreReportSummaries(
+    agentId: string,
+    session: AgentPersistenceHandle | null,
+    events: readonly { item: AgentTimelineItem }[],
+  ): Promise<void> {
+    if (!this.reportSummaryStore || !session) return;
+    await this.durableTimelineWriteTails.get(agentId);
+    await this.reportSummaryStore.restore(agentId, session, events).catch((err: unknown) => {
+      this.logger.warn({ err, agentId }, "Failed to load report summaries");
+    });
+  }
+
   private async recordPendingDelegation(
     agent: ActiveManagedAgent,
     pendingRun: PendingForegroundRun,
@@ -12973,6 +12994,7 @@ export class AgentManager {
         if (event.type !== "timeline") continue;
         for (const item of projectAgentMessages(event.item)) history.push({ ...event, item });
       }
+      await this.restoreReportSummaries(agent.id, agent.persistence, history);
       rows = this.appendResetHistory(
         agent.id,
         prefix,
@@ -13518,6 +13540,8 @@ export class AgentManager {
     this.discardRetainedAgentState(agentId);
     await this.timelinePrefixes.delete(agentId);
     await this.deleteCommittedTimeline(agentId);
+    const summaries = this.reportSummaryStore;
+    if (summaries) await this.writeDurableTimeline(agentId, () => summaries.delete(agentId));
     if (this.topicHistoryDirectory) {
       await this.topicHistoryWrites.get(agentId);
       await rm(this.topicHistoryPath(agentId), { force: true });
@@ -14562,6 +14586,11 @@ export class AgentManager {
     }
 
     await this.restoreReplayTopicStamps(agent, historyEntries);
+    await this.restoreReportSummaries(
+      agent.id,
+      agent.persistence,
+      historyEntries.flatMap((entry) => (entry.type === "row" ? [entry.event] : [])),
+    );
     verifyHistory?.(historyEntries.flatMap((entry) => (entry.type === "row" ? [entry.event] : [])));
     this.agentStreamCoalescer.flushAndDiscard(agent.id);
     this.cancelContextHandoff(agent.id);
@@ -14691,6 +14720,11 @@ export class AgentManager {
     // The replay is the timeline, so drop the rows a previous hydration committed.
     // Keeping them would leave getTimelineRows reading one copy per hydration.
     await this.restoreReplayTopicStamps(agent, historyEntries);
+    await this.restoreReportSummaries(
+      agent.id,
+      agent.persistence,
+      historyEntries.flatMap((entry) => (entry.type === "row" ? [entry.event] : [])),
+    );
     await this.deleteCommittedTimeline(agent.id);
     const prefix = await this.seedTimelinePrefix(agent.id);
 
@@ -16017,7 +16051,105 @@ export class AgentManager {
       // Human attempts stay in history on rejection; delivery notifications require acceptance.
       if (outcome === "rejected" && item.type !== "user_message") continue;
       this.recordSubmittedPromptItem(agent, item, options);
+      if (item.type === "tool_call" && item.agentMessage?.reportStatus)
+        this.enrichMainControlReport(agent, item, options?.turnId);
     }
+  }
+
+  setMainControlReportSummarizer(summarize: AgentManager["mainControlReportSummarizer"]): void {
+    this.mainControlReportSummarizer = summarize;
+  }
+
+  private enrichMainControlReport(
+    agent: ActiveManagedAgent,
+    item: Extract<AgentTimelineItem, { type: "tool_call" }>,
+    turnId: string | undefined,
+  ): void {
+    const summarize = this.mainControlReportSummarizer;
+    const original = item.agentMessage;
+    if (!summarize || !original || !agent.workspaceId || !isMainControlAgentLabels(agent.labels))
+      return;
+    const agentId = agent.id;
+    const epoch = this.timelineStore.getEpoch(agentId);
+    const key = JSON.stringify([agentId, epoch, turnId, item.callId]);
+    if (this.pendingMainControlReportSummaries.has(key)) return;
+    const findReport = () =>
+      this.timelineStore.findMutableReport(agentId, item.callId, turnId, original.text);
+    const before = findReport();
+    if (!before || before.item.agentMessage?.reportSummary) return;
+    this.pendingMainControlReportSummaries.add(key);
+    const task = summarize(
+      original.text.replace(/^Report to parent \((?:completed|blocked)\):\n\n/u, ""),
+    )
+      .then((enrichment) => {
+        if (!enrichment) return undefined;
+        const currentReport = () => {
+          if (
+            enrichment.signal.aborted ||
+            this.agents.get(agentId) !== agent ||
+            !this.timelineStore.has(agentId) ||
+            this.timelineStore.getEpoch(agentId) !== epoch
+          )
+            return undefined;
+          const current = findReport();
+          if (!current || current.item.agentMessage?.reportSummary) return undefined;
+          return current;
+        };
+        const commit = () => {
+          const current = currentReport();
+          if (!current) return undefined;
+          const row = this.timelineStore.append(
+            agentId,
+            { ...current.item, agentMessage: { ...original, reportSummary: enrichment.points } },
+            {
+              timestamp: current.timestamp,
+              turnId,
+              topicKey: current.topicKey,
+              taskId: current.taskId,
+              rootMessageId: current.rootMessageId,
+            },
+          );
+          this.dispatchStream(
+            agentId,
+            {
+              type: "timeline",
+              item: row.item,
+              provider: agent.provider,
+              turnId,
+              topicKey: row.topicKey,
+              taskId: row.taskId,
+              rootMessageId: row.rootMessageId,
+            },
+            { seq: row.seq, epoch, timestamp: row.timestamp },
+          );
+          return row;
+        };
+        const store = this.durableTimelineStore;
+        const summaries = this.reportSummaryStore;
+        return this.writeDurableTimeline(agentId, async () => {
+          const current = currentReport();
+          if (!current) return;
+          const session = agent.session.describePersistence() ?? agent.persistence;
+          if (summaries && session) {
+            await summaries.save(agentId, session, current.item, enrichment.points, () => {
+              const latest = agent.session.describePersistence() ?? agent.persistence;
+              if (
+                !currentReport() ||
+                latest?.provider !== session.provider ||
+                latest.sessionId !== session.sessionId
+              )
+                throw new Error("Report changed before summary commit");
+            });
+          }
+          const row = commit();
+          if (row && store) await store.bulkInsert(agentId, [row]);
+        });
+      })
+      .catch((err: unknown) => {
+        this.logger.debug({ err, agentId }, "Report summary was not applied");
+      })
+      .finally(() => this.pendingMainControlReportSummaries.delete(key));
+    this.trackBackgroundTask(task);
   }
 
   private recordSubmittedPromptItem(

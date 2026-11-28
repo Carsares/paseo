@@ -6,6 +6,20 @@ import { pluginSettings } from "./plugin-settings";
 
 export const zhCN: TranslationResources = {
   topicWorkbench: topicWorkbench["zh-CN"],
+  mainControlAuxiliary: {
+    model: "OpenAI API 模型 ID",
+    modelHint: "填写准确的模型 ID，并在主机服务进程的环境中设置 OPENAI_API_KEY。",
+    clearModel: "清除模型",
+    fastRoute: "推荐直达目标",
+    fastRouteHint: "将未发送的草稿文字传给所选模型，用于推荐目标。",
+    reportSummary: "提炼汇报要点",
+    reportSummaryHint: "将子会话的汇报原文传给所选模型，用于提炼要点。",
+    saveError: "无法保存辅助模型设置。",
+    dismissRecommendation: "关闭推荐",
+    highlights: "本轮汇报要点",
+    showEvidence: "查看原文依据",
+    hideEvidence: "收起原文依据",
+  },
   mainControlAutopilot: {
     unsupported: "当前提供方或模式不支持自动推进。",
     retryPause: "重试暂停",

@@ -19,9 +19,11 @@ import { TopicTurnChangedError, type AgentManager } from "../agent/agent-manager
 import { buildAgentPrompt } from "../agent/prompt-attachments.js";
 import type { WorkspaceTask } from "../agent/task-ledger/index.js";
 import { isLocalTaskChild } from "../agent/task-ledger/reuse.js";
+import { isActiveWorkspaceTask } from "../agent/task-ledger/touched-files.js";
+import type { RouteCandidate } from "../agent/main-control-auxiliary-model.js";
 import { PermissionResponseAdmissionError } from "../agent/permission-response.js";
 import { DurableItemEvidenceError } from "../durable-items/evidence.js";
-import type { AgentStorage } from "../agent/agent-storage.js";
+import type { AgentStorage, StoredAgentRecord } from "../agent/agent-storage.js";
 import type { TopicThreadStore } from "../topic-threads/store.js";
 import type { ReportTopicEvidence } from "../agent/finish-subscriptions/artifacts.js";
 import { TopicDecisionError } from "../topic-threads/reply-router.js";
@@ -74,6 +76,7 @@ type Delegation = NonNullable<TopicAnchorSummary["delegations"]>[number];
 type ProjectedDelegation = TopicControlView["delegations"][number];
 type Report = TopicControlView["reportCoverage"]["reports"][number];
 type UnlocatedPermission = NonNullable<TopicControlSnapshot["unlocatedPermissions"]>[number];
+type RouteDirectoryEntry = RouteCandidate & { identity: string };
 type SpecialistDelivery = NonNullable<TopicControlView["currentSpecialistDelivery"]>;
 
 export interface TopicControlAccess {
@@ -100,6 +103,7 @@ interface Dependencies {
 
 interface Topic {
   scope: Scope;
+  title?: string;
   delegations: Delegation[];
   task?: WorkspaceTask;
   requiredReports: Set<string>;
@@ -261,6 +265,89 @@ export class TopicControlService implements TopicControlObserver {
     } catch {
       return false;
     }
+  }
+
+  async mainControlRouteDirectory(
+    scope: WorkspaceScope,
+    signal: AbortSignal,
+  ): Promise<RouteDirectoryEntry[]> {
+    if (!(await this.available(scope)) || signal.aborted) return [];
+    const { manager, storage } = this.deps;
+    const [topics, stored] = await Promise.all([
+      this.topics(scope),
+      storage.listByWorkspaces(new Set([scope.workspaceId])),
+    ]);
+    if (signal.aborted) return [];
+    const main = manager.getAgent(scope.mainAgentId);
+    const mainGeneration = manager.getTopicSessionGeneration(scope.mainAgentId);
+    if (
+      !main ||
+      !mainGeneration ||
+      main.internal ||
+      main.workspaceId !== scope.workspaceId ||
+      !stored.some((record) => record.id === main.id && !record.archivedAt)
+    )
+      return [];
+
+    const candidates: RouteDirectoryEntry[] = [];
+    for (const topic of topics) {
+      const candidate = this.mainControlTopicCandidate(topic, mainGeneration);
+      if (candidate) candidates.push(candidate);
+    }
+    for (const record of stored) {
+      const recipient = this.mainControlSpecialistCandidate(scope, record);
+      if (recipient) candidates.push(recipient);
+    }
+    return candidates;
+  }
+
+  private mainControlTopicCandidate(
+    topic: Topic,
+    mainGeneration: string,
+  ): RouteDirectoryEntry | undefined {
+    const { scope, task } = topic;
+    const title = (task?.title ?? topic.title)?.trim().slice(0, 160);
+    if (!title || (task && !isActiveWorkspaceTask(task))) return;
+    const { serverId } = this.deps;
+    const { leadAgentId, leadServerId } = task ?? {};
+    const recipientServerId = leadAgentId ? (leadServerId ?? serverId) : serverId;
+    // The topic key stays stable when its lead moves, even between hosts.
+    return {
+      target: { kind: "topic", id: scope.topicKey },
+      title,
+      identity: fingerprint([
+        scope,
+        task?.createdAt,
+        mainGeneration,
+        leadAgentId ?? scope.mainAgentId,
+        recipientServerId,
+      ]),
+    };
+  }
+
+  private mainControlSpecialistCandidate(
+    scope: WorkspaceScope,
+    record: StoredAgentRecord,
+  ): RouteDirectoryEntry | undefined {
+    if (record.archivedAt || record.internal || record.background) return;
+    const { manager, serverId } = this.deps;
+    const agent = manager.getAgent(record.id);
+    if (
+      !agent ||
+      agent.internal ||
+      agent.workspaceId !== scope.workspaceId ||
+      !isLocalTaskChild(agent.labels, scope.mainAgentId, serverId) ||
+      !isLocalTaskChild(record.labels, scope.mainAgentId, serverId)
+    )
+      return;
+    const generation = manager.getTopicSessionGeneration(record.id);
+    const title = record.title?.trim().slice(0, 160);
+    if (generation && title)
+      return {
+        target: { kind: "agent", id: record.id },
+        title,
+        identity: fingerprint([serverId, record.id, generation]),
+      };
   }
 
   revision(workspaceId: string): Promise<number> {
@@ -868,6 +955,7 @@ export class TopicControlService implements TopicControlObserver {
       const key = currentTask ? "task:" + currentTask.taskId : "msg:" + rootMessageId;
       const topic: Topic = projected.get(key) ?? {
         scope: { ...scope, topicKey: key, taskId: currentTask?.taskId, rootMessageId },
+        title: anchor.title ?? anchor.leadTitle,
         delegations: [],
         task: currentTask,
         requiredReports: new Set<string>(),

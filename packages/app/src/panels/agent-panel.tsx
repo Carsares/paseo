@@ -1,11 +1,24 @@
+import type { TopicControlView } from "@getpaseo/protocol/topic-control";
+import { classifyMainControlRouteDraft } from "@getpaseo/client";
+import type { MutableDaemonConfig, WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
+import type { MainControlRouteScope } from "@/composer/main-control-route";
+import {
+  useWorkspaceTasks,
+  workspaceTasksQueryPrefix,
+} from "@/composer/workspace-task-ledger/query";
+import { daemonConfigQueryKey, fastRouteModelKey } from "@/data/daemon-config";
+import { useDaemonConfig } from "@/hooks/use-daemon-config";
 import {
   matchTopicControl,
   topicWriteGuard,
+  topicControlCanWrite,
   useTopicControlObservation,
+  type TopicControlObservation,
   type UnlocatedPermission,
   type WatchUnlocatedPermission,
 } from "@/agent-stream/topic-card/topic-control-observation";
 import {
+  resolveTopicRoute,
   useVerifiedTopicRoute,
   type ResolvedTopicRoute,
 } from "@/agent-stream/topic-card/topic-control-actions";
@@ -2492,6 +2505,12 @@ function ActiveAgentComposer({
     onErrorToast,
     onMessageSent,
   });
+  const mainControlRoute = useMainControlRouteScope(
+    serverId,
+    workspaceId,
+    agentId,
+    isCurrentAgentTab && isPaneFocused && !activeReplyTopic,
+  );
   const DraftComposer = topicDraftKey ? ScopedTopicDraftComposer : Composer;
 
   return (
@@ -2516,6 +2535,7 @@ function ActiveAgentComposer({
           )}
       <DraftComposer
         key={topicDraftKey ?? agentId}
+        mainControlRoute={mainControlRoute}
         topicDraftKey={topicDraftKey}
         topicBurstDraftKey={topicBurstDraftKey}
         topicQueue={topicQueue}
@@ -2558,6 +2578,363 @@ function ActiveAgentComposer({
       />
     </View>
   );
+}
+
+function useMainControlRouteScope(
+  serverId: string,
+  workspaceId: string,
+  agentId: string,
+  active: boolean,
+): MainControlRouteScope | undefined {
+  const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const supportsAuxiliaryModel = useHostFeature(serverId, "mainControlAuxiliaryModel");
+  const supportsTopicThreads = useHostFeature(serverId, "workspaceTopicThreads");
+  const supportsTopicControl = useHostFeature(serverId, "workspaceTopicControlV1");
+  const supportsForgeAttachments = useHostFeature(serverId, "forgeSearch");
+  const main = useSessionStore(
+    (state) =>
+      active &&
+      isSideChatMainAgent(
+        resolveChatAgentFromSession(state, serverId, agentId),
+        workspaceId,
+        serverId,
+      ),
+  );
+  const { config } = useDaemonConfig(main && supportsAuxiliaryModel ? serverId : null);
+  const modelKey = fastRouteModelKey(config);
+  const client = useHostRuntimeClient(serverId);
+  const online = useHostRuntimeIsConnected(serverId);
+  const observe =
+    main && online && supportsAuxiliaryModel && supportsTopicThreads && supportsTopicControl;
+  const { view } = useTopicControlObservation(client, workspaceId, agentId, observe);
+  const { query: tasksQuery } = useWorkspaceTasks(serverId, workspaceId, observe);
+  const topicAgentKey = buildTopicAgentKey(serverId, agentId);
+  const selections = useTopicStreamViewStore((state) => state.explicitControlRecipientByTopic);
+  const session = useSessionStore((state) => (main ? state.sessions[serverId] : undefined));
+  const topicContext = useRef<TopicControlObservation | null>(null);
+  useLayoutEffect(() => {
+    topicContext.current = view;
+    return () => {
+      topicContext.current = null;
+    };
+  }, [view]);
+
+  const bindings = useCallback(
+    (
+      authority: TopicControlObservation | null,
+      current: typeof session,
+      tasks: readonly WorkspaceTaskSummary[] | undefined,
+      explicit: typeof selections,
+    ) => {
+      const agents = [...(current?.agents.values() ?? [])].filter((agent) =>
+        isRouteSpecialist(agent, serverId, workspaceId, agentId),
+      );
+      const titles = new Map<string, string>();
+      for (const item of current?.agentStreamTail.get(agentId) ?? []) {
+        if (item.kind === "user_message" && item.messageId) titles.set(item.messageId, item.text);
+      }
+      const topics = [...(authority?.topics?.values() ?? [])].flatMap((topic) => {
+        const { scope } = topic;
+        if (
+          !topicControlCanWrite(authority, topic) ||
+          scope.workspaceId !== workspaceId ||
+          scope.mainAgentId !== agentId ||
+          (!scope.taskId && !scope.rootMessageId)
+        )
+          return [];
+        const task = tasks?.find(({ taskId }) => taskId === scope.taskId);
+        const explicitDelegationId =
+          explicit[buildTopicControlSelectionKey({ ...scope, serverId })];
+        const recipient = resolveObservedTopicRecipient(
+          topic,
+          task,
+          explicitDelegationId,
+          serverId,
+        );
+        if (
+          !recipient ||
+          ![agentId, ...agents.map(({ id }) => id)].includes(recipient.targetAgentId)
+        )
+          return [];
+        return [
+          {
+            scope,
+            title: task?.title ?? titles.get(scope.rootMessageId ?? "") ?? "",
+            recipient,
+            explicitDelegationId,
+            key: JSON.stringify([
+              scope.workspaceId,
+              scope.mainAgentId,
+              scope.topicKey,
+              scope.taskId,
+              scope.rootMessageId,
+              recipient.targetServerId,
+              recipient.targetAgentId,
+              explicitDelegationId,
+              topic.delegations
+                .map(({ delegationId, recipient: delegated, turn }) => [
+                  delegationId,
+                  delegated.targetAgentId,
+                  delegated.targetServerId,
+                  turn?.sessionGeneration,
+                ])
+                .sort(),
+            ]),
+          },
+        ];
+      });
+      return { agents, topics };
+    },
+    [agentId, serverId, workspaceId],
+  );
+
+  const currentBindings = useCallback(() => {
+    const state = useSessionStore.getState().sessions[serverId];
+    const tasks = queryClient.getQueryData<WorkspaceTaskSummary[]>([
+      ...workspaceTasksQueryPrefix(serverId, workspaceId),
+      state?.clientGeneration,
+    ]);
+    return bindings(
+      topicContext.current,
+      state,
+      tasks,
+      useTopicStreamViewStore.getState().explicitControlRecipientByTopic,
+    );
+  }, [bindings, queryClient, serverId, workspaceId]);
+  const contextKey = mainRouteContextKey(bindings(view, session, tasksQuery.data, selections));
+
+  const isCurrent = useCallback(() => {
+    const runtime = getHostRuntimeStore().getSnapshot(serverId);
+    const state = useSessionStore.getState();
+    const agent = resolveChatAgentFromSession(state, serverId, agentId);
+    return (
+      isHostRuntimeConnected(runtime) &&
+      runtime?.client === client &&
+      agent?.archivedAt == null &&
+      isSideChatMainAgent(agent, workspaceId, serverId) &&
+      !useTopicStreamViewStore.getState().activeReplyTopicByAgentKey[topicAgentKey]
+    );
+  }, [agentId, client, serverId, topicAgentKey, workspaceId]);
+
+  const scopeActive = useRef(false);
+  useLayoutEffect(() => {
+    scopeActive.current = main && online;
+    return () => {
+      scopeActive.current = false;
+    };
+  }, [main, online]);
+
+  const canRequest = useCallback(() => {
+    const configState = queryClient.getQueryState<MutableDaemonConfig>(
+      daemonConfigQueryKey(serverId),
+    );
+    return (
+      scopeActive.current &&
+      isCurrent() &&
+      selectHostFeature(useSessionStore.getState(), serverId, "mainControlAuxiliaryModel") &&
+      !!modelKey &&
+      configState?.status === "success" &&
+      !configState.isInvalidated &&
+      modelKey === fastRouteModelKey(configState.data) &&
+      contextKey === mainRouteContextKey(currentBindings())
+    );
+  }, [contextKey, currentBindings, isCurrent, modelKey, queryClient, serverId]);
+
+  const classify = useCallback<MainControlRouteScope["classify"]>(
+    (parts, hasAttachments) => {
+      const { agents, topics } = currentBindings();
+      return classifyMainControlRouteDraft(
+        parts,
+        [
+          ...agents.map(({ id, title }) => ({
+            target: { kind: "agent" as const, id },
+            title: title ?? "",
+          })),
+          ...topics.map(({ scope, title }) => ({
+            target: { kind: "topic" as const, id: scope.topicKey },
+            title,
+          })),
+        ],
+        hasAttachments,
+      );
+    },
+    [currentBindings],
+  );
+
+  const resolveTarget = useCallback<MainControlRouteScope["resolveTarget"]>(
+    (target) => {
+      if (!scopeActive.current || !isCurrent() || !client) return null;
+      const { agents, topics } = currentBindings();
+      if (target.kind === "agent") {
+        const specialist = agents.find(({ id }) => id === target.id);
+        const canSendToSpecialist = () => {
+          const permissions = client.getLastServerInfoMessage()?.permissions;
+          return (
+            permissions?.includes("workspace.write") === true && permissions.includes("hub.execute")
+          );
+        };
+        if (!specialist || !canSendToSpecialist()) return null;
+        return {
+          target,
+          key: JSON.stringify([serverId, workspaceId, "agent", target.id]),
+          canWrite: () =>
+            scopeActive.current &&
+            isCurrent() &&
+            canSendToSpecialist() &&
+            currentBindings().agents.some(({ id }) => id === target.id),
+        };
+      }
+      const topic = topics.find(({ scope }) => scope.topicKey === target.id);
+      if (!topic) return null;
+      const { scope, recipient, explicitDelegationId, key } = topic;
+      const signal = topicContext.current?.signal;
+      const bindingIsCurrent = () =>
+        scopeActive.current &&
+        isCurrent() &&
+        !signal?.aborted &&
+        currentBindings().topics.some((binding) => binding.key === key);
+      const isMainRecipient = recipient.targetAgentId === agentId;
+      return {
+        target,
+        key,
+        attachmentProfile: isMainRecipient ? "topic-thread" : undefined,
+        canWrite: bindingIsCurrent,
+        async submit(payload, quotesInlined, stillCurrent) {
+          const canWrite = () => bindingIsCurrent() && stillCurrent();
+          const changed = () => new Error(t("topicWorkbench.control.targetChanged"));
+          if (!canWrite()) throw changed();
+          const route =
+            !isMainRecipient || explicitDelegationId
+              ? await resolveTopicRoute(client, scope, "queue", explicitDelegationId)
+              : null;
+          if (
+            (!isMainRecipient || explicitDelegationId) &&
+            (!route ||
+              route.recipient.targetAgentId !== recipient.targetAgentId ||
+              route.recipient.targetServerId !== recipient.targetServerId)
+          )
+            throw changed();
+          if (!canWrite()) throw changed();
+          const routeMode = isMainRecipient ? "main" : "auto";
+          const expectedBurstRecipient = resolveTopicBurstRecipient({
+            routeMode,
+            mainAgentId: agentId,
+            hasLeadAgent: !isMainRecipient,
+            verifiedRecipient: route,
+          });
+          if (!expectedBurstRecipient) throw changed();
+          const sent = await submitActiveTopicReply({
+            queryClient,
+            serverId,
+            workspaceId,
+            agentId,
+            payload,
+            activeReplyTopic: {
+              topicKey: scope.topicKey,
+              taskId: scope.taskId,
+              rootMessageId: scope.rootMessageId,
+              promptPreview: topic.title,
+              routeMode,
+            },
+            control: {
+              route,
+              explicitDelegationId,
+              signal,
+              canWrite,
+              expectedBurstRecipient,
+              burstQuotesInlined: quotesInlined,
+            },
+            supportsTopicThreads: true,
+            supportsForgeAttachments,
+            clientMessageId: payload.clientMessageId,
+            disconnectedMessage: t("workspace.terminal.hostDisconnected"),
+          });
+          if (!sent) throw new Error(t("composer.errors.failedToSend"));
+        },
+      };
+    },
+    [
+      agentId,
+      client,
+      currentBindings,
+      isCurrent,
+      queryClient,
+      serverId,
+      supportsForgeAttachments,
+      t,
+      workspaceId,
+    ],
+  );
+
+  return useMemo(
+    () =>
+      main && online
+        ? {
+            modelKey: supportsAuxiliaryModel ? modelKey : undefined,
+            contextKey,
+            canRequest,
+            classify,
+            resolveTarget,
+          }
+        : undefined,
+    [
+      main,
+      online,
+      supportsAuxiliaryModel,
+      modelKey,
+      contextKey,
+      canRequest,
+      classify,
+      resolveTarget,
+    ],
+  );
+}
+
+function resolveObservedTopicRecipient(
+  topic: TopicControlView,
+  task: WorkspaceTaskSummary | undefined,
+  explicitDelegationId: string | undefined,
+  serverId: string,
+) {
+  // A missing task or a vanished lead must never silently redirect a topic send to Main.
+  if (topic.scope.taskId && (!task || ["completed", "deferred", "canceled"].includes(task.status)))
+    return;
+  const recipient = explicitDelegationId
+    ? topic.delegations.find(({ delegationId }) => delegationId === explicitDelegationId)?.recipient
+    : {
+        targetAgentId: task?.leadAgentId ?? topic.scope.mainAgentId,
+        targetServerId: task?.leadAgentId ? (task.leadServerId ?? serverId) : serverId,
+      };
+  return recipient?.targetServerId === serverId ? recipient : undefined;
+}
+
+function isRouteSpecialist(
+  agent: Agent,
+  serverId: string,
+  workspaceId: string,
+  mainAgentId: string,
+) {
+  const parent = getParentAddressFromLabels(agent.labels, serverId);
+  return (
+    agent.serverId === serverId &&
+    agent.workspaceId === workspaceId &&
+    !agent.archivedAt &&
+    agent.id !== mainAgentId &&
+    (parent
+      ? parent.agentId === mainAgentId && parent.serverId === serverId
+      : agent.parentAgentId === mainAgentId)
+  );
+}
+
+function mainRouteContextKey(directory: {
+  agents: readonly Agent[];
+  topics: readonly { key: string; title: string }[];
+}) {
+  return JSON.stringify([
+    directory.agents.map(({ id, title }) => [id, title]).sort(),
+    directory.topics.map(({ key, title }) => [key, title]).sort(),
+  ]);
 }
 
 function compactReplyRecipientLabel(

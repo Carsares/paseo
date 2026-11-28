@@ -6,6 +6,21 @@ import { pluginSettings } from "./plugin-settings";
 
 export const ja: TranslationResources = {
   topicWorkbench: topicWorkbench["ja"],
+  mainControlAuxiliary: {
+    model: "OpenAI API のモデル ID",
+    modelHint:
+      "正確なモデル ID を入力し、ホストサービスの環境に OPENAI_API_KEY を設定してください。",
+    clearModel: "モデルの選択を解除",
+    fastRoute: "送信先を提案",
+    fastRouteHint: "未送信の下書きテキストを選択したモデルに送り、送信先の候補を取得します。",
+    reportSummary: "報告を要約",
+    reportSummaryHint: "サブエージェントの報告原文を選択したモデルに送り、要約します。",
+    saveError: "補助モデルの設定を保存できませんでした。",
+    dismissRecommendation: "提案を閉じる",
+    highlights: "報告の要点",
+    showEvidence: "根拠を表示",
+    hideEvidence: "根拠を非表示",
+  },
   mainControlAutopilot: {
     unsupported: "現在のプロバイダーまたはモードでは自動進行を利用できません。",
     retryPause: "一時停止を再試行",

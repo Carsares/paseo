@@ -1,7 +1,7 @@
 import { act, useCallback, useRef, useState } from "react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createRoot, type Root } from "react-dom/client";
-import { within } from "@testing-library/dom";
+import { fireEvent, within } from "@testing-library/dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AssistantMessageExpansionContext } from "@/components/assistant-message-expansion/expansion-context";
 import { createAssistantMessageExpansion } from "@/components/assistant-message-expansion/expansion";
@@ -127,6 +127,41 @@ it("shows an independent report in the timeline, highlights its Markdown first, 
   const view = within(container);
   expect(view.getByTestId("timeline-subagent-report-report")).toBeTruthy();
   expect(view.getByText("Main reply after the report")).toBeTruthy();
+  expect(view.queryByTestId("report-highlights")).toBeNull();
+  projected = present({
+    ...input,
+    tail: input.tail.map((item) =>
+      item.kind === "tool_call" && item.payload.source === "agent" && item.payload.data.agentMessage
+        ? {
+            ...item,
+            payload: {
+              ...item.payload,
+              data: {
+                ...item.payload.data,
+                agentMessage: {
+                  ...item.payload.data.agentMessage,
+                  reportSummary: [{ text: "Tests", evidence: "Tests **passed**." }],
+                },
+              },
+            },
+          }
+        : item,
+    ),
+  });
+  render();
+  expect(view.getAllByTestId("timeline-subagent-report-report")).toHaveLength(1);
+  const highlights = within(view.getByTestId("report-highlights"));
+  expect(highlights.getByText("Tests")).toBeTruthy();
+  expect(highlights.queryByText("Tests **passed**.")).toBeNull();
+  act(() => fireEvent.click(highlights.getByRole("button", { name: "Show evidence" })));
+  expect(highlights.getByText("Tests **passed**.")).toBeTruthy();
+  act(() => fireEvent.click(highlights.getByRole("button", { name: "Hide evidence" })));
+  expect(highlights.queryByText("Tests **passed**.")).toBeNull();
+  expect(holdRow.mock.calls.map(([id, , edge]) => [id, edge])).toEqual([
+    ["report", "top"],
+    ["report", "top"],
+  ]);
+  holdRow.mockClear();
   const find = createFindViewport({
     getRoot: () => container,
     getBindings: () => ({

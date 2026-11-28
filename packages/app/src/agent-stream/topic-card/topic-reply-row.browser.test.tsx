@@ -85,7 +85,7 @@ it("quotes only the selected text in its own reply body and falls back to the re
   });
 });
 
-function silentReport(text: string): TopicReplyItem {
+function silentReport(text: string): Extract<TopicReplyItem, { kind: "thread_entry" }> {
   return {
     kind: "thread_entry",
     id: "silent",
@@ -114,11 +114,14 @@ function silentReport(text: string): TopicReplyItem {
 it("renders a long silent report as plain preview and restores complete Markdown on expansion", async () => {
   const copy = "**Short conclusion**\n\n" + "Detail ".repeat(45) + "\n\n**Final evidence**";
   const reply = silentReport(copy);
-  const view = render(
-    <QueryClientProvider client={new QueryClient()}>
-      <TopicReplyRow reply={reply} onOpenAgentBeside={vi.fn()} onConvertToTodo={vi.fn()} />
-    </QueryClientProvider>,
+  const queryClient = new QueryClient();
+  const onOpenAgentBeside = vi.fn();
+  const tree = (item: typeof reply) => (
+    <QueryClientProvider client={queryClient}>
+      <TopicReplyRow reply={item} onOpenAgentBeside={onOpenAgentBeside} />
+    </QueryClientProvider>
   );
+  const view = render(tree(reply));
   const row = within(view.getByTestId("topic-reply-thread-silent"));
   expect(row.getByText(/^Short conclusion Detail/).textContent?.length).toBeLessThanOrEqual(260);
   expect(row.queryByText("Final evidence")).toBeNull();
@@ -126,4 +129,19 @@ it("renders a long silent report as plain preview and restores complete Markdown
 
   fireEvent.click(row.getByTestId("topic-reply-expand-silent"));
   expect(await row.findByText("Final evidence", { selector: "strong" })).toBeTruthy();
+  view.rerender(
+    tree({
+      ...reply,
+      entry: {
+        ...reply.entry,
+        reportSummary: [{ text: "Final evidence", evidence: "**Final evidence**" }],
+      },
+    }),
+  );
+  expect(view.getAllByTestId("topic-reply-thread-silent")).toHaveLength(1);
+  expect(row.getByText("Final evidence", { selector: "strong" })).toBeTruthy();
+  const highlights = within(row.getByTestId("report-highlights"));
+  expect(highlights.queryByText("**Final evidence**")).toBeNull();
+  fireEvent.click(highlights.getByRole("button", { name: "Show evidence" }));
+  expect(highlights.getByText("**Final evidence**")).toBeTruthy();
 });

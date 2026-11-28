@@ -6,6 +6,23 @@ import { pluginSettings } from "./plugin-settings";
 
 export const ru: TranslationResources = {
   topicWorkbench: topicWorkbench["ru"],
+  mainControlAuxiliary: {
+    model: "Идентификатор модели API OpenAI",
+    modelHint:
+      "Введите точный идентификатор модели и задайте OPENAI_API_KEY в окружении службы хоста.",
+    clearModel: "Сбросить модель",
+    fastRoute: "Предлагать получателя",
+    fastRouteHint:
+      "Текст неотправленного черновика передаётся выбранной модели для подбора получателя.",
+    reportSummary: "Создавать сводки отчётов",
+    reportSummaryHint:
+      "Исходный отчёт дочернего агента передаётся выбранной модели для составления сводки.",
+    saveError: "Не удалось сохранить настройки вспомогательной модели.",
+    dismissRecommendation: "Закрыть рекомендации",
+    highlights: "Основные пункты отчёта",
+    showEvidence: "Показать цитату",
+    hideEvidence: "Скрыть цитату",
+  },
   mainControlAutopilot: {
     unsupported: "Текущий провайдер или режим не поддерживает автоматическое продолжение.",
     retryPause: "Повторить паузу",

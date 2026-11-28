@@ -1,3 +1,4 @@
+import { MainControlAuxiliaryModelCard } from "./main-control-auxiliary-model-card";
 import {
   ArrowDown,
   ArrowUp,
@@ -303,6 +304,7 @@ export function HostAgentsPage({ serverId }: { serverId: string }) {
           <PaseoToolsCard serverId={serverId} />
           <BrowserToolsOptInCard serverId={serverId} />
           <HostSystemPromptCards key={serverId} serverId={serverId} />
+          <MainControlAuxiliaryModelCard serverId={serverId} />
           <RestartRecoveryCard serverId={serverId} />
           <IdleRuntimeCleanupCard serverId={serverId} />
         </SettingsSection>

@@ -52,6 +52,14 @@ export async function resolveTopicRoute(
   return result;
 }
 
+function sameResolvedRecipient(previous: ResolvedTopicRoute, current: ResolvedTopicRoute) {
+  return (
+    previous.delegationId === current.delegationId &&
+    previous.recipient.targetAgentId === current.recipient.targetAgentId &&
+    previous.recipient.targetServerId === current.recipient.targetServerId
+  );
+}
+
 export async function queueVerifiedTopicInput(
   client: Pick<
     DaemonClient,
@@ -62,15 +70,15 @@ export async function queueVerifiedTopicInput(
   explicitDelegationId?: string,
   authority?: AbortSignal,
   expectedTurn?: TopicControlTurn,
+  canWrite?: () => boolean,
 ) {
   const route = await resolveTopicRoute(client, shownRoute.scope, "queue", explicitDelegationId);
   if (
     authority?.aborted ||
+    canWrite?.() === false ||
     !route ||
     (expectedTurn && (!route.turn || !sameTopicTurn(expectedTurn, route.turn))) ||
-    route.delegationId !== shownRoute.delegationId ||
-    route.recipient.targetAgentId !== shownRoute.recipient.targetAgentId ||
-    route.recipient.targetServerId !== shownRoute.recipient.targetServerId
+    !sameResolvedRecipient(shownRoute, route)
   )
     throw new Error(i18n.t("topicWorkbench.control.targetChanged"));
   const { result } = await client

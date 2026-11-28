@@ -1,3 +1,4 @@
+import type { AgentMessage } from "@getpaseo/protocol/agent-message";
 import type { TopicControlView } from "@getpaseo/protocol/topic-control";
 import type { MessageImageAttachment } from "@getpaseo/protocol/agent-types";
 import type {
@@ -93,6 +94,7 @@ export type TopicReplyItem =
       senderServerId?: string;
       senderTitle: string;
       reportMessageId?: string;
+      reportSummary?: AgentMessage["reportSummary"];
       status: AgentSourceStatus;
       text: string;
       taskId?: string;
@@ -1603,6 +1605,7 @@ function updateTopicReportSender(
 }
 
 interface TopicReport {
+  reportSummary?: AgentMessage["reportSummary"];
   sender?: NonNullable<ReturnType<typeof getAgentMessage>>["sender"];
   text: string;
   status: AgentSourceStatus;
@@ -1610,11 +1613,17 @@ interface TopicReport {
   messageId?: string;
 }
 
+function readProjectedReportSource(item: StreamItem) {
+  const group = getAgentSourcePresentation(item)?.group;
+  return group?.sourcesByItemId?.get(item.id) ?? group?.sources[0];
+}
+
 function readTopicReport(item: StreamItem): TopicReport | undefined {
   const message = getAgentMessage(item);
   if (message) {
     return {
       sender: message.sender,
+      reportSummary: message.reportSummary,
       text: message.text,
       status: resolveAgentSourceStatus(message),
       hint: {
@@ -1626,9 +1635,10 @@ function readTopicReport(item: StreamItem): TopicReport | undefined {
     };
   }
   if (item.kind === "user_message" && !isRealHumanPrompt(item)) {
-    const source = getAgentSourcePresentation(item)?.group.sources[0];
+    const source = readProjectedReportSource(item);
     return {
       sender: item.sender ?? source?.sender,
+      reportSummary: source?.reportSummary,
       text: item.text,
       status: source?.status ?? "completed",
       hint: {
@@ -1774,6 +1784,7 @@ function ingestTopicReport(
     senderServerId: report.sender?.serverId,
     senderTitle,
     reportMessageId,
+    ...(report.reportSummary?.length ? { reportSummary: report.reportSummary } : {}),
     status: report.status,
     text: report.text,
     taskId: report.hint.taskId,

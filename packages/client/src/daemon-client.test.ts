@@ -1,3 +1,4 @@
+import { classifyMainControlRouteDraft } from "./main-control-route-draft.js";
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, expectTypeOf, test, vi } from "vitest";
 import { z } from "zod";
@@ -143,6 +144,106 @@ function wrapSessionMessage(message: unknown): string {
     message,
   });
 }
+
+test("classifies staged route drafts without treating ambiguous addresses as delivery", () => {
+  const build = { kind: "topic", id: "task:build" } as const;
+  const agent = { kind: "agent", id: "reviewer-1" } as const;
+  const directory = [
+    { title: "Build checks", target: build },
+    { title: "Reviewer", target: agent },
+  ];
+  expect(classifyMainControlRouteDraft(["resume work", "review the changes"], directory)).toEqual({
+    kind: "unresolved",
+  });
+  expect(classifyMainControlRouteDraft(["@主控 resume"], directory, true)).toEqual({
+    kind: "main",
+  });
+  expect(
+    classifyMainControlRouteDraft(["@Build checks resume", "@task:build review"], directory),
+  ).toEqual({ kind: "target", target: build });
+  expect(classifyMainControlRouteDraft(["@reviewer-1 take this"], directory, true)).toEqual({
+    kind: "target",
+    target: agent,
+  });
+  for (const parts of [
+    ["@Build checks", "@Reviewer review"],
+    ["@Reviewer do this", "ordinary text"],
+    ["ordinary text", "/resume"],
+    ["ordinary text", "status?"],
+    ["@missing do this"],
+    ["@main:@Reviewer inspect"],
+    ["please read @Reviewer"],
+  ])
+    expect(classifyMainControlRouteDraft(parts, directory)).toEqual({ kind: "deterministic" });
+  expect(classifyMainControlRouteDraft(["@Reviewer review"], directory, true)).toEqual({
+    kind: "deterministic",
+  });
+  expect(
+    classifyMainControlRouteDraft(
+      ["@Reviewer review"],
+      [...directory, { title: "Reviewer", target: build }],
+    ),
+  ).toEqual({ kind: "deterministic" });
+  for (const filename of ["report.md", "notes/readme", "Makefile"]) {
+    expect(
+      classifyMainControlRouteDraft([`@${filename} review`], [{ title: filename, target: agent }]),
+    ).toEqual({ kind: "deterministic" });
+  }
+});
+
+test("Main Control recommendation correlates both the request and the draft and sends cancellation", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "main-control-route",
+    transportFactory: () => mock.transport,
+  });
+  try {
+    const connecting = client.connect();
+    mock.triggerOpen({ features: { mainControlAuxiliaryModel: true } });
+    await connecting;
+    const draft = {
+      workspaceId: "workspace",
+      mainAgentId: "main",
+      draftVersion: "draft-1",
+      text: "Resume build work",
+      parts: ["Resume build work"],
+    };
+    const controller = new AbortController();
+    const pending = client.recommendMainControlRoute(draft, { signal: controller.signal });
+    const aborted = expect(pending).rejects.toThrow();
+    const first = JSON.parse(assertStr(mock.sent[0])).message;
+    expect(first).toMatchObject({
+      ...draft,
+      type: "workspace.main_control.recommend_route.request",
+    });
+    controller.abort();
+    await aborted;
+    expect(JSON.parse(assertStr(mock.sent[1])).message).toEqual({
+      type: "workspace.main_control.recommend_route.cancel",
+      requestId: first.requestId,
+    });
+    const latest = client.recommendMainControlRoute({ ...draft, draftVersion: "draft-2" });
+    const { requestId } = JSON.parse(assertStr(mock.sent[2])).message;
+    const emit = (id: string, draftVersion: string) =>
+      mock.triggerMessage(
+        wrapSessionMessage({
+          type: "workspace.main_control.recommend_route.response",
+          payload: { requestId: id, draftVersion, recommendations: [] },
+        }),
+      );
+    emit(first.requestId, "draft-2");
+    emit(requestId, "draft-1");
+    emit(requestId, "draft-2");
+    await expect(latest).resolves.toEqual({
+      requestId,
+      draftVersion: "draft-2",
+      recommendations: [],
+    });
+  } finally {
+    await client.close();
+  }
+});
 
 test.each([
   ["locateCustomProviderCli", "locate", { status: "ok", path: "/bin/my-cli" }],
@@ -2205,6 +2306,7 @@ test("advertises client capabilities in hello", async () => {
       workspace_topic_control_v1: true,
       workspace_topic_read_state: true,
       workspace_todos: true,
+      main_control_autopilot: true,
       workspace_butler_v1: true,
       hello_rejection: true,
       background_agents: true,

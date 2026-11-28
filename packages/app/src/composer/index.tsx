@@ -1,4 +1,12 @@
 import {
+  MainControlRouteRecommendations,
+  toRouteDraftPart,
+  useMainControlRoutePreview,
+  type MainControlRouteScope,
+  type MainControlRouteDelivery,
+  type MainControlRouteTarget,
+} from "./main-control-route";
+import {
   assertTopicDecisionAttachments,
   beginTopicComposerDraftSubmit,
   isTopicComposerDraftSubmitting,
@@ -117,6 +125,7 @@ import {
   pickAndPersistImages,
   queueComposerMessage,
   removeComposerAttachmentAtIndex,
+  resolveQuotedTopicRoutingTarget,
   sendQueuedComposerMessageNow,
   toggleForgeAttachmentFromPicker,
   uploadFileAttachments,
@@ -168,7 +177,12 @@ import {
   useBurstSubmissionLocks,
   useBurstSubmissionErrors,
 } from "@/composer/submit";
-import { useBurstDraft, type BurstInput } from "@/composer/burst/model";
+import {
+  isCurrentBurstSelection,
+  useBurstDraft,
+  type BurstInput,
+  type BurstSegment,
+} from "@/composer/burst/model";
 import { BurstToggle, BurstTray } from "@/composer/burst/tray";
 import { ComposerRecall } from "@/composer/recall";
 import { createMessageSubmissionWriter } from "@/composer/submission/writer";
@@ -177,6 +191,11 @@ import { usePaneHost } from "@/panels/pane-context";
 import { OverlayDismissalScope, useDismissOverlays } from "@/components/ui/overlay-dismissal";
 import type { PaneHost } from "@/panels/panel-manifest";
 import { useAppSettings } from "@/hooks/use-settings";
+import {
+  APP_SETTINGS_QUERY_KEY,
+  normalizeAppSettings,
+  type AppSettings,
+} from "@/hooks/use-settings/storage";
 import { RenderProfile } from "@/utils/render-profiler";
 import { AfterPaintPublication } from "@/composer/after-paint-publication";
 import { isWeb, isNative } from "@/constants/platform";
@@ -1020,6 +1039,7 @@ function GithubPickerOption({
 }
 
 interface ComposerProps {
+  mainControlRoute?: MainControlRouteScope;
   agentId: string;
   serverId: string;
   workspaceId?: string | null;
@@ -1137,6 +1157,7 @@ function useHostTopicQueue(
 }
 
 const EMPTY_ARRAY: readonly QueuedMessage[] = [];
+const NO_ROUTE_SEGMENTS: BurstSegment<ComposerAttachment>[] = [];
 const StableMessageInput = memo(MessageInput);
 
 interface ComposerAutocompleteHandle {
@@ -1485,12 +1506,38 @@ function changeAttachmentWork(draftKey: string, delta: number) {
   }, true);
 }
 
+function resolveDeliveryTurn(
+  behavior: "steer" | "interrupt",
+  session: Parameters<typeof selectAgentTurnPresentation>[0],
+  agentId: string,
+) {
+  return behavior === "steer"
+    ? (selectAgentTurnPresentation(session, agentId).turnId ?? undefined)
+    : undefined;
+}
+
+function assertRouteWritable(delivery: MainControlRouteDelivery | undefined, message: string) {
+  if (delivery && !delivery.canWrite()) throw new Error(message);
+}
+
+function getComposerDeliveryBehavior(
+  delivery: MainControlRouteDelivery | undefined,
+  cached: AppSettings | undefined,
+  sendBehavior: AppSettings["sendBehavior"],
+) {
+  const behavior = delivery ? normalizeAppSettings(cached).sendBehavior : sendBehavior;
+  return behavior === "steer" || (delivery && behavior === "queue") ? "steer" : "interrupt";
+}
+
+type ComposerBurstPayload = ReturnType<typeof buildComposerBurstPayload<ComposerAttachment>>;
+
 // oxlint-disable-next-line complexity
 function ComposerContentImpl({
   agentId,
   serverId,
   workspaceId,
   onSubmitMessage,
+  mainControlRoute,
   supportsBurstSubmission = false,
   resolveBurstTopicDelivery,
   topicDraftKey,
@@ -1633,12 +1680,14 @@ function ComposerContentImpl({
     () => isHandoffInputLocked(serverId, agentId),
     [serverId, agentId],
   );
+  const routePreviewRef = useRef<ReturnType<typeof useMainControlRoutePreview> | null>(null);
   const setUserInput = useCallback<ComposerContentProps["onChangeText"]>(
     (text) => {
       if (!isHandoffLocked() && !useBurstSubmissionLocks.getState().has(burstLockScope)) {
         if (burstEnabled && !text.trim() && attachments.length === 0) {
           forgetBurstTail(burstDraftKey);
         }
+        routePreviewRef.current?.dismiss();
         onChangeText(text);
       }
     },
@@ -2061,6 +2110,7 @@ function ComposerContentImpl({
     agentIdRef.current = agentId;
   }, [agentId]);
 
+  const queryClient = useQueryClient();
   const submitMessage = useCallback(
     async (
       text: string,
@@ -2068,6 +2118,7 @@ function ComposerContentImpl({
       useOverride = true,
       clientMessageId?: string,
       burstTopic?: MessagePayload["burstTopic"],
+      delivery?: MainControlRouteDelivery,
     ) => {
       if (!clientMessageId) onMessageSent?.();
       if (useOverride && onSubmitMessage) {
@@ -2083,11 +2134,18 @@ function ComposerContentImpl({
           throw new Error(t("workspace.terminal.hostDisconnected"));
         }
         const session = useSessionStore.getState().sessions[serverId];
-        const activeTurnBehavior = appSettings.sendBehavior === "steer" ? "steer" : "interrupt";
+        const recipientAgentId = delivery?.target.id ?? agentId;
+        const routeChanged = t("topicWorkbench.control.targetChanged");
+        assertRouteWritable(delivery, routeChanged);
+        const activeTurnBehavior = getComposerDeliveryBehavior(
+          delivery,
+          queryClient.getQueryData<AppSettings>(APP_SETTINGS_QUERY_KEY),
+          appSettings.sendBehavior,
+        );
         await dispatchComposerAgentMessage({
           client,
-          agentId,
-          provider: session?.agents.get(agentId)?.provider,
+          agentId: recipientAgentId,
+          provider: session?.agents.get(recipientAgentId)?.provider,
           ...(supportsSnapshot ? { providerSnapshot: { client, serverId, cwd } } : {}),
           text,
           attachments: submitAttachments,
@@ -2095,28 +2153,30 @@ function ComposerContentImpl({
             supportsForgeAttachments: supportsForgeSearch,
           }),
           encodeImages: clientMessageId
-            ? (images) => encodeImages(images, t("composer.errors.failedToSend"))
+            ? async (images) => {
+                const encoded = await encodeImages(images, t("composer.errors.failedToSend"));
+                assertRouteWritable(delivery, routeChanged);
+                return encoded;
+              }
             : encodeImages,
           submission: createMessageSubmissionWriter(serverId),
           clientMessageId,
           activeTurnBehavior,
-          activeTurnId:
-            activeTurnBehavior === "steer"
-              ? (selectAgentTurnPresentation(session, agentId).turnId ?? undefined)
-              : undefined,
+          activeTurnId: resolveDeliveryTurn(activeTurnBehavior, session, recipientAgentId),
         });
-        onAttentionPromptSend?.();
+        if (!delivery) onAttentionPromptSend?.();
       }
       if (clientMessageId) onMessageSent?.();
     },
     [
       agentId,
-      appSettings.sendBehavior,
+      appSettings,
       client,
       cwd,
       onAttentionPromptSend,
       onMessageSent,
       onSubmitMessage,
+      queryClient,
       serverId,
       supportsForgeSearch,
       supportsSnapshot,
@@ -2328,7 +2388,6 @@ function ComposerContentImpl({
     ],
   );
 
-  const queryClient = useQueryClient();
   const isForgePendingForText = useCallback(
     (text: string) => {
       if (forgeAutoAttachRef.current?.isResolving) return true;
@@ -2370,6 +2429,114 @@ function ComposerContentImpl({
       Boolean(topicQueue && isTopicComposerDraftSubmitting(topicQueue.draftKey)),
     [burstBlocked, burstLockScope, hasPendingAttachmentWork, isHandoffLocked, topicQueue],
   );
+
+  const routeSegments = usesBurstSend ? burstSegments : NO_ROUTE_SEGMENTS;
+  const routeModelKey = mainControlRoute?.modelKey;
+  const scopeCanRequest = mainControlRoute?.canRequest;
+  const routeContextKey = mainControlRoute?.contextKey;
+  const routePrefsKey = JSON.stringify([
+    appSettings.sendBehavior,
+    appSettings.burstDraftEnabled,
+    supportsForgeSearch,
+  ]);
+  const prefsAreCurrent = useCallback(() => {
+    const current = normalizeAppSettings(
+      queryClient.getQueryData<AppSettings>(APP_SETTINGS_QUERY_KEY),
+    );
+    const features = useSessionStore.getState().sessions[serverId]?.serverInfo?.features;
+    return (
+      routePrefsKey ===
+      JSON.stringify([
+        current.sendBehavior,
+        current.burstDraftEnabled,
+        features?.forgeSearch === true,
+      ])
+    );
+  }, [queryClient, routePrefsKey, serverId]);
+  const canRequestRoute = useCallback(
+    () => Boolean(scopeCanRequest?.() && prefsAreCurrent()),
+    [prefsAreCurrent, scopeCanRequest],
+  );
+  const explicitRouteTarget = Boolean(
+    replyContext ||
+    burstDestination ||
+    resolveQuotedTopicRoutingTarget({
+      attachments: [...routeSegments.flatMap((part) => part.attachments), ...selectedAttachments],
+    }),
+  );
+  const previewDraft = useMemo(() => {
+    if (
+      !(
+        routeModelKey &&
+        routeContextKey !== undefined &&
+        !burstLocked &&
+        client &&
+        isConnected &&
+        isActiveComposer &&
+        workspaceId &&
+        !isFullscreen &&
+        !readOnly &&
+        !hasAttachmentWork &&
+        !handoffInputLocked &&
+        !explicitRouteTarget
+      )
+    )
+      return null;
+    const readOwnAttachments = () => {
+      const items = useDraftStore.getState().drafts[burstDraftKey]?.input.attachments;
+      return items?.length ? items : undefined;
+    };
+    const ownAttachments = readOwnAttachments();
+    const currentWorkspace = useWorkspaceAttachmentsStore.getState().attachmentsByScope;
+    const isCurrent = () => {
+      const latest = useWorkspaceAttachmentsStore.getState().attachmentsByScope;
+      return (
+        canRequestRoute() &&
+        isActiveComposerRef.current &&
+        !hasPendingAttachmentWork() &&
+        (!usesBurstSend || isCurrentBurstSelection(burstScope, burstDestination, routeSegments)) &&
+        readOwnAttachments() === ownAttachments &&
+        attachmentScopeKeys.every((scope) => currentWorkspace[scope] === latest[scope])
+      );
+    };
+    return {
+      client,
+      workspaceId,
+      mainAgentId: agentId,
+      stage: routeSegments,
+      attachments: selectedAttachments,
+      canRequest: isCurrent,
+      modelKey: routeModelKey,
+      contextKey: routeContextKey,
+    };
+  }, [
+    agentId,
+    attachmentScopeKeys,
+    burstDestination,
+    burstDraftKey,
+    burstLocked,
+    burstScope,
+    canRequestRoute,
+    client,
+    explicitRouteTarget,
+    handoffInputLocked,
+    hasAttachmentWork,
+    hasPendingAttachmentWork,
+    isActiveComposer,
+    isConnected,
+    isFullscreen,
+    readOnly,
+    routeContextKey,
+    routeModelKey,
+    routeSegments,
+    selectedAttachments,
+    usesBurstSend,
+    workspaceId,
+  ]);
+  const routePreview = useMainControlRoutePreview(previewDraft, textSource);
+  useLayoutEffect(() => {
+    routePreviewRef.current = routePreview;
+  }, [routePreview]);
 
   const rejectBurstTarget = useCallback(() => {
     setBurstSubmissionError(burstScope, t("topicWorkbench.control.targetChanged"));
@@ -2420,11 +2587,83 @@ function ComposerContentImpl({
     ],
   );
 
+  const runBurstSubmission = useCallback(
+    async ({
+      tail,
+      segments,
+      group,
+      target,
+      payload,
+      deliver,
+    }: {
+      tail: BurstInput<ComposerAttachment>;
+      segments: BurstSegment<ComposerAttachment>[];
+      group: string | null;
+      target: unknown;
+      payload: ComposerBurstPayload;
+      deliver: (messageId: string) => Promise<void>;
+    }) => {
+      if (payload.count === 0) return;
+      const release = beginComposerBurst({
+        serverId,
+        agentId,
+        lockScope: burstLockScope,
+        topicQueueKey: topicQueue?.draftKey,
+      });
+      if (!release) return;
+      setBurstSubmissionError(burstScope);
+      setSendError(null);
+      try {
+        const receipt = captureBurstTail({
+          draftKey: burstDraftKey,
+          text: tail.text,
+          attachmentScopeKeys,
+        });
+        const groupId = group ?? burstTailGroupId(burstDraftKey, receipt.revision);
+        const id = rememberBurstSubmission(
+          groupId,
+          [serverId, workspaceId, agentId, target],
+          payload,
+        );
+        if (blurOnSubmit) messageInputRef.current?.blur();
+        await deliver(id);
+        if (group && !resetBurstIfCurrent(burstDestination, group, segments)) return;
+        if (!group) forgetBurstTail(burstDraftKey, groupId);
+        receipt.accept(clearDraft, () =>
+          clearSentAttachments([...segments, tail].flatMap((part) => part.attachments)),
+        );
+      } catch (error) {
+        setBurstSubmissionError(
+          burstScope,
+          error instanceof Error ? error.message : t("composer.errors.failedToSend"),
+        );
+      } finally {
+        release();
+      }
+    },
+    [
+      agentId,
+      attachmentScopeKeys,
+      blurOnSubmit,
+      burstDestination,
+      burstDraftKey,
+      burstLockScope,
+      burstScope,
+      clearDraft,
+      clearSentAttachments,
+      resetBurstIfCurrent,
+      serverId,
+      t,
+      topicQueue,
+      workspaceId,
+    ],
+  );
+
   const handleSubmitBurst = useCallback(
-    async (tail: BurstInput<ComposerAttachment>) => {
+    (tail: BurstInput<ComposerAttachment>) => {
       if (isBurstBlocked()) return;
-      const withTail = Boolean(tail.text.trim() || tail.attachments.length);
-      const parts = withTail ? [...burstSegments, tail] : burstSegments;
+      const parts =
+        tail.text.trim() || tail.attachments.length ? [...burstSegments, tail] : burstSegments;
       const delivery = resolveBurstGroupDelivery({
         parts,
         destination: burstGroupId ? burstDestination : undefined,
@@ -2442,78 +2681,33 @@ function ComposerContentImpl({
         profile: delivery?.attachmentProfile,
         quoteFormat: delivery ? "blockquote" : undefined,
       });
-      if (payload.count === 0) return;
-
-      const release = beginComposerBurst({
-        serverId,
-        agentId,
-        lockScope: burstLockScope,
-        topicQueueKey: topicQueue?.draftKey,
+      return runBurstSubmission({
+        tail,
+        segments: burstSegments,
+        group: burstGroupId,
+        target: delivery?.scope,
+        payload,
+        deliver: (id) =>
+          submitMessage(
+            payload.text,
+            payload.attachments,
+            !resolveBurstTopicDelivery || Boolean(delivery),
+            id,
+            delivery ? { delivery, parts, quotesInlined: payload.count > 1 } : undefined,
+          ),
       });
-      if (!release) return;
-      setBurstSubmissionError(burstScope);
-      setSendError(null);
-      try {
-        const receipt = captureBurstTail({
-          draftKey: burstDraftKey,
-          text: tail.text,
-          attachmentScopeKeys,
-        });
-        const groupId = burstGroupId ?? burstTailGroupId(burstDraftKey, receipt.revision);
-        const id = rememberBurstSubmission(
-          groupId,
-          [serverId, workspaceId, agentId, delivery?.scope],
-          payload,
-        );
-        if (blurOnSubmit) messageInputRef.current?.blur();
-        const accept = () => {
-          if (burstGroupId && !resetBurstIfCurrent(burstDestination, burstGroupId, burstSegments)) {
-            return;
-          }
-          if (!burstGroupId) forgetBurstTail(burstDraftKey, groupId);
-          receipt.accept(clearDraft, () =>
-            clearSentAttachments(parts.flatMap((part) => part.attachments)),
-          );
-        };
-        await submitMessage(
-          payload.text,
-          payload.attachments,
-          !resolveBurstTopicDelivery || Boolean(delivery),
-          id,
-          delivery ? { delivery, parts, quotesInlined: payload.count > 1 } : undefined,
-        );
-        accept();
-      } catch (error) {
-        setBurstSubmissionError(
-          burstScope,
-          error instanceof Error ? error.message : t("composer.errors.failedToSend"),
-        );
-      } finally {
-        release();
-      }
     },
     [
-      agentId,
-      attachmentScopeKeys,
-      blurOnSubmit,
       burstDestination,
-      burstDraftKey,
       burstGroupId,
-      burstLockScope,
-      burstScope,
       burstSegments,
-      clearDraft,
-      clearSentAttachments,
       isBurstBlocked,
       rejectBurstTarget,
-      resetBurstIfCurrent,
       resolveBurstTopicDelivery,
-      serverId,
+      runBurstSubmission,
       submitMessage,
       supportsForgeSearch,
-      t,
       topicQueue,
-      workspaceId,
     ],
   );
   const handleToggleBurst = useCallback(
@@ -2579,10 +2773,156 @@ function ComposerContentImpl({
     [burstEnabled, burstSegments.length, handleStageBurst, isCompactLayout, usesBurstSend],
   );
 
+  const sendRoutedDraft = useCallback(
+    (
+      delivery: MainControlRouteDelivery,
+      tail: BurstInput<ComposerAttachment>,
+      guard: () => boolean,
+      queueRequested = false,
+    ) => {
+      const canWrite = () => delivery.canWrite() && guard();
+      const payload = buildComposerBurstPayload(routeSegments, tail, {
+        format: resolveComposerAttachmentSubmitFormat({
+          supportsForgeAttachments: supportsForgeSearch,
+        }),
+        profile: delivery.attachmentProfile,
+        quoteFormat: delivery.target.kind === "topic" ? "blockquote" : undefined,
+      });
+      void runBurstSubmission({
+        tail,
+        segments: routeSegments,
+        group: usesBurstSend ? burstGroupId : null,
+        target: delivery.key,
+        payload,
+        deliver: async (clientMessageId) => {
+          if (!canWrite()) throw new Error(t("topicWorkbench.control.targetChanged"));
+          if (delivery.submit) {
+            await delivery.submit(
+              { text: payload.text, attachments: payload.attachments, cwd, clientMessageId },
+              payload.count > 1,
+              canWrite,
+            );
+            onMessageSent?.();
+          } else {
+            const session = useSessionStore.getState().sessions[serverId];
+            const { sendBehavior } = normalizeAppSettings(
+              queryClient.getQueryData<AppSettings>(APP_SETTINGS_QUERY_KEY),
+            );
+            const recipientId = delivery.target.id;
+            const recipientActive = selectAgentTurnPresentation(session, recipientId).isActive;
+            const recipientQueue = queueWriter.read(recipientId);
+            if (
+              queueRequested ||
+              (sendBehavior === "queue" && (recipientActive || recipientQueue.length))
+            ) {
+              if (!session) throw new Error(t("workspace.terminal.hostDisconnected"));
+              const { queued } = queueComposerMessage({
+                agentId: recipientId,
+                text: payload.text,
+                attachments: payload.attachments,
+                queue: queueWriter,
+              });
+              if (!queued) throw new Error(t("composer.errors.failedToSend"));
+              if (!recipientActive)
+                getHostRuntimeStore().drainQueuedAgentMessage(serverId, recipientId);
+              return;
+            }
+            await submitMessage(
+              payload.text,
+              payload.attachments,
+              false,
+              clientMessageId,
+              undefined,
+              { ...delivery, canWrite },
+            );
+          }
+        },
+      });
+    },
+    [
+      burstGroupId,
+      cwd,
+      onMessageSent,
+      queryClient,
+      queueWriter,
+      routeSegments,
+      runBurstSubmission,
+      serverId,
+      submitMessage,
+      supportsForgeSearch,
+      t,
+      usesBurstSend,
+    ],
+  );
+
+  const tryExplicitRoute = useCallback(
+    (tail: BurstInput<ComposerAttachment>, queueRequested = false) => {
+      if (!mainControlRoute || explicitRouteTarget || !isActiveComposerRef.current) return false;
+      const parts = [...routeSegments, tail];
+      const route = mainControlRoute.classify(
+        parts.map(toRouteDraftPart),
+        parts.some((part) => part.attachments.length > 0),
+      );
+      if (route.kind !== "target") return false;
+      const delivery = mainControlRoute.resolveTarget(route.target);
+      if (!delivery || !prefsAreCurrent()) {
+        rejectBurstTarget();
+        return true;
+      }
+      sendRoutedDraft(delivery, tail, prefsAreCurrent, queueRequested);
+      return true;
+    },
+    [
+      explicitRouteTarget,
+      mainControlRoute,
+      prefsAreCurrent,
+      rejectBurstTarget,
+      routeSegments,
+      sendRoutedDraft,
+    ],
+  );
+
+  const handleRecommendedRoute = useCallback(
+    (target: MainControlRouteTarget) => {
+      if (explicitRouteTarget || isBurstBlocked() || !canRequestRoute()) return;
+      const delivery = mainControlRoute?.resolveTarget(target);
+      if (!delivery) return;
+      const text = textSource.getSnapshot();
+      if (isForgePendingForText(text)) return;
+      const outgoingAttachments = buildOutgoingAttachments(attachments);
+      if (getSendBlockReason(text, outgoingAttachments.length > 0)) return;
+      if (
+        resolveQuotedTopicRoutingTarget({
+          attachments: [
+            ...routeSegments.flatMap((part) => part.attachments),
+            ...outgoingAttachments,
+          ],
+        })
+      )
+        return;
+      if (!routePreviewRef.current?.consume(target)) return;
+      sendRoutedDraft(delivery, { text, attachments: outgoingAttachments }, canRequestRoute);
+    },
+    [
+      attachments,
+      buildOutgoingAttachments,
+      canRequestRoute,
+      explicitRouteTarget,
+      getSendBlockReason,
+      isBurstBlocked,
+      isForgePendingForText,
+      mainControlRoute,
+      routeSegments,
+      sendRoutedDraft,
+      textSource,
+    ],
+  );
+
   const handleSubmit = useCallback(
     (payload: MessagePayload) => {
+      routePreviewRef.current?.dismiss();
       if (isHandoffLocked() || hasPendingAttachmentWork()) return;
-      if (usesBurstSend && isBurstBlocked()) return;
+      if ((usesBurstSend || mainControlRoute) && isBurstBlocked()) return;
       if (
         (waitForForgeAutoAttachOnSubmit || usesBurstSend) &&
         isForgePendingForText(payload.text)
@@ -2593,6 +2933,7 @@ function ComposerContentImpl({
       if (getSendBlockReason(payload.text, outgoingAttachments.length > 0)) return;
       if (handleSubmittedCommand(payload.text, outgoingAttachments)) return;
       if (rejectQuotedSlashCommand(payload.text, outgoingAttachments)) return;
+      if (tryExplicitRoute({ text: payload.text, attachments: outgoingAttachments })) return;
       if (usesBurstSend) {
         void handleSubmitBurst({ text: payload.text, attachments: outgoingAttachments });
         return;
@@ -2611,8 +2952,10 @@ function ComposerContentImpl({
       isBurstBlocked,
       isForgePendingForText,
       isHandoffLocked,
+      mainControlRoute,
       rejectQuotedSlashCommand,
       sendMessageWithContent,
+      tryExplicitRoute,
       usesBurstSend,
       waitForForgeAutoAttachOnSubmit,
     ],
@@ -2936,10 +3279,15 @@ function ComposerContentImpl({
 
   const handleQueue = useCallback(
     (payload: MessagePayload) => {
+      routePreviewRef.current?.dismiss();
       if (isHandoffLocked() || hasPendingAttachmentWork()) return false;
+      if (mainControlRoute && isBurstBlocked()) return false;
       const outgoingAttachments = buildOutgoingAttachments(attachments);
       if (handleSubmittedCommand(payload.text, outgoingAttachments)) return true;
       if (rejectQuotedSlashCommand(payload.text, outgoingAttachments)) return false;
+      if (tryExplicitRoute({ text: payload.text, attachments: outgoingAttachments }, true)) {
+        return false;
+      }
       return queueMessage(payload.text, outgoingAttachments);
     },
     [
@@ -2947,9 +3295,12 @@ function ComposerContentImpl({
       buildOutgoingAttachments,
       handleSubmittedCommand,
       hasPendingAttachmentWork,
+      isBurstBlocked,
       isHandoffLocked,
+      mainControlRoute,
       queueMessage,
       rejectQuotedSlashCommand,
+      tryExplicitRoute,
     ],
   );
 
@@ -3434,6 +3785,15 @@ function ComposerContentImpl({
             ) : null}
             {isFullscreen ? null : queueList}
             {!isFullscreen && sendErrorNode}
+            {routePreview.preview ? (
+              <MainControlRouteRecommendations
+                recommendations={routePreview.preview.recommendations.filter(({ target }) =>
+                  mainControlRoute?.resolveTarget(target),
+                )}
+                onSelect={handleRecommendedRoute}
+                onDismiss={routePreview.dismiss}
+              />
+            ) : null}
             {!isFullscreen && burstAvailable && (
               <>
                 <BurstToggle

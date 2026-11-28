@@ -1,5 +1,22 @@
 import { workspaceTopicControlOutbound, workspaceTopicControlRequests } from "./topic-control.js";
-import { AgentMessageSchema, AgentReportStatusSchema } from "./agent-message.js";
+import {
+  MainControlAuxiliaryModelConfigSchema,
+  MainControlCancelRouteMessageSchema,
+  MainControlRecommendRouteRequestSchema,
+  MainControlRecommendRouteResponseSchema,
+} from "./main-control-auxiliary-model.js";
+export {
+  MainControlAuxiliaryModelConfigSchema,
+  type MainControlAuxiliaryModelConfig,
+  type MainControlRouteInput,
+  type MainControlRouteRecommendation,
+  type MainControlRouteResponse,
+} from "./main-control-auxiliary-model.js";
+import {
+  AgentMessageSchema,
+  AgentReportStatusSchema,
+  AgentReportSummarySchema,
+} from "./agent-message.js";
 import {
   HostsListRequestSchema,
   HostsAddRequestSchema,
@@ -257,6 +274,7 @@ export const MutableDaemonConfigSchema = z
     appendSystemPrompt: z.string().default(""),
     // COMPAT(mainControlAppendSystemPrompt): added in v0.17.0, keep optional while old daemons are supported.
     mainControlAppendSystemPrompt: z.string().optional(),
+    mainControlAuxiliaryModel: MainControlAuxiliaryModelConfigSchema.optional(),
     terminalProfiles: z.array(TerminalProfileSchema).optional(),
     agentProfiles: z.array(AgentProfileSchema).optional(),
     skills: z.object({ selection: AgentSkillSelectionSchema.optional() }).strict().optional(),
@@ -287,6 +305,7 @@ export const MutableDaemonConfigPatchSchema = z
     appendSystemPrompt: z.string().optional(),
     // COMPAT(mainControlAppendSystemPrompt): added in v0.17.0, keep optional while old daemons are supported.
     mainControlAppendSystemPrompt: z.string().optional(),
+    mainControlAuxiliaryModel: MainControlAuxiliaryModelConfigSchema.optional(),
     terminalProfiles: z.array(TerminalProfileSchema).optional(),
     agentProfiles: z.array(AgentProfileSchema).optional(),
     pluginsEnabled: z.boolean().optional(),
@@ -3256,6 +3275,7 @@ export const TopicThreadEntrySchema = z.object({
   updatedAt: z.iso.datetime(),
   origin: TopicThreadEntryOriginSchema.optional(),
   reportStatus: AgentReportStatusSchema.optional(),
+  reportSummary: AgentReportSummarySchema.optional(),
   attributedFromTopicKey: z.string().min(1).optional(),
   durableItemRequestId: z.string().min(1).optional(),
   decision: WorkspaceDurableItemDecisionSchema.optional(),
@@ -5320,6 +5340,8 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceTopicReplyRequestSchema,
   WorkspaceTopicDecideRequestSchema,
   ...workspaceTopicControlRequests,
+  MainControlRecommendRouteRequestSchema,
+  MainControlCancelRouteMessageSchema,
   WorkspaceTopicListEntriesRequestSchema,
   WorkspaceTopicReadGetStateRequestSchema,
   WorkspaceTopicReadMarkRequestSchema,
@@ -6052,6 +6074,7 @@ export const ServerInfoStatusPayloadSchema = z
         // COMPAT(mainControlAppendSystemPrompt): added in v0.17.0, keep optional while old daemons are supported.
         mainControlAppendSystemPrompt: z.boolean().optional(),
         workspaceSetupObservation: z.boolean().optional(),
+        mainControlAuxiliaryModel: z.boolean().optional(),
         workspaceSortTimes: z.boolean().optional(),
         // COMPAT(canonicalSubmittedPrompts): added in v0.2.6, remove gate after 2027-01-30.
         canonicalSubmittedPrompts: z.boolean().optional(),
@@ -10303,6 +10326,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceTasksUpdatedMessageSchema,
   WorkspaceTopicReplyResponseSchema,
   WorkspaceTopicDecideResponseSchema,
+  MainControlRecommendRouteResponseSchema,
   WorkspaceTopicListEntriesResponseSchema,
   WorkspaceTopicThreadUpdatedMessageSchema,
   ...workspaceTopicControlOutbound,

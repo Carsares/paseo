@@ -6,6 +6,20 @@ import { pluginSettings } from "./plugin-settings";
 
 export const ko: TranslationResources = {
   topicWorkbench: topicWorkbench["ko"],
+  mainControlAuxiliary: {
+    model: "OpenAI API 모델 ID",
+    modelHint: "정확한 모델 ID를 입력하고 호스트 서비스 환경에 OPENAI_API_KEY를 설정하세요.",
+    clearModel: "모델 선택 해제",
+    fastRoute: "전송 대상 추천",
+    fastRouteHint: "전송하지 않은 초안의 텍스트를 선택한 모델에 보내 전송 대상을 추천받습니다.",
+    reportSummary: "보고서 요약",
+    reportSummaryHint: "하위 에이전트의 보고서 원문을 선택한 모델에 보내 요약합니다.",
+    saveError: "보조 모델 설정을 저장할 수 없습니다.",
+    dismissRecommendation: "추천 닫기",
+    highlights: "보고서 요점",
+    showEvidence: "근거 보기",
+    hideEvidence: "근거 숨기기",
+  },
   mainControlAutopilot: {
     unsupported: "현재 제공자 또는 모드에서는 자동 진행을 사용할 수 없습니다.",
     retryPause: "일시 중지 다시 시도",

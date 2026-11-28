@@ -42,6 +42,8 @@ function reloadableConfig(
     appendSystemPrompt: daemon.appendSystemPrompt ?? "",
     mainControlAppendSystemPrompt: resolveReloadableConfig(persisted, { env: {} })
       .mainControlAppendSystemPrompt,
+    mainControlAuxiliaryModel: resolveReloadableConfig(persisted, { env: {} })
+      .mainControlAuxiliaryModel,
     terminalProfiles: daemon.terminalProfiles,
     agentProfiles: daemon.agentProfiles,
     cors: { allowedOrigins: [] },
@@ -111,6 +113,34 @@ describe("DaemonConfigStore", () => {
     for (const dir of tempDirs) {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("patches and clears the auxiliary model independently of the two feature switches", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "paseo-auxiliary-config-"));
+    tempDirs.push(dir);
+    const original: PersistedConfig = {
+      daemon: { appendSystemPrompt: "Keep this prompt" },
+      agents: { metadataGeneration: { providers: [{ provider: "claude", model: "haiku" }] } },
+    };
+    writeFileSync(path.join(dir, "config.json"), JSON.stringify(original));
+    const store = new DaemonConfigStore(dir, reloadableConfig(original));
+    await store.patch({ mainControlAuxiliaryModel: { provider: "openai", model: "small-model" } });
+    await store.patch({
+      mainControlAuxiliaryModel: { fastRouteEnabled: true, reportSummaryEnabled: true },
+    });
+    await store.patch({
+      mainControlAuxiliaryModel: { fastRouteEnabled: false, provider: "", model: "" },
+    });
+    const config = loadPersistedConfig(dir);
+    const cleared = { fastRouteEnabled: false, reportSummaryEnabled: true };
+    expect(config.daemon).toMatchObject({ ...original.daemon, mainControlAuxiliaryModel: cleared });
+    expect(config.agents).toMatchObject(original.agents!);
+    expect(toWireDaemonConfig(store.get()).mainControlAuxiliaryModel).toEqual(cleared);
+    expect(reloadableConfig(config).mainControlAuxiliaryModel).toEqual(cleared);
+    await expect(
+      store.patch({ mainControlAuxiliaryModel: { provider: "claude" } }),
+    ).rejects.toThrow();
+    expect(loadPersistedConfig(dir).daemon?.mainControlAuxiliaryModel).toEqual(cleared);
   });
 
   test("wire config preserves provider form data without exposing launch settings", async () => {

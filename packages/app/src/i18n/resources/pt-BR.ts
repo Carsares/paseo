@@ -6,6 +6,23 @@ import { pluginSettings } from "./plugin-settings";
 
 export const ptBR: TranslationResources = {
   topicWorkbench: topicWorkbench["pt-BR"],
+  mainControlAuxiliary: {
+    model: "ID do modelo da API da OpenAI",
+    modelHint:
+      "Informe o ID exato do modelo e configure OPENAI_API_KEY no ambiente do serviço do host.",
+    clearModel: "Limpar modelo",
+    fastRoute: "Sugerir destino",
+    fastRouteHint:
+      "Envia o texto do rascunho ainda não enviado ao modelo escolhido para sugerir destinos.",
+    reportSummary: "Resumir relatórios",
+    reportSummaryHint:
+      "Envia o relatório original do subagente ao modelo escolhido para resumi-lo.",
+    saveError: "Não foi possível salvar as configurações do modelo auxiliar.",
+    dismissRecommendation: "Fechar sugestões",
+    highlights: "Destaques do relatório",
+    showEvidence: "Mostrar evidência",
+    hideEvidence: "Ocultar evidência",
+  },
   mainControlAutopilot: {
     unsupported: "O provedor ou o modo atual não permite avanço automático.",
     retryPause: "Tentar pausar novamente",

@@ -6,6 +6,20 @@ import { pluginSettings } from "./plugin-settings";
 
 export const ar: TranslationResources = {
   topicWorkbench: topicWorkbench["ar"],
+  mainControlAuxiliary: {
+    model: "معرّف نموذج واجهة OpenAI API",
+    modelHint: "أدخل معرّف النموذج الدقيق واضبط OPENAI_API_KEY في بيئة خدمة المضيف.",
+    clearModel: "مسح النموذج",
+    fastRoute: "اقتراح وجهة",
+    fastRouteHint: "يرسل نص المسودة غير المرسلة إلى النموذج المحدد لاقتراح الوجهات.",
+    reportSummary: "تلخيص التقارير",
+    reportSummaryHint: "يرسل التقرير الأصلي للوكيل الفرعي إلى النموذج المحدد لتلخيصه.",
+    saveError: "تعذر حفظ إعدادات النموذج المساعد.",
+    dismissRecommendation: "إغلاق الاقتراحات",
+    highlights: "أبرز نقاط التقرير",
+    showEvidence: "عرض الاقتباس",
+    hideEvidence: "إخفاء الاقتباس",
+  },
   mainControlAutopilot: {
     unsupported: "المتابعة التلقائية غير متاحة مع المزوّد أو الوضع الحالي.",
     retryPause: "إعادة محاولة الإيقاف المؤقت",

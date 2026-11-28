@@ -1,3 +1,4 @@
+import { ReportHighlights } from "./report-highlights";
 import type { MessageImageAttachment } from "@getpaseo/protocol/agent-types";
 import {
   ReadOnlyMessageImages,
@@ -431,6 +432,7 @@ const SubagentReportRow = memo(function SubagentReportRow({
             </ToolbarButton>
           </View>
         </View>
+        <ReportHighlights points={reply.reportSummary} />
         <TopicReportBody
           bodyRef={bodyRef}
           text={reply.text}
@@ -767,6 +769,7 @@ const ThreadEntryRow = memo(function ThreadEntryRow({
             ) : null}
           </ThreadEntryActions>
         </View>
+        <ReportHighlights points={entry.reportSummary} />
         {hasMarkdownBody ? (
           <TopicReportBody
             bodyRef={bodyRef}

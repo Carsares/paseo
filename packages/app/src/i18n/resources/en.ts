@@ -5,6 +5,20 @@ import { pluginGallery } from "./plugin-gallery";
 
 export const en = {
   topicWorkbench: topicWorkbench["en"],
+  mainControlAuxiliary: {
+    model: "OpenAI API model ID",
+    modelHint: "Enter the exact model ID. Set OPENAI_API_KEY in the host service environment.",
+    clearModel: "Clear model",
+    fastRoute: "Recommend a destination",
+    fastRouteHint: "Sends unsent draft text to the selected model for suggestions.",
+    reportSummary: "Summarize reports",
+    reportSummaryHint: "Sends the original subagent report to the selected model for a summary.",
+    saveError: "Could not save auxiliary model settings.",
+    dismissRecommendation: "Dismiss recommendations",
+    highlights: "Report highlights",
+    showEvidence: "Show evidence",
+    hideEvidence: "Hide evidence",
+  },
   mainControlAutopilot: {
     unsupported: "Automatic progression is unavailable for the current provider or mode.",
     retryPause: "Retry pause",

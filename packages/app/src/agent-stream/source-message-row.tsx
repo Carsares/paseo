@@ -14,6 +14,7 @@ import { ConclusionPreview } from "./conclusion-preview";
 import { useDisclosureHold } from "./disclosure";
 import { splitSourceReport } from "./reply-quote";
 import { AgentSourceHeader } from "./source-header";
+import { ReportHighlights } from "./topic-card/report-highlights";
 import { getTimelineSourceReportMode } from "./turn-collapse/model";
 
 const Down = withUnistyles(ChevronDown);
@@ -52,6 +53,7 @@ export const AgentSourceMessageRow = memo(function AgentSourceMessageRow({
   if (reportMode === "original") {
     return (
       <View style={styles.row} testID={`timeline-subagent-report-${item.id}`}>
+        <ReportHighlights points={source?.reportSummary} />
         <SourceOriginalText original={item.text} />
       </View>
     );
@@ -72,6 +74,7 @@ export const AgentSourceMessageRow = memo(function AgentSourceMessageRow({
         />
       ) : null}
       {reportLabel ? <Text style={styles.metadata}>{reportLabel}</Text> : null}
+      <ReportHighlights points={source?.reportSummary} />
       {report ? <ConclusionPreview itemId={item.id}>{body}</ConclusionPreview> : body}
       {report ? <SourceOriginal itemId={item.id} original={report.original} /> : null}
     </View>

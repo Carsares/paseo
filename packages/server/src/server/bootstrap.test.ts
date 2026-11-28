@@ -1,8 +1,11 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expect, test, onTestFinished } from "vitest";
+import { expect, test, onTestFinished, vi } from "vitest";
 import { MutableDaemonConfigSchema } from "@getpaseo/protocol/messages";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { PARENT_AGENT_ID_LABEL, PARENT_REPORTING_LABEL } from "@getpaseo/protocol/agent-labels";
 import { DaemonConfigStore } from "./daemon-config-store.js";
 import { loadPersistedConfig } from "./persisted-config.js";
 import {
@@ -11,8 +14,163 @@ import {
 } from "./agent/idle-runtime-cleanup/index.js";
 import { createTestLogger } from "../test-utils/test-logger.js";
 import { createDaemonTestContext } from "./test-utils/daemon-test-context.js";
+import { createTestAgentClients } from "./test-utils/fake-agent-client.js";
+import type { AgentStreamEvent } from "./agent/agent-sdk-types.js";
+import { WorkspaceTaskLedgerStore } from "./agent/task-ledger/index.js";
+import { TASK_ID_LABEL } from "./agent/hierarchy-policy.js";
 
 import { fanOutReconciledWorkspaceUpdates, connectIdleRuntimeCleanupConfig } from "./bootstrap.js";
+
+test("Main Control replays the complete asynchronous summary for a multi-track report after a daemon restart", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "paseo-report-replay-"));
+  const options = { paseoHomeRoot: root, staticDir: root, cleanup: false };
+  const historyFile = path.join(root, "provider-report.json");
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const first = await createDaemonTestContext({
+    ...options,
+    agentClients: createTestAgentClients({
+      // The test provider doesn't retain accepted prompts by default.
+      onStartTurn: (prompt) => {
+        const text =
+          typeof prompt === "string"
+            ? prompt
+            : prompt
+                .flatMap((block) =>
+                  block.type === "text" && !("mimeType" in block) ? [block.text] : [],
+                )
+                .join("\n")
+                .trim();
+        if (!text.includes("Report to parent (completed):")) return;
+        const event: AgentStreamEvent = {
+          type: "timeline",
+          provider: "codex",
+          item: { type: "user_message", text },
+        };
+        writeFileSync(historyFile, JSON.stringify(event));
+      },
+    }),
+  });
+  let closeFirst: (() => Promise<void>) | undefined = first.cleanup;
+  onTestFinished(() => closeFirst?.());
+  const workspace = await first.client.createWorkspace({
+    source: { kind: "directory", path: root },
+    title: "Report tracks",
+    topic: { summary: "Coordinate report tracks" },
+    mainAgent: { config: { provider: "codex", cwd: root } },
+  });
+  const main = workspace.mainAgent;
+  if (!main || !workspace.workspace) throw new Error("Expected a Main Control workspace");
+  const workspaceId = workspace.workspace.id;
+  const manager = first.daemon.daemon.agentManager;
+  await first.client.refreshAgent(main.id);
+  for await (const event of manager.streamAgent(main.id, "Coordinate both tracks."))
+    if (event.type === "turn_failed") throw new Error(event.error);
+
+  const taskId = "two-tracks";
+  const spawn = (reporting: boolean) =>
+    manager.createAgent({ provider: "codex", cwd: root }, undefined, {
+      workspaceId,
+      labels: {
+        [PARENT_AGENT_ID_LABEL]: main.id,
+        [TASK_ID_LABEL]: taskId,
+        ...(reporting ? { [PARENT_REPORTING_LABEL]: "explicit" } : {}),
+      },
+    });
+  const lead = await spawn(true);
+  const sibling = await spawn(false);
+  await new WorkspaceTaskLedgerStore(first.daemon.paseoHome).upsert(workspaceId, {
+    taskId,
+    title: "Coordinate the two tracks",
+    status: "in_progress",
+    leadAgentId: lead.id,
+    participants: [lead, sibling].map(({ id }) => ({ agentId: id, boundBy: main.id })),
+  });
+  const tools = new Client({ name: "test-report", version: "1" });
+  onTestFinished(() => tools.close());
+  await tools.connect(
+    new StreamableHTTPClientTransport(
+      new URL(`http://127.0.0.1:${first.daemon.port}/mcp/agents?callerAgentId=${lead.id}`),
+    ),
+  );
+
+  vi.stubEnv("OPENAI_API_KEY", "local-test-key");
+  onTestFinished(() => vi.unstubAllEnvs());
+  const reply = Promise.withResolvers<Response>();
+  onTestFinished(() => reply.resolve(new Response(null, { status: 503 })));
+  const started = Promise.withResolvers<unknown>();
+  const realFetch = globalThis.fetch;
+  const intercepted = vi.spyOn(globalThis, "fetch").mockImplementation((url, request) => {
+    if (String(url) !== "https://api.openai.com/v1/responses") return realFetch(url, request);
+    started.resolve(JSON.parse(JSON.parse(String(request?.body)).input));
+    return reply.promise;
+  });
+  onTestFinished(() => intercepted.mockRestore());
+  await first.client.patchDaemonConfig({
+    mainControlAuxiliaryModel: {
+      provider: "openai",
+      model: "test-summary-model",
+      reportSummaryEnabled: true,
+    },
+  });
+
+  const claim = "All 27 checks passed.";
+  const report = `desired outcome\n\n${claim}`;
+  const result = await tools.callTool({
+    name: "report_to_parent",
+    arguments: { summary: report, status: "completed" },
+  });
+  expect(result.isError).not.toBe(true);
+  await expect(started.promise).resolves.toEqual({ report });
+  const readReports = async (client: typeof first.client) => {
+    const timeline = await client.fetchAgentTimeline(main.id);
+    return timeline.entries.flatMap(({ item }) =>
+      item.type === "tool_call" && item.agentMessage?.reportStatus === "completed"
+        ? [{ callId: item.callId, message: item.agentMessage }]
+        : [],
+    );
+  };
+  const delivered = await readReports(first.client);
+  expect(delivered.map(({ message }) => [message.text, message.reportSummary])).toEqual([
+    [`Report to parent (completed):\n\n${report}`, undefined],
+  ]);
+  const summary = [{ text: report, evidence: report }];
+  reply.resolve(
+    Response.json({
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          content: [
+            {
+              type: "output_text",
+              text: JSON.stringify({ points: [{ text: claim, evidence: report }] }),
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  const enriched = delivered.map(({ callId, message }) => ({
+    callId,
+    message: { ...message, reportSummary: summary },
+  }));
+  await vi.waitFor(async () => expect(await readReports(first.client)).toEqual(enriched));
+  await tools.close();
+  await first.cleanup();
+  closeFirst = undefined;
+
+  const history: AgentStreamEvent = JSON.parse(readFileSync(historyFile, "utf8"));
+  const restarted = await createDaemonTestContext({
+    ...options,
+    agentClients: createTestAgentClients({ historyEvents: [history] }),
+  });
+  onTestFinished(restarted.cleanup);
+  await restarted.client.refreshAgent(main.id);
+  expect(await readReports(restarted.client)).toEqual(enriched);
+  expect(
+    intercepted.mock.calls.filter(([url]) => String(url) === "https://api.openai.com/v1/responses"),
+  ).toHaveLength(1);
+});
 
 test("the connected client can save Main Control instructions for future sessions", async () => {
   const { client, daemon, cleanup } = await createDaemonTestContext();

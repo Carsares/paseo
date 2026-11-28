@@ -1,13 +1,87 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { AgentReportSummarySchema } from "@getpaseo/protocol/agent-message";
+import { z } from "zod";
+import { writeJsonFileAtomic } from "../atomic-file.js";
 import { TimelineProjection, type ProjectedTimelineRow } from "./timeline-projection.js";
 import { limitAgentTimelineItemContent } from "./agent-timeline-content.js";
-import type { AgentMetric, AgentTimelineItem } from "./agent-sdk-types.js";
+import type { AgentMetric, AgentPersistenceHandle, AgentTimelineItem } from "./agent-sdk-types.js";
 import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   AgentTimelineRow,
   AgentTimelineWindow,
 } from "./agent-timeline-store-types.js";
+
+const reportSummariesSchema = z.record(z.string(), AgentReportSummarySchema);
+type ReportSummaries = z.infer<typeof reportSummariesSchema>;
+type ReportSummary = ReportSummaries[string];
+type ReportSession = Pick<AgentPersistenceHandle, "provider" | "sessionId">;
+
+/** Provider history owns the original report. Store only the enrichment that it cannot replay. */
+export class AgentReportSummaryStore {
+  constructor(private readonly directory: string) {}
+
+  private file(agentId: string): string {
+    return join(this.directory, `${encodeURIComponent(agentId)}.json`);
+  }
+
+  private key(session: ReportSession, item: AgentTimelineItem): string | undefined {
+    if (item.type !== "tool_call" || !item.agentMessage?.reportStatus) return undefined;
+    return createHash("sha256")
+      .update(
+        JSON.stringify([session.provider, session.sessionId, item.callId, item.agentMessage.text]),
+      )
+      .digest("hex");
+  }
+
+  private async load(agentId: string): Promise<ReportSummaries> {
+    try {
+      return reportSummariesSchema.parse(JSON.parse(await readFile(this.file(agentId), "utf8")));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+      throw error;
+    }
+  }
+
+  async save(
+    agentId: string,
+    session: ReportSession,
+    item: AgentTimelineItem,
+    summary: ReportSummary,
+    assertCurrent: () => void,
+  ): Promise<void> {
+    const key = this.key(session, item);
+    if (!key) return;
+    const summaries = await this.load(agentId);
+    summaries[key] = summary;
+    await writeJsonFileAtomic(this.file(agentId), summaries, undefined, assertCurrent);
+  }
+
+  async restore(
+    agentId: string,
+    session: ReportSession,
+    events: readonly { item: AgentTimelineItem }[],
+  ): Promise<void> {
+    if (!events.some(({ item }) => item.type === "tool_call" && item.agentMessage?.reportStatus))
+      return;
+    const summaries = await this.load(agentId);
+    for (const event of events) {
+      const { item } = event;
+      if (item.type !== "tool_call" || !item.agentMessage || item.agentMessage.reportSummary)
+        continue;
+      const key = this.key(session, item);
+      const summary = key && summaries[key];
+      if (summary)
+        event.item = { ...item, agentMessage: { ...item.agentMessage, reportSummary: summary } };
+    }
+  }
+
+  async delete(agentId: string): Promise<void> {
+    await rm(this.file(agentId), { force: true });
+  }
+}
 
 export interface SeedAgentTimelineOptions {
   items?: readonly AgentTimelineItem[];
@@ -134,6 +208,22 @@ export class InMemoryAgentTimelineStore {
 
   getRows(agentId: string): ProjectedTimelineRow[] {
     return this.requireState(agentId).projection.getRows().map(cloneRow);
+  }
+
+  findMutableReport(agentId: string, callId: string, turnId: string | undefined, text: string) {
+    const state = this.requireState(agentId);
+    for (const row of state.projection.getRows().toReversed()) {
+      if (row.seqStart <= state.sealedThrough) break;
+      const { item } = row;
+      if (
+        row.turnId === turnId &&
+        item.type === "tool_call" &&
+        item.callId === callId &&
+        item.agentMessage?.text === text
+      )
+        return { ...row, item };
+    }
+    return undefined;
   }
 
   getSubmittedUserMessage(agentId: string, clientMessageId: string): AgentTimelineRow | null {

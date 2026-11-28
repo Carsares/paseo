@@ -62,6 +62,7 @@ export interface AgentSourceInfo {
   rootMessageId?: string;
   sourceMessageId?: string;
   reportStatus?: AgentMessage["reportStatus"];
+  reportSummary?: AgentMessage["reportSummary"];
   status: AgentSourceStatus;
 }
 
@@ -128,6 +129,7 @@ function sourceInfo(message: AgentMessage, sourceMessageId?: string): AgentSourc
     ...(message.rootMessageId ? { rootMessageId: message.rootMessageId } : {}),
     ...(sourceMessageId ? { sourceMessageId } : {}),
     ...(message.reportStatus ? { reportStatus: message.reportStatus } : {}),
+    ...(message.reportSummary?.length ? { reportSummary: message.reportSummary } : {}),
     status: resolveAgentSourceStatus(message),
   };
 }

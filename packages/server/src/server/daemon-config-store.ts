@@ -21,6 +21,11 @@ import {
 import type { AgentSkillSelection } from "@getpaseo/protocol/messages";
 import type { SpeechSettingsPatch } from "@getpaseo/protocol/speech/rpc-schemas";
 import { mergeSpeechSettingsPatch, type SpeechSettingsOwner } from "./speech/speech-settings.js";
+import {
+  INVALID_AUXILIARY_MODEL,
+  INVALID_AUXILIARY_PROVIDER,
+  validateAuxiliaryModel,
+} from "./agent/main-control-auxiliary-model.js";
 
 export type { MutableDaemonConfig, MutableDaemonConfigPatch } from "@getpaseo/protocol/messages";
 
@@ -43,6 +48,7 @@ interface SupportedMutableConfigPatch {
   resumePrompt?: string;
   appendSystemPrompt?: string;
   mainControlAppendSystemPrompt?: string;
+  mainControlAuxiliaryModel?: MutableDaemonConfig["mainControlAuxiliaryModel"];
   terminalProfiles?: MutableDaemonConfig["terminalProfiles"];
   agentProfiles?: MutableDaemonConfig["agentProfiles"];
   skills?: MutableDaemonConfig["skills"];
@@ -269,6 +275,8 @@ const CUSTOM_CLI_IDENTITY_CHANGED =
   "Provider identity differs between the file and the running daemon. Reload the daemon config first.";
 const CUSTOM_CLI_CONFIG_CHANGED = "Daemon config changed on disk while validating the CLI draft";
 const PUBLIC_CONFIG_ERRORS = new Set([
+  INVALID_AUXILIARY_MODEL,
+  INVALID_AUXILIARY_PROVIDER,
   RELAY_OVERRIDE_ERROR,
   SPEECH_SETTINGS_UNAVAILABLE,
   CONFIG_RELOAD_UNAVAILABLE,
@@ -399,6 +407,7 @@ const RELOADABLE_PATHS = [
   "daemon.enableTerminalAgentHooks",
   "daemon.appendSystemPrompt",
   "daemon.mainControlAppendSystemPrompt",
+  "daemon.mainControlAuxiliaryModel",
   "daemon.terminalProfiles",
   "daemon.agentProfiles",
   "app.baseUrl",
@@ -428,6 +437,7 @@ const PERSISTED_TO_MUTABLE_PATH = new Map<string, string>([
   ["daemon.enableTerminalAgentHooks", "enableTerminalAgentHooks"],
   ["daemon.appendSystemPrompt", "appendSystemPrompt"],
   ["daemon.mainControlAppendSystemPrompt", "mainControlAppendSystemPrompt"],
+  ["daemon.mainControlAuxiliaryModel", "mainControlAuxiliaryModel"],
   ["daemon.terminalProfiles", "terminalProfiles"],
   ["daemon.agentProfiles", "agentProfiles"],
   ["app.baseUrl", "app.baseUrl"],
@@ -526,6 +536,7 @@ function pickSupportedPatchFields(patch: MutableDaemonConfigPatch): SupportedMut
       ? { appendSystemPrompt: patch.appendSystemPrompt }
       : {}),
     mainControlAppendSystemPrompt: patch.mainControlAppendSystemPrompt,
+    mainControlAuxiliaryModel: patch.mainControlAuxiliaryModel,
     ...(patch.terminalProfiles !== undefined ? { terminalProfiles: patch.terminalProfiles } : {}),
     ...(patch.agentProfiles !== undefined ? { agentProfiles: patch.agentProfiles } : {}),
     ...(patch.pluginsEnabled !== undefined ? { pluginsEnabled: patch.pluginsEnabled } : {}),
@@ -763,6 +774,12 @@ export class DaemonConfigStore {
     const { features: speechPatch, ...configPatch } = patch;
     const removedProviders = Array.from(new Set(removeProviders));
     const merged = deepMerge(this.current, configPatch);
+    if (patch.mainControlAuxiliaryModel !== undefined) {
+      merged.mainControlAuxiliaryModel = mergeAuxiliaryModel(
+        this.current.mainControlAuxiliaryModel,
+        patch.mainControlAuxiliaryModel,
+      );
+    }
     if (speechPatch !== undefined) Object.assign(merged, this.readPatchedSpeech(speechPatch));
     if (parsedPatch.skills?.selection !== undefined) {
       merged.skills = { selection: parsedPatch.skills.selection };
@@ -1171,6 +1188,12 @@ function mergeMutableDaemonPatch(
   if (patch.mainControlAppendSystemPrompt !== undefined) {
     next.mainControlAppendSystemPrompt = patch.mainControlAppendSystemPrompt;
   }
+  if (patch.mainControlAuxiliaryModel !== undefined) {
+    next.mainControlAuxiliaryModel = mergeAuxiliaryModel(
+      next.mainControlAuxiliaryModel,
+      patch.mainControlAuxiliaryModel,
+    );
+  }
   if (patch.terminalProfiles !== undefined) next.terminalProfiles = patch.terminalProfiles;
   if (patch.agentProfiles !== undefined) next.agentProfiles = patch.agentProfiles;
   return Object.keys(next).length > 0 ? next : undefined;
@@ -1178,6 +1201,21 @@ function mergeMutableDaemonPatch(
 
 function hasRestartRecoveryPatch(patch: SupportedMutableConfigPatch) {
   return patch.resumeOnStartup !== undefined || patch.resumePrompt !== undefined;
+}
+
+function mergeAuxiliaryModel(
+  current: MutableDaemonConfig["mainControlAuxiliaryModel"],
+  patch: NonNullable<MutableDaemonConfig["mainControlAuxiliaryModel"]>,
+): NonNullable<MutableDaemonConfig["mainControlAuxiliaryModel"]> {
+  const next = { ...current, ...patch };
+  for (const key of ["provider", "model"] as const) {
+    if (patch[key] === undefined) continue;
+    const value = patch[key].trim();
+    if (value) next[key] = value;
+    else delete next[key];
+  }
+  validateAuxiliaryModel(next);
+  return next;
 }
 function restartRecoveryPatch(patch: SupportedMutableConfigPatch) {
   return {
