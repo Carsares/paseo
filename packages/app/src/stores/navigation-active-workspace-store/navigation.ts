@@ -85,7 +85,7 @@ export interface NavigateToWorkspaceDeps extends PrepareWorkspaceTabDeps {
   isWorkspaceLayoutHydrated: () => boolean;
   deferOpenTab: (input: OpenWorkspaceTabInput) => null;
   rememberLastWorkspace: (selection: ActiveWorkspaceSelection) => void;
-  navigateToRoute: (route: string) => void;
+  navigateToRoute: (route: string, prepareDispatch?: () => boolean) => void;
   revealTab: (workspaceKey: string, tabId: string | null) => void;
   revealWorkspace: (workspaceKey: string, surface?: "sidebar") => void;
 }
@@ -136,6 +136,7 @@ export function parseActiveWorkspaceSelection(
 export function navigateToWorkspace(
   input: NavigateToWorkspaceInput,
   deps: NavigateToWorkspaceDeps,
+  canDispatchRoute?: () => boolean,
 ): string {
   const workspaces = deps.getSessionWorkspaces(input.serverId);
   const resolvedWorkspaceId = resolveWorkspaceMapKeyByIdentity({
@@ -152,19 +153,31 @@ export function navigateToWorkspace(
     deps.revealTab(request.workspaceKey, tabId);
     return tabId;
   };
-  if (input.target) {
-    prepareWorkspaceTab({ ...input, target: input.target }, { openTab });
-  } else {
-    deps.revealWorkspace(
-      `${input.serverId}:${resolvedWorkspaceId ?? input.workspaceId}`,
-      input.surface,
-    );
-  }
 
   const route = buildHostWorkspaceRoute(input.serverId, input.workspaceId);
-  deps.rememberLastWorkspace({ serverId: input.serverId, workspaceId: input.workspaceId });
-  deps.navigateToRoute(route);
+  if (canDispatchRoute) {
+    deps.navigateToRoute(route, () => {
+      if (!canDispatchRoute()) return false;
+      revealDestination();
+      return true;
+    });
+  } else {
+    revealDestination();
+    deps.navigateToRoute(route);
+  }
   return route;
+
+  function revealDestination() {
+    if (input.target) {
+      prepareWorkspaceTab({ ...input, target: input.target }, { openTab });
+    } else {
+      deps.revealWorkspace(
+        `${input.serverId}:${resolvedWorkspaceId ?? input.workspaceId}`,
+        input.surface,
+      );
+    }
+    deps.rememberLastWorkspace({ serverId: input.serverId, workspaceId: input.workspaceId });
+  }
 }
 
 export function navigateToLastWorkspace(deps: NavigateToLastWorkspaceDeps): boolean {

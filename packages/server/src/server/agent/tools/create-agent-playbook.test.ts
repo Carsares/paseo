@@ -11,6 +11,9 @@ import {
   PARENT_REPORTING_LABEL,
   RESIDENT_AGENT_LABEL,
 } from "@getpaseo/protocol/agent-labels";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, test } from "vitest";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { createTestAgentClients } from "../../test-utils/fake-agent-client.js";
@@ -24,6 +27,7 @@ import {
   createJsonFinishSubscriptionStore,
 } from "../finish-subscriptions/index.js";
 import { TASK_ID_LABEL, TOPIC_ROOT_MESSAGE_ID_LABEL } from "../hierarchy-policy.js";
+import { createAgentMcpServer } from "../mcp-server.js";
 import { createPaseoToolCatalog } from "./paseo-tools.js";
 import { TopicDelegationStore } from "./topic-delegation.js";
 import { PaseoToolInputError } from "./types.js";
@@ -260,6 +264,7 @@ describe("create_agent orchestration playbooks", () => {
         `Level-1 Batch Implementation Lead under Main Control Agent ${main.id}`,
       );
       expect(batchLaunchPrompt).toContain("do not run git commit or git push");
+      expect(batchLaunchPrompt).toContain('Set blockerCategory to "technical"');
       expect(batchLaunchPrompt).not.toContain("Flexible Mode");
 
       const crCreated = await catalog.executeTool("create_agent", {
@@ -626,4 +631,146 @@ describe("create_agent orchestration playbooks", () => {
       await cleanupWorkdir({ agentManager, agentStorage, workdir });
     }
   });
+});
+
+test("report_to_parent validates blocker categories over MCP and saves them only on blocked reports", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "report-to-parent-category-"));
+  const agentStorage = new AgentStorage(join(workdir, "agents"), logger);
+  const workspaceRegistry = createWorkspaceRegistry(workdir);
+  const agentManager = new AgentManager({
+    clients: createTestAgentClients(),
+    registry: agentStorage,
+    workspaceRegistry,
+    logger,
+  });
+  const reports = createJsonFinishSubscriptionStore(workdir, "reports.json");
+  const dispatch = Promise.withResolvers<void>();
+  const finishSubscriptions = createFinishSubscriptions({
+    store: createJsonFinishSubscriptionStore(workdir),
+    followups: {
+      watches: createJsonFinishSubscriptionStore(workdir, "watches.json"),
+      reports,
+      dispatch: () => dispatch.promise,
+    },
+    messages: () => {
+      throw new Error("Unexpected automatic finish notification");
+    },
+    open: async () => {
+      throw new Error("Explicit reports do not observe turns");
+    },
+    callerIsActive: async () => true,
+    serverId: "self",
+    logger,
+  });
+  const client = new Client({ name: "report-to-parent-test", version: "0.0.0" });
+  try {
+    await finishSubscriptions.start();
+    const parent = await agentManager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: "ws-playbook",
+    });
+    const child = await agentManager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Child" },
+      undefined,
+      { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } },
+    );
+    const server = await createAgentMcpServer({
+      serverId: "self",
+      callerAgentId: child.id,
+      verifiedCallerAgentId: child.id,
+      paseoHome: workdir,
+      agentManager,
+      agentStorage,
+      finishSubscriptions: () => finishSubscriptions,
+      providerSnapshotManager: createProviderSnapshotManagerStub().manager,
+      workspaceRegistry,
+      logger,
+    });
+    try {
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+      const report = (args: Record<string, string>) =>
+        client.request(
+          { method: "tools/call", params: { name: "report_to_parent", arguments: args } },
+          CallToolResultSchema,
+        );
+
+      const invalid = await report({
+        status: "blocked",
+        summary: "Invalid",
+        blockerCategory: "other",
+      });
+      expect(invalid).toMatchObject({
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: expect.stringContaining("Invalid arguments for tool report_to_parent"),
+          },
+        ],
+      });
+      expect(await reports.list()).toEqual([]);
+
+      const cases = [
+        {
+          args: {
+            status: "blocked",
+            summary: "Needs a decision",
+            blockerCategory: "clarification",
+          },
+          status: "blocked",
+          fields: { blockerCategory: "clarification" },
+        },
+        {
+          args: { status: "blocked", summary: "Legacy blocked report" },
+          status: "blocked",
+          fields: {},
+        },
+        { args: { summary: "Legacy completion" }, status: "completed", fields: {} },
+        {
+          args: {
+            status: "completed",
+            summary: "Explicit completion",
+            blockerCategory: "technical",
+          },
+          status: "completed",
+          fields: {},
+        },
+        {
+          args: { summary: "Default completion", blockerCategory: "redline" },
+          status: "completed",
+          fields: {},
+        },
+      ] as const;
+      const expected = [];
+      for (const { args, status, fields } of cases) {
+        const result = await report(args);
+        expect(result).toMatchObject({
+          structuredContent: {
+            success: true,
+            deliveryStatus: "queued",
+            messageId: expect.any(String),
+          },
+        });
+        expected.push({
+          id: result.structuredContent?.messageId,
+          title: "Child",
+          prompt: `Report to parent (${status}):\n\n${args.summary}`,
+          event: "finished",
+          parentReportStatus: status,
+          reportedAt: expect.any(String),
+          ...fields,
+        });
+      }
+      const saved = await createJsonFinishSubscriptionStore(workdir, "reports.json").list();
+      expect(saved.map((record) => record.report)).toEqual(expected);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  } finally {
+    await finishSubscriptions.close();
+    dispatch.resolve();
+    await cleanupWorkdir({ agentManager, agentStorage, workdir });
+  }
 });

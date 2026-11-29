@@ -5,7 +5,9 @@ import type {
   SidebarWorkspaceEntry,
   SidebarWorkspacePlacement,
 } from "@/hooks/use-sidebar-workspaces-list";
-import { buildSidebarProjection } from "./sidebar-projection";
+import { aggregateSidebarStateBuckets } from "@/utils/sidebar-agent-state";
+import type { WorkspaceBlocker } from "@/workspace-blockers/model";
+import { buildSidebarProjection, createSidebarActionEntrySelector } from "./sidebar-projection";
 
 function makeWorkspace(
   id: string,
@@ -113,6 +115,42 @@ function twoProjectInput(groupMode: "topic" | "project" | "status") {
 }
 
 describe("buildSidebarProjection", () => {
+  it("moves status groups and project summaries together after an approval clears", () => {
+    const input = twoProjectInput("status");
+    const select = createSidebarActionEntrySelector();
+    const blocker: WorkspaceBlocker = {
+      id: "approval",
+      kind: "permission",
+      title: "Export",
+      source: "Agent",
+      timestamp: null,
+      summary: null,
+      target: { kind: "permission", agentId: "agent", requestId: "approval" },
+    };
+    const before = select(input.workspaceEntriesByKey, new Map(), (entry) =>
+      entry.workspaceId === "second" ? [blocker] : [],
+    );
+    const after = select(input.workspaceEntriesByKey, new Map(), () => []);
+    expect(
+      buildSidebarProjection({ ...input, workspaceEntriesByKey: before }).workspaceGroups.map(
+        ({ key }) => key,
+      ),
+    ).toEqual(["needs_input", "running"]);
+    expect(
+      buildSidebarProjection({ ...input, workspaceEntriesByKey: after }).workspaceGroups.map(
+        ({ key }) => key,
+      ),
+    ).toEqual(["running", "done"]);
+    expect(
+      aggregateSidebarStateBuckets([...before.values()].map(({ statusBucket }) => statusBucket)),
+    ).toBe("needs_input");
+    expect(
+      aggregateSidebarStateBuckets([...after.values()].map(({ statusBucket }) => statusBucket)),
+    ).toBe("running");
+    expect(after.get("srv:first")).toBe(before.get("srv:first"));
+    expect(after.get("srv:second")?.blockers).toEqual([]);
+  });
+
   // The rule that outlived the bug it was written for: a project icon is fetched per project, so
   // whatever a mode groups by, the rows it produces can only reference projects already covered.
   for (const groupMode of ["topic", "project", "status"] as const) {

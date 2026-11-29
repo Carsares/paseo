@@ -7,12 +7,18 @@ import type { WaitForFinishResult } from "@getpaseo/client/internal/daemon-clien
 import type { FinishObservationResult } from "./internal/observation-buffer.js";
 import type { AgentMessageDelivery, AgentPromptSource } from "../agent-messages/index.js";
 import { resolveReportTitle } from "../report-title.js";
+import { isAutopilotRedline } from "../main-control-autopilot.js";
 import { getParentAddressFromLabels, PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { TASK_ID_LABEL } from "../hierarchy-policy.js";
 import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
 import { AgentRequestOutcomeUnknownError } from "../../message-receipts/index.js";
 import { decodeParentReportIdentity, encodeParentReportIdentity } from "./report-identity.js";
 import type { ReportTopicEvidence } from "./artifacts.js";
+import { createFinishObservation as createBaseFinishObservation } from "./internal/observation.js";
+import {
+  createMissingParentReports,
+  type MissingParentReportObservation,
+} from "./missing-parent-report.js";
 import {
   formatFinishNotificationBody,
   finishNotificationEvents,
@@ -56,6 +62,7 @@ export interface FinishObservationSession {
 }
 export interface FinishObservation {
   open(subscription: FinishSubscription, signal: AbortSignal): Promise<FinishObservationSession>;
+  missingParentReports?: MissingParentReportObservation;
 }
 interface Dependencies extends FinishObservation {
   store: FinishSubscriptionStore;
@@ -70,6 +77,7 @@ interface Dependencies extends FinishObservation {
   serverId: string;
   logger: Logger;
   retryDelayMs?: number;
+  missingParentReportGraceMs?: number;
 }
 export interface FinishRegistration {
   /** The prompt was accepted. Replaces preceding registrations for this pair. */
@@ -78,9 +86,16 @@ export interface FinishRegistration {
   reject(): Promise<void>;
 }
 export class ParentReportRecipientUnavailableError extends Error {}
+export class ParentReportScopeUnavailableError extends Error {}
+
+type UntaskedRedlineValidator = (
+  record: FinishSubscription,
+  dispatchMessageId?: string,
+) => Promise<void>;
 
 export interface FinishSubscriptions {
   start(): Promise<void>;
+  setUntaskedRedlineValidator?(validate: UntaskedRedlineValidator): void;
   /** Pending notification intent, including registration, recovery and unacknowledged delivery. */
   hasPendingForCaller(agentId: string): boolean;
   register(
@@ -97,10 +112,15 @@ export interface FinishSubscriptions {
     address: Pick<FinishSubscription, "childAgentId" | "callerAgentId" | "callerServerId">,
     content: {
       status: NonNullable<AgentFinishReport["parentReportStatus"]>;
+      blockerCategory?: AgentFinishReport["blockerCategory"];
       escalateToParent?: boolean;
       title?: string;
       summary: string;
       turnId?: string;
+      dispatchMessageId?: string;
+      dispatchRunToken?: string;
+      onPersisting?: (reportId: string) => Promise<void>;
+      onPersisted?: (reportId: string) => Promise<void>;
       taskId?: string;
       rootMessageId?: string;
       topicEvidence?: ReportTopicEvidence;
@@ -159,6 +179,37 @@ function remoteReportId(record: FinishSubscription): string {
     : record.id;
 }
 
+export function isFinishReportRedline(report: AgentFinishReport): boolean {
+  return (
+    report.parentReportStatus === "blocked" &&
+    report.event === "finished" &&
+    isAutopilotRedline(
+      report.prompt.replace(/^Report to parent \(blocked\):\n\n/u, ""),
+      report.blockerCategory,
+    )
+  );
+}
+
+function holdRemoteRedline(record: FinishSubscription): boolean {
+  // A root message is not a verified task on an older parent.
+  return !record.taskId?.trim() && !!record.report && isFinishReportRedline(record.report);
+}
+
+function remoteReport(record: FinishSubscription, report: AgentFinishReport): AgentFinishReport {
+  const outgoing = { ...report, id: remoteReportId(record) };
+  if (report.parentReportStatus !== "blocked" || report.blockerCategory !== "redline")
+    return outgoing;
+  // COMPAT(legacyRedlineReport): added in v0.17.4, remove after 2027-05-29.
+  // Keep the same prompt for push, pull, and source confirmation on mixed-version hosts.
+  const prefix = "Report to parent (blocked):\n\n";
+  const marker = "Approval required.";
+  const summary = report.prompt.startsWith(prefix)
+    ? report.prompt.slice(prefix.length)
+    : report.prompt;
+  const marked = summary === marker || summary.startsWith(`${marker}\n`);
+  return { ...outgoing, prompt: `${prefix}${marked ? summary : `${marker}\n\n${summary}`}` };
+}
+
 export function isAutomaticLocalParentSubscription(record: FinishSubscription): boolean {
   // Older IDs cannot distinguish a default watch from an explicit request.
   // Keep that existing intent until it settles without renewing it automatically.
@@ -199,6 +250,17 @@ function isFinishReportPushUnsupported(error: unknown): boolean {
 
 /** Owns durable intent, live observation, supersession, and dispatch acknowledgment. */
 export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptions {
+  const missingParentReports = deps.missingParentReports
+    ? createMissingParentReports({
+        observation: deps.missingParentReports,
+        messages: deps.messages,
+        serialize,
+        serverId: deps.serverId,
+        logger: deps.logger,
+        graceMs: deps.missingParentReportGraceMs ?? 2000,
+      })
+    : undefined;
+  let validateUntaskedRedline: UntaskedRedlineValidator | undefined;
   const tasks = new Set<Promise<void>>();
   const watches = new Map<string, Set<Watch>>();
   const followupWatches = new Map<string, AbortController>();
@@ -834,6 +896,20 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       for (const id of record.supersedesFinished ?? []) await reports.remove(id);
     await reports.remove(record.id);
   }
+  async function retireUnrelatedPullBinding(
+    followups: NonNullable<Dependencies["followups"]>,
+    bindingId: string,
+    deliverable: FinishSubscription[],
+  ): Promise<void> {
+    let retainBinding = false;
+    for (const record of deliverable) {
+      if (record.report && isFinishReportRedline(record.report)) retainBinding = true;
+      else await followups.reports.remove(record.id);
+    }
+    // Keep the original authenticated source for task redlines that still need delivery.
+    if (!retainBinding) await followups.watches.remove(bindingId);
+    lastReportByBinding.delete(bindingId);
+  }
   async function finishParentReport(record: FinishSubscription): Promise<void> {
     await serialize(async () => {
       if (record.supersedesFinished?.length) {
@@ -845,6 +921,28 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       }
       await serializeReports(() => removeDeliveredReport(record));
     });
+  }
+  function withdrawCoveredFinishNotifications(
+    record: FinishSubscription,
+    covered: FinishSubscription[],
+    group: Set<Watch> | undefined,
+  ): void {
+    // Suppress only finished notifications. A blocked tool report is not a
+    // response to the provider's permission checkpoint.
+    if (!covered.length || record.callerServerId) return;
+    const queued = new Set<AgentPromptSource>();
+    for (const watch of group ?? [])
+      if (watch.records.every((entry) => suppressedFinished.has(entry.id)))
+        for (const source of watch.queued) queued.add(source);
+    deps
+      .messages()
+      .withdrawPending(
+        record.callerAgentId,
+        (source) =>
+          source.kind === "agent-notification" && source.event === "finished" && queued.has(source),
+      );
+    for (const entry of covered)
+      deps.messages().withdrawInboxReport?.(record.callerAgentId, entry.id);
   }
   function startLocalReport(record: FinishSubscription, report: AgentFinishReport): void {
     if (!deps.followups || localReportTasks.has(record.id)) return;
@@ -859,6 +957,17 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
           try {
             await abortable(dispatch(record, report), signal);
           } catch (error) {
+            if (
+              error instanceof ParentReportScopeUnavailableError ||
+              (error instanceof ParentReportRecipientUnavailableError &&
+                isFinishReportRedline(report))
+            ) {
+              deps.logger.warn(
+                { err: error, reportId: record.id },
+                "Parent report retained without delivery",
+              );
+              return;
+            }
             if (!(error instanceof ParentReportRecipientUnavailableError)) throw error;
           }
           await finishParentReport(record);
@@ -886,7 +995,19 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     report: AgentFinishReport,
   ): void {
     if (!deps.followups || !deps.hosts || remoteReportTasks.has(record.id)) return;
-    if (report.parentReportStatus === undefined) return;
+    const { parentReportStatus } = report;
+    if (parentReportStatus === undefined) return;
+    if (holdRemoteRedline(record)) {
+      deps.logger.warn(
+        { reportId: record.id },
+        "Cross-host redline report retained without a task ID",
+      );
+      return;
+    }
+    const outgoing: AgentExplicitFinishReport = {
+      ...remoteReport(record, report),
+      parentReportStatus,
+    };
     const controller = new AbortController();
     const { signal } = controller;
     remoteReportTasks.set(record.id, controller);
@@ -900,10 +1021,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
             hosts.use(
               record.callerServerId,
               (client) =>
-                client.pushAgentFinishReport(record.childAgentId, record.callerAgentId, {
-                  ...report,
-                  id: remoteReportId(record),
-                } as AgentExplicitFinishReport),
+                client.pushAgentFinishReport(record.childAgentId, record.callerAgentId, outgoing),
               signal,
               record.childAgentId,
             ),
@@ -1027,9 +1145,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
               acknowledged.push(report.id);
             } catch (error) {
               if (signal.aborted) return;
-              if (error instanceof ParentReportRecipientUnavailableError) {
-                acknowledged.push(report.id);
-              } else if (!outcomesUnknown.has(report.id)) {
+              if (!outcomesUnknown.has(report.id)) {
                 outcomesUnknown.add(report.id);
                 deps.logger.warn(
                   { err: error, reportId: report.id, subscription: record.id },
@@ -1145,15 +1261,17 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
           entry.report.parentReportStatus !== undefined,
       );
       if (!record?.report?.parentReportStatus) return undefined;
-      if (reportId !== identity.id && reportId !== remoteReportId(record)) return undefined;
-      return {
-        ...record.report,
-        id: reportId,
-        parentReportStatus: record.report.parentReportStatus,
-      };
+      if (record.callerServerId && holdRemoteRedline(record)) return undefined;
+      const { parentReportStatus } = record.report;
+      const report = record.callerServerId ? remoteReport(record, record.report) : record.report;
+      if (reportId !== report.id) return undefined;
+      return { ...report, parentReportStatus };
     });
 
   return {
+    setUntaskedRedlineValidator(validate) {
+      validateUntaskedRedline = validate;
+    },
     isFinishedSuppressed: (id) => suppressedFinished.has(id),
     async suppressRemoteFinished(address, turnId) {
       const pair = key(address);
@@ -1194,7 +1312,12 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       }
     },
     hasPendingForCaller(agentId) {
-      if (recovering || registering.has(agentId)) return true;
+      if (
+        recovering ||
+        registering.has(agentId) ||
+        missingParentReports?.hasPendingForCaller(agentId)
+      )
+        return true;
       for (const group of watches.values()) {
         for (const watch of group) {
           const record = watch.records[0]!;
@@ -1205,6 +1328,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     },
     start: () =>
       serialize(async () => {
+        missingParentReports?.start();
         const storedReports = (await deps.followups?.reports.list()) ?? [];
         for (const stored of storedReports)
           for (const id of stored.supersedesFinished ?? []) suppressedFinished.add(id);
@@ -1363,9 +1487,31 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       }),
     queueParentReport: (
       address,
-      { status, escalateToParent, title, summary, turnId, taskId, rootMessageId, topicEvidence },
-    ) =>
-      serialize(async () => {
+      {
+        status,
+        blockerCategory,
+        escalateToParent,
+        title,
+        summary,
+        turnId,
+        dispatchMessageId,
+        dispatchRunToken,
+        onPersisting,
+        onPersisted,
+        taskId,
+        rootMessageId,
+        topicEvidence,
+      },
+    ) => {
+      const markReported = missingParentReports?.captureReport(
+        address,
+        turnId,
+        dispatchMessageId,
+        dispatchRunToken,
+      );
+      const blockerFields =
+        status === "blocked" && blockerCategory !== undefined ? { blockerCategory } : {};
+      return serialize(async () => {
         if (closed || !deps.followups) throw new Error("Parent report delivery is unavailable");
         if (topicEvidence && address.callerServerId)
           throw new Error("Report evidence requires a local topic turn");
@@ -1376,6 +1522,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
           prompt: `Report to parent (${status}):\n\n${summary}`,
           event: "finished",
           parentReportStatus: status,
+          ...blockerFields,
           ...(escalateToParent === true ? { escalateToParent: true } : {}),
         };
         const group = watches.get(key(address));
@@ -1397,6 +1544,14 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
           topicEvidence,
           supersedesFinished: covered.map((entry) => entry.id),
         };
+        if (holdRemoteRedline(record)) {
+          if (record.callerServerId) {
+            throw new ParentReportScopeUnavailableError(
+              "A cross-host redline report needs a verified task ID. Ask the parent to assign a task before retrying.",
+            );
+          }
+          await validateUntaskedRedline?.(record, dispatchMessageId);
+        }
         await serializeReports(async () => {
           if (address.callerServerId && turnId) {
             for (const saved of await deps.followups!.reports.list()) {
@@ -1412,32 +1567,18 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
             }
           }
           report.reportedAt = new Date().toISOString();
+          await onPersisting?.(id);
           await deps.followups!.reports.put(record);
+          markReported?.();
+          await onPersisted?.(id);
           for (const finishedId of record.supersedesFinished) suppressedFinished.add(finishedId);
         });
-        // Suppress only finished notifications. A blocked tool report is not a
-        // response to the provider's permission checkpoint.
-        if (covered.length && !record.callerServerId) {
-          const queued = new Set<AgentPromptSource>();
-          for (const watch of group ?? [])
-            if (watch.records.every((entry) => suppressedFinished.has(entry.id)))
-              for (const source of watch.queued) queued.add(source);
-          deps
-            .messages()
-            .withdrawPending(
-              record.callerAgentId,
-              (source) =>
-                source.kind === "agent-notification" &&
-                source.event === "finished" &&
-                queued.has(source),
-            );
-          for (const entry of covered)
-            deps.messages().withdrawInboxReport?.(record.callerAgentId, entry.id);
-        }
+        withdrawCoveredFinishNotifications(record, covered, group);
         if (!record.callerServerId) startLocalReport(record, report);
         else startRemoteReport({ ...record, callerServerId: record.callerServerId }, report);
         return id;
-      }),
+      });
+    },
     readConfirmedParentReport,
     confirmParentReport: async (address, reportId) =>
       (await readConfirmedParentReport(address, reportId)) !== undefined,
@@ -1455,12 +1596,11 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
             (!record.pullSourceId || record.pullSourceId === sourceId) &&
             record.report,
         );
+        const deliverable = matching.filter((record) => !holdRemoteRedline(record));
+        const hasHeldRedline = deliverable.length < matching.length;
         if (childState === "unrelated") {
-          if (existing?.pullSourceId === sourceId) {
-            for (const record of matching) await reports.remove(record.id);
-            await followups.watches.remove(bindingId);
-            lastReportByBinding.delete(bindingId);
-          }
+          if (existing?.pullSourceId === sourceId)
+            await retireUnrelatedPullBinding(followups, bindingId, deliverable);
           return { ownsBinding: false, reports: [] };
         }
         if (existing?.pullSourceId !== sourceId) {
@@ -1468,7 +1608,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
             return { ownsBinding: false, reports: [] };
           await followups.watches.put({ ...pair, id: bindingId, pullSourceId: sourceId });
         }
-        const eligible = matching.filter(
+        const eligible = deliverable.filter(
           (record) =>
             !suppressedFinished.has(record.id) &&
             (includeParentReports || !record.report?.parentReportStatus),
@@ -1496,19 +1636,21 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         else lastReportByBinding.delete(bindingId);
         if (
           childState === "archived" &&
-          !remaining.length &&
-          matching.every((record) => suppressedFinished.has(record.id) || consumed.has(record.id))
+          matching.every(
+            (record) =>
+              consumed.has(record.id) ||
+              (suppressedFinished.has(record.id) && !holdRemoteRedline(record)),
+          )
         )
           await followups.watches.remove(bindingId);
         return {
-          ownsBinding: childState === "active" || remaining.length > 0,
-          reports: page.map((record) =>
-            Object.assign({}, record.report!, { id: remoteReportId(record) }),
-          ),
+          ownsBinding: childState === "active" || remaining.length > 0 || hasHeldRedline,
+          reports: page.map((record) => remoteReport(record, record.report!)),
         };
       }),
     async close() {
       closed = true;
+      missingParentReports?.close();
       await mutations;
       for (const group of watches.values())
         for (const watch of group) {
@@ -1527,4 +1669,11 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
   };
 }
 
-export { createFinishObservation } from "./internal/observation.js";
+export function createFinishObservation(
+  input: Parameters<typeof createBaseFinishObservation>[0],
+): FinishObservation {
+  return {
+    ...createBaseFinishObservation(input),
+    missingParentReports: input.agentManager.observeMissingParentReports(),
+  };
+}

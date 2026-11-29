@@ -118,6 +118,7 @@ export function ProjectStatusIndicator({
   backdrop,
   loading = false,
   testID,
+  hideStatusLabel = false,
 }: {
   iconDataUri: string | null;
   displayName: string;
@@ -127,6 +128,7 @@ export function ProjectStatusIndicator({
   backdrop: SidebarSurfaceBackdrop;
   loading?: boolean;
   testID?: string;
+  hideStatusLabel?: boolean;
 }) {
   const placeholderInitial = projectIconPlaceholderLabelFromDisplayName(displayName)
     .charAt(0)
@@ -159,6 +161,7 @@ export function ProjectStatusIndicator({
             content={badgeContent}
             statusBucket={badgeBucket}
             backdrop={backdrop}
+            hideStatusLabel={hideStatusLabel}
           />
         )}
       </View>
@@ -170,10 +173,12 @@ function ProjectStatusBadge({
   content,
   statusBucket,
   backdrop,
+  hideStatusLabel,
 }: {
   content: ProjectStatusBadgeContent;
   statusBucket: SidebarStateBucket;
   backdrop: SidebarSurfaceBackdrop;
+  hideStatusLabel: boolean;
 }) {
   const { t } = useTranslation();
   // Running skips the shell. The ring is wider than the 12pt shell and carries its own knockout,
@@ -193,9 +198,9 @@ function ProjectStatusBadge({
   }
   return (
     <View
-      role="status"
-      accessibilityLabel={getStatusBucketLabel(statusBucket, t)}
-      style={[styles.statusBadge, getStatusBadgeBackdropStyle(backdrop)]}
+      role={hideStatusLabel ? undefined : "status"}
+      accessibilityLabel={hideStatusLabel ? undefined : getStatusBucketLabel(statusBucket, t)}
+      style={[styles.statusBadge, getStatusBadgeBackdropStyle(backdrop), styles.passiveBadge]}
       testID="project-status-badge"
     >
       {content.kind === "alert" ? (
@@ -307,6 +312,8 @@ const styles = StyleSheet.create((theme) => {
       borderRadius: theme.borderRadius.full,
       alignItems: "center",
       justifyContent: "center",
+    },
+    passiveBadge: {
       overflow: "hidden",
     },
     // Same corner as the shell, re-centred for the wider ring.

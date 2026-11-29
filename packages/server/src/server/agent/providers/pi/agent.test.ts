@@ -2710,6 +2710,30 @@ describe("PiRpcAgentSession", () => {
 });
 
 describe("PiRpcAgentSession steering", () => {
+  test("reports unknown when its submitted steer outlasts the active turn", async () => {
+    const { pi, session } = await createSession();
+    const fake = pi.latestSession();
+    const { turnId } = await session.startTurn("work");
+    const submitted = vi.fn();
+    const acknowledged = vi.fn();
+    const steer = fake.steer.bind(fake);
+    vi.spyOn(fake, "steer").mockImplementation(async (...input) => {
+      expect(submitted).toHaveBeenCalledTimes(1);
+      await steer(...input);
+      fake.finishTurn();
+      await flushTurnScheduling();
+    });
+    await expect(
+      session.steerActiveTurn("late steer", {
+        expectedTurnId: turnId,
+        onSteerSubmitting: submitted,
+        onSteerAcknowledged: acknowledged,
+      }),
+    ).resolves.toEqual({ status: "unknown" });
+    expect(fake.steerCalls).toEqual([{ message: "late steer", imageCount: 0 }]);
+    expect(acknowledged).not.toHaveBeenCalled();
+  });
+
   test("steers the active Pi turn and correlates the echoed user message", async () => {
     const { pi, session, events } = await createSession();
     const fakeSession = pi.latestSession();

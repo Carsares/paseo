@@ -470,6 +470,25 @@ describe("WorkspaceDirectory", () => {
     await expect(workspace.workspaceStatus()).resolves.toBe("running");
   });
 
+  test.each(["root", "child"] as const)(
+    "closed %s with an empty approval queue cannot make its workspace needs_input",
+    async (role) => {
+      const workspace = new WorkspaceStatus();
+      const ghost = {
+        status: "closed",
+        requiresAttention: true,
+        attentionReason: "permission",
+      } as const;
+      if (role === "root") {
+        workspace.hasRootAgent({ id: "parent-agent", ...ghost });
+      } else {
+        workspace.hasRootAgent({ id: "parent-agent", status: "idle" });
+        workspace.hasDelegatedAgent({ id: "child-agent", ...ghost });
+      }
+      await expect(workspace.workspaceStatus()).resolves.toBe("done");
+    },
+  );
+
   test("same-workspace subagent pending permission bubbles needs_input to its parent workspace", async () => {
     const workspace = new WorkspaceStatus();
 

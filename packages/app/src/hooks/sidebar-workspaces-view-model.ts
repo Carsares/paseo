@@ -15,6 +15,7 @@ import { shortenPath } from "@/utils/shorten-path";
 import type { WorkspaceAgentActivity } from "@/utils/workspace-agent-activity";
 import { resolveWorkspaceMapKeyByIdentity } from "@/utils/workspace-identity";
 import { isWorkspaceDeferred, type WorkspaceDeferralFields } from "@/workspace-deferral/model";
+import type { WorkspaceBlocker } from "@/workspace-blockers/model";
 
 const EMPTY_PROJECTS: SidebarProjectEntry[] = [];
 
@@ -57,6 +58,7 @@ export interface SidebarWorkspaceEntry
   archiveUnpushedCommitCount: number | null;
   scripts: WorkspaceDescriptor["scripts"];
   hasRunningScripts: boolean;
+  blockers?: readonly WorkspaceBlocker[];
 }
 
 export interface SidebarProjectEntry {
@@ -199,9 +201,9 @@ export interface ProjectStatusSession {
  * project row, which otherwise hides every workspace-level signal it contains.
  *
  * Workspaces the session hasn't hydrated yet are skipped rather than counted as done —
- * an unknown workspace shouldn't drag the aggregate anywhere. Reuses the same
- * activity-index + effective-status pipeline as per-workspace rows (one pass over the
- * session's agents per server, not per workspace) rather than re-deriving it.
+ * an unknown workspace shouldn't drag the aggregate anywhere. The sidebar's hydrated rows
+ * contribute approval status from their blocker lists. The directory fallback only
+ * contributes other statuses, since its needs_input flag can outlast the request.
  */
 export function deriveProjectStatusBucket(input: {
   workspaces: readonly SidebarWorkspacePlacement[];
@@ -229,14 +231,13 @@ export function deriveProjectStatusBucket(input: {
       });
       const workspace = workspaceKey ? session.workspaces.get(workspaceKey) : undefined;
       if (!workspace || isWorkspaceDeferred(workspace)) continue;
-      buckets.push(
-        deriveEffectiveWorkspaceStatus({
-          serverId,
-          workspace,
-          pendingCreateAttempts: input.pendingCreateAttempts,
-          workspaceAgentActivity: session.workspaceAgentActivity,
-        }).status,
-      );
+      const { status } = deriveEffectiveWorkspaceStatus({
+        serverId,
+        workspace,
+        pendingCreateAttempts: input.pendingCreateAttempts,
+        workspaceAgentActivity: session.workspaceAgentActivity,
+      });
+      if (status !== "needs_input") buckets.push(status);
     }
   }
 

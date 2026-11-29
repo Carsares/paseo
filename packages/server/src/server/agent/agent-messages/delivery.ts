@@ -19,6 +19,7 @@ function isChildSource(source: AgentPromptSource): source is ChildSource {
 import {
   AgentTurnBusyError,
   AgentTurnChangedError,
+  QueuedAgentMessageWithdrawnError,
   QueuedPromptLoadError,
   type PromptDispatchDisposition,
   type PromptDispatchResult,
@@ -89,6 +90,7 @@ interface Receipt {
 interface Admitted extends Message {
   /** Withdrawal matches the sender's source; dispatch uses the admission snapshot. */
   originalSource: AgentPromptSource;
+  withdrawIfReturned?: boolean;
   taskAdmission?: TaskDispatchAdmission;
   drainSteerDeclined?: boolean;
   dispatchFailure?: { error: unknown };
@@ -275,6 +277,13 @@ export interface AgentMessageDelivery {
   ): void;
   isRemoteFinishSuperseded?(address: ParentNotificationAddress, messageId: string): boolean;
   validateParentOwnership?(address: ParentNotificationAddress): Promise<void>;
+  /** Track Stops while a terminal notification is waiting to enter the queue. */
+  captureStopSince?(recipientId: string): { isHeld(): boolean; release(): void };
+  prepareMissingParentReportWake?: (input: {
+    recipientId: string;
+    taskId?: string;
+    rootMessageId?: string;
+  }) => Promise<{ workspaceId: string; mayWake(): boolean; archiveExpired(): boolean } | undefined>;
   /**
    * Send a prompt that does not wait its turn. The messages admitted before it go ahead of it
    * in the same provider prompt, so none starts a turn of its own afterwards. Its place is
@@ -285,7 +294,11 @@ export interface AgentMessageDelivery {
     send: (joined: JoinedPrompt) => Promise<Result>,
   ): Promise<Result>;
   /** Remove matching messages that the queue still owns before dispatcher handoff. */
-  withdrawPending(recipientId: string, matches: (source: AgentPromptSource) => boolean): number;
+  withdrawPending(
+    recipientId: string,
+    matches: (source: AgentPromptSource) => boolean,
+    options?: { withdrawIfReturned?: boolean },
+  ): number;
   /** Whether the recipient currently has an in-flight turn started by agent-message delivery. */
   hasActiveBackgroundTurn?(recipientId: string): boolean;
   /** Capture the active background delivery batch so a caller can requeue it if interrupted. */
@@ -433,6 +446,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   const stopWrites = new Set<Promise<void>>();
   const outcomeWrites = new Set<Promise<void>>();
   const stopWaiters = new Set<(recipientId: string) => void>();
+  const observedStops = new Map<string, { generation: number; captures: Set<{ held: boolean }> }>();
   let admissionPaused = false;
   let closed = false;
   let queuesDrainedOnClose = false;
@@ -486,7 +500,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         try {
           await check(message);
         } catch (error) {
-          if (messages.length > 1 && message.subagentInbox) {
+          if (error instanceof QueuedAgentMessageWithdrawnError) {
+            withdraw(message, error);
+          } else if (messages.length > 1 && message.subagentInbox) {
             // A failed source recheck must not discard the other reports.
             message.state = "withdrawn";
             message.dispatchFailure = { error };
@@ -517,6 +533,15 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   ): DispatchRequest {
     const peerOnly = messages.some((message) => message.peerTurnAuthorization);
     const checkCurrent = () => {
+      // An exact withdrawal wins over a temporary hold at a pre-provider checkpoint.
+      const obsolete = messages.filter(
+        (message) => message.withdrawIfReturned && !message.outcomeUnknown,
+      );
+      if (obsolete.length) {
+        const error = new QueuedAgentMessageWithdrawnError();
+        for (const message of obsolete) withdraw(message, error);
+        throw error;
+      }
       if (stopped()) throw new DOMException("Agent message withdrawn", "AbortError");
     };
     const validate = checkMessages(messages, (message) => message.validateDispatch?.());
@@ -638,11 +663,22 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
 
   /** A dispatch that did not happen leaves its messages queued, each still in its place. */
   function handBack(messages: Admitted[]): void {
-    for (const message of messages) if (message.state === "claimed") message.state = "queued";
+    for (const message of messages) {
+      if (message.state !== "claimed") continue;
+      if (message.withdrawIfReturned && !message.outcomeUnknown) {
+        settle(message, "withdrawn");
+        message.reject(new DOMException("Agent message withdrawn", "AbortError"));
+      } else message.state = "queued";
+    }
   }
 
   function fail(message: Admitted, error: unknown): void {
     settle(message, "rejected");
+    message.reject(error);
+  }
+
+  function withdraw(message: Admitted, error: Error): void {
+    settle(message, "withdrawn");
     message.reject(error);
   }
 
@@ -1393,6 +1429,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     if (inbox.phase === "waiting" && !isRunning(recipientId)) attempt(recipientId);
   });
   const unsubscribeStop = dependencies.onStop?.((recipientId) => {
+    const observed = observedStops.get(recipientId);
+    if (observed) {
+      observed.generation++;
+      for (const capture of observed.captures) capture.held = true;
+    }
     activeBackgroundTurns.delete(recipientId);
     const inbox = inboxes.get(recipientId);
     if (inbox) {
@@ -1402,6 +1443,19 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     }
     for (const check of stopWaiters) check(recipientId);
   });
+
+  function captureDirectStopRelease(recipientId: string): (() => void) | undefined {
+    const observed = observedStops.get(recipientId);
+    if (!observed || ![...observed.captures].some((capture) => capture.held)) return;
+    const { generation } = observed;
+    return () => {
+      if (observedStops.get(recipientId) !== observed || observed.generation !== generation) return;
+      for (const capture of observed.captures) capture.held = false;
+      const inbox = inboxes.get(recipientId);
+      if (inbox) resumeHeldInbox(recipientId, inbox);
+      attempt(recipientId);
+    };
+  }
 
   function activeReports(recipientId: string): Admitted[] | undefined {
     const batch = activeBackgroundTurns.get(recipientId);
@@ -1526,8 +1580,16 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
               message.source.serverId === sender.serverId)),
       );
     },
-    withdrawPending: (recipientId, matches) =>
-      withdrawPending(recipientId, (message) => matches(message.originalSource)),
+    withdrawPending(recipientId, matches, options) {
+      if (options?.withdrawIfReturned) {
+        // A claimed prompt may already be with the provider. Only withdraw it if dispatch returns it.
+        for (const message of inboxes.get(recipientId)?.messages ?? []) {
+          if (message.state === "claimed" && matches(message.originalSource))
+            message.withdrawIfReturned = true;
+        }
+      }
+      return withdrawPending(recipientId, (message) => matches(message.originalSource));
+    },
     hasActiveBackgroundTurn: (recipientId) => activeReports(recipientId) !== undefined,
     captureActiveBackgroundTurn: (recipientId) => {
       const messages = activeReports(recipientId);
@@ -1651,6 +1713,20 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           inbox.messages.some((message) => !message.waitingForPeerRecipient))
       );
     },
+    captureStopSince(recipientId) {
+      const observed = observedStops.get(recipientId) ?? { captures: new Set(), generation: 0 };
+      const capture = { held: false };
+      observed.captures.add(capture);
+      observedStops.set(recipientId, observed);
+      return {
+        isHeld: () => capture.held,
+        release() {
+          observed.captures.delete(capture);
+          if (!observed.captures.size && observedStops.get(recipientId) === observed)
+            observedStops.delete(recipientId);
+        },
+      };
+    },
     enqueue(message) {
       if (closed) throw new AgentMessageAdmissionError("Agent message delivery is closed");
       if (admissionPaused)
@@ -1728,8 +1804,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       send: (joined: JoinedPrompt) => Promise<Result>,
     ): Promise<Result> {
       // Its place in line is decided now: what is queued goes with it, what comes later follows.
-      const inbox =
-        closed || isCommand(direct.prompt) ? undefined : inboxes.get(direct.recipientId);
+      const canTakeQueue = !closed && !isCommand(direct.prompt);
+      const inbox = canTakeQueue ? inboxes.get(direct.recipientId) : undefined;
+      const releaseObservedStop =
+        canTakeQueue && !direct.source ? captureDirectStopRelease(direct.recipientId) : undefined;
       const ahead = [...(inbox?.messages ?? [])];
       const stopsAtSubmission = inbox?.stops;
       return new Promise<Result>((resolve, reject) => {
@@ -1740,7 +1818,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           const riders = selectDirectRiders(candidates, direct);
           const stopped = inbox ? watchForHold(inbox) : () => false;
           const request = requestFor(direct.recipientId, riders, false, stopped);
-          const joined = { ...join(riders, direct), waitForProviderPrompt: canResumeHeld };
+          const waitForProviderPrompt = canResumeHeld || Boolean(releaseObservedStop);
+          const joined = { ...join(riders, direct), waitForProviderPrompt };
           let result: Result;
           try {
             for (const message of riders) message.beforeDispatch?.();
@@ -1758,9 +1837,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           clearActiveBackgroundTurnIfStarted(direct.recipientId, result.disposition);
           for (const rider of riders) if (isQueued(rider)) rider.state = "claimed";
           resolve(result);
-          if (!riders.length && !canResumeHeld) return;
+          if (!riders.length && !waitForProviderPrompt) return;
           const accepted = await ride(direct.recipientId, riders, result);
-          if (accepted && canResumeHeld && inbox && inbox.stops === stopsAtSubmission)
+          if (!accepted) return;
+          releaseObservedStop?.();
+          if (canResumeHeld && inbox && inbox.stops === stopsAtSubmission)
             resumeHeldInbox(direct.recipientId, inbox);
         });
       });
@@ -1831,6 +1912,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       closed = true;
       activeBackgroundTurns.clear();
       backgroundDeliveryHolds.clear();
+      observedStops.clear();
       unsubscribe?.();
       unsubscribeStop?.();
       const receipts: Promise<unknown>[] = [];

@@ -1,9 +1,13 @@
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { MessageReceipts } from "../message-receipts/index.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { PaseoToolCatalog } from "./tools/types.js";
+import { parentReportDispatchSchema } from "./tools/topic-delegation.js";
 import {
   getOpenAgentTabLabel,
   PARENT_AGENT_ID_LABEL,
+  PARENT_REPORTING_LABEL,
   RESIDENT_AGENT_LABEL,
   SIDE_CHAT_LABEL,
   WORKSPACE_ROLE_LABEL,
@@ -40,6 +44,7 @@ import { sendPreparedPromptToAgent, sendPromptToAgent, startAgentRun } from "./a
 import type {
   AgentPermissionRequest,
   AgentPromptInput,
+  AgentSession,
   AgentSessionConfig,
   AgentStreamEvent,
 } from "./agent-sdk-types.js";
@@ -62,6 +67,14 @@ const provider = "antigravity";
 const frozenInstructions = "Fixed role instructions";
 const topicName = "User's startup topic";
 const topicSummary = "Look at the boot trace first";
+
+function parentReportReceipt(text: string) {
+  const prefix = "For report_to_parent on this assignment, pass this dispatch argument exactly: ";
+  const suffix = ". Keep this receipt with this assignment if you report after the turn ends.";
+  const line = text.split("\n").find((item) => item.startsWith(prefix));
+  if (!line?.endsWith(suffix)) throw new Error("Missing provider dispatch receipt");
+  return parentReportDispatchSchema.parse(JSON.parse(line.slice(prefix.length, -suffix.length)));
+}
 
 async function topicScenario(
   options: TestAgentClientOptions & {
@@ -1635,13 +1648,23 @@ test("a team conclusion receipt only clears the matching main attention", async 
   expect((await storage.get(child.id))?.requiresAttention).toBe(true);
 });
 
-test("cold topic reads distinguish two dispatches to one specialist and route its explicit report", async () => {
+test.each(["before", "after"] as const)(
+  "HTTP MCP attributes a terminal dispatch report sent %s the next dispatch starts",
+  assertLateDispatchReport,
+  30_000,
+);
+
+async function assertLateDispatchReport(lateReportTiming: "before" | "after") {
   const holdMainA = deferred();
   const holdMainB = deferred();
   const holdChild = deferred();
   const holdBoundChild = deferred();
   const catalogs = new Map<string, PaseoToolCatalog>();
+  const providerPrompts: string[] = [];
   const fake = createTestAgentClient("codex", {
+    onStartTurn(prompt) {
+      if (typeof prompt === "string") providerPrompts.push(prompt);
+    },
     beforeTurnComplete(prompt) {
       const text = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
       if (text.includes("Delegate the first topic")) return holdMainA.promise;
@@ -1663,6 +1686,7 @@ test("cold topic reads distinguish two dispatches to one specialist and route it
     capabilities: { [CLIENT_CAPS.workspaceButlerV1]: true },
   });
   const manager = daemon.daemon.agentManager;
+  const tools = new Client({ name: "delegation-report-test", version: "1" });
   try {
     await client.connect();
     const pushes: { messageId: string; status: string }[] = [];
@@ -1724,6 +1748,31 @@ test("cold topic reads distinguish two dispatches to one specialist and route it
         },
       ]);
     });
+    const endpoint = new URL(`http://127.0.0.1:${daemon.port}/mcp/agents`);
+    endpoint.searchParams.set("callerAgentId", first.agentId);
+    await tools.connect(
+      new StreamableHTTPClientTransport(endpoint, {
+        requestInit: {
+          headers: { Authorization: `Bearer ${manager.getMcpAuthToken(first.agentId)}` },
+        },
+      }),
+    );
+    const receiptFor = (fragment: string) =>
+      parentReportReceipt(providerPrompts.find((prompt) => prompt.includes(fragment)) ?? "");
+    const sendReport = async (
+      summary: string,
+      dispatch?: ReturnType<typeof parentReportReceipt>,
+    ) => {
+      const result = await tools.callTool({
+        name: "report_to_parent",
+        arguments: { status: "completed", summary, dispatch },
+      });
+      expect(result.isError, JSON.stringify(result.content)).toBeFalsy();
+      return (result.structuredContent as { messageId: string }).messageId;
+    };
+    const reportFirst = () => sendReport("First done", receiptFor("Run first specialist turn"));
+    let firstReportId: string | undefined;
+    if (lateReportTiming === "before") firstReportId = await reportFirst();
     holdMainA.resolve();
     await vi.waitFor(() => expect(manager.hasInFlightRun(mainAgent.id)).toBe(false));
     await client.sendMessage(mainAgent.id, "Delegate the second topic", { waitForDispatch: true });
@@ -1738,13 +1787,13 @@ test("cold topic reads distinguish two dispatches to one specialist and route it
     expect(sent.isError).toBeFalsy();
     expect(second.topicDelegation.rootMessageId).not.toBe(first.topicDelegation.rootMessageId);
     expect(await list()).toMatchObject([
-      { ...first.topicDelegation, status: "ended" },
+      { ...first.topicDelegation, status: firstReportId ? "completed" : "ended" },
       { ...second.topicDelegation, status: "queued" },
     ]);
     await vi.waitFor(
       async () => {
         expect(await list()).toMatchObject([
-          { ...first.topicDelegation, status: "ended" },
+          { ...first.topicDelegation, status: firstReportId ? "completed" : "ended" },
           { ...second.topicDelegation, status: "running" },
         ]);
       },
@@ -1752,14 +1801,39 @@ test("cold topic reads distinguish two dispatches to one specialist and route it
     );
     const child = catalogs.get(first.agentId);
     if (!child) throw new Error("Missing child tool catalog");
-    const report = await child.executeTool("report_to_parent", {
-      status: "completed",
-      summary: "Second done",
+    const ambiguous = await tools.callTool({
+      name: "report_to_parent",
+      arguments: { status: "completed", summary: "Second done without a dispatch receipt" },
     });
-    expect(report.isError).toBeFalsy();
+    expect(ambiguous.isError).toBe(true);
+    expect(JSON.stringify(ambiguous.content)).toContain("Pass the exact dispatch receipt");
     expect(await list()).toMatchObject([
-      { ...first.topicDelegation, status: "ended" },
-      { ...second.topicDelegation, status: "completed", reportIds: [expect.any(String)] },
+      {
+        ...first.topicDelegation,
+        status: firstReportId ? "completed" : "ended",
+      },
+      { ...second.topicDelegation, status: "running" },
+    ]);
+    expect((await list()).map(({ reportIds }) => reportIds ?? [])).toEqual([
+      firstReportId ? [firstReportId] : [],
+      [],
+    ]);
+    firstReportId ??= await reportFirst();
+    expect(await list()).toMatchObject([
+      { ...first.topicDelegation, status: "completed", reportIds: [firstReportId] },
+      { ...second.topicDelegation, status: "running" },
+    ]);
+    const secondReportId = await sendReport(
+      "Second done",
+      receiptFor("Run second specialist turn"),
+    );
+    expect(await list()).toMatchObject([
+      { ...first.topicDelegation, status: "completed", reportIds: [firstReportId] },
+      {
+        ...second.topicDelegation,
+        status: "completed",
+        reportIds: [secondReportId],
+      },
     ]);
     await vi.waitFor(() => {
       expect(pushes).toContainEqual(
@@ -1772,7 +1846,7 @@ test("cold topic reads distinguish two dispatches to one specialist and route it
     holdChild.resolve();
     await vi.waitFor(() => expect(manager.hasInFlightRun(first.agentId)).toBe(false));
     expect(await list()).toMatchObject([
-      { ...first.topicDelegation, status: "ended" },
+      { ...first.topicDelegation, status: "completed" },
       { ...second.topicDelegation, status: "completed" },
     ]);
     const bound = await main.executeTool("send_agent_prompt", {
@@ -1786,9 +1860,22 @@ test("cold topic reads distinguish two dispatches to one specialist and route it
       taskId: "bound-review",
       deliveryStatus: "dispatched",
     });
+    const boundReceipt = receiptFor("Run bound specialist turn");
+    const forged = await sendReport("Stale result with a different dispatch ID", {
+      ...boundReceipt,
+      runToken: receiptFor("Run first specialist turn").runToken,
+    });
+    const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
+    const boundTask = (await ledger.list(workspace.id)).find(
+      ({ taskId }) => taskId === "bound-review",
+    );
+    expect(boundTask).toBeDefined();
+    expect(boundTask?.appliedReportIds ?? []).not.toContain(forged);
+    expect(await list()).not.toContainEqual(expect.objectContaining({ reportIds: [forged] }));
     const boundReport = await child.executeTool("report_to_parent", {
       status: "completed",
       summary: "Bound review done",
+      dispatch: boundReceipt,
     });
     expect(boundReport.isError, JSON.stringify(boundReport.content)).toBeFalsy();
     const { anchors } = await client.listWorkspaceTopicEntries({
@@ -1813,10 +1900,567 @@ test("cold topic reads distinguish two dispatches to one specialist and route it
     holdChild.resolve();
     holdMainA.resolve();
     holdMainB.resolve();
+    await tools.close();
     await client.close();
     await daemon.close();
   }
-}, 30_000);
+}
+
+test.each([
+  { scope: "topic", terminal: "ended" },
+  { scope: "legacy", terminal: "ended" },
+  { scope: "legacy-steer", terminal: "ended" },
+  { scope: "topic", terminal: "closed" },
+  { scope: "topic", terminal: "canceled" },
+  { scope: "topic", terminal: "archived" },
+] as const)(
+  "missing parent report handles a $terminal child under $scope Main Control",
+  async ({ scope, terminal }) => {
+    const keepMainRunning = deferred();
+    const keepChildRunning = deferred();
+    const catalogs = new Map<string, PaseoToolCatalog>();
+    const providerEvents = new Map<string, (event: AgentStreamEvent) => void>();
+    const reminders: string[] = [];
+    const acceptSteer = deferred();
+    const steer = vi.fn<NonNullable<AgentSession["steerActiveTurn"]>>(async () => {
+      await acceptSteer.promise;
+      return { status: "accepted" };
+    });
+    const fake = createTestAgentClient("codex", {
+      steerActiveTurn: steer,
+      beforeTurnComplete(prompt) {
+        const text = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
+        if (text.includes("Missing parent report:")) reminders.push(text);
+        if (text.includes("Delegate once from Main Control")) return keepMainRunning.promise;
+        if (text.includes("Wait for runtime close")) return keepChildRunning.promise;
+        return Promise.resolve();
+      },
+    });
+    fake.capabilities = { ...fake.capabilities, supportsNativePaseoTools: true };
+    const create = fake.createSession.bind(fake);
+    fake.createSession = async (config, context, options) => {
+      if (context?.agentId && context.paseoTools) catalogs.set(context.agentId, context.paseoTools);
+      const session = await create(config, context, options);
+      const agentId = context?.agentId;
+      if ((terminal === "canceled" || terminal === "archived") && agentId) {
+        const subscribe = session.subscribe.bind(session);
+        vi.spyOn(session, "subscribe").mockImplementation((listener) => {
+          providerEvents.set(agentId, listener);
+          return subscribe(listener);
+        });
+      }
+      return session;
+    };
+    const daemon = await createTestPaseoDaemon({ agentClients: { codex: fake } });
+    const client = new DaemonClient({
+      url: `ws://127.0.0.1:${daemon.port}/ws`,
+      capabilities: { [CLIENT_CAPS.workspaceButlerV1]: true },
+    });
+    const manager = daemon.daemon.agentManager;
+    const observed = vi.fn();
+    const unsubscribe = manager.observeMissingParentReports().subscribe(observed);
+    try {
+      await client.connect();
+      const { workspace, mainAgent } = await client.createWorkspace({
+        source: { kind: "directory", path: daemon.staticDir },
+        title: "Missing parent report",
+        ...(scope === "topic" ? { topic: { hideFromModel: true } } : {}),
+        mainAgent: {
+          config: { provider: "codex", cwd: daemon.staticDir, modeId: "bypassPermissions" },
+        },
+      });
+      if (!workspace || !mainAgent) throw new Error("Missing workspace main");
+      const prompt = "Delegate once from Main Control";
+      if (scope === "topic")
+        await client.sendMessage(mainAgent.id, prompt, { waitForDispatch: true });
+      else await (await startAgentRun(manager, mainAgent.id, prompt, createTestLogger())).started;
+      const main = catalogs.get(mainAgent.id);
+      if (!main) throw new Error("Missing main tool catalog");
+      const config = {
+        provider: "codex",
+        cwd: daemon.staticDir,
+        modeId: "bypassPermissions",
+      } as const;
+      const created =
+        scope === "legacy-steer"
+          ? {
+              structuredContent: {
+                agentId: (
+                  await manager.createAgent(config, undefined, {
+                    workspaceId: workspace.id,
+                    labels: {
+                      [PARENT_AGENT_ID_LABEL]: mainAgent.id,
+                      [PARENT_REPORTING_LABEL]: "explicit",
+                    },
+                  })
+                ).id,
+              },
+              isError: false,
+              content: [],
+            }
+          : await main.executeTool("create_agent", {
+              provider: "codex/gpt-5.4",
+              title: "Missing report specialist",
+              initialPrompt: {
+                ended: "Give a normal answer and stop",
+                closed: "Wait for runtime close",
+                canceled: "Wait for runtime close or Stop",
+                archived: "Wait for runtime close during archive",
+              }[terminal],
+              notifyOnFinish: false,
+              parentReporting: "explicit",
+            });
+      expect(created.isError, JSON.stringify(created.content)).toBeFalsy();
+      const { agentId, topicDelegation } = created.structuredContent as {
+        agentId: string;
+        topicDelegation?: { messageId: string; rootMessageId: string };
+      };
+      if (scope === "topic")
+        expect(topicDelegation).toMatchObject({ messageId: expect.any(String) });
+      else expect(topicDelegation).toBeUndefined();
+      if (scope === "legacy-steer") {
+        const started = await startAgentRun(
+          manager,
+          agentId,
+          "Wait for runtime close",
+          createTestLogger(),
+        );
+        await started.started;
+        const actualTurnId = manager.getAgent(agentId)?.activeForegroundTurnId;
+        expect(actualTurnId).toEqual(expect.any(String));
+        expect(manager.observeMissingParentReports().active(agentId)).toEqual([]);
+        const sent = await main.executeTool("send_agent_prompt", {
+          agentId,
+          prompt: "Accept this legacy dispatch through steer",
+          notifyOnFinish: false,
+          activeTurnBehavior: "steer",
+        });
+        expect(sent.isError, JSON.stringify(sent.content)).toBeFalsy();
+        await vi.waitFor(() => {
+          expect(steer).toHaveBeenCalledWith(
+            expect.stringContaining("Accept this legacy dispatch through steer"),
+            expect.objectContaining({ expectedTurnId: actualTurnId }),
+          );
+        });
+        expect(manager.observeMissingParentReports().active(agentId)).toMatchObject([
+          { turnId: actualTurnId },
+        ]);
+        acceptSteer.resolve();
+        await vi.waitFor(() => {
+          expect(manager.observeMissingParentReports().active(agentId)).toMatchObject([
+            { turnId: actualTurnId },
+          ]);
+        });
+        keepChildRunning.resolve();
+      }
+      const terminalTurn = await settleMissingReportChild({
+        manager,
+        agentId,
+        terminal,
+        releaseChild: () => keepChildRunning.resolve(),
+        providerEvent: providerEvents.get(agentId),
+        reminders,
+      });
+      if (terminal === "archived") {
+        expect(observed).not.toHaveBeenCalled();
+        return;
+      }
+      keepMainRunning.resolve();
+      await vi.waitFor(() => expect(reminders).toHaveLength(1), { timeout: 8000 });
+      const termination = {
+        ended: "ended its turn",
+        closed: "was closed during its turn",
+        canceled: "had its turn canceled",
+      }[terminal];
+      expect(reminders[0]).toContain(
+        `child ${agentId} ${termination} without calling report_to_parent`,
+      );
+      expect(reminders[0]).toContain(`(turn ${terminalTurn}). No result was reported.`);
+      if (topicDelegation) expect(reminders[0]).toContain(`dispatch ${topicDelegation.messageId}`);
+      if (scope === "legacy-steer") {
+        const [providerPrompt] = steer.mock.calls[0] ?? [];
+        const receipt = parentReportReceipt(
+          typeof providerPrompt === "string" ? providerPrompt : "",
+        );
+        expect(reminders[0]).toContain(`dispatch ${receipt.messageId}`);
+      }
+      if (scope === "legacy") {
+        const sent = await main.executeTool("send_agent_prompt", {
+          agentId,
+          prompt: "Give another ordinary answer",
+        });
+        expect(sent.isError, JSON.stringify(sent.content)).toBeFalsy();
+        expect(sent.structuredContent).not.toHaveProperty("topicDelegation");
+        await vi.waitFor(() => expect(reminders).toHaveLength(2), { timeout: 10_000 });
+        expect(reminders[1]).toContain(
+          `child ${agentId} ended its turn without calling report_to_parent`,
+        );
+        expect(reminders[1]).not.toContain(`(turn ${terminalTurn})`);
+      }
+      await manager.closeAgent(agentId);
+      await manager.flush();
+      expect(reminders).toHaveLength(scope === "legacy" ? 2 : 1);
+    } finally {
+      acceptSteer.resolve();
+      unsubscribe();
+      keepMainRunning.resolve();
+      keepChildRunning.resolve();
+      await client.close();
+      await daemon.close();
+    }
+  },
+  20_000,
+);
+
+async function settleMissingReportChild({
+  manager,
+  agentId,
+  terminal,
+  releaseChild,
+  providerEvent,
+  reminders,
+}: {
+  manager: AgentManager;
+  agentId: string;
+  terminal: "ended" | "closed" | "canceled" | "archived";
+  releaseChild(): void;
+  providerEvent: ((event: AgentStreamEvent) => void) | undefined;
+  reminders: string[];
+}) {
+  if (terminal === "ended") {
+    await vi.waitFor(() => expect(manager.getAgent(agentId)?.lifecycle).toBe("idle"));
+    return manager.getAgent(agentId)?.lastTurnCompletion?.event.turnId;
+  }
+  const live = manager.getAgent(agentId);
+  const turnId = live?.activeForegroundTurnId;
+  if (terminal === "closed") {
+    expect(turnId).toEqual(expect.any(String));
+    await manager.closeAgent(agentId);
+    releaseChild();
+    return turnId;
+  }
+  if (!live?.session || !turnId || !providerEvent) throw new Error("Missing active child turn");
+  vi.spyOn(live.session, "interrupt").mockImplementation(async () => {
+    providerEvent({ type: "turn_canceled", provider: "codex", reason: "interrupted", turnId });
+  });
+  expect(reminders).toEqual([]);
+  if (terminal === "archived") {
+    await expect(
+      manager.archiveAgent(agentId, undefined, { cancelActiveRun: true }),
+    ).resolves.toMatchObject({ archivedAt: expect.any(String) });
+  } else {
+    await expect(manager.cancelAgentRun(agentId)).resolves.toMatchObject({ status: "settled" });
+    expect(manager.getAgent(agentId)?.lastTurnCompletion?.event.type).toBe("turn_canceled");
+  }
+  return turnId;
+}
+
+async function parentDispatchScenario(topic: boolean, options: TestAgentClientOptions) {
+  const logger = createTestLogger();
+  const catalogs = new Map<string, PaseoToolCatalog>();
+  const events = new Map<string, (event: AgentStreamEvent) => void>();
+  const fake = createTestAgentClient("codex", options);
+  fake.capabilities = { ...fake.capabilities, supportsNativePaseoTools: true };
+  const create = fake.createSession.bind(fake);
+  fake.createSession = async (config, context, creation) => {
+    const { agentId, paseoTools } = context ?? {};
+    if (agentId && paseoTools) catalogs.set(agentId, paseoTools);
+    const session = await create(config, context, creation);
+    const subscribe = session.subscribe.bind(session);
+    vi.spyOn(session, "subscribe").mockImplementation((listener) => {
+      if (agentId) events.set(agentId, listener);
+      return subscribe(listener);
+    });
+    return session;
+  };
+  const daemon = await createTestPaseoDaemon({ agentClients: { codex: fake } });
+  onTestFinished(() => daemon.close());
+  const client = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    capabilities: { [CLIENT_CAPS.workspaceButlerV1]: true },
+  });
+  onTestFinished(() => client.close());
+  await client.connect();
+  const config = { provider: "codex", cwd: daemon.staticDir, modeId: "bypassPermissions" } as const;
+  const { workspace, mainAgent } = await client.createWorkspace({
+    source: { kind: "directory", path: daemon.staticDir },
+    title: "Independent report dispatches",
+    ...(topic ? { topic: { hideFromModel: true } } : {}),
+    mainAgent: { config },
+  });
+  if (!workspace || !mainAgent) throw new Error("Missing Main Control");
+  const manager = daemon.daemon.agentManager;
+  if (topic)
+    await client.sendMessage(mainAgent.id, "Keep Main Control running", { waitForDispatch: true });
+  else
+    await (
+      await startAgentRun(manager, mainAgent.id, "Keep Main Control running", logger)
+    ).started;
+  const main = catalogs.get(mainAgent.id);
+  if (!main) throw new Error("Missing Main Control tools");
+  const createChild = async (initialPrompt: string) => {
+    const created = await main.executeTool("create_agent", {
+      provider: "codex/gpt-5.4",
+      title: "Report specialist",
+      initialPrompt,
+      notifyOnFinish: false,
+      parentReporting: "explicit",
+    });
+    expect(created.isError, JSON.stringify(created.content)).toBeFalsy();
+    const { agentId } = created.structuredContent as { agentId: string };
+    const child = catalogs.get(agentId);
+    const emit = events.get(agentId);
+    if (!child || !emit) throw new Error("Missing specialist session");
+    return { agentId, child, emit };
+  };
+  return { client, manager, mainId: mainAgent.id, createChild };
+}
+
+test.each(["unavailable", "unknown", "preflight"] as const)(
+  "legacy steers keep separate receipts before acceptance and handle %s",
+  async (outcome) => {
+    const mainHold = deferred();
+    const childHold = deferred();
+    const accept = deferred();
+    const decline = deferred();
+    const steer = vi.fn<NonNullable<AgentSession["steerActiveTurn"]>>(async (prompt, options) => {
+      const text = String(prompt);
+      if (text.includes("Rejected assignment") && outcome === "preflight")
+        throw new Error("Could not persist submission");
+      options.onSteerSubmitting?.();
+      if (text.includes("Early report")) await accept.promise;
+      if (text.includes("Rejected assignment")) {
+        await decline.promise;
+        return { status: outcome === "unknown" ? "unknown" : "unavailable" };
+      }
+      return { status: "accepted" };
+    });
+    const { manager, mainId, createChild } = await parentDispatchScenario(false, {
+      steerActiveTurn: steer,
+      beforeTurnComplete(prompt) {
+        return String(prompt).includes("Keep Main Control") ? mainHold.promise : childHold.promise;
+      },
+    });
+    const observation = manager.observeMissingParentReports();
+    const terminal = vi.fn();
+    const unsubscribe = observation.subscribe(terminal);
+    try {
+      const { agentId, child, emit } = await createChild("Original assignment");
+      await vi.waitFor(() =>
+        expect(manager.getAgent(agentId)?.activeForegroundTurnId).toBe("fake-turn-0"),
+      );
+      Object.defineProperty(manager.getAgent(agentId)!.session!, "tracksSteerSubmission", {
+        value: true,
+      });
+      const steerDispatch = (clientMessageId: string, text: string) =>
+        manager.steerOrReplaceActiveTurn(
+          agentId,
+          formatAgentMessage({
+            id: clientMessageId,
+            source: { kind: "agent-message", agentId: mainId },
+            text,
+          }),
+          { clientMessageId },
+          undefined,
+          outcome === "unknown" ? undefined : async () => true,
+        );
+      const early = steerDispatch("early", "Early report");
+      await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
+      const receipt = parentReportReceipt(String(steer.mock.calls[0]?.[0]));
+      expect(observation.active(agentId).map(({ messageId }) => messageId)).toEqual([
+        expect.any(String),
+        "early",
+      ]);
+      expect(manager.captureDelegationReport(agentId)).toBeUndefined();
+      const report = await child.executeTool("report_to_parent", {
+        status: "completed",
+        summary: "Finished before steer acceptance",
+        dispatch: receipt,
+      });
+      expect(report.isError, JSON.stringify(report.content)).toBeFalsy();
+      accept.resolve();
+      await expect(early).resolves.toEqual({ status: "steered" });
+      await expect(steerDispatch("second", "Second assignment")).resolves.toEqual({
+        status: "steered",
+      });
+      const rejected = steerDispatch("rejected", "Rejected assignment");
+      const failed =
+        outcome === "unavailable"
+          ? expect(rejected).resolves.toEqual({ status: "inactive" })
+          : expect(rejected).rejects.toThrow(
+              outcome === "unknown"
+                ? "agent_request_outcome_unknown"
+                : "Could not persist submission",
+            );
+      await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(3));
+      const rejectedReceipt = parentReportReceipt(String(steer.mock.calls[2]?.[0]));
+      expect(rejectedReceipt.runToken).toBe(receipt.runToken);
+      emit({ type: "turn_completed", provider: "codex", turnId: "fake-turn-0" });
+      decline.resolve();
+      await failed;
+      await vi.waitFor(() => expect(manager.getAgent(agentId)?.lifecycle).toBe("idle"));
+      const messageIds = terminal.mock.calls.map(([dispatch]) => dispatch.messageId);
+      expect(messageIds).toEqual([
+        expect.not.stringMatching(/^(early|second|rejected)$/),
+        "second",
+      ]);
+      expect(observation.active(agentId)).toEqual([]);
+      const retained = await manager.resolveLegacyParentReportDispatch(
+        agentId,
+        mainId,
+        manager.getAgent(agentId)?.workspaceId,
+        rejectedReceipt,
+      );
+      expect(retained).toMatchObject({
+        hasDispatch: true,
+        hasAmbiguousSource: true,
+        dispatch:
+          outcome === "unknown" ? { identity: rejectedReceipt, turnId: "fake-turn-0" } : undefined,
+      });
+      if (outcome === "unknown") {
+        const late = await child.executeTool("report_to_parent", {
+          status: "completed",
+          summary: "Delivered despite missing steer acknowledgement",
+          dispatch: rejectedReceipt,
+        });
+        expect(late.isError, JSON.stringify(late.content)).toBeFalsy();
+      }
+      emit({ type: "turn_completed", provider: "codex", turnId: "fake-turn-0" });
+      await manager.flush();
+      expect(terminal).toHaveBeenCalledTimes(2);
+    } finally {
+      unsubscribe();
+      accept.resolve();
+      decline.resolve();
+      childHold.resolve();
+      mainHold.resolve();
+    }
+  },
+);
+
+test.each([
+  { topic: false, report: true, canceled: false },
+  { topic: false, report: false, canceled: false },
+  { topic: true, report: true, canceled: false },
+  { topic: true, report: false, canceled: false },
+  { topic: false, report: false, canceled: true },
+  { topic: true, report: false, canceled: true },
+])(
+  "permission resumes the same dispatch once ($topic, report=$report, canceled=$canceled)",
+  async ({ topic, report, canceled }) => {
+    const mainHold = deferred();
+    const originalHold = deferred();
+    const followupHold = deferred();
+    const prompts = new Map<string, string>();
+    const reminders: string[] = [];
+    const { client, manager, createChild } = await parentDispatchScenario(topic, {
+      beforeTurnComplete(prompt) {
+        const text = String(prompt);
+        if (text.includes("Keep Main Control")) return mainHold.promise;
+        if (text.includes("Request specialist permission")) {
+          prompts.set("original", text);
+          return originalHold.promise;
+        }
+        if (text.includes("Continue the permitted assignment")) {
+          prompts.set("followup", text);
+          return followupHold.promise;
+        }
+        if (text.includes("Missing parent report:")) reminders.push(text);
+        return Promise.resolve();
+      },
+    });
+    const observation = manager.observeMissingParentReports();
+    const terminal = vi.fn();
+    const unsubscribe = observation.subscribe(terminal);
+    try {
+      const { agentId, child, emit } = await createChild("Request specialist permission");
+      await vi.waitFor(() => expect(prompts.has("original")).toBe(true));
+      const original = parentReportReceipt(prompts.get("original")!);
+      const session = manager.getAgent(agentId)?.session;
+      if (!session) throw new Error("Missing live session");
+      const request: AgentPermissionRequest = {
+        id: "approval",
+        provider: "codex",
+        name: "Review",
+        kind: "tool",
+      };
+      vi.spyOn(session, "respondToPermission").mockImplementation(async () => {
+        if (canceled)
+          emit({
+            type: "turn_canceled",
+            provider: "codex",
+            turnId: "fake-turn-0",
+            reason: "interrupted",
+          });
+        else originalHold.resolve();
+        await vi.waitFor(() =>
+          expect(manager.getAgent(agentId)?.lastTurnCompletion?.event).toMatchObject({
+            turnId: "fake-turn-0",
+            type: canceled ? "turn_canceled" : "turn_completed",
+          }),
+        );
+        return { followUpPrompt: "Continue the permitted assignment" };
+      });
+      emit({ type: "permission_requested", provider: "codex", request, turnId: "fake-turn-0" });
+      await vi.waitFor(() => expect(manager.getPendingPermissions(agentId)).toHaveLength(1));
+      const [pending] = manager.getPendingPermissions(agentId);
+      await client.respondToPermissionAndWait(agentId, pending!.id, { behavior: "allow" });
+      if (canceled) {
+        await manager.flush();
+        expect(prompts.has("followup")).toBe(false);
+        expect(observation.active(agentId)).toEqual([]);
+        expect(terminal).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            messageId: original.messageId,
+            runToken: original.runToken,
+            turnId: "fake-turn-0",
+          }),
+          "canceled",
+        );
+        return;
+      }
+      await vi.waitFor(() => expect(prompts.has("followup")).toBe(true));
+      const followup = parentReportReceipt(prompts.get("followup")!);
+      expect(followup).toEqual({ messageId: original.messageId, runToken: expect.any(String) });
+      expect(followup.runToken).not.toBe(original.runToken);
+      expect(manager.captureDelegationReport(agentId)).toEqual(followup);
+      expect(terminal).not.toHaveBeenCalled();
+      if (report) {
+        const result = await child.executeTool("report_to_parent", {
+          status: "completed",
+          summary: "Completed the permitted assignment",
+          dispatch: followup,
+        });
+        expect(result.isError, JSON.stringify(result.content)).toBeFalsy();
+      }
+      followupHold.resolve();
+      await vi.waitFor(() => expect(manager.getAgent(agentId)?.lifecycle).toBe("idle"));
+      mainHold.resolve();
+      if (report) {
+        await manager.flush();
+        expect(terminal).not.toHaveBeenCalled();
+        expect(reminders).toEqual([]);
+      } else {
+        await vi.waitFor(() => expect(reminders).toHaveLength(1), { timeout: 8000 });
+        expect(terminal).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            messageId: followup.messageId,
+            runToken: followup.runToken,
+            turnId: "fake-turn-1",
+          }),
+          "ended",
+        );
+        expect(reminders[0]).toContain(`dispatch ${followup.messageId} (turn fake-turn-1)`);
+      }
+    } finally {
+      unsubscribe();
+      mainHold.resolve();
+      originalHold.resolve();
+      followupHold.resolve();
+    }
+  },
+  15_000,
+);
 
 test("daemon startup recovers a topic dispatch from its queued receipt without a child subscription", async () => {
   const root = await mkdtemp(join(tmpdir(), "paseo-delegation-restart-"));
@@ -3087,11 +3731,17 @@ test("autopilot attributes metadata-only Codex approvals to the originating topi
   }
 });
 
-test("daemon startup resumes an accepted delegation and reports only to its original topic", async () => {
+test.each(["report", "reminder"] as const)(
+  "daemon startup recovers an accepted delegation and sends a %s for the new run",
+  assertRecoveredDispatchReport,
+  35_000,
+);
+
+async function assertRecoveredDispatchReport(recoveryCase: "report" | "reminder") {
   const root = await mkdtemp(join(tmpdir(), "paseo-accepted-delegation-"));
   const staticDir = join(root, "work");
   await mkdir(staticDir);
-  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  onTestFinished(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
   const held = new Map([
     ["First topic request", deferred()],
     ["Second topic request", deferred()],
@@ -3201,6 +3851,26 @@ test("daemon startup resumes an accepted delegation and reports only to its orig
     expect(
       await new MessageReceipts(join(before.paseoHome, "agent-requests")).queuedMessages(),
     ).toEqual([]);
+    if (recoveryCase === "reminder") {
+      const child = catalogs.get(agentId);
+      if (!child) throw new Error("Missing original child tool catalog");
+      const blocked = await child.executeTool("report_to_parent", {
+        status: "blocked",
+        blockerCategory: "technical",
+        summary: "The first run is blocked",
+        dispatch: parentReportReceipt(
+          sentPrompts.find((prompt) => prompt.includes("Keep the second dispatch running")) ?? "",
+        ),
+      });
+      expect(blocked.isError, JSON.stringify(blocked.content)).toBeFalsy();
+      expect((await list(setup)).anchors?.[1]?.delegations?.[0]?.reportIds).toHaveLength(1);
+      held.get("Second topic request")!.resolve();
+      await vi.waitFor(
+        () =>
+          expect(sentPrompts).toContainEqual(expect.stringContaining("The first run is blocked")),
+        { timeout: 8000 },
+      );
+    }
     await setup.close();
     await before.close();
     const stored = new AgentStorage(join(before.paseoHome, "agents"), createTestLogger());
@@ -3223,10 +3893,13 @@ test("daemon startup resumes an accepted delegation and reports only to its orig
       await reader.connect();
       await vi.waitFor(
         async () => {
-          expect(sentPrompts).toEqual([
-            expect.stringContaining(options.resumePrompt),
-            expect.stringContaining(options.resumePrompt),
-          ]);
+          expect(sentPrompts).toContainEqual(expect.stringContaining(options.resumePrompt));
+          if (recoveryCase === "report") {
+            expect(sentPrompts).toEqual([
+              expect.stringContaining(options.resumePrompt),
+              expect.stringContaining(options.resumePrompt),
+            ]);
+          }
           expect((await list(reader)).anchors).toMatchObject([
             {
               rootMessageId: first.rootMessageId,
@@ -3244,9 +3917,42 @@ test("daemon startup resumes an accepted delegation and reports only to its orig
       );
       const child = catalogs.get(agentId);
       if (!child) throw new Error("Missing recovered child tool catalog");
+      if (recoveryCase === "reminder") {
+        await reader.refreshAgent(mainAgent.id);
+        const observation = after.daemon.agentManager.observeMissingParentReports();
+        const slots = observation.active(agentId);
+        expect(slots).toMatchObject([{ messageId: second.messageId, turnId: "fake-turn-0" }]);
+        const [active] = slots;
+        expect(await active?.readUnreported()).toMatchObject({
+          rootMessageId: second.rootMessageId,
+        });
+        const terminal = vi.fn();
+        const unsubscribe = observation.subscribe(terminal);
+        onTestFinished(unsubscribe);
+        held.get("Continue the interrupted work.")!.resolve();
+        await vi.waitFor(() => expect(terminal).toHaveBeenCalledWith(active, "ended"));
+        await vi.waitFor(
+          () => {
+            expect(sentPrompts).toContainEqual(
+              expect.stringContaining(
+                `without calling report_to_parent for dispatch ${second.messageId} (turn fake-turn-0)`,
+              ),
+            );
+          },
+          { timeout: 10_000 },
+        );
+        return;
+      }
       const report = await child.executeTool("report_to_parent", {
         status: "completed",
         summary: "Finished the interrupted dispatch",
+        dispatch: parentReportReceipt(
+          sentPrompts.find(
+            (prompt) =>
+              prompt.includes("Continue the interrupted work.") &&
+              prompt.includes("For report_to_parent on this assignment"),
+          ) ?? "",
+        ),
       });
       expect(report.isError, JSON.stringify(report.content)).toBeFalsy();
       const { anchors } = await list(reader);
@@ -3283,7 +3989,7 @@ test("daemon startup resumes an accepted delegation and reports only to its orig
     await setup.close();
     await before.close();
   }
-}, 30_000);
+}
 
 test("stamps single-topic turns on AgentManager and avoids stamping multi-topic batches", async () => {
   const { manager, createSilentMain } = await topicScenario();

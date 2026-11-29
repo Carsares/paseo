@@ -1,10 +1,16 @@
 import { createIdleRuntimeCleanup } from "../idle-runtime-cleanup/index.js";
 import { HostObservationError } from "../host-operations/index.js";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
+import { WORKSPACE_MAIN_ROLE, WORKSPACE_ROLE_LABEL } from "@getpaseo/protocol/agent-labels";
 import type { DaemonClient, WaitForFinishResult } from "@getpaseo/client/internal/daemon-client";
+import {
+  AgentExplicitFinishReportSchema,
+  type AgentExplicitFinishReport,
+  type AgentFinishReport,
+} from "@getpaseo/protocol/messages";
 import {
   createAgentMessageDelivery,
   parseAgentMessages,
@@ -12,14 +18,29 @@ import {
   type AgentPromptSource,
 } from "../agent-messages/index.js";
 import { buildStoredAgentPayload } from "../agent-projections.js";
+import { AgentManager } from "../agent-manager.js";
+import {
+  QueuedAgentMessageWithdrawnError,
+  sendPreparedPromptToAgent,
+  waitForAgentRunStartWithTimeout,
+} from "../agent-prompt.js";
+import type { AgentStreamEvent } from "../agent-sdk-types.js";
+import { AgentStorage } from "../agent-storage.js";
+import { createTestAgentClient } from "../../test-utils/fake-agent-client.js";
 import { registerParentFinishSubscription } from "../create-agent/create.js";
 import { MessageReceipts } from "../../message-receipts/index.js";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
-import { decodeParentReportIdentity } from "./report-identity.js";
+import { decodeParentReportIdentity, encodeParentReportIdentity } from "./report-identity.js";
 import { formatFinishNotificationBody } from "./internal/notification.js";
+import {
+  createMissingParentReports,
+  type ExplicitParentDispatch,
+  type MissingParentReportObservation,
+} from "./missing-parent-report.js";
 import {
   createFinishSubscriptions,
   createJsonFinishSubscriptionStore,
+  ParentReportRecipientUnavailableError,
   type FinishObservation,
   type FinishSubscriptions,
 } from "./index.js";
@@ -151,12 +172,698 @@ async function until(check: () => boolean) {
   await expect.poll(check).toBe(true);
 }
 
+async function missingReportScenario(
+  graceMs = 0,
+  parent?: Pick<
+    Parameters<typeof sendPreparedPromptToAgent>[0],
+    "agentManager" | "agentStorage" | "agentId"
+  >,
+) {
+  const home = await mkdtemp(join(tmpdir(), "missing-parent-report-"));
+  homes.push(home);
+  const observation = new Observation();
+  const timers = new Set<() => void>();
+  const seen: NonNullable<ReturnType<typeof parseAgentMessages>> = [];
+  const confirmed: AgentFinishReport[] = [];
+  const writes = createJsonFinishSubscriptionStore(home, "reports.json");
+  const validations = vi.fn(async () => {});
+  const durableWriteStarted = deferred<void>();
+  let allowWrite: Promise<void> | undefined;
+  let running = false;
+  let awaitingPermission = false;
+  let stop: (agentId: string) => void = () => {};
+  const parentListeners = new Set<(agentId: string, releaseInbox: boolean) => void>();
+  let beforeHandoff: (() => Promise<void>) | undefined;
+  let notify: Parameters<MissingParentReportObservation["subscribe"]>[0] = () => {};
+  let active: readonly ExplicitParentDispatch[] = [];
+  const parentId = parent?.agentId ?? intent.callerAgentId;
+  const dispatch: ExplicitParentDispatch = {
+    ...intent,
+    callerAgentId: parentId,
+    messageId: "dispatch-a",
+    turnId: "turn-a",
+    runToken: "reservation-a",
+    readUnreported: async () => ({}),
+  };
+  const enqueue = vi.fn();
+  const messages = createAgentMessageDelivery({
+    isRunning: () => running,
+    hasPendingPermission: () => awaitingPermission,
+    onStop(listener) {
+      stop = listener;
+      return () => {};
+    },
+    subscribe(listener) {
+      parentListeners.add(listener);
+      return () => parentListeners.delete(listener);
+    },
+    validateParentOwnership: validations,
+    schedule(_delay, callback) {
+      timers.add(callback);
+      return () => {
+        timers.delete(callback);
+      };
+    },
+    async dispatch(batch) {
+      if (parent) {
+        const result = await sendPreparedPromptToAgent({
+          ...parent,
+          agentId: batch.recipientId,
+          prompt: batch.prompt,
+          idleOnly: batch.idleOnly,
+          activeTurnBehavior: batch.activeTurnBehavior,
+          unarchive: batch.unarchive,
+          admit: batch.admit,
+          handoff: batch.handoff,
+          validateDispatch: batch.validateDispatch,
+          beforeDispatch: batch.beforeProviderDispatch,
+          runOptions: { clientMessageId: batch.messageIds[0] },
+          logger: createTestLogger(),
+        });
+        if (result.disposition === "turn_started") {
+          await waitForAgentRunStartWithTimeout(
+            parent.agentManager,
+            batch.recipientId,
+            result.started,
+          );
+        }
+        return result.disposition;
+      }
+      await batch.beforeProviderDispatch();
+      if (!batch.admit()) throw new Error("Unexpected refusal to admit the reminder");
+      await beforeHandoff?.();
+      await batch.validateDispatch?.();
+      seen.push(...(parseAgentMessages(String(batch.prompt)) ?? []));
+      return "turn_started";
+    },
+    onError() {},
+  });
+  const originalEnqueue = messages.enqueue.bind(messages);
+  vi.spyOn(messages, "enqueue").mockImplementation((message) => {
+    enqueue(message);
+    return originalEnqueue(message);
+  });
+  const service = createFinishSubscriptions({
+    store: createJsonFinishSubscriptionStore(home),
+    followups: {
+      watches: createJsonFinishSubscriptionStore(home, "watches.json"),
+      reports: {
+        ...writes,
+        async put(record) {
+          durableWriteStarted.resolve();
+          await allowWrite;
+          await writes.put(record);
+        },
+      },
+      async dispatch(_record, report) {
+        confirmed.push(report);
+      },
+    },
+    open: observation.open.bind(observation),
+    missingParentReports: {
+      active: () => active,
+      parentAwaitingPermission: () => awaitingPermission,
+      subscribe(listener) {
+        notify = listener;
+        return () => {
+          notify = () => {};
+        };
+      },
+    },
+    missingParentReportGraceMs: graceMs,
+    callerIsActive: async () => true,
+    messages: () => messages,
+    serverId: "origin",
+    logger: createTestLogger(),
+  });
+  await service.start();
+  return {
+    service,
+    messages,
+    seen,
+    confirmed,
+    home,
+    enqueue,
+    dispatch,
+    validations,
+    durableWriteStarted,
+    setWrite: (write: Promise<void>) => {
+      allowWrite = write;
+    },
+    setActive: (...current: ExplicitParentDispatch[]) => {
+      active = current;
+    },
+    terminal(reason: "ended" | "canceled" | "closed", current = dispatch) {
+      active = active.filter((candidate) => candidate !== current);
+      notify(current, reason);
+    },
+    stop: () => {
+      stop(parentId);
+      running = false;
+    },
+    setPermission: (waiting: boolean, turnRunning = waiting) => {
+      awaitingPermission = waiting;
+      running = turnRunning;
+      for (const notifyParent of parentListeners) notifyParent(parentId, false);
+    },
+    setBeforeHandoff(handoff: () => Promise<void>) {
+      beforeHandoff = handoff;
+    },
+    runQueue() {
+      for (const callback of Array.from(timers)) if (timers.delete(callback)) callback();
+    },
+  };
+}
+
+test("missing parent report loses the race to a durable report captured in the exact turn", async () => {
+  const s = await missingReportScenario();
+  const write = deferred<void>();
+  try {
+    s.setActive(s.dispatch);
+    s.setWrite(write.promise);
+    const queued = s.service.queueParentReport(intent, {
+      status: "blocked",
+      summary: "Need a decision",
+      turnId: s.dispatch.runToken,
+    });
+    await s.durableWriteStarted.promise;
+    s.terminal("ended");
+    s.terminal("closed");
+    await expect.poll(() => s.service.hasPendingForCaller(intent.callerAgentId)).toBe(true);
+    write.resolve();
+    await queued;
+    await expect
+      .poll(() => s.confirmed)
+      .toMatchObject([
+        { parentReportStatus: "blocked", prompt: "Report to parent (blocked):\n\nNeed a decision" },
+      ]);
+    expect(s.enqueue).not.toHaveBeenCalled();
+    expect(s.service.hasPendingForCaller(intent.callerAgentId)).toBe(false);
+  } finally {
+    write.resolve();
+    await s.service.close();
+    await s.messages.close();
+  }
+});
+
+test("missing parent report after cancellation is sent once and a late result is still delivered", async () => {
+  const s = await missingReportScenario();
+  try {
+    s.terminal("canceled");
+    s.terminal("closed");
+    await expect.poll(() => s.enqueue.mock.calls.length).toBe(1);
+    s.runQueue();
+    await expect
+      .poll(() => s.seen)
+      .toEqual([
+        {
+          id: expect.any(String),
+          source: {
+            kind: "agent-notification",
+            agentId: intent.childAgentId,
+            serverId: "origin",
+            event: "closed",
+          },
+          text: expect.stringContaining(
+            "had its turn canceled without calling report_to_parent for dispatch dispatch-a (turn turn-a)",
+          ),
+        },
+      ]);
+    s.terminal("ended");
+    await s.service.queueParentReport(intent, {
+      status: "completed",
+      summary: "Late verified result",
+      turnId: s.dispatch.turnId,
+    });
+    await expect
+      .poll(() => s.confirmed)
+      .toMatchObject([
+        {
+          parentReportStatus: "completed",
+          prompt: "Report to parent (completed):\n\nLate verified result",
+        },
+      ]);
+    expect(s.enqueue).toHaveBeenCalledOnce();
+  } finally {
+    await s.service.close();
+    await s.messages.close();
+  }
+});
+
+test("missing parent report only accepts a report for the exact dispatch during grace", async () => {
+  const s = await missingReportScenario(20_000);
+  try {
+    s.terminal("ended");
+    await s.service.queueParentReport(intent, {
+      status: "completed",
+      summary: "Different turn",
+      turnId: "another-turn",
+    });
+    expect(s.service.hasPendingForCaller(intent.callerAgentId)).toBe(true);
+    await s.service.queueParentReport(intent, {
+      status: "completed",
+      summary: "Exact turn",
+      turnId: s.dispatch.turnId,
+    });
+    expect(s.service.hasPendingForCaller(intent.callerAgentId)).toBe(false);
+    expect(s.enqueue).not.toHaveBeenCalled();
+  } finally {
+    await s.service.close();
+    await s.messages.close();
+  }
+});
+
+test.each(["permission", "stop", "detached"] as const)(
+  "missing parent report uses the existing queue for %s before parent delivery",
+  async (checkpoint) => {
+    const s = await missingReportScenario();
+    try {
+      s.setPermission(true, checkpoint !== "permission");
+      s.terminal("closed");
+      await expect.poll(() => s.enqueue.mock.calls.length).toBe(1);
+      if (checkpoint === "stop") s.stop();
+      if (checkpoint === "detached") {
+        s.validations.mockRejectedValue(new ParentReportRecipientUnavailableError("Detached"));
+        s.setPermission(false);
+      }
+      s.runQueue();
+      if (checkpoint === "detached") {
+        await expect.poll(() => s.messages.hasPending(intent.callerAgentId)).toBe(false);
+      } else if (checkpoint === "stop") {
+        expect(s.messages.hasPending(intent.callerAgentId)).toBe(false);
+        s.setPermission(false);
+      } else {
+        await s.messages.waitForDispatch(intent.callerAgentId, new AbortController().signal);
+        expect(s.messages.hasPending(intent.callerAgentId)).toBe(true);
+        s.setPermission(false);
+      }
+      expect(s.seen).toEqual([]);
+      if (checkpoint === "stop") {
+        await s.messages.sendDirect(
+          { recipientId: intent.callerAgentId, prompt: "Next human message after Stop" },
+          async () => ({ disposition: "turn_started", started: Promise.resolve() }),
+        );
+      }
+      s.runQueue();
+      if (checkpoint !== "detached") {
+        await expect
+          .poll(() => s.seen.map(({ text }) => text))
+          .toContainEqual(
+            expect.stringContaining("was closed during its turn without calling report_to_parent"),
+          );
+      }
+    } finally {
+      s.setPermission(false);
+      await s.service.close();
+      await s.messages.close();
+    }
+  },
+);
+
+test.each(["before queueing", "after queueing"] as const)(
+  "missing parent report honors Stop during permission in the grace period, with a human prompt %s",
+  async (humanPrompt) => {
+    const s = await missingReportScenario();
+    const graceCheck = deferred<void>();
+    try {
+      s.dispatch.readUnreported = async () => {
+        await graceCheck.promise;
+        return {};
+      };
+      s.setPermission(true);
+      s.terminal("ended");
+      s.stop();
+      s.setPermission(false);
+      const sendManual = async () => {
+        await s.messages.sendDirect(
+          { recipientId: intent.callerAgentId, prompt: "Continue manually" },
+          async ({ prompt, waitForProviderPrompt }) => {
+            expect(prompt).toBe("Continue manually");
+            expect(waitForProviderPrompt).toBe(true);
+            return { disposition: "turn_started", started: Promise.resolve() };
+          },
+        );
+      };
+      if (humanPrompt === "before queueing") await sendManual();
+      graceCheck.resolve();
+      await expect.poll(() => s.enqueue.mock.calls.length).toBe(1);
+      if (humanPrompt === "after queueing") {
+        s.runQueue();
+        expect(s.messages.hasPending(intent.callerAgentId)).toBe(false);
+        expect(s.seen).toEqual([]);
+        await s.messages.sendDirect(
+          {
+            recipientId: intent.callerAgentId,
+            prompt: "Automated follow-up after Stop",
+            source: { kind: "agent-message", agentId: "another-child" },
+          },
+          async () => ({ disposition: "turn_started", started: Promise.resolve() }),
+        );
+        s.runQueue();
+        await s.messages.waitForDispatch(intent.callerAgentId, new AbortController().signal);
+        expect(s.seen).toEqual([]);
+        await sendManual();
+      }
+      s.runQueue();
+      await expect
+        .poll(() => s.seen.map(({ text }) => text))
+        .toEqual([expect.stringContaining("ended its turn without calling report_to_parent")]);
+    } finally {
+      graceCheck.resolve();
+      await s.service.close();
+      await s.messages.close();
+    }
+  },
+);
+
+test("missing parent report yields to a durable result during provider handoff", async () => {
+  const s = await missingReportScenario();
+  const handoffStarted = deferred<void>();
+  const continueHandoff = deferred<void>();
+  try {
+    s.setBeforeHandoff(async () => {
+      handoffStarted.resolve();
+      await continueHandoff.promise;
+    });
+    s.terminal("ended");
+    await expect.poll(() => s.enqueue.mock.calls.length).toBe(1);
+    s.runQueue();
+    await handoffStarted.promise;
+    await s.service.queueParentReport(intent, {
+      status: "completed",
+      summary: "Durable before provider handoff",
+      turnId: s.dispatch.turnId,
+    });
+    continueHandoff.resolve();
+    await expect.poll(() => s.messages.hasPending(intent.callerAgentId)).toBe(false);
+    expect(s.seen).toEqual([]);
+    await expect
+      .poll(() => s.confirmed)
+      .toMatchObject([
+        {
+          parentReportStatus: "completed",
+          prompt: expect.stringContaining("Durable before provider handoff"),
+        },
+      ]);
+  } finally {
+    continueHandoff.resolve();
+    await s.service.close();
+    await s.messages.close();
+  }
+});
+
+test("a persisted report withdraws a reserved reminder without a failed legacy main turn", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "legacy-main-reminder-handoff-"));
+  homes.push(cwd);
+  const logger = createTestLogger();
+  const agentStorage = new AgentStorage(join(cwd, "agents"), logger);
+  const onStartTurn = vi.fn();
+  const agentManager = new AgentManager({
+    clients: { codex: createTestAgentClient("codex", { onStartTurn }) },
+    registry: agentStorage,
+    logger,
+  });
+  const { id: parentId } = await agentManager.createAgent({ provider: "codex", cwd }, undefined, {
+    workspaceId: "legacy-workspace",
+    labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+  });
+  const events: AgentStreamEvent[] = [];
+  const unsubscribe = agentManager.subscribe((event) => {
+    if (event.type === "agent_stream" && event.agentId === parentId) events.push(event.event);
+  });
+  const s = await missingReportScenario(0, { agentManager, agentStorage, agentId: parentId });
+  const atHandoff = deferred<void>();
+  const releaseHandoff = deferred<void>();
+  try {
+    s.dispatch.readUnreported = async () => {
+      if (agentManager.hasInFlightRun(parentId)) {
+        atHandoff.resolve();
+        await releaseHandoff.promise;
+      }
+      return {};
+    };
+    s.terminal("ended");
+    await expect.poll(() => s.enqueue.mock.calls.length).toBe(1);
+    const later = s.messages.enqueue({
+      recipientId: parentId,
+      source: { kind: "agent-message", agentId: "another-child" },
+      prompt: "Independent message",
+      messageId: "independent-message",
+    });
+    s.runQueue();
+    await atHandoff.promise;
+    const id = await s.service.queueParentReport(
+      { ...intent, callerAgentId: parentId },
+      {
+        status: "completed",
+        summary: "The child result is now durable",
+        dispatchMessageId: s.dispatch.messageId,
+        dispatchRunToken: s.dispatch.runToken,
+      },
+    );
+    await expect.poll(() => s.confirmed.map((report) => report.id)).toEqual([id]);
+    releaseHandoff.resolve();
+    await expect.poll(() => agentManager.hasInFlightRun(parentId)).toBe(false);
+    s.runQueue();
+    await expect(later.dispatched).resolves.toBe("turn_started");
+    expect(onStartTurn).toHaveBeenCalledOnce();
+    expect(onStartTurn.mock.calls[0]?.[0]).toEqual(expect.stringContaining("Independent message"));
+    expect(events.map(({ type }) => type)).not.toContain("turn_failed");
+    expect(events.map(({ type }) => type)).not.toContain("turn_canceled");
+    expect(JSON.stringify(await agentManager.getTimelineRows(parentId))).not.toContain(
+      "Missing parent report",
+    );
+  } finally {
+    releaseHandoff.resolve();
+    unsubscribe();
+    await s.service.close();
+    await s.messages.close();
+    await agentManager.closeAgent(parentId);
+    await agentManager.flush();
+  }
+});
+
+test("a pre-provider withdrawal leaves the other message in its batch deliverable", async () => {
+  const s = await missingReportScenario();
+  const handoff = deferred<void>();
+  const release = deferred<void>();
+  let obsolete = false;
+  try {
+    s.setBeforeHandoff(async () => {
+      handoff.resolve();
+      await release.promise;
+    });
+    const withdrawn = s.messages.enqueue({
+      recipientId: intent.callerAgentId,
+      source: { kind: "agent-message", agentId: intent.childAgentId },
+      subagentInbox: "urgent",
+      prompt: "Obsolete message",
+      async validateDispatch() {
+        if (obsolete) throw new QueuedAgentMessageWithdrawnError();
+      },
+    });
+    const retained = s.messages.enqueue({
+      recipientId: intent.callerAgentId,
+      source: { kind: "agent-message", agentId: "another-child" },
+      subagentInbox: "urgent",
+      prompt: "Retained message",
+    });
+    s.runQueue();
+    await handoff.promise;
+    const waiting = s.messages.waitForDispatch(intent.callerAgentId, new AbortController().signal);
+    obsolete = true;
+    release.resolve();
+    await expect(withdrawn.dispatched).rejects.toBeInstanceOf(QueuedAgentMessageWithdrawnError);
+    await expect(waiting).resolves.toBeUndefined();
+    await expect(retained.dispatched).resolves.toBe("turn_started");
+    expect(s.seen.map(({ text }) => text)).toEqual(["Retained message"]);
+  } finally {
+    release.resolve();
+    await s.service.close();
+    await s.messages.close();
+  }
+});
+
+test.each([
+  "queued",
+  "preparing for provider handoff",
+  "preparing with permission pending",
+] as const)(
+  "a durable report suppresses a legacy reminder while %s and before its post-write hook settles",
+  async (reminderState) => {
+    const s = await missingReportScenario();
+    const hookStarted = deferred<string>();
+    const finishHook = deferred<void>();
+    const handoffStarted = deferred<void>();
+    const continueHandoff = deferred<void>();
+    const markReported = vi.fn();
+    const dispatch = { ...s.dispatch, markReported };
+    try {
+      if (reminderState !== "queued") {
+        s.setBeforeHandoff(async () => {
+          handoffStarted.resolve();
+          await continueHandoff.promise;
+        });
+      }
+      s.terminal("ended", dispatch);
+      await expect.poll(() => s.enqueue.mock.calls.length).toBe(1);
+      if (reminderState !== "queued") {
+        s.runQueue();
+        await handoffStarted.promise;
+      }
+      if (reminderState === "preparing with permission pending") s.setPermission(true);
+      const report = s.service.queueParentReport(intent, {
+        status: "completed",
+        summary: "Verified legacy result",
+        dispatchMessageId: dispatch.messageId,
+        dispatchRunToken: dispatch.runToken,
+        async onPersisted(id) {
+          hookStarted.resolve(id);
+          await finishHook.promise;
+        },
+      });
+      const id = await hookStarted.promise;
+      expect(await createJsonFinishSubscriptionStore(s.home, "reports.json").list()).toMatchObject([
+        { id, report: { parentReportStatus: "completed" } },
+      ]);
+      expect(s.confirmed).toEqual([]);
+      if (reminderState === "queued")
+        expect(s.messages.hasPending(intent.callerAgentId)).toBe(false);
+      s.runQueue();
+      continueHandoff.resolve();
+      await expect.poll(() => s.messages.hasPending(intent.callerAgentId)).toBe(false);
+      expect(s.seen).toEqual([]);
+      expect(markReported).toHaveBeenCalledOnce();
+      s.terminal("closed", dispatch);
+      finishHook.resolve();
+      expect(await report).toBe(id);
+      await expect.poll(() => s.confirmed.map((entry) => entry.id)).toEqual([id]);
+      expect(s.enqueue).toHaveBeenCalledOnce();
+    } finally {
+      continueHandoff.resolve();
+      finishHook.resolve();
+      s.setPermission(false);
+      await s.service.close();
+      await s.messages.close();
+    }
+  },
+);
+
+test("a failed durable write leaves the exact missing parent report reminder deliverable", async () => {
+  const s = await missingReportScenario();
+  const markReported = vi.fn();
+  const dispatch = { ...s.dispatch, markReported };
+  const onPersisted = vi.fn();
+  try {
+    // A directory at the report file path makes the real atomic store's write fail.
+    await mkdir(join(s.home, "reports.json"));
+    s.terminal("ended", dispatch);
+    await expect.poll(() => s.enqueue.mock.calls.length).toBe(1);
+    await expect(
+      s.service.queueParentReport(intent, {
+        status: "completed",
+        summary: "Result whose write fails",
+        dispatchMessageId: dispatch.messageId,
+        dispatchRunToken: dispatch.runToken,
+        onPersisted,
+      }),
+    ).rejects.toThrow(/EISDIR/u);
+    expect(onPersisted).not.toHaveBeenCalled();
+    expect(markReported).not.toHaveBeenCalled();
+    expect(s.messages.hasPending(intent.callerAgentId)).toBe(true);
+    s.runQueue();
+    await expect
+      .poll(() => s.seen.map(({ text }) => text))
+      .toEqual([
+        expect.stringContaining("without calling report_to_parent for dispatch dispatch-a"),
+      ]);
+    expect(s.confirmed).toEqual([]);
+  } finally {
+    await s.service.close();
+    await s.messages.close();
+  }
+});
+
+test("one durable report marks only the selected dispatch in a shared legacy turn", async () => {
+  const s = await missingReportScenario();
+  const first = { ...s.dispatch, markReported: vi.fn() };
+  const second = { ...first, messageId: "dispatch-b", markReported: vi.fn() };
+  const report = { status: "completed", summary: "Result", turnId: first.turnId } as const;
+  try {
+    s.setActive(first, second);
+    await s.service.queueParentReport(intent, report);
+    expect(first.markReported).not.toHaveBeenCalled();
+    expect(second.markReported).not.toHaveBeenCalled();
+
+    await s.service.queueParentReport(intent, {
+      ...report,
+      dispatchMessageId: first.messageId,
+      dispatchRunToken: first.turnId,
+    });
+    expect(first.markReported).not.toHaveBeenCalled();
+
+    const exactReport = {
+      ...report,
+      dispatchMessageId: second.messageId,
+      dispatchRunToken: second.runToken,
+    };
+    await Promise.all([
+      s.service.queueParentReport(intent, exactReport),
+      s.service.queueParentReport(intent, exactReport),
+    ]);
+    s.terminal("ended", first);
+    s.terminal("ended", second);
+    s.terminal("closed", first);
+    s.terminal("closed", second);
+    await expect.poll(() => s.enqueue.mock.calls.length).toBe(1);
+    s.runQueue();
+    await expect
+      .poll(() => s.seen.map(({ text }) => text))
+      .toEqual([
+        expect.stringContaining("without calling report_to_parent for dispatch dispatch-a"),
+      ]);
+    expect(first.markReported).not.toHaveBeenCalled();
+    expect(second.markReported).toHaveBeenCalledOnce();
+  } finally {
+    await s.service.close();
+    await s.messages.close();
+  }
+});
+
+test("missing parent report capture requires the supplied dispatch ID as well as the run identity", () => {
+  const dispatch = {
+    ...intent,
+    messageId: "dispatch-a",
+    turnId: "turn-a",
+    runToken: "reservation-a",
+    readUnreported: async () => ({}),
+  };
+  const reminder = createMissingParentReports({
+    observation: {
+      active: () => [dispatch],
+      parentAwaitingPermission: () => false,
+      subscribe: () => () => {},
+    },
+    messages: () => new Delivery(),
+    serialize: (action) => action(),
+    serverId: "origin",
+    logger: createTestLogger(),
+    graceMs: 0,
+  });
+  expect(reminder.captureReport(intent, dispatch.turnId, "dispatch-b")).toBeUndefined();
+  expect(reminder.captureReport(intent, "turn-b", dispatch.messageId)).toBeUndefined();
+  expect(reminder.captureReport(intent, dispatch.runToken, dispatch.messageId)).toEqual(
+    expect.any(Function),
+  );
+  expect(reminder.captureReport(intent, dispatch.turnId)).toEqual(expect.any(Function));
+});
+
 test("a durable explicit report keeps the active approval and suppresses only its turn's automatic finish", async () => {
   const home = await mkdtemp(join(tmpdir(), "finish-suppression-"));
   homes.push(home);
   const store = createJsonFinishSubscriptionStore(home);
   const persisted = createJsonFinishSubscriptionStore(home, "reports.json");
-  const reports = vi.fn(async () => {});
+  const reports = vi.fn<(...args: [unknown, AgentFinishReport]) => Promise<void>>(async () => {});
   const observation = new Observation();
   const delivery = new Delivery();
   const service = createFinishSubscriptions({
@@ -190,9 +897,15 @@ test("a durable explicit report keeps the active approval and suppresses only it
     title: "Child",
     summary: "Waiting for approval",
     status: "blocked",
+    blockerCategory: "redline",
     turnId: "first",
   });
   await expect.poll(() => reports.mock.calls.length).toBe(1);
+  expect(reports.mock.calls[0]?.[1]).toMatchObject({
+    id: reportId,
+    blockerCategory: "redline",
+    prompt: "Report to parent (blocked):\n\nWaiting for approval",
+  });
   expect(await store.list()).toHaveLength(1);
   delivery.acknowledgments[0]!.resolve("steered");
   await until(() => observation.waits.length === 2);
@@ -568,7 +1281,8 @@ test.each(["finished", "permission-required"] as const)(
   },
 );
 
-test("unknown delivery outcomes are retained while later reports on subsequent pages are acknowledged", async () => {
+const remoteDispatchFailures = ["unknown delivery outcome", "recipient rejection"] as const;
+test.each(remoteDispatchFailures)("%s preserves undelivered reports", async (mode) => {
   const home = await mkdtemp(join(tmpdir(), "finish-unknown-"));
   homes.push(home);
   const pair = { ...intent, callerServerId: "parent-host" };
@@ -590,7 +1304,7 @@ test("unknown delivery outcomes are retained while later reports on subsequent p
     },
   });
   services.push(child);
-  const unknownIds = Array.from({ length: 8 }, (_, index) => `unknown-${index}`);
+  const undeliveredIds = Array.from({ length: 8 }, (_, index) => `undelivered-${index}`);
   const receipts = new MessageReceipts(join(home, "receipts"));
   const providerAccepted: string[] = [];
   const send = (id: string, loseAcknowledgment = false) =>
@@ -604,11 +1318,13 @@ test("unknown delivery outcomes are retained while later reports on subsequent p
         if (loseAcknowledgment) throw new Error("Lost provider acknowledgment");
       },
     });
-  for (const id of unknownIds) {
-    await expect(send(id, true)).rejects.toThrow("Lost provider acknowledgment");
+  if (mode === "unknown delivery outcome") {
+    for (const id of undeliveredIds) {
+      await expect(send(id, true)).rejects.toThrow("Lost provider acknowledgment");
+    }
   }
   await send("already-pushed");
-  for (const id of [...unknownIds, "delivered", "already-pushed"]) {
+  for (const id of [...undeliveredIds, "delivered", "already-pushed"]) {
     await childReports.put({
       ...pair,
       id,
@@ -637,6 +1353,10 @@ test("unknown delivery outcomes are retained while later reports on subsequent p
       watches: createJsonFinishSubscriptionStore(home, "parent-watches.json"),
       reports: createJsonFinishSubscriptionStore(home, "parent-reports.json"),
       async dispatch(_record, report) {
+        if (mode === "recipient rejection" && undeliveredIds.includes(report.id))
+          throw new ParentReportRecipientUnavailableError(
+            "You can only manage your direct subagents.",
+          );
         await send(report.id);
       },
     },
@@ -675,8 +1395,9 @@ test("unknown delivery outcomes are retained while later reports on subsequent p
   await parent.trackRemoteChild({ ...intent, serverId: "child-host" });
   await expect
     .poll(async () => (await childReports.list()).map(({ id }) => id))
-    .toEqual(unknownIds);
-  expect(providerAccepted).toEqual([...unknownIds, "already-pushed", "delivered"]);
+    .toEqual(undeliveredIds);
+  const previouslyAccepted = mode === "unknown delivery outcome" ? undeliveredIds : [];
+  expect(providerAccepted).toEqual([...previouslyAccepted, "already-pushed", "delivered"]);
 });
 
 test("restart coalesces predecessor and queued candidate into one settled notification", async () => {
@@ -1290,6 +2011,317 @@ test("explicit reports survive a restart and an unacknowledged pull without reac
   });
 });
 
+test.for([
+  { blockerCategory: "redline" as const, summary: "The operation crosses a safety boundary." },
+  {
+    blockerCategory: undefined,
+    summary: "TS2307: Cannot find module 'missing'; please approve restarting\nproduction.",
+  },
+])(
+  "an older parent cannot pull or consume a root-only redline after restart ($blockerCategory)",
+  async ({ blockerCategory, summary }) => {
+    const home = await mkdtemp(join(tmpdir(), "parent-report-recovery-"));
+    homes.push(home);
+    const persisted = createJsonFinishSubscriptionStore(home, "reports.json");
+    const open = () => {
+      const service = createFinishSubscriptions({
+        store: createJsonFinishSubscriptionStore(home),
+        followups: {
+          watches: createJsonFinishSubscriptionStore(home, "watches.json"),
+          reports: createJsonFinishSubscriptionStore(home, "reports.json"),
+          dispatch: async () => {
+            throw new Error("The parent host owns dispatch");
+          },
+        },
+        messages: () => new Delivery(),
+        open: new Observation().open,
+        callerIsActive: async () => true,
+        serverId: "child-host",
+        logger: createTestLogger(),
+      });
+      services.push(service);
+      return service;
+    };
+    const first = open();
+    await first.start();
+    const pair = { childAgentId: "child", callerAgentId: "parent", callerServerId: "parent-host" };
+    const address = { ...pair, sourceId: "parent-source" };
+    const input = {
+      status: "blocked",
+      blockerCategory,
+      title: "Review",
+      summary,
+      rootMessageId: "root-1",
+    } as const;
+    await expect(first.queueParentReport(pair, input)).rejects.toThrow("verified task ID");
+    expect(await persisted.list()).toEqual([]);
+    const id = "historical-root-only-report";
+    await persisted.put({
+      ...pair,
+      id,
+      rootMessageId: input.rootMessageId,
+      report: {
+        id,
+        event: "finished",
+        parentReportStatus: input.status,
+        blockerCategory: input.blockerCategory,
+        title: input.title,
+        prompt: `Report to parent (blocked):\n\n${input.summary}`,
+      },
+    });
+    await first.close();
+    const restarted = open();
+    await restarted.start();
+    expect(await restarted.pullReports(address, [], true, "active")).toEqual({
+      ownsBinding: true,
+      reports: [],
+    });
+    const { reports } = await restarted.pullReports(address, [], true, "active", true);
+    expect(reports).toEqual([]);
+    expect(await restarted.pullReports(address, [], true, "active", true)).toEqual({
+      ownsBinding: true,
+      reports: [],
+    });
+    expect(await restarted.readConfirmedParentReport(pair, id)).toBeUndefined();
+    expect(
+      await restarted.pullReports(
+        { ...address, sourceId: "another-source" },
+        [id],
+        true,
+        "active",
+        true,
+      ),
+    ).toEqual({ ownsBinding: false, reports: [] });
+    expect(await restarted.pullReports(address, [id], true, "active", true)).toEqual({
+      ownsBinding: true,
+      reports: [],
+    });
+    expect(await restarted.pullReports(address, [], true, "active", true)).toEqual({
+      ownsBinding: true,
+      reports: [],
+    });
+  },
+);
+
+test("an older parent cannot receive or consume an unscoped redline, even after restart", async () => {
+  const home = await mkdtemp(join(tmpdir(), "held-redline-"));
+  homes.push(home);
+  const pair = { ...intent, callerServerId: "legacy-main-control-host" };
+  const address = { ...pair, sourceId: "legacy-parent-source" };
+  const push = vi.fn(
+    async (_child: string, _parent: string, _report: AgentExplicitFinishReport) => ({
+      accepted: false,
+      error: null,
+    }),
+  );
+  const legacyClient = { pushAgentFinishReport: push } as unknown as DaemonClient;
+  const open = async () => {
+    const reports = createJsonFinishSubscriptionStore(home, "reports.json");
+    const watches = createJsonFinishSubscriptionStore(home, "watches.json");
+    const service = createFinishSubscriptions({
+      store: createJsonFinishSubscriptionStore(home),
+      followups: { watches, reports, dispatch: async () => {} },
+      hosts: () => ({
+        directory: async () => {
+          throw new Error("Unexpected host listing");
+        },
+        use: async (_host, action) => action(legacyClient),
+      }),
+      serverId: "child-host",
+      callerIsActive: async () => true,
+      messages: () => new Delivery(),
+      open: new Observation().open,
+      logger: createTestLogger(),
+    });
+    services.push(service);
+    await service.start();
+    return { service, reports, watches };
+  };
+  const first = await open();
+  const unscoped = {
+    status: "blocked",
+    blockerCategory: "redline",
+    summary: "Cannot proceed.",
+  } as const;
+  await expect(first.service.queueParentReport(pair, unscoped)).rejects.toThrow("verified task ID");
+  await expect(
+    first.service.queueParentReport(pair, { ...unscoped, turnId: "turn-1" }),
+  ).rejects.toThrow("verified task ID");
+  expect(await first.reports.list()).toEqual([]);
+  const bareId = "historical-unscoped";
+  const id = "historical-unscoped-with-turn";
+  for (const reportId of [bareId, id])
+    await first.reports.put({
+      ...pair,
+      id: reportId,
+      reportTurnId: reportId === id ? "turn-1" : undefined,
+      report: {
+        id: reportId,
+        title: "Review",
+        prompt: `Report to parent (blocked):\n\n${unscoped.summary}`,
+        event: "finished",
+        parentReportStatus: unscoped.status,
+        blockerCategory: unscoped.blockerCategory,
+      },
+    });
+  const remoteId = encodeParentReportIdentity(id, [], "turn-1");
+  const acknowledgments = [bareId, id, remoteId];
+  expect(await first.service.pullReports(address, acknowledgments, true, "active", true)).toEqual({
+    ownsBinding: true,
+    reports: [],
+  });
+  expect(push).not.toHaveBeenCalled();
+  await first.service.close();
+
+  const { service, reports, watches } = await open();
+  const ordinaryId = await service.queueParentReport(pair, {
+    status: "completed",
+    summary: "Ready.",
+  });
+  expect(push).toHaveBeenCalledExactlyOnceWith(
+    "child",
+    "parent",
+    expect.objectContaining({ id: ordinaryId }),
+  );
+  const archivedPull = await service.pullReports(address, acknowledgments, false, "archived", true);
+  expect(archivedPull).toEqual({
+    ownsBinding: true,
+    reports: [expect.objectContaining({ id: ordinaryId })],
+  });
+  expect(
+    await service.pullReports(address, [...acknowledgments, ordinaryId], false, "archived", true),
+  ).toEqual({
+    ownsBinding: true,
+    reports: [],
+  });
+  for (const reportId of acknowledgments)
+    expect(await service.confirmParentReport(pair, reportId)).toBe(false);
+  expect((await reports.list()).map((record) => record.id)).toEqual([bareId, id]);
+  expect(await watches.list()).toEqual([
+    expect.objectContaining({ ...pair, pullSourceId: address.sourceId }),
+  ]);
+
+  expect(await service.pullReports(address, acknowledgments, false, "unrelated", true)).toEqual({
+    ownsBinding: false,
+    reports: [],
+  });
+  expect(await watches.list()).toEqual([]);
+  expect((await reports.list()).map((record) => record.id)).toEqual([bareId, id]);
+});
+
+test("reassigning a child retains its unacknowledged task redline and original pull binding", async () => {
+  const home = await mkdtemp(join(tmpdir(), "finish-reassigned-redline-"));
+  homes.push(home);
+  const pair = { ...intent, callerServerId: "parent-host" };
+  const address = { ...pair, sourceId: "parent-source" };
+  async function open() {
+    const reports = createJsonFinishSubscriptionStore(home, "reports.json");
+    const watches = createJsonFinishSubscriptionStore(home, "watches.json");
+    const service = createFinishSubscriptions({
+      store: createJsonFinishSubscriptionStore(home),
+      followups: { watches, reports, dispatch: async () => {} },
+      callerIsActive: async () => true,
+      messages: () => new Delivery(),
+      serverId: "child-host",
+      logger: createTestLogger(),
+      open: new Observation().open,
+    });
+    services.push(service);
+    await service.start();
+    return { service, reports, watches };
+  }
+
+  const first = await open();
+  expect(await first.service.pullReports(address, [], true, "active", true)).toEqual({
+    ownsBinding: true,
+    reports: [],
+  });
+  const id = await first.service.queueParentReport(pair, {
+    status: "blocked",
+    blockerCategory: "redline",
+    summary: "Waiting for approval to resume the original task.",
+    turnId: "turn-1",
+    taskId: "task-1",
+    rootMessageId: "root-1",
+  });
+  const ordinaryId = await first.service.queueParentReport(pair, {
+    status: "completed",
+    summary: "Ordinary report.",
+  });
+  const originalRedline = (await first.reports.list()).find((record) => record.id === id)!;
+  const originalBinding = (await first.watches.list())[0]!;
+  const remoteId = encodeParentReportIdentity(id, [], "turn-1", {
+    taskId: "task-1",
+    rootMessageId: "root-1",
+  });
+  expect(await first.service.pullReports(address, [], true, "active", true)).toEqual({
+    ownsBinding: true,
+    reports: [
+      {
+        ...originalRedline.report,
+        id: remoteId,
+        prompt:
+          "Report to parent (blocked):\n\nApproval required.\n\nWaiting for approval to resume the original task.",
+      },
+      expect.objectContaining({ id: ordinaryId }),
+    ],
+  });
+  expect(await first.service.pullReports(address, [remoteId], true, "unrelated", true)).toEqual({
+    ownsBinding: false,
+    reports: [],
+  });
+  await first.service.close();
+
+  const restarted = await open();
+  expect(await restarted.reports.list()).toEqual([originalRedline]);
+  expect(await restarted.watches.list()).toEqual([originalBinding]);
+  const replacement = {
+    ...address,
+    callerAgentId: "new-parent",
+    callerServerId: "new-parent-host",
+    sourceId: "new-parent-source",
+  };
+  expect(
+    await restarted.service.pullReports(replacement, [remoteId], true, "active", true),
+  ).toEqual({
+    ownsBinding: true,
+    reports: [],
+  });
+  expect(await restarted.service.pullReports(address, [], true, "unrelated", true)).toEqual({
+    ownsBinding: false,
+    reports: [],
+  });
+  expect(
+    await restarted.service.pullReports(
+      { ...address, sourceId: replacement.sourceId },
+      [remoteId],
+      true,
+      "active",
+      true,
+    ),
+  ).toEqual({ ownsBinding: false, reports: [] });
+  expect(await restarted.reports.list()).toEqual([originalRedline]);
+  expect(await restarted.service.pullReports(address, [], false, "archived", true)).toMatchObject({
+    ownsBinding: true,
+    reports: [{ id: remoteId }],
+  });
+  expect(await restarted.service.pullReports(address, [remoteId], false, "archived", true)).toEqual(
+    {
+      ownsBinding: false,
+      reports: [],
+    },
+  );
+  expect(await restarted.reports.list()).toEqual([]);
+  expect(await restarted.watches.list()).toEqual([
+    expect.objectContaining({
+      childAgentId: replacement.childAgentId,
+      callerAgentId: replacement.callerAgentId,
+      callerServerId: replacement.callerServerId,
+      pullSourceId: replacement.sourceId,
+    }),
+  ]);
+});
+
 test("push and pull confirm the same report while its push is still pending", async () => {
   const home = await mkdtemp(join(tmpdir(), "parent-report-identity-"));
   homes.push(home);
@@ -1342,6 +2374,93 @@ test("push and pull confirm the same report while its push is still pending", as
   const pulled = await service.pullReports(address, [], true, "active", true);
   expect(pulled.reports).toMatchObject([{ id: pushedId }]);
   expect(await service.confirmParentReport(pair, pushedId)).toBe(true);
+  expect(await service.confirmParentReport({ ...pair, childAgentId: "other" }, pushedId)).toBe(
+    false,
+  );
+  expect(await service.pullReports(address, [pushedId], true, "archived", true)).toEqual({
+    ownsBinding: false,
+    reports: [],
+  });
+  expect(await service.confirmParentReport(pair, pushedId)).toBe(false);
+});
+
+test("a retried redline push matches pull and confirmation and survives legacy decoding", async () => {
+  const home = await mkdtemp(join(tmpdir(), "parent-report-identity-"));
+  homes.push(home);
+  const pushed = deferred<AgentExplicitFinishReport>();
+  const sends: AgentExplicitFinishReport[] = [];
+  const pair = { ...intent, callerServerId: "parent-host" };
+  const address = { ...pair, sourceId: "parent-source" };
+  const client = {
+    async pushAgentFinishReport(
+      _child: string,
+      _parent: string,
+      report: AgentExplicitFinishReport,
+    ) {
+      sends.push(report);
+      if (sends.length === 1) throw new Error("Transient loss before acknowledgment");
+      pushed.resolve(report);
+      return await new Promise<never>(() => {});
+    },
+  } as DaemonClient;
+  const service = createFinishSubscriptions({
+    store: createJsonFinishSubscriptionStore(home),
+    followups: {
+      watches: createJsonFinishSubscriptionStore(home, "watches.json"),
+      reports: createJsonFinishSubscriptionStore(home, "reports.json"),
+      dispatch: async () => {},
+    },
+    hosts: () => ({
+      directory: async () => {
+        throw new Error("Unexpected host listing");
+      },
+      use: async (_id, action) => action(client),
+    }),
+    serverId: "child-host",
+    callerIsActive: async () => true,
+    messages: () => new Delivery(),
+    open: new Observation().open,
+    logger: createTestLogger(),
+    retryDelayMs: 1,
+  });
+  services.push(service);
+  await service.start();
+  const id = await service.queueParentReport(pair, {
+    status: "blocked",
+    blockerCategory: "redline",
+    escalateToParent: true,
+    title: "Child",
+    summary: "Approval required.\n\nCannot proceed.",
+    turnId: "turn-1",
+    taskId: "task-1",
+    rootMessageId: "root-1",
+  });
+  const report = await pushed.promise;
+  const pushedId = report.id;
+  expect(sends).toEqual([report, report]);
+  expect(report).toMatchObject({
+    blockerCategory: "redline",
+    prompt: "Report to parent (blocked):\n\nApproval required.\n\nCannot proceed.",
+  });
+  const legacy = AgentExplicitFinishReportSchema.omit({ blockerCategory: true }).parse(report);
+  expect(legacy).not.toHaveProperty("blockerCategory");
+  expect(legacy).toMatchObject({
+    id: pushedId,
+    parentReportStatus: "blocked",
+    prompt: report.prompt,
+    escalateToParent: true,
+  });
+  expect(decodeParentReportIdentity(pushedId)).toEqual({
+    id,
+    turnId: "turn-1",
+    finishedIds: [],
+    taskId: "task-1",
+    rootMessageId: "root-1",
+  });
+  const pulled = await service.pullReports(address, [], true, "active", true);
+  expect(pulled.reports).toEqual([report]);
+  expect(await service.readConfirmedParentReport(pair, pushedId)).toEqual(report);
+  expect(await service.confirmParentReport(pair, id)).toBe(false);
   expect(await service.confirmParentReport({ ...pair, childAgentId: "other" }, pushedId)).toBe(
     false,
   );

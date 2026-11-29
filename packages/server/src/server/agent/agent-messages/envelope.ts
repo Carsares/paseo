@@ -3,6 +3,7 @@ import { WORKSPACE_TASK_LEDGER_HEADER } from "../task-ledger/index.js";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { AgentReportBlockerCategorySchema } from "@getpaseo/protocol/agent-message";
 import { z } from "zod";
 import type {
   AgentPromptContentBlock,
@@ -58,6 +59,7 @@ const sourceSchema = z.discriminatedUnion("kind", [
     serverId: z.string().min(1).optional(),
     title: z.string().min(1).optional(),
     reportStatus: z.enum(["completed", "blocked"]).optional(),
+    blockerCategory: AgentReportBlockerCategorySchema.optional(),
     escalateToParent: z.boolean().optional(),
     taskId: z.string().min(1).optional(),
     rootMessageId: z.string().min(1).optional(),
@@ -790,6 +792,15 @@ function formatPeerWorkspaceEnvelope(
   return `<paseo-system version="1" kind="peer-workspace-message" ${attrs}>\n${escapeXml(guardedText)}\n</paseo-system>`;
 }
 
+function formatReportAttributes(source: AgentPromptSource | null) {
+  if (source?.kind !== "agent-message") return "";
+  return (
+    xmlAttr("report-status", source.reportStatus) +
+    (source.reportStatus === "blocked" ? xmlAttr("blocker-category", source.blockerCategory) : "") +
+    (source.escalateToParent === true ? ' escalate-to-parent="true"' : "")
+  );
+}
+
 export function formatAgentMessage(rawMessage: AgentMessage, recipientId?: string): string {
   const message = promotePeerTransportMessage(rawMessage, recipientId);
   const { source, text } = message;
@@ -805,19 +816,12 @@ export function formatAgentMessage(rawMessage: AgentMessage, recipientId?: strin
   const server = xmlAttr("source-server-id", source?.serverId);
   const title = xmlAttr("source-agent-title", source?.title);
   const event = source?.kind === "agent-notification" ? ` event="${source.event}"` : "";
-  const status =
-    source?.kind === "agent-message" && source.reportStatus
-      ? ` report-status="${source.reportStatus}"`
-      : "";
-  const escalate =
-    source?.kind === "agent-message" && source.escalateToParent === true
-      ? ' escalate-to-parent="true"'
-      : "";
+  const report = formatReportAttributes(source);
   const topic =
     source?.kind === "agent-message" || source?.kind === "agent-notification"
       ? xmlAttr("task-id", source.taskId) + xmlAttr("root-message-id", source.rootMessageId)
       : "";
-  return `<paseo-system version="1" ${attributes} message-id="${escapeXml(message.id)}"${server}${title}${event}${status}${escalate}${topic}>\n${escapeXml(text)}\n</paseo-system>`;
+  return `<paseo-system version="1" ${attributes} message-id="${escapeXml(message.id)}"${server}${title}${event}${report}${topic}>\n${escapeXml(text)}\n</paseo-system>`;
 }
 
 function parsePeerWorkspaceEnvelope(
@@ -883,6 +887,9 @@ export function parseAgentMessage(text: string): AgentMessage | null {
     title: attributes.get("source-agent-title"),
     url: attributes.get("source-url"),
     ...(attributes.has("report-status") ? { reportStatus: attributes.get("report-status") } : {}),
+    ...(attributes.get("report-status") === "blocked" && attributes.has("blocker-category")
+      ? { blockerCategory: attributes.get("blocker-category") }
+      : {}),
     ...(attributes.get("escalate-to-parent") === "true" ? { escalateToParent: true } : {}),
     ...(attributes.has("task-id") ? { taskId: attributes.get("task-id") } : {}),
     ...(attributes.has("root-message-id")
@@ -1138,9 +1145,10 @@ export function projectedPeerMessagePrefix(
 }
 
 function reportMetadata(source: Extract<AgentPromptSource, { kind: "agent-message" }>) {
-  const { reportStatus, escalateToParent, taskId, rootMessageId } = source;
+  const { reportStatus, blockerCategory, escalateToParent, taskId, rootMessageId } = source;
   return {
     ...(reportStatus ? { reportStatus } : {}),
+    ...(reportStatus === "blocked" && blockerCategory ? { blockerCategory } : {}),
     ...(escalateToParent === true ? { escalateToParent: true } : {}),
     ...(taskId ? { taskId } : {}),
     ...(rootMessageId ? { rootMessageId } : {}),

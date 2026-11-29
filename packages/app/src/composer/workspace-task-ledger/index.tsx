@@ -4,6 +4,7 @@ import { Text, View } from "react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
 import { ComposerTrackPill, ComposerTrackRow } from "@/composer/tracks";
+import { PressHighlight } from "@/components/ui/press-highlight";
 import { useRetainedPanelActive } from "@/components/retained-panel";
 import { usePaneContext } from "@/panels/pane-context";
 import { useHostFeature } from "@/runtime/host-features";
@@ -124,71 +125,134 @@ function WorkspaceTaskRow({
   mainAgentId?: string | null;
   task: WorkspaceTaskSummary;
 }) {
-  const { t, i18n } = useTranslation();
   const { tabId } = usePaneContext();
-  const boundCount = new Intl.NumberFormat(i18n.resolvedLanguage).format(task.participants.length);
-  const leadAgentId = task.leadAgentId ?? task.participants[0]?.agentId ?? null;
-  const handleOpenLeadBeside = useCallback(() => {
+  const openLead = useTaskLead({ serverId, workspaceId, mainAgentId, task, tabId });
+  return (
+    <ComposerTrackRow onPress={openLead} accessibilityLabel={openLead ? task.title : undefined}>
+      <WorkspaceTaskDetails task={task} />
+    </ComposerTrackRow>
+  );
+}
+
+interface TaskLeadProps extends WorkspaceTaskLedgerProps {
+  task: WorkspaceTaskSummary;
+  tabId?: string;
+  onOpenLead?: () => void;
+}
+
+function useTaskLead({
+  serverId,
+  workspaceId,
+  mainAgentId,
+  task,
+  tabId,
+  onOpenLead,
+}: TaskLeadProps) {
+  const lead = task.leadAgentId
+    ? { agentId: task.leadAgentId, serverId: task.leadServerId }
+    : task.participants[0];
+  const leadAgentId = lead?.agentId;
+  const leadServerId = lead?.serverId;
+  const { taskId, title } = task;
+  const openLead = useCallback(() => {
     if (!leadAgentId) return;
     openSubagentFromTopic({
       serverId,
       workspaceId,
-      targetServerId: task.leadServerId,
+      targetServerId: leadServerId,
       targetAgentId: leadAgentId,
       mainAgentId,
-      topicKey: `task:${task.taskId}`,
-      promptPreview: task.title,
+      topicKey: `task:${taskId}`,
+      promptPreview: title,
       parentTabId: tabId,
       location: "side",
     });
+    onOpenLead?.();
   }, [
     leadAgentId,
+    leadServerId,
     mainAgentId,
+    onOpenLead,
     serverId,
     tabId,
-    task.leadServerId,
-    task.taskId,
-    task.title,
+    taskId,
+    title,
     workspaceId,
   ]);
+  return leadAgentId ? openLead : undefined;
+}
+
+interface TaskEntryProps extends WorkspaceTaskLedgerProps {
+  taskId: string;
+  onOpenLead(): void;
+}
+
+export function WorkspaceTaskLedgerEntry({ taskId, ...scope }: TaskEntryProps) {
+  const { t } = useTranslation();
+  const { serverId, workspaceId } = scope;
+  const supported = useHostFeature(serverId, "workspaceTaskLedger");
+  const { query, available } = useWorkspaceTasks(serverId, workspaceId, supported);
+  if (!available) return <Text>{t("workspace.terminal.hostDisconnected")}</Text>;
+  if (!supported || query.isError) {
+    return <Text role="alert">{t("workspaceTaskLedger.loadFailed")}</Text>;
+  }
+  if (!query.data) return <Text>{t("common.loading")}</Text>;
+  const task = query.data.find((entry) => entry.taskId === taskId);
+  if (!task) return <Text role="alert">{t("workspaceTaskLedger.loadFailed")}</Text>;
+  return <WorkspaceTaskEntry task={task} {...scope} />;
+}
+
+function WorkspaceTaskEntry(props: TaskLeadProps) {
+  const openLead = useTaskLead(props);
+  const details = <WorkspaceTaskDetails task={props.task} />;
+  if (!openLead) return details;
+  return (
+    <PressHighlight
+      accessibilityLabel={props.task.title}
+      accessibilityRole="button"
+      onPress={openLead}
+    >
+      {details}
+    </PressHighlight>
+  );
+}
+
+function WorkspaceTaskDetails({ task }: { task: WorkspaceTaskSummary }) {
+  const { t, i18n } = useTranslation();
+  const boundCount = new Intl.NumberFormat(i18n.resolvedLanguage).format(task.participants.length);
   // The progress event lacks a host ID and is displayed at task level.
   const recent = task.latestProgress;
   const progressKind = recentProgressKinds.find((kind) => kind === recent?.kind) ?? "updated";
   return (
-    <ComposerTrackRow
-      onPress={leadAgentId ? handleOpenLeadBeside : undefined}
-      accessibilityLabel={leadAgentId ? `${task.title}` : undefined}
-    >
-      <View style={styles.row}>
-        <Text style={styles.title}>{task.title}</Text>
+    <View style={styles.row}>
+      <Text style={styles.title}>{task.title}</Text>
+      <Text style={styles.detail}>
+        {t(`workspaceTaskLedger.status.${task.status}`)} · {task.tier}
+        {task.participants.length > 0
+          ? ` · ${t("workspaceTaskLedger.boundSessions", { total: boundCount })}`
+          : ""}
+      </Text>
+      {recent ? (
         <Text style={styles.detail}>
-          {t(`workspaceTaskLedger.status.${task.status}`)} · {task.tier}
-          {task.participants.length > 0
-            ? ` · ${t("workspaceTaskLedger.boundSessions", { total: boundCount })}`
-            : ""}
+          {t("workspaceTaskLedger.recentProgress", {
+            event: t(`workspaceTaskLedger.progressKind.${progressKind}`),
+          })}
         </Text>
-        {recent ? (
-          <Text style={styles.detail}>
-            {t("workspaceTaskLedger.recentProgress", {
-              event: t(`workspaceTaskLedger.progressKind.${progressKind}`),
-            })}
-          </Text>
-        ) : null}
-        {task.verificationState ? (
-          <Text style={styles.detail}>
-            {t("workspaceTaskLedger.verification", {
-              state: t(`workspaceTaskLedger.verificationState.${task.verificationState}`),
-            })}
-          </Text>
-        ) : null}
-        {task.blockingQuestion ? (
-          <Text style={styles.detail}>
-            {t("workspaceTaskLedger.blockingQuestion", { question: task.blockingQuestion })}
-          </Text>
-        ) : null}
-        {task.handoffSummary ? <Text style={styles.detail}>{task.handoffSummary}</Text> : null}
-      </View>
-    </ComposerTrackRow>
+      ) : null}
+      {task.verificationState ? (
+        <Text style={styles.detail}>
+          {t("workspaceTaskLedger.verification", {
+            state: t(`workspaceTaskLedger.verificationState.${task.verificationState}`),
+          })}
+        </Text>
+      ) : null}
+      {task.blockingQuestion ? (
+        <Text style={styles.detail}>
+          {t("workspaceTaskLedger.blockingQuestion", { question: task.blockingQuestion })}
+        </Text>
+      ) : null}
+      {task.handoffSummary ? <Text style={styles.detail}>{task.handoffSummary}</Text> : null}
+    </View>
   );
 }
 

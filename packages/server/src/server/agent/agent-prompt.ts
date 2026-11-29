@@ -7,6 +7,7 @@ import {
 import type { Logger } from "pino";
 
 import {
+  AgentTurnStartCanceledError,
   AgentTurnStartRejectedError,
   PeerRecipientNotReadyError,
   type AgentCommandOutcome,
@@ -134,6 +135,15 @@ export type AgentRunController = Pick<
 };
 
 export class AgentTurnBusyError extends Error {}
+
+/** A queued message became obsolete before the provider received it. */
+export class QueuedAgentMessageWithdrawnError extends AgentTurnStartCanceledError {
+  constructor() {
+    super();
+    this.name = "QueuedAgentMessageWithdrawnError";
+    this.message = "Queued agent message was withdrawn";
+  }
+}
 
 export function peerRecipientRequiresOpenSession(): PeerRecipientNotReadyError {
   return new PeerRecipientNotReadyError(

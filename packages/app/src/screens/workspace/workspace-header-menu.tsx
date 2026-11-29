@@ -49,6 +49,9 @@ import {
   type UseWorkspaceScriptsMenuPagesInput,
 } from "@/screens/workspace/scripts";
 import { usePluginWorkspaceMenu } from "@/plugins";
+import { StatusBadge } from "@/components/ui/status-badge";
+import { WorkspaceBlockerMenuItems } from "@/workspace-blockers/control";
+import { useWorkspaceBlockers } from "@/workspace-blockers/queries";
 const ThemedEllipsis = withUnistyles(Ellipsis);
 const ThemedArchive = withUnistyles(Archive);
 const ThemedCopy = withUnistyles(Copy);
@@ -378,6 +381,7 @@ function HeaderMenuProfileItem({
 }
 
 export interface WorkspaceHeaderMenuMobileProps extends WorkspaceHeaderWorkspaceActions {
+  active?: boolean;
   pane?: WorkspaceCompactHeaderActions["pane"];
   onExitFocusMode?: () => void;
   normalizedServerId: string;
@@ -390,6 +394,7 @@ export interface WorkspaceHeaderMenuMobileProps extends WorkspaceHeaderWorkspace
 }
 
 export function WorkspaceHeaderMenuMobile({
+  active = true,
   normalizedServerId,
   normalizedWorkspaceId,
   scripts,
@@ -433,6 +438,12 @@ export function WorkspaceHeaderMenuMobile({
     () => [...scriptsMenu.pages, ...pluginMenu.pages],
     [scriptsMenu.pages, pluginMenu.pages],
   );
+  const blockers = useWorkspaceBlockers(normalizedServerId, normalizedWorkspaceId, active);
+  const total = blockers.length;
+  const blockerTitle = total > 0 ? t("workspaceBlockers.title", { total }) : null;
+  const actionsLabel = scriptsMenu.needsAttention
+    ? t("workspace.header.actions.workspaceActionsUnhealthy")
+    : t("workspace.header.actions.workspaceActions");
   return (
     <>
       <DropdownMenu compactMode="sheet">
@@ -440,17 +451,12 @@ export function WorkspaceHeaderMenuMobile({
           testID="workspace-header-menu-trigger"
           style={triggerStyle}
           accessibilityRole="button"
-          accessibilityLabel={
-            scriptsMenu.needsAttention
-              ? t("workspace.header.actions.workspaceActionsUnhealthy")
-              : t("workspace.header.actions.workspaceActions")
-          }
+          accessibilityLabel={blockerTitle ? `${actionsLabel} · ${blockerTitle}` : actionsLabel}
         >
-          {scriptsMenu.needsAttention ? (
-            <WorkspaceHeaderMenuAttentionTriggerIcon />
-          ) : (
-            <WorkspaceHeaderMenuTriggerIcon />
-          )}
+          <WorkspaceHeaderMobileMenuIcon
+            total={total}
+            scriptsNeedAttention={scriptsMenu.needsAttention}
+          />
         </DropdownMenuTrigger>
         <DropdownMenuContent
           align="start"
@@ -458,7 +464,20 @@ export function WorkspaceHeaderMenuMobile({
           testID="workspace-header-menu"
           pages={pages}
           sheetTitle={t("workspace.header.actions.workspaceActions")}
+          scrollable={total > 0}
         >
+          {blockerTitle ? (
+            <>
+              <DropdownMenuLabel>{blockerTitle}</DropdownMenuLabel>
+              <WorkspaceBlockerMenuItems
+                serverId={normalizedServerId}
+                workspaceId={normalizedWorkspaceId}
+                blockers={blockers}
+                variant="header"
+              />
+              <DropdownMenuSeparator />
+            </>
+          ) : null}
           {todos.item}
           <WorkspaceAutopilotDefaultMenuItem />
           {onExitFocusMode ? (
@@ -512,6 +531,30 @@ export function WorkspaceHeaderMenuMobile({
       </DropdownMenu>
       {todos.panel}
     </>
+  );
+}
+
+function WorkspaceHeaderMobileMenuIcon({
+  total,
+  scriptsNeedAttention,
+}: {
+  total: number;
+  scriptsNeedAttention: boolean;
+}) {
+  if (total === 0) {
+    return scriptsNeedAttention ? (
+      <WorkspaceHeaderMenuAttentionTriggerIcon />
+    ) : (
+      <WorkspaceHeaderMenuTriggerIcon />
+    );
+  }
+  return (
+    <View testID="workspace-header-menu-blockers">
+      <StatusBadge label={total > 99 ? "99+" : String(total)} variant="warning" size="xs" />
+      {scriptsNeedAttention ? (
+        <View style={styles.attentionDot} testID="workspace-header-menu-attention" />
+      ) : null}
+    </View>
   );
 }
 

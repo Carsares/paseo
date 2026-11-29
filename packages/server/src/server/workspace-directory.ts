@@ -721,19 +721,21 @@ function deriveWorkspaceAgentContribution(
     return null;
   }
   const isWorkspaceRoot = workspaceAgent.id === agent.id;
+  const pendingPermissionCount = agent.pendingPermissions?.length ?? 0;
   if (isWorkspaceRoot) {
+    const attentionReason = agent.attentionReason === "permission" ? null : agent.attentionReason;
     return {
       workspaceId: workspaceAgent.workspaceId,
       bucket: deriveAgentStateBucket({
         status: agent.status,
-        pendingPermissionCount: agent.pendingPermissions?.length ?? 0,
-        requiresAttention: agent.requiresAttention,
-        attentionReason: agent.attentionReason ?? null,
+        pendingPermissionCount,
+        requiresAttention: agent.attentionReason !== "permission" && agent.requiresAttention,
+        attentionReason,
         backgroundWork: agent.backgroundWork,
       }),
     };
   }
-  if ((agent.pendingPermissions?.length ?? 0) > 0 || agent.attentionReason === "permission") {
+  if (pendingPermissionCount > 0) {
     return {
       workspaceId: workspaceAgent.workspaceId,
       bucket: "needs_input",

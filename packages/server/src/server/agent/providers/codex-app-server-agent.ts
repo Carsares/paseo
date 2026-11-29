@@ -4109,6 +4109,7 @@ interface ConsumedRootCompaction {
 }
 
 export class CodexAppServerAgentSession implements AgentSession {
+  readonly tracksSteerSubmission = true;
   readonly provider = CODEX_PROVIDER;
   readonly capabilities = CODEX_APP_SERVER_CAPABILITIES;
   readonly persistenceUpdatedOnResume = true;
@@ -5640,6 +5641,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     options: SteerActiveTurnOptions,
   ): Promise<SteerResult> {
     options.assertProviderDispatchAllowed?.();
+    options.onSteerSubmitting?.();
     try {
       const response = await client.request(
         "turn/steer",
@@ -5657,6 +5659,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       if (acknowledgedTurnId !== nativeTurnId) {
         throw new Error("Codex returned an invalid steer acknowledgement");
       }
+      options.onSteerAcknowledged?.();
       if (options.clearPendingPermissions) {
         await this.clearPendingPermissionsForSteer();
       }

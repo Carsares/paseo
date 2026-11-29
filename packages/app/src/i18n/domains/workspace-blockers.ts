@@ -1,0 +1,58 @@
+export const workspaceBlockers = {
+  en: {
+    title: "Waiting for you ({{total}})",
+    count: "Needs you · {{total}}",
+    openOriginal: "Open original",
+    timeUnknown: "Time unknown",
+    checkingHost: "Waiting for the host to sync this item…",
+    more: "+{{total}} more",
+    actions: {
+      markObsolete: "Mark obsolete",
+      confirmObsolete: "Confirm mark obsolete",
+      defer: "Defer",
+      cancelTask: "Cancel task",
+      confirmCancelTask: "Cancel task?",
+      cancelTaskMessage: "Cancel “{{title}}” and remove it from the list of blocked tasks?",
+    },
+    errors: {
+      changed: "This item changed or is no longer available. Review the refreshed list.",
+      denied: "You do not have permission to update this item.",
+      failed: "Could not update this item. Check the connection and try again.",
+    },
+    kind: {
+      permission: "Permission",
+      authorization: "Authorization",
+      acceptance: "Acceptance",
+      decision: "Decision",
+      task: "Blocked task",
+    },
+  },
+  "zh-CN": {
+    title: "等待你处理（{{total}} 项）",
+    count: "{{total}} 项待处理",
+    openOriginal: "打开原卡",
+    timeUnknown: "时间未知",
+    checkingHost: "正在等待主机同步这项内容…",
+    more: "另有 {{total}} 项",
+    actions: {
+      markObsolete: "标记已作废",
+      confirmObsolete: "确认作废",
+      defer: "延期",
+      cancelTask: "取消任务",
+      confirmCancelTask: "取消这项任务？",
+      cancelTaskMessage: "取消「{{title}}」并将它移出阻塞任务清单？",
+    },
+    errors: {
+      changed: "这项内容已变更或不可用，请查看刷新后的列表。",
+      denied: "你没有权限修改这项内容。",
+      failed: "更新失败，请检查连接后重试。",
+    },
+    kind: {
+      permission: "待批权限",
+      authorization: "待授权",
+      acceptance: "待验收",
+      decision: "待定事项",
+      task: "阻塞任务",
+    },
+  },
+};

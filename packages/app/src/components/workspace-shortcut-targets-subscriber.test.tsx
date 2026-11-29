@@ -2,10 +2,13 @@
  * @vitest-environment jsdom
  */
 import React from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "@testing-library/react";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import type { WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { workspaceTasksQueryKey } from "@/composer/workspace-task-ledger/query";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import { useKeyboardShortcutsStore } from "@/stores/keyboard-shortcuts-store";
 import { useSessionStore, type WorkspaceDescriptor } from "@/stores/session-store";
@@ -74,8 +77,14 @@ function setHostProfiles(hosts: HostProfile[]): void {
 describe("WorkspaceShortcutTargetsSubscriber", () => {
   let root: Root | null = null;
   let container: HTMLElement | null = null;
+  let queryClient: QueryClient;
+
+  function renderWithQueryClient(element: React.ReactElement): void {
+    root?.render(<QueryClientProvider client={queryClient}>{element}</QueryClientProvider>);
+  }
 
   beforeEach(() => {
+    queryClient = new QueryClient();
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -114,6 +123,7 @@ describe("WorkspaceShortcutTargetsSubscriber", () => {
         root?.unmount();
       });
     }
+    queryClient.clear();
     root = null;
     container?.remove();
     container = null;
@@ -127,7 +137,7 @@ describe("WorkspaceShortcutTargetsSubscriber", () => {
 
   it("keeps keyboard navigation populated when the sidebar starts hidden", async () => {
     await act(async () => {
-      root?.render(
+      renderWithQueryClient(
         <SidebarModelProvider active={false} keyboardNavigationActive>
           <WorkspaceShortcutTargetsSubscriber enabled />
         </SidebarModelProvider>,
@@ -141,7 +151,7 @@ describe("WorkspaceShortcutTargetsSubscriber", () => {
 
   it("publishes workspace shortcut targets without rendering the sidebar", async () => {
     await act(async () => {
-      root?.render(
+      renderWithQueryClient(
         <SidebarModelProvider>
           <WorkspaceShortcutTargetsSubscriber enabled={true} />
         </SidebarModelProvider>,
@@ -157,6 +167,32 @@ describe("WorkspaceShortcutTargetsSubscriber", () => {
   it("publishes status-mode shortcut targets in visual status order", async () => {
     act(() => {
       useSidebarViewStore.getState().setGroupMode("status");
+      const session = useSessionStore.getState();
+      session.updateSessionServerInfo("srv", {
+        serverId: "srv",
+        hostname: null,
+        version: "test",
+        features: { workspaceTaskLedger: true },
+      });
+      const source = getHostRuntimeStore().getSnapshot("srv");
+      const task: WorkspaceTaskSummary = {
+        taskId: "waiting-for-decision",
+        title: "Choose the next step",
+        status: "awaiting_decision",
+        tier: "T1",
+        participants: [],
+        createdAt: "2026-01-15T00:00:00.000Z",
+        updatedAt: "2026-01-15T00:00:00.000Z",
+      };
+      queryClient.setQueryData(
+        workspaceTasksQueryKey(
+          "srv",
+          "ws-needs-input",
+          source?.clientGeneration,
+          source?.connectionEpoch,
+        ),
+        [task],
+      );
       seedRuntimeWorkspaces(
         "srv",
         new Map([
@@ -189,7 +225,6 @@ describe("WorkspaceShortcutTargetsSubscriber", () => {
               name: "Needs input",
               projectId: "project-1",
               projectDisplayName: "Project 1",
-              status: "needs_input",
               statusEnteredAt: new Date("2026-01-15T00:00:00.000Z"),
             }),
           ],
@@ -209,7 +244,7 @@ describe("WorkspaceShortcutTargetsSubscriber", () => {
     });
 
     await act(async () => {
-      root?.render(
+      renderWithQueryClient(
         <SidebarModelProvider>
           <WorkspaceShortcutTargetsSubscriber enabled={true} />
         </SidebarModelProvider>,
@@ -243,7 +278,7 @@ describe("WorkspaceShortcutTargetsSubscriber", () => {
     });
 
     await act(async () => {
-      root?.render(
+      renderWithQueryClient(
         <SidebarModelProvider>
           <WorkspaceShortcutTargetsSubscriber enabled={true} />
         </SidebarModelProvider>,
@@ -265,7 +300,7 @@ describe("WorkspaceShortcutTargetsSubscriber", () => {
 
   it("clears targets when disabled", async () => {
     await act(async () => {
-      root?.render(
+      renderWithQueryClient(
         <SidebarModelProvider>
           <WorkspaceShortcutTargetsSubscriber enabled={true} />
         </SidebarModelProvider>,
@@ -273,7 +308,7 @@ describe("WorkspaceShortcutTargetsSubscriber", () => {
     });
 
     await act(async () => {
-      root?.render(
+      renderWithQueryClient(
         <SidebarModelProvider>
           <WorkspaceShortcutTargetsSubscriber enabled={false} />
         </SidebarModelProvider>,

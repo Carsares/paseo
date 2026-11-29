@@ -7,6 +7,8 @@ import { z } from "zod";
 import { writeJsonFileAtomic } from "../../atomic-file.js";
 import { sameTurn } from "../../topic-control/store.js";
 
+export const topicReportDeliveryIntentSchema = z.enum(["wake_parent", "silent"]);
+
 export const topicDelegationScopeSchema = z.object({
   workspaceId: z.string().min(1),
   mainAgentId: z.string().min(1),
@@ -15,6 +17,7 @@ export const topicDelegationScopeSchema = z.object({
   taskId: z.string().min(1).optional(),
   explicitlyAssigned: z.literal(true).optional(),
   reportRequired: z.boolean().optional(),
+  deliveryIntent: topicReportDeliveryIntentSchema.optional(),
   replacesDelegationMessageId: z.string().min(1).max(512).optional(),
   mainTurn: TopicControlTurnSchema.optional(),
   pendingMainTurnPromotion: z
@@ -31,9 +34,21 @@ const recordSchema = topicDelegationScopeSchema.extend({
   turnId: z.string().optional(),
   priorTurnIds: z.array(z.string()).optional(),
   runToken: z.string().optional(),
+  priorRuns: z
+    .array(
+      z.object({
+        token: z.string().optional(),
+        turnId: z.string().optional(),
+        followup: z.literal(true).optional(),
+      }),
+    )
+    .optional(),
+  recoveryPending: z.literal(true).optional(),
+  reportRuns: z.array(z.object({ reportId: z.string(), token: z.string() })).optional(),
   recoverable: z.boolean().optional(),
   runOwner: z.string().optional(),
   reportIds: z.array(z.string()).optional(),
+  providerReportIds: z.array(z.string()).optional(),
   promotedMainTurn: z.literal(true).optional(),
   status: z.enum(["queued", "starting", "running", "ended", "completed", "interrupted", "error"]),
   createdAt: z.iso.datetime(),
@@ -44,6 +59,17 @@ type Scope = Pick<Record, "workspaceId" | "mainAgentId">;
 type Recipient = Pick<Record, "workspaceId" | "agentId" | "serverId">;
 type Dispatch = Recipient & Pick<Record, "messageId">;
 type Turn = Recipient & { turnId: string };
+type ReportScope = Recipient & Pick<Scope, "mainAgentId">;
+type ReportDispatch = ReportScope & Pick<Dispatch, "messageId"> & Pick<Turn, "turnId">;
+type ReportDispatchResolution = { hasDispatch: boolean; hasAmbiguousSource: boolean } & (
+  | { delegation: Record; identity: ParentReportDispatch; turnId: string }
+  | { delegation?: undefined; identity?: undefined; turnId?: undefined }
+);
+export const parentReportDispatchSchema = z.object({
+  messageId: z.string().min(1).max(512),
+  runToken: z.string().min(1).max(512),
+});
+export type ParentReportDispatch = z.infer<typeof parentReportDispatchSchema>;
 export const topicDelegationTurnSchema = recordSchema
   .pick({
     workspaceId: true,
@@ -69,6 +95,26 @@ function sameRecipient(entry: Record, recipient: Recipient) {
 
 function sameDispatch(entry: Record, dispatch: Dispatch) {
   return sameRecipient(entry, dispatch) && entry.messageId === dispatch.messageId;
+}
+
+function sameReportTurn(entry: Record, turnId: string) {
+  return (
+    entry.turnId === turnId ||
+    entry.runToken === turnId ||
+    entry.priorRuns?.some((run) => run.token === turnId) === true ||
+    entry.priorTurnIds?.includes(turnId) === true
+  );
+}
+
+function reportRunToken(entry: Record, turnId: string) {
+  if (entry.runToken === turnId || entry.priorRuns?.some((run) => run.token === turnId))
+    return turnId;
+  // Provider IDs may be reused on recovery. Only a stable token can identify
+  // the report's run in that case.
+  const matching = entry.priorRuns?.filter((run) => run.turnId === turnId) ?? [];
+  if (entry.turnId === turnId && !entry.recoveryPending)
+    return matching.length ? undefined : entry.runToken;
+  return matching.length === 1 ? matching[0]?.token : undefined;
 }
 
 function topicKey(entry: TopicDelegationScope) {
@@ -262,7 +308,12 @@ export class TopicDelegationStore {
       (entry) => {
         // A provider may report before acknowledging the continuation. Keep the
         // old accepted turn until the replacement actually starts.
+        (entry.priorRuns ??= []).push({
+          token: entry.runToken,
+          turnId: entry.recoveryPending ? undefined : entry.turnId,
+        });
         entry.runToken = runToken;
+        entry.recoveryPending = true;
         associated = true;
       },
     ).then(() => associated);
@@ -275,6 +326,7 @@ export class TopicDelegationStore {
       (entry) => {
         if (entry.turnId && entry.turnId !== turnId) (entry.priorTurnIds ??= []).push(entry.turnId);
         entry.turnId = turnId;
+        delete entry.recoveryPending;
         entry.runOwner = this.runOwner;
         if (entry.status !== "completed") entry.status = "running";
       },
@@ -323,35 +375,99 @@ export class TopicDelegationStore {
 
   bindControlFollowup(
     dispatch: TopicDelegationTurn & Pick<Scope, "mainAgentId"> & { rootMessageId: string },
+    runToken?: string,
   ) {
     return this.update(
       dispatch.workspaceId,
       (entry) =>
         sameDispatch(entry, dispatch) &&
         entry.mainAgentId === dispatch.mainAgentId &&
-        entry.rootMessageId === dispatch.rootMessageId &&
-        entry.turnId !== dispatch.turnId &&
-        !entry.priorTurnIds?.includes(dispatch.turnId),
+        entry.rootMessageId === dispatch.rootMessageId,
       (entry) => {
-        (entry.priorTurnIds ??= []).push(dispatch.turnId);
+        const run = runToken && entry.priorRuns?.find(({ token }) => token === runToken);
+        if (run && !run.turnId) run.turnId = dispatch.turnId;
+        if (entry.turnId !== dispatch.turnId && !entry.priorTurnIds?.includes(dispatch.turnId))
+          (entry.priorTurnIds ??= []).push(dispatch.turnId);
       },
     );
   }
 
+  associateControlFollowup(
+    dispatch: Dispatch & Pick<Scope, "mainAgentId"> & { rootMessageId: string },
+    runToken: string,
+  ) {
+    let associated = false;
+    return this.update(
+      dispatch.workspaceId,
+      (entry) =>
+        sameDispatch(entry, dispatch) &&
+        entry.mainAgentId === dispatch.mainAgentId &&
+        entry.rootMessageId === dispatch.rootMessageId &&
+        !!entry.turnId,
+      (entry) => {
+        (entry.priorRuns ??= []).push({ token: runToken, followup: true });
+        associated = true;
+      },
+    ).then(() => associated);
+  }
+
   async forReport(
-    turn: Turn & Pick<Scope, "mainAgentId"> & { messageId?: string },
+    turn: Turn & Pick<Scope, "mainAgentId"> & { messageId?: string; reportId?: string },
   ): Promise<Record | undefined> {
     return this.run(turn.workspaceId, (records) => {
       const matches = records.filter(
         (entry) =>
           sameRecipient(entry, turn) &&
-          (entry.turnId === turn.turnId ||
-            entry.runToken === turn.turnId ||
-            entry.priorTurnIds?.includes(turn.turnId)) &&
+          sameReportTurn(entry, turn.turnId) &&
           (!turn.messageId || entry.messageId === turn.messageId) &&
           entry.mainAgentId === turn.mainAgentId,
       );
+      const { reportId } = turn;
+      if (reportId) {
+        const recorded = matches.filter(
+          (entry) =>
+            entry.reportIds?.includes(reportId) ||
+            entry.reportRuns?.some((run) => run.reportId === reportId),
+        );
+        if (recorded.length === 1) return recorded[0];
+      }
       return matches.length === 1 ? matches[0] : undefined;
+    });
+  }
+
+  resolveReportDispatch(
+    scope: ReportScope,
+    receipt: ParentReportDispatch | undefined,
+    active: ParentReportDispatch | undefined,
+  ) {
+    return this.run<ReportDispatchResolution>(scope.workspaceId, (records) => {
+      const entries = records.filter(
+        (entry) =>
+          sameRecipient(entry, scope) &&
+          entry.mainAgentId === scope.mainAgentId &&
+          (entry.turnId || entry.runToken || entry.priorRuns?.length),
+      );
+      const history = {
+        hasDispatch: entries.length > 0,
+        hasAmbiguousSource:
+          entries.length > 1 || entries.some((entry) => !!entry.priorRuns?.length),
+      };
+      // A request without a receipt can arrive after a different run starts.
+      if (!receipt && history.hasAmbiguousSource) return history;
+      const identity = receipt ?? active;
+      if (!identity) return history;
+      const entry = entries.find((candidate) => candidate.messageId === identity.messageId);
+      if (!entry) return history;
+      const prior = entry.priorRuns?.find((run) => run.token === identity.runToken);
+      if (!prior && identity.runToken !== entry.runToken) return history;
+      const currentTurnId = entry.recoveryPending ? undefined : entry.turnId;
+      const turnId = prior ? prior.turnId : currentTurnId;
+      return {
+        ...history,
+        delegation: entry,
+        identity,
+        turnId: turnId ?? identity.runToken,
+      };
     });
   }
 
@@ -387,8 +503,22 @@ export class TopicDelegationStore {
     );
   }
 
+  reserveReportRun(dispatch: ReportDispatch, reportId: string, token: string) {
+    return this.update(
+      dispatch.workspaceId,
+      (entry) =>
+        sameDispatch(entry, dispatch) &&
+        entry.mainAgentId === dispatch.mainAgentId &&
+        sameReportTurn(entry, token) &&
+        !entry.reportRuns?.some((run) => run.reportId === reportId),
+      (entry) => {
+        (entry.reportRuns ??= []).push({ reportId, token });
+      },
+    );
+  }
+
   recordReport(
-    dispatch: Dispatch & Pick<Scope, "mainAgentId"> & Pick<Turn, "turnId">,
+    dispatch: ReportDispatch & { reportRunToken?: string },
     reportId: string,
     status: "completed" | "blocked",
   ) {
@@ -397,13 +527,34 @@ export class TopicDelegationStore {
       (entry) =>
         sameDispatch(entry, dispatch) &&
         entry.mainAgentId === dispatch.mainAgentId &&
-        (entry.turnId === dispatch.turnId ||
-          entry.runToken === dispatch.turnId ||
-          entry.priorTurnIds?.includes(dispatch.turnId) === true) &&
+        sameReportTurn(entry, dispatch.reportRunToken ?? dispatch.turnId) &&
         !entry.reportIds?.includes(reportId),
       (entry) => {
         (entry.reportIds ??= []).push(reportId);
-        if (status === "completed") entry.status = "completed";
+        const reserved = entry.reportRuns?.find((run) => run.reportId === reportId);
+        const token =
+          reserved?.token ?? dispatch.reportRunToken ?? reportRunToken(entry, dispatch.turnId);
+        if (token && !reserved) (entry.reportRuns ??= []).push({ reportId, token });
+        const isFollowup = entry.priorRuns?.some((run) => run.token === token && run.followup);
+        if (status === "completed" && (!token || token === entry.runToken || isFollowup))
+          entry.status = "completed";
+      },
+    );
+  }
+
+  markProviderReport(
+    dispatch: Dispatch & Pick<Scope, "mainAgentId"> & Pick<Turn, "turnId">,
+    reportId: string,
+  ) {
+    return this.update(
+      dispatch.workspaceId,
+      (entry) =>
+        sameDispatch(entry, dispatch) &&
+        entry.mainAgentId === dispatch.mainAgentId &&
+        sameReportTurn(entry, dispatch.turnId) &&
+        !entry.providerReportIds?.includes(reportId),
+      (entry) => {
+        (entry.providerReportIds ??= []).push(reportId);
       },
     );
   }

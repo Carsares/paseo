@@ -92,6 +92,7 @@ import type {
   AgentCreateSessionOptions,
   AgentDraftControls,
   AgentOptionControl,
+  AgentPermissionRequest,
   AgentLaunchContext,
   AgentMetric,
   AgentPromptInput,
@@ -14950,6 +14951,165 @@ test("permission request notifies once without forcing unread attention state", 
   }
 
   expect(attentionReasons).toContain("permission");
+});
+
+describe("permission expiry on session settlement", () => {
+  async function setup() {
+    const workdir = mkdtempSync(join(tmpdir(), "agent-manager-permission-expiry-"));
+    const storage = new AgentStorage(join(workdir, "agents"), logger);
+    const turnId = "turn-approval";
+    const session = new (class extends TestAgentSession {
+      readonly pending = new Map<string, AgentPermissionRequest>();
+
+      request(id: string, ownerTurnId?: string) {
+        const request = { id, provider: this.provider, kind: "tool", name: "Read file" } as const;
+        this.pending.set(id, request);
+        this.pushEvent({
+          type: "permission_requested",
+          provider: this.provider,
+          request,
+          turnId: ownerTurnId,
+        });
+      }
+
+      override getPendingPermissions(): AgentPermissionRequest[] {
+        return [...this.pending.values()];
+      }
+
+      override async interrupt() {
+        this.pending.delete("interrupted");
+        this.pushEvent({
+          type: "turn_canceled",
+          provider: this.provider,
+          turnId,
+          reason: "Interrupted",
+        });
+      }
+
+      override async close() {
+        this.pending.clear();
+      }
+    })({ provider: "codex", cwd: workdir });
+    const client = new TestAgentClient();
+    vi.spyOn(client, "createSession").mockResolvedValue(session);
+    const manager = new AgentManager({ clients: { codex: client }, registry: storage, logger });
+    const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    onTestFinished(async () => {
+      await manager.closeAgent(agent.id);
+      await storage.flush();
+      rmSync(workdir, { recursive: true, force: true });
+    });
+    const resolutions: Array<Extract<AgentStreamEvent, { type: "permission_resolved" }>> = [];
+    const snapshots: ReturnType<typeof toAgentPayload>[] = [];
+    manager.subscribe(
+      (event) => {
+        if (event.type === "agent_stream" && event.event.type === "permission_resolved") {
+          resolutions.push(event.event);
+        }
+        if (event.type === "agent_state") snapshots.push(toAgentPayload(event.agent));
+      },
+      { agentId: agent.id, replayState: false },
+    );
+    session.pushEvent({ type: "turn_started", provider: "codex", turnId });
+    return { agent, manager, resolutions, session, snapshots, storage, turnId };
+  }
+
+  test("expires only the interrupted approval and ignores duplicate or older turn events", async () => {
+    const { agent, manager, resolutions, session, snapshots, turnId } = await setup();
+    session.request("interrupted", turnId);
+    session.request("recoverable");
+    await vi.waitFor(() => expect(manager.getPendingPermissions(agent.id)).toHaveLength(2));
+
+    await expect(manager.cancelAgentRun(agent.id)).resolves.toEqual({ status: "settled" });
+    expect(snapshots.at(-1)?.pendingPermissions.map(({ id }) => id)).toEqual(["recoverable"]);
+    expect(resolutions.map(({ requestId }) => requestId)).toEqual(["interrupted"]);
+    expect(resolutions[0]?.resolution).toMatchObject({ behavior: "deny", interrupt: true });
+
+    const nextTurn = "turn-after-approval";
+    session.pushEvent({ type: "turn_started", provider: "codex", turnId: nextTurn });
+    session.request("interrupted", nextTurn);
+    await vi.waitFor(() => expect(snapshots.at(-1)?.activeTurn?.turnId).toBe(nextTurn));
+    session.pushEvent({
+      type: "permission_resolved",
+      provider: "codex",
+      turnId,
+      requestId: "interrupted",
+      resolution: { behavior: "deny", interrupt: true },
+    });
+    session.pushEvent({
+      type: "turn_completed",
+      provider: "codex",
+      turnId: nextTurn,
+    });
+    await vi.waitFor(() => expect(snapshots.at(-1)?.activeTurn).toBeNull());
+    expect(snapshots.at(-1)?.pendingPermissions.map(({ id }) => id)).toEqual([
+      "recoverable",
+      "interrupted",
+    ]);
+    expect(resolutions.map(({ requestId }) => requestId)).toEqual(["interrupted"]);
+  });
+
+  test.each(["close", "provider failure"] as const)(
+    "%s expires all displayed approvals and publishes the empty snapshot",
+    async (end) => {
+      const { agent, manager, resolutions, session, snapshots, storage, turnId } = await setup();
+      session.request("first", turnId);
+      session.request("last");
+      await vi.waitFor(() => expect(manager.getPendingPermissions(agent.id)).toHaveLength(2));
+
+      if (end === "close") {
+        await manager.closeAgent(agent.id);
+        expect((await storage.get(agent.id))?.lastStatus).toBe("closed");
+      } else {
+        session.pending.clear();
+        session.pushEvent({ type: "turn_failed", provider: "codex", error: "Provider stopped" });
+        await vi.waitFor(() => expect(snapshots.at(-1)?.status).toBe("error"));
+      }
+      expect(resolutions.map(({ requestId }) => requestId)).toEqual(["first", "last"]);
+      expect(resolutions.every(({ source }) => source === "cancellation")).toBe(true);
+      expect(snapshots.at(-1)).toMatchObject({
+        pendingPermissions: [],
+        attentionReason: end === "close" ? null : "error",
+      });
+    },
+  );
+
+  test("close expires an in-flight response before a late provider reply can publish", async () => {
+    const { agent, manager, resolutions, session, snapshots, storage, turnId } = await setup();
+    const responseEntered = deferred<void>();
+    const finishResponse = deferred<void>();
+    vi.spyOn(session, "respondToPermission").mockImplementation(async () => {
+      responseEntered.resolve();
+      await finishResponse.promise;
+      session.pushEvent({
+        type: "permission_resolved",
+        provider: "codex",
+        turnId,
+        requestId: "in-flight",
+        resolution: { behavior: "allow" },
+      });
+    });
+    session.request("in-flight", turnId);
+    await vi.waitFor(() => expect(manager.getPendingPermissions(agent.id)).toHaveLength(1));
+
+    const response = manager.respondToPermission(agent.id, "in-flight", { behavior: "allow" });
+    const rejected = expect(response).rejects.toMatchObject({
+      code: "permission_response_expired",
+    });
+    await responseEntered.promise;
+    try {
+      await manager.closeAgent(agent.id);
+    } finally {
+      finishResponse.resolve();
+    }
+    await rejected;
+    expect(resolutions).toHaveLength(1);
+    expect(resolutions[0]).toMatchObject({ requestId: "in-flight", source: "cancellation" });
+    expect(snapshots.at(-1)).toMatchObject({ status: "closed", pendingPermissions: [] });
+    expect((await storage.get(agent.id))?.lastStatus).toBe("closed");
+  });
 });
 
 test("respondToPermission updates currentModeId after plan approval", async () => {

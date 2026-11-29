@@ -10,6 +10,7 @@ import {
 } from "@getpaseo/protocol/messages";
 import { writeJsonFileAtomic } from "../atomic-file.js";
 import type { StoredAgentRecord } from "../agent/agent-storage.js";
+import type { WorkspaceTask, WorkspaceTaskLedgerStore } from "../agent/task-ledger/index.js";
 import type { PersistedWorkspaceRecord } from "../workspace-registry.js";
 import {
   captureDurableItemEvidence,
@@ -44,6 +45,7 @@ const StoreFileSchema = z.object({
       item: WorkspaceDurableItemSchema,
       decidedByPrincipalId: z.string().min(1).optional(),
       topicDecisionOperationId: z.string().min(1).optional(),
+      replacesRequestId: z.string().min(1).optional(),
     }),
   ),
 });
@@ -57,17 +59,24 @@ interface StoreOptions {
   serverId: string;
   getWorkspace(id: string): Promise<PersistedWorkspaceRecord | null>;
   getSourceAgent(id: string): Promise<StoredAgentRecord | null>;
+  taskLedger?: Pick<WorkspaceTaskLedgerStore, "readCommitted">;
   now?: () => number;
 }
 
 type CreateInput = z.input<typeof CreateInputSchema> & {
   serverId: string;
   evidence: readonly DurableEvidenceTarget[];
+  /** Set only by a trusted producer with explicit evidence of the same decision target. */
+  replacesRequestId?: string;
 };
 type CaptureAcceptance = (
   source: z.output<typeof CreateInputSchema>,
-  create: () => Promise<WorkspaceDurableItem>,
+  create: (disposition?: "superseded") => Promise<WorkspaceDurableItem>,
 ) => Promise<WorkspaceDurableItem>;
+interface AcceptanceHandling {
+  capture: CaptureAcceptance;
+  reconcile: (workspaceId: string) => Promise<void>;
+}
 type ListInput = z.input<typeof ListInputSchema> & { serverId: string };
 type DecideInput = z.input<typeof DecideInputSchema> & { serverId: string };
 type DurableItemChangeListener = (item: WorkspaceDurableItem) => void;
@@ -79,10 +88,47 @@ export class DurableItemConflictError extends Error {
   }
 }
 
+export class DurableItemDismissError extends Error {
+  constructor(
+    readonly code: "not_found" | "ineligible",
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+type ExpiredItem = Extract<WorkspaceDurableItem, { status: "expired" }>;
+type ResolutionReason = NonNullable<ExpiredItem["resolutionReason"]>;
+
+function boundTaskId(item: WorkspaceDurableItem): string | undefined {
+  return item.taskId ?? (item.topicKey?.startsWith("task:") ? item.topicKey.slice(5) : undefined);
+}
+
+function terminalTaskReason(
+  item: WorkspaceDurableItem,
+  tasks: readonly WorkspaceTask[],
+): ResolutionReason | undefined {
+  if (item.status !== "pending" || item.kind === "authorization") return;
+  const taskId = boundTaskId(item);
+  if (!taskId) return;
+  const task = tasks.find((candidate) => candidate.taskId === taskId);
+  if (
+    !task ||
+    (item.rootMessageId !== undefined && item.rootMessageId !== task.rootMessageId) ||
+    (item.topicKey !== undefined &&
+      item.topicKey !== `task:${taskId}` &&
+      (!task.rootMessageId || item.topicKey !== `msg:${task.rootMessageId}`))
+  )
+    return;
+  if (task.status === "completed") return "task_completed";
+  if (task.status === "canceled") return "task_canceled";
+  if (task.status === "deferred") return "task_deferred";
+}
+
 // Store instances in the daemon share the same serial write lane for this file.
 const writeTails = new Map<string, Promise<unknown>>();
 const listenersByFile = new Map<string, Set<DurableItemChangeListener>>();
-const acceptanceCaptureByFile = new Map<string, CaptureAcceptance>();
+const acceptanceHandlingByFile = new Map<string, AcceptanceHandling>();
 
 function publishChange(filePath: string, item: WorkspaceDurableItem): void {
   const listeners = Array.from(listenersByFile.get(filePath) ?? []);
@@ -128,6 +174,10 @@ function isAvailable(
   return workspace !== null && !workspace.archivedAt && !workspace.background;
 }
 
+function allowsTopicExpiry(workspace: PersistedWorkspaceRecord): boolean {
+  return !!workspace.topic && !workspace.untrustedSource;
+}
+
 /** Local per-daemon storage. Callers authorize routed requests before entering this store. */
 export class DurableItemStore {
   private readonly filePath: string;
@@ -147,12 +197,12 @@ export class DurableItemStore {
     };
   }
 
-  registerAcceptanceCapture(capture: CaptureAcceptance): () => void {
-    const { filePath } = this.options;
-    acceptanceCaptureByFile.set(filePath, capture);
+  registerAcceptanceHandling(handling: AcceptanceHandling): () => void {
+    const filePath = this.filePath;
+    acceptanceHandlingByFile.set(filePath, handling);
     return () => {
-      if (acceptanceCaptureByFile.get(filePath) === capture)
-        acceptanceCaptureByFile.delete(filePath);
+      if (acceptanceHandlingByFile.get(filePath) === handling)
+        acceptanceHandlingByFile.delete(filePath);
     };
   }
 
@@ -160,7 +210,7 @@ export class DurableItemStore {
     this.assertLocalHost(input.serverId);
     const itemInput = CreateInputSchema.parse(input);
     const targets = structuredClone(input.evidence);
-    const create = () =>
+    const create = (disposition?: "superseded") =>
       this.write(async (data) => {
         const workspace = await this.requireWorkspace(itemInput.workspaceId);
         const source = await this.options.getSourceAgent(itemInput.sourceAgentId);
@@ -174,22 +224,28 @@ export class DurableItemStore {
         }
         const existing = findItem(data, itemInput);
         if (existing) throw new DurableItemConflictError(existing.item);
+        const replacesRequestId = input.replacesRequestId;
+        this.assertReplacementTarget(data, itemInput, replacesRequestId);
         const evidence: WorkspaceDurableItem["evidence"] = [];
         for (const target of targets) {
           evidence.push(await captureDurableItemEvidence(workspace.cwd, target));
         }
-        validateSource?.();
-        const item = WorkspaceDurableItemSchema.parse({
+        const pending = WorkspaceDurableItemSchema.parse({
           ...itemInput,
           evidence,
           revision: 0,
           status: "pending",
           createdAt: this.timestamp(),
         });
-        data.items.push({ item });
+        const reason =
+          (await this.readTerminalReason(pending)) ??
+          (allowsTopicExpiry(workspace) ? disposition : undefined);
+        validateSource?.();
+        const item = reason ? this.expired(pending, reason) : pending;
+        data.items.push({ item, replacesRequestId });
         return item;
       });
-    const capture = acceptanceCaptureByFile.get(this.options.filePath);
+    const capture = acceptanceHandlingByFile.get(this.filePath)?.capture;
     return itemInput.kind === "acceptance" && capture ? capture(itemInput, create) : create();
   }
 
@@ -198,6 +254,8 @@ export class DurableItemStore {
   ): Promise<{ items: WorkspaceDurableItem[]; nextCursor: string | null }> {
     this.assertLocalHost(input.serverId);
     const { workspaceId, statusFilter, cursor, limit = 50 } = ListInputSchema.parse(input);
+    await this.reconcileTaskClosures(workspaceId);
+    await this.reconcileAcceptanceReplacements(workspaceId);
     const data = await this.read();
     let start = 0;
     if (cursor !== undefined) {
@@ -234,6 +292,56 @@ export class DurableItemStore {
       items.push(item);
     }
     return { items, nextCursor: null };
+  }
+
+  async reconcileAcceptanceReplacements(workspaceId?: string): Promise<void> {
+    const handling = acceptanceHandlingByFile.get(this.filePath);
+    if (!handling) return;
+    // Never take the durable write lane before calling into topic control.
+    const data = await this.read();
+    const candidates = new Set<string>();
+    for (const { item } of data.items) {
+      if (
+        item.kind === "acceptance" &&
+        item.status === "pending" &&
+        (workspaceId === undefined || item.workspaceId === workspaceId)
+      )
+        candidates.add(item.workspaceId);
+    }
+    for (const id of candidates) await handling.reconcile(id);
+  }
+
+  /** The caller holds its topic snapshot. Evaluate only a synchronous predicate in this lane. */
+  async expireSupersededAcceptances(
+    workspaceId: string,
+    isSuperseded: (item: WorkspaceDurableItem) => boolean,
+  ): Promise<void> {
+    await this.withWriteLane(async () => {
+      const workspace = await this.options.getWorkspace(workspaceId);
+      if (
+        !isAvailable(workspace) ||
+        workspace.workspaceId !== workspaceId ||
+        !allowsTopicExpiry(workspace)
+      )
+        return;
+      const data = await this.read();
+      const changed: WorkspaceDurableItem[] = [];
+      for (const entry of data.items) {
+        const { item } = entry;
+        if (
+          item.workspaceId !== workspaceId ||
+          item.kind !== "acceptance" ||
+          item.status !== "pending" ||
+          !isSuperseded(item)
+        )
+          continue;
+        entry.item = this.expired(item, "superseded");
+        changed.push(entry.item);
+      }
+      if (!changed.length) return;
+      await writeJsonFileAtomic(this.filePath, data);
+      for (const item of changed) publishChange(this.filePath, item);
+    });
   }
 
   async listPendingWorkspaceItems(input: {
@@ -286,8 +394,8 @@ export class DurableItemStore {
   ): Promise<WorkspaceDurableItem> {
     this.assertLocalHost(input.serverId);
     const decision = DecideInputSchema.parse(input);
-    return this.write(
-      async (data, skipPersist) => {
+    const result = await this.write(
+      async (data, skipPersist, notifyAfterCommit) => {
         const workspace = await this.requireWorkspace(decision.workspaceId);
         const entry = findItem(data, {
           workspaceId: decision.workspaceId,
@@ -304,6 +412,12 @@ export class DurableItemStore {
         }
         if (item.status !== "pending" || item.revision !== decision.expectedRevision) {
           throw new DurableItemConflictError(item);
+        }
+        const reason = await this.readTerminalReason(item);
+        if (reason) {
+          entry.item = this.expired(item, reason);
+          if (options?.deferNotification) notifyAfterCommit(entry.item);
+          return entry.item;
         }
         if (decision.decision === "approve") {
           if (item.kind === "acceptance" && item.evidence.length === 0)
@@ -326,11 +440,94 @@ export class DurableItemStore {
         };
         entry.decidedByPrincipalId = decision.principalId;
         entry.topicDecisionOperationId = decision.topicDecisionOperationId;
+        const superseded = this.expireReplacedItem(data, entry);
+        if (superseded) notifyAfterCommit(superseded);
         return entry.item;
       },
       !options?.deferNotification,
       assertCurrent,
     );
+    if (result.status === "expired") throw new DurableItemConflictError(result);
+    return result;
+  }
+
+  async dismiss(
+    input: ItemKey & { serverId: string; expectedRevision: number },
+    assertCurrent?: () => void,
+  ): Promise<WorkspaceDurableItem> {
+    this.assertLocalHost(input.serverId);
+    assertCurrent?.();
+    const key = ItemKeySchema.parse(input);
+    const result = await this.write(
+      async (data) => {
+        const workspace = await this.options.getWorkspace(key.workspaceId);
+        assertCurrent?.();
+        if (!isAvailable(workspace) || workspace.workspaceId !== key.workspaceId)
+          throw new DurableItemDismissError("not_found", "Workspace is unavailable.");
+        const entry = findItem(data, key);
+        if (!entry)
+          throw new DurableItemDismissError(
+            "not_found",
+            "Durable item does not exist in this workspace.",
+          );
+        const { item } = entry;
+        if (item.kind === "authorization")
+          throw new DurableItemDismissError(
+            "ineligible",
+            "Authorization items cannot be dismissed.",
+          );
+        if (item.revision !== input.expectedRevision || item.status !== "pending")
+          throw new DurableItemConflictError(item);
+        const reason = await this.readTerminalReason(item);
+        entry.item = this.expired(item, reason ?? "dismissed");
+        return entry.item;
+      },
+      true,
+      assertCurrent,
+    );
+    if (result.status === "expired" && result.resolutionReason !== "dismissed")
+      throw new DurableItemConflictError(result);
+    return result;
+  }
+
+  /** Task writes pass their committed snapshot. Read-side recovery needs no ledger lane. */
+  async reconcileTaskClosures(workspaceId?: string, committed?: readonly WorkspaceTask[]) {
+    const { taskLedger } = this.options;
+    if (!taskLedger && !committed) return;
+    await this.withWriteLane(async () => {
+      const data = await this.read();
+      const tasksByWorkspace = new Map<string, readonly WorkspaceTask[]>();
+      const changed: WorkspaceDurableItem[] = [];
+      for (const entry of data.items) {
+        const { item } = entry;
+        if (
+          item.status !== "pending" ||
+          item.kind === "authorization" ||
+          !boundTaskId(item) ||
+          (workspaceId !== undefined && item.workspaceId !== workspaceId)
+        )
+          continue;
+        let tasks = tasksByWorkspace.get(item.workspaceId);
+        if (!tasks) {
+          const workspace = await this.options.getWorkspace(item.workspaceId);
+          tasks = [];
+          if (isAvailable(workspace) && workspace.workspaceId === item.workspaceId) {
+            tasks =
+              (item.workspaceId === workspaceId ? committed : undefined) ??
+              (await taskLedger?.readCommitted(item.workspaceId)) ??
+              [];
+          }
+          tasksByWorkspace.set(item.workspaceId, tasks);
+        }
+        const reason = terminalTaskReason(item, tasks);
+        if (!reason) continue;
+        entry.item = this.expired(item, reason);
+        changed.push(entry.item);
+      }
+      if (!changed.length) return;
+      await writeJsonFileAtomic(this.filePath, data);
+      for (const item of changed) publishChange(this.filePath, item);
+    });
   }
 
   /** A daemon producer can invalidate a pending item when its originating action expires. */
@@ -346,14 +543,58 @@ export class DurableItemStore {
       const { item } = entry;
       if (item.status !== "pending" || item.revision !== expectedRevision)
         throw new DurableItemConflictError(item);
-      entry.item = {
-        ...item,
-        status: "expired",
-        expiredAt: this.timestamp(),
-        revision: item.revision + 1,
-      };
+      entry.item = this.expired(item);
       return entry.item;
     });
+  }
+
+  private async readTerminalReason(
+    item: WorkspaceDurableItem,
+  ): Promise<ResolutionReason | undefined> {
+    if (item.kind === "authorization" || !boundTaskId(item) || !this.options.taskLedger) return;
+    return terminalTaskReason(item, await this.options.taskLedger.readCommitted(item.workspaceId));
+  }
+
+  private expired(item: WorkspaceDurableItem, resolutionReason?: ResolutionReason): ExpiredItem {
+    return {
+      ...item,
+      status: "expired",
+      expiredAt: this.timestamp(),
+      revision: item.revision + 1,
+      ...(resolutionReason ? { resolutionReason } : {}),
+    };
+  }
+
+  private assertReplacementTarget(
+    data: StoreFile,
+    input: z.output<typeof CreateInputSchema>,
+    replacesRequestId: string | undefined,
+  ): void {
+    if (replacesRequestId === undefined) return;
+    const previous = findItem(data, { ...input, requestId: replacesRequestId })?.item;
+    if (
+      !previous ||
+      previous.kind === "authorization" ||
+      previous.kind !== input.kind ||
+      previous.status !== "pending" ||
+      previous.sourceAgentId !== input.sourceAgentId ||
+      previous.taskId !== input.taskId ||
+      previous.topicKey !== input.topicKey ||
+      previous.rootMessageId !== input.rootMessageId
+    )
+      throw new Error("Replacement must identify a pending item for the same target.");
+  }
+
+  private expireReplacedItem(data: StoreFile, entry: StoredItem): ExpiredItem | undefined {
+    if (!entry.replacesRequestId) return;
+    const previous = findItem(data, {
+      workspaceId: entry.item.workspaceId,
+      requestId: entry.replacesRequestId,
+    });
+    if (previous?.item.status !== "pending") return;
+    const expired = this.expired(previous.item, "superseded");
+    previous.item = expired;
+    return expired;
   }
 
   private assertLocalHost(serverId: string): void {
@@ -386,19 +627,29 @@ export class DurableItemStore {
   }
 
   private write(
-    update: (data: StoreFile, skipPersist: () => void) => Promise<WorkspaceDurableItem>,
+    update: (
+      data: StoreFile,
+      skipPersist: () => void,
+      notifyAfterCommit: (item: WorkspaceDurableItem) => void,
+    ) => Promise<WorkspaceDurableItem>,
     notify = true,
     assertCurrent?: () => void,
   ): Promise<WorkspaceDurableItem> {
     return this.withWriteLane(async () => {
       const data = await this.read();
       let changed = true;
-      const value = await update(data, () => {
-        changed = false;
-      });
+      const notifications: WorkspaceDurableItem[] = [];
+      const value = await update(
+        data,
+        () => {
+          changed = false;
+        },
+        (item) => notifications.push(item),
+      );
       if (changed) {
         await writeJsonFileAtomic(this.filePath, data, undefined, assertCurrent);
         if (notify) publishChange(this.filePath, value);
+        for (const item of notifications) publishChange(this.filePath, item);
       }
       return value;
     });

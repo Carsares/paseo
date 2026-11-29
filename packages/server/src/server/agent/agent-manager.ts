@@ -51,6 +51,11 @@ import type { PluginLifecycle } from "../plugins/lifecycle/index.js";
 import { describeHookAgent, publishAgentStream } from "../plugins/lifecycle/index.js";
 import { applyRecordPatch } from "../record-patch.js";
 import type { FinishRegistration } from "./finish-subscriptions/index.js";
+import type {
+  ExplicitParentDispatch,
+  ExplicitParentDispatchTerminal,
+  MissingParentReportObservation,
+} from "./finish-subscriptions/missing-parent-report.js";
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { basename, join, resolve } from "node:path";
@@ -113,7 +118,11 @@ import {
   type WorkspaceTopicInput,
 } from "../workspace-registry.js";
 import { AgentRequestOutcomeUnknownError } from "../message-receipts/index.js";
-import { isHumanForegroundPrompt, withWorkspaceTopicPrompt } from "./agent-prompt.js";
+import {
+  isHumanForegroundPrompt,
+  QueuedAgentMessageWithdrawnError,
+  withWorkspaceTopicPrompt,
+} from "./agent-prompt.js";
 import { AGENT_WORKSPACE_CREATION_ERROR } from "./create-agent/intent.js";
 
 import {
@@ -246,7 +255,11 @@ import {
   isFileChange,
   normalizeTopicPermissionResponse,
 } from "../topic-control/permission.js";
-import type { TopicDelegationStore, TopicDelegationTurn } from "./tools/topic-delegation.js";
+import type {
+  ParentReportDispatch,
+  TopicDelegationStore,
+  TopicDelegationTurn,
+} from "./tools/topic-delegation.js";
 import { invokeRewindCapability, type RewindMode } from "./rewind/rewind.js";
 import {
   assertNoFileRewind,
@@ -377,9 +390,34 @@ function submittedPromptText(prompt: AgentPromptInput): string {
     .trim();
 }
 
+function withParentReportDispatch(prompt: AgentPromptInput, dispatch: ParentReportDispatch) {
+  const text =
+    "\n\nFor report_to_parent on this assignment, pass this dispatch argument exactly: " +
+    JSON.stringify(dispatch) +
+    ". Keep this receipt with this assignment if you report after the turn ends.";
+  return typeof prompt === "string" ? prompt + text : [...prompt, { type: "text" as const, text }];
+}
+
+interface LegacyParentReportDispatch {
+  identity: ParentReportDispatch;
+  callerAgentId: string;
+  workspaceId: string | null | undefined;
+  turnId?: string;
+  mainAtStart: Promise<boolean>;
+}
+
+type ParentDispatchSlot = ExplicitParentDispatch & {
+  topicTurn?: TopicDelegationTurn;
+  legacy?: LegacyParentReportDispatch;
+  reported: boolean;
+  steerPending?: boolean;
+  continuation?: { completed?: true; requests: Set<string>; finalize(continued: boolean): void };
+};
+
 const directHumanPrompt = Symbol("directHumanPrompt");
 const topicFollowup = Symbol("topicFollowup");
 const topicControlRun = Symbol("topicControlRun");
+const permissionReportContinuation = Symbol("permissionReportContinuation");
 
 export class TopicTurnChangedError extends Error {
   constructor() {
@@ -499,6 +537,7 @@ type ForegroundRunMetadata = AgentRunOptions & {
     operationId?: string;
   };
   [restartDelegation]?: TopicDelegationTurn;
+  [permissionReportContinuation]?: ParentDispatchSlot;
   [restartMainControlTopic]?: RestartMainControlTopic;
   [limitRecoveryTopic]?: TopicTaskScope;
   [autopilotCorrection]?: { current: () => boolean; taskEvidence?: string };
@@ -1884,6 +1923,7 @@ export class AgentManager {
   private topicControlObserver?: TopicControlObserver;
   private readonly topicSessionGenerations = new WeakMap<AgentSession, string>();
   private readonly topicControlTurns = new WeakMap<AgentSession, Map<string, TurnBinding>>();
+  private readonly topicControlRunTokens = new WeakMap<TurnBinding, string>();
   private readonly topicSteeredTurns = new WeakSet<TurnBinding>();
   private readonly topicInputReplyObservations = new WeakSet<TurnBinding>();
   private readonly topicTurnTimelineStarts = new WeakMap<
@@ -1892,6 +1932,10 @@ export class AgentManager {
   >();
   private readonly topicControlPermissions = new WeakMap<AgentSession, Map<string, TurnBinding>>();
   private readonly permissionSessionGenerations = new WeakMap<AgentSession, string>();
+  private readonly permissionResponseRequests = new WeakMap<
+    AgentSession,
+    Map<string, AgentPermissionRequest>
+  >();
   private readonly timelinePrefixes: TimelinePrefixStore;
   private readonly contextHandoffs = new Map<string, PendingContextHandoff>();
   private readonly providerSwitches = new Set<string>();
@@ -2091,6 +2135,31 @@ export class AgentManager {
     { session: AgentSession; scope: TopicTaskScope }
   >();
   private readonly foregroundDispatchIds = new WeakMap<PendingForegroundRun, string>();
+  private readonly explicitParentDispatches = new WeakMap<
+    LiveManagedAgent,
+    Set<ParentDispatchSlot>
+  >();
+  private readonly latestForegroundRuns = new WeakMap<AgentSession, PendingForegroundRun>();
+  private readonly completedForegroundRuns = new WeakSet<PendingForegroundRun>();
+  private readonly latePermissionRuns = new WeakMap<
+    AgentSession,
+    Map<
+      string,
+      {
+        run: PendingForegroundRun;
+        slot?: ParentDispatchSlot;
+        state: "pending" | "resuming" | "expired";
+      }
+    >
+  >();
+  private readonly permissionForegroundRuns = new WeakMap<
+    AgentPermissionRequest,
+    PendingForegroundRun
+  >();
+  private readonly legacyParentReportDispatches = new Map<string, LegacyParentReportDispatch[]>();
+  private readonly missingParentReportListeners = new Set<
+    Parameters<MissingParentReportObservation["subscribe"]>[0]
+  >();
   private readonly foregroundDelegationTopics = new WeakMap<
     PendingForegroundRun,
     AuthoritativeTopicAttribution
@@ -4375,6 +4444,14 @@ export class AgentManager {
     this.cancelRunningProviderSubagents(agentId);
     // close() drops the session's subscribers before the provider could report an empty list.
     this.clearProviderBackgroundWork(agentId);
+    for (const dispatch of this.explicitParentDispatches.get(agent) ?? []) {
+      this.removeParentDispatchSlot(agent, dispatch);
+      this.notifyMissingParentReport(
+        agent,
+        dispatch,
+        dispatch.continuation?.completed ? "ended" : "closed",
+      );
+    }
     const closedAgent = this.prepareAgentForClosure(agent, "agent closed");
 
     let persistError: unknown;
@@ -8816,18 +8893,397 @@ export class AgentManager {
   }
 
   captureDelegationReport(agentId: string) {
-    if (!this.topicDelegations) return;
     const run = this.runs.getPendingRun(agentId);
     const agent = this.agents.get(agentId);
-    if (!run || run.settled || !agent?.workspaceId) return;
-    const addressed = this.getActiveTopicControlTurn(agentId);
-    const messageId = this.foregroundDispatchIds.get(run) ?? addressed?.delegationMessageId;
-    if (!messageId || run.start.status === "failed") return;
+    if (!run || run.settled || !agent || run.start.status === "failed") return;
+    const turnId = run.start.status === "started" ? run.start.turnId : run.token;
+    if (run.start.status === "started" && agent.activeForegroundTurnId !== turnId) return;
+    const slots = this.parentDispatchSlots(agent, turnId, run.token);
+    const [slot] = slots;
+    if (slots.length > 1) return;
+    const messageId = slot?.messageId ?? this.foregroundDispatchIds.get(run);
+    if (messageId) return { messageId, runToken: run.token };
+  }
+
+  private parentDispatchSlots(
+    agent: LiveManagedAgent,
+    turnId: string | undefined,
+    runToken?: string,
+  ) {
+    return [...(this.explicitParentDispatches.get(agent) ?? [])].filter(
+      (slot) => slot.turnId === turnId && (runToken === undefined || slot.runToken === runToken),
+    );
+  }
+
+  async resolveLegacyParentReportDispatch(
+    childAgentId: string,
+    callerAgentId: string,
+    workspaceId: string | null | undefined,
+    receipt: ParentReportDispatch | undefined,
+  ) {
+    const records = (this.legacyParentReportDispatches.get(childAgentId) ?? []).filter(
+      (entry) => entry.callerAgentId === callerAgentId && entry.workspaceId === workspaceId,
+    );
+    // A legacy dispatch has no persistent topic history to rule out a late
+    // caller from a previous daemon session.
+    const match = records.find(
+      (entry) =>
+        entry.identity.messageId === receipt?.messageId &&
+        entry.identity.runToken === receipt.runToken,
+    );
     return {
-      workspaceId: agent.workspaceId,
-      messageId,
-      turnId: run.start.status === "started" ? run.start.turnId : run.token,
+      hasDispatch: records.length > 0,
+      hasAmbiguousSource:
+        new Set(
+          records.map(({ identity }) => JSON.stringify([identity.messageId, identity.runToken])),
+        ).size > 1,
+      dispatch: match && (await match.mainAtStart) ? match : undefined,
     };
+  }
+
+  observeMissingParentReports(): MissingParentReportObservation {
+    return {
+      active: (childId) => {
+        const child = this.agents.get(childId);
+        return child ? [...(this.explicitParentDispatches.get(child) ?? [])] : [];
+      },
+      parentAwaitingPermission: (callerId) => this.hasPendingPermissions(callerId),
+      subscribe: (listener) => {
+        this.missingParentReportListeners.add(listener);
+        return () => this.missingParentReportListeners.delete(listener);
+      },
+    };
+  }
+
+  private isLegacyExplicitDispatchIngress(
+    options: ForegroundRunMetadata | undefined,
+    promptStart: ForegroundPromptStart | undefined,
+  ): boolean {
+    return (
+      !isHumanForegroundPrompt(promptStart) &&
+      !options?.[directHumanPrompt] &&
+      !options?.[topicControlRun] &&
+      !options?.recoveryIntent &&
+      !options?.turnAuthorization
+    );
+  }
+
+  private legacyExplicitDispatchMessageId(
+    callerAgentId: string,
+    prompt: AgentPromptInput,
+    options: ForegroundRunMetadata | undefined,
+    promptStart: ForegroundPromptStart | undefined,
+  ): string | undefined {
+    if (!this.isLegacyExplicitDispatchIngress(options, promptStart)) return;
+    // Legacy local create_agent and send_agent_prompt still use the daemon's
+    // structured envelope and hand its identity to the foreground run.
+    const messages = parseAgentMessages(submittedPromptText(prompt));
+    const message = messages?.length === 1 ? messages[0] : undefined;
+    const source = message?.source;
+    if (!message || message.id !== options?.clientMessageId || source?.kind !== "agent-message")
+      return;
+    const serverId = this.serverId ?? "self";
+    if (
+      source.agentId !== callerAgentId ||
+      (source.serverId !== undefined && source.serverId !== serverId) ||
+      source.reportStatus ||
+      source.rootMessageId ||
+      source.taskId
+    )
+      return;
+    return message.id;
+  }
+
+  private async isExplicitParentDispatchCurrent(
+    childAgentId: string,
+    callerAgentId: string,
+    workspaceId: ActiveManagedAgent["workspaceId"],
+    workspaceAvailable: (() => boolean) | undefined,
+  ): Promise<boolean> {
+    const [storedChild, storedParent, workspace] = await Promise.all([
+      this.registry?.get(childAgentId),
+      this.registry?.get(callerAgentId),
+      workspaceId ? this.workspaceRegistry?.get(workspaceId) : undefined,
+    ]);
+    const child = this.agents.get(childAgentId) ?? storedChild;
+    const parent = this.agents.get(callerAgentId) ?? storedParent;
+    if (
+      !this.acceptingAgentRegistrations ||
+      workspace?.archivedAt ||
+      workspaceAvailable?.() === false ||
+      storedChild?.archivedAt ||
+      storedParent?.archivedAt ||
+      this.pendingHierarchyArchives.has(childAgentId) ||
+      this.pendingHierarchyArchives.has(callerAgentId) ||
+      !child ||
+      !parent
+    )
+      return false;
+    return this.ownsExplicitParentDispatch(child, parent, callerAgentId, workspaceId);
+  }
+
+  private ownsExplicitParentDispatch(
+    child: Pick<ManagedAgent, "workspaceId" | "labels">,
+    parent: Pick<ManagedAgent, "workspaceId" | "labels">,
+    callerAgentId: string,
+    workspaceId: ActiveManagedAgent["workspaceId"],
+  ): boolean {
+    return (
+      (child.workspaceId ?? null) === (workspaceId ?? null) &&
+      (parent.workspaceId ?? null) === (workspaceId ?? null) &&
+      this.localHierarchyParentId(child.labels) === callerAgentId &&
+      isExplicitParentReportingLabels(child.labels) &&
+      isMainControlAgentLabels(parent.labels)
+    );
+  }
+
+  private prepareLegacyParentReportDispatch(
+    agent: ActiveManagedAgent,
+    run: PendingForegroundRun,
+    prompt: AgentPromptInput,
+    options: ForegroundRunMetadata | undefined,
+    promptStart: ForegroundPromptStart | undefined,
+  ): LegacyParentReportDispatch | undefined {
+    if (agent.internal || !isExplicitParentReportingLabels(agent.labels)) return;
+    const callerAgentId = this.localHierarchyParentId(agent.labels);
+    if (!callerAgentId) return;
+    const messageId = this.legacyExplicitDispatchMessageId(
+      callerAgentId,
+      prompt,
+      options,
+      promptStart,
+    );
+    if (!messageId) return;
+    const main = this.agents.get(callerAgentId);
+    const mainAtStart = main
+      ? Promise.resolve(isMainControlAgentLabels(main.labels))
+      : Promise.resolve(this.registry?.get(callerAgentId))
+          .then(
+            (stored) => !!stored && !stored.archivedAt && isMainControlAgentLabels(stored.labels),
+          )
+          .catch((err: unknown) => {
+            this.logger.warn({ err, callerAgentId }, "Could not read legacy dispatch sender");
+            return false;
+          });
+    return {
+      identity: { messageId, runToken: run.token },
+      callerAgentId,
+      workspaceId: agent.workspaceId,
+      mainAtStart,
+    };
+  }
+
+  private trackExplicitParentDispatch(
+    agent: ActiveManagedAgent,
+    run: PendingForegroundRun,
+    legacy?: LegacyParentReportDispatch,
+  ) {
+    if (agent.internal || !isExplicitParentReportingLabels(agent.labels)) return;
+    const callerAgentId = this.localHierarchyParentId(agent.labels);
+    if (!callerAgentId) return;
+    const dispatchId = legacy?.identity.messageId ?? this.foregroundDispatchIds.get(run);
+    if (!dispatchId) return;
+    const childAgentId = agent.id;
+    const workspaceId = agent.workspaceId;
+    const serverId = this.serverId ?? "self";
+    if (legacy) {
+      const records = this.legacyParentReportDispatches.get(childAgentId) ?? [];
+      records.push(legacy);
+      const slots = this.explicitParentDispatches.get(agent) ?? [];
+      const activeRecords = new Set([...slots].map((slot) => slot.legacy));
+      while (records.length > 32) {
+        const index = records.findIndex(
+          (record) => record !== legacy && !activeRecords.has(record),
+        );
+        if (index < 0) break;
+        records.splice(index, 1);
+      }
+      this.legacyParentReportDispatches.set(childAgentId, records);
+    }
+    const workspaceRegistry = this.workspaceRegistry;
+    const workspaceAvailable =
+      workspaceId && workspaceRegistry
+        ? captureWorkspaceArchivePermit(workspaceRegistry, workspaceId)
+        : undefined;
+    const dispatch: ParentDispatchSlot = {
+      childAgentId,
+      callerAgentId,
+      messageId: dispatchId,
+      turnId: run.token,
+      runToken: run.token,
+      legacy,
+      reported: false,
+      markReported: () => {
+        dispatch.reported = true;
+      },
+      readUnreported: async () => {
+        if (dispatch.reported) return;
+        let topic: { taskId?: string; rootMessageId?: string } = {};
+        if (!legacy) {
+          if (!dispatch.topicTurn || dispatch.topicTurn.messageId !== dispatchId) return;
+          const record = await this.topicDelegations?.forReport({
+            ...dispatch.topicTurn,
+            turnId: run.token,
+            mainAgentId: callerAgentId,
+          });
+          if (!record) return;
+          if (
+            record.reportRuns?.some(
+              ({ token, reportId }) => token === run.token && record.reportIds?.includes(reportId),
+            )
+          )
+            return;
+          topic = { taskId: record.taskId, rootMessageId: record.rootMessageId };
+        } else {
+          if (!(await legacy.mainAtStart)) return;
+          if (
+            workspaceId &&
+            (await this.topicDelegations?.readDispatch({
+              workspaceId,
+              serverId,
+              agentId: childAgentId,
+              messageId: dispatchId,
+            }))
+          )
+            return;
+        }
+        const ownsDispatch = await this.isExplicitParentDispatchCurrent(
+          childAgentId,
+          callerAgentId,
+          workspaceId,
+          workspaceAvailable,
+        );
+        if (ownsDispatch && !dispatch.reported) return topic;
+      },
+    };
+    let slots = this.explicitParentDispatches.get(agent);
+    if (!slots) this.explicitParentDispatches.set(agent, (slots = new Set()));
+    slots.add(dispatch);
+    return dispatch;
+  }
+
+  private bindExplicitParentDispatchTurn(
+    agent: ActiveManagedAgent,
+    runToken: string,
+    turnId: string,
+    continued?: ParentDispatchSlot,
+  ) {
+    for (const dispatch of this.parentDispatchSlots(agent, runToken, runToken)) {
+      dispatch.turnId = turnId;
+      if (dispatch.legacy) dispatch.legacy.turnId = turnId;
+      else if (agent.workspaceId)
+        dispatch.topicTurn = {
+          workspaceId: agent.workspaceId,
+          serverId: this.serverId ?? "self",
+          agentId: agent.id,
+          messageId: dispatch.messageId,
+          turnId,
+        };
+    }
+    if (continued) {
+      const [slot] = this.parentDispatchSlots(agent, turnId, runToken);
+      continued.continuation?.finalize(slot?.messageId === continued.messageId);
+    }
+  }
+
+  private prepareParentReportPrompt(
+    {
+      agent,
+      pendingRun,
+      prompt,
+      options,
+      promptStart,
+    }: Parameters<AgentManager["startPendingForegroundTurn"]>[0],
+    providerPrompt: AgentPromptInput,
+  ) {
+    const messageId = this.foregroundDispatchIds.get(pendingRun);
+    const previous = options?.[permissionReportContinuation]?.legacy;
+    let legacy: LegacyParentReportDispatch | undefined;
+    if (!messageId) {
+      legacy = previous
+        ? {
+            ...previous,
+            identity: { messageId: previous.identity.messageId, runToken: pendingRun.token },
+            turnId: undefined,
+          }
+        : this.prepareLegacyParentReportDispatch(agent, pendingRun, prompt, options, promptStart);
+    }
+    this.trackExplicitParentDispatch(agent, pendingRun, legacy);
+    const receipt = messageId ? { messageId, runToken: pendingRun.token } : legacy?.identity;
+    return receipt ? withParentReportDispatch(providerPrompt, receipt) : providerPrompt;
+  }
+
+  private prepareLegacySteerReport(
+    agent: ActiveManagedAgent,
+    prompt: AgentPromptInput,
+    options: AgentSteerOptions | undefined,
+    promptStart: ForegroundPromptStart | undefined,
+    turnId: string,
+  ) {
+    const run = this.runs.getPendingRun(agent.id);
+    if (run?.start.status !== "started" || run.start.turnId !== turnId) return;
+    const legacy = this.prepareLegacyParentReportDispatch(agent, run, prompt, options, promptStart);
+    if (!legacy) return;
+    let dispatch: ParentDispatchSlot | undefined;
+    return {
+      prompt: (providerPrompt: AgentPromptInput) =>
+        withParentReportDispatch(providerPrompt, legacy.identity),
+      submit: () => {
+        dispatch = this.trackExplicitParentDispatch(agent, run, legacy);
+        if (dispatch) dispatch.steerPending = true;
+        this.bindExplicitParentDispatchTurn(agent, run.token, turnId);
+      },
+      accept: () => {
+        if (dispatch) delete dispatch.steerPending;
+      },
+      reject: () => {
+        if (dispatch) this.removeParentDispatchSlot(agent, dispatch, true);
+      },
+    };
+  }
+
+  private removeParentDispatchSlot(
+    agent: LiveManagedAgent,
+    dispatch: ParentDispatchSlot,
+    rejected = false,
+  ): void {
+    this.explicitParentDispatches.get(agent)?.delete(dispatch);
+    if (!rejected || !dispatch.legacy || dispatch.reported) return;
+    const records = this.legacyParentReportDispatches.get(agent.id);
+    const index = records?.indexOf(dispatch.legacy) ?? -1;
+    if (index >= 0) records?.splice(index, 1);
+  }
+
+  private endExplicitParentDispatch(
+    agent: LiveManagedAgent,
+    turnId: string | null | undefined,
+    reason?: ExplicitParentDispatchTerminal,
+    runToken?: string,
+  ): void {
+    if (!turnId) return;
+    for (const dispatch of this.parentDispatchSlots(agent, turnId, runToken)) {
+      if (dispatch.continuation && reason === "ended") {
+        dispatch.continuation.completed = true;
+        continue;
+      }
+      this.removeParentDispatchSlot(agent, dispatch, !reason && turnId === dispatch.runToken);
+      if (reason) this.notifyMissingParentReport(agent, dispatch, reason);
+    }
+  }
+
+  private notifyMissingParentReport(
+    agent: LiveManagedAgent,
+    dispatch: ParentDispatchSlot,
+    reason: ExplicitParentDispatchTerminal,
+  ): void {
+    if (
+      dispatch.reported ||
+      dispatch.steerPending ||
+      !this.acceptingAgentRegistrations ||
+      this.pendingHierarchyArchives.has(agent.id)
+    )
+      return;
+    for (const listener of this.missingParentReportListeners) listener(dispatch, reason);
   }
 
   getTurnTopicAttribution(
@@ -9171,6 +9627,48 @@ export class AgentManager {
     }
   }
 
+  private async recordPendingReportFollowup(
+    agent: ActiveManagedAgent,
+    run: PendingForegroundRun,
+    options?: ForegroundRunMetadata,
+  ) {
+    const followup = options?.[topicControlRun];
+    const messageId = followup?.delegationMessageId;
+    if (!followup || !messageId) {
+      if (options?.[directHumanPrompt] || options?.[permissionReportContinuation]) return;
+      return this.recordPendingDelegation(agent, run, options);
+    }
+    const { scope } = followup;
+    if (!this.topicDelegations || agent.workspaceId !== scope.workspaceId) return;
+    try {
+      const target = {
+        workspaceId: scope.workspaceId,
+        serverId: this.serverId ?? "self",
+        agentId: agent.id,
+        messageId,
+      };
+      const dispatch = await this.topicDelegations.readDispatch(target);
+      if (
+        !dispatch ||
+        dispatch.mainAgentId !== scope.mainAgentId ||
+        dispatch.rootMessageId !== scope.rootMessageId ||
+        dispatch.taskId !== scope.taskId ||
+        this.localHierarchyParentId(agent.labels) !== scope.mainAgentId
+      )
+        return;
+      const associated = await this.topicDelegations.associateControlFollowup(
+        { ...target, mainAgentId: scope.mainAgentId, rootMessageId: scope.rootMessageId },
+        run.token,
+      );
+      if (associated) this.foregroundDispatchIds.set(run, messageId);
+    } catch (err) {
+      this.logger.warn(
+        { err, agentId: agent.id, messageId },
+        "Could not associate topic follow-up",
+      );
+    }
+  }
+
   setTopicControlObserver(observer: TopicControlObserver | undefined): void {
     this.topicControlObserver = observer;
   }
@@ -9221,7 +9719,19 @@ export class AgentManager {
     if (!agent?.session || !agent.activeForegroundTurnId || this.providerSwitches.has(agentId))
       return;
     if (agent.activeTurnId !== agent.activeForegroundTurnId) return;
-    return this.topicControlTurns.get(agent.session)?.get(agent.activeForegroundTurnId);
+    return this.getTopicControlRunBinding(agent.session, agent.activeForegroundTurnId);
+  }
+
+  private getTopicControlRunBinding(
+    session: AgentSession,
+    turnId: string,
+  ): TurnBinding | undefined {
+    const binding = this.topicControlTurns.get(session)?.get(turnId);
+    if (
+      binding &&
+      this.topicControlRunTokens.get(binding) === this.latestForegroundRuns.get(session)?.token
+    )
+      return binding;
   }
 
   private recordTopicControlStart(
@@ -9229,6 +9739,7 @@ export class AgentManager {
     turnId: string,
     options: ForegroundRunMetadata | undefined,
     attribution: AuthoritativeTopicAttribution | undefined,
+    run: PendingForegroundRun,
   ): void {
     const observer = this.topicControlObserver;
     const addresses = this.topicControlAddress(agent, options, attribution);
@@ -9251,7 +9762,7 @@ export class AgentManager {
         addressed?.delegationId ??
         delegationIdentity(workspaceId, serverId, agent.id, dispatch?.messageId ?? rootMessageId),
       sourceMessageId,
-      delegationMessageId: dispatch?.messageId ?? addressed?.delegationMessageId,
+      delegationMessageId: this.foregroundDispatchIds.get(run),
       operationId: addressed?.operationId,
       turn: {
         targetServerId: serverId,
@@ -9265,29 +9776,10 @@ export class AgentManager {
       this.topicControlTurns.set(agent.session, (byTurn = new Map()));
     }
     byTurn.set(turnId, binding);
+    this.topicControlRunTokens.set(binding, run.token);
     if (byTurn.size > 128) byTurn.delete(byTurn.keys().next().value!);
     const timeline = this.getLoadedTimelineHead(agent.id);
     if (timeline) this.topicTurnTimelineStarts.set(binding, timeline);
-    if (addressed?.delegationMessageId) {
-      const write = this.topicDelegations?.bindControlFollowup({
-        workspaceId,
-        serverId,
-        agentId: agent.id,
-        turnId,
-        mainAgentId,
-        rootMessageId,
-        messageId: addressed.delegationMessageId,
-      });
-      if (write)
-        this.trackBackgroundTask(
-          write.catch((err: unknown) =>
-            this.logger.warn(
-              { err, agentId: agent.id, turnId },
-              "Could not associate topic follow-up report",
-            ),
-          ),
-        );
-    }
     observer.observe({ kind: "started", binding });
   }
 
@@ -9493,6 +9985,7 @@ export class AgentManager {
     expected?: TurnBinding;
     authorize: () => boolean;
     admit: () => Promise<void>;
+    reportContinuation?: ParentDispatchSlot;
   }): Promise<AsyncGenerator<AgentStreamEvent>> {
     const {
       target,
@@ -9505,6 +9998,7 @@ export class AgentManager {
       expected,
       authorize,
       admit,
+      reportContinuation,
     } = input;
     return this.runForegroundMutation(target, async () => {
       await this.drainSessionEvents(target);
@@ -9521,13 +10015,20 @@ export class AgentManager {
       };
       validate();
       if (expected) this.assertTopicControlTurn(expected);
-      else if (this.hasInFlightRun(target) || agent.pendingPermissions.size)
+      else if (
+        this.hasInFlightRun(target) ||
+        this.hasUnrelatedResumePermissions(
+          agent,
+          reportContinuation ? this.latestForegroundRuns.get(agent.session) : undefined,
+        )
+      )
         throw new AgentTurnBusyError("The topic target is busy.");
       await admit();
       validate();
       const options: ForegroundRunMetadata = {
         ...topicFollowupRunOptions(scope),
         [topicControlRun]: { scope, delegationId, delegationMessageId, operationId },
+        [permissionReportContinuation]: reportContinuation,
         clientMessageId: operationId ?? randomUUID(),
         waitForProviderPrompt: true,
       };
@@ -9605,11 +10106,24 @@ export class AgentManager {
       messageId,
       turnId,
     };
-    agent.activeForegroundDelegation = dispatch;
+    const followup = options?.[topicControlRun];
+    if (!followup) agent.activeForegroundDelegation = dispatch;
     const original = options?.[restartDelegation];
-    const start = original
-      ? this.topicDelegations.confirmRecoveryRun(original, run.token, turnId)
-      : this.topicDelegations.start(dispatch);
+    let start: Promise<void>;
+    if (followup) {
+      start = this.topicDelegations.bindControlFollowup(
+        {
+          ...dispatch,
+          mainAgentId: followup.scope.mainAgentId,
+          rootMessageId: followup.scope.rootMessageId,
+        },
+        run.token,
+      );
+    } else {
+      start = original
+        ? this.topicDelegations.confirmRecoveryRun(original, run.token, turnId)
+        : this.topicDelegations.start(dispatch);
+    }
     this.trackBackgroundTask(
       start.catch((err) =>
         this.logger.warn(
@@ -10196,7 +10710,7 @@ export class AgentManager {
     agentId: string;
     pendingRun: PendingForegroundRun;
     prompt: AgentPromptInput;
-    options?: AgentRunOptions;
+    options?: ForegroundRunMetadata;
     promptStart?: ForegroundPromptStart;
   }): Promise<string | null> {
     const { agent, agentId, pendingRun, prompt, promptStart } = params;
@@ -10227,8 +10741,9 @@ export class AgentManager {
       if (isExplicitParentReportingLabels(agent.labels)) {
         notification = await this.registerExceptionalParentFinish?.(agent);
       }
-      await this.recordPendingDelegation(agent, pendingRun, params.options);
-      const result = await this.startAdmittedProviderTurn(params, providerPrompt, ledger?.valid);
+      await this.recordPendingReportFollowup(agent, pendingRun, params.options);
+      const decoratedPrompt = this.prepareParentReportPrompt(params, providerPrompt);
+      const result = await this.startAdmittedProviderTurn(params, decoratedPrompt, ledger?.valid);
       notify = true;
       if (ledger) {
         const sessionId = ledger.sessionId ?? session.describePersistence()?.sessionId;
@@ -10240,6 +10755,7 @@ export class AgentManager {
       this.assertPendingTurnStart(agentId, pendingRun);
       return result.turnId;
     } catch (error) {
+      this.endExplicitParentDispatch(agent, pendingRun.token);
       return await this.finishFailedForegroundStart(params, error, () => {
         notify = true;
       });
@@ -10353,7 +10869,10 @@ export class AgentManager {
     error: AgentTurnStartCanceledError,
   ): Promise<null> {
     if (pendingRun.settled) return null;
-    if (error instanceof AgentLimitContinuationWithdrawnError) {
+    if (
+      error instanceof AgentLimitContinuationWithdrawnError ||
+      error instanceof QueuedAgentMessageWithdrawnError
+    ) {
       this.runs.settleForegroundRun(agentId, pendingRun.token);
       return null;
     }
@@ -11604,7 +12123,7 @@ export class AgentManager {
   private reserveAgentRun(
     agentId: string,
     prompt: AgentPromptInput,
-    options?: AgentRunOptions,
+    options?: ForegroundRunMetadata,
     promptStart?: ForegroundPromptStart,
   ): AsyncGenerator<AgentStreamEvent> {
     this.assertNoGuardedArchive(agentId);
@@ -11655,9 +12174,12 @@ export class AgentManager {
 
     const agent = existingAgent;
     const isReplacement = this.prepareForegroundStart(agent, options);
+    const continued = options?.[permissionReportContinuation];
+    this.releaseLatePermissionReports(agent, continued);
 
     this.autopilotPermissionActivity.set(agent.session, {});
     const pendingRun = this.runs.createPendingRun(agentId);
+    this.latestForegroundRuns.set(agent.session, pendingRun);
     promptStart?.bind(pendingRun);
     this.recordForegroundRunMetadata(pendingRun, agent.session, prompt, options, promptStart);
 
@@ -11702,6 +12224,7 @@ export class AgentManager {
       this.touchUpdatedAt(agent);
       const messageId = options?.clientMessageId;
       this.recordDelegationStart(agent, turnId, pendingRun, options);
+      this.bindExplicitParentDispatchTurn(agent, pendingRun.token, turnId, continued);
       this.recordTaskDispatch(agent, messageId, turnId, pendingRun);
       const turnTopicAttribution = this.recordTurnTopicAttribution(
         agent,
@@ -11711,7 +12234,7 @@ export class AgentManager {
         options,
       );
       this.recordRestartMainControlTopic(agent, pendingRun, turnTopicAttribution, options);
-      this.recordTopicControlStart(agent, turnId, options, turnTopicAttribution);
+      this.recordTopicControlStart(agent, turnId, options, turnTopicAttribution, pendingRun);
       // AgentManager owns the accepted-turn boundary. Publish liveness before the canonical
       // prompt so clients can retire optimistic activity without painting an idle frame.
       // The provider's duplicate start for this turn is suppressed at the ingestion boundary.
@@ -11941,21 +12464,29 @@ export class AgentManager {
               if (!(await admitSteer())) return { status: "unavailable" };
             }
             const taskAdmission = currentTaskDispatchAdmission(options?.clientMessageId);
+            const legacyReport = this.prepareLegacySteerReport(
+              agent,
+              prompt,
+              options,
+              promptStart,
+              expectedTurnId,
+            );
             const assertSteerAllowed = () => {
               this.assertAcceptingAgentRuns();
               this.assertSteerAdmissionOwnsTurn(agent, expectedTurnId);
               if (promptStart?.admit?.() === false) throw new AgentTurnStartCanceledError();
               if (taskAdmission) assertTaskDispatchAdmission(taskAdmission, agentId);
             };
-            let handedToProvider = false;
-            const handleSteerFailure = async (error: unknown) => {
-              if (
-                isStaleProviderSessionError(error) ||
-                error instanceof TaskDispatchRejectedError ||
-                error instanceof AgentTurnStartCanceledError
-              ) {
+            let submitted = false;
+            const submit = () => {
+              submitted = true;
+              legacyReport?.submit();
+            };
+            const handleSteerFailure = async () => {
+              if (!submitted) {
+                legacyReport?.reject();
                 await onSteerDeclined?.();
-              } else if (handedToProvider && onSteerAccepted) {
+              } else if (onSteerAccepted) {
                 // An uncertain correction can also make the original input's reply ambiguous.
                 const binding = this.topicControlTurns.get(agent.session)?.get(expectedTurnId);
                 if (binding) this.topicSteeredTurns.add(binding);
@@ -11965,14 +12496,19 @@ export class AgentManager {
               const send = (providerPrompt: AgentPromptInput) => {
                 if (!isDirectHumanPrompt(options, promptStart, prompt))
                   this.revokeHumanPromptRun(agentId);
-                handedToProvider = true;
-                return agent.session.steerActiveTurn!(providerPrompt, {
-                  ...options,
-                  expectedTurnId,
-                  beforeProviderDispatch,
-                  assertProviderDispatchAllowed:
-                    taskAdmission || admitSteer ? assertSteerAllowed : undefined,
-                });
+                if (!agent.session.tracksSteerSubmission) submit();
+                return agent.session.steerActiveTurn!(
+                  legacyReport?.prompt(providerPrompt) ?? providerPrompt,
+                  {
+                    ...options,
+                    expectedTurnId,
+                    beforeProviderDispatch,
+                    onSteerSubmitting: agent.session.tracksSteerSubmission ? submit : undefined,
+                    onSteerAcknowledged: legacyReport?.accept,
+                    assertProviderDispatchAllowed:
+                      taskAdmission || admitSteer ? assertSteerAllowed : undefined,
+                  },
+                );
               };
               const topicPrompt = this.prepareTopicProviderPrompt(agent, prompt, promptStart);
               if (!topicPrompt) return send(prompt);
@@ -11992,11 +12528,20 @@ export class AgentManager {
                 admission = await steer();
               }
             } catch (error) {
-              await handleSteerFailure(error);
+              await handleSteerFailure();
+              if (submitted) throw new AgentRequestOutcomeUnknownError({ cause: error });
               throw error;
             }
-            if (admission.status === "unavailable") await onSteerDeclined?.();
+            if (admission.status === "unknown") {
+              await handleSteerFailure();
+              throw new AgentRequestOutcomeUnknownError();
+            }
+            if (admission.status === "unavailable") {
+              legacyReport?.reject();
+              await onSteerDeclined?.();
+            }
             if (admission.status === "accepted") {
+              legacyReport?.accept();
               this.recordTaskDispatch(agent, options?.clientMessageId, expectedTurnId);
               await this.recordAcceptedSteer(
                 agent,
@@ -12475,12 +13020,19 @@ export class AgentManager {
         "A response to this permission request is already being submitted",
       );
     }
-    agent.inFlightPermissionResponses.add(requestId);
+    const responses = agent.inFlightPermissionResponses;
+    const buffered = agent.bufferedPermissionResolutions;
+    const session = agent.session;
+    let requests = this.permissionResponseRequests.get(session);
+    if (!requests) this.permissionResponseRequests.set(session, (requests = new Map()));
+    requests.set(requestId, request);
+    responses.add(requestId);
     try {
       return await this.consumePermissionResponse(agent, request, response, expected);
     } finally {
-      agent.inFlightPermissionResponses.delete(requestId);
-      agent.bufferedPermissionResolutions.delete(requestId);
+      responses.delete(requestId);
+      requests.delete(requestId);
+      buffered.delete(requestId);
     }
   }
 
@@ -12490,14 +13042,12 @@ export class AgentManager {
     response: AgentPermissionResponse,
     expected: Parameters<AgentManager["respondToPermission"]>[3],
   ): Promise<AgentPermissionResult | void> {
-    const { id: agentId } = agent;
     const { id: requestId } = request;
     const session = agent.session;
     const binding = this.topicControlPermissions.get(session)?.get(requestId);
     const observer = this.topicControlObserver;
-    const permissionRun = binding ? this.runs.getRun(agentId) : undefined;
     const checkPermission = () =>
-      this.checkPermissionResponse(agent, session, request, binding, expected);
+      this.checkPermissionResponse(agent, session, request, binding, expected, response.behavior);
 
     response = await this.admitPermissionResponse({
       agent,
@@ -12515,45 +13065,175 @@ export class AgentManager {
     }
     const generation = this.permissionSessionGenerations.get(agent.session);
     const providerRequestId = generation ? requestId.slice(generation.length + 1) : requestId;
+    const { run, continuation } = this.permissionFollowupContext(agent, request, binding);
+    const late = this.latePermissionRuns.get(session)?.get(requestId);
     let result: AgentPermissionResult | void;
     try {
-      result = await session.respondToPermission(providerRequestId, response);
+      try {
+        result = await session.respondToPermission(providerRequestId, response);
+      } catch (error) {
+        await this.handleFailedPermissionResponse(agent, session, request, binding);
+        throw error;
+      }
+      this.assertPermissionResponseStillCurrent(agent, session, request);
+      await this.publishPermissionResponse(agent, request, response, binding);
     } catch (error) {
-      if (binding) await observer?.finishPermission(binding, requestId, "unknown");
+      if (!late || !agent.pendingPermissions.has(requestId))
+        this.releasePermissionReport(continuation, requestId);
       throw error;
     }
-    agent.pendingPermissions.delete(requestId);
-    this.resolveAutopilotPermission(agent, requestId, { request });
-    if (binding) await observer?.finishPermission(binding, requestId, response.behavior);
+    if (result?.followUpPrompt && (binding || continuation || late)) {
+      if (late?.state === "pending") late.state = "resuming";
+      this.trackBackgroundTask(
+        this.resumeForegroundPermission(
+          agent,
+          session,
+          result.followUpPrompt,
+          binding,
+          run,
+          continuation,
+          requestId,
+          expected?.authorize,
+        ),
+      );
+      return;
+    }
+    this.releaseLatePermissionReport(agent, requestId);
+    this.releasePermissionReport(continuation, requestId);
+    return result;
+  }
 
+  private async handleFailedPermissionResponse(
+    agent: ActiveManagedAgent,
+    session: AgentSession,
+    request: AgentPermissionRequest,
+    binding: TurnBinding | undefined,
+  ): Promise<void> {
+    const requestId = request.id;
+    if (this.agents.get(agent.id) !== agent || agent.session !== session) return;
+    if (
+      agent.pendingPermissions.get(requestId) === request &&
+      this.autopilotPermissionIsAbsent(session, requestId)
+    ) {
+      this.expirePendingPermission(agent, requestId, request, "Permission request expired");
+      this.emitState(agent);
+    } else if (binding) {
+      await this.topicControlObserver?.finishPermission(binding, requestId, "unknown");
+    }
+  }
+
+  private assertPermissionResponseStillCurrent(
+    agent: ActiveManagedAgent,
+    session: AgentSession,
+    request: AgentPermissionRequest,
+  ): void {
+    const pending = agent.pendingPermissions.get(request.id);
+    if (
+      this.agents.get(agent.id) !== agent ||
+      agent.session !== session ||
+      this.permissionResponseRequests.get(session)?.get(request.id) !== request ||
+      (pending && pending !== request)
+    ) {
+      throw new PermissionResponseAdmissionError(
+        "permission_response_expired",
+        "Permission request is no longer pending.",
+      );
+    }
+  }
+
+  private async publishPermissionResponse(
+    agent: ActiveManagedAgent,
+    request: AgentPermissionRequest,
+    response: AgentPermissionResponse,
+    binding: TurnBinding | undefined,
+  ) {
+    const { id: requestId } = request;
+    const session = agent.session;
+    const isCurrent = () => this.agents.get(agent.id) === agent && agent.session === session;
+    if (agent.pendingPermissions.get(requestId) === request) {
+      agent.pendingPermissions.delete(requestId);
+    }
+    this.resolveAutopilotPermission(agent, requestId, { request });
+    if (binding)
+      await this.topicControlObserver?.finishPermission(binding, requestId, response.behavior);
+
+    if (!isCurrent()) return;
     try {
       await this.refreshSessionState(agent);
     } catch {
       // Ignore refresh errors - state sync after permission approval is best effort.
     }
 
+    if (!isCurrent()) return;
     this.touchUpdatedAt(agent);
     await this.persistSnapshot(agent);
+    if (!isCurrent()) return;
     this.emitState(agent);
 
     const bufferedResolution = agent.bufferedPermissionResolutions.get(requestId);
     if (bufferedResolution) {
       agent.bufferedPermissionResolutions.delete(requestId);
+      this.permissionResponseRequests.get(session)?.delete(requestId);
       this.dispatchStream(agent.id, bufferedResolution, { timestamp: new Date().toISOString() });
     }
+  }
 
-    if (binding && result?.followUpPrompt) {
-      this.trackBackgroundTask(
-        this.resumeTopicPermission(
-          binding,
-          result.followUpPrompt,
-          permissionRun?.settledPromise,
-          expected?.authorize,
-        ),
-      );
-      return;
+  private permissionFollowupContext(
+    agent: ActiveManagedAgent,
+    request: AgentPermissionRequest,
+    binding: TurnBinding | undefined,
+  ) {
+    const late = this.latePermissionRuns.get(agent.session)?.get(request.id);
+    if (late) return { run: late.run, continuation: late.slot };
+    const run = this.runs.getPendingRun(agent.id);
+    if (
+      run?.start.status !== "started" ||
+      run.settled ||
+      (binding?.turn.turnId !== run.start.turnId &&
+        this.permissionForegroundRuns.get(request) !== run)
+    )
+      return {};
+    return {
+      run,
+      continuation: this.capturePermissionReportContinuation(agent, run, binding, request.id),
+    };
+  }
+
+  private capturePermissionReportContinuation(
+    agent: ActiveManagedAgent,
+    run: PendingForegroundRun,
+    binding: TurnBinding | undefined,
+    requestId: string,
+  ) {
+    if (run.start.status !== "started" || agent.activeForegroundTurnId !== run.start.turnId) return;
+    const current = this.parentDispatchSlots(agent, run.start.turnId, run.token);
+    const slots = binding
+      ? current.filter((slot) => slot.topicTurn && slot.messageId === binding.delegationMessageId)
+      : current;
+    const [slot] = slots;
+    if (slots.length !== 1 || !slot || slot.steerPending || (!binding && !slot.legacy)) return;
+    if (slot.continuation) {
+      slot.continuation.requests.add(requestId);
+      return slot;
     }
-    return result;
+    const continuation: NonNullable<ParentDispatchSlot["continuation"]> = {
+      requests: new Set([requestId]),
+      finalize: (continued) => {
+        if (slot.continuation !== continuation) return;
+        delete slot.continuation;
+        if (!continuation.completed) return;
+        this.removeParentDispatchSlot(agent, slot);
+        if (!continued) this.notifyMissingParentReport(agent, slot, "ended");
+      },
+    };
+    slot.continuation = continuation;
+    return slot;
+  }
+
+  private releasePermissionReport(slot: ParentDispatchSlot | undefined, requestId: string) {
+    const hold = slot?.continuation;
+    if (!hold?.requests.delete(requestId) || hold.requests.size) return;
+    hold.finalize(false);
   }
 
   private resolveAutopilotPermission(
@@ -12609,6 +13289,7 @@ export class AgentManager {
     request: AgentPermissionRequest,
     binding: TurnBinding | undefined,
     expected: Parameters<AgentManager["respondToPermission"]>[3],
+    behavior: AgentPermissionResponse["behavior"],
   ): void {
     const { id: agentId } = agent;
     const { id: requestId } = request;
@@ -12635,14 +13316,38 @@ export class AgentManager {
         "permission_response_rejected",
         "Permission response authorization changed.",
       );
-    if (binding) {
-      const active = this.getActiveTopicControlTurn(agentId);
-      if (!active || !sameBinding(binding, active))
-        throw new PermissionResponseAdmissionError(
-          "permission_response_expired",
-          "Permission request belongs to a previous turn.",
-        );
-    }
+    if (!this.canRespondToPermissionTurn(agent, request, binding, behavior))
+      throw new PermissionResponseAdmissionError(
+        "permission_response_expired",
+        "Permission request belongs to a previous turn.",
+      );
+  }
+
+  private canRespondToPermissionTurn(
+    agent: ActiveManagedAgent,
+    request: AgentPermissionRequest,
+    binding: TurnBinding | undefined,
+    behavior: AgentPermissionResponse["behavior"],
+  ) {
+    if (this.latePermissionRuns.get(agent.session)?.has(request.id))
+      return behavior === "deny" || this.isCurrentLatePermission(agent, request);
+    if (!binding) return true;
+    const active = this.getActiveTopicControlTurn(agent.id);
+    return active !== undefined && sameBinding(binding, active);
+  }
+
+  private isCurrentLatePermission(agent: ActiveManagedAgent, request: AgentPermissionRequest) {
+    const late = this.latePermissionRuns.get(agent.session)?.get(request.id);
+    if (
+      !late ||
+      late.state === "expired" ||
+      this.latestForegroundRuns.get(agent.session) !== late.run
+    )
+      return false;
+    return (
+      this.runs.getPendingRun(agent.id) === late.run ||
+      (this.completedForegroundRuns.has(late.run) && !this.hasInFlightRun(agent.id))
+    );
   }
 
   private async admitPermissionResponse(input: {
@@ -12670,41 +13375,88 @@ export class AgentManager {
       response = scoped;
     }
     checkPermission();
-    if (binding && observer)
+    const active = binding && this.getActiveTopicControlTurn(agent.id);
+    if (binding && observer && active && sameBinding(binding, active))
       await observer.claimPermission(binding, requestId, fingerprint(response), owner);
     return response;
   }
 
-  private async resumeTopicPermission(
-    binding: TurnBinding,
+  private async resumeForegroundPermission(
+    agent: ActiveManagedAgent,
+    session: AgentSession,
     prompt: AgentPromptInput,
-    settled: Promise<unknown> | undefined,
+    binding: TurnBinding | undefined,
+    run: PendingForegroundRun | undefined,
+    continuation: ParentDispatchSlot | undefined,
+    requestId: string,
     authorize: () => boolean = () => true,
   ): Promise<void> {
-    const agentId = binding.turn.targetAgentId;
+    const { id: agentId } = agent;
+    const assertCurrent = () => {
+      if (
+        !authorize() ||
+        this.agents.get(agentId) !== agent ||
+        agent.session !== session ||
+        !run ||
+        this.latestForegroundRuns.get(session) !== run ||
+        !this.completedForegroundRuns.has(run) ||
+        (continuation && !continuation.continuation?.completed)
+      )
+        throw new TopicTurnChangedError();
+    };
     try {
-      await settled;
-      const iterator = await this.runTopicControlInput({
-        target: agentId,
-        generation: binding.turn.sessionGeneration,
-        scope: binding.scope,
-        delegationId: binding.delegationId,
-        delegationMessageId: binding.delegationMessageId,
-        prompt,
-        authorize,
-        admit: async () => {
-          const agent = this.requireSessionAgent(agentId);
-          const turns = this.topicControlTurns.get(agent.session);
-          const latest = turns && [...turns.values()].at(-1);
-          if (!latest || !sameBinding(latest, binding)) throw new TopicTurnChangedError();
-        },
-      });
+      await run?.settledPromise;
+      const iterator = binding
+        ? await this.runTopicControlInput({
+            target: agentId,
+            generation: binding.turn.sessionGeneration,
+            scope: binding.scope,
+            delegationId: binding.delegationId,
+            delegationMessageId: binding.delegationMessageId,
+            prompt,
+            authorize,
+            reportContinuation: continuation,
+            admit: async () => {
+              assertCurrent();
+              const current = this.getTopicControlRunBinding(session, binding.turn.turnId);
+              if (!current || !sameBinding(current, binding)) throw new TopicTurnChangedError();
+            },
+          })
+        : await this.runForegroundMutation(agentId, async () => {
+            await this.drainSessionEvents(agentId);
+            assertCurrent();
+            if (this.hasInFlightRun(agentId) || this.hasUnrelatedResumePermissions(agent, run))
+              throw new TopicTurnChangedError();
+            const options: ForegroundRunMetadata = {
+              [permissionReportContinuation]: continuation,
+              waitForProviderPrompt: true,
+            };
+            return this.reserveAgentRun(
+              agentId,
+              prompt,
+              options,
+              new ForegroundPromptStart(agentId, authorize),
+            );
+          });
       for await (const _event of iterator) {
         /* manager publishes the turn */
       }
     } catch (error) {
-      this.logger.warn({ agentId, err: error }, "Topic permission continuation failed");
+      this.logger.warn({ agentId, err: error }, "Permission continuation failed");
+    } finally {
+      this.releaseLatePermissionReport(agent, requestId, true);
+      this.releasePermissionReport(continuation, requestId);
     }
+  }
+
+  private hasUnrelatedResumePermissions(
+    agent: ActiveManagedAgent,
+    run: PendingForegroundRun | undefined,
+  ) {
+    const requests = this.latePermissionRuns.get(agent.session);
+    return [...agent.pendingPermissions.keys()].some(
+      (id) => !run || requests?.get(id)?.run !== run,
+    );
   }
 
   /** Stop the running turn. Nothing replaces it, so `onStop` listeners hear about it first. */
@@ -12717,7 +13469,9 @@ export class AgentManager {
     cause: RunCancellationCause,
   ): Promise<AgentRunCancellationResult> {
     const cancellation = this.runForegroundMutation(agentId, () => {
-      this.requireSessionAgent(agentId).pendingReplacement = false;
+      const agent = this.requireSessionAgent(agentId);
+      agent.pendingReplacement = false;
+      this.releaseLatePermissionReports(agent);
       return this.cancelAgentRunNow(agentId, cause);
     });
     this.pendingCancellations.set(agentId, cancellation);
@@ -14396,12 +15150,25 @@ export class AgentManager {
     agent: LiveManagedAgent,
     cancelReason: string,
   ): ManagedAgentClosed {
+    this.explicitParentDispatches.delete(agent);
     if (agent.historyPrimed) {
       this.unprimedRetainedTimelines.delete(agent.id);
     } else {
       this.unprimedRetainedTimelines.add(agent.id);
     }
     this.agentStreamCoalescer.flushAndDiscard(agent.id);
+    const pending = new Map(this.permissionResponseRequests.get(agent.session));
+    for (const [requestId, request] of agent.pendingPermissions) pending.set(requestId, request);
+    for (const [requestId, request] of pending) {
+      if (!agent.bufferedPermissionResolutions.has(requestId)) {
+        this.expirePendingPermission(agent, requestId, request, "Agent session closed");
+      }
+    }
+    // A confirmed response may be waiting for a mode refresh when closing starts.
+    for (const event of agent.bufferedPermissionResolutions.values()) {
+      this.dispatchStream(agent.id, event);
+    }
+    agent.bufferedPermissionResolutions.clear();
     this.agents.delete(agent.id);
     this.pendingHierarchySessionReloads.delete(agent.id);
     this.previousStatuses.delete(agent.id);
@@ -14724,11 +15491,19 @@ export class AgentManager {
       const observed = new Map(pending.map((request) => [request.id, request]));
       const gates = this.autopilotPermissionGates.get(agent.session);
       for (const [requestId, request] of agent.pendingPermissions) {
-        if (gates?.has(requestId)) observed.set(requestId, request);
+        if (
+          gates?.has(requestId) ||
+          observed.has(requestId) ||
+          this.permissionResponseRequests.get(agent.session)?.get(requestId) === request
+        )
+          observed.set(requestId, request);
+        if (!observed.has(requestId)) {
+          this.expirePendingPermission(agent, requestId, request, "Permission request expired");
+        }
       }
       agent.pendingPermissions = observed;
-    } catch {
-      agent.pendingPermissions.clear();
+    } catch (err) {
+      this.logger.warn({ err, agentId: agent.id }, "Could not refresh pending permissions");
     }
 
     this.syncControls(agent);
@@ -15228,7 +16003,7 @@ export class AgentManager {
     previousAttention: AttentionState,
   ) {
     if (disposition === "stale" || !turnId) return;
-    const binding = this.topicControlTurns.get(agent.session)?.get(turnId);
+    const binding = this.getTopicControlRunBinding(agent.session, turnId);
     if (!binding) return;
     const kind = {
       turn_completed: "completed",
@@ -15262,6 +16037,7 @@ export class AgentManager {
     if (!fromHistoryReader) this.updateTurnReuseState(agent, event, disposition);
     const rewind = this.settleTerminalRewindTurn(agent, event, isForegroundEvent, disposition);
     const autopilot = this.autopilotTurns.get(agent.id);
+    const run = this.latestForegroundRuns.get(agent.session);
     const publish = () => {
       const ownsAutopilotTurn =
         autopilot?.session === agent.session &&
@@ -15271,7 +16047,16 @@ export class AgentManager {
       this.runs.settleTerminalRun(agent.id, turnId);
       if (disposition !== "stale" && !fromHistoryReader) {
         this.recordTaskTerminal(agent, event, turnId, isForegroundEvent);
-        if (isForegroundEvent) this.recordDelegationTerminal(agent, event, turnId);
+        if (isForegroundEvent && run?.start.status === "started" && run.start.turnId === turnId) {
+          if (event.type === "turn_completed") this.completedForegroundRuns.add(run);
+          this.recordDelegationTerminal(agent, event, turnId);
+          const reason = {
+            turn_completed: "ended",
+            turn_canceled: "canceled",
+            turn_failed: undefined,
+          } as const;
+          this.endExplicitParentDispatch(agent, turnId, reason[event.type], run.token);
+        }
       }
       this.publishTerminalReadiness(agent, turnId, isForegroundEvent, disposition);
       if (
@@ -15521,11 +16306,11 @@ export class AgentManager {
       case "turn_canceled":
         this.onStreamTurnCanceled({
           agent,
-          event,
           eventTurnId,
           isForegroundEvent,
           terminalDisposition,
-          canceledTurnId: params.reportedTurnId,
+          reportedTurnId: params.reportedTurnId,
+          fromHistory: options?.fromHistory,
         });
         return undefined;
       case "turn_started":
@@ -15733,6 +16518,9 @@ export class AgentManager {
         (!limit.model || limit.model === (agent.runtimeInfo?.model ?? agent.config.model))
           ? { ...limit, turnId: eventTurnId, fingerprint: this.conversationLimitFingerprint(agent) }
           : undefined;
+      this.reconcileEndedTurnPermissions(agent, eventTurnId, "Turn failed");
+    } else {
+      agent.pendingPermissions.clear();
     }
     await this.appendSystemErrorTimelineMessage(
       agent,
@@ -15740,24 +16528,24 @@ export class AgentManager {
       this.formatTurnFailedMessage(event),
       { ...options, turnId: eventTurnId },
     );
-    this.resolvePendingPermissionsForAgent(
-      agent,
-      event.provider,
-      { ...options, preserveAutopilot: true },
-      "Turn failed",
-    );
   }
 
   private onStreamTurnCanceled(params: {
     agent: ActiveManagedAgent;
-    event: Extract<AgentStreamEvent, { type: "turn_canceled" }>;
     eventTurnId: string | undefined;
     isForegroundEvent: boolean;
     terminalDisposition: ActiveTurnTerminalDisposition;
-    canceledTurnId: string | undefined;
+    reportedTurnId: string | undefined;
+    fromHistory?: boolean;
   }): void {
-    const { agent, event, eventTurnId, isForegroundEvent, terminalDisposition, canceledTurnId } =
-      params;
+    const {
+      agent,
+      eventTurnId,
+      isForegroundEvent,
+      terminalDisposition,
+      reportedTurnId,
+      fromHistory,
+    } = params;
     this.logger.trace(
       {
         agentId: agent.id,
@@ -15775,7 +16563,14 @@ export class AgentManager {
       agent.lifecycle = "idle";
     }
     agent.lastError = undefined;
-    this.resolveCanceledTurnPermissions(agent, event.provider, canceledTurnId);
+    if (!fromHistory) {
+      this.reconcileEndedTurnPermissions(
+        agent,
+        eventTurnId,
+        this.interruptedPermissionMessage(agent.id),
+        { reportedTurnId },
+      );
+    }
   }
 
   private onStreamTurnStarted(params: {
@@ -15832,19 +16627,7 @@ export class AgentManager {
     const live = !options?.fromHistory;
     this.refreshSessionPersistence(agent);
     if (live) {
-      const { metadata } = event.request;
-      const turnId = event.turnId ?? this.autopilotPermissionTurnId(agent, event);
-      if (
-        turnId &&
-        metadata?.turnId !== null &&
-        (typeof metadata?.threadId !== "string" ||
-          metadata.threadId === agent.persistence?.sessionId)
-      )
-        this.pendingPermissionTurns.set(event.request, {
-          turnId,
-          session: agent.session,
-          persistence: agent.persistence,
-        });
+      this.recordPermissionTurn(agent, event);
       this.recordAutopilotPermission(agent, event);
     }
     if (
@@ -15873,6 +16656,79 @@ export class AgentManager {
       this.broadcastAgentAttention(agent, "permission", event.request.id);
     }
     this.emitState(agent);
+  }
+
+  private recordPermissionTurn(
+    agent: ActiveManagedAgent,
+    event: Extract<AgentStreamEvent, { type: "permission_requested" }>,
+  ) {
+    const { metadata } = event.request;
+    const turnId = event.turnId ?? this.autopilotPermissionTurnId(agent, event);
+    if (
+      !turnId ||
+      metadata?.turnId === null ||
+      (typeof metadata?.threadId === "string" && metadata.threadId !== agent.persistence?.sessionId)
+    )
+      return;
+    this.pendingPermissionTurns.set(event.request, {
+      turnId,
+      session: agent.session,
+      persistence: agent.persistence,
+    });
+    const run = this.runs.getPendingRun(agent.id);
+    if (
+      metadata?.scope !== "workspace" &&
+      run?.start.status === "started" &&
+      run.start.turnId === turnId &&
+      agent.activeForegroundTurnId === turnId
+    ) {
+      this.permissionForegroundRuns.set(event.request, run);
+      this.recordLatePermissionRun(agent, event.request, run);
+    }
+  }
+
+  private recordLatePermissionRun(
+    agent: ActiveManagedAgent,
+    request: AgentPermissionRequest,
+    run: PendingForegroundRun,
+  ) {
+    if (
+      request.provider !== "codex" ||
+      request.name !== "request_user_input_async" ||
+      request.kind !== "question"
+    )
+      return;
+    let requests = this.latePermissionRuns.get(agent.session);
+    if (!requests) this.latePermissionRuns.set(agent.session, (requests = new Map()));
+    if (requests.has(request.id)) return;
+    const slot = this.capturePermissionReportContinuation(
+      agent,
+      run,
+      this.getActiveTopicControlTurn(agent.id),
+      request.id,
+    );
+    requests.set(request.id, { run, slot, state: "pending" });
+  }
+
+  private releaseLatePermissionReport(
+    agent: ActiveManagedAgent,
+    requestId: string,
+    resumed = false,
+  ) {
+    const requests = this.latePermissionRuns.get(agent.session);
+    const context = requests?.get(requestId);
+    if (!context || (context.state === "resuming" && !resumed)) return;
+    requests?.delete(requestId);
+    this.releasePermissionReport(context.slot, requestId);
+  }
+
+  private releaseLatePermissionReports(agent: ActiveManagedAgent, continuing?: ParentDispatchSlot) {
+    for (const context of this.latePermissionRuns.get(agent.session)?.values() ?? []) {
+      const { run, slot } = context;
+      context.state = "expired";
+      this.completedForegroundRuns.delete(run);
+      if (slot !== continuing) slot?.continuation?.finalize(false);
+    }
   }
 
   private recordAutopilotPermission(
@@ -16080,39 +16936,59 @@ export class AgentManager {
   }): void {
     const { agent, event, options, flags } = params;
     const live = !options?.fromHistory;
-    const gate = this.autopilotPermissionGates.get(agent.session)?.get(event.requestId);
-    if (gate && event.source === "cancellation") {
-      flags.shouldDispatchEvent = false;
-      flags.shouldNotifyWaiters = false;
-      return;
-    }
-    if (gate?.turnId && event.turnId && gate.turnId !== event.turnId) {
-      flags.shouldDispatchEvent = false;
-      flags.shouldNotifyWaiters = false;
-      return;
-    }
     const request = agent.pendingPermissions.get(event.requestId);
-    agent.pendingPermissions.delete(event.requestId);
-    if (request && live) this.resolveAutopilotPermission(agent, event.requestId, { request });
-    const binding = this.topicControlPermissions.get(agent.session)?.get(event.requestId);
-    if (binding && live) {
-      this.topicControlObserver?.observe({
-        kind: "permission_resolved",
-        binding,
-        sourceRequestId: event.requestId,
-        decision:
-          event.resolution.behavior === "deny" && event.resolution.interrupt
-            ? "expired"
-            : event.resolution.behavior,
-      });
+    const responding = this.permissionResponseRequests.get(agent.session)?.get(event.requestId);
+    if (live && !this.isCurrentPermissionResolution(agent, event, request ?? responding)) {
+      flags.shouldDispatchEvent = false;
+      flags.shouldNotifyWaiters = false;
+      return;
     }
+    agent.pendingPermissions.delete(event.requestId);
+    const buffered = live && !!responding && (!request || responding === request);
+    if (live) this.settleReportedPermission(agent, event.requestId, request, buffered);
+    if (live) this.observePermissionResolution(agent, event);
     this.refreshSessionPersistence(agent);
-    if (live && agent.inFlightPermissionResponses.has(event.requestId)) {
+    if (buffered) {
       agent.bufferedPermissionResolutions.set(event.requestId, event);
       flags.shouldDispatchEvent = false;
       return;
     }
     this.emitState(agent);
+  }
+
+  private isCurrentPermissionResolution(
+    agent: ActiveManagedAgent,
+    event: Extract<AgentStreamEvent, { type: "permission_resolved" }>,
+    request: AgentPermissionRequest | undefined,
+  ): boolean {
+    if (!request || agent.bufferedPermissionResolutions.has(event.requestId)) return false;
+    const gate = this.autopilotPermissionGates.get(agent.session)?.get(event.requestId);
+    if (gate && event.source === "cancellation") return false;
+    const owner = this.pendingPermissionTurns.get(request);
+    const turnId = owner?.turnId ?? gate?.turnId;
+    if (turnId && event.turnId && turnId !== event.turnId) return false;
+    return (
+      event.source !== "cancellation" ||
+      this.autopilotPermissionIsAbsent(agent.session, event.requestId)
+    );
+  }
+
+  private observePermissionResolution(
+    agent: ActiveManagedAgent,
+    event: Extract<AgentStreamEvent, { type: "permission_resolved" }>,
+  ): void {
+    const binding = this.topicControlPermissions.get(agent.session)?.get(event.requestId);
+    if (!binding) return;
+    this.topicControlObserver?.observe({
+      kind: "permission_resolved",
+      binding,
+      sourceRequestId: event.requestId,
+      decision:
+        event.source === "cancellation" ||
+        (event.resolution.behavior === "deny" && event.resolution.interrupt)
+          ? "expired"
+          : event.resolution.behavior,
+    });
   }
 
   private interruptedPermissionMessage(agentId: string): string {
@@ -16121,17 +16997,42 @@ export class AgentManager {
       : "Interrupted";
   }
 
-  private resolveCanceledTurnPermissions(
+  private settleReportedPermission(
     agent: ActiveManagedAgent,
-    provider: AgentProvider,
+    requestId: string,
+    request: AgentPermissionRequest | undefined,
+    buffered: boolean,
+  ) {
+    if (!buffered) this.releaseLatePermissionReport(agent, requestId);
+    if (request) this.resolveAutopilotPermission(agent, requestId, { request });
+  }
+
+  private reconcileEndedTurnPermissions(
+    agent: ActiveManagedAgent,
     turnId: string | undefined,
+    message: string,
+    cancellation?: { reportedTurnId: string | undefined },
   ): void {
-    if (!turnId) return;
     const { session } = agent;
+    const pending = this.readAutopilotPendingPermissions(session);
+    if (!pending) return;
+    const pendingIds = new Set(pending.map(({ id }) => this.scopePermissionId(session, id)));
     const activity = this.autopilotPermissionActivity.get(session);
     for (const [requestId, request] of agent.pendingPermissions) {
+      if (pendingIds.has(requestId)) continue;
+      // The provider may end the turn while it is accepting a human response.
+      // Let that response publish its actual outcome before expiring its request.
+      if (this.permissionResponseRequests.get(session)?.get(requestId) === request) continue;
       const owner = this.pendingPermissionTurns.get(request);
-      if (owner?.turnId !== turnId || owner.session !== session) continue;
+      if (owner && (owner.turnId !== turnId || owner.session !== session)) continue;
+      // Removing a stale UI request needs queue evidence. Releasing a persisted
+      // authorization gate also requires the same provider turn and session.
+      const gate = this.autopilotPermissionGates.get(session)?.get(requestId);
+      if (!cancellation || !gate) {
+        this.expirePendingPermission(agent, requestId, request, message, owner?.turnId);
+        continue;
+      }
+      if (!owner || owner.turnId !== cancellation.reportedTurnId) continue;
       const shouldResolve = () => {
         const handle = session.describePersistence();
         return (
@@ -16144,16 +17045,32 @@ export class AgentManager {
         );
       };
       if (!shouldResolve()) continue;
-      agent.pendingPermissions.delete(requestId);
+      this.expirePendingPermission(agent, requestId, request, message, owner.turnId);
       this.resolveAutopilotPermission(agent, requestId, { request, shouldResolve });
-      this.dispatchStream(agent.id, {
-        type: "permission_resolved",
-        provider,
-        requestId,
-        turnId,
-        resolution: { behavior: "deny", message: this.interruptedPermissionMessage(agent.id) },
-      });
     }
+  }
+
+  private expirePendingPermission(
+    agent: ActiveManagedAgent,
+    requestId: string,
+    request: AgentPermissionRequest,
+    message: string,
+    turnId?: string,
+  ): void {
+    agent.pendingPermissions.delete(requestId);
+    const responses = this.permissionResponseRequests.get(agent.session);
+    if (responses?.get(requestId) === request) responses.delete(requestId);
+    this.releaseLatePermissionReport(agent, requestId);
+    const event = {
+      type: "permission_resolved",
+      provider: agent.provider,
+      requestId,
+      turnId,
+      source: "cancellation",
+      resolution: { behavior: "deny", interrupt: true, message },
+    } as const satisfies AgentStreamEvent;
+    this.observePermissionResolution(agent, event);
+    this.dispatchStream(agent.id, event);
   }
 
   private readAutopilotPendingPermissions(
@@ -16187,6 +17104,7 @@ export class AgentManager {
       )
         continue;
       agent.pendingPermissions.delete(requestId);
+      this.releaseLatePermissionReport(agent, requestId);
       if (!options?.fromHistory) {
         this.resolveAutopilotPermission(agent, requestId);
         this.dispatchStream(agent.id, {

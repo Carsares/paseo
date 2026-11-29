@@ -7,10 +7,7 @@ import {
   type WorkspaceTaskSummary,
 } from "@getpaseo/protocol/messages";
 import type { MainControlRouteScope } from "@/composer/main-control-route";
-import {
-  useWorkspaceTasks,
-  workspaceTasksQueryPrefix,
-} from "@/composer/workspace-task-ledger/query";
+import { useWorkspaceTasks, workspaceTasksQueryKey } from "@/composer/workspace-task-ledger/query";
 import { daemonConfigQueryKey, fastRouteModelKey } from "@/data/daemon-config";
 import { useDaemonConfig } from "@/hooks/use-daemon-config";
 import {
@@ -2871,10 +2868,15 @@ function useMainControlRouteScope(
 
   const currentBindings = useCallback(() => {
     const state = useSessionStore.getState().sessions[serverId];
-    const tasks = queryClient.getQueryData<WorkspaceTaskSummary[]>([
-      ...workspaceTasksQueryPrefix(serverId, workspaceId),
-      state?.clientGeneration,
-    ]);
+    const source = getHostRuntimeStore().getSnapshot(serverId);
+    const tasks = queryClient.getQueryData<WorkspaceTaskSummary[]>(
+      workspaceTasksQueryKey(
+        serverId,
+        workspaceId,
+        source?.clientGeneration,
+        source?.connectionEpoch,
+      ),
+    );
     return bindings(
       topicContext.current,
       state,

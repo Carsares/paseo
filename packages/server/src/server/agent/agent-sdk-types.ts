@@ -267,10 +267,14 @@ export interface AgentSteerOptions extends AgentRunOptions {
 // mints one. Rewinding to the message needs it.
 export type SteerResult =
   | { status: "accepted"; providerMessageId?: string }
-  | { status: "unavailable" };
+  | { status: "unavailable" | "unknown" };
 
 export interface SteerActiveTurnOptions extends AgentSteerOptions {
   expectedTurnId: string;
+  /** Runs synchronously after admission checks, immediately before submitting input. */
+  onSteerSubmitting?: () => void;
+  /** The provider confirmed delivery, even if later local work fails. */
+  onSteerAcknowledged?: () => void;
 }
 
 export interface AgentUsage {
@@ -847,6 +851,7 @@ export interface AgentSession {
   run(prompt: AgentPromptInput, options?: AgentRunOptions): Promise<AgentRunResult>;
   /** Returns an ID unique across the agent lifetime, including resumed sessions and daemon restarts. */
   startTurn(prompt: AgentPromptInput, options?: AgentRunOptions): Promise<{ turnId: string }>;
+  readonly tracksSteerSubmission?: true;
   steerActiveTurn?(prompt: AgentPromptInput, options: SteerActiveTurnOptions): Promise<SteerResult>;
   subscribe(callback: (event: AgentStreamEvent) => void): () => void;
   streamHistory(): AsyncGenerator<AgentStreamEvent>;

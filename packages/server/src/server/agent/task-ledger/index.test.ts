@@ -31,6 +31,42 @@ afterEach(async () => {
 });
 
 describe("WorkspaceTaskLedgerStore", () => {
+  it("fences a queued disposition after source revocation and applies only one competing revision", async () => {
+    const original = await store.upsert(workspaceId, {
+      taskId: "blocked",
+      title: "Blocked",
+      blockingQuestion: "Wait?",
+      status: "awaiting_decision",
+    });
+    const input = { taskId: original.taskId, expectedUpdatedAt: original.updatedAt };
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const held = store.withTaskSnapshot(workspaceId, async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    await entered.promise;
+    const controller = new AbortController();
+    const revoked = store.setBlockingTaskStatus(workspaceId, { ...input, status: "deferred" }, () =>
+      controller.signal.throwIfAborted(),
+    );
+    const rejected = expect(revoked).rejects.toMatchObject({ name: "AbortError" });
+    controller.abort();
+    release.resolve();
+    await held;
+    await rejected;
+    await expect(store.list(workspaceId)).resolves.toEqual([original]);
+
+    const [winner, conflict] = await Promise.all([
+      store.setBlockingTaskStatus(workspaceId, { ...input, status: "canceled" }, () => {}),
+      store.setBlockingTaskStatus(workspaceId, { ...input, status: "deferred" }, () => {}),
+    ]);
+    const closed = { ...original, status: "canceled", updatedAt: winner.task?.updatedAt };
+    expect(winner).toEqual({ status: "updated", task: closed });
+    expect(conflict).toEqual({ status: "stale_task", task: closed });
+    expect(Date.parse(closed.updatedAt ?? "")).toBeGreaterThan(Date.parse(original.updatedAt));
+  });
+
   it("persists a legacy question's generation before reads and update selectors see it", async () => {
     const legacyTask = await store.upsert(workspaceId, {
       taskId: "legacy",
@@ -41,7 +77,9 @@ describe("WorkspaceTaskLedgerStore", () => {
     const file = join(paseoHome, "tasks", `${workspaceId}.json`);
     await writeFile(
       file,
-      JSON.stringify([{ ...legacyTask, blockingQuestionGeneration: undefined }]),
+      JSON.stringify([
+        { ...legacyTask, blockingQuestionGeneration: undefined, appliedReportIds: ["legacy"] },
+      ]),
     );
     const other = new WorkspaceTaskLedgerStore(paseoHome);
     const [first, second, updated] = await Promise.all([
@@ -56,6 +94,8 @@ describe("WorkspaceTaskLedgerStore", () => {
     expect(generation).toEqual(expect.any(String));
     expect(second[0]?.blockingQuestionGeneration).toBe(generation);
     expect(updated?.blockingQuestionGeneration).toBe(generation);
+    expect(updated?.appliedReportIds).toEqual(["legacy"]);
+    expect(updated?.reportBlockingQuestions).toBeUndefined();
     expect(JSON.parse(await readFile(file, "utf8"))[0].blockingQuestionGeneration).toBe(generation);
     expect(first[0]?.updatedAt).toBe(legacyTask.updatedAt);
   });
@@ -528,4 +568,55 @@ it("applies a blocked report only once across retries, including after the quest
   });
   expect(newReport).toMatchObject(report);
   expect(newReport?.blockingQuestionGeneration).not.toBe(first?.blockingQuestionGeneration);
+});
+
+it("keeps each report bound to the question it wrote through interleaved retries and upserts", async () => {
+  const taskId = "release";
+  const patch = { status: "awaiting_decision", blockingQuestion: "Who should review?" } as const;
+  await store.upsert(workspaceId, { taskId, title: "Release" });
+  const reopened = new WorkspaceTaskLedgerStore(paseoHome);
+  const [first, second, retried] = await Promise.all([
+    store.syncFromTurnOutcome(workspaceId, taskId, patch, { reportId: "first" }),
+    reopened.syncFromTurnOutcome(workspaceId, taskId, patch, { reportId: "second" }),
+    store.syncFromTurnOutcome(workspaceId, taskId, patch, { reportId: "first" }),
+  ]);
+  expect(first?.blockingQuestionGeneration).toEqual(expect.any(String));
+  expect(second?.blockingQuestionGeneration).toEqual(expect.any(String));
+  expect(second?.blockingQuestionGeneration).not.toBe(first?.blockingQuestionGeneration);
+  expect(retried).toEqual(second);
+  await reopened.upsert(workspaceId, { taskId, title: "Review release" });
+  const file = join(paseoHome, "tasks", `${workspaceId}.json`);
+  expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject([
+    {
+      taskId,
+      blockingQuestionGeneration: second?.blockingQuestionGeneration,
+      reportBlockingQuestions: [
+        { reportId: "first", blockingQuestionGeneration: first?.blockingQuestionGeneration },
+        { reportId: "second", blockingQuestionGeneration: second?.blockingQuestionGeneration },
+      ],
+    },
+  ]);
+});
+
+it("does not reapply a legacy report while a newer question waits or after it is answered", async () => {
+  const taskId = "release";
+  const oldReportId = "old-message-id";
+  const oldQuestion = { status: "awaiting_decision", blockingQuestion: "Authorize A?" } as const;
+  await store.upsert(workspaceId, { taskId, title: "Release", ...oldQuestion });
+  await store.syncFromTurnOutcome(workspaceId, taskId, {}, { reportId: oldReportId });
+  const later = await store.syncFromTurnOutcome(workspaceId, taskId, {
+    blockingQuestion: "Authorize B?",
+  });
+  const replay = () =>
+    store.syncFromTurnOutcome(workspaceId, taskId, oldQuestion, {
+      reportId: "new-proof",
+      legacyReportId: oldReportId,
+    });
+  await expect(replay()).resolves.toEqual(later);
+  const answered = await store.syncFromTurnOutcome(workspaceId, taskId, {
+    status: "in_progress",
+    blockingQuestion: null,
+  });
+  await expect(replay()).resolves.toEqual(answered);
+  await expect(store.list(workspaceId)).resolves.toEqual([answered]);
 });

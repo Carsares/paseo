@@ -1,5 +1,14 @@
-import type { TopicDelegationScope } from "./topic-delegation.js";
+import {
+  type ParentReportDispatch,
+  type TopicDelegationScope,
+  parentReportDispatchSchema,
+  topicReportDeliveryIntentSchema,
+} from "./topic-delegation.js";
 import { describeAgentMessage } from "../agent-messages/guidance.js";
+import {
+  AgentReportBlockerCategorySchema,
+  type AgentReportBlockerCategory,
+} from "@getpaseo/protocol/agent-message";
 import {
   TopicMessageAttributionModeSchema,
   WorkspaceTopicDecideRequestSchema,
@@ -3212,6 +3221,17 @@ function createToolCatalog(
     return { ...context, [butlerDecisionTurn]: readButlerDecisionTurn(callerAgentId) };
   }
 
+  function assertLocalDelegationOptions(
+    destination: string | undefined,
+    input: { taskBinding?: unknown; deliveryIntent?: unknown },
+  ): void {
+    if ((destination ?? "self") === (options.serverId ?? "self")) return;
+    if (input.taskBinding !== undefined)
+      throw new PaseoToolInputError("Task binding is only available on the caller's host.");
+    if (input.deliveryIntent !== undefined)
+      throw new PaseoToolInputError("Delivery intent is only available on the caller's host.");
+  }
+
   const registerTool = (
     name: string,
     config: PaseoToolConfig,
@@ -3245,12 +3265,7 @@ function createToolCatalog(
       handler = async ({ serverId, ...input }, context) => {
         const automaticParent = input.notifyOnFinish === undefined;
         const destination = serverId ?? options.serverId;
-        if (
-          input.taskBinding !== undefined &&
-          (destination ?? "self") !== (options.serverId ?? "self")
-        ) {
-          throw new PaseoToolInputError("Task binding is only available on the caller's host.");
-        }
+        assertLocalDelegationOptions(destination, input);
         await assertHostCreationAllowed(name, destination ?? "self", input);
         const { requireParentOwnership, targetLabels, allowLegacyDirectPrompt } =
           await checkHierarchy(name, { ...input, serverId }, context);
@@ -4013,6 +4028,11 @@ function createToolCatalog(
       .describe("Create a new workspace for the agent."),
   ]);
   const topicReportFields = {
+    deliveryIntent: topicReportDeliveryIntentSchema
+      .optional()
+      .describe(
+        'Main Control topic delegations only. "wake_parent" (default) queues the child’s completed report for Main Control. Use "silent" only when the result should stay on the topic and no Main Control follow-up is needed. Escalation and safety checks still apply.',
+      ),
     reportRequired: z
       .boolean()
       .optional()
@@ -6217,11 +6237,16 @@ function createToolCatalog(
 
   function delegationReportScope(
     delegation: TopicDelegationScope | undefined,
-    request: { reportRequired?: boolean; replacesDelegationMessageId?: string },
+    request: Pick<
+      TopicDelegationScope,
+      "deliveryIntent" | "reportRequired" | "replacesDelegationMessageId"
+    >,
     taskDispatch: boolean,
   ): TopicDelegationScope | undefined {
-    const { reportRequired, replacesDelegationMessageId } = request;
+    const { deliveryIntent, reportRequired, replacesDelegationMessageId } = request;
     if (!delegation) {
+      if (deliveryIntent !== undefined)
+        throw new PaseoToolInputError("Delivery intent needs a verified topic delegation.");
       if (reportRequired !== undefined || replacesDelegationMessageId)
         throw new PaseoToolInputError("Report requirements need a verified topic delegation.");
       return;
@@ -6230,6 +6255,7 @@ function createToolCatalog(
       throw new PaseoToolInputError("A replacement must require a report.");
     return {
       ...delegation,
+      deliveryIntent: deliveryIntent ?? "wake_parent",
       reportRequired: reportRequired ?? (taskDispatch || !!replacesDelegationMessageId),
       replacesDelegationMessageId,
     };
@@ -6255,6 +6281,7 @@ function createToolCatalog(
       requireParentOwnership,
       notifyOnFinish,
       activeTurnBehavior,
+      deliveryIntent,
       reportRequired,
       replacesDelegationMessageId,
     }: z.infer<z.ZodObject<typeof commonSendAgentPromptInputSchema>> & {
@@ -6274,7 +6301,7 @@ function createToolCatalog(
     const inheritedTargetTask = resolveInheritedTargetTask(target.labels, taskBinding);
     const delegationScope = delegationReportScope(
       mainControl ? await readDelegationScope(taskBinding, inheritedTargetTask) : undefined,
-      { reportRequired, replacesDelegationMessageId },
+      { deliveryIntent, reportRequired, replacesDelegationMessageId },
       Boolean(taskBinding),
     );
     await taskBinding?.validateDispatch(agentId);
@@ -6392,6 +6419,7 @@ function createToolCatalog(
       notifyOnFinish,
       taskBinding: taskBindingInput,
       activeTurnBehavior,
+      deliveryIntent,
       reportRequired,
       replacesDelegationMessageId,
     }) => {
@@ -6406,13 +6434,18 @@ function createToolCatalog(
             requireParentOwnership,
             notifyOnFinish,
             activeTurnBehavior,
+            deliveryIntent,
             reportRequired,
             replacesDelegationMessageId,
           },
           taskBinding,
         ).finally(() => taskBinding?.close());
       }
-      delegationReportScope(undefined, { reportRequired, replacesDelegationMessageId }, false);
+      delegationReportScope(
+        undefined,
+        { deliveryIntent, reportRequired, replacesDelegationMessageId },
+        false,
+      );
       if (activeTurnBehavior === "queue") {
         throw new PaseoToolInputError('activeTurnBehavior "queue" needs an agent caller');
       }
@@ -7892,37 +7925,64 @@ function createToolCatalog(
     }
   }
 
-  async function findDelegationForReport(input: {
-    verified: boolean;
-    isLocal: boolean;
-    dispatch: ReturnType<AgentManager["captureDelegationReport"]>;
+  async function resolveParentReportDispatch(input: {
+    receipt?: ParentReportDispatch;
+    active?: ParentReportDispatch;
     caller: HierarchyAgent;
     localParent: HierarchyAgent | undefined;
-    parentAgentId: string;
     localServer: string;
   }) {
-    const { verified, isLocal, dispatch, caller, localParent } = input;
-    if (!verified || !isLocal || !dispatch) return;
-    if (
-      caller.workspaceId !== dispatch.workspaceId ||
-      localParent?.workspaceId !== dispatch.workspaceId
-    )
-      return;
-    const delegation = await agentManager.topicDelegations?.forReport({
-      ...dispatch,
-      mainAgentId: input.parentAgentId,
-      serverId: input.localServer,
-      agentId: caller.id,
-    });
-    if (delegation) return { ...delegation, turnId: dispatch.turnId };
+    const { receipt, active, caller, localParent, localServer } = input;
+    const workspaceId = caller.workspaceId;
+    if (!localParent || localParent.workspaceId !== workspaceId) return;
+    const [topic, legacy] = await Promise.all([
+      workspaceId
+        ? agentManager.topicDelegations?.resolveReportDispatch(
+            { workspaceId, agentId: caller.id, mainAgentId: localParent.id, serverId: localServer },
+            receipt,
+            active,
+          )
+        : undefined,
+      agentManager.resolveLegacyParentReportDispatch(
+        caller.id,
+        localParent.id,
+        workspaceId,
+        receipt ?? active,
+      ),
+    ]);
+    const hasAmbiguousSource =
+      topic?.hasAmbiguousSource ||
+      legacy.hasAmbiguousSource ||
+      (!!topic?.hasDispatch && legacy.hasDispatch && !(topic.delegation && legacy.dispatch));
+    if (topic?.delegation) {
+      return {
+        hasDispatch: true,
+        hasAmbiguousSource,
+        identity: topic.identity,
+        turnId: topic.turnId,
+        delegation: {
+          ...topic.delegation,
+          turnId: topic.turnId,
+          reportRunToken: topic.identity.runToken,
+        },
+      };
+    }
+    return {
+      hasDispatch: !!topic?.hasDispatch || legacy.hasDispatch,
+      hasAmbiguousSource,
+      identity: legacy.dispatch?.identity,
+      turnId: legacy.dispatch?.turnId,
+    };
   }
+
+  type ResolvedParentReportDispatch = Awaited<ReturnType<typeof resolveParentReportDispatch>>;
 
   function resolveParentReportTopic(
     caller: HierarchyAgent,
     localParent: HierarchyAgent | undefined,
     taskReport: ReturnType<AgentManager["captureTaskReport"]>,
     verified: boolean,
-    delegation: Awaited<ReturnType<typeof findDelegationForReport>>,
+    delegation: NonNullable<ResolvedParentReportDispatch>["delegation"],
   ): ReportTopic {
     const taskTopic = reportTopicForDelivery(caller, localParent, taskReport, verified);
     if (!delegation) return taskTopic;
@@ -7941,25 +8001,76 @@ function createToolCatalog(
     };
   }
 
-  async function recordQueuedParentReport(input: {
-    callerAgentId: string;
-    messageId: string;
-    status: "completed" | "blocked";
-    delegation: Awaited<ReturnType<typeof findDelegationForReport>>;
-    topic: ReportTopic;
-    taskReport: ReturnType<AgentManager["captureTaskReport"]>;
-    updateLocalTask: boolean;
-  }) {
-    const { callerAgentId: childId, messageId, status, delegation, topic, taskReport } = input;
-    if (delegation) {
-      try {
-        await agentManager.topicDelegations?.recordReport(delegation, messageId, status);
-      } catch (err) {
-        childLogger.warn({ err, messageId }, "Could not record the queued delegation report");
-      }
+  async function recordQueuedDelegationReport(
+    delegation: NonNullable<NonNullable<ResolvedParentReportDispatch>["delegation"]>,
+    messageId: string,
+    status: "completed" | "blocked",
+  ) {
+    try {
+      await agentManager.topicDelegations?.recordReport(delegation, messageId, status);
+    } catch (err) {
+      childLogger.warn({ err, messageId }, "Could not record the queued delegation report");
     }
-    if (!input.updateLocalTask || (!topic.taskId && (delegation || taskReport?.topicTask))) return;
-    await agentManager.recordTaskParentReport(childId, messageId, status, taskReport);
+  }
+
+  function delegationReportWrites(
+    delegation: NonNullable<ResolvedParentReportDispatch>["delegation"],
+    status: "completed" | "blocked",
+  ) {
+    const store = agentManager.topicDelegations;
+    if (!delegation || !store) return;
+    return {
+      // Replay can recover the exact run even if the daemon stops after putting
+      // the report in the delivery queue and before recording its completion.
+      onPersisting: (id: string) =>
+        store.reserveReportRun(delegation, id, delegation.reportRunToken),
+      onPersisted: (id: string) => recordQueuedDelegationReport(delegation, id, status),
+    };
+  }
+
+  function resolveParentReportContext(input: {
+    caller: HierarchyAgent;
+    localParent: HierarchyAgent | undefined;
+    verified: boolean;
+    receipt?: ParentReportDispatch;
+    active?: ParentReportDispatch;
+    match: ResolvedParentReportDispatch;
+    initialTaskReport: ReturnType<AgentManager["captureTaskReport"]>;
+    initialTurnId?: string;
+  }) {
+    const {
+      caller,
+      localParent,
+      verified,
+      receipt,
+      active,
+      match,
+      initialTaskReport,
+      initialTurnId,
+    } = input;
+    const { delegation, identity } = (verified ? match : undefined) ?? {};
+    const isCurrent =
+      !!identity &&
+      !!active &&
+      identity.messageId === active.messageId &&
+      identity.runToken === active.runToken;
+    const ordinaryContext = !receipt && !match?.hasDispatch && !active;
+    const useCurrentContext = isCurrent || ordinaryContext;
+    const taskReport = useCurrentContext ? initialTaskReport : undefined;
+    return {
+      delegation,
+      identity,
+      isCurrent,
+      taskReport,
+      useCurrentContext,
+      turnId: isCurrent
+        ? (match?.turnId ?? identity.runToken)
+        : (identity?.runToken ?? (ordinaryContext ? initialTurnId : undefined)),
+      topic:
+        delegation || useCurrentContext
+          ? resolveParentReportTopic(caller, localParent, taskReport, verified, delegation)
+          : {},
+    };
   }
 
   function currentParentReportTurnId(
@@ -7978,6 +8089,22 @@ function createToolCatalog(
     return taskReport?.deliveryTurnId ?? reportTurnId(agentId);
   }
 
+  async function readParentReportRoute(callerId: string, localServer: string) {
+    const caller = await readHierarchyAgent(callerId);
+    const parent = getParentAddressFromLabels(caller?.labels, localServer);
+    if (
+      !caller ||
+      caller.archivedAt ||
+      isMainControlAgentLabels(caller.labels) ||
+      !parent ||
+      (parent.serverId === localServer && parent.agentId === callerId)
+    ) {
+      throw new PaseoToolInputError("Only subagents with a direct parent can report.");
+    }
+    const localParent = await requireParentReportTarget(parent, localServer);
+    return { caller, parent, localParent };
+  }
+
   registerTool(
     "report_to_parent",
     {
@@ -7985,6 +8112,9 @@ function createToolCatalog(
       description: "Send your final result or a blocking question to your direct parent agent.",
       inputSchema: {
         status: z.enum(["completed", "blocked"]).optional().default("completed"),
+        blockerCategory: AgentReportBlockerCategorySchema.optional().describe(
+          'Use only with status "blocked". Choose "technical" for an implementation or execution blocker, "clarification" for a missing requirement or decision, or "redline" when a safety rule or authorization boundary requires stopping. Ignored for completed reports.',
+        ),
         summary: z
           .string()
           .trim()
@@ -7994,6 +8124,11 @@ function createToolCatalog(
           .optional()
           .describe(
             "Up to three explicit snapshots for the verified local topic turn. File text and unified diff: up to 4096 UTF-8 bytes each. Screenshot: inline base64 PNG or JPEG up to 64 KiB. The serialized artifact array has a 96 KiB budget. Labels are display text; supply the content directly.",
+          ),
+        dispatch: parentReportDispatchSchema
+          .optional()
+          .describe(
+            "The exact assignment receipt supplied with the provider prompt. Required when more than one assignment or run could have produced your report. Include it for reports sent after the turn ends.",
           ),
         escalateToParent: z
           .boolean()
@@ -8010,53 +8145,72 @@ function createToolCatalog(
     },
     async ({
       status,
+      blockerCategory,
       summary,
       escalateToParent,
       artifacts,
+      dispatch: receipt,
     }: {
       status: "completed" | "blocked";
+      blockerCategory?: AgentReportBlockerCategory;
       summary: string;
       escalateToParent?: boolean;
       artifacts?: ReportArtifact[];
+      dispatch?: ParentReportDispatch;
     }) => {
       if (!callerAgentId) throw new PaseoToolInputError("Only subagents can report to a parent.");
-      const taskReport = agentManager.captureTaskReport(callerAgentId);
-      const dispatch = agentManager.captureDelegationReport(callerAgentId);
-      const turnId = currentParentReportTurnId(callerAgentId, taskReport);
+      const initialTaskReport = agentManager.captureTaskReport(callerAgentId);
+      const active = agentManager.captureDelegationReport(callerAgentId);
+      const initialTurnId = currentParentReportTurnId(callerAgentId, initialTaskReport);
       const localServer = options.serverId ?? "self";
-      const caller = await readHierarchyAgent(callerAgentId);
-      const parent = getParentAddressFromLabels(caller?.labels, localServer);
-      if (
-        !caller ||
-        caller.archivedAt ||
-        isMainControlAgentLabels(caller.labels) ||
-        !parent ||
-        (parent.serverId === localServer && parent.agentId === callerAgentId)
-      ) {
-        throw new PaseoToolInputError("Only subagents with a direct parent can report.");
-      }
-      const localParent = await requireParentReportTarget(parent, localServer);
+      const { caller, parent, localParent } = await readParentReportRoute(
+        callerAgentId,
+        localServer,
+      );
       const isLocal = parent.serverId === localServer;
       const verified = options.verifiedCallerAgentId === callerAgentId;
-      const delegation = await findDelegationForReport({
-        verified,
-        isLocal,
-        dispatch,
+      const match = await resolveParentReportDispatch({
+        receipt,
+        active,
         caller,
         localParent,
-        parentAgentId: parent.agentId,
         localServer,
       });
-      const topic = resolveParentReportTopic(caller, localParent, taskReport, verified, delegation);
+      // Agent authentication gives no proof of the turn that originated an MCP call.
+      if (!receipt && match?.hasAmbiguousSource)
+        throw new PaseoToolInputError(
+          "Multiple assignments could have produced this report. Pass the exact dispatch receipt for the assignment you are reporting.",
+        );
+      const { delegation, identity, isCurrent, taskReport, useCurrentContext, turnId, topic } =
+        resolveParentReportContext({
+          verified,
+          caller,
+          localParent,
+          match,
+          receipt,
+          active,
+          initialTaskReport,
+          initialTurnId,
+        });
       const topicEvidence = artifacts
-        ? captureTopicReportEvidence(callerAgentId, parent.agentId, topic, delegation, artifacts)
+        ? captureTopicReportEvidence(
+            callerAgentId,
+            parent.agentId,
+            topic,
+            isCurrent ? delegation : undefined,
+            artifacts,
+          )
         : undefined;
       const report = {
         status,
+        blockerCategory,
         ...(escalateToParent === true ? { escalateToParent: true } : {}),
         summary: neutralizePeerWorkspacePromptMarker(summary),
         title: resolveReportTitle(callerAgentId, caller.title),
-        turnId: delegation?.turnId ?? turnId,
+        turnId,
+        dispatchMessageId: identity?.messageId,
+        dispatchRunToken: identity?.runToken,
+        ...delegationReportWrites(delegation, status),
         ...topic,
         ...(topicEvidence ? { topicEvidence } : {}),
       };
@@ -8068,15 +8222,13 @@ function createToolCatalog(
         },
         report,
       );
-      await recordQueuedParentReport({
-        callerAgentId,
-        messageId,
-        status,
-        delegation,
-        topic,
-        taskReport,
-        updateLocalTask: verified && isLocal,
-      });
+      if (
+        verified &&
+        isLocal &&
+        useCurrentContext &&
+        (topic.taskId || !(delegation || taskReport?.topicTask))
+      )
+        await agentManager.recordTaskParentReport(callerAgentId, messageId, status, taskReport);
       return {
         content: [],
         structuredContent: { success: true, deliveryStatus: "queued", messageId },
@@ -8088,7 +8240,7 @@ function createToolCatalog(
     childId: string,
     parentId: string,
     topic: ReportTopic,
-    delegation: Awaited<ReturnType<typeof findDelegationForReport>>,
+    delegation: NonNullable<ResolvedParentReportDispatch>["delegation"],
     artifacts: ReportArtifact[],
   ) {
     const current = agentManager.getActiveTopicControlTurn(childId);

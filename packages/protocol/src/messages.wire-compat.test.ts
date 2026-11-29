@@ -113,6 +113,49 @@ test("optional autopilot revisions preserve old reads, events, and update reques
   ).toBe(false);
 });
 
+test("blocker dispositions retain the old expired item and negotiate new writes separately", () => {
+  const base = {
+    workspaceId: "ws-1",
+    requestId: "item",
+    sourceAgentId: "main",
+    sourceTurnId: "turn",
+    kind: "decision",
+    title: "Review",
+    evidence: [],
+    revision: 1,
+    createdAt: "2026-11-29T00:00:00.000Z",
+    status: "expired",
+    expiredAt: "2026-11-29T00:01:00.000Z",
+  };
+  const oldExpired = WorkspaceDurableItemSchema.options[2].omit({ resolutionReason: true });
+  const current = { ...base, resolutionReason: "dismissed" };
+  expect(oldExpired.parse(current)).toEqual(base);
+  expect(WorkspaceDurableItemSchema.parse(base)).toEqual(base);
+  const frame = {
+    type: "session",
+    message: {
+      type: "workspace.durable_item.updated",
+      payload: { workspaceId: base.workspaceId, item: current },
+    },
+  };
+  expect(validateWSOutboundMessage(frame)).toMatchObject({ success: true, data: frame });
+  const task = {
+    type: "workspace.tasks.set_status.request",
+    requestId: "set",
+    workspaceId: base.workspaceId,
+    taskId: "task",
+    expectedUpdatedAt: base.createdAt,
+    status: "deferred",
+  };
+  expect(SessionInboundMessageSchema.parse(task)).toEqual(task);
+  expect(SessionInboundMessageSchema.safeParse({ ...task, status: "completed" }).success).toBe(
+    false,
+  );
+  expect(
+    SessionInboundMessageSchema.safeParse({ ...task, expectedUpdatedAt: undefined }).success,
+  ).toBe(false);
+});
+
 test("blocking question generations extend the existing request and task summary", () => {
   const generation = "7e36bce6-a062-45cf-97f2-20de0c6591ad";
   const legacyRequest = {

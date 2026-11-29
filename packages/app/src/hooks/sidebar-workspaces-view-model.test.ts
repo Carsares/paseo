@@ -835,12 +835,12 @@ describe("deriveProjectStatusBucket", () => {
             workspaces: [
               projectWorkspace("ws-1", "done"),
               projectWorkspace("ws-2", "running"),
-              projectWorkspace("ws-3", "needs_input"),
+              projectWorkspace("ws-3", "failed"),
             ],
           }),
         },
       }),
-    ).toBe("needs_input");
+    ).toBe("failed");
   });
 
   it("keeps a working project on running when a finished workspace also awaits review", () => {
@@ -862,7 +862,7 @@ describe("deriveProjectStatusBucket", () => {
     ).toBe("running");
   });
 
-  it("surfaces needs_input over a concurrently running workspace", () => {
+  it("keeps the project running when only its directory has a needs_input flag", () => {
     expect(
       deriveProjectStatusBucket({
         workspaces: [
@@ -878,7 +878,7 @@ describe("deriveProjectStatusBucket", () => {
           }),
         },
       }),
-    ).toBe("needs_input");
+    ).toBe("running");
   });
 
   it("surfaces failed over a concurrently running workspace", () => {

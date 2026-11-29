@@ -1288,6 +1288,7 @@ type WorkbenchRequest = Extract<
     type:
       | `checkout.git.${string}.request`
       | `workspace.topic.${string}.request`
+      | "workspace.tasks.set_status.request"
       | `workspace.durable_item.${string}.request`;
   }
 >;
@@ -1297,6 +1298,7 @@ type WorkbenchOperation<T = WorkbenchRequest["type"]> = T extends `${infer Opera
 type WorkbenchFeature =
   | "topicWorkbenchV1"
   | "workspaceDurableItemsV1"
+  | "workspaceBlockerDispositions"
   | "workspaceTopicThreads"
   | "workspaceTopicReadState"
   | "workspaceTodos"
@@ -3265,6 +3267,11 @@ export class DaemonClient {
           this.requireWorkbenchFeature("mainControlAutopilot");
         if (query.type === "workspace.setup.subscribe.request")
           this.requireWorkspaceSetupObservation();
+        if (
+          query.type === "session.events.set_subscription.request" &&
+          query.workspaceBlockers === true
+        )
+          this.requireWorkbenchFeature("workspaceBlockerDispositions");
         if (query.type === "plugin.rpc.subscribe.request") this.requirePluginSubscriptions();
         const requestId = this.createRequestId(options?.requestId);
         const request = SessionInboundMessageSchema.parse({ ...query, requestId });
@@ -6926,6 +6933,42 @@ export class DaemonClient {
 
   supportsWorkspaceTaskLedger(): boolean {
     return this.lastServerInfoMessage?.features?.workspaceTaskLedger === true;
+  }
+
+  // COMPAT(workspaceBlockerDispositions): added in v0.18.0, remove gate after 2027-06-01 once daemon floor >= v0.18.0.
+  supportsWorkspaceBlockerDispositions(): boolean {
+    return this.lastServerInfoMessage?.features?.workspaceBlockerDispositions === true;
+  }
+
+  observeWorkspaceBlockerUpdates(
+    options: { signal?: AbortSignal } = {},
+  ): OwnedSubscription<CorrelatedResponsePayload<"session.events.set_subscription.response">> {
+    this.requireWorkbenchFeature("workspaceBlockerDispositions");
+    return this.observe(
+      "session.events.set_subscription.response",
+      { type: "session.events.set_subscription.request", events: [], workspaceBlockers: true },
+      options,
+    );
+  }
+
+  dismissWorkspaceDurableItem(
+    options: WorkbenchRequestOptions<"workspace.durable_item.dismiss">,
+  ): Promise<WorkbenchResponsePayload<"workspace.durable_item.dismiss">> {
+    return this.sendWorkbenchRequest(
+      "workspace.durable_item.dismiss",
+      "workspaceBlockerDispositions",
+      options,
+    );
+  }
+
+  setWorkspaceTaskStatus(
+    options: WorkbenchRequestOptions<"workspace.tasks.set_status">,
+  ): Promise<WorkbenchResponsePayload<"workspace.tasks.set_status">> {
+    return this.sendWorkbenchRequest(
+      "workspace.tasks.set_status",
+      "workspaceBlockerDispositions",
+      options,
+    );
   }
 
   async listWorkspaceTasks(workspaceId: string): Promise<WorkspaceTaskSummary[]> {

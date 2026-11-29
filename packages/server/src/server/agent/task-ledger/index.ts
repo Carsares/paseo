@@ -98,6 +98,9 @@ const WorkspaceTaskSchema = WorkspaceTaskUpsertSchema.extend({
   recentAgentStates: z.array(TaskEventSchema).optional(),
   blockingQuestionGeneration: z.uuid().optional(),
   appliedReportIds: z.array(z.string().min(1)).optional(),
+  reportBlockingQuestions: z
+    .array(z.object({ reportId: z.string().min(1), blockingQuestionGeneration: z.uuid() }))
+    .optional(),
   silentReportIds: z.array(z.string().min(1)).max(TASK_PENDING_SILENT_REPORT_LIMIT).optional(),
   touchedFiles: z
     .array(z.string().refine(isNormalizedTouchedFile))
@@ -145,7 +148,11 @@ const WorkspaceIdSchema = z
   );
 const WorkspaceTasksSchema = z.array(WorkspaceTaskSchema);
 const pendingByFile = new Map<string, Promise<void>>();
-type TaskLedgerListener = (workspaceId: string, tasks: readonly WorkspaceTask[]) => void;
+type TaskLedgerListener = (
+  workspaceId: string,
+  tasks: readonly WorkspaceTask[],
+  assertCurrent?: () => void,
+) => void;
 const listenersByDirectory = new Map<string, Set<TaskLedgerListener>>();
 const terminalLimit = 50;
 
@@ -168,7 +175,7 @@ async function statIfPresent(path: string) {
   }
 }
 
-async function readTasks(file: string): Promise<WorkspaceTask[]> {
+async function readCommittedTasks(file: string): Promise<WorkspaceTask[]> {
   const directory = await statIfPresent(dirname(file));
   if (!directory) return [];
   if (!directory.isDirectory()) throw new Error("Task ledger directory must be a directory");
@@ -176,7 +183,11 @@ async function readTasks(file: string): Promise<WorkspaceTask[]> {
   const entry = await statIfPresent(file);
   if (!entry) return [];
   if (!entry.isFile()) throw new Error("Task ledger file must be a regular file");
-  const tasks = WorkspaceTasksSchema.parse(JSON.parse(await readFile(file, "utf8")));
+  return WorkspaceTasksSchema.parse(JSON.parse(await readFile(file, "utf8")));
+}
+
+async function readTasks(file: string): Promise<WorkspaceTask[]> {
+  const tasks = await readCommittedTasks(file);
   // COMPAT(blockingQuestionGeneration): added in v0.18.0. Keep until unversioned ledgers are migrated.
   // All callers hold the file lane. Persist the ID before any reader or selector can see it.
   const unversioned = tasks.filter(
@@ -209,8 +220,8 @@ function mergeClosure(current: WorkspaceTask["closure"], update: WorkspaceTaskUp
 }
 
 function mergeTask(current: WorkspaceTask | undefined, update: WorkspaceTaskUpsert): WorkspaceTask {
-  const now = new Date().toISOString();
   const {
+    updatedAt,
     title,
     status = "analyzing",
     tier = "T1",
@@ -225,8 +236,10 @@ function mergeTask(current: WorkspaceTask | undefined, update: WorkspaceTaskUpse
     conclusionMessageId,
     latestReplyPreview,
     appliedReportIds,
-    createdAt = now,
+    reportBlockingQuestions,
+    createdAt,
   } = current ?? {};
+  const now = nextTaskUpdatedAt(updatedAt);
   const next = WorkspaceTaskSchema.parse({
     taskId: update.taskId,
     title: update.title ?? title,
@@ -246,8 +259,9 @@ function mergeTask(current: WorkspaceTask | undefined, update: WorkspaceTaskUpse
     recentAgentStates: current?.recentAgentStates,
     touchedFiles: current?.touchedFiles,
     appliedReportIds,
+    reportBlockingQuestions,
     silentReportIds: current?.silentReportIds,
-    createdAt,
+    createdAt: createdAt ?? now,
     updatedAt: now,
   });
   applyBlockingQuestionPatch(next, { blockingQuestion: update.blockingQuestion });
@@ -278,7 +292,15 @@ function applyTurnOutcomePatch(
   if (update.handoffSummary !== undefined) next.handoffSummary = update.handoffSummary;
   if (update.latestReplyPreview !== undefined) next.latestReplyPreview = update.latestReplyPreview;
   applyBlockingQuestionPatch(next, update);
-  if (reportId) next.appliedReportIds = [...(current.appliedReportIds ?? []), reportId];
+  if (reportId) {
+    next.appliedReportIds = [...(current.appliedReportIds ?? []), reportId];
+    if (typeof update.blockingQuestion === "string" && next.blockingQuestionGeneration) {
+      next.reportBlockingQuestions = [
+        ...(current.reportBlockingQuestions ?? []),
+        { reportId, blockingQuestionGeneration: next.blockingQuestionGeneration },
+      ];
+    }
+  }
   if (update.silentReportId && !current.silentReportIds?.includes(update.silentReportId)) {
     next.silentReportIds = [...(current.silentReportIds ?? []), update.silentReportId];
   }
@@ -330,6 +352,16 @@ function replaceTask(tasks: WorkspaceTask[], next: WorkspaceTask): WorkspaceTask
   return retainTasks([...tasks.filter((task) => task.taskId !== next.taskId), next]);
 }
 
+function nextTaskUpdatedAt(previous?: string): string {
+  return new Date(
+    previous ? Math.max(Date.now(), Date.parse(previous) + 1) : Date.now(),
+  ).toISOString();
+}
+
+export type TaskDispositionResult =
+  | { status: "updated" | "stale_task" | "ineligible"; task: WorkspaceTask }
+  | { status: "not_found"; task: null };
+
 export class WorkspaceTaskLedgerStore {
   private readonly tasksDirectory: string;
 
@@ -340,6 +372,11 @@ export class WorkspaceTaskLedgerStore {
   async list(workspaceId: string): Promise<WorkspaceTask[]> {
     const file = this.filePath(workspaceId);
     return serializeFile(file, () => readTasks(file));
+  }
+
+  /** Read the atomically committed file without taking the ledger lane or migrating records. */
+  readCommitted(workspaceId: string): Promise<WorkspaceTask[]> {
+    return readCommittedTasks(this.filePath(workspaceId));
   }
 
   /** Keep the snapshot current through a related write. The callback must not re-enter the ledger. */
@@ -354,7 +391,8 @@ export class WorkspaceTaskLedgerStore {
   subscribe(listener: TaskLedgerListener): () => void {
     const directory = this.tasksDirectory;
     const listeners = listenersByDirectory.get(directory) ?? new Set<TaskLedgerListener>();
-    const registration: TaskLedgerListener = (workspaceId, tasks) => listener(workspaceId, tasks);
+    const registration: TaskLedgerListener = (workspaceId, tasks, assertCurrent) =>
+      listener(workspaceId, tasks, assertCurrent);
     listeners.add(registration);
     listenersByDirectory.set(directory, listeners);
     return () => {
@@ -366,12 +404,14 @@ export class WorkspaceTaskLedgerStore {
     workspaceId: string,
     file: string,
     tasks: WorkspaceTask[],
+    assertCurrent?: () => void,
   ): Promise<void> {
-    await writeJsonFileAtomic(file, tasks);
+    await writeJsonFileAtomic(file, tasks, undefined, assertCurrent);
     const listeners = Array.from(listenersByDirectory.get(this.tasksDirectory) ?? []);
     for (const listener of listeners) {
       try {
-        listener(workspaceId, tasks);
+        if (assertCurrent) listener(workspaceId, tasks, assertCurrent);
+        else listener(workspaceId, tasks);
       } catch {
         // A publisher failure must never report an already committed write as failed.
         process.emitWarning("Workspace task ledger change listener failed");
@@ -428,6 +468,8 @@ export class WorkspaceTaskLedgerStore {
     patch: WorkspaceTaskTurnOutcomePatch | SelectTurnOutcomePatch,
     coordination?: {
       reportId?: string;
+      legacyReportId?: string;
+      assertCurrent?: () => void;
       beforeCommit?: (current: Readonly<WorkspaceTask>) => Promise<void>;
       withRelatedStore?: (
         commit: () => Promise<WorkspaceTask | null>,
@@ -439,23 +481,63 @@ export class WorkspaceTaskLedgerStore {
       const tasks = await readTasks(file);
       const current = tasks.find((task) => task.taskId === taskId);
       if (!current) return null;
-      const reportId = coordination?.reportId;
-      if (reportId && current.appliedReportIds?.includes(reportId)) return current;
+      const { reportId, legacyReportId, assertCurrent } = coordination ?? {};
+      if (
+        (reportId && current.appliedReportIds?.includes(reportId)) ||
+        (legacyReportId && current.appliedReportIds?.includes(legacyReportId))
+      )
+        return current;
       const selected = typeof patch === "function" ? patch(current, tasks) : patch;
       if (!selected) return null;
       const next = applyTurnOutcomePatch(current, selected, reportId);
       const changed = JSON.stringify(current) !== JSON.stringify(next);
-      if (changed) next.updatedAt = new Date().toISOString();
+      if (changed) next.updatedAt = nextTaskUpdatedAt(current.updatedAt);
       const validated = WorkspaceTaskSchema.parse(next);
       // Related stores must never acquire the ledger lane while holding their own write lane.
       await coordination?.beforeCommit?.(current);
       if (!changed) return current;
-      await this.writeTasks(workspaceId, file, replaceTask(tasks, validated));
+      await this.writeTasks(workspaceId, file, replaceTask(tasks, validated), assertCurrent);
       return validated;
     };
     return serializeFile(file, () =>
       coordination?.withRelatedStore ? coordination.withRelatedStore(commit) : commit(),
     );
+  }
+
+  async setBlockingTaskStatus(
+    workspaceId: string,
+    input: {
+      taskId: string;
+      expectedUpdatedAt: string;
+      status: "deferred" | "canceled";
+    },
+    assertCurrent: () => void,
+  ): Promise<TaskDispositionResult> {
+    const file = this.filePath(workspaceId);
+    return serializeFile(file, async () => {
+      assertCurrent();
+      const tasks = await readTasks(file);
+      assertCurrent();
+      const task = tasks.find((candidate) => candidate.taskId === input.taskId);
+      if (!task) return { status: "not_found", task: null };
+      if (task.updatedAt !== input.expectedUpdatedAt) return { status: "stale_task", task };
+      if (
+        !isActiveWorkspaceTask(task) ||
+        (task.status !== "awaiting_decision" &&
+          !task.blockingQuestion?.trim() &&
+          task.closure?.verification?.state !== "blocked")
+      )
+        return { status: "ineligible", task };
+
+      const next = WorkspaceTaskSchema.parse({
+        ...task,
+        status: input.status,
+        updatedAt: nextTaskUpdatedAt(task.updatedAt),
+      });
+      // Keep the full task, including its question and closure, for history.
+      await this.writeTasks(workspaceId, file, replaceTask(tasks, next), assertCurrent);
+      return { status: "updated", task: next };
+    });
   }
 
   async acknowledgeSilentReport(

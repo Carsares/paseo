@@ -1,12 +1,23 @@
 import React, { act, useRef, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { within } from "@testing-library/dom";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { waitFor, within } from "@testing-library/dom";
+import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import type {
+  TopicBlockingResolutionKind,
+  WorkspaceTaskSummary,
+} from "@getpaseo/protocol/messages";
 import { ComposerQuoteProvider } from "@/assistant-selection-copy/composer-quote";
 import { AssistantTurnFooter } from "@/components/message";
-import { workspaceTasksQueryPrefix } from "@/composer/workspace-task-ledger/query";
+import {
+  TASK_LEDGER_REFRESH_MS,
+  workspaceTasksQueryKey,
+} from "@/composer/workspace-task-ledger/query";
 import { queryClient } from "@/data/query-client";
 import { KeyboardActionDispatcherProvider } from "@/keyboard/keyboard-action-dispatcher-context";
+import { getHostRuntimeStore, type HostRuntimeSnapshot } from "@/runtime/host-runtime";
+import { useSessionStore } from "@/stores/session-store";
+import { decideWorkspaceTopicOnHost } from "@/topic-threads/queries";
 import type { StreamItem } from "@/types/stream";
 import { formatMessageTimestamp } from "@/utils/time";
 import {
@@ -127,7 +138,7 @@ it("renders each source as a card row with its real status and title", () => {
 });
 
 it("names a source from its explicit task, with its root ID as a fallback", () => {
-  const key = [...workspaceTasksQueryPrefix("server-1", "workspace-1"), undefined];
+  const key = workspaceTasksQueryKey("server-1", "workspace-1", undefined, undefined);
   queryClient.setQueryData(key, [{ taskId: "T-42", title: "Browser data" }]);
   try {
     const group = sourceGroup([
@@ -148,6 +159,213 @@ it("names a source from its explicit task, with its root ID as a fallback", () =
     queryClient.removeQueries({ queryKey: key });
   }
 });
+
+function mockTopicHost() {
+  const serverId = "source-topic-host";
+  const runtime = getHostRuntimeStore();
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  let snapshot: HostRuntimeSnapshot = {
+    serverId,
+    client,
+    clientGeneration: 1,
+    connectionEpoch: 1,
+    connectionStatus: "online",
+    activeConnectionId: null,
+    activeConnection: null,
+    lastError: null,
+    lastOnlineAt: null,
+    agentDirectoryStatus: "idle",
+    agentDirectoryError: null,
+    hasEverLoadedAgentDirectory: false,
+    probeByConnectionId: new Map(),
+  };
+  const listeners = new Set<() => void>();
+  const getSnapshot = runtime.getSnapshot.bind(runtime);
+  const subscribe = runtime.subscribe.bind(runtime);
+  const read = vi
+    .spyOn(runtime, "getSnapshot")
+    .mockImplementation((id) => (id === serverId ? snapshot : getSnapshot(id)));
+  const watch = vi.spyOn(runtime, "subscribe").mockImplementation((id, listener) => {
+    if (id !== serverId) return subscribe(id, listener);
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  });
+  onTestFinished(() => {
+    read.mockRestore();
+    watch.mockRestore();
+    queryClient.removeQueries({ queryKey: ["workspace-task-ledger", serverId] });
+    useSessionStore.getState().clearSession(serverId);
+  });
+  return {
+    serverId,
+    client,
+    reconnect(patch: Pick<Partial<HostRuntimeSnapshot>, "clientGeneration" | "client"> = {}) {
+      act(() => {
+        snapshot = { ...snapshot, ...patch, connectionEpoch: snapshot.connectionEpoch + 1 };
+        for (const notify of listeners) notify();
+      });
+    },
+  };
+}
+
+function topicTask(title: string): WorkspaceTaskSummary {
+  return {
+    taskId: "T-42",
+    title,
+    tier: "T1",
+    status: "in_progress",
+    participants: [],
+    createdAt: "2026-11-25T08:00:00.000Z",
+    updatedAt: "2026-11-25T08:00:00.000Z",
+  };
+}
+
+it("retains the task title across a reconnect until a new list updates it or confirms removal", async () => {
+  const { serverId, client, reconnect } = mockTopicHost();
+  const workspaceId = "workspace-1";
+  const mainAgentId = "main";
+  const rootMessageId = "root-message";
+  const session = useSessionStore.getState();
+  session.initializeSession(serverId, client, 1);
+  session.setAgentStreamTail(
+    serverId,
+    new Map([
+      [
+        mainAgentId,
+        [{ kind: "user_message", id: rootMessageId, text: "Root prompt", timestamp: new Date(0) }],
+      ],
+    ]),
+  );
+  const original = topicTask("Original title");
+  const current = topicTask("New title");
+  const firstKey = workspaceTasksQueryKey(serverId, workspaceId, 1, 1);
+  const secondKey = workspaceTasksQueryKey(serverId, workspaceId, 1, 2);
+  const thirdKey = workspaceTasksQueryKey(serverId, workspaceId, 1, 3);
+  const nextList = Promise.withResolvers<WorkspaceTaskSummary[]>();
+  const decide = vi.spyOn(client, "decideWorkspaceTopic");
+  const applyDecision = (
+    resolutionKind: TopicBlockingResolutionKind,
+    task: WorkspaceTaskSummary,
+  ) => {
+    const topicKey = `task:${task.taskId}`;
+    decide.mockResolvedValueOnce({
+      requestId: "decision-reply",
+      workspaceId,
+      topicKey,
+      task,
+      durableItem: null,
+      routedTo: "none",
+      targetAgentId: null,
+      entry: null,
+      error: null,
+    });
+    return decideWorkspaceTopicOnHost({
+      queryClient,
+      serverId,
+      workspaceId,
+      mainAgentId,
+      topicKey,
+      taskId: task.taskId,
+      resolutionKind,
+    });
+  };
+  queryClient.setQueryData(firstKey, [original]);
+  const group = sourceGroup([
+    source({ sender: { id: "child" }, taskId: original.taskId, rootMessageId }),
+  ]);
+  const label = () => view().getByTestId("agent-source-topic").textContent;
+  act(() =>
+    root.render(
+      <AgentSourceHeader
+        group={group}
+        fallbackServerId={serverId}
+        workspaceId={workspaceId}
+        mainAgentId={mainAgentId}
+      />,
+    ),
+  );
+  expect(label()).toBe("· Original title");
+
+  reconnect();
+  await expect(
+    queryClient.fetchQuery({
+      queryKey: secondKey,
+      queryFn: async () => {
+        throw new Error("Task list unavailable");
+      },
+      retry: false,
+    }),
+  ).rejects.toThrow("Task list unavailable");
+  expect(label()).toBe("· Original title");
+
+  const otherTask = { ...topicTask("Other task"), taskId: "T-43" };
+  await applyDecision("task_blocking_question", otherTask);
+  expect(queryClient.getQueryData(secondKey)).toBeUndefined();
+  expect(label()).toBe("· Original title");
+
+  const listTasks = vi.fn(() => nextList.promise);
+  const read = queryClient.fetchQuery({
+    queryKey: secondKey,
+    queryFn: listTasks,
+    staleTime: TASK_LEDGER_REFRESH_MS,
+  });
+  expect(listTasks).toHaveBeenCalledTimes(1);
+  await applyDecision("durable_item", otherTask);
+  expect(queryClient.getQueryData(secondKey)).toBeUndefined();
+  expect(label()).toBe("· Original title");
+  nextList.resolve([current]);
+  await read;
+  await waitFor(() => expect(label()).toBe("· New title"));
+
+  const confirmed = { ...current, title: "Decision updated title" };
+  await applyDecision("task_blocking_question", otherTask);
+  await applyDecision("durable_item", confirmed);
+  expect(queryClient.getQueryData(secondKey)).toEqual([confirmed, otherTask]);
+  await waitFor(() => expect(label()).toBe("· Decision updated title"));
+
+  reconnect();
+  expect(label()).toBe("· Decision updated title");
+  await queryClient.fetchQuery({ queryKey: thirdKey, queryFn: async () => [] });
+  await waitFor(() => expect(label()).toBe("· Root prompt"));
+  reconnect();
+  expect(label()).toBe("· Root prompt");
+});
+
+it.each(["task", "workspace", "host", "client generation"] as const)(
+  "does not carry a pending title across a change of %s",
+  (change) => {
+    const { serverId, reconnect } = mockTopicHost();
+    const original = topicTask("Original title");
+    const workspaceId = "workspace-1";
+    queryClient.setQueryData(workspaceTasksQueryKey(serverId, workspaceId, 1, 1), [original]);
+    function render(host: string, workspace: string, taskId: string) {
+      const group = sourceGroup([source({ sender: { id: "child" }, taskId })]);
+      act(() =>
+        root.render(
+          <AgentSourceHeader group={group} fallbackServerId={host} workspaceId={workspace} />,
+        ),
+      );
+    }
+
+    const label = () => view().getByTestId("agent-source-topic").textContent;
+    render(serverId, workspaceId, original.taskId);
+    reconnect();
+    expect(label()).toBe("· Original title");
+    if (change === "client generation") {
+      reconnect({
+        clientGeneration: 2,
+        client: new DaemonClient({ url: "ws://unused.test", clientId: serverId }),
+      });
+    } else {
+      render(
+        change === "host" ? "other-host" : serverId,
+        change === "workspace" ? "other-workspace" : workspaceId,
+        change === "task" ? "T-43" : original.taskId,
+      );
+    }
+    expect(label()).toBe(change === "task" ? "· task:T-43" : "· task:T-42");
+  },
+);
 
 const footerContent = () => "Done";
 

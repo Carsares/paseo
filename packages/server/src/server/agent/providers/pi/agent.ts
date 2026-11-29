@@ -1239,6 +1239,7 @@ function createRuntime(
 }
 
 export class PiRpcAgentSession implements AgentSession {
+  readonly tracksSteerSubmission = true;
   supportsMainControlAutopilot(): boolean {
     return true;
   }
@@ -1495,6 +1496,7 @@ export class PiRpcAgentSession implements AgentSession {
     }
 
     options.assertProviderDispatchAllowed?.();
+    options.onSteerSubmitting?.();
     try {
       await this.runtimeSession.steer(payload.text, payload.images);
     } catch (error) {
@@ -1506,8 +1508,9 @@ export class PiRpcAgentSession implements AgentSession {
     // The steer is already queued inside pi; if the turn moved on meanwhile its fate
     // is ambiguous, so surface it instead of replacing the wrong turn.
     if (this.closed || this.activeTurnId !== options.expectedTurnId) {
-      return { status: "unavailable" };
+      return { status: "unknown" };
     }
+    options.onSteerAcknowledged?.();
     this.pendingSteerSubmissions.push({
       text: payload.text,
       clientMessageId: options.clientMessageId ?? null,

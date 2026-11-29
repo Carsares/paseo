@@ -4,14 +4,11 @@ import React, {
   useContext,
   useEffect,
   useMemo,
-  useReducer,
   useRef,
   type ReactNode,
 } from "react";
 import { useShallow } from "zustand/shallow";
-import type { WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
-import { workspaceTasksQueryPrefix } from "@/composer/workspace-task-ledger/query";
-import { queryClient } from "@/data/query-client";
+import type { WorkspaceDurableItem } from "@getpaseo/protocol/messages";
 import { useGlobalDurableItems } from "@/durable-items/queries";
 import { countPendingTodosByWorkspace } from "@/todos/model";
 import { useGlobalTodos } from "@/todos/queries";
@@ -25,7 +22,7 @@ import {
 import { useSidebarWorkspaceEntries } from "@/hooks/use-sidebar-workspace-entries";
 import { filterDeferredSidebarProjects } from "@/hooks/sidebar-workspaces-view-model";
 import { usePinnedSidebarKeys, type PinnedSidebarGroups } from "@/hooks/use-sidebar-pins";
-import { useSessionStore, type Agent } from "@/stores/session-store";
+import { useSessionStore, type Agent, type WorkspaceDescriptor } from "@/stores/session-store";
 import { useSidebarCollapsedSectionsStore } from "@/stores/sidebar-collapsed-sections-store";
 import { useSidebarTopicCompletionStore } from "@/stores/sidebar-topic-completion-store";
 import {
@@ -36,15 +33,21 @@ import {
 } from "@/stores/sidebar-view-store";
 import { useSidebarOrderStore } from "@/stores/sidebar-order-store";
 import type { SidebarShortcutModel } from "@/utils/sidebar-shortcuts";
-import { buildSidebarProjection } from "./sidebar-projection";
+import { buildSidebarProjection, createSidebarActionEntrySelector } from "./sidebar-projection";
 import { isWorkspaceDeferred } from "@/workspace-deferral/model";
+import { buildWorkspaceBlockers, workspaceBlockerScopeKey } from "@/workspace-blockers/model";
+import {
+  useWorkspaceBlockerPermissions,
+  useWorkspaceBlockerTasks,
+} from "@/workspace-blockers/queries";
+import { resolveWorkspaceMapKeyByIdentity } from "@/utils/workspace-identity";
 import type { SidebarProjectIconTarget } from "@/utils/sidebar-project-row-model";
 import { filterWorkspacesByLabels, type SidebarWorkspaceGroup } from "./sidebar-labels";
 import { filterWorkspacesByProjects, resolveActiveProjectFilters } from "./sidebar-project-filter";
 import {
   buildWorkspaceTopicFacts,
-  resolveWorkspaceActionBucket,
   resolveWorkspaceLatestWorkSignalMs,
+  shouldShowInSidebarTopicMode,
   type TopicWorkspaceFacts,
 } from "./sidebar-topic-view-model";
 import {
@@ -105,15 +108,15 @@ function groupLiveAgentsByWorkspaceIdentity(
   return result;
 }
 
+interface PendingDurableStats {
+  items: WorkspaceDurableItem[];
+  latestCreatedAtMs: number | null;
+}
+
 function computeGlobalTopicWorkSignals(input: {
-  workspacesByServer: Readonly<
-    Record<string, ReadonlyMap<string, import("@/stores/session-store").WorkspaceDescriptor>>
-  >;
+  workspacesByServer: Readonly<Record<string, ReadonlyMap<string, WorkspaceDescriptor>>>;
   agentsByWorkspaceIdentity: ReadonlyMap<string, Agent[]>;
-  pendingDurableStatsByIdentity: ReadonlyMap<
-    string,
-    { count: number; latestCreatedAtMs: number | null }
-  >;
+  pendingDurableStatsByIdentity: ReadonlyMap<string, PendingDurableStats>;
 }): Record<string, number> {
   const signals: Record<string, number> = {};
   for (const [serverId, workspaces] of Object.entries(input.workspacesByServer)) {
@@ -298,25 +301,42 @@ export function SidebarModelProvider({
     ),
   );
   const { items: pendingDurableItems } = useGlobalDurableItems();
-  const [taskLedgerRevision, bumpTaskLedgerRevision] = useReducer((value: number) => value + 1, 0);
-  useEffect(
+  const resolvedProjectFilters = useMemo(
     () =>
-      queryClient.getQueryCache().subscribe(({ type, query }) => {
-        if (
-          (type === "updated" || type === "removed") &&
-          query.queryKey[0] === "workspace-task-ledger"
-        ) {
-          bumpTaskLedgerRevision();
-        }
-      }),
-    [],
+      resolveActiveProjectFilters(
+        projectFilters,
+        new Set(list.projects.map((project) => project.viewKey)),
+      ),
+    [projectFilters, list.projects],
   );
-  const generationByServer = useSessionStore(
+  const hasActiveLabelFilter = hasActiveSidebarLabelFilter(labelFilter);
+  const hasActiveProjectFilter = resolvedProjectFilters.length > 0;
+  // Hardware keyboard navigation needs the filtered rows while the sidebar is hidden.
+  const rawWorkspaceEntriesByKey = useSidebarWorkspaceEntries(
+    list.workspacePlacements,
+    modelActive || groupMode !== "project" || hasActiveLabelFilter,
+  );
+  const taskScopes = useMemo(() => {
+    const candidates = [...rawWorkspaceEntriesByKey.values()].filter(
+      (entry) => !isWorkspaceDeferred(entry) && (showBackground || !entry.background),
+    );
+    const byProject = filterWorkspacesByProjects({
+      workspaces: candidates,
+      projectFilters: resolvedProjectFilters,
+    });
+    return filterWorkspacesByLabels({ workspaces: byProject, ...labelFilter });
+  }, [labelFilter, rawWorkspaceEntriesByKey, resolvedProjectFilters, showBackground]);
+  const taskData = useWorkspaceBlockerTasks(taskScopes, {
+    active: modelActive,
+    refreshLegacy: active !== false,
+  });
+  const permissionsByScope = useWorkspaceBlockerPermissions(activeServerIds);
+  const agentDetailsByServer = useSessionStore(
     useShallow((state) =>
       Object.fromEntries(
         Object.entries(state.sessions).map(([serverId, session]) => [
           serverId,
-          session.clientGeneration,
+          session.agentDetails,
         ]),
       ),
     ),
@@ -327,14 +347,14 @@ export function SidebarModelProvider({
     [pendingTodoItems],
   );
   const pendingDurableStatsByIdentity = useMemo(() => {
-    const stats = new Map<string, { count: number; latestCreatedAtMs: number | null }>();
+    const stats = new Map<string, PendingDurableStats>();
     for (const { serverId, item } of pendingDurableItems) {
       const identity = `${serverId}\0${item.workspaceId}`;
       const createdMs = Date.parse(item.createdAt);
       const validMs = Number.isFinite(createdMs) ? createdMs : null;
       const existing = stats.get(identity);
       if (existing) {
-        existing.count += 1;
+        existing.items.push(item);
         if (validMs !== null) {
           existing.latestCreatedAtMs =
             existing.latestCreatedAtMs === null
@@ -342,7 +362,7 @@ export function SidebarModelProvider({
               : Math.max(existing.latestCreatedAtMs, validMs);
         }
       } else {
-        stats.set(identity, { count: 1, latestCreatedAtMs: validMs });
+        stats.set(identity, { items: [item], latestCreatedAtMs: validMs });
       }
     }
     return stats;
@@ -367,12 +387,14 @@ export function SidebarModelProvider({
   }, [globalWorkSignalsByWorkspaceKey, recordTopicWorkSignals]);
 
   const topicFactsByWorkspaceKey = useMemo(() => {
-    void taskLedgerRevision;
     const factsMap = new Map<string, TopicWorkspaceFacts>();
     for (const placement of list.workspacePlacements) {
-      const descriptor = workspacesByServer[placement.serverId]?.get(placement.workspaceId);
-      const activity = activityByServer[placement.serverId]?.get(placement.workspaceId);
-      const identity = `${placement.serverId}\0${placement.workspaceId}`;
+      const { serverId, workspaceId } = placement;
+      const workspaces = workspacesByServer[serverId];
+      const key = resolveWorkspaceMapKeyByIdentity({ workspaces, workspaceId });
+      const descriptor = key === null ? undefined : workspaces?.get(key);
+      const activity = activityByServer[serverId]?.get(workspaceId);
+      const identity = `${serverId}\0${workspaceId}`;
       const durableStats = pendingDurableStatsByIdentity.get(identity);
       const todoStats = pendingTodoStatsByIdentity.get(identity);
       const facts = buildWorkspaceTopicFacts({
@@ -380,15 +402,12 @@ export function SidebarModelProvider({
         workspaceAgents: agentsByWorkspaceIdentity.get(identity) ?? [],
         completedAtIso: completedAtByWorkspaceKey[placement.workspaceKey],
         lastWorkAtIso: lastWorkAtByWorkspaceKey[placement.workspaceKey],
-        pendingDurableCount: durableStats?.count ?? 0,
+        pendingDurableCount: durableStats?.items.length ?? 0,
         pendingTodoCount: todoStats?.pendingCount ?? 0,
         overdueTodoCount: todoStats?.overdueCount ?? 0,
         latestPendingDurableCreatedAtMs: durableStats?.latestCreatedAtMs ?? null,
         isDispatchInProgress: activity?.status === "running",
-        tasks: queryClient.getQueryData<WorkspaceTaskSummary[]>([
-          ...workspaceTasksQueryPrefix(placement.serverId, placement.workspaceId),
-          generationByServer[placement.serverId],
-        ]),
+        tasks: taskData.get(workspaceBlockerScopeKey(placement)),
       });
       factsMap.set(placement.workspaceKey, facts);
     }
@@ -397,12 +416,11 @@ export function SidebarModelProvider({
     activityByServer,
     agentsByWorkspaceIdentity,
     completedAtByWorkspaceKey,
-    generationByServer,
     lastWorkAtByWorkspaceKey,
     list.workspacePlacements,
     pendingDurableStatsByIdentity,
     pendingTodoStatsByIdentity,
-    taskLedgerRevision,
+    taskData,
     workspacesByServer,
   ]);
 
@@ -427,36 +445,39 @@ export function SidebarModelProvider({
     if (!hasAuthoritativeLabelCatalog) return;
     reconcileLabelFilter(availableLabelNames);
   }, [availableLabelNames, hasAuthoritativeLabelCatalog, reconcileLabelFilter]);
-  const hasActiveLabelFilter = hasActiveSidebarLabelFilter(labelFilter);
-  const resolvedProjectFilters = useMemo(
+  const selectActionEntries = useMemo(createSidebarActionEntrySelector, []);
+  const workspaceEntriesByKey = useMemo(
     () =>
-      resolveActiveProjectFilters(
-        projectFilters,
-        new Set(list.projects.map((project) => project.viewKey)),
-      ),
-    [projectFilters, list.projects],
+      selectActionEntries(rawWorkspaceEntriesByKey, topicFactsByWorkspaceKey, (entry) => {
+        const { serverId, workspaceId } = entry;
+        const scope = workspaceBlockerScopeKey(entry);
+        const durableItems = pendingDurableStatsByIdentity.get(
+          `${serverId}\0${workspaceId}`,
+        )?.items;
+        const agents = agentsByServer[serverId];
+        const agentDetails = agentDetailsByServer[serverId];
+        return buildWorkspaceBlockers({
+          serverId,
+          workspaceId,
+          workspaceLabel: entry.name,
+          permissions: permissionsByScope.get(scope),
+          tasks: taskData.get(scope),
+          durableItems,
+          agentLabel: (agentId) =>
+            (agents?.get(agentId) ?? agentDetails?.get(agentId))?.title ?? undefined,
+        });
+      }),
+    [
+      agentDetailsByServer,
+      agentsByServer,
+      pendingDurableStatsByIdentity,
+      permissionsByScope,
+      rawWorkspaceEntriesByKey,
+      selectActionEntries,
+      taskData,
+      topicFactsByWorkspaceKey,
+    ],
   );
-  const hasActiveProjectFilter = resolvedProjectFilters.length > 0;
-  // The project filter is deliberately absent from this gate. It reads `projectViewKey`, which
-  // lives on the project and the placement, so it can narrow the project list without hydrating
-  // anything; the label filter reads `labels`, which only exists on an entry. Hydration opens a
-  // live session-store subscription over every workspace on every visible host, so widening this
-  // for a filter that does not need it costs a retained-but-inactive sidebar real work.
-  // Hardware keyboard navigation needs the same filtered targets while the sidebar is hidden.
-  const needsWorkspaceEntries = groupMode !== "project" || hasActiveLabelFilter;
-  const rawWorkspaceEntriesByKey = useSidebarWorkspaceEntries(
-    list.workspacePlacements,
-    modelActive || needsWorkspaceEntries,
-  );
-  const workspaceEntriesByKey = useMemo(() => {
-    const entries = new Map(rawWorkspaceEntriesByKey);
-    for (const [key, entry] of entries) {
-      const statusBucket = resolveWorkspaceActionBucket(entry, topicFactsByWorkspaceKey.get(key));
-      if (statusBucket && statusBucket !== entry.statusBucket)
-        entries.set(key, { ...entry, statusBucket });
-    }
-    return entries;
-  }, [rawWorkspaceEntriesByKey, topicFactsByWorkspaceKey]);
   const { filteredWorkspaceEntriesByKey, hiddenNonTopicCount, hasAnyTopicsBeforeFilter } =
     useMemo(() => {
       const nonDeferred = [...workspaceEntriesByKey.values()].filter(
@@ -482,8 +503,11 @@ export function SidebarModelProvider({
           hasAnyTopicsBeforeFilter: anyTopicsBeforeFilter,
         };
       }
-      const topicOnly = filtered.filter(
-        (workspace) => topicFactsByWorkspaceKey.get(workspace.workspaceKey)?.isTopic === true,
+      const topicOnly = filtered.filter((workspace) =>
+        shouldShowInSidebarTopicMode(
+          workspace,
+          topicFactsByWorkspaceKey.get(workspace.workspaceKey),
+        ),
       );
       return {
         filteredWorkspaceEntriesByKey: new Map(

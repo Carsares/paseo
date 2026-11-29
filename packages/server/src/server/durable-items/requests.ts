@@ -1,19 +1,30 @@
 import { join } from "node:path";
 import type { Logger } from "pino";
 import type { AgentStorage } from "../agent/agent-storage.js";
+import { WorkspaceTaskLedgerStore } from "../agent/task-ledger/index.js";
 import type { SessionInboundMessage, SessionOutboundMessage } from "../messages.js";
 import type { WorkspaceRegistry } from "../workspace-registry.js";
 import { DurableItemEvidenceError } from "./evidence.js";
 import { TopicDecisionError } from "../topic-threads/reply-router.js";
-import { DurableItemConflictError, DurableItemStore } from "./store.js";
+import { DurableItemConflictError, DurableItemDismissError, DurableItemStore } from "./store.js";
 
 type DurableItemRequest = Extract<
   SessionInboundMessage,
-  { type: "workspace.durable_item.list.request" | "workspace.durable_item.decide.request" }
+  {
+    type:
+      | "workspace.durable_item.list.request"
+      | "workspace.durable_item.decide.request"
+      | "workspace.durable_item.dismiss.request";
+  }
 >;
 type DurableItemResponse = Extract<
   SessionOutboundMessage,
-  { type: "workspace.durable_item.list.response" | "workspace.durable_item.decide.response" }
+  {
+    type:
+      | "workspace.durable_item.list.response"
+      | "workspace.durable_item.decide.response"
+      | "workspace.durable_item.dismiss.response";
+  }
 >;
 
 export function openDurableItemStore(input: {
@@ -27,6 +38,7 @@ export function openDurableItemStore(input: {
     serverId: input.serverId,
     getWorkspace: (id) => input.workspaceRegistry.get(id),
     getSourceAgent: (id) => input.agentStorage.get(id),
+    taskLedger: new WorkspaceTaskLedgerStore(input.paseoHome),
   });
 }
 
@@ -59,6 +71,41 @@ export async function handleDurableItemRequest(
 
   const { workspaceId, durableItemRequestId } = request;
   const reply = { requestId, workspaceId, durableItemRequestId };
+  if (type === "workspace.durable_item.dismiss.request") {
+    type Payload = Extract<
+      DurableItemResponse,
+      {
+        type: "workspace.durable_item.dismiss.response";
+      }
+    >["payload"];
+    const respond = (
+      item: Payload["item"],
+      error: string | null,
+      errorCode?: Payload["errorCode"],
+    ): DurableItemResponse => ({
+      type: "workspace.durable_item.dismiss.response",
+      payload: { ...reply, item, error, ...(errorCode ? { errorCode } : {}) },
+    });
+    try {
+      const item = await context.store.dismiss(
+        {
+          workspaceId,
+          requestId: durableItemRequestId,
+          expectedRevision: request.expectedRevision,
+          serverId: context.serverId,
+        },
+        context.assertCurrent,
+      );
+      return respond(item, null);
+    } catch (error) {
+      if (error instanceof DurableItemConflictError)
+        return respond(error.item, error.message, "stale_item");
+      if (error instanceof DurableItemDismissError) return respond(null, error.message, error.code);
+      if (error instanceof TopicDecisionError) return respond(null, error.message, "access_denied");
+      context.logger.warn({ err: error, workspaceId }, "Failed to dismiss durable item");
+      return respond(null, "Unable to dismiss this durable item.", "write_failed");
+    }
+  }
   try {
     const item = await context.store.decide(
       {

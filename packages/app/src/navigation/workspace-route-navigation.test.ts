@@ -170,6 +170,42 @@ describe("navigateToHostWorkspaceRoute", () => {
     expect(dismissTo).toHaveBeenCalledTimes(1);
   });
 
+  it.each([false, true])(
+    "discards a route rejected at readiness even with a mounted host route (%s)",
+    (hasMountedHost) => {
+      const root = createNavigationRef(
+        {
+          index: hasMountedHost ? 1 : 0,
+          key: "root-stack",
+          routes: [
+            ...(hasMountedHost ? [{ key: "host-server-1", name: "h/[serverId]" }] : []),
+            { key: "launcher", name: "index" },
+          ],
+        },
+        { ready: false },
+      );
+      const unregister = registerWorkspaceRouteNavigationRef(root.navigationRef);
+      const dismissTo = vi.fn();
+      const prepareDispatch = vi.fn(() => true);
+      navigateToHostWorkspaceRoute(
+        "/h/server-1/workspace/workspace-a",
+        { dismissTo },
+        prepareDispatch,
+      );
+      expect(prepareDispatch).not.toHaveBeenCalled();
+
+      prepareDispatch.mockReturnValue(false);
+      root.becomeReady();
+      prepareDispatch.mockReturnValue(true);
+      root.becomeReady();
+
+      expect(prepareDispatch).toHaveBeenCalledTimes(1);
+      expect(dismissTo).not.toHaveBeenCalled();
+      expect(root.dispatch).not.toHaveBeenCalled();
+      unregister();
+    },
+  );
+
   it("retains an intent submitted before the root ref registers", () => {
     const dismissTo = vi.fn();
     navigateToHostWorkspaceRoute("/h/server-1/workspace/workspace-a", { dismissTo });

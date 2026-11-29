@@ -10,11 +10,18 @@ import { WorkspaceDeferral } from "../workspace-deferral/deferral.js";
 import {
   createPersistedWorkspaceRecord,
   FileBackedWorkspaceRegistry,
+  updateWorkspaceTopic,
 } from "../workspace-registry.js";
 import { AgentStorage } from "../agent/agent-storage.js";
 import { DurableItemConflictError, DurableItemStore } from "./store.js";
 import { readDurableItemTurnMessageIds, resolveDurableItemTurnTopic } from "./agent-request.js";
 import { taskEvent } from "../agent/task-ledger/events.js";
+import { WorkspaceTaskLedgerStore } from "../agent/task-ledger/index.js";
+import type { AgentManager } from "../agent/agent-manager.js";
+import { TopicDelegationStore } from "../agent/tools/topic-delegation.js";
+import { TopicControlService } from "../topic-control/service.js";
+import { delegationIdentity, type TurnBinding } from "../topic-control/store.js";
+import { TopicThreadStore } from "../topic-threads/store.js";
 
 const serverId = "host";
 const workspaceId = "topic";
@@ -51,12 +58,13 @@ async function scenario(cwd?: string) {
     lastStatus: "closed",
   });
   const filePath = join(dir, "items.json");
-  const openStore = (host = serverId) =>
+  const openStore = (host = serverId, taskLedger?: WorkspaceTaskLedgerStore) =>
     new DurableItemStore({
       filePath,
       serverId: host,
       getWorkspace: (id) => registry.get(id),
       getSourceAgent: (id) => agents.get(id),
+      taskLedger,
       now: () => Date.parse(now),
     });
   return {
@@ -182,6 +190,241 @@ test("subscribers on another store receive only committed changes in revision or
   }
 });
 
+test("reconciles exact task closures on read and on late creation", async () => {
+  const { dir, openStore, create, decide } = await scenario();
+  const ledger = new WorkspaceTaskLedgerStore(dir);
+  const oldStore = openStore();
+  const current = openStore(serverId, ledger);
+  const observed: WorkspaceDurableItem[] = [];
+  onTestFinished(current.subscribe((item) => observed.push(item)));
+  const base = { ...create, kind: "decision" as const, evidence: [] };
+  const binding = { taskId: "ship", rootMessageId: "root", topicKey: "task:ship" };
+
+  await oldStore.create({ ...create, ...binding, evidence: [] });
+  await oldStore.create({ ...base, ...binding, requestId: "stale-dismiss" });
+  await oldStore.create({
+    ...base,
+    requestId: "unrelated",
+    rootMessageId: "root",
+    topicKey: "msg:root",
+  });
+  await oldStore.create({ ...base, ...binding, requestId: "wrong-target", topicKey: "task:other" });
+  await oldStore.create({ ...base, ...binding, requestId: "wrong-root", rootMessageId: "other" });
+  await oldStore.create({ ...base, ...binding, requestId: "authorization", kind: "authorization" });
+  await ledger.upsert(workspaceId, { ...binding, title: "Ship", status: "completed" });
+  observed.length = 0;
+
+  await expect(
+    current.dismiss({ serverId, workspaceId, requestId: "stale-dismiss", expectedRevision: 0 }),
+  ).rejects.toMatchObject({
+    item: { status: "expired", revision: 1, resolutionReason: "task_completed" },
+  });
+  await expect(
+    current.list({ serverId, workspaceId, statusFilter: "pending" }),
+  ).resolves.toMatchObject({
+    items: ["unrelated", "wrong-target", "wrong-root", "authorization"].map((id) => ({
+      requestId: id,
+    })),
+  });
+  await expect(current.decide(decide)).rejects.toMatchObject({
+    item: { status: "expired", revision: 1, resolutionReason: "task_completed" },
+  });
+  await current.reconcileTaskClosures(workspaceId);
+  expect(observed).toMatchObject([
+    { requestId: "stale-dismiss", revision: 1, resolutionReason: "task_completed" },
+    { requestId, revision: 1, resolutionReason: "task_completed" },
+  ]);
+  for (const status of ["canceled", "deferred"] as const) {
+    await ledger.upsert(workspaceId, { taskId: status, title: status, status });
+    await expect(
+      current.create({ ...base, requestId: status, topicKey: `task:${status}` }),
+    ).resolves.toMatchObject({
+      status: "expired",
+      resolutionReason: `task_${status}`,
+      revision: 1,
+    });
+  }
+});
+
+test("expiry of an explicitly replaced item requires a committed decision for that target", async () => {
+  const { openStore, create, decide } = await scenario();
+  const store = openStore();
+  const base = { ...create, kind: "decision" as const, evidence: [], taskId: "ship" };
+  await store.create(base);
+  await store.create({ ...base, requestId: "neighbor", sourceTurnId: "turn-2" });
+  await expect(
+    store.create({
+      ...base,
+      requestId: "wrong",
+      taskId: "other",
+      replacesRequestId: requestId,
+    }),
+  ).rejects.toThrow("same target");
+  await store.create({
+    ...base,
+    requestId: "replacement",
+    sourceTurnId: "turn-3",
+    replacesRequestId: requestId,
+  });
+  expect(await store.get(create)).toMatchObject({ status: "pending", revision: 0 });
+  await openStore().decide({ ...decide, durableItemRequestId: "replacement" });
+  await expect(store.get(create)).resolves.toMatchObject({
+    status: "expired",
+    revision: 1,
+    resolutionReason: "superseded",
+  });
+  await expect(store.get({ ...create, requestId: "neighbor" })).resolves.toMatchObject({
+    status: "pending",
+  });
+});
+
+test("recovers only acceptances superseded by an attributable topic delivery", async () => {
+  const { dir, registry, filePath, openStore, create } = await scenario();
+  const scope = { workspaceId, mainAgentId: "main", rootMessageId: "root" };
+  const binding = (turnId: string, taskId?: string, messageId = "dispatch"): TurnBinding => ({
+    scope: { ...scope, taskId, topicKey: taskId ? `task:${taskId}` : "msg:root" },
+    delegationId: delegationIdentity(workspaceId, serverId, sourceAgentId, messageId),
+    delegationMessageId: messageId,
+    sourceMessageId: messageId,
+    turn: {
+      turnId,
+      targetAgentId: sourceAgentId,
+      targetServerId: serverId,
+      sessionGeneration: "session",
+    },
+  });
+  const delegations = new TopicDelegationStore(dir);
+  for (const messageId of ["dispatch", "other-dispatch"]) {
+    await delegations.admit({
+      ...scope,
+      rootPromptText: "Ship the release",
+      messageId,
+      agentId: sourceAgentId,
+      serverId,
+      reportRequired: true,
+    });
+  }
+  const makeControl = (store?: DurableItemStore) =>
+    new TopicControlService({
+      paseoHome: dir,
+      serverId,
+      manager: {
+        topicDelegations: delegations,
+        setTopicControlObserver() {},
+        subscribe: () => () => {},
+        getCurrentTopicControlBody: () => undefined,
+      } as unknown as AgentManager,
+      storage: new AgentStorage(join(dir, "agents"), createTestLogger()),
+      threads: new TopicThreadStore(dir),
+      requireMain: async () => {},
+      listTasks: async () => [],
+      listItems: async () => [],
+      available: async () => true,
+      logger: createTestLogger(),
+      publish: () => {},
+      expireSupersededAcceptances: store?.expireSupersededAcceptances.bind(store),
+    });
+  const history = makeControl();
+  const finish = async (turn: TurnBinding, text?: string) => {
+    history.observe({ kind: "started", binding: turn });
+    history.observe({
+      kind: "completed",
+      binding: turn,
+      body:
+        text === undefined ? undefined : { sourceMessageId: `answer-${turn.turn.turnId}`, text },
+    });
+    await history.revision(workspaceId);
+  };
+  try {
+    await finish(binding("older", "ship"), "Older delivery");
+    await finish(binding("turn-1"), "Original delivery before task binding");
+    await finish(binding("empty", "ship"), "   ");
+    await finish(binding("other", "ship", "other-dispatch"), "A more recent delivery");
+    const unrelated = binding("undispatched", "ship");
+    await finish(
+      { ...unrelated, delegationMessageId: undefined },
+      "Just a reply in the same topic",
+    );
+    const otherSource = binding("other-source", "ship");
+    await finish(
+      { ...otherSource, turn: { ...otherSource.turn, targetAgentId: "another-agent" } },
+      "A reply from another agent",
+    );
+
+    const writer = openStore();
+    const item = {
+      ...create,
+      taskId: "ship",
+      rootMessageId: "root",
+      topicKey: "task:ship",
+      evidence: [],
+    };
+    for (const fields of [
+      {},
+      { requestId: "wrong-task", taskId: "other", topicKey: "task:other" },
+      { requestId: "wrong-root", rootMessageId: "other" },
+      { requestId: "wrong-source-turn", sourceTurnId: "unobserved" },
+      { requestId: "wrong-source-agent", sourceTurnId: "other-source" },
+      { requestId: "neighbor", sourceTurnId: "other" },
+      { requestId: "decision", kind: "decision" },
+    ] as const) {
+      await writer.create({ ...item, ...fields });
+    }
+
+    const current = openStore();
+    const recovered = makeControl(current);
+    onTestFinished(() => recovered.close());
+    onTestFinished(
+      current.registerAcceptanceHandling({
+        capture: (source, commit) => recovered.captureAcceptance(source, commit),
+        reconcile: (id) => recovered.reconcileSupersededAcceptances(id),
+      }),
+    );
+    const read = () => current.list({ serverId, workspaceId, statusFilter: "pending" });
+    expect((await read()).items).toHaveLength(7);
+
+    const replacement = binding("replacement", "ship");
+    await finish(replacement);
+    await history.recordReport({
+      scope: replacement.scope,
+      delegationId: replacement.delegationId,
+      turnId: replacement.turn.turnId,
+      targetAgentId: sourceAgentId,
+      sourceMessageId: "report",
+      text: "Verified replacement delivery",
+      status: "completed",
+    });
+    // A legacy workspace has no topic even if it has durable items.
+    expect((await read()).items).toHaveLength(7);
+    await updateWorkspaceTopic(registry, { workspaceId, updatedAt: now, upgradeToTopic: true });
+
+    const changes: WorkspaceDurableItem[] = [];
+    onTestFinished(current.subscribe((changed) => changes.push(changed)));
+    const remaining = [
+      "wrong-task",
+      "wrong-root",
+      "wrong-source-turn",
+      "wrong-source-agent",
+      "neighbor",
+      "decision",
+    ];
+    expect((await read()).items.map((entry) => entry.requestId)).toEqual(remaining);
+    expect((await read()).items.map((entry) => entry.requestId)).toEqual(remaining);
+    const expired = { requestId, status: "expired", revision: 1, resolutionReason: "superseded" };
+    expect(changes).toMatchObject([expired]);
+    expect(changes[0]).not.toHaveProperty("decision");
+    expect(JSON.parse(await readFile(filePath, "utf8"))).toMatchObject({
+      items: expect.arrayContaining([{ item: expect.objectContaining(expired) }]),
+    });
+    await expect(current.create({ ...item, requestId: "late" })).resolves.toMatchObject({
+      ...expired,
+      requestId: "late",
+    });
+  } finally {
+    history.close();
+  }
+});
+
 test("does not notify subscribers if the atomic file replacement fails", async () => {
   const { filePath, openStore, create } = await scenario();
   const observed: WorkspaceDurableItem[] = [];
@@ -190,6 +433,29 @@ test("does not notify subscribers if the atomic file replacement fails", async (
     openStore().create({ ...create, kind: "decision", evidence: [] }, () => mkdirSync(filePath)),
   ).rejects.toThrow();
   expect(observed).toEqual([]);
+});
+
+test("a disconnected source cannot dismiss an item while its write waits in the durable lane", async () => {
+  const { openStore, create } = await scenario();
+  const store = openStore();
+  await store.create({ ...create, kind: "decision", evidence: [] });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const held = store.withPendingWorkspaceItems(create, async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  await entered.promise;
+  const controller = new AbortController();
+  const dismiss = store.dismiss({ ...create, expectedRevision: 0 }, () =>
+    controller.signal.throwIfAborted(),
+  );
+  const rejected = expect(dismiss).rejects.toMatchObject({ name: "AbortError" });
+  controller.abort();
+  release.resolve();
+  await held;
+  await rejected;
+  await expect(store.get(create)).resolves.toMatchObject({ status: "pending", revision: 0 });
 });
 
 test("preserves topic attribution on disk and replays only the same topic decision operation", async () => {

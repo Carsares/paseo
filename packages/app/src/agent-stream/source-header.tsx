@@ -1,5 +1,13 @@
 import { Columns2, Quote } from "lucide-react-native";
-import { createContext, memo, useCallback, useContext, useMemo, type ReactNode } from "react";
+import {
+  createContext,
+  memo,
+  useCallback,
+  useContext,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -11,13 +19,14 @@ import {
   type ComposerQuoteTarget,
 } from "@/assistant-selection-copy/composer-quote";
 import { normalizeQuoteText } from "@/attachments/quote";
-import { workspaceTasksQueryPrefix } from "@/composer/workspace-task-ledger/query";
+import { workspaceTasksQueryKey } from "@/composer/workspace-task-ledger/query";
 import { queryClient } from "@/data/query-client";
 import { useFetchQuery } from "@/data/query";
 import { Button } from "@/components/ui/button";
 import { ToolbarButton } from "@/components/ui/pane-content-toolbar";
 import { StatusBadge, type StatusBadgeVariant } from "@/components/ui/status-badge";
 import { useOptionalPaneContext } from "@/panels/pane-context";
+import { useHostRuntimeSnapshot } from "@/runtime/host-runtime";
 import { useSessionStore } from "@/stores/session-store";
 import { ICON_SIZE, type Theme } from "@/styles/theme";
 import { openSubagentFromTopic } from "@/subagents/open-from-topic";
@@ -133,9 +142,7 @@ function SourceTopicLabel({
   taskId?: string;
   rootMessageId?: string;
 }) {
-  const clientGeneration = useSessionStore((state) =>
-    serverId ? state.sessions[serverId]?.clientGeneration : undefined,
-  );
+  const source = useHostRuntimeSnapshot(serverId ?? "");
   const rootTitle = useSessionStore((state) => {
     if (!serverId || !mainAgentId || !rootMessageId) return undefined;
     const session = state.sessions[serverId];
@@ -145,12 +152,18 @@ function SourceTopicLabel({
     );
   });
   const select = useCallback(
-    (tasks: WorkspaceTaskSummary[]) => tasks.find((task) => task.taskId === taskId)?.title.trim(),
+    (tasks: WorkspaceTaskSummary[]) =>
+      tasks.find((task) => task.taskId === taskId)?.title.trim() || null,
     [taskId],
   );
   const { data: taskTitle } = useFetchQuery(
     {
-      queryKey: [...workspaceTasksQueryPrefix(serverId ?? "", workspaceId ?? ""), clientGeneration],
+      queryKey: workspaceTasksQueryKey(
+        serverId ?? "",
+        workspaceId ?? "",
+        source?.clientGeneration,
+        source?.connectionEpoch,
+      ),
       queryFn: skipToken,
       dataShape: "value",
       staleTimeMs: 0,
@@ -159,7 +172,20 @@ function SourceTopicLabel({
     },
     queryClient,
   );
-  const title = taskTitle || rootTitle || (taskId ? `task:${taskId}` : `msg:${rootMessageId}`);
+  const scope = JSON.stringify([serverId, workspaceId, taskId, source?.clientGeneration]);
+  const [lastTaskTitle, setLastTaskTitle] = useState<{ scope: string; title: string | null }>({
+    scope,
+    title: null,
+  });
+  // Only an observed list can confirm a missing task. Keep the previous title locally while
+  // the new connection has no list, and reset it as soon as the task identity changes.
+  const retainedTitle = lastTaskTitle.scope === scope ? lastTaskTitle.title : null;
+  const displayTaskTitle = taskTitle === undefined ? retainedTitle : taskTitle;
+  if (lastTaskTitle.scope !== scope || lastTaskTitle.title !== displayTaskTitle) {
+    setLastTaskTitle({ scope, title: displayTaskTitle });
+  }
+  const title =
+    displayTaskTitle || rootTitle || (taskId ? `task:${taskId}` : `msg:${rootMessageId}`);
   return (
     <Text style={styles.topic} numberOfLines={1} testID="agent-source-topic">
       · {title}

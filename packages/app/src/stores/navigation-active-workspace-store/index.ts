@@ -62,8 +62,8 @@ function navigateDeps(): NavigateToWorkspaceDeps {
     deferOpenTab: (input) => useWorkspaceLayoutStore.getState().deferOpenTab(input),
     openTab: (input) => useWorkspaceLayoutStore.getState().openTab(input),
     rememberLastWorkspace: (selection) => lastWorkspaceSelectionStore.remember(selection),
-    navigateToRoute: (route) => {
-      navigateToHostWorkspaceRoute(route);
+    navigateToRoute: (route, prepareDispatch) => {
+      navigateToHostWorkspaceRoute(route, undefined, prepareDispatch);
       stripHostWorkspaceRouteEchoSearchFromBrowserUrlAfterCommit();
     },
   };
@@ -81,8 +81,11 @@ export function getIsLastWorkspaceSelectionHydrated(): boolean {
   return lastWorkspaceSelectionStore.isHydrated();
 }
 
-export function navigateToWorkspace(input: NavigateToWorkspaceInput): string {
-  return navigateToWorkspacePure(input, navigateDeps());
+export function navigateToWorkspace(
+  input: NavigateToWorkspaceInput,
+  canDispatchRoute?: () => boolean,
+): string {
+  return navigateToWorkspacePure(input, navigateDeps(), canDispatchRoute);
 }
 
 export function navigateToLastWorkspace(): boolean {
@@ -110,6 +113,11 @@ export function useActiveWorkspaceSelection(): ActiveWorkspaceSelection | null {
 }
 
 export const WorkspaceNavigationOwnerContext = createContext<WorkspaceNavigationOwner | null>(null);
+let rootWorkspaceNavigationOwner: WorkspaceNavigationOwner | null = null;
+
+export function getRootWorkspaceNavigationOwner(): WorkspaceNavigationOwner | null {
+  return rootWorkspaceNavigationOwner;
+}
 
 export function useWorkspaceNavigationFocus(): WorkspaceNavigationOwner {
   const owner = useContext(WorkspaceNavigationOwnerContext);
@@ -128,7 +136,14 @@ export function useRootWorkspaceNavigationOwner(
     [navigation],
   );
   const owner = useWorkspaceNavigationOwner(focus);
-  useEffect(() => registerWorkspaceRouteNavigationRef(navigation), [navigation]);
+  useEffect(() => {
+    rootWorkspaceNavigationOwner = owner;
+    const unregister = registerWorkspaceRouteNavigationRef(navigation);
+    return () => {
+      unregister();
+      if (rootWorkspaceNavigationOwner === owner) rootWorkspaceNavigationOwner = null;
+    };
+  }, [navigation, owner]);
   return owner;
 }
 

@@ -78,6 +78,16 @@ type Report = TopicControlView["reportCoverage"]["reports"][number];
 type UnlocatedPermission = NonNullable<TopicControlSnapshot["unlocatedPermissions"]>[number];
 type RouteDirectoryEntry = RouteCandidate & { identity: string };
 type SpecialistDelivery = NonNullable<TopicControlView["currentSpecialistDelivery"]>;
+type AcceptanceSource = Pick<
+  WorkspaceDurableItem,
+  | "workspaceId"
+  | "requestId"
+  | "sourceAgentId"
+  | "sourceTurnId"
+  | "rootMessageId"
+  | "taskId"
+  | "topicKey"
+>;
 
 export interface TopicControlAccess {
   owner: string;
@@ -95,6 +105,10 @@ interface Dependencies {
   requireMain: (scope: WorkspaceScope) => Promise<void>;
   listTasks: (workspaceId: string) => Promise<WorkspaceTask[]>;
   listItems: (workspaceId: string) => Promise<WorkspaceDurableItem[]>;
+  expireSupersededAcceptances?: (
+    workspaceId: string,
+    isSuperseded: (item: WorkspaceDurableItem) => boolean,
+  ) => Promise<void>;
   available: (scope: WorkspaceScope) => Promise<boolean>;
   logger: Logger;
   publish: (change: TopicControlContentUpdate) => void;
@@ -532,6 +546,8 @@ export class TopicControlService implements TopicControlObserver {
     void promise
       .then((changed) => {
         this.wake(binding.scope.workspaceId);
+        if (changed && event.kind === "completed" && event.body?.text.trim())
+          this.scheduleAcceptanceReconciliation(binding.scope.workspaceId);
         if (
           changed &&
           event.kind === "completed" &&
@@ -1451,7 +1467,7 @@ export class TopicControlService implements TopicControlObserver {
       );
       if (
         !item ||
-        this.isSupersededAcceptance(turns, turn) ||
+        this.isSupersededAcceptance(data, turn, this.acceptanceTaskId(item), "approval") ||
         !this.acceptancePinMatches(data, item, turn)
       )
         return [];
@@ -1508,21 +1524,15 @@ export class TopicControlService implements TopicControlObserver {
   }
 
   captureAcceptance(
-    source: Pick<
-      WorkspaceDurableItem,
-      "workspaceId" | "requestId" | "sourceAgentId" | "sourceTurnId" | "rootMessageId"
-    >,
-    create: () => Promise<WorkspaceDurableItem>,
+    source: AcceptanceSource,
+    create: (disposition?: "superseded") => Promise<WorkspaceDurableItem>,
   ): Promise<WorkspaceDurableItem> {
     return this.store.run(source.workspaceId, async (data, write) => {
-      const origins = data.turns.filter(
-        (turn) =>
-          turn.turn.targetAgentId === source.sourceAgentId &&
-          turn.turn.turnId === source.sourceTurnId &&
-          (source.rootMessageId === undefined || source.rootMessageId === turn.scope.rootMessageId),
-      );
+      const origins = this.acceptanceOrigins(data, source);
       if (origins.length > 1) throw new TopicDecisionError("The source delivery is ambiguous.");
       const origin = origins[0];
+      if (origin && this.isSupersededAcceptance(data, origin, this.acceptanceTaskId(source)))
+        return create("superseded");
       if (!origin || data.acceptancePins?.some(([id]) => id === source.requestId)) return create();
       const observed = this.acceptanceEvidence(data, origin, true) ?? null;
       const pin: [string, TopicControlEvidenceRef | null] = [source.requestId, observed];
@@ -1533,16 +1543,178 @@ export class TopicControlService implements TopicControlObserver {
     });
   }
 
+  private acceptanceTaskId(source: AcceptanceSource): string | undefined {
+    return (
+      source.taskId ?? (source.topicKey?.startsWith("task:") ? source.topicKey.slice(5) : undefined)
+    );
+  }
+
+  private acceptanceOrigins(
+    data: TopicControlData,
+    source: AcceptanceSource,
+    scope?: TopicControlScope,
+  ): ObservedTurn[] {
+    const taskId = this.acceptanceTaskId(source);
+    if (source.topicKey?.startsWith("task:") && source.topicKey !== `task:${taskId}`) return [];
+    return data.turns.filter((binding) => {
+      const address = binding.scope;
+      return (
+        this.sameAcceptanceSource(source, binding) &&
+        (source.rootMessageId === undefined || source.rootMessageId === address.rootMessageId) &&
+        (source.topicKey === undefined ||
+          source.topicKey === `msg:${address.rootMessageId}` ||
+          (taskId !== undefined && source.topicKey === `task:${taskId}`)) &&
+        (taskId === undefined || address.taskId === undefined || address.taskId === taskId) &&
+        (!scope ||
+          (scope.workspaceId === address.workspaceId &&
+            scope.mainAgentId === address.mainAgentId &&
+            scope.rootMessageId === address.rootMessageId &&
+            (address.taskId === undefined || address.taskId === scope.taskId)))
+      );
+    });
+  }
+
+  private sameAcceptanceSource(source: AcceptanceSource, { scope, turn }: TurnBinding): boolean {
+    return (
+      scope.workspaceId === source.workspaceId &&
+      turn.targetServerId === this.deps.serverId &&
+      turn.targetAgentId === source.sourceAgentId &&
+      turn.turnId === source.sourceTurnId
+    );
+  }
+
   private isSupersededAcceptance(
-    turns: TopicControlData["turns"],
-    origin: TopicControlData["turns"][number],
+    data: TopicControlData,
+    origin: ObservedTurn,
+    taskId?: string,
+    purpose: "expiry" | "approval" = "expiry",
   ): boolean {
-    const next = turns.slice(turns.indexOf(origin) + 1);
-    return next.some(
-      (turn) =>
-        turn.delegationId === origin.delegationId &&
-        turn.conclusion &&
-        "evidenceRef" in turn.conclusion,
+    const position = data.turns.indexOf(origin);
+    if (position === -1) return false;
+    // A topic can also contain Main Control turns with a synthetic delegation ID.
+    // Expiry needs a recorded dispatch, even when a follow-up keeps only its receipt.
+    if (
+      purpose === "expiry" &&
+      (!this.isDelegationDelivery(data, origin) ||
+        !data.turns.some(
+          (record, index) =>
+            index <= position &&
+            this.sameAcceptanceDelegation(record, origin) &&
+            this.hasDispatchIdentity(record) &&
+            this.matchesReplacementTask(
+              record.scope.taskId,
+              origin.scope.taskId,
+              taskId,
+              "approval",
+            ),
+        ))
+    )
+      return false;
+    return data.turns
+      .slice(position + 1)
+      .some(
+        (replacement) =>
+          this.sameAcceptanceDelegation(replacement, origin) &&
+          !sameTurn(replacement.turn, origin.turn) &&
+          this.matchesReplacementTask(
+            origin.scope.taskId,
+            replacement.scope.taskId,
+            taskId,
+            purpose,
+          ) &&
+          replacement.conclusion &&
+          "evidenceRef" in replacement.conclusion &&
+          (purpose === "approval" || this.isDelegationDelivery(data, replacement)),
+      );
+  }
+
+  private sameAcceptanceDelegation(a: TurnBinding, b: TurnBinding): boolean {
+    return (
+      a.delegationId === b.delegationId &&
+      a.turn.targetAgentId === b.turn.targetAgentId &&
+      a.turn.targetServerId === b.turn.targetServerId &&
+      a.scope.workspaceId === b.scope.workspaceId &&
+      a.scope.mainAgentId === b.scope.mainAgentId &&
+      a.scope.rootMessageId === b.scope.rootMessageId
+    );
+  }
+
+  private hasDispatchIdentity({
+    scope,
+    turn,
+    delegationId,
+    delegationMessageId,
+  }: TurnBinding): boolean {
+    return (
+      delegationMessageId !== undefined &&
+      delegationId ===
+        delegationIdentity(
+          scope.workspaceId,
+          turn.targetServerId,
+          turn.targetAgentId,
+          delegationMessageId,
+        )
+    );
+  }
+
+  private isDelegationDelivery(data: TopicControlData, delivery: ObservedTurn): boolean {
+    if (this.hasDispatchIdentity(delivery)) return true;
+    // Promoting a root to a task can leave the dispatch on the old scope. The
+    // authenticated topic follow-up still records exactly where the input landed.
+    return (
+      delivery.operationId !== undefined &&
+      data.inputs.some(
+        ({ scope, receipt }) =>
+          receipt.operationId === delivery.operationId &&
+          receipt.delegationId === delivery.delegationId &&
+          receipt.deliveryState === "effective" &&
+          receipt.turn !== undefined &&
+          sameTurn(receipt.turn, delivery.turn) &&
+          scope.workspaceId === delivery.scope.workspaceId &&
+          scope.mainAgentId === delivery.scope.mainAgentId &&
+          scope.rootMessageId === delivery.scope.rootMessageId &&
+          scope.taskId === delivery.scope.taskId,
+      )
+    );
+  }
+
+  private matchesReplacementTask(
+    original: string | undefined,
+    replacement: string | undefined,
+    expected: string | undefined,
+    purpose: "expiry" | "approval",
+  ): boolean {
+    if (original !== undefined && replacement !== undefined && original !== replacement)
+      return false;
+    const observed = replacement ?? original;
+    // Keep refusing stale approvals for older turns that lack task attribution.
+    return (
+      expected === undefined ||
+      observed === expected ||
+      (purpose === "approval" && observed === undefined)
+    );
+  }
+
+  reconcileSupersededAcceptances(workspaceId: string): Promise<void> {
+    const expire = this.deps.expireSupersededAcceptances;
+    if (this.closed || !expire) return Promise.resolve();
+    // Keep approval and expiry ordered against the same committed topic snapshot.
+    return this.store.run(workspaceId, (data) =>
+      expire(workspaceId, (item) => {
+        const origins = this.acceptanceOrigins(data, item);
+        const origin = origins[0];
+        return (
+          origins.length === 1 &&
+          !!origin &&
+          this.isSupersededAcceptance(data, origin, this.acceptanceTaskId(item))
+        );
+      }),
+    );
+  }
+
+  private scheduleAcceptanceReconciliation(workspaceId: string): void {
+    void this.reconcileSupersededAcceptances(workspaceId).catch((err) =>
+      this.deps.logger.warn({ err, workspaceId }, "Could not expire superseded acceptances"),
     );
   }
 
@@ -1553,19 +1725,9 @@ export class TopicControlService implements TopicControlObserver {
     approve = true,
   ): Promise<T> {
     return this.store.run(item.workspaceId, (data) => {
-      const origins = data.turns.filter(
-        (turn) =>
-          turn.turn.targetAgentId === item.sourceAgentId &&
-          turn.turn.turnId === item.sourceTurnId &&
-          (item.rootMessageId === undefined || turn.scope.rootMessageId === item.rootMessageId) &&
-          (item.taskId === undefined ||
-            turn.scope.taskId === undefined ||
-            turn.scope.taskId === item.taskId) &&
-          (!scope ||
-            (turn.scope.mainAgentId === scope.mainAgentId &&
-              turn.scope.rootMessageId === scope.rootMessageId &&
-              (turn.scope.taskId === undefined || turn.scope.taskId === scope.taskId))),
-      );
+      const origins = this.acceptanceOrigins(data, item, scope);
+      if (!origins.length && data.turns.some((turn) => this.sameAcceptanceSource(item, turn)))
+        throw new TopicDecisionError("The delivery changed. Refresh it before deciding.");
       // Legacy items can predate the control record. Existing item and task version
       // checks still protect them in the original acceptance path.
       const origin = origins[0];
@@ -1579,7 +1741,7 @@ export class TopicControlService implements TopicControlObserver {
           (origin &&
             (body?.text !== initialBody?.text ||
               body?.sourceMessageId !== initialBody?.sourceMessageId ||
-              this.isSupersededAcceptance(data.turns, origin) ||
+              this.isSupersededAcceptance(data, origin, this.acceptanceTaskId(item), "approval") ||
               !this.acceptancePinMatches(data, item, origin)))
         )
           throw new TopicDecisionError("The delivery changed. Refresh it before deciding.");
@@ -2595,7 +2757,7 @@ export class TopicControlService implements TopicControlObserver {
     );
     if (matches.length !== 1) return;
     const binding = matches[0]!;
-    await this.change(binding.scope, async (data, revision) => {
+    const changed = await this.change(binding.scope, async (data, revision) => {
       // Recheck after acquiring the write slot in case a session reused the provider's turn ID.
       const candidates = data.turns.filter(matchesReportTurn);
       const turn = candidates[0];
@@ -2671,6 +2833,7 @@ export class TopicControlService implements TopicControlObserver {
       });
       return true;
     });
+    if (changed) this.scheduleAcceptanceReconciliation(binding.scope.workspaceId);
   }
 
   async handle(

@@ -7,9 +7,12 @@ import type { z } from "zod";
 import { describe, expect, it } from "vitest";
 import { AgentMessageSchema } from "../../src/agent-message.js";
 import {
+  AgentConfirmFinishReportResponseSchema,
+  AgentExplicitFinishReportSchema,
   MutableDaemonConfigSchema,
   parseServerInfoStatusPayload,
   PluginRpcInvokeResponseSchema,
+  TopicThreadEntrySchema,
   WSInboundMessageSchema,
   WSOutboundMessageSchema,
 } from "../../src/messages.js";
@@ -211,6 +214,45 @@ describe("WS outbound zod-aot validation", () => {
       expect(WSOutboundMessageSchema.parse(envelope)).toEqual(envelope);
       expect(validateWSOutboundMessage(envelope)).toEqual({ success: true, data: envelope });
     });
+
+    it.each([undefined, "technical", "clarification", "redline", "invalid"])(
+      "validates blocker category %s in topic updates and reads",
+      (blockerCategory) => {
+        const legacyReport = {
+          ...entry,
+          text: "Need a decision.",
+          origin: "subagent_report",
+          reportStatus: "blocked",
+        };
+        const report =
+          blockerCategory === undefined ? legacyReport : { ...legacyReport, blockerCategory };
+        const messages = [
+          {
+            type: "workspace.topic.thread.updated",
+            payload: { workspaceId, mainAgentId, entry: report },
+          },
+          {
+            type: "workspace.topic.list_entries.response",
+            payload: { ...correlation, workspaceId, entries: [report] },
+          },
+        ];
+
+        for (const message of messages) {
+          const envelope = { type: "session", message };
+          if (blockerCategory === "invalid") {
+            expect(WSOutboundMessageSchema.safeParse(envelope).success).toBe(false);
+            expect(validateWSOutboundMessage(envelope).success).toBe(false);
+          } else {
+            expect(WSOutboundMessageSchema.parse(envelope)).toEqual(envelope);
+            expect(validateWSOutboundMessage(envelope)).toEqual({ success: true, data: envelope });
+          }
+        }
+
+        expect(TopicThreadEntrySchema.omit({ blockerCategory: true }).parse(report)).toEqual(
+          legacyReport,
+        );
+      },
+    );
 
     it("rejects an invalid nested deadline in both outbound parsers", () => {
       const envelope = {
@@ -604,9 +646,25 @@ const SourceSchema = z.object({
     ).toBe(false);
   });
 
-  it.each([undefined, "completed", "blocked", "invalid"])(
-    "validates agent message provenance with report status %s on timeline events",
-    (reportStatus) => {
+  it.each([
+    { reportStatus: undefined },
+    { reportStatus: "completed" },
+    { reportStatus: "blocked" },
+    { reportStatus: "invalid" },
+    { reportStatus: "blocked", blockerCategory: "technical" },
+    { reportStatus: "blocked", blockerCategory: "clarification" },
+    { reportStatus: "blocked", blockerCategory: "redline" },
+    { reportStatus: "blocked", blockerCategory: "invalid" },
+  ])(
+    "validates timeline reports with status $reportStatus and category $blockerCategory",
+    ({ reportStatus, blockerCategory }) => {
+      const report = {
+        event: "finished",
+        sender: { id: "child" },
+        text: "Report",
+        ...(reportStatus === undefined ? {} : { reportStatus }),
+      };
+      const agentMessage = blockerCategory === undefined ? report : { ...report, blockerCategory };
       const envelope = {
         type: "session",
         message: {
@@ -624,20 +682,89 @@ const SourceSchema = z.object({
                 status: "completed",
                 error: null,
                 detail: { type: "plain_text", text: "Report" },
-                agentMessage: {
-                  event: "finished",
-                  sender: { id: "child" },
-                  text: "Report",
-                  ...(reportStatus === undefined ? {} : { reportStatus }),
-                },
+                agentMessage,
               },
             },
           },
         },
       };
       const result = validateWSOutboundMessage(envelope);
-      if (reportStatus === "invalid") expect(result.success).toBe(false);
-      else expect(result).toEqual({ success: true, data: envelope });
+      if (reportStatus === "invalid" || blockerCategory === "invalid") {
+        expect(result.success).toBe(false);
+      } else {
+        expect(result).toEqual({ success: true, data: envelope });
+        expect(AgentMessageSchema.omit({ blockerCategory: true }).parse(agentMessage)).toEqual(
+          report,
+        );
+      }
+    },
+  );
+
+  it.each([undefined, "technical", "clarification", "redline", "invalid"])(
+    "validates cross-host report push, pull and confirmation with category %s",
+    (blockerCategory) => {
+      const baseReport = {
+        id: "report-1",
+        prompt: "Need a decision",
+        title: "Child",
+        event: "finished",
+        parentReportStatus: "blocked",
+      };
+      const baseConfirmation = { fingerprint: "report-fingerprint" };
+      const category = blockerCategory === undefined ? {} : { blockerCategory };
+      const report = { ...baseReport, ...category };
+      const confirmedReport = { ...baseConfirmation, ...category };
+      const correlation = {
+        requestId: "request-1",
+        childAgentId: "child",
+        parentAgentId: "parent",
+      };
+      const push = {
+        type: "session",
+        message: { type: "agent.finish_reports.push.request", ...correlation, report },
+      };
+      const confirm = {
+        type: "session",
+        message: {
+          type: "agent.finish_reports.confirm.response",
+          payload: {
+            ...correlation,
+            reportId: baseReport.id,
+            accepted: true,
+            error: null,
+            confirmedReport,
+          },
+        },
+      };
+      const pull = {
+        type: "session",
+        message: {
+          type: "agent.finish_reports.pull.response",
+          payload: { requestId: "request-1", ownsChild: true, reports: [report], error: null },
+        },
+      };
+
+      const pushResult = WSInboundMessageSchema.safeParse(push);
+      const confirmResult = WSInboundMessageSchema.safeParse(confirm);
+      const pullResult = validateWSOutboundMessage(pull);
+      if (blockerCategory === "invalid") {
+        expect(pushResult.success).toBe(false);
+        expect(confirmResult.success).toBe(false);
+        expect(pullResult.success).toBe(false);
+      } else {
+        expect(pushResult).toEqual({ success: true, data: push });
+        expect(confirmResult).toEqual({ success: true, data: confirm });
+        expect(pullResult).toEqual({ success: true, data: pull });
+        expect(
+          AgentExplicitFinishReportSchema.omit({ blockerCategory: true }).parse(report),
+        ).toEqual(baseReport);
+        expect(
+          AgentConfirmFinishReportResponseSchema.shape.payload.shape.confirmedReport
+            .unwrap()
+            .omit({ blockerCategory: true })
+            .parse(confirmedReport),
+        ).toEqual(baseConfirmation);
+      }
     },
   );
 

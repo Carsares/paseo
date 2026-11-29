@@ -142,24 +142,63 @@ function inboxScenario(activeChildrenByTask?: ReadonlyMap<string | undefined, Se
   };
 }
 
-test("each report projects its own status, with legacy reports left unannotated", () => {
-  const message = (id: string, reportStatus?: "completed" | "blocked") =>
-    formatAgentMessage({
-      id,
-      source: { kind: "agent-message", agentId: id, reportStatus },
-      text: "<result>",
-    });
+test("report envelopes round trip a blocker category only for blocked reports", () => {
+  const reports = [
+    { id: "done", reportStatus: "completed", blockerCategory: "redline" },
+    { id: "help", reportStatus: "blocked", blockerCategory: "clarification" },
+    { id: "old-blocked", reportStatus: "blocked" },
+    { id: "legacy" },
+  ] as const;
+  const text = reports
+    .map(({ id, ...metadata }) =>
+      formatAgentMessage({
+        id,
+        source: { kind: "agent-message", agentId: id, ...metadata },
+        text: "<result>",
+      }),
+    )
+    .join("\n");
+  expect(text.match(/blocker-category="[^"]+"/g)).toEqual(['blocker-category="clarification"']);
+  expect(parseAgentMessages(text)?.map(({ source }) => source)).toEqual([
+    { kind: "agent-message", agentId: "done", reportStatus: "completed" },
+    {
+      kind: "agent-message",
+      agentId: "help",
+      reportStatus: "blocked",
+      blockerCategory: "clarification",
+    },
+    { kind: "agent-message", agentId: "old-blocked", reportStatus: "blocked" },
+    { kind: "agent-message", agentId: "legacy" },
+  ]);
   const timeline = projectAgentMessages({
     type: "user_message",
-    text: [message("done", "completed"), message("help", "blocked"), message("legacy")].join("\n"),
+    text,
   });
-  expect(timeline).toHaveLength(3);
+  expect(timeline).toHaveLength(4);
   expect(timeline[0]).toMatchObject({
     agentMessage: { reportStatus: "completed", text: "<result>" },
   });
-  expect(timeline[1]).toMatchObject({ agentMessage: { reportStatus: "blocked" } });
-  expect(timeline[2]).not.toHaveProperty("agentMessage.reportStatus");
-  expect(message("legacy")).not.toContain("report-status");
+  expect(timeline[1]).toMatchObject({
+    agentMessage: { reportStatus: "blocked", blockerCategory: "clarification", text: "<result>" },
+  });
+  expect(timeline[0]).not.toHaveProperty("agentMessage.blockerCategory");
+  expect(timeline[2]).not.toHaveProperty("agentMessage.blockerCategory");
+  expect(timeline[3]).not.toHaveProperty("agentMessage.reportStatus");
+});
+
+test("a legacy redline envelope retains the stop marker and escalation without a topic", () => {
+  const source = {
+    kind: "agent-message",
+    agentId: "child",
+    reportStatus: "blocked",
+    escalateToParent: true,
+  } as const;
+  const text = "Report to parent (blocked):\n\nApproval required.\n\nCannot proceed.";
+  const envelope = formatAgentMessage({ id: "redline", source, text });
+  expect(parseAgentMessages(envelope)).toEqual([{ id: "redline", source, text }]);
+  expect(envelope).not.toContain("blocker-category=");
+  expect(envelope).not.toContain("task-id=");
+  expect(envelope).not.toContain("root-message-id=");
 });
 
 test("flushes one tagged task without resetting other tasks or the legacy inbox", async () => {

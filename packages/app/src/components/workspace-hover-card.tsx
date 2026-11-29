@@ -39,6 +39,8 @@ import {
 import { formatCheckPresentationCountsLabel } from "@/git/check-presentation-copy";
 import { CheckPresentationIcon, getCheckPresentationTone } from "@/git/check-presentation.view";
 import { buildForgeChecksUrl } from "@/git/forge-url";
+import { useRetainedPanelActive } from "@/components/retained-panel";
+import { WorkspaceBlockerPreview } from "@/workspace-blockers/preview";
 
 const HOVER_CARD_WIDTH = 260;
 
@@ -58,23 +60,27 @@ export function WorkspaceHoverCard({
 }: PropsWithChildren<WorkspaceHoverCardProps>): ReactNode {
   const { t } = useTranslation();
   const isCompact = useIsCompactFormFactor();
+  const active = useRetainedPanelActive();
 
   if (isCompact) {
     return children;
   }
 
+  const canPreview = !isDragging && !disabled && active;
   return (
-    <HoverCard disabled={isDragging || disabled}>
+    <HoverCard disabled={!canPreview}>
       <HoverCardTrigger>{children}</HoverCardTrigger>
-      <HoverCardContent
-        placement="right"
-        role="menu"
-        accessibilityLabel={t("workspace.hoverCard.scriptsAccessibility")}
-        testID="workspace-hover-card"
-        style={styles.card}
-      >
-        <WorkspaceHoverCardContent workspace={workspace} prHint={prHint} />
-      </HoverCardContent>
+      {canPreview ? (
+        <HoverCardContent
+          placement="right"
+          role="menu"
+          accessibilityLabel={t("workspace.hoverCard.scriptsAccessibility")}
+          testID="workspace-hover-card"
+          style={styles.card}
+        >
+          <WorkspaceHoverCardContent workspace={workspace} prHint={prHint} />
+        </HoverCardContent>
+      ) : null}
     </HoverCard>
   );
 }
@@ -89,6 +95,7 @@ function WorkspaceHoverCardContent({
   const { t } = useTranslation();
   return (
     <>
+      {workspace.blockers ? <WorkspaceBlockerPreview blockers={workspace.blockers} /> : null}
       <View style={styles.cardHeader}>
         <Text style={styles.cardTitle} testID="hover-card-workspace-name">
           {workspace.name}

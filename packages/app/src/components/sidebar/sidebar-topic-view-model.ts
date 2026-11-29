@@ -5,6 +5,7 @@ import type { SidebarWorkspaceEntry } from "@/hooks/use-sidebar-workspaces-list"
 import type { Agent, WorkspaceDescriptor } from "@/stores/session-store";
 import { resolveActiveTopicCompletedAt } from "@/stores/sidebar-topic-completion-store";
 import { isWorkspaceDeferred } from "@/workspace-deferral/model";
+import { isOpenWorkspaceTask } from "@/workspace-blockers/model";
 
 export type TopicStatusBucket = "pending_action" | "in_progress" | "completed";
 
@@ -25,10 +26,10 @@ export interface TopicWorkspaceFacts {
   pendingDurableCount: number;
   pendingTodoCount?: number;
   overdueTodoCount?: number;
-  hasSubagentPendingPermission: boolean;
   hasActiveWorkspaceAgent: boolean;
+  hasUnreadWorkspaceAgent?: boolean;
   hasUnresolvedFailure?: boolean;
-  taskActionBucket?: "needs_input" | "failed" | null;
+  hasFailedTask?: boolean;
 }
 
 export interface TopicStatusClassification {
@@ -43,6 +44,13 @@ export interface TopicGroup {
   rows: SidebarWorkspaceEntry[];
 }
 
+export function shouldShowInSidebarTopicMode(
+  entry: Pick<SidebarWorkspaceEntry, "blockers">,
+  facts: TopicWorkspaceFacts | undefined,
+): boolean {
+  return facts?.isTopic === true || Boolean(entry.blockers?.length);
+}
+
 const TOPIC_BUCKET_LABEL_KEYS: Record<TopicStatusBucket, string> = {
   pending_action: "topicWorkbench.sidebar.bucket.pending_action",
   in_progress: "topicWorkbench.sidebar.bucket.in_progress",
@@ -54,25 +62,6 @@ const PENDING_REASON_PRIORITY: Record<TopicPendingReason, number> = {
   failed: 1,
   awaiting_first_prompt: 2,
 };
-
-export function getTaskActionBucket(
-  tasks: readonly WorkspaceTaskSummary[] | undefined,
-): "needs_input" | "failed" | null {
-  let failed = false;
-  for (const task of tasks ?? []) {
-    if (task.status === "completed" || task.status === "deferred" || task.status === "canceled")
-      continue;
-    if (
-      task.status === "awaiting_decision" ||
-      task.blockingQuestion?.trim() ||
-      task.verificationState === "blocked"
-    ) {
-      return "needs_input";
-    }
-    if (task.verificationState === "failed") failed = true;
-  }
-  return failed ? "failed" : null;
-}
 
 export function getTopicStatusBucketLabel(bucket: TopicStatusBucket, t: TFunction): string {
   return t(TOPIC_BUCKET_LABEL_KEYS[bucket]);
@@ -93,10 +82,10 @@ function isAgentLiveWorking(
 }
 
 function hasAgentPendingPermission(
-  agent: Pick<Agent, "archivedAt" | "background" | "pendingPermissions" | "attentionReason">,
+  agent: Pick<Agent, "archivedAt" | "background" | "pendingPermissions">,
 ): boolean {
   if (agent.archivedAt || agent.background) return false;
-  return (agent.pendingPermissions?.length ?? 0) > 0 || agent.attentionReason === "permission";
+  return (agent.pendingPermissions?.length ?? 0) > 0;
 }
 
 export type TopicWorkspaceAgent = Pick<
@@ -185,14 +174,16 @@ export function buildWorkspaceTopicFacts(input: {
     isDispatchInProgress = false,
   } = input;
   const agentList = Array.from(workspaceAgents);
-  let hasSubagentPendingPermission = false;
   let hasActiveWorkspaceAgent = isDispatchInProgress;
+  let hasUnreadWorkspaceAgent = false;
   let hasUnresolvedFailure = false;
   for (const agent of agentList) {
-    if (hasAgentPendingPermission(agent)) hasSubagentPendingPermission = true;
+    if (agent.archivedAt || agent.background) continue;
     if (isAgentLiveWorking(agent)) hasActiveWorkspaceAgent = true;
-    if (!agent.archivedAt && !agent.background && agent.status === "error")
-      hasUnresolvedFailure = true;
+    if (agent.requiresAttention && agent.attentionReason !== "permission") {
+      hasUnreadWorkspaceAgent = true;
+    }
+    if (agent.status === "error") hasUnresolvedFailure = true;
   }
   const latestReactivationAtMs = resolveWorkspaceLatestWorkSignalMs({
     workspace,
@@ -214,10 +205,12 @@ export function buildWorkspaceTopicFacts(input: {
     pendingDurableCount,
     pendingTodoCount,
     overdueTodoCount,
-    hasSubagentPendingPermission,
     hasActiveWorkspaceAgent,
+    hasUnreadWorkspaceAgent,
     hasUnresolvedFailure,
-    taskActionBucket: getTaskActionBucket(input.tasks),
+    hasFailedTask: input.tasks?.some(
+      (task) => isOpenWorkspaceTask(task) && task.verificationState === "failed",
+    ),
   };
 }
 
@@ -233,18 +226,6 @@ function isTopicActivelyWorking(
   );
 }
 
-function isPendingApprovalTopic(
-  entry: Pick<SidebarWorkspaceEntry, "statusBucket">,
-  facts: TopicWorkspaceFacts | undefined,
-): boolean {
-  return (
-    entry.statusBucket === "needs_input" ||
-    Boolean(facts?.hasSubagentPendingPermission) ||
-    facts?.taskActionBucket === "needs_input" ||
-    (facts?.pendingDurableCount ?? 0) > 0
-  );
-}
-
 function isFailedTopic(
   entry: Pick<SidebarWorkspaceEntry, "statusBucket">,
   facts: TopicWorkspaceFacts | undefined,
@@ -253,30 +234,34 @@ function isFailedTopic(
     entry.statusBucket === "failed" ||
     facts?.setupStatus === "failed" ||
     facts?.setupStatus === "blocked" ||
-    facts?.taskActionBucket === "failed" ||
+    facts?.hasFailedTask === true ||
     facts?.hasUnresolvedFailure === true
   );
 }
 
 export function resolveWorkspaceActionBucket(
-  entry: Pick<SidebarWorkspaceEntry, "statusBucket">,
+  entry: Pick<SidebarWorkspaceEntry, "statusBucket" | "blockers">,
   facts: TopicWorkspaceFacts | undefined,
-): "needs_input" | "failed" | null {
-  if (isPendingApprovalTopic(entry, facts)) return "needs_input";
-  return isFailedTopic(entry, facts) ? "failed" : null;
+): SidebarWorkspaceEntry["statusBucket"] {
+  if (entry.blockers?.length) return "needs_input";
+  if (isFailedTopic(entry, facts)) return "failed";
+  if (entry.statusBucket !== "needs_input") return entry.statusBucket;
+  if (isTopicActivelyWorking(entry, facts?.setupStatus ?? null, facts)) return "running";
+  return facts?.hasUnreadWorkspaceAgent ? "attention" : "done";
 }
 
 export function deriveTopicStatusClassification(
-  entry: Pick<SidebarWorkspaceEntry, "statusBucket">,
+  entry: Pick<SidebarWorkspaceEntry, "statusBucket" | "blockers">,
   facts: TopicWorkspaceFacts | undefined,
 ): TopicStatusClassification {
   const setupStatus = facts?.setupStatus ?? null;
-  const isActivelyWorking = isTopicActivelyWorking(entry, setupStatus, facts);
+  const statusBucket = resolveWorkspaceActionBucket(entry, facts);
+  const isActivelyWorking = isTopicActivelyWorking({ statusBucket }, setupStatus, facts);
 
-  if (isPendingApprovalTopic(entry, facts)) {
+  if (statusBucket === "needs_input") {
     return { bucket: "pending_action", pendingReason: "approval", isActivelyWorking };
   }
-  if (isFailedTopic(entry, facts)) {
+  if (statusBucket === "failed") {
     return { bucket: "pending_action", pendingReason: "failed", isActivelyWorking };
   }
   if (isActivelyWorking) {

@@ -47,7 +47,7 @@ import { useToast } from "@/contexts/toast-context";
 import { toErrorMessage } from "@/utils/error-messages";
 import { showProviderNoticeToast } from "@/utils/provider-notice-toast";
 import { applyCheckoutStatusUpdateFromEvent } from "@/git/checkout-status-cache";
-import { applyWorkspaceTasksUpdateToCache } from "@/composer/workspace-task-ledger/query";
+import { subscribeWorkspaceTasksUpdates } from "@/composer/workspace-task-ledger/query";
 import { applyDurableItemUpdateToCache } from "@/durable-items/queries";
 import { resyncProviderSubagents, useProviderSubagentStore } from "@/subagents/provider-store";
 import { applyWorkspaceTodoUpdateToCache } from "@/todos/queries";
@@ -673,9 +673,7 @@ function SessionProviderInternal({ children, serverId, client }: SessionProvider
       applyTopicAnchorToCache(queryClient, serverId, payload);
     });
 
-    const unsubTasksUpdated = client.onWorkspaceTasksUpdated((payload) => {
-      applyWorkspaceTasksUpdateToCache(queryClient, serverId, payload);
-    });
+    const unsubTasksUpdated = subscribeWorkspaceTasksUpdates(queryClient, serverId, client);
 
     const unsubDurableItemUpdated = client.onWorkspaceDurableItemUpdated((payload) => {
       applyDurableItemUpdateToCache(queryClient, serverId, payload);

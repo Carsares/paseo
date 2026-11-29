@@ -17,7 +17,7 @@ import {
   type TopicUnit,
 } from "@/agent-stream/topic-card/model";
 import { hasActiveMessageSubmission } from "@/composer/submission/model";
-import { workspaceTasksQueryPrefix } from "@/composer/workspace-task-ledger/query";
+import { workspaceTasksQueryKey } from "@/composer/workspace-task-ledger/query";
 import { queryClient } from "@/data/query-client";
 import { hostSupportsFeature } from "@/runtime/host-features";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
@@ -599,15 +599,20 @@ function projectSidebarTopics(session: SidebarAttentionSession, item: SidebarAtt
   );
   if (!readSnapshot) return null;
   const agent = session.agents.get(agentId);
+  const source = getHostRuntimeStore().getSnapshot(serverId);
   return projectTopicUnits({
     items: [
       ...(session.agentStreamTail?.get(agentId) ?? []),
       ...(session.agentStreamHead?.get(agentId) ?? []),
     ],
-    tasks: queryClient.getQueryData<WorkspaceTaskSummary[]>([
-      ...workspaceTasksQueryPrefix(serverId, workspaceId),
-      session.clientGeneration,
-    ]),
+    tasks: queryClient.getQueryData<WorkspaceTaskSummary[]>(
+      workspaceTasksQueryKey(
+        serverId,
+        workspaceId,
+        source?.clientGeneration,
+        source?.connectionEpoch,
+      ),
+    ),
     threadEntries: queryClient.getQueryData<TopicThreadEntry[]>(
       workspaceTopicEntriesQueryKey(serverId, workspaceId, agentId),
     ),

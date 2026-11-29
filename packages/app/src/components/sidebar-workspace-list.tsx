@@ -113,6 +113,7 @@ import { createWorkspaceVisibilityPolicy } from "@/components/sidebar/sidebar-gr
 import { useLimitedSidebarGroup } from "@/components/sidebar/use-limited-sidebar-group";
 import {
   SidebarWorkspaceRowFrame,
+  SidebarWorkspaceLeadingAction,
   SidebarWorkspaceRowContent,
   SidebarWorkspaceShortcutBadge,
   resolveTrailingActionVisibility,
@@ -1119,9 +1120,16 @@ function WorkspaceRowInner({
     <SidebarWorkspaceRowFrame
       workspace={workspace}
       isDragging={isDragging}
+      isLoading={isArchiving || isCreating}
       isEditingTitle={isEditingTitle}
     >
-      {({ isHovered, contextMenuOpen, onContextMenuOpenChange, hoverHandlers }) => {
+      {({
+        isHovered,
+        contextMenuOpen,
+        onContextMenuOpenChange,
+        onBlockerListOpenChange,
+        hoverHandlers,
+      }) => {
         const isDesktop = !isTouchPlatform;
         const serviceSummary = isDesktop ? selectWorkspaceServiceSummary(workspace.scripts) : null;
         const workspaceRowStyle = getProjectWorkspaceRowStyle({ isDragging, selected, isHovered });
@@ -1207,6 +1215,13 @@ function WorkspaceRowInner({
               </SidebarWorkspaceRowContent>
               {feedback}
             </SidebarWorkspaceContextMenu>
+            {!isArchiving && !isCreating ? (
+              <SidebarWorkspaceLeadingAction
+                workspace={workspace}
+                active={!contextMenuOpen && !isDragging && !isEditingTitle}
+                onOpenChange={onBlockerListOpenChange}
+              />
+            ) : null}
           </View>
         );
       }}

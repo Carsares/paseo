@@ -1,7 +1,10 @@
 import { createInstance, type BackendModule } from "i18next";
 import { initReactI18next } from "react-i18next";
+import { workspaceBlockers } from "./domains/workspace-blockers";
 import { observeI18nInit } from "./init";
 import { en } from "./resources/en";
+
+const englishTranslation = { ...en, workspaceBlockers: workspaceBlockers.en };
 
 // Literal requires keep every locale bundled for offline use, while evaluating
 // its resource module only when selected. Synchronous reads preserve the language
@@ -12,7 +15,7 @@ const bundledTranslations: BackendModule = {
   read(language, _namespace, callback) {
     switch (language) {
       case "en":
-        callback(null, en);
+        callback(null, englishTranslation);
         return;
       case "ar":
         callback(null, require("./resources/ar").ar);
@@ -36,7 +39,10 @@ const bundledTranslations: BackendModule = {
         callback(null, require("./resources/ru").ru);
         return;
       case "zh-CN":
-        callback(null, require("./resources/zh-CN").zhCN);
+        callback(null, {
+          ...require("./resources/zh-CN").zhCN,
+          workspaceBlockers: workspaceBlockers["zh-CN"],
+        });
         return;
       default:
         callback(null, undefined);
@@ -56,7 +62,7 @@ observeI18nInit(
       lng: "en",
       partialBundledLanguages: true,
       resources: {
-        en: { translation: en },
+        en: { translation: englishTranslation },
       },
       interpolation: {
         escapeValue: false,

@@ -24,7 +24,11 @@ const defaultNavigateToHostWorkspaceRouteDeps: NavigateToHostWorkspaceRouteDeps 
 
 let rootNavigationRef: NavigationContainerRefWithCurrent<ReactNavigation.RootParamList> | null =
   null;
-let pendingIntent: { route: string; deps: NavigateToHostWorkspaceRouteDeps } | null = null;
+let pendingIntent: {
+  route: string;
+  deps: NavigateToHostWorkspaceRouteDeps;
+  prepareDispatch?: () => boolean;
+} | null = null;
 
 export function registerWorkspaceRouteNavigationRef(
   ref: NavigationContainerRefWithCurrent<ReactNavigation.RootParamList>,
@@ -168,8 +172,9 @@ function dispatchHostWorkspacePopTo(
 export function navigateToHostWorkspaceRoute(
   route: string,
   deps: NavigateToHostWorkspaceRouteDeps = defaultNavigateToHostWorkspaceRouteDeps,
+  prepareDispatch?: () => boolean,
 ): void {
-  pendingIntent = { route, deps };
+  pendingIntent = { route, deps, prepareDispatch };
   flushPendingIntent();
 }
 
@@ -177,7 +182,8 @@ function flushPendingIntent(): void {
   const navigation = rootNavigationRef?.current;
   if (!pendingIntent || !navigation?.isReady()) return;
 
-  const { route, deps } = pendingIntent;
+  const { route, deps, prepareDispatch } = pendingIntent;
   pendingIntent = null;
+  if (prepareDispatch && !prepareDispatch()) return;
   if (!dispatchHostWorkspacePopTo(route, navigation)) deps.dismissTo(route);
 }

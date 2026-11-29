@@ -27,6 +27,35 @@ function sameItem(left: WorkspaceDurableItem, right: WorkspaceDurableItem): bool
   return left.workspaceId === right.workspaceId && left.requestId === right.requestId;
 }
 
+export interface DurableItemUpdate {
+  item: WorkspaceDurableItem;
+  sequence: number;
+}
+
+export function mergeDurableItemList(
+  items: WorkspaceDurableItem[],
+  updates: ReadonlyMap<string, DurableItemUpdate>,
+  startedAt: number,
+  workspaceId: string | undefined,
+): WorkspaceDurableItem[] {
+  if (updates.size === 0) return items;
+  const byAddress = new Map(items.map((item) => [itemAddress(item), item]));
+  for (const [key, { item, sequence }] of updates) {
+    if (workspaceId !== undefined && item.workspaceId !== workspaceId) continue;
+    const fromList = byAddress.get(key);
+    const winsOverList = fromList && fromList.revision <= item.revision;
+    const arrivedDuringRead = !fromList && sequence > startedAt;
+    if (!winsOverList && !arrivedDuringRead) continue;
+    if (workspaceId === undefined && item.status !== "pending") byAddress.delete(key);
+    else byAddress.set(key, item);
+  }
+  return [...byAddress.values()];
+}
+
+export function itemAddress(item: Pick<WorkspaceDurableItem, "workspaceId" | "requestId">): string {
+  return JSON.stringify([item.workspaceId, item.requestId]);
+}
+
 export function applyDurableItemRevision(
   items: readonly WorkspaceDurableItem[],
   item: WorkspaceDurableItem,
@@ -55,7 +84,7 @@ export async function listDurableItems(
     if (page.error) throw new Error(page.error);
     for (const item of page.items) {
       if ("workspaceId" in scope && item.workspaceId !== scope.workspaceId) continue;
-      const key = JSON.stringify([item.workspaceId, item.requestId]);
+      const key = itemAddress(item);
       const previous = items.get(key);
       if (!previous || previous.revision <= item.revision) items.set(key, item);
     }

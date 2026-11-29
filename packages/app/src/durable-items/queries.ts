@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from "react";
-import type { QueryClient } from "@tanstack/react-query";
+import { replaceEqualDeep, type QueryClient } from "@tanstack/react-query";
 import type {
   WorkspaceDurableItem,
   WorkspaceDurableItemUpdatedMessage,
@@ -13,8 +13,16 @@ import {
   getHostRuntimeStore,
   useHostRuntimeConnectionStatuses,
   useHosts,
+  type HostRuntimeSnapshot,
 } from "@/runtime/host-runtime";
-import { applyDurableItemRevision, listDurableItems, selectPendingDurableItems } from "./model";
+import {
+  applyDurableItemRevision,
+  itemAddress,
+  listDurableItems,
+  mergeDurableItemList,
+  selectPendingDurableItems,
+  type DurableItemUpdate,
+} from "./model";
 
 const HOST_REFRESH_MS = 15_000;
 // COMPAT(workspaceDurableItemsV1): added in v0.18.0, remove after 2027-06-01 once daemon floor >= v0.18.0.
@@ -31,26 +39,117 @@ export function getOnlineDurableItemsClient(serverId: string) {
   return snapshot?.connectionStatus === "online" ? snapshot.client : null;
 }
 
+type DurableItemSource = Pick<
+  HostRuntimeSnapshot,
+  "client" | "clientGeneration" | "connectionEpoch"
+> | null;
+
+interface HostItemUpdates {
+  source: DurableItemSource;
+  sequence: number;
+  items: Map<string, DurableItemUpdate>;
+}
+
+const updatesByCache = new WeakMap<QueryClient, Map<string, HostItemUpdates>>();
+
+function sameSource(left: DurableItemSource, right: DurableItemSource): boolean {
+  return (
+    left?.client === right?.client &&
+    left?.clientGeneration === right?.clientGeneration &&
+    left?.connectionEpoch === right?.connectionEpoch
+  );
+}
+
+function hostItemUpdates(
+  cache: QueryClient,
+  serverId: string,
+  source: DurableItemSource,
+): HostItemUpdates {
+  const hosts = updatesByCache.get(cache) ?? new Map<string, HostItemUpdates>();
+  updatesByCache.set(cache, hosts);
+  const previous = hosts.get(serverId);
+  if (previous && sameSource(previous.source, source)) return previous;
+  const next: HostItemUpdates = { source, sequence: 0, items: new Map() };
+  hosts.set(serverId, next);
+  return next;
+}
+
+function updateItemLists(cache: QueryClient, serverId: string, item: WorkspaceDurableItem): void {
+  const source = getHostRuntimeStore().getSnapshot(serverId);
+  const updates = hostItemUpdates(cache, serverId, source);
+  const address = itemAddress(item);
+  const previous = updates.items.get(address);
+  if (previous && previous.item.revision >= item.revision) return;
+  updates.items.set(address, { item, sequence: ++updates.sequence });
+  cache.setQueryData<WorkspaceDurableItem[]>(
+    durableItemsQueryKey(serverId),
+    (items) => items && applyDurableItemRevision(items, item, true),
+  );
+  cache.setQueryData<WorkspaceDurableItem[]>(
+    durableItemsQueryKey(serverId, item.workspaceId),
+    (items) => items && applyDurableItemRevision(items, item, false),
+  );
+}
+
 export function applyDurableItemUpdateToCache(
   queryClient: QueryClient,
   serverId: string,
   payload: WorkspaceDurableItemUpdatedMessage["payload"],
 ): void {
-  const keys = [
-    durableItemsQueryKey(serverId),
-    durableItemsQueryKey(serverId, payload.workspaceId),
-  ];
-  keys.forEach((key, index) => {
-    queryClient.setQueryData<WorkspaceDurableItem[]>(key, (previous) =>
-      previous ? applyDurableItemRevision(previous, payload.item, index === 0) : undefined,
-    );
-  });
+  if (payload.workspaceId !== payload.item.workspaceId) return;
+  updateItemLists(queryClient, serverId, payload.item);
   void queryClient.invalidateQueries({
     queryKey: ["topic-header-durable-items", serverId, payload.workspaceId],
   });
 }
 
-function query(serverId: string, enabled: boolean, workspaceId?: string, supportsPush = false) {
+interface DurableRead {
+  serverId: string;
+  items: WorkspaceDurableItem[];
+  updates: HostItemUpdates;
+  startedAt: number;
+  workspaceId: string | undefined;
+}
+
+const reads = new WeakMap<object, DurableRead>();
+
+function mergeAtCommit(previous: unknown, incoming: unknown): unknown {
+  const read = incoming && typeof incoming === "object" ? reads.get(incoming) : undefined;
+  if (!read) return replaceEqualDeep(previous, incoming);
+  const { serverId, items, updates, startedAt, workspaceId } = read;
+  if (!sameSource(updates.source, getHostRuntimeStore().getSnapshot(serverId))) {
+    throw new Error("Host connection changed during the durable item read");
+  }
+  return replaceEqualDeep(
+    previous,
+    mergeDurableItemList(items, updates.items, startedAt, workspaceId),
+  );
+}
+
+async function readDurableItemList(
+  cache: QueryClient,
+  serverId: string,
+  workspaceId: string | undefined,
+  signal: AbortSignal,
+): Promise<WorkspaceDurableItem[]> {
+  const runtime = getHostRuntimeStore();
+  const source = runtime.getSnapshot(serverId);
+  if (source?.connectionStatus !== "online" || !source.client) throw new Error("Host is offline");
+  const updates = hostItemUpdates(cache, serverId, source);
+  const startedAt = updates.sequence;
+  const scope = workspaceId === undefined ? ({ pendingOnly: true } as const) : { workspaceId };
+  const items = await listDurableItems(source.client, scope, signal);
+  // A push can arrive after the list resolves but before React Query commits it.
+  reads.set(items, { serverId, items, updates, startedAt, workspaceId });
+  return items;
+}
+
+export function durableItemsQuery(
+  serverId: string,
+  enabled: boolean,
+  workspaceId?: string,
+  supportsPush = false,
+) {
   return {
     queryKey: durableItemsQueryKey(serverId, workspaceId),
     dataShape: "value" as const,
@@ -60,14 +159,9 @@ function query(serverId: string, enabled: boolean, workspaceId?: string, support
     refetchInterval: enabled && !supportsPush ? HOST_REFRESH_MS : (false as const),
     refetchOnWindowFocus: true,
     retry: false as const,
-    queryFn: ({ signal }: { signal: AbortSignal }) => {
-      const client = getOnlineDurableItemsClient(serverId);
-      if (!client) throw new Error("Host is offline");
-      return listDurableItems(
-        client,
-        workspaceId ? { workspaceId } : { pendingOnly: true },
-        signal,
-      );
+    structuralSharing: mergeAtCommit,
+    queryFn: ({ signal, client }: { signal: AbortSignal; client: QueryClient }) => {
+      return readDurableItemList(client, serverId, workspaceId, signal);
     },
   };
 }
@@ -95,7 +189,7 @@ export function useGlobalDurableItems() {
   const capableHosts = hosts.filter(({ serverId }) => supported.get(serverId));
   const results = useFetchQueries<WorkspaceDurableItem[]>(
     capableHosts.map(({ serverId }) =>
-      query(
+      durableItemsQuery(
         serverId,
         active && statuses.get(serverId) === "online",
         undefined,
@@ -142,7 +236,7 @@ export function useWorkspaceDurableItems(
   const butlerSupported = useHostFeatureMap(serverIds, BUTLER_FEATURE).get(serverId) === true;
   const online = useHostRuntimeConnectionStatuses(serverIds).get(serverId) === "online";
   const enabled = hasSourceAgent && paneActive && appVisible && supported && online;
-  const result = useFetchQuery(query(serverId, enabled, workspaceId, butlerSupported));
+  const result = useFetchQuery(durableItemsQuery(serverId, enabled, workspaceId, butlerSupported));
   useRefreshOnFocus(enabled && paneFocused, () => {
     void result.refetch({ cancelRefetch: false });
   });
@@ -156,16 +250,7 @@ export async function reconcileDurableItemDecision(
   item: WorkspaceDurableItem | null,
 ): Promise<void> {
   const keys = [durableItemsQueryKey(serverId), durableItemsQueryKey(serverId, workspaceId)];
-  if (item) {
-    // An already running list may have started before the decision. Drop it before applying the
-    // authoritative revision so it cannot put a resolved item back in the sidebar.
-    await Promise.all(keys.map((queryKey) => queryClient.cancelQueries({ queryKey, exact: true })));
-    keys.forEach((key, index) => {
-      queryClient.setQueryData<WorkspaceDurableItem[]>(key, (previous) =>
-        previous ? applyDurableItemRevision(previous, item, index === 0) : undefined,
-      );
-    });
-  }
+  if (item?.workspaceId === workspaceId) updateItemLists(queryClient, serverId, item);
   await Promise.all([
     ...keys.map((queryKey) => queryClient.invalidateQueries({ queryKey, exact: true })),
     queryClient.invalidateQueries({

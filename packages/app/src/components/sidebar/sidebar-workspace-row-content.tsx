@@ -1,4 +1,4 @@
-import { memo, useMemo, useCallback, useState, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useCallback, useState, type ReactNode } from "react";
 import { Text, View, type ViewStyle } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { CircleAlert, Folder, FolderGit2, Monitor } from "lucide-react-native";
@@ -29,12 +29,14 @@ import { shouldRenderSyncedStatusLoader } from "@/utils/status-loader";
 import { StatusRing } from "@/components/status-ring";
 import { resolveSidebarWorkspacePrimaryLabel } from "@/components/sidebar/sidebar-workspace-title";
 import { DensityIcon } from "@/components/ui/density-icon";
+import { bySizing, TOUCH_TARGET } from "@/components/ui/control-geometry";
 import { SCRIM_WIDTH, TrailingActionScrim } from "@/components/ui/trailing-action-scrim";
 import {
   ARCHIVE_BUTTON_FOOTPRINT,
   SidebarWorkspaceArchiveButton,
 } from "@/components/sidebar/sidebar-workspace-menu";
 import { useWorkspaceLabelDefinitions } from "@/workspace-labels";
+import { WorkspaceBlockerControl } from "@/workspace-blockers/control";
 
 const needsInputColorMapping = (theme: Theme) => ({
   color: theme.colors.surface0,
@@ -46,22 +48,30 @@ const ThemedCircleAlert = withUnistyles(CircleAlert);
 export function SidebarWorkspaceRowFrame({
   workspace,
   isDragging = false,
+  isLoading = false,
   isEditingTitle = false,
   children,
 }: {
   workspace: SidebarWorkspaceEntry;
   isDragging?: boolean;
+  isLoading?: boolean;
   /** Hover would fade the kebab in over the title being edited and open the hover card. */
   isEditingTitle?: boolean;
   children: (input: {
     isHovered: boolean;
     contextMenuOpen: boolean;
     onContextMenuOpenChange: (open: boolean) => void;
+    onBlockerListOpenChange: (open: boolean) => void;
     hoverHandlers: { onPointerEnter: () => void; onPointerLeave: () => void };
   }) => ReactNode;
 }) {
   const [isHovered, setIsHovered] = useState(false);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
+  const [blockerListOpen, setBlockerListOpen] = useState(false);
+  const hasBlockers = !isLoading && Boolean(workspace.blockers?.length);
+  useEffect(() => {
+    if (!hasBlockers) setBlockerListOpen(false);
+  }, [hasBlockers]);
   const handlePointerEnter = useCallback(() => {
     if (!contextMenuOpen) setIsHovered(true);
   }, [contextMenuOpen]);
@@ -80,15 +90,56 @@ export function SidebarWorkspaceRowFrame({
       workspace={workspace}
       prHint={workspace.prHint}
       isDragging={isDragging}
-      disabled={contextMenuOpen || isEditingTitle}
+      disabled={contextMenuOpen || isEditingTitle || (hasBlockers && blockerListOpen)}
     >
       {children({
         isHovered: isHovered && !contextMenuOpen && !isDragging && !isEditingTitle,
         contextMenuOpen,
         onContextMenuOpenChange: handleContextMenuOpenChange,
+        onBlockerListOpenChange: setBlockerListOpen,
         hoverHandlers,
       })}
     </WorkspaceHoverCard>
+  );
+}
+
+function resolveLeadingStatusBucket(workspace: SidebarWorkspaceEntry): SidebarStateBucket {
+  const { blockers, statusBucket } = workspace;
+  if (blockers?.length) return "needs_input";
+  if (blockers && statusBucket === "needs_input") return "done";
+  return statusBucket;
+}
+
+export function SidebarWorkspaceLeadingAction({
+  workspace,
+  indented = false,
+  active,
+  onOpenChange,
+}: {
+  workspace: SidebarWorkspaceEntry;
+  indented?: boolean;
+  active: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const { blockers, serverId, workspaceId } = workspace;
+  if (!blockers?.length) return null;
+  return (
+    <View
+      style={indented ? styles.indentedBlockerAction : styles.blockerAction}
+      pointerEvents={active ? "auto" : "none"}
+    >
+      <WorkspaceBlockerControl
+        serverId={serverId}
+        workspaceId={workspaceId}
+        blockers={blockers}
+        variant="sidebar"
+        active={active}
+        onOpenChange={onOpenChange}
+      >
+        {/* The row paints the glyph on the existing title rail, below this sibling button. */}
+        {false}
+      </WorkspaceBlockerControl>
+    </View>
   );
 }
 
@@ -146,23 +197,27 @@ export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowConte
     ],
     [isHovered, isCreating],
   );
+  const statusBucket = resolveLeadingStatusBucket(workspace);
+  const hasBlockerAction = !isLoading && Boolean(workspace.blockers?.length);
+  const mainStyle = hasBlockerAction ? styles.workspaceRowMainWithAction : styles.workspaceRowMain;
 
   return (
     <View style={styles.workspaceRowContent}>
-      <View style={styles.workspaceRowMain}>
+      <View style={mainStyle}>
         {leadingProjectName ? (
           <ProjectStatusIndicator
             iconDataUri={leadingProjectIconDataUri}
             displayName={leadingProjectName}
             projectViewKey={workspace.projectViewKey}
-            statusBucket={workspace.statusBucket}
+            statusBucket={statusBucket}
             backdrop={backdrop}
             loading={isLoading}
+            hideStatusLabel={hasBlockerAction}
             testID={`sidebar-row-project-icon-${workspace.workspaceKey}`}
           />
         ) : (
           <WorkspaceStatusIndicator
-            bucket={workspace.statusBucket}
+            bucket={statusBucket}
             workspaceKind={workspace.workspaceKind}
             loading={isLoading}
             reserveIdleSpace={reserveIdleStatusIndicatorSpace}
@@ -503,88 +558,113 @@ export function SidebarWorkspaceTrailingActionOverlay({
 // The status dot centres on the title's first line, so both share its line height.
 const TITLE_LINE_HEIGHT = 20;
 
-const styles = StyleSheet.create((theme) => ({
-  workspaceRowContent: {
-    position: "relative",
-  },
-  workspaceRowMain: {
+const styles = StyleSheet.create((theme) => {
+  const rowPadding = theme.spacing[2];
+  const iconWidth = densityIconBox("md");
+  const leadingAction = {
+    position: "absolute",
+    top: 0,
+    width: bySizing({ touch: TOUCH_TARGET, pointer: iconWidth.md + theme.spacing[1] }),
+    height: bySizing({ touch: TOUCH_TARGET, pointer: TITLE_LINE_HEIGHT + rowPadding * 2 }),
+  } as const;
+  const workspaceRowMain = {
     flexDirection: "row",
     alignItems: "flex-start",
-    gap: theme.spacing[2],
+    gap: rowPadding,
     width: "100%",
-  },
-  workspaceContentColumn: {
-    flex: 1,
-    minWidth: 0,
-  },
-  workspaceTitleRow: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    justifyContent: "space-between",
-    gap: theme.spacing[2],
-  },
-  shortcutBadgeOverlay: {
-    position: "absolute",
-    top: 1,
-    right: 0,
-  },
-  workspaceStatusDot: {
-    position: "relative",
-    width: densityIconBox("md"),
-    height: TITLE_LINE_HEIGHT,
-    borderRadius: theme.borderRadius.full,
-    flexShrink: 0,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  statusDotOverlay: {
-    position: "absolute",
-    right: 0,
-    bottom: 0,
-    width: STATUS_INDICATOR_DOT_SIZE,
-    height: STATUS_INDICATOR_DOT_SIZE,
-    borderRadius: theme.borderRadius.full,
-    borderWidth: 1,
-  },
-  idleStatusDot: {
-    width: STATUS_INDICATOR_FILLED_DOT_SIZE,
-    height: STATUS_INDICATOR_FILLED_DOT_SIZE,
-    borderRadius: theme.borderRadius.full,
-    backgroundColor: theme.colors.foregroundExtraMuted,
-    opacity: 0.3,
-  },
-  // The title owns the first line outright now that the host, change request and CI moved
-  // to the meta row, so it takes the full width the trailing slot leaves behind.
-  workspaceBranchText: {
-    color: theme.colors.foreground,
-    fontSize: theme.fontSize.base,
-    fontWeight: "400",
-    lineHeight: TITLE_LINE_HEIGHT,
-    opacity: 0.76,
-    flex: 1,
-    minWidth: 0,
-  },
-  workspaceTitleEditorSlot: {
-    height: TITLE_LINE_HEIGHT,
-    flex: 1,
-    minWidth: 0,
-  },
-  workspaceBranchTextCreating: {
-    opacity: 0.92,
-  },
-  workspaceBranchTextHovered: {
-    opacity: 1,
-  },
-  statusDotNeedsInput: {
-    backgroundColor: getStatusDotColor({ theme, bucket: "needs_input" }) ?? undefined,
-    borderColor: theme.colors.surface0,
-  },
-  statusDotFailed: {
-    backgroundColor: getStatusDotColor({ theme, bucket: "failed" }) ?? undefined,
-    borderColor: theme.colors.surface0,
-  },
-  statusDotRunning: {
-    backgroundColor: getStatusDotColor({ theme, bucket: "running" }) ?? undefined,
-    borderColor: theme.colors.surface0,
-  },
-}));
+  } as const;
+  // Hold the existing row height and reserve enough horizontal space for the button without
+  // putting the title under it. Group indentation moves the title and the hit region together.
+  return {
+    blockerAction: {
+      ...leadingAction,
+      left: bySizing({ touch: 0, pointer: rowPadding }),
+    },
+    indentedBlockerAction: {
+      ...leadingAction,
+      left: bySizing({ touch: rowPadding, pointer: rowPadding * 2 }),
+    },
+    workspaceRowContent: {
+      position: "relative",
+    },
+    workspaceRowMain,
+    workspaceRowMainWithAction: {
+      ...workspaceRowMain,
+      gap: bySizing({ touch: TOUCH_TARGET - rowPadding - iconWidth.xs, pointer: rowPadding }),
+    },
+    workspaceContentColumn: {
+      flex: 1,
+      minWidth: 0,
+    },
+    workspaceTitleRow: {
+      flexDirection: "row",
+      alignItems: "flex-start",
+      justifyContent: "space-between",
+      gap: theme.spacing[2],
+    },
+    shortcutBadgeOverlay: {
+      position: "absolute",
+      top: 1,
+      right: 0,
+    },
+    workspaceStatusDot: {
+      position: "relative",
+      width: densityIconBox("md"),
+      height: TITLE_LINE_HEIGHT,
+      borderRadius: theme.borderRadius.full,
+      flexShrink: 0,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    statusDotOverlay: {
+      position: "absolute",
+      right: 0,
+      bottom: 0,
+      width: STATUS_INDICATOR_DOT_SIZE,
+      height: STATUS_INDICATOR_DOT_SIZE,
+      borderRadius: theme.borderRadius.full,
+      borderWidth: 1,
+    },
+    idleStatusDot: {
+      width: STATUS_INDICATOR_FILLED_DOT_SIZE,
+      height: STATUS_INDICATOR_FILLED_DOT_SIZE,
+      borderRadius: theme.borderRadius.full,
+      backgroundColor: theme.colors.foregroundExtraMuted,
+      opacity: 0.3,
+    },
+    // The title owns the first line outright now that the host, change request and CI moved
+    // to the meta row, so it takes the full width the trailing slot leaves behind.
+    workspaceBranchText: {
+      color: theme.colors.foreground,
+      fontSize: theme.fontSize.base,
+      fontWeight: "400",
+      lineHeight: TITLE_LINE_HEIGHT,
+      opacity: 0.76,
+      flex: 1,
+      minWidth: 0,
+    },
+    workspaceTitleEditorSlot: {
+      height: TITLE_LINE_HEIGHT,
+      flex: 1,
+      minWidth: 0,
+    },
+    workspaceBranchTextCreating: {
+      opacity: 0.92,
+    },
+    workspaceBranchTextHovered: {
+      opacity: 1,
+    },
+    statusDotNeedsInput: {
+      backgroundColor: getStatusDotColor({ theme, bucket: "needs_input" }) ?? undefined,
+      borderColor: theme.colors.surface0,
+    },
+    statusDotFailed: {
+      backgroundColor: getStatusDotColor({ theme, bucket: "failed" }) ?? undefined,
+      borderColor: theme.colors.surface0,
+    },
+    statusDotRunning: {
+      backgroundColor: getStatusDotColor({ theme, bucket: "running" }) ?? undefined,
+      borderColor: theme.colors.surface0,
+    },
+  };
+});

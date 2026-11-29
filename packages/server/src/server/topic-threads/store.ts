@@ -39,7 +39,14 @@ type Followup = Pick<
   };
 export type TopicReportInput = Pick<
   TopicThreadEntry,
-  "workspaceId" | "mainAgentId" | "topicKey" | "taskId" | "rootMessageId" | "text" | "authorTitle"
+  | "workspaceId"
+  | "mainAgentId"
+  | "topicKey"
+  | "taskId"
+  | "rootMessageId"
+  | "text"
+  | "authorTitle"
+  | "blockerCategory"
 > &
   Required<Pick<TopicThreadEntry, "authorAgentId" | "sourceMessageId" | "reportStatus">> & {
     routedAgentId?: string;
@@ -68,6 +75,20 @@ interface TopicThreadSnapshot {
 interface EntryWrite {
   entry: TopicThreadEntry;
   changed: boolean;
+}
+
+type CompletedEntryInput = Followup &
+  Pick<
+    TopicThreadEntry,
+    "role" | "reportStatus" | "blockerCategory" | "authorAgentId" | "authorTitle"
+  >;
+
+function completedReportCategory(
+  entry: Pick<TopicThreadEntry, "origin" | "reportStatus" | "blockerCategory">,
+) {
+  return entry.origin === "subagent_report" && entry.reportStatus === "blocked"
+    ? entry.blockerCategory
+    : undefined;
 }
 
 const decisionInputSchema = WorkspaceTopicDecideRequestSchema.omit({ type: true, requestId: true });
@@ -148,6 +169,7 @@ const deliverySchema = z.object({
 });
 export type TopicDelivery = z.infer<typeof deliverySchema>;
 const storedEntrySchema = TopicThreadEntrySchema.extend({
+  taskRedlineProof: z.string().optional(),
   handoffPending: z.boolean().optional(),
   followupSuppressed: z.boolean().optional(),
   delivery: deliverySchema.optional(),
@@ -302,6 +324,7 @@ function couldHaveHandedOff(entry: StoredEntry) {
 }
 
 function publicEntry({
+  taskRedlineProof: _redlineProof,
   handoffPending: _,
   followupSuppressed: _suppressed,
   delivery: _delivery,
@@ -664,13 +687,41 @@ export class TopicThreadStore {
     });
   }
 
-  appendReportEntry(input: TopicReportInput): Promise<EntryWrite> {
-    return this.appendCompleted({
-      ...input,
-      routedAgentId: input.routedAgentId ?? input.authorAgentId,
-      role: "agent_reply",
-      origin: "subagent_report",
-    });
+  appendReportEntry(
+    input: TopicReportInput,
+    assertCurrent?: () => void,
+    taskRedlineProof?: string,
+  ): Promise<EntryWrite> {
+    return this.appendCompleted(
+      {
+        ...input,
+        routedAgentId: input.routedAgentId ?? input.authorAgentId,
+        role: "agent_reply",
+        origin: "subagent_report",
+      },
+      assertCurrent,
+      false,
+      taskRedlineProof,
+    );
+  }
+
+  hasTaskRedlineProof(
+    scope: ThreadScope & { taskId: string; sourceMessageId: string; authorAgentId: string },
+    proof: string,
+  ): Promise<boolean> {
+    return this.run(scope.workspaceId, ({ entries }) =>
+      entries.some(
+        (entry) =>
+          sameThreadScope(entry, scope) &&
+          entry.topicKey === "task:" + scope.taskId &&
+          entry.taskId === scope.taskId &&
+          entry.sourceMessageId === scope.sourceMessageId &&
+          entry.authorAgentId === scope.authorAgentId &&
+          entry.origin === "subagent_report" &&
+          entry.reportStatus === "blocked" &&
+          entry.taskRedlineProof === proof,
+      ),
+    );
   }
 
   enrichReportEntry(
@@ -704,10 +755,10 @@ export class TopicThreadStore {
   }
 
   private appendCompleted(
-    input: Followup &
-      Pick<TopicThreadEntry, "role" | "reportStatus" | "authorAgentId" | "authorTitle">,
+    input: CompletedEntryInput,
     assertCurrent?: () => void,
     superseded = false,
+    taskRedlineProof?: string,
   ): Promise<EntryWrite & { followupSuppressed?: boolean }> {
     return this.run(input.workspaceId, async (data, file) => {
       checkTopicAddress(input);
@@ -726,53 +777,111 @@ export class TopicThreadStore {
             : entry.role !== "agent_reply"),
       );
       if (previous) {
-        if (superseded && previous.role === "user_followup") {
-          requireMatchingFollowup(previous, input);
-          if (
-            previous.taskId !== input.taskId ||
-            previous.rootMessageId !== input.rootMessageId ||
-            previous.decision !== input.decision ||
-            previous.durableItemRequestId !== input.durableItemRequestId
-          )
-            throw new Error("This follow-up belongs to a different topic decision.");
-          const unchanged = {
-            entry: publicEntry(previous),
-            changed: false,
-            followupSuppressed: previous.followupSuppressed,
-          };
-          if (previous.status === "completed" || activeEntries.has(`${file}:${previous.entryId}`))
-            return unchanged;
-          if (previous.status === "error" && !previous.retryable) return unchanged;
-          // A durable handoff marker precedes provider submission. A legacy entry
-          // without a marker cannot prove that it was never submitted.
-          const followupSuppressed =
-            previous.retryable === true ||
-            (previous.status === "queued" && previous.handoffPending === false);
-          Object.assign(previous, {
-            followupSuppressed,
-            status: "error",
-            retryable: false,
-            handoffPending: undefined,
-            updatedAt: new Date().toISOString(),
-          });
-          assertCurrent?.();
-          await writeJsonFileAtomic(file, data, undefined, assertCurrent);
-          return { entry: publicEntry(previous), changed: true, followupSuppressed };
-        }
+        if (superseded && previous.role === "user_followup")
+          return this.suppressSupersededFollowup({ previous, input, data, file, assertCurrent });
         if (
           previous.role !== input.role ||
           previous.origin !== input.origin ||
           previous.topicKey !== input.topicKey
         )
           throw new Error("This message ID is already used by another topic entry.");
+        assertCurrent?.();
+        if (taskRedlineProof && previous.taskRedlineProof !== taskRedlineProof)
+          return this.upgradeTaskRedlineReport({
+            previous,
+            input,
+            data,
+            file,
+            taskRedlineProof,
+            assertCurrent,
+          });
         return { entry: publicEntry(previous), changed: false };
       }
-      const entry = this.newEntry(data, input, "completed");
-      data.entries.push(entry);
+      const blockerCategory = completedReportCategory(input);
+      const category = blockerCategory === undefined ? {} : { blockerCategory };
+      const entry = this.newEntry(data, { ...input, ...category }, "completed");
+      if (taskRedlineProof) data.entries.push({ ...entry, taskRedlineProof });
+      else data.entries.push(entry);
       assertCurrent?.();
       await writeJsonFileAtomic(file, data, undefined, assertCurrent);
       return { entry, changed: true };
     });
+  }
+
+  private async upgradeTaskRedlineReport({
+    previous,
+    input,
+    data,
+    file,
+    taskRedlineProof,
+    assertCurrent,
+  }: {
+    previous: StoredEntry;
+    input: CompletedEntryInput;
+    data: TopicFile;
+    file: string;
+    taskRedlineProof: string;
+    assertCurrent?: () => void;
+  }): Promise<EntryWrite> {
+    if (
+      previous.taskRedlineProof ||
+      previous.taskId !== input.taskId ||
+      previous.authorAgentId !== input.authorAgentId ||
+      previous.reportStatus !== "blocked" ||
+      previous.text !== input.text
+    )
+      throw new Error("The stored topic report does not match this redline report.");
+    previous.taskRedlineProof = taskRedlineProof;
+    const blockerCategory = completedReportCategory(input);
+    if (blockerCategory !== undefined) previous.blockerCategory = blockerCategory;
+    await writeJsonFileAtomic(file, data, undefined, assertCurrent);
+    return { entry: publicEntry(previous), changed: true };
+  }
+
+  private async suppressSupersededFollowup({
+    previous,
+    input,
+    data,
+    file,
+    assertCurrent,
+  }: {
+    previous: StoredEntry;
+    input: CompletedEntryInput;
+    data: TopicFile;
+    file: string;
+    assertCurrent?: () => void;
+  }): Promise<EntryWrite & { followupSuppressed?: boolean }> {
+    requireMatchingFollowup(previous, input);
+    if (
+      previous.taskId !== input.taskId ||
+      previous.rootMessageId !== input.rootMessageId ||
+      previous.decision !== input.decision ||
+      previous.durableItemRequestId !== input.durableItemRequestId
+    )
+      throw new Error("This follow-up belongs to a different topic decision.");
+    const unchanged = {
+      entry: publicEntry(previous),
+      changed: false,
+      followupSuppressed: previous.followupSuppressed,
+    };
+    if (previous.status === "completed" || activeEntries.has(`${file}:${previous.entryId}`))
+      return unchanged;
+    if (previous.status === "error" && !previous.retryable) return unchanged;
+    // A durable handoff marker precedes provider submission. A legacy entry
+    // without a marker cannot prove that it was never submitted.
+    const followupSuppressed =
+      previous.retryable === true ||
+      (previous.status === "queued" && previous.handoffPending === false);
+    Object.assign(previous, {
+      followupSuppressed,
+      status: "error",
+      retryable: false,
+      handoffPending: undefined,
+      updatedAt: new Date().toISOString(),
+    });
+    assertCurrent?.();
+    await writeJsonFileAtomic(file, data, undefined, assertCurrent);
+    return { entry: publicEntry(previous), changed: true, followupSuppressed };
   }
 
   getDecision(
@@ -829,13 +938,20 @@ export class TopicThreadStore {
 
   private newEntry(
     { entries }: TopicFile,
-    input: Followup &
-      Pick<TopicThreadEntry, "role" | "attributedFromTopicKey" | "imageAttachments">,
+    {
+      blockerCategory,
+      ...input
+    }: Followup &
+      Pick<
+        TopicThreadEntry,
+        "role" | "attributedFromTopicKey" | "imageAttachments" | "blockerCategory"
+      >,
     status: "queued" | "completed",
     timestamp = new Date().toISOString(),
   ): TopicThreadEntry {
     return TopicThreadEntrySchema.parse({
       ...input,
+      ...(blockerCategory === undefined ? {} : { blockerCategory }),
       entryId: randomUUID(),
       status,
       seq: (entries.at(-1)?.seq ?? 0) + 1,

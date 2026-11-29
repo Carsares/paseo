@@ -79,6 +79,10 @@ import {
   WorkspaceAutopilotStatus,
 } from "@/panels/main-control-autopilot";
 import { WorkspaceAutopilotAuthorization } from "./workspace-autopilot-authorization";
+import {
+  WorkspaceBlockerTarget,
+  WorkspaceHeaderBlockers,
+} from "@/workspace-blockers/workspace-target";
 import type { WorkspaceNavigationOwner } from "@/stores/navigation-active-workspace-store";
 import {
   CompactWorkspaceHeader,
@@ -4127,10 +4131,21 @@ function WorkspaceScreenContent({
     [normalizedServerId, normalizedWorkspaceId],
   );
   const compactWorkspaceStatus = useMemo(() => <WorkspaceAutopilotStatus compact />, []);
+  const headerBlockers = useMemo(() => {
+    if (!isRouteFocused) return null;
+    return (
+      <WorkspaceHeaderBlockers
+        serverId={normalizedServerId}
+        workspaceId={normalizedWorkspaceId}
+        active
+      />
+    );
+  }, [isRouteFocused, normalizedServerId, normalizedWorkspaceId]);
   const desktopWorkspaceActions = useMemo(
     () => (
       <View style={styles.headerRight}>
         <WorkspaceAutopilotStatus />
+        {headerBlockers}
         {headerDirectActions}
         <WorkspaceHeaderMenuDesktop
           {...headerMenuActions}
@@ -4143,6 +4158,7 @@ function WorkspaceScreenContent({
     [
       compactHeaderScripts,
       explorerControls.headerAction,
+      headerBlockers,
       headerDirectActions,
       headerMenuActions,
       menuPluginScope,
@@ -4293,6 +4309,7 @@ function WorkspaceScreenContent({
               onExitFocusMode={isFocusModeEnabled ? toggleFocusMode : undefined}
               normalizedServerId={normalizedServerId}
               normalizedWorkspaceId={normalizedWorkspaceId}
+              active={isRouteFocused}
               scripts={compactHeaderScripts}
               showCreateBrowserTab={showCreateBrowserTab}
               createTerminalDisabled={createTerminalDisabled}
@@ -4765,6 +4782,13 @@ function WorkspaceScreenContent({
       >
         {renderedWorkspaceScreen}
         {authorizationList}
+        <WorkspaceBlockerTarget
+          serverId={normalizedServerId}
+          workspaceId={normalizedWorkspaceId}
+          active={isRouteFocused}
+          navigationFocus={navigationFocus}
+          topicMainAgentId={topicViewMainAgentId}
+        />
       </WorkspaceAutopilotProvider>
     </WorkspaceShellProviders>
   );

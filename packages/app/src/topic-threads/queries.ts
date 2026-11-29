@@ -17,7 +17,8 @@ import { useMemo } from "react";
 import { useRetainedPanelActive } from "@/components/retained-panel";
 import {
   applySingleWorkspaceTaskToCache,
-  workspaceTasksQueryPrefix,
+  isCurrentWorkspaceTaskSource,
+  workspaceTasksQueryKey,
 } from "@/composer/workspace-task-ledger/query";
 import { useFetchQuery, useReplicaQuery } from "@/data/query";
 import { applyDurableItemUpdateToCache } from "@/durable-items/queries";
@@ -480,29 +481,26 @@ export async function replyToWorkspaceTopic(input: {
 
 function applyDurableDecisionTask(
   queryClient: QueryClient,
-  serverId: string,
-  workspaceId: string,
+  queryKey: ReturnType<typeof workspaceTasksQueryKey>,
   task: WorkspaceTaskSummary,
 ) {
-  queryClient.setQueriesData<WorkspaceTaskSummary[]>(
-    { queryKey: workspaceTasksQueryPrefix(serverId, workspaceId) },
-    (previous = []) => {
-      const existing = previous.find((current) => current.taskId === task.taskId);
-      if (!existing) return [...previous, task];
-      const existingUpdatedAt = Date.parse(existing.updatedAt);
-      const responseUpdatedAt = Date.parse(task.updatedAt);
-      // An approval may finish after a task update with a newer blocking question arrives.
-      if (
-        existingUpdatedAt > responseUpdatedAt ||
-        (existingUpdatedAt === responseUpdatedAt &&
-          existing.blockingQuestionGeneration &&
-          existing.blockingQuestionGeneration !== task.blockingQuestionGeneration)
-      ) {
-        return previous;
-      }
-      return previous.map((current) => (current === existing ? task : current));
-    },
-  );
+  queryClient.setQueriesData<WorkspaceTaskSummary[]>({ queryKey, exact: true }, (previous) => {
+    if (previous === undefined) return undefined;
+    const existing = previous.find((current) => current.taskId === task.taskId);
+    if (!existing) return [...previous, task];
+    const existingUpdatedAt = Date.parse(existing.updatedAt);
+    const responseUpdatedAt = Date.parse(task.updatedAt);
+    // An approval may finish after a task update with a newer blocking question arrives.
+    if (
+      existingUpdatedAt > responseUpdatedAt ||
+      (existingUpdatedAt === responseUpdatedAt &&
+        existing.blockingQuestionGeneration &&
+        existing.blockingQuestionGeneration !== task.blockingQuestionGeneration)
+    ) {
+      return previous;
+    }
+    return previous.map((current) => (current === existing ? task : current));
+  });
 }
 
 export async function decideWorkspaceTopicOnHost(input: {
@@ -522,8 +520,9 @@ export async function decideWorkspaceTopicOnHost(input: {
   note?: string;
   dispatchFollowup?: boolean;
 }): Promise<WorkspaceTopicDecideResponse["payload"]> {
-  const client = getOnlineThreadClient(input.serverId);
-  if (!client) throw new Error("Host is offline");
+  const source = getHostRuntimeStore().getSnapshot(input.serverId);
+  if (source?.connectionStatus !== "online" || !source.client) throw new Error("Host is offline");
+  const client = source.client;
   const trimmedNote = input.note?.trim();
   const response = await client.decideWorkspaceTopic({
     workspaceId: input.workspaceId,
@@ -549,12 +548,21 @@ export async function decideWorkspaceTopicOnHost(input: {
       item: response.durableItem,
     });
   }
-  if (response.task) {
+  if (response.task && isCurrentWorkspaceTaskSource(input.serverId, source)) {
     const applyTask =
       input.resolutionKind === "durable_item"
         ? applyDurableDecisionTask
         : applySingleWorkspaceTaskToCache;
-    applyTask(input.queryClient, input.serverId, input.workspaceId, response.task);
+    applyTask(
+      input.queryClient,
+      workspaceTasksQueryKey(
+        input.serverId,
+        input.workspaceId,
+        source.clientGeneration,
+        source.connectionEpoch,
+      ),
+      response.task,
+    );
   }
   if (response.entry) {
     applyTopicThreadEntryToCache(input.queryClient, input.serverId, {

@@ -6085,6 +6085,30 @@ describe("workspace task ledger", () => {
     await expect(result).resolves.toEqual(tasks);
   });
 
+  test("requires a separate host capability for both blocker dispositions", async () => {
+    const { client, mock } = await connect({
+      workspaceTaskLedger: true,
+      workspaceDurableItemsV1: true,
+    });
+    expect(client.supportsWorkspaceBlockerDispositions()).toBe(false);
+    await expect(
+      client.dismissWorkspaceDurableItem({
+        workspaceId: "workspace-1",
+        durableItemRequestId: "item-1",
+        expectedRevision: 0,
+      }),
+    ).rejects.toThrow("Update the host");
+    await expect(
+      client.setWorkspaceTaskStatus({
+        workspaceId: "workspace-1",
+        taskId: "task-1",
+        status: "canceled",
+        expectedUpdatedAt: "2026-11-24T00:00:00.000Z",
+      }),
+    ).rejects.toThrow("Update the host");
+    expect(mock.sent).toHaveLength(0);
+  });
+
   test("throws the error from the correlated workspace reply", async () => {
     const { client, mock } = await connect({ workspaceTaskLedger: true });
     const result = client.listWorkspaceTasks("workspace-1");

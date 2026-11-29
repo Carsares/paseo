@@ -82,6 +82,9 @@ export function buildMainControlPlaybookGuidance(): string[] {
 const REVIEW_ROUND_LIMIT =
   "Cap the review or review-and-fix stage at two rounds total. Never start a third round. After round two, stop immediately and report any unresolved issues to Main Control.";
 
+const BLOCKED_REPORT_GUIDANCE =
+  'Use report_to_parent with status "blocked" when work cannot continue. Set blockerCategory to "technical" for an implementation or execution blocker, "clarification" for a missing requirement or decision, or "redline" when a safety rule or authorization boundary requires stopping. Include the blocker and the action or decision needed in the summary.';
+
 const MANDATORY_CHECKS = [
   "UI changes must meet the header and sidebar budgets in docs/design.md. The workspace header allows at most two rows and 72px on desktop and at most one row by default on phones. Allow zero net new persistent horizontal bars and no persistent middle sidebar. Each new header or sidebar control needs a named existing entry point that it replaces or uses.",
   "For workspace or topic changes, verify compatibility with legacy Main Control workspaces without a topic.",
@@ -108,6 +111,7 @@ export function buildLeadPlaybookContract(params: {
         'Reuse a warm idle same-workspace specialist or child with matching scope and clean context when appropriate; otherwise call create_agent with notifyOnFinish: true (omit parentReporting: "explicit" on Level-2). Follow any model and thinking-tier guidance from your parent prompt.',
         "Enforce strict role isolation: an implementer must never review its own changes. After dispatching each Level-2 wave, end your turn immediately and wait passively for completion notifications without polling.",
         REVIEW_ROUND_LIMIT,
+        BLOCKED_REPORT_GUIDANCE,
         commitPolicy === "scoped_only"
           ? "After cross-track blind review and targeted verification pass, commit only this batch's owned files with git commit --only -- <owned files> without touching unrelated workspace edits, and archive temporary Level-2 subagents that have no open client tabs."
           : "After cross-track blind review and targeted verification pass, leave verified edits uncommitted in the working tree (do not run git commit or git push), and archive temporary Level-2 subagents that have no open client tabs.",
@@ -119,6 +123,7 @@ export function buildLeadPlaybookContract(params: {
         ...MANDATORY_CHECKS,
         "Coordinate iterative, role-isolated code review and repair across the requested scope (or full branch diff against the base branch when unspecified) within this single Level-1 lead session.",
         REVIEW_ROUND_LIMIT,
+        BLOCKED_REPORT_GUIDANCE,
         "Partition review slices proportionally to diff size (1-3 slices by default, at most 5 for very large diffs) and pin shared baseline invariants at the top of Level-2 prompts. If a second round is needed, reuse read-only slice reviewers and same-scope fix or verification agents and skip unchanged, uncoupled slices. Spawn a fresh independent arbiter each round to falsify findings against source code, and never let a fixer act as reviewer or arbiter.",
         'Dispatch Level-2 subagents with notifyOnFinish: true (omit parentReporting: "explicit"), cap concurrent repair at 2-3 fix tracks plus 1 cross-track verification track, and end your turn immediately after each dispatch to wait passively for notifications without polling.',
         commitPolicy === "scoped_only"
@@ -133,6 +138,7 @@ export function buildLeadPlaybookContract(params: {
         ...MANDATORY_CHECKS,
         'Define must-preserve behavior and blocking-defect criteria first, partition the diff proportionally (1-3 slices by default, at most 5 for very large diffs), dispatch parallel read-only Level-2 slice reviewers via create_agent with notifyOnFinish: true (omit parentReporting: "explicit"), and end your turn immediately to wait passively for notifications without polling.',
         "Spawn a fresh independent read-only arbiter to verify candidate findings directly against source code and filter out false positives, archive temporary Level-2 subagents without open client tabs, then report confirmed blocking defects, impact, file/symbol evidence, and minimal repair recommendations.",
+        BLOCKED_REPORT_GUIDANCE,
       ];
   }
 }

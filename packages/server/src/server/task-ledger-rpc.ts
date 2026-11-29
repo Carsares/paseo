@@ -8,10 +8,19 @@ import type {
 import { compareTaskEvents, type TaskEvent } from "./agent/task-ledger/events.js";
 import type { WorkspaceTask, WorkspaceTaskLedgerStore } from "./agent/task-ledger/index.js";
 import { computeWorkspaceTaskFileConflicts } from "./agent/task-ledger/touched-files.js";
+import { TopicDecisionError } from "./topic-threads/reply-router.js";
 import type { WorkspaceRegistry } from "./workspace-registry.js";
 
 type ListRequest = Extract<SessionInboundMessage, { type: "workspace.tasks.list.request" }>;
 type ListResponse = Extract<SessionOutboundMessage, { type: "workspace.tasks.list.response" }>;
+type SetStatusRequest = Extract<
+  SessionInboundMessage,
+  { type: "workspace.tasks.set_status.request" }
+>;
+type SetStatusResponse = Extract<
+  SessionOutboundMessage,
+  { type: "workspace.tasks.set_status.response" }
+>;
 
 function summarizeEvent({ agentId, kind, at, lifecycle }: TaskEvent) {
   return { agentId, kind, at, lifecycle };
@@ -94,5 +103,49 @@ export async function listWorkspaceTaskSummaries(
       "Failed to read workspace task ledger",
     );
     return reply([], "Could not read the workspace task ledger");
+  }
+}
+
+export async function setWorkspaceTaskStatus(
+  request: SetStatusRequest,
+  {
+    workspaceRegistry,
+    taskLedger,
+    logger,
+    assertCurrent,
+  }: {
+    workspaceRegistry: Pick<WorkspaceRegistry, "get">;
+    taskLedger: Pick<WorkspaceTaskLedgerStore, "setBlockingTaskStatus">;
+    logger: Pick<Logger, "warn">;
+    assertCurrent: () => void;
+  },
+): Promise<SetStatusResponse> {
+  const { requestId, workspaceId, taskId } = request;
+  const reply = (
+    task: WorkspaceTaskSummary | null,
+    error: string | null,
+    errorCode?: SetStatusResponse["payload"]["errorCode"],
+  ): SetStatusResponse => ({
+    type: "workspace.tasks.set_status.response",
+    payload: { requestId, workspaceId, taskId, task, error, ...(errorCode ? { errorCode } : {}) },
+  });
+  try {
+    assertCurrent();
+    const workspace = await workspaceRegistry.get(workspaceId);
+    assertCurrent();
+    if (workspace?.workspaceId !== workspaceId || workspace.archivedAt || workspace.background)
+      return reply(null, "Workspace not found.", "not_found");
+    const result = await taskLedger.setBlockingTaskStatus(workspaceId, request, assertCurrent);
+    if (result.status === "not_found") return reply(null, "Task not found.", "not_found");
+    const task = taskSummary(result.task);
+    if (result.status === "stale_task")
+      return reply(task, "This task changed. Refresh it before trying again.", "stale_task");
+    if (result.status === "ineligible")
+      return reply(task, "This task no longer requires a disposition.", "ineligible");
+    return reply(task, null);
+  } catch (error) {
+    if (error instanceof TopicDecisionError) return reply(null, error.message, "access_denied");
+    logger.warn({ workspaceId, err: error }, "Failed to set workspace task status");
+    return reply(null, "Could not update the workspace task.", "write_failed");
   }
 }

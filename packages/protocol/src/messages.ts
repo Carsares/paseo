@@ -14,6 +14,7 @@ export {
 } from "./main-control-auxiliary-model.js";
 import {
   AgentMessageSchema,
+  AgentReportBlockerCategorySchema,
   AgentReportStatusSchema,
   AgentReportSummarySchema,
 } from "./agent-message.js";
@@ -1271,10 +1272,23 @@ export const WorkspaceDurableItemDecideRequestSchema = z.object({
   requestId: z.string(),
 });
 
+export const WorkspaceDurableItemDismissRequestSchema =
+  WorkspaceDurableItemDecideRequestSchema.omit({
+    decision: true,
+    note: true,
+  }).extend({ type: z.literal("workspace.durable_item.dismiss.request") });
+
 export const WorkspaceTasksListRequestSchema = z.object({
   type: z.literal("workspace.tasks.list.request"),
   workspaceId: z.string().min(1),
   requestId: z.string(),
+});
+
+export const WorkspaceTasksSetStatusRequestSchema = WorkspaceTasksListRequestSchema.extend({
+  type: z.literal("workspace.tasks.set_status.request"),
+  taskId: z.string().min(1),
+  expectedUpdatedAt: z.iso.datetime(),
+  status: z.enum(["deferred", "canceled"]),
 });
 
 export const WorkspaceDeferralSetRequestSchema = z.object({
@@ -2784,6 +2798,7 @@ export const AgentFinishReportSchema = z.object({
   title: z.string(),
   event: z.enum(["finished", "errored", "permission-required", "closed"]),
   parentReportStatus: AgentReportStatusSchema.optional(),
+  blockerCategory: AgentReportBlockerCategorySchema.optional(),
   escalateToParent: z.boolean().optional(),
   reportedAt: z.iso.datetime().optional(),
 });
@@ -2847,7 +2862,11 @@ export const AgentConfirmFinishReportResponseSchema = z.object({
     reportId: z.string().min(1),
     accepted: z.boolean(),
     confirmedReport: z
-      .object({ fingerprint: z.string(), reportedAt: z.iso.datetime().optional() })
+      .object({
+        fingerprint: z.string(),
+        reportedAt: z.iso.datetime().optional(),
+        blockerCategory: AgentReportBlockerCategorySchema.optional(),
+      })
       .optional(),
     error: z.string().nullable(),
   }),
@@ -3153,6 +3172,9 @@ export const WorkspaceDurableItemSchema = z.discriminatedUnion("status", [
   WorkspaceDurableItemBaseSchema.extend({
     status: z.literal("expired"),
     expiredAt: z.string(),
+    resolutionReason: z
+      .enum(["task_completed", "task_canceled", "task_deferred", "superseded", "dismissed"])
+      .optional(),
   }),
 ]);
 
@@ -3170,6 +3192,15 @@ export const WorkspaceDurableItemDecideResponseSchema = z.object({
     workspaceId: z.string(),
     durableItemRequestId: z.string(),
     item: WorkspaceDurableItemSchema.nullable(),
+  }),
+});
+
+export const WorkspaceDurableItemDismissResponseSchema = z.object({
+  type: z.literal("workspace.durable_item.dismiss.response"),
+  payload: WorkspaceDurableItemDecideResponseSchema.shape.payload.extend({
+    errorCode: z
+      .enum(["stale_item", "not_found", "ineligible", "access_denied", "write_failed"])
+      .optional(),
   }),
 });
 
@@ -3243,6 +3274,18 @@ export const WorkspaceTasksListResponseSchema = z.object({
   }),
 });
 
+export const WorkspaceTasksSetStatusResponseSchema = z.object({
+  type: z.literal("workspace.tasks.set_status.response"),
+  payload: WorkbenchResponsePayloadSchema.extend({
+    workspaceId: z.string().min(1),
+    taskId: z.string().min(1),
+    task: WorkspaceTaskSummarySchema.nullable(),
+    errorCode: z
+      .enum(["stale_task", "not_found", "ineligible", "access_denied", "write_failed"])
+      .optional(),
+  }),
+});
+
 export const TopicReplyRouteModeSchema = z.enum(["auto", "lead", "main"]);
 export type TopicReplyRouteMode = z.infer<typeof TopicReplyRouteModeSchema>;
 
@@ -3275,6 +3318,7 @@ export const TopicThreadEntrySchema = z.object({
   updatedAt: z.iso.datetime(),
   origin: TopicThreadEntryOriginSchema.optional(),
   reportStatus: AgentReportStatusSchema.optional(),
+  blockerCategory: AgentReportBlockerCategorySchema.optional(),
   reportSummary: AgentReportSummarySchema.optional(),
   attributedFromTopicKey: z.string().min(1).optional(),
   durableItemRequestId: z.string().min(1).optional(),
@@ -3457,6 +3501,7 @@ export const WorkspaceTasksUpdatedMessageSchema = z.object({
   payload: z.object({
     workspaceId: z.string().min(1),
     tasks: z.array(WorkspaceTaskSummarySchema),
+    subscriptionId: z.string().optional(),
   }),
 });
 export type WorkspaceTasksUpdatedMessage = z.infer<typeof WorkspaceTasksUpdatedMessageSchema>;
@@ -3466,6 +3511,7 @@ export const WorkspaceDurableItemUpdatedMessageSchema = z.object({
   payload: z.object({
     workspaceId: z.string().min(1),
     item: WorkspaceDurableItemSchema,
+    subscriptionId: z.string().optional(),
   }),
 });
 export type WorkspaceDurableItemUpdatedMessage = z.infer<
@@ -5282,6 +5328,7 @@ export const SessionEventsSetSubscriptionRequestSchema = z.object({
   requestId: z.string(),
   events: z.array(SessionEventSubscriptionSchema),
   notifications: z.boolean().optional(),
+  workspaceBlockers: z.boolean().optional(),
 });
 export const SessionEventsSetSubscriptionResponseSchema = z.object({
   type: z.literal("session.events.set_subscription.response"),
@@ -5352,7 +5399,9 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceTopicUpdateRequestSchema,
   WorkspaceDurableItemListRequestSchema,
   WorkspaceDurableItemDecideRequestSchema,
+  WorkspaceDurableItemDismissRequestSchema,
   WorkspaceTasksListRequestSchema,
+  WorkspaceTasksSetStatusRequestSchema,
   WorkspaceTopicReplyRequestSchema,
   WorkspaceTopicDecideRequestSchema,
   ...workspaceTopicControlRequests,
@@ -5970,6 +6019,7 @@ export const ServerInfoStatusPayloadSchema = z
         topicPromptRetryV1: z.boolean().optional(),
         // COMPAT(workspaceDurableItemsV1): added in v0.18.0, remove gate after 2027-06-01 once daemon floor >= v0.18.0.
         workspaceDurableItemsV1: z.boolean().optional(),
+        workspaceBlockerDispositions: z.boolean().optional(),
         // COMPAT(workspaceTopicThreads): added in v0.18.0, remove gate after 2027-06-01.
         workspaceTopicThreads: z.boolean().optional(),
         // COMPAT(workspaceTopicControlV1): added in v0.18.0, remove gate after 2027-06-01.
@@ -10338,8 +10388,10 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceTopicUpdateResponseSchema,
   WorkspaceDurableItemListResponseSchema,
   WorkspaceDurableItemDecideResponseSchema,
+  WorkspaceDurableItemDismissResponseSchema,
   WorkspaceDurableItemUpdatedMessageSchema,
   WorkspaceTasksListResponseSchema,
+  WorkspaceTasksSetStatusResponseSchema,
   WorkspaceTasksUpdatedMessageSchema,
   WorkspaceTopicReplyResponseSchema,
   WorkspaceTopicDecideResponseSchema,

@@ -123,6 +123,46 @@ it("projects the daemon-owned active turn identity", () => {
   });
 });
 
+it.each(["permission", "finished", "error"] as const)(
+  "projects legacy %s attention on closed and stored snapshots",
+  (attentionReason) => {
+    const attentionTimestamp = new Date("2025-01-01T01:00:00.000Z");
+    const agent = createManagedAgent({
+      lifecycle: "closed",
+      attention: { requiresAttention: true, attentionReason, attentionTimestamp },
+    });
+    const expected =
+      attentionReason === "permission"
+        ? { requiresAttention: false, attentionReason: null, attentionTimestamp: null }
+        : {
+            requiresAttention: true,
+            attentionReason,
+            attentionTimestamp: attentionTimestamp.toISOString(),
+          };
+    const archivedAt = "2025-01-01T02:00:00.000Z";
+    const record = toStoredAgentRecord(agent);
+    expect(record).toMatchObject(expected);
+    expect(toAgentPayload(agent, { archivedAt })).toMatchObject({
+      ...expected,
+      archivedAt,
+      pendingPermissions: [],
+    });
+    expect(
+      buildStoredAgentPayload(
+        {
+          ...record,
+          archivedAt,
+          requiresAttention: true,
+          attentionReason,
+          attentionTimestamp: attentionTimestamp.toISOString(),
+        },
+        ["claude"],
+        ownOptionsOnly,
+      ),
+    ).toMatchObject({ ...expected, archivedAt, pendingPermissions: [] });
+  },
+);
+
 function createPermission(overrides: Partial<AgentPermissionRequest> = {}): AgentPermissionRequest {
   const base: AgentPermissionRequest = {
     id: "perm-1",

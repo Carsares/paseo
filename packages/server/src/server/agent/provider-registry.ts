@@ -465,6 +465,9 @@ export function wrapSessionProvider(provider: AgentProvider, inner: AgentSession
     usageSession: inner.usageSession?.bind(inner),
     run: (prompt, options) => inner.run(prompt, options),
     startTurn: (prompt, options) => inner.startTurn(prompt, options),
+    get tracksSteerSubmission() {
+      return inner.tracksSteerSubmission;
+    },
     get steerActiveTurn() {
       return inner.steerActiveTurn?.bind(inner);
     },

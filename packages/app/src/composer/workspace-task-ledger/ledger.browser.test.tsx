@@ -6,7 +6,8 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { page } from "vitest/browser";
 import { RetainedPanelActivity } from "@/components/retained-panel";
 import { i18n } from "@/i18n/i18next";
-import { WorkspaceTaskLedger } from "./index";
+import { openSubagentFromTopic } from "@/subagents/open-from-topic";
+import { WorkspaceTaskLedger, WorkspaceTaskLedgerEntry } from "./index";
 
 const hosts = vi.hoisted(() => ({
   capabilities: new Set<string>(),
@@ -20,10 +21,19 @@ vi.mock("@/runtime/host-features", () => ({
   useHostFeature: (serverId: string, name: string) =>
     name === "workspaceTaskLedger" && hosts.capabilities.has(serverId),
 }));
-vi.mock("@/runtime/host-runtime", () => ({
-  useHostRuntimeClient: (serverId: string) => hosts.clients.get(serverId) ?? null,
-  useHostRuntimeIsConnected: (serverId: string) => hosts.clients.has(serverId),
-}));
+vi.mock("@/runtime/host-runtime", () => {
+  const getSnapshot = (serverId: string) => {
+    const client = hosts.clients.get(serverId);
+    return client
+      ? { client, connectionStatus: "online", clientGeneration: 1, connectionEpoch: 1 }
+      : null;
+  };
+  return {
+    getHostRuntimeStore: () => ({ getSnapshot }),
+    useHostRuntimeSnapshot: getSnapshot,
+    isHostRuntimeConnected: (snapshot: ReturnType<typeof getSnapshot>) => snapshot !== null,
+  };
+});
 vi.mock("@/stores/session-store", () => ({
   useSessionStore: () => 1,
 }));
@@ -42,6 +52,7 @@ const task = (title: string): WorkspaceTaskSummary => ({
   createdAt: "2026-11-24T00:00:00.000Z",
   updatedAt: "2026-11-24T00:00:00.000Z",
 });
+const noop = () => {};
 
 function mount() {
   vi.stubGlobal("React", React);
@@ -58,12 +69,21 @@ function mount() {
     vi.unstubAllGlobals();
     await i18n.changeLanguage("en");
   });
-  return async (serverId: string, workspaceId: string, active = true) => {
+  return async (serverId: string, workspaceId: string, active = true, taskId?: string) => {
     await act(async () =>
       root.render(
         <QueryClientProvider client={query}>
           <RetainedPanelActivity active={active}>
-            <WorkspaceTaskLedger serverId={serverId} workspaceId={workspaceId} />
+            {taskId ? (
+              <WorkspaceTaskLedgerEntry
+                serverId={serverId}
+                workspaceId={workspaceId}
+                taskId={taskId}
+                onOpenLead={noop}
+              />
+            ) : (
+              <WorkspaceTaskLedger serverId={serverId} workspaceId={workspaceId} />
+            )}
           </RetainedPanelActivity>
         </QueryClientProvider>,
       ),
@@ -74,6 +94,48 @@ function mount() {
 const trigger = () => page.getByTestId("workspace-task-ledger");
 
 describe("workspace task ledger", () => {
+  it("opens the fallback participant on its own host when the lead agent is missing", async () => {
+    const render = mount();
+    const openLead = vi.mocked(openSubagentFromTopic);
+    openLead.mockClear();
+    hosts.capabilities.add("host");
+    const fallback = {
+      ...task("Remote reviewer"),
+      leadServerId: "outdated-lead-host",
+      participants: [
+        { agentId: "shared-agent", serverId: "participant-host" },
+        { agentId: "shared-agent", serverId: "host" },
+      ],
+    };
+    hosts.clients.set("host", { listWorkspaceTasks: vi.fn(async () => [fallback]) });
+
+    await render("host", "workspace");
+    await trigger().click();
+    await page.getByRole("menuitem", { name: fallback.title, exact: false }).click();
+    expect(openLead).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        serverId: "host",
+        targetServerId: "participant-host",
+        targetAgentId: "shared-agent",
+      }),
+    );
+  });
+
+  it("opens the exact ledger entry without a composer or a Main Session", async () => {
+    const render = mount();
+    hosts.capabilities.add("host");
+    const listWorkspaceTasks = vi.fn(async () => [
+      task("Review release candidates"),
+      { ...task("Review release"), blockingQuestion: "Ship the patch?" },
+    ]);
+    hosts.clients.set("host", { listWorkspaceTasks });
+
+    await render("host", "workspace", true, "Review release");
+    await expect.element(page.getByText("Ship the patch?", { exact: false })).toBeVisible();
+    await expect.element(page.getByText("Review release candidates")).not.toBeInTheDocument();
+    expect(listWorkspaceTasks).toHaveBeenCalledExactlyOnceWith("workspace");
+  });
+
   it("waits for host support and an active panel before fetching", async () => {
     const render = mount();
     const listWorkspaceTasks = vi.fn(async () => []);

@@ -1,4 +1,5 @@
 import type { TFunction } from "i18next";
+import equal from "fast-deep-equal";
 import { buildStatusGroups } from "@/hooks/sidebar-status-view-model";
 import {
   splitPinnedSidebarGroups,
@@ -20,14 +21,52 @@ import {
   type SidebarShortcutModel,
   type SidebarShortcutSection,
 } from "@/utils/sidebar-shortcuts";
+import type { WorkspaceBlocker } from "@/workspace-blockers/model";
 import {
   statusWorkspaceGroups,
   topicWorkspaceGroups,
   type SidebarWorkspaceGroup,
 } from "./sidebar-labels";
-import { buildTopicGroups, type TopicWorkspaceFacts } from "./sidebar-topic-view-model";
+import {
+  buildTopicGroups,
+  resolveWorkspaceActionBucket,
+  type TopicWorkspaceFacts,
+} from "./sidebar-topic-view-model";
 
 const EMPTY_TOPIC_FACTS: ReadonlyMap<string, TopicWorkspaceFacts> = new Map();
+
+export function createSidebarActionEntrySelector() {
+  let previousRaw: ReadonlyMap<string, SidebarWorkspaceEntry> = new Map();
+  let previous: ReadonlyMap<string, SidebarWorkspaceEntry> = new Map();
+  return (
+    raw: ReadonlyMap<string, SidebarWorkspaceEntry>,
+    facts: ReadonlyMap<string, TopicWorkspaceFacts>,
+    getBlockers: (entry: SidebarWorkspaceEntry) => readonly WorkspaceBlocker[],
+  ): ReadonlyMap<string, SidebarWorkspaceEntry> => {
+    const entries = new Map<string, SidebarWorkspaceEntry>();
+    const previousKeys = previous.keys();
+    let unchanged = raw.size === previous.size;
+    for (const [key, entry] of raw) {
+      const blockers = getBlockers(entry);
+      const statusBucket = resolveWorkspaceActionBucket(
+        { statusBucket: entry.statusBucket, blockers },
+        facts.get(key),
+      );
+      const prior = previous.get(key);
+      const canReuse =
+        prior &&
+        previousRaw.get(key) === entry &&
+        prior.statusBucket === statusBucket &&
+        equal(prior.blockers, blockers);
+      const next = canReuse ? prior : { ...entry, blockers, statusBucket };
+      entries.set(key, next);
+      unchanged = previousKeys.next().value === key && next === prior && unchanged;
+    }
+    previousRaw = raw;
+    if (!unchanged) previous = entries;
+    return previous;
+  };
+}
 
 export interface SidebarProjection {
   pinnedGroups: PinnedSidebarGroups;

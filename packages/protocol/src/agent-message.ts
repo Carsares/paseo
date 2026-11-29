@@ -1,6 +1,10 @@
 import { z } from "zod";
 
 export const AgentReportStatusSchema = z.enum(["completed", "blocked"]);
+/** Optional classification for blocked reports. */
+export const AgentReportBlockerCategorySchema = z.enum(["technical", "clarification", "redline"]);
+export type AgentReportBlockerCategory = z.infer<typeof AgentReportBlockerCategorySchema>;
+
 export const AgentReportSummarySchema = z
   .array(
     z.object({
@@ -20,6 +24,7 @@ export const AgentMessageSchema = z.object({
   }),
   text: z.string(),
   reportStatus: AgentReportStatusSchema.optional(),
+  blockerCategory: AgentReportBlockerCategorySchema.optional(),
   reportSummary: AgentReportSummarySchema.optional(),
   escalateToParent: z.boolean().optional(),
   taskId: z.string().min(1).optional(),

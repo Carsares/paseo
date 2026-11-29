@@ -1,5 +1,11 @@
 import { tmpdir } from "node:os";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
+import {
+  PARENT_AGENT_ID_LABEL,
+  PARENT_REPORTING_LABEL,
+  WORKSPACE_MAIN_ROLE,
+  WORKSPACE_ROLE_LABEL,
+} from "@getpaseo/protocol/agent-labels";
 import { CodexAppServerAgentSession } from "./codex-app-server-agent.js";
 import {
   createFakeCodexAppServer,
@@ -9,6 +15,9 @@ import {
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import type { AgentStreamEvent } from "../agent-sdk-types.js";
 import { AgentManager } from "../agent-manager.js";
+import { formatAgentMessage } from "../agent-messages/index.js";
+import { startAgentRun } from "../agent-prompt.js";
+import { createTestAgentClient } from "../../test-utils/fake-agent-client.js";
 
 const questionItem = {
   type: "agentMessage",
@@ -409,6 +418,171 @@ test("late answers use the existing follow-up prompt and dismissal does not inte
     await session.close();
   }
 });
+
+test("Codex does not submit steer when its durable handoff fails", async () => {
+  const { session, appServer, events } = await setup();
+  const event = events.find((item) => item.type === "turn_started");
+  const submitted = vi.fn();
+  const error = new Error("Could not persist submission");
+  try {
+    await expect(
+      session.steerActiveTurn("follow up", {
+        expectedTurnId: event!.turnId!,
+        beforeProviderDispatch: async () => {
+          throw error;
+        },
+        onSteerSubmitting: submitted,
+      }),
+    ).rejects.toBe(error);
+    expect(submitted).not.toHaveBeenCalled();
+    expect(appServer.requests().some(({ method }) => method === "turn/steer")).toBe(false);
+  } finally {
+    await session.close();
+  }
+});
+
+test.each(["answer", "dismiss", "stop", "answer after dismissing another question"] as const)(
+  "the manager keeps a Codex assignment through a late async-question %s",
+  async (decision) => {
+    const logger = createTestLogger();
+    const appServer = createFakeCodexAppServer();
+    const session = new CodexAppServerAgentSession(
+      { provider: "codex", cwd: tmpdir(), model: "gpt-5.4", modeId: "full-access" },
+      null,
+      logger,
+      async () => appServer.child,
+    );
+    const manager = new AgentManager({
+      clients: {
+        antigravity: createTestAgentClient("antigravity"),
+        codex: {
+          provider: "codex",
+          capabilities: session.capabilities,
+          createSession: async () => session,
+          resumeSession: async () => session,
+          isAvailable: async () => true,
+          fetchCatalog: async () => ({ models: [], modes: [] }),
+        },
+      },
+      logger,
+    });
+    const main = await manager.createAgent({ provider: "antigravity", cwd: tmpdir() }, undefined, {
+      workspaceId: "legacy-workspace",
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    });
+    const child = await manager.createAgent(
+      { provider: "codex", cwd: tmpdir(), model: "gpt-5.4" },
+      undefined,
+      {
+        labels: { [PARENT_AGENT_ID_LABEL]: main.id, [PARENT_REPORTING_LABEL]: "explicit" },
+      },
+    );
+    const dispatch = {
+      messageId: "assignment",
+      source: { kind: "agent-message", agentId: main.id } as const,
+      text: "Pick a color",
+    };
+    const observe = manager.observeMissingParentReports();
+    const terminal = vi.fn();
+    const unsubscribe = observe.subscribe(terminal);
+    try {
+      const start = await startAgentRun(
+        manager,
+        child.id,
+        formatAgentMessage({ ...dispatch, id: dispatch.messageId }),
+        logger,
+        {
+          runOptions: { clientMessageId: dispatch.messageId },
+        },
+      );
+      await start.started;
+      const initialTurn = manager.getAgent(child.id)?.activeForegroundTurnId;
+      const original = manager.captureDelegationReport(child.id);
+      expect(original).toEqual({ messageId: dispatch.messageId, runToken: expect.any(String) });
+      const started = waitForNextEvent(session, "turn_started");
+      appServer.startsTurn({ threadId: "thread-1", turnId: "native-assignment" });
+      await started;
+      const ask = (id: string) =>
+        appServer.child.stdout.write(
+          JSON.stringify({
+            method: "item/completed",
+            params: {
+              threadId: "thread-1",
+              turnId: "native-assignment",
+              item: { ...questionItem, id },
+            },
+          }) + "\n",
+        );
+      const multiple = decision === "answer after dismissing another question";
+      ask(questionItem.id);
+      if (multiple) ask("second-question");
+      await vi.waitFor(() =>
+        expect(manager.getPendingPermissions(child.id)).toHaveLength(multiple ? 2 : 1),
+      );
+      appServer.completeTurn();
+      await vi.waitFor(() => expect(manager.getAgent(child.id)?.lifecycle).toBe("idle"));
+      expect(terminal).not.toHaveBeenCalled();
+      expect(observe.active(child.id)).toHaveLength(1);
+      const [permission, second] = manager.getPendingPermissions(child.id);
+      if (multiple) {
+        await manager.respondToPermission(child.id, permission!.id, { behavior: "deny" });
+        expect(manager.getPendingPermissions(child.id).map(({ id }) => id)).toEqual([second!.id]);
+        expect(terminal).not.toHaveBeenCalled();
+        expect(observe.active(child.id)).toHaveLength(1);
+      }
+      const shouldResume = decision === "answer" || multiple;
+      if (decision === "stop") {
+        await manager.cancelAgentRun(child.id);
+        await expect(manager.respondToPermission(child.id, permission!.id, answer)).rejects.toThrow(
+          "previous turn",
+        );
+        await manager.respondToPermission(child.id, permission!.id, { behavior: "deny" });
+        expect(manager.getPendingPermissions(child.id)).toEqual([]);
+      } else {
+        await manager.respondToPermission(
+          child.id,
+          (multiple ? second : permission)!.id,
+          shouldResume ? answer : { behavior: "deny" },
+        );
+      }
+      if (!shouldResume) {
+        expect(terminal).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ ...original, turnId: initialTurn }),
+          "ended",
+        );
+        expect(appServer.requests().filter(({ method }) => method === "turn/start")).toHaveLength(
+          1,
+        );
+        return;
+      }
+      await vi.waitFor(() =>
+        expect(appServer.requests().filter(({ method }) => method === "turn/start")).toHaveLength(
+          2,
+        ),
+      );
+      const resumed = waitForNextEvent(session, "turn_started");
+      appServer.startsTurn({ threadId: "thread-1", turnId: "native-answer" });
+      await resumed;
+      await vi.waitFor(() =>
+        expect(manager.captureDelegationReport(child.id)?.runToken).not.toBe(original?.runToken),
+      );
+      const followup = manager.captureDelegationReport(child.id);
+      expect(followup).toEqual({ messageId: dispatch.messageId, runToken: expect.any(String) });
+      expect(terminal).not.toHaveBeenCalled();
+      appServer.completeTurn();
+      await vi.waitFor(() =>
+        expect(terminal).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining(followup!),
+          "ended",
+        ),
+      );
+    } finally {
+      unsubscribe();
+      await manager.closeAgent(child.id);
+      await manager.closeAgent(main.id);
+    }
+  },
+);
 
 test("restores unanswered questions and does not reopen answered questions on duplicate events", async () => {
   const first = await setup();

@@ -308,6 +308,7 @@ const INBOUND_PERMISSION = {
   "workspace.todo.delete.request": "workspace.write",
   "workspace.durable_item.list.request": "workspace.read",
   "workspace.durable_item.decide.request": "workspace.write",
+  "workspace.durable_item.dismiss.request": "workspace.write",
   "workspace.worktree.resolve_start_point.request": "workspace.read",
   "workspace.agents.summary.request": "workspace.read",
   "workspace.github.search_repositories.request": "workspace.read",
@@ -333,6 +334,7 @@ const INBOUND_PERMISSION = {
   "workspace.setup.subscribe.request": "workspace.read",
   "workspace.setup.run.request": "workspace.write",
   "workspace.tasks.list.request": "workspace.read",
+  "workspace.tasks.set_status.request": "workspace.write",
   write_project_config_request: "workspace.write",
 } as const satisfies Record<InboundOperation, PermissionRequirement>;
 
@@ -658,6 +660,7 @@ const OUTBOUND_PERMISSION = {
   "workspace.todo.due_triggered": "workspace.read",
   "workspace.durable_item.list.response": "workspace.read",
   "workspace.durable_item.decide.response": "workspace.write",
+  "workspace.durable_item.dismiss.response": "workspace.write",
   "workspace.durable_item.updated": "workspace.read",
   "workspace.worktree.resolve_start_point.response": "workspace.read",
   "workspace.agents.summary.response": "workspace.read",
@@ -686,6 +689,7 @@ const OUTBOUND_PERMISSION = {
   "workspace.setup.subscribe.response": "workspace.read",
   "workspace.setup.run.response": "workspace.write",
   "workspace.tasks.list.response": "workspace.read",
+  "workspace.tasks.set_status.response": "workspace.write",
   workspace_update: ["workspace.read", "hub.execute"],
   write_project_config_response: "workspace.write",
 } as const satisfies Record<OutboundOperation, PermissionRequirement>;

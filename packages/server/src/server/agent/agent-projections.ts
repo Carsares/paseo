@@ -149,11 +149,7 @@ export function toStoredAgentRecord(
     ...projectSessionMetrics(agent.sessionMetrics),
     lastError: agent.lastError ?? undefined,
     failedConversationLimit: agent.failedConversationLimit,
-    requiresAttention: agent.attention.requiresAttention,
-    attentionReason: agent.attention.requiresAttention ? agent.attention.attentionReason : null,
-    attentionTimestamp: agent.attention.requiresAttention
-      ? agent.attention.attentionTimestamp.toISOString()
-      : null,
+    ...projectAgentAttention(agent, false),
     internal: options?.internal,
     ...(agent.background ? { background: true } : {}),
     owner: agent.owner,
@@ -231,17 +227,22 @@ export function toAgentPayload(
     payload.lastError = agent.lastError;
   }
 
-  // Handle attention state
-  payload.requiresAttention = agent.attention.requiresAttention;
-  if (agent.attention.requiresAttention) {
-    payload.attentionReason = agent.attention.attentionReason;
-    payload.attentionTimestamp = agent.attention.attentionTimestamp.toISOString();
-  } else {
-    payload.attentionReason = null;
-    payload.attentionTimestamp = null;
-  }
+  return { ...payload, ...projectAgentAttention(agent, payload.pendingPermissions.length > 0) };
+}
 
-  return payload;
+function projectAgentAttention(agent: ManagedAgent, hasPendingPermissions: boolean) {
+  const attention = agent.attention;
+  if (
+    attention.requiresAttention &&
+    (attention.attentionReason !== "permission" || hasPendingPermissions)
+  ) {
+    return {
+      requiresAttention: true,
+      attentionReason: attention.attentionReason,
+      attentionTimestamp: attention.attentionTimestamp.toISOString(),
+    };
+  }
+  return { requiresAttention: false, attentionReason: null, attentionTimestamp: null };
 }
 
 function buildStoredRuntimeInfo(record: StoredAgentRecord): AgentRuntimeInfo | undefined {
@@ -316,6 +317,17 @@ function visibleStoredBackgroundWork(
   return record.internal || record.archivedAt ? undefined : summary;
 }
 
+function projectStoredAgentAttention(record: StoredAgentRecord) {
+  if (record.attentionReason === "permission") {
+    return { requiresAttention: false, attentionReason: null, attentionTimestamp: null };
+  }
+  return {
+    requiresAttention: record.requiresAttention ?? false,
+    attentionReason: record.attentionReason ?? null,
+    attentionTimestamp: record.attentionTimestamp ?? null,
+  };
+}
+
 export function buildStoredAgentPayload(
   record: StoredAgentRecord,
   validProviders: Iterable<AgentProvider>,
@@ -372,9 +384,7 @@ export function buildStoredAgentPayload(
     pendingPermissions: [],
     persistence,
     title: record.title ?? null,
-    requiresAttention: record.requiresAttention ?? false,
-    attentionReason: record.attentionReason ?? null,
-    attentionTimestamp: record.attentionTimestamp ?? null,
+    ...projectStoredAgentAttention(record),
     archivedAt: record.archivedAt ?? null,
     ...visibilityFlags(record),
     labels: normalizeLabels(record.labels),

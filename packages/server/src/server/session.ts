@@ -289,7 +289,8 @@ import {
   normalizeImportAgentRequest,
 } from "./agent/import-sessions.js";
 import { WorkspaceTaskLedgerStore } from "./agent/task-ledger/index.js";
-import { listWorkspaceTaskSummaries } from "./task-ledger-rpc.js";
+import { isActiveWorkspaceTask } from "./agent/task-ledger/touched-files.js";
+import { listWorkspaceTaskSummaries, setWorkspaceTaskStatus } from "./task-ledger-rpc.js";
 import { handleDurableItemRequest } from "./durable-items/requests.js";
 import type { DurableItemStore } from "./durable-items/store.js";
 import { handleTopicReadRequest, type TopicReadRequest } from "./topic-read-state/requests.js";
@@ -1474,7 +1475,12 @@ export class Session {
   private readonly workspaceLabelService: WorkspaceLabelService | null;
   private readonly eventSubscriptions = new Map<
     string,
-    { owner: OwnedSubscription; events: Set<SessionEventSubscription>; notifications: boolean }
+    {
+      owner: OwnedSubscription;
+      events: Set<SessionEventSubscription>;
+      notifications: boolean;
+      workspaceBlockers: boolean;
+    }
   >();
   private readonly workspaceUpdateTails = new Map<string, Promise<void>>();
   private readonly terminalManager: TerminalManager | null;
@@ -2525,12 +2531,27 @@ export class Session {
       this.emitSubscribedEvent(message);
       return;
     }
+    const blockerUpdate =
+      message.type === "workspace.tasks.updated" ||
+      message.type === "workspace.durable_item.updated";
+    const delivered = new Set<object>();
+    if (blockerUpdate) {
+      for (const { owner, workspaceBlockers } of this.eventSubscriptions.values()) {
+        if (!workspaceBlockers || !this.supportsForSource(capability, owner.source)) continue;
+        owner.emit(message);
+        delivered.add(owner.source);
+      }
+    }
     if (this.clientSources.size === 0 || !this.onMessageToSource) {
       if (this.supports(capability)) this.emit(message);
       return;
     }
     for (const [source, { capabilities }] of this.clientSources) {
-      if (capabilities.has(capability)) this.onMessageToSource(source, message);
+      if (
+        capabilities.has(capability) &&
+        (!blockerUpdate || (!this.delivery.isModern(source) && !delivered.has(source)))
+      )
+        this.onMessageToSource(source, message);
     }
   }
 
@@ -3759,7 +3780,7 @@ export class Session {
       if (!persistedStop) await this.assertAutopilotTopic(scope, mainAgentId, tasks);
       assertWorkspace();
       store.assertRevision(scope, expectedRevision);
-      await store.syncBlockers(workspaceId, tasks);
+      await store.syncBlockers(workspaceId, tasks.filter(isActiveWorkspaceTask));
     });
     if (!action) return;
     const assertUpdate =
@@ -4068,7 +4089,8 @@ export class Session {
   ): Promise<void> | undefined {
     if (
       msg.type === "workspace.durable_item.list.request" ||
-      msg.type === "workspace.durable_item.decide.request"
+      msg.type === "workspace.durable_item.decide.request" ||
+      msg.type === "workspace.durable_item.dismiss.request"
     ) {
       return this.handleWorkspaceDurableItem(msg, source);
     }
@@ -4078,6 +4100,14 @@ export class Session {
         taskLedger: this.taskLedger,
         logger: this.sessionLogger,
       }).then((response) => this.emit(response));
+    }
+    if (msg.type === "workspace.tasks.set_status.request") {
+      return setWorkspaceTaskStatus(msg, {
+        workspaceRegistry: this.workspaceRegistry,
+        taskLedger: this.taskLedger,
+        logger: this.sessionLogger,
+        assertCurrent: this.captureBlockerDispositionWrite(msg.workspaceId, source),
+      }).then((response) => this.emitForSource(response, source));
     }
     if (
       msg.type === "workspace.deferral.set.request" ||
@@ -4113,16 +4143,27 @@ export class Session {
     };
   }
 
+  private captureBlockerDispositionWrite(workspaceId: string, source: object | undefined) {
+    const assertWrite = this.captureWorkspaceWrite(source);
+    const archivePermit = captureWorkspaceArchivePermit(this.workspaceRegistry, workspaceId);
+    return () => {
+      assertWrite();
+      if (this.routed || this.hostSourceId.startsWith("plugin:") || !archivePermit())
+        throw new TopicDecisionError("Workspace blocker write access is unavailable.");
+    };
+  }
+
   private async handleWorkspaceDurableItem(
     msg: Parameters<typeof handleDurableItemRequest>[0],
     source: object | undefined,
   ): Promise<void> {
     const { durableItems: store, serverId, topicControl } = this;
     if (!store || !serverId) throw new Error("Durable items are unavailable.");
-    const assertCurrent =
-      msg.type === "workspace.durable_item.decide.request"
-        ? this.captureWorkspaceWrite(source)
-        : undefined;
+    let assertCurrent: (() => void) | undefined;
+    if (msg.type === "workspace.durable_item.dismiss.request")
+      assertCurrent = this.captureBlockerDispositionWrite(msg.workspaceId, source);
+    else if (msg.type === "workspace.durable_item.decide.request")
+      assertCurrent = this.captureWorkspaceWrite(source);
     const decide = (assertEvidenceCurrent?: () => void) =>
       handleDurableItemRequest(msg, {
         store,
@@ -4136,30 +4177,43 @@ export class Session {
             assertEvidenceCurrent?.();
           }),
       });
-    if (topicControl && msg.type === "workspace.durable_item.decide.request") {
+    if (msg.type === "workspace.durable_item.decide.request") {
       const { workspaceId, durableItemRequestId, requestId } = msg;
       const item = await store.get({ workspaceId, serverId, requestId: durableItemRequestId });
-      if (item?.kind === "acceptance" && item.status === "pending") {
-        const response = await topicControl
-          .withCurrentAcceptance(item, decide, undefined, msg.decision === "approve")
-          .catch((err: unknown) => {
-            if (!(err instanceof TopicDecisionError || err instanceof DurableItemEvidenceError))
-              throw err;
-            return {
-              type: "workspace.durable_item.decide.response" as const,
-              payload: {
-                requestId,
-                workspaceId,
-                durableItemRequestId,
-                item: null,
-                error: err.message,
-                ...(err instanceof DurableItemEvidenceError ? { errorCode: err.errorCode } : {}),
-              },
-            };
-          });
-        this.emitForSource(response, source);
-        return;
-      }
+      const runDecision = async () => {
+        try {
+          if (topicControl && item?.kind === "acceptance" && item.status === "pending")
+            return await topicControl.withCurrentAcceptance(
+              item,
+              decide,
+              undefined,
+              msg.decision === "approve",
+            );
+          return await decide();
+        } catch (err) {
+          if (!(err instanceof TopicDecisionError || err instanceof DurableItemEvidenceError))
+            throw err;
+          return {
+            type: "workspace.durable_item.decide.response" as const,
+            payload: {
+              requestId,
+              workspaceId,
+              durableItemRequestId,
+              item: null,
+              error: err.message,
+              ...(err instanceof DurableItemEvidenceError ? { errorCode: err.errorCode } : {}),
+            },
+          };
+        }
+      };
+      // Topic decisions already hold this lane. Direct decisions must take it
+      // before the acceptance and durable stores can commit a task-bound item.
+      const response =
+        item && item.kind !== "authorization" && (item.taskId || item.topicKey?.startsWith("task:"))
+          ? await this.taskLedger.withTaskSnapshot(workspaceId, runDecision)
+          : await runDecision();
+      this.emitForSource(response, source);
+      return;
     }
     this.emitForSource(await decide(), source);
   }
@@ -5189,6 +5243,7 @@ export class Session {
           owner,
           events: new Set(msg.events),
           notifications: msg.notifications === true,
+          workspaceBlockers: msg.workspaceBlockers === true,
         });
         this.emitForSource(
           {

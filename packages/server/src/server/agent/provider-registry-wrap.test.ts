@@ -66,6 +66,7 @@ class FakeSession implements AgentSession {
     { item: { type: "assistant_message", id: "initial", text: "Provider setup" } },
   ];
   readonly steers: Array<{ prompt: AgentPromptInput; options: SteerActiveTurnOptions }> = [];
+  tracksSteerSubmission?: true;
   readonly features = [];
   readonly recordedCalls: string[] = [];
 
@@ -224,6 +225,8 @@ describe("wrapSessionProvider", () => {
     expect(wrapped.id).toBe("session-2");
     expect(wrapped.capabilities).toEqual(session.capabilities);
     expect(wrapped.initialTimeline).toEqual(session.initialTimeline);
+    session.tracksSteerSubmission = true;
+    expect(wrapped.tracksSteerSubmission).toBe(true);
     session.steerActiveTurn = undefined;
     expect(wrapped.steerActiveTurn).toBeUndefined();
   });

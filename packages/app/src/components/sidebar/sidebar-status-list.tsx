@@ -50,6 +50,7 @@ import { useShortcutKeys } from "@/hooks/use-shortcut-keys";
 import { useWorkspaceReadState } from "@/hooks/use-workspace-read-state";
 import {
   SidebarWorkspaceRowFrame,
+  SidebarWorkspaceLeadingAction,
   SidebarWorkspaceRowContent,
   resolveTrailingActionVisibility,
   type SidebarWorkspaceTrailingPresentation,
@@ -704,7 +705,10 @@ function useTopicRowActions(
 
   const isTopic = Boolean(topicFacts?.isTopic);
   const isTopicCompleted = Boolean(topicFacts?.completedAt);
-  const pendingCount = (topicFacts?.pendingDurableCount ?? 0) + (topicFacts?.pendingTodoCount ?? 0);
+  const pendingCount =
+    workspace.blockers?.filter(
+      ({ kind, decisionKind }) => kind === "permission" || decisionKind === "authorization",
+    ).length ?? 0;
 
   return {
     onMarkCompleted: canOfferMarkTopicCompleted(workspace, topicFacts)
@@ -987,9 +991,16 @@ function StatusWorkspaceRowInnerContent({
     <SidebarWorkspaceRowFrame
       workspace={workspace}
       isDragging={isDragging}
+      isLoading={isArchiving}
       isEditingTitle={isEditingTitle}
     >
-      {({ isHovered, contextMenuOpen, onContextMenuOpenChange, hoverHandlers }) => {
+      {({
+        isHovered,
+        contextMenuOpen,
+        onContextMenuOpenChange,
+        onBlockerListOpenChange,
+        hoverHandlers,
+      }) => {
         const showShortcut = showShortcutBadge && shortcutNumber !== null;
         const {
           trailingPresentation,
@@ -1102,6 +1113,14 @@ function StatusWorkspaceRowInnerContent({
               </SidebarWorkspaceRowContent>
               {feedback}
             </SidebarWorkspaceContextMenu>
+            {!isArchiving ? (
+              <SidebarWorkspaceLeadingAction
+                workspace={workspace}
+                indented={inStatusGroup}
+                active={!contextMenuOpen && !isDragging && !isEditingTitle}
+                onOpenChange={onBlockerListOpenChange}
+              />
+            ) : null}
           </View>
         );
       }}

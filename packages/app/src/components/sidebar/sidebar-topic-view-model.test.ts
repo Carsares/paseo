@@ -1,17 +1,27 @@
 import { describe, expect, it } from "vitest";
 import type { TFunction } from "i18next";
-import type { WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
 import type { SidebarWorkspaceEntry } from "@/hooks/use-sidebar-workspaces-list";
 import { resolveActiveTopicCompletedAt } from "@/stores/sidebar-topic-completion-store";
+import type { WorkspaceBlocker } from "@/workspace-blockers/model";
 import {
   buildTopicGroups,
   buildWorkspaceTopicFacts,
   deriveTopicStatusClassification,
-  getTaskActionBucket,
+  resolveWorkspaceActionBucket,
+  shouldShowInSidebarTopicMode,
   type TopicWorkspaceFacts,
 } from "./sidebar-topic-view-model";
 
 const t = ((key: string) => key) as unknown as TFunction;
+const decision: WorkspaceBlocker = {
+  id: "decision",
+  kind: "decision",
+  title: "Approve export",
+  source: "Main Control",
+  timestamp: null,
+  summary: null,
+  target: { kind: "decision", agentId: "main", requestId: "approve" },
+};
 
 function makeEntry(
   id: string,
@@ -54,41 +64,31 @@ function makeFacts(overrides: Partial<TopicWorkspaceFacts> = {}): TopicWorkspace
     lastUserMessageAt: new Date("2026-11-25T07:30:00.000Z"),
     completedAt: null,
     pendingDurableCount: 0,
-    hasSubagentPendingPermission: false,
     hasActiveWorkspaceAgent: false,
     ...overrides,
   };
 }
 
 describe("sidebar-topic-view-model", () => {
-  it("keeps task blockers and failures until their authoritative state changes", () => {
-    const task: WorkspaceTaskSummary = {
-      taskId: "task-a",
-      title: "Verify export",
-      status: "in_progress",
-      tier: "T1",
-      participants: [],
-      createdAt: "2026-11-25T08:00:00.000Z",
-      updatedAt: "2026-11-25T08:00:00.000Z",
-    };
-    const failed = { ...task, verificationState: "failed" } as const;
-    const blocked = { ...task, taskId: "task-b", status: "awaiting_decision" } as const;
-    expect(getTaskActionBucket([failed, blocked])).toBe("needs_input");
-    expect(getTaskActionBucket([failed, { ...blocked, status: "canceled" }])).toBe("failed");
-    expect(getTaskActionBucket([{ ...failed, verificationState: "passed" }])).toBeNull();
+  it("falls back from an unbacked needs_input to the remaining workspace state", () => {
+    const raw = makeEntry("legacy", { statusBucket: "needs_input", blockers: [] });
+    expect(resolveWorkspaceActionBucket(raw, undefined)).toBe("done");
+    expect(resolveWorkspaceActionBucket(raw, makeFacts({ hasActiveWorkspaceAgent: true }))).toBe(
+      "running",
+    );
+    expect(resolveWorkspaceActionBucket(raw, makeFacts({ hasUnreadWorkspaceAgent: true }))).toBe(
+      "attention",
+    );
+    expect(resolveWorkspaceActionBucket(raw, makeFacts({ hasFailedTask: true }))).toBe("failed");
+    expect(
+      deriveTopicStatusClassification(raw, makeFacts({ pendingDurableCount: 2 })),
+    ).toMatchObject({ bucket: "in_progress", pendingReason: null });
   });
 
   it("reserves pending action for actionable states and topics awaiting their first prompt", () => {
     expect(
       deriveTopicStatusClassification(
-        makeEntry("perm", { statusBucket: "done" }),
-        makeFacts({ hasSubagentPendingPermission: true }),
-      ),
-    ).toMatchObject({ bucket: "pending_action", pendingReason: "approval" });
-
-    expect(
-      deriveTopicStatusClassification(
-        makeEntry("durable", { statusBucket: "running" }),
+        makeEntry("durable", { statusBucket: "running", blockers: [decision] }),
         makeFacts({ pendingDurableCount: 2 }),
       ),
     ).toMatchObject({ bucket: "pending_action", pendingReason: "approval" });
@@ -116,8 +116,8 @@ describe("sidebar-topic-view-model", () => {
 
     expect(
       deriveTopicStatusClassification(
-        makeEntry("read-blocker", { statusBucket: "done" }),
-        makeFacts({ taskActionBucket: "needs_input", completedAt: new Date() }),
+        makeEntry("read-blocker", { statusBucket: "done", blockers: [decision] }),
+        makeFacts({ completedAt: new Date() }),
       ),
     ).toMatchObject({ bucket: "pending_action", pendingReason: "approval" });
 
@@ -127,6 +127,14 @@ describe("sidebar-topic-view-model", () => {
         makeFacts({ lastUserMessageAt: null }),
       ),
     ).toMatchObject({ bucket: "pending_action", pendingReason: "awaiting_first_prompt" });
+  });
+
+  it("keeps a blocked legacy workspace visible in topic mode until its blocker clears", () => {
+    const blocked = makeEntry("legacy", { blockers: [decision] });
+    const facts = makeFacts({ isTopic: false, pendingDurableCount: 1 });
+    expect(shouldShowInSidebarTopicMode(blocked, facts)).toBe(true);
+    expect(resolveWorkspaceActionBucket(blocked, facts)).toBe("needs_input");
+    expect(shouldShowInSidebarTopicMode({ blockers: [] }, facts)).toBe(false);
   });
 
   it("keeps started idle topics in in_progress until explicitly marked completed, and reactivates on newer prompt", () => {
@@ -225,7 +233,10 @@ describe("sidebar-topic-view-model", () => {
     const runningTopic = makeEntry("t-running", { statusBucket: "running" });
     const quietNew = makeEntry("t-quiet");
     const unreadConclusion = makeEntry("t-unread", { statusBucket: "attention" });
-    const needsApproval = makeEntry("t-approval", { statusBucket: "needs_input" });
+    const needsApproval = makeEntry("t-approval", {
+      statusBucket: "needs_input",
+      blockers: [decision],
+    });
 
     const facts = new Map<string, TopicWorkspaceFacts>([
       [doneTopic.workspaceKey, makeFacts({ completedAt: new Date("2026-11-25T09:00:00.000Z") })],

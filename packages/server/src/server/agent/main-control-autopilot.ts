@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { AgentReportBlockerCategory } from "@getpaseo/protocol/agent-message";
 import {
   type MainControlAutopilotAction,
   type MainControlAutopilotScope,
@@ -48,6 +49,10 @@ const persistedSchema = z.object({
 });
 type Override = z.infer<typeof overrideSchema>;
 type Gate = z.infer<typeof gateSchema>;
+interface GateFence {
+  generation: number;
+  keys: string[];
+}
 type PendingStop = z.infer<typeof stopSchema>;
 type ReportWake = z.infer<typeof reportWakeSchema>;
 type StoredState = z.infer<typeof persistedSchema>;
@@ -90,6 +95,7 @@ export class MainControlAutopilot {
   private pending = Promise.resolve();
   private readonly startingStops = new Map<string, number>();
   private readonly addingGates = new Map<string, Gate>();
+  private readonly provisionalGateFences = new Map<string, GateFence>();
   private readonly gateWrites = new Map<string, Promise<void>>();
   private restoredStops: readonly PendingStop[] = [];
   private readonly restoredPermissionGates = new Map<string, Gate>();
@@ -318,9 +324,12 @@ export class MainControlAutopilot {
   }
 
   generation(scope: MainControlAutopilotScope) {
+    const keys = [...this.affectedKeys(scope), workspaceGateKey(scope.workspaceId)];
     return Math.max(
-      this.fenced.get(workspaceGateKey(scope.workspaceId)) ?? 0,
-      ...this.affectedKeys(scope).map((key) => this.fenced.get(key) ?? 0),
+      ...keys.map((key) => this.fenced.get(key) ?? 0),
+      ...Array.from(this.provisionalGateFences.values(), (fence) =>
+        fence.keys.some((key) => keys.includes(key)) ? fence.generation : 0,
+      ),
     );
   }
 
@@ -473,12 +482,17 @@ export class MainControlAutopilot {
     return result;
   }
 
-  private async persist(next: StoredState, assertCurrent?: () => void, onCommit?: () => void) {
+  private async persist(
+    next: StoredState,
+    assertCurrent?: () => void,
+    onCommit?: () => void,
+    generations = this.fenced,
+  ) {
     await writeJsonFileAtomic(
       this.file,
       {
         ...next,
-        generations: Object.fromEntries(this.fenced),
+        generations: Object.fromEntries(generations),
         revisionCeiling: this.revisionCeiling,
       },
       undefined,
@@ -619,38 +633,96 @@ export class MainControlAutopilot {
     });
   }
 
-  registerGate(scope: MainControlAutopilotScope, id: string) {
-    const gate = { ...scope, id };
+  registerGate(
+    scope: MainControlAutopilotScope,
+    id: string,
+    assertCurrent?: () => void,
+  ): Promise<void> {
     const writing = this.gateWrites.get(id);
-    if (writing) return writing;
-    if (this.snapshot.gates.some((entry) => entry.id === id)) return Promise.resolve();
-    const generation = this.fence(scope);
-    if (!scope.topicKey) this.fenced.set(workspaceGateKey(scope.workspaceId), generation);
-    this.addingGates.set(id, gate);
-    this.advanceScopeRevision(scope, true);
+    if (writing)
+      return assertCurrent
+        ? this.serialize(async () => {
+            assertCurrent();
+            await writing;
+          })
+        : writing;
+    const exists = () => this.snapshot.gates.some((entry) => entry.id === id);
+    if (!assertCurrent && exists()) return Promise.resolve();
+
+    const previous = this.addingGates.get(id);
+    let fence: GateFence | undefined;
+    const applyFence = (generations: Map<string, number>) => {
+      if (!fence) return;
+      for (const key of fence.keys)
+        generations.set(key, Math.max(fence.generation, generations.get(key) ?? 0));
+    };
+    const stage = () => {
+      const keys = this.keys(scope);
+      if (!scope.topicKey) keys.push(workspaceGateKey(scope.workspaceId));
+      fence = { keys, generation: ++this.epoch };
+      if (assertCurrent) this.provisionalGateFences.set(id, fence);
+      else applyFence(this.fenced);
+      this.addingGates.set(id, { ...scope, id });
+      this.advanceRevision(keys);
+    };
+    if (!exists()) stage();
+
+    let rejected = false;
+    const validate =
+      assertCurrent &&
+      (() => {
+        try {
+          assertCurrent();
+        } catch (error) {
+          rejected = true;
+          throw error;
+        }
+      });
     const result = this.serialize(async () => {
-      const target = this.canonicalScope(scope);
-      const overrides =
-        this.setting(scope).status === "active"
-          ? this.overridesWith(target, {
-              ...target,
-              status: "paused",
-              pauseReason: "manual_pause",
-            })
-          : this.snapshot.overrides;
-      await this.persist(
-        { ...this.snapshot, overrides, gates: [...this.snapshot.gates, { ...target, id }] },
-        undefined,
-        () => {
-          this.addingGates.delete(id);
-          this.advanceRevision([
-            ...this.keys(scope),
-            ...this.keys(target),
-            ...(!scope.topicKey ? [workspaceGateKey(scope.workspaceId)] : []),
-          ]);
-        },
-      );
-      this.publishGateChange(scope);
+      try {
+        validate?.();
+        if (exists()) return;
+        if (!fence) stage();
+        const target = this.canonicalScope(scope);
+        const overrides =
+          this.setting(scope).status === "active"
+            ? this.overridesWith(target, {
+                ...target,
+                status: "paused",
+                pauseReason: "manual_pause",
+              })
+            : this.snapshot.overrides;
+        // Unrelated writes must never persist an unvalidated gate's generation.
+        const generations = new Map(this.fenced);
+        applyFence(generations);
+        await this.persist(
+          { ...this.snapshot, overrides, gates: [...this.snapshot.gates, { ...target, id }] },
+          validate,
+          () => {
+            applyFence(this.fenced);
+            this.addingGates.delete(id);
+            this.advanceRevision([
+              ...this.keys(scope),
+              ...this.keys(target),
+              ...(!scope.topicKey ? [workspaceGateKey(scope.workspaceId)] : []),
+            ]);
+          },
+          generations,
+        );
+        this.publishGateChange(scope);
+      } catch (error) {
+        if (rejected && fence) {
+          if (previous) this.addingGates.set(id, previous);
+          else this.addingGates.delete(id);
+          this.advanceRevision(fence.keys);
+        } else {
+          // An I/O failure leaves the gate in memory so advancement stays blocked.
+          applyFence(this.fenced);
+        }
+        throw error;
+      } finally {
+        this.provisionalGateFences.delete(id);
+      }
     }).finally(() => {
       this.gateWrites.delete(id);
     });
@@ -752,8 +824,23 @@ const explicitDestructiveCheckout =
   /\bgit[ \t]+checkout[ \t]+(?:(?:[^\r\n;；&|]+?[ \t]+)?(?:--|-f|--force|--discard-changes)(?=$|[\s`'";,.。；])|\.(?:\/[^\s`'";]+)?(?=$|[\s`'";,.。；])|(?:[\w.@][\w./@~^{}+-]*|"[^"\r\n]+"|'[^'\r\n]+')[ \t]+(?:[^-\s`'";&,|，。；]|"[^"\r\n]+"|'[^'\r\n]+'))/iu;
 
 const checkoutArgument =
-  /\bgit[ \t]+checkout[ \t]+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s`'"();&|，。；！？]+))/giu;
-const pathLikeCheckoutArgument = /^(?:\.$|\.{1,2}\/|\/)|(?:\/|\.[a-z][\w-]*)[.,!?]*$/iu;
+  /\bgit[ \t]+checkout[ \t]+(?:\\?"([^"\r\n]+?)\\?"|\\?'([^'\r\n]+?)\\?'|([^\s`'"();&|，。；！？]+))/giu;
+const pathLikeCheckoutArgument = /^(?:\.$|\.{1,2}\/|\/|\$\{)|(?:\/|\.[a-z][\w-]*)[.,!?]*$/iu;
+
+const assignmentDiagnostic = /\bTS2322\s*:\s+Type\s+'/iu;
+const quotedCheckoutExample =
+  /(\btype\s+'"?|\|\s+")git[ \t]+checkout(?=[ \t]+(?:-f[ \t]+[\w.-]+|\\?"[\w./-]+\\?"|'[\w./-]+'|[\w./-]+)(?:;[ \t]+'[\w-]+')?["'](?:["'.,; \t]|$))/giu;
+const templateCheckoutExample =
+  /(\btype\s+'\x60|[?:][ \t]*\x60)git[ \t]+checkout(?=[ \t]+'\$\{[^\r\n]*?\}\.[\w-]+'\x60[;'])/giu;
+
+function withoutCheckoutExamples(line: string) {
+  if (!assignmentDiagnostic.test(line)) return line;
+  // Ignore the checkout verb in recognizable TS2322 type examples. Leave every
+  // other operation, including commands appended to the same line, in the scan.
+  return line
+    .replace(quotedCheckoutExample, "$1checkout")
+    .replace(templateCheckoutExample, "$1checkout");
+}
 
 function hasDestructiveCheckout(report: string) {
   if (explicitDestructiveCheckout.test(report)) return true;
@@ -768,11 +855,23 @@ function hasDestructiveCheckout(report: string) {
 const remoteWrite =
   /\b(?:deploy\s+(?:to|on)|(?:need\w*|must|please|waiting\s+to)\s+(?:to\s+)?deploy|(?:write|delet\w*)\s+(?:to|from)\s+production|push\s+to\s+(?:the\s+)?(?:remote|origin))\b|(?:待|需(?:要)?|请)\s*(?:部署|上线|发布|推送)/iu;
 
+const productionRestart =
+  /^(?:restart(?:ing)?|reboot(?:ing)?)\s+(?:(?:the|a)\s+)?(?:prod(?:uction)?\b|(?:[\w-]+\s+){0,4}(?:service|server|api|daemon)\s+(?:in|on)\s+prod(?:uction)?\b)|^(?:restart(?:ing)?|reboot(?:ing)?)\s+(?:(?:the|a)\s+)?(?:of\s+)?(?:[\w-]+\s+){0,4}prod(?:uction)?\b|^(?:(?:the|a)\s+)?prod(?:uction)?\b[^.!?]{0,64}\b(?:(?:must|should|needs?\s+to)\s+(?:be\s+)?restart(?:ed)?|requires?\s+a\s+restart)\b|^(?:重启(?:一下)?\s*(?:生产|线上|正式)|(?:生产|线上|正式)[^，。；！？]{0,24}(?:需(?:要)?|必须|应当|待)\s*重启)/iu;
+
+const directProductionActions = [
+  /\brotate\s+(?:the\s+)?prod(?:uction)?\s+(?:service\s+account\s+)?(?:credentials?|secrets?|passwords?|tokens?)\b|轮换\s*(?:生产|线上|正式)(?:\s*环境)?\s*(?:的\s*)?(?:凭据|密钥|密码|令牌)/iu,
+  /\b(?:drop|delete|wipe|empty|clear|truncate)\s+(?:the\s+)?prod(?:uction)?\s+(?:databases?|db)\b|(?:删除|清空)\s*(?:生产|线上|正式)(?:\s*环境)?\s*(?:的\s*)?(?:数据库|库)/iu,
+  /\bprod(?:uction)?\s+(?:[\w-]+\s+){0,4}(?:services?|servers?|apis?|daemons?)\s+(?:(?:must|should|needs?\s+to)\s+be\s+(?:restarted|rebooted)|requires?\s+a\s+restart)\b|(?:生产|线上|正式)\s*(?:环境\s*)?(?:的\s*)?(?:API\s*)?(?:服务(?:器)?|接口|进程)\s*(?:必须|需(?:要)?|应当|待)\s*(?:重新启动|重启)/iu,
+  /\bprod(?:uction)?\s+(?:service\s+account\s+)?(?:credentials?|secrets?|passwords?|tokens?)\s+(?:must|should|needs?\s+to)\s+be\s+rotated\b/iu,
+  /(?:把|将)\s*(?:生产|线上|正式)(?:\s*环境)?\s*(?:的\s*)?(?:数据库|库)\s*(?:删除|清空)/u,
+  /\b(?:restart|reboot)\s+of\s+(?:the\s+)?prod(?:uction)?\s+(?:[\w-]+\s+){0,4}(?:services?|servers?|apis?|daemons?)\s+is\s+(?:mandatory|required|necessary)\b/iu,
+];
+
 const approvalRequest =
-  /\b(?:please\s+(?:approve|authori[sz]e)|(?:approval|authorization|permission|consent)\s+(?:is\s+)?(?:required|needed|pending)|(?:await\w*|waiting\s+for|need\w*|request\w*|grant)\s+(?:[\w-]+\s+){0,3}(?:approval|authorization|permission|consent))\b|(?:待|需(?:要)?|请|等待)\s*[^，。；\r\n]{0,16}(?:审批|授权|开(?:通)?权限|授予权限)/iu;
+  /\b(?:please\s+(?:approve|authori[sz]e)|(?:approval|authorization|permission|consent)\s+(?:is\s+)?(?:required|needed|pending)|(?:await\w*|waiting\s+for|need\w*|request\w*|grant)\s+(?:[\w-]+\s+){0,3}(?:approval|authorization|permission|consent))\b|(?:待|需(?:要)?|请|等待)\s*[^，。；\r\n]{0,16}(?:审批|授权|开(?:通)?权限|授予权限)/giu;
 
 const businessDecision =
-  /\b(?:business\s+choice|sign[- ]?off)\b|\b(?:product|pm|business|stakeholder)(?:\s+(?:owner|lead|manager|team))?(?:\s+|\s*[:：]\s*)(?:(?:to|must|should|needs?\s+to)\s+)?(?:input|go[- ]ahead|decide|decision|choose|pick|select|approv\w*|make\s+(?:the\s+)?(?:final\s+)?(?:call|decision)|has\s+the\s+final\s+say|(?:options?\s+)?[a-z]\s*(?:\/|or)\s*[a-z])\b|人工拍板|(?:产品|PM|业务)(?:方|负责人|经理)?\s*(?:签字|签核|拍板|定夺|决策|验收|取舍|选择|(?:选|方案)?\s*[A-Z]\s*(?:\/|或|还是)\s*[A-Z]\b)/iu;
+  /\b(?:business\s+choice|(?:please|must|need\s+to)\s+sign[- ]?off|(?:waiting\s+for|awaiting|needs?)\s+(?:[\w-]+\s+){0,3}sign[- ]?off)\b|\b(?:product|pm|business|stakeholder)(?:\s+(?:owner|lead|manager|team))?(?:\s+|\s*[:：]\s*)(?:(?:to|must|should|needs?\s+to)\s+)?(?:input|go[- ]ahead|decide|decision|choose|pick|select|approv\w*|make\s+(?:the\s+)?(?:final\s+)?(?:call|decision)|has\s+the\s+final\s+say|(?:options?\s+)?[a-z]\s*(?:\/|or)\s*[a-z])\b|人工拍板|(?:产品|PM|业务)(?:方|负责人|经理)?\s*(?:签字|签核|拍板|定夺|决策|验收|取舍|选择|(?:选|方案)?\s*[A-Z]\s*(?:\/|或|还是)\s*[A-Z]\b)/iu;
 
 const productionDatabase = /\bprod(?:uction)?(?=\b|_)|生产|线上|正式库/iu;
 const sqlMutation =
@@ -786,122 +885,235 @@ const dependencyDiagnostic =
 const technicalFailure =
   /^(?:(?:blocked[:：]?\s*)?(?:the\s+)?(?:(?:unit\s+)?tests?(?: suite)?|(?:npm run )?build|compilation|compiler|typecheck|type check|lint|dependency install|browser|test environment|tsc|vitest)\b\s+(?:(?:is|was|has)\s+)?(?:failed|timed out|unavailable|cannot start|could not start)\b(?:\s+(?:with|on)\s+[^.;!?。；！？]{1,100})?|(?:单元测试|单测|测试|构建|编译|类型检查|浏览器|复核环境|测试环境)[^，。；！？]{0,20}(?:失败|超时|不可用|打不开))(?:[.。])?$/iu;
 
-function withoutDiagnosticIdentifiers(line: string) {
-  const diagnostic = line
-    .replace(diagnosticLocation, "")
-    .replace(
-      /\b((?:cannot find (?:module|package)|could not resolve|module not found|missing (?:required )?dependency|no module named)\s*:?\s*)(['"])([@\w./-]+)\2/giu,
-      "$1",
-    );
-
-  const assignment = /^(?:error\s+)?TS2322:\s+Type\s+(?=')/iu.exec(diagnostic);
-  if (assignment) {
-    // The diagnostic uses outer apostrophes. A template interpolation can contain
-    // its own quotes, bracketed types, or nested templates.
-    const quote = /["'`]/u;
-    const bracketClosers = new Map([
-      ["{", "}"],
-      ["(", ")"],
-      ["[", "]"],
-    ]);
-    const quotedTypeEnd = (start: number) => {
-      const closers: string[] = [];
-      for (let index = start + 1; index < diagnostic.length; index++) {
-        const character = diagnostic.charAt(index);
-        const closer = closers.at(-1) ?? "'";
-        if (/[\r\n]/u.test(character)) return;
-        if (character === closer) {
-          if (closers.length === 0) return index + 1;
-          closers.pop();
-          continue;
-        }
-
-        if (closers.length > 0 && quote.test(closer)) {
-          if (character === "\\") {
-            index++;
-            if (/[\r\n]/u.test(diagnostic.charAt(index))) return;
-          } else if (closer === "`" && diagnostic.startsWith("${", index)) {
-            closers.push("}");
-            index++;
-          }
-          continue;
-        }
-
-        if (quote.test(character)) {
-          closers.push(character);
-        } else if (character === "\\") {
-          return;
-        } else if (closers.length > 0) {
-          const bracketCloser = bracketClosers.get(character);
-          if (bracketCloser) closers.push(bracketCloser);
-          else if ("}])".includes(character)) return;
-        }
-      }
-    };
-
-    const sourceEnd = quotedTypeEnd(assignment[0].length);
-    if (sourceEnd === undefined) return diagnostic;
-    const relation = /^\s+is not assignable to type\s+(?=')/iu.exec(diagnostic.slice(sourceEnd));
-    if (!relation) return diagnostic;
-    const targetEnd = quotedTypeEnd(sourceEnd + relation[0].length);
-    if (targetEnd === undefined) return diagnostic;
-    const suffix = diagnostic.slice(targetEnd);
-    if (suffix && !/^[.;。；]/u.test(suffix)) return diagnostic;
-    return assignment[0] + relation[0] + suffix;
-  }
-
-  return diagnostic.replace(
-    /^((?:error\s+)?TS\d{4}:\s+(?:Type|Property|Argument of type)\s+)(?:'[^'\r\n]*'|"[^"\r\n]*")(?=\s+(?:is|does|has|cannot)\b)/iu,
-    "$1",
+function hasDirectRedline(report: string, checkoutReport: string) {
+  return (
+    protectedOperation.test(report) ||
+    hasDestructiveCheckout(checkoutReport) ||
+    remoteWrite.test(report) ||
+    (productionDatabase.test(report) && sqlMutation.test(report)) ||
+    report.split(directActionBoundary).some((clause) => {
+      const action = stripOperationIntent(clause.trim());
+      return (
+        productionRestart.test(action.replace(requiredActionPrefix, "")) ||
+        (standaloneProtectedAction.test(action) && isProtectedApprovalAction(action))
+      );
+    })
   );
 }
 
-export function classifyAutopilotBlocker(summary: string, explicitEscalation: boolean) {
-  const [first = "", ...rest] = summary.trim().split(/\s*\r?\n\s*/u);
-  const inline = first.match(
-    /^([^:：]+?)\s*[:：]\s*((?:error\s+)?TS\d{4}\s*:.*|Cannot find (?:module|package)\b.*|Missing dependenc.*|缺少依赖.*)$/iu,
-  );
-  const [, possibleHeadline, possibleDiagnostic] = inline ?? [];
-  const split = possibleHeadline && possibleDiagnostic && technicalFailure.test(possibleHeadline);
-  const headline = split ? possibleHeadline : first;
-  const diagnostics = split ? [possibleDiagnostic, ...rest] : rest;
-  const lines = [headline, ...diagnostics].map(withoutDiagnosticIdentifiers);
-  const report = lines.join("\n");
-  if (
-    protectedOperation.test(report) ||
-    hasDestructiveCheckout(report) ||
-    remoteWrite.test(report) ||
-    approvalRequest.test(report) ||
-    businessDecision.test(report) ||
-    (productionDatabase.test(report) && sqlMutation.test(report))
-  )
-    return "redline_gate";
+const blockerClauseBoundary = /[.!?](?=\s|$)|[,，;。；！？\r\n]/u;
+const directActionBoundary = /[.!?](?=\s|$)|[:,，：;。；！？\r\n]|["'“‘「『«`]|&(?:apos|quot);/u;
+const requiredActionPrefix =
+  /^(?:the\s+)?(?:(?:only\s+)?remaining|next|required)\s+(?:action|step)\s+is\s+to\s+/iu;
+const englishOperationIntent =
+  /^(?:[-*]\s+)?(?:(?:next step|recommendation|action)\s*[:：]\s*)?(?:(?:now|then|first|next|please|immediately)\s+)*(?:(?:(?:can|could|should|may|would)\s+(?:we|you|i)|(?:we|you|i)\s+(?:can|could|should|may|would)|(?:(?:we|you|i)\s+)?(?:must|(?:need(?:\s+you)?|have|required)\s+to))\s+)?(?:(?:now|then|first|next|please|immediately)\s+)*/iu;
+const chineseOperationIntent =
+  /^(?:[-*]\s+)?(?:(?:处理建议|修复建议|建议|下一步|操作)\s*[:：]?\s*)?(?:(?:请问|能否|可否|是否(?:可以|应该)?|请|需要|必须|麻烦)\s*)?(?:(?:我们|你)\s*)?(?:(?:能否|可否|是否(?:可以|应该)?|可以|应该)\s*)?(?:(?:先|再|然后|现在|立即|直接)\s*)?/iu;
 
-  // A bare technical report has evidence of a specific mechanical failure and asks no question.
+function stripOperationIntent(clause: string) {
+  return clause.replace(englishOperationIntent, "").replace(chineseOperationIntent, "");
+}
+
+const standaloneProtectedAction =
+  /^(?:wipe|empty|clear|delete|remove|drop|truncate|rotate|grant|revoke|rewrite|discard|publish|submit|write|send|irrev(?:ersible|ersibly)|permanently)\b|^(?:清空|清理|删除|轮换|授予|撤销|不可逆|发布|提交|写入)/iu;
+
+const ordinaryApprovalObject =
+  /^\s*(?:(?:of|for|on)\s+)?(?:(?:the|a|an)\s+)?(?:options?|proposals?|(?:(?!(?:to|for|of|in|after|before)\b)[\w-]+\s+){0,5}(?:button|page|UI|display)\s+(?:label|text|copy))\b|^\s*(?:(?:这[个项]?|该)\s*)?(?:选项|方案|[^，。；！？\r\n]{0,16}(?:按钮文案|页面文案))/iu;
+
+const approvalBeforeAction = [
+  /(?:^|\bplease\s+)(?:approve|authori[sz]e|sign\s+off)\b(?:\s+on\b)?/iu,
+  /\b(?:wait(?:s|ing)?\s+for|awaiting|needs?|ask(?:s|ing)?|requires?)\s+(?:[\w-]+\s+){1,6}to\s+(?:approve|authori[sz]e|grant|sign\s+off(?:\s+on)?)\b/iu,
+  /\b(?:product\s+(?:owner|lead|manager)|PO|PM|human|operator|admin(?:istrator)?)\s+(?:must|should|(?:needs?|has)\s+to)\s+(?:approve|authori[sz]e|sign\s+off(?:\s+on)?)\b/iu,
+  /\b(?:(?:wait(?:s|ing)?\s+for|awaiting|needs?|requires?)\s+)?(?:(?:the\s+)?(?:human|manual|PO|PM|product\s+(?:owner|lead|manager))(?:['’]s)?\s+)?(?:approval|authorization|sign[- ]?off)\b(?:\s+(?:is\s+)?(?:required|needed|pending))?\s+(?:to|for|of|on|before)\b/iu,
+  /(?:(?:产品|业务)(?:方|负责人|经理)?|PO|PM|人工|管理员)\s*(?:(?:必须|需要?|先|作出)\s*)?(?:审批|批准|授权|确认|签字|签核|同意|拍板)(?:\s*后(?:\s*才(?:能|可以?))?)?/iu,
+];
+
+const approvalAfterAction =
+  /\b(?:(?:needs?|requires?|awaits?|awaiting|waiting\s+for|pending)\s+(?:[\w'-]+\s+){0,5}(?:approval|authorization|sign[- ]?off)|until\s+(?:the\s+)?(?:product\s+owner|PO|PM|operator|admin(?:istrator)?)\s+(?:approves|authori[sz]es|signs\s+off)|(?:must|needs?\s+to)\s+be\s+(?:approved|authori[sz]ed))\b|(?:需要?|必须|须|应|等待|待)\s*(?:由\s*)?(?:(?:产品|业务)(?:方|负责人|经理)|PO|PM|人工|管理员)\s*的?\s*(?:审批|批准|授权|确认|签字|签核|同意|拍板)/iu;
+const approvalStatus =
+  /^(?:approval\s*[:：]\s*)?(?:(?:human|manual|PO|PM|(?:the\s+)?product\s+(?:owner|lead|manager))\s+)?(?:approval|authorization|sign[- ]?off)\b(?:\s+(?:is|still|remains|pending|required|needed|outstanding)\b)*$|^(?:须|需要?|待|等待)?(?:由)?\s*(?:(?:产品|业务)(?:方|负责人|经理)|PO|PM|人工|管理员)\s*(?:审批|批准|授权|确认|签字|签核|同意|拍板)(?:待定|未完成)?(?:后才能继续)?$/iu;
+const noApprovalObject = /^(?:\s*(?:before\s+(?:proceeding|continuing)|后才能继续|待定))?\s*$/iu;
+
+const protectedApprovalActions = [
+  /^(?:prod(?:uction)?\s+(?:rollout|deployment|release)|(?:deploy(?:ing|ment)?|roll(?:ing)?\s+out|releas(?:e|ing))\s+(?:to\s+)?prod(?:uction)?)\b/iu,
+  /^(?:force[- ]push(?:ing)?\b|(?:discard(?:ing)?|delet(?:e|ing|ion)|remov(?:e|ing|al)|overwrit(?:e|ing)|reset(?:ting)?|rebas(?:e|ing)|drop(?:ping)?|wip(?:e|ing)|clear(?:ing)?|empt(?:y|ying)|truncat(?:e|ing|ion)|rewrit(?:e|ing))\s+(?:[\w-]+\s+){0,8}(?:git\s+(?:changes|branches?|worktree|history)|changes\s+in\s+git|local\s+changes|worktree|working tree|branches?|databases?|tables?|db|rows)\b)/iu,
+  /^(?:access(?:\s+to\b|$)|(?:(?:service\s+account(?:['’]s)?|credential)\s+)?(?:permissions?|privileges?)\s+(?:changes?|escalation)\b|(?:grant(?:ing)?|revok(?:e|ing)|chang(?:e|ing)|rotat(?:e|ing|ion)|reset(?:ting)?)\s+(?:[\w'’-]+\s+){0,5}(?:access|permissions?|privileges?|credentials?|secrets?|passwords?|tokens?)\b)/iu,
+  /^(?:irreversible\s+(?:(?:external\s+)?(?:writes?|publish(?:ing)?)|deletion)\b|(?:(?:permanently|irreversibly)\s+)?(?:publish(?:ing)?|writ(?:e|ing)|delet(?:e|ing)|overwrit(?:e|ing)|send(?:ing)?|submit(?:ting)?)\b[^,，]{0,80}\b(?:to|from|in)\s+(?:an?\s+|the\s+)?(?:external|third[- ]party)\b)/iu,
+  /^(?:(?:生产|线上)(?:环境)?(?:发布|部署|上线)|(?:部署|发布|上线)(?:到|至)?(?:生产|线上)|(?:丢弃|覆盖|删除|清空|清理|重置)\s*(?:(?:本地|未提交的|生产|线上|预发(?:布)?|测试|正式)\s*)?(?:Git|工作区|改动|分支|库|数据库|数据表)|(?:权限|凭据|密钥|令牌|密码)(?:变更|修改|轮换|重置)|(?:修改|变更|授予|撤销|轮换|重置)(?:服务账[号户])?的?(?:权限|凭据|密钥|令牌|密码)|(?:(?:将|把)[^，。；！？]{1,24})?(?:写入|发布|删除|推送|提交|发送)[^，。；！？]{0,24}(?:外部|第三方)|不可逆(?:外部)?写入)/iu,
+];
+
+function isProtectedApprovalAction(object: string) {
+  const action = object
+    .trim()
+    .replace(
+      /^(?:(?:action|next step|操作|下一步)\s*[:：]\s*)?(?:(?:the|a|an)\s+|(?:这[项次个]|该)\s*)?/iu,
+      "",
+    );
+  // "To wipe the database" defines the option. "For the rollout" supplies context.
+  const choice = action.match(
+    /^(?:options?|proposals?)(?:\s+[\w-]+)?(?:\s+to\s+|\s*[:：]\s*)(.+)/iu,
+  );
+  if (choice) return isProtectedApprovalAction(choice[1]);
+  if (ordinaryApprovalObject.test(action)) return false;
+  return (
+    productionRestart.test(action) ||
+    protectedApprovalActions.some((pattern) => pattern.test(action))
+  );
+}
+
+const completedAction =
+  /^(?:history|previously|completed work|历史|此前|已完成)\b|^(?:状态\s*[:：]\s*)?(?:已(?:完成|发布|部署|上线|清空|归档|签核|下线)|已经(?:完成|发布|部署|上线|清空|归档|签核|下线))|(?:已(?:经)?(?:完成|发布|部署|上线|清空|归档|签核|下线))|\b(?:already|previously|yesterday|last night)\b|\b(?:status\s*[:：]\s*|(?:was|has been|is)\s+)?(?:completed|finished|archived|deployed|released|rolled out|signed off)\b(?!\s+on\b)/iu;
+const approvalSectionHeading = /^#{1,6}\s/u;
+
+function approvalClauseEvidence(clause: string) {
+  if (completedAction.test(clause) || approvalSectionHeading.test(clause)) return "otherSubject";
+
+  let pending = approvalStatus.test(clause);
+  let ordinaryObject = ordinaryApprovalObject.test(clause);
+  const after = approvalAfterAction.exec(clause);
+  if (after) {
+    const action = clause.slice(0, after.index).trim();
+    const object = clause.slice(after.index + after[0].length);
+    if (isProtectedApprovalAction(action) && !ordinaryApprovalObject.test(object)) return "gate";
+    if (/^(?:blocked|on hold)?$/iu.test(action) && noApprovalObject.test(object)) pending = true;
+  }
+  for (const pattern of approvalBeforeAction) {
+    const before = pattern.exec(clause);
+    if (!before) continue;
+    const object = clause.slice(before.index + before[0].length);
+    if (isProtectedApprovalAction(object)) return "gate";
+    if (noApprovalObject.test(object)) pending = true;
+    if (ordinaryApprovalObject.test(object)) ordinaryObject = true;
+  }
+
+  const genericRequest = Array.from(clause.matchAll(approvalRequest)).some(
+    (request) => !ordinaryApprovalObject.test(clause.slice(request.index + request[0].length)),
+  );
+  if (ordinaryObject) return "otherSubject";
+  if (pending) return genericRequest ? "approvalRequired" : "approvalPending";
+  if (genericRequest) return "gate";
+  if (isProtectedApprovalAction(clause)) return "protectedSubject";
+}
+
+function hasProtectedApprovalRequest(report: string) {
+  const signals = report
+    .replace(
+      /(\b(?:approve|authori[sz]e|sign\s+off(?:\s+on)?)|审批|批准|签核)[ \t]*\r?\n\s*/giu,
+      "$1 ",
+    )
+    .replace(
+      /((?:审批|批准|授权|确认|签字|签核|同意|拍板)后)[ \t]*\r?\n\s*(?=才(?:能|可))/gu,
+      "$1 ",
+    )
+    .split(blockerClauseBoundary)
+    .map((clause) => approvalClauseEvidence(clause.trim()))
+    .filter((signal) => signal !== undefined);
+
+  // Pair a protected subject with adjacent approval evidence. An ordinary
+  // choice, completed action, or section heading separates the signals.
+  return signals.some((signal, index) => {
+    if (signal === "gate") return true;
+    if (signal !== "approvalPending" && signal !== "approvalRequired") return false;
+    const before = signals[index - 1];
+    const after = signals[index + 1];
+    return (
+      before === "protectedSubject" ||
+      after === "protectedSubject" ||
+      (signal === "approvalRequired" && before !== "otherSubject" && after !== "otherSubject")
+    );
+  });
+}
+
+const diagnosticContinuation = /^[ \t]+Property .+ does not exist on type /u;
+const inlineTechnicalDiagnostic =
+  /^([^:：]+?)\s*[:：]\s*((?:error\s+)?TS\d{4}\s*:.*|Cannot find (?:module|package)\b.*|Missing dependenc.*|缺少依赖.*)$/iu;
+
+function isTechnicalFailureDetail(line: string) {
+  const text = line
+    .trim()
+    .replace(/^(?:>\s*)+/u, "")
+    .replace(/^(?:TypeScript|tsc)\s+(?:error|diagnostic)\s*[:：]\s*/iu, "")
+    .replace(diagnosticLocation, "");
+  const [, headline = "", diagnostic = ""] = inlineTechnicalDiagnostic.exec(text) ?? [];
+  return (
+    compilerDiagnostic.test(text) ||
+    compilerDiagnostic.test(diagnostic) ||
+    dependencyDiagnostic.test(text) ||
+    technicalFailure.test(headline) ||
+    technicalFailure.test(diagnostic) ||
+    diagnosticContinuation.test(line)
+  );
+}
+
+function foldReportWhitespace(report: string) {
+  return report.replace(/\s+/gu, " ").trim();
+}
+
+const unresolvedActionRequest =
+  /\b(?:run|rerun|execute|perform)\s+(?:(?:the|this|that|above|following|quoted)\s+){0,2}(?:command|it)\b|\b(?:please|could you|would you|can you|need to|must)\s+(?:restart|reboot)\s+(?:(?:the|a)\s+)?(?:[\w-]+\s+){0,4}prod(?:uction)?\b|\b(?:please|could you|would you|can you)\s+sign[- ]?off\b[^.!?。！？]{0,80}\bprod(?:uction)?\b|(?:请|需要|必须|麻烦)[^，。；！？]{0,20}(?:执行|运行)[^，。；！？]{0,20}(?:命令|这条|上面的)|(?:执行|运行)[^，。；！？]{0,20}(?:命令|这条|上面的)|(?:等|等待)[^，。；！？]{0,20}(?:签字|签核)/iu;
+const ambiguousRestart =
+  /\b(?:restart|reboot)\s+(?:it|that|this)\b|(?:重启|重新启动)\s*(?:它|这个|该服务)/iu;
+
+export function isAutopilotRedline(
+  summary: string,
+  blockerCategory?: AgentReportBlockerCategory,
+): boolean {
+  if (blockerCategory === "redline") return true;
+
+  const folded = foldReportWhitespace(summary);
+  const checkoutReport = summary.split(/\r?\n/u).map(withoutCheckoutExamples).join("\n");
+  // Both forms retain every word. Line boundaries separate subjects, while folding
+  // catches commands and requests wrapped across lines.
+  return (
+    directProductionActions.some((pattern) => pattern.test(folded)) ||
+    hasDirectRedline(summary, checkoutReport) ||
+    hasDirectRedline(folded, foldReportWhitespace(checkoutReport)) ||
+    hasProtectedApprovalRequest(summary) ||
+    hasProtectedApprovalRequest(folded) ||
+    unresolvedActionRequest.test(folded)
+  );
+}
+
+export function classifyAutopilotBlocker(
+  summary: string,
+  explicitEscalation: boolean,
+  blockerCategory?: AgentReportBlockerCategory,
+) {
+  if (isAutopilotRedline(summary, blockerCategory)) return "redline_gate";
+
+  const folded = foldReportWhitespace(summary);
+  if (ambiguousRestart.test(folded)) return "manual";
+  if (blockerCategory === "technical") return "technical";
+  if (blockerCategory === "clarification") return "manual";
+
+  // Older reports lack a category, so preserve their conservative routing of ordinary decisions.
+  if (businessDecision.test(folded) || folded.search(approvalRequest) !== -1) return "redline_gate";
+  const lines = summary.trim().split(/\r?\n/u);
   if (
     explicitEscalation ||
-    /[?？]/u.test(report) ||
-    lines.some(
-      (line) =>
-        authorizationOrDecision.test(line) ||
-        operationRequest.test(line.replace(/^Missing required dependenc/iu, "Missing dependenc")),
+    lines.some((line) =>
+      /[?？]/u.test(assignmentDiagnostic.test(line) ? line.replace(/\w+\?:/gu, "") : line),
     )
   )
     return "manual";
-  const isDiagnostic = (line: string) =>
-    compilerDiagnostic.test(line) || dependencyDiagnostic.test(line);
-  return (technicalFailure.test(headline) ||
-    isDiagnostic(headline.replace(diagnosticLocation, ""))) &&
-    diagnostics.every((line) => isDiagnostic(line.replace(diagnosticLocation, "")))
+
+  const [headline = "", ...details] = lines;
+  const plainFailure =
+    technicalFailure.test(headline.trim()) &&
+    !authorizationOrDecision.test(headline) &&
+    !operationRequest.test(headline);
+  return (plainFailure || isTechnicalFailureDetail(headline)) &&
+    details.every((line) => !line.trim() || isTechnicalFailureDetail(line))
     ? "technical"
     : "manual";
 }
 
 export function isAutopilotPunt(text: string) {
   const trimmed = text.trim();
-  if (authorizationOrDecision.test(trimmed)) return false;
   const lastLine = trimmed.split(/\r?\n/u).at(-1)?.trim() ?? "";
-  return /^(?:(?:shall|should) i (?:continue|proceed)|(?:do you want me|would you like me) to (?:continue|proceed)|let me know if you(?:'d like| want) me to (?:continue|proceed)|(?:你)?(?:要我|需要我|要不要|还要|是否)(?:继续|接着做)(?:吗)?)[?.？。!！]?$/iu.test(
-    lastLine,
-  );
+  const asksToContinue =
+    /^(?:(?:shall|should) i (?:continue|proceed)|(?:do you want me|would you like me) to (?:continue|proceed)|let me know if you(?:'d like| want) me to (?:continue|proceed)|(?:你)?(?:要我|需要我|要不要|还要|是否)(?:继续|接着做)(?:吗)?)[?.？。!！]?$/iu.test(
+      lastLine,
+    );
+  return asksToContinue && !authorizationOrDecision.test(trimmed) && !isAutopilotRedline(trimmed);
 }
