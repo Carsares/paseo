@@ -55,7 +55,11 @@ export const AgentTracks = memo(function AgentTracks({
   reserveSpace: boolean;
   activeSubagentsOnly?: boolean;
 }): ReactElement {
-  const subagentRows = useSubagentsForParent({ serverId, parentAgentId: agentId });
+  const subagentRows = useSubagentsForParent({
+    serverId,
+    parentAgentId: agentId,
+    includeDescendants: activeSubagentsOnly,
+  });
   const tasks = useSessionStore((state): TodoEntry[] | undefined =>
     state.sessions[serverId]?.agentTasks.get(agentId),
   );

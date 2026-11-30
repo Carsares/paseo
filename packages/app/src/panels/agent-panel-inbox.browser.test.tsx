@@ -1831,6 +1831,149 @@ it("shows only running child conversations in the compact composer track", async
   await expect.element(track).not.toBeInTheDocument();
 });
 
+it.each([undefined, "b"])(
+  "shows and opens active descendants in the main control track (rootMessageId=%s)",
+  async (rootMessageId) => {
+    const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+    vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+      requestId: "active-descendant-test",
+      workspaceId: pane.workspaceId,
+      entries: [],
+      anchors: rootMessageId
+        ? [
+            {
+              workspaceId: pane.workspaceId,
+              mainAgentId: agentId,
+              topicKey: `msg:${rootMessageId}`,
+              rootMessageId,
+              rootPromptText: "Topic b",
+              leadAgentId: "review-lead",
+              leadTitle: "Review lead",
+              createdAt: "2026-04-20T00:00:00.000Z",
+              updatedAt: "2026-04-20T00:00:00.000Z",
+            },
+          ]
+        : [],
+      error: null,
+    });
+    const layout = useWorkspaceLayoutStore.getState();
+    const previousMode = layout.layoutMode;
+    layout.setLayoutMode("split-panes");
+    try {
+      await mountTopicConversation(client, true, 1000);
+      const main = useSessionStore.getState().sessions[serverId]!.agents.get(agentId)!;
+      const lead: Agent = {
+        ...main,
+        id: "review-lead",
+        title: "Review lead",
+        parentAgentId: agentId,
+        labels: { [PARENT_AGENT_ID_LABEL]: agentId },
+      };
+      const running = {
+        status: "running",
+        turn: {
+          phase: "open",
+          turnId: "working-turn",
+          startedAt: null,
+          cancellationRequestId: null,
+        },
+      } as const;
+      const reviewer: Agent = {
+        ...lead,
+        ...running,
+        id: "nested-reviewer",
+        title: "Nested reviewer",
+        parentAgentId: lead.id,
+        labels: { [PARENT_AGENT_ID_LABEL]: lead.id },
+      };
+      const deeper: Agent = {
+        ...reviewer,
+        id: "deep-reviewer",
+        title: "Deep reviewer",
+        status: "initializing",
+        turn: lead.turn,
+        parentAgentId: reviewer.id,
+        labels: { [PARENT_AGENT_ID_LABEL]: reviewer.id },
+      };
+      const publish = (branch: Agent, ...descendants: Agent[]) =>
+        act(() =>
+          store.setAgents(
+            serverId,
+            new Map([main, branch, ...descendants].map((agent) => [agent.id, agent])),
+          ),
+        );
+
+      const track = page.getByTestId("subagents-track-header");
+      const leadRow = page.getByTestId("subagents-track-row-review-lead");
+      const reviewerRow = page.getByTestId("subagents-track-row-nested-reviewer");
+      const deeperRow = page.getByTestId("subagents-track-row-deep-reviewer");
+      publish(lead, reviewer, deeper);
+      await expect.element(track).toHaveAccessibleName("2 working");
+      await track.click();
+      await expect.element(leadRow).not.toBeInTheDocument();
+      await expect.element(reviewerRow.getByText("↳ Review lead")).toBeVisible();
+      await expect.element(deeperRow.getByText("↳ Review lead")).toBeVisible();
+
+      publish({ ...lead, ...running }, reviewer);
+      await expect.element(track).toHaveAccessibleName("2 working");
+      await expect.element(leadRow).toBeVisible();
+      await expect.element(reviewerRow).toBeVisible();
+
+      publish(lead, { ...reviewer, status: "idle", turn: lead.turn });
+      await expect.element(track).not.toBeInTheDocument();
+      publish(lead, reviewer);
+      await expect.element(track).toHaveAccessibleName("1 working");
+      publish(lead, { ...reviewer, archivedAt: new Date("2026-04-20T00:02:00.000Z") });
+      await expect.element(track).not.toBeInTheDocument();
+
+      publish(lead, reviewer);
+      await track.click();
+      await reviewerRow.click();
+      expect(selectFocusedConversation(useWorkspaceLayoutStore.getState())?.target).toEqual({
+        kind: "agent",
+        agentId: reviewer.id,
+      });
+    } finally {
+      act(() => {
+        layout.purgeWorkspace(topicWorkspaceKey!);
+        layout.setLayoutMode(previousMode);
+      });
+    }
+  },
+);
+
+it("keeps a non-main conversation track limited to its direct children", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  await mountTopicConversation(client, true, 390, false, [quoteAnswer], {
+    rewindRecovery: "subagent",
+  });
+  const agent = useSessionStore.getState().sessions[serverId]!.agents.get(agentId)!;
+  const child: Agent = {
+    ...agent,
+    id: "direct-child",
+    title: "Direct child",
+    parentAgentId: agentId,
+    labels: { [PARENT_AGENT_ID_LABEL]: agentId },
+  };
+  const grandchild: Agent = {
+    ...child,
+    id: "grandchild",
+    parentAgentId: child.id,
+    labels: { [PARENT_AGENT_ID_LABEL]: child.id },
+    status: "initializing",
+  };
+  act(() =>
+    store.setAgents(serverId, (agents) =>
+      new Map(agents).set(child.id, child).set(grandchild.id, grandchild),
+    ),
+  );
+  const track = page.getByTestId("subagents-track-header");
+  await expect.element(track).toBeVisible();
+  await track.click();
+  await expect.element(page.getByTestId("subagents-track-row-direct-child")).toBeVisible();
+  await expect.element(page.getByTestId("subagents-track-row-grandchild")).not.toBeInTheDocument();
+});
+
 it("preserves a wide detail draft after reading removes the topic from the unread filter", async () => {
   const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
   const response =

@@ -9,9 +9,10 @@ import type { SubagentRow } from "./select";
 import { isFinishedSubagent } from "./archive-finished";
 import { providerSubagentLifecycleStatus } from "./provider-store";
 
-function presentationStatus(row: SubagentRow) {
+function presentationStatus(row: SubagentRow, includeInitializing: boolean) {
   if (row.kind === "paseo") {
-    if (row.turn.phase === "open") return "running";
+    if (row.turn.phase === "open" || (includeInitializing && row.status === "initializing"))
+      return "running";
     return row.status === "running" ? "idle" : row.status;
   }
   return providerSubagentLifecycleStatus(row.status);
@@ -39,7 +40,10 @@ export interface SubagentRowPresentationData {
   statusBucket: SidebarStateBucket | null;
 }
 
-export function buildSubagentRowPresentationData(row: SubagentRow): SubagentRowPresentationData {
+export function buildSubagentRowPresentationData(
+  row: SubagentRow,
+  includeInitializing = false,
+): SubagentRowPresentationData {
   // The task distinguishes siblings in a fan-out, so it names the row when present. Providers
   // own the compact secondary context because model, effort, and usage semantics differ.
   const description = resolveRowLabel(row.description);
@@ -47,7 +51,7 @@ export function buildSubagentRowPresentationData(row: SubagentRow): SubagentRowP
   const label = row.kind === "paseo" ? (row.resident?.role ?? title) : (description ?? title);
   const providerSubtitle = row.kind === "provider" ? resolveRowLabel(row.subtitle) : null;
   const subtitle = providerSubtitle ?? (description ? title : null);
-  const status = presentationStatus(row);
+  const status = presentationStatus(row, includeInitializing);
   return {
     key: `${row.kind}_subagent_${row.id}`,
     kind: "agent",
@@ -95,8 +99,9 @@ export interface SubagentPillPresentation {
 export function buildSubagentPillPresentation(
   t: TFunction,
   rows: readonly SubagentRow[],
+  includeInitializing = false,
 ): SubagentPillPresentation {
-  const counts = summarizeSubagentStatus(rows);
+  const counts = summarizeSubagentStatus(rows, includeInitializing);
   if (counts.length === 0) {
     const label = totalLabel(t, rows.length);
     return { segments: [{ bucket: null, text: label }], accessibilityLabel: label };
@@ -134,8 +139,13 @@ function totalLabel(t: TFunction, total: number): string {
 /**
  * Empty when every child is done: a finished fan-out is not worth a colour above the composer.
  */
-function summarizeSubagentStatus(rows: readonly SubagentRow[]): SubagentStatusCount[] {
-  const buckets = rows.map((row) => buildSubagentRowPresentationData(row).statusBucket);
+function summarizeSubagentStatus(
+  rows: readonly SubagentRow[],
+  includeInitializing: boolean,
+): SubagentStatusCount[] {
+  const buckets = rows.map(
+    (row) => buildSubagentRowPresentationData(row, includeInitializing).statusBucket,
+  );
   return ACTIVE_STATUS_BUCKET_ORDER.flatMap((bucket) => {
     const count = buckets.filter((candidate) => candidate === bucket).length;
     return count > 0 ? [{ bucket, count }] : [];

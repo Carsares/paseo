@@ -60,9 +60,13 @@ const IDLE_ARCHIVE_FINISHED_STATUS: ArchiveFinishedStatus = { kind: "idle" };
 
 const ROW_ICON_SIZE = 14;
 
-function useRowPresentation(row: SubagentRow, serverId: string): WorkspaceTabPresentation {
+function useRowPresentation(
+  row: SubagentRow,
+  serverId: string,
+  activeOnly: boolean,
+): WorkspaceTabPresentation {
   const icon = useProviderIcon(row.provider, serverId);
-  const data = buildSubagentRowPresentationData(row);
+  const data = buildSubagentRowPresentationData(row, activeOnly);
   return {
     ...data,
     tooltip: data.label,
@@ -93,7 +97,9 @@ export function SubagentsTrack({
   ).filter(({ action, supported }) => supported && (action === "create" || pane?.host === "sheet"));
 
   const rows = activeOnly
-    ? allRows.filter((row) => buildSubagentRowPresentationData(row).statusBucket === "running")
+    ? allRows.filter(
+        (row) => buildSubagentRowPresentationData(row, true).statusBucket === "running",
+      )
     : allRows;
   const actions = activeOnly ? [] : residentActions;
   const visibleArchiveStatus = activeOnly ? IDLE_ARCHIVE_FINISHED_STATUS : archiveFinishedStatus;
@@ -108,7 +114,7 @@ export function SubagentsTrack({
     return null;
   }
 
-  const pill = buildSubagentPillPresentation(t, rows);
+  const pill = buildSubagentPillPresentation(t, rows, activeOnly);
   const finishedCount = countFinishedSubagents(rows);
   const showArchiveFinished = finishedCount > 0 || isArchivingFinished || isArchiveFinishedFailed;
   const sheets = rows.map(sheetTabFor);
@@ -121,6 +127,7 @@ export function SubagentsTrack({
       key={row.kind === "paseo" ? `${row.address.serverId}:${row.id}` : row.id}
       row={row}
       serverId={serverId}
+      activeOnly={activeOnly}
       onOpenSubagent={onOpenSubagent}
       onOpenProviderSubagent={onOpenProviderSubagent}
       sheetTabId={sheetIdByRow.get(row) ?? null}
@@ -233,6 +240,7 @@ function ArchiveFinishedRow({
 interface SubagentsTrackRowProps {
   serverId: string;
   row: SubagentRow;
+  activeOnly: boolean;
   onOpenSubagent: (address: AgentAddress) => void;
   onOpenProviderSubagent: (parentAgentId: string, subagentId: string) => void;
   /** The sheet page the row opens in place of the list, when it opens in a sheet. */
@@ -244,6 +252,7 @@ interface SubagentsTrackRowProps {
 function SubagentsTrackRow({
   serverId,
   row,
+  activeOnly,
   onOpenSubagent,
   onOpenProviderSubagent,
   sheetTabId,
@@ -254,9 +263,10 @@ function SubagentsTrackRow({
   const isCompact = useIsCompactFormFactor();
   const rowServerId = row.kind === "paseo" ? row.address.serverId : serverId;
   const hostLabel = useHosts().find((host) => host.serverId === rowServerId)?.label ?? rowServerId;
-  const presentation = useRowPresentation(row, rowServerId);
+  const presentation = useRowPresentation(row, rowServerId, activeOnly);
   const displayLabel =
     presentation.titleState === "loading" ? t("common.states.loading") : presentation.label;
+  const branchLabel = row.kind === "paseo" ? row.branchLabel : undefined;
   const handlePress = useCallback(() => {
     if (row.kind === "provider") {
       onOpenProviderSubagent(row.parentAgentId, row.id);
@@ -283,6 +293,11 @@ function SubagentsTrackRow({
           </Text>
           {row.kind === "paseo" ? (
             <>
+              {branchLabel ? (
+                <Text style={styles.rowFacts} numberOfLines={1}>
+                  ↳ {branchLabel}
+                </Text>
+              ) : null}
               <SubagentFacts rowId={row.id} text={rowServerId !== serverId ? hostLabel : ""} />
               <PaseoSubagentFacts serverId={rowServerId} agentId={row.id} />
             </>
@@ -304,6 +319,7 @@ function SubagentsTrackRow({
     ),
     [
       actionsAlwaysVisible,
+      branchLabel,
       displayLabel,
       handleArchivePress,
       handleDetachPress,
@@ -321,7 +337,7 @@ function SubagentsTrackRow({
 
   return (
     <ComposerTrackRow
-      accessibilityLabel={displayLabel}
+      accessibilityLabel={branchLabel ? `${displayLabel}, ${branchLabel}` : displayLabel}
       testID={`subagents-track-row-${row.id}`}
       opensPage={sheetTabId ?? undefined}
       onPress={handlePress}

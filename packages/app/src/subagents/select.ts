@@ -19,6 +19,8 @@ export interface PaseoSubagentRow {
   workspaceId?: Agent["workspaceId"];
   provider: Agent["provider"];
   title: Agent["title"];
+  /** The main control's direct child that owns this nested row. */
+  branchLabel?: string;
   /** Managed agents have a real title, so the union's task line is always absent for them. */
   description: null;
   subtitle: null;
@@ -55,6 +57,7 @@ type ProviderSubagentStoreSnapshot = ReturnType<typeof useProviderSubagentStore.
 interface SelectSubagentsParams {
   serverId: string;
   parentAgentId: string;
+  includeDescendants?: boolean;
   /** Select children of this provider subagent instead of children of the managed agent. */
   providerParentSubagentId?: string;
 }
@@ -62,7 +65,7 @@ interface SelectSubagentsParams {
 const EMPTY_SUBAGENT_ROWS: SubagentRow[] = [];
 const EMPTY_PROVIDER_SUBAGENT_ROWS: ProviderSubagentRow[] = [];
 
-function toSubagentRow(agent: Agent): SubagentRow {
+function toSubagentRow(agent: Agent, branchLabel?: string): PaseoSubagentRow {
   return {
     kind: "paseo",
     address: { serverId: agent.serverId, agentId: agent.id },
@@ -70,6 +73,7 @@ function toSubagentRow(agent: Agent): SubagentRow {
     workspaceId: agent.workspaceId,
     provider: agent.provider,
     title: agent.title,
+    ...(branchLabel ? { branchLabel } : {}),
     description: null,
     subtitle: null,
     status: agent.status,
@@ -89,18 +93,33 @@ export function selectSubagentsForParent(
   pendingArchiveIds: ReadonlySet<string>,
 ): SubagentRow[] {
   const rows: SubagentRow[] = [];
+  const parentKey = addressKey(params.serverId, params.parentAgentId);
+  const children = params.includeDescendants ? new Map<string, Agent[]>() : null;
+  const isVisible = (agent: Agent, serverId: string) =>
+    !agent.archivedAt && !agent.background && !pendingArchiveIds.has(`${serverId}:${agent.id}`);
+
   for (const [serverId, session] of Object.entries(state.sessions)) {
     for (const agent of session.agents.values()) {
       const parent = getParentAddressFromLabels(agent.labels, serverId);
-      if (
-        agent.archivedAt ||
-        agent.background ||
-        pendingArchiveIds.has(`${serverId}:${agent.id}`) ||
-        parent?.serverId !== params.serverId ||
-        parent.agentId !== params.parentAgentId
-      )
-        continue;
-      rows.push(toSubagentRow(agent));
+      if (!parent) continue;
+      if (children) {
+        const key = addressKey(parent.serverId, parent.agentId);
+        const siblings = children.get(key);
+        if (siblings) siblings.push(agent);
+        else children.set(key, [agent]);
+      } else if (
+        parent.serverId === params.serverId &&
+        parent.agentId === params.parentAgentId &&
+        isVisible(agent, serverId)
+      ) {
+        rows.push(toSubagentRow(agent));
+      }
+    }
+  }
+
+  if (children) {
+    for (const { agent, branchLabel } of walkDescendants(children, parentKey)) {
+      if (isVisible(agent, agent.serverId)) rows.push(toSubagentRow(agent, branchLabel));
     }
   }
 
@@ -110,6 +129,34 @@ export function selectSubagentsForParent(
 
   rows.sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime());
   return rows;
+}
+
+function addressKey(serverId: string, agentId: string): string {
+  return `${serverId}\0${agentId}`;
+}
+
+function* walkDescendants(children: Map<string, Agent[]>, root: string) {
+  // Each address is visited at most once, even if the root's parent chain points back into it.
+  const visited = new Set([root]);
+  const queue: { agent: Agent; branchLabel?: string }[] =
+    children.get(root)?.map((agent) => ({ agent })) ?? [];
+  for (const entry of queue) {
+    const { agent, branchLabel } = entry;
+    const key = addressKey(agent.serverId, agent.id);
+    if (visited.has(key)) continue;
+    visited.add(key);
+    yield entry;
+
+    const nested = children.get(key);
+    if (!nested) continue;
+    const label =
+      branchLabel ??
+      (isResidentAgent(agent) ? getResidentRoleFromLabels(agent.labels) : null) ??
+      (agent.title?.trim() || agent.id);
+    for (const child of nested) {
+      queue.push({ agent: child, branchLabel: label });
+    }
+  }
 }
 
 // Session-store selectors run on every store update, including every stream tick, which
@@ -182,11 +229,15 @@ export function selectProviderSubagentsForParent(
 }
 
 export function useSubagentsForParent(params: SelectSubagentsParams): SubagentRow[] {
-  const { serverId, parentAgentId } = params;
+  const { serverId, parentAgentId, includeDescendants } = params;
   const pendingArchiveIds = usePendingArchiveAgentKeys();
   const selectPaseoRows = useMemo(
-    () => createSubagentsForParentSelector({ serverId, parentAgentId }, pendingArchiveIds),
-    [serverId, parentAgentId, pendingArchiveIds],
+    () =>
+      createSubagentsForParentSelector(
+        { serverId, parentAgentId, includeDescendants },
+        pendingArchiveIds,
+      ),
+    [serverId, parentAgentId, includeDescendants, pendingArchiveIds],
   );
   const paseoRows = useStoreWithEqualityFn(useSessionStore, selectPaseoRows, equal);
   const supported = useSessionStore(

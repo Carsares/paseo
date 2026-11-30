@@ -79,6 +79,42 @@ afterEach(() => {
 });
 
 describe("selectSubagentsForParent", () => {
+  it("walks only the requested branch and visits each descendant once", () => {
+    setAgents([
+      makeAgent({ id: "main", parentAgentId: "grandchild" }),
+      makeAgent({ id: "child", parentAgentId: "main", title: "First level" }),
+      makeAgent({ id: "grandchild", parentAgentId: "child" }),
+      makeAgent({ id: "great-grandchild", parentAgentId: "grandchild" }),
+      makeAgent({ id: "orphan", parentAgentId: "missing" }),
+      makeAgent({ id: "self", parentAgentId: "self" }),
+      makeAgent({ id: "cycle-a", parentAgentId: "cycle-b" }),
+      makeAgent({ id: "cycle-b", parentAgentId: "cycle-a" }),
+    ]);
+    const state = useSessionStore.getState();
+    const params = { serverId: SERVER_ID, parentAgentId: "main" };
+    expect(
+      selectSubagentsForParent(state, params, EMPTY_PENDING_ARCHIVE_IDS).map((row) => row.id),
+    ).toEqual(["child"]);
+    expect(
+      selectSubagentsForParent(
+        state,
+        { ...params, includeDescendants: true },
+        EMPTY_PENDING_ARCHIVE_IDS,
+      ),
+    ).toMatchObject([
+      { id: "child" },
+      { id: "grandchild", branchLabel: "First level" },
+      { id: "great-grandchild", branchLabel: "First level" },
+    ]);
+    expect(
+      selectSubagentsForParent(
+        state,
+        { ...params, parentAgentId: "self", includeDescendants: true },
+        EMPTY_PENDING_ARCHIVE_IDS,
+      ),
+    ).toEqual([]);
+  });
+
   it("keeps equal child IDs on different hosts qualified to the complete parent address", () => {
     const parentId = "shared-parent";
     const childId = "shared-child";
@@ -350,6 +386,7 @@ describe("selectSubagentsForParent", () => {
       makeAgent({
         id: "child",
         parentAgentId: "parent",
+        workspaceId: "workspace",
         provider: "claude",
         title: "Review child",
         status: "running",
@@ -375,6 +412,7 @@ describe("selectSubagentsForParent", () => {
         kind: "paseo",
         address: { serverId: SERVER_ID, agentId: "child" },
         id: "child",
+        workspaceId: "workspace",
         provider: "claude",
         title: "Review child",
         description: null,
@@ -399,6 +437,7 @@ describe("selectSubagentsForParent", () => {
       "subtitle",
       "title",
       "turn",
+      "workspaceId",
     ]);
     expect(rows[0]).not.toHaveProperty("onOpen");
     expect(rows[0]).not.toHaveProperty("model");
