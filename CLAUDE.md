@@ -137,7 +137,7 @@ release builds in a short-lived release workspace from `origin/main` or a releas
   - Never re-run a test suite that another agent already ran and reported green — trust the result.
   - For full suite verification, push to CI and check GitHub Actions instead.
 - Add tests to existing suites and reuse their npm scripts and CI jobs instead of creating feature-specific ones.
-- **Always run typecheck and lint after every change.**
+- **Scope routine checks to the affected packages.** Run their relevant tests, type checks, and static checks. For desktop main-process changes, start with `npm run build:main --workspace=@getpaseo/desktop`. Build the full Electron DMG only when validating the installer, packaging hooks, or signing. See [custom desktop builds](docs/development.md#custom-desktop-builds).
 - **Build workspace packages before diagnosing cross-package type errors.** This repo consumes generated declarations across workspaces. If typecheck fails in a package that depends on another workspace, rebuild the owning stack first so `dist` declarations are current:
   - `npm run build:client` — rebuild protocol and client declarations.
   - `npm run build:server` — rebuild highlight, relay, protocol, client, server, and CLI when server/CLI types may be stale.
