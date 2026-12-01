@@ -233,6 +233,10 @@ interface PluginClientContextAliases {
 
 export interface PluginClientContext extends PluginCommandCapabilities, PluginClientContextAliases {
   readonly i18n: import("./translations.js").PluginI18n;
+  /** True when the app honors composer pill position, scope and submission options. */
+  readonly supportsScopedComposerPills?: boolean;
+  /** Observe the installation's host connection. Reports the current value immediately. */
+  subscribeHostConnection?(listener: (connected: boolean) => void): () => void;
   /** Play a base64-encoded audio file on this client; resolves when playback ends. */
   playAudio(source: { base64: string; mimeType: string }): Promise<void>;
   addSettingsScreen(contribution: PluginSettingsScreenContribution<PluginText>): PluginCleanup;

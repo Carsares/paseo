@@ -674,6 +674,9 @@ describe("evaluatePluginClientBundle", () => {
         if (!plugin.paseo || !plugin.rpc || !plugin.openSurface || !plugin.openPanel || !plugin.addComposerPill) {
           throw new Error("missing client runtime");
         }
+        if (plugin.supportsScopedComposerPills !== true) {
+          throw new Error("missing composer pill capability");
+        }
       `),
     );
     expect(plugin.id).toBe("review");

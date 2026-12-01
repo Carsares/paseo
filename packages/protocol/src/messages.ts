@@ -1772,6 +1772,8 @@ export const SendAgentMessageRequestSchema = z.object({
   sessionMode: z.string().optional(),
   messageId: z.string().optional(), // Client-provided ID for deduplication
   waitForDispatch: z.boolean().optional(),
+  idleOnly: z.boolean().optional(),
+  expectedMainControlWorkspaceId: z.string().min(1).optional(),
   notifyDirectParentOnFinish: z.boolean().optional(),
   /** queue needs an agent sender. */
   activeTurnBehavior: AgentActiveTurnBehaviorSchema.optional(),
@@ -6148,6 +6150,7 @@ export const ServerInfoStatusPayloadSchema = z
         agentMessageProvenance: z.boolean().optional(),
         agentMessageBatching: z.boolean().optional(),
         agentMessageDispatchConfirmation: z.boolean().optional(),
+        agentMessageIdleOnly: z.boolean().optional(),
         // COMPAT(agentNotificationEvents): added in v0.16.0, remove after 2027-05-19.
         agentNotificationEvents: z.boolean().optional(),
         agentFinishReportPull: z.boolean().optional(),
@@ -7576,6 +7579,7 @@ export const SendAgentMessageResponseMessageSchema = z.object({
     /** What happens to a queued agent message, and how the sender can change it. */
     guidance: z.string().optional(),
     error: z.string().nullable(),
+    errorCode: z.string().optional(),
   }),
 });
 

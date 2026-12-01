@@ -3620,6 +3620,7 @@ export class VoiceAssistantWebSocketServer {
         agentMessageBatching: true,
         subagentInbox: this.finishSubscriptions !== undefined,
         agentMessageDispatchConfirmation: true,
+        agentMessageIdleOnly: true,
         // COMPAT(agentNotificationEvents): added in v0.16.0, remove after 2027-05-19.
         agentNotificationEvents: true,
         agentFinishReportPull: this.finishSubscriptions !== undefined,

@@ -190,6 +190,7 @@ import {
 import { WorkspaceDraftComposer } from "@/composer/draft/workspace-tab";
 import { type DraftConversation, useDraftTimeline } from "@/composer/draft/timeline";
 import { AgentTracks } from "@/panels/agent-tracks";
+import type { CanSubmitComposer } from "@/plugins/buttons/model";
 import { OverlayDismissalScope } from "@/components/ui/overlay-dismissal";
 import { ParentAgentCallout, useParentAgentId } from "@/subagents/parent";
 import { isWorkspaceRootAgent } from "@/subagents/workspace-root-agent";
@@ -1314,12 +1315,25 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   const reminders = useAgentDurableReminders(serverId, workspaceId, agentState.id, isPaneFocused);
   const compact = useIsCompactFormFactor();
   const queryClient = useQueryClient();
-  const canSubmitSelection = useStableEvent(
-    (selectedAgentId: string, selectedWorkspaceId: string) => {
+  const canSubmitComposer = useStableEvent<Parameters<CanSubmitComposer>, boolean>(
+    (selectedAgentId, selectedWorkspaceId, scope) => {
       if (!hasAgentComposer || selectedAgentId !== agentId || selectedWorkspaceId !== workspaceId) {
         return false;
       }
-      const agent = resolveChatAgentFromSession(useSessionStore.getState(), serverId, agentId);
+      const agent =
+        resolveChatAgentFromSession(useSessionStore.getState(), serverId, agentId) ?? undefined;
+      if (scope === "editable-main-control") {
+        const host = getHostRuntimeStore().getSnapshot(serverId);
+        if (
+          paneHost !== "main" ||
+          !host?.client ||
+          !isHostRuntimeConnected(host) ||
+          !isWorkspaceRootAgent(agent, workspaceId) ||
+          !isMainControlAgent(agent)
+        ) {
+          return false;
+        }
+      }
       return Boolean(
         agent &&
         agent.workspaceId === workspaceId &&
@@ -1567,14 +1581,15 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       }
     },
   );
-  const canQuote = showsComposer && hasActiveComposer && !draft;
   const quoteTarget = useMemo<ComposerQuoteTarget | null>(
-    () => (canQuote ? { addQuoteAttachment: (...input) => addQuote(false, ...input) } : null),
-    [addQuote, canQuote],
+    () =>
+      hasAgentComposer ? { addQuoteAttachment: (...input) => addQuote(false, ...input) } : null,
+    [addQuote, hasAgentComposer],
   );
   const timelineQuoteTarget = useMemo<ComposerQuoteTarget | undefined>(
-    () => (canQuote ? { addQuoteAttachment: (...input) => addQuote(true, ...input) } : undefined),
-    [addQuote, canQuote],
+    () =>
+      hasAgentComposer ? { addQuoteAttachment: (...input) => addQuote(true, ...input) } : undefined,
+    [addQuote, hasAgentComposer],
   );
   const streamContent = (
     <View style={animatedStaticStyles.content}>
@@ -1602,7 +1617,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
           toast={toastApi}
           quoteTarget={quoteTarget}
           timelineQuoteTarget={timelineQuoteTarget}
-          canSubmitSelection={canSubmitSelection}
+          canSubmitSelection={canSubmitComposer}
           onOpenWorkspaceFile={onOpenWorkspaceFile}
           onFocusCompactComposer={handleFocusCompactComposer}
           onClaimedDecisionIds={updateClaimedTopicDecisions}
@@ -1623,6 +1638,9 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
           paneFocused={isPaneFocused}
           reserveSpace={useTopicCards}
           activeSubagentsOnly={isMainControlStream}
+          hasAgentComposer={hasAgentComposer}
+          editableMainControl={hasAgentComposer && paneHost === "main" && mainAgentId === agentId}
+          canSubmitComposer={canSubmitComposer}
         />
       ) : null}
     </View>

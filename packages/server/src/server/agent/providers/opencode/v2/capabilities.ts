@@ -1,6 +1,7 @@
 import type { AgentCapabilityFlags } from "../../../agent-sdk-types.js";
 export const V2_CAPABILITIES: AgentCapabilityFlags = {
   defersPromptHandoff: true,
+  supportsIdleOnlyPrompt: true,
   supportsStreaming: true,
   supportsSessionPersistence: true,
   supportsSessionListing: true,

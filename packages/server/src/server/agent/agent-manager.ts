@@ -128,6 +128,8 @@ import { AGENT_WORKSPACE_CREATION_ERROR } from "./create-agent/intent.js";
 import {
   AgentTurnStartCanceledError,
   AgentTurnStartRejectedError,
+  IdleAgentMessageRefusedError,
+  IdleAgentMessageAdmissionError,
   PeerRecipientNotReadyError,
   type AgentCommandOutcome,
   getAgentStreamEventTurnId,
@@ -528,6 +530,7 @@ function attachTurnTopicAttributionToEvent(
 }
 
 type ForegroundRunMetadata = AgentRunOptions & {
+  assertIdleMainControl?: () => void;
   [directHumanPrompt]?: true;
   [topicFollowup]?: TopicTaskScope;
   [topicControlRun]?: {
@@ -10798,6 +10801,9 @@ export class AgentManager {
     if (pendingRun.settled) {
       throw error;
     }
+    if (error instanceof IdleAgentMessageRefusedError) {
+      return this.finishIdleMessageRefusal(agentId, pendingRun, error);
+    }
     if (error instanceof PeerRecipientNotReadyError) {
       this.runs.settleForegroundStart(pendingRun, {
         status: "failed",
@@ -10890,6 +10896,24 @@ export class AgentManager {
     this.finalizeForegroundTurn(agent);
     this.runs.settleForegroundRun(agentId, pendingRun.token);
     return null;
+  }
+
+  private finishIdleMessageRefusal(
+    agentId: string,
+    pendingRun: PendingForegroundRun,
+    error: IdleAgentMessageRefusedError,
+  ): never {
+    this.runs.settleForegroundStart(pendingRun, {
+      status: "failed",
+      error: error.message,
+      admissionError: error,
+    });
+    this.runs.settleForegroundRun(agentId, pendingRun.token);
+    for (const event of pendingRun.stagedEvents) {
+      if (event.type === "permission_requested" || event.type === "permission_resolved")
+        this.enqueueSessionEvent(agentId, event);
+    }
+    throw error;
   }
 
   private startAdmittedProviderTurn(
@@ -10986,6 +11010,8 @@ export class AgentManager {
     this.assertAcceptingAgentRuns();
     const validateHandoff = () => {
       this.assertAcceptingAgentRuns();
+      options?.idleOnlyPreflightSignal?.throwIfAborted();
+      if (options?.idleOnly) this.assertIdleMessageHandoff(agent, session, pendingRun, options);
       validate();
       if (
         peerReadOnly &&
@@ -11016,26 +11042,42 @@ export class AgentManager {
     const { defersPromptHandoff, defersConfirmedPromptHandoff } = agent.session.capabilities;
     const defer =
       defersPromptHandoff || (options?.waitForProviderPrompt && defersConfirmedPromptHandoff);
-    return (
-      defer
-        ? start({
-            ...options,
-            beforeProviderDispatch: () => promptStart.handoff(async () => {}, validateHandoff),
-            assertProviderDispatchAllowed:
-              taskAdmission || peerReadOnly ? validateHandoff : undefined,
-          })
-        : promptStart.handoff(start, validateHandoff)
-    ).catch(async (error) => {
-      if (
-        isStaleProviderSessionError(error) ||
-        error instanceof TaskDispatchRejectedError ||
-        error instanceof AgentTurnStartCanceledError ||
-        error instanceof AgentTurnStartRejectedError
-      ) {
-        await promptStart.onHandoffDeclined?.();
-      }
-      throw error;
-    });
+    const providerHandoff = this.providerHandoffOptions(
+      promptStart,
+      validateHandoff,
+      options,
+      Boolean(taskAdmission || peerReadOnly),
+    );
+    return (defer ? start(providerHandoff) : promptStart.handoff(start, validateHandoff)).catch(
+      async (error) => {
+        if (
+          isStaleProviderSessionError(error) ||
+          error instanceof TaskDispatchRejectedError ||
+          error instanceof AgentTurnStartCanceledError ||
+          error instanceof AgentTurnStartRejectedError
+        ) {
+          await promptStart.onHandoffDeclined?.();
+        }
+        throw error;
+      },
+    );
+  }
+
+  private providerHandoffOptions(
+    promptStart: ForegroundPromptStart,
+    validateHandoff: () => void,
+    options: AgentRunOptions | undefined,
+    checkSubmission: boolean,
+  ): AgentRunOptions {
+    return {
+      ...options,
+      beforeProviderDispatch: async () => {
+        if (options?.idleOnly) validateHandoff();
+        await promptStart.handoff(async () => {}, validateHandoff);
+      },
+      assertProviderDispatchAllowed:
+        checkSubmission || options?.idleOnly ? validateHandoff : undefined,
+    };
   }
 
   private prepareMainControlAutopilotTurn({
@@ -12083,6 +12125,164 @@ export class AgentManager {
     return this.reserveAgentRun(agentId, prompt, options, promptStart);
   }
 
+  async streamIdleAgent(
+    agentId: string,
+    prompt: AgentPromptInput,
+    options: AgentRunOptions,
+    promptStart: ForegroundPromptStart,
+    expectedMainControlWorkspaceId?: string,
+  ): Promise<AsyncGenerator<AgentStreamEvent>> {
+    this.assertAcceptingAgentRuns();
+    const record = await this.registry?.get(agentId);
+    const current = this.agents.get(agentId);
+    const assertIdleMainControl = expectedMainControlWorkspaceId
+      ? this.bindIdleMessageMainControl(agentId, expectedMainControlWorkspaceId, current ?? record)
+      : undefined;
+    assertIdleMainControl?.();
+    this.assertIdleAgentMessage(agentId, current, record);
+    if (current?.session && !this.historySessions.has(current.session)) {
+      this.assertIdleMessageProvider(current.session);
+    }
+    try {
+      if (!current?.session) {
+        await ensureAgentLoaded(agentId, {
+          agentManager: this,
+          agentStorage: this.requireRegistry(),
+          logger: this.logger,
+        });
+      }
+      await this.ensureInteractiveSession(agentId);
+      await this.reloadStalePluginSession(agentId);
+    } catch (error) {
+      const latest = await this.registry?.get(agentId);
+      assertIdleMainControl?.();
+      if (this.isArchivedOrArchiving(agentId, latest)) throw new IdleAgentMessageAdmissionError();
+      throw error;
+    }
+    return this.runLifecycleMutation(agentId, async () => {
+      const latest = await this.registry?.get(agentId);
+      await this.drainSessionEvents(agentId);
+      this.assertAcceptingAgentRuns();
+      const agent = this.agents.get(agentId);
+      assertIdleMainControl?.();
+      this.assertIdleAgentMessage(agentId, agent, latest);
+      if (
+        !agent?.session ||
+        this.needsForegroundRuntimeLoad(agentId) ||
+        this.historySessions.has(agent.session) ||
+        this.needsHierarchySessionReload(agentId) ||
+        this.changingMainControlParent(agent)
+      ) {
+        throw new IdleAgentMessageAdmissionError();
+      }
+      this.assertIdleMessageProvider(agent.session);
+      // These checks and pending-run creation share one synchronous step. An iterator
+      // that still needs to load a session would let another request reserve it first.
+      const runOptions = { ...options, idleOnly: true, assertIdleMainControl } as const;
+      return this.reserveAgentRun(agentId, prompt, runOptions, promptStart);
+    });
+  }
+
+  private assertIdleAgentMessage(
+    agentId: string,
+    agent: ManagedAgent | undefined,
+    record: StoredAgentRecord | null | undefined,
+  ): void {
+    if (
+      this.isArchivedOrArchiving(agentId, record) ||
+      this.inFlightAgentCloses.has(agentId) ||
+      this.foregroundMutationTails.has(agentId) ||
+      (agent?.lifecycle ?? record?.lastStatus) !== "idle" ||
+      this.runs.hasRun(agentId) ||
+      agent?.activeTurnId ||
+      agent?.activeForegroundTurnId ||
+      agent?.pendingPermissions.size ||
+      agent?.session?.getPendingPermissions().length
+    ) {
+      throw new IdleAgentMessageAdmissionError();
+    }
+  }
+
+  private assertIdleMessageProvider(session: AgentSession): void {
+    if (!session.capabilities.supportsIdleOnlyPrompt) {
+      throw new IdleAgentMessageAdmissionError("AGENT_MESSAGE_IDLE_ONLY_PROVIDER_UNSUPPORTED");
+    }
+  }
+
+  private bindIdleMessageMainControl(
+    agentId: string,
+    workspaceId: string,
+    initial: Pick<ManagedAgent, "workspaceId" | "labels" | "internal"> | null | undefined,
+  ): () => void {
+    const roleVersion = this.mainControlRoleVersions.get(agentId);
+    return () => {
+      const registry = this.workspaceRegistry;
+      const workspace = registry?.getCommitted?.(workspaceId);
+      const agent = this.agents.get(agentId) ?? initial;
+      if (
+        !registry ||
+        !workspace ||
+        workspace.archivedAt ||
+        isWorkspaceArchivePending(registry, workspaceId) ||
+        agent?.workspaceId !== workspaceId ||
+        agent.internal ||
+        !isMainControlAgentLabels(agent.labels) ||
+        getParentAgentIdFromLabels(agent.labels) ||
+        isSideChatAgentLabels(agent.labels) ||
+        isResidentAgentLabels(agent.labels) ||
+        this.mainControlRoleUpdates.has(agentId) ||
+        this.mainControlRoleVersions.get(agentId) !== roleVersion
+      ) {
+        throw new IdleAgentMessageAdmissionError("AGENT_MESSAGE_MAIN_CONTROL_CHANGED");
+      }
+    };
+  }
+
+  private assertIdleMessageHandoff(
+    agent: ActiveManagedAgent,
+    session: AgentSession,
+    pendingRun: PendingForegroundRun,
+    options: ForegroundRunMetadata,
+  ): void {
+    options.assertIdleMainControl?.();
+    const agentId = agent.id;
+    if (
+      this.agents.get(agentId) !== agent ||
+      agent.session !== session ||
+      this.runs.getPendingRun(agentId) !== pendingRun ||
+      this.isArchivedOrArchiving(agentId, undefined) ||
+      this.inFlightAgentCloses.has(agentId) ||
+      agent.lifecycle !== "idle" ||
+      agent.activeTurnId ||
+      agent.activeForegroundTurnId ||
+      agent.pendingPermissions.size ||
+      session.getPendingPermissions().length ||
+      this.hasStagedIdleMessagePermissions(pendingRun)
+    ) {
+      throw new IdleAgentMessageAdmissionError();
+    }
+  }
+
+  private hasStagedIdleMessagePermissions(pendingRun: PendingForegroundRun): boolean {
+    const pending = new Set<string>();
+    for (const event of pendingRun.stagedEvents) {
+      if (event.type === "permission_requested") pending.add(event.request.id);
+      if (event.type === "permission_resolved") pending.delete(event.requestId);
+    }
+    return pending.size > 0;
+  }
+
+  private isArchivedOrArchiving(
+    agentId: string,
+    record: StoredAgentRecord | null | undefined,
+  ): boolean {
+    return (
+      Boolean(record?.archivedAt) ||
+      this.pendingHierarchyArchives.has(agentId) ||
+      this.guardedAgentArchives.has(agentId)
+    );
+  }
+
   private prepareForegroundStart(agent: ActiveManagedAgent, options?: AgentRunOptions): boolean {
     if (options?.recoveryIntent !== "delayed-limit") agent.lastError = undefined;
     return agent.pendingReplacement;
@@ -12205,6 +12405,7 @@ export class AgentManager {
       }
 
       const turnStartedAt = new Date();
+      const provisionalTitle = this.acceptedIdleMessageTitle(agent, options);
       agent.lastError = undefined;
       this.runs.settleForegroundStart(pendingRun, { status: "started", turnId });
       const accepted = this.notifyAgentRunAccepted(
@@ -12248,34 +12449,8 @@ export class AgentManager {
         },
         { timestamp: turnStartedAt.toISOString() },
       );
-      const stagedSubmittedPromptEcho = options?.clientMessageId
-        ? pendingRun.stagedEvents.find(
-            (event): event is Extract<AgentStreamEvent, { type: "timeline" }> =>
-              event.type === "timeline" &&
-              event.item.type === "user_message" &&
-              event.item.clientMessageId === options.clientMessageId,
-          )
-        : undefined;
-      if (options?.clientMessageId) {
-        this.recordSubmittedPrompt(agent, prompt, options.clientMessageId, "accepted", {
-          messageId: options.clientMessageId,
-          imageAttachments: options.imageAttachments,
-          turnId,
-          providerMessageId:
-            stagedSubmittedPromptEcho?.item.type === "user_message"
-              ? stagedSubmittedPromptEcho.item.messageId
-              : undefined,
-        });
-      }
-      for (const stagedEvent of pendingRun.stagedEvents.splice(0)) {
-        const isAcceptedTurnStart =
-          stagedEvent.type === "turn_started" && getAgentStreamEventTurnId(stagedEvent) === turnId;
-        if (isAcceptedTurnStart || stagedEvent === stagedSubmittedPromptEcho) {
-          continue;
-        }
-        this.enqueueSessionEvent(agent.id, stagedEvent);
-      }
-      this.emitState(agent);
+      this.publishAcceptedPromptEvents({ agent, pendingRun, prompt, options, turnId });
+      this.emitState(agent, { provisionalTitle });
       this.logger.trace(
         {
           agentId,
@@ -15411,6 +15586,51 @@ export class AgentManager {
     return explicitTitle ?? fallbackTitle;
   }
 
+  private acceptedIdleMessageTitle(
+    agent: ManagedAgent,
+    options?: AgentRunOptions,
+  ): string | undefined {
+    if (!options?.idleOnly || agent.lastUserMessageAt) return undefined;
+    return options.idleMessageProvisionalTitle;
+  }
+
+  private publishAcceptedPromptEvents({
+    agent,
+    pendingRun,
+    prompt,
+    options,
+    turnId,
+  }: Pick<
+    Parameters<AgentManager["startPendingForegroundTurn"]>[0],
+    "agent" | "pendingRun" | "prompt" | "options"
+  > & { turnId: string }): void {
+    const stagedSubmittedPromptEcho = options?.clientMessageId
+      ? pendingRun.stagedEvents.find(
+          (event): event is Extract<AgentStreamEvent, { type: "timeline" }> =>
+            event.type === "timeline" &&
+            event.item.type === "user_message" &&
+            event.item.clientMessageId === options.clientMessageId,
+        )
+      : undefined;
+    if (options?.clientMessageId) {
+      this.recordSubmittedPrompt(agent, prompt, options.clientMessageId, "accepted", {
+        messageId: options.clientMessageId,
+        imageAttachments: options.imageAttachments,
+        turnId,
+        providerMessageId:
+          stagedSubmittedPromptEcho?.item.type === "user_message"
+            ? stagedSubmittedPromptEcho.item.messageId
+            : undefined,
+      });
+    }
+    for (const stagedEvent of pendingRun.stagedEvents.splice(0)) {
+      const isAcceptedTurnStart =
+        stagedEvent.type === "turn_started" && getAgentStreamEventTurnId(stagedEvent) === turnId;
+      if (isAcceptedTurnStart || stagedEvent === stagedSubmittedPromptEcho) continue;
+      this.enqueueSessionEvent(agent.id, stagedEvent);
+    }
+  }
+
   private async persistSnapshot(
     agent: ManagedAgent,
     options?: Parameters<AgentStorage["applySnapshot"]>[1],
@@ -17427,7 +17647,10 @@ export class AgentManager {
     return row;
   }
 
-  private emitState(agent: ManagedAgent, options?: { persist?: boolean }): void {
+  private emitState(
+    agent: ManagedAgent,
+    options?: { persist?: boolean; provisionalTitle?: string },
+  ): void {
     if (
       agent.session &&
       !this.historySessions.has(agent.session) &&
@@ -17451,7 +17674,7 @@ export class AgentManager {
     // Keep attention as an edge-triggered unread signal, not a level signal.
     this.checkAndSetAttention(agent);
     if (options?.persist !== false) {
-      this.enqueueBackgroundPersist(agent);
+      this.enqueueBackgroundPersist(agent, options?.provisionalTitle);
     }
 
     this.syncControls(agent);
@@ -17562,10 +17785,17 @@ export class AgentManager {
     this.broadcastAgentAttention(agent, "error");
   }
 
-  private enqueueBackgroundPersist(agent: ManagedAgent): void {
-    const task = this.persistSnapshot(agent).catch((err) => {
-      this.logger.error({ err, agentId: agent.id }, "Failed to persist agent snapshot");
-    });
+  private enqueueBackgroundPersist(agent: ManagedAgent, provisionalTitle?: string): void {
+    const task = this.persistSnapshot(agent, provisionalTitle ? { provisionalTitle } : undefined)
+      .then(() => {
+        if (provisionalTitle && this.agents.get(agent.id) === agent) {
+          this.emitState(agent, { persist: false });
+        }
+        return undefined;
+      })
+      .catch((err) => {
+        this.logger.error({ err, agentId: agent.id }, "Failed to persist agent snapshot");
+      });
     this.trackBackgroundTask(task);
   }
 

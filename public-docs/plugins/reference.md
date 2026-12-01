@@ -2529,6 +2529,27 @@ pill; actions show none, so a pill that runs on tap reads differently from one t
 The track keeps its space above the composer whether or not it has pills, so adding and removing
 pills does not move the transcript.
 
+The optional contribution fields can be used independently:
+
+- `position` defaults to `"before-diff"`. Use `"after-diff"` to put the pill immediately after the
+  workspace diff pill in the same scrolling row. It still appears when there is no diff pill.
+- `scope` defaults to `"agent"`. Use `"editable-main-control"` to show the pill only for the
+  workspace root's main-control agent with an editable composer in the main pane.
+  The pill stays visible and is disabled while its host is disconnected. On compact layouts,
+  tapping a disabled pill shows the reason. Put a plugin-specific reason in the button's `title`.
+- `requiresComposerSubmission: true` shows the pill only in an editable chat and shares the
+  composer submission slot with regular sends. Return the send promise from the pill action or
+  menu item action to hold the slot until it settles. The host leaves the current draft and
+  attachments in the composer.
+
+Check `client.supportsScopedComposerPills === true` before registering a pill that relies on
+these options. Earlier apps can register pills and ignore the options.
+
+Use `client.subscribeHostConnection?.(listener)` to invalidate cached state when the installation's
+host disconnects. The listener gets the current connection state immediately and then receives
+`true` or `false` when it changes. Wait for fresh subscription data after reconnecting. The
+returned function unsubscribes early. The app also unsubscribes when it unloads the installation.
+
 ```tsx
 const pill = client.addComposerPill({
   id: "review",

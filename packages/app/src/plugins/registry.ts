@@ -141,7 +141,7 @@ export class PluginRegistry {
         installation.lifetime.signal.addEventListener("abort", unsubscribeTranslations, {
           once: true,
         });
-        const runtime = this.dependencies.createRuntime(installation, options.audio);
+        const runtime = this.dependencies.createRuntime(installation, options.audio, client);
         const evaluated = runPluginClientBundle(entry.id, entry.clientBundle, runtime, () =>
           this.publish(),
         );

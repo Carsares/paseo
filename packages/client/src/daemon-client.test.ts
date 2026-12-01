@@ -11501,6 +11501,40 @@ describe("agent sender active-turn behaviors", () => {
     ).rejects.toThrow('activeTurnBehavior "queue" needs an agent sender');
     expect(transport.sent).toHaveLength(0);
   });
+
+  test("an older host never receives an idle-only send", async () => {
+    const { client, transport } = await connect({});
+    await expect(
+      client.sendAgentMessage("recipient", "review", { idleOnly: true }),
+    ).rejects.toMatchObject({ code: "AGENT_MESSAGE_IDLE_ONLY_UNSUPPORTED" });
+    expect(transport.sent).toHaveLength(0);
+
+    const send = client.sendAgentMessage("recipient", "review");
+    expect(respond(transport)).not.toHaveProperty("idleOnly");
+    await expect(send).resolves.toEqual({});
+  });
+
+  test("an idle-only send preserves the daemon's refusal code", async () => {
+    const { client, transport } = await connect({ agentMessageIdleOnly: true });
+    await expect(
+      client.sendAgentMessage("recipient", "review", {
+        expectedMainControlWorkspaceId: "workspace-1",
+      }),
+    ).rejects.toThrow("requires idleOnly");
+    expect(transport.sent).toHaveLength(0);
+    const send = client.sendAgentMessage("recipient", "review", {
+      idleOnly: true,
+      expectedMainControlWorkspaceId: "workspace-1",
+    });
+    expect(
+      respond(transport, {
+        accepted: false,
+        error: "The session must be idle to send this message.",
+        errorCode: "AGENT_MESSAGE_NOT_IDLE",
+      }),
+    ).toMatchObject({ idleOnly: true, expectedMainControlWorkspaceId: "workspace-1" });
+    await expect(send).rejects.toMatchObject({ code: "AGENT_MESSAGE_NOT_IDLE" });
+  });
 });
 
 test("measures an outbound message in UTF-8 bytes against the daemon's message limit", async () => {

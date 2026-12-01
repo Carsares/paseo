@@ -585,6 +585,8 @@ export interface PaseoAgentHandle {
 }
 
 export interface PaseoAgentActions {
+  /** Whether the connected host can start a foreground turn only when idle. */
+  supportsMessageIdleOnly?(): boolean;
   list(options: PaseoAgentListOptions & { subscribe: {} }): Promise<
     PaseoAgentListResult & {
       subscriptionId: string;
@@ -1031,6 +1033,9 @@ export function createPaseoApi(
     },
     agents: {
       list: listAgents,
+      supportsMessageIdleOnly: () =>
+        daemonClient.isConnected &&
+        daemonClient.getLastServerInfoMessage()?.features?.agentMessageIdleOnly === true,
       ref: (agent) => createAgentHandle(agent),
       create: (options) => createAgent(options),
       createResident: ({ parentAgentId, profileId, ...options }) =>

@@ -566,6 +566,10 @@ export interface SendMessageOptions {
   activeTurnBehavior?: AgentActiveTurnBehavior;
   /** Wait for provider dispatch instead of the agent message's queue admission. */
   waitForDispatch?: boolean;
+  /** Start a new foreground turn only if the recipient is idle. */
+  idleOnly?: true;
+  /** Require this agent to still be the Main Session of the workspace. Requires idleOnly. */
+  expectedMainControlWorkspaceId?: string;
   /** The recipient owns the completion watch for this direct-parent delegation. */
   notifyDirectParentOnFinish?: boolean;
   images?: Array<{ data: string; mimeType: string }>;
@@ -5585,13 +5589,30 @@ export class DaemonClient {
     }
   }
 
+  private assertIdleOnlySendSupport(): void {
+    const serverInfo = this.lastServerInfoMessage;
+    if (!this.isConnected || !serverInfo) throw this.unavailableError();
+    // COMPAT(agentMessageIdleOnly): added in v0.18.0, remove gate once the host floor supports it.
+    if (serverInfo.features?.agentMessageIdleOnly !== true) {
+      throw Object.assign(new Error("Update the Paseo host to send messages only when idle."), {
+        code: "AGENT_MESSAGE_IDLE_ONLY_UNSUPPORTED",
+      });
+    }
+  }
+
   async sendAgentMessage(
     agentId: string,
     text: string,
     options: SendMessageOptions = {},
   ): Promise<AgentMessageReceipt> {
+    if (options.expectedMainControlWorkspaceId !== undefined && !options.idleOnly) {
+      throw new Error("expectedMainControlWorkspaceId requires idleOnly.");
+    }
+    if (options.idleOnly) this.assertIdleOnlySendSupport();
     this.assertAgentSendSupport(options);
-    const activeTurnBehavior = this.activeTurnBehaviorForHost(options);
+    const activeTurnBehavior = options.idleOnly
+      ? undefined
+      : this.activeTurnBehaviorForHost(options);
     const requestId = this.createRequestId();
     const messageId = options.messageId ?? crypto.randomUUID();
     const message = SessionInboundMessageSchema.parse({
@@ -5605,6 +5626,10 @@ export class DaemonClient {
       sessionMode: options.sessionMode,
       ...(messageId ? { messageId } : {}),
       waitForDispatch: options.waitForDispatch,
+      ...(options.idleOnly ? { idleOnly: true } : {}),
+      ...(options.expectedMainControlWorkspaceId !== undefined
+        ? { expectedMainControlWorkspaceId: options.expectedMainControlWorkspaceId }
+        : {}),
       notifyDirectParentOnFinish: options.notifyDirectParentOnFinish,
       activeTurnBehavior,
       images: options.images,
@@ -5625,9 +5650,11 @@ export class DaemonClient {
       },
     });
     if (!payload.accepted) {
-      throw new Error(payload.error ?? "sendAgentMessage rejected");
+      const error = new Error(payload.error ?? "sendAgentMessage rejected");
+      if (payload.errorCode !== undefined) Object.assign(error, { code: payload.errorCode });
+      throw error;
     }
-    if (options.waitForDispatch && payload.deliveryStatus === "queued") {
+    if ((options.waitForDispatch || options.idleOnly) && payload.deliveryStatus === "queued") {
       throw new Error("Agent message was queued without dispatch confirmation.");
     }
     return {

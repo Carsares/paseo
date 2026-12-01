@@ -311,6 +311,7 @@ function formatOutOfBandStatusMessage(text: string): string {
 
 const CODEX_APP_SERVER_CAPABILITIES: AgentCapabilityFlags = {
   defersPromptHandoff: true,
+  supportsIdleOnlyPrompt: true,
   supportsPeerReadOnlyTurn: true,
   supportsStreaming: true,
   supportsSessionPersistence: true,
@@ -5517,7 +5518,8 @@ export class CodexAppServerAgentSession implements AgentSession {
     };
     this.pendingForegroundStart = pendingStart;
 
-    if (!peerReadOnly) this.dismissPendingPlanApprovals("Dismissed by a new prompt");
+    if (!peerReadOnly && !options?.idleOnly)
+      this.dismissPendingPlanApprovals("Dismissed by a new prompt");
 
     try {
       await this.pendingNotifications;

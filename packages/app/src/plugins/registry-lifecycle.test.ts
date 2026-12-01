@@ -2,17 +2,25 @@ import { getPluginClientApi } from "./client-state/api";
 import { filePanelTitle } from "@/file-panels/choice/presentation";
 import { i18n } from "@/i18n/i18next";
 import { createPluginHosts } from "./hosts";
-import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import type { ConnectionState, DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { PaseoApi } from "@getpaseo/client";
 import { expect, test } from "vitest";
 import { PluginRegistry } from "./registry";
+import { createPluginClientRuntime } from "./client-runtime";
 
 const audio = { play: async () => 0 };
 
 /** A host client that records open event observations by their first event name. */
 function observingClient() {
   const open = new Set<string>();
+  let state: ConnectionState = { status: "connected" };
+  const statusListeners = new Set<(status: ConnectionState) => void>();
   const client = {
+    subscribeConnectionStatus(listener: (status: ConnectionState) => void) {
+      statusListeners.add(listener);
+      listener(state);
+      return () => statusListeners.delete(listener);
+    },
     observeEvents(events: string[]) {
       const [name] = events;
       open.add(name);
@@ -26,7 +34,15 @@ function observingClient() {
     },
     invokePluginRpc: async () => null,
   } as unknown as DaemonClient;
-  return { client, open };
+  return {
+    client,
+    open,
+    statusListeners,
+    setStatus(next: ConnectionState) {
+      state = next;
+      for (const listener of statusListeners) listener(next);
+    },
+  };
 }
 
 function registry(
@@ -106,6 +122,57 @@ test("teardown ends every subscription the plugin still holds", async () => {
 
   h.plugins.removeHost("host");
   await expect.poll(() => h.open.size).toBe(0);
+});
+
+test("plugin setup observes its own client's connection transitions and releases the listener on unload", () => {
+  const host = observingClient();
+  const otherHost = observingClient();
+  const plugins = new PluginRegistry({
+    localeSource: { getLocale: () => "en", subscribe: () => () => {} },
+    version: "0.8.0",
+    createRuntime: createPluginClientRuntime,
+  });
+  const entry = catalog(
+    "connection",
+    `
+    let sequence = 0;
+    plugin.subscribeHostConnection((connected) => {
+      plugin.addSettingsScreen({
+        id: "state-" + (++sequence),
+        title: connected ? "Connected" : "Disconnected",
+        icon: "Scan",
+        Component: () => null,
+      });
+    });
+    const cancel = plugin.subscribeHostConnection(() => {});
+    cancel();
+    cancel();
+    return () => {};
+  `,
+  );
+  try {
+    plugins.installCatalog("other-host", [entry], { client: otherHost.client, audio });
+    plugins.installCatalog("host", [entry], { client: host.client, audio });
+    const titles = (serverId: string) =>
+      plugins
+        .getSnapshot()
+        .find((plugin) => plugin.serverId === serverId)
+        ?.settingsScreens.map(({ title }) => title);
+    expect(host.statusListeners.size).toBe(1);
+    expect(titles("host")).toEqual(["Connected"]);
+
+    host.setStatus({ status: "disconnected" });
+    expect(titles("host")).toEqual(["Connected", "Disconnected"]);
+    host.setStatus({ status: "connecting", attempt: 1 });
+    host.setStatus({ status: "connected" });
+    expect(titles("host")).toEqual(["Connected", "Disconnected", "Connected"]);
+    expect(titles("other-host")).toEqual(["Connected"]);
+  } finally {
+    plugins.removeHost("host");
+    plugins.removeHost("other-host");
+  }
+  expect(host.statusListeners.size).toBe(0);
+  expect(otherHost.statusListeners.size).toBe(0);
 });
 
 test("reloading a plugin ends the old installation's subscriptions", async () => {

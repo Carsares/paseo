@@ -202,6 +202,8 @@ export interface AgentCapabilityFlags {
   defersPromptHandoff?: boolean;
   /** This session defers handoff only for starts requiring provider confirmation. */
   defersConfirmedPromptHandoff?: boolean;
+  /** Confirms provider handoff and checks admission synchronously at submission. */
+  supportsIdleOnlyPrompt?: true;
   /** Enforces peer authorization on a fresh turn before calling the handoff callback. */
   supportsPeerReadOnlyTurn?: true;
   [capability: string]: boolean | undefined;
@@ -248,6 +250,12 @@ export interface AgentRunOptions {
   recoveryIntent?: "automatic" | "delayed-limit";
   /** Wait for the provider to acknowledge the prompt before reporting a started turn. */
   waitForProviderPrompt?: boolean;
+  /** Internal foreground admission policy. Preserve pending provider approvals. */
+  idleOnly?: true;
+  /** Expires preflight when the idle-only caller gives up waiting for the turn to start. */
+  idleOnlyPreflightSignal?: AbortSignal;
+  /** Title candidate from the first idle-only human message, applied on accepted start. */
+  idleMessageProvisionalTitle?: string;
   /** Internal guard used by sessions that defer handoff until their provider request. */
   beforeProviderDispatch?: () => Promise<void>;
   /** Synchronous final check for adapters that await handoff before sending. */
@@ -644,6 +652,22 @@ export class AgentTurnStartCanceledError extends Error {
 
 /** The provider explicitly rejected the request before creating a turn. */
 export class AgentTurnStartRejectedError extends Error {}
+
+/** The idle-only request did not open a foreground turn. */
+export class IdleAgentMessageRefusedError extends AgentTurnStartRejectedError {}
+
+export class IdleAgentMessageAdmissionError extends IdleAgentMessageRefusedError {
+  constructor(readonly code: keyof typeof idleAgentMessageErrors = "AGENT_MESSAGE_NOT_IDLE") {
+    super(idleAgentMessageErrors[code]);
+  }
+}
+
+const idleAgentMessageErrors = {
+  AGENT_MESSAGE_NOT_IDLE: "The session must be idle to send this message.",
+  AGENT_MESSAGE_MAIN_CONTROL_CHANGED: "The workspace's Main Session changed.",
+  AGENT_MESSAGE_IDLE_ONLY_PROVIDER_UNSUPPORTED:
+    "This provider cannot confirm an idle-only message.",
+} as const;
 
 /** A peer turn cannot be attempted until the recipient is opened independently. */
 export class PeerRecipientNotReadyError extends AgentTurnStartRejectedError {}

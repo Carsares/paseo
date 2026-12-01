@@ -1,6 +1,10 @@
 /// <reference types="vitest/importMeta" />
 
-import { AgentTurnStartCanceledError, AgentTurnStartRejectedError } from "../../agent-sdk-types.js";
+import {
+  IdleAgentMessageRefusedError,
+  AgentTurnStartCanceledError,
+  AgentTurnStartRejectedError,
+} from "../../agent-sdk-types.js";
 import { mapCustomMessageToToolCall } from "../custom-message.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -198,6 +202,7 @@ function mapPiSlashCommands(
 
 const PI_CAPABILITIES: AgentCapabilityFlags = {
   defersConfirmedPromptHandoff: true,
+  supportsIdleOnlyPrompt: true,
   supportsStreaming: true,
   supportsSessionPersistence: true,
   supportsSessionListing: true,
@@ -1262,6 +1267,7 @@ export class PiRpcAgentSession implements AgentSession {
   private activeNoTurnPromptText: string | null = null;
   private readonly pendingNoTurnOutputs: Array<{ turnId: string; message: string }> = [];
   private activePromptRequestId: string | null = null;
+  private idleOnlyProbeTurnId: string | null = null;
   private readonly pendingPromptResults = new Map<string, boolean>();
   private readonly pendingSteerSubmissions: PiPendingSteerSubmission[] = [];
   currentLeafOverrideId: string | null | undefined;
@@ -1399,16 +1405,21 @@ export class PiRpcAgentSession implements AgentSession {
     const submit = async () => {
       try {
         const ack = await this.submitTurnPrompt(turnId, payload, options);
-        if (!ack || (options?.waitForProviderPrompt && this.activeTurnId !== turnId)) return;
+        if (!ack || (options?.waitForProviderPrompt && this.activeTurnId !== turnId)) {
+          if (options?.idleOnly) throw new AgentTurnStartCanceledError();
+          return;
+        }
         this.activePromptRequestId = ack.requestId ?? null;
         const correlatedResult = ack.requestId
           ? this.pendingPromptResults.get(ack.requestId)
           : undefined;
         if (ack.requestId) this.pendingPromptResults.delete(ack.requestId);
         const agentInvoked = correlatedResult ?? ack.agentInvoked;
-        if (agentInvoked === false) await this.completeNoTurnPrompt(turnId);
-        if (agentInvoked === undefined && shouldProbeForNoTurnPrompt) {
-          await this.completePromptIfHandledWithoutTurn(turnId);
+        if (agentInvoked === false) {
+          if (options?.idleOnly) this.rejectIdleOnlyLocalPrompt();
+          await this.completeNoTurnPrompt(turnId);
+        } else if (agentInvoked === undefined && shouldProbeForNoTurnPrompt) {
+          await this.handleUnconfirmedSlashPrompt(turnId, options?.idleOnly, ack.requestId);
         }
       } catch (error) {
         this.handlePromptSubmissionFailure(turnId, error, options?.waitForProviderPrompt === true);
@@ -1886,7 +1897,30 @@ export class PiRpcAgentSession implements AgentSession {
     this.completeTurn(turnId, []);
   }
 
-  private async completePromptIfHandledWithoutTurn(turnId: string): Promise<void> {
+  private rejectIdleOnlyLocalPrompt(): never {
+    throw new IdleAgentMessageRefusedError(
+      "Pi handled this prompt locally without starting a turn.",
+    );
+  }
+
+  private async handleUnconfirmedSlashPrompt(
+    turnId: string,
+    idleOnly = false,
+    requestId?: string,
+  ): Promise<void> {
+    if (idleOnly) this.idleOnlyProbeTurnId = turnId;
+    try {
+      await this.completePromptIfHandledWithoutTurn(turnId, idleOnly);
+    } finally {
+      if (this.idleOnlyProbeTurnId === turnId) this.idleOnlyProbeTurnId = null;
+      if (idleOnly && requestId) this.pendingPromptResults.delete(requestId);
+    }
+  }
+
+  private async completePromptIfHandledWithoutTurn(
+    turnId: string,
+    idleOnly: boolean,
+  ): Promise<void> {
     await new Promise<void>((resolve) => {
       setImmediate(resolve);
     });
@@ -1902,9 +1936,14 @@ export class PiRpcAgentSession implements AgentSession {
     }
     this.state = runtimeState;
 
-    if (this.activeTurnId !== turnId || this.activeTurnStarted || runtimeState.isStreaming) {
-      return;
+    if (this.activeTurnId !== turnId || this.activeTurnStarted) return;
+    const result = this.activePromptRequestId
+      ? this.pendingPromptResults.get(this.activePromptRequestId)
+      : undefined;
+    if (idleOnly && (result === false || (result === undefined && !runtimeState.isStreaming))) {
+      this.rejectIdleOnlyLocalPrompt();
     }
+    if (runtimeState.isStreaming || result === true) return;
 
     this.emitBufferedNoTurnOutputs(turnId);
     this.completeTurn(turnId, []);
@@ -2319,14 +2358,12 @@ export class PiRpcAgentSession implements AgentSession {
           ? event.agentInvoked
           : undefined;
       if (requestId && agentInvoked !== undefined) {
-        if (
-          requestId === this.activePromptRequestId &&
-          agentInvoked === false &&
-          this.activeTurnId
-        ) {
-          void this.completeNoTurnPrompt(this.activeTurnId);
-        } else if (this.activePromptRequestId === null) {
+        if (this.activePromptRequestId === null) {
           this.pendingPromptResults.set(requestId, agentInvoked);
+        } else if (requestId === this.activePromptRequestId && this.activeTurnId) {
+          if (this.idleOnlyProbeTurnId === this.activeTurnId)
+            this.pendingPromptResults.set(requestId, agentInvoked);
+          else if (!agentInvoked) void this.completeNoTurnPrompt(this.activeTurnId);
         }
       }
       return;

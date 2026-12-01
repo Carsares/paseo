@@ -29,6 +29,42 @@ describe("send_agent_message_request active-turn behavior", () => {
       }).activeTurnBehavior,
     ).toBeUndefined();
   });
+
+  it("carries idle-only intent and the refusal code as optional wire fields", () => {
+    const request = {
+      type: "send_agent_message_request",
+      requestId: "request-idle",
+      agentId: "agent-1",
+      text: "Summarize progress",
+    };
+    expect(SendAgentMessageRequestSchema.parse(request)).not.toHaveProperty("idleOnly");
+    expect(
+      SendAgentMessageRequestSchema.parse({
+        ...request,
+        idleOnly: true,
+        expectedMainControlWorkspaceId: "workspace-1",
+      }),
+    ).toMatchObject({ idleOnly: true, expectedMainControlWorkspaceId: "workspace-1" });
+
+    const response = {
+      type: "send_agent_message_response",
+      payload: {
+        requestId: request.requestId,
+        agentId: request.agentId,
+        accepted: false,
+        error: "The session must be idle to send this message.",
+      },
+    };
+    expect(SendAgentMessageResponseMessageSchema.parse(response).payload).not.toHaveProperty(
+      "errorCode",
+    );
+    expect(
+      SendAgentMessageResponseMessageSchema.parse({
+        ...response,
+        payload: { ...response.payload, errorCode: "AGENT_MESSAGE_NOT_IDLE" },
+      }).payload.errorCode,
+    ).toBe("AGENT_MESSAGE_NOT_IDLE");
+  });
 });
 
 describe("agent sender active-turn behaviors", () => {
@@ -115,6 +151,7 @@ describe("legacy daemon send request schema compatibility", () => {
       agentId: "agent-1",
       text: "replace the turn",
       activeTurnBehavior: "steer",
+      idleOnly: true,
     });
     const legacyRequest = LegacySendAgentMessageRequestSchema.parse(newClientRequest);
 

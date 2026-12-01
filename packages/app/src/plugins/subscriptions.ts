@@ -1,5 +1,36 @@
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { PluginSubscribe } from "@getpaseo/plugin/client/host";
+
+export function createPluginHostConnectionSubscription(
+  client: Pick<DaemonClient, "subscribeConnectionStatus">,
+  lifetime: AbortSignal,
+): NonNullable<PluginClientContext["subscribeHostConnection"]> {
+  return (listener) => {
+    if (lifetime.aborted) throw new Error("Plugin has stopped");
+    let previous: boolean | undefined;
+    const unsubscribe = client.subscribeConnectionStatus((state) => {
+      const connected = state.status === "connected";
+      if (connected === previous || lifetime.aborted) return;
+      previous = connected;
+      try {
+        listener(connected);
+      } catch (error) {
+        console.warn("[Plugins] Host connection listener failed", error);
+      }
+    });
+    let active = true;
+    const release = () => {
+      if (!active) return;
+      active = false;
+      lifetime.removeEventListener("abort", release);
+      unsubscribe();
+    };
+    if (lifetime.aborted) release();
+    else lifetime.addEventListener("abort", release, { once: true });
+    return release;
+  };
+}
 
 /**
  * Plugin subscriptions on the installation's client. The client re-subscribes after a reconnect;

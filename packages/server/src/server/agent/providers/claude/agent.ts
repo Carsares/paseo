@@ -129,6 +129,7 @@ import {
 
 import {
   AgentTurnStartCanceledError,
+  IdleAgentMessageAdmissionError,
   getAgentStreamEventTurnId,
   type AgentPermissionAction,
   type AgentCapabilityFlags,
@@ -419,6 +420,7 @@ type ClaudeConversationRewindTarget =
 
 const CLAUDE_CAPABILITIES: AgentCapabilityFlags = {
   defersPromptHandoff: true,
+  supportsIdleOnlyPrompt: true,
   supportsStreaming: true,
   supportsSessionPersistence: true,
   supportsSessionListing: true,
@@ -2880,6 +2882,7 @@ class ClaudeAgentSession implements AgentSession {
     }
 
     if (this.autonomousTurn) {
+      if (options?.idleOnly) throw new IdleAgentMessageAdmissionError();
       this.completeAutonomousTurn();
     }
 

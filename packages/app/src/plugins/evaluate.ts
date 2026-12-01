@@ -113,6 +113,7 @@ export type PluginClientRuntime = Pick<
   | "composers"
   | "openPanel"
   | "subscribe"
+  | "subscribeHostConnection"
   | "addComposerPill"
   | "addHeaderButton"
   | "addSelectionButton"
@@ -252,6 +253,7 @@ export function runPluginClientBundle(
   }
   const pluginContext: PluginClientContext = {
     ...runtime,
+    supportsScopedComposerPills: true,
     addSettingsScreen(contribution) {
       const screenId = requireId(contribution.id, "settings screen id");
       if (settingsScreenIds.has(screenId))

@@ -232,6 +232,15 @@ export function parseStoredAgentRecord(value: unknown): StoredAgentRecord {
   return STORED_AGENT_SCHEMA.parse(value);
 }
 
+function snapshotTitle(
+  existing: StoredAgentRecord | null,
+  provisionalTitle?: string,
+): string | null {
+  if (existing?.title) return existing.title;
+  if (existing && !existing.lastUserMessageAt && provisionalTitle) return provisionalTitle;
+  return existing?.title ?? null;
+}
+
 function activeMainWorkspaceId(record: StoredAgentRecord | undefined): string | undefined {
   if (record && !record.archivedAt && !record.internal && isMainControlAgentLabels(record.labels)) {
     return record.workspaceId;
@@ -853,6 +862,7 @@ export class AgentStorage {
     agent: ManagedAgent,
     options?: {
       title?: string | null;
+      provisionalTitle?: string;
       internal?: boolean;
       requireWritable?: boolean;
       timelinePrefixSwitchId?: string | null;
@@ -863,10 +873,12 @@ export class AgentStorage {
     if (options?.requireWritable) await this.recheckDeleteBeforeWrite(agent.id);
     const hasTitleOverride =
       options !== undefined && Object.prototype.hasOwnProperty.call(options, "title");
+    const readTitle = hasTitleOverride
+      ? () => options?.title ?? null
+      : (existing: StoredAgentRecord | null) => snapshotTitle(existing, options?.provisionalTitle);
     const hasInternalOverride =
       options !== undefined && Object.prototype.hasOwnProperty.call(options, "internal");
     const switchId = options?.timelinePrefixSwitchId;
-    const titleOverride = options?.title ?? null;
     const internalOverride = options?.internal;
     const confirmed = options?.confirmedRewind;
     await this.queueRecordMutation(
@@ -876,7 +888,7 @@ export class AgentStorage {
           throw new Error(`Agent ${agent.id} disappeared during provider switch`);
         }
         const record = toStoredAgentRecord(agent, {
-          title: hasTitleOverride ? titleOverride : (existing?.title ?? null),
+          title: readTitle(existing),
           createdAt: existing?.createdAt,
           internal: hasInternalOverride ? internalOverride : (agent.internal ?? existing?.internal),
         });

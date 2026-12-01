@@ -53,6 +53,12 @@ export interface PluginComposerPillContribution<
   Text extends PluginText = string,
 > extends PluginHeaderButtonContribution<Text> {
   agentId: string;
+  /** Position relative to the workspace diff pill. Defaults to `before-diff`. */
+  position?: "before-diff" | "after-diff";
+  /** Defaults to `agent`. Use `editable-main-control` for the workspace root's main pane. */
+  scope?: "agent" | "editable-main-control";
+  /** Only show this pill in an editable chat and serialize its actions with composer sends. */
+  requiresComposerSubmission?: boolean;
 }
 
 /** The passage captured when the user selected assistant text. */

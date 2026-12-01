@@ -112,6 +112,56 @@ describe("plugin buttons", () => {
     expect(buttons.getSnapshot()[0].button.title).toBe("Review");
   });
 
+  it("serializes composer pill menu actions with sends for the same host and agent", async () => {
+    const buttons = store();
+    const plugin = installation();
+    const response = Promise.withResolvers<void>();
+    const send = vi.fn(() => response.promise);
+    buttons.addComposerPill(plugin, {
+      id: "review",
+      workspaceId: "workspace",
+      agentId: "agent",
+      requiresComposerSubmission: true,
+      button: {
+        ...button(),
+        behavior: {
+          kind: "menu",
+          items: [
+            {
+              kind: "item",
+              id: "send",
+              title: "Send",
+              behavior: { kind: "action", onPress: send },
+            },
+          ],
+        },
+      },
+    });
+    const [{ key }] = buttons.getSnapshot();
+    const press = (writable: boolean) => buttons.run(key, ["send"], undefined, () => writable);
+    await expect(press(false)).rejects.toThrow("This chat no longer accepts prompts.");
+    const finish = beginComposerWork("host-a", "agent", "submit");
+    expect(finish).toBeTypeOf("function");
+    try {
+      await expect(press(true)).rejects.toThrow("The composer is busy.");
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      finish?.();
+    }
+
+    const pending = press(true);
+    expect(send).toHaveBeenCalledExactlyOnceWith();
+    expect(beginComposerWork("host-a", "agent", "submit")).toBeNull();
+    const finishOtherHost = beginComposerWork("host-b", "agent", "submit");
+    expect(finishOtherHost).toBeTypeOf("function");
+    finishOtherHost?.();
+    response.reject(new Error("Send failed"));
+    await expect(pending).rejects.toThrow("Send failed");
+    const retry = beginComposerWork("host-a", "agent", "submit");
+    expect(retry).toBeTypeOf("function");
+    retry?.();
+  });
+
   it("prevents repeated presses and cannot resurrect a removed pending button", async () => {
     const buttons = store();
     let finish = () => {};

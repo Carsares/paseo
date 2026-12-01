@@ -7,6 +7,10 @@ import {
 } from "@opencode/client";
 
 import { randomUUID } from "node:crypto";
+import {
+  IdleAgentMessageAdmissionError,
+  IdleAgentMessageRefusedError,
+} from "../../../agent-sdk-types.js";
 
 import type {
   AgentPromptInput,
@@ -69,6 +73,7 @@ interface TurnOptions {
   signal: AbortSignal;
   emit(event: AgentStreamEvent): void;
   reconcile(): Promise<TurnSnapshot>;
+  hasPendingPermissions(signal?: AbortSignal): Promise<boolean>;
   clearPermissions(): Promise<void>;
   reportReconciliationError(error: unknown): void;
 }
@@ -292,6 +297,7 @@ export class SessionTurns {
         : undefined;
     this.assertStartCurrent(turn);
     if (options.beforeProviderDispatch) await options.beforeProviderDispatch();
+    if (options.idleOnly) await this.assertNoIdlePromptApprovals(options.idleOnlyPreflightSignal);
     this.assertStartCurrent(turn);
     options.assertProviderDispatchAllowed?.();
     const request = { signal: this.options.signal };
@@ -340,6 +346,18 @@ export class SessionTurns {
       ...(turn.output ? { paseoOutputSchema: turn.output.schema } : {}),
       ...(turn.autopilotInstructions ? { paseoAutopilotTurnId: turn.id } : {}),
     };
+  }
+  private async assertNoIdlePromptApprovals(signal?: AbortSignal): Promise<void> {
+    let pending: boolean;
+    try {
+      pending = await this.options.hasPendingPermissions(signal);
+    } catch (cause) {
+      signal?.throwIfAborted();
+      throw new IdleAgentMessageRefusedError("Could not check for pending OpenCode approvals.", {
+        cause,
+      });
+    }
+    if (pending) throw new IdleAgentMessageAdmissionError();
   }
   private assertStartCurrent(turn: Turn) {
     if (turn.startError) throw turn.startError;

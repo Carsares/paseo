@@ -270,6 +270,8 @@ import {
 } from "./agent/main-control-auxiliary-model.js";
 import {
   getAgentStreamEventTurnId,
+  IdleAgentMessageAdmissionError,
+  IdleAgentMessageRefusedError,
   type AgentPersistenceHandle,
   type AgentPermissionResponse,
   type AgentPromptInput,
@@ -13574,6 +13576,10 @@ export class Session {
       agentStorage: this.agentStorage,
       logger: this.sessionLogger,
     });
+    await this.setProvisionalMessageTitle(agentId, text);
+  }
+
+  private async setProvisionalMessageTitle(agentId: string, text: string): Promise<void> {
     const stored = await this.agentStorage.get(agentId);
     if (stored && !stored.title && !stored.lastUserMessageAt) {
       const { provisionalTitle } = resolveCreateAgentTitles({ initialPrompt: text });
@@ -14006,9 +14012,112 @@ export class Session {
       retainQueuedAgentMessage(error);
   }
 
+  private async dispatchIdleAgentMessage(
+    agentId: string,
+    msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
+  ): Promise<void> {
+    if (
+      msg.sourceAgentId ||
+      msg.sourceAgentServerId ||
+      msg.sourceAgentEvent ||
+      msg.notifyDirectParentOnFinish
+    ) {
+      throw new Error("An idle-only message cannot be sent on behalf of another agent.");
+    }
+    const prompt = buildAgentPrompt(msg.text, msg.images, msg.attachments);
+    const send = async (handoff?: QueueHandoff) => {
+      const imageAttachments: AgentRunOptions["imageAttachments"] = msg.images?.length
+        ? []
+        : undefined;
+      const { provisionalTitle } = resolveCreateAgentTitles({ initialPrompt: msg.text });
+      await this.sendHumanPrompt({
+        agentId,
+        prompt,
+        messageId: msg.messageId,
+        requireIdleTurn: true,
+        expectedMainControlWorkspaceId: msg.expectedMainControlWorkspaceId,
+        runOptions: {
+          imageAttachments,
+          idleMessageProvisionalTitle: provisionalTitle ?? undefined,
+        },
+        handoff,
+        beforeDispatch: async () => {
+          if (imageAttachments) {
+            const agent = this.agentManager.getAgent(agentId);
+            const images = await this.resolveTopicPromptImages(
+              agent,
+              isMainControlAgentLabels(agent?.labels),
+              msg.images,
+            );
+            if (images) imageAttachments.push(...images);
+          }
+          if (msg.sessionMode) await this.agentManager.setAgentMode(agentId, msg.sessionMode);
+          await this.acceptSideChatPrompt(agentId, prompt);
+          await handoff?.begin();
+        },
+      });
+      await this.storeHumanTopicAnchor(agentId, msg.messageId, msg.text, imageAttachments);
+    };
+    if (msg.messageId) {
+      await this.messageReceipts.send({
+        agentId,
+        messageId: msg.messageId,
+        request: {
+          prompt,
+          idleOnly: true,
+          sessionMode: msg.sessionMode,
+          expectedMainControlWorkspaceId: msg.expectedMainControlWorkspaceId,
+        },
+        send: (begin, declined) => send({ begin, declined }),
+      });
+    } else {
+      await send();
+    }
+  }
+
+  private async handleIdleAgentMessageRequest(
+    agentId: string,
+    msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
+  ): Promise<void> {
+    try {
+      await this.dispatchIdleAgentMessage(agentId, msg);
+      this.emit({
+        type: "send_agent_message_response",
+        payload: { requestId: msg.requestId, agentId, accepted: true, error: null },
+      });
+    } catch (error) {
+      if (this.delivery.requestSignal.aborted) return;
+      const errorCode = error instanceof IdleAgentMessageAdmissionError ? error.code : undefined;
+      if (!(error instanceof IdleAgentMessageRefusedError))
+        this.handleAgentRunError(agentId, error, "Failed to send agent message");
+      this.emit({
+        type: "send_agent_message_response",
+        payload: {
+          requestId: msg.requestId,
+          agentId,
+          accepted: false,
+          error: errorToFriendlyMessage(error),
+          ...(errorCode ? { errorCode } : {}),
+        },
+      });
+    }
+  }
+
   private async handleSendAgentMessageRequest(
     msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
   ): Promise<void> {
+    if (msg.expectedMainControlWorkspaceId !== undefined && msg.idleOnly !== true) {
+      this.emit({
+        type: "send_agent_message_response",
+        payload: {
+          requestId: msg.requestId,
+          agentId: msg.agentId,
+          accepted: false,
+          error: "expectedMainControlWorkspaceId requires idleOnly.",
+        },
+      });
+      return;
+    }
     const resolved = await this.resolveAgentIdentifier(msg.agentId);
     if (!resolved.ok) {
       this.emit({
@@ -14023,8 +14132,15 @@ export class Session {
       return;
     }
 
+    if (msg.idleOnly === true) return this.handleIdleAgentMessageRequest(resolved.agentId, msg);
+    return this.handleOrdinaryAgentMessageRequest(resolved.agentId, msg);
+  }
+
+  private async handleOrdinaryAgentMessageRequest(
+    agentId: string,
+    msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
+  ): Promise<void> {
     try {
-      const agentId = resolved.agentId;
       const sourceAgentEvent = this.authenticatedAgentNotificationEvent(msg);
 
       const requested = msg.activeTurnBehavior;
@@ -14199,12 +14315,12 @@ export class Session {
       });
     } catch (error) {
       if (this.delivery.requestSignal.aborted) return;
-      this.handleAgentRunError(resolved.agentId, error, "Failed to send agent message");
+      this.handleAgentRunError(agentId, error, "Failed to send agent message");
       this.emit({
         type: "send_agent_message_response",
         payload: {
           requestId: msg.requestId,
-          agentId: resolved.agentId,
+          agentId,
           accepted: false,
           error: errorToFriendlyMessage(error),
         },

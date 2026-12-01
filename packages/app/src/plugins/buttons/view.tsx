@@ -10,6 +10,7 @@ import type {
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
   useCallback,
+  useEffect,
   useMemo,
   useSyncExternalStore,
   type ReactElement,
@@ -38,7 +39,7 @@ import {
 import { composerPillStyles } from "@/composer/pill-styles";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { useToast } from "@/contexts/toast-context";
-import { useHostRuntimeClient, useHosts } from "@/runtime/host-runtime";
+import { useHostRuntimeClient, useHostRuntimeIsConnected, useHosts } from "@/runtime/host-runtime";
 import type { Theme } from "@/styles/theme";
 import { createPluginClientStateSource } from "../client-state/source";
 import { pluginIconComponent } from "../icons";
@@ -50,7 +51,12 @@ import {
 } from "../popover";
 import { SurfaceErrorBoundary } from "../surface-error-boundary";
 import { toPluginTheme } from "../theme";
-import { buttonMatches, selectionButtonMatches, type RegisteredPluginButton } from "./model";
+import {
+  buttonMatches,
+  selectionButtonMatches,
+  type CanSubmitComposer,
+  type RegisteredPluginButton,
+} from "./model";
 import { pluginButtonStore } from "./store";
 import { resolvePluginPlatform } from "../platform";
 
@@ -60,11 +66,13 @@ interface ButtonView {
   environment: PluginEnvironment;
   toast: ReturnType<typeof useToast>;
   selectionAction?: SelectionAction;
+  canSubmitComposer?: CanSubmitComposer;
+  offlineMessage?: string;
 }
 
 interface SelectionAction {
   selection: PluginTimelineSelection;
-  canSubmit?: (agentId: string, workspaceId: string) => boolean;
+  canSubmit?: CanSubmitComposer;
   onAction(run: () => void): void;
 }
 
@@ -117,7 +125,12 @@ function ButtonIcon({ view, icon }: { view: ButtonView; icon: PluginButtonIcon }
 function pressButton(view: ButtonView, path: readonly string[]) {
   const run = () => {
     void pluginButtonStore
-      .run(view.entry.key, path, view.selectionAction?.selection, view.selectionAction?.canSubmit)
+      .run(
+        view.entry.key,
+        path,
+        view.selectionAction?.selection,
+        view.selectionAction?.canSubmit ?? view.canSubmitComposer,
+      )
       .catch((error: unknown) => {
         view.toast.error(error instanceof Error ? error.message : String(error));
       });
@@ -280,21 +293,27 @@ function ButtonControl({
   view: ButtonView;
   selectionControls?: SelectionButtonControls;
 }) {
-  const { entry, props } = view;
+  const { entry, props, offlineMessage } = view;
   const { button } = entry;
   const composer = entry.placement === "composer";
   const selection = entry.placement === "selection";
-  const open = selectionControls ? selectionControls.openKey === entry.key : entry.open;
-  const disabled = button.disabled || entry.pending;
+  const storedOpen = selectionControls ? selectionControls.openKey === entry.key : entry.open;
+  const open = storedOpen && !offlineMessage;
+  const disabled = button.disabled || entry.pending || Boolean(offlineMessage);
+  const unavailableMessage = getScopedPillUnavailableMessage(view);
   const expanded = button.behavior.kind !== "action";
   const press = useCallback(() => pressButton(view, []), [view]);
   const setOpen = useCallback(
     (next: boolean) => {
+      if (next && !canOpenComposerPill(view)) return;
       if (selectionControls) selectionControls.onOpenChange(entry.key, next);
       else pluginButtonStore.setOpen(entry.key, next);
     },
-    [entry.key, selectionControls],
+    [entry.key, selectionControls, view],
   );
+  useEffect(() => {
+    if (offlineMessage && storedOpen) setOpen(false);
+  }, [offlineMessage, setOpen, storedOpen]);
   const buttonStyle = useCallback(
     ({ hovered, pressed }: { hovered?: boolean; pressed: boolean }) => {
       if (composer || selection) {
@@ -318,6 +337,7 @@ function ButtonControl({
     <MenuTrigger
       accessibilityRole="button"
       accessibilityLabel={button.title}
+      accessibilityHint={offlineMessage}
       accessibilityState={accessibilityState}
       disabled={disabled}
       style={buttonStyle}
@@ -328,6 +348,7 @@ function ButtonControl({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={button.title}
+      accessibilityHint={offlineMessage}
       accessibilityState={accessibilityState}
       disabled={disabled}
       onPress={press}
@@ -345,12 +366,9 @@ function ButtonControl({
   );
   return (
     <MenuRoot compactMode={selection ? "popover" : "sheet"} open={open} onOpenChange={setOpen}>
-      <Tooltip enabledOnMobile={false}>
-        <TooltipTrigger asChild>{trigger}</TooltipTrigger>
-        <TooltipContent>
-          <Text style={styles.tooltipLabel}>{button.title}</Text>
-        </TooltipContent>
-      </Tooltip>
+      <ButtonTooltip title={button.title} unavailableMessage={unavailableMessage}>
+        {trigger}
+      </ButtonTooltip>
       {expanded ? (
         <PluginPopoverSurface
           sheetTitle={button.title}
@@ -363,6 +381,52 @@ function ButtonControl({
         </PluginPopoverSurface>
       ) : null}
     </MenuRoot>
+  );
+}
+
+function getScopedPillUnavailableMessage({
+  entry,
+  offlineMessage,
+}: ButtonView): string | undefined {
+  if (entry.composerPill?.scope !== "editable-main-control") return;
+  return offlineMessage ?? (entry.button.disabled ? entry.button.title : undefined);
+}
+
+function ButtonTooltip({
+  title,
+  unavailableMessage,
+  children,
+}: {
+  title: string;
+  unavailableMessage?: string;
+  children: ReactElement;
+}) {
+  return (
+    <Tooltip enabledOnMobile={Boolean(unavailableMessage)}>
+      <TooltipTrigger asChild>
+        {unavailableMessage ? (
+          // Keep the inner action disabled. The surrounding hit area only opens the explanation.
+          <Pressable accessible={false} focusable={false} style={styles.button}>
+            {children}
+          </Pressable>
+        ) : (
+          children
+        )}
+      </TooltipTrigger>
+      <TooltipContent>
+        <Text style={styles.tooltipLabel}>{unavailableMessage ?? title}</Text>
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
+function canOpenComposerPill(view: ButtonView): boolean {
+  const scope = view.entry.composerPill?.scope;
+  if (scope !== "editable-main-control") return true;
+  const { context } = view.entry;
+  return (
+    context.context === "agent" &&
+    view.canSubmitComposer?.(context.agentId, context.workspaceId, scope) === true
   );
 }
 
@@ -434,6 +498,8 @@ function createButtonView({
   hostLabel,
   theme,
   selectionAction,
+  canSubmitComposer,
+  offlineMessage,
 }: {
   entry: RegisteredPluginButton;
   client: ReturnType<typeof useHostRuntimeClient>;
@@ -442,12 +508,16 @@ function createButtonView({
   hostLabel: string;
   theme: PluginTheme;
   selectionAction?: SelectionAction;
+  canSubmitComposer?: CanSubmitComposer;
+  offlineMessage?: string;
 }): ButtonView | null {
-  if (!client) return null;
+  if (!client && !offlineMessage) return null;
   return {
     entry,
     toast,
     selectionAction,
+    canSubmitComposer,
+    offlineMessage,
     environment: {
       installation: entry.installation,
       toast,
@@ -475,6 +545,8 @@ function PluginButtonHost({
   theme,
   selectionAction,
   selectionControls,
+  canSubmitComposer,
+  offlineMessage,
 }: {
   entry: RegisteredPluginButton;
   compact: boolean;
@@ -482,12 +554,35 @@ function PluginButtonHost({
   theme: PluginTheme;
   selectionAction?: SelectionAction;
   selectionControls?: SelectionButtonControls;
+  canSubmitComposer?: CanSubmitComposer;
+  offlineMessage?: string;
 }) {
   const client = useHostRuntimeClient(entry.installation.serverId);
   const toast = useToast();
   const view = useMemo(
-    () => createButtonView({ entry, client, toast, compact, hostLabel, theme, selectionAction }),
-    [entry, client, toast, compact, hostLabel, theme, selectionAction],
+    () =>
+      createButtonView({
+        entry,
+        client,
+        toast,
+        compact,
+        hostLabel,
+        theme,
+        selectionAction,
+        canSubmitComposer,
+        offlineMessage,
+      }),
+    [
+      entry,
+      client,
+      toast,
+      compact,
+      hostLabel,
+      theme,
+      selectionAction,
+      canSubmitComposer,
+      offlineMessage,
+    ],
   );
   const renderError = useCallback(
     (error: string) => <BrokenButton title={entry.button.title} error={error} compact={compact} />,
@@ -646,11 +741,11 @@ function useRegisteredButtons() {
   );
 }
 
-function useButtons(serverId: string, workspaceId: string, agentId: string | null) {
+function useButtons(serverId: string, workspaceId: string) {
   const entries = useRegisteredButtons();
   return useMemo(
-    () => entries.filter((entry) => buttonMatches(entry, serverId, workspaceId, agentId)),
-    [entries, serverId, workspaceId, agentId],
+    () => entries.filter((entry) => buttonMatches(entry, serverId, workspaceId, null)),
+    [entries, serverId, workspaceId],
   );
 }
 
@@ -731,21 +826,47 @@ export function PluginComposerPills({
   workspaceId,
   agentId,
   compact,
+  position,
+  editableMainControl,
+  hasAgentComposer,
+  canSubmitComposer,
 }: {
   serverId: string;
   workspaceId: string;
   agentId: string;
   compact: boolean;
+  position: "before-diff" | "after-diff";
+  editableMainControl: boolean;
+  hasAgentComposer: boolean;
+  canSubmitComposer: CanSubmitComposer;
 }) {
-  const entries = useButtons(serverId, workspaceId, agentId);
+  const registered = useRegisteredButtons();
+  const entries = useMemo(
+    () =>
+      registered.filter((entry) =>
+        buttonMatches(entry, serverId, workspaceId, agentId, {
+          position,
+          editableMainControl,
+          hasAgentComposer,
+        }),
+      ),
+    [registered, serverId, workspaceId, agentId, position, editableMainControl, hasAgentComposer],
+  );
   const hosts = useHosts();
   const hostLabel = hosts.find((host) => host.serverId === serverId)?.label ?? serverId;
+  const isConnected = useHostRuntimeIsConnected(serverId);
+  const { t } = useTranslation();
+  const offlineMessage = isConnected ? undefined : t("workspace.terminal.hostDisconnected");
   return entries.map((entry) => (
     <ThemedPluginButton
       key={entry.key}
       entry={entry}
       compact={compact}
       hostLabel={hostLabel}
+      canSubmitComposer={canSubmitComposer}
+      offlineMessage={
+        entry.composerPill?.scope === "editable-main-control" ? offlineMessage : undefined
+      }
       uniProps={pluginThemeMapping}
     />
   ));
@@ -756,7 +877,7 @@ export function PluginComposerPills({
  * the buttons themselves, so the workspace menu carries them instead.
  */
 export function usePluginWorkspaceMenu(serverId: string, workspaceId: string): PluginButtonsMenu {
-  const entries = useButtons(serverId, workspaceId, null);
+  const entries = useButtons(serverId, workspaceId);
   return useMemo(() => buttonsMenu(entries), [entries]);
 }
 
@@ -767,7 +888,7 @@ export function PluginHeaderButtons({
   serverId: string;
   workspaceId: string;
 }) {
-  const entries = useButtons(serverId, workspaceId, null);
+  const entries = useButtons(serverId, workspaceId);
   const compact = useIsCompactFormFactor();
   const { width } = useWindowDimensions();
   const hosts = useHosts();

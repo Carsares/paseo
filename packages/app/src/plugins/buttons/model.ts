@@ -23,6 +23,13 @@ import {
 
 export type ButtonPlacement = "header" | "composer" | "selection";
 
+type ComposerPillPlacement = Pick<PluginComposerPillContribution, "position" | "scope">;
+export type CanSubmitComposer = (
+  agentId: string,
+  workspaceId: string,
+  scope?: ComposerPillPlacement["scope"],
+) => boolean;
+
 export interface RegisteredPluginButton {
   key: number;
   id: string;
@@ -30,6 +37,7 @@ export interface RegisteredPluginButton {
   placement: ButtonPlacement;
   context: PluginButtonContext;
   button: ResolvedPluginButton;
+  composerPill?: ComposerPillPlacement;
   requiresComposerSubmission?: boolean;
   pending: boolean;
   open: boolean;
@@ -86,6 +94,10 @@ export class PluginButtonStore {
       "composer",
       { context: "agent", workspaceId: input.workspaceId.trim(), agentId: input.agentId.trim() },
       validateButton,
+      {
+        composerPill: { position: input.position, scope: input.scope },
+        requiresComposerSubmission: input.requiresComposerSubmission === true,
+      },
     );
   }
 
@@ -104,9 +116,12 @@ export class PluginButtonStore {
         ? { context: "workspace", workspaceId }
         : { context: "agent", workspaceId, agentId },
       validateSelectionButton,
-      // COMPAT(quickPromptsSelectionSubmission): existing Quick Prompts installs do not declare this yet.
-      input.requiresComposerSubmission === true ||
-        (installation.id === "quick-prompts" && input.id.trim() === "quick-prompts"),
+      {
+        // COMPAT(quickPromptsSelectionSubmission): existing Quick Prompts installs do not declare this yet.
+        requiresComposerSubmission:
+          input.requiresComposerSubmission === true ||
+          (installation.id === "quick-prompts" && input.id.trim() === "quick-prompts"),
+      },
     );
   }
 
@@ -120,7 +135,10 @@ export class PluginButtonStore {
       validation: ButtonValidation,
       resolve: (text: PluginText) => string,
     ) => ResolvedPluginButton,
-    requiresComposerSubmission = false,
+    {
+      composerPill,
+      requiresComposerSubmission,
+    }: Pick<RegisteredPluginButton, "composerPill" | "requiresComposerSubmission"> = {},
   ): { update(patch: Partial<Button>): void; remove(): void } {
     const { signal } = installation.lifetime;
     if (signal.aborted) throw new Error("Plugin has stopped");
@@ -164,6 +182,7 @@ export class PluginButtonStore {
         placement,
         context,
         button: initialButton,
+        ...(composerPill ? { composerPill } : {}),
         ...(requiresComposerSubmission ? { requiresComposerSubmission } : {}),
         pending: false,
         open: false,
@@ -194,7 +213,7 @@ export class PluginButtonStore {
     key: number,
     path: readonly string[] = [],
     selection?: PluginTimelineSelection,
-    canSubmitSelection?: (agentId: string, workspaceId: string) => boolean,
+    canSubmit?: CanSubmitComposer,
   ): Promise<void> {
     const entry = this.entries.find((candidate) => candidate.key === key);
     if (!entry || !entry.button.visible || entry.button.disabled || entry.pending) return;
@@ -203,23 +222,27 @@ export class PluginButtonStore {
     const invoke = selectAction(action, entry, selection);
     if (!invoke) return;
     this.replace(key, { pending: true });
+    let finish: (() => void) | null = null;
     try {
       if (entry.installation.lifetime.signal.aborted) return;
-      if (!entry.requiresComposerSubmission) {
-        await invoke();
-        return;
+      const scope = entry.composerPill?.scope;
+      if (entry.requiresComposerSubmission || scope === "editable-main-control") {
+        const target = entry.placement === "selection" ? selection : entry.context;
+        if (
+          !target ||
+          !("agentId" in target) ||
+          !canSubmit?.(target.agentId, target.workspaceId, scope)
+        ) {
+          throw new Error("This chat no longer accepts prompts.");
+        }
+        if (entry.requiresComposerSubmission) {
+          finish = beginComposerWork(entry.installation.serverId, target.agentId, "submit");
+          if (!finish) throw new Error("The composer is busy. Try again when it is available.");
+        }
       }
-      if (!selection || !canSubmitSelection?.(selection.agentId, selection.workspaceId)) {
-        throw new Error("This chat no longer accepts prompts.");
-      }
-      const finish = beginComposerWork(entry.installation.serverId, selection.agentId, "submit");
-      if (!finish) throw new Error("The composer is busy. Try again when it is available.");
-      try {
-        await invoke();
-      } finally {
-        finish();
-      }
+      await invoke();
     } finally {
+      finish?.();
       this.replace(key, { pending: false });
     }
   }
@@ -263,6 +286,11 @@ export function buttonMatches(
   serverId: string,
   workspaceId: string,
   agentId: string | null,
+  composer?: {
+    position: NonNullable<ComposerPillPlacement["position"]>;
+    editableMainControl: boolean;
+    hasAgentComposer: boolean;
+  },
 ): boolean {
   if (
     entry.installation.serverId !== serverId ||
@@ -274,7 +302,11 @@ export function buttonMatches(
   return (
     entry.placement === "composer" &&
     entry.context.context === "agent" &&
-    entry.context.agentId === agentId
+    entry.context.agentId === agentId &&
+    (entry.composerPill?.position ?? "before-diff") === (composer?.position ?? "before-diff") &&
+    (entry.composerPill?.scope !== "editable-main-control" ||
+      composer?.editableMainControl === true) &&
+    (!entry.requiresComposerSubmission || composer?.hasAgentComposer === true)
   );
 }
 

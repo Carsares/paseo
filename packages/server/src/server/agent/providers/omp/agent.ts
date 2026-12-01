@@ -708,7 +708,10 @@ export class OmpAgentSession implements AgentSession {
     return this.live;
   }
   readonly provider: AgentProvider = OMP_PROVIDER;
-  readonly capabilities: AgentCapabilityFlags = withOmpCapabilities();
+  readonly capabilities: AgentCapabilityFlags = {
+    ...withOmpCapabilities(),
+    supportsIdleOnlyPrompt: true,
+  };
 
   private readonly subscribers = new Set<(event: AgentStreamEvent) => void>();
   private readonly activeToolCalls = new Map<string, OmpTrackedToolCall>();

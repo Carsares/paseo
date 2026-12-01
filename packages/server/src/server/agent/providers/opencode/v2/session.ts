@@ -159,6 +159,20 @@ export class OpenCodeV2Session implements AgentSession {
         await this.reconcile();
         return { info: this.info, history: this.history };
       },
+      hasPendingPermissions: async (preflightSignal) => {
+        const signal = preflightSignal
+          ? AbortSignal.any([preflightSignal, this.abort.signal])
+          : this.abort.signal;
+        signal.throwIfAborted();
+        const [permissions, forms] = await raceProviderRefreshAbort(
+          signal,
+          Promise.all([
+            this.client.permission.list({ sessionID: this.id }, { signal }),
+            this.client.session.form.list({ sessionID: this.id }, { signal }),
+          ]),
+        );
+        return permissions.length > 0 || forms.length > 0;
+      },
       reportReconciliationError: (error) =>
         this.logger.warn(
           { error: toDiagnosticErrorMessage(error) },

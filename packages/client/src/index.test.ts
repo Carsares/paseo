@@ -1144,8 +1144,31 @@ test("a background agent in an existing workspace is sent to a host with backgro
   await client.close();
 });
 
+test("agent handles expose idle-only support and pass the option to the host", async () => {
+  const { client, ws } = await connectClient({ agentMessageIdleOnly: true });
+  expect(client.agents.supportsMessageIdleOnly?.()).toBe(true);
+  const send = client.agents.ref("agent_sdk").send("Summarize progress", { idleOnly: true });
+  const request = parseSentSessionMessage(ws.sent.at(-1));
+  expect(request).toMatchObject({ type: "send_agent_message_request", idleOnly: true });
+  ws.message(
+    sessionMessage({
+      type: "send_agent_message_response",
+      payload: {
+        requestId: request.requestId,
+        agentId: "agent_sdk",
+        accepted: true,
+        error: null,
+      },
+    }),
+  );
+  await send;
+  await client.close();
+  expect(client.agents.supportsMessageIdleOnly?.()).toBe(false);
+});
+
 test("agent handles delegate create, send, timeline refetch, archive, and local updates", async () => {
   const { client, ws } = await connectClient();
+  expect(client.agents.supportsMessageIdleOnly?.()).toBe(false);
   const createdAgent = createAgent();
 
   const createPromise = client.agents.create({

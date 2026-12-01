@@ -119,6 +119,7 @@ import {
   type ToolCallDetail,
   type ToolCallTimelineItem,
 } from "../agent-sdk-types.js";
+import { IdleAgentMessageAdmissionError } from "../agent-sdk-types.js";
 import {
   raceProviderRefreshAbort,
   runProviderRefreshActivity,
@@ -2346,6 +2347,10 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     prompt: AgentPromptInput,
     options?: AgentRunOptions,
   ): Promise<{ turnId: string }> {
+    if (options?.idleOnly) {
+      // ACP answers session/prompt at the end of the turn, with no separate acceptance response.
+      throw new IdleAgentMessageAdmissionError("AGENT_MESSAGE_IDLE_ONLY_PROVIDER_UNSUPPORTED");
+    }
     if (this.closed) {
       throw new Error(`${this.provider} session is closed`);
     }

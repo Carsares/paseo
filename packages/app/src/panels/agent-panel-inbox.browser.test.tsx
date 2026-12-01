@@ -1,9 +1,12 @@
 import { MutableDaemonConfigSchema } from "@getpaseo/protocol/messages";
+import { createPaseoApi } from "@getpaseo/client";
 import {
   DaemonClient,
   DaemonConnectionError,
   MainControlAutopilotRequestError,
 } from "@getpaseo/client/internal/daemon-client";
+import type { PluginComposerPillContribution } from "@getpaseo/plugin/client";
+import { PluginTranslationRuntime } from "@getpaseo/plugin/client/host";
 import { BottomSheetModalProvider } from "@gorhom/bottom-sheet";
 import { PortalProvider } from "@gorhom/portal";
 import {
@@ -69,6 +72,8 @@ import {
   PaneProvider,
   type PaneContextValue,
 } from "@/panels/pane-context";
+import { pluginButtonStore } from "@/plugins/buttons/store";
+import type { InstalledPlugin } from "@/plugins/types";
 import { getHostRuntimeStore, type HostRuntimeSnapshot } from "@/runtime/host-runtime";
 import { SheetPaneHostProvider, type SheetPaneHost } from "@/screens/workspace/sheet-pane/host";
 import {
@@ -897,6 +902,222 @@ async function mountTopicConversation(
   await vi.waitFor(() => expect(view.getAllByTestId(streamTestId)).not.toHaveLength(0));
   return settings;
 }
+
+function registerComposerPill(
+  client: DaemonClient,
+  title: string,
+  options: Pick<
+    PluginComposerPillContribution,
+    "position" | "scope" | "requiresComposerSubmission"
+  > & { button?: Pick<PluginComposerPillContribution["button"], "label" | "disabled"> } = {},
+  onPress: () => void | Promise<void> = noop,
+) {
+  const lifetime = new AbortController();
+  const translations = new PluginTranslationRuntime({
+    getLocale: () => "en",
+    subscribe: () => noop,
+  });
+  const queryClient = new QueryClient();
+  const { button, ...placement } = options;
+  pluginButtonStore.addComposerPill(
+    {
+      id: "test-composer-pills",
+      serverId,
+      lifetime,
+      i18n: translations,
+      queryClient,
+      paseo: createPaseoApi(client),
+    } as InstalledPlugin,
+    {
+      ...placement,
+      id: title.toLowerCase().replaceAll(" ", "-"),
+      workspaceId: pane.workspaceId,
+      agentId,
+      button: { ...button, title, icon: () => null, behavior: { kind: "action", onPress } },
+    },
+  );
+  return () => {
+    act(() => lifetime.abort());
+    translations.dispose();
+    queryClient.clear();
+  };
+}
+
+it.each(["main", "sheet"] as const)(
+  "orders composer pills around the optional diff and honors main-control scope in the %s pane",
+  async (paneHost) => {
+    const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+    const disposeDefault = registerComposerPill(client, "Default pill");
+    const disposeScoped = registerComposerPill(client, "Scoped pill", {
+      scope: "editable-main-control",
+    });
+    const disposeAfter = registerComposerPill(client, "After diff", { position: "after-diff" });
+    try {
+      await mountTopicConversation(client, true, 1000, false, [], { paneHost });
+      const track = page.getByTestId("composer-track-scroll");
+      const defaultPill = track.getByRole("button", { name: "Default pill" });
+      const afterDiff = track.getByRole("button", { name: "After diff" });
+      const scopedPill = track.getByRole("button", { name: "Scoped pill" });
+      const diffPill = track.getByTestId("composer-diff-stat-pill");
+      await expect.element(defaultPill).toBeVisible();
+      await expect.element(afterDiff).toBeVisible();
+      await expect.element(diffPill).not.toBeInTheDocument();
+      if (paneHost === "sheet") {
+        await expect.element(scopedPill).not.toBeInTheDocument();
+        return;
+      }
+      await expect.element(scopedPill).toBeVisible();
+
+      const workspace = selectWorkspace(useSessionStore.getState(), serverId, pane.workspaceId)!;
+      await act(async () =>
+        store.mergeWorkspaces(serverId, [
+          { ...workspace, diffStat: { additions: 1, deletions: 2 } },
+        ]),
+      );
+      await expect.element(diffPill).toBeVisible();
+      expect(defaultPill.element().nextElementSibling).toBe(scopedPill.element());
+      expect(scopedPill.element().nextElementSibling).toBe(diffPill.element());
+      expect(diffPill.element().nextElementSibling).toBe(afterDiff.element());
+
+      await act(async () => publishAgent(false, undefined, false, pane.workspaceId));
+      await expect.element(scopedPill).not.toBeInTheDocument();
+      await expect.element(afterDiff).toBeVisible();
+    } finally {
+      disposeAfter();
+      disposeScoped();
+      disposeDefault();
+    }
+  },
+);
+
+it("keeps a scoped composer pill visible and disabled offline, then reenables it after reconnect", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const onPress = vi.fn();
+  const disposeDefault = registerComposerPill(client, "Default pill");
+  const disposeScoped = registerComposerPill(
+    client,
+    "Scoped pill",
+    { scope: "editable-main-control" },
+    onPress,
+  );
+  let setStatus = (_status: HostRuntimeSnapshot["connectionStatus"]) => {};
+  try {
+    await mountTopicConversation(client, true, 1000, false, [], {
+      captureHostConnection: (set) => {
+        setStatus = set;
+      },
+    });
+    const scopedPill = page.getByRole("button", { name: "Scoped pill" });
+    await expect.element(scopedPill).toBeEnabled();
+    act(() => setStatus("offline"));
+    await expect.element(scopedPill).toBeVisible();
+    await expect.element(scopedPill).toBeDisabled();
+    await expect.element(page.getByRole("button", { name: "Default pill" })).toBeEnabled();
+    await scopedPill.hover();
+    await expect.element(page.getByRole("tooltip")).toHaveTextContent("Host is not connected");
+    expect(onPress).not.toHaveBeenCalled();
+
+    act(() => setStatus("online"));
+    await expect.element(scopedPill).toBeEnabled();
+    await scopedPill.click();
+    expect(onPress).toHaveBeenCalledOnce();
+  } finally {
+    disposeScoped();
+    disposeDefault();
+  }
+});
+
+it("shows why scoped composer pills are disabled on tap in a narrow chat", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const onPress = vi.fn();
+  const title = "Upgrade the host to send this prompt";
+  const dispose = registerComposerPill(
+    client,
+    title,
+    {
+      scope: "editable-main-control",
+      button: { label: "A pinned prompt with a label long enough to truncate", disabled: true },
+    },
+    onPress,
+  );
+  let setStatus = (_status: HostRuntimeSnapshot["connectionStatus"]) => {};
+  try {
+    await mountTopicConversation(client, true, 390, false, [], {
+      captureHostConnection: (set) => {
+        setStatus = set;
+      },
+    });
+    const pill = page.getByRole("button", { name: title });
+    const tooltip = page.getByRole("tooltip");
+    await expect.element(pill).toBeDisabled();
+    expect(pill.element().getBoundingClientRect().width).toBeLessThanOrEqual(160);
+    await expect.element(tooltip).not.toBeInTheDocument();
+    await userEvent.click(pill.element().parentElement!);
+    await expect.element(tooltip).toHaveTextContent(title);
+    expect(onPress).not.toHaveBeenCalled();
+
+    act(() => setStatus("offline"));
+    await userEvent.click(pill.element().parentElement!);
+    await expect.element(tooltip).toHaveTextContent("Host is not connected");
+    await expect.element(pill).toBeDisabled();
+    expect(onPress).not.toHaveBeenCalled();
+  } finally {
+    dispose();
+  }
+});
+
+it("keeps the draft and attachment while a composer pill send blocks ordinary submission", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  allowRouteAgentSend(client);
+  const send = vi.spyOn(client, "sendAgentMessage").mockResolvedValue({});
+  const response = Promise.withResolvers<Awaited<ReturnType<DaemonClient["sendAgentMessage"]>>>();
+  send.mockReturnValueOnce(response.promise);
+  const dispose = registerComposerPill(
+    client,
+    "Send progress request",
+    { requiresComposerSubmission: true },
+    async () => {
+      await client.sendAgentMessage(agentId, "Summarize progress");
+    },
+  );
+  const draftKey = buildDraftStoreKey({ serverId, agentId });
+  const quote = {
+    kind: "quote" as const,
+    id: "draft-quote",
+    text: "Draft context",
+    label: "Quoted reply",
+  };
+  const drafts = useDraftStore.getState();
+  drafts.saveDraftInput({ draftKey, draft: { text: "My draft", attachments: [quote] } });
+  try {
+    await mountTopicConversation(client, true, 1000, false, [], { initialMode: "timeline" });
+    const input = page.getByRole("textbox", { name: "Message agent..." });
+    const attachment = page.getByTestId("composer-quote-card");
+    const sendButton = page.getByRole("button", { name: "Send message", exact: true });
+    await expect.element(input).toHaveValue("My draft");
+    await expect.element(attachment).toBeVisible();
+
+    await page.getByRole("button", { name: "Send progress request" }).click();
+    await expect
+      .poll(() => send.mock.calls.map(([, message]) => message))
+      .toEqual(["Summarize progress"]);
+    await sendButton.click();
+    expect(send).toHaveBeenCalledTimes(1);
+    await expect.element(input).toHaveValue("My draft");
+    await expect.element(attachment).toBeVisible();
+
+    await act(async () => response.reject(new Error("Progress request failed")));
+    await expect.element(page.getByText("Progress request failed", { exact: true })).toBeVisible();
+    await expect.element(input).toHaveValue("My draft");
+    await expect.element(attachment).toBeVisible();
+    await sendButton.click();
+    await expect.poll(() => send.mock.calls[1]?.[1]).toContain("My draft");
+  } finally {
+    response.resolve({});
+    dispose();
+    drafts.clearDraftInput({ draftKey, lifecycle: "abandoned" });
+  }
+});
 
 it.each([
   { conversation: "main", workspaceKind: "worktree", canWrite: true, queries: false },

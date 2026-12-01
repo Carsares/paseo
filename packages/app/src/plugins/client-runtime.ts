@@ -1,6 +1,7 @@
 import { createPlayAudio, type AudioEngine } from "@/audio";
 import { getPluginClientApi } from "./client-state/api";
 import type { PluginClientOpenPanelOptions } from "@getpaseo/plugin/client";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { subscribePluginRpc } from "@getpaseo/plugin/client/host";
 import {
   createPluginAgentActionContext,
@@ -11,11 +12,13 @@ import { createPluginClientStateSource } from "./client-state/source";
 import type { PluginClientRuntime } from "./evaluate";
 import { createPluginNavigation } from "./navigation";
 import { pluginButtonStore } from "./buttons";
+import { createPluginHostConnectionSubscription } from "./subscriptions";
 import type { InstalledPlugin } from "./types";
 
 export function createPluginClientRuntime(
   installation: InstalledPlugin,
   audio: Pick<AudioEngine, "play">,
+  client: DaemonClient,
 ): PluginClientRuntime {
   const state = createPluginClientStateSource(installation.serverId);
   const capabilities = createPluginCapabilities(
@@ -26,6 +29,10 @@ export function createPluginClientRuntime(
     ...capabilities,
     i18n: installation.i18n,
     playAudio: createPlayAudio(audio, installation.lifetime.signal),
+    subscribeHostConnection: createPluginHostConnectionSubscription(
+      client,
+      installation.lifetime.signal,
+    ),
     hosts: getPluginClientApi(installation).hosts,
     addComposerPill(contribution) {
       return pluginButtonStore.addComposerPill(installation, contribution);

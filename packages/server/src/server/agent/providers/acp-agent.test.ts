@@ -3440,6 +3440,12 @@ describe("ACPAgentSession", () => {
       events.push(event as { type: string; turnId?: string });
     });
 
+    await expect(
+      session.startTurn("strict", { idleOnly: true, waitForProviderPrompt: true }),
+    ).rejects.toMatchObject({ code: "AGENT_MESSAGE_IDLE_ONLY_PROVIDER_UNSUPPORTED" });
+    expect(prompt).not.toHaveBeenCalled();
+    expect(events.some((event) => event.type === "turn_started")).toBe(false);
+
     const { turnId } = await session.startTurn("hello");
 
     expect(prompt).toHaveBeenCalledOnce();

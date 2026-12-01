@@ -9,6 +9,7 @@ import type { Logger } from "pino";
 import {
   AgentTurnStartCanceledError,
   AgentTurnStartRejectedError,
+  IdleAgentMessageAdmissionError,
   PeerRecipientNotReadyError,
   type AgentCommandOutcome,
   type AgentPromptInput,
@@ -445,6 +446,9 @@ export async function unarchiveAgentState(
 
 export interface SendPromptToAgentParams {
   idleOnly?: boolean;
+  /** Start an idle foreground turn without running commands or joining queued messages. */
+  requireIdleTurn?: true;
+  expectedMainControlWorkspaceId?: string;
   canSteerDuringDrain?: () => boolean;
   validateDispatch?: () => Promise<void>;
   handoff?: QueueHandoff;
@@ -547,18 +551,18 @@ export async function waitForAgentRunStartWithTimeout(
   agentId: string,
   started: Promise<void>,
   signal?: AbortSignal,
+  onTimeout?: () => void,
 ): Promise<void> {
   const provider = agentManager.getAgent(agentId)?.provider ?? "provider";
   const startAbort = new AbortController();
-  const startTimeout = setTimeout(
-    () =>
-      startAbort.abort(
-        new AgentRunStartTimeoutError(
-          `${provider} run did not start within ${AGENT_RUN_START_TIMEOUT_MS / 1000} seconds (phase: run start)`,
-        ),
+  const startTimeout = setTimeout(() => {
+    onTimeout?.();
+    startAbort.abort(
+      new AgentRunStartTimeoutError(
+        `${provider} run did not start within ${AGENT_RUN_START_TIMEOUT_MS / 1000} seconds (phase: run start)`,
       ),
-    AGENT_RUN_START_TIMEOUT_MS,
-  );
+    );
+  }, AGENT_RUN_START_TIMEOUT_MS);
 
   const abortSignal = signal ? AbortSignal.any([startAbort.signal, signal]) : startAbort.signal;
   let onAbort: (() => void) | null = null;
@@ -655,6 +659,7 @@ export async function sendPromptToAgent(
   if (
     !agentMessages ||
     send.idleOnly ||
+    send.requireIdleTurn ||
     send.runOptions?.recoveryIntent ||
     send.unarchive === false
   ) {
@@ -755,6 +760,7 @@ async function dispatchPreparedPrompt(
   params: Omit<SendPromptToAgentParams, "source" | "messageId">,
   humanPrompt: boolean,
 ): Promise<PromptDispatchResult> {
+  if (params.requireIdleTurn) return dispatchIdlePrompt(params, humanPrompt);
   const record = await params.agentStorage.get(params.agentId);
   if (params.runOptions?.turnAuthorization === "peer-read-only") {
     return dispatchPreparedPeerPrompt(params, record);
@@ -776,6 +782,47 @@ async function dispatchPreparedPrompt(
   }
   await params.beforeDispatch?.();
   return startPreparedPromptRun(params, humanPrompt);
+}
+
+async function dispatchIdlePrompt(
+  params: Omit<SendPromptToAgentParams, "source" | "messageId">,
+  humanPrompt: boolean,
+): Promise<PromptDispatchResult> {
+  const preflight = new AbortController();
+  const promptStart = createForegroundPromptStart(params.agentId, {
+    humanPrompt,
+    admit: params.admit,
+    beforeHandoff: params.beforeDispatch,
+    onSteerDeclined: params.handoff?.declined,
+  });
+  try {
+    const iterator = await params.agentManager.streamIdleAgent(
+      params.agentId,
+      params.prompt,
+      {
+        ...params.runOptions,
+        waitForProviderPrompt: true,
+        idleOnlyPreflightSignal: preflight.signal,
+      },
+      promptStart,
+      params.expectedMainControlWorkspaceId,
+    );
+    void drainAgentRunIterator(iterator)
+      .catch((err) => params.logger.error({ err, agentId: params.agentId }, "Agent stream failed"))
+      .finally(() => promptStart.end());
+    await waitForAgentRunStartWithTimeout(
+      params.agentManager,
+      params.agentId,
+      promptStart.started,
+      undefined,
+      () => preflight.abort(new IdleAgentMessageAdmissionError()),
+    );
+    params.onDispatch?.("turn_started");
+    return { disposition: "turn_started", started: promptStart.started };
+  } catch (error) {
+    promptStart.end();
+    throw error;
+  }
 }
 
 async function dispatchPreparedPeerPrompt(

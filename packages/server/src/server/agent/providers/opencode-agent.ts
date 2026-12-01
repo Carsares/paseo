@@ -116,7 +116,11 @@ import {
   type OpenCodeSubagentPresentationFacts,
   type OpenCodeSubagentPresentationState,
 } from "./opencode/subagent-presentation.js";
-import { hasProviderExecutableEnvOverride } from "../agent-sdk-types.js";
+import {
+  hasProviderExecutableEnvOverride,
+  IdleAgentMessageAdmissionError,
+  IdleAgentMessageRefusedError,
+} from "../agent-sdk-types.js";
 import type { ManagedProcessRegistry } from "../../managed-processes/managed-processes.js";
 import {
   buildOpenCodePermissionRules,
@@ -137,6 +141,7 @@ function formatOpenCodeEventStreamDiagnostics(diagnostics: OpenCodeEventStreamDi
 
 const OPENCODE_CAPABILITIES: AgentCapabilityFlags = {
   defersPromptHandoff: true,
+  supportsIdleOnlyPrompt: true,
   supportsStreaming: true,
   supportsSessionPersistence: true,
   supportsSessionListing: true,
@@ -1431,7 +1436,8 @@ function checkedOpenCodeFetch(client: OpencodeClient, assertAllowed?: () => void
 }
 
 function openCodeDispatchError(error: unknown): Error {
-  return error instanceof TaskDispatchRejectedError
+  return error instanceof TaskDispatchRejectedError ||
+    error instanceof IdleAgentMessageAdmissionError
     ? error
     : new Error(toDiagnosticErrorMessage(error));
 }
@@ -4005,6 +4011,10 @@ class OpenCodeAgentSession implements AgentSession {
     const slashCommand = await this.resolveSlashCommandInvocation(prompt);
     try {
       if (options?.beforeProviderDispatch) await options.beforeProviderDispatch();
+      if (options?.idleOnly) {
+        await this.assertNoIdlePromptApprovals(options.idleOnlyPreflightSignal);
+        options.idleOnlyPreflightSignal?.throwIfAborted();
+      }
     } catch (error) {
       if (this.abortController === turnAbortController) this.abortController = null;
       this.pendingUserMessageText = null;
@@ -5235,6 +5245,30 @@ class OpenCodeAgentSession implements AgentSession {
 
   getPendingPermissions(): AgentPermissionRequest[] {
     return Array.from(this.pendingPermissions.values());
+  }
+
+  private async assertNoIdlePromptApprovals(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const params = { directory: this.config.cwd };
+    let pending: boolean;
+    try {
+      const [permissions, questions] = await raceProviderRefreshAbort(
+        signal,
+        Promise.all([
+          this.client.permission.list(params, { throwOnError: true, signal }),
+          this.client.question.list(params, { throwOnError: true, signal }),
+        ]),
+      );
+      pending =
+        permissions.data.some((request) => request.sessionID === this.sessionId) ||
+        questions.data.some((request) => request.sessionID === this.sessionId);
+    } catch (cause) {
+      signal?.throwIfAborted();
+      throw new IdleAgentMessageRefusedError("Could not check for pending OpenCode approvals.", {
+        cause,
+      });
+    }
+    if (pending) throw new IdleAgentMessageAdmissionError();
   }
 
   async respondToPermission(requestId: string, response: AgentPermissionResponse): Promise<void> {

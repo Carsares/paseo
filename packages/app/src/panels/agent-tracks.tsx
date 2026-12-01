@@ -12,6 +12,7 @@ import { useIsCompactFormFactor } from "@/constants/layout";
 import { usePaneContext } from "@/panels/pane-context";
 import { useSettings } from "@/hooks/use-settings";
 import { PluginComposerPills } from "@/plugins";
+import type { CanSubmitComposer } from "@/plugins/buttons/model";
 import { useSessionStore } from "@/stores/session-store";
 import {
   useArchiveFinishedSubagents,
@@ -45,6 +46,9 @@ export const AgentTracks = memo(function AgentTracks({
   paneFocused,
   reserveSpace,
   activeSubagentsOnly = false,
+  hasAgentComposer,
+  editableMainControl,
+  canSubmitComposer,
 }: {
   serverId: string;
   workspaceId: string;
@@ -54,6 +58,9 @@ export const AgentTracks = memo(function AgentTracks({
   paneFocused: boolean;
   reserveSpace: boolean;
   activeSubagentsOnly?: boolean;
+  hasAgentComposer: boolean;
+  editableMainControl: boolean;
+  canSubmitComposer: CanSubmitComposer;
 }): ReactElement {
   const subagentRows = useSubagentsForParent({
     serverId,
@@ -142,6 +149,15 @@ export const AgentTracks = memo(function AgentTracks({
     });
   }, [isCompact, openInSidePane, workspaceKey]);
 
+  const pluginPills = {
+    serverId,
+    workspaceId,
+    agentId,
+    compact: isCompact,
+    hasAgentComposer,
+    editableMainControl,
+    canSubmitComposer,
+  };
   const bar = (
     <ComposerTrackBar>
       <BackgroundWorkTrack model={backgroundModel} count={backgroundWorkCount} />
@@ -169,17 +185,13 @@ export const AgentTracks = memo(function AgentTracks({
         archiveFinishedStatus={archiveFinishedSubagents.status}
         onDetachSubagent={canDetachSubagents ? detachSubagent : undefined}
       />
-      <PluginComposerPills
-        serverId={serverId}
-        workspaceId={workspaceId}
-        agentId={agentId}
-        compact={isCompact}
-      />
+      <PluginComposerPills {...pluginPills} position="before-diff" />
       <WorkspaceDiffStatPill
         serverId={serverId}
         workspaceId={workspaceId}
         onPress={handleOpenChanges}
       />
+      <PluginComposerPills {...pluginPills} position="after-diff" />
     </ComposerTrackBar>
   );
   // Anchor the bar to its own row so the topic viewport stops above it.
