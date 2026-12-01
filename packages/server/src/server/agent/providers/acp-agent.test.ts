@@ -3422,7 +3422,7 @@ describe("ACPAgentSession", () => {
     ]);
   });
 
-  test("startTurn returns before the ACP prompt settles and completes later via subscribers", async () => {
+  test("idle-only startTurn returns before the ACP prompt settles and rejects a concurrent start", async () => {
     const session = createSession();
     const events: Array<{ type: string; turnId?: string }> = [];
     let resolvePrompt!: (value: PromptResponse) => void;
@@ -3440,14 +3440,12 @@ describe("ACPAgentSession", () => {
       events.push(event as { type: string; turnId?: string });
     });
 
-    await expect(
-      session.startTurn("strict", { idleOnly: true, waitForProviderPrompt: true }),
-    ).rejects.toMatchObject({ code: "AGENT_MESSAGE_IDLE_ONLY_PROVIDER_UNSUPPORTED" });
-    expect(prompt).not.toHaveBeenCalled();
-    expect(events.some((event) => event.type === "turn_started")).toBe(false);
+    const options = { idleOnly: true, waitForProviderPrompt: true } as const;
+    const { turnId } = await session.startTurn("hello", options);
 
-    const { turnId } = await session.startTurn("hello");
-
+    await expect(session.startTurn("do not interrupt", options)).rejects.toMatchObject({
+      code: "AGENT_MESSAGE_NOT_IDLE",
+    });
     expect(prompt).toHaveBeenCalledOnce();
     expect(events.find((event) => event.type === "turn_started")).toMatchObject({
       type: "turn_started",
@@ -3464,6 +3462,33 @@ describe("ACPAgentSession", () => {
       turnId,
     });
     expect(asInternals<ACPSessionInternals>(session).activeForegroundTurnId).toBeNull();
+  });
+
+  test("idle-only startTurn preserves a pending ACP approval without a foreground turn", async () => {
+    const session = createSessionWithConfig({ provider: "cursor-acp" });
+    const prompt = vi.fn();
+    const internals = asInternals<ACPSessionInternals>(session);
+    internals.sessionId = "session-1";
+    internals.connection = openPromptConnection(prompt);
+    const permission = session.requestPermission({
+      sessionId: "session-1",
+      toolCall: { toolCallId: "tool-1", title: "Edit file", kind: "edit", status: "pending" },
+      options: [{ optionId: "allow-once", name: "Allow", kind: "allow_once" }],
+    });
+    const pending = session.getPendingPermissions();
+    try {
+      expect(pending).toHaveLength(1);
+      await expect(
+        session.startTurn("do not clear approval", { idleOnly: true }),
+      ).rejects.toMatchObject({ code: "AGENT_MESSAGE_NOT_IDLE" });
+      expect(prompt).not.toHaveBeenCalled();
+      expect(session.getPendingPermissions()).toEqual(pending);
+    } finally {
+      await session.respondToPermission(pending[0].id, { behavior: "allow" });
+    }
+    await expect(permission).resolves.toEqual({
+      outcome: { outcome: "selected", optionId: "allow-once" },
+    });
   });
 
   test("startTurn emits the submitted user message even when ACP does not echo it", async () => {

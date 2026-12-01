@@ -2347,10 +2347,6 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     prompt: AgentPromptInput,
     options?: AgentRunOptions,
   ): Promise<{ turnId: string }> {
-    if (options?.idleOnly) {
-      // ACP answers session/prompt at the end of the turn, with no separate acceptance response.
-      throw new IdleAgentMessageAdmissionError("AGENT_MESSAGE_IDLE_ONLY_PROVIDER_UNSUPPORTED");
-    }
     if (this.closed) {
       throw new Error(`${this.provider} session is closed`);
     }
@@ -2359,6 +2355,9 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     }
     if (this.connection.signal.aborted) {
       throw new Error(describeACPDisconnect(this.child));
+    }
+    if (options?.idleOnly && (this.activeForegroundTurnId || this.pendingPermissions.size)) {
+      throw new IdleAgentMessageAdmissionError();
     }
     if (this.activeForegroundTurnId) {
       throw new Error("A foreground turn is already active");

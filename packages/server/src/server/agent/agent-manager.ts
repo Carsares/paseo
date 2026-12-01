@@ -12140,9 +12140,6 @@ export class AgentManager {
       : undefined;
     assertIdleMainControl?.();
     this.assertIdleAgentMessage(agentId, current, record);
-    if (current?.session && !this.historySessions.has(current.session)) {
-      this.assertIdleMessageProvider(current.session);
-    }
     try {
       if (!current?.session) {
         await ensureAgentLoaded(agentId, {
@@ -12175,7 +12172,6 @@ export class AgentManager {
       ) {
         throw new IdleAgentMessageAdmissionError();
       }
-      this.assertIdleMessageProvider(agent.session);
       // These checks and pending-run creation share one synchronous step. An iterator
       // that still needs to load a session would let another request reserve it first.
       const runOptions = { ...options, idleOnly: true, assertIdleMainControl } as const;
@@ -12200,12 +12196,6 @@ export class AgentManager {
       agent?.session?.getPendingPermissions().length
     ) {
       throw new IdleAgentMessageAdmissionError();
-    }
-  }
-
-  private assertIdleMessageProvider(session: AgentSession): void {
-    if (!session.capabilities.supportsIdleOnlyPrompt) {
-      throw new IdleAgentMessageAdmissionError("AGENT_MESSAGE_IDLE_ONLY_PROVIDER_UNSUPPORTED");
     }
   }
 

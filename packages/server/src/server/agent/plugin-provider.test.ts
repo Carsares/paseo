@@ -2443,6 +2443,64 @@ describe("PluginAgentClientRegistry", () => {
     }
   });
 
+  test("idle-only plugin prompts preserve active turns and pending approvals", async () => {
+    const harness = createProviderHarness({
+      completeTurn: false,
+      capabilities: [...CAPABILITIES, "prompt.steer"],
+    });
+    const registry = new PluginAgentClientRegistry(createTestLogger());
+    registry.replace([harness.registration]);
+    try {
+      const client = registry.clients()[harness.registration.id]!;
+      const session = await client.createSession({ provider: client.provider, cwd: "/tmp" });
+      const options = { idleOnly: true, clientMessageId: "idle-only" } as const;
+      await expect(session.startTurn("start while idle", options)).resolves.toEqual({
+        turnId: "turn-1",
+      });
+      const submitted = harness.inputs.find((input) => input.type === "session.prompt");
+      if (!submitted) throw new Error("Expected a submitted plugin prompt");
+      const { sessionId } = submitted;
+      const pending = session.getPendingPermissions();
+      expect(pending).toMatchObject([{ id: "permission-1" }]);
+      await session.respondToPermission("permission-1", { behavior: "allow" });
+      expect(session.getPendingPermissions()).toEqual([]);
+
+      await expect(session.startTurn("do not steer", options)).rejects.toMatchObject({
+        code: "AGENT_MESSAGE_NOT_IDLE",
+      });
+      harness.emit({ type: "session.turn", sessionId, turnId: "turn-1", state: "completed" });
+      harness.emit({
+        type: "session.permission",
+        sessionId,
+        request: { id: "idle-approval", name: "write", kind: "tool" },
+      });
+      await expect(session.startTurn("do not clear approval", options)).rejects.toMatchObject({
+        code: "AGENT_MESSAGE_NOT_IDLE",
+      });
+      expect(session.getPendingPermissions()).toMatchObject([{ id: "idle-approval" }]);
+      expect(
+        harness.inputs.filter(
+          (input) =>
+            input.type === "session.prompt" ||
+            input.type === "session.interrupt" ||
+            (input.type === "session.permission" && input.permissionId === "idle-approval"),
+        ),
+      ).toEqual([
+        {
+          type: "session.prompt",
+          sessionId,
+          prompt: {
+            clientMessageId: "idle-only",
+            delivery: "auto",
+            input: { type: "message", content: [{ type: "text", text: "start while idle" }] },
+          },
+        },
+      ]);
+    } finally {
+      await registry.shutdown();
+    }
+  });
+
   test("delivers a supported steer to the active turn", async () => {
     const harness = createProviderHarness({
       capabilities: [...CAPABILITIES, "prompt.steer"],

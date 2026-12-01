@@ -17,7 +17,7 @@ import { OpenCodeV2AgentClient } from "../agent/providers/opencode/v2/agent.js";
 import { V2Harness } from "../agent/providers/opencode/test-utils/v2-harness.js";
 import { PiRpcAgentClient } from "../agent/providers/pi/agent.js";
 import { FakePi } from "../agent/providers/pi/test-utils/fake-pi.js";
-import { createTestAgentClients } from "../test-utils/fake-agent-client.js";
+import { createTestAgentClient, createTestAgentClients } from "../test-utils/fake-agent-client.js";
 import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
 import { DaemonClient } from "../test-utils/daemon-client.js";
 
@@ -200,6 +200,51 @@ test("idle-only sends reject busy and archived recipients without interrupting o
     expect(interrupts).toBe(0);
   } finally {
     await close();
+  }
+});
+
+test("idle-only sends can start a turn without a provider idle-only capability", async () => {
+  const heldTurn = Promise.withResolvers<void>();
+  const submitted = vi.fn();
+  const interrupted = vi.fn();
+  const daemon = await createTestPaseoDaemon({
+    agentClients: {
+      ...createTestAgentClients(),
+      claude: createTestAgentClient("claude", {
+        onStartTurn: submitted,
+        onInterrupt: interrupted,
+        beforeTurnComplete: () => heldTurn.promise,
+      }),
+    },
+  });
+  const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  try {
+    await client.connect();
+    await client.fetchAgents({ subscribe: {} });
+    const recipient = await client.createAgent({ provider: "claude", cwd: daemon.paseoHome });
+    const session = daemon.daemon.agentManager.getAgent(recipient.id)?.session;
+    expect(session?.capabilities).toMatchObject({ supportsStreaming: true });
+    expect(session?.capabilities.supportsIdleOnlyPrompt).toBeUndefined();
+
+    await expect(
+      client.sendAgentMessage(recipient.id, "Summarize", { idleOnly: true }),
+    ).resolves.toEqual({});
+    await client.waitForAgentUpsert(recipient.id, (agent) => agent.status === "running");
+    await expect(
+      client.sendAgentMessage(recipient.id, "Do not interrupt", { idleOnly: true }),
+    ).rejects.toMatchObject({ code: "AGENT_MESSAGE_NOT_IDLE" });
+    expect(submitted).toHaveBeenCalledExactlyOnceWith(
+      "Summarize",
+      expect.anything(),
+      expect.objectContaining({ idleOnly: true }),
+    );
+    expect(interrupted).not.toHaveBeenCalled();
+    heldTurn.resolve();
+    await client.waitForAgentUpsert(recipient.id, (agent) => agent.status === "idle");
+  } finally {
+    heldTurn.resolve();
+    await client.close();
+    await daemon.close();
   }
 });
 

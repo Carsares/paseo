@@ -67,7 +67,7 @@ import type {
   SteerResult,
   AgentClientDiagnosticContext,
 } from "./agent-sdk-types.js";
-import { AgentTurnStartRejectedError } from "./agent-sdk-types.js";
+import { AgentTurnStartRejectedError, IdleAgentMessageAdmissionError } from "./agent-sdk-types.js";
 import {
   resolveProviderLaunch,
   createProviderEnv,
@@ -724,6 +724,10 @@ class ProviderRuntimeSession {
     return this.capabilities;
   }
 
+  get hasTurnActivity(): boolean {
+    return this.activeTurnIds.size > 0 || this.prompts.size > 0;
+  }
+
   onEvent(listener: (event: ProviderEvent) => void): () => void {
     // This buffer bridges session.open and adapter attachment. Once replayed,
     // the adapter owns history; retaining live cumulative snapshots is quadratic.
@@ -762,8 +766,7 @@ class ProviderRuntimeSession {
   async canStopRuntime(): Promise<boolean> {
     if (
       this.terminal ||
-      this.prompts.size ||
-      this.activeTurnIds.size ||
+      this.hasTurnActivity ||
       !this.capabilities.includes("session.can_stop_runtime")
     )
       return false;
@@ -1445,6 +1448,9 @@ class PluginAgentSession implements AgentSession {
       throw new AgentTurnStartRejectedError(
         `${this.provider} does not support automatic advancement for this session`,
       );
+    }
+    if (options.idleOnly && (this.bridge.hasTurnActivity || this.pendingPermissions.size)) {
+      throw new IdleAgentMessageAdmissionError();
     }
     const clientMessageId = options.clientMessageId ?? randomUUID();
     const result = await this.bridge.prompt({
