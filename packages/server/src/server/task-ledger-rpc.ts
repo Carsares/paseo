@@ -7,7 +7,10 @@ import type {
 } from "@getpaseo/protocol/messages";
 import { compareTaskEvents, type TaskEvent } from "./agent/task-ledger/events.js";
 import type { WorkspaceTask, WorkspaceTaskLedgerStore } from "./agent/task-ledger/index.js";
-import { computeWorkspaceTaskFileConflicts } from "./agent/task-ledger/touched-files.js";
+import {
+  computeWorkspaceTaskFileConflicts,
+  isActiveWorkspaceTask,
+} from "./agent/task-ledger/touched-files.js";
 import { TopicDecisionError } from "./topic-threads/reply-router.js";
 import type { WorkspaceRegistry } from "./workspace-registry.js";
 
@@ -53,6 +56,7 @@ export function taskSummary(
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
     handoffSummary: task.handoffSummary,
+    ...(task.decisionRef && isActiveWorkspaceTask(task) ? { decisionRef: task.decisionRef } : {}),
     blockingQuestion: task.blockingQuestion,
     ...(task.blockingQuestion !== undefined && task.blockingQuestionGeneration !== undefined
       ? { blockingQuestionGeneration: task.blockingQuestionGeneration }

@@ -3,8 +3,10 @@ import type { WorkspaceDurableItem, WorkspaceTaskSummary } from "@getpaseo/proto
 import type { PendingPermission } from "@/types/shared";
 import {
   buildWorkspaceBlockers,
+  canDismissDurableItem,
   createBulkDismissSnapshot,
   groupWorkspacePermissions,
+  isBlockingWorkspaceTask,
   isBulkDismissEligibleBlocker,
   isBulkDismissEligibleDurableItem,
   isBulkDismissSnapshotItemCurrent,
@@ -312,5 +314,443 @@ describe("workspace blockers", () => {
         noTopicEntry,
       ),
     ).toBe(false);
+  });
+
+  it("deduplicates task and durable decision projections by workspace + decisionRef.requestId across arrival orders without resurrecting decided or expired items", () => {
+    const decisionRef = { requestId: "req-single" };
+    const projectedTask: WorkspaceTaskSummary = {
+      ...task,
+      taskId: "task-single",
+      title: "Approve rollout",
+      status: "awaiting_decision",
+      blockingQuestion: "Approve rollout?",
+      blockingQuestionGeneration: "11111111-1111-4111-8111-111111111111",
+      decisionRef,
+    };
+    const pendingDecision: WorkspaceDurableItem = {
+      ...durable,
+      requestId: "req-single",
+      taskId: "task-single",
+      title: "Approve rollout",
+      status: "pending",
+      revision: 1,
+    };
+    const decidedDecision: WorkspaceDurableItem = {
+      ...pendingDecision,
+      status: "decided",
+      decision: "approve",
+      decidedAt: "2026-11-25T08:05:00.000Z",
+      revision: 2,
+    };
+    const expiredDecision: WorkspaceDurableItem = {
+      ...pendingDecision,
+      status: "expired",
+      expiredAt: "2026-11-25T08:05:00.000Z",
+      resolutionReason: "superseded",
+      revision: 2,
+    };
+
+    // Both projections present: single decision blocker, no duplicate task blocker.
+    const both = buildWorkspaceBlockers({
+      ...first,
+      permissions: undefined,
+      durableItems: [pendingDecision],
+      tasks: [projectedTask],
+    });
+    expect(both).toHaveLength(1);
+    expect(both[0]?.target).toEqual({
+      kind: "decision",
+      agentId: "main",
+      requestId: "req-single",
+      topicId: null,
+    });
+
+    // Arrival order: task arrives before durable items -> no premature task blocker.
+    expect(
+      buildWorkspaceBlockers({
+        ...first,
+        permissions: undefined,
+        durableItems: undefined,
+        tasks: [projectedTask],
+      }),
+    ).toEqual([]);
+
+    // Arrival order: durable item arrives before task -> decision blocker is already visible.
+    const durableFirst = buildWorkspaceBlockers({
+      ...first,
+      permissions: undefined,
+      durableItems: [pendingDecision],
+      tasks: undefined,
+    });
+    expect(durableFirst).toHaveLength(1);
+    expect(durableFirst[0]?.target).toMatchObject({ kind: "decision", requestId: "req-single" });
+
+    // Decided or expired durable item (even alongside stale pending revision in either order or
+    // omitted from pending-only pagination/refresh) must not resurrect the stale task question.
+    for (const durableItems of [
+      [decidedDecision],
+      [pendingDecision, decidedDecision],
+      [decidedDecision, pendingDecision],
+      [expiredDecision],
+      [expiredDecision, pendingDecision],
+      [],
+    ] as const) {
+      expect(
+        buildWorkspaceBlockers({
+          ...first,
+          permissions: undefined,
+          durableItems,
+          tasks: [projectedTask],
+        }),
+      ).toEqual([]);
+    }
+
+    // Task becoming terminal does not by itself clear a still-pending durable decision.
+    const pendingUntilDurableUpdates = buildWorkspaceBlockers({
+      ...first,
+      permissions: undefined,
+      durableItems: [pendingDecision],
+      tasks: [{ ...projectedTask, status: "completed" }],
+    });
+    expect(pendingUntilDurableUpdates).toHaveLength(1);
+    expect(pendingUntilDurableUpdates[0]?.target).toMatchObject({
+      kind: "decision",
+      requestId: "req-single",
+    });
+  });
+
+  it("never merges distinct requestIds or legacy tasks without decisionRef, and preserves independent verification-blocked tasks", () => {
+    const decisionA: WorkspaceDurableItem = {
+      ...durable,
+      requestId: "req-a",
+      taskId: "shared-task",
+      title: "Same title",
+      summary: "Same summary",
+      revision: 1,
+    };
+    const decisionB: WorkspaceDurableItem = {
+      ...decisionA,
+      requestId: "req-b",
+    };
+    const otherWorkspaceSameRequestId: WorkspaceDurableItem = {
+      ...decisionA,
+      workspaceId: "other-workspace",
+    };
+    const legacyTaskWithoutRef: WorkspaceTaskSummary = {
+      ...task,
+      taskId: "shared-task",
+      title: "Same title",
+      status: "awaiting_decision",
+      blockingQuestion: "Same summary",
+    };
+    const verificationBlockedWithRef: WorkspaceTaskSummary = {
+      ...task,
+      taskId: "verified-blocked",
+      title: "Deploy checks",
+      status: "awaiting_decision",
+      blockingQuestion: "Stale question that belongs to decisionRef",
+      handoffSummary: "Staging smoke verification blocked",
+      verificationState: "blocked",
+      decisionRef: { requestId: "req-a" },
+    };
+
+    const withAll = buildWorkspaceBlockers({
+      ...first,
+      permissions: undefined,
+      durableItems: [decisionA, decisionB, otherWorkspaceSameRequestId],
+      tasks: [legacyTaskWithoutRef, verificationBlockedWithRef],
+    });
+    expect(withAll.map(({ target }) => target)).toEqual(
+      expect.arrayContaining([
+        { kind: "decision", agentId: "main", requestId: "req-a", topicId: null },
+        { kind: "decision", agentId: "main", requestId: "req-b", topicId: null },
+        { kind: "task", agentId: null, taskId: "shared-task" },
+        { kind: "task", agentId: null, taskId: "verified-blocked" },
+      ]),
+    );
+    expect(withAll).toHaveLength(4);
+
+    // Verification-blocked task keeps its own task disposition without leaking decisionRef's blockingQuestion.
+    const verifyBlocker = withAll.find(
+      (blocker) => blocker.target.kind === "task" && blocker.target.taskId === "verified-blocked",
+    );
+    expect(verifyBlocker?.disposition).toEqual({
+      kind: "task",
+      expectedUpdatedAt: verificationBlockedWithRef.updatedAt,
+    });
+    expect(verifyBlocker?.summary).toBe("Staging smoke verification blocked");
+
+    // Once req-a is decided, the independent verification-blocked task stays visible.
+    const afterDecision = buildWorkspaceBlockers({
+      ...first,
+      permissions: undefined,
+      durableItems: [
+        { ...decisionA, status: "decided", decision: "approve", decidedAt: timestamp, revision: 2 },
+      ],
+      tasks: [verificationBlockedWithRef],
+    });
+    expect(afterDecision).toHaveLength(1);
+    expect(afterDecision[0]?.target).toEqual({
+      kind: "task",
+      agentId: null,
+      taskId: "verified-blocked",
+    });
+  });
+
+  it("blocks source.protection=human items from bulk dismissal even when bulkDismissEligible is true", () => {
+    const humanTaskReport: WorkspaceDurableItem = {
+      ...durable,
+      requestId: "human-report",
+      title: "Human-protected task report decision",
+      revision: 2,
+      bulkDismissEligible: true,
+      source: {
+        type: "task_report",
+        serverId: scope.serverId,
+        token: "report-msg-1",
+        taskCreatedAt: timestamp,
+        protection: "human",
+      },
+    };
+    const humanLegacyQuestion: WorkspaceDurableItem = {
+      ...durable,
+      requestId: "human-legacy-question",
+      title: "Human-protected legacy question",
+      revision: 1,
+      bulkDismissEligible: true,
+      source: {
+        type: "legacy_task_question",
+        serverId: scope.serverId,
+        token: "11111111-1111-4111-8111-111111111111",
+        taskCreatedAt: timestamp,
+        protection: "human",
+      },
+    };
+    const internalTaskReport: WorkspaceDurableItem = {
+      ...durable,
+      requestId: "internal-report",
+      title: "Internal replaceable report decision",
+      revision: 3,
+      bulkDismissEligible: true,
+      source: {
+        type: "task_report",
+        serverId: scope.serverId,
+        token: "report-msg-2",
+        taskCreatedAt: timestamp,
+        protection: "internal",
+      },
+    };
+    const legacyNoSource: WorkspaceDurableItem = {
+      ...durable,
+      requestId: "legacy-no-source",
+      title: "Batch 1 item without source",
+      revision: 1,
+      bulkDismissEligible: true,
+    };
+
+    const durableItems = [humanTaskReport, humanLegacyQuestion, internalTaskReport, legacyNoSource];
+    const blockers = buildWorkspaceBlockers({
+      ...first,
+      permissions: undefined,
+      tasks: undefined,
+      durableItems,
+    });
+
+    expect(canDismissDurableItem(humanTaskReport)).toBe(false);
+    expect(canDismissDurableItem(humanLegacyQuestion)).toBe(false);
+    expect(canDismissDurableItem(internalTaskReport)).toBe(true);
+    expect(canDismissDurableItem(legacyNoSource)).toBe(true);
+    expect(isBulkDismissEligibleDurableItem(humanTaskReport, scope.workspaceId)).toBe(false);
+    expect(isBulkDismissEligibleDurableItem(humanLegacyQuestion, scope.workspaceId)).toBe(false);
+    expect(isBulkDismissEligibleDurableItem(internalTaskReport, scope.workspaceId)).toBe(true);
+    expect(isBulkDismissEligibleDurableItem(legacyNoSource, scope.workspaceId)).toBe(true);
+
+    const eligible = blockers.filter((blocker) => isBulkDismissEligibleBlocker(blocker, scope));
+    expect(
+      eligible.map((blocker) =>
+        blocker.target.kind === "decision" ? blocker.target.requestId : "",
+      ),
+    ).toEqual(["internal-report", "legacy-no-source"]);
+
+    // Human-protected items omit dismiss disposition (matching backend rejection) while keeping
+    // the normal workspace decision target entry intact.
+    const humanBlocker = blockers.find(
+      (blocker) =>
+        blocker.target.kind === "decision" && blocker.target.requestId === "human-report",
+    );
+    expect(humanBlocker?.disposition).toBeUndefined();
+    expect(humanBlocker?.bulkDismissEligible).toBeUndefined();
+    expect(humanBlocker?.target).toEqual({
+      kind: "decision",
+      agentId: "main",
+      requestId: "human-report",
+      topicId: null,
+    });
+    const humanLegacyBlocker = blockers.find(
+      (blocker) =>
+        blocker.target.kind === "decision" && blocker.target.requestId === "human-legacy-question",
+    );
+    expect(humanLegacyBlocker?.disposition).toBeUndefined();
+    const internalBlocker = blockers.find(
+      (blocker) =>
+        blocker.target.kind === "decision" && blocker.target.requestId === "internal-report",
+    );
+    expect(internalBlocker?.disposition).toEqual({ kind: "dismiss", expectedRevision: 3 });
+
+    // Snapshot excludes human-protected items and rejects cached items upgraded to human protection.
+    const snapshot = createBulkDismissSnapshot(
+      scope,
+      blockers,
+      new Set(blockers.map((blocker) => blocker.id)),
+    );
+    expect(snapshot.items.map((entry) => entry.requestId)).toEqual([
+      "internal-report",
+      "legacy-no-source",
+    ]);
+    const internalEntry = snapshot.items[0]!;
+    expect(isBulkDismissSnapshotItemCurrent(durableItems, scope, internalEntry)).toBe(true);
+    expect(
+      isBulkDismissSnapshotItemCurrent(
+        [
+          {
+            ...internalTaskReport,
+            source: { ...internalTaskReport.source!, protection: "human" },
+          },
+        ],
+        scope,
+        internalEntry,
+      ),
+    ).toBe(false);
+  });
+
+  it("deduplicates legacy_task_question migration race before task.decisionRef arrives without hiding genuine legacy or verification-blocked tasks", () => {
+    const gen = "22222222-2222-4222-8222-222222222222";
+    const preMigrationTask: WorkspaceTaskSummary = {
+      ...task,
+      taskId: "legacy-mig",
+      title: "Approve migration",
+      status: "awaiting_decision",
+      blockingQuestion: "Approve migration?",
+      blockingQuestionGeneration: gen,
+    };
+    const migratedPending: WorkspaceDurableItem = {
+      ...durable,
+      requestId: "req-migrated",
+      taskId: "legacy-mig",
+      title: "Approve migration",
+      status: "pending",
+      revision: 0,
+      source: {
+        type: "legacy_task_question",
+        serverId: scope.serverId,
+        token: gen,
+        taskCreatedAt: preMigrationTask.createdAt,
+        protection: "human",
+      },
+    };
+    const migratedDecided: WorkspaceDurableItem = {
+      ...migratedPending,
+      status: "decided",
+      decision: "approve",
+      decidedAt: "2026-11-25T08:05:00.000Z",
+      revision: 1,
+    };
+    const migratedExpired: WorkspaceDurableItem = {
+      ...migratedPending,
+      status: "expired",
+      expiredAt: "2026-11-25T08:05:00.000Z",
+      resolutionReason: "task_completed",
+      revision: 1,
+    };
+
+    // Pending migrated item arrived before workspace.tasks.updated added decisionRef:
+    // single decision blocker, no duplicate task blocker.
+    const duringPendingRace = buildWorkspaceBlockers({
+      ...first,
+      permissions: undefined,
+      durableItems: [migratedPending],
+      tasks: [preMigrationTask],
+    });
+    expect(duringPendingRace).toHaveLength(1);
+    expect(duringPendingRace[0]?.target).toEqual({
+      kind: "decision",
+      agentId: "main",
+      requestId: "req-migrated",
+      topicId: null,
+    });
+    expect(isBlockingWorkspaceTask(preMigrationTask, [migratedPending], scope.workspaceId)).toBe(
+      false,
+    );
+
+    // Decided or expired migrated item (even with stale pending revision in either order)
+    // must not resurrect the stale pre-migration task question.
+    for (const durableItems of [
+      [migratedDecided],
+      [migratedPending, migratedDecided],
+      [migratedDecided, migratedPending],
+      [migratedExpired],
+      [migratedExpired, migratedPending],
+    ] as const) {
+      expect(
+        buildWorkspaceBlockers({
+          ...first,
+          permissions: undefined,
+          durableItems,
+          tasks: [preMigrationTask],
+        }),
+      ).toEqual([]);
+    }
+
+    // Independent verification-blocked task stays visible with handoffSummary instead of blockingQuestion.
+    const verificationBlockedPreMig: WorkspaceTaskSummary = {
+      ...preMigrationTask,
+      verificationState: "blocked",
+      handoffSummary: "Canary check blocked",
+    };
+    const withVerifyBlocked = buildWorkspaceBlockers({
+      ...first,
+      permissions: undefined,
+      durableItems: [migratedPending],
+      tasks: [verificationBlockedPreMig],
+    });
+    expect(withVerifyBlocked).toHaveLength(2);
+    const verifyBlocker = withVerifyBlocked.find((entry) => entry.kind === "task");
+    expect(verifyBlocker?.summary).toBe("Canary check blocked");
+
+    // Cross-workspace, mismatched token, mismatched taskCreatedAt, or unmigrated legacy tasks
+    // stay visible and are never suppressed.
+    const foreignMigrated: WorkspaceDurableItem = {
+      ...migratedPending,
+      workspaceId: "other-workspace",
+    };
+    const wrongToken: WorkspaceDurableItem = {
+      ...migratedPending,
+      requestId: "req-other-token",
+      source: { ...migratedPending.source!, token: "33333333-3333-4333-8333-333333333333" },
+    };
+    const wrongCreatedAt: WorkspaceDurableItem = {
+      ...migratedPending,
+      requestId: "req-other-created",
+      source: { ...migratedPending.source!, taskCreatedAt: "2026-11-25T09:00:00.000Z" },
+    };
+    expect(isBlockingWorkspaceTask(preMigrationTask, [foreignMigrated], scope.workspaceId)).toBe(
+      true,
+    );
+    expect(
+      buildWorkspaceBlockers({
+        ...first,
+        permissions: undefined,
+        durableItems: [foreignMigrated],
+        tasks: [preMigrationTask],
+      }).map(({ target }) => target),
+    ).toEqual([{ kind: "task", agentId: null, taskId: "legacy-mig" }]);
+    expect(
+      buildWorkspaceBlockers({
+        ...first,
+        permissions: undefined,
+        durableItems: [wrongToken, wrongCreatedAt],
+        tasks: [preMigrationTask],
+      }).map(({ kind }) => kind),
+    ).toEqual(expect.arrayContaining(["decision", "decision", "task"]));
   });
 });

@@ -114,7 +114,7 @@ interface RouterDependencies {
   serverId: string;
   store: TopicThreadStore;
   taskLedger: Pick<WorkspaceTaskLedgerStore, "list" | "syncFromTurnOutcome"> &
-    Partial<Pick<WorkspaceTaskLedgerStore, "withTaskSnapshot">>;
+    Partial<Pick<WorkspaceTaskLedgerStore, "withTaskSnapshot" | "hasTaskDecisionBinding">>;
   readAgent: (agentId: string) => Promise<TopicAgent | null>;
   dispatch: DispatchTopicPrompt;
   /** The WebSocket owner filters this event by capability and workspace access. */
@@ -201,6 +201,8 @@ function replyOutcomePatch(
   patch.latestReplyPreview = Array.from(preview).slice(0, 240).join("");
   const sameBlockingQuestion =
     answerBlockingQuestion &&
+    !submitted.decisionRef &&
+    !current.decisionRef &&
     submitted.blockingQuestion?.trim() &&
     submitted.blockingQuestion === current.blockingQuestion &&
     submitted.blockingQuestionGeneration === current.blockingQuestionGeneration;
@@ -209,6 +211,12 @@ function replyOutcomePatch(
     if (current.status === "awaiting_decision") patch.status = "in_progress";
   }
   return patch;
+}
+
+function taskForRoot(tasks: readonly WorkspaceTask[], rootMessageId: string | undefined) {
+  if (!rootMessageId) return;
+  const matches = tasks.filter((item) => item.rootMessageId === rootMessageId);
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 function sameTopicTask(a: WorkspaceTask | undefined, b: WorkspaceTask | undefined): boolean {
@@ -293,7 +301,7 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
       decision?.guard?.validateTask(tasks);
       const task = taskId
         ? tasks.find((item) => item.taskId === taskId)
-        : tasks.findLast((item) => item.rootMessageId === rootMessageId);
+        : taskForRoot(tasks, rootMessageId);
       requireReplyTask(task, rootMessageId, decision);
       if (originalTaskCreatedAt && task?.createdAt !== originalTaskCreatedAt)
         throw new Error("The original task for this reply is unavailable.");
@@ -424,7 +432,9 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
       publish(update);
     const submitted = submittedTask;
     // A structured decision cleared its own question before dispatch.
-    const answerBlockingQuestion = decision === undefined;
+    // COMPAT(standaloneTopicReplyQuestion): added in v0.18.0. Only the
+    // standalone ledger without a decision store still accepts implicit replies.
+    const answerBlockingQuestion = decision === undefined && !taskLedger.hasTaskDecisionBinding?.();
     if (submitted && outcome)
       await taskLedger.syncFromTurnOutcome(workspaceId, submitted.taskId, (current) =>
         replyOutcomePatch(current, submitted, outcome, answerBlockingQuestion),
@@ -443,7 +453,7 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
     const tasks = taskId || rootMessageId ? await taskLedger.list(workspaceId) : [];
     const task = taskId
       ? tasks.find((item) => item.taskId === taskId)
-      : tasks.findLast((item) => item.rootMessageId === rootMessageId);
+      : taskForRoot(tasks, rootMessageId);
     requireReplyTask(task, rootMessageId, decision);
     const canonicalKey = keyRootId && task ? `task:${task.taskId}` : topicKey;
     const address = {
@@ -507,7 +517,9 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
         current.status === "canceled" ||
         current.status === "deferred" ||
         (versioned &&
-          (current.blockingQuestion || current.blockingQuestionGeneration !== record.operationId))
+          (current.decisionRef ||
+            current.blockingQuestion ||
+            current.blockingQuestionGeneration !== record.operationId))
       )
         throw new Error("The task changed since this topic decision was recorded.");
     };

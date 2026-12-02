@@ -97,8 +97,7 @@ describe("task report wakeup", () => {
     },
     "different lead": { childAgentId: "other" },
     "remote ID collision": { childServerId: "another-host" },
-    "existing question": { task: { ...task, blockingQuestion: "Who accepts?" } },
-    "awaiting decision": { task: { ...task, status: "awaiting_decision" } },
+    "pending decision": { task: { ...task, decisionRef: { requestId: "decision" } } },
     "busy sibling": { shouldHoldInbox: true },
     "previous sibling report held for merge": { hasBufferedTaskReports: true },
     "urgent resident": { childLabels: { [RESIDENT_INBOX_BYPASS_LABEL]: "true" } },
@@ -132,13 +131,11 @@ describe("task report wakeup", () => {
     expect(shouldBypassMainControlWakeup({ ...eligible, ...patch })).toBe(false);
   });
 
-  it("creates bounded report patches and only completes a silent report", () => {
+  it("keeps report patches separate from decision creation and only completes a silent report", () => {
     const outcome = { summary: "好".repeat(650), touchedFiles: ["src/a.ts"] };
     expect(
       taskReportOutcomePatch({ ...outcome, status: "blocked", bypassMainControl: false }),
     ).toEqual({
-      status: "awaiting_decision",
-      blockingQuestion: "好".repeat(600),
       touchedFiles: ["src/a.ts"],
     });
     expect(
@@ -147,7 +144,6 @@ describe("task report wakeup", () => {
       status: "completed",
       handoffSummary: "好".repeat(600),
       latestReplyPreview: "好".repeat(240),
-      blockingQuestion: null,
       touchedFiles: ["src/a.ts"],
     });
     expect(

@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { z } from "zod";
+import type { WorkspaceDurableItem } from "@getpaseo/protocol/messages";
+import { isDecisionForTask } from "../../durable-items/store.js";
 import { normalizePathForIdentity } from "../../../utils/path.js";
 import { writeJsonFileAtomic } from "../../atomic-file.js";
 import {
@@ -89,6 +91,13 @@ export const WorkspaceTaskToolInputSchema = WorkspaceTaskUpsertSchema.omit({
 
 export const TASK_PENDING_SILENT_REPORT_LIMIT = 32;
 
+const LocalTaskDispatchSchema = z.object({
+  messageId: z.string().min(1),
+  agentId: z.string().min(1),
+  mainAgentId: z.string().min(1),
+});
+type LocalTaskDispatch = z.infer<typeof LocalTaskDispatchSchema>;
+
 const WorkspaceTaskSchema = WorkspaceTaskUpsertSchema.extend({
   title: TaskTitleSchema,
   status: TaskStatusSchema,
@@ -97,6 +106,20 @@ const WorkspaceTaskSchema = WorkspaceTaskUpsertSchema.extend({
   events: z.array(TaskEventSchema).optional(),
   recentAgentStates: z.array(TaskEventSchema).optional(),
   blockingQuestionGeneration: z.uuid().optional(),
+  blockingQuestionClearedBy: z.uuid().optional(),
+  decisionRef: z.object({ requestId: z.string().min(1) }).optional(),
+  localTaskDispatches: z.array(LocalTaskDispatchSchema).optional(),
+  localTaskReports: z
+    .array(LocalTaskDispatchSchema.extend({ reportId: z.string().min(1) }))
+    .optional(),
+  pendingDecisionReplacement: z
+    .object({
+      // COMPAT(taskDecisionReplacement): added in v0.18.0, discard unscoped replacements.
+      requestId: z.string().min(1).optional(),
+      agentId: z.string().min(1),
+      serverId: z.string().min(1).optional(),
+    })
+    .optional(),
   appliedReportIds: z.array(z.string().min(1)).optional(),
   reportBlockingQuestions: z
     .array(z.object({ reportId: z.string().min(1), blockingQuestionGeneration: z.uuid() }))
@@ -136,7 +159,7 @@ export type WorkspaceTaskTurnOutcomePatch = z.input<typeof TurnOutcomePatchSchem
 type SelectTurnOutcomePatch = (
   task: Readonly<WorkspaceTask>,
   tasks: readonly Readonly<WorkspaceTask>[],
-) => WorkspaceTaskTurnOutcomePatch | null;
+) => WorkspaceTaskTurnOutcomePatch | null | Promise<WorkspaceTaskTurnOutcomePatch | null>;
 
 const WorkspaceIdSchema = z
   .string()
@@ -154,6 +177,27 @@ type TaskLedgerListener = (
   assertCurrent?: () => void,
 ) => void;
 const listenersByDirectory = new Map<string, Set<TaskLedgerListener>>();
+interface TaskDecisionBinding {
+  serverId: string;
+  list(workspaceId: string): Promise<
+    readonly {
+      item: WorkspaceDurableItem;
+      previousTaskUpdatedAt?: string;
+      topicDecisionOperationId?: string;
+    }[]
+  >;
+  migrate(
+    workspaceId: string,
+    task: WorkspaceTask,
+    generation: string,
+  ): Promise<WorkspaceDurableItem | undefined>;
+  expireReassigned(
+    workspaceId: string,
+    task: WorkspaceTask,
+    previous: NonNullable<WorkspaceTask["pendingDecisionReplacement"]>,
+  ): Promise<void>;
+}
+const decisionBindings = new Map<string, TaskDecisionBinding>();
 const terminalLimit = 50;
 
 function serializeFile<T>(file: string, operation: () => Promise<T>): Promise<T> {
@@ -191,11 +235,14 @@ async function readTasks(file: string): Promise<WorkspaceTask[]> {
   // COMPAT(blockingQuestionGeneration): added in v0.18.0. Keep until unversioned ledgers are migrated.
   // All callers hold the file lane. Persist the ID before any reader or selector can see it.
   const unversioned = tasks.filter(
-    (task) => task.blockingQuestion !== undefined && task.blockingQuestionGeneration === undefined,
+    (task) =>
+      !task.decisionRef &&
+      task.blockingQuestion !== undefined &&
+      task.blockingQuestionGeneration === undefined,
   );
   if (unversioned.length) {
     for (const task of unversioned) task.blockingQuestionGeneration = randomUUID();
-    await writeJsonFileAtomic(file, tasks);
+    await persistTaskRecords(file, tasks);
   }
   return tasks;
 }
@@ -219,6 +266,18 @@ function mergeClosure(current: WorkspaceTask["closure"], update: WorkspaceTaskUp
   return { ...current, ...update, verification };
 }
 
+// A queued binding can settle after a human closes the task. Reopening
+// or changing its closure is an explicit upsert, outside dispatch.
+function taskDispatchPatch(current: WorkspaceTask | undefined, update: WorkspaceTaskUpsert) {
+  return {
+    ...update,
+    ...(current && !isActiveWorkspaceTask(current)
+      ? { status: undefined, closure: undefined }
+      : {}),
+    rootMessageId: current?.rootMessageId ?? update.rootMessageId,
+  };
+}
+
 function mergeTask(current: WorkspaceTask | undefined, update: WorkspaceTaskUpsert): WorkspaceTask {
   const {
     updatedAt,
@@ -230,6 +289,8 @@ function mergeTask(current: WorkspaceTask | undefined, update: WorkspaceTaskUpse
     handoffSummary,
     blockingQuestion,
     blockingQuestionGeneration,
+    blockingQuestionClearedBy,
+    decisionRef,
     rootMessageId,
     leadAgentId,
     leadServerId,
@@ -237,6 +298,8 @@ function mergeTask(current: WorkspaceTask | undefined, update: WorkspaceTaskUpse
     latestReplyPreview,
     appliedReportIds,
     reportBlockingQuestions,
+    localTaskDispatches,
+    localTaskReports,
     createdAt,
   } = current ?? {};
   const now = nextTaskUpdatedAt(updatedAt);
@@ -250,6 +313,8 @@ function mergeTask(current: WorkspaceTask | undefined, update: WorkspaceTaskUpse
     handoffSummary: update.handoffSummary ?? handoffSummary,
     blockingQuestion,
     blockingQuestionGeneration,
+    blockingQuestionClearedBy,
+    decisionRef,
     rootMessageId: update.rootMessageId ?? rootMessageId,
     leadAgentId: update.leadAgentId ?? leadAgentId,
     leadServerId: update.leadServerId ?? leadServerId,
@@ -261,6 +326,8 @@ function mergeTask(current: WorkspaceTask | undefined, update: WorkspaceTaskUpse
     appliedReportIds,
     reportBlockingQuestions,
     silentReportIds: current?.silentReportIds,
+    localTaskDispatches,
+    localTaskReports,
     createdAt: createdAt ?? now,
     updatedAt: now,
   });
@@ -271,13 +338,63 @@ function mergeTask(current: WorkspaceTask | undefined, update: WorkspaceTaskUpse
 function applyBlockingQuestionPatch(next: WorkspaceTask, update: WorkspaceTaskTurnOutcomePatch) {
   if (update.blockingQuestion === undefined) return;
   if (update.blockingQuestion !== null) {
+    delete next.decisionRef;
+    delete next.blockingQuestionClearedBy;
     next.blockingQuestion = update.blockingQuestion;
     next.blockingQuestionGeneration = randomUUID();
     return;
   }
-  if (next.blockingQuestion === undefined && update.blockingQuestionClearedBy === undefined) return;
-  delete next.blockingQuestion;
-  next.blockingQuestionGeneration = update.blockingQuestionClearedBy ?? randomUUID();
+  if (!next.decisionRef && next.blockingQuestion === undefined && !update.blockingQuestionClearedBy)
+    return;
+  removeLegacyQuestion(next);
+  delete next.decisionRef;
+  next.blockingQuestionClearedBy = update.blockingQuestionClearedBy ?? randomUUID();
+}
+
+function removeLegacyQuestion(task: WorkspaceTask): boolean {
+  const changed =
+    task.blockingQuestion !== undefined || task.blockingQuestionGeneration !== undefined;
+  delete task.blockingQuestion;
+  delete task.blockingQuestionGeneration;
+  return changed;
+}
+
+function persistTaskRecords(file: string, tasks: WorkspaceTask[], assertCurrent?: () => void) {
+  const records = tasks.map((task) => {
+    if (!task.decisionRef) return task;
+    const record = { ...task };
+    removeLegacyQuestion(record);
+    return record;
+  });
+  return writeJsonFileAtomic(file, records, undefined, assertCurrent);
+}
+
+export function taskDecisionGeneration(item: WorkspaceDurableItem): string {
+  return item.source?.type === "legacy_task_question" ? item.source.token : item.requestId;
+}
+
+function projectTask(
+  task: WorkspaceTask,
+  decisions: Awaited<ReturnType<TaskDecisionBinding["list"]>>,
+) {
+  if (!task.decisionRef) {
+    // Keep the old cleared-generation view for callers comparing legacy decision snapshots.
+    return task.blockingQuestionClearedBy
+      ? { ...task, blockingQuestionGeneration: task.blockingQuestionClearedBy }
+      : { ...task };
+  }
+  const projected = { ...task };
+  removeLegacyQuestion(projected);
+  const entry = decisions.find(
+    ({ item }) => item.requestId === task.decisionRef?.requestId && isDecisionForTask(item, task),
+  );
+  if (isActiveWorkspaceTask(task) && entry?.item.status === "pending") {
+    const { item } = entry;
+    projected.blockingQuestion =
+      item.summary ?? (item.source?.type === "agent_request" ? item.title : undefined);
+    projected.blockingQuestionGeneration = taskDecisionGeneration(item);
+  }
+  return projected;
 }
 
 function applyTurnOutcomePatch(
@@ -369,14 +486,148 @@ export class WorkspaceTaskLedgerStore {
     this.tasksDirectory = resolve(normalizePathForIdentity(resolve(paseoHome)), "tasks");
   }
 
-  async list(workspaceId: string): Promise<WorkspaceTask[]> {
-    const file = this.filePath(workspaceId);
-    return serializeFile(file, () => readTasks(file));
+  bindTaskDecisions(binding: TaskDecisionBinding): () => void {
+    const directory = this.tasksDirectory;
+    decisionBindings.set(directory, binding);
+    return () => {
+      if (decisionBindings.get(directory) === binding) decisionBindings.delete(directory);
+    };
   }
 
-  /** Read the atomically committed file without taking the ledger lane or migrating records. */
-  readCommitted(workspaceId: string): Promise<WorkspaceTask[]> {
+  hasTaskDecisionBinding(): boolean {
+    return decisionBindings.has(this.tasksDirectory);
+  }
+
+  private async load(workspaceId: string, file: string): Promise<WorkspaceTask[]> {
+    const tasks = await readTasks(file);
+    const binding = decisionBindings.get(this.tasksDirectory);
+    if (!binding || !tasks.length) return tasks;
+    const decisions = await binding.list(workspaceId);
+    let changed = false;
+    for (const task of tasks) {
+      if (task.decisionRef && removeLegacyQuestion(task)) changed = true;
+      if (task.pendingDecisionReplacement) {
+        if (task.pendingDecisionReplacement.requestId)
+          await binding.expireReassigned(workspaceId, task, task.pendingDecisionReplacement);
+        delete task.pendingDecisionReplacement;
+        changed = true;
+      }
+      if (!isActiveWorkspaceTask(task)) continue;
+      if (await this.reconcileTaskDecision(workspaceId, task, binding, decisions)) changed = true;
+    }
+    if (changed) await this.writeTasks(workspaceId, file, tasks);
+    return tasks;
+  }
+
+  private async reconcileTaskDecision(
+    workspaceId: string,
+    task: WorkspaceTask,
+    binding: TaskDecisionBinding,
+    decisions: Awaited<ReturnType<TaskDecisionBinding["list"]>>,
+  ): Promise<boolean> {
+    const bound = decisions.filter(({ item }) => isDecisionForTask(item, task));
+    const reference = bound.find(({ item }) => item.requestId === task.decisionRef?.requestId);
+    const agentRequestPending =
+      reference?.item.status === "pending" && reference.item.source?.type === "agent_request";
+    // A report can commit before the task ledger rename. Record each missing
+    // receipt, but only restore a projection on its original task snapshot.
+    const unrecordedReports = bound.filter(
+      ({ item }) =>
+        item.source?.type === "task_report" && !task.appliedReportIds?.includes(item.source.token),
+    );
+    const recovered = unrecordedReports.filter(
+      ({ item, previousTaskUpdatedAt }) =>
+        !agentRequestPending &&
+        item.status === "pending" &&
+        item.source?.protection === "human" &&
+        previousTaskUpdatedAt === task.updatedAt,
+    );
+    for (const { item } of unrecordedReports) {
+      if (item.source)
+        task.appliedReportIds = [...(task.appliedReportIds ?? []), item.source.token];
+    }
+    if (recovered.length === 1) {
+      bindReportTaskDecision(task, recovered[0].item);
+      task.updatedAt = nextTaskUpdatedAt(task.updatedAt);
+      return true;
+    }
+
+    if (!task.decisionRef && !task.blockingQuestion?.trim()) {
+      const requests = bound.filter(
+        ({ item, previousTaskUpdatedAt }) =>
+          item.status === "pending" &&
+          isAgentTaskDecision(item, workspaceId, task, binding.serverId) &&
+          previousTaskUpdatedAt === task.updatedAt,
+      );
+      if (requests.length === 1) {
+        bindTaskDecision(task, requests[0].item);
+        task.updatedAt = nextTaskUpdatedAt(task.updatedAt);
+        return true;
+      }
+    }
+
+    const projected =
+      reference?.item ?? (await this.readLegacyDecision(workspaceId, task, binding, bound));
+    if (!projected) return unrecordedReports.length > 0;
+    if (projected.status === "pending") {
+      if (task.decisionRef) return unrecordedReports.length > 0;
+      task.decisionRef = { requestId: projected.requestId };
+      removeLegacyQuestion(task);
+      return true;
+    }
+    applyBlockingQuestionPatch(task, {
+      blockingQuestion: null,
+      blockingQuestionClearedBy: reference?.topicDecisionOperationId,
+    });
+    if (task.status === "awaiting_decision") task.status = "in_progress";
+    task.updatedAt = nextTaskUpdatedAt(task.updatedAt);
+    return true;
+  }
+
+  // COMPAT(taskDecisionMigration): added in v0.18.0, keep until legacy ledgers are migrated.
+  private async readLegacyDecision(
+    workspaceId: string,
+    task: WorkspaceTask,
+    binding: TaskDecisionBinding,
+    bound: Awaited<ReturnType<TaskDecisionBinding["list"]>>,
+  ) {
+    const generation = task.blockingQuestionGeneration;
+    if (task.decisionRef || !task.blockingQuestion?.trim() || !generation) return;
+    const matches = bound.filter(
+      ({ item }) =>
+        item.source?.type === "legacy_task_question" && item.source.token === generation,
+    );
+    if (!matches.length) return binding.migrate(workspaceId, task, generation);
+    return matches.length === 1 ? matches[0]?.item : undefined;
+  }
+
+  async list(workspaceId: string): Promise<WorkspaceTask[]> {
+    const file = this.filePath(workspaceId);
+    return serializeFile(file, async () =>
+      this.project(workspaceId, await this.load(workspaceId, file)),
+    );
+  }
+
+  /** Read stored records without acquiring the ledger lane, including from a durable write. */
+  readCommittedRecords(workspaceId: string): Promise<WorkspaceTask[]> {
     return readCommittedTasks(this.filePath(workspaceId));
+  }
+
+  /** Read the committed compatibility view without acquiring the ledger lane or making writes. */
+  async readCommitted(workspaceId: string): Promise<WorkspaceTask[]> {
+    return this.project(workspaceId, await this.readCommittedRecords(workspaceId));
+  }
+
+  private async project(
+    workspaceId: string,
+    tasks: readonly WorkspaceTask[],
+  ): Promise<WorkspaceTask[]> {
+    const binding = decisionBindings.get(this.tasksDirectory);
+    const decisions =
+      binding && tasks.some(({ decisionRef }) => decisionRef)
+        ? await binding.list(workspaceId)
+        : [];
+    return tasks.map((task) => projectTask(task, decisions));
   }
 
   /** Keep the snapshot current through a related write. The callback must not re-enter the ledger. */
@@ -385,7 +636,9 @@ export class WorkspaceTaskLedgerStore {
     use: (tasks: readonly WorkspaceTask[]) => Promise<T>,
   ): Promise<T> {
     const file = this.filePath(workspaceId);
-    return serializeFile(file, async () => use(await readTasks(file)));
+    return serializeFile(file, async () =>
+      use(await this.project(workspaceId, await this.load(workspaceId, file))),
+    );
   }
 
   subscribe(listener: TaskLedgerListener): () => void {
@@ -406,7 +659,7 @@ export class WorkspaceTaskLedgerStore {
     tasks: WorkspaceTask[],
     assertCurrent?: () => void,
   ): Promise<void> {
-    await writeJsonFileAtomic(file, tasks, undefined, assertCurrent);
+    await persistTaskRecords(file, tasks, assertCurrent);
     const listeners = Array.from(listenersByDirectory.get(this.tasksDirectory) ?? []);
     for (const listener of listeners) {
       try {
@@ -423,31 +676,169 @@ export class WorkspaceTaskLedgerStore {
     workspaceId: string,
     input: WorkspaceTaskUpsert,
     bindingEvents: readonly TaskEvent[] = [],
+    dispatch?: LocalTaskDispatch & {
+      expectedTaskCreatedAt: string | null;
+      replacesMessageId?: string;
+    },
   ): Promise<WorkspaceTask> {
     const file = this.filePath(workspaceId);
     const update = WorkspaceTaskUpsertSchema.parse(input);
     return serializeFile(file, async () => {
-      const tasks = await readTasks(file);
+      const tasks = await this.load(workspaceId, file);
       const current = tasks.find((task) => task.taskId === update.taskId);
-      // A queued binding can settle after a human closes the task. Reopening
-      // or changing its closure is an explicit upsert, outside dispatch.
-      const patch = bindingEvents.length
-        ? {
-            ...update,
-            ...(current && !isActiveWorkspaceTask(current)
-              ? { status: undefined, closure: undefined }
-              : {}),
-            rootMessageId: current?.rootMessageId ?? update.rootMessageId,
-          }
-        : update;
+      if (dispatch && (current?.createdAt ?? null) !== dispatch.expectedTaskCreatedAt)
+        throw new Error("The task changed since dispatch was prepared. Assign it again.");
+      const patch = bindingEvents.length ? taskDispatchPatch(current, update) : update;
       const next = applyTaskEvents(
         mergeTask(current, patch),
         orderTaskEvents(bindingEvents, retainedTaskEvents(tasks)),
       );
 
+      if (
+        dispatch &&
+        !next.localTaskDispatches?.some(({ messageId }) => messageId === dispatch.messageId)
+      ) {
+        next.localTaskDispatches = [
+          ...(next.localTaskDispatches ?? []),
+          LocalTaskDispatchSchema.parse(dispatch),
+        ];
+      }
+      const binding = decisionBindings.get(this.tasksDirectory);
+      if (binding && current && dispatch?.replacesMessageId) {
+        next.pendingDecisionReplacement = await this.findDecisionReplacement(
+          workspaceId,
+          current,
+          next,
+          binding,
+          dispatch,
+        );
+      }
       // Keep records in write order so equal timestamps cannot evict a newer terminal task.
       await this.writeTasks(workspaceId, file, replaceTask(tasks, next));
-      return next;
+      if (binding && (patch.blockingQuestion !== undefined || next.pendingDecisionReplacement)) {
+        const reloaded = (await this.load(workspaceId, file)).find(
+          (task) => task.taskId === next.taskId,
+        );
+        return (await this.project(workspaceId, [reloaded ?? next]))[0]!;
+      }
+      return (await this.project(workspaceId, [next]))[0]!;
+    });
+  }
+
+  private async findDecisionReplacement(
+    workspaceId: string,
+    current: WorkspaceTask,
+    next: WorkspaceTask,
+    binding: TaskDecisionBinding,
+    dispatch: LocalTaskDispatch & { replacesMessageId?: string },
+  ): Promise<WorkspaceTask["pendingDecisionReplacement"]> {
+    const serverId = current.leadServerId ?? binding.serverId;
+    const agentId = current.leadAgentId;
+    if (
+      !agentId ||
+      serverId !== binding.serverId ||
+      next.leadAgentId !== dispatch.agentId ||
+      dispatch.messageId === dispatch.replacesMessageId
+    )
+      return;
+    const tokens = new Set(
+      current.localTaskReports
+        ?.filter(
+          (report) =>
+            report.messageId === dispatch.replacesMessageId &&
+            report.agentId === agentId &&
+            report.mainAgentId === dispatch.mainAgentId,
+        )
+        .map(({ reportId }) => JSON.stringify([serverId, agentId, reportId])),
+    );
+    if (!tokens.size) return;
+    const matches = (await binding.list(workspaceId)).filter(
+      ({ item }) =>
+        item.status === "pending" &&
+        isDecisionForTask(item, current) &&
+        item.sourceAgentId === agentId &&
+        item.source?.type === "task_report" &&
+        item.source.serverId === serverId &&
+        item.source.protection === "internal" &&
+        tokens.has(item.source.token),
+    );
+    if (matches.length === 1 && matches[0])
+      return { requestId: matches[0].item.requestId, agentId, serverId };
+  }
+
+  async readLocalTaskDispatch(workspaceId: string, dispatch: LocalTaskDispatch) {
+    const tasks = await this.readCommittedRecords(workspaceId);
+    const existing = findLocalDispatch(tasks, dispatch.messageId);
+    if (existing.length !== 1 || !matchesLocalDispatch(existing[0]!.binding, dispatch)) return;
+    return (await this.project(workspaceId, [existing[0]!.task]))[0];
+  }
+
+  /** Hold the ledger lane before the authenticated producer acquires the durable write lane. */
+  async bindAgentTaskDecision(
+    workspaceId: string,
+    taskId: string,
+    create: (task: WorkspaceTask) => Promise<WorkspaceDurableItem>,
+  ): Promise<WorkspaceDurableItem> {
+    const file = this.filePath(workspaceId);
+    return serializeFile(file, async () => {
+      const binding = decisionBindings.get(this.tasksDirectory);
+      if (!binding) throw new Error("Task decisions are unavailable.");
+      const tasks = await this.load(workspaceId, file);
+      const task = tasks.find((candidate) => candidate.taskId === taskId);
+      if (!task || !isActiveWorkspaceTask(task)) throw new Error("The task is no longer active.");
+      if (!task.decisionRef && task.blockingQuestion?.trim())
+        throw new Error("The task already has a pending blocking question.");
+      const item = await create(structuredClone(task));
+      if (!isAgentTaskDecision(item, workspaceId, task, binding.serverId))
+        throw new Error("The decision does not belong to this task.");
+      const entry = (await binding.list(workspaceId)).find(
+        ({ item: saved }) => saved.requestId === item.requestId,
+      );
+      if (
+        !entry ||
+        !isAgentTaskDecision(entry.item, workspaceId, task, binding.serverId) ||
+        entry.item.sourceAgentId !== item.sourceAgentId ||
+        entry.item.sourceTurnId !== item.sourceTurnId ||
+        entry.item.source?.token !== item.source?.token
+      )
+        throw new Error("The task decision was not saved.");
+      if (entry.item.status !== "pending" || task.decisionRef?.requestId === entry.item.requestId)
+        return entry.item;
+      if (task.decisionRef || entry.previousTaskUpdatedAt !== task.updatedAt)
+        throw new Error("The task already has a pending decision or has changed.");
+      bindTaskDecision(task, entry.item);
+      task.updatedAt = nextTaskUpdatedAt(task.updatedAt);
+      await this.writeTasks(workspaceId, file, replaceTask(tasks, task));
+      return entry.item;
+    });
+  }
+
+  async reserveLocalTaskReport(
+    workspaceId: string,
+    taskId: string,
+    dispatch: LocalTaskDispatch,
+    reportId: string,
+    expectedTaskCreatedAt?: string,
+  ): Promise<boolean> {
+    const file = this.filePath(workspaceId);
+    return serializeFile(file, async () => {
+      const tasks = await this.readCommittedRecords(workspaceId);
+      const task = tasks.find((candidate) => candidate.taskId === taskId);
+      const bound = task?.localTaskDispatches?.find(
+        ({ messageId }) => messageId === dispatch.messageId,
+      );
+      if (
+        !task ||
+        (expectedTaskCreatedAt !== undefined && task.createdAt !== expectedTaskCreatedAt) ||
+        bound?.agentId !== dispatch.agentId ||
+        bound.mainAgentId !== dispatch.mainAgentId
+      )
+        return false;
+      const existing = task.localTaskReports?.find((report) => report.reportId === reportId);
+      if (existing) return existing.messageId === bound.messageId;
+      task.localTaskReports = [...(task.localTaskReports ?? []), { ...bound, reportId }];
+      await persistTaskRecords(file, tasks);
+      return true;
     });
   }
 
@@ -470,15 +861,20 @@ export class WorkspaceTaskLedgerStore {
       reportId?: string;
       legacyReportId?: string;
       assertCurrent?: () => void;
-      beforeCommit?: (current: Readonly<WorkspaceTask>) => Promise<void>;
+      beforeCommit?: (current: Readonly<WorkspaceTask>, next: WorkspaceTask) => Promise<void>;
+      commitWith?: (
+        current: WorkspaceTask,
+        next: WorkspaceTask,
+        persist: () => Promise<WorkspaceTask>,
+      ) => Promise<WorkspaceTask>;
       withRelatedStore?: (
         commit: () => Promise<WorkspaceTask | null>,
       ) => Promise<WorkspaceTask | null>;
     },
   ): Promise<WorkspaceTask | null> {
     const file = this.filePath(workspaceId);
-    const commit = async () => {
-      const tasks = await readTasks(file);
+    return serializeFile(file, async () => {
+      const tasks = await this.load(workspaceId, file);
       const current = tasks.find((task) => task.taskId === taskId);
       if (!current) return null;
       const { reportId, legacyReportId, assertCurrent } = coordination ?? {};
@@ -486,22 +882,37 @@ export class WorkspaceTaskLedgerStore {
         (reportId && current.appliedReportIds?.includes(reportId)) ||
         (legacyReportId && current.appliedReportIds?.includes(legacyReportId))
       )
-        return current;
-      const selected = typeof patch === "function" ? patch(current, tasks) : patch;
-      if (!selected) return null;
-      const next = applyTurnOutcomePatch(current, selected, reportId);
-      const changed = JSON.stringify(current) !== JSON.stringify(next);
-      if (changed) next.updatedAt = nextTaskUpdatedAt(current.updatedAt);
-      const validated = WorkspaceTaskSchema.parse(next);
-      // Related stores must never acquire the ledger lane while holding their own write lane.
-      await coordination?.beforeCommit?.(current);
-      if (!changed) return current;
-      await this.writeTasks(workspaceId, file, replaceTask(tasks, validated), assertCurrent);
-      return validated;
-    };
-    return serializeFile(file, () =>
-      coordination?.withRelatedStore ? coordination.withRelatedStore(commit) : commit(),
-    );
+        return (await this.project(workspaceId, [current]))[0]!;
+      const commit = async () => {
+        const projected = await this.project(workspaceId, tasks);
+        const view = projected[tasks.indexOf(current)]!;
+        const selected = typeof patch === "function" ? await patch(view, projected) : patch;
+        if (!selected) return null;
+        if (
+          current.decisionRef &&
+          selected.blockingQuestion === null &&
+          !selected.blockingQuestionClearedBy
+        ) {
+          throw new Error("A task decision can only be cleared by its decision operation.");
+        }
+        const next = applyTurnOutcomePatch(current, selected, reportId);
+        // Validate before writing a related store. The callback may add a decision reference.
+        WorkspaceTaskSchema.parse(next);
+        await coordination?.beforeCommit?.(current, next);
+        const persist = async () => {
+          if (JSON.stringify(current) === JSON.stringify(next)) return view;
+          next.updatedAt = nextTaskUpdatedAt(current.updatedAt);
+          const validated = WorkspaceTaskSchema.parse(next);
+          await this.writeTasks(workspaceId, file, replaceTask(tasks, validated), assertCurrent);
+          return (await this.project(workspaceId, [validated]))[0]!;
+        };
+        return coordination?.commitWith
+          ? coordination.commitWith(current, next, persist)
+          : persist();
+      };
+      // Migrate before acquiring another store's write lane. Both share this task snapshot.
+      return coordination?.withRelatedStore ? coordination.withRelatedStore(commit) : commit();
+    });
   }
 
   async setBlockingTaskStatus(
@@ -516,18 +927,22 @@ export class WorkspaceTaskLedgerStore {
     const file = this.filePath(workspaceId);
     return serializeFile(file, async () => {
       assertCurrent();
-      const tasks = await readTasks(file);
+      const tasks = await this.load(workspaceId, file);
       assertCurrent();
       const task = tasks.find((candidate) => candidate.taskId === input.taskId);
       if (!task) return { status: "not_found", task: null };
-      if (task.updatedAt !== input.expectedUpdatedAt) return { status: "stale_task", task };
+      const [view] = await this.project(workspaceId, [task]);
+      if (task.updatedAt !== input.expectedUpdatedAt) return { status: "stale_task", task: view! };
       if (
         !isActiveWorkspaceTask(task) ||
-        (task.status !== "awaiting_decision" &&
-          !task.blockingQuestion?.trim() &&
+        (!task.decisionRef &&
+          !(
+            decisionBindings.get(this.tasksDirectory) === undefined &&
+            (task.status === "awaiting_decision" || task.blockingQuestion?.trim())
+          ) &&
           task.closure?.verification?.state !== "blocked")
       )
-        return { status: "ineligible", task };
+        return { status: "ineligible", task: view! };
 
       const next = WorkspaceTaskSchema.parse({
         ...task,
@@ -547,7 +962,7 @@ export class WorkspaceTaskLedgerStore {
   ): Promise<void> {
     const file = this.filePath(workspaceId);
     await serializeFile(file, async () => {
-      const tasks = await readTasks(file);
+      const tasks = await this.load(workspaceId, file);
       const task = tasks.find((candidate) => candidate.taskId === taskId);
       if (!task?.silentReportIds?.includes(messageId)) return;
       const pending = task.silentReportIds.filter((id) => id !== messageId);
@@ -560,7 +975,7 @@ export class WorkspaceTaskLedgerStore {
   async updateLatestReplyPreview(workspaceId: string, taskId: string, text: string): Promise<void> {
     const file = this.filePath(workspaceId);
     await serializeFile(file, async () => {
-      const tasks = await readTasks(file);
+      const tasks = await this.load(workspaceId, file);
       const current = tasks.find((task) => task.taskId === taskId);
       if (!current || current.latestReplyPreview === text) return;
       current.latestReplyPreview = text;
@@ -577,7 +992,7 @@ export class WorkspaceTaskLedgerStore {
   ): Promise<void> {
     const file = this.filePath(workspaceId);
     await serializeFile(file, async () => {
-      const tasks = await readTasks(file);
+      const tasks = await this.load(workspaceId, file);
       const ordered = orderTaskEvents([event], retainedTaskEvents(tasks));
       const updated = tasks.map((task) =>
         (!include || include(task)) &&
@@ -598,6 +1013,46 @@ export class WorkspaceTaskLedgerStore {
   private filePath(workspaceId: string): string {
     return resolve(this.tasksDirectory, `${WorkspaceIdSchema.parse(workspaceId)}.json`);
   }
+}
+
+function findLocalDispatch(tasks: readonly WorkspaceTask[], messageId: string) {
+  return tasks.flatMap((task) =>
+    (task.localTaskDispatches ?? [])
+      .filter((binding) => binding.messageId === messageId)
+      .map((binding) => ({ task, binding })),
+  );
+}
+
+function matchesLocalDispatch(binding: LocalTaskDispatch, dispatch: LocalTaskDispatch) {
+  return binding.agentId === dispatch.agentId && binding.mainAgentId === dispatch.mainAgentId;
+}
+
+function isAgentTaskDecision(
+  item: WorkspaceDurableItem,
+  workspaceId: string,
+  task: WorkspaceTask,
+  serverId: string,
+) {
+  return (
+    item.workspaceId === workspaceId &&
+    item.kind === "decision" &&
+    item.source?.type === "agent_request" &&
+    item.source.serverId === serverId &&
+    item.source.protection === "human" &&
+    isDecisionForTask(item, task)
+  );
+}
+
+export function bindReportTaskDecision(task: WorkspaceTask, item: WorkspaceDurableItem): void {
+  if (item.status !== "pending" || item.source?.protection !== "human") return;
+  bindTaskDecision(task, item);
+}
+
+function bindTaskDecision(task: WorkspaceTask, item: WorkspaceDurableItem): void {
+  removeLegacyQuestion(task);
+  delete task.blockingQuestionClearedBy;
+  task.decisionRef = { requestId: item.requestId };
+  task.status = "awaiting_decision";
 }
 
 export const WORKSPACE_TASK_LEDGER_HEADER = "[Workspace Task Ledger]";

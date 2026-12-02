@@ -7,8 +7,11 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { createTestLogger } from "../../test-utils/test-logger.js";
+import { taskEvent } from "../agent/task-ledger/events.js";
+import { WorkspaceTaskLedgerStore } from "../agent/task-ledger/index.js";
+import { parentReportDispatchSchema } from "../agent/tools/topic-delegation.js";
 import { DaemonClient } from "../test-utils/daemon-client.js";
 import { createTestAgentClient } from "../test-utils/fake-agent-client.js";
 import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
@@ -386,6 +389,436 @@ test("disabling topic workbench hides the request tool from verified Main Contro
     await host.close();
   }
 });
+
+test.each([true, false])(
+  "an ordinary Main Control turn can bind an explicit decision to an existing rootless task (topic=%s)",
+  async (topic) => {
+    const ordinaryTurn = Promise.withResolvers<void>();
+    const taskTurn = Promise.withResolvers<void>();
+    const rootedPrompt = "Continue the rollout task.";
+    const host = await createTestPaseoDaemon({
+      agentClients: {
+        codex: createTestAgentClient("codex", {
+          beforeTurnComplete: (prompt) =>
+            String(prompt).includes(rootedPrompt) ? taskTurn.promise : ordinaryTurn.promise,
+        }),
+      },
+    });
+    const ws = new DaemonClient({ url: `ws://127.0.0.1:${host.port}/ws` });
+    let main: Client | undefined;
+    try {
+      await ws.connect();
+      const cwd = host.staticDir;
+      await writeFile(join(cwd, "decision.txt"), "Compare the requests\n");
+      const { workspace, mainAgent } = await ws.createWorkspace({
+        source: { kind: "directory", path: cwd },
+        title: "Explicit task decisions",
+        ...(topic && { topic: { hideFromModel: true } }),
+        mainAgent: { config: { provider: "codex", cwd } },
+      });
+      if (!workspace || !mainAgent) throw new Error("Expected workspace with Main Control");
+      expect(Boolean(workspace.topic)).toBe(topic);
+      const workspaceId = workspace.id;
+      const manager = host.daemon.agentManager;
+      const token = manager.getMcpAuthToken(mainAgent.id);
+      if (!token) throw new Error("Expected scoped Agent MCP credentials");
+      const client = await connectMcp(host.port, mainAgent.id, token);
+      main = client;
+      const ledger = new WorkspaceTaskLedgerStore(host.paseoHome);
+      const task = await ledger.upsert(workspaceId, {
+        taskId: "rootless",
+        title: "Rootless task",
+        status: "in_progress",
+      });
+      const rootedTask = await ledger.upsert(workspaceId, {
+        taskId: "rooted",
+        title: "Rollout task",
+        rootMessageId: "rollout-task-root",
+      });
+      await ledger.upsert(workspaceId, {
+        taskId: "other-thread",
+        title: "Unrelated rooted task",
+        rootMessageId: "other-thread-root",
+      });
+      await ws.sendMessage(mainAgent.id, "Review the available options.", {
+        waitForDispatch: true,
+      });
+      const input = {
+        taskId: task.taskId,
+        kind: "decision",
+        title: "Choose a rollout date",
+        summary: "Which window should we use?",
+        evidence: [{ type: "file", path: "decision.txt" }],
+      };
+      const request = (args: Record<string, unknown>) =>
+        client.callTool({ name: requestHumanDecision, arguments: args });
+      for (const invalid of [
+        { ...input, taskId: "missing" },
+        { ...input, taskId: "other-thread" },
+        { ...input, kind: "acceptance" },
+        { ...input, evidence: [{ type: "file", path: "../outside.txt" }] },
+      ]) {
+        expect(await request(invalid)).toMatchObject({ isError: true });
+      }
+      expect(await ws.listWorkspaceDurableItems({ workspaceId })).toMatchObject({ items: [] });
+      const result = await request(input);
+      expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+      const { items } = await ws.listWorkspaceDurableItems({ workspaceId });
+      expect(items).toHaveLength(1);
+      const [item] = items;
+      expect(result.structuredContent).toEqual({ item });
+      expect(item).toMatchObject({
+        taskId: task.taskId,
+        title: input.title,
+        summary: input.summary,
+        status: "pending",
+        sourceAgentId: mainAgent.id,
+        source: { type: "agent_request", taskCreatedAt: task.createdAt, protection: "human" },
+        evidence: [
+          {
+            type: "file",
+            path: "decision.txt",
+            fingerprint: createHash("sha256").update("Compare the requests\n").digest("hex"),
+          },
+        ],
+      });
+      expect(item?.topicKey).toBe(topic ? "task:rootless" : undefined);
+      expect(item?.rootMessageId).toBeUndefined();
+      expect(await request(input)).toMatchObject({ structuredContent: { item } });
+      expect(await request({ ...input, title: "A competing decision" })).toMatchObject({
+        isError: true,
+      });
+      expect(await ws.listWorkspaceDurableItems({ workspaceId })).toMatchObject({ items: [item] });
+      expect(
+        (await ledger.list(workspaceId)).find(({ taskId }) => taskId === task.taskId),
+      ).toMatchObject({
+        status: "awaiting_decision",
+        decisionRef: { requestId: item?.requestId },
+      });
+
+      ordinaryTurn.resolve();
+      await ws.waitForFinish(mainAgent.id, 5000);
+      const followupId = "rollout-followup";
+      await ws.sendMessage(mainAgent.id, rootedPrompt, {
+        messageId: followupId,
+        waitForDispatch: true,
+      });
+      const attribution = await client.callTool({
+        name: "assign_topic_attribution",
+        arguments: { sourceMessageIds: [followupId], targetTaskId: rootedTask.taskId },
+      });
+      expect(attribution.isError, JSON.stringify(attribution.content)).not.toBe(true);
+      expect(attribution.structuredContent).toMatchObject({
+        taskId: rootedTask.taskId,
+        rootMessageId: rootedTask.rootMessageId,
+      });
+      expect(await request({ ...input, title: "Use the wrong task" })).toMatchObject({
+        isError: true,
+      });
+      const rooted = await request({ ...input, taskId: rootedTask.taskId });
+      expect(rooted.isError, JSON.stringify(rooted.content)).not.toBe(true);
+      expect(rooted.structuredContent).toMatchObject({
+        item: {
+          taskId: rootedTask.taskId,
+          rootMessageId: rootedTask.rootMessageId,
+          source: { taskCreatedAt: rootedTask.createdAt },
+        },
+      });
+    } finally {
+      ordinaryTurn.resolve();
+      taskTurn.resolve();
+      await Promise.allSettled([ws.close(), main?.close()]);
+      await host.close();
+    }
+  },
+);
+
+function assignmentReceipt(prompt: string) {
+  const prefix = "For report_to_parent on this assignment, pass this dispatch argument exactly: ";
+  const suffix = ". Keep this receipt with this assignment if you report after the turn ends.";
+  const line = prompt.split("\n").find((candidate) => candidate.startsWith(prefix));
+  if (!line?.endsWith(suffix)) throw new Error("Expected a provider report receipt");
+  return parentReportDispatchSchema.parse(JSON.parse(line.slice(prefix.length, -suffix.length)));
+}
+
+test("old local task receipts require reassignment before and after daemon restart", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-legacy-report-"));
+  const cwd = join(root, "workspace");
+  const prompts: string[] = [];
+  const ordinaryPrompt = "Review dates without a task";
+  const oldPrompt = "Check the original migration window";
+  const newPrompt = "Reassign the original migration task";
+  const summary = "This assignment requires human approval.";
+  const task = { taskId: "original", title: "Original migration", status: "in_progress" } as const;
+  type Dispatch = ReturnType<typeof assignmentReceipt>;
+  type Host = Awaited<ReturnType<typeof createTestPaseoDaemon>>;
+
+  const start = () =>
+    createTestPaseoDaemon({
+      paseoHomeRoot: root,
+      staticDir: cwd,
+      cleanup: false,
+      agentClients: {
+        codex: createTestAgentClient("codex", {
+          onStartTurn: (prompt) => prompts.push(String(prompt)),
+        }),
+      },
+    });
+  const connectAgent = (host: Host, agentId: string) => {
+    const token = host.daemon.agentManager.getMcpAuthToken(agentId);
+    if (!token) throw new Error("Expected scoped Agent MCP credentials");
+    return connectMcp(host.port, agentId, token);
+  };
+  const connectWs = async (host: Host) => {
+    const ws = new DaemonClient({ url: `ws://127.0.0.1:${host.port}/ws` });
+    await ws.connect();
+    return ws;
+  };
+  const receiptFor = (marker: string) => {
+    const prompt = prompts.find((candidate) => candidate.includes(marker));
+    if (!prompt) throw new Error(`Expected the provider to receive ${marker}`);
+    return assignmentReceipt(prompt);
+  };
+  const expectParentPrompt = (text: string) =>
+    vi.waitFor(() => expect(prompts.some((prompt) => prompt.includes(text))).toBe(true), {
+      timeout: 5000,
+    });
+  const report = (client: Client, dispatch?: Dispatch) =>
+    client.callTool({
+      name: "report_to_parent",
+      arguments: {
+        status: "blocked",
+        blockerCategory: "redline",
+        summary,
+        ...(dispatch && { dispatch }),
+      },
+    });
+  const expectReassignment = async (client: Client, dispatch: Dispatch) => {
+    expect(await report(client, dispatch)).toMatchObject({
+      isError: true,
+      content: [
+        expect.objectContaining({
+          text: expect.stringMatching(/send_agent_prompt.*taskBinding.*new dispatch receipt/),
+        }),
+      ],
+    });
+  };
+  const assign = (main: Client, agentId: string, prompt: string) =>
+    main.callTool({ name: "send_agent_prompt", arguments: { agentId, prompt, taskBinding: task } });
+
+  try {
+    await mkdir(cwd);
+    const before = await start();
+    const clients: Array<Client | DaemonClient> = [];
+    const previous = await (async () => {
+      try {
+        const ws = await connectWs(before);
+        clients.push(ws);
+        const { workspace, mainAgent } = await ws.createWorkspace({
+          source: { kind: "directory", path: cwd },
+          title: "Legacy task reporting",
+          mainAgent: { config: { provider: "codex", cwd } },
+        });
+        if (!workspace || !mainAgent) throw new Error("Expected workspace with Main Control");
+        expect(workspace.topic).toBeUndefined();
+        const workspaceId = workspace.id;
+        const mainId = mainAgent.id;
+        await ws.sendMessage(mainId, "Prepare the old assignment.", { waitForDispatch: true });
+        await ws.waitForFinish(mainId, 5000);
+        const main = await connectAgent(before, mainId);
+        clients.push(main);
+        const created = await main.callTool({
+          name: "create_agent",
+          arguments: {
+            title: "Migration specialist",
+            provider: "codex/gpt-5.4",
+            initialPrompt: ordinaryPrompt,
+            parentReporting: "explicit",
+            notifyOnFinish: false,
+          },
+        });
+        expect(created.isError, JSON.stringify(created.content)).not.toBe(true);
+        const childId = created.structuredContent?.agentId;
+        if (typeof childId !== "string") throw new Error("Expected dispatched agent ID");
+        await ws.waitForFinish(childId, 5000);
+        const ordinary = receiptFor(ordinaryPrompt);
+        const child = await connectAgent(before, childId);
+        clients.push(child);
+
+        const ledger = new WorkspaceTaskLedgerStore(before.paseoHome);
+        const participant = { agentId: childId, boundBy: mainId };
+        const sibling = await ledger.upsert(
+          workspaceId,
+          {
+            taskId: "sibling",
+            title: "Sibling task for the same agent",
+            status: "in_progress",
+            leadAgentId: childId,
+            participants: [participant],
+          },
+          [taskEvent(childId, "dispatched", 0, "running", ordinary.messageId)],
+        );
+        const delivered = await child.callTool({
+          name: "report_to_parent",
+          arguments: {
+            status: "completed",
+            summary: "Ordinary report delivered",
+            dispatch: ordinary,
+          },
+        });
+        expect(delivered.structuredContent).toMatchObject({ success: true });
+        await expectParentPrompt("Ordinary report delivered");
+        await ws.waitForFinish(mainId, 5000);
+        expect(
+          (await ledger.readCommittedRecords(workspaceId))[0]?.localTaskDispatches,
+        ).toBeUndefined();
+
+        // Simulate the old writer that saved the task and dispatch events but no local binding.
+        const upsert = WorkspaceTaskLedgerStore.prototype.upsert;
+        const oldWriter = vi.spyOn(WorkspaceTaskLedgerStore.prototype, "upsert");
+        oldWriter.mockImplementation(
+          function (this: WorkspaceTaskLedgerStore, id, input, events, binding) {
+            return upsert.call(
+              this,
+              id,
+              input,
+              events,
+              input.taskId === task.taskId ? undefined : binding,
+            );
+          },
+        );
+        try {
+          expect((await assign(main, childId, oldPrompt)).structuredContent).toMatchObject({
+            taskId: task.taskId,
+            deliveryStatus: "dispatched",
+          });
+        } finally {
+          oldWriter.mockRestore();
+        }
+        const old = receiptFor(oldPrompt);
+        expect(
+          await before.daemon.agentManager.resolveLegacyParentReportDispatch(
+            childId,
+            mainId,
+            workspaceId,
+            old,
+          ),
+        ).toMatchObject({ dispatch: { identity: old, assignment: "task" } });
+        const original = (await ledger.readCommittedRecords(workspaceId)).find(
+          ({ taskId }) => taskId === task.taskId,
+        );
+        expect(original).toMatchObject({ taskId: task.taskId });
+        expect(original?.localTaskDispatches).toBeUndefined();
+        await expectReassignment(child, old);
+        await ws.waitForFinish(childId, 5000);
+        await before.daemon.agentManager.flush();
+
+        const ledgers = await ledger.readCommittedRecords(workspaceId);
+        const currentSibling = ledgers.find(({ taskId }) => taskId === sibling.taskId)!;
+        const originalEvent = original?.events?.find(({ kind }) => kind === "dispatched");
+        if (!originalEvent) throw new Error("Expected retained original dispatch event");
+        // Retention removed the original task. Its dispatch observation remains on the sibling.
+        const siblingEvents = (currentSibling.events ?? []).filter(
+          ({ id }) => id !== originalEvent.id,
+        );
+        await writeFile(
+          join(before.paseoHome, "tasks", `${workspaceId}.json`),
+          JSON.stringify([{ ...currentSibling, events: [...siblingEvents, originalEvent] }]),
+        );
+        await expectReassignment(child, old);
+        expect(await ledger.list(workspaceId)).toMatchObject([
+          { taskId: sibling.taskId, status: "in_progress" },
+        ]);
+        const [remaining] = await ledger.readCommittedRecords(workspaceId);
+        expect(remaining?.localTaskDispatches).toBeUndefined();
+        expect(remaining?.localTaskReports).toBeUndefined();
+        return { workspaceId, mainId, childId, old, siblingId: sibling.taskId };
+      } finally {
+        await Promise.allSettled(clients.map((client) => client.close()));
+        await before.close();
+      }
+    })();
+
+    const after = await start();
+    const afterClients: Array<Client | DaemonClient> = [];
+    try {
+      const ws = await connectWs(after);
+      afterClients.push(ws);
+      const { workspaceId, mainId, childId, old, siblingId } = previous;
+      const ledger = new WorkspaceTaskLedgerStore(after.paseoHome);
+      const child = await connectAgent(after, childId);
+      afterClients.push(child);
+      expect(
+        await after.daemon.agentManager.resolveLegacyParentReportDispatch(
+          childId,
+          mainId,
+          workspaceId,
+          old,
+        ),
+      ).toMatchObject({ hasDispatch: false });
+      await expectReassignment(child, old);
+      expect(await ws.listWorkspaceDurableItems({ workspaceId })).toMatchObject({ items: [] });
+      const generic = await child.callTool({
+        name: "report_to_parent",
+        arguments: { status: "completed", summary: "Ordinary report after restart" },
+      });
+      expect(generic.structuredContent).toMatchObject({ success: true });
+      await expectParentPrompt("Ordinary report after restart");
+      await ws.waitForFinish(mainId, 5000);
+      const main = await connectAgent(after, mainId);
+      afterClients.push(main);
+      const dispatched = await assign(main, childId, newPrompt);
+      expect(dispatched.structuredContent, JSON.stringify(dispatched.content)).toMatchObject({
+        deliveryStatus: "dispatched",
+        taskId: task.taskId,
+      });
+      const fresh = receiptFor(newPrompt);
+      await expectReassignment(child, { ...fresh, runToken: old.runToken });
+      expect(await ws.listWorkspaceDurableItems({ workspaceId })).toMatchObject({ items: [] });
+      const reported = await report(child, fresh);
+      expect(reported.structuredContent, JSON.stringify(reported.content)).toMatchObject({
+        success: true,
+        messageId: expect.any(String),
+      });
+      const reportId = reported.structuredContent?.messageId;
+      const binding = { messageId: fresh.messageId, agentId: childId, mainAgentId: mainId };
+      await vi.waitFor(async () => {
+        const records = await ledger.list(workspaceId);
+        const original = records.find(({ taskId }) => taskId === task.taskId);
+        expect(original).toMatchObject({
+          status: "awaiting_decision",
+          blockingQuestion: summary,
+          localTaskDispatches: [binding],
+          localTaskReports: [{ ...binding, reportId }],
+          decisionRef: { requestId: expect.any(String) },
+        });
+        expect(await ws.listWorkspaceDurableItems({ workspaceId })).toMatchObject({
+          items: [
+            {
+              taskId: task.taskId,
+              requestId: original?.decisionRef?.requestId,
+              status: "pending",
+              source: {
+                type: "task_report",
+                protection: "human",
+                taskCreatedAt: original?.createdAt,
+              },
+            },
+          ],
+        });
+        const sibling = records.find(({ taskId }) => taskId === siblingId);
+        expect(sibling).toMatchObject({ status: "in_progress" });
+        expect(sibling?.localTaskDispatches).toBeUndefined();
+        expect(sibling?.localTaskReports).toBeUndefined();
+      });
+    } finally {
+      await Promise.allSettled(afterClients.map((client) => client.close()));
+      await after.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);
 
 test("two connected clients can decide a persisted item once without restoring its workspace", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "paseo-durable-wire-"));

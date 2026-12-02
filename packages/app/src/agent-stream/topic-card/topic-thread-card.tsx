@@ -20,8 +20,9 @@ import type { ComposerAttachment } from "@/attachments/types";
 import { createQuoteAttachment, type QuoteComposerAttachment } from "@/attachments/quote";
 import { QuoteTopicProvider, type ComposerQuote } from "@/assistant-selection-copy/composer-quote";
 import {
-  canDecideDurableItemInTopic,
   classifyTopicCardReplies,
+  isNonCurrentTaskDecision,
+  selectTopicDecisionPrompts,
   type RequiredReportReply,
   type TopicRetryCandidate,
 } from "./model";
@@ -75,13 +76,7 @@ import { formatTodoDueTimestamp, isTodoOverdue } from "@/todos/model";
 import { useDisclosureHold } from "../disclosure";
 import { extractSubagentPreviewText } from "../reply-quote";
 import { HoverEnvelope } from "./hover-envelope";
-import type {
-  TopicBlockingPrompt,
-  TopicLifecycleStatus,
-  TopicRedirectTarget,
-  TopicReplyItem,
-  TopicUnit,
-} from "./model";
+import type { TopicLifecycleStatus, TopicRedirectTarget, TopicReplyItem, TopicUnit } from "./model";
 import { TopicConflictBanner } from "./topic-conflict-banner";
 import {
   TopicDecisionSlot,
@@ -707,54 +702,12 @@ export interface TopicThreadCardProps {
   onEditTodo?: (todo: WorkspaceTodoItem, topic: TopicUnit) => void;
 }
 
-function findConfirmedAcceptance(topic: TopicUnit, control?: TopicControlView) {
-  if (!control || control.acceptance.state !== "awaiting_acceptance") return;
-  const { acceptance, scope } = control;
-  return topic.linkedDurableItems.find(
-    (item) =>
-      item.kind === "acceptance" &&
-      item.status === "pending" &&
-      item.workspaceId === scope.workspaceId &&
-      item.requestId === acceptance.decisionItemId &&
-      item.revision === acceptance.decisionRevision &&
-      item.sourceAgentId === acceptance.delivery.targetAgentId &&
-      item.sourceTurnId === acceptance.delivery.turnId,
-  );
-}
-
 export function selectDecisionPrompts(
   topic: TopicUnit,
   controlEnabled: boolean,
   control?: TopicControlView,
 ) {
-  const prompt = topic.activeBlockingPrompt;
-  const currentAcceptance = controlEnabled ? findConfirmedAcceptance(topic, control) : undefined;
-  const hasLegacyAcceptancePrompt =
-    prompt?.kind === "durable_item" && prompt.item.kind === "acceptance";
-  const preferred = prompt?.kind === "durable_item" ? prompt.item.requestId : undefined;
-  const prompts: TopicBlockingPrompt[] = [];
-  if (prompt && !(controlEnabled && hasLegacyAcceptancePrompt)) prompts.push(prompt);
-  for (const item of topic.linkedDurableItems) {
-    if (item.status !== "pending" || item.requestId === preferred) continue;
-    if (controlEnabled && item.kind === "acceptance") continue;
-    prompts.push({
-      kind: "durable_item",
-      item,
-      canDecideInTopic: canDecideDurableItemInTopic(item, topic.taskId),
-    });
-  }
-  if (currentAcceptance) {
-    prompts.push({
-      kind: "durable_item",
-      item: currentAcceptance,
-      canDecideInTopic: canDecideDurableItemInTopic(currentAcceptance, topic.taskId),
-    });
-  }
-  const unconfirmedAcceptance =
-    controlEnabled &&
-    !currentAcceptance &&
-    (hasLegacyAcceptancePrompt || control?.acceptance.state === "awaiting_acceptance");
-  return { prompts, unconfirmedAcceptance };
+  return selectTopicDecisionPrompts(topic, controlEnabled, control);
 }
 
 const TopicCardDecision = memo(function TopicCardDecision({
@@ -808,24 +761,28 @@ const TopicCardDecision = memo(function TopicCardDecision({
           {t("topicWorkbench.control.acceptanceUnconfirmed")}
         </Text>
       ) : null}
-      {prompts.map((prompt) => (
-        <TopicDecisionSlot
-          key={prompt.kind === "durable_item" ? `durable:${prompt.item.requestId}` : "blocking"}
-          agentKey={agentKey}
-          serverId={serverId}
-          workspaceId={workspaceId}
-          topic={topic}
-          prompt={prompt}
-          readOnly={!mayWrite}
-          supportsButlerV1={supportsButlerV1}
-          durableItemsOnline={durableItemsOnline}
-          durableItemsConfirmed={durableItemsConfirmed}
-          hasPendingDurableDecision={supportsButlerV1 && Boolean(decisionIntent)}
-          onRefreshDurableItems={onRefreshDurableItems}
-          onSubmitDecision={onSubmitTopicDecision}
-          onActivateCompactDecision={onActivateCompactDecision}
-        />
-      ))}
+      {prompts.map((prompt) => {
+        const nonCurrentTaskDecision =
+          prompt.kind === "durable_item" && isNonCurrentTaskDecision(prompt.item, topic.task);
+        return (
+          <TopicDecisionSlot
+            key={prompt.kind === "durable_item" ? `durable:${prompt.item.requestId}` : "blocking"}
+            agentKey={agentKey}
+            serverId={serverId}
+            workspaceId={workspaceId}
+            topic={topic}
+            prompt={prompt}
+            readOnly={!mayWrite || nonCurrentTaskDecision}
+            supportsButlerV1={supportsButlerV1}
+            durableItemsOnline={durableItemsOnline}
+            durableItemsConfirmed={durableItemsConfirmed}
+            hasPendingDurableDecision={supportsButlerV1 && Boolean(decisionIntent)}
+            onRefreshDurableItems={onRefreshDurableItems}
+            onSubmitDecision={nonCurrentTaskDecision ? undefined : onSubmitTopicDecision}
+            onActivateCompactDecision={onActivateCompactDecision}
+          />
+        );
+      })}
     </>
   );
 });

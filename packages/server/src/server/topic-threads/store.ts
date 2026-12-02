@@ -104,6 +104,13 @@ const storedDecisionSchema = z.object({
   rootMessageId: z.string().optional(),
   blockingQuestion: z.string().optional(),
   blockingQuestionGeneration: z.uuid().nullable().optional(),
+  taskDecisionRequestId: z.string().optional(),
+  legacyDecision: z
+    .object({
+      durableItemRequestId: z.string(),
+      expectedRevision: z.number().int().nonnegative(),
+    })
+    .optional(),
   durableItem: WorkspaceDurableItemSchema.optional(),
   task: WorkspaceTaskSummarySchema.optional(),
   followupSuperseded: z.boolean().optional(),
@@ -112,8 +119,12 @@ export type StoredTopicDecision = z.infer<typeof storedDecisionSchema>;
 type TopicDecisionProgress = Pick<
   StoredTopicDecision,
   "durableItem" | "task" | "followupSuperseded"
+> &
+  Partial<Pick<StoredTopicDecision, "desiredStatus">>;
+type NewTopicDecision = Omit<
+  StoredTopicDecision,
+  "operationId" | "durableItem" | "task" | "followupSuperseded"
 >;
-type NewTopicDecision = Omit<StoredTopicDecision, "operationId" | keyof TopicDecisionProgress>;
 export type TopicAgentReply = Pick<TopicThreadEntry, "text" | "sourceMessageId" | "authorTitle">;
 
 export function isOriginalDecisionTask(record: StoredTopicDecision, task: WorkspaceTask) {
@@ -135,11 +146,15 @@ export function canDeliverDurableDecision(
     current.status === record.desiredStatus &&
     current.status !== "canceled" &&
     current.status !== "deferred" &&
-    current.blockingQuestion === undefined &&
-    (current.blockingQuestionGeneration === record.operationId ||
-      // Older decisions did not write a generation when clearing the question.
-      (record.blockingQuestionGeneration === undefined &&
-        current.blockingQuestionGeneration === undefined))
+    (record.taskDecisionRequestId && record.taskDecisionRequestId !== record.durableItem?.requestId
+      ? current.decisionRef?.requestId === record.taskDecisionRequestId
+      : !current.decisionRef &&
+        current.blockingQuestion === undefined &&
+        (current.blockingQuestionGeneration === record.operationId ||
+          // Older decisions did not write a generation when clearing the question.
+          (record.taskDecisionRequestId === undefined &&
+            record.blockingQuestionGeneration === undefined &&
+            current.blockingQuestionGeneration === undefined)))
   );
 }
 

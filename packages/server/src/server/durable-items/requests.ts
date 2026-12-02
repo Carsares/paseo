@@ -61,6 +61,7 @@ export async function handleDurableItemRequest(
   const { type, requestId, ...input } = request;
   if (type === "workspace.durable_item.list.request") {
     try {
+      if (input.workspaceId) await context.store.prepareTaskDecisions(input.workspaceId);
       const page = await context.store.list({ ...input, serverId: context.serverId });
       return {
         type: "workspace.durable_item.list.response",

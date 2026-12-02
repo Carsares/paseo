@@ -80,16 +80,66 @@ export function groupWorkspacePermissions(
   return groups;
 }
 
+export function getTaskDecisionRequestId(
+  task: Pick<WorkspaceTaskSummary, "decisionRef"> | null | undefined,
+): string | undefined {
+  const requestId = task?.decisionRef?.requestId?.trim();
+  return requestId ? requestId : undefined;
+}
+
+export function matchesMigratedLegacyTaskQuestion(
+  item: Pick<WorkspaceDurableItem, "taskId" | "source">,
+  task:
+    | (Pick<WorkspaceTaskSummary, "taskId" | "createdAt" | "decisionRef"> &
+        Partial<Pick<WorkspaceTaskSummary, "blockingQuestionGeneration">>)
+    | null
+    | undefined,
+): boolean {
+  if (!task || getTaskDecisionRequestId(task)) return false;
+  const generation = task.blockingQuestionGeneration?.trim();
+  return Boolean(
+    generation &&
+    item.source?.type === "legacy_task_question" &&
+    item.taskId === task.taskId &&
+    item.source.taskCreatedAt === task.createdAt &&
+    item.source.token === generation,
+  );
+}
+
+function hasMigratedLegacyTaskQuestion(
+  task: WorkspaceTaskSummary,
+  durableItems: readonly WorkspaceDurableItem[] | undefined,
+  workspaceId: string | undefined,
+): boolean {
+  if (
+    !durableItems?.length ||
+    getTaskDecisionRequestId(task) ||
+    !task.blockingQuestionGeneration?.trim()
+  ) {
+    return false;
+  }
+  return durableItems.some(
+    (item) =>
+      (workspaceId === undefined || item.workspaceId === workspaceId) &&
+      matchesMigratedLegacyTaskQuestion(item, task),
+  );
+}
+
 export function isOpenWorkspaceTask(task: WorkspaceTaskSummary): boolean {
   return task.status !== "completed" && task.status !== "deferred" && task.status !== "canceled";
 }
 
-export function isBlockingWorkspaceTask(task: WorkspaceTaskSummary): boolean {
-  const requiresInput =
-    task.status === "awaiting_decision" ||
-    Boolean(task.blockingQuestion?.trim()) ||
-    task.verificationState === "blocked";
-  return isOpenWorkspaceTask(task) && requiresInput;
+export function isBlockingWorkspaceTask(
+  task: WorkspaceTaskSummary,
+  durableItems?: readonly WorkspaceDurableItem[],
+  workspaceId?: string,
+): boolean {
+  if (!isOpenWorkspaceTask(task)) return false;
+  if (task.verificationState === "blocked") return true;
+  if (getTaskDecisionRequestId(task)) return false;
+  if (hasMigratedLegacyTaskQuestion(task, durableItems, workspaceId)) return false;
+  // COMPAT(taskDecisionRef): added in v0.20.0, remove after 2027-06-01 once daemon floor emits decisionRef on tasks.
+  return task.status === "awaiting_decision" || Boolean(task.blockingQuestion?.trim());
 }
 
 interface BlockerSources extends WorkspaceBlockerScope {
@@ -123,6 +173,10 @@ function addPermissionBlockers(
   }
 }
 
+export function canDismissDurableItem(item: WorkspaceDurableItem): boolean {
+  return item.kind !== "authorization" && item.source?.protection !== "human";
+}
+
 export function isBulkDismissEligibleDurableItem(
   item: WorkspaceDurableItem,
   workspaceId: string,
@@ -133,6 +187,8 @@ export function isBulkDismissEligibleDurableItem(
     item.status === "pending" &&
     item.kind === "decision" &&
     item.bulkDismissEligible === true &&
+    canDismissDurableItem(item) &&
+    (item.source === undefined || item.source.protection === "internal") &&
     Number.isInteger(item.revision) &&
     item.revision >= 0
   );
@@ -227,14 +283,15 @@ export function isBulkDismissSnapshotItemCurrent(
 function addDecisionBlockers(
   blockers: Map<string, WorkspaceBlocker>,
   { serverId, workspaceId, workspaceLabel, agentLabel, durableItems }: BlockerSources,
-): void {
+): readonly WorkspaceDurableItem[] {
   const latestItems = new Map<string, WorkspaceDurableItem>();
   for (const item of durableItems ?? []) {
     if (item.workspaceId !== workspaceId || !item.requestId) continue;
     const previous = latestItems.get(item.requestId);
     if (!previous || previous.revision <= item.revision) latestItems.set(item.requestId, item);
   }
-  for (const item of latestItems.values()) {
+  const latest = [...latestItems.values()];
+  for (const item of latest) {
     if (item.status !== "pending") continue;
     const id = JSON.stringify([serverId, workspaceId, "decision", item.requestId]);
     const agentId = item.sourceAgentId || null;
@@ -243,7 +300,7 @@ function addDecisionBlockers(
       id,
       kind: "decision",
       decisionKind: item.kind,
-      ...(item.kind !== "authorization"
+      ...(canDismissDurableItem(item)
         ? { disposition: { kind: "dismiss", expectedRevision: item.revision } }
         : {}),
       ...(bulkDismissEligible ? { bulkDismissEligible: true } : {}),
@@ -259,11 +316,26 @@ function addDecisionBlockers(
       },
     });
   }
+  return latest;
+}
+
+function taskBlockerSummary(
+  task: WorkspaceTaskSummary,
+  latestDurableItems: readonly WorkspaceDurableItem[],
+  workspaceId: string,
+): string | null {
+  const decisionOwned =
+    Boolean(getTaskDecisionRequestId(task)) ||
+    hasMigratedLegacyTaskQuestion(task, latestDurableItems, workspaceId);
+  return decisionOwned
+    ? task.handoffSummary?.trim() || null
+    : task.blockingQuestion?.trim() || task.handoffSummary?.trim() || null;
 }
 
 function addTaskBlockers(
   blockers: Map<string, WorkspaceBlocker>,
   { serverId, workspaceId, workspaceLabel, agentLabel, tasks }: BlockerSources,
+  latestDurableItems: readonly WorkspaceDurableItem[],
 ): void {
   const latestTasks = new Map<string, WorkspaceTaskSummary>();
   for (const task of tasks ?? []) {
@@ -273,7 +345,7 @@ function addTaskBlockers(
     }
   }
   for (const task of latestTasks.values()) {
-    if (!isBlockingWorkspaceTask(task)) continue;
+    if (!isBlockingWorkspaceTask(task, latestDurableItems, workspaceId)) continue;
     const id = JSON.stringify([serverId, workspaceId, "task", task.taskId]);
     const leadIsLocal = !task.leadServerId || task.leadServerId === serverId;
     const agentId = leadIsLocal ? (task.leadAgentId ?? null) : null;
@@ -283,7 +355,7 @@ function addTaskBlockers(
       title: task.title,
       source: (agentId && (agentLabel(agentId) || agentId)) || workspaceLabel,
       timestamp: sourceTime(task.updatedAt),
-      summary: task.blockingQuestion?.trim() || task.handoffSummary?.trim() || null,
+      summary: taskBlockerSummary(task, latestDurableItems, workspaceId),
       disposition: { kind: "task", expectedUpdatedAt: task.updatedAt },
       target: { kind: "task", taskId: task.taskId, agentId },
     });
@@ -293,8 +365,8 @@ function addTaskBlockers(
 export function buildWorkspaceBlockers(input: BlockerSources): readonly WorkspaceBlocker[] {
   const blockers = new Map<string, WorkspaceBlocker>();
   addPermissionBlockers(blockers, input);
-  addDecisionBlockers(blockers, input);
-  addTaskBlockers(blockers, input);
+  const latestDurableItems = addDecisionBlockers(blockers, input);
+  addTaskBlockers(blockers, input, latestDurableItems);
   if (blockers.size === 0) return EMPTY_WORKSPACE_BLOCKERS;
   return [...blockers.values()].sort((left, right) => {
     const leftTime = left.timestamp ? Date.parse(left.timestamp) : -Infinity;

@@ -22,6 +22,7 @@ const recordsSchema = z.array(
     suppressFinished: z.boolean().optional(),
     supersedesFinished: z.array(z.string()).optional(),
     reportTurnId: z.string().optional(),
+    localReportSource: z.literal("unverified_task_labels").optional(),
     taskId: z.string().min(1).optional(),
     rootMessageId: z.string().min(1).optional(),
   }),

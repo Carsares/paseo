@@ -17,7 +17,10 @@ import type { WorkspaceNavigationOwner } from "@/stores/navigation-active-worksp
 import { useSessionStore } from "@/stores/session-store";
 import { confirmDialog } from "@/utils/confirm-dialog";
 import {
+  buildWorkspaceBlockers,
+  canDismissDurableItem,
   createBulkDismissSnapshot,
+  findLatestWorkspaceDurableItem,
   groupWorkspacePermissions,
   isBlockingWorkspaceTask,
   isBulkDismissSnapshotItemCurrent,
@@ -422,11 +425,12 @@ function taskWrite(
   const isCurrentVersion = () => {
     const state = cache.getQueryState<WorkspaceTaskSummary[]>(queryKey);
     const current = state?.data?.find((task) => task.taskId === taskId);
+    const durableItems = cache.getQueryData<WorkspaceDurableItem[]>(durableItemsQueryKey(serverId));
     return (
       !state?.isInvalidated &&
       !!current &&
       current.updatedAt === expectedUpdatedAt &&
-      isBlockingWorkspaceTask(current)
+      isBlockingWorkspaceTask(current, durableItems, workspaceId)
     );
   };
   return {
@@ -469,13 +473,11 @@ function decisionWrite(
   const queryKey = durableItemsQueryKey(serverId);
   const isCurrentVersion = () => {
     const state = cache.getQueryState<WorkspaceDurableItem[]>(queryKey);
-    const current = state?.data?.find(
-      (item) => item.workspaceId === workspaceId && item.requestId === requestId,
-    );
+    const current = findLatestWorkspaceDurableItem(state?.data, workspaceId, requestId);
     return (
       !state?.isInvalidated &&
       current?.status === "pending" &&
-      current.kind !== "authorization" &&
+      canDismissDurableItem(current) &&
       current.revision === expectedRevision
     );
   };
@@ -893,14 +895,6 @@ function hasRemainingWorkspaceBlockers(
   const durableItems = cache.getQueryData<WorkspaceDurableItem[]>(
     durableItemsQueryKey(scope.serverId),
   );
-  if (
-    durableItems?.some(
-      (item) => item.workspaceId === scope.workspaceId && item.status === "pending",
-    )
-  ) {
-    return true;
-  }
-
   const tasks = cache.getQueryData<WorkspaceTaskSummary[]>(
     workspaceTasksQueryKey(
       scope.serverId,
@@ -909,10 +903,6 @@ function hasRemainingWorkspaceBlockers(
       source.connectionEpoch,
     ),
   );
-  if (tasks?.some((task) => isBlockingWorkspaceTask(task))) {
-    return true;
-  }
-
   const session = useSessionStore.getState().sessions[scope.serverId];
   const permissions = groupWorkspacePermissions([
     {
@@ -921,8 +911,17 @@ function hasRemainingWorkspaceBlockers(
       agents: session?.agents,
       agentDetails: session?.agentDetails,
     },
-  ]);
-  return (permissions.get(workspaceBlockerScopeKey(scope))?.length ?? 0) > 0;
+  ]).get(workspaceBlockerScopeKey(scope));
+  return (
+    buildWorkspaceBlockers({
+      ...scope,
+      workspaceLabel: scope.workspaceId,
+      permissions,
+      durableItems,
+      tasks,
+      agentLabel: () => undefined,
+    }).length > 0
+  );
 }
 
 function appendRemainingNotAttempted(

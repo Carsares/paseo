@@ -1511,3 +1511,327 @@ it("keeps a single-item unconfirmed disconnect result visible once after a live 
   ]);
   expect(requests()).toHaveLength(1);
 });
+
+it("deduplicates dual task and durable projections by decisionRef.requestId in a topicless workspace without resurrecting stale tasks", async () => {
+  const projectedTask: WorkspaceTaskSummary = {
+    ...task,
+    blockingQuestion: "Choose a migration window?",
+    blockingQuestionGeneration: "11111111-1111-4111-8111-111111111111",
+    decisionRef: { requestId: item.requestId },
+  };
+  const { wire, listDurable } = await setup({
+    initialTask: [projectedTask],
+    initialItems: [item],
+  });
+
+  const headerTrigger = page.getByTestId("workspace-blocker-trigger-header");
+  await expect.element(headerTrigger).toBeVisible();
+  await expect.element(headerTrigger).toHaveTextContent("1");
+
+  // Header menu shows only the durable decision and no duplicate task defer/cancel actions.
+  await act(async () => headerTrigger.click());
+  await expect.element(page.getByTestId(decisionAction)).toBeVisible();
+  await expect.element(page.getByTestId(taskAction)).not.toBeInTheDocument();
+  await expect.element(page.getByTestId(cancelAction)).not.toBeInTheDocument();
+  await act(async () => headerTrigger.click());
+
+  // Because deduplicated total === 1, sidebar trigger still jumps straight to the decision detail.
+  await act(async () => page.getByTestId("workspace-blocker-trigger-sidebar").click());
+  const detail = page.getByTestId("workspace-blocker-target");
+  await expect.element(detail).toBeVisible();
+  await expect
+    .poll(() =>
+      wire
+        .requests("workspace.durable_item.list.request")
+        .some((request) => request.workspaceId === workspaceId),
+    )
+    .toBe(true);
+  await listDurable([item]);
+  await expect.element(detail.getByTestId("durable-item-card")).toBeVisible();
+
+  // Marking the durable decision decided clears all badges even while the stale task projection
+  // remains in cache and is re-pushed.
+  await act(async () => {
+    wire.deliver({
+      type: "workspace.durable_item.updated",
+      payload: {
+        workspaceId,
+        item: {
+          ...item,
+          status: "decided",
+          decision: "approve",
+          decidedAt: later,
+          revision: item.revision + 1,
+        },
+      },
+    });
+    wire.deliver({
+      type: "workspace.tasks.updated",
+      payload: { workspaceId, tasks: [projectedTask] },
+    });
+  });
+
+  await expect.element(headerTrigger).not.toBeInTheDocument();
+  await expect
+    .element(page.getByTestId("workspace-blocker-trigger-sidebar"))
+    .not.toBeInTheDocument();
+});
+
+it("keeps verification-blocked tasks actionable alongside decisionRef and prevents human-protected items from bulk dismissal", async () => {
+  const humanProtected: WorkspaceDurableItem = {
+    ...makeEligibleDecision("human-protected", "Approve production cutover", 4, later),
+    source: {
+      type: "task_report",
+      serverId,
+      token: "report-human-1",
+      taskCreatedAt: timestamp,
+      protection: "human",
+    },
+  };
+  const internalEligible: WorkspaceDurableItem = {
+    ...makeEligibleDecision("internal-eligible", "Clean up superseded check", 2, timestamp),
+    source: {
+      type: "task_report",
+      serverId,
+      token: "report-internal-1",
+      taskCreatedAt: timestamp,
+      protection: "internal",
+    },
+  };
+  const verificationBlockedTask: WorkspaceTaskSummary = {
+    ...task,
+    taskId: "verify-blocked",
+    title: "Release verification",
+    status: "awaiting_decision",
+    blockingQuestion: "Approve production cutover?",
+    handoffSummary: "Staging smoke verification blocked",
+    verificationState: "blocked",
+    decisionRef: { requestId: humanProtected.requestId },
+  };
+  const linkedInternalTask: WorkspaceTaskSummary = {
+    ...task,
+    taskId: "internal-task",
+    title: "Superseded check task",
+    status: "awaiting_decision",
+    blockingQuestion: "Clean up superseded check?",
+    decisionRef: { requestId: internalEligible.requestId },
+  };
+  const verifyDeferAction =
+    "workspace-blocker-defer-" +
+    JSON.stringify([serverId, workspaceId, "task", verificationBlockedTask.taskId]);
+  const verifyCancelAction =
+    "workspace-blocker-cancel-" +
+    JSON.stringify([serverId, workspaceId, "task", verificationBlockedTask.taskId]);
+
+  const { wire } = await setup({
+    initialTask: [verificationBlockedTask, linkedInternalTask],
+    initialItems: [humanProtected, internalEligible],
+  });
+
+  // Count is 3 (2 durable decisions + 1 independently verification-blocked task), not 4.
+  const headerTrigger = page.getByTestId("workspace-blocker-trigger-header");
+  await expect.element(headerTrigger).toHaveTextContent("3");
+  await act(async () => headerTrigger.click());
+  await expect.element(page.getByTestId(verifyDeferAction)).toBeVisible();
+  await expect.element(page.getByTestId(verifyCancelAction)).toBeVisible();
+  // Human-protected item must not expose single-item dismiss, while internal item keeps it.
+  await expect
+    .element(
+      page.getByTestId(`workspace-blocker-dismiss-${decisionBlockerId(humanProtected.requestId)}`),
+    )
+    .not.toBeInTheDocument();
+  await expect
+    .element(
+      page.getByTestId(
+        `workspace-blocker-dismiss-${decisionBlockerId(internalEligible.requestId)}`,
+      ),
+    )
+    .toBeVisible();
+
+  // Bulk dismiss only exposes the internal item; human-protected item stays ineligible.
+  await act(async () => page.getByTestId("workspace-blocker-bulk-enter").click());
+  expect(document.querySelectorAll('[data-testid^="workspace-blocker-bulk-option-"]')).toHaveLength(
+    1,
+  );
+  await expect
+    .element(
+      page.getByTestId(
+        `workspace-blocker-bulk-option-${decisionBlockerId(internalEligible.requestId)}`,
+      ),
+    )
+    .toBeVisible();
+  await expect
+    .element(page.getByTestId("workspace-blocker-bulk-ineligible"))
+    .toHaveTextContent(humanProtected.title);
+
+  // Confirming bulk dismiss only sends bulk:true for the internal item.
+  await act(async () => page.getByTestId("workspace-blocker-bulk-select-all").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-preview").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-confirm").click());
+
+  const requests = () => wire.requests("workspace.durable_item.dismiss.request");
+  await expect.poll(() => requests().length).toBe(1);
+  expect(requests()[0]).toMatchObject({
+    workspaceId,
+    durableItemRequestId: internalEligible.requestId,
+    expectedRevision: internalEligible.revision,
+    bulk: true,
+  });
+
+  await act(async () =>
+    wire.deliver({
+      type: "workspace.durable_item.dismiss.response",
+      payload: {
+        ...requests()[0],
+        item: {
+          ...internalEligible,
+          status: "expired",
+          revision: 3,
+          expiredAt: later,
+          resolutionReason: "dismissed",
+        },
+        error: null,
+      },
+    }),
+  );
+
+  // After dismissing internalEligible, linkedInternalTask does not resurrect; count drops to 2.
+  await expect.element(headerTrigger).toHaveTextContent("2");
+  expect(requests()).toHaveLength(1);
+});
+
+it("hands off bulk completion toast when dismissing the last durable item while its decisionRef task stays stale in cache", async () => {
+  const onlyEligible: WorkspaceDurableItem = {
+    ...makeEligibleDecision("last-linked", "Retire stale task decision", 4, later),
+    source: {
+      type: "task_report",
+      serverId,
+      token: "report-last-linked",
+      taskCreatedAt: timestamp,
+      protection: "internal",
+    },
+  };
+  const staleLinkedTask: WorkspaceTaskSummary = {
+    ...task,
+    taskId: "stale-linked-task",
+    status: "awaiting_decision",
+    blockingQuestion: "Retire stale task decision?",
+    decisionRef: { requestId: onlyEligible.requestId },
+  };
+
+  const { wire } = await setup({
+    initialTask: [staleLinkedTask],
+    initialItems: [onlyEligible],
+  });
+
+  const headerTrigger = page.getByTestId("workspace-blocker-trigger-header");
+  await expect.element(headerTrigger).toHaveTextContent("1");
+  await act(async () => headerTrigger.click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-enter").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-select-all").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-preview").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-confirm").click());
+
+  const requests = () => wire.requests("workspace.durable_item.dismiss.request");
+  await expect.poll(() => requests().length).toBe(1);
+  await act(async () =>
+    wire.deliver({
+      type: "workspace.durable_item.dismiss.response",
+      payload: {
+        ...requests()[0],
+        item: {
+          ...onlyEligible,
+          status: "expired",
+          revision: 5,
+          expiredAt: later,
+          resolutionReason: "dismissed",
+        },
+        error: null,
+      },
+    }),
+  );
+
+  await expect.element(headerTrigger).not.toBeInTheDocument();
+  await expect
+    .element(page.getByTestId("workspace-blocker-trigger-sidebar"))
+    .not.toBeInTheDocument();
+  await expect.element(page.getByTestId("workspace-blocker-bulk-result-toast")).toBeVisible();
+  await expect
+    .element(page.getByTestId("workspace-blocker-bulk-result-toast"))
+    .toHaveTextContent("Marked 1 pending decisions obsolete");
+});
+
+it("opens older pending human-protected generation A by requestId in workspace decision detail without dismiss actions when B is current", async () => {
+  const olderGenerationA: WorkspaceDurableItem = {
+    ...item,
+    requestId: "req-gen-a",
+    title: "Approve generation A",
+    revision: 0,
+    createdAt: timestamp,
+    source: {
+      type: "legacy_task_question",
+      serverId,
+      token: "gen-a",
+      taskCreatedAt: timestamp,
+      protection: "human",
+    },
+  };
+  const currentGenerationB: WorkspaceDurableItem = {
+    ...item,
+    requestId: "req-gen-b",
+    title: "Approve generation B",
+    revision: 0,
+    createdAt: later,
+    source: {
+      type: "legacy_task_question",
+      serverId,
+      token: "gen-b",
+      taskCreatedAt: timestamp,
+      protection: "human",
+    },
+  };
+  const currentTask: WorkspaceTaskSummary = {
+    ...task,
+    blockingQuestion: "Approve generation B?",
+    decisionRef: { requestId: currentGenerationB.requestId },
+  };
+
+  const { wire, listDurable } = await setup({
+    initialTask: [currentTask],
+    initialItems: [olderGenerationA, currentGenerationB],
+  });
+
+  // Deduplicated count is 2 (A and B), not 3; neither human-protected item offers dismiss or bulk dismiss.
+  const headerTrigger = page.getByTestId("workspace-blocker-trigger-header");
+  await expect.element(headerTrigger).toHaveTextContent("2");
+  await act(async () => headerTrigger.click());
+  expect(document.querySelectorAll('[data-testid^="workspace-blocker-dismiss-"]')).toHaveLength(0);
+  await expect.element(page.getByTestId("workspace-blocker-bulk-enter")).not.toBeInTheDocument();
+
+  // Clicking older generation A opens the existing workspace decision detail by A's requestId
+  // with its normal decision card and no dismiss button.
+  await act(async () =>
+    page
+      .getByTestId(`workspace-blocker-item-${decisionBlockerId(olderGenerationA.requestId)}`)
+      .click(),
+  );
+  const detail = page.getByTestId("workspace-blocker-target");
+  await expect.element(detail).toBeVisible();
+  await expect
+    .poll(() =>
+      wire
+        .requests("workspace.durable_item.list.request")
+        .some((request) => request.workspaceId === workspaceId),
+    )
+    .toBe(true);
+  await listDurable([olderGenerationA, currentGenerationB]);
+  await expect.element(detail.getByTestId("durable-item-card")).toBeVisible();
+  await expect.element(detail).toHaveTextContent(olderGenerationA.title);
+  await expect
+    .element(
+      detail.getByTestId(
+        `workspace-blocker-dismiss-${decisionBlockerId(olderGenerationA.requestId)}`,
+      ),
+    )
+    .not.toBeInTheDocument();
+});

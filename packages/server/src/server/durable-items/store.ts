@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -48,6 +49,8 @@ const StoreFileSchema = z.object({
       topicDecisionOperationId: z.string().min(1).optional(),
       replacesRequestId: z.string().min(1).optional(),
       dismissedInBulk: z.boolean().optional(),
+      previousTaskUpdatedAt: z.iso.datetime().optional(),
+      topicTaskCompletionAllowed: z.boolean().optional(),
     }),
   ),
 });
@@ -65,7 +68,8 @@ interface StoreOptions {
   getSourceAgent(id: string): Promise<StoredAgentRecord | null>;
   proveHistoricalBlocker?(item: WorkspaceDurableItem): Promise<boolean>;
   logger?: Pick<Logger, "warn">;
-  taskLedger?: Pick<WorkspaceTaskLedgerStore, "readCommitted">;
+  taskLedger?: Pick<WorkspaceTaskLedgerStore, "readCommittedRecords"> &
+    Partial<Pick<WorkspaceTaskLedgerStore, "list">>;
   now?: () => number;
 }
 
@@ -86,6 +90,16 @@ interface AcceptanceHandling {
 type ListInput = z.input<typeof ListInputSchema> & { serverId: string };
 type DecideInput = z.input<typeof DecideInputSchema> & { serverId: string };
 type DurableItemChangeListener = (item: WorkspaceDurableItem) => void;
+type TaskDecisionSource = NonNullable<WorkspaceDurableItem["source"]>;
+type CreateTaskDecision = Pick<
+  z.input<typeof CreateInputSchema>,
+  "workspaceId" | "sourceAgentId" | "sourceTurnId" | "summary" | "topicKey" | "rootMessageId"
+> & {
+  title?: string;
+  evidence?: readonly DurableEvidenceTarget[];
+  source: TaskDecisionSource;
+  task: Pick<WorkspaceTask, "taskId" | "createdAt" | "updatedAt" | "decisionRef">;
+};
 
 export class DurableItemConflictError extends Error {
   constructor(readonly item: WorkspaceDurableItem) {
@@ -110,20 +124,49 @@ function boundTaskId(item: WorkspaceDurableItem): string | undefined {
   return item.taskId ?? (item.topicKey?.startsWith("task:") ? item.topicKey.slice(5) : undefined);
 }
 
+export function isDecisionForTask(
+  item: WorkspaceDurableItem,
+  task: Pick<WorkspaceTask, "taskId" | "createdAt">,
+): boolean {
+  return item.taskId === task.taskId && item.source?.taskCreatedAt === task.createdAt;
+}
+
+function taskDecisionId(input: CreateTaskDecision): string {
+  const { workspaceId, task, source, sourceAgentId } = input;
+  const hash = createHash("sha256")
+    .update(
+      JSON.stringify([
+        workspaceId,
+        task.taskId,
+        task.createdAt,
+        source.type,
+        source.serverId,
+        sourceAgentId,
+        source.token,
+      ]),
+    )
+    .digest("hex");
+  // Report decisions also use this stable UUID as their legacy question generation.
+  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+}
+
 function terminalTaskReason(
   item: WorkspaceDurableItem,
   tasks: readonly WorkspaceTask[],
 ): ResolutionReason | undefined {
   if (item.status !== "pending" || item.kind === "authorization") return;
-  const taskId = boundTaskId(item);
+  const taskId = item.source ? item.taskId : boundTaskId(item);
   if (!taskId) return;
   const task = tasks.find((candidate) => candidate.taskId === taskId);
   if (
     !task ||
-    (item.rootMessageId !== undefined && item.rootMessageId !== task.rootMessageId) ||
-    (item.topicKey !== undefined &&
-      item.topicKey !== `task:${taskId}` &&
-      (!task.rootMessageId || item.topicKey !== `msg:${task.rootMessageId}`))
+    (item.source
+      ? !isDecisionForTask(item, task)
+      : // COMPAT(taskDecisionClosure): added in v0.18.0, retain the closure rules for pre-source items.
+        (item.rootMessageId !== undefined && item.rootMessageId !== task.rootMessageId) ||
+        (item.topicKey !== undefined &&
+          item.topicKey !== `task:${taskId}` &&
+          (!task.rootMessageId || item.topicKey !== `msg:${task.rootMessageId}`)))
   )
     return;
   if (task.status === "completed") return "task_completed";
@@ -152,6 +195,11 @@ function findItem(data: StoreFile, key: ItemKey) {
   return data.items.find(
     ({ item }) => item.workspaceId === key.workspaceId && item.requestId === key.requestId,
   );
+}
+
+function requireHumanDecisionTarget(entry: StoredItem | undefined): asserts entry is StoredItem {
+  if (!entry || entry.item.source?.protection === "internal")
+    throw new Error("Durable item does not exist in this workspace.");
 }
 
 function normalizeDecisionNote(note: string | undefined): string | undefined {
@@ -255,6 +303,134 @@ export class DurableItemStore {
     return itemInput.kind === "acceptance" && capture ? capture(itemInput, create) : create();
   }
 
+  /** Verified producers call this from the task ledger lane. */
+  async createTaskDecision(
+    input: CreateTaskDecision,
+    assertCurrent?: () => void,
+  ): Promise<WorkspaceDurableItem> {
+    return (await this.registerTaskDecision(input, assertCurrent)).item;
+  }
+
+  /** The caller holds the task lane. Preserve the original snapshot on replay. */
+  async registerTaskDecision(input: CreateTaskDecision, assertCurrent?: () => void) {
+    const requestId = taskDecisionId(input);
+    return this.write(
+      async (data, skipPersist) => {
+        const workspace = await this.requireWorkspace(input.workspaceId);
+        assertCurrent?.();
+        const existing = findItem(data, { workspaceId: input.workspaceId, requestId });
+        if (existing) {
+          if (
+            !isDecisionForTask(existing.item, input.task) ||
+            existing.item.sourceAgentId !== input.sourceAgentId ||
+            existing.item.source?.type !== input.source.type ||
+            existing.item.source.serverId !== input.source.serverId ||
+            existing.item.source.token !== input.source.token
+          )
+            throw new DurableItemConflictError(existing.item);
+          skipPersist();
+          return existing;
+        }
+        if (input.source.type === "agent_request") {
+          if (
+            input.source.serverId !== this.options.serverId ||
+            input.source.protection !== "human" ||
+            input.source.taskCreatedAt !== input.task.createdAt
+          )
+            throw new Error("Agent task decisions require verified local ownership.");
+          const current = data.items.find(
+            ({ item }) =>
+              item.workspaceId === input.workspaceId &&
+              item.kind === "decision" &&
+              item.status === "pending" &&
+              item.source?.protection !== "internal" &&
+              (item.source
+                ? isDecisionForTask(item, input.task)
+                : boundTaskId(item) === input.task.taskId),
+          );
+          if (current) throw new DurableItemConflictError(current.item);
+          if (input.task.decisionRef) throw new Error("The task already has a pending decision.");
+        }
+        const title = CreateInputSchema.shape.title.parse(input.title ?? "Review the task blocker");
+        const evidence: WorkspaceDurableItem["evidence"] = [];
+        for (const target of input.evidence ?? []) {
+          evidence.push(await captureDurableItemEvidence(workspace.cwd, target));
+        }
+        assertCurrent?.();
+        const item = WorkspaceDurableItemSchema.parse({
+          workspaceId: input.workspaceId,
+          requestId,
+          taskId: input.task.taskId,
+          source: input.source,
+          sourceAgentId: input.sourceAgentId,
+          sourceTurnId: input.sourceTurnId,
+          topicKey: input.topicKey,
+          rootMessageId: input.rootMessageId,
+          kind: "decision",
+          title,
+          summary: input.summary,
+          revision: 0,
+          evidence,
+          status: "pending",
+          createdAt: this.timestamp(),
+        });
+        const entry = { item, previousTaskUpdatedAt: input.task.updatedAt };
+        data.items.push(entry);
+        return entry;
+      },
+      true,
+      assertCurrent,
+    );
+  }
+
+  async readTaskDecisions(workspaceId: string) {
+    return (await this.read()).items.filter(
+      ({ item }) => item.workspaceId === workspaceId && item.source !== undefined,
+    );
+  }
+
+  /** The task lane is held before projecting durable records into autopilot. */
+  withTaskDecisions<T>(
+    workspaceId: string,
+    use: (entries: Awaited<ReturnType<DurableItemStore["readTaskDecisions"]>>) => Promise<T>,
+  ): Promise<T> {
+    return this.withWriteLane(async () => use(await this.readTaskDecisions(workspaceId)));
+  }
+
+  async prepareTaskDecisions(workspaceId: string): Promise<void> {
+    await this.options.taskLedger?.list?.(workspaceId);
+  }
+
+  async expireReassignedTaskDecisions(
+    workspaceId: string,
+    task: Pick<WorkspaceTask, "taskId" | "createdAt">,
+    serverId: string,
+    agentId: string,
+    requestId?: string,
+    assertCurrent?: () => void,
+  ): Promise<void> {
+    if (!requestId) return;
+    await this.withWriteLane(async () => {
+      const data = await this.read();
+      const entry = findItem(data, { workspaceId, requestId });
+      const item = entry?.item;
+      if (
+        !entry ||
+        !item ||
+        item.status !== "pending" ||
+        !isDecisionForTask(item, task) ||
+        item.source?.type !== "task_report" ||
+        item.source.protection !== "internal" ||
+        item.source.serverId !== serverId ||
+        item.sourceAgentId !== agentId
+      )
+        return;
+      entry.item = this.expired(item, "superseded");
+      await writeJsonFileAtomic(this.filePath, data, undefined, assertCurrent);
+      publishChange(this.filePath, entry.item);
+    });
+  }
+
   async list(
     input: ListInput,
   ): Promise<{ items: WorkspaceDurableItem[]; nextCursor: string | null }> {
@@ -280,6 +456,7 @@ export class DurableItemStore {
     const workspaces = new Map<string, PersistedWorkspaceRecord | null>();
     for (const { item } of data.items.slice(start)) {
       if (
+        item.source?.protection === "internal" ||
         (workspaceId && item.workspaceId !== workspaceId) ||
         (statusFilter && item.status !== statusFilter)
       ) {
@@ -324,7 +501,7 @@ export class DurableItemStore {
     item: WorkspaceDurableItem,
     workspace?: PersistedWorkspaceRecord,
   ): Promise<boolean> {
-    if (!this.isHistoricalBlockerCandidate(item)) return false;
+    if (item.source || !this.isHistoricalBlockerCandidate(item)) return false;
     try {
       const current = workspace ?? (await this.options.getWorkspace(item.workspaceId));
       if (
@@ -410,7 +587,12 @@ export class DurableItemStore {
     if (!isAvailable(workspace)) return [];
     return data.items
       .map(({ item }) => item)
-      .filter((item) => item.workspaceId === input.workspaceId && item.status === "pending");
+      .filter(
+        (item) =>
+          item.workspaceId === input.workspaceId &&
+          item.status === "pending" &&
+          item.source?.protection !== "internal",
+      );
   }
 
   // The caller holds the task ledger lane first. The reader must not re-enter either lane.
@@ -475,10 +657,28 @@ export class DurableItemStore {
   async decide(
     input: DecideInput,
     assertCurrent?: () => void,
-    options?: { deferNotification?: boolean },
+    options?: {
+      deferNotification?: boolean;
+      taskCompletion?: {
+        task: WorkspaceTask;
+        commitTask: (complete: boolean, item: WorkspaceDurableItem) => Promise<void>;
+      };
+    },
   ): Promise<WorkspaceDurableItem> {
     this.assertLocalHost(input.serverId);
     const decision = DecideInputSchema.parse(input);
+    const completionTask = options?.taskCompletion?.task;
+    let completeTask = false;
+    const canComplete = (data: StoreFile, item: WorkspaceDurableItem) =>
+      completionTask !== undefined &&
+      !data.items.some(
+        ({ item: other }) =>
+          other.workspaceId === item.workspaceId &&
+          other.requestId !== item.requestId &&
+          other.source?.protection !== "internal" &&
+          terminalTaskReason(other, [{ ...completionTask, status: "completed" }]) ===
+            "task_completed",
+      );
     const result = await this.write(
       async (data, skipPersist, notifyAfterCommit) => {
         const workspace = await this.requireWorkspace(decision.workspaceId);
@@ -486,12 +686,15 @@ export class DurableItemStore {
           workspaceId: decision.workspaceId,
           requestId: decision.durableItemRequestId,
         });
-        if (!entry) throw new Error("Durable item does not exist in this workspace.");
+        requireHumanDecisionTarget(entry);
         const { item } = entry;
         if (decision.topicDecisionOperationId && item.kind === "authorization")
           throw new Error("System authorizations cannot be decided through a topic.");
         assertCurrent?.();
         if (isTopicDecisionReplay(entry, decision)) {
+          // COMPAT(topicTaskCompletion): added in v0.18.0. A pre-metadata
+          // approval may only finish the task if its other decisions permit it.
+          completeTask = entry.topicTaskCompletionAllowed !== false && canComplete(data, item);
           skipPersist();
           return item;
         }
@@ -527,10 +730,18 @@ export class DurableItemStore {
         entry.topicDecisionOperationId = decision.topicDecisionOperationId;
         const superseded = this.expireReplacedItem(data, entry);
         if (superseded) notifyAfterCommit(superseded);
+        if (completionTask) {
+          completeTask = canComplete(data, item);
+          entry.topicTaskCompletionAllowed = completeTask;
+        }
         return entry.item;
       },
       !options?.deferNotification,
       assertCurrent,
+      async (item) => {
+        if (item.status === "decided")
+          await options?.taskCompletion?.commitTask(completeTask, item);
+      },
     );
     if (result.status === "expired") throw new DurableItemConflictError(result);
     return result;
@@ -563,6 +774,11 @@ export class DurableItemStore {
           );
         if (item.revision !== input.expectedRevision || item.status !== "pending")
           throw new DurableItemConflictError(item);
+        if (item.source?.protection === "human")
+          throw new DurableItemDismissError(
+            "ineligible",
+            "This item requires an explicit decision.",
+          );
         if (input.bulk) {
           const eligible = await this.isBulkDismissEligible(item, workspace);
           assertCurrent?.();
@@ -609,7 +825,7 @@ export class DurableItemStore {
           if (isAvailable(workspace) && workspace.workspaceId === item.workspaceId) {
             tasks =
               (item.workspaceId === workspaceId ? committed : undefined) ??
-              (await taskLedger?.readCommitted(item.workspaceId)) ??
+              (await taskLedger?.readCommittedRecords(item.workspaceId)) ??
               [];
           }
           tasksByWorkspace.set(item.workspaceId, tasks);
@@ -638,6 +854,7 @@ export class DurableItemStore {
       const { item } = entry;
       if (item.status !== "pending" || item.revision !== expectedRevision)
         throw new DurableItemConflictError(item);
+      if (item.source?.protection === "human") throw new DurableItemConflictError(item);
       entry.item = this.expired(item);
       return entry.item;
     });
@@ -647,7 +864,10 @@ export class DurableItemStore {
     item: WorkspaceDurableItem,
   ): Promise<ResolutionReason | undefined> {
     if (item.kind === "authorization" || !boundTaskId(item) || !this.options.taskLedger) return;
-    return terminalTaskReason(item, await this.options.taskLedger.readCommitted(item.workspaceId));
+    return terminalTaskReason(
+      item,
+      await this.options.taskLedger.readCommittedRecords(item.workspaceId),
+    );
   }
 
   private expired(item: WorkspaceDurableItem, resolutionReason?: ResolutionReason): ExpiredItem {
@@ -670,6 +890,7 @@ export class DurableItemStore {
     if (
       !previous ||
       previous.kind === "authorization" ||
+      previous.source?.protection === "human" ||
       previous.kind !== input.kind ||
       previous.status !== "pending" ||
       previous.sourceAgentId !== input.sourceAgentId ||
@@ -686,7 +907,7 @@ export class DurableItemStore {
       workspaceId: entry.item.workspaceId,
       requestId: entry.replacesRequestId,
     });
-    if (previous?.item.status !== "pending") return;
+    if (previous?.item.status !== "pending" || previous.item.source?.protection === "human") return;
     const expired = this.expired(previous.item, "superseded");
     previous.item = expired;
     return expired;
@@ -723,15 +944,16 @@ export class DurableItemStore {
     return data;
   }
 
-  private write(
+  private write<T extends WorkspaceDurableItem | StoredItem = WorkspaceDurableItem>(
     update: (
       data: StoreFile,
       skipPersist: () => void,
       notifyAfterCommit: (item: WorkspaceDurableItem) => void,
-    ) => Promise<WorkspaceDurableItem>,
+    ) => Promise<T>,
     notify = true,
     assertCurrent?: () => void,
-  ): Promise<WorkspaceDurableItem> {
+    afterCommit?: (value: T) => Promise<void>,
+  ): Promise<T> {
     return this.withWriteLane(async () => {
       const data = await this.read();
       let changed = true;
@@ -745,9 +967,10 @@ export class DurableItemStore {
       );
       if (changed) {
         await writeJsonFileAtomic(this.filePath, data, undefined, assertCurrent);
-        if (notify) publishChange(this.filePath, value);
+        if (notify) publishChange(this.filePath, "item" in value ? value.item : value);
         for (const item of notifications) publishChange(this.filePath, item);
       }
+      await afterCommit?.(value);
       return value;
     });
   }

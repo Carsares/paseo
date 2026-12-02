@@ -3536,6 +3536,22 @@ function createToolCatalog(
     );
   }
 
+  // COMPAT(taskQuestionToolInput): added in v0.18.0, keep the old input to direct
+  // callers to the decision tool instead of writing a second approval source.
+  function requireDurableTaskQuestion(input: { taskId: string; blockingQuestion?: string }) {
+    if (input.blockingQuestion !== undefined)
+      throw new PaseoToolInputError(
+        "Remove blockingQuestion. Save the task first, then call request_human_decision with " +
+          JSON.stringify({
+            taskId: input.taskId,
+            kind: "decision",
+            title: "Decide how to proceed",
+            summary: input.blockingQuestion.trim() || undefined,
+            evidence: [],
+          }),
+      );
+  }
+
   async function prepareTaskBinding(input: z.infer<typeof WorkspaceTaskToolInputSchema>) {
     if (callerAgentId && getActivePeerTurnContext(callerAgentId)) {
       throw new PaseoToolInputError(
@@ -3544,21 +3560,29 @@ function createToolCatalog(
     }
     // Local host operations can call this handler without going through the outer tool parser.
     input = WorkspaceTaskToolInputSchema.parse(input);
-    const { workspaceId, existingRoot } = await withTaskLedger(undefined, async (ledger, id) => {
-      const current = (await ledger.list(id)).find((task) => task.taskId === input.taskId);
-      if (!current && input.title === undefined) {
-        throw new PaseoToolInputError("A title is required to create a workspace task.");
-      }
-      if (
-        (input.status ?? current?.status) === "completed" &&
-        (input.closure?.verification?.state ?? current?.closure?.verification?.state) === "failed"
-      ) {
-        throw new PaseoToolInputError(
-          "A workspace task with failed verification cannot be completed.",
-        );
-      }
-      return { workspaceId: id, existingRoot: current?.rootMessageId };
-    });
+    requireDurableTaskQuestion(input);
+    const { workspaceId, existingRoot, taskCreatedAt } = await withTaskLedger(
+      undefined,
+      async (ledger, id) => {
+        const current = (await ledger.list(id)).find((task) => task.taskId === input.taskId);
+        if (!current && input.title === undefined) {
+          throw new PaseoToolInputError("A title is required to create a workspace task.");
+        }
+        if (
+          (input.status ?? current?.status) === "completed" &&
+          (input.closure?.verification?.state ?? current?.closure?.verification?.state) === "failed"
+        ) {
+          throw new PaseoToolInputError(
+            "A workspace task with failed verification cannot be completed.",
+          );
+        }
+        return {
+          workspaceId: id,
+          existingRoot: current?.rootMessageId,
+          taskCreatedAt: current?.createdAt ?? null,
+        };
+      },
+    );
     const caller = agentManager.getAgent(callerAgentId!);
     const turnId = caller?.activeForegroundTurnId ?? caller?.activeTurnId;
     const rootRow =
@@ -3690,7 +3714,12 @@ function createToolCatalog(
         capture?.close();
         if (admission.messageId) pendingBindings.delete(admission.messageId);
       },
-      async record(agentId: string, messageId: string, created = false) {
+      async record(
+        agentId: string,
+        messageId: string,
+        created = false,
+        replacesMessageId?: string,
+      ) {
         try {
           return await withTaskLedger(workspaceId, async (ledger, id) => {
             // Once accepted, an archive is a historical observation, not a new dispatch.
@@ -3724,6 +3753,13 @@ function createToolCatalog(
                 participants: [{ agentId, boundBy: callerId }],
               },
               events,
+              {
+                messageId,
+                agentId,
+                mainAgentId: callerId,
+                expectedTaskCreatedAt: taskCreatedAt,
+                replacesMessageId,
+              },
             );
             await bindDelegation(
               { workspaceId: id, mainAgentId: callerId, ...task },
@@ -4604,6 +4640,7 @@ function createToolCatalog(
           );
         }
         return withTaskLedger(requestedWorkspaceId, async (ledger, workspaceId) => {
+          requireDurableTaskQuestion(input);
           const updateTask = () => ledger.upsert(workspaceId, input);
           if (topicEvidenceId) {
             const verification = input.closure?.verification;
@@ -5291,7 +5328,8 @@ function createToolCatalog(
         title: "Request human decision",
         description:
           "Ask the user to make a decision or accept a deliverable in your current workspace. " +
-          "This creates a persistent item for the user. Acceptance requires evidence paths. " +
+          'Pass the exact existing taskId with kind "decision" to record a blocker on that task. ' +
+          "Acceptance requires evidence paths and uses the current turn's context. " +
           "For routine completion or a decision from your parent agent, use report_to_parent instead.",
         inputSchema: agentDurableItemRequestSchema,
       },
@@ -5308,12 +5346,118 @@ function createToolCatalog(
               ? ({ workspaceId, sourceTurnId }) =>
                   readDurableItemTopic(callerAgentId, workspaceId, sourceTurnId)
               : undefined,
+          requestTaskDecision: (taskId, source, assertCurrent) =>
+            bindExplicitAgentDecision({
+              taskId,
+              ...source,
+              input,
+              assertCurrent,
+              durableItems,
+              serverId,
+            }),
         });
         return { content: [], structuredContent: ensureValidJson({ item }) };
       },
     );
   }
   registerDurableItemRequestTool();
+
+  async function bindExplicitAgentDecision({
+    taskId,
+    workspaceId,
+    sourceTurnId,
+    input,
+    assertCurrent,
+    durableItems,
+    serverId,
+  }: {
+    taskId: string;
+    workspaceId: string;
+    sourceTurnId: string;
+    input: z.infer<typeof agentDurableItemRequestSchema>;
+    assertCurrent: () => void;
+    durableItems: DurableItemStore;
+    serverId: string;
+  }) {
+    if (!callerAgentId || !taskLedger)
+      throw new PaseoToolInputError("Task decision requests require a workspace task ledger.");
+    const agentId = callerAgentId;
+    const unauthorized = () =>
+      new PaseoToolInputError(
+        "The active turn is not authorized to request a decision for this task.",
+      );
+    const { title, summary, evidence } = input;
+    const sessionGeneration = agentManager.getTopicSessionGeneration(agentId);
+    const token = createHash("sha256")
+      .update(JSON.stringify([sessionGeneration, sourceTurnId, title, summary, evidence]))
+      .digest("hex");
+    return agentManager.withTaskLedgerCaller(agentId, async () => {
+      await requireCallerWorkspace(workspaceId);
+      const workspace = await options.workspaceRegistry?.get(workspaceId);
+      const main = await findLocalMain(agentId, workspaceId);
+      if (!main) throw unauthorized();
+      const topic = await readDurableItemTopic(agentId, workspaceId, sourceTurnId);
+      const stamped = agentManager.getTurnTopicAttribution(agentId, sourceTurnId);
+      const isMain = main.id === agentId;
+      const checkMain = isMain ? agentManager.taskDispatchCaller(agentId, workspaceId) : undefined;
+      return taskLedger.bindAgentTaskDecision(workspaceId, taskId, async (task) => {
+        const assertAuthorized = () => {
+          assertCurrent();
+          checkMain?.();
+          if (
+            getActivePeerTurnContext(agentId) ||
+            agentManager.getTurnTopicAttribution(agentId, sourceTurnId) !== stamped
+          )
+            throw unauthorized();
+          if (isMain) {
+            assertButlerCaller(agentId, workspaceId);
+          } else {
+            const parent = agentManager.getAgent(main.id) ?? main;
+            if (
+              !isLocalTaskChild(agentManager.getAgent(agentId)?.labels, main.id, serverId) ||
+              parent.workspaceId !== workspaceId ||
+              getParentAgentIdFromLabels(parent.labels) ||
+              !isMainControlAgentLabels(parent.labels) ||
+              agentManager.isTaskAgentArchivePending(main.id)
+            ) {
+              throw unauthorized();
+            }
+          }
+        };
+        assertAuthorized();
+        const exactTurn = topic?.taskId === taskId && topic.rootMessageId === task.rootMessageId;
+        const ordinaryMain = isMain && !topic?.taskId && !task.rootMessageId;
+        const participant = task.participants.some(
+          (entry) =>
+            entry.agentId === agentId &&
+            entry.boundBy === main.id &&
+            (entry.serverId ?? serverId) === serverId,
+        );
+        if ((!exactTurn && !ordinaryMain) || (!isMain && !participant)) throw unauthorized();
+        return durableItems.createTaskDecision(
+          {
+            workspaceId,
+            task,
+            sourceTurnId,
+            sourceAgentId: agentId,
+            title,
+            summary: summary ?? title,
+            evidence,
+            ...(workspace?.topic && { topicKey: `task:${taskId}` }),
+            rootMessageId: task.rootMessageId,
+            source: {
+              type: "agent_request",
+              serverId,
+              token,
+              taskCreatedAt: task.createdAt,
+              protection: "human",
+            },
+          },
+          assertAuthorized,
+        );
+      });
+    });
+  }
 
   registerTool(
     "create_agent",
@@ -6374,7 +6518,12 @@ function createToolCatalog(
           }
         : response;
     }
-    const bindingResult = await taskBinding.record(agentId, messageId);
+    const bindingResult = await taskBinding.record(
+      agentId,
+      messageId,
+      false,
+      delegationScope?.replacesDelegationMessageId,
+    );
     return {
       content: [],
       structuredContent: {
@@ -7972,6 +8121,7 @@ function createToolCatalog(
       hasAmbiguousSource,
       identity: legacy.dispatch?.identity,
       turnId: legacy.dispatch?.turnId,
+      legacyAssignment: legacy.dispatch?.assignment,
     };
   }
 
@@ -8181,17 +8331,36 @@ function createToolCatalog(
         throw new PaseoToolInputError(
           "Multiple assignments could have produced this report. Pass the exact dispatch receipt for the assignment you are reporting.",
         );
-      const { delegation, identity, isCurrent, taskReport, useCurrentContext, turnId, topic } =
-        resolveParentReportContext({
-          verified,
-          caller,
-          localParent,
-          match,
-          receipt,
-          active,
-          initialTaskReport,
-          initialTurnId,
-        });
+      const {
+        delegation,
+        identity,
+        isCurrent,
+        taskReport,
+        useCurrentContext,
+        turnId,
+        topic: routedTopic,
+      } = resolveParentReportContext({
+        verified,
+        caller,
+        localParent,
+        match,
+        receipt,
+        active,
+        initialTaskReport,
+        initialTurnId,
+      });
+      const binding = await prepareLocalTaskReportBinding({
+        identity,
+        workspaceId: caller.workspaceId,
+        agentId: callerAgentId,
+        mainAgentId: parent.agentId,
+        topic: routedTopic,
+        verified,
+        localParent,
+        receipt,
+        match,
+      });
+      const { topic } = binding;
       const topicEvidence = artifacts
         ? captureTopicReportEvidence(
             callerAgentId,
@@ -8201,6 +8370,12 @@ function createToolCatalog(
             artifacts,
           )
         : undefined;
+      const writes = delegationReportWrites(delegation, status);
+      const unverifiedTopicLabels =
+        !verified &&
+        isLocal &&
+        isLocalMainReport(caller.workspaceId, localParent) &&
+        (!!topic.taskId || !!topic.rootMessageId);
       const report = {
         status,
         blockerCategory,
@@ -8210,7 +8385,12 @@ function createToolCatalog(
         turnId,
         dispatchMessageId: identity?.messageId,
         dispatchRunToken: identity?.runToken,
-        ...delegationReportWrites(delegation, status),
+        ...(unverifiedTopicLabels ? { localReportSource: "unverified_task_labels" as const } : {}),
+        ...writes,
+        onPersisting: async (id: string) => {
+          await binding.reserve?.(id);
+          await writes?.onPersisting(id);
+        },
         ...topic,
         ...(topicEvidence ? { topicEvidence } : {}),
       };
@@ -8222,19 +8402,91 @@ function createToolCatalog(
         },
         report,
       );
-      if (
-        verified &&
-        isLocal &&
-        useCurrentContext &&
-        (topic.taskId || !(delegation || taskReport?.topicTask))
-      )
-        await agentManager.recordTaskParentReport(callerAgentId, messageId, status, taskReport);
+      if (binding.reserve && useCurrentContext)
+        await agentManager.recordTaskParentReport(
+          callerAgentId,
+          messageId,
+          status,
+          taskReport,
+          messageId,
+        );
       return {
         content: [],
         structuredContent: { success: true, deliveryStatus: "queued", messageId },
       };
     },
   );
+
+  async function prepareLocalTaskReportBinding({
+    identity,
+    workspaceId,
+    agentId,
+    mainAgentId,
+    topic,
+    verified,
+    localParent,
+    receipt,
+    match,
+  }: {
+    identity: ParentReportDispatch | undefined;
+    workspaceId: string | undefined | null;
+    agentId: string;
+    mainAgentId: string;
+    topic: ReportTopic;
+    verified: boolean;
+    localParent: HierarchyAgent | undefined;
+    receipt: ParentReportDispatch | undefined;
+    match: ResolvedParentReportDispatch;
+  }): Promise<{ topic: ReportTopic; reserve?: (id: string) => Promise<void> }> {
+    if (!verified || !workspaceId || !isLocalMainReport(workspaceId, localParent)) return { topic };
+    if (!identity) {
+      if (receipt) throw taskReportReassignment();
+      return { topic: {} };
+    }
+    if (match?.legacyAssignment === "ordinary") return { topic: {} };
+    const dispatch = { messageId: identity.messageId, agentId, mainAgentId };
+    const task = await taskLedger?.readLocalTaskDispatch(workspaceId, dispatch);
+    if (!task) {
+      const pending = pendingBindings.get(identity.messageId);
+      if (pending?.workspaceId === workspaceId && pending.agentId === agentId)
+        throw new PaseoToolInputError(
+          "Task binding is still being saved. Retry with this dispatch receipt.",
+        );
+      if (!match?.delegation || topic.taskId) throw taskReportReassignment();
+      return { topic };
+    }
+    const delegatedTaskId = match?.delegation?.taskId;
+    if (delegatedTaskId && delegatedTaskId !== task.taskId) throw taskReportReassignment();
+    const { taskId, rootMessageId, createdAt } = task;
+    return {
+      topic: { taskId, rootMessageId },
+      reserve: async (id: string) => {
+        if (
+          !(await taskLedger?.reserveLocalTaskReport(workspaceId, taskId, dispatch, id, createdAt))
+        )
+          throw new PaseoToolInputError(
+            "The original task for this dispatch is no longer available.",
+          );
+      },
+    };
+  }
+
+  function isLocalMainReport(
+    workspaceId: string | undefined | null,
+    parent: HierarchyAgent | undefined,
+  ) {
+    return (
+      !!workspaceId &&
+      parent?.workspaceId === workspaceId &&
+      isMainControlAgentLabels(parent.labels)
+    );
+  }
+
+  function taskReportReassignment() {
+    return new PaseoToolInputError(
+      "This assignment receipt could not be verified for a report. For a task report, ask Main Control to reassign the task with send_agent_prompt and taskBinding, then report with the new dispatch receipt. If the report is unrelated to a task, send it without dispatch.",
+    );
+  }
 
   function captureTopicReportEvidence(
     childId: string,

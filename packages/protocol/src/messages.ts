@@ -3150,12 +3150,21 @@ export const WorkspaceDurableItemEvidenceSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
+const WorkspaceTaskDecisionSourceSchema = z.object({
+  type: z.enum(["task_report", "legacy_task_question", "agent_request"]),
+  serverId: z.string().min(1),
+  token: z.string().min(1),
+  taskCreatedAt: z.iso.datetime(),
+  protection: z.enum(["human", "internal"]),
+});
+
 const WorkspaceDurableItemBaseSchema = z.object({
   bulkDismissEligible: z.boolean().optional(),
   workspaceId: z.string(),
   requestId: z.string(),
   sourceAgentId: z.string(),
   sourceTurnId: z.string(),
+  source: WorkspaceTaskDecisionSourceSchema.optional(),
   kind: z.enum(["authorization", "decision", "acceptance"]),
   title: z.string(),
   summary: z.string().optional(),
@@ -3256,6 +3265,8 @@ export const WorkspaceTaskSummarySchema = z.object({
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
   handoffSummary: z.string().optional(),
+  decisionRef: z.object({ requestId: z.string().min(1) }).optional(),
+  // COMPAT(taskDecisionProjection): added in v0.18.0, remove the projection after the client floor reaches v0.18.0.
   blockingQuestion: z.string().optional(),
   blockingQuestionGeneration: z.uuid().optional(),
   verificationState: z.enum(["passed", "failed", "not_run", "blocked", "skipped"]).optional(),

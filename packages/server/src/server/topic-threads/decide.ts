@@ -8,9 +8,17 @@ import {
   type WorkspaceTopicThreadUpdatedMessage,
 } from "@getpaseo/protocol/messages";
 import type { Logger } from "pino";
-import type { WorkspaceTask, WorkspaceTaskLedgerStore } from "../agent/task-ledger/index.js";
+import {
+  taskDecisionGeneration,
+  type WorkspaceTask,
+  type WorkspaceTaskLedgerStore,
+} from "../agent/task-ledger/index.js";
 import { DurableItemEvidenceError } from "../durable-items/evidence.js";
-import { DurableItemConflictError, type DurableItemStore } from "../durable-items/store.js";
+import {
+  DurableItemConflictError,
+  isDecisionForTask,
+  type DurableItemStore,
+} from "../durable-items/store.js";
 import { summarizeWorkspaceTasks, taskSummary } from "../task-ledger-rpc.js";
 import type { WorkspaceRegistry } from "../workspace-registry.js";
 import { requireMatchingAnchor, topicAnchorInput } from "./anchors.js";
@@ -46,7 +54,8 @@ export interface TopicDecisionDependencies {
   store: TopicThreadStore;
   router: Pick<TopicReplyRouter, "requireMain" | "reply">;
   workspaceRegistry: Pick<WorkspaceRegistry, "get">;
-  taskLedger: Pick<WorkspaceTaskLedgerStore, "list" | "syncFromTurnOutcome" | "withTaskSnapshot">;
+  taskLedger: Pick<WorkspaceTaskLedgerStore, "list" | "syncFromTurnOutcome" | "withTaskSnapshot"> &
+    Partial<Pick<WorkspaceTaskLedgerStore, "hasTaskDecisionBinding">>;
   durableItems: Pick<DurableItemStore, "get" | "getCommittedTopicDecision" | "decide">;
   withCurrentAcceptance?: <T>(
     scope: Pick<DecisionInput, "workspaceId" | "mainAgentId" | "topicKey" | "rootMessageId">,
@@ -105,6 +114,23 @@ function validateDurable(
 ) {
   if (item.kind === "authorization")
     rejectTopic("Decide authorization items in their dedicated approval view.");
+  if (item.source) {
+    if (item.workspaceId !== input.workspaceId || !isDecisionForTask(item, task))
+      rejectTopic("The durable item does not belong to this task.");
+    if (!committed && task.decisionRef?.requestId !== item.requestId)
+      rejectTopic("This is no longer the current decision for this task.");
+    return;
+  }
+  validateLegacyDurable(item, input, task, committed);
+}
+
+// COMPAT(legacyDurableBinding): added in v0.18.0, retain validation for pre-source items.
+function validateLegacyDurable(
+  item: WorkspaceDurableItem,
+  input: DecisionInput,
+  task: WorkspaceTask,
+  committed: boolean,
+) {
   const taskKey = `task:${task.taskId}`;
   const rootKey = task.rootMessageId && `msg:${task.rootMessageId}`;
   if (
@@ -139,13 +165,17 @@ function decideTaskStatus(
       rejectTopic("A task with failed verification cannot be completed.");
     return "completed";
   }
-  if (task.status === "awaiting_decision") return "in_progress";
+  if (
+    task.status === "awaiting_decision" &&
+    (!task.decisionRef || task.decisionRef.requestId === durable?.requestId)
+  )
+    return "in_progress";
   if (durable?.kind === "acceptance" && input.decision !== "approve" && task.status === "verifying")
     return "in_progress";
 }
 
 function decisionText(input: DecisionInput, durable?: WorkspaceDurableItem): string {
-  if (!durable) return input.note!.trim();
+  if (!durable || input.resolutionKind === "task_blocking_question") return input.note!.trim();
   const subject = durable.kind === "acceptance" ? "验收" : "拍板";
   const action = {
     approve: "通过",
@@ -201,7 +231,9 @@ function taskAddress(input: DecisionInput, task: WorkspaceTask) {
 
 function clearedByDecision(record: StoredTopicDecision, task: WorkspaceTask): boolean {
   return (
-    task.blockingQuestion === undefined && task.blockingQuestionGeneration === record.operationId
+    !task.decisionRef &&
+    task.blockingQuestion === undefined &&
+    task.blockingQuestionGeneration === record.operationId
   );
 }
 
@@ -227,19 +259,29 @@ function requireDecisionTaskVersion(
 }
 
 function wasTaskDecisionApplied(record: StoredTopicDecision, task: WorkspaceTask): boolean {
-  if (task.status !== record.desiredStatus || task.blockingQuestion !== undefined) return false;
+  if (
+    task.status !== record.desiredStatus ||
+    task.decisionRef ||
+    task.blockingQuestion !== undefined
+  )
+    return false;
   if (clearedByDecision(record, task)) return true;
   // Older decisions left no identifier on the task. Only resume on an unversioned task.
   return (
-    record.blockingQuestionGeneration === undefined && task.blockingQuestionGeneration === undefined
+    record.taskDecisionRequestId === undefined &&
+    record.blockingQuestionGeneration === undefined &&
+    task.blockingQuestionGeneration === undefined
   );
 }
 
 function matchesDecisionSnapshot(record: StoredTopicDecision, task: WorkspaceTask) {
   return (
     task.status === record.status &&
-    task.blockingQuestion === record.blockingQuestion &&
-    (task.blockingQuestionGeneration ?? null) === (record.blockingQuestionGeneration ?? null) &&
+    task.decisionRef?.requestId === record.taskDecisionRequestId &&
+    (record.taskDecisionRequestId !== undefined ||
+      (task.blockingQuestion === record.blockingQuestion &&
+        (task.blockingQuestionGeneration ?? null) ===
+          (record.blockingQuestionGeneration ?? null))) &&
     !(record.desiredStatus === "completed" && task.closure?.verification?.state === "failed")
   );
 }
@@ -306,37 +348,115 @@ export function createTopicDecisionService(deps: TopicDecisionDependencies) {
     actor.assertCurrent?.();
   }
 
-  async function prepare(input: DecisionInput, actor: TopicDecisionActor) {
-    const durableFields =
-      input.resolutionKind === "durable_item" ? checkedDurableFields(input) : undefined;
-    if (durableFields) {
-      if (!actor.principalId) rejectTopic("A principal is required to decide a durable item.");
-    } else {
-      requireBlockingReply(input);
-    }
-    const record = await store.getDecision(input, input.clientMessageId);
-    requireMatchingDecision(record, input, actor);
+  function actorForStoredDecision(
+    input: DecisionInput,
+    actor: TopicDecisionActor,
+    usesLegacyDecision: boolean,
+  ): TopicDecisionActor {
+    if (usesLegacyDecision && actor.origin === "butler_dispatch" && actor.assertCurrent)
+      return { ...actor, principalId: actor.principalId ?? `agent:${input.mainAgentId}` };
+    return actor;
+  }
 
-    const { item, committed } = durableFields
-      ? await readApproval(input, durableFields, record)
-      : {};
-    const tasks = await taskLedger.list(input.workspaceId);
-    const task = resolveTask(tasks, record ? { ...input, taskId: record.taskId } : input, item);
-    if (record && !isOriginalDecisionTask(record, task))
-      rejectTopic("The original task for this decision is unavailable.");
-    if (item) validateDurable(item, input, task, !!committed);
+  async function loadDecisionTarget(
+    input: DecisionInput,
+    record: StoredTopicDecision | undefined,
+    tasks: WorkspaceTask[],
+  ) {
+    let durableFields: ReturnType<typeof checkedDurableFields> | undefined;
+    if (input.resolutionKind === "durable_item") durableFields = checkedDurableFields(input);
+    else if (record?.legacyDecision)
+      durableFields = { ...record.legacyDecision, decision: "request_changes" };
+    const approval = durableFields ? await readApproval(input, durableFields, record) : undefined;
+    const task = resolveTask(
+      tasks,
+      record ? { ...input, taskId: record.taskId } : input,
+      approval?.item,
+    );
+    if (durableFields)
+      return {
+        task,
+        durableFields,
+        item: approval?.item,
+        committed: approval?.committed,
+      };
+
+    // COMPAT(taskQuestionReply): added in v0.18.0, retain until old clients stop sending generation-based replies.
+    if (!task.decisionRef) {
+      if (taskLedger.hasTaskDecisionBinding?.() && !record?.task)
+        throw new StaleBlockingQuestionError(taskSummary(task));
+      return { task };
+    }
+    if (record) rejectTopic("This decision was reserved before the current question was recorded.");
+    const pending = await readLegacyQuestionItem(input, task, task.decisionRef.requestId);
+    // A free-form answer supplies instructions in the note.
+    return {
+      task,
+      item: pending,
+      durableFields: {
+        durableItemRequestId: pending.requestId,
+        expectedRevision: 0,
+        decision: "request_changes",
+      } as const,
+    };
+  }
+
+  async function readLegacyQuestionItem(
+    input: DecisionInput,
+    task: WorkspaceTask,
+    requestId: string,
+  ) {
+    const generation = input.expectedBlockingQuestionGeneration;
+    if (!generation || !matchesBlockingQuestion(task, generation))
+      throw new StaleBlockingQuestionError(taskSummary(task));
+    const pending = await readDurable(input.workspaceId, requestId);
+    if (
+      pending.status !== "pending" ||
+      pending.revision !== 0 ||
+      !isDecisionForTask(pending, task) ||
+      taskDecisionGeneration(pending) !== generation
+    )
+      throw new StaleBlockingQuestionError(taskSummary(task));
+    return pending;
+  }
+
+  async function prepareDelivery(
+    input: DecisionInput,
+    actor: TopicDecisionActor,
+    task: WorkspaceTask,
+    item: WorkspaceDurableItem | undefined,
+  ) {
     const address = taskAddress(input, task);
     const { anchors } = await store.listWithAnchors(address, address.topicKey);
     requireMatchingAnchor(anchors[0], address);
     actor.assertCurrent?.();
     const pureAcceptance =
       item?.kind === "acceptance" && input.decision === "approve" && !input.note?.trim();
-    const dispatchFollowup = input.dispatchFollowup ?? !pureAcceptance;
+    return { pureAcceptance, dispatchFollowup: input.dispatchFollowup ?? !pureAcceptance };
+  }
+
+  async function prepare(input: DecisionInput, actor: TopicDecisionActor) {
+    const legacy = input.resolutionKind === "task_blocking_question";
+    if (legacy) requireBlockingReply(input);
+    else if (!actor.principalId) rejectTopic("A principal is required to decide a durable item.");
+    const record = await store.getDecision(input, input.clientMessageId);
+    requireMatchingDecision(
+      record,
+      input,
+      actorForStoredDecision(input, actor, !!record?.legacyDecision),
+    );
+    const tasks = await taskLedger.list(input.workspaceId);
+    const { task, durableFields, item, committed } = await loadDecisionTarget(input, record, tasks);
+    const principalId = actorForStoredDecision(input, actor, legacy && !!durableFields).principalId;
+    if (durableFields && !principalId)
+      rejectTopic("A principal is required to decide a durable item.");
+    if (record && !isOriginalDecisionTask(record, task))
+      rejectTopic("The original task for this decision is unavailable.");
+    if (item) validateDurable(item, input, task, !!committed);
+    const { pureAcceptance, dispatchFollowup } = await prepareDelivery(input, actor, task, item);
     if (!committed)
       requireDecisionTaskVersion(task, tasks, record, input.expectedBlockingQuestionGeneration);
-    if (record) {
-      return { record, task, tasks, dispatchFollowup, durableFields, item, committed };
-    }
+    if (record) return { record, task, tasks, dispatchFollowup, durableFields, item, committed };
 
     requireNewDecision(input, task, item);
     const status = decideTaskStatus(input, task, item, pureAcceptance, dispatchFollowup);
@@ -344,14 +464,26 @@ export function createTopicDecisionService(deps: TopicDecisionDependencies) {
       {
         input,
         origin: actor.origin,
-        principalId: actor.principalId,
+        principalId: durableFields ? principalId : actor.principalId,
         taskCreatedAt: task.createdAt,
         taskId: task.taskId,
         rootMessageId: task.rootMessageId,
         status: task.status,
         desiredStatus: status ?? task.status,
-        blockingQuestion: task.blockingQuestion,
-        blockingQuestionGeneration: task.blockingQuestionGeneration ?? null,
+        ...(task.decisionRef
+          ? {}
+          : {
+              blockingQuestion: task.blockingQuestion,
+              blockingQuestionGeneration: task.blockingQuestionGeneration ?? null,
+            }),
+        taskDecisionRequestId: task.decisionRef?.requestId,
+        legacyDecision:
+          legacy && durableFields
+            ? {
+                durableItemRequestId: durableFields.durableItemRequestId,
+                expectedRevision: durableFields.expectedRevision,
+              }
+            : undefined,
       },
       currentTurnGuard(actor),
     );
@@ -381,6 +513,7 @@ export function createTopicDecisionService(deps: TopicDecisionDependencies) {
     assertCurrent: TopicDecisionActor["assertCurrent"],
     committed: WorkspaceDurableItem | undefined,
     pending: WorkspaceDurableItem | undefined,
+    taskCompletion?: NonNullable<Parameters<DurableItemStore["decide"]>[2]>["taskCompletion"],
   ) {
     assertCurrent?.();
     const commit = (assertEvidenceCurrent?: () => void) =>
@@ -392,20 +525,24 @@ export function createTopicDecisionService(deps: TopicDecisionDependencies) {
         },
         {
           deferNotification: true,
+          taskCompletion,
         },
       );
     const item =
-      committed ??
-      (await (pending?.kind === "acceptance" && deps.withCurrentAcceptance
-        ? deps.withCurrentAcceptance(
-            { ...record.input, rootMessageId: record.rootMessageId },
-            pending,
-            commit,
-            fields.decision === "approve",
-          )
-        : commit()));
+      committed && !taskCompletion
+        ? committed
+        : await (!committed && pending?.kind === "acceptance" && deps.withCurrentAcceptance
+            ? deps.withCurrentAcceptance(
+                { ...record.input, rootMessageId: record.rootMessageId },
+                pending,
+                commit,
+                fields.decision === "approve",
+              )
+            : commit());
     result.durableItem = item;
-    return record.durableItem ? record : store.saveDecisionProgress(record, { durableItem: item });
+    return taskCompletion || record.durableItem
+      ? record
+      : store.saveDecisionProgress(record, { durableItem: item });
   }
 
   async function readDecisionTaskSnapshot(record: StoredTopicDecision) {
@@ -425,19 +562,33 @@ export function createTopicDecisionService(deps: TopicDecisionDependencies) {
     record: StoredTopicDecision | undefined,
     actor: TopicDecisionActor,
   ): Promise<DecisionResult> {
-    if (record?.input.resolutionKind !== "durable_item" || failure.entry) return failure;
+    if (
+      !record ||
+      failure.entry ||
+      (record.input.resolutionKind !== "durable_item" && !record.legacyDecision)
+    )
+      return failure;
     const { input } = record;
     try {
       // A write can throw even after the approval was committed. Read the
       // receipt for this operation rather than inferring from the failed step.
       const committed = await durableItems.getCommittedTopicDecision(
-        durableDecisionInput(record, checkedDurableFields(input)),
+        durableDecisionInput(
+          record,
+          record.legacyDecision
+            ? { ...record.legacyDecision, decision: "request_changes" }
+            : checkedDurableFields(input),
+        ),
       );
       if (!committed) return failure;
       await requireScope(input, actor);
       const reserved = await store.getDecision(input, input.clientMessageId);
       if (reserved?.operationId !== record.operationId) return failure;
-      requireMatchingDecision(reserved, input, actor);
+      requireMatchingDecision(
+        reserved,
+        input,
+        actorForStoredDecision(input, actor, !!record.legacyDecision),
+      );
       const { current } = await readDecisionTaskSnapshot(record);
       if (!isOriginalDecisionTask(reserved, current)) return failure;
       validateDurable(committed, input, current, true);
@@ -503,6 +654,8 @@ export function createTopicDecisionService(deps: TopicDecisionDependencies) {
           return null;
         }
         if (!matchesDecisionSnapshot(record, current)) return null;
+        if (current.decisionRef && current.decisionRef.requestId !== item?.requestId)
+          return { status: record.desiredStatus };
         return {
           status: record.desiredStatus,
           blockingQuestion: null,
@@ -511,15 +664,37 @@ export function createTopicDecisionService(deps: TopicDecisionDependencies) {
       },
       durableFields
         ? {
-            beforeCommit: async () => {
-              applied = await applyDurable(
+            assertCurrent,
+            commitWith: async (current, next, persist) => {
+              let saved: WorkspaceTask | undefined;
+              const completesTask =
+                item?.kind === "acceptance" &&
+                next.status === "completed" &&
+                current.status !== "completed";
+              const taskCompletion = completesTask
+                ? {
+                    task: current,
+                    commitTask: async (complete: boolean, durableItem: WorkspaceDurableItem) => {
+                      if (!complete) next.status = current.status;
+                      applied = await store.saveDecisionProgress(record, {
+                        durableItem,
+                        desiredStatus: next.status,
+                      });
+                      saved = await persist();
+                    },
+                  }
+                : undefined;
+              const durableApplied = await applyDurable(
                 record,
                 durableFields,
                 result,
                 assertCurrent,
                 committed,
                 item,
+                taskCompletion,
               );
+              if (!taskCompletion) applied = durableApplied;
+              return saved ?? persist();
             },
           }
         : undefined,

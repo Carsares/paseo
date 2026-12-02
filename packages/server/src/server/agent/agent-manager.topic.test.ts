@@ -1861,17 +1861,28 @@ async function assertLateDispatchReport(lateReportTiming: "before" | "after") {
       deliveryStatus: "dispatched",
     });
     const boundReceipt = receiptFor("Run bound specialist turn");
-    const forged = await sendReport("Stale result with a different dispatch ID", {
-      ...boundReceipt,
-      runToken: receiptFor("Run first specialist turn").runToken,
+    const forged = await tools.callTool({
+      name: "report_to_parent",
+      arguments: {
+        status: "completed",
+        summary: "Stale result with a different dispatch ID",
+        dispatch: {
+          ...boundReceipt,
+          runToken: receiptFor("Run first specialist turn").runToken,
+        },
+      },
     });
+    expect(forged.isError).toBe(true);
+    expect(JSON.stringify(forged.content)).toContain("assignment receipt could not be verified");
     const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
     const boundTask = (await ledger.list(workspace.id)).find(
       ({ taskId }) => taskId === "bound-review",
     );
     expect(boundTask).toBeDefined();
-    expect(boundTask?.appliedReportIds ?? []).not.toContain(forged);
-    expect(await list()).not.toContainEqual(expect.objectContaining({ reportIds: [forged] }));
+    expect(boundTask?.appliedReportIds ?? []).toEqual([]);
+    expect(
+      (await list()).find(({ messageId }) => messageId === boundReceipt.messageId)?.reportIds ?? [],
+    ).toEqual([]);
     const boundReport = await child.executeTool("report_to_parent", {
       status: "completed",
       summary: "Bound review done",
@@ -3990,6 +4001,51 @@ async function assertRecoveredDispatchReport(recoveryCase: "report" | "reminder"
     await before.close();
   }
 }
+
+test("a legacy automatic finish alone still cannot wake stale autopilot settings", async () => {
+  const starts = vi.fn();
+  const daemon = await createTestPaseoDaemon({
+    agentClients: { codex: createTestAgentClient("codex", { onStartTurn: starts }) },
+  });
+  onTestFinished(() => daemon.close());
+  const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  onTestFinished(() => client.close());
+  await client.connect();
+  const { workspace, mainAgent } = await client.createWorkspace({
+    source: { kind: "directory", path: daemon.staticDir },
+    title: "Legacy automatic finish",
+    mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+  });
+  if (!workspace || !mainAgent) throw new Error("Missing legacy Main Control");
+  expect(workspace.topic).toBeUndefined();
+  const manager = daemon.daemon.agentManager;
+  await manager.mainControlAutopilot!.update({ workspaceId: workspace.id }, "enable");
+  const events: AgentStreamEvent[] = [];
+  const unsubscribe = manager.subscribe(
+    (event) => {
+      if (event.type === "agent_stream") events.push(event.event);
+    },
+    { agentId: mainAgent.id, replayState: false },
+  );
+  onTestFinished(unsubscribe);
+  const notice = formatAgentMessage({
+    id: "legacy-automatic-finish",
+    source: {
+      kind: "agent-notification",
+      agentId: randomUUID(),
+      serverId: daemon.daemon.getServerId(),
+      event: "finished",
+    },
+    text: "Automatically reported completion",
+  });
+  for await (const _event of manager.streamAgent(mainAgent.id, notice)) {
+    // Wait for foreground admission and settlement.
+  }
+  expect(starts).not.toHaveBeenCalled();
+  expect(events.filter(({ type }) => type === "turn_canceled")).toMatchObject([
+    { reason: "interrupted" },
+  ]);
+});
 
 test("stamps single-topic turns on AgentManager and avoids stamping multi-topic batches", async () => {
   const { manager, createSilentMain } = await topicScenario();

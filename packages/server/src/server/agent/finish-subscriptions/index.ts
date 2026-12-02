@@ -48,6 +48,8 @@ export interface FinishSubscription {
   /** Carries the suppression across a crash between the two stores. */
   supersedesFinished?: string[];
   reportTurnId?: string;
+  /** Set by the local tool when task identifiers come from unverified agent labels. */
+  localReportSource?: "unverified_task_labels";
   taskId?: string;
   rootMessageId?: string;
 }
@@ -121,6 +123,7 @@ export interface FinishSubscriptions {
       dispatchRunToken?: string;
       onPersisting?: (reportId: string) => Promise<void>;
       onPersisted?: (reportId: string) => Promise<void>;
+      localReportSource?: FinishSubscription["localReportSource"];
       taskId?: string;
       rootMessageId?: string;
       topicEvidence?: ReportTopicEvidence;
@@ -1498,6 +1501,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         dispatchRunToken,
         onPersisting,
         onPersisted,
+        localReportSource,
         taskId,
         rootMessageId,
         topicEvidence,
@@ -1539,6 +1543,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
           id,
           report,
           reportTurnId: turnId,
+          ...(!address.callerServerId && localReportSource ? { localReportSource } : {}),
           ...(taskId ? { taskId } : {}),
           ...(rootMessageId ? { rootMessageId } : {}),
           topicEvidence,

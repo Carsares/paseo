@@ -15,7 +15,9 @@ import {
   canDecideDurableItemInTopic,
   classifyTopicCardReplies,
   extractQuickReplyOptions,
+  isNonCurrentTaskDecision,
   projectTopicUnits,
+  selectTopicDecisionPrompts,
   type TopicAgentRuntime,
 } from "./model";
 
@@ -1530,6 +1532,8 @@ describe("projectTopicUnits", () => {
         requestId: "req-1",
         sourceAgentId: "lead-a",
         sourceTurnId: "turn-1",
+        taskId: "T-agg",
+        topicKey: "task:T-agg",
         kind: "acceptance",
         title: "Approve release",
         evidence: [],
@@ -1621,7 +1625,7 @@ describe("projectTopicUnits", () => {
     expect(result.topics[0]!.replies[0]!.kind).toBe("thread_entry");
   });
 
-  it("attaches resident specialist DurableItems to explicit topic refs or the latest participating topic instead of the oldest card", () => {
+  it("attaches DurableItems only by explicit topic refs and does not guess topic ownership for legacy items participating in multiple topics", () => {
     const tasks: WorkspaceTaskSummary[] = [
       {
         taskId: "T-old",
@@ -1689,13 +1693,11 @@ describe("projectTopicUnits", () => {
       item: durableItems[1],
       canDecideInTopic: true,
     });
+    // Legacy item lacking explicit topic/task/root refs stays unattached to topics (reachable via
+    // workspace decision detail) rather than guessed onto the latest participating topic.
     expect(result.topics[1]!.topicKey).toBe("task:T-new");
-    expect(result.topics[1]!.linkedDurableItems.map((d) => d.requestId)).toEqual(["req-legacy"]);
-    expect(result.topics[1]!.activeBlockingPrompt).toEqual({
-      kind: "durable_item",
-      item: durableItems[0],
-      canDecideInTopic: false,
-    });
+    expect(result.topics[1]!.linkedDurableItems).toEqual([]);
+    expect(result.topics[1]!.activeBlockingPrompt).toBeNull();
     expect(canDecideDurableItemInTopic(durableItems[0]!, "T-new")).toBe(false);
     expect(canDecideDurableItemInTopic(durableItems[1]!, "T-old")).toBe(true);
     expect(
@@ -2575,5 +2577,499 @@ describe("authoritative topic stamps, tightened dispatching, and attribution", (
       mode: "merge",
     });
     expect(mergeRedirect.hasUnread).toBe(false);
+  });
+
+  it("never resurrects task_blocking_question or blocked status when decisionRef is decided, expired, or absent, while keeping legacy tasks and distinct requestIds intact", () => {
+    const genModern = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const genLegacy = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const tasks: WorkspaceTaskSummary[] = [
+      {
+        taskId: "T-modern",
+        title: "Modern unified decision topic",
+        tier: "T2",
+        status: "awaiting_decision",
+        participants: [{ agentId: "lead-1" }],
+        rootMessageId: "m-modern",
+        leadAgentId: "lead-1",
+        blockingQuestion: "Pick strategy:\n1. Blue/green\n2. Canary",
+        blockingQuestionGeneration: genModern,
+        decisionRef: { requestId: "req-modern" },
+        createdAt: "2026-06-01T00:00:00.000Z",
+        updatedAt: "2026-06-01T00:01:00.000Z",
+      },
+      {
+        taskId: "T-legacy",
+        title: "Legacy daemon topic without decisionRef",
+        tier: "T2",
+        status: "awaiting_decision",
+        participants: [{ agentId: "lead-2" }],
+        rootMessageId: "m-legacy",
+        leadAgentId: "lead-2",
+        blockingQuestion: "Proceed with legacy deploy?\n1. Yes\n2. No",
+        blockingQuestionGeneration: genLegacy,
+        createdAt: "2026-06-01T00:02:00.000Z",
+        updatedAt: "2026-06-01T00:03:00.000Z",
+      },
+    ];
+    const items: StreamItem[] = [
+      makeHumanPrompt({
+        id: "u-modern",
+        messageId: "m-modern",
+        text: "Roll out API",
+        seq: 1,
+        ts: 1_000,
+      }),
+      makeHumanPrompt({
+        id: "u-legacy",
+        messageId: "m-legacy",
+        text: "Legacy deploy",
+        seq: 2,
+        ts: 2_000,
+      }),
+    ];
+    const pendingModern: WorkspaceDurableItem = {
+      workspaceId: "ws-1",
+      requestId: "req-modern",
+      sourceAgentId: "lead-1",
+      sourceTurnId: "turn-1",
+      taskId: "T-modern",
+      topicKey: "task:T-modern",
+      rootMessageId: "m-modern",
+      kind: "decision",
+      title: "Pick strategy",
+      evidence: [],
+      createdAt: "2026-06-01T00:01:00.000Z",
+      revision: 1,
+      status: "pending",
+    };
+    const decidedModern: WorkspaceDurableItem = {
+      ...pendingModern,
+      status: "decided",
+      decision: "approve",
+      decidedAt: "2026-06-01T00:02:00.000Z",
+      revision: 2,
+    };
+    const expiredModern: WorkspaceDurableItem = {
+      ...pendingModern,
+      status: "expired",
+      expiredAt: "2026-06-01T00:02:00.000Z",
+      resolutionReason: "superseded",
+      revision: 2,
+    };
+    const separatePendingSameTask: WorkspaceDurableItem = {
+      ...pendingModern,
+      requestId: "req-second",
+      title: "Pick strategy",
+      revision: 1,
+    };
+    const decidedLegacyUnrelated: WorkspaceDurableItem = {
+      ...decidedModern,
+      requestId: "req-legacy-old",
+      sourceAgentId: "lead-2",
+      taskId: "T-legacy",
+      topicKey: "task:T-legacy",
+      rootMessageId: "m-legacy",
+    };
+
+    // Pending durable item owns the modern topic's active blocking prompt.
+    const withPending = projectTopicUnits({
+      items,
+      tasks,
+      durableItems: [pendingModern, decidedLegacyUnrelated],
+    });
+    expect(withPending.topics[0]!.activeBlockingPrompt).toEqual({
+      kind: "durable_item",
+      item: pendingModern,
+      canDecideInTopic: true,
+    });
+    expect(withPending.topics[0]!.lifecycleStatus).toBe("blocked");
+    // Legacy task without decisionRef still surfaces its task_blocking_question.
+    expect(withPending.topics[1]!.activeBlockingPrompt).toEqual({
+      kind: "task_blocking_question",
+      taskId: "T-legacy",
+      question: "Proceed with legacy deploy?\n1. Yes\n2. No",
+      blockingQuestionGeneration: genLegacy,
+      options: ["Yes", "No"],
+    });
+    expect(withPending.topics[1]!.lifecycleStatus).toBe("blocked");
+
+    // Decided, expired, duplicate-revision (either order), or omitted durable item must never
+    // resurrect task_blocking_question or keep the modern topic blocked.
+    for (const durableItems of [
+      [decidedModern],
+      [pendingModern, decidedModern],
+      [decidedModern, pendingModern],
+      [expiredModern],
+      [expiredModern, pendingModern],
+      [],
+    ] as const) {
+      const projected = projectTopicUnits({ items, tasks: [tasks[0]!], durableItems });
+      expect(projected.topics[0]!.activeBlockingPrompt).toBeNull();
+      expect(projected.topics[0]!.lifecycleStatus).not.toBe("blocked");
+    }
+
+    // A separate pending requestId on the same task stays visible and is not merged by taskId/title.
+    const withSecond = projectTopicUnits({
+      items,
+      tasks: [tasks[0]!],
+      durableItems: [decidedModern, separatePendingSameTask],
+    });
+    expect(withSecond.topics[0]!.linkedDurableItems.map((item) => item.requestId)).toEqual([
+      "req-modern",
+      "req-second",
+    ]);
+    expect(withSecond.topics[0]!.activeBlockingPrompt).toEqual({
+      kind: "durable_item",
+      item: separatePendingSameTask,
+      canDecideInTopic: true,
+    });
+  });
+
+  it("matches durable items by exact decisionRef.requestId across sibling tasks and refuses findLast guessing for daemon-sourced items", () => {
+    const tasks: WorkspaceTaskSummary[] = [
+      {
+        taskId: "T-A",
+        title: "Track A",
+        tier: "T2",
+        status: "in_progress",
+        participants: [{ agentId: "shared-lead" }],
+        rootMessageId: "m-shared",
+        leadAgentId: "shared-lead",
+        createdAt: "2026-06-01T00:00:01.000Z",
+        updatedAt: "2026-06-01T00:00:05.000Z",
+      },
+      {
+        taskId: "T-B",
+        title: "Track B",
+        tier: "T2",
+        status: "awaiting_decision",
+        participants: [{ agentId: "shared-lead" }],
+        rootMessageId: "m-shared",
+        leadAgentId: "shared-lead",
+        decisionRef: { requestId: "req-b" },
+        createdAt: "2026-06-01T00:00:02.000Z",
+        updatedAt: "2026-06-01T00:00:06.000Z",
+      },
+    ];
+    const items: StreamItem[] = [
+      makeHumanPrompt({
+        id: "u-shared",
+        messageId: "m-shared",
+        text: "Run both tracks",
+        seq: 1,
+        ts: 1_000,
+      }),
+    ];
+    const durableForB: WorkspaceDurableItem = {
+      workspaceId: "ws-1",
+      requestId: "req-b",
+      sourceAgentId: "shared-lead",
+      sourceTurnId: "turn-b",
+      rootMessageId: "m-shared",
+      kind: "decision",
+      title: "Approve track B",
+      evidence: [],
+      createdAt: "2026-06-01T00:00:06.000Z",
+      revision: 1,
+      status: "pending",
+      source: {
+        type: "task_report",
+        serverId: "srv-1",
+        token: "report-b",
+        taskCreatedAt: "2026-06-01T00:00:02.000Z",
+        protection: "human",
+      },
+    };
+    const sourcedWithoutTopicRef: WorkspaceDurableItem = {
+      workspaceId: "ws-1",
+      requestId: "req-unowned",
+      sourceAgentId: "shared-lead",
+      sourceTurnId: "turn-other",
+      kind: "decision",
+      title: "Unattached daemon-sourced decision",
+      evidence: [],
+      createdAt: "2026-06-01T00:00:07.000Z",
+      revision: 1,
+      status: "pending",
+      source: {
+        type: "task_report",
+        serverId: "srv-1",
+        token: "report-other",
+        taskCreatedAt: "2026-06-01T00:00:03.000Z",
+        protection: "human",
+      },
+    };
+
+    const result = projectTopicUnits({
+      items,
+      tasks,
+      durableItems: [durableForB, sourcedWithoutTopicRef],
+    });
+    expect(result.topics.map((topic) => topic.topicKey)).toEqual(["task:T-A", "task:T-B"]);
+    expect(result.topics[0]!.linkedDurableItems).toEqual([]);
+    expect(result.topics[1]!.linkedDurableItems.map((entry) => entry.requestId)).toEqual(["req-b"]);
+    expect(result.topics[1]!.activeBlockingPrompt).toEqual({
+      kind: "durable_item",
+      item: durableForB,
+      canDecideInTopic: false,
+    });
+  });
+
+  it("hides doomed in-topic actions for older pending generation A when B is current while preserving legacy explicit-scope decisions", () => {
+    const taskCreatedAt = "2026-06-01T00:00:00.000Z";
+    const taskCurrent: WorkspaceTaskSummary = {
+      taskId: "T-gen",
+      title: "Release cutover",
+      tier: "T2",
+      status: "awaiting_decision",
+      participants: [{ agentId: "lead-1" }],
+      rootMessageId: "m-gen",
+      leadAgentId: "lead-1",
+      blockingQuestion: "Approve generation B?",
+      decisionRef: { requestId: "req-B" },
+      createdAt: taskCreatedAt,
+      updatedAt: "2026-06-01T00:05:00.000Z",
+    };
+    const legacyTaskNoRef: WorkspaceTaskSummary = {
+      taskId: "T-legacy-scope",
+      title: "Legacy daemon task",
+      tier: "T2",
+      status: "awaiting_decision",
+      participants: [{ agentId: "lead-2" }],
+      rootMessageId: "m-legacy-scope",
+      leadAgentId: "lead-2",
+      createdAt: "2026-06-01T00:01:00.000Z",
+      updatedAt: "2026-06-01T00:02:00.000Z",
+    };
+    const items: StreamItem[] = [
+      makeHumanPrompt({ id: "u-gen", messageId: "m-gen", text: "Cutover", seq: 1, ts: 1_000 }),
+      makeHumanPrompt({
+        id: "u-legacy-scope",
+        messageId: "m-legacy-scope",
+        text: "Legacy scope",
+        seq: 2,
+        ts: 2_000,
+      }),
+    ];
+    const olderGenerationA: WorkspaceDurableItem = {
+      workspaceId: "ws-1",
+      requestId: "req-A",
+      sourceAgentId: "lead-1",
+      sourceTurnId: "turn-a",
+      taskId: "T-gen",
+      topicKey: "task:T-gen",
+      rootMessageId: "m-gen",
+      kind: "decision",
+      title: "Approve generation A",
+      evidence: [],
+      createdAt: "2026-06-01T00:01:00.000Z",
+      revision: 0,
+      status: "pending",
+      source: {
+        type: "legacy_task_question",
+        serverId: "srv-1",
+        token: "gen-a",
+        taskCreatedAt,
+        protection: "human",
+      },
+    };
+    const currentGenerationB: WorkspaceDurableItem = {
+      ...olderGenerationA,
+      requestId: "req-B",
+      sourceTurnId: "turn-b",
+      title: "Approve generation B",
+      createdAt: "2026-06-01T00:05:00.000Z",
+      source: {
+        type: "legacy_task_question",
+        serverId: "srv-1",
+        token: "gen-b",
+        taskCreatedAt,
+        protection: "human",
+      },
+    };
+    const legacyExplicitA: WorkspaceDurableItem = {
+      workspaceId: "ws-1",
+      requestId: "legacy-a",
+      sourceAgentId: "lead-2",
+      sourceTurnId: "turn-l1",
+      taskId: "T-legacy-scope",
+      topicKey: "task:T-legacy-scope",
+      kind: "decision",
+      title: "Legacy decision A",
+      evidence: [],
+      createdAt: "2026-06-01T00:02:00.000Z",
+      revision: 1,
+      status: "pending",
+    };
+    const legacyExplicitB: WorkspaceDurableItem = {
+      ...legacyExplicitA,
+      requestId: "legacy-b",
+      sourceTurnId: "turn-l2",
+      title: "Legacy decision B",
+    };
+
+    expect(isNonCurrentTaskDecision(olderGenerationA, taskCurrent)).toBe(true);
+    expect(isNonCurrentTaskDecision(currentGenerationB, taskCurrent)).toBe(false);
+    expect(canDecideDurableItemInTopic(olderGenerationA, "T-gen", taskCurrent)).toBe(false);
+    expect(canDecideDurableItemInTopic(currentGenerationB, "T-gen", taskCurrent)).toBe(true);
+
+    // Both A and B pending while B is current: topic card exposes only B for in-topic decision;
+    // A stays out of topic decision prompts so it cannot invoke a doomed topic.decide RPC.
+    const bothPending = projectTopicUnits({
+      items,
+      tasks: [taskCurrent, legacyTaskNoRef],
+      durableItems: [olderGenerationA, currentGenerationB, legacyExplicitA, legacyExplicitB],
+    });
+    const modernTopic = bothPending.topics[0]!;
+    expect(modernTopic.activeBlockingPrompt).toEqual({
+      kind: "durable_item",
+      item: currentGenerationB,
+      canDecideInTopic: true,
+    });
+    expect(selectTopicDecisionPrompts(modernTopic, false).prompts).toEqual([
+      {
+        kind: "durable_item",
+        item: currentGenerationB,
+        canDecideInTopic: true,
+      },
+    ]);
+
+    // Legacy daemon without decisionRef or source keeps both explicitly scoped decisions actionable.
+    const legacyTopic = bothPending.topics[1]!;
+    expect(selectTopicDecisionPrompts(legacyTopic, false).prompts).toEqual([
+      { kind: "durable_item", item: legacyExplicitA, canDecideInTopic: true },
+      { kind: "durable_item", item: legacyExplicitB, canDecideInTopic: true },
+    ]);
+
+    // After B is decided and task.decisionRef clears, older generation A still must not surface
+    // doomed in-topic decision actions (it remains decidable via workspace decision detail).
+    const afterBDecided = projectTopicUnits({
+      items: [items[0]!],
+      tasks: [{ ...taskCurrent, status: "in_progress", decisionRef: undefined }],
+      durableItems: [
+        olderGenerationA,
+        {
+          ...currentGenerationB,
+          status: "decided",
+          decision: "approve",
+          decidedAt: "2026-06-01T00:06:00.000Z",
+          revision: 1,
+        },
+      ],
+    });
+    const topicAfterB = afterBDecided.topics[0]!;
+    expect(topicAfterB.activeBlockingPrompt).toEqual({
+      kind: "durable_item",
+      item: olderGenerationA,
+      canDecideInTopic: false,
+    });
+    expect(selectTopicDecisionPrompts(topicAfterB, false).prompts).toEqual([]);
+  });
+
+  it("handles legacy_task_question migration race before task.decisionRef arrives and deduplicates duplicate task snapshots", () => {
+    const taskCreatedAt = "2026-06-01T00:00:00.000Z";
+    const gen = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const preMigrationTask: WorkspaceTaskSummary = {
+      taskId: "T-mig",
+      title: "Migrate schema",
+      tier: "T2",
+      status: "awaiting_decision",
+      participants: [{ agentId: "lead-1" }],
+      rootMessageId: "m-mig",
+      leadAgentId: "lead-1",
+      blockingQuestion: "Run migration now?\n1. Yes\n2. Later",
+      blockingQuestionGeneration: gen,
+      createdAt: taskCreatedAt,
+      updatedAt: "2026-06-01T00:02:00.000Z",
+    };
+    const items: StreamItem[] = [
+      makeHumanPrompt({
+        id: "u-mig",
+        messageId: "m-mig",
+        text: "Migrate schema",
+        seq: 1,
+        ts: 1_000,
+      }),
+    ];
+    const migratedPending: WorkspaceDurableItem = {
+      workspaceId: "ws-1",
+      requestId: "req-mig",
+      sourceAgentId: "lead-1",
+      sourceTurnId: "turn-mig",
+      taskId: "T-mig",
+      topicKey: "task:T-mig",
+      rootMessageId: "m-mig",
+      kind: "decision",
+      title: "Run migration now?",
+      evidence: [],
+      createdAt: "2026-06-01T00:02:00.000Z",
+      revision: 0,
+      status: "pending",
+      source: {
+        type: "legacy_task_question",
+        serverId: "srv-1",
+        token: gen,
+        taskCreatedAt,
+        protection: "human",
+      },
+    };
+    const migratedDecided: WorkspaceDurableItem = {
+      ...migratedPending,
+      status: "decided",
+      decision: "approve",
+      decidedAt: "2026-06-01T00:03:00.000Z",
+      revision: 1,
+    };
+
+    // Pending migrated item arrived before task.decisionRef: stays actionable in-topic (no blank blocked card).
+    expect(isNonCurrentTaskDecision(migratedPending, preMigrationTask)).toBe(false);
+    expect(canDecideDurableItemInTopic(migratedPending, "T-mig", preMigrationTask)).toBe(true);
+    const pendingRace = projectTopicUnits({
+      items,
+      tasks: [preMigrationTask],
+      durableItems: [migratedPending],
+    });
+    expect(pendingRace.topics[0]!.activeBlockingPrompt).toEqual({
+      kind: "durable_item",
+      item: migratedPending,
+      canDecideInTopic: true,
+    });
+    expect(selectTopicDecisionPrompts(pendingRace.topics[0]!, false).prompts).toEqual([
+      { kind: "durable_item", item: migratedPending, canDecideInTopic: true },
+    ]);
+
+    // Decided migrated item (with or without stale pending revision in either order) must not
+    // resurrect task_blocking_question or blocked status before task updates.
+    for (const durableItems of [
+      [migratedDecided],
+      [migratedPending, migratedDecided],
+      [migratedDecided, migratedPending],
+    ] as const) {
+      const resolvedRace = projectTopicUnits({
+        items,
+        tasks: [preMigrationTask],
+        durableItems,
+      });
+      expect(resolvedRace.topics[0]!.activeBlockingPrompt).toBeNull();
+      expect(resolvedRace.topics[0]!.lifecycleStatus).not.toBe("blocked");
+      expect(selectTopicDecisionPrompts(resolvedRace.topics[0]!, false).prompts).toEqual([]);
+    }
+
+    // Duplicate task snapshots with stale older updatedAt after newer updatedAt pick the newest
+    // task without duplicating sibling topic cards.
+    const newerTask: WorkspaceTaskSummary = {
+      ...preMigrationTask,
+      status: "in_progress",
+      blockingQuestion: undefined,
+      updatedAt: "2026-06-01T00:04:00.000Z",
+    };
+    const dedupedTasks = projectTopicUnits({
+      items,
+      tasks: [newerTask, preMigrationTask],
+      durableItems: [],
+    });
+    expect(dedupedTasks.topics).toHaveLength(1);
+    expect(dedupedTasks.topics[0]!.task).toEqual(newerTask);
+    expect(dedupedTasks.topics[0]!.activeBlockingPrompt).toBeNull();
   });
 });

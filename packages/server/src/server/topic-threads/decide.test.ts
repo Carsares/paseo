@@ -198,6 +198,171 @@ const answer = {
   note: "Friday",
 } as const;
 
+test("an independent acceptance preserves pending human decisions across approval recovery", async () => {
+  const { ledger, durable, open } = await scenario();
+  const [task] = await ledger.list(request.workspaceId);
+  const blocker = await durable.createTaskDecision({
+    workspaceId: request.workspaceId,
+    task: task!,
+    sourceAgentId: "lead",
+    sourceTurnId: "report-turn",
+    summary: "Still requires approval",
+    source: {
+      type: "task_report",
+      token: "report",
+      serverId: "host",
+      protection: "human",
+      taskCreatedAt: task!.createdAt,
+    },
+  });
+  const failing = open({
+    durableItems: {
+      get: durable.get.bind(durable),
+      getCommittedTopicDecision: durable.getCommittedTopicDecision.bind(durable),
+      decide: async (input, guard, options) => {
+        const completion = options!.taskCompletion!;
+        return durable.decide(input, guard, {
+          ...options,
+          taskCompletion: {
+            ...completion,
+            commitTask: async () => {
+              throw new Error("Lost the task write");
+            },
+          },
+        });
+      },
+    },
+  });
+  const input = { ...request, dispatchFollowup: false };
+  await expect(failing.decide(input, actor)).resolves.toMatchObject({
+    errorCode: "topic_decision_resume_required",
+    durableItem: { status: "decided", revision: 1 },
+  });
+  await expect(open().decide(input, actor)).resolves.toMatchObject({
+    error: null,
+    durableItem: { status: "decided", revision: 1 },
+    task: { status: "awaiting_decision" },
+  });
+  await durable.reconcileTaskClosures(
+    request.workspaceId,
+    await ledger.readCommitted(request.workspaceId),
+  );
+  await expect(
+    durable.get({
+      serverId: "host",
+      workspaceId: request.workspaceId,
+      requestId: blocker.requestId,
+    }),
+  ).resolves.toMatchObject({ status: "pending", revision: 0 });
+});
+
+test("commits a legacy answer through the exact durable item and fences stale replies", async () => {
+  const { home, ledger, durable, open, readTask } = await scenario();
+  const unbind = ledger.bindTaskDecisions({
+    serverId: "host",
+    list: (workspaceId) => durable.readTaskDecisions(workspaceId),
+    migrate: (workspaceId, task, generation) =>
+      durable.createTaskDecision({
+        workspaceId,
+        task,
+        sourceAgentId: "main",
+        sourceTurnId: generation,
+        summary: task.blockingQuestion,
+        topicKey: request.topicKey,
+        source: {
+          type: "legacy_task_question",
+          token: generation,
+          serverId: "host",
+          protection: "human",
+          taskCreatedAt: task.createdAt,
+        },
+      }),
+    expireReassigned: async () => {},
+  });
+  onTestFinished(unbind);
+  const { decide, router } = open();
+  const first = await readTask();
+  const file = join(home, "tasks", `${request.workspaceId}.json`);
+  const [migrated] = JSON.parse(await readFile(file, "utf8"));
+  expect(migrated.decisionRef).toEqual(first.decisionRef);
+  expect(migrated).not.toHaveProperty("blockingQuestion");
+  expect(migrated).not.toHaveProperty("blockingQuestionGeneration");
+  // An existing mixed-format ledger can contain stale copies. Readers must use the durable item.
+  await writeFile(
+    file,
+    JSON.stringify([
+      {
+        ...migrated,
+        blockingQuestion: "Stale disk copy",
+        blockingQuestionGeneration: "b38dfca0-c49a-4868-b50b-2886edec263b",
+      },
+    ]),
+  );
+  const reopened = new WorkspaceTaskLedgerStore(home);
+  expect((await reopened.readCommitted(request.workspaceId))[0]).toEqual(first);
+  expect((await reopened.list(request.workspaceId))[0]).toEqual(first);
+  const [normalized] = JSON.parse(await readFile(file, "utf8"));
+  expect(normalized).toEqual(migrated);
+  const second = await ledger.upsert(request.workspaceId, {
+    taskId: "ship",
+    blockingQuestion: first.blockingQuestion,
+  });
+  expect(second.decisionRef).toBeDefined();
+  expect(second.decisionRef).not.toEqual(first.decisionRef);
+  const oldAnswer = {
+    ...answer,
+    expectedBlockingQuestionGeneration: first.blockingQuestionGeneration,
+  };
+  await expect(decide(oldAnswer, actor)).resolves.toMatchObject({
+    accepted: false,
+    errorCode: "stale_blocking_question",
+  });
+  const reply = await router.reply({
+    type: "workspace.topic.reply.request",
+    requestId: "ordinary",
+    workspaceId: request.workspaceId,
+    mainAgentId: request.mainAgentId,
+    taskId: "ship",
+    topicKey: request.topicKey,
+    rootMessageId: "first",
+    clientMessageId: "ordinary",
+    text: "A new message in the topic",
+  });
+  expect(reply.payload.error).toBeNull();
+  await vi.waitFor(async () =>
+    expect((await readTask()).latestReplyPreview).toBe("I applied the decision."),
+  );
+  expect((await readTask()).decisionRef).toEqual(second.decisionRef);
+
+  const currentAnswer = {
+    ...answer,
+    clientMessageId: "answer-current",
+    expectedBlockingQuestionGeneration: second.blockingQuestionGeneration,
+    dispatchFollowup: false,
+  };
+  const result = await decide(currentAnswer, actor);
+  expect(result).toMatchObject({
+    accepted: true,
+    durableItem: {
+      ...second.decisionRef,
+      status: "decided",
+      revision: 1,
+      decision: "request_changes",
+      note: "Friday",
+    },
+    task: { status: "in_progress" },
+  });
+  expect(result.task?.decisionRef).toBeUndefined();
+  expect((await decide(currentAnswer, actor)).durableItem).toEqual(result.durableItem);
+  expect(
+    await durable.get({
+      workspaceId: request.workspaceId,
+      serverId: "host",
+      requestId: first.decisionRef!.requestId,
+    }),
+  ).toMatchObject({ status: "pending", revision: 0 });
+});
+
 test("pure approval completes the task, backfills the anchor, and never starts an agent", async () => {
   const { open, dispatch, broadcast } = await scenario();
   const { decide, store } = open();

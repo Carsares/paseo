@@ -404,6 +404,8 @@ interface LegacyParentReportDispatch {
   identity: ParentReportDispatch;
   callerAgentId: string;
   workspaceId: string | null | undefined;
+  // Old in-process receipts can lack this admission metadata.
+  assignment?: "task" | "ordinary";
   turnId?: string;
   mainAtStart: Promise<boolean>;
 }
@@ -8832,6 +8834,7 @@ export class AgentManager {
     messageId: string,
     status: "completed" | "blocked",
     attribution?: TaskReportAttribution,
+    boundReportId?: string,
   ) {
     const agent = attribution?.agent ?? this.agents.get(agentId);
     if (!agent) return;
@@ -8845,6 +8848,18 @@ export class AgentManager {
       attribution?.order,
     );
     if (attribution?.explicitlyUnbound) return;
+    if (boundReportId) {
+      return this.observeTaskLedgerEvent(
+        agent,
+        event,
+        attribution?.correlation,
+        async () => (task) =>
+          task.localTaskReports?.some(
+            (report) => report.reportId === boundReportId && report.agentId === agentId,
+          ) === true,
+        false,
+      );
+    }
     if (attribution?.topicTask)
       return this.recordScopedTopicReport(agent, event, attribution.topicTask);
     const pending = attribution?.pending;
@@ -9072,6 +9087,7 @@ export class AgentManager {
       identity: { messageId, runToken: run.token },
       callerAgentId,
       workspaceId: agent.workspaceId,
+      assignment: currentTaskDispatchAdmission(messageId) ? "task" : "ordinary",
       mainAtStart,
     };
   }
@@ -11097,6 +11113,7 @@ export class AgentManager {
     if (isCorrection && !isCorrection.current()) throw new AgentTurnStartCanceledError();
     const text = submittedPromptText(prompt);
     const messages = parseAgentMessages(text);
+    if (this.isLegacyLocalReportTurn(workspaceId, promptStart, messages)) return undefined;
     const scope = this.autopilotTurnScope({
       workspaceId,
       agent,
@@ -11269,6 +11286,44 @@ export class AgentManager {
           (source?.kind === "agent-message" && !!source.reportStatus),
       )
     );
+  }
+
+  private isLegacyLocalReportTurn(
+    workspaceId: string,
+    promptStart: ForegroundPromptStart | undefined,
+    messages: ReturnType<typeof parseAgentMessages>,
+  ): boolean {
+    if (isHumanForegroundPrompt(promptStart) || !messages?.length) return false;
+    if (!this.hasLegacyLocalReportMessages(messages)) return false;
+    const registry = this.workspaceRegistry;
+    const workspace = registry?.getCommitted?.(workspaceId);
+    return (
+      !!registry &&
+      !!workspace &&
+      !workspace.topic &&
+      !workspace.archivedAt &&
+      !isWorkspaceArchivePending(registry, workspaceId)
+    );
+  }
+
+  private hasLegacyLocalReportMessages(
+    messages: NonNullable<ReturnType<typeof parseAgentMessages>>,
+  ) {
+    let hasLocalReport = false;
+    for (const { source } of messages) {
+      if (source?.kind !== "agent-message" && source?.kind !== "agent-notification") return false;
+      if (source.taskId || source.rootMessageId) return false;
+      if (source.kind === "agent-message") {
+        if (!source.reportStatus || source.serverId !== this.serverId) return false;
+        hasLocalReport = true;
+      } else if (
+        source.event !== "finished" ||
+        (source.serverId ?? this.serverId) !== this.serverId
+      ) {
+        return false;
+      }
+    }
+    return hasLocalReport;
   }
 
   supportsMainControlAutopilot(agentId: string): boolean | undefined {
@@ -11909,8 +11964,7 @@ export class AgentManager {
     if (!task) return true;
     // Remote participants cannot be proven settled through the local run tracker.
     return (
-      task.status === "awaiting_decision" ||
-      Boolean(task.blockingQuestion) ||
+      Boolean(task.decisionRef) ||
       task.participants.some((participant) =>
         Boolean(participant.serverId && participant.serverId !== serverId),
       )

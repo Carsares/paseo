@@ -63,7 +63,7 @@ function canBypassTaskReport(
   if ((task.leadServerId ?? check.localServerId) !== check.childServerId) return false;
   if (hasReportFileConflict(task, check)) return false;
   if (check.status === "blocked") return true;
-  if (task.status === "awaiting_decision" || task.blockingQuestion?.trim()) return false;
+  if (task.decisionRef) return false;
   return task.closure?.verification?.state !== "failed";
 }
 
@@ -112,14 +112,10 @@ export function taskReportOutcomePatch({
   touchedFiles: readonly string[];
 }): WorkspaceTaskTurnOutcomePatch {
   const patch: WorkspaceTaskTurnOutcomePatch = { touchedFiles: [...touchedFiles] };
-  if (status === "blocked") {
-    patch.status = "awaiting_decision";
-    patch.blockingQuestion = [...summary].slice(0, 600).join("");
-  } else if (status === "completed" && bypassMainControl) {
+  if (status === "completed" && bypassMainControl) {
     patch.status = "completed";
     patch.handoffSummary = [...summary].slice(0, 600).join("");
     patch.latestReplyPreview = [...summary].slice(0, 240).join("");
-    patch.blockingQuestion = null;
   }
   return patch;
 }

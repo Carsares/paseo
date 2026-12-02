@@ -13,6 +13,8 @@ import {
   updateWorkspaceTopic,
 } from "../workspace-registry.js";
 import { AgentStorage } from "../agent/agent-storage.js";
+import * as atomicFile from "../atomic-file.js";
+import { DurableItemEvidenceError } from "./evidence.js";
 import {
   DurableItemConflictError,
   DurableItemStore,
@@ -32,6 +34,255 @@ const workspaceId = "topic";
 const requestId = "accept-release";
 const sourceAgentId = "lead";
 const now = new Date("2026-11-01T00:00:00.000Z").toISOString();
+
+test("retains exact task and source identity across reassignment and expired report replays", async () => {
+  const { dir, openStore } = await scenario();
+  const ledger = new WorkspaceTaskLedgerStore(dir);
+  const store = openStore(serverId, ledger);
+  const task = await ledger.upsert(workspaceId, {
+    taskId: "same",
+    title: "Task",
+    rootMessageId: "old",
+  });
+  const input = {
+    workspaceId,
+    task,
+    sourceAgentId,
+    sourceTurnId: "turn",
+    summary: "Check the result",
+    source: {
+      type: "task_report",
+      serverId,
+      token: "receipt",
+      taskCreatedAt: task.createdAt,
+      protection: "internal",
+    },
+    rootMessageId: "old",
+  } as const;
+  const [first, duplicate] = await Promise.all([
+    store.createTaskDecision(input),
+    store.createTaskDecision(input),
+  ]);
+  expect(duplicate).toEqual(first);
+  const remote = await store.createTaskDecision({
+    ...input,
+    source: { ...input.source, serverId: "remote" },
+  });
+  const human = await store.createTaskDecision({
+    ...input,
+    source: { ...input.source, protection: "human", token: "redline" },
+  });
+  await ledger.upsert(workspaceId, { taskId: task.taskId, rootMessageId: "new" });
+  expect((await store.list({ serverId, workspaceId, statusFilter: "pending" })).items).toEqual([
+    human,
+  ]);
+  const other = await store.createTaskDecision({
+    ...input,
+    source: { ...input.source, token: "independent-internal" },
+  });
+  await store.expireReassignedTaskDecisions(
+    workspaceId,
+    task,
+    serverId,
+    sourceAgentId,
+    first.requestId,
+  );
+  expect(await store.createTaskDecision(input)).toMatchObject({
+    requestId: first.requestId,
+    status: "expired",
+    resolutionReason: "superseded",
+    revision: 1,
+  });
+  const restarted = openStore();
+  for (const { requestId: itemId } of [remote, human, other])
+    expect(await restarted.get({ serverId, workspaceId, requestId: itemId })).toMatchObject({
+      status: "pending",
+    });
+  const later = new Date(Date.parse(task.createdAt) + 1).toISOString();
+  const recreated = await restarted.createTaskDecision({
+    ...input,
+    task: { ...task, createdAt: later },
+    source: { ...input.source, taskCreatedAt: later },
+  });
+  expect(recreated.status).toBe("pending");
+  expect(recreated.requestId).not.toBe(first.requestId);
+});
+
+test("recovers an agent decision after its ledger write fails and preserves compatibility reads", async () => {
+  const { dir, openStore, decide } = await scenario();
+  const ledger = new WorkspaceTaskLedgerStore(dir);
+  const durable = openStore(serverId, ledger);
+  const bind = (reader: WorkspaceTaskLedgerStore, store: DurableItemStore) =>
+    reader.bindTaskDecisions({
+      serverId,
+      list: (id) => store.readTaskDecisions(id),
+      migrate: async () => undefined,
+      expireReassigned: async () => {},
+    });
+  const unbind = bind(ledger, durable);
+  onTestFinished(unbind);
+  const taskId = "ship";
+  const task = await ledger.upsert(workspaceId, { taskId, title: "Ship", status: "in_progress" });
+  const evidencePath = join(dir, "proof.txt");
+  await writeFile(evidencePath, "first version");
+  const register = (token: string) => (current: typeof task) =>
+    durable.createTaskDecision({
+      workspaceId,
+      task: current,
+      sourceAgentId,
+      sourceTurnId: "turn-1",
+      title: "Choose the release date",
+      summary: "Can we ship Friday?",
+      evidence: [{ type: "file", path: "proof.txt" }],
+      source: {
+        type: "agent_request",
+        serverId,
+        token,
+        taskCreatedAt: current.createdAt,
+        protection: "human",
+      },
+    });
+  const file = join(dir, "tasks", `${workspaceId}.json`);
+  const originalWrite = atomicFile.writeJsonFileAtomic;
+  const write = vi
+    .spyOn(atomicFile, "writeJsonFileAtomic")
+    .mockImplementation(async (path, ...args) => {
+      if (path.endsWith(`/tasks/${workspaceId}.json`)) throw new Error("Lost ledger rename");
+      await originalWrite(path, ...args);
+    });
+  try {
+    await expect(
+      ledger.bindAgentTaskDecision(workspaceId, taskId, register("first")),
+    ).rejects.toThrow("Lost ledger rename");
+    expect((await ledger.readCommitted(workspaceId))[0]).toEqual(task);
+  } finally {
+    write.mockRestore();
+  }
+
+  unbind();
+  const reopened = new WorkspaceTaskLedgerStore(dir);
+  const reopenedDurable = openStore(serverId, reopened);
+  onTestFinished(bind(reopened, reopenedDurable));
+  const [{ item }] = await reopenedDurable.readTaskDecisions(workspaceId);
+  const compat = {
+    status: "awaiting_decision",
+    decisionRef: { requestId: item.requestId },
+    blockingQuestion: "Can we ship Friday?",
+    blockingQuestionGeneration: item.requestId,
+  };
+  expect((await reopened.list(workspaceId))[0]).toMatchObject(compat);
+  expect((await reopened.readCommitted(workspaceId))[0]).toMatchObject(compat);
+  await expect(
+    reopened.setBlockingTaskStatus(
+      workspaceId,
+      {
+        taskId,
+        status: "canceled",
+        expectedUpdatedAt: task.updatedAt,
+      },
+      () => {},
+    ),
+  ).resolves.toMatchObject({ status: "stale_task", task: compat });
+  await expect(
+    reopened.bindAgentTaskDecision(workspaceId, taskId, register("first")),
+  ).resolves.toEqual(item);
+  await expect(
+    reopened.bindAgentTaskDecision(workspaceId, taskId, register("second")),
+  ).rejects.toBeInstanceOf(DurableItemConflictError);
+  await reopened.syncFromTurnOutcome(workspaceId, taskId, (current) => {
+    expect(current).toMatchObject(compat);
+    return { latestReplyPreview: "Updated from a report" };
+  });
+  const [stored] = JSON.parse(await readFile(file, "utf8"));
+  expect(stored).toMatchObject({
+    decisionRef: compat.decisionRef,
+    latestReplyPreview: "Updated from a report",
+  });
+  expect(stored).not.toHaveProperty("blockingQuestion");
+  expect(stored).not.toHaveProperty("blockingQuestionGeneration");
+  expect(await reopenedDurable.readTaskDecisions(workspaceId)).toMatchObject([{ item }]);
+
+  await writeFile(evidencePath, "modified after the request");
+  await expect(
+    reopenedDurable.decide({ ...decide, durableItemRequestId: item.requestId }),
+  ).rejects.toBeInstanceOf(DurableItemEvidenceError);
+  expect((await reopened.list(workspaceId))[0]).toMatchObject(compat);
+  await reopenedDurable.decide({
+    ...decide,
+    decision: "reject",
+    durableItemRequestId: item.requestId,
+  });
+  expect((await reopened.readCommitted(workspaceId))[0]?.blockingQuestion).toBeUndefined();
+  expect((await reopened.list(workspaceId))[0]).toMatchObject({ status: "in_progress" });
+});
+
+test("replacing a dispatch on the same agent expires only the internal blocker from that dispatch", async () => {
+  const { dir, openStore } = await scenario();
+  const ledger = new WorkspaceTaskLedgerStore(dir);
+  const durable = openStore(serverId, ledger);
+  onTestFinished(
+    ledger.bindTaskDecisions({
+      serverId,
+      list: (id) => durable.readTaskDecisions(id),
+      migrate: async () => undefined,
+      expireReassigned: (id, task, previous) =>
+        durable.expireReassignedTaskDecisions(
+          id,
+          task,
+          previous.serverId ?? serverId,
+          previous.agentId,
+          previous.requestId,
+        ),
+    }),
+  );
+  const taskId = "ship";
+  const dispatch = { messageId: "old-message", agentId: sourceAgentId, mainAgentId: "main" };
+  const update = { taskId, title: "Ship", leadAgentId: sourceAgentId, leadServerId: serverId };
+  const task = await ledger.upsert(workspaceId, update, [], {
+    ...dispatch,
+    expectedTaskCreatedAt: null,
+  });
+  expect(
+    await ledger.reserveLocalTaskReport(
+      workspaceId,
+      taskId,
+      dispatch,
+      "original-report",
+      task.createdAt,
+    ),
+  ).toBe(true);
+  const create = (reportId: string, protection: "internal" | "human") =>
+    durable.createTaskDecision({
+      workspaceId,
+      task,
+      sourceAgentId,
+      sourceTurnId: "original-turn",
+      source: {
+        type: "task_report",
+        token: JSON.stringify([serverId, sourceAgentId, reportId]),
+        serverId,
+        taskCreatedAt: task.createdAt,
+        protection,
+      },
+    });
+  const internal = await create("original-report", "internal");
+  const human = await create("human-review", "human");
+  const unrelated = await create("unrelated", "internal");
+
+  await ledger.upsert(workspaceId, update, [], {
+    ...dispatch,
+    messageId: "replacement",
+    replacesMessageId: dispatch.messageId,
+    expectedTaskCreatedAt: task.createdAt,
+  });
+  await expect(
+    durable.get({ workspaceId, serverId, requestId: internal.requestId }),
+  ).resolves.toMatchObject({ status: "expired", resolutionReason: "superseded" });
+  for (const item of [human, unrelated])
+    await expect(
+      durable.get({ workspaceId, serverId, requestId: item.requestId }),
+    ).resolves.toEqual(item);
+});
 
 async function scenario(cwd?: string) {
   const dir = await mkdtemp(join(tmpdir(), "paseo-durable-items-"));

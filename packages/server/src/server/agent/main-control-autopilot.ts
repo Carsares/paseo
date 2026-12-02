@@ -766,12 +766,14 @@ export class MainControlAutopilot {
     workspaceId: string,
     tasks: readonly {
       taskId: string;
+      decisionRef?: { requestId: string };
       blockingQuestion?: string;
       blockingQuestionGeneration?: string;
     }[],
   ) {
     const active = tasks.flatMap((task) =>
-      task.blockingQuestion && task.blockingQuestionGeneration
+      // COMPAT(taskDecisionGates): added in v0.18.0. Reconcile old blocker gates until legacy ledgers migrate.
+      !task.decisionRef && task.blockingQuestion && task.blockingQuestionGeneration
         ? [
             {
               scope: { workspaceId, topicKey: "task:" + task.taskId },
