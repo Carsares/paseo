@@ -5,7 +5,9 @@ import { AbortController as BasicAbortController } from "abort-controller";
 import {
   applyDurableItemRevision,
   getDurableItemDecisionBlock,
+  itemAddress,
   listDurableItems,
+  mergeDurableItemList,
   selectPendingDurableItems,
   submitDurableItemDecision,
 } from "./model";
@@ -157,5 +159,227 @@ describe("durable item decisions", () => {
         item: { ...pending, kind: "authorization", evidence: [] },
       }),
     ).toBeUndefined();
+  });
+
+  it("defers pre-read same-revision pushes to the authoritative list while keeping higher revisions and during-read pushes", () => {
+    const decisionBase: WorkspaceDurableItem = {
+      ...pending,
+      kind: "decision",
+      revision: 2,
+    };
+    const preReadEligible: WorkspaceDurableItem = {
+      ...decisionBase,
+      requestId: "pre-read",
+      bulkDismissEligible: true,
+    };
+    const authoritativeRevoked: WorkspaceDurableItem = {
+      ...decisionBase,
+      requestId: "pre-read",
+    };
+    const duringReadRevoked: WorkspaceDurableItem = {
+      ...decisionBase,
+      requestId: "during-read",
+    };
+    const staleListEligible: WorkspaceDurableItem = {
+      ...decisionBase,
+      requestId: "during-read",
+      bulkDismissEligible: true,
+    };
+    const higherRevisionClosed: WorkspaceDurableItem = {
+      ...decisionBase,
+      requestId: "closed-higher",
+      status: "expired",
+      revision: 3,
+      expiredAt: "2026-01-02T00:00:00Z",
+      resolutionReason: "dismissed",
+    };
+    const staleListClosedPending: WorkspaceDurableItem = {
+      ...decisionBase,
+      requestId: "closed-higher",
+      bulkDismissEligible: true,
+    };
+    const addedDuringRead: WorkspaceDurableItem = {
+      ...decisionBase,
+      requestId: "added-during-read",
+      bulkDismissEligible: true,
+    };
+
+    const updates = new Map([
+      [itemAddress(preReadEligible), { item: preReadEligible, sequence: 1, membershipSequence: 1 }],
+      [
+        itemAddress(higherRevisionClosed),
+        { item: higherRevisionClosed, sequence: 2, membershipSequence: 2 },
+      ],
+      [
+        itemAddress(duringReadRevoked),
+        { item: duringReadRevoked, sequence: 4, membershipSequence: 4 },
+      ],
+      [itemAddress(addedDuringRead), { item: addedDuringRead, sequence: 5, membershipSequence: 5 }],
+    ]);
+
+    const merged = mergeDurableItemList(
+      [authoritativeRevoked, staleListEligible, staleListClosedPending],
+      updates,
+      3,
+      undefined,
+    );
+    expect(merged).toEqual([authoritativeRevoked, duringReadRevoked, addedDuringRead]);
+    expect(merged[0]).not.toHaveProperty("bulkDismissEligible");
+    expect(merged[1]).not.toHaveProperty("bulkDismissEligible");
+  });
+
+  it("distinguishes snapshot field updates from authoritative host membership events", () => {
+    const base: WorkspaceDurableItem = {
+      ...pending,
+      kind: "decision",
+      revision: 2,
+    };
+    const hostMemberBefore: WorkspaceDurableItem = {
+      ...base,
+      requestId: "existing-member",
+      bulkDismissEligible: true,
+    };
+    const wsSnapshotRevoked: WorkspaceDurableItem = {
+      ...base,
+      requestId: "existing-member",
+    };
+    const wsSnapshotAbsent: WorkspaceDurableItem = {
+      ...base,
+      requestId: "ws-absent",
+      bulkDismissEligible: true,
+    };
+    const liveThenWsRevoked: WorkspaceDurableItem = {
+      ...base,
+      requestId: "live-then-ws",
+    };
+    const preReadLiveThenWs: WorkspaceDurableItem = {
+      ...base,
+      requestId: "pre-read-live-then-ws",
+    };
+
+    const updates = new Map([
+      // Snapshot-only update (membershipSequence: null) updates existing host member fields.
+      [
+        itemAddress(wsSnapshotRevoked),
+        { item: wsSnapshotRevoked, sequence: 5, membershipSequence: null },
+      ],
+      // Snapshot-only update for an absent item MUST NOT insert into host list.
+      [
+        itemAddress(wsSnapshotAbsent),
+        { item: wsSnapshotAbsent, sequence: 6, membershipSequence: null },
+      ],
+      // Live push arrived during read (seq 4 > 3), then workspace snapshot updated fields at seq 7.
+      [
+        itemAddress(liveThenWsRevoked),
+        { item: liveThenWsRevoked, sequence: 7, membershipSequence: 4 },
+      ],
+      // Live push predated read (seq 2 < 3), then workspace snapshot updated fields at seq 8.
+      [
+        itemAddress(preReadLiveThenWs),
+        { item: preReadLiveThenWs, sequence: 8, membershipSequence: 2 },
+      ],
+    ]);
+
+    const hostMerged = mergeDurableItemList([hostMemberBefore], updates, 3, undefined);
+    expect(hostMerged).toEqual([wsSnapshotRevoked, liveThenWsRevoked]);
+    expect(hostMerged[0]).not.toHaveProperty("bulkDismissEligible");
+    expect(hostMerged[1]).not.toHaveProperty("bulkDismissEligible");
+
+    // Workspace-scoped reads still incorporate newer workspace-scope items by sequence.
+    const workspaceMerged = mergeDurableItemList([hostMemberBefore], updates, 3, base.workspaceId);
+    expect(workspaceMerged).toEqual([
+      wsSnapshotRevoked,
+      wsSnapshotAbsent,
+      liveThenWsRevoked,
+      preReadLiveThenWs,
+    ]);
+  });
+
+  it("records per-page request-start order across pagination and applies it during merge", async () => {
+    const page1Item: WorkspaceDurableItem = {
+      ...pending,
+      requestId: "p1",
+      kind: "decision",
+      revision: 2,
+      bulkDismissEligible: true,
+    };
+    const page1ItemRevoked: WorkspaceDurableItem = {
+      ...pending,
+      requestId: "p1",
+      kind: "decision",
+      revision: 2,
+    };
+    const page2ItemRevoked: WorkspaceDurableItem = {
+      ...pending,
+      requestId: "p2",
+      kind: "decision",
+      revision: 2,
+    };
+    const page2ItemOlderEligible: WorkspaceDurableItem = {
+      ...pending,
+      requestId: "p2",
+      kind: "decision",
+      revision: 2,
+      bulkDismissEligible: true,
+    };
+    const crossPageHigher: WorkspaceDurableItem = {
+      ...pending,
+      requestId: "cross-higher",
+      kind: "decision",
+      revision: 3,
+      bulkDismissEligible: true,
+    };
+    const crossPageLower: WorkspaceDurableItem = {
+      ...pending,
+      requestId: "cross-higher",
+      kind: "decision",
+      revision: 2,
+      bulkDismissEligible: true,
+    };
+
+    let order = 0;
+    const itemOrders = new Map<string, number>();
+    const list = vi
+      .fn<DaemonClient["listWorkspaceDurableItems"]>()
+      .mockResolvedValueOnce(page([page1Item, crossPageHigher], "page-2"))
+      .mockResolvedValueOnce(page([page2ItemRevoked, crossPageLower]));
+
+    const items = await listDurableItems(
+      { listWorkspaceDurableItems: list },
+      { pendingOnly: true },
+      new AbortController().signal,
+      {
+        nextPageOrder: () => {
+          order += 2;
+          return order;
+        },
+        itemOrders,
+      },
+    );
+
+    expect(itemOrders.get(itemAddress(page1Item))).toBe(2);
+    expect(itemOrders.get(itemAddress(crossPageHigher))).toBe(2);
+    expect(itemOrders.get(itemAddress(page2ItemRevoked))).toBe(4);
+
+    // An intervening update at order 3 is newer than page 1 (order 2) but older than page 2 (order 4).
+    const updates = new Map([
+      [
+        itemAddress(page1ItemRevoked),
+        { item: page1ItemRevoked, sequence: 3, membershipSequence: null },
+      ],
+      [
+        itemAddress(page2ItemOlderEligible),
+        { item: page2ItemOlderEligible, sequence: 3, membershipSequence: null },
+      ],
+    ]);
+
+    const merged = mergeDurableItemList(items, updates, 2, undefined, itemOrders);
+    expect(merged).toEqual([page1ItemRevoked, crossPageHigher, page2ItemRevoked]);
+    expect(merged.find((item) => item.requestId === "p1")).not.toHaveProperty(
+      "bulkDismissEligible",
+    );
+    expect(merged.find((item) => item.requestId === "p2")).not.toHaveProperty(
+      "bulkDismissEligible",
+    );
   });
 });

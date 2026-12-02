@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { WorkspaceDurableItem } from "@getpaseo/protocol/messages";
-import { expect, onTestFinished, test } from "vitest";
+import { expect, onTestFinished, test, vi } from "vitest";
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { WorkspaceDeferral } from "../workspace-deferral/deferral.js";
 import {
@@ -13,7 +13,11 @@ import {
   updateWorkspaceTopic,
 } from "../workspace-registry.js";
 import { AgentStorage } from "../agent/agent-storage.js";
-import { DurableItemConflictError, DurableItemStore } from "./store.js";
+import {
+  DurableItemConflictError,
+  DurableItemStore,
+  TOPIC_REPORT_DECISION_PREFIX,
+} from "./store.js";
 import { readDurableItemTurnMessageIds, resolveDurableItemTurnTopic } from "./agent-request.js";
 import { taskEvent } from "../agent/task-ledger/events.js";
 import { WorkspaceTaskLedgerStore } from "../agent/task-ledger/index.js";
@@ -58,18 +62,27 @@ async function scenario(cwd?: string) {
     lastStatus: "closed",
   });
   const filePath = join(dir, "items.json");
-  const openStore = (host = serverId, taskLedger?: WorkspaceTaskLedgerStore) =>
+  const openStore = (
+    host = serverId,
+    taskLedger?: WorkspaceTaskLedgerStore,
+    proveHistoricalBlocker?: ConstructorParameters<
+      typeof DurableItemStore
+    >[0]["proveHistoricalBlocker"],
+  ) =>
     new DurableItemStore({
       filePath,
       serverId: host,
       getWorkspace: (id) => registry.get(id),
       getSourceAgent: (id) => agents.get(id),
       taskLedger,
+      proveHistoricalBlocker,
+      logger,
       now: () => Date.parse(now),
     });
   return {
     dir,
     filePath,
+    logger,
     registry,
     workspace,
     openStore,
@@ -456,6 +469,76 @@ test("a disconnected source cannot dismiss an item while its write waits in the 
   await held;
   await rejected;
   await expect(store.get(create)).resolves.toMatchObject({ status: "pending", revision: 0 });
+});
+
+test("a bulk dismissal cannot prove a redline after reopening the store", async () => {
+  const { openStore, create } = await scenario();
+  const base = {
+    ...create,
+    rootMessageId: "root",
+    topicKey: "msg:root",
+    kind: "decision",
+    evidence: [],
+  } as const;
+  const bulk = { ...base, requestId: TOPIC_REPORT_DECISION_PREFIX + "bulk" };
+  const manual = { ...base, requestId: TOPIC_REPORT_DECISION_PREFIX + "manual" };
+  const store = openStore(serverId, undefined, async (item) => item.requestId === bulk.requestId);
+  await store.create(bulk);
+  await store.create(manual);
+  await store.dismiss({ ...bulk, bulk: true, expectedRevision: 0 });
+  await store.dismiss({ ...manual, expectedRevision: 0 });
+
+  const reopened = openStore();
+  await expect(reopened.readUntaskedRedlineDecision(bulk)).resolves.toBe("mismatch");
+  await expect(reopened.readUntaskedRedlineDecision(manual)).resolves.toBe("recorded");
+  const { items } = await reopened.list({ serverId, workspaceId });
+  expect(items).toHaveLength(2);
+  for (const item of items) {
+    expect(item).toMatchObject({ status: "expired", resolutionReason: "dismissed", revision: 1 });
+    expect(item).not.toHaveProperty("dismissedInBulk");
+  }
+});
+
+test("an unreadable historical proof keeps its item pending and leaves other items visible", async () => {
+  const { filePath, logger, openStore, create } = await scenario();
+  const warn = vi.spyOn(logger, "warn");
+  const base = {
+    ...create,
+    rootMessageId: "root",
+    topicKey: "msg:root",
+    kind: "decision",
+    evidence: [],
+  } as const;
+  const unreadable = { ...base, requestId: TOPIC_REPORT_DECISION_PREFIX + "unreadable" };
+  const noMatch = { ...base, requestId: TOPIC_REPORT_DECISION_PREFIX + "no-match" };
+  const verified = { ...base, requestId: TOPIC_REPORT_DECISION_PREFIX + "verified" };
+  const store = openStore(serverId, undefined, async (item) => {
+    if (item.requestId === unreadable.requestId) {
+      throw Object.assign(new Error("private receipt content"), { code: "EIO", errno: -5 });
+    }
+    return item.requestId === verified.requestId;
+  });
+  const first = await store.create(unreadable);
+  const second = await store.create(noMatch);
+  const third = await store.create(verified);
+  const persisted = await readFile(filePath, "utf8");
+  await expect(store.list({ serverId, workspaceId })).resolves.toEqual({
+    items: [first, second, { ...third, bulkDismissEligible: true }],
+    nextCursor: null,
+  });
+  for (const item of [unreadable, noMatch]) {
+    await expect(store.dismiss({ ...item, bulk: true, expectedRevision: 0 })).rejects.toMatchObject(
+      { code: "ineligible" },
+    );
+    await expect(store.get(item)).resolves.toMatchObject({ status: "pending", revision: 0 });
+    await expect(store.readUntaskedRedlineDecision(item)).resolves.toBe("recorded");
+  }
+  await expect(readFile(filePath, "utf8")).resolves.toBe(persisted);
+  const diagnostic = [
+    { workspaceId, durableItemRequestId: unreadable.requestId, reason: "read_failed" },
+    "Could not verify historical parent report",
+  ];
+  expect(warn.mock.calls).toEqual([diagnostic, diagnostic]);
 });
 
 test("preserves topic attribution on disk and replays only the same topic decision operation", async () => {

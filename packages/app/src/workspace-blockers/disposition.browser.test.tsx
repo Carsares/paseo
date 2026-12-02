@@ -11,13 +11,14 @@ import React, { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { page } from "vitest/browser";
+import { ToastViewport, useToastHost } from "@/components/toast-host";
 import { FloatingPanelPortalHost } from "@/components/ui/floating-panel-portal";
 import {
   subscribeWorkspaceTasksUpdates,
   workspaceTasksQueryKey,
 } from "@/composer/workspace-task-ledger/query";
-import { ToastProvider } from "@/contexts/toast-context";
-import { applyDurableItemUpdateToCache } from "@/durable-items/queries";
+import { ToastApiProvider } from "@/contexts/toast-context";
+import { applyDurableItemUpdateToCache, durableItemsQueryKey } from "@/durable-items/queries";
 import { defaultHostAppearance } from "@/hosts/appearance";
 import { i18n } from "@/i18n/i18next";
 import { KeyboardActionDispatcherProvider } from "@/keyboard/keyboard-action-dispatcher-context";
@@ -281,6 +282,30 @@ async function setup({
     sessions.clearSession(serverId);
     vi.unstubAllGlobals();
   });
+  const toastDeliveries: Array<{ content: ReactNode; testID?: string; variant?: string }> = [];
+  function ObservedToastProvider({ children }: { children: ReactNode }) {
+    const { api, toast, dismiss } = useToastHost();
+    const observedApi = React.useMemo(
+      () => ({
+        ...api,
+        show(content: ReactNode, options?: Parameters<typeof api.show>[1]) {
+          toastDeliveries.push({
+            content,
+            testID: options?.testID,
+            variant: options?.variant,
+          });
+          return api.show(content, options);
+        },
+      }),
+      [api],
+    );
+    return (
+      <ToastApiProvider api={observedApi}>
+        {children}
+        <ToastViewport toast={toast} onDismiss={dismiss} />
+      </ToastApiProvider>
+    );
+  }
   function Surface({ variant }: { variant: "sidebar" | "header" }) {
     const blockers = useWorkspaceBlockers(serverId, workspaceId);
     return <WorkspaceBlockerControl {...selection} blockers={blockers} variant={variant} />;
@@ -289,7 +314,7 @@ async function setup({
     root.render(
       <QueryClientProvider client={cache}>
         <KeyboardActionDispatcherProvider>
-          <ToastProvider>
+          <ObservedToastProvider>
             <PortalProvider>
               {sidebar && <Surface variant="sidebar" />}
               <Surface variant="header" />
@@ -301,7 +326,7 @@ async function setup({
               />
               <FloatingPanelPortalHost />
             </PortalProvider>
-          </ToastProvider>
+          </ObservedToastProvider>
         </KeyboardActionDispatcherProvider>
       </QueryClientProvider>,
     ),
@@ -370,6 +395,7 @@ async function setup({
     wire,
     cache,
     client,
+    toastDeliveries,
     unmount,
     acknowledge,
     listTasks,
@@ -514,6 +540,7 @@ it("keeps the old host list and does not open a blocker feed or offer writes", a
   await expect.element(page.getByTestId(taskAction)).not.toBeInTheDocument();
   await expect.element(page.getByTestId(cancelAction)).not.toBeInTheDocument();
   await expect.element(page.getByTestId(decisionAction)).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("workspace-blocker-bulk-enter")).not.toBeInTheDocument();
   expect(wire.requests("session.events.set_subscription.request")).toEqual([]);
   expect(wire.requests("workspace.tasks.set_status.request")).toEqual([]);
 });
@@ -674,4 +701,813 @@ it("can retry from the same detail after the SDK transport disconnects during a 
     { status: "deferred", taskId: task.taskId, expectedUpdatedAt: timestamp },
     { status: "deferred", taskId: task.taskId, expectedUpdatedAt: timestamp },
   ]);
+});
+
+function decisionBlockerId(requestId: string) {
+  return JSON.stringify([serverId, workspaceId, "decision", requestId]);
+}
+
+function makeEligibleDecision(
+  requestId: string,
+  title: string,
+  revision: number,
+  createdAt = timestamp,
+): WorkspaceDurableItem {
+  return {
+    ...item,
+    requestId,
+    title,
+    revision,
+    createdAt,
+    bulkDismissEligible: true,
+  };
+}
+
+it("previews and sends only selected bulk-eligible pending decisions with bulk:true", async () => {
+  const firstEligible = makeEligibleDecision(
+    "bulk-a",
+    "Retire legacy webhook",
+    4,
+    "2026-11-25T08:03:00.000Z",
+  );
+  const secondEligible = makeEligibleDecision(
+    "bulk-b",
+    "Archive stale rollout",
+    2,
+    "2026-11-25T08:02:00.000Z",
+  );
+  const ineligibleDecision: WorkspaceDurableItem = {
+    ...item,
+    requestId: "bulk-redline",
+    title: "Confirm production cutover",
+    revision: 1,
+    bulkDismissEligible: false,
+  };
+  const acceptanceItem: WorkspaceDurableItem = {
+    ...item,
+    requestId: "bulk-acceptance",
+    kind: "acceptance",
+    title: "Accept release artifact",
+    revision: 1,
+    bulkDismissEligible: true,
+  };
+  const foreignItem: WorkspaceDurableItem = {
+    ...firstEligible,
+    workspaceId: "other-workspace",
+    requestId: "bulk-foreign",
+    title: "Foreign workspace decision",
+  };
+
+  const { wire } = await setup({
+    initialItems: [
+      firstEligible,
+      secondEligible,
+      ineligibleDecision,
+      acceptanceItem,
+      authorization,
+      foreignItem,
+    ],
+  });
+
+  await act(async () => page.getByTestId("workspace-blocker-trigger-header").click());
+  await expect.element(page.getByTestId("workspace-blocker-bulk-enter")).toBeVisible();
+  await act(async () => page.getByTestId("workspace-blocker-bulk-enter").click());
+
+  expect(document.querySelectorAll('[data-testid^="workspace-blocker-bulk-option-"]')).toHaveLength(
+    2,
+  );
+  const firstOption = page.getByTestId(
+    `workspace-blocker-bulk-option-${decisionBlockerId(firstEligible.requestId)}`,
+  );
+  const secondOption = page.getByTestId(
+    `workspace-blocker-bulk-option-${decisionBlockerId(secondEligible.requestId)}`,
+  );
+  await expect.element(firstOption).toBeVisible();
+  await expect.element(secondOption).toBeVisible();
+  await expect.element(page.getByTestId("workspace-blocker-bulk-preview")).toBeDisabled();
+
+  await act(async () => firstOption.click());
+  await expect.element(page.getByTestId("workspace-blocker-bulk-preview")).toBeEnabled();
+  await act(async () => page.getByTestId("workspace-blocker-bulk-preview").click());
+
+  await expect.element(page.getByTestId("workspace-blocker-bulk-preview-panel")).toBeVisible();
+  await expect
+    .element(
+      page.getByTestId(
+        `workspace-blocker-bulk-preview-item-${decisionBlockerId(firstEligible.requestId)}`,
+      ),
+    )
+    .toBeVisible();
+  expect(
+    document.querySelector(
+      `[data-testid="workspace-blocker-bulk-preview-item-${CSS.escape(decisionBlockerId(secondEligible.requestId))}"]`,
+    ),
+  ).toBeNull();
+  expect(wire.requests("workspace.durable_item.dismiss.request")).toHaveLength(0);
+
+  await act(async () => page.getByTestId("workspace-blocker-bulk-confirm").click());
+  const requests = () => wire.requests("workspace.durable_item.dismiss.request");
+  await expect.poll(() => requests().length).toBe(1);
+  expect(requests()[0]).toMatchObject({
+    workspaceId,
+    durableItemRequestId: firstEligible.requestId,
+    expectedRevision: firstEligible.revision,
+    bulk: true,
+  });
+
+  await act(async () =>
+    wire.deliver({
+      type: "workspace.durable_item.dismiss.response",
+      payload: {
+        ...requests()[0],
+        item: {
+          ...firstEligible,
+          status: "expired",
+          revision: 5,
+          expiredAt: later,
+          resolutionReason: "dismissed",
+        },
+        error: null,
+      },
+    }),
+  );
+
+  await expect.element(page.getByTestId("workspace-blocker-bulk-result")).toBeVisible();
+  await expect
+    .element(page.getByTestId("workspace-blocker-bulk-result-alert"))
+    .toHaveTextContent("1 marked obsolete");
+  expect(requests()).toHaveLength(1);
+});
+
+it("skips a concurrently updated item after real-cache verification without retrying dismissed items", async () => {
+  const firstEligible = makeEligibleDecision(
+    "serial-a",
+    "First decision",
+    4,
+    "2026-11-25T08:03:00.000Z",
+  );
+  const secondEligible = makeEligibleDecision(
+    "serial-b",
+    "Second decision",
+    2,
+    "2026-11-25T08:02:00.000Z",
+  );
+
+  const { wire } = await setup({
+    initialTask: [],
+    initialItems: [firstEligible, secondEligible, authorization],
+  });
+
+  await act(async () => page.getByTestId("workspace-blocker-trigger-header").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-enter").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-select-all").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-preview").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-confirm").click());
+
+  const requests = () => wire.requests("workspace.durable_item.dismiss.request");
+  await expect.poll(() => requests().length).toBe(1);
+  expect(requests()[0]).toMatchObject({
+    workspaceId,
+    durableItemRequestId: firstEligible.requestId,
+    expectedRevision: 4,
+    bulk: true,
+  });
+
+  // Update the second item concurrently while the first write is still in flight.
+  await act(async () => {
+    wire.deliver({
+      type: "workspace.durable_item.updated",
+      payload: {
+        workspaceId,
+        item: {
+          ...secondEligible,
+          revision: 3,
+          title: "Second decision revised",
+        },
+      },
+    });
+  });
+
+  await act(async () =>
+    wire.deliver({
+      type: "workspace.durable_item.dismiss.response",
+      payload: {
+        ...requests()[0],
+        item: {
+          ...firstEligible,
+          status: "expired",
+          revision: 5,
+          expiredAt: later,
+          resolutionReason: "dismissed",
+        },
+        error: null,
+      },
+    }),
+  );
+
+  await expect.element(page.getByTestId("workspace-blocker-bulk-result")).toBeVisible();
+  await expect
+    .element(page.getByTestId("workspace-blocker-bulk-result-alert"))
+    .toHaveTextContent("1 marked obsolete · 1 skipped");
+  await expect
+    .element(
+      page.getByTestId(
+        `workspace-blocker-bulk-result-item-${decisionBlockerId(firstEligible.requestId)}`,
+      ),
+    )
+    .toHaveTextContent("Marked obsolete");
+  await expect
+    .element(
+      page.getByTestId(
+        `workspace-blocker-bulk-result-item-${decisionBlockerId(secondEligible.requestId)}`,
+      ),
+    )
+    .toHaveTextContent("Skipped (changed)");
+  expect(requests()).toHaveLength(1);
+});
+
+it("stops immediately on mid-flight disconnect and does not auto-resume on reconnect", async () => {
+  const firstEligible = makeEligibleDecision("disc-a", "Decision A", 4, "2026-11-25T08:03:00.000Z");
+  const secondEligible = makeEligibleDecision(
+    "disc-b",
+    "Decision B",
+    2,
+    "2026-11-25T08:02:00.000Z",
+  );
+  const thirdEligible = makeEligibleDecision("disc-c", "Decision C", 1, "2026-11-25T08:01:00.000Z");
+
+  const { client, wire, publish, acknowledge, listDurable, listTasks } = await setup({
+    initialTask: [],
+    initialItems: [firstEligible, secondEligible, thirdEligible],
+  });
+
+  await act(async () => page.getByTestId("workspace-blocker-trigger-header").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-enter").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-select-all").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-preview").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-confirm").click());
+
+  const requests = () => wire.requests("workspace.durable_item.dismiss.request");
+  await expect.poll(() => requests().length).toBe(1);
+  expect(requests()[0]).toMatchObject({
+    durableItemRequestId: firstEligible.requestId,
+    expectedRevision: 4,
+    bulk: true,
+  });
+
+  await act(async () =>
+    wire.deliver({
+      type: "workspace.durable_item.dismiss.response",
+      payload: {
+        ...requests()[0],
+        item: {
+          ...firstEligible,
+          status: "expired",
+          revision: 5,
+          expiredAt: later,
+          resolutionReason: "dismissed",
+        },
+        error: null,
+      },
+    }),
+  );
+
+  await expect.poll(() => requests().length).toBe(2);
+  expect(requests()[1]).toMatchObject({
+    durableItemRequestId: secondEligible.requestId,
+    expectedRevision: 2,
+    bulk: true,
+  });
+
+  await act(async () => {
+    publish({ connectionStatus: "offline" });
+    wire.disconnect();
+  });
+
+  await expect.element(page.getByTestId("workspace-blocker-bulk-result")).toBeVisible();
+  await expect
+    .element(page.getByTestId("workspace-blocker-bulk-result-alert"))
+    .toHaveTextContent("1 marked obsolete");
+  await expect
+    .element(page.getByTestId("workspace-blocker-bulk-result-alert"))
+    .toHaveTextContent(
+      "Stopped because the connection changed or dropped. Reconnecting will not resume automatically.",
+    );
+  await expect
+    .element(
+      page.getByTestId(
+        `workspace-blocker-bulk-result-item-${decisionBlockerId(thirdEligible.requestId)}`,
+      ),
+    )
+    .toHaveTextContent("Not attempted");
+  expect(requests()).toHaveLength(2);
+
+  await act(async () => {
+    await client.connect();
+    publish({ connectionStatus: "online", connectionEpoch: 8 });
+  });
+  await acknowledge(2);
+  await listTasks(2, []);
+  await listDurable([secondEligible, thirdEligible]);
+
+  // Reconnecting must not auto-resume remaining items or retry the dismissed item.
+  expect(requests()).toHaveLength(2);
+});
+
+it("stops immediately when the active workspace changes mid-flight while recording confirmed dismissal without polluting the new workspace cache", async () => {
+  const firstEligible = makeEligibleDecision(
+    "route-a",
+    "Route decision A",
+    4,
+    "2026-11-25T08:03:00.000Z",
+  );
+  const secondEligible = makeEligibleDecision(
+    "route-b",
+    "Route decision B",
+    2,
+    "2026-11-25T08:02:00.000Z",
+  );
+  const otherWorkspaceItem: WorkspaceDurableItem = {
+    ...firstEligible,
+    workspaceId: "other-workspace",
+    requestId: "other-decision",
+    title: "Other workspace decision",
+    revision: 1,
+  };
+
+  const { cache, client, wire, focus, publish, acknowledge, listDurable, listTasks } = await setup({
+    initialTask: [],
+    initialItems: [firstEligible, secondEligible],
+  });
+  cache.setQueryData(durableItemsQueryKey(serverId, "other-workspace"), [otherWorkspaceItem]);
+
+  await act(async () => page.getByTestId("workspace-blocker-trigger-header").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-enter").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-select-all").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-preview").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-confirm").click());
+
+  const requests = () => wire.requests("workspace.durable_item.dismiss.request");
+  await expect.poll(() => requests().length).toBe(1);
+
+  await act(async () => focus("other-workspace"));
+  await act(async () =>
+    wire.deliver({
+      type: "workspace.durable_item.dismiss.response",
+      payload: {
+        ...requests()[0],
+        item: {
+          ...firstEligible,
+          status: "expired",
+          revision: 5,
+          expiredAt: later,
+          resolutionReason: "dismissed",
+        },
+        error: null,
+      },
+    }),
+  );
+
+  await expect.element(page.getByTestId("workspace-blocker-bulk-result")).toBeVisible();
+  await expect
+    .element(page.getByTestId("workspace-blocker-bulk-result-alert"))
+    .toHaveTextContent("1 marked obsolete · 1 not attempted");
+  await expect
+    .element(page.getByTestId("workspace-blocker-bulk-result-alert"))
+    .toHaveTextContent("Stopped because the active workspace changed.");
+  await expect
+    .element(
+      page.getByTestId(
+        `workspace-blocker-bulk-result-item-${decisionBlockerId(firstEligible.requestId)}`,
+      ),
+    )
+    .toHaveTextContent("Marked obsolete");
+  await expect
+    .element(
+      page.getByTestId(
+        `workspace-blocker-bulk-result-item-${decisionBlockerId(secondEligible.requestId)}`,
+      ),
+    )
+    .toHaveTextContent("Not attempted");
+  expect(requests()).toHaveLength(1);
+  // Departed batch must not mutate the new workspace cache or the host list cache after leaving.
+  expect(cache.getQueryData(durableItemsQueryKey(serverId, "other-workspace"))).toEqual([
+    otherWorkspaceItem,
+  ]);
+  expect(cache.getQueryData(durableItemsQueryKey(serverId))).toEqual([
+    firstEligible,
+    secondEligible,
+  ]);
+
+  // A subsequent disconnect and reconnect must not auto-resume the stopped batch.
+  await act(async () => {
+    publish({ connectionStatus: "offline" });
+    wire.disconnect();
+  });
+  await act(async () => {
+    await client.connect();
+    publish({ connectionStatus: "online", connectionEpoch: 8 });
+  });
+  await acknowledge(2);
+  await listTasks(2, []);
+  await listDurable([secondEligible]);
+  expect(requests()).toHaveLength(1);
+});
+
+it("keeps the completion confirmation visible in the surviving host after bulk dismiss clears the last item", async () => {
+  const onlyEligible = makeEligibleDecision(
+    "last-item",
+    "Retire final legacy webhook",
+    4,
+    "2026-11-25T08:03:00.000Z",
+  );
+
+  const { wire } = await setup({
+    initialTask: [],
+    initialItems: [onlyEligible],
+  });
+
+  await act(async () => page.getByTestId("workspace-blocker-trigger-header").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-enter").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-select-all").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-preview").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-confirm").click());
+
+  const requests = () => wire.requests("workspace.durable_item.dismiss.request");
+  await expect.poll(() => requests().length).toBe(1);
+  expect(requests()[0]).toMatchObject({
+    workspaceId,
+    durableItemRequestId: onlyEligible.requestId,
+    expectedRevision: 4,
+    bulk: true,
+  });
+
+  await act(async () =>
+    wire.deliver({
+      type: "workspace.durable_item.dismiss.response",
+      payload: {
+        ...requests()[0],
+        item: {
+          ...onlyEligible,
+          status: "expired",
+          revision: 5,
+          expiredAt: later,
+          resolutionReason: "dismissed",
+        },
+        error: null,
+      },
+    }),
+  );
+
+  await expect
+    .element(page.getByTestId("workspace-blocker-trigger-header"))
+    .not.toBeInTheDocument();
+  await expect
+    .element(page.getByTestId("workspace-blocker-trigger-sidebar"))
+    .not.toBeInTheDocument();
+  await expect.element(page.getByTestId("workspace-blocker-list")).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("workspace-blocker-bulk-result-toast")).toBeVisible();
+  await expect
+    .element(page.getByTestId("workspace-blocker-bulk-result-toast"))
+    .toHaveTextContent("Marked 1 pending decisions obsolete");
+});
+
+it("keeps a mixed completion summary visible in the surviving host when sidebar bulk dismiss clears the last two items", async () => {
+  const firstEligible = makeEligibleDecision(
+    "last-mix-a",
+    "Retire old webhook A",
+    4,
+    "2026-11-25T08:03:00.000Z",
+  );
+  const secondEligible = makeEligibleDecision(
+    "last-mix-b",
+    "Retire old webhook B",
+    2,
+    "2026-11-25T08:02:00.000Z",
+  );
+
+  const { wire } = await setup({
+    initialTask: [],
+    initialItems: [firstEligible, secondEligible],
+  });
+
+  await act(async () => page.getByTestId("workspace-blocker-trigger-sidebar").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-enter").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-select-all").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-preview").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-confirm").click());
+
+  const requests = () => wire.requests("workspace.durable_item.dismiss.request");
+  await expect.poll(() => requests().length).toBe(1);
+  await act(async () =>
+    wire.deliver({
+      type: "workspace.durable_item.dismiss.response",
+      payload: {
+        ...requests()[0],
+        item: {
+          ...firstEligible,
+          status: "expired",
+          revision: 5,
+          expiredAt: later,
+          resolutionReason: "dismissed",
+        },
+        error: null,
+      },
+    }),
+  );
+
+  await expect.poll(() => requests().length).toBe(2);
+  await act(async () =>
+    wire.deliver({
+      type: "workspace.durable_item.dismiss.response",
+      payload: {
+        ...requests()[1],
+        item: {
+          ...secondEligible,
+          status: "expired",
+          revision: 3,
+          expiredAt: later,
+          resolutionReason: "dismissed",
+        },
+        error: "Changed",
+        errorCode: "stale_item",
+      },
+    }),
+  );
+
+  await expect
+    .element(page.getByTestId("workspace-blocker-trigger-sidebar"))
+    .not.toBeInTheDocument();
+  await expect
+    .element(page.getByTestId("workspace-blocker-trigger-header"))
+    .not.toBeInTheDocument();
+  await expect.element(page.getByTestId("workspace-blocker-list")).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("workspace-blocker-bulk-result-toast")).toBeVisible();
+  await expect
+    .element(page.getByTestId("workspace-blocker-bulk-result-toast"))
+    .toHaveTextContent("1 marked obsolete · 1 skipped");
+});
+
+it("renders Chinese bulk dismiss copy and surviving completion confirmation in zh-CN", async () => {
+  const onlyEligible = makeEligibleDecision(
+    "zh-last-item",
+    "清理历史待定项",
+    4,
+    "2026-11-25T08:03:00.000Z",
+  );
+
+  const { wire } = await setup({
+    initialTask: [],
+    initialItems: [onlyEligible],
+  });
+  await act(async () => {
+    await i18n.changeLanguage("zh-CN");
+  });
+
+  await act(async () => page.getByTestId("workspace-blocker-trigger-header").click());
+  await expect
+    .element(page.getByTestId("workspace-blocker-bulk-enter"))
+    .toHaveTextContent("批量标记已作废");
+  await act(async () => page.getByTestId("workspace-blocker-bulk-enter").click());
+  await expect
+    .element(page.getByTestId("workspace-blocker-bulk-select-all"))
+    .toHaveTextContent("全选");
+  await act(async () => page.getByTestId("workspace-blocker-bulk-select-all").click());
+  await expect
+    .element(page.getByTestId("workspace-blocker-bulk-preview"))
+    .toHaveTextContent("预览确认（1）");
+  await act(async () => page.getByTestId("workspace-blocker-bulk-preview").click());
+  await expect
+    .element(page.getByTestId("workspace-blocker-bulk-confirm"))
+    .toHaveTextContent("确认作废（1）");
+  await act(async () => page.getByTestId("workspace-blocker-bulk-confirm").click());
+
+  const requests = () => wire.requests("workspace.durable_item.dismiss.request");
+  await expect.poll(() => requests().length).toBe(1);
+  await act(async () =>
+    wire.deliver({
+      type: "workspace.durable_item.dismiss.response",
+      payload: {
+        ...requests()[0],
+        item: {
+          ...onlyEligible,
+          status: "expired",
+          revision: 5,
+          expiredAt: later,
+          resolutionReason: "dismissed",
+        },
+        error: null,
+      },
+    }),
+  );
+
+  await expect
+    .element(page.getByTestId("workspace-blocker-trigger-header"))
+    .not.toBeInTheDocument();
+  await expect.element(page.getByTestId("workspace-blocker-bulk-result-toast")).toBeVisible();
+  await expect
+    .element(page.getByTestId("workspace-blocker-bulk-result-toast"))
+    .toHaveTextContent("已将 1 项待定事项标记为已作废");
+});
+
+it("keeps the surviving completion summary visible once when live pushes clear the last items before a mid-flight RPC disconnects", async () => {
+  const firstEligible = makeEligibleDecision(
+    "push-disc-a",
+    "Confirmed before drop",
+    4,
+    "2026-11-25T08:03:00.000Z",
+  );
+  const secondEligible = makeEligibleDecision(
+    "push-disc-b",
+    "Pushed then disconnected",
+    2,
+    "2026-11-25T08:02:00.000Z",
+  );
+  const thirdEligible = makeEligibleDecision(
+    "push-disc-c",
+    "Never attempted after drop",
+    1,
+    "2026-11-25T08:01:00.000Z",
+  );
+
+  const { client, wire, publish, acknowledge, listDurable, listTasks, toastDeliveries } =
+    await setup({
+      initialTask: [],
+      initialItems: [firstEligible, secondEligible, thirdEligible],
+    });
+
+  await act(async () => page.getByTestId("workspace-blocker-trigger-header").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-enter").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-select-all").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-preview").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-confirm").click());
+
+  const requests = () => wire.requests("workspace.durable_item.dismiss.request");
+  await expect.poll(() => requests().length).toBe(1);
+  expect(requests()[0]).toMatchObject({
+    durableItemRequestId: firstEligible.requestId,
+    expectedRevision: 4,
+    bulk: true,
+  });
+
+  // Item 1 receives its authoritative RPC confirmation.
+  await act(async () =>
+    wire.deliver({
+      type: "workspace.durable_item.dismiss.response",
+      payload: {
+        ...requests()[0],
+        item: {
+          ...firstEligible,
+          status: "expired",
+          revision: 5,
+          expiredAt: later,
+          resolutionReason: "dismissed",
+        },
+        error: null,
+      },
+    }),
+  );
+
+  // Item 2 RPC is sent and remains in flight.
+  await expect.poll(() => requests().length).toBe(2);
+  expect(requests()[1]).toMatchObject({
+    durableItemRequestId: secondEligible.requestId,
+    expectedRevision: 2,
+    bulk: true,
+  });
+
+  // Live pushes clear the remaining items first, unmounting the yellow dot and menu before RPC returns.
+  await act(async () => {
+    wire.deliver({
+      type: "workspace.durable_item.updated",
+      payload: {
+        workspaceId,
+        item: {
+          ...secondEligible,
+          status: "expired",
+          revision: 3,
+          expiredAt: later,
+          resolutionReason: "dismissed",
+        },
+      },
+    });
+    wire.deliver({
+      type: "workspace.durable_item.updated",
+      payload: {
+        workspaceId,
+        item: {
+          ...thirdEligible,
+          status: "expired",
+          revision: 2,
+          expiredAt: later,
+          resolutionReason: "dismissed",
+        },
+      },
+    });
+  });
+
+  await expect
+    .element(page.getByTestId("workspace-blocker-trigger-header"))
+    .not.toBeInTheDocument();
+  await expect
+    .element(page.getByTestId("workspace-blocker-trigger-sidebar"))
+    .not.toBeInTheDocument();
+  await expect.element(page.getByTestId("workspace-blocker-list")).not.toBeInTheDocument();
+
+  // Now disconnect before item 2's RPC response returns.
+  await act(async () => {
+    publish({ connectionStatus: "offline" });
+    wire.disconnect();
+  });
+
+  await expect.element(page.getByTestId("workspace-blocker-bulk-result-toast")).toBeVisible();
+  await expect
+    .element(page.getByTestId("workspace-blocker-bulk-result-toast"))
+    .toHaveTextContent(
+      "1 marked obsolete · 1 failed · 1 not attempted · Stopped because the connection changed or dropped. Reconnecting will not resume automatically.",
+    );
+  expect(
+    document.querySelectorAll('[data-testid="workspace-blocker-bulk-result-toast"]'),
+  ).toHaveLength(1);
+  expect(toastDeliveries).toHaveLength(1);
+  expect(requests()).toHaveLength(2);
+
+  // Reconnecting must not auto-resume the stopped batch or emit a duplicate toast.
+  await act(async () => {
+    await client.connect();
+    publish({ connectionStatus: "online", connectionEpoch: 8 });
+  });
+  await acknowledge(2);
+  await listTasks(2, []);
+  await listDurable([]);
+  expect(requests()).toHaveLength(2);
+  expect(toastDeliveries).toHaveLength(1);
+});
+
+it("keeps a single-item unconfirmed disconnect result visible once after a live push clears the last item before RPC return", async () => {
+  const onlyEligible = makeEligibleDecision(
+    "push-disc-only",
+    "Only pending decision",
+    4,
+    "2026-11-25T08:03:00.000Z",
+  );
+
+  const { wire, publish, toastDeliveries } = await setup({
+    initialTask: [],
+    initialItems: [onlyEligible],
+  });
+
+  await act(async () => page.getByTestId("workspace-blocker-trigger-header").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-enter").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-select-all").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-preview").click());
+  await act(async () => page.getByTestId("workspace-blocker-bulk-confirm").click());
+
+  const requests = () => wire.requests("workspace.durable_item.dismiss.request");
+  await expect.poll(() => requests().length).toBe(1);
+
+  // Store pushes the expired item before RPC returns, unmounting the yellow dot menu.
+  await act(async () => {
+    wire.deliver({
+      type: "workspace.durable_item.updated",
+      payload: {
+        workspaceId,
+        item: {
+          ...onlyEligible,
+          status: "expired",
+          revision: 5,
+          expiredAt: later,
+          resolutionReason: "dismissed",
+        },
+      },
+    });
+  });
+
+  await expect
+    .element(page.getByTestId("workspace-blocker-trigger-header"))
+    .not.toBeInTheDocument();
+  await expect.element(page.getByTestId("workspace-blocker-list")).not.toBeInTheDocument();
+
+  // Connection drops before RPC response arrives.
+  await act(async () => {
+    publish({ connectionStatus: "offline" });
+    wire.disconnect();
+  });
+
+  await expect.element(page.getByTestId("workspace-blocker-bulk-result-toast")).toBeVisible();
+  await expect
+    .element(page.getByTestId("workspace-blocker-bulk-result-toast"))
+    .toHaveTextContent(
+      "1 failed · Stopped because the connection changed or dropped. Reconnecting will not resume automatically.",
+    );
+  expect(
+    document.querySelectorAll('[data-testid="workspace-blocker-bulk-result-toast"]'),
+  ).toHaveLength(1);
+  expect(toastDeliveries).toEqual([
+    expect.objectContaining({
+      testID: "workspace-blocker-bulk-result-toast",
+      variant: "error",
+    }),
+  ]);
+  expect(requests()).toHaveLength(1);
 });

@@ -3523,16 +3523,19 @@ test(
     const gates = new Map(
       ["A", "B", "C"].map((topic) => [`Delegate read ${topic}`, Promise.withResolvers<void>()]),
     );
-    context.onTestFinished(() => {
-      for (const gate of gates.values()) gate.resolve();
-    });
     const daemon = await startDaemon(context, {
       mcpEnabled: true,
       agentClients: createTestAgentClients({
         beforeTurnComplete: async (prompt) => {
-          if (typeof prompt === "string") await gates.get(prompt)?.promise;
+          const rendered = JSON.stringify(prompt);
+          for (const [text, gate] of gates) {
+            if (rendered.includes(text)) await gate.promise;
+          }
         },
       }),
+    });
+    context.onTestFinished(() => {
+      for (const gate of gates.values()) gate.resolve();
     });
     const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
       [CLIENT_CAPS.workspaceTopicControlV1]: true,
@@ -3592,9 +3595,11 @@ test(
         }
       })();
       await sent.promise;
+      const dispatch = parentReportDispatchSchema.parse(manager.captureDelegationReport(child.id));
+      expect(dispatch.messageId).toBe(messageId);
       const report = await tools.callTool({
         name: "report_to_parent",
-        arguments: { status: "completed", summary: `Finished ${topic}` },
+        arguments: { status: "completed", summary: `Finished ${topic}`, dispatch },
       });
       expect(report.isError).toBeFalsy();
       if (!beforeFinish) {
@@ -6222,19 +6227,21 @@ test(
 test(
   "reconciles delivered topic input against a restarted daemon's persisted timeline",
   async (context) => {
+    const followupPrompt = "Respond with exactly: Stored reply";
     const blocked = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    context.onTestFinished(() => release.resolve());
     const initial = await startDaemon(context, {
       agentClients: createTestAgentClients({
         beforeTurnComplete: async (prompt) => {
-          if (prompt === "Respond with exactly: Stored reply") {
+          // Delegated turns append parent-report instructions after the user prompt.
+          if (typeof prompt === "string" && prompt.split("\n", 1)[0] === followupPrompt) {
             blocked.resolve();
             await release.promise;
           }
         },
       }),
     });
+    context.onTestFinished(() => release.resolve());
     const capabilities = {
       [CLIENT_CAPS.workspaceTopicControlV1]: true,
       [CLIENT_CAPS.ownedSubscriptions]: true,
@@ -6314,7 +6321,7 @@ test(
         clientMessageId: randomUUID(),
         routeRevision: route.routeRevision,
         intent: "queue",
-        text: "Respond with exactly: Stored reply",
+        text: followupPrompt,
       },
       "workspace.topic.control.input.response",
     );
@@ -8758,6 +8765,21 @@ test.for([
         },
       ],
     });
+    const [redlineItem] = items.payload.items;
+    expect(redlineItem).not.toHaveProperty("bulkDismissEligible");
+    await expect(
+      request(
+        socket,
+        {
+          type: "workspace.durable_item.dismiss.request",
+          workspaceId,
+          durableItemRequestId: redlineItem!.requestId,
+          expectedRevision: redlineItem!.revision,
+          bulk: true,
+        },
+        "workspace.durable_item.dismiss.response",
+      ),
+    ).resolves.toMatchObject({ payload: { item: null, errorCode: "ineligible" } });
     expect(await receipts.outcome(mainAgentId, messageId)).toBe("accepted");
     expect(store.get({ workspaceId, topicKey }).pauseReason).toBe("redline_gate");
     expect(mainTurns).not.toHaveBeenCalled();
@@ -8842,6 +8864,308 @@ test.for([
       "workspace.durable_item.list.response",
     );
     expect(after.payload).toMatchObject({ items: items.payload.items, error: null });
+
+    const { payload: dismissed } = await request(
+      socket,
+      {
+        type: "workspace.durable_item.dismiss.request",
+        workspaceId,
+        durableItemRequestId: redlineItem!.requestId,
+        expectedRevision: redlineItem!.revision,
+      },
+      "workspace.durable_item.dismiss.response",
+    );
+    expect(dismissed).toMatchObject({
+      item: { status: "expired", resolutionReason: "dismissed", revision: 1 },
+      error: null,
+    });
+    await vi.waitFor(() =>
+      expect(store.get({ workspaceId, topicKey }).pauseReason).toBe("manual_pause"),
+    );
+    const beforeReplay = await thread.list(scope, topicKey);
+    const register = vi.spyOn(store, "registerGate");
+    context.onTestFinished(() => register.mockRestore());
+    await expect(server.dispatchFinishReport(record, report, options)).resolves.toBeUndefined();
+    expect(await receipts.outcome(mainAgentId, messageId)).toBe("accepted");
+    expect(await thread.list(scope, topicKey)).toEqual(beforeReplay);
+    expect(register).not.toHaveBeenCalled();
+    expect(store.get({ workspaceId, topicKey }).pauseReason).toBe("manual_pause");
+    const afterReplay = await request(
+      socket,
+      { type: "workspace.durable_item.list.request", workspaceId },
+      "workspace.durable_item.list.response",
+    );
+    expect(afterReplay.payload).toMatchObject({ items: [dismissed.item], error: null });
+    expect(mainTurns).toHaveBeenCalledTimes(2);
+  },
+  TEST_TIMEOUT,
+);
+
+test.for([true, false])(
+  "checks a historical blocker against its actual report in a workspace with topic metadata: %s",
+  async (withTopic, context) => {
+    const childPrompt = "Check which option Main Control wants.";
+    const summary = "Should the button label use the short wording?";
+    const childStarted = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    context.onTestFinished(() => release.resolve());
+    const mainTurns = vi.fn();
+    const daemon = await startDaemon(context, {
+      mcpEnabled: true,
+      agentClients: createTestAgentClients({
+        onStartTurn(prompt) {
+          if (JSON.stringify(prompt).includes(childPrompt)) childStarted.resolve();
+          else mainTurns(prompt);
+        },
+        async beforeTurnComplete(prompt) {
+          if (JSON.stringify(prompt).includes(childPrompt)) await release.promise;
+        },
+      }),
+    });
+    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+      [CLIENT_CAPS.workspaceButlerV1]: true,
+    });
+    const config = { provider: "codex" as const, cwd: daemon.staticDir };
+    const { workspace, mainAgent } = await createWorkspace(
+      socket,
+      directoryWorkspace(
+        daemon,
+        withTopic ? { title: "Historical blockers", topic: {}, mainAgent: { config } } : {},
+      ),
+    );
+    expect(!!workspace.topic).toBe(withTopic);
+    const workspaceId = workspace.id;
+    const serverId = daemon.daemon.getServerId();
+    const manager = daemon.daemon.agentManager;
+    const main =
+      mainAgent ??
+      (await manager.withWorkspaceMainCreation({ workspaceId }, (create) => create(config, {})));
+    await openInteractiveAgent(socket, main.id);
+    const child = await manager.createAgent({ ...config, title: "Label reviewer" }, undefined, {
+      workspaceId,
+      labels: { [PARENT_AGENT_ID_LABEL]: main.id, [PARENT_REPORTING_LABEL]: "explicit" },
+    });
+    const rootMessageId = randomUUID();
+    const dispatchId = randomUUID();
+    await manager.topicDelegations!.admit({
+      workspaceId,
+      mainAgentId: main.id,
+      rootMessageId,
+      rootPromptText: childPrompt,
+      agentId: child.id,
+      serverId,
+      messageId: dispatchId,
+      explicitlyAssigned: true,
+    });
+    const draining = (async () => {
+      for await (const _event of manager.streamAgent(child.id, childPrompt, {
+        clientMessageId: dispatchId,
+      })) {
+        // Drain the child's turn after its report has been delivered.
+      }
+    })();
+    context.onTestFinished(async () => {
+      release.resolve();
+      await draining;
+    });
+    await childStarted.promise;
+    const tools = await connectTopicTaskTools(context, daemon, child.id);
+    const dispatch = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
+    context.onTestFinished(() => dispatch.mockRestore());
+    await expect(
+      tools.callTool({
+        name: "report_to_parent",
+        arguments: { status: "blocked", blockerCategory: "clarification", summary },
+      }),
+    ).resolves.toMatchObject({ structuredContent: { success: true } });
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
+    await expect(dispatch.mock.results[0]?.value).resolves.toBeUndefined();
+    const [record, report, options] = dispatch.mock.calls[0]!;
+    expect(record).toMatchObject({ rootMessageId, reportTurnId: expect.any(String) });
+    expect(mainTurns).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(summary));
+    const server = dispatch.mock.contexts[0] as VoiceAssistantWebSocketServer;
+
+    const list = () =>
+      request(
+        socket,
+        {
+          type: "workspace.durable_item.list.request",
+          workspaceId,
+        },
+        "workspace.durable_item.list.response",
+      ).then(({ payload }) => payload);
+    const dismiss = (durableItemRequestId: string, expectedRevision = 0, bulk = true) =>
+      request(
+        socket,
+        {
+          type: "workspace.durable_item.dismiss.request",
+          workspaceId,
+          durableItemRequestId,
+          expectedRevision,
+          ...(bulk && { bulk }),
+        },
+        "workspace.durable_item.dismiss.response",
+      ).then(({ payload }) => payload);
+    await expect(list()).resolves.toMatchObject({ items: [], error: null });
+
+    const store = openDurableItemStore({
+      paseoHome: daemon.paseoHome,
+      serverId,
+      workspaceRegistry: new FileBackedWorkspaceRegistry(
+        join(daemon.paseoHome, "projects", "workspaces.json"),
+        createTestLogger(),
+      ),
+      agentStorage: daemon.daemon.agentStorage,
+    });
+    const requestId = "autopilot-parent-report:" + JSON.stringify([child.id, report.id]);
+    const base = {
+      workspaceId,
+      serverId,
+      sourceAgentId: child.id,
+      sourceTurnId: record.reportTurnId!,
+      rootMessageId,
+      topicKey: `msg:${rootMessageId}`,
+      kind: "decision",
+      summary,
+      title: "Review the subagent's blocker",
+      evidence: [],
+    } as const;
+    const pendingUpdate = waitForSession(socket, "historical blocker update", (message) =>
+      message.type === "workspace.durable_item.updated" &&
+      message.payload.item.requestId === requestId
+        ? message.payload.item
+        : undefined,
+    );
+    const healthy = await store.create({ ...base, requestId });
+    await expect(pendingUpdate).resolves.toMatchObject({ bulkDismissEligible: true, revision: 0 });
+
+    const unclassified = { ...report, id: randomUUID(), blockerCategory: undefined };
+    await server.dispatchFinishReport(record, unclassified, options);
+    const unclassifiedId = "autopilot-parent-report:" + JSON.stringify([child.id, unclassified.id]);
+    const unknownId = "autopilot-parent-report:" + JSON.stringify([child.id, randomUUID()]);
+    const workspaceRedlineId = "autopilot-workspace-parent-report:" + randomUUID();
+    await store.create({ ...base, requestId: unknownId });
+    await store.create({
+      ...base,
+      requestId: workspaceRedlineId,
+      rootMessageId: undefined,
+      topicKey: undefined,
+    });
+    await store.create({ ...base, requestId: "authorization", kind: "authorization" });
+    await store.create({ ...base, requestId: "acceptance", kind: "acceptance" });
+
+    const unclassifiedMessageId = JSON.stringify([serverId, child.id, unclassified.id]);
+    const receiptsDir = join(daemon.paseoHome, "parent-report-receipts");
+    const receipts = new MessageReceipts(receiptsDir);
+    await expect(receipts.outcome(main.id, unclassifiedMessageId)).resolves.toBe("accepted");
+    const receiptKey = createHash("sha256")
+      .update(JSON.stringify(["send", main.id, unclassifiedMessageId]))
+      .digest("hex");
+    const receiptPath = join(receiptsDir, `${receiptKey}.json`);
+    const original = await readFile(receiptPath);
+    await writeFile(receiptPath, '"fixture receipt with invalid JSON');
+    try {
+      const update = waitForSession(socket, "unreadable historical blocker update", (message) =>
+        message.type === "workspace.durable_item.updated" &&
+        message.payload.item.requestId === unclassifiedId
+          ? message.payload.item
+          : undefined,
+      );
+      const pending = await store.create({ ...base, requestId: unclassifiedId });
+      await expect(update).resolves.toEqual(pending);
+      await expect(list()).resolves.toMatchObject({
+        error: null,
+        items: expect.arrayContaining([pending, { ...healthy, bulkDismissEligible: true }]),
+      });
+      const before = await readFile(join(daemon.paseoHome, "durable-items", "items.json"), "utf8");
+      await expect(dismiss(unclassifiedId)).resolves.toMatchObject({
+        item: null,
+        errorCode: "ineligible",
+      });
+      await expect(store.get({ ...base, requestId: unclassifiedId })).resolves.toEqual(pending);
+      await expect(
+        readFile(join(daemon.paseoHome, "durable-items", "items.json"), "utf8"),
+      ).resolves.toBe(before);
+    } finally {
+      await writeFile(receiptPath, original);
+    }
+    const { items, error } = await list();
+    expect(error).toBeNull();
+    expect(items).toHaveLength(6);
+    expect(
+      items.filter((item) => item.bulkDismissEligible === true).map((item) => item.requestId),
+    ).toEqual([requestId]);
+    for (const protectedId of [
+      unclassifiedId,
+      unknownId,
+      workspaceRedlineId,
+      "authorization",
+      "acceptance",
+    ]) {
+      await expect(dismiss(protectedId)).resolves.toMatchObject({
+        item: null,
+        errorCode: "ineligible",
+      });
+    }
+    await expect(dismiss(requestId, 1)).resolves.toMatchObject({ errorCode: "stale_item" });
+    if (withTopic) {
+      const { socket: archiveSocket } = await daemon.connect(
+        "archive-control",
+        CURRENT_APP_VERSION,
+      );
+      const checking = Promise.withResolvers<void>();
+      const resumeCheck = Promise.withResolvers<void>();
+      const outcome = MessageReceipts.prototype.outcome;
+      const heldCheck = vi
+        .spyOn(MessageReceipts.prototype, "outcome")
+        .mockImplementationOnce(async function (this: MessageReceipts, ...args) {
+          checking.resolve();
+          await resumeCheck.promise;
+          return outcome.call(this, ...args);
+        });
+      context.onTestFinished(() => {
+        resumeCheck.resolve();
+        heldCheck.mockRestore();
+      });
+      const inFlight = dismiss(requestId);
+      await Promise.race([
+        checking.promise,
+        inFlight.then(() => {
+          throw new Error("Dismissal returned before reading the historical report receipt");
+        }),
+      ]);
+      const archive = holdWorkspaceArchive(archiveSocket, workspaceId, true);
+      try {
+        await archive.checkpoint;
+        resumeCheck.resolve();
+        await expect(inFlight).resolves.toMatchObject({ errorCode: "access_denied" });
+        await expect(list()).resolves.toMatchObject({
+          error: null,
+          items: expect.not.arrayContaining([
+            expect.objectContaining({ bulkDismissEligible: true }),
+          ]),
+        });
+        await expect(dismiss(requestId)).resolves.toMatchObject({ errorCode: "access_denied" });
+      } finally {
+        resumeCheck.resolve();
+        archive.release();
+        await archive.outcome;
+      }
+    }
+    await expect(dismiss(requestId)).resolves.toMatchObject({
+      item: { status: "expired", resolutionReason: "dismissed", revision: 1 },
+      error: null,
+    });
+    expect((await list()).items.find((item) => item.requestId === requestId)).not.toHaveProperty(
+      "bulkDismissEligible",
+    );
+    await expect(dismiss("acceptance", 0, false)).resolves.toMatchObject({
+      item: { status: "expired", resolutionReason: "dismissed" },
+      error: null,
+    });
+    await expect(
+      server.dispatchFinishReport(record, { ...report, blockerCategory: "redline" }, options),
+    ).rejects.toThrow("agent_request_key_conflict");
   },
   TEST_TIMEOUT,
 );

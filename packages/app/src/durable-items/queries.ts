@@ -44,9 +44,18 @@ type DurableItemSource = Pick<
   "client" | "clientGeneration" | "connectionEpoch"
 > | null;
 
+interface SettlingHostCommit {
+  token: number;
+  promise: Promise<void>;
+  resolve: () => void;
+}
+
 interface HostItemUpdates {
   source: DurableItemSource;
   sequence: number;
+  activeHostReadToken: number;
+  lastCommittedHostReadToken: number;
+  settlingHostCommit: SettlingHostCommit | null;
   items: Map<string, DurableItemUpdate>;
 }
 
@@ -69,9 +78,37 @@ function hostItemUpdates(
   updatesByCache.set(cache, hosts);
   const previous = hosts.get(serverId);
   if (previous && sameSource(previous.source, source)) return previous;
-  const next: HostItemUpdates = { source, sequence: 0, items: new Map() };
+  const next: HostItemUpdates = {
+    source,
+    sequence: 0,
+    activeHostReadToken: 0,
+    lastCommittedHostReadToken: 0,
+    settlingHostCommit: null,
+    items: new Map(),
+  };
   hosts.set(serverId, next);
   return next;
+}
+
+export async function drainSettlingHostDurableRead(
+  cache: QueryClient,
+  serverId: string,
+): Promise<boolean> {
+  const source = getHostRuntimeStore().getSnapshot(serverId);
+  const settling = hostItemUpdates(cache, serverId, source).settlingHostCommit;
+  if (!settling) return false;
+  await settling.promise;
+  return true;
+}
+
+export function nextHostDurableReadToken(cache: QueryClient, serverId: string): number {
+  const source = getHostRuntimeStore().getSnapshot(serverId);
+  return hostItemUpdates(cache, serverId, source).activeHostReadToken + 1;
+}
+
+export function getCommittedHostDurableReadToken(cache: QueryClient, serverId: string): number {
+  const source = getHostRuntimeStore().getSnapshot(serverId);
+  return hostItemUpdates(cache, serverId, source).lastCommittedHostReadToken;
 }
 
 function updateItemLists(cache: QueryClient, serverId: string, item: WorkspaceDurableItem): void {
@@ -79,8 +116,9 @@ function updateItemLists(cache: QueryClient, serverId: string, item: WorkspaceDu
   const updates = hostItemUpdates(cache, serverId, source);
   const address = itemAddress(item);
   const previous = updates.items.get(address);
-  if (previous && previous.item.revision >= item.revision) return;
-  updates.items.set(address, { item, sequence: ++updates.sequence });
+  if (previous && previous.item.revision > item.revision) return;
+  const sequence = ++updates.sequence;
+  updates.items.set(address, { item, sequence, membershipSequence: sequence });
   cache.setQueryData<WorkspaceDurableItem[]>(
     durableItemsQueryKey(serverId),
     (items) => items && applyDurableItemRevision(items, item, true),
@@ -104,43 +142,232 @@ export function applyDurableItemUpdateToCache(
 }
 
 interface DurableRead {
+  cache: QueryClient;
   serverId: string;
   items: WorkspaceDurableItem[];
   updates: HostItemUpdates;
   startedAt: number;
+  itemStartedAt: Map<string, number>;
+  hostReadToken: number;
   workspaceId: string | undefined;
 }
 
 const reads = new WeakMap<object, DurableRead>();
 
+function recordCommittedListItems(
+  updates: Map<string, DurableItemUpdate>,
+  fromList: readonly WorkspaceDurableItem[],
+  startedAt: number,
+  itemStartedAt: ReadonlyMap<string, number>,
+  authoritativeMembership: boolean,
+): void {
+  for (const item of fromList) {
+    const key = itemAddress(item);
+    const itemOrder = itemStartedAt.get(key) ?? startedAt;
+    const previous = updates.get(key);
+    if (previous) {
+      if (
+        previous.item.revision > item.revision ||
+        (previous.item.revision === item.revision && previous.sequence > itemOrder)
+      ) {
+        if (
+          authoritativeMembership &&
+          (previous.membershipSequence === null || itemOrder > previous.membershipSequence)
+        ) {
+          updates.set(key, { ...previous, membershipSequence: itemOrder });
+        }
+        continue;
+      }
+    }
+    const membershipSequence = authoritativeMembership
+      ? Math.max(previous?.membershipSequence ?? 0, itemOrder)
+      : (previous?.membershipSequence ?? null);
+    updates.set(key, { item, sequence: itemOrder, membershipSequence });
+  }
+}
+
+function mergeWorkspaceListIntoHostList(
+  hostItems: readonly WorkspaceDurableItem[],
+  workspaceItems: readonly WorkspaceDurableItem[],
+  workspaceId: string,
+): WorkspaceDurableItem[] {
+  const byAddress = new Map(hostItems.map((item) => [itemAddress(item), item]));
+  for (const item of workspaceItems) {
+    if (item.workspaceId !== workspaceId) continue;
+    const key = itemAddress(item);
+    const existing = byAddress.get(key);
+    if (!existing || existing.revision > item.revision) continue;
+    if (item.status !== "pending") {
+      byAddress.delete(key);
+    } else {
+      byAddress.set(key, item);
+    }
+  }
+  return [...byAddress.values()];
+}
+
+function syncWorkspaceListToHostCache(
+  cache: QueryClient,
+  serverId: string,
+  workspaceId: string,
+  workspaceItems: readonly WorkspaceDurableItem[],
+): void {
+  const queryKey = durableItemsQueryKey(serverId);
+  const query = cache.getQueryCache().find<WorkspaceDurableItem[]>({ queryKey, exact: true });
+  const hostItems = query?.state.data;
+  if (!query || !hostItems) return;
+  const next = mergeWorkspaceListIntoHostList(hostItems, workspaceItems, workspaceId);
+  if (replaceEqualDeep(hostItems, next) === hostItems) return;
+  // Preserve isInvalidated, status, error, and dataUpdatedAt: a partial workspace
+  // sync must not claim that the full host-global query has been refreshed.
+  query.setState({ data: next });
+}
+
 function mergeAtCommit(previous: unknown, incoming: unknown): unknown {
-  const read = incoming && typeof incoming === "object" ? reads.get(incoming) : undefined;
-  if (!read) return replaceEqualDeep(previous, incoming);
-  const { serverId, items, updates, startedAt, workspaceId } = read;
+  const incomingObject = incoming && typeof incoming === "object" ? incoming : undefined;
+  const read = incomingObject ? reads.get(incomingObject) : undefined;
+  if (!read || !incomingObject) return replaceEqualDeep(previous, incoming);
+  reads.delete(incomingObject);
+  const { cache, serverId, items, updates, startedAt, itemStartedAt, hostReadToken, workspaceId } =
+    read;
+  if (workspaceId === undefined && updates.settlingHostCommit?.token === hostReadToken) {
+    const settling = updates.settlingHostCommit;
+    updates.settlingHostCommit = null;
+    settling.resolve();
+  }
   if (!sameSource(updates.source, getHostRuntimeStore().getSnapshot(serverId))) {
     throw new Error("Host connection changed during the durable item read");
   }
-  return replaceEqualDeep(
-    previous,
-    mergeDurableItemList(items, updates.items, startedAt, workspaceId),
+  const merged = mergeDurableItemList(items, updates.items, startedAt, workspaceId, itemStartedAt);
+  recordCommittedListItems(
+    updates.items,
+    items,
+    startedAt,
+    itemStartedAt,
+    workspaceId === undefined,
   );
+  if (workspaceId === undefined) {
+    updates.lastCommittedHostReadToken = Math.max(
+      updates.lastCommittedHostReadToken,
+      hostReadToken,
+    );
+  } else {
+    syncWorkspaceListToHostCache(cache, serverId, workspaceId, merged);
+  }
+  return replaceEqualDeep(previous, merged);
+}
+
+function createManagedPageSignal(input: {
+  cache: QueryClient;
+  serverId: string;
+  workspaceId: string | undefined;
+  updates: HostItemUpdates;
+  hostReadToken: number;
+  readPromise: Promise<unknown> | undefined;
+}): Pick<AbortSignal, "aborted"> {
+  const { cache, serverId, workspaceId, updates, hostReadToken, readPromise } = input;
+  const runtime = getHostRuntimeStore();
+  const queryKey = durableItemsQueryKey(serverId, workspaceId);
+  let readPromiseSettled = false;
+  const markSettled = () => {
+    readPromiseSettled = true;
+  };
+  readPromise?.then(markSettled, markSettled);
+  return {
+    get aborted() {
+      const currentSnapshot = runtime.getSnapshot(serverId);
+      if (
+        currentSnapshot?.connectionStatus !== "online" ||
+        !sameSource(updates.source, currentSnapshot)
+      ) {
+        return true;
+      }
+      if (workspaceId === undefined && updates.activeHostReadToken !== hostReadToken) return true;
+      const currentQuery = cache.getQueryCache().find({ queryKey, exact: true });
+      return (
+        !currentQuery ||
+        readPromiseSettled ||
+        (readPromise !== undefined && currentQuery.promise !== readPromise)
+      );
+    },
+  };
+}
+
+function trackSettlingHostCommit(
+  updates: HostItemUpdates,
+  hostReadToken: number,
+  readPromise: Promise<unknown> | undefined,
+): void {
+  if (!readPromise) return;
+  const commitSettled = Promise.withResolvers<void>();
+  const settling: SettlingHostCommit = {
+    token: hostReadToken,
+    promise: commitSettled.promise,
+    resolve: commitSettled.resolve,
+  };
+  updates.settlingHostCommit = settling;
+  const finishSettling = () => {
+    queueMicrotask(() => {
+      if (updates.settlingHostCommit === settling) updates.settlingHostCommit = null;
+      commitSettled.resolve();
+    });
+  };
+  readPromise.then(finishSettling, finishSettling);
 }
 
 async function readDurableItemList(
   cache: QueryClient,
   serverId: string,
   workspaceId: string | undefined,
-  signal: AbortSignal,
+  signal: AbortSignal | undefined,
 ): Promise<WorkspaceDurableItem[]> {
   const runtime = getHostRuntimeStore();
   const source = runtime.getSnapshot(serverId);
   if (source?.connectionStatus !== "online" || !source.client) throw new Error("Host is offline");
   const updates = hostItemUpdates(cache, serverId, source);
-  const startedAt = updates.sequence;
+  const hostReadToken = workspaceId === undefined ? ++updates.activeHostReadToken : 0;
+  const queryKey = durableItemsQueryKey(serverId, workspaceId);
+  const readPromise = cache.getQueryCache().find({ queryKey, exact: true })?.promise;
+  const pageSignal: Pick<AbortSignal, "aborted"> =
+    signal ??
+    createManagedPageSignal({
+      cache,
+      serverId,
+      workspaceId,
+      updates,
+      hostReadToken,
+      readPromise,
+    });
+  let startedAt: number | undefined;
+  const itemStartedAt = new Map<string, number>();
   const scope = workspaceId === undefined ? ({ pendingOnly: true } as const) : { workspaceId };
-  const items = await listDurableItems(source.client, scope, signal);
-  // A push can arrive after the list resolves but before React Query commits it.
-  reads.set(items, { serverId, items, updates, startedAt, workspaceId });
+  const items = await listDurableItems(source.client, scope, pageSignal, {
+    nextPageOrder: () => {
+      const order = ++updates.sequence;
+      startedAt ??= order;
+      return order;
+    },
+    itemOrders: itemStartedAt,
+  });
+  if (workspaceId === undefined && updates.activeHostReadToken !== hostReadToken) {
+    const error = new Error("Durable item read was superseded");
+    error.name = "AbortError";
+    throw error;
+  }
+  if (workspaceId === undefined) {
+    trackSettlingHostCommit(updates, hostReadToken, readPromise);
+  }
+  // A push or newer read can commit after the list resolves but before React Query commits it.
+  reads.set(items, {
+    cache,
+    serverId,
+    items,
+    updates,
+    startedAt: startedAt ?? ++updates.sequence,
+    itemStartedAt,
+    hostReadToken,
+    workspaceId,
+  });
   return items;
 }
 
@@ -150,8 +377,9 @@ export function durableItemsQuery(
   workspaceId?: string,
   supportsPush = false,
 ) {
+  const queryKey = durableItemsQueryKey(serverId, workspaceId);
   return {
-    queryKey: durableItemsQueryKey(serverId, workspaceId),
+    queryKey,
     dataShape: "value" as const,
     staleTimeMs: 0,
     enabled,
@@ -160,8 +388,22 @@ export function durableItemsQuery(
     refetchOnWindowFocus: true,
     retry: false as const,
     structuralSharing: mergeAtCommit,
-    queryFn: ({ signal, client }: { signal: AbortSignal; client: QueryClient }) => {
-      return readDurableItemList(client, serverId, workspaceId, signal);
+    queryFn: (context: { signal: AbortSignal; client: QueryClient }) => {
+      // Avoid consuming TanStack Query's lazy `signal` getter on cached background host reads
+      // so unmounting the last QueryObserver lets the read finish instead of calling
+      // `retryer.cancel({ revert: true })`, which would roll back partial workspace `setState`
+      // writes to pre-fetch `#revertState`. Pagination still stops promptly via `pageSignal`
+      // whenever a newer host read supersedes it, the query is cancelled/removed, or the
+      // host source disconnects/changes.
+      const hasCachedHostData =
+        workspaceId === undefined &&
+        context.client.getQueryCache().find({ queryKey, exact: true })?.state.data !== undefined;
+      return readDurableItemList(
+        context.client,
+        serverId,
+        workspaceId,
+        hasCachedHostData ? undefined : context.signal,
+      );
     },
   };
 }

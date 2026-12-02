@@ -1276,7 +1276,10 @@ export const WorkspaceDurableItemDismissRequestSchema =
   WorkspaceDurableItemDecideRequestSchema.omit({
     decision: true,
     note: true,
-  }).extend({ type: z.literal("workspace.durable_item.dismiss.request") });
+  }).extend({
+    type: z.literal("workspace.durable_item.dismiss.request"),
+    bulk: z.boolean().optional(),
+  });
 
 export const WorkspaceTasksListRequestSchema = z.object({
   type: z.literal("workspace.tasks.list.request"),
@@ -3148,6 +3151,7 @@ export const WorkspaceDurableItemEvidenceSchema = z.discriminatedUnion("type", [
 ]);
 
 const WorkspaceDurableItemBaseSchema = z.object({
+  bulkDismissEligible: z.boolean().optional(),
   workspaceId: z.string(),
   requestId: z.string(),
   sourceAgentId: z.string(),

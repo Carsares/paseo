@@ -30,6 +30,7 @@ function sameItem(left: WorkspaceDurableItem, right: WorkspaceDurableItem): bool
 export interface DurableItemUpdate {
   item: WorkspaceDurableItem;
   sequence: number;
+  membershipSequence: number | null;
 }
 
 export function mergeDurableItemList(
@@ -37,15 +38,21 @@ export function mergeDurableItemList(
   updates: ReadonlyMap<string, DurableItemUpdate>,
   startedAt: number,
   workspaceId: string | undefined,
+  itemStartedAt?: ReadonlyMap<string, number>,
 ): WorkspaceDurableItem[] {
   if (updates.size === 0) return items;
   const byAddress = new Map(items.map((item) => [itemAddress(item), item]));
-  for (const [key, { item, sequence }] of updates) {
+  for (const [key, { item, sequence, membershipSequence }] of updates) {
     if (workspaceId !== undefined && item.workspaceId !== workspaceId) continue;
     const fromList = byAddress.get(key);
-    const winsOverList = fromList && fromList.revision <= item.revision;
-    const arrivedDuringRead = !fromList && sequence > startedAt;
-    if (!winsOverList && !arrivedDuringRead) continue;
+    const listItemStartedAt = itemStartedAt?.get(key) ?? startedAt;
+    const newerRevision = fromList !== undefined && item.revision > fromList.revision;
+    const sameRevisionDuringRead =
+      fromList !== undefined && item.revision === fromList.revision && sequence > listItemStartedAt;
+    const insertSequence = workspaceId === undefined ? membershipSequence : sequence;
+    const arrivedDuringRead =
+      fromList === undefined && insertSequence !== null && insertSequence > startedAt;
+    if (!newerRevision && !sameRevisionDuringRead && !arrivedDuringRead) continue;
     if (workspaceId === undefined && item.status !== "pending") byAddress.delete(key);
     else byAddress.set(key, item);
   }
@@ -68,26 +75,45 @@ export function applyDurableItemRevision(
   return [...rest, latest];
 }
 
+function recordPageItems(
+  items: Map<string, WorkspaceDurableItem>,
+  pageItems: readonly WorkspaceDurableItem[],
+  workspaceId: string | undefined,
+  pageOrder: number | undefined,
+  itemOrders: Map<string, number> | undefined,
+): void {
+  for (const item of pageItems) {
+    if (workspaceId !== undefined && item.workspaceId !== workspaceId) continue;
+    const key = itemAddress(item);
+    const previous = items.get(key);
+    if (!previous || previous.revision <= item.revision) {
+      items.set(key, item);
+      if (pageOrder !== undefined) itemOrders?.set(key, pageOrder);
+    }
+  }
+}
+
 export async function listDurableItems(
   client: Pick<DaemonClient, "listWorkspaceDurableItems">,
   scope: { workspaceId: string } | { pendingOnly: true },
   signal: Pick<AbortSignal, "aborted">,
+  options?: {
+    nextPageOrder?: () => number;
+    itemOrders?: Map<string, number>;
+  },
 ): Promise<WorkspaceDurableItem[]> {
-  const filter = "workspaceId" in scope ? scope : { statusFilter: "pending" as const };
+  const workspaceId = "workspaceId" in scope ? scope.workspaceId : undefined;
+  const filter = workspaceId !== undefined ? { workspaceId } : { statusFilter: "pending" as const };
   const items = new Map<string, WorkspaceDurableItem>();
   const visited = new Set<string>();
   let cursor: string | undefined;
   do {
     checkPaginationAborted(signal);
+    const pageOrder = options?.nextPageOrder?.();
     const page = await client.listWorkspaceDurableItems({ ...filter, limit: 100, cursor });
     checkPaginationAborted(signal);
     if (page.error) throw new Error(page.error);
-    for (const item of page.items) {
-      if ("workspaceId" in scope && item.workspaceId !== scope.workspaceId) continue;
-      const key = itemAddress(item);
-      const previous = items.get(key);
-      if (!previous || previous.revision <= item.revision) items.set(key, item);
-    }
+    recordPageItems(items, page.items, workspaceId, pageOrder, options?.itemOrders);
     cursor = page.nextCursor ?? undefined;
     if (cursor !== undefined) {
       if (visited.has(cursor)) throw new Error("Repeated durable item cursor");
@@ -95,9 +121,13 @@ export async function listDurableItems(
     }
   } while (cursor !== undefined);
 
-  return [...items.values()].filter(
-    (item) => !("pendingOnly" in scope) || item.status === "pending",
-  );
+  if (workspaceId !== undefined) return [...items.values()];
+  const pendingItems: WorkspaceDurableItem[] = [];
+  for (const [key, item] of items) {
+    if (item.status === "pending") pendingItems.push(item);
+    else options?.itemOrders?.delete(key);
+  }
+  return pendingItems;
 }
 
 function checkPaginationAborted(signal: Pick<AbortSignal, "aborted">) {

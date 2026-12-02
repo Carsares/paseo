@@ -32,12 +32,18 @@ export function openDurableItemStore(input: {
   serverId: string;
   workspaceRegistry: Pick<WorkspaceRegistry, "get">;
   agentStorage: Pick<AgentStorage, "get">;
+  logger?: Pick<Logger, "warn">;
+  proveHistoricalBlocker?: ConstructorParameters<
+    typeof DurableItemStore
+  >[0]["proveHistoricalBlocker"];
 }): DurableItemStore {
   return new DurableItemStore({
     filePath: join(input.paseoHome, "durable-items", "items.json"),
     serverId: input.serverId,
     getWorkspace: (id) => input.workspaceRegistry.get(id),
     getSourceAgent: (id) => input.agentStorage.get(id),
+    proveHistoricalBlocker: input.proveHistoricalBlocker,
+    logger: input.logger,
     taskLedger: new WorkspaceTaskLedgerStore(input.paseoHome),
   });
 }
@@ -92,6 +98,7 @@ export async function handleDurableItemRequest(
           workspaceId,
           requestId: durableItemRequestId,
           expectedRevision: request.expectedRevision,
+          bulk: request.bulk,
           serverId: context.serverId,
         },
         context.assertCurrent,

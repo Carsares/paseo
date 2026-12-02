@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import type { Logger } from "pino";
 import { z } from "zod";
 import {
   WorkspaceDurableItemDecideRequestSchema,
@@ -46,6 +47,7 @@ const StoreFileSchema = z.object({
       decidedByPrincipalId: z.string().min(1).optional(),
       topicDecisionOperationId: z.string().min(1).optional(),
       replacesRequestId: z.string().min(1).optional(),
+      dismissedInBulk: z.boolean().optional(),
     }),
   ),
 });
@@ -54,11 +56,15 @@ type StoreFile = z.infer<typeof StoreFileSchema>;
 type StoredItem = StoreFile["items"][number];
 type ItemKey = z.infer<typeof ItemKeySchema>;
 
+export const TOPIC_REPORT_DECISION_PREFIX = "autopilot-parent-report:";
+
 interface StoreOptions {
   filePath: string;
   serverId: string;
   getWorkspace(id: string): Promise<PersistedWorkspaceRecord | null>;
   getSourceAgent(id: string): Promise<StoredAgentRecord | null>;
+  proveHistoricalBlocker?(item: WorkspaceDurableItem): Promise<boolean>;
+  logger?: Pick<Logger, "warn">;
   taskLedger?: Pick<WorkspaceTaskLedgerStore, "readCommitted">;
   now?: () => number;
 }
@@ -271,7 +277,7 @@ export class DurableItemStore {
 
     const pageSize = Math.min(limit, 100);
     const items: WorkspaceDurableItem[] = [];
-    const visibility = new Map<string, boolean>();
+    const workspaces = new Map<string, PersistedWorkspaceRecord | null>();
     for (const { item } of data.items.slice(start)) {
       if (
         (workspaceId && item.workspaceId !== workspaceId) ||
@@ -279,19 +285,67 @@ export class DurableItemStore {
       ) {
         continue;
       }
-      let visible = visibility.get(item.workspaceId);
-      if (visible === undefined) {
-        visible = isAvailable(await this.options.getWorkspace(item.workspaceId));
-        visibility.set(item.workspaceId, visible);
+      let workspace = workspaces.get(item.workspaceId);
+      if (workspace === undefined) {
+        workspace = await this.options.getWorkspace(item.workspaceId);
+        workspaces.set(item.workspaceId, workspace);
       }
-      if (!visible) continue;
+      if (!isAvailable(workspace)) continue;
       if (items.length === pageSize) {
         const key = ItemKeySchema.parse(items[items.length - 1]);
         return { items, nextCursor: Buffer.from(JSON.stringify(key)).toString("base64url") };
       }
-      items.push(item);
+      items.push(await this.projectBulkDismissEligibility(item, workspace));
     }
     return { items, nextCursor: null };
+  }
+
+  async projectBulkDismissEligibility(
+    item: WorkspaceDurableItem,
+    workspace?: PersistedWorkspaceRecord,
+  ): Promise<WorkspaceDurableItem> {
+    return (await this.isBulkDismissEligible(item, workspace))
+      ? { ...item, bulkDismissEligible: true }
+      : item;
+  }
+
+  private isHistoricalBlockerCandidate(item: WorkspaceDurableItem): boolean {
+    return (
+      item.status === "pending" &&
+      item.kind === "decision" &&
+      item.taskId === undefined &&
+      !!item.rootMessageId &&
+      item.topicKey === `msg:${item.rootMessageId}` &&
+      item.requestId.startsWith(TOPIC_REPORT_DECISION_PREFIX)
+    );
+  }
+
+  private async isBulkDismissEligible(
+    item: WorkspaceDurableItem,
+    workspace?: PersistedWorkspaceRecord,
+  ): Promise<boolean> {
+    if (!this.isHistoricalBlockerCandidate(item)) return false;
+    try {
+      const current = workspace ?? (await this.options.getWorkspace(item.workspaceId));
+      if (
+        !isAvailable(current) ||
+        current.workspaceId !== item.workspaceId ||
+        current.untrustedSource
+      )
+        return false;
+      return (await this.options.proveHistoricalBlocker?.(item)) === true;
+    } catch (error) {
+      // Parser and filesystem errors can include receipt content or local paths.
+      let reason = "verification_failed";
+      if (error instanceof SyntaxError) reason = "invalid_json";
+      else if (error instanceof z.ZodError) reason = "invalid_schema";
+      else if (error instanceof Error && "errno" in error) reason = "read_failed";
+      this.options.logger?.warn(
+        { workspaceId: item.workspaceId, durableItemRequestId: item.requestId, reason },
+        "Could not verify historical parent report",
+      );
+      return false;
+    }
   }
 
   async reconcileAcceptanceReplacements(workspaceId?: string): Promise<void> {
@@ -368,10 +422,41 @@ export class DurableItemStore {
   }
 
   async get(input: ItemKey & { serverId: string }): Promise<WorkspaceDurableItem | null> {
+    return (await this.readWorkspaceItem(input))?.item ?? null;
+  }
+
+  private async readWorkspaceItem(input: ItemKey & { serverId: string }) {
     this.assertLocalHost(input.serverId);
     const workspace = await this.options.getWorkspace(input.workspaceId);
     if (!isAvailable(workspace)) return null;
-    return findItem(await this.read(), input)?.item ?? null;
+    return findItem(await this.read(), input) ?? null;
+  }
+
+  async readUntaskedRedlineDecision(
+    input: ItemKey & {
+      serverId: string;
+      sourceAgentId: string;
+      sourceTurnId?: string;
+      topicKey?: string;
+      rootMessageId?: string;
+    },
+  ): Promise<"missing" | "mismatch" | "recorded"> {
+    const entry = await this.readWorkspaceItem(input);
+    if (!entry) return "missing";
+    const { item } = entry;
+    if (
+      entry.dismissedInBulk ||
+      item.kind !== "decision" ||
+      item.sourceAgentId !== input.sourceAgentId ||
+      item.sourceTurnId !== input.sourceTurnId ||
+      item.topicKey !== input.topicKey ||
+      item.rootMessageId !== input.rootMessageId ||
+      item.taskId !== undefined ||
+      (item.status === "expired" && item.resolutionReason !== "dismissed")
+    )
+      return "mismatch";
+    // Historical human dismissals predate the private bulk marker.
+    return "recorded";
   }
 
   async getCommittedTopicDecision(input: DecideInput): Promise<WorkspaceDurableItem | undefined> {
@@ -452,7 +537,7 @@ export class DurableItemStore {
   }
 
   async dismiss(
-    input: ItemKey & { serverId: string; expectedRevision: number },
+    input: ItemKey & { serverId: string; expectedRevision: number; bulk?: boolean },
     assertCurrent?: () => void,
   ): Promise<WorkspaceDurableItem> {
     this.assertLocalHost(input.serverId);
@@ -478,8 +563,18 @@ export class DurableItemStore {
           );
         if (item.revision !== input.expectedRevision || item.status !== "pending")
           throw new DurableItemConflictError(item);
+        if (input.bulk) {
+          const eligible = await this.isBulkDismissEligible(item, workspace);
+          assertCurrent?.();
+          if (!eligible)
+            throw new DurableItemDismissError(
+              "ineligible",
+              "This item cannot be dismissed in bulk.",
+            );
+        }
         const reason = await this.readTerminalReason(item);
         entry.item = this.expired(item, reason ?? "dismissed");
+        if (input.bulk && !reason) entry.dismissedInBulk = true;
         return entry.item;
       },
       true,
@@ -623,6 +718,8 @@ export class DurableItemStore {
     }
     const data = StoreFileSchema.parse(JSON.parse(raw));
     this.assertLocalHost(data.serverId);
+    // Eligibility is projected from current proof, never trusted from the stored item.
+    for (const { item } of data.items) delete item.bulkDismissEligible;
     return data;
   }
 

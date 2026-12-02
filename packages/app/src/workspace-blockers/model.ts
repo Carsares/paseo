@@ -18,7 +18,25 @@ export interface WorkspaceBlocker {
   disposition?:
     | { kind: "dismiss"; expectedRevision: number }
     | { kind: "task"; expectedUpdatedAt: string };
+  bulkDismissEligible?: boolean;
   target: WorkspaceBlockerTarget;
+}
+
+export interface BulkDismissSelectionEntry {
+  blockerId: string;
+  serverId: string;
+  workspaceId: string;
+  requestId: string;
+  expectedRevision: number;
+  title: string;
+  source: string;
+  timestamp: string | null;
+}
+
+export interface BulkDismissSnapshot {
+  serverId: string;
+  workspaceId: string;
+  items: readonly BulkDismissSelectionEntry[];
 }
 
 export interface WorkspaceBlockerScope {
@@ -105,6 +123,107 @@ function addPermissionBlockers(
   }
 }
 
+export function isBulkDismissEligibleDurableItem(
+  item: WorkspaceDurableItem,
+  workspaceId: string,
+): boolean {
+  return (
+    item.workspaceId === workspaceId &&
+    Boolean(item.requestId) &&
+    item.status === "pending" &&
+    item.kind === "decision" &&
+    item.bulkDismissEligible === true &&
+    Number.isInteger(item.revision) &&
+    item.revision >= 0
+  );
+}
+
+export function isBulkDismissEligibleBlocker(
+  blocker: WorkspaceBlocker,
+  scope?: WorkspaceBlockerScope,
+): boolean {
+  if (
+    blocker.kind !== "decision" ||
+    blocker.decisionKind !== "decision" ||
+    blocker.target.kind !== "decision" ||
+    !blocker.target.requestId ||
+    blocker.disposition?.kind !== "dismiss" ||
+    blocker.bulkDismissEligible !== true ||
+    !Number.isInteger(blocker.disposition.expectedRevision) ||
+    blocker.disposition.expectedRevision < 0
+  ) {
+    return false;
+  }
+  if (scope) {
+    const expectedId = JSON.stringify([
+      scope.serverId,
+      scope.workspaceId,
+      "decision",
+      blocker.target.requestId,
+    ]);
+    if (blocker.id !== expectedId) return false;
+  }
+  return true;
+}
+
+export function createBulkDismissSnapshot(
+  scope: WorkspaceBlockerScope,
+  blockers: readonly WorkspaceBlocker[],
+  selectedIds: ReadonlySet<string>,
+): BulkDismissSnapshot {
+  const items: BulkDismissSelectionEntry[] = [];
+  const seenRequestIds = new Set<string>();
+  for (const blocker of blockers) {
+    if (!selectedIds.has(blocker.id)) continue;
+    if (!isBulkDismissEligibleBlocker(blocker, scope)) continue;
+    if (blocker.target.kind !== "decision" || blocker.disposition?.kind !== "dismiss") continue;
+    if (seenRequestIds.has(blocker.target.requestId)) continue;
+    seenRequestIds.add(blocker.target.requestId);
+    items.push({
+      blockerId: blocker.id,
+      serverId: scope.serverId,
+      workspaceId: scope.workspaceId,
+      requestId: blocker.target.requestId,
+      expectedRevision: blocker.disposition.expectedRevision,
+      title: blocker.title,
+      source: blocker.source,
+      timestamp: blocker.timestamp,
+    });
+  }
+  return {
+    serverId: scope.serverId,
+    workspaceId: scope.workspaceId,
+    items,
+  };
+}
+
+export function findLatestWorkspaceDurableItem(
+  items: readonly WorkspaceDurableItem[] | undefined,
+  workspaceId: string,
+  requestId: string,
+): WorkspaceDurableItem | undefined {
+  let latest: WorkspaceDurableItem | undefined;
+  for (const item of items ?? []) {
+    if (item.workspaceId !== workspaceId || item.requestId !== requestId) continue;
+    if (!latest || latest.revision <= item.revision) latest = item;
+  }
+  return latest;
+}
+
+export function isBulkDismissSnapshotItemCurrent(
+  items: readonly WorkspaceDurableItem[] | undefined,
+  scope: WorkspaceBlockerScope,
+  entry: BulkDismissSelectionEntry,
+): boolean {
+  if (entry.serverId !== scope.serverId || entry.workspaceId !== scope.workspaceId) return false;
+  const current = findLatestWorkspaceDurableItem(items, scope.workspaceId, entry.requestId);
+  if (!current) return false;
+  return (
+    isBulkDismissEligibleDurableItem(current, scope.workspaceId) &&
+    current.revision === entry.expectedRevision
+  );
+}
+
 function addDecisionBlockers(
   blockers: Map<string, WorkspaceBlocker>,
   { serverId, workspaceId, workspaceLabel, agentLabel, durableItems }: BlockerSources,
@@ -119,6 +238,7 @@ function addDecisionBlockers(
     if (item.status !== "pending") continue;
     const id = JSON.stringify([serverId, workspaceId, "decision", item.requestId]);
     const agentId = item.sourceAgentId || null;
+    const bulkDismissEligible = isBulkDismissEligibleDurableItem(item, workspaceId);
     blockers.set(id, {
       id,
       kind: "decision",
@@ -126,6 +246,7 @@ function addDecisionBlockers(
       ...(item.kind !== "authorization"
         ? { disposition: { kind: "dismiss", expectedRevision: item.revision } }
         : {}),
+      ...(bulkDismissEligible ? { bulkDismissEligible: true } : {}),
       title: item.title,
       source: (agentId && (agentLabel(agentId) || agentId)) || workspaceLabel,
       timestamp: sourceTime(item.createdAt),
