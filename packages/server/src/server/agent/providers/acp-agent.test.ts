@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setTimeout as realDelay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
@@ -51,7 +52,11 @@ import {
 } from "./copilot-acp-agent.js";
 import { GenericACPAgentClient } from "./generic-acp-agent.js";
 import { parseKiroExtensionCommands } from "./kiro-acp-agent.js";
-import type { AgentStreamEvent } from "../agent-sdk-types.js";
+import {
+  AgentTurnStartCanceledError,
+  TaskPromptRuntimeRetiredError,
+  type AgentStreamEvent,
+} from "../agent-sdk-types.js";
 import type {
   AgentCapabilityFlags,
   AgentPersistenceHandle,
@@ -63,6 +68,7 @@ import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { buildStringCommandShellInvocation } from "../../../utils/string-command-shell.js";
 import { asInternals } from "../../test-utils/class-mocks.js";
 import * as spawnUtils from "../../../utils/spawn.js";
+import { AgentRequestOutcomeUnknownError } from "../../message-receipts/index.js";
 
 describe("buildACPClientCapabilities", () => {
   test("enables terminal execution on the host while keeping filesystem operations with the agent by default", () => {
@@ -4927,6 +4933,905 @@ describe("ACP session/load invariant — cwd and mcpServers always passed", () =
       cwd: "/tmp/paseo-acp-test",
       mcpServers: [],
     });
+  });
+});
+
+const SESSION_EXTENSION_STUB = String.raw`
+import { appendFileSync, readFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+const [advertise, agree, outcome, setup] = process.argv.slice(2);
+const namespace = "sh.paseo/session-v1";
+const sessionId = "extension-session";
+const directory = dirname(fileURLToPath(import.meta.url));
+const log = join(directory, "wire.log");
+const history = join(directory, "history.log");
+const encode = (message) => JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n";
+const send = (message) => process.stdout.write(encode(message));
+const meta = { [namespace]: { roleInstructions: true, taskPromptReceipt: true } };
+const update = (messageId, content) => send({
+  method: "session/update",
+  params: { sessionId, update: { sessionUpdate: "user_message_chunk", messageId, content } },
+});
+const commands = () => send({
+  method: "session/update",
+  params: { sessionId, update: { sessionUpdate: "available_commands_update", availableCommands: [] } },
+});
+const replayPrompt = (prompt) => {
+  const { messageId, prompt: blocks } = prompt;
+  if (setup === "cross-message-summary") {
+    if (blocks.length === 1) {
+      update(messageId, blocks[0]);
+      return;
+    }
+    const [role, body] = blocks;
+    update(messageId, { type: "text", text: "A says " });
+    update(undefined, { type: "text", text: role.text + body.text.slice(0, 5) });
+    return;
+  }
+  if (setup === "id-after-prefix-body" || setup === "rewritten-id-after-prefix-body") {
+    const [role, body] = blocks;
+    const bodyPrefixLength = Math.min(7, Math.max(1, body.text.length - 1));
+    const metadata = setup === "rewritten-id-after-prefix-body" ? { _meta: role._meta } : {};
+    update(undefined, {
+      type: "text",
+      text: role.text + body.text.slice(0, bodyPrefixLength),
+      ...metadata,
+    });
+    update(
+      setup === "rewritten-id-after-prefix-body" ? "provider-" + messageId : messageId,
+      { type: "text", text: body.text.slice(bodyPrefixLength) },
+    );
+    return;
+  }
+  if (setup === "id-after-prefix-start" || setup.startsWith("quoted-prefix")) {
+    const id = "provider-" + messageId;
+    const [role, body] = blocks.length === 2 ? blocks : [undefined, blocks[0]];
+    if (role && setup === "id-after-prefix-start") {
+      update(undefined, { type: "text", text: role.text.slice(0, 15) });
+      update(id, { type: "text", text: role.text.slice(15) + body.text });
+    } else {
+      if (role) update(id, { type: "text", text: role.text });
+      const quoteStart = body.text.indexOf("[Paseo session instructions v1:");
+      if (quoteStart > 0) {
+        update(id, { type: "text", text: body.text.slice(0, quoteStart) });
+        update(setup === "quoted-prefix-idless-tail" ? undefined : id, {
+          type: "text", text: body.text.slice(quoteStart),
+        });
+      } else {
+        update(id, body);
+      }
+    }
+    return;
+  }
+  if (setup === "provider-id-merged") {
+    update("provider-" + messageId, { type: "text", text: blocks.map((block) => block.text).join("") });
+    return;
+  }
+  if (setup === "idless-merged" || setup === "resume-replay" || setup.startsWith("partial")) {
+    const [role, user] = blocks;
+    const partial = setup.startsWith("partial");
+    const text = (partial ? role.text.slice(0, -9) : role.text) + user.text;
+    const metadata = setup === "partial-with-meta" ? { _meta: role._meta } : {};
+    update(partial ? messageId : undefined, { type: "text", text, ...metadata });
+    return;
+  }
+  for (const block of blocks) {
+    const id = setup === "idless-split" || (setup === "provider-id-body" && block._meta)
+      ? undefined
+      : setup === "provider-id-body" ? "provider-" + messageId : messageId;
+    if (block.type === "text") {
+      const split = Math.min(15, block.text.length);
+      const metadata = setup === "preserve" && block._meta ? { _meta: block._meta } : {};
+      update(id, { type: "text", text: block.text.slice(0, split), ...metadata });
+      commands();
+      update(id, { type: "text", text: block.text.slice(split) });
+    } else {
+      update(id, block);
+    }
+  }
+};
+let activeId;
+let lateReceipt;
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method, params } = JSON.parse(line);
+  appendFileSync(log, JSON.stringify({ method, params }) + "\n");
+  const reply = (result) => send({ id, result });
+  if (method === "initialize") {
+    reply({
+      protocolVersion: 1,
+      agentCapabilities: {
+        loadSession: !setup.startsWith("resume") && setup !== "new-only",
+        sessionCapabilities: {
+          list: {},
+          ...(setup === "new-only" ? {} : { resume: {} }),
+          ...(outcome === "hang" ? { close: {} } : {}),
+        },
+        ...(advertise === "yes" ? { _meta: meta } : {}),
+      },
+    });
+  } else if (method === "session/list") {
+    reply({ sessions: [{ sessionId, cwd: directory }] });
+  } else if (["session/new", "session/load", "session/resume"].includes(method)) {
+    if (method === "session/load" || (method === "session/resume" && setup === "resume-replay")) {
+      let rows = "";
+      try { rows = readFileSync(history, "utf8"); } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+      for (const row of rows.trim().split("\n").filter(Boolean)) {
+        replayPrompt(JSON.parse(row));
+      }
+    }
+    const accepted = outcome === "fallback" ? { [namespace]: { taskPromptReceipt: true } } : meta;
+    reply({ sessionId, ...(agree === "yes" ? { _meta: accepted } : {}) });
+  } else if (method === "session/prompt") {
+    const correlationId = params._meta?.[namespace]?.correlationId;
+    const receipt = (override = {}) => ({
+      method: "_sh.paseo/task_prompt_receipt",
+      params: { sessionId, correlationId, accepted: true, ...override },
+    });
+    const result = { id, result: { stopReason: "end_turn" } };
+    if (outcome === "late") {
+      process.stdout.write(encode(result) + encode(receipt()));
+    } else if (outcome === "unrelated") {
+      update(params.messageId, { type: "text", text: "local echo" });
+      send(receipt({ sessionId: "other-session" }));
+      send(receipt({ correlationId: "another-request" }));
+      send(receipt({ accepted: "true" }));
+      send(result);
+    } else if (outcome === "reject") {
+      process.stdout.write(encode(receipt({ accepted: false })) + encode(receipt()) + encode(result));
+    } else if (outcome === "drop-before") {
+      process.stdout.end(() => process.exit(14));
+    } else if (outcome === "drop-after") {
+      process.stdout.end(encode(receipt()), () => process.exit(17));
+    } else if (outcome === "hold") {
+      activeId = id;
+      send(receipt({ sessionId: "other-session" }));
+      send(receipt({ correlationId: "another-request" }));
+      send(receipt({ accepted: "true" }));
+      send(receipt());
+      send(receipt());
+    } else if (outcome === "hang") {
+      lateReceipt = receipt();
+    } else {
+      appendFileSync(history, JSON.stringify(params) + "\n");
+      for (const block of params.prompt) {
+        if (block.type === "text" && block._meta?.[namespace]?.rolePrefix) {
+          update(params.messageId, { type: "text", text: block.text.slice(0, -5) });
+        } else {
+          update(params.messageId, block);
+        }
+      }
+      reply(result.result);
+    }
+  } else if (method === "session/cancel" && activeId !== undefined) {
+    send({ id: activeId, result: { stopReason: "cancelled" } });
+    activeId = undefined;
+  } else if (method === "session/cancel" && lateReceipt) {
+    send(lateReceipt);
+    lateReceipt = undefined;
+  } else if (method === "session/close") {
+    reply({});
+  }
+});
+`;
+
+describe("ACP session extensions over stdio", () => {
+  const namespace = "sh.paseo/session-v1";
+  const roles = { systemPrompt: "Profile guidance", daemonAppendSystemPrompt: "Daemon guidance" };
+  const sessions: AgentSession[] = [];
+  let directory: string;
+
+  beforeEach(async () => {
+    directory = await mkdtemp(path.join(tmpdir(), "paseo-batch3-acp.stub-"));
+    await writeFile(path.join(directory, "agent.mjs"), SESSION_EXTENSION_STUB);
+  });
+
+  afterEach(async () => {
+    try {
+      await Promise.all(sessions.splice(0).map((session) => session.close()));
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  function client(advertise: boolean, agree: boolean, outcome = "complete", setup = "load") {
+    return new ACPAgentClient({
+      provider: "stdio-extension",
+      logger: createTestLogger(),
+      defaultCommand: [
+        process.execPath,
+        path.join(directory, "agent.mjs"),
+        advertise ? "yes" : "no",
+        agree ? "yes" : "no",
+        outcome,
+        setup,
+      ],
+    });
+  }
+
+  function config() {
+    return { provider: "stdio-extension", cwd: directory, ...roles };
+  }
+
+  async function wire(method: string) {
+    const lines = (await readFile(path.join(directory, "wire.log"), "utf8")).trim().split("\n");
+    return lines.map((line) => JSON.parse(line)).filter((frame) => frame.method === method);
+  }
+
+  function track(session: AgentSession): AgentSession {
+    sessions.push(session);
+    return session;
+  }
+
+  async function replayedUserMessages(session: AgentSession) {
+    const messages = [];
+    for await (const event of session.streamHistory()) {
+      if (event.type === "timeline" && event.item.type === "user_message") {
+        messages.push(event.item);
+      }
+    }
+    return messages;
+  }
+
+  async function replayedUserText(session: AgentSession): Promise<string[]> {
+    return (await replayedUserMessages(session)).map(({ text }) => text);
+  }
+
+  test("moves the ID-less role prefix start to the next explicit message", async () => {
+    const setup = "id-after-prefix-start";
+    const provider = client(false, false, "complete", setup);
+    const plain = { provider: "stdio-extension", cwd: directory };
+    const first = track(await provider.createSession(plain));
+    await first.run("First prompt");
+    const firstHandle = first.describePersistence()!;
+    await first.close();
+
+    const second = track(await provider.resumeSession(firstHandle, config()));
+    await second.run("Keep the whole second prompt");
+    const secondHandle = second.describePersistence()!;
+    await second.close();
+
+    const [firstPrompt, secondPrompt] = await wire("session/prompt");
+    const resumed = track(
+      await client(false, false, "complete", setup).resumeSession(secondHandle, config()),
+    );
+    expect.soft(await replayedUserMessages(resumed)).toEqual([
+      {
+        type: "user_message",
+        messageId: "provider-" + firstPrompt.params.messageId,
+        text: "First prompt",
+      },
+      {
+        type: "user_message",
+        messageId: "provider-" + secondPrompt.params.messageId,
+        text: "Keep the whole second prompt",
+      },
+    ]);
+    expect
+      .soft(await provider.listImportableSessions())
+      .toMatchObject([
+        { firstPromptPreview: "First prompt", lastPromptPreview: "Keep the whole second prompt" },
+      ]);
+  });
+
+  test.each(["id-after-prefix-body", "rewritten-id-after-prefix-body"])(
+    "moves an ID-less role prefix with partial body to the next explicit message (%s)",
+    async (setup) => {
+      const provider = client(false, false, "complete", setup);
+      const first = track(await provider.createSession(config()));
+      await first.run("First prompt");
+      const firstHandle = first.describePersistence()!;
+      await first.close();
+
+      const changed = { ...config(), daemonAppendSystemPrompt: "Changed guidance" };
+      const second = track(await provider.resumeSession(firstHandle, changed));
+      await second.run("Second prompt");
+      const secondHandle = second.describePersistence()!;
+      const prompts = await wire("session/prompt");
+      await second.close();
+
+      const resumed = track(
+        await client(false, false, "complete", setup).resumeSession(secondHandle, changed),
+      );
+      const secondMessageId =
+        setup === "rewritten-id-after-prefix-body"
+          ? "provider-" + prompts[1].params.messageId
+          : prompts[1].params.messageId;
+      const firstMessageId =
+        setup === "rewritten-id-after-prefix-body"
+          ? "provider-" + prompts[0].params.messageId
+          : prompts[0].params.messageId;
+      expect.soft(await replayedUserMessages(resumed)).toEqual([
+        {
+          type: "user_message",
+          messageId: firstMessageId,
+          text: "First prompt",
+        },
+        { type: "user_message", messageId: secondMessageId, text: "Second prompt" },
+      ]);
+      expect
+        .soft(await provider.listImportableSessions())
+        .toMatchObject([
+          { firstPromptPreview: "First prompt", lastPromptPreview: "Second prompt" },
+        ]);
+    },
+  );
+
+  test("does not match a role prefix body across an explicit message boundary", async () => {
+    const provider = client(false, false, "complete", "cross-message-summary");
+    const first = track(await provider.createSession(config()));
+    await first.run("left right");
+    const firstHandle = first.describePersistence()!;
+    const [firstPrompt] = await wire("session/prompt");
+    await first.close();
+
+    const noRole = {
+      provider: "stdio-extension",
+      cwd: directory,
+      systemPrompt: undefined,
+      daemonAppendSystemPrompt: undefined,
+    };
+    const resumed = track(await provider.resumeSession(firstHandle, noRole));
+    await resumed.run("right");
+    const prompts = await wire("session/prompt");
+    const secondHandle = resumed.describePersistence()!;
+    await resumed.close();
+    const imported = track(await provider.resumeSession(secondHandle, noRole));
+
+    expect(await replayedUserMessages(imported)).toEqual([
+      {
+        type: "user_message",
+        messageId: firstPrompt.params.messageId,
+        text: expect.stringContaining("A says "),
+      },
+      { type: "user_message", messageId: prompts[1].params.messageId, text: "right" },
+    ]);
+    expect(await provider.listImportableSessions()).toMatchObject([{ lastPromptPreview: "right" }]);
+  });
+
+  test.each([
+    "quoted-prefix",
+    "quoted-prefix-idless-tail",
+    "quoted-prefix-at-start",
+    "quoted-prefix-identical",
+  ])("preserves a previously recorded role prefix quoted in a new prompt (%s)", async (setup) => {
+    const provider = client(false, false, "complete", setup);
+    const first = track(await provider.createSession(config()));
+    await first.run("First prompt");
+    const firstHandle = first.describePersistence()!;
+    const [firstPrompt] = await wire("session/prompt");
+    const identical = setup === "quoted-prefix-identical";
+    const atStart = setup === "quoted-prefix-at-start" || identical;
+    const firstReplayText = firstPrompt.params.prompt[0].text + "First prompt";
+    const body = identical
+      ? firstReplayText
+      : (atStart ? "" : "Quote: ") + firstPrompt.params.prompt[0].text + "end of quote";
+    await first.close();
+
+    const nextConfig = atStart
+      ? config()
+      : { ...config(), daemonAppendSystemPrompt: "Changed guidance" };
+    const second = track(await provider.resumeSession(firstHandle, nextConfig));
+    await second.run(body);
+    const secondHandle = second.describePersistence()!;
+    await second.close();
+
+    const [, secondPrompt] = await wire("session/prompt");
+    expect(secondPrompt.params.prompt).toEqual([
+      ...(atStart ? [] : [expect.objectContaining({ _meta: expect.any(Object) })]),
+      { type: "text", text: body },
+    ]);
+    const resumed = track(
+      await client(false, false, "complete", setup).resumeSession(secondHandle, nextConfig),
+    );
+    expect.soft(await replayedUserMessages(resumed)).toEqual([
+      {
+        type: "user_message",
+        messageId: "provider-" + firstPrompt.params.messageId,
+        text: identical ? firstReplayText : "First prompt",
+      },
+      { type: "user_message", messageId: "provider-" + secondPrompt.params.messageId, text: body },
+    ]);
+    expect.soft(await provider.listImportableSessions()).toMatchObject([
+      {
+        firstPromptPreview: identical ? firstReplayText.replace(/\s+/g, " ") : "First prompt",
+        lastPromptPreview: body.replace(/\s+/g, " "),
+      },
+    ]);
+  });
+
+  test.each(["idless-split", "idless-merged", "provider-id-body", "provider-id-merged"])(
+    "filters an exact %s role echo without extension metadata",
+    async (setup) => {
+      const prompt = "Keep the whole user prompt";
+      const provider = client(false, false, "complete", setup);
+      const session = track(await provider.createSession(config()));
+      await session.run(prompt);
+      const persistence = session.describePersistence()!;
+      await session.close();
+
+      expect(await provider.listImportableSessions()).toMatchObject([
+        { firstPromptPreview: prompt, lastPromptPreview: prompt },
+      ]);
+      const resumed = track(
+        await client(false, false, "complete", setup).resumeSession(persistence, config()),
+      );
+      expect(await replayedUserText(resumed)).toEqual([prompt]);
+    },
+  );
+
+  test("separates consecutive ID-less role echoes in history and import previews", async () => {
+    const provider = client(false, false, "complete", "idless-split");
+    const first = track(await provider.createSession(config()));
+    await first.run("First prompt");
+    const firstHandle = first.describePersistence()!;
+    await first.close();
+
+    const nextConfig = { ...config(), daemonAppendSystemPrompt: "Changed guidance" };
+    const second = track(await provider.resumeSession(firstHandle, nextConfig));
+    await second.run("Second prompt");
+    const secondHandle = second.describePersistence()!;
+    await second.close();
+
+    const resumed = track(
+      await client(false, false, "complete", "idless-split").resumeSession(
+        secondHandle,
+        nextConfig,
+      ),
+    );
+    expect(await replayedUserText(resumed)).toEqual(["First prompt", "Second prompt"]);
+    expect(await provider.listImportableSessions()).toMatchObject([
+      { firstPromptPreview: "First prompt", lastPromptPreview: "Second prompt" },
+    ]);
+  });
+
+  test("keeps adjacent ID-less plain text with an unrecorded role marker together", async () => {
+    const provider = client(false, false, "complete", "idless-split");
+    const noRole = { provider: "stdio-extension", cwd: directory };
+    const session = track(await provider.createSession(noRole));
+    const marker = "[Paseo session instructions v1:11111111-1111-4111-8111-111111111111]\n";
+    await session.run("Ordinary text ");
+    await session.run(marker + "more text");
+    const handle = session.describePersistence()!;
+    await session.close();
+
+    const resumed = track(await provider.resumeSession(handle, noRole));
+    expect(await replayedUserText(resumed)).toEqual(["Ordinary text " + marker + "more text"]);
+    const preview = "Ordinary text " + marker.replace("\n", " ") + "more text";
+    expect(await provider.listImportableSessions()).toMatchObject([
+      { firstPromptPreview: preview, lastPromptPreview: preview },
+    ]);
+  });
+
+  test.each(["partial", "partial-with-meta"])(
+    "preserves user text merged with a %s role echo",
+    async (setup) => {
+      const prompt = "Keep the whole user prompt";
+      const provider = client(false, false, "complete", setup);
+      const session = track(await provider.createSession(config()));
+      await session.run(prompt);
+      const persistence = session.describePersistence()!;
+      const [outbound] = await wire("session/prompt");
+      const partialEcho = outbound.params.prompt[0].text.slice(0, -9) + prompt;
+      await session.close();
+
+      const resumed = track(await provider.resumeSession(persistence, config()));
+      expect(await replayedUserText(resumed)).toEqual([partialEcho]);
+      expect(await provider.listImportableSessions()).toMatchObject([
+        { firstPromptPreview: partialEcho.replace(/\s+/g, " ") },
+      ]);
+      expect(await client(false, false, "complete", setup).listImportableSessions()).toMatchObject([
+        { firstPromptPreview: partialEcho.replace(/\s+/g, " ") },
+      ]);
+    },
+  );
+
+  test("filters an ID-less role echo delivered as a live update on resume", async () => {
+    const prompt = "Original user prompt";
+    const provider = client(false, false);
+    const session = track(await provider.createSession(config()));
+    await session.run(prompt);
+    const persistence = session.describePersistence()!;
+    await session.close();
+
+    const resumed = track(
+      await client(false, false, "complete", "resume-replay").resumeSession(persistence, config()),
+    );
+    const messages: string[] = [];
+    const unsubscribe = resumed.subscribe((event) => {
+      if (event.type === "timeline" && event.item.type === "user_message") {
+        messages.push(event.item.text);
+      }
+    });
+    try {
+      await resumed.run("Next prompt");
+      expect(messages).toEqual([prompt, "Next prompt"]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  test("keeps unverified replay text from a legacy role record without reinjecting the role", async () => {
+    const prompt = "Original user prompt";
+    const session = track(await client(false, false).createSession(config()));
+    await session.run(prompt);
+    const persistence = session.describePersistence()!;
+    const [outbound] = await wire("session/prompt");
+    const oldRecord = { ...outbound.params.prompt[0]._meta[namespace].rolePrefix };
+    delete oldRecord.bodyDigest;
+    const legacyHandle = {
+      ...persistence,
+      metadata: { ...persistence.metadata, acpRolePrefixes: [oldRecord] },
+    };
+    await session.close();
+
+    const resumed = track(await client(false, false).resumeSession(legacyHandle, config()));
+    expect(await replayedUserText(resumed)).toEqual([outbound.params.prompt[0].text + prompt]);
+    await resumed.run("Next prompt");
+    expect((await wire("session/prompt"))[1].params.prompt).toEqual([
+      { type: "text", text: "Next prompt" },
+    ]);
+  });
+
+  test.each([
+    [false, true],
+    [true, false],
+  ])(
+    "requires both extension declarations (initialize %s, session %s)",
+    async (advertise, agree) => {
+      const session = track(await client(advertise, agree).createSession(config()));
+      expect(session.capabilities.supportsTaskPromptConfirmation).toBeUndefined();
+      expect(session.capabilities.defersConfirmedPromptHandoff).toBeUndefined();
+      expect(session.capabilities.handlesSessionRoleInstructions).toBe(true);
+      const accepted = vi.fn();
+      await expect(
+        session.startTurn("task", { waitForProviderPrompt: true, onTaskPromptAccepted: accepted }),
+      ).rejects.toThrow("did not negotiate");
+      await session.run("ordinary", { waitForProviderPrompt: true });
+      const [prompt] = await wire("session/prompt");
+      expect(await wire("session/prompt")).toHaveLength(1);
+      expect(prompt.params.prompt[0].text).toContain(roles.systemPrompt);
+      expect(prompt.params._meta).toBeUndefined();
+      expect(accepted).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each(["load", "resume"])("negotiates native roles on new and %s", async (setup) => {
+    const provider = client(true, true, "complete", setup);
+    const session = track(await provider.createSession(config()));
+    expect(session.capabilities).toMatchObject({
+      supportsTaskPromptConfirmation: true,
+      defersConfirmedPromptHandoff: true,
+      handlesSessionRoleInstructions: true,
+    });
+    expect((await wire("initialize"))[0].params.clientCapabilities._meta[namespace]).toEqual({
+      roleInstructions: true,
+      taskPromptReceipt: true,
+    });
+    expect((await wire("session/new"))[0].params._meta[namespace]).toEqual({
+      roleInstructions: roles,
+      taskPromptReceipt: true,
+    });
+    const refreshedRoles = { ...roles, daemonAppendSystemPrompt: "Refreshed daemon guidance" };
+    const resumed = track(
+      await provider.resumeSession(session.describePersistence()!, refreshedRoles),
+    );
+    expect(resumed.capabilities.supportsTaskPromptConfirmation).toBe(true);
+    expect((await wire("session/" + setup))[0].params._meta[namespace]).toEqual({
+      roleInstructions: refreshedRoles,
+      taskPromptReceipt: true,
+    });
+    await resumed.run("ordinary", { waitForProviderPrompt: true });
+    expect((await wire("session/prompt"))[0].params).toMatchObject({
+      prompt: [{ type: "text", text: "ordinary" }],
+    });
+  });
+
+  test("keeps the one-time role prefix out of live output, replay and import previews", async () => {
+    const provider = client(false, false);
+    const session = track(await provider.createSession(config()));
+    const image = { type: "image", mimeType: "image/png", data: "aW1hZ2U=" } as const;
+    const first = await session.run([image]);
+    expect(first.timeline).toEqual([
+      expect.objectContaining({ type: "user_message", text: "[image]" }),
+    ]);
+    const second = await session.run("second message");
+    expect(second.timeline).toEqual([
+      expect.objectContaining({ type: "user_message", text: "second message" }),
+    ]);
+    const [firstPrompt, secondPrompt] = await wire("session/prompt");
+    expect(firstPrompt.params.prompt).toEqual([
+      expect.objectContaining({
+        type: "text",
+        text: expect.stringContaining("Profile guidance\n\nDaemon guidance"),
+      }),
+      image,
+    ]);
+    expect(secondPrompt.params.prompt).toEqual([{ type: "text", text: "second message" }]);
+    const persistence = session.describePersistence()!;
+    expect(persistence.metadata).toMatchObject({
+      acpRoleFingerprint: expect.any(String),
+      acpRolePrefixes: [expect.objectContaining({ token: expect.any(String) })],
+    });
+    expect(persistence.metadata).not.toHaveProperty("daemonAppendSystemPrompt");
+    await session.close();
+
+    const previews = await provider.listImportableSessions();
+    expect(previews).toEqual([
+      expect.objectContaining({
+        firstPromptPreview: "[image]",
+        lastPromptPreview: "second message",
+      }),
+    ]);
+    // The provider drops block metadata here, so replay uses this client's known token.
+    const resumed = track(
+      await provider.resumeSession({ ...persistence, metadata: { cwd: directory } }, config()),
+    );
+    const replay = [];
+    for await (const event of resumed.streamHistory?.() ?? []) replay.push(event);
+    expect(replay).toEqual([
+      expect.objectContaining({ item: expect.objectContaining({ text: "[image]" }) }),
+      expect.objectContaining({ item: expect.objectContaining({ text: "second message" }) }),
+    ]);
+    await resumed.run("after reconnect");
+    expect((await wire("session/prompt"))[2].params.prompt).toEqual([
+      { type: "text", text: "after reconnect" },
+    ]);
+
+    const resumeOnly = client(false, false, "complete", "resume");
+    const resumedWithoutReplay = track(await resumeOnly.resumeSession(persistence, roles));
+    await resumedWithoutReplay.run("resume without replay");
+    expect((await wire("session/prompt"))[3].params.prompt).toEqual([
+      { type: "text", text: "resume without replay" },
+    ]);
+  });
+
+  test("checks the handoff before writing and keeps an unsent role prefix available", async () => {
+    const session = track(await client(true, true, "fallback").createSession(config()));
+    const accepted = vi.fn();
+    const before = vi.fn();
+    const guard = vi.fn(() => {
+      throw new AgentTurnStartCanceledError();
+    });
+    await expect(
+      session.startTurn("canceled", {
+        waitForProviderPrompt: true,
+        onTaskPromptAccepted: accepted,
+        beforeProviderDispatch: before,
+        assertProviderDispatchAllowed: guard,
+      }),
+    ).rejects.toBeInstanceOf(AgentTurnStartCanceledError);
+    expect(before).toHaveBeenCalledOnce();
+    expect(guard).toHaveBeenCalledOnce();
+    expect(accepted).not.toHaveBeenCalled();
+    expect(session.describePersistence()?.metadata?.acpRoleFingerprint).toBeUndefined();
+    await session.run("next");
+    expect((await wire("session/prompt")).map((frame) => frame.params.prompt)).toEqual([
+      [
+        expect.objectContaining({
+          type: "text",
+          text: expect.stringContaining(roles.systemPrompt),
+        }),
+        { type: "text", text: "next" },
+      ],
+    ]);
+  });
+
+  test("injects a changed role once and keeps older prefixes out of mixed history", async () => {
+    const fallback = client(false, false);
+    const original = track(await fallback.createSession(config()));
+    await original.run("original");
+    const originalHandle = original.describePersistence()!;
+    await original.close();
+
+    const changed = { ...config(), daemonAppendSystemPrompt: "Changed guidance" };
+    const resumed = track(await client(false, false).resumeSession(originalHandle, changed));
+    await resumed.run("changed");
+    const changedHandle = resumed.describePersistence()!;
+    expect(changedHandle.metadata?.acpRoleFingerprint).not.toBe(
+      originalHandle.metadata?.acpRoleFingerprint,
+    );
+    expect(changedHandle.metadata?.acpRolePrefixes).toHaveLength(2);
+    await resumed.close();
+
+    const native = client(true, true);
+    const thirdRole = { ...changed, daemonAppendSystemPrompt: "Native guidance" };
+    const nativeResume = track(await native.resumeSession(changedHandle, thirdRole));
+    const importedText = [];
+    for await (const event of nativeResume.streamHistory()) {
+      if (event.type === "timeline" && event.item.type === "user_message") {
+        importedText.push(event.item.text);
+      }
+    }
+    expect(importedText).toEqual(["original", "changed"]);
+    await nativeResume.run("native");
+    const nativeHandle = nativeResume.describePersistence()!;
+    expect(nativeHandle.metadata?.acpRoleFingerprint).not.toBe(
+      changedHandle.metadata?.acpRoleFingerprint,
+    );
+    await nativeResume.close();
+
+    const sameRole = track(await fallback.resumeSession(nativeHandle, thirdRole));
+    await sameRole.run("same configuration");
+    const prompts = (await wire("session/prompt")).map((frame) => frame.params.prompt);
+    expect(prompts[1]).toEqual([
+      expect.objectContaining({ text: expect.stringContaining("Changed guidance") }),
+      { type: "text", text: "changed" },
+    ]);
+    expect(prompts.slice(2)).toEqual([
+      [{ type: "text", text: "native" }],
+      [{ type: "text", text: "same configuration" }],
+    ]);
+  });
+
+  test("preserves a user's marker-shaped text and uses structured provenance on fresh import", async () => {
+    const text = "[Paseo session instructions v1:6]\nraw user text";
+    const fallback = client(false, false);
+    const original = track(await fallback.createSession(config()));
+    await original.run("prefixed");
+    const handle = original.describePersistence()!;
+    await original.close();
+
+    const noRole = {
+      provider: "stdio-extension",
+      cwd: directory,
+      systemPrompt: undefined,
+      daemonAppendSystemPrompt: undefined,
+    };
+    const plain = track(await client(true, true).resumeSession(handle, noRole));
+    await plain.run(text);
+    await plain.close();
+
+    const importing = client(false, false, "complete", "preserve");
+    expect(await importing.listImportableSessions()).toEqual([
+      expect.objectContaining({
+        firstPromptPreview: "prefixed",
+        lastPromptPreview: text.replace("\n", " "),
+      }),
+    ]);
+    const imported = track(
+      await importing.resumeSession({ ...handle, metadata: { cwd: directory } }, noRole),
+    );
+    const replay = [];
+    for await (const event of imported.streamHistory()) {
+      if (event.type === "timeline" && event.item.type === "user_message")
+        replay.push(event.item.text);
+    }
+    expect(replay).toEqual(["prefixed", text]);
+
+    // A fresh probe without local records or preserved metadata cannot identify the prefix.
+    expect(await client(false, false).listImportableSessions()).toEqual([
+      expect.objectContaining({
+        firstPromptPreview: expect.stringContaining("Profile guidance"),
+        lastPromptPreview: text.replace("\n", " "),
+      }),
+    ]);
+  });
+
+  test.each([
+    ["timeout", "load", "resume"],
+    ["timeout", "resume", "resume"],
+    ["timeout", "new-only", "recreate"],
+    ["stop", "load", "resume"],
+  ])(
+    "retires the runtime for a written prompt with no receipt after %s (%s → %s)",
+    async (end, setup, recovery) => {
+      const session = track(await client(true, true, "hang", setup).createSession(config()));
+      const accepted = vi.fn();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const result = session.startTurn("unconfirmed task", {
+          waitForProviderPrompt: true,
+          onTaskPromptAccepted: accepted,
+        });
+        const settled = result.catch((error: unknown) => error);
+        for (let attempt = 0; attempt < 100; attempt++) {
+          if ((await wire("session/prompt")).length) break;
+          await realDelay(10);
+        }
+        expect(await wire("session/prompt")).toHaveLength(1);
+        if (end === "timeout") {
+          await vi.advanceTimersByTimeAsync(10_000);
+        } else {
+          await session.interrupt();
+        }
+        const unknown = await settled;
+        expect(unknown).toBeInstanceOf(AgentRequestOutcomeUnknownError);
+        expect(unknown).toMatchObject({
+          cause: expect.any(TaskPromptRuntimeRetiredError),
+        });
+        expect(unknown).toMatchObject({
+          cause: expect.objectContaining({
+            recovery,
+            cause: expect.objectContaining({
+              message: expect.stringContaining(end === "timeout" ? "timed out" : "stopped"),
+            }),
+          }),
+        });
+        await expect(session.startTurn("must not reach the old runtime")).rejects.toThrow("closed");
+        await session.close();
+        expect(await wire("session/cancel")).toHaveLength(1);
+        expect(await wire("session/close")).toHaveLength(1);
+        expect(await wire("session/prompt")).toHaveLength(1);
+        expect(accepted).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  test("returns after one matching receipt while the provider still holds the prompt open", async () => {
+    const session = track(await client(true, true, "hold").createSession(config()));
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+    const accepted = vi.fn();
+    const result = await session.startTurn("task", {
+      waitForProviderPrompt: true,
+      onTaskPromptAccepted: accepted,
+    });
+    expect(accepted).toHaveBeenCalledExactlyOnceWith(result.turnId);
+    expect(terminalEvents(events)).toEqual([]);
+    expect((await wire("session/prompt"))[0].params._meta[namespace]).toEqual({
+      correlationId: result.turnId,
+    });
+    await session.interrupt();
+    await vi.waitFor(() => expect(terminalEvents(events)).toHaveLength(1));
+    expect(accepted).toHaveBeenCalledOnce();
+  });
+
+  test("settles an explicit rejection without a positive receipt", async () => {
+    const session = track(await client(true, true, "reject").createSession(config()));
+    const accepted = vi.fn();
+    await expect(
+      session.startTurn("task", {
+        waitForProviderPrompt: true,
+        onTaskPromptAccepted: accepted,
+      }),
+    ).rejects.toThrow("rejected the task prompt");
+    expect(accepted).not.toHaveBeenCalled();
+    expect(await wire("session/prompt")).toHaveLength(1);
+  });
+
+  test.each([
+    ["late", "ended without a task receipt"],
+    ["unrelated", "ended without a task receipt"],
+    ["drop-before", "ACP agent disconnected"],
+  ])("does not confirm a task for %s", async (outcome, message) => {
+    const session = track(await client(true, true, outcome).createSession(config()));
+    const accepted = vi.fn();
+    await expect(
+      session.startTurn("task", {
+        waitForProviderPrompt: true,
+        onTaskPromptAccepted: accepted,
+      }),
+    ).rejects.toMatchObject({
+      message: "agent_request_outcome_unknown",
+      cause: expect.objectContaining({ message: expect.stringContaining(message) }),
+    });
+    expect(accepted).not.toHaveBeenCalled();
+    expect(await wire("session/prompt")).toHaveLength(1);
+  });
+
+  test("keeps the receipt when the provider disconnects immediately after sending it", async () => {
+    const session = track(await client(true, true, "drop-after").createSession(config()));
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+    const accepted = vi.fn();
+    const result = await session.startTurn("task", {
+      waitForProviderPrompt: true,
+      onTaskPromptAccepted: accepted,
+    });
+    await vi.waitFor(() =>
+      expect(terminalEvents(events)).toEqual([
+        expect.objectContaining({ type: "turn_failed", turnId: result.turnId }),
+      ]),
+    );
+    expect(accepted).toHaveBeenCalledExactlyOnceWith(result.turnId);
+    expect(await wire("session/prompt")).toHaveLength(1);
   });
 });
 

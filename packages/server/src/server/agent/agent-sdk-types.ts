@@ -202,6 +202,10 @@ export interface AgentCapabilityFlags {
   defersPromptHandoff?: boolean;
   /** This session defers handoff only for starts requiring provider confirmation. */
   defersConfirmedPromptHandoff?: boolean;
+  /** This session negotiated an explicit provider receipt before a task turn completes. */
+  supportsTaskPromptConfirmation?: true;
+  /** The adapter consumes launch-time session role instructions. */
+  handlesSessionRoleInstructions?: true;
   /** Confirms provider handoff and checks admission synchronously at submission. */
   supportsIdleOnlyPrompt?: true;
   /** Enforces peer authorization on a fresh turn before calling the handoff callback. */
@@ -250,6 +254,8 @@ export interface AgentRunOptions {
   recoveryIntent?: "automatic" | "delayed-limit";
   /** Wait for the provider to acknowledge the prompt before reporting a started turn. */
   waitForProviderPrompt?: boolean;
+  /** Called synchronously on a positive, correlated early receipt for this task prompt. */
+  onTaskPromptAccepted?: (turnId: string) => void;
   /** Internal foreground admission policy. Preserve pending provider approvals. */
   idleOnly?: true;
   /** Expires preflight when the idle-only caller gives up waiting for the turn to start. */
@@ -652,6 +658,16 @@ export class AgentTurnStartCanceledError extends Error {
 
 /** The provider explicitly rejected the request before creating a turn. */
 export class AgentTurnStartRejectedError extends Error {}
+
+/** Cause of an unknown task outcome when the provider has retired the runtime. */
+export class TaskPromptRuntimeRetiredError extends Error {
+  constructor(
+    readonly recovery: "resume" | "recreate",
+    cause: Error,
+  ) {
+    super(cause.message, { cause });
+  }
+}
 
 /** The idle-only request did not open a foreground turn. */
 export class IdleAgentMessageRefusedError extends AgentTurnStartRejectedError {}

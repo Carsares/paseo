@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { expect, onTestFinished, test, vi } from "vitest";
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { deferred } from "../test-fixtures/reconciliation-registries.js";
+import * as agentSession from "../session.js";
 import { DaemonClient } from "../test-utils/daemon-client.js";
 import {
   createTestAgentClient,
@@ -41,19 +42,25 @@ import {
 } from "./agent-manager.js";
 import { formatAgentMessage } from "./agent-messages/index.js";
 import { sendPreparedPromptToAgent, sendPromptToAgent, startAgentRun } from "./agent-prompt.js";
-import type {
-  AgentPermissionRequest,
-  AgentPromptInput,
-  AgentSession,
-  AgentSessionConfig,
-  AgentStreamEvent,
+import {
+  AgentTurnStartRejectedError,
+  type AgentPermissionRequest,
+  type AgentPromptInput,
+  type AgentSession,
+  type AgentSessionConfig,
+  type AgentStreamEvent,
 } from "./agent-sdk-types.js";
 import { AgentStorage } from "./agent-storage.js";
 import { createJsonFinishSubscriptionStore } from "./finish-subscriptions/index.js";
-import { TopicMainArchiveError } from "./hierarchy-policy.js";
+import {
+  TASK_ID_LABEL,
+  TOPIC_ROOT_MESSAGE_ID_LABEL,
+  TopicMainArchiveError,
+} from "./hierarchy-policy.js";
 import { archiveAgentCommand } from "./lifecycle-command.js";
 import { autopilotGateId } from "./main-control-autopilot.js";
 import { mergeProviderOptions } from "./provider-options.js";
+import { ACPAgentSession, DEFAULT_ACP_CAPABILITIES } from "./providers/acp-agent.js";
 import { ClaudeAgentClient } from "./providers/claude/agent.js";
 import { claudeProjectDirSync } from "./providers/claude/project-dir.js";
 import type { ClaudeQueryFactory, ClaudeQueryInput } from "./providers/claude/query.js";
@@ -81,8 +88,10 @@ async function topicScenario(
     legacy?: boolean;
     useDisplayName?: boolean;
     secondProvider?: TestAgentClientOptions;
+    provider?: string;
   } = {},
 ) {
+  const scenarioProvider = options.provider ?? provider;
   const cwd = await mkdtemp(join(tmpdir(), "paseo-topic-manager-"));
   const logger = createTestLogger();
   const storage = new AgentStorage(join(cwd, "agents"), logger);
@@ -102,12 +111,12 @@ async function topicScenario(
       ...(options.legacy || options.useDisplayName ? {} : { topic: { summary: topicSummary } }),
     }),
   );
-  const firstClient = createTestAgentClient(provider, options);
+  const firstClient = createTestAgentClient(scenarioProvider, options);
   const secondClient =
     options.secondProvider && createTestAgentClient("codex", options.secondProvider);
   const manager = new AgentManager({
     clients: {
-      [provider]: firstClient,
+      [scenarioProvider]: firstClient,
       ...(secondClient && { codex: secondClient }),
     },
     registry: storage,
@@ -124,7 +133,7 @@ async function topicScenario(
     await manager.flush();
     await rm(cwd, { recursive: true, force: true });
   });
-  const config: AgentSessionConfig = { provider, cwd, modeId: "full-access" };
+  const config: AgentSessionConfig = { provider: scenarioProvider, cwd, modeId: "full-access" };
   return {
     manager,
     storage,
@@ -142,6 +151,726 @@ async function topicScenario(
     },
   };
 }
+
+test("ACP role instructions are passed once for a legacy Main Control workspace", async () => {
+  const onStartTurn = vi.fn();
+  const { firstClient, createSilentMain, manager, workspaces, send } = await topicScenario({
+    legacy: true,
+    provider: "custom-acp",
+    onStartTurn,
+  });
+  firstClient.capabilities = DEFAULT_ACP_CAPABILITIES;
+  const create = firstClient.createSession.bind(firstClient);
+  firstClient.createSession = async (...args) => {
+    const session = await create(...args);
+    session.capabilities.handlesSessionRoleInstructions = true;
+    return session;
+  };
+  const main = await createSilentMain();
+  expect((await workspaces.get(WORKSPACE_ID))?.topic).toBeUndefined();
+  const result = await sendPromptToAgent({
+    ...send,
+    agentId: main.id,
+    prompt: "Legacy workspace request",
+  });
+  if (result.disposition !== "turn_started") throw new Error("Expected a foreground turn");
+  await result.started;
+  expect(onStartTurn).toHaveBeenCalledExactlyOnceWith(
+    expect.stringContaining("Legacy workspace request"),
+    expect.objectContaining({
+      daemonAppendSystemPrompt: expect.stringContaining(frozenInstructions),
+    }),
+    undefined,
+  );
+  expect(onStartTurn.mock.calls[0]?.[0]).not.toContain(frozenInstructions);
+  await vi.waitFor(() => expect(manager.hasInFlightRun(main.id)).toBe(false));
+});
+
+async function acpTaskScenario(negotiated: boolean, stdioCommand?: string[]) {
+  const acpProvider = "test-acp-task";
+  const catalogs = new Map<string, PaseoToolCatalog>();
+  const codex = createTestAgentClient("codex");
+  codex.capabilities = { ...codex.capabilities, supportsNativePaseoTools: true };
+  const createCodex = codex.createSession.bind(codex);
+  codex.createSession = (config, context, options) => {
+    if (context?.agentId && context.paseoTools) catalogs.set(context.agentId, context.paseoTools);
+    return createCodex(config, context, options);
+  };
+  const closed = vi.fn(async () => {});
+  const interrupts = vi.fn();
+  const plainTurn = deferred();
+  onTestFinished(() => plainTurn.resolve());
+  const acp = createTestAgentClient(acpProvider, {
+    closeSession: closed,
+    onInterrupt: interrupts,
+    supportsMcpServers: true,
+    beforeTurnComplete: (prompt) =>
+      ["Keep ordinary ACP busy", "Stop after ACP receipt"].some((text) =>
+        String(prompt).includes(text),
+      )
+        ? plainTurn.promise
+        : Promise.resolve(),
+  });
+  acp.capabilities = DEFAULT_ACP_CAPABILITIES;
+  const createAcp = acp.createSession.bind(acp);
+  const confirmedWrites = vi.fn();
+  const localStarts = vi.fn();
+  const beforeWrite = deferred();
+  const writeAllowed = deferred();
+  const afterReceipt = deferred();
+  const returnFromStart = deferred();
+  onTestFinished(() => {
+    writeAllowed.resolve();
+    returnFromStart.resolve();
+  });
+  acp.createSession = async (...args) => {
+    const session = await createAcp(...args);
+    const capabilities = {
+      ...session.capabilities,
+      handlesSessionRoleInstructions: true as const,
+      ...(negotiated && {
+        supportsTaskPromptConfirmation: true as const,
+        defersConfirmedPromptHandoff: true,
+      }),
+    };
+    const start = session.startTurn.bind(session);
+    Object.assign(session, {
+      capabilities,
+      async startTurn(
+        prompt: AgentPromptInput,
+        options?: Parameters<AgentSession["startTurn"]>[1],
+      ) {
+        const accept = options?.onTaskPromptAccepted;
+        if (!accept) {
+          localStarts(prompt);
+          return start(prompt, options);
+        }
+        expect(options?.waitForProviderPrompt).toBe(true);
+        await options?.beforeProviderDispatch?.();
+        const text = String(prompt);
+        if (text.includes("Pause before ACP write")) {
+          beforeWrite.resolve();
+          await writeAllowed.promise;
+        }
+        options?.assertProviderDispatchAllowed?.();
+        confirmedWrites(text);
+        if (text.includes("Decline ACP task"))
+          throw new AgentTurnStartRejectedError("Provider rejected ACP task");
+        if (text.includes("Disconnect before ACP receipt"))
+          throw new Error("Provider disconnected");
+        const started = await start(prompt, options);
+        accept(started.turnId);
+        accept(started.turnId);
+        if (
+          text.includes("Disconnect after ACP receipt") ||
+          text.includes("Stop after ACP receipt")
+        ) {
+          afterReceipt.resolve();
+          await returnFromStart.promise;
+        }
+        if (text.includes("Disconnect after ACP receipt")) {
+          throw new Error("Provider disconnected after receipt");
+        }
+        return started;
+      },
+    });
+    return session;
+  };
+  const daemon = await createTestPaseoDaemon({
+    agentClients: stdioCommand ? { codex } : { codex, [acpProvider]: acp },
+    providerOverrides: {
+      [acpProvider]: {
+        extends: "acp",
+        label: "Test ACP task provider",
+        command: stdioCommand ?? ["unused-test-acp"],
+        models: [{ id: "test-model", label: "Test model" }],
+      },
+    },
+  });
+  onTestFinished(() => daemon.close());
+  const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  onTestFinished(() => client.close());
+  await client.connect();
+  const { workspace, mainAgent } = await client.createWorkspace({
+    source: { kind: "directory", path: daemon.staticDir },
+    title: "ACP task test",
+    mainAgent: {
+      config: { provider: "codex", cwd: daemon.staticDir, modeId: "bypassPermissions" },
+    },
+  });
+  if (!workspace || !mainAgent) throw new Error("Missing legacy workspace");
+  expect(workspace.topic).toBeUndefined();
+  const manager = daemon.daemon.agentManager;
+  await (
+    await startAgentRun(manager, mainAgent.id, "Open Main Control", createTestLogger())
+  ).started;
+  const main = catalogs.get(mainAgent.id);
+  if (!main) throw new Error("Missing Main Control tools");
+  const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
+  const taskBinding = { taskId: "acp-review", title: "ACP review" };
+  return {
+    manager,
+    closed,
+    interrupts,
+    confirmedWrites,
+    localStarts,
+    beforeWrite,
+    writeAllowed,
+    afterReceipt,
+    returnFromStart,
+    workspace: () =>
+      new FileBackedWorkspaceRegistry(
+        join(daemon.paseoHome, "projects", "workspaces.json"),
+        createTestLogger(),
+      ).get(workspace.id),
+    list: () => ledger.list(workspace.id),
+    storedAgents: () => daemon.daemon.agentStorage.listByWorkspace(workspace.id),
+    create: (initialPrompt: string, bind = true, resident = false) =>
+      main.executeTool("create_agent", {
+        provider: `${acpProvider}/test-model`,
+        title: "ACP reviewer",
+        initialPrompt,
+        notifyOnFinish: false,
+        ...(resident && { resident }),
+        ...(bind ? { taskBinding } : {}),
+      }),
+    send: (
+      agentId: string,
+      prompt: string,
+      activeTurnBehavior: "queue" | "interrupt" = "queue",
+      bind = true,
+      binding = taskBinding,
+    ) =>
+      main.executeTool("send_agent_prompt", {
+        agentId,
+        prompt,
+        activeTurnBehavior,
+        notifyOnFinish: false,
+        ...(bind ? { taskBinding: binding } : {}),
+      }),
+  };
+}
+
+test("ACP task creation and reuse require live negotiation before entering the queue", async () => {
+  const scenario = await acpTaskScenario(false);
+  const originalAgents = scenario.manager.listAgents().map(({ id }) => id);
+  const originalStoredAgents = (await scenario.storedAgents()).map(({ id }) => id);
+  for (const resident of [false, true]) {
+    const rejected = await scenario.create("Must not reach the provider", true, resident);
+    expect(rejected.isError).toBe(true);
+    expect(JSON.stringify(rejected)).toContain("cannot confirm a task-bound prompt");
+  }
+  expect(scenario.closed).toHaveBeenCalledTimes(2);
+  expect(scenario.manager.listAgents().map(({ id }) => id)).toEqual(originalAgents);
+  expect((await scenario.storedAgents()).map(({ id }) => id)).toEqual(originalStoredAgents);
+  expect(scenario.localStarts).not.toHaveBeenCalled();
+  expect(await scenario.list()).toEqual([]);
+
+  const ordinary = await scenario.create("Keep ordinary ACP busy", false);
+  expect(ordinary.isError, JSON.stringify(ordinary.content)).toBeFalsy();
+  const { agentId } = ordinary.structuredContent as { agentId: string };
+  for (const behavior of ["queue", "interrupt"] as const) {
+    const reuse = await scenario.send(agentId, "Must not interrupt or queue", behavior);
+    expect(reuse.isError).toBe(true);
+    expect(JSON.stringify(reuse)).toContain("Provider cannot confirm task dispatch");
+  }
+  expect(scenario.interrupts).not.toHaveBeenCalled();
+  expect(scenario.localStarts).toHaveBeenCalledTimes(1);
+  expect(await scenario.list()).toEqual([]);
+});
+
+test("ACP task ledger records one early receipt even if the provider disconnects before start returns", async () => {
+  const scenario = await acpTaskScenario(true);
+  const created = await scenario.create("Start confirmed ACP task");
+  expect(created.structuredContent).toMatchObject({ taskId: "acp-review" });
+  const { agentId } = created.structuredContent as { agentId: string };
+  await vi.waitFor(() => expect(scenario.manager.hasInFlightRun(agentId)).toBe(false));
+  const dispatches = async () =>
+    (await scenario.list())[0]?.events?.filter(({ kind }) => kind === "dispatched") ?? [];
+  expect(await dispatches()).toHaveLength(1);
+
+  const plain = await scenario.send(
+    agentId,
+    "Ordinary message to the bound ACP agent",
+    "queue",
+    false,
+  );
+  expect(plain.structuredContent).toMatchObject({ deliveryStatus: "queued" });
+  await vi.waitFor(() => expect(scenario.localStarts).toHaveBeenCalledTimes(1), { timeout: 5000 });
+  await vi.waitFor(() => expect(scenario.manager.hasInFlightRun(agentId)).toBe(false));
+  await scenario.manager.flush();
+  expect(await dispatches()).toHaveLength(1);
+  const beforeDisconnect = (await scenario.list())[0]?.events;
+
+  const sent = scenario.send(agentId, "Disconnect after ACP receipt");
+  await scenario.afterReceipt.promise;
+  await vi.waitFor(async () => expect(await dispatches()).toHaveLength(2));
+  scenario.returnFromStart.resolve();
+  expect((await sent).structuredContent).toMatchObject({
+    taskId: "acp-review",
+    deliveryStatus: "dispatched",
+  });
+  expect(await dispatches()).toHaveLength(2);
+  await scenario.manager.flush();
+  const afterDisconnect = (await scenario.list())[0]?.events ?? [];
+  expect(afterDisconnect.slice(0, -2)).toEqual(beforeDisconnect);
+  expect(afterDisconnect.slice(-2).map(({ kind }) => kind)).toEqual(["dispatched", "turn_failed"]);
+  expect(scenario.confirmedWrites).toHaveBeenCalledTimes(2);
+
+  await scenario.manager.closeAgent(agentId);
+  const closed = await scenario.send(agentId, "Must not reopen an ACP session for reuse");
+  expect(closed.isError).toBe(true);
+  expect(JSON.stringify(closed)).toContain("Provider cannot confirm task dispatch");
+  expect(scenario.confirmedWrites).toHaveBeenCalledTimes(2);
+});
+
+const taskReceiptStdioAgent = `
+  const { appendFileSync, unwatchFile, watchFile } = require("node:fs");
+  const inputs = require("node:readline").createInterface({ input: process.stdin });
+  const [audit, rejectGate, loadSession] = process.argv.slice(2);
+  const extension = "sh.paseo/session-v1";
+  const _meta = { [extension]: { taskPromptReceipt: true } };
+  let sessionId = "stdio-task-session-" + process.pid;
+  let active;
+  const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+  inputs.on("line", (line) => {
+    const { method, id, params } = JSON.parse(line);
+    const reply = (result) => send({ id, result });
+    if (method === "initialize") {
+      reply({ protocolVersion: 1, agentCapabilities: { _meta, loadSession: loadSession === "true" } });
+    } else if (method === "session/new") {
+      if (audit) appendFileSync(audit, JSON.stringify({ method, pid: process.pid, sessionId }) + "\\n");
+      reply({ sessionId, _meta });
+    } else if (method === "session/load" && loadSession === "true") {
+      sessionId = params.sessionId;
+      if (audit) appendFileSync(audit, JSON.stringify({ method, pid: process.pid, sessionId }) + "\\n");
+      reply({ _meta });
+    } else if (method === "session/set_model") {
+      reply({});
+    } else if (method === "session/prompt") {
+      const correlationId = params._meta?.[extension]?.correlationId;
+      const prompt = params.prompt.map((block) => block.text).join(" ");
+      if (audit) appendFileSync(audit, JSON.stringify({ method, pid: process.pid, sessionId, prompt, correlationId }) + "\\n");
+      const notify = (params) => send({ method: "_sh.paseo/task_prompt_receipt", params });
+      if (correlationId) {
+        const receipt = { sessionId, correlationId, accepted: true };
+        notify({ ...receipt, correlationId: "unrelated" });
+        if (prompt.includes("Hold without a matching receipt")) {
+          active = id;
+          return;
+        }
+        if (prompt.includes("Reject after unrelated receipt")) {
+          watchFile(rejectGate, { interval: 10 }, (stat) => {
+            if (!stat.size) return;
+            unwatchFile(rejectGate);
+            notify({ ...receipt, accepted: false });
+            reply({ stopReason: "end_turn" });
+          });
+          return;
+        }
+        if (!prompt.includes("Only an unrelated receipt")) {
+          notify(receipt);
+          notify(receipt);
+        }
+      }
+      if (prompt.includes("Hold until Stop")) active = id;
+      else reply({ stopReason: "end_turn" });
+    } else if (method === "session/cancel" && active !== undefined) {
+      if (audit) appendFileSync(audit, JSON.stringify({ method, pid: process.pid, sessionId }) + "\\n");
+      send({ id: active, result: { stopReason: "cancelled" } });
+      active = undefined;
+    }
+  });
+`;
+
+interface StdioTaskRequest {
+  method: string;
+  pid: number;
+  sessionId: string;
+  prompt?: string;
+  correlationId?: string;
+}
+
+async function stdioTaskScenario(loadSession = false) {
+  const directory = await mkdtemp(join(tmpdir(), "paseo-test-acp-stdio-"));
+  onTestFinished(() => rm(directory, { recursive: true, force: true }));
+  const script = join(directory, "agent.cjs");
+  const audit = join(directory, "requests");
+  const rejectGate = join(directory, "reject");
+  await Promise.all([
+    writeFile(script, taskReceiptStdioAgent),
+    writeFile(audit, ""),
+    writeFile(rejectGate, ""),
+  ]);
+  const scenario = await acpTaskScenario(true, [
+    process.execPath,
+    script,
+    audit,
+    rejectGate,
+    String(loadSession),
+  ]);
+  const requests = async () =>
+    (await readFile(audit, "utf8"))
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as StdioTaskRequest);
+  return {
+    ...scenario,
+    requests,
+    submitted: async () => (await requests()).filter(({ method }) => method === "session/prompt"),
+    rejectPrompt: () => writeFile(rejectGate, "reject"),
+    labels: async (agentId: string) =>
+      (await scenario.storedAgents()).find(({ id }) => id === agentId)?.labels,
+  };
+}
+
+async function assignOriginalStdioTask(scenario: Awaited<ReturnType<typeof stdioTaskScenario>>) {
+  const created = await scenario.create("Assign original task A over stdio");
+  expect(created.structuredContent, JSON.stringify(created)).toMatchObject({
+    taskId: "acp-review",
+  });
+  const { agentId } = created.structuredContent as { agentId: string };
+  await vi.waitFor(() => expect(scenario.manager.hasInFlightRun(agentId)).toBe(false));
+  await scenario.manager.flush();
+  expect(await scenario.labels(agentId)).toMatchObject({ [TASK_ID_LABEL]: "acp-review" });
+  const original = (await scenario.list())[0];
+  expect(original?.events?.map(({ kind }) => kind)).toEqual([
+    "created",
+    "dispatched",
+    "turn_completed",
+  ]);
+  return { agentId, original };
+}
+
+test("ACP stdio receipts isolate concurrent tasks and ignore an ordinary turn", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "paseo-test-acp-stdio-"));
+  const script = join(directory, "agent.cjs");
+  await writeFile(script, taskReceiptStdioAgent);
+  onTestFinished(() => rm(directory, { recursive: true, force: true }));
+  const scenario = await acpTaskScenario(true, [process.execPath, script]);
+  const created = await scenario.create("Assign task A over stdio");
+  expect(created.structuredContent, JSON.stringify(created)).toMatchObject({
+    taskId: "acp-review",
+  });
+  const { agentId } = created.structuredContent as { agentId: string };
+  const eventKinds = async () =>
+    Object.fromEntries(
+      (await scenario.list()).map(({ taskId, events }) => [
+        taskId,
+        events?.map(({ kind }) => kind),
+      ]),
+    );
+  const expected = {
+    "acp-review": ["created", "dispatched", "turn_completed"],
+    "stdio-b": ["dispatched", "turn_completed"],
+    "stdio-c": ["dispatched", "turn_completed"],
+  };
+  await vi.waitFor(async () =>
+    expect((await eventKinds())["acp-review"]).toEqual(expected["acp-review"]),
+  );
+  const results = await Promise.all([
+    scenario.send(agentId, "Assign task B over stdio", "queue", true, {
+      taskId: "stdio-b",
+      title: "Task B",
+    }),
+    scenario.send(agentId, "Assign task C over stdio", "queue", true, {
+      taskId: "stdio-c",
+      title: "Task C",
+    }),
+  ]);
+  expect(results.map(({ structuredContent }) => structuredContent)).toMatchObject([
+    { taskId: "stdio-b", deliveryStatus: "dispatched" },
+    { taskId: "stdio-c", deliveryStatus: "dispatched" },
+  ]);
+  await vi.waitFor(async () => expect(await eventKinds()).toEqual(expected));
+
+  const completed = vi.fn();
+  onTestFinished(
+    scenario.manager.subscribe(
+      (update) => {
+        if (update.type === "agent_stream" && update.event.type === "turn_completed")
+          completed(update.event.turnId);
+      },
+      { agentId, replayState: false },
+    ),
+  );
+  const ordinary = await scenario.send(agentId, "Ordinary follow-up over stdio", "queue", false);
+  expect(ordinary.structuredContent).toMatchObject({ deliveryStatus: "queued" });
+  await vi.waitFor(() => expect(completed).toHaveBeenCalledTimes(1), { timeout: 6000 });
+  await scenario.manager.flush();
+  expect(await eventKinds()).toEqual(expected);
+
+  const stopped = await scenario.send(agentId, "Hold until Stop", "queue", true, {
+    taskId: "stdio-stop",
+    title: "Stop this task",
+  });
+  expect(stopped.structuredContent).toMatchObject({
+    taskId: "stdio-stop",
+    deliveryStatus: "dispatched",
+  });
+  await expect(scenario.manager.cancelAgentRun(agentId)).resolves.toMatchObject({
+    status: "settled",
+  });
+  await expect(scenario.manager.cancelAgentRun(agentId)).resolves.toMatchObject({
+    status: "not_running",
+  });
+  await scenario.manager.flush();
+  const afterStop = {
+    ...expected,
+    "stdio-stop": ["dispatched", "turn_canceled"],
+  };
+  expect(await eventKinds()).toEqual(afterStop);
+
+  const unconfirmed = await scenario.send(agentId, "Only an unrelated receipt", "queue", true, {
+    taskId: "stdio-unconfirmed",
+    title: "Ignore the unrelated receipt",
+  });
+  expect(JSON.stringify(unconfirmed)).toContain("outcome_unknown");
+  await scenario.manager.flush();
+  expect(await eventKinds()).toEqual(afterStop);
+
+  await scenario.manager.closeAgent(agentId);
+  await scenario.manager.flush();
+  expect(Object.values(await eventKinds()).map((events) => events?.at(-1))).toEqual([
+    "closed",
+    "closed",
+    "closed",
+    "closed",
+  ]);
+});
+
+test.each([true, false])(
+  "ACP stdio timeout recovers the next queued task (loadSession=%s)",
+  async (loadSession) => {
+    const scenario = await stdioTaskScenario(loadSession);
+    const { agentId, original } = await assignOriginalStdioTask(scenario);
+    const timedOutPrompt = "Hold without a matching receipt";
+    const nextPrompt = "Assign task C after the timeout";
+    const followingQueued = deferred();
+    const enqueue = agentSession.enqueueRecoverableAgentMessage;
+    const observedQueue = vi
+      .spyOn(agentSession, "enqueueRecoverableAgentMessage")
+      .mockImplementation(async (...args) => {
+        const receipt = await enqueue(...args);
+        if (args[1] === agentId && args[2].prompt === nextPrompt) followingQueued.resolve();
+        return receipt;
+      });
+    onTestFinished(() => observedQueue.mockRestore());
+    const timedOut = scenario.send(agentId, timedOutPrompt, "queue", true, {
+      taskId: "timed-out-b",
+      title: "Unconfirmed task B",
+    });
+    await vi.waitFor(async () => expect(await scenario.submitted()).toHaveLength(2), {
+      timeout: 5000,
+    });
+    const following = scenario.send(agentId, nextPrompt, "queue", true, {
+      taskId: "recovered-c",
+      title: "Queued task C",
+    });
+    await followingQueued.promise;
+    expect(await scenario.submitted()).toHaveLength(2);
+    expect(await scenario.labels(agentId)).toMatchObject({ [TASK_ID_LABEL]: "acp-review" });
+
+    expect(JSON.stringify(await timedOut)).toContain("agent_request_outcome_unknown");
+    const delivered = await following;
+    expect(delivered.structuredContent, JSON.stringify(delivered)).toMatchObject({
+      taskId: "recovered-c",
+      deliveryStatus: "dispatched",
+    });
+    await vi.waitFor(() => expect(scenario.manager.hasInFlightRun(agentId)).toBe(false));
+    await scenario.manager.flush();
+    const requests = await scenario.requests();
+    const submitted = await scenario.submitted();
+    expect(submitted.map(({ prompt }) => prompt)).toEqual([
+      expect.stringContaining("Assign original task A"),
+      expect.stringContaining(timedOutPrompt),
+      expect.stringContaining(nextPrompt),
+    ]);
+    const [first, expired, next] = submitted;
+    expect(expired?.pid).toBe(first?.pid);
+    expect(next?.pid).not.toBe(expired?.pid);
+    const reopened = requests.findIndex(
+      ({ pid, method }) =>
+        pid === next?.pid && method === (loadSession ? "session/load" : "session/new"),
+    );
+    expect(reopened).toBeGreaterThan(
+      requests.findIndex(({ correlationId }) => correlationId === expired?.correlationId),
+    );
+    expect(reopened).toBeLessThan(
+      requests.findIndex(({ correlationId }) => correlationId === next?.correlationId),
+    );
+    if (loadSession) expect(next?.sessionId).toBe(first?.sessionId);
+    else expect(next?.sessionId).not.toBe(first?.sessionId);
+    const tasks = await scenario.list();
+    expect(tasks).toHaveLength(2);
+    expect(tasks.find(({ taskId }) => taskId === "acp-review")).toEqual(original);
+    expect(
+      tasks.find(({ taskId }) => taskId === "recovered-c")?.events?.map(({ kind }) => kind),
+    ).toEqual(["dispatched", "turn_completed"]);
+    expect(await scenario.labels(agentId)).toMatchObject({ [TASK_ID_LABEL]: "recovered-c" });
+    expect(scenario.manager.getAgent(agentId)?.lifecycle).toBe("idle");
+    expect((await scenario.workspace())?.topic).toBeUndefined();
+  },
+);
+
+test("ACP stdio unrelated receipt and rejection leave the prior task labels intact", async () => {
+  const scenario = await stdioTaskScenario();
+  const { agentId, original } = await assignOriginalStdioTask(scenario);
+  const priorLabels = await scenario.labels(agentId);
+  const prompt = "Reject after unrelated receipt";
+  const sending = scenario.send(agentId, prompt, "queue", true, {
+    taskId: "rejected-b",
+    title: "Rejected task B",
+  });
+  await vi.waitFor(async () => expect(await scenario.submitted()).toHaveLength(2), {
+    timeout: 5000,
+  });
+  expect(await scenario.labels(agentId)).toEqual(priorLabels);
+  expect(await scenario.list()).toEqual([original]);
+  await scenario.rejectPrompt();
+  expect(JSON.stringify(await sending)).toContain("ACP provider rejected the task prompt");
+  await vi.waitFor(() => expect(scenario.manager.hasInFlightRun(agentId)).toBe(false));
+  await scenario.manager.flush();
+  expect(await scenario.submitted()).toMatchObject([
+    { correlationId: expect.any(String) },
+    { prompt: expect.stringContaining(prompt), correlationId: expect.any(String) },
+  ]);
+  expect(await scenario.labels(agentId)).toEqual(priorLabels);
+  expect(scenario.manager.getAgent(agentId)?.labels).toMatchObject({
+    [TASK_ID_LABEL]: "acp-review",
+    [TOPIC_ROOT_MESSAGE_ID_LABEL]: priorLabels?.[TOPIC_ROOT_MESSAGE_ID_LABEL],
+  });
+  expect(await scenario.list()).toEqual([original]);
+  expect(scenario.manager.getAgent(agentId)?.lifecycle).toBe("error");
+  expect((await scenario.workspace())?.topic).toBeUndefined();
+});
+
+test("ACP stdio Stop between a task receipt and startTurn return records one cancellation", async () => {
+  const scenario = await stdioTaskScenario();
+  const { agentId, original } = await assignOriginalStdioTask(scenario);
+  const received = deferred();
+  const returnFromStart = deferred();
+  const startTurn = ACPAgentSession.prototype.startTurn;
+  const barrier = vi
+    .spyOn(ACPAgentSession.prototype, "startTurn")
+    .mockImplementation(async function (this: ACPAgentSession, prompt, options) {
+      const result = await startTurn.call(this, prompt, options);
+      if (String(prompt).includes("Hold until Stop")) {
+        received.resolve();
+        await returnFromStart.promise;
+      }
+      return result;
+    });
+  onTestFinished(() => {
+    returnFromStart.resolve();
+    barrier.mockRestore();
+  });
+  const sending = scenario.send(agentId, "Hold until Stop", "queue", true, {
+    taskId: "stop-before-start-returns",
+    title: "Stop task B before start returns",
+  });
+  await received.promise;
+  expect(await scenario.list()).toEqual([original]);
+  try {
+    await expect(scenario.manager.cancelAgentRun(agentId)).resolves.toEqual({ status: "settled" });
+  } finally {
+    returnFromStart.resolve();
+  }
+  expect((await sending).structuredContent).toMatchObject({
+    taskId: "stop-before-start-returns",
+    deliveryStatus: "dispatched",
+  });
+  await expect(scenario.manager.cancelAgentRun(agentId)).resolves.toEqual({
+    status: "not_running",
+  });
+  await scenario.manager.flush();
+  expect(await scenario.submitted()).toMatchObject([
+    { correlationId: expect.any(String) },
+    { prompt: expect.stringContaining("Hold until Stop"), correlationId: expect.any(String) },
+  ]);
+  expect(
+    (await scenario.requests()).filter(({ method }) => method === "session/cancel"),
+  ).toHaveLength(1);
+  const tasks = await scenario.list();
+  expect(tasks.find(({ taskId }) => taskId === "acp-review")).toEqual(original);
+  expect(
+    tasks
+      .find(({ taskId }) => taskId === "stop-before-start-returns")
+      ?.events?.map(({ kind }) => kind),
+  ).toEqual(["dispatched", "turn_canceled"]);
+  expect(await scenario.labels(agentId)).toMatchObject({
+    [TASK_ID_LABEL]: "stop-before-start-returns",
+  });
+  expect(scenario.manager.getAgent(agentId)?.lifecycle).toBe("idle");
+  expect((await scenario.workspace())?.topic).toBeUndefined();
+});
+
+test.each(["Decline ACP task", "Disconnect before ACP receipt"])(
+  "%s leaves the ACP task ledger without a dispatch event",
+  async (prompt) => {
+    const scenario = await acpTaskScenario(true);
+    const result = await scenario.create(prompt);
+    expect(result.structuredContent).toMatchObject({
+      taskBindingError: expect.stringMatching(/rejected ACP task|outcome_unknown/),
+    });
+    expect(await scenario.list()).toEqual([]);
+    expect(scenario.confirmedWrites).toHaveBeenCalledTimes(1);
+  },
+);
+
+test("ACP task cancellation before the synchronous write check sends no prompt", async () => {
+  const scenario = await acpTaskScenario(true);
+  const creating = scenario.create("Pause before ACP write");
+  await scenario.beforeWrite.promise;
+  const child = scenario.manager
+    .listAgents()
+    .find((agent) => agent.config.title === "ACP reviewer");
+  if (!child) throw new Error("Missing ACP reviewer");
+  const cancel = scenario.manager.cancelAgentRun(child.id);
+  await vi.waitFor(() => expect(scenario.interrupts).toHaveBeenCalledTimes(1));
+  scenario.writeAllowed.resolve();
+  await expect(cancel).resolves.toMatchObject({ status: "settled" });
+  await expect(scenario.manager.cancelAgentRun(child.id)).resolves.toMatchObject({
+    status: "not_running",
+  });
+  expect(scenario.confirmedWrites).not.toHaveBeenCalled();
+  expect(await scenario.list()).toEqual([]);
+  expect((await creating).structuredContent).toMatchObject({
+    taskBindingError: expect.any(String),
+  });
+});
+
+test("ACP Stop after receipt preserves one cancellation before the first ledger write", async () => {
+  const scenario = await acpTaskScenario(true);
+  const created = await scenario.create("Start the original ACP task");
+  expect(created.structuredContent).toMatchObject({ taskId: "acp-review" });
+  const { agentId } = created.structuredContent as { agentId: string };
+  await vi.waitFor(() => expect(scenario.manager.hasInFlightRun(agentId)).toBe(false));
+  await scenario.manager.flush();
+  const original = await scenario.list();
+  const sending = scenario.send(agentId, "Stop after ACP receipt", "queue", true, {
+    taskId: "stop-before-binding",
+    title: "Stop before first write",
+  });
+  await scenario.afterReceipt.promise;
+  expect(await scenario.list()).toEqual(original);
+  await expect(scenario.manager.cancelAgentRun(agentId)).resolves.toEqual({ status: "settled" });
+  scenario.returnFromStart.resolve();
+  expect((await sending).structuredContent).toMatchObject({
+    taskId: "stop-before-binding",
+    deliveryStatus: "dispatched",
+  });
+  await expect(scenario.manager.cancelAgentRun(agentId)).resolves.toEqual({
+    status: "not_running",
+  });
+  await scenario.manager.flush();
+  const tasks = await scenario.list();
+  expect(tasks.find(({ taskId }) => taskId === "acp-review")).toEqual(original[0]);
+  expect(
+    tasks.find(({ taskId }) => taskId === "stop-before-binding")?.events?.map(({ kind }) => kind),
+  ).toEqual(["dispatched", "turn_canceled"]);
+  expect(scenario.confirmedWrites).toHaveBeenCalledTimes(2);
+});
 
 test("a legacy archive queued behind topic upgrade never cancels a running main", async () => {
   const turnEnd = deferred();

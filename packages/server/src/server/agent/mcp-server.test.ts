@@ -100,6 +100,7 @@ import type { BrowserToolsResponsePayload } from "../browser-tools/errors.js";
 import { createWorkspaceProvisioningService } from "../session/workspace-provisioning/workspace-provisioning-service.js";
 import { applyHierarchyPaseoToolPolicy } from "./hierarchy-policy.js";
 import { DurableItemStore } from "../durable-items/store.js";
+import { enqueueRecoverableAgentMessage } from "../session.js";
 import { readWorkspaceSituation } from "./workspace-situation.js";
 
 const AGENT_WORKSPACE_CREATION_ERROR =
@@ -293,6 +294,11 @@ function buildAgentManagerSpies() {
     taskDispatchCaller: vi.fn(() => () => {}),
     taskDispatchTarget: vi.fn(() => () => {}),
     captureTaskReport: vi.fn(),
+    observeMissingParentReports: vi.fn<AgentManager["observeMissingParentReports"]>(() => ({
+      active: () => [],
+      parentAwaitingPermission: () => false,
+      subscribe: () => () => {},
+    })),
     captureTaskBinding: vi.fn((agentId: string, _workspaceId: string) => ({
       events: (messageId: string) => [taskEvent(agentId, "dispatched", 0, "running", messageId)],
       close: () => {},
@@ -317,6 +323,8 @@ function buildAgentManagerSpies() {
         ]),
     ),
     recordTaskParentReport: vi.fn().mockResolvedValue(undefined),
+    listTopicVerificationDeliveries: vi.fn<AgentManager["listTopicVerificationDeliveries"]>(),
+    getActiveTopicControlTurn: vi.fn<AgentManager["getActiveTopicControlTurn"]>(),
     getAgentBackgroundWorkSummary: vi.fn().mockReturnValue(undefined),
     listAgents: vi.fn().mockReturnValue([]),
     getTimeline: vi.fn().mockReturnValue([]),
@@ -702,6 +710,13 @@ class FakeBrowserToolsBroker {
 class BoundaryAgentManagerFake {
   subscribe() {
     return () => {};
+  }
+  observeMissingParentReports(): ReturnType<AgentManager["observeMissingParentReports"]> {
+    return {
+      active: () => [],
+      parentAwaitingPermission: () => false,
+      subscribe: () => () => {},
+    };
   }
   onStop() {
     return () => {};
@@ -5668,7 +5683,26 @@ describe("message order for one recipient", () => {
       logger,
     };
     const agentServer = await createAgentMcpServer(
-      { ...base, callerAgentId: sender.id },
+      {
+        ...base,
+        callerAgentId: sender.id,
+        // Match the daemon's queue path for ordinary same-workspace messages.
+        async queueAgentPrompt(agentId, request): Promise<string> {
+          const receipt = await enqueueRecoverableAgentMessage(
+            {
+              ...base,
+              agentMessages: serverDeliveries.get(agentServer)!,
+              finishSubscriptions: serverSubscriptions.get(agentServer)!,
+              serverId: "self",
+            },
+            agentId,
+            { ...request, messageId: randomUUID() },
+            { begin: async () => {}, declined: async () => {} },
+          );
+          void receipt.dispatched.catch(() => undefined);
+          return receipt.messageId;
+        },
+      },
       undefined,
       (delayMs, callback) => {
         const timer = { at: now + delayMs, callback };
@@ -8179,6 +8213,9 @@ describe("agent snapshot MCP serialization", () => {
         id: "idle-attention-oldest",
         lifecycle: "idle",
         updatedAt: new Date(now - 2 * 60 * 60 * 1000),
+        pendingPermissions: new Map([
+          ["perm-1", { id: "perm-1", name: "Write", kind: "tool", input: {} }],
+        ]),
         attention: {
           requiresAttention: true,
           attentionReason: "permission",

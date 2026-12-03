@@ -2,10 +2,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { TaskDispatchRejectedError } from "./reuse.js";
 
 export interface TaskDispatchAdmission {
+  readonly taskId?: string;
   agentId?: string;
   messageId?: string;
   assertCurrent?: () => void;
   beforeProviderDispatch?: () => Promise<void>;
+  onPromptConfirmed?: () => void;
 }
 
 // The durable queue uses a different async caller when it drains. Delivery

@@ -22,6 +22,7 @@ import type { WorkspaceDeferral } from "../workspace-deferral/deferral.js";
 import type { AttachedAgentTool, PluginAgentToolsRuntime } from "../plugins/agent-tools.js";
 import { ProviderOptionsValidationError, validateProviderOptions } from "./provider-options.js";
 import { ACPProviderOptionsSchema } from "./providers/acp-options.js";
+import { ACPAgentSession, DEFAULT_ACP_CAPABILITIES } from "./providers/acp-agent.js";
 import { ClaudeProviderOptionsSchema } from "./providers/claude/options.js";
 import { CodexProviderOptionsSchema } from "./providers/codex/options.js";
 import { OpenCodeProviderOptionsSchema } from "./providers/opencode/options.js";
@@ -128,6 +129,7 @@ import { AGENT_WORKSPACE_CREATION_ERROR } from "./create-agent/intent.js";
 import {
   AgentTurnStartCanceledError,
   AgentTurnStartRejectedError,
+  TaskPromptRuntimeRetiredError,
   IdleAgentMessageRefusedError,
   IdleAgentMessageAdmissionError,
   PeerRecipientNotReadyError,
@@ -980,6 +982,7 @@ export interface CreateAgentOptions {
   forkedTimelineRows?: AgentTimelineRow[];
   env?: Record<string, string>;
   persistSession?: boolean;
+  requireTaskPromptConfirmation?: true;
   initialTitle?: string | null;
   // undefined is an explicit decision: the agent never appears in the sidebar.
   workspaceId: string | undefined;
@@ -1016,6 +1019,7 @@ interface CreateResidentAgentInput extends ResidentOptions {
   expectedWorkspaceId?: string;
   provider?: AgentProvider;
   config?: AgentSessionConfig & LegacyFeatureValues;
+  requireTaskPromptConfirmation?: true;
 }
 
 interface ResetAgentSessionOptions {
@@ -1217,6 +1221,7 @@ interface HandleStreamEventOptions {
 
 interface TaskLedgerObservation {
   event: TaskEvent;
+  taskId?: string;
   messageId?: string;
   turnId?: string;
   turnToken?: string;
@@ -1232,12 +1237,24 @@ function isTaskBindingObservation(
   if (["archived", "closed", "reset"].includes(entry.event.kind)) {
     return entry.event.order > accepted.event.order;
   }
+  if (
+    entry.taskId !== undefined &&
+    (entry.taskId !== accepted.taskId || entry.messageId !== accepted.messageId)
+  )
+    return false;
   if (!accepted.turnId || entry.event.resetEpoch !== accepted.event.resetEpoch) return false;
   if (entry.session !== accepted.session) return false;
   if (entry.turnToken !== undefined && accepted.turnToken !== undefined) {
     return entry.turnToken === accepted.turnToken;
   }
   return entry.event.order > accepted.event.order && entry.turnId === accepted.turnId;
+}
+
+interface ConfirmedTaskPrompt {
+  taskId: string;
+  messageId: string;
+  turnId: string;
+  terminalRecorded?: boolean;
 }
 
 type TaskLedgerAgent = Pick<
@@ -2128,7 +2145,19 @@ export class AgentManager {
   >();
   private readonly taskHandoffRuns = new WeakMap<
     PendingForegroundRun,
-    { session: AgentSession; order: number; dispatchId?: string }
+    {
+      session: AgentSession;
+      order: number;
+      dispatchId?: string;
+      receiptRequested?: true;
+      confirmedPrompt?: ConfirmedTaskPrompt;
+      canceledBeforeStart?: "idle" | "running";
+    }
+  >();
+  private readonly submittedTaskPrompts = new WeakSet<TaskDispatchAdmission>();
+  private readonly retiredTaskPromptRuntimes = new WeakMap<
+    AgentSession,
+    TaskPromptRuntimeRetiredError["recovery"]
   >();
   private readonly taskLedgerArchivedRuntimes = new WeakSet<TaskLedgerAgent>();
   private readonly taskLedgerLifecycles = new WeakMap<ManagedAgent, string>();
@@ -3689,6 +3718,17 @@ export class AgentManager {
       createOptions,
       canLaunchForRead,
     );
+    if (
+      options.requireTaskPromptConfirmation &&
+      !this.canConfirmTaskPrompt(storedConfig.provider, session)
+    ) {
+      this.paseoToolPolicies.delete(resolvedAgentId);
+      this.detachPluginTools(resolvedAgentId);
+      await this.closeUnregisteredSession(session);
+      throw new TaskDispatchRejectedError(
+        "This provider session cannot confirm a task-bound prompt.",
+      );
+    }
     await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
     await this.assertOpeningChildHasActiveParent(options.labels, session);
     const forkPrefix = await this.prepareForkPrefix({
@@ -4042,6 +4082,20 @@ export class AgentManager {
     );
   }
 
+  private reloadPersistence(agent: ActiveManagedAgent): AgentPersistenceHandle | null {
+    // The old handle still identifies the previous conversation, but a provider without
+    // session resume must start a fresh conversation after retiring its runtime.
+    return this.retiredTaskPromptRuntimes.get(agent.session) === "recreate"
+      ? null
+      : agent.persistence;
+  }
+
+  private reloadedAgentTurnState(previous: ActiveManagedAgent, closed: ManagedAgentClosed) {
+    const state = pickStoredAgentTurnState(closed);
+    if (this.retiredTaskPromptRuntimes.has(previous.session)) state.consecutiveErrors = 0;
+    return state;
+  }
+
   private async reloadAgentSessionInternal(
     agentId: string,
     overrides?: Partial<AgentSessionConfig>,
@@ -4067,7 +4121,7 @@ export class AgentManager {
     const preservedSessionMetrics = existing.sessionMetrics;
     const preservedLastError = existing.lastError;
     const preservedAttention = existing.attention;
-    const handle = existing.persistence;
+    const handle = this.reloadPersistence(existing);
     const provider = handle?.provider ?? existing.provider;
     const client = this.requireClient(provider);
     const refreshConfig = {
@@ -4170,7 +4224,7 @@ export class AgentManager {
         updatedAt: existing.updatedAt,
         lastUserMessageAt: existing.lastUserMessageAt,
         historyPrimed: !rehydrateFromDisk && preservedHistoryPrimed,
-        ...pickStoredAgentTurnState(closedExisting),
+        ...this.reloadedAgentTurnState(existing, closedExisting),
         sessionMetrics: preservedSessionMetrics,
         lastError: preservedLastError,
         attention: preservedAttention,
@@ -6494,6 +6548,7 @@ export class AgentManager {
     defaultForMain,
     provider,
     config,
+    requireTaskPromptConfirmation,
     ...options
   }: CreateResidentAgentInput): Promise<{ agentId: string; created: boolean }> {
     return this.runHierarchyMutation(async () => {
@@ -6541,26 +6596,51 @@ export class AgentManager {
       // mark their target before acquiring that lane.
       await this.requireActiveParentWorkspace(parent.workspaceId);
       await this.requireResidentParent(parentAgentId, defaultForMain);
-      const now = new Date().toISOString();
-      const record: StoredAgentRecord = {
-        id,
-        provider: providerId,
-        cwd: storedConfig.cwd,
+      await this.registerNewResident(id, storedConfig, labels, {
         workspaceId: parent.workspaceId,
-        title: storedConfig.title?.trim() || getResidentRoleFromLabels(labels),
-        labels,
-        metadata: {},
-        createdAt: now,
-        updatedAt: now,
-        lastStatus: "closed",
-        lastModeId: storedConfig.modeId ?? null,
-        config: buildSerializableConfig(storedConfig),
-        ...(parent.background ? { background: true } : {}),
-      };
-      await registry.upsert(record);
-      this.dispatchStoredAgentState(record);
+        background: parent.background,
+        requireTaskPromptConfirmation,
+      });
       return { agentId: id, created: true };
     });
+  }
+
+  private async registerNewResident(
+    id: string,
+    config: AgentSessionConfig,
+    labels: Record<string, string>,
+    options: Pick<
+      CreateAgentOptions,
+      "workspaceId" | "background" | "requireTaskPromptConfirmation"
+    >,
+  ): Promise<void> {
+    const title = config.title?.trim() || getResidentRoleFromLabels(labels);
+    if (options.requireTaskPromptConfirmation && !this.canConfirmTaskPrompt(config.provider)) {
+      await this.trackAgentRegistrationOperation(
+        this.runLifecycleMutation(id, () =>
+          this.createAgentInternal(config, id, { ...options, labels, initialTitle: title }),
+        ),
+      );
+      return;
+    }
+    const now = new Date().toISOString();
+    const record: StoredAgentRecord = {
+      id,
+      provider: config.provider,
+      cwd: config.cwd,
+      workspaceId: options.workspaceId,
+      title,
+      labels,
+      metadata: {},
+      createdAt: now,
+      updatedAt: now,
+      lastStatus: "closed",
+      lastModeId: config.modeId ?? null,
+      config: buildSerializableConfig(config),
+      ...(options.background ? { background: true } : {}),
+    };
+    await this.requireRegistry().upsert(record);
+    this.dispatchStoredAgentState(record);
   }
 
   private async requireResidentParent(parentId: string, defaultForMain = false) {
@@ -7105,7 +7185,7 @@ export class AgentManager {
   ): Promise<AgentRelationshipUpdate> {
     const shouldReload =
       Boolean(current.persistence && current.capabilities.supportsSessionPersistence) &&
-      HIERARCHY_SYSTEM_PROMPT_ADAPTERS.has(this.adapterOf(current.provider));
+      this.handlesHierarchySystemPrompt(current);
     return shouldReload
       ? this.reloadWithMainControlRole(current.id, role)
       : this.updateLiveMainControlRole(current, role);
@@ -7146,7 +7226,7 @@ export class AgentManager {
     );
     if (policy === undefined) this.paseoToolPolicies.delete(agentId);
     else this.paseoToolPolicies.set(agentId, policy);
-    if (enabled && HIERARCHY_SYSTEM_PROMPT_ADAPTERS.has(this.adapterOf(current.provider))) {
+    if (enabled && this.handlesHierarchySystemPrompt(current)) {
       this.inPlaceMainControlSessions.add(current.session);
     } else {
       this.inPlaceMainControlSessions.delete(current.session);
@@ -8409,14 +8489,18 @@ export class AgentManager {
     this.taskBindingCaptures.set(agentId, captures);
     return {
       events(messageId: string) {
-        const accepted = observed.find((entry) => entry.messageId === messageId);
+        const accepted = observed.find(
+          (entry) => entry.event.kind === "dispatched" && entry.messageId === messageId,
+        );
         if (!accepted) return [];
         return observed
           .filter((entry) => isTaskBindingObservation(entry, accepted))
           .map((entry) => entry.event);
       },
       touchedFiles: (messageId: string) => {
-        const accepted = observed.find((entry) => entry.messageId === messageId);
+        const accepted = observed.find(
+          (entry) => entry.event.kind === "dispatched" && entry.messageId === messageId,
+        );
         if (!accepted?.session || !accepted.turnId) return [];
         return [...(this.touchedFilesBySession.get(accepted.session)?.get(accepted.turnId) ?? [])];
       },
@@ -8459,6 +8543,7 @@ export class AgentManager {
       if (
         this.agents.get(agentId) !== live ||
         live?.session !== session ||
+        this.inFlightAgentCloses.has(agentId) ||
         this.providerSwitches.has(agentId) ||
         this.pendingSubagentMoveSnapshots.has(agentId)
       )
@@ -8484,6 +8569,23 @@ export class AgentManager {
     return this.pendingHierarchyArchives.has(agentId);
   }
 
+  private taskInteractiveAgent(live: ManagedAgent | null): ActiveManagedAgent | undefined {
+    return live?.session && !this.historySessions.has(live.session) ? live : undefined;
+  }
+
+  private taskReuseStatus(
+    interactive: ActiveManagedAgent | undefined,
+    stored: StoredAgentRecord | null | undefined,
+  ) {
+    if (interactive && this.retiredTaskPromptRuntimes.has(interactive.session)) {
+      return { lifecycle: "closed", consecutiveErrors: 0 };
+    }
+    // Stored-only running or initializing snapshots were interrupted by shutdown.
+    const lifecycle =
+      interactive?.lifecycle ?? (stored?.lastStatus === "error" ? "error" : "closed");
+    return { lifecycle, consecutiveErrors: (interactive ?? stored)?.consecutiveErrors };
+  }
+
   readTaskAgentReuse(
     callerId: string,
     workspaceId: string,
@@ -8492,7 +8594,7 @@ export class AgentManager {
     stored: StoredAgentRecord | null | undefined,
   ) {
     const serverId = this.serverId ?? "self";
-    const interactive = live?.session && !this.historySessions.has(live.session) ? live : undefined;
+    const interactive = this.taskInteractiveAgent(live);
     const target = interactive ?? stored;
     if (!isTaskParticipantAddress(participant, callerId, serverId))
       return taskReuseDecision(undefined, "not_direct_child");
@@ -8502,18 +8604,15 @@ export class AgentManager {
     if (target.internal || !isLocalTaskChild(target.labels, callerId, serverId))
       return taskReuseDecision(undefined, "not_direct_child");
     return taskReuseDecision({
-      // Stored-only running/initializing snapshots were interrupted by shutdown.
-      // The loader resumes from persistence or creates a fresh provider runtime.
-      lifecycle: interactive?.lifecycle ?? (stored?.lastStatus === "error" ? "error" : "closed"),
+      ...this.taskReuseStatus(interactive, stored),
       busy: this.hasInFlightRun(target.id) || Boolean(interactive?.activeTurnId),
       archived: !!stored?.archivedAt || this.isTaskAgentArchivePending(target.id),
       providerUnavailable:
         !interactive && !this.getRegisteredProviderIds().includes(target.provider),
-      providerCanConfirmPrompt: this.canConfirmTaskPrompt(target.provider),
+      providerCanConfirmPrompt: this.canConfirmTaskPrompt(target.provider, interactive?.session),
       lastUsage: target.lastUsage,
       lastTurnCompletedAt: target.lastTurnCompletedAt,
       resetEpoch: target.resetEpoch,
-      consecutiveErrors: target.consecutiveErrors,
     });
   }
 
@@ -10179,9 +10278,13 @@ export class AgentManager {
     messageId?: string,
     turnId?: string,
     run?: PendingForegroundRun,
+    confirmation?: { session: AgentSession; taskId: string },
   ) {
     if (!this.taskLedger && !this.taskBindingCaptures.has(agent.id)) return;
+    // ACP turn starts, steers and commands do not establish session/prompt acceptance.
+    if (!confirmation && this.isAcpPromptSession(agent.provider, agent.session)) return;
     const handoff = run && this.taskHandoffRuns.get(run);
+    if (handoff?.dispatchId) return;
     const event = taskEvent(
       agent.id,
       "dispatched",
@@ -10196,7 +10299,8 @@ export class AgentManager {
         messageId,
         turnId,
         turnToken: run?.token,
-        session: agent.session,
+        session: confirmation?.session ?? agent.session,
+        taskId: confirmation?.taskId,
       }),
     );
   }
@@ -10227,7 +10331,14 @@ export class AgentManager {
       if (capture.observed.length > taskEventLimit * 2) capture.observed.shift();
     }
 
-    await this.persistTaskLedgerEvent(workspaceId, event, serverId, parent.agentId, selectTasks);
+    const { taskId } = correlation;
+    await this.persistTaskLedgerEvent(
+      workspaceId,
+      event,
+      serverId,
+      parent.agentId,
+      taskId === undefined ? selectTasks : async () => (task) => task.taskId === taskId,
+    );
   }
 
   private async persistTaskLedgerEvent(
@@ -10475,7 +10586,12 @@ export class AgentManager {
   ): (() => void) | undefined {
     const admission = currentTaskDispatchAdmission(messageId);
     if (!admission) return undefined;
-    if (cannotConfirm || !this.canConfirmTaskPrompt(agent.provider)) {
+    this.assertTaskPromptNotSubmitted(admission);
+    if (
+      cannotConfirm ||
+      this.isAcpPromptSession(agent.provider, session) ||
+      !this.canConfirmLegacyTaskPrompt(agent.provider)
+    ) {
       throw new TaskDispatchRejectedError(
         "This provider cannot confirm execution of this task-bound command.",
       );
@@ -10709,10 +10825,17 @@ export class AgentManager {
     return tasks;
   }
 
+  private handlesHierarchySystemPrompt(agent: ActiveManagedAgent): boolean {
+    return (
+      HIERARCHY_SYSTEM_PROMPT_ADAPTERS.has(this.adapterOf(agent.provider)) ||
+      agent.session.capabilities.handlesSessionRoleInstructions === true
+    );
+  }
+
   private needsMainControlPrompt(agent: ActiveManagedAgent, roleVersion: number): boolean {
     return (
       isMainControlAgentLabels(agent.labels) &&
-      (!HIERARCHY_SYSTEM_PROMPT_ADAPTERS.has(this.adapterOf(agent.provider)) ||
+      (!this.handlesHierarchySystemPrompt(agent) ||
         this.inPlaceMainControlSessions.has(agent.session)) &&
       this.promptedMainControlRoleVersions.get(agent.id) !== roleVersion
     );
@@ -10839,6 +10962,8 @@ export class AgentManager {
       if (!agent.activeForegroundTurnId && !agent.activeTurnId && agent.lifecycle === "running") {
         (agent as ActiveManagedAgent).lifecycle =
           (agent.consecutiveErrors ?? 0) > 0 ? "error" : "idle";
+        if (this.isAcpPromptSession(agent.provider, agent.session))
+          this.taskLedgerLifecycles.set(agent, agent.lifecycle);
         this.emitState(agent);
       }
       this.runs.settleForegroundRun(agentId, pendingRun.token);
@@ -10870,6 +10995,7 @@ export class AgentManager {
         type: "turn_failed",
         provider: agent.provider,
         error: errorMsg,
+        turnId: this.confirmedTaskPrompt(agent.session, pendingRun)?.turnId,
       });
       this.finalizeForegroundTurn(agent);
       onProviderError?.();
@@ -10908,6 +11034,7 @@ export class AgentManager {
       type: "turn_canceled",
       provider: agent.provider,
       reason: "interrupted",
+      turnId: this.confirmedTaskPrompt(agent.session, pendingRun)?.turnId,
     });
     this.finalizeForegroundTurn(agent);
     this.runs.settleForegroundRun(agentId, pendingRun.token);
@@ -10952,8 +11079,115 @@ export class AgentManager {
     return capture ? capture.then(dispatch) : dispatch();
   }
 
-  private canConfirmTaskPrompt(provider: AgentProvider): boolean {
+  private isAcpPromptSession(provider: AgentProvider, session?: AgentSession | null): boolean {
+    const adapter = this.adapterOf(provider);
+    return (
+      session instanceof ACPAgentSession ||
+      session?.capabilities.supportsTaskPromptConfirmation === true ||
+      session?.capabilities.handlesSessionRoleInstructions === true ||
+      // The provider registry forwards these capabilities by reference and gives
+      // configured ACP clients their own provider IDs.
+      this.clients.get(provider)?.capabilities === DEFAULT_ACP_CAPABILITIES ||
+      adapter === "acp" ||
+      adapter === "copilot" ||
+      adapter === "cursor"
+    );
+  }
+
+  private canConfirmLegacyTaskPrompt(provider: AgentProvider): boolean {
     return ["codex", "claude", "opencode", "pi", "omp"].includes(this.adapterOf(provider));
+  }
+
+  private hasTaskPromptReceipt(session?: AgentSession | null): boolean {
+    return (
+      session?.capabilities.supportsTaskPromptConfirmation === true &&
+      session.capabilities.defersConfirmedPromptHandoff === true
+    );
+  }
+
+  private canConfirmTaskPrompt(provider: AgentProvider, session?: AgentSession | null): boolean {
+    return this.isAcpPromptSession(provider, session)
+      ? this.hasTaskPromptReceipt(session)
+      : this.canConfirmLegacyTaskPrompt(provider);
+  }
+
+  private prepareTaskPromptReceipt(
+    { agent, pendingRun, options }: Parameters<AgentManager["startPendingForegroundTurn"]>[0],
+    admission: TaskDispatchAdmission | undefined,
+    session: AgentSession,
+  ) {
+    if (!admission) return undefined;
+    this.assertTaskPromptNotSubmitted(admission);
+    if (!this.canConfirmTaskPrompt(agent.provider, session)) {
+      throw new TaskDispatchRejectedError("This provider cannot confirm a task-bound prompt.");
+    }
+    if (!this.hasTaskPromptReceipt(session)) return undefined;
+    const { taskId, messageId } = admission;
+    if (!taskId || !messageId) {
+      throw new TaskDispatchRejectedError(
+        "Task prompt confirmation requires a task and message ID.",
+      );
+    }
+
+    let accepted = false;
+    let checkedSubmission = false;
+    const runOptions: AgentRunOptions = {
+      ...options,
+      waitForProviderPrompt: true,
+      onTaskPromptAccepted: (turnId) => {
+        if (accepted || !checkedSubmission) return;
+        const handoff = this.taskHandoffRuns.get(pendingRun);
+        if (!handoff || handoff.session !== session) return;
+        accepted = true;
+        const binding = { taskId, messageId, turnId };
+        handoff.confirmedPrompt = binding;
+        this.recordTaskDispatch(agent, messageId, turnId, pendingRun, { session, taskId });
+        admission.onPromptConfirmed?.();
+        if (handoff.canceledBeforeStart)
+          this.recordConfirmedTaskTerminal(
+            agent,
+            session,
+            binding,
+            "turn_canceled",
+            handoff.canceledBeforeStart,
+          );
+      },
+    };
+    return {
+      runOptions,
+      assertAllowed: (assertCurrent: () => void) => {
+        this.assertTaskPromptNotSubmitted(admission);
+        assertCurrent();
+        this.submittedTaskPrompts.add(admission);
+        const handoff = this.taskHandoffRuns.get(pendingRun);
+        if (handoff) handoff.receiptRequested = true;
+        checkedSubmission = true;
+      },
+      start: async (start: () => ReturnType<AgentSession["startTurn"]>) => {
+        let result;
+        try {
+          result = await start();
+        } catch (error) {
+          if (
+            checkedSubmission &&
+            error instanceof AgentRequestOutcomeUnknownError &&
+            error.cause instanceof TaskPromptRuntimeRetiredError
+          ) {
+            this.retiredTaskPromptRuntimes.set(session, error.cause.recovery);
+          }
+          if (accepted || (checkedSubmission && !(error instanceof AgentTurnStartRejectedError))) {
+            throw new AgentRequestOutcomeUnknownError({ cause: error });
+          }
+          throw error;
+        }
+        if (!accepted) throw new AgentRequestOutcomeUnknownError();
+        return result;
+      },
+    };
+  }
+
+  private assertTaskPromptNotSubmitted(admission: TaskDispatchAdmission): void {
+    if (this.submittedTaskPrompts.has(admission)) throw new AgentRequestOutcomeUnknownError();
   }
 
   private dispatchAdmittedProviderTurn(
@@ -10965,9 +11199,8 @@ export class AgentManager {
     const { agent, agentId, pendingRun, options, promptStart } = params;
     assertNoFileRewind(this, agent.cwd);
     const taskAdmission = currentTaskDispatchAdmission(options?.clientMessageId);
-    if (taskAdmission && !this.canConfirmTaskPrompt(agent.provider)) {
-      throw new TaskDispatchRejectedError("This provider cannot confirm a task-bound prompt.");
-    }
+    const session = agent.session;
+    const receipt = this.prepareTaskPromptReceipt(params, taskAdmission, session);
     const validate = () => {
       this.assertPendingTurnStart(agentId, pendingRun);
       if (ledgerIsCurrent?.() === false) {
@@ -10976,7 +11209,6 @@ export class AgentManager {
     };
     validate();
     const peerReadOnly = options?.turnAuthorization === "peer-read-only";
-    const session = agent.session;
     const verifyPeerSession = () => {
       if (
         this.adapterOf(agent.provider) === "codex" &&
@@ -10992,7 +11224,7 @@ export class AgentManager {
     if (peerReadOnly) verifyPeerSession();
     if (autopilot?.automatic && !autopilot.lease()) throw new AgentTurnStartCanceledError();
     const start = (runOptions = options) =>
-      (peerReadOnly ? session : agent.session).startTurn(
+      (peerReadOnly || receipt ? session : agent.session).startTurn(
         providerPrompt,
         autopilot
           ? {
@@ -11040,8 +11272,15 @@ export class AgentManager {
       }
       if (taskAdmission) {
         if (
+          receipt &&
+          (this.pendingCancellations.has(agentId) || promptStart.admit?.() === false)
+        ) {
+          throw new QueuedAgentMessageWithdrawnError();
+        }
+        if (
           this.agents.get(agentId) !== agent ||
           agent.session !== session ||
+          this.inFlightAgentCloses.has(agentId) ||
           this.runs.getPendingRun(agentId) !== pendingRun
         ) {
           throw new TaskDispatchRejectedError("The target run changed before task dispatch.");
@@ -11064,19 +11303,29 @@ export class AgentManager {
       options,
       Boolean(taskAdmission || peerReadOnly),
     );
-    return (defer ? start(providerHandoff) : promptStart.handoff(start, validateHandoff)).catch(
-      async (error) => {
-        if (
-          isStaleProviderSessionError(error) ||
-          error instanceof TaskDispatchRejectedError ||
-          error instanceof AgentTurnStartCanceledError ||
-          error instanceof AgentTurnStartRejectedError
-        ) {
-          await promptStart.onHandoffDeclined?.();
-        }
-        throw error;
-      },
-    );
+    const submit = () => {
+      if (receipt) {
+        return receipt.start(() =>
+          start({
+            ...receipt.runOptions,
+            beforeProviderDispatch: providerHandoff.beforeProviderDispatch,
+            assertProviderDispatchAllowed: () => receipt.assertAllowed(validateHandoff),
+          }),
+        );
+      }
+      return defer ? start(providerHandoff) : promptStart.handoff(start, validateHandoff);
+    };
+    return submit().catch(async (error) => {
+      if (
+        isStaleProviderSessionError(error) ||
+        error instanceof TaskDispatchRejectedError ||
+        error instanceof AgentTurnStartCanceledError ||
+        error instanceof AgentTurnStartRejectedError
+      ) {
+        await promptStart.onHandoffDeclined?.();
+      }
+      throw error;
+    });
   }
 
   private providerHandoffOptions(
@@ -12076,7 +12325,11 @@ export class AgentManager {
       agent = this.requireSessionAgent(agentId);
       changingParent = this.changingMainControlParent(agent);
     }
-    if (this.historySessions.has(agent.session) || this.needsHierarchySessionReload(agentId)) {
+    if (
+      this.historySessions.has(agent.session) ||
+      this.needsHierarchySessionReload(agentId) ||
+      this.retiredTaskPromptRuntimes.has(agent.session)
+    ) {
       await this.runLifecycleMutation(agentId, () =>
         this.ensureInteractiveSessionUnlocked(agentId, canLaunchForRead),
       );
@@ -12086,7 +12339,7 @@ export class AgentManager {
     return agent;
   }
 
-  /** Inside the agent's lane: a history session is upgraded before anything is applied to it. */
+  /** Inside the agent's lane: resolve a session that can accept interactive work. */
   private async ensureInteractiveSessionUnlocked(
     agentId: string,
     canLaunchForRead?: (provider: AgentProvider) => boolean,
@@ -12096,6 +12349,12 @@ export class AgentManager {
       await this.refreshHierarchySessionUnlocked(agentId, true, canLaunchForRead);
     }
     const agent = this.requireSessionAgent(agentId);
+    if (this.retiredTaskPromptRuntimes.has(agent.session) && !this.hasInFlightRun(agentId)) {
+      await this.trackAgentRegistrationOperation(
+        this.reloadAgentSessionInternal(agentId, undefined, { canLaunchForRead }),
+      );
+      return this.requireSessionAgent(agentId);
+    }
     if (
       this.historySessions.has(agent.session) &&
       (await this.registry?.get(agentId))?.archivedAt
@@ -12221,6 +12480,7 @@ export class AgentManager {
         !agent?.session ||
         this.needsForegroundRuntimeLoad(agentId) ||
         this.historySessions.has(agent.session) ||
+        this.retiredTaskPromptRuntimes.has(agent.session) ||
         this.needsHierarchySessionReload(agentId) ||
         this.changingMainControlParent(agent)
       ) {
@@ -12347,6 +12607,15 @@ export class AgentManager {
     }
   }
 
+  private needsInteractiveSessionForRun(agent: ActiveManagedAgent): boolean {
+    return (
+      this.historySessions.has(agent.session) ||
+      (this.retiredTaskPromptRuntimes.has(agent.session) && !this.hasInFlightRun(agent.id)) ||
+      this.needsHierarchySessionReload(agent.id) ||
+      Boolean(this.changingMainControlParent(agent))
+    );
+  }
+
   private recordForegroundRunMetadata(
     pendingRun: PendingForegroundRun,
     session: AgentSession,
@@ -12379,11 +12648,7 @@ export class AgentManager {
     }
     const existingAgent = this.requireSessionAgent(agentId);
     assertNoFileRewind(this, existingAgent.cwd);
-    if (
-      this.historySessions.has(existingAgent.session) ||
-      this.needsHierarchySessionReload(agentId) ||
-      this.changingMainControlParent(existingAgent)
-    ) {
+    if (this.needsInteractiveSessionForRun(existingAgent)) {
       if (peerReadOnly) throw peerRecipientRequiresOpenSession();
       return this.streamAfterHistoryLoad(agentId, prompt, options, promptStart);
     }
@@ -12654,6 +12919,16 @@ export class AgentManager {
     return result;
   }
 
+  private taskSteerAdmission(agent: ActiveManagedAgent, messageId: string | undefined) {
+    const admission = currentTaskDispatchAdmission(messageId);
+    if (admission && this.isAcpPromptSession(agent.provider, agent.session)) {
+      throw new TaskDispatchRejectedError(
+        "This provider can only confirm a fresh task-bound prompt.",
+      );
+    }
+    return admission;
+  }
+
   async steerOrReplaceActiveTurn(
     agentId: string,
     prompt: AgentPromptInput,
@@ -12682,7 +12957,7 @@ export class AgentManager {
             if (admitSteer) {
               if (!(await admitSteer())) return { status: "unavailable" };
             }
-            const taskAdmission = currentTaskDispatchAdmission(options?.clientMessageId);
+            const taskAdmission = this.taskSteerAdmission(agent, options?.clientMessageId);
             const legacyReport = this.prepareLegacySteerReport(
               agent,
               prompt,
@@ -12981,7 +13256,8 @@ export class AgentManager {
     admission: TaskDispatchAdmission,
     promptStart?: ForegroundPromptStart,
   ): Promise<(() => void) | undefined> {
-    if (!promptStart?.beforeHandoff || !this.canConfirmTaskPrompt(agent.provider)) {
+    this.assertTaskPromptNotSubmitted(admission);
+    if (!promptStart?.beforeHandoff || !this.canConfirmTaskPrompt(agent.provider, agent.session)) {
       throw new TaskDispatchRejectedError("This provider cannot confirm a task-bound prompt.");
     }
     const { id, session, activeTurnId } = agent;
@@ -13776,9 +14052,26 @@ export class AgentManager {
         { agentId, kind: run.kind },
         "cancelAgentRun: acknowledged pending turn still active after timeout, clearing it",
       );
+      const handoff = this.taskHandoffRuns.get(run);
+      if (handoff?.session === agent.session && handoff.receiptRequested) {
+        handoff.canceledBeforeStart = agent.pendingReplacement ? "running" : "idle";
+        if (handoff.confirmedPrompt)
+          this.recordConfirmedTaskTerminal(
+            agent,
+            agent.session,
+            handoff.confirmedPrompt,
+            "turn_canceled",
+            handoff.canceledBeforeStart,
+          );
+        // The durable queue must not treat a stopped, submitted prompt as unsent.
+        const unknown = new AgentRequestOutcomeUnknownError();
+        this.runs.settleForegroundStart(run, foregroundStartFailure(unknown, unknown.message));
+      }
       this.runs.settleForegroundRun(agentId, run.token);
       if (!agent.pendingReplacement) {
         agent.lifecycle = "idle";
+        if (this.isAcpPromptSession(agent.provider, agent.session))
+          this.taskLedgerLifecycles.set(agent, agent.lifecycle);
         this.touchUpdatedAt(agent);
         this.emitState(agent);
       }
@@ -16310,7 +16603,7 @@ export class AgentManager {
       if (ownsAutopilotTurn) this.autopilotTurns.delete(agent.id);
       this.runs.settleTerminalRun(agent.id, turnId);
       if (disposition !== "stale" && !fromHistoryReader) {
-        this.recordTaskTerminal(agent, event, turnId, isForegroundEvent);
+        this.recordTaskTerminal(agent, event, turnId, isForegroundEvent, run);
         if (isForegroundEvent && run?.start.status === "started" && run.start.turnId === turnId) {
           if (event.type === "turn_completed") this.completedForegroundRuns.add(run);
           this.recordDelegationTerminal(agent, event, turnId);
@@ -16341,6 +16634,7 @@ export class AgentManager {
     event: TurnTerminalEvent,
     turnId: string | undefined,
     isForegroundEvent: boolean,
+    run: PendingForegroundRun | undefined,
   ) {
     if (!this.taskLedger && !this.taskBindingCaptures.has(agent.id)) return;
     let lifecycle = agent.lifecycle;
@@ -16349,12 +16643,41 @@ export class AgentManager {
       else lifecycle = agent.pendingReplacement ? "running" : "idle";
     }
     this.taskLedgerLifecycles.set(agent, lifecycle);
+    if (this.isAcpPromptSession(agent.provider, agent.session)) {
+      const binding = this.confirmedTaskPrompt(agent.session, run);
+      if (binding && binding.turnId === turnId)
+        this.recordConfirmedTaskTerminal(agent, agent.session, binding, event.type, lifecycle);
+      return;
+    }
     const key = turnId ? JSON.stringify([agent.persistence?.sessionId, turnId]) : undefined;
     this.trackBackgroundTask(
       this.observeTaskLedgerEvent(
         agent,
         taskEvent(agent.id, event.type, agent.resetEpoch, lifecycle, key),
         { turnId, session: agent.session },
+      ),
+    );
+  }
+
+  private confirmedTaskPrompt(session: AgentSession, run: PendingForegroundRun | undefined) {
+    const handoff = run && this.taskHandoffRuns.get(run);
+    return handoff?.session === session ? handoff.confirmedPrompt : undefined;
+  }
+
+  private recordConfirmedTaskTerminal(
+    agent: ActiveManagedAgent,
+    session: AgentSession,
+    binding: ConfirmedTaskPrompt,
+    kind: TurnTerminalEvent["type"],
+    lifecycle: TaskEvent["lifecycle"],
+  ) {
+    if (binding.terminalRecorded) return;
+    binding.terminalRecorded = true;
+    this.trackBackgroundTask(
+      this.observeTaskLedgerEvent(
+        agent,
+        taskEvent(agent.id, kind, agent.resetEpoch, lifecycle, binding.messageId),
+        { taskId: binding.taskId, messageId: binding.messageId, turnId: binding.turnId, session },
       ),
     );
   }
@@ -18201,9 +18524,11 @@ export class AgentManager {
     const readAgent = (id: string) => (id === agentId ? agent : hierarchy.get(id));
     const depth = computeAgentDepth(agentId, readAgent);
     const adapter = this.adapterOf(storedConfig.provider);
-    // Main Control for other adapters is injected by prepareProviderTurnPrompt.
+    // Main Control for adapters without role instructions is injected by prepareProviderTurnPrompt.
     const hierarchyPrompt =
-      isMainControlAgentLabels(agent.labels) && !HIERARCHY_SYSTEM_PROMPT_ADAPTERS.has(adapter)
+      isMainControlAgentLabels(agent.labels) &&
+      !HIERARCHY_SYSTEM_PROMPT_ADAPTERS.has(adapter) &&
+      !this.isAcpPromptSession(storedConfig.provider)
         ? ""
         : buildHierarchyAppendSystemPrompt({
             agent,

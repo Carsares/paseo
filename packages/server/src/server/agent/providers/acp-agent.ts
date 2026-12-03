@@ -9,7 +9,7 @@ import { ACPProviderOptionsSchema } from "./acp-options.js";
 import { applyProviderOptionsPatch } from "../option-controls.js";
 import { assertChangesAreLive } from "../provider-options.js";
 import { type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs/promises";
 import { homedir } from "node:os";
@@ -48,6 +48,7 @@ import {
   type NewSessionResponse,
   type PermissionOption,
   type Plan,
+  type PromptRequest,
   type PromptResponse,
   type ReadTextFileRequest,
   type RequestPermissionRequest,
@@ -77,6 +78,9 @@ import type { Logger } from "pino";
 import { z } from "zod";
 
 import {
+  AgentTurnStartCanceledError,
+  AgentTurnStartRejectedError,
+  TaskPromptRuntimeRetiredError,
   getAgentStreamEventTurnId,
   type AgentCapabilityFlags,
   type AgentClient,
@@ -155,8 +159,274 @@ import {
   truncateForDiagnostic,
 } from "./diagnostic-utils.js";
 import { withTimeout } from "../../../utils/promise-timeout.js";
+import { AgentRequestOutcomeUnknownError } from "../../message-receipts/index.js";
 
 const ACP_AUTO_ACCEPT_FEATURE_ID = "auto_accept";
+const ACP_PASEO_META = "sh.paseo/session-v1";
+const ACP_TASK_PROMPT_RECEIPT = "_sh.paseo/task_prompt_receipt";
+const ACP_ROLE_PREFIX = "[Paseo session instructions v1:";
+const ACP_ROLE_TOKEN_LENGTH = 36;
+const ACP_TASK_RECEIPT_TIMEOUT_MS = 10_000;
+const ACP_SHA256 = z.string().regex(/^[a-f0-9]{64}$/);
+
+const ACPRolePrefixRecordSchema = z.object({
+  token: z.uuid(),
+  messageId: z.string().min(1),
+  length: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  fingerprint: ACP_SHA256,
+  bodyDigest: ACP_SHA256.optional(),
+  promptText: z
+    .object({
+      length: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+      digest: ACP_SHA256,
+      ambiguous: z.literal(true).optional(),
+    })
+    .optional(),
+});
+type ACPRolePrefixRecord = z.infer<typeof ACPRolePrefixRecordSchema>;
+
+function paseoExtension(meta: Record<string, unknown> | null | undefined) {
+  const extension = meta?.[ACP_PASEO_META];
+  return isRecord(extension) ? extension : undefined;
+}
+
+function acpRolePrefixHeader(token: string): string {
+  return `${ACP_ROLE_PREFIX}${token}]\n`;
+}
+
+function acpRolePrefixFromContent(content: ContentBlock): ACPRolePrefixRecord | undefined {
+  if (content.type !== "text") return undefined;
+  return ACPRolePrefixRecordSchema.safeParse(paseoExtension(content._meta)?.rolePrefix).data;
+}
+
+function acpTextDigest(body: string): string {
+  return createHash("sha256").update(body, "utf16le").digest("hex");
+}
+
+interface ACPRolePrefixMatch {
+  end: number;
+  record: ACPRolePrefixRecord;
+  hasMetadata: boolean;
+}
+
+function matchACPRolePrefix(
+  text: string,
+  offset: number,
+  textEnd: number,
+  knownByToken: ReadonlyMap<string, ACPRolePrefixRecord>,
+  echoedByToken: ReadonlyMap<string, readonly PendingUserMessageChunk[]>,
+): ACPRolePrefixMatch | undefined {
+  if (!text.startsWith(ACP_ROLE_PREFIX, offset)) return undefined;
+  const tokenStart = offset + ACP_ROLE_PREFIX.length;
+  const token = text.slice(tokenStart, tokenStart + ACP_ROLE_TOKEN_LENGTH);
+  const known = knownByToken.get(token);
+  const start = offset + acpRolePrefixHeader(token).length;
+  const echoed = echoedByToken
+    .get(token)
+    ?.find(
+      ({ offset: itemOffset, rolePrefix }) =>
+        rolePrefix &&
+        itemOffset >= offset &&
+        itemOffset < start + rolePrefix.length &&
+        (!known ||
+          (known.messageId === rolePrefix.messageId &&
+            known.length === rolePrefix.length &&
+            known.fingerprint === rolePrefix.fingerprint &&
+            known.bodyDigest === rolePrefix.bodyDigest)),
+    );
+  const record = known ?? echoed?.rolePrefix;
+  // Older records cannot distinguish a full prefix from a partial echo followed by user text.
+  if (!record?.bodyDigest) return undefined;
+  const end = start + record.length;
+  if (end > textEnd || !text.startsWith(acpRolePrefixHeader(token), offset)) return undefined;
+  if (acpTextDigest(text.slice(start, end)) !== record.bodyDigest) return undefined;
+  return { end, record, hasMetadata: echoed !== undefined };
+}
+
+function matchesACPRecordedPromptText(
+  prefix: ACPRolePrefixMatch,
+  text: string,
+  messageEnd: number,
+): boolean {
+  const body = prefix.record.promptText;
+  return (
+    !!body &&
+    messageEnd - prefix.end === body.length &&
+    acpTextDigest(text.slice(prefix.end, messageEnd)) === body.digest
+  );
+}
+
+function ownsACPRolePrefix(
+  prefix: ACPRolePrefixMatch,
+  text: string,
+  messageEnd: number,
+  messageId: string | undefined,
+): boolean {
+  return (
+    prefix.hasMetadata ||
+    messageId === prefix.record.messageId ||
+    (!prefix.record.promptText?.ambiguous && matchesACPRecordedPromptText(prefix, text, messageEnd))
+  );
+}
+
+interface ACPReplayedUserMessage {
+  text: string;
+  messageId?: string;
+  rolePrefix?: ACPRolePrefixRecord;
+}
+
+function shouldFlushACPUserMessage(
+  message: PendingUserMessage | null,
+  messageId: string | undefined,
+): boolean {
+  if (!message?.lastMessageId || !messageId || messageId === message.lastMessageId) return false;
+  // An ID-less tail may start a verified prefix that continues under the new ID.
+  for (let index = message.chunks.length - 1; index >= 0; index--) {
+    const chunk = message.chunks[index];
+    if (chunk.messageId || !chunk.isText) break;
+    const header = message.text.slice(chunk.offset, chunk.offset + ACP_ROLE_PREFIX.length);
+    if (ACP_ROLE_PREFIX.startsWith(header)) return false;
+  }
+  return true;
+}
+
+// eslint-disable-next-line complexity
+function readACPUserMessages(
+  message: PendingUserMessage,
+  knownPrefixes: readonly ACPRolePrefixRecord[],
+): ACPReplayedUserMessage[] {
+  const { text, chunks } = message;
+  const knownByToken = new Map(knownPrefixes.map((record) => [record.token, record]));
+  const echoedByToken = new Map<string, PendingUserMessageChunk[]>();
+  const groups: {
+    start: number;
+    firstExplicit: number;
+    lastExplicit: number;
+    messageId?: string;
+  }[] = [{ start: 0, firstExplicit: -1, lastExplicit: -1 }];
+  let current = groups[0];
+  for (const [index, chunk] of chunks.entries()) {
+    if (chunk.messageId) {
+      if (current.messageId && current.messageId !== chunk.messageId) {
+        current = { start: index, firstExplicit: -1, lastExplicit: -1 };
+        groups.push(current);
+      }
+      if (current.firstExplicit === -1) current.firstExplicit = index;
+      current.lastExplicit = index;
+      current.messageId = chunk.messageId;
+    }
+    if (chunk.rolePrefix) {
+      const token = chunk.rolePrefix.token;
+      const echoed = echoedByToken.get(token);
+      if (echoed) echoed.push(chunk);
+      else echoedByToken.set(token, [chunk]);
+    }
+  }
+
+  const textEnds: number[] = [];
+  let textEnd = text.length;
+  for (let index = chunks.length - 1; index >= 0; index--) {
+    if (!chunks[index].isText) textEnd = chunks[index].offset;
+    textEnds[index] = textEnd;
+  }
+
+  // Move a boundary back when a verified prefix belongs to the new explicit message.
+  for (let index = groups.length - 1; index > 0; index--) {
+    const group = groups[index];
+    const explicitStart = chunks[group.start].offset;
+    const groupEnd = chunks[groups[index + 1]?.start]?.offset ?? text.length;
+    for (let candidate = groups[index - 1].lastExplicit + 1; candidate < group.start; candidate++) {
+      const chunk = chunks[candidate];
+      if (!chunk.isText || textEnds[candidate] < explicitStart) continue;
+      const prefix = matchACPRolePrefix(
+        text,
+        chunk.offset,
+        Math.min(textEnds[candidate], groupEnd),
+        knownByToken,
+        echoedByToken,
+      );
+      if (prefix && ownsACPRolePrefix(prefix, text, groupEnd, group.messageId)) {
+        if (
+          prefix.end < explicitStart &&
+          !prefix.hasMetadata &&
+          prefix.record.messageId !== group.messageId
+        ) {
+          continue;
+        }
+        group.start = candidate;
+        break;
+      }
+    }
+  }
+
+  const messages: ACPReplayedUserMessage[] = [];
+  for (const [index, group] of groups.entries()) {
+    const { start, firstExplicit, lastExplicit } = group;
+    const end = groups[index + 1]?.start ?? chunks.length;
+    const groupEnd = chunks[end]?.offset ?? text.length;
+    const prefixes = new Map<number, ACPRolePrefixMatch>();
+    let promptEnd = groupEnd;
+    for (let cursor = end - 1; cursor >= start; cursor--) {
+      const chunk = chunks[cursor];
+      if (!chunk.isText || (cursor > firstExplicit && cursor <= lastExplicit)) continue;
+      const prefix = matchACPRolePrefix(
+        text,
+        chunk.offset,
+        Math.min(textEnds[cursor], promptEnd),
+        knownByToken,
+        echoedByToken,
+      );
+      if (!prefix) continue;
+      // An untagged tail belongs to the existing explicit message unless the provider
+      // marks a new synthetic block. Historical text alone cannot separate that tail.
+      if (lastExplicit !== -1 && cursor > lastExplicit) {
+        if (!prefix.hasMetadata || prefix.record.messageId === group.messageId) continue;
+      }
+      const explicit = chunks[firstExplicit];
+      const messageId = explicit && explicit.offset < promptEnd ? explicit.messageId : undefined;
+      if (ownsACPRolePrefix(prefix, text, promptEnd, messageId)) {
+        prefixes.set(cursor, prefix);
+        promptEnd = chunk.offset;
+      }
+    }
+
+    let bodyStart = chunks[start].offset;
+    let messageId: string | undefined;
+    let rolePrefix: ACPRolePrefixRecord | undefined;
+    for (let cursor = start; cursor < end; cursor++) {
+      const chunk = chunks[cursor];
+      const { offset } = chunk;
+      const prefix = prefixes.get(cursor);
+      if (prefix && offset >= bodyStart) {
+        if (bodyStart < offset || rolePrefix) {
+          messages.push({ text: text.slice(bodyStart, offset), messageId, rolePrefix });
+        }
+        bodyStart = prefix.end;
+        rolePrefix = prefix.record;
+        messageId = undefined;
+      }
+      messageId ??= chunk.messageId;
+    }
+    messages.push({ text: text.slice(bodyStart, groupEnd), messageId, rolePrefix });
+  }
+  return messages;
+}
+
+function appendACPUserMessageChunk(
+  message: PendingUserMessage,
+  content: ContentBlock,
+  text: string,
+  messageId?: string,
+) {
+  message.chunks.push({
+    offset: message.text.length,
+    isText: content.type === "text",
+    rolePrefix: acpRolePrefixFromContent(content),
+    messageId,
+  });
+  message.lastMessageId = messageId ?? message.lastMessageId;
+  message.text += text;
+}
 
 function assertChildWithPipes(
   child: ChildProcess,
@@ -500,13 +770,20 @@ function normalizeACPIncomingMessage(message: AnyMessage): AnyMessage {
 export function createLoggedNdJsonStream(
   output: NodeWritableStream,
   input: NodeReadableStream,
-  options: { logger: Logger; provider: string },
+  options: {
+    logger: Logger;
+    provider: string;
+    allowWrite?: (message: AnyMessage) => boolean;
+    onRead?: (message: AnyMessage) => boolean;
+  },
 ): ACPStream {
   const textEncoder = new TextEncoder();
   const textDecoder = new TextDecoder();
+  let inbound: ReadableStreamDefaultController<AnyMessage> | undefined;
 
   const readable = new ReadableStream<AnyMessage>({
     async start(controller) {
+      inbound = controller;
       let content = "";
       const reader = input.getReader();
       try {
@@ -529,9 +806,9 @@ export function createLoggedNdJsonStream(
               continue;
             }
 
+            let message: AnyMessage;
             try {
-              const message: AnyMessage = JSON.parse(trimmedLine);
-              controller.enqueue(normalizeACPIncomingMessage(message));
+              message = normalizeACPIncomingMessage(JSON.parse(trimmedLine));
             } catch (error) {
               options.logger.warn(
                 {
@@ -540,10 +817,13 @@ export function createLoggedNdJsonStream(
                 },
                 "ACP agent emitted non-JSON stdout; ignoring line",
               );
+              continue;
             }
+            if (options.onRead?.(message) !== true) controller.enqueue(message);
           }
         }
       } finally {
+        inbound = undefined;
         reader.releaseLock();
         controller.close();
       }
@@ -554,7 +834,19 @@ export function createLoggedNdJsonStream(
     async write(message) {
       const writer = output.getWriter();
       try {
-        await writer.write(textEncoder.encode(`${JSON.stringify(message)}\n`));
+        const frame = textEncoder.encode(`${JSON.stringify(message)}\n`);
+        if (options.allowWrite?.(message) === false) {
+          // Release the SDK's pending request for a frame we withheld locally.
+          if ("id" in message) {
+            inbound?.enqueue({
+              jsonrpc: "2.0",
+              id: message.id,
+              error: { code: -32800, message: "ACP write canceled locally" },
+            });
+          }
+          return;
+        }
+        await writer.write(frame);
       } finally {
         writer.releaseLock();
       }
@@ -750,6 +1042,8 @@ interface ACPAgentSessionOptions {
   waitForInitialCommands?: boolean;
   initialCommandsWaitTimeoutMs?: number;
   terminateProcess?: ProcessTerminator;
+  rolePrefixes?: (sessionId: string) => readonly ACPRolePrefixRecord[];
+  rememberRolePrefixes?: (sessionId: string, records: ACPRolePrefixRecord[]) => void;
 }
 
 export interface SpawnedACPProcess {
@@ -787,13 +1081,19 @@ class ACPImportHistoryCollector {
     string,
     {
       completed: string[];
-      current: { messageId: string | null; text: string } | null;
+      current: PendingUserMessage | null;
+      knownPrefixes: readonly ACPRolePrefixRecord[];
       hasConversation: boolean;
     }
   >();
 
-  begin(sessionId: string): void {
-    this.prompts.set(sessionId, { completed: [], current: null, hasConversation: false });
+  begin(sessionId: string, knownPrefixes: readonly ACPRolePrefixRecord[]): void {
+    this.prompts.set(sessionId, {
+      completed: [],
+      current: null,
+      knownPrefixes,
+      hasConversation: false,
+    });
   }
 
   accept(params: SessionNotification): void {
@@ -802,18 +1102,18 @@ class ACPImportHistoryCollector {
     const update = params.update;
     if (isACPConversationUpdate(update)) state.hasConversation = true;
     if (update.sessionUpdate !== "user_message_chunk") {
-      this.flushCurrent(state);
+      if (isACPConversationUpdate(update)) this.flushCurrent(state);
       return;
     }
 
     const text = contentBlockToText(update.content);
     if (!text) return;
-    const messageId = update.messageId ?? null;
-    if (state.current?.messageId && messageId !== state.current.messageId) {
+    const messageId = update.messageId ?? undefined;
+    if (shouldFlushACPUserMessage(state.current, messageId)) {
       this.flushCurrent(state);
     }
-    state.current ??= { messageId, text: "" };
-    state.current.text += text;
+    state.current ??= { text: "", chunks: [] };
+    appendACPUserMessageChunk(state.current, update.content, text, messageId);
   }
 
   finish(sessionId: string): ACPImportPromptPreviews {
@@ -836,10 +1136,15 @@ class ACPImportHistoryCollector {
 
   private flushCurrent(state: {
     completed: string[];
-    current: { messageId: string | null; text: string } | null;
+    current: PendingUserMessage | null;
+    knownPrefixes: readonly ACPRolePrefixRecord[];
     hasConversation: boolean;
   }): void {
-    if (state.current?.text.trim()) state.completed.push(state.current.text);
+    if (state.current) {
+      for (const { text } of readACPUserMessages(state.current, state.knownPrefixes)) {
+        if (text.trim()) state.completed.push(text);
+      }
+    }
     state.current = null;
   }
 }
@@ -866,7 +1171,26 @@ interface PendingPermission {
 
 interface PendingUserMessage {
   text: string;
+  lastMessageId?: string;
+  chunks: PendingUserMessageChunk[];
+}
+
+interface PendingUserMessageChunk {
+  offset: number;
+  isText: boolean;
   messageId?: string;
+  rolePrefix?: ACPRolePrefixRecord;
+}
+
+interface ACPTaskPromptConfirmation {
+  turnId: string;
+  sessionId: string;
+  requestId?: string | number | null;
+  sawResponse?: true;
+  timeout?: ReturnType<typeof setTimeout>;
+  assertAllowed?: () => void;
+  accept: () => void;
+  reject: (error: unknown) => void;
 }
 
 export type SessionStateResponse = NewSessionResponse | LoadSessionResponse | ResumeSessionResponse;
@@ -1284,6 +1608,7 @@ export class ACPAgentClient implements AgentClient {
   private readonly initialCommandsWaitTimeoutMs: number;
   private readonly extensionCommandsParser?: ACPExtensionCommandsParser;
   private readonly importPromptCache = new Map<string, ACPImportPromptCacheEntry>();
+  private readonly recentRolePrefixes = new Map<string, ACPRolePrefixRecord[]>();
   private readonly now: () => number;
   protected readonly terminateProcess: ProcessTerminator;
 
@@ -1360,6 +1685,7 @@ export class ACPAgentClient implements AgentClient {
         extensionCommandsParser: this.extensionCommandsParser,
         waitForInitialCommands: this.waitForInitialCommands,
         initialCommandsWaitTimeoutMs: this.initialCommandsWaitTimeoutMs,
+        rememberRolePrefixes: (id, records) => this.rememberRolePrefixes(id, records),
       },
     );
     await session.initializeNewSession();
@@ -1421,6 +1747,8 @@ export class ACPAgentClient implements AgentClient {
       extensionCommandsParser: this.extensionCommandsParser,
       waitForInitialCommands: this.waitForInitialCommands,
       initialCommandsWaitTimeoutMs: this.initialCommandsWaitTimeoutMs,
+      rolePrefixes: (id) => this.recentRolePrefixes.get(id) ?? [],
+      rememberRolePrefixes: (id, records) => this.rememberRolePrefixes(id, records),
     });
     await session.initializeResumedSession();
     return session;
@@ -1672,7 +2000,7 @@ export class ACPAgentClient implements AgentClient {
     if (remainingMs <= 0) return null;
     const loadTimeoutMs = Math.min(ACP_IMPORT_HISTORY_LOAD_TIMEOUT_MS, remainingMs);
 
-    history.begin(session.sessionId);
+    history.begin(session.sessionId, this.recentRolePrefixes.get(session.sessionId) ?? []);
     try {
       await withTimeout(
         this.runACPRequest(() =>
@@ -1699,6 +2027,16 @@ export class ACPAgentClient implements AgentClient {
       return null;
     } finally {
       await this.closeLoadedSession(probe, session.sessionId, historyDeadline);
+    }
+  }
+
+  private rememberRolePrefixes(sessionId: string, records: ACPRolePrefixRecord[]): void {
+    this.importPromptCache.delete(sessionId);
+    this.recentRolePrefixes.delete(sessionId);
+    this.recentRolePrefixes.set(sessionId, records);
+    if (this.recentRolePrefixes.size > 256) {
+      const oldest = this.recentRolePrefixes.keys().next().value;
+      if (oldest !== undefined) this.recentRolePrefixes.delete(oldest);
     }
   }
 
@@ -2067,6 +2405,7 @@ export class ACPAgentClient implements AgentClient {
 }
 
 export class ACPAgentSession implements AgentSession, ACPClient {
+  readonly persistenceUpdatedOnResume = true;
   supportsMainControlAutopilot(): boolean {
     return false;
   }
@@ -2111,11 +2450,20 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   private pendingUserMessage: PendingUserMessage | null = null;
   private submittedUserMessageTurnId: string | null = null;
+  private roleEchoTurnId: string | null = null;
   private readonly toolCalls = new Map<string, ACPToolSnapshot>();
   private readonly terminalEntries = new Map<string, TerminalEntry>();
   private readonly persistedHistory: AgentTimelineItem[] = [];
   private readonly initialHandle?: AgentPersistenceHandle;
   private readonly resumePurpose: AgentResumePurpose;
+  private roleFingerprint?: string;
+  private replayedRoleFingerprint?: string;
+  private rolePrefixes: ACPRolePrefixRecord[];
+  private readonly rememberRolePrefixes?: ACPAgentSessionOptions["rememberRolePrefixes"];
+  private nativeRoleInstructions = false;
+  private pendingRolePrompt: ACPRolePrefixRecord | null = null;
+  private taskPromptConfirmation: ACPTaskPromptConfirmation | null = null;
+  private closing?: Promise<void>;
 
   private readonly config: AgentSessionConfig;
   private child: ChildProcessWithoutNullStreams | null = null;
@@ -2153,10 +2501,13 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   private bootstrapThreadEventPending = false;
   private readonly terminateProcess: ProcessTerminator;
 
+  // eslint-disable-next-line complexity
   constructor(config: AgentSessionConfig, options: ACPAgentSessionOptions) {
     this.provider = options.provider;
     this.terminateProcess = options.terminateProcess ?? terminateWithTreeKill;
-    this.capabilities = options.capabilities;
+    this.capabilities = { ...options.capabilities, handlesSessionRoleInstructions: true };
+    delete this.capabilities.supportsTaskPromptConfirmation;
+    delete this.capabilities.defersConfirmedPromptHandoff;
     this.logger = options.logger.child({ module: "agent", provider: options.provider });
     this.runtimeSettings = options.runtimeSettings;
     this.fileLaunchPolicy = options.fileLaunchPolicy;
@@ -2183,6 +2534,19 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       overlays: [options.launchEnv],
     });
     this.initialHandle = options.handle;
+    const storedFingerprint = options.handle?.metadata?.acpRoleFingerprint;
+    this.roleFingerprint = typeof storedFingerprint === "string" ? storedFingerprint : undefined;
+    const storedPrefixes = z
+      .array(ACPRolePrefixRecordSchema)
+      .safeParse(options.handle?.metadata?.acpRolePrefixes);
+    const cachedPrefixes = options.handle ? options.rolePrefixes?.(options.handle.sessionId) : [];
+    const prefixes = new Map((cachedPrefixes ?? []).map((record) => [record.token, record]));
+    for (const record of storedPrefixes.data ?? []) {
+      const cached = prefixes.get(record.token);
+      prefixes.set(record.token, cached?.promptText?.ambiguous ? cached : record);
+    }
+    this.rolePrefixes = [...prefixes.values()];
+    this.rememberRolePrefixes = options.rememberRolePrefixes;
     this.resumePurpose = options.resumePurpose ?? "interactive";
     this.config = { ...config, provider: options.provider };
     this.currentMode = config.modeId ?? null;
@@ -2219,10 +2583,12 @@ export class ACPAgentSession implements AgentSession, ACPClient {
         this.connection!.newSession({
           cwd: this.config.cwd,
           mcpServers: this.acpMcpServers(),
+          ...this.sessionExtensionRequest(),
         }),
       );
       this.sessionId = response.sessionId;
       this.bootstrapThreadEventPending = true;
+      this.applySessionExtensions(response);
       this.applySessionState(response);
       for (const update of this.earlySessionUpdates.splice(0)) {
         await this.sessionUpdate(update);
@@ -2262,11 +2628,14 @@ export class ACPAgentSession implements AgentSession, ACPClient {
             sessionId: handle.sessionId,
             cwd: this.config.cwd,
             mcpServers: this.acpMcpServers(),
+            ...this.sessionExtensionRequest(),
           }),
         );
         this.deliverTranslatedEvents(this.flushPendingUserMessage());
         this.replayingHistory = false;
+        this.roleFingerprint ??= this.replayedRoleFingerprint;
         this.historyPending = this.persistedHistory.length > 0;
+        this.applySessionExtensions(response);
         this.applySessionState(response);
       } else if (sessionCapabilities?.resume) {
         const response = await this.runACPRequest(() =>
@@ -2274,8 +2643,10 @@ export class ACPAgentSession implements AgentSession, ACPClient {
             sessionId: handle.sessionId,
             cwd: this.config.cwd,
             mcpServers: this.acpMcpServers(),
+            ...this.sessionExtensionRequest(),
           }),
         );
+        this.applySessionExtensions(response);
         this.applySessionState(response);
       } else {
         throw new Error(`${this.provider} does not support ACP session resume`);
@@ -2347,60 +2718,136 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     prompt: AgentPromptInput,
     options?: AgentRunOptions,
   ): Promise<{ turnId: string }> {
-    if (this.closed) {
-      throw new Error(`${this.provider} session is closed`);
+    const target = this.promptConnection();
+    const { connection, sessionId } = target;
+    const onTaskPromptAccepted = options?.onTaskPromptAccepted;
+    if (onTaskPromptAccepted && !this.capabilities.supportsTaskPromptConfirmation) {
+      throw new AgentTurnStartRejectedError("ACP session did not negotiate task prompt receipts");
     }
-    if (!this.connection || !this.sessionId) {
-      throw new Error(`${this.provider} session is not initialized`);
-    }
-    if (this.connection.signal.aborted) {
-      throw new Error(describeACPDisconnect(this.child));
-    }
-    if (options?.idleOnly && (this.activeForegroundTurnId || this.pendingPermissions.size)) {
-      throw new IdleAgentMessageAdmissionError();
-    }
-    if (this.activeForegroundTurnId) {
-      throw new Error("A foreground turn is already active");
+    this.assertTurnAdmission(options);
+    if (options?.beforeProviderDispatch) {
+      await options.beforeProviderDispatch();
+      this.promptConnection(target);
+      this.assertTurnAdmission(options);
     }
 
     this.deliverTranslatedEvents(this.flushPendingUserMessage());
     const turnId = randomUUID();
     const messageId = options?.clientMessageId ?? randomUUID();
+    const providerPrompt = toACPContentBlocks(prompt);
+    const rolePrefix = this.firstPromptRolePrefix(messageId, providerPrompt);
+    if (rolePrefix) providerPrompt.unshift(rolePrefix.block);
+    if (!onTaskPromptAccepted) options?.assertProviderDispatchAllowed?.();
     this.activeForegroundTurnId = turnId;
     this.fallbackAssistantMessageId = null;
-    this.submittedUserMessageTurnId = null;
-    this.emitBootstrapThreadEvent();
-    this.pushEvent({ type: "turn_started", provider: this.provider, turnId });
-    this.emitSubmittedUserMessage(prompt, messageId, turnId, options?.clientMessageId);
-
-    const connection = this.connection;
+    // The provider may echo the synthetic block in pieces, including for image-only turns.
+    this.submittedUserMessageTurnId = onTaskPromptAccepted ? turnId : null;
+    this.roleEchoTurnId = rolePrefix ? turnId : null;
+    this.pendingRolePrompt = rolePrefix?.record ?? null;
+    const publishTurn = () => {
+      if (!this.pendingRolePrompt) this.emitBootstrapThreadEvent();
+      this.pushEvent({ type: "turn_started", provider: this.provider, turnId });
+      this.emitSubmittedUserMessage(prompt, messageId, turnId, options?.clientMessageId);
+    };
     const child = this.child;
     const failOnDisconnect = () => void this.failDisconnectedTurn(turnId, child);
-    connection.signal.addEventListener("abort", failOnDisconnect, { once: true });
-    void connection
-      .prompt({
-        sessionId: this.sessionId,
-        messageId,
-        prompt: toACPContentBlocks(prompt),
-      })
-      .then((response) => {
-        this.handlePromptResponse(response, turnId);
-        return;
-      })
-      .catch((error) => {
-        const summary = summarizeACPRequestError(error);
-        this.finishTurn({
-          type: "turn_failed",
-          provider: this.provider,
-          error: summary.message,
-          code: summary.code,
-          diagnostic: this.collectDiagnostic(summary.diagnostic ?? summary.message),
+    let confirmed: Promise<{ turnId: string }> | undefined;
+    if (onTaskPromptAccepted) {
+      confirmed = new Promise((resolve, reject) => {
+        this.taskPromptConfirmation = {
           turnId,
-        });
-      })
-      .finally(() => connection.signal.removeEventListener("abort", failOnDisconnect));
+          sessionId,
+          assertAllowed: options?.assertProviderDispatchAllowed,
+          timeout: setTimeout(() => this.expireTaskPrompt(turnId), ACP_TASK_RECEIPT_TIMEOUT_MS),
+          accept: () => {
+            try {
+              onTaskPromptAccepted(turnId);
+            } catch (err) {
+              this.logger.error({ err, turnId }, "ACP task prompt receipt callback failed");
+            }
+            publishTurn();
+            resolve({ turnId });
+          },
+          reject: (error) => {
+            connection.signal.removeEventListener("abort", failOnDisconnect);
+            reject(error);
+          },
+        };
+      });
+    } else {
+      publishTurn();
+    }
+    connection.signal.addEventListener("abort", failOnDisconnect, { once: true });
+    void this.dispatchPrompt(
+      connection,
+      {
+        sessionId,
+        messageId,
+        prompt: providerPrompt,
+        ...(confirmed ? { _meta: { [ACP_PASEO_META]: { correlationId: turnId } } } : {}),
+      },
+      turnId,
+      failOnDisconnect,
+    );
 
-    return { turnId };
+    return confirmed ?? { turnId };
+  }
+
+  private promptConnection(expected?: { connection: ClientSideConnection; sessionId: string }): {
+    connection: ClientSideConnection;
+    sessionId: string;
+  } {
+    if (
+      expected &&
+      (this.closed ||
+        this.connection !== expected.connection ||
+        this.sessionId !== expected.sessionId)
+    ) {
+      throw new AgentTurnStartCanceledError();
+    }
+    if (this.closed) throw new Error(`${this.provider} session is closed`);
+    const { connection, sessionId } = this;
+    if (!connection || !sessionId) throw new Error(`${this.provider} session is not initialized`);
+    if (connection.signal.aborted) throw new Error(describeACPDisconnect(this.child));
+    return { connection, sessionId };
+  }
+
+  private assertTurnAdmission(options?: AgentRunOptions): void {
+    if (options?.idleOnly && (this.activeForegroundTurnId || this.pendingPermissions.size)) {
+      throw new IdleAgentMessageAdmissionError();
+    }
+    if (this.activeForegroundTurnId) throw new Error("A foreground turn is already active");
+  }
+
+  private async dispatchPrompt(
+    connection: ClientSideConnection,
+    prompt: PromptRequest,
+    turnId: string,
+    failOnDisconnect: () => void,
+  ): Promise<void> {
+    try {
+      const response = await connection.prompt(prompt);
+      if (this.activeForegroundTurnId !== turnId) return;
+      if (
+        this.rejectUnknownTaskPrompt(turnId, new Error("ACP prompt ended without a task receipt"))
+      )
+        return;
+      this.handlePromptResponse(response, turnId);
+    } catch (error) {
+      if (this.activeForegroundTurnId !== turnId) return;
+      if (this.rejectUnknownTaskPrompt(turnId, toACPRequestError(error))) return;
+      const summary = summarizeACPRequestError(error);
+      this.finishTurn({
+        type: "turn_failed",
+        provider: this.provider,
+        error: summary.message,
+        code: summary.code,
+        diagnostic: this.collectDiagnostic(summary.diagnostic ?? summary.message),
+        turnId,
+      });
+    } finally {
+      connection.signal.removeEventListener("abort", failOnDisconnect);
+    }
   }
 
   // The SDK aborts the connection without rejecting the pending prompt, and before the child's
@@ -2415,8 +2862,9 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     if (this.closed || this.activeForegroundTurnId !== turnId) {
       return;
     }
-    this.synthesizeCanceledToolCalls();
     const error = describeACPDisconnect(child);
+    if (this.rejectUnknownTaskPrompt(turnId, new Error(error), true)) return;
+    this.synthesizeCanceledToolCalls();
     this.finishTurn({
       type: "turn_failed",
       provider: this.provider,
@@ -3011,7 +3459,11 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     if (!this.sessionId) {
       return null;
     }
-    const { providerOptions: _providerOptions, ...persistedConfig } = this.config;
+    const {
+      providerOptions: _providerOptions,
+      daemonAppendSystemPrompt: _daemonAppendSystemPrompt,
+      ...persistedConfig
+    } = this.config;
     return {
       provider: this.provider,
       sessionId: this.sessionId,
@@ -3019,6 +3471,8 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       metadata: {
         ...persistedConfig,
         title: this.currentTitle,
+        ...(this.roleFingerprint ? { acpRoleFingerprint: this.roleFingerprint } : {}),
+        ...(this.rolePrefixes.length ? { acpRolePrefixes: this.rolePrefixes } : {}),
       },
     };
   }
@@ -3030,6 +3484,20 @@ export class ACPAgentSession implements AgentSession, ACPClient {
 
     this.cancelPendingPermissions();
 
+    const confirmation = this.taskPromptConfirmation;
+    if (confirmation) {
+      if (confirmation.requestId === undefined) {
+        this.rejectTaskPrompt(confirmation.turnId, new AgentTurnStartCanceledError());
+      } else {
+        this.rejectUnknownTaskPrompt(
+          confirmation.turnId,
+          new Error("ACP task stopped before receiving a task prompt receipt"),
+          true,
+        );
+        await this.closing;
+      }
+      return;
+    }
     if (this.activeForegroundTurnId) {
       await this.connection.cancel({ sessionId: this.sessionId });
     }
@@ -3045,10 +3513,22 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   async close(): Promise<void> {
-    if (this.closed) {
-      return;
-    }
+    await (this.closing ??= this.closeRuntime());
+  }
+
+  private async closeRuntime(cancelPrompt = this.activeForegroundTurnId !== null): Promise<void> {
     this.closed = true;
+    const confirmation = this.taskPromptConfirmation;
+    if (confirmation) {
+      if (confirmation.requestId === undefined) {
+        this.rejectTaskPrompt(confirmation.turnId, new AgentTurnStartCanceledError());
+      } else {
+        this.rejectUnknownTaskPrompt(
+          confirmation.turnId,
+          new Error("ACP session closed before receiving a task prompt receipt"),
+        );
+      }
+    }
 
     this.deliverTranslatedEvents(this.flushPendingUserMessage());
     this.settleCommandsReady();
@@ -3057,7 +3537,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
 
     if (this.connection && this.sessionId) {
       try {
-        if (this.activeForegroundTurnId) {
+        if (cancelPrompt) {
           await withTimeout(
             this.connection.cancel({ sessionId: this.sessionId }),
             ACP_CLOSE_REQUEST_TIMEOUT_MS,
@@ -3101,6 +3581,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   async requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+    if (this.closed) return { outcome: { outcome: "cancelled" } };
     const canAutoAccept =
       isACPAutoAcceptEnabled(this.config) && !isACPChooserRequest(params.options);
     if (canAutoAccept) {
@@ -3147,6 +3628,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   async sessionUpdate(params: SessionNotification): Promise<void> {
+    if (this.closed) return;
     this.logger.trace(
       {
         agentId: this.agentId,
@@ -3385,7 +3867,8 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       if (this.closed || this.historyRuntimeReleased) {
         return;
       }
-      if (this.activeForegroundTurnId) {
+      // Drain stdout before deciding if a departing provider confirmed the task.
+      if (this.activeForegroundTurnId && !this.taskPromptConfirmation) {
         this.synthesizeCanceledToolCalls();
         this.finishTurn({
           type: "turn_failed",
@@ -3400,7 +3883,12 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     const stream = createLoggedNdJsonStream(
       Writable.toWeb(child.stdin),
       Readable.toWeb(child.stdout),
-      { logger: this.logger, provider: this.provider },
+      {
+        logger: this.logger,
+        provider: this.provider,
+        allowWrite: (message) => this.allowPromptWrite(message),
+        onRead: (message) => this.observeTaskPromptFrame(message),
+      },
     );
     const connection = new ClientSideConnection(() => this, stream);
     // Take ownership before initialize so the outer initialization guard can
@@ -3412,7 +3900,11 @@ export class ACPAgentSession implements AgentSession, ACPClient {
         connection.initialize({
           protocolVersion: PROTOCOL_VERSION,
           clientCapabilities: buildACPClientCapabilities(
-            this.clientCapabilityMeta,
+            {
+              ...this.clientCapabilities?._meta,
+              ...this.clientCapabilityMeta,
+              [ACP_PASEO_META]: { roleInstructions: true, taskPromptReceipt: true },
+            },
             this.clientCapabilities,
           ),
           clientInfo: { name: "Paseo", version: "dev" },
@@ -3422,6 +3914,248 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     );
 
     return { child, connection, initialize };
+  }
+
+  private sessionExtensionRequest(): { _meta?: Record<string, unknown> } {
+    if (this.resumePurpose === "history") return {};
+    const supported = paseoExtension(this.agentCapabilities?._meta);
+    const instructions = this.roleInstructions();
+    const canSetRole = supported?.roleInstructions === true && !!instructions;
+    const canConfirmTask = supported?.taskPromptReceipt === true;
+    if (!canSetRole && !canConfirmTask) return {};
+    return {
+      _meta: {
+        [ACP_PASEO_META]: {
+          ...(canSetRole ? { roleInstructions: instructions } : {}),
+          ...(canConfirmTask ? { taskPromptReceipt: true } : {}),
+        },
+      },
+    };
+  }
+
+  private applySessionExtensions(response: SessionStateResponse): void {
+    const requested = paseoExtension(this.sessionExtensionRequest()._meta);
+    const accepted = paseoExtension(response._meta);
+    this.nativeRoleInstructions =
+      !!requested?.roleInstructions && accepted?.roleInstructions === true;
+    if (this.nativeRoleInstructions) this.roleFingerprint = this.configuredRoleFingerprint();
+    if (requested?.taskPromptReceipt === true && accepted?.taskPromptReceipt === true) {
+      this.capabilities.supportsTaskPromptConfirmation = true;
+      this.capabilities.defersConfirmedPromptHandoff = true;
+    }
+  }
+
+  private roleInstructions() {
+    const { systemPrompt, daemonAppendSystemPrompt } = this.config;
+    if (!systemPrompt?.trim() && !daemonAppendSystemPrompt?.trim()) return undefined;
+    return {
+      ...(systemPrompt?.trim() ? { systemPrompt } : {}),
+      ...(daemonAppendSystemPrompt?.trim() ? { daemonAppendSystemPrompt } : {}),
+    };
+  }
+
+  private configuredRoleFingerprint(): string | undefined {
+    const instructions = this.roleInstructions();
+    return instructions
+      ? createHash("sha256").update(JSON.stringify(instructions)).digest("hex")
+      : undefined;
+  }
+
+  private firstPromptRolePrefix(
+    messageId: string,
+    prompt: readonly ContentBlock[],
+  ): { block: ContentBlock; record: ACPRolePrefixRecord } | undefined {
+    if (this.nativeRoleInstructions || this.resumePurpose === "history") return undefined;
+    const instructions = this.roleInstructions();
+    const fingerprint = this.configuredRoleFingerprint();
+    if (!instructions || !fingerprint || this.roleFingerprint === fingerprint) return undefined;
+    const body =
+      [instructions.systemPrompt, instructions.daemonAppendSystemPrompt]
+        .filter(Boolean)
+        .join("\n\n") + "\n\n";
+    const record = {
+      token: randomUUID(),
+      messageId,
+      length: body.length,
+      fingerprint,
+      bodyDigest: acpTextDigest(body),
+    };
+    const promptText = prompt.map(contentBlockToText).join("");
+    return {
+      record: {
+        ...record,
+        promptText: { length: promptText.length, digest: acpTextDigest(promptText) },
+      },
+      block: {
+        type: "text",
+        text: acpRolePrefixHeader(record.token) + body,
+        _meta: { [ACP_PASEO_META]: { rolePrefix: record } },
+      },
+    };
+  }
+
+  private rememberRolePrefix(record: ACPRolePrefixRecord): void {
+    if (this.rolePrefixes.some(({ token }) => token === record.token)) return;
+    this.rolePrefixes = [...this.rolePrefixes, record];
+    if (this.sessionId) this.rememberRolePrefixes?.(this.sessionId, this.rolePrefixes);
+  }
+
+  private rememberAmbiguousRoleEcho(prompt: unknown): void {
+    if (!Array.isArray(prompt) || !this.rolePrefixes.length) return;
+    const text = prompt
+      .map((block: unknown) => {
+        if (!isRecord(block)) return "";
+        if (block.type === "text" && typeof block.text === "string") return block.text;
+        return block.type === "image" ? "[image]" : "";
+      })
+      .join("");
+    let offset = text.indexOf(ACP_ROLE_PREFIX);
+    if (offset === -1) return;
+    const knownByToken = new Map(this.rolePrefixes.map((record) => [record.token, record]));
+    let changed = false;
+    while (offset !== -1) {
+      const prefix = matchACPRolePrefix(text, offset, text.length, knownByToken, new Map());
+      if (
+        prefix?.record.promptText &&
+        !prefix.record.promptText.ambiguous &&
+        matchesACPRecordedPromptText(prefix, text, text.length)
+      ) {
+        knownByToken.set(prefix.record.token, {
+          ...prefix.record,
+          promptText: { ...prefix.record.promptText, ambiguous: true },
+        });
+        changed = true;
+      }
+      offset = text.indexOf(ACP_ROLE_PREFIX, offset + ACP_ROLE_PREFIX.length);
+    }
+    if (changed) {
+      this.rolePrefixes = [...knownByToken.values()];
+      if (this.sessionId) this.rememberRolePrefixes?.(this.sessionId, this.rolePrefixes);
+    }
+  }
+
+  private allowPromptWrite(message: AnyMessage): boolean {
+    if (!("method" in message) || message.method !== "session/prompt" || !("id" in message)) {
+      return true;
+    }
+    const params = message.params;
+    if (!isRecord(params)) return true;
+    const correlationId = isRecord(params._meta)
+      ? paseoExtension(params._meta)?.correlationId
+      : undefined;
+    if (typeof correlationId === "string") {
+      const confirmation = this.taskPromptConfirmation;
+      if (confirmation?.turnId !== correlationId || confirmation.sessionId !== params.sessionId) {
+        return false;
+      }
+      try {
+        if (this.closed || this.connection?.signal.aborted) throw new AgentTurnStartCanceledError();
+        confirmation.assertAllowed?.();
+      } catch (error) {
+        this.rejectTaskPrompt(correlationId, error);
+        return false;
+      }
+      confirmation.requestId = message.id;
+    }
+    const pendingRole = this.pendingRolePrompt;
+    if (pendingRole && params.messageId === pendingRole.messageId) {
+      this.pendingRolePrompt = null;
+      this.roleFingerprint = pendingRole.fingerprint;
+      this.rememberRolePrefix(pendingRole);
+      if (Array.isArray(params.prompt)) this.rememberAmbiguousRoleEcho(params.prompt.slice(1));
+      queueMicrotask(() => this.emitBootstrapThreadEvent());
+    } else {
+      this.rememberAmbiguousRoleEcho(params.prompt);
+    }
+    return true;
+  }
+
+  // Inspect the frames in arrival order. The SDK settles a response promise
+  // asynchronously, which would let a later notification appear to be early.
+  private observeTaskPromptFrame(message: AnyMessage): boolean {
+    const confirmation = this.taskPromptConfirmation;
+    if (!("method" in message)) {
+      if (
+        confirmation?.requestId !== undefined &&
+        message.id === confirmation.requestId &&
+        ("result" in message || "error" in message)
+      ) {
+        confirmation.sawResponse = true;
+      }
+      return false;
+    }
+    if (message.method !== ACP_TASK_PROMPT_RECEIPT || "id" in message) return false;
+    const params = message.params;
+    if (
+      !confirmation ||
+      confirmation.requestId === undefined ||
+      confirmation.sawResponse ||
+      message.jsonrpc !== "2.0" ||
+      !isRecord(params) ||
+      params.sessionId !== confirmation.sessionId ||
+      params.correlationId !== confirmation.turnId ||
+      typeof params.accepted !== "boolean"
+    ) {
+      return true;
+    }
+    if (params.accepted) {
+      this.takeTaskPromptConfirmation(confirmation.turnId)?.accept();
+    } else {
+      this.rejectTaskPrompt(
+        confirmation.turnId,
+        new AgentTurnStartRejectedError("ACP provider rejected the task prompt"),
+      );
+    }
+    return true;
+  }
+
+  private rejectTaskPrompt(turnId: string, error: unknown): boolean {
+    const confirmation = this.takeTaskPromptConfirmation(turnId);
+    if (!confirmation) return false;
+    this.activeForegroundTurnId = null;
+    this.pendingRolePrompt = null;
+    this.submittedUserMessageTurnId = null;
+    this.roleEchoTurnId = null;
+    this.cancelPendingPermissions((pending) => pending.turnId === turnId);
+    confirmation.reject(error);
+    return true;
+  }
+
+  private takeTaskPromptConfirmation(turnId: string): ACPTaskPromptConfirmation | undefined {
+    const confirmation = this.taskPromptConfirmation;
+    if (confirmation?.turnId !== turnId) return undefined;
+    this.taskPromptConfirmation = null;
+    clearTimeout(confirmation.timeout);
+    return confirmation;
+  }
+
+  private expireTaskPrompt(turnId: string): void {
+    const confirmation = this.taskPromptConfirmation;
+    if (confirmation?.turnId !== turnId) return;
+    if (confirmation.requestId === undefined) {
+      this.rejectTaskPrompt(turnId, new AgentTurnStartCanceledError());
+      return;
+    }
+    this.rejectUnknownTaskPrompt(turnId, new Error("ACP task prompt receipt timed out"), true);
+  }
+
+  private rejectUnknownTaskPrompt(turnId: string, cause: Error, closeRuntime = false): boolean {
+    const capabilities = this.agentCapabilities;
+    const canResume = capabilities?.loadSession || capabilities?.sessionCapabilities?.resume;
+    const outcomeCause = closeRuntime
+      ? new TaskPromptRuntimeRetiredError(canResume ? "resume" : "recreate", cause)
+      : cause;
+    if (
+      !this.rejectTaskPrompt(turnId, new AgentRequestOutcomeUnknownError({ cause: outcomeCause }))
+    )
+      return false;
+    if (closeRuntime) {
+      this.closing ??= this.closeRuntime(true);
+      void this.closing.catch((err) =>
+        this.logger.warn({ err }, "ACP task runtime cleanup failed"),
+      );
+    }
+    return true;
   }
 
   private async runACPRequest<T>(request: () => Promise<T>): Promise<T> {
@@ -3563,7 +4297,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       return this.handleUserMessageChunk(update);
     }
 
-    const pendingUserEvents = this.flushPendingUserMessage();
+    const pendingUserEvents = isACPConversationUpdate(update) ? this.flushPendingUserMessage() : [];
     switch (update.sessionUpdate) {
       case "agent_message_chunk": {
         const item = this.createMessageTimelineItem("assistant_message", update);
@@ -3637,7 +4371,8 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     this.fallbackAssistantMessageId = null;
     if (
       this.activeForegroundTurnId &&
-      this.submittedUserMessageTurnId === this.activeForegroundTurnId
+      (this.submittedUserMessageTurnId === this.activeForegroundTurnId ||
+        (this.roleEchoTurnId === this.activeForegroundTurnId && update.content.type === "text"))
     ) {
       return [];
     }
@@ -3648,19 +4383,11 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     }
 
     const messageId = update.messageId ?? undefined;
-    const pending = this.pendingUserMessage;
-    const startsNewMessage = Boolean(
-      pending?.messageId && messageId && pending.messageId !== messageId,
-    );
-    const events = startsNewMessage ? this.flushPendingUserMessage() : [];
-    this.pendingUserMessage ??= {
-      text: "",
-      ...(messageId ? { messageId } : {}),
-    };
-    if (!this.pendingUserMessage.messageId && messageId) {
-      this.pendingUserMessage.messageId = messageId;
-    }
-    this.pendingUserMessage.text += chunkText;
+    const events = shouldFlushACPUserMessage(this.pendingUserMessage, messageId)
+      ? this.flushPendingUserMessage()
+      : [];
+    this.pendingUserMessage ??= { text: "", chunks: [] };
+    appendACPUserMessageChunk(this.pendingUserMessage, update.content, chunkText, messageId);
     return events;
   }
 
@@ -3670,13 +4397,18 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       return [];
     }
     this.pendingUserMessage = null;
-    return [
-      this.wrapTimeline({
-        type: "user_message",
-        text: pending.text,
-        ...(pending.messageId ? { messageId: pending.messageId } : {}),
-      }),
-    ];
+    const events: AgentStreamEvent[] = [];
+    for (const { text, messageId, rolePrefix } of readACPUserMessages(pending, this.rolePrefixes)) {
+      if (rolePrefix && this.replayingHistory) {
+        this.replayedRoleFingerprint = rolePrefix.fingerprint;
+        this.rememberRolePrefix(rolePrefix);
+      }
+      if (rolePrefix && !text.trim()) continue;
+      events.push(
+        this.wrapTimeline({ type: "user_message", text, ...(messageId ? { messageId } : {}) }),
+      );
+    }
+    return events;
   }
 
   private handleToolCallUpdate(
@@ -3935,6 +4667,8 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       (pending) => event.type !== "turn_completed" || pending.turnId === event.turnId,
     );
     this.activeForegroundTurnId = null;
+    this.pendingRolePrompt = null;
+    this.roleEchoTurnId = null;
     this.fallbackAssistantMessageId = null;
     if (this.submittedUserMessageTurnId === event.turnId) {
       this.submittedUserMessageTurnId = null;

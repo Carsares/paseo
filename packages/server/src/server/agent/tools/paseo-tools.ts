@@ -3604,10 +3604,11 @@ function createToolCatalog(
       ? (parseAgentMessages(rootPrompt)?.find(({ source }) => source === null)?.text ?? rootPrompt)
       : undefined;
     const localServer = options.serverId ?? "self";
-    const admission: TaskDispatchAdmission = {};
+    const admission: TaskDispatchAdmission = { taskId: input.taskId };
     const checkCaller = agentManager.taskDispatchCaller(callerAgentId!, workspaceId);
     let resetEpoch: number | undefined;
     let capture: ReturnType<AgentManager["captureTaskBinding"]> | undefined;
+    let confirmedLabelsWrite: Promise<string | undefined> | undefined;
 
     function rememberTaskHandoff(agentId: string) {
       if (!admission.messageId) return;
@@ -3645,6 +3646,15 @@ function createToolCatalog(
       run<T>(operation: () => T, messageId?: string) {
         admission.messageId = messageId;
         return runWithTaskDispatchAdmission(admission, operation);
+      },
+      async runQueued(operation: () => Promise<string>) {
+        try {
+          return await this.run(operation);
+        } catch (error) {
+          const messageId = this.acceptedMessageId();
+          if (messageId) return messageId;
+          throw error;
+        }
       },
       prepareRecipient(agentId: string) {
         admission.beforeProviderDispatch = () => this.labelTarget(agentId);
@@ -3696,6 +3706,23 @@ function createToolCatalog(
         // A replacement checks its handoff before canceling, then again before its new
         // provider turn. Keep the old turn's labels until that turn actually ends.
         if (!target || target.activeForegroundTurnId || target.activeTurnId) return;
+        const labels = {
+          [TASK_ID_LABEL]: input.taskId,
+          [TOPIC_ROOT_MESSAGE_ID_LABEL]: rootMessageId ?? "",
+        };
+        if (target.session?.capabilities.supportsTaskPromptConfirmation) {
+          admission.onPromptConfirmed = () => {
+            confirmedLabelsWrite = agentManager.setLabels(agentId, labels).then(
+              () => undefined,
+              (err: unknown) => {
+                childLogger.warn({ err, agentId }, "Failed to save confirmed task labels");
+                return "The task was confirmed, but its agent labels could not be saved.";
+              },
+            );
+          };
+          rememberTaskHandoff(agentId);
+          return;
+        }
         if (
           target.labels?.[TASK_ID_LABEL] === input.taskId &&
           (target.labels?.[TOPIC_ROOT_MESSAGE_ID_LABEL] ?? "") === (rootMessageId ?? "")
@@ -3703,16 +3730,19 @@ function createToolCatalog(
           rememberTaskHandoff(agentId);
           return;
         }
-        await agentManager.setLabels(agentId, {
-          [TASK_ID_LABEL]: input.taskId,
-          [TOPIC_ROOT_MESSAGE_ID_LABEL]: rootMessageId ?? "",
-        });
+        await agentManager.setLabels(agentId, labels);
         admission.assertCurrent?.();
         rememberTaskHandoff(agentId);
       },
       close() {
         capture?.close();
         if (admission.messageId) pendingBindings.delete(admission.messageId);
+      },
+      acceptedMessageId() {
+        const { messageId } = admission;
+        if (messageId && capture?.events(messageId).some(({ kind }) => kind === "dispatched"))
+          return messageId;
+        return undefined;
       },
       async record(
         agentId: string,
@@ -3721,6 +3751,7 @@ function createToolCatalog(
         replacesMessageId?: string,
       ) {
         try {
+          const labelError = await confirmedLabelsWrite;
           return await withTaskLedger(workspaceId, async (ledger, id) => {
             // Once accepted, an archive is a historical observation, not a new dispatch.
             const { callerId, live, stored } = await readTarget(agentId);
@@ -3792,7 +3823,7 @@ function createToolCatalog(
                 };
               }
             }
-            return { taskId: task.taskId };
+            return { taskId: task.taskId, ...(labelError && { taskBindingError: labelError }) };
           });
         } catch (error) {
           // The dispatch already succeeded. Keep its acknowledgement and report the write separately.
@@ -5468,7 +5499,7 @@ function createToolCatalog(
           "Create a subagent in your current workspace on this host. ",
           "Create an agent. Omit workspaceId to create a new local workspace on this host. ",
         ) +
-        "Provide profileId from list_profiles or provider/model, and an initial prompt. Reuse an existing resident specialist with send_agent_prompt. For a different provider, use inspect_provider to choose a supported mode.",
+        "Provide profileId from list_profiles or provider/model, and an initial prompt. Reuse an existing resident specialist with send_agent_prompt. For a different provider, use inspect_provider to choose a supported mode. Task binding with an Agent Client Protocol (ACP) provider requires a session that negotiates early prompt confirmation.",
       inputSchema: createAgentInputSchema,
       outputSchema: {
         agentId: z.string(),
@@ -5554,6 +5585,7 @@ function createToolCatalog(
               workspaceId: taskBinding?.workspaceId ?? resolvedArgs.workspaceId,
               labels: parsedArgs.labels,
               promptFailure: taskBinding ? "return-error" : "throw",
+              requireTaskPromptConfirmation: taskBinding ? true : undefined,
               validateInitialPromptDispatch:
                 taskBinding || activePeerTurn || (delegationScope && agentManager.topicDelegations)
                   ? async (createdAgentId) => {
@@ -5623,14 +5655,15 @@ function createToolCatalog(
         }
         let recordedBinding;
         if (taskBinding && bindingMessageId) {
-          recordedBinding = creation.initialPromptStarted
-            ? await taskBinding.record(creation.snapshot.id, bindingMessageId, true)
-            : {
-                taskBindingError:
-                  creation.initialPromptError instanceof Error
-                    ? creation.initialPromptError.message
-                    : "The initial prompt did not start.",
-              };
+          recordedBinding =
+            creation.initialPromptStarted || taskBinding.acceptedMessageId()
+              ? await taskBinding.record(creation.snapshot.id, bindingMessageId, true)
+              : {
+                  taskBindingError:
+                    creation.initialPromptError instanceof Error
+                      ? creation.initialPromptError.message
+                      : "The initial prompt did not start.",
+                };
         }
         return { ...creation, bindingResult: recordedBinding };
       })().finally(() => taskBinding?.close());
@@ -6501,7 +6534,7 @@ function createToolCatalog(
       );
     let messageId: string;
     try {
-      messageId = await (taskBinding ? taskBinding.run(enqueue) : enqueue());
+      messageId = await (taskBinding ? taskBinding.runQueued(enqueue) : enqueue());
     } catch (error) {
       if (stagedPeerChild) {
         return await stagedPeerChild.rollbackOnEnqueueFailure(error);
@@ -6544,7 +6577,7 @@ function createToolCatalog(
       title: "Send agent prompt",
       description:
         scope === "agent"
-          ? "Send a message to another agent. The response returns at once. Its guidance says whether the message waits for the running turn to end, joins it, or interrupts it, and how to deliver a waiting message now. Leave activeTurnBehavior out unless the message cannot wait. The recipient reads your messages in the order you sent them. Stop holds messages that have not reached the provider until the next prompt. Completion reports include the target’s last response by default. Paseo supplies caller identity."
+          ? "Send a message to another agent. The response returns at once unless taskBinding requests provider confirmation. Its guidance says whether the message waits for the running turn to end, joins it, or interrupts it. Leave activeTurnBehavior out unless the message cannot wait. The recipient reads your messages in the order you sent them. Stop holds messages that have not reached the provider until the next prompt. Completion reports include the target’s last response by default. Paseo supplies caller identity. ACP task binding requires an open session that negotiated early confirmation for a fresh prompt."
           : "Send a prompt to an agent. A running turn is interrupted unless activeTurnBehavior is steer.",
       inputSchema: sendAgentPromptInputSchema,
       outputSchema: {

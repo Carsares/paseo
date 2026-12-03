@@ -28,6 +28,8 @@ import {
 } from "../finish-subscriptions/index.js";
 import { TASK_ID_LABEL, TOPIC_ROOT_MESSAGE_ID_LABEL } from "../hierarchy-policy.js";
 import { createAgentMcpServer } from "../mcp-server.js";
+import { taskEvent } from "../task-ledger/events.js";
+import { WorkspaceTaskLedgerStore } from "../task-ledger/index.js";
 import { createPaseoToolCatalog } from "./paseo-tools.js";
 import { TopicDelegationStore } from "./topic-delegation.js";
 import { PaseoToolInputError } from "./types.js";
@@ -487,6 +489,44 @@ describe("create_agent orchestration playbooks", () => {
         },
       );
 
+      // The inherited topic predates this follow-up. Give the original assignment
+      // a durable receipt, independently of the ordinary message queued below.
+      const taskLedger = new WorkspaceTaskLedgerStore(workdir);
+      const originalReceipt = { messageId: "payment-assignment", runToken: "payment-run" };
+      const originalDispatch = {
+        workspaceId: "ws-playbook",
+        mainAgentId: main.id,
+        agentId: nonResidentLead.id,
+        serverId: "self",
+        messageId: originalReceipt.messageId,
+        rootMessageId: "root-payment",
+        rootPromptText: "Refactor payments",
+        taskId: "task-payment",
+        turnId: "payment-turn",
+      };
+      const delegations = agentManager.topicDelegations!;
+      await delegations.admit(originalDispatch);
+      await delegations.associateRun(originalDispatch, originalReceipt.runToken);
+      await delegations.start(originalDispatch);
+      await delegations.finish(originalDispatch, "ended");
+      await taskLedger.upsert(
+        originalDispatch.workspaceId,
+        {
+          taskId: originalDispatch.taskId,
+          title: "Payment refactor",
+          rootMessageId: originalDispatch.rootMessageId,
+          leadAgentId: nonResidentLead.id,
+          participants: [{ agentId: nonResidentLead.id, boundBy: main.id }],
+        },
+        [taskEvent(nonResidentLead.id, "dispatched", 0, "running", originalReceipt.messageId)],
+        {
+          messageId: originalReceipt.messageId,
+          agentId: nonResidentLead.id,
+          mainAgentId: main.id,
+          expectedTaskCreatedAt: null,
+        },
+      );
+
       const queuedMessages: Array<{
         agentId: string;
         messageId: string;
@@ -581,7 +621,7 @@ describe("create_agent orchestration playbooks", () => {
           .topicDelegation?.taskId,
       ).toBeUndefined();
 
-      // Simulate the non-resident child executing that follow-up turn and reporting back.
+      // Simulate executing the ordinary follow-up while the original assignment can still report.
       const leadDispatchId = queuedMessages[0]!.messageId;
       await agentManager.topicDelegations?.submitting({
         workspaceId: "ws-playbook",
@@ -611,11 +651,23 @@ describe("create_agent orchestration playbooks", () => {
         finishSubscriptions: () => finishSubscriptions,
         providerSnapshotManager: createProviderSnapshotManagerStub().manager,
         workspaceRegistry,
+        taskLedger,
         logger,
       });
+      const followupReceipt = agentManager.captureDelegationReport(nonResidentLead.id);
+      expect(followupReceipt).toMatchObject({ messageId: leadDispatchId });
+      await expect(
+        leadCatalog.executeTool("report_to_parent", {
+          status: "completed",
+          summary: "Use the ordinary follow-up as a task receipt",
+          dispatch: followupReceipt,
+        }),
+      ).rejects.toThrow("assignment receipt could not be verified");
+      expect(dispatchedReports).toEqual([]);
       const reportResult = await leadCatalog.executeTool("report_to_parent", {
         status: "completed",
         summary: "Payment refactor is 80% complete",
+        dispatch: originalReceipt,
       });
       expect(reportResult.isError).toBeFalsy();
       expect(dispatchedReports).toContainEqual({

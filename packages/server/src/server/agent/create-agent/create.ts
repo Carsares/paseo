@@ -138,6 +138,7 @@ export interface CreateAgentFromMcpInput {
   unattended?: boolean;
   promptFailure?: CreateAgentPromptFailureMode;
   validateInitialPromptDispatch?: (agentId: string) => Promise<void>;
+  requireTaskPromptConfirmation?: true;
   initialPromptMessageId?: string;
   notifyOnFinish?: boolean;
   parentReporting?: "auto" | "explicit";
@@ -441,6 +442,7 @@ async function createMcpResident(
     expectedWorkspaceId,
     provider: resolved.config.provider,
     config: resolved.config,
+    requireTaskPromptConfirmation: resolved.createOptions.requireTaskPromptConfirmation,
   });
   if (!created) {
     throw new Error(
@@ -649,6 +651,7 @@ async function resolveMcpCreateAgent(
       owner: input.owner,
       background: inheritAgentBackground(input.background, parentAgent),
       env: input.env,
+      ...(input.requireTaskPromptConfirmation && { requireTaskPromptConfirmation: true }),
     },
     prompt: trimmedPrompt ? trimmedPrompt : undefined,
     runOptions: input.initialPromptMessageId
