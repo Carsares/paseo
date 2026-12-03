@@ -864,9 +864,16 @@ function isConfirmedOff(
   status: ReturnType<typeof workspaceStatus>,
   error: AutopilotError | undefined,
 ) {
+  if (!snapshot) return false;
+  const { state } = snapshot;
+  const unsupportedAndOff =
+    status === "unsupported" &&
+    state?.unavailableReason === "main_control_unsupported" &&
+    state.status === "off" &&
+    state.pauseReason === undefined &&
+    !snapshot.stopErrors.size;
   return (
-    snapshot &&
-    status === "off" &&
+    (status === "off" || unsupportedAndOff) &&
     snapshot.writable &&
     snapshot.stopKeysCurrent &&
     !snapshot.stopKeys.length &&

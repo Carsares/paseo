@@ -32,6 +32,12 @@ const off: MainControlAutopilotState = {
 };
 const active: MainControlAutopilotState = { ...off, status: "active" };
 const paused: MainControlAutopilotState = { ...off, status: "paused", pauseReason: "manual_pause" };
+const unsupported: MainControlAutopilotState = {
+  ...off,
+  supported: false,
+  unavailableReason: "main_control_unsupported",
+};
+const unsupportedNotice = "Automatic progression is unavailable for the current provider or mode.";
 const header = page.getByTestId("workspace-autopilot");
 
 let container: HTMLDivElement;
@@ -188,6 +194,66 @@ it("distinguishes loading, an older host, denied access, read-only off and confi
   await page.getByRole("menuitem", { name: "Automatic progression" }).click();
   await page.getByRole("checkbox", { name: "Workspace automatic progression" }).click();
   expect(host.update).toHaveBeenCalledExactlyOnceWith({ workspaceId, action: "enable" });
+});
+
+it("shows why automatic progression is unsupported in settings without an idle header badge", async () => {
+  const host = setup();
+  const read = Promise.withResolvers<MainControlAutopilotState>();
+  host.get.mockReturnValue(read.promise);
+  host.permissions(true, true);
+  host.paint();
+  await expect.element(header.getByText("Loading auto-progress…")).toBeVisible();
+  await act(async () => read.resolve(unsupported));
+  await expect.element(header).not.toBeInTheDocument();
+
+  await page.getByRole("button", { name: "Workspace options" }).click();
+  await page.getByRole("menuitem", { name: "Automatic progression" }).click();
+  await expect.element(page.getByText(unsupportedNotice)).toBeVisible();
+  await expect
+    .element(page.getByRole("checkbox", { name: "Workspace automatic progression" }))
+    .not.toBeInTheDocument();
+});
+
+it.each([
+  { status: "active", topicStopKeys: [], message: unsupportedNotice },
+  { status: "paused", pauseReason: "manual_pause", message: unsupportedNotice },
+  { status: "paused", pausePending: true, message: "Pausing…" },
+  { status: "paused", pauseReason: "redline_gate", message: "Waiting for authorization" },
+  { status: "off", topicStopKeys: ["task:one"], message: unsupportedNotice },
+  { status: "off", topicStopKeys: undefined, message: unsupportedNotice },
+] satisfies Array<Partial<MainControlAutopilotState> & { message: string }>)(
+  "keeps the header when support is lost with $message ($status)",
+  async (scenario) => {
+    const host = setup();
+    host.get.mockResolvedValue(active);
+    host.permissions(true, true);
+    host.paint();
+    await expect.element(header.getByText("Workspace auto-progress on")).toBeVisible();
+
+    const { message, ...state } = scenario;
+    host.push({ ...unsupported, ...state });
+    await expect.element(header.getByText(message)).toBeVisible();
+  },
+);
+
+it("keeps the unsupported warning after a failed enable and shows disconnection separately", async () => {
+  const host = setup();
+  host.update.mockImplementationOnce(async () => {
+    host.get.mockResolvedValue(unsupported);
+    throw new MainControlAutopilotRequestError("No supported mode", "main_control_unsupported");
+  });
+  host.permissions(true, true);
+  host.paint();
+  await page.getByRole("button", { name: "Workspace options" }).click();
+  await page.getByRole("menuitem", { name: "Automatic progression" }).click();
+  await page.getByRole("checkbox", { name: "Workspace automatic progression" }).click();
+  await expect.element(header.getByText(unsupportedNotice)).toBeVisible();
+  expect(host.update).toHaveBeenCalledExactlyOnceWith({ workspaceId, action: "enable" });
+
+  host.host({ connectionStatus: "offline" });
+  await expect
+    .element(header.getByText("Connect to the host to manage auto-progress."))
+    .toBeVisible();
 });
 
 it("requires an explicit empty list and ignores an older list after an event without list data", async () => {
