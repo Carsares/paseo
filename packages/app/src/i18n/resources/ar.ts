@@ -418,12 +418,6 @@ export const ar: TranslationResources = {
     newReplies_one: "{{count}} رد جديد",
     newReplies_other: "{{count}} ردود جديدة",
     historyLoadFailed: "تعذر تحميل سجل الوكيل",
-    inbox: {
-      pending: "{{count}} من التقارير المعلقة",
-      flush: "تلخيص الآن",
-      flushing: "جارٍ التلخيص…",
-      failed: "تعذر تلخيص التقارير. أعد المحاولة.",
-    },
     source: {
       status: {
         message: "رسالة",

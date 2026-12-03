@@ -392,12 +392,6 @@ export const en = {
     newReplies_one: "{{count}} new reply",
     newReplies_other: "{{count}} new replies",
     historyLoadFailed: "Couldn't load agent history",
-    inbox: {
-      pending: "{{count}} pending reports",
-      flush: "Summarize now",
-      flushing: "Summarizing…",
-      failed: "Couldn't summarize reports. Retry.",
-    },
     source: {
       status: {
         message: "Message",

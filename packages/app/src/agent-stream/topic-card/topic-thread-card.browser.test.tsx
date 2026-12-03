@@ -185,7 +185,6 @@ const browserCardProps = {
   isPaneFocused: true,
   onAutoMarkRead: vi.fn(),
   onMarkTopicMode: vi.fn(),
-  onFlushTopicInbox: vi.fn(),
   onOpenAgentBeside: vi.fn(),
   onSubmitDesktopReply: vi.fn(() => true),
   onActivateCompactReply: vi.fn(),
@@ -1338,12 +1337,11 @@ it.each([undefined, "read_only"] as const)(
     await expect.element(editor).toHaveValue("Draft during invalidation");
     await expect.element(sendButton).toBeEnabled();
     await editor.fill("Keep this recipient's draft");
-    const flush = view.getByTestId("topic-flush-inbox-task:T-100");
+    expect(view.queryByTestId("topic-flush-inbox-task:T-100")).toBeNull();
     const complete = view.getByTestId("topic-linked-todo-toggle-reconnect-todo");
     expect(view.getByRole("button", { name: "Check reconnect" })).toBeTruthy();
     const send = view.getByTestId("topic-inline-reply-send-task:T-100");
     browserCardProps.onSubmitDesktopReply.mockClear();
-    browserCardProps.onFlushTopicInbox.mockClear();
     browserCardProps.onToggleTodoStatus.mockClear();
 
     const changeReadableAccess = (access: "read_only" | "write", revision: number) =>
@@ -1359,12 +1357,10 @@ it.each([undefined, "read_only"] as const)(
     await act(async () => {
       changeReadableAccess("read_only", 5);
       // The previous handlers may still be mounted until React commits the update.
-      flush.click();
       complete.click();
       send.click();
     });
     expectReadOnlyCard();
-    expect(browserCardProps.onFlushTopicInbox).not.toHaveBeenCalled();
     expect(browserCardProps.onToggleTodoStatus).not.toHaveBeenCalled();
     expect(browserCardProps.onSubmitDesktopReply).not.toHaveBeenCalled();
     expect(view.queryByTestId("permission-request-accept")).toBeNull();
@@ -1521,13 +1517,12 @@ it.each(["timeline", "topic"] as const)(
   },
 );
 
-it("renders user prompt first, collapses process steps behind useDisclosureHold, and triggers split-open & flush", async () => {
+it("renders user prompt first, collapses process steps behind useDisclosureHold, and triggers split-open without manual flush", async () => {
   const holdRow = vi.fn((_rowId: string, apply: () => void) => apply());
   const viewportRef = createViewportRef(holdRow);
   const onAutoMarkRead = vi.fn();
   const onMarkTopicMode = vi.fn();
   const onOpenAgentBeside = vi.fn();
-  const onFlushTopicInbox = vi.fn();
   const onSubmitDesktopReply = vi.fn(() => true);
   const onActivateCompactReply = vi.fn();
   const onConvertToTodo = vi.fn();
@@ -1590,7 +1585,6 @@ it("renders user prompt first, collapses process steps behind useDisclosureHold,
               isVisibleInViewport={true}
               onAutoMarkRead={onAutoMarkRead}
               onMarkTopicMode={onMarkTopicMode}
-              onFlushTopicInbox={onFlushTopicInbox}
               onOpenAgentBeside={onOpenAgentBeside}
               onSubmitDesktopReply={onSubmitDesktopReply}
               onActivateCompactReply={onActivateCompactReply}
@@ -1658,11 +1652,9 @@ it("renders user prompt first, collapses process steps behind useDisclosureHold,
     expect.objectContaining({ targetAgentId: "lead-ws" }),
   );
 
-  // In-card pending inbox flush button triggers scoped flush
-  act(() => {
-    view.getByTestId("topic-flush-inbox-task:T-100").click();
-  });
-  expect(onFlushTopicInbox).toHaveBeenCalledWith(topic);
+  // Pending inbox status stays visible without a manual flush button
+  expect(view.getByTestId("topic-pending-inbox-task:T-100")).toBeTruthy();
+  expect(view.queryByTestId("topic-flush-inbox-task:T-100")).toBeNull();
 });
 
 function makeConflictDecisionTopic(): TopicUnit {
@@ -1803,7 +1795,6 @@ it("renders conflict banner and omits retired blocking decision slot in browser 
             onJumpToPeerTopic={onJumpToPeerTopic}
             onAutoMarkRead={vi.fn()}
             onMarkTopicMode={vi.fn()}
-            onFlushTopicInbox={vi.fn()}
             onOpenAgentBeside={vi.fn()}
             onSubmitDesktopReply={vi.fn(() => true)}
             onActivateCompactReply={vi.fn()}
@@ -1874,7 +1865,6 @@ it("locks the wide reply recipient during send and retains attachments only on f
             isPaneFocused={false}
             onAutoMarkRead={vi.fn()}
             onMarkTopicMode={vi.fn()}
-            onFlushTopicInbox={vi.fn()}
             onOpenAgentBeside={vi.fn()}
             onSubmitDesktopReply={onSubmitDesktopReply}
             onActivateCompactReply={vi.fn()}

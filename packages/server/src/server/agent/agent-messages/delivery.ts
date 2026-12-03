@@ -7,9 +7,7 @@ import {
   AgentRequestOutcomeUnknownError,
   type QueueHandoff,
 } from "../../message-receipts/index.js";
-import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
 
-type InboxSummary = NonNullable<AgentSnapshotPayload["pendingSubagentInbox"]>;
 type ChildSource = Extract<AgentPromptSource, { kind: "agent-message" | "agent-notification" }>;
 
 function isChildSource(source: AgentPromptSource): source is ChildSource {
@@ -50,8 +48,6 @@ import { describeAgentMessage, type AgentMessageBehavior } from "./guidance.js";
 const QUIET_MS = 2000;
 /** Steady arrivals cannot keep a quiet window open longer than this. */
 const MAX_COLLECTING_MS = 10_000;
-/** Held subagent inbox reports auto-release no later than this after the first arrival. */
-export const MAX_SUBAGENT_INBOX_WAIT_MS = 30_000;
 
 interface Message {
   recipientId: string;
@@ -64,6 +60,7 @@ interface Message {
   autopilotWorkspaceId?: string;
   /** A pause or archive retired this report's automatic wake. */
   autopilotWakeExpired?: () => boolean;
+  /** Classifies notifications that must start a separate idle-only report turn. */
   subagentInbox?: "ordinary" | "urgent";
   validateDispatch?: () => Promise<void>;
   beforeProviderDispatch?: () => Promise<void>;
@@ -131,6 +128,8 @@ interface Inbox {
   /** The quiet window while collecting, the busy retry while waiting. */
   cancelTimer(): void;
   cancelCap(): void;
+  /** A report at the front of the queue can advance before the quiet window closes. */
+  reportScheduled?: boolean;
   /** A polling queue step is already in line behind the recipient's current operation. */
   advancing: boolean;
   /** A queue step reserved before the queue was held again is void. */
@@ -185,6 +184,7 @@ export interface InterruptedBackgroundBatch {
     | "allowAutopilotWake"
     | "autopilotWorkspaceId"
     | "autopilotWakeExpired"
+    | "subagentInbox"
     | "validateDispatch"
     | "beforeProviderDispatch"
     | "prompt"
@@ -210,10 +210,8 @@ interface ParentNotificationAddress {
   serverId?: string;
 }
 interface Dependencies {
-  shouldHoldInbox?(recipientId: string, source?: ChildSource): boolean;
   /** When true for a recipient, human direct prompts never carry sourced messages as riders. */
   isolateDirectPrompts?(recipientId: string): boolean;
-  onInboxChange?(recipientId: string): void;
   classifyInbox?(recipientId: string, source: ChildSource): Promise<Message["subagentInbox"]>;
   /** Includes admitted starts and provider turns, including compaction. */
   isRunning?: (recipientId: string) => boolean;
@@ -221,9 +219,7 @@ interface Dependencies {
   canSteer?: (recipientId: string) => boolean;
   hasPendingPermission?: (recipientId: string) => boolean;
   /** Notify when recipient state changes; admission still checks whether it is idle. */
-  subscribe?: (
-    listener: (recipientId: string, releaseInboxForRecipient?: boolean) => void,
-  ) => () => void;
+  subscribe?: (listener: (recipientId: string) => void) => () => void;
   unavailableHeldRecipient?: (recipientId: string) => Promise<string | undefined>;
   /** Notify before a recipient's turn is stopped with no prompt replacing it. */
   onStop?: (listener: (recipientId: string) => void) => () => void;
@@ -263,9 +259,6 @@ export interface AgentMessageDelivery {
    * releases at once, with everything queued before it.
    */
   enqueue(message: Message): Receipt;
-  getInbox?(recipientId: string): InboxSummary | undefined;
-  flushInbox?(recipientId: string, taskId?: string): void;
-  refreshInbox?(releaseLegacyRecipientId?: string): void;
   withdrawInboxReport?(recipientId: string, messageId: string, sender?: ChildSource): void;
   classifyInbox?: Dependencies["classifyInbox"];
   observeRemoteChild?(
@@ -320,11 +313,13 @@ const isRunnable = (message: Admitted): boolean =>
   isQueued(message) && !message.waitingForPeerRecipient && (message.allowAutopilotWake?.() ?? true);
 const isWithdrawn = (message: Admitted): boolean => message.state === "withdrawn";
 const isUrgent = (message: Admitted): boolean => isQueued(message) && message.urgency !== null;
+const isChildReport = (message: Message): boolean =>
+  Boolean(message.subagentInbox) || message.childReported === true;
 const isOfferable = (message: Admitted): boolean =>
   isRunnable(message) &&
   !message.outOfBandDeclined &&
   message.sessionMode === undefined &&
-  !message.subagentInbox &&
+  !isChildReport(message) &&
   !message.beforeProviderDispatch &&
   !hasMandatoryPeerDispatchMarker(message.prompt);
 
@@ -396,8 +391,8 @@ function modeGroups(messages: Admitted[]): Admitted[][] {
         message.taskAdmission ||
         group[0]!.beforeProviderDispatch ||
         message.beforeProviderDispatch ||
-        Boolean(group[0]!.subagentInbox) !== Boolean(message.subagentInbox) ||
-        (!message.subagentInbox && (group[0]!.validateDispatch || message.validateDispatch)))
+        isChildReport(group[0]!) !== isChildReport(message) ||
+        (!isChildReport(message) && (group[0]!.validateDispatch || message.validateDispatch)))
     ) {
       groups.push(group);
       group = [];
@@ -419,11 +414,11 @@ function modeGroups(messages: Admitted[]): Admitted[][] {
  * that carries it, so agent messages, a person's prompts, and Stop all decide over the same list.
  */
 export function createAgentMessageDelivery(dependencies: Dependencies): AgentMessageDelivery & {
-  /** Explicit reports still buffered or awaiting provider admission for the recipient's task. */
+  /** Explicit reports still awaiting provider admission for the recipient's task. */
   refreshAutopilotWakeups(): void;
   expireWorkspaceAutopilotReports(workspaceId: string): void;
   hasPendingTaskReport(recipientId: string, taskId: string, excludeMessageId?: string): boolean;
-  /** Explicit untasked reports still buffered or awaiting admission for the recipient's msg:<root>. */
+  /** Explicit untasked reports still awaiting admission for the recipient's msg:<root>. */
   hasPendingTopicReport(
     recipientId: string,
     rootMessageId: string,
@@ -439,8 +434,6 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     });
   const inboxes = new Map<string, Inbox>();
   const releasing = new Map<string, Promise<void>>();
-  const parentInboxes = new Map<string, Admitted[]>();
-  const parentInboxCaps = new Map<string, Map<string | undefined, () => void>>();
   const activeBackgroundTurns = new Map<string, Admitted[]>();
   const backgroundDeliveryHolds = new Map<string, number>();
   const stopWrites = new Set<Promise<void>>();
@@ -454,33 +447,6 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
 
   const isBackgroundDeliveryHeld = (recipientId: string): boolean =>
     (backgroundDeliveryHolds.get(recipientId) ?? 0) > 0;
-
-  function inboxTaskId({ source }: Admitted): string | undefined {
-    return source.kind === "agent-message" ? source.taskId || undefined : undefined;
-  }
-
-  function syncParentInboxCaps(recipientId: string): void {
-    const pendingTasks = new Set(parentInboxes.get(recipientId)?.map(inboxTaskId));
-    const caps = parentInboxCaps.get(recipientId) ?? new Map();
-    for (const [taskId, cancel] of caps) {
-      if (!pendingTasks.has(taskId)) {
-        cancel();
-        caps.delete(taskId);
-      }
-    }
-    for (const taskId of pendingTasks) {
-      // A topic keeps its original deadline when another topic is flushed.
-      if (caps.has(taskId)) continue;
-      caps.set(
-        taskId,
-        schedule(MAX_SUBAGENT_INBOX_WAIT_MS, () => {
-          if (!closed) releaseInbox(recipientId, [], (message) => inboxTaskId(message) === taskId);
-        }),
-      );
-    }
-    if (caps.size) parentInboxCaps.set(recipientId, caps);
-    else parentInboxCaps.delete(recipientId);
-  }
 
   const isRunning = (recipientId: string): boolean =>
     Boolean(dependencies.isRunning?.(recipientId));
@@ -502,7 +468,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         } catch (error) {
           if (error instanceof QueuedAgentMessageWithdrawnError) {
             withdraw(message, error);
-          } else if (messages.length > 1 && message.subagentInbox) {
+          } else if (messages.length > 1 && isChildReport(message)) {
             // A failed source recheck must not discard the other reports.
             message.state = "withdrawn";
             message.dispatchFailure = { error };
@@ -785,12 +751,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     );
   }
 
-  function hasSubagentInboxBatch(messages: Admitted[]): boolean {
-    return messages.some((message) => Boolean(message.subagentInbox));
-  }
-
-  function isBatchIdleOnly(idleOnly: boolean, hasSubagentInbox: boolean): boolean {
-    return (idleOnly && !closed) || hasSubagentInbox;
+  function isBatchIdleOnly(idleOnly: boolean, hasChildReport: boolean): boolean {
+    return (idleOnly && !closed) || hasChildReport;
   }
 
   function failBatch(messages: Admitted[], error: unknown): void {
@@ -960,10 +922,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     if (
       message.taskAdmission ||
       message.validateDispatch ||
-      message.subagentInbox ||
+      isChildReport(message) ||
       message.beforeProviderDispatch ||
       message.sessionMode ||
-      message.childReported ||
       message.source.kind === "agent-notification"
     ) {
       return true;
@@ -1015,13 +976,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       if (!messages.length) return;
       const stateVersion = inbox.recipientStateVersion;
       await prepareDispatchAttempt(messages);
-      const hasSubagentInbox = hasSubagentInboxBatch(messages);
+      const hasChildReport = messages.some(isChildReport);
       const withdrawn = () =>
         stopped() || messages.some((message) => message.allowAutopilotWake?.() === false);
       const request = requestFor(
         recipientId,
         messages,
-        isBatchIdleOnly(idleOnly, hasSubagentInbox),
+        isBatchIdleOnly(idleOnly, hasChildReport),
         withdrawn,
       );
       let enteredProviderSubmission = false;
@@ -1057,7 +1018,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           continue;
         }
         if (await returnBlockedBatch(error, messages, request, inbox, stateVersion)) {
-          if (closed && !hasSubagentInbox && !request.turnAuthorization) continue;
+          if (closed && !hasChildReport && !request.turnAuthorization) continue;
           return;
         }
         failBatch(messages, error);
@@ -1145,14 +1106,20 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         return;
       }
     }
-    if (inbox.phase !== "waiting" || isBackgroundDeliveryHeld(recipientId)) return;
+    if (inbox.phase === "held" || isBackgroundDeliveryHeld(recipientId)) return;
     const running = (): boolean => inbox.phase === "waiting" && isRunning(recipientId);
     if (running()) await offerOutOfBand(recipientId, ahead, stopped, running);
     // Later mode groups stay queued for the turn ends that follow.
-    if (inbox.phase === "waiting" && !isBackgroundDeliveryHeld(recipientId)) {
+    if (!stopped() && !isBackgroundDeliveryHeld(recipientId)) {
       const first = modeGroups(ahead.filter(isRunnable))[0] ?? [];
+      const report = first[0];
+      if (inbox.phase !== "waiting" && (!report || !isChildReport(report))) return;
       if (!isRunning(recipientId) || (first.length && first.every(maySteerDuringDrain))) {
-        await deliver(recipientId, inbox, first, true, stopped);
+        try {
+          await deliver(recipientId, inbox, first, true, stopped);
+        } finally {
+          if (report && !isQueued(report)) scheduleReport(recipientId, inbox);
+        }
       }
     }
   }
@@ -1176,6 +1143,30 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     inbox.advancing = true;
     lineUp(recipientId, inbox, () => {
       inbox.advancing = false;
+    });
+  }
+
+  function hasReadyReport(inbox: Inbox): boolean {
+    const first = inbox.messages.find(isRunnable);
+    return first !== undefined && isChildReport(first);
+  }
+
+  function scheduleReport(recipientId: string, inbox: Inbox): void {
+    if (closed || inbox.reportScheduled || inbox.phase === "held" || !hasReadyReport(inbox)) return;
+    if (isRunning(recipientId)) return;
+    inbox.reportScheduled = true;
+    const stopped = watchForHold(inbox);
+    // Let reports queued in this event loop turn share a dispatch.
+    schedule(0, () => {
+      inbox.reportScheduled = false;
+      if (closed || inboxes.get(recipientId) !== inbox || !hasReadyReport(inbox)) return;
+      if (stopped()) {
+        scheduleReport(recipientId, inbox);
+      } else if (inbox.phase === "waiting") {
+        attempt(recipientId);
+      } else if (inbox.phase === "collecting" && !isRunning(recipientId)) {
+        nudge(recipientId, inbox);
+      }
     });
   }
 
@@ -1227,55 +1218,34 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       inbox.phase = "held";
       return;
     }
-    inbox.cancelTimer();
     if (item.urgency) {
       // A steer or an interrupt does not wait: it closes the window and takes the queue along. Its place
       // is reserved now, so a prompt admitted after it cannot take it away.
+      inbox.cancelTimer();
       inbox.cancelCap();
       inbox.phase = "waiting";
       lineUp(item.recipientId, inbox);
       return;
     }
+    const reopening = inbox.phase === "held";
+    const first = reopening ? inbox.messages.find(isRunnable) : undefined;
+    // Stop canceled the timers. Reopen an ordinary prefix through its normal quiet window.
+    if (isChildReport(item) && (!first || isChildReport(first))) {
+      if (reopening) inbox.phase = "waiting";
+      if (inbox.phase === "waiting" && isRunning(item.recipientId)) {
+        // An existing report already armed the retry. Later arrivals must not move it back.
+        if (reopening || inbox.messages.find(isRunnable) === item) attempt(item.recipientId);
+      } else {
+        scheduleReport(item.recipientId, inbox);
+      }
+      return;
+    }
+    inbox.cancelTimer();
     inbox.cancelTimer = schedule(QUIET_MS, () => attempt(item.recipientId));
     if (inbox.phase === "collecting") return;
     // A new window. It closes after a quiet spell, and no later than the cap.
     inbox.phase = "collecting";
     inbox.cancelCap = schedule(MAX_COLLECTING_MS, () => attempt(item.recipientId));
-  }
-
-  function releaseInbox(
-    recipientId: string,
-    arriving: Admitted[] = [],
-    matches: (message: Admitted) => boolean = () => true,
-  ): void {
-    const backlog = parentInboxes.get(recipientId);
-    const released: Admitted[] = [];
-    const remaining: Admitted[] = [];
-    for (const message of backlog ?? []) {
-      (matches(message) ? released : remaining).push(message);
-    }
-    if (remaining.length) parentInboxes.set(recipientId, remaining);
-    else parentInboxes.delete(recipientId);
-    syncParentInboxCaps(recipientId);
-    for (const message of [...released, ...arriving]) admit(message);
-    if (released.length) dependencies.onInboxChange?.(recipientId);
-  }
-
-  function refreshInbox(releaseLegacyRecipientId?: string): void {
-    if (closed || admissionPaused) return;
-    for (const [recipientId, backlog] of parentInboxes) {
-      const readyTasks = new Set<string | undefined>();
-      if (recipientId === releaseLegacyRecipientId) readyTasks.add(undefined);
-      for (const message of backlog) {
-        const taskId = inboxTaskId(message);
-        if (readyTasks.has(taskId)) continue;
-        const { source } = message;
-        if (isChildSource(source) && !dependencies.shouldHoldInbox?.(recipientId, source))
-          readyTasks.add(taskId);
-      }
-      if (readyTasks.size)
-        releaseInbox(recipientId, [], (message) => readyTasks.has(inboxTaskId(message)));
-    }
   }
 
   function join(queued: Admitted[], direct: DirectPrompt): JoinedPrompt {
@@ -1418,15 +1388,16 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     });
   }
 
-  const unsubscribe = dependencies.subscribe?.((recipientId, releaseInboxForRecipient) => {
+  const unsubscribe = dependencies.subscribe?.((recipientId) => {
     if (!isRunning(recipientId)) activeBackgroundTurns.delete(recipientId);
-    refreshInbox(releaseInboxForRecipient ? recipientId : undefined);
     const inbox = inboxes.get(recipientId);
     if (!inbox) return;
     rejectUnavailableHeldMessages(recipientId);
     inbox.recipientStateVersion++;
     for (const message of inbox.messages) message.waitingForPeerRecipient = false;
-    if (inbox.phase === "waiting" && !isRunning(recipientId)) attempt(recipientId);
+    if (isRunning(recipientId)) return;
+    if (inbox.phase === "waiting") attempt(recipientId);
+    else if (inbox.phase === "collecting" && hasReadyReport(inbox)) nudge(recipientId, inbox);
   });
   const unsubscribeStop = dependencies.onStop?.((recipientId) => {
     const observed = observedStops.get(recipientId);
@@ -1478,19 +1449,6 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     matches: (message: Admitted) => boolean,
     error: () => Error = () => new DOMException("Agent message withdrawn", "AbortError"),
   ): number {
-    const parent = parentInboxes.get(recipientId);
-    const removedParent = parent?.filter((message) => isQueued(message) && matches(message)) ?? [];
-    if (parent && removedParent.length) {
-      const remaining = parent.filter((message) => !removedParent.includes(message));
-      if (remaining.length) parentInboxes.set(recipientId, remaining);
-      else parentInboxes.delete(recipientId);
-      syncParentInboxCaps(recipientId);
-      for (const message of removedParent) {
-        message.state = "withdrawn";
-        message.reject(error());
-      }
-      dependencies.onInboxChange?.(recipientId);
-    }
     const withdrawn = (inboxes.get(recipientId)?.messages ?? []).filter(
       (message) => isQueued(message) && matches(message),
     );
@@ -1501,7 +1459,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     // Without the message that reopened it after a Stop, the queue is held again.
     const inbox = inboxes.get(recipientId);
     if (withdrawn.length && inbox?.messages.every((message) => message.held)) hold(inbox);
-    return withdrawn.length + removedParent.length;
+    if (withdrawn.length && inbox?.phase === "collecting") scheduleReport(recipientId, inbox);
+    return withdrawn.length;
   }
 
   async function drain(): Promise<void> {
@@ -1535,40 +1494,6 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   return {
     validateParentOwnership: dependencies.validateParentOwnership,
     classifyInbox: dependencies.classifyInbox,
-    getInbox: (recipientId) => {
-      const backlog = parentInboxes.get(recipientId);
-      if (!backlog) return undefined;
-      return {
-        count: backlog.length,
-        items: backlog.flatMap(({ source }) => {
-          if (!isChildSource(source)) return [];
-          return [
-            {
-              agentId: source.agentId,
-              serverId: source.serverId,
-              title: source.title,
-              event: source.kind === "agent-message" ? "message" : source.event,
-              ...(source.kind === "agent-message" && source.reportStatus
-                ? { reportStatus: source.reportStatus }
-                : {}),
-              ...(source.kind === "agent-message" && source.taskId
-                ? { taskId: source.taskId }
-                : {}),
-              ...(source.kind === "agent-message" && source.rootMessageId
-                ? { rootMessageId: source.rootMessageId }
-                : {}),
-            },
-          ];
-        }),
-      };
-    },
-    flushInbox: (recipientId, taskId) => {
-      if (closed || admissionPaused)
-        throw new AgentMessageAdmissionError("Agent message delivery is stopping");
-      if (taskId === undefined) releaseInbox(recipientId);
-      else releaseInbox(recipientId, [], (message) => inboxTaskId(message) === taskId);
-    },
-    refreshInbox,
     withdrawInboxReport: (recipientId, messageId, sender) => {
       withdrawPending(
         recipientId,
@@ -1604,6 +1529,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           allowAutopilotWake: message.allowAutopilotWake,
           autopilotWorkspaceId: message.autopilotWorkspaceId,
           autopilotWakeExpired: message.autopilotWakeExpired,
+          subagentInbox: message.subagentInbox,
           validateDispatch: message.validateDispatch,
           beforeProviderDispatch: message.beforeProviderDispatch,
           prompt: message.prompt,
@@ -1615,12 +1541,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     },
     requeueBackgroundBatch(batch) {
       if (closed || admissionPaused || !batch.messages.length) return 0;
-      const existingIds = new Set<string>([
-        ...(inboxes.get(batch.recipientId)?.messages.map((message) => message.receipt.messageId) ??
-          []),
-        ...(parentInboxes.get(batch.recipientId)?.map((message) => message.receipt.messageId) ??
-          []),
-      ]);
+      const existingIds = new Set(
+        inboxes.get(batch.recipientId)?.messages.map((message) => message.receipt.messageId),
+      );
       let requeued = 0;
       for (const message of batch.messages) {
         if (message.messageId && existingIds.has(message.messageId)) continue;
@@ -1633,6 +1556,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           allowAutopilotWake: message.allowAutopilotWake,
           autopilotWorkspaceId: message.autopilotWorkspaceId,
           autopilotWakeExpired: message.autopilotWakeExpired,
+          subagentInbox: message.subagentInbox,
           validateDispatch: message.validateDispatch,
           beforeProviderDispatch: message.beforeProviderDispatch,
           prompt: message.prompt,
@@ -1660,25 +1584,24 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         backgroundDeliveryHolds.delete(recipientId);
         if (closed) return;
         const inbox = inboxes.get(recipientId);
-        if (!inbox || inbox.phase !== "waiting" || !inbox.messages.some(isRunnable)) return;
-        if (!isRunning(recipientId)) attempt(recipientId);
-        else rest(recipientId);
+        if (!inbox || !inbox.messages.some(isRunnable)) return;
+        if (inbox.phase === "collecting") {
+          scheduleReport(recipientId, inbox);
+        } else if (inbox.phase === "waiting") {
+          if (!isRunning(recipientId)) attempt(recipientId);
+          else rest(recipientId);
+        }
       };
     },
     expireWorkspaceAutopilotReports(workspaceId) {
-      for (const recipientId of new Set([...parentInboxes.keys(), ...inboxes.keys()]))
-        expireAutopilotReports(recipientId, workspaceId);
+      for (const recipientId of inboxes.keys()) expireAutopilotReports(recipientId, workspaceId);
     },
     refreshAutopilotWakeups() {
-      for (const recipientId of new Set([...parentInboxes.keys(), ...inboxes.keys()]))
-        expireAutopilotReports(recipientId);
-      refreshInbox();
+      for (const recipientId of inboxes.keys()) expireAutopilotReports(recipientId);
       for (const [recipientId, inbox] of inboxes) {
-        if (
-          inbox.phase === "waiting" &&
-          inbox.messages.some((message) => message.allowAutopilotWake)
-        )
-          attempt(recipientId);
+        if (!inbox.messages.some((message) => message.allowAutopilotWake)) continue;
+        if (inbox.phase === "waiting") attempt(recipientId);
+        else if (inbox.phase === "collecting") scheduleReport(recipientId, inbox);
       }
     },
     hasPendingTaskReport(recipientId, taskId, excludeMessageId) {
@@ -1687,10 +1610,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         source.kind === "agent-message" &&
         source.taskId === taskId &&
         (childReported === true || source.reportStatus !== undefined);
-      return (
-        parentInboxes.get(recipientId)?.some(matches) === true ||
-        inboxes.get(recipientId)?.messages.some(matches) === true
-      );
+      return inboxes.get(recipientId)?.messages.some(matches) === true;
     },
     hasPendingTopicReport(recipientId, rootMessageId, excludeMessageId) {
       const matches = ({ source, childReported, receipt }: Admitted) =>
@@ -1699,18 +1619,14 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         !source.taskId &&
         source.rootMessageId === rootMessageId &&
         (childReported === true || source.reportStatus !== undefined);
-      return (
-        parentInboxes.get(recipientId)?.some(matches) === true ||
-        inboxes.get(recipientId)?.messages.some(matches) === true
-      );
+      return inboxes.get(recipientId)?.messages.some(matches) === true;
     },
     hasPending(recipientId) {
       const inbox = inboxes.get(recipientId);
       return (
-        parentInboxes.has(recipientId) ||
-        (inbox !== undefined &&
-          inbox.phase !== "held" &&
-          inbox.messages.some((message) => !message.waitingForPeerRecipient))
+        inbox !== undefined &&
+        inbox.phase !== "held" &&
+        inbox.messages.some((message) => !message.waitingForPeerRecipient)
       );
     },
     captureStopSince(recipientId) {
@@ -1782,21 +1698,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         outOfBandDeclined: false,
       };
       bindValidationLifecycle(item, combinedValidation);
-      if (
-        message.subagentInbox === "ordinary" &&
-        isChildSource(source) &&
-        dependencies.shouldHoldInbox?.(message.recipientId, source)
-      ) {
-        const existing = parentInboxes.get(message.recipientId);
-        const backlog = existing ?? [];
-        backlog.push(item);
-        parentInboxes.set(message.recipientId, backlog);
-        syncParentInboxCaps(message.recipientId);
-        dependencies.onInboxChange?.(message.recipientId);
-      } else if (message.subagentInbox) {
-        const taskId = inboxTaskId(item);
-        releaseInbox(message.recipientId, [item], (pending) => inboxTaskId(pending) === taskId);
-      } else admit(item);
+      admit(item);
       return receipt;
     },
     sendDirect<Result extends PromptDispatchResult>(
@@ -1848,13 +1750,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     },
     async waitForDispatch(recipientId, signal) {
       signal.throwIfAborted();
-      const waiting = Array.from(
-        [...(inboxes.get(recipientId)?.messages ?? []), ...(parentInboxes.get(recipientId) ?? [])],
-        (message) =>
-          waitForRunnableMessage(message).catch((error) => {
-            if (message.state !== "withdrawn") throw error;
-            return undefined;
-          }),
+      const waiting = Array.from(inboxes.get(recipientId)?.messages ?? [], (message) =>
+        waitForRunnableMessage(message).catch((error) => {
+          if (message.state !== "withdrawn") throw error;
+          return undefined;
+        }),
       );
       let unsubscribeCheckpoint: (() => void) | undefined;
       let onStopCheckpoint!: (agentId: string) => void;
@@ -1892,7 +1792,6 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         drained: drain(),
         release() {
           admissionPaused = false;
-          refreshInbox();
           for (const [recipientId, inbox] of inboxes) {
             for (const message of inbox.messages) message.drainSteerDeclined = false;
             rest(recipientId);
@@ -1918,24 +1817,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       const receipts: Promise<unknown>[] = [];
       const deferred =
         options?.deferWith ?? new AgentMessageAdmissionError("Inbox retained for restart");
-      for (const caps of parentInboxCaps.values()) {
-        for (const cancel of caps.values()) cancel();
-      }
-      parentInboxCaps.clear();
-      for (const backlog of parentInboxes.values())
-        for (const message of backlog) {
-          message.retainedForRestart = true;
-          message.state = "withdrawn";
-          message.reject(deferred);
-        }
-      parentInboxes.clear();
       for (const [recipientId, inbox] of inboxes) {
         inbox.cancelTimer();
         inbox.cancelCap();
         const retainHeld = (message: Admitted) =>
           Boolean(message.waitingForPeerRecipient) ||
           (inbox.phase === "held" && Boolean(message.handoff?.holdAfterStop)) ||
-          (Boolean(message.subagentInbox) && isRunning(recipientId));
+          (isChildReport(message) && isRunning(recipientId));
         const deferQueued = (matches: (message: Admitted) => boolean) => {
           for (const message of inbox.messages.filter(matches)) {
             if (!isQueued(message)) continue;

@@ -411,12 +411,6 @@ export const ko: TranslationResources = {
     newReplies_one: "새 답변 {{count}}개",
     newReplies_other: "새 답변 {{count}}개",
     historyLoadFailed: "에이전트 기록을 로드할 수 없습니다.",
-    inbox: {
-      pending: "대기 중인 보고서 {{count}}개",
-      flush: "지금 요약",
-      flushing: "요약 중…",
-      failed: "보고서를 요약할 수 없습니다. 다시 시도하세요.",
-    },
     source: {
       status: {
         message: "메시지",

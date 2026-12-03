@@ -1,5 +1,4 @@
 import {
-  getOpenAgentTabLabel,
   getResidentRoleFromLabels,
   hasResidentInboxBypass,
   PARENT_AGENT_ID_LABEL,
@@ -14,12 +13,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { createTestLogger } from "../test-utils/test-logger.js";
-import type { AgentManager } from "./agent/agent-manager.js";
-import { REMOTE_HIERARCHY_DEPTH_LABEL, TASK_ID_LABEL } from "./agent/hierarchy-policy.js";
+import { REMOTE_HIERARCHY_DEPTH_LABEL } from "./agent/hierarchy-policy.js";
 import { createJsonFinishSubscriptionStore } from "./agent/finish-subscriptions/internal/json-store.js";
 import { MessageReceipts } from "./message-receipts/index.js";
 import { DaemonClient, createTestPaseoDaemon } from "./test-utils/index.js";
 import { createTestAgentClients } from "./test-utils/fake-agent-client.js";
+import { VoiceAssistantWebSocketServer } from "./websocket-server.js";
 import { FileBackedWorkspaceRegistry } from "./workspace-registry.js";
 
 test("explicit MCP children wake their direct parent once for an error or approval", async () => {
@@ -218,80 +217,164 @@ test("replays a persisted exceptional report after restart without waking its pa
   }
 }, 30_000);
 
-test("a busy child only holds reports for its own task in the parent inbox", async () => {
-  const release = Promise.withResolvers<void>();
-  const started = Promise.withResolvers<void>();
+test("legacy Main Control receives a queued finish when it settles while a sibling is still running", async () => {
+  const releaseChild = Promise.withResolvers<void>();
+  const releaseParent = Promise.withResolvers<void>();
+  const heldTurns = new Set<string>();
   const handle = await createTestPaseoDaemon({
     agentClients: createTestAgentClients({
       async beforeTurnComplete(prompt) {
-        if (prompt !== "Hold task A") return;
-        started.resolve();
-        await release.promise;
+        const text = JSON.stringify(prompt);
+        if (text.includes("Hold child")) {
+          heldTurns.add("child");
+          await releaseChild.promise;
+        } else if (text.includes("Hold Main Control")) {
+          heldTurns.add("parent");
+          await releaseParent.promise;
+        }
       },
     }),
   });
   const client = new DaemonClient({ url: `ws://127.0.0.1:${handle.port}/ws` });
-  const tools: Client[] = [];
   try {
     await client.connect();
+    expect(client.getLastServerInfoMessage()?.features?.subagentInbox).toBe(true);
     const { agentManager, agentStorage } = handle.daemon;
     const config = { provider: "codex" as const, cwd: handle.staticDir };
     const parent = await client.createAgent(config);
     const workspaceId = (await agentStorage.get(parent.id))!.workspaceId;
     await agentManager.setAgentMainControl(parent.id, true);
-    const createChild = (taskId?: string) =>
+    const createChild = (parentReporting: "explicit" | "auto") =>
       agentManager.createAgent(config, undefined, {
         workspaceId,
         labels: {
           [PARENT_AGENT_ID_LABEL]: parent.id,
-          [PARENT_REPORTING_LABEL]: "explicit",
-          ...(taskId ? { [TASK_ID_LABEL]: taskId } : {}),
+          [PARENT_REPORTING_LABEL]: parentReporting,
         },
       });
-    const busy = await createChild("task-a");
-    await client.sendMessage(busy.id, "Hold task A");
-    await started.promise;
-    const report = async (taskId: string | undefined, summary: string) => {
-      const child = await createChild(taskId);
-      const tool = new Client({ name: child.id, version: "1" });
-      tools.push(tool);
-      await tool.connect(
-        new StreamableHTTPClientTransport(
-          new URL(`http://127.0.0.1:${handle.port}/mcp/agents?callerAgentId=${child.id}`),
-        ),
-      );
-      const result = await tool.callTool({
-        name: "report_to_parent",
-        arguments: { status: "completed", summary },
-      });
-      expect(result.isError, JSON.stringify(result)).not.toBe(true);
-      return child.id;
-    };
-    const inbox = async () => (await client.fetchAgent(parent.id))?.agent.pendingSubagentInbox;
-    const fromA = await report("task-a", "Held result for A");
+    const busy = await createChild("explicit");
+    const reporter = await createChild("auto");
+    await client.sendMessage(busy.id, "Hold child");
+    await client.sendMessage(parent.id, "Hold Main Control");
+    await expect.poll(() => [...heldTurns].sort()).toEqual(["child", "parent"]);
+    await client.sendMessage(reporter.id, "Finish now");
     await expect
-      .poll(inbox)
-      .toMatchObject({ count: 1, items: [{ agentId: fromA, taskId: "task-a" }] });
-    const fromB = await report("task-b", "Independent result for B");
-    const legacy = await report(undefined, "Independent unbound result");
+      .poll(async () => {
+        const captured = await createJsonFinishSubscriptionStore(handle.paseoHome).list();
+        return captured.filter(({ childAgentId }) => childAgentId === reporter.id);
+      })
+      .toMatchObject([{ callerAgentId: parent.id, report: { event: "finished" } }]);
     const delivered = () =>
       agentManager
         .getTimeline(parent.id)
         .flatMap((item) =>
           item.type === "tool_call" && item.agentMessage ? [item.agentMessage.sender.id] : [],
         );
-    await expect.poll(delivered, { timeout: 8_000 }).toEqual([fromB, legacy]);
-    expect(await inbox()).toMatchObject({ count: 1, items: [{ agentId: fromA }] });
+
+    expect((await client.fetchAgent(parent.id))?.agent.pendingSubagentInbox).toBeUndefined();
+    await expect(client.flushAgentInbox(reporter.id)).rejects.toThrow(
+      "Main Control inbox is unavailable",
+    );
+    await client.flushAgentInbox(parent.id, { taskId: "old-task" });
+    await client.flushAgentInbox(parent.id);
+    expect(delivered()).toEqual([]);
+
+    releaseParent.resolve();
+    await expect.poll(delivered, { timeout: 8_000 }).toEqual([reporter.id]);
     expect(agentManager.hasInFlightRun(busy.id)).toBe(true);
     await client.flushAgentInbox(parent.id);
-    await expect.poll(delivered, { timeout: 8_000 }).toEqual([fromB, legacy, fromA]);
+    expect(delivered()).toEqual([reporter.id]);
   } finally {
-    release.resolve();
-    await Promise.allSettled(tools.map((tool) => tool.close()));
+    releaseParent.resolve();
+    releaseChild.resolve();
     await client.close();
     await handle.close();
   }
 }, 15_000);
+
+test("a child finish reopens a stopped legacy Main Control queue in admission order", async (context) => {
+  const release = Promise.withResolvers<void>();
+  const heldTurns = new Set<string>();
+  const parentPrompt = "Hold Main Control until Stop";
+  const childPrompt = "Hold child until Main Control stops";
+  const handle = await createTestPaseoDaemon({
+    agentClients: createTestAgentClients({
+      async beforeTurnComplete(prompt) {
+        const text = JSON.stringify(prompt);
+        if (text.includes(parentPrompt)) {
+          heldTurns.add("parent");
+          await release.promise;
+        } else if (text.includes(childPrompt)) {
+          heldTurns.add("child");
+          await release.promise;
+        }
+      },
+    }),
+  });
+  const client = new DaemonClient({ url: `ws://127.0.0.1:${handle.port}/ws` });
+  try {
+    await client.connect();
+    const { agentManager, agentStorage } = handle.daemon;
+    const offer = vi.spyOn(agentManager, "tryRunOutOfBand");
+    context.onTestFinished(() => offer.mockRestore());
+    const config = { provider: "codex" as const, cwd: handle.staticDir };
+    const parent = await client.createAgent(config);
+    await agentManager.setAgentMainControl(parent.id, true);
+    const sender = await client.createAgent(config);
+    const child = await agentManager.createAgent(config, undefined, {
+      workspaceId: (await agentStorage.get(parent.id))!.workspaceId,
+      labels: {
+        [PARENT_AGENT_ID_LABEL]: parent.id,
+        [PARENT_REPORTING_LABEL]: "auto",
+      },
+    });
+    await client.sendMessage(parent.id, parentPrompt);
+    await client.sendMessage(child.id, childPrompt);
+    await expect.poll(() => [...heldTurns].sort()).toEqual(["child", "parent"]);
+    const delivered = () =>
+      agentManager
+        .getTimeline(parent.id)
+        .flatMap((item) =>
+          item.type === "tool_call" && item.agentMessage
+            ? [[item.agentMessage.sender.id, item.agentMessage.event]]
+            : [],
+        );
+    const messageId = "queued-before-stop";
+    const receipt = await client.sendAgentMessage(parent.id, "Ordinary update", {
+      messageId,
+      sourceAgentId: sender.id,
+      activeTurnBehavior: "queue",
+    });
+    expect(receipt.deliveryStatus).toBe("queued");
+    // The ordinary message has passed its quiet window and is waiting on the busy parent.
+    await expect
+      .poll(
+        () =>
+          offer.mock.calls.some(
+            ([id, , options]) => id === parent.id && options?.clientMessageId === messageId,
+          ),
+        { timeout: 5_000 },
+      )
+      .toBe(true);
+    expect(delivered()).toEqual([]);
+    await client.cancelAgent(parent.id);
+    await expect.poll(() => agentManager.hasInFlightRun(parent.id)).toBe(false);
+    expect(delivered()).toEqual([]);
+
+    release.resolve();
+    const expected = [
+      [sender.id, "message"],
+      [child.id, "finished"],
+    ];
+    await expect.poll(delivered, { timeout: 7_000 }).toEqual(expected);
+    await expect.poll(() => agentManager.hasInFlightRun(parent.id)).toBe(false);
+    expect(delivered()).toEqual(expected);
+  } finally {
+    release.resolve();
+    await client.close();
+    await handle.close();
+  }
+}, 20_000);
 
 test.each(["reparent", "handoff", "resident conversion"] as const)(
   "retires the parent's automatic completion subscription after %s",
@@ -470,144 +553,29 @@ test("a resident specialist can report urgently and does not hold sibling result
   }
 }, 30_000);
 
-async function expectApprovalWithReport(
-  manager: AgentManager,
-  main: string,
-  child: string,
-  approver: string,
-) {
-  await expect.poll(() => manager.getPendingPermissions(approver)).toHaveLength(1);
-  const approval = manager.getPendingPermissions(approver)[0]!;
-  try {
-    const delivered = async () =>
-      (await manager.getTimelineRows(main)).flatMap(({ item, turnId }) =>
-        item.type === "tool_call" && item.agentMessage
-          ? [{ turnId, agentId: item.agentMessage.sender.id, event: item.agentMessage.event }]
-          : [],
-      );
-    await expect.poll(delivered, { timeout: 6000 }).toEqual([
-      { turnId: expect.any(String), agentId: child, event: "finished" },
-      { turnId: expect.any(String), agentId: approver, event: "permission-required" },
-    ]);
-    expect(new Set((await delivered()).map(({ turnId }) => turnId)).size).toBe(1);
-  } finally {
-    await manager.respondToPermission(approver, approval.id, {
-      behavior: "deny",
-      interrupt: true,
-    });
-  }
-}
-
-test.each(["flush", "detach", "last child settles", "permission"])(
-  "Main Control releases a child's result on %s",
-  async (action) => {
-    const release = Promise.withResolvers<void>();
-    const siblingStarted = Promise.withResolvers<void>();
-    const handle = await createTestPaseoDaemon({
-      agentClients: createTestAgentClients({
-        async beforeTurnComplete(prompt) {
-          if (prompt === "Keep working") {
-            siblingStarted.resolve();
-            await release.promise;
-          }
-        },
-      }),
-    });
-    const client = new DaemonClient({ url: `ws://127.0.0.1:${handle.port}/ws` });
-    try {
-      await client.connect();
-      expect(client.getLastServerInfoMessage()?.features?.subagentInbox).toBe(true);
-      const manager = handle.daemon.agentManager;
-      const main = await client.createAgent({ provider: "codex", cwd: handle.staticDir });
-      await manager.setAgentMainControl(main.id, true);
-      const workspaceId = (await handle.daemon.agentStorage.get(main.id))?.workspaceId;
-      const createChild = (labels: Record<string, string> = {}) =>
-        manager.createAgent({ provider: "codex", cwd: main.cwd }, undefined, {
-          workspaceId,
-          labels: {
-            [PARENT_AGENT_ID_LABEL]: main.id,
-            [PARENT_REPORTING_LABEL]: "auto",
-            ...labels,
-          },
-        });
-      const sibling = await createChild({ [PARENT_REPORTING_LABEL]: "explicit" });
-      const idle = await createChild({ [getOpenAgentTabLabel("inbox-test")]: "true" });
-      expect(manager.hasInFlightRun(idle.id)).toBe(false);
-      const child = await createChild();
-      const observation = client.observeAgents({ filter: { labels: main.labels } });
-      const updates: Array<number> = [];
-      observation.subscribe({
-        snapshot: () => {},
-        update: (message) => {
-          if (message.type !== "agent_update" || message.payload.kind !== "upsert") return;
-          if (message.payload.agent.id === main.id)
-            updates.push(message.payload.agent.pendingSubagentInbox?.count ?? 0);
-        },
-      });
-      await observation.ready;
-      try {
-        await client.sendMessage(sibling.id, "Keep working");
-        await siblingStarted.promise;
-        await client.sendMessage(child.id, "Finish now");
-        await expect
-          .poll(async () => (await client.fetchAgent(main.id))?.agent.pendingSubagentInbox)
-          .toMatchObject({ count: 1, items: [{ agentId: child.id, event: "finished" }] });
-        await expect.poll(() => updates).toContain(1);
-        await expect(client.flushAgentInbox(child.id)).rejects.toThrow(
-          "Main Control inbox is unavailable",
-        );
-        if (action === "flush") {
-          await client.flushAgentInbox(main.id);
-          await client.flushAgentInbox(main.id);
-        } else if (action === "detach") {
-          // The detached child keeps running and sends no notification.
-          await client.detachAgent(sibling.id);
-        } else if (action === "last child settles") {
-          release.resolve();
-          await expect.poll(() => manager.hasInFlightRun(sibling.id)).toBe(false);
-        } else {
-          const approver = await createChild();
-          await client.sendMessage(approver.id, "Run echo hello");
-          await expectApprovalWithReport(manager, main.id, child.id, approver.id);
-        }
-        await expect.poll(() => updates.at(-1)).toBe(0);
-        await expect
-          .poll(
-            () =>
-              manager
-                .getTimeline(main.id)
-                .filter(
-                  (item) => item.type === "tool_call" && item.agentMessage?.sender.id === child.id,
-                ),
-            { timeout: 6000 },
-          )
-          .toHaveLength(1);
-        expect(manager.hasInFlightRun(sibling.id)).toBe(action !== "last child settles");
-      } finally {
-        await observation.release();
-      }
-    } finally {
-      release.resolve();
-      await client.close();
-      await handle.close();
-    }
-  },
-  30_000,
-);
-
-test("a one-way child report replaces its held automatic finish and preserves the next turn", async () => {
+test("a one-way child report replaces its queued automatic finish and preserves the next turn", async (context) => {
+  const servers = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "beginAcceptingConnections");
+  context.onTestFinished(() => servers.mockRestore());
   const release = Promise.withResolvers<void>();
   const siblingStarted = Promise.withResolvers<void>();
+  const releaseParent = Promise.withResolvers<void>();
+  const parentStarted = Promise.withResolvers<void>();
   const origin = await createTestPaseoDaemon({
     agentClients: createTestAgentClients({
       async beforeTurnComplete(prompt) {
         if (prompt === "Hold sibling open") {
           siblingStarted.resolve();
           await release.promise;
+        } else if (JSON.stringify(prompt).includes("Hold parent open")) {
+          parentStarted.resolve();
+          await releaseParent.promise;
         }
       },
     }),
   });
+  const server = servers.mock.contexts[0] as VoiceAssistantWebSocketServer;
+  const enqueue = vi.spyOn(server.agentMessages, "enqueue");
+  context.onTestFinished(() => enqueue.mockRestore());
   const destination = await createTestPaseoDaemon({ agentClients: createTestAgentClients() });
   const parentClient = new DaemonClient({ url: `ws://127.0.0.1:${origin.port}/ws` });
   const childClient = new DaemonClient({ url: `ws://127.0.0.1:${destination.port}/ws` });
@@ -638,6 +606,8 @@ test("a one-way child report replaces its held automatic finish and preserves th
     const parent = await workspace.agents.create({ config: { provider: "codex/codex-test" } });
     const manager = origin.daemon.agentManager;
     await manager.setAgentMainControl(parent.id, true);
+    await parentClient.sendMessage(parent.id, "Hold parent open");
+    await parentStarted.promise;
     const sibling = await manager.createAgent(
       { provider: "codex", cwd: origin.staticDir },
       undefined,
@@ -680,35 +650,36 @@ test("a one-way child report replaces its held automatic finish and preserves th
       arguments: {
         serverId: childHostId,
         agentId: childId,
-        notifyOnFinish: true,
         prompt: "Finish first turn",
       },
     });
     expect(started.isError, JSON.stringify(started)).not.toBe(true);
-    const inbox = async () =>
-      (await parentClient.fetchAgent(parent.id))?.agent.pendingSubagentInbox;
-    await expect.poll(inbox, { timeout: 8000 }).toMatchObject({
-      count: 1,
-      items: [{ agentId: childId, serverId: childHostId, event: "finished" }],
-    });
+    const captured = () =>
+      enqueue.mock.calls.flatMap(([message]) =>
+        message.recipientId === parent.id &&
+        (message.source.kind === "agent-notification" || message.source.kind === "agent-message") &&
+        message.source.agentId === childId
+          ? [message.source]
+          : [],
+      );
+    await expect
+      .poll(captured, { timeout: 8000 })
+      .toMatchObject([{ kind: "agent-notification", event: "finished" }]);
     await childTools.connect(transport(destination.port, childId));
     const report = await childTools.callTool({
       name: "report_to_parent",
       arguments: { status: "completed", summary: "Explicit result replaces the first finish" },
     });
     expect(report.isError, JSON.stringify(report)).not.toBe(true);
-    await expect.poll(inbox, { timeout: 8000 }).toMatchObject({
-      count: 1,
-      items: [{ agentId: childId, serverId: childHostId, reportStatus: "completed" }],
-    });
+    await expect.poll(captured, { timeout: 8000 }).toMatchObject([
+      { kind: "agent-notification", event: "finished" },
+      { kind: "agent-message", reportStatus: "completed" },
+    ]);
     await childClient.sendMessage(childId, "Finish next turn");
-    await expect.poll(inbox, { timeout: 8000 }).toMatchObject({
-      count: 2,
-      items: [{ reportStatus: "completed" }, { event: "finished" }],
-    });
+    await expect.poll(captured, { timeout: 8000 }).toHaveLength(3);
     await childClient.archiveAgent(childId);
-    await parentClient.flushAgentInbox(parent.id);
-    await parentClient.flushAgentInbox(parent.id);
+    expect((await parentClient.fetchAgent(parent.id))?.agent.pendingSubagentInbox).toBeUndefined();
+    releaseParent.resolve();
     const messages = () =>
       manager
         .getTimeline(parent.id)
@@ -720,7 +691,9 @@ test("a one-way child report replaces its held automatic finish and preserves th
     await expect.poll(messages, { timeout: 8000 }).toHaveLength(2);
     expect(messages()[0]).toMatchObject({ reportStatus: "completed" });
     expect(messages()[1]).toMatchObject({ event: "finished" });
+    expect(manager.hasInFlightRun(sibling.id)).toBe(true);
   } finally {
+    releaseParent.resolve();
     release.resolve();
     await Promise.allSettled([
       parentTools.close(),

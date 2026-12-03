@@ -27,7 +27,7 @@ import {
   resetInMemoryPeerDispatchStateForTest,
   type PeerDispatchTerminalOutcome,
 } from "./envelope.js";
-import { AutopilotReportWakeExpiredError, MAX_SUBAGENT_INBOX_WAIT_MS } from "./delivery.js";
+import { AutopilotReportWakeExpiredError } from "./delivery.js";
 import { buildAgentPrompt } from "../prompt-attachments.js";
 import {
   PeerRecipientNotReadyError,
@@ -56,8 +56,8 @@ function createClock() {
   };
 }
 
-test("archive expires queued and buffered autopilot reports only in its workspace", async () => {
-  const scenario = inboxScenario();
+test("archive expires pending autopilot reports only in its workspace", async () => {
+  const scenario = reportScenario();
   let expired = false;
   const queued = scenario.report("queued", {
     subagentInbox: "urgent",
@@ -65,7 +65,9 @@ test("archive expires queued and buffered autopilot reports only in its workspac
     allowAutopilotWake: () => !expired,
     autopilotWakeExpired: () => expired,
   });
-  const buffered = scenario.report("buffered", {
+  const explicit = scenario.report("explicit", {
+    childReported: true,
+    subagentInbox: undefined,
     autopilotWorkspaceId: "archiving",
     allowAutopilotWake: () => !expired,
     autopilotWakeExpired: () => expired,
@@ -78,8 +80,8 @@ test("archive expires queued and buffered autopilot reports only in its workspac
   expired = true;
   scenario.delivery.expireWorkspaceAutopilotReports("archiving");
   await expect(queued.dispatched).rejects.toBeInstanceOf(AutopilotReportWakeExpiredError);
-  await expect(buffered.dispatched).rejects.toBeInstanceOf(AutopilotReportWakeExpiredError);
-  expect(scenario.delivery.getInbox?.("main")?.items).toMatchObject([{ agentId: "unrelated" }]);
+  await expect(explicit.dispatched).rejects.toBeInstanceOf(AutopilotReportWakeExpiredError);
+  expect(scenario.delivery.hasPending("main")).toBe(true);
   expect(scenario.dispatch).not.toHaveBeenCalled();
   scenario.delivery.withdrawPending(
     "main",
@@ -89,10 +91,8 @@ test("archive expires queued and buffered autopilot reports only in its workspac
   await scenario.delivery.close();
 });
 
-function inboxScenario(activeChildrenByTask?: ReadonlyMap<string | undefined, Set<string>>) {
+function reportScenario() {
   const clock = createClock();
-  const workers = new Set(["first", "second"]);
-  const changes = vi.fn();
   const dispatch = vi.fn<Parameters<typeof createAgentMessageDelivery>[0]["dispatch"]>(
     async (batch) => {
       if (!batch.admit()) throw new Error("Withdrawn");
@@ -102,18 +102,17 @@ function inboxScenario(activeChildrenByTask?: ReadonlyMap<string | undefined, Se
     },
   );
   let parentRunning = false;
-  let notify: (agentId: string, releaseInbox?: boolean) => void = () => {};
+  let notify: (agentId: string) => void = () => {};
+  let stop: (agentId: string) => void = () => {};
   const delivery = createAgentMessageDelivery({
     schedule: clock.schedule,
-    shouldHoldInbox: (_, source) => {
-      const taskId = source?.kind === "agent-message" ? source.taskId : undefined;
-      const activeChildren = activeChildrenByTask ? activeChildrenByTask.get(taskId) : workers;
-      return [...(activeChildren ?? [])].some((worker) => worker !== source?.agentId);
-    },
-    onInboxChange: changes,
     isRunning: () => parentRunning,
     subscribe: (listener) => {
       notify = listener;
+      return () => {};
+    },
+    onStop: (listener) => {
+      stop = listener;
       return () => {};
     },
     dispatch,
@@ -121,11 +120,10 @@ function inboxScenario(activeChildrenByTask?: ReadonlyMap<string | undefined, Se
   });
   return {
     clock,
-    workers,
-    changes,
     delivery,
     dispatch,
-    notify: (agentId: string, releaseInbox?: boolean) => notify(agentId, releaseInbox),
+    notify: (agentId: string) => notify(agentId),
+    stop: () => stop("main"),
     setParentRunning: (running: boolean) => {
       parentRunning = running;
     },
@@ -201,58 +199,19 @@ test("a legacy redline envelope retains the stop marker and escalation without a
   expect(envelope).not.toContain("root-message-id=");
 });
 
-test("flushes one tagged task without resetting other tasks or the legacy inbox", async () => {
-  const scenario = inboxScenario();
-  const report = (agentId: string, taskId: string) =>
-    scenario.report(agentId, {
-      source: {
-        kind: "agent-message",
-        agentId,
-        reportStatus: "completed",
-        taskId,
-        rootMessageId: 'root<&>"',
-      },
-    });
-  const first = report("first", "task-a");
-  scenario.clock.advance(5_000);
-  const second = report("second", "task-b");
-  scenario.clock.advance(5_000);
-  const legacy = scenario.report("legacy");
-  expect(scenario.delivery.getInbox?.("main")?.items).toMatchObject([
-    { taskId: "task-a", rootMessageId: 'root<&>"' },
-    { taskId: "task-b" },
-    { agentId: "legacy" },
-  ]);
-  scenario.delivery.flushInbox?.("main", "unknown");
-  expect(scenario.delivery.getInbox?.("main")?.count).toBe(3);
-  scenario.delivery.flushInbox?.("main", "task-a");
-  scenario.clock.advance(2_000);
-  await first.dispatched;
-  const [request] = scenario.dispatch.mock.calls[0]!;
-  expect(request.messageIds).toEqual(["first"]);
-  expect(typeof request.prompt).toBe("string");
-  expect(
-    projectAgentMessages({ type: "user_message", text: String(request.prompt) }),
-  ).toMatchObject([{ agentMessage: { taskId: "task-a", rootMessageId: 'root<&>"' } }]);
-
-  scenario.clock.advance(22_999);
-  expect(scenario.delivery.getInbox?.("main")?.count).toBe(2);
-  scenario.clock.advance(1);
-  expect(scenario.delivery.getInbox?.("main")?.items).toMatchObject([{ agentId: "legacy" }]);
-  scenario.clock.advance(2_000);
-  await second.dispatched;
-  expect(scenario.dispatch.mock.calls[1]?.[0].messageIds).toEqual(["second"]);
-
-  scenario.delivery.flushInbox?.("main");
-  scenario.clock.advance(2_000);
-  await legacy.dispatched;
-  expect(scenario.delivery.getInbox?.("main")).toBeUndefined();
-  expect(scenario.dispatch.mock.calls[2]?.[0].messageIds).toEqual(["legacy"]);
+test("a single explicit child report starts as soon as the idle recipient can take it", async () => {
+  const scenario = reportScenario();
+  const receipt = scenario.report("explicit", { childReported: true, subagentInbox: undefined });
+  scenario.clock.advance(0);
+  await expect(receipt.dispatched).resolves.toBe("turn_started");
+  expect(scenario.dispatch).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ messageIds: ["explicit"], idleOnly: true }),
+  );
   await scenario.delivery.close();
 });
 
 test("finds other task reports until the provider confirms their delivery", async () => {
-  const { clock, delivery, dispatch, report } = inboxScenario();
+  const { clock, delivery, dispatch, report } = reportScenario();
   const admitted = Promise.withResolvers<void>();
   const accepted = Promise.withResolvers<void>();
   dispatch.mockImplementationOnce(async (batch) => {
@@ -274,10 +233,7 @@ test("finds other task reports until the provider confirms their delivery", asyn
   expect(delivery.hasPendingTaskReport("main", "other-task")).toBe(true);
   expect(delivery.hasPendingTaskReport("another-parent", "task")).toBe(false);
 
-  delivery.flushInbox?.("main", "task");
-  expect(delivery.getInbox?.("main")?.items).toMatchObject([{ taskId: "other-task" }]);
-  expect(delivery.hasPendingTaskReport("main", "task")).toBe(true);
-  clock.advance(2_000);
+  clock.advance(0);
   await admitted.promise;
   expect(delivery.hasPendingTaskReport("main", "task")).toBe(true);
   accepted.resolve();
@@ -288,7 +244,7 @@ test("finds other task reports until the provider confirms their delivery", asyn
 });
 
 test("retains a queued report's original routing fields when the sender reuses its source object", async () => {
-  const scenario = inboxScenario();
+  const scenario = reportScenario();
   const source = {
     kind: "agent-message" as const,
     agentId: "first",
@@ -298,12 +254,7 @@ test("retains a queued report's original routing fields when the sender reuses i
   const receipt = scenario.report("first", { source });
   source.taskId = "another-task";
   source.rootMessageId = "another-root";
-  scenario.delivery.flushInbox?.("main", "another-task");
-  expect(scenario.delivery.getInbox?.("main")?.items).toMatchObject([
-    { taskId: "original-task", rootMessageId: "original-root" },
-  ]);
-  scenario.delivery.flushInbox?.("main", "original-task");
-  scenario.clock.advance(2_000);
+  scenario.clock.advance(0);
   await expect(receipt.dispatched).resolves.toBe("turn_started");
   expect(
     parseAgentMessage(String(scenario.dispatch.mock.calls[0]?.[0].prompt))?.source,
@@ -314,99 +265,32 @@ test("retains a queued report's original routing fields when the sender reuses i
   await scenario.delivery.close();
 });
 
-test("state changes release only ready tasks and keep the legacy inbox independent", async () => {
-  const activeA = new Set(["worker-a"]);
-  const scenario = inboxScenario(
-    new Map([
-      ["task-a", activeA],
-      ["task-b", new Set(["worker-b"])],
-      [undefined, new Set(["worker-legacy"])],
-    ]),
-  );
-  const first = scenario.report("first", {
-    source: { kind: "agent-message", agentId: "first", taskId: "task-a" },
-  });
-  const second = scenario.report("second", {
-    source: { kind: "agent-message", agentId: "second", taskId: "task-b" },
-  });
-  const legacy = scenario.report("legacy");
-  const heldIds = () => scenario.delivery.getInbox?.("main")?.items.map(({ agentId }) => agentId);
-  expect(heldIds()).toEqual(["first", "second", "legacy"]);
+test("same-topic reports batch while different tasks and unbound reports get their own turns", async () => {
+  const scenario = reportScenario();
+  const scoped = (id: string, taskId: string) =>
+    scenario.report(id, {
+      source: { kind: "agent-message", agentId: id, reportStatus: "completed", taskId },
+    });
+  const first = scoped("first", "task-a");
+  const second = scoped("second", "task-a");
+  const third = scoped("third", "task-b");
+  const unbound = scenario.report("unbound");
+  scenario.setParentRunning(true);
+  scenario.clock.advance(0);
+  expect(scenario.dispatch).not.toHaveBeenCalled();
 
-  activeA.clear();
-  scenario.notify("worker-a");
-  expect(heldIds()).toEqual(["second", "legacy"]);
-  scenario.clock.advance(2_000);
-  await expect(first.dispatched).resolves.toBe("turn_started");
-  expect(scenario.dispatch.mock.calls.map(([batch]) => batch.messageIds)).toEqual([["first"]]);
-
-  scenario.notify("main", true);
-  expect(heldIds()).toEqual(["second"]);
-  scenario.clock.advance(2_000);
-  await expect(legacy.dispatched).resolves.toBe("turn_started");
-  expect(scenario.dispatch.mock.calls[1]?.[0].messageIds).toEqual(["legacy"]);
-
-  activeA.add("worker-a");
-  const followup = scenario.report("followup", {
-    source: { kind: "agent-message", agentId: "followup", taskId: "task-a" },
-  });
-  expect(heldIds()).toEqual(["second", "followup"]);
-  scenario.delivery.flushInbox?.("main");
-  expect(heldIds()).toBeUndefined();
-  scenario.clock.advance(2_000);
-  await expect(second.dispatched).resolves.toBe("turn_started");
-  expect(scenario.dispatch.mock.calls[2]?.[0].messageIds).toEqual(["second"]);
-  scenario.clock.advance(2_000);
-  await expect(followup.dispatched).resolves.toBe("turn_started");
-  expect(scenario.dispatch.mock.calls[3]?.[0].messageIds).toEqual(["followup"]);
+  for (const receipts of [[first, second], [third], [unbound]]) {
+    scenario.setParentRunning(false);
+    scenario.notify("main");
+    await Promise.all(receipts.map(({ dispatched }) => dispatched));
+  }
+  expect(scenario.dispatch.mock.calls.map(([batch]) => batch.messageIds)).toEqual([
+    ["first", "second"],
+    ["third"],
+    ["unbound"],
+  ]);
   await scenario.delivery.close();
 });
-
-test.each(["ordinary", "urgent"] as const)(
-  "an arriving %s report releases only its own task",
-  async (subagentInbox) => {
-    const scenario = inboxScenario(
-      new Map([
-        ["task-a", new Set(["worker-a"])],
-        ["task-b", new Set(["worker-b"])],
-        [undefined, new Set(["worker-legacy"])],
-      ]),
-    );
-    const first = scenario.report("first", {
-      source: { kind: "agent-message", agentId: "first", taskId: "task-a" },
-    });
-    const second = scenario.report("second", {
-      source: { kind: "agent-message", agentId: "second", taskId: "task-b" },
-    });
-    const legacy = scenario.report("legacy");
-    const arrival = scenario.report("worker-a", {
-      subagentInbox,
-      source: { kind: "agent-message", agentId: "worker-a", taskId: "task-a" },
-    });
-
-    expect(scenario.delivery.getInbox?.("main")?.items.map(({ agentId }) => agentId)).toEqual([
-      "second",
-      "legacy",
-    ]);
-    scenario.clock.advance(2_000);
-    await Promise.all([first.dispatched, arrival.dispatched]);
-    expect(scenario.dispatch.mock.calls.map(([batch]) => batch.messageIds)).toEqual([
-      ["first", "worker-a"],
-    ]);
-
-    scenario.delivery.flushInbox?.("main");
-    scenario.clock.advance(2_000);
-    await expect(second.dispatched).resolves.toBe("turn_started");
-    scenario.clock.advance(2_000);
-    await expect(legacy.dispatched).resolves.toBe("turn_started");
-    expect(scenario.dispatch.mock.calls.map(([batch]) => batch.messageIds)).toEqual([
-      ["first", "worker-a"],
-      ["second"],
-      ["legacy"],
-    ]);
-    await scenario.delivery.close();
-  },
-);
 
 test("prepares task labels at confirmed handoff rather than while reserving the turn", async () => {
   const clock = createClock();
@@ -441,103 +325,126 @@ test("prepares task labels at confirmed handoff rather than while reserving the 
   await delivery.close();
 });
 
-test("only another running child holds a report and terminal state releases the ordered batch", async () => {
-  const scenario = inboxScenario();
+test("reports admitted in the same idle scheduling turn share a provider prompt", async () => {
+  const scenario = reportScenario();
   const first = scenario.report("first");
-  expect(scenario.delivery.getInbox?.("main")).toMatchObject({
-    count: 1,
-    items: [{ agentId: "first", reportStatus: "completed" }],
-  });
-  scenario.clock.advance(20_000);
-  expect(scenario.dispatch).not.toHaveBeenCalled();
-  scenario.workers.delete("first");
-  scenario.report("second");
-  expect(scenario.delivery.getInbox?.("main")).toBeUndefined();
-  scenario.clock.advance(2000);
-  await first.dispatched;
+  const second = scenario.report("second");
+  scenario.clock.advance(0);
+  await Promise.all([first.dispatched, second.dispatched]);
   expect(scenario.dispatch).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ messageIds: ["first", "second"] }),
+    expect.objectContaining({ messageIds: ["first", "second"], idleOnly: true }),
   );
-  expect(scenario.changes.mock.calls).toEqual([["main"], ["main"]]);
   await scenario.delivery.close();
 });
 
-test("held subagent inbox auto-releases at the non-renewable 30s cap without interrupting a running parent", async () => {
-  const scenario = inboxScenario();
-  scenario.workers.add("third");
+test("a busy parent delivers immediately on its own settle event", async () => {
+  const scenario = reportScenario();
   scenario.setParentRunning(true);
-
   const first = scenario.report("first");
-  expect(scenario.delivery.getInbox?.("main")?.count).toBe(1);
-
-  // A second report arriving at 15s must not renew the 30s cap measured from the first arrival.
-  scenario.clock.advance(15_000);
   const second = scenario.report("second");
-  expect(scenario.delivery.getInbox?.("main")?.count).toBe(2);
-
-  scenario.clock.advance(MAX_SUBAGENT_INBOX_WAIT_MS - 15_000 - 1);
-  expect(scenario.delivery.getInbox?.("main")?.count).toBe(2);
+  scenario.notify("sibling");
   expect(scenario.dispatch).not.toHaveBeenCalled();
 
-  // Reaching 30s from the first arrival moves the batch out of the held inbox into the queue,
-  // while `third` is still running and `main` is busy on its current turn.
-  scenario.clock.advance(1);
-  expect(scenario.delivery.getInbox?.("main")).toBeUndefined();
-  scenario.clock.advance(10_000);
-  expect(scenario.dispatch).not.toHaveBeenCalled();
-
-  // Once the running Main Control turn ends, the released batch delivers together in order.
   scenario.setParentRunning(false);
   scenario.notify("main");
   await Promise.all([first.dispatched, second.dispatched]);
   expect(scenario.dispatch).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({
-      messageIds: ["first", "second"],
-      idleOnly: true,
-    }),
+    expect.objectContaining({ messageIds: ["first", "second"], idleOnly: true }),
   );
   await scenario.delivery.close();
 });
 
-test("withdrawing all held inbox reports resets the 30s auto-release timer for later arrivals", async () => {
-  const scenario = inboxScenario();
-  const early = scenario.report("first");
-  void early.dispatched.catch(() => undefined);
-  scenario.clock.advance(20_000);
-  scenario.delivery.withdrawInboxReport?.("main", "first");
-  expect(scenario.delivery.getInbox?.("main")).toBeUndefined();
-
-  const fresh = scenario.report("first");
-  scenario.clock.advance(25_000);
-  // 45s since `early`, but only 25s since `fresh` entered the empty inbox.
-  expect(scenario.delivery.getInbox?.("main")?.count).toBe(1);
-  expect(scenario.dispatch).not.toHaveBeenCalled();
-
-  scenario.clock.advance(5_000);
-  expect(scenario.delivery.getInbox?.("main")).toBeUndefined();
-  scenario.clock.advance(2_000);
-  await fresh.dispatched;
-  expect(scenario.dispatch).toHaveBeenCalledOnce();
+test("a later report does not postpone polling when the parent misses a settle event", async () => {
+  const scenario = reportScenario();
+  scenario.setParentRunning(true);
+  const first = scenario.report("first");
+  scenario.clock.advance(1_000);
+  const second = scenario.report("second");
+  scenario.setParentRunning(false);
+  scenario.clock.advance(1_000);
+  await Promise.all([first.dispatched, second.dispatched]);
+  expect(scenario.dispatch).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ messageIds: ["first", "second"], idleOnly: true }),
+  );
   await scenario.delivery.close();
 });
 
-test("closing delivery while parent is still running defers 30s-released subagent reports instead of interrupting", async () => {
-  const scenario = inboxScenario();
+test("Stop holds a queued report until the next manual prompt without attaching it to the prompt", async () => {
+  const scenario = reportScenario();
   scenario.setParentRunning(true);
-  const first = scenario.report("first");
-  const pause = scenario.delivery.pauseAdmission();
-  scenario.clock.advance(MAX_SUBAGENT_INBOX_WAIT_MS);
-  // Even while admission is paused, the held inbox exits at the 30s cap.
-  expect(scenario.delivery.getInbox?.("main")).toBeUndefined();
-  pause.release();
+  const report = scenario.report("result");
+  scenario.stop();
+  scenario.setParentRunning(false);
+  scenario.notify("main");
+  scenario.clock.advance(2_000);
   expect(scenario.dispatch).not.toHaveBeenCalled();
 
+  const send = vi.fn(async () => ({
+    disposition: "turn_started" as const,
+    started: Promise.resolve(),
+  }));
+  await scenario.delivery.sendDirect({ recipientId: "main", prompt: "manual prompt" }, send);
+  await expect(report.dispatched).resolves.toBe("turn_started");
+  expect(send).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ prompt: "manual prompt" }),
+  );
+  expect(scenario.dispatch).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ messageIds: ["result"], idleOnly: true }),
+  );
+  await scenario.delivery.close();
+});
+
+test("a child finish after Stop restores the quiet window of an older ordinary message", async () => {
+  const scenario = reportScenario();
+  const dispatches = () => scenario.dispatch.mock.calls.map(([batch]) => batch.messageIds);
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  scenario.setParentRunning(true);
+  const ordinary = scenario.delivery.enqueue({
+    recipientId: "main",
+    messageId: "ordinary",
+    source: { kind: "agent-message", agentId: "sender" },
+    prompt: "Ordinary update",
+  });
+  scenario.clock.advance(2_000);
+  await settle();
+  expect(dispatches()).toEqual([]);
+  scenario.stop();
+  scenario.setParentRunning(false);
+  scenario.notify("main");
+  scenario.clock.advance(30_000);
+  expect(dispatches()).toEqual([]);
+
+  const finish = scenario.report("finish", {
+    source: { kind: "agent-notification", agentId: "child", event: "finished" },
+  });
+  scenario.clock.advance(1_999);
+  await settle();
+  expect(dispatches()).toEqual([]);
+  scenario.clock.advance(1);
+  await settle();
+  expect(dispatches()).toEqual([["ordinary"]]);
+
+  scenario.clock.advance(0);
+  await settle();
+  expect(dispatches()).toEqual([["ordinary"], ["finish"]]);
+  await expect(Promise.all([ordinary.dispatched, finish.dispatched])).resolves.toEqual([
+    "turn_started",
+    "turn_started",
+  ]);
+  scenario.clock.advance(30_000);
+  await settle();
+  expect(dispatches()).toEqual([["ordinary"], ["finish"]]);
+  await scenario.delivery.close();
+});
+
+test("closing while the parent is busy retains a queued report for restart", async () => {
+  const scenario = reportScenario();
+  scenario.setParentRunning(true);
+  const first = scenario.report("first");
   const dispatchedError = first.dispatched.catch((error: unknown) => error);
   await scenario.delivery.close();
   expect(scenario.dispatch).not.toHaveBeenCalled();
-  await expect(dispatchedError).resolves.toMatchObject({
-    message: "Inbox retained for restart",
-  });
+  await expect(dispatchedError).resolves.toMatchObject({ message: "Inbox retained for restart" });
 });
 
 test("peer workspace envelopes inject read-only guardrails on wire, round-trip losslessly, and neutralize spoofing", () => {
@@ -665,47 +572,29 @@ test("peer workspace envelopes inject read-only guardrails on wire, round-trip l
   expect(forgedSeal).not.toContain('kind="peer-workspace-message"');
 });
 
-test.each(["blocked", "permission-required", "errored", "manual", "child exited", "role disabled"])(
-  "%s releases held reports and waits for the user's turn",
-  async (reason) => {
-    const scenario = inboxScenario();
+test.each(["permission-required", "errored"] as const)(
+  "an arriving %s waits for the active turn and joins the same-topic reports",
+  async (event) => {
+    const scenario = reportScenario();
     scenario.setParentRunning(true);
     const normal = scenario.report("first");
-    if (reason === "manual") {
-      scenario.delivery.flushInbox?.("main");
-      scenario.delivery.flushInbox?.("main");
-    } else if (reason === "child exited") {
-      scenario.workers.delete("second");
-      scenario.notify("second");
-    } else if (reason === "role disabled") {
-      scenario.notify("main", true);
-    } else {
-      scenario.report("urgent", {
-        subagentInbox: "urgent",
-        source:
-          reason === "blocked"
-            ? { kind: "agent-message", agentId: "second", reportStatus: "blocked" }
-            : { kind: "agent-notification", agentId: "second", event: reason },
-      });
-    }
-    expect(scenario.delivery.getInbox?.("main")).toBeUndefined();
-    scenario.clock.advance(2000);
+    const checkpoint = scenario.report("checkpoint", {
+      source: { kind: "agent-notification", agentId: "second", event },
+    });
+    scenario.clock.advance(2_000);
     expect(scenario.dispatch).not.toHaveBeenCalled();
     scenario.setParentRunning(false);
     scenario.notify("main");
-    await normal.dispatched;
-    const expected = ["blocked", "permission-required", "errored"].includes(reason)
-      ? ["first", "urgent"]
-      : ["first"];
+    await Promise.all([normal.dispatched, checkpoint.dispatched]);
     expect(scenario.dispatch).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ messageIds: expected }),
+      expect.objectContaining({ messageIds: ["first", "checkpoint"], idleOnly: true }),
     );
     await scenario.delivery.close();
   },
 );
 
 test("a failed confirmation retries the other envelope with its own receipt", async () => {
-  const scenario = inboxScenario();
+  const scenario = reportScenario();
   const good = {
     begin: vi.fn(async () => {}),
     declined: vi.fn(async () => {}),
@@ -721,8 +610,7 @@ test("a failed confirmation retries the other envelope with its own receipt", as
   };
   const first = scenario.report("first", { handoff: good });
   const second = scenario.report("second", { handoff: bad });
-  scenario.delivery.flushInbox?.("main");
-  scenario.clock.advance(2000);
+  scenario.clock.advance(0);
   await expect(second.dispatched).rejects.toThrow(revoked);
   scenario.clock.advance(2000);
   await first.dispatched;
@@ -733,8 +621,8 @@ test("a failed confirmation retries the other envelope with its own receipt", as
   await scenario.delivery.close();
 });
 
-test("an unrelated queued message does not split a released inbox", async () => {
-  const scenario = inboxScenario();
+test("ordinary messages keep their quiet window between reports and retain admission order", async () => {
+  const scenario = reportScenario();
   const first = scenario.report("first");
   const unrelated = scenario.delivery.enqueue({
     recipientId: "main",
@@ -742,21 +630,26 @@ test("an unrelated queued message does not split a released inbox", async () => 
     source: { kind: "agent-message", agentId: "other" },
     prompt: "Unrelated message",
   });
-  const urgent = scenario.report("urgent", {
-    subagentInbox: "urgent",
-    source: { kind: "agent-notification", agentId: "second", event: "permission-required" },
-  });
+  const last = scenario.report("last");
 
-  // Both groups finish when delivery drains, with the digest dispatched as one turn.
-  await scenario.delivery.close();
-  await Promise.all([first.dispatched, unrelated.dispatched, urgent.dispatched]);
+  scenario.clock.advance(0);
+  await first.dispatched;
+  scenario.clock.advance(1999);
+  expect(scenario.dispatch.mock.calls.map(([batch]) => batch.messageIds)).toEqual([["first"]]);
+  scenario.clock.advance(1);
+  await unrelated.dispatched;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  scenario.clock.advance(0);
+  await last.dispatched;
   expect(scenario.dispatch.mock.calls.map(([batch]) => batch.messageIds)).toEqual([
+    ["first"],
     ["unrelated"],
-    ["first", "urgent"],
+    ["last"],
   ]);
+  await scenario.delivery.close();
 });
 
-test("a queued child report and completion reach the recipient in one prompt after two quiet seconds", async () => {
+test("ordinary agent messages share a provider prompt after two quiet seconds", async () => {
   const clock = createClock();
   const sent: Array<{ recipientId: string; prompt: AgentPromptInput }> = [];
   const delivery = createAgentMessageDelivery({

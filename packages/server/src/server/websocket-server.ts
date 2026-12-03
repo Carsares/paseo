@@ -1112,12 +1112,6 @@ export class VoiceAssistantWebSocketServer {
     this.agentManager = agentManager;
     this.agentStorage = agentStorage;
     this.agentMessages = createAgentMessageDelivery({
-      shouldHoldInbox: (parentId, source) => this.shouldHoldSubagentInbox(parentId, source),
-      onInboxChange: (agentId) => {
-        void agentManager.notifyAgentInboxChanged(agentId).catch((err) => {
-          this.logger.warn({ err, agentId }, "Failed to publish subagent inbox update");
-        });
-      },
       classifyInbox: (parentId, source) => this.classifySubagentInbox(parentId, source),
       tryRunOutOfBand: (request, onAccepted, commandDispatch) =>
         agentManager.tryRunOutOfBand(
@@ -1144,9 +1138,8 @@ export class VoiceAssistantWebSocketServer {
       subscribe: (notify) =>
         agentManager.subscribe(
           (event) => {
-            if (event.type === "agent_state")
-              notify(event.agent.id, !isMainControlAgentLabels(event.agent.labels));
-            if (event.type === "agent_removed") notify(event.agentId, true);
+            if (event.type === "agent_state") notify(event.agent.id);
+            if (event.type === "agent_removed") notify(event.agentId);
           },
           { replayState: false },
         ),
@@ -1266,7 +1259,6 @@ export class VoiceAssistantWebSocketServer {
         children.delete(key);
         if (!children.size) this.remoteInboxChildren.delete(parentId);
       }
-      this.agentMessages.refreshInbox?.();
     };
     this.agentMessages.isRemoteFinishSuperseded = (address, messageId) =>
       this.isRemoteFinishedSuperseded(address, messageId);
@@ -4206,23 +4198,19 @@ export class VoiceAssistantWebSocketServer {
     source: Parameters<
       NonNullable<VoiceAssistantWebSocketServer["agentMessages"]["classifyInbox"]>
     >[1],
-  ): Promise<"ordinary" | "urgent" | undefined> {
+  ): Promise<"ordinary" | undefined> {
     const stored = await this.agentStorage.get(parentId);
     const live = this.agentManager.getAgent(parentId);
     if (stored?.archivedAt || !isMainControlAgentLabels(live?.labels ?? stored?.labels))
       return undefined;
-    if (source.kind === "agent-message") {
-      if (source.reportStatus === "blocked") return "urgent";
-      if (
-        source.reportStatus &&
-        (source.serverId ?? this.serverId) === this.serverId &&
-        (await this.isUrgentResidentReport(parentId, source.agentId))
-      )
-        return "urgent";
+    if (
+      source.kind === "agent-message" ||
+      source.event === "finished" ||
+      source.event === "permission-required" ||
+      source.event === "errored"
+    ) {
       return "ordinary";
     }
-    if (source.event === "permission-required" || source.event === "errored") return "urgent";
-    return source.event === "finished" ? "ordinary" : undefined;
   }
 
   private hasRemoteInboxChild(
@@ -4237,6 +4225,7 @@ export class VoiceAssistantWebSocketServer {
     return false;
   }
 
+  /** Active siblings can prevent automatic task completion. Report delivery is independent. */
   private shouldHoldSubagentInbox(
     parentId: string,
     source?: {
@@ -4271,17 +4260,6 @@ export class VoiceAssistantWebSocketServer {
           (child.lifecycle === "initializing" || agentManager.hasInFlightRun(child.id))
         );
       }) || this.hasRemoteInboxChild(parentId, taskId, [sourceServerId, source?.agentId])
-    );
-  }
-
-  private async isUrgentResidentReport(parentId: string, childId: string): Promise<boolean> {
-    const child = this.agentManager.getAgent(childId) ?? (await this.agentStorage.get(childId));
-    const parent = getParentAddressFromLabels(child?.labels, this.serverId);
-    return (
-      parent?.serverId === this.serverId &&
-      parent.agentId === parentId &&
-      isResidentAgentLabels(child?.labels) &&
-      hasResidentInboxBypass(child?.labels)
     );
   }
 

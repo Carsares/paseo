@@ -31,11 +31,7 @@ import {
 } from "./topic-control-observation";
 import { confirmDialog } from "@/utils/confirm-dialog";
 import { TopicControlPermission } from "./topic-control-permission";
-import {
-  computeSeenTopicWatermark,
-  resolveFlushableTaskId,
-  TopicThreadCard,
-} from "./topic-thread-card";
+import { computeSeenTopicWatermark, TopicThreadCard } from "./topic-thread-card";
 
 vi.mock("expo-router/react-navigation", async () => {
   const { createContext } = await import("react");
@@ -202,12 +198,11 @@ function createViewportRef(holdRow: StreamViewportHandle["holdRow"]) {
   return { current: { holdRow } as unknown as StreamViewportHandle };
 }
 
-it("renders user prompt first, toggles process via useDisclosureHold, flushes topic inbox, and opens lead beside", async () => {
+it("renders user prompt first, toggles process via useDisclosureHold, and opens lead beside without manual flush", async () => {
   const holdRow = vi.fn((_rowId: string, apply: () => void) => apply());
   const viewportRef = createViewportRef(holdRow);
   const onAutoMarkRead = vi.fn();
   const onOpenAgentBeside = vi.fn();
-  const onFlushTopicInbox = vi.fn();
   const onMarkTopicMode = vi.fn();
   const onSubmitDesktopReply = vi.fn(() => true);
   const onActivateCompactReply = vi.fn();
@@ -225,7 +220,6 @@ it("renders user prompt first, toggles process via useDisclosureHold, flushes to
         isVisibleInViewport={true}
         onAutoMarkRead={onAutoMarkRead}
         onMarkTopicMode={onMarkTopicMode}
-        onFlushTopicInbox={onFlushTopicInbox}
         onOpenAgentBeside={onOpenAgentBeside}
         onSubmitDesktopReply={onSubmitDesktopReply}
         onActivateCompactReply={onActivateCompactReply}
@@ -259,8 +253,8 @@ it("renders user prompt first, toggles process via useDisclosureHold, flushes to
     expect.objectContaining({ targetAgentId: "lead-ws" }),
   );
 
-  fireEvent.click(screen.getByTestId("topic-flush-inbox-task:T-100"));
-  expect(onFlushTopicInbox).toHaveBeenCalledWith(topic);
+  expect(screen.getByTestId("topic-pending-inbox-task:T-100")).toBeTruthy();
+  expect(screen.queryByTestId("topic-flush-inbox-task:T-100")).toBeNull();
 
   fireEvent.click(screen.getByTestId("topic-card-toggle-read-task:T-100"));
   expect(onMarkTopicMode).toHaveBeenCalledWith(topic, "read");
@@ -361,9 +355,8 @@ function makeTopicWithoutTask(): TopicUnit {
   };
 }
 
-it("hides per-topic flush button when no concrete taskId exists and preserves draft on failed reply", async () => {
+it("omits manual flush button and preserves draft on failed reply", async () => {
   const topicWithoutTask = makeTopicWithoutTask();
-  expect(resolveFlushableTaskId(topicWithoutTask)).toBeNull();
 
   const onSubmitDesktopReply = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
   const onRetryTopic = vi.fn();
@@ -374,7 +367,6 @@ it("hides per-topic flush button when no concrete taskId exists and preserves dr
       isPaneFocused={false}
       onAutoMarkRead={vi.fn()}
       onMarkTopicMode={vi.fn()}
-      onFlushTopicInbox={vi.fn()}
       onOpenAgentBeside={vi.fn()}
       onSubmitDesktopReply={onSubmitDesktopReply}
       onRetryTopic={onRetryTopic}
@@ -385,7 +377,6 @@ it("hides per-topic flush button when no concrete taskId exists and preserves dr
     />,
   );
 
-  // Flush button must NOT be rendered when taskId is absent (prevents accidental global flush).
   expect(screen.queryByTestId("topic-flush-inbox-msg:m-no-task")).toBeNull();
 
   fireEvent.click(screen.getByTestId("topic-card-retry-msg:m-no-task"));
@@ -437,7 +428,6 @@ it("keeps a long report behind the reports disclosure and restores the opened gr
     isPaneFocused: false,
     onAutoMarkRead: vi.fn(),
     onMarkTopicMode: vi.fn(),
-    onFlushTopicInbox: vi.fn(),
     onOpenAgentBeside: vi.fn(),
     onSubmitDesktopReply: vi.fn(() => true),
     onActivateCompactReply: vi.fn(),
@@ -586,7 +576,6 @@ it("renders TopicConflictBanner, expands conflicting files via useDisclosureHold
         onJumpToPeerTopic={onJumpToPeerTopic}
         onAutoMarkRead={vi.fn()}
         onMarkTopicMode={vi.fn()}
-        onFlushTopicInbox={vi.fn()}
         onOpenAgentBeside={vi.fn()}
         onSubmitDesktopReply={vi.fn(() => true)}
         onActivateCompactReply={vi.fn()}
@@ -624,7 +613,6 @@ it("omits retired TopicDecisionSlot for blockingQuestion and durable business de
         isPaneFocused={false}
         onAutoMarkRead={vi.fn()}
         onMarkTopicMode={vi.fn()}
-        onFlushTopicInbox={vi.fn()}
         onOpenAgentBeside={onOpenAgentBeside}
         onSubmitDesktopReply={vi.fn(() => true)}
         onActivateCompactReply={vi.fn()}
@@ -648,7 +636,6 @@ it("omits retired TopicDecisionSlot for blockingQuestion and durable business de
       isPaneFocused={false}
       onAutoMarkRead={vi.fn()}
       onMarkTopicMode={vi.fn()}
-      onFlushTopicInbox={vi.fn()}
       onOpenAgentBeside={onOpenAgentBeside}
       onSubmitDesktopReply={vi.fn(() => true)}
       onActivateCompactReply={vi.fn()}
@@ -733,7 +720,6 @@ it("renders a compact redirect strip for attributed topics and jumps to target o
       onJumpToTopic={onJumpToTopic}
       onAutoMarkRead={vi.fn()}
       onMarkTopicMode={vi.fn()}
-      onFlushTopicInbox={vi.fn()}
       onOpenAgentBeside={vi.fn()}
       onSubmitDesktopReply={vi.fn(() => true)}
       onActivateCompactReply={vi.fn()}
@@ -759,7 +745,6 @@ it("renders attributed user messages inside the target topic card", () => {
       isPaneFocused={false}
       onAutoMarkRead={vi.fn()}
       onMarkTopicMode={vi.fn()}
-      onFlushTopicInbox={vi.fn()}
       onOpenAgentBeside={vi.fn()}
       onSubmitDesktopReply={vi.fn(() => true)}
       onActivateCompactReply={vi.fn()}
@@ -853,7 +838,6 @@ const controlCardProps: ComponentProps<typeof TopicThreadCard> = {
   controlEnabled: true,
   onAutoMarkRead: vi.fn(),
   onMarkTopicMode: vi.fn(),
-  onFlushTopicInbox: vi.fn(),
   onOpenAgentBeside: vi.fn(),
   onSubmitDesktopReply: vi.fn(() => true),
   onActivateCompactReply: vi.fn(),

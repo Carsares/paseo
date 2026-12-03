@@ -418,12 +418,6 @@ export const es: TranslationResources = {
     newReplies_one: "{{count}} respuesta nueva",
     newReplies_other: "{{count}} respuestas nuevas",
     historyLoadFailed: "No se pudo cargar el historial del agente",
-    inbox: {
-      pending: "{{count}} informes pendientes",
-      flush: "Resumir ahora",
-      flushing: "Resumiendo…",
-      failed: "No se pudieron resumir los informes. Reintenta.",
-    },
     source: {
       status: {
         message: "Mensaje",

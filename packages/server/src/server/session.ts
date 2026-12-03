@@ -3142,8 +3142,6 @@ export class Session {
     payload.archivedAt = storedRecord?.archivedAt ?? null;
     if (!payload.internal && !storedRecord?.internal && !payload.archivedAt) {
       payload.backgroundWork = this.agentManager.getAgentBackgroundWorkSummary(payload.id);
-      const inbox = this.agentMessages.getInbox?.(payload.id);
-      if (inbox) payload.pendingSubagentInbox = inbox;
     }
     return payload;
   }
@@ -3156,16 +3154,13 @@ export class Session {
     record: StoredAgentRecord,
     registeredProviderIds = new Set(this.providerSnapshotManager.listRegisteredProviderIds()),
   ): AgentSnapshotPayload {
-    const payload = buildStoredAgentPayload(
+    return buildStoredAgentPayload(
       record,
       registeredProviderIds,
       (provider, own) => this.agentManager.effectiveOptionsFor(provider, own),
       this.agentManager.getAgentBackgroundWorkSummary(record.id),
       (provider) => this.agentManager.adapterOf(provider),
     );
-    const inbox =
-      !record.archivedAt && !record.internal ? this.agentMessages.getInbox?.(record.id) : undefined;
-    return inbox ? { ...payload, pendingSubagentInbox: inbox } : payload;
   }
 
   private isProviderVisibleToClient(provider: string): boolean {
@@ -6267,9 +6262,10 @@ export class Session {
 
   private async handleAgentInboxFlush({
     agentId,
-    taskId,
     requestId,
   }: Extract<SessionInboundMessage, { type: "agent.inbox.flush.request" }>): Promise<void> {
+    // COMPAT(subagentInbox): added in v0.17.4, remove after 2027-06-04.
+    // Older clients can still flush a valid Main Control. Reports use the recipient queue.
     let error: string | null = null;
     try {
       if (readDirectParentRoute(this.getHostSourceId()))
@@ -6281,12 +6277,10 @@ export class Session {
         stored?.internal ||
         live?.internal ||
         (!stored && !live) ||
-        !isMainControlAgentLabels(live?.labels ?? stored?.labels) ||
-        !this.agentMessages.flushInbox
+        !isMainControlAgentLabels(live?.labels ?? stored?.labels)
       ) {
         throw new Error("Main Control inbox is unavailable.");
       }
-      this.agentMessages.flushInbox(agentId, taskId);
     } catch (failure) {
       error = getErrorMessageOr(failure, "Failed to flush Main Control inbox");
     }

@@ -393,12 +393,6 @@ export const zhCN: TranslationResources = {
     newReplies_one: "{{count}} 条新回复",
     newReplies_other: "{{count}} 条新回复",
     historyLoadFailed: "无法加载智能体历史记录",
-    inbox: {
-      pending: "{{count}} 条待汇总报告",
-      flush: "立即汇总",
-      flushing: "正在汇总…",
-      failed: "报告汇总失败，请重试。",
-    },
     source: {
       status: {
         message: "消息",

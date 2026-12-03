@@ -421,12 +421,6 @@ export const ru: TranslationResources = {
     newReplies_one: "{{count}} новый ответ",
     newReplies_other: "{{count}} новых ответов",
     historyLoadFailed: "Не удалось загрузить историю агента",
-    inbox: {
-      pending: "Ожидающих отчётов: {{count}}",
-      flush: "Суммировать сейчас",
-      flushing: "Суммирование…",
-      failed: "Не удалось суммировать отчёты. Повторите попытку.",
-    },
     source: {
       status: {
         message: "Сообщение",

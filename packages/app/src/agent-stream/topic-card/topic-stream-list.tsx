@@ -140,7 +140,6 @@ import {
   type TopicOverviewItem,
 } from "./topic-overview-model";
 import {
-  resolveFlushableTaskId,
   computeTopicReadSequence,
   isTopicElementVisibleInContainer,
   TopicThreadCard,
@@ -3163,7 +3162,6 @@ export const TopicStreamList = memo(function TopicStreamList({
     () => new Map(),
   );
   const { pickFiles } = useFilePicker();
-  const [flushingTopicKey, setFlushingTopicKey] = useState<string | null>(null);
 
   const disclosureViewportRef = useRef<StreamViewportHandle | null>(null);
   if (disclosureViewportRef.current === null) {
@@ -3373,23 +3371,6 @@ export const TopicStreamList = memo(function TopicStreamList({
       });
     },
     [mainAgentId, onErrorToast, projection.watermark.epoch, queryClient, serverId, workspaceId],
-  );
-
-  const handleFlushTopicInbox = useCallback(
-    (topic: TopicUnit) => {
-      const taskId = resolveFlushableTaskId(topic);
-      if (!writeGuardFor(topic)() || !client || !taskId || flushingTopicKey) return;
-      setFlushingTopicKey(topic.topicKey);
-      void client
-        .flushAgentInbox(mainAgentId, { taskId })
-        .catch((err) => {
-          onErrorToast?.(err instanceof Error ? err.message : String(err));
-        })
-        .finally(() => {
-          setFlushingTopicKey(null);
-        });
-    },
-    [client, flushingTopicKey, mainAgentId, onErrorToast, writeGuardFor],
   );
 
   const handleOpenAgentBeside = useCallback(
@@ -3855,7 +3836,6 @@ export const TopicStreamList = memo(function TopicStreamList({
             isHighlighted={highlightedTopicKey === detailTopic.topicKey}
             isReplying={replyingTopics.has(detailTopic.topicKey)}
             streamingConclusionId={streamingConclusionId}
-            isFlushingInbox={flushingTopicKey === detailTopic.topicKey}
             onOpenTimeline={timelineJumpStore ? handleOpenTimeline : undefined}
             onVisibleReportReplyIds={onVisibleReportReplyIds}
             onJumpToPeerTopic={handleJumpToPeerTopic}
@@ -3863,7 +3843,6 @@ export const TopicStreamList = memo(function TopicStreamList({
             readEpoch={projection.watermark.epoch}
             onAutoMarkRead={handleAutoMarkRead}
             onMarkTopicMode={handleMarkTopicMode}
-            onFlushTopicInbox={handleFlushTopicInbox}
             onOpenAgentBeside={handleOpenAgentBeside}
             onSubmitDesktopReply={handleSubmitDesktopReply}
             onRetryTopic={supportsTopicThreads ? handleRetryTopic : undefined}

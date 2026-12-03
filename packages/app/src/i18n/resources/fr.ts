@@ -421,12 +421,6 @@ export const fr: TranslationResources = {
     newReplies_one: "{{count}} nouvelle réponse",
     newReplies_other: "{{count}} nouvelles réponses",
     historyLoadFailed: "Impossible de charger l’historique de l’agent",
-    inbox: {
-      pending: "{{count}} rapports en attente",
-      flush: "Résumer maintenant",
-      flushing: "Résumé en cours…",
-      failed: "Impossible de résumer les rapports. Réessayez.",
-    },
     source: {
       status: {
         message: "Message",

@@ -149,23 +149,6 @@ export interface TopicLayoutRect {
   height: number;
 }
 
-/**
- * Returns the single taskId that can be safely flushed locally for this topic card, or `null`
- * if the topic has no concrete taskId (preventing accidental global inbox flushes).
- */
-export function resolveFlushableTaskId(topic: TopicUnit): string | null {
-  if (topic.taskId) return topic.taskId;
-  const distinctTaskIds = new Set(
-    topic.pendingInboxItems
-      .map((item) => item.taskId)
-      .filter((taskId): taskId is string => typeof taskId === "string" && taskId.length > 0),
-  );
-  if (distinctTaskIds.size === 1) {
-    return [...distinctTaskIds][0] ?? null;
-  }
-  return null;
-}
-
 function isRectMeaningfullySeen(
   absTop: number,
   height: number,
@@ -720,7 +703,6 @@ export interface TopicThreadCardProps {
   isHighlighted?: boolean;
   isReplying?: boolean;
   streamingConclusionId?: string;
-  isFlushingInbox?: boolean;
   onOpenTimeline?: (topic: TopicUnit) => void;
   onVisibleReportReplyIds?: (replyIds: readonly string[]) => void;
   onJumpToPeerTopic?: (peerTaskId: string) => void;
@@ -734,7 +716,6 @@ export interface TopicThreadCardProps {
     fallbackItemIds: string[];
   }) => void;
   onMarkTopicMode: (topic: TopicUnit, mode: "read" | "unread") => void;
-  onFlushTopicInbox: (topic: TopicUnit) => void;
   onOpenAgentBeside: (input: {
     targetAgentId: string;
     targetServerId?: string;
@@ -1273,9 +1254,6 @@ function TopicCardTaskIndicators({
   retryUploadNames,
   isReplying,
   retry,
-  flush,
-  hasFlushTarget,
-  isFlushingInbox,
   onToggleTodoStatus,
   onEditTodo,
   mayWrite,
@@ -1287,9 +1265,6 @@ function TopicCardTaskIndicators({
   retryUploadNames?: ReadonlyMap<string, string[]>;
   isReplying: boolean;
   retry: () => void;
-  flush: () => void;
-  hasFlushTarget: boolean;
-  isFlushingInbox: boolean;
 }) {
   const { t } = useTranslation();
   const showRetryBanner =
@@ -1326,17 +1301,6 @@ function TopicCardTaskIndicators({
               count: topic.pendingInboxItems.length,
             })}
           </Text>
-          {mayWrite && hasFlushTarget ? (
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={isFlushingInbox}
-              onPress={flush}
-              testID={`topic-flush-inbox-${topic.topicKey}`}
-            >
-              {t("topicWorkbench.topicStream.flushTopicNow")}
-            </Button>
-          ) : null}
         </View>
       ) : null}
 
@@ -1603,14 +1567,12 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
   isHighlighted = false,
   isReplying = false,
   streamingConclusionId,
-  isFlushingInbox = false,
   onOpenTimeline,
   onVisibleReportReplyIds,
   onJumpToPeerTopic,
   readEpoch,
   onAutoMarkRead,
   onMarkTopicMode,
-  onFlushTopicInbox,
   localTopicKey,
   onOpenAgentBeside,
   onSubmitDesktopReply,
@@ -1968,7 +1930,6 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
     [topic.rootMessageId, topic.taskId, topic.topicKey],
   );
 
-  const flushableTaskId = resolveFlushableTaskId(topic);
   const handleToggleTodoStatus = useCallback(
     (todo: WorkspaceTodoItem) => {
       if (canWrite()) onToggleTodoStatus?.(todo, topic);
@@ -1981,11 +1942,6 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
     },
     [canWrite, onEditTodo, topic],
   );
-
-  const handleFlushInbox = useCallback(() => {
-    if (!canWrite() || !flushableTaskId) return;
-    onFlushTopicInbox(topic);
-  }, [canWrite, flushableTaskId, onFlushTopicInbox, topic]);
 
   const openTopicSource = useCallback<OpenTopicSource>(
     ({ targetAgentId, targetServerId }) => {
@@ -2195,9 +2151,6 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
             retryUploadNames={retryUploadNames}
             isReplying={isReplying}
             retry={handleRetryTopic}
-            flush={handleFlushInbox}
-            hasFlushTarget={Boolean(flushableTaskId)}
-            isFlushingInbox={isFlushingInbox}
             onToggleTodoStatus={onToggleTodoStatus ? handleToggleTodoStatus : undefined}
             onEditTodo={onEditTodo ? handleEditTodo : undefined}
           />

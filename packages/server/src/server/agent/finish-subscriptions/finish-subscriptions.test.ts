@@ -930,31 +930,45 @@ test("a durable explicit report keeps the active approval and suppresses only it
   await expect.poll(() => store.list()).toEqual([]);
 });
 
-test.each(["restart", "reporting migration"] as const)(
-  "multiple held finishes from the same child survive registration until %s",
-  async (action) => {
-    const home = await mkdtemp(join(tmpdir(), "finish-inbox-recovery-"));
+test.for(["restart", "reporting migration"] as const)(
+  "multiple finishes queued for a busy parent survive registration until %s",
+  async (action, context) => {
+    const parentId = intent.callerAgentId;
+    const home = await mkdtemp(join(tmpdir(), "finish-queue-recovery-"));
     homes.push(home);
     async function open() {
       const observation = new Observation();
       const store = createJsonFinishSubscriptionStore(home);
       const dispatched: string[] = [];
+      let parentRunning = true;
+      let notify: ((agentId: string) => void) | undefined;
       const delivery = createAgentMessageDelivery({
-        shouldHoldInbox: () => true,
         classifyInbox: async () => "ordinary",
+        isRunning: (agentId) => agentId === parentId && parentRunning,
+        subscribe(listener) {
+          notify = listener;
+          return () => {
+            notify = undefined;
+          };
+        },
         dispatch: async (batch) => {
+          expect(parentRunning).toBe(false);
+          expect(batch.idleOnly).toBe(true);
+          expect(batch.admit()).toBe(true);
           dispatched.push(String(batch.prompt));
           return "turn_started";
         },
         onError: () => {},
       });
+      context.onTestFinished(() => delivery.close());
+      const queued: ReturnType<typeof delivery.enqueue>[] = [];
       const service = createFinishSubscriptions({
         store,
         followups: {
           watches: createJsonFinishSubscriptionStore(home, "watches.json"),
           reports: createJsonFinishSubscriptionStore(home, "reports.json"),
           async dispatch(record, report) {
-            await delivery.enqueue({
+            const receipt = delivery.enqueue({
               recipientId: record.callerAgentId,
               messageId: report.id,
               source: {
@@ -964,7 +978,9 @@ test.each(["restart", "reporting migration"] as const)(
               },
               prompt: report.prompt,
               subagentInbox: "ordinary",
-            }).dispatched;
+            });
+            queued.push(receipt);
+            await receipt.dispatched;
           },
         },
         open: observation.open.bind(observation),
@@ -976,7 +992,18 @@ test.each(["restart", "reporting migration"] as const)(
       });
       services.push(service);
       await service.start();
-      return { observation, store, dispatched, delivery, service };
+      return {
+        observation,
+        store,
+        dispatched,
+        delivery,
+        service,
+        queued,
+        settleParent() {
+          parentRunning = false;
+          notify?.(parentId);
+        },
+      };
     }
     const first = await open();
     const automatic = { ...intent, requireParentOwnership: true, automaticParent: true };
@@ -987,7 +1014,8 @@ test.each(["restart", "reporting migration"] as const)(
       turnId: "first",
       lastMessage: "First turn result",
     });
-    await expect.poll(() => first.delivery.getInbox?.("parent")?.count).toBe(1);
+    await expect.poll(() => first.queued.length).toBe(1);
+    expect(first.delivery.hasPending(parentId)).toBe(true);
     await first.service.register(automatic);
     await until(() => first.observation.waits.length === 2);
     first.observation.waits[1]!.result.resolve({
@@ -995,28 +1023,44 @@ test.each(["restart", "reporting migration"] as const)(
       turnId: "second",
       lastMessage: "Second turn result",
     });
-    await expect.poll(() => first.delivery.getInbox?.("parent")?.count).toBe(2);
-    const captured = async () => (await first.store.list()).map((record) => record.reportTurnId);
-    expect(await captured()).toEqual(["first", "second"]);
+    await expect.poll(() => first.queued.length).toBe(2);
+    expect(first.dispatched).toEqual([]);
+    const reportIds = first.queued.map(({ messageId }) => messageId);
+    const captured = await first.store.list();
+    expect(captured.map(({ reportTurnId }) => reportTurnId)).toEqual(["first", "second"]);
+    expect(captured.map(({ report }) => report?.id)).toEqual(reportIds);
     if (action === "reporting migration") {
-      await first.service.cancelAutomaticParent(intent.childAgentId, intent.callerAgentId);
-      expect(first.delivery.getInbox?.("parent")).toBeUndefined();
-      expect(await captured()).toEqual([]);
+      await first.service.cancelAutomaticParent(intent.childAgentId, parentId);
+      await Promise.all(
+        first.queued.map(({ dispatched }) =>
+          expect(dispatched).rejects.toMatchObject({ name: "AbortError" }),
+        ),
+      );
+      expect(first.delivery.hasPending(parentId)).toBe(false);
+      expect(await first.store.list()).toEqual([]);
+      first.settleParent();
       await first.delivery.close();
       expect(first.dispatched).toEqual([]);
       return;
     }
     await first.service.close();
     await first.delivery.close();
+    expect(first.dispatched).toEqual([]);
     const recovered = await open();
-    await expect.poll(() => recovered.delivery.getInbox?.("parent")?.count).toBe(2);
+    await expect.poll(() => recovered.queued.map(({ messageId }) => messageId)).toEqual(reportIds);
+    expect(recovered.delivery.hasPending(parentId)).toBe(true);
+    expect(recovered.dispatched).toEqual([]);
     expect(recovered.observation.waits).toEqual([]);
-    recovered.delivery.flushInbox?.("parent");
-    await recovered.delivery.close();
+    recovered.settleParent();
+    await expect(
+      Promise.all(recovered.queued.map(({ dispatched }) => dispatched)),
+    ).resolves.toEqual(["turn_started", "turn_started"]);
     await expect.poll(() => recovered.store.list()).toEqual([]);
+    expect(recovered.delivery.hasPending(parentId)).toBe(false);
     expect(recovered.dispatched).toHaveLength(1);
-    const reports = parseAgentMessages(recovered.dispatched[0]!)?.map(({ text }) => text);
-    expect(reports).toEqual([
+    const reports = parseAgentMessages(recovered.dispatched[0]!);
+    expect(reports?.map(({ id }) => id)).toEqual(reportIds);
+    expect(reports?.map(({ text }) => text)).toEqual([
       expect.stringContaining("First turn result"),
       expect.stringContaining("Second turn result"),
     ]);

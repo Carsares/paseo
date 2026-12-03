@@ -34,7 +34,6 @@ import { getParentAddressFromLabels, isMainControlAgent } from "@getpaseo/protoc
 import type { TFunction } from "i18next";
 import { SquarePen } from "lucide-react-native";
 import { AgentLimitRecovery } from "./agent-limit-recovery";
-import { PendingSubagentInboxBar } from "./agent-panel-inbox";
 import {
   compactTopicReplyDraftKey,
   TopicControlTransportNotice,
@@ -1439,7 +1438,6 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
         isSubmitLoading={false}
         agentInputDraft={agentInputDraft}
         editingSession={composerEditingSession}
-        hidePendingInboxBar={useTopicCards}
         workspaceHasTopic={workspaceHasTopic}
         onAttentionInputFocus={onAttentionInputFocus}
         onAttentionPromptSend={onAttentionPromptSend}
@@ -2447,7 +2445,6 @@ const AgentComposerSection = memo(function AgentComposerSection({
   isSubmitLoading,
   agentInputDraft,
   editingSession,
-  hidePendingInboxBar = false,
   workspaceHasTopic,
   onAttentionInputFocus,
   onAttentionPromptSend,
@@ -2464,7 +2461,6 @@ const AgentComposerSection = memo(function AgentComposerSection({
   isSubmitLoading: boolean;
   agentInputDraft: AgentInputDraft;
   editingSession: ComposerEditingSession;
-  hidePendingInboxBar?: boolean;
   workspaceHasTopic: boolean;
   onAttentionInputFocus: () => void;
   onAttentionPromptSend: () => void;
@@ -2491,7 +2487,6 @@ const AgentComposerSection = memo(function AgentComposerSection({
       isSubmitLoading={isSubmitLoading}
       agentInputDraft={agentInputDraft}
       editingSession={editingSession}
-      hidePendingInboxBar={hidePendingInboxBar}
       workspaceHasTopic={workspaceHasTopic}
       onAttentionInputFocus={onAttentionInputFocus}
       onAttentionPromptSend={onAttentionPromptSend}
@@ -2510,7 +2505,6 @@ function ActiveAgentComposer({
   isSubmitLoading,
   agentInputDraft,
   editingSession,
-  hidePendingInboxBar = false,
   workspaceHasTopic,
   onAttentionInputFocus,
   onAttentionPromptSend,
@@ -2525,7 +2519,6 @@ function ActiveAgentComposer({
   isSubmitLoading: boolean;
   agentInputDraft: AgentInputDraft;
   editingSession: ComposerEditingSession;
-  hidePendingInboxBar?: boolean;
   workspaceHasTopic: boolean;
   onAttentionInputFocus: () => void;
   onAttentionPromptSend: () => void;
@@ -2533,7 +2526,6 @@ function ActiveAgentComposer({
   onMessageSent: () => void;
   onErrorToast?: (message: string) => void;
 }) {
-  const isComposerFullscreen = useComposerFullscreen(editingSession);
   const isCompactFormFactor = useIsCompactFormFactor();
   const { onLayout: onInputAreaLayout, isBelow: isCompactComposerLayout } = useContainerWidthBelow(
     COMPACT_CONTENT_WIDTH,
@@ -2678,12 +2670,6 @@ function ActiveAgentComposer({
 
   return (
     <View style={animatedStaticStyles.inputAreaWrapper} onLayout={onInputAreaLayout}>
-      <PendingSubagentInboxBar
-        key={JSON.stringify([serverId, agentId])}
-        serverId={serverId}
-        agentId={agentId}
-        hidden={isComposerFullscreen || hidePendingInboxBar}
-      />
       <DraftComposer
         key={topicDraftKey ?? agentId}
         mainControlRoute={mainControlRoute}

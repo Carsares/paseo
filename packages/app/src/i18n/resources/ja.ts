@@ -414,12 +414,6 @@ export const ja: TranslationResources = {
     newReplies_one: "新しい返信 {{count}} 件",
     newReplies_other: "新しい返信 {{count}} 件",
     historyLoadFailed: "エージェントの履歴を読み込めませんでした",
-    inbox: {
-      pending: "保留中のレポート {{count}} 件",
-      flush: "今すぐ要約",
-      flushing: "要約中…",
-      failed: "レポートを要約できませんでした。再試行してください。",
-    },
     source: {
       status: {
         message: "メッセージ",
