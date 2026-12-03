@@ -110,10 +110,21 @@ describe("workspace task ledger RPC", () => {
         tier: "T2",
         participants: [child],
         handoffSummary: "Check the review output",
-        blockingQuestion: "Which workspace should host the report?",
         closure: { verification: { state: "not_run", privateDetail: "Do not expose" } },
       },
       [event],
+    );
+    await writeFile(
+      join(root, "tasks", `${workspaceId}.json`),
+      JSON.stringify([
+        first,
+        {
+          ...current,
+          status: "awaiting_decision",
+          blockingQuestion: "Which workspace should host the report?",
+          blockingQuestionGeneration: "b38dfca0-c49a-4868-b50b-2886edec263b",
+        },
+      ]),
     );
 
     expect(await list()).toEqual({
@@ -126,12 +137,10 @@ describe("workspace task ledger RPC", () => {
           {
             taskId: "current",
             title: "Current",
-            status: "verifying",
+            status: "in_progress",
             tier: "T2",
             participants: [child],
             handoffSummary: "Check the review output",
-            blockingQuestion: "Which workspace should host the report?",
-            blockingQuestionGeneration: current.blockingQuestionGeneration,
             verificationState: "not_run",
             recentAgentStates: [
               { agentId: child.agentId, kind: event.kind, at: event.at, lifecycle: "idle" },

@@ -2,7 +2,7 @@ import { taskEvent, taskEventLimit } from "./events.js";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import {
   renderWorkspaceTaskLedger,
   taskParticipantKey,
@@ -35,8 +35,8 @@ describe("WorkspaceTaskLedgerStore", () => {
     const original = await store.upsert(workspaceId, {
       taskId: "blocked",
       title: "Blocked",
-      blockingQuestion: "Wait?",
-      status: "awaiting_decision",
+      status: "verifying",
+      closure: { verification: { state: "blocked" } },
     });
     const input = { taskId: original.taskId, expectedUpdatedAt: original.updatedAt };
     const entered = Promise.withResolvers<void>();
@@ -67,54 +67,47 @@ describe("WorkspaceTaskLedgerStore", () => {
     expect(Date.parse(closed.updatedAt ?? "")).toBeGreaterThan(Date.parse(original.updatedAt));
   });
 
-  it("persists a legacy question's generation before reads and update selectors see it", async () => {
-    const legacyTask = await store.upsert(workspaceId, {
-      taskId: "legacy",
-      title: "Legacy",
-      status: "awaiting_decision",
-      blockingQuestion: "Which day?",
-    });
+  it("keeps a legacy question in history without making its task eligible for disposition", async () => {
+    const record = await store.upsert(workspaceId, { taskId: "legacy", title: "Legacy" });
+    const history = { ...record, status: "awaiting_decision", blockingQuestion: "Wait?" };
     const file = join(paseoHome, "tasks", `${workspaceId}.json`);
-    await writeFile(
-      file,
-      JSON.stringify([
-        { ...legacyTask, blockingQuestionGeneration: undefined, appliedReportIds: ["legacy"] },
-      ]),
-    );
-    const other = new WorkspaceTaskLedgerStore(paseoHome);
-    const [first, second, updated] = await Promise.all([
-      store.list(workspaceId),
-      other.list(workspaceId),
-      other.syncFromTurnOutcome(workspaceId, legacyTask.taskId, (current) => {
-        expect(current.blockingQuestionGeneration).toEqual(expect.any(String));
-        return { handoffSummary: "Unrelated update" };
-      }),
-    ]);
-    const generation = first[0]?.blockingQuestionGeneration;
-    expect(generation).toEqual(expect.any(String));
-    expect(second[0]?.blockingQuestionGeneration).toBe(generation);
-    expect(updated?.blockingQuestionGeneration).toBe(generation);
-    expect(updated?.appliedReportIds).toEqual(["legacy"]);
-    expect(updated?.reportBlockingQuestions).toBeUndefined();
-    expect(JSON.parse(await readFile(file, "utf8"))[0].blockingQuestionGeneration).toBe(generation);
-    expect(first[0]?.updatedAt).toBe(legacyTask.updatedAt);
+    await writeFile(file, JSON.stringify([history]));
+
+    await expect(
+      store.setBlockingTaskStatus(
+        workspaceId,
+        { taskId: record.taskId, expectedUpdatedAt: record.updatedAt, status: "deferred" },
+        () => {},
+      ),
+    ).resolves.toEqual({ status: "ineligible", task: { ...record, status: "in_progress" } });
+    await expect(store.readCommittedRecords(workspaceId)).resolves.toEqual([history]);
   });
 
-  it("assigns a fresh generation to repeated blocking text and retains it across other writes", async () => {
-    const question = { taskId: "active", blockingQuestion: "Choose an option" };
-    const first = await store.upsert(workspaceId, { ...question, title: "Active" });
-    expect(first.blockingQuestionGeneration).toEqual(expect.any(String));
-    await store.addTouchedFiles(workspaceId, question.taskId, ["response.ts"]);
-    expect((await store.list(workspaceId))[0]?.blockingQuestionGeneration).toBe(
-      first.blockingQuestionGeneration,
-    );
-    const second = await store.upsert(workspaceId, question);
-    expect(second.blockingQuestionGeneration).not.toBe(first.blockingQuestionGeneration);
-    const third = await store.syncFromTurnOutcome(workspaceId, question.taskId, {
-      blockingQuestion: question.blockingQuestion,
+  it("does not assign a generation or rewrite an old question on normal reads", async () => {
+    const record = await store.upsert(workspaceId, { taskId: "legacy", title: "Legacy" });
+    const file = join(paseoHome, "tasks", `${workspaceId}.json`);
+    const history = { ...record, status: "awaiting_decision", blockingQuestion: "Which day?" };
+    const disk = JSON.stringify([history]);
+    await writeFile(file, disk);
+
+    const other = new WorkspaceTaskLedgerStore(paseoHome);
+    const [first, second] = await Promise.all([store.list(workspaceId), other.list(workspaceId)]);
+    expect(first).toEqual([{ ...record, status: "in_progress" }]);
+    expect(second).toEqual(first);
+    await expect(readFile(file, "utf8")).resolves.toBe(disk);
+  });
+
+  it("does not write a new blocking question from a legacy upsert", async () => {
+    const record = await store.upsert(workspaceId, {
+      taskId: "active",
+      title: "Active",
+      status: "awaiting_decision",
+      blockingQuestion: "Choose an option",
     });
-    expect(third?.blockingQuestionGeneration).not.toBe(second.blockingQuestionGeneration);
-    expect((await new WorkspaceTaskLedgerStore(paseoHome).list(workspaceId))[0]).toEqual(third);
+    expect(record.status).toBe("in_progress");
+    expect(record).not.toHaveProperty("blockingQuestion");
+    expect(record).not.toHaveProperty("blockingQuestionGeneration");
+    await expect(store.readCommittedRecords(workspaceId)).resolves.toEqual([record]);
   });
 
   it("atomically merges files and report fields and notifies other instances only after changes", async () => {
@@ -545,7 +538,19 @@ describe("renderWorkspaceTaskLedger", () => {
   });
 });
 
+function useLegacyDecisionBinding() {
+  onTestFinished(
+    store.bindTaskDecisions({
+      serverId: "host",
+      list: async () => [],
+      migrate: async () => undefined,
+      expireReassigned: async () => {},
+    }),
+  );
+}
+
 it("applies a blocked report only once across retries, including after the question was answered", async () => {
+  useLegacyDecisionBinding();
   await store.upsert(workspaceId, { taskId: "release", title: "Release", status: "in_progress" });
   const report = { status: "awaiting_decision", blockingQuestion: "Who should review?" } as const;
   const first = await store.syncFromTurnOutcome(workspaceId, "release", report, {
@@ -571,6 +576,7 @@ it("applies a blocked report only once across retries, including after the quest
 });
 
 it("keeps each report bound to the question it wrote through interleaved retries and upserts", async () => {
+  useLegacyDecisionBinding();
   const taskId = "release";
   const patch = { status: "awaiting_decision", blockingQuestion: "Who should review?" } as const;
   await store.upsert(workspaceId, { taskId, title: "Release" });
@@ -599,6 +605,7 @@ it("keeps each report bound to the question it wrote through interleaved retries
 });
 
 it("does not reapply a legacy report while a newer question waits or after it is answered", async () => {
+  useLegacyDecisionBinding();
   const taskId = "release";
   const oldReportId = "old-message-id";
   const oldQuestion = { status: "awaiting_decision", blockingQuestion: "Authorize A?" } as const;

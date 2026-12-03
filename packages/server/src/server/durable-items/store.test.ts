@@ -36,7 +36,7 @@ const sourceAgentId = "lead";
 const now = new Date("2026-11-01T00:00:00.000Z").toISOString();
 
 test("retains exact task and source identity across reassignment and expired report replays", async () => {
-  const { dir, openStore } = await scenario();
+  const { dir, openStore, create } = await scenario();
   const ledger = new WorkspaceTaskLedgerStore(dir);
   const store = openStore(serverId, ledger);
   const task = await ledger.upsert(workspaceId, {
@@ -73,9 +73,19 @@ test("retains exact task and source identity across reassignment and expired rep
     source: { ...input.source, protection: "human", token: "redline" },
   });
   await ledger.upsert(workspaceId, { taskId: task.taskId, rootMessageId: "new" });
+  const authorization = await store.create({
+    ...create,
+    requestId: "authorization",
+    kind: "authorization",
+    title: "Authorize a peer",
+    evidence: [],
+  });
   expect((await store.list({ serverId, workspaceId, statusFilter: "pending" })).items).toEqual([
-    human,
+    authorization,
   ]);
+  expect(await store.readTaskDecisions(workspaceId)).toEqual(
+    expect.arrayContaining([expect.objectContaining({ item: human })]),
+  );
   const other = await store.createTaskDecision({
     ...input,
     source: { ...input.source, token: "independent-internal" },
@@ -373,7 +383,12 @@ test("competing decisions commit once, preserve the real principal, and never re
   );
   const recovered = openStore();
   await expect(recovered.list({ serverId, statusFilter: "pending" })).resolves.toMatchObject({
-    items: [{ requestId, sourceTurnId: "turn-1", status: "pending" }],
+    items: [],
+  });
+  await expect(recovered.get(create)).resolves.toMatchObject({
+    requestId,
+    sourceTurnId: "turn-1",
+    status: "pending",
   });
   const results = await Promise.allSettled([
     first.decide(decide),
@@ -486,9 +501,7 @@ test("reconciles exact task closures on read and on late creation", async () => 
   await expect(
     current.list({ serverId, workspaceId, statusFilter: "pending" }),
   ).resolves.toMatchObject({
-    items: ["unrelated", "wrong-target", "wrong-root", "authorization"].map((id) => ({
-      requestId: id,
-    })),
+    items: [{ requestId: "authorization" }],
   });
   await expect(current.decide(decide)).rejects.toMatchObject({
     item: { status: "expired", revision: 1, resolutionReason: "task_completed" },
@@ -645,7 +658,7 @@ test("recovers only acceptances superseded by an attributable topic delivery", a
       }),
     );
     const read = () => current.list({ serverId, workspaceId, statusFilter: "pending" });
-    expect((await read()).items).toHaveLength(7);
+    expect((await read()).items).toEqual([]);
 
     const replacement = binding("replacement", "ship");
     await finish(replacement);
@@ -659,7 +672,7 @@ test("recovers only acceptances superseded by an attributable topic delivery", a
       status: "completed",
     });
     // A legacy workspace has no topic even if it has durable items.
-    expect((await read()).items).toHaveLength(7);
+    expect((await read()).items).toEqual([]);
     await updateWorkspaceTopic(registry, { workspaceId, updatedAt: now, upgradeToTopic: true });
 
     const changes: WorkspaceDurableItem[] = [];
@@ -672,8 +685,19 @@ test("recovers only acceptances superseded by an attributable topic delivery", a
       "neighbor",
       "decision",
     ];
-    expect((await read()).items.map((entry) => entry.requestId)).toEqual(remaining);
-    expect((await read()).items.map((entry) => entry.requestId)).toEqual(remaining);
+    const beforeRead = await readFile(filePath, "utf8");
+    expect((await read()).items).toEqual([]);
+    expect(changes).toEqual([]);
+    await expect(readFile(filePath, "utf8")).resolves.toBe(beforeRead);
+    await current.reconcileAcceptanceReplacements(workspaceId);
+    for (const itemId of remaining) {
+      await expect(
+        current.get({ serverId, workspaceId, requestId: itemId }),
+      ).resolves.toMatchObject({
+        status: "pending",
+        revision: 0,
+      });
+    }
     const expired = { requestId, status: "expired", revision: 1, resolutionReason: "superseded" };
     expect(changes).toMatchObject([expired]);
     expect(changes[0]).not.toHaveProperty("decision");
@@ -750,7 +774,7 @@ test("a bulk dismissal cannot prove a redline after reopening the store", async 
   }
 });
 
-test("an unreadable historical proof keeps its item pending and leaves other items visible", async () => {
+test("listing ignores historical proofs and an unreadable proof preserves the pending record", async () => {
   const { filePath, logger, openStore, create } = await scenario();
   const warn = vi.spyOn(logger, "warn");
   const base = {
@@ -769,14 +793,16 @@ test("an unreadable historical proof keeps its item pending and leaves other ite
     }
     return item.requestId === verified.requestId;
   });
-  const first = await store.create(unreadable);
-  const second = await store.create(noMatch);
+  await store.create(unreadable);
+  await store.create(noMatch);
   const third = await store.create(verified);
   const persisted = await readFile(filePath, "utf8");
   await expect(store.list({ serverId, workspaceId })).resolves.toEqual({
-    items: [first, second, { ...third, bulkDismissEligible: true }],
+    items: [],
     nextCursor: null,
   });
+  expect(warn).not.toHaveBeenCalled();
+  await expect(store.get(verified)).resolves.toEqual(third);
   for (const item of [unreadable, noMatch]) {
     await expect(store.dismiss({ ...item, bulk: true, expectedRevision: 0 })).rejects.toMatchObject(
       { code: "ineligible" },
@@ -789,14 +815,15 @@ test("an unreadable historical proof keeps its item pending and leaves other ite
     { workspaceId, durableItemRequestId: unreadable.requestId, reason: "read_failed" },
     "Could not verify historical parent report",
   ];
-  expect(warn.mock.calls).toEqual([diagnostic, diagnostic]);
+  expect(warn.mock.calls).toEqual([diagnostic]);
 });
 
 test("preserves topic attribution on disk and replays only the same topic decision operation", async () => {
   const { filePath, openStore, create, decide } = await scenario();
   const topic = { taskId: "release", topicKey: "task:release", rootMessageId: "first-prompt" };
   await openStore().create({ ...create, ...topic, kind: "decision", evidence: [] });
-  await expect(openStore().listPendingWorkspaceItems(create)).resolves.toMatchObject([topic]);
+  await expect(openStore().listPendingWorkspaceItems(create)).resolves.toEqual([]);
+  await expect(openStore().get(create)).resolves.toMatchObject({ ...topic, status: "pending" });
   const action = {
     ...decide,
     topicDecisionOperationId: "topic-decision-operation",
@@ -1002,7 +1029,7 @@ test("binds Git file evidence to the current checkout HEAD and worktree fingerpr
   await expect(store.decide(decide)).resolves.toMatchObject({ status: "decided" });
 });
 
-test("isolates workspaces sharing a directory and pages only matching active items", async () => {
+test("isolates workspaces sharing a directory and pages only visible items", async () => {
   const { workspace, registry, openStore, create, decide } = await scenario();
   const other = "other-workspace";
   await registry.upsert({ ...workspace, workspaceId: other });
@@ -1010,8 +1037,9 @@ test("isolates workspaces sharing a directory and pages only matching active ite
   await expect(store.create({ ...create, workspaceId: other, evidence: [] })).rejects.toThrow(
     "source is unavailable",
   );
-  await store.create({ ...create, evidence: [] });
-  await store.create({ ...create, requestId: "second", evidence: [] });
+  await store.create({ ...create, kind: "authorization", evidence: [] });
+  await store.create({ ...create, requestId: "historical", evidence: [] });
+  await store.create({ ...create, kind: "authorization", requestId: "second", evidence: [] });
   await expect(store.decide({ ...decide, workspaceId: other })).rejects.toThrow("does not exist");
   const first = await store.list({ serverId, workspaceId, limit: 1 });
   expect(first).toMatchObject({ items: [{ requestId }], nextCursor: expect.any(String) });

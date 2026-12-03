@@ -11,7 +11,6 @@ import { useMessageImageReader } from "@/components/user-message/image-reader";
 import type {
   AgentAttachment,
   TopicReplyRouteMode,
-  WorkspaceDurableItem,
   WorkspaceTodoItem,
 } from "@getpaseo/protocol/messages";
 import { useQueryClient } from "@tanstack/react-query";
@@ -52,12 +51,6 @@ import { useRetainedPanelActive } from "@/components/retained-panel";
 import { Button } from "@/components/ui/button";
 import { useWorkspaceTasks } from "@/composer/workspace-task-ledger/query";
 import { isWeb } from "@/constants/platform";
-import { submitDurableItemDecision } from "@/durable-items/model";
-import {
-  getOnlineDurableItemsClient,
-  reconcileDurableItemDecision,
-  useWorkspaceDurableItems,
-} from "@/durable-items/queries";
 import { useLoadOlderAgentHistory } from "@/hooks/use-load-older-agent-history";
 import { useFilePicker } from "@/hooks/use-file-picker";
 import { useAppVisible } from "@/hooks/use-app-visible";
@@ -74,12 +67,9 @@ import {
   useTopicInboxReadStore,
 } from "@/stores/topic-inbox-read-store";
 import {
-  buildDurableDecisionDraftKey,
-  buildDurableDecisionKey,
   buildTopicAgentKey,
   buildTopicDisclosureKey,
   useTopicStreamViewStore,
-  type DurableTopicDecisionRequest,
   type PendingTopicScrollTarget,
   type TopicAttentionTarget,
 } from "@/stores/topic-stream-view-store";
@@ -105,7 +95,6 @@ import {
 } from "@/topic-read/queries";
 import {
   applyTopicAnchorToCache,
-  decideWorkspaceTopicOnHost,
   replyToWorkspaceTopic,
   TopicReplyRejectedError,
   useWorkspaceTopicEntries,
@@ -115,7 +104,6 @@ import { generateMessageId, type StreamItem } from "@/types/stream";
 import { DisclosureRow } from "../disclosure";
 import type { DisclosureTriggerEdge, StreamViewportHandle } from "../strategy";
 import {
-  canDecideDurableItemInTopic,
   classifyTopicCardReplies,
   getHumanPromptRootIdentity,
   projectTopicUnits,
@@ -125,7 +113,6 @@ import {
   type TopicUnit,
 } from "./model";
 import { selectTopicCardConclusion } from "./topic-control-details";
-import type { TopicDecisionSubmitInput, TopicDecisionSubmitResult } from "./topic-decision-slot";
 import { useStreamTopOverlayInset } from "../top-overlay";
 import { TOPIC_NAVIGATION_HEIGHT, TopicOverview } from "./topic-overview";
 import {
@@ -136,7 +123,6 @@ import {
 import {
   resolveFlushableTaskId,
   computeTopicReadSequence,
-  selectDecisionPrompts,
   TopicThreadCard,
   type TopicLayoutRect,
   type TopicViewportBounds,
@@ -320,7 +306,6 @@ export interface TopicStreamListProps {
     permission: UnlocatedPermission,
     watch: WatchUnlocatedPermission,
   ) => void;
-  onClaimedDecisionIds?: (ids: readonly string[]) => void;
   isTurnActive: boolean;
   isPaneFocused: boolean;
   bottomClearance?: number;
@@ -398,45 +383,16 @@ function revealMeasuredAttention({
 function useTopicAttentionState({
   pendingAttention,
   control,
-  supportsTopicControl,
-  durableItemsOnline,
-  durableResult,
-  tasksQuery,
 }: {
   pendingAttention: readonly PendingTopicAttention[];
   control: ReturnType<typeof useTopicControlObservation>["view"];
-  supportsTopicControl: boolean;
-  durableItemsOnline: boolean;
-  durableResult: ReturnType<typeof useWorkspaceDurableItems>["result"];
-  tasksQuery: ReturnType<typeof useWorkspaceTasks>["query"];
 }) {
-  const durableItems =
-    durableItemsOnline && isDurableQueryConfirmed(durableResult) ? durableResult.data : undefined;
-  const tasks =
-    tasksQuery.isSuccess && tasksQuery.fetchStatus === "idle" ? tasksQuery.data : undefined;
   return useCallback(
     (target: TopicAttentionTarget, topic?: TopicUnit): "ready" | "waiting" | "gone" => {
       if (target.kind === "reply") return "ready";
-      const authority = getAttentionAuthority(target, control, durableItems, tasks);
+      const authority = getAttentionAuthority(target, control);
       if (authority !== "ready") return authority;
       if (!topic || topic.redirectedTo) return "waiting";
-      if (target.kind === "durable_item") {
-        // The authorization drawer also opens decisions beyond the overview's primary action.
-        const { prompts } = selectDecisionPrompts(
-          topic,
-          supportsTopicControl,
-          matchTopicControl(control?.topics ?? null, topic),
-        );
-        return prompts.some(
-          (prompt) =>
-            prompt.kind === "durable_item" &&
-            prompt.item.requestId === target.requestId &&
-            prompt.item.status === "pending" &&
-            Boolean(prompt.item.topicKey || prompt.item.taskId || prompt.item.rootMessageId),
-        )
-          ? "ready"
-          : "waiting";
-      }
       const identity = topicAttentionKey("", target);
       return pendingAttention.some(
         (item) => item.topic === topic && topicAttentionKey("", item.target) === identity,
@@ -444,36 +400,16 @@ function useTopicAttentionState({
         ? "ready"
         : "waiting";
     },
-    [control, durableItems, pendingAttention, supportsTopicControl, tasks],
+    [control, pendingAttention],
   );
 }
 
 function getAttentionAuthority(
   target: Exclude<TopicAttentionTarget, { kind: "reply" }>,
   control: ReturnType<typeof useTopicControlObservation>["view"],
-  durableItems: readonly WorkspaceDurableItem[] | undefined,
-  tasks: ReturnType<typeof useWorkspaceTasks>["query"]["data"],
 ): TopicRequestState {
-  // A projected row can still be stale while its source refetches.
-  if (target.kind === "durable_item") {
-    if (!durableItems) return "waiting";
-    return durableItems.some(
-      ({ requestId, status }) => requestId === target.requestId && status === "pending",
-    )
-      ? "ready"
-      : "gone";
-  }
-  if (target.kind === "blocking_question") {
-    if (!tasks) return "waiting";
-    return tasks.some(
-      ({ taskId, status, blockingQuestionGeneration, blockingQuestion }) =>
-        taskId === target.taskId &&
-        blockingQuestionGeneration === target.generation &&
-        !["completed", "canceled", "deferred"].includes(status) &&
-        Boolean(blockingQuestion?.trim()),
-    )
-      ? "ready"
-      : "gone";
+  if (target.kind === "durable_item" || target.kind === "blocking_question") {
+    return "gone";
   }
   return permissionRequestState(control, target.requestKey);
 }
@@ -793,130 +729,6 @@ function createNoopStreamViewportHandle(
   };
 }
 
-async function submitLegacyDurableDecisionResult(input: {
-  queryClient: ReturnType<typeof useQueryClient>;
-  serverId: string;
-  workspaceId: string;
-  durableItem: WorkspaceDurableItem;
-  decision: NonNullable<TopicDecisionSubmitInput["decision"]>;
-  note?: string;
-  disconnectedMessage: string;
-  unconfirmedMessage: string;
-}): Promise<TopicDecisionSubmitResult> {
-  const onlineClient = getOnlineDurableItemsClient(input.serverId);
-  if (!onlineClient) {
-    return { outcome: "error", message: input.disconnectedMessage };
-  }
-  const legacyResult = await submitDurableItemDecision(
-    {
-      decideWorkspaceDurableItem: (request) =>
-        onlineClient.decideWorkspaceDurableItem({
-          ...request,
-          ...(input.note !== undefined ? { note: input.note } : {}),
-        }),
-    },
-    input.durableItem,
-    input.decision,
-  );
-  await reconcileDurableItemDecision(
-    input.queryClient,
-    input.serverId,
-    input.workspaceId,
-    legacyResult.item,
-  );
-  if (legacyResult.outcome === "saved") return { outcome: "saved" };
-  if (legacyResult.outcome === "evidenceStale") return { outcome: "evidenceStale" };
-  if (legacyResult.outcome === "conflict") return { outcome: "conflict" };
-  return { outcome: "error", message: input.unconfirmedMessage };
-}
-
-function mapTopicDurableDecideResponse(
-  response: Awaited<ReturnType<typeof decideWorkspaceTopicOnHost>>,
-  expectedRevision: number,
-  conflictMessage: string,
-  unconfirmedMessage: string,
-): TopicDecisionSubmitResult {
-  if (response.errorCode === "topic_decision_resume_required") {
-    return { outcome: "resumeRequired", message: response.error ?? undefined };
-  }
-  // A recorded decision can carry a warning when a changed task prevented follow-up.
-  if (response.entry) return { outcome: "saved", message: response.error ?? undefined };
-  if (
-    response.errorCode === "durable_item_evidence_stale" ||
-    response.errorCode === "DURABLE_ITEM_STALE_EVIDENCE"
-  ) {
-    return { outcome: "evidenceStale", message: response.error ?? undefined };
-  }
-  if (response.accepted === false || response.error) {
-    if (response.durableItem && response.durableItem.revision > expectedRevision) {
-      return { outcome: "conflict", message: response.error ?? conflictMessage };
-    }
-    return { outcome: "error", message: response.error ?? unconfirmedMessage };
-  }
-  return { outcome: "saved" };
-}
-
-async function sendDurableTopicDecision(input: {
-  queryClient: ReturnType<typeof useQueryClient>;
-  serverId: string;
-  scopeKey: string;
-  request: DurableTopicDecisionRequest;
-  conflictMessage: string;
-  unconfirmedMessage: string;
-}): Promise<TopicDecisionSubmitResult> {
-  const { serverId, scopeKey, request, queryClient } = input;
-  const { durableDecisionIntents, setDurableDecisionIntent } = useTopicStreamViewStore.getState();
-  const previouslyConfirmed = durableDecisionIntents[scopeKey]?.status === "resumeRequired";
-  setDurableDecisionIntent(scopeKey, { request, status: "sending" });
-  let response;
-  try {
-    response = await decideWorkspaceTopicOnHost({ ...request, queryClient, serverId });
-  } catch {
-    setDurableDecisionIntent(scopeKey, {
-      request,
-      status: previouslyConfirmed ? "resumeRequired" : "unconfirmed",
-    });
-    return { outcome: "resumeRequired" };
-  }
-  const result = mapTopicDurableDecideResponse(
-    response,
-    request.expectedRevision,
-    input.conflictMessage,
-    input.unconfirmedMessage,
-  );
-  if (result.outcome === "resumeRequired") {
-    setDurableDecisionIntent(scopeKey, { request, status: "resumeRequired" });
-  } else {
-    setDurableDecisionIntent(scopeKey, null);
-    if (result.outcome === "saved") {
-      const drafts = useTopicStreamViewStore.getState();
-      const draftKey = buildDurableDecisionDraftKey(scopeKey, request.durableItemRequestId);
-      if (drafts.decisionDraftByTopicKey[draftKey]?.trim() === (request.note ?? "")) {
-        drafts.setDecisionDraft(draftKey, "");
-      }
-    }
-  }
-  return result;
-}
-
-function mapTopicBlockingDecideResponse(
-  response: Awaited<ReturnType<typeof decideWorkspaceTopicOnHost>>,
-  unconfirmedMessage: string,
-): TopicDecisionSubmitResult {
-  if (response.errorCode === "stale_blocking_question") {
-    return {
-      outcome: "staleBlockingQuestion",
-      message: response.error ?? undefined,
-      latestBlockingQuestionGeneration: response.task?.blockingQuestionGeneration,
-      hasLatestTask: true,
-    };
-  }
-  if (response.accepted === false || response.error) {
-    return { outcome: "error", message: response.error ?? unconfirmedMessage };
-  }
-  return { outcome: "saved" };
-}
-
 export const TopicStreamList = memo(function TopicStreamList({
   serverId,
   workspaceId,
@@ -929,7 +741,6 @@ export const TopicStreamList = memo(function TopicStreamList({
   pendingPermissionsNode,
   renderOriginalPermissions,
   onOpenOriginalPermission,
-  onClaimedDecisionIds,
   isTurnActive,
   isPaneFocused,
   bottomClearance = 0,
@@ -982,8 +793,6 @@ export const TopicStreamList = memo(function TopicStreamList({
   );
   const supportsForgeAttachments = useHostFeature(serverId, "forgeSearch");
   const supportsTaskLedger = useHostFeature(serverId, "workspaceTaskLedger");
-  // COMPAT(workspaceButlerV1): added in v0.18.0, remove gate after 2027-06-01.
-  const supportsButlerV1 = useHostFeature(serverId, "workspaceButlerV1");
 
   const { query: tasksQuery } = useWorkspaceTasks(
     serverId,
@@ -1006,12 +815,6 @@ export const TopicStreamList = memo(function TopicStreamList({
     paneActive,
   );
   const { items: workspaceTodos } = useWorkspaceTodos(serverId, workspaceId, paneActive);
-  const { result: durableResult, online: durableItemsOnline } = useWorkspaceDurableItems(
-    serverId,
-    workspaceId,
-    isPaneFocused,
-  );
-  const durableItemsConfirmed = isDurableQueryConfirmed(durableResult);
   const { mutate: setTodoStatus } = useSetWorkspaceTodoStatus(serverId);
   const { hasOlder, isLoadingOlder, loadOlder } = useLoadOlderAgentHistory({
     serverId,
@@ -1101,7 +904,6 @@ export const TopicStreamList = memo(function TopicStreamList({
         topicAnchors,
         pendingInboxItems,
         todos: workspaceTodos,
-        durableItems: durableResult.data,
         readSnapshot,
         legacyReadScope,
         isTurnActive,
@@ -1114,7 +916,6 @@ export const TopicStreamList = memo(function TopicStreamList({
       agentRequiresAttention,
       agentTitleById,
       combinedItems,
-      durableResult.data,
       isTurnActive,
       legacyReadScope,
       pendingInboxItems,
@@ -1197,34 +998,19 @@ export const TopicStreamList = memo(function TopicStreamList({
     detailTopic,
     detailArchived,
     canArchiveDetail,
-    visibleTopics,
     visibleItems,
     toggleArchivedOnly,
     toggleDetailArchive,
   } = useTopicOverviewState({
     overviewScope,
     topicAliases,
-    serverId,
-    workspaceId,
-    agentKey,
     detailTopicKey,
-    supportsButlerV1,
     unreadOnly,
     topics: projection.topics,
     pendingAttention,
   });
   const detailUiKey = localTopicKey(detailTopic, topicAliases);
   useRebindTopicReply(agentKey, detailTopic, detailUiKey, supportsTopicControl);
-  useReportClaimedDecisions({
-    supportsButlerV1,
-    durableItemsOnline,
-    durableItemsConfirmed,
-    paneActive,
-    pendingAttention,
-    visibleTopics: detailTopic ? [detailTopic] : visibleTopics,
-    writeGuardFor,
-    onClaimedDecisionIds,
-  });
 
   const scrollViewRef = useRef<ScrollView>(null);
   const attentionViewportRef = useRef<View>(null);
@@ -1367,10 +1153,6 @@ export const TopicStreamList = memo(function TopicStreamList({
   const attentionState = useTopicAttentionState({
     pendingAttention,
     control: controlObservation,
-    supportsTopicControl,
-    durableItemsOnline,
-    durableResult,
-    tasksQuery,
   });
   const notifyMissingRequest = useCallback(
     () => onErrorToast?.(t("topicWorkbench.durableItems.unavailable")),
@@ -1710,29 +1492,6 @@ export const TopicStreamList = memo(function TopicStreamList({
     ],
   );
 
-  const handleActivateCompactDecision = useCallback(
-    (topic: TopicUnit, question: string, blockingQuestionGeneration?: string) => {
-      if (!writeGuardFor(topic)()) return;
-      setActiveReplyTopic(agentKey, {
-        topicKey: topic.topicKey,
-        taskId: topic.taskId,
-        rootMessageId: topic.rootMessageId,
-        leadAgentId: topic.leadAgentId,
-        leadTitle: topic.leadTitle,
-        promptPreview: topic.rootPrompt.text.slice(0, 120),
-        routeMode: "auto",
-        decisionContext: {
-          kind: "task_blocking_question",
-          taskId: topic.taskId,
-          question,
-          blockingQuestionGeneration,
-        },
-      });
-      onFocusCompactComposer?.();
-    },
-    [agentKey, onFocusCompactComposer, setActiveReplyTopic, writeGuardFor],
-  );
-
   const timelineJumpStore = useOptionalTopicMessageJumpStore();
   const handleOpenTimeline = useCallback(
     (topic: TopicUnit) => {
@@ -1766,130 +1525,6 @@ export const TopicStreamList = memo(function TopicStreamList({
       });
     },
     [agentKey, requestScrollToTopic],
-  );
-
-  const { refetch: refetchDurableItems } = durableResult;
-  const handleRefreshDurableItems = useCallback(() => {
-    void refetchDurableItems?.();
-  }, [refetchDurableItems]);
-
-  const sendDurableDecision = useCallback(
-    (scopeKey: string, request: DurableTopicDecisionRequest) =>
-      sendDurableTopicDecision({
-        queryClient,
-        serverId,
-        scopeKey,
-        request,
-        conflictMessage: t("topicWorkbench.durableItems.conflict"),
-        unconfirmedMessage: t("topicWorkbench.durableItems.unconfirmed"),
-      }),
-    [queryClient, serverId, t],
-  );
-
-  const handleResumeTopicDecision = useCallback(
-    (topicKey: string) => {
-      if (!writeGuardFor({ topicKey })()) return;
-      const scopeKey = buildDurableDecisionKey(serverId, workspaceId, agentKey, topicKey);
-      const intent = useTopicStreamViewStore.getState().durableDecisionIntents[scopeKey];
-      if (!supportsButlerV1 || !intent || intent.status === "sending") return;
-      void sendDurableDecision(scopeKey, intent.request).then((result) => {
-        if (result.outcome !== "resumeRequired" && result.message) onErrorToast?.(result.message);
-        return undefined;
-      });
-    },
-    [
-      agentKey,
-      onErrorToast,
-      sendDurableDecision,
-      serverId,
-      supportsButlerV1,
-      workspaceId,
-      writeGuardFor,
-    ],
-  );
-
-  const handleSubmitTopicDecision = useCallback(
-    async (input: TopicDecisionSubmitInput): Promise<TopicDecisionSubmitResult> => {
-      if (!writeGuardFor(input.topic)()) {
-        return { outcome: "error", message: t("topicWorkbench.control.targetChanged") };
-      }
-      const unconfirmedMessage = t("topicWorkbench.durableItems.unconfirmed");
-      if (input.resolutionKind === "durable_item" && input.durableItem && input.decision) {
-        if (
-          !supportsButlerV1 ||
-          !canDecideDurableItemInTopic(input.durableItem, input.topic.taskId)
-        ) {
-          return submitLegacyDurableDecisionResult({
-            queryClient,
-            serverId,
-            workspaceId,
-            durableItem: input.durableItem,
-            decision: input.decision,
-            note: input.note,
-            disconnectedMessage: t("workspace.terminal.hostDisconnected"),
-            unconfirmedMessage,
-          });
-        }
-        const scopeKey = buildDurableDecisionKey(
-          serverId,
-          workspaceId,
-          agentKey,
-          input.topic.topicKey,
-        );
-        if (useTopicStreamViewStore.getState().durableDecisionIntents[scopeKey]) {
-          return { outcome: "resumeRequired" };
-        }
-        const result = await sendDurableDecision(scopeKey, {
-          workspaceId,
-          mainAgentId,
-          topicKey: input.topic.topicKey,
-          taskId: input.topic.taskId,
-          rootMessageId: input.topic.rootMessageId,
-          clientMessageId: input.clientMessageId,
-          resolutionKind: "durable_item",
-          durableItemRequestId: input.durableItem.requestId,
-          expectedRevision: input.durableItem.revision,
-          decision: input.decision,
-          note: input.note,
-        });
-        if (result.outcome === "saved" && result.message) onErrorToast?.(result.message);
-        return result;
-      }
-
-      if (!supportsButlerV1) {
-        return {
-          outcome: "error",
-          message: t("topicWorkbench.topicStream.decisionLegacyHostNotice"),
-        };
-      }
-
-      const response = await decideWorkspaceTopicOnHost({
-        queryClient,
-        serverId,
-        workspaceId,
-        mainAgentId,
-        topicKey: input.topic.topicKey,
-        taskId: input.topic.taskId,
-        rootMessageId: input.topic.rootMessageId,
-        clientMessageId: input.clientMessageId,
-        resolutionKind: "task_blocking_question",
-        expectedBlockingQuestionGeneration: input.expectedBlockingQuestionGeneration,
-        note: input.note,
-      });
-      return mapTopicBlockingDecideResponse(response, unconfirmedMessage);
-    },
-    [
-      agentKey,
-      mainAgentId,
-      onErrorToast,
-      queryClient,
-      sendDurableDecision,
-      serverId,
-      supportsButlerV1,
-      t,
-      workspaceId,
-      writeGuardFor,
-    ],
   );
 
   const todoWriteScope = useCallback(
@@ -2082,16 +1717,9 @@ export const TopicStreamList = memo(function TopicStreamList({
             isReplying={replyingTopics.has(detailTopic.topicKey)}
             streamingConclusionId={streamingConclusionId}
             isFlushingInbox={flushingTopicKey === detailTopic.topicKey}
-            supportsButlerV1={supportsButlerV1}
-            durableItemsOnline={durableItemsOnline}
-            durableItemsConfirmed={durableItemsConfirmed}
-            onRefreshDurableItems={handleRefreshDurableItems}
             onOpenTimeline={timelineJumpStore ? handleOpenTimeline : undefined}
             onJumpToPeerTopic={handleJumpToPeerTopic}
             onJumpToTopic={handleJumpToRedirectTarget}
-            onSubmitTopicDecision={handleSubmitTopicDecision}
-            onResumeTopicDecision={handleResumeTopicDecision}
-            onActivateCompactDecision={handleActivateCompactDecision}
             readEpoch={projection.watermark.epoch}
             onAutoMarkRead={handleAutoMarkRead}
             onMarkTopicMode={handleMarkTopicMode}
@@ -2220,10 +1848,6 @@ function historyIsComplete(
   entriesLoading: boolean,
 ) {
   return timelineSynced && !hasOlder && !loading && !fetchingTasks && !entriesLoading;
-}
-
-function isDurableQueryConfirmed(result: ReturnType<typeof useWorkspaceDurableItems>["result"]) {
-  return result.isSuccess === undefined || (result.isSuccess && result.fetchStatus === "idle");
 }
 
 function getStreamingConclusionId(streamHead: readonly StreamItem[], isTurnActive: boolean) {
@@ -2424,22 +2048,14 @@ function useRebindTopicReply(
 function useTopicOverviewState({
   overviewScope,
   topicAliases,
-  serverId,
-  workspaceId,
-  agentKey,
   detailTopicKey,
-  supportsButlerV1,
   unreadOnly,
   topics,
   pendingAttention,
 }: {
   overviewScope: string;
   topicAliases: ReadonlyMap<string, string>;
-  serverId: string;
-  workspaceId: string;
-  agentKey: string;
   detailTopicKey: string | undefined;
-  supportsButlerV1: boolean;
   unreadOnly: boolean;
   topics: readonly TopicUnit[];
   pendingAttention: readonly PendingTopicAttention[];
@@ -2450,7 +2066,6 @@ function useTopicOverviewState({
   );
   const setArchivedOnly = useTopicStreamViewStore((state) => state.setArchivedOnly);
   const setTopicArchived = useTopicStreamViewStore((state) => state.setTopicArchived);
-  const durableDecisionIntents = useTopicStreamViewStore((state) => state.durableDecisionIntents);
   const overviewItems = useMemo(
     () => buildTopicOverviewItems(topics, pendingAttention),
     [topics, pendingAttention],
@@ -2475,25 +2090,10 @@ function useTopicOverviewState({
           archivedOnly,
           unreadOnly,
           archived: isArchived(item.topic.topicKey),
-          hasUnconfirmedDecision: Boolean(
-            supportsButlerV1 &&
-            durableDecisionIntents[
-              buildDurableDecisionKey(serverId, workspaceId, agentKey, item.topic.topicKey)
-            ],
-          ),
+          hasUnconfirmedDecision: false,
         }),
       ),
-    [
-      agentKey,
-      isArchived,
-      archivedOnly,
-      durableDecisionIntents,
-      overviewItems,
-      serverId,
-      supportsButlerV1,
-      unreadOnly,
-      workspaceId,
-    ],
+    [isArchived, archivedOnly, overviewItems, unreadOnly],
   );
   useEffect(() => {
     const reopened = overviewItems
@@ -2502,7 +2102,6 @@ function useTopicOverviewState({
     if (reopened.length) setTopicArchived(overviewScope, reopened, false);
   }, [archiveKeys, isArchived, overviewItems, overviewScope, setTopicArchived]);
 
-  const visibleTopics = useMemo(() => visibleItems.map(({ topic }) => topic), [visibleItems]);
   const detailArchived = Boolean(
     detailItem && !detailItem.urgent && isArchived(detailItem.topic.topicKey),
   );
@@ -2525,7 +2124,6 @@ function useTopicOverviewState({
     detailTopic,
     detailArchived,
     canArchiveDetail,
-    visibleTopics,
     visibleItems,
     toggleArchivedOnly,
     toggleDetailArchive,
@@ -2590,49 +2188,6 @@ function LoadOlderTopicsButton({
   );
 }
 
-function useReportClaimedDecisions({
-  supportsButlerV1,
-  durableItemsOnline,
-  durableItemsConfirmed,
-  paneActive,
-  pendingAttention,
-  visibleTopics,
-  writeGuardFor,
-  onClaimedDecisionIds,
-}: {
-  supportsButlerV1: boolean;
-  durableItemsOnline: boolean;
-  durableItemsConfirmed: boolean;
-  paneActive: boolean;
-  pendingAttention: readonly PendingTopicAttention[];
-  visibleTopics: readonly TopicUnit[];
-  writeGuardFor: (topic: TopicUnit) => () => boolean;
-  onClaimedDecisionIds?: (ids: readonly string[]) => void;
-}) {
-  const claimedDecisionIds = useMemo(() => {
-    if (!supportsButlerV1 || !durableItemsOnline || !durableItemsConfirmed || !paneActive)
-      return [];
-    const visibleKeys = new Set(visibleTopics.map(({ topicKey }) => topicKey));
-    return pendingAttention.flatMap(({ topic, target }) =>
-      target.kind === "durable_item" && visibleKeys.has(topic.topicKey) && writeGuardFor(topic)()
-        ? [target.requestId]
-        : [],
-    );
-  }, [
-    durableItemsConfirmed,
-    durableItemsOnline,
-    paneActive,
-    pendingAttention,
-    supportsButlerV1,
-    visibleTopics,
-    writeGuardFor,
-  ]);
-  useEffect(() => {
-    onClaimedDecisionIds?.(claimedDecisionIds);
-  }, [claimedDecisionIds, onClaimedDecisionIds]);
-  useEffect(() => () => onClaimedDecisionIds?.([]), [onClaimedDecisionIds]);
-}
-
 function TopicPendingAttentionList({
   items,
   agentKey,
@@ -2669,7 +2224,7 @@ function TopicPendingAttentionRow({
   workspaceId: string;
 }) {
   const { t } = useTranslation();
-  const { topic, target, kind, label } = item;
+  const { topic, target, label } = item;
   const open = useCallback(() => {
     useTopicStreamViewStore.getState().requestScrollToTopic(agentKey, topic.topicKey, true, {
       workspaceId,
@@ -2686,12 +2241,7 @@ function TopicPendingAttentionRow({
       onPress={open}
       testID="topic-detail-locate-request"
     >
-      {t(
-        kind === "permission"
-          ? "topicWorkbench.directory.permissionTag"
-          : "topicWorkbench.topicStream.decisionNeedsInputBadge",
-      )}{" "}
-      · {label}
+      {t("topicWorkbench.directory.permissionTag")} · {label}
     </Button>
   );
 }

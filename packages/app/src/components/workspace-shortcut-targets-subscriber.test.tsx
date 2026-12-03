@@ -5,17 +5,16 @@ import React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "@testing-library/react";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import type { WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { workspaceTasksQueryKey } from "@/composer/workspace-task-ledger/query";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import { useKeyboardShortcutsStore } from "@/stores/keyboard-shortcuts-store";
-import { useSessionStore, type WorkspaceDescriptor } from "@/stores/session-store";
+import { useSessionStore, type Agent, type WorkspaceDescriptor } from "@/stores/session-store";
 import { seedRuntimeWorkspaces } from "@/test/seed-session";
 import { useSidebarCollapsedSectionsStore } from "@/stores/sidebar-collapsed-sections-store";
 import { useSidebarOrderStore } from "@/stores/sidebar-order-store";
 import { useSidebarViewStore } from "@/stores/sidebar-view-store";
+import { TURN_LIVENESS_IDLE } from "@/timeline/turn-liveness";
 import type { HostProfile } from "@/types/host-connection";
 import { WorkspaceShortcutTargetsSubscriber } from "./workspace-shortcut-targets-subscriber";
 import { SidebarModelProvider } from "./sidebar/sidebar-model";
@@ -165,98 +164,128 @@ describe("WorkspaceShortcutTargetsSubscriber", () => {
   });
 
   it("publishes status-mode shortcut targets in visual status order", async () => {
-    act(() => {
-      useSidebarViewStore.getState().setGroupMode("status");
-      const session = useSessionStore.getState();
-      session.updateSessionServerInfo("srv", {
-        serverId: "srv",
-        hostname: null,
-        version: "test",
-        features: { workspaceTaskLedger: true },
-      });
-      const source = getHostRuntimeStore().getSnapshot("srv");
-      const task: WorkspaceTaskSummary = {
-        taskId: "waiting-for-decision",
-        title: "Choose the next step",
-        status: "awaiting_decision",
-        tier: "T1",
-        participants: [],
-        createdAt: "2026-01-15T00:00:00.000Z",
-        updatedAt: "2026-01-15T00:00:00.000Z",
-      };
-      queryClient.setQueryData(
-        workspaceTasksQueryKey(
+    const client = { id: "shortcut-client" } as unknown as DaemonClient;
+    const hostStore = getHostRuntimeStore();
+    const getSnapshotSpy = vi.spyOn(hostStore, "getSnapshot").mockImplementation((id) =>
+      id === "srv"
+        ? ({
+            connectionStatus: "online",
+            client,
+            clientGeneration: 1,
+            connectionEpoch: 1,
+          } as never)
+        : null,
+    );
+    try {
+      act(() => {
+        useSidebarViewStore.getState().setGroupMode("status");
+        const session = useSessionStore.getState();
+        session.updateSessionClient("srv", client, 1);
+        session.setAgentDirectoryConfirmedSource("srv", {
+          clientGeneration: 1,
+          connectionEpoch: 1,
+        });
+        const permRequest = {
+          id: "perm-1",
+          name: "exec_command",
+          title: "Approve command",
+          kind: "tool" as const,
+          provider: "codex" as const,
+        };
+        const permAgent = {
+          id: "agent-needs-input",
+          serverId: "srv",
+          workspaceId: "ws-needs-input",
+          status: "idle",
+          turn: TURN_LIVENESS_IDLE,
+          title: "Agent",
+          parentAgentId: null,
+          labels: {},
+          archivedAt: null,
+          background: false,
+          pendingPermissions: [permRequest],
+        } as unknown as Agent;
+        session.setAgents("srv", new Map([[permAgent.id, permAgent]]));
+        session.setPendingPermissions(
           "srv",
-          "ws-needs-input",
-          source?.clientGeneration,
-          source?.connectionEpoch,
-        ),
-        [task],
-      );
-      seedRuntimeWorkspaces(
-        "srv",
-        new Map([
-          [
-            "ws-done",
-            workspaceDescriptor({
-              id: "ws-done",
-              name: "Done",
-              projectId: "project-1",
-              projectDisplayName: "Project 1",
-              status: "done",
-              statusEnteredAt: new Date("2026-01-01T00:00:00.000Z"),
-            }),
-          ],
-          [
-            "ws-running-old",
-            workspaceDescriptor({
-              id: "ws-running-old",
-              name: "Running old",
-              projectId: "project-2",
-              projectDisplayName: "Project 2",
-              status: "running",
-              statusEnteredAt: new Date("2026-02-01T00:00:00.000Z"),
-            }),
-          ],
-          [
-            "ws-needs-input",
-            workspaceDescriptor({
-              id: "ws-needs-input",
-              name: "Needs input",
-              projectId: "project-1",
-              projectDisplayName: "Project 1",
-              statusEnteredAt: new Date("2026-01-15T00:00:00.000Z"),
-            }),
-          ],
-          [
-            "ws-running-new",
-            workspaceDescriptor({
-              id: "ws-running-new",
-              name: "Running new",
-              projectId: "project-2",
-              projectDisplayName: "Project 2",
-              status: "running",
-              statusEnteredAt: new Date("2026-03-01T00:00:00.000Z"),
-            }),
-          ],
-        ]),
-      );
-    });
+          new Map([
+            [
+              `${permAgent.id}:${permRequest.id}`,
+              {
+                key: `${permAgent.id}:${permRequest.id}`,
+                agentId: permAgent.id,
+                request: permRequest,
+              },
+            ],
+          ]),
+        );
+        seedRuntimeWorkspaces(
+          "srv",
+          new Map([
+            [
+              "ws-done",
+              workspaceDescriptor({
+                id: "ws-done",
+                name: "Done",
+                projectId: "project-1",
+                projectDisplayName: "Project 1",
+                status: "done",
+                statusEnteredAt: new Date("2026-01-01T00:00:00.000Z"),
+              }),
+            ],
+            [
+              "ws-running-old",
+              workspaceDescriptor({
+                id: "ws-running-old",
+                name: "Running old",
+                projectId: "project-2",
+                projectDisplayName: "Project 2",
+                status: "running",
+                statusEnteredAt: new Date("2026-02-01T00:00:00.000Z"),
+              }),
+            ],
+            [
+              "ws-needs-input",
+              workspaceDescriptor({
+                id: "ws-needs-input",
+                name: "Needs input",
+                projectId: "project-1",
+                projectDisplayName: "Project 1",
+                statusEnteredAt: new Date("2026-01-15T00:00:00.000Z"),
+              }),
+            ],
+            [
+              "ws-running-new",
+              workspaceDescriptor({
+                id: "ws-running-new",
+                name: "Running new",
+                projectId: "project-2",
+                projectDisplayName: "Project 2",
+                status: "running",
+                statusEnteredAt: new Date("2026-03-01T00:00:00.000Z"),
+              }),
+            ],
+          ]),
+        );
+      });
 
-    await act(async () => {
-      renderWithQueryClient(
-        <SidebarModelProvider>
-          <WorkspaceShortcutTargetsSubscriber enabled={true} />
-        </SidebarModelProvider>,
-      );
-    });
+      await act(async () => {
+        renderWithQueryClient(
+          <SidebarModelProvider>
+            <WorkspaceShortcutTargetsSubscriber enabled={true} />
+          </SidebarModelProvider>,
+        );
+      });
 
-    expect(useKeyboardShortcutsStore.getState().sidebarShortcutWorkspaceTargets).toEqual([
-      { serverId: "srv", workspaceId: "ws-needs-input" },
-      { serverId: "srv", workspaceId: "ws-running-new" },
-      { serverId: "srv", workspaceId: "ws-running-old" },
-      { serverId: "srv", workspaceId: "ws-done" },
-    ]);
+      expect(useKeyboardShortcutsStore.getState().sidebarShortcutWorkspaceTargets).toEqual([
+        { serverId: "srv", workspaceId: "ws-needs-input" },
+        { serverId: "srv", workspaceId: "ws-running-new" },
+        { serverId: "srv", workspaceId: "ws-running-old" },
+        { serverId: "srv", workspaceId: "ws-done" },
+      ]);
+    } finally {
+      getSnapshotSpy.mockRestore();
+    }
   });
 
   it("publishes shortcut targets from the visible host filter in project and status modes", async () => {

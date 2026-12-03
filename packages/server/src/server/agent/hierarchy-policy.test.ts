@@ -81,9 +81,7 @@ const mainControlTools = [
   "reset_agent_session",
   "upsert_workspace_task",
   "list_workspace_tasks",
-  "request_human_decision",
   "get_workspace_situation",
-  "dispatch_topic_decision",
   "assign_topic_attribution",
 ];
 
@@ -357,17 +355,8 @@ describe("agent orchestration", () => {
     expect(mainPolicy?.disabledTools).toEqual(base.disabledTools);
     expect(mainPolicy?.allowedTools).toEqual(mainControlTools);
     expect(isPaseoToolEnabled(mainPolicy, "create_agent")).toBe(true);
-    expect(isPaseoToolEnabled(mainPolicy, "request_human_decision")).toBe(true);
-    expect(
-      isPaseoToolEnabled(
-        applyHierarchyPaseoToolPolicy(
-          { disabledTools: ["request_human_decision"] },
-          main.labels,
-          0,
-        ),
-        "request_human_decision",
-      ),
-    ).toBe(false);
+    expect(isPaseoToolEnabled(mainPolicy, "request_human_decision")).toBe(false);
+    expect(isPaseoToolEnabled(mainPolicy, "dispatch_topic_decision")).toBe(false);
     expect(isPaseoToolEnabled(mainPolicy, "archive_agent")).toBe(false);
     expect(applyHierarchyPaseoToolPolicy(base, lead.labels, 1)).toBe(base);
     expect(applyHierarchyPaseoToolPolicy(undefined, root.labels, 0)).toBeUndefined();
@@ -405,7 +394,7 @@ describe("agent orchestration", () => {
     expect(prompt).toContain("Call list_profiles to select the preset");
     expect(prompt).toContain('parentReporting: "explicit" and notifyOnFinish: false');
     expect(prompt).toContain("call get_workspace_situation once");
-    expect(prompt).toContain("call dispatch_topic_decision separately");
+    expect(prompt).toContain("Only after the user explicitly replies, use send_agent_prompt");
     expect(prompt).toContain('"batch_implement"');
     expect(prompt).toContain('commitPolicy: "none"');
     expect(prompt).toContain("cap the review or review-and-fix stage at two rounds total");
@@ -426,13 +415,9 @@ describe("agent orchestration", () => {
     expect(prompt).toContain("Never combine unrelated matters into a single reply paragraph.");
     expect(prompt).toContain("respond only to the topic that triggered the current turn");
     expect(prompt).toContain("never fold in summaries of other historical topics from context");
-    expect(prompt).toContain(
-      "single-track routine completions handled directly on topic cards without waking Main Control",
-    );
-    expect(prompt).toContain("do not echo or relay single-topic updates");
-    expect(prompt).toContain(
-      "Call request_human_decision only if the tool is available and the user needs to make a decision or accept a deliverable.",
-    );
+    expect(prompt).toContain("Explicit reports are delivered to the direct parent");
+    expect(prompt).toContain("Never approve on the user's behalf.");
+    expect(prompt).not.toMatch(/request_human_decision|dispatch_topic_decision|deliveryIntent/);
     expect(prompt).not.toMatch(/git (status|diff)|Direct Level-1 children/);
     expect(buildHierarchyAppendSystemPrompt({ agent: main, ...hierarchy(main) })).toBe(prompt);
     const leadPrompt = buildHierarchyAppendSystemPrompt({ agent: explicitLead, ...graph });

@@ -85,6 +85,8 @@ contextBridge.exposeInMainWorld("paseoDesktop", {
         };
       },
       setBadgeCount: (count?: number) => ipcRenderer.invoke("paseo:window:setBadgeCount", count),
+      setBadgeWorkspaceKeys: (keys: readonly string[]) =>
+        ipcRenderer.invoke("paseo:window:setBadgeWorkspaceKeys", keys),
     }),
   },
   dialog: {

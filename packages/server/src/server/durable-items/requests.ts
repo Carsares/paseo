@@ -6,7 +6,12 @@ import type { SessionInboundMessage, SessionOutboundMessage } from "../messages.
 import type { WorkspaceRegistry } from "../workspace-registry.js";
 import { DurableItemEvidenceError } from "./evidence.js";
 import { TopicDecisionError } from "../topic-threads/reply-router.js";
-import { DurableItemConflictError, DurableItemDismissError, DurableItemStore } from "./store.js";
+import {
+  DurableItemConflictError,
+  DurableItemDismissError,
+  DurableItemStore,
+  RetiredDurableItemError,
+} from "./store.js";
 
 type DurableItemRequest = Extract<
   SessionInboundMessage,
@@ -61,7 +66,6 @@ export async function handleDurableItemRequest(
   const { type, requestId, ...input } = request;
   if (type === "workspace.durable_item.list.request") {
     try {
-      if (input.workspaceId) await context.store.prepareTaskDecisions(input.workspaceId);
       const page = await context.store.list({ ...input, serverId: context.serverId });
       return {
         type: "workspace.durable_item.list.response",
@@ -100,6 +104,7 @@ export async function handleDurableItemRequest(
           requestId: durableItemRequestId,
           expectedRevision: request.expectedRevision,
           bulk: request.bulk,
+          retireBusinessItems: true,
           serverId: context.serverId,
         },
         context.assertCurrent,
@@ -108,6 +113,8 @@ export async function handleDurableItemRequest(
     } catch (error) {
       if (error instanceof DurableItemConflictError)
         return respond(error.item, error.message, "stale_item");
+      if (error instanceof RetiredDurableItemError)
+        return respond(null, error.message, "ineligible");
       if (error instanceof DurableItemDismissError) return respond(null, error.message, error.code);
       if (error instanceof TopicDecisionError) return respond(null, error.message, "access_denied");
       context.logger.warn({ err: error, workspaceId }, "Failed to dismiss durable item");
@@ -126,6 +133,7 @@ export async function handleDurableItemRequest(
         principalId: context.principalId,
       },
       context.assertCurrent,
+      { authorizationOnly: true },
     );
     return {
       type: "workspace.durable_item.decide.response",
@@ -138,7 +146,7 @@ export async function handleDurableItemRequest(
         payload: { ...reply, item: null, error: error.message, errorCode: error.errorCode },
       };
     }
-    if (error instanceof TopicDecisionError) {
+    if (error instanceof TopicDecisionError || error instanceof RetiredDurableItemError) {
       return {
         type: "workspace.durable_item.decide.response",
         payload: { ...reply, item: null, error: error.message },

@@ -6,7 +6,6 @@ import type {
   TopicThreadEntry,
   WorkspaceDurableItem,
   WorkspaceTaskSummary,
-  WorkspaceTopicDecideResponse,
 } from "@getpaseo/protocol/messages";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -23,9 +22,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearSidebarAttention } from "@/components/sidebar/sidebar-unread-conclusions";
 import { applyWorkspaceTasksUpdateToCache } from "@/composer/workspace-task-ledger/query";
 import { queryClient as sharedQueryClient } from "@/data/query-client";
-import { applyDurableItemUpdateToCache, durableItemsQueryKey } from "@/durable-items/queries";
+import { durableItemsQueryKey } from "@/durable-items/queries";
 import { APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS } from "@/hooks/use-settings/storage";
-import { submitActiveTopicReply, TopicDecisionStaleQuestionError } from "./submit-topic-reply";
+import { submitActiveTopicReply } from "./submit-topic-reply";
 import { PaneProvider, type PaneContextValue } from "@/panels/pane-context";
 import { encodeImages } from "@/utils/encode-images";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
@@ -1803,439 +1802,9 @@ describe("TopicStreamList & read-watermark integration", () => {
     expect(screen.getByTestId("topic-thread-card-task:T-peer-2")).toBeInstanceOf(HTMLElement);
     closeTopic();
     openTopic("task:T-pushed");
-    fireEvent.click(screen.getByTestId("topic-decision-option-0"));
-    fireEvent.click(screen.getByTestId("topic-decision-submit-task:T-pushed"));
-
-    await vi.waitFor(() => {
-      expect(decideWorkspaceTopic).toHaveBeenCalledTimes(1);
-    });
-    expect(decideWorkspaceTopic).toHaveBeenCalledWith(
-      expect.objectContaining({
-        workspaceId: WORKSPACE_ID,
-        mainAgentId: MAIN_AGENT_ID,
-        topicKey: "task:T-pushed",
-        taskId: "T-pushed",
-        resolutionKind: "task_blocking_question",
-        note: "Proceed with option A",
-      }),
-    );
-
-    // Compact decision submission via submitActiveTopicReply also routes to decideWorkspaceTopic.
-    decideWorkspaceTopic.mockClear();
-    await submitActiveTopicReply({
-      queryClient: qc,
-      serverId: SERVER_ID,
-      workspaceId: WORKSPACE_ID,
-      agentId: MAIN_AGENT_ID,
-      activeReplyTopic: {
-        topicKey: "task:T-pushed",
-        taskId: "T-pushed",
-        promptPreview: "Restored topic after session reset",
-        routeMode: "auto",
-        decisionContext: {
-          kind: "task_blocking_question",
-          taskId: "T-pushed",
-          question: "Pick next step",
-        },
-      },
-      payload: { text: "Compact decision answer", attachments: [], cwd: "/repo" },
-      supportsTopicThreads: true,
-      supportsButlerV1: true,
-      supportsForgeAttachments: true,
-      disconnectedMessage: "Host disconnected",
-    });
-    expect(decideWorkspaceTopic).toHaveBeenCalledWith(
-      expect.objectContaining({
-        resolutionKind: "task_blocking_question",
-        note: "Compact decision answer",
-      }),
-    );
-  });
-
-  it.each([
-    ["resume_required", null],
-    ["lost_response", "The approval was recorded, but the task changed before follow-up delivery."],
-  ] as const)(
-    "resumes the original approval after the approval closes and a new question appears (%s)",
-    async (firstOutcome, warning) => {
-      seedSession({
-        supportsTopicThreads: true,
-        supportsTopicReadState: false,
-        supportsTaskLedger: true,
-        supportsDurableItems: true,
-        supportsButlerV1: true,
-      });
-      const taskId = "T-resume";
-      const topicKey = `task:${taskId}`;
-      const createdAt = "2026-06-01T00:00:00.000Z";
-      const updatedAt = "2026-06-01T00:01:00.000Z";
-      const approval: WorkspaceDurableItem = {
-        workspaceId: WORKSPACE_ID,
-        requestId: "saved-approval",
-        sourceAgentId: "lead-1",
-        sourceTurnId: "turn-1",
-        kind: "decision",
-        title: "Approve original plan",
-        evidence: [],
-        createdAt,
-        revision: 3,
-        status: "pending",
-        taskId,
-        topicKey,
-        rootMessageId: "m-1",
-      };
-      const approved: WorkspaceDurableItem = {
-        ...approval,
-        revision: 4,
-        status: "decided",
-        decision: "approve",
-        note: "Original conditions",
-        decidedAt: updatedAt,
-      };
-      const task: WorkspaceTaskSummary = {
-        taskId,
-        rootMessageId: "m-1",
-        title: "Approval with a follow-up",
-        tier: "T2",
-        status: "awaiting_decision",
-        participants: [{ agentId: "lead-1" }],
-        leadAgentId: "lead-1",
-        createdAt,
-        updatedAt: createdAt,
-      };
-      const newQuestion: WorkspaceTaskSummary = {
-        ...task,
-        blockingQuestion: "How should we handle the new constraint?",
-        blockingQuestionGeneration: "f5808620-b229-4dd4-9393-f07ce7892f0b",
-        updatedAt,
-      };
-      const first = Promise.withResolvers<WorkspaceTopicDecideResponse["payload"]>();
-      const response = {
-        requestId: "approval-response",
-        workspaceId: WORKSPACE_ID,
-        topicKey,
-        accepted: false,
-        durableItem: approved,
-        task: null,
-        routedTo: "none",
-        targetAgentId: null,
-        entry: null,
-        error: "The approval was saved, but the follow-up needs to be resumed.",
-        errorCode: "topic_decision_resume_required",
-      } satisfies WorkspaceTopicDecideResponse["payload"];
-      const decideWorkspaceTopic = vi
-        .fn()
-        .mockReturnValueOnce(first.promise)
-        .mockResolvedValueOnce({
-          ...response,
-          accepted: warning === null,
-          errorCode: undefined,
-          error: warning,
-          task,
-          entry: {
-            entryId: "recorded-approval",
-            workspaceId: WORKSPACE_ID,
-            mainAgentId: MAIN_AGENT_ID,
-            topicKey,
-            taskId,
-            rootMessageId: "m-1",
-            role: "system_note",
-            routedAgentId: MAIN_AGENT_ID,
-            text: "Approval recorded",
-            status: "completed",
-            seq: 1,
-            createdAt: updatedAt,
-            updatedAt,
-            origin: "decision_reply",
-            durableItemRequestId: approval.requestId,
-            decision: "approve",
-          },
-        } satisfies WorkspaceTopicDecideResponse["payload"]);
-      const listWorkspaceDurableItems = vi.fn().mockResolvedValue({
-        items: [approval],
-        nextCursor: null,
-        error: null,
-      });
-      vi.spyOn(getHostRuntimeStore(), "getSnapshot").mockReturnValue({
-        connectionStatus: "online",
-        client: { decideWorkspaceTopic, listWorkspaceDurableItems },
-      } as never);
-      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-      applyWorkspaceTasksUpdateToCache(qc, SERVER_ID, {
-        workspaceId: WORKSPACE_ID,
-        tasks: [task],
-      });
-      const onErrorToast = vi.fn();
-      const list = (
-        <QueryClientProvider client={qc}>
-          <PaneProvider value={makePaneContextValue()}>
-            <TopicStreamList
-              workspaceHasTopic
-              serverId={SERVER_ID}
-              workspaceId={WORKSPACE_ID}
-              mainAgentId={MAIN_AGENT_ID}
-              streamItems={makeStreamItems()}
-              streamHead={[]}
-              pendingPermissions={[]}
-              isTurnActive={false}
-              isPaneFocused={true}
-              onErrorToast={onErrorToast}
-            />
-          </PaneProvider>
-        </QueryClientProvider>
-      );
-      const mounted = render(list);
-      fireEvent.click(await screen.findByTestId(`topic-overview-row-${topicKey}`));
-      const approveId = `topic-decision-action-approve-${topicKey}`;
-      const resumeId = `topic-decision-resume-${topicKey}`;
-      const questionInputId = `topic-decision-input-${topicKey}`;
-      fireEvent.change(await screen.findByTestId(`topic-decision-note-input-${topicKey}`), {
-        target: { value: "Original conditions" },
-      });
-      fireEvent.click(screen.getByTestId(approveId));
-      expect(decideWorkspaceTopic).toHaveBeenCalledExactlyOnceWith({
-        workspaceId: WORKSPACE_ID,
-        mainAgentId: MAIN_AGENT_ID,
-        topicKey,
-        taskId,
-        rootMessageId: "m-1",
-        clientMessageId: expect.any(String),
-        resolutionKind: "durable_item",
-        durableItemRequestId: approval.requestId,
-        expectedRevision: 3,
-        decision: "approve",
-        note: "Original conditions",
-      });
-      const [originalRequest] = decideWorkspaceTopic.mock.calls[0]!;
-
-      listWorkspaceDurableItems.mockResolvedValue({
-        items: [approved],
-        nextCursor: null,
-        error: null,
-      });
-      await act(async () => {
-        if (firstOutcome === "resume_required") first.resolve(response);
-        else {
-          applyDurableItemUpdateToCache(qc, SERVER_ID, {
-            workspaceId: WORKSPACE_ID,
-            item: approved,
-          });
-          first.reject(new Error("Connection closed before a response"));
-        }
-      });
-      expect(screen.queryByTestId(approveId)).toBeNull();
-      expect((screen.getByTestId(resumeId) as HTMLButtonElement).disabled).toBe(false);
-      expect(screen.getByTestId(`topic-decision-resume-feedback-${topicKey}`).textContent).toBe(
-        firstOutcome === "resume_required"
-          ? "topicWorkbench.topicStream.decisionResumeRequired"
-          : "topicWorkbench.topicStream.decisionDeliveryUnconfirmed",
-      );
-
-      mounted.unmount();
-      applyWorkspaceTasksUpdateToCache(qc, SERVER_ID, {
-        workspaceId: WORKSPACE_ID,
-        tasks: [newQuestion],
-      });
-      render(list);
-      openTopic(topicKey);
-      const questionInput = screen.getByTestId(questionInputId) as HTMLTextAreaElement;
-      expect(questionInput.value).toBe("");
-      fireEvent.change(questionInput, { target: { value: "Draft for the new question" } });
-      fireEvent.click(screen.getByTestId(resumeId));
-
-      await vi.waitFor(() => expect(screen.queryByTestId(resumeId)).toBeNull());
-      expect(decideWorkspaceTopic.mock.calls).toEqual([[originalRequest], [originalRequest]]);
-      expect(onErrorToast.mock.calls).toEqual(warning === null ? [] : [[warning]]);
-      expect(screen.getByTestId(`topic-decision-question-${topicKey}`).textContent).toBe(
-        newQuestion.blockingQuestion,
-      );
-      expect((screen.getByTestId(questionInputId) as HTMLTextAreaElement).value).toBe(
-        "Draft for the new question",
-      );
-    },
-  );
-
-  it("handles stale_blocking_question end-to-end on desktop and compact paths without dropping draft", async () => {
-    seedSession({
-      supportsTopicThreads: true,
-      supportsTopicReadState: true,
-      supportsTaskLedger: true,
-      supportsButlerV1: true,
-    });
-    const gen1 = "11111111-1111-4111-8111-111111111111";
-    const gen2 = "22222222-2222-4222-8222-222222222222";
-    const markWorkspaceTopicRead = vi.fn();
-    const updatedTask = {
-      taskId: "T-stale",
-      title: "Stale question test",
-      tier: "T2" as const,
-      status: "awaiting_decision" as const,
-      participants: [{ agentId: "lead-1" }],
-      leadAgentId: "lead-1",
-      blockingQuestion: "Updated question v2?",
-      blockingQuestionGeneration: gen2,
-      createdAt: "2026-06-01T00:00:00.000Z",
-      updatedAt: "2026-06-01T00:03:00.000Z",
-    };
-    const decideWorkspaceTopic = vi
-      .fn()
-      .mockResolvedValueOnce({
-        requestId: "req-stale-1",
-        workspaceId: WORKSPACE_ID,
-        topicKey: "task:T-stale",
-        durableItem: null,
-        task: updatedTask,
-        routedTo: "none",
-        targetAgentId: null,
-        entry: null,
-        error: "The blocking question changed.",
-        errorCode: "stale_blocking_question",
-      })
-      .mockResolvedValueOnce({
-        requestId: "req-ok-2",
-        workspaceId: WORKSPACE_ID,
-        topicKey: "task:T-stale",
-        durableItem: null,
-        task: { ...updatedTask, status: "in_progress", blockingQuestion: undefined },
-        routedTo: "lead",
-        targetAgentId: "lead-1",
-        entry: null,
-        error: null,
-      });
-    vi.spyOn(getHostRuntimeStore(), "getSnapshot").mockReturnValue({
-      connectionStatus: "online",
-      client: { decideWorkspaceTopic, markWorkspaceTopicRead },
-    } as never);
-
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    applyTopicAnchorToCache(qc, SERVER_ID, {
-      workspaceId: WORKSPACE_ID,
-      mainAgentId: MAIN_AGENT_ID,
-      anchor: {
-        workspaceId: WORKSPACE_ID,
-        mainAgentId: MAIN_AGENT_ID,
-        topicKey: "task:T-stale",
-        taskId: "T-stale",
-        rootPromptText: "Check blocking conflict",
-        leadAgentId: "lead-1",
-        createdAt: "2026-06-01T00:00:00.000Z",
-        updatedAt: "2026-06-01T00:01:00.000Z",
-      },
-    });
-    applyWorkspaceTasksUpdateToCache(qc, SERVER_ID, {
-      workspaceId: WORKSPACE_ID,
-      tasks: [
-        {
-          ...updatedTask,
-          blockingQuestion: "Original question v1?",
-          blockingQuestionGeneration: gen1,
-        },
-      ],
-    });
-
-    render(
-      <QueryClientProvider client={qc}>
-        <PaneProvider value={makePaneContextValue()}>
-          <TopicStreamList
-            workspaceHasTopic
-            serverId={SERVER_ID}
-            workspaceId={WORKSPACE_ID}
-            mainAgentId={MAIN_AGENT_ID}
-            streamItems={[]}
-            streamHead={[]}
-            pendingPermissions={[]}
-            isTurnActive={false}
-            isPaneFocused={true}
-          />
-        </PaneProvider>
-      </QueryClientProvider>,
-    );
-
-    openTopic("task:T-stale");
-    const agentKey = buildTopicAgentKey(SERVER_ID, MAIN_AGENT_ID);
-    expect(useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey]).toMatchObject(
-      {
-        workspaceId: WORKSPACE_ID,
-        topicKey: "task:T-stale",
-        attention: { kind: "blocking_question", taskId: "T-stale", generation: gen1 },
-      },
-    );
+    expect(screen.queryByTestId("topic-decision-slot-task:T-pushed")).toBeNull();
+    expect(screen.queryByTestId("topic-decision-option-0")).toBeNull();
     expect(decideWorkspaceTopic).not.toHaveBeenCalled();
-    expect(markWorkspaceTopicRead).not.toHaveBeenCalled();
-
-    const input = screen.getByTestId("topic-decision-input-task:T-stale");
-    fireEvent.change(input, { target: { value: "My draft decision" } });
-    fireEvent.click(screen.getByTestId("topic-decision-submit-task:T-stale"));
-
-    // After stale_blocking_question: feedback shown, cache updated to v2 question, draft preserved!
-    await vi.waitFor(() => {
-      expect(screen.getByTestId("topic-decision-question-task:T-stale").textContent).toBe(
-        "Updated question v2?",
-      );
-      expect(screen.getByTestId("topic-decision-feedback-task:T-stale").textContent).toBe(
-        "topicWorkbench.topicStream.decisionBlockingQuestionStale",
-      );
-    });
-    expect(decideWorkspaceTopic.mock.calls[0]![0]).toMatchObject({
-      expectedBlockingQuestionGeneration: gen1,
-      note: "My draft decision",
-    });
-
-    // Re-submit after inspecting updated question -> sends gen2!
-    fireEvent.click(screen.getByTestId("topic-decision-submit-task:T-stale"));
-    await vi.waitFor(() => {
-      expect(decideWorkspaceTopic).toHaveBeenCalledTimes(2);
-    });
-    expect(decideWorkspaceTopic.mock.calls[1]![0]).toMatchObject({
-      expectedBlockingQuestionGeneration: gen2,
-      note: "My draft decision",
-    });
-
-    // Compact path: submitActiveTopicReply locks gen1 and throws TopicDecisionStaleQuestionError with latestTask.
-    decideWorkspaceTopic.mockReset();
-    decideWorkspaceTopic.mockResolvedValueOnce({
-      requestId: "req-compact-stale",
-      workspaceId: WORKSPACE_ID,
-      topicKey: "task:T-stale",
-      durableItem: null,
-      task: updatedTask,
-      routedTo: "none",
-      targetAgentId: null,
-      entry: null,
-      error: "The blocking question changed.",
-      errorCode: "stale_blocking_question",
-    });
-    await expect(
-      submitActiveTopicReply({
-        queryClient: qc,
-        serverId: SERVER_ID,
-        workspaceId: WORKSPACE_ID,
-        agentId: MAIN_AGENT_ID,
-        activeReplyTopic: {
-          topicKey: "task:T-stale",
-          taskId: "T-stale",
-          promptPreview: "Check blocking conflict",
-          routeMode: "auto",
-          decisionContext: {
-            kind: "task_blocking_question",
-            taskId: "T-stale",
-            question: "Original question v1?",
-            blockingQuestionGeneration: gen1,
-          },
-        },
-        payload: { text: "Compact draft", attachments: [], cwd: "/repo" },
-        supportsTopicThreads: true,
-        supportsButlerV1: true,
-        supportsForgeAttachments: true,
-        disconnectedMessage: "Host disconnected",
-      }),
-    ).rejects.toBeInstanceOf(TopicDecisionStaleQuestionError);
-    expect(decideWorkspaceTopic).toHaveBeenCalledWith(
-      expect.objectContaining({
-        expectedBlockingQuestionGeneration: gen1,
-        note: "Compact draft",
-      }),
-    );
   });
 
   it("keeps exact overview slots when a shared root becomes unambiguous", async () => {
@@ -2291,8 +1860,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       ...task,
       taskId: "T-shared-root-b",
       title: "Shared root task B",
-      status: "awaiting_decision",
-      blockingQuestion: "Approve task B?",
+      status: "in_progress",
     };
     const siblingTestId = `topic-overview-row-task:${sibling.taskId}`;
     const publish = (tasks: WorkspaceTaskSummary[]) =>
@@ -2300,17 +1868,17 @@ describe("TopicStreamList & read-watermark integration", () => {
         applyWorkspaceTasksUpdateToCache(qc, SERVER_ID, { workspaceId: WORKSPACE_ID, tasks }),
       );
     publish([task, sibling]);
-    await within(await screen.findByTestId("topic-overview-section-needs-you")).findByTestId(
+    await within(await screen.findByTestId("topic-overview-section-active")).findByTestId(
       siblingTestId,
     );
-    expect(rowOrder()).toEqual(["msg:b", `task:${task.taskId}`]);
+    expect(rowOrder()).toEqual(["msg:b", `task:${task.taskId}`, `task:${sibling.taskId}`]);
 
     publish([task]);
     await vi.waitFor(() => expect(screen.queryByTestId(siblingTestId)).toBeNull());
     expect(rowOrder()).toEqual(["msg:b", `task:${task.taskId}`]);
   });
 
-  it("keeps sibling tasks under one rootMessageId distinct in scroll matching and renders the legacy approval only on its owning card", () => {
+  it("keeps sibling tasks under one rootMessageId distinct in scroll matching and omits retired legacy approvals", () => {
     seedSession({
       supportsTopicThreads: true,
       supportsTopicReadState: true,
@@ -2415,9 +1983,7 @@ describe("TopicStreamList & read-watermark integration", () => {
 
     openTopic("task:T-A");
     const first = within(screen.getByTestId("topic-thread-card-task:T-A"));
-    expect(first.getByTestId("topic-decision-slot-task:T-A").textContent).toContain(
-      "Legacy unbound acceptance",
-    );
+    expect(first.queryByTestId("topic-decision-slot-task:T-A")).toBeNull();
     expect(first.queryByTestId("topic-decision-note-input-task:T-A")).toBeNull();
     closeTopic();
     openTopic("task:T-B");
@@ -2586,7 +2152,7 @@ describe("TopicStreamList & read-watermark integration", () => {
     });
   });
 
-  it("submits the draft note and durable item identity on an older host", async () => {
+  it("omits retired durable business decisions on an older host", () => {
     mockIsCompactFormFactor = true;
     seedSession({
       supportsTopicThreads: true,
@@ -2596,7 +2162,7 @@ describe("TopicStreamList & read-watermark integration", () => {
       supportsDurableItems: true,
     });
     const decideWorkspaceTopic = vi.fn();
-    const decideWorkspaceDurableItem = vi.fn(() => Promise.withResolvers<never>().promise);
+    const decideWorkspaceDurableItem = vi.fn();
     const item = {
       workspaceId: WORKSPACE_ID,
       requestId: "dur-main-decision",
@@ -2660,25 +2226,8 @@ describe("TopicStreamList & read-watermark integration", () => {
     );
 
     openTopic("task:T-main");
-    const slot = within(screen.getByTestId("topic-decision-slot-task:T-main"));
-    expect(slot.getByText("Main control decision")).toBeTruthy();
-    const approve = slot.getByTestId<HTMLButtonElement>(
-      "topic-decision-action-approve-task:T-main",
-    );
-    await vi.waitFor(() => expect(approve.disabled).toBe(false));
-    fireEvent.change(slot.getByTestId("topic-decision-note-input-task:T-main"), {
-      target: { value: "  Ready for the canary  " },
-    });
-    fireEvent.click(approve);
-    await vi.waitFor(() =>
-      expect(decideWorkspaceDurableItem).toHaveBeenCalledExactlyOnceWith({
-        workspaceId: WORKSPACE_ID,
-        durableItemRequestId: "dur-main-decision",
-        expectedRevision: 1,
-        decision: "approve",
-        note: "Ready for the canary",
-      }),
-    );
+    expect(screen.queryByTestId("topic-decision-slot-task:T-main")).toBeNull();
+    expect(decideWorkspaceDurableItem).not.toHaveBeenCalled();
     expect(decideWorkspaceTopic).not.toHaveBeenCalled();
   });
 

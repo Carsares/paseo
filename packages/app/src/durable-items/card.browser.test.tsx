@@ -454,7 +454,7 @@ it("refreshes the production conversation on focus and on activation after hidin
 const review = {
   ...pending,
   requestId: "stale-review",
-  kind: "acceptance",
+  kind: "authorization",
   evidence: [{ type: "file", path: "trace.md", fingerprint: "saved" }],
 } satisfies WorkspaceDurableItem;
 
@@ -602,11 +602,11 @@ it("blocks a stale evidence revision in both the conversation and the sidebar de
   );
   const view = within(container);
   const conversation = within(await view.findByTestId("agent-durable-items"));
-  const accept = conversation.getByRole("button", { name: "Accept" });
+  const accept = conversation.getByRole("button", { name: "Approve" });
   await expect.element(accept).toBeEnabled();
   act(() => accept.click());
   await expect.poll(() => view.getAllByText(/The evidence has changed/).length).toBe(2);
-  const actions = view.getAllByRole("button", { name: "Accept" });
+  const actions = view.getAllByRole("button", { name: "Approve" });
   expect(actions).toHaveLength(2);
   for (const action of actions) await expect.element(action).toBeDisabled();
   expect(decide).toHaveBeenCalledTimes(1);
@@ -647,7 +647,7 @@ it("dismisses only the composer reminder, restores dismissal on reload, and show
   await store.persist.rehydrate();
   root = createRoot(container);
   renderCards();
-  await expect.element(await view.findByRole("button", { name: "Accept" })).toBeEnabled();
+  await expect.element(await view.findByRole("button", { name: "Approve" })).toBeEnabled();
   expect(view.queryByRole("button", { name: "Dismiss reminder" })).toBeNull();
 
   const updated = {

@@ -1,13 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { getIsElectronRuntimeMac } from "@/constants/layout";
-import { useAllDirectoryDemand } from "./use-directory-demand";
-import { getDesktopHost } from "@/desktop/host";
-import { createMacDockBadgeCountSelector } from "@/utils/desktop-badge-state";
-import { createFaviconStatusSelector, type FaviconStatus } from "@/utils/favicon-status";
 import { isNative } from "@/constants/platform";
+import { useHosts } from "@/runtime/host-runtime";
 import { useSessionStore } from "@/stores/session-store";
 import { useSidebarViewStore } from "@/stores/sidebar-view-store";
-import { useHosts } from "@/runtime/host-runtime";
+import { useMacDockBadgeSync } from "@/utils/desktop-badge-state";
+import { createFaviconStatusSelector, type FaviconStatus } from "@/utils/favicon-status";
+import { useAllDirectoryDemand } from "./use-directory-demand";
 
 type ColorScheme = "dark" | "light";
 
@@ -65,41 +64,22 @@ function getSystemColorScheme(): ColorScheme {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
-async function updateMacDockBadge(count?: number) {
-  if (isNative || !getIsElectronRuntimeMac()) return;
-
-  const desktopWindow = getDesktopHost()?.window?.getCurrentWindow?.();
-  if (!desktopWindow || typeof desktopWindow.setBadgeCount !== "function") {
-    return;
-  }
-
-  try {
-    await desktopWindow.setBadgeCount(count);
-  } catch (error) {
-    console.warn("[useFaviconStatus] Failed to update macOS dock badge", error);
-  }
-}
-
 export function useFaviconStatus() {
   const daemons = useHosts();
   const serverIds = useMemo(() => daemons.map((daemon) => daemon.serverId), [daemons]);
   // The favicon reads the whole fleet, so it has to keep every host's directory loading even
   // though it no longer subscribes to the agent maps.
   useAllDirectoryDemand({ serverIds, enabled: !isNative });
-  // Background workspaces count exactly when the sidebar shows them.
+  const isMacDesktop = !isNative && getIsElectronRuntimeMac();
   const showBackground = useSidebarViewStore((state) => state.showBackground);
   const selectFaviconStatus = useMemo(
     () => createFaviconStatusSelector({ showBackground }),
     [showBackground],
   );
-  const selectMacDockBadgeCount = useMemo(
-    () => createMacDockBadgeCountSelector({ showBackground }),
-    [showBackground],
-  );
   const status = useSessionStore(selectFaviconStatus);
-  const dockBadgeCount = useSessionStore(selectMacDockBadgeCount);
   const [colorScheme, setColorScheme] = useState<ColorScheme>(getSystemColorScheme);
-  const lastDockBadgeCountRef = useRef<number | undefined>(undefined);
+
+  useMacDockBadgeSync(serverIds, isMacDesktop);
 
   // Listen for system color scheme changes
   useEffect(() => {
@@ -118,11 +98,4 @@ export function useFaviconStatus() {
     if (isNative) return;
     updateFavicon(status, colorScheme);
   }, [status, colorScheme]);
-
-  useEffect(() => {
-    if (isNative) return;
-    if (dockBadgeCount === lastDockBadgeCountRef.current) return;
-    lastDockBadgeCountRef.current = dockBadgeCount;
-    void updateMacDockBadge(dockBadgeCount);
-  }, [dockBadgeCount]);
 }

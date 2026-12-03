@@ -11,26 +11,14 @@ import {
   ChunkedTransportProtocolError,
 } from "@getpaseo/protocol/chunked-transport";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
-import {
-  createAgentMessageDelivery,
-  type AgentPromptSource,
-} from "./agent/agent-messages/index.js";
+import { createAgentMessageDelivery, parseAgentMessages } from "./agent/agent-messages/index.js";
 import { MainControlAuxiliaryModel } from "./agent/main-control-auxiliary-model.js";
 import type { TopicThreadEntry } from "@getpaseo/protocol/messages";
 import { AutopilotReportWakeExpiredError } from "./agent/agent-messages/delivery.js";
+import { WorkspaceTaskLedgerStore, type WorkspaceTask } from "./agent/task-ledger/index.js";
+import { autopilotGateId, type MainControlAutopilot } from "./agent/main-control-autopilot.js";
 import {
-  bindReportTaskDecision,
-  TASK_PENDING_SILENT_REPORT_LIMIT,
-  WorkspaceTaskLedgerStore,
-  type WorkspaceTask,
-} from "./agent/task-ledger/index.js";
-import {
-  autopilotGateId,
-  classifyAutopilotBlocker,
-  isAutopilotRedline,
-  type MainControlAutopilot,
-} from "./agent/main-control-autopilot.js";
-import {
+  PARENT_REPORT_REDLINE_HEADER,
   shouldBypassMainControlWakeup,
   taskReportOutcomePatch,
 } from "./agent/task-ledger/report-sync.js";
@@ -58,7 +46,6 @@ import {
   isAutomaticLocalParentSubscription,
   isFinishReportRedline,
   ParentReportRecipientUnavailableError,
-  ParentReportScopeUnavailableError,
   type FinishRegistration,
   type FinishSubscription,
   type FinishSubscriptions,
@@ -85,16 +72,11 @@ import {
 import type {
   AgentFinishReport,
   CreationSnapshot,
-  WorkspaceDurableItem,
   WorkspaceTodoDueTriggeredMessage,
 } from "@getpaseo/protocol/messages";
 import { CreationService } from "./creation/index.js";
 import { openDurableItemStore } from "./durable-items/requests.js";
-import {
-  isDecisionForTask,
-  TOPIC_REPORT_DECISION_PREFIX,
-  type DurableItemStore,
-} from "./durable-items/store.js";
+import type { DurableItemStore } from "./durable-items/store.js";
 import { reconcileDelegationFinishedAttention } from "./topic-read-state/attention.js";
 import { TopicReadStateStore, type TopicReadKey } from "./topic-read-state/store.js";
 import {
@@ -108,7 +90,6 @@ import {
   topicAnchorsBeforeReset,
 } from "./topic-threads/anchors.js";
 import type { AgentTimelineRow } from "./agent/agent-timeline-store-types.js";
-import { createTopicDecisionService } from "./topic-threads/decide.js";
 import { summarizeWorkspaceTasks } from "./task-ledger-rpc.js";
 import {
   createTopicPromptDispatcher,
@@ -134,6 +115,7 @@ import {
   AgentRunCancellationError,
   type AgentManager,
   type AgentMetricsSnapshot,
+  verifiedParentReportRunOptions,
 } from "./agent/agent-manager.js";
 import { supportsHostApprovedProviderUpdates } from "./agent/provider-installation/installation-target.js";
 import type { AgentStorage } from "./agent/agent-storage.js";
@@ -679,23 +661,8 @@ type ConfirmedAgentFinishReport = NonNullable<AgentFinishReportConfirmResult["co
 interface FinishReportWake {
   scope?: { workspaceId: string; topicKey: string };
   wakeExpired?: () => boolean;
-  autopilotDisabled?: () => boolean;
   autopilotPermit?: () => boolean;
-  blocker?: ReturnType<typeof classifyAutopilotBlocker>;
-  configuredAtAdmission?: boolean;
-  taskRedlineProof?: string;
-  assertTaskRedlineCurrent?: () => void;
 }
-
-interface FinishReportAutopilotInput extends FinishReportWake {
-  record: FinishSubscription;
-  report: AgentFinishReport;
-  childServerId: string;
-  reportedAt?: string;
-  internalTaskBlocker: boolean;
-}
-
-type FinishReportDisposition = "silent" | "internal_blocker" | "normal";
 
 interface AgentAttentionNotificationParams {
   agentId: string;
@@ -762,12 +729,6 @@ function hasLocalTaskReportBinding(
         binding.mainAgentId === record.callerAgentId,
     ) === true
   );
-}
-
-function finishReportWakeFingerprint(fingerprint: string, report: AgentFinishReport) {
-  const category = finishReportBlockerCategory(report);
-  // This identity is only persisted locally. Older wakes retain the original fingerprint.
-  return category ? `${fingerprint}:${category}` : fingerprint;
 }
 
 async function finishReportReceiptRequest(
@@ -855,31 +816,28 @@ const WS_CLOSE_INCOMPATIBLE_PROTOCOL = 4003;
 const WS_CLOSE_SERVER_SHUTDOWN = 1001;
 const WS_PROTOCOL_VERSION = 1;
 const WS_RUNTIME_METRICS_FLUSH_MS = 30_000;
+function isExplicitParentReportBatch(
+  batch: Parameters<Parameters<typeof createAgentMessageDelivery>[0]["dispatch"]>[0],
+): boolean {
+  if (!batch.shouldReportUpward || !batch.validateDispatch) return false;
+  // The queue formats the source attributes from its own records and escapes message text.
+  // Only a daemon-prepared envelope with the ID of a message in this batch can mark the run.
+  const messages = parseAgentMessages(
+    typeof batch.prompt === "string"
+      ? batch.prompt
+      : batch.prompt.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n"),
+  );
+  return (
+    messages?.some(
+      ({ id, source }) =>
+        batch.messageIds.includes(id) &&
+        source?.kind === "agent-message" &&
+        source.reportStatus !== undefined,
+    ) ?? false
+  );
+}
+
 const PARENT_REPORT_CONFIRMATION_TIMEOUT_MS = 5_000;
-const WORKSPACE_REDLINE_DECISION_PREFIX = "autopilot-workspace-parent-report:";
-
-function readTopicReportDecisionId(item: WorkspaceDurableItem): string | undefined {
-  try {
-    const identity: unknown = JSON.parse(item.requestId.slice(TOPIC_REPORT_DECISION_PREFIX.length));
-    if (
-      Array.isArray(identity) &&
-      typeof identity[1] === "string" &&
-      identity[1] &&
-      item.requestId ===
-        TOPIC_REPORT_DECISION_PREFIX + JSON.stringify([item.sourceAgentId, identity[1]])
-    )
-      return identity[1];
-  } catch {
-    // A legacy item with an unreadable report ID has no verifiable source.
-  }
-}
-
-class UnscopedRedlineReportError extends Error {
-  constructor() {
-    super("The redline report is awaiting a verified workspace decision.");
-    this.name = "UnscopedRedlineReportError";
-  }
-}
 class ParentReportConfirmationUnavailableError extends Error {
   constructor(cause?: unknown) {
     super("Parent report confirmation is unavailable", { cause });
@@ -990,11 +948,9 @@ export class VoiceAssistantWebSocketServer {
   private readonly unsubscribeWorkspaceArchiveStarts: () => void;
   private readonly taskLedger: WorkspaceTaskLedgerStore;
   private readonly unsubscribeTaskLedger: () => void;
-  private readonly unbindTaskDecisions: () => void;
   private readonly unsubscribeTopicDelegations?: () => void;
   private readonly pendingTaskUpdates = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly durableItems: DurableItemStore;
-  private readonly stopAcceptanceCapture: () => void;
   private readonly unsubscribeDurableItems: () => void;
   private readonly workspaceBaseBranch: WorkspaceBaseBranchService;
   private readonly workspaceLabelService: WorkspaceLabelService | null;
@@ -1060,7 +1016,6 @@ export class VoiceAssistantWebSocketServer {
   private readonly featureOverrides: ServerFeatureOverrides;
   private readonly topicControl?: TopicControlService;
   private readonly topicThreadStore: TopicThreadStore;
-  readonly decideTopicAction: ReturnType<typeof createTopicDecisionService>;
   private readonly topicReadState: TopicReadStateStore;
   private readonly todos: WorkspaceTodoStore;
   private readonly topicReplyRouter: ReturnType<typeof createTopicReplyRouter>;
@@ -1202,6 +1157,17 @@ export class VoiceAssistantWebSocketServer {
         const peerHandoff = batch.turnAuthorization
           ? createPeerPromptHandoff(batch.handoff)
           : undefined;
+        const runOptions = {
+          clientMessageId: batch.messageIds[0],
+          turnAuthorization: batch.turnAuthorization,
+          ...(peerHandoff
+            ? {
+                waitForProviderPrompt: true,
+                onPeerPromptSubmitting: peerHandoff.onSubmitting,
+                onPeerPromptAccepted: peerHandoff.onAccepted,
+              }
+            : {}),
+        };
         const { disposition } = await sendPreparedPromptToAgent({
           agentManager,
           agentStorage,
@@ -1218,17 +1184,9 @@ export class VoiceAssistantWebSocketServer {
           clearPendingPermissions: batch.clearPendingPermissions,
           unarchive: batch.unarchive,
           waitForCommandOutcome: batch.waitForProviderOutcome,
-          runOptions: {
-            clientMessageId: batch.messageIds[0],
-            turnAuthorization: batch.turnAuthorization,
-            ...(peerHandoff
-              ? {
-                  waitForProviderPrompt: true,
-                  onPeerPromptSubmitting: peerHandoff.onSubmitting,
-                  onPeerPromptAccepted: peerHandoff.onAccepted,
-                }
-              : {}),
-          },
+          runOptions: isExplicitParentReportBatch(batch)
+            ? verifiedParentReportRunOptions(runOptions)
+            : runOptions,
           beforeDispatch: async () => {
             if (batch.shouldReportUpward) {
               try {
@@ -1330,16 +1288,10 @@ export class VoiceAssistantWebSocketServer {
     );
     this.taskLedger = new WorkspaceTaskLedgerStore(paseoHome);
     this.unsubscribeTaskLedger = this.taskLedger.subscribe(
-      (workspaceId, writtenTasks, assertCurrent) => {
+      (workspaceId, _writtenTasks, assertCurrent) => {
         this.scheduleWorkspaceTaskUpdate(workspaceId);
-        // Queue the durable write while the terminal task snapshot is still current.
-        void this.durableItems
-          .reconcileTaskClosures(workspaceId, writtenTasks)
-          .catch((err) =>
-            this.logger.warn({ err, workspaceId }, "Could not expire task-bound durable items"),
-          );
-        void this.syncWorkspaceTaskGates(workspaceId, assertCurrent).catch((err) =>
-          this.logger.warn({ err, workspaceId }, "Could not synchronize task decision gates"),
+        void this.bindWorkspaceTaskTopics(workspaceId, assertCurrent).catch((err) =>
+          this.logger.warn({ err, workspaceId }, "Could not synchronize task topics"),
         );
       },
     );
@@ -1378,73 +1330,21 @@ export class VoiceAssistantWebSocketServer {
       workspaceRegistry: this.workspaceRegistry,
       agentStorage: this.agentStorage,
       logger: this.logger,
-      proveHistoricalBlocker: (item) => this.proveHistoricalBlocker(item),
     });
-    this.unbindTaskDecisions = this.taskLedger.bindTaskDecisions({
-      serverId,
-      list: (workspaceId) => this.durableItems.readTaskDecisions(workspaceId),
-      migrate: (workspaceId, task, generation) =>
-        this.migrateLegacyTaskDecision(workspaceId, task, generation),
-      expireReassigned: (workspaceId, task, previous) =>
-        this.durableItems.expireReassignedTaskDecisions(
-          workspaceId,
-          task,
-          previous.serverId ?? this.serverId,
-          previous.agentId,
-          previous.requestId,
-        ),
-    });
-    this.registerUntaskedRedlineValidator();
     this.topicControl = this.openTopicControl(paseoHome, serverId);
-    this.stopAcceptanceCapture = this.registerTopicAcceptanceCapture();
     this.unsubscribeDurableItems = this.durableItems.subscribe((item) =>
       this.publishDurableItem(item),
     );
-    void this.durableItems
-      .reconcileTaskClosures()
-      .catch((err) =>
-        this.logger.warn({ err }, "Could not recover expired task-bound durable items"),
-      );
     void this.workspaceRegistry
       .listAll()
       .then(async (workspaces) => {
         for (const { workspaceId, archivedAt, background } of workspaces) {
-          if (archivedAt || background || this.connectionLifecycle === "stopping") continue;
-          try {
-            if (this.agentManager.mainControlAutopilot)
-              await this.syncWorkspaceTaskGates(workspaceId);
-            else await this.taskLedger.list(workspaceId);
-          } catch (err) {
-            this.logger.warn({ err, workspaceId }, "Could not recover workspace task decisions");
-          }
+          if (!archivedAt && !background && this.connectionLifecycle !== "stopping")
+            await this.bindWorkspaceTaskTopics(workspaceId);
         }
         return undefined;
       })
-      .catch((err) => this.logger.warn({ err }, "Could not recover workspace task decisions"));
-    void this.durableItems
-      .reconcileAcceptanceReplacements()
-      .catch((err) => this.logger.warn({ err }, "Could not recover superseded acceptances"));
-    this.decideTopicAction = createTopicDecisionService({
-      serverId,
-      store: this.topicThreadStore,
-      router: this.topicReplyRouter,
-      workspaceRegistry: this.workspaceRegistry,
-      taskLedger: this.taskLedger,
-      durableItems: this.durableItems,
-      withCurrentAcceptance: (scope, item, commit, approve) =>
-        this.topicControl?.withCurrentAcceptance(item, commit, scope, approve) ?? commit(),
-      broadcast: (message) => {
-        if (message.type === "workspace.durable_item.updated")
-          this.syncAutopilotDecision(message.payload.item);
-        if (
-          message.type === "workspace.topic.thread.updated" ||
-          message.type === "workspace.durable_item.updated"
-        ) {
-          this.broadcast(wrapSessionMessage(message));
-        }
-      },
-      logger: this.logger,
-    });
+      .catch((err) => this.logger.warn({ err }, "Could not restore workspace task topics"));
     this.workspaceLabelService = workspaceLabelService ?? null;
     const requiredServices = requireWebSocketServices({
       scheduleService,
@@ -2089,37 +1989,7 @@ export class VoiceAssistantWebSocketServer {
     );
   }
 
-  private async migrateLegacyTaskDecision(
-    workspaceId: string,
-    task: WorkspaceTask,
-    generation: string,
-  ) {
-    const workspace = await this.workspaceRegistry.get(workspaceId);
-    if (!workspace || workspace.archivedAt || workspace.background) return;
-    const mains = (await this.agentStorage.listByWorkspaces(new Set([workspaceId]))).filter(
-      (agent) => !agent.archivedAt && !agent.internal && isMainControlAgentLabels(agent.labels),
-    );
-    const main = mains.length === 1 ? mains[0] : undefined;
-    if (!main) return;
-    return this.durableItems.createTaskDecision({
-      workspaceId,
-      task,
-      sourceAgentId: main.id,
-      sourceTurnId: generation,
-      summary: task.blockingQuestion,
-      topicKey: workspace.topic ? `task:${task.taskId}` : undefined,
-      rootMessageId: task.rootMessageId,
-      source: {
-        type: "legacy_task_question",
-        serverId: this.serverId,
-        token: generation,
-        taskCreatedAt: task.createdAt,
-        protection: "human",
-      },
-    });
-  }
-
-  private async syncWorkspaceTaskGates(workspaceId: string, assertCurrent?: () => void) {
+  private async bindWorkspaceTaskTopics(workspaceId: string, assertCurrent?: () => void) {
     const autopilot = this.agentManager.mainControlAutopilot;
     if (!autopilot) return;
     await this.taskLedger.withTaskSnapshot(workspaceId, async (tasks) => {
@@ -2132,83 +2002,40 @@ export class VoiceAssistantWebSocketServer {
         return;
       assertCurrent?.();
       autopilot.bindTopics(workspaceId, tasks, true);
-      await this.durableItems.withTaskDecisions(workspaceId, async (decisions) => {
-        for (const { item } of decisions) {
-          if (item.source?.protection === "human")
-            await this.syncAutopilotDecision(item, assertCurrent);
-        }
-        await autopilot.syncBlockers(workspaceId, tasks.filter(isActiveWorkspaceTask));
-      });
     });
   }
 
   private publishDurableItem(
     item: Parameters<Parameters<DurableItemStore["subscribe"]>[0]>[0],
   ): void {
-    if (item.source?.protection === "internal") return;
-    if (item.source) {
-      this.scheduleWorkspaceTaskUpdate(item.workspaceId);
-      if (item.status !== "pending") this.syncAutopilotDecision(item);
-    } else {
-      this.syncAutopilotDecision(item);
-    }
-    if (item.kind === "acceptance") {
-      void this.topicControl
-        ?.refreshWorkspace(item.workspaceId)
-        .catch((err: unknown) =>
-          this.logger.warn(
-            { err, workspaceId: item.workspaceId },
-            "Failed to refresh topic acceptance",
-          ),
-        );
+    if (item.kind !== "authorization") return;
+    const store = this.agentManager.mainControlAutopilot;
+    if (store) {
+      const id = autopilotGateId("durable", item.workspaceId, item.requestId);
+      const source = this.agentManager.getAgent(item.sourceAgentId);
+      const topicKey = item.taskId ? "task:" + item.taskId : item.topicKey;
+      const belongsToMain =
+        source?.workspaceId === item.workspaceId &&
+        isMainControlAgentLabels(source.labels) &&
+        (!topicKey || /^(?:msg|task):.+$/u.test(topicKey));
+      let gate: Promise<void> | undefined;
+      if (item.status !== "pending") gate = store.resolveGate(id);
+      else if (belongsToMain)
+        gate = store.registerGate({ workspaceId: item.workspaceId, topicKey }, id);
+      void gate?.catch((err) =>
+        this.logger.warn(
+          { err, workspaceId: item.workspaceId },
+          "Could not synchronize authorization gate",
+        ),
+      );
     }
     if (this.featureOverrides.workspaceButlerV1 === false) return;
-    void this.durableItems.projectBulkDismissEligibility(item).then((projected) =>
-      this.broadcast(
-        wrapSessionMessage({
-          type: "workspace.durable_item.updated",
-          payload: { workspaceId: item.workspaceId, item: projected },
-        }),
-      ),
+    this.broadcast(
+      wrapSessionMessage({
+        type: "workspace.durable_item.updated",
+        payload: { workspaceId: item.workspaceId, item },
+      }),
     );
-  }
-
-  private syncAutopilotDecision(
-    item: Parameters<Parameters<DurableItemStore["subscribe"]>[0]>[0],
-    assertCurrent?: () => void,
-  ): Promise<void> | undefined {
-    const store = this.agentManager.mainControlAutopilot;
-    if (!store || item.kind === "acceptance" || item.source?.protection === "internal") return;
-    const id = autopilotGateId("durable", item.workspaceId, item.requestId);
-    const source = this.agentManager.getAgent(item.sourceAgentId);
-    const topicKey = item.taskId ? "task:" + item.taskId : item.topicKey;
-    const belongsToMain =
-      source?.workspaceId === item.workspaceId &&
-      isMainControlAgentLabels(source.labels) &&
-      (!topicKey || /^(?:msg|task):.+$/u.test(topicKey));
-    // Agent tools generate UUIDs; this ID is only emitted by verified parent report delivery.
-    const verifiedReport =
-      item.kind === "decision" &&
-      (topicKey
-        ? item.requestId.startsWith(TOPIC_REPORT_DECISION_PREFIX)
-        : item.requestId.startsWith(WORKSPACE_REDLINE_DECISION_PREFIX));
-    let operation: Promise<void> | undefined;
-    let canInstall = verifiedReport ? !!assertCurrent : belongsToMain;
-    if (item.source?.protection === "human") canInstall = !!item.topicKey;
-    if (item.status !== "pending") operation = store.resolveGate(id);
-    else if (canInstall)
-      operation = store.registerGate(
-        { workspaceId: item.workspaceId, topicKey },
-        id,
-        assertCurrent,
-      );
-    void operation?.catch((err) =>
-      this.logger.warn(
-        { err, workspaceId: item.workspaceId },
-        "Could not synchronize autopilot decision",
-      ),
-    );
-    return operation;
   }
 
   private openTopicControl(paseoHome: string, serverId: string): TopicControlService | undefined {
@@ -2217,7 +2044,6 @@ export class VoiceAssistantWebSocketServer {
       this.featureOverrides.workspaceTopicThreads !== false &&
       this.featureOverrides.topicWorkbenchV1 !== false &&
       this.featureOverrides.workspaceButlerV1 !== false &&
-      this.featureOverrides.workspaceDurableItemsV1 !== false &&
       this.agentManager.topicDelegations
     ) {
       return new TopicControlService({
@@ -2230,8 +2056,6 @@ export class VoiceAssistantWebSocketServer {
           this.reconcileReadDelegationAttention(scope, turn.targetAgentId),
         requireMain: this.topicReplyRouter.requireMain,
         listTasks: (workspaceId) => this.taskLedger.list(workspaceId),
-        expireSupersededAcceptances: (workspaceId, isSuperseded) =>
-          this.durableItems.expireSupersededAcceptances(workspaceId, isSuperseded),
         listItems: async (workspaceId) => {
           const items = [];
           let cursor: string | undefined;
@@ -2291,16 +2115,6 @@ export class VoiceAssistantWebSocketServer {
       .catch((err: unknown) =>
         this.logger.warn({ err, agentId }, "Could not reconcile read delegation attention"),
       );
-  }
-
-  private registerTopicAcceptanceCapture(): () => void {
-    const controls = this.topicControl;
-    return controls
-      ? this.durableItems.registerAcceptanceHandling({
-          capture: (source, create) => controls.captureAcceptance(source, create),
-          reconcile: (workspaceId) => controls.reconcileSupersededAcceptances(workspaceId),
-        })
-      : () => {};
   }
 
   private workspaceTopicFeatures(): {
@@ -2470,10 +2284,8 @@ export class VoiceAssistantWebSocketServer {
     this.mainControlAuxiliaryModel.close();
     this.unsubscribeWorkspaceArchiveStarts();
     this.unsubscribeTaskLedger();
-    this.unbindTaskDecisions();
     this.unsubscribeTopicDelegations?.();
     this.unsubscribeDurableItems();
-    this.stopAcceptanceCapture();
     this.topicControl?.close();
     for (const timer of this.pendingTaskUpdates.values()) clearTimeout(timer);
     this.pendingTaskUpdates.clear();
@@ -3100,16 +2912,6 @@ export class VoiceAssistantWebSocketServer {
       mainControlAuxiliaryModel: this.mainControlAuxiliaryModel,
       topicControl: this.topicControl,
       persistTopicAnchor: (anchor) => this.persistTopicAnchor(anchor),
-      decideWorkspaceTopic:
-        this.featureOverrides.workspaceButlerV1 === false
-          ? undefined
-          : (request, principalId, assertCurrent) =>
-              this.decideTopicAction(request, {
-                origin: "decision_reply",
-                serverId: this.serverId,
-                principalId,
-                assertCurrent,
-              }),
       publishTopicReadUpdate: (message) => this.broadcast({ type: "session", message }),
       publishTodoUpdate: (message) => this.broadcast({ type: "session", message }),
       workspaceBaseBranch: this.workspaceBaseBranch,
@@ -4645,14 +4447,11 @@ export class VoiceAssistantWebSocketServer {
     messageId: string;
     taskId: string;
     rootMessageId?: string;
-    title?: string;
-    wake: FinishReportWake;
-    wakeCompletedDelegation: boolean;
-    providerTopicCopy: boolean;
-  }): Promise<FinishReportDisposition> {
-    const { record, report, childServerId, messageId, taskId, rootMessageId, title, wake } = input;
+    preserveCompletion: boolean;
+  }): Promise<void> {
+    const { record, report, childServerId, messageId, taskId, rootMessageId } = input;
     const status = report.parentReportStatus;
-    if (!status) return "normal";
+    if (!status) return;
     const context = await this.readTaskReportContext(
       record,
       taskId,
@@ -4660,371 +4459,77 @@ export class VoiceAssistantWebSocketServer {
       report.id,
       rootMessageId,
     );
-    if (!context) return "normal";
+    if (!context) return;
     const { workspaceId, mainAgentId, workspace, task, ownedTask, parentAgent } = context;
 
-    const topicKey = `task:${taskId}`;
-    const scope = { workspaceId, mainAgentId };
     const summary = report.prompt.replace(/^Report to parent \((?:completed|blocked)\):\n\n/, "");
-    const [{ childLabels, touchedFiles }, archivedLocalParticipants, existingEntries] =
-      await Promise.all([
-        this.readReportChild(record, childServerId, workspace.cwd),
-        this.readArchivedLocalTaskParticipants(
-          task,
-          mainAgentId,
-          record.childAgentId,
-          childServerId,
-        ),
-        workspace.topic ? this.topicThreadStore.list(scope, topicKey) : [],
-      ]);
-    const alreadyLanded =
-      !input.providerTopicCopy &&
-      existingEntries.some(
-        (entry) => entry.sourceMessageId === messageId && entry.origin === "subagent_report",
-      );
+    const [{ childLabels, touchedFiles }, archivedLocalParticipants] = await Promise.all([
+      this.readReportChild(record, childServerId, workspace.cwd),
+      this.readArchivedLocalTaskParticipants(task, mainAgentId, record.childAgentId, childServerId),
+    ]);
     const source = {
       kind: "agent-message",
       agentId: record.childAgentId,
       serverId: childServerId,
       taskId,
     };
-    const canBypass = (current: Readonly<WorkspaceTask>, tasks: readonly WorkspaceTask[]) =>
-      !!workspace.topic &&
-      !input.wakeCompletedDelegation &&
-      report.event === "finished" &&
-      (current.silentReportIds?.length ?? 0) < TASK_PENDING_SILENT_REPORT_LIMIT &&
-      !current.participants.some((participant) => {
-        if (participant.boundBy !== mainAgentId) return false;
-        const participantServerId = participant.serverId ?? this.serverId;
-        if (participant.agentId === record.childAgentId && participantServerId === childServerId) {
-          return false;
-        }
-        if (
-          participantServerId === this.serverId &&
-          archivedLocalParticipants.has(participant.agentId)
-        ) {
-          return false;
-        }
-        return true;
-      }) &&
-      shouldBypassMainControlWakeup({
-        workspaceId,
-        parentAgent: { workspaceId, labels: parentAgent.labels },
-        topicMainMatches: true,
-        explicit: true,
-        status,
-        escalateToParent: report.escalateToParent,
-        childAgentId: record.childAgentId,
-        childServerId,
-        localServerId: this.serverId,
-        childLabels,
-        task: current,
-        tasks,
-        shouldHoldInbox: this.shouldHoldSubagentInbox(mainAgentId, source),
-        hasBufferedTaskReports: this.agentMessages.hasPendingTaskReport(
-          mainAgentId,
-          taskId,
-          messageId,
-        ),
-        summary,
-        touchedFiles,
-        sourceKind: source.kind,
-      });
-    const autopilotScope = { workspaceId, topicKey };
-    const autopilot = this.agentManager.mainControlAutopilot;
-    const autopilotConfigured = await this.taskReportAutopilotConfigured(
-      wake,
-      autopilotScope,
-      mainAgentId,
-    );
-    const classifiedTechnical = this.classifyFinishReportBlocker(report) === "technical";
-    let technical = false;
-    let internalBlocker = false;
-    let pendingAtCompletion: readonly WorkspaceDurableItem[] | undefined;
-    const reportToken = wake.taskRedlineProof ?? messageId;
-    const updatedTask = await this.taskLedger.syncFromTurnOutcome(
+    await this.taskLedger.syncFromTurnOutcome(
       workspaceId,
       taskId,
-      async (current, tasks) => {
-        // The ledger records disposition before the card. A retry cannot apply an old
-        // completion to newer task state just to finish writing the card.
-        if (
-          wake.blocker !== "redline_gate" &&
-          (current.silentReportIds?.includes(messageId) || alreadyLanded)
-        )
-          return {};
+      (current, tasks) => {
+        if (current.silentReportIds?.includes(messageId)) return {};
         if (!ownedTask(current) || !isActiveWorkspaceTask(current)) return null;
-        const enabled = autopilotConfigured && autopilot?.setting(autopilotScope).status !== "off";
-        technical =
-          classifiedTechnical && (finishReportBlockerCategory(report) === "technical" || enabled);
-        internalBlocker = technical && enabled;
-        const pending =
-          pendingAtCompletion ??
-          (await this.durableItems.listPendingWorkspaceItems({
-            workspaceId,
-            serverId: this.serverId,
-          }));
-        const pendingDecision = pending.some((item) => {
-          if (item.kind === "authorization") return false;
-          if (item.source)
+        // Keep the existing conditions for allowing the child's completion to close a task.
+        const canClose =
+          status === "completed" &&
+          input.preserveCompletion &&
+          !!workspace.topic &&
+          report.event === "finished" &&
+          !current.participants.some((participant) => {
+            if (participant.boundBy !== mainAgentId) return false;
+            const participantServerId = participant.serverId ?? this.serverId;
             return (
-              isDecisionForTask(item, current) &&
-              item.source.protection === "human" &&
               !(
-                item.source.type === "task_report" &&
-                item.source.serverId === childServerId &&
-                item.sourceAgentId === record.childAgentId &&
-                item.source.token === reportToken
+                participant.agentId === record.childAgentId && participantServerId === childServerId
+              ) &&
+              !(
+                participantServerId === this.serverId &&
+                archivedLocalParticipants.has(participant.agentId)
               )
             );
-          // COMPAT(legacyTaskReportGate): added in v0.18.0. Treat pre-source items as
-          // possible blockers only, without claiming their ownership or clearing them.
-          return item.taskId === current.taskId || item.topicKey === topicKey;
+          }) &&
+          shouldBypassMainControlWakeup({
+            workspaceId,
+            parentAgent: { workspaceId, labels: parentAgent.labels },
+            topicMainMatches: true,
+            explicit: true,
+            status,
+            escalateToParent: report.escalateToParent,
+            childAgentId: record.childAgentId,
+            childServerId,
+            localServerId: this.serverId,
+            childLabels,
+            task: current,
+            tasks,
+            shouldHoldInbox: this.shouldHoldSubagentInbox(mainAgentId, source),
+            hasBufferedTaskReports: this.agentMessages.hasPendingTaskReport(
+              mainAgentId,
+              taskId,
+              messageId,
+            ),
+            summary,
+            touchedFiles,
+            sourceKind: source.kind,
+          });
+        return taskReportOutcomePatch({
+          status,
+          summary,
+          bypassMainControl: canClose,
+          touchedFiles,
         });
-        const bypassMainControl =
-          wake.blocker !== "redline_gate" &&
-          !internalBlocker &&
-          !pendingDecision &&
-          canBypass(current, tasks);
-        return {
-          ...taskReportOutcomePatch({ status, summary, bypassMainControl, touchedFiles }),
-          silentReportId: bypassMainControl ? messageId : undefined,
-        };
       },
-      {
-        reportId: reportToken,
-        legacyReportId: wake.taskRedlineProof ? messageId : undefined,
-        assertCurrent: wake.assertTaskRedlineCurrent,
-        withRelatedStore:
-          status === "completed"
-            ? (commit) =>
-                this.durableItems.withPendingWorkspaceItems(
-                  { workspaceId, serverId: this.serverId },
-                  (items) => {
-                    pendingAtCompletion = items;
-                    return commit();
-                  },
-                )
-            : undefined,
-        beforeCommit: async (current, next) => {
-          if (status !== "blocked" || alreadyLanded || current.silentReportIds?.includes(messageId))
-            return;
-          const { item, previousTaskUpdatedAt } = await this.durableItems.registerTaskDecision(
-            {
-              workspaceId,
-              task: current,
-              sourceAgentId: record.childAgentId,
-              sourceTurnId:
-                record.reportTurnId ?? decodeParentReportIdentity(report.id).turnId ?? report.id,
-              summary: [...summary].slice(0, 600).join(""),
-              topicKey: workspace.topic ? topicKey : undefined,
-              rootMessageId: current.rootMessageId,
-              source: {
-                type: "task_report",
-                serverId: childServerId,
-                token: reportToken,
-                taskCreatedAt: current.createdAt,
-                protection: technical ? "internal" : "human",
-              },
-            },
-            wake.assertTaskRedlineCurrent,
-          );
-          if (previousTaskUpdatedAt !== current.updatedAt) return;
-          const currentDecision =
-            current.decisionRef &&
-            (await this.durableItems.get({
-              workspaceId,
-              serverId: this.serverId,
-              requestId: current.decisionRef.requestId,
-            }));
-          if (
-            currentDecision?.status !== "pending" ||
-            currentDecision.source?.type !== "agent_request"
-          )
-            bindReportTaskDecision(next, item);
-          if (item.status === "pending" && workspace.topic && wake.blocker !== "redline_gate")
-            await this.syncAutopilotDecision(item, wake.assertTaskRedlineCurrent);
-        },
-      },
+      { reportId: messageId },
     );
-    const bypassMainControl =
-      alreadyLanded || updatedTask?.silentReportIds?.includes(messageId) === true;
-    if (wake.blocker === "redline_gate") return "normal";
-    if (bypassMainControl && !alreadyLanded) {
-      const { entry, changed } = await this.topicThreadStore.appendReportEntry({
-        ...scope,
-        topicKey,
-        taskId,
-        rootMessageId: task.rootMessageId ?? rootMessageId,
-        authorAgentId: record.childAgentId,
-        authorTitle: title,
-        sourceMessageId: messageId,
-        reportStatus: status,
-        blockerCategory: finishReportBlockerCategory(report),
-        text: summary,
-      });
-      this.broadcast(
-        wrapSessionMessage({
-          type: "workspace.topic.thread.updated",
-          payload: { ...scope, entry },
-        }),
-      );
-      if (changed) this.enrichTopicReport(entry);
-    }
-    if (bypassMainControl && status === "completed") {
-      await this.agentManager.markTeamConclusionUnread(mainAgentId, workspaceId);
-    }
-    if (bypassMainControl) return "silent";
-    return internalBlocker ? "internal_blocker" : "normal";
-  }
-
-  private async readRootPromptTextFromMain(
-    mainAgentId: string,
-    rootMessageId: string,
-  ): Promise<string> {
-    const rows = await this.agentManager.getTimelineRows(mainAgentId).catch(() => []);
-    const found = rows.find(
-      ({ item }) =>
-        item.type === "user_message" &&
-        (item.messageId === rootMessageId || item.clientMessageId === rootMessageId),
-    )?.item;
-    return found?.type === "user_message" ? found.text : "";
-  }
-
-  private async syncLightweightTopicFinishReport(input: {
-    record: FinishSubscription;
-    report: AgentFinishReport;
-    childServerId: string;
-    messageId: string;
-    rootMessageId: string;
-    title?: string;
-  }): Promise<boolean> {
-    const { record, report, childServerId, messageId, rootMessageId, title } = input;
-    if (
-      report.event !== "finished" ||
-      report.parentReportStatus !== "completed" ||
-      this.featureOverrides.workspaceButlerV1 === false
-    ) {
-      return false;
-    }
-    const mainAgentId = record.callerAgentId;
-    const storedParent = await this.agentStorage.get(mainAgentId);
-    const parentAgent = this.agentManager.getAgent(mainAgentId) ?? storedParent;
-    const workspaceId = parentAgent?.workspaceId;
-    if (!workspaceId || storedParent?.archivedAt || !isMainControlAgentLabels(parentAgent.labels)) {
-      return false;
-    }
-    const workspace = await this.workspaceRegistry.get(workspaceId);
-    if (!workspace?.topic || workspace.archivedAt) return false;
-
-    const topicKey = `msg:${rootMessageId}`;
-    const scope = { workspaceId, mainAgentId };
-    const summary = report.prompt.replace(/^Report to parent \((?:completed|blocked)\):\n\n/, "");
-    const [{ childLabels, touchedFiles }, tasks, snapshot] = await Promise.all([
-      this.readReportChild(record, childServerId, workspace.cwd),
-      this.taskLedger.list(workspaceId),
-      this.topicThreadStore.listWithAnchors(scope, topicKey),
-    ]);
-    const alreadyLanded = snapshot.entries.some(
-      (entry) => entry.sourceMessageId === messageId && entry.origin === "subagent_report",
-    );
-    if (alreadyLanded) {
-      await this.agentManager.markTeamConclusionUnread(mainAgentId, workspaceId);
-      return true;
-    }
-    if (
-      await this.hasOtherLightweightTopicTrack(
-        {
-          ...scope,
-          rootMessageId,
-          agentId: record.childAgentId,
-          serverId: childServerId,
-        },
-        tasks,
-      )
-    ) {
-      return false;
-    }
-    const source = {
-      kind: "agent-message",
-      agentId: record.childAgentId,
-      serverId: childServerId,
-      rootMessageId,
-    };
-    const bypassAllowed = shouldBypassMainControlWakeup({
-      workspaceId,
-      parentAgent: { workspaceId, labels: parentAgent.labels },
-      topicMainMatches: true,
-      explicit: true,
-      status: "completed",
-      escalateToParent: report.escalateToParent,
-      childAgentId: record.childAgentId,
-      childServerId,
-      localServerId: this.serverId,
-      childLabels,
-      task: null,
-      tasks,
-      rootMessageId,
-      shouldHoldInbox: this.shouldHoldSubagentInbox(mainAgentId, source),
-      hasBufferedTaskReports: this.agentMessages.hasPendingTopicReport(
-        mainAgentId,
-        rootMessageId,
-        messageId,
-      ),
-      summary,
-      touchedFiles,
-      sourceKind: source.kind,
-    });
-    if (!bypassAllowed) return false;
-
-    let hasPendingDurableDecision = false;
-    await this.durableItems.withPendingWorkspaceItems(
-      { workspaceId, serverId: this.serverId },
-      async (items) => {
-        hasPendingDurableDecision = items.some(
-          (item) =>
-            (item.kind === "acceptance" || item.kind === "decision") && item.topicKey === topicKey,
-        );
-      },
-    );
-    if (hasPendingDurableDecision) return false;
-
-    const existingAnchor = snapshot.anchors.find((anchor) => anchor.topicKey === topicKey);
-    if (!existingAnchor) {
-      const rootPromptText = await this.readRootPromptTextFromMain(mainAgentId, rootMessageId);
-      await this.persistTopicAnchor(
-        {
-          ...scope,
-          topicKey,
-          rootMessageId,
-          rootPromptText,
-          leadAgentId: record.childAgentId,
-          leadServerId: childServerId,
-          ...(title ? { leadTitle: title } : {}),
-        },
-        tasks,
-      );
-    }
-
-    const { entry, changed } = await this.topicThreadStore.appendReportEntry({
-      ...scope,
-      topicKey,
-      rootMessageId,
-      authorAgentId: record.childAgentId,
-      authorTitle: title,
-      sourceMessageId: messageId,
-      reportStatus: "completed",
-      text: summary,
-    });
-    this.broadcast(
-      wrapSessionMessage({
-        type: "workspace.topic.thread.updated",
-        payload: { ...scope, entry },
-      }),
-    );
-    if (changed) this.enrichTopicReport(entry);
-    await this.agentManager.markTeamConclusionUnread(mainAgentId, workspaceId);
-    return true;
   }
 
   private async hasOtherLightweightTopicTrack(
@@ -5092,67 +4597,6 @@ export class VoiceAssistantWebSocketServer {
       this.remoteFinishedSupersessions.delete(
         this.remoteFinishedSupersessions.values().next().value!,
       );
-  }
-
-  private async finalizeSilentTaskReport(
-    mainAgentId: string,
-    taskId: string | undefined,
-    rootMessageId: string | undefined,
-    messageId: string,
-    report: AgentFinishReport,
-    silentDelivery: boolean,
-    localSpecialistId: string | undefined,
-  ): Promise<void> {
-    if (report.parentReportStatus !== "completed") return;
-    if (!taskId && !rootMessageId) return;
-    const workspaceId =
-      this.agentManager.getAgent(mainAgentId)?.workspaceId ??
-      (await this.agentStorage.get(mainAgentId))?.workspaceId;
-    if (!workspaceId) return;
-    // The receipt has committed the visible report, including recovered deliveries.
-    if (localSpecialistId) {
-      this.reconcileReadDelegationAttention({ workspaceId, mainAgentId }, localSpecialistId);
-    }
-    if (taskId) {
-      // The ledger marker survives an interruption after the report receipt commits.
-      const pending =
-        silentDelivery ||
-        (await this.taskLedger.list(workspaceId)).some(
-          (task) => task.taskId === taskId && task.silentReportIds?.includes(messageId),
-        );
-      if (!pending) return;
-      await this.sendSilentTaskNotificationOnce(
-        mainAgentId,
-        `task:${taskId}`,
-        messageId,
-        report.prompt,
-      );
-      await this.taskLedger.acknowledgeSilentReport(workspaceId, taskId, messageId);
-      return;
-    }
-    if (!silentDelivery || !rootMessageId) return;
-    await this.sendSilentTaskNotificationOnce(
-      mainAgentId,
-      `msg:${rootMessageId}`,
-      messageId,
-      report.prompt,
-    );
-  }
-
-  private async sendSilentTaskNotificationOnce(
-    mainAgentId: string,
-    topicKey: string,
-    messageId: string,
-    prompt: string,
-  ): Promise<void> {
-    await this.parentReportReceipts.send({
-      agentId: mainAgentId,
-      messageId: `silent-topic-notification:${messageId}`,
-      request: { messageId },
-      // Keep the successful send in memory if committing its receipt fails.
-      retryIfUnsent: () => false,
-      send: () => this.notifySilentTeamConclusion(mainAgentId, topicKey, prompt, messageId),
-    });
   }
 
   private async readFinishReportDelegation(
@@ -5295,513 +4739,6 @@ export class VoiceAssistantWebSocketServer {
     };
   }
 
-  private async tryHandleSilentFinishReport(input: {
-    record: FinishSubscription;
-    report: AgentFinishReport;
-    childServerId: string;
-    messageId: string;
-    taskId: string | undefined;
-    rootMessageId: string | undefined;
-    title: string | undefined;
-    reportedAt: string | undefined;
-    wake: FinishReportWake;
-    wakeCompletedDelegation: boolean;
-    providerTopicCopy: boolean;
-  }): Promise<FinishReportDisposition> {
-    const {
-      record,
-      report,
-      childServerId,
-      messageId,
-      taskId,
-      rootMessageId,
-      title,
-      reportedAt,
-      wake,
-    } = input;
-    if (
-      report.parentReportStatus === undefined ||
-      this.featureOverrides.workspaceButlerV1 === false
-    )
-      return "normal";
-    let disposition: FinishReportDisposition = "normal";
-    if (taskId) {
-      disposition = await this.syncTaskFinishReport({
-        record,
-        report,
-        childServerId,
-        messageId,
-        taskId,
-        rootMessageId,
-        title,
-        wake,
-        wakeCompletedDelegation: input.wakeCompletedDelegation,
-        providerTopicCopy: input.providerTopicCopy,
-      });
-    } else if (
-      rootMessageId &&
-      report.parentReportStatus === "completed" &&
-      !input.wakeCompletedDelegation
-    ) {
-      if (
-        await this.syncLightweightTopicFinishReport({
-          record,
-          report,
-          childServerId,
-          messageId,
-          rootMessageId,
-          title,
-        })
-      )
-        disposition = "silent";
-    }
-    if (disposition === "silent" && report.parentReportStatus === "blocked" && reportedAt) {
-      await this.agentManager.notifyPersistedBlockedSubagentReport(
-        record.callerAgentId,
-        JSON.stringify([
-          childServerId,
-          record.childAgentId,
-          decodeParentReportIdentity(report.id).id,
-        ]),
-        reportedAt,
-      );
-    }
-    return disposition;
-  }
-
-  private classifyFinishReportBlocker(report: AgentFinishReport) {
-    if (report.parentReportStatus !== "blocked" || report.event !== "finished") return undefined;
-    return classifyAutopilotBlocker(
-      report.prompt.replace(/^Report to parent \(blocked\):\n\n/, ""),
-      report.escalateToParent === true,
-      report.blockerCategory,
-    );
-  }
-
-  private async taskReportAutopilotConfigured(
-    wake: FinishReportWake,
-    scope: NonNullable<FinishReportWake["scope"]>,
-    mainAgentId: string,
-  ): Promise<boolean> {
-    if (wake.scope?.workspaceId !== scope.workspaceId || wake.scope.topicKey !== scope.topicKey)
-      return false;
-    // Keep the admission classification if archive revokes the workspace permit.
-    // The ledger separately checks whether the user has disabled automatic advancement.
-    if (wake.configuredAtAdmission) return true;
-    const store = this.agentManager.mainControlAutopilot;
-    if (!store || !wake.autopilotPermit?.()) return false;
-    const tasks = await this.taskLedger.list(scope.workspaceId);
-    if (!wake.autopilotPermit()) return false;
-    store.bindTopics(scope.workspaceId, tasks);
-    return (
-      this.agentManager.supportsMainControlAutopilot(mainAgentId) === true &&
-      store.setting(scope).status !== "off"
-    );
-  }
-
-  private async admitFinishReportAutopilotWake(input: {
-    recipientId: string;
-    report: AgentFinishReport;
-    topicKey?: string;
-    reportWakeId: string;
-    fingerprint: string;
-    blocker: FinishReportWake["blocker"];
-    observeWake?: ReturnType<MainControlAutopilot["captureReportWake"]>;
-  }): Promise<FinishReportWake> {
-    const { recipientId, report, topicKey, reportWakeId, fingerprint, blocker, observeWake } =
-      input;
-    const store = this.agentManager.mainControlAutopilot;
-    if (!store || !observeWake || !topicKey) return {};
-    const recipient =
-      this.agentManager.getAgent(recipientId) ?? (await this.agentStorage.get(recipientId));
-    if (!recipient?.workspaceId || !isMainControlAgentLabels(recipient.labels)) return {};
-    const scope = { workspaceId: recipient.workspaceId, topicKey };
-    let wasConfigured = store.setting(scope).status !== "off";
-    const autopilotPermit = await this.agentManager.authorizeWorkspaceAutopilot(
-      scope.workspaceId,
-      recipientId,
-    );
-    if (!autopilotPermit()) {
-      if (store.setting(scope).status === "off") return {};
-      return { scope, blocker, autopilotPermit, wakeExpired: () => true };
-    }
-    const admitted: FinishReportWake = { scope, blocker, autopilotPermit };
-    if (report.parentReportStatus === "blocked" && topicKey.startsWith("task:")) {
-      admitted.configuredAtAdmission = await this.taskReportAutopilotConfigured(
-        admitted,
-        scope,
-        recipientId,
-      );
-    }
-    if (
-      report.event === "permission-required" ||
-      (report.parentReportStatus === "blocked" && blocker !== "technical")
-    )
-      return admitted;
-    // Save the first observation before validation or confirmation can outlive this daemon.
-    const wakeExpired = await store.admitReportWake(reportWakeId, observeWake(scope), fingerprint);
-    return {
-      ...admitted,
-      wakeExpired,
-      autopilotDisabled: () => {
-        // Reports that arrive with autopilot off still use ordinary delivery.
-        const configured = store.setting(scope).status !== "off";
-        wasConfigured ||= configured;
-        return wasConfigured && !configured;
-      },
-    };
-  }
-
-  private async finishReportAutopilotPolicy(input: FinishReportAutopilotInput) {
-    const { record, report, childServerId, reportedAt } = input;
-    const policy = await this.getFinishReportAutopilotWake(input);
-    if (report.parentReportStatus === "blocked" && reportedAt && !policy?.suppressBlocker) {
-      await this.agentManager.notifyPersistedBlockedSubagentReport(
-        record.callerAgentId,
-        JSON.stringify([
-          childServerId,
-          record.childAgentId,
-          decodeParentReportIdentity(report.id).id,
-        ]),
-        reportedAt,
-      );
-    }
-    return policy;
-  }
-
-  private async getFinishReportAutopilotWake({
-    record,
-    scope,
-    wakeExpired,
-    autopilotDisabled,
-    autopilotPermit,
-    blocker,
-    internalTaskBlocker,
-  }: FinishReportAutopilotInput) {
-    const store = this.agentManager.mainControlAutopilot;
-    if (!store || !scope) return undefined;
-    if (autopilotPermit?.()) {
-      const tasks = await this.taskLedger.list(scope.workspaceId);
-      if (autopilotPermit()) store.bindTopics(scope.workspaceId, tasks);
-    }
-    if (autopilotPermit?.() !== true) {
-      return {
-        scope,
-        wakeExpired: () => true,
-        mayWake: () => false,
-        suppressBlocker: internalTaskBlocker,
-      };
-    }
-    if (!wakeExpired) return { scope, wakeExpired: () => false };
-    const cannotWake = () => !autopilotPermit() || wakeExpired() || autopilotDisabled?.() === true;
-    return {
-      scope,
-      wakeExpired: cannotWake,
-      mayWake: () => {
-        if (cannotWake() || store.get(scope).pausePending) return false;
-        return (
-          store.setting(scope).status === "off" ||
-          (store.mayWake(scope) &&
-            this.agentManager.supportsMainControlAutopilot(record.callerAgentId) !== false)
-        );
-      },
-      suppressBlocker:
-        blocker === "technical" &&
-        (wakeExpired() ||
-          (store.setting(scope).status !== "off" &&
-            this.agentManager.supportsMainControlAutopilot(record.callerAgentId) === true)),
-    };
-  }
-
-  // COMPAT(taskRedlineReceipt): added in v0.18.0. Older redline receipts
-  // can only recover the migrated item for their recorded generation.
-  private async recoverLegacyTaskRedlineGate(
-    workspaceId: string,
-    task: WorkspaceTask,
-    reportId: string,
-    assertCurrent?: () => void,
-  ): Promise<void> {
-    const generation = task.reportBlockingQuestions?.find(
-      (binding) => binding.reportId === reportId,
-    )?.blockingQuestionGeneration;
-    if (!generation || generation !== task.blockingQuestionGeneration || !task.decisionRef) return;
-    const migrated = await this.durableItems.get({
-      workspaceId,
-      serverId: this.serverId,
-      requestId: task.decisionRef.requestId,
-    });
-    if (
-      migrated?.status === "pending" &&
-      isDecisionForTask(migrated, task) &&
-      migrated.source?.type === "legacy_task_question" &&
-      migrated.source.token === generation
-    )
-      await this.syncAutopilotDecision(migrated, assertCurrent);
-  }
-
-  private async readHistoricalBlockerSource(item: WorkspaceDurableItem) {
-    const { workspaceId, sourceAgentId, sourceTurnId, rootMessageId } = item;
-    const reportId = readTopicReportDecisionId(item);
-    const delegations = this.agentManager.topicDelegations;
-    if (!reportId || !delegations) return;
-    const source = await this.agentStorage.get(sourceAgentId);
-    if (!source || source.workspaceId !== workspaceId || source.internal) return;
-    const parent = getParentAddressFromLabels(source.labels, this.serverId);
-    if (!parent || parent.serverId !== this.serverId) return;
-    const main = await this.agentStorage.get(parent.agentId);
-    if (
-      main?.workspaceId !== workspaceId ||
-      main.archivedAt ||
-      main.internal ||
-      !isMainControlAgentLabels(main.labels)
-    )
-      return;
-    const delegation = await delegations.forReport({
-      workspaceId,
-      mainAgentId: main.id,
-      agentId: sourceAgentId,
-      serverId: this.serverId,
-      turnId: sourceTurnId,
-      reportId,
-    });
-    if (
-      !delegation?.reportIds?.includes(reportId) ||
-      delegation.rootMessageId !== rootMessageId ||
-      delegation.taskId ||
-      (delegation.turnId !== sourceTurnId && delegation.runToken !== sourceTurnId)
-    )
-      return;
-    return { source, mainAgentId: main.id, reportId };
-  }
-
-  private async proveHistoricalBlocker(item: WorkspaceDurableItem): Promise<boolean> {
-    const { workspaceId, sourceAgentId, rootMessageId, summary } = item;
-    const archivePermit = captureWorkspaceArchivePermit(this.workspaceRegistry, workspaceId);
-    if (!archivePermit() || summary === undefined || isAutopilotRedline(summary)) return false;
-    const reportSource = await this.readHistoricalBlockerSource(item);
-    if (!reportSource) return false;
-    const { source, mainAgentId, reportId } = reportSource;
-    const messageId = JSON.stringify([this.serverId, sourceAgentId, reportId]);
-    const matchesReceipt = async (title: string) => {
-      // An accepted receipt binds the exact report ID, text, and structured category.
-      // A receipt from before category persistence cannot match either fingerprint.
-      for (const blockerCategory of ["technical", "clarification"] as const) {
-        const fingerprint = fingerprintMessageRequest({
-          ...parentReportReceiptPayload(
-            { childAgentId: sourceAgentId },
-            {
-              prompt: `Report to parent (blocked):\n\n${summary}`,
-              parentReportStatus: "blocked",
-              title,
-            },
-          ),
-          blockerCategory,
-        });
-        if (
-          (await this.parentReportReceipts.outcome(mainAgentId, messageId, fingerprint)) ===
-          "accepted"
-        )
-          return true;
-      }
-      return false;
-    };
-    for (const title of new Set([resolveReportTitle(sourceAgentId, source.title) ?? "", ""])) {
-      if (await matchesReceipt(title)) return archivePermit();
-    }
-    // The sender may have been renamed since the report was delivered.
-    const thread = await this.topicThreadStore.list({ workspaceId, mainAgentId }, item.topicKey);
-    const report = thread.find(
-      (entry) =>
-        entry.sourceMessageId === messageId &&
-        entry.origin === "subagent_report" &&
-        entry.authorAgentId === sourceAgentId &&
-        entry.rootMessageId === rootMessageId &&
-        entry.reportStatus === "blocked",
-    );
-    return !!report?.authorTitle && (await matchesReceipt(report.authorTitle)) && archivePermit();
-  }
-
-  private registerUntaskedRedlineValidator(): void {
-    this.finishSubscriptions?.setUntaskedRedlineValidator?.(async (record, dispatchMessageId) => {
-      if (await this.usesDirectRedlineDelivery(record, this.serverId)) return;
-      const workspaceId = await this.readUntaskedRedlineWorkspace(record, record.reportTurnId);
-      if (
-        record.rootMessageId &&
-        !(await this.hasUntaskedRedlineDelegation({
-          record,
-          workspaceId,
-          rootMessageId: record.rootMessageId,
-          sourceTurnId: record.reportTurnId,
-          dispatchMessageId,
-        }))
-      )
-        throw new ParentReportScopeUnavailableError(
-          "This redline report needs a verified workspace decision. Ask Main Control to assign the work in a topic before retrying.",
-        );
-    });
-  }
-
-  private async usesDirectRedlineDelivery(record: FinishSubscription, childServerId: string) {
-    if (record.serverId || record.callerServerId || childServerId !== this.serverId) return false;
-    const parent = await this.agentStorage.get(record.callerAgentId);
-    if (!parent || parent.internal || parent.archivedAt) return false;
-    const workspaceId = parent.workspaceId;
-    const workspace = workspaceId ? await this.workspaceRegistry.get(workspaceId) : undefined;
-    if (
-      workspaceId &&
-      (!workspace ||
-        workspace.archivedAt ||
-        isWorkspaceArchivePending(this.workspaceRegistry, workspaceId))
-    )
-      return false;
-    // COMPAT(legacyMainControlRedline): added in v0.18.0. Keep while topic-less Main Control workspaces are supported.
-    if (isMainControlAgentLabels(parent.labels) && (!workspace || workspace.topic)) return false;
-    const child =
-      this.agentManager.getAgent(record.childAgentId) ??
-      (await this.agentStorage.get(record.childAgentId));
-    const address = getParentAddressFromLabels(child?.labels, this.serverId);
-    return address?.agentId === record.callerAgentId && address.serverId === this.serverId;
-  }
-
-  private async hasUntaskedRedlineDelegation({
-    record,
-    workspaceId,
-    rootMessageId,
-    sourceTurnId,
-    dispatchMessageId,
-    reportId,
-  }: {
-    record: FinishSubscription;
-    workspaceId: string;
-    rootMessageId: string;
-    sourceTurnId: string | undefined;
-    dispatchMessageId?: string;
-    reportId?: string;
-  }): Promise<boolean> {
-    if (!sourceTurnId) return false;
-    const delegation = await this.agentManager.topicDelegations?.forReport({
-      workspaceId,
-      mainAgentId: record.callerAgentId,
-      agentId: record.childAgentId,
-      serverId: this.serverId,
-      turnId: sourceTurnId,
-      messageId: dispatchMessageId,
-      reportId,
-    });
-    return delegation?.rootMessageId === rootMessageId && !delegation.taskId;
-  }
-
-  private async readUntaskedRedlineWorkspace(
-    record: FinishSubscription,
-    sourceTurnId: string | undefined,
-  ) {
-    const { callerAgentId } = record;
-    const main =
-      this.agentManager.getAgent(callerAgentId) ?? (await this.agentStorage.get(callerAgentId));
-    const workspaceId = main?.workspaceId;
-    if (
-      !sourceTurnId ||
-      record.serverId ||
-      record.callerServerId ||
-      !workspaceId ||
-      !this.agentManager.mainControlAutopilot ||
-      this.featureOverrides.workspaceButlerV1 === false ||
-      this.featureOverrides.workspaceDurableItemsV1 === false
-    )
-      throw new ParentReportScopeUnavailableError(
-        "This redline report needs a verified workspace decision. Ask Main Control to assign the work in a topic before retrying.",
-      );
-    const workspace = await this.workspaceRegistry.get(workspaceId);
-    if (!workspace?.topic || workspace.archivedAt || !isMainControlAgentLabels(main.labels))
-      throw new ParentReportScopeUnavailableError(
-        "This redline report needs a verified workspace decision. Ask Main Control to assign the work in a topic before retrying.",
-      );
-    return workspaceId;
-  }
-
-  private untaskedRedlineDecisionKey(
-    record: FinishSubscription,
-    report: AgentFinishReport,
-    messageId: string,
-    workspaceId: string,
-    topicKey: string | undefined,
-  ) {
-    const requestId = topicKey
-      ? TOPIC_REPORT_DECISION_PREFIX +
-        JSON.stringify([record.childAgentId, decodeParentReportIdentity(report.id).id])
-      : WORKSPACE_REDLINE_DECISION_PREFIX + messageId;
-    return { workspaceId, requestId, serverId: this.serverId };
-  }
-
-  private async safeguardUntaskedRedline(
-    record: FinishSubscription,
-    report: AgentFinishReport,
-    messageId: string,
-    rootMessageId: string | undefined,
-    wake: FinishReportWake,
-  ) {
-    const { callerAgentId, childAgentId } = record;
-    const reportIdentity = decodeParentReportIdentity(report.id);
-    const sourceTurnId = record.reportTurnId ?? reportIdentity.turnId;
-    const workspaceId = await this.readUntaskedRedlineWorkspace(record, sourceTurnId);
-    if (!sourceTurnId) throw new UnscopedRedlineReportError();
-    const topicKey = rootMessageId ? "msg:" + rootMessageId : undefined;
-    let permit: FinishReportWake["autopilotPermit"];
-    if (!topicKey) {
-      permit = await this.agentManager.authorizeWorkspaceAutopilot(workspaceId, callerAgentId);
-    } else if (wake.scope?.workspaceId === workspaceId && wake.scope.topicKey === topicKey) {
-      permit = wake.autopilotPermit;
-    }
-    const assertCurrent = () => {
-      if (!permit?.()) throw new UnscopedRedlineReportError();
-    };
-    assertCurrent();
-    if (
-      rootMessageId &&
-      !(await this.hasUntaskedRedlineDelegation({
-        record,
-        workspaceId,
-        rootMessageId,
-        sourceTurnId,
-        reportId: reportIdentity.id,
-      }))
-    )
-      throw new UnscopedRedlineReportError();
-    const key = this.untaskedRedlineDecisionKey(record, report, messageId, workspaceId, topicKey);
-    const previous = await this.durableItems.readUntaskedRedlineDecision({
-      ...key,
-      sourceAgentId: childAgentId,
-      sourceTurnId,
-      topicKey,
-      rootMessageId,
-    });
-    if (previous === "mismatch") throw new UnscopedRedlineReportError();
-    if (previous === "missing") {
-      await this.durableItems.create(
-        {
-          ...key,
-          sourceAgentId: childAgentId,
-          sourceTurnId,
-          kind: "decision",
-          title: "Review the subagent's blocker",
-          summary: report.prompt.replace(/^Report to parent \(blocked\):\n\n/u, ""),
-          topicKey,
-          rootMessageId,
-          evidence: [],
-        },
-        assertCurrent,
-      );
-    }
-    // Serialize with the user's decision so a replay cannot re-register a resolved gate.
-    await this.durableItems.withPendingWorkspaceItems(key, async (items) => {
-      assertCurrent();
-      const pending = items.find((item) => item.requestId === key.requestId);
-      if (pending) await this.syncAutopilotDecision(pending, assertCurrent);
-    });
-    assertCurrent();
-    return { workspaceId, topicKey, assertCurrent };
-  }
-
   private buildFinishReportSource(input: {
     record: FinishSubscription;
     report: AgentFinishReport;
@@ -5812,7 +4749,9 @@ export class VoiceAssistantWebSocketServer {
   }) {
     const { record, report, childServerId, title, taskId, rootMessageId } = input;
     if (report.parentReportStatus !== undefined) {
-      const blockerCategory = finishReportBlockerCategory(report);
+      const blockerCategory = isFinishReportRedline(report)
+        ? "redline"
+        : finishReportBlockerCategory(report);
       return {
         kind: "agent-message" as const,
         agentId: record.childAgentId,
@@ -5856,72 +4795,7 @@ export class VoiceAssistantWebSocketServer {
       localReport && !taskId
         ? await this.readLocalCompletionRoot(record, report, reportRoot)
         : reportRoot;
-    return { reportIdentity, unverifiedTaskLabels, taskId, rootMessageId };
-  }
-
-  private async routeFinishReport({
-    record,
-    report,
-    childServerId,
-    explicit,
-    blocker,
-    messageId,
-    wakeFingerprint,
-  }: {
-    record: FinishSubscription;
-    report: AgentFinishReport;
-    childServerId: string;
-    explicit: boolean;
-    blocker: FinishReportWake["blocker"];
-    messageId: string;
-    wakeFingerprint: string;
-  }) {
-    const { reportIdentity, unverifiedTaskLabels, taskId, rootMessageId } =
-      await this.readFinishReportScope(record, report, childServerId, explicit);
-    const localMainWorkspaceId = explicit
-      ? await this.readLocalMainReportWorkspaceId(record, childServerId)
-      : undefined;
-    const needsTaskReassignment = await this.needsLocalTaskReportReassignment(
-      record,
-      localMainWorkspaceId,
-      taskId,
-      reportIdentity?.id,
-      rootMessageId,
-    );
-    if (needsTaskReassignment) return { reportIdentity, needsTaskReassignment };
-    const strictRedline = isFinishReportRedline(report);
-    const scopedApproval =
-      !strictRedline &&
-      !!taskId &&
-      blocker === "redline_gate" &&
-      !!(await this.readTaskReportContext(record, taskId, childServerId, report.id, rootMessageId))
-        ?.workspace.topic;
-    const directRedlineDelivery =
-      strictRedline && (await this.usesDirectRedlineDelivery(record, childServerId));
-    const localMainWorkspace = localMainWorkspaceId
-      ? await this.workspaceRegistry.get(localMainWorkspaceId)
-      : undefined;
-    const legacyLocalDelivery =
-      !!localMainWorkspace &&
-      !localMainWorkspace.topic &&
-      !localMainWorkspace.archivedAt &&
-      !isWorkspaceArchivePending(this.workspaceRegistry, localMainWorkspace.workspaceId);
-    const isRedline = (strictRedline && !directRedlineDelivery) || scopedApproval;
-    const taskRedlineProof =
-      isRedline && taskId
-        ? JSON.stringify(["task-redline", messageId, wakeFingerprint])
-        : undefined;
-    return {
-      reportIdentity,
-      taskId,
-      rootMessageId,
-      isRedline,
-      taskRedlineProof,
-      directRedlineDelivery,
-      legacyLocalDelivery,
-      unverifiedTaskLabels,
-      needsTaskReassignment,
-    };
+    return { reportIdentity, taskId, rootMessageId };
   }
 
   async dispatchFinishReport(
@@ -5932,11 +4806,7 @@ export class VoiceAssistantWebSocketServer {
       confirmBeforeDispatch?: () => Promise<ConfirmedAgentFinishReport | undefined>;
     } = {},
   ): Promise<void> {
-    // Confirmation and task bookkeeping can both outlive a pause and resume.
-    const autopilot = this.agentManager.mainControlAutopilot;
-    const observeWake = autopilot?.captureReportWake();
     const explicit = report.parentReportStatus !== undefined;
-    // An older attempt may still have an inconclusive receipt after the parent is archived.
     if (explicit) await this.assertParentReportRecipientAvailable(record.callerAgentId);
     const childServerId = options.childServerId ?? record.serverId ?? this.serverId;
     const messageId = explicit
@@ -5949,23 +4819,373 @@ export class VoiceAssistantWebSocketServer {
       report,
       messageId,
     );
-    const reportWakeId = JSON.stringify([record.callerAgentId, messageId]);
     const fingerprint = parentReportFingerprint(report);
-    const wakeFingerprint = finishReportWakeFingerprint(fingerprint, report);
-    const blockerCategory = finishReportBlockerCategory(report);
-    const blocker = this.classifyFinishReportBlocker(report);
-    const confirmReport = async () => {
-      if (!options.confirmBeforeDispatch) return report.reportedAt;
-      const confirmed = await options.confirmBeforeDispatch();
-      if (
-        (confirmed && confirmed.fingerprint !== fingerprint) ||
-        confirmed?.blockerCategory !== blockerCategory
-      )
-        throw new ParentReportRecipientUnavailableError(
-          "The push does not match the stored parent report.",
-        );
-      return confirmed?.reportedAt;
+    const confirmReport = () =>
+      this.confirmFinishReportPayload(report, fingerprint, options.confirmBeforeDispatch);
+    const { assertDispatchable, validateDispatch } = this.finishReportDispatchChecks(
+      record,
+      report,
+      recoveringLegacy,
+      options.confirmBeforeDispatch !== undefined,
+    );
+
+    const title = resolveReportTitle(record.childAgentId, report.title);
+    const { reportIdentity, taskId, rootMessageId } = await this.readFinishReportScope(
+      record,
+      report,
+      childServerId,
+      explicit,
+    );
+    const topicKey = this.resolveSilentReportTopicKey(taskId, rootMessageId);
+    const { needsTaskReassignment, scopedSource } = await this.resolveFinishReportTaskScope(
+      record,
+      childServerId,
+      explicit,
+      taskId,
+      reportIdentity?.id,
+      rootMessageId,
+    );
+    const source = this.buildFinishReportSource({
+      record,
+      report,
+      childServerId,
+      title,
+      taskId: scopedSource ? taskId : undefined,
+      rootMessageId: scopedSource ? rootMessageId : undefined,
+    });
+    const isRedline = isFinishReportRedline(report);
+    const readDelegation = () =>
+      this.readFinishReportDelegation(record, report, childServerId, taskId, rootMessageId);
+    const reportId = reportIdentity?.id ?? report.id;
+    const readRecipientWorkspaceId = async () => {
+      const parent = await this.agentStorage.get(record.callerAgentId);
+      return parent?.workspaceId ?? this.agentManager.getAgent(record.callerAgentId)?.workspaceId;
     };
+    const saveTopicCopy = async (
+      delegation: NonNullable<Awaited<ReturnType<typeof readDelegation>>>,
+    ) => {
+      if (!topicKey || this.featureOverrides.workspaceButlerV1 === false) return;
+      const { workspaceId, mainAgentId, rootPromptText } = delegation;
+      const scope = { workspaceId, mainAgentId };
+      const workspace = await this.workspaceRegistry.get(workspaceId);
+      if (!workspace?.topic || workspace.archivedAt) return;
+      const { anchors, entries } = await this.topicThreadStore.listWithAnchors(scope);
+      if (
+        entries.some(
+          (entry) => entry.origin === "subagent_report" && entry.sourceMessageId === messageId,
+        )
+      )
+        return;
+      if (
+        !taskId &&
+        rootMessageId &&
+        delegation.explicitlyAssigned &&
+        (await this.hasOtherLightweightTopicTrack(
+          { ...scope, rootMessageId, agentId: record.childAgentId, serverId: childServerId },
+          await this.taskLedger.list(workspaceId),
+        ))
+      )
+        return;
+      // A topic copy of a direct report cannot confirm an unfinished provider handoff.
+      await this.agentManager.topicDelegations?.markProviderReport(
+        { ...delegation, turnId: delegation.reportTurnId },
+        reportId,
+      );
+      if (!anchors.some((anchor) => anchor.topicKey === topicKey))
+        await this.persistTopicAnchor({
+          ...scope,
+          topicKey,
+          taskId,
+          rootMessageId,
+          rootPromptText,
+        });
+      const { entry, changed } = await this.topicThreadStore.appendReportEntry({
+        ...scope,
+        topicKey,
+        taskId,
+        rootMessageId,
+        authorAgentId: record.childAgentId,
+        authorTitle: title,
+        sourceMessageId: messageId,
+        reportStatus: "completed",
+        text: report.prompt.replace(/^Report to parent \(\w+\):\n\n/u, ""),
+      });
+      if (changed) {
+        this.broadcast(
+          wrapSessionMessage({
+            type: "workspace.topic.thread.updated",
+            payload: { ...scope, entry },
+          }),
+        );
+        this.enrichTopicReport(entry);
+      }
+    };
+
+    const recordExplicitReport = async (reportedAt: string | undefined) => {
+      const delegation = await readDelegation();
+      await this.applyRemoteReportSupersession(record, report.id);
+      if (!needsTaskReassignment) {
+        await this.recordDelegationReport(
+          record,
+          report,
+          childServerId,
+          taskId,
+          rootMessageId,
+          messageId,
+          delegation,
+        );
+        if (taskId && this.featureOverrides.workspaceButlerV1 !== false)
+          await this.syncTaskFinishReport({
+            record,
+            report,
+            childServerId,
+            messageId,
+            taskId,
+            rootMessageId,
+            preserveCompletion: !delegation || delegation.deliveryIntent === "silent",
+          });
+        if (report.parentReportStatus === "completed" && delegation) {
+          // The direct report still needs its provider handoff if the topic copy fails.
+          await saveTopicCopy(delegation).catch((err: unknown) =>
+            this.logger.warn({ err, messageId }, "Could not save parent report topic copy"),
+          );
+        }
+      }
+      if (!isRedline && report.parentReportStatus === "blocked" && reportedAt)
+        await this.agentManager.notifyPersistedBlockedSubagentReport(
+          record.callerAgentId,
+          JSON.stringify([childServerId, record.childAgentId, reportId]),
+          reportedAt,
+        );
+    };
+    const mayHaveUnreceiptedTopicDelivery = async (workspaceId: string) => {
+      if (
+        record.directParentReport &&
+        childServerId === this.serverId &&
+        !record.serverId &&
+        !record.callerServerId
+      )
+        return false;
+      // Without a receipt, the old root-only completion is the sole lightweight path
+      // that could have written a topic entry. It has no separate delivery marker.
+      if (!taskId) return report.parentReportStatus === "completed" && report.event === "finished";
+      // Old task reports that skipped the receipt wrote the ledger first. The topic
+      // entry can outlive the task, so keep checking if we cannot identify that task.
+      if (needsTaskReassignment) return true;
+      const tasks = await this.taskLedger.readCommittedRecords(workspaceId);
+      const task = tasks.find((candidate) => candidate.taskId === taskId);
+      if (!task || (rootMessageId && task.rootMessageId && rootMessageId !== task.rootMessageId))
+        return true;
+      if (task.silentReportIds?.includes(messageId)) return true;
+      if (report.parentReportStatus !== "blocked") return false;
+      const category = finishReportBlockerCategory(report);
+      const redlineFingerprints = category
+        ? [fingerprint, `${fingerprint}:${category}`]
+        : [fingerprint];
+      const applied = task.appliedReportIds ?? [];
+      return (
+        applied.includes(messageId) ||
+        redlineFingerprints.some((value) =>
+          applied.includes(JSON.stringify(["task-redline", messageId, value])),
+        )
+      );
+    };
+    const hasLegacyTopicDelivery = async ({ pendingReceipt }: { pendingReceipt: boolean }) => {
+      if (!topicKey) return false;
+      const workspaceId = await readRecipientWorkspaceId();
+      if (!workspaceId) return false;
+      if (!pendingReceipt && !(await mayHaveUnreceiptedTopicDelivery(workspaceId))) return false;
+      if ((await readDelegation())?.providerReportIds?.includes(reportId)) return false;
+      const entries = await this.topicThreadStore.list(
+        { workspaceId, mainAgentId: record.callerAgentId },
+        topicKey,
+      );
+      const status =
+        report.parentReportStatus ?? (report.event === "finished" ? "completed" : "blocked");
+      // A matching entry from the retired silent path is already a delivered report.
+      return entries.some(
+        (entry) =>
+          entry.sourceMessageId === messageId &&
+          entry.origin === "subagent_report" &&
+          entry.reportStatus === status &&
+          entry.authorAgentId === record.childAgentId,
+      );
+    };
+
+    // The automatic notification path retains its existing pause and queue behavior.
+    const autopilot = this.agentManager.mainControlAutopilot;
+    const reportWakeId = JSON.stringify([record.callerAgentId, messageId]);
+    const observeWake =
+      explicit || report.event === "permission-required"
+        ? undefined
+        : autopilot?.captureReportWake();
+    await receipts.send({
+      agentId: record.callerAgentId,
+      messageId,
+      request,
+      confirmPendingSilentDelivery: () => hasLegacyTopicDelivery({ pendingReceipt: true }),
+      retryIfUnsent: (error) =>
+        error instanceof AgentRunCancellationError ||
+        error instanceof ParentReportRecipientUnavailableError ||
+        error instanceof ParentReportConfirmationUnavailableError ||
+        retainQueuedAgentMessage(error),
+      send: async (beforeProviderDispatch, declined, onProviderOutcome) => {
+        assertDispatchable();
+        await validateDispatch?.();
+        const reportedAt = await confirmReport();
+        if (explicit) {
+          if (await hasLegacyTopicDelivery({ pendingReceipt: false })) return;
+          await recordExplicitReport(reportedAt);
+        }
+        let prompt = report.prompt;
+        if (needsTaskReassignment)
+          prompt +=
+            "\n\nPaseo could not verify the original task assignment. Reassign it with send_agent_prompt and taskBinding to update the task.";
+        if (isRedline) prompt = `${PARENT_REPORT_REDLINE_HEADER}\n\n${prompt}`;
+
+        const wake = await this.prepareAutomaticFinishReportWake({
+          recipientId: record.callerAgentId,
+          topicKey,
+          reportWakeId,
+          fingerprint,
+          observeWake,
+        });
+        const subagentInbox =
+          !explicit &&
+          record.requireParentOwnership &&
+          (report.event !== "finished" || !report.id.startsWith("requested-parent:"))
+            ? await this.classifySubagentInbox(record.callerAgentId, source)
+            : undefined;
+        const preserveExpiredNotification = async () => {
+          if (!wake.scope) throw new AutopilotReportWakeExpiredError();
+          const { workspaceId } = wake.scope;
+          const mainAgentId = record.callerAgentId;
+          await beforeProviderDispatch();
+          const { entry, changed } = await this.topicThreadStore.appendReportEntry({
+            workspaceId,
+            mainAgentId,
+            topicKey: wake.scope.topicKey,
+            taskId,
+            rootMessageId,
+            authorAgentId: record.childAgentId,
+            authorTitle: title,
+            sourceMessageId: messageId,
+            reportStatus: report.event === "finished" ? "completed" : "blocked",
+            text: report.prompt,
+          });
+          if (changed) {
+            this.broadcast(
+              wrapSessionMessage({
+                type: "workspace.topic.thread.updated",
+                payload: { workspaceId, mainAgentId, entry },
+              }),
+            );
+            this.enrichTopicReport(entry);
+          }
+        };
+        if (wake.wakeExpired?.()) return preserveExpiredNotification();
+        const wakeScope = wake.scope;
+        const mayWake = () => {
+          if (!wakeScope || !autopilot || !wake.autopilotPermit?.() || wake.wakeExpired?.())
+            return false;
+          if (autopilot.get(wakeScope).pausePending) return false;
+          return (
+            autopilot.setting(wakeScope).status === "off" ||
+            (autopilot.mayWake(wakeScope) &&
+              this.agentManager.supportsMainControlAutopilot(record.callerAgentId) !== false)
+          );
+        };
+        const receipt = this.agentMessages.enqueue({
+          recipientId: record.callerAgentId,
+          allowAutopilotWake: wakeScope ? mayWake : undefined,
+          autopilotWakeExpired: wake.wakeExpired,
+          autopilotWorkspaceId: wake.scope?.workspaceId,
+          messageId,
+          prompt,
+          childReported: explicit,
+          source,
+          subagentInbox,
+          validateDispatch,
+          activeTurnBehavior: "queue",
+          unarchive: false,
+          waitForProviderOutcome: true,
+          handoff: {
+            begin: async () => {
+              await confirmReport();
+              await beforeProviderDispatch();
+            },
+            declined,
+            onProviderOutcome,
+          },
+        });
+        try {
+          await receipt.dispatched;
+        } catch (error) {
+          if (!wake.scope || !(error instanceof AutopilotReportWakeExpiredError)) throw error;
+          await preserveExpiredNotification();
+        }
+      },
+    });
+    await autopilot?.completeReportWake(reportWakeId);
+    if (explicit && report.parentReportStatus === "completed" && childServerId === this.serverId) {
+      const workspaceId = await readRecipientWorkspaceId();
+      if (workspaceId)
+        this.reconcileReadDelegationAttention(
+          { workspaceId, mainAgentId: record.callerAgentId },
+          record.childAgentId,
+        );
+    }
+  }
+
+  private async resolveFinishReportTaskScope(
+    record: FinishSubscription,
+    childServerId: string,
+    explicit: boolean,
+    taskId: string | undefined,
+    reportId: string | undefined,
+    rootMessageId: string | undefined,
+  ) {
+    const localMainWorkspaceId = explicit
+      ? await this.readLocalMainReportWorkspaceId(record, childServerId)
+      : undefined;
+    const needsTaskReassignment = await this.needsLocalTaskReportReassignment(
+      record,
+      localMainWorkspaceId,
+      taskId,
+      reportId,
+      rootMessageId,
+    );
+    const localWorkspace = localMainWorkspaceId
+      ? await this.workspaceRegistry.get(localMainWorkspaceId)
+      : undefined;
+    const scopedSource = !needsTaskReassignment && (!localWorkspace || !!localWorkspace.topic);
+    return { needsTaskReassignment, scopedSource };
+  }
+
+  private async confirmFinishReportPayload(
+    report: AgentFinishReport,
+    fingerprint: string,
+    confirm?: () => Promise<ConfirmedAgentFinishReport | undefined>,
+  ) {
+    if (!confirm) return report.reportedAt;
+    const confirmed = await confirm();
+    if (
+      (confirmed && confirmed.fingerprint !== fingerprint) ||
+      confirmed?.blockerCategory !== finishReportBlockerCategory(report)
+    )
+      throw new ParentReportRecipientUnavailableError(
+        "The push does not match the stored parent report.",
+      );
+    return confirmed?.reportedAt;
+  }
+
+  private finishReportDispatchChecks(
+    record: FinishSubscription,
+    report: AgentFinishReport,
+    recoveringLegacy: boolean,
+    confirmRemotely: boolean,
+  ) {
+    const explicit = report.parentReportStatus !== undefined;
     const assertDispatchable = () => {
       // A legacy pending receipt can disappear while waiting for the receipt lane.
       if (recoveringLegacy) throw new AgentRequestOutcomeUnknownError();
@@ -5980,7 +5200,7 @@ export class VoiceAssistantWebSocketServer {
     const validateDispatch =
       explicit || record.requireParentOwnership
         ? async () => {
-            if (options.confirmBeforeDispatch)
+            if (confirmRemotely)
               await this.assertParentReportRecipientAvailable(record.callerAgentId);
             else if (!explicit && isAutomaticLocalParentSubscription(record))
               await this.validateFinishSubscriptionParent(record);
@@ -5988,567 +5208,46 @@ export class VoiceAssistantWebSocketServer {
             assertDispatchable();
           }
         : undefined;
-    const title = resolveReportTitle(record.childAgentId, report.title);
-    const {
-      reportIdentity,
-      taskId,
-      rootMessageId,
-      isRedline,
-      taskRedlineProof,
-      directRedlineDelivery,
-      legacyLocalDelivery,
-      unverifiedTaskLabels,
-      needsTaskReassignment,
-    } = await this.routeFinishReport({
-      record,
-      report,
-      childServerId,
-      explicit,
-      blocker,
-      messageId,
-      wakeFingerprint: recoveringLegacy ? fingerprint : wakeFingerprint,
-    });
-    // The ledger still uses the verified task binding in a topic-less workspace.
-    // Keep it out of the delivery envelope so it cannot select an old topic.
-    const deliveryTopicKey = legacyLocalDelivery
-      ? undefined
-      : this.resolveSilentReportTopicKey(taskId, rootMessageId);
-    const reportId = reportIdentity?.id ?? report.id;
-    const readDelegation = () =>
-      this.readFinishReportDelegation(record, report, childServerId, taskId, rootMessageId);
-    const resolveCompletionDelivery = (delegation: Awaited<ReturnType<typeof readDelegation>>) => {
-      const completedDelegation =
-        report.parentReportStatus === "completed" ? delegation : undefined;
-      const providerTopicCopy = completedDelegation?.providerReportIds?.includes(reportId) === true;
-      const wakeCompletedDelegation =
-        providerTopicCopy ||
-        (completedDelegation !== undefined && completedDelegation.deliveryIntent !== "silent");
-      return { completedDelegation, providerTopicCopy, wakeCompletedDelegation };
-    };
-    const hasTaskRedlineProof = async (workspaceId: string) =>
-      !!taskId &&
-      !!taskRedlineProof &&
-      this.topicThreadStore.hasTaskRedlineProof(
-        {
-          workspaceId,
-          mainAgentId: record.callerAgentId,
-          taskId,
-          sourceMessageId: messageId,
-          authorAgentId: record.childAgentId,
-        },
-        taskRedlineProof,
-      );
-    const storedReportStatus =
-      report.parentReportStatus ?? (report.event === "finished" ? "completed" : "blocked");
-    const source = this.buildFinishReportSource({
-      record,
-      report,
-      childServerId,
-      title,
-      taskId: legacyLocalDelivery ? undefined : taskId,
-      rootMessageId: legacyLocalDelivery ? undefined : rootMessageId,
-    });
-    const shouldClassifyInbox = () =>
-      explicit ||
-      (record.requireParentOwnership &&
-        (report.event !== "finished" || !report.id.startsWith("requested-parent:")));
-    let silentDelivery = false;
-    let providerTopicCopy = false;
-    let topicCopySaved = false;
-    const keepReportInTopic = async (
-      scope: { workspaceId: string; topicKey: string },
-      beginReceipt: () => Promise<void>,
-      assertCurrent?: () => void,
-      redlineProof?: string,
-    ) => {
-      const { workspaceId } = scope;
-      const mainAgentId = record.callerAgentId;
-      // A task redline is always silent. A pending handoff receipt would make a failed
-      // topic write unretryable even though no provider could have received it.
-      if (!redlineProof) await beginReceipt();
-      const { entry, changed } = await this.topicThreadStore.appendReportEntry(
-        {
-          ...scope,
-          mainAgentId,
-          taskId,
-          rootMessageId,
-          authorAgentId: record.childAgentId,
-          authorTitle: title,
-          sourceMessageId: messageId,
-          reportStatus: storedReportStatus,
-          blockerCategory,
-          text: report.prompt.replace(/^Report to parent \(\w+\):\n\n/u, ""),
-        },
-        assertCurrent,
-        redlineProof,
-      );
-      if (changed)
-        this.broadcast(
-          wrapSessionMessage({
-            type: "workspace.topic.thread.updated",
-            payload: { workspaceId, mainAgentId, entry },
-          }),
-        );
-      if (changed) this.enrichTopicReport(entry);
-      if (report.parentReportStatus === "completed")
-        await this.agentManager.markTeamConclusionUnread(mainAgentId, workspaceId);
-      silentDelivery = true;
-    };
-    const appendCompletionToTopic = async (scope: { workspaceId: string; topicKey: string }) => {
-      const mainAgentId = record.callerAgentId;
-      const { entry, changed } = await this.topicThreadStore.appendReportEntry({
-        ...scope,
-        mainAgentId,
-        taskId,
-        rootMessageId,
-        authorAgentId: record.childAgentId,
-        authorTitle: title,
-        sourceMessageId: messageId,
-        reportStatus: "completed",
-        text: report.prompt.replace(/^Report to parent \(\w+\):\n\n/u, ""),
-      });
-      if (!changed) return;
-      this.broadcast(
-        wrapSessionMessage({
-          type: "workspace.topic.thread.updated",
-          payload: { workspaceId: scope.workspaceId, mainAgentId, entry },
-        }),
-      );
-      this.enrichTopicReport(entry);
-    };
-    const keepExpiredReportInTopic = async (
-      scope: { workspaceId: string; topicKey: string },
-      beginReceipt: () => Promise<void>,
-    ) => {
-      if (!providerTopicCopy) return keepReportInTopic(scope, beginReceipt);
-      // The copy may already exist, but no provider handoff occurred for this attempt.
-      if (!topicCopySaved) await appendCompletionToTopic(scope);
-      await this.agentManager.markTeamConclusionUnread(record.callerAgentId, scope.workspaceId);
-      silentDelivery = true;
-    };
-    type FinishReportReceiptCallbacks = Parameters<Parameters<MessageReceipts["send"]>[0]["send"]>;
-    const persistProviderCompletion = async (
-      delegation: NonNullable<Awaited<ReturnType<typeof readDelegation>>>,
-    ) => {
-      const { workspaceId, mainAgentId, rootPromptText } = delegation;
-      const scope = { workspaceId, mainAgentId };
-      const topicKey = this.resolveSilentReportTopicKey(taskId, rootMessageId);
-      if (!topicKey || this.featureOverrides.workspaceButlerV1 === false) return;
-      const workspace = await this.workspaceRegistry.get(workspaceId);
-      if (!workspace?.topic || workspace.archivedAt) return;
-      if (
-        childServerId === this.serverId &&
-        !taskId &&
-        rootMessageId &&
-        delegation.explicitlyAssigned &&
-        !providerTopicCopy &&
-        (await this.hasOtherLightweightTopicTrack(
-          { ...scope, rootMessageId, agentId: record.childAgentId, serverId: childServerId },
-          await this.taskLedger.list(workspaceId),
-        ))
-      )
-        return;
-      // Mark the entry before writing it; it cannot confirm a pending provider receipt.
-      await this.agentManager.topicDelegations?.markProviderReport(
-        { ...delegation, turnId: delegation.reportTurnId },
-        reportId,
-      );
-      providerTopicCopy = true;
-      const { anchors, entries } = await this.topicThreadStore.listWithAnchors(scope);
-      if (
-        !entries.some(
-          (entry) => entry.origin === "subagent_report" && entry.sourceMessageId === messageId,
-        )
-      ) {
-        if (!anchors.some((anchor) => anchor.topicKey === topicKey))
-          await this.persistTopicAnchor({
-            ...scope,
-            topicKey,
-            taskId,
-            rootMessageId,
-            rootPromptText,
-          });
-        await appendCompletionToTopic({ workspaceId, topicKey });
-      }
-      topicCopySaved = true;
-    };
-    const dispatchFinishReportToProvider = async (
-      {
-        policy,
-        subagentInbox,
-        assertUntaskedRedlineCurrent,
-        completedDelegation,
-        prompt = report.prompt,
-        messageSource = source,
-      }: {
-        policy: Awaited<ReturnType<VoiceAssistantWebSocketServer["finishReportAutopilotPolicy"]>>;
-        subagentInbox: "ordinary" | "urgent" | undefined;
-        assertUntaskedRedlineCurrent?: () => void;
-        completedDelegation?: Awaited<ReturnType<typeof readDelegation>>;
-        prompt?: string;
-        messageSource?: AgentPromptSource;
-      },
-      [beforeProviderDispatch, declined, onProviderOutcome]: FinishReportReceiptCallbacks,
-    ) => {
-      if (completedDelegation) await persistProviderCompletion(completedDelegation);
-      const receipt = this.agentMessages.enqueue({
-        recipientId: record.callerAgentId,
-        allowAutopilotWake: policy?.mayWake,
-        autopilotWorkspaceId: policy?.scope.workspaceId,
-        autopilotWakeExpired: policy?.wakeExpired,
-        messageId,
-        prompt,
-        childReported: explicit,
-        source: messageSource,
-        subagentInbox,
-        validateDispatch,
-        activeTurnBehavior: "queue",
-        unarchive: false,
-        waitForProviderOutcome: true,
-        handoff: {
-          begin: async () => {
-            await beforeProviderDispatch();
-            if (blockerCategory) await confirmReport();
-            else await options.confirmBeforeDispatch?.();
-            assertUntaskedRedlineCurrent?.();
-          },
-          declined,
-          onProviderOutcome,
-        },
-      });
-      try {
-        await receipt.dispatched;
-      } catch (error) {
-        if (isRedline || !policy || !(error instanceof AutopilotReportWakeExpiredError))
-          throw error;
-        await keepExpiredReportInTopic(policy.scope, beforeProviderDispatch);
-      }
-    };
 
-    const confirmTaskRedline = async ({
-      workspaceId,
-      taskId: reportingTaskId,
-      assertCurrent,
-    }: {
-      workspaceId: string;
-      taskId: string;
-      assertCurrent?: () => void;
-    }) => {
-      if (!autopilot || !taskRedlineProof) throw new UnscopedRedlineReportError();
-      await this.taskLedger.withTaskSnapshot(workspaceId, async (tasks) => {
-        assertCurrent?.();
-        const task = tasks.find((candidate) => candidate.taskId === reportingTaskId);
-        if (!task?.appliedReportIds) throw new UnscopedRedlineReportError();
-        const appliedId = task.appliedReportIds.includes(taskRedlineProof)
-          ? taskRedlineProof
-          : messageId;
-        if (!task.appliedReportIds.includes(appliedId)) throw new UnscopedRedlineReportError();
-        const matches = (await this.durableItems.readTaskDecisions(workspaceId))
-          .map(({ item }) => item)
-          .filter(
-            (item) =>
-              isDecisionForTask(item, task) &&
-              item.source?.type === "task_report" &&
-              item.source.serverId === childServerId &&
-              item.sourceAgentId === record.childAgentId &&
-              item.source.token === appliedId &&
-              item.source.protection === "human",
-          );
-        if (matches.length === 1 && matches[0]?.status === "pending")
-          await this.syncAutopilotDecision(matches[0], assertCurrent);
-        if (!matches.length)
-          await this.recoverLegacyTaskRedlineGate(workspaceId, task, appliedId, assertCurrent);
-      });
-    };
+    return { assertDispatchable, validateDispatch };
+  }
 
-    const dispatchPreparedFinishReport = async (
-      {
-        wake,
-        reportedAt,
-        untaskedRedline,
-        assertTaskRedlineCurrent,
-        disposition,
-        completedDelegation,
-      }: {
-        wake: FinishReportWake;
-        reportedAt: string | undefined;
-        untaskedRedline:
-          | Awaited<ReturnType<VoiceAssistantWebSocketServer["safeguardUntaskedRedline"]>>
-          | undefined;
-        assertTaskRedlineCurrent?: () => void;
-        disposition: FinishReportDisposition;
-        completedDelegation?: Awaited<ReturnType<typeof readDelegation>>;
-      },
-      callbacks: FinishReportReceiptCallbacks,
-    ) => {
-      const [beforeProviderDispatch] = callbacks;
-      let redlineScope: FinishReportWake["scope"];
-      if (isRedline && taskId) redlineScope = wake.scope;
-      else if (untaskedRedline?.topicKey)
-        redlineScope = {
-          workspaceId: untaskedRedline.workspaceId,
-          topicKey: untaskedRedline.topicKey,
-        };
-      const policy = await this.finishReportAutopilotPolicy({
-        record,
-        report,
-        childServerId,
-        reportedAt,
-        internalTaskBlocker: disposition === "internal_blocker",
-        ...(!isRedline ? wake : {}),
-      });
-      const subagentInbox =
-        !redlineScope && shouldClassifyInbox()
-          ? await this.classifySubagentInbox(record.callerAgentId, source)
-          : undefined;
-      assertDispatchable();
-      if (redlineScope) {
-        await keepReportInTopic(
-          redlineScope,
-          beforeProviderDispatch,
-          untaskedRedline?.assertCurrent ?? assertTaskRedlineCurrent,
-          taskRedlineProof,
-        );
-        return;
-      }
-      if (!isRedline && policy?.wakeExpired?.()) {
-        await keepExpiredReportInTopic(policy.scope, beforeProviderDispatch);
-        return;
-      }
-      await dispatchFinishReportToProvider(
-        {
-          policy,
-          subagentInbox,
-          assertUntaskedRedlineCurrent: untaskedRedline?.assertCurrent,
-          completedDelegation,
-        },
-        callbacks,
-      );
-    };
-
-    const readRecipientWorkspaceId = async () => {
-      const parent = await this.agentStorage.get(record.callerAgentId);
-      return parent?.workspaceId ?? this.agentManager.getAgent(record.callerAgentId)?.workspaceId;
-    };
-    const hasUntaskedRedlineDecision = async (workspaceId: string, topicKey?: string) => {
-      const current = await this.durableItems.readUntaskedRedlineDecision({
-        ...this.untaskedRedlineDecisionKey(record, report, messageId, workspaceId, topicKey),
-        sourceAgentId: record.childAgentId,
-        sourceTurnId: record.reportTurnId ?? reportIdentity?.turnId,
-        topicKey,
-        rootMessageId,
-      });
-      return current === "recorded";
-    };
-    const hasRedlineOutcome = async (workspaceId: string, topicKey?: string) => {
-      if (!isRedline) return true;
-      if (taskId) return hasTaskRedlineProof(workspaceId);
-      return hasUntaskedRedlineDecision(workspaceId, topicKey);
-    };
-    const assertRecoveredRedline = async () => {
-      if (!isRedline || silentDelivery) return;
-      const workspaceId = await readRecipientWorkspaceId();
-      if (!workspaceId || !(await hasRedlineOutcome(workspaceId, deliveryTopicKey)))
-        throw new AgentRequestOutcomeUnknownError();
-    };
-
-    const taskRedlineGuard = (wake: FinishReportWake) => {
-      if (!isRedline || !taskId) return;
-      return () => {
-        if (!wake.autopilotPermit?.()) throw new UnscopedRedlineReportError();
-      };
-    };
-
-    const sendUnboundLocalTaskReport = async (...callbacks: FinishReportReceiptCallbacks) => {
-      await validateDispatch?.();
-      await dispatchFinishReportToProvider(
-        {
-          policy: undefined,
-          subagentInbox: undefined,
-          // A report whose task cannot be verified is ordinary correspondence.
-          // Its original status remains in the prompt, outside automatic wake handling.
-          messageSource:
-            source.kind === "agent-message"
-              ? { ...source, reportStatus: undefined, blockerCategory: undefined }
-              : source,
-          prompt: [
-            report.prompt,
-            "Paseo could not verify the original task assignment. The task was not updated. Reassign it with send_agent_prompt and taskBinding, then ask the agent to report again with the new dispatch receipt.",
-          ].join("\n\n"),
-        },
-        callbacks,
-      );
-    };
-
-    const assertVerifiedRedlineScope = () => {
-      if (isRedline && unverifiedTaskLabels)
-        throw new ParentReportScopeUnavailableError(
-          "This redline report needs a verified workspace decision.",
-        );
-    };
-
-    await receipts.send({
-      agentId: record.callerAgentId,
-      messageId,
-      confirmPendingSilentDelivery: async () => {
-        const delegation = await readDelegation();
-        if (delegation?.providerReportIds?.includes(reportId)) return false;
-        const topicKey = deliveryTopicKey;
-        if (!topicKey) return false;
-        const mainAgentId = record.callerAgentId;
-        const workspaceId = await readRecipientWorkspaceId();
-        if (!workspaceId) return false;
-        if (!(await hasRedlineOutcome(workspaceId, topicKey))) return false;
-        const entries = await this.topicThreadStore.list({ workspaceId, mainAgentId }, topicKey);
-        silentDelivery = entries.some(
-          (entry) =>
-            entry.sourceMessageId === messageId &&
-            entry.origin === "subagent_report" &&
-            entry.reportStatus === storedReportStatus &&
-            entry.authorAgentId === record.childAgentId,
-        );
-        if (silentDelivery && report.parentReportStatus === "completed") {
-          await this.agentManager.markTeamConclusionUnread(mainAgentId, workspaceId);
-          // Legacy pending receipts may lack a ledger marker. Notify before committing them.
-          await this.sendSilentTaskNotificationOnce(
-            mainAgentId,
-            topicKey,
-            messageId,
-            report.prompt,
-          );
-        }
-        return silentDelivery;
-      },
-      retryIfUnsent: (error) =>
-        error instanceof AgentRunCancellationError ||
-        error instanceof ParentReportRecipientUnavailableError ||
-        error instanceof ParentReportConfirmationUnavailableError ||
-        error instanceof ParentReportScopeUnavailableError ||
-        error instanceof UnscopedRedlineReportError ||
-        retainQueuedAgentMessage(error),
-      request,
-      send: async (beforeProviderDispatch, declined, onProviderOutcome) => {
-        try {
-          assertDispatchable();
-          if (needsTaskReassignment)
-            return sendUnboundLocalTaskReport(beforeProviderDispatch, declined, onProviderOutcome);
-          assertVerifiedRedlineScope();
-          const wake = directRedlineDelivery
-            ? {}
-            : await this.admitFinishReportAutopilotWake({
-                recipientId: record.callerAgentId,
-                topicKey: deliveryTopicKey,
-                report,
-                reportWakeId,
-                fingerprint: wakeFingerprint,
-                blocker,
-                observeWake,
-              });
-          await validateDispatch?.();
-          const reportedAt = await confirmReport();
-          if (directRedlineDelivery) {
-            if (!(await this.usesDirectRedlineDelivery(record, childServerId)))
-              throw new UnscopedRedlineReportError();
-            if (taskId && this.featureOverrides.workspaceButlerV1 !== false)
-              await this.syncTaskFinishReport({
-                record,
-                report,
-                childServerId,
-                messageId,
-                taskId,
-                rootMessageId,
-                title,
-                wake,
-                wakeCompletedDelegation: false,
-                providerTopicCopy: true,
-              });
-            await dispatchPreparedFinishReport(
-              { wake, reportedAt, untaskedRedline: undefined, disposition: "normal" },
-              [beforeProviderDispatch, declined, onProviderOutcome],
-            );
-            return;
-          }
-          const untaskedRedline =
-            isRedline && !taskId
-              ? await this.safeguardUntaskedRedline(record, report, messageId, rootMessageId, wake)
-              : undefined;
-          const assertTaskRedlineCurrent = taskRedlineGuard(wake);
-          assertTaskRedlineCurrent?.();
-          const delegation = await readDelegation();
-          const completion = resolveCompletionDelivery(delegation);
-          providerTopicCopy = completion.providerTopicCopy;
-          const recordReportMetadata = async () => {
-            (assertTaskRedlineCurrent ?? untaskedRedline?.assertCurrent)?.();
-            if (explicit && record.serverId)
-              await this.applyRemoteReportSupersession(record, report.id);
-            await this.recordDelegationReport(
-              record,
-              report,
-              childServerId,
-              taskId,
-              rootMessageId,
-              messageId,
-              delegation,
-            );
-          };
-          if (!assertTaskRedlineCurrent) await recordReportMetadata();
-          const disposition = await this.tryHandleSilentFinishReport({
-            record,
-            report,
-            childServerId,
-            messageId,
-            taskId,
-            rootMessageId,
-            title,
-            reportedAt,
-            wake: { ...wake, taskRedlineProof, assertTaskRedlineCurrent },
-            wakeCompletedDelegation: completion.wakeCompletedDelegation,
-            providerTopicCopy,
-          });
-          if (disposition === "silent") {
-            // There is no provider handoff to mark pending. All silent effects are already durable.
-            silentDelivery = true;
-            return;
-          }
-          // The explicit report is persisted by the child and its ownership was confirmed above.
-          if (isRedline && taskId && wake.scope) {
-            await confirmTaskRedline({
-              workspaceId: wake.scope.workspaceId,
-              taskId,
-              assertCurrent: assertTaskRedlineCurrent,
-            });
-            await recordReportMetadata();
-          }
-          await dispatchPreparedFinishReport(
-            {
-              wake,
-              reportedAt,
-              untaskedRedline,
-              assertTaskRedlineCurrent,
-              disposition,
-              completedDelegation: completion.completedDelegation,
-            },
-            [beforeProviderDispatch, declined, onProviderOutcome],
-          );
-        } catch (error) {
-          if (error instanceof ParentReportRecipientUnavailableError)
-            await autopilot?.completeReportWake(reportWakeId, wakeFingerprint);
-          throw error;
-        }
-      },
-    });
-    await assertRecoveredRedline();
-    // A returned receipt already owns successful, silent, and unknown outcomes.
-    await autopilot?.completeReportWake(reportWakeId);
-    await this.finalizeSilentTaskReport(
-      record.callerAgentId,
-      taskId,
-      rootMessageId,
-      messageId,
-      report,
-      silentDelivery,
-      childServerId === this.serverId ? record.childAgentId : undefined,
+  private async prepareAutomaticFinishReportWake({
+    recipientId,
+    topicKey,
+    reportWakeId,
+    fingerprint,
+    observeWake,
+  }: {
+    recipientId: string;
+    topicKey?: string;
+    reportWakeId: string;
+    fingerprint: string;
+    observeWake?: ReturnType<MainControlAutopilot["captureReportWake"]>;
+  }): Promise<FinishReportWake> {
+    const store = this.agentManager.mainControlAutopilot;
+    if (!store || !observeWake || !topicKey) return {};
+    const recipient =
+      this.agentManager.getAgent(recipientId) ?? (await this.agentStorage.get(recipientId));
+    if (!recipient?.workspaceId || !isMainControlAgentLabels(recipient.labels)) return {};
+    const scope = { workspaceId: recipient.workspaceId, topicKey };
+    let wasConfigured = store.setting(scope).status !== "off";
+    const autopilotPermit = await this.agentManager.authorizeWorkspaceAutopilot(
+      scope.workspaceId,
+      recipientId,
     );
+    if (!autopilotPermit()) return wasConfigured ? { scope, wakeExpired: () => true } : {};
+    const expired = await store.admitReportWake(reportWakeId, observeWake(scope), fingerprint);
+    const autopilotDisabled = () => {
+      const configured = store.setting(scope).status !== "off";
+      wasConfigured ||= configured;
+      return wasConfigured && !configured;
+    };
+    return {
+      scope,
+      autopilotPermit,
+      wakeExpired: () => !autopilotPermit() || expired() || autopilotDisabled(),
+    };
   }
 
   private resolveParentReportConfirmation(
@@ -7097,28 +5796,6 @@ export class VoiceAssistantWebSocketServer {
       focusedTerminalId: activity.focusedTerminalId,
       lastActivityAtMs: activity.lastActivityAt.getTime(),
     };
-  }
-
-  private async notifySilentTeamConclusion(
-    agentId: string,
-    topicKey: string,
-    prompt: string,
-    sourceMessageId: string,
-  ): Promise<void> {
-    const stored = await this.agentStorage.get(agentId);
-    if (!stored?.workspaceId || stored.archivedAt || stored.attentionReason !== "finished") return;
-    await this.broadcastAgentAttention({
-      agentId,
-      provider: stored.provider,
-      reason: "finished",
-      attentionTimestamp: stored.attentionTimestamp ? new Date(stored.attentionTimestamp) : null,
-      teamConclusion: {
-        workspaceId: stored.workspaceId,
-        topicKey,
-        summary: prompt.replace(/^Report to parent \(completed\):\n\n/, ""),
-        sourceMessageId,
-      },
-    });
   }
 
   private async listAgentAttentionClients(agent: ReturnType<AgentManager["getAgent"]>) {

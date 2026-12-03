@@ -94,7 +94,6 @@ const WORKSPACE_TASK_FIELDS = [
   "participants",
   "closure",
   "handoffSummary",
-  "blockingQuestion",
   "workspaceId",
 ] as const;
 
@@ -335,12 +334,6 @@ export const PASEO_TOOL_CATALOG = {
       inputOrder: ["workspaceId"],
       outputFields: ["workspaceId", "tasks"],
     },
-  },
-  request_human_decision: {
-    label: "Request human decision",
-    completedLabel: "Requested human decision",
-    context: field("title"),
-    detail: { inputOrder: ["kind", "title", "summary", "evidence"], outputFields: ["item"] },
   },
 
   // Terminals

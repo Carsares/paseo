@@ -2,6 +2,9 @@ import { hasResidentInboxBypass, isMainControlAgentLabels } from "@getpaseo/prot
 import type { WorkspaceTask, WorkspaceTaskTurnOutcomePatch } from "./index.js";
 import { isActiveWorkspaceTask, mergeTouchedFiles } from "./touched-files.js";
 
+export const PARENT_REPORT_REDLINE_HEADER =
+  "Human approval required. Explain this to the user and wait for their explicit answer. Never approve or proceed on the user's behalf.";
+
 interface ReportParent {
   workspaceId?: string | null;
   labels: Record<string, string>;

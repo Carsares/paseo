@@ -17,8 +17,8 @@ import {
 import { z } from "zod";
 import { normalizePathForIdentity } from "../../utils/path.js";
 import { writeJsonFileAtomic } from "../atomic-file.js";
-import type { WorkspaceTask } from "../agent/task-ledger/index.js";
 import type { AgentTimelineRow } from "../agent/agent-timeline-store-types.js";
+import { RetiredTopicDecisionError } from "./decide.js";
 
 import {
   checkTopicAddress,
@@ -115,48 +115,7 @@ const storedDecisionSchema = z.object({
   task: WorkspaceTaskSummarySchema.optional(),
   followupSuperseded: z.boolean().optional(),
 });
-export type StoredTopicDecision = z.infer<typeof storedDecisionSchema>;
-type TopicDecisionProgress = Pick<
-  StoredTopicDecision,
-  "durableItem" | "task" | "followupSuperseded"
-> &
-  Partial<Pick<StoredTopicDecision, "desiredStatus">>;
-type NewTopicDecision = Omit<
-  StoredTopicDecision,
-  "operationId" | "durableItem" | "task" | "followupSuperseded"
->;
 export type TopicAgentReply = Pick<TopicThreadEntry, "text" | "sourceMessageId" | "authorTitle">;
-
-export function isOriginalDecisionTask(record: StoredTopicDecision, task: WorkspaceTask) {
-  return (
-    record.taskId === task.taskId &&
-    record.taskCreatedAt === task.createdAt &&
-    record.rootMessageId === task.rootMessageId
-  );
-}
-
-export function canDeliverDurableDecision(
-  record: StoredTopicDecision,
-  current: WorkspaceTask | undefined,
-) {
-  return (
-    !record.followupSuperseded &&
-    current !== undefined &&
-    isOriginalDecisionTask(record, current) &&
-    current.status === record.desiredStatus &&
-    current.status !== "canceled" &&
-    current.status !== "deferred" &&
-    (record.taskDecisionRequestId && record.taskDecisionRequestId !== record.durableItem?.requestId
-      ? current.decisionRef?.requestId === record.taskDecisionRequestId
-      : !current.decisionRef &&
-        current.blockingQuestion === undefined &&
-        (current.blockingQuestionGeneration === record.operationId ||
-          // Older decisions did not write a generation when clearing the question.
-          (record.taskDecisionRequestId === undefined &&
-            record.blockingQuestionGeneration === undefined &&
-            current.blockingQuestionGeneration === undefined)))
-  );
-}
 
 function requireMatchingFollowup(previous: TopicThreadEntry, followup: Followup) {
   const promoted =
@@ -298,32 +257,44 @@ function recordRetryTask(source: StoredEntry | undefined, taskCreatedAt: string 
   source.delivery.requiresUniqueTask = true;
 }
 
-function requireDecisionClaim(
+function isHistoricalDecisionEntry(entry: Pick<TopicThreadEntry, "origin">) {
+  return entry.origin === "decision_reply" || entry.origin === "butler_dispatch";
+}
+
+function requireOrdinaryReply(
   data: TopicFile,
-  followup: Followup,
-  decisionMessageId = followup.sourceMessageId,
-  historyOnly = false,
+  scope: ThreadScope,
+  clientMessageId: string,
+  retryOfEntryId?: string,
 ) {
-  const record = data.decisions?.find(
-    ({ input }) => sameThreadScope(input, followup) && input.clientMessageId === decisionMessageId,
+  const hasDecision = (id: string | undefined) =>
+    id !== undefined &&
+    data.decisions?.some(
+      ({ input }) => sameThreadScope(input, scope) && input.clientMessageId === id,
+    );
+  if (hasDecision(clientMessageId)) throw new RetiredTopicDecisionError();
+  const existing = data.entries.find(
+    (entry) =>
+      sameThreadScope(entry, scope) &&
+      entry.role !== "agent_reply" &&
+      entry.sourceMessageId === clientMessageId,
   );
-  const isDecision = followup.origin === "decision_reply" || followup.origin === "butler_dispatch";
-  if (!isDecision) {
-    if (record) throw new Error("This message ID is already used by a topic decision.");
-    return;
-  }
+  if (existing && isHistoricalDecisionEntry(existing)) throw new RetiredTopicDecisionError();
+  const retry = retryOfEntryId
+    ? data.entries.find(
+        (entry) => entry.entryId === retryOfEntryId && sameThreadScope(entry, scope),
+      )
+    : undefined;
+  const original = retry?.retryOfEntryId
+    ? data.entries.find(
+        (entry) => entry.entryId === retry.retryOfEntryId && sameThreadScope(entry, scope),
+      )
+    : retry;
   if (
-    !record ||
-    (!record.task && !(historyOnly && record.durableItem)) ||
-    record.origin !== followup.origin ||
-    record.taskId !== followup.taskId ||
-    record.rootMessageId !== followup.rootMessageId
+    (retry && isHistoricalDecisionEntry(retry)) ||
+    (original && (isHistoricalDecisionEntry(original) || hasDecision(original.sourceMessageId)))
   )
-    throw new Error("The topic decision has not been applied to this task.");
-  if (record.input.resolutionKind === "durable_item" && !record.durableItem)
-    throw new Error("The durable item decision has not been recorded.");
-  if (!historyOnly && record.followupSuperseded)
-    throw new Error("The task changed since this topic decision was recorded.");
+    throw new RetiredTopicDecisionError();
 }
 
 const pendingByFile = new Map<string, Promise<void>>();
@@ -606,6 +577,10 @@ export class TopicThreadStore {
         entries: await Promise.all(
           data.entries.filter(matches).map(async (stored) => {
             const entry = publicEntry(stored);
+            if (isHistoricalDecisionEntry(entry)) {
+              delete entry.retryable;
+              return entry;
+            }
             if (
               stored.role === "user_followup" &&
               stored.retryOfEntryId &&
@@ -715,7 +690,6 @@ export class TopicThreadStore {
         origin: "subagent_report",
       },
       assertCurrent,
-      false,
       taskRedlineProof,
     );
   }
@@ -761,24 +735,13 @@ export class TopicThreadStore {
     });
   }
 
-  appendDecisionEntry(
-    input: Followup,
-    assertCurrent?: () => void,
-    superseded = false,
-  ): Promise<EntryWrite & { followupSuppressed?: boolean }> {
-    return this.appendCompleted({ ...input, role: "system_note" }, assertCurrent, superseded);
-  }
-
   private appendCompleted(
     input: CompletedEntryInput,
     assertCurrent?: () => void,
-    superseded = false,
     taskRedlineProof?: string,
-  ): Promise<EntryWrite & { followupSuppressed?: boolean }> {
+  ): Promise<EntryWrite> {
     return this.run(input.workspaceId, async (data, file) => {
       checkTopicAddress(input);
-      if (input.role === "system_note")
-        requireDecisionClaim(data, input, input.sourceMessageId, true);
       const anchor = data.anchors.find(
         (item) => sameThreadScope(item, input) && item.topicKey === input.topicKey,
       );
@@ -792,8 +755,6 @@ export class TopicThreadStore {
             : entry.role !== "agent_reply"),
       );
       if (previous) {
-        if (superseded && previous.role === "user_followup")
-          return this.suppressSupersededFollowup({ previous, input, data, file, assertCurrent });
         if (
           previous.role !== input.role ||
           previous.origin !== input.origin ||
@@ -853,104 +814,6 @@ export class TopicThreadStore {
     return { entry: publicEntry(previous), changed: true };
   }
 
-  private async suppressSupersededFollowup({
-    previous,
-    input,
-    data,
-    file,
-    assertCurrent,
-  }: {
-    previous: StoredEntry;
-    input: CompletedEntryInput;
-    data: TopicFile;
-    file: string;
-    assertCurrent?: () => void;
-  }): Promise<EntryWrite & { followupSuppressed?: boolean }> {
-    requireMatchingFollowup(previous, input);
-    if (
-      previous.taskId !== input.taskId ||
-      previous.rootMessageId !== input.rootMessageId ||
-      previous.decision !== input.decision ||
-      previous.durableItemRequestId !== input.durableItemRequestId
-    )
-      throw new Error("This follow-up belongs to a different topic decision.");
-    const unchanged = {
-      entry: publicEntry(previous),
-      changed: false,
-      followupSuppressed: previous.followupSuppressed,
-    };
-    if (previous.status === "completed" || activeEntries.has(`${file}:${previous.entryId}`))
-      return unchanged;
-    if (previous.status === "error" && !previous.retryable) return unchanged;
-    // A durable handoff marker precedes provider submission. A legacy entry
-    // without a marker cannot prove that it was never submitted.
-    const followupSuppressed =
-      previous.retryable === true ||
-      (previous.status === "queued" && previous.handoffPending === false);
-    Object.assign(previous, {
-      followupSuppressed,
-      status: "error",
-      retryable: false,
-      handoffPending: undefined,
-      updatedAt: new Date().toISOString(),
-    });
-    assertCurrent?.();
-    await writeJsonFileAtomic(file, data, undefined, assertCurrent);
-    return { entry: publicEntry(previous), changed: true, followupSuppressed };
-  }
-
-  getDecision(
-    scope: ThreadScope,
-    clientMessageId: string,
-  ): Promise<StoredTopicDecision | undefined> {
-    return this.run(scope.workspaceId, ({ decisions }) =>
-      decisions?.find(
-        ({ input }) => sameThreadScope(input, scope) && input.clientMessageId === clientMessageId,
-      ),
-    );
-  }
-
-  reserveDecision(
-    decision: NewTopicDecision,
-    assertCurrent?: () => void,
-  ): Promise<StoredTopicDecision> {
-    const { input } = decision;
-    return this.run(input.workspaceId, async (data, file) => {
-      const decisions = (data.decisions ??= []);
-      const existing = decisions.find(
-        (record) =>
-          sameThreadScope(record.input, input) &&
-          record.input.clientMessageId === input.clientMessageId,
-      );
-      if (existing) return existing;
-      const usedEntry = data.entries.find(
-        (entry) =>
-          sameThreadScope(entry, input) &&
-          entry.role !== "agent_reply" &&
-          entry.sourceMessageId === input.clientMessageId,
-      );
-      if (usedEntry) throw new Error("This message ID is already used by another topic entry.");
-      const stored = storedDecisionSchema.parse({ ...decision, operationId: randomUUID() });
-      decisions.push(stored);
-      assertCurrent?.();
-      await writeJsonFileAtomic(file, data, undefined, assertCurrent);
-      return stored;
-    });
-  }
-
-  saveDecisionProgress(
-    record: StoredTopicDecision,
-    progress: TopicDecisionProgress,
-  ): Promise<StoredTopicDecision> {
-    return this.run(record.input.workspaceId, async (data, file) => {
-      const current = data.decisions?.find(({ operationId }) => operationId === record.operationId);
-      if (!current) throw new Error("Topic decision is no longer recorded.");
-      Object.assign(current, progress);
-      await writeJsonFileAtomic(file, data);
-      return current;
-    });
-  }
-
   private newEntry(
     { entries }: TopicFile,
     {
@@ -975,6 +838,16 @@ export class TopicThreadStore {
     });
   }
 
+  requireOrdinaryReply(
+    scope: ThreadScope,
+    clientMessageId: string,
+    retryOfEntryId?: string,
+  ): Promise<void> {
+    return this.run(scope.workspaceId, (data) =>
+      requireOrdinaryReply(data, scope, clientMessageId, retryOfEntryId),
+    );
+  }
+
   getDelivery(
     scope: ThreadScope & TopicTaskBinding & { topicKey: string },
     id: { entryId: string } | { sourceMessageId: string },
@@ -997,15 +870,10 @@ export class TopicThreadStore {
         ? entries.find((entry) => entry.entryId === found.retryOfEntryId)
         : found;
       if (!root?.delivery) return;
-      const decision = data.decisions?.find(
-        ({ input }) =>
-          sameThreadScope(input, scope) && input.clientMessageId === root.sourceMessageId,
-      );
       return {
         entry: publicEntry(found),
         delivery: root.delivery,
         retryAttachments: found.retryAttachments,
-        decision,
         promoted: !exact,
       };
     });
@@ -1027,13 +895,14 @@ export class TopicThreadStore {
     retryAttachments?: TopicDelivery["attachments"];
   }> {
     return this.run(followup.workspaceId, async (data, file) => {
+      if (isHistoricalDecisionEntry(followup)) throw new RetiredTopicDecisionError();
+      requireOrdinaryReply(data, followup, followup.sourceMessageId, retryOfEntryId);
       const retry = retryOfEntryId
         ? findRetrySource(data, followup, retryOfEntryId, retryTasks)
         : undefined;
       const { entries } = data;
       const selected = retry?.selected;
       const source = retry?.source;
-      requireDecisionClaim(data, followup, source?.sourceMessageId);
       if (retryTasks) recordRetryTask(source, delivery?.taskCreatedAt);
       if (selected?.retryOfEntryId) {
         return this.recoverFollowup(
@@ -1198,7 +1067,6 @@ export class TopicThreadStore {
     entryId: string,
     status: "running" | "completed" | "error",
     reply?: TopicAgentReply,
-    suppressFollowup = false,
   ): Promise<TopicThreadEntry[]> {
     return this.run(workspaceId, async (data, file) => {
       const { entries } = data;
@@ -1225,15 +1093,10 @@ export class TopicThreadStore {
         !!(source ? source.delivery : user.delivery);
       const changes: TopicThreadEntry[] = [];
       if (retryable) {
-        if (suppressFollowup) {
-          entries[index].followupSuppressed = true;
-          entries[index].retryable = false;
-        } else {
-          const retrySource = source || entries[index];
-          retrySource.retryable = true;
-          retrySource.updatedAt = now;
-          if (source) changes.push(publicEntry(source));
-        }
+        const retrySource = source || entries[index];
+        retrySource.retryable = true;
+        retrySource.updatedAt = now;
+        if (source) changes.push(publicEntry(source));
       }
       changes.unshift(publicEntry(entries[index]));
       if (reply) {

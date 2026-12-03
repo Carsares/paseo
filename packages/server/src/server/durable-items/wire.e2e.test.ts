@@ -1,7 +1,6 @@
-import { execFileSync, fork } from "node:child_process";
-import { createHash } from "node:crypto";
+import { fork } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,15 +25,8 @@ const workbenchFeatures = [
   "checkoutGitMultiRepoV1",
   "checkoutGitP2V1",
 ] as const;
-const requestHumanDecision = "request_human_decision";
-
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], {
-    cwd,
-    encoding: "utf8",
-    stdio: "pipe",
-  });
-}
+const retiredTools = ["request_human_decision", "dispatch_topic_decision"] as const;
+const retiredDurableError = "Workspace decisions and acceptances have been retired.";
 
 async function connectMcp(port: number, agentId: string, token: string) {
   const client = new Client({ name: "durable-item-test", version: "1" });
@@ -62,6 +54,8 @@ async function withCompatWorker(
     stdio: ["ignore", "pipe", "pipe", "ipc"],
     env: {
       PATH: process.env.PATH,
+      TMPDIR: process.env.TMPDIR,
+      XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,
       PASEO_HOME: paseoHome,
       PASEO_LISTEN: "127.0.0.1:0",
       PASEO_RELAY_ENABLED: "0",
@@ -116,422 +110,184 @@ async function withCompatWorker(
   }
 }
 
-test("an active topic Main Control requests acceptance over MCP and a worker in compatibility mode can decide it", async () => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-durable-agent-wire-"));
-  const cwd = join(root, "project");
-  const originalTrace = "Trace submitted for acceptance";
-  const stagedTrace = "Staged trace revision";
-  const trace = originalTrace + "\n";
-  const input = {
-    kind: "acceptance",
-    title: "Accept the trace",
-    evidence: [
-      { type: "file", path: "trace.txt" },
-      { type: "git", path: "trace.txt", repoRoot: "." },
-    ],
-  };
-  const turnStarted = Promise.withResolvers<void>();
-  const finishTurn = Promise.withResolvers<void>();
+test.each([true, false])(
+  "retires cached decision calls over MCP with topic workbench enabled=%s",
+  async (topicWorkbenchV1) => {
+    const turnStarted = Promise.withResolvers<void>();
+    const finishTurn = Promise.withResolvers<void>();
+    const host = await createTestPaseoDaemon({
+      serverFeatureOverrides: { topicWorkbenchV1 },
+      agentClients: {
+        codex: createTestAgentClient("codex", {
+          onStartTurn: () => turnStarted.resolve(),
+          beforeTurnComplete: () => finishTurn.promise,
+        }),
+      },
+    });
+    const ws = new DaemonClient({ url: `ws://127.0.0.1:${host.port}/ws` });
+    let mcp: Client | undefined;
+    try {
+      await ws.connect();
+      const cwd = host.staticDir;
+      const { workspace, mainAgent, error } = await ws.createWorkspace({
+        source: { kind: "directory", path: cwd },
+        title: "Review trace",
+        ...(topicWorkbenchV1 && { topic: { hideFromModel: true } }),
+        mainAgent: { config: { provider: "codex", cwd } },
+      });
+      expect(error).toBeNull();
+      if (!workspace || !mainAgent) throw new Error("Expected a workspace with Main Control");
+      const ledger = new WorkspaceTaskLedgerStore(host.paseoHome);
+      await ledger.upsert(workspace.id, { taskId: "review", title: "Review trace" });
+      await ws.sendMessage(mainAgent.id, "Review the trace.");
+      await turnStarted.promise;
+      const before = await ledger.readCommittedRecords(workspace.id);
+      const token = host.daemon.agentManager.getMcpAuthToken(mainAgent.id);
+      if (!token) throw new Error("Expected scoped Agent MCP credentials");
+      mcp = await connectMcp(host.port, mainAgent.id, token);
+      const names = (await mcp.listTools()).tools.map(({ name }) => name);
+      expect(names).toContain("get_agent_status");
+      const cachedArguments = [
+        { kind: "decision", taskId: "review", title: "Choose a format", evidence: [] },
+        { topicKey: "task:review", taskId: "review", decision: "approve" },
+      ];
+      for (const [index, name] of retiredTools.entries()) {
+        expect(names).not.toContain(name);
+        expect(await mcp.callTool({ name, arguments: cachedArguments[index] })).toMatchObject({
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: expect.stringContaining(`${name} is retired. Ask the user directly`),
+            },
+          ],
+        });
+      }
+      await expect(mcp.callTool({ name: "unknown_decision_tool" })).rejects.toThrow(
+        "Tool unknown_decision_tool not found",
+      );
+      expect(await ws.listWorkspaceDurableItems({ workspaceId: workspace.id })).toMatchObject({
+        error: null,
+        items: [],
+      });
+      await expect(
+        readFile(join(host.paseoHome, "durable-items", "items.json")),
+      ).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      await expect(ledger.readCommittedRecords(workspace.id)).resolves.toEqual(before);
+    } finally {
+      finishTurn.resolve();
+      await Promise.allSettled([ws.close(), mcp?.close()]);
+      await host.close();
+    }
+  },
+);
+
+test("compatibility mode keeps system authorization actionable and hides historical acceptances", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-durable-compat-wire-"));
+  const cwd = join(root, "workspace");
   try {
     await mkdir(cwd);
-    const repoRoot = await realpath(cwd);
-    const tracePath = join(cwd, "trace.txt");
-    git(cwd, "init", "--initial-branch=main");
-    await writeFile(tracePath, trace);
-    git(cwd, "add", "--", "trace.txt");
-    git(
-      cwd,
-      "-c",
-      "user.name=Paseo Test",
-      "-c",
-      "user.email=paseo-test@example.invalid",
-      "-c",
-      "commit.gpgsign=false",
-      "commit",
-      "-m",
-      "Record original trace",
-    );
-    const headSha = git(cwd, "rev-parse", "HEAD").trim();
-    await writeFile(tracePath, stagedTrace + "\n");
-    git(cwd, "add", "--", "trace.txt");
-    // The working copy cancels the staged edit when compared directly with HEAD.
-    await writeFile(tracePath, trace);
-    expect(git(cwd, "diff", "HEAD", "--", "trace.txt")).toBe("");
-    await writeFile(join(root, "outside.txt"), "Outside the workspace");
+    const host = await createTestPaseoDaemon({
+      paseoHomeRoot: root,
+      staticDir: cwd,
+      cleanup: false,
+    });
+    const ws = new DaemonClient({ url: `ws://127.0.0.1:${host.port}/ws` });
+    const store = openDurableItemStore({
+      paseoHome: host.paseoHome,
+      serverId: host.daemon.getServerId(),
+      workspaceRegistry: new FileBackedWorkspaceRegistry(
+        join(host.paseoHome, "projects", "workspaces.json"),
+        createTestLogger(),
+      ),
+      agentStorage: host.daemon.agentStorage,
+    });
     const persisted = await (async () => {
-      const host = await createTestPaseoDaemon({
-        paseoHomeRoot: root,
-        staticDir: cwd,
-        cleanup: false,
-        mcpEnabled: true,
-        agentClients: {
-          codex: createTestAgentClient("codex", {
-            onStartTurn: () => turnStarted.resolve(),
-            beforeTurnComplete: () => finishTurn.promise,
-          }),
-        },
-      });
-      const ws = new DaemonClient({ url: `ws://127.0.0.1:${host.port}/ws` });
-      const mcpClients: Client[] = [];
       try {
         await ws.connect();
-        const { workspace, mainAgent, error } = await ws.createWorkspace({
+        const { workspace, mainAgent } = await ws.createWorkspace({
           source: { kind: "directory", path: cwd },
           title: "Review trace",
           topic: { hideFromModel: true },
           mainAgent: { config: { provider: "codex", cwd } },
         });
-        expect(error).toBeNull();
-        if (!workspace || !mainAgent) throw new Error("Expected a topic with a Main Control agent");
-        const workspaceId = workspace.id;
-        expect(workspace.topic?.mainAgentId).toBe(mainAgent.id);
-        const manager = host.daemon.agentManager;
-        const scopedToken = manager.getMcpAuthToken(mainAgent.id);
-        const commonToken = manager.getMcpAuthToken();
-        if (!scopedToken || !commonToken) throw new Error("Expected Agent MCP credentials");
-        const scoped = await connectMcp(host.port, mainAgent.id, scopedToken);
-        mcpClients.push(scoped);
-        const unverified = await connectMcp(host.port, mainAgent.id, commonToken);
-        mcpClients.push(unverified);
-        const toolNames = async (client: Client) =>
-          (await client.listTools()).tools.map(({ name }) => name);
-        const call = (client: Client, args: Record<string, unknown>) =>
-          client.callTool({ name: requestHumanDecision, arguments: args });
-        expect(await toolNames(unverified)).not.toContain(requestHumanDecision);
-        expect(await call(scoped, input)).toMatchObject({ isError: true });
-
-        await ws.sendMessage(mainAgent.id, "Review the trace.");
-        await turnStarted.promise;
-        const mainTools = await toolNames(scoped);
-        expect(mainTools).toContain(requestHumanDecision);
-        expect(mainTools).not.toContain("send_terminal_keys");
-        expect(mainTools).not.toContain("archive_workspace");
-        const live = manager.getAgent(mainAgent.id);
-        const sourceTurnId = live?.activeForegroundTurnId ?? live?.activeTurnId;
-        expect(sourceTurnId).toEqual(expect.any(String));
-        await expect(call(unverified, input)).rejects.toThrow(
-          "Tool request_human_decision not found",
-        );
-        for (const forged of [
-          { ...input, workspaceId, sourceAgentId: mainAgent.id, sourceTurnId },
-          { ...input, evidence: [{ ...input.evidence[0], fingerprint: "forged" }] },
-          { ...input, evidence: [] },
-          { ...input, evidence: [{ type: "file", path: "../outside.txt" }] },
-        ]) {
-          expect(await call(scoped, forged)).toMatchObject({ isError: true });
-        }
-        const itemFile = join(host.paseoHome, "durable-items", "items.json");
-        await expect(readFile(itemFile)).rejects.toMatchObject({ code: "ENOENT" });
-        expect(await ws.listWorkspaceDurableItems({ workspaceId })).toMatchObject({
-          error: null,
-          items: [],
-        });
-
-        const created = await call(scoped, input);
-        expect(created.isError).not.toBe(true);
-        const { items, error: listError } = await ws.listWorkspaceDurableItems({ workspaceId });
-        expect(listError).toBeNull();
-        expect(items).toHaveLength(1);
-        const pending = items[0]!;
-        expect(created.structuredContent).toEqual({ item: pending });
-        expect(pending).toMatchObject({
-          status: "pending",
-          revision: 0,
-          sourceAgentId: mainAgent.id,
-          sourceTurnId,
-          workspaceId,
-          kind: input.kind,
-          title: input.title,
-          evidence: [
-            {
-              type: "file",
-              path: "trace.txt",
-              fingerprint: createHash("sha256").update(trace).digest("hex"),
-            },
-            {
-              type: "git",
-              path: "trace.txt",
-              repoRoot,
-              headSha,
-              blobOrIndexFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
-            },
-          ],
-        });
-        expect(JSON.parse(await readFile(itemFile, "utf8"))).toMatchObject({
+        if (!workspace || !mainAgent) throw new Error("Expected a topic with Main Control");
+        const base = {
+          workspaceId: workspace.id,
           serverId: host.daemon.getServerId(),
-          items: [{ item: pending }],
-        });
-        const decision = await call(scoped, {
-          kind: "decision",
-          title: "Choose the trace format",
+          sourceAgentId: mainAgent.id,
+          sourceTurnId: "trace-turn",
           evidence: [],
+        };
+        const acceptance = await store.create({
+          ...base,
+          requestId: "accept-trace",
+          kind: "acceptance",
+          title: "Accept trace",
         });
-        expect(decision.isError).not.toBe(true);
-        const decisionId = (await ws.listWorkspaceDurableItems({ workspaceId })).items.find(
-          (item) => item.kind === "decision",
-        )?.requestId;
-        if (!decisionId) throw new Error("The Agent decision request was not stored");
-        expect(
-          await ws.decideWorkspaceDurableItem({
-            workspaceId,
-            durableItemRequestId: decisionId,
-            decision: "approve",
-            expectedRevision: 0,
-          }),
-        ).toMatchObject({ error: null, item: { status: "decided", revision: 1, evidence: [] } });
-        finishTurn.resolve();
-        await ws.waitForFinish(mainAgent.id, 5000);
-        return { paseoHome: host.paseoHome, workspaceId, requestId: pending.requestId, pending };
+        const authorization = await store.create({
+          ...base,
+          requestId: "authorize-peer",
+          kind: "authorization",
+          title: "Authorize a peer",
+        });
+        return { workspaceId: workspace.id, acceptance, authorization };
       } finally {
-        finishTurn.resolve();
-        await Promise.allSettled([ws.close(), ...mcpClients.map((client) => client.close())]);
+        await ws.close();
         await host.close();
       }
     })();
-    const { paseoHome, workspaceId, requestId, pending } = persisted;
-
-    await withCompatWorker(paseoHome, false, async (ws) => {
-      const features = ws.getLastServerInfoMessage()?.features;
-      for (const name of workbenchFeatures) expect(features?.[name]).toBe(true);
-      expect(features?.workspaceDurableItemsV1).toBe(true);
-      expect(
-        await ws.listWorkspaceDurableItems({ workspaceId, statusFilter: "pending" }),
-      ).toMatchObject({
-        error: null,
-        items: [pending],
-      });
-    });
-    await withCompatWorker(paseoHome, true, async (ws) => {
-      const features = ws.getLastServerInfoMessage()?.features;
-      expect(features).toBeDefined();
-      for (const name of workbenchFeatures) expect(features).not.toHaveProperty(name);
-      expect(features?.workspaceDurableItemsV1).toBe(true);
-      expect(features?.diffSubscription).toBe(true);
-      await expect(ws.checkoutGitWorkingTreeGet({ cwd })).rejects.toThrow("Update the host");
-      const staged = await ws.readDiff({
-        cwd,
-        base: { kind: "rev", rev: "HEAD" },
-        head: { kind: "index" },
-      });
-      const unstaged = await ws.readDiff({
-        cwd,
-        base: { kind: "index" },
-        head: { kind: "worktree" },
-      });
-      for (const [diff, before, after] of [
-        [staged, originalTrace, stagedTrace],
-        [unstaged, stagedTrace, originalTrace],
-      ] as const) {
-        expect(diff).toMatchObject({
-          phase: "ready",
-          files: [
-            {
-              path: "trace.txt",
-              hunks: [
-                {
-                  lines: expect.arrayContaining([
-                    expect.objectContaining({ type: "remove", content: before }),
-                    expect.objectContaining({ type: "add", content: after }),
-                  ]),
-                },
-              ],
-            },
-          ],
+    const { workspaceId, acceptance, authorization } = persisted;
+    for (const compat of [false, true]) {
+      await withCompatWorker(host.paseoHome, compat, async (client) => {
+        const features = client.getLastServerInfoMessage()?.features;
+        expect(features?.workspaceDurableItemsV1).toBe(true);
+        for (const name of workbenchFeatures)
+          expect(features?.[name]).toBe(compat ? undefined : true);
+        if (compat) {
+          expect(features?.diffSubscription).toBe(true);
+          await expect(client.checkoutGitWorkingTreeGet({ cwd })).rejects.toThrow(
+            "Update the host",
+          );
+        }
+        expect(
+          await client.listWorkspaceDurableItems({ workspaceId, statusFilter: "pending" }),
+        ).toMatchObject({
+          error: null,
+          items: [authorization],
         });
-      }
-      expect(
-        await ws.listWorkspaceDurableItems({ workspaceId, statusFilter: "pending" }),
-      ).toMatchObject({
-        error: null,
-        items: [pending],
+        const input = { workspaceId, expectedRevision: 0, decision: "approve" } as const;
+        expect(
+          await client.decideWorkspaceDurableItem({
+            ...input,
+            durableItemRequestId: acceptance.requestId,
+          }),
+        ).toMatchObject({ item: null, error: retiredDurableError });
+        if (compat) {
+          expect(
+            await client.decideWorkspaceDurableItem({
+              ...input,
+              durableItemRequestId: authorization.requestId,
+            }),
+          ).toMatchObject({
+            error: null,
+            item: { status: "decided", revision: 1, decision: "approve" },
+          });
+        }
       });
-      const result = await ws.decideWorkspaceDurableItem({
-        workspaceId,
-        durableItemRequestId: requestId,
-        decision: "approve",
-        expectedRevision: pending.revision,
-      });
-      expect(result).toMatchObject({
-        error: null,
-        item: { ...pending, status: "decided", revision: 1, decision: "approve" },
-      });
-      expect(await ws.listWorkspaceDurableItems({ workspaceId })).toMatchObject({
-        error: null,
-        items: expect.arrayContaining([result.item]),
-      });
+    }
+    const disk = JSON.parse(
+      await readFile(join(host.paseoHome, "durable-items", "items.json"), "utf8"),
+    );
+    expect(disk).toMatchObject({
+      items: expect.arrayContaining([{ item: acceptance }]),
     });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 }, 60_000);
-
-test("disabling topic workbench hides the request tool from verified Main Control", async () => {
-  const host = await createTestPaseoDaemon({
-    mcpEnabled: true,
-    serverFeatureOverrides: { topicWorkbenchV1: false },
-  });
-  const ws = new DaemonClient({ url: `ws://127.0.0.1:${host.port}/ws` });
-  let scoped: Client | undefined;
-  try {
-    await ws.connect();
-    expect(ws.getLastServerInfoMessage()?.features?.workspaceDurableItemsV1).toBe(true);
-    const { id: agentId } = await ws.createAgent({ cwd: host.staticDir, provider: "codex" });
-    const manager = host.daemon.agentManager;
-    await manager.setAgentMainControl(agentId, true);
-    const token = manager.getMcpAuthToken(agentId);
-    if (!token) throw new Error("Expected scoped Agent MCP credentials");
-    scoped = await connectMcp(host.port, agentId, token);
-    const names = (await scoped.listTools()).tools.map(({ name }) => name);
-    expect(names).toContain("get_agent_status");
-    expect(names).not.toContain(requestHumanDecision);
-  } finally {
-    await Promise.allSettled([ws.close(), scoped?.close()]);
-    await host.close();
-  }
-});
-
-test.each([true, false])(
-  "an ordinary Main Control turn can bind an explicit decision to an existing rootless task (topic=%s)",
-  async (topic) => {
-    const ordinaryTurn = Promise.withResolvers<void>();
-    const taskTurn = Promise.withResolvers<void>();
-    const rootedPrompt = "Continue the rollout task.";
-    const host = await createTestPaseoDaemon({
-      agentClients: {
-        codex: createTestAgentClient("codex", {
-          beforeTurnComplete: (prompt) =>
-            String(prompt).includes(rootedPrompt) ? taskTurn.promise : ordinaryTurn.promise,
-        }),
-      },
-    });
-    const ws = new DaemonClient({ url: `ws://127.0.0.1:${host.port}/ws` });
-    let main: Client | undefined;
-    try {
-      await ws.connect();
-      const cwd = host.staticDir;
-      await writeFile(join(cwd, "decision.txt"), "Compare the requests\n");
-      const { workspace, mainAgent } = await ws.createWorkspace({
-        source: { kind: "directory", path: cwd },
-        title: "Explicit task decisions",
-        ...(topic && { topic: { hideFromModel: true } }),
-        mainAgent: { config: { provider: "codex", cwd } },
-      });
-      if (!workspace || !mainAgent) throw new Error("Expected workspace with Main Control");
-      expect(Boolean(workspace.topic)).toBe(topic);
-      const workspaceId = workspace.id;
-      const manager = host.daemon.agentManager;
-      const token = manager.getMcpAuthToken(mainAgent.id);
-      if (!token) throw new Error("Expected scoped Agent MCP credentials");
-      const client = await connectMcp(host.port, mainAgent.id, token);
-      main = client;
-      const ledger = new WorkspaceTaskLedgerStore(host.paseoHome);
-      const task = await ledger.upsert(workspaceId, {
-        taskId: "rootless",
-        title: "Rootless task",
-        status: "in_progress",
-      });
-      const rootedTask = await ledger.upsert(workspaceId, {
-        taskId: "rooted",
-        title: "Rollout task",
-        rootMessageId: "rollout-task-root",
-      });
-      await ledger.upsert(workspaceId, {
-        taskId: "other-thread",
-        title: "Unrelated rooted task",
-        rootMessageId: "other-thread-root",
-      });
-      await ws.sendMessage(mainAgent.id, "Review the available options.", {
-        waitForDispatch: true,
-      });
-      const input = {
-        taskId: task.taskId,
-        kind: "decision",
-        title: "Choose a rollout date",
-        summary: "Which window should we use?",
-        evidence: [{ type: "file", path: "decision.txt" }],
-      };
-      const request = (args: Record<string, unknown>) =>
-        client.callTool({ name: requestHumanDecision, arguments: args });
-      for (const invalid of [
-        { ...input, taskId: "missing" },
-        { ...input, taskId: "other-thread" },
-        { ...input, kind: "acceptance" },
-        { ...input, evidence: [{ type: "file", path: "../outside.txt" }] },
-      ]) {
-        expect(await request(invalid)).toMatchObject({ isError: true });
-      }
-      expect(await ws.listWorkspaceDurableItems({ workspaceId })).toMatchObject({ items: [] });
-      const result = await request(input);
-      expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
-      const { items } = await ws.listWorkspaceDurableItems({ workspaceId });
-      expect(items).toHaveLength(1);
-      const [item] = items;
-      expect(result.structuredContent).toEqual({ item });
-      expect(item).toMatchObject({
-        taskId: task.taskId,
-        title: input.title,
-        summary: input.summary,
-        status: "pending",
-        sourceAgentId: mainAgent.id,
-        source: { type: "agent_request", taskCreatedAt: task.createdAt, protection: "human" },
-        evidence: [
-          {
-            type: "file",
-            path: "decision.txt",
-            fingerprint: createHash("sha256").update("Compare the requests\n").digest("hex"),
-          },
-        ],
-      });
-      expect(item?.topicKey).toBe(topic ? "task:rootless" : undefined);
-      expect(item?.rootMessageId).toBeUndefined();
-      expect(await request(input)).toMatchObject({ structuredContent: { item } });
-      expect(await request({ ...input, title: "A competing decision" })).toMatchObject({
-        isError: true,
-      });
-      expect(await ws.listWorkspaceDurableItems({ workspaceId })).toMatchObject({ items: [item] });
-      expect(
-        (await ledger.list(workspaceId)).find(({ taskId }) => taskId === task.taskId),
-      ).toMatchObject({
-        status: "awaiting_decision",
-        decisionRef: { requestId: item?.requestId },
-      });
-
-      ordinaryTurn.resolve();
-      await ws.waitForFinish(mainAgent.id, 5000);
-      const followupId = "rollout-followup";
-      await ws.sendMessage(mainAgent.id, rootedPrompt, {
-        messageId: followupId,
-        waitForDispatch: true,
-      });
-      const attribution = await client.callTool({
-        name: "assign_topic_attribution",
-        arguments: { sourceMessageIds: [followupId], targetTaskId: rootedTask.taskId },
-      });
-      expect(attribution.isError, JSON.stringify(attribution.content)).not.toBe(true);
-      expect(attribution.structuredContent).toMatchObject({
-        taskId: rootedTask.taskId,
-        rootMessageId: rootedTask.rootMessageId,
-      });
-      expect(await request({ ...input, title: "Use the wrong task" })).toMatchObject({
-        isError: true,
-      });
-      const rooted = await request({ ...input, taskId: rootedTask.taskId });
-      expect(rooted.isError, JSON.stringify(rooted.content)).not.toBe(true);
-      expect(rooted.structuredContent).toMatchObject({
-        item: {
-          taskId: rootedTask.taskId,
-          rootMessageId: rootedTask.rootMessageId,
-          source: { taskCreatedAt: rootedTask.createdAt },
-        },
-      });
-    } finally {
-      ordinaryTurn.resolve();
-      taskTurn.resolve();
-      await Promise.allSettled([ws.close(), main?.close()]);
-      await host.close();
-    }
-  },
-);
 
 function assignmentReceipt(prompt: string) {
   const prefix = "For report_to_parent on this assignment, pass this dispatch argument exactly: ";
@@ -580,9 +336,14 @@ test("old local task receipts require reassignment before and after daemon resta
     return assignmentReceipt(prompt);
   };
   const expectParentPrompt = (text: string) =>
-    vi.waitFor(() => expect(prompts.some((prompt) => prompt.includes(text))).toBe(true), {
-      timeout: 5000,
-    });
+    vi.waitFor(
+      () =>
+        expect(
+          prompts.some((prompt) => prompt.includes(text)),
+          `Missing parent prompt: ${text}`,
+        ).toBe(true),
+      { timeout: 10_000 },
+    );
   const report = (client: Client, dispatch?: Dispatch) =>
     client.callTool({
       name: "report_to_parent",
@@ -780,31 +541,24 @@ test("old local task receipts require reassignment before and after daemon resta
         success: true,
         messageId: expect.any(String),
       });
+      await expectParentPrompt(
+        "Human approval required. Explain this to the user and wait for their explicit answer. Never approve or proceed on the user&apos;s behalf.\n\n" +
+          `Report to parent (blocked):\n\n${summary}`,
+      );
       const reportId = reported.structuredContent?.messageId;
       const binding = { messageId: fresh.messageId, agentId: childId, mainAgentId: mainId };
       await vi.waitFor(async () => {
         const records = await ledger.list(workspaceId);
         const original = records.find(({ taskId }) => taskId === task.taskId);
         expect(original).toMatchObject({
-          status: "awaiting_decision",
-          blockingQuestion: summary,
+          status: "in_progress",
           localTaskDispatches: [binding],
           localTaskReports: [{ ...binding, reportId }],
-          decisionRef: { requestId: expect.any(String) },
         });
+        expect(original).not.toHaveProperty("blockingQuestion");
+        expect(original).not.toHaveProperty("decisionRef");
         expect(await ws.listWorkspaceDurableItems({ workspaceId })).toMatchObject({
-          items: [
-            {
-              taskId: task.taskId,
-              requestId: original?.decisionRef?.requestId,
-              status: "pending",
-              source: {
-                type: "task_report",
-                protection: "human",
-                taskCreatedAt: original?.createdAt,
-              },
-            },
-          ],
+          items: [],
         });
         const sibling = records.find(({ taskId }) => taskId === siblingId);
         expect(sibling).toMatchObject({ status: "in_progress" });
@@ -820,7 +574,7 @@ test("old local task receipts require reassignment before and after daemon resta
   }
 }, 60_000);
 
-test("two connected clients can decide a persisted item once without restoring its workspace", async () => {
+test("two connected clients can decide a system authorization once without restoring its workspace", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "paseo-durable-wire-"));
   try {
     const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
@@ -828,9 +582,12 @@ test("two connected clients can decide a persisted item once without restoring i
       const url = `ws://127.0.0.1:${daemon.port}/ws`;
       const first = new DaemonClient({ url });
       const second = new DaemonClient({ url });
+      let subscription: ReturnType<DaemonClient["observeWorkspaceBlockerUpdates"]> | undefined;
       try {
         await Promise.all([first.connect(), second.connect()]);
         expect(first.getLastServerInfoMessage()?.features?.workspaceDurableItemsV1).toBe(true);
+        subscription = second.observeWorkspaceBlockerUpdates();
+        await subscription.ready;
         const { workspace, mainAgent, error } = await first.createWorkspace({
           source: { kind: "directory", path: cwd },
           title: "Review the trace",
@@ -856,16 +613,38 @@ test("two connected clients can decide a persisted item once without restoring i
         });
         const tracePath = join(cwd, "trace.txt");
         await writeFile(tracePath, "Original trace\n");
-        await store.create({
+        const updates: string[] = [];
+        second.onWorkspaceDurableItemUpdated(({ item }) => updates.push(item.requestId));
+        const base = {
           serverId,
           workspaceId,
-          requestId: "accept-trace",
           sourceAgentId: mainAgent.id,
           sourceTurnId: "trace-turn",
-          kind: "acceptance",
-          title: "Accept trace",
+        };
+        const historical = await Promise.all([
+          store.create({
+            ...base,
+            requestId: "accept-trace",
+            kind: "acceptance",
+            title: "Accept trace",
+            evidence: [],
+          }),
+          store.create({
+            ...base,
+            requestId: "choose-trace",
+            kind: "decision",
+            title: "Choose a format",
+            evidence: [],
+          }),
+        ]);
+        await store.create({
+          ...base,
+          requestId: "authorize-peer",
+          kind: "authorization",
+          title: "Authorize a peer",
           evidence: [{ type: "file", path: "trace.txt" }],
         });
+        await vi.waitFor(() => expect(updates).toEqual(["authorize-peer"]));
         await first.setWorkspaceDeferral({ workspaceId, action: "park" });
 
         const list = await second.listWorkspaceDurableItems({
@@ -874,11 +653,27 @@ test("two connected clients can decide a persisted item once without restoring i
         });
         expect(list).toMatchObject({
           error: null,
-          items: [{ requestId: "accept-trace", status: "pending", revision: 0 }],
+          items: [{ requestId: "authorize-peer", status: "pending", revision: 0 }],
           nextCursor: null,
         });
 
-        const input = { workspaceId, durableItemRequestId: "accept-trace", expectedRevision: 0 };
+        for (const item of historical) {
+          const input = { workspaceId, durableItemRequestId: item.requestId, expectedRevision: 0 };
+          expect(
+            await first.decideWorkspaceDurableItem({ ...input, decision: "approve" }),
+          ).toMatchObject({
+            error: retiredDurableError,
+            item: null,
+          });
+          expect(await second.dismissWorkspaceDurableItem(input)).toMatchObject({
+            error: retiredDurableError,
+            errorCode: "ineligible",
+            item: null,
+          });
+          await expect(store.get({ ...base, requestId: item.requestId })).resolves.toEqual(item);
+        }
+
+        const input = { workspaceId, durableItemRequestId: "authorize-peer", expectedRevision: 0 };
         await writeFile(tracePath, "Replaced trace\n");
         const stale = await first.decideWorkspaceDurableItem({ ...input, decision: "approve" });
         expect(stale.errorCode).toBe("DURABLE_ITEM_STALE_EVIDENCE");
@@ -886,7 +681,7 @@ test("two connected clients can decide a persisted item once without restoring i
 
         const outcomes = await Promise.all([
           first.decideWorkspaceDurableItem({ ...input, decision: "approve" }),
-          second.decideWorkspaceDurableItem({ ...input, decision: "request_changes" }),
+          second.decideWorkspaceDurableItem({ ...input, decision: "reject" }),
         ]);
         const successes = outcomes.filter(({ error: responseError }) => responseError === null);
         expect(successes).toHaveLength(1);
@@ -895,9 +690,11 @@ test("two connected clients can decide a persisted item once without restoring i
           error: null,
           items: [successes[0]?.item],
         });
+        await vi.waitFor(() => expect(updates).toEqual(["authorize-peer", "authorize-peer"]));
         expect((await openRegistry().get(workspaceId))?.parkedAt).toEqual(expect.any(String));
         expect((await daemon.daemon.agentStorage.get(mainAgent.id))?.lastStatus).toBe("closed");
       } finally {
+        await Promise.allSettled([subscription?.release()]);
         await Promise.allSettled([first.close(), second.close()]);
       }
     } finally {

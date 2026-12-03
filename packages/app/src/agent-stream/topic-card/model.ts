@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@getpaseo/protocol/agent-message";
 import type { TopicControlView } from "@getpaseo/protocol/topic-control";
+import { isAuthorizationDurableItem } from "@/durable-items/model";
 import type { MessageImageAttachment } from "@getpaseo/protocol/agent-types";
 import type {
   PendingSubagentInboxItem,
@@ -19,10 +20,6 @@ import { getPaseoToolLeafName } from "@getpaseo/protocol/tool-name-normalization
 import type { PendingPermission } from "@/types/shared";
 import type { TurnLiveness } from "@/timeline/turn-liveness";
 import { isTopicInboxItemRead, type TopicInboxReadScope } from "@/stores/topic-inbox-read-store";
-import {
-  getTaskDecisionRequestId,
-  matchesMigratedLegacyTaskQuestion,
-} from "@/workspace-blockers/model";
 import {
   type AssistantMessageItem,
   type StreamItem,
@@ -328,112 +325,16 @@ export function hasExactDurableItemTaskBinding(
   return item.taskId === topicTaskId || item.topicKey === `task:${topicTaskId}`;
 }
 
-type TaskDecisionIdentity = Pick<WorkspaceTaskSummary, "taskId" | "createdAt" | "decisionRef"> &
-  Partial<Pick<WorkspaceTaskSummary, "status" | "blockingQuestion" | "blockingQuestionGeneration">>;
-
-function isMigratedCurrentLegacyQuestion(
-  item: WorkspaceDurableItem,
-  task: TaskDecisionIdentity,
-): boolean {
-  return (
-    matchesMigratedLegacyTaskQuestion(item, task) &&
-    Boolean(task.blockingQuestion?.trim()) &&
-    (task.status === undefined || !TERMINAL_TASK_STATUSES.has(task.status))
-  );
-}
-
-export function isNonCurrentTaskDecision(
-  item: WorkspaceDurableItem,
-  task: TaskDecisionIdentity | null | undefined,
-): boolean {
-  if (!item.source) return false;
-  if (!task) return true;
-  if (isMigratedCurrentLegacyQuestion(item, task)) return false;
-  return (
-    item.taskId !== task.taskId ||
-    item.source.taskCreatedAt !== task.createdAt ||
-    getTaskDecisionRequestId(task) !== item.requestId
-  );
-}
-
-export function canDecideDurableItemInTopic(
-  item: WorkspaceDurableItem,
-  topicTaskId: string | undefined,
-  task?: TaskDecisionIdentity | null,
-): boolean {
-  if (item.kind === "authorization") return false;
-  if (!hasExactDurableItemTaskBinding(item, topicTaskId)) return false;
-  if (task !== undefined && isNonCurrentTaskDecision(item, task)) return false;
-  return true;
-}
-
-function findConfirmedTopicAcceptance(topic: TopicUnit, control?: TopicControlView) {
-  if (!control || control.acceptance.state !== "awaiting_acceptance") return;
-  const { acceptance, scope } = control;
-  return topic.linkedDurableItems.find(
-    (item) =>
-      item.kind === "acceptance" &&
-      item.status === "pending" &&
-      item.workspaceId === scope.workspaceId &&
-      item.requestId === acceptance.decisionItemId &&
-      item.revision === acceptance.decisionRevision &&
-      item.sourceAgentId === acceptance.delivery.targetAgentId &&
-      item.sourceTurnId === acceptance.delivery.turnId,
-  );
-}
-
-function toTopicDurablePrompt(
-  item: WorkspaceDurableItem,
-  topic: Pick<TopicUnit, "taskId" | "task">,
-): Extract<TopicBlockingPrompt, { kind: "durable_item" }> {
-  return {
-    kind: "durable_item",
-    item,
-    canDecideInTopic: canDecideDurableItemInTopic(item, topic.taskId, topic.task),
-  };
-}
-
-function resolveInitialTopicPrompt(
-  topic: TopicUnit,
-  controlEnabled: boolean,
-  hasLegacyAcceptancePrompt: boolean,
-): TopicBlockingPrompt | null {
-  const prompt = topic.activeBlockingPrompt;
-  if (!prompt || (controlEnabled && hasLegacyAcceptancePrompt)) return null;
-  if (prompt.kind !== "durable_item") return prompt;
-  if (isNonCurrentTaskDecision(prompt.item, topic.task)) return null;
-  return toTopicDurablePrompt(prompt.item, topic);
+export function canDecideDurableItemInTopic(): boolean {
+  return false;
 }
 
 export function selectTopicDecisionPrompts(
-  topic: TopicUnit,
-  controlEnabled: boolean,
-  control?: TopicControlView,
+  _topic: TopicUnit,
+  _controlEnabled: boolean,
+  _control?: TopicControlView,
 ) {
-  const prompt = topic.activeBlockingPrompt;
-  const currentAcceptance = controlEnabled
-    ? findConfirmedTopicAcceptance(topic, control)
-    : undefined;
-  const hasLegacyAcceptancePrompt =
-    prompt?.kind === "durable_item" && prompt.item.kind === "acceptance";
-  const preferred = prompt?.kind === "durable_item" ? prompt.item.requestId : undefined;
-  const prompts: TopicBlockingPrompt[] = [];
-  const initialPrompt = resolveInitialTopicPrompt(topic, controlEnabled, hasLegacyAcceptancePrompt);
-  if (initialPrompt) prompts.push(initialPrompt);
-  for (const item of topic.linkedDurableItems) {
-    if (item.status !== "pending" || item.requestId === preferred) continue;
-    if (controlEnabled && item.kind === "acceptance") continue;
-    if (isNonCurrentTaskDecision(item, topic.task)) continue;
-    prompts.push(toTopicDurablePrompt(item, topic));
-  }
-  if (currentAcceptance) {
-    prompts.push(toTopicDurablePrompt(currentAcceptance, topic));
-  }
-  const unconfirmedAcceptance =
-    controlEnabled &&
-    !currentAcceptance &&
-    (hasLegacyAcceptancePrompt || control?.acceptance.state === "awaiting_acceptance");
-  return { prompts, unconfirmedAcceptance };
+  return { prompts: [] as TopicBlockingPrompt[], unconfirmedAcceptance: false };
 }
 
 export interface TopicRedirectTarget {
@@ -2284,59 +2185,22 @@ function deduplicateDurableItems(
   return [...latestByAddress.values()];
 }
 
-function isDurableCompatibleWithTopic(
-  durable: WorkspaceDurableItem,
-  unit: MutableTopicUnit,
-): boolean {
-  const explicitTaskId = extractHintTaskId(durable);
-  if (explicitTaskId && unit.taskId && explicitTaskId !== unit.taskId) return false;
-  if (
-    durable.topicKey &&
-    durable.topicKey.startsWith("task:") &&
-    durable.topicKey !== unit.topicKey
-  ) {
-    return false;
-  }
-  if (durable.rootMessageId && unit.rootMessageId && durable.rootMessageId !== unit.rootMessageId) {
-    return false;
-  }
-  return true;
-}
-
 function attachDurableItems(
   state: TopicBuilderState,
   durableItems: readonly WorkspaceDurableItem[],
 ): void {
-  const unitByDecisionRequestId = new Map<string, MutableTopicUnit | null>();
-  for (const unit of state.topics) {
-    if (unit.redirectedTargetUnit) continue;
-    const refRequestId = getTaskDecisionRequestId(unit.task);
-    if (!refRequestId) continue;
-    unitByDecisionRequestId.set(
-      refRequestId,
-      unitByDecisionRequestId.has(refRequestId) ? null : unit,
-    );
-  }
-
   for (const durable of deduplicateDurableItems(durableItems)) {
+    if (!isAuthorizationDurableItem(durable)) continue;
     const hasExplicitRef = Boolean(durable.topicKey || durable.taskId || durable.rootMessageId);
-    const refTarget = unitByDecisionRequestId.get(durable.requestId) ?? undefined;
-    let target: MutableTopicUnit | undefined;
-    if (hasExplicitRef) {
-      target = findMatchingTopic(state, {
-        topicKey: durable.topicKey,
-        taskId: durable.taskId,
-        rootMessageId: durable.rootMessageId,
-      });
-      if (!target && refTarget && isDurableCompatibleWithTopic(durable, refTarget)) {
-        target = refTarget;
-      }
-    } else if (refTarget) {
-      target = refTarget;
-    }
+    if (!hasExplicitRef) continue;
+    const target = findMatchingTopic(state, {
+      topicKey: durable.topicKey,
+      taskId: durable.taskId,
+      rootMessageId: durable.rootMessageId,
+    });
     if (target) {
       target.linkedDurableItems.push(durable);
-    } else if (hasExplicitRef) {
+    } else {
       recordUnmatchedRef(state, {
         topicKey: durable.topicKey,
         taskId: durable.taskId,
@@ -2421,54 +2285,7 @@ function computeReplyUnread(input: {
   return input.agentRequiresAttention && input.isLatestTopic;
 }
 
-function hasMigratedLegacyTaskQuestion(unit: MutableTopicUnit): boolean {
-  return Boolean(
-    unit.task &&
-    unit.linkedDurableItems.some((item) => matchesMigratedLegacyTaskQuestion(item, unit.task)),
-  );
-}
-
-function resolveActiveBlockingPrompt(unit: MutableTopicUnit): TopicBlockingPrompt | null {
-  const pendingDurables = unit.linkedDurableItems.filter((item) => item.status === "pending");
-  const taskDecisionRequestId = getTaskDecisionRequestId(unit.task);
-  const preferredDurable =
-    (taskDecisionRequestId
-      ? pendingDurables.find(
-          (item) =>
-            item.requestId === taskDecisionRequestId &&
-            canDecideDurableItemInTopic(item, unit.taskId, unit.task),
-        )
-      : undefined) ??
-    pendingDurables.find((item) => canDecideDurableItemInTopic(item, unit.taskId, unit.task)) ??
-    (taskDecisionRequestId
-      ? pendingDurables.find((item) => item.requestId === taskDecisionRequestId)
-      : undefined) ??
-    pendingDurables.find((item) => item.kind === "decision" || item.kind === "acceptance") ??
-    pendingDurables[0];
-  if (preferredDurable) {
-    return {
-      kind: "durable_item",
-      item: preferredDurable,
-      canDecideInTopic: canDecideDurableItemInTopic(preferredDurable, unit.taskId, unit.task),
-    };
-  }
-  // When a task carries decisionRef (or a migrated legacy_task_question durable item already arrived),
-  // the durable item is the single source of truth; never fall back to the legacy blockingQuestion projection.
-  if (taskDecisionRequestId || hasMigratedLegacyTaskQuestion(unit)) {
-    return null;
-  }
-  // COMPAT(taskDecisionRef): added in v0.20.0, remove legacy blockingQuestion fallback
-  // after 2027-06-01 once daemon floor emits decisionRef on tasks.
-  const blockingQuestion = unit.task?.blockingQuestion?.trim();
-  if (unit.task && blockingQuestion && !TERMINAL_TASK_STATUSES.has(unit.task.status)) {
-    return {
-      kind: "task_blocking_question",
-      taskId: unit.task.taskId,
-      question: blockingQuestion,
-      blockingQuestionGeneration: unit.task.blockingQuestionGeneration,
-      options: extractQuickReplyOptions(blockingQuestion),
-    };
-  }
+function resolveActiveBlockingPrompt(_unit: MutableTopicUnit): TopicBlockingPrompt | null {
   return null;
 }
 
@@ -2488,18 +2305,10 @@ function isTopicBlocked(
   if (latestReport?.status === "blocked" || latestReport?.status === "permission-required") {
     return true;
   }
-  if (
+  return Boolean(
     latestOutcome?.kind === "thread_entry" &&
     latestOutcome.entry.origin === "subagent_report" &&
-    latestOutcome.entry.reportStatus === "blocked"
-  ) {
-    return true;
-  }
-  // COMPAT(taskDecisionRef): added in v0.20.0, remove after 2027-06-01 once daemon floor emits decisionRef on tasks.
-  return (
-    unit.task?.status === "awaiting_decision" &&
-    !getTaskDecisionRequestId(unit.task) &&
-    !hasMigratedLegacyTaskQuestion(unit)
+    latestOutcome.entry.reportStatus === "blocked",
   );
 }
 

@@ -10,11 +10,7 @@ import {
 } from "@/composer/workspace-task-ledger/query";
 import { useSessionStore } from "@/stores/session-store";
 import type { WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
-import {
-  buildWorkspaceBlockers,
-  workspaceBlockerScopeKey,
-  type WorkspaceBlockerScope,
-} from "./model";
+import { workspaceBlockerScopeKey, type WorkspaceBlockerScope } from "./model";
 import { useWorkspaceBlockerTasks } from "./queries";
 
 const runtime = vi.hoisted(() => {
@@ -155,14 +151,7 @@ it("clears a different workspace's blocker in the legacy refresh round without c
   const { result } = renderHook(
     () => {
       const tasks = useWorkspaceBlockerTasks(scopes, { active: true, refreshLegacy: true });
-      return buildWorkspaceBlockers({
-        ...other,
-        workspaceLabel: "Other",
-        tasks: tasks.get(workspaceBlockerScopeKey(other)),
-        permissions: undefined,
-        durableItems: undefined,
-        agentLabel: () => undefined,
-      });
+      return tasks.get(workspaceBlockerScopeKey(other)) ?? [];
     },
     { wrapper },
   );

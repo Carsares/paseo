@@ -7,7 +7,12 @@ import type {
 } from "@/hooks/use-sidebar-workspaces-list";
 import { aggregateSidebarStateBuckets } from "@/utils/sidebar-agent-state";
 import type { WorkspaceBlocker } from "@/workspace-blockers/model";
-import { buildSidebarProjection, createSidebarActionEntrySelector } from "./sidebar-projection";
+import {
+  buildSidebarProjection,
+  createSidebarActionEntrySelector,
+  filterActiveWorkspacePermissions,
+  filterVisibleSidebarWorkspaces,
+} from "./sidebar-projection";
 
 function makeWorkspace(
   id: string,
@@ -225,5 +230,80 @@ describe("buildSidebarProjection", () => {
       { serverId: "srv", workspaceId: "pinned" },
       { serverId: "srv", workspaceId: "unpinned" },
     ]);
+  });
+
+  it("filters out permissions on closed agents and hides non-topic unblocked failures in topic mode", () => {
+    const closedPerm = {
+      key: "closed:1",
+      agentId: "closed",
+      request: { id: "1", provider: "codex" as const, name: "Bash", kind: "tool" as const },
+      agent: {
+        id: "closed",
+        title: "Closed",
+        workspaceId: "ws-1",
+        archivedAt: null,
+        background: false,
+      },
+    };
+    const livePerm = {
+      key: "live:2",
+      agentId: "live",
+      request: { id: "2", provider: "codex" as const, name: "Bash", kind: "tool" as const },
+      agent: {
+        id: "live",
+        title: "Live",
+        workspaceId: "ws-1",
+        archivedAt: null,
+        background: false,
+      },
+    };
+    const agents = new Map([
+      ["closed", { status: "closed" as const }],
+      ["live", { status: "idle" as const }],
+    ]);
+    expect(filterActiveWorkspacePermissions([closedPerm, livePerm], agents, undefined)).toEqual([
+      livePerm,
+    ]);
+
+    const hiddenFailed = makeWorkspace("legacy-failed", "failed").entry;
+    const topicFailed = makeWorkspace("topic-failed", "failed").entry;
+    const result = filterVisibleSidebarWorkspaces({
+      workspaceEntriesByKey: new Map([
+        [hiddenFailed.workspaceKey, hiddenFailed],
+        [topicFailed.workspaceKey, topicFailed],
+      ]),
+      topicFactsByWorkspaceKey: new Map([
+        [
+          hiddenFailed.workspaceKey,
+          {
+            isTopic: false,
+            setupStatus: null,
+            createdAt: null,
+            lastUserMessageAt: null,
+            completedAt: null,
+            pendingDurableCount: 0,
+            hasActiveWorkspaceAgent: false,
+          },
+        ],
+        [
+          topicFailed.workspaceKey,
+          {
+            isTopic: true,
+            setupStatus: null,
+            createdAt: null,
+            lastUserMessageAt: null,
+            completedAt: null,
+            pendingDurableCount: 0,
+            hasActiveWorkspaceAgent: false,
+          },
+        ],
+      ]),
+      groupMode: "topic",
+      showBackground: false,
+      resolvedProjectFilters: [],
+      labelFilter: { labels: [] },
+    });
+    expect([...result.filteredWorkspaceEntriesByKey.keys()]).toEqual([topicFailed.workspaceKey]);
+    expect(result.hiddenNonTopicCount).toBe(1);
   });
 });

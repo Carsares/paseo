@@ -48,7 +48,10 @@ export function shouldShowInSidebarTopicMode(
   entry: Pick<SidebarWorkspaceEntry, "blockers">,
   facts: TopicWorkspaceFacts | undefined,
 ): boolean {
-  return facts?.isTopic === true || Boolean(entry.blockers?.length);
+  return (
+    facts?.isTopic === true ||
+    Boolean(entry.blockers?.some((blocker) => blocker.kind === "permission"))
+  );
 }
 
 const TOPIC_BUCKET_LABEL_KEYS: Record<TopicStatusBucket, string> = {
@@ -67,13 +70,17 @@ export function getTopicStatusBucketLabel(bucket: TopicStatusBucket, t: TFunctio
   return t(TOPIC_BUCKET_LABEL_KEYS[bucket]);
 }
 
+function isLiveWorkspaceAgent(agent: Pick<Agent, "archivedAt" | "background" | "status">): boolean {
+  return !agent.archivedAt && !agent.background && agent.status !== "closed";
+}
+
 function isAgentLiveWorking(
   agent: Pick<
     Agent,
     "archivedAt" | "background" | "status" | "turn" | "backgroundWork" | "pendingSubagentInbox"
   >,
 ): boolean {
-  if (agent.archivedAt || agent.background) return false;
+  if (!isLiveWorkspaceAgent(agent)) return false;
   if (agent.turn.phase === "open") return true;
   if (agent.status === "running" || agent.status === "initializing") return true;
   if ((agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0) > 0) return true;
@@ -82,9 +89,9 @@ function isAgentLiveWorking(
 }
 
 function hasAgentPendingPermission(
-  agent: Pick<Agent, "archivedAt" | "background" | "pendingPermissions">,
+  agent: Pick<Agent, "archivedAt" | "background" | "status" | "pendingPermissions">,
 ): boolean {
-  if (agent.archivedAt || agent.background) return false;
+  if (!isLiveWorkspaceAgent(agent)) return false;
   return (agent.pendingPermissions?.length ?? 0) > 0;
 }
 
@@ -178,7 +185,7 @@ export function buildWorkspaceTopicFacts(input: {
   let hasUnreadWorkspaceAgent = false;
   let hasUnresolvedFailure = false;
   for (const agent of agentList) {
-    if (agent.archivedAt || agent.background) continue;
+    if (!isLiveWorkspaceAgent(agent)) continue;
     if (isAgentLiveWorking(agent)) hasActiveWorkspaceAgent = true;
     if (agent.requiresAttention && agent.attentionReason !== "permission") {
       hasUnreadWorkspaceAgent = true;
@@ -243,7 +250,7 @@ export function resolveWorkspaceActionBucket(
   entry: Pick<SidebarWorkspaceEntry, "statusBucket" | "blockers">,
   facts: TopicWorkspaceFacts | undefined,
 ): SidebarWorkspaceEntry["statusBucket"] {
-  if (entry.blockers?.length) return "needs_input";
+  if (entry.blockers?.some((blocker) => blocker.kind === "permission")) return "needs_input";
   if (isFailedTopic(entry, facts)) return "failed";
   if (entry.statusBucket !== "needs_input") return entry.statusBucket;
   if (isTopicActivelyWorking(entry, facts?.setupStatus ?? null, facts)) return "running";

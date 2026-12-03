@@ -576,12 +576,21 @@ describe("workspace subagents integration", () => {
       recoveryId: "recover-approval",
       topicKey: "topic:approval",
       promptPreview: "Approval needed",
-      routeMode: "auto",
-      decisionContext: { kind: "task_blocking_question", question: "Approve?" },
+      routeMode: "auto" as const,
+      decisionContext: { kind: "task_blocking_question" as const, question: "Approve?" },
     };
+    const retiredDecisionDraftKey = `topic:${JSON.stringify([
+      SERVER_ID,
+      WORKSPACE_ID,
+      decisionAgentId,
+      "topic:approval",
+      true,
+    ])}:recovery:${approval.recoveryId}`;
+    const legacyDecisionKey = `decision:${decisionAgentId}`;
+    const normalDraftKey = buildDraftStoreKey({ serverId: SERVER_ID, agentId: eligibleOldest });
     const delayedRead = Promise.withResolvers<string>();
     vi.mocked(AsyncStorage.getItem).mockImplementationOnce(() => delayedRead.promise);
-    const hydration = useDecisionRecoveryStore.persist.rehydrate();
+    const hydration = useDraftStore.persist.rehydrate();
     const unsubscribe = subscribeToSubagentDraftHydration(() => {
       if (areSubagentDraftStoresHydrated()) layout.reconcileTabs(workspaceKey, snapshot);
     });
@@ -592,16 +601,49 @@ describe("workspace subagents integration", () => {
       layout.reconcileTabs(workspaceKey, snapshot);
       expect(tabIds()).toEqual(originalTabs);
 
+      useDecisionRecoveryStore.setState({ byScope: { [scope]: [approval] } });
       delayedRead.resolve(
-        JSON.stringify({ state: { byScope: { [scope]: [approval] } }, version: 0 }),
+        JSON.stringify({
+          state: {
+            drafts: {
+              [retiredDecisionDraftKey]: {
+                input: { text: "Old decision text", attachments: [] },
+                updatedAt: 1,
+                lifecycle: "active",
+                version: 1,
+              },
+              [legacyDecisionKey]: {
+                input: { text: "Legacy decision text", attachments: [] },
+                updatedAt: 1,
+                lifecycle: "active",
+                version: 1,
+              },
+              [normalDraftKey]: {
+                input: { text: "Normal user draft", attachments: [] },
+                updatedAt: 2,
+                lifecycle: "active",
+                version: 1,
+              },
+            },
+          },
+          version: 5,
+        }),
       );
       await hydration;
+      // Persisted decision recovery records remain untouched on disk, do NOT block cleanup of
+      // decisionAgentId, while normal drafts still protect eligibleOldest.
       expect(useDecisionRecoveryStore.getState().byScope[scope]).toEqual([approval]);
-      expect(tabIds()).toEqual(originalTabs.filter((tabId) => tabId !== `agent_${eligibleOldest}`));
+      expect(useDraftStore.getState().getDraftInput(retiredDecisionDraftKey)?.text).toBe(
+        "Old decision text",
+      );
+      expect(tabIds()).toEqual(
+        originalTabs.filter((tabId) => tabId !== `agent_${decisionAgentId}`),
+      );
     } finally {
       unsubscribe();
-      delayedRead.resolve(JSON.stringify({ state: { byScope: {} }, version: 0 }));
+      delayedRead.resolve(JSON.stringify({ state: { drafts: {} }, version: 5 }));
       await hydration;
+      useDraftStore.setState({ drafts: {} });
       useDecisionRecoveryStore.getState().remove(scope, approval.recoveryId);
     }
   });

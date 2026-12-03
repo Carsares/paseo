@@ -22,7 +22,6 @@ import { isLocalTaskChild } from "../agent/task-ledger/reuse.js";
 import { isActiveWorkspaceTask } from "../agent/task-ledger/touched-files.js";
 import type { RouteCandidate } from "../agent/main-control-auxiliary-model.js";
 import { PermissionResponseAdmissionError } from "../agent/permission-response.js";
-import { DurableItemEvidenceError } from "../durable-items/evidence.js";
 import type { AgentStorage, StoredAgentRecord } from "../agent/agent-storage.js";
 import type { TopicThreadStore } from "../topic-threads/store.js";
 import type { ReportTopicEvidence } from "../agent/finish-subscriptions/artifacts.js";
@@ -1450,7 +1449,7 @@ export class TopicControlService implements TopicControlObserver {
             (item.topicKey === `msg:${topic.scope.rootMessageId}` ||
               item.rootMessageId === topic.scope.rootMessageId))) &&
         (item.rootMessageId === undefined || item.rootMessageId === topic.scope.rootMessageId) &&
-        item.status !== "expired",
+        item.status === "decided",
     );
     const eligible = turns.flatMap((turn) => {
       const conclusion = turn.conclusion;
@@ -1481,7 +1480,6 @@ export class TopicControlService implements TopicControlObserver {
       decisionRevision: item.revision,
       delivery: conclusion.evidenceRef,
     };
-    if (item.status === "pending") return { state: "awaiting_acceptance", ...fields };
     if (item.status === "decided")
       return {
         state: item.decision === "approve" ? "accepted" : "changes_requested",
@@ -1716,49 +1714,6 @@ export class TopicControlService implements TopicControlObserver {
     void this.reconcileSupersededAcceptances(workspaceId).catch((err) =>
       this.deps.logger.warn({ err, workspaceId }, "Could not expire superseded acceptances"),
     );
-  }
-
-  withCurrentAcceptance<T>(
-    item: WorkspaceDurableItem,
-    commit: (assertEvidenceCurrent: () => void) => Promise<T>,
-    scope?: TopicControlScope,
-    approve = true,
-  ): Promise<T> {
-    return this.store.run(item.workspaceId, (data) => {
-      const origins = this.acceptanceOrigins(data, item, scope);
-      if (!origins.length && data.turns.some((turn) => this.sameAcceptanceSource(item, turn)))
-        throw new TopicDecisionError("The delivery changed. Refresh it before deciding.");
-      // Legacy items can predate the control record. Existing item and task version
-      // checks still protect them in the original acceptance path.
-      const origin = origins[0];
-      // The observation store is locked by this decision. Compare the manager's
-      // same-turn timeline directly so queued observations cannot hide a change.
-      const initialBody = origin && this.deps.manager.getCurrentTopicControlBody(origin);
-      const assertEvidenceCurrent = () => {
-        const body = origin && this.deps.manager.getCurrentTopicControlBody(origin);
-        if (
-          origins.length > 1 ||
-          (origin &&
-            (body?.text !== initialBody?.text ||
-              body?.sourceMessageId !== initialBody?.sourceMessageId ||
-              this.isSupersededAcceptance(data, origin, this.acceptanceTaskId(item), "approval") ||
-              !this.acceptancePinMatches(data, item, origin)))
-        )
-          throw new TopicDecisionError("The delivery changed. Refresh it before deciding.");
-      };
-      if (
-        approve &&
-        origin &&
-        item.evidence.some(({ type }) => type === "file") &&
-        data.permissions.some(
-          (permission) =>
-            permission.unreviewableFileChange && sameBinding(permission.binding, origin),
-        )
-      )
-        throw new DurableItemEvidenceError();
-      assertEvidenceCurrent();
-      return commit(assertEvidenceCurrent);
-    });
   }
 
   private async resumeQueue(scope: WorkspaceScope, access: TopicControlAccess): Promise<void> {

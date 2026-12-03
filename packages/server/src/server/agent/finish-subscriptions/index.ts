@@ -41,6 +41,8 @@ export interface FinishSubscription {
   /** Authenticated source of a remote observation binding. */
   pullSourceId?: string;
   report?: AgentFinishReport;
+  /** Set on new local reports that cannot have been delivered by the old silent path. */
+  directParentReport?: true;
   /** Local explicit reports only. This content is not part of AgentFinishReport. */
   topicEvidence?: ReportTopicEvidence;
   /** An explicit report covered this watch's current result; keep permission checkpoints. */
@@ -88,16 +90,9 @@ export interface FinishRegistration {
   reject(): Promise<void>;
 }
 export class ParentReportRecipientUnavailableError extends Error {}
-export class ParentReportScopeUnavailableError extends Error {}
-
-type UntaskedRedlineValidator = (
-  record: FinishSubscription,
-  dispatchMessageId?: string,
-) => Promise<void>;
 
 export interface FinishSubscriptions {
   start(): Promise<void>;
-  setUntaskedRedlineValidator?(validate: UntaskedRedlineValidator): void;
   /** Pending notification intent, including registration, recovery and unacknowledged delivery. */
   hasPendingForCaller(agentId: string): boolean;
   register(
@@ -193,11 +188,6 @@ export function isFinishReportRedline(report: AgentFinishReport): boolean {
   );
 }
 
-function holdRemoteRedline(record: FinishSubscription): boolean {
-  // A root message is not a verified task on an older parent.
-  return !record.taskId?.trim() && !!record.report && isFinishReportRedline(record.report);
-}
-
 function remoteReport(record: FinishSubscription, report: AgentFinishReport): AgentFinishReport {
   const outgoing = { ...report, id: remoteReportId(record) };
   if (report.parentReportStatus !== "blocked" || report.blockerCategory !== "redline")
@@ -263,7 +253,6 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         graceMs: deps.missingParentReportGraceMs ?? 2000,
       })
     : undefined;
-  let validateUntaskedRedline: UntaskedRedlineValidator | undefined;
   const tasks = new Set<Promise<void>>();
   const watches = new Map<string, Set<Watch>>();
   const followupWatches = new Map<string, AbortController>();
@@ -909,7 +898,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       if (record.report && isFinishReportRedline(record.report)) retainBinding = true;
       else await followups.reports.remove(record.id);
     }
-    // Keep the original authenticated source for task redlines that still need delivery.
+    // Keep the original authenticated source for redlines that still need delivery.
     if (!retainBinding) await followups.watches.remove(bindingId);
     lastReportByBinding.delete(bindingId);
   }
@@ -961,9 +950,8 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
             await abortable(dispatch(record, report), signal);
           } catch (error) {
             if (
-              error instanceof ParentReportScopeUnavailableError ||
-              (error instanceof ParentReportRecipientUnavailableError &&
-                isFinishReportRedline(report))
+              error instanceof ParentReportRecipientUnavailableError &&
+              isFinishReportRedline(report)
             ) {
               deps.logger.warn(
                 { err: error, reportId: record.id },
@@ -1000,13 +988,6 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     if (!deps.followups || !deps.hosts || remoteReportTasks.has(record.id)) return;
     const { parentReportStatus } = report;
     if (parentReportStatus === undefined) return;
-    if (holdRemoteRedline(record)) {
-      deps.logger.warn(
-        { reportId: record.id },
-        "Cross-host redline report retained without a task ID",
-      );
-      return;
-    }
     const outgoing: AgentExplicitFinishReport = {
       ...remoteReport(record, report),
       parentReportStatus,
@@ -1264,7 +1245,6 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
           entry.report.parentReportStatus !== undefined,
       );
       if (!record?.report?.parentReportStatus) return undefined;
-      if (record.callerServerId && holdRemoteRedline(record)) return undefined;
       const { parentReportStatus } = record.report;
       const report = record.callerServerId ? remoteReport(record, record.report) : record.report;
       if (reportId !== report.id) return undefined;
@@ -1272,9 +1252,6 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     });
 
   return {
-    setUntaskedRedlineValidator(validate) {
-      validateUntaskedRedline = validate;
-    },
     isFinishedSuppressed: (id) => suppressedFinished.has(id),
     async suppressRemoteFinished(address, turnId) {
       const pair = key(address);
@@ -1538,25 +1515,18 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
               (!watch.resultTurnId || turnId === watch.resultTurnId),
           )
           .flatMap((watch) => watch.records);
-        const record = {
+        const record: FinishSubscription & { supersedesFinished: string[] } = {
           ...address,
           id,
           report,
           reportTurnId: turnId,
+          ...(!address.callerServerId ? { directParentReport: true } : {}),
           ...(!address.callerServerId && localReportSource ? { localReportSource } : {}),
           ...(taskId ? { taskId } : {}),
           ...(rootMessageId ? { rootMessageId } : {}),
           topicEvidence,
           supersedesFinished: covered.map((entry) => entry.id),
         };
-        if (holdRemoteRedline(record)) {
-          if (record.callerServerId) {
-            throw new ParentReportScopeUnavailableError(
-              "A cross-host redline report needs a verified task ID. Ask the parent to assign a task before retrying.",
-            );
-          }
-          await validateUntaskedRedline?.(record, dispatchMessageId);
-        }
         await serializeReports(async () => {
           if (address.callerServerId && turnId) {
             for (const saved of await deps.followups!.reports.list()) {
@@ -1601,11 +1571,9 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
             (!record.pullSourceId || record.pullSourceId === sourceId) &&
             record.report,
         );
-        const deliverable = matching.filter((record) => !holdRemoteRedline(record));
-        const hasHeldRedline = deliverable.length < matching.length;
         if (childState === "unrelated") {
           if (existing?.pullSourceId === sourceId)
-            await retireUnrelatedPullBinding(followups, bindingId, deliverable);
+            await retireUnrelatedPullBinding(followups, bindingId, matching);
           return { ownsBinding: false, reports: [] };
         }
         if (existing?.pullSourceId !== sourceId) {
@@ -1613,7 +1581,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
             return { ownsBinding: false, reports: [] };
           await followups.watches.put({ ...pair, id: bindingId, pullSourceId: sourceId });
         }
-        const eligible = deliverable.filter(
+        const eligible = matching.filter(
           (record) =>
             !suppressedFinished.has(record.id) &&
             (includeParentReports || !record.report?.parentReportStatus),
@@ -1641,15 +1609,11 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         else lastReportByBinding.delete(bindingId);
         if (
           childState === "archived" &&
-          matching.every(
-            (record) =>
-              consumed.has(record.id) ||
-              (suppressedFinished.has(record.id) && !holdRemoteRedline(record)),
-          )
+          matching.every((record) => consumed.has(record.id) || suppressedFinished.has(record.id))
         )
           await followups.watches.remove(bindingId);
         return {
-          ownsBinding: childState === "active" || remaining.length > 0 || hasHeldRedline,
+          ownsBinding: childState === "active" || remaining.length > 0,
           reports: page.map((record) => remoteReport(record, record.report!)),
         };
       }),

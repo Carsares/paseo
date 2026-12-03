@@ -1470,9 +1470,8 @@ it("fits 6–8 rows from three overview groups in the first screen at 1280 × 80
       taskId: "mixed-blocked",
       rootMessageId: "mixed-0",
       title: "Topic 0",
-      status: "awaiting_decision",
-      blockingQuestion: "Approve the scope?",
-      blockingQuestionGeneration: "f0f04760-855f-4160-a1bb-f01373731be8",
+      status: "in_progress",
+      verificationState: "failed",
       tier: "T1",
       participants: [],
       createdAt: timestamp,
@@ -2927,22 +2926,36 @@ it("scrolls from the authorization drawer to the second pending decision in a to
     permissions: ["workspace.read"],
     features,
   });
-  const items: WorkspaceDurableItem[] = ["First decision", "Second decision"].map(
-    (title, index) => ({
-      requestId: `decision-${index}`,
+  const items: WorkspaceDurableItem[] = [
+    {
+      requestId: "auth-0",
       workspaceId: pane.workspaceId,
       sourceAgentId: agentId,
       sourceTurnId: "turn",
-      topicKey: index === 0 ? "msg:a" : undefined,
+      topicKey: "msg:a",
       rootMessageId: "a",
       revision: 1,
       createdAt: "2026-04-20T00:00:00.000Z",
+      kind: "authorization",
+      status: "pending",
+      title: "First authorization",
+      evidence: [],
+    },
+    {
+      requestId: "retired-decision",
+      workspaceId: pane.workspaceId,
+      sourceAgentId: agentId,
+      sourceTurnId: "turn",
+      topicKey: "msg:a",
+      rootMessageId: "a",
+      revision: 1,
+      createdAt: "2026-04-20T00:01:00.000Z",
       kind: "decision",
       status: "pending",
-      title,
+      title: "Retired business decision",
       evidence: [],
-    }),
-  );
+    },
+  ];
   vi.spyOn(client, "listWorkspaceDurableItems").mockResolvedValue({
     requestId: "list",
     items,
@@ -2956,44 +2969,15 @@ it("scrolls from the authorization drawer to the second pending decision in a to
   });
   await page.getByRole("button", { name: "Open workspace authorizations" }).click();
   const drawer = page.getByTestId("workspace-autopilot-authorization");
-  await drawer.getByRole("button", { name: "First decision" }).click();
+  await expect.element(drawer.getByRole("button", { name: "First authorization" })).toBeVisible();
+  expect(drawer.getByText("Retired business decision").query()).toBeNull();
+  await drawer.getByRole("button", { name: "First authorization" }).click();
   await expect.element(drawer).not.toBeInTheDocument();
-  const stream = page.getByTestId("topic-detail");
-  const card = stream.getByTestId("topic-thread-card-msg:a");
-  const first = card.getByText("First decision", { exact: true });
-  const second = card.getByText("Second decision", { exact: true });
-  await expect.element(first).toBeVisible();
-  const viewport = stream.element();
-  if (!(viewport instanceof HTMLElement)) throw new Error("Expected a topic viewport");
-  Object.assign(viewport.style, { height: "440px", flex: "none" });
-  const firstRow = first
-    .element()
-    .closest<HTMLElement>('[data-testid="topic-decision-slot-msg:a"]');
-  expect(firstRow).not.toBeNull();
-  firstRow!.style.minHeight = "900px";
-  await expect.element(second).toBeVisible();
-  const secondRow = second
-    .element()
-    .closest<HTMLElement>('[data-testid="topic-decision-slot-msg:a"]');
-  expect(secondRow).not.toBeNull();
-  secondRow!.style.minHeight = "520px";
-  const top = () => stream.element().getBoundingClientRect().top;
-  const secondY = () => second.element().getBoundingClientRect().top;
-  expect(secondY()).toBeGreaterThan(stream.element().getBoundingClientRect().bottom);
-  await page.getByRole("button", { name: "Open workspace authorizations" }).click();
-  await drawer.getByRole("button", { name: "Second decision" }).click();
-  await expect.element(drawer).not.toBeInTheDocument();
-  await vi.waitFor(() => {
-    expect(secondY() - top()).toBeGreaterThanOrEqual(0);
-    expect(secondY() - top()).toBeLessThan(56);
-    expect(first.element().getBoundingClientRect().bottom).toBeLessThan(top());
-    expect(card.element().getBoundingClientRect().top).toBeLessThan(top() - 700);
-    expect(
-      useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[
-        buildTopicAgentKey(serverId, agentId)
-      ],
-    ).toBeNull();
-  });
+  await expect.element(page.getByTestId("durable-item-card")).toBeVisible();
+  expect(page.getByTestId("durable-item-card").element().textContent).toContain(
+    "First authorization",
+  );
+  expect(page.getByTestId("topic-decision-slot-msg:a").query()).toBeNull();
 });
 
 it.each([31, 32])(
@@ -4254,12 +4238,11 @@ it.each([
   { missingTopic: false, topicKey: "msg:a" },
   { missingTopic: true, topicKey: "msg:b" },
 ])(
-  "blocks compact approval sends while allowing edits (missing topic: $missingTopic)",
-  async ({ missingTopic, topicKey }) => {
+  "ignores retired compact decision targets and never calls decideWorkspaceTopic (missing topic: $missingTopic)",
+  async ({ topicKey }) => {
     const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
-    const { accessChange } = mockTopicWriteAccess(client, "write");
+    mockTopicWriteAccess(client, "write");
     const decide = vi.spyOn(client, "decideWorkspaceTopic");
-    const sendOrdinary = vi.spyOn(client, "sendAgentMessage");
     await mountTopicConversation(client, true, 390, false, [], {
       features: { workspaceTopicControlV1: true, workspaceButlerV1: true },
     });
@@ -4273,45 +4256,10 @@ it.each([
         question: "第一行问题\n第二行问题",
       },
     } as const;
-    const draftKey = resolveReplyComposerDraftKey({
-      serverId,
-      workspaceId: pane.workspaceId,
-      agentId,
-      target,
-    });
     const agentKey = buildTopicAgentKey(serverId, agentId);
-    try {
-      await act(async () =>
-        useTopicStreamViewStore.getState().setActiveReplyTopic(agentKey, target),
-      );
-      const input = page.getByRole("textbox", { name: "Message agent..." });
-      const send = page.getByRole("button", { name: "Send message", exact: true });
-      await input.fill("Approval draft");
-      if (!missingTopic) {
-        await expect.element(send).toBeEnabled();
-        await act(async () => accessChange("read_only"));
-      }
-      const context = page.getByTestId("compact-topic-reply-context");
-      await expect.element(context).toHaveTextContent("第一行问题 第二行问题");
-      await expect.element(send).toBeDisabled();
-      await expect.element(input).toBeEnabled();
-      await expect
-        .element(page.getByTestId("composer-error"))
-        .toHaveTextContent(i18n.t("topicWorkbench.control.writeUnavailable"));
-      await input.fill("Edited approval");
-      await userEvent.keyboard("{Control>}{Enter}{/Control}");
-      await expect.element(input).toHaveValue("Edited approval");
-      await vi.waitFor(() =>
-        expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe("Edited approval"),
-      );
-      expect(decide).not.toHaveBeenCalled();
-      expect(sendOrdinary).not.toHaveBeenCalled();
-      await context.getByTestId("compact-topic-reply-cancel").click();
-      await expect.element(context).not.toBeInTheDocument();
-      await expect.element(input).toHaveValue("");
-    } finally {
-      useDraftStore.getState().clearDraftInput({ draftKey, lifecycle: "abandoned" });
-    }
+    await act(async () => useTopicStreamViewStore.getState().setActiveReplyTopic(agentKey, target));
+    await expect.element(page.getByTestId("compact-topic-reply-context")).not.toBeInTheDocument();
+    expect(decide).not.toHaveBeenCalled();
   },
 );
 
@@ -4881,7 +4829,7 @@ it.each([false, true])(
   },
 );
 
-it.each(["ordinary", "reply", "decision"] as const)(
+it.each(["ordinary", "reply"] as const)(
   "quotes a Timeline selection into the visible %s composer",
   async (kind) => {
     const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
@@ -4894,14 +4842,6 @@ it.each(["ordinary", "reply", "decision"] as const)(
             rootMessageId: "a",
             promptPreview: "Topic A",
             routeMode: "main" as const,
-            ...(kind === "decision"
-              ? {
-                  decisionContext: {
-                    kind: "task_blocking_question" as const,
-                    question: "Proceed?",
-                  },
-                }
-              : {}),
           };
     const draftKey = resolveReplyComposerDraftKey({
       serverId,
@@ -5452,32 +5392,9 @@ it("does not offer Quote in a read-only sheet without a composer", async () => {
   }
 });
 
-it("moves a manually rejected queued decision to an editable draft without replacing a newer one", async () => {
+it("silently ignores persisted decision recovery records and drops stale queued decision targets without calling decideWorkspaceTopic", async () => {
   const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
-  const newGeneration = "151eb610-81ef-4fb7-bacf-335f205fb173";
-  const decide = vi.spyOn(client, "decideWorkspaceTopic").mockResolvedValue({
-    requestId: "stale",
-    workspaceId: pane.workspaceId,
-    topicKey: "msg:a",
-    accepted: false,
-    durableItem: null,
-    task: {
-      taskId: "task-a",
-      title: "Topic A",
-      status: "awaiting_decision",
-      tier: "T1",
-      participants: [],
-      createdAt: "2026-04-20T00:00:00.000Z",
-      updatedAt: "2026-04-20T00:02:00.000Z",
-      blockingQuestion: "Should we change the rollout?",
-      blockingQuestionGeneration: newGeneration,
-    },
-    routedTo: "none",
-    targetAgentId: null,
-    entry: null,
-    error: "The blocking question changed.",
-    errorCode: "stale_blocking_question",
-  });
+  const decide = vi.spyOn(client, "decideWorkspaceTopic");
   const target = {
     topicKey: "msg:a",
     taskId: "task-a",
@@ -5490,20 +5407,17 @@ it("moves a manually rejected queued decision to an editable draft without repla
       blockingQuestionGeneration: "old",
     },
   };
-  const draftKey = resolveReplyComposerDraftKey({
-    serverId,
-    workspaceId: pane.workspaceId,
-    agentId,
-    target,
-  });
-  const recoveryKey = resolveReplyComposerDraftKey({
-    serverId,
-    workspaceId: pane.workspaceId,
-    agentId,
-    target: Object.assign({}, target, { recoveryId: "old-submission" }),
-  });
-  const drafts = useDraftStore.getState();
-  drafts.saveDraftInput({ draftKey, draft: { text: "Newer decision draft", attachments: [] } });
+  const scope = buildDecisionRecoveryScope(serverId, pane.workspaceId, agentId);
+  const persistedRecord = {
+    recoveryId: "old-submission",
+    topicKey: "msg:a",
+    taskId: "task-a",
+    rootMessageId: "a",
+    promptPreview: "Topic A",
+    routeMode: "main" as const,
+    decisionContext: target.decisionContext,
+  };
+  useDecisionRecoveryStore.setState({ byScope: { [scope]: [persistedRecord] } });
   try {
     await mountTopicConversation(client, true, 390, true);
     act(() => {
@@ -5537,40 +5451,21 @@ it("moves a manually rejected queued decision to an editable draft without repla
         .getState()
         .setActiveReplyTopic(buildTopicAgentKey(serverId, agentId), target);
     });
-    await userEvent.click(page.getByRole("button", { name: "Send queued message now" }));
     await expect
       .element(page.getByRole("button", { name: "Review unsent decision" }))
-      .toBeVisible();
-    await expect.element(page.getByRole("textbox")).toHaveValue("Newer decision draft");
-    expect(useSessionStore.getState().sessions[serverId]?.queuedMessages.get(agentId)).toEqual([]);
-    await userEvent.click(page.getByRole("button", { name: "Review unsent decision" }));
-    await expect.element(page.getByRole("textbox")).toHaveValue("Old reply");
-    await expect
-      .element(page.getByTestId("composer-quote-card"))
-      .toHaveTextContent("Original context");
-    await expect
-      .element(page.getByTestId("compact-topic-reply-context"))
-      .toHaveTextContent("Should we change the rollout?");
-    await page.getByRole("textbox").fill("Edited recovery");
-    await vi.waitFor(() => expect(drafts.getDraftInput(recoveryKey)?.text).toBe("Edited recovery"));
-    expect(drafts.getDraftInput(draftKey)?.text).toBe("Newer decision draft");
-    expect(
-      useTopicStreamViewStore.getState().activeReplyTopicByAgentKey[
-        buildTopicAgentKey(serverId, agentId)
-      ]?.decisionContext?.blockingQuestionGeneration,
-    ).toBe(newGeneration);
-    expect(decide).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        clientMessageId: "old-submission",
-        expectedBlockingQuestionGeneration: "old",
-      }),
+      .not.toBeInTheDocument();
+    await expect.element(page.getByTestId("compact-topic-reply-context")).not.toBeInTheDocument();
+    await userEvent.click(page.getByRole("button", { name: "Send queued message now" }));
+    await vi.waitFor(() =>
+      expect(useSessionStore.getState().sessions[serverId]?.queuedMessages.get(agentId)).toEqual(
+        [],
+      ),
     );
+    expect(decide).not.toHaveBeenCalled();
+    // Historical persisted recovery records stay intact on disk without deletion.
+    expect(useDecisionRecoveryStore.getState().byScope[scope]).toEqual([persistedRecord]);
   } finally {
-    drafts.clearDraftInput({ draftKey, lifecycle: "abandoned" });
-    drafts.clearDraftInput({ draftKey: recoveryKey, lifecycle: "abandoned" });
-    useDecisionRecoveryStore
-      .getState()
-      .remove(buildDecisionRecoveryScope(serverId, pane.workspaceId, agentId), "old-submission");
+    useDecisionRecoveryStore.getState().remove(scope, "old-submission");
   }
 });
 
@@ -5920,10 +5815,10 @@ function createDecisionReminderClient(requestId: string) {
         requestId,
         sourceAgentId: agentId,
         sourceTurnId: "turn",
-        kind: "decision",
+        kind: "authorization",
         status: "pending",
         revision: 0,
-        title: "Review the decision",
+        title: "Review the authorization",
         createdAt: "2026-04-20T00:00:00.000Z",
         evidence: [{ type: "file", path: "decision.md", fingerprint: "saved" }],
       },

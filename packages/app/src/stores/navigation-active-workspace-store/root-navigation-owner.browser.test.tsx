@@ -1,6 +1,6 @@
 import { act, useCallback, useLayoutEffect, type ReactNode } from "react";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import type { WorkspaceDurableItem, WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
+import type { WorkspaceDurableItem } from "@getpaseo/protocol/messages";
 import { cleanup, render } from "@testing-library/react";
 import { QueryClient } from "@tanstack/react-query";
 import { router } from "expo-router";
@@ -15,7 +15,6 @@ import {
   useRoute,
 } from "expo-router/react-navigation";
 import { afterEach, expect, it, vi } from "vitest";
-import { workspaceTasksQueryKey } from "@/composer/workspace-task-ledger/query";
 import { durableItemsQueryKey } from "@/durable-items/queries";
 import { getHostRuntimeStore, type HostRuntimeSnapshot } from "@/runtime/host-runtime";
 import { useSessionStore, type Agent, type WorkspaceDescriptor } from "@/stores/session-store";
@@ -90,15 +89,6 @@ it.each([
       .spyOn(runtime, "getSnapshot")
       .mockImplementation((id) => (id === target.serverId ? snapshot : getSnapshot(id)));
     const timestamp = "2026-11-25T08:00:00.000Z";
-    const task: WorkspaceTaskSummary = {
-      taskId: "release",
-      title: "Review release",
-      status: "awaiting_decision",
-      tier: "T1",
-      participants: [],
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    };
     const date = new Date(timestamp);
     const agent: Agent = {
       serverId: target.serverId,
@@ -134,39 +124,31 @@ it.each([
       agentId: agent.id,
       request: { id: "approval", name: "Approve command", provider: "codex", kind: "tool" },
     };
-    const decision: WorkspaceDurableItem = {
+    const authorization: WorkspaceDurableItem = {
       workspaceId: target.workspaceId,
-      requestId: "decision",
+      requestId: "authorization",
       sourceAgentId: agent.id,
       sourceTurnId: "turn",
-      title: "Review release",
-      kind: "decision",
+      title: "Authorize release",
+      kind: "authorization",
       status: "pending",
       createdAt: timestamp,
       evidence: [],
       revision: 0,
     };
-    const taskKey = workspaceTasksQueryKey(
-      target.serverId,
-      target.workspaceId,
-      snapshot.clientGeneration,
-      snapshot.connectionEpoch,
-    );
     const isPermission = scenario === "permission removed";
     const startsWithoutNavigator =
       removedBeforeReady ||
       scenario === "reconnect before root ready" ||
       scenario === "legacy decision before root ready";
-    const isDecision =
-      scenario === "legacy decision" || scenario === "legacy decision before root ready";
+    const isAuthorization = !isPermission;
     seedTarget();
     const [blocker] = buildWorkspaceBlockers({
       ...target,
       workspaceLabel: "Legacy workspace",
       agentLabel: () => agent.title ?? undefined,
-      tasks: isPermission || isDecision ? undefined : [task],
       permissions: isPermission ? [{ ...permission, agent }] : undefined,
-      durableItems: isDecision ? [decision] : undefined,
+      durableItems: isAuthorization ? [authorization] : undefined,
     });
     const navigate = vi
       .spyOn(router, "dismissTo")
@@ -198,10 +180,8 @@ it.each([
       }
       if (isPermission) {
         store.setPendingPermissions(target.serverId, new Map([[permission.key, permission]]));
-      } else if (isDecision) {
-        cache.setQueryData(durableItemsQueryKey(target.serverId), [decision]);
       } else {
-        cache.setQueryData(taskKey, [task]);
+        cache.setQueryData(durableItemsQueryKey(target.serverId), [authorization]);
       }
     }
 
@@ -266,28 +246,29 @@ it.each([
         case "reconnect":
         case "reconnect before root ready":
           snapshot = { ...snapshot, connectionEpoch: snapshot.connectionEpoch + 1 };
-          cache.setQueryData(
-            workspaceTasksQueryKey(
-              target.serverId,
-              target.workspaceId,
-              snapshot.clientGeneration,
-              snapshot.connectionEpoch,
-            ),
-            [task],
-          );
           break;
         case "offline":
           snapshot = { ...snapshot, connectionStatus: "offline" };
           break;
         case "task resolved":
-          cache.setQueryData(taskKey, [{ ...task, status: "completed" }]);
+          cache.setQueryData(durableItemsQueryKey(target.serverId), [
+            {
+              ...authorization,
+              status: "decided",
+              decision: "approve",
+              decidedAt: timestamp,
+              revision: 1,
+            },
+          ]);
           break;
         case "permission removed":
           store.setPendingPermissions(target.serverId, new Map());
           break;
         case "workspace removed before root ready":
           store.removeWorkspace(target.serverId, target.workspaceId);
-          expect(cache.getQueryData(taskKey)).toEqual([task]);
+          expect(cache.getQueryData(durableItemsQueryKey(target.serverId))).toEqual([
+            authorization,
+          ]);
           break;
       }
     }
@@ -327,8 +308,10 @@ it.each([
         await act(async () => navigation.dispatch(StackActions.replace(workspaceRoute, target)));
       }
       expect(view.getByText("Ready workspace")).toBeVisible();
-      expect(take).toHaveBeenCalledTimes(isDecision ? 1 : 0);
-      if (isDecision) expect(take.mock.calls[0]?.[0]?.blocker).toBe(blocker);
+      const shouldDeliver =
+        scenario === "legacy decision" || scenario === "legacy decision before root ready";
+      expect(take).toHaveBeenCalledTimes(shouldDeliver ? 1 : 0);
+      if (shouldDeliver) expect(take.mock.calls[0]?.[0]?.blocker).toBe(blocker);
       expect(workspaceBlockerNavigation.getIntent()).toBeNull();
     } finally {
       const intent = workspaceBlockerNavigation.getIntent();

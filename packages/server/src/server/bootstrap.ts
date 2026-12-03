@@ -1967,11 +1967,6 @@ export async function createPaseoDaemon(
       if (!wsServer) throw new Error("Workspace situation is unavailable on this host.");
       return wsServer.getWorkspaceSituation(...args);
     },
-    decideTopicAction: (request, actor) => {
-      if (!wsServer || dependencies.serverFeatureOverrides?.workspaceButlerV1 === false)
-        throw new Error("Topic decisions are unavailable on this host.");
-      return wsServer.decideTopicAction(request, actor);
-    },
     upsertTopicAnchor: async (anchor) => wsServer?.persistTopicAnchor(anchor),
     assignTopicAttribution: (input) => {
       if (!wsServer) throw new Error("Topic attribution is unavailable on this host.");

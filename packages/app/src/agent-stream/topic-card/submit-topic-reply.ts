@@ -17,22 +17,14 @@ import {
 import type { MessagePayload } from "@/composer/types";
 import { i18n } from "@/i18n/i18next";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
-import {
-  buildDecisionRecoveryScope,
-  decisionRecoveryHydrated,
-  useDecisionRecoveryStore,
-  useDraftStore,
-  type RecoveredTopicReplyTarget,
-} from "@/stores/draft-store";
 import { buildDraftStoreKey } from "@/stores/draft-keys";
 import { useSessionStore } from "@/stores/session-store";
 import { selectWorkspace } from "@/stores/session-store-hooks/selectors";
-import { userAttachmentsOnly } from "@/attachments/workspace-attachment-utils";
 import {
   buildTopicReplyDraftKey,
   type ActiveTopicReplyTarget,
 } from "@/stores/topic-stream-view-store";
-import { decideWorkspaceTopicOnHost, replyToWorkspaceTopic } from "@/topic-threads/queries";
+import { replyToWorkspaceTopic } from "@/topic-threads/queries";
 import { generateMessageId } from "@/types/stream";
 import { encodeImages } from "@/utils/encode-images";
 
@@ -136,48 +128,6 @@ export function assertTopicDecisionAttachments(attachments: MessagePayload["atta
   if (attachments.some((attachment) => attachment.kind !== "quote")) {
     throw new Error(i18n.t("topicWorkbench.topicStream.decisionAttachmentsUnsupported"));
   }
-}
-
-async function submitBlockingDecisionReply(input: {
-  queryClient: QueryClient;
-  serverId: string;
-  workspaceId: string;
-  agentId: string;
-  activeReplyTopic: ActiveTopicReplyTarget;
-  payload: MessagePayload;
-  clientMessageId: string;
-}): Promise<boolean> {
-  assertTopicDecisionAttachments(input.payload.attachments);
-  const note = composePromptTextWithQuotes(
-    input.payload.text,
-    input.payload.attachments,
-    "blockquote",
-  ).trim();
-  if (!note) return false;
-  const response = await decideWorkspaceTopicOnHost({
-    queryClient: input.queryClient,
-    serverId: input.serverId,
-    workspaceId: input.workspaceId,
-    mainAgentId: input.agentId,
-    topicKey: input.activeReplyTopic.topicKey,
-    taskId: input.activeReplyTopic.decisionContext?.taskId ?? input.activeReplyTopic.taskId,
-    rootMessageId: input.activeReplyTopic.rootMessageId,
-    clientMessageId: input.clientMessageId,
-    resolutionKind: "task_blocking_question",
-    expectedBlockingQuestionGeneration:
-      input.activeReplyTopic.decisionContext?.blockingQuestionGeneration,
-    note,
-  });
-  if (response.errorCode === "stale_blocking_question") {
-    throw new TopicDecisionStaleQuestionError(
-      response.error ?? "The blocking question changed.",
-      response.task,
-    );
-  }
-  if (response.accepted === false || response.error) {
-    throw new Error(response.error ?? "Failed to submit decision.");
-  }
-  return true;
 }
 
 interface TopicSubmissionIntent {
@@ -568,7 +518,6 @@ export async function submitActiveTopicReply(input: {
     activeReplyTopic,
     payload,
     supportsTopicThreads,
-    supportsButlerV1 = false,
     supportsForgeAttachments,
     disconnectedMessage,
     onPersistSubmissionIntent,
@@ -591,16 +540,7 @@ export async function submitActiveTopicReply(input: {
   onPersistSubmissionIntent?.(signature, clientMessageId);
 
   if (activeReplyTopic.decisionContext) {
-    if (!supportsButlerV1) throw new Error(i18n.t("composer.errors.failedToSend"));
-    return submitBlockingDecisionReply({
-      queryClient,
-      serverId,
-      workspaceId,
-      agentId,
-      activeReplyTopic,
-      payload,
-      clientMessageId,
-    });
+    throw new Error(i18n.t("composer.errors.failedToSend"));
   }
 
   const runtimeSnapshot = getHostRuntimeStore().getSnapshot(serverId);
@@ -738,8 +678,13 @@ export async function deliverQueuedTopicReply(input: {
   supportsForgeAttachments: boolean;
 }) {
   const { topicReply, ...scope } = input;
-  const { serverId, agentId, payload } = scope;
+  const { serverId, agentId } = scope;
   const { target, workspaceId, clientMessageId } = topicReply;
+  // Silently retire leftover queued blocking-question decisions without sending topic.decide
+  // or persisting new recovery drafts.
+  if (target.decisionContext) {
+    return "recovered" as const;
+  }
   const online = getHostRuntimeStore().getSnapshot(serverId);
   const client = online?.connectionStatus === "online" ? online.client : null;
   let watcher: ReturnType<typeof observeTopicControl> | undefined;
@@ -777,40 +722,6 @@ export async function deliverQueuedTopicReply(input: {
       disconnectedMessage: i18n.t("workspace.terminal.hostDisconnected"),
     });
     if (!sent) throw new Error(i18n.t("composer.errors.failedToSend"));
-  } catch (error) {
-    if (!(error instanceof TopicDecisionStaleQuestionError) || !target.decisionContext) throw error;
-
-    const recovered: RecoveredTopicReplyTarget = {
-      topicKey: target.topicKey,
-      taskId: target.taskId,
-      rootMessageId: target.rootMessageId,
-      promptPreview: target.promptPreview,
-      routeMode: target.routeMode,
-      recoveryId: clientMessageId,
-      decisionContext: {
-        ...target.decisionContext,
-        question: error.latestTask?.blockingQuestion ?? target.decisionContext.question,
-        blockingQuestionGeneration:
-          error.latestTask?.blockingQuestionGeneration?.trim() ||
-          target.decisionContext.blockingQuestionGeneration,
-        staleNotice: i18n.t("topicWorkbench.topicStream.decisionBlockingQuestionStale"),
-      },
-    };
-    const draftKey = resolveReplyComposerDraftKey({
-      serverId,
-      workspaceId,
-      agentId,
-      target: recovered,
-    });
-    await decisionRecoveryHydrated;
-    useDraftStore.getState().saveDraftInputIfAbsent({
-      draftKey,
-      draft: { text: payload.text, attachments: userAttachmentsOnly(payload.attachments) },
-    });
-    useDecisionRecoveryStore
-      .getState()
-      .add(buildDecisionRecoveryScope(serverId, workspaceId, agentId), recovered);
-    return "recovered" as const;
   } finally {
     clearTimeout(timer);
     watcher?.stop();

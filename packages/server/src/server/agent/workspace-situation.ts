@@ -8,7 +8,11 @@ import type {
 import type { AgentManager, ManagedAgent } from "./agent-manager.js";
 import { isSystemInjectedEnvelope, parseAgentMessages } from "./agent-messages/envelope.js";
 import type { AgentTimelineFetchResult } from "./agent-timeline-store-types.js";
-import { projectTaskParticipantReuse, type WorkspaceTask } from "./task-ledger/index.js";
+import {
+  projectTaskParticipantReuse,
+  withoutRetiredTaskWait,
+  type WorkspaceTask,
+} from "./task-ledger/index.js";
 import {
   computeWorkspaceTaskFileConflicts,
   isActiveWorkspaceTask,
@@ -368,7 +372,7 @@ export async function readWorkspaceSituation(
   options: WorkspaceSituationOptions,
 ) {
   const scope = { workspaceId, mainAgentId };
-  const [tasks, durableItems, todos, thread, readState, timeline, live] = await Promise.all([
+  const [taskRecords, durableItems, todos, thread, readState, timeline, live] = await Promise.all([
     sources.listTasks(workspaceId),
     sources.listPendingDurableItems(workspaceId),
     sources.listPendingTodos(workspaceId),
@@ -377,13 +381,17 @@ export async function readWorkspaceSituation(
     Promise.resolve().then(() => sources.getTimeline(mainAgentId)),
     Promise.resolve().then(() => sources.listAgents()),
   ]);
+  const tasks = taskRecords.map(withoutRetiredTaskWait);
   const agents = new Map(
     live
       .filter((agent) => agent.workspaceId === workspaceId && !agent.internal)
       .map((agent) => [agent.id, agent]),
   );
   const pendingItems = durableItems.filter(
-    (item) => item.workspaceId === workspaceId && item.status === "pending",
+    (item) =>
+      item.workspaceId === workspaceId &&
+      item.status === "pending" &&
+      item.kind === "authorization",
   );
   const pendingTodos = todos.filter(
     (item) => item.workspaceId === workspaceId && item.status === "pending",
@@ -396,13 +404,8 @@ export async function readWorkspaceSituation(
     timeline,
     agents,
   );
-  const topicByKey = new Map(topicViews.map((topic) => [topic.topicKey, topic]));
   const active = tasks.filter(isActiveWorkspaceTask);
   const completed = tasks.filter(({ status }) => status === "completed");
-  const blocked = tasks.filter(
-    ({ status, blockingQuestion }) =>
-      status === "awaiting_decision" || Boolean(blockingQuestion?.trim()),
-  );
   const conflicts = computeWorkspaceTaskFileConflicts(tasks);
   const conflictsByPath = new Map<string, Map<string, WorkspaceTask>>();
   for (const task of active) {
@@ -445,7 +448,7 @@ export async function readWorkspaceSituation(
     workspaceId,
     counts: {
       activeTasks: active.length,
-      awaitingDecisionTasks: tasks.filter(({ status }) => status === "awaiting_decision").length,
+      awaitingDecisionTasks: 0,
       verifyingTasks: tasks.filter(({ status }) => status === "verifying").length,
       completedTasks: completed.length,
       pendingDurableItems: pendingItems.length,
@@ -483,22 +486,11 @@ export async function readWorkspaceSituation(
       },
     },
   };
-  const kindOrder = { authorization: 0, decision: 1, acceptance: 2 };
   const durableViews = pendingItems
     .sort(
-      (a, b) =>
-        kindOrder[a.kind] - kindOrder[b.kind] ||
-        a.createdAt.localeCompare(b.createdAt) ||
-        a.requestId.localeCompare(b.requestId),
+      (a, b) => a.createdAt.localeCompare(b.createdAt) || a.requestId.localeCompare(b.requestId),
     )
     .map(projectDurableItem);
-  const blockingViews = blocked
-    .sort(
-      (a, b) =>
-        Number(b.status === "awaiting_decision") - Number(a.status === "awaiting_decision") ||
-        a.updatedAt.localeCompare(b.updatedAt),
-    )
-    .map((task) => projectBlockingQuestion(topicByKey.get(`task:${task.taskId}`)!, task));
   const conflictViews = [...conflictsByPath]
     .filter(([, group]) => group.size > 1)
     .sort(([a], [b]) => a.localeCompare(b))
@@ -530,7 +522,6 @@ export async function readWorkspaceSituation(
 
   const views = [
     view("durableItems", durableViews, result.pendingHumanActions.durableItems),
-    view("blockingQuestions", blockingViews, result.pendingHumanActions.blockingQuestions),
     view("todos", todoViews, result.pendingHumanActions.todos),
     view("fileConflicts", conflictViews, result.fileConflicts),
     view("topics", topicCandidates.map(projectTopic), result.topics),

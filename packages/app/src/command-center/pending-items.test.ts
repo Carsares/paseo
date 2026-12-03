@@ -32,6 +32,8 @@ it("finds pending work across hosts and opens the exact source when IDs repeat",
     durableItems: [
       { serverId: "host-a", item: decision },
       { serverId: "host-b", item: decision },
+      { serverId: "host-b", item: { ...decision, requestId: "retired-dec", kind: "decision" } },
+      { serverId: "host-b", item: { ...decision, requestId: "retired-acc", kind: "acceptance" } },
     ],
     todos: [todo, { ...todo, item: { ...todo.item, status: "completed" } }],
     title: "Needs my attention",

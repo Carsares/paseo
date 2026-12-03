@@ -52,7 +52,6 @@ import {
 import {
   deliverQueuedTopicReply,
   finishTopicSubmission,
-  getTopicReplyRecoveryId,
   isTopicComposerDraftSubmitting,
   resolveReplyComposerDraftKey,
   rememberTopicSubmission,
@@ -60,9 +59,7 @@ import {
   resolveTopicReplyRoute,
   type TopicReplyControl,
   submitActiveTopicReply,
-  TopicDecisionStaleQuestionError,
 } from "@/agent-stream/topic-card/submit-topic-reply";
-import { PressHighlight } from "@/components/ui/press-highlight";
 import type {
   BurstTopicDelivery,
   MessagePayload,
@@ -134,12 +131,7 @@ import {
   type ToastState,
 } from "@/components/toast-host";
 import { createQuoteAttachment } from "@/attachments/quote";
-import {
-  buildDecisionRecoveryScope,
-  useDecisionRecoveryStore,
-  useDraftStore,
-  type RecoveredTopicReplyTarget,
-} from "@/stores/draft-store";
+import { useDraftStore } from "@/stores/draft-store";
 import type {
   ComposerAttachment,
   QuoteTopicSourceMetadata,
@@ -1423,28 +1415,12 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
     isMainControlStream,
     useTopicCards,
   });
-  const [claimedTopicDecisionIds, setClaimedTopicDecisionIds] = useState<readonly string[]>([]);
-  const updateClaimedTopicDecisions = useCallback((ids: readonly string[]) => {
-    setClaimedTopicDecisionIds((previous) => (sameDecisionIds(previous, ids) ? previous : ids));
-  }, []);
-  const visibleReminders = useMemo(
-    () =>
-      useTopicCards && claimedTopicDecisionIds.length
-        ? {
-            ...reminders,
-            items: reminders.items.filter(
-              (item) => !claimedTopicDecisionIds.includes(item.requestId),
-            ),
-          }
-        : reminders,
-    [claimedTopicDecisionIds, reminders, useTopicCards],
-  );
   const { reminderTrackClearance, streamTailClearance, streamControlClearance } =
     resolveAgentTrackClearances(
       compact,
       hasActiveComposer,
       hasAgentTracks,
-      visibleReminders.items.length > 0,
+      reminders.items.length > 0,
       useTopicCards,
     );
   const handleFocusCompactComposer = useCallback(() => {
@@ -1620,12 +1596,11 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
           canSubmitSelection={canSubmitComposer}
           onOpenWorkspaceFile={onOpenWorkspaceFile}
           onFocusCompactComposer={handleFocusCompactComposer}
-          onClaimedDecisionIds={updateClaimedTopicDecisions}
         />
       </RenderProfile>
       <AgentDurableItems
         serverId={serverId}
-        reminders={visibleReminders}
+        reminders={reminders}
         trackClearance={reminderTrackClearance}
       />
       {hasAgentTracks ? (
@@ -1899,10 +1874,6 @@ function TimelineSyncErrorCallout({
 function SheetAgentFacts({ serverId, agentId }: { serverId: string; agentId: string }) {
   const text = useAgentFactsLine(serverId, agentId);
   return text ? <PaneSubtitle text={text} testID="agent-pane-subtitle" /> : null;
-}
-
-function sameDecisionIds(left: readonly string[], right: readonly string[]) {
-  return left.length === right.length && left.every((id, index) => id === right[index]);
 }
 
 function resolveAgentTrackClearances(
@@ -2241,7 +2212,6 @@ const AgentStreamSection = memo(function AgentStreamSection({
   canSubmitSelection,
   onOpenWorkspaceFile,
   onFocusCompactComposer,
-  onClaimedDecisionIds,
 }: {
   isSubagent: boolean;
   useTopicCards?: boolean;
@@ -2267,7 +2237,6 @@ const AgentStreamSection = memo(function AgentStreamSection({
   canSubmitSelection?: (agentId: string, workspaceId: string) => boolean;
   onOpenWorkspaceFile?: (request: WorkspaceFileOpenRequest) => void;
   onFocusCompactComposer?: () => void;
-  onClaimedDecisionIds?: (ids: readonly string[]) => void;
 }) {
   const { tabId } = usePaneContext();
   const timelineSources = useTimelineSubagentSources(
@@ -2381,7 +2350,6 @@ const AgentStreamSection = memo(function AgentStreamSection({
           pendingPermissions={pendingPermissionList}
           renderOriginalPermissions={renderOriginalPermissions}
           onOpenOriginalPermission={handleOpenOriginalPermission}
-          onClaimedDecisionIds={onClaimedDecisionIds}
           isTurnActive={turnPresentation.isActive}
           isPaneFocused={isPaneFocused}
           bottomClearance={bottomOverlayTailClearance}
@@ -2678,8 +2646,6 @@ function ActiveAgentComposer({
     topicQueue,
     supportsBurstSubmission,
     resolveBurstTopicDelivery,
-    recoveredTopicDecisions,
-    handleOpenRecoveredDecision,
     replyContext,
     getSubmitBlockReason,
     handleSubmitTopicReply,
@@ -2710,18 +2676,6 @@ function ActiveAgentComposer({
         agentId={agentId}
         hidden={isComposerFullscreen || hidePendingInboxBar}
       />
-      {isComposerFullscreen
-        ? null
-        : recoveredTopicDecisions?.map((recovery) =>
-            recovery.recoveryId !==
-            (activeReplyTopic && getTopicReplyRecoveryId(activeReplyTopic)) ? (
-              <RecoveredDecisionDraft
-                key={recovery.recoveryId}
-                recovery={recovery}
-                onOpen={handleOpenRecoveredDecision}
-              />
-            ) : null,
-          )}
       <DraftComposer
         key={topicDraftKey ?? agentId}
         mainControlRoute={mainControlRoute}
@@ -3208,35 +3162,6 @@ function resolveVisibleReplyDraftKey(serverId: string, workspaceId: string, agen
   );
 }
 
-function RecoveredDecisionDraft({
-  recovery,
-  onOpen,
-}: {
-  recovery: RecoveredTopicReplyTarget;
-  onOpen: (recovery: RecoveredTopicReplyTarget) => void;
-}) {
-  const { t } = useTranslation();
-  const open = useCallback(() => onOpen(recovery), [onOpen, recovery]);
-  return (
-    <View style={styles.topicReplyContextRail}>
-      <View style={styles.topicReplyContextBar}>
-        <Text style={styles.topicReplyContextText} numberOfLines={1}>
-          {recovery.promptPreview || recovery.topicKey}
-        </Text>
-        <PressHighlight
-          accessibilityRole="button"
-          onPress={open}
-          style={styles.topicReplyRoutePill}
-        >
-          <Text style={styles.topicReplyRouteText}>
-            {t("topicWorkbench.topicStream.reviewRecoveredDecision")}
-          </Text>
-        </PressHighlight>
-      </View>
-    </View>
-  );
-}
-
 function isCheckingTopicWriteAccess(
   authority: ReturnType<typeof useTopicControlObservation>["view"],
   topicKey?: string,
@@ -3492,16 +3417,7 @@ function buildCompactTopicReplyContext(
   onChangeRoute: () => void,
   onCancel: () => void,
 ): ComposerReplyContext | undefined {
-  if (!target) return undefined;
-  if (target.decisionContext) {
-    return {
-      title: t("topicWorkbench.topicStream.decidingContextBanner", {
-        preview: target.decisionContext.question || target.topicKey,
-      }),
-      status: target.decisionContext.staleNotice,
-      onCancel,
-    };
-  }
+  if (!target || target.decisionContext) return undefined;
   return {
     title: t("topicWorkbench.topicStream.replyingContextBanner", {
       preview: target.promptPreview || target.topicKey,
@@ -3519,7 +3435,6 @@ function compactTopicSubmitBlockReason({
   canWrite,
   checkingTopicWriteAccess,
   controlRoute,
-  supportsButlerV1,
   text,
 }: {
   t: ReturnType<typeof useTranslation>["t"];
@@ -3527,7 +3442,6 @@ function compactTopicSubmitBlockReason({
   canWrite: () => boolean;
   checkingTopicWriteAccess: boolean;
   controlRoute?: ActiveTopicReplyTarget["control"];
-  supportsButlerV1: boolean;
   text: string;
 }) {
   if (!target) return undefined;
@@ -3538,7 +3452,7 @@ function compactTopicSubmitBlockReason({
     return t("topicWorkbench.control.writeUnavailable");
   }
   if (target.decisionContext) {
-    return supportsButlerV1 ? undefined : t("topicWorkbench.control.writeUnavailable");
+    return t("topicWorkbench.control.writeUnavailable");
   }
   if (controlRoute && !controlRoute.route && resolveTopicReplyRoute(target, text) !== "main") {
     return t("topicWorkbench.control.targetChanged");
@@ -3566,15 +3480,13 @@ function useActiveTopicComposer({
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const supportsTopicThreads = useHostFeature(serverId, "workspaceTopicThreads");
-  // COMPAT(workspaceButlerV1): added in v0.18.0, remove gate after 2027-06-01.
-  const supportsButlerV1 = useHostFeature(serverId, "workspaceButlerV1");
   const supportsForgeAttachments = useHostFeature(serverId, "forgeSearch");
   const topicAgentKey = buildTopicAgentKey(serverId, agentId);
-  const activeReplyTopic = useTopicStreamViewStore(
+  const rawActiveReplyTopic = useTopicStreamViewStore(
     (state) => state.activeReplyTopicByAgentKey[topicAgentKey] ?? null,
   );
-  const recoveryScope = buildDecisionRecoveryScope(serverId, workspaceId, agentId);
-  const recoveredTopicDecisions = useDecisionRecoveryStore((state) => state.byScope[recoveryScope]);
+  // Silently ignore retired decisionContext targets so old decision flows can never reopen.
+  const activeReplyTopic = rawActiveReplyTopic?.decisionContext ? null : rawActiveReplyTopic;
   const {
     canWrite,
     checkingTopicWriteAccess,
@@ -3587,7 +3499,7 @@ function useActiveTopicComposer({
     workspaceHasTopic,
     agentId,
     controlTarget: activeReplyTopic,
-    hasRecoveredDrafts: Boolean(recoveredTopicDecisions?.length),
+    hasRecoveredDrafts: false,
   });
   const supportsTopicControl = controlRoute !== undefined;
   const authoritySignal = topicAuthority?.signal;
@@ -3617,10 +3529,9 @@ function useActiveTopicComposer({
         canWrite,
         checkingTopicWriteAccess,
         controlRoute,
-        supportsButlerV1,
         text,
       }),
-    [activeReplyTopic, canWrite, checkingTopicWriteAccess, controlRoute, supportsButlerV1, t],
+    [activeReplyTopic, canWrite, checkingTopicWriteAccess, controlRoute, t],
   );
   const resolveBurstTopicDelivery = useCallback<ResolveBurstTopicDelivery>(
     ({ text }) => {
@@ -3639,27 +3550,7 @@ function useActiveTopicComposer({
   });
   const compactBurstScope = JSON.stringify(["compact-topic-composer", topicBurstDraftKey]);
   const { boxes: compactBurstBoxes } = useBurstDraft<ComposerAttachment>(compactBurstScope);
-  const canOpenRecovered = useCallback(
-    (target: RecoveredTopicReplyTarget) =>
-      topicWriteGuard(
-        supportsTopicControl,
-        topicAuthority,
-        matchTopicControl(topicAuthority?.topics ?? null, target),
-      )(),
-    [supportsTopicControl, topicAuthority],
-  );
-  const handleOpenRecoveredDecision = useCallback(
-    (recovery: RecoveredTopicReplyTarget) => {
-      if (canOpenRecovered(recovery) && !isHandoffInputLocked(serverId, agentId)) {
-        setActiveReplyTopic(topicAgentKey, recovery);
-      }
-    },
-    [agentId, canOpenRecovered, serverId, setActiveReplyTopic, topicAgentKey],
-  );
   const [submittingTopicDraftKey, setSubmittingTopicDraftKey] = useState<string>();
-  const refreshActiveDecisionContext = useTopicStreamViewStore(
-    (state) => state.refreshActiveDecisionContext,
-  );
   const handleCancelReplyTopic = useCallback(() => {
     setActiveReplyTopic(topicAgentKey, null);
   }, [setActiveReplyTopic, topicAgentKey]);
@@ -3671,21 +3562,16 @@ function useActiveTopicComposer({
     (clientMessageId: string, submittedDestination?: string | null) => {
       if (!activeReplyTopic || !topicDraftKey) return;
       finishTopicSubmission(topicDraftKey, clientMessageId);
-      if (!activeReplyTopic.decisionContext && !isCurrentTopicDraft()) return;
+      if (!isCurrentTopicDraft()) return;
       const hasOtherBurstDestination =
         supportsTopicControl &&
         [...compactBurstBoxes].some(
           ([destination, box]) => destination !== submittedDestination && box.segments.length > 0,
         );
       if (hasOtherBurstDestination) return;
-      const recoveryId = getTopicReplyRecoveryId(activeReplyTopic);
-      if (recoveryId) useDecisionRecoveryStore.getState().remove(recoveryScope, recoveryId);
       clearActiveReplyTopicIfMatches(topicAgentKey, {
         topicKey: activeReplyTopic.topicKey,
         taskId: activeReplyTopic.taskId,
-        decisionKind: activeReplyTopic.decisionContext?.kind,
-        decisionTaskId: activeReplyTopic.decisionContext?.taskId,
-        blockingQuestionGeneration: activeReplyTopic.decisionContext?.blockingQuestionGeneration,
         selection: activeReplyTopic,
       });
     },
@@ -3694,7 +3580,6 @@ function useActiveTopicComposer({
       clearActiveReplyTopicIfMatches,
       compactBurstBoxes,
       isCurrentTopicDraft,
-      recoveryScope,
       supportsTopicControl,
       topicAgentKey,
       topicDraftKey,
@@ -3710,21 +3595,13 @@ function useActiveTopicComposer({
         topicReply,
         payload,
         supportsTopicThreads,
-        supportsButlerV1,
+        supportsButlerV1: false,
         supportsForgeAttachments,
       });
       if (result === "recovered") return result;
       onMessageSent();
     },
-    [
-      agentId,
-      onMessageSent,
-      queryClient,
-      serverId,
-      supportsButlerV1,
-      supportsForgeAttachments,
-      supportsTopicThreads,
-    ],
+    [agentId, onMessageSent, queryClient, serverId, supportsForgeAttachments, supportsTopicThreads],
   );
 
   const handleSubmitTopicReply = useCallback(
@@ -3733,7 +3610,7 @@ function useActiveTopicComposer({
       if (blocked) throw new Error(blocked);
       const submittedTarget = activeReplyTopic;
       if (!submittedTarget || !topicDraftKey) throw new Error(t("composer.errors.failedToSend"));
-      if (!submittedTarget.decisionContext && !isCurrentTopicDraft()) {
+      if (!isCurrentTopicDraft()) {
         throw new Error(t("topicWorkbench.control.targetChanged"));
       }
       const clientMessageId =
@@ -3761,7 +3638,7 @@ function useActiveTopicComposer({
           payload,
           control: prepared.control,
           supportsTopicThreads,
-          supportsButlerV1,
+          supportsButlerV1: false,
           supportsForgeAttachments,
           clientMessageId,
           disconnectedMessage: t("workspace.terminal.hostDisconnected"),
@@ -3769,26 +3646,7 @@ function useActiveTopicComposer({
         if (!sent) throw new Error(t("composer.errors.failedToSend"));
         clearSubmittedTarget(clientMessageId, payload.burstTopic?.delivery.scope);
       } catch (err) {
-        if (err instanceof TopicDecisionStaleQuestionError && submittedTarget.decisionContext) {
-          const staleMessage = t("topicWorkbench.topicStream.decisionBlockingQuestionStale");
-          refreshActiveDecisionContext(topicAgentKey, {
-            expectedTarget: {
-              topicKey: submittedTarget.topicKey,
-              taskId: submittedTarget.taskId,
-              decisionKind: submittedTarget.decisionContext.kind,
-              decisionTaskId: submittedTarget.decisionContext.taskId,
-              blockingQuestionGeneration:
-                submittedTarget.decisionContext.blockingQuestionGeneration,
-              selection: submittedTarget,
-            },
-            question: err.latestTask?.blockingQuestion,
-            blockingQuestionGeneration: err.latestTask?.blockingQuestionGeneration,
-            staleNotice: staleMessage,
-          });
-          onErrorToast?.(staleMessage);
-        } else {
-          onErrorToast?.(err instanceof Error ? err.message : String(err));
-        }
+        onErrorToast?.(err instanceof Error ? err.message : String(err));
         throw err;
       } finally {
         setSubmittingTopicDraftKey((key) => (key === topicDraftKey ? undefined : key));
@@ -3805,14 +3663,11 @@ function useActiveTopicComposer({
       isCurrentTopicDraft,
       onErrorToast,
       queryClient,
-      refreshActiveDecisionContext,
       resolveBurstTopicDelivery,
       serverId,
-      supportsButlerV1,
       supportsForgeAttachments,
       supportsTopicThreads,
       t,
-      topicAgentKey,
       topicDraftKey,
       workspaceId,
     ],
@@ -3857,11 +3712,8 @@ function useActiveTopicComposer({
     topicBurstDraftKey,
     submittingTopicDraftKey,
     topicQueue,
-    supportsBurstSubmission:
-      !activeReplyTopic || (supportsTopicControl && !activeReplyTopic.decisionContext),
+    supportsBurstSubmission: !activeReplyTopic || supportsTopicControl,
     resolveBurstTopicDelivery: activeReplyTopic ? resolveBurstTopicDelivery : undefined,
-    recoveredTopicDecisions: recoveredTopicDecisions?.filter(canOpenRecovered),
-    handleOpenRecoveredDecision,
     replyContext,
     getSubmitBlockReason,
     handleSubmitTopicReply,

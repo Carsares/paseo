@@ -558,6 +558,7 @@ export class DirectorySync {
       }
       this.revision += 1;
       const agents = this.commitAgentSnapshot(completion.snapshot, completion.deltas);
+      useSessionStore.getState().setAgentDirectoryConfirmedSource(this.serverId, source);
       this.persistAgentCursors(completion.snapshot, completion.deltas);
       this.persistCheckpoint();
       this.callbacks.markAgentReady();

@@ -1,5 +1,6 @@
 import { createIdleRuntimeCleanup } from "../idle-runtime-cleanup/index.js";
 import { HostObservationError } from "../host-operations/index.js";
+import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2018,7 +2019,7 @@ test.for([
     summary: "TS2307: Cannot find module 'missing'; please approve restarting\nproduction.",
   },
 ])(
-  "an older parent cannot pull or consume a root-only redline after restart ($blockerCategory)",
+  "recovers an undelivered root-only redline after restart ($blockerCategory)",
   async ({ blockerCategory, summary }) => {
     const home = await mkdtemp(join(tmpdir(), "parent-report-recovery-"));
     homes.push(home);
@@ -2053,9 +2054,7 @@ test.for([
       summary,
       rootMessageId: "root-1",
     } as const;
-    await expect(first.queueParentReport(pair, input)).rejects.toThrow("verified task ID");
-    expect(await persisted.list()).toEqual([]);
-    const id = "historical-root-only-report";
+    const id = randomUUID();
     await persisted.put({
       ...pair,
       id,
@@ -2077,137 +2076,40 @@ test.for([
       reports: [],
     });
     const { reports } = await restarted.pullReports(address, [], true, "active", true);
-    expect(reports).toEqual([]);
-    expect(await restarted.pullReports(address, [], true, "active", true)).toEqual({
-      ownsBinding: true,
-      reports: [],
+    expect(reports).toHaveLength(1);
+    const report = reports[0]!;
+    expect(decodeParentReportIdentity(report.id)).toMatchObject({
+      id,
+      rootMessageId: input.rootMessageId,
     });
-    expect(await restarted.readConfirmedParentReport(pair, id)).toBeUndefined();
+    expect(report.prompt).toBe(
+      `Report to parent (blocked):\n\n${blockerCategory ? "Approval required.\n\n" : ""}${summary}`,
+    );
+    expect(await restarted.readConfirmedParentReport(pair, report.id)).toEqual(report);
     expect(
       await restarted.pullReports(
         { ...address, sourceId: "another-source" },
-        [id],
+        [report.id],
         true,
         "active",
         true,
       ),
     ).toEqual({ ownsBinding: false, reports: [] });
-    expect(await restarted.pullReports(address, [id], true, "active", true)).toEqual({
-      ownsBinding: true,
+    expect(await restarted.pullReports(address, [report.id], true, "unrelated", true)).toEqual({
+      ownsBinding: false,
       reports: [],
     });
     expect(await restarted.pullReports(address, [], true, "active", true)).toEqual({
       ownsBinding: true,
+      reports,
+    });
+    expect(await restarted.pullReports(address, [report.id], false, "archived", true)).toEqual({
+      ownsBinding: false,
       reports: [],
     });
+    expect(await restarted.readConfirmedParentReport(pair, report.id)).toBeUndefined();
   },
 );
-
-test("an older parent cannot receive or consume an unscoped redline, even after restart", async () => {
-  const home = await mkdtemp(join(tmpdir(), "held-redline-"));
-  homes.push(home);
-  const pair = { ...intent, callerServerId: "legacy-main-control-host" };
-  const address = { ...pair, sourceId: "legacy-parent-source" };
-  const push = vi.fn(
-    async (_child: string, _parent: string, _report: AgentExplicitFinishReport) => ({
-      accepted: false,
-      error: null,
-    }),
-  );
-  const legacyClient = { pushAgentFinishReport: push } as unknown as DaemonClient;
-  const open = async () => {
-    const reports = createJsonFinishSubscriptionStore(home, "reports.json");
-    const watches = createJsonFinishSubscriptionStore(home, "watches.json");
-    const service = createFinishSubscriptions({
-      store: createJsonFinishSubscriptionStore(home),
-      followups: { watches, reports, dispatch: async () => {} },
-      hosts: () => ({
-        directory: async () => {
-          throw new Error("Unexpected host listing");
-        },
-        use: async (_host, action) => action(legacyClient),
-      }),
-      serverId: "child-host",
-      callerIsActive: async () => true,
-      messages: () => new Delivery(),
-      open: new Observation().open,
-      logger: createTestLogger(),
-    });
-    services.push(service);
-    await service.start();
-    return { service, reports, watches };
-  };
-  const first = await open();
-  const unscoped = {
-    status: "blocked",
-    blockerCategory: "redline",
-    summary: "Cannot proceed.",
-  } as const;
-  await expect(first.service.queueParentReport(pair, unscoped)).rejects.toThrow("verified task ID");
-  await expect(
-    first.service.queueParentReport(pair, { ...unscoped, turnId: "turn-1" }),
-  ).rejects.toThrow("verified task ID");
-  expect(await first.reports.list()).toEqual([]);
-  const bareId = "historical-unscoped";
-  const id = "historical-unscoped-with-turn";
-  for (const reportId of [bareId, id])
-    await first.reports.put({
-      ...pair,
-      id: reportId,
-      reportTurnId: reportId === id ? "turn-1" : undefined,
-      report: {
-        id: reportId,
-        title: "Review",
-        prompt: `Report to parent (blocked):\n\n${unscoped.summary}`,
-        event: "finished",
-        parentReportStatus: unscoped.status,
-        blockerCategory: unscoped.blockerCategory,
-      },
-    });
-  const remoteId = encodeParentReportIdentity(id, [], "turn-1");
-  const acknowledgments = [bareId, id, remoteId];
-  expect(await first.service.pullReports(address, acknowledgments, true, "active", true)).toEqual({
-    ownsBinding: true,
-    reports: [],
-  });
-  expect(push).not.toHaveBeenCalled();
-  await first.service.close();
-
-  const { service, reports, watches } = await open();
-  const ordinaryId = await service.queueParentReport(pair, {
-    status: "completed",
-    summary: "Ready.",
-  });
-  expect(push).toHaveBeenCalledExactlyOnceWith(
-    "child",
-    "parent",
-    expect.objectContaining({ id: ordinaryId }),
-  );
-  const archivedPull = await service.pullReports(address, acknowledgments, false, "archived", true);
-  expect(archivedPull).toEqual({
-    ownsBinding: true,
-    reports: [expect.objectContaining({ id: ordinaryId })],
-  });
-  expect(
-    await service.pullReports(address, [...acknowledgments, ordinaryId], false, "archived", true),
-  ).toEqual({
-    ownsBinding: true,
-    reports: [],
-  });
-  for (const reportId of acknowledgments)
-    expect(await service.confirmParentReport(pair, reportId)).toBe(false);
-  expect((await reports.list()).map((record) => record.id)).toEqual([bareId, id]);
-  expect(await watches.list()).toEqual([
-    expect.objectContaining({ ...pair, pullSourceId: address.sourceId }),
-  ]);
-
-  expect(await service.pullReports(address, acknowledgments, false, "unrelated", true)).toEqual({
-    ownsBinding: false,
-    reports: [],
-  });
-  expect(await watches.list()).toEqual([]);
-  expect((await reports.list()).map((record) => record.id)).toEqual([bareId, id]);
-});
 
 test("reassigning a child retains its unacknowledged task redline and original pull binding", async () => {
   const home = await mkdtemp(join(tmpdir(), "finish-reassigned-redline-"));
@@ -2384,89 +2286,101 @@ test("push and pull confirm the same report while its push is still pending", as
   expect(await service.confirmParentReport(pair, pushedId)).toBe(false);
 });
 
-test("a retried redline push matches pull and confirmation and survives legacy decoding", async () => {
-  const home = await mkdtemp(join(tmpdir(), "parent-report-identity-"));
-  homes.push(home);
-  const pushed = deferred<AgentExplicitFinishReport>();
-  const sends: AgentExplicitFinishReport[] = [];
-  const pair = { ...intent, callerServerId: "parent-host" };
-  const address = { ...pair, sourceId: "parent-source" };
-  const client = {
-    async pushAgentFinishReport(
-      _child: string,
-      _parent: string,
-      report: AgentExplicitFinishReport,
-    ) {
-      sends.push(report);
-      if (sends.length === 1) throw new Error("Transient loss before acknowledgment");
-      pushed.resolve(report);
-      return await new Promise<never>(() => {});
-    },
-  } as DaemonClient;
-  const service = createFinishSubscriptions({
-    store: createJsonFinishSubscriptionStore(home),
-    followups: {
-      watches: createJsonFinishSubscriptionStore(home, "watches.json"),
-      reports: createJsonFinishSubscriptionStore(home, "reports.json"),
-      dispatch: async () => {},
-    },
-    hosts: () => ({
-      directory: async () => {
-        throw new Error("Unexpected host listing");
+test.for([undefined, "task-1"] as const)(
+  "a retried redline push matches pull and confirmation ($0)",
+  async (taskId) => {
+    const home = await mkdtemp(join(tmpdir(), "parent-report-identity-"));
+    homes.push(home);
+    const pushed = deferred<AgentExplicitFinishReport>();
+    const sends: AgentExplicitFinishReport[] = [];
+    const pair = { ...intent, callerServerId: "parent-host" };
+    const address = { ...pair, sourceId: "parent-source" };
+    const client = {
+      async pushAgentFinishReport(
+        _child: string,
+        _parent: string,
+        report: AgentExplicitFinishReport,
+      ) {
+        sends.push(report);
+        if (sends.length === 1) throw new Error("Transient loss before acknowledgment");
+        pushed.resolve(report);
+        return await new Promise<never>(() => {});
       },
-      use: async (_id, action) => action(client),
-    }),
-    serverId: "child-host",
-    callerIsActive: async () => true,
-    messages: () => new Delivery(),
-    open: new Observation().open,
-    logger: createTestLogger(),
-    retryDelayMs: 1,
-  });
-  services.push(service);
-  await service.start();
-  const id = await service.queueParentReport(pair, {
-    status: "blocked",
-    blockerCategory: "redline",
-    escalateToParent: true,
-    title: "Child",
-    summary: "Approval required.\n\nCannot proceed.",
-    turnId: "turn-1",
-    taskId: "task-1",
-    rootMessageId: "root-1",
-  });
-  const report = await pushed.promise;
-  const pushedId = report.id;
-  expect(sends).toEqual([report, report]);
-  expect(report).toMatchObject({
-    blockerCategory: "redline",
-    prompt: "Report to parent (blocked):\n\nApproval required.\n\nCannot proceed.",
-  });
-  const legacy = AgentExplicitFinishReportSchema.omit({ blockerCategory: true }).parse(report);
-  expect(legacy).not.toHaveProperty("blockerCategory");
-  expect(legacy).toMatchObject({
-    id: pushedId,
-    parentReportStatus: "blocked",
-    prompt: report.prompt,
-    escalateToParent: true,
-  });
-  expect(decodeParentReportIdentity(pushedId)).toEqual({
-    id,
-    turnId: "turn-1",
-    finishedIds: [],
-    taskId: "task-1",
-    rootMessageId: "root-1",
-  });
-  const pulled = await service.pullReports(address, [], true, "active", true);
-  expect(pulled.reports).toEqual([report]);
-  expect(await service.readConfirmedParentReport(pair, pushedId)).toEqual(report);
-  expect(await service.confirmParentReport(pair, id)).toBe(false);
-  expect(await service.confirmParentReport({ ...pair, childAgentId: "other" }, pushedId)).toBe(
-    false,
-  );
-  expect(await service.pullReports(address, [pushedId], true, "archived", true)).toEqual({
-    ownsBinding: false,
-    reports: [],
-  });
-  expect(await service.confirmParentReport(pair, pushedId)).toBe(false);
-});
+    } as DaemonClient;
+    const persisted = createJsonFinishSubscriptionStore(home, "reports.json");
+    const service = createFinishSubscriptions({
+      store: createJsonFinishSubscriptionStore(home),
+      followups: {
+        watches: createJsonFinishSubscriptionStore(home, "watches.json"),
+        reports: persisted,
+        dispatch: async () => {},
+      },
+      hosts: () => ({
+        directory: async () => {
+          throw new Error("Unexpected host listing");
+        },
+        use: async (_id, action) => action(client),
+      }),
+      serverId: "child-host",
+      callerIsActive: async () => true,
+      messages: () => new Delivery(),
+      open: new Observation().open,
+      logger: createTestLogger(),
+      retryDelayMs: 1,
+    });
+    services.push(service);
+    await service.start();
+    const id = await service.queueParentReport(pair, {
+      status: "blocked",
+      blockerCategory: "redline",
+      escalateToParent: true,
+      title: "Child",
+      summary: taskId ? "Approval required.\n\nCannot proceed." : "Cannot proceed.",
+      turnId: "turn-1",
+      taskId,
+      rootMessageId: taskId ? "root-1" : undefined,
+    });
+    const report = await pushed.promise;
+    expect(await persisted.list()).toMatchObject([
+      { id, ...pair, ...(taskId ? { taskId } : {}), report: { blockerCategory: "redline" } },
+    ]);
+    const pushedId = report.id;
+    expect(sends).toEqual([report, report]);
+    expect(report).toMatchObject({
+      blockerCategory: "redline",
+      prompt: "Report to parent (blocked):\n\nApproval required.\n\nCannot proceed.",
+    });
+    const legacy = AgentExplicitFinishReportSchema.omit({ blockerCategory: true }).parse(report);
+    expect(legacy).not.toHaveProperty("blockerCategory");
+    expect(legacy).toMatchObject({
+      id: pushedId,
+      parentReportStatus: "blocked",
+      prompt: report.prompt,
+      escalateToParent: true,
+    });
+    expect(decodeParentReportIdentity(pushedId)).toEqual({
+      id,
+      turnId: "turn-1",
+      finishedIds: [],
+      taskId,
+      rootMessageId: taskId ? "root-1" : undefined,
+    });
+    const pulled = await service.pullReports(address, [], true, "active", true);
+    expect(pulled.reports).toEqual([report]);
+    expect(await service.readConfirmedParentReport(pair, pushedId)).toEqual(report);
+    expect(await service.confirmParentReport(pair, id)).toBe(false);
+    expect(await service.confirmParentReport({ ...pair, childAgentId: "other" }, pushedId)).toBe(
+      false,
+    );
+    expect(await service.pullReports(address, [pushedId], true, "archived", true)).toEqual({
+      ownsBinding: false,
+      reports: [],
+    });
+    expect(await service.confirmParentReport(pair, pushedId)).toBe(false);
+    expect(await persisted.list()).toEqual([]);
+    expect(await service.pullReports(address, [], false, "archived", true)).toEqual({
+      ownsBinding: false,
+      reports: [],
+    });
+  },
+);

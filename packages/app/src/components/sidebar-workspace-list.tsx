@@ -109,11 +109,14 @@ import { useLongPressDragInteraction } from "@/components/sidebar/use-long-press
 import { SidebarSectionHeader } from "@/components/sidebar/sidebar-section-header";
 import { SidebarGroupToggleRow } from "@/components/sidebar/sidebar-group-toggle-row";
 import { SidebarUnreadConclusionsSection } from "@/components/sidebar/sidebar-unread-conclusions-section";
+import {
+  collectVisibleProjectModeWorkspaceEntries,
+  usePublishSidebarVisibleWorkspaces,
+} from "@/components/sidebar/sidebar-actionable-workspaces";
 import { createWorkspaceVisibilityPolicy } from "@/components/sidebar/sidebar-group-visibility";
 import { useLimitedSidebarGroup } from "@/components/sidebar/use-limited-sidebar-group";
 import {
   SidebarWorkspaceRowFrame,
-  SidebarWorkspaceLeadingAction,
   SidebarWorkspaceRowContent,
   SidebarWorkspaceShortcutBadge,
   resolveTrailingActionVisibility,
@@ -1120,16 +1123,9 @@ function WorkspaceRowInner({
     <SidebarWorkspaceRowFrame
       workspace={workspace}
       isDragging={isDragging}
-      isLoading={isArchiving || isCreating}
       isEditingTitle={isEditingTitle}
     >
-      {({
-        isHovered,
-        contextMenuOpen,
-        onContextMenuOpenChange,
-        onBlockerListOpenChange,
-        hoverHandlers,
-      }) => {
+      {({ isHovered, contextMenuOpen, onContextMenuOpenChange, hoverHandlers }) => {
         const isDesktop = !isTouchPlatform;
         const serviceSummary = isDesktop ? selectWorkspaceServiceSummary(workspace.scripts) : null;
         const workspaceRowStyle = getProjectWorkspaceRowStyle({ isDragging, selected, isHovered });
@@ -1215,13 +1211,6 @@ function WorkspaceRowInner({
               </SidebarWorkspaceRowContent>
               {feedback}
             </SidebarWorkspaceContextMenu>
-            {!isArchiving && !isCreating ? (
-              <SidebarWorkspaceLeadingAction
-                workspace={workspace}
-                active={!contextMenuOpen && !isDragging && !isEditingTitle}
-                onOpenChange={onBlockerListOpenChange}
-              />
-            ) : null}
           </View>
         );
       }}
@@ -2152,9 +2141,16 @@ export function SidebarWorkspaceList({
     />
   );
 
+  const visibleWorkspaceKeys = useMemo(
+    () => new Set(workspaceEntriesByKey.keys()),
+    [workspaceEntriesByKey],
+  );
   const content = (
     <>
-      <SidebarUnreadConclusionsSection onWorkspacePress={onWorkspacePress} />
+      <SidebarUnreadConclusionsSection
+        onWorkspacePress={onWorkspacePress}
+        visibleWorkspaceKeys={visibleWorkspaceKeys}
+      />
       {groups}
       <SidebarToastClearance />
     </>
@@ -2384,6 +2380,37 @@ function ProjectModeList({
     selection: selectionEnabled ? activeWorkspaceSelection : null,
     expanded: pinnedChatsExpanded,
   });
+  const visibleWorkspaceEntries = useMemo(
+    () =>
+      collectVisibleProjectModeWorkspaceEntries({
+        pinnedChats,
+        pinnedCollapsed,
+        leadingPinnedChat,
+        visiblePinnedChats,
+        unpinnedProjects,
+        projectsCount: projects.length,
+        collapsedProjectKeys,
+        expandedProjectKeys,
+        sidebarFilterEmpty,
+        selection: selectionEnabled ? activeWorkspaceSelection : null,
+        workspaceEntriesByKey,
+      }),
+    [
+      activeWorkspaceSelection,
+      collapsedProjectKeys,
+      expandedProjectKeys,
+      leadingPinnedChat,
+      pinnedChats,
+      pinnedCollapsed,
+      projects.length,
+      selectionEnabled,
+      sidebarFilterEmpty,
+      unpinnedProjects,
+      visiblePinnedChats,
+      workspaceEntriesByKey,
+    ],
+  );
+  usePublishSidebarVisibleWorkspaces(visibleWorkspaceEntries);
   useEffect(() => {
     const timeouts = creatingWorkspaceTimeoutsRef.current;
     return () => {

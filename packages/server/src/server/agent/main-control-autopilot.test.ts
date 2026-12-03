@@ -1312,6 +1312,36 @@ test("a manual pause retires earlier wakes for inherited and bound topics", asyn
   ).toBe(false);
 });
 
+test("ignores historical decision gates while retaining permission and peer authorization gates", async (ctx) => {
+  const directory = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
+  ctx.onTestFinished(() => rm(directory, { recursive: true, force: true }));
+  const workspaceId = "workspace";
+  const task = { workspaceId, topicKey: "task:review" };
+  const peer = { workspaceId, topicKey: "msg:peer" };
+  const runtime = { workspaceId, topicKey: "msg:runtime" };
+  const workspace = { workspaceId };
+  const gates = [
+    { ...workspace, id: autopilotGateId("durable", workspaceId, "old-decision") },
+    { ...task, id: autopilotGateId("blocker", workspaceId, "review", "old-generation") },
+    { ...peer, id: autopilotGateId("durable", workspaceId, "peer-auth:workspace:other:hash") },
+    { ...runtime, id: autopilotGateId("permission", "main", "request") },
+  ];
+  await writeFile(
+    join(directory, "main-control-autopilot.json"),
+    JSON.stringify({ overrides: [{ ...workspace, status: "active" }], gates, pendingStops: [] }),
+  );
+  const store = new MainControlAutopilot(directory);
+  await store.load();
+  expect(store.get(workspace)).toMatchObject({ status: "active" });
+  expect(store.get(task)).toMatchObject({ status: "active" });
+  expect(store.get(peer)).toMatchObject({ status: "paused", pauseReason: "redline_gate" });
+  expect(store.get(runtime)).toMatchObject({ status: "paused", pauseReason: "redline_gate" });
+  await store.syncBlockers(workspaceId, [
+    { taskId: "review", blockingQuestion: "Which option?", blockingQuestionGeneration: "old" },
+  ]);
+  expect(store.get(task)).toMatchObject({ status: "active" });
+});
+
 test("reconciles only the persisted stop generation and permission gates affected by the scope", async (ctx) => {
   const home = await mkdtemp(join(tmpdir(), "paseo-autopilot-"));
   ctx.onTestFinished(() => rm(home, { recursive: true, force: true }));

@@ -22,13 +22,13 @@ const destination: WorkspaceBlockerDestination = {
   serverId: "host",
   workspaceId: "destination",
   blocker: {
-    id: "task:release",
-    kind: "task",
-    title: "Review release",
+    id: "authorization:release",
+    kind: "authorization",
+    title: "Authorize release",
     source: "Main Session",
     timestamp: null,
     summary: null,
-    target: { kind: "task", taskId: "release", agentId: null },
+    target: { kind: "authorization", requestId: "release", agentId: null },
   },
 };
 

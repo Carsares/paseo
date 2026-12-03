@@ -360,17 +360,20 @@ function removeLegacyQuestion(task: WorkspaceTask): boolean {
 }
 
 function persistTaskRecords(file: string, tasks: WorkspaceTask[], assertCurrent?: () => void) {
-  const records = tasks.map((task) => {
-    if (!task.decisionRef) return task;
-    const record = { ...task };
-    removeLegacyQuestion(record);
-    return record;
-  });
-  return writeJsonFileAtomic(file, records, undefined, assertCurrent);
+  return writeJsonFileAtomic(file, tasks, undefined, assertCurrent);
 }
 
 export function taskDecisionGeneration(item: WorkspaceDurableItem): string {
   return item.source?.type === "legacy_task_question" ? item.source.token : item.requestId;
+}
+
+// Keep legacy task fields on disk for receipt and decision history, outside live task views.
+export function withoutRetiredTaskWait(task: WorkspaceTask): WorkspaceTask {
+  const view = { ...task };
+  if (view.status === "awaiting_decision") view.status = "in_progress";
+  delete view.decisionRef;
+  removeLegacyQuestion(view);
+  return view;
 }
 
 function projectTask(
@@ -499,9 +502,10 @@ export class WorkspaceTaskLedgerStore {
   }
 
   private async load(workspaceId: string, file: string): Promise<WorkspaceTask[]> {
-    const tasks = await readTasks(file);
     const binding = decisionBindings.get(this.tasksDirectory);
-    if (!binding || !tasks.length) return tasks;
+    if (!binding) return readCommittedTasks(file);
+    const tasks = await readTasks(file);
+    if (!tasks.length) return tasks;
     const decisions = await binding.list(workspaceId);
     let changed = false;
     for (const task of tasks) {
@@ -623,10 +627,10 @@ export class WorkspaceTaskLedgerStore {
     tasks: readonly WorkspaceTask[],
   ): Promise<WorkspaceTask[]> {
     const binding = decisionBindings.get(this.tasksDirectory);
-    const decisions =
-      binding && tasks.some(({ decisionRef }) => decisionRef)
-        ? await binding.list(workspaceId)
-        : [];
+    if (!binding) return tasks.map(withoutRetiredTaskWait);
+    const decisions = tasks.some(({ decisionRef }) => decisionRef)
+      ? await binding.list(workspaceId)
+      : [];
     return tasks.map((task) => projectTask(task, decisions));
   }
 
@@ -688,7 +692,18 @@ export class WorkspaceTaskLedgerStore {
       const current = tasks.find((task) => task.taskId === update.taskId);
       if (dispatch && (current?.createdAt ?? null) !== dispatch.expectedTaskCreatedAt)
         throw new Error("The task changed since dispatch was prepared. Assign it again.");
-      const patch = bindingEvents.length ? taskDispatchPatch(current, update) : update;
+      const binding = decisionBindings.get(this.tasksDirectory);
+      const retainedUpdate = binding
+        ? update
+        : {
+            ...update,
+            status:
+              update.status === "awaiting_decision" ? ("in_progress" as const) : update.status,
+            blockingQuestion: undefined,
+          };
+      const patch = bindingEvents.length
+        ? taskDispatchPatch(current, retainedUpdate)
+        : retainedUpdate;
       const next = applyTaskEvents(
         mergeTask(current, patch),
         orderTaskEvents(bindingEvents, retainedTaskEvents(tasks)),
@@ -703,7 +718,6 @@ export class WorkspaceTaskLedgerStore {
           LocalTaskDispatchSchema.parse(dispatch),
         ];
       }
-      const binding = decisionBindings.get(this.tasksDirectory);
       if (binding && current && dispatch?.replacesMessageId) {
         next.pendingDecisionReplacement = await this.findDecisionReplacement(
           workspaceId,
@@ -935,12 +949,7 @@ export class WorkspaceTaskLedgerStore {
       if (task.updatedAt !== input.expectedUpdatedAt) return { status: "stale_task", task: view! };
       if (
         !isActiveWorkspaceTask(task) ||
-        (!task.decisionRef &&
-          !(
-            decisionBindings.get(this.tasksDirectory) === undefined &&
-            (task.status === "awaiting_decision" || task.blockingQuestion?.trim())
-          ) &&
-          task.closure?.verification?.state !== "blocked")
+        (!view?.decisionRef && task.closure?.verification?.state !== "blocked")
       )
         return { status: "ineligible", task: view! };
 
@@ -951,7 +960,7 @@ export class WorkspaceTaskLedgerStore {
       });
       // Keep the full task, including its question and closure, for history.
       await this.writeTasks(workspaceId, file, replaceTask(tasks, next), assertCurrent);
-      return { status: "updated", task: next };
+      return { status: "updated", task: (await this.project(workspaceId, [next]))[0]! };
     });
   }
 

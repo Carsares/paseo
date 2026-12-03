@@ -223,11 +223,12 @@ function WorkspaceTaskDetails({ task }: { task: WorkspaceTaskSummary }) {
   // The progress event lacks a host ID and is displayed at task level.
   const recent = task.latestProgress;
   const progressKind = recentProgressKinds.find((kind) => kind === recent?.kind) ?? "updated";
+  const displayStatus = task.status === "awaiting_decision" ? "in_progress" : task.status;
   return (
     <View style={styles.row}>
       <Text style={styles.title}>{task.title}</Text>
       <Text style={styles.detail}>
-        {t(`workspaceTaskLedger.status.${task.status}`)} · {task.tier}
+        {t(`workspaceTaskLedger.status.${displayStatus}`)} · {task.tier}
         {task.participants.length > 0
           ? ` · ${t("workspaceTaskLedger.boundSessions", { total: boundCount })}`
           : ""}
@@ -244,11 +245,6 @@ function WorkspaceTaskDetails({ task }: { task: WorkspaceTaskSummary }) {
           {t("workspaceTaskLedger.verification", {
             state: t(`workspaceTaskLedger.verificationState.${task.verificationState}`),
           })}
-        </Text>
-      ) : null}
-      {task.blockingQuestion ? (
-        <Text style={styles.detail}>
-          {t("workspaceTaskLedger.blockingQuestion", { question: task.blockingQuestion })}
         </Text>
       ) : null}
       {task.handoffSummary ? <Text style={styles.detail}>{task.handoffSummary}</Text> : null}

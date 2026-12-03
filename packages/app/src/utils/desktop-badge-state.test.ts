@@ -1,98 +1,193 @@
-import { describe, expect, it } from "vitest";
-import type { WorkspaceDescriptor } from "@/stores/session-store";
+import { describe, expect, it, vi } from "vitest";
+import type {
+  HostBlockerAvailability,
+  SidebarActionableWorkspacesState,
+  SidebarVisibleWorkspaceCandidate,
+} from "@/components/sidebar/sidebar-actionable-workspaces";
 import {
-  createMacDockBadgeCountSelector,
-  isWorkspaceActionableForDesktopBadge,
+  createMacDockBadgeKeysSyncTracker,
+  createMacDockBadgeSyncTracker,
   selectMacDockBadgeCount,
+  selectMacDockBadgeWorkspaceKeys,
+  syncMacDockBadgeWorkspaceKeys,
 } from "./desktop-badge-state";
 
-function workspace(id: string, status: WorkspaceDescriptor["status"]): WorkspaceDescriptor {
-  return {
-    createdAt: null,
-    lastUserMessageAt: null,
-    id,
-    projectId: "project-1",
-    projectDisplayName: "Project 1",
-    projectRootPath: "/repo",
-    workspaceDirectory: "/repo",
-    projectKind: "git",
-    workspaceKind: "local_checkout",
-    name: id,
-    status,
-    archivingAt: null,
-    statusEnteredAt: null,
-    diffStat: null,
-    scripts: [],
-  };
-}
+const ALL_ONLINE: HostBlockerAvailability = {
+  canHandlePermissions: () => true,
+};
 
-function stateWith(...workspaces: WorkspaceDescriptor[]) {
+function candidate(
+  overrides: Partial<SidebarVisibleWorkspaceCandidate> & { workspaceId: string },
+): SidebarVisibleWorkspaceCandidate {
   return {
-    sessions: {
-      srv_a: { workspaces: new Map(workspaces.map((entry) => [entry.id, entry])) },
-    },
+    serverId: "srv-a",
+    archivingAt: null,
+    statusBucket: "done",
+    hasPermissionBlocker: false,
+    ...overrides,
   };
 }
 
 describe("desktop-badge-state", () => {
-  it("treats attention-requiring workspace statuses as actionable", () => {
-    expect(isWorkspaceActionableForDesktopBadge("attention")).toBe(true);
-    expect(isWorkspaceActionableForDesktopBadge("needs_input")).toBe(true);
-    expect(isWorkspaceActionableForDesktopBadge("failed")).toBe(true);
+  it("returns undefined when no visible sidebar reminders are actionable", () => {
+    const state: SidebarActionableWorkspacesState = {
+      visibleRowSources: {
+        list: [
+          candidate({ workspaceId: "ws-done", statusBucket: "done" }),
+          candidate({ workspaceId: "ws-running", statusBucket: "running" }),
+          candidate({ workspaceId: "ws-bare-attention", statusBucket: "attention" }),
+          candidate({
+            workspaceId: "ws-archiving-failed",
+            statusBucket: "failed",
+            archivingAt: "2026-07-12T12:00:00.000Z",
+          }),
+        ],
+      },
+      unreadSources: {},
+    };
+    expect(selectMacDockBadgeCount(state, ALL_ONLINE)).toBeUndefined();
   });
 
-  it("ignores running and done workspace statuses", () => {
-    expect(isWorkspaceActionableForDesktopBadge("running")).toBe(false);
-    expect(isWorkspaceActionableForDesktopBadge("done")).toBe(false);
-  });
-
-  it("returns undefined when no visible workspaces need attention", () => {
-    expect(
-      selectMacDockBadgeCount(stateWith(workspace("a", "done"), workspace("b", "running"))),
-    ).toBeUndefined();
-  });
-
-  it("counts only actionable visible workspaces across every host", () => {
-    const state = {
-      sessions: {
-        srv_a: {
-          workspaces: new Map([
-            ["a", workspace("a", "done")],
-            ["b", workspace("b", "attention")],
-          ]),
-        },
-        srv_b: {
-          workspaces: new Map([
-            ["c", workspace("c", "running")],
-            ["d", workspace("d", "needs_input")],
-            ["e", workspace("e", "failed")],
-          ]),
-        },
+  it("counts deduplicated visible failures, online provider permissions, and confirmed unread conclusions across hosts", () => {
+    const state: SidebarActionableWorkspacesState = {
+      visibleRowSources: {
+        list: [
+          candidate({ workspaceId: "ws-failed", statusBucket: "failed" }),
+          candidate({
+            workspaceId: "ws-multi",
+            statusBucket: "needs_input",
+            hasPermissionBlocker: true,
+          }),
+          candidate({
+            serverId: "srv-b",
+            workspaceId: "ws-multi",
+            statusBucket: "needs_input",
+            hasPermissionBlocker: true,
+          }),
+        ],
+      },
+      unreadSources: {
+        unread: [
+          { serverId: "srv-a", workspaceId: "ws-multi" },
+          { serverId: "srv-a", workspaceId: "ws-unread-only" },
+        ],
       },
     };
-    expect(selectMacDockBadgeCount(state)).toBe(3);
+    // srv-a:ws-failed, srv-a:ws-multi (deduped across permission/unread),
+    // srv-b:ws-multi (distinct host), srv-a:ws-unread-only -> 4
+    expect(selectMacDockBadgeCount(state, ALL_ONLINE)).toBe(4);
   });
 
-  it("leaves out background workspaces, which the sidebar hides", () => {
-    const hidden = { ...workspace("a", "attention"), background: true };
-    expect(selectMacDockBadgeCount(stateWith(hidden))).toBeUndefined();
-    expect(selectMacDockBadgeCount(stateWith(hidden, workspace("b", "failed")))).toBe(1);
+  it("drops cached permissions when their host disconnects and restores them on reconnect", () => {
+    const state: SidebarActionableWorkspacesState = {
+      visibleRowSources: {
+        list: [
+          candidate({
+            serverId: "srv-a",
+            workspaceId: "ws-permission",
+            statusBucket: "needs_input",
+            hasPermissionBlocker: true,
+          }),
+        ],
+      },
+      unreadSources: {},
+    };
+    const offline: HostBlockerAvailability = {
+      canHandlePermissions: () => false,
+    };
+    expect(selectMacDockBadgeCount(state, offline)).toBeUndefined();
+    expect(selectMacDockBadgeCount(state, ALL_ONLINE)).toBe(1);
   });
 
-  it("counts background workspaces while Show background puts them in the sidebar", () => {
-    const hidden = { ...workspace("a", "attention"), background: true };
-    expect(selectMacDockBadgeCount(stateWith(hidden), { showBackground: true })).toBe(1);
-    expect(createMacDockBadgeCountSelector({ showBackground: true })(stateWith(hidden))).toBe(1);
+  it("always syncs the initial empty dock badge count so stale OS badges are cleared on fresh load", () => {
+    const tracker = createMacDockBadgeSyncTracker();
+    expect(tracker.shouldSync(undefined)).toBe(true);
+    expect(tracker.shouldSync(undefined)).toBe(false);
+    expect(tracker.shouldSync(2)).toBe(true);
+    expect(tracker.shouldSync(2)).toBe(false);
+    expect(tracker.shouldSync(1)).toBe(true);
+    expect(tracker.shouldSync(undefined)).toBe(true);
+    expect(tracker.shouldSync(undefined)).toBe(false);
   });
 
-  it("recounts only when a workspace map is replaced", () => {
-    const select = createMacDockBadgeCountSelector();
-    const state = stateWith(workspace("a", "attention"));
-    expect(select(state)).toBe(1);
+  it("deduplicates initial non-empty counts cleanly as well", () => {
+    const tracker = createMacDockBadgeSyncTracker();
+    expect(tracker.shouldSync(3)).toBe(true);
+    expect(tracker.shouldSync(3)).toBe(false);
+    expect(tracker.shouldSync(undefined)).toBe(true);
+  });
 
-    state.sessions.srv_a.workspaces.set("b", workspace("b", "failed"));
-    expect(select({ sessions: { ...state.sessions } })).toBe(1);
+  it("returns sorted, deduplicated actionable workspace keys for multi-window badge sync", () => {
+    const emptyState: SidebarActionableWorkspacesState = {
+      visibleRowSources: {},
+      unreadSources: {},
+    };
+    expect(selectMacDockBadgeWorkspaceKeys(emptyState, ALL_ONLINE)).toEqual([]);
 
-    expect(select(stateWith(workspace("a", "attention"), workspace("b", "failed")))).toBe(2);
+    const state: SidebarActionableWorkspacesState = {
+      visibleRowSources: {
+        list: [
+          candidate({ serverId: "srv-b", workspaceId: "ws-2", statusBucket: "failed" }),
+          candidate({
+            serverId: "srv-a",
+            workspaceId: "ws-1",
+            statusBucket: "needs_input",
+            hasPermissionBlocker: true,
+          }),
+        ],
+      },
+      unreadSources: {
+        unread: [{ serverId: "srv-a", workspaceId: "ws-1" }],
+      },
+    };
+    expect(selectMacDockBadgeWorkspaceKeys(state, ALL_ONLINE)).toEqual([
+      JSON.stringify(["srv-a", "ws-1"]),
+      JSON.stringify(["srv-b", "ws-2"]),
+    ]);
+  });
+
+  it("syncs initial empty key sets, detects same-count workspace swaps, and suppresses equivalent sets", () => {
+    const tracker = createMacDockBadgeKeysSyncTracker();
+    // Initial empty sync clears stale OS badge state.
+    expect(tracker.shouldSync([])).toBe(true);
+    expect(tracker.shouldSync([])).toBe(false);
+
+    // Adding one workspace syncs; repeating it does not.
+    expect(tracker.shouldSync(["srv-a:ws-1"])).toBe(true);
+    expect(tracker.shouldSync(["srv-a:ws-1"])).toBe(false);
+
+    // Swapping to a different workspace with the same count (1 -> 1) MUST sync.
+    expect(tracker.shouldSync(["srv-a:ws-2"])).toBe(true);
+    expect(tracker.shouldSync(["srv-a:ws-2"])).toBe(false);
+
+    // Order-insensitive / duplicate-insensitive set comparison suppresses equivalent sets.
+    expect(tracker.shouldSync(["srv-a:ws-2", "srv-a:ws-1"])).toBe(true);
+    expect(tracker.shouldSync(["srv-a:ws-1", "srv-a:ws-2", "srv-a:ws-1"])).toBe(false);
+
+    // Same-count 2 -> 2 swap MUST sync.
+    expect(tracker.shouldSync(["srv-a:ws-1", "srv-a:ws-3"])).toBe(true);
+
+    // Clearing back to empty syncs once.
+    expect(tracker.shouldSync([])).toBe(true);
+    expect(tracker.shouldSync([])).toBe(false);
+  });
+
+  it("prefers setBadgeWorkspaceKeys when available and falls back to setBadgeCount when absent", async () => {
+    const setBadgeWorkspaceKeys = vi.fn(async () => {});
+    const setBadgeCount = vi.fn(async () => {});
+
+    await syncMacDockBadgeWorkspaceKeys({ setBadgeWorkspaceKeys, setBadgeCount }, []);
+    await syncMacDockBadgeWorkspaceKeys({ setBadgeWorkspaceKeys, setBadgeCount }, [
+      "srv-b:ws-2",
+      "srv-a:ws-1",
+    ]);
+    expect(setBadgeWorkspaceKeys.mock.calls).toEqual([[[]], [["srv-a:ws-1", "srv-b:ws-2"]]]);
+    expect(setBadgeCount).not.toHaveBeenCalled();
+
+    const legacySetBadgeCount = vi.fn(async () => {});
+    await syncMacDockBadgeWorkspaceKeys({ setBadgeCount: legacySetBadgeCount }, []);
+    await syncMacDockBadgeWorkspaceKeys({ setBadgeCount: legacySetBadgeCount }, ["srv-a:ws-1"]);
+    await syncMacDockBadgeWorkspaceKeys({ setBadgeCount: legacySetBadgeCount }, []);
+    expect(legacySetBadgeCount.mock.calls).toEqual([[undefined], [1], [undefined]]);
   });
 });

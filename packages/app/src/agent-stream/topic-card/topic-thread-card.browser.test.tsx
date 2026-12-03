@@ -18,7 +18,7 @@ import { PermissionRequestCard } from "@/agent-stream/permission-request-card";
 import type { StreamViewportHandle } from "@/agent-stream/strategy";
 import { type HostRuntimeSnapshot, getHostRuntimeStore } from "@/runtime/host-runtime";
 import { i18n } from "@/i18n/i18next";
-import { buildTopicDisclosureKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
+import { useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
 import { useSessionStore } from "@/stores/session-store";
 import {
   WorkspaceAutopilotProvider,
@@ -1691,82 +1691,7 @@ function makeConflictDecisionTopic(): TopicUnit {
   };
 }
 
-it("retains a legacy decision note when another request arrives and submits each note separately", async () => {
-  const topic = makeConflictDecisionTopic();
-  const makeDecision = (
-    requestId: string,
-    title: string,
-  ): TopicUnit["linkedDurableItems"][number] => ({
-    requestId,
-    title,
-    workspaceId: browserCardProps.workspaceId,
-    taskId: topic.taskId,
-    sourceAgentId: browserCardProps.mainAgentId,
-    sourceTurnId: "test-turn",
-    createdAt: "2026-11-27T02:00:00Z",
-    revision: 1,
-    kind: "decision",
-    status: "pending",
-    evidence: [],
-  });
-  const first = makeDecision("legacy-first", "Legacy first decision");
-  const second = makeDecision("legacy-second", "Legacy second decision");
-  const submit = vi.fn(async () => ({ outcome: "saved" as const }));
-  const paint = (projected: TopicUnit) => {
-    renderBrowserCard(
-      <TopicThreadCard
-        {...browserCardProps}
-        topic={projected}
-        controlEnabled={false}
-        onSubmitTopicDecision={submit}
-      />,
-    );
-  };
-  const withItems = (items: TopicUnit["linkedDurableItems"]): TopicUnit => ({
-    ...topic,
-    linkedDurableItems: items,
-    activeBlockingPrompt: { kind: "durable_item", canDecideInTopic: true, item: first },
-  });
-  const legacyKey = buildTopicDisclosureKey(browserCardProps.agentKey, topic.topicKey);
-  await act(async () => {
-    useTopicStreamViewStore.getState().setDecisionDraft(legacyKey, "Earlier saved note");
-  });
-  paint(withItems([first]));
-  const rows = page.getByTestId(`topic-decision-slot-${topic.topicKey}`);
-  const firstRow = rows.filter({ hasText: first.title });
-  const secondRow = rows.filter({ hasText: second.title });
-  const note = `topic-decision-note-input-${topic.topicKey}`;
-  await expect.element(firstRow.getByTestId(note)).toHaveValue("Earlier saved note");
-  await firstRow.getByTestId(note).fill("Edited note for the first decision");
-
-  paint(withItems([first, second]));
-  await expect
-    .element(firstRow.getByTestId(note))
-    .toHaveValue("Edited note for the first decision");
-  await expect.element(secondRow.getByTestId(note)).toHaveValue("");
-  await secondRow.getByTestId(note).fill("Separate note for the second decision");
-  const approve = `topic-decision-action-approve-${topic.topicKey}`;
-  await secondRow.getByTestId(approve).click();
-  await firstRow.getByTestId(approve).click();
-  expect(submit).toHaveBeenNthCalledWith(
-    1,
-    expect.objectContaining({
-      durableItem: second,
-      decision: "approve",
-      note: "Separate note for the second decision",
-    }),
-  );
-  expect(submit).toHaveBeenNthCalledWith(
-    2,
-    expect.objectContaining({
-      durableItem: first,
-      decision: "approve",
-      note: "Edited note for the first decision",
-    }),
-  );
-});
-
-it("registers the measurable rows for the original permission and current decisions", async () => {
+it("registers the measurable row for the original permission and omits retired decisions", async () => {
   const topic = makeConflictDecisionTopic();
   const prompt = {
     kind: "task_blocking_question",
@@ -1811,7 +1736,6 @@ it("registers the measurable rows for the original permission and current decisi
   const client = new DaemonClient({ url: "ws://unused.test", clientId: "attention-decisions" });
   const authority = new AbortController();
   const refreshControl = vi.fn();
-  const submitDecision = vi.fn(async () => ({ outcome: "saved" as const }));
   const controlObservation = (snapshot: TopicControlView): TopicControlObservation => ({
     topics: new Map([[topic.topicKey, snapshot]]),
     access: "write",
@@ -1828,8 +1752,6 @@ it("registers the measurable rows for the original permission and current decisi
         controlObservation={controlObservation(snapshot)}
         controlClient={client}
         refreshControl={refreshControl}
-        supportsButlerV1
-        onSubmitTopicDecision={submitDecision}
       />,
     );
   const activeTopic: TopicUnit = {
@@ -1849,48 +1771,24 @@ it("registers the measurable rows for the original permission and current decisi
     controlObservation(snapshot).isCurrentTopic,
     true,
   );
-  expect(targets.map(({ target }) => target.kind)).toEqual([
-    "permission",
-    "blocking_question",
-    "durable_item",
-  ]);
-  const bodyLabels = ["Read canary report", prompt.question, approval.summary];
+  expect(targets.map(({ target }) => target.kind)).toEqual(["permission"]);
   const keys = targets.map(({ target }) => topicAttentionKey(topic.topicKey, target));
-  for (const [index, key] of keys.entries()) {
-    const row = rows.get(key);
-    if (!row) throw new Error(`Missing row for ${key}`);
-    await expect.element(page.getByText(bodyLabels[index]!, { exact: true })).toBeVisible();
-    expect(row).toContainElement(view.getByText(bodyLabels[index]!, { exact: true }));
-    const height = await new Promise<number>((resolve) => {
-      row.measureInWindow((_x, _y, _width, measuredHeight) => resolve(measuredHeight));
-    });
-    expect(height).toBeGreaterThan(0);
-  }
-
-  const decision = {
-    ...approval,
-    requestId: "new-decision",
-    kind: "decision",
-    title: "Check the next rollout stage",
-  } as const;
-  paint(
-    {
-      ...activeTopic,
-      activeBlockingPrompt: { kind: "durable_item", canDecideInTopic: true, item: decision },
-    },
-    { ...snapshot, permissions: [], acceptance: { ...currentAcceptance, decisionRevision: 3 } },
-  );
-  const decisionKey = topicAttentionKey(topic.topicKey, {
-    kind: "durable_item",
-    requestId: decision.requestId,
+  const row = rows.get(keys[0]!);
+  if (!row) throw new Error(`Missing row for ${keys[0]}`);
+  await expect.element(page.getByText("Read canary report", { exact: true })).toBeVisible();
+  expect(row).toContainElement(view.getByText("Read canary report", { exact: true }));
+  const height = await new Promise<number>((resolve) => {
+    row.measureInWindow((_x, _y, _width, measuredHeight) => resolve(measuredHeight));
   });
-  expect([...rows.keys()]).toEqual([decisionKey]);
-  expect(rows.get(decisionKey)).toContainElement(view.getByText(decision.title));
+  expect(height).toBeGreaterThan(0);
+
+  paint(activeTopic, { ...snapshot, permissions: [] });
+  expect([...rows.keys()]).toEqual([]);
   render(null);
   expect(rows.size).toBe(0);
 });
 
-it("renders conflict banner and blocking decision slot in browser layout", () => {
+it("renders conflict banner and omits retired blocking decision slot in browser layout", () => {
   const onJumpToPeerTopic = vi.fn();
   const topic = makeConflictDecisionTopic();
 
@@ -1902,7 +1800,6 @@ it("renders conflict banner and blocking decision slot in browser layout", () =>
             agentKey="srv-1:mc-1"
             topic={topic}
             isPaneFocused={false}
-            supportsButlerV1={true}
             onJumpToPeerTopic={onJumpToPeerTopic}
             onAutoMarkRead={vi.fn()}
             onMarkTopicMode={vi.fn()}
@@ -1920,7 +1817,7 @@ it("renders conflict banner and blocking decision slot in browser layout", () =>
   });
 
   expect(view.getByTestId("topic-conflict-banner-task:T-100")).toBeTruthy();
-  expect(view.getByTestId("topic-decision-slot-task:T-100")).toBeTruthy();
+  expect(view.queryByTestId("topic-decision-slot-task:T-100")).toBeNull();
   act(() => {
     view.getByTestId("topic-conflict-jump-T-200").click();
   });

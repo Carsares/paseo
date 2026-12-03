@@ -17,8 +17,8 @@ const pending = {
   requestId: "request",
   sourceAgentId: "agent",
   sourceTurnId: "turn",
-  title: "Accept trace",
-  kind: "acceptance",
+  title: "Authorize trace",
+  kind: "authorization",
   evidence: [{ type: "file", path: "startup-trace.md", fingerprint: "hash" }],
   createdAt: "2026-01-01T00:00:00Z",
   revision: 0,
@@ -137,12 +137,36 @@ describe("durable item decisions", () => {
     });
   });
 
-  it("keeps non-approval actions available when an acceptance has missing or stale evidence", () => {
+  it("excludes retired decision and acceptance items from pending inbox selection", () => {
+    const retiredDecision: WorkspaceDurableItem = {
+      ...pending,
+      requestId: "dec",
+      kind: "decision",
+    };
+    const retiredAcceptance: WorkspaceDurableItem = {
+      ...pending,
+      requestId: "acc",
+      kind: "acceptance",
+    };
+    expect(
+      selectPendingDurableItems([
+        { serverId: "host-a", items: [pending, retiredDecision, retiredAcceptance] },
+      ]),
+    ).toEqual([{ serverId: "host-a", item: pending }]);
+  });
+
+  it("keeps non-approval actions available when evidence fingerprints are missing or stale", () => {
     const input = { item: pending, online: true, confirmed: true, decision: "approve" } as const;
     expect(getDurableItemDecisionBlock({ ...input, online: false })).toBe("offline");
-    expect(getDurableItemDecisionBlock({ ...input, item: { ...pending, evidence: [] } })).toBe(
-      "evidenceMissing",
-    );
+    expect(
+      getDurableItemDecisionBlock({
+        ...input,
+        item: {
+          ...pending,
+          evidence: [{ type: "file", path: "startup-trace.md", fingerprint: "" }],
+        },
+      }),
+    ).toBe("evidenceMissing");
     expect(getDurableItemDecisionBlock({ ...input, staleEvidenceRevision: 0 })).toBe(
       "evidenceStale",
     );

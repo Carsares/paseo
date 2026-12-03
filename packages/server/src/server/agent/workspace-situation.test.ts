@@ -25,13 +25,17 @@ function task(taskId: string, overrides: Partial<WorkspaceTask> = {}): Workspace
   };
 }
 
-function durable(requestId: string, title = "Decision"): WorkspaceDurableItem {
+function durable(
+  requestId: string,
+  title = "Authorization",
+  kind: WorkspaceDurableItem["kind"] = "authorization",
+): WorkspaceDurableItem {
   return {
     workspaceId: scope.workspaceId,
     requestId,
     sourceAgentId: "lead",
     sourceTurnId: "turn",
-    kind: "decision",
+    kind,
     status: "pending",
     createdAt: date,
     title,
@@ -88,7 +92,7 @@ function sources(
 }
 
 describe("workspace situation", () => {
-  it("unifies blockers, durable items, due dates, topic read state and live file conflicts", async () => {
+  it("hides old decisions and shows authorization, due dates, unread topics and file conflicts", async () => {
     const a = task("a", {
       rootMessageId: "start",
       status: "awaiting_decision",
@@ -119,7 +123,17 @@ describe("workspace situation", () => {
       createdAt: date,
       updatedAt: date,
     };
-    const deps = sources([a, b, c], [durable("d")], [todo("overdue")], [anchor], [entry]);
+    const deps = sources(
+      [a, b, c],
+      [
+        durable("authorization"),
+        durable("d", "Decision", "decision"),
+        durable("a", "Acceptance", "acceptance"),
+      ],
+      [todo("overdue")],
+      [anchor],
+      [entry],
+    );
     const read = readWorkspaceSituation(deps, scope.workspaceId, scope.mainAgentId, options);
     expect(deps.listTasks).toHaveBeenCalledWith(scope.workspaceId);
     expect(deps.listPendingTodos).toHaveBeenCalledWith(scope.workspaceId);
@@ -128,7 +142,7 @@ describe("workspace situation", () => {
     const result = await read;
     expect(result.counts).toEqual({
       activeTasks: 2,
-      awaitingDecisionTasks: 1,
+      awaitingDecisionTasks: 0,
       verifyingTasks: 1,
       completedTasks: 1,
       pendingDurableItems: 1,
@@ -138,14 +152,8 @@ describe("workspace situation", () => {
       conflictingTaskCount: 2,
     });
     expect(result.pendingHumanActions).toMatchObject({
-      durableItems: [{ requestId: "d" }],
-      blockingQuestions: [
-        {
-          taskId: "a",
-          blockingQuestion: "Which option?",
-          blockingQuestionGeneration: "d0851c66-59b4-4f59-9f03-49178ea64424",
-        },
-      ],
+      durableItems: [{ requestId: "authorization" }],
+      blockingQuestions: [],
       todos: [
         { todoId: "overdue", isOverdue: true, completedChecklistCount: 1, totalChecklistCount: 1 },
       ],
@@ -156,6 +164,7 @@ describe("workspace situation", () => {
     expect(result.topics).toMatchObject([
       {
         topicKey: "task:a",
+        status: "in_progress",
         rootPromptText: "First question",
         hasUnread: true,
         latestReplyPreview: "Latest answer",
@@ -193,9 +202,8 @@ describe("workspace situation", () => {
     expect(result.truncation.omitted.durableItems).toBe(
       140 - result.pendingHumanActions.durableItems.length,
     );
-    expect(result.truncation.omitted.blockingQuestions).toBe(
-      80 - result.pendingHumanActions.blockingQuestions.length,
-    );
+    expect(result.pendingHumanActions.blockingQuestions).toEqual([]);
+    expect(result.truncation.omitted.blockingQuestions).toBe(0);
     expect(result.truncation.omitted.topics).toBe(80 - result.topics.length);
   });
 });

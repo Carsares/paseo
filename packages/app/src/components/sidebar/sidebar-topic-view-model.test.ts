@@ -13,14 +13,23 @@ import {
 } from "./sidebar-topic-view-model";
 
 const t = ((key: string) => key) as unknown as TFunction;
-const decision: WorkspaceBlocker = {
-  id: "decision",
-  kind: "decision",
-  title: "Approve export",
+const permissionBlocker: WorkspaceBlocker = {
+  id: "permission",
+  kind: "permission",
+  title: "Approve bash",
   source: "Main Control",
   timestamp: null,
   summary: null,
-  target: { kind: "decision", agentId: "main", requestId: "approve" },
+  target: { kind: "permission", agentId: "main", requestId: "perm-1" },
+};
+const authorizationBlocker: WorkspaceBlocker = {
+  id: "authorization",
+  kind: "authorization",
+  title: "Authorize export",
+  source: "Main Control",
+  timestamp: null,
+  summary: null,
+  target: { kind: "authorization", agentId: "main", requestId: "approve" },
 };
 
 function makeEntry(
@@ -85,13 +94,20 @@ describe("sidebar-topic-view-model", () => {
     ).toMatchObject({ bucket: "in_progress", pendingReason: null });
   });
 
-  it("reserves pending action for actionable states and topics awaiting their first prompt", () => {
+  it("reserves pending action for provider permissions, failures, and topics awaiting their first prompt (not authorization-only)", () => {
     expect(
       deriveTopicStatusClassification(
-        makeEntry("durable", { statusBucket: "running", blockers: [decision] }),
-        makeFacts({ pendingDurableCount: 2 }),
+        makeEntry("perm", { statusBucket: "running", blockers: [permissionBlocker] }),
+        makeFacts({ pendingDurableCount: 0 }),
       ),
     ).toMatchObject({ bucket: "pending_action", pendingReason: "approval" });
+
+    expect(
+      deriveTopicStatusClassification(
+        makeEntry("auth-only", { statusBucket: "done", blockers: [authorizationBlocker] }),
+        makeFacts({ pendingDurableCount: 2 }),
+      ),
+    ).toMatchObject({ bucket: "in_progress", pendingReason: null });
 
     expect(
       deriveTopicStatusClassification(
@@ -116,7 +132,7 @@ describe("sidebar-topic-view-model", () => {
 
     expect(
       deriveTopicStatusClassification(
-        makeEntry("read-blocker", { statusBucket: "done", blockers: [decision] }),
+        makeEntry("read-blocker", { statusBucket: "done", blockers: [permissionBlocker] }),
         makeFacts({ completedAt: new Date() }),
       ),
     ).toMatchObject({ bucket: "pending_action", pendingReason: "approval" });
@@ -129,11 +145,14 @@ describe("sidebar-topic-view-model", () => {
     ).toMatchObject({ bucket: "pending_action", pendingReason: "awaiting_first_prompt" });
   });
 
-  it("keeps a blocked legacy workspace visible in topic mode until its blocker clears", () => {
-    const blocked = makeEntry("legacy", { blockers: [decision] });
+  it("keeps a permission-blocked legacy workspace visible in topic mode while authorization-only stays out of needs_input", () => {
+    const blocked = makeEntry("legacy", { blockers: [permissionBlocker] });
+    const authOnly = makeEntry("legacy-auth", { blockers: [authorizationBlocker] });
     const facts = makeFacts({ isTopic: false, pendingDurableCount: 1 });
     expect(shouldShowInSidebarTopicMode(blocked, facts)).toBe(true);
     expect(resolveWorkspaceActionBucket(blocked, facts)).toBe("needs_input");
+    expect(shouldShowInSidebarTopicMode(authOnly, facts)).toBe(false);
+    expect(resolveWorkspaceActionBucket(authOnly, facts)).toBe("done");
     expect(shouldShowInSidebarTopicMode({ blockers: [] }, facts)).toBe(false);
   });
 
@@ -235,7 +254,7 @@ describe("sidebar-topic-view-model", () => {
     const unreadConclusion = makeEntry("t-unread", { statusBucket: "attention" });
     const needsApproval = makeEntry("t-approval", {
       statusBucket: "needs_input",
-      blockers: [decision],
+      blockers: [permissionBlocker],
     });
 
     const facts = new Map<string, TopicWorkspaceFacts>([
@@ -280,5 +299,39 @@ describe("sidebar-topic-view-model", () => {
       "t-unread",
     ]);
     expect(groups[2]?.rows.map((row) => row.workspaceId)).toEqual(["t-completed"]);
+  });
+
+  it("ignores leftover unread, working, and permission flags on closed child agents", () => {
+    const facts = buildWorkspaceTopicFacts({
+      workspace: {
+        id: "topic-ws",
+        status: "done",
+        topic: { summary: "Design", hideFromModel: false, revision: 1 },
+        createdAt: new Date("2026-11-25T07:00:00.000Z"),
+        lastUserMessageAt: new Date("2026-11-25T07:30:00.000Z"),
+      } as never,
+      workspaceAgents: [
+        {
+          archivedAt: null,
+          background: false,
+          status: "closed",
+          turn: { phase: "open", turnId: null, startedAt: null, cancellationRequestId: null },
+          backgroundWork: { count: 1, runningCount: 1 },
+          pendingSubagentInbox: { count: 1, items: [] },
+          pendingPermissions: [{ id: "stale-perm" }] as never,
+          requiresAttention: true,
+          attentionReason: "finished",
+          attentionTimestamp: new Date("2026-11-25T09:00:00.000Z"),
+          updatedAt: new Date("2026-11-25T09:00:00.000Z"),
+        },
+      ],
+      completedAtIso: "2026-11-25T08:00:00.000Z",
+      pendingDurableCount: 0,
+    });
+
+    expect(facts.hasActiveWorkspaceAgent).toBe(false);
+    expect(facts.hasUnreadWorkspaceAgent).toBe(false);
+    expect(facts.hasUnresolvedFailure).toBe(false);
+    expect(facts.completedAt).toEqual(new Date("2026-11-25T08:00:00.000Z"));
   });
 });

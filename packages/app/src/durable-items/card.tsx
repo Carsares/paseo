@@ -25,6 +25,7 @@ import { DurableItemEvidenceDetails } from "./evidence";
 import {
   durableItemKey,
   getDurableItemDecisionBlock,
+  isAuthorizationDurableItem,
   submitDurableItemDecision,
   type DurableItemDecision,
 } from "./model";
@@ -92,13 +93,11 @@ function EvidenceRow({
 
 function DecisionButton({
   decision,
-  isAcceptance,
   disabled,
   loading,
   onPress,
 }: {
   decision: DurableItemDecision;
-  isAcceptance: boolean;
   disabled: boolean;
   loading: boolean;
   onPress: (decision: DurableItemDecision) => void;
@@ -113,11 +112,7 @@ function DecisionButton({
       disabled={disabled}
       onPress={press}
     >
-      {t(
-        decision === "approve" && isAcceptance
-          ? "topicWorkbench.durableItems.accept"
-          : `topicWorkbench.durableItems.action.${decision}`,
-      )}
+      {t(`topicWorkbench.durableItems.action.${decision}`)}
     </Button>
   );
 }
@@ -130,7 +125,13 @@ export function DurableItemCard({
   serverId: string;
   item: WorkspaceDurableItem;
 }) {
-  const workspace = useWorkspaceDurableItems(serverId, item.workspaceId);
+  const workspace = useWorkspaceDurableItems(
+    serverId,
+    item.workspaceId,
+    true,
+    isAuthorizationDurableItem(item),
+  );
+  if (!isAuthorizationDurableItem(item)) return null;
   return <DurableItemCardContent serverId={serverId} snapshot={item} workspace={workspace} />;
 }
 
@@ -150,6 +151,7 @@ export function useAgentDurableReminders(
               item.workspaceId === workspaceId &&
               item.sourceAgentId === agentId &&
               item.status === "pending" &&
+              isAuthorizationDurableItem(item) &&
               item.revision > (revisions[durableItemKey({ serverId, ...item })] ?? -1),
           )
         : EMPTY_REMINDERS,
@@ -269,6 +271,15 @@ function DurableItemBody({
   return isReminder ? <ReminderBody>{body}</ReminderBody> : body;
 }
 
+function getTerminalDurableLabel(
+  item: WorkspaceDurableItem,
+  t: (key: string) => string,
+): string | null {
+  if (item.status === "decided") return t(`topicWorkbench.durableItems.result.${item.decision}`);
+  if (item.status === "expired") return t("topicWorkbench.durableItems.expired");
+  return null;
+}
+
 function DurableItemCardContent({
   serverId,
   snapshot,
@@ -372,10 +383,9 @@ function DurableItemCardContent({
     }
   });
 
-  let terminalLabel: string | null = null;
-  if (item.status === "decided")
-    terminalLabel = t(`topicWorkbench.durableItems.result.${item.decision}`);
-  if (item.status === "expired") terminalLabel = t("topicWorkbench.durableItems.expired");
+  if (!isAuthorizationDurableItem(item)) return null;
+
+  const terminalLabel = getTerminalDurableLabel(item, t);
 
   return (
     <View style={[styles.card, dismissible && styles.reminderCard]} testID="durable-item-card">
@@ -419,7 +429,6 @@ function DurableItemCardContent({
               <DecisionButton
                 key={decision}
                 decision={decision}
-                isAcceptance={item.kind === "acceptance"}
                 loading={submitting === decision}
                 disabled={submitting !== null || Boolean(blockFor(decision))}
                 onPress={decide}

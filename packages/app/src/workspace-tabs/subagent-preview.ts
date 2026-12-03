@@ -6,11 +6,7 @@ import {
 import { hasAgentBurstDraft } from "@/composer/burst/model";
 import { getWorkspacePanelAttributes } from "@/panels/panel-instance-attributes";
 import { buildDraftStoreKey } from "@/stores/draft-keys";
-import {
-  buildDecisionRecoveryScope,
-  useDecisionRecoveryStore,
-  useDraftStore,
-} from "@/stores/draft-store";
+import { useDraftStore } from "@/stores/draft-store";
 import {
   selectAgentTurnPresentation,
   useSessionStore,
@@ -28,17 +24,44 @@ export interface WorkspaceSubagentTab extends WorkspaceTab {
 }
 
 export function areSubagentDraftStoresHydrated(): boolean {
-  return useDraftStore.persist.hasHydrated() && useDecisionRecoveryStore.persist.hasHydrated();
+  return useDraftStore.persist.hasHydrated();
 }
 
 export function subscribeToSubagentDraftHydration(listener: () => void): () => void {
   const unsubscribe = [
     useDraftStore.persist.onHydrate(listener),
     useDraftStore.persist.onFinishHydration(listener),
-    useDecisionRecoveryStore.persist.onHydrate(listener),
-    useDecisionRecoveryStore.persist.onFinishHydration(listener),
   ];
   return () => unsubscribe.forEach((dispose) => dispose());
+}
+
+function parseTopicDraftDecisionFlag(key: string): boolean {
+  if (!key.startsWith("topic:")) return false;
+  const body = key.slice("topic:".length);
+  const parseDecisionTuple = (json: string): boolean | null => {
+    try {
+      const parsed: unknown = JSON.parse(json);
+      if (Array.isArray(parsed) && parsed.length >= 5 && typeof parsed[4] === "boolean") {
+        return parsed[4];
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+  const direct = parseDecisionTuple(body);
+  if (direct !== null) return direct;
+  for (const marker of ["]:recovery:", "]:recipient:"]) {
+    for (let index = body.indexOf(marker); index !== -1; index = body.indexOf(marker, index + 1)) {
+      const parsed = parseDecisionTuple(body.slice(0, index + 1));
+      if (parsed !== null) return parsed;
+    }
+  }
+  return false;
+}
+
+export function isRetiredDecisionDraftKey(key: string): boolean {
+  return key.startsWith("decision:") || parseTopicDraftDecisionFlag(key);
 }
 
 function hasPendingAgentWork(session: SessionState, agent: Agent): boolean {
@@ -84,16 +107,11 @@ function hasNoSubagentDraft(
 ): boolean {
   if (!areSubagentDraftStoresHydrated()) return false;
   if (hasAgentBurstDraft({ serverId, workspaceId, agentId })) return false;
-  if (
-    useDecisionRecoveryStore.getState().byScope[
-      buildDecisionRecoveryScope(serverId, workspaceId, agentId)
-    ]?.length
-  )
-    return false;
 
   const draftKey = buildDraftStoreKey({ serverId, agentId });
   const topicPrefix = `topic:${JSON.stringify([serverId, workspaceId, agentId]).slice(0, -1)},`;
-  const matchesDraft = (key: string) => key === draftKey || key.startsWith(topicPrefix);
+  const matchesDraft = (key: string) =>
+    !isRetiredDecisionDraftKey(key) && (key === draftKey || key.startsWith(topicPrefix));
   if (
     Object.entries(useDraftStore.getState().drafts).some(
       ([key, draft]) => matchesDraft(key) && draft.lifecycle === "active",

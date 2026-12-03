@@ -96,7 +96,11 @@ describe("orchestration playbook contracts", () => {
   test("renders concise Main Control guidance for progress summary and playbooks", () => {
     const guidance = buildMainControlPlaybookGuidance().join("\n");
     expect(guidance).toContain("call get_workspace_situation once");
-    expect(guidance).toContain("call dispatch_topic_decision separately");
+    expect(guidance).toContain("Only after the user explicitly replies, use send_agent_prompt");
+    expect(guidance).toContain("Never approve on the user's behalf.");
+    expect(guidance).toContain(
+      "Leave system authorization items and provider permission requests to the user.",
+    );
     expect(guidance).toContain("continue that lead via send_agent_prompt");
     expect(guidance).toContain('"batch_implement"');
     expect(guidance).toContain('"cr_fix_loop"');

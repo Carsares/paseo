@@ -48,22 +48,12 @@ function openTopic(input: {
 
 function openDurable({ serverId, item }: HostedDurableItem) {
   clearCommandCenterFocusRestoreElement();
-  const { workspaceId, topicKey, taskId, rootMessageId } = item;
-  const mainAgentId = readWorkspace(serverId, workspaceId)?.topic?.mainAgentId;
-  const key = topicKey ?? (taskId ? `task:${taskId}` : undefined);
-  if (mainAgentId && key) {
-    openTopic({
-      serverId,
-      workspaceId,
-      agentId: mainAgentId,
-      topicKey: key,
-      taskId,
-      rootMessageId,
-      attention: { kind: "durable_item", requestId: item.requestId },
-    });
-  } else {
-    navigateToAgent({ serverId, workspaceId, agentId: item.sourceAgentId, asTab: true });
-  }
+  navigateToAgent({
+    serverId,
+    workspaceId: item.workspaceId,
+    agentId: item.sourceAgentId,
+    asTab: true,
+  });
 }
 
 function openTodo({ serverId, item }: HostedWorkspaceTodoItem) {

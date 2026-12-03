@@ -502,6 +502,10 @@ export interface SessionState {
 
   // Hydration status
   hasHydratedAgents: boolean;
+  agentDirectoryConfirmedSource?: {
+    clientGeneration: number;
+    connectionEpoch: number;
+  } | null;
   hasHydratedWorkspaces: boolean;
   hasWorkspaceDirectorySnapshot: boolean;
 
@@ -733,6 +737,10 @@ interface SessionStoreActions {
   ) => void;
   // Hydration
   setHasHydratedAgents: (serverId: string, hydrated: boolean) => void;
+  setAgentDirectoryConfirmedSource: (
+    serverId: string,
+    source: { clientGeneration: number; connectionEpoch: number } | null,
+  ) => void;
   setHasHydratedWorkspaces: (serverId: string, hydrated: boolean) => void;
   setHasWorkspaceDirectorySnapshot: (serverId: string, available: boolean) => void;
 
@@ -757,6 +765,7 @@ function createInitialSessionState(
     viewedTimelineSync: null,
     serverInfo: null,
     hasHydratedAgents: false,
+    agentDirectoryConfirmedSource: null,
     hasHydratedWorkspaces: false,
     hasWorkspaceDirectorySnapshot: false,
     isPlayingAudio: false,
@@ -934,6 +943,7 @@ export const useSessionStore = create<SessionStore>()(
                 ...session,
                 client,
                 clientGeneration,
+                agentDirectoryConfirmedSource: null,
               },
             },
           };
@@ -1973,6 +1983,30 @@ export const useSessionStore = create<SessionStore>()(
             sessions: {
               ...prev.sessions,
               [serverId]: { ...session, hasHydratedAgents: hydrated },
+            },
+          };
+        });
+      },
+
+      setAgentDirectoryConfirmedSource: (serverId, source) => {
+        set((prev) => {
+          const session = prev.sessions[serverId];
+          if (!session) return prev;
+          const previous = session.agentDirectoryConfirmedSource ?? null;
+          if (
+            previous === source ||
+            (previous !== null &&
+              source !== null &&
+              previous.clientGeneration === source.clientGeneration &&
+              previous.connectionEpoch === source.connectionEpoch)
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            sessions: {
+              ...prev.sessions,
+              [serverId]: { ...session, agentDirectoryConfirmedSource: source },
             },
           };
         });

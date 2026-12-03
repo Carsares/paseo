@@ -421,6 +421,7 @@ type ParentDispatchSlot = ExplicitParentDispatch & {
 };
 
 const directHumanPrompt = Symbol("directHumanPrompt");
+const verifiedParentReport = Symbol("verifiedParentReport");
 const topicFollowup = Symbol("topicFollowup");
 const topicControlRun = Symbol("topicControlRun");
 const permissionReportContinuation = Symbol("permissionReportContinuation");
@@ -536,6 +537,7 @@ function attachTurnTopicAttributionToEvent(
 type ForegroundRunMetadata = AgentRunOptions & {
   assertIdleMainControl?: () => void;
   [directHumanPrompt]?: true;
+  [verifiedParentReport]?: true;
   [topicFollowup]?: TopicTaskScope;
   [topicControlRun]?: {
     scope: TurnBinding["scope"];
@@ -589,6 +591,12 @@ export function delayedLimitRecoveryRunOptions(scope: TopicTaskScope): AgentRunO
 /** Set at verified human ingress, before the manager admits the prompt. */
 export function directHumanPromptRunOptions(options?: AgentRunOptions): AgentRunOptions {
   const marked: ForegroundRunMetadata = { ...options, [directHumanPrompt]: true };
+  return marked;
+}
+
+/** Set by daemon delivery for a batch containing an authenticated explicit parent report. */
+export function verifiedParentReportRunOptions(options: AgentRunOptions): AgentRunOptions {
+  const marked: ForegroundRunMetadata = { ...options, [verifiedParentReport]: true };
   return marked;
 }
 
@@ -11478,8 +11486,15 @@ export class AgentManager {
     return !agent.internal && isMainControlAgentLabels(agent.labels);
   }
 
-  private isAutopilotCandidate(agent: ActiveManagedAgent, options?: AgentRunOptions): boolean {
-    return this.isAutopilotCandidateRecord(agent) && !options?.turnAuthorization;
+  private isAutopilotCandidate(
+    agent: ActiveManagedAgent,
+    options?: ForegroundRunMetadata,
+  ): boolean {
+    return (
+      this.isAutopilotCandidateRecord(agent) &&
+      !options?.turnAuthorization &&
+      !options?.[verifiedParentReport]
+    );
   }
 
   private autopilotTurnScope({

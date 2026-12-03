@@ -1,6 +1,5 @@
-import type { WorkspaceDurableItem, WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
+import type { WorkspaceDurableItem } from "@getpaseo/protocol/messages";
 import type { QueryClient } from "@tanstack/react-query";
-import { workspaceTasksQueryKey } from "@/composer/workspace-task-ledger/query";
 import { durableItemsQueryKey } from "@/durable-items/queries";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import type { WorkspaceNavigationOwner } from "@/stores/navigation-active-workspace-store";
@@ -66,14 +65,8 @@ export function captureWorkspaceBlockerCheck(
       agentLabel: () => undefined,
       permissions,
       durableItems:
-        kind === "decision"
+        kind === "authorization"
           ? cache.getQueryData<WorkspaceDurableItem[]>(durableItemsQueryKey(serverId))
-          : undefined,
-      tasks:
-        kind === "task"
-          ? cache.getQueryData<WorkspaceTaskSummary[]>(
-              workspaceTasksQueryKey(serverId, workspaceId, clientGeneration, connectionEpoch),
-            )
           : undefined,
     });
     return current.some((item) => item.id === blocker.id && JSON.stringify(item.target) === target);

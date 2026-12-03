@@ -21,8 +21,6 @@ import { createQuoteAttachment, type QuoteComposerAttachment } from "@/attachmen
 import { QuoteTopicProvider, type ComposerQuote } from "@/assistant-selection-copy/composer-quote";
 import {
   classifyTopicCardReplies,
-  isNonCurrentTaskDecision,
-  selectTopicDecisionPrompts,
   type RequiredReportReply,
   type TopicRetryCandidate,
 } from "./model";
@@ -65,7 +63,6 @@ import { StatusBadge, type StatusBadgeVariant } from "@/components/ui/status-bad
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { isNative } from "@/constants/platform";
 import {
-  buildDurableDecisionKey,
   buildTopicDisclosureKey,
   buildTopicReplyDraftKey,
   useTopicStreamViewStore,
@@ -78,12 +75,6 @@ import { extractSubagentPreviewText } from "../reply-quote";
 import { HoverEnvelope } from "./hover-envelope";
 import type { TopicLifecycleStatus, TopicRedirectTarget, TopicReplyItem, TopicUnit } from "./model";
 import { TopicConflictBanner } from "./topic-conflict-banner";
-import {
-  TopicDecisionSlot,
-  TopicDecisionResume,
-  type TopicDecisionSubmitInput,
-  type TopicDecisionSubmitResult,
-} from "./topic-decision-slot";
 import { TopicInlineComposer } from "./topic-inline-composer";
 import {
   isTopicComposerDraftSubmitting,
@@ -645,20 +636,9 @@ export interface TopicThreadCardProps {
   isReplying?: boolean;
   streamingConclusionId?: string;
   isFlushingInbox?: boolean;
-  supportsButlerV1?: boolean;
-  durableItemsOnline?: boolean;
-  durableItemsConfirmed?: boolean;
-  onRefreshDurableItems?: () => void;
   onOpenTimeline?: (topic: TopicUnit) => void;
   onJumpToPeerTopic?: (peerTaskId: string) => void;
   onJumpToTopic?: (target: TopicRedirectTarget) => void;
-  onSubmitTopicDecision?: (input: TopicDecisionSubmitInput) => Promise<TopicDecisionSubmitResult>;
-  onResumeTopicDecision?: (topicKey: string) => void;
-  onActivateCompactDecision?: (
-    topic: TopicUnit,
-    question: string,
-    blockingQuestionGeneration?: string,
-  ) => void;
   readEpoch?: string | null;
   onAutoMarkRead: (input: {
     topicKey: string;
@@ -701,91 +681,6 @@ export interface TopicThreadCardProps {
   onToggleTodoStatus?: (todo: WorkspaceTodoItem, topic: TopicUnit) => void;
   onEditTodo?: (todo: WorkspaceTodoItem, topic: TopicUnit) => void;
 }
-
-export function selectDecisionPrompts(
-  topic: TopicUnit,
-  controlEnabled: boolean,
-  control?: TopicControlView,
-) {
-  return selectTopicDecisionPrompts(topic, controlEnabled, control);
-}
-
-const TopicCardDecision = memo(function TopicCardDecision({
-  agentKey,
-  serverId,
-  workspaceId,
-  topic,
-  controlEnabled = false,
-  mayWrite,
-  control,
-  supportsButlerV1 = false,
-  durableItemsOnline = true,
-  durableItemsConfirmed,
-  onRefreshDurableItems,
-  onSubmitTopicDecision,
-  onResumeTopicDecision,
-  onActivateCompactDecision,
-}: Pick<
-  TopicThreadCardProps,
-  | "agentKey"
-  | "serverId"
-  | "workspaceId"
-  | "topic"
-  | "controlEnabled"
-  | "control"
-  | "supportsButlerV1"
-  | "durableItemsOnline"
-  | "durableItemsConfirmed"
-  | "onRefreshDurableItems"
-  | "onSubmitTopicDecision"
-  | "onResumeTopicDecision"
-  | "onActivateCompactDecision"
-> & { mayWrite: boolean }) {
-  const { t } = useTranslation();
-  const decisionKey = buildDurableDecisionKey(serverId, workspaceId, agentKey, topic.topicKey);
-  const decisionIntent = useTopicStreamViewStore(
-    (state) => state.durableDecisionIntents[decisionKey],
-  );
-  const { prompts, unconfirmedAcceptance } = selectDecisionPrompts(topic, controlEnabled, control);
-  return (
-    <>
-      {mayWrite && supportsButlerV1 && decisionIntent && onResumeTopicDecision ? (
-        <TopicDecisionResume
-          intent={decisionIntent}
-          online={durableItemsOnline}
-          onResume={onResumeTopicDecision}
-        />
-      ) : null}
-      {unconfirmedAcceptance ? (
-        <Text style={styles.retryLabel} testID={`topic-acceptance-unconfirmed-${topic.topicKey}`}>
-          {t("topicWorkbench.control.acceptanceUnconfirmed")}
-        </Text>
-      ) : null}
-      {prompts.map((prompt) => {
-        const nonCurrentTaskDecision =
-          prompt.kind === "durable_item" && isNonCurrentTaskDecision(prompt.item, topic.task);
-        return (
-          <TopicDecisionSlot
-            key={prompt.kind === "durable_item" ? `durable:${prompt.item.requestId}` : "blocking"}
-            agentKey={agentKey}
-            serverId={serverId}
-            workspaceId={workspaceId}
-            topic={topic}
-            prompt={prompt}
-            readOnly={!mayWrite || nonCurrentTaskDecision}
-            supportsButlerV1={supportsButlerV1}
-            durableItemsOnline={durableItemsOnline}
-            durableItemsConfirmed={durableItemsConfirmed}
-            hasPendingDurableDecision={supportsButlerV1 && Boolean(decisionIntent)}
-            onRefreshDurableItems={onRefreshDurableItems}
-            onSubmitDecision={nonCurrentTaskDecision ? undefined : onSubmitTopicDecision}
-            onActivateCompactDecision={onActivateCompactDecision}
-          />
-        );
-      })}
-    </>
-  );
-});
 
 function RetryUploadBar({
   names,
@@ -1622,15 +1517,8 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
   isReplying = false,
   streamingConclusionId,
   isFlushingInbox = false,
-  supportsButlerV1,
-  durableItemsOnline,
-  durableItemsConfirmed,
-  onRefreshDurableItems,
   onOpenTimeline,
   onJumpToPeerTopic,
-  onSubmitTopicDecision,
-  onResumeTopicDecision,
-  onActivateCompactDecision,
   readEpoch,
   onAutoMarkRead,
   onMarkTopicMode,
@@ -2154,23 +2042,6 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
             isFlushingInbox={isFlushingInbox}
             onToggleTodoStatus={onToggleTodoStatus ? handleToggleTodoStatus : undefined}
             onEditTodo={onEditTodo ? handleEditTodo : undefined}
-          />
-
-          <TopicCardDecision
-            agentKey={agentKey}
-            serverId={serverId}
-            workspaceId={workspaceId}
-            topic={topic}
-            controlEnabled={controlEnabled}
-            control={control}
-            mayWrite={mayControl}
-            supportsButlerV1={supportsButlerV1}
-            durableItemsOnline={durableItemsOnline}
-            durableItemsConfirmed={durableItemsConfirmed}
-            onRefreshDurableItems={onRefreshDurableItems}
-            onSubmitTopicDecision={onSubmitTopicDecision}
-            onResumeTopicDecision={onResumeTopicDecision}
-            onActivateCompactDecision={onActivateCompactDecision}
           />
 
           <TopicCardControlFooter

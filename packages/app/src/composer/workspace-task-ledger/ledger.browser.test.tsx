@@ -121,17 +121,24 @@ describe("workspace task ledger", () => {
     );
   });
 
-  it("opens the exact ledger entry without a composer or a Main Session", async () => {
+  it("opens the exact ledger entry without a composer or a Main Session and suppresses retired blocking questions", async () => {
     const render = mount();
     hosts.capabilities.add("host");
     const listWorkspaceTasks = vi.fn(async () => [
       task("Review release candidates"),
-      { ...task("Review release"), blockingQuestion: "Ship the patch?" },
+      {
+        ...task("Review release"),
+        blockingQuestion: "Ship the patch?",
+        handoffSummary: "Release artifacts built",
+      },
     ]);
     hosts.clients.set("host", { listWorkspaceTasks });
 
     await render("host", "workspace", true, "Review release");
-    await expect.element(page.getByText("Ship the patch?", { exact: false })).toBeVisible();
+    await expect.element(page.getByText("Release artifacts built")).toBeVisible();
+    await expect
+      .element(page.getByText("Ship the patch?", { exact: false }))
+      .not.toBeInTheDocument();
     await expect.element(page.getByText("Review release candidates")).not.toBeInTheDocument();
     expect(listWorkspaceTasks).toHaveBeenCalledExactlyOnceWith("workspace");
   });
@@ -233,7 +240,7 @@ describe("workspace task ledger", () => {
     await trigger().click();
     const panel = page.getByTestId("workspace-task-ledger-panel");
     await expect
-      .element(panel.getByText("Awaiting decision · T2 · Bound subagent sessions: 2"))
+      .element(panel.getByText("In progress · T2 · Bound subagent sessions: 2"))
       .toBeVisible();
     await expect.element(panel.getByText("Recent progress: Completion reported")).toBeVisible();
     await expect.element(panel.getByText("Recent progress: Status updated")).toBeVisible();
@@ -280,10 +287,12 @@ describe("workspace task ledger", () => {
     await expect.element(page.getByText("无法加载工作区任务")).toBeVisible();
     await page.getByRole("menuitem", { name: "重试" }).click();
     await expect.element(page.getByText("联调任务")).toBeVisible();
-    await expect.element(page.getByText("待决定 · T2 · 已绑定子会话：1")).toBeVisible();
+    await expect.element(page.getByText("进行中 · T2 · 已绑定子会话：1")).toBeVisible();
     await expect.element(page.getByText("近期进度：已报告受阻")).toBeVisible();
     await expect.element(page.getByText("验证：受阻")).toBeVisible();
-    await expect.element(page.getByText("待决定：在哪个环境验证？")).toBeVisible();
+    await expect
+      .element(page.getByText("在哪个环境验证？", { exact: false }))
+      .not.toBeInTheDocument();
     await expect.element(page.getByText("接口已就绪")).toBeVisible();
     expect(listWorkspaceTasks).toHaveBeenCalledTimes(2);
   });

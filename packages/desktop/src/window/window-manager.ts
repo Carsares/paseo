@@ -25,6 +25,40 @@ export function readBadgeCount(input: unknown): number {
   return input;
 }
 
+interface BadgeSource {
+  once(event: "destroyed", listener: () => void): unknown;
+  on(event: "render-process-gone", listener: () => void): unknown;
+}
+
+export function createWindowBadgeTracker(publish: (count: number) => void) {
+  const reports = new Map<BadgeSource, number | readonly string[]>();
+  const observed = new WeakSet<BadgeSource>();
+
+  function publishCount() {
+    const workspaces = new Set<string>();
+    let legacyCount = 0;
+    for (const report of reports.values()) {
+      if (typeof report === "number") legacyCount = Math.max(legacyCount, report);
+      else for (const workspace of report) workspaces.add(workspace);
+    }
+    // Older renderers only send a number, so their overlap with other windows is unknown.
+    publish(Math.max(legacyCount, workspaces.size));
+  }
+
+  return (source: BadgeSource, report: number | readonly string[]) => {
+    if (!observed.has(source)) {
+      observed.add(source);
+      const clear = () => {
+        if (reports.delete(source)) publishCount();
+      };
+      source.once("destroyed", clear);
+      source.on("render-process-gone", clear);
+    }
+    reports.set(source, report);
+    publishCount();
+  };
+}
+
 export type WindowTheme = "light" | "dark";
 export interface WindowChromeUpdate {
   backgroundColor?: string;
@@ -178,19 +212,23 @@ export function registerWindowManager(input: { mode: DesktopWindowChromeMode }):
     BrowserWindow.fromWebContents(event.sender)?.setFullScreen(fullscreen);
   });
 
-  ipcMain.handle("paseo:window:setBadgeCount", (_event, count?: unknown) => {
-    if (process.platform === "darwin" || process.platform === "linux") {
-      const badgeCount = readBadgeCount(count);
-      try {
-        app.setBadgeCount(badgeCount);
-      } catch (error) {
-        console.warn("[window-manager] Failed to update badge count", {
-          count,
-          badgeCount,
-          error,
-        });
-      }
+  const supportsBadge = process.platform === "darwin" || process.platform === "linux";
+  const updateWindowBadge = createWindowBadgeTracker((badgeCount) => {
+    try {
+      app.setBadgeCount(badgeCount);
+    } catch (error) {
+      console.warn("[window-manager] Failed to update badge count", { badgeCount, error });
     }
+  });
+  ipcMain.handle("paseo:window:setBadgeCount", (event, count?: unknown) => {
+    if (!supportsBadge || !BrowserWindow.fromWebContents(event.sender)) return;
+    updateWindowBadge(event.sender, readBadgeCount(count));
+  });
+  ipcMain.handle("paseo:window:setBadgeWorkspaceKeys", (event, keys: unknown) => {
+    if (!supportsBadge || !BrowserWindow.fromWebContents(event.sender)) return;
+    if (!Array.isArray(keys) || !keys.every((key) => typeof key === "string" && key.length > 0))
+      return;
+    updateWindowBadge(event.sender, keys);
   });
 
   ipcMain.handle("paseo:window:updateChrome", (event, update?: unknown) => {

@@ -101,6 +101,12 @@ type CreateTaskDecision = Pick<
   task: Pick<WorkspaceTask, "taskId" | "createdAt" | "updatedAt" | "decisionRef">;
 };
 
+export class RetiredDurableItemError extends Error {
+  constructor() {
+    super("Workspace decisions and acceptances have been retired.");
+  }
+}
+
 export class DurableItemConflictError extends Error {
   constructor(readonly item: WorkspaceDurableItem) {
     super("This item has changed. Refresh it before deciding.");
@@ -197,7 +203,12 @@ function findItem(data: StoreFile, key: ItemKey) {
   );
 }
 
-function requireHumanDecisionTarget(entry: StoredItem | undefined): asserts entry is StoredItem {
+function requireHumanDecisionTarget(
+  entry: StoredItem | undefined,
+  authorizationOnly?: boolean,
+): asserts entry is StoredItem {
+  if (authorizationOnly && entry && entry.item.kind !== "authorization")
+    throw new RetiredDurableItemError();
   if (!entry || entry.item.source?.protection === "internal")
     throw new Error("Durable item does not exist in this workspace.");
 }
@@ -436,8 +447,6 @@ export class DurableItemStore {
   ): Promise<{ items: WorkspaceDurableItem[]; nextCursor: string | null }> {
     this.assertLocalHost(input.serverId);
     const { workspaceId, statusFilter, cursor, limit = 50 } = ListInputSchema.parse(input);
-    await this.reconcileTaskClosures(workspaceId);
-    await this.reconcileAcceptanceReplacements(workspaceId);
     const data = await this.read();
     let start = 0;
     if (cursor !== undefined) {
@@ -456,6 +465,7 @@ export class DurableItemStore {
     const workspaces = new Map<string, PersistedWorkspaceRecord | null>();
     for (const { item } of data.items.slice(start)) {
       if (
+        (item.status === "pending" && item.kind !== "authorization") ||
         item.source?.protection === "internal" ||
         (workspaceId && item.workspaceId !== workspaceId) ||
         (statusFilter && item.status !== statusFilter)
@@ -591,7 +601,7 @@ export class DurableItemStore {
         (item) =>
           item.workspaceId === input.workspaceId &&
           item.status === "pending" &&
-          item.source?.protection !== "internal",
+          item.kind === "authorization",
       );
   }
 
@@ -659,6 +669,7 @@ export class DurableItemStore {
     assertCurrent?: () => void,
     options?: {
       deferNotification?: boolean;
+      authorizationOnly?: boolean;
       taskCompletion?: {
         task: WorkspaceTask;
         commitTask: (complete: boolean, item: WorkspaceDurableItem) => Promise<void>;
@@ -686,7 +697,7 @@ export class DurableItemStore {
           workspaceId: decision.workspaceId,
           requestId: decision.durableItemRequestId,
         });
-        requireHumanDecisionTarget(entry);
+        requireHumanDecisionTarget(entry, options?.authorizationOnly);
         const { item } = entry;
         if (decision.topicDecisionOperationId && item.kind === "authorization")
           throw new Error("System authorizations cannot be decided through a topic.");
@@ -707,16 +718,7 @@ export class DurableItemStore {
           if (options?.deferNotification) notifyAfterCommit(entry.item);
           return entry.item;
         }
-        if (decision.decision === "approve") {
-          if (item.kind === "acceptance" && item.evidence.length === 0)
-            throw new DurableItemEvidenceError();
-          for (const expected of item.evidence) {
-            const current = await captureDurableItemEvidence(workspace.cwd, expected);
-            if (!isDeepStrictEqual(expected, current)) throw new DurableItemEvidenceError();
-          }
-          const latest = await this.requireWorkspace(item.workspaceId);
-          if (latest.cwd !== workspace.cwd) throw new DurableItemEvidenceError();
-        }
+        if (decision.decision === "approve") await this.assertApprovalEvidence(item, workspace.cwd);
         assertCurrent?.();
         entry.item = {
           ...item,
@@ -747,8 +749,24 @@ export class DurableItemStore {
     return result;
   }
 
+  private async assertApprovalEvidence(item: WorkspaceDurableItem, cwd: string) {
+    if (item.kind === "acceptance" && item.evidence.length === 0)
+      throw new DurableItemEvidenceError();
+    for (const expected of item.evidence) {
+      const current = await captureDurableItemEvidence(cwd, expected);
+      if (!isDeepStrictEqual(expected, current)) throw new DurableItemEvidenceError();
+    }
+    const latest = await this.requireWorkspace(item.workspaceId);
+    if (latest.cwd !== cwd) throw new DurableItemEvidenceError();
+  }
+
   async dismiss(
-    input: ItemKey & { serverId: string; expectedRevision: number; bulk?: boolean },
+    input: ItemKey & {
+      serverId: string;
+      expectedRevision: number;
+      bulk?: boolean;
+      retireBusinessItems?: boolean;
+    },
     assertCurrent?: () => void,
   ): Promise<WorkspaceDurableItem> {
     this.assertLocalHost(input.serverId);
@@ -772,6 +790,7 @@ export class DurableItemStore {
             "ineligible",
             "Authorization items cannot be dismissed.",
           );
+        if (input.retireBusinessItems) throw new RetiredDurableItemError();
         if (item.revision !== input.expectedRevision || item.status !== "pending")
           throw new DurableItemConflictError(item);
         if (item.source?.protection === "human")

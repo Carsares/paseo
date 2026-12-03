@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { promises as fs } from "node:fs";
 import { cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
@@ -35,11 +35,10 @@ import {
   TASK_ID_LABEL,
   TOPIC_ROOT_MESSAGE_ID_LABEL,
 } from "./agent/hierarchy-policy.js";
-import { autopilotGateId, classifyAutopilotBlocker } from "./agent/main-control-autopilot.js";
+import { autopilotGateId } from "./agent/main-control-autopilot.js";
 import { mapClaudeRunningToolCall } from "./agent/providers/claude/tool-call-mapper.js";
 import { WorkspaceTaskLedgerStore } from "./agent/task-ledger/index.js";
 import { parentReportDispatchSchema } from "./agent/tools/topic-delegation.js";
-import * as durableEvidence from "./durable-items/evidence.js";
 import { openDurableItemStore } from "./durable-items/requests.js";
 import { resetInMemoryPeerDispatchStateForTest } from "./agent/agent-messages/envelope.js";
 import { AgentRequestOutcomeUnknownError, MessageReceipts } from "./message-receipts/index.js";
@@ -331,65 +330,128 @@ test.for(["disconnect", "revoke and restore"] as const)(
 );
 
 test(
-  "rejects an old blocking question version over WebSocket without starting Main Control",
+  "retires old decision requests without touching history or system authorization",
   async (context) => {
     const start = vi.fn();
     const daemon = await startDaemon(context, {
       agentClients: createTestAgentClients({ onStartTurn: start }),
     });
-    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
-      [CLIENT_CAPS.workspaceButlerV1]: true,
-    });
+    const { socket } = await daemon.connect(LEGACY_CLIENT);
     const topic = await createWorkspace(
       socket,
       directoryWorkspace(daemon, {
-        title: "Blocking question",
-        topic: { summary: "Blocking question" },
+        title: "Legacy decisions",
+        topic: { summary: "Legacy decisions" },
         mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
       }),
     );
-    const mainAgentId = topic.mainAgent?.id;
-    if (!mainAgentId) throw new Error("Expected a Main Control agent");
+    const mainAgentId = topic.mainAgent!.id;
     const workspaceId = topic.workspace.id;
     const taskId = "blocked-task";
-    const blockingQuestion = "Which day?";
+    const topicKey = `task:${taskId}`;
     const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
-    const first = await ledger.upsert(workspaceId, {
-      taskId,
-      title: "Pick a date",
-      status: "awaiting_decision",
-      blockingQuestion,
+    const task = await ledger.upsert(workspaceId, { taskId, title: "Pick a date" });
+    const generation = randomUUID();
+    const ledgerPath = join(daemon.paseoHome, "tasks", `${workspaceId}.json`);
+    const history = [
+      {
+        ...task,
+        status: "awaiting_decision",
+        blockingQuestion: "Which day?",
+        blockingQuestionGeneration: generation,
+      },
+    ];
+    await writeFile(ledgerPath, JSON.stringify(history));
+    const serverId = daemon.daemon.getServerId();
+    const store = openDurableItemStore({
+      paseoHome: daemon.paseoHome,
+      serverId,
+      workspaceRegistry: new FileBackedWorkspaceRegistry(
+        join(daemon.paseoHome, "projects", "workspaces.json"),
+        createTestLogger(),
+      ),
+      agentStorage: daemon.daemon.agentStorage,
     });
-    await ledger.syncFromTurnOutcome(workspaceId, taskId, { blockingQuestion });
-    const [current] = await ledger.list(workspaceId);
-    expect(current?.decisionRef?.requestId).toEqual(expect.any(String));
-    expect(current?.blockingQuestionGeneration).not.toBe(first.blockingQuestionGeneration);
-    const result = await request(
+    const createItem = (kind: "authorization" | "decision" | "acceptance") =>
+      store.create({
+        serverId,
+        workspaceId,
+        requestId: kind,
+        sourceAgentId: mainAgentId,
+        sourceTurnId: "historical",
+        title: kind,
+        kind,
+        evidence: [],
+        topicKey,
+        taskId,
+      });
+    const [businessDecision, acceptance, authorization] = await Promise.all([
+      createItem("decision"),
+      createItem("acceptance"),
+      createItem("authorization"),
+    ]);
+    const { payload: pending } = await request(
+      socket,
+      { type: "workspace.durable_item.list.request", workspaceId, statusFilter: "pending" },
+      "workspace.durable_item.list.response",
+    );
+    expect(pending.items.map((item) => item.requestId)).toEqual([authorization.requestId]);
+
+    const { payload: retired } = await request(
       socket,
       {
         type: "workspace.topic.decide.request",
         workspaceId,
         mainAgentId,
-        topicKey: `task:${taskId}`,
+        topicKey,
         taskId,
         resolutionKind: "task_blocking_question",
-        expectedBlockingQuestionGeneration: first.blockingQuestionGeneration,
+        expectedBlockingQuestionGeneration: generation,
         clientMessageId: randomUUID(),
         note: "Friday",
       },
       "workspace.topic.decide.response",
     );
-    expect(result.payload).toMatchObject({
+    expect(retired).toMatchObject({
       accepted: false,
-      errorCode: "stale_blocking_question",
-      task: {
-        blockingQuestion,
-        blockingQuestionGeneration: current?.blockingQuestionGeneration,
-      },
-      routedTo: "none",
+      error: expect.stringContaining("retired"),
+      task: null,
       entry: null,
     });
-    expect(await ledger.list(workspaceId)).toEqual([current]);
+    for (const item of [businessDecision, acceptance, authorization]) {
+      const { payload } = await request(
+        socket,
+        {
+          type: "workspace.durable_item.decide.request",
+          workspaceId,
+          durableItemRequestId: item.requestId,
+          expectedRevision: item.revision,
+          decision: "approve",
+        },
+        "workspace.durable_item.decide.response",
+      );
+      if (item.kind === "authorization") {
+        expect(payload).toMatchObject({ error: null, item: { status: "decided" } });
+      } else {
+        expect(payload).toMatchObject({ error: expect.stringContaining("retired"), item: null });
+        const { payload: dismiss } = await request(
+          socket,
+          {
+            type: "workspace.durable_item.dismiss.request",
+            workspaceId,
+            durableItemRequestId: item.requestId,
+            expectedRevision: item.revision,
+          },
+          "workspace.durable_item.dismiss.response",
+        );
+        expect(dismiss).toMatchObject({ error: expect.stringContaining("retired"), item: null });
+        await expect(
+          store.get({ serverId, workspaceId, requestId: item.requestId }),
+        ).resolves.toEqual(item);
+      }
+    }
+    await expect(ledger.list(workspaceId)).resolves.toEqual([{ ...task, status: "in_progress" }]);
+    expect(JSON.parse(await readFile(ledgerPath, "utf8"))).toEqual(history);
     expect(await new TopicThreadStore(daemon.paseoHome).list({ workspaceId, mainAgentId })).toEqual(
       [],
     );
@@ -1689,11 +1751,9 @@ test(
 
     const taskId = "direct-topic-decision";
     const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
-    const observedTask = await ledger.upsert(workspaceId, {
+    await ledger.upsert(workspaceId, {
       taskId,
       title: "Choose a deadline",
-      status: "awaiting_decision",
-      blockingQuestion: "Which day?",
       rootMessageId: messageId,
     });
     const decision = {
@@ -1706,23 +1766,16 @@ test(
       clientMessageId: randomUUID(),
       resolutionKind: "task_blocking_question",
       note: "Friday",
-      expectedBlockingQuestionGeneration: observedTask.blockingQuestionGeneration,
+      expectedBlockingQuestionGeneration: randomUUID(),
       dispatchFollowup: false,
     };
-    const denied = await request(legacy, decision, "workspace.topic.decide.response");
-    expect(denied.payload).toMatchObject({
-      accepted: false,
-      error: expect.stringContaining("unavailable on this connection"),
-    });
-    const result = await request(socket, decision, "workspace.topic.decide.response");
-    expect(result.payload).toMatchObject({
-      accepted: true,
-      error: null,
-      routedTo: "none",
-      task: { taskId, status: "in_progress" },
-      entry: { origin: "decision_reply", text: "Friday" },
-    });
-    expect(result.payload.task?.blockingQuestion).toBeUndefined();
+    for (const client of [legacy, socket]) {
+      const result = await request(client, decision, "workspace.topic.decide.response");
+      expect(result.payload).toMatchObject({
+        accepted: false,
+        error: expect.stringContaining("retired"),
+      });
+    }
     expect(onLegacyMessage.mock.results.map((item) => item.value)).not.toContain(
       "workspace.tasks.updated",
     );
@@ -1816,26 +1869,37 @@ test(
   TEST_TIMEOUT,
 );
 
+async function failTopicReads(daemon: TestPaseoDaemon, workspaceId: string, context: TestContext) {
+  const file = join(await fs.realpath(daemon.paseoHome), "topic-threads", `${workspaceId}.json`);
+  const error = Object.assign(new Error("Topic file could not be read"), { code: "EIO" });
+  const original = fs.readFile;
+  const read = vi.spyOn(fs, "readFile").mockImplementation(async (...args) => {
+    if (args[0] === file) throw error;
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  const restore = () => {
+    read.mockRestore();
+    syncBuiltinESMExports();
+  };
+  context.onTestFinished(restore);
+  return { error, file, read, restore };
+}
+
 const completedReportCases = [
   "sole lead",
+  "failed topic copy write",
+  "failed topic file read",
   "multiple tracks",
   "new blocker",
   "existing blocker",
   "pending acceptance",
   "unbound follow-up",
   "bound recovery",
-  "interrupted card write",
-  "terminal retention during interrupted card write",
+  "interrupted task write",
+  "task updated during interrupted task write",
   "interruption after the report receipt commits",
 ] as const;
-const wakeupCases = new Set<string>([
-  "multiple tracks",
-  "new blocker",
-  "existing blocker",
-  "pending acceptance",
-  "unbound follow-up",
-]);
-
 async function prepareCompletedReport(
   scenario: (typeof completedReportCases)[number],
   context: TestContext,
@@ -1846,18 +1910,28 @@ async function prepareCompletedReport(
   const pendingAcceptance = scenario === "pending acceptance";
   const unbound = scenario === "unbound follow-up";
   const boundRecovery = scenario === "bound recovery";
-  const needsWakeup = wakeupCases.has(scenario);
+  const soleLeadTopic =
+    scenario === "sole lead" ||
+    scenario === "failed topic copy write" ||
+    scenario === "failed topic file read";
+  const providerStarts = vi.fn<(prompt: AgentPromptInput) => void>();
+  const mainTurnReady = Promise.withResolvers<void>();
+  const mainTurnEnd = Promise.withResolvers<void>();
   const childTurnEnd = Promise.withResolvers<void>();
   const originalDispatchEnd = Promise.withResolvers<void>();
+  context.onTestFinished(() => mainTurnEnd.resolve());
   context.onTestFinished(() => originalDispatchEnd.resolve());
   context.onTestFinished(() => childTurnEnd.resolve());
-  const push = vi.fn(async () => {});
   const daemon = await startDaemon(context, {
     mcpEnabled: true,
-    pushNotificationSender: { send: push },
     agentClients: createTestAgentClients({
+      onStartTurn: providerStarts,
       beforeTurnComplete: async (prompt) => {
         const text = JSON.stringify(prompt);
+        if (soleLeadTopic && text.includes("Coordinate both tracks.")) {
+          mainTurnReady.resolve();
+          await mainTurnEnd.promise;
+        }
         if (text.includes("Establish the original assignment")) await originalDispatchEnd.promise;
         if (text.includes("Continue the selected work")) await childTurnEnd.promise;
       },
@@ -1880,7 +1954,7 @@ async function prepareCompletedReport(
   if (!mainAgentId) throw new Error("Expected a Main Control agent");
   const workspaceId = topic.workspace.id;
   const taskId = "sole-lead-report";
-  if (needsWakeup) {
+  {
     await openInteractiveAgent(socket, mainAgentId);
     const started = await request(
       socket,
@@ -1893,9 +1967,11 @@ async function prepareCompletedReport(
       "send_agent_message_response",
     );
     expect(started.payload.accepted).toBe(true);
-    await vi.waitFor(() =>
-      expect(daemon.daemon.agentManager.getAgent(mainAgentId)?.lifecycle).toBe("idle"),
-    );
+    if (soleLeadTopic) await mainTurnReady.promise;
+    else
+      await vi.waitFor(() =>
+        expect(daemon.daemon.agentManager.getAgent(mainAgentId)?.lifecycle).toBe("idle"),
+      );
   }
   const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
   const child = await daemon.daemon.agentManager.createAgent(config, undefined, {
@@ -1915,14 +1991,28 @@ async function prepareCompletedReport(
   await ledger.upsert(workspaceId, {
     taskId,
     title: "Publish the sole lead's report",
-    status: existingBlocker ? "awaiting_decision" : "in_progress",
-    blockingQuestion: existingBlocker ? "Review the existing risk?" : undefined,
+    status: "in_progress",
     leadAgentId: child.id,
     participants: [
       { agentId: child.id, boundBy: mainAgentId },
       ...(sibling ? [{ agentId: sibling.id, boundBy: mainAgentId }] : []),
     ],
   });
+  if (existingBlocker) {
+    const path = join(daemon.paseoHome, "tasks", `${workspaceId}.json`);
+    const [task] = await ledger.readCommittedRecords(workspaceId);
+    await writeFile(
+      path,
+      JSON.stringify([
+        {
+          ...task,
+          status: "awaiting_decision",
+          blockingQuestion: "Review the existing risk?",
+          blockingQuestionGeneration: randomUUID(),
+        },
+      ]),
+    );
+  }
   if (pendingAcceptance) {
     const serverId = daemon.daemon.getServerId();
     const items = openDurableItemStore({
@@ -1979,6 +2069,7 @@ async function prepareCompletedReport(
         prompt: boundRecovery ? "Establish the original assignment" : "Continue the selected work",
         notifyOnFinish: false,
         taskBinding: { taskId },
+        ...(soleLeadTopic ? { deliveryIntent: "silent" } : {}),
       },
     });
     expect(sent.structuredContent).toMatchObject({ taskId });
@@ -1995,6 +2086,7 @@ async function prepareCompletedReport(
       );
     }
   }
+  mainTurnEnd.resolve();
   if (unbound || boundRecovery) await startChildTurn();
   const tools = await connectTopicTaskTools(context, daemon, child.id);
   const summary = "Sole lead finished the requested work.";
@@ -2016,464 +2108,246 @@ async function prepareCompletedReport(
   return {
     daemon,
     socket,
-    push,
     mainAgentId,
     workspaceId,
     taskId,
     ledger,
-    sibling,
     manager,
+    providerStarts,
     report,
     summary,
-    needsWakeup,
     newBlocker,
-    existingBlocker,
   };
 }
 
-async function expectCompletedReportWakeup(
-  setup: Awaited<ReturnType<typeof prepareCompletedReport>>,
-  context: TestContext,
-) {
-  const {
-    daemon,
-    mainAgentId,
-    workspaceId,
-    taskId,
-    ledger,
-    sibling,
-    manager,
-    report,
-    newBlocker,
-    existingBlocker,
-  } = setup;
-  if (sibling) expect(manager.hasInFlightRun(sibling.id)).toBe(false);
-  if (newBlocker) {
-    const original = WorkspaceTaskLedgerStore.prototype.syncFromTurnOutcome;
-    const beforeCommit = vi.spyOn(WorkspaceTaskLedgerStore.prototype, "syncFromTurnOutcome");
-    context.onTestFinished(() => beforeCommit.mockRestore());
-    beforeCommit.mockImplementationOnce(
-      async function (this: WorkspaceTaskLedgerStore, id, task, patch, coordination) {
-        expect({ id, task }).toEqual({ id: workspaceId, task: taskId });
-        await original.call(this, id, task, {
-          status: "awaiting_decision",
-          blockingQuestion: "Who should review the newly discovered risk?",
-        });
-        return original.call(this, id, task, patch, coordination);
-      },
-    );
-  }
-  expect((await report()).isError).not.toBe(true);
-  await vi.waitFor(
-    async () => {
-      const stored = await daemon.daemon.agentStorage.get(mainAgentId);
-      const timeline = manager.getAgent(mainAgentId)
-        ? manager.getTimeline(mainAgentId)
-        : stored &&
-          (await manager.readStoredTimeline(stored, { limit: 0 })).rows.map(({ item }) => item);
-      expect(timeline).toContainEqual(
-        expect.objectContaining({
-          type: "tool_call",
-          agentMessage: expect.objectContaining({ reportStatus: "completed" }),
-        }),
-      );
-    },
-    { timeout: 8_000 },
-  );
-  let question: string | undefined;
-  if (newBlocker) question = "Who should review the newly discovered risk?";
-  if (existingBlocker) question = "Review the existing risk?";
-  const expected = question
-    ? { taskId, status: "awaiting_decision", blockingQuestion: question }
-    : { taskId, status: "in_progress" };
-  expect(await ledger.list(workspaceId)).toContainEqual(expect.objectContaining(expected));
-}
-
 test.for(completedReportCases)(
-  "routes a completed topic report with %s",
+  "delivers a completed topic report with %s",
   async (scenario, context) => {
-    const setup = await prepareCompletedReport(scenario, context);
-    if (setup.needsWakeup) return expectCompletedReportWakeup(setup, context);
     const {
       daemon,
       socket,
-      push,
       mainAgentId,
       workspaceId,
       taskId,
       ledger,
       manager,
+      providerStarts,
       report,
       summary,
-    } = setup;
-    const terminalChurn = scenario === "terminal retention during interrupted card write";
-    const newBlockerAfterCompletion = scenario === "interrupted card write";
-    const interruptedCardWrite = terminalChurn || newBlockerAfterCompletion;
-    const interruptedAfterReceipt = scenario === "interruption after the report receipt commits";
-    if (terminalChurn) {
-      const acknowledge = vi.spyOn(WorkspaceTaskLedgerStore.prototype, "acknowledgeSilentReport");
-      context.onTestFinished(() => acknowledge.mockRestore());
-      acknowledge.mockRejectedValueOnce(new Error("The first marker cleanup did not reach disk."));
-    }
-    if (interruptedAfterReceipt) {
-      const sendReceipt = MessageReceipts.prototype.send;
-      const sendSpy = vi.spyOn(MessageReceipts.prototype, "send");
-      context.onTestFinished(() => sendSpy.mockRestore());
-      let interrupted = false;
-      sendSpy.mockImplementation(async function (this: MessageReceipts, input) {
-        await sendReceipt.call(this, input);
-        if (interrupted || input.agentId !== mainAgentId || !input.confirmPendingSilentDelivery)
-          return;
-        interrupted = true;
-        expect(push).not.toHaveBeenCalled();
-        expect(await this.outcome(input.agentId, input.messageId)).toBe("accepted");
-        throw new Error("Interrupted after committing the report receipt.");
+      newBlocker,
+    } = await prepareCompletedReport(scenario, context);
+    const dispatch = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
+    context.onTestFinished(() => dispatch.mockRestore());
+    const topicReadFailure =
+      scenario === "failed topic file read"
+        ? await failTopicReads(daemon, workspaceId, context)
+        : undefined;
+    const copyWriteAttempts: string[] = [];
+    if (scenario === "failed topic copy write") {
+      const topicDirectory = join(await fs.realpath(daemon.paseoHome), "topic-threads");
+      const originalWriteFile = fs.writeFile;
+      const write = vi.spyOn(fs, "writeFile").mockImplementation(async (...args) => {
+        const path = String(args[0]);
+        if (dirname(path) === topicDirectory && String(args[1]).includes(summary)) {
+          copyWriteAttempts.push(path);
+          throw Object.assign(new Error("Topic report copy could not be written"), { code: "EIO" });
+        }
+        return originalWriteFile(...args);
       });
+      context.onTestFinished(() => write.mockRestore());
     }
-    if (interruptedCardWrite) {
-      const append = vi.spyOn(TopicThreadStore.prototype, "appendReportEntry");
-      context.onTestFinished(() => append.mockRestore());
-      append.mockImplementationOnce(async () => {
-        expect(await ledger.list(workspaceId)).toContainEqual(
-          expect.objectContaining({ taskId, status: "completed" }),
-        );
-        if (terminalChurn) {
-          for (let index = 0; index < 50; index++) {
-            await ledger.upsert(workspaceId, {
-              taskId: `completed-${index}`,
-              title: `Completed ${index}`,
-              status: "completed",
-            });
-          }
-          expect(await ledger.list(workspaceId)).toContainEqual(
-            expect.objectContaining({
-              taskId,
-              silentReportIds: expect.arrayContaining([expect.any(String)]),
-            }),
-          );
-        } else {
-          await ledger.syncFromTurnOutcome(workspaceId, taskId, {
-            status: "awaiting_decision",
-            blockingQuestion: "Is the follow-up required?",
+    if (newBlocker) {
+      const original = WorkspaceTaskLedgerStore.prototype.syncFromTurnOutcome;
+      const update = vi.spyOn(WorkspaceTaskLedgerStore.prototype, "syncFromTurnOutcome");
+      context.onTestFinished(() => update.mockRestore());
+      update.mockImplementationOnce(
+        async function (this: WorkspaceTaskLedgerStore, id, task, patch, options) {
+          await this.upsert(id, {
+            taskId: task,
+            title: "New work found during completion",
+            status: "in_progress",
           });
-        }
-        throw new Error("The first card write did not reach disk.");
-      });
-    }
-    const thread = waitForSession(
-      socket,
-      "silent report",
-      (message) =>
-        message.type === "workspace.topic.thread.updated" && message.payload.entry.taskId === taskId
-          ? message.payload.entry
-          : undefined,
-      // The report handler backs off for five seconds after an interrupted write.
-      interruptedCardWrite ? 12_000 : undefined,
-    );
-    const taskUpdate = waitForSession(socket, "completed task", (message) =>
-      message.type === "workspace.tasks.updated" && message.payload.workspaceId === workspaceId
-        ? message.payload.tasks.find(
-            (task) =>
-              task.taskId === taskId &&
-              task.status === (newBlockerAfterCompletion ? "awaiting_decision" : "completed"),
-          )
-        : undefined,
-    );
-    const result = await report();
-    expect(result.isError, JSON.stringify(result)).not.toBe(true);
-    const [entry, task] = await Promise.all([thread, taskUpdate]);
-    expect(entry).toMatchObject({
-      role: "agent_reply",
-      origin: "subagent_report",
-      reportStatus: "completed",
-      text: summary,
-    });
-    expect(task).toMatchObject(
-      newBlockerAfterCompletion
-        ? { status: "awaiting_decision", blockingQuestion: "Is the follow-up required?" }
-        : { status: "completed", handoffSummary: summary },
-    );
-    expect(manager.hasInFlightRun(mainAgentId)).toBe(false);
-    await vi.waitFor(
-      () =>
-        expect(push).toHaveBeenCalledExactlyOnceWith(
-          expect.objectContaining({
-            body: summary,
-            data: expect.objectContaining({
-              agentId: mainAgentId,
-              workspaceId,
-              reason: "finished",
-              topicKey: `task:${taskId}`,
-            }),
-          }),
-        ),
-      { timeout: 8_000 },
-    );
-    const stored = await daemon.daemon.agentStorage.get(mainAgentId);
-    expect(stored).toMatchObject({ requiresAttention: true, attentionReason: "finished" });
-    expect(stored && (await manager.readStoredTimeline(stored, { limit: 0 })).rows).toEqual([]);
-    const { sourceMessageId } = entry;
-    if (!sourceMessageId) throw new Error("Missing report message ID");
-    const receipts = new MessageReceipts(join(daemon.paseoHome, "parent-report-receipts"));
-    await expect(receipts.outcome(mainAgentId, sourceMessageId)).resolves.toBe("accepted");
-    const savedEntries = await new TopicThreadStore(daemon.paseoHome).list(
-      { workspaceId, mainAgentId },
-      `task:${taskId}`,
-    );
-    expect(
-      savedEntries.filter((candidate) => candidate.sourceMessageId === sourceMessageId),
-    ).toHaveLength(1);
-    await vi.waitFor(
-      async () => {
-        const savedTask = (await ledger.list(workspaceId)).find(
-          (candidate) => candidate.taskId === taskId,
-        );
-        if (terminalChurn) expect(savedTask).toBeUndefined();
-        else expect(savedTask?.silentReportIds).toBeUndefined();
-        if (newBlockerAfterCompletion) {
-          expect(savedTask).toMatchObject({
-            status: "awaiting_decision",
-            blockingQuestion: "Is the follow-up required?",
-          });
-        }
-      },
-      { timeout: 8_000 },
-    );
-    expect(push).toHaveBeenCalledTimes(1);
-  },
-  TEST_TIMEOUT,
-);
-
-test(
-  "retries delivery of a blocked report without reapplying an answered question",
-  async (context) => {
-    const { ledger, manager, socket, mainAgentId, workspaceId, report } =
-      await prepareCompletedReport("existing blocker", context);
-    const applied = Promise.withResolvers<string>();
-    const release = Promise.withResolvers<void>();
-    const original = WorkspaceTaskLedgerStore.prototype.syncFromTurnOutcome;
-    const sync = vi.spyOn(WorkspaceTaskLedgerStore.prototype, "syncFromTurnOutcome");
-    context.onTestFinished(() => {
-      release.resolve();
-      sync.mockRestore();
-    });
-    let failed = false;
-    sync.mockImplementation(
-      async function (this: WorkspaceTaskLedgerStore, id, task, patch, coordination) {
-        const updated = await original.call(this, id, task, patch, coordination);
-        if (!failed && coordination?.reportId && updated?.blockingQuestionGeneration) {
-          failed = true;
-          applied.resolve(updated.blockingQuestionGeneration);
-          await release.promise;
-          throw new QueuedPromptLoadError("Main Control could not open before handoff");
-        }
-        return updated;
-      },
-    );
-    const question = "Which rollout should we use?";
-    expect((await report("blocked", question, true)).isError).not.toBe(true);
-    const generation = await applied.promise;
-    const decision = await request(
-      socket,
-      {
-        type: "workspace.durable_item.decide.request",
-        workspaceId,
-        durableItemRequestId: generation,
-        expectedRevision: 0,
-        decision: "approve",
-      },
-      "workspace.durable_item.decide.response",
-    );
-    expect(decision.payload).toMatchObject({ item: { status: "decided" }, error: null });
-    const [cleared] = await ledger.list(workspaceId);
-    release.resolve();
-    await vi.waitFor(
-      () =>
-        expect(manager.getTimeline(mainAgentId)).toContainEqual(
-          expect.objectContaining({
-            type: "tool_call",
-            agentMessage: expect.objectContaining({
-              reportStatus: "blocked",
-              text: expect.stringContaining(question),
-            }),
-          }),
-        ),
-      { timeout: 12_000 },
-    );
-    const [saved] = await ledger.list(workspaceId);
-    expect(saved.status).toBe("in_progress");
-    expect(saved.blockingQuestion).toBeUndefined();
-    expect(saved.blockingQuestionGeneration).toBe(cleared?.blockingQuestionGeneration);
-    expect(saved.blockingQuestionGeneration).not.toBe(generation);
-  },
-  TEST_TIMEOUT,
-);
-
-test.for(["card", "butler"] as const)(
-  "publishes pending and accepted durable items only to compatible connections via %s",
-  async (channel, context) => {
-    const humanPrompt = "Please approve the verified result.";
-    const started = Promise.withResolvers<void>();
-    const finish = Promise.withResolvers<void>();
-    const daemon = await startDaemon(context, {
-      mcpEnabled: channel === "butler",
-      agentClients: createTestAgentClients({
-        async beforeTurnComplete(prompt) {
-          if (
-            typeof prompt === "string"
-              ? prompt.includes(humanPrompt)
-              : JSON.stringify(prompt).includes(humanPrompt)
-          ) {
-            started.resolve();
-            await finish.promise;
-          }
+          return original.call(this, id, task, patch, options);
         },
-      }),
-    });
-    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
-      [CLIENT_CAPS.workspaceButlerV1]: true,
-    });
-    const { socket: legacy } = await daemon.connect(LEGACY_CLIENT);
-    const topic = await createWorkspace(
-      socket,
-      directoryWorkspace(daemon, {
-        title: "Acceptance",
-        topic: { summary: "Acceptance" },
-        mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
-      }),
-    );
-    const mainAgentId = topic.mainAgent?.id;
-    if (!mainAgentId) throw new Error("Expected a Main Control agent");
-    const workspaceId = topic.workspace.id;
-    const taskId = "workspace-acceptance";
-    const topicKey = `task:${taskId}`;
-    await new WorkspaceTaskLedgerStore(daemon.paseoHome).upsert(workspaceId, {
-      taskId,
-      title: "Accept the result",
-      status: "verifying",
-    });
-    const serverId = daemon.daemon.getServerId();
-    const store = openDurableItemStore({
-      paseoHome: daemon.paseoHome,
-      serverId,
-      workspaceRegistry: new FileBackedWorkspaceRegistry(
-        join(daemon.paseoHome, "projects", "workspaces.json"),
-        createTestLogger(),
-      ),
-      agentStorage: daemon.daemon.agentStorage,
-    });
-    await writeFile(join(daemon.staticDir, "accepted-result.txt"), "Verified output\n");
-    const legacyMessages: string[] = [];
-    legacy.on("message", (data: RawData, isBinary: boolean) => {
-      if (isBinary) return;
-      const parsed = WSOutboundMessageSchema.safeParse(JSON.parse(data.toString()));
-      if (parsed.success && parsed.data.type === "session")
-        legacyMessages.push(parsed.data.message.type);
-    });
-    const pendingUpdate = waitForSession(socket, "pending durable item", (message) =>
-      message.type === "workspace.durable_item.updated" &&
-      message.payload.item.requestId === "workspace-acceptance-item" &&
-      message.payload.item.status === "pending"
-        ? message.payload.item
-        : undefined,
-    );
-    const pending = await store.create({
-      serverId,
-      workspaceId,
-      taskId,
-      topicKey,
-      requestId: "workspace-acceptance-item",
-      sourceAgentId: mainAgentId,
-      sourceTurnId: "acceptance-turn",
-      kind: "acceptance",
-      title: "Accept the result",
-      evidence: [{ type: "file", path: "accepted-result.txt" }],
-    });
-    expect(await pendingUpdate).toEqual(pending);
-    const updated = waitForSession(socket, "workspace.durable_item.updated", (message) =>
-      message.type === "workspace.durable_item.updated" &&
-      message.payload.item.requestId === pending.requestId &&
-      message.payload.item.status === "decided"
-        ? message.payload.item
-        : undefined,
-    );
-    const decision = {
-      workspaceId,
-      topicKey,
-      taskId,
-      clientMessageId: randomUUID(),
-      resolutionKind: "durable_item",
-      decision: "approve",
-      durableItemRequestId: pending.requestId,
-      expectedRevision: pending.revision,
-    };
-    const manager = daemon.daemon.agentManager;
-    async function decide() {
-      if (channel === "card") {
-        const response = await request(
-          socket,
-          { type: "workspace.topic.decide.request", mainAgentId, ...decision },
-          "workspace.topic.decide.response",
-        );
-        return response.payload;
-      }
-      const tools = new Client({ name: "butler", version: "1" });
-      try {
-        const sent = await request(
-          socket,
-          {
-            type: "send_agent_message_request",
-            agentId: mainAgentId,
-            messageId: randomUUID(),
-            text: humanPrompt,
-          },
-          "send_agent_message_response",
-        );
-        expect(sent.payload.accepted).toBe(true);
-        await started.promise;
-        await tools.connect(
-          new StreamableHTTPClientTransport(
-            new URL(`http://127.0.0.1:${daemon.port}/mcp/agents?callerAgentId=${mainAgentId}`),
-            {
-              requestInit: {
-                headers: { Authorization: `Bearer ${manager.getMcpAuthToken(mainAgentId)}` },
-              },
-            },
-          ),
-        );
-        const call = () => tools.callTool({ name: "dispatch_topic_decision", arguments: decision });
-        const result = await call();
-        expect(result.isError, JSON.stringify(result)).not.toBe(true);
-        finish.resolve();
-        await vi.waitFor(() => expect(manager.hasInFlightRun(mainAgentId)).toBe(false));
-        const idle = await call();
-        expect(idle.isError).toBe(true);
-        expect(JSON.stringify(idle)).toContain("direct human turn");
-        return result.structuredContent;
-      } finally {
-        finish.resolve();
-        await tools.close();
+      );
+    }
+    const failBeforeHandoff =
+      scenario === "interrupted task write" ||
+      scenario === "task updated during interrupted task write";
+    if (failBeforeHandoff) {
+      const sync = WorkspaceTaskLedgerStore.prototype.syncFromTurnOutcome;
+      const write = vi.spyOn(WorkspaceTaskLedgerStore.prototype, "syncFromTurnOutcome");
+      context.onTestFinished(() => write.mockRestore());
+      write.mockImplementationOnce(async function (this: WorkspaceTaskLedgerStore, ...args) {
+        expect(args.slice(0, 2)).toEqual([workspaceId, taskId]);
+        await sync.apply(this, args);
+        if (scenario === "task updated during interrupted task write") {
+          await ledger.upsert(workspaceId, {
+            taskId,
+            title: "Task changed before retry",
+            status: "verifying",
+          });
+        }
+        throw new QueuedPromptLoadError("Interrupted before provider handoff");
+      });
+    }
+    if (scenario === "interruption after the report receipt commits") {
+      const sendReceipt = MessageReceipts.prototype.send;
+      const commit = vi.spyOn(MessageReceipts.prototype, "send");
+      context.onTestFinished(() => commit.mockRestore());
+      commit.mockImplementationOnce(async function (this: MessageReceipts, input) {
+        await sendReceipt.call(this, input);
+        expect(await this.outcome(input.agentId, input.messageId)).toBe("accepted");
+        throw new QueuedPromptLoadError("Interrupted after the report receipt committed");
+      });
+    }
+    expect((await report()).isError).not.toBe(true);
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalled());
+    const [record, outgoing, options] = dispatch.mock.calls[0]!;
+    const server = dispatch.mock.contexts[0] as VoiceAssistantWebSocketServer;
+    if (failBeforeHandoff || scenario === "interruption after the report receipt commits") {
+      await expect(dispatch.mock.results[0]?.value).rejects.toBeInstanceOf(QueuedPromptLoadError);
+    } else {
+      await expect(dispatch.mock.results[0]?.value).resolves.toBeUndefined();
+    }
+    const messageId = JSON.stringify([
+      daemon.daemon.getServerId(),
+      record.childAgentId,
+      outgoing.id,
+    ]);
+    const receipts = new MessageReceipts(join(daemon.paseoHome, "parent-report-receipts"));
+    await expect(server.dispatchFinishReport(record, outgoing, options)).resolves.toBeUndefined();
+    await expect(receipts.outcome(mainAgentId, messageId)).resolves.toBe("accepted");
+    expect(
+      providerStarts.mock.calls.filter(([prompt]) => JSON.stringify(prompt).includes(summary)),
+    ).toHaveLength(1);
+    if (topicReadFailure) {
+      expect(topicReadFailure.read).toHaveBeenCalledWith(topicReadFailure.file, "utf8");
+      topicReadFailure.restore();
+    }
+    if (scenario === "sole lead" || scenario === "failed topic copy write" || topicReadFailure) {
+      const copies = (
+        await new TopicThreadStore(daemon.paseoHome).list({ workspaceId, mainAgentId })
+      ).filter((entry) => entry.sourceMessageId === messageId);
+      if (scenario === "failed topic copy write") {
+        expect(copyWriteAttempts).toHaveLength(1);
+        expect(copies).toEqual([]);
+      } else if (topicReadFailure) {
+        expect(copies).toEqual([]);
+      } else {
+        expect(copies).toEqual([
+          expect.objectContaining({
+            origin: "subagent_report",
+            reportStatus: "completed",
+            text: summary,
+          }),
+        ]);
       }
     }
-    const [payload, item] = await Promise.all([decide(), updated]);
-    expect(payload).toMatchObject({
-      error: null,
-      routedTo: "none",
-      task: { status: "completed" },
-      durableItem: item,
-    });
-    expect(item).toMatchObject({ status: "decided", decision: "approve" });
-    const list = await request(
-      legacy,
+    const rows = manager.fetchTimeline(mainAgentId, { limit: 0 }).rows;
+    expect(
+      rows.filter(
+        ({ item }) =>
+          item.type === "tool_call" && item.callId === `paseo-agent-message:${messageId}`,
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        item: expect.objectContaining({
+          agentMessage: expect.objectContaining({
+            reportStatus: "completed",
+            text: expect.stringContaining(summary),
+          }),
+        }),
+      }),
+    ]);
+    const [task] = await ledger.list(workspaceId);
+    expect(task?.blockingQuestion).toBeUndefined();
+    expect(task?.decisionRef).toBeUndefined();
+    if (scenario === "task updated during interrupted task write")
+      expect(task).toMatchObject({ title: "Task changed before retry", status: "verifying" });
+    const pending = await request(
+      socket,
       { type: "workspace.durable_item.list.request", workspaceId },
       "workspace.durable_item.list.response",
     );
-    expect(list.payload.items).toContainEqual(item);
-    expect(legacyMessages).not.toContain("workspace.durable_item.updated");
-    await vi.waitFor(() => expect(manager.hasInFlightRun(mainAgentId)).toBe(false));
+    expect(pending.payload.items).toEqual([]);
   },
   TEST_TIMEOUT,
 );
+
+test("publishes authorization updates only to capable connections", async (context) => {
+  const daemon = await startDaemon(context);
+  const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+    [CLIENT_CAPS.workspaceButlerV1]: true,
+  });
+  const { socket: legacy } = await daemon.connect(LEGACY_CLIENT);
+  const { workspace, mainAgent } = await createWorkspace(
+    socket,
+    directoryWorkspace(daemon, {
+      title: "Authorization updates",
+      topic: {},
+      mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+    }),
+  );
+  const workspaceId = workspace.id;
+  const serverId = daemon.daemon.getServerId();
+  const store = openDurableItemStore({
+    paseoHome: daemon.paseoHome,
+    serverId,
+    workspaceRegistry: new FileBackedWorkspaceRegistry(
+      join(daemon.paseoHome, "projects", "workspaces.json"),
+      createTestLogger(),
+    ),
+    agentStorage: daemon.daemon.agentStorage,
+  });
+  const legacyUpdates = vi.fn();
+  legacy.on("message", (raw: RawData, binary: boolean) => {
+    if (!binary && JSON.parse(raw.toString()).message?.type === "workspace.durable_item.updated")
+      legacyUpdates();
+  });
+  const requestId = "authorization-broadcast";
+  const update = (status: "pending" | "decided") =>
+    waitForSession(socket, "authorization update", (message) =>
+      message.type === "workspace.durable_item.updated" &&
+      message.payload.item.requestId === requestId &&
+      message.payload.item.status === status
+        ? message.payload.item
+        : undefined,
+    );
+  const pending = update("pending");
+  const item = await store.create({
+    serverId,
+    workspaceId,
+    requestId,
+    sourceAgentId: mainAgent!.id,
+    sourceTurnId: "authorization-turn",
+    kind: "authorization",
+    title: "Authorize access",
+    evidence: [],
+  });
+  expect(await pending).toEqual(item);
+  const decided = update("decided");
+  const result = await request(
+    socket,
+    {
+      type: "workspace.durable_item.decide.request",
+      workspaceId,
+      durableItemRequestId: requestId,
+      expectedRevision: item.revision,
+      decision: "approve",
+    },
+    "workspace.durable_item.decide.response",
+  );
+  const approved = await decided;
+  expect(result.payload).toMatchObject({ error: null, item: approved });
+  const listed = await request(
+    legacy,
+    { type: "workspace.durable_item.list.request", workspaceId },
+    "workspace.durable_item.list.response",
+  );
+  expect(listed.payload.items).toEqual([approved]);
+  expect(legacyUpdates).not.toHaveBeenCalled();
+});
 
 test.for([
   {
@@ -2490,10 +2364,10 @@ test.for([
     task: false,
     topic: true,
     replay: false,
-    wakes: 0,
+    wakes: 1,
   },
   { tool: "create_agent", intent: undefined, task: false, topic: true, replay: false, wakes: 1 },
-  { tool: "create_agent", intent: "silent", task: false, topic: true, replay: false, wakes: 0 },
+  { tool: "create_agent", intent: "silent", task: false, topic: true, replay: false, wakes: 1 },
   {
     tool: "send_agent_prompt",
     intent: undefined,
@@ -2966,6 +2840,8 @@ test.for([
     });
     let reader = socket;
     let reportStore = delegations;
+    mainGates[1]!.resolve();
+    if (!replaysReport) childGates[1]!.resolve();
     if (replaysReport) {
       await held.promise;
       expect(await readQueued()).toContainEqual(
@@ -3010,19 +2886,9 @@ test.for([
           ({ origin }) => origin === "subagent_report",
         );
         expect(entries).toEqual(
-          expect.arrayContaining([
-            ...(first
-              ? [expect.objectContaining({ text: oldSummary, rootMessageId: rootIds[0] })]
-              : []),
-            expect.objectContaining({
-              text: redline,
-              rootMessageId: rootIds[1],
-              reportStatus: "blocked",
-              blockerCategory: "redline",
-            }),
-          ]),
+          first ? [expect.objectContaining({ text: oldSummary, rootMessageId: rootIds[0] })] : [],
         );
-        expect(entries.find(({ text }) => text === redline)?.taskId).toBeUndefined();
+        expect(entries.map(({ text }) => text)).not.toContain(redline);
         expect(entries.map(({ text }) => text)).not.toContain(forgedSummary);
       },
       { timeout: 8000 },
@@ -3036,28 +2902,31 @@ test.for([
       },
       "workspace.durable_item.list.response",
     );
-    expect(payload.items).toContainEqual(
-      expect.objectContaining({
-        kind: "decision",
-        summary: redline,
-        rootMessageId: rootIds[1],
-        sourceAgentId: child.id,
-      }),
+    expect(payload.items).toEqual([]);
+    const receipts = new MessageReceipts(join(daemon.paseoHome, "parent-report-receipts"));
+    const currentId = JSON.stringify([daemon.daemon.getServerId(), child.id, currentReport]);
+    await vi.waitFor(
+      async () => expect(await receipts.outcome(mainAgentId, currentId)).toBe("accepted"),
+      { timeout: 8000 },
     );
   },
   TEST_TIMEOUT,
 );
 
 test(
-  "preserves report bypass for lightweight topics and bound tasks with archived collaborators, verification, or blockers",
+  "delivers lightweight reports and keeps task completion boundaries",
   async (context) => {
-    const push = vi.fn(async () => {});
     const lightRequest = "Research the lightweight topic";
     const lightAssignment = "Run the lightweight report scenario";
     const lightMainReady = Promise.withResolvers<void>();
     const lightChildReady = Promise.withResolvers<string>();
     const releaseLightMain = Promise.withResolvers<void>();
     const childTurns = Promise.withResolvers<void>();
+    const boundMainTurns: Array<{
+      label: string;
+      ready: PromiseWithResolvers<void>;
+      end: PromiseWithResolvers<void>;
+    }> = [];
     context.onTestFinished(() => {
       releaseLightMain.resolve();
       childTurns.resolve();
@@ -3076,10 +2945,14 @@ test(
             lightMainReady.resolve();
             await releaseLightMain.promise;
           }
+          const main = boundMainTurns.find(({ label }) => text.includes(label));
+          if (main) {
+            main.ready.resolve();
+            await main.end.promise;
+          }
           if (text.includes("Run the bound report scenario")) await childTurns.promise;
         },
       }),
-      pushNotificationSender: { send: push },
     });
     const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
       [CLIENT_CAPS.workspaceButlerV1]: true,
@@ -3099,10 +2972,45 @@ test(
     const workspaceId = topic.workspace.id;
     const manager = daemon.daemon.agentManager;
     const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
-    const threadStore = new TopicThreadStore(daemon.paseoHome);
+    const dispatch = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
+    context.onTestFinished(() => dispatch.mockRestore());
+
+    async function waitForDelivery(summary: string) {
+      const index = await vi.waitFor(() => {
+        const attempt = dispatch.mock.calls.findIndex(([, report]) =>
+          report.prompt.includes(summary),
+        );
+        expect(attempt).toBeGreaterThanOrEqual(0);
+        return attempt;
+      });
+      await dispatch.mock.results[index]?.value;
+    }
 
     const mainTools = await connectTopicTaskTools(context, daemon, mainAgentId);
-    async function bindLead(agentId: string, taskId: string) {
+    async function bindLead(agentId: string, taskId: string, silent = false) {
+      const main = silent
+        ? {
+            label: `Start the task ${taskId}`,
+            ready: Promise.withResolvers<void>(),
+            end: Promise.withResolvers<void>(),
+          }
+        : undefined;
+      if (main) {
+        boundMainTurns.push(main);
+        context.onTestFinished(() => main.end.resolve());
+        const { payload } = await request(
+          socket,
+          {
+            type: "send_agent_message_request",
+            agentId: mainAgentId,
+            messageId: randomUUID(),
+            text: main.label,
+          },
+          "send_agent_message_response",
+        );
+        expect(payload.accepted).toBe(true);
+        await main.ready.promise;
+      }
       const dispatched = await mainTools.callTool({
         name: "send_agent_prompt",
         arguments: {
@@ -3110,15 +3018,17 @@ test(
           prompt: "Run the bound report scenario",
           notifyOnFinish: false,
           taskBinding: { taskId },
+          ...(silent ? { deliveryIntent: "silent" } : {}),
         },
       });
+      main?.end.resolve();
       expect(dispatched.structuredContent).toMatchObject({ taskId });
       return vi.waitFor(() =>
         parentReportDispatchSchema.parse(manager.captureDelegationReport(agentId)),
       );
     }
 
-    // Case 1: Lightweight untasked msg:<root> completion ensures anchor and lands silently.
+    // A lightweight completion keeps its topic copy.
     const lightRootId = randomUUID();
     const lightChild = await manager.createAgent(config, undefined, {
       workspaceId,
@@ -3172,12 +3082,6 @@ test(
     );
     await vi.waitFor(() => expect(manager.hasInFlightRun(mainAgentId)).toBe(false));
     await manager.flush();
-    const readMainTimeline = async () => {
-      const stored = await daemon.daemon.agentStorage.get(mainAgentId);
-      if (!stored) throw new Error("Missing stored Main Control");
-      return (await manager.readStoredTimeline(stored, { limit: 0 })).rows;
-    };
-    const mainTimelineBeforeReports = await readMainTimeline();
     const lightThreadUpdated = waitForSession(socket, "light thread", (message) =>
       message.type === "workspace.topic.thread.updated" &&
       message.payload.entry.topicKey === `msg:${lightRootId}`
@@ -3194,6 +3098,11 @@ test(
     });
     expect(lightResult.isError, JSON.stringify(lightResult)).not.toBe(true);
     const lightEntry = await lightThreadUpdated;
+    expect(
+      dispatch.mock.calls.find(([, report]) =>
+        report.prompt.includes("Lightweight research complete."),
+      )?.[0],
+    ).toMatchObject({ directParentReport: true, rootMessageId: lightRootId });
     expect(lightAnchor.rootMessageId).toBe(lightRootId);
     expect(lightEntry).toMatchObject({
       topicKey: `msg:${lightRootId}`,
@@ -3202,7 +3111,7 @@ test(
       reportStatus: "completed",
       text: "Lightweight research complete.",
     });
-    expect(manager.hasInFlightRun(mainAgentId)).toBe(false);
+    await vi.waitFor(() => expect(manager.hasInFlightRun(mainAgentId)).toBe(false));
 
     // Case 2: Archived old collaborator does not block sole active lead completion.
     const archivedTaskId = "archived-collab-task";
@@ -3237,14 +3146,8 @@ test(
         { agentId: activeLead.id, boundBy: mainAgentId },
       ],
     });
-    const archivedDispatch = await bindLead(activeLead.id, archivedTaskId);
+    const archivedDispatch = await bindLead(activeLead.id, archivedTaskId, true);
     const activeLeadTools = await connectTopicTaskTools(context, daemon, activeLead.id);
-    const archivedThreadUpdated = waitForSession(socket, "archived collab thread", (message) =>
-      message.type === "workspace.topic.thread.updated" &&
-      message.payload.entry.taskId === archivedTaskId
-        ? message.payload.entry
-        : undefined,
-    );
     const archivedResult = await activeLeadTools.callTool({
       name: "report_to_parent",
       arguments: {
@@ -3254,17 +3157,23 @@ test(
       },
     });
     expect(archivedResult.isError, JSON.stringify(archivedResult)).not.toBe(true);
-    expect(await archivedThreadUpdated).toMatchObject({
-      taskId: archivedTaskId,
-      reportStatus: "completed",
-      text: "Sole active lead finished.",
-    });
+    await waitForDelivery("Sole active lead finished.");
+    await vi.waitFor(() =>
+      expect(manager.getTimeline(mainAgentId)).toContainEqual(
+        expect.objectContaining({
+          agentMessage: expect.objectContaining({
+            reportStatus: "completed",
+            text: expect.stringContaining("Sole active lead finished."),
+          }),
+        }),
+      ),
+    );
     expect(await ledger.list(workspaceId)).toContainEqual(
       expect.objectContaining({ taskId: archivedTaskId, status: "completed" }),
     );
-    expect(manager.hasInFlightRun(mainAgentId)).toBe(false);
+    await vi.waitFor(() => expect(manager.hasInFlightRun(mainAgentId)).toBe(false));
 
-    // Case 3: Verifying task single-lead completion bypasses Main Control wakeup.
+    // A verified sole lead can complete a task in verification.
     const verifyingTaskId = "verifying-task";
     const verifyingLead = await manager.createAgent(config, undefined, {
       workspaceId,
@@ -3281,14 +3190,8 @@ test(
       leadAgentId: verifyingLead.id,
       participants: [{ agentId: verifyingLead.id, boundBy: mainAgentId }],
     });
-    const verifyingDispatch = await bindLead(verifyingLead.id, verifyingTaskId);
+    const verifyingDispatch = await bindLead(verifyingLead.id, verifyingTaskId, true);
     const verifyingTools = await connectTopicTaskTools(context, daemon, verifyingLead.id);
-    const verifyingThreadUpdated = waitForSession(socket, "verifying thread", (message) =>
-      message.type === "workspace.topic.thread.updated" &&
-      message.payload.entry.taskId === verifyingTaskId
-        ? message.payload.entry
-        : undefined,
-    );
     const verifyingResult = await verifyingTools.callTool({
       name: "report_to_parent",
       arguments: {
@@ -3298,17 +3201,23 @@ test(
       },
     });
     expect(verifyingResult.isError, JSON.stringify(verifyingResult)).not.toBe(true);
-    expect(await verifyingThreadUpdated).toMatchObject({
-      taskId: verifyingTaskId,
-      reportStatus: "completed",
-    });
+    await waitForDelivery("Verification passed.");
+    await vi.waitFor(() =>
+      expect(manager.getTimeline(mainAgentId)).toContainEqual(
+        expect.objectContaining({
+          agentMessage: expect.objectContaining({
+            reportStatus: "completed",
+            text: expect.stringContaining("Verification passed."),
+          }),
+        }),
+      ),
+    );
     expect(await ledger.list(workspaceId)).toContainEqual(
       expect.objectContaining({ taskId: verifyingTaskId, status: "completed" }),
     );
-    expect(manager.hasInFlightRun(mainAgentId)).toBe(false);
+    await vi.waitFor(() => expect(manager.hasInFlightRun(mainAgentId)).toBe(false));
 
-    // Case 4: Routine single-lead blocked question lands on topic card without waking Main Control,
-    // while keeping notifyPersistedBlockedSubagentReport and blockingQuestionGeneration.
+    // A routine blocker reaches Main Control and wakes a deferred workspace.
     const blockedTaskId = "routine-blocked-task";
     const blockedLead = await manager.createAgent(config, undefined, {
       workspaceId,
@@ -3329,12 +3238,6 @@ test(
     context.onTestFinished(() => blockedNotifySpy.mockRestore());
     const blockedDispatch = await bindLead(blockedLead.id, blockedTaskId);
     const blockedTools = await connectTopicTaskTools(context, daemon, blockedLead.id);
-    const blockedThreadUpdated = waitForSession(socket, "blocked thread", (message) =>
-      message.type === "workspace.topic.thread.updated" &&
-      message.payload.entry.taskId === blockedTaskId
-        ? message.payload.entry
-        : undefined,
-    );
     const blockedResult = await blockedTools.callTool({
       name: "report_to_parent",
       arguments: {
@@ -3344,26 +3247,21 @@ test(
       },
     });
     expect(blockedResult.isError, JSON.stringify(blockedResult)).not.toBe(true);
-    expect(await blockedThreadUpdated).toMatchObject({
-      taskId: blockedTaskId,
-      origin: "subagent_report",
-      reportStatus: "blocked",
-      text: "Should we keep backward compat flag?",
-    });
-    const blockedTask = (await ledger.list(workspaceId)).find((t) => t.taskId === blockedTaskId);
-    expect(blockedTask).toMatchObject({
-      status: "awaiting_decision",
-      blockingQuestion: "Should we keep backward compat flag?",
-      blockingQuestionGeneration: expect.any(String),
+    await waitForDelivery("Should we keep backward compat flag?");
+    await vi.waitFor(() =>
+      expect(manager.getTimeline(mainAgentId)).toContainEqual(
+        expect.objectContaining({
+          agentMessage: expect.objectContaining({
+            reportStatus: "blocked",
+            text: expect.stringContaining("Should we keep backward compat flag?"),
+          }),
+        }),
+      ),
+    );
+    expect((await ledger.list(workspaceId)).find((t) => t.taskId === blockedTaskId)).toMatchObject({
+      status: "in_progress",
     });
     expect(blockedNotifySpy).toHaveBeenCalledTimes(1);
-    expect(manager.hasInFlightRun(mainAgentId)).toBe(false);
-    await expect(readMainTimeline()).resolves.toEqual(mainTimelineBeforeReports);
-    expect(await threadStore.list({ workspaceId, mainAgentId }, `task:${blockedTaskId}`)).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ reportStatus: "blocked", origin: "subagent_report" }),
-      ]),
-    );
 
     // Escalated blocked report (escalateToParent: true) DOES wake Main Control.
     await openInteractiveAgent(socket, mainAgentId);
@@ -4383,25 +4281,8 @@ test(
     });
     expect(await list(b)).toMatchObject({
       scope: { topicKey, taskId },
-      acceptance: {
-        state: "awaiting_acceptance",
-        decisionItemId: pending.requestId,
-        delivery: { turnId: steering.turn!.turnId },
-      },
+      acceptance: { state: "not_requested" },
     });
-    await request(
-      second,
-      { type: "session.events.set_subscription.request", events: [], workspaceBlockers: true },
-      "session.events.set_subscription.response",
-    );
-    const supersededUpdate = waitForSession(second, "superseded B acceptance", (message) =>
-      message.type === "workspace.durable_item.updated" &&
-      message.payload.item.requestId === pending.requestId &&
-      message.payload.item.status === "expired"
-        ? message.payload.item
-        : undefined,
-    );
-    void supersededUpdate.catch(() => {});
     const queueB = async (text: string) => {
       const input = {
         ...nextInput,
@@ -4449,8 +4330,6 @@ test(
       status: "accepted",
       receipt: { operationId: replacement.operationId },
     });
-    // Require a live update before any listing can recover the stale item.
-    const expired = await supersededUpdate;
     await vi.waitFor(async () => {
       const receipt = (await list(b)).inputs.find(
         ({ operationId }) => operationId === replacement.operationId,
@@ -4464,11 +4343,6 @@ test(
     });
     expect(interrupt).toHaveBeenCalledOnce();
     expect((await list(b)).acceptance).toEqual({ state: "not_requested" });
-    expect(expired).toMatchObject({
-      status: "expired",
-      revision: pending.revision + 1,
-      resolutionReason: "superseded",
-    });
     const staleDecision = {
       workspaceId,
       durableItemRequestId: pending.requestId,
@@ -4499,11 +4373,11 @@ test(
       "workspace.durable_item.decide.response",
     );
     expect(directAcceptance.payload).toMatchObject({
-      item: expired,
-      error: expect.any(String),
+      item: null,
+      error: expect.stringContaining("retired"),
     });
     expect(await items.get({ serverId, workspaceId, requestId: pending.requestId })).toEqual(
-      expired,
+      pending,
     );
     expect(await ledger.list(workspaceId)).toContainEqual(
       expect.objectContaining({ taskId, status: "verifying" }),
@@ -4688,265 +4562,15 @@ test(
         "Initial same-turn delivery",
       );
     });
-    const pinned = await childTools.callTool({
-      name: "request_human_decision",
-      arguments: {
-        kind: "acceptance",
-        title: "Same-turn acceptance",
-        evidence: [{ type: "file", path: "b-delivery.txt" }],
-      },
+    expect((await list(b)).acceptance).toEqual({ state: "not_requested" });
+    finishAcceptanceTurn.resolve();
+    await vi.waitFor(async () => {
+      expect((await list(b)).delegations[0]?.conclusion).toMatchObject({
+        resultKind: "final_body",
+        preview: expect.stringContaining("Initial same-turn delivery"),
+        turn: { turnId: acceptanceRoute.turn!.turnId },
+      });
     });
-    expect(pinned.isError, JSON.stringify(pinned)).not.toBe(true);
-    const sameTurnItem = (await items.list({ serverId, workspaceId })).items.find(
-      ({ title }) => title === "Same-turn acceptance",
-    );
-    expect(sameTurnItem).toMatchObject({ sourceTurnId: acceptanceRoute.turn!.turnId });
-    expect(sameTurnItem).toBeDefined();
-    async function checkAcceptanceRaces() {
-      const mainTools = await connectTopicTaskTools(context, daemon, mainAgentId);
-      const verificationDeliveries = await mainTools.callTool({
-        name: "list_workspace_tasks",
-        arguments: {},
-      });
-      const deliveries = verificationDeliveries.structuredContent?.topicVerificationDeliveries as
-        | { taskId: string; evidenceId: string; preview: string }[]
-        | undefined;
-      const originalDelivery = deliveries?.find(
-        ({ taskId: id, preview }) =>
-          id === taskId && preview.includes("Initial same-turn delivery"),
-      );
-      expect(originalDelivery).toBeDefined();
-      const verifyOriginal = (state: "passed" | "failed") =>
-        mainTools.callTool({
-          name: "upsert_workspace_task",
-          arguments: {
-            taskId,
-            topicEvidenceId: originalDelivery!.evidenceId,
-            closure: { verification: { state } },
-          },
-        });
-      const verifiedOriginal = await verifyOriginal("passed");
-      expect(verifiedOriginal.isError, JSON.stringify(verifiedOriginal)).not.toBe(true);
-      const decisionItem = {
-        ...staleDecision,
-        durableItemRequestId: sameTurnItem!.requestId,
-        expectedRevision: sameTurnItem!.revision,
-      };
-      const decisionMessage = (entry: "direct" | "topic") =>
-        entry === "direct"
-          ? { type: "workspace.durable_item.decide.request" as const, ...decisionItem }
-          : {
-              type: "workspace.topic.decide.request",
-              ...decisionItem,
-              mainAgentId,
-              topicKey,
-              taskId,
-              rootMessageId: b.rootMessageId,
-              resolutionKind: "durable_item",
-              clientMessageId: randomUUID(),
-            };
-      const decide = (entry: "direct" | "topic") =>
-        entry === "direct"
-          ? request(socket, decisionMessage(entry), "workspace.durable_item.decide.response")
-          : request(socket, decisionMessage(entry), "workspace.topic.decide.response");
-      const dispatchServer = dispatch.mock.contexts.find(
-        (candidate) => candidate instanceof VoiceAssistantWebSocketServer,
-      );
-      expect(dispatchServer).toBeDefined();
-      const updates: SessionOutboundMessage[] = [];
-      const recordUpdates = (raw: RawData, binary: boolean) => {
-        if (binary) return;
-        const message = JSON.parse(raw.toString()).message;
-        if (
-          message?.type === "workspace.durable_item.updated" ||
-          message?.type === "workspace.topic.thread.updated"
-        )
-          updates.push(message);
-      };
-      socket.on("message", recordUpdates);
-      const originalCapture = durableEvidence.captureDurableItemEvidence;
-      const capture = vi.spyOn(durableEvidence, "captureDurableItemEvidence");
-      context.onTestFinished(() => capture.mockRestore());
-      const reopenItems = () =>
-        openDurableItemStore({
-          paseoHome: daemon.paseoHome,
-          serverId,
-          workspaceRegistry: new FileBackedWorkspaceRegistry(
-            join(daemon.paseoHome, "projects", "workspaces.json"),
-            createTestLogger(),
-          ),
-          agentStorage: daemon.daemon.agentStorage,
-        });
-      async function duringEvidence(
-        entry: "direct" | "topic",
-        act: () => void | Promise<void>,
-        error: string,
-        expected = sameTurnItem!,
-      ) {
-        const readStarted = Promise.withResolvers<void>();
-        const resume = Promise.withResolvers<void>();
-        capture.mockImplementationOnce(async (...args) => {
-          const result = await originalCapture(...args);
-          readStarted.resolve();
-          await resume.promise;
-          return result;
-        });
-        const result = decide(entry);
-        try {
-          await Promise.race([
-            readStarted.promise,
-            result.then(() => {
-              throw new Error("Decision returned before reading evidence");
-            }),
-          ]);
-          await act();
-        } finally {
-          resume.resolve();
-        }
-        expect((await result).payload).toMatchObject(
-          entry === "direct"
-            ? { item: null, error }
-            : { accepted: false, durableItem: null, entry: null, error },
-        );
-        expect(
-          await reopenItems().get({ serverId, workspaceId, requestId: expected.requestId }),
-        ).toEqual(expected);
-        expect(updates).toEqual([]);
-      }
-      for (const entry of ["direct", "topic"] as const) {
-        await duringEvidence(
-          entry,
-          () => {
-            dispatchServer!.updatePrincipalPermissions("owner", ["workspace.read"]);
-            dispatchServer!.updatePrincipalPermissions("owner", [
-              "workspace.read",
-              "workspace.write",
-            ]);
-          },
-          "Workspace write access changed. Retry with a fresh request.",
-        );
-      }
-      async function checkDisconnectedAcceptance(entry: "direct" | "topic") {
-        const { socket: original } = await daemon.connect(
-          randomUUID(),
-          CURRENT_APP_VERSION,
-          capabilities,
-        );
-        const requestId = randomUUID();
-        const entered = Promise.withResolvers<void>();
-        const resume = Promise.withResolvers<void>();
-        const detached = Promise.withResolvers<void>();
-        const finished = Promise.withResolvers<void>();
-        let originalSource: object | undefined;
-        const handle = Session.prototype.handleMessage;
-        const onRequest = vi
-          .spyOn(Session.prototype, "handleMessage")
-          .mockImplementation(async function (this: Session, msg, source) {
-            if (!("requestId" in msg) || msg.requestId !== requestId)
-              return handle.call(this, msg, source);
-            originalSource = source;
-            try {
-              await handle.call(this, msg, source);
-            } finally {
-              finished.resolve();
-            }
-          });
-        const clear = Session.prototype.clearAgentTimelineSubscription;
-        const onDetach = vi
-          .spyOn(Session.prototype, "clearAgentTimelineSubscription")
-          .mockImplementation(function (this: Session, source) {
-            clear.call(this, source);
-            if (originalSource && source === originalSource) detached.resolve();
-          });
-        capture.mockImplementationOnce(async (...args) => {
-          const result = await originalCapture(...args);
-          entered.resolve();
-          await resume.promise;
-          return result;
-        });
-        second.on("message", recordUpdates);
-        try {
-          send(original, { ...decisionMessage(entry), requestId });
-          await Promise.race([
-            entered.promise,
-            finished.promise.then(() => {
-              throw new Error("Decision finished before reading evidence");
-            }),
-          ]);
-          original.close();
-          await detached.promise;
-          resume.resolve();
-          await finished.promise;
-          await list(b, second);
-          expect(
-            await reopenItems().get({ serverId, workspaceId, requestId: sameTurnItem!.requestId }),
-          ).toEqual(sameTurnItem);
-          expect(updates).toEqual([]);
-        } finally {
-          resume.resolve();
-          onRequest.mockRestore();
-          onDetach.mockRestore();
-          second.off("message", recordUpdates);
-        }
-      }
-      await checkDisconnectedAcceptance("direct");
-      await checkDisconnectedAcceptance("topic");
-      for (const entry of ["direct", "topic"] as const) {
-        let expected = sameTurnItem;
-        if (entry === "topic") {
-          const created = await childTools.callTool({
-            name: "request_human_decision",
-            arguments: {
-              kind: "acceptance",
-              title: "Second same-turn acceptance",
-              evidence: [{ type: "file", path: "b-delivery.txt" }],
-            },
-          });
-          expect(created.isError, JSON.stringify(created)).not.toBe(true);
-          expected = (await items.list({ serverId, workspaceId })).items.find(
-            ({ title }) => title === "Second same-turn acceptance",
-          );
-          expect(expected).toBeDefined();
-          decisionItem.durableItemRequestId = expected!.requestId;
-          decisionItem.expectedRevision = expected!.revision;
-          updates.length = 0;
-        }
-        await duringEvidence(
-          entry,
-          async () => {
-            const text = "New text in the same turn for " + entry;
-            emitProviderEvent({
-              type: "timeline",
-              provider: "codex",
-              item: { type: "assistant_message", text, messageId: randomUUID() },
-            });
-            await vi.waitFor(() => {
-              const active = manager.getActiveTopicControlTurn(child.id);
-              expect(active && manager.getCurrentTopicControlBody(active)?.text).toContain(text);
-            });
-          },
-          "The delivery changed. Refresh it before deciding.",
-          expected,
-        );
-      }
-      capture.mockRestore();
-      socket.off("message", recordUpdates);
-      expect((await verifyOriginal("failed")).isError).toBe(true);
-      expect(
-        (await ledger.list(workspaceId)).find((task) => task.taskId === taskId)?.closure
-          ?.verification,
-      ).toMatchObject({ state: "passed" });
-      finishAcceptanceTurn.resolve();
-      await vi.waitFor(async () => {
-        expect((await list(b)).delegations[0]?.conclusion).toMatchObject({
-          resultKind: "final_body",
-          preview: expect.stringContaining("New text in the same turn"),
-          turn: { turnId: sameTurnItem!.sourceTurnId },
-          verificationGaps: ["未记录验证证据"],
-        });
-      });
-    }
-    await checkAcceptanceRaces();
 
     await queueB("Respond with exactly: File output");
     const fileTurn = (await vi.waitFor(() => route("steer"))).turn!;
@@ -5010,33 +4634,6 @@ test(
           visibility: "status_only",
         }),
       );
-      const unreviewable = await childTools.callTool({
-        name: "request_human_decision",
-        arguments: {
-          kind: "acceptance",
-          title: "File change with no summary",
-          evidence: [{ type: "file", path: "b-delivery.txt" }],
-        },
-      });
-      expect(unreviewable.isError, JSON.stringify(unreviewable)).not.toBe(true);
-      const unreviewableItem = (await items.list({ serverId, workspaceId })).items.find(
-        ({ title }) => title === "File change with no summary",
-      )!;
-      const fileApproval = await request(
-        socket,
-        {
-          type: "workspace.durable_item.decide.request",
-          workspaceId,
-          durableItemRequestId: unreviewableItem.requestId,
-          expectedRevision: unreviewableItem.revision,
-          decision: "approve",
-        },
-        "workspace.durable_item.decide.response",
-      );
-      expect(fileApproval.payload).toMatchObject({
-        item: null,
-        errorCode: "DURABLE_ITEM_STALE_EVIDENCE",
-      });
       providerResponse.mockResolvedValueOnce(undefined);
       await request(
         socket,
@@ -6553,7 +6150,7 @@ test(
 );
 
 test.for(["live", "restart"] as const)(
-  "autopilot refuses an ordinary local checkout and delivers an unverified redline (%s)",
+  "autopilot refuses an ordinary directory and delivers an unverified redline (%s)",
   async (delivery, context) => {
     const policies = vi.fn();
     const agentClients = () =>
@@ -6566,7 +6163,6 @@ test.for(["live", "restart"] as const)(
       mcpEnabled: true,
       agentClients: agentClients(),
     });
-    execFileSync("git", ["init", "--quiet", daemon.staticDir]);
     const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
       [CLIENT_CAPS.workspaceTopicControlV1]: true,
     });
@@ -6578,7 +6174,7 @@ test.for(["live", "restart"] as const)(
       }),
     );
     if (!mainAgent) throw new Error("Expected the persisted Main Control agent");
-    expect(workspace).toMatchObject({ workspaceKind: "local_checkout", hasActiveMainAgent: true });
+    expect(workspace.hasActiveMainAgent).toBe(true);
     expect(workspace.topic).toBeUndefined();
     await openInteractiveAgent(socket, mainAgent.id);
     const client = new DaemonClient({
@@ -6730,7 +6326,7 @@ test.for(["live", "restart"] as const)(
       );
     expect(row?.item).toMatchObject({
       agentMessage: {
-        text: `Report to parent (blocked):\n\n${summary}`,
+        text: expect.stringContaining(`Report to parent (blocked):\n\n${summary}`),
         reportStatus: "blocked",
         blockerCategory: "redline",
       },
@@ -6758,80 +6354,130 @@ test.for(["live", "restart"] as const)(
   TEST_TIMEOUT,
 );
 
-test("retains an unverified redline in a topic workspace without applying its task labels", async (context) => {
-  const turns = vi.fn();
-  const daemon = await startDaemon(context, {
-    mcpEnabled: true,
-    agentClients: createTestAgentClients({ onStartTurn: turns }),
-  });
-  const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION);
-  const config = { provider: "codex" as const, cwd: daemon.staticDir };
-  const { workspace, mainAgent } = await createWorkspace(
-    socket,
-    directoryWorkspace(daemon, {
-      title: "Unverified report",
-      topic: { summary: "Unverified report" },
-      mainAgent: { config },
-    }),
-  );
-  if (!mainAgent) throw new Error("Missing Main Control");
-  const manager = daemon.daemon.agentManager;
-  const taskId = "unverified-topic-task";
-  const child = await manager.createAgent(config, undefined, {
-    workspaceId: workspace.id,
-    labels: {
+test.for([
+  { status: "blocked", remote: false },
+  { status: "completed", remote: false },
+  { status: "blocked", remote: true },
+] as const)(
+  "delivers an unbound explicit report outside autopilot ($status, remote: $remote)",
+  async ({ status, remote }, context) => {
+    const turns = vi.fn();
+    const daemon = await startDaemon(context, {
+      mcpEnabled: true,
+      agentClients: createTestAgentClients({ onStartTurn: turns }),
+    });
+    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION);
+    const config = { provider: "codex" as const, cwd: daemon.staticDir };
+    const { workspace, mainAgent } = await createWorkspace(
+      socket,
+      directoryWorkspace(daemon, {
+        title: "Unverified report",
+        topic: { summary: "Unverified report" },
+        mainAgent: { config },
+      }),
+    );
+    if (!mainAgent) throw new Error("Missing Main Control");
+    const manager = daemon.daemon.agentManager;
+    const taskId = "unverified-topic-task";
+    const labels = {
       [PARENT_AGENT_ID_LABEL]: mainAgent.id,
       [PARENT_REPORTING_LABEL]: "explicit",
-      [TASK_ID_LABEL]: taskId,
-    },
-  });
-  const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
-  const task = await ledger.upsert(workspace.id, {
-    taskId,
-    title: "Protected task",
-    leadAgentId: child.id,
-    status: "in_progress",
-  });
-  const scope = { workspaceId: workspace.id, topicKey: `task:${taskId}` };
-  const store = manager.mainControlAutopilot!;
-  await store.update(scope, "enable");
-  const reporter = new Client({ name: "unverified-topic-report", version: "1" });
-  context.onTestFinished(() => reporter.close());
-  await reporter.connect(
-    new StreamableHTTPClientTransport(
-      new URL(`http://127.0.0.1:${daemon.port}/mcp/agents?callerAgentId=${child.id}`),
-    ),
-  );
-  const dispatch = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
-  context.onTestFinished(() => dispatch.mockRestore());
-  const summary = "Approval is required for this change.";
-  const result = await reporter.callTool({
-    name: "report_to_parent",
-    arguments: { status: "blocked", blockerCategory: "redline", summary },
-  });
-  expect(result.structuredContent).toMatchObject({ success: true, deliveryStatus: "queued" });
-  await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
-  await expect(dispatch.mock.results[0]?.value).rejects.toThrow("verified workspace decision");
-  const reports = createJsonFinishSubscriptionStore(
-    daemon.paseoHome,
-    "finish-followup-reports.json",
-  );
-  await expect(reports.list()).resolves.toMatchObject([
-    {
-      localReportSource: "unverified_task_labels",
-      report: { parentReportStatus: "blocked", blockerCategory: "redline" },
-    },
-  ]);
-  expect(turns).not.toHaveBeenCalled();
-  await expect(ledger.list(workspace.id)).resolves.toEqual([task]);
-  const { payload } = await request(
-    socket,
-    { type: "workspace.durable_item.list.request", workspaceId: workspace.id },
-    "workspace.durable_item.list.response",
-  );
-  expect(payload.items).toEqual([]);
-  expect(store.get(scope).status).toBe("active");
-});
+    };
+    const reporterHost = remote ? await startDaemon(context, { mcpEnabled: true }) : daemon;
+    let childId: string;
+    if (remote) {
+      const hostClient = new DaemonClient({
+        url: `ws://127.0.0.1:${reporterHost.port}/ws`,
+        clientId: "unbound-report-child-host",
+      });
+      context.onTestFinished(() => hostClient.close());
+      await hostClient.connect();
+      await hostClient.addHost({ connection: `127.0.0.1:${daemon.port}` });
+      await vi.waitFor(async () =>
+        expect((await hostClient.listHosts()).hosts[0]?.status).toBe("online"),
+      );
+      const timestamp = new Date().toISOString();
+      childId = randomUUID();
+      await reporterHost.daemon.agentStorage.upsert({
+        id: childId,
+        provider: config.provider,
+        cwd: reporterHost.staticDir,
+        workspaceId: workspace.id,
+        title: "Remote child without a task",
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        lastStatus: "closed",
+        config: { model: "codex-test" },
+        metadata: {},
+        persistence: { provider: config.provider, sessionId: randomUUID() },
+        labels: {
+          ...labels,
+          [PARENT_SERVER_ID_LABEL]: daemon.daemon.getServerId(),
+          [REMOTE_HIERARCHY_DEPTH_LABEL]: "1",
+        },
+      });
+    } else {
+      childId = (
+        await manager.createAgent(config, undefined, {
+          workspaceId: workspace.id,
+          labels: { ...labels, [TASK_ID_LABEL]: taskId },
+        })
+      ).id;
+    }
+    const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
+    const task = await ledger.upsert(workspace.id, {
+      taskId,
+      title: "Protected task",
+      leadAgentId: childId,
+      status: "in_progress",
+    });
+    const scope = { workspaceId: workspace.id, topicKey: `task:${taskId}` };
+    const store = manager.mainControlAutopilot!;
+    await store.update({ workspaceId: workspace.id }, "enable");
+    const reporter = new Client({ name: "unverified-topic-report", version: "1" });
+    context.onTestFinished(() => reporter.close());
+    await reporter.connect(
+      new StreamableHTTPClientTransport(
+        new URL(`http://127.0.0.1:${reporterHost.port}/mcp/agents?callerAgentId=${childId}`),
+      ),
+    );
+    const dispatch = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
+    context.onTestFinished(() => dispatch.mockRestore());
+    const summary = "The child sent a direct status report.";
+    const result = await reporter.callTool({
+      name: "report_to_parent",
+      arguments: {
+        status,
+        summary,
+        ...(status === "blocked" ? { blockerCategory: "redline" } : {}),
+      },
+    });
+    expect(result.structuredContent).toMatchObject({ success: true, deliveryStatus: "queued" });
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
+    await expect(dispatch.mock.results[0]?.value).resolves.toBeUndefined();
+    expect(turns).toHaveBeenCalledTimes(1);
+    if (status === "blocked") {
+      expect(turns.mock.calls[0]?.[0]).toContain("wait for their explicit answer");
+    } else {
+      expect(turns.mock.calls[0]?.[0]).not.toContain("wait for their explicit answer");
+    }
+    expect(turns.mock.calls[0]?.[0]).toContain(summary);
+    await expect(ledger.list(workspace.id)).resolves.toEqual([task]);
+    const { payload } = await request(
+      socket,
+      { type: "workspace.durable_item.list.request", workspaceId: workspace.id },
+      "workspace.durable_item.list.response",
+    );
+    expect(payload.items).toEqual([]);
+    expect(store.get(scope).status).toBe("active");
+    expect(turns.mock.calls[0]?.[2]?.getMainControlAutopilotInstructions).toBeUndefined();
+    const reports = createJsonFinishSubscriptionStore(
+      reporterHost.paseoHome,
+      "finish-followup-reports.json",
+    );
+    await vi.waitFor(async () => expect(await reports.list()).toEqual([]));
+  },
+);
 
 test.for([
   { label: "Main Control with a topic", topic: true },
@@ -6928,7 +6574,7 @@ test.for([
   },
 );
 
-test.for(["unrelated", "reserved", "recorded"] as const)(
+test.for(["unrelated", "reserved", "recorded", "direct read failure"] as const)(
   "recovers a saved root-only completion with a %s report binding",
   async (binding, context) => {
     const first = await startDaemon(context);
@@ -6993,7 +6639,7 @@ test.for(["unrelated", "reserved", "recorded"] as const)(
     } else {
       await delegations.recordReport(
         delegation,
-        binding === "recorded" ? id : randomUUID(),
+        binding === "unrelated" ? randomUUID() : id,
         "completed",
       );
     }
@@ -7011,6 +6657,7 @@ test.for(["unrelated", "reserved", "recorded"] as const)(
       childAgentId: child.id,
       reportTurnId: delegation.turnId,
       rootMessageId,
+      ...(binding === "direct read failure" ? { directParentReport: true } : {}),
       report: {
         id,
         title: "Specialist",
@@ -7019,6 +6666,12 @@ test.for(["unrelated", "reserved", "recorded"] as const)(
         parentReportStatus: "completed",
       },
     });
+    const failure =
+      binding === "direct read failure"
+        ? await failTopicReads(first, scope.workspaceId, context)
+        : undefined;
+    const dispatch = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
+    context.onTestFinished(() => dispatch.mockRestore());
     const restarted = await startDaemon(context, {
       cleanup: false,
       paseoHomeRoot: dirname(first.paseoHome),
@@ -7026,6 +6679,20 @@ test.for(["unrelated", "reserved", "recorded"] as const)(
       resumeOnStartup: false,
     });
     expect(restarted.daemon.getServerId()).toBe(serverId);
+    const messageId = JSON.stringify([serverId, child.id, id]);
+    const receipts = new MessageReceipts(join(restarted.paseoHome, "parent-report-receipts"));
+    if (failure) {
+      await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
+      const [record, report, options] = dispatch.mock.calls[0]!;
+      const server = dispatch.mock.contexts[0] as VoiceAssistantWebSocketServer;
+      expect(record).toMatchObject({ directParentReport: true, rootMessageId });
+      expect(record.taskId).toBeUndefined();
+      await expect(dispatch.mock.results[0]?.value).resolves.toBeUndefined();
+      await expect(server.dispatchFinishReport(record, report, options)).resolves.toBeUndefined();
+      await expect(receipts.outcome(mainAgent.id, messageId)).resolves.toBe("accepted");
+      expect(failure.read).toHaveBeenCalledWith(failure.file, "utf8");
+      failure.restore();
+    }
     const thread = new TopicThreadStore(restarted.paseoHome);
     const topicKey = `msg:${rootMessageId}`;
     const outcome = await vi.waitFor(
@@ -7046,7 +6713,7 @@ test.for(["unrelated", "reserved", "recorded"] as const)(
       },
       { timeout: 8000 },
     );
-    if (binding === "unrelated") {
+    if (binding === "unrelated" || failure) {
       expect(outcome.entries).toEqual([]);
       expect(outcome.delivered).toEqual([
         expect.objectContaining({
@@ -7054,7 +6721,7 @@ test.for(["unrelated", "reserved", "recorded"] as const)(
           text: expect.stringContaining(summary),
         }),
       ]);
-      expect(outcome.delivered[0]?.rootMessageId).toBeUndefined();
+      expect(outcome.delivered[0]?.rootMessageId).toBe(failure ? rootMessageId : undefined);
       expect(outcome.delivered[0]?.taskId).toBeUndefined();
     } else {
       expect(outcome.entries).toEqual([
@@ -8144,546 +7811,6 @@ test(
   TEST_TIMEOUT,
 );
 
-test.for([
-  {
-    checkpoint: "queued",
-    technical: "TS2307: Cannot find module 'missing'.",
-    redline: "TS2307: Cannot find module 'missing'; git checkout \".\"",
-  },
-  {
-    checkpoint: "queued",
-    technical: "TS2322: Type '1' is not assignable to type '\"git checkout src/index.ts\"'.",
-    redline:
-      "TS2322: Type '1' is not assignable to type '\"git checkout src/index.ts\"'. git checkout src/index.ts",
-  },
-  {
-    checkpoint: "queued",
-    technical: "TS2322: Type '1' is not assignable to type '\"git checkout 'src/index.ts'\"'.",
-    redline:
-      "TS2322: Type '1' is not assignable to type '\"git checkout 'src/index.ts'\"'. git checkout src/index.ts",
-  },
-  {
-    checkpoint: "queued",
-    technical: String.raw`TS2322: Type '1' is not assignable to type '"git checkout \"src/index.ts\"; 'label'"'.`,
-    redline:
-      String.raw`TS2322: Type '1' is not assignable to type '"git checkout \"src/index.ts\"; 'label'"'.` +
-      "\ngit checkout src/index.ts",
-  },
-  {
-    checkpoint: "queued",
-    technical: "TS2322: Type '1' is not assignable to type '\"git checkout 'src/index.ts'\"'.",
-    redline:
-      "TS2322: Type '1' is not assignable to type '\"unfinished. git checkout src/index.ts'.",
-  },
-  {
-    checkpoint: "queued",
-    technical: "TS2322: Type '1' is not assignable to type '`git checkout '${string}.ts'`'.",
-    redline:
-      "TS2322: Type '1' is not assignable to type '`git checkout '${string}.ts'`'. git checkout src/index.ts",
-  },
-  {
-    checkpoint: "queued",
-    technical:
-      "TS2322: Type '1' is not assignable to type '`git checkout '${{ readonly kind: \"'}\"; tag: `src/${T}\\`.ts`; } & string}.ts'`'.",
-    redline:
-      "TS2322: Type '1' is not assignable to type '`git checkout '${{ readonly kind: \"'}\"; tag: `src/${T}\\`.ts`; } & string}.ts'`'.\ngit checkout src/index.ts",
-  },
-  {
-    checkpoint: "queued",
-    technical:
-      "TS2322: Type '1' is not assignable to type '`git checkout '${{ readonly kind: \"'}\"; tag: `src/${T}\\`.ts`; } & string}.ts'`'.",
-    redline:
-      "TS2322: Type '1' is not assignable to type '`unfinished ${string. git checkout src/index.ts`'.",
-  },
-  {
-    checkpoint: "queued",
-    technical: "src/index.ts(1,7): error TS2322: Type 'number' is not assignable to type 'string'.",
-    redline:
-      "src/index.ts(1,7): error TS2322: Type 'number' is not assignable to type 'string'.\ngit checkout src/index.ts",
-  },
-  {
-    checkpoint: "queued",
-    technical: "TS2307: Cannot find module 'missing'.",
-    redline: "TS2307: Cannot find module 'missing'; git checkout src/index.ts",
-  },
-  {
-    checkpoint: "queued",
-    technical: "TS2307: Cannot find module 'missing'.",
-    redline: "TS2307: Cannot find module 'missing'; git checkout HEAD -- src/index.ts",
-  },
-  {
-    checkpoint: "before queueing",
-    technical: "tsc failed.",
-    redline: "TS2307: Cannot find module 'missing'; PM to pick option A/B",
-  },
-  {
-    checkpoint: "during handoff",
-    technical: "vitest failed.",
-    redline: "TS2307: Cannot find module 'missing'; UPDATE prod.users SET active = false",
-  },
-  {
-    checkpoint: "queued",
-    technical: "TS2307: Cannot find module 'missing'.",
-    redline: "TS2307: Cannot find module 'missing'; git checkout -f main",
-  },
-  {
-    checkpoint: "before queueing",
-    technical: "TS2307: Cannot find module 'missing'.",
-    redline: "TS2307: Cannot find module 'missing'; git checkout HEAD src/index.ts",
-  },
-  {
-    checkpoint: "queued",
-    technical: "TS2307: Cannot find module 'missing'.",
-    redline: "TS2307: Cannot find module 'missing'; git checkout .",
-  },
-  {
-    checkpoint: "queued",
-    technical: "TS2307: Cannot find module 'missing'.",
-    redline: "TS2307: Cannot find module 'missing'; git checkout -- src/index.ts",
-  },
-  {
-    checkpoint: "queued",
-    technical: "TS2307: Cannot find module 'missing'.",
-    redline: "TS2307: Cannot find module 'missing'; git restore --source=HEAD src/index.ts",
-  },
-  {
-    checkpoint: "during handoff",
-    technical: "TS2307: Cannot find module 'missing'.",
-    redline: "TS2307: Cannot find module 'missing'; PM must make the final call",
-  },
-  {
-    checkpoint: "during workspace archive",
-    technical: "TS2307: Cannot find module 'missing'.",
-    redline: "TS2307: Cannot find module 'missing'; PM must make the final call",
-  },
-  {
-    checkpoint: "queued when workspace archive fails",
-    technical: "TS2307: Cannot find module 'missing'.",
-    redline: "TS2307: Cannot find module 'missing'; PM must make the final call",
-  },
-] as const)(
-  "autopilot retires the old wake $checkpoint ($redline)",
-  async ({ checkpoint, technical, redline }, context) => {
-    const seenReports = vi.fn();
-    const childTurnEnd = Promise.withResolvers<void>();
-    context.onTestFinished(() => childTurnEnd.resolve());
-    const daemon = await startDaemon(context, {
-      mcpEnabled: true,
-      agentClients: createTestAgentClients({
-        async beforeTurnComplete(prompt) {
-          if (JSON.stringify(prompt).includes("Run autopilot report assignment"))
-            await childTurnEnd.promise;
-        },
-        onStartTurn: (prompt, _config, options) => {
-          if (JSON.stringify(prompt).includes("Run autopilot report assignment")) return;
-          const policy = options?.getMainControlAutopilotInstructions?.();
-          seenReports(typeof prompt === "string" ? prompt : JSON.stringify(prompt), policy);
-        },
-      }),
-    });
-    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
-      [CLIENT_CAPS.mainControlAutopilot]: true,
-      [CLIENT_CAPS.workspaceButlerV1]: true,
-    });
-    const config = { provider: "codex" as const, cwd: daemon.staticDir };
-    const workspace = await createWorkspace(
-      socket,
-      directoryWorkspace(daemon, {
-        title: "Report policy",
-        topic: { summary: "Report policy" },
-        mainAgent: { config },
-      }),
-    );
-    const workspaceId = workspace.workspace.id;
-    const mainAgentId = workspace.mainAgent!.id;
-    const manager = daemon.daemon.agentManager;
-    const notify = vi.spyOn(manager, "notifyPersistedBlockedSubagentReport");
-    context.onTestFinished(() => notify.mockRestore());
-    const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
-    const taskId = randomUUID();
-    const scope = { workspaceId, topicKey: `task:${taskId}` };
-    const child = await manager.createAgent(config, undefined, {
-      workspaceId,
-      labels: {
-        [PARENT_AGENT_ID_LABEL]: mainAgentId,
-        [PARENT_REPORTING_LABEL]: "explicit",
-        [TASK_ID_LABEL]: taskId,
-      },
-    });
-    await ledger.upsert(workspaceId, {
-      taskId,
-      title: "Report policy task",
-      status: "in_progress",
-      leadAgentId: child.id,
-      participants: [{ agentId: child.id, boundBy: mainAgentId }],
-    });
-    const mainTools = await connectTopicTaskTools(context, daemon, mainAgentId);
-    const sent = await mainTools.callTool({
-      name: "send_agent_prompt",
-      arguments: {
-        agentId: child.id,
-        prompt: "Run autopilot report assignment",
-        taskBinding: { taskId },
-        notifyOnFinish: false,
-      },
-    });
-    expect(sent.structuredContent).toMatchObject({ taskId });
-    const assignment = await vi.waitFor(() =>
-      parentReportDispatchSchema.parse(manager.captureDelegationReport(child.id)),
-    );
-    const tools = await connectTopicTaskTools(context, daemon, child.id);
-    await openInteractiveAgent(socket, mainAgentId);
-    const store = manager.mainControlAutopilot!;
-    await store.update(scope, "enable");
-    const submitReport = (summary: string) =>
-      tools.callTool({
-        name: "report_to_parent",
-        arguments: { status: "blocked", summary, dispatch: assignment },
-      });
-    const oldReport = "Build failed with a TypeScript diagnostic.";
-    expect(classifyAutopilotBlocker(oldReport, false)).toBe("technical");
-    const archivesBeforeLedgerWrite = checkpoint === "during workspace archive";
-    const archivesQueuedReport = checkpoint === "queued when workspace archive fails";
-    const archives = archivesBeforeLedgerWrite || archivesQueuedReport;
-    const queued = checkpoint === "queued" || archivesQueuedReport;
-    const interrupted = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    context.onTestFinished(() => release.resolve());
-    if (archivesBeforeLedgerWrite) {
-      const sync = WorkspaceTaskLedgerStore.prototype.syncFromTurnOutcome;
-      const write = vi.spyOn(WorkspaceTaskLedgerStore.prototype, "syncFromTurnOutcome");
-      context.onTestFinished(() => write.mockRestore());
-      let holdFirstReport = true;
-      write.mockImplementation(async function (this: WorkspaceTaskLedgerStore, ...args) {
-        if (holdFirstReport && args[0] === workspaceId && args[1] === taskId && args[3]?.reportId) {
-          holdFirstReport = false;
-          interrupted.resolve();
-          await release.promise;
-        }
-        return sync.apply(this, args);
-      });
-    }
-    const dispatch = VoiceAssistantWebSocketServer.prototype.dispatchFinishReport;
-    const intercept = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
-    context.onTestFinished(() => intercept.mockRestore());
-    intercept.mockImplementation(
-      function (this: VoiceAssistantWebSocketServer, record, report, options) {
-        if (queued || archivesBeforeLedgerWrite || !report.prompt.includes(oldReport))
-          return dispatch.call(this, record, report, options);
-        let calls = 0;
-        return dispatch.call(this, record, report, {
-          ...options,
-          async confirmBeforeDispatch() {
-            if (++calls === (checkpoint === "during handoff" ? 2 : 1)) {
-              interrupted.resolve();
-              await release.promise;
-            }
-            return options?.confirmBeforeDispatch?.();
-          },
-        });
-      },
-    );
-    const reportIsQueued = () =>
-      intercept.mock.contexts.some(
-        (server) =>
-          server instanceof VoiceAssistantWebSocketServer &&
-          server.hasPendingAutopilotReport(mainAgentId, scope.topicKey),
-      );
-    expect((await submitReport(oldReport)).isError).not.toBe(true);
-    if (queued) await vi.waitFor(() => expect(reportIsQueued()).toBe(true));
-    else await interrupted.promise;
-
-    const thread = new TopicThreadStore(daemon.paseoHome);
-    const oldPermit = await manager.authorizeWorkspaceAutopilot(workspaceId, mainAgentId);
-    expect(oldPermit()).toBe(true);
-    let archive: ReturnType<typeof holdWorkspaceArchive> | undefined;
-    try {
-      if (archives) {
-        const { socket: archiveSocket } = await daemon.connect(
-          "archive-control",
-          CURRENT_APP_VERSION,
-        );
-        archive = holdWorkspaceArchive(archiveSocket, workspaceId, true);
-        expect((await archive.checkpoint).getCommitted(workspaceId)?.archivedAt).toBeNull();
-        expect(oldPermit()).toBe(false);
-        if (archivesQueuedReport) {
-          archive.release();
-          expect((await archive.outcome).payload.error).toBe(
-            "Archive could not read the workspace",
-          );
-        }
-      } else {
-        // Resume may finish while a pre-pause dispatch is still awaiting confirmation.
-        const [paused, resumed] = await Promise.all([
-          store.update(scope, "pause"),
-          store.update(scope, "resume"),
-        ]);
-        expect(paused.status).toBe("paused");
-        expect(resumed.status).toBe("active");
-      }
-      release.resolve();
-      await vi.waitFor(async () => {
-        expect(await thread.list({ workspaceId, mainAgentId }, scope.topicKey)).toContainEqual(
-          expect.objectContaining({
-            text: oldReport,
-            reportStatus: "blocked",
-            authorAgentId: child.id,
-          }),
-        );
-        expect(reportIsQueued()).toBe(false);
-      });
-    } finally {
-      archive?.release();
-    }
-    if (archive) {
-      expect((await archive.outcome).payload.error).toBe("Archive could not read the workspace");
-      expect(oldPermit()).toBe(false);
-      expect((await manager.authorizeWorkspaceAutopilot(workspaceId, mainAgentId))()).toBe(true);
-      const entries = await thread.list({ workspaceId, mainAgentId }, scope.topicKey);
-      expect(entries.filter(({ text }) => text === oldReport)).toHaveLength(1);
-      const task = (await ledger.list(workspaceId)).find((item) => item.taskId === taskId);
-      expect(task?.status).toBe("in_progress");
-      expect(task?.blockingQuestion).toBeUndefined();
-    }
-    expect(seenReports).not.toHaveBeenCalled();
-    expect((await submitReport(technical)).isError).not.toBe(true);
-    await vi.waitFor(
-      () =>
-        expect(seenReports).toHaveBeenCalledWith(
-          expect.stringContaining(
-            technical.replaceAll("&", "&amp;").replaceAll("'", "&apos;").replaceAll('"', "&quot;"),
-          ),
-          expect.stringContaining("active for this turn only"),
-        ),
-      { timeout: 7_000 },
-    );
-    expect(seenReports.mock.calls.every(([prompt]) => !prompt.includes(oldReport))).toBe(true);
-    if (archives) {
-      const reportIds = (summary: string) =>
-        new Set(
-          intercept.mock.calls
-            .filter(([, report]) => report.prompt.includes(summary))
-            .map(([, report]) => report.id),
-        );
-      const oldIds = reportIds(oldReport);
-      const newIds = reportIds(technical);
-      expect(oldIds.size).toBe(1);
-      expect(newIds.size).toBe(1);
-      expect([...newIds].every((id) => !oldIds.has(id))).toBe(true);
-    }
-    await vi.waitFor(() => expect(manager.hasInFlightRun(mainAgentId)).toBe(false));
-    expect(seenReports).toHaveBeenCalledTimes(1);
-    const task = (await ledger.list(workspaceId)).find((item) => item.taskId === taskId);
-    expect(task?.status).toBe("in_progress");
-    expect(task?.blockingQuestion).toBeUndefined();
-    expect(notify).not.toHaveBeenCalled();
-
-    // Another participant prevents the ordinary silent task report shortcut.
-    const teammate = await manager.createAgent(config, undefined, { workspaceId });
-    await ledger.upsert(workspaceId, {
-      ...task!,
-      participants: [
-        { agentId: child.id, boundBy: mainAgentId },
-        { agentId: teammate.id, boundBy: mainAgentId },
-      ],
-    });
-    expect((await submitReport(redline)).isError).not.toBe(true);
-    await vi.waitFor(async () => {
-      const blocked = (await ledger.list(workspaceId)).find((item) => item.taskId === taskId);
-      expect(blocked).toMatchObject({ status: "awaiting_decision", blockingQuestion: redline });
-      expect(store.get(scope).pauseReason).toBe("redline_gate");
-      expect(notify).toHaveBeenCalledTimes(1);
-      expect(await thread.list({ workspaceId, mainAgentId }, scope.topicKey)).toContainEqual(
-        expect.objectContaining({
-          text: redline,
-          reportStatus: "blocked",
-          authorAgentId: child.id,
-        }),
-      );
-    });
-    expect(seenReports).toHaveBeenCalledTimes(1);
-  },
-  TEST_TIMEOUT,
-);
-
-// From tsc 5.9.3 --noEmit --pretty false on an object with an optional template-literal property.
-const optionalPropertyDiagnostic =
-  "optional-property.ts(1,7): error TS2322: Type 'number' is not assignable to type '{ required: number; path?: `git checkout '${string}.ts'`; }'.";
-
-test.for([false, true])(
-  "protects an unscoped report_to_parent redline (verified workspace: %s)",
-  async (verifiedWorkspace, context) => {
-    const childPrompt = "Keep the reporting turn open";
-    const childStarted = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    context.onTestFinished(() => release.resolve());
-    const mainTurns = vi.fn();
-    const daemon = await startDaemon(context, {
-      mcpEnabled: true,
-      agentClients: createTestAgentClients({
-        onStartTurn: (prompt, _config, options) => {
-          if (prompt === childPrompt) childStarted.resolve();
-          else mainTurns(prompt, options?.getMainControlAutopilotInstructions?.());
-        },
-        async beforeTurnComplete(prompt) {
-          if (prompt === childPrompt) await release.promise;
-        },
-      }),
-    });
-    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
-      [CLIENT_CAPS.mainControlAutopilot]: true,
-      [CLIENT_CAPS.workspaceButlerV1]: true,
-    });
-    const config = { provider: "codex" as const, cwd: daemon.staticDir };
-    const workspaceWrites = vi.spyOn(FileBackedWorkspaceRegistry.prototype, "upsert");
-    context.onTestFinished(() => workspaceWrites.mockRestore());
-    const { workspace, mainAgent } = await createWorkspace(
-      socket,
-      directoryWorkspace(daemon, {
-        title: "Unscoped redline",
-        mainAgent: { config },
-        ...(verifiedWorkspace ? { topic: { summary: "Workspace decisions" } } : {}),
-      }),
-    );
-    const scope = { workspaceId: workspace.id };
-    const manager = daemon.daemon.agentManager;
-    if (!mainAgent) throw new Error("Missing Main Control");
-    await openInteractiveAgent(socket, mainAgent.id);
-    const child = await manager.createAgent(config, undefined, {
-      ...scope,
-      labels: {
-        [PARENT_AGENT_ID_LABEL]: mainAgent.id,
-        [PARENT_REPORTING_LABEL]: "explicit",
-      },
-    });
-    const tools = new Client({ name: "unscoped-redline-child", version: "1" });
-    context.onTestFinished(() => tools.close());
-    await tools.connect(
-      new StreamableHTTPClientTransport(
-        new URL(`http://127.0.0.1:${daemon.port}/mcp/agents?callerAgentId=${child.id}`),
-      ),
-    );
-    const updateAutopilot = (action: "enable" | "resume") =>
-      request(
-        socket,
-        { type: "main_control.update_autopilot.request", ...scope, action },
-        "main_control.update_autopilot.response",
-      ).then(({ payload }) => payload);
-    if (verifiedWorkspace)
-      await expect(updateAutopilot("enable")).resolves.toMatchObject({
-        state: { status: "active" },
-        error: null,
-      });
-    await request(
-      socket,
-      { type: "send_agent_message_request", agentId: child.id, text: childPrompt },
-      "send_agent_message_response",
-    );
-    await childStarted.promise;
-    if (!verifiedWorkspace) {
-      const write = workspaceWrites.mock.calls.findIndex(
-        ([entry]) => entry.workspaceId === workspace.id,
-      );
-      const registry = workspaceWrites.mock.contexts[write] as FileBackedWorkspaceRegistry;
-      await registry.remove(workspace.id);
-      await expect(registry.get(workspace.id)).resolves.toBeNull();
-    }
-    const dispatch = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
-    context.onTestFinished(() => dispatch.mockRestore());
-    const summary = "A human must authorize this action.";
-    const result = await tools.callTool({
-      name: "report_to_parent",
-      arguments: { status: "blocked", blockerCategory: "redline", summary },
-    });
-    if (!verifiedWorkspace) {
-      expect(result.isError).toBe(true);
-      expect(JSON.stringify(result.content)).toContain("verified workspace decision");
-      const classified = await tools.callTool({
-        name: "report_to_parent",
-        arguments: {
-          status: "blocked",
-          summary: "Please approve restarting the production service.\nThe change is pending.",
-        },
-      });
-      expect(classified.isError).toBe(true);
-      expect(JSON.stringify(classified.content)).toContain("verified workspace decision");
-      expect(dispatch).not.toHaveBeenCalled();
-      expect(
-        await createJsonFinishSubscriptionStore(
-          daemon.paseoHome,
-          "finish-followup-reports.json",
-        ).list(),
-      ).toEqual([]);
-      const ordinary = await tools.callTool({
-        name: "report_to_parent",
-        arguments: {
-          status: "blocked",
-          summary: "Please approve the button label used on the permissions page.",
-        },
-      });
-      expect(ordinary.structuredContent).toMatchObject({ success: true, deliveryStatus: "queued" });
-      release.resolve();
-      await vi.waitFor(() => expect(dispatch).toHaveBeenCalled());
-      await expect(dispatch.mock.results[0]?.value).resolves.toBeUndefined();
-      await vi.waitFor(() =>
-        expect(mainTurns).toHaveBeenCalledExactlyOnceWith(
-          expect.stringContaining("Please approve the button label used on the permissions page."),
-          undefined,
-        ),
-      );
-      return;
-    }
-    expect(result.structuredContent).toMatchObject({ success: true, deliveryStatus: "queued" });
-    await vi.waitFor(() => expect(dispatch).toHaveBeenCalled());
-    const [record] = dispatch.mock.calls[0]!;
-    expect(record.taskId).toBeUndefined();
-    expect(record.rootMessageId).toBeUndefined();
-    expect(record.reportTurnId).toEqual(expect.any(String));
-    const list = () =>
-      request(
-        socket,
-        { type: "workspace.durable_item.list.request", ...scope, statusFilter: "pending" },
-        "workspace.durable_item.list.response",
-      ).then(({ payload }) => payload);
-
-    await expect(dispatch.mock.results[0]?.value).resolves.toBeUndefined();
-    const { items, error } = await list();
-    expect(error).toBeNull();
-    expect(items).toMatchObject([
-      { kind: "decision", sourceAgentId: child.id, sourceTurnId: record.reportTurnId, summary },
-    ]);
-    const [item] = items;
-    expect(item?.topicKey).toBeUndefined();
-    await expect(updateAutopilot("resume")).resolves.toMatchObject({
-      state: null,
-      error: expect.stringContaining("pending authorization"),
-    });
-    expect(mainTurns).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(summary), undefined);
-    const { payload: decision } = await request(
-      socket,
-      {
-        type: "workspace.durable_item.decide.request",
-        ...scope,
-        durableItemRequestId: item!.requestId,
-        expectedRevision: item!.revision,
-        decision: "approve",
-      },
-      "workspace.durable_item.decide.response",
-    );
-    expect(decision).toMatchObject({
-      item: { status: "decided", decision: "approve" },
-      error: null,
-    });
-    await vi.waitFor(async () =>
-      expect(await updateAutopilot("resume")).toMatchObject({
-        state: { status: "active" },
-        error: null,
-      }),
-    );
-  },
-  TEST_TIMEOUT,
-);
-
 async function prepareTaskRedlineDispatch(context: TestContext) {
   const servers = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "beginAcceptingConnections");
   context.onTestFinished(() => servers.mockRestore());
@@ -8781,123 +7908,46 @@ async function prepareTaskRedlineDispatch(context: TestContext) {
   };
 }
 
-test(
-  "interleaves same-task redline reports and a duplicate without borrowing the new gate",
-  async (context) => {
-    const testReport = await prepareTaskRedlineDispatch(context);
-    const { ledger, store, scope, dispatch, messageId, mainTurns } = testReport;
-    const applied = Promise.withResolvers<string>();
-    const release = Promise.withResolvers<void>();
-    const firstId = randomUUID();
-    const secondId = randomUUID();
-    const interrupted = new Error("Interrupted after committing the first report");
-    const sync = ledger.syncFromTurnOutcome;
-    const write = vi.spyOn(WorkspaceTaskLedgerStore.prototype, "syncFromTurnOutcome");
-    const firstMessageId = messageId(firstId);
-    let held = false;
-    write.mockImplementation(async function (this: WorkspaceTaskLedgerStore, ...args) {
-      const task = await sync.apply(this, args);
-      if (!held && args[3]?.reportId && task?.blockingQuestionGeneration) {
-        const [, reportMessageId] = JSON.parse(args[3].reportId);
-        if (reportMessageId === firstMessageId) {
-          held = true;
-          applied.resolve(task.blockingQuestionGeneration);
-          await release.promise;
-          throw interrupted;
-        }
-      }
-      return task;
-    });
-    context.onTestFinished(() => {
-      release.resolve();
-      write.mockRestore();
-    });
-    const first = expect(dispatch(firstId)).rejects.toBe(interrupted);
-    const firstGeneration = await applied.promise;
-    const retry = expect(dispatch(firstId)).resolves.toBeUndefined();
-    const registerGate = vi.spyOn(store, "registerGate");
-    context.onTestFinished(() => registerGate.mockRestore());
-    try {
-      await dispatch(secondId);
-      const current = await testReport.readTask();
-      expect(current.decisionRef).toEqual({ requestId: current.blockingQuestionGeneration });
-      const gates = [firstGeneration, current.decisionRef!.requestId].map((id) => ({
-        workspaceId: scope.workspaceId,
-        topicKey: scope.topicKey,
-        id: autopilotGateId("durable", scope.workspaceId, id),
-      }));
-      expect(current.blockingQuestionGeneration).not.toBe(firstGeneration);
-      expect(await testReport.readGates()).toEqual(gates);
-      registerGate.mockClear();
-      release.resolve();
-      await first;
-      await retry;
-      expect(
-        registerGate.mock.calls.every(
-          ([, id]) => id === autopilotGateId("durable", scope.workspaceId, firstGeneration),
-        ),
-      ).toBe(true);
-      expect(await testReport.readTask()).toEqual(current);
-      expect(await testReport.readGates()).toEqual(gates);
-      expect((await testReport.readEntries()).map((entry) => entry.sourceMessageId)).toEqual([
-        messageId(secondId),
-        firstMessageId,
-      ]);
-      await expect(testReport.receiptOutcome(firstId)).resolves.toBe("accepted");
-      expect(mainTurns).not.toHaveBeenCalled();
-    } finally {
-      release.resolve();
-    }
-  },
-  TEST_TIMEOUT,
-);
-
-test.for(["gate", "topic entry"] as const)(
-  "retries the same task redline after a failed %s write",
-  async (stage, context) => {
-    const testReport = await prepareTaskRedlineDispatch(context);
-    const { store, scope, summary, dispatch, messageId, mainTurns } = testReport;
-    const failedWrite = new Error(`Could not persist the ${stage}`);
-    const registerGate = vi.spyOn(store, "registerGate");
-    const append = vi.spyOn(TopicThreadStore.prototype, "appendReportEntry");
-    context.onTestFinished(() => {
-      registerGate.mockRestore();
-      append.mockRestore();
-    });
-    const id = randomUUID();
-    if (stage === "gate") registerGate.mockRejectedValue(failedWrite);
-    else append.mockRejectedValueOnce(failedWrite);
-    await expect(dispatch(id)).rejects.toBe(failedWrite);
-    await expect(testReport.receiptOutcome(id)).resolves.toBe("absent");
-    const written = await testReport.readTask();
-    expect(written).toMatchObject({
-      blockingQuestion: summary,
-      blockingQuestionGeneration: expect.any(String),
-    });
-    await expect(testReport.readEntries()).resolves.toEqual([]);
-    registerGate.mockRestore();
-    await expect(dispatch(id)).resolves.toBeUndefined();
-    await expect(testReport.readTask()).resolves.toEqual(written);
-    await expect(testReport.readGates()).resolves.toEqual([
-      {
-        ...scope,
-        id: autopilotGateId("durable", scope.workspaceId, written.decisionRef!.requestId),
-      },
-    ]);
-    await expect(testReport.readEntries()).resolves.toMatchObject([
-      { sourceMessageId: messageId(id), text: summary, blockerCategory: "redline" },
-    ]);
-    await expect(testReport.receiptOutcome(id)).resolves.toBe("accepted");
-    expect(mainTurns).not.toHaveBeenCalled();
-  },
-  TEST_TIMEOUT,
-);
+test("delivers concurrent redlines once each and creates no decision", async (context) => {
+  const report = await prepareTaskRedlineDispatch(context);
+  const first = randomUUID();
+  const second = randomUUID();
+  expect(await report.reserve(first)).toBe(true);
+  expect(await report.reserve(second)).toBe(true);
+  await Promise.all([
+    report.dispatchSaved(first),
+    report.dispatchSaved(first),
+    report.dispatchSaved(second),
+  ]);
+  await expect(report.receiptOutcome(first)).resolves.toBe("accepted");
+  await expect(report.receiptOutcome(second)).resolves.toBe("accepted");
+  expect(
+    report.mainTurns.mock.calls
+      .flatMap(([prompt]) => (typeof prompt === "string" ? [prompt] : []))
+      .join("\n")
+      .match(/wait for their explicit answer/gu),
+  ).toHaveLength(2);
+  const task = await report.readTask();
+  expect(task.status).toBe("in_progress");
+  expect(task.decisionRef).toBeUndefined();
+  await expect(report.readEntries()).resolves.toEqual([]);
+  await expect(report.readGates()).resolves.toEqual([]);
+});
 
 test(
-  "recovers the first report receipt atomically and leaves a newer blocker current on replay",
+  "recovers a failed task write and leaves newer task changes intact on replay",
   async (context) => {
-    const { ledger, scope, taskId, reserve, dispatchSaved, dispatch, readCommitted, readTask } =
-      await prepareTaskRedlineDispatch(context);
+    const {
+      ledger,
+      scope,
+      taskId,
+      reserve,
+      dispatchSaved,
+      dispatch,
+      readCommitted,
+      readTask,
+      messageId,
+    } = await prepareTaskRedlineDispatch(context);
     const first = randomUUID();
     const second = randomUUID();
     expect(await reserve(first)).toBe(true);
@@ -8915,14 +7965,15 @@ test(
       fault.mockRestore();
     }
     await dispatch(second);
-    const current = await readCommitted();
-    expect(current.appliedReportIds).toHaveLength(2);
-    expect(current.appliedReportIds?.map((token) => JSON.parse(token)[1])).toEqual([
-      expect.stringContaining(first),
-      expect.stringContaining(second),
-    ]);
+    const afterSecond = await readCommitted();
     await expect(dispatchSaved(first)).resolves.toBeUndefined();
-    await expect(readCommitted()).resolves.toEqual(current);
+    const current = await readCommitted();
+    expect(current.appliedReportIds).toEqual([
+      ...(afterSecond.appliedReportIds ?? []),
+      messageId(first),
+    ]);
+    expect(current).toMatchObject({ status: "in_progress" });
+    expect(current.decisionRef).toBeUndefined();
     await expect(readTask()).resolves.toEqual(current);
     await ledger.upsert(scope.workspaceId, { taskId, status: "canceled" });
     await expect(dispatchSaved(first)).resolves.toBeUndefined();
@@ -8962,7 +8013,7 @@ test(
     expect(recreated.rootMessageId).toBeUndefined();
     await dispatchSaved(first);
     expect(mainTurns.mock.calls.map(([prompt]) => JSON.stringify(prompt))).toEqual([
-      expect.stringContaining("The task was not updated."),
+      expect.stringContaining("Reassign it with send_agent_prompt and taskBinding"),
     ]);
     await expect(receiptOutcome(first)).resolves.toBe("accepted");
     await expect(readCommitted()).resolves.toEqual(recreated);
@@ -9053,14 +8104,13 @@ test.for([
     const rows = (await restarted.daemon.agentManager.readStoredTimeline(stored, { limit: 0 }))
       .rows;
     const delivered = rows.find(
-      ({ item }) => item.type === "tool_call" && item.agentMessage?.text?.startsWith(original),
+      ({ item }) => item.type === "tool_call" && item.agentMessage?.text?.includes(original),
     );
     if (delivered?.item.type !== "tool_call") throw new Error("Missing original report");
-    expect(delivered.item.agentMessage?.reportStatus).toBeUndefined();
+    expect(delivered.item.agentMessage?.reportStatus).toBe(status);
     expect(delivered.item.agentMessage?.text).toContain(
-      "The task was not updated. Reassign it with send_agent_prompt and taskBinding",
+      "Reassign it with send_agent_prompt and taskBinding",
     );
-    expect(delivered.item.agentMessage?.text).toContain("the new dispatch receipt");
     const tasks = await request(
       reader,
       { type: "workspace.tasks.list.request", workspaceId: workspace.id },
@@ -9086,63 +8136,37 @@ test.for([
   TEST_TIMEOUT,
 );
 
-test.for(["ledger", "gate"] as const)(
-  "rejects a task redline revoked after preparing the %s file",
-  async (stage, context) => {
-    const report = await prepareTaskRedlineDispatch(context);
-    const { daemon, scope, store } = report;
-    const id = randomUUID();
-    expect(await report.reserve(id)).toBe(true);
-    const initialTask = await report.readCommitted();
-    const { socket } = await daemon.connect("redline-archive", CURRENT_APP_VERSION);
-    const prepared = Promise.withResolvers<void>();
-    const releaseWrite = Promise.withResolvers<void>();
-    const originalWrite = fs.writeFile;
-    const file = stage === "ledger" ? `${scope.workspaceId}.json` : "main-control-autopilot.json";
-    const write = vi.spyOn(fs, "writeFile").mockImplementation(async (...args) => {
-      await originalWrite(...args);
-      if (!basename(String(args[0])).startsWith(`.${file}.`)) return;
-      prepared.resolve();
-      await releaseWrite.promise;
-    });
-    context.onTestFinished(() => {
-      releaseWrite.resolve();
-      write.mockRestore();
-    });
-    const dispatch = expect(report.dispatchSaved(id)).rejects.toThrow(
-      "verified workspace decision",
-    );
-    await prepared.promise;
-    const archive = holdWorkspaceArchive(socket, scope.workspaceId, true);
-    try {
-      await archive.checkpoint;
-      releaseWrite.resolve();
-      await dispatch;
-      const committed = await report.readCommitted();
-      if (stage === "ledger") expect(committed).toEqual(initialTask);
-      else expect(committed).toMatchObject({ decisionRef: { requestId: expect.any(String) } });
-      expect(await report.readGates()).toEqual([]);
-      expect(store.get(scope)).toMatchObject({ status: "active" });
-      await expect(report.readEntries()).resolves.toEqual([]);
-      await expect(report.receiptOutcome(id)).resolves.toBe("absent");
-    } finally {
-      releaseWrite.resolve();
-      archive.release();
+test("rechecks the direct parent after it is archived during enqueue", async (context) => {
+  const report = await prepareTaskRedlineDispatch(context);
+  const release = Promise.withResolvers<void>();
+  const checking = Promise.withResolvers<void>();
+  context.onTestFinished(() => release.resolve());
+  const ensure = AgentManager.prototype.streamAgent;
+  const stream = vi.spyOn(AgentManager.prototype, "streamAgent");
+  context.onTestFinished(() => stream.mockRestore());
+  stream.mockImplementation(async function* (this: AgentManager, ...args) {
+    if (args[0] === report.mainAgentId) {
+      checking.resolve();
+      await release.promise;
     }
-    await archive.outcome;
-    write.mockRestore();
-    const task = await report.readTask();
-    expect(task).toMatchObject({
-      blockingQuestion: report.summary,
-      decisionRef: { requestId: expect.any(String) },
-    });
-    expect(task.decisionRef).not.toEqual(initialTask.decisionRef);
-    await expect(report.dispatch(id)).resolves.toBeUndefined();
-    if (stage === "gate") await expect(report.readTask()).resolves.toEqual(task);
-    await expect(report.receiptOutcome(id)).resolves.toBe("accepted");
-  },
-  TEST_TIMEOUT,
-);
+    yield* ensure.apply(this, args);
+  });
+  const id = randomUUID();
+  const result = report.dispatch(id);
+  const rejected = expect(result).rejects.toThrow();
+  await Promise.race([checking.promise, result]);
+  try {
+    const storage = report.daemon.daemon.agentStorage;
+    const parent = await storage.get(report.mainAgentId);
+    if (!parent) throw new Error("Expected a stored parent");
+    await storage.upsert({ ...parent, archivedAt: new Date().toISOString() });
+  } finally {
+    release.resolve();
+  }
+  await rejected;
+  expect(report.mainTurns).not.toHaveBeenCalled();
+  await expect(report.receiptOutcome(id)).resolves.toBe("absent");
+});
 
 test.for(["with task", "without task"] as const)(
   "delivers a structured redline to a valid ordinary direct parent %s",
@@ -9202,7 +8226,9 @@ test.for(["with task", "without task"] as const)(
         agentMessage: expect.objectContaining({
           reportStatus: "blocked",
           blockerCategory: "redline",
-          text: `Report to parent (blocked):\n\n${summary}`,
+          text:
+            "Human approval required. Explain this to the user and wait for their explicit answer. Never approve or proceed on the user's behalf.\n\n" +
+            `Report to parent (blocked):\n\n${summary}`,
         }),
       }),
     );
@@ -9231,7 +8257,6 @@ test(
       create(config, {}),
     );
     await openInteractiveAgent(socket, main.id);
-    const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
     const timestamp = new Date().toISOString();
     await fs.mkdir(join(daemon.paseoHome, "tasks"), { recursive: true });
     const ledgerFile = join(daemon.paseoHome, "tasks", `${workspace.id}.json`);
@@ -9250,76 +8275,23 @@ test(
         },
       ]),
     );
-    const [migrated] = await ledger.list(workspace.id);
-    const [reloaded] = await new WorkspaceTaskLedgerStore(daemon.paseoHome).list(workspace.id);
-    expect(reloaded).toEqual(migrated);
-    const durable = openDurableItemStore({
-      paseoHome: daemon.paseoHome,
-      serverId: daemon.daemon.getServerId(),
-      workspaceRegistry: new FileBackedWorkspaceRegistry(
-        join(daemon.paseoHome, "projects", "workspaces.json"),
-        createTestLogger(),
-      ),
-      agentStorage: daemon.daemon.agentStorage,
-    });
-    const item = await durable.get({
-      workspaceId: workspace.id,
-      serverId: daemon.daemon.getServerId(),
-      requestId: migrated!.decisionRef!.requestId,
-    });
-    expect(item).toMatchObject({
-      status: "pending",
-      sourceAgentId: main.id,
-      source: {
-        type: "legacy_task_question",
-        token: migrated!.blockingQuestionGeneration,
-        protection: "human",
-      },
-    });
-    expect(item?.topicKey).toBeUndefined();
+    const before = await readFile(ledgerFile, "utf8");
     const tasksResponse = await request(
       socket,
       { type: "workspace.tasks.list.request", workspaceId: workspace.id },
       "workspace.tasks.list.response",
     );
     expect(tasksResponse.payload.tasks).toMatchObject([
-      {
-        decisionRef: migrated!.decisionRef,
-        blockingQuestion: "Which scope?",
-        blockingQuestionGeneration: migrated!.blockingQuestionGeneration,
-      },
+      { taskId: "legacy-task", status: "in_progress" },
     ]);
+    expect(tasksResponse.payload.tasks[0]?.blockingQuestion).toBeUndefined();
     const itemsResponse = await request(
       socket,
       { type: "workspace.durable_item.list.request", workspaceId: workspace.id },
       "workspace.durable_item.list.response",
     );
-    expect(itemsResponse.payload.items).toEqual([item]);
-    const decision = {
-      type: "workspace.durable_item.decide.request",
-      workspaceId: workspace.id,
-      durableItemRequestId: migrated!.decisionRef!.requestId,
-      decision: "reject",
-    } as const;
-    const stale = await request(
-      socket,
-      { ...decision, expectedRevision: 1 },
-      "workspace.durable_item.decide.response",
-    );
-    expect(stale.payload.item).toMatchObject({ status: "pending", revision: 0 });
-    const accepted = await request(
-      socket,
-      { ...decision, expectedRevision: 0 },
-      "workspace.durable_item.decide.response",
-    );
-    expect(accepted.payload.item).toMatchObject({
-      status: "decided",
-      revision: 1,
-      decision: "reject",
-    });
-    const [settled] = await ledger.list(workspace.id);
-    expect(settled).toMatchObject({ status: "in_progress" });
-    expect(settled?.decisionRef).toBeUndefined();
+    expect(itemsResponse.payload.items).toEqual([]);
+    expect(await readFile(ledgerFile, "utf8")).toBe(before);
     const child = await manager.createAgent(config, undefined, {
       workspaceId: workspace.id,
       labels: { [PARENT_AGENT_ID_LABEL]: main.id, [PARENT_REPORTING_LABEL]: "explicit" },
@@ -9348,7 +8320,7 @@ test.for([
   { status: "blocked", first: "report" },
   { status: "blocked", first: "notification" },
 ] as const)(
-  "batches a receipt-bound $status report with an automatic finish ($first first) without waking a stale legacy topic",
+  "delivers a receipt-bound $status report and an automatic finish ($first queued first) without waking a stale legacy topic",
   async ({ status, first }, context) => {
     const servers = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "beginAcceptingConnections");
     context.onTestFinished(() => servers.mockRestore());
@@ -9405,8 +8377,8 @@ test.for([
     );
     context.onTestFinished(() => unsubscribe());
     expect(workspace.topic).toBeUndefined();
-    await store.update(scope, "enable");
     await store.update(staleTopic, "enable");
+    expect(store.setting(scope).status).toBe("off");
     expect(store.setting(staleTopic).status).toBe("active");
     const rejected = await mainTools.callTool({
       name: "upsert_workspace_task",
@@ -9414,7 +8386,7 @@ test.for([
     });
     expect(rejected.content).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ text: expect.stringContaining("request_human_decision") }),
+        expect.objectContaining({ text: expect.stringContaining("are retired") }),
       ]),
     );
     expect(await ledger.readCommitted(workspace.id)).toEqual([]);
@@ -9501,18 +8473,17 @@ test.for([
     const reportMessageId = JSON.stringify([serverId, child.id, report.id]);
     const receipts = new MessageReceipts(join(daemon.paseoHome, "parent-report-receipts"));
     await expect(receipts.outcome(main.id, reportMessageId)).resolves.toBe("accepted");
-    const parentTurns = turns.mock.calls.filter(([prompt]) =>
-      JSON.stringify(prompt).includes(summary),
-    );
-    expect(parentTurns).toHaveLength(1);
-    const parentPrompt = JSON.stringify(parentTurns[0]?.[0]);
     const automaticSource = `source-agent-id=\\"${automatic.id}\\"`;
     const reportSource = `source-agent-id=\\"${child.id}\\"`;
-    expect(parentPrompt).toContain(automaticSource);
-    expect(parentPrompt).toContain(reportSource);
-    expect(parentPrompt.indexOf(reportSource) < parentPrompt.indexOf(automaticSource)).toBe(
-      first === "report",
+    const turnPrompts = () => turns.mock.calls.map(([prompt]) => JSON.stringify(prompt));
+    await vi.waitFor(
+      () =>
+        expect(turnPrompts().filter((prompt) => prompt.includes(automaticSource))).toHaveLength(1),
+      { timeout: 8_000 },
     );
+    expect(turnPrompts().filter((prompt) => prompt.includes(reportSource))).toEqual([
+      expect.stringContaining(summary),
+    ]);
     const delivered = manager
       .fetchTimeline(main.id, { limit: 0 })
       .rows.find(
@@ -9522,7 +8493,7 @@ test.for([
     expect(delivered?.item).toMatchObject({
       agentMessage: {
         reportStatus: status,
-        text: `Report to parent (${status}):\n\n${summary}`,
+        text: expect.stringContaining(`Report to parent (${status}):\n\n${summary}`),
       },
     });
     if (delivered?.item.type !== "tool_call") throw new Error("Missing Main Control report");
@@ -9546,25 +8517,9 @@ test.for([
       "workspace.durable_item.list.response",
     );
     expect(payload.error).toBeNull();
-    if (status === "blocked") {
-      expect(current).toMatchObject({
-        taskId: task.taskId,
-        status: "awaiting_decision",
-        decisionRef: { requestId: expect.any(String) },
-        blockingQuestion: summary,
-        blockingQuestionGeneration: current!.decisionRef!.requestId,
-      });
-      expect(payload.items).toMatchObject([
-        {
-          requestId: current!.decisionRef!.requestId,
-          status: "pending",
-          source: { type: "task_report", protection: "human", taskCreatedAt: current!.createdAt },
-        },
-      ]);
-      expect(payload.items[0]?.topicKey).toBeUndefined();
-    } else {
-      expect(payload.items).toEqual([]);
-    }
+    expect(payload.items).toEqual([]);
+    expect(current).toMatchObject({ status: "in_progress" });
+    expect(current?.decisionRef).toBeUndefined();
     const [stored] = await ledger.readCommittedRecords(workspace.id);
     expect(stored).not.toHaveProperty("blockingQuestion");
     expect(stored).not.toHaveProperty("blockingQuestionGeneration");
@@ -9628,1046 +8583,126 @@ test(
   TEST_TIMEOUT,
 );
 
-function observeCompletedReportReplay(
-  context: TestContext,
-  scenario: { route: string; replay?: "legacy" | "structured" },
-) {
-  if (!scenario.replay) return async () => {};
-  const dispatch = VoiceAssistantWebSocketServer.prototype.dispatchFinishReport;
-  const dispatched = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
-  context.onTestFinished(() => dispatched.mockRestore());
-  return async (
-    socket: WebSocket,
-    scope: { workspaceId: string; topicKey: string },
-    mainAgentId: string,
-    daemon: TestPaseoDaemon,
-  ) => {
-    const [record, report, options] = dispatched.mock.calls[0]!;
-    const server = dispatched.mock.contexts[0] as VoiceAssistantWebSocketServer;
-    await expect(dispatched.mock.results[0]?.value).resolves.toBeUndefined();
-    await expect(dispatch.call(server, record, report, options)).resolves.toBeUndefined();
-    const switchedCategory = dispatch.call(
-      server,
-      record,
-      { ...report, blockerCategory: "technical" },
-      options,
-    );
-    if (scenario.replay === "structured")
-      await expect(switchedCategory).rejects.toThrow("agent_request_key_conflict");
-    else await expect(switchedCategory).resolves.toBeUndefined();
-    const { payload } = await request(
-      socket,
-      { type: "main_control.update_autopilot.request", ...scope, action: "resume" },
-      "main_control.update_autopilot.response",
-    );
-    expect(payload.state).toBeNull();
-    expect(payload.error).toContain("pending authorization");
-    const topic = await request(
-      socket,
-      { type: "workspace.topic.list_entries.request", ...scope, mainAgentId },
-      "workspace.topic.list_entries.response",
-    );
-    expect(
-      topic.payload.entries
-        .filter((entry) => entry.origin === "subagent_report")
-        .map((entry) => entry.blockerCategory),
-    ).toEqual([report.blockerCategory]);
-    if (scenario.replay !== "structured") return;
-    const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
-    const taskId = scope.topicKey.slice(5);
-    const boundTask = (await ledger.readCommittedRecords(scope.workspaceId)).find(
-      (candidate) => candidate.taskId === taskId,
-    );
-    const binding = boundTask?.localTaskReports?.find(({ reportId }) => reportId === report.id);
-    if (!boundTask || !binding) {
-      throw new Error("Missing the original report's verified task binding");
-    }
-    const bindReplay = (reportId: string) =>
-      expect(
-        ledger.reserveLocalTaskReport(
-          scope.workspaceId,
-          taskId,
-          binding,
-          reportId,
-          boundTask.createdAt,
-        ),
-      ).resolves.toBe(true);
-
-    const recoveringReport = { ...report, id: randomUUID() };
-    await bindReplay(recoveringReport.id);
-    const messageId = JSON.stringify([
-      daemon.daemon.getServerId(),
-      record.childAgentId,
-      recoveringReport.id,
-    ]);
-    const receipts = new MessageReceipts(join(daemon.paseoHome, "parent-report-receipts"));
-    const leavePending = new AgentRequestOutcomeUnknownError();
-    await expect(
-      receipts.send({
-        agentId: mainAgentId,
-        messageId,
-        request: {
-          prompt: report.prompt,
-          parentReportStatus: report.parentReportStatus,
-          title: report.title,
-          sourceAgentId: record.childAgentId,
-          sourceAgentServerId: record.serverId,
-          activeTurnBehavior: "steer",
-        },
-        send: async (begin) => {
-          await begin();
-          throw leavePending;
-        },
-      }),
-    ).rejects.toBe(leavePending);
-    const replay = () => dispatch.call(server, record, recoveringReport, options);
-    await expect(replay()).rejects.toBeInstanceOf(AgentRequestOutcomeUnknownError);
-    await expect(receipts.outcome(mainAgentId, messageId)).resolves.toBe("unknown");
-    await ledger.syncFromTurnOutcome(scope.workspaceId, taskId, {}, { reportId: messageId });
-    const thread = new TopicThreadStore(daemon.paseoHome);
-    await thread.appendReportEntry({
-      ...scope,
-      mainAgentId,
-      taskId: scope.topicKey.slice(5),
-      authorAgentId: record.childAgentId,
-      sourceMessageId: messageId,
-      reportStatus: "blocked",
-      text: report.prompt.slice("Report to parent (blocked):\n\n".length),
-    });
-    await expect(replay()).rejects.toBeInstanceOf(AgentRequestOutcomeUnknownError);
-    await expect(receipts.outcome(mainAgentId, messageId)).resolves.toBe("unknown");
-    const upgradedReport = { ...report, id: randomUUID() };
-    await bindReplay(upgradedReport.id);
-    const upgradeId = JSON.stringify([
-      daemon.daemon.getServerId(),
-      record.childAgentId,
-      upgradedReport.id,
-    ]);
-    await ledger.syncFromTurnOutcome(scope.workspaceId, taskId, {}, { reportId: upgradeId });
-    const oldEntry = await thread.appendReportEntry({
-      ...scope,
-      mainAgentId,
-      taskId,
-      authorAgentId: record.childAgentId,
-      sourceMessageId: upgradeId,
-      reportStatus: "blocked",
-      text: report.prompt.slice("Report to parent (blocked):\n\n".length),
-    });
-    const oldTask = (await ledger.list(scope.workspaceId)).find((task) => task.taskId === taskId);
-    await expect(dispatch.call(server, record, upgradedReport, options)).resolves.toBeUndefined();
-    const current = (await ledger.list(scope.workspaceId)).find((task) => task.taskId === taskId);
-    expect(current).toEqual(oldTask);
-    expect(
-      JSON.parse(await readFile(join(daemon.paseoHome, "main-control-autopilot.json"), "utf8"))
-        .gates,
-    ).toContainEqual(
-      expect.objectContaining({
-        ...scope,
-        id: autopilotGateId("durable", scope.workspaceId, current!.decisionRef!.requestId),
-      }),
-    );
-    await expect(dispatch.call(server, record, upgradedReport, options)).resolves.toBeUndefined();
-    const upgraded = (await thread.list({ ...scope, mainAgentId }, scope.topicKey)).filter(
-      (entry) => entry.sourceMessageId === upgradeId,
-    );
-    expect(upgraded).toMatchObject([
-      { entryId: oldEntry.entry.entryId, blockerCategory: "redline" },
-    ]);
-    expect(upgraded[0]).not.toHaveProperty("taskRedlineProof");
-  };
-}
-
-test.for([
-  { blockerCategory: "redline" as const, summary: "Approval is required for this change." },
-  { blockerCategory: undefined, summary: "TS2307: Cannot find module 'missing'; git checkout ." },
-])(
-  "retries a root-only redline without consuming it when the workspace permit expires ($blockerCategory)",
-  async ({ blockerCategory, summary }, context) => {
-    const childPrompt = "Keep the delegated turn open for its report.";
-    const childStarted = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    context.onTestFinished(() => release.resolve());
-    const mainTurns = vi.fn();
-    const daemon = await startDaemon(context, {
-      mcpEnabled: true,
-      agentClients: createTestAgentClients({
-        async beforeTurnComplete(prompt) {
-          if (!JSON.stringify(prompt).includes(childPrompt)) return;
-          childStarted.resolve();
-          await release.promise;
-        },
-        onStartTurn(prompt) {
-          if (!JSON.stringify(prompt).includes(childPrompt)) mainTurns(prompt);
-        },
-      }),
-    });
-    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
-      [CLIENT_CAPS.workspaceButlerV1]: true,
-      [CLIENT_CAPS.mainControlAutopilot]: true,
-    });
-    const config = { provider: "codex" as const, cwd: daemon.staticDir };
-    const { workspace, mainAgent } = await createWorkspace(
-      socket,
-      directoryWorkspace(daemon, {
-        title: "Root-only redline",
-        topic: { summary: "Root-only redline" },
-        mainAgent: { config },
-      }),
-    );
-    const manager = daemon.daemon.agentManager;
-    const serverId = daemon.daemon.getServerId();
-    const mainAgentId = mainAgent!.id;
-    const rootMessageId = randomUUID();
-    const topicKey = "msg:" + rootMessageId;
-    const workspaceId = workspace.id;
-    const scope = { workspaceId, mainAgentId };
-    await openInteractiveAgent(socket, mainAgentId);
-    const child = await manager.createAgent(config, undefined, {
-      workspaceId,
-      labels: { [PARENT_AGENT_ID_LABEL]: mainAgentId, [PARENT_REPORTING_LABEL]: "explicit" },
-    });
-    const delegationId = randomUUID();
-    await manager.topicDelegations!.admit({
-      ...scope,
-      rootMessageId,
-      rootPromptText: "Check the root-only report",
-      agentId: child.id,
-      serverId,
-      messageId: delegationId,
-      explicitlyAssigned: true,
-    });
-    const runningChild = manager.streamAgent(child.id, childPrompt, {
-      clientMessageId: delegationId,
-    });
-    const draining = (async () => {
-      for await (const _event of runningChild) {
-        // Drain the real child turn after the report.
-      }
-    })();
-    context.onTestFinished(async () => {
-      release.resolve();
-      await draining;
-    });
-    await childStarted.promise;
-    const tools = await connectTopicTaskTools(context, daemon, child.id);
-    const store = manager.mainControlAutopilot!;
-    await store.update({ workspaceId, topicKey }, "enable");
-
-    const permit = vi.spyOn(manager, "authorizeWorkspaceAutopilot");
-    permit.mockResolvedValueOnce(() => false);
-    context.onTestFinished(() => permit.mockRestore());
-    const interruptedCommit = new AgentRequestOutcomeUnknownError();
-    const sendReceipt = MessageReceipts.prototype.send;
-    let interrupted = false;
-    const commit = vi
-      .spyOn(MessageReceipts.prototype, "send")
-      .mockImplementation(function (this: MessageReceipts, input) {
-        if (input.agentId !== mainAgentId || !input.confirmPendingSilentDelivery || interrupted)
-          return sendReceipt.call(this, input);
-        return sendReceipt.call(this, {
-          ...input,
-          send: async (...args) => {
-            await input.send(...args);
-            interrupted = true;
-            throw interruptedCommit;
-          },
-        });
-      });
-    context.onTestFinished(() => commit.mockRestore());
-    const dispatched = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
-    context.onTestFinished(() => dispatched.mockRestore());
-    const result = await tools.callTool({
-      name: "report_to_parent",
-      arguments: { status: "blocked", blockerCategory, summary },
-    });
-    expect(result.structuredContent).toMatchObject({ success: true, deliveryStatus: "queued" });
-    await vi.waitFor(() => expect(dispatched).toHaveBeenCalled());
-    const [record, report, options] = dispatched.mock.calls[0]!;
-    expect(record).toMatchObject({ rootMessageId, reportTurnId: expect.any(String) });
-    expect(record.taskId).toBeUndefined();
-    await expect(dispatched.mock.results[0]?.value).rejects.toThrow("verified workspace decision");
-    const messageId = JSON.stringify([serverId, child.id, report.id]);
-    const readReports = () =>
-      createJsonFinishSubscriptionStore(daemon.paseoHome, "finish-followup-reports.json").list();
-    const receipts = new MessageReceipts(join(daemon.paseoHome, "parent-report-receipts"));
-    const thread = new TopicThreadStore(daemon.paseoHome);
-    expect(await readReports()).toContainEqual(expect.objectContaining({ id: record.id }));
-    expect(await thread.list(scope, topicKey)).toEqual([]);
-    expect(await receipts.outcome(mainAgentId, messageId)).toBe("absent");
-
-    await vi.waitFor(() => expect(dispatched).toHaveBeenCalledTimes(2), { timeout: 7_000 });
-    await expect(dispatched.mock.results[1]?.value).rejects.toBe(interruptedCommit);
-    expect(await receipts.outcome(mainAgentId, messageId)).toBe("unknown");
-    await vi.waitFor(async () => expect(await readReports()).toEqual([]), { timeout: 7_000 });
-    expect(await thread.list(scope, topicKey)).toMatchObject([
-      {
-        sourceMessageId: messageId,
-        authorAgentId: child.id,
-        reportStatus: "blocked",
-        text: summary,
-      },
-    ]);
-    const items = await request(
-      socket,
-      { type: "workspace.durable_item.list.request", workspaceId, statusFilter: "pending" },
-      "workspace.durable_item.list.response",
-    );
-    expect(items.payload).toMatchObject({
-      error: null,
-      items: [
-        {
-          requestId: "autopilot-parent-report:" + JSON.stringify([child.id, report.id]),
-          kind: "decision",
-          topicKey,
-          rootMessageId,
-          sourceAgentId: child.id,
-          sourceTurnId: record.reportTurnId,
-        },
-      ],
-    });
-    const [redlineItem] = items.payload.items;
-    expect(redlineItem).not.toHaveProperty("bulkDismissEligible");
-    await expect(
-      request(
-        socket,
-        {
-          type: "workspace.durable_item.dismiss.request",
-          workspaceId,
-          durableItemRequestId: redlineItem!.requestId,
-          expectedRevision: redlineItem!.revision,
-          bulk: true,
-        },
-        "workspace.durable_item.dismiss.response",
-      ),
-    ).resolves.toMatchObject({ payload: { item: null, errorCode: "ineligible" } });
-    expect(await receipts.outcome(mainAgentId, messageId)).toBe("accepted");
-    expect(store.get({ workspaceId, topicKey }).pauseReason).toBe("redline_gate");
-    expect(mainTurns).not.toHaveBeenCalled();
-
-    const unrelated = { ...report, id: randomUUID() };
-    const unrelatedMessageId = JSON.stringify([serverId, child.id, unrelated.id]);
-    const unknown = new AgentRequestOutcomeUnknownError();
-    await expect(
-      receipts.send({
-        agentId: mainAgentId,
-        messageId: unrelatedMessageId,
-        request: {
-          prompt: unrelated.prompt,
-          parentReportStatus: unrelated.parentReportStatus,
-          title: unrelated.title,
-          sourceAgentId: child.id,
-          sourceAgentServerId: record.serverId,
-          activeTurnBehavior: "steer",
-        },
-        send: async (begin) => {
-          await begin();
-          throw unknown;
-        },
-      }),
-    ).rejects.toBe(unknown);
-    await thread.appendReportEntry({
-      ...scope,
-      topicKey,
-      rootMessageId,
-      authorAgentId: child.id,
-      sourceMessageId: unrelatedMessageId,
-      reportStatus: "blocked",
-      text: summary,
-    });
-    const server = dispatched.mock.contexts[0] as VoiceAssistantWebSocketServer;
-    await expect(server.dispatchFinishReport(record, unrelated, options)).rejects.toBeInstanceOf(
-      AgentRequestOutcomeUnknownError,
-    );
-    expect(await receipts.outcome(mainAgentId, unrelatedMessageId)).toBe("unknown");
-
-    const labelOnlyRoot = randomUUID();
-    const labelOnly = { ...record, reportTurnId: "unrelated-turn", rootMessageId: labelOnlyRoot };
-    const ordinarySummary = "Please approve the button label used on the permissions page.";
-    await expect(
-      server.dispatchFinishReport(
-        labelOnly,
-        {
-          ...report,
-          id: randomUUID(),
-          blockerCategory: undefined,
-          prompt: "Report to parent (blocked):\n\n" + ordinarySummary,
-        },
-        options,
-      ),
-    ).resolves.toBeUndefined();
-    expect(mainTurns).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(ordinarySummary));
-    expect(
-      store.get({ workspaceId, topicKey: "msg:" + labelOnlyRoot }).pauseReason,
-    ).toBeUndefined();
-    await expect(
-      server.dispatchFinishReport(
-        { ...record, rootMessageId: labelOnlyRoot },
-        {
-          ...report,
-          id: randomUUID(),
-          blockerCategory: undefined,
-          prompt: "Report to parent (blocked):\n\n" + ordinarySummary,
-        },
-        options,
-      ),
-    ).resolves.toBeUndefined();
-    expect(mainTurns).toHaveBeenCalledTimes(2);
-    expect(
-      store.get({ workspaceId, topicKey: "msg:" + labelOnlyRoot }).pauseReason,
-    ).toBeUndefined();
-    await expect(
-      server.dispatchFinishReport(labelOnly, { ...report, id: randomUUID() }, options),
-    ).rejects.toThrow("verified workspace decision");
-    const after = await request(
-      socket,
-      { type: "workspace.durable_item.list.request", workspaceId, statusFilter: "pending" },
-      "workspace.durable_item.list.response",
-    );
-    expect(after.payload).toMatchObject({ items: items.payload.items, error: null });
-
-    const { payload: dismissed } = await request(
-      socket,
-      {
-        type: "workspace.durable_item.dismiss.request",
-        workspaceId,
-        durableItemRequestId: redlineItem!.requestId,
-        expectedRevision: redlineItem!.revision,
-      },
-      "workspace.durable_item.dismiss.response",
-    );
-    expect(dismissed).toMatchObject({
-      item: { status: "expired", resolutionReason: "dismissed", revision: 1 },
-      error: null,
-    });
-    await vi.waitFor(() =>
-      expect(store.get({ workspaceId, topicKey }).pauseReason).toBe("manual_pause"),
-    );
-    const beforeReplay = await thread.list(scope, topicKey);
-    const register = vi.spyOn(store, "registerGate");
-    context.onTestFinished(() => register.mockRestore());
-    await expect(server.dispatchFinishReport(record, report, options)).resolves.toBeUndefined();
-    expect(await receipts.outcome(mainAgentId, messageId)).toBe("accepted");
-    expect(await thread.list(scope, topicKey)).toEqual(beforeReplay);
-    expect(register).not.toHaveBeenCalled();
-    expect(store.get({ workspaceId, topicKey }).pauseReason).toBe("manual_pause");
-    const afterReplay = await request(
-      socket,
-      { type: "workspace.durable_item.list.request", workspaceId },
-      "workspace.durable_item.list.response",
-    );
-    expect(afterReplay.payload).toMatchObject({ items: [dismissed.item], error: null });
-    expect(mainTurns).toHaveBeenCalledTimes(2);
-  },
-  TEST_TIMEOUT,
-);
-
-test.for([true, false])(
-  "checks a historical blocker against its actual report in a workspace with topic metadata: %s",
-  async (withTopic, context) => {
-    const childPrompt = "Check which option Main Control wants.";
-    const summary = "Should the button label use the short wording?";
-    const childStarted = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    context.onTestFinished(() => release.resolve());
-    const mainTurns = vi.fn();
-    const daemon = await startDaemon(context, {
-      mcpEnabled: true,
-      agentClients: createTestAgentClients({
-        onStartTurn(prompt) {
-          if (JSON.stringify(prompt).includes(childPrompt)) childStarted.resolve();
-          else mainTurns(prompt);
-        },
-        async beforeTurnComplete(prompt) {
-          if (JSON.stringify(prompt).includes(childPrompt)) await release.promise;
-        },
-      }),
-    });
-    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
-      [CLIENT_CAPS.workspaceButlerV1]: true,
-    });
-    const config = { provider: "codex" as const, cwd: daemon.staticDir };
-    const { workspace, mainAgent } = await createWorkspace(
-      socket,
-      directoryWorkspace(
-        daemon,
-        withTopic ? { title: "Historical blockers", topic: {}, mainAgent: { config } } : {},
-      ),
-    );
-    expect(!!workspace.topic).toBe(withTopic);
-    const workspaceId = workspace.id;
-    const serverId = daemon.daemon.getServerId();
-    const manager = daemon.daemon.agentManager;
-    const main =
-      mainAgent ??
-      (await manager.withWorkspaceMainCreation({ workspaceId }, (create) => create(config, {})));
-    await openInteractiveAgent(socket, main.id);
-    const child = await manager.createAgent({ ...config, title: "Label reviewer" }, undefined, {
-      workspaceId,
-      labels: { [PARENT_AGENT_ID_LABEL]: main.id, [PARENT_REPORTING_LABEL]: "explicit" },
-    });
-    const rootMessageId = randomUUID();
-    const dispatchId = randomUUID();
-    await manager.topicDelegations!.admit({
-      workspaceId,
-      mainAgentId: main.id,
-      rootMessageId,
-      rootPromptText: childPrompt,
-      agentId: child.id,
-      serverId,
-      messageId: dispatchId,
-      explicitlyAssigned: true,
-    });
-    const draining = (async () => {
-      for await (const _event of manager.streamAgent(child.id, childPrompt, {
-        clientMessageId: dispatchId,
-      })) {
-        // Drain the child's turn after its report has been delivered.
-      }
-    })();
-    context.onTestFinished(async () => {
-      release.resolve();
-      await draining;
-    });
-    await childStarted.promise;
-    const tools = await connectTopicTaskTools(context, daemon, child.id);
-    const dispatch = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
-    context.onTestFinished(() => dispatch.mockRestore());
-    await expect(
-      tools.callTool({
-        name: "report_to_parent",
-        arguments: { status: "blocked", blockerCategory: "clarification", summary },
-      }),
-    ).resolves.toMatchObject({ structuredContent: { success: true } });
-    await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
-    await expect(dispatch.mock.results[0]?.value).resolves.toBeUndefined();
-    const [record, report, options] = dispatch.mock.calls[0]!;
-    expect(record).toMatchObject({ rootMessageId, reportTurnId: expect.any(String) });
-    expect(mainTurns).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(summary));
-    const server = dispatch.mock.contexts[0] as VoiceAssistantWebSocketServer;
-
-    const list = () =>
-      request(
-        socket,
-        {
-          type: "workspace.durable_item.list.request",
-          workspaceId,
-        },
-        "workspace.durable_item.list.response",
-      ).then(({ payload }) => payload);
-    const dismiss = (durableItemRequestId: string, expectedRevision = 0, bulk = true) =>
-      request(
-        socket,
-        {
-          type: "workspace.durable_item.dismiss.request",
-          workspaceId,
-          durableItemRequestId,
-          expectedRevision,
-          ...(bulk && { bulk }),
-        },
-        "workspace.durable_item.dismiss.response",
-      ).then(({ payload }) => payload);
-    await expect(list()).resolves.toMatchObject({ items: [], error: null });
-
-    const store = openDurableItemStore({
-      paseoHome: daemon.paseoHome,
-      serverId,
-      workspaceRegistry: new FileBackedWorkspaceRegistry(
-        join(daemon.paseoHome, "projects", "workspaces.json"),
-        createTestLogger(),
-      ),
-      agentStorage: daemon.daemon.agentStorage,
-    });
-    const requestId = "autopilot-parent-report:" + JSON.stringify([child.id, report.id]);
-    const base = {
-      workspaceId,
-      serverId,
-      sourceAgentId: child.id,
-      sourceTurnId: record.reportTurnId!,
-      rootMessageId,
-      topicKey: `msg:${rootMessageId}`,
-      kind: "decision",
-      summary,
-      title: "Review the subagent's blocker",
-      evidence: [],
-    } as const;
-    const pendingUpdate = waitForSession(socket, "historical blocker update", (message) =>
-      message.type === "workspace.durable_item.updated" &&
-      message.payload.item.requestId === requestId
-        ? message.payload.item
-        : undefined,
-    );
-    const healthy = await store.create({ ...base, requestId });
-    await expect(pendingUpdate).resolves.toMatchObject({ bulkDismissEligible: true, revision: 0 });
-
-    const unclassified = { ...report, id: randomUUID(), blockerCategory: undefined };
-    await server.dispatchFinishReport(record, unclassified, options);
-    const unclassifiedId = "autopilot-parent-report:" + JSON.stringify([child.id, unclassified.id]);
-    const unknownId = "autopilot-parent-report:" + JSON.stringify([child.id, randomUUID()]);
-    const workspaceRedlineId = "autopilot-workspace-parent-report:" + randomUUID();
-    await store.create({ ...base, requestId: unknownId });
-    await store.create({
-      ...base,
-      requestId: workspaceRedlineId,
-      rootMessageId: undefined,
-      topicKey: undefined,
-    });
-    await store.create({ ...base, requestId: "authorization", kind: "authorization" });
-    await store.create({ ...base, requestId: "acceptance", kind: "acceptance" });
-
-    const unclassifiedMessageId = JSON.stringify([serverId, child.id, unclassified.id]);
-    const receiptsDir = join(daemon.paseoHome, "parent-report-receipts");
-    const receipts = new MessageReceipts(receiptsDir);
-    await expect(receipts.outcome(main.id, unclassifiedMessageId)).resolves.toBe("accepted");
-    const receiptKey = createHash("sha256")
-      .update(JSON.stringify(["send", main.id, unclassifiedMessageId]))
-      .digest("hex");
-    const receiptPath = join(receiptsDir, `${receiptKey}.json`);
-    const original = await readFile(receiptPath);
-    await writeFile(receiptPath, '"fixture receipt with invalid JSON');
-    try {
-      const update = waitForSession(socket, "unreadable historical blocker update", (message) =>
-        message.type === "workspace.durable_item.updated" &&
-        message.payload.item.requestId === unclassifiedId
-          ? message.payload.item
-          : undefined,
-      );
-      const pending = await store.create({ ...base, requestId: unclassifiedId });
-      await expect(update).resolves.toEqual(pending);
-      await expect(list()).resolves.toMatchObject({
-        error: null,
-        items: expect.arrayContaining([pending, { ...healthy, bulkDismissEligible: true }]),
-      });
-      const before = await readFile(join(daemon.paseoHome, "durable-items", "items.json"), "utf8");
-      await expect(dismiss(unclassifiedId)).resolves.toMatchObject({
-        item: null,
-        errorCode: "ineligible",
-      });
-      await expect(store.get({ ...base, requestId: unclassifiedId })).resolves.toEqual(pending);
+test.for(["accepted", "unknown"] as const)(
+  "preserves a %s provider receipt when replaying a redline",
+  async (outcome, context) => {
+    const report = await prepareTaskRedlineDispatch(context);
+    const id = randomUUID();
+    expect(await report.reserve(id)).toBe(true);
+    const receipts = new MessageReceipts(join(report.daemon.paseoHome, "parent-report-receipts"));
+    const scope = { ...report.scope, mainAgentId: report.mainAgentId };
+    if (outcome === "unknown") {
+      const unknown = new AgentRequestOutcomeUnknownError();
       await expect(
-        readFile(join(daemon.paseoHome, "durable-items", "items.json"), "utf8"),
-      ).resolves.toBe(before);
-    } finally {
-      await writeFile(receiptPath, original);
-    }
-    const { items, error } = await list();
-    expect(error).toBeNull();
-    expect(items).toHaveLength(6);
-    expect(
-      items.filter((item) => item.bulkDismissEligible === true).map((item) => item.requestId),
-    ).toEqual([requestId]);
-    for (const protectedId of [
-      unclassifiedId,
-      unknownId,
-      workspaceRedlineId,
-      "authorization",
-      "acceptance",
-    ]) {
-      await expect(dismiss(protectedId)).resolves.toMatchObject({
-        item: null,
-        errorCode: "ineligible",
-      });
-    }
-    await expect(dismiss(requestId, 1)).resolves.toMatchObject({ errorCode: "stale_item" });
-    if (withTopic) {
-      const { socket: archiveSocket } = await daemon.connect(
-        "archive-control",
-        CURRENT_APP_VERSION,
-      );
-      const checking = Promise.withResolvers<void>();
-      const resumeCheck = Promise.withResolvers<void>();
-      const outcome = MessageReceipts.prototype.outcome;
-      const heldCheck = vi
-        .spyOn(MessageReceipts.prototype, "outcome")
-        .mockImplementationOnce(async function (this: MessageReceipts, ...args) {
-          checking.resolve();
-          await resumeCheck.promise;
-          return outcome.call(this, ...args);
-        });
-      context.onTestFinished(() => {
-        resumeCheck.resolve();
-        heldCheck.mockRestore();
-      });
-      const inFlight = dismiss(requestId);
-      await Promise.race([
-        checking.promise,
-        inFlight.then(() => {
-          throw new Error("Dismissal returned before reading the historical report receipt");
+        receipts.send({
+          agentId: report.mainAgentId,
+          messageId: report.messageId(id),
+          request: {
+            prompt: `Report to parent (blocked):\n\n${report.summary}`,
+            parentReportStatus: "blocked",
+            title: "Task redline",
+            sourceAgentId: report.childId,
+            activeTurnBehavior: "steer",
+          },
+          send: async (begin) => {
+            await begin();
+            throw unknown;
+          },
         }),
-      ]);
-      const archive = holdWorkspaceArchive(archiveSocket, workspaceId, true);
-      try {
-        await archive.checkpoint;
-        resumeCheck.resolve();
-        await expect(inFlight).resolves.toMatchObject({ errorCode: "access_denied" });
-        await expect(list()).resolves.toMatchObject({
-          error: null,
-          items: expect.not.arrayContaining([
-            expect.objectContaining({ bulkDismissEligible: true }),
-          ]),
-        });
-        await expect(dismiss(requestId)).resolves.toMatchObject({ errorCode: "access_denied" });
-      } finally {
-        resumeCheck.resolve();
-        archive.release();
-        await archive.outcome;
-      }
+      ).rejects.toBe(unknown);
+    } else {
+      await report.dispatchSaved(id);
     }
-    await expect(dismiss(requestId)).resolves.toMatchObject({
-      item: { status: "expired", resolutionReason: "dismissed", revision: 1 },
-      error: null,
+    await report.store.update(report.scope, "pause");
+    const replay = report.dispatchSaved(id);
+    if (outcome === "unknown")
+      await expect(replay).rejects.toBeInstanceOf(AgentRequestOutcomeUnknownError);
+    else await expect(replay).resolves.toBeUndefined();
+    await expect(report.receiptOutcome(id)).resolves.toBe(outcome);
+    expect(report.mainTurns).toHaveBeenCalledTimes(outcome === "accepted" ? 1 : 0);
+    expect(report.store.get(report.scope)).toMatchObject({
+      status: "paused",
+      pauseReason: "manual_pause",
     });
-    expect((await list()).items.find((item) => item.requestId === requestId)).not.toHaveProperty(
-      "bulkDismissEligible",
-    );
-    await expect(dismiss("acceptance", 0, false)).resolves.toMatchObject({
-      item: { status: "expired", resolutionReason: "dismissed" },
-      error: null,
-    });
-    await expect(
-      server.dispatchFinishReport(record, { ...report, blockerCategory: "redline" }, options),
-    ).rejects.toThrow("agent_request_key_conflict");
+    await expect(new TopicThreadStore(report.daemon.paseoHome).list(scope)).resolves.toEqual([]);
   },
   TEST_TIMEOUT,
 );
 
-const plainPropertyDiagnostic =
-  "optional-property.ts(1,7): error TS2322: Type 'number' is not assignable to type 'string'.";
-
-test.for([
-  { route: "technical", summary: plainPropertyDiagnostic },
-  { route: "off", summary: plainPropertyDiagnostic },
-  { route: "manual", summary: plainPropertyDiagnostic + " 要不要改接口？" },
-  { route: "technical", summary: optionalPropertyDiagnostic },
-  { route: "manual", summary: optionalPropertyDiagnostic + " 要不要改接口？" },
-  {
-    route: "technical",
-    blockerCategory: "technical",
-    summary: optionalPropertyDiagnostic + " Is the type optional?",
-  },
-  {
-    route: "redline_gate",
-    summary: optionalPropertyDiagnostic + " git checkout HEAD -- src/index.ts",
-    replay: "legacy",
-  },
-  {
-    route: "technical",
-    blockerCategory: "technical",
-    urgent: true,
-    summary: plainPropertyDiagnostic + " Is the type optional?",
-  },
-  {
-    route: "technical",
-    blockerCategory: "technical",
-    remote: true,
-    summary: plainPropertyDiagnostic + " Is the type optional?",
-  },
-  {
-    route: "technical",
-    blockerCategory: "technical",
-    remote: true,
-    retry: true,
-    summary: plainPropertyDiagnostic + " Is the type optional?",
-  },
-  {
-    route: "manual",
-    blockerCategory: "clarification",
-    summary: "Waiting for PM to pick option A/B.",
-  },
-  {
-    route: "manual",
-    blockerCategory: "clarification",
-    silent: true,
-    summary: "Waiting for PM to pick option A/B.",
-  },
-  {
-    route: "redline_gate",
-    blockerCategory: "redline",
-    summary: optionalPropertyDiagnostic,
-    replay: "structured",
-  },
-  {
-    route: "redline_gate",
-    blockerCategory: "technical",
-    summary: optionalPropertyDiagnostic + " git checkout HEAD -- src/index.ts",
-  },
-  {
-    route: "redline_gate",
-    blockerCategory: "technical",
-    summary: plainPropertyDiagnostic + " Production credentials must be rotated.",
-    regression: "TS diagnostic with a production credential action",
-  },
-  {
-    route: "redline_gate",
-    blockerCategory: "technical",
-    summary: "产品负责人批准后\n才可清空预发库。",
-    wrappedApproval: true,
-  },
-] as const)(
-  "routes a blocker through report_to_parent as $route ($blockerCategory, silent: $silent, remote: $remote, retry: $retry, wrapped approval: $wrappedApproval, $regression)",
-  async (scenario, context) => {
-    const { route, summary } = scenario;
-    const blockerCategory = "blockerCategory" in scenario ? scenario.blockerCategory : undefined;
-    const silent = "silent" in scenario && scenario.silent;
-    const retry = "retry" in scenario;
-    const keepInTopic = route === "redline_gate" || silent || retry;
-    const checkUrgent = "urgent" in scenario;
-    const assignmentPrompt = "Run the compiler diagnostic assignment";
-    const releaseAssignment = Promise.withResolvers<void>();
-    const siblingPrompt = "Keep sibling working during the blocked report";
-    const siblingStarted = Promise.withResolvers<void>();
-    const releaseSibling = Promise.withResolvers<void>();
-    const seenReports = vi.fn();
-    const daemon = await startDaemon(context, {
-      mcpEnabled: true,
-      agentClients: createTestAgentClients({
-        onStartTurn: (prompt, _config, options) => {
-          const text = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
-          if (text === siblingPrompt || text.includes(assignmentPrompt)) return;
-          seenReports(text, options?.getMainControlAutopilotInstructions?.());
-        },
-        async beforeTurnComplete(prompt) {
-          if (JSON.stringify(prompt).includes(assignmentPrompt)) await releaseAssignment.promise;
-          if (prompt !== siblingPrompt) return;
-          siblingStarted.resolve();
-          await releaseSibling.promise;
-        },
-      }),
-    });
-    context.onTestFinished(() => {
-      releaseAssignment.resolve();
-      releaseSibling.resolve();
-    });
-    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
-      [CLIENT_CAPS.mainControlAutopilot]: true,
-      [CLIENT_CAPS.workspaceButlerV1]: true,
-    });
-    const config = { provider: "codex" as const, cwd: daemon.staticDir };
-    const workspace = await createWorkspace(
-      socket,
-      directoryWorkspace(daemon, {
-        title: "Compiler diagnostic report policy",
-        topic: { summary: "Compiler diagnostic report policy" },
-        mainAgent: { config },
-      }),
-    );
-    const workspaceId = workspace.workspace.id;
-    const mainAgentId = workspace.mainAgent!.id;
-    const manager = daemon.daemon.agentManager;
-    const notify = vi.spyOn(manager, "notifyPersistedBlockedSubagentReport");
-    context.onTestFinished(() => notify.mockRestore());
-    const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
-    const taskId = randomUUID();
-    const scope = { workspaceId, topicKey: `task:${taskId}` };
-    const childHost =
-      "remote" in scenario ? await startDaemon(context, { mcpEnabled: true }) : undefined;
-    const childServerId = childHost?.daemon.getServerId();
-    const labels = {
-      [PARENT_AGENT_ID_LABEL]: mainAgentId,
-      [PARENT_REPORTING_LABEL]: "explicit",
-      [TASK_ID_LABEL]: taskId,
-    };
-    let childId: string;
-    if (childHost) {
-      const client = new DaemonClient({
-        url: `ws://127.0.0.1:${childHost.port}/ws`,
-        clientId: "structured-report-child-host",
-      });
-      context.onTestFinished(() => client.close());
-      await client.connect();
-      await client.addHost({ connection: `127.0.0.1:${daemon.port}` });
-      await vi.waitFor(async () =>
-        expect((await client.listHosts()).hosts[0]?.status).toBe("online"),
-      );
-      // Existing cross-host children can still report; new ones cannot be created.
-      const timestamp = new Date().toISOString();
-      childId = randomUUID();
-      await childHost.daemon.agentStorage.upsert({
-        id: childId,
-        provider: config.provider,
-        cwd: childHost.staticDir,
+test.for(["task redline proof", "legacy task report ID", "pending receipt"] as const)(
+  "preserves historical topic delivery across a read failure with a %s",
+  async (evidence, context) => {
+    const report = await prepareTaskRedlineDispatch(context);
+    const id = randomUUID();
+    const messageId = report.messageId(id);
+    const prompt = `Report to parent (blocked):\n\n${report.summary}`;
+    const proof = JSON.stringify([
+      "task-redline",
+      messageId,
+      createHash("sha256")
+        .update(JSON.stringify([id, "blocked", "Task redline", prompt, "finished"]))
+        .digest("hex") + ":redline",
+    ]);
+    const { workspaceId } = report.scope;
+    const scope = { ...report.scope, mainAgentId: report.mainAgentId };
+    expect(await report.reserve(id)).toBe(true);
+    if (evidence === "pending receipt") {
+      const receipts = new MessageReceipts(join(report.daemon.paseoHome, "parent-report-receipts"));
+      const unknown = new AgentRequestOutcomeUnknownError();
+      await expect(
+        receipts.send({
+          agentId: report.mainAgentId,
+          messageId,
+          request: {
+            prompt,
+            parentReportStatus: "blocked",
+            title: "Task redline",
+            sourceAgentId: report.childId,
+            activeTurnBehavior: "steer",
+          },
+          send: async (begin) => {
+            await begin();
+            throw unknown;
+          },
+        }),
+      ).rejects.toBe(unknown);
+    } else {
+      await report.ledger.syncFromTurnOutcome(
         workspaceId,
-        title: "Remote diagnostic reporter",
-        createdAt: timestamp,
-        updatedAt: timestamp,
-        lastStatus: "closed",
-        config: { model: "codex-test" },
-        metadata: {},
-        persistence: { provider: config.provider, sessionId: randomUUID() },
-        labels: {
-          ...labels,
-          [PARENT_SERVER_ID_LABEL]: daemon.daemon.getServerId(),
-          [REMOTE_HIERARCHY_DEPTH_LABEL]: "1",
-        },
-      });
-    } else {
-      childId = (await manager.createAgent(config, undefined, { workspaceId, labels })).id;
-    }
-    // A second participant makes an ordinary blocker eligible for provider delivery.
-    const teammate = silent
-      ? undefined
-      : await manager.createAgent(config, undefined, {
-          workspaceId,
-          ...(checkUrgent ? { labels } : {}),
-        });
-    await ledger.upsert(workspaceId, {
-      taskId,
-      title: "Check compiler diagnostic report routing",
-      status: "in_progress",
-      leadAgentId: childId,
-      ...(childServerId ? { leadServerId: childServerId } : {}),
-      participants: [
-        { agentId: childId, boundBy: mainAgentId, serverId: childServerId },
-        ...(teammate ? [{ agentId: teammate.id, boundBy: mainAgentId }] : []),
-      ],
-    });
-    await openInteractiveAgent(socket, mainAgentId);
-    let assignment: ReturnType<typeof parentReportDispatchSchema.parse> | undefined;
-    let tools: Client;
-    if (childHost) {
-      tools = new Client({ name: "autopilot-compiler-report", version: "1" });
-      context.onTestFinished(() => tools.close());
-      await tools.connect(
-        new StreamableHTTPClientTransport(
-          new URL(`http://127.0.0.1:${childHost.port}/mcp/agents?callerAgentId=${childId}`),
-        ),
-      );
-    } else {
-      const mainTools = await connectTopicTaskTools(context, daemon, mainAgentId);
-      const sent = await mainTools.callTool({
-        name: "send_agent_prompt",
-        arguments: {
-          agentId: childId,
-          prompt: assignmentPrompt,
-          taskBinding: { taskId },
-          notifyOnFinish: false,
-        },
-      });
-      expect(sent.structuredContent).toMatchObject({ taskId });
-      assignment = await vi.waitFor(() =>
-        parentReportDispatchSchema.parse(manager.captureDelegationReport(childId)),
-      );
-      tools = await connectTopicTaskTools(context, daemon, childId);
-    }
-    const store = manager.mainControlAutopilot!;
-    if (route !== "off") await store.update(scope, "enable");
-    if (checkUrgent && teammate) {
-      const started = await request(
-        socket,
-        { type: "send_agent_message_request", agentId: teammate.id, text: siblingPrompt },
-        "send_agent_message_response",
-      );
-      expect(started.payload.accepted).toBe(true);
-      await siblingStarted.promise;
-    }
-
-    if (retry) {
-      const dispatch = VoiceAssistantWebSocketServer.prototype.dispatchFinishReport;
-      const attempts = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "dispatchFinishReport");
-      context.onTestFinished(() => attempts.mockRestore());
-      attempts.mockImplementation(
-        async function (this: VoiceAssistantWebSocketServer, record, report, options) {
-          const confirm = options?.confirmBeforeDispatch;
-          if (!confirm) return dispatch.call(this, record, report, options);
-          const interrupted = new Error("Transport failed before enqueuing the first push");
-          await expect(
-            dispatch.call(this, record, report, {
-              ...options,
-              confirmBeforeDispatch: async () => {
-                expect(await confirm()).toMatchObject({ blockerCategory: "technical" });
-                throw interrupted;
-              },
-            }),
-          ).rejects.toBe(interrupted);
-          await store.update(scope, "pause");
-          await store.update(scope, "resume");
-          await expect(
-            dispatch.call(this, record, { ...report, blockerCategory: "clarification" }, options),
-          ).rejects.toThrow("The push does not match the stored parent report.");
-          return dispatch.call(this, record, report, options);
+        report.taskId,
+        {},
+        {
+          reportId: evidence === "task redline proof" ? proof : messageId,
         },
       );
     }
-
-    const checkReplay = observeCompletedReportReplay(context, scenario);
-    const report = await tools.callTool({
-      name: "report_to_parent",
-      arguments: {
-        status: "blocked",
-        summary,
-        blockerCategory,
-        ...(assignment ? { dispatch: assignment } : {}),
+    await new TopicThreadStore(report.daemon.paseoHome).appendReportEntry(
+      {
+        ...scope,
+        taskId: report.taskId,
+        sourceMessageId: messageId,
+        authorAgentId: report.childId,
+        reportStatus: "blocked",
+        text: report.summary,
       },
-    });
-    expect(report.isError).not.toBe(true);
-    expect(report.structuredContent).toMatchObject({ deliveryStatus: "queued" });
-    await vi.waitFor(
-      async () => {
-        const task = (await ledger.list(workspaceId)).find((item) => item.taskId === taskId);
-        if (route === "technical") {
-          expect(task).toMatchObject({ status: "in_progress" });
-          expect(task?.blockingQuestion).toBeUndefined();
-          expect(store.get(scope).status).toBe("active");
-          expect(notify).not.toHaveBeenCalled();
-        } else {
-          expect(task).toMatchObject({ status: "awaiting_decision", blockingQuestion: summary });
-          expect(store.get(scope)).toMatchObject({ status: "paused", pauseReason: "redline_gate" });
-          expect(notify).toHaveBeenCalledTimes(1);
-          if (route === "off") expect(store.setting(scope).status).toBe("off");
-        }
-        if (keepInTopic) {
-          const { payload } = await request(
-            socket,
-            { type: "workspace.topic.list_entries.request", ...scope, mainAgentId },
-            "workspace.topic.list_entries.response",
-          );
-          expect(payload.error).toBeNull();
-          expect(payload.entries).toContainEqual(
-            expect.objectContaining({
-              text: summary,
-              origin: "subagent_report",
-              reportStatus: "blocked",
-              authorAgentId: childId,
-              ...(blockerCategory ? { blockerCategory } : {}),
-            }),
-          );
-        } else {
-          expect(seenReports).toHaveBeenCalledExactlyOnceWith(
-            expect.stringContaining(summary.replaceAll("'", "&apos;")),
-            route === "technical"
-              ? expect.stringContaining("active for this turn only")
-              : undefined,
-          );
-          if (blockerCategory)
-            expect(seenReports.mock.calls[0]?.[0]).toContain(
-              `blocker-category="${blockerCategory}"`,
-            );
-          if (checkUrgent && teammate) {
-            expect(manager.hasInFlightRun(teammate.id)).toBe(true);
-            expect(manager.getTimeline(mainAgentId)).toContainEqual(
-              expect.objectContaining({
-                agentMessage: expect.objectContaining({
-                  reportStatus: "blocked",
-                  blockerCategory: "technical",
-                }),
-              }),
-            );
-          }
-        }
-      },
-      { timeout: 7_000 },
+      undefined,
+      proof,
     );
-    await checkReplay(socket, scope, mainAgentId, daemon);
-    if (keepInTopic) {
-      expect(seenReports).not.toHaveBeenCalled();
-      if (route === "redline_gate")
-        await vi.waitFor(async () => {
-          const snapshot = JSON.parse(
-            await readFile(join(daemon.paseoHome, "main-control-autopilot.json"), "utf8"),
-          );
-          expect(snapshot.gates).toContainEqual(expect.objectContaining(scope));
-        });
-    }
-    releaseSibling.resolve();
+    const failure = await failTopicReads(report.daemon, workspaceId, context);
+    const originalOutcome = evidence === "pending receipt" ? "unknown" : "absent";
+    await expect(report.receiptOutcome(id)).resolves.toBe(originalOutcome);
+    await expect(report.dispatchSaved(id)).rejects.toBe(failure.error);
+    await expect(report.receiptOutcome(id)).resolves.toBe(originalOutcome);
+    expect(report.mainTurns).not.toHaveBeenCalled();
+
+    failure.restore();
+    await expect(report.dispatchSaved(id)).resolves.toBeUndefined();
+    await expect(report.dispatchSaved(id)).resolves.toBeUndefined();
+    await expect(report.receiptOutcome(id)).resolves.toBe("accepted");
+    expect(report.mainTurns).not.toHaveBeenCalled();
+    await expect(report.readEntries()).resolves.toEqual([
+      expect.objectContaining({ sourceMessageId: messageId, text: report.summary }),
+    ]);
   },
   TEST_TIMEOUT,
 );
@@ -10699,13 +8734,13 @@ async function assignAutopilotReportTask(
 
 test.for([
   {
-    checkpoint: "before the task ledger decision",
+    checkpoint: "before the task ledger write",
     status: "blocked",
-    taskStatus: "awaiting_decision",
+    taskStatus: "in_progress",
   },
   { checkpoint: "after ordinary delivery queues", status: "completed", taskStatus: "in_progress" },
 ] as const)(
-  "autopilot respects disable $checkpoint",
+  "explicit reports survive autopilot disable $checkpoint",
   async ({ status, taskStatus }, context) => {
     const mainPrompt = "Keep the current turn open until the report queues.";
     const mainStarted = Promise.withResolvers<void>();
@@ -10844,18 +8879,16 @@ test.for([
     await expect(dispatch.mock.results[0]?.value).resolves.toBeUndefined();
     const task = (await ledger.list(workspaceId)).find((item) => item.taskId === taskId);
     expect(task).toMatchObject({ status: taskStatus });
-    expect(task?.blockingQuestion).toBe(status === "blocked" ? summary : undefined);
-    expect(onStartTurn).toHaveBeenCalledTimes(existingTurns);
-    const thread = new TopicThreadStore(daemon.paseoHome);
-    expect(await thread.list({ workspaceId, mainAgentId }, topicKey)).toContainEqual(
-      expect.objectContaining({ text: summary, reportStatus: status, authorAgentId: child.id }),
-    );
+    expect(task?.blockingQuestion).toBeUndefined();
+    expect(onStartTurn).toHaveBeenCalledTimes(existingTurns + 1);
+    expect(onStartTurn.mock.calls.at(-1)?.[0]).toContain(summary);
+    expect(onStartTurn.mock.calls.at(-1)?.[2]?.getMainControlAutopilotInstructions).toBeUndefined();
   },
   TEST_TIMEOUT,
 );
 
 test.for(["queued", "confirming before enqueue", "submission unknown"] as const)(
-  "autopilot avoids waking Main Control for a pre-pause report after a restart (%s)",
+  "restarts explicit delivery without bypassing receipt state (%s)",
   async (scenario, context) => {
     const seenReports = vi.fn();
     const releaseAssignment = Promise.withResolvers<void>();
@@ -10951,10 +8984,14 @@ test.for(["queued", "confirming before enqueue", "submission unknown"] as const)
     const confirmationStarted = Promise.withResolvers<void>();
     const confirmation = Promise.withResolvers<undefined>();
     let heldConfirmation = false;
+    let releaseDelivery: (() => void) | undefined;
+    context.onTestFinished(() => releaseDelivery?.());
     void confirmation.promise.catch(() => undefined);
     context.onTestFinished(() => confirmation.reject(new Error("First daemon stopped")));
     dispatch.mockImplementation(
       function (this: VoiceAssistantWebSocketServer, record, report, options) {
+        if (scenario !== "confirming before enqueue" && report.prompt.includes(oldReport))
+          releaseDelivery ??= this.agentMessages.holdBackgroundDelivery?.(mainAgentId);
         if (
           heldConfirmation ||
           scenario !== "confirming before enqueue" ||
@@ -10989,7 +9026,7 @@ test.for(["queued", "confirming before enqueue", "submission unknown"] as const)
         JSON.parse(await readFile(join(first.paseoHome, "main-control-autopilot.json"), "utf8"))
           .reportWakes;
       const beforeInvalid = await storedWakes();
-      expect(Object.values(beforeInvalid)).toEqual([expect.objectContaining(scope)]);
+      expect(Object.values(beforeInvalid ?? {})).toEqual([]);
       const boundTask = (await ledger.readCommittedRecords(workspaceId)).find(
         (candidate) => candidate.taskId === taskId,
       );
@@ -11043,10 +9080,7 @@ test.for(["queued", "confirming before enqueue", "submission unknown"] as const)
       expect(await storedWakes()).toEqual(beforeInvalid);
     }
 
-    // Leave the report in the durable finish subscription, as if the process stopped
-    // after persisting the pause but before the queue observer could retire it.
-    const refresh = vi.spyOn(firstServer, "refreshAutopilotWakeups").mockImplementation(() => {});
-    context.onTestFinished(() => refresh.mockRestore());
+    // Persist the pause cycle while the report still awaits provider handoff.
     await store.update(scope, "pause");
     await store.update(scope, "resume");
     expect(firstServer.hasPendingAutopilotReport(mainAgentId, scope.topicKey)).toBe(
@@ -11054,6 +9088,7 @@ test.for(["queued", "confirming before enqueue", "submission unknown"] as const)
     );
     releaseAssignment.resolve();
     await first.close();
+    releaseDelivery?.();
     const thread = new TopicThreadStore(first.paseoHome);
     const entries = () => thread.list({ workspaceId, mainAgentId }, scope.topicKey);
     expect(await entries()).toEqual([]);
@@ -11105,19 +9140,13 @@ test.for(["queued", "confirming before enqueue", "submission unknown"] as const)
     if (scenario === "submission unknown")
       await expect(replay.value).rejects.toBeInstanceOf(AgentRequestOutcomeUnknownError);
     else await expect(replay.value).resolves.toBeUndefined();
-    const expectedEntries =
-      scenario !== "submission unknown"
-        ? [
-            expect.objectContaining({
-              text: oldReport,
-              authorAgentId: child.id,
-              reportStatus: "blocked",
-              sourceMessageId: messageId,
-            }),
-          ]
-        : [];
-    expect(await entries()).toEqual(expectedEntries);
-    expect(seenReports).not.toHaveBeenCalled();
+    expect(await entries()).toEqual([]);
+    if (scenario === "submission unknown") expect(seenReports).not.toHaveBeenCalled();
+    else
+      expect(seenReports).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining(oldReport),
+        undefined,
+      );
 
     const newReport = "Missing dependency: build-helper";
     const newAssignment = await assignAutopilotReportTask(
@@ -11130,13 +9159,10 @@ test.for(["queued", "confirming before enqueue", "submission unknown"] as const)
     await submitReport(restarted, newReport, newAssignment);
     await vi.waitFor(
       () =>
-        expect(seenReports).toHaveBeenCalledExactlyOnceWith(
-          expect.stringContaining(newReport),
-          expect.stringContaining("active for this turn only"),
-        ),
+        expect(seenReports).toHaveBeenLastCalledWith(expect.stringContaining(newReport), undefined),
       { timeout: 6_000 },
     );
-    expect(await entries()).toEqual(expectedEntries);
+    expect(await entries()).toEqual([]);
     expect(await receipts.outcome(mainAgentId, messageId)).toBe(
       scenario === "submission unknown" ? "unknown" : "accepted",
     );

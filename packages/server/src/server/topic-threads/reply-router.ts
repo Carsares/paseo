@@ -35,13 +35,8 @@ import type {
 } from "../agent/task-ledger/index.js";
 import { isLocalTaskChild } from "../agent/task-ledger/reuse.js";
 import { checkTopicAddress, requireMatchingAnchor, topicAnchorInput } from "./anchors.js";
-import {
-  canDeliverDurableDecision,
-  type StoredTopicDecision,
-  type TopicAgentReply,
-  type TopicDelivery,
-  type TopicThreadStore,
-} from "./store.js";
+import { RetiredTopicDecisionError } from "./decide.js";
+import { type TopicAgentReply, type TopicDelivery, type TopicThreadStore } from "./store.js";
 import {
   resolveTopicPromptAttachments,
   restoreTopicRetryAttachments,
@@ -89,32 +84,11 @@ class TopicRouteChangedError extends TopicLeadUnavailableError {
 
 export class TopicDecisionError extends Error {}
 
-export class SupersededDurableDecisionError extends TopicDecisionError {
-  constructor() {
-    super("The task changed since this topic decision was recorded.");
-  }
-}
-
-export interface TopicDecisionGuard {
-  commit: <T>(write: () => Promise<T>) => Promise<T>;
-  assertCurrent?: () => void;
-  validateTask: (tasks: readonly WorkspaceTask[]) => void;
-}
-
-export interface TopicDecisionDispatch {
-  origin: "decision_reply" | "butler_dispatch";
-  durableItemRequestId?: string;
-  decision?: TopicThreadEntry["decision"];
-  promptText: string;
-  taskCreatedAt: string;
-  guard?: TopicDecisionGuard;
-}
-
 interface RouterDependencies {
   serverId: string;
   store: TopicThreadStore;
   taskLedger: Pick<WorkspaceTaskLedgerStore, "list" | "syncFromTurnOutcome"> &
-    Partial<Pick<WorkspaceTaskLedgerStore, "withTaskSnapshot" | "hasTaskDecisionBinding">>;
+    Partial<Pick<WorkspaceTaskLedgerStore, "withTaskSnapshot">>;
   readAgent: (agentId: string) => Promise<TopicAgent | null>;
   dispatch: DispatchTopicPrompt;
   /** The WebSocket owner filters this event by capability and workspace access. */
@@ -170,25 +144,15 @@ async function selectRoute(
   return { routedTo: "lead", targetAgentId: task.leadAgentId, fallbackReason: "none" };
 }
 
-function requireReplyTask(
-  task: WorkspaceTask | undefined,
-  rootMessageId: string | undefined,
-  decision?: TopicDecisionDispatch,
-) {
+function requireReplyTask(task: WorkspaceTask | undefined, rootMessageId: string | undefined) {
   if (task?.rootMessageId && rootMessageId && task.rootMessageId !== rootMessageId)
     throw new Error("The task does not belong to this topic.");
-  if (
-    decision &&
-    (task?.createdAt !== decision.taskCreatedAt || task.rootMessageId !== rootMessageId)
-  )
-    throw new Error("The task no longer belongs to this topic decision.");
 }
 
 function replyOutcomePatch(
   current: Readonly<WorkspaceTask>,
   submitted: WorkspaceTask,
   { reply, touchedFiles }: TopicTurnOutcome,
-  answerBlockingQuestion: boolean,
 ): WorkspaceTaskTurnOutcomePatch | null {
   if (
     current.createdAt !== submitted.createdAt ||
@@ -199,17 +163,6 @@ function replyOutcomePatch(
   const preview = reply?.text.replace(/\s+/g, " ").trim();
   if (!preview) return patch;
   patch.latestReplyPreview = Array.from(preview).slice(0, 240).join("");
-  const sameBlockingQuestion =
-    answerBlockingQuestion &&
-    !submitted.decisionRef &&
-    !current.decisionRef &&
-    submitted.blockingQuestion?.trim() &&
-    submitted.blockingQuestion === current.blockingQuestion &&
-    submitted.blockingQuestionGeneration === current.blockingQuestionGeneration;
-  if (sameBlockingQuestion) {
-    patch.blockingQuestion = null;
-    if (current.status === "awaiting_decision") patch.status = "in_progress";
-  }
   return patch;
 }
 
@@ -283,7 +236,6 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
     route: Route,
     humanInitiated: boolean,
     uploads: TopicUploadAccess | undefined,
-    decision?: TopicDecisionDispatch,
     originalTaskCreatedAt?: string,
     boundRetryTask?: WorkspaceTask,
   ) {
@@ -298,11 +250,10 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
       if (!taskId && !rootMessageId) return;
       const tasks = await taskLedger.list(workspaceId);
       if (boundRetryTask) return requireUniqueReplyTask(tasks, boundRetryTask);
-      decision?.guard?.validateTask(tasks);
       const task = taskId
         ? tasks.find((item) => item.taskId === taskId)
         : taskForRoot(tasks, rootMessageId);
-      requireReplyTask(task, rootMessageId, decision);
+      requireReplyTask(task, rootMessageId);
       if (originalTaskCreatedAt && task?.createdAt !== originalTaskCreatedAt)
         throw new Error("The original task for this reply is unavailable.");
       return task;
@@ -341,10 +292,10 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
           taskId: task?.taskId,
           topicKey: entry.topicKey,
           rootMessageId: entry.rootMessageId,
-          humanInitiated: decision === undefined && humanInitiated === true,
+          humanInitiated,
         },
         prompt: buildAgentPrompt(
-          topicContext(entry, target.fallbackReason) + (decision?.promptText ?? request.text),
+          topicContext(entry, target.fallbackReason) + request.text,
           images,
           files,
         ),
@@ -370,17 +321,6 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
             return;
           }
           submittedTask = pending ? await readTask() : undefined;
-          if (pending && decision?.durableItemRequestId && taskLedger.withTaskSnapshot) {
-            // Keep the last version check and the handoff marker ordered with task writes.
-            await taskLedger.withTaskSnapshot(workspaceId, async (tasks) => {
-              decision.guard?.validateTask(tasks);
-              const delivery = await store.getDelivery(entry, { entryId });
-              if (delivery?.decision?.followupSuperseded)
-                throw new SupersededDurableDecisionError();
-              await store.setHandoffPending(workspaceId, entryId, true);
-            });
-            return;
-          }
           await store.setHandoffPending(workspaceId, entryId, pending);
         },
         onStarted: async () => {
@@ -423,28 +363,19 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
     } catch (error) {
       if (shutdown.signal.aborted) return;
       logger.warn({ err: error, entryId }, "Could not deliver topic follow-up");
-      const suppressed = error instanceof SupersededDurableDecisionError;
-      for (const update of await store.update(workspaceId, entryId, "error", undefined, suppressed))
-        publish(update);
+      for (const update of await store.update(workspaceId, entryId, "error")) publish(update);
       return;
     }
     for (const update of await store.update(workspaceId, entryId, "completed", outcome?.reply))
       publish(update);
     const submitted = submittedTask;
-    // A structured decision cleared its own question before dispatch.
-    // COMPAT(standaloneTopicReplyQuestion): added in v0.18.0. Only the
-    // standalone ledger without a decision store still accepts implicit replies.
-    const answerBlockingQuestion = decision === undefined && !taskLedger.hasTaskDecisionBinding?.();
     if (submitted && outcome)
       await taskLedger.syncFromTurnOutcome(workspaceId, submitted.taskId, (current) =>
-        replyOutcomePatch(current, submitted, outcome, answerBlockingQuestion),
+        replyOutcomePatch(current, submitted, outcome),
       );
   }
 
-  async function resolveReplyAddress(
-    request: WorkspaceTopicReplyRequest,
-    decision?: TopicDecisionDispatch,
-  ) {
+  async function resolveReplyAddress(request: WorkspaceTopicReplyRequest) {
     const { workspaceId, topicKey } = request;
     const keyTaskId = topicKey.startsWith("task:") ? topicKey.slice(5) : undefined;
     const keyRootId = topicKey.startsWith("msg:") ? topicKey.slice(4) : undefined;
@@ -454,7 +385,7 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
     const task = taskId
       ? tasks.find((item) => item.taskId === taskId)
       : taskForRoot(tasks, rootMessageId);
-    requireReplyTask(task, rootMessageId, decision);
+    requireReplyTask(task, rootMessageId);
     const canonicalKey = keyRootId && task ? `task:${task.taskId}` : topicKey;
     const address = {
       workspaceId,
@@ -477,7 +408,6 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
     task: WorkspaceTask | undefined,
     tasks: readonly WorkspaceTask[],
     rootPromptPreview: string | undefined,
-    assertCurrent?: () => void,
   ) {
     const { anchors } = await store.listWithAnchors(address, address.topicKey);
     const existing = anchors[0];
@@ -488,59 +418,10 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
     if (existing && !canImprovePrompt) return { anchor: existing, changed: false };
     const anchor = await store.upsertAnchor(
       topicAnchorInput(address, task, rootPromptPreview),
-      assertCurrent,
+      undefined,
       tasks,
     );
     return { anchor, changed: true };
-  }
-
-  function resumeDecision(
-    workspaceId: string,
-    record: StoredTopicDecision,
-    entry: TopicThreadEntry,
-    delivery: TopicDelivery,
-  ): TopicDecisionDispatch {
-    const versioned =
-      record.input.expectedBlockingQuestionGeneration !== undefined ||
-      record.input.resolutionKind === "task_blocking_question";
-    const validateTask: TopicDecisionGuard["validateTask"] = (items) => {
-      const current = items.find((item) => item.taskId === record.taskId);
-      if (
-        record.input.resolutionKind === "durable_item" &&
-        !canDeliverDurableDecision(record, current)
-      )
-        throw new SupersededDurableDecisionError();
-      if (
-        !record.task ||
-        current?.createdAt !== record.taskCreatedAt ||
-        current.rootMessageId !== record.rootMessageId ||
-        current.status === "canceled" ||
-        current.status === "deferred" ||
-        (versioned &&
-          (current.decisionRef ||
-            current.blockingQuestion ||
-            current.blockingQuestionGeneration !== record.operationId))
-      )
-        throw new Error("The task changed since this topic decision was recorded.");
-    };
-    const ledger = taskLedger.withTaskSnapshot?.bind(taskLedger);
-    if (!delivery.decisionPrompt || !ledger)
-      throw new Error("The original decision cannot be safely delivered.");
-    return {
-      origin: record.origin,
-      decision: entry.decision,
-      durableItemRequestId: entry.durableItemRequestId,
-      taskCreatedAt: record.taskCreatedAt,
-      promptText: delivery.decisionPrompt,
-      guard: {
-        validateTask,
-        commit: (write) =>
-          ledger(workspaceId, async (items) => {
-            validateTask(items);
-            return write();
-          }),
-      },
-    };
   }
 
   type ReplyAddress = Awaited<ReturnType<typeof resolveReplyAddress>>["address"];
@@ -563,15 +444,12 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
   }
 
   function retryTaskBinding(
-    { entry, delivery, promoted }: SavedDelivery,
+    { delivery, promoted }: SavedDelivery,
     address: ReplyAddress,
     task: WorkspaceTask | undefined,
     tasks: readonly WorkspaceTask[],
   ) {
-    const ordinary = (entry.origin ?? "topic_reply") === "topic_reply";
-    if (promoted && !ordinary) throw new Error("The original topic decision cannot be rebound.");
     if (
-      !ordinary ||
       !task?.rootMessageId ||
       address.topicKey !== `task:${task.taskId}` ||
       (!promoted && delivery.taskCreatedAt && !delivery.requiresUniqueTask)
@@ -595,7 +473,6 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
 
   function verifyDelivery(
     request: WorkspaceTopicReplyRequest,
-    decision: TopicDecisionDispatch | undefined,
     retryOfEntryId: string | undefined,
     previous: TopicThreadEntry,
     stored: TopicDelivery,
@@ -604,8 +481,7 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
   ) {
     if (
       (!retryOfEntryId &&
-        (previous.text !== request.text ||
-          (previous.origin ?? "topic_reply") !== (decision?.origin ?? "topic_reply"))) ||
+        (previous.text !== request.text || (previous.origin ?? "topic_reply") !== "topic_reply")) ||
       (stored.taskCreatedAt && task?.createdAt !== stored.taskCreatedAt) ||
       previous.taskId !== address.taskId ||
       previous.rootMessageId !== address.rootMessageId
@@ -621,7 +497,6 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
     uploads?: TopicUploadAccess,
   ) {
     const { entry, delivery } = replay;
-    if (entry.origin && entry.origin !== "topic_reply") return;
     if (replay.retryAttachments) return;
     const repeat = await store.getDelivery(address, { sourceMessageId: request.clientMessageId });
     if (
@@ -641,22 +516,16 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
     return restored;
   }
 
-  async function prepareDelivery(
-    request: WorkspaceTopicReplyRequest,
-    decision?: TopicDecisionDispatch,
-    uploads?: TopicUploadAccess,
-  ) {
-    const { workspaceId, topicKey } = request;
+  async function prepareDelivery(request: WorkspaceTopicReplyRequest, uploads?: TopicUploadAccess) {
+    const { topicKey } = request;
     const replacementAttachments = request.retryOfEntryId ? request.attachments : undefined;
     // COMPAT(topicReplyLegacyRetry): v0.18.0 clients used a deterministic retry:<entryId> ID.
     // Remove after the client floor sends retryOfEntryId.
     const legacyRetry = /^retry:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
     const retryOfEntryId = request.retryOfEntryId ?? legacyRetry.exec(request.clientMessageId)?.[1];
-    if (retryOfEntryId) {
-      if (decision) throw new Error("A repeat delivery requires an existing topic follow-up.");
-      request = await retryAddress(request, retryOfEntryId);
-    }
-    const resolved = await resolveReplyAddress(request, decision);
+    await store.requireOrdinaryReply(request, request.clientMessageId, retryOfEntryId);
+    if (retryOfEntryId) request = await retryAddress(request, retryOfEntryId);
+    const resolved = await resolveReplyAddress(request);
     const { address, task, tasks } = resolved;
     const replay = retryOfEntryId
       ? await requireRetryDelivery(topicKey, retryOfEntryId, resolved)
@@ -664,8 +533,8 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
     let boundRetryTask: WorkspaceTask | undefined;
     let retryAttachments: TopicDelivery["attachments"];
     if (replay) {
-      const { entry: previous, delivery: stored, decision: record } = replay;
-      verifyDelivery(request, decision, retryOfEntryId, previous, stored, task, address);
+      const { entry: previous, delivery: stored } = replay;
+      verifyDelivery(request, retryOfEntryId, previous, stored, task, address);
       if (retryOfEntryId) {
         boundRetryTask = retryTaskBinding(replay, address, task, tasks);
         retryAttachments = await prepareRetryAttachments(
@@ -682,8 +551,6 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
         attachments: stored.attachments,
         routeMode: stored.routeMode,
       };
-      if (retryOfEntryId && record)
-        decision = resumeDecision(workspaceId, record, previous, stored);
     }
     if (!request.text.trim() && !request.attachments?.some((file) => file.type === "uploaded_file"))
       throw new Error("Topic follow-up text is required.");
@@ -695,12 +562,10 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
       : {
           routeMode: request.routeMode,
           attachments: request.attachments,
-          decisionPrompt: decision?.promptText,
           taskCreatedAt: task?.createdAt,
         };
     return {
       request,
-      decision,
       delivery,
       address,
       task,
@@ -737,12 +602,10 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
     },
     async reply(
       request: WorkspaceTopicReplyRequest,
-      decision?: TopicDecisionDispatch,
       humanInitiated = false,
       uploads?: TopicUploadAccess,
     ): Promise<WorkspaceTopicReplyResponse> {
       const { requestId, workspaceId, topicKey } = request;
-      const structured = decision !== undefined;
       const respond = (
         result: Omit<ReplyPayload, "requestId" | "workspaceId" | "topicKey">,
       ): WorkspaceTopicReplyResponse => ({
@@ -754,7 +617,6 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
         await requireMain(request);
         const {
           request: preparedRequest,
-          decision: preparedDecision,
           delivery,
           address,
           task,
@@ -762,9 +624,8 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
           retryOfEntryId,
           boundRetryTask,
           retryAttachments,
-        } = await prepareDelivery(request, decision, uploads);
+        } = await prepareDelivery(request, uploads);
         request = preparedRequest;
-        decision = preparedDecision;
         const route = await selectRoute(request, task, deps);
         const write = async (retryTasks?: readonly WorkspaceTask[]) => {
           const anchorWrite = await ensureReplyAnchor(
@@ -772,7 +633,6 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
             task,
             retryTasks ?? tasks,
             request.rootPromptPreview,
-            decision?.guard?.assertCurrent,
           );
           const result = await store.begin(
             {
@@ -781,12 +641,10 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
               sourceMessageId: request.clientMessageId,
               routedAgentId: route.targetAgentId,
               text: request.text,
-              origin: decision?.origin ?? "topic_reply",
-              durableItemRequestId: decision?.durableItemRequestId,
-              decision: decision?.decision,
+              origin: "topic_reply",
             },
             deps.dispatch.wasAccepted,
-            decision?.guard?.assertCurrent,
+            undefined,
             delivery,
             retryOfEntryId,
             retryTasks,
@@ -795,7 +653,6 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
           return { ...result, anchorWrite };
         };
         const claim = async () => {
-          if (decision?.guard) return decision.guard.commit(write);
           if (boundRetryTask && taskLedger.withTaskSnapshot)
             return taskLedger.withTaskSnapshot(workspaceId, (currentTasks) => {
               requireUniqueReplyTask(currentTasks, boundRetryTask);
@@ -820,7 +677,6 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
             route,
             humanInitiated,
             uploads,
-            decision,
             delivery.taskCreatedAt,
             boundRetryTask,
           ).catch((error) => {
@@ -843,9 +699,8 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
           error: null,
         });
       } catch (error) {
-        if (error instanceof TopicDecisionError && structured) throw error;
         if (
-          error instanceof SupersededDurableDecisionError ||
+          error instanceof RetiredTopicDecisionError ||
           error instanceof TopicAttachmentsReuploadRequired
         )
           return respond({

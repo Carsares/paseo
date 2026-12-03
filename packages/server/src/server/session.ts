@@ -45,8 +45,6 @@ import type {
   MainControlAutopilotState,
   TopicAnchorSummary,
   WorkspaceBaseBranchSetRequest,
-  WorkspaceTopicDecideRequest,
-  WorkspaceTopicDecideResponse,
 } from "@getpaseo/protocol/messages";
 
 import { searchTimeline } from "./agent/chat-search/index.js";
@@ -291,15 +289,14 @@ import {
   normalizeImportAgentRequest,
 } from "./agent/import-sessions.js";
 import { WorkspaceTaskLedgerStore } from "./agent/task-ledger/index.js";
-import { isActiveWorkspaceTask } from "./agent/task-ledger/touched-files.js";
 import { listWorkspaceTaskSummaries, setWorkspaceTaskStatus } from "./task-ledger-rpc.js";
+import { retiredTopicDecision } from "./topic-threads/decide.js";
 import { handleDurableItemRequest } from "./durable-items/requests.js";
 import type { DurableItemStore } from "./durable-items/store.js";
 import { handleTopicReadRequest, type TopicReadRequest } from "./topic-read-state/requests.js";
 import type { TopicReadScope, TopicReadStateStore } from "./topic-read-state/store.js";
 import { handleTodoRequest, type TodoRequest } from "./todos/requests.js";
 import type { WorkspaceTodoStore } from "./todos/store.js";
-import { DurableItemEvidenceError } from "./durable-items/evidence.js";
 import { TopicDecisionError, type TopicReplyRouter } from "./topic-threads/reply-router.js";
 import type {
   WorkspaceTopicReadUpdatedMessage,
@@ -1025,11 +1022,6 @@ export interface SessionOptions {
   topicReplyRouter?: Pick<TopicReplyRouter, "list" | "reply" | "requireMain">;
   topicThreadStore?: TopicThreadStore;
   mainControlAuxiliaryModel?: MainControlAuxiliaryModel;
-  decideWorkspaceTopic?: (
-    request: WorkspaceTopicDecideRequest,
-    principalId: string,
-    assertCurrent: () => void,
-  ) => Promise<WorkspaceTopicDecideResponse["payload"]>;
   persistTopicAnchor?: (
     anchor: Omit<TopicAnchorSummary, "createdAt" | "updatedAt">,
   ) => Promise<unknown>;
@@ -1441,7 +1433,6 @@ export class Session {
       controller: AbortController;
     }
   >();
-  private readonly decideWorkspaceTopic: SessionOptions["decideWorkspaceTopic"];
   private readonly persistTopicAnchor: SessionOptions["persistTopicAnchor"];
   private readonly publishTopicReadUpdate: SessionOptions["publishTopicReadUpdate"];
   private readonly publishTodoUpdate: SessionOptions["publishTodoUpdate"];
@@ -1604,7 +1595,6 @@ export class Session {
     this.topicReplyRouter = options.topicReplyRouter;
     this.topicThreadStore = options.topicThreadStore;
     this.mainControlAuxiliaryModel = options.mainControlAuxiliaryModel;
-    this.decideWorkspaceTopic = options.decideWorkspaceTopic;
     this.persistTopicAnchor = options.persistTopicAnchor;
     this.publishTopicReadUpdate = options.publishTopicReadUpdate;
     this.publishTodoUpdate = options.publishTodoUpdate;
@@ -3782,7 +3772,6 @@ export class Session {
       if (!persistedStop) await this.assertAutopilotTopic(scope, mainAgentId, tasks);
       assertWorkspace();
       store.assertRevision(scope, expectedRevision);
-      await store.syncBlockers(workspaceId, tasks.filter(isActiveWorkspaceTask));
     });
     if (!action) return;
     const assertUpdate =
@@ -4159,65 +4148,23 @@ export class Session {
     msg: Parameters<typeof handleDurableItemRequest>[0],
     source: object | undefined,
   ): Promise<void> {
-    const { durableItems: store, serverId, topicControl } = this;
+    const { durableItems: store, serverId } = this;
     if (!store || !serverId) throw new Error("Durable items are unavailable.");
     let assertCurrent: (() => void) | undefined;
-    if (msg.type === "workspace.durable_item.dismiss.request")
-      assertCurrent = this.captureBlockerDispositionWrite(msg.workspaceId, source);
-    else if (msg.type === "workspace.durable_item.decide.request")
+    if (msg.type === "workspace.durable_item.decide.request")
       assertCurrent = this.captureWorkspaceWrite(source);
-    const decide = (assertEvidenceCurrent?: () => void) =>
-      handleDurableItemRequest(msg, {
+    else if (msg.type === "workspace.durable_item.dismiss.request")
+      assertCurrent = this.captureBlockerDispositionWrite(msg.workspaceId, source);
+    this.emitForSource(
+      await handleDurableItemRequest(msg, {
         store,
         serverId,
         principalId: this.durableItemPrincipalId,
         logger: this.sessionLogger,
-        assertCurrent:
-          assertCurrent &&
-          (() => {
-            assertCurrent();
-            assertEvidenceCurrent?.();
-          }),
-      });
-    if (msg.type === "workspace.durable_item.decide.request") {
-      const { workspaceId, durableItemRequestId, requestId } = msg;
-      const item = await store.get({ workspaceId, serverId, requestId: durableItemRequestId });
-      const runDecision = async () => {
-        try {
-          if (topicControl && item?.kind === "acceptance" && item.status === "pending")
-            return await topicControl.withCurrentAcceptance(
-              item,
-              decide,
-              undefined,
-              msg.decision === "approve",
-            );
-          return await decide();
-        } catch (err) {
-          if (!(err instanceof TopicDecisionError || err instanceof DurableItemEvidenceError))
-            throw err;
-          return {
-            type: "workspace.durable_item.decide.response" as const,
-            payload: {
-              requestId,
-              workspaceId,
-              durableItemRequestId,
-              item: null,
-              error: err.message,
-              ...(err instanceof DurableItemEvidenceError ? { errorCode: err.errorCode } : {}),
-            },
-          };
-        }
-      };
-      // Topic decisions already hold this lane. Direct decisions must take it
-      // before the acceptance and durable stores can commit a task-bound item.
-      const response =
-        item && item.kind !== "authorization" && (item.taskId || item.topicKey?.startsWith("task:"))
-          ? await this.taskLedger.withTaskSnapshot(workspaceId, runDecision)
-          : await runDecision();
-      this.emitForSource(response, source);
-      return;
-    }
-    this.emitForSource(await decide(), source);
+        assertCurrent,
+      }),
+      source,
+    );
   }
 
   private mayObserveTopicControl(source: object): boolean {
@@ -4446,35 +4393,11 @@ export class Session {
       return this.handleMainControlAutopilot(msg, source);
     if (isTopicControlRequest(msg)) return this.handleTopicControlRequest(msg, source);
     if (msg.type === "workspace.topic.decide.request") {
-      const decide = this.decideWorkspaceTopic;
-      const eligible = source
-        ? this.supportsForSource(CLIENT_CAPS.workspaceButlerV1, source)
-        : this.supports(CLIENT_CAPS.workspaceButlerV1);
-      if (!decide || !eligible) {
-        this.emitForSource(
-          {
-            type: "workspace.topic.decide.response",
-            payload: {
-              requestId: msg.requestId,
-              workspaceId: msg.workspaceId,
-              topicKey: msg.topicKey,
-              accepted: false,
-              durableItem: null,
-              task: null,
-              routedTo: "none",
-              targetAgentId: null,
-              entry: null,
-              error: "Workspace topic decisions are unavailable on this connection.",
-            },
-          },
-          source,
-        );
-        return Promise.resolve();
-      }
-      return decide(msg, this.durableItemPrincipalId, this.captureWorkspaceWrite(source)).then(
-        (payload) =>
-          this.emitForSource({ type: "workspace.topic.decide.response", payload }, source),
+      this.emitForSource(
+        { type: "workspace.topic.decide.response", payload: retiredTopicDecision(msg) },
+        source,
       );
+      return Promise.resolve();
     }
     if (
       msg.type !== "workspace.topic.reply.request" &&
@@ -4486,7 +4409,6 @@ export class Session {
       msg.type === "workspace.topic.reply.request"
         ? this.topicReplyRouter.reply(
             msg,
-            undefined,
             this.isDirectHumanPromptIngress(),
             this.workspaceFilesSession.getUploadAccess(this.hostSourceId),
           )
@@ -13814,11 +13736,18 @@ export class Session {
       }>;
     },
   ): void {
+    // Explicit reports have provider handoff receipts. Requeue only the other notifications.
     if (captured.interruptedDeliveryBatch) {
-      this.agentMessages.requeueBackgroundBatch?.(captured.interruptedDeliveryBatch);
+      const batch = captured.interruptedDeliveryBatch;
+      const messages = batch.messages.filter(
+        ({ childReported, source }) =>
+          !childReported && !(source.kind === "agent-message" && source.reportStatus),
+      );
+      this.agentMessages.requeueBackgroundBatch?.({ ...batch, messages });
       return;
     }
     for (const entry of captured.fallbackRequeueMessages) {
+      if (entry.source.kind === "agent-message" && entry.source.reportStatus) continue;
       this.agentMessages.enqueue({
         recipientId: agentId,
         messageId: entry.messageId,

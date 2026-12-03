@@ -25,6 +25,7 @@ import { isWorkspaceRootAgent } from "@/subagents/policies";
 import {
   useSessionStore,
   type Agent,
+  type ProjectDescriptor,
   type SessionState,
   type WorkspaceDescriptor,
 } from "@/stores/session-store";
@@ -40,6 +41,7 @@ import {
   normalizeWorkspaceOpaqueId,
   resolveWorkspaceMapKeyByIdentity,
 } from "@/utils/workspace-identity";
+import { isWorkspaceDeferred } from "@/workspace-deferral/model";
 
 /**
  * Why a conversation is asking the user to look at it. Phase 1 only surfaces `finished`; the
@@ -94,6 +96,9 @@ type AttentionAgent = Pick<
 export interface SidebarAttentionSession {
   agents: ReadonlyMap<string, AttentionAgent>;
   workspaces: Map<string, WorkspaceDescriptor>;
+  projects?: ReadonlyMap<string, ProjectDescriptor>;
+  hasHydratedWorkspaces?: boolean;
+  hasWorkspaceDirectorySnapshot?: boolean;
   serverInfo?: SessionState["serverInfo"];
   agentStreamTail?: SessionState["agentStreamTail"];
   agentStreamHead?: SessionState["agentStreamHead"];
@@ -103,6 +108,13 @@ export interface SidebarAttentionSession {
   queuedMessages?: SessionState["queuedMessages"];
   initializingAgents?: SessionState["initializingAgents"];
   messageSubmissions?: SessionState["messageSubmissions"];
+}
+
+export interface SidebarUnreadConclusionsOptions {
+  /** Include unread conclusions from background workspaces while Show background is on. */
+  showBackground?: boolean;
+  /** Restrict unread conclusions to workspaces visible in the current sidebar projection. */
+  visibleWorkspaceKeys?: ReadonlySet<string>;
 }
 
 interface ScopedChildEntry {
@@ -150,7 +162,7 @@ function indexChildrenAcrossHosts(
   for (const [childServerId, session] of Object.entries(sessions)) {
     if (!session) continue;
     for (const agent of session.agents.values()) {
-      if (agent.archivedAt) continue;
+      if (agent.archivedAt || agent.status === "closed") continue;
       const parent = resolveParentAddress(agent, childServerId);
       if (!parent) continue;
       const key = addressKey(parent.serverId, parent.agentId);
@@ -339,13 +351,13 @@ function isStandaloneConclusion(
     !parentAgent ||
     !isMainControlAgent(parentAgent) ||
     parentAgent.archivedAt ||
-    !hostSupportsFeature(parentSession?.serverInfo, "workspaceTopicReadState") ||
     (parent.serverId === item.serverId && parentAgent.workspaceId !== agent.workspaceId)
   )
     return true;
 
   // An explicit-report child can finish many intermediate turns before delivering its result.
   if (isExplicitParentReportingLabels(agent.labels)) return false;
+  if (!hostSupportsFeature(parentSession?.serverInfo, "workspaceTopicReadState")) return true;
   const conclusion = latestChildConclusion(session, item.agentId);
   return ![conclusion?.messageId, conclusion?.id].some(
     (id) =>
@@ -360,8 +372,22 @@ function isStandaloneConclusion(
  * Finished workspace conversations and their settled subagents across every host.
  * Newest first.
  */
+function isWorkspaceMainControlAgent(
+  agent: AttentionAgent,
+  session: SidebarAttentionSession,
+): boolean {
+  if (isMainControlAgent(agent)) return true;
+  const workspaceKey = resolveWorkspaceMapKeyByIdentity({
+    workspaces: session.workspaces,
+    workspaceId: agent.workspaceId,
+  });
+  const workspace = workspaceKey === null ? undefined : session.workspaces.get(workspaceKey);
+  return workspace?.topic?.mainAgentId === agent.id;
+}
+
 export function selectSidebarUnreadConclusions(
   sessions: Readonly<Record<string, SidebarAttentionSession | undefined>>,
+  options: SidebarUnreadConclusionsOptions = {},
 ): SidebarAttentionItem[] {
   const topicRows = new Map<string, SidebarAttentionItem>();
   const finishedRows: SidebarAttentionItem[] = [];
@@ -370,14 +396,16 @@ export function selectSidebarUnreadConclusions(
 
   for (const [serverId, session] of Object.entries(sessions)) {
     if (!session) continue;
+    const supportsTopicReadState = hostSupportsFeature(
+      session.serverInfo,
+      "workspaceTopicReadState",
+    );
 
     for (const agent of session.agents.values()) {
       if (agent.archivedAt || agent.background) continue;
       const finished = isSettledFinished(agent, session);
-      const topicMain =
-        isMainControlAgent(agent) &&
-        hostSupportsFeature(session.serverInfo, "workspaceTopicReadState");
-      if (!finished && !topicMain) continue;
+      const isTopicMainAgent = isWorkspaceMainControlAgent(agent, session);
+      if (!finished && !(isTopicMainAgent && supportsTopicReadState)) continue;
       if (
         !isRootCandidateInSession(agent, serverId, session) &&
         !(finished && isFinishedChildInWorkspace(agent, serverId, session))
@@ -385,19 +413,18 @@ export function selectSidebarUnreadConclusions(
         continue;
       }
 
-      const base = createAttentionRow(serverId, session, agent);
+      const base = createAttentionRow(serverId, session, agent, options);
       if (!base) continue;
-      const projected = topicMain
-        ? projectSidebarConclusions(session, base, mirroredSources)
-        : null;
-      if (projected) {
-        retainNewestTopicRows(topicRows, projected);
+      if (isTopicMainAgent) {
+        if (!supportsTopicReadState) continue;
+        const projected = projectSidebarConclusions(session, base, mirroredSources);
+        if (projected) retainNewestTopicRows(topicRows, projected);
         continue;
       }
       if (!finished) continue;
       childrenByParent ??= indexChildrenAcrossHosts(sessions);
       if (isDispatchInProgress({ rootServerId: serverId, root: agent, childrenByParent })) continue;
-      finishedRows.push(topicMain ? { ...base, navigationOnly: true } : base);
+      finishedRows.push(base);
     }
   }
 
@@ -407,24 +434,52 @@ export function selectSidebarUnreadConclusions(
   return [...topicRows.values(), ...standalone].sort(compareAttentionItems);
 }
 
+function hasActiveProjectForWorkspace(
+  session: SidebarAttentionSession,
+  workspace: WorkspaceDescriptor,
+): boolean {
+  const projects = session.projects;
+  if (!projects) return true;
+  const projectsAuthoritative =
+    projects.size > 0 ||
+    session.hasHydratedWorkspaces === true ||
+    session.hasWorkspaceDirectorySnapshot === true;
+  if (!projectsAuthoritative) return true;
+  return projects.has(workspace.projectId);
+}
+
 function createAttentionRow(
   serverId: string,
   session: SidebarAttentionSession,
   agent: AttentionAgent,
+  options: SidebarUnreadConclusionsOptions,
 ): SidebarAttentionItem | null {
   const workspaceKey = resolveWorkspaceMapKeyByIdentity({
     workspaces: session.workspaces,
     workspaceId: agent.workspaceId,
   });
   const workspace = workspaceKey === null ? undefined : session.workspaces.get(workspaceKey);
-  if (!workspace || workspace.archivingAt || workspace.background) return null;
+  if (
+    !workspace ||
+    workspace.archivingAt ||
+    isWorkspaceDeferred(workspace) ||
+    (workspace.background && !options.showBackground) ||
+    !hasActiveProjectForWorkspace(session, workspace)
+  ) {
+    return null;
+  }
+
+  const compositeKey = `${serverId}:${workspace.id}`;
+  if (options.visibleWorkspaceKeys && !options.visibleWorkspaceKeys.has(compositeKey)) {
+    return null;
+  }
 
   const workspaceName = trimmed(workspace.title) || trimmed(workspace.name);
   return {
     kind: "finished",
     serverId,
     workspaceId: workspace.id,
-    workspaceKey: `${serverId}:${workspace.id}`,
+    workspaceKey: compositeKey,
     agentId: agent.id,
     title: trimmed(agent.title) || workspaceName,
     workspaceName,
@@ -626,8 +681,18 @@ function projectSidebarTopics(session: SidebarAttentionSession, item: SidebarAtt
   });
 }
 
+export function isConfirmedUnreadConclusion(
+  item: Pick<SidebarAttentionItem, "navigationOnly">,
+): boolean {
+  return item.navigationOnly !== true;
+}
+
 export function canMarkSidebarAttentionRead(item: SidebarAttentionItem): boolean {
-  return item.kind === "finished" && !item.navigationOnly && (!item.topic || !!item.topic.markRead);
+  return (
+    item.kind === "finished" &&
+    isConfirmedUnreadConclusion(item) &&
+    (!item.topic || !!item.topic.markRead)
+  );
 }
 
 /** Use the watermarks captured when the eligible sidebar rows were rendered. */

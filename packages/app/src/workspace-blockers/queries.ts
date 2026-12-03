@@ -272,12 +272,14 @@ export function useWorkspaceBlockers(
   active = true,
 ): readonly WorkspaceBlocker[] {
   const paneActive = useRetainedPanelActive();
-  const scopes = useMemo(() => [{ serverId, workspaceId }], [serverId, workspaceId]);
+  const appVisible = useAppVisible();
   const serverIds = useMemo(() => [serverId], [serverId]);
-  const tasks = useWorkspaceBlockerTasks(scopes, {
-    active: active && paneActive,
-    refreshLegacy: true,
-  });
+  const dispositions = useHostFeatureMap(serverIds, "workspaceBlockerDispositions");
+  const observedIds = useMemo(
+    () => (dispositions.get(serverId) ? serverIds : []),
+    [dispositions, serverId, serverIds],
+  );
+  useBlockerObservations(observedIds, active && paneActive && appVisible);
   const permissions = useWorkspaceBlockerPermissions(serverIds);
   const { items } = useGlobalDurableItems();
   const { agents, agentDetails, workspaceLabel } = useSessionStore(
@@ -304,20 +306,9 @@ export function useWorkspaceBlockers(
       workspaceId,
       workspaceLabel: workspaceLabel ?? workspaceId,
       permissions: permissions.get(key),
-      tasks: tasks.get(key),
       durableItems,
       agentLabel: (agentId) =>
         (agents?.get(agentId) ?? agentDetails?.get(agentId))?.title ?? undefined,
     });
-  }, [
-    active,
-    agentDetails,
-    agents,
-    items,
-    permissions,
-    serverId,
-    tasks,
-    workspaceId,
-    workspaceLabel,
-  ]);
+  }, [active, agentDetails, agents, items, permissions, serverId, workspaceId, workspaceLabel]);
 }

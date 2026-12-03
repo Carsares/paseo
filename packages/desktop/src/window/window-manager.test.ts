@@ -1,7 +1,9 @@
+import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 
 import {
   applyMacWindowControlsUpdate,
+  createWindowBadgeTracker,
   DEFAULT_WINDOW_HEIGHT,
   DEFAULT_WINDOW_WIDTH,
   getMainWindowChromeOptions,
@@ -27,6 +29,44 @@ describe("window-manager", () => {
       expect(readBadgeCount(1.5)).toBe(0);
       expect(readBadgeCount("2")).toBe(0);
       expect(readBadgeCount({ count: 2 })).toBe(0);
+    });
+  });
+
+  describe("workspace badge reports", () => {
+    it("combines distinct workspaces and removes only the departing window's report", () => {
+      const publish = vi.fn();
+      const update = createWindowBadgeTracker(publish);
+      const first = new EventEmitter();
+      const second = new EventEmitter();
+
+      update(first, ["one"]);
+      update(second, []);
+      expect(publish).toHaveBeenLastCalledWith(1);
+      update(second, ["one", "two"]);
+      expect(publish).toHaveBeenLastCalledWith(2);
+      update(first, ["three"]);
+      expect(publish).toHaveBeenLastCalledWith(3);
+      second.emit("destroyed");
+      expect(publish).toHaveBeenLastCalledWith(1);
+      first.emit("render-process-gone");
+      expect(publish).toHaveBeenLastCalledWith(0);
+      update(first, ["three"]);
+      expect(publish).toHaveBeenLastCalledWith(1);
+      first.emit("destroyed");
+      expect(publish).toHaveBeenLastCalledWith(0);
+    });
+
+    it("keeps a legacy window count without clearing another window's report", () => {
+      const publish = vi.fn();
+      const update = createWindowBadgeTracker(publish);
+      const legacy = new EventEmitter();
+      const current = new EventEmitter();
+
+      update(legacy, 3);
+      update(current, ["one"]);
+      expect(publish).toHaveBeenLastCalledWith(3);
+      update(legacy, 0);
+      expect(publish).toHaveBeenLastCalledWith(1);
     });
   });
 

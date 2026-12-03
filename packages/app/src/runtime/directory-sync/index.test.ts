@@ -2145,3 +2145,43 @@ it.each(["before", "during", "before-metadata", "damaged"] as const)(
     }
   },
 );
+
+it("records agentDirectoryConfirmedSource per (clientGeneration, connectionEpoch) on reconnect", async () => {
+  const serverId = "directory-confirm-epoch";
+  const { client, directory } = createDirectory(serverId);
+  useSessionStore.getState().initializeSession(serverId, client as unknown as DaemonClient, 1);
+  try {
+    expect(useSessionStore.getState().sessions[serverId]?.agentDirectoryConfirmedSource).toBeNull();
+    await directory.refreshAgents();
+    expect(useSessionStore.getState().sessions[serverId]?.agentDirectoryConfirmedSource).toEqual({
+      clientGeneration: 1,
+      connectionEpoch: 1,
+    });
+
+    // Same-client reconnect bumps connectionEpoch to 2; confirmation stays on epoch 1 until epoch 2 refreshes.
+    const releaseEpoch2 = client.holdAgentFetch();
+    directory.connectionChanged({
+      client: client as unknown as DaemonClient,
+      status: "online",
+      source: { clientGeneration: 1, connectionEpoch: 2 },
+    });
+    const refreshEpoch2 = directory.refreshAgents();
+    expect(useSessionStore.getState().sessions[serverId]?.agentDirectoryConfirmedSource).toEqual({
+      clientGeneration: 1,
+      connectionEpoch: 1,
+    });
+
+    releaseEpoch2({
+      requestId: "agents-epoch-2",
+      entries: [],
+      pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+    });
+    await refreshEpoch2;
+    expect(useSessionStore.getState().sessions[serverId]?.agentDirectoryConfirmedSource).toEqual({
+      clientGeneration: 1,
+      connectionEpoch: 2,
+    });
+  } finally {
+    directory.dispose();
+  }
+});

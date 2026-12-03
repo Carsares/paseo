@@ -11,11 +11,9 @@ import {
 } from "@getpaseo/protocol/agent-message";
 import {
   TopicMessageAttributionModeSchema,
-  WorkspaceTopicDecideRequestSchema,
   type AgentActiveTurnBehavior,
   type TopicThreadEntry,
-  type WorkspaceTopicDecideRequest,
-  type WorkspaceTopicDecideResponse,
+  type WorkspaceDurableItem,
 } from "@getpaseo/protocol/messages";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
@@ -68,15 +66,12 @@ import { stat } from "node:fs/promises";
 import { z } from "zod";
 import { ensureValidJson } from "../../json-utils.js";
 import {
-  agentDurableItemRequestSchema,
   readDurableItemTurnMessageIds,
-  requestDurableItemFromAgent,
   resolveDurableItemTurnTopic,
   type PendingDurableItemTaskBinding,
 } from "../../durable-items/agent-request.js";
 import type { DurableItemStore } from "../../durable-items/store.js";
 import type { TopicAnchorInput } from "../../topic-threads/anchors.js";
-import type { TopicDecisionActor } from "../../topic-threads/decide.js";
 import {
   TopicThreadStore,
   type TopicMessageAttributionInput,
@@ -261,11 +256,6 @@ import {
   type ResolvedLeadPlaybookOptions,
 } from "../orchestration-playbooks.js";
 
-export interface ButlerTopicDecisionActor extends TopicDecisionActor {
-  origin: "butler_dispatch";
-  assertCurrent(): void;
-}
-
 export interface PaseoToolHostDependencies {
   agentMessages?: () => AgentMessageDelivery;
   queueAgentPrompt?: (
@@ -338,10 +328,6 @@ export interface PaseoToolHostDependencies {
     mainAgentId: string,
     options: WorkspaceSituationOptions,
   ) => Promise<WorkspaceSituation>;
-  decideTopicAction?: (
-    request: WorkspaceTopicDecideRequest,
-    actor: ButlerTopicDecisionActor,
-  ) => Promise<WorkspaceTopicDecideResponse["payload"]>;
   upsertTopicAnchor?: (input: TopicAnchorInput) => Promise<unknown>;
   assignTopicAttribution?: (
     input: TopicMessageAttributionInput,
@@ -814,6 +800,12 @@ const PEER_REQUIRE_APPROVAL_METADATA_KEY = "paseo.requirePeerApproval";
 const PEER_ALLOW_LOCAL_METADATA_KEY = "paseo.allowLocalPeerMessages";
 const PEER_INSPECTION_PROMPT_PREFIX = formatPeerInspectionPromptPrefix();
 
+const RETIRED_DECISION_TOOLS = new Set(["request_human_decision", "dispatch_topic_decision"]);
+
+export function isRetiredDecisionTool(name: string): boolean {
+  return RETIRED_DECISION_TOOLS.has(name);
+}
+
 const PEER_READ_ONLY_TOOLS = new Set([
   "list_workspaces",
   "summarize_workspace_agents",
@@ -834,7 +826,6 @@ const PEER_READ_ONLY_TOOLS = new Set([
   "inspect_schedule",
   "schedule_logs",
   "list_pending_permissions",
-  "request_human_decision",
   "report_to_parent",
   "browser_list_hosts",
   "browser_list_tabs",
@@ -2169,6 +2160,24 @@ export function createPaseoAgentToolManifest(
   return { tools: createToolCatalog(options, "agent").tools };
 }
 
+// COMPAT(taskQuestionToolInput): Accept the old input shape and reject retired writes explicitly.
+const taskToolInputSchema = WorkspaceTaskToolInputSchema.extend({
+  status: WorkspaceTaskToolInputSchema.shape.status.describe(
+    'The current task status. "awaiting_decision" is retired for writes.',
+  ),
+  blockingQuestion: WorkspaceTaskToolInputSchema.shape.blockingQuestion.describe(
+    "Retired. Ask the user in Main Control instead.",
+  ),
+});
+
+function rejectRetiredTaskDecision(input: z.output<typeof taskToolInputSchema>): void {
+  if (input.blockingQuestion !== undefined || input.status === "awaiting_decision") {
+    throw new PaseoToolInputError(
+      "Task decision fields blockingQuestion and status awaiting_decision are retired. Omit them and ask the user directly in Main Control.",
+    );
+  }
+}
+
 function openTaskLedger({ taskLedger, paseoHome }: PaseoToolHostDependencies) {
   return taskLedger ?? (paseoHome ? new WorkspaceTaskLedgerStore(paseoHome) : null);
 }
@@ -2295,7 +2304,7 @@ function createToolCatalog(
   }
   const localHostOperations = new Map<string, HostOperation>();
   const tools = new Map<string, PaseoToolDefinition>();
-  const builtinNames = new Set<string>();
+  const builtinNames = new Set<string>(RETIRED_DECISION_TOOLS);
   const hostTools = new Map([
     ["create_agent", "createAgent"],
     ["create_workspace", "createWorkspace"],
@@ -3211,16 +3220,6 @@ function createToolCatalog(
     };
   }
 
-  const butlerDecisionTurn = Symbol("butlerDecisionTurn");
-  type ToolContext = PaseoToolExecutionContext & {
-    [butlerDecisionTurn]?: ReturnType<typeof readButlerDecisionTurn>;
-  };
-
-  function captureDecisionTurn(name: string, context: ToolContext): ToolContext {
-    if (name !== "dispatch_topic_decision" || context[butlerDecisionTurn]) return context;
-    return { ...context, [butlerDecisionTurn]: readButlerDecisionTurn(callerAgentId) };
-  }
-
   function assertLocalDelegationOptions(
     destination: string | undefined,
     input: { taskBinding?: unknown; deliveryIntent?: unknown },
@@ -3236,7 +3235,7 @@ function createToolCatalog(
     name: string,
     config: PaseoToolConfig,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Tool handlers are schema-validated at registration boundaries.
-    handler: (input: any, context: ToolContext) => Promise<PaseoToolResult>,
+    handler: (input: any, context: PaseoToolExecutionContext) => Promise<PaseoToolResult>,
   ) => {
     builtinNames.add(name);
     if (!isPaseoToolEnabled(options.paseoToolPolicy, name)) {
@@ -3324,9 +3323,8 @@ function createToolCatalog(
     } else {
       const run = handler;
       handler = async (input, context) => {
-        const invocation = captureDecisionTurn(name, context);
         await checkHierarchy(name, input, context);
-        return run(input, invocation);
+        return run(input, context);
       };
     }
     tools.set(name, {
@@ -3348,12 +3346,16 @@ function createToolCatalog(
       input: unknown,
       context: PaseoToolExecutionContext = {},
     ): Promise<PaseoToolResult> {
+      if (isRetiredDecisionTool(name)) {
+        throw new PaseoToolInputError(
+          `${name} is retired. Ask the user directly in Main Control, or report the question to your direct parent.`,
+        );
+      }
       const tool = tools.get(name);
       if (!tool) {
         throw new PaseoToolInputError(`Paseo tool not found: ${name}`);
       }
-      const invocation = captureDecisionTurn(name, context);
-      return tool.handler(await parseToolInput(tool, input), invocation);
+      return tool.handler(await parseToolInput(tool, input), context);
     },
   });
 
@@ -3512,15 +3514,6 @@ function createToolCatalog(
     return { mainAgentId: callerAgentId, workspaceId };
   }
 
-  function readButlerDecisionTurn(agentId: string | undefined) {
-    const current = agentId ? agentManager.getAgent(agentId) : null;
-    return {
-      turnId: current?.activeForegroundTurnId ?? current?.activeTurnId,
-      human: !!agentId && agentManager.isActiveTurnHumanInitiated(agentId) === true,
-      peer: !!agentId && Boolean(getActivePeerTurnContext(agentId)),
-    };
-  }
-
   async function withTaskLedger<T>(
     requestedWorkspaceId: string | undefined,
     operation: (ledger: WorkspaceTaskLedgerStore, workspaceId: string) => Promise<T>,
@@ -3536,22 +3529,6 @@ function createToolCatalog(
     );
   }
 
-  // COMPAT(taskQuestionToolInput): added in v0.18.0, keep the old input to direct
-  // callers to the decision tool instead of writing a second approval source.
-  function requireDurableTaskQuestion(input: { taskId: string; blockingQuestion?: string }) {
-    if (input.blockingQuestion !== undefined)
-      throw new PaseoToolInputError(
-        "Remove blockingQuestion. Save the task first, then call request_human_decision with " +
-          JSON.stringify({
-            taskId: input.taskId,
-            kind: "decision",
-            title: "Decide how to proceed",
-            summary: input.blockingQuestion.trim() || undefined,
-            evidence: [],
-          }),
-      );
-  }
-
   async function prepareTaskBinding(input: z.infer<typeof WorkspaceTaskToolInputSchema>) {
     if (callerAgentId && getActivePeerTurnContext(callerAgentId)) {
       throw new PaseoToolInputError(
@@ -3560,7 +3537,7 @@ function createToolCatalog(
     }
     // Local host operations can call this handler without going through the outer tool parser.
     input = WorkspaceTaskToolInputSchema.parse(input);
-    requireDurableTaskQuestion(input);
+    rejectRetiredTaskDecision(input);
     const { workspaceId, existingRoot, taskCreatedAt } = await withTaskLedger(
       undefined,
       async (ledger, id) => {
@@ -4098,7 +4075,7 @@ function createToolCatalog(
     deliveryIntent: topicReportDeliveryIntentSchema
       .optional()
       .describe(
-        'Main Control topic delegations only. "wake_parent" (default) queues the child’s completed report for Main Control. Use "silent" only when the result should stay on the topic and no Main Control follow-up is needed. Escalation and safety checks still apply.',
+        'Main Control topic delegations only. Omit this field or use "wake_parent". Explicit reports are delivered to the direct parent even if a legacy caller selects "silent".',
       ),
     reportRequired: z
       .boolean()
@@ -4117,9 +4094,11 @@ function createToolCatalog(
   };
   const commonCreateAgentFields = {
     ...topicReportFields,
-    taskBinding: WorkspaceTaskToolInputSchema.optional().describe(
-      "Main Control only. Upsert a task in your workspace and add the created agent as a participant.",
-    ),
+    taskBinding: taskToolInputSchema
+      .optional()
+      .describe(
+        "Main Control only. Upsert a task in your workspace and add the created agent as a participant.",
+      ),
     title: z
       .string()
       .trim()
@@ -4253,9 +4232,11 @@ function createToolCatalog(
     .strict();
   const commonSendAgentPromptInputSchema = {
     ...topicReportFields,
-    taskBinding: WorkspaceTaskToolInputSchema.optional().describe(
-      "Main Control only. Wait for the prompt to dispatch, then add the local recipient to a task in your workspace.",
-    ),
+    taskBinding: taskToolInputSchema
+      .optional()
+      .describe(
+        "Main Control only. Wait for the prompt to dispatch, then add the local recipient to a task in your workspace.",
+      ),
     agentId: z.string(),
     prompt: z.string(),
     sessionMode: z.string().optional().describe("Optional mode to set before running the prompt."),
@@ -4652,17 +4633,20 @@ function createToolCatalog(
       "upsert_workspace_task",
       {
         title: "Update workspace task",
-        description: "Create or update a task in your current workspace. Omitted fields are kept.",
-        inputSchema: WorkspaceTaskToolInputSchema.extend({
-          workspaceId: workspaceIdSchema,
-          topicEvidenceId: z
-            .string()
-            .regex(/^[a-f0-9]{64}$/)
-            .optional()
-            .describe(
-              "Exact delivery from list_workspace_tasks verified by this closure.verification result.",
-            ),
-        }).strict(),
+        description:
+          "Create or update a task in your current workspace. Omitted fields are kept. Ask the user directly in Main Control for decisions.",
+        inputSchema: taskToolInputSchema
+          .extend({
+            workspaceId: workspaceIdSchema,
+            topicEvidenceId: z
+              .string()
+              .regex(/^[a-f0-9]{64}$/)
+              .optional()
+              .describe(
+                "Exact delivery from list_workspace_tasks verified by this closure.verification result.",
+              ),
+          })
+          .strict(),
       },
       async ({ workspaceId: requestedWorkspaceId, topicEvidenceId, ...input }) => {
         if (callerAgentId && getActivePeerTurnContext(callerAgentId)) {
@@ -4671,7 +4655,7 @@ function createToolCatalog(
           );
         }
         return withTaskLedger(requestedWorkspaceId, async (ledger, workspaceId) => {
-          requireDurableTaskQuestion(input);
+          rejectRetiredTaskDecision(input);
           const updateTask = () => ledger.upsert(workspaceId, input);
           if (topicEvidenceId) {
             const verification = input.closure?.verification;
@@ -4775,97 +4759,6 @@ function createToolCatalog(
       },
     );
 
-    const dispatchInputSchema = WorkspaceTopicDecideRequestSchema.omit({
-      type: true,
-      requestId: true,
-      workspaceId: true,
-      mainAgentId: true,
-    })
-      .extend({ workspaceId: workspaceIdSchema })
-      .strict();
-    registerTool(
-      "dispatch_topic_decision",
-      {
-        title: "Dispatch topic decision",
-        description:
-          "Send the user's decision to its topic and record it on the topic card. Requires a direct human turn. For a blocking question, pass expectedBlockingQuestionGeneration from get_workspace_situation. Use a stable clientMessageId for retry. System authorizations cannot be decided here.",
-        inputSchema: dispatchInputSchema,
-      },
-      async (
-        { workspaceId: requested, ...input }: z.output<typeof dispatchInputSchema>,
-        context,
-      ) => {
-        const turn = context[butlerDecisionTurn];
-        if (!turn) throw new PaseoToolInputError("The decision turn could not be verified.");
-        const { workspaceId, mainAgentId } = await requireButlerCaller(requested);
-        const durable = input.resolutionKind === "durable_item";
-        const assertCurrent = () => {
-          assertButlerCaller(mainAgentId, workspaceId);
-          const current = readButlerDecisionTurn(mainAgentId);
-          if (turn.peer || current.peer)
-            throw new PaseoToolInputError(
-              "Cross-workspace peer messages are read-only and cannot dispatch topic decisions.",
-            );
-          if (!turn.turnId || !turn.human || turn.turnId !== current.turnId || !current.human) {
-            throw new PaseoToolInputError("Topic decisions require a direct human turn.");
-          }
-        };
-        assertCurrent();
-
-        const { decideTopicAction, durableItems, serverId } = options;
-        if (!decideTopicAction)
-          throw new PaseoToolInputError("Topic decisions are unavailable on this host.");
-        if (durable) {
-          const { durableItemRequestId, expectedRevision, decision } = input;
-          if (!durableItemRequestId || expectedRevision === undefined || !decision)
-            throw new PaseoToolInputError(
-              "A durable item, expected revision and decision are required.",
-            );
-          if (!durableItems || !serverId)
-            throw new PaseoToolInputError("Durable item decisions are unavailable on this host.");
-          const item = await durableItems.get({
-            workspaceId,
-            serverId,
-            requestId: durableItemRequestId,
-          });
-          if (!item)
-            throw new PaseoToolInputError("The durable item is unavailable in this workspace.");
-          if (item.kind === "authorization")
-            throw new PaseoToolInputError(
-              "System authorizations must be decided by the user directly.",
-            );
-        } else if (
-          input.durableItemRequestId ||
-          input.expectedRevision !== undefined ||
-          input.decision
-        ) {
-          throw new PaseoToolInputError("Use a durable item decision for durable approval fields.");
-        }
-        await requireButlerCaller(workspaceId);
-        assertCurrent();
-        const result = await decideTopicAction(
-          {
-            ...input,
-            type: "workspace.topic.decide.request",
-            requestId: input.clientMessageId,
-            workspaceId,
-            mainAgentId,
-          },
-          {
-            origin: "butler_dispatch",
-            serverId,
-            principalId: durable ? `agent:${mainAgentId}` : undefined,
-            assertCurrent,
-          },
-        );
-        return {
-          isError: result.error !== null,
-          content: [],
-          structuredContent: ensureValidJson(result),
-        };
-      },
-    );
-
     const assignTopicAttributionInputSchema = z.strictObject({
       workspaceId: workspaceIdSchema,
       sourceMessageIds: z
@@ -4963,7 +4856,8 @@ function createToolCatalog(
       },
       async (args: z.output<typeof assignTopicAttributionInputSchema>) => {
         const { workspaceId, mainAgentId } = await requireButlerCaller(args.workspaceId);
-        const { turnId } = readButlerDecisionTurn(mainAgentId);
+        const main = agentManager.getAgent(mainAgentId);
+        const turnId = main?.activeForegroundTurnId ?? main?.activeTurnId;
         if (getActivePeerTurnContext(mainAgentId)) {
           throw new PaseoToolInputError(
             "Cross-workspace peer messages are read-only and cannot change topic attribution.",
@@ -5346,148 +5240,6 @@ function createToolCatalog(
       }
       throw error;
     }
-  }
-
-  function registerDurableItemRequestTool() {
-    const { durableItems, serverId, verifiedCallerAgentId } = options;
-    if (scope !== "agent" || !durableItems || !serverId) return;
-    if (callerAgentId && verifiedCallerAgentId !== callerAgentId) return;
-
-    registerTool(
-      "request_human_decision",
-      {
-        title: "Request human decision",
-        description:
-          "Ask the user to make a decision or accept a deliverable in your current workspace. " +
-          'Pass the exact existing taskId with kind "decision" to record a blocker on that task. ' +
-          "Acceptance requires evidence paths and uses the current turn's context. " +
-          "For routine completion or a decision from your parent agent, use report_to_parent instead.",
-        inputSchema: agentDurableItemRequestSchema,
-      },
-      async (input: z.infer<typeof agentDurableItemRequestSchema>) => {
-        const item = await requestDurableItemFromAgent({
-          store: durableItems,
-          serverId,
-          agentManager,
-          callerAgentId,
-          verifiedCallerAgentId,
-          input,
-          resolveTopic:
-            callerAgentId && options.listTopicEntries
-              ? ({ workspaceId, sourceTurnId }) =>
-                  readDurableItemTopic(callerAgentId, workspaceId, sourceTurnId)
-              : undefined,
-          requestTaskDecision: (taskId, source, assertCurrent) =>
-            bindExplicitAgentDecision({
-              taskId,
-              ...source,
-              input,
-              assertCurrent,
-              durableItems,
-              serverId,
-            }),
-        });
-        return { content: [], structuredContent: ensureValidJson({ item }) };
-      },
-    );
-  }
-  registerDurableItemRequestTool();
-
-  async function bindExplicitAgentDecision({
-    taskId,
-    workspaceId,
-    sourceTurnId,
-    input,
-    assertCurrent,
-    durableItems,
-    serverId,
-  }: {
-    taskId: string;
-    workspaceId: string;
-    sourceTurnId: string;
-    input: z.infer<typeof agentDurableItemRequestSchema>;
-    assertCurrent: () => void;
-    durableItems: DurableItemStore;
-    serverId: string;
-  }) {
-    if (!callerAgentId || !taskLedger)
-      throw new PaseoToolInputError("Task decision requests require a workspace task ledger.");
-    const agentId = callerAgentId;
-    const unauthorized = () =>
-      new PaseoToolInputError(
-        "The active turn is not authorized to request a decision for this task.",
-      );
-    const { title, summary, evidence } = input;
-    const sessionGeneration = agentManager.getTopicSessionGeneration(agentId);
-    const token = createHash("sha256")
-      .update(JSON.stringify([sessionGeneration, sourceTurnId, title, summary, evidence]))
-      .digest("hex");
-    return agentManager.withTaskLedgerCaller(agentId, async () => {
-      await requireCallerWorkspace(workspaceId);
-      const workspace = await options.workspaceRegistry?.get(workspaceId);
-      const main = await findLocalMain(agentId, workspaceId);
-      if (!main) throw unauthorized();
-      const topic = await readDurableItemTopic(agentId, workspaceId, sourceTurnId);
-      const stamped = agentManager.getTurnTopicAttribution(agentId, sourceTurnId);
-      const isMain = main.id === agentId;
-      const checkMain = isMain ? agentManager.taskDispatchCaller(agentId, workspaceId) : undefined;
-      return taskLedger.bindAgentTaskDecision(workspaceId, taskId, async (task) => {
-        const assertAuthorized = () => {
-          assertCurrent();
-          checkMain?.();
-          if (
-            getActivePeerTurnContext(agentId) ||
-            agentManager.getTurnTopicAttribution(agentId, sourceTurnId) !== stamped
-          )
-            throw unauthorized();
-          if (isMain) {
-            assertButlerCaller(agentId, workspaceId);
-          } else {
-            const parent = agentManager.getAgent(main.id) ?? main;
-            if (
-              !isLocalTaskChild(agentManager.getAgent(agentId)?.labels, main.id, serverId) ||
-              parent.workspaceId !== workspaceId ||
-              getParentAgentIdFromLabels(parent.labels) ||
-              !isMainControlAgentLabels(parent.labels) ||
-              agentManager.isTaskAgentArchivePending(main.id)
-            ) {
-              throw unauthorized();
-            }
-          }
-        };
-        assertAuthorized();
-        const exactTurn = topic?.taskId === taskId && topic.rootMessageId === task.rootMessageId;
-        const ordinaryMain = isMain && !topic?.taskId && !task.rootMessageId;
-        const participant = task.participants.some(
-          (entry) =>
-            entry.agentId === agentId &&
-            entry.boundBy === main.id &&
-            (entry.serverId ?? serverId) === serverId,
-        );
-        if ((!exactTurn && !ordinaryMain) || (!isMain && !participant)) throw unauthorized();
-        return durableItems.createTaskDecision(
-          {
-            workspaceId,
-            task,
-            sourceTurnId,
-            sourceAgentId: agentId,
-            title,
-            summary: summary ?? title,
-            evidence,
-            ...(workspace?.topic && { topicKey: `task:${taskId}` }),
-            rootMessageId: task.rootMessageId,
-            source: {
-              type: "agent_request",
-              serverId,
-              token,
-              taskCreatedAt: task.createdAt,
-              protection: "human",
-            },
-          },
-          assertAuthorized,
-        );
-      });
-    });
   }
 
   registerTool(
@@ -7144,21 +6896,31 @@ function createToolCatalog(
   }
 
   async function findLatestPeerDurableAuth(sourceWorkspaceId: string, authPrefix: string) {
-    if (!options.durableItems || !options.serverId) {
+    const { durableItems, serverId } = options;
+    if (!durableItems || !serverId) {
       throw new PaseoToolInputError(
         `Cross-workspace peer messaging requires workspace pairing or human authorization.`,
       );
     }
-    const listed = await options.durableItems.list({
-      serverId: options.serverId,
-      workspaceId: sourceWorkspaceId,
-      limit: 100,
-    });
-    return listed.items.findLast(
-      (item) =>
-        item.kind === "authorization" &&
-        (item.requestId === authPrefix || item.requestId.startsWith(`${authPrefix}:`)),
-    );
+    let cursor: string | null = null;
+    let latest: WorkspaceDurableItem | undefined;
+    // The store appends records, so a match on a later page supersedes earlier matches.
+    do {
+      const page = await durableItems.list({
+        serverId,
+        workspaceId: sourceWorkspaceId,
+        limit: 100,
+        cursor: cursor ?? undefined,
+      });
+      latest =
+        page.items.findLast(
+          (item) =>
+            item.kind === "authorization" &&
+            (item.requestId === authPrefix || item.requestId.startsWith(`${authPrefix}:`)),
+        ) ?? latest;
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    return latest;
   }
 
   function computePeerPolicyFingerprint(params: {
@@ -8292,7 +8054,8 @@ function createToolCatalog(
     "report_to_parent",
     {
       title: "Report to parent",
-      description: "Send your final result or a blocking question to your direct parent agent.",
+      description:
+        "Deliver your final result or a blocking question directly to your parent agent so they can follow up.",
       inputSchema: {
         status: z.enum(["completed", "blocked"]).optional().default("completed"),
         blockerCategory: AgentReportBlockerCategorySchema.optional().describe(
@@ -8317,7 +8080,7 @@ function createToolCatalog(
           .boolean()
           .optional()
           .describe(
-            "Set true only when parent/Main Control intervention is needed (cross-track coordination, conflict escalation, re-dispatch, or technical escalation). Omit or set false for routine user-facing completion or business decision questions.",
+            "Set true for cross-track coordination, conflict escalation, re-dispatch, or technical escalation. The report is sent to your direct parent regardless of this flag.",
           ),
       },
       outputSchema: {

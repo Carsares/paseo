@@ -40,7 +40,6 @@ import { formatCheckPresentationCountsLabel } from "@/git/check-presentation-cop
 import { CheckPresentationIcon, getCheckPresentationTone } from "@/git/check-presentation.view";
 import { buildForgeChecksUrl } from "@/git/forge-url";
 import { useRetainedPanelActive } from "@/components/retained-panel";
-import { WorkspaceBlockerPreview } from "@/workspace-blockers/preview";
 
 const HOVER_CARD_WIDTH = 260;
 
@@ -95,7 +94,6 @@ function WorkspaceHoverCardContent({
   const { t } = useTranslation();
   return (
     <>
-      {workspace.blockers ? <WorkspaceBlockerPreview blockers={workspace.blockers} /> : null}
       <View style={styles.cardHeader}>
         <Text style={styles.cardTitle} testID="hover-card-workspace-name">
           {workspace.name}

@@ -33,13 +33,22 @@ import {
 } from "@/stores/sidebar-view-store";
 import { useSidebarOrderStore } from "@/stores/sidebar-order-store";
 import type { SidebarShortcutModel } from "@/utils/sidebar-shortcuts";
-import { buildSidebarProjection, createSidebarActionEntrySelector } from "./sidebar-projection";
+import {
+  buildSidebarProjection,
+  createSidebarActionEntrySelector,
+  filterActiveWorkspacePermissions,
+  filterVisibleSidebarWorkspaces,
+  groupLiveAgentsByWorkspaceIdentity,
+  hasTopicOnServers,
+  resolveActiveSidebarServerIds,
+} from "./sidebar-projection";
 import { isWorkspaceDeferred } from "@/workspace-deferral/model";
 import { buildWorkspaceBlockers, workspaceBlockerScopeKey } from "@/workspace-blockers/model";
 import {
   useWorkspaceBlockerPermissions,
   useWorkspaceBlockerTasks,
 } from "@/workspace-blockers/queries";
+import { useHostPermissionAvailability } from "./sidebar-actionable-workspaces";
 import { resolveWorkspaceMapKeyByIdentity } from "@/utils/workspace-identity";
 import type { SidebarProjectIconTarget } from "@/utils/sidebar-project-row-model";
 import { filterWorkspacesByLabels, type SidebarWorkspaceGroup } from "./sidebar-labels";
@@ -47,7 +56,6 @@ import { filterWorkspacesByProjects, resolveActiveProjectFilters } from "./sideb
 import {
   buildWorkspaceTopicFacts,
   resolveWorkspaceLatestWorkSignalMs,
-  shouldShowInSidebarTopicMode,
   type TopicWorkspaceFacts,
 } from "./sidebar-topic-view-model";
 import {
@@ -82,32 +90,6 @@ interface SidebarModel extends SidebarWorkspacesListResult {
   shortcutModel: SidebarShortcutModel;
 }
 
-function resolveActiveSidebarServerIds(
-  allServerIds: readonly string[],
-  hostFilters: readonly string[],
-): readonly string[] {
-  if (hostFilters.length === 0) return allServerIds;
-  const selected = new Set(hostFilters);
-  const matched = allServerIds.filter((id) => selected.has(id));
-  return matched.length > 0 ? matched : allServerIds;
-}
-
-function groupLiveAgentsByWorkspaceIdentity(
-  agentsByServer: Readonly<Record<string, ReadonlyMap<string, Agent>>>,
-): Map<string, Agent[]> {
-  const result = new Map<string, Agent[]>();
-  for (const [serverId, agents] of Object.entries(agentsByServer)) {
-    for (const agent of agents.values()) {
-      if (!agent.workspaceId || agent.archivedAt || agent.background) continue;
-      const identity = `${serverId}\0${agent.workspaceId}`;
-      const bucket = result.get(identity);
-      if (bucket) bucket.push(agent);
-      else result.set(identity, [agent]);
-    }
-  }
-  return result;
-}
-
 interface PendingDurableStats {
   items: WorkspaceDurableItem[];
   latestCreatedAtMs: number | null;
@@ -135,22 +117,6 @@ function computeGlobalTopicWorkSignals(input: {
     }
   }
   return signals;
-}
-
-function hasTopicOnServers(
-  serverIds: readonly string[],
-  workspacesByServer: Readonly<
-    Record<string, ReadonlyMap<string, { topic?: unknown }> | undefined>
-  >,
-): boolean {
-  for (const serverId of serverIds) {
-    const workspaces = workspacesByServer[serverId];
-    if (!workspaces) continue;
-    for (const descriptor of workspaces.values()) {
-      if (descriptor.topic) return true;
-    }
-  }
-  return false;
 }
 
 function resolveCompletedTopicServerIds(
@@ -331,6 +297,7 @@ export function SidebarModelProvider({
     refreshLegacy: active !== false,
   });
   const permissionsByScope = useWorkspaceBlockerPermissions(activeServerIds);
+  const hostPermissionAvailability = useHostPermissionAvailability(activeServerIds, modelActive);
   const agentDetailsByServer = useSessionStore(
     useShallow((state) =>
       Object.fromEntries(
@@ -456,12 +423,14 @@ export function SidebarModelProvider({
         )?.items;
         const agents = agentsByServer[serverId];
         const agentDetails = agentDetailsByServer[serverId];
+        const permissions = hostPermissionAvailability.canHandlePermissions(serverId)
+          ? filterActiveWorkspacePermissions(permissionsByScope.get(scope), agents, agentDetails)
+          : undefined;
         return buildWorkspaceBlockers({
           serverId,
           workspaceId,
           workspaceLabel: entry.name,
-          permissions: permissionsByScope.get(scope),
-          tasks: taskData.get(scope),
+          permissions,
           durableItems,
           agentLabel: (agentId) =>
             (agents?.get(agentId) ?? agentDetails?.get(agentId))?.title ?? undefined,
@@ -470,60 +439,33 @@ export function SidebarModelProvider({
     [
       agentDetailsByServer,
       agentsByServer,
+      hostPermissionAvailability,
       pendingDurableStatsByIdentity,
       permissionsByScope,
       rawWorkspaceEntriesByKey,
       selectActionEntries,
-      taskData,
       topicFactsByWorkspaceKey,
     ],
   );
-  const { filteredWorkspaceEntriesByKey, hiddenNonTopicCount, hasAnyTopicsBeforeFilter } =
-    useMemo(() => {
-      const nonDeferred = [...workspaceEntriesByKey.values()].filter(
-        (workspace) => !isWorkspaceDeferred(workspace) && (showBackground || !workspace.background),
-      );
-      const anyTopicsBeforeFilter = nonDeferred.some(
-        (workspace) => topicFactsByWorkspaceKey.get(workspace.workspaceKey)?.isTopic === true,
-      );
-      const byProject = filterWorkspacesByProjects({
-        workspaces: nonDeferred,
-        projectFilters: resolvedProjectFilters,
-      });
-      const filtered = filterWorkspacesByLabels({
-        workspaces: byProject,
-        ...labelFilter,
-      });
-      if (groupMode !== "topic") {
-        return {
-          filteredWorkspaceEntriesByKey: new Map(
-            filtered.map((workspace) => [workspace.workspaceKey, workspace]),
-          ),
-          hiddenNonTopicCount: 0,
-          hasAnyTopicsBeforeFilter: anyTopicsBeforeFilter,
-        };
-      }
-      const topicOnly = filtered.filter((workspace) =>
-        shouldShowInSidebarTopicMode(
-          workspace,
-          topicFactsByWorkspaceKey.get(workspace.workspaceKey),
-        ),
-      );
-      return {
-        filteredWorkspaceEntriesByKey: new Map(
-          topicOnly.map((workspace) => [workspace.workspaceKey, workspace]),
-        ),
-        hiddenNonTopicCount: filtered.length - topicOnly.length,
-        hasAnyTopicsBeforeFilter: anyTopicsBeforeFilter,
-      };
-    }, [
+  const { filteredWorkspaceEntriesByKey, hiddenNonTopicCount, hasAnyTopicsBeforeFilter } = useMemo(
+    () =>
+      filterVisibleSidebarWorkspaces({
+        workspaceEntriesByKey,
+        topicFactsByWorkspaceKey,
+        groupMode,
+        showBackground,
+        resolvedProjectFilters,
+        labelFilter,
+      }),
+    [
       groupMode,
       labelFilter,
       resolvedProjectFilters,
       showBackground,
       topicFactsByWorkspaceKey,
       workspaceEntriesByKey,
-    ]);
+    ],
+  );
   const visibleWorkspaceKeys = useMemo(
     () => new Set(filteredWorkspaceEntriesByKey.keys()),
     [filteredWorkspaceEntriesByKey],

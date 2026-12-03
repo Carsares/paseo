@@ -114,7 +114,6 @@ function useOverviewOrder(
 
 function overviewStatusLabel(status: ReturnType<typeof overviewStatus>) {
   if (status === "permission") return "topicWorkbench.directory.permissionTag";
-  if (status === "decision") return "topicWorkbench.topicStream.decisionNeedsInputBadge";
   if (!status) return "topicWorkbench.topicStream.overview.active";
   return `topicWorkbench.topicStream.status.${status}` as const;
 }

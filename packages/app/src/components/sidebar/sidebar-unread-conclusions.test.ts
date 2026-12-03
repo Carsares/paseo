@@ -8,6 +8,7 @@ import { workspaceTopicEntriesQueryKey } from "@/topic-threads/queries";
 import {
   areSidebarAttentionItemsEqual,
   canMarkSidebarAttentionRead,
+  isConfirmedUnreadConclusion,
   selectSidebarUnreadConclusions,
   type SidebarAttentionItem,
   type SidebarAttentionSession,
@@ -55,7 +56,7 @@ function ids(sessions: Record<string, SidebarAttentionSession>): string[] {
 }
 
 describe("selectSidebarUnreadConclusions", () => {
-  it("projects a loaded topic conclusion and preserves a navigation-only cold-start entry", () => {
+  it("projects a loaded topic conclusion and excludes cold-start navigation-only and old-host bare finished main entries", () => {
     const main = agent({
       id: "topic-main",
       labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
@@ -91,11 +92,23 @@ describe("selectSidebarUnreadConclusions", () => {
           ],
         ]),
       },
+      "old-host": {
+        ...session([main]),
+        serverInfo: {
+          features: { workspaceTopicReadState: false },
+        } as SidebarAttentionSession["serverInfo"],
+      },
     };
     try {
       const cold = selectSidebarUnreadConclusions(sessions);
-      expect(cold).toEqual([expect.objectContaining({ navigationOnly: true })]);
-      expect(canMarkSidebarAttentionRead(cold[0]!)).toBe(false);
+      expect(cold).toEqual([]);
+      expect(
+        canMarkSidebarAttentionRead({
+          ...cold[0]!,
+          kind: "finished",
+          navigationOnly: true,
+        } as SidebarAttentionItem),
+      ).toBe(false);
 
       queryClient.setQueryData(key, {
         ...scope,
@@ -108,6 +121,7 @@ describe("selectSidebarUnreadConclusions", () => {
       const loaded = selectSidebarUnreadConclusions(sessions);
       expect(loaded).toEqual([
         expect.objectContaining({
+          serverId: "host",
           title: "Original question",
           topic: expect.objectContaining({
             topicKey: "msg:question",
@@ -540,5 +554,190 @@ describe("selectSidebarUnreadConclusions", () => {
         { ...first[0]!, timestampMs: first[0]!.timestampMs + 1 },
       ]),
     ).toBe(false);
+  });
+
+  it("excludes deferred workspaces, archived projects, closed children, and filter-hidden workspaces, and respects showBackground", () => {
+    const snoozedWs = workspace({
+      id: "ws-snoozed",
+      projectId: "proj-active",
+      snoozedUntil: "2026-12-31T00:00:00Z",
+    });
+    const parkedWs = workspace({
+      id: "ws-parked",
+      projectId: "proj-active",
+      parkedAt: "2026-01-01T00:00:00Z",
+    });
+    const bgWs = workspace({ id: "ws-bg", projectId: "proj-active", background: true });
+    const activeWs = workspace({ id: "ws-1", projectId: "proj-active" });
+    const archivedProjWs = workspace({ id: "ws-archived-proj", projectId: "proj-archived" });
+
+    const sessions: Record<string, SidebarAttentionSession> = {
+      host: {
+        ...session(
+          [
+            agent({ id: "ok", workspaceId: activeWs.id }),
+            agent({
+              id: "closed-child",
+              parentAgentId: "ok",
+              workspaceId: activeWs.id,
+              status: "closed",
+            }),
+            agent({ id: "snoozed", workspaceId: snoozedWs.id }),
+            agent({ id: "parked", workspaceId: parkedWs.id }),
+            agent({ id: "bg", workspaceId: bgWs.id }),
+            agent({ id: "archived-proj", workspaceId: archivedProjWs.id }),
+          ],
+          [activeWs, snoozedWs, parkedWs, bgWs, archivedProjWs],
+        ),
+        projects: new Map([
+          [
+            "proj-active",
+            {
+              projectId: "proj-active",
+              projectDisplayName: "Paseo",
+              projectCustomName: null,
+              projectRootPath: "/repo",
+              projectKind: "git",
+            },
+          ],
+        ]),
+        hasHydratedWorkspaces: true,
+      },
+    };
+
+    expect(ids(sessions)).toEqual(["host/ok"]);
+    expect(
+      selectSidebarUnreadConclusions(sessions, { showBackground: true }).map(
+        (item) => `${item.serverId}/${item.agentId}`,
+      ),
+    ).toEqual(["host/ok", "host/bg"]);
+    expect(
+      selectSidebarUnreadConclusions(sessions, {
+        showBackground: true,
+        visibleWorkspaceKeys: new Set(["host:ws-bg"]),
+      }).map((item) => `${item.serverId}/${item.agentId}`),
+    ).toEqual(["host/bg"]);
+  });
+
+  it("excludes navigationOnly and old-host bare finished entries from unread conclusions across cold start, read, manual unread, and cache eviction", () => {
+    const main = agent({
+      id: "topic-main-lifecycle",
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    });
+    const legacyTopicMain = agent({
+      id: "legacy-topic-main",
+      workspaceId: "ws-legacy-topic",
+    });
+    const stream: StreamItem[] = [
+      {
+        kind: "user_message",
+        id: "prompt-1",
+        messageId: "m-1",
+        text: "Investigate badge",
+        timestamp: new Date(1000),
+        timelineCursor: { epoch: "ep-1", seq: 1 },
+      },
+      {
+        kind: "assistant_message",
+        id: "reply-1",
+        text: "Root cause confirmed.",
+        timestamp: new Date(2000),
+        timelineCursor: { epoch: "ep-1", seq: 2 },
+      },
+    ];
+    const sessions: Record<string, SidebarAttentionSession> = {
+      host: {
+        ...session([main]),
+        serverInfo: {
+          features: { workspaceTopicReadState: true },
+        } as SidebarAttentionSession["serverInfo"],
+        agentStreamTail: new Map([[main.id, stream]]),
+      },
+      "old-host": {
+        ...session(
+          [
+            main,
+            legacyTopicMain,
+            agent({
+              id: "explicit-child",
+              parentAgentId: main.id,
+              labels: { "paseo.parent-reporting": "explicit" },
+            }),
+          ],
+          [
+            workspace({ id: "ws-1" }),
+            workspace({
+              id: "ws-legacy-topic",
+              topic: { mainAgentId: legacyTopicMain.id } as WorkspaceDescriptor["topic"],
+            }),
+          ],
+        ),
+        serverInfo: {
+          features: { workspaceTopicReadState: false },
+        } as SidebarAttentionSession["serverInfo"],
+      },
+    };
+    const readKey = workspaceTopicReadQueryKey("host", "ws-1", main.id);
+    queryClient.removeQueries({ queryKey: readKey, exact: true });
+    try {
+      // Cold start without readSnapshot and old-host bare finished main entries are both excluded.
+      const coldStart = selectSidebarUnreadConclusions(sessions);
+      expect(coldStart).toEqual([]);
+      expect(isConfirmedUnreadConclusion({ navigationOnly: true })).toBe(false);
+
+      // Loading readSnapshot before the reply makes it a confirmed readable unread conclusion.
+      queryClient.setQueryData(readKey, {
+        workspaceId: "ws-1",
+        mainAgentId: main.id,
+        watermarkEpoch: "ep-1",
+        watermarkSeq: 1,
+        watermarkTimestampMs: 1000,
+        topics: [],
+        revision: 1,
+      });
+      const unread = selectSidebarUnreadConclusions(sessions);
+      expect(unread).toHaveLength(1);
+      expect(unread.filter(isConfirmedUnreadConclusion)).toHaveLength(1);
+
+      // Advancing watermark past the reply marks it read.
+      queryClient.setQueryData(readKey, {
+        workspaceId: "ws-1",
+        mainAgentId: main.id,
+        watermarkEpoch: "ep-1",
+        watermarkSeq: 2,
+        watermarkTimestampMs: 2000,
+        topics: [],
+        revision: 2,
+      });
+      expect(selectSidebarUnreadConclusions(sessions)).toEqual([]);
+
+      // Manual mark-unread restores a confirmed unread conclusion.
+      queryClient.setQueryData(readKey, {
+        workspaceId: "ws-1",
+        mainAgentId: main.id,
+        watermarkEpoch: "ep-1",
+        watermarkSeq: 2,
+        watermarkTimestampMs: 2000,
+        topics: [
+          {
+            topicKey: "msg:m-1",
+            readUpToSeq: 1,
+            readUpToTimestampMs: 1000,
+            markedUnreadAtMs: 3000,
+            updatedAt: "2026-01-01T00:00:03.000Z",
+          },
+        ],
+        revision: 3,
+      });
+      expect(
+        selectSidebarUnreadConclusions(sessions).filter(isConfirmedUnreadConclusion),
+      ).toHaveLength(1);
+
+      // Cache eviction removes readSnapshot and excludes the topic from unread conclusions and badges.
+      queryClient.removeQueries({ queryKey: readKey, exact: true });
+      expect(selectSidebarUnreadConclusions(sessions)).toEqual([]);
+    } finally {
+      queryClient.removeQueries({ queryKey: readKey, exact: true });
+    }
   });
 });

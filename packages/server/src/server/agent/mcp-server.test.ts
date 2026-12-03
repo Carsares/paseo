@@ -4171,6 +4171,30 @@ describe("workspace task ledger MCP tools", () => {
     await expect(invoke("list_workspace_tasks", {})).rejects.toThrow();
   });
 
+  it.each([{ status: "awaiting_decision" }, { blockingQuestion: "Which option?" }])(
+    "rejects a retired task decision write without changing the ledger: %j",
+    async (fields) => {
+      const { child, invoke, ledger, queueAgentPrompt } = await setup();
+      const task = { taskId: "review", title: "Review changes", status: "in_progress" };
+      await invoke("upsert_workspace_task", task);
+      const previous = await ledger.list("wks_parent");
+      await expect(invoke("upsert_workspace_task", { ...task, ...fields })).rejects.toThrow(
+        /Task decision fields .* are retired/,
+      );
+      await expect(
+        invoke("send_agent_prompt", {
+          agentId: child.id,
+          prompt: "Continue",
+          taskBinding: { ...task, ...fields },
+        }),
+      ).resolves.toMatchObject({
+        structuredContent: { error: expect.stringMatching(/Task decision fields .* are retired/) },
+      });
+      expect(queueAgentPrompt).not.toHaveBeenCalled();
+      expect(await ledger.list("wks_parent")).toEqual(previous);
+    },
+  );
+
   it("binds the actual child on create and preserves task fields on a confirmed follow-up", async () => {
     const { child, spies, queueAgentPrompt, invoke } = await setup();
     spies.agentManager.createAgent.mockResolvedValue(child);
@@ -4458,7 +4482,7 @@ describe("workspace task ledger MCP tools", () => {
 });
 
 describe("workspace butler MCP tools", () => {
-  it("rechecks local Main Control identity, human provenance and durable kind before invoking the decision service", async () => {
+  it("keeps workspace situation scoped and removes the retired decision tools from discovery", async () => {
     const directory = await mkdtemp(join(tmpdir(), "mcp-workspace-butler-"));
     try {
       const { agentManager, agentStorage, spies } = createTestDeps();
@@ -4468,65 +4492,14 @@ describe("workspace butler MCP tools", () => {
         id: "main",
         workspaceId,
         labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
-        activeForegroundTurnId: "human-turn",
-        activeTurnId: "human-turn",
-      });
-      const now = main.createdAt.toISOString();
-      const workspace = createPersistedWorkspaceRecord({
-        workspaceId,
-        cwd: directory,
-        projectId: "project",
-        kind: "directory",
-        displayName: "Workspace",
-        createdAt: now,
-        updatedAt: now,
       });
       let current = main;
       spies.agentManager.getAgent.mockImplementation((id) => (id === main.id ? current : null));
       const durableItems = new DurableItemStore({
         filePath: join(directory, "durable.json"),
         serverId,
-        getWorkspace: async (id) => (id === workspaceId ? workspace : null),
-        getSourceAgent: async () => ({
-          id: main.id,
-          workspaceId,
-          cwd: directory,
-          provider: "claude",
-          title: null,
-          labels: main.labels,
-          metadata: {},
-          createdAt: now,
-          updatedAt: now,
-          lastStatus: "idle",
-        }),
-      });
-      for (const kind of ["authorization", "decision"] as const) {
-        await durableItems.create({
-          serverId,
-          workspaceId,
-          kind,
-          requestId: kind,
-          sourceAgentId: main.id,
-          sourceTurnId: "human-turn",
-          title: kind,
-          evidence: [],
-        });
-      }
-      const decideTopicAction = vi.fn<
-        NonNullable<Parameters<typeof createAgentMcpServerWithDependencies>[0]["decideTopicAction"]>
-      >(async (request, actor) => {
-        actor.assertCurrent();
-        return {
-          requestId: request.requestId,
-          workspaceId,
-          topicKey: request.topicKey,
-          durableItem: null,
-          task: null,
-          routedTo: "lead",
-          targetAgentId: "lead",
-          entry: null,
-          error: null,
-        };
+        getWorkspace: async () => null,
+        getSourceAgent: async () => null,
       });
       const getWorkspaceSituation = vi.fn<
         NonNullable<
@@ -4536,8 +4509,7 @@ describe("workspace butler MCP tools", () => {
         readWorkspaceSituation(
           {
             listTasks: async () => [],
-            listPendingDurableItems: (scopedWorkspaceId) =>
-              durableItems.listPendingWorkspaceItems({ serverId, workspaceId: scopedWorkspaceId }),
+            listPendingDurableItems: async () => [],
             listPendingTodos: async () => [],
             listWithAnchors: async () => ({ entries: [], anchors: [] }),
             getReadState: async (scope) => ({
@@ -4557,7 +4529,7 @@ describe("workspace butler MCP tools", () => {
           options,
         ),
       );
-      const server = await createAgentMcpServer({
+      const options = {
         agentManager,
         agentStorage,
         paseoHome: directory,
@@ -4565,77 +4537,48 @@ describe("workspace butler MCP tools", () => {
         verifiedCallerAgentId: main.id,
         serverId,
         durableItems,
-        decideTopicAction,
         getWorkspaceSituation,
         providerSnapshotManager: createOpenCodeManager().manager,
         logger: createTestLogger(),
-      });
-      const tool = registeredTool(server, "dispatch_topic_decision");
-      const situation = registeredTool(server, "get_workspace_situation");
-      const decision = {
-        clientMessageId: "decision-message",
-        topicKey: "task:review",
-        taskId: "review",
-        resolutionKind: "durable_item",
-        durableItemRequestId: "decision",
-        expectedRevision: 0,
-        decision: "approve",
       };
-      const invoke = (patch: Record<string, unknown> = {}) =>
-        invokeToolWithParsedInput(tool, { ...decision, ...patch }, false);
-      await expect(invoke({ workspaceId: "wks_other" })).rejects.toThrow(
-        AGENT_WORKSPACE_CREATION_ERROR,
-      );
+      const server = await createAgentMcpServer(options);
+      const client = await connectInMemoryMcpClient(server);
+      try {
+        const { tools } = await client.listTools();
+        for (const name of ["request_human_decision", "dispatch_topic_decision"]) {
+          expect(tools.map((tool) => tool.name)).not.toContain(name);
+          await expect(client.callTool({ name, arguments: {} })).resolves.toEqual({
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `${name} is retired. Ask the user directly in Main Control, or report the question to your direct parent.`,
+              },
+            ],
+          });
+        }
+        await expect(
+          client.callTool({ name: "nonexistent_tool", arguments: {} }),
+        ).rejects.toMatchObject({
+          code: -32602,
+          message: expect.stringContaining("Tool nonexistent_tool not found"),
+        });
+      } finally {
+        await client.close();
+        await server.close();
+      }
+      const situation = registeredTool(server, "get_workspace_situation");
       await expect(
         invokeToolWithParsedInput(situation, { workspaceId: "wks_other" }, false),
       ).rejects.toThrow(AGENT_WORKSPACE_CREATION_ERROR);
-      await expect(invoke()).rejects.toThrow(/direct human turn/);
-      await expect(
-        invoke({
-          resolutionKind: "task_blocking_question",
-          durableItemRequestId: undefined,
-          expectedRevision: undefined,
-          decision: undefined,
-          note: "Friday",
-        }),
-      ).rejects.toThrow(/direct human turn/);
-      spies.agentManager.isActiveTurnHumanInitiated.mockReturnValue(true);
-      spies.agentStorage.get.mockImplementationOnce(async () => {
-        current = {
-          ...main,
-          activeForegroundTurnId: "next-human-turn",
-          activeTurnId: "next-human-turn",
-        };
-        return null;
-      });
-      await expect(
-        invoke({
-          resolutionKind: "task_blocking_question",
-          durableItemRequestId: undefined,
-          expectedRevision: undefined,
-          decision: undefined,
-          note: "Friday",
-        }),
-      ).rejects.toThrow(/direct human turn/);
-      current = main;
-      await expect(invoke({ durableItemRequestId: "authorization" })).rejects.toThrow(
-        /System authorizations/,
-      );
-      spies.agentManager.isActiveTurnHumanInitiated
-        .mockReturnValueOnce(true)
-        .mockReturnValueOnce(true)
-        .mockReturnValueOnce(false);
-      await expect(invoke()).rejects.toThrow(/direct human turn/);
       current = { ...main, labels: {} };
-      await expect(invoke()).rejects.toThrow(/Only Main Control/);
       await expect(invokeToolWithParsedInput(situation, {}, false)).rejects.toThrow(
         /Only Main Control/,
       );
-      expect(decideTopicAction).not.toHaveBeenCalled();
       expect(getWorkspaceSituation).not.toHaveBeenCalled();
       current = main;
       const read = await invokeToolWithParsedInput(situation, {}, false);
-      expect(read.structuredContent).toMatchObject({ counts: { pendingDurableItems: 2 } });
+      expect(read.structuredContent).toMatchObject({ counts: { pendingDurableItems: 0 } });
       expect(read.content).toEqual([
         { type: "text", text: JSON.stringify(read.structuredContent) },
       ]);
@@ -4643,17 +4586,166 @@ describe("workspace butler MCP tools", () => {
         includeCompletedTasks: false,
         completedLimit: 5,
       });
-      await expect(invoke()).resolves.toMatchObject({
-        structuredContent: { routedTo: "lead", targetAgentId: "lead", error: null },
-      });
-      expect(decideTopicAction).toHaveBeenCalledWith(
-        expect.objectContaining({ mainAgentId: main.id, workspaceId, topicKey: "task:review" }),
-        expect.objectContaining({ origin: "butler_dispatch", principalId: "agent:main" }),
-      );
     } finally {
       await removeTempDir(directory);
     }
   });
+});
+
+describe("send_peer_message authorization pagination", () => {
+  it.each([
+    {
+      earlier: "reject",
+      latest: "approve",
+      result: { structuredContent: { deliveryStatus: "queued", targetAgentId: "target" } },
+      recipients: ["target"],
+    },
+    {
+      earlier: "approve",
+      latest: "reject",
+      result: {
+        isError: true,
+        content: [{ type: "text", text: expect.stringContaining("was rejected by the user") }],
+      },
+      recipients: [],
+    },
+  ] as const)(
+    "uses the later $latest beyond the first page after $earlier",
+    async ({ earlier, latest, result, recipients }) => {
+      const directory = await mkdtemp(join(tmpdir(), "mcp-peer-authorization-"));
+      try {
+        const { agentManager, agentStorage, spies } = createTestDeps();
+        const serverId = "local";
+        const workspaceId = "wks_source";
+        const targetWorkspaceId = "wks_target";
+        const labels = { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE };
+        const source = createManagedAgent({ id: "source", workspaceId, cwd: directory, labels });
+        const target = createManagedAgent({
+          id: "target",
+          workspaceId: targetWorkspaceId,
+          cwd: directory,
+          labels,
+        });
+        const agents = new Map([
+          [source.id, source],
+          [target.id, target],
+        ]);
+        spies.agentManager.getAgent.mockImplementation((id) => agents.get(id));
+        spies.agentManager.listAgents.mockReturnValue([source, target]);
+        const sourceWorkspace = testWorkspaceRegistry(workspaceId, directory);
+        const targetWorkspace = testWorkspaceRegistry(targetWorkspaceId, directory);
+        const workspaceRegistry = {
+          ...sourceWorkspace,
+          get: async (id: string) => (await sourceWorkspace.get(id)) ?? targetWorkspace.get(id),
+        };
+        const timestamp = "2026-07-03T00:00:00.000Z";
+        const filePath = join(directory, "durable.json");
+        const authorization = {
+          workspaceId,
+          sourceAgentId: source.id,
+          sourceTurnId: "source-turn",
+          title: "Allow peer messaging",
+          evidence: [],
+        };
+        // Seed historical business items in the format read by the real store.
+        await writeFile(
+          filePath,
+          JSON.stringify({
+            version: 1,
+            serverId,
+            items: Array.from({ length: 99 }, (_, index) => ({
+              item: {
+                ...authorization,
+                requestId: `historic-${index}`,
+                kind: "decision",
+                status: "decided",
+                decision: "approve",
+                revision: 1,
+                createdAt: timestamp,
+                decidedAt: timestamp,
+              },
+            })),
+          }),
+        );
+        const durableItems = new DurableItemStore({
+          filePath,
+          serverId,
+          getWorkspace: workspaceRegistry.get,
+          getSourceAgent: async () => ({
+            id: source.id,
+            workspaceId,
+            cwd: directory,
+            provider: source.provider,
+            title: source.title,
+            labels,
+            metadata: {},
+            createdAt: timestamp,
+            updatedAt: timestamp,
+            lastStatus: "idle",
+          }),
+        });
+        const queueAgentPrompt = vi.fn().mockResolvedValue("queued-peer-message");
+        const server = await createAgentMcpServer({
+          agentManager,
+          agentStorage,
+          providerSnapshotManager: createOpenCodeManager().manager,
+          paseoHome: directory,
+          serverId,
+          callerAgentId: source.id,
+          verifiedCallerAgentId: source.id,
+          durableItems,
+          workspaceRegistry,
+          crossWorkspacePeerPolicy: { allowLocalPeerMessages: false },
+          queueAgentPrompt,
+          logger: createTestLogger(),
+        });
+        const client = await connectInMemoryMcpClient(server);
+        try {
+          const send = () =>
+            client.callTool({
+              name: "send_peer_message",
+              arguments: { targetWorkspaceId, intent: "query", message: "Check schema" },
+            });
+          const pending = await send();
+          const requestId = z.string().parse(pending.structuredContent?.approvalRequestId);
+          expect(pending.structuredContent).toMatchObject({ deliveryStatus: "awaiting_approval" });
+          const decide = (durableItemRequestId: string, decision: "approve" | "reject") =>
+            durableItems.decide({
+              serverId,
+              workspaceId,
+              durableItemRequestId,
+              expectedRevision: 0,
+              decision,
+              principalId: "user",
+            });
+          await decide(requestId, earlier);
+          const laterRequestId = `${requestId}:retry`;
+          await durableItems.create({
+            ...authorization,
+            serverId,
+            requestId: laterRequestId,
+            kind: "authorization",
+          });
+          await expect(send()).resolves.toMatchObject({
+            structuredContent: {
+              deliveryStatus: "awaiting_approval",
+              approvalRequestId: laterRequestId,
+            },
+          });
+          expect(queueAgentPrompt).not.toHaveBeenCalled();
+          await decide(laterRequestId, latest);
+
+          await expect(send()).resolves.toMatchObject(result);
+          expect(queueAgentPrompt.mock.calls.map(([id]) => id)).toEqual(recipients);
+        } finally {
+          await client.close();
+          await server.close();
+        }
+      } finally {
+        await removeTempDir(directory);
+      }
+    },
+  );
 });
 
 describe("send_agent_prompt MCP tool", () => {
@@ -8607,7 +8699,11 @@ describe("modern MCP protocol (2026-07-28)", () => {
   // capabilities on every request. Drive createMcpHandler directly so this
   // covers the modern path: widening the accepted version list alone would
   // keep the legacy tests green without serving it.
-  const modernRequest = (id: number, method: string): Request =>
+  const modernRequest = (
+    id: number,
+    method: string,
+    params: Record<string, unknown> = {},
+  ): Request =>
     new Request("http://localhost/mcp/agents", {
       method: "POST",
       headers: {
@@ -8616,12 +8712,14 @@ describe("modern MCP protocol (2026-07-28)", () => {
         "mcp-protocol-version": "2026-07-28",
         // SEP-2243: modern requests must also repeat the method in a header.
         "mcp-method": method,
+        ...(typeof params.name === "string" ? { "mcp-name": params.name } : {}),
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
         id,
         method,
         params: {
+          ...params,
           _meta: {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
@@ -8631,15 +8729,17 @@ describe("modern MCP protocol (2026-07-28)", () => {
       }),
     });
 
-  it("answers a per-request modern envelope and lists catalog tools", async () => {
-    const server = await createAgentMcpServerWithDependencies({
+  it("lists catalog tools and rejects cached decision calls over the modern HTTP endpoint", async () => {
+    const options = {
       agentManager: new BoundaryAgentManagerFake() as unknown as AgentManager,
       agentStorage: new BoundaryAgentStorageFake() as unknown as AgentStorage,
       providerSnapshotManager:
         new BoundaryProviderSnapshotManagerFake() as unknown as ProviderSnapshotManager,
       logger: createTestLogger(),
+    };
+    const handler = createMcpHandler(() => createAgentMcpServerWithDependencies(options), {
+      legacy: "stateless",
     });
-    const handler = createMcpHandler(() => server, { legacy: "stateless" });
 
     try {
       const response = await handler.fetch(modernRequest(1, "tools/list"));
@@ -8650,9 +8750,23 @@ describe("modern MCP protocol (2026-07-28)", () => {
       const names = (payload.result?.tools ?? []).map((tool) => tool.name);
       expect(names.length).toBeGreaterThan(0);
       expect(names).toContain("list_agents");
+      expect(names).not.toContain("request_human_decision");
+      expect(names).not.toContain("dispatch_topic_decision");
+      const staleCall = await handler.fetch(
+        modernRequest(2, "tools/call", { name: "dispatch_topic_decision", arguments: {} }),
+      );
+      const stalePayload = await staleCall.json();
+      expect(staleCall.status, JSON.stringify(stalePayload)).toBe(200);
+      expect(stalePayload).toMatchObject({
+        result: {
+          isError: true,
+          content: [
+            { type: "text", text: expect.stringContaining("dispatch_topic_decision is retired") },
+          ],
+        },
+      });
     } finally {
       await handler.close();
-      await server.close();
     }
   });
 });

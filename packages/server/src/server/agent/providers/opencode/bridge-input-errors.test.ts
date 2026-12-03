@@ -79,6 +79,7 @@ test("bridge preserves tool failure messages and classifies invalid requests as 
     await bridge.start();
     bridge.setManifestCatalog(catalog);
     bridge.bindSession({ sessionId: "diagnosis", env: {}, tools: catalog });
+    bridge.bindSession({ sessionId: "disabled", env: {} });
     const config = JSON.parse(bridge.decorateServerEnv({}).OPENCODE_CONFIG_CONTENT);
     const { baseUrl, token } = config.plugin[0][1];
     const completed = await scheduleService.create({
@@ -95,6 +96,55 @@ test("bridge preserves tool failure messages and classifies invalid requests as 
       headers: { Authorization: `Bearer ${token}` },
     });
     const { tools } = await manifest.json();
+    const sessionManifest = await fetch(`${baseUrl}/_internal/opencode/tools?sessionID=diagnosis`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(sessionManifest.status).toBe(200);
+    const context = await fetch(`${baseUrl}/_internal/opencode/sessions/diagnosis/context?tools`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(context.status).toBe(200);
+    const sessionTools = (await sessionManifest.json()).tools.map(
+      (tool: { name: string }) => tool.name,
+    );
+    const contextTools = (await context.json()).tools;
+    async function call(session: string, tool: string, authorized = true) {
+      const response = await fetch(
+        `${baseUrl}/_internal/opencode/sessions/${session}/tools/${tool}`,
+        {
+          method: "POST",
+          headers: {
+            ...(authorized ? { Authorization: `Bearer ${token}` } : {}),
+            "Content-Type": "application/json",
+          },
+          body: "{}",
+        },
+      );
+      return { status: response.status, payload: await response.json() };
+    }
+    for (const name of ["request_human_decision", "dispatch_topic_decision"]) {
+      expect(tools.map((tool: { name: string }) => tool.name)).not.toContain(name);
+      expect(sessionTools).not.toContain(name);
+      expect(contextTools).not.toContain(name);
+      expect(await call("diagnosis", name)).toEqual({
+        status: 400,
+        payload: {
+          error: `${name} is retired. Ask the user directly in Main Control, or report the question to your direct parent.`,
+        },
+      });
+    }
+    expect(await call("diagnosis", "request_human_decision", false)).toEqual({
+      status: 401,
+      payload: { error: "Unauthorized" },
+    });
+    expect(await call("unbound", "request_human_decision")).toEqual({
+      status: 404,
+      payload: { error: "OpenCode session is not bound to a Paseo agent" },
+    });
+    expect(await call("disabled", "request_human_decision")).toEqual({
+      status: 403,
+      payload: { error: "Paseo tools are disabled for this session" },
+    });
     expect(
       tools.find((tool: { name: string }) => tool.name === "create_agent").inputSchema.properties,
     ).toHaveProperty("background");
@@ -175,6 +225,7 @@ test("bridge preserves tool failure messages and classifies invalid requests as 
     expect.soft(observed[12].payload).toEqual({ error: "Agent not found: missing" });
     expect.soft(observed[13].payload).toEqual({ error: expect.stringContaining('"prompt"') });
     expect.soft(observed[13].payload).not.toHaveProperty("issues");
+    expect(observed[2].payload).toEqual({ error: "Paseo tool not found: nonexistent_tool" });
     expect(observed[3].payload).toEqual({ error: "Schedule not found: missing" });
     for (const result of observed.slice(4, 7))
       expect(result.payload).toEqual({ error: `Schedule ${completed.id} is already completed` });

@@ -60,6 +60,18 @@ export function autopilotGateId(kind: "permission" | "blocker" | "durable", ...i
   return JSON.stringify([kind, ...identity]);
 }
 
+function isRetiredDecisionGate(gate: Gate): boolean {
+  if (gate.id.startsWith('["blocker",')) return true;
+  if (!gate.id.startsWith('["durable",')) return false;
+  // COMPAT(retiredDecisionGates): historical durable IDs share this prefix.
+  // Peer messaging is the only system authorization that wrote a durable gate.
+  const authorizationPrefix = JSON.stringify(["durable", gate.workspaceId, "peer-auth:"]).slice(
+    0,
+    -2,
+  );
+  return !gate.id.startsWith(authorizationPrefix);
+}
+
 function scopeKey(scope: MainControlAutopilotScope) {
   return JSON.stringify([scope.workspaceId, scope.topicKey]);
 }
@@ -140,6 +152,7 @@ export class MainControlAutopilot {
     this.restoredStops = this.snapshot.pendingStops;
     this.restoredPermissionGates.clear();
     for (const gate of this.snapshot.gates) {
+      if (isRetiredDecisionGate(gate)) continue;
       if (gate.id.startsWith('["permission",')) this.restoredPermissionGates.set(gate.id, gate);
       const key = workspaceGateKey(gate.workspaceId);
       if (!gate.topicKey && !this.fenced.has(key)) this.fenced.set(key, ++this.epoch);
@@ -303,7 +316,9 @@ export class MainControlAutopilot {
 
   private gateApplies(gate: Gate, scope: MainControlAutopilotScope) {
     return (
-      gate.workspaceId === scope.workspaceId && (!gate.topicKey || this.sameScope(gate, scope))
+      !isRetiredDecisionGate(gate) &&
+      gate.workspaceId === scope.workspaceId &&
+      (!gate.topicKey || this.sameScope(gate, scope))
     );
   }
 
@@ -764,38 +779,18 @@ export class MainControlAutopilot {
 
   async syncBlockers(
     workspaceId: string,
-    tasks: readonly {
+    _tasks: readonly {
       taskId: string;
       decisionRef?: { requestId: string };
       blockingQuestion?: string;
       blockingQuestionGeneration?: string;
     }[],
   ) {
-    const active = tasks.flatMap((task) =>
-      // COMPAT(taskDecisionGates): added in v0.18.0. Reconcile old blocker gates until legacy ledgers migrate.
-      !task.decisionRef && task.blockingQuestion && task.blockingQuestionGeneration
-        ? [
-            {
-              scope: { workspaceId, topicKey: "task:" + task.taskId },
-              id: autopilotGateId(
-                "blocker",
-                workspaceId,
-                task.taskId,
-                task.blockingQuestionGeneration,
-              ),
-            },
-          ]
-        : [],
-    );
     const prefix = JSON.stringify(["blocker", workspaceId]).slice(0, -1) + ",";
-    const current = new Set(active.map(({ id }) => id));
-    const stale = [...this.snapshot.gates, ...this.addingGates.values()].filter(
-      ({ id }) => id.startsWith(prefix) && !current.has(id),
+    const stale = [...this.snapshot.gates, ...this.addingGates.values()].filter(({ id }) =>
+      id.startsWith(prefix),
     );
-    await Promise.all([
-      ...active.map(({ scope, id }) => this.registerGate(scope, id)),
-      ...stale.map(({ id }) => this.resolveGate(id)),
-    ]);
+    await Promise.all(stale.map(({ id }) => this.resolveGate(id)));
   }
 }
 
@@ -804,7 +799,7 @@ export const AUTOPILOT_INSTRUCTIONS = [
   "Continue useful, reversible work within the user's existing authorization.",
   "Resolve technical blockers internally when possible. If a relevant child is still working, wait for its result.",
   "Never treat this policy as approval. Preserve permissions and require specific human authorization for protected writes, irreversible changes, credential access, and service restarts.",
-  "If you need authorization and there is no provider approval prompt, use request_human_decision to record the specific action, scope and reason. A decision does not grant provider permissions.",
+  "If you need user authorization, state the specific action, scope and reason in Main Control and wait for an explicit reply. Leave system authorization items and provider permission requests to the user.",
   "Do not ask generic questions about whether to continue.",
 ].join(" ");
 

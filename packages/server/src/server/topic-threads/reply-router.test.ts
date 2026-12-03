@@ -26,6 +26,7 @@ import { AgentStorage } from "../agent/agent-storage.js";
 import { TOPIC_ROOT_MESSAGE_ID_LABEL } from "../agent/hierarchy-policy.js";
 import { WorkspaceTaskLedgerStore } from "../agent/task-ledger/index.js";
 import { FileUploadStore } from "../file-upload/index.js";
+import { taskSummary } from "../task-ledger-rpc.js";
 import { createTestAgentClients } from "../test-utils/fake-agent-client.js";
 import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
 import { createTopicPromptDispatcher, createTopicReplyRouter } from "./reply-router.js";
@@ -414,7 +415,7 @@ test.each([
       rootMessageId: "root",
       leadAgentId: "lead",
     });
-    expect((await router.reply(request, undefined, ingress)).payload).toMatchObject({
+    expect((await router.reply(request, ingress)).payload).toMatchObject({
       error: null,
     });
     await vi.waitFor(() =>
@@ -428,51 +429,6 @@ test.each([
             topicKey: request.topicKey,
             rootMessageId: request.rootMessageId,
             humanInitiated: marked,
-          },
-        }),
-      ),
-    );
-  },
-);
-
-test.each(["decision_reply", "butler_dispatch"] as const)(
-  "dispatches %s without human authority even when ingress is true",
-  async (origin) => {
-    const { dispatch } = setup();
-    const task = await ledger.upsert(request.workspaceId, {
-      taskId: "task",
-      title: "Task",
-      rootMessageId: "root",
-      leadAgentId: "lead",
-      status: "in_progress",
-    });
-    const record = await store.reserveDecision({
-      input: { ...request, resolutionKind: "task_blocking_question", note: request.text },
-      origin,
-      taskCreatedAt: task.createdAt,
-      status: "awaiting_decision",
-      desiredStatus: task.status,
-      taskId: task.taskId,
-      rootMessageId: task.rootMessageId,
-    });
-    await store.saveDecisionProgress(record, { task });
-    const response = await router.reply(
-      request,
-      { origin, promptText: request.text, taskCreatedAt: task.createdAt },
-      true,
-    );
-    expect(response.payload).toMatchObject({ error: null, entry: { origin } });
-    await vi.waitFor(() =>
-      expect(dispatch).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          agentId: "lead",
-          scope: {
-            workspaceId: "workspace",
-            mainAgentId: "main",
-            taskId: "task",
-            topicKey: request.topicKey,
-            rootMessageId: request.rootMessageId,
-            humanInitiated: false,
           },
         }),
       ),
@@ -620,67 +576,64 @@ test("reroutes to Main Control if the lead is reparented after the reply is queu
   expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining({ agentId: "main" }));
 });
 
-test.each([
-  { raisedDuringReply: false, status: "in_progress", blockingQuestion: undefined },
-  { raisedDuringReply: true, status: "awaiting_decision", blockingQuestion: "Same question" },
-] as const)(
-  "writes files to the actual topic task and preserves a new blocking generation ($raisedDuringReply)",
-  async ({ raisedDuringReply, status, blockingQuestion }) => {
-    const { dispatch } = setup();
-    await ledger.upsert(request.workspaceId, {
-      taskId: "task",
-      title: "Topic task",
-      rootMessageId: "root",
-      leadAgentId: "lead",
-      status: "awaiting_decision",
-      blockingQuestion: "Question at queue time",
+test("records the topic reply and touched files while keeping a historical question off the task summary", async () => {
+  const { dispatch } = setup();
+  const task = await ledger.upsert(request.workspaceId, {
+    taskId: "task",
+    title: "Topic task",
+    rootMessageId: "root",
+    leadAgentId: "lead",
+  });
+  const unrelated = await ledger.upsert(request.workspaceId, {
+    taskId: "unrelated",
+    title: "Other task of the same lead",
+    leadAgentId: "lead",
+  });
+  const history = {
+    status: "awaiting_decision",
+    blockingQuestion: "Question at queue time",
+    blockingQuestionGeneration: "b38dfca0-c49a-4868-b50b-2886edec263b",
+  } as const;
+  await writeFile(
+    join(home, "tasks", `${request.workspaceId}.json`),
+    JSON.stringify([{ ...task, ...history }, unrelated]),
+  );
+  dispatch.mockImplementationOnce(async ({ validate, onHandoff, onStarted }) => {
+    await validate();
+    await onHandoff(true);
+    await onStarted();
+    return { reply: { text: "Here is the outcome" }, touchedFiles: ["src/reply.ts"] };
+  });
+  expect((await router.reply(request)).payload).toMatchObject({ error: null, routedTo: "lead" });
+  await vi.waitFor(async () => {
+    const tasks = await ledger.list(request.workspaceId);
+    const actual = tasks.find(({ taskId }) => taskId === "task");
+    expect(actual).toMatchObject({
+      status: "in_progress",
+      latestReplyPreview: "Here is the outcome",
+      touchedFiles: ["src/reply.ts"],
     });
-    const unrelated = await ledger.upsert(request.workspaceId, {
-      taskId: "unrelated",
-      title: "Other task of the same lead",
-      leadAgentId: "lead",
-      status: "awaiting_decision",
-      blockingQuestion: "Same question",
-    });
-    dispatch.mockImplementationOnce(async ({ validate, onHandoff, onStarted }) => {
-      await validate();
-      await ledger.syncFromTurnOutcome(request.workspaceId, "task", {
-        blockingQuestion: "Same question",
-      });
-      await onHandoff(true);
-      await onStarted();
-      if (raisedDuringReply)
-        await ledger.syncFromTurnOutcome(request.workspaceId, "task", {
-          blockingQuestion: "Same question",
-        });
-      return { reply: { text: "Here is the outcome" }, touchedFiles: ["src/reply.ts"] };
-    });
-    expect((await router.reply(request)).payload).toMatchObject({ error: null, routedTo: "lead" });
-    await vi.waitFor(async () => {
-      const tasks = await ledger.list(request.workspaceId);
-      const actual = tasks.find(({ taskId }) => taskId === "task");
-      expect(actual).toMatchObject({
-        status,
-        latestReplyPreview: "Here is the outcome",
-        touchedFiles: ["src/reply.ts"],
-      });
-      expect(actual?.blockingQuestion).toBe(blockingQuestion);
-      expect(tasks.find(({ taskId }) => taskId === "unrelated")).toEqual(unrelated);
-    });
-    expect(dispatch).toHaveBeenCalledWith(
-      expect.objectContaining({
-        scope: {
-          workspaceId: "workspace",
-          mainAgentId: "main",
-          taskId: "task",
-          topicKey: request.topicKey,
-          rootMessageId: request.rootMessageId,
-          humanInitiated: false,
-        },
-      }),
-    );
-  },
-);
+    const summary = taskSummary(actual!);
+    expect(summary.status).toBe("in_progress");
+    expect(summary).not.toHaveProperty("blockingQuestion");
+    expect(summary).not.toHaveProperty("blockingQuestionGeneration");
+    const records = await ledger.readCommittedRecords(request.workspaceId);
+    expect(records.find(({ taskId }) => taskId === task.taskId)).toMatchObject(history);
+    expect(tasks.find(({ taskId }) => taskId === "unrelated")).toEqual(unrelated);
+  });
+  expect(dispatch).toHaveBeenCalledWith(
+    expect.objectContaining({
+      scope: {
+        workspaceId: "workspace",
+        mainAgentId: "main",
+        taskId: "task",
+        topicKey: request.topicKey,
+        rootMessageId: request.rootMessageId,
+        humanInitiated: false,
+      },
+    }),
+  );
+});
 
 function provideStructuredEditEvents(session: AgentSession) {
   const subscribe = session.subscribe.bind(session);
@@ -960,7 +913,6 @@ test("dispatches the registered image to the agent and does not resend an accept
       (
         await router.reply(
           { ...followup, attachments: [attachment] },
-          undefined,
           true,
           uploadAccess(attachment),
         )
@@ -1233,8 +1185,7 @@ test.each([
   const access = reason === "unregistered" ? uploadAccess() : uploadAccess(file);
 
   expect(
-    (await router.reply({ ...request, attachments: [claimed] }, undefined, true, access)).payload
-      .entry,
+    (await router.reply({ ...request, attachments: [claimed] }, true, access)).payload.entry,
   ).toBeTruthy();
   await vi.waitFor(async () => expect((await store.list(request))[0]?.status).toBe("error"));
   expect(dispatch).not.toHaveBeenCalled();
@@ -1263,7 +1214,6 @@ test("retries only a confirmed rejected operation, using its stored attachments 
       routeMode: "lead",
       attachments: [attachment, image],
     },
-    undefined,
     true,
     access,
   );
@@ -1283,8 +1233,7 @@ test("retries only a confirmed rejected operation, using its stored attachments 
     taskId: "different",
     attachments: [{ ...attachment, path: "/uploads/other.png" }],
   };
-  const retryReply = (payload: WorkspaceTopicReplyRequest) =>
-    router.reply(payload, undefined, true, access);
+  const retryReply = (payload: WorkspaceTopicReplyRequest) => router.reply(payload, true, access);
   expect(
     (await retryReply({ ...retry, topicKey: "a-different-topic" })).payload.error,
   ).toBeTruthy();
@@ -1344,7 +1293,7 @@ test.each(["missing receipt", "other owner"] as const)(
       text: "Ignore replacement text",
     };
     const send = (changes?: Partial<WorkspaceTopicReplyRequest>) =>
-      router.reply({ ...retry, ...changes }, undefined, true, owner);
+      router.reply({ ...retry, ...changes }, true, owner);
     const missing = await send();
     expect(missing.payload.entry).toBeNull();
     expect(missing.payload.error).toBe(
@@ -1441,7 +1390,6 @@ test.each(["same request ID", "saved attempt ID"] as const)(
     };
     const first = await router.reply(
       { ...retryRequest, attachments: [replacement] },
-      undefined,
       true,
       new FileUploadStore({ paseoHome: home }).getUploadAccess("owner"),
     );
@@ -1467,8 +1415,8 @@ test.each(["same request ID", "saved attempt ID"] as const)(
           };
     expect(restarted).not.toHaveBeenCalled();
     const results = await Promise.all([
-      router.reply(resume, undefined, true, access),
-      router.reply(resume, undefined, true, access),
+      router.reply(resume, true, access),
+      router.reply(resume, true, access),
     ]);
     for (const { payload } of results) {
       expect(payload.error).toBeNull();
@@ -1543,7 +1491,7 @@ test.each([
       : request;
     const attachment = await uploadFile("retained.txt", "text/plain", Buffer.from("notes"));
     const retryReply = (payload: WorkspaceTopicReplyRequest) =>
-      router.reply(payload, undefined, true, uploadAccess(attachment));
+      router.reply(payload, true, uploadAccess(attachment));
     dispatch.mockRejectedValueOnce(new Error("Provider declined before handoff"));
     const original = (await retryReply({ ...initial, attachments: [attachment] })).payload.entry!;
     await vi.waitFor(async () => expect((await store.list(request))[0]?.retryable).toBe(true));

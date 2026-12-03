@@ -19,6 +19,10 @@ export interface HostedDurableItem {
   item: WorkspaceDurableItem;
 }
 
+export function isAuthorizationDurableItem(item: Pick<WorkspaceDurableItem, "kind">): boolean {
+  return item.kind === "authorization";
+}
+
 export function durableItemKey({ serverId, workspaceId, requestId }: DurableItemAddress): string {
   return JSON.stringify([serverId, workspaceId, requestId]);
 }
@@ -151,7 +155,7 @@ export function selectPendingDurableItems(
     }
   }
   return [...byAddress.values()]
-    .filter(({ item }) => item.status === "pending")
+    .filter(({ item }) => item.status === "pending" && isAuthorizationDurableItem(item))
     .sort((a, b) => b.item.createdAt.localeCompare(a.item.createdAt));
 }
 
@@ -197,10 +201,6 @@ export function getDurableItemDecisionBlock(input: {
   if (!input.online) return "offline";
   if (!input.confirmed) return "checking";
   if (input.decision !== "approve") return;
-  if (
-    (item.kind === "acceptance" && item.evidence.length === 0) ||
-    item.evidence.some((evidence) => !hasEvidenceFingerprint(evidence))
-  )
-    return "evidenceMissing";
+  if (item.evidence.some((evidence) => !hasEvidenceFingerprint(evidence))) return "evidenceMissing";
   if (input.staleEvidenceRevision === item.revision) return "evidenceStale";
 }

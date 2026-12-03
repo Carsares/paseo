@@ -380,7 +380,7 @@ async function paint(
   });
 }
 
-it("sends an edited decision note to the legacy durable-item API", async () => {
+it("omits retired durable business decisions on a legacy host", async () => {
   const client = setup({ workspaceDurableItemsV1: true });
   const item: WorkspaceDurableItem = {
     workspaceId,
@@ -395,55 +395,20 @@ it("sends an edited decision note to the legacy durable-item API", async () => {
     revision: 1,
     status: "pending",
   };
-  const list = vi.spyOn(client, "listWorkspaceDurableItems").mockResolvedValue({
+  vi.spyOn(client, "listWorkspaceDurableItems").mockResolvedValue({
     requestId: "list",
     nextCursor: null,
     items: [item],
     error: null,
   });
-  const decide = vi
-    .spyOn(client, "decideWorkspaceDurableItem")
-    .mockImplementation(async ({ note }) => {
-      const decided = {
-        ...item,
-        revision: 2,
-        status: "decided" as const,
-        decision: "approve" as const,
-        decidedAt: createdAt,
-        note,
-      };
-      list.mockResolvedValue({
-        requestId: "list",
-        nextCursor: null,
-        items: [decided],
-        error: null,
-      });
-      return {
-        requestId: "decide",
-        workspaceId,
-        durableItemRequestId: item.requestId,
-        item: decided,
-        error: null,
-      };
-    });
+  const decide = vi.spyOn(client, "decideWorkspaceDurableItem");
   const topicDecide = vi.spyOn(client, "decideWorkspaceTopic");
   await paint();
   await page.getByTestId(`topic-overview-row-${topicKey}`).click();
-  const slot = page.getByTestId(`topic-decision-slot-${topicKey}`);
-  await expect.element(slot.getByText(item.title)).toBeVisible();
-  await slot
-    .getByTestId(`topic-decision-note-input-${topicKey}`)
-    .fill("  Canary metrics are stable  ");
-  await slot.getByTestId(`topic-decision-action-approve-${topicKey}`).click();
-  expect(decide).toHaveBeenCalledExactlyOnceWith({
-    workspaceId,
-    durableItemRequestId: item.requestId,
-    expectedRevision: 1,
-    decision: "approve",
-    note: "Canary metrics are stable",
-  });
+  await expect.element(page.getByTestId(`topic-thread-card-${topicKey}`)).toBeVisible();
+  expect(page.getByTestId(`topic-decision-slot-${topicKey}`).query()).toBeNull();
+  expect(decide).not.toHaveBeenCalled();
   expect(topicDecide).not.toHaveBeenCalled();
-  await expect.element(slot).not.toBeInTheDocument();
 });
 
 it("keeps the real memoized topic card stable while its parent updates and can still complete a todo", async () => {
@@ -815,7 +780,7 @@ it("locates the exact read-only approval without exposing write actions", async 
   await expect.poll(request).toBeNull();
   await expect.element(target).toBeInViewport();
   const card = detail.getByTestId(`topic-thread-card-${topicKey}`);
-  await expect.element(card.getByText(decision.title)).toBeVisible();
+  expect(card.getByText(decision.title).query()).toBeNull();
   for (const testId of [
     "permission-request-accept",
     "permission-request-deny",
@@ -870,8 +835,108 @@ it("keeps an obsolete topic pause actionable and sends the new revision only on 
   expect(pause).toHaveBeenNthCalledWith(2, { ...scope, action: "pause", expectedRevision: 5 });
 });
 
+function setupMutableTopicControl(client: DaemonClient) {
+  const scope = { workspaceId, mainAgentId };
+  const address = { ...scope, subscriptionId: "urgent-control", snapshotEpoch: "epoch" };
+  let revision = 1;
+  let topics: TopicControlView[] = [];
+  let activeListener: {
+    snapshot: (event: {
+      workspaceId: string;
+      mainAgentId: string;
+      subscriptionId: string;
+      snapshotEpoch: string;
+      active: boolean;
+      status: "ok";
+      revision: number;
+      access: "write";
+    }) => void;
+    update?: (event: unknown) => void;
+  } | null = null;
+  vi.spyOn(client, "subscribeWorkspaceTopicControl").mockReturnValue({
+    subscriptionId: address.subscriptionId,
+    ready: Promise.resolve({
+      ...address,
+      active: true,
+      status: "ok" as const,
+      revision,
+      access: "write" as const,
+    }),
+    subscribe(listener) {
+      activeListener = listener as typeof activeListener;
+      listener.snapshot({
+        ...address,
+        active: true,
+        status: "ok",
+        revision,
+        access: "write",
+      });
+      return () => {
+        activeListener = null;
+      };
+    },
+    release: async () => {},
+  });
+  vi.spyOn(client, "listWorkspaceTopicControl").mockImplementation(async () => ({
+    requestId: `list-control-${revision}`,
+    result: {
+      status: "ok" as const,
+      snapshot: {
+        ...scope,
+        snapshotEpoch: address.snapshotEpoch,
+        revision,
+        topics,
+        nextCursor: null,
+      },
+    },
+  }));
+  const publishPermission = (sourceRequestId: string, label = sourceRequestId) => {
+    revision += 1;
+    const turn = {
+      targetAgentId: mainAgentId,
+      targetServerId: serverId,
+      turnId: "permission-turn",
+      sessionGeneration: "session",
+    };
+    const control: TopicControlView = {
+      scope: { ...scope, topicKey, taskId: task.taskId, rootMessageId: task.rootMessageId },
+      revision,
+      delegations: [
+        { delegationId: "main-run", recipient: turn, state: "waiting_permission", turn },
+      ],
+      reportCoverage: { revision: 1, required: 0, received: 0, reports: [] },
+      acceptance: { state: "not_requested" },
+      inputs: [],
+      permissions: [
+        {
+          delegationId: "main-run",
+          turn,
+          sourceRequestId,
+          revision: 1,
+          requestedAt: createdAt,
+          visibility: "actionable",
+          state: "pending",
+          request: { id: sourceRequestId, name: label, kind: "tool", provider: "codex" },
+          actions: [{ id: "allow", label: `Allow ${label}`, behavior: "allow", scope: "request" }],
+        },
+      ],
+      milestones: [],
+    };
+    topics = [control];
+    activeListener?.snapshot({
+      ...address,
+      active: true,
+      status: "ok",
+      revision,
+      access: "write",
+    });
+  };
+  return { publishPermission };
+}
+
 it("keeps urgent topics above the archived filter and removes their saved archive flag", async () => {
-  const client = setup({});
+  const client = setup({ workspaceTopicControlV1: true });
+  const { publishPermission } = setupMutableTopicControl(client);
   const scope = JSON.stringify([serverId, workspaceId, mainAgentId]);
   const agentKey = buildTopicAgentKey(serverId, mainAgentId);
   const completed = { ...task, status: "completed" } as const;
@@ -896,23 +961,16 @@ it("keeps urgent topics above the archived filter and removes their saved archiv
   await page.getByTestId("topic-overview-archived-filter").click();
   act(() => {
     useTopicStreamViewStore.getState().setUnreadOnly(agentKey, true);
-    updateTask({
-      ...task,
-      status: "awaiting_decision",
-      blockingQuestion: "Approve the new scope?",
-      blockingQuestionGeneration: "f0f04760-855f-4160-a1bb-f01373731be8",
-    });
+    publishPermission("scope-perm", "Run deploy");
   });
   const pending = page.getByTestId("topic-overview-section-needs-you");
-  await expect.element(pending.getByText("Approve the new scope?")).toBeVisible();
+  await expect.element(pending.getByTestId(`topic-overview-row-${topicKey}`)).toBeVisible();
   await expect
     .poll(() => useTopicStreamViewStore.getState().archivedTopicsByScope[scope])
     .toBeUndefined();
   await expect.element(archived).not.toBeInTheDocument();
   await pending.getByTestId(`topic-overview-row-${topicKey}`).click();
-  await expect
-    .element(page.getByTestId(`topic-decision-question-${topicKey}`))
-    .toHaveTextContent("Approve the new scope?");
+  await expect.element(page.getByTestId("topic-control-permission-scope-perm")).toBeVisible();
   await page.getByTestId("topic-detail-back").click();
   await expect.element(pending.getByTestId(`topic-overview-row-${topicKey}`)).toBeVisible();
   expect(useTopicStreamViewStore.getState().archivedOnlyByScope[scope]).toBe(true);
@@ -1090,8 +1148,9 @@ it("keeps a compact root draft scoped to Main after a lead is discovered", async
   expect(draft()).not.toBe(originalDraft);
 });
 
-it("carries a root archive through a delayed task and clears it when a new blocker arrives", async () => {
-  const client = setup({}, []);
+it("carries a root archive through a delayed task and clears it when a new permission arrives", async () => {
+  const client = setup({ workspaceTopicControlV1: true }, []);
+  const { publishPermission } = setupMutableTopicControl(client);
   const entries = [...messages, conclusion(task.rootMessageId)];
   await paint(entries);
   await page.getByTestId(`topic-overview-row-${rootKey}`).click();
@@ -1105,16 +1164,7 @@ it("carries a root archive through a delayed task and clears it when a new block
   act(() => publishTasks([completed]));
   const archived = page.getByTestId("topic-overview-section-archived");
   await expect.element(archived.getByTestId(`topic-overview-row-${topicKey}`)).toBeVisible();
-  act(() =>
-    publishTasks([
-      {
-        ...task,
-        status: "awaiting_decision",
-        blockingQuestion: "Approve the updated plan?",
-        blockingQuestionGeneration: "f0f04760-855f-4160-a1bb-f01373731be8",
-      },
-    ]),
-  );
+  act(() => publishPermission("delayed-perm", "Run verification"));
   await expect
     .element(
       page
@@ -1127,124 +1177,6 @@ it("carries a root archive through a delayed task and clears it when a new block
     .toBeUndefined();
   expect(useTopicStreamViewStore.getState().archivedOnlyByScope[archiveScope]).toBe(true);
   expect(useTopicStreamViewStore.getState().unreadOnlyByAgentKey[mainKey]).toBe(true);
-});
-
-it.each(["arrives", "withdrawn"] as const)(
-  "handles an exact durable request that %s before layout",
-  async (outcome) => {
-    const client = setup({ workspaceDurableItemsV1: true });
-    const pending: WorkspaceDurableItem = {
-      workspaceId,
-      requestId: "late-exact-request",
-      taskId: task.taskId,
-      sourceAgentId: mainAgentId,
-      sourceTurnId: "review-turn",
-      kind: "decision",
-      title: "Late exact request",
-      evidence: [],
-      createdAt,
-      revision: 1,
-      status: "pending",
-    };
-    const late =
-      Promise.withResolvers<Awaited<ReturnType<DaemonClient["listWorkspaceDurableItems"]>>>();
-    const other: WorkspaceDurableItem = {
-      ...pending,
-      requestId: "different-request",
-      title: "Unrelated request",
-    };
-    vi.spyOn(client, "listWorkspaceDurableItems").mockReturnValue(late.promise);
-    const onErrorToast = vi.fn();
-    const second = {
-      ...messages[0]!,
-      id: "other-root",
-      messageId: "other-root",
-      text: "Other topic",
-    } as StreamItem;
-    const entries = [...messages, second];
-    await paint(entries, { onErrorToast });
-    await page.getByTestId("topic-overview-row-msg:other-root").click();
-    const request = () => useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[mainKey];
-    await act(async () => {
-      useTopicStreamViewStore.getState().requestScrollToTopic(mainKey, topicKey, true, {
-        workspaceId,
-        taskId: task.taskId,
-        rootMessageId: task.rootMessageId,
-        attention: { kind: "durable_item", requestId: pending.requestId },
-      });
-    });
-    await expect.element(page.getByTestId("topic-thread-card-msg:other-root")).toBeVisible();
-    expect(request()?.attention).toEqual({ kind: "durable_item", requestId: pending.requestId });
-    await act(async () =>
-      late.resolve({
-        requestId: "list",
-        nextCursor: null,
-        items: outcome === "arrives" ? [pending] : [other],
-        error: null,
-      }),
-    );
-    await expect.poll(request).toBeNull();
-    if (outcome === "arrives") {
-      await expect
-        .element(page.getByTestId(`topic-decision-slot-${topicKey}`).getByText(pending.title))
-        .toBeVisible();
-      expect(onErrorToast).not.toHaveBeenCalled();
-    } else {
-      await expect.element(page.getByTestId("topic-thread-card-msg:other-root")).toBeVisible();
-      expect(onErrorToast).toHaveBeenCalledExactlyOnceWith("This request is no longer available.");
-      await paint(entries, { unmount: true, onErrorToast });
-      await paint(entries, { onErrorToast });
-      await expect.element(page.getByTestId(`topic-overview-row-${topicKey}`)).toBeVisible();
-      await expect.element(page.getByTestId("topic-detail")).not.toBeInTheDocument();
-    }
-  },
-);
-
-it("waits for authority while a cached request is being withdrawn", async () => {
-  const client = setup({ workspaceDurableItemsV1: true });
-  const item: WorkspaceDurableItem = {
-    workspaceId,
-    requestId: "cached-request",
-    taskId: task.taskId,
-    sourceAgentId: mainAgentId,
-    sourceTurnId: "review-turn",
-    kind: "decision",
-    title: "Cached request",
-    evidence: [],
-    createdAt,
-    revision: 1,
-    status: "pending",
-  };
-  const response = { requestId: "list", nextCursor: null, items: [item], error: null };
-  const list = vi.spyOn(client, "listWorkspaceDurableItems").mockResolvedValue(response);
-  const onErrorToast = vi.fn();
-  await paint(messages, { onErrorToast });
-  await page.getByTestId(`topic-overview-row-${topicKey}`).click();
-  await expect
-    .element(page.getByTestId(`topic-decision-slot-${topicKey}`).getByText(item.title))
-    .toBeVisible();
-  const refreshed = Promise.withResolvers<typeof response>();
-  list.mockReturnValue(refreshed.promise);
-  void queryClient.refetchQueries({ queryKey: durableItemsQueryKey(serverId, workspaceId) });
-  await expect
-    .poll(() => queryClient.isFetching({ queryKey: durableItemsQueryKey(serverId, workspaceId) }))
-    .toBe(1);
-  const request = () => useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[mainKey];
-  await act(async () => {
-    useTopicStreamViewStore.getState().requestScrollToTopic(mainKey, topicKey, true, {
-      workspaceId,
-      taskId: task.taskId,
-      rootMessageId: task.rootMessageId,
-      attention: { kind: "durable_item", requestId: item.requestId },
-    });
-  });
-  await new Promise(requestAnimationFrame);
-  expect(request()?.attention).toEqual({ kind: "durable_item", requestId: item.requestId });
-  await act(async () => {
-    refreshed.resolve({ ...response, items: [] });
-  });
-  await expect.poll(request).toBeNull();
-  expect(onErrorToast).toHaveBeenCalledExactlyOnceWith("This request is no longer available.");
 });
 
 function listTopics(count: number, changedIndex?: number): StreamItem[] {
@@ -1351,14 +1283,9 @@ it.each(["restore", "user scroll", "clamp at end of history"] as const)(
 it("provides 44-pixel hit areas for loading history and locating a pending request", async () => {
   await page.viewport(390, 844);
   setListViewport(600);
-  setup({}, [
-    {
-      ...task,
-      status: "awaiting_decision",
-      blockingQuestion: "Approve within the detail?",
-      blockingQuestionGeneration: "f0f04760-855f-4160-a1bb-f01373731be8",
-    },
-  ]);
+  const client = setup({ workspaceTopicControlV1: true }, [task]);
+  const { publishPermission } = setupMutableTopicControl(client);
+  publishPermission("detail-perm", "Run check");
   act(() => applyHistoryState("available"));
   await paint();
   const older = page.getByTestId("topic-stream-load-older");

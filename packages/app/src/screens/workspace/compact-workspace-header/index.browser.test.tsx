@@ -1,20 +1,12 @@
 import React, { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { PortalProvider } from "@gorhom/portal";
-import { router } from "expo-router";
-import {
-  BaseNavigationContainer,
-  createNavigationContainerRef,
-  createNavigatorFactory,
-  StackRouter,
-  useNavigationBuilder,
-} from "expo-router/react-navigation";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { CheckoutGitRepo, WorkspaceDurableItem } from "@getpaseo/protocol/messages";
 import { CompactWorkspaceRebaseConflictAction } from "@/screens/workspace/topic-header/compact-rebase-conflict-action";
 import { createGitGraphNavigationIntentStore } from "@/screens/workspace/topic-header/git-graph-intent";
-import { useSessionStore, type Agent, type WorkspaceDescriptor } from "@/stores/session-store";
+import { useSessionStore, type Agent } from "@/stores/session-store";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
 import { WindowLayoutContext } from "@/window-layout/context";
@@ -22,11 +14,6 @@ import { WindowLayoutActionsHost } from "@/window-layout";
 import { buildTopicAgentKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
 import { usePanelStore } from "@/stores/panel-store";
 import type { WorkspaceNavigationOwner } from "@/stores/navigation-active-workspace-store/navigation";
-import {
-  useRootWorkspaceNavigationOwner,
-  useWorkspaceNavigationFocus,
-  WorkspaceNavigationOwnerContext,
-} from "@/stores/navigation-active-workspace-store";
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
 import { CompactWorkspaceHeader, MobileWorkspaceTabSwitcher } from ".";
 import { i18n } from "@/i18n/i18next";
@@ -36,13 +23,6 @@ import { KeyboardActionDispatcherProvider } from "@/keyboard/keyboard-action-dis
 import { useWorkspaceExplorerControls } from "../workspace-explorer-toggle";
 import { ToastProvider } from "@/contexts/toast-context";
 import { ensurePanelsRegistered } from "@/panels/register-panels";
-import { AgentConversationPanel } from "@/panels/agent-panel";
-import {
-  createPaneFocusContextValue,
-  PaneFocusProvider,
-  PaneProvider,
-  type PaneContextValue,
-} from "@/panels/pane-context";
 import { NewTabLauncherProvider, type NewTabLauncher } from "@/workspace-tabs/launcher";
 import type { WorkspaceTabDescriptor } from "../workspace-tabs-types";
 import { WorkspaceNewTabMenuContent } from "../workspace-new-tab-menu";
@@ -56,12 +36,6 @@ import {
 } from "@/panels/main-control-autopilot";
 import { getHostRuntimeStore, type HostRuntimeSnapshot } from "@/runtime/host-runtime";
 import { WorkspaceAutopilotAuthorization } from "../workspace-autopilot-authorization";
-import type { WorkspaceBlocker } from "@/workspace-blockers/model";
-import { workspaceBlockerNavigation } from "@/workspace-blockers/navigation";
-import {
-  WorkspaceBlockerTarget,
-  WorkspaceHeaderBlockers,
-} from "@/workspace-blockers/workspace-target";
 import {
   WorkspaceHeaderMenuDesktop,
   WorkspaceHeaderMenuMobile,
@@ -269,15 +243,6 @@ const testModeControl = (
   </View>
 );
 const testWorkspaceStatus = <View style={statusSlotStyle} />;
-const workspaceBlocker: WorkspaceBlocker = {
-  id: "decision:release",
-  kind: "decision",
-  title: "Review release",
-  source: "Main Session",
-  timestamp: null,
-  summary: null,
-  target: { kind: "decision", requestId: "release", agentId: null },
-};
 const menuActions = {
   currentBranchName: null,
   showWorkspaceSetup: false,
@@ -356,297 +321,148 @@ function seedPermissionAgents(agentIds: string[]) {
   useSessionStore.getState().setAgents(autopilotHost, agents);
 }
 
-function PermissionTestRoute({ children }: { children: ReactNode }) {
-  const { state, descriptors, NavigationContent } = useNavigationBuilder(StackRouter, { children });
-  const focused = state.routes[state.index];
-  return <NavigationContent>{focused && descriptors[focused.key]?.render()}</NavigationContent>;
-}
-
-const PermissionTestStack = createNavigatorFactory(PermissionTestRoute)();
-const permissionPaneFocus = createPaneFocusContextValue({
-  isWorkspaceFocused: true,
-  isPaneFocused: true,
-});
-
-it("opens the original permission for the selected request and agent", async () => {
-  const { client } = setupAutopilotHost();
-  const navigation = createNavigationContainerRef();
-  const workspaceRoute = "workspace/[workspaceId]/index";
-  const serverId = autopilotHost;
-  const workspaceId = autopilotWorkspace;
-  const workspaceKey = `${serverId}:${workspaceId}`;
-  await page.viewport(390, 760);
-  const agentId = "permission-agent";
-  const requestId = "shared-permission-id";
-  const permissions = [
-    { agentId, id: requestId, title: "Exact release permission" },
-    { agentId, id: "other-request", title: "Other permission for the same agent" },
-    { agentId: "other-agent", id: requestId, title: "Same request ID for another agent" },
-  ];
-  const pending = new Map<string, PendingPermission>();
-  for (const { agentId: owner, id, title } of permissions) {
-    const key = `${owner}:${id}`;
-    pending.set(key, {
-      key,
-      agentId: owner,
-      request: { id, name: "exec_command", title, kind: "tool", provider: "codex" },
-    });
-  }
-  const descriptor: WorkspaceDescriptor = {
-    id: workspaceId,
-    projectId: "project",
-    projectDisplayName: "Project",
-    projectRootPath: "/repo",
-    workspaceDirectory: "/repo",
-    projectKind: "git",
-    workspaceKind: "checkout",
-    name: "Workspace",
-    createdAt: null,
-    lastUserMessageAt: null,
-    status: "done",
-    statusEnteredAt: null,
-    archivingAt: null,
-    diffStat: null,
-    scripts: [],
-  };
-  const sessions = useSessionStore.getState().sessions;
-  const layout = useWorkspaceLayoutStore.getState();
-  const queryClient = new QueryClient();
-  const fetch = Promise.withResolvers<Awaited<ReturnType<DaemonClient["fetchAgent"]>>>();
-  vi.spyOn(client, "fetchAgent").mockReturnValue(fetch.promise);
-  const respond = vi.spyOn(client, "respondToPermissionAndWait");
-  vi.spyOn(router, "dismissTo").mockImplementation(noop);
-  ensurePanelsRegistered();
-
-  function Workspace() {
-    const owner = useWorkspaceNavigationFocus();
-    const tabId = useWorkspaceLayoutStore((state) => {
-      const focus = state.focusRequest;
-      return focus?.workspaceKey === workspaceKey ? focus.tabId : null;
-    });
-    const pane = React.useMemo((): PaneContextValue | null => {
-      if (!tabId) return null;
-      const tab = useWorkspaceLayoutStore
-        .getState()
-        .getWorkspaceTabs(workspaceKey)
-        .find((entry) => entry.tabId === tabId);
-      if (!tab) return null;
-      return {
-        ...autopilotSelection,
-        tabId,
-        host: "main",
-        target: tab.target,
-        openTab: noop,
-        openPreferredTarget: noop,
-        closeCurrentTab: noop,
-        retargetCurrentTab: noop,
-        setCurrentTabState: noop,
-        openFileInWorkspace: noop,
-        openImportSheet: noop,
-      };
-    }, [tabId]);
-    return (
-      <>
-        {mobileWorkspaceMenu}
-        <WorkspaceBlockerTarget
-          {...autopilotSelection}
-          active
-          navigationFocus={owner}
-          topicMainAgentId={null}
-        />
-        {pane ? (
-          <PaneProvider value={pane}>
-            <PaneFocusProvider value={permissionPaneFocus}>
-              <AgentConversationPanel />
-            </PaneFocusProvider>
-          </PaneProvider>
-        ) : null}
-      </>
-    );
-  }
-
-  function RootNavigation() {
-    const owner = useRootWorkspaceNavigationOwner(navigation);
-    const renderWorkspace = React.useCallback(() => <Workspace />, []);
-    return (
-      <WorkspaceNavigationOwnerContext.Provider value={owner}>
-        <BaseNavigationContainer ref={navigation}>
-          <PermissionTestStack.Navigator>
-            <PermissionTestStack.Screen name={workspaceRoute} initialParams={autopilotSelection}>
-              {renderWorkspace}
-            </PermissionTestStack.Screen>
-          </PermissionTestStack.Navigator>
-        </BaseNavigationContainer>
-      </WorkspaceNavigationOwnerContext.Provider>
-    );
-  }
-
-  try {
-    const store = useSessionStore.getState();
-    store.initializeSession(serverId, client, 1);
-    store.setWorkspaces(serverId, new Map([[workspaceId, descriptor]]));
-    seedPermissionAgents(permissions.map((permission) => permission.agentId));
-    store.setPendingPermissions(serverId, pending);
-    await act(async () =>
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <ToastProvider>
-            <KeyboardActionDispatcherProvider>
-              <PortalProvider>
-                <RootNavigation />
-              </PortalProvider>
-            </KeyboardActionDispatcherProvider>
-          </ToastProvider>
-        </QueryClientProvider>,
-      ),
-    );
-    const trigger = page.getByTestId("workspace-header-menu-trigger");
-    await expect.element(trigger).toHaveAccessibleName(/Waiting for you \(3\)/);
-    await act(async () => trigger.click());
-    const menu = page.getByTestId("workspace-header-menu");
-    await expect.element(menu.getByText("Waiting for you (3)")).toBeVisible();
-    await expect.element(menu.getByTestId("workspace-header-user-message-alignment")).toBeVisible();
-    await act(async () => menu.getByText(permissions[0].title, { exact: true }).click());
-    await expect.element(menu).not.toBeInTheDocument();
-    expect(useWorkspaceLayoutStore.getState().getWorkspaceTabs(workspaceKey)).toContainEqual(
-      expect.objectContaining({ target: { kind: "agent", agentId } }),
-    );
-    const card = page.getByTestId("topic-original-permission");
-    await expect.element(card.getByText(permissions[0].title)).toBeVisible();
-    await expect.element(card.getByTestId("permission-request-accept")).toBeVisible();
-    await expect.element(card.getByText(permissions[1].title)).not.toBeInTheDocument();
-    await expect.element(card.getByText(permissions[2].title)).not.toBeInTheDocument();
-    expect(respond).not.toHaveBeenCalled();
-  } finally {
-    await act(async () => root.render(null));
-    useWorkspaceLayoutStore.setState(layout, true);
-    useSessionStore.setState({ sessions });
-  }
-});
-
-it.each(["legacy", "existing topic jump", "unreachable topic", "missing request"] as const)(
-  "opens the exact decision for %s",
-  async (variant) => {
+it.each(["desktop", "mobile"] as const)(
+  "opens System authorizations from the %s workspace menu without yellow-dot blocker badges",
+  async (surface) => {
     const { client } = setupAutopilotHost();
     const sessions = useSessionStore.getState().sessions;
-    const agentKey = buildTopicAgentKey(autopilotHost, autopilotAgent);
-    const topic = useTopicStreamViewStore.getState();
-    const previousJump = topic.pendingScrollTopicByAgentKey[agentKey];
-    const decision: WorkspaceDurableItem = {
+    const authorization: WorkspaceDurableItem = {
       workspaceId: autopilotWorkspace,
-      requestId: "release",
+      requestId: "auth-release",
       sourceAgentId: autopilotAgent,
       sourceTurnId: "turn",
-      title: "Exact release decision",
-      kind: "decision",
+      title: "Exact release authorization",
+      kind: "authorization",
       status: "pending",
       createdAt: "2026-11-27T00:00:00.000Z",
       evidence: [],
       revision: 0,
-      ...(variant === "legacy" ? {} : { topicKey: "task:release" }),
     };
-    const other = { ...decision, requestId: "other", title: "Other decision" };
-    const list = vi.spyOn(client, "listWorkspaceDurableItems").mockResolvedValue({
-      requestId: "list",
-      error: null,
-      nextCursor: null,
-      items: variant === "missing request" ? [other] : [other, decision],
-    });
+    const retiredDecision: WorkspaceDurableItem = {
+      ...authorization,
+      requestId: "retired-decision",
+      title: "Retired business decision",
+      kind: "decision",
+    };
     const decided: WorkspaceDurableItem = {
-      ...decision,
+      ...authorization,
       status: "decided",
       decision: "approve",
       decidedAt: "2026-11-27T00:01:00.000Z",
       revision: 1,
     };
+    const list = vi.spyOn(client, "listWorkspaceDurableItems").mockResolvedValue({
+      requestId: "list",
+      error: null,
+      nextCursor: null,
+      items: [retiredDecision, authorization],
+    });
     const decide = vi.spyOn(client, "decideWorkspaceDurableItem").mockImplementation(async () => {
       list.mockResolvedValue({
         requestId: "list",
         error: null,
         nextCursor: null,
-        items: [decided],
+        items: [retiredDecision, decided],
       });
       return {
         requestId: "decide",
         workspaceId: autopilotWorkspace,
-        durableItemRequestId: decision.requestId,
+        durableItemRequestId: authorization.requestId,
         item: decided,
         error: null,
       };
     });
+    await page.viewport(surface === "mobile" ? 390 : 1000, 760);
+
+    function Harness() {
+      const [open, setOpen] = React.useState(false);
+      const handleOpenAuthorizations = React.useCallback(() => setOpen(true), []);
+      const handleClose = React.useCallback(() => setOpen(false), []);
+      const revealMainAgent = React.useCallback(() => true, []);
+      return (
+        <>
+          {surface === "desktop" ? (
+            <WorkspaceHeaderMenuDesktop
+              {...menuActions}
+              onOpenAuthorizations={handleOpenAuthorizations}
+            />
+          ) : (
+            <WorkspaceHeaderMenuMobile
+              {...menuActions}
+              onOpenAuthorizations={handleOpenAuthorizations}
+              normalizedServerId={autopilotHost}
+              normalizedWorkspaceId={autopilotWorkspace}
+              scripts={menuScripts}
+              showCreateBrowserTab={false}
+              createTerminalDisabled={false}
+              onCreateTerminalWithProfile={noop}
+              onCreateBrowser={noop}
+            />
+          )}
+          {open ? (
+            <WorkspaceAutopilotAuthorization
+              serverId={autopilotHost}
+              workspaceId={autopilotWorkspace}
+              mainAgentId={null}
+              navigationFocus={autopilotNavigationFocus}
+              close={handleClose}
+              revealMainAgent={revealMainAgent}
+            />
+          ) : null}
+        </>
+      );
+    }
+
     try {
-      useSessionStore.getState().initializeSession(autopilotHost, client, 1);
-      useSessionStore.getState().updateSessionServerInfo(autopilotHost, {
+      const store = useSessionStore.getState();
+      store.initializeSession(autopilotHost, client, 1);
+      store.updateSessionServerInfo(autopilotHost, {
         serverId: autopilotHost,
         hostname: null,
         version: null,
         features: { workspaceDurableItemsV1: true },
       });
-      const existingRequest =
-        variant === "existing topic jump"
-          ? topic.requestScrollToTopic(agentKey, "task:already-open", true, {
-              workspaceId: autopilotWorkspace,
-            })
-          : null;
-      const selection = { serverId: autopilotHost, workspaceId: autopilotWorkspace };
+      seedPermissionAgents([autopilotAgent]);
+      updateHeaderPermission(true);
       const queryClient = new QueryClient();
-      const renderTarget = (active: boolean) =>
-        act(async () =>
-          root.render(
-            <QueryClientProvider client={queryClient}>
+      await act(async () =>
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <ToastProvider>
               <KeyboardActionDispatcherProvider>
                 <PortalProvider>
-                  <WorkspaceBlockerTarget
-                    {...selection}
-                    active={active}
-                    navigationFocus={autopilotNavigationFocus}
-                    topicMainAgentId={variant === "legacy" ? null : autopilotAgent}
-                  />
+                  <Harness />
                 </PortalProvider>
               </KeyboardActionDispatcherProvider>
-            </QueryClientProvider>,
-          ),
-        );
-      await renderTarget(true);
-      await act(async () => {
-        workspaceBlockerNavigation.request({ ...selection, blocker: workspaceBlocker }, selection);
-      });
+            </ToastProvider>
+          </QueryClientProvider>,
+        ),
+      );
+      await expect
+        .element(page.getByTestId("workspace-header-menu-blockers"))
+        .not.toBeInTheDocument();
+      await expect
+        .element(page.getByTestId("workspace-blocker-trigger-header"))
+        .not.toBeInTheDocument();
+
+      await act(async () => page.getByTestId("workspace-header-menu-trigger").click());
+      const menu = page.getByTestId("workspace-header-menu");
+      const entry = menu.getByTestId("workspace-header-authorizations");
+      await expect
+        .element(entry)
+        .toHaveTextContent(i18n.t("workspaceBlockers.systemAuthorizations"));
+      await expect.element(menu.getByText(/Waiting for you/)).not.toBeInTheDocument();
+
+      await act(async () => entry.click());
+      const listPanel = page.getByTestId("workspace-autopilot-authorization");
+      const authItem = listPanel.getByRole("button", { name: authorization.title });
+      await expect.element(authItem).toBeVisible();
+      await expect.element(page.getByText(retiredDecision.title)).not.toBeInTheDocument();
+
+      await act(async () => authItem.click());
       const card = page.getByTestId("durable-item-card");
-      if (variant === "missing request") {
-        const target = page.getByTestId("workspace-blocker-target");
-        await expect
-          .element(target.getByRole("alert"))
-          .toHaveTextContent(i18n.t("topicWorkbench.durableItems.unavailable"));
-        await expect.element(card).not.toBeInTheDocument();
-        await renderTarget(false);
-        await renderTarget(true);
-        await expect.element(target).not.toBeInTheDocument();
-        await act(async () => {
-          workspaceBlockerNavigation.request(
-            {
-              ...selection,
-              blocker: {
-                ...workspaceBlocker,
-                id: "decision:other",
-                title: other.title,
-                target: { kind: "decision", requestId: other.requestId, agentId: null },
-              },
-            },
-            selection,
-          );
-        });
-        await expect.element(card.getByText(other.title)).toBeVisible();
-        await expect.element(target.getByRole("alert")).not.toBeInTheDocument();
-        expect(decide).not.toHaveBeenCalled();
-        return;
-      }
-      const currentJump = () =>
-        useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey];
-      await expect.element(card.getByText(decision.title)).toBeVisible();
-      await expect.element(page.getByText("Other decision")).not.toBeInTheDocument();
-      expect(currentJump()?.requestId ?? null).toBe(existingRequest);
-      expect(list).toHaveBeenCalled();
-      expect(decide).not.toHaveBeenCalled();
+      await expect.element(card.getByText(authorization.title)).toBeVisible();
+
       const approve = card.getByRole("button", {
         name: i18n.t("topicWorkbench.durableItems.action.approve"),
       });
@@ -654,24 +470,14 @@ it.each(["legacy", "existing topic jump", "unreachable topic", "missing request"
       await act(async () => approve.click());
       expect(decide).toHaveBeenCalledExactlyOnceWith({
         workspaceId: autopilotWorkspace,
-        durableItemRequestId: decision.requestId,
+        durableItemRequestId: authorization.requestId,
         expectedRevision: 0,
         decision: "approve",
       });
-      await expect
-        .element(card.getByText(i18n.t("topicWorkbench.durableItems.result.approve")))
-        .toBeVisible();
-      expect(currentJump()?.requestId ?? null).toBe(existingRequest);
     } finally {
       await act(async () => {
         root.render(null);
         useSessionStore.setState({ sessions });
-        useTopicStreamViewStore.setState((state) => ({
-          pendingScrollTopicByAgentKey: {
-            ...state.pendingScrollTopicByAgentKey,
-            [agentKey]: previousJump,
-          },
-        }));
       });
     }
   },
@@ -898,7 +704,7 @@ it.each(["off", "active"] as const)(
         await expect.poll(measure).toBeNull();
         const baselineHeight = bounds().height;
         await act(async () => updateHeaderPermission(true));
-        await expect.element(count).toHaveTextContent("1");
+        await expect.element(count).not.toBeInTheDocument();
         await expect.poll(() => bounds().height).toBe(baselineHeight);
         await expect.poll(measure).toBeNull();
       }
@@ -1077,7 +883,9 @@ it("opens the workspace pending list from a file and removes stale or revoked en
       .toBeVisible();
     await expect.element(list.getByText("Autorisation", { exact: true })).toBeVisible();
     await expect
-      .element(list.getByText("Votre décision est requise", { exact: true }))
+      .element(
+        list.getByText(i18n.t("topicWorkbench.durableItems.kind.authorization"), { exact: true }),
+      )
       .toBeVisible();
     await expect.element(pendingDecision).toBeVisible();
   } finally {
@@ -1132,17 +940,13 @@ it("opens the workspace pending list from a file and removes stale or revoked en
   await expect.element(pendingDecision).toBeVisible();
   await expect.element(pendingPermission).not.toBeInTheDocument();
   await act(async () => pendingDecision.click());
-  expect(revealMainAgent).toHaveBeenCalledExactlyOnceWith(autopilotAgent);
+  await expect.element(list.getByTestId("durable-item-card")).toBeVisible();
+  await expect
+    .element(list.getByTestId("durable-item-card").getByText(decision.title))
+    .toBeVisible();
   const store = useTopicStreamViewStore.getState();
   const agentKey = buildTopicAgentKey(autopilotHost, autopilotAgent);
-  const target = store.pendingScrollTopicByAgentKey[agentKey];
-  expect(target).toMatchObject({
-    workspaceId: autopilotWorkspace,
-    topicKey: "task:release",
-    attention: { kind: "durable_item", requestId: decision.requestId },
-  });
-  if (target) store.acknowledgeScrollToTopic(agentKey, target.requestId);
-  await expect.element(list).not.toBeInTheDocument();
+  expect(store.pendingScrollTopicByAgentKey[agentKey]).toBeUndefined();
   queryClient.clear();
 });
 
@@ -1459,7 +1263,6 @@ function FullDesktopChromeActions() {
   return (
     <View style={desktopHeaderActionsStyle}>
       {autopilotStatus}
-      <WorkspaceHeaderBlockers {...autopilotSelection} active />
       <WorkspaceHeaderMenuDesktop {...menuActions} />
       {explorer.headerAction}
     </View>
@@ -1598,11 +1401,7 @@ it("budgets each split rail and keeps one pause control through maximize and foc
     screenHeader.element().getBoundingClientRect().top;
   try {
     await act(async () => updateHeaderPermission(true));
-    await expect.element(desktopBadge).toBeVisible();
-    const rect = desktopBadge.element().getBoundingClientRect();
-    const firstRow = screenHeader.element().getBoundingClientRect();
-    expect(rect.top).toBeGreaterThanOrEqual(firstRow.top);
-    expect(rect.bottom).toBeLessThanOrEqual(firstRow.bottom);
+    await expect.element(desktopBadge).not.toBeInTheDocument();
     expect(headerHeight()).toBeLessThanOrEqual(72);
   } finally {
     await act(async () => useSessionStore.setState({ sessions }));

@@ -610,142 +610,18 @@ it("renders TopicConflictBanner, expands conflicting files via useDisclosureHold
   expect(onJumpToPeerTopic).toHaveBeenCalledWith("T-PEER-1");
 });
 
-it("renders TopicDecisionSlot for blockingQuestion with quick options, preserves draft on failure, and degrades on legacy host", async () => {
-  const topicWithQuestion = makeTopicWithQuestion();
-
-  const legacyRender = render(
-    <TopicThreadCard
-      agentKey="srv-1:mc-1"
-      topic={topicWithQuestion}
-      isPaneFocused={false}
-      supportsButlerV1={false}
-      onAutoMarkRead={vi.fn()}
-      onMarkTopicMode={vi.fn()}
-      onFlushTopicInbox={vi.fn()}
-      onOpenAgentBeside={vi.fn()}
-      onSubmitDesktopReply={vi.fn(() => true)}
-      onActivateCompactReply={vi.fn()}
-      onConvertToTodo={vi.fn()}
-      onToggleTodoStatus={vi.fn()}
-      onEditTodo={vi.fn()}
-    />,
-  );
-  expect(screen.getByTestId("topic-decision-legacy-notice-task:T-100")).toBeTruthy();
-  legacyRender.unmount();
-
-  const onSubmitTopicDecision = vi
-    .fn()
-    .mockResolvedValueOnce({ outcome: "error" as const, message: "Temporary error" })
-    .mockResolvedValueOnce({ outcome: "saved" as const });
-
-  render(
-    <TopicThreadCard
-      agentKey="srv-1:mc-1"
-      topic={topicWithQuestion}
-      isPaneFocused={false}
-      supportsButlerV1={true}
-      onSubmitTopicDecision={onSubmitTopicDecision}
-      onAutoMarkRead={vi.fn()}
-      onMarkTopicMode={vi.fn()}
-      onFlushTopicInbox={vi.fn()}
-      onOpenAgentBeside={vi.fn()}
-      onSubmitDesktopReply={vi.fn(() => true)}
-      onActivateCompactReply={vi.fn()}
-      onConvertToTodo={vi.fn()}
-      onToggleTodoStatus={vi.fn()}
-      onEditTodo={vi.fn()}
-    />,
-  );
-
-  fireEvent.click(screen.getByTestId("topic-decision-option-0"));
-  fireEvent.click(screen.getByTestId("topic-decision-submit-task:T-100"));
-
-  await vi.waitFor(() => {
-    expect(onSubmitTopicDecision).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("topic-decision-feedback-task:T-100").textContent).toBe(
-      "Temporary error",
-    );
-  });
-  const firstClientMessageId = onSubmitTopicDecision.mock.calls[0]![0].clientMessageId;
-  expect(onSubmitTopicDecision.mock.calls[0]![0]).toMatchObject({
-    resolutionKind: "task_blocking_question",
-    note: "Keep WebSocket",
-  });
-
-  // Draft preserved after error; retrying sends the exact same clientMessageId.
-  fireEvent.click(screen.getByTestId("topic-decision-submit-task:T-100"));
-  await vi.waitFor(() => {
-    expect(onSubmitTopicDecision).toHaveBeenCalledTimes(2);
-  });
-  expect(onSubmitTopicDecision.mock.calls[1]![0].clientMessageId).toBe(firstClientMessageId);
-});
-
-it("binds acceptance to the current delivery and keeps the note when the snapshot changes", async () => {
-  const onSubmitTopicDecision = vi
-    .fn()
-    .mockResolvedValueOnce({ outcome: "evidenceStale" as const })
-    .mockResolvedValueOnce({ outcome: "saved" as const });
-  const onRefreshDurableItems = vi.fn();
+it("omits retired TopicDecisionSlot for blockingQuestion and durable business decisions while keeping silent reports accessible", () => {
   const onOpenAgentBeside = vi.fn();
+  const topicWithQuestion = makeTopicWithQuestion();
+  const topicWithLegacyDurable = makeTopicWithLegacyDurableItem();
   const topicWithDurableAndSilentReport = makeTopicWithDurableAndSilentReport();
-  const activePrompt = topicWithDurableAndSilentReport.activeBlockingPrompt;
-  if (activePrompt?.kind !== "durable_item") throw new Error("Expected an acceptance request");
-  const oldItem = { ...activePrompt.item, requestId: "old-request", sourceTurnId: "old-turn" };
-  const topicWithSupersededPrompt: TopicUnit = {
-    ...topicWithDurableAndSilentReport,
-    activeBlockingPrompt: { ...activePrompt, item: oldItem },
-    linkedDurableItems: [oldItem, activePrompt.item],
-  };
-  const acceptance = {
-    state: "awaiting_acceptance" as const,
-    decisionItemId: "dur-1",
-    decisionRevision: 2,
-    delivery: {
-      targetServerId: "srv-1",
-      targetAgentId: "lead-ws",
-      turnId: "turn-1",
-      sessionGeneration: "session-1",
-      evidenceId: "conclusion-1",
-      evidenceRevision: 1,
-    },
-  };
-  const current: TopicControlView = {
-    scope: { workspaceId: "ws-1", mainAgentId: "mc-1", topicKey: "task:T-100" },
-    revision: 3,
-    delegations: [],
-    inputs: [],
-    permissions: [],
-    milestones: [],
-    reportCoverage: { revision: 1, required: 1, received: 1, reports: [] },
-    acceptance,
-  };
 
-  const observeTestTopic = (control?: TopicControlView): TopicControlObservation | null =>
-    control
-      ? {
-          topics: new Map([[control.scope.topicKey, control]]),
-          access: "write",
-          pending: new Set(),
-          signal: new AbortController().signal,
-        }
-      : null;
-  const renderCard = (controlEnabled: boolean, control?: TopicControlView) => {
-    const observation = observeTestTopic(control);
-    return (
+  for (const topic of [topicWithQuestion, topicWithLegacyDurable]) {
+    const view = render(
       <TopicThreadCard
         agentKey="srv-1:mc-1"
-        serverId="srv-1"
-        workspaceId="ws-1"
-        topic={controlEnabled ? topicWithSupersededPrompt : topicWithDurableAndSilentReport}
-        controlEnabled={controlEnabled}
-        control={control}
-        controlObservation={observation}
+        topic={topic}
         isPaneFocused={false}
-        supportsButlerV1={true}
-        durableItemsOnline={true}
-        durableItemsConfirmed={true}
-        onRefreshDurableItems={onRefreshDurableItems}
-        onSubmitTopicDecision={onSubmitTopicDecision}
         onAutoMarkRead={vi.fn()}
         onMarkTopicMode={vi.fn()}
         onFlushTopicInbox={vi.fn()}
@@ -755,12 +631,34 @@ it("binds acceptance to the current delivery and keeps the note when the snapsho
         onConvertToTodo={vi.fn()}
         onToggleTodoStatus={vi.fn()}
         onEditTodo={vi.fn()}
-      />
+      />,
     );
-  };
-  const view = render(renderCard(false));
-  const approve = "topic-decision-action-approve-task:T-100";
-  const note = "topic-decision-note-input-task:T-100";
+    expect(screen.queryByTestId("topic-decision-slot-task:T-100")).toBeNull();
+    expect(screen.queryByTestId("topic-decision-action-approve-task:T-100")).toBeNull();
+    expect(screen.queryByTestId("topic-decision-legacy-notice-task:T-100")).toBeNull();
+    view.unmount();
+  }
+
+  render(
+    <TopicThreadCard
+      agentKey="srv-1:mc-1"
+      serverId="srv-1"
+      workspaceId="ws-1"
+      topic={topicWithDurableAndSilentReport}
+      isPaneFocused={false}
+      onAutoMarkRead={vi.fn()}
+      onMarkTopicMode={vi.fn()}
+      onFlushTopicInbox={vi.fn()}
+      onOpenAgentBeside={onOpenAgentBeside}
+      onSubmitDesktopReply={vi.fn(() => true)}
+      onActivateCompactReply={vi.fn()}
+      onConvertToTodo={vi.fn()}
+      onToggleTodoStatus={vi.fn()}
+      onEditTodo={vi.fn()}
+    />,
+  );
+  expect(screen.queryByTestId("topic-decision-slot-task:T-100")).toBeNull();
+  expect(screen.queryByTestId("topic-decision-action-approve-task:T-100")).toBeNull();
 
   fireEvent.click(screen.getByTestId("topic-reports-toggle-task:T-100"));
   expect(screen.getByTestId("topic-reply-thread-te-silent").textContent).toContain(
@@ -769,265 +667,6 @@ it("binds acceptance to the current delivery and keeps the note when the snapsho
   fireEvent.click(screen.getByTestId("topic-reply-open-beside-te-silent"));
   expect(onOpenAgentBeside).toHaveBeenCalledWith(
     expect.objectContaining({ targetAgentId: "lead-ws" }),
-  );
-
-  fireEvent.change(screen.getByTestId(note), {
-    target: { value: "Please rebase first" },
-  });
-  view.rerender(renderCard(true));
-  expect(screen.queryByTestId(approve)).toBeNull();
-  for (const stale of [
-    { ...acceptance, decisionItemId: "dur-2" },
-    { ...acceptance, decisionRevision: 1 },
-    { ...acceptance, delivery: { ...acceptance.delivery, turnId: "turn-2" } },
-    { ...acceptance, state: "accepted" as const, resolvedAt: "2026-06-01T00:00:00.000Z" },
-  ]) {
-    view.rerender(renderCard(true, { ...current, acceptance: stale }));
-    expect(screen.queryByTestId(approve)).toBeNull();
-  }
-  expect(onSubmitTopicDecision).not.toHaveBeenCalled();
-  view.rerender(renderCard(true, current));
-  expect((screen.getByTestId(note) as HTMLInputElement).value).toBe("Please rebase first");
-  fireEvent.click(screen.getByTestId(approve));
-
-  await vi.waitFor(() => {
-    expect(screen.getByTestId("topic-decision-refresh-task:T-100")).toBeTruthy();
-    expect(
-      (screen.getByTestId("topic-decision-action-approve-task:T-100") as HTMLButtonElement)
-        .disabled,
-    ).toBe(true);
-  });
-  fireEvent.click(screen.getByTestId("topic-decision-refresh-task:T-100"));
-  expect(onRefreshDurableItems).toHaveBeenCalledTimes(1);
-
-  fireEvent.click(screen.getByTestId("topic-decision-action-request_changes-task:T-100"));
-  await vi.waitFor(() => {
-    expect(onSubmitTopicDecision).toHaveBeenCalledTimes(2);
-  });
-  expect(onSubmitTopicDecision.mock.calls[1]![0]).toMatchObject({
-    resolutionKind: "durable_item",
-    durableItem: { requestId: "dur-1", revision: 2, sourceTurnId: "turn-1" },
-    decision: "request_changes",
-    note: "Please rebase first",
-  });
-});
-
-it("forwards expectedBlockingQuestionGeneration, preserves draft on stale_blocking_question, and retries against refreshed generation", async () => {
-  const gen1 = "11111111-1111-4111-8111-111111111111";
-  const gen2 = "22222222-2222-4222-8222-222222222222";
-  const onSubmitTopicDecision = vi
-    .fn()
-    .mockResolvedValueOnce({ outcome: "staleBlockingQuestion" as const })
-    .mockResolvedValueOnce({ outcome: "saved" as const });
-  const topicV1 = makeTopicWithQuestion(gen1, "Question v1?");
-  const topicV2 = makeTopicWithQuestion(gen2, "Question v2 updated?");
-
-  const view = render(
-    <TopicThreadCard
-      agentKey="srv-1:mc-1"
-      topic={topicV1}
-      isPaneFocused={false}
-      supportsButlerV1={true}
-      onSubmitTopicDecision={onSubmitTopicDecision}
-      onAutoMarkRead={vi.fn()}
-      onMarkTopicMode={vi.fn()}
-      onFlushTopicInbox={vi.fn()}
-      onOpenAgentBeside={vi.fn()}
-      onSubmitDesktopReply={vi.fn(() => true)}
-      onActivateCompactReply={vi.fn()}
-      onConvertToTodo={vi.fn()}
-      onToggleTodoStatus={vi.fn()}
-      onEditTodo={vi.fn()}
-    />,
-  );
-
-  fireEvent.change(screen.getByTestId("topic-decision-input-task:T-100"), {
-    target: { value: "Use option 1" },
-  });
-  fireEvent.click(screen.getByTestId("topic-decision-submit-task:T-100"));
-
-  await vi.waitFor(() => {
-    expect(screen.getByTestId("topic-decision-feedback-task:T-100").textContent).toBe(
-      "topicWorkbench.topicStream.decisionBlockingQuestionStale",
-    );
-  });
-  expect(onSubmitTopicDecision.mock.calls[0]![0]).toMatchObject({
-    resolutionKind: "task_blocking_question",
-    expectedBlockingQuestionGeneration: gen1,
-    note: "Use option 1",
-  });
-  // Draft must remain preserved in store after stale rejection.
-  expect(useTopicStreamViewStore.getState().decisionDraftByTopicKey["srv-1:mc-1\0task:T-100"]).toBe(
-    "Use option 1",
-  );
-
-  // Re-render with server-refreshed generation v2 and submit again -> sends new generation & fresh clientMessageId.
-  view.rerender(
-    <TopicThreadCard
-      agentKey="srv-1:mc-1"
-      topic={topicV2}
-      isPaneFocused={false}
-      supportsButlerV1={true}
-      onSubmitTopicDecision={onSubmitTopicDecision}
-      onAutoMarkRead={vi.fn()}
-      onMarkTopicMode={vi.fn()}
-      onFlushTopicInbox={vi.fn()}
-      onOpenAgentBeside={vi.fn()}
-      onSubmitDesktopReply={vi.fn(() => true)}
-      onActivateCompactReply={vi.fn()}
-      onConvertToTodo={vi.fn()}
-      onToggleTodoStatus={vi.fn()}
-      onEditTodo={vi.fn()}
-    />,
-  );
-
-  expect(screen.getByTestId("topic-decision-question-task:T-100").textContent).toBe(
-    "Question v2 updated?",
-  );
-  fireEvent.click(screen.getByTestId("topic-decision-submit-task:T-100"));
-  await vi.waitFor(() => {
-    expect(onSubmitTopicDecision).toHaveBeenCalledTimes(2);
-  });
-  expect(onSubmitTopicDecision.mock.calls[1]![0]).toMatchObject({
-    expectedBlockingQuestionGeneration: gen2,
-    note: "Use option 1",
-  });
-  expect(onSubmitTopicDecision.mock.calls[1]![0].clientMessageId).not.toBe(
-    onSubmitTopicDecision.mock.calls[0]![0].clientMessageId,
-  );
-});
-
-it("shows legacy decision details when no submission handler is available", () => {
-  const legacyTopic = makeTopicWithLegacyDurableItem();
-
-  render(
-    <TopicThreadCard
-      agentKey="srv-1:mc-1"
-      topic={legacyTopic}
-      isPaneFocused={false}
-      supportsButlerV1={true}
-      onAutoMarkRead={vi.fn()}
-      onMarkTopicMode={vi.fn()}
-      onFlushTopicInbox={vi.fn()}
-      onOpenAgentBeside={vi.fn()}
-      onSubmitDesktopReply={vi.fn(() => true)}
-      onActivateCompactReply={vi.fn()}
-      onConvertToTodo={vi.fn()}
-      onToggleTodoStatus={vi.fn()}
-      onEditTodo={vi.fn()}
-    />,
-  );
-
-  expect(screen.queryByTestId("topic-decision-action-approve-task:T-100")).toBeNull();
-  expect(screen.getByTestId("topic-decision-slot-task:T-100").textContent).toContain(
-    "Legacy unbound approval",
-  );
-});
-
-it("preserves original generation across unmount/remount on desktop and never downgrades when stale response lacks a next generation", async () => {
-  const gen1 = "11111111-1111-4111-8111-111111111111";
-  const gen2 = "22222222-2222-4222-8222-222222222222";
-  const onSubmitTopicDecision = vi
-    .fn()
-    .mockResolvedValueOnce({
-      outcome: "staleBlockingQuestion" as const,
-      hasLatestTask: true,
-      latestBlockingQuestionGeneration: undefined,
-    })
-    .mockResolvedValueOnce({
-      outcome: "staleBlockingQuestion" as const,
-      hasLatestTask: true,
-      latestBlockingQuestionGeneration: gen2,
-    })
-    .mockResolvedValueOnce({ outcome: "saved" as const });
-
-  const topicV1 = makeTopicWithQuestion(gen1, "Question v1?");
-  const topicV2 = makeTopicWithQuestion(gen2, "Question v2 updated?");
-
-  const firstRender = render(
-    <TopicThreadCard
-      agentKey="srv-1:mc-1"
-      topic={topicV1}
-      isPaneFocused={false}
-      supportsButlerV1={true}
-      onSubmitTopicDecision={onSubmitTopicDecision}
-      onAutoMarkRead={vi.fn()}
-      onMarkTopicMode={vi.fn()}
-      onFlushTopicInbox={vi.fn()}
-      onOpenAgentBeside={vi.fn()}
-      onSubmitDesktopReply={vi.fn(() => true)}
-      onActivateCompactReply={vi.fn()}
-      onConvertToTodo={vi.fn()}
-      onToggleTodoStatus={vi.fn()}
-      onEditTodo={vi.fn()}
-    />,
-  );
-
-  fireEvent.change(screen.getByTestId("topic-decision-input-task:T-100"), {
-    target: { value: "Answer written under v1" },
-  });
-  firstRender.unmount();
-
-  // Remount with v2 without user editing the persisted draft -> must still send v1!
-  render(
-    <TopicThreadCard
-      agentKey="srv-1:mc-1"
-      topic={topicV2}
-      isPaneFocused={false}
-      supportsButlerV1={true}
-      onSubmitTopicDecision={onSubmitTopicDecision}
-      onAutoMarkRead={vi.fn()}
-      onMarkTopicMode={vi.fn()}
-      onFlushTopicInbox={vi.fn()}
-      onOpenAgentBeside={vi.fn()}
-      onSubmitDesktopReply={vi.fn(() => true)}
-      onActivateCompactReply={vi.fn()}
-      onConvertToTodo={vi.fn()}
-      onToggleTodoStatus={vi.fn()}
-      onEditTodo={vi.fn()}
-    />,
-  );
-
-  fireEvent.click(screen.getByTestId("topic-decision-submit-task:T-100"));
-  await vi.waitFor(() => expect(onSubmitTopicDecision).toHaveBeenCalledTimes(1));
-  expect(onSubmitTopicDecision.mock.calls[0]![0]).toMatchObject({
-    expectedBlockingQuestionGeneration: gen1,
-    note: "Answer written under v1",
-  });
-
-  // First stale response carried hasLatestTask: true without a new generation -> must NOT downgrade
-  // to versionless or auto-adopt gen2; retrying still sends gen1!
-  await vi.waitFor(() => {
-    expect(screen.getByTestId("topic-decision-feedback-task:T-100").textContent).toBe(
-      "topicWorkbench.topicStream.decisionBlockingQuestionStale",
-    );
-  });
-  fireEvent.click(screen.getByTestId("topic-decision-submit-task:T-100"));
-  await vi.waitFor(() => expect(onSubmitTopicDecision).toHaveBeenCalledTimes(2));
-  expect(onSubmitTopicDecision.mock.calls[1]![0]).toMatchObject({
-    expectedBlockingQuestionGeneration: gen1,
-    note: "Answer written under v1",
-  });
-
-  // Second stale response carried valid latestBlockingQuestionGeneration: gen2 -> wait for
-  // submission to settle and confirm next submit uses gen2 with a fresh clientMessageId.
-  await vi.waitFor(() => {
-    expect(
-      (screen.getByTestId("topic-decision-submit-task:T-100") as HTMLButtonElement).disabled,
-    ).toBe(false);
-    expect(
-      useTopicStreamViewStore.getState().decisionDraftMetaByTopicKey["srv-1:mc-1\0task:T-100"]
-        ?.blockingQuestionGeneration,
-    ).toBe(gen2);
-  });
-  fireEvent.click(screen.getByTestId("topic-decision-submit-task:T-100"));
-  await vi.waitFor(() => expect(onSubmitTopicDecision).toHaveBeenCalledTimes(3));
-  expect(onSubmitTopicDecision.mock.calls[2]![0]).toMatchObject({
-    expectedBlockingQuestionGeneration: gen2,
-    note: "Answer written under v1",
-  });
-  expect(onSubmitTopicDecision.mock.calls[2]![0].clientMessageId).not.toBe(
-    onSubmitTopicDecision.mock.calls[1]![0].clientMessageId,
   );
 });
 

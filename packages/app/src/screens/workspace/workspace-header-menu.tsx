@@ -12,6 +12,7 @@ import {
   Import as ImportIcon,
   ListTodo,
   Settings,
+  ShieldCheck,
 } from "lucide-react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import type { TerminalProfile } from "@getpaseo/protocol/messages";
@@ -49,9 +50,6 @@ import {
   type UseWorkspaceScriptsMenuPagesInput,
 } from "@/screens/workspace/scripts";
 import { usePluginWorkspaceMenu } from "@/plugins";
-import { StatusBadge } from "@/components/ui/status-badge";
-import { WorkspaceBlockerMenuItems } from "@/workspace-blockers/control";
-import { useWorkspaceBlockers } from "@/workspace-blockers/queries";
 const ThemedEllipsis = withUnistyles(Ellipsis);
 const ThemedArchive = withUnistyles(Archive);
 const ThemedCopy = withUnistyles(Copy);
@@ -60,6 +58,7 @@ const ThemedImport = withUnistyles(ImportIcon);
 const ThemedSettings = withUnistyles(Settings);
 const ThemedArrowUp = withUnistyles(ArrowUp);
 const ThemedListTodo = withUnistyles(ListTodo);
+const ThemedShieldCheck = withUnistyles(ShieldCheck);
 
 const mutedColorMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 
@@ -69,6 +68,7 @@ const MENU_COPY_ICON = <ThemedCopy size={16} uniProps={mutedColorMapping} />;
 const MENU_ARCHIVE_ICON = <ThemedArchive size={16} uniProps={mutedColorMapping} />;
 const MENU_SETTINGS_ICON = <ThemedSettings size={16} uniProps={mutedColorMapping} />;
 const MENU_TODO_ICON = <ThemedListTodo size={16} uniProps={mutedColorMapping} />;
+const MENU_AUTHORIZATIONS_ICON = <ThemedShieldCheck size={16} uniProps={mutedColorMapping} />;
 const MENU_UPGRADE_ICON = <ThemedArrowUp size={16} uniProps={mutedColorMapping} />;
 function WorkspaceHeaderMenuTriggerIcon() {
   return (
@@ -103,6 +103,7 @@ export interface WorkspaceHeaderWorkspaceActions {
   onCopyBranchName: () => void;
   onOpenSetupTab: () => void;
   onUpgradeToTopic?: () => void;
+  onOpenAuthorizations?: () => void;
   todos?: {
     serverId: string;
     workspaceId: string;
@@ -337,6 +338,15 @@ function WorkspaceHeaderMenuDesktopContent({
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" width={220} pages={pages} testID="workspace-header-menu">
           {todos.item}
+          {props.onOpenAuthorizations ? (
+            <DropdownMenuItem
+              testID="workspace-header-authorizations"
+              leading={MENU_AUTHORIZATIONS_ICON}
+              onSelect={props.onOpenAuthorizations}
+            >
+              {t("workspaceBlockers.systemAuthorizations")}
+            </DropdownMenuItem>
+          ) : null}
           <WorkspaceAutopilotDefaultMenuItem />
           <UserMessageAlignmentMenuItem />
           <ChatResultVisibilityMenuItems />
@@ -394,7 +404,6 @@ export interface WorkspaceHeaderMenuMobileProps extends WorkspaceHeaderWorkspace
 }
 
 export function WorkspaceHeaderMenuMobile({
-  active = true,
   normalizedServerId,
   normalizedWorkspaceId,
   scripts,
@@ -438,9 +447,6 @@ export function WorkspaceHeaderMenuMobile({
     () => [...scriptsMenu.pages, ...pluginMenu.pages],
     [scriptsMenu.pages, pluginMenu.pages],
   );
-  const blockers = useWorkspaceBlockers(normalizedServerId, normalizedWorkspaceId, active);
-  const total = blockers.length;
-  const blockerTitle = total > 0 ? t("workspaceBlockers.title", { total }) : null;
   const actionsLabel = scriptsMenu.needsAttention
     ? t("workspace.header.actions.workspaceActionsUnhealthy")
     : t("workspace.header.actions.workspaceActions");
@@ -451,12 +457,13 @@ export function WorkspaceHeaderMenuMobile({
           testID="workspace-header-menu-trigger"
           style={triggerStyle}
           accessibilityRole="button"
-          accessibilityLabel={blockerTitle ? `${actionsLabel} · ${blockerTitle}` : actionsLabel}
+          accessibilityLabel={actionsLabel}
         >
-          <WorkspaceHeaderMobileMenuIcon
-            total={total}
-            scriptsNeedAttention={scriptsMenu.needsAttention}
-          />
+          {scriptsMenu.needsAttention ? (
+            <WorkspaceHeaderMenuAttentionTriggerIcon />
+          ) : (
+            <WorkspaceHeaderMenuTriggerIcon />
+          )}
         </DropdownMenuTrigger>
         <DropdownMenuContent
           align="start"
@@ -464,21 +471,17 @@ export function WorkspaceHeaderMenuMobile({
           testID="workspace-header-menu"
           pages={pages}
           sheetTitle={t("workspace.header.actions.workspaceActions")}
-          scrollable={total > 0}
         >
-          {blockerTitle ? (
-            <>
-              <DropdownMenuLabel>{blockerTitle}</DropdownMenuLabel>
-              <WorkspaceBlockerMenuItems
-                serverId={normalizedServerId}
-                workspaceId={normalizedWorkspaceId}
-                blockers={blockers}
-                variant="header"
-              />
-              <DropdownMenuSeparator />
-            </>
-          ) : null}
           {todos.item}
+          {workspaceActions.onOpenAuthorizations ? (
+            <DropdownMenuItem
+              testID="workspace-header-authorizations"
+              leading={MENU_AUTHORIZATIONS_ICON}
+              onSelect={workspaceActions.onOpenAuthorizations}
+            >
+              {t("workspaceBlockers.systemAuthorizations")}
+            </DropdownMenuItem>
+          ) : null}
           <WorkspaceAutopilotDefaultMenuItem />
           {onExitFocusMode ? (
             <DropdownMenuItem onSelect={onExitFocusMode}>
@@ -531,30 +534,6 @@ export function WorkspaceHeaderMenuMobile({
       </DropdownMenu>
       {todos.panel}
     </>
-  );
-}
-
-function WorkspaceHeaderMobileMenuIcon({
-  total,
-  scriptsNeedAttention,
-}: {
-  total: number;
-  scriptsNeedAttention: boolean;
-}) {
-  if (total === 0) {
-    return scriptsNeedAttention ? (
-      <WorkspaceHeaderMenuAttentionTriggerIcon />
-    ) : (
-      <WorkspaceHeaderMenuTriggerIcon />
-    );
-  }
-  return (
-    <View testID="workspace-header-menu-blockers">
-      <StatusBadge label={total > 99 ? "99+" : String(total)} variant="warning" size="xs" />
-      {scriptsNeedAttention ? (
-        <View style={styles.attentionDot} testID="workspace-header-menu-attention" />
-      ) : null}
-    </View>
   );
 }
 

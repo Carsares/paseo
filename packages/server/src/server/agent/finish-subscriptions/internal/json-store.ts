@@ -18,6 +18,7 @@ const recordsSchema = z.array(
     exceptionalOnly: z.boolean().optional(),
     pullSourceId: z.string().optional(),
     report: AgentFinishReportSchema.optional(),
+    directParentReport: z.literal(true).optional(),
     topicEvidence: reportTopicEvidenceSchema.optional(),
     suppressFinished: z.boolean().optional(),
     supersedesFinished: z.array(z.string()).optional(),

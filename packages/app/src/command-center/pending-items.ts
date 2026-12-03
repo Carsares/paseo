@@ -5,7 +5,7 @@ import {
   topicPermissions,
 } from "@/agent-stream/topic-card/topic-control-observation";
 import type { PendingPermission } from "@/types/shared";
-import type { HostedDurableItem } from "@/durable-items/model";
+import { isAuthorizationDurableItem, type HostedDurableItem } from "@/durable-items/model";
 import type { HostedWorkspaceTodoItem } from "@/todos/model";
 import type { CommandCenterContribution } from "./contributions";
 
@@ -122,7 +122,7 @@ export function buildPendingContributions(input: {
   }
   for (const row of input.durableItems) {
     const { serverId, item } = row;
-    if (item.status !== "pending") continue;
+    if (item.status !== "pending" || !isAuthorizationDurableItem(item)) continue;
     add(
       ["decision", serverId, item.workspaceId, item.requestId],
       item.title,

@@ -105,7 +105,6 @@ export function buildTopicOverviewItems(
 
 export function overviewStatus({ topic, attention, urgent, completed }: TopicOverviewItem) {
   if (attention?.kind === "permission") return "permission";
-  if (attention?.kind === "decision") return "decision";
   if (topic.lifecycleStatus === "error" || topic.task?.verificationState === "failed") {
     return "error";
   }

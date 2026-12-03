@@ -24,6 +24,11 @@ import {
   type TopicWorkspaceFacts,
 } from "@/components/sidebar/sidebar-topic-view-model";
 import { SidebarFilterEmptyState } from "@/components/sidebar/empty-states";
+import {
+  collectVisibleStatusModeWorkspaceEntries,
+  STATUS_GROUP_VISIBILITY_POLICY,
+  usePublishSidebarVisibleWorkspaces,
+} from "@/components/sidebar/sidebar-actionable-workspaces";
 import type { HostBadgeModel } from "@/hosts/appearance";
 import { isWeb as platformIsWeb, isNative as platformIsNative } from "@/constants/platform";
 import { useIsCompactFormFactor } from "@/constants/layout";
@@ -50,7 +55,6 @@ import { useShortcutKeys } from "@/hooks/use-shortcut-keys";
 import { useWorkspaceReadState } from "@/hooks/use-workspace-read-state";
 import {
   SidebarWorkspaceRowFrame,
-  SidebarWorkspaceLeadingAction,
   SidebarWorkspaceRowContent,
   resolveTrailingActionVisibility,
   type SidebarWorkspaceTrailingPresentation,
@@ -169,6 +173,14 @@ export function SidebarStatusWorkspaceList({
     () => setPinnedWorkspacesExpanded((current) => !current),
     [],
   );
+  const [expandedGroupKeys, setExpandedGroupKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleGroupWorkspacesExpanded = useCallback((groupKey: string) => {
+    setExpandedGroupKeys((current) => {
+      const next = new Set(current);
+      if (!next.delete(groupKey)) next.add(groupKey);
+      return next;
+    });
+  }, []);
   const {
     leadingItem: leadingPinnedWorkspace,
     visibleItems: visiblePinnedWorkspaces,
@@ -178,6 +190,32 @@ export function SidebarStatusWorkspaceList({
     selection: activeWorkspaceSelection,
     expanded: pinnedWorkspacesExpanded,
   });
+  const visibleWorkspaceEntries = useMemo(
+    () =>
+      collectVisibleStatusModeWorkspaceEntries({
+        pinnedWorkspaces,
+        pinnedCollapsed,
+        leadingPinnedWorkspace,
+        visiblePinnedWorkspaces,
+        groups,
+        collapsedWorkspaceGroupKeys,
+        expandedGroupKeys,
+        sidebarFilterEmpty,
+        selection: activeWorkspaceSelection,
+      }),
+    [
+      activeWorkspaceSelection,
+      collapsedWorkspaceGroupKeys,
+      expandedGroupKeys,
+      groups,
+      leadingPinnedWorkspace,
+      pinnedCollapsed,
+      pinnedWorkspaces,
+      sidebarFilterEmpty,
+      visiblePinnedWorkspaces,
+    ],
+  );
+  usePublishSidebarVisibleWorkspaces(visibleWorkspaceEntries);
 
   const statusShortcutIndex = showShortcutBadges
     ? shortcutIndexByWorkspaceKey
@@ -281,6 +319,8 @@ export function SidebarStatusWorkspaceList({
         pinnedWorkspaces,
         emptyStateComponent,
         collapsedWorkspaceGroupKeys,
+        expandedGroupKeys,
+        onToggleGroupWorkspacesExpanded: toggleGroupWorkspacesExpanded,
         projectIconByProjectViewKey,
         shortcutIndex: statusShortcutIndex,
         showShortcutBadges,
@@ -302,6 +342,8 @@ function renderStatusWorkspaceBody(input: {
   pinnedWorkspaces: SidebarWorkspaceEntry[];
   emptyStateComponent: ReactNode;
   collapsedWorkspaceGroupKeys: ReadonlySet<string>;
+  expandedGroupKeys: ReadonlySet<string>;
+  onToggleGroupWorkspacesExpanded: (groupKey: string) => void;
   projectIconByProjectViewKey: ReadonlyMap<string, string | null>;
   shortcutIndex: Map<string, number>;
   showShortcutBadges: boolean;
@@ -326,6 +368,8 @@ function renderStatusWorkspaceBody(input: {
     <StatusGroupList
       groups={input.groups}
       collapsedWorkspaceGroupKeys={input.collapsedWorkspaceGroupKeys}
+      expandedGroupKeys={input.expandedGroupKeys}
+      onToggleGroupWorkspacesExpanded={input.onToggleGroupWorkspacesExpanded}
       projectIconByProjectViewKey={input.projectIconByProjectViewKey}
       shortcutIndex={input.shortcutIndex}
       showShortcutBadges={input.showShortcutBadges}
@@ -342,6 +386,8 @@ function renderStatusWorkspaceBody(input: {
 function StatusGroupList({
   groups,
   collapsedWorkspaceGroupKeys,
+  expandedGroupKeys,
+  onToggleGroupWorkspacesExpanded,
   projectIconByProjectViewKey,
   shortcutIndex,
   showShortcutBadges,
@@ -354,6 +400,8 @@ function StatusGroupList({
 }: {
   groups: SidebarWorkspaceGroup[];
   collapsedWorkspaceGroupKeys: ReadonlySet<string>;
+  expandedGroupKeys: ReadonlySet<string>;
+  onToggleGroupWorkspacesExpanded: (groupKey: string) => void;
   projectIconByProjectViewKey: ReadonlyMap<string, string | null>;
   shortcutIndex: Map<string, number>;
   showShortcutBadges: boolean;
@@ -371,6 +419,8 @@ function StatusGroupList({
           key={group.key}
           group={group}
           collapsed={collapsedWorkspaceGroupKeys.has(group.key)}
+          workspacesExpanded={expandedGroupKeys.has(group.key)}
+          onToggleWorkspacesExpanded={onToggleGroupWorkspacesExpanded}
           projectIconByProjectViewKey={projectIconByProjectViewKey}
           shortcutIndex={shortcutIndex}
           showShortcutBadges={showShortcutBadges}
@@ -386,14 +436,11 @@ function StatusGroupList({
   );
 }
 
-const STATUS_GROUP_VISIBILITY = {
-  kind: "workspaces" as const,
-  getStatusBucket: (workspace: SidebarWorkspaceEntry) => workspace.statusBucket,
-};
-
 function StatusGroupRows({
   group,
   collapsed,
+  workspacesExpanded,
+  onToggleWorkspacesExpanded,
   projectIconByProjectViewKey,
   shortcutIndex,
   showShortcutBadges,
@@ -406,6 +453,8 @@ function StatusGroupRows({
 }: {
   group: SidebarWorkspaceGroup;
   collapsed: boolean;
+  workspacesExpanded: boolean;
+  onToggleWorkspacesExpanded: (groupKey: string) => void;
   projectIconByProjectViewKey: ReadonlyMap<string, string | null>;
   shortcutIndex: Map<string, number>;
   showShortcutBadges: boolean;
@@ -417,10 +466,9 @@ function StatusGroupRows({
   topicFactsByWorkspaceKey?: ReadonlyMap<string, TopicWorkspaceFacts>;
 }) {
   const activeWorkspaceSelection = useActiveWorkspaceSelection();
-  const [workspacesExpanded, setWorkspacesExpanded] = useState(false);
   const toggleWorkspacesExpanded = useCallback(
-    () => setWorkspacesExpanded((current) => !current),
-    [],
+    () => onToggleWorkspacesExpanded(group.key),
+    [group.key, onToggleWorkspacesExpanded],
   );
   const {
     leadingItem: leadingWorkspace,
@@ -430,7 +478,7 @@ function StatusGroupRows({
     items: group.rows,
     selection: activeWorkspaceSelection,
     expanded: workspacesExpanded,
-    policy: STATUS_GROUP_VISIBILITY,
+    policy: STATUS_GROUP_VISIBILITY_POLICY,
   });
 
   function renderWorkspaceRow(workspace: SidebarWorkspaceEntry) {
@@ -705,10 +753,7 @@ function useTopicRowActions(
 
   const isTopic = Boolean(topicFacts?.isTopic);
   const isTopicCompleted = Boolean(topicFacts?.completedAt);
-  const pendingCount =
-    workspace.blockers?.filter(
-      ({ kind, decisionKind }) => kind === "permission" || decisionKind === "authorization",
-    ).length ?? 0;
+  const pendingCount = workspace.blockers?.filter(({ kind }) => kind === "permission").length ?? 0;
 
   return {
     onMarkCompleted: canOfferMarkTopicCompleted(workspace, topicFacts)
@@ -991,16 +1036,9 @@ function StatusWorkspaceRowInnerContent({
     <SidebarWorkspaceRowFrame
       workspace={workspace}
       isDragging={isDragging}
-      isLoading={isArchiving}
       isEditingTitle={isEditingTitle}
     >
-      {({
-        isHovered,
-        contextMenuOpen,
-        onContextMenuOpenChange,
-        onBlockerListOpenChange,
-        hoverHandlers,
-      }) => {
+      {({ isHovered, contextMenuOpen, onContextMenuOpenChange, hoverHandlers }) => {
         const showShortcut = showShortcutBadge && shortcutNumber !== null;
         const {
           trailingPresentation,
@@ -1113,14 +1151,6 @@ function StatusWorkspaceRowInnerContent({
               </SidebarWorkspaceRowContent>
               {feedback}
             </SidebarWorkspaceContextMenu>
-            {!isArchiving ? (
-              <SidebarWorkspaceLeadingAction
-                workspace={workspace}
-                indented={inStatusGroup}
-                active={!contextMenuOpen && !isDragging && !isEditingTitle}
-                onOpenChange={onBlockerListOpenChange}
-              />
-            ) : null}
           </View>
         );
       }}

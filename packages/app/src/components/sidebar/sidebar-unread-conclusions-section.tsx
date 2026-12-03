@@ -6,16 +6,24 @@ import { useStoreWithEqualityFn } from "zustand/traditional";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { queryClient } from "@/data/query-client";
 import { useSessionStore } from "@/stores/session-store";
+import { useSidebarViewStore } from "@/stores/sidebar-view-store";
 import { buildTopicAgentKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
+import { usePublishSidebarUnreadWorkspaces } from "./sidebar-actionable-workspaces";
 import {
   areSidebarAttentionItemsEqual,
   selectSidebarUnreadConclusions,
   sidebarAttentionKey,
   type SidebarAttentionItem,
+  type SidebarUnreadConclusionsOptions,
 } from "./sidebar-unread-conclusions";
 
-export function useSidebarUnreadConclusions(): SidebarAttentionItem[] {
+export function useSidebarUnreadConclusions(
+  options?: SidebarUnreadConclusionsOptions,
+): SidebarAttentionItem[] {
+  const storeShowBackground = useSidebarViewStore((state) => state.showBackground);
+  const showBackground = options?.showBackground ?? storeShowBackground;
+  const visibleWorkspaceKeys = options?.visibleWorkspaceKeys;
   const [revision, invalidate] = useReducer((value: number) => value + 1, 0);
   useEffect(
     () =>
@@ -33,19 +41,26 @@ export function useSidebarUnreadConclusions(): SidebarAttentionItem[] {
   );
   const select = useMemo(() => {
     void revision;
+    const selectOptions: SidebarUnreadConclusionsOptions = {
+      showBackground,
+      visibleWorkspaceKeys,
+    };
     return (state: ReturnType<typeof useSessionStore.getState>) =>
-      selectSidebarUnreadConclusions(state.sessions);
-  }, [revision]);
+      selectSidebarUnreadConclusions(state.sessions, selectOptions);
+  }, [revision, showBackground, visibleWorkspaceKeys]);
   return useStoreWithEqualityFn(useSessionStore, select, areSidebarAttentionItemsEqual);
 }
 
 export function SidebarUnreadConclusionsSection({
   onWorkspacePress,
+  visibleWorkspaceKeys,
 }: {
   onWorkspacePress?: () => void;
+  visibleWorkspaceKeys?: ReadonlySet<string>;
 }) {
   const { t } = useTranslation();
-  const unread = useSidebarUnreadConclusions();
+  const unread = useSidebarUnreadConclusions({ visibleWorkspaceKeys });
+  usePublishSidebarUnreadWorkspaces(unread);
   const openedTargets = useRef(new Set<string>());
   const total = unread.length;
   const open = useCallback(() => {

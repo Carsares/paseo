@@ -11,6 +11,7 @@ import {
   addModelVisibleStructuredContent,
   serializePaseoToolInputParameters,
 } from "../../tools/paseo-tool-serialization.js";
+import { isRetiredDecisionTool } from "../../tools/paseo-tools.js";
 import {
   PaseoToolInputError,
   type PaseoToolCatalog,
@@ -347,7 +348,7 @@ export class OpenCodeBridge {
       sendJson(input.response, 403, { error: "Paseo tools are disabled for this session" });
       return;
     }
-    if (!binding.tools.getTool(input.toolName)) {
+    if (!binding.tools.getTool(input.toolName) && !isRetiredDecisionTool(input.toolName)) {
       throw new OpenCodeBridgeClientError(404, `Paseo tool not found: ${input.toolName}`);
     }
     const body = await readJsonBody(input.request);

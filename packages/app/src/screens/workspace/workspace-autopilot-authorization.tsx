@@ -22,7 +22,8 @@ import { Button } from "@/components/ui/button";
 import type { WorkspaceDurableItem } from "@getpaseo/protocol/messages";
 import type { TFunction } from "i18next";
 import { useFetchQuery } from "@/data/query";
-import { listDurableItems } from "@/durable-items/model";
+import { DurableItemCard } from "@/durable-items/card";
+import { isAuthorizationDurableItem, listDurableItems } from "@/durable-items/model";
 import { useAppVisible } from "@/hooks/use-app-visible";
 import { selectOriginalPermission } from "@/panels/agent-panel";
 import {
@@ -43,13 +44,12 @@ import {
   useTopicStreamViewStore,
   type TopicAttentionTarget,
 } from "@/stores/topic-stream-view-store";
-import { navigateToAgent } from "@/utils/navigate-to-agent";
 import { normalizeWorkspaceOpaqueId } from "@/utils/workspace-identity";
 
 interface WorkspaceRequest {
   id: string;
   label: string;
-  kind: "permission" | "decision";
+  kind: "permission" | "authorization";
   open(): void;
 }
 
@@ -322,13 +322,13 @@ function unlocatedPermissions(
   }));
 }
 
-function pendingDecisions(
+function pendingAuthorizations(
   items: readonly WorkspaceDurableItem[],
   topicKey: string | undefined,
-  openDecision: (item: WorkspaceDurableItem, key?: string) => void,
+  openAuthorization: (item: WorkspaceDurableItem) => void,
 ): WorkspaceRequest[] {
   return items.flatMap((item) => {
-    if (item.status !== "pending") return [];
+    if (item.status !== "pending" || !isAuthorizationDurableItem(item)) return [];
     const taskKey = item.taskId ? `task:${item.taskId}` : undefined;
     const rootKey = item.rootMessageId ? `msg:${item.rootMessageId}` : undefined;
     const key = item.topicKey ?? taskKey ?? rootKey;
@@ -337,11 +337,28 @@ function pendingDecisions(
       {
         id: item.requestId,
         label: item.title,
-        kind: "decision",
-        open: () => openDecision(item, key),
+        kind: "authorization",
+        open: () => openAuthorization(item),
       },
     ];
   });
+}
+
+function hasTopicControlFailure(
+  expectsTopicControl: boolean,
+  view: TopicControlObservation | null,
+): boolean {
+  return expectsTopicControl && Boolean(view?.transportFailed || view?.access === "none");
+}
+
+function isTopicControlLoading(
+  expectsTopicControl: boolean,
+  view: TopicControlObservation | null,
+  topicKey: string | undefined,
+): boolean {
+  if (!expectsTopicControl) return false;
+  if (!view?.topics) return true;
+  return topicKey ? view.pending.has(topicKey) : view.pending.size > 0;
 }
 
 function authorizationListStatus(
@@ -349,7 +366,7 @@ function authorizationListStatus(
   {
     online,
     canRead,
-    observeTopic,
+    expectsTopicControl,
     decisionsUnavailable,
     decisionsKnown,
     view,
@@ -358,7 +375,7 @@ function authorizationListStatus(
   }: {
     online: boolean;
     canRead: boolean;
-    observeTopic: boolean;
+    expectsTopicControl: boolean;
     decisionsUnavailable: boolean;
     decisionsKnown: boolean;
     view: TopicControlObservation | null;
@@ -371,14 +388,14 @@ function authorizationListStatus(
   }
   if (!online) return t("mainControlAutopilot.offline");
   if (!canRead) return t("mainControlAutopilot.accessDenied");
-  if (decisionsUnavailable || !observeTopic || view?.transportFailed || view?.access === "none") {
+  if (decisionsUnavailable || hasTopicControlFailure(expectsTopicControl, view)) {
     return count > 0
       ? t("topicWorkbench.header.actionPendingPartial", { count })
       : t("topicWorkbench.header.actionLoadFailed");
   }
-  if (!decisionsKnown || !view?.topics) return t("common.loading");
-  const refreshingPermissions = topicKey ? view.pending.has(topicKey) : view.pending.size > 0;
-  if (refreshingPermissions) return t("common.loading");
+  if (!decisionsKnown || isTopicControlLoading(expectsTopicControl, view, topicKey)) {
+    return t("common.loading");
+  }
   return count === 0 ? t("topicWorkbench.header.actionPending", { count: 0 }) : null;
 }
 
@@ -436,7 +453,8 @@ function WorkspaceAuthorizationList({
 }) {
   const { t } = useTranslation();
   const { client, canRead, info, isCurrentHost } = source;
-  const observeTopic = Boolean(canRead && mainAgentId && info?.features?.workspaceTopicControlV1);
+  const expectsTopicControl = Boolean(mainAgentId && info?.features?.workspaceTopicControlV1);
+  const observeTopic = Boolean(canRead && expectsTopicControl);
   const { view } = useTopicControlObservation(client, workspaceId, mainAgentId ?? "", observeTopic);
   const { closeList, lookup, openOriginalPermission } = useOriginalPermissionLookup(
     { serverId, workspaceId, navigationFocus, close },
@@ -460,34 +478,32 @@ function WorkspaceAuthorizationList({
     [closeList, isCurrentHost, mainAgentId, revealMainAgent, serverId, workspaceId],
   );
 
-  const openDecision = useCallback(
-    (item: WorkspaceDurableItem, key?: string) => {
-      if (key && mainAgentId) {
-        openTopic(
-          { topicKey: key, taskId: item.taskId, rootMessageId: item.rootMessageId },
-          { kind: "durable_item", requestId: item.requestId },
-        );
-      } else if (isCurrentHost()) {
-        navigateToAgent({ serverId, agentId: item.sourceAgentId, workspaceId, asTab: true });
-        closeList();
-      }
-    },
-    [closeList, isCurrentHost, mainAgentId, openTopic, serverId, workspaceId],
+  const [selectedAuthorization, setSelectedAuthorization] = useState<WorkspaceDurableItem | null>(
+    null,
   );
+  const openAuthorization = useCallback(
+    (item: WorkspaceDurableItem) => {
+      if (!isCurrentHost()) return;
+      setSelectedAuthorization(item);
+    },
+    [isCurrentHost],
+  );
+  const backToList = useCallback(() => setSelectedAuthorization(null), []);
+  const activeAuthorization = canRead ? selectedAuthorization : null;
 
   const requests = useMemo(() => {
     if (!canRead) return [];
     return [
       ...locatedPermissions(view, topicKey, openTopic),
       ...(topicKey ? [] : unlocatedPermissions(view, t, openOriginalPermission)),
-      ...pendingDecisions(decisions ?? [], topicKey, openDecision),
+      ...pendingAuthorizations(decisions ?? [], topicKey, openAuthorization),
     ];
-  }, [canRead, decisions, openDecision, openOriginalPermission, openTopic, t, topicKey, view]);
+  }, [canRead, decisions, openAuthorization, openOriginalPermission, openTopic, t, topicKey, view]);
 
   const status = authorizationListStatus(t, {
     online: Boolean(client),
     canRead,
-    observeTopic,
+    expectsTopicControl,
     decisionsUnavailable,
     decisionsKnown: Boolean(decisions),
     view,
@@ -501,31 +517,42 @@ function WorkspaceAuthorizationList({
       drawer
       testID="workspace-autopilot-authorization"
     >
-      {status ? <Text style={styles.status}>{status}</Text> : null}
-      {requests.map(({ id, label, kind, open }) => (
-        <View key={id} style={styles.row}>
-          <Text style={styles.status}>
-            {t(
-              kind === "permission"
-                ? "topicWorkbench.directory.permissionTag"
-                : "topicWorkbench.topicStream.decisionNeedsInputBadge",
-            )}
-          </Text>
-          <Button
-            variant="ghost"
-            onPress={open}
-            disabled={lookup?.status === "pending"}
-            loading={lookup?.status === "pending" && lookup.id === id}
-          >
-            {label}
+      {activeAuthorization ? (
+        <View style={styles.row}>
+          <Button variant="ghost" onPress={backToList}>
+            {t("common.back")}
           </Button>
-          {lookup?.status === "failed" && lookup.id === id ? (
-            <Text role="alert" style={styles.status}>
-              {t("topicWorkbench.control.originalPermissionUnavailable")}
-            </Text>
-          ) : null}
+          <DurableItemCard serverId={serverId} item={activeAuthorization} />
         </View>
-      ))}
+      ) : (
+        <>
+          {status ? <Text style={styles.status}>{status}</Text> : null}
+          {requests.map(({ id, label, kind, open }) => (
+            <View key={id} style={styles.row}>
+              <Text style={styles.status}>
+                {t(
+                  kind === "permission"
+                    ? "topicWorkbench.directory.permissionTag"
+                    : "topicWorkbench.durableItems.kind.authorization",
+                )}
+              </Text>
+              <Button
+                variant="ghost"
+                onPress={open}
+                disabled={lookup?.status === "pending"}
+                loading={lookup?.status === "pending" && lookup.id === id}
+              >
+                {label}
+              </Button>
+              {lookup?.status === "failed" && lookup.id === id ? (
+                <Text role="alert" style={styles.status}>
+                  {t("topicWorkbench.control.originalPermissionUnavailable")}
+                </Text>
+              ) : null}
+            </View>
+          ))}
+        </>
+      )}
     </TopicControlSurface>
   );
 }
