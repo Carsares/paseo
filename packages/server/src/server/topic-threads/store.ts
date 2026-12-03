@@ -14,6 +14,7 @@ import {
   type TopicMessageAttributionMode,
   type TopicThreadEntry,
 } from "@getpaseo/protocol/messages";
+import { resolveReportKind } from "../agent/agent-messages/report-kind.js";
 import { z } from "zod";
 import { normalizePathForIdentity } from "../../utils/path.js";
 import { writeJsonFileAtomic } from "../atomic-file.js";
@@ -37,6 +38,10 @@ type Followup = Pick<
   Pick<TopicThreadEntry, "origin" | "durableItemRequestId" | "decision"> & {
     sourceMessageId: string;
   };
+type TopicReportMetadata = Pick<
+  TopicThreadEntry,
+  "reportKind" | "reportCreatedAt" | "reportLastActiveAt" | "sourceServerId" | "reportCorrelationId"
+>;
 export type TopicReportInput = Pick<
   TopicThreadEntry,
   | "workspaceId"
@@ -48,6 +53,7 @@ export type TopicReportInput = Pick<
   | "authorTitle"
   | "blockerCategory"
 > &
+  TopicReportMetadata &
   Required<Pick<TopicThreadEntry, "authorAgentId" | "sourceMessageId" | "reportStatus">> & {
     routedAgentId?: string;
   };
@@ -78,6 +84,7 @@ interface EntryWrite {
 }
 
 type CompletedEntryInput = Followup &
+  TopicReportMetadata &
   Pick<
     TopicThreadEntry,
     "role" | "reportStatus" | "blockerCategory" | "authorAgentId" | "authorTitle"
@@ -318,6 +325,7 @@ function publicEntry({
   retryAttachments: _retryAttachments,
   ...entry
 }: StoredEntry): TopicThreadEntry {
+  if (entry.origin === "subagent_report") entry.reportKind = resolveReportKind(entry);
   return entry;
 }
 
@@ -688,6 +696,7 @@ export class TopicThreadStore {
         routedAgentId: input.routedAgentId ?? input.authorAgentId,
         role: "agent_reply",
         origin: "subagent_report",
+        reportKind: resolveReportKind(input),
       },
       assertCurrent,
       taskRedlineProof,

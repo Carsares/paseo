@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
+import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
 import {
   type CollapsedProjectsState,
   mergePersistedCollapsedProjects,
+  PersistedCollapsedProjectsSchema,
   serializeCollapsedProjects,
   setProjectCollapsed,
   togglePinnedCollapsed,
   toggleProjectCollapsed,
-  toggleUnreadConclusionsCollapsed,
   toggleWorkspaceGroupCollapsed,
 } from "@/stores/sidebar-collapsed-sections-store/state";
 
@@ -15,7 +16,6 @@ function emptyState(): CollapsedProjectsState {
     collapsedProjectKeys: new Set(),
     collapsedWorkspaceGroupKeys: new Set(),
     collapsedPinned: false,
-    collapsedUnreadConclusions: false,
   };
 }
 
@@ -37,14 +37,12 @@ describe("sidebar collapsed projects transitions", () => {
       collapsedProjectKeys: new Set(["project-a", "project-b"]),
       collapsedWorkspaceGroupKeys: new Set(["running"]),
       collapsedPinned: true,
-      collapsedUnreadConclusions: true,
     };
 
     expect(serializeCollapsedProjects(state)).toEqual({
       collapsedProjectKeys: ["project-a", "project-b"],
       collapsedWorkspaceGroupKeys: ["running"],
       collapsedPinned: true,
-      collapsedUnreadConclusions: true,
     });
   });
 
@@ -56,20 +54,46 @@ describe("sidebar collapsed projects transitions", () => {
     expect(restored.collapsedPinned).toBe(true);
   });
 
-  it("toggles and restores the unread conclusions collapse flag, defaulting to expanded", () => {
-    expect(emptyState().collapsedUnreadConclusions).toBe(false);
-    const toggled = toggleUnreadConclusionsCollapsed(emptyState());
-    expect(toggled.collapsedUnreadConclusions).toBe(true);
+  it("tolerates retired unknown keys in persisted preferences while keeping valid collapse state readable", async () => {
+    const rawState = {
+      collapsedProjectKeys: ["project-a"],
+      collapsedWorkspaceGroupKeys: ["failed"],
+      collapsedPinned: true,
+      collapsedUnreadConclusions: true,
+      futureUnknownFlag: "ignored",
+    };
 
-    const restored = mergePersistedCollapsedProjects(
-      { collapsedUnreadConclusions: true },
-      emptyState(),
+    const restored = mergePersistedCollapsedProjects(rawState, emptyState());
+    expect(Array.from(restored.collapsedProjectKeys)).toEqual(["project-a"]);
+    expect(Array.from(restored.collapsedWorkspaceGroupKeys)).toEqual(["failed"]);
+    expect(restored.collapsedPinned).toBe(true);
+
+    const backingMap = new Map<string, string>([
+      ["sidebar-collapsed-sections", JSON.stringify({ state: rawState, version: 0 })],
+    ]);
+    const persistStorage = createValidatedPersistStorage(
+      {
+        getItem: (key) => backingMap.get(key) ?? null,
+        setItem: (key, value) => void backingMap.set(key, value),
+        removeItem: (key) => void backingMap.delete(key),
+      },
+      PersistedCollapsedProjectsSchema,
     );
-    expect(restored.collapsedUnreadConclusions).toBe(true);
+    const loaded = await persistStorage.getItem("sidebar-collapsed-sections");
+    expect(loaded).toEqual({
+      state: {
+        collapsedProjectKeys: ["project-a"],
+        collapsedWorkspaceGroupKeys: ["failed"],
+        collapsedPinned: true,
+      },
+      version: 0,
+    });
+    expect(backingMap.has("sidebar-collapsed-sections")).toBe(true);
 
-    // Data persisted before the section existed keeps it expanded.
-    const legacy = mergePersistedCollapsedProjects({ collapsedPinned: true }, emptyState());
-    expect(legacy.collapsedUnreadConclusions).toBe(false);
+    const onlyUnknown = emptyState();
+    expect(mergePersistedCollapsedProjects({ collapsedUnreadConclusions: true }, onlyUnknown)).toBe(
+      onlyUnknown,
+    );
   });
 
   it("rejects the complete value when a persisted project key is invalid", () => {

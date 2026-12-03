@@ -83,7 +83,7 @@ const REVIEW_ROUND_LIMIT =
   "Cap the review or review-and-fix stage at two rounds total. Never start a third round. After round two, stop immediately and report any unresolved issues to Main Control.";
 
 const BLOCKED_REPORT_GUIDANCE =
-  'Use report_to_parent with status "blocked" when work cannot continue. Set blockerCategory to "technical" for an implementation or execution blocker, "clarification" for a missing requirement or decision, or "redline" when a safety rule or authorization boundary requires stopping. Include the blocker and the action or decision needed in the summary.';
+  'Use report_to_parent with status "blocked" when work cannot continue. It is classified as a confirmation. Set blockerCategory to "technical" for an implementation or execution blocker, "clarification" for a missing requirement or decision, or "redline" when a safety rule or authorization boundary requires stopping. Include the blocker and the action or decision needed in the summary.';
 
 const MANDATORY_CHECKS = [
   "UI changes must meet the header and sidebar budgets in docs/design.md. The workspace header allows at most two rows and 72px on desktop and at most one row by default on phones. Allow zero net new persistent horizontal bars and no persistent middle sidebar. Each new header or sidebar control needs a named existing entry point that it replaces or uses.",

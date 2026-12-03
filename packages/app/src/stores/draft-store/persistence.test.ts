@@ -6,6 +6,7 @@ import {
   type PersistenceScheduler,
 } from "./persistence";
 import { createQuoteAwareDraftStorage } from "./quote-persistence";
+import { migratePersistedState } from "./migration";
 
 const key = "paseo-drafts";
 const quotesKey = "paseo-drafts-quotes";
@@ -44,6 +45,27 @@ function quoteStorageFixture() {
 }
 
 describe("draft quote persistence", () => {
+  it("reloads a report quote alongside legacy quotes and other attachments", async () => {
+    const { backing, storage } = quoteStorageFixture();
+    const report = { ...quote, id: "report-quote", reportId: "stream:report-a" };
+    const input = { ...storedDraft.input, attachments: [quote, file, report] };
+    const value = {
+      ...snapshot,
+      state: {
+        ...snapshot.state,
+        drafts: { ...snapshot.state.drafts, selected: { ...storedDraft, input } },
+      },
+    };
+    await storage.setItem(key, value);
+    const reloaded = await createQuoteAwareDraftStorage(backing).getItem(key);
+    expect(reloaded).toEqual(value);
+    const migrated = await migratePersistedState(reloaded?.state, {
+      nowMs: draft.updatedAt,
+      migrateLegacyImages: async () => [],
+    });
+    expect(migrated.drafts.selected?.input).toEqual(input);
+    expect(JSON.parse(backing.getItem(key)!)).toEqual(baseSnapshot);
+  });
   it("keeps the original storage key in the old shape and restores attachment order in both drafts", async () => {
     const { backing, storage } = quoteStorageFixture();
     await storage.setItem(key, snapshot);

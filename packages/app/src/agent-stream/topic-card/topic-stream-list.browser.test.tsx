@@ -40,6 +40,12 @@ import {
   workspaceTopicEntriesQueryKey,
 } from "@/topic-threads/queries";
 import type { StreamItem } from "@/types/stream";
+import {
+  buildCanonicalSubagentReportId,
+  buildSubagentReportScopeKey,
+  useSubagentReportsStore,
+} from "../subagent-reports";
+import { registerPendingTopicReportHighlight } from "../subagent-reports/use-subagent-reports-controller";
 import { resolveReplyComposerDraftKey } from "./submit-topic-reply";
 import { TopicStreamList } from "./topic-stream-list";
 
@@ -280,6 +286,7 @@ function setup(
     workspaceTopicControlV1?: true;
     workspaceTopicThreads?: true;
     workspaceTodos?: true;
+    subagentReportKinds?: true;
   },
   tasks: WorkspaceTaskSummary[] = [task],
 ) {
@@ -727,7 +734,14 @@ it("locates the exact read-only approval without exposing write actions", async 
     reportCoverage: { revision: 1, required: 0, received: 0, reports: [] },
     acceptance: { state: "not_requested" },
     inputs: [],
-    permissions: [permission("first-approval"), permission("target-approval")],
+    permissions: [
+      permission("first-approval"),
+      permission("mid-approval-1"),
+      permission("mid-approval-2"),
+      permission("mid-approval-3"),
+      permission("mid-approval-4"),
+      permission("target-approval"),
+    ],
     milestones: [],
   };
   vi.spyOn(client, "listWorkspaceTopicControl").mockResolvedValue({
@@ -1307,4 +1321,932 @@ it("provides 44-pixel hit areas for loading history and locating a pending reque
   await expect
     .poll(() => useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[mainKey])
     .toBeNull();
+});
+
+it("cleans up missing reply jumps, cancels on wheel/blur, and honors consecutive/same-report requestId order", async () => {
+  await page.viewport(1280, 720);
+  setListViewport(340);
+  useSubagentReportsStore.getState().resetAll();
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
+  try {
+    const client = setup({ workspaceTopicThreads: true, subagentReportKinds: true }, [task]);
+    const scopeKey = buildSubagentReportScopeKey({ serverId, workspaceId, mainAgentId });
+    const entriesKey = workspaceTopicEntriesQueryKey(serverId, workspaceId, mainAgentId);
+    const fillerParagraph = `${"Long filler section for scroll distance. ".repeat(14)}\n\n`;
+    const entryA: TopicThreadEntry = {
+      entryId: "rep-entry-a",
+      workspaceId,
+      mainAgentId,
+      topicKey,
+      taskId: task.taskId,
+      rootMessageId: task.rootMessageId,
+      seq: 1,
+      role: "agent_reply",
+      origin: "subagent_report",
+      routedAgentId: mainAgentId,
+      reportKind: "confirmation",
+      authorAgentId: "sub-a",
+      sourceServerId: serverId,
+      authorTitle: "Worker A",
+      sourceMessageId: "src-msg-a",
+      reportCreatedAt: createdAt,
+      reportLastActiveAt: "2026-11-28T00:05:00.000Z",
+      text: `Report A heading\n\n${fillerParagraph.repeat(5)}Report A tail`,
+      status: "completed",
+      createdAt,
+      updatedAt: "2026-11-28T00:05:00.000Z",
+    };
+    const entryB: TopicThreadEntry = {
+      entryId: "rep-entry-b",
+      workspaceId,
+      mainAgentId,
+      topicKey,
+      taskId: task.taskId,
+      rootMessageId: task.rootMessageId,
+      seq: 2,
+      role: "agent_reply",
+      origin: "subagent_report",
+      routedAgentId: mainAgentId,
+      reportKind: "confirmation",
+      authorAgentId: "sub-b",
+      sourceServerId: serverId,
+      authorTitle: "Worker B",
+      sourceMessageId: "src-msg-b",
+      reportCreatedAt: createdAt,
+      reportLastActiveAt: "2026-11-28T00:06:00.000Z",
+      text: `Report B heading\n\n${fillerParagraph.repeat(5)}Report B tail`,
+      status: "completed",
+      createdAt,
+      updatedAt: "2026-11-28T00:06:00.000Z",
+    };
+    queryClient.setQueryData(entriesKey, [entryA, entryB]);
+    queryClient.setQueryData(workspaceTopicAnchorsQueryKey(serverId, workspaceId, mainAgentId), []);
+    vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+      requestId: "list-entries-p1",
+      workspaceId,
+      entries: [entryA, entryB],
+      error: null,
+    });
+    act(() => applyHistoryState("none"));
+    await paint();
+
+    const reportIdA = buildCanonicalSubagentReportId({
+      threadEntryId: entryA.entryId,
+    })!;
+    const reportIdB = buildCanonicalSubagentReportId({
+      threadEntryId: entryB.entryId,
+    })!;
+
+    // 1. Missing exact reply row: must clean up BOTH pendingScroll and pendingHighlight without highlighting!
+    await act(async () => {
+      const missingReqId = useTopicStreamViewStore
+        .getState()
+        .requestScrollToTopic(mainKey, topicKey, true, {
+          workspaceId,
+          taskId: task.taskId,
+          rootMessageId: task.rootMessageId,
+          attention: { kind: "reply", itemId: "thread:missing-reply-id" },
+        });
+      registerPendingTopicReportHighlight(scopeKey, missingReqId, {
+        reportId: "thread:missing-reply-id",
+        threadEntryId: "missing-reply-id",
+      });
+    });
+    await expect
+      .poll(() => useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[mainKey])
+      .toBeNull();
+    expect(useSubagentReportsStore.getState().pendingHighlightByScope[scopeKey]).toBeNull();
+    expect(container.querySelector('[data-subagent-report-highlighted="true"]')).toBeNull();
+
+    // 2. User wheel interruption mid-scroll: cancels settle & cleans up pendingHighlight without highlighting.
+    const scroller = page.getByTestId("topic-detail").element() as HTMLElement;
+    const origScrollTo = scroller.scrollTo.bind(scroller);
+    let blockScroll = true;
+    vi.spyOn(scroller, "scrollTo").mockImplementation(
+      (...args: Parameters<HTMLElement["scrollTo"]>) => {
+        if (blockScroll) return;
+        return origScrollTo(...args);
+      },
+    );
+    scroller.scrollTop = 0;
+    await act(async () => {
+      const reqId = useTopicStreamViewStore
+        .getState()
+        .requestScrollToTopic(mainKey, topicKey, true, {
+          workspaceId,
+          taskId: task.taskId,
+          rootMessageId: task.rootMessageId,
+          attention: { kind: "reply", itemId: `thread:${entryB.entryId}` },
+        });
+      registerPendingTopicReportHighlight(scopeKey, reqId, {
+        reportId: reportIdB,
+        threadEntryId: entryB.entryId,
+        sourceMessageId: entryB.sourceMessageId,
+      });
+    });
+    // Pending scroll stays active while animation has not settled!
+    expect(useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[mainKey]).not.toBeNull();
+    expect(container.querySelector('[data-subagent-report-highlighted="true"]')).toBeNull();
+    // User scrolls via wheel -> immediately cancels and cleans up!
+    await act(async () => {
+      scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true }));
+    });
+    await expect
+      .poll(() => useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[mainKey])
+      .toBeNull();
+    expect(useSubagentReportsStore.getState().pendingHighlightByScope[scopeKey]).toBeNull();
+    expect(container.querySelector('[data-subagent-report-highlighted="true"]')).toBeNull();
+
+    // 3. Window blur cancellation mid-scroll: cleans up and never highlights on refocus!
+    await act(async () => {
+      const reqId = useTopicStreamViewStore
+        .getState()
+        .requestScrollToTopic(mainKey, topicKey, true, {
+          workspaceId,
+          taskId: task.taskId,
+          rootMessageId: task.rootMessageId,
+          attention: { kind: "reply", itemId: `thread:${entryB.entryId}` },
+        });
+      registerPendingTopicReportHighlight(scopeKey, reqId, {
+        reportId: reportIdB,
+        threadEntryId: entryB.entryId,
+        sourceMessageId: entryB.sourceMessageId,
+      });
+    });
+    await act(async () => {
+      hasFocusSpy.mockReturnValue(false);
+      window.dispatchEvent(new Event("blur"));
+    });
+    await expect
+      .poll(() => useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[mainKey])
+      .toBeNull();
+    expect(useSubagentReportsStore.getState().pendingHighlightByScope[scopeKey]).toBeNull();
+    await act(async () => {
+      hasFocusSpy.mockReturnValue(true);
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(container.querySelector('[data-subagent-report-highlighted="true"]')).toBeNull();
+
+    // 4. Consecutive requests (A -> B) + rapid re-jump to already-visible B: only final target settles & highlights!
+    blockScroll = false;
+    await act(async () => {
+      const reqA = useTopicStreamViewStore
+        .getState()
+        .requestScrollToTopic(mainKey, topicKey, true, {
+          workspaceId,
+          taskId: task.taskId,
+          rootMessageId: task.rootMessageId,
+          attention: { kind: "reply", itemId: `thread:${entryA.entryId}` },
+        });
+      registerPendingTopicReportHighlight(scopeKey, reqA, {
+        reportId: reportIdA,
+        threadEntryId: entryA.entryId,
+        sourceMessageId: entryA.sourceMessageId,
+      });
+      const reqB = useTopicStreamViewStore
+        .getState()
+        .requestScrollToTopic(mainKey, topicKey, true, {
+          workspaceId,
+          taskId: task.taskId,
+          rootMessageId: task.rootMessageId,
+          attention: { kind: "reply", itemId: `thread:${entryB.entryId}` },
+        });
+      registerPendingTopicReportHighlight(scopeKey, reqB, {
+        reportId: reportIdB,
+        threadEntryId: entryB.entryId,
+        sourceMessageId: entryB.sourceMessageId,
+      });
+    });
+    await expect
+      .poll(() => useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[mainKey])
+      .toBeNull();
+    const replyB = page.getByTestId(`topic-reply-thread-${entryB.entryId}`);
+    await expect.element(replyB).toBeInViewport();
+    await expect
+      .poll(() => replyB.element().closest('[data-subagent-report-highlighted="true"]'))
+      .not.toBeNull();
+    const replyA = page.getByTestId(`topic-reply-thread-${entryA.entryId}`);
+    expect(replyA.element().closest('[data-subagent-report-highlighted="true"]')).toBeNull();
+
+    // Rapid same-report re-jump while B is already visible in viewport settles cleanly and stays highlighted.
+    await act(async () => {
+      const reqB2 = useTopicStreamViewStore
+        .getState()
+        .requestScrollToTopic(mainKey, topicKey, true, {
+          workspaceId,
+          taskId: task.taskId,
+          rootMessageId: task.rootMessageId,
+          attention: { kind: "reply", itemId: `thread:${entryB.entryId}` },
+        });
+      registerPendingTopicReportHighlight(scopeKey, reqB2, {
+        reportId: reportIdB,
+        threadEntryId: entryB.entryId,
+        sourceMessageId: entryB.sourceMessageId,
+      });
+    });
+    await expect
+      .poll(() => useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[mainKey])
+      .toBeNull();
+    expect(replyB.element().closest('[data-subagent-report-highlighted="true"]')).not.toBeNull();
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
+    useSubagentReportsStore.getState().resetAll();
+  }
+});
+
+it("uses real directory entry for same-sourceMessageId reports, bounds control-expected missing rows, and preserves plain topic jumps across blur", async () => {
+  await page.viewport(1280, 720);
+  setListViewport(340);
+  useSubagentReportsStore.getState().resetAll();
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
+  try {
+    const client = setup(
+      { workspaceTopicThreads: true, workspaceTopicControlV1: true, subagentReportKinds: true },
+      [task],
+    );
+    const scopeKey = buildSubagentReportScopeKey({ serverId, workspaceId, mainAgentId });
+    const entriesKey = workspaceTopicEntriesQueryKey(serverId, workspaceId, mainAgentId);
+    const fillerParagraph = `${"Long paragraph for real scroll separation. ".repeat(14)}\n\n`;
+    const sharedSourceMessageId = "shared-dup-source-msg";
+    const missingSourceMessageId = JSON.stringify([serverId, "sub-missing", "ghost-report"]);
+
+    const entryDupA: TopicThreadEntry = {
+      entryId: "dup-entry-a",
+      workspaceId,
+      mainAgentId,
+      topicKey,
+      taskId: task.taskId,
+      rootMessageId: task.rootMessageId,
+      seq: 1,
+      role: "agent_reply",
+      origin: "subagent_report",
+      routedAgentId: mainAgentId,
+      reportKind: "confirmation",
+      authorAgentId: "sub-a",
+      sourceServerId: serverId,
+      authorTitle: "Worker Alpha",
+      sourceMessageId: sharedSourceMessageId,
+      reportCreatedAt: createdAt,
+      reportLastActiveAt: "2026-11-28T00:05:00.000Z",
+      text: `Alpha duplicate-id report\n\n${fillerParagraph.repeat(5)}Alpha tail`,
+      status: "completed",
+      createdAt,
+      updatedAt: "2026-11-28T00:05:00.000Z",
+    };
+    const entryDupB: TopicThreadEntry = {
+      entryId: "dup-entry-b",
+      workspaceId,
+      mainAgentId,
+      topicKey,
+      taskId: task.taskId,
+      rootMessageId: task.rootMessageId,
+      seq: 2,
+      role: "agent_reply",
+      origin: "subagent_report",
+      routedAgentId: mainAgentId,
+      reportKind: "confirmation",
+      authorAgentId: "sub-b",
+      sourceServerId: serverId,
+      authorTitle: "Worker Beta",
+      sourceMessageId: sharedSourceMessageId,
+      reportCreatedAt: createdAt,
+      reportLastActiveAt: "2026-11-28T00:06:00.000Z",
+      text: `Beta duplicate-id report\n\n${fillerParagraph.repeat(5)}Beta tail`,
+      status: "completed",
+      createdAt,
+      updatedAt: "2026-11-28T00:06:00.000Z",
+    };
+
+    const scope = { workspaceId, mainAgentId };
+    const address = { ...scope, subscriptionId: "dup-control", snapshotEpoch: "dup-epoch" };
+    vi.spyOn(client, "subscribeWorkspaceTopicControl").mockReturnValue({
+      subscriptionId: address.subscriptionId,
+      ready: new Promise<never>(() => {}),
+      subscribe(listener) {
+        listener.snapshot({
+          ...address,
+          active: true,
+          status: "ok",
+          revision: 1,
+          access: "read_only",
+        });
+        return () => {};
+      },
+      release: async () => {},
+    });
+    const control: TopicControlView = {
+      scope: { ...scope, topicKey, taskId: task.taskId, rootMessageId: task.rootMessageId },
+      revision: 1,
+      delegations: [],
+      reportCoverage: {
+        revision: 1,
+        required: 3,
+        received: 3,
+        reports: [
+          {
+            delegationId: "del-a",
+            state: "received",
+            recipient: { targetAgentId: "sub-a", targetServerId: serverId },
+            sourceMessageId: sharedSourceMessageId,
+          },
+          {
+            delegationId: "del-b",
+            state: "received",
+            recipient: { targetAgentId: "sub-b", targetServerId: serverId },
+            sourceMessageId: sharedSourceMessageId,
+          },
+          {
+            delegationId: "del-ghost",
+            state: "received",
+            recipient: { targetAgentId: "sub-missing", targetServerId: serverId },
+            sourceMessageId: missingSourceMessageId,
+          },
+        ],
+      },
+      acceptance: { state: "not_requested" },
+      inputs: [],
+      permissions: [],
+      milestones: [],
+    };
+    vi.spyOn(client, "listWorkspaceTopicControl").mockResolvedValue({
+      requestId: "list-dup-control",
+      result: {
+        status: "ok",
+        snapshot: {
+          ...scope,
+          snapshotEpoch: address.snapshotEpoch,
+          revision: 1,
+          topics: [control],
+          nextCursor: null,
+        },
+      },
+    });
+
+    queryClient.setQueryData(entriesKey, [entryDupA, entryDupB]);
+    queryClient.setQueryData(workspaceTopicAnchorsQueryKey(serverId, workspaceId, mainAgentId), []);
+    vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+      requestId: "list-dup-entries",
+      workspaceId,
+      entries: [entryDupA, entryDupB],
+      error: null,
+    });
+
+    const reportIdA = buildCanonicalSubagentReportId({
+      threadEntryId: entryDupA.entryId,
+    })!;
+    const reportIdB = buildCanonicalSubagentReportId({
+      threadEntryId: entryDupB.entryId,
+    })!;
+
+    // 1. Plain topic jump (no attention) requested while window is blurred MUST NOT be discarded by blur,
+    //    and still opens the topic detail & clears once active.
+    await act(async () => {
+      hasFocusSpy.mockReturnValue(false);
+      window.dispatchEvent(new Event("blur"));
+      useTopicStreamViewStore.getState().requestScrollToTopic(mainKey, topicKey, true, {
+        workspaceId,
+        taskId: task.taskId,
+        rootMessageId: task.rootMessageId,
+      });
+    });
+    await paint();
+    await expect.element(page.getByTestId("topic-detail")).toBeVisible();
+    await expect
+      .poll(() => useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[mainKey])
+      .toBeNull();
+
+    // Restore focus so real directory rail interactions work normally.
+    await act(async () => {
+      hasFocusSpy.mockReturnValue(true);
+      window.dispatchEvent(new Event("focus"));
+    });
+
+    // 2. Real directory clicks (via on-demand drawer, zero persistent rail) for TWO reports sharing
+    //    the EXACT same sourceMessageId: clicking Report A highlights ONLY dup-entry-a; clicking Report B highlights ONLY dup-entry-b!
+    expect(document.body.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    const jumpBtnASelector = `[data-testid="${CSS.escape(`subagent-report-jump-${reportIdA}`)}"]`;
+    const jumpBtnBSelector = `[data-testid="${CSS.escape(`subagent-report-jump-${reportIdB}`)}"]`;
+    await act(async () => {
+      useSubagentReportsStore.getState().setDrawerOpen(scopeKey, true);
+    });
+    await expect.poll(() => document.body.querySelector(jumpBtnASelector)).not.toBeNull();
+    await expect.poll(() => document.body.querySelector(jumpBtnBSelector)).not.toBeNull();
+
+    await act(async () => {
+      (document.body.querySelector(jumpBtnASelector) as HTMLElement).click();
+    });
+    const replyA = page.getByTestId(`topic-reply-thread-${entryDupA.entryId}`);
+    const replyB = page.getByTestId(`topic-reply-thread-${entryDupB.entryId}`);
+    await expect.element(replyA).toBeInViewport();
+    await expect
+      .poll(() => replyA.element().closest('[data-subagent-report-highlighted="true"]'))
+      .not.toBeNull();
+    expect(replyB.element().closest('[data-subagent-report-highlighted="true"]')).toBeNull();
+
+    await act(async () => {
+      useSubagentReportsStore.getState().setDrawerOpen(scopeKey, true);
+    });
+    await expect.poll(() => document.body.querySelector(jumpBtnBSelector)).not.toBeNull();
+    await act(async () => {
+      (document.body.querySelector(jumpBtnBSelector) as HTMLElement).click();
+    });
+    await expect.element(replyB).toBeInViewport();
+    await expect
+      .poll(() => replyB.element().closest('[data-subagent-report-highlighted="true"]'))
+      .not.toBeNull();
+    expect(replyA.element().closest('[data-subagent-report-highlighted="true"]')).toBeNull();
+
+    // 3. Control plane still lists ghost-report in reportCoverage.reports, while exact reply row NEVER arrives:
+    //    MUST bounded-wait and cancel/clean up both pendingScroll and pendingHighlight without hanging!
+    await act(async () => {
+      const ghostReqId = useTopicStreamViewStore
+        .getState()
+        .requestScrollToTopic(mainKey, topicKey, true, {
+          workspaceId,
+          taskId: task.taskId,
+          rootMessageId: task.rootMessageId,
+          attention: { kind: "reply", itemId: missingSourceMessageId },
+        });
+      registerPendingTopicReportHighlight(scopeKey, ghostReqId, {
+        reportId: buildCanonicalSubagentReportId({
+          threadEntryId: "ghost-entry",
+        })!,
+        sourceServerId: serverId,
+        sourceAgentId: "sub-missing",
+        sourceMessageId: "ghost-report",
+      });
+    });
+    await expect
+      .poll(() => useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[mainKey], {
+        timeout: 2000,
+      })
+      .toBeNull();
+    expect(useSubagentReportsStore.getState().pendingHighlightByScope[scopeKey]).toBeNull();
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
+    useSubagentReportsStore.getState().resetAll();
+  }
+});
+
+it("isolates same-full-source independent reports, consumes unique historical alias highlights, rejects ambiguous aliases, and terminates missing-row pagination cleanly", async () => {
+  await page.viewport(1280, 760);
+  setListViewport(380);
+  const client = setup({
+    workspaceTopicThreads: true,
+    subagentReportKinds: true,
+  });
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  const scopeKey = buildSubagentReportScopeKey({
+    serverId,
+    workspaceId,
+    mainAgentId,
+  });
+  try {
+    useSubagentReportsStore.getState().resetAll();
+    const entriesKey = workspaceTopicEntriesQueryKey(serverId, workspaceId, mainAgentId);
+    const fillerParagraph = "Long report filler paragraph to separate same-full-source rows.\n\n";
+    const sameSourceMessageId = "same-full-msg-1";
+    const uniqueAliasMessageId = "unique-alias-msg-1";
+
+    const entrySame1: TopicThreadEntry = {
+      entryId: "same-full-entry-1",
+      workspaceId,
+      mainAgentId,
+      topicKey,
+      taskId: task.taskId,
+      rootMessageId: task.rootMessageId,
+      seq: 1,
+      role: "agent_reply",
+      origin: "subagent_report",
+      routedAgentId: mainAgentId,
+      reportKind: "confirmation",
+      authorAgentId: "sub-same",
+      sourceServerId: serverId,
+      authorTitle: "Worker Same",
+      sourceMessageId: sameSourceMessageId,
+      reportCreatedAt: createdAt,
+      reportLastActiveAt: "2026-11-28T00:05:00.000Z",
+      text: `First same-full-source report\n\n${fillerParagraph.repeat(5)}First tail`,
+      status: "completed",
+      createdAt,
+      updatedAt: "2026-11-28T00:05:00.000Z",
+    };
+    const entrySame2: TopicThreadEntry = {
+      entryId: "same-full-entry-2",
+      workspaceId,
+      mainAgentId,
+      topicKey,
+      taskId: task.taskId,
+      rootMessageId: task.rootMessageId,
+      seq: 2,
+      role: "agent_reply",
+      origin: "subagent_report",
+      routedAgentId: mainAgentId,
+      reportKind: "confirmation",
+      authorAgentId: "sub-same",
+      sourceServerId: serverId,
+      authorTitle: "Worker Same",
+      sourceMessageId: sameSourceMessageId,
+      reportCreatedAt: createdAt,
+      reportLastActiveAt: "2026-11-28T00:06:00.000Z",
+      text: `Second same-full-source report\n\n${fillerParagraph.repeat(5)}Second tail`,
+      status: "completed",
+      createdAt,
+      updatedAt: "2026-11-28T00:06:00.000Z",
+    };
+    const entryAlias: TopicThreadEntry = {
+      entryId: "unique-alias-entry",
+      workspaceId,
+      mainAgentId,
+      topicKey,
+      taskId: task.taskId,
+      rootMessageId: task.rootMessageId,
+      seq: 3,
+      role: "agent_reply",
+      origin: "subagent_report",
+      routedAgentId: mainAgentId,
+      reportKind: "confirmation",
+      authorAgentId: "sub-unique",
+      sourceServerId: serverId,
+      authorTitle: "Worker Unique",
+      sourceMessageId: uniqueAliasMessageId,
+      reportCreatedAt: createdAt,
+      reportLastActiveAt: "2026-11-28T00:07:00.000Z",
+      text: `Unique alias report\n\n${fillerParagraph.repeat(5)}Unique tail`,
+      status: "completed",
+      createdAt,
+      updatedAt: "2026-11-28T00:07:00.000Z",
+    };
+
+    queryClient.setQueryData(entriesKey, [entrySame1, entrySame2, entryAlias]);
+    queryClient.setQueryData(workspaceTopicAnchorsQueryKey(serverId, workspaceId, mainAgentId), []);
+    vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+      requestId: "list-same-full-entries",
+      workspaceId,
+      entries: [entrySame1, entrySame2, entryAlias],
+      error: null,
+    });
+
+    await paint();
+    await page.getByTestId(`topic-overview-row-${topicKey}`).click();
+    await expect.element(page.getByTestId("topic-detail")).toBeVisible();
+
+    expect(document.body.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    const sameBtn1Selector = `[data-testid="${CSS.escape("subagent-report-jump-thread:same-full-entry-1")}"]`;
+    const sameBtn2Selector = `[data-testid="${CSS.escape("subagent-report-jump-thread:same-full-entry-2")}"]`;
+    const sameAccent1Selector = `[data-testid="${CSS.escape("subagent-report-accent-thread:same-full-entry-1")}"]`;
+    const sameAccent2Selector = `[data-testid="${CSS.escape("subagent-report-accent-thread:same-full-entry-2")}"]`;
+    await act(async () => {
+      useSubagentReportsStore.getState().setDrawerOpen(scopeKey, true);
+    });
+    await expect.poll(() => document.body.querySelector(sameBtn1Selector)).not.toBeNull();
+    await expect.poll(() => document.body.querySelector(sameBtn2Selector)).not.toBeNull();
+
+    // 1. Clicking Report 1 clears ONLY Report 1's warning and highlights ONLY same-full-entry-1.
+    await act(async () => {
+      (document.body.querySelector(sameBtn1Selector) as HTMLElement).click();
+    });
+    expect(
+      useSubagentReportsStore.getState().readReportIdsByScope[scopeKey]?.[
+        "thread:same-full-entry-1"
+      ],
+    ).toBe(true);
+    expect(
+      useSubagentReportsStore.getState().readReportIdsByScope[scopeKey]?.[
+        "thread:same-full-entry-2"
+      ],
+    ).toBeUndefined();
+    const replySame1 = page.getByTestId(`topic-reply-thread-${entrySame1.entryId}`);
+    const replySame2 = page.getByTestId(`topic-reply-thread-${entrySame2.entryId}`);
+    await expect.element(replySame1).toBeInViewport();
+    await expect
+      .poll(() => replySame1.element().closest('[data-subagent-report-highlighted="true"]'))
+      .not.toBeNull();
+    expect(replySame2.element().closest('[data-subagent-report-highlighted="true"]')).toBeNull();
+
+    // 2. Reopening drawer shows Report 1 acknowledged & Report 2 warned; clicking Report 2 clears its warning and highlights ONLY same-full-entry-2.
+    await act(async () => {
+      useSubagentReportsStore.getState().setDrawerOpen(scopeKey, true);
+    });
+    await expect.poll(() => document.body.querySelector(sameBtn2Selector)).not.toBeNull();
+    expect(
+      document.body.querySelector(sameAccent1Selector)?.getAttribute("data-warning"),
+    ).toBeNull();
+    expect(document.body.querySelector(sameAccent2Selector)?.getAttribute("data-warning")).toBe(
+      "true",
+    );
+    await act(async () => {
+      (document.body.querySelector(sameBtn2Selector) as HTMLElement).click();
+    });
+    expect(
+      useSubagentReportsStore.getState().readReportIdsByScope[scopeKey]?.[
+        "thread:same-full-entry-2"
+      ],
+    ).toBe(true);
+    await expect.element(replySame2).toBeInViewport();
+    await expect
+      .poll(() => replySame2.element().closest('[data-subagent-report-highlighted="true"]'))
+      .not.toBeNull();
+    expect(replySame1.element().closest('[data-subagent-report-highlighted="true"]')).toBeNull();
+
+    // 3. Unique historical alias lands, highlights ONLY unique-alias-entry, and consumes/clears pendingHighlight.
+    const uniqueAliasTuple = JSON.stringify([serverId, "sub-unique", uniqueAliasMessageId]);
+    await act(async () => {
+      const aliasReqId = useTopicStreamViewStore
+        .getState()
+        .requestScrollToTopic(mainKey, topicKey, true, {
+          workspaceId,
+          taskId: task.taskId,
+          rootMessageId: task.rootMessageId,
+          attention: { kind: "reply", itemId: uniqueAliasTuple },
+        });
+      registerPendingTopicReportHighlight(scopeKey, aliasReqId, {
+        reportId: `report:${uniqueAliasTuple}`,
+        sourceServerId: serverId,
+        sourceAgentId: "sub-unique",
+        sourceMessageId: uniqueAliasMessageId,
+      });
+    });
+    const replyAlias = page.getByTestId(`topic-reply-thread-${entryAlias.entryId}`);
+    await expect.element(replyAlias).toBeInViewport();
+    await expect
+      .poll(() => replyAlias.element().closest('[data-subagent-report-highlighted="true"]'))
+      .not.toBeNull();
+    expect(replySame1.element().closest('[data-subagent-report-highlighted="true"]')).toBeNull();
+    expect(replySame2.element().closest('[data-subagent-report-highlighted="true"]')).toBeNull();
+    expect(useSubagentReportsStore.getState().pendingHighlightByScope[scopeKey]).toBeNull();
+
+    // 4. Ambiguous historical alias for colliding same-full-source pair terminates cleanly without highlighting either.
+    const ambiguousAliasTuple = JSON.stringify([serverId, "sub-same", sameSourceMessageId]);
+    await act(async () => {
+      const ambReqId = useTopicStreamViewStore
+        .getState()
+        .requestScrollToTopic(mainKey, topicKey, true, {
+          workspaceId,
+          taskId: task.taskId,
+          rootMessageId: task.rootMessageId,
+          attention: { kind: "reply", itemId: ambiguousAliasTuple },
+        });
+      registerPendingTopicReportHighlight(scopeKey, ambReqId, {
+        reportId: `report:${ambiguousAliasTuple}`,
+        sourceServerId: serverId,
+        sourceAgentId: "sub-same",
+        sourceMessageId: sameSourceMessageId,
+      });
+    });
+    await expect
+      .poll(() => useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[mainKey])
+      .toBeNull();
+    expect(useSubagentReportsStore.getState().pendingHighlightByScope[scopeKey]).toBeNull();
+    expect(replySame1.element().closest('[data-subagent-report-highlighted="true"]')).toBeNull();
+    expect(replySame2.element().closest('[data-subagent-report-highlighted="true"]')).toBeNull();
+
+    // 5. Missing reply row with hasOlder=true exhausts 4 bounded history fetches, terminates immediately,
+    //    and a subsequent valid jump to Report 1 still lands and highlights cleanly!
+    useSessionStore.setState((prev) => ({
+      sessions: {
+        ...prev.sessions,
+        [serverId]: {
+          ...prev.sessions[serverId]!,
+          agentAuthoritativeHistoryApplied: new Map([[mainAgentId, true]]),
+          agentTimelineCursor: new Map([[mainAgentId, { epoch: "ep-1", startSeq: 1, endSeq: 10 }]]),
+          agentTimelineHasOlder: new Map([[mainAgentId, true]]),
+        },
+      },
+    }));
+    const fetchTimeline = vi
+      .spyOn(getHostRuntimeStore(), "fetchAgentTimeline")
+      .mockImplementation(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        return {} as never;
+      });
+    await act(async () => {
+      const missingReqId = useTopicStreamViewStore
+        .getState()
+        .requestScrollToTopic(mainKey, topicKey, true, {
+          workspaceId,
+          taskId: task.taskId,
+          rootMessageId: task.rootMessageId,
+          attention: { kind: "reply", itemId: "thread:never-exists" },
+        });
+      registerPendingTopicReportHighlight(scopeKey, missingReqId, {
+        reportId: "thread:never-exists",
+        threadEntryId: "never-exists",
+      });
+    });
+    await expect.poll(() => fetchTimeline.mock.calls.length).toBe(4);
+    await expect
+      .poll(() => useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[mainKey])
+      .toBeNull();
+    expect(useSubagentReportsStore.getState().pendingHighlightByScope[scopeKey]).toBeNull();
+
+    // Subsequent valid jump works cleanly after exhaustion.
+    await act(async () => {
+      useSubagentReportsStore.getState().setDrawerOpen(scopeKey, true);
+    });
+    await expect.poll(() => document.body.querySelector(sameBtn1Selector)).not.toBeNull();
+    await act(async () => {
+      (document.body.querySelector(sameBtn1Selector) as HTMLElement).click();
+    });
+    await expect.element(replySame1).toBeInViewport();
+    await expect
+      .poll(() => replySame1.element().closest('[data-subagent-report-highlighted="true"]'))
+      .not.toBeNull();
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
+    useSubagentReportsStore.getState().resetAll();
+  }
+});
+
+it("resolves real directory click across stream-to-thread alias onto validated actual row ID and rejects ambiguous aliases without highlighting", async () => {
+  await page.viewport(1280, 760);
+  setListViewport(380);
+  const client = setup({
+    workspaceTopicThreads: true,
+    subagentReportKinds: true,
+  });
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  try {
+    useSubagentReportsStore.getState().resetAll();
+    const entriesKey = workspaceTopicEntriesQueryKey(serverId, workspaceId, mainAgentId);
+    const fillerParagraph = "Cross-representation filler paragraph to separate report rows.\n\n";
+    const uniqueCrossMsgId = "cross-rep-unique-msg";
+    const ambigCrossMsgId = "cross-rep-ambig-msg";
+
+    // Real production cross-representation setup:
+    // Directory projects reports from `streamItems` (so report has `streamItemId`, NO `threadEntryId`),
+    // while Topic renders untyped/legacy `thread_entry` mirrors sharing `(serverId, agentId, sourceMessageId)`!
+    const streamItemsWithCrossReports: StreamItem[] = [
+      ...messages,
+      {
+        kind: "tool_call",
+        id: "stream-cross-unique",
+        timestamp: new Date("2026-11-28T00:05:00.000Z"),
+        payload: {
+          source: "agent",
+          data: {
+            provider: "claude",
+            name: "paseo_report_to_parent",
+            callId: `paseo-agent-message:${uniqueCrossMsgId}`,
+            status: "completed",
+            error: null,
+            detail: { type: "unknown", input: null, output: null },
+            agentMessage: {
+              event: "message",
+              sender: { id: "sub-cross-unique", title: "Cross Unique Worker", serverId },
+              text: "Cross-rep unique confirmation",
+              reportStatus: "completed",
+              reportKind: "confirmation",
+              reportCreatedAt: "2026-11-28T00:05:00.000Z",
+              reportLastActiveAt: "2026-11-28T00:05:00.000Z",
+            },
+          },
+        },
+      },
+      {
+        kind: "tool_call",
+        id: "stream-cross-ambig",
+        timestamp: new Date("2026-11-28T00:06:00.000Z"),
+        payload: {
+          source: "agent",
+          data: {
+            provider: "claude",
+            name: "paseo_report_to_parent",
+            callId: `paseo-agent-message:${ambigCrossMsgId}`,
+            status: "completed",
+            error: null,
+            detail: { type: "unknown", input: null, output: null },
+            agentMessage: {
+              event: "message",
+              sender: { id: "sub-cross-ambig", title: "Cross Ambig Worker", serverId },
+              text: "Cross-rep ambiguous confirmation",
+              reportStatus: "completed",
+              reportKind: "confirmation",
+              reportCreatedAt: "2026-11-28T00:06:00.000Z",
+              reportLastActiveAt: "2026-11-28T00:06:00.000Z",
+            },
+          },
+        },
+      },
+    ];
+
+    // Topic thread entries have NO `reportKind` so `projectSubagentReports` keeps the stream report's
+    // `streamItemId` without pre-attaching `threadEntryId`, forcing the real directory click to resolve
+    // via Priority 2 alias onto `thread:entry-cross-unique` (and fail closed on the ambiguous pair).
+    const entryCrossUnique: TopicThreadEntry = {
+      entryId: "entry-cross-unique",
+      workspaceId,
+      mainAgentId,
+      topicKey,
+      taskId: task.taskId,
+      rootMessageId: task.rootMessageId,
+      seq: 1,
+      role: "agent_reply",
+      origin: "subagent_report",
+      routedAgentId: mainAgentId,
+      authorAgentId: "sub-cross-unique",
+      sourceServerId: serverId,
+      authorTitle: "Cross Unique Worker",
+      sourceMessageId: uniqueCrossMsgId,
+      text: `Unique thread mirror body\n\n${fillerParagraph.repeat(5)}Unique tail`,
+      status: "completed",
+      createdAt: "2026-11-28T00:05:00.000Z",
+      updatedAt: "2026-11-28T00:05:00.000Z",
+    };
+    const entryCrossAmbig1: TopicThreadEntry = {
+      entryId: "entry-cross-ambig-1",
+      workspaceId,
+      mainAgentId,
+      topicKey,
+      taskId: task.taskId,
+      rootMessageId: task.rootMessageId,
+      seq: 2,
+      role: "agent_reply",
+      origin: "subagent_report",
+      routedAgentId: mainAgentId,
+      authorAgentId: "sub-cross-ambig",
+      sourceServerId: serverId,
+      authorTitle: "Cross Ambig Worker",
+      sourceMessageId: ambigCrossMsgId,
+      text: `Ambiguous mirror 1\n\n${fillerParagraph.repeat(5)}Ambig 1 tail`,
+      status: "completed",
+      createdAt: "2026-11-28T00:06:00.000Z",
+      updatedAt: "2026-11-28T00:06:00.000Z",
+    };
+    const entryCrossAmbig2: TopicThreadEntry = {
+      ...entryCrossAmbig1,
+      entryId: "entry-cross-ambig-2",
+      seq: 3,
+      text: `Ambiguous mirror 2\n\n${fillerParagraph.repeat(5)}Ambig 2 tail`,
+      createdAt: "2026-11-28T00:07:00.000Z",
+      updatedAt: "2026-11-28T00:07:00.000Z",
+    };
+
+    queryClient.setQueryData(entriesKey, [entryCrossUnique, entryCrossAmbig1, entryCrossAmbig2]);
+    queryClient.setQueryData(workspaceTopicAnchorsQueryKey(serverId, workspaceId, mainAgentId), []);
+    vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+      requestId: "list-cross-entries",
+      workspaceId,
+      entries: [entryCrossUnique, entryCrossAmbig1, entryCrossAmbig2],
+      error: null,
+    });
+
+    await paint(streamItemsWithCrossReports);
+    await page.getByTestId(`topic-overview-row-${topicKey}`).click();
+    await expect.element(page.getByTestId("topic-detail")).toBeVisible();
+
+    const uniqueReportId = buildCanonicalSubagentReportId({
+      streamItemId: "stream-cross-unique",
+    })!;
+    const ambigReportId = buildCanonicalSubagentReportId({
+      streamItemId: "stream-cross-ambig",
+    })!;
+    const scopeKey = buildSubagentReportScopeKey({ serverId, workspaceId, mainAgentId });
+    expect(document.body.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    const uniqueJumpBtn = `[data-testid="${CSS.escape(`subagent-report-jump-${uniqueReportId}`)}"]`;
+    const ambigJumpBtn = `[data-testid="${CSS.escape(`subagent-report-jump-${ambigReportId}`)}"]`;
+    await act(async () => {
+      useSubagentReportsStore.getState().setDrawerOpen(scopeKey, true);
+    });
+    await expect.poll(() => document.body.querySelector(uniqueJumpBtn)).not.toBeNull();
+    await expect.poll(() => document.body.querySelector(ambigJumpBtn)).not.toBeNull();
+
+    // 1. Real directory click on stream-only report uniquely resolves alias to `thread:entry-cross-unique`,
+    //    registers validated actual row ID (NOT stale streamItemId), lands, and highlights ONLY that row!
+    await act(async () => {
+      (document.body.querySelector(uniqueJumpBtn) as HTMLElement).click();
+    });
+    const replyUnique = page.getByTestId(`topic-reply-thread-${entryCrossUnique.entryId}`);
+    const replyAmbig1 = page.getByTestId(`topic-reply-thread-${entryCrossAmbig1.entryId}`);
+    const replyAmbig2 = page.getByTestId(`topic-reply-thread-${entryCrossAmbig2.entryId}`);
+    await expect.element(replyUnique).toBeInViewport();
+    await expect
+      .poll(() => replyUnique.element().closest('[data-subagent-report-highlighted="true"]'))
+      .not.toBeNull();
+    expect(replyAmbig1.element().closest('[data-subagent-report-highlighted="true"]')).toBeNull();
+    expect(replyAmbig2.element().closest('[data-subagent-report-highlighted="true"]')).toBeNull();
+
+    // 2. Real directory click on report whose full-source alias collides across 2 thread entries
+    //    rejects ambiguity and highlights NEITHER row!
+    await act(async () => {
+      useSubagentReportsStore.getState().setDrawerOpen(scopeKey, true);
+    });
+    await expect.poll(() => document.body.querySelector(ambigJumpBtn)).not.toBeNull();
+    await act(async () => {
+      (document.body.querySelector(ambigJumpBtn) as HTMLElement).click();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(replyAmbig1.element().closest('[data-subagent-report-highlighted="true"]')).toBeNull();
+    expect(replyAmbig2.element().closest('[data-subagent-report-highlighted="true"]')).toBeNull();
+    expect(useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[mainKey]).toBeNull();
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
+    useSubagentReportsStore.getState().resetAll();
+  }
 });

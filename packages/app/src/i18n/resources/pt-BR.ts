@@ -35,7 +35,6 @@ export const ptBR: TranslationResources = {
         newChanges: "Novas alterações",
         reviewRequest: "Revisão solicitada",
         active: "Ativo",
-        inboxCount: "Conclusões não lidas: {{total}}",
       },
       historyFold: {
         collapse: "Recolher itens anteriores ({{count}})",
@@ -1635,11 +1634,6 @@ export const ptBR: TranslationResources = {
     },
     pinned: {
       title: "Fixados",
-    },
-    unreadConclusions: {
-      title: "Conclusões não lidas",
-      markAllRead: "Marcar tudo como lido",
-      markRead: "Marcar como lido",
     },
     host: {
       noHost: "Nenhum host",

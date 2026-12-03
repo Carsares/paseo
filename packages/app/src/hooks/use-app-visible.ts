@@ -1,7 +1,12 @@
 import { useSyncExternalStore } from "react";
 import { AppState } from "react-native";
-import { getIsAppActivelyVisible, getIsAppVisible } from "@/utils/app-visibility";
 import { isWeb } from "@/constants/platform";
+import {
+  getIsAppActivelyFocused,
+  getIsAppActivelyVisible,
+  getIsAppVisible,
+  subscribeAppActiveFocus,
+} from "@/utils/app-visibility";
 
 let visible = getIsAppVisible();
 let activelyVisible = getIsAppActivelyVisible();
@@ -61,5 +66,21 @@ export function useAppActivelyVisible(): boolean {
     subscribeToActiveVisibility,
     getActiveVisibilitySnapshot,
     getActiveVisibilitySnapshot,
+  );
+}
+
+function subscribeToActiveFocus(listener: () => void): () => void {
+  return subscribeAppActiveFocus(() => listener());
+}
+
+/**
+ * Scoped active-focus hook that also reflects Android foreground `AppState` "blur"/"focus"
+ * transitions without altering `useAppVisible` / `useAppActivelyVisible` for unrelated callers.
+ */
+export function useAppActivelyFocused(): boolean {
+  return useSyncExternalStore(
+    subscribeToActiveFocus,
+    getIsAppActivelyFocused,
+    getIsAppActivelyFocused,
   );
 }

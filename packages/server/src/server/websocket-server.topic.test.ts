@@ -63,6 +63,149 @@ type Response<T extends SessionOutboundMessage["type"]> = Extract<
   { type: T }
 >;
 
+test("does not confirm a persisted report reply while provider handoff is pending", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "report-reply-receipts-"));
+  context.onTestFinished(() => rm(directory, { recursive: true, force: true }));
+  const binding = {
+    agentId: "main",
+    messageId: randomUUID(),
+    reportReplyId: "report:exact",
+    reportReplyAttemptId: randomUUID(),
+  };
+  const handoff = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  context.onTestFinished(() => finish.resolve());
+  const writes = new MessageReceipts(directory);
+  const readOutcome = (reportReplyId = binding.reportReplyId) =>
+    new MessageReceipts(directory).reportReplyOutcome(
+      binding.agentId,
+      binding.messageId,
+      reportReplyId,
+      binding.reportReplyAttemptId,
+    );
+  const dispatch = vi.fn(async (begin: () => Promise<void>) => {
+    await begin();
+    handoff.resolve();
+    await finish.promise;
+    throw new AgentRequestOutcomeUnknownError();
+  });
+  const message = { ...binding, request: { prompt: "Proceed." }, send: dispatch };
+  const first = expect(writes.send(message)).rejects.toBeInstanceOf(
+    AgentRequestOutcomeUnknownError,
+  );
+  await handoff.promise;
+  expect(await readOutcome()).toBe("unknown");
+  expect(await readOutcome("report:other")).toBe("absent");
+  finish.resolve();
+  await first;
+  await expect(new MessageReceipts(directory).send(message)).rejects.toBeInstanceOf(
+    AgentRequestOutcomeUnknownError,
+  );
+  expect(dispatch).toHaveBeenCalledTimes(1);
+  expect(await readOutcome()).toBe("unknown");
+});
+
+test.for(["stored receipt", "WebSocket query"] as const)(
+  "recovers only an exact completed report reply in legacy Main Control without a topic (%s)",
+  async (verification, context) => {
+    const startTurn = vi.fn();
+    const daemon = await startDaemon(context, {
+      agentClients: createTestAgentClients({ onStartTurn: startTurn }),
+    });
+    const { socket, info } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION);
+    expect(info.features?.sendAgentReportReplyReceipt).toBe(true);
+    const { socket: reader } = await daemon.connect(LEGACY_CLIENT, CURRENT_APP_VERSION);
+    const { mainAgent, workspace } = await createWorkspace(
+      socket,
+      directoryWorkspace(daemon, {
+        mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+      }),
+    );
+    expect(workspace.topic).toBeUndefined();
+    if (!mainAgent) throw new Error("Expected a Main Control agent");
+    const agentId = mainAgent.id;
+    const messageId = randomUUID();
+    const reportReplyId = "report:exact";
+    const reportReplyAttemptId = randomUUID();
+    const binding = { agentId, messageId, reportReplyId, reportReplyAttemptId };
+    const query = async (
+      changes: Partial<{ [K in keyof typeof binding]: string | undefined }> = {},
+    ) => {
+      const requestBinding = { ...binding, ...changes };
+      if (verification === "stored receipt") {
+        return new MessageReceipts(join(daemon.paseoHome, "agent-requests")).reportReplyOutcome(
+          requestBinding.agentId ?? "",
+          requestBinding.messageId ?? "",
+          requestBinding.reportReplyId ?? "",
+          requestBinding.reportReplyAttemptId ?? "",
+        );
+      }
+      return (
+        await request(
+          reader,
+          { type: "agent.message.get_report_reply_outcome.request", ...requestBinding },
+          "agent.message.get_report_reply_outcome.response",
+        )
+      ).payload.outcome;
+    };
+    const message = {
+      type: "send_agent_message_request",
+      agentId,
+      messageId,
+      text: "Proceed with the proposal.",
+    };
+    expect(await query()).toBe("absent");
+    const ordinaryId = randomUUID();
+    const ordinary = { ...message, messageId: ordinaryId };
+    expect((await request(socket, ordinary, "send_agent_message_response")).payload.accepted).toBe(
+      true,
+    );
+    const collision = await request(
+      socket,
+      { ...ordinary, reportReplyId, reportReplyAttemptId },
+      "send_agent_message_response",
+    );
+    expect(collision.payload.accepted).toBe(false);
+    expect(await query({ agentId, messageId: ordinaryId, reportReplyId })).toBe("absent");
+    const rejected = await request(
+      socket,
+      { ...message, reportReplyId, reportReplyAttemptId, sourceAgentId: "child" },
+      "send_agent_message_response",
+    );
+    expect(rejected.payload.accepted).toBe(false);
+    expect(await query()).toBe("absent");
+
+    // The sending connection does not consume its response. A separate connection recovers it.
+    send(socket, { ...message, reportReplyId, reportReplyAttemptId, requestId: randomUUID() });
+    await expect.poll(query).toBe("accepted");
+    expect(await query({ reportReplyId: "report:other" })).toBe("absent");
+    expect(await query({ agentId: randomUUID() })).toBe("absent");
+    expect(await query({ reportReplyAttemptId: undefined })).toBe("unknown");
+    const rejectedAttemptId = randomUUID();
+    const conflictingReply = await request(
+      reader,
+      {
+        ...message,
+        text: "Reject the proposal.",
+        reportReplyId,
+        reportReplyAttemptId: rejectedAttemptId,
+      },
+      "send_agent_message_response",
+    );
+    expect(conflictingReply.payload).toMatchObject({ accepted: false });
+    expect(conflictingReply.payload).not.toHaveProperty("reportReplyAttemptId");
+    expect(await query({ reportReplyAttemptId: rejectedAttemptId })).toBe("absent");
+    const retry = await request(
+      reader,
+      { ...message, reportReplyId, reportReplyAttemptId },
+      "send_agent_message_response",
+    );
+    expect(retry.payload).toMatchObject({ accepted: true, reportReplyId, reportReplyAttemptId });
+    expect(startTurn).toHaveBeenCalledTimes(2);
+  },
+  TEST_TIMEOUT,
+);
+
 test(
   "keeps image-only topic questions and replies readable from a cold WebSocket timeline",
   async (context) => {
@@ -2094,12 +2237,14 @@ async function prepareCompletedReport(
     status: "completed" | "blocked" = "completed",
     text = summary,
     escalateToParent?: boolean,
+    kind?: "proposal",
   ) =>
     tools.callTool({
       name: "report_to_parent",
       arguments: {
         status,
         summary: text,
+        ...(kind ? { kind } : {}),
         ...(dispatch ? { dispatch } : {}),
         ...(escalateToParent !== undefined ? { escalateToParent } : {}),
       },
@@ -2201,7 +2346,7 @@ test.for(completedReportCases)(
         throw new QueuedPromptLoadError("Interrupted after the report receipt committed");
       });
     }
-    expect((await report()).isError).not.toBe(true);
+    expect((await report("completed", summary, undefined, "proposal")).isError).not.toBe(true);
     await vi.waitFor(() => expect(dispatch).toHaveBeenCalled());
     const [record, outgoing, options] = dispatch.mock.calls[0]!;
     const server = dispatch.mock.contexts[0] as VoiceAssistantWebSocketServer;
@@ -2239,6 +2384,10 @@ test.for(completedReportCases)(
           expect.objectContaining({
             origin: "subagent_report",
             reportStatus: "completed",
+            reportKind: "proposal",
+            sourceServerId: daemon.daemon.getServerId(),
+            reportCreatedAt: outgoing.reportCreatedAt,
+            reportLastActiveAt: outgoing.reportedAt,
             text: summary,
           }),
         ]);
@@ -2255,6 +2404,9 @@ test.for(completedReportCases)(
         item: expect.objectContaining({
           agentMessage: expect.objectContaining({
             reportStatus: "completed",
+            reportKind: "proposal",
+            reportCreatedAt: outgoing.reportCreatedAt,
+            reportLastActiveAt: outgoing.reportedAt,
             text: expect.stringContaining(summary),
           }),
         }),
@@ -2541,7 +2693,10 @@ test.for([
     const thread = new TopicThreadStore(daemon.paseoHome);
     if (topicReport) {
       expect(saved?.report).toMatchObject({ id: reportId });
-      expect(await topicReport).toMatchObject({ sourceMessageId });
+      expect(await topicReport).toMatchObject({
+        sourceMessageId,
+        reportCorrelationId: sourceMessageId,
+      });
       const stop = await request(
         socket,
         {
@@ -2588,6 +2743,7 @@ test.for([
           ? [
               expect.objectContaining({
                 sourceMessageId,
+                reportCorrelationId: sourceMessageId,
                 topicKey: taskId ? `task:${taskId}` : `msg:${rootMessageId}`,
                 reportStatus: "completed",
                 text: summary,
@@ -2597,6 +2753,20 @@ test.for([
       );
     };
     await vi.waitFor(checkDelivery, { timeout: 8000 });
+    await vi.waitFor(async () => {
+      const { payload } = await request(
+        socket,
+        { type: "fetch_agent_timeline_request", agentId: mainAgentId },
+        "fetch_agent_timeline_response",
+      );
+      const message = payload.entries.find(
+        ({ item }) =>
+          item.type === "tool_call" && item.callId === `paseo-agent-message:${sourceMessageId}`,
+      )?.item;
+      expect(message?.type).toBe("tool_call");
+      if (message?.type !== "tool_call") throw new Error("Missing timeline report");
+      expect(message.agentMessage?.reportCorrelationId).toBe(topic ? sourceMessageId : undefined);
+    });
     if (!topic) {
       const unreported = await mainTools.callTool({
         name: "send_agent_prompt",
@@ -6479,6 +6649,101 @@ test.for([
   },
 );
 
+test("classifies automatic completions in the timeline of Main Control without a topic", async (context) => {
+  const daemon = await startDaemon(context, {
+    mcpEnabled: true,
+    agentClients: createTestAgentClients({
+      assistantText: (prompt) =>
+        prompt.includes("Design the queue")
+          ? "## Proposal: reuse the queue.\n\nAdd a retry."
+          : "Done.",
+    }),
+  });
+  const { socket, info } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION);
+  expect(info.features?.subagentReportKinds).toBe(true);
+  const { workspace } = await createWorkspace(socket, directoryWorkspace(daemon));
+  const manager = daemon.daemon.agentManager;
+  const config = { provider: "codex" as const, cwd: daemon.staticDir };
+  const main = await manager.withWorkspaceMainCreation({ workspaceId: workspace.id }, (create) =>
+    create(config, {}),
+  );
+  await openInteractiveAgent(socket, main.id);
+  const tools = await connectTopicTaskTools(context, daemon, main.id);
+  const result = await tools.callTool({
+    name: "create_agent",
+    arguments: {
+      provider: "codex/gpt-5.4",
+      title: "Queue design",
+      initialPrompt: "Design the queue",
+      notifyOnFinish: true,
+      parentReporting: "auto",
+    },
+  });
+  expect(result.isError).not.toBe(true);
+  const childId = result.structuredContent?.agentId;
+  if (typeof childId !== "string") throw new Error("Expected a child agent");
+  const child = manager.getAgent(childId)!;
+  await vi.waitFor(
+    async () => {
+      const { payload } = await request(
+        socket,
+        { type: "fetch_agent_timeline_request", agentId: main.id },
+        "fetch_agent_timeline_response",
+      );
+      expect(payload.entries).toContainEqual(
+        expect.objectContaining({
+          item: expect.objectContaining({
+            agentMessage: expect.objectContaining({
+              event: "finished",
+              sender: expect.objectContaining({ id: childId }),
+              reportKind: "proposal",
+              reportCreatedAt: child.createdAt.toISOString(),
+              reportLastActiveAt: expect.any(String),
+            }),
+          }),
+        }),
+      );
+    },
+    { timeout: 8000 },
+  );
+});
+
+test("classifies legacy topic reports on read without changing the persisted thread", async (context) => {
+  const daemon = await startDaemon(context);
+  const scope = { workspaceId: "legacy-report-kinds", mainAgentId: "main" };
+  const timestamp = "2026-09-01T09:04:00.000Z";
+  const base = {
+    ...scope,
+    topicKey: "msg:root",
+    rootMessageId: "root",
+    role: "agent_reply",
+    authorAgentId: "child",
+    routedAgentId: "child",
+    status: "completed",
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+  const entries = [
+    { origin: "subagent_report", reportStatus: "blocked", text: "Proposal: make a change" },
+    { origin: "subagent_report", reportStatus: "completed", text: "**设计建议：**复用队列" },
+    { origin: "subagent_report", reportStatus: "completed", text: "已完成。\n\n请确认：无关正文" },
+    { origin: "topic_reply", text: "Proposal: this is an ordinary reply" },
+  ].map((entry, seq) => Object.assign({ ...base }, entry, { entryId: `entry-${seq}`, seq }));
+  const legacy = JSON.stringify(entries);
+  const directory = join(daemon.paseoHome, "topic-threads");
+  await mkdir(directory, { recursive: true });
+  const file = join(directory, `${scope.workspaceId}.json`);
+  await writeFile(file, legacy);
+  const store = new TopicThreadStore(daemon.paseoHome);
+  expect((await store.list(scope)).map((entry) => entry.reportKind)).toEqual([
+    "confirmation",
+    "proposal",
+    "finding",
+    undefined,
+  ]);
+  await expect(readFile(file, "utf8")).resolves.toBe(legacy);
+});
+
 test.for([
   { label: "Main Control with a topic", topic: true },
   { label: "legacy Main Control without a topic", topic: false },
@@ -8108,6 +8373,9 @@ test.for([
     );
     if (delivered?.item.type !== "tool_call") throw new Error("Missing original report");
     expect(delivered.item.agentMessage?.reportStatus).toBe(status);
+    expect(delivered.item.agentMessage?.reportKind).toBe(
+      status === "blocked" ? "confirmation" : "finding",
+    );
     expect(delivered.item.agentMessage?.text).toContain(
       "Reassign it with send_agent_prompt and taskBinding",
     );

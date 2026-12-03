@@ -161,6 +161,7 @@ export const RESERVED_HIERARCHY_LABELS_ERROR =
 
 export interface HierarchyAgent {
   id: string;
+  createdAt?: Date | string;
   workspaceId?: string | null;
   labels?: Record<string, string>;
   archivedAt?: string | null;
@@ -485,6 +486,11 @@ export function buildHierarchyAppendSystemPrompt({
   if (canReport && isExplicitParentReportingLabels(agent.labels)) {
     contract.push(
       "Call report_to_parent once all verification is complete, with a concise outcome and changed files. If you need a decision from your parent to proceed, use report_to_parent with status blocked and the question.",
+      'Set report_to_parent kind to "finding" for a result, "proposal" for a recommended approach, or "confirmation" for a question requiring an answer.',
+    );
+  } else if (canReport) {
+    contract.push(
+      'Start an automatically reported final response with "Confirmation:", "Proposal:", or "Finding:" when it asks for an answer, suggests an approach, or reports a result.',
     );
   }
   if (!isLead) return contract.join("\n");

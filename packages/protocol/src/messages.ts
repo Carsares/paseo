@@ -15,6 +15,7 @@ export {
 import {
   AgentMessageSchema,
   AgentReportBlockerCategorySchema,
+  AgentReportKindSchema,
   AgentReportStatusSchema,
   AgentReportSummarySchema,
 } from "./agent-message.js";
@@ -1772,8 +1773,17 @@ export const SendAgentMessageRequestSchema = z.object({
   sourceAgentId: z.string().min(1).optional(),
   sourceAgentServerId: z.string().min(1).optional(),
   sourceAgentEvent: z.enum(["finished", "errored", "permission-required", "closed"]).optional(),
+  sourceAgentReport: z
+    .object({
+      reportKind: AgentReportKindSchema.optional(),
+      reportCreatedAt: z.iso.datetime().optional(),
+      reportLastActiveAt: z.iso.datetime().optional(),
+    })
+    .optional(),
   sessionMode: z.string().optional(),
   messageId: z.string().optional(), // Client-provided ID for deduplication
+  reportReplyId: z.string().min(1).optional(),
+  reportReplyAttemptId: z.string().min(1).optional(),
   waitForDispatch: z.boolean().optional(),
   idleOnly: z.boolean().optional(),
   expectedMainControlWorkspaceId: z.string().min(1).optional(),
@@ -1782,6 +1792,15 @@ export const SendAgentMessageRequestSchema = z.object({
   activeTurnBehavior: AgentActiveTurnBehaviorSchema.optional(),
   images: z.array(ImageAttachmentSchema).optional(),
   attachments: AgentAttachmentsSchema,
+});
+
+export const AgentGetReportReplyOutcomeRequestSchema = z.object({
+  type: z.literal("agent.message.get_report_reply_outcome.request"),
+  requestId: z.string(),
+  agentId: z.string().min(1),
+  messageId: z.string().min(1),
+  reportReplyId: z.string().min(1),
+  reportReplyAttemptId: z.string().min(1).optional(),
 });
 
 export const WaitForFinishRequestSchema = z.object({
@@ -2803,6 +2822,8 @@ export const AgentFinishReportSchema = z.object({
   title: z.string(),
   event: z.enum(["finished", "errored", "permission-required", "closed"]),
   parentReportStatus: AgentReportStatusSchema.optional(),
+  reportKind: AgentReportKindSchema.optional(),
+  reportCreatedAt: z.iso.datetime().optional(),
   blockerCategory: AgentReportBlockerCategorySchema.optional(),
   escalateToParent: z.boolean().optional(),
   reportedAt: z.iso.datetime().optional(),
@@ -2870,6 +2891,8 @@ export const AgentConfirmFinishReportResponseSchema = z.object({
       .object({
         fingerprint: z.string(),
         reportedAt: z.iso.datetime().optional(),
+        reportKind: AgentReportKindSchema.optional(),
+        reportCreatedAt: z.iso.datetime().optional(),
         blockerCategory: AgentReportBlockerCategorySchema.optional(),
       })
       .optional(),
@@ -3335,6 +3358,11 @@ export const TopicThreadEntrySchema = z.object({
   updatedAt: z.iso.datetime(),
   origin: TopicThreadEntryOriginSchema.optional(),
   reportStatus: AgentReportStatusSchema.optional(),
+  reportCorrelationId: z.string().min(1).optional(),
+  reportKind: AgentReportKindSchema.optional(),
+  reportCreatedAt: z.iso.datetime().optional(),
+  reportLastActiveAt: z.iso.datetime().optional(),
+  sourceServerId: z.string().min(1).optional(),
   blockerCategory: AgentReportBlockerCategorySchema.optional(),
   reportSummary: AgentReportSummarySchema.optional(),
   attributedFromTopicKey: z.string().min(1).optional(),
@@ -5449,6 +5477,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceArchiveUndoRequestSchema,
   SetVoiceModeMessageSchema,
   SendAgentMessageRequestSchema,
+  AgentGetReportReplyOutcomeRequestSchema,
   WaitForFinishRequestSchema,
   DaemonGetStatusRequestSchema,
   DaemonGetPairingOfferRequestSchema,
@@ -6166,6 +6195,7 @@ export const ServerInfoStatusPayloadSchema = z
         agentMessageBatching: z.boolean().optional(),
         agentMessageDispatchConfirmation: z.boolean().optional(),
         agentMessageIdleOnly: z.boolean().optional(),
+        sendAgentReportReplyReceipt: z.boolean().optional(),
         // COMPAT(agentNotificationEvents): added in v0.16.0, remove after 2027-05-19.
         agentNotificationEvents: z.boolean().optional(),
         agentFinishReportPull: z.boolean().optional(),
@@ -6173,6 +6203,8 @@ export const ServerInfoStatusPayloadSchema = z
         agentTrackRemoteParentReports: z.boolean().optional(),
         agentDirectParentQueuedDelivery: z.boolean().optional(),
         subagentInbox: z.boolean().optional(),
+        // COMPAT(subagentReportKinds): added after v0.17.4, remove gate after 2027-06-03.
+        subagentReportKinds: z.boolean().optional(),
         // COMPAT(agentActiveTurnBehaviors): added in v0.17.2, remove gate after 2027-05-22.
         agentActiveTurnBehaviors: z.boolean().optional(),
         // COMPAT(agentTurnIdentity): accept peers that observed pre-release v0.2.6 through 2027-01-31.
@@ -7588,6 +7620,8 @@ export const SendAgentMessageResponseMessageSchema = z.object({
     requestId: z.string(),
     agentId: z.string(),
     accepted: z.boolean(),
+    reportReplyId: z.string().min(1).optional(),
+    reportReplyAttemptId: z.string().min(1).optional(),
     deliveryStatus: z.literal("queued").optional(),
     /** The behavior applied to a queued agent message. */
     activeTurnBehavior: AgentActiveTurnBehaviorSchema.optional(),
@@ -7595,6 +7629,15 @@ export const SendAgentMessageResponseMessageSchema = z.object({
     guidance: z.string().optional(),
     error: z.string().nullable(),
     errorCode: z.string().optional(),
+  }),
+});
+
+export const AgentGetReportReplyOutcomeResponseSchema = z.object({
+  type: z.literal("agent.message.get_report_reply_outcome.response"),
+  payload: z.object({
+    requestId: z.string(),
+    outcome: z.enum(["accepted", "unknown", "absent"]),
+    reportReplyAttemptId: z.string().min(1).optional(),
   }),
 });
 
@@ -10358,6 +10401,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceClearAttentionResponseSchema,
   WorkspaceMarkUnreadResponseSchema,
   SendAgentMessageResponseMessageSchema,
+  AgentGetReportReplyOutcomeResponseSchema,
   SetVoiceModeResponseMessageSchema,
   DaemonGetStatusResponseSchema,
   DaemonGetPairingOfferResponseSchema,

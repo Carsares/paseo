@@ -94,7 +94,12 @@ async function seedRemoteChild(
   placement: { id: string; cwd: string },
   parent: AgentAddress,
   title: string,
-  options: { modeId?: string; depth?: number | null; reporting?: "explicit" | "auto" | null } = {},
+  options: {
+    modeId?: string;
+    depth?: number | null;
+    reporting?: "explicit" | "auto" | null;
+    createdAt?: string;
+  } = {},
 ) {
   const id = crypto.randomUUID();
   const timestamp = new Date().toISOString();
@@ -106,7 +111,7 @@ async function seedRemoteChild(
     cwd: placement.cwd,
     workspaceId: placement.id,
     title,
-    createdAt: timestamp,
+    createdAt: options.createdAt ?? timestamp,
     updatedAt: timestamp,
     lastStatus: "closed",
     lastModeId: modeId,
@@ -376,6 +381,76 @@ test("ordinary routed APIs isolate scopes and enforce one-hop, disable and origi
   expect(wire.active()).toBe(1);
   await observation.release();
   await paseo.dispose();
+});
+
+test("routed report replies use delegated workspace grants and a durable attempt ID", async () => {
+  const b = await daemon();
+  const a = await daemon();
+  const owner = await api(a);
+  const destination = await api(b);
+  await owner.paseo.hosts.add({ connection: `127.0.0.1:${b.port}` });
+  const serverId = (await online(owner.paseo)).hosts[0]!.serverId!;
+  const workspace = await destination.paseo.workspaces.create({
+    source: { kind: "directory", path: b.staticDir },
+  });
+  const agent = await workspace.agents.create({
+    config: { provider: "claude/claude-test", modeId: "full-access" },
+  });
+
+  async function connectRoute(origin: DaemonClient) {
+    const clientId = crypto.randomUUID();
+    const route = new DaemonClient({
+      url: "ws://logical/ws",
+      clientId,
+      transportFactory: createHostChannelTransport(origin, serverId, clientId, null),
+      reconnect: { enabled: false },
+    });
+    cleanup.push(() => route.close());
+    await route.connect();
+    return route;
+  }
+
+  const route = await connectRoute(owner.client);
+  expect(route.supportsAgentReportReplyReceipt()).toBe(true);
+  const binding = {
+    messageId: crypto.randomUUID(),
+    reportReplyId: "report:routed",
+    reportReplyAttemptId: crypto.randomUUID(),
+  };
+  expect(await route.sendAgentMessage(agent.id, "Read the report.", binding)).toEqual({
+    reportReplyId: binding.reportReplyId,
+    reportReplyAttemptId: binding.reportReplyAttemptId,
+  });
+  const outcome = (client: DaemonClient, attemptId: string) =>
+    client.getAgentReportReplyOutcome(
+      agent.id,
+      binding.messageId,
+      binding.reportReplyId,
+      attemptId,
+    );
+  expect(await outcome(route, binding.reportReplyAttemptId)).toBe("accepted");
+  expect(await outcome(route, crypto.randomUUID())).toBe("absent");
+
+  const writer = createHostClient(`127.0.0.1:${a.port}`, {
+    clientId: crypto.randomUUID(),
+    sessionPermissions: ["workspace.write"],
+    reconnect: { enabled: false },
+  });
+  cleanup.push(() => writer.close());
+  await writer.connect();
+  const restricted = await connectRoute(writer);
+  expect(restricted.supportsAgentReportReplyReceipt()).toBe(false);
+  expect(await outcome(restricted, binding.reportReplyAttemptId)).toBe("unknown");
+  const ordinary = { ...binding, messageId: crypto.randomUUID() };
+  expect(await restricted.sendAgentMessage(agent.id, "Follow up.", ordinary)).toEqual({});
+  expect(
+    await route.getAgentReportReplyOutcome(
+      agent.id,
+      ordinary.messageId,
+      ordinary.reportReplyId,
+      ordinary.reportReplyAttemptId,
+    ),
+  ).toBe("absent");
 });
 
 test("routed authority isolates simultaneous sessions and preserves ordinary permission RPC errors", async () => {
@@ -1342,6 +1417,9 @@ async function hostWire(
     legacyFlowControl?: boolean;
     withoutHierarchyControl?: boolean;
     withoutSubagentInbox?: boolean;
+    withoutSubagentReportKinds?: boolean;
+    holdFinishNotification?: (text: string) => Promise<void> | undefined;
+    disconnectOnSendConfirmation?: (requestId: string) => boolean;
     delegationCapabilities?: "legacy route" | "no dispatch confirmation";
     omitReportAcknowledgments?: () => boolean;
     omitSendConfirmation?: boolean;
@@ -1360,6 +1438,7 @@ async function hostWire(
     if (options.withoutHierarchyControl || options.delegationCapabilities === "legacy route")
       delete payload.features.agentHierarchyControl;
     if (options.withoutSubagentInbox) delete payload.features.subagentInbox;
+    if (options.withoutSubagentReportKinds) delete payload.features.subagentReportKinds;
     if (options.delegationCapabilities) {
       delete payload.features.agentMessageDispatchConfirmation;
       delete payload.features.agentDirectParentQueuedDelivery;
@@ -1371,6 +1450,16 @@ async function hostWire(
     }
     envelope.message.payload.data = JSON.stringify(inner);
     return Buffer.from(JSON.stringify(envelope));
+  }
+  function finishNotificationDelay(bytes: Buffer, binary: boolean) {
+    if (binary || !options.holdFinishNotification) return undefined;
+    const outer = JSON.parse(bytes.toString()).message;
+    if (outer?.type !== "hosts.route.frame.request") return undefined;
+    const message = JSON.parse(outer.data).message;
+    if (message?.type === "send_agent_message_request" && message.sourceAgentEvent === "finished") {
+      return options.holdFinishNotification(message.text);
+    }
+    return undefined;
   }
   wss.on("connection", (downstream) => {
     connections++;
@@ -1406,21 +1495,30 @@ async function hostWire(
       const send = () => {
         if (upstream.readyState === 1) upstream.send(bytes, { binary });
       };
-      if (upstream.readyState === 0) pending.push(send);
+      const delay = finishNotificationDelay(bytes, binary);
+      if (delay) void delay.then(send);
+      else if (upstream.readyState === 0) pending.push(send);
       else send();
     });
     upstream.on("message", (data, binary) => {
       let bytes = Buffer.from(data as Buffer);
-      if (!binary && options.omitSendConfirmation) {
+      if (!binary && (options.omitSendConfirmation || options.disconnectOnSendConfirmation)) {
         const envelope = JSON.parse(bytes.toString());
         if (envelope.message?.type === "hosts.route.frame") {
           const inner = JSON.parse(envelope.message.payload.data);
-          if (inner.message?.type === "send_agent_message_response") return;
+          if (inner.message?.type === "send_agent_message_response") {
+            if (options.disconnectOnSendConfirmation?.(inner.message.payload.requestId)) {
+              upstream.terminate();
+              return;
+            }
+            if (options.omitSendConfirmation) return;
+          }
         }
       }
       if (
         (options.withoutHierarchyControl ||
           options.withoutSubagentInbox ||
+          options.withoutSubagentReportKinds ||
           options.delegationCapabilities) &&
         !binary
       ) {
@@ -3319,6 +3417,135 @@ test.each([
   await expect.poll(storedWatches, { timeout: 10000 }).toEqual([]);
   expect(parentPrompts).toHaveLength(initialNotifications + 1);
 });
+
+test.each(["current parent", "older parent"] as const)(
+  "unbound reverse completion preserves the negotiated report fields with a %s",
+  { timeout: 30_000 },
+  async (version) => {
+    const legacy = version === "older parent";
+    const releaseFirst = Promise.withResolvers<void>();
+    let dropConfirmationFor: string | undefined;
+    const parentHost = await daemon();
+    const childHost = await daemon({
+      agentClients: createTestAgentClients({
+        assistantText: (prompt) =>
+          prompt.includes("First scope")
+            ? "## Proposal: first scope."
+            : "## Confirmation: second scope.",
+      }),
+    });
+    const parentApi = await api(parentHost);
+    const childApi = await api(childHost);
+    const wire = await hostWire(parentHost, {
+      withoutSubagentReportKinds: legacy,
+      holdFinishNotification: (text) =>
+        !legacy && text.includes("first scope") ? releaseFirst.promise : undefined,
+      disconnectOnSendConfirmation: (requestId) => requestId === dropConfirmationFor,
+    });
+    cleanup.push(async () => releaseFirst.resolve());
+    await childApi.paseo.hosts.add({ connection: wire.connection });
+    const childServerId = (await online(childApi.paseo)).self.serverId;
+    const parentWorkspace = await parentApi.paseo.workspaces.create({
+      source: { kind: "directory", path: parentHost.staticDir },
+    });
+    const childWorkspace = await childApi.paseo.workspaces.create({
+      source: { kind: "directory", path: childHost.staticDir },
+    });
+    const parent = await parentWorkspace.agents.create({
+      config: { provider: "claude/claude-test", modeId: "full-access" },
+    });
+    const createdAt = "2024-06-01T09:00:00.000Z";
+    const placement = { id: childWorkspace.id, cwd: childHost.staticDir };
+    const first = await seedRemoteChild(childHost, placement, parent.address, "First child", {
+      createdAt,
+    });
+    const second = await seedRemoteChild(childHost, placement, parent.address, "Second child");
+    const stored = () =>
+      createJsonFinishSubscriptionStore(childHost.paseoHome, "finish-followup-reports.json").list();
+    const wires = () =>
+      wire.frames
+        .filter(({ direction, binary }) => direction === "toB" && !binary)
+        .flatMap(({ bytes }) => {
+          const outer = JSON.parse(bytes.toString()).message;
+          if (outer?.type !== "hosts.route.frame.request") return [];
+          const message = JSON.parse(outer.data).message;
+          return message?.type === "send_agent_message_request" ? [message] : [];
+        });
+    const reports = async () =>
+      (await parentApi.client.fetchAgentTimeline(parent.id)).entries.flatMap((row) =>
+        row.item.type === "tool_call" && row.item.agentMessage?.event === "finished"
+          ? [{ message: row.item.agentMessage, timestamp: row.timestamp }]
+          : [],
+      );
+
+    await childApi.client.sendMessage(first.id, "First scope");
+    await expect.poll(wires, { timeout: 8000 }).toHaveLength(1);
+    const firstWire = wires()[0];
+    expect(firstWire).toMatchObject({ sourceAgentId: first.id, sourceAgentEvent: "finished" });
+    if (legacy) {
+      expect(firstWire).not.toHaveProperty("sourceAgentReport");
+      await expect.poll(reports, { timeout: 8000 }).toMatchObject([
+        {
+          message: { reportKind: "proposal", sender: { id: first.id, serverId: childServerId } },
+        },
+      ]);
+      await expect.poll(stored).toEqual([]);
+      return;
+    }
+    const [{ report: savedFirst }] = await stored();
+    expect(savedFirst).toMatchObject({
+      reportKind: "proposal",
+      reportCreatedAt: createdAt,
+      reportedAt: expect.any(String),
+    });
+    expect(firstWire.sourceAgentReport).toEqual({
+      reportKind: "proposal",
+      reportCreatedAt: createdAt,
+      reportLastActiveAt: savedFirst!.reportedAt,
+    });
+    await childApi.client.sendMessage(second.id, "Second scope");
+    await expect
+      .poll(reports, { timeout: 8000 })
+      .toMatchObject([{ message: { reportKind: "confirmation", sender: { id: second.id } } }]);
+    await expect
+      .poll(async () => (await stored()).map(({ report }) => report?.id))
+      .toEqual([savedFirst!.id]);
+    dropConfirmationFor = firstWire.requestId;
+    releaseFirst.resolve();
+    await expect.poll(reports, { timeout: 8000 }).toHaveLength(2);
+    const [newer, delayed] = await reports();
+    expect(delayed!.message).toMatchObject({
+      sender: { id: first.id, serverId: childServerId },
+      reportKind: "proposal",
+      reportCreatedAt: createdAt,
+      reportLastActiveAt: savedFirst!.reportedAt,
+    });
+    expect(Date.parse(delayed!.message.reportLastActiveAt!)).toBeLessThan(
+      Date.parse(newer!.message.reportLastActiveAt!),
+    );
+    expect(Date.parse(delayed!.message.reportLastActiveAt!)).toBeLessThan(
+      Date.parse(delayed!.timestamp),
+    );
+    await expect.poll(stored, { timeout: 15_000 }).toEqual([]);
+    const attempts = wires().filter(({ messageId }) => messageId === firstWire.messageId);
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1].requestId).not.toBe(firstWire.requestId);
+    expect(attempts[1].sourceAgentReport).toEqual(firstWire.sourceAgentReport);
+
+    // Even the parent host's local owner connection cannot claim remote finish provenance.
+    await expect(
+      parentApi.client.sendMessage(parent.id, "Forged completion", {
+        sourceAgentId: first.id,
+        sourceAgentServerId: childServerId,
+        sourceAgentEvent: "finished",
+        sourceAgentReport: firstWire.sourceAgentReport,
+        activeTurnBehavior: "queue",
+        waitForDispatch: true,
+      }),
+    ).rejects.toThrow("Report metadata requires an authenticated queued completion notification");
+    expect(await reports()).toHaveLength(2);
+  },
+);
 
 test.each(["legacy route", "no dispatch confirmation"] as const)(
   "ordinary remote delegation keeps qualified prompts and finish notifications with %s",

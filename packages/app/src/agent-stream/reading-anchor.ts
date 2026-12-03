@@ -11,6 +11,7 @@ const edgeOf = (row: RowGeometry, edge: DisclosureTriggerEdge) =>
 
 // A row must clear the reading line before the next row takes ownership.
 const READING_POSITION_OFFSET_PX = 8;
+export const MIN_VISIBLE_ROW_OVERLAP_PX = 24;
 export interface ReadingRowReplacements {
   get(id: string): string | undefined;
 }
@@ -46,6 +47,19 @@ export function createReadingAnchor() {
     getRowId,
     getReadingRowId: (scrollTop: number) =>
       readingRow(scrollTop)?.id ?? geometry.at(-1)?.id ?? null,
+    getVisibleRowIds: (scrollTop: number, viewportHeight: number): string[] => {
+      if (!(viewportHeight > 0) || geometry.length === 0) return [];
+      const viewBottom = scrollTop + viewportHeight;
+      const visible: string[] = [];
+      for (const row of geometry) {
+        if (!(row.height > 0)) continue;
+        const overlap = Math.min(row.top + row.height, viewBottom) - Math.max(row.top, scrollTop);
+        if (overlap >= Math.min(MIN_VISIBLE_ROW_OVERLAP_PX, row.height)) {
+          visible.push(row.id);
+        }
+      }
+      return visible;
+    },
     project,
     reset() {
       anchor = null;

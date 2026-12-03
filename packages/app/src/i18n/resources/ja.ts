@@ -34,7 +34,6 @@ export const ja: TranslationResources = {
         newChanges: "新しい更新",
         reviewRequest: "レビュー依頼",
         active: "進行中",
-        inboxCount: "未読の結論：{{total}} 件",
       },
       historyFold: {
         collapse: "以前の項目を折りたたむ（{{count}} 件）",
@@ -1616,11 +1615,6 @@ export const ja: TranslationResources = {
     },
     pinned: {
       title: "固定済み",
-    },
-    unreadConclusions: {
-      title: "未確認の結論",
-      markAllRead: "すべて既読にする",
-      markRead: "既読にする",
     },
     host: {
       noHost: "ホストなし",

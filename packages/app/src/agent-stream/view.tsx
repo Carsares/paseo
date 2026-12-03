@@ -81,7 +81,11 @@ import {
   createZenTurnObserver,
   getResultVisibilitySummary,
 } from "./result-visibility/model";
-import { findLatestAgentSourceGroupId, getAgentSourcePresentation } from "./agent-interactions";
+import {
+  findLatestAgentSourceGroupId,
+  getAgentMessage,
+  getAgentSourcePresentation,
+} from "./agent-interactions";
 import { UnreadAgentSourceContext } from "./source-header";
 import { AgentSourceMessageRow } from "./source-message-row";
 import {
@@ -142,6 +146,8 @@ import {
   type WorkspaceFileOpenRequest,
 } from "@/workspace/file-open";
 import { navigateToWorkspace } from "@/stores/navigation-active-workspace-store";
+import { useAppActivelyFocused } from "@/hooks/use-app-visible";
+import { getIsAppActivelyFocused, subscribeAppActiveFocus } from "@/utils/app-visibility";
 import { useStableEvent } from "@/hooks/use-stable-event";
 import { useForkAgent } from "@/hooks/use-fork-agent";
 import { useOptionalPaneContext } from "@/panels/pane-context";
@@ -153,6 +159,22 @@ import { resolveSelectionForkBoundary, resolveSubagentSpawnTarget } from "./turn
 import { PluginTimelineItemView, useInstalledTimelineTransform } from "@/plugins/timeline";
 import { TimelineSubagentPrompt } from "./timeline-subagent-action";
 import { resolveTimelineSubagentAction, useTimelineSubagentIndex } from "./timeline-subagents";
+import { buildTopicAgentKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
+import {
+  HighlightedSubagentReportContext,
+  SubagentReportDrawer,
+  buildHighlightTargetForReport,
+  buildSubagentReportScopeKey,
+  resolveVisibleReportIds,
+  useIsSubagentReportHighlighted,
+  useSubagentReportsController,
+  type SubagentReportEntry,
+} from "./subagent-reports";
+import {
+  extractSubagentReportCorrelationId,
+  planUnloadedTimelineSubagentReportJump,
+} from "./subagent-reports/model";
+import { registerPendingTopicReportHighlight } from "./subagent-reports/use-subagent-reports-controller";
 
 function useTimelineCoverage(serverId: string, agentId: string) {
   const coverage = useSessionStore((state) =>
@@ -598,6 +620,12 @@ export interface AgentStreamViewProps {
   canOpenTimelineTopic?: boolean;
   timelineSubagentAnchors?: Parameters<typeof useTimelineSubagentIndex>[0]["anchors"];
   timelineSubagentTasks?: Parameters<typeof useTimelineSubagentIndex>[0]["tasks"];
+  /** Enabled only for the current workspace's Main Session (both topic and legacy non-topic). */
+  subagentReportsConfig?: {
+    workspaceId: string;
+    workspaceHasTopic: boolean;
+    isPaneFocused: boolean;
+  };
   historyPagination?: {
     hasOlder: boolean;
     isLoadingOlder: boolean;
@@ -841,6 +869,7 @@ interface StreamExpansionProvidersProps {
   userMessageExpansion: ReturnType<typeof useAgentUserMessageExpansion>;
   assistantMessageExpansion: ReturnType<typeof useAgentAssistantMessageExpansion>;
   unreadSourceGroupId: string | null;
+  highlightedSubagentReport: ReturnType<typeof useSubagentReportsController>["highlightedTarget"];
   children: ReactNode;
 }
 
@@ -849,18 +878,508 @@ function StreamExpansionProviders({
   userMessageExpansion,
   assistantMessageExpansion,
   unreadSourceGroupId,
+  highlightedSubagentReport,
   children,
 }: StreamExpansionProvidersProps) {
   return (
-    <ToolCallExpansionContext.Provider value={toolCallExpansion}>
-      <UserMessageExpansionContext.Provider value={userMessageExpansion}>
-        <AssistantMessageExpansionContext.Provider value={assistantMessageExpansion}>
-          <UnreadAgentSourceContext.Provider value={unreadSourceGroupId}>
-            {children}
-          </UnreadAgentSourceContext.Provider>
-        </AssistantMessageExpansionContext.Provider>
-      </UserMessageExpansionContext.Provider>
-    </ToolCallExpansionContext.Provider>
+    <MessageOuterSpacingProvider disableOuterSpacing>
+      <HighlightedSubagentReportContext.Provider value={highlightedSubagentReport}>
+        <ToolCallExpansionContext.Provider value={toolCallExpansion}>
+          <UserMessageExpansionContext.Provider value={userMessageExpansion}>
+            <AssistantMessageExpansionContext.Provider value={assistantMessageExpansion}>
+              <UnreadAgentSourceContext.Provider value={unreadSourceGroupId}>
+                {children}
+              </UnreadAgentSourceContext.Provider>
+            </AssistantMessageExpansionContext.Provider>
+          </UserMessageExpansionContext.Provider>
+        </ToolCallExpansionContext.Provider>
+      </HighlightedSubagentReportContext.Provider>
+    </MessageOuterSpacingProvider>
+  );
+}
+
+const HIGHLIGHTED_REPORT_DATASET = { subagentReportHighlighted: "true" };
+const MAX_SUBAGENT_REPORT_HISTORY_FETCHES = 4;
+
+function streamItemMatchesReportSourceIdentity(
+  item: StreamItem,
+  report: SubagentReportEntry,
+  resolvedServerId: string,
+): boolean {
+  const message = getAgentMessage(item);
+  if (!message) return false;
+  const senderServerId = message.sender.serverId ?? resolvedServerId;
+  return senderServerId === report.sourceServerId && message.sender.id === report.sourceAgentId;
+}
+
+function findUniqueStreamItem(
+  presentation: StreamPresentationResult,
+  predicate: (item: StreamItem) => boolean,
+): StreamItem | undefined {
+  const seen = new Set<string>();
+  const matches: StreamItem[] = [];
+  for (const list of [
+    presentation.sourceTail,
+    presentation.sourceHead,
+    presentation.tail,
+    presentation.head,
+  ]) {
+    for (const item of list) {
+      if (seen.has(item.id) || !predicate(item)) continue;
+      seen.add(item.id);
+      matches.push(item);
+      if (matches.length > 1) return undefined;
+    }
+  }
+  return matches[0];
+}
+
+function findLoadedSubagentReportItem(
+  presentation: StreamPresentationResult,
+  report: SubagentReportEntry,
+  resolvedServerId: string,
+): StreamItem | undefined {
+  if (report.streamItemId) {
+    const exact = findUniqueStreamItem(presentation, (item) => item.id === report.streamItemId);
+    if (exact) return exact;
+    // When an exact streamItemId is known, never map an offscreen report onto a different
+    // loaded same-source row.
+    return undefined;
+  }
+  if (report.streamMessageId) {
+    const byMessage = findUniqueStreamItem(
+      presentation,
+      (item) =>
+        getStreamItemMessageId(item) === report.streamMessageId &&
+        streamItemMatchesReportSourceIdentity(item, report, resolvedServerId),
+    );
+    if (byMessage) return byMessage;
+  }
+  const correlationId = extractSubagentReportCorrelationId(report);
+  if (correlationId) {
+    const byCorrelation = findUniqueStreamItem(presentation, (item) => {
+      const message = getAgentMessage(item);
+      if (!message?.reportKind) return false;
+      return (
+        message.reportCorrelationId?.trim() === correlationId &&
+        streamItemMatchesReportSourceIdentity(item, report, resolvedServerId)
+      );
+    });
+    if (byCorrelation) return byCorrelation;
+  }
+  if (report.epoch !== null && report.seq !== null) {
+    return findUniqueStreamItem(
+      presentation,
+      (item) =>
+        item.timelineCursor?.epoch === report.epoch &&
+        item.timelineCursor?.seq === report.seq &&
+        streamItemMatchesReportSourceIdentity(item, report, resolvedServerId),
+    );
+  }
+  return undefined;
+}
+
+function resolveReportTopicKey(report: SubagentReportEntry): string | undefined {
+  if (report.topicKey) return report.topicKey;
+  if (report.taskId) return `task:${report.taskId}`;
+  if (report.rootMessageId) return `msg:${report.rootMessageId}`;
+  return undefined;
+}
+
+function openTopicForSubagentReport(input: {
+  resolvedServerId: string;
+  workspaceId: string;
+  agentId: string;
+  tabId: string | undefined;
+  workspaceHasTopic: boolean;
+  report: SubagentReportEntry;
+}): boolean {
+  const { resolvedServerId, workspaceId, agentId, tabId, workspaceHasTopic, report } = input;
+  if (!workspaceHasTopic || !workspaceId) return false;
+  const targetTopicKey = resolveReportTopicKey(report);
+  if (!targetTopicKey) return false;
+  const replyItemId = report.threadEntryId ? `thread:${report.threadEntryId}` : report.streamItemId;
+  // Require an exact reply target so cross-mode jumps never confirm or highlight without it.
+  if (!replyItemId) return false;
+  const scopeKey = buildSubagentReportScopeKey({
+    serverId: resolvedServerId,
+    workspaceId,
+    mainAgentId: agentId,
+  });
+  const agentKey = buildTopicAgentKey(resolvedServerId, agentId);
+  const topicViewStore = useTopicStreamViewStore.getState();
+  const requestId = topicViewStore.requestScrollToTopic(agentKey, targetTopicKey, true, {
+    workspaceId,
+    tabId,
+    taskId: report.taskId,
+    rootMessageId: report.rootMessageId,
+    attention: { kind: "reply", itemId: replyItemId },
+  });
+  registerPendingTopicReportHighlight(scopeKey, requestId, buildHighlightTargetForReport(report));
+  topicViewStore.setViewMode(agentKey, "topics");
+  return true;
+}
+
+function useSubagentReportTimelineJump(input: {
+  isActive: boolean;
+  resolvedServerId: string;
+  workspaceId: string;
+  workspaceHasTopic: boolean;
+  tabId: string | undefined;
+  agentId: string;
+  presentation: StreamPresentationResult;
+  mountedMessageIds: { has: (messageId: string) => boolean };
+  revealLoadedMessage: (messageId: string) => boolean;
+  setToolCallGroupExpanded: (groupId: string, expanded: boolean) => void;
+  scrollViewportToMessage: (
+    messageId: string,
+    completion: StreamMessageScrollCompletion,
+  ) => boolean;
+  cancelTailRequest: () => void;
+  handleTimelineHistoryLoadError: () => void;
+  hasOlderTimeline: boolean;
+  isLoadingOlderTimeline: boolean;
+  loadOlderTimeline: () => boolean | Promise<boolean>;
+}) {
+  const {
+    isActive,
+    resolvedServerId,
+    workspaceId,
+    workspaceHasTopic,
+    tabId,
+    agentId,
+    presentation,
+    mountedMessageIds,
+    revealLoadedMessage,
+    setToolCallGroupExpanded,
+    scrollViewportToMessage,
+    cancelTailRequest,
+    handleTimelineHistoryLoadError,
+    hasOlderTimeline,
+    isLoadingOlderTimeline,
+    loadOlderTimeline,
+  } = input;
+  const [pendingJump, setPendingJump] = useState<{
+    requestId: number;
+    report: SubagentReportEntry;
+    onLanded: () => void;
+  } | null>(null);
+  const counterRef = useRef(0);
+  const inFlightRef = useRef<number | null>(null);
+  const settledRef = useRef<number | null>(null);
+  const olderFetchRef = useRef<{
+    requestId: number;
+    attempts: number;
+    inFlight: boolean;
+    exhausted: boolean;
+  }>({ requestId: 0, attempts: 0, inFlight: false, exhausted: false });
+  const abortRef = useRef<AbortController | null>(null);
+  const [fetchTick, setFetchTick] = useState(0);
+  const runLoadOlderTimeline = useStableEvent(loadOlderTimeline);
+
+  const requestJump = useStableEvent((report: SubagentReportEntry, onLanded: () => void) => {
+    cancelTailRequest();
+    counterRef.current += 1;
+    setPendingJump({ requestId: counterRef.current, report, onLanded });
+  });
+
+  const activeJumpId = pendingJump?.requestId;
+  useEffect(
+    () => () => {
+      const abort = abortRef.current;
+      abortRef.current = null;
+      abort?.abort();
+    },
+    [isActive, activeJumpId],
+  );
+
+  useEffect(() => {
+    if (!isActive) {
+      counterRef.current += 1;
+      setPendingJump(null);
+    }
+  }, [isActive]);
+
+  useEffect(() => {
+    if (!pendingJump) return;
+    return subscribeAppActiveFocus((focused) => {
+      if (focused) return;
+      counterRef.current += 1;
+      const abort = abortRef.current;
+      abortRef.current = null;
+      abort?.abort();
+      setPendingJump(null);
+    });
+  }, [pendingJump]);
+
+  useEffect(() => {
+    if (!pendingJump || !isActive) return;
+    const { requestId, report, onLanded } = pendingJump;
+    const clearIfCurrent = () => {
+      setPendingJump((current) => (current?.requestId === requestId ? null : current));
+    };
+    const loadedItem = findLoadedSubagentReportItem(presentation, report, resolvedServerId);
+    if (loadedItem) {
+      if (abortRef.current) return;
+      const loadedMessageId = getStreamItemMessageId(loadedItem);
+      if (
+        presentation.turns.hostIdByFoldedMessageId.has(loadedMessageId) &&
+        revealLoadedMessage(loadedMessageId)
+      ) {
+        return;
+      }
+      const scrollRowMessageId = resolveLoadedTopicJumpRowId(
+        loadedItem,
+        presentation,
+        setToolCallGroupExpanded,
+      );
+      if (!mountedMessageIds.has(scrollRowMessageId) && revealLoadedMessage(scrollRowMessageId)) {
+        return;
+      }
+      const request = new AbortController();
+      abortRef.current = request;
+      let retryFrame: number | undefined;
+      let attempts = 0;
+      const finish = (landed: boolean) => {
+        if (abortRef.current === request) {
+          abortRef.current = null;
+        }
+        if (
+          !request.signal.aborted &&
+          counterRef.current === requestId &&
+          getIsAppActivelyFocused()
+        ) {
+          if (landed) onLanded();
+          clearIfCurrent();
+        } else if (counterRef.current === requestId) {
+          clearIfCurrent();
+        }
+      };
+      const attemptScroll = () => {
+        if (request.signal.aborted) return;
+        if (
+          scrollViewportToMessage(scrollRowMessageId, {
+            signal: request.signal,
+            onSettled: finish,
+          })
+        ) {
+          return;
+        }
+        if (++attempts < 24) retryFrame = requestAnimationFrame(attemptScroll);
+        else finish(false);
+      };
+      request.signal.addEventListener(
+        "abort",
+        () => {
+          if (retryFrame !== undefined) cancelAnimationFrame(retryFrame);
+        },
+        { once: true },
+      );
+      attemptScroll();
+      return;
+    }
+
+    if (olderFetchRef.current.requestId !== requestId) {
+      olderFetchRef.current = { requestId, attempts: 0, inFlight: false, exhausted: false };
+    }
+    const olderFetch = olderFetchRef.current;
+    const action = planUnloadedTimelineSubagentReportJump({
+      report,
+      workspaceHasTopic,
+      hasOlderTimeline,
+      cursorFetchSettled: settledRef.current === requestId,
+      olderHistoryExhausted:
+        olderFetch.exhausted || olderFetch.attempts >= MAX_SUBAGENT_REPORT_HISTORY_FETCHES,
+    });
+
+    if (action.kind === "fetch_cursor") {
+      if (inFlightRef.current !== requestId) {
+        void runTopicJumpTimelineFetch({
+          resolvedServerId,
+          agentId,
+          epoch: action.epoch,
+          seq: action.seq,
+          requestId,
+          isCurrentRequest: () => counterRef.current === requestId,
+          inFlightRef,
+          settledRef,
+          onSettledSuccess: () => setFetchTick((value) => value + 1),
+          onError: () => {
+            handleTimelineHistoryLoadError();
+            clearIfCurrent();
+          },
+        });
+      }
+      return;
+    }
+
+    if (action.kind === "load_older_for_correlation") {
+      if (olderFetch.inFlight || isLoadingOlderTimeline) return;
+      olderFetch.attempts += 1;
+      olderFetch.inFlight = true;
+      void (async () => {
+        let loaded = false;
+        try {
+          loaded = Boolean(await runLoadOlderTimeline());
+        } catch {
+          loaded = false;
+        }
+        if (olderFetch.requestId === requestId) {
+          olderFetch.inFlight = false;
+          if (!loaded) {
+            olderFetch.exhausted = true;
+          }
+        }
+        if (counterRef.current !== requestId) return;
+        setFetchTick((value) => value + 1);
+      })();
+      return;
+    }
+
+    if (action.kind === "open_topic") {
+      openTopicForSubagentReport({
+        resolvedServerId,
+        workspaceId,
+        agentId,
+        tabId,
+        workspaceHasTopic,
+        report,
+      });
+      clearIfCurrent();
+      return;
+    }
+
+    if (report.epoch !== null && report.seq !== null && settledRef.current === requestId) {
+      handleTimelineHistoryLoadError();
+    }
+    clearIfCurrent();
+  }, [
+    agentId,
+    fetchTick,
+    handleTimelineHistoryLoadError,
+    hasOlderTimeline,
+    isActive,
+    isLoadingOlderTimeline,
+    mountedMessageIds,
+    pendingJump,
+    presentation,
+    resolvedServerId,
+    revealLoadedMessage,
+    runLoadOlderTimeline,
+    scrollViewportToMessage,
+    setToolCallGroupExpanded,
+    tabId,
+    workspaceHasTopic,
+    workspaceId,
+  ]);
+
+  return requestJump;
+}
+
+function useTimelineSubagentReportsSection(input: {
+  subagentReportsConfig: AgentStreamViewProps["subagentReportsConfig"];
+  isActive: boolean;
+  resolvedServerId: string;
+  agentId: string;
+  presentation: StreamPresentationResult;
+  mountedMessageIds: { has: (messageId: string) => boolean };
+  revealLoadedMessage: (messageId: string) => boolean;
+  setToolCallGroupExpanded: (groupId: string, expanded: boolean) => void;
+  scrollViewportToMessage: (
+    messageId: string,
+    completion: StreamMessageScrollCompletion,
+  ) => boolean;
+  cancelTailRequest: () => void;
+  handleTimelineHistoryLoadError: () => void;
+  hasOlderTimeline: boolean;
+  isLoadingOlderTimeline: boolean;
+  loadOlderTimeline: () => boolean | Promise<boolean>;
+  findItems: readonly StreamItem[];
+  displayedRows: readonly StreamItem[];
+}) {
+  const paneContext = useOptionalPaneContext();
+  const isAppActivelyFocused = useAppActivelyFocused();
+
+  const workspaceId = input.subagentReportsConfig?.workspaceId ?? "";
+  const workspaceHasTopic = input.subagentReportsConfig?.workspaceHasTopic ?? false;
+  const isPaneFocused = input.subagentReportsConfig?.isPaneFocused ?? false;
+
+  const handleJumpToSubagentReport = useSubagentReportTimelineJump({
+    isActive: input.isActive && isPaneFocused && isAppActivelyFocused,
+    resolvedServerId: input.resolvedServerId,
+    workspaceId,
+    workspaceHasTopic,
+    tabId: paneContext?.tabId,
+    agentId: input.agentId,
+    presentation: input.presentation,
+    mountedMessageIds: input.mountedMessageIds,
+    revealLoadedMessage: input.revealLoadedMessage,
+    setToolCallGroupExpanded: input.setToolCallGroupExpanded,
+    scrollViewportToMessage: input.scrollViewportToMessage,
+    cancelTailRequest: input.cancelTailRequest,
+    handleTimelineHistoryLoadError: input.handleTimelineHistoryLoadError,
+    hasOlderTimeline: input.hasOlderTimeline,
+    isLoadingOlderTimeline: input.isLoadingOlderTimeline,
+    loadOlderTimeline: input.loadOlderTimeline,
+  });
+
+  const subagentReports = useSubagentReportsController({
+    enabled: Boolean(workspaceId),
+    serverId: input.resolvedServerId,
+    workspaceId,
+    mainAgentId: input.agentId,
+    workspaceHasTopic,
+    isPaneFocused,
+    items: input.findItems,
+    onJumpToReport: handleJumpToSubagentReport,
+  });
+
+  // When a correlated report was clicked while only its Topic copy was loaded, its Timeline row
+  // ID arrives only after older history loads. Enrich the transient highlight target from the
+  // refreshed report projection so the landed Timeline row receives the highlight cleanly.
+  const highlightedSubagentReport = useMemo(() => {
+    const target = subagentReports.highlightedTarget;
+    if (!target || target.streamItemId) return target;
+    const matched = subagentReports.reports.find((report) => report.id === target.reportId);
+    if (!matched?.streamItemId) return target;
+    return { ...target, streamItemId: matched.streamItemId };
+  }, [subagentReports.highlightedTarget, subagentReports.reports]);
+
+  const onVisibleRowIdsChange = useStableEvent((visibleRowIds: readonly string[]) => {
+    if (!subagentReports.enabled) return;
+    const visibleReportIds = resolveVisibleReportIds({
+      visibleRowIds,
+      displayedRows: input.displayedRows,
+      reports: subagentReports.reports,
+    });
+    subagentReports.reportVisibleReportIds(visibleReportIds);
+  });
+
+  return {
+    subagentReports,
+    highlightedSubagentReport,
+    onVisibleRowIdsChange: subagentReports.enabled ? onVisibleRowIdsChange : undefined,
+  };
+}
+
+function renderSubagentReportsOverlay(controller: ReturnType<typeof useSubagentReportsController>) {
+  if (!controller.enabled) return null;
+  return (
+    <SubagentReportDrawer
+      open={controller.drawerOpen}
+      onClose={controller.closeDrawer}
+      groups={controller.groups}
+      totalCount={controller.totalCount}
+      sortBy={controller.sortBy}
+      groupPages={controller.groupPages}
+      collapsedGroups={controller.collapsedGroups}
+      activeReportId={controller.activeReportId}
+      onSortChange={controller.setSortBy}
+      onToggleGroup={controller.toggleGroupCollapsed}
+      onChangeGroupPage={controller.setGroupPage}
+      onSelectReport={controller.handleSelectReport}
+      onOpenSubagent={controller.handleOpenSubagent}
+    />
   );
 }
 
@@ -1092,6 +1611,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       canOpenTimelineTopic,
       timelineSubagentAnchors,
       timelineSubagentTasks,
+      subagentReportsConfig,
       historyPagination,
     },
     ref,
@@ -2051,19 +2571,6 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
 
     const { boundary, auxiliary } = renderModel;
 
-    const handleReadingPositionChange = useStableEvent((rowId: string | null) => {
-      const row =
-        rowId === null
-          ? undefined
-          : (layoutHistoryItemById.get(rowId) ?? layoutLiveHeadItemById.get(rowId));
-      chatOutline.reportReadingPosition(
-        row?.item.timelineCursor?.seq ?? null,
-        row?.item.kind === "user_message" &&
-          !row.item.sender &&
-          !getAgentSourcePresentation(row.item),
-      );
-    });
-
     const renderHistoryRow = useCallback(
       (item: StreamItem) =>
         renderStreamRow({
@@ -2155,6 +2662,45 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       () => [...presentation.sourceTail, ...presentation.sourceHead],
       [presentation.sourceHead, presentation.sourceTail],
     );
+    const displayedRows = useMemo(
+      () => [...visibleHistory, ...renderModel.segments.liveHead],
+      [renderModel.segments.liveHead, visibleHistory],
+    );
+    const {
+      subagentReports,
+      highlightedSubagentReport,
+      onVisibleRowIdsChange: handleVisibleRowIdsChange,
+    } = useTimelineSubagentReportsSection({
+      subagentReportsConfig,
+      isActive,
+      resolvedServerId,
+      agentId,
+      presentation,
+      mountedMessageIds,
+      revealLoadedMessage,
+      setToolCallGroupExpanded,
+      scrollViewportToMessage,
+      cancelTailRequest,
+      handleTimelineHistoryLoadError,
+      hasOlderTimeline: remoteHasOlder,
+      isLoadingOlderTimeline: remoteIsLoadingOlder,
+      loadOlderTimeline: loadRemoteOlder,
+      findItems,
+      displayedRows,
+    });
+    const handleReadingPositionChange = useStableEvent((rowId: string | null) => {
+      const row =
+        rowId === null
+          ? undefined
+          : (layoutHistoryItemById.get(rowId) ?? layoutLiveHeadItemById.get(rowId));
+      chatOutline.reportReadingPosition(
+        row?.item.timelineCursor?.seq ?? null,
+        row?.item.kind === "user_message" &&
+          !row.item.sender &&
+          !getAgentSourcePresentation(row.item),
+      );
+    });
+
     const activePromptBar = createActivePromptBarSlots({
       prompts: chatOutline.prompts,
       activePrompt: chatOutline.activePrompt,
@@ -2189,12 +2735,13 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
               subagentSpawnMode={spawnTarget?.mode}
               onSpawnSubagentFromSelection={onSpawnSubagentFromSelection}
             >
-              <MessageOuterSpacingProvider disableOuterSpacing>
+              <View style={stylesheet.streamViewportHost}>
                 <StreamExpansionProviders
                   toolCallExpansion={toolCallExpansion}
                   userMessageExpansion={userMessageExpansion}
                   assistantMessageExpansion={assistantMessageExpansion}
                   unreadSourceGroupId={unreadSourceGroupId}
+                  highlightedSubagentReport={highlightedSubagentReport}
                 >
                   <NativeReadingEpochContext.Provider value={timelineEpoch}>
                     {streamRenderStrategy.render({
@@ -2213,6 +2760,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
                       revealInitialHistory,
                       onNearBottomChange: nearBottom.set,
                       onReadingPositionChange: handleReadingPositionChange,
+                      onVisibleRowIdsChange: handleVisibleRowIdsChange,
                       onNearHistoryStart: loadOlder,
                       isLoadingOlderHistory: isLoadingOlder,
                       hasOlderHistory: hasOlder,
@@ -2226,20 +2774,21 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
                     })}
                   </NativeReadingEpochContext.Provider>
                 </StreamExpansionProviders>
-              </MessageOuterSpacingProvider>
-              {renderChatOutlineRail(outlineInset, chatOutline, jumpToOutlinePrompt)}
-              {activePromptBar.native}
-              <ScrollToBottomButton
-                nearBottom={nearBottom}
-                isTimelineDetached={isTimelineDetached}
-                bottomOffset={scrollToBottomOffset}
-                onPress={scrollToBottom}
-                client={client}
-                serverId={resolvedServerId}
-                agentId={agentId}
-                timelineEpoch={timelineEpoch}
-                isActive={isActive}
-              />
+                {renderChatOutlineRail(outlineInset, chatOutline, jumpToOutlinePrompt)}
+                {renderSubagentReportsOverlay(subagentReports)}
+                {activePromptBar.native}
+                <ScrollToBottomButton
+                  nearBottom={nearBottom}
+                  isTimelineDetached={isTimelineDetached}
+                  bottomOffset={scrollToBottomOffset}
+                  onPress={scrollToBottom}
+                  client={client}
+                  serverId={resolvedServerId}
+                  agentId={agentId}
+                  timelineEpoch={timelineEpoch}
+                  isActive={isActive}
+                />
+              </View>
             </AssistantSelectionCopySurface>
           </AllowSubagentForkContext.Provider>
         </ToolCallSheetProvider>
@@ -2350,6 +2899,14 @@ function collectStreamDisplayDiffs(left: AgentStreamViewProps, right: AgentStrea
     reasons.push("timelineSubagentAnchors");
   if (left.timelineSubagentTasks !== right.timelineSubagentTasks)
     reasons.push("timelineSubagentTasks");
+  if (
+    left.subagentReportsConfig?.workspaceId !== right.subagentReportsConfig?.workspaceId ||
+    left.subagentReportsConfig?.workspaceHasTopic !==
+      right.subagentReportsConfig?.workspaceHasTopic ||
+    left.subagentReportsConfig?.isPaneFocused !== right.subagentReportsConfig?.isPaneFocused
+  ) {
+    reasons.push("subagentReportsConfig");
+  }
   return reasons;
 }
 
@@ -2457,12 +3014,19 @@ function ToolCallSlot({
   onInlineDetailsExpandedChangeByItemId,
   ...rest
 }: ToolCallSlotProps) {
+  const isHighlighted = useIsSubagentReportHighlighted(itemId);
   const handleExpandedChange = useCallback(
     (expanded: boolean) => onInlineDetailsExpandedChangeByItemId(itemId, expanded),
     [onInlineDetailsExpandedChangeByItemId, itemId],
   );
-  return (
+  const call = (
     <ToolCall {...rest} itemId={itemId} onInlineDetailsExpandedChange={handleExpandedChange} />
+  );
+  if (!isHighlighted) return call;
+  return (
+    <View style={stylesheet.highlightedSubagentReportRow} dataSet={HIGHLIGHTED_REPORT_DATASET}>
+      {call}
+    </View>
   );
 }
 
@@ -2470,6 +3034,18 @@ const stylesheet = StyleSheet.create((theme) => ({
   container: {
     flex: 1,
     backgroundColor: theme.colors.surface0,
+  },
+  streamViewportHost: {
+    flex: 1,
+    minHeight: 0,
+    position: "relative",
+  },
+  highlightedSubagentReportRow: {
+    backgroundColor: theme.colors.surface2,
+    borderRadius: theme.borderRadius.md,
+    paddingHorizontal: theme.spacing[2],
+    paddingVertical: theme.spacing[1],
+    marginHorizontal: -theme.spacing[2],
   },
   contentWrapper: {
     width: "100%",

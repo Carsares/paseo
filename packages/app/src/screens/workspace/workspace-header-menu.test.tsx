@@ -16,6 +16,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "@/i18n/i18next";
 import {
+  buildSubagentReportScopeKey,
+  useSubagentReportsStore,
+} from "@/agent-stream/subagent-reports/store";
+import {
   WorkspaceHeaderMenuDesktop,
   WorkspaceHeaderMenuMobile,
   type WorkspaceHeaderMenuMobileProps,
@@ -219,6 +223,12 @@ const emptyScripts: WorkspaceHeaderMenuMobileProps["scripts"] = {
   onOpenUrlInBrowserTab: noop,
 };
 
+const REPORT_DIRECTORY_SCOPE = {
+  serverId: "server-1",
+  workspaceId: "workspace-1",
+  mainAgentId: "main-1",
+};
+
 describe("WorkspaceHeaderMenuMobile", () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -313,5 +323,67 @@ describe("WorkspaceHeaderMenuMobile", () => {
     expect(container.querySelector('[role="dialog"]')?.textContent).toContain("workspace-1/main-1");
     act(() => fireEvent.click(container.querySelector('[role="dialog"] button')!));
     expect(container.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("exposes session reports menu entry in both desktop and mobile overflow menus whenever non-empty and opens the shared drawer", () => {
+    useSubagentReportsStore.getState().resetAll();
+    const scopeKey = buildSubagentReportScopeKey(REPORT_DIRECTORY_SCOPE);
+    useSubagentReportsStore.getState().publishSummary(scopeKey, {
+      totalCount: 3,
+      warningCount: 1,
+      isWideRailDocked: false,
+    });
+
+    // Mobile compact menu shows the entry inside `⋯` and opens the drawer.
+    renderMenu({ reportDirectoryScope: REPORT_DIRECTORY_SCOPE });
+    clickTestId("workspace-header-menu-trigger");
+    expect(
+      container.querySelector('[data-testid="workspace-header-subagent-reports"]'),
+    ).not.toBeNull();
+    clickTestId("workspace-header-subagent-reports");
+    expect(useSubagentReportsStore.getState().scopes[scopeKey]?.drawerOpen).toBe(true);
+
+    // Desktop menu uses the exact same `⋯` overflow entry at all widths (0 standalone header buttons).
+    act(() => {
+      useSubagentReportsStore.getState().setDrawerOpen(scopeKey, false);
+    });
+    act(() =>
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <WorkspaceHeaderMenuDesktop
+            currentBranchName={null}
+            showWorkspaceSetup={false}
+            importAgentDisabled
+            copyPathDisabled
+            onOpenImportSheet={noop}
+            onCopyWorkspacePath={noop}
+            onCopyBranchName={noop}
+            onOpenSetupTab={noop}
+            reportDirectoryScope={REPORT_DIRECTORY_SCOPE}
+          />
+        </QueryClientProvider>,
+      ),
+    );
+    expect(
+      container.querySelector('[data-testid="workspace-header-subagent-reports-trigger"]'),
+    ).toBeNull();
+    clickTestId("workspace-header-menu-trigger");
+    expect(
+      container.querySelector('[data-testid="workspace-header-subagent-reports"]'),
+    ).not.toBeNull();
+    clickTestId("workspace-header-subagent-reports");
+    expect(useSubagentReportsStore.getState().scopes[scopeKey]?.drawerOpen).toBe(true);
+
+    // Entry hides when there are 0 reports.
+    act(() => {
+      useSubagentReportsStore.getState().publishSummary(scopeKey, {
+        totalCount: 0,
+        warningCount: 0,
+        isWideRailDocked: false,
+      });
+    });
+    clickTestId("workspace-header-menu-trigger");
+    expect(container.querySelector('[data-testid="workspace-header-subagent-reports"]')).toBeNull();
+    useSubagentReportsStore.getState().resetAll();
   });
 });

@@ -1,0 +1,3240 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import type { AgentMessage, AgentReportKind } from "@getpaseo/protocol/agent-message";
+import type { TopicThreadEntry } from "@getpaseo/protocol/messages";
+import { PortalProvider } from "@gorhom/portal";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { View } from "react-native";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { page } from "vitest/browser";
+import { createQuoteAttachment } from "@/attachments/quote";
+import { dispatchComposerAgentMessage } from "@/composer/actions";
+import { createMessageSubmissionWriter } from "@/composer/submission/writer";
+import { RetainedPanel } from "@/components/retained-panel";
+import { ToastProvider } from "@/contexts/toast-context";
+import { APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS } from "@/hooks/use-settings/storage";
+import { i18n } from "@/i18n/i18next";
+import { KeyboardActionDispatcherProvider } from "@/keyboard/keyboard-action-dispatcher-context";
+import {
+  PaneFocusProvider,
+  PaneProvider,
+  createPaneFocusContextValue,
+  type PaneContextValue,
+} from "@/panels/pane-context";
+import { getHostRuntimeStore, type HostRuntimeSnapshot } from "@/runtime/host-runtime";
+import { useSessionStore } from "@/stores/session-store";
+import { useTopicInboxReadStore } from "@/stores/topic-inbox-read-store";
+import { buildTopicAgentKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
+import { openSubagentFromTopic } from "@/subagents/open-from-topic";
+import { DEFAULT_CONTENT_MAX_WIDTH } from "@/styles/theme";
+import { workspaceTopicReadQueryKey } from "@/topic-read/queries";
+import {
+  workspaceTopicAnchorsQueryKey,
+  workspaceTopicEntriesQueryKey,
+} from "@/topic-threads/queries";
+import type { PendingPermission } from "@/types/shared";
+import type { StreamItem, ToolCallItem, UserMessageItem } from "@/types/stream";
+import { WorkspaceHeaderMenuDesktop } from "@/screens/workspace/workspace-header-menu";
+import { submitActiveTopicReply } from "../topic-card/submit-topic-reply";
+import { TopicStreamList } from "../topic-card/topic-stream-list";
+import { TOPIC_VIEWPORT_AUTO_READ_MS } from "../topic-card/use-topic-viewport-read";
+import { AgentStreamView, type AgentStreamViewProps } from "../view";
+import {
+  HighlightedSubagentReportContext,
+  SubagentReportDrawer,
+  buildCanonicalSubagentReportId,
+  buildSubagentReportScopeKey,
+  useIsSubagentReportHighlighted,
+  useSubagentReportsController,
+  useSubagentReportsStore,
+  type SubagentReportEntry,
+} from "./index";
+
+vi.mock("@/subagents/open-from-topic", () => ({
+  openSubagentFromTopic: vi.fn(),
+}));
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const SERVER_ID = "srv-reports";
+const WORKSPACE_ID = "ws-reports";
+const MAIN_AGENT_ID = "main-reports";
+const SCOPE_KEY = buildSubagentReportScopeKey({
+  serverId: SERVER_ID,
+  workspaceId: WORKSPACE_ID,
+  mainAgentId: MAIN_AGENT_ID,
+});
+const TOPIC_BOX_1280 = { width: 1280, height: 400 } as const;
+const FOCUSED_SUBAGENT_REPORTS_CONFIG = {
+  workspaceId: WORKSPACE_ID,
+  workspaceHasTopic: false,
+  isPaneFocused: true,
+} as const;
+
+const pane: PaneContextValue = {
+  serverId: SERVER_ID,
+  workspaceId: WORKSPACE_ID,
+  tabId: "tab-main",
+  host: "main",
+  target: { kind: "agent", agentId: MAIN_AGENT_ID },
+  openTab: () => {},
+  openPreferredTarget: () => {},
+  closeCurrentTab: () => {},
+  retargetCurrentTab: () => {},
+  setCurrentTabState: () => {},
+  openFileInWorkspace: () => {},
+  openImportSheet: () => {},
+};
+
+let container: HTMLDivElement;
+let root: Root;
+let queryClient: QueryClient;
+let previousSessions: ReturnType<typeof useSessionStore.getState>["sessions"];
+let hasFocusSpy: ReturnType<typeof vi.spyOn>;
+
+function seedSession(options: {
+  subagentReportKinds: boolean;
+  workspaceTopicThreads?: boolean;
+  workspaceTopicReadState?: boolean;
+}) {
+  useSessionStore.getState().initializeSession(SERVER_ID, null);
+  const current = useSessionStore.getState().sessions[SERVER_ID]!;
+  useSessionStore.setState({
+    sessions: {
+      ...useSessionStore.getState().sessions,
+      [SERVER_ID]: {
+        ...current,
+        serverInfo: {
+          serverId: SERVER_ID,
+          hostname: null,
+          version: null,
+          ...current.serverInfo,
+          features: {
+            ...current.serverInfo?.features,
+            subagentReportKinds: options.subagentReportKinds,
+            ...(options.workspaceTopicThreads ? { workspaceTopicThreads: true } : {}),
+            ...(options.workspaceTopicReadState ? { workspaceTopicReadState: true } : {}),
+          },
+        },
+        agents: new Map([
+          [
+            "sub-1",
+            {
+              id: "sub-1",
+              serverId: SERVER_ID,
+              title: "Schema Worker",
+              createdAt: new Date("2026-12-03T09:00:00.000Z"),
+            } as never,
+          ],
+        ]),
+      },
+    },
+  });
+}
+
+function makeReportCall(input: {
+  id: string;
+  sourceMessageId: string;
+  reportKind: AgentReportKind;
+  reportCorrelationId?: string;
+  senderId: string;
+  senderServerId?: string;
+  senderTitle?: string;
+  text: string;
+  createdAt: string;
+  lastActiveAt: string;
+  topicKey?: string;
+  rootMessageId?: string;
+  epoch?: string;
+  seq?: number;
+}): ToolCallItem {
+  const agentMessage: AgentMessage = {
+    event: "message",
+    sender: {
+      id: input.senderId,
+      ...(input.senderServerId ? { serverId: input.senderServerId } : {}),
+      ...(input.senderTitle ? { title: input.senderTitle } : {}),
+    },
+    text: input.text,
+    reportKind: input.reportKind,
+    ...(input.reportCorrelationId ? { reportCorrelationId: input.reportCorrelationId } : {}),
+    ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
+    reportCreatedAt: input.createdAt,
+    reportLastActiveAt: input.lastActiveAt,
+  };
+  return {
+    kind: "tool_call",
+    id: input.id,
+    timestamp: new Date(input.lastActiveAt),
+    ...(input.topicKey ? { topicKey: input.topicKey } : {}),
+    ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
+    ...(input.epoch && input.seq !== undefined
+      ? { timelineCursor: { epoch: input.epoch, seq: input.seq } }
+      : {}),
+    payload: {
+      source: "agent",
+      data: {
+        provider: "claude",
+        name: "paseo_report_to_parent",
+        callId: `paseo-agent-message:${input.sourceMessageId}`,
+        status: "completed",
+        error: null,
+        detail: { type: "unknown", input: null, output: null },
+        agentMessage,
+      },
+    },
+  };
+}
+
+function makeHumanReply(input: {
+  id: string;
+  text: string;
+  timestampIso: string;
+  topicKey?: string;
+  epoch?: string;
+  seq?: number;
+}): UserMessageItem {
+  return {
+    kind: "user_message",
+    id: input.id,
+    text: input.text,
+    timestamp: new Date(input.timestampIso),
+    ...(input.topicKey ? { topicKey: input.topicKey } : {}),
+    ...(input.epoch && input.seq !== undefined
+      ? { timelineCursor: { epoch: input.epoch, seq: input.seq } }
+      : {}),
+  };
+}
+
+function streamReportId(streamItemId: string): string {
+  return buildCanonicalSubagentReportId({ streamItemId })!;
+}
+
+function threadReportId(threadEntryId: string): string {
+  return buildCanonicalSubagentReportId({ threadEntryId })!;
+}
+
+function queryByTestId(rootEl: ParentNode, testId: string): HTMLElement | null {
+  return rootEl.querySelector(`[data-testid="${CSS.escape(testId)}"]`) as HTMLElement | null;
+}
+
+function makeBoundQuoteText(sourceMessageId: string, body: string): string {
+  return `> Quoted source (context only): ${JSON.stringify({ sourceMessageId })}\n>\n> Quoted snippet\n\n${body}`;
+}
+
+const HIGHLIGHTED_TRUE = { highlighted: "true" };
+const HIGHLIGHTED_FALSE = { highlighted: "false" };
+const HARNESS_WIDE_STYLE = { width: 1280, height: 640, position: "relative" as const };
+const HARNESS_NARROW_STYLE = { width: 700, height: 640, position: "relative" as const };
+const STREAM_BOX_1280 = { width: 1280, height: 640 };
+const STREAM_BOX_1440 = { width: 1440, height: 640 };
+const DESKTOP_P14_SURFACE_STYLE = { width: 1280, height: 684 };
+const DESKTOP_P14_HEADER_STYLE = {
+  height: 44,
+  flexDirection: "row" as const,
+  alignItems: "center" as const,
+  justifyContent: "flex-end" as const,
+};
+const DESKTOP_P14_BODY_STYLE = { flex: 1, minHeight: 0 };
+const DESKTOP_P14_REPORT_SCOPE = {
+  serverId: SERVER_ID,
+  workspaceId: WORKSPACE_ID,
+  mainAgentId: MAIN_AGENT_ID,
+};
+const NOOP_MENU_ACTION = () => {};
+const LEGACY_MAIN_REPORTS_CONFIG = {
+  workspaceId: WORKSPACE_ID,
+  workspaceHasTopic: false,
+  isPaneFocused: true,
+};
+const TOPIC_MAIN_REPORTS_CONFIG = {
+  workspaceId: WORKSPACE_ID,
+  workspaceHasTopic: true,
+  isPaneFocused: true,
+};
+const AGENT_CONTEXT: AgentStreamViewProps["context"] = {
+  serverId: SERVER_ID,
+  id: MAIN_AGENT_ID,
+  workspaceId: WORKSPACE_ID,
+  cwd: "/tmp",
+  status: "idle",
+};
+const TURN_PRESENTATION = {
+  isActive: false,
+  isCancelling: false,
+  startedAt: null,
+  turnId: null,
+};
+const NO_PERMISSIONS = new Map<string, PendingPermission>();
+const EMPTY_STREAM_HEAD: StreamItem[] = [];
+const EMPTY_PENDING_PERMISSIONS: PendingPermission[] = [];
+
+interface RecordedJump {
+  report: SubagentReportEntry;
+  onLanded: () => void;
+}
+const recordedJumps: RecordedJump[] = [];
+let recordedController: ReturnType<typeof useSubagentReportsController> | undefined;
+
+function recordJump(report: SubagentReportEntry, onLanded: () => void) {
+  recordedJumps.push({ report, onLanded });
+}
+
+function recordController(ctrl: ReturnType<typeof useSubagentReportsController>) {
+  recordedController = ctrl;
+}
+
+function StreamHost({
+  client,
+  paneFocus,
+  children,
+}: {
+  client: QueryClient;
+  paneFocus: ReturnType<typeof createPaneFocusContextValue>;
+  children: React.ReactNode;
+}) {
+  return (
+    <QueryClientProvider client={client}>
+      <PortalProvider>
+        <ToastProvider>
+          <KeyboardActionDispatcherProvider>
+            <PaneFocusProvider value={paneFocus}>
+              <PaneProvider value={pane}>{children}</PaneProvider>
+            </PaneFocusProvider>
+          </KeyboardActionDispatcherProvider>
+        </ToastProvider>
+      </PortalProvider>
+    </QueryClientProvider>
+  );
+}
+
+function HighlightProbeRow({ itemId }: { itemId: string }) {
+  const highlighted = useIsSubagentReportHighlighted(itemId);
+  return (
+    <View
+      testID={`stream-probe-${itemId}`}
+      dataSet={highlighted ? HIGHLIGHTED_TRUE : HIGHLIGHTED_FALSE}
+    />
+  );
+}
+
+interface HarnessProps {
+  enabled?: boolean;
+  workspaceHasTopic?: boolean;
+  isPaneFocused?: boolean;
+  isRetainedActive?: boolean;
+  panelWidth: number;
+  items: StreamItem[];
+  threadEntries?: TopicThreadEntry[];
+  onJump?: (report: SubagentReportEntry, onLanded: () => void) => void;
+  onControllerRef?: (ctrl: ReturnType<typeof useSubagentReportsController>) => void;
+}
+
+function SubagentReportsHarnessInner({
+  enabled = true,
+  workspaceHasTopic = false,
+  isPaneFocused = true,
+  panelWidth,
+  items,
+  threadEntries,
+  onJump = () => {},
+  onControllerRef,
+}: Omit<HarnessProps, "isRetainedActive">) {
+  const controller = useSubagentReportsController({
+    enabled,
+    serverId: SERVER_ID,
+    workspaceId: WORKSPACE_ID,
+    mainAgentId: MAIN_AGENT_ID,
+    workspaceHasTopic,
+    isPaneFocused,
+    items,
+    threadEntries,
+    onJumpToReport: onJump,
+  });
+  onControllerRef?.(controller);
+  return (
+    <View style={panelWidth >= 1268 ? HARNESS_WIDE_STYLE : HARNESS_NARROW_STYLE}>
+      <HighlightedSubagentReportContext.Provider value={controller.highlightedTarget}>
+        {items.map((item) => (
+          <HighlightProbeRow key={item.id} itemId={item.id} />
+        ))}
+      </HighlightedSubagentReportContext.Provider>
+      <SubagentReportDrawer
+        open={controller.drawerOpen}
+        onClose={controller.closeDrawer}
+        groups={controller.groups}
+        totalCount={controller.totalCount}
+        sortBy={controller.sortBy}
+        groupPages={controller.groupPages}
+        collapsedGroups={controller.collapsedGroups}
+        activeReportId={controller.activeReportId}
+        onSortChange={controller.setSortBy}
+        onToggleGroup={controller.toggleGroupCollapsed}
+        onChangeGroupPage={controller.setGroupPage}
+        onSelectReport={controller.handleSelectReport}
+        onOpenSubagent={controller.handleOpenSubagent}
+      />
+    </View>
+  );
+}
+
+function SubagentReportsHarness({ isRetainedActive = true, ...innerProps }: HarnessProps) {
+  return (
+    <QueryClientProvider client={queryClient}>
+      <PortalProvider>
+        <PaneProvider value={pane}>
+          <RetainedPanel active={isRetainedActive}>
+            <SubagentReportsHarnessInner {...innerProps} />
+          </RetainedPanel>
+        </PaneProvider>
+      </PortalProvider>
+    </QueryClientProvider>
+  );
+}
+
+async function renderHarness(element: React.ReactElement) {
+  await act(async () => {
+    root.render(element);
+  });
+}
+
+async function openReportsDrawer() {
+  await act(async () => {
+    useSubagentReportsStore.getState().setDrawerOpen(SCOPE_KEY, true);
+  });
+}
+
+function assertNoPersistentRailAndCenteredColumn(input: {
+  containerEl: HTMLElement;
+  contentEl: HTMLElement;
+  expectedWidth: number;
+  expectedContentWidth: number;
+}) {
+  expect(document.body.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+  expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+  const hostRect = input.containerEl.getBoundingClientRect();
+  const contentRect = input.contentEl.getBoundingClientRect();
+  expect(Math.round(hostRect.width)).toBe(input.expectedWidth);
+  // Content column keeps its exact baseline width without rail compression or reserved inset.
+  expect(Math.abs(contentRect.width - input.expectedContentWidth)).toBeLessThanOrEqual(2);
+  // Content column stays centered inside the host container.
+  const hostCenter = hostRect.left + hostRect.width / 2;
+  const contentCenter = contentRect.left + contentRect.width / 2;
+  expect(Math.abs(contentCenter - hostCenter)).toBeLessThanOrEqual(2);
+}
+
+async function clickTestIdElement(testId: string) {
+  const el = queryByTestId(document.body, testId);
+  expect(el).not.toBeNull();
+  await act(async () => {
+    el!.click();
+  });
+}
+
+async function verifyBoundReplyShrinkNineToSeven(
+  confirmations: StreamItem[],
+  findings: StreamItem[],
+) {
+  const mc9Id = streamReportId("conf-9");
+  const mc8Id = streamReportId("conf-8");
+  const mc7Id = streamReportId("conf-7");
+
+  await openReportsDrawer();
+  await clickTestIdElement("subagent-reports-pager-next-confirmation");
+  expect(
+    queryByTestId(document.body, "subagent-reports-pager-page-confirmation")?.textContent,
+  ).toBe("2/2");
+
+  // Unbound plain text reply (or forged quote text) does NOT shrink 9 -> 8.
+  const baseItems = [...confirmations, ...findings];
+  await renderHarness(
+    <SubagentReportsHarness
+      panelWidth={1280}
+      items={[
+        ...baseItems,
+        makeHumanReply({
+          id: "unbound-text",
+          text: makeBoundQuoteText("mc-9", "Forged text quote without structured binding"),
+          timestampIso: "2026-12-03T11:00:00.000Z",
+        }),
+      ]}
+    />,
+  );
+  expect(
+    queryByTestId(document.body, "subagent-reports-group-count-confirmation")?.textContent,
+  ).toBe("9");
+
+  // Real verified submission path: failed RPC does NOT resolve; verified persisted receipt resolves mc-9 (9 -> 8) then mc-8 (8 -> 7).
+  let receiptSeq = 1;
+  const replyWorkspaceTopic = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("Transient failure"))
+    .mockImplementation(
+      async (req: {
+        workspaceId: string;
+        mainAgentId: string;
+        topicKey: string;
+        taskId?: string;
+        rootMessageId?: string;
+        clientMessageId: string;
+        text: string;
+      }) => {
+        const seq = receiptSeq++;
+        return {
+          workspaceId: req.workspaceId,
+          topicKey: req.topicKey,
+          routedTo: "lead",
+          targetAgentId: "sub-c-9",
+          error: null,
+          entry: {
+            entryId: `persisted-reply-${seq}`,
+            workspaceId: req.workspaceId,
+            mainAgentId: req.mainAgentId,
+            topicKey: req.topicKey,
+            taskId: req.taskId,
+            rootMessageId: req.rootMessageId,
+            seq,
+            role: "user_followup" as const,
+            origin: "user_reply" as const,
+            routedAgentId: "sub-c-9",
+            sourceMessageId: req.clientMessageId,
+            text: req.text,
+            status: "completed" as const,
+            createdAt: "2026-12-03T11:01:00.000Z",
+            updatedAt: "2026-12-03T11:01:00.000Z",
+          },
+        };
+      },
+    );
+  const snapshot = {
+    connectionStatus: "online",
+    client: { replyWorkspaceTopic },
+  } as unknown as HostRuntimeSnapshot;
+  const runtime = getHostRuntimeStore();
+  const originalGetSnapshot = runtime.getSnapshot.bind(runtime);
+  const snapshotSpy = vi
+    .spyOn(runtime, "getSnapshot")
+    .mockImplementation((id) => (id === SERVER_ID ? snapshot : originalGetSnapshot(id)));
+  const submitBoundReportReply = async (
+    reportId: string,
+    sourceMessageId: string,
+    body: string,
+  ) => {
+    const quote = createQuoteAttachment({
+      id: `q-${sourceMessageId}`,
+      text: `Confirm ${sourceMessageId}`,
+      topicKey: "task:T-shrink",
+      taskId: "T-shrink",
+      rootMessageId: "root-shrink",
+      sourceMessageId,
+      reportId,
+    });
+    return submitActiveTopicReply({
+      queryClient: new QueryClient(),
+      serverId: SERVER_ID,
+      workspaceId: WORKSPACE_ID,
+      agentId: MAIN_AGENT_ID,
+      activeReplyTopic: {
+        topicKey: "task:T-shrink",
+        taskId: "T-shrink",
+        rootMessageId: "root-shrink",
+        promptPreview: "Confirm shrink",
+        routeMode: "auto",
+      },
+      payload: { text: body, attachments: [quote], cwd: "/repo" },
+      supportsTopicThreads: true,
+      supportsForgeAttachments: true,
+      disconnectedMessage: "Disconnected",
+    });
+  };
+  try {
+    // Failed submission leaves count at 9.
+    await act(async () => {
+      await expect(submitBoundReportReply(mc9Id, "mc-9", "Approved mc-9")).rejects.toThrow(
+        "Transient failure",
+      );
+    });
+    expect(
+      queryByTestId(document.body, "subagent-reports-group-count-confirmation")?.textContent,
+    ).toBe("9");
+
+    // Verified success resolves mc-9 (9 -> 8), page 2 still visible with 1 item.
+    await act(async () => {
+      await expect(submitBoundReportReply(mc9Id, "mc-9", "Approved mc-9")).resolves.toBe(true);
+    });
+    expect(
+      queryByTestId(document.body, "subagent-reports-group-count-confirmation")?.textContent,
+    ).toBe("8");
+    expect(
+      queryByTestId(document.body, "subagent-reports-pager-page-confirmation")?.textContent,
+    ).toBe("2/2");
+    expect(queryByTestId(container, "stream-probe-conf-9")).not.toBeNull();
+
+    // Verified success resolves mc-8 (8 -> 7): clamps page 2 -> 1 and hides pager!
+    await act(async () => {
+      await expect(submitBoundReportReply(mc8Id, "mc-8", "Approved mc-8")).resolves.toBe(true);
+    });
+    expect(
+      queryByTestId(document.body, "subagent-reports-group-count-confirmation")?.textContent,
+    ).toBe("7");
+    expect(queryByTestId(document.body, "subagent-reports-pager-confirmation")).toBeNull();
+    expect(queryByTestId(document.body, `subagent-report-row-${mc9Id}`)).toBeNull();
+  } finally {
+    snapshotSpy.mockRestore();
+  }
+  expect(queryByTestId(document.body, `subagent-report-row-${mc8Id}`)).toBeNull();
+  expect(queryByTestId(document.body, `subagent-report-row-${mc7Id}`)).not.toBeNull();
+}
+
+function makeNineConfirmations(): StreamItem[] {
+  return Array.from({ length: 9 }, (_, index) =>
+    makeReportCall({
+      id: `conf-${index + 1}`,
+      sourceMessageId: `mc-${index + 1}`,
+      reportKind: "confirmation",
+      senderId: `sub-c-${index + 1}`,
+      senderServerId: index === 8 ? "srv-remote" : SERVER_ID,
+      senderTitle: `Worker C${index + 1}`,
+      text: `Confirm task ${index + 1}`,
+      createdAt: `2026-12-03T09:${String(50 - index).padStart(2, "0")}:00.000Z`,
+      lastActiveAt: `2026-12-03T10:${String(10 + index).padStart(2, "0")}:00.000Z`,
+    }),
+  );
+}
+
+describe("subagent-reports browser integration", () => {
+  beforeEach(async () => {
+    await page.viewport(1480, 900);
+    await i18n.changeLanguage("zh-CN");
+    hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    window.dispatchEvent(new Event("focus"));
+    previousSessions = useSessionStore.getState().sessions;
+    useSubagentReportsStore.getState().resetAll();
+    useTopicInboxReadStore.setState({ scopes: {} });
+    useTopicStreamViewStore.setState({
+      viewModeByAgentKey: {},
+      pendingScrollTopicByAgentKey: {},
+      activeReplyTopicByAgentKey: {},
+      archivedTopicsByScope: {},
+      archivedOnlyByScope: {},
+    });
+    vi.mocked(openSubagentFromTopic).mockReset();
+
+    queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    hasFocusSpy?.mockRestore();
+    window.dispatchEvent(new Event("focus"));
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    queryClient.clear();
+    useSessionStore.setState({ sessions: previousSessions });
+    useSubagentReportsStore.getState().resetAll();
+    await useSubagentReportsStore.getState().waitForPersistence();
+    useTopicInboxReadStore.setState({ scopes: {} });
+  });
+
+  it("hides rail when feature flag is off, when non-main, or when 0 reports exist", async () => {
+    seedSession({ subagentReportKinds: false });
+    const items = [
+      makeReportCall({
+        id: "r-1",
+        sourceMessageId: "m-1",
+        reportKind: "confirmation",
+        senderId: "sub-1",
+        text: "Confirm deploy",
+        createdAt: "2026-12-03T10:00:00.000Z",
+        lastActiveAt: "2026-12-03T10:05:00.000Z",
+      }),
+    ];
+
+    await renderHarness(<SubagentReportsHarness panelWidth={1280} items={items} />);
+    expect(container.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+
+    seedSession({ subagentReportKinds: true });
+    await renderHarness(<SubagentReportsHarness enabled={false} panelWidth={1280} items={items} />);
+    expect(container.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+
+    await renderHarness(<SubagentReportsHarness enabled panelWidth={1280} items={[]} />);
+    expect(container.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+  });
+
+  it("separates click, post-landing highlight, dwell read, scroll-spy, and bound reply 9->8->7 removal", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    seedSession({ subagentReportKinds: true });
+    const confirmations = makeNineConfirmations();
+    const proposals: StreamItem[] = Array.from({ length: 8 }, (_, index) =>
+      makeReportCall({
+        id: `prop-${index + 1}`,
+        sourceMessageId: `mp-${index + 1}`,
+        reportKind: "proposal",
+        senderId: `sub-p-${index + 1}`,
+        text: `Proposal ${index + 1}`,
+        createdAt: `2026-12-03T08:${String(10 + index).padStart(2, "0")}:00.000Z`,
+        lastActiveAt: `2026-12-03T08:${String(20 + index).padStart(2, "0")}:00.000Z`,
+      }),
+    );
+    const findings: StreamItem[] = [
+      makeReportCall({
+        id: "find-1",
+        sourceMessageId: "mf-1",
+        reportKind: "finding",
+        senderId: "sub-f-1",
+        text: "Finding summary",
+        createdAt: "2026-12-03T07:00:00.000Z",
+        lastActiveAt: "2026-12-03T07:10:00.000Z",
+      }),
+    ];
+
+    recordedJumps.length = 0;
+    recordedController = undefined;
+
+    await renderHarness(
+      <SubagentReportsHarness
+        panelWidth={1280}
+        items={[...confirmations, ...proposals, ...findings]}
+        onJump={recordJump}
+        onControllerRef={recordController}
+      />,
+    );
+
+    // Wide desktop renders NO persistent rail by default; directory opens strictly on demand via drawer.
+    expect(document.body.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+    await openReportsDrawer();
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).not.toBeNull();
+    // Warning ONLY on confirmation count pill, NEVER on proposal or finding.
+    expect(
+      document.body
+        .querySelector('[data-testid="subagent-reports-group-count-confirmation"]')
+        ?.getAttribute("data-warning"),
+    ).toBe("true");
+    expect(
+      document.body
+        .querySelector('[data-testid="subagent-reports-group-count-proposal"]')
+        ?.getAttribute("data-warning"),
+    ).toBeNull();
+    expect(
+      document.body
+        .querySelector('[data-testid="subagent-reports-group-count-finding"]')
+        ?.getAttribute("data-warning"),
+    ).toBeNull();
+
+    const mc9Id = streamReportId("conf-9");
+    const mc8Id = streamReportId("conf-8");
+
+    // Clicking report body immediately acknowledges its warning (点击销账) while closing the drawer,
+    // keeping it in the directory, and leaving other confirmations warned; highlight still waits strictly for onLanded!
+    const jumpMc9 = queryByTestId(document.body, `subagent-report-jump-${mc9Id}`)!;
+    expect(jumpMc9).not.toBeNull();
+    await act(async () => {
+      jumpMc9.click();
+    });
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+    expect(recordedJumps).toHaveLength(1);
+    expect(recordedJumps[0]?.report.id).toBe(mc9Id);
+    expect(queryByTestId(container, "stream-probe-conf-9")?.getAttribute("data-highlighted")).toBe(
+      "false",
+    );
+    await openReportsDrawer();
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${mc9Id}`)?.getAttribute("data-warning"),
+    ).toBeNull();
+    expect(queryByTestId(document.body, `subagent-report-row-${mc9Id}`)).not.toBeNull();
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${mc8Id}`)?.getAttribute("data-warning"),
+    ).toBe("true");
+
+    // Jump failure (onLanded never called) leaves highlight false even after 2s.
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(queryByTestId(container, "stream-probe-conf-9")?.getAttribute("data-highlighted")).toBe(
+      "false",
+    );
+
+    // Once real scroll landing calls onLanded(), highlight turns true.
+    await act(async () => {
+      recordedJumps[0]?.onLanded();
+    });
+    expect(queryByTestId(container, "stream-probe-conf-9")?.getAttribute("data-highlighted")).toBe(
+      "true",
+    );
+
+    // Viewport visibility + dwelling >1500ms on mc-8 NEVER auto-clears mc-8's warning (停留不销账)!
+    await act(async () => {
+      recordedController?.reportVisibleReportIds([mc8Id]);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(TOPIC_VIEWPORT_AUTO_READ_MS + 500);
+    });
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${mc8Id}`)?.getAttribute("data-warning"),
+    ).toBe("true");
+    expect(queryByTestId(document.body, `subagent-report-row-${mc9Id}`)).not.toBeNull();
+
+    // Manual page flip to page 2 is NOT stolen when visible report hasn't changed.
+    await clickTestIdElement("subagent-reports-pager-next-confirmation");
+    expect(
+      queryByTestId(document.body, "subagent-reports-pager-page-confirmation")?.textContent,
+    ).toBe("2/2");
+    await act(async () => {
+      recordedController?.reportVisibleReportIds([mc8Id]);
+    });
+    expect(
+      queryByTestId(document.body, "subagent-reports-pager-page-confirmation")?.textContent,
+    ).toBe("2/2");
+
+    // Quick-open button invokes openSubagentFromTopic with exact sourceServerId & sourceAgentId.
+    await clickTestIdElement("subagent-reports-pager-prev-confirmation");
+    const openMc9 = queryByTestId(document.body, `subagent-report-open-${mc9Id}`)!;
+    expect(openMc9).not.toBeNull();
+    await act(async () => {
+      openMc9.focus();
+      openMc9.click();
+    });
+    expect(openSubagentFromTopic).toHaveBeenCalledWith(
+      expect.objectContaining({
+        serverId: SERVER_ID,
+        workspaceId: WORKSPACE_ID,
+        targetServerId: "srv-remote",
+        targetAgentId: "sub-c-9",
+        mainAgentId: MAIN_AGENT_ID,
+        location: "main",
+      }),
+    );
+
+    // Move back to page 2, then resolve 2 confirmations via deterministically bound text replies: 9 -> 8 -> 7!
+    await verifyBoundReplyShrinkNineToSeven(confirmations, findings);
+  });
+
+  it("viewport dwell updates scroll-spy only and never clears warnings, while directory click isolates single-report acknowledgement within the same topic", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    seedSession({ subagentReportKinds: true });
+    const items: StreamItem[] = [
+      makeReportCall({
+        id: "same-topic-a",
+        sourceMessageId: "st-a",
+        reportKind: "confirmation",
+        senderId: "sub-1",
+        text: "Same topic report A",
+        topicKey: "task:T-shared",
+        createdAt: "2026-12-03T10:00:00.000Z",
+        lastActiveAt: "2026-12-03T10:05:00.000Z",
+      }),
+      makeReportCall({
+        id: "same-topic-b",
+        sourceMessageId: "st-b",
+        reportKind: "confirmation",
+        senderId: "sub-1",
+        text: "Same topic report B",
+        topicKey: "task:T-shared",
+        createdAt: "2026-12-03T10:00:00.000Z",
+        lastActiveAt: "2026-12-03T10:08:00.000Z",
+      }),
+    ];
+
+    recordedController = undefined;
+    await renderHarness(
+      <SubagentReportsHarness
+        panelWidth={1280}
+        workspaceHasTopic
+        items={items}
+        threadEntries={[]}
+        onControllerRef={recordController}
+      />,
+    );
+
+    const stAId = streamReportId("same-topic-a");
+    const stBId = streamReportId("same-topic-b");
+
+    // Report A enters viewport and dwells well past 1500ms while fully focused -> scroll-spy updates
+    // activeReportId, but warning stays active (no dwell auto-clear)!
+    await act(async () => {
+      recordedController?.reportVisibleReportIds([stAId]);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(TOPIC_VIEWPORT_AUTO_READ_MS + 2000);
+    });
+    expect(useSubagentReportsStore.getState().scopes[SCOPE_KEY]?.activeReportId).toBe(stAId);
+    await openReportsDrawer();
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${stAId}`)?.getAttribute("data-warning"),
+    ).toBe("true");
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${stBId}`)?.getAttribute("data-warning"),
+    ).toBe("true");
+
+    // Clicking report A clears ONLY report A; report B stays warned and legacy topic inbox read store is untouched!
+    await act(async () => {
+      queryByTestId(document.body, `subagent-report-jump-${stAId}`)!.click();
+    });
+    await openReportsDrawer();
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${stAId}`)?.getAttribute("data-warning"),
+    ).toBeNull();
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${stBId}`)?.getAttribute("data-warning"),
+    ).toBe("true");
+    expect(Object.keys(useTopicInboxReadStore.getState().scopes)).toHaveLength(0);
+  });
+
+  it("closes narrow Portal drawer permanently on initial unfocused mount, window/app blur, switching workspace/tab, losing focus, or widening rail", async () => {
+    seedSession({ subagentReportKinds: true });
+    const items: StreamItem[] = [
+      makeReportCall({
+        id: "narrow-1",
+        sourceMessageId: "mn-1",
+        reportKind: "confirmation",
+        senderId: "sub-1",
+        text: "Need narrow confirmation",
+        createdAt: "2026-12-03T10:00:00.000Z",
+        lastActiveAt: "2026-12-03T10:05:00.000Z",
+      }),
+    ];
+
+    // Initial mount while window is unfocused MUST NOT assume focus or show a pre-opened drawer,
+    // and gaining focus later MUST NOT pop it open.
+    hasFocusSpy.mockReturnValue(false);
+    useSubagentReportsStore.getState().setDrawerOpen(SCOPE_KEY, true);
+    await renderHarness(<SubagentReportsHarness panelWidth={700} items={items} />);
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+    expect(useSubagentReportsStore.getState().scopes[SCOPE_KEY]?.drawerOpen).toBe(false);
+    await act(async () => {
+      hasFocusSpy.mockReturnValue(true);
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+
+    await act(async () => {
+      useSubagentReportsStore.getState().setDrawerOpen(SCOPE_KEY, true);
+    });
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).not.toBeNull();
+
+    // P1-4: Window blur immediately & permanently closes drawer; returning focus MUST NOT reopen it!
+    await act(async () => {
+      hasFocusSpy.mockReturnValue(false);
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+    expect(useSubagentReportsStore.getState().scopes[SCOPE_KEY]?.drawerOpen).toBe(false);
+    await act(async () => {
+      hasFocusSpy.mockReturnValue(true);
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+    expect(useSubagentReportsStore.getState().scopes[SCOPE_KEY]?.drawerOpen).toBe(false);
+
+    // P1-4: Even synchronous blur -> focus in one tick permanently closes the drawer!
+    await act(async () => {
+      useSubagentReportsStore.getState().setDrawerOpen(SCOPE_KEY, true);
+    });
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).not.toBeNull();
+    await act(async () => {
+      hasFocusSpy.mockReturnValue(false);
+      window.dispatchEvent(new Event("blur"));
+      hasFocusSpy.mockReturnValue(true);
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+    expect(useSubagentReportsStore.getState().scopes[SCOPE_KEY]?.drawerOpen).toBe(false);
+
+    // Reopen, then switch workspace / switch to subagent tab (isRetainedActive=false) -> closes immediately and clears store.
+    await act(async () => {
+      useSubagentReportsStore.getState().setDrawerOpen(SCOPE_KEY, true);
+    });
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).not.toBeNull();
+    await renderHarness(
+      <SubagentReportsHarness panelWidth={700} isRetainedActive={false} items={items} />,
+    );
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+    expect(useSubagentReportsStore.getState().scopes[SCOPE_KEY]?.drawerOpen).toBe(false);
+
+    // Returning to active Main Session MUST NOT reopen the drawer automatically.
+    await renderHarness(<SubagentReportsHarness panelWidth={700} isRetainedActive items={items} />);
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+
+    // Reopen, then lose pane focus -> closes immediately and stays closed on refocus.
+    await act(async () => {
+      useSubagentReportsStore.getState().setDrawerOpen(SCOPE_KEY, true);
+    });
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).not.toBeNull();
+    await renderHarness(
+      <SubagentReportsHarness panelWidth={700} isPaneFocused={false} items={items} />,
+    );
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+    await renderHarness(<SubagentReportsHarness panelWidth={700} isPaneFocused items={items} />);
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+
+    // Reopen, then resize to wide desktop 1280px -> drawer stays available on demand with NO persistent rail!
+    await act(async () => {
+      useSubagentReportsStore.getState().setDrawerOpen(SCOPE_KEY, true);
+    });
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).not.toBeNull();
+    await renderHarness(<SubagentReportsHarness panelWidth={1280} items={items} />);
+    expect(document.body.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).not.toBeNull();
+    // Explicitly closing the drawer works cleanly across all widths.
+    await act(async () => {
+      useSubagentReportsStore.getState().setDrawerOpen(SCOPE_KEY, false);
+    });
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+    await renderHarness(<SubagentReportsHarness panelWidth={700} items={items} />);
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+  });
+
+  it("wires real AgentStreamView for legacy Main Control: post-landing highlight, real viewport dwell, unrelated row immunity, and symmetrical 1280/1440 centering", async () => {
+    seedSession({ subagentReportKinds: true });
+    queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    const paneFocus = createPaneFocusContextValue({
+      isWorkspaceFocused: true,
+      isPaneFocused: true,
+    });
+    const fillerMessages: StreamItem[] = Array.from({ length: 12 }, (_, index) =>
+      makeHumanReply({
+        id: `filler-${index + 1}`,
+        text: `Unrelated conversation line ${index + 1}\n\n${"Padding content ".repeat(14)}`,
+        timestampIso: `2026-12-03T10:${String(10 + index).padStart(2, "0")}:00.000Z`,
+        epoch: "ep-legacy",
+        seq: index + 3,
+      }),
+    );
+    const streamItems: StreamItem[] = [
+      makeReportCall({
+        id: "legacy-row-1",
+        sourceMessageId: "legacy-msg-1",
+        reportKind: "confirmation",
+        senderId: "sub-1",
+        senderTitle: "Schema Worker",
+        text: "Legacy confirmation awaiting check",
+        createdAt: "2026-12-03T10:00:00.000Z",
+        lastActiveAt: "2026-12-03T10:05:00.000Z",
+        epoch: "ep-legacy",
+        seq: 1,
+      }),
+      makeReportCall({
+        id: "legacy-row-2",
+        sourceMessageId: "legacy-msg-2",
+        reportKind: "confirmation",
+        senderId: "sub-1",
+        senderTitle: "Schema Worker",
+        text: "Second legacy confirmation",
+        createdAt: "2026-12-03T10:00:00.000Z",
+        lastActiveAt: "2026-12-03T10:06:00.000Z",
+        epoch: "ep-legacy",
+        seq: 2,
+      }),
+      ...fillerMessages,
+    ];
+
+    const renderAtWidth = async (width: 1280 | 1440, asMainControl: boolean) => {
+      container.style.width = `${width}px`;
+      container.style.height = "640px";
+      container.style.display = "flex";
+      container.style.flexDirection = "column";
+      await renderHarness(
+        <StreamHost client={queryClient} paneFocus={paneFocus}>
+          <RetainedPanel active>
+            <View style={width === 1440 ? STREAM_BOX_1440 : STREAM_BOX_1280}>
+              <AgentStreamView
+                agentId={MAIN_AGENT_ID}
+                serverId={SERVER_ID}
+                context={AGENT_CONTEXT}
+                streamItems={streamItems}
+                streamHead={EMPTY_STREAM_HEAD}
+                pendingPermissions={NO_PERMISSIONS}
+                turnPresentation={TURN_PRESENTATION}
+                canOpenTimelineTopic={asMainControl}
+                subagentReportsConfig={asMainControl ? LEGACY_MAIN_REPORTS_CONFIG : undefined}
+              />
+            </View>
+          </RetainedPanel>
+        </StreamHost>,
+      );
+    };
+
+    // Non-main session must NOT render the directory rail; measure baseline column width for compression check.
+    await renderAtWidth(1280, false);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="agent-chat-scroll"]')).not.toBeNull();
+    });
+    expect(container.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    const scroller = container.querySelector('[data-testid="agent-chat-scroll"]') as HTMLElement;
+    scroller.scrollTop = 0;
+    scroller.dispatchEvent(new Event("scroll"));
+    await vi.waitFor(() => {
+      expect(
+        container.querySelector('[data-testid="timeline-subagent-report-legacy-row-1"]'),
+      ).not.toBeNull();
+    });
+    const baselineRow = container.querySelector(
+      '[data-testid="timeline-subagent-report-legacy-row-1"]',
+    ) as HTMLElement;
+    const baselineColumnWidth = baselineRow.getBoundingClientRect().width;
+    expect(baselineColumnWidth).toBeGreaterThanOrEqual(800);
+
+    // At 1280px, initially scrolled at bottom (over unrelated filler rows):
+    // NO persistent rail by default, and BOTH confirmations MUST remain warned!
+    await renderAtWidth(1280, true);
+    await vi.waitFor(() => {
+      expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]).toMatchObject({
+        totalCount: 2,
+        warningCount: 2,
+        isWideRailDocked: false,
+      });
+    });
+    expect(document.body.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+    const dockedScroller = container.querySelector(
+      '[data-testid="agent-chat-scroll"]',
+    ) as HTMLElement;
+    dockedScroller.scrollTop = dockedScroller.scrollHeight;
+    dockedScroller.dispatchEvent(new Event("scroll"));
+    await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 150));
+    const legacyMsg1Id = streamReportId("legacy-row-1");
+    const legacyMsg2Id = streamReportId("legacy-row-2");
+    await openReportsDrawer();
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${legacyMsg1Id}`)?.getAttribute(
+        "data-warning",
+      ),
+    ).toBe("true");
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${legacyMsg2Id}`)?.getAttribute(
+        "data-warning",
+      ),
+    ).toBe("true");
+
+    // Click report 1 -> closes drawer, clears ONLY report 1's warning, lands scroll, and highlights report 1!
+    const jumpBtn = queryByTestId(document.body, `subagent-report-jump-${legacyMsg1Id}`)!;
+    expect(jumpBtn).not.toBeNull();
+    await act(async () => {
+      jumpBtn.click();
+    });
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+    await vi.waitFor(() => {
+      expect(
+        container
+          .querySelector('[data-testid="timeline-subagent-report-legacy-row-1"]')
+          ?.getAttribute("data-subagent-report-highlighted"),
+      ).toBe("true");
+    });
+
+    // Verify ZERO persistent rail, exact centering, and zero column space occupied at 1280px!
+    const row1280 = container.querySelector(
+      '[data-testid="timeline-subagent-report-legacy-row-1"]',
+    ) as HTMLElement;
+    assertNoPersistentRailAndCenteredColumn({
+      containerEl: container,
+      contentEl: row1280,
+      expectedWidth: 1280,
+      expectedContentWidth: baselineColumnWidth,
+    });
+
+    // Verify ZERO persistent rail, exact centering, and zero column space occupied at 1440px too!
+    await renderAtWidth(1440, true);
+    await vi.waitFor(() => {
+      expect(Math.round(container.getBoundingClientRect().width)).toBe(1440);
+    });
+    const row1440 = container.querySelector(
+      '[data-testid="timeline-subagent-report-legacy-row-1"]',
+    ) as HTMLElement;
+    assertNoPersistentRailAndCenteredColumn({
+      containerEl: container,
+      contentEl: row1440,
+      expectedWidth: 1440,
+      expectedContentWidth: baselineColumnWidth,
+    });
+
+    await openReportsDrawer();
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${legacyMsg1Id}`)?.getAttribute(
+        "data-warning",
+      ),
+    ).toBeNull();
+    expect(queryByTestId(document.body, `subagent-report-row-${legacyMsg1Id}`)).not.toBeNull();
+  });
+
+  it("opens topic-only reports from Timeline mode into real TopicStreamList detail/reply and centers TopicStreamList symmetrically at 1280/1440", async () => {
+    seedSession({ subagentReportKinds: true, workspaceTopicThreads: true });
+    queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    const topicKey = "msg:root-topic-1";
+    const threadEntry: TopicThreadEntry = {
+      entryId: "entry-topic-only",
+      workspaceId: WORKSPACE_ID,
+      mainAgentId: MAIN_AGENT_ID,
+      topicKey,
+      rootMessageId: "root-topic-1",
+      seq: 2,
+      role: "agent_reply",
+      origin: "subagent_report",
+      routedAgentId: MAIN_AGENT_ID,
+      reportKind: "confirmation",
+      authorAgentId: "sub-1",
+      sourceServerId: SERVER_ID,
+      authorTitle: "Schema Worker",
+      sourceMessageId: "topic-only-rep-1",
+      reportCreatedAt: "2026-12-03T10:00:00.000Z",
+      reportLastActiveAt: "2026-12-03T10:08:00.000Z",
+      text: "Topic-only confirmation needing reply",
+      status: "completed",
+      createdAt: "2026-12-03T10:08:00.000Z",
+      updatedAt: "2026-12-03T10:08:00.000Z",
+    };
+    queryClient.setQueryData(
+      workspaceTopicEntriesQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      [threadEntry],
+    );
+    queryClient.setQueryData(
+      workspaceTopicAnchorsQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      [],
+    );
+    queryClient.setQueryData(
+      workspaceTopicReadQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      null,
+    );
+
+    const rootItems: StreamItem[] = [
+      {
+        kind: "user_message",
+        id: "root-user-1",
+        messageId: "root-topic-1",
+        text: "Start schema migration",
+        timestamp: new Date("2026-12-03T10:00:00.000Z"),
+        timelineCursor: { epoch: "ep-topic", seq: 1 },
+      },
+    ];
+    const paneFocus = createPaneFocusContextValue({
+      isWorkspaceFocused: true,
+      isPaneFocused: true,
+    });
+    const topicOnlyReportId = threadReportId("entry-topic-only");
+
+    // Step 1: Render AgentStreamView in Timeline mode (no timeline copy of threadEntry!).
+    container.style.width = "1280px";
+    container.style.height = "640px";
+    container.style.display = "flex";
+    container.style.flexDirection = "column";
+    await renderHarness(
+      <StreamHost client={queryClient} paneFocus={paneFocus}>
+        <RetainedPanel active>
+          <View style={STREAM_BOX_1280}>
+            <AgentStreamView
+              agentId={MAIN_AGENT_ID}
+              serverId={SERVER_ID}
+              context={AGENT_CONTEXT}
+              streamItems={rootItems}
+              streamHead={EMPTY_STREAM_HEAD}
+              pendingPermissions={NO_PERMISSIONS}
+              turnPresentation={TURN_PRESENTATION}
+              canOpenTimelineTopic
+              subagentReportsConfig={TOPIC_MAIN_REPORTS_CONFIG}
+            />
+          </View>
+        </RetainedPanel>
+      </StreamHost>,
+    );
+
+    await openReportsDrawer();
+    await vi.waitFor(() => {
+      expect(
+        queryByTestId(document.body, `subagent-report-jump-${topicOnlyReportId}`),
+      ).not.toBeNull();
+    });
+
+    // Clicking the topic-only report from Timeline mode switches to Topics mode and requests scroll to the exact reply!
+    await act(async () => {
+      queryByTestId(document.body, `subagent-report-jump-${topicOnlyReportId}`)!.click();
+    });
+    const agentKey = buildTopicAgentKey(SERVER_ID, MAIN_AGENT_ID);
+    expect(useTopicStreamViewStore.getState().viewModeByAgentKey[agentKey]).toBe("topics");
+    expect(useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey]).toMatchObject(
+      {
+        topicKey,
+        workspaceId: WORKSPACE_ID,
+        attention: { kind: "reply", itemId: "thread:entry-topic-only" },
+      },
+    );
+    // Directory click explicitly acknowledges warning while switching to Topics mode and requesting reply jump!
+    expect(
+      useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[topicOnlyReportId],
+    ).toBe(true);
+
+    // Step 2: Render real TopicStreamList at 1280px -> opens topic detail, mounts & highlights reply row,
+    // with ZERO persistent rail and ZERO extra column inset!
+    const renderTopicAtWidth = async (width: 1280 | 1440) => {
+      container.style.width = `${width}px`;
+      container.style.height = "640px";
+      await renderHarness(
+        <QueryClientProvider client={queryClient}>
+          <PortalProvider>
+            <PaneProvider value={pane}>
+              <RetainedPanel active>
+                <View style={width === 1440 ? STREAM_BOX_1440 : STREAM_BOX_1280}>
+                  <TopicStreamList
+                    serverId={SERVER_ID}
+                    workspaceId={WORKSPACE_ID}
+                    workspaceHasTopic
+                    mainAgentId={MAIN_AGENT_ID}
+                    streamItems={rootItems}
+                    streamHead={EMPTY_STREAM_HEAD}
+                    pendingPermissions={EMPTY_PENDING_PERMISSIONS}
+                    isTurnActive={false}
+                    isPaneFocused
+                  />
+                </View>
+              </RetainedPanel>
+            </PaneProvider>
+          </PortalProvider>
+        </QueryClientProvider>,
+      );
+    };
+
+    await renderTopicAtWidth(1280);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="topic-detail"]')).not.toBeNull();
+      expect(container.querySelector('[data-subagent-report-highlighted="true"]')).not.toBeNull();
+    });
+
+    // Verify ZERO persistent rail and exact centering of TopicThreadCard at 1280px!
+    const topicCard1280 = container.querySelector(
+      `[data-testid="topic-thread-card-${topicKey}"]`,
+    ) as HTMLElement;
+    assertNoPersistentRailAndCenteredColumn({
+      containerEl: container,
+      contentEl: topicCard1280,
+      expectedWidth: 1280,
+      expectedContentWidth: DEFAULT_CONTENT_MAX_WIDTH,
+    });
+
+    // Verify ZERO persistent rail and exact centering of TopicThreadCard at 1440px!
+    await renderTopicAtWidth(1440);
+    await vi.waitFor(() => {
+      expect(Math.round(container.getBoundingClientRect().width)).toBe(1440);
+    });
+    const topicCard1440 = container.querySelector(
+      `[data-testid="topic-thread-card-${topicKey}"]`,
+    ) as HTMLElement;
+    assertNoPersistentRailAndCenteredColumn({
+      containerEl: container,
+      contentEl: topicCard1440,
+      expectedWidth: 1440,
+      expectedContentWidth: DEFAULT_CONTENT_MAX_WIDTH,
+    });
+  });
+
+  it("Timeline (legacy no-topic Main Control): dwelling on visible confirmation report body for >1500ms updates scroll-spy only and never auto-clears warning", async () => {
+    seedSession({ subagentReportKinds: true });
+    queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    const paneFocus = createPaneFocusContextValue({
+      isWorkspaceFocused: true,
+      isPaneFocused: true,
+    });
+
+    const topFiller: StreamItem[] = Array.from({ length: 8 }, (_, index) =>
+      makeHumanReply({
+        id: `top-fill-${index + 1}`,
+        text: `Top filler paragraph ${index + 1}\n\n${"Spacer block text for height. ".repeat(14)}`,
+        timestampIso: `2026-12-03T09:${String(10 + index).padStart(2, "0")}:00.000Z`,
+        epoch: "ep-p12",
+        seq: index + 1,
+      }),
+    );
+    const bottomFiller: StreamItem[] = Array.from({ length: 6 }, (_, index) =>
+      makeHumanReply({
+        id: `bot-fill-${index + 1}`,
+        text: `Bottom filler paragraph ${index + 1}\n\n${"Tail spacer block text. ".repeat(14)}`,
+        timestampIso: `2026-12-03T10:${String(20 + index).padStart(2, "0")}:00.000Z`,
+        epoch: "ep-p12",
+        seq: index + 11,
+      }),
+    );
+    const targetReport = makeReportCall({
+      id: "p12-report-row",
+      sourceMessageId: "p12-msg-1",
+      reportKind: "confirmation",
+      senderId: "sub-1",
+      senderTitle: "Schema Worker",
+      text: `Report body line one.\n\n${"Actual confirmation body content visible in viewport. ".repeat(6)}`,
+      createdAt: "2026-12-03T10:00:00.000Z",
+      lastActiveAt: "2026-12-03T10:05:00.000Z",
+      epoch: "ep-p12",
+      seq: 10,
+    });
+    const streamItems = [...topFiller, targetReport, ...bottomFiller];
+    const reportId = streamReportId("p12-report-row");
+
+    container.style.width = "1280px";
+    container.style.height = "640px";
+    container.style.display = "flex";
+    container.style.flexDirection = "column";
+
+    await renderHarness(
+      <StreamHost client={queryClient} paneFocus={paneFocus}>
+        <RetainedPanel active>
+          <View style={STREAM_BOX_1280}>
+            <AgentStreamView
+              agentId={MAIN_AGENT_ID}
+              serverId={SERVER_ID}
+              context={AGENT_CONTEXT}
+              streamItems={streamItems}
+              streamHead={EMPTY_STREAM_HEAD}
+              pendingPermissions={NO_PERMISSIONS}
+              turnPresentation={TURN_PRESENTATION}
+              canOpenTimelineTopic={false}
+              subagentReportsConfig={FOCUSED_SUBAGENT_REPORTS_CONFIG}
+            />
+          </View>
+        </RetainedPanel>
+      </StreamHost>,
+    );
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="agent-chat-scroll"]')).not.toBeNull();
+      expect(
+        container.querySelector('[data-testid="timeline-subagent-report-p12-report-row"]'),
+      ).not.toBeNull();
+    });
+
+    const scroller = container.querySelector('[data-testid="agent-chat-scroll"]') as HTMLElement;
+    const reportRow = container.querySelector(
+      '[data-testid="timeline-subagent-report-p12-report-row"]',
+    ) as HTMLElement;
+    const scrollerRect = scroller.getBoundingClientRect();
+    const rowTopInContent =
+      reportRow.getBoundingClientRect().top - scrollerRect.top + scroller.scrollTop;
+
+    // Scroll full confirmation report row into focused viewport and dwell > 1500ms:
+    // scroll-spy updates activeReportId, but warning MUST NOT auto-clear!
+    scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
+    scroller.scrollTop = Math.max(0, rowTopInContent - 20);
+    scroller.dispatchEvent(new Event("scroll"));
+
+    await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 300));
+    expect(useSubagentReportsStore.getState().scopes[SCOPE_KEY]?.activeReportId).toBe(reportId);
+    await openReportsDrawer();
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${reportId}`)?.getAttribute(
+        "data-warning",
+      ),
+    ).toBe("true");
+
+    // Clicking the directory item explicitly clears the warning and highlights after landing!
+    await act(async () => {
+      queryByTestId(document.body, `subagent-report-jump-${reportId}`)!.click();
+    });
+    expect(useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[reportId]).toBe(
+      true,
+    );
+    await vi.waitFor(() => {
+      expect(
+        container
+          .querySelector('[data-testid="timeline-subagent-report-p12-report-row"]')
+          ?.getAttribute("data-subagent-report-highlighted"),
+      ).toBe("true");
+    });
+  });
+
+  it("Topic (TopicStreamList): dwelling >1500ms advances normal topic watermark past confirmation without clearing directory warning, and clicking clears warning + highlights", async () => {
+    seedSession({
+      subagentReportKinds: true,
+      workspaceTopicThreads: true,
+      workspaceTopicReadState: true,
+    });
+    queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    const topicKey = "msg:p12-topic-root";
+    const markWorkspaceTopicRead = vi
+      .fn()
+      .mockImplementation(
+        async (req: {
+          workspaceId: string;
+          mainAgentId: string;
+          topicKey: string;
+          timestampMs?: number;
+        }) => ({
+          snapshot: {
+            workspaceId: req.workspaceId,
+            mainAgentId: req.mainAgentId,
+            watermarkEpoch: "ep-p12-topic",
+            watermarkSeq: 1,
+            watermarkTimestampMs: Date.parse("2026-12-03T10:01:00.000Z"),
+            topics: [
+              {
+                topicKey: req.topicKey,
+                readUpToSeq: 1,
+                readUpToTimestampMs: req.timestampMs ?? 0,
+                markedUnreadAtMs: null,
+              },
+            ],
+          },
+          error: null,
+        }),
+      );
+    const reportEntry: TopicThreadEntry = {
+      entryId: "p12-topic-entry",
+      workspaceId: WORKSPACE_ID,
+      mainAgentId: MAIN_AGENT_ID,
+      topicKey,
+      rootMessageId: "p12-topic-root",
+      seq: 2,
+      role: "agent_reply",
+      origin: "subagent_report",
+      routedAgentId: MAIN_AGENT_ID,
+      reportKind: "confirmation",
+      authorAgentId: "sub-1",
+      sourceServerId: SERVER_ID,
+      authorTitle: "Schema Worker",
+      sourceMessageId: "p12-topic-rep-1",
+      reportCreatedAt: "2026-12-03T10:00:00.000Z",
+      reportLastActiveAt: "2026-12-03T10:06:00.000Z",
+      text: "Topic confirmation body text awaiting explicit acknowledgement.",
+      status: "completed",
+      createdAt: "2026-12-03T10:06:00.000Z",
+      updatedAt: "2026-12-03T10:06:00.000Z",
+    };
+    const normalAfterEntry: TopicThreadEntry = {
+      entryId: "p12-normal-after",
+      workspaceId: WORKSPACE_ID,
+      mainAgentId: MAIN_AGENT_ID,
+      topicKey,
+      rootMessageId: "p12-topic-root",
+      seq: 3,
+      role: "agent_reply",
+      origin: "subagent_report",
+      routedAgentId: MAIN_AGENT_ID,
+      reportKind: "finding",
+      authorAgentId: "sub-1",
+      sourceServerId: SERVER_ID,
+      authorTitle: "Schema Worker",
+      sourceMessageId: "p12-topic-normal-after",
+      reportCreatedAt: "2026-12-03T10:07:00.000Z",
+      reportLastActiveAt: "2026-12-03T10:08:00.000Z",
+      text: "Normal finding reply appearing after confirmation report.",
+      status: "completed",
+      createdAt: "2026-12-03T10:08:00.000Z",
+      updatedAt: "2026-12-03T10:08:00.000Z",
+    };
+    const runtime = getHostRuntimeStore();
+    const originalGetSnapshot = runtime.getSnapshot.bind(runtime);
+    const onlineSnapshot = {
+      connectionStatus: "online",
+      client: {
+        markWorkspaceTopicRead,
+        listWorkspaceTopicEntries: vi.fn().mockResolvedValue({
+          workspaceId: WORKSPACE_ID,
+          entries: [reportEntry, normalAfterEntry],
+          error: null,
+        }),
+        getWorkspaceTopicReadState: vi.fn().mockResolvedValue({
+          snapshot: {
+            workspaceId: WORKSPACE_ID,
+            mainAgentId: MAIN_AGENT_ID,
+            watermarkEpoch: "ep-p12-topic",
+            watermarkSeq: 1,
+            watermarkTimestampMs: Date.parse("2026-12-03T10:01:00.000Z"),
+            topics: [],
+          },
+          error: null,
+        }),
+      },
+    } as unknown as HostRuntimeSnapshot;
+    vi.spyOn(runtime, "getSnapshot").mockImplementation((id) =>
+      id === SERVER_ID ? onlineSnapshot : originalGetSnapshot(id),
+    );
+    queryClient.setQueryData(
+      workspaceTopicEntriesQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      [reportEntry, normalAfterEntry],
+    );
+    queryClient.setQueryData(
+      workspaceTopicAnchorsQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      [],
+    );
+    queryClient.setQueryData(workspaceTopicReadQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID), {
+      workspaceId: WORKSPACE_ID,
+      mainAgentId: MAIN_AGENT_ID,
+      watermarkEpoch: "ep-p12-topic",
+      watermarkSeq: 1,
+      watermarkTimestampMs: Date.parse("2026-12-03T10:01:00.000Z"),
+      topics: [],
+    });
+
+    const longPromptText = `Start migration\n\n${"Long prompt context line to push report row below fold.\n\n".repeat(18)}`;
+    const rootItems: StreamItem[] = [
+      {
+        kind: "user_message",
+        id: "p12-topic-root-item",
+        messageId: "p12-topic-root",
+        text: longPromptText,
+        timestamp: new Date("2026-12-03T10:00:00.000Z"),
+        timelineCursor: { epoch: "ep-p12-topic", seq: 1 },
+      },
+    ];
+    const reportId = threadReportId("p12-topic-entry");
+
+    container.style.width = "1280px";
+    container.style.height = "400px";
+    await renderHarness(
+      <QueryClientProvider client={queryClient}>
+        <PortalProvider>
+          <PaneProvider value={pane}>
+            <RetainedPanel active>
+              <View style={TOPIC_BOX_1280}>
+                <TopicStreamList
+                  serverId={SERVER_ID}
+                  workspaceId={WORKSPACE_ID}
+                  workspaceHasTopic
+                  mainAgentId={MAIN_AGENT_ID}
+                  streamItems={rootItems}
+                  streamHead={EMPTY_STREAM_HEAD}
+                  pendingPermissions={EMPTY_PENDING_PERMISSIONS}
+                  isTurnActive={false}
+                  isPaneFocused
+                />
+              </View>
+            </RetainedPanel>
+          </PaneProvider>
+        </PortalProvider>
+      </QueryClientProvider>,
+    );
+
+    await vi.waitFor(() => {
+      expect(queryByTestId(container, `topic-overview-row-${topicKey}`)).not.toBeNull();
+    });
+    await clickTestIdElement(`topic-overview-row-${topicKey}`);
+    await vi.waitFor(() => {
+      expect(queryByTestId(container, `topic-reports-toggle-${topicKey}`)).not.toBeNull();
+    });
+    await clickTestIdElement(`topic-reports-toggle-${topicKey}`);
+    await vi.waitFor(() => {
+      expect(queryByTestId(container, `topic-reply-thread-${reportEntry.entryId}`)).not.toBeNull();
+      expect(
+        queryByTestId(container, `topic-reply-thread-${normalAfterEntry.entryId}`),
+      ).not.toBeNull();
+    });
+
+    const scroller = queryByTestId(container, "topic-detail")!;
+    const envelope = queryByTestId(container, `topic-reply-thread-${reportEntry.entryId}`)!;
+    const scrollerRect = scroller.getBoundingClientRect();
+    const rowTopInContent =
+      envelope.getBoundingClientRect().top - scrollerRect.top + scroller.scrollTop;
+
+    // Scroll confirmation + subsequent normal reply into focused topic-detail viewport and dwell > 1500ms:
+    // 1. Normal topic read watermark MUST advance past confirmation to the normal reply after it.
+    // 2. Scroll-spy updates activeReportId, while confirmation directory warning MUST stay active!
+    scroller.scrollTop = Math.max(0, rowTopInContent - 12);
+    scroller.dispatchEvent(new Event("scroll"));
+    const normalAfterTs = Date.parse(normalAfterEntry.createdAt);
+    await vi.waitFor(
+      () => {
+        expect(markWorkspaceTopicRead).toHaveBeenCalledWith(
+          expect.objectContaining({
+            workspaceId: WORKSPACE_ID,
+            mainAgentId: MAIN_AGENT_ID,
+            topicKey,
+            mode: "read",
+            timestampMs: normalAfterTs,
+          }),
+        );
+      },
+      { timeout: TOPIC_VIEWPORT_AUTO_READ_MS + 1200 },
+    );
+    expect(useSubagentReportsStore.getState().scopes[SCOPE_KEY]?.activeReportId).toBe(reportId);
+    await openReportsDrawer();
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${reportId}`)?.getAttribute(
+        "data-warning",
+      ),
+    ).toBe("true");
+
+    // Clicking the directory item explicitly clears the warning and highlights after landing!
+    await act(async () => {
+      queryByTestId(document.body, `subagent-report-jump-${reportId}`)!.click();
+    });
+    expect(useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[reportId]).toBe(
+      true,
+    );
+    await vi.waitFor(() => {
+      expect(envelope.closest('[data-subagent-report-highlighted="true"]')).not.toBeNull();
+    });
+  });
+
+  it("P1 #1: merges correlated dual-written Timeline + Topic report into one shared report:<corr> entry, preserves jump targets in both views, and isolates independent reports", async () => {
+    seedSession({
+      subagentReportKinds: true,
+      workspaceTopicThreads: true,
+      workspaceTopicReadState: true,
+    });
+    queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    const paneFocus = createPaneFocusContextValue({
+      isWorkspaceFocused: true,
+      isPaneFocused: true,
+    });
+
+    const corrA = JSON.stringify([SERVER_ID, "sub-1", "corr-dual-a"]);
+    const corrB = JSON.stringify([SERVER_ID, "sub-1", "corr-dual-b"]);
+    const sharedIdA = buildCanonicalSubagentReportId({ reportCorrelationId: corrA })!;
+    const sharedIdB = buildCanonicalSubagentReportId({ reportCorrelationId: corrB })!;
+    const legacyIdC = streamReportId("legacy-row-c");
+    const topicKey = "msg:corr-root";
+
+    const rootItem: StreamItem = {
+      kind: "user_message",
+      id: "corr-root-item",
+      messageId: "corr-root",
+      text: "Run dual-written report verification",
+      timestamp: new Date("2026-12-03T10:00:00.000Z"),
+      timelineCursor: { epoch: "ep-corr", seq: 1 },
+    };
+    // Both Timeline and Topic copies of A & B belong to the exact same topic ("msg:corr-root")
+    // and the exact same sender ("sub-1"), with distinct reportCorrelationId values.
+    const streamCopyA = makeReportCall({
+      id: "stream-dual-a",
+      sourceMessageId: corrA,
+      reportKind: "confirmation",
+      reportCorrelationId: corrA,
+      senderId: "sub-1",
+      senderTitle: "Schema Worker",
+      text: "Report to parent (completed):\n\nApprove dual-written schema migration A?",
+      createdAt: "2026-12-03T10:01:00.000Z",
+      lastActiveAt: "2026-12-03T10:05:00.000Z",
+      topicKey,
+      rootMessageId: "corr-root",
+      epoch: "ep-corr",
+      seq: 2,
+    });
+    const streamCopyB = makeReportCall({
+      id: "stream-dual-b",
+      sourceMessageId: corrB,
+      reportKind: "confirmation",
+      reportCorrelationId: corrB,
+      senderId: "sub-1",
+      senderTitle: "Schema Worker",
+      text: "Report to parent (completed):\n\nApprove independent same-source change B?",
+      createdAt: "2026-12-03T10:02:00.000Z",
+      lastActiveAt: "2026-12-03T10:04:00.000Z",
+      topicKey,
+      rootMessageId: "corr-root",
+      epoch: "ep-corr",
+      seq: 3,
+    });
+    // Legacy uncorrelated confirmation C.
+    const streamLegacyC = makeReportCall({
+      id: "legacy-row-c",
+      sourceMessageId: "legacy-c-msg",
+      reportKind: "confirmation",
+      senderId: "sub-1",
+      senderTitle: "Schema Worker",
+      text: "Approve legacy change C?",
+      createdAt: "2026-12-03T10:02:30.000Z",
+      lastActiveAt: "2026-12-03T10:03:00.000Z",
+      topicKey,
+      rootMessageId: "corr-root",
+      epoch: "ep-corr",
+      seq: 4,
+    });
+    const threadCopyA: TopicThreadEntry = {
+      entryId: "thread-dual-a",
+      workspaceId: WORKSPACE_ID,
+      mainAgentId: MAIN_AGENT_ID,
+      topicKey,
+      rootMessageId: "corr-root",
+      seq: 2,
+      role: "agent_reply",
+      origin: "subagent_report",
+      routedAgentId: MAIN_AGENT_ID,
+      reportKind: "confirmation",
+      reportCorrelationId: corrA,
+      authorAgentId: "sub-1",
+      sourceServerId: SERVER_ID,
+      authorTitle: "Schema Worker",
+      sourceMessageId: corrA,
+      reportCreatedAt: "2026-12-03T10:01:00.000Z",
+      reportLastActiveAt: "2026-12-03T10:05:00.000Z",
+      text: "Approve dual-written schema migration A?",
+      status: "completed",
+      createdAt: "2026-12-03T10:05:00.000Z",
+      updatedAt: "2026-12-03T10:05:00.000Z",
+    };
+    const threadCopyB: TopicThreadEntry = {
+      entryId: "thread-dual-b",
+      workspaceId: WORKSPACE_ID,
+      mainAgentId: MAIN_AGENT_ID,
+      topicKey,
+      rootMessageId: "corr-root",
+      seq: 3,
+      role: "agent_reply",
+      origin: "subagent_report",
+      routedAgentId: MAIN_AGENT_ID,
+      reportKind: "confirmation",
+      reportCorrelationId: corrB,
+      authorAgentId: "sub-1",
+      sourceServerId: SERVER_ID,
+      authorTitle: "Schema Worker",
+      sourceMessageId: corrB,
+      reportCreatedAt: "2026-12-03T10:02:00.000Z",
+      reportLastActiveAt: "2026-12-03T10:04:00.000Z",
+      text: "Approve independent same-source change B?",
+      status: "completed",
+      createdAt: "2026-12-03T10:04:00.000Z",
+      updatedAt: "2026-12-03T10:04:00.000Z",
+    };
+
+    queryClient.setQueryData(
+      workspaceTopicEntriesQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      [threadCopyA, threadCopyB],
+    );
+    queryClient.setQueryData(
+      workspaceTopicAnchorsQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      [],
+    );
+
+    const streamItems: StreamItem[] = [rootItem, streamCopyA, streamCopyB, streamLegacyC];
+
+    // Step 1: Render Timeline view with BOTH Timeline & Topic copies loaded ->
+    // directory merges A and B into ONE shared report:<corr> entry each (total 3, not 5).
+    container.style.width = "1280px";
+    container.style.height = "640px";
+    container.style.display = "flex";
+    container.style.flexDirection = "column";
+    await renderHarness(
+      <StreamHost client={queryClient} paneFocus={paneFocus}>
+        <RetainedPanel active>
+          <View style={STREAM_BOX_1280}>
+            <AgentStreamView
+              agentId={MAIN_AGENT_ID}
+              serverId={SERVER_ID}
+              context={AGENT_CONTEXT}
+              streamItems={streamItems}
+              streamHead={EMPTY_STREAM_HEAD}
+              pendingPermissions={NO_PERMISSIONS}
+              turnPresentation={TURN_PRESENTATION}
+              canOpenTimelineTopic
+              subagentReportsConfig={TOPIC_MAIN_REPORTS_CONFIG}
+            />
+          </View>
+        </RetainedPanel>
+      </StreamHost>,
+    );
+
+    expect(document.body.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    await openReportsDrawer();
+    await vi.waitFor(() => {
+      expect(queryByTestId(document.body, `subagent-report-jump-${sharedIdA}`)).not.toBeNull();
+      expect(queryByTestId(document.body, `subagent-report-jump-${sharedIdB}`)).not.toBeNull();
+      expect(queryByTestId(document.body, `subagent-report-jump-${legacyIdC}`)).not.toBeNull();
+    });
+    expect(
+      queryByTestId(document.body, `subagent-report-jump-${streamReportId("stream-dual-a")}`),
+    ).toBeNull();
+    expect(
+      queryByTestId(document.body, `subagent-report-jump-${threadReportId("thread-dual-a")}`),
+    ).toBeNull();
+    expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]).toMatchObject({
+      totalCount: 3,
+      warningCount: 3,
+    });
+
+    // Clicking A in Timeline directory clears ONLY A's warning and highlights ONLY Timeline row stream-dual-a.
+    await act(async () => {
+      queryByTestId(document.body, `subagent-report-jump-${sharedIdA}`)!.click();
+    });
+    expect(useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[sharedIdA]).toBe(
+      true,
+    );
+    expect(
+      useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[sharedIdB],
+    ).toBeUndefined();
+    expect(
+      useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[legacyIdC],
+    ).toBeUndefined();
+    await vi.waitFor(() => {
+      expect(
+        container
+          .querySelector('[data-testid="timeline-subagent-report-stream-dual-a"]')
+          ?.getAttribute("data-subagent-report-highlighted"),
+      ).toBe("true");
+    });
+    expect(
+      container
+        .querySelector('[data-testid="timeline-subagent-report-stream-dual-b"]')
+        ?.getAttribute("data-subagent-report-highlighted"),
+    ).toBeNull();
+
+    // Step 2: Switch to Topics view with BOTH Timeline & Topic copies loaded simultaneously ->
+    // A keeps its shared acknowledged state, B stays warning, clicking A jumps to Topic thread-dual-a
+    // (with no duplicate stream-dual-a copy in the card), and clicking same-source B jumps only to thread-dual-b.
+    container.style.width = "1280px";
+    container.style.height = "400px";
+    await renderHarness(
+      <QueryClientProvider client={queryClient}>
+        <PortalProvider>
+          <PaneProvider value={pane}>
+            <RetainedPanel active>
+              <View style={TOPIC_BOX_1280}>
+                <TopicStreamList
+                  serverId={SERVER_ID}
+                  workspaceId={WORKSPACE_ID}
+                  workspaceHasTopic
+                  mainAgentId={MAIN_AGENT_ID}
+                  streamItems={streamItems}
+                  streamHead={EMPTY_STREAM_HEAD}
+                  pendingPermissions={EMPTY_PENDING_PERMISSIONS}
+                  isTurnActive={false}
+                  isPaneFocused
+                />
+              </View>
+            </RetainedPanel>
+          </PaneProvider>
+        </PortalProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(document.body.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    await openReportsDrawer();
+    await vi.waitFor(() => {
+      expect(queryByTestId(document.body, `subagent-report-jump-${sharedIdA}`)).not.toBeNull();
+      expect(queryByTestId(document.body, `subagent-report-jump-${sharedIdB}`)).not.toBeNull();
+    });
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${sharedIdA}`)?.getAttribute(
+        "data-warning",
+      ),
+    ).toBeNull();
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${sharedIdB}`)?.getAttribute(
+        "data-warning",
+      ),
+    ).toBe("true");
+
+    await act(async () => {
+      queryByTestId(document.body, `subagent-report-jump-${sharedIdA}`)!.click();
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="topic-detail"]')).not.toBeNull();
+      const threadRowA = queryByTestId(container, "topic-reply-thread-thread-dual-a");
+      expect(threadRowA).not.toBeNull();
+      expect(threadRowA!.closest('[data-subagent-report-highlighted="true"]')).not.toBeNull();
+    });
+    // Same-source report B is NOT highlighted, and duplicate Timeline stream-dual-a row is deduped in Topic card.
+    expect(queryByTestId(container, "topic-reply-subagent-stream-dual-a")).toBeNull();
+    expect(container.querySelectorAll('[data-subagent-report-highlighted="true"]')).toHaveLength(1);
+    expect(
+      queryByTestId(container, "topic-reply-thread-thread-dual-b")?.closest(
+        '[data-subagent-report-highlighted="true"]',
+      ),
+    ).toBeFalsy();
+
+    // Clicking independent same-source report B clears B's warning (leaving C warning) and highlights ONLY thread-dual-b.
+    await openReportsDrawer();
+    await act(async () => {
+      queryByTestId(document.body, `subagent-report-jump-${sharedIdB}`)!.click();
+    });
+    await openReportsDrawer();
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${sharedIdB}`)?.getAttribute(
+        "data-warning",
+      ),
+    ).toBeNull();
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${legacyIdC}`)?.getAttribute(
+        "data-warning",
+      ),
+    ).toBe("true");
+    await vi.waitFor(() => {
+      const threadRowB = queryByTestId(container, "topic-reply-thread-thread-dual-b");
+      expect(threadRowB).not.toBeNull();
+      expect(threadRowB!.closest('[data-subagent-report-highlighted="true"]')).not.toBeNull();
+    });
+    expect(queryByTestId(container, "topic-reply-subagent-stream-dual-b")).toBeNull();
+    expect(container.querySelectorAll('[data-subagent-report-highlighted="true"]')).toHaveLength(1);
+    expect(
+      queryByTestId(container, "topic-reply-thread-thread-dual-a")?.closest(
+        '[data-subagent-report-highlighted="true"]',
+      ),
+    ).toBeFalsy();
+  });
+
+  it("P1 #2/#5 (reload recovery -> early absent/unknown then accepted): persists attemptId before send, retries read-only with backoff without dropping pending early, and clears warning on accepted without resending", async () => {
+    seedSession({ subagentReportKinds: true });
+    queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    const paneFocus = createPaneFocusContextValue({
+      isWorkspaceFocused: true,
+      isPaneFocused: true,
+    });
+
+    const reportItem = makeReportCall({
+      id: "reload-accept-row",
+      sourceMessageId: "reload-accept-msg",
+      reportKind: "confirmation",
+      senderId: "sub-1",
+      senderTitle: "Schema Worker",
+      text: "Approve production deploy?",
+      createdAt: "2026-12-03T10:00:00.000Z",
+      lastActiveAt: "2026-12-03T10:05:00.000Z",
+      epoch: "ep-p12-acc",
+      seq: 1,
+    });
+    const reportId = streamReportId("reload-accept-row");
+    const streamItems: StreamItem[] = [reportItem];
+
+    // Before reload: user sends a trusted quoted reply, connection drops before response arrives.
+    const initialSend = vi.fn().mockRejectedValueOnce(new Error("WebSocket closed before receipt"));
+    const quote = createQuoteAttachment({
+      id: "q-reload-accept",
+      text: "Approve production deploy?",
+      reportId,
+    });
+    await expect(
+      dispatchComposerAgentMessage({
+        client: {
+          sendAgentMessage: initialSend,
+          supportsAgentReportReplyReceipt: () => true,
+          uploadFile: vi.fn(),
+        },
+        agentId: MAIN_AGENT_ID,
+        text: "Approved, ship it",
+        attachments: [quote],
+        clientMessageId: "cmsg-reload-accepted",
+        reportResolutionScope: {
+          serverId: SERVER_ID,
+          workspaceId: WORKSPACE_ID,
+          mainAgentId: MAIN_AGENT_ID,
+        },
+        encodeImages: async () => [],
+        submission: createMessageSubmissionWriter(SERVER_ID),
+      }),
+    ).rejects.toThrow("WebSocket closed before receipt");
+
+    expect(initialSend).toHaveBeenCalledTimes(1);
+    const sentAttemptId = initialSend.mock.calls[0]?.[2]?.reportReplyAttemptId as string;
+    expect(sentAttemptId).toBeTruthy();
+    expect(initialSend.mock.calls[0]?.[2]).toMatchObject({
+      messageId: "cmsg-reload-accepted",
+      reportReplyId: reportId,
+      reportReplyAttemptId: sentAttemptId,
+    });
+    await useSubagentReportsStore.getState().waitForPersistence();
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toBeUndefined();
+
+    // Simulate reload: verify AsyncStorage persisted the pending intent with attemptId, wipe in-memory store, then rehydrate from storage.
+    const persistedBeforeReload = await AsyncStorage.getItem("subagent-reports-resolution");
+    expect(persistedBeforeReload).not.toBeNull();
+    useSubagentReportsStore.getState().resetAll();
+    await useSubagentReportsStore.getState().waitForPersistence();
+    await AsyncStorage.setItem("subagent-reports-resolution", persistedBeforeReload!);
+    await useSubagentReportsStore.persist.rehydrate();
+    await useSubagentReportsStore.getState().waitForPersistence();
+    expect(useSubagentReportsStore.getState().pendingReportRepliesByScope[SCOPE_KEY]).toEqual([
+      {
+        serverId: SERVER_ID,
+        workspaceId: WORKSPACE_ID,
+        mainAgentId: MAIN_AGENT_ID,
+        targetAgentId: MAIN_AGENT_ID,
+        clientMessageId: "cmsg-reload-accepted",
+        reportId,
+        attemptId: sentAttemptId,
+      },
+    ]);
+
+    // After reload: first read-only check returns early "absent", second returns "unknown", third returns "accepted".
+    // Pending intent MUST NOT be dropped on early absent/unknown, and sendAgentMessage must NEVER be retried.
+    const postReloadSend = vi.fn();
+    const getAgentReportReplyOutcome = vi
+      .fn()
+      .mockResolvedValueOnce("absent" as const)
+      .mockResolvedValueOnce("unknown" as const)
+      .mockResolvedValueOnce("accepted" as const);
+    const runtime = getHostRuntimeStore();
+    const originalGetSnapshot = runtime.getSnapshot.bind(runtime);
+    const onlineSnapshot = {
+      connectionStatus: "online",
+      clientGeneration: 2,
+      connectionEpoch: 1,
+      client: {
+        sendAgentMessage: postReloadSend,
+        supportsAgentReportReplyReceipt: () => true,
+        getAgentReportReplyOutcome,
+      },
+    } as unknown as HostRuntimeSnapshot;
+    vi.spyOn(runtime, "getSnapshot").mockImplementation((id) =>
+      id === SERVER_ID ? onlineSnapshot : originalGetSnapshot(id),
+    );
+
+    container.style.width = "1280px";
+    container.style.height = "640px";
+    container.style.display = "flex";
+    container.style.flexDirection = "column";
+    await renderHarness(
+      <StreamHost client={queryClient} paneFocus={paneFocus}>
+        <RetainedPanel active>
+          <View style={STREAM_BOX_1280}>
+            <AgentStreamView
+              agentId={MAIN_AGENT_ID}
+              serverId={SERVER_ID}
+              context={AGENT_CONTEXT}
+              streamItems={streamItems}
+              streamHead={EMPTY_STREAM_HEAD}
+              pendingPermissions={NO_PERMISSIONS}
+              turnPresentation={TURN_PRESENTATION}
+              canOpenTimelineTopic={false}
+              subagentReportsConfig={LEGACY_MAIN_REPORTS_CONFIG}
+            />
+          </View>
+        </RetainedPanel>
+      </StreamHost>,
+    );
+
+    await openReportsDrawer();
+    await vi.waitFor(
+      () => {
+        expect(getAgentReportReplyOutcome).toHaveBeenCalledTimes(3);
+        expect(queryByTestId(document.body, `subagent-report-jump-${reportId}`)).toBeNull();
+      },
+      { timeout: 4_000 },
+    );
+    expect(getAgentReportReplyOutcome.mock.calls).toEqual([
+      [MAIN_AGENT_ID, "cmsg-reload-accepted", reportId, sentAttemptId],
+      [MAIN_AGENT_ID, "cmsg-reload-accepted", reportId, sentAttemptId],
+      [MAIN_AGENT_ID, "cmsg-reload-accepted", reportId, sentAttemptId],
+    ]);
+    expect(postReloadSend).not.toHaveBeenCalled();
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toEqual({
+      [reportId]: true,
+    });
+    expect(
+      useSubagentReportsStore.getState().pendingReportRepliesByScope[SCOPE_KEY],
+    ).toBeUndefined();
+  });
+
+  it("P1 #2/#5 (reload recovery -> permanent absent): keeps warning active and pending persisted across reloads, cancels backoff on unmount, and never resends", async () => {
+    seedSession({ subagentReportKinds: true });
+    queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    const paneFocus = createPaneFocusContextValue({
+      isWorkspaceFocused: true,
+      isPaneFocused: true,
+    });
+
+    const reportItem = makeReportCall({
+      id: "reload-absent-row",
+      sourceMessageId: "reload-absent-msg",
+      reportKind: "confirmation",
+      senderId: "sub-1",
+      senderTitle: "Schema Worker",
+      text: "Approve risky drop table?",
+      createdAt: "2026-12-03T10:00:00.000Z",
+      lastActiveAt: "2026-12-03T10:05:00.000Z",
+      epoch: "ep-p12-abs",
+      seq: 1,
+    });
+    const reportId = streamReportId("reload-absent-row");
+    const streamItems: StreamItem[] = [reportItem];
+
+    const initialSend = vi.fn().mockRejectedValueOnce(new Error("Rejected by daemon"));
+    const quote = createQuoteAttachment({
+      id: "q-reload-absent",
+      text: "Approve risky drop table?",
+      reportId,
+    });
+    await expect(
+      dispatchComposerAgentMessage({
+        client: {
+          sendAgentMessage: initialSend,
+          supportsAgentReportReplyReceipt: () => true,
+          uploadFile: vi.fn(),
+        },
+        agentId: MAIN_AGENT_ID,
+        text: "Proceed",
+        attachments: [quote],
+        clientMessageId: "cmsg-reload-absent",
+        reportResolutionScope: {
+          serverId: SERVER_ID,
+          workspaceId: WORKSPACE_ID,
+          mainAgentId: MAIN_AGENT_ID,
+        },
+        encodeImages: async () => [],
+        submission: createMessageSubmissionWriter(SERVER_ID),
+      }),
+    ).rejects.toThrow("Rejected by daemon");
+    const sentAttemptId = initialSend.mock.calls[0]?.[2]?.reportReplyAttemptId as string;
+    expect(sentAttemptId).toBeTruthy();
+    await useSubagentReportsStore.getState().waitForPersistence();
+
+    // Simulate reload from persisted storage.
+    const persistedBeforeReload = await AsyncStorage.getItem("subagent-reports-resolution");
+    expect(persistedBeforeReload).not.toBeNull();
+    useSubagentReportsStore.getState().resetAll();
+    await useSubagentReportsStore.getState().waitForPersistence();
+    await AsyncStorage.setItem("subagent-reports-resolution", persistedBeforeReload!);
+    await useSubagentReportsStore.persist.rehydrate();
+    await useSubagentReportsStore.getState().waitForPersistence();
+
+    const postReloadSend = vi.fn();
+    const getAgentReportReplyOutcome = vi.fn().mockResolvedValue("absent" as const);
+    const runtime = getHostRuntimeStore();
+    const originalGetSnapshot = runtime.getSnapshot.bind(runtime);
+    const onlineSnapshot = {
+      connectionStatus: "online",
+      clientGeneration: 3,
+      connectionEpoch: 1,
+      client: {
+        sendAgentMessage: postReloadSend,
+        supportsAgentReportReplyReceipt: () => true,
+        getAgentReportReplyOutcome,
+      },
+    } as unknown as HostRuntimeSnapshot;
+    vi.spyOn(runtime, "getSnapshot").mockImplementation((id) =>
+      id === SERVER_ID ? onlineSnapshot : originalGetSnapshot(id),
+    );
+
+    container.style.width = "1280px";
+    container.style.height = "640px";
+    container.style.display = "flex";
+    container.style.flexDirection = "column";
+    await renderHarness(
+      <StreamHost client={queryClient} paneFocus={paneFocus}>
+        <RetainedPanel active>
+          <View style={STREAM_BOX_1280}>
+            <AgentStreamView
+              agentId={MAIN_AGENT_ID}
+              serverId={SERVER_ID}
+              context={AGENT_CONTEXT}
+              streamItems={streamItems}
+              streamHead={EMPTY_STREAM_HEAD}
+              pendingPermissions={NO_PERMISSIONS}
+              turnPresentation={TURN_PRESENTATION}
+              canOpenTimelineTopic={false}
+              subagentReportsConfig={LEGACY_MAIN_REPORTS_CONFIG}
+            />
+          </View>
+        </RetainedPanel>
+      </StreamHost>,
+    );
+
+    await openReportsDrawer();
+    await vi.waitFor(
+      () => {
+        expect(getAgentReportReplyOutcome.mock.calls.length).toBeGreaterThanOrEqual(2);
+        expect(
+          queryByTestId(document.body, `subagent-report-accent-${reportId}`)?.getAttribute(
+            "data-warning",
+          ),
+        ).toBe("true");
+      },
+      { timeout: 3_000 },
+    );
+    expect(getAgentReportReplyOutcome.mock.calls[0]).toEqual([
+      MAIN_AGENT_ID,
+      "cmsg-reload-absent",
+      reportId,
+      sentAttemptId,
+    ]);
+    expect(postReloadSend).not.toHaveBeenCalled();
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toBeUndefined();
+    // Pending intent MUST NOT be deleted on absent; it must survive across reloads.
+    expect(useSubagentReportsStore.getState().pendingReportRepliesByScope[SCOPE_KEY]).toEqual([
+      {
+        serverId: SERVER_ID,
+        workspaceId: WORKSPACE_ID,
+        mainAgentId: MAIN_AGENT_ID,
+        targetAgentId: MAIN_AGENT_ID,
+        clientMessageId: "cmsg-reload-absent",
+        reportId,
+        attemptId: sentAttemptId,
+      },
+    ]);
+
+    // Leaving/unmounting cancels scheduled backoff timers immediately.
+    await renderHarness(<View />);
+    const callsAfterUnmount = getAgentReportReplyOutcome.mock.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(getAgentReportReplyOutcome.mock.calls.length).toBe(callsAfterUnmount);
+  });
+
+  it("P1 #5/#6 (capped backoff past 9s + pause/unmount stop + attemptId-scoped queue cleanup): recovers after >9s at 30s cap without concurrency, stops when inactive/unmounted, and only drops matching attemptId queued replies", async () => {
+    seedSession({ subagentReportKinds: true });
+    queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    const paneFocus = createPaneFocusContextValue({
+      isWorkspaceFocused: true,
+      isPaneFocused: true,
+    });
+
+    const slowReportItem = makeReportCall({
+      id: "slow-accept-row",
+      sourceMessageId: "slow-accept-msg",
+      reportKind: "confirmation",
+      senderId: "sub-1",
+      senderTitle: "Schema Worker",
+      text: "Approve long-running backend save?",
+      createdAt: "2026-12-03T10:00:00.000Z",
+      lastActiveAt: "2026-12-03T10:05:00.000Z",
+      epoch: "ep-p12-slow",
+      seq: 1,
+    });
+    const slowReportId = streamReportId("slow-accept-row");
+
+    const leaveReportItem = makeReportCall({
+      id: "leave-stop-row",
+      sourceMessageId: "leave-stop-msg",
+      reportKind: "confirmation",
+      senderId: "sub-2",
+      senderTitle: "Infra Worker",
+      text: "Approve pending leave check?",
+      createdAt: "2026-12-03T10:01:00.000Z",
+      lastActiveAt: "2026-12-03T10:06:00.000Z",
+      epoch: "ep-p12-slow",
+      seq: 2,
+    });
+    const leaveReportId = streamReportId("leave-stop-row");
+
+    const matchQueueReportItem = makeReportCall({
+      id: "match-queue-row",
+      sourceMessageId: "match-queue-msg",
+      reportKind: "confirmation",
+      senderId: "sub-3",
+      senderTitle: "Release Worker",
+      text: "Approve matching attempt cleanup?",
+      createdAt: "2026-12-03T10:02:00.000Z",
+      lastActiveAt: "2026-12-03T10:07:00.000Z",
+      epoch: "ep-p12-slow",
+      seq: 3,
+    });
+    const matchQueueReportId = streamReportId("match-queue-row");
+
+    const scope = { serverId: SERVER_ID, workspaceId: WORKSPACE_ID, mainAgentId: MAIN_AGENT_ID };
+    const slowIntent = {
+      ...scope,
+      targetAgentId: MAIN_AGENT_ID,
+      clientMessageId: "cmsg-slow-attempt",
+      reportId: slowReportId,
+      attemptId: "attempt-old-slow",
+    };
+    const matchQueueIntent = {
+      ...scope,
+      targetAgentId: MAIN_AGENT_ID,
+      clientMessageId: "cmsg-match-queue",
+      reportId: matchQueueReportId,
+      attemptId: "attempt-match-queue",
+    };
+
+    // Seed two uncertain queued items:
+    // 1. Same clientMessageId + reportId as slowIntent, but holding a NEWER attemptId -> MUST NOT be cleared when attempt-old-slow confirms.
+    // 2. Exact matching attemptId as matchQueueIntent -> MUST be cleared when attempt-match-queue confirms.
+    useSessionStore.getState().setQueuedMessages(
+      SERVER_ID,
+      () =>
+        new Map([
+          [
+            MAIN_AGENT_ID,
+            [
+              {
+                id: slowIntent.clientMessageId,
+                text: "Manual retry draft with newer attempt",
+                attachments: [],
+                reportResolutionScope: scope,
+                reportReplyUncertainty: {
+                  ...slowIntent,
+                  attemptId: "attempt-newer-different",
+                },
+              },
+              {
+                id: matchQueueIntent.clientMessageId,
+                text: "Matching attempt queued reply",
+                attachments: [],
+                reportResolutionScope: scope,
+                reportReplyUncertainty: matchQueueIntent,
+              },
+            ],
+          ],
+        ]),
+    );
+
+    // Persist intents with real timers before switching to fake timers.
+    await useSubagentReportsStore.getState().persistPendingReportReply(slowIntent);
+    await useSubagentReportsStore.getState().persistPendingReportReply(matchQueueIntent);
+    await useSubagentReportsStore.getState().waitForPersistence();
+
+    const postReloadSend = vi.fn();
+    let slowCallCount = 0;
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    const getAgentReportReplyOutcome = vi.fn(
+      async (
+        _agentId: string,
+        messageId: string,
+        _reportReplyId: string,
+        _attemptId: string,
+      ): Promise<"accepted" | "unknown" | "absent"> => {
+        inFlight += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        try {
+          if (messageId === matchQueueIntent.clientMessageId) {
+            return "accepted";
+          }
+          if (messageId === slowIntent.clientMessageId) {
+            slowCallCount += 1;
+            // Calls 1..7 cover t=0, 150, 550, 1550, 4050, 9050, 24050ms (> old 9s cutoff);
+            // Call 8 at t=54050ms (30s capped interval) finally returns "accepted".
+            if (slowCallCount <= 6) return "absent";
+            if (slowCallCount === 7) return "unknown";
+            return "accepted";
+          }
+          return "absent";
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    );
+
+    const runtime = getHostRuntimeStore();
+    const originalGetSnapshot = runtime.getSnapshot.bind(runtime);
+    const onlineSnapshot = {
+      connectionStatus: "online",
+      clientGeneration: 4,
+      connectionEpoch: 1,
+      client: {
+        sendAgentMessage: postReloadSend,
+        supportsAgentReportReplyReceipt: () => true,
+        getAgentReportReplyOutcome,
+      },
+    } as unknown as HostRuntimeSnapshot;
+    vi.spyOn(runtime, "getSnapshot").mockImplementation((id) =>
+      id === SERVER_ID ? onlineSnapshot : originalGetSnapshot(id),
+    );
+
+    const streamItems: StreamItem[] = [slowReportItem, leaveReportItem, matchQueueReportItem];
+    container.style.width = "1280px";
+    container.style.height = "640px";
+    container.style.display = "flex";
+    container.style.flexDirection = "column";
+
+    const renderView = (active: boolean) =>
+      renderHarness(
+        <StreamHost client={queryClient} paneFocus={paneFocus}>
+          <RetainedPanel active={active}>
+            <View style={STREAM_BOX_1280}>
+              <AgentStreamView
+                agentId={MAIN_AGENT_ID}
+                serverId={SERVER_ID}
+                context={AGENT_CONTEXT}
+                streamItems={streamItems}
+                streamHead={EMPTY_STREAM_HEAD}
+                pendingPermissions={NO_PERMISSIONS}
+                turnPresentation={TURN_PRESENTATION}
+                canOpenTimelineTopic={false}
+                subagentReportsConfig={LEGACY_MAIN_REPORTS_CONFIG}
+              />
+            </View>
+          </RetainedPanel>
+        </StreamHost>,
+      );
+
+    vi.useFakeTimers();
+    try {
+      await renderView(true);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // matchQueueIntent confirms immediately and removes ONLY its matching attemptId queue item.
+      expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toEqual({
+        [matchQueueReportId]: true,
+      });
+      expect(
+        useSessionStore
+          .getState()
+          .sessions[SERVER_ID]?.queuedMessages.get(MAIN_AGENT_ID)
+          ?.map((item) => item.id),
+      ).toEqual([slowIntent.clientMessageId]);
+
+      // Advance past the old ~9s window (10s total): 6 calls completed (0, 150, 550, 1550, 4050, 9050ms),
+      // still unconfirmed -> warning stays active and pending remains persisted.
+      await openReportsDrawer();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(slowCallCount).toBe(6);
+      expect(
+        queryByTestId(document.body, `subagent-report-accent-${slowReportId}`)?.getAttribute(
+          "data-warning",
+        ),
+      ).toBe("true");
+      expect(useSubagentReportsStore.getState().pendingReportRepliesByScope[SCOPE_KEY]).toEqual([
+        slowIntent,
+      ]);
+
+      // Advance +15s (25s total): 7th call fires at 24_050ms ("unknown"), still unconfirmed.
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(slowCallCount).toBe(7);
+      expect(
+        useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]?.[slowReportId],
+      ).toBeUndefined();
+
+      // Advance +30s (55s total): 8th call fires at 54_050ms (capped 30s interval) -> "accepted"!
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(slowCallCount).toBe(8);
+      expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toEqual({
+        [matchQueueReportId]: true,
+        [slowReportId]: true,
+      });
+      expect(queryByTestId(document.body, `subagent-report-jump-${slowReportId}`)).toBeNull();
+      expect(
+        useSubagentReportsStore.getState().pendingReportRepliesByScope[SCOPE_KEY],
+      ).toBeUndefined();
+
+      // Confirming attempt-old-slow MUST NOT clear the queued entry carrying attempt-newer-different!
+      expect(
+        useSessionStore
+          .getState()
+          .sessions[SERVER_ID]?.queuedMessages.get(MAIN_AGENT_ID)
+          ?.map((item) => ({
+            id: item.id,
+            attemptId: item.reportReplyUncertainty?.attemptId,
+          })),
+      ).toEqual([
+        {
+          id: slowIntent.clientMessageId,
+          attemptId: "attempt-newer-different",
+        },
+      ]);
+      expect(maxConcurrent).toBe(1);
+      expect(postReloadSend).not.toHaveBeenCalled();
+
+      // Now add a permanently absent intent and verify leaving the retained panel / unmounting stops polling cleanly.
+      const leaveIntent = {
+        ...scope,
+        targetAgentId: MAIN_AGENT_ID,
+        clientMessageId: "cmsg-leave-stop",
+        reportId: leaveReportId,
+        attemptId: "attempt-leave-stop",
+      };
+      useSubagentReportsStore.getState().recordPendingReportReply(leaveIntent);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const callsWhileActive = getAgentReportReplyOutcome.mock.calls.length;
+      expect(callsWhileActive).toBeGreaterThan(9);
+
+      // Hide/leave retained panel -> 0 further queries even across 90s!
+      await renderView(false);
+      const callsAfterInactive = getAgentReportReplyOutcome.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(getAgentReportReplyOutcome.mock.calls.length).toBe(callsAfterInactive);
+
+      // Unmount completely -> still 0 further queries across another 90s!
+      await renderHarness(<View />);
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(getAgentReportReplyOutcome.mock.calls.length).toBe(callsAfterInactive);
+      expect(postReloadSend).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("P1 #2: Timeline active view keeps unloaded correlated reports in Timeline, preserves Topic-only and legacy Main Control", async () => {
+    seedSession({
+      subagentReportKinds: true,
+      workspaceTopicThreads: true,
+      workspaceTopicReadState: true,
+    });
+    queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    const paneFocus = createPaneFocusContextValue({
+      isWorkspaceFocused: true,
+      isPaneFocused: true,
+    });
+    const agentKey = buildTopicAgentKey(SERVER_ID, MAIN_AGENT_ID);
+    const topicKey = "msg:root-nav-1";
+    const sharedOldSourceMessageId = "shared-old-nav-msg";
+
+    const corrLoaded = JSON.stringify([SERVER_ID, "sub-1", "corr-nav-loaded"]);
+    const corrSibling = JSON.stringify([SERVER_ID, "sub-1", "corr-nav-sibling"]);
+    const corrOlder = JSON.stringify([SERVER_ID, "sub-1", "corr-nav-older"]);
+    const corrMissing = JSON.stringify([SERVER_ID, "sub-1", "corr-nav-missing"]);
+
+    const loadedId = buildCanonicalSubagentReportId({ reportCorrelationId: corrLoaded })!;
+    const olderId = buildCanonicalSubagentReportId({ reportCorrelationId: corrOlder })!;
+    const missingId = buildCanonicalSubagentReportId({ reportCorrelationId: corrMissing })!;
+    const topicOnlyId = threadReportId("entry-topic-only-nav");
+
+    const olderPageItems: StreamItem[] = [
+      {
+        kind: "user_message",
+        id: "root-nav-item-1",
+        messageId: "root-nav-1",
+        text: "Investigate Timeline navigation for unloaded dual-written reports",
+        timestamp: new Date("2026-12-03T10:00:00.000Z"),
+        timelineCursor: { epoch: "ep-nav", seq: 1 },
+      },
+      makeReportCall({
+        id: "stream-dual-older",
+        sourceMessageId: sharedOldSourceMessageId,
+        reportKind: "confirmation",
+        reportCorrelationId: corrOlder,
+        senderId: "sub-1",
+        senderTitle: "Schema Worker",
+        text: "Report to parent (completed):\n\nOlder page dual-written confirmation",
+        createdAt: "2026-12-03T10:01:00.000Z",
+        lastActiveAt: "2026-12-03T10:02:00.000Z",
+        topicKey,
+        rootMessageId: "root-nav-1",
+        epoch: "ep-nav",
+        seq: 3,
+      }),
+    ];
+
+    // Keep enough height in the currently loaded page so the live tail sits below the viewport
+    // top threshold and does not auto-prefetch older history on initial mount.
+    const fillerItems: StreamItem[] = Array.from({ length: 14 }, (_, index) =>
+      makeHumanReply({
+        id: `filler-nav-${index + 1}`,
+        text: `Recent Timeline turn ${index + 1}\nLine 2 of recent turn ${index + 1}\nLine 3 of recent turn ${index + 1}`,
+        timestampIso: `2026-12-03T10:08:${String(10 + index).padStart(2, "0")}.000Z`,
+        epoch: "ep-nav",
+        seq: 12 + index,
+      }),
+    );
+
+    const initialLoadedItems: StreamItem[] = [
+      // Unrelated sibling sharing the exact same old sourceMessageId and sender, with a DIFFERENT
+      // reportCorrelationId — must NEVER be guessed/highlighted for corrOlder, corrMissing, or topicOnly!
+      makeReportCall({
+        id: "stream-sibling-shared-old",
+        sourceMessageId: sharedOldSourceMessageId,
+        reportKind: "finding",
+        reportCorrelationId: corrSibling,
+        senderId: "sub-1",
+        senderTitle: "Schema Worker",
+        text: "Report to parent (completed):\n\nSibling finding sharing old sourceMessageId",
+        createdAt: "2026-12-03T10:05:00.000Z",
+        lastActiveAt: "2026-12-03T10:06:00.000Z",
+        topicKey,
+        rootMessageId: "root-nav-1",
+        epoch: "ep-nav",
+        seq: 10,
+      }),
+      makeReportCall({
+        id: "stream-dual-loaded",
+        sourceMessageId: corrLoaded,
+        reportKind: "proposal",
+        reportCorrelationId: corrLoaded,
+        senderId: "sub-1",
+        senderTitle: "Schema Worker",
+        text: "Report to parent (completed):\n\nAlready-loaded Timeline proposal",
+        createdAt: "2026-12-03T10:07:00.000Z",
+        lastActiveAt: "2026-12-03T10:08:00.000Z",
+        topicKey,
+        rootMessageId: "root-nav-1",
+        epoch: "ep-nav",
+        seq: 11,
+      }),
+      ...fillerItems,
+    ];
+
+    const threadEntries: TopicThreadEntry[] = [
+      {
+        entryId: "entry-dual-older",
+        workspaceId: WORKSPACE_ID,
+        mainAgentId: MAIN_AGENT_ID,
+        topicKey,
+        rootMessageId: "root-nav-1",
+        seq: 2,
+        role: "agent_reply",
+        origin: "subagent_report",
+        routedAgentId: MAIN_AGENT_ID,
+        reportKind: "confirmation",
+        reportCorrelationId: corrOlder,
+        authorAgentId: "sub-1",
+        sourceServerId: SERVER_ID,
+        authorTitle: "Schema Worker",
+        sourceMessageId: sharedOldSourceMessageId,
+        reportCreatedAt: "2026-12-03T10:01:00.000Z",
+        reportLastActiveAt: "2026-12-03T10:02:00.000Z",
+        text: "Older page dual-written confirmation",
+        status: "completed",
+        createdAt: "2026-12-03T10:02:00.000Z",
+        updatedAt: "2026-12-03T10:02:00.000Z",
+      },
+      {
+        entryId: "entry-dual-missing",
+        workspaceId: WORKSPACE_ID,
+        mainAgentId: MAIN_AGENT_ID,
+        topicKey,
+        rootMessageId: "root-nav-1",
+        seq: 3,
+        role: "agent_reply",
+        origin: "subagent_report",
+        routedAgentId: MAIN_AGENT_ID,
+        reportKind: "confirmation",
+        reportCorrelationId: corrMissing,
+        authorAgentId: "sub-1",
+        sourceServerId: SERVER_ID,
+        authorTitle: "Schema Worker",
+        sourceMessageId: sharedOldSourceMessageId,
+        reportCreatedAt: "2026-12-03T10:03:00.000Z",
+        reportLastActiveAt: "2026-12-03T10:04:00.000Z",
+        text: "Unlocated dual-written confirmation",
+        status: "completed",
+        createdAt: "2026-12-03T10:04:00.000Z",
+        updatedAt: "2026-12-03T10:04:00.000Z",
+      },
+      {
+        entryId: "entry-dual-loaded",
+        workspaceId: WORKSPACE_ID,
+        mainAgentId: MAIN_AGENT_ID,
+        topicKey,
+        rootMessageId: "root-nav-1",
+        seq: 4,
+        role: "agent_reply",
+        origin: "subagent_report",
+        routedAgentId: MAIN_AGENT_ID,
+        reportKind: "proposal",
+        reportCorrelationId: corrLoaded,
+        authorAgentId: "sub-1",
+        sourceServerId: SERVER_ID,
+        authorTitle: "Schema Worker",
+        sourceMessageId: corrLoaded,
+        reportCreatedAt: "2026-12-03T10:07:00.000Z",
+        reportLastActiveAt: "2026-12-03T10:08:00.000Z",
+        text: "Already-loaded Timeline proposal",
+        status: "completed",
+        createdAt: "2026-12-03T10:08:00.000Z",
+        updatedAt: "2026-12-03T10:08:00.000Z",
+      },
+      // True Topic-only report (no reportCorrelationId, never written to Timeline), intentionally
+      // sharing sharedOldSourceMessageId to verify it never guesses old IDs in Timeline.
+      {
+        entryId: "entry-topic-only-nav",
+        workspaceId: WORKSPACE_ID,
+        mainAgentId: MAIN_AGENT_ID,
+        topicKey,
+        rootMessageId: "root-nav-1",
+        seq: 5,
+        role: "agent_reply",
+        origin: "subagent_report",
+        routedAgentId: MAIN_AGENT_ID,
+        reportKind: "confirmation",
+        authorAgentId: "sub-1",
+        sourceServerId: SERVER_ID,
+        authorTitle: "Schema Worker",
+        sourceMessageId: sharedOldSourceMessageId,
+        reportCreatedAt: "2026-12-03T10:09:00.000Z",
+        reportLastActiveAt: "2026-12-03T10:10:00.000Z",
+        text: "True Topic-only confirmation",
+        status: "completed",
+        createdAt: "2026-12-03T10:10:00.000Z",
+        updatedAt: "2026-12-03T10:10:00.000Z",
+      },
+    ];
+
+    queryClient.setQueryData(
+      workspaceTopicEntriesQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      threadEntries,
+    );
+    queryClient.setQueryData(
+      workspaceTopicAnchorsQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      [],
+    );
+    queryClient.setQueryData(
+      workspaceTopicReadQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      null,
+    );
+
+    const stubClient = {
+      subscribeConnectionStatus: () => () => {},
+      on: () => () => {},
+    } as never;
+
+    const setTimelineSessionState = (input: {
+      items: StreamItem[];
+      startSeq: number;
+      endSeq: number;
+      hasOlder: boolean;
+    }) => {
+      const current = useSessionStore.getState().sessions[SERVER_ID]!;
+      useSessionStore.setState({
+        sessions: {
+          ...useSessionStore.getState().sessions,
+          [SERVER_ID]: {
+            ...current,
+            client: (current.client ?? stubClient) as never,
+            agentStreamTail: new Map([[MAIN_AGENT_ID, input.items]]),
+            agentAuthoritativeHistoryApplied: new Map([[MAIN_AGENT_ID, true]]),
+            agentTimelineCursor: new Map([
+              [MAIN_AGENT_ID, { epoch: "ep-nav", startSeq: input.startSeq, endSeq: input.endSeq }],
+            ]),
+            agentTimelineHasOlder: new Map([[MAIN_AGENT_ID, input.hasOlder]]),
+          },
+        },
+      });
+    };
+
+    setTimelineSessionState({
+      items: initialLoadedItems,
+      startSeq: 10,
+      endSeq: 25,
+      hasOlder: true,
+    });
+    useTopicStreamViewStore.getState().setViewMode(agentKey, "timeline");
+
+    const fetchTimelineSpy = vi
+      .spyOn(getHostRuntimeStore(), "fetchAgentTimeline")
+      .mockImplementation(async (_serverId, _agentId, request) => {
+        if (request?.direction === "before") {
+          setTimelineSessionState({
+            items: [...olderPageItems, ...initialLoadedItems],
+            startSeq: 1,
+            endSeq: 25,
+            hasOlder: false,
+          });
+        }
+        return {
+          agentId: MAIN_AGENT_ID,
+          epoch: "ep-nav",
+          direction: request?.direction ?? "before",
+          entries: [],
+          startSeq: 1,
+          endSeq: 25,
+          hasOlder: false,
+          hasNewer: false,
+          reset: false,
+        } as never;
+      });
+
+    // Mirrors AgentPanel / AgentStreamSection production view-mode selection from
+    // `useTopicStreamViewStore` and `useSessionStore.agentStreamTail`.
+    function ProductionViewModeStream({ workspaceHasTopic }: { workspaceHasTopic: boolean }) {
+      const viewMode = useTopicStreamViewStore(
+        (state) => state.viewModeByAgentKey[agentKey] ?? "timeline",
+      );
+      const streamItems = useSessionStore(
+        (state) =>
+          state.sessions[SERVER_ID]?.agentStreamTail.get(MAIN_AGENT_ID) ?? EMPTY_STREAM_HEAD,
+      );
+      const useTopicCards = workspaceHasTopic && viewMode === "topics";
+      return (
+        <StreamHost client={queryClient} paneFocus={paneFocus}>
+          <RetainedPanel active>
+            <View
+              style={STREAM_BOX_1280}
+              testID={useTopicCards ? "active-view-topics" : "active-view-timeline"}
+            >
+              {useTopicCards ? (
+                <TopicStreamList
+                  serverId={SERVER_ID}
+                  workspaceId={WORKSPACE_ID}
+                  workspaceHasTopic
+                  mainAgentId={MAIN_AGENT_ID}
+                  streamItems={streamItems}
+                  streamHead={EMPTY_STREAM_HEAD}
+                  pendingPermissions={EMPTY_PENDING_PERMISSIONS}
+                  isTurnActive={false}
+                  isPaneFocused
+                />
+              ) : (
+                <AgentStreamView
+                  agentId={MAIN_AGENT_ID}
+                  serverId={SERVER_ID}
+                  context={AGENT_CONTEXT}
+                  streamItems={streamItems}
+                  streamHead={EMPTY_STREAM_HEAD}
+                  pendingPermissions={NO_PERMISSIONS}
+                  turnPresentation={TURN_PRESENTATION}
+                  canOpenTimelineTopic
+                  subagentReportsConfig={
+                    workspaceHasTopic ? TOPIC_MAIN_REPORTS_CONFIG : LEGACY_MAIN_REPORTS_CONFIG
+                  }
+                />
+              )}
+            </View>
+          </RetainedPanel>
+        </StreamHost>
+      );
+    }
+
+    try {
+      container.style.width = "1280px";
+      container.style.height = "640px";
+      container.style.display = "flex";
+      container.style.flexDirection = "column";
+      await renderHarness(<ProductionViewModeStream workspaceHasTopic />);
+
+      await vi.waitFor(() => {
+        expect(queryByTestId(container, "active-view-timeline")).not.toBeNull();
+        expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]?.totalCount).toBe(5);
+      });
+      expect(document.body.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+      expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+
+      // 1. Same-view already-loaded jump: open drawer on demand, click -> closes drawer, stays in Timeline, no remote fetch, highlights exact row.
+      await openReportsDrawer();
+      await vi.waitFor(() => {
+        expect(queryByTestId(document.body, `subagent-report-jump-${loadedId}`)).not.toBeNull();
+        expect(queryByTestId(document.body, `subagent-report-jump-${olderId}`)).not.toBeNull();
+        expect(queryByTestId(document.body, `subagent-report-jump-${missingId}`)).not.toBeNull();
+        expect(queryByTestId(document.body, `subagent-report-jump-${topicOnlyId}`)).not.toBeNull();
+      });
+      await act(async () => {
+        queryByTestId(document.body, `subagent-report-jump-${loadedId}`)!.click();
+      });
+      await vi.waitFor(() => {
+        expect(
+          container
+            .querySelector('[data-testid="timeline-subagent-report-stream-dual-loaded"]')
+            ?.getAttribute("data-subagent-report-highlighted"),
+        ).toBe("true");
+      });
+      expect(useTopicStreamViewStore.getState().viewModeByAgentKey[agentKey]).toBe("timeline");
+      expect(queryByTestId(container, "active-view-topics")).toBeNull();
+      expect(fetchTimelineSpy).not.toHaveBeenCalled();
+
+      // 2. Dual-written report whose Timeline copy is on an unloaded older history page (directory
+      // only sees Topic copy): MUST NOT switch to Topic; loads older Timeline page via existing
+      // useLoadOlderAgentHistory and highlights ONLY the exact correlated Timeline row.
+      await openReportsDrawer();
+      await vi.waitFor(() => {
+        expect(queryByTestId(document.body, `subagent-report-jump-${olderId}`)).not.toBeNull();
+      });
+      await act(async () => {
+        queryByTestId(document.body, `subagent-report-jump-${olderId}`)!.click();
+      });
+      await vi.waitFor(() => {
+        expect(fetchTimelineSpy).toHaveBeenCalledTimes(1);
+        expect(
+          container
+            .querySelector('[data-testid="timeline-subagent-report-stream-dual-older"]')
+            ?.getAttribute("data-subagent-report-highlighted"),
+        ).toBe("true");
+      });
+      expect(fetchTimelineSpy.mock.calls[0]?.[2]).toMatchObject({
+        direction: "before",
+        cursor: { epoch: "ep-nav", seq: 10 },
+      });
+      expect(useTopicStreamViewStore.getState().viewModeByAgentKey[agentKey]).toBe("timeline");
+      expect(
+        useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey],
+      ).toBeUndefined();
+      expect(queryByTestId(container, "active-view-timeline")).not.toBeNull();
+      expect(queryByTestId(container, "active-view-topics")).toBeNull();
+      expect(
+        container
+          .querySelector('[data-testid="timeline-subagent-report-stream-sibling-shared-old"]')
+          ?.getAttribute("data-subagent-report-highlighted"),
+      ).toBeNull();
+
+      // 3. Correlated dual-written report with no Timeline copy even after history is exhausted:
+      // safely stays in Timeline, never switches to Topic, never hijacks sibling sharing old ID.
+      await openReportsDrawer();
+      await vi.waitFor(() => {
+        expect(queryByTestId(document.body, `subagent-report-jump-${missingId}`)).not.toBeNull();
+      });
+      await act(async () => {
+        queryByTestId(document.body, `subagent-report-jump-${missingId}`)!.click();
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(useTopicStreamViewStore.getState().viewModeByAgentKey[agentKey]).toBe("timeline");
+      expect(
+        useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey],
+      ).toBeUndefined();
+      expect(queryByTestId(container, "active-view-timeline")).not.toBeNull();
+      expect(queryByTestId(container, "active-view-topics")).toBeNull();
+      expect(container.querySelector('[data-subagent-report-highlighted="true"]')).toBeNull();
+      expect(fetchTimelineSpy).toHaveBeenCalledTimes(1);
+
+      // 4. True Topic-only report (no reportCorrelationId, sharing old sourceMessageId with a
+      // loaded Timeline row): never guesses old ID; preserves Topic-only jump into real TopicStreamList.
+      await openReportsDrawer();
+      await vi.waitFor(() => {
+        expect(queryByTestId(document.body, `subagent-report-jump-${topicOnlyId}`)).not.toBeNull();
+      });
+      await act(async () => {
+        queryByTestId(document.body, `subagent-report-jump-${topicOnlyId}`)!.click();
+      });
+      await vi.waitFor(() => {
+        expect(useTopicStreamViewStore.getState().viewModeByAgentKey[agentKey]).toBe("topics");
+        expect(queryByTestId(container, "active-view-topics")).not.toBeNull();
+        expect(container.querySelector('[data-testid="topic-detail"]')).not.toBeNull();
+        expect(container.querySelector('[data-subagent-report-highlighted="true"]')).not.toBeNull();
+      });
+
+      // 5. Legacy Main Control workspace without Topic (`workspaceHasTopic: false`):
+      // stays strictly in Timeline, supports loaded Timeline jumps, and ignores Topic entries.
+      useTopicStreamViewStore.getState().setViewMode(agentKey, "timeline");
+      useTopicStreamViewStore.setState({ pendingScrollTopicByAgentKey: {} });
+      const legacyReportItem = makeReportCall({
+        id: "stream-legacy-no-topic",
+        sourceMessageId: "legacy-no-topic-msg",
+        reportKind: "confirmation",
+        senderId: "sub-1",
+        senderTitle: "Schema Worker",
+        text: "Legacy no-topic Main Control confirmation",
+        createdAt: "2026-12-03T10:15:00.000Z",
+        lastActiveAt: "2026-12-03T10:16:00.000Z",
+        epoch: "ep-nav",
+        seq: 20,
+      });
+      const legacyNoTopicId = streamReportId("stream-legacy-no-topic");
+      setTimelineSessionState({
+        items: [legacyReportItem],
+        startSeq: 20,
+        endSeq: 20,
+        hasOlder: false,
+      });
+      await renderHarness(<ProductionViewModeStream workspaceHasTopic={false} />);
+
+      await openReportsDrawer();
+      await vi.waitFor(() => {
+        expect(queryByTestId(container, "active-view-timeline")).not.toBeNull();
+        expect(
+          queryByTestId(document.body, `subagent-report-jump-${legacyNoTopicId}`),
+        ).not.toBeNull();
+      });
+      // Topic entries are never projected in a legacy no-topic Main Control workspace.
+      expect(queryByTestId(document.body, `subagent-report-jump-${topicOnlyId}`)).toBeNull();
+
+      await act(async () => {
+        queryByTestId(document.body, `subagent-report-jump-${legacyNoTopicId}`)!.click();
+      });
+      await vi.waitFor(() => {
+        expect(
+          container
+            .querySelector('[data-testid="timeline-subagent-report-stream-legacy-no-topic"]')
+            ?.getAttribute("data-subagent-report-highlighted"),
+        ).toBe("true");
+      });
+      expect(useTopicStreamViewStore.getState().viewModeByAgentKey[agentKey]).toBe("timeline");
+      expect(queryByTestId(container, "active-view-topics")).toBeNull();
+    } finally {
+      fetchTimelineSpy.mockRestore();
+    }
+  });
+
+  it("P1 #4: wide desktop defaults to no rail or inset and opens/closes drawer via workspace overflow menu", async () => {
+    seedSession({
+      subagentReportKinds: true,
+      workspaceTopicThreads: true,
+      workspaceTopicReadState: true,
+    });
+    queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    const paneFocus = createPaneFocusContextValue({
+      isWorkspaceFocused: true,
+      isPaneFocused: true,
+    });
+    const topicKey = "msg:root-p14-1";
+    const corrA = JSON.stringify([SERVER_ID, "sub-1", "corr-p14-a"]);
+    const reportIdA = buildCanonicalSubagentReportId({ reportCorrelationId: corrA })!;
+    const rootItem: StreamItem = {
+      kind: "user_message",
+      id: "root-p14-item",
+      messageId: "root-p14-1",
+      text: "Verify desktop on-demand report directory",
+      timestamp: new Date("2026-12-03T10:00:00.000Z"),
+      timelineCursor: { epoch: "ep-p14", seq: 1 },
+    };
+    const streamReport = makeReportCall({
+      id: "stream-p14-a",
+      sourceMessageId: corrA,
+      reportKind: "confirmation",
+      reportCorrelationId: corrA,
+      senderId: "sub-1",
+      senderTitle: "Schema Worker",
+      text: "Approve on-demand drawer confirmation",
+      createdAt: "2026-12-03T10:01:00.000Z",
+      lastActiveAt: "2026-12-03T10:02:00.000Z",
+      topicKey,
+      rootMessageId: "root-p14-1",
+      epoch: "ep-p14",
+      seq: 2,
+    });
+    const threadReport: TopicThreadEntry = {
+      entryId: "thread-p14-a",
+      workspaceId: WORKSPACE_ID,
+      mainAgentId: MAIN_AGENT_ID,
+      topicKey,
+      rootMessageId: "root-p14-1",
+      seq: 2,
+      role: "agent_reply",
+      origin: "subagent_report",
+      routedAgentId: MAIN_AGENT_ID,
+      reportKind: "confirmation",
+      reportCorrelationId: corrA,
+      authorAgentId: "sub-1",
+      sourceServerId: SERVER_ID,
+      authorTitle: "Schema Worker",
+      sourceMessageId: corrA,
+      reportCreatedAt: "2026-12-03T10:01:00.000Z",
+      reportLastActiveAt: "2026-12-03T10:02:00.000Z",
+      text: "Approve on-demand drawer confirmation",
+      status: "completed",
+      createdAt: "2026-12-03T10:02:00.000Z",
+      updatedAt: "2026-12-03T10:02:00.000Z",
+    };
+
+    queryClient.setQueryData(
+      workspaceTopicEntriesQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      [threadReport],
+    );
+    queryClient.setQueryData(
+      workspaceTopicAnchorsQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      [],
+    );
+    queryClient.setQueryData(
+      workspaceTopicReadQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      null,
+    );
+
+    const streamItems: StreamItem[] = [rootItem, streamReport];
+
+    const renderDesktopSurface = async (mode: "timeline" | "topics" | "legacy-no-topic") => {
+      container.style.width = "1280px";
+      container.style.height = "684px";
+      container.style.display = "flex";
+      container.style.flexDirection = "column";
+      await renderHarness(
+        <StreamHost client={queryClient} paneFocus={paneFocus}>
+          <RetainedPanel active>
+            <View style={DESKTOP_P14_SURFACE_STYLE}>
+              <View style={DESKTOP_P14_HEADER_STYLE} testID="p14-desktop-header">
+                <WorkspaceHeaderMenuDesktop
+                  currentBranchName={null}
+                  showWorkspaceSetup={false}
+                  importAgentDisabled
+                  copyPathDisabled
+                  onOpenImportSheet={NOOP_MENU_ACTION}
+                  onCopyWorkspacePath={NOOP_MENU_ACTION}
+                  onCopyBranchName={NOOP_MENU_ACTION}
+                  onOpenSetupTab={NOOP_MENU_ACTION}
+                  reportDirectoryScope={DESKTOP_P14_REPORT_SCOPE}
+                />
+              </View>
+              <View style={DESKTOP_P14_BODY_STYLE}>
+                {mode === "topics" ? (
+                  <TopicStreamList
+                    serverId={SERVER_ID}
+                    workspaceId={WORKSPACE_ID}
+                    workspaceHasTopic
+                    mainAgentId={MAIN_AGENT_ID}
+                    streamItems={streamItems}
+                    streamHead={EMPTY_STREAM_HEAD}
+                    pendingPermissions={EMPTY_PENDING_PERMISSIONS}
+                    isTurnActive={false}
+                    isPaneFocused
+                  />
+                ) : (
+                  <AgentStreamView
+                    agentId={MAIN_AGENT_ID}
+                    serverId={SERVER_ID}
+                    context={AGENT_CONTEXT}
+                    streamItems={streamItems}
+                    streamHead={EMPTY_STREAM_HEAD}
+                    pendingPermissions={NO_PERMISSIONS}
+                    turnPresentation={TURN_PRESENTATION}
+                    canOpenTimelineTopic
+                    subagentReportsConfig={
+                      mode === "legacy-no-topic"
+                        ? LEGACY_MAIN_REPORTS_CONFIG
+                        : TOPIC_MAIN_REPORTS_CONFIG
+                    }
+                  />
+                )}
+              </View>
+            </View>
+          </RetainedPanel>
+        </StreamHost>,
+      );
+    };
+
+    const verifyOpenAndCloseViaOverflowMenu = async (expectedReportId: string) => {
+      // Header stays single-row (<= 72px) with 0 standalone report buttons and 0 persistent rails.
+      const headerEl = queryByTestId(container, "p14-desktop-header")!;
+      expect(headerEl.getBoundingClientRect().height).toBeLessThanOrEqual(72);
+      expect(
+        document.body.querySelector('[data-testid="workspace-header-subagent-reports-trigger"]'),
+      ).toBeNull();
+      expect(document.body.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+      expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+
+      // Open the existing workspace `⋯` overflow menu -> click the reports entry -> drawer opens!
+      await act(async () => {
+        queryByTestId(container, "workspace-header-menu-trigger")!.click();
+      });
+      await vi.waitFor(() => {
+        expect(queryByTestId(document.body, "workspace-header-subagent-reports")).not.toBeNull();
+      });
+      await act(async () => {
+        queryByTestId(document.body, "workspace-header-subagent-reports")!.click();
+      });
+      await vi.waitFor(() => {
+        expect(
+          document.body.querySelector('[data-testid="subagent-reports-drawer"]'),
+        ).not.toBeNull();
+        expect(
+          queryByTestId(document.body, `subagent-report-jump-${expectedReportId}`),
+        ).not.toBeNull();
+      });
+      expect(document.body.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+
+      // Close button inside the drawer closes it cleanly!
+      const drawerEl = document.body.querySelector(
+        '[data-testid="subagent-reports-drawer"]',
+      ) as HTMLElement;
+      const closeLabel = i18n.t("common.actions.close");
+      const closeBtn = drawerEl.querySelector(
+        `[aria-label="${CSS.escape(closeLabel)}"]`,
+      ) as HTMLElement | null;
+      expect(closeBtn).not.toBeNull();
+      await act(async () => {
+        closeBtn!.click();
+      });
+      await vi.waitFor(() => {
+        expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+      });
+    };
+
+    // 1. Wide desktop Timeline (topic-enabled): default no rail, 0 column shift, open/close via `⋯`.
+    await renderDesktopSurface("timeline");
+    await vi.waitFor(() => {
+      expect(
+        container.querySelector('[data-testid="timeline-subagent-report-stream-p14-a"]'),
+      ).not.toBeNull();
+      expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]?.totalCount).toBe(1);
+    });
+    const timelineRowBefore = container
+      .querySelector('[data-testid="timeline-subagent-report-stream-p14-a"]')!
+      .getBoundingClientRect();
+    await verifyOpenAndCloseViaOverflowMenu(reportIdA);
+    const timelineRowAfter = container
+      .querySelector('[data-testid="timeline-subagent-report-stream-p14-a"]')!
+      .getBoundingClientRect();
+    expect(Math.abs(timelineRowAfter.left - timelineRowBefore.left)).toBeLessThanOrEqual(1);
+    expect(Math.abs(timelineRowAfter.width - timelineRowBefore.width)).toBeLessThanOrEqual(1);
+
+    // 2. Wide desktop Topic view: default no rail, 0 reserved column padding, open/close via `⋯`.
+    await renderDesktopSurface("topics");
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="topic-stream-list"]')).not.toBeNull();
+      expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]?.totalCount).toBe(1);
+    });
+    const topicRootStyle = window.getComputedStyle(
+      container.querySelector('[data-testid="topic-stream-list"]') as HTMLElement,
+    );
+    expect(parseFloat(topicRootStyle.paddingLeft || "0")).toBe(0);
+    expect(parseFloat(topicRootStyle.paddingRight || "0")).toBe(0);
+    await verifyOpenAndCloseViaOverflowMenu(reportIdA);
+
+    // 3. Legacy non-topic Main Control workspace: default no rail, open/close via `⋯`!
+    await renderDesktopSurface("legacy-no-topic");
+    await vi.waitFor(() => {
+      expect(
+        container.querySelector('[data-testid="timeline-subagent-report-stream-p14-a"]'),
+      ).not.toBeNull();
+      expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]?.totalCount).toBe(1);
+    });
+    await verifyOpenAndCloseViaOverflowMenu(reportIdA);
+  });
+});

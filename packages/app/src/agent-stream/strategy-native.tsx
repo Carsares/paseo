@@ -204,6 +204,22 @@ const initialFillStyle: ViewStyle = {
   justifyContent: "center",
 };
 
+function resolveNativeVisibleRowIds(input: {
+  rows: readonly StreamItem[];
+  startIndex: number | undefined;
+  endIndex: number | undefined;
+  viewableItems?: readonly { item: StreamItem; index: number }[];
+}): string[] {
+  const { rows, startIndex, endIndex, viewableItems } = input;
+  if (viewableItems && viewableItems.length > 0) {
+    return viewableItems.map(({ item }) => item.id);
+  }
+  if (startIndex !== undefined && endIndex !== undefined && endIndex >= startIndex) {
+    return rows.slice(startIndex, endIndex + 1).map((row) => row.id);
+  }
+  return [];
+}
+
 function keyExtractor(item: { id: string }): string {
   return item.id;
 }
@@ -233,6 +249,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
     revealInitialHistory,
     onNearBottomChange,
     onReadingPositionChange,
+    onVisibleRowIdsChange,
     onNearHistoryStart,
     isLoadingOlderHistory,
     hasOlderHistory,
@@ -367,56 +384,97 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
     isActive && isListPlaced && historyStartPaginationState.visible && rows.length > 0;
   const topOverlayInset = useStreamTopOverlayInset();
   const readingLineInset = topOverlayInset + PROMPT_JUMP_TOP_INSET_PX;
+  const resolveAdjustedViewableStart = useStableEvent(
+    (
+      list: LegendListRef,
+      state: NonNullable<ReturnType<LegendListRef["getState"]>>,
+      start: number | undefined,
+      end: number,
+      viewableItems:
+        | Pick<OnViewableItemsChangedInfo<StreamItem>, "viewableItems">["viewableItems"]
+        | undefined,
+    ): { startIndex: number | undefined; viewableItems: typeof viewableItems } | null => {
+      if (start === undefined || !rows[start]) {
+        return { startIndex: start, viewableItems };
+      }
+      // The list's viewport starts behind the toolbar. Match the reading line to the jump inset
+      // so the tail of the preceding row does not own the position after a jump.
+      const anchor = list.anchorVisibleContent({ key: rows[start].id, hold: false });
+      const position = state.positionAtIndex(start);
+      if (!anchor || position === undefined) {
+        return { startIndex: start, viewableItems };
+      }
+      const viewportStart = position + anchor.offset;
+      const firstReadableIndex = findNativeReadingStartIndex({
+        startIndex: start,
+        endIndex: end,
+        visibleTop: viewportStart + topOverlayInset,
+        readingLine: viewportStart + readingLineInset,
+        positionAtIndex: state.positionAtIndex,
+        sizeAtIndex: state.sizeAtIndex,
+      });
+      if (firstReadableIndex === null) return null;
+      return {
+        startIndex: firstReadableIndex,
+        viewableItems:
+          firstReadableIndex > start
+            ? viewableItems?.filter(({ index }) => index >= firstReadableIndex)
+            : viewableItems,
+      };
+    },
+  );
   const handleViewableItemsChanged = useStableEvent(
     (info?: Pick<OnViewableItemsChangedInfo<StreamItem>, "start" | "end" | "viewableItems">) => {
       refreshReadingSnapshot();
-      if (!canReadPosition || readingAgentIdRef.current !== agentId || !onReadingPositionChange) {
+      const wantsReport = Boolean(onReadingPositionChange || onVisibleRowIdsChange);
+      if (!canReadPosition || readingAgentIdRef.current !== agentId || !wantsReport) {
         return;
       }
       const list = listRef.current;
       const state = list?.getState();
       if (!list || !state || state.data !== rows) return;
       const start = info?.start ?? state.start;
-      let startIndex = start;
-      let viewableItems = info?.viewableItems;
-      if (start !== undefined && rows[start]) {
-        // The list's viewport starts behind the toolbar. Match the reading line to the jump inset
-        // so the tail of the preceding row does not own the position after a jump.
-        const anchor = list.anchorVisibleContent({ key: rows[start].id, hold: false });
-        const position = state.positionAtIndex(start);
-        if (anchor && position !== undefined) {
-          const viewportStart = position + anchor.offset;
-          const firstReadableIndex = findNativeReadingStartIndex({
-            startIndex: start,
-            endIndex: info?.end ?? state.end,
-            visibleTop: viewportStart + topOverlayInset,
-            readingLine: viewportStart + readingLineInset,
-            positionAtIndex: state.positionAtIndex,
-            sizeAtIndex: state.sizeAtIndex,
-          });
-          if (firstReadableIndex === null) {
-            readingPositionTracker.report(null, onReadingPositionChange, readingEpoch);
-            return;
-          }
-          startIndex = firstReadableIndex;
-          if (firstReadableIndex > start) {
-            viewableItems = viewableItems?.filter(({ index }) => index >= firstReadableIndex);
-          }
+      const end = info?.end ?? state.end;
+      const adjusted = resolveAdjustedViewableStart(list, state, start, end, info?.viewableItems);
+      if (!adjusted) {
+        if (onReadingPositionChange) {
+          readingPositionTracker.report(null, onReadingPositionChange, readingEpoch);
         }
+        onVisibleRowIdsChange?.([]);
+        return;
       }
-      readingPositionTracker.report(
-        resolveNativeReadingRowId({ rows, startIndex, viewableItems, readingRowReplacements }),
-        onReadingPositionChange,
-        readingEpoch,
-      );
+      if (onVisibleRowIdsChange) {
+        const visibleIds = resolveNativeVisibleRowIds({
+          rows,
+          startIndex: adjusted.startIndex,
+          endIndex: end,
+          viewableItems: adjusted.viewableItems,
+        });
+        onVisibleRowIdsChange(visibleIds);
+      }
+      if (onReadingPositionChange) {
+        readingPositionTracker.report(
+          resolveNativeReadingRowId({
+            rows,
+            startIndex: adjusted.startIndex,
+            viewableItems: adjusted.viewableItems,
+            readingRowReplacements,
+          }),
+          onReadingPositionChange,
+          readingEpoch,
+        );
+      }
     },
   );
   useEffect(() => {
     const changedAgent = readingAgentIdRef.current !== agentId;
     readingAgentIdRef.current = agentId;
     if (!isActive || changedAgent) readingPositionTracker.reset();
-    if (!isActive || !onReadingPositionChange) return;
-    if (changedAgent || !canReadPosition)
+    if (!isActive || !canReadPosition || changedAgent) {
+      onVisibleRowIdsChange?.([]);
+    }
+    if (!isActive || (!onReadingPositionChange && !onVisibleRowIdsChange)) return;
+    if ((changedAgent || !canReadPosition) && onReadingPositionChange)
       readingPositionTracker.report(null, onReadingPositionChange, readingEpoch);
     if (!canReadPosition) return;
     // LegendList only emits when the visible set changes, including during the hidden initial fill.
@@ -427,12 +485,16 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
     handleViewableItemsChanged,
     isActive,
     onReadingPositionChange,
+    onVisibleRowIdsChange,
     readingLineInset,
     readingEpoch,
     readingPositionTracker,
     readingRowReplacements,
     rows,
   ]);
+  const onVisibleRowIdsChangeRef = useRef(onVisibleRowIdsChange);
+  onVisibleRowIdsChangeRef.current = onVisibleRowIdsChange;
+  useEffect(() => () => onVisibleRowIdsChangeRef.current?.([]), []);
   const evaluateHistoryStart = useStableEvent(() => historyStartPagination.update());
   const disposeHistoryStart = useStableEvent(() => historyStartPagination.dispose());
   const isHistoryStartSettling = useStableEvent(

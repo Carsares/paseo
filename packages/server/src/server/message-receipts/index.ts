@@ -43,9 +43,25 @@ const ReceiptSchema = z.object({
   fingerprint: z.string(),
   state: z.enum(["pending", "completed"]),
   agentId: z.string(),
+  reportReplyId: z.string().min(1).optional(),
+  reportReplyAttemptId: z.string().min(1).optional(),
   queued: z.object({ sequence: z.number().int(), message: QueuedMessageSchema }).optional(),
 });
 type Receipt = z.infer<typeof ReceiptSchema>;
+type ReceiptIdentity = Pick<
+  Receipt,
+  "fingerprint" | "agentId" | "reportReplyId" | "reportReplyAttemptId"
+>;
+function assertReceiptIdentity(existing: ReceiptIdentity, expected: ReceiptIdentity): void {
+  if (
+    existing.fingerprint !== expected.fingerprint ||
+    existing.agentId !== expected.agentId ||
+    existing.reportReplyId !== expected.reportReplyId ||
+    existing.reportReplyAttemptId !== expected.reportReplyAttemptId
+  ) {
+    throw new Error("agent_request_key_conflict");
+  }
+}
 export type QueuedMessageReceipt = Receipt & { queued: NonNullable<Receipt["queued"]> };
 export interface QueueHandoff {
   waitForForegroundConfirmation?: boolean;
@@ -71,6 +87,8 @@ interface SendMessageInput {
   agentId: string;
   messageId: string;
   request: unknown;
+  reportReplyId?: string;
+  reportReplyAttemptId?: string;
   /**
    * Delivers the message. It awaits `beforeDispatch` immediately before any provider can receive
    * the message. A silent delivery can return after it has durably recorded the result.
@@ -110,7 +128,7 @@ interface QueueMessageInput {
 /** Owns message delivery receipts; creation is owned by CreationService. */
 export class MessageReceipts {
   private readonly pending = new Map<string, Promise<void>>();
-  private readonly awaitingCommit = new Map<string, { fingerprint: string; agentId: string }>();
+  private readonly awaitingCommit = new Map<string, ReceiptIdentity>();
   private admissionTail = Promise.resolve();
   private sequence = 0;
   constructor(private readonly directory: string) {}
@@ -152,6 +170,25 @@ export class MessageReceipts {
     return receipt.state === "completed" ? "accepted" : "unknown";
   }
 
+  async reportReplyOutcome(
+    agentId: string,
+    messageId: string,
+    reportReplyId: string,
+    reportReplyAttemptId: string,
+  ): Promise<"accepted" | "unknown" | "absent"> {
+    if (!reportReplyId || !reportReplyAttemptId) return "unknown";
+    const key = digest(["send", agentId, messageId]);
+    const receipt = await readReceipt(path.join(this.directory, `${key}.json`));
+    if (
+      !receipt ||
+      receipt.agentId !== agentId ||
+      receipt.reportReplyId !== reportReplyId ||
+      receipt.reportReplyAttemptId !== reportReplyAttemptId
+    )
+      return "absent";
+    return receipt.state === "completed" ? "accepted" : "unknown";
+  }
+
   /** Legacy peer history may identify the request by fingerprint, without its queue ID. */
   async findCompletedFingerprints(candidates: ReadonlyMap<string, string>): Promise<Set<string>> {
     const accepted = new Set<string>();
@@ -171,6 +208,12 @@ export class MessageReceipts {
   }
 
   send(input: SendMessageInput): Promise<void> {
+    const { reportReplyId, reportReplyAttemptId } = input;
+    if (
+      (reportReplyId !== undefined || reportReplyAttemptId !== undefined) &&
+      (!reportReplyId || !reportReplyAttemptId || input.queue)
+    )
+      throw new Error("Report replies require a report and attempt ID on direct dispatch.");
     if (input.queue) {
       return this.sendQueued({ ...input.queue, agentId: input.agentId, request: input.request });
     }
@@ -406,27 +449,34 @@ export class MessageReceipts {
 
   private async sendOnce(key: string, input: SendMessageInput): Promise<void> {
     const file = path.join(this.directory, `${key}.json`);
-    const fingerprint = fingerprintMessageRequest(input.request);
+    const { reportReplyId, reportReplyAttemptId } = input;
+    const fingerprint = fingerprintMessageRequest(
+      reportReplyId === undefined
+        ? input.request
+        : { reportReplyId, reportReplyAttemptId, request: input.request },
+    );
+    const receipt = { fingerprint, agentId: input.agentId, reportReplyId, reportReplyAttemptId };
     const accepted = this.awaitingCommit.get(key);
     if (accepted) {
-      if (accepted.fingerprint !== fingerprint) throw new Error("agent_request_key_conflict");
+      assertReceiptIdentity(accepted, receipt);
       await this.commit(file, key, accepted);
       return;
     }
     const existing = await readReceipt(file);
     if (existing) {
-      if (existing.fingerprint !== fingerprint || existing.agentId !== input.agentId) {
-        throw new Error("agent_request_key_conflict");
-      }
+      assertReceiptIdentity(existing, receipt);
       if (existing.state === "completed") return;
-      if (!existing.queued && (await input.confirmPendingSilentDelivery?.())) {
+      if (
+        reportReplyId === undefined &&
+        !existing.queued &&
+        (await input.confirmPendingSilentDelivery?.())
+      ) {
         await this.commit(file, key, { fingerprint, agentId: input.agentId });
         return;
       }
       // A provider may have accepted the message before its receipt was committed.
       throw new AgentRequestOutcomeUnknownError();
     }
-    const receipt = { fingerprint, agentId: input.agentId };
     let pending: Promise<void> | null = null;
     const declined = async () => {
       if (!pending) return;
@@ -450,16 +500,15 @@ export class MessageReceipts {
       if (input.retryIfNotAdmitted?.(error) || input.retryIfUnsent?.(error)) await declined();
       throw error;
     }
-    if (providerOutcome === "unknown") return;
-    if (input.retryIfUnsent) this.awaitingCommit.set(key, receipt);
+    if (providerOutcome === "unknown") {
+      if (reportReplyId !== undefined) throw new AgentRequestOutcomeUnknownError();
+      return;
+    }
+    if (input.retryIfUnsent || reportReplyId !== undefined) this.awaitingCommit.set(key, receipt);
     await this.commit(file, key, receipt);
   }
 
-  private async commit(
-    file: string,
-    key: string,
-    receipt: { fingerprint: string; agentId: string },
-  ): Promise<void> {
+  private async commit(file: string, key: string, receipt: ReceiptIdentity): Promise<void> {
     await writeJsonFileAtomic(file, { ...receipt, state: "completed" });
     this.awaitingCommit.delete(key);
   }

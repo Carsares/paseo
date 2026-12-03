@@ -95,7 +95,11 @@ export type TopicReplyItem =
       senderServerId?: string;
       senderTitle: string;
       reportMessageId?: string;
+      reportCorrelationId?: AgentMessage["reportCorrelationId"];
       reportSummary?: AgentMessage["reportSummary"];
+      reportKind?: AgentMessage["reportKind"];
+      reportCreatedAt?: AgentMessage["reportCreatedAt"];
+      reportLastActiveAt?: AgentMessage["reportLastActiveAt"];
       status: AgentSourceStatus;
       text: string;
       taskId?: string;
@@ -215,11 +219,7 @@ export interface RequiredReportReply {
   sourceKey: string;
 }
 
-function matchRequiredReportReplies(
-  replies: readonly TopicReplyItem[],
-  control: TopicControlView,
-  serverId?: string,
-): Map<string, RequiredReportReply> {
+function collectReceivedDelegationsBySource(control: TopicControlView): Map<string, string | null> {
   const delegationBySource = new Map<string, string | null>();
   for (const { delegationId, recipient, sourceMessageId, state } of control.reportCoverage
     .reports) {
@@ -230,13 +230,36 @@ function matchRequiredReportReplies(
     const key = reportSourceKey(targetServerId, targetAgentId, id);
     delegationBySource.set(key, delegationBySource.has(key) ? null : delegationId);
   }
+  return delegationBySource;
+}
 
-  const matches = new Map<string, RequiredReportReply>();
+function matchRequiredReportReplies(
+  replies: readonly TopicReplyItem[],
+  control: TopicControlView,
+  serverId?: string,
+): Map<string, RequiredReportReply> {
+  const delegationBySource = collectReceivedDelegationsBySource(control);
+
+  // Count per-lane occurrences so two independent same-source reports in the same lane
+  // (two subagent_report items or two thread_entry items) never merge into one requiredReport slot.
+  const streamCounts = new Map<string, number>();
+  const threadCounts = new Map<string, number>();
+  const keyedReplies: { reply: ReportReply; sourceKey: string; delegationId: string }[] = [];
   for (const reply of replies) {
     if (!isReportReply(reply)) continue;
     const sourceKey = rawReportSourceKey(reply, control.scope, serverId);
     const delegationId = sourceKey && delegationBySource.get(sourceKey);
-    if (!delegationId || !reportReplyText(reply).trim()) continue;
+    if (!sourceKey || !delegationId || !reportReplyText(reply).trim()) continue;
+    const counts = reply.kind === "thread_entry" ? threadCounts : streamCounts;
+    counts.set(sourceKey, (counts.get(sourceKey) ?? 0) + 1);
+    keyedReplies.push({ reply, sourceKey, delegationId });
+  }
+
+  const matches = new Map<string, RequiredReportReply>();
+  for (const { reply, sourceKey, delegationId } of keyedReplies) {
+    if ((streamCounts.get(sourceKey) ?? 0) > 1 || (threadCounts.get(sourceKey) ?? 0) > 1) {
+      continue;
+    }
     const existing = matches.get(delegationId);
     if (existing) {
       existing.replyIds.push(reply.id);
@@ -454,6 +477,13 @@ interface ProjectedMirroredReply {
   reply: TopicMainReply;
 }
 
+interface ProjectedCorrelatedReportReply {
+  topic: MutableTopicUnit;
+  reply: Extract<TopicReplyItem, { kind: "subagent_report" }>;
+  sourceServerId: string;
+  sourceAgentId: string;
+}
+
 interface TopicBuilderState {
   topics: MutableTopicUnit[];
   byTaskId: Map<string, MutableTopicUnit>;
@@ -468,6 +498,7 @@ interface TopicBuilderState {
   mirroredReplyBySourceMessageId: Map<string, TopicThreadEntry>;
   projectedMirroredReplies: Map<string, ProjectedMirroredReply>;
   projectedAgentMessageIds: Set<string>;
+  projectedCorrelatedReportReplies: Map<string, ProjectedCorrelatedReportReply[]>;
   unmatchedUserFollowups: TopicThreadEntry[];
   unmatchedAgentReplies: TopicThreadEntry[];
   consumedFollowupEntryIds: Set<string>;
@@ -1617,7 +1648,11 @@ function updateTopicReportSender(
 }
 
 interface TopicReport {
+  reportCorrelationId?: AgentMessage["reportCorrelationId"];
   reportSummary?: AgentMessage["reportSummary"];
+  reportKind?: AgentMessage["reportKind"];
+  reportCreatedAt?: AgentMessage["reportCreatedAt"];
+  reportLastActiveAt?: AgentMessage["reportLastActiveAt"];
   sender?: NonNullable<ReturnType<typeof getAgentMessage>>["sender"];
   text: string;
   status: AgentSourceStatus;
@@ -1630,27 +1665,37 @@ function readProjectedReportSource(item: StreamItem) {
   return group?.sourcesByItemId?.get(item.id) ?? group?.sources[0];
 }
 
+function readAgentMessageTopicReport(item: StreamItem, message: AgentMessage): TopicReport {
+  const reportCorrelationId = message.reportCorrelationId?.trim() || undefined;
+  return {
+    sender: message.sender,
+    ...(reportCorrelationId ? { reportCorrelationId } : {}),
+    reportSummary: message.reportSummary,
+    reportKind: message.reportKind,
+    reportCreatedAt: message.reportCreatedAt,
+    reportLastActiveAt: message.reportLastActiveAt,
+    text: message.text,
+    status: resolveAgentSourceStatus(message),
+    hint: {
+      topicKey: item.topicKey,
+      taskId: message.taskId ?? item.taskId,
+      rootMessageId: message.rootMessageId ?? item.rootMessageId,
+    },
+    messageId: projectedAgentMessageId(item),
+  };
+}
+
 function readTopicReport(item: StreamItem): TopicReport | undefined {
   const message = getAgentMessage(item);
-  if (message) {
-    return {
-      sender: message.sender,
-      reportSummary: message.reportSummary,
-      text: message.text,
-      status: resolveAgentSourceStatus(message),
-      hint: {
-        topicKey: item.topicKey,
-        taskId: message.taskId ?? item.taskId,
-        rootMessageId: message.rootMessageId ?? item.rootMessageId,
-      },
-      messageId: projectedAgentMessageId(item),
-    };
-  }
+  if (message) return readAgentMessageTopicReport(item, message);
   if (item.kind === "user_message" && !isRealHumanPrompt(item)) {
     const source = readProjectedReportSource(item);
     return {
       sender: item.sender ?? source?.sender,
       reportSummary: source?.reportSummary,
+      reportKind: source?.reportKind,
+      reportCreatedAt: source?.reportCreatedAt,
+      reportLastActiveAt: source?.reportLastActiveAt,
       text: item.text,
       status: source?.status ?? "completed",
       hint: {
@@ -1768,6 +1813,35 @@ function acceptFormalReport(
   }
 }
 
+function buildSubagentReportReply(
+  item: StreamItem,
+  report: TopicReport,
+  senderTitle: string,
+  reportMessageId: string | undefined,
+): Extract<TopicReplyItem, { kind: "subagent_report" }> {
+  return {
+    kind: "subagent_report",
+    id: item.id,
+    senderId: report.sender?.id ?? "subagent",
+    senderServerId: report.sender?.serverId,
+    senderTitle,
+    reportMessageId,
+    ...(report.reportCorrelationId ? { reportCorrelationId: report.reportCorrelationId } : {}),
+    ...(report.reportSummary?.length ? { reportSummary: report.reportSummary } : {}),
+    ...(report.reportKind ? { reportKind: report.reportKind } : {}),
+    ...(report.reportCreatedAt ? { reportCreatedAt: report.reportCreatedAt } : {}),
+    ...(report.reportLastActiveAt ? { reportLastActiveAt: report.reportLastActiveAt } : {}),
+    status: report.status,
+    text: report.text,
+    taskId: report.hint.taskId,
+    rootMessageId: report.hint.rootMessageId,
+    epoch: item.timelineCursor?.epoch ?? null,
+    seq: item.timelineCursor?.seq ?? null,
+    timestampMs: item.timestamp.getTime(),
+    isUnread: false,
+  };
+}
+
 function ingestTopicReport(
   state: TopicBuilderState,
   item: StreamItem,
@@ -1789,29 +1863,28 @@ function ingestTopicReport(
   }
 
   if (state.activeTopic === target) markTopicCanceledIfStamped(target, item);
-  target.replies.push({
-    kind: "subagent_report",
-    id: item.id,
-    senderId: report.sender?.id ?? "subagent",
-    senderServerId: report.sender?.serverId,
-    senderTitle,
-    reportMessageId,
-    ...(report.reportSummary?.length ? { reportSummary: report.reportSummary } : {}),
-    status: report.status,
-    text: report.text,
-    taskId: report.hint.taskId,
-    rootMessageId: report.hint.rootMessageId,
-    epoch: item.timelineCursor?.epoch ?? null,
-    seq: item.timelineCursor?.seq ?? null,
-    timestampMs: item.timestamp.getTime(),
-    isUnread: false,
-  });
-  state.projectedAgentMessageIds.add(item.id);
-  if (item.kind === "user_message" && item.messageId) {
-    state.projectedAgentMessageIds.add(item.messageId);
+  const reply = buildSubagentReportReply(item, report, senderTitle, reportMessageId);
+  target.replies.push(reply);
+  const correlationId = report.reportCorrelationId?.trim();
+  const senderAgentId = report.sender?.id.trim();
+  if (correlationId && senderAgentId) {
+    const existing = state.projectedCorrelatedReportReplies.get(correlationId) ?? [];
+    existing.push({
+      topic: target,
+      reply,
+      sourceServerId: (report.sender?.serverId ?? state.localServerId ?? "").trim(),
+      sourceAgentId: senderAgentId,
+    });
+    state.projectedCorrelatedReportReplies.set(correlationId, existing);
   }
-  if (item.kind === "tool_call" && item.payload.source === "agent") {
-    state.projectedAgentMessageIds.add(item.payload.data.callId);
+  if (!correlationId) {
+    state.projectedAgentMessageIds.add(item.id);
+    if (item.kind === "user_message" && item.messageId) {
+      state.projectedAgentMessageIds.add(item.messageId);
+    }
+    if (item.kind === "tool_call" && item.payload.source === "agent") {
+      state.projectedAgentMessageIds.add(item.payload.data.callId);
+    }
   }
 }
 
@@ -2085,14 +2158,62 @@ function matchHistoricalUserFollowup(state: TopicBuilderState, entry: TopicThrea
   return state.unitsByRootMessageId.get(entry.rootMessageId)?.[0];
 }
 
-function attachThreadEntries(state: TopicBuilderState, entries: readonly TopicThreadEntry[]): void {
+function replaceCorrelatedStreamReportIfMatched(
+  state: TopicBuilderState,
+  target: MutableTopicUnit,
+  entry: TopicThreadEntry,
+  threadCorrelationCounts: ReadonlyMap<string, number>,
+): boolean {
+  if (entry.origin !== "subagent_report") return false;
+  const correlationId = entry.reportCorrelationId?.trim();
+  const authorAgentId = entry.authorAgentId?.trim();
+  if (!correlationId || !authorAgentId) return false;
+  if (threadCorrelationCounts.get(correlationId) !== 1) return false;
+  const streamCopies = state.projectedCorrelatedReportReplies.get(correlationId);
+  if (!streamCopies || streamCopies.length !== 1) return false;
+  const copy = streamCopies[0]!;
+  const entryServerId = (entry.sourceServerId ?? state.localServerId ?? "").trim();
+  if (
+    copy.topic !== target ||
+    copy.sourceAgentId !== authorAgentId ||
+    copy.sourceServerId !== entryServerId
+  ) {
+    return false;
+  }
+  const existingIndex = target.replies.indexOf(copy.reply);
+  if (existingIndex >= 0) {
+    target.replies.splice(existingIndex, 1);
+  }
+  return true;
+}
+
+function countThreadReportCorrelations(entries: readonly TopicThreadEntry[]): Map<string, number> {
+  const counts = new Map<string, number>();
   for (const entry of entries) {
-    // Only hide the thread copy when its timeline copy was actually assigned to a topic.
-    if (
-      entry.origin === "subagent_report" &&
-      entry.sourceMessageId &&
-      state.projectedAgentMessageIds.has(entry.sourceMessageId)
-    ) {
+    if (entry.origin !== "subagent_report") continue;
+    const correlationId = entry.reportCorrelationId?.trim();
+    if (!correlationId) continue;
+    counts.set(correlationId, (counts.get(correlationId) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function isLegacyProjectedThreadReport(state: TopicBuilderState, entry: TopicThreadEntry): boolean {
+  return Boolean(
+    entry.origin === "subagent_report" &&
+    entry.sourceMessageId &&
+    state.projectedAgentMessageIds.has(entry.sourceMessageId),
+  );
+}
+
+function attachThreadEntries(state: TopicBuilderState, entries: readonly TopicThreadEntry[]): void {
+  const threadCorrelationCounts = countThreadReportCorrelations(entries);
+
+  for (const entry of entries) {
+    const hasExplicitCorrelation =
+      entry.origin === "subagent_report" && Boolean(entry.reportCorrelationId?.trim());
+    // Legacy non-correlated path: only hide the thread copy when its timeline copy was actually assigned to a topic.
+    if (!hasExplicitCorrelation && isLegacyProjectedThreadReport(state, entry)) {
       continue;
     }
 
@@ -2107,6 +2228,12 @@ function attachThreadEntries(state: TopicBuilderState, entries: readonly TopicTh
         rootMessageId: entry.rootMessageId,
       });
       continue;
+    }
+    if (hasExplicitCorrelation) {
+      // Explicitly correlated reports deduplicate strictly by reportCorrelationId + topic + sender.
+      // Never fall back to legacy sourceMessageId suppression when correlation matching fails,
+      // so independent Topic reports sharing an old sourceMessageId are never swallowed.
+      replaceCorrelatedStreamReportIfMatched(state, target, entry, threadCorrelationCounts);
     }
     if (entry.origin === "subagent_report" && entry.authorAgentId && !target.leadAgentId) {
       target.leadAgentId = entry.authorAgentId;
@@ -2917,6 +3044,7 @@ export function projectTopicUnits(input: ProjectTopicUnitsInput): TopicProjectio
     tasksByRootMessageId,
     ...indexed,
     projectedAgentMessageIds: new Set(),
+    projectedCorrelatedReportReplies: new Map(),
     consumedFollowupEntryIds: new Set(),
     followupImages: new Map(),
     sameTimeFollowupByReply: new Map(),

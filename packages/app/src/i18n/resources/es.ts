@@ -35,7 +35,6 @@ export const es: TranslationResources = {
         newChanges: "Nuevos cambios",
         reviewRequest: "Revisión solicitada",
         active: "Activo",
-        inboxCount: "Conclusiones sin leer: {{total}}",
       },
       historyFold: {
         collapse: "Contraer elementos anteriores ({{count}})",
@@ -1643,11 +1642,6 @@ export const es: TranslationResources = {
     },
     pinned: {
       title: "Anclados",
-    },
-    unreadConclusions: {
-      title: "Conclusiones sin leer",
-      markAllRead: "Marcar todo como leído",
-      markRead: "Marcar como leído",
     },
     host: {
       noHost: "Sin anfitrión",

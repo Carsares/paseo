@@ -26,7 +26,6 @@ export interface SidebarGroupVisibility<T> {
 
 export type SidebarGroupVisibilityPolicy<T> =
   | { kind: "pinned" }
-  | { kind: "unreadConclusions" }
   | { kind: "workspaces"; getStatusBucket: (item: T) => SidebarStateBucket };
 
 // A placement can outrun its entry: a retained sidebar that is inactive (compact layout with the
@@ -43,7 +42,6 @@ export function createWorkspaceVisibilityPolicy<T extends { workspaceKey: string
 
 const SIDEBAR_GROUP_LIMITS: Record<SidebarGroupVisibilityPolicy<never>["kind"], number> = {
   pinned: 20,
-  unreadConclusions: 5,
   workspaces: 7,
 };
 

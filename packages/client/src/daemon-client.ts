@@ -548,6 +548,9 @@ export interface DaemonClientTrace {
 
 /** A queued agent message carries the applied behavior and what happens next. */
 export interface AgentMessageReceipt {
+  /** Included when the daemon durably accepted this exact report reply. */
+  reportReplyId?: string;
+  reportReplyAttemptId?: string;
   deliveryStatus?: "queued";
   activeTurnBehavior?: AgentActiveTurnBehavior;
   guidance?: string;
@@ -557,8 +560,11 @@ export interface SendMessageOptions {
   sourceAgentId?: string;
   sourceAgentServerId?: string;
   sourceAgentEvent?: SendAgentMessageRequest["sourceAgentEvent"];
+  sourceAgentReport?: SendAgentMessageRequest["sourceAgentReport"];
   sessionMode?: string;
   messageId?: string;
+  reportReplyId?: string;
+  reportReplyAttemptId?: string;
   /**
    * Agent sources default to queue: wait for the running turn to end. Human sources default to
    * interrupt and cannot queue.
@@ -5600,6 +5606,28 @@ export class DaemonClient {
     }
   }
 
+  private agentReportForHost(options: SendMessageOptions) {
+    // COMPAT(subagentReportKinds): added in v0.18.0, remove gate once the host floor supports it.
+    if (
+      options.sourceAgentEvent === "finished" &&
+      this.lastServerInfoMessage?.features?.subagentReportKinds === true
+    )
+      return options.sourceAgentReport;
+    return undefined;
+  }
+
+  supportsAgentReportReplyReceipt(): boolean {
+    // COMPAT(sendAgentReportReplyReceipt): added in v0.18.0, remove gate once the host floor supports it.
+    return this.lastServerInfoMessage?.features?.sendAgentReportReplyReceipt === true;
+  }
+
+  private agentReportReplyBinding(options: SendMessageOptions) {
+    const { reportReplyId, reportReplyAttemptId } = options;
+    if (reportReplyId && reportReplyAttemptId && this.supportsAgentReportReplyReceipt())
+      return { reportReplyId, reportReplyAttemptId };
+    return undefined;
+  }
+
   async sendAgentMessage(
     agentId: string,
     text: string,
@@ -5613,42 +5641,40 @@ export class DaemonClient {
     const activeTurnBehavior = options.idleOnly
       ? undefined
       : this.activeTurnBehaviorForHost(options);
-    const requestId = this.createRequestId();
     const messageId = options.messageId ?? crypto.randomUUID();
-    const message = SessionInboundMessageSchema.parse({
-      type: "send_agent_message_request",
-      requestId,
-      agentId,
-      text,
-      sourceAgentId: options.sourceAgentId,
-      sourceAgentServerId: options.sourceAgentServerId,
-      sourceAgentEvent: options.sourceAgentEvent,
-      sessionMode: options.sessionMode,
-      ...(messageId ? { messageId } : {}),
-      waitForDispatch: options.waitForDispatch,
-      ...(options.idleOnly ? { idleOnly: true } : {}),
-      ...(options.expectedMainControlWorkspaceId !== undefined
-        ? { expectedMainControlWorkspaceId: options.expectedMainControlWorkspaceId }
-        : {}),
-      notifyDirectParentOnFinish: options.notifyDirectParentOnFinish,
-      activeTurnBehavior,
-      images: options.images,
-      attachments: options.attachments,
-    });
-    const payload = await this.sendRequest({
-      requestId,
-      message,
-      options: { skipQueue: true },
-      select: (msg) => {
-        if (msg.type !== "send_agent_message_response") {
-          return null;
-        }
-        if (msg.payload.requestId !== requestId) {
-          return null;
-        }
-        return msg.payload;
+    const reportReply = this.agentReportReplyBinding(options);
+    const payload = await this.sendCorrelatedSessionRequest({
+      responseType: "send_agent_message_response",
+      message: {
+        type: "send_agent_message_request",
+        agentId,
+        text,
+        sourceAgentId: options.sourceAgentId,
+        sourceAgentServerId: options.sourceAgentServerId,
+        sourceAgentEvent: options.sourceAgentEvent,
+        sourceAgentReport: this.agentReportForHost(options),
+        sessionMode: options.sessionMode,
+        ...(messageId ? { messageId } : {}),
+        ...reportReply,
+        waitForDispatch: options.waitForDispatch,
+        ...(options.idleOnly ? { idleOnly: true } : {}),
+        ...(options.expectedMainControlWorkspaceId !== undefined
+          ? { expectedMainControlWorkspaceId: options.expectedMainControlWorkspaceId }
+          : {}),
+        notifyDirectParentOnFinish: options.notifyDirectParentOnFinish,
+        activeTurnBehavior,
+        images: options.images,
+        attachments: options.attachments,
       },
     });
+    return this.readAgentMessageReceipt(payload, options, reportReply);
+  }
+
+  private readAgentMessageReceipt(
+    payload: CorrelatedResponsePayload<"send_agent_message_response">,
+    options: SendMessageOptions,
+    reportReply: { reportReplyId: string; reportReplyAttemptId: string } | undefined,
+  ): AgentMessageReceipt {
     if (!payload.accepted) {
       const error = new Error(payload.error ?? "sendAgentMessage rejected");
       if (payload.errorCode !== undefined) Object.assign(error, { code: payload.errorCode });
@@ -5658,10 +5684,43 @@ export class DaemonClient {
       throw new Error("Agent message was queued without dispatch confirmation.");
     }
     return {
+      ...(reportReply &&
+      payload.reportReplyId === reportReply.reportReplyId &&
+      payload.reportReplyAttemptId === reportReply.reportReplyAttemptId
+        ? reportReply
+        : {}),
       ...(payload.deliveryStatus ? { deliveryStatus: payload.deliveryStatus } : {}),
       ...(payload.activeTurnBehavior ? { activeTurnBehavior: payload.activeTurnBehavior } : {}),
       ...(payload.guidance ? { guidance: payload.guidance } : {}),
     };
+  }
+
+  async getAgentReportReplyOutcome(
+    agentId: string,
+    messageId: string,
+    reportReplyId: string,
+    reportReplyAttemptId: string,
+  ): Promise<"accepted" | "unknown" | "absent"> {
+    if (!reportReplyAttemptId || !this.supportsAgentReportReplyReceipt()) return "unknown";
+    try {
+      const payload =
+        await this.sendNamespacedCorrelatedSessionRequest<"agent.message.get_report_reply_outcome.response">(
+          {
+            message: {
+              type: "agent.message.get_report_reply_outcome.request",
+              agentId,
+              messageId,
+              reportReplyId,
+              reportReplyAttemptId,
+            },
+          },
+        );
+      if (payload.outcome === "accepted" && payload.reportReplyAttemptId !== reportReplyAttemptId)
+        return "unknown";
+      return payload.outcome;
+    } catch {
+      return "unknown";
+    }
   }
 
   /** The behavior to put on the wire for this host. */

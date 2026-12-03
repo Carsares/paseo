@@ -1,4 +1,5 @@
 /** @vitest-environment jsdom */
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import type {
   TopicAnchorSummary,
   TopicDelegationSummary,
@@ -6,6 +7,10 @@ import type {
   WorkspaceTopicListEntriesResponse,
   WorkspaceTopicReplyResponse,
 } from "@getpaseo/protocol/messages";
+import {
+  buildSubagentReportScopeKey,
+  useSubagentReportsStore,
+} from "@/agent-stream/subagent-reports/store";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { createElement, type PropsWithChildren } from "react";
@@ -41,6 +46,7 @@ const later = "2026-11-26T12:00:00.001Z";
 const queryKey = workspaceTopicAnchorsQueryKey(serverId, workspaceId, mainAgentId);
 const entriesKey = workspaceTopicEntriesQueryKey(serverId, workspaceId, mainAgentId);
 const scope = { workspaceId, mainAgentId };
+const intentKey = "subagent-report-topic-reply-intents";
 
 function entry(entryId: string, seq: number, status: TopicThreadEntry["status"]): TopicThreadEntry {
   return {
@@ -50,6 +56,7 @@ function entry(entryId: string, seq: number, status: TopicThreadEntry["status"])
     topicKey: "msg:root",
     rootMessageId: "root",
     routedAgentId: mainAgentId,
+    sourceMessageId: entryId,
     role: "user_followup",
     status,
     text: entryId,
@@ -93,7 +100,7 @@ function anchor(delegations: TopicDelegationSummary[]): TopicAnchorSummary {
 function startFetch(initial: TopicAnchorSummary) {
   const queryClient = new QueryClient();
   queryClient.setQueryData(queryKey, [initial]);
-  const snapshot = Promise.withResolvers<{ entries: []; anchors: TopicAnchorSummary[] }>();
+  const snapshot = Promise.withResolvers<WorkspaceTopicListEntriesResponse["payload"]>();
   list.mockReset();
   list.mockReturnValueOnce(snapshot.promise);
   const view = renderHook(
@@ -106,7 +113,8 @@ function startFetch(initial: TopicAnchorSummary) {
   return {
     push: (update: TopicAnchorSummary) =>
       applyTopicAnchorToCache(queryClient, serverId, { workspaceId, mainAgentId, anchor: update }),
-    resolve: (fetched: TopicAnchorSummary) => snapshot.resolve({ entries: [], anchors: [fetched] }),
+    resolve: (fetched: TopicAnchorSummary) =>
+      snapshot.resolve({ ...listResult([]), anchors: [fetched] }),
     view,
   };
 }
@@ -252,4 +260,257 @@ test("a newer recovery can return a pending entry to queued and a retry keeps it
   const view = renderEntries(queryClient);
   await waitFor(() => expect(view.result.current.entries).toEqual([retryableAgain, retry]));
   view.unmount();
+});
+
+function replyReceipt(saved: TopicThreadEntry, error: string | null = null) {
+  return {
+    requestId: "test-receipt",
+    workspaceId,
+    topicKey: "msg:root",
+    routedTo: "main",
+    targetAgentId: mainAgentId,
+    entry: saved,
+    error,
+  } satisfies WorkspaceTopicReplyResponse["payload"];
+}
+
+test("a report reply waits for the binding write and a failed write sends nothing", async ({
+  onTestFinished,
+}) => {
+  const queryClient = new QueryClient();
+  const saved = entry("write-failure", 1, "running");
+  const reportReply = {
+    reportId: "stream:write-failure",
+    reportScopeKey: buildSubagentReportScopeKey({ ...scope, serverId }),
+  };
+  const request = {
+    ...scope,
+    queryClient,
+    serverId,
+    topicKey: saved.topicKey,
+    clientMessageId: saved.sourceMessageId,
+    text: saved.text,
+    reportReply,
+  };
+  const setItem = AsyncStorage.setItem;
+  const writeStarted = Promise.withResolvers<void>();
+  const finishWrite = Promise.withResolvers<void>();
+  const write = vi.spyOn(AsyncStorage, "setItem").mockImplementation(async (key, value) => {
+    if (key === intentKey) {
+      writeStarted.resolve();
+      await finishWrite.promise;
+    }
+    return setItem(key, value);
+  });
+  onTestFinished(() => write.mockRestore());
+  reply.mockReset();
+  const sending = replyToWorkspaceTopic(request);
+  const rejected = expect(sending).rejects.toThrow("storage write failed");
+  await writeStarted.promise;
+  expect(reply).not.toHaveBeenCalled();
+  finishWrite.reject(new Error("storage write failed"));
+  await rejected;
+  expect(reply).not.toHaveBeenCalled();
+
+  write.mockRestore();
+  reply.mockImplementationOnce(async () => {
+    const pending = JSON.parse((await AsyncStorage.getItem(intentKey)) ?? "[]");
+    expect(pending).toContainEqual(expect.objectContaining(reportReply));
+    return replyReceipt(saved);
+  });
+  await expect(replyToWorkspaceTopic(request)).resolves.toEqual(replyReceipt(saved));
+  expect(reply).toHaveBeenCalledTimes(1);
+});
+
+test("a full intent store blocks a new binding and allows ordinary replies and retries", async ({
+  onTestFinished,
+}) => {
+  const queryClient = new QueryClient();
+  const saved = entry("capacity-reply", 1, "running");
+  const address = { ...scope, serverId, topicKey: saved.topicKey, text: saved.text };
+  const reportScopeKey = buildSubagentReportScopeKey(address);
+  const original = await AsyncStorage.getItem(intentKey);
+  onTestFinished(() =>
+    original === null
+      ? AsyncStorage.removeItem(intentKey)
+      : AsyncStorage.setItem(intentKey, original),
+  );
+  const full = JSON.stringify(
+    Array.from({ length: 400 }, (_, index) => ({
+      ...address,
+      clientMessageId: `pending-${index}`,
+      reportId: `stream:pending-${index}`,
+      reportScopeKey,
+      ...(index === 0 ? { failedEntryId: "bound-failure" } : {}),
+    })),
+  );
+  await AsyncStorage.setItem(intentKey, full);
+  const request = { ...address, queryClient, clientMessageId: saved.sourceMessageId };
+  reply.mockReset().mockResolvedValue(replyReceipt(saved));
+  await expect(
+    replyToWorkspaceTopic({
+      ...request,
+      reportReply: { reportScopeKey, reportId: "stream:extra" },
+    }),
+  ).rejects.toThrow(/too many pending/i);
+  await expect(
+    replyToWorkspaceTopic({ ...request, retryOfEntryId: "bound-failure" }),
+  ).rejects.toThrow(/too many pending/i);
+  expect(reply).not.toHaveBeenCalled();
+
+  await expect(replyToWorkspaceTopic(request)).resolves.toEqual(replyReceipt(saved));
+  await expect(
+    replyToWorkspaceTopic({ ...request, retryOfEntryId: "unbound-failure" }),
+  ).resolves.toEqual(replyReceipt(saved));
+  expect(reply).toHaveBeenCalledTimes(2);
+  expect(await AsyncStorage.getItem(intentKey)).toBe(full);
+});
+
+test.for([true, false])(
+  "a retry saves its binding before sending (failed entry ID persisted: %s)",
+  async (persistFailedEntry, { onTestFinished }) => {
+    const queryClient = new QueryClient();
+    const failed = entry(`storage-failure-${persistFailedEntry}`, 1, "error");
+    const request = {
+      ...scope,
+      queryClient,
+      serverId,
+      topicKey: failed.topicKey,
+      text: failed.text,
+    };
+    const reportReply = {
+      reportScopeKey: buildSubagentReportScopeKey(request),
+      reportId: `stream:retry-write-${persistFailedEntry}`,
+    };
+    const setItem = AsyncStorage.setItem;
+    let rejectWrite = false;
+    const write = vi.spyOn(AsyncStorage, "setItem").mockImplementation(async (key, value) => {
+      if (key === intentKey && rejectWrite) throw new Error("storage write failed");
+      return setItem(key, value);
+    });
+    onTestFinished(() => write.mockRestore());
+    reply.mockReset().mockImplementationOnce(async () => {
+      rejectWrite = !persistFailedEntry;
+      return replyReceipt(failed);
+    });
+    // Failure to record the receipt locally must not replace the host response.
+    await expect(
+      replyToWorkspaceTopic({ ...request, clientMessageId: failed.sourceMessageId, reportReply }),
+    ).resolves.toEqual(replyReceipt(failed));
+    expect(queryClient.getQueryData(entriesKey)).toEqual([failed]);
+    const retry = { ...entry(`retry-${persistFailedEntry}`, 2, "running"), text: failed.text };
+    const retryRequest = {
+      ...request,
+      // The persisted ID also works with a fresh cache.
+      queryClient: persistFailedEntry ? new QueryClient() : queryClient,
+      clientMessageId: retry.sourceMessageId,
+      retryOfEntryId: failed.entryId,
+    };
+    rejectWrite = true;
+    await expect(replyToWorkspaceTopic(retryRequest)).rejects.toThrow("storage write failed");
+    expect(reply).toHaveBeenCalledTimes(1);
+
+    rejectWrite = false;
+    reply.mockResolvedValueOnce(replyReceipt(retry));
+    await expect(replyToWorkspaceTopic(retryRequest)).resolves.toEqual(replyReceipt(retry));
+    expect(reply).toHaveBeenCalledTimes(2);
+    expect(
+      useSubagentReportsStore.getState().resolvedReportIdsByScope[reportReply.reportScopeKey]?.[
+        reportReply.reportId
+      ],
+    ).toBe(true);
+  },
+);
+
+test("a fresh topic query confirms a report reply saved before its response was lost", async () => {
+  const reportScopeKey = buildSubagentReportScopeKey({ ...scope, serverId });
+  const reportId = "stream:report-before-disconnect";
+  const saved = entry("lost-response", 1, "completed");
+  reply.mockReset().mockRejectedValueOnce(new Error("connection closed"));
+  await expect(
+    replyToWorkspaceTopic({
+      ...scope,
+      queryClient: new QueryClient(),
+      serverId,
+      topicKey: saved.topicKey,
+      clientMessageId: saved.sourceMessageId,
+      text: saved.text,
+      reportReply: { reportId, reportScopeKey },
+    }),
+  ).rejects.toThrow("connection closed");
+  expect(
+    useSubagentReportsStore.getState().resolvedReportIdsByScope[reportScopeKey]?.[reportId],
+  ).toBeUndefined();
+
+  // A fresh query has no optimistic entry or receipt from the failed request.
+  list.mockReset().mockResolvedValueOnce(
+    listResult([
+      { ...saved, entryId: "ordinary", sourceMessageId: "ordinary" },
+      { ...saved, status: "queued" },
+    ]),
+  );
+  const view = renderEntries(new QueryClient());
+  await waitFor(() => expect(view.result.current.entries).toHaveLength(2));
+  expect(
+    useSubagentReportsStore.getState().resolvedReportIdsByScope[reportScopeKey]?.[reportId],
+  ).toBeUndefined();
+
+  list.mockResolvedValueOnce(listResult([saved]));
+  await act(async () => {
+    await view.result.current.refetch();
+  });
+  await waitFor(() =>
+    expect(
+      useSubagentReportsStore.getState().resolvedReportIdsByScope[reportScopeKey]?.[reportId],
+    ).toBe(true),
+  );
+  view.unmount();
+});
+
+test("a confirmed failed row transfers its report relationship to an explicit successful retry", async () => {
+  const queryClient = new QueryClient();
+  const reportScopeKey = buildSubagentReportScopeKey({ ...scope, serverId });
+  const reportId = "stream:report-before-retry";
+  const failed = { ...entry("failed-row", 1, "error"), retryable: true };
+  const request = { ...scope, queryClient, serverId, topicKey: failed.topicKey, text: failed.text };
+  reply.mockReset().mockResolvedValueOnce(replyReceipt(failed));
+  await replyToWorkspaceTopic({
+    ...request,
+    clientMessageId: failed.sourceMessageId,
+    reportReply: { reportId, reportScopeKey },
+  });
+  expect(
+    useSubagentReportsStore.getState().resolvedReportIdsByScope[reportScopeKey]?.[reportId],
+  ).toBeUndefined();
+
+  const successful = { ...entry("retry-entry", 2, "running"), text: failed.text };
+  reply.mockResolvedValueOnce(replyReceipt(successful, "request rejected"));
+  await expect(
+    replyToWorkspaceTopic({
+      ...request,
+      retryOfEntryId: failed.entryId,
+      clientMessageId: successful.sourceMessageId,
+    }),
+  ).rejects.toThrow("request rejected");
+  expect(queryClient.getQueryData(entriesKey)).toEqual([failed]);
+  expect(
+    useSubagentReportsStore.getState().resolvedReportIdsByScope[reportScopeKey]?.[reportId],
+  ).toBeUndefined();
+
+  reply.mockResolvedValueOnce(replyReceipt(successful));
+  await replyToWorkspaceTopic({
+    ...request,
+    retryOfEntryId: failed.entryId,
+    clientMessageId: successful.sourceMessageId,
+  });
+  expect(
+    useSubagentReportsStore.getState().resolvedReportIdsByScope[reportScopeKey]?.[reportId],
+  ).toBe(true);
+  expect(reply).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      retryOfEntryId: failed.entryId,
+      clientMessageId: successful.sourceMessageId,
+      text: failed.text,
+    }),
+  );
 });

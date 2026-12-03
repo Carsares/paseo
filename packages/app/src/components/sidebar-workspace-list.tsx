@@ -108,10 +108,11 @@ import {
 import { useLongPressDragInteraction } from "@/components/sidebar/use-long-press-drag-interaction";
 import { SidebarSectionHeader } from "@/components/sidebar/sidebar-section-header";
 import { SidebarGroupToggleRow } from "@/components/sidebar/sidebar-group-toggle-row";
-import { SidebarUnreadConclusionsSection } from "@/components/sidebar/sidebar-unread-conclusions-section";
 import {
   collectVisibleProjectModeWorkspaceEntries,
+  usePublishSidebarUnreadWorkspaces,
   usePublishSidebarVisibleWorkspaces,
+  useSidebarUnreadConclusions,
 } from "@/components/sidebar/sidebar-actionable-workspaces";
 import { createWorkspaceVisibilityPolicy } from "@/components/sidebar/sidebar-group-visibility";
 import { useLimitedSidebarGroup } from "@/components/sidebar/use-limited-sidebar-group";
@@ -1984,6 +1985,16 @@ function useActiveWorkspaceHiddenInTopicMode(topicMode: boolean, pathname: strin
   return !activeDescriptor.topic;
 }
 
+const SidebarUnreadWorkspacesPublisher = memo(function SidebarUnreadWorkspacesPublisher({
+  visibleWorkspaceKeys,
+}: {
+  visibleWorkspaceKeys?: ReadonlySet<string>;
+}) {
+  const unread = useSidebarUnreadConclusions({ visibleWorkspaceKeys });
+  usePublishSidebarUnreadWorkspaces(unread);
+  return null;
+});
+
 export function SidebarWorkspaceList({
   workspaceGroups,
   projectIconTargets,
@@ -2147,10 +2158,6 @@ export function SidebarWorkspaceList({
   );
   const content = (
     <>
-      <SidebarUnreadConclusionsSection
-        onWorkspacePress={onWorkspacePress}
-        visibleWorkspaceKeys={visibleWorkspaceKeys}
-      />
       {groups}
       <SidebarToastClearance />
     </>
@@ -2161,6 +2168,7 @@ export function SidebarWorkspaceList({
 
   return (
     <View style={styles.container}>
+      <SidebarUnreadWorkspacesPublisher visibleWorkspaceKeys={visibleWorkspaceKeys} />
       {platformIsNative ? (
         <NestableScrollContainer
           {...nativeScrollGestureProps}

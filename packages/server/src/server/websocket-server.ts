@@ -43,6 +43,7 @@ import {
   readDirectParentRoute,
 } from "./agent/host-operations/index.js";
 import {
+  finishReportMetadata,
   isAutomaticLocalParentSubscription,
   isFinishReportRedline,
   ParentReportRecipientUnavailableError,
@@ -3078,7 +3079,7 @@ export class VoiceAssistantWebSocketServer {
       sessionKey,
     });
     connection.session.setRouted(message.routed === true);
-    this.assignHostSource(connection, message, admitted.principalId, pluginId);
+    this.assignHostSource(ws, connection, message, admitted.principalId, pluginId);
     this.sessions.set(ws, connection);
     if (connection.lifecycle === "reconnectable") {
       this.externalSessionsByKey.set(sessionKey, connection);
@@ -3211,7 +3212,7 @@ export class VoiceAssistantWebSocketServer {
       existing.session.setPermissions(admission.permissions);
     }
     existing.session.setRouted(message.routed === true);
-    this.assignHostSource(existing, message, admission.principalId);
+    this.assignHostSource(ws, existing, message, admission.principalId);
     const newAppVersion = message.appVersion ?? null;
     if (newAppVersion && newAppVersion !== existing.appVersion) {
       existing.appVersion = newAppVersion;
@@ -3243,6 +3244,7 @@ export class VoiceAssistantWebSocketServer {
   }
 
   private assignHostSource(
+    ws: WebSocketLike,
     connection: SessionConnection,
     hello: WSHelloMessage,
     principalId: string,
@@ -3254,7 +3256,10 @@ export class VoiceAssistantWebSocketServer {
       hello.routed && producer
         ? `route:${[principalId, producer.serverId, producer.sourceId].map(encodeURIComponent).join(":")}`
         : principalId;
-    connection.session.setHostSource(sourceId);
+    // Virtual channels carry grants and producer identity forwarded by the origin daemon.
+    const routedOwner =
+      ws instanceof VirtualHostSocket && hello.routed && producer?.sourceId === "owner";
+    connection.session.setHostSource(sourceId, routedOwner);
   }
 
   private buildServerInfoStatusPayload(session: Session): ServerInfoStatusPayload {
@@ -3303,6 +3308,8 @@ export class VoiceAssistantWebSocketServer {
         // COMPAT(topicWorkbenchV1): added in v0.18.0, remove after 2027-06-01.
         ...(this.featureOverrides.topicWorkbenchV1 !== false ? { topicWorkbenchV1: true } : {}),
         teamConclusionAttention: true,
+        subagentReportKinds: true,
+        sendAgentReportReplyReceipt: session.supportsAgentReportReplyReceipt(),
         ...(this.featureOverrides.topicWorkbenchV1 !== false &&
         this.featureOverrides.topicPromptRetryV1 !== false
           ? { topicPromptRetryV1: true }
@@ -4102,6 +4109,10 @@ export class VoiceAssistantWebSocketServer {
       confirmedReport: {
         fingerprint: parentReportFingerprint(confirmedReport),
         reportedAt: confirmedReport.reportedAt,
+        ...(confirmedReport.reportKind ? { reportKind: confirmedReport.reportKind } : {}),
+        ...(confirmedReport.reportCreatedAt
+          ? { reportCreatedAt: confirmedReport.reportCreatedAt }
+          : {}),
         ...(blockerCategory ? { blockerCategory } : {}),
       },
     };
@@ -4746,8 +4757,11 @@ export class VoiceAssistantWebSocketServer {
     title: string | undefined;
     taskId: string | undefined;
     rootMessageId: string | undefined;
+    reportedAt: string | undefined;
+    reportCorrelationId?: string;
   }) {
-    const { record, report, childServerId, title, taskId, rootMessageId } = input;
+    const { record, report, childServerId, title, taskId, rootMessageId, reportedAt } = input;
+    const metadata = finishReportMetadata(report, reportedAt);
     if (report.parentReportStatus !== undefined) {
       const blockerCategory = isFinishReportRedline(report)
         ? "redline"
@@ -4758,6 +4772,8 @@ export class VoiceAssistantWebSocketServer {
         serverId: childServerId,
         ...(title ? { title } : {}),
         reportStatus: report.parentReportStatus,
+        ...(input.reportCorrelationId ? { reportCorrelationId: input.reportCorrelationId } : {}),
+        ...metadata,
         ...(blockerCategory ? { blockerCategory } : {}),
         ...(report.escalateToParent === true ? { escalateToParent: true } : {}),
         ...(taskId ? { taskId } : {}),
@@ -4767,9 +4783,10 @@ export class VoiceAssistantWebSocketServer {
     return {
       kind: "agent-notification" as const,
       agentId: record.childAgentId,
-      serverId: record.serverId,
+      serverId: childServerId,
       ...(title ? { title } : {}),
       event: report.event,
+      ...metadata,
       ...(taskId ? { taskId } : {}),
       ...(rootMessageId ? { rootMessageId } : {}),
     };
@@ -4845,14 +4862,6 @@ export class VoiceAssistantWebSocketServer {
       reportIdentity?.id,
       rootMessageId,
     );
-    const source = this.buildFinishReportSource({
-      record,
-      report,
-      childServerId,
-      title,
-      taskId: scopedSource ? taskId : undefined,
-      rootMessageId: scopedSource ? rootMessageId : undefined,
-    });
     const isRedline = isFinishReportRedline(report);
     const readDelegation = () =>
       this.readFinishReportDelegation(record, report, childServerId, taskId, rootMessageId);
@@ -4863,6 +4872,7 @@ export class VoiceAssistantWebSocketServer {
     };
     const saveTopicCopy = async (
       delegation: NonNullable<Awaited<ReturnType<typeof readDelegation>>>,
+      reportedAt: string | undefined,
     ) => {
       if (!topicKey || this.featureOverrides.workspaceButlerV1 === false) return;
       const { workspaceId, mainAgentId, rootPromptText } = delegation;
@@ -4870,12 +4880,10 @@ export class VoiceAssistantWebSocketServer {
       const workspace = await this.workspaceRegistry.get(workspaceId);
       if (!workspace?.topic || workspace.archivedAt) return;
       const { anchors, entries } = await this.topicThreadStore.listWithAnchors(scope);
-      if (
-        entries.some(
-          (entry) => entry.origin === "subagent_report" && entry.sourceMessageId === messageId,
-        )
-      )
-        return;
+      const previous = entries.find(
+        (entry) => entry.origin === "subagent_report" && entry.sourceMessageId === messageId,
+      );
+      if (previous) return previous.reportCorrelationId;
       if (
         !taskId &&
         rootMessageId &&
@@ -4907,7 +4915,10 @@ export class VoiceAssistantWebSocketServer {
         authorAgentId: record.childAgentId,
         authorTitle: title,
         sourceMessageId: messageId,
+        reportCorrelationId: messageId,
         reportStatus: "completed",
+        ...finishReportMetadata(report, reportedAt),
+        sourceServerId: childServerId,
         text: report.prompt.replace(/^Report to parent \(\w+\):\n\n/u, ""),
       });
       if (changed) {
@@ -4919,9 +4930,11 @@ export class VoiceAssistantWebSocketServer {
         );
         this.enrichTopicReport(entry);
       }
+      return entry.reportCorrelationId;
     };
 
     const recordExplicitReport = async (reportedAt: string | undefined) => {
+      let reportCorrelationId: string | undefined;
       const delegation = await readDelegation();
       await this.applyRemoteReportSupersession(record, report.id);
       if (!needsTaskReassignment) {
@@ -4946,8 +4959,11 @@ export class VoiceAssistantWebSocketServer {
           });
         if (report.parentReportStatus === "completed" && delegation) {
           // The direct report still needs its provider handoff if the topic copy fails.
-          await saveTopicCopy(delegation).catch((err: unknown) =>
-            this.logger.warn({ err, messageId }, "Could not save parent report topic copy"),
+          reportCorrelationId = await saveTopicCopy(delegation, reportedAt).catch(
+            (err: unknown) => {
+              this.logger.warn({ err, messageId }, "Could not save parent report topic copy");
+              return undefined;
+            },
           );
         }
       }
@@ -4957,6 +4973,7 @@ export class VoiceAssistantWebSocketServer {
           JSON.stringify([childServerId, record.childAgentId, reportId]),
           reportedAt,
         );
+      return reportCorrelationId;
     };
     const mayHaveUnreceiptedTopicDelivery = async (workspaceId: string) => {
       if (
@@ -5033,10 +5050,18 @@ export class VoiceAssistantWebSocketServer {
         assertDispatchable();
         await validateDispatch?.();
         const reportedAt = await confirmReport();
-        if (explicit) {
-          if (await hasLegacyTopicDelivery({ pendingReceipt: false })) return;
-          await recordExplicitReport(reportedAt);
-        }
+        if (explicit && (await hasLegacyTopicDelivery({ pendingReceipt: false }))) return;
+        const reportCorrelationId = explicit ? await recordExplicitReport(reportedAt) : undefined;
+        const source = this.buildFinishReportSource({
+          record,
+          report,
+          childServerId,
+          title,
+          taskId: scopedSource ? taskId : undefined,
+          rootMessageId: scopedSource ? rootMessageId : undefined,
+          reportedAt,
+          reportCorrelationId,
+        });
         let prompt = report.prompt;
         if (needsTaskReassignment)
           prompt +=
@@ -5071,6 +5096,8 @@ export class VoiceAssistantWebSocketServer {
             authorTitle: title,
             sourceMessageId: messageId,
             reportStatus: report.event === "finished" ? "completed" : "blocked",
+            ...finishReportMetadata(report, reportedAt),
+            sourceServerId: childServerId,
             text: report.prompt,
           });
           if (changed) {
@@ -5171,7 +5198,9 @@ export class VoiceAssistantWebSocketServer {
     const confirmed = await confirm();
     if (
       (confirmed && confirmed.fingerprint !== fingerprint) ||
-      confirmed?.blockerCategory !== finishReportBlockerCategory(report)
+      confirmed?.blockerCategory !== finishReportBlockerCategory(report) ||
+      confirmed?.reportKind !== report.reportKind ||
+      confirmed?.reportCreatedAt !== report.reportCreatedAt
     )
       throw new ParentReportRecipientUnavailableError(
         "The push does not match the stored parent report.",

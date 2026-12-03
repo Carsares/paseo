@@ -166,4 +166,22 @@ describe("reading anchor", () => {
       ),
     ).toBe(0);
   });
+
+  it("reports rows overlapping the visible viewport for scroll-spy positioning", () => {
+    const anchor = createReadingAnchor();
+    anchor.reconcile(0, [
+      { id: "filler", top: 0, height: 460 },
+      { id: "report-1", top: 460, height: 240 },
+      { id: "report-2", top: 700, height: 80 },
+    ]);
+
+    // Viewport 0..480 exposes only 20px of report-1 (< 24px overlap threshold).
+    expect(anchor.getVisibleRowIds(0, 480)).toEqual(["filler"]);
+
+    // Viewport 0..500 exposes 40px of report-1 (>= 24px overlap threshold).
+    expect(anchor.getVisibleRowIds(0, 500)).toEqual(["filler", "report-1"]);
+
+    // Viewport 650..900 covers report-1 and report-2.
+    expect(anchor.getVisibleRowIds(650, 250)).toEqual(["report-1", "report-2"]);
+  });
 });

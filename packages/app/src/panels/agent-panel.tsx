@@ -2314,6 +2314,13 @@ const AgentStreamSection = memo(function AgentStreamSection({
   // A draft's timeline exists only while its first prompt creates the agent. The created agent's
   // timeline then replaces this input in the same mounted view.
   const draftTimeline = useDraftTimeline({ serverId, draft });
+  const subagentReportsConfig = useMemo(
+    () =>
+      canOpenTimelineTopic && workspaceId
+        ? { workspaceId, workspaceHasTopic, isPaneFocused }
+        : undefined,
+    [canOpenTimelineTopic, isPaneFocused, workspaceHasTopic, workspaceId],
+  );
 
   if (draftTimeline) {
     return (
@@ -2383,6 +2390,7 @@ const AgentStreamSection = memo(function AgentStreamSection({
           canOpenTimelineTopic={canOpenTimelineTopic}
           timelineSubagentAnchors={timelineSources.anchors}
           timelineSubagentTasks={timelineSources.tasks}
+          subagentReportsConfig={subagentReportsConfig}
           canSubmitSelection={quoteTarget ? canSubmitSelection : undefined}
           onOpenWorkspaceFile={onOpenWorkspaceFile}
         />

@@ -34,7 +34,6 @@ export const ru: TranslationResources = {
         newChanges: "Новые изменения",
         reviewRequest: "Запрошена проверка",
         active: "Активно",
-        inboxCount: "Непрочитанные итоги: {{total}}",
       },
       historyFold: {
         collapse: "Свернуть предыдущие записи ({{count}})",
@@ -1627,11 +1626,6 @@ export const ru: TranslationResources = {
     },
     pinned: {
       title: "Закреплённые",
-    },
-    unreadConclusions: {
-      title: "Непрочитанные выводы",
-      markAllRead: "Отметить все как прочитанные",
-      markRead: "Отметить как прочитанное",
     },
     host: {
       noHost: "Нет хоста",

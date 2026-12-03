@@ -144,6 +144,7 @@ import {
   type WorkspaceTabTarget,
 } from "@/workspace-tabs/model";
 import { useSettings } from "@/hooks/use-settings";
+import type { SubagentReportsScopeRef } from "@/agent-stream/subagent-reports";
 import { useFormPreferences } from "@/hooks/use-form-preferences";
 import { buildMainSubagentTabDraftSetup } from "@/hooks/use-fork-agent";
 import { isDraftTabSubmitting, revealCreatedDraftAgentTab } from "@/composer/draft/workspace-tab";
@@ -1144,6 +1145,30 @@ function resolveCompactHeaderLayout(input: {
 }): { header: ReactNode; floating: boolean } {
   if (input.composerFullscreen) return { header: null, floating: false };
   return { header: input.header, floating: floatsHeaderOverContent(input.activeTab) };
+}
+
+function resolveActiveMainReportScope(input: {
+  isRouteFocused: boolean;
+  serverId: string;
+  workspaceId: string;
+  mainAgentId: string | null;
+  activeTabDescriptor: WorkspaceTabDescriptor | null;
+}): SubagentReportsScopeRef | null {
+  if (
+    !input.isRouteFocused ||
+    !input.serverId ||
+    !input.workspaceId ||
+    !input.mainAgentId ||
+    input.activeTabDescriptor?.target.kind !== "agent" ||
+    input.activeTabDescriptor.target.agentId !== input.mainAgentId
+  ) {
+    return null;
+  }
+  return {
+    serverId: input.serverId,
+    workspaceId: input.workspaceId,
+    mainAgentId: input.mainAgentId,
+  };
 }
 
 function resolveWorkspaceHeaderScope(
@@ -4068,6 +4093,17 @@ function WorkspaceScreenContent({
       `${WORKSPACE_FLOATING_PANEL_PORTAL_HOST_PREFIX}:${normalizedServerId}:${normalizedWorkspaceId}`,
     [normalizedServerId, normalizedWorkspaceId],
   );
+  const activeMainReportScope = useMemo(
+    () =>
+      resolveActiveMainReportScope({
+        isRouteFocused,
+        serverId: normalizedServerId,
+        workspaceId: normalizedWorkspaceId,
+        mainAgentId,
+        activeTabDescriptor,
+      }),
+    [activeTabDescriptor, isRouteFocused, mainAgentId, normalizedServerId, normalizedWorkspaceId],
+  );
   const headerMenuActions = useMemo(
     () => ({
       currentBranchName,
@@ -4080,6 +4116,7 @@ function WorkspaceScreenContent({
       onOpenSetupTab: handleOpenSetupTab,
       onUpgradeToTopic,
       onOpenAuthorizations: isRouteFocused ? () => openAutopilotPermission() : undefined,
+      reportDirectoryScope: activeMainReportScope,
       todos:
         isRouteFocused && normalizedWorkspaceId
           ? {
@@ -4091,6 +4128,7 @@ function WorkspaceScreenContent({
           : undefined,
     }),
     [
+      activeMainReportScope,
       currentBranchName,
       showWorkspaceSetup,
       canOpenImportSheet,

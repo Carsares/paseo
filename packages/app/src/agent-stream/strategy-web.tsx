@@ -316,6 +316,7 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     revealInitialHistory,
     onNearBottomChange,
     onReadingPositionChange,
+    onVisibleRowIdsChange,
     onNearHistoryStart,
     isLoadingOlderHistory,
     hasOlderHistory,
@@ -701,17 +702,32 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     if (!isActiveRef.current) {
       return;
     }
-    if (!onReadingPositionChange) {
+    if (!onReadingPositionChange && !onVisibleRowIdsChange) {
       return;
     }
     const scrollContainer = scrollContainerRef.current;
     const contentNode = contentRef.current;
     if (!scrollContainer || !contentNode) {
-      onReadingPositionChange(null);
+      onReadingPositionChange?.(null);
+      onVisibleRowIdsChange?.([]);
       return;
     }
-    onReadingPositionChange(readingAnchor.getReadingRowId(scrollContainer.scrollTop));
+    onReadingPositionChange?.(readingAnchor.getReadingRowId(scrollContainer.scrollTop));
+    if (onVisibleRowIdsChange) {
+      onVisibleRowIdsChange(
+        readingAnchor.getVisibleRowIds(scrollContainer.scrollTop, scrollContainer.clientHeight),
+      );
+    }
   });
+
+  const onVisibleRowIdsChangeRef = useRef(onVisibleRowIdsChange);
+  onVisibleRowIdsChangeRef.current = onVisibleRowIdsChange;
+  useEffect(() => {
+    if (!isActive) {
+      onVisibleRowIdsChangeRef.current?.([]);
+    }
+  }, [isActive]);
+  useEffect(() => () => onVisibleRowIdsChangeRef.current?.([]), []);
 
   const updateScrollMetrics = useCallback(() => {
     if (!isActiveRef.current) {
@@ -829,7 +845,11 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
       const bounds = element.getBoundingClientRect();
       const id = element.dataset.historyRowId!;
       measuredRowHeights.current.set(id, { width, height: bounds.height });
-      return { id, top: bounds.top - viewportTop + scrollTop, height: bounds.height };
+      return {
+        id,
+        top: bounds.top - viewportTop + scrollTop,
+        height: bounds.height,
+      };
     });
   });
 
@@ -848,6 +868,7 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     );
     if (!shouldAnchor) {
       readingAnchor.reset();
+      if (onVisibleRowIdsChange) reportReadingPosition();
       return;
     }
     if (Math.abs(correctedTop - container.scrollTop) > 0.5) {
@@ -862,6 +883,7 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
       disclosurePendingRef.current = false;
       if (isScrollContainerAtBottom(container)) setFollowOutput(true);
     }
+    if (onVisibleRowIdsChange) reportReadingPosition();
   });
 
   // Apply row positions and their scroll correction in the same paint, including

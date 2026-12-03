@@ -7,6 +7,7 @@ import type { WaitForFinishResult } from "@getpaseo/client/internal/daemon-clien
 import type { FinishObservationResult } from "./internal/observation-buffer.js";
 import type { AgentMessageDelivery, AgentPromptSource } from "../agent-messages/index.js";
 import { resolveReportTitle } from "../report-title.js";
+import { resolveReportKind } from "../agent-messages/report-kind.js";
 import { isAutopilotRedline } from "../main-control-autopilot.js";
 import { getParentAddressFromLabels, PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { TASK_ID_LABEL } from "../hierarchy-policy.js";
@@ -109,6 +110,8 @@ export interface FinishSubscriptions {
     address: Pick<FinishSubscription, "childAgentId" | "callerAgentId" | "callerServerId">,
     content: {
       status: NonNullable<AgentFinishReport["parentReportStatus"]>;
+      kind?: AgentFinishReport["reportKind"];
+      reportCreatedAt?: AgentFinishReport["reportCreatedAt"];
       blockerCategory?: AgentFinishReport["blockerCategory"];
       escalateToParent?: boolean;
       title?: string;
@@ -201,6 +204,19 @@ function remoteReport(record: FinishSubscription, report: AgentFinishReport): Ag
     : report.prompt;
   const marked = summary === marker || summary.startsWith(`${marker}\n`);
   return { ...outgoing, prompt: `${prefix}${marked ? summary : `${marker}\n\n${summary}`}` };
+}
+
+export function finishReportMetadata(report: AgentFinishReport, reportedAt = report.reportedAt) {
+  if (report.parentReportStatus === undefined && report.event !== "finished") return {};
+  return {
+    reportKind: resolveReportKind({
+      reportStatus: report.parentReportStatus,
+      reportKind: report.reportKind,
+      text: report.prompt,
+    }),
+    ...(report.reportCreatedAt ? { reportCreatedAt: report.reportCreatedAt } : {}),
+    ...(reportedAt ? { reportLastActiveAt: reportedAt } : {}),
+  };
 }
 
 export function isAutomaticLocalParentSubscription(record: FinishSubscription): boolean {
@@ -410,12 +426,16 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         const caller = (await client.fetchAgent(record.callerAgentId))?.agent;
         if (!caller || caller.archivedAt) return false;
         if (preferPull && client.getLastServerInfoMessage()?.features?.subagentInbox) return false;
+        const { reportKind, reportCreatedAt, reportedAt } = report;
         const receipt = await client.sendMessage(record.callerAgentId, report.prompt, {
           messageId: report.id,
           sourceAgentId: record.childAgentId,
           sourceAgentServerId: childServerId,
           ...(client.getLastServerInfoMessage()?.features?.agentNotificationEvents === true
             ? { sourceAgentEvent: report.event }
+            : {}),
+          ...(report.event === "finished" && reportKind && reportedAt
+            ? { sourceAgentReport: { reportKind, reportCreatedAt, reportLastActiveAt: reportedAt } }
             : {}),
           activeTurnBehavior: "queue",
           waitForDispatch: true,
@@ -480,6 +500,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       serverId: record.serverId ?? deps.serverId,
       ...(title ? { title } : {}),
       event: report.event,
+      ...finishReportMetadata(report),
     };
     const subagentInbox =
       record.requireParentOwnership &&
@@ -671,6 +692,14 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       prompt,
       title,
       event: finishNotificationEvents[reason],
+      ...(reason === "finished"
+        ? {
+            reportKind: resolveReportKind({ text: result.lastMessage ?? "" }),
+            ...(result.final?.createdAt ? { reportCreatedAt: result.final.createdAt } : {}),
+            // The completion snapshot belongs to the source turn and is reused on retry.
+            reportedAt: result.final?.updatedAt,
+          }
+        : {}),
     };
   }
 
@@ -1469,6 +1498,8 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       address,
       {
         status,
+        kind,
+        reportCreatedAt,
         blockerCategory,
         escalateToParent,
         title,
@@ -1503,6 +1534,8 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
           prompt: `Report to parent (${status}):\n\n${summary}`,
           event: "finished",
           parentReportStatus: status,
+          reportKind: resolveReportKind({ reportStatus: status, reportKind: kind, text: summary }),
+          ...(reportCreatedAt ? { reportCreatedAt } : {}),
           ...blockerFields,
           ...(escalateToParent === true ? { escalateToParent: true } : {}),
         };

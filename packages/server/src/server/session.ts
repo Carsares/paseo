@@ -1007,7 +1007,8 @@ export interface SessionOptions {
   worktreesRoot?: string;
   agentManager: AgentManager;
   agentStorage: AgentStorage;
-  messageReceipts: Pick<MessageReceipts, "send"> & Partial<Pick<MessageReceipts, "outcome">>;
+  messageReceipts: Pick<MessageReceipts, "send"> &
+    Partial<Pick<MessageReceipts, "outcome" | "reportReplyOutcome">>;
   agentMessages: AgentMessageDelivery;
   /** Grace wait before interrupting a Main Control background report turn for a human prompt. */
   backgroundReportGraceWaitMs?: number;
@@ -1306,7 +1307,8 @@ export class Session {
     return this.hostSourceId;
   }
   private hostSourceId: string;
-  setHostSource(sourceId: string): void {
+  private routedOwner = false;
+  setHostSource(sourceId: string, routedOwner = false): void {
     const previousAccess = this.topicControlAccess(this.getPermissions());
     if (this.hostSourceId !== sourceId) {
       this.workspaceWriteGeneration++;
@@ -1314,6 +1316,7 @@ export class Session {
       this.topicControlAccessGeneration++;
     }
     this.hostSourceId = sourceId;
+    this.routedOwner = routedOwner;
     this.updateTopicControlAccess(previousAccess);
     this.connectedHostSession?.setSource(sourceId);
   }
@@ -3274,6 +3277,8 @@ export class Session {
       try {
         if (msg.type === "workspace.main_control.recommend_route.request")
           await this.handleMainControlRoute(msg, source, receivedAt);
+        else if (msg.type === "agent.message.get_report_reply_outcome.request")
+          await this.handleAgentReportReplyOutcome(msg);
         else await this.dispatchInboundMessage(msg, source);
       } catch (error) {
         const configRequest =
@@ -7641,6 +7646,17 @@ export class Session {
       this.hostSourceId === "owner" &&
       !this.hubExecutionController &&
       this.authorization.allowsPermission("workspace.write")
+    );
+  }
+
+  supportsAgentReportReplyReceipt(): boolean {
+    return (
+      this.authorization.allowsPermission("workspace.read") &&
+      (this.isDirectHumanPromptIngress() ||
+        (this.isRouted() &&
+          this.routedOwner &&
+          !this.hubExecutionController &&
+          this.authorization.allowsPermission("workspace.write")))
     );
   }
 
@@ -13763,7 +13779,11 @@ export class Session {
     msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
     prompt: AgentPromptInput,
     allowHumanAuthority: boolean,
-    beforeDispatch?: QueueHandoff["begin"],
+    dispatch: Pick<
+      Parameters<Session["sendHumanPrompt"]>[0],
+      "handoff" | "waitForCommandOutcome" | "beforeDispatch"
+    >,
+    confirmationSignal: AbortSignal | undefined,
   ) {
     const targetAgent =
       this.agentManager.getAgent(agentId) ??
@@ -13809,7 +13829,7 @@ export class Session {
           runOptions: replacementOptions,
           ...(signal ? { admit: () => !signal.aborted } : {}),
           clearPendingPermissions: true,
-          beforeDispatch,
+          ...dispatch,
           isolateFromSourcedRiders: isMainControl,
         },
         allowHumanAuthority,
@@ -13819,7 +13839,7 @@ export class Session {
           this.agentManager,
           agentId,
           result.started,
-          this.delivery.requestSignal,
+          confirmationSignal,
         );
       }
       if (result.disposition !== "out_of_band") {
@@ -13949,6 +13969,7 @@ export class Session {
       msg.sourceAgentId ||
       msg.sourceAgentServerId ||
       msg.sourceAgentEvent ||
+      msg.sourceAgentReport ||
       msg.notifyDirectParentOnFinish
     ) {
       throw new Error("An idle-only message cannot be sent on behalf of another agent.");
@@ -14061,8 +14082,84 @@ export class Session {
       return;
     }
 
+    if (
+      msg.reportReplyAttemptId !== undefined &&
+      !(await this.canBindAgentReportReply(msg, resolved.agentId))
+    ) {
+      this.emit({
+        type: "send_agent_message_response",
+        payload: {
+          requestId: msg.requestId,
+          agentId: resolved.agentId,
+          accepted: false,
+          error: "A report reply requires an authorized human message with exact binding IDs.",
+        },
+      });
+      return;
+    }
+
+    // COMPAT(reportReplyWithoutAttempt): v0.18.0 sends without an attempt remain ordinary messages.
+    if (msg.reportReplyAttemptId === undefined && msg.reportReplyId !== undefined) {
+      msg = { ...msg, reportReplyId: undefined };
+    }
     if (msg.idleOnly === true) return this.handleIdleAgentMessageRequest(resolved.agentId, msg);
     return this.handleOrdinaryAgentMessageRequest(resolved.agentId, msg);
+  }
+
+  private async canBindAgentReportReply(
+    msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
+    agentId: string,
+  ): Promise<boolean> {
+    if (
+      !msg.reportReplyId ||
+      !msg.messageId ||
+      msg.agentId !== agentId ||
+      msg.idleOnly ||
+      msg.sourceAgentId ||
+      msg.sourceAgentServerId ||
+      msg.sourceAgentEvent ||
+      msg.sourceAgentReport ||
+      msg.notifyDirectParentOnFinish ||
+      !this.supportsAgentReportReplyReceipt()
+    )
+      return false;
+    return this.isReportReplyTargetVisible(agentId);
+  }
+
+  private async isReportReplyTargetVisible(agentId: string): Promise<boolean> {
+    const agent = this.agentManager.getAgent(agentId) ?? (await this.agentStorage.get(agentId));
+    return Boolean(agent && !agent.internal && this.isProviderVisibleToClient(agent.provider));
+  }
+
+  private async handleAgentReportReplyOutcome(
+    msg: Extract<SessionInboundMessage, { type: "agent.message.get_report_reply_outcome.request" }>,
+  ): Promise<void> {
+    const { agentId, messageId, reportReplyId, reportReplyAttemptId, requestId } = msg;
+    let outcome: "accepted" | "unknown" | "absent" = "unknown";
+    try {
+      if (reportReplyAttemptId && this.supportsAgentReportReplyReceipt()) {
+        outcome = (await this.isReportReplyTargetVisible(agentId))
+          ? ((await this.messageReceipts.reportReplyOutcome?.(
+              agentId,
+              messageId,
+              reportReplyId,
+              reportReplyAttemptId,
+            )) ?? "unknown")
+          : "absent";
+      }
+    } catch (error) {
+      this.sessionLogger.warn({ err: error, agentId }, "Failed to read report reply receipt");
+    }
+    if (!this.authorization.allowsInbound(msg)) return;
+    const response = {
+      type: "agent.message.get_report_reply_outcome.response",
+      payload: {
+        requestId,
+        outcome,
+        ...(outcome === "accepted" ? { reportReplyAttemptId } : {}),
+      },
+    } as const;
+    if (this.authorization.allowsOutbound(response)) this.delivery.reply(response);
   }
 
   private async handleOrdinaryAgentMessageRequest(
@@ -14071,6 +14168,7 @@ export class Session {
   ): Promise<void> {
     try {
       const sourceAgentEvent = this.authenticatedAgentNotificationEvent(msg);
+      const sourceAgentReport = this.authenticatedAgentReport(msg, sourceAgentEvent);
 
       const requested = msg.activeTurnBehavior;
       if (!msg.sourceAgentId && requested === "queue")
@@ -14147,7 +14245,12 @@ export class Session {
                 : undefined,
             };
             const promptSource = sourceAgentEvent
-              ? { kind: "agent-notification" as const, ...source, event: sourceAgentEvent }
+              ? {
+                  kind: "agent-notification" as const,
+                  ...source,
+                  event: sourceAgentEvent,
+                  ...sourceAgentReport,
+                }
               : { kind: "agent-message" as const, ...source };
             const admission = await this.prepareAgentMessageDispatch(
               agentId,
@@ -14182,12 +14285,19 @@ export class Session {
           }
           return;
         }
+        const reportReply = msg.reportReplyId !== undefined && handoff;
         await this.dispatchHumanAgentMessage(
           agentId,
           msg,
           prompt,
           allowHumanAuthority,
-          handoff?.begin,
+          reportReply
+            ? {
+                handoff: { ...reportReply, waitForForegroundConfirmation: true },
+                waitForCommandOutcome: true,
+              }
+            : { beforeDispatch: handoff?.begin },
+          reportReply ? undefined : this.delivery.requestSignal,
         );
       };
       const messageId = recoverable?.messageId ?? msg.messageId;
@@ -14195,6 +14305,8 @@ export class Session {
         ? this.messageReceipts.send({
             agentId,
             messageId,
+            reportReplyId: msg.reportReplyId,
+            reportReplyAttemptId: msg.reportReplyAttemptId,
             queue: recoverable
               ? {
                   message: recoverable,
@@ -14204,6 +14316,7 @@ export class Session {
                   retainOnError: retainQueuedAgentMessage,
                 }
               : undefined,
+            // Report metadata is outside the receipt shared with pull and older reverse senders.
             request: {
               prompt,
               sourceAgentId: msg.sourceAgentId,
@@ -14220,7 +14333,10 @@ export class Session {
               if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);
               await send({ begin, declined, onProviderOutcome });
             },
-            retryIfUnsent: this.retryUnsentAgentMessage(msg, directParent),
+            retryIfUnsent:
+              msg.reportReplyId !== undefined
+                ? (error) => error instanceof AgentCommandNotDispatchedError
+                : this.retryUnsentAgentMessage(msg, directParent),
             retryIfNotAdmitted: (error) => !queueAck && error instanceof AgentMessageAdmissionError,
           })
         : send();
@@ -14239,6 +14355,9 @@ export class Session {
           agentId,
           accepted: true,
           ...(msg.waitForDispatch ? undefined : queueAck),
+          ...(msg.reportReplyAttemptId !== undefined
+            ? { reportReplyId: msg.reportReplyId, reportReplyAttemptId: msg.reportReplyAttemptId }
+            : {}),
           error: null,
         },
       });
@@ -14268,6 +14387,22 @@ export class Session {
     )
       return undefined;
     return msg.sourceAgentEvent;
+  }
+
+  private authenticatedAgentReport(
+    msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
+    event: ReturnType<Session["authenticatedAgentNotificationEvent"]>,
+  ) {
+    if (!msg.sourceAgentReport) return undefined;
+    if (
+      event !== "finished" ||
+      !msg.sourceAgentId ||
+      msg.waitForDispatch !== true ||
+      this.agentSenderBehavior(msg.activeTurnBehavior) !== "queue"
+    ) {
+      throw new Error("Report metadata requires an authenticated queued completion notification.");
+    }
+    return msg.sourceAgentReport;
   }
 
   private async handleWaitForFinish(

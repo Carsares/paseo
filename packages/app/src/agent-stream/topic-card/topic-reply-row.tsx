@@ -117,30 +117,53 @@ function resolveReplyAuthorAgentId(reply: TopicReplyItem): string | undefined {
   return undefined;
 }
 
-function resolveReplyQuoteMetadata(reply: TopicReplyItem): QuoteTopicSourceMetadata | undefined {
+function resolveSubagentReportQuoteMetadata(
+  reply: Extract<TopicReplyItem, { kind: "subagent_report" }>,
+  canonicalReportId?: string,
+): QuoteTopicSourceMetadata | undefined {
+  let topicKey: string | undefined;
+  if (reply.taskId) {
+    topicKey = `task:${reply.taskId}`;
+  } else if (reply.rootMessageId) {
+    topicKey = `msg:${reply.rootMessageId}`;
+  }
+  const reportId = reply.reportKind ? canonicalReportId : undefined;
+  const metadata: QuoteTopicSourceMetadata = {
+    ...(topicKey ? { topicKey } : {}),
+    ...(reply.taskId ? { taskId: reply.taskId } : {}),
+    ...(reply.rootMessageId ? { rootMessageId: reply.rootMessageId } : {}),
+    ...(reply.reportMessageId ? { sourceMessageId: reply.reportMessageId } : {}),
+    ...(reportId ? { reportId } : {}),
+  };
+  return Object.keys(metadata).length > 0 ? metadata : undefined;
+}
+
+function resolveThreadEntryQuoteMetadata(
+  reply: Extract<TopicReplyItem, { kind: "thread_entry" }>,
+  canonicalReportId?: string,
+): QuoteTopicSourceMetadata {
+  const { entry } = reply;
+  const isSubagentReport =
+    entry.origin === "subagent_report" && Boolean(entry.reportKind && entry.authorAgentId);
+  const reportId = isSubagentReport ? canonicalReportId : undefined;
+  return {
+    topicKey: entry.topicKey,
+    ...(entry.taskId ? { taskId: entry.taskId } : {}),
+    ...(entry.rootMessageId ? { rootMessageId: entry.rootMessageId } : {}),
+    sourceMessageId: entry.sourceMessageId ?? entry.entryId,
+    ...(reportId ? { reportId } : {}),
+  };
+}
+
+function resolveReplyQuoteMetadata(
+  reply: TopicReplyItem,
+  canonicalReportId?: string,
+): QuoteTopicSourceMetadata | undefined {
   if (reply.kind === "subagent_report") {
-    let topicKey: string | undefined;
-    if (reply.taskId) {
-      topicKey = `task:${reply.taskId}`;
-    } else if (reply.rootMessageId) {
-      topicKey = `msg:${reply.rootMessageId}`;
-    }
-    const metadata: QuoteTopicSourceMetadata = {
-      ...(topicKey ? { topicKey } : {}),
-      ...(reply.taskId ? { taskId: reply.taskId } : {}),
-      ...(reply.rootMessageId ? { rootMessageId: reply.rootMessageId } : {}),
-      ...(reply.reportMessageId ? { sourceMessageId: reply.reportMessageId } : {}),
-    };
-    return Object.keys(metadata).length > 0 ? metadata : undefined;
+    return resolveSubagentReportQuoteMetadata(reply, canonicalReportId);
   }
   if (reply.kind === "thread_entry") {
-    const { entry } = reply;
-    return {
-      topicKey: entry.topicKey,
-      ...(entry.taskId ? { taskId: entry.taskId } : {}),
-      ...(entry.rootMessageId ? { rootMessageId: entry.rootMessageId } : {}),
-      sourceMessageId: entry.sourceMessageId ?? entry.entryId,
-    };
+    return resolveThreadEntryQuoteMetadata(reply, canonicalReportId);
   }
   if (reply.kind === "attributed_user_message") {
     return {
@@ -202,6 +225,8 @@ export interface TopicReplyRowProps {
   agentKey?: string;
   topicKey?: string;
   reply: TopicReplyItem;
+  /** Exact canonical subagent report ID owned by the projected report directory (client-only). */
+  canonicalReportId?: string;
   imageReader?: MessageImageReader;
   showNewDivider?: boolean;
   unreadCountForDivider?: number;
@@ -266,6 +291,7 @@ function TopicReplyQuoteButton({
       ...(topicMetadata?.rootMessageId ? { rootMessageId: topicMetadata.rootMessageId } : {}),
       ...(topicMetadata?.taskId ? { taskId: topicMetadata.taskId } : {}),
       ...(topicMetadata?.sourceMessageId ? { sourceMessageId: topicMetadata.sourceMessageId } : {}),
+      ...(topicMetadata?.reportId ? { reportId: topicMetadata.reportId } : {}),
     });
   }, [clearCapture, onQuote, readSelection, sourceTitle, text, topicMetadata]);
 
@@ -575,6 +601,32 @@ const ThreadEntryActions = memo(function ThreadEntryActions({
   );
 });
 
+function ThreadEntryBody({
+  hasMarkdownBody,
+  bodyRef,
+  text,
+  isCollapsed,
+  isStreaming,
+}: {
+  hasMarkdownBody: boolean;
+  bodyRef: React.RefObject<View | null>;
+  text: string;
+  isCollapsed: boolean;
+  isStreaming?: boolean;
+}) {
+  if (!hasMarkdownBody) {
+    return <Text style={styles.bodyText}>{text}</Text>;
+  }
+  return (
+    <TopicReportBody
+      bodyRef={bodyRef}
+      text={text}
+      isCollapsed={isCollapsed}
+      isStreaming={isStreaming}
+    />
+  );
+}
+
 const ThreadEntryFooter = memo(function ThreadEntryFooter({
   entryId,
   isLong,
@@ -770,16 +822,13 @@ const ThreadEntryRow = memo(function ThreadEntryRow({
           </ThreadEntryActions>
         </View>
         <ReportHighlights points={entry.reportSummary} />
-        {hasMarkdownBody ? (
-          <TopicReportBody
-            bodyRef={bodyRef}
-            text={entry.text}
-            isCollapsed={isLong && !expanded}
-            isStreaming={isStreaming}
-          />
-        ) : (
-          <Text style={styles.bodyText}>{entry.text}</Text>
-        )}
+        <ThreadEntryBody
+          hasMarkdownBody={hasMarkdownBody}
+          bodyRef={bodyRef}
+          text={entry.text}
+          isCollapsed={isLong && !expanded}
+          isStreaming={isStreaming}
+        />
         <ThreadEntryFooter
           entryId={entry.entryId}
           isLong={isLong}
@@ -897,6 +946,7 @@ export const TopicReplyRow = memo(function TopicReplyRow({
   agentKey,
   topicKey,
   reply,
+  canonicalReportId,
   imageReader,
   showNewDivider = false,
   unreadCountForDivider = 0,
@@ -937,7 +987,10 @@ export const TopicReplyRow = memo(function TopicReplyRow({
   const handleRetry = useCallback(() => {
     onRetryReply?.(reply);
   }, [onRetryReply, reply]);
-  const quoteTopicMetadata = useMemo(() => resolveReplyQuoteMetadata(reply), [reply]);
+  const quoteTopicMetadata = useMemo(
+    () => resolveReplyQuoteMetadata(reply, canonicalReportId),
+    [canonicalReportId, reply],
+  );
 
   if (reply.kind === "subagent_report") {
     const replyDisclosureKey =

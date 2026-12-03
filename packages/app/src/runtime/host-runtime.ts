@@ -83,7 +83,13 @@ import {
   mountBrowserAutomationDaemonClientHandler,
 } from "@/desktop/browser/automation/handler";
 import { schedulesQueryBaseKey } from "@/schedules/aggregated-schedules";
-import { dispatchComposerAgentMessage, sendQueuedComposerMessageNow } from "@/composer/actions";
+import {
+  checkUncertainReportReplyOutcome,
+  dispatchComposerAgentMessage,
+  matchesUncertainQueuedReportReply,
+  sendQueuedComposerMessageNow,
+} from "@/composer/actions";
+import type { PendingReportReplyIntent } from "@/agent-stream/subagent-reports/store";
 import { createMessageSubmissionWriter } from "@/composer/submission/writer";
 import { resolveComposerAttachmentSubmitFormat } from "@/composer/attachments/submit";
 import { encodeImages } from "@/utils/encode-images";
@@ -1917,7 +1923,8 @@ export class HostRuntimeStore {
   private lastConnectionStatusByServer = new Map<string, HostRuntimeConnectionStatus>();
   private lastOnlineEpochByServer = new Map<string, number>();
   private connectionStatusStartedAtByServer = new Map<string, number>();
-  private queuedAgentDrainInFlight = new Set<string>();
+  // The value records whether receipt recovery requested another drain while the queue was busy.
+  private queuedAgentDrainInFlight = new Map<string, boolean>();
   private directorySyncByServer = new Map<string, DirectorySync>();
   private nextCancellationRequestId = 0;
   private timelineReplicaByServer = new Map<string, TimelineReplica>();
@@ -2886,7 +2893,23 @@ export class HostRuntimeStore {
     return this.queuedAgentDrainInFlight.has(`${serverId}:${agentId}`);
   }
 
+  beginQueuedAgentMessageWork(serverId: string, agentId: string): (() => void) | null {
+    const key = `${serverId}:${agentId}`;
+    if (this.queuedAgentDrainInFlight.has(key)) return null;
+    this.queuedAgentDrainInFlight.set(key, false);
+    return () => {
+      const resume = this.queuedAgentDrainInFlight.get(key);
+      this.queuedAgentDrainInFlight.delete(key);
+      if (resume) this.resumeQueueAfterTopicRecovery(serverId, agentId);
+    };
+  }
+
   resumeQueueAfterTopicRecovery(serverId: string, agentId: string): void {
+    const key = `${serverId}:${agentId}`;
+    if (this.queuedAgentDrainInFlight.has(key)) {
+      this.queuedAgentDrainInFlight.set(key, true);
+      return;
+    }
     const session = useSessionStore.getState().sessions[serverId];
     const agent = session?.agents.get(agentId) ?? session?.agentDetails.get(agentId);
     if (agent?.turn.phase === "idle" && this.getSnapshot(serverId)?.connectionStatus === "online") {
@@ -2894,9 +2917,23 @@ export class HostRuntimeStore {
     }
   }
 
+  removeConfirmedUncertainQueuedReply(intent: PendingReportReplyIntent): void {
+    const { serverId, targetAgentId } = intent;
+    let removedHead = false;
+    useSessionStore.getState().setQueuedMessages(serverId, (prev) => {
+      const entries = prev.get(targetAgentId);
+      if (!entries?.length) return prev;
+      const matches = (item: (typeof entries)[number]) =>
+        matchesUncertainQueuedReportReply(item, intent);
+      const remaining = entries.filter((item) => !matches(item));
+      if (remaining.length === entries.length) return prev;
+      removedHead = matches(entries[0]);
+      return new Map(prev).set(targetAgentId, remaining);
+    });
+    if (removedHead) this.resumeQueueAfterTopicRecovery(serverId, targetAgentId);
+  }
+
   drainQueuedAgentMessage(serverId: string, agentId: string): void {
-    const drainKey = `${serverId}:${agentId}`;
-    if (this.queuedAgentDrainInFlight.has(drainKey)) return;
     const store = useSessionStore.getState();
     const session = store.sessions[serverId];
     const queue = session?.queuedMessages.get(agentId);
@@ -2904,8 +2941,27 @@ export class HostRuntimeStore {
     if (!client || !queue?.length || session.initializingAgents.get(agentId) === true) {
       return;
     }
-    this.queuedAgentDrainInFlight.add(drainKey);
     const next = queue[0];
+    const finish = this.beginQueuedAgentMessageWork(serverId, agentId);
+    if (!finish) return;
+    if (!next.topicReply && next.reportReplyUncertainty) {
+      const uncertainIntent = next.reportReplyUncertainty;
+      if (
+        uncertainIntent.serverId !== serverId ||
+        uncertainIntent.targetAgentId !== agentId ||
+        !matchesUncertainQueuedReportReply(next, uncertainIntent)
+      ) {
+        finish();
+        return;
+      }
+      void checkUncertainReportReplyOutcome({ client, intent: uncertainIntent })
+        .then((outcome) => {
+          if (outcome === "accepted") this.removeConfirmedUncertainQueuedReply(uncertainIntent);
+          return outcome;
+        })
+        .finally(finish);
+      return;
+    }
     let recovered = false;
     void sendQueuedComposerMessageNow({
       agentId,
@@ -2915,31 +2971,52 @@ export class HostRuntimeStore {
           useSessionStore.getState().sessions[serverId]?.queuedMessages.get(queuedAgentId) ?? [],
         write: (update) => useSessionStore.getState().setQueuedMessages(serverId, update),
       },
-      submitMessage: async ({ text, attachments, topicReply }) => {
-        const supportsForgeAttachments =
-          useSessionStore.getState().sessions[serverId]?.serverInfo?.features?.forgeSearch === true;
+      submitMessage: async (
+        { text, attachments, topicReply, boundReportId, reportResolutionScope },
+        meta,
+      ) => {
+        const currentSession = useSessionStore.getState().sessions[serverId];
+        const supportsForgeAttachments = currentSession?.serverInfo?.features?.forgeSearch === true;
         if (topicReply) {
           return deliverQueuedTopicReply({
             queryClient,
             serverId,
             agentId,
             topicReply,
-            payload: { text, attachments, cwd: "" },
+            payload: {
+              text,
+              attachments,
+              cwd: "",
+              ...(boundReportId ? { boundReportId } : {}),
+              reportResolutionScope: reportResolutionScope ?? null,
+            },
             supportsTopicThreads: session.serverInfo?.features?.workspaceTopicThreads === true,
             supportsButlerV1: session.serverInfo?.features?.workspaceButlerV1 === true,
             supportsForgeAttachments,
           });
         }
-        const agent = useSessionStore.getState().sessions[serverId]?.agents.get(agentId);
+        const agent = currentSession?.agents.get(agentId);
+        const providerSnapshot = session.serverInfo?.features?.providersSnapshot
+          ? { client, serverId, cwd: agent?.cwd }
+          : undefined;
+        const isReportReply = Boolean(boundReportId || reportResolutionScope);
         await dispatchComposerAgentMessage({
           client,
           agentId,
           provider: agent?.provider,
-          ...(session.serverInfo?.features?.providersSnapshot
-            ? { providerSnapshot: { client, serverId, cwd: agent?.cwd } }
-            : {}),
+          providerSnapshot,
           text,
           attachments,
+          boundReportId,
+          // Never reconstruct report ownership from destination `(serverId, agentId)`; only honor
+          // the originating Main Control scope frozen on the queue entry at enqueue time.
+          reportResolutionScope,
+          ...(isReportReply
+            ? {
+                clientMessageId: meta.messageId,
+                onReportReplyDispatched: meta.markReportReplyDispatched,
+              }
+            : {}),
           attachmentSubmitFormat: resolveComposerAttachmentSubmitFormat({
             supportsForgeAttachments,
           }),
@@ -2965,8 +3042,8 @@ export class HostRuntimeStore {
         return result;
       })
       .finally(() => {
-        this.queuedAgentDrainInFlight.delete(drainKey);
         if (recovered) this.resumeQueueAfterTopicRecovery(serverId, agentId);
+        finish();
       });
   }
 

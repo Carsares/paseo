@@ -685,7 +685,7 @@ describe("create_agent orchestration playbooks", () => {
   });
 });
 
-test("report_to_parent validates blocker categories over MCP and saves them only on blocked reports", async () => {
+test("report_to_parent validates and persists report kinds and blocker categories", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "report-to-parent-category-"));
   const agentStorage = new AgentStorage(join(workdir, "agents"), logger);
   const workspaceRegistry = createWorkspaceRegistry(workdir);
@@ -761,37 +761,56 @@ test("report_to_parent validates blocker categories over MCP and saves them only
           },
         ],
       });
+      await expect(report({ summary: "Invalid kind", kind: "other" })).resolves.toMatchObject({
+        isError: true,
+      });
       expect(await reports.list()).toEqual([]);
 
       const cases = [
         {
           args: {
             status: "blocked",
+            kind: "proposal",
             summary: "Needs a decision",
             blockerCategory: "clarification",
           },
           status: "blocked",
-          fields: { blockerCategory: "clarification" },
+          fields: { blockerCategory: "clarification", reportKind: "confirmation" },
         },
         {
           args: { status: "blocked", summary: "Legacy blocked report" },
           status: "blocked",
-          fields: {},
+          fields: { reportKind: "confirmation" },
         },
-        { args: { summary: "Legacy completion" }, status: "completed", fields: {} },
+        {
+          args: { summary: "Legacy completion\n\nProposal: body headings do not count" },
+          status: "completed",
+          fields: { reportKind: "finding" },
+        },
+        {
+          args: { summary: "## 设计建议：复用现有队列" },
+          status: "completed",
+          fields: { reportKind: "proposal" },
+        },
+        {
+          args: { summary: "请确认是否继续" },
+          status: "completed",
+          fields: { reportKind: "confirmation" },
+        },
         {
           args: {
             status: "completed",
-            summary: "Explicit completion",
+            summary: "Confirmation: this would be a question without the explicit kind",
+            kind: "finding",
             blockerCategory: "technical",
           },
           status: "completed",
-          fields: {},
+          fields: { reportKind: "finding" },
         },
         {
           args: { summary: "Default completion", blockerCategory: "redline" },
           status: "completed",
-          fields: {},
+          fields: { reportKind: "finding" },
         },
       ] as const;
       const expected = [];
@@ -810,6 +829,7 @@ test("report_to_parent validates blocker categories over MCP and saves them only
           prompt: `Report to parent (${status}):\n\n${args.summary}`,
           event: "finished",
           parentReportStatus: status,
+          reportCreatedAt: child.createdAt.toISOString(),
           reportedAt: expect.any(String),
           ...fields,
         });

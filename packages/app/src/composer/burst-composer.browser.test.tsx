@@ -14,9 +14,20 @@ import { KeyboardShiftProvider } from "@/keyboard/shift";
 import { CommandCenterProvider } from "@/command-center/provider";
 import { APP_SETTINGS_QUERY_KEY, DEFAULT_CLIENT_SETTINGS } from "@/hooks/use-settings/storage";
 import { createMessageSubmissionWriter } from "./submission/writer";
-import { dispatchComposerAgentMessage, type ComposerSendClient } from "./actions";
+import {
+  dispatchComposerAgentMessage,
+  queueComposerMessage,
+  type ComposerSendClient,
+} from "./actions";
 import type { MessagePayload, ResolveBurstTopicDelivery } from "./types";
+import { createQuoteAttachment } from "@/attachments/quote";
 import type { AttachmentMetadata, UserComposerAttachment } from "@/attachments/types";
+import {
+  buildCanonicalSubagentReportId,
+  buildSubagentReportScopeKey,
+  useSubagentReportsController,
+  useSubagentReportsStore,
+} from "@/agent-stream/subagent-reports";
 import { __setAttachmentStoreForTests } from "@/attachments/store";
 import { prepareTopicComposerSubmission, resolveCompactTopicDelivery } from "@/panels/agent-panel";
 import { resolveQuotedTopicRoutingTarget } from "./actions";
@@ -71,6 +82,8 @@ const serverId = "burst-browser-host";
 
 interface ComposerTestOptions {
   mainControlRoute?: MainControlRouteScope;
+  workspaceId?: string;
+  useDirectSubmit?: boolean;
   settings?: Partial<typeof DEFAULT_CLIENT_SETTINGS>;
   draftKey?: string;
   resolveBurstTopicDelivery?: ResolveBurstTopicDelivery;
@@ -109,7 +122,7 @@ function DraftComposer({
       agentId={agentId}
       isPaneFocused
       cwd="/test"
-      workspaceId={options.mainControlRoute ? "work" : undefined}
+      workspaceId={options.workspaceId ?? (options.mainControlRoute ? "work" : undefined)}
       mainControlRoute={options.mainControlRoute}
       textSource={draft.textSource}
       textReplacement={draft.textReplacement}
@@ -122,7 +135,7 @@ function DraftComposer({
       isCompactLayout={compact}
       topicDraftKey={options.draftKey}
       resolveBurstTopicDelivery={options.resolveBurstTopicDelivery}
-      onSubmitMessage={options.onSubmit ?? onSubmitMessage}
+      onSubmitMessage={options.useDirectSubmit ? undefined : (options.onSubmit ?? onSubmitMessage)}
       allowSideChat={Boolean(options.onSide)}
       onClientSlashCommand={options.onSide}
     />
@@ -1038,8 +1051,17 @@ it.each(["@build review this", ...buildColonPrompts])(
 it.each(buildColonPrompts)("sends %s to the specialist without attachments", async (text) => {
   const agentId = `no-attachment-route-controller-${text}`;
   const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
-  const direct = vi.fn<DaemonClient["sendAgentMessage"]>().mockResolvedValue({});
-  Object.assign(client, { sendAgentMessage: direct });
+  const direct = vi.fn<DaemonClient["sendAgentMessage"]>(async (_agentId, _text, options) => {
+    const opts = options as { reportReplyId?: string; reportReplyAttemptId?: string } | undefined;
+    return {
+      ...(opts?.reportReplyId ? { reportReplyId: opts.reportReplyId } : {}),
+      ...(opts?.reportReplyAttemptId ? { reportReplyAttemptId: opts.reportReplyAttemptId } : {}),
+    } as Awaited<ReturnType<DaemonClient["sendAgentMessage"]>>;
+  });
+  Object.assign(client, {
+    sendAgentMessage: direct,
+    supportsAgentReportReplyReceipt: () => true,
+  });
   attachRuntimeClient(client);
   sendAgentMessage.mockResolvedValue({});
   const view = mount(agentId, false, { mainControlRoute: buildRoute });
@@ -1212,4 +1234,632 @@ it("keeps ranked suggestions in order, dismisses that version, and stays quiet f
   await waitFor(() => expect(recommend).toHaveBeenCalledTimes(2));
   expect(view.queryByTestId("main-control-route-recommendations")).toBeNull();
   expect(direct).not.toHaveBeenCalled();
+});
+
+it("freezes originating Main Control reportResolutionScope when routing a quoted report to a specialist queue across auto-drain, edit/re-queue, manual send-now, and legacy queue entries", async () => {
+  useSubagentReportsStore.getState().resetAll();
+  await useSubagentReportsStore.getState().waitForPersistence();
+
+  const mainAgentId = "main-control-frozen-scope";
+  const workspaceId = "work";
+  const mainScope = { serverId, workspaceId, mainAgentId };
+  const specialistScope = { serverId, workspaceId, mainAgentId: buildSpecialist.id };
+  const mainScopeKey = buildSubagentReportScopeKey(mainScope);
+  const specialistScopeKey = buildSubagentReportScopeKey(specialistScope);
+
+  const reportA = "stream:msg-routed-a";
+  const reportB = "stream:msg-routed-b";
+  const reportLegacy = "stream:msg-routed-legacy";
+
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const direct = vi.fn<DaemonClient["sendAgentMessage"]>(async (_agentId, _text, options) => {
+    const opts = options as { reportReplyId?: string; reportReplyAttemptId?: string } | undefined;
+    return {
+      ...(opts?.reportReplyId ? { reportReplyId: opts.reportReplyId } : {}),
+      ...(opts?.reportReplyAttemptId ? { reportReplyAttemptId: opts.reportReplyAttemptId } : {}),
+    } as Awaited<ReturnType<DaemonClient["sendAgentMessage"]>>;
+  });
+  Object.assign(client, {
+    sendAgentMessage: direct,
+    supportsAgentReportReplyReceipt: () => true,
+  });
+  attachRuntimeClient(client);
+  const sessionStore = useSessionStore.getState();
+  sessionStore.initializeSession(serverId, client);
+  sessionStore.beginAgentMessageSubmission(
+    serverId,
+    buildSpecialist.id,
+    createUserMessage({
+      clientMessageId: "specialist-busy-turn",
+      text: "Specialist busy",
+      timestamp: new Date(),
+    }),
+  );
+
+  // 1. Enqueue reportA from real Main Control UI onto specialist queue -> real auto-drain resolves ONLY Main Control scope.
+  const mainDraftKey = buildDraftStoreKey({ serverId, agentId: mainAgentId });
+  const mainView = mount(mainAgentId, false, {
+    mainControlRoute: buildRoute,
+    workspaceId,
+    useDirectSubmit: true,
+    settings: { burstDraftEnabled: true, sendBehavior: "queue", sendShortcut: "mod-enter" },
+  });
+  await waitFor(() => expect(mainView.editor().disabled).toBe(false));
+
+  const quoteA = createQuoteAttachment({
+    id: "quote-routed-a",
+    text: "Confirm migration A",
+    reportId: reportA,
+  });
+  setAttachments(mainDraftKey, [quoteA]);
+  type(mainView.editor(), "@build verify migration A");
+  fireEvent.click(mainView.getByTestId("burst-browser-send"));
+
+  await waitFor(() => expect(mainView.editor().value).toBe(""));
+  const queuedAfterA = useSessionStore
+    .getState()
+    .sessions[serverId]?.queuedMessages.get(buildSpecialist.id);
+  expect(queuedAfterA).toHaveLength(1);
+  expect(queuedAfterA?.[0]?.reportResolutionScope).toEqual(mainScope);
+  expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[mainScopeKey]).toBeUndefined();
+  expect(
+    useSubagentReportsStore.getState().resolvedReportIdsByScope[specialistScopeKey],
+  ).toBeUndefined();
+
+  // Real HostRuntimeStore.drainQueuedAgentMessage delivers to buildSpecialist.id and clears ONLY Main Control scope.
+  getHostRuntimeStore().drainQueuedAgentMessage(serverId, buildSpecialist.id);
+  await waitFor(() => expect(direct).toHaveBeenCalledTimes(1));
+  const [drainedDest, drainedText, drainedOpts] = direct.mock.calls[0]!;
+  expect(drainedDest).toBe(buildSpecialist.id);
+  expect(drainedText).not.toContain("reportId");
+  expect(drainedText).not.toContain(reportA);
+  expect(JSON.stringify(drainedOpts)).not.toContain("reportResolutionScope");
+  expect(JSON.stringify(drainedOpts)).not.toContain("boundReportId");
+  expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[mainScopeKey]).toEqual({
+    [reportA]: true,
+  });
+  expect(
+    useSubagentReportsStore.getState().resolvedReportIdsByScope[specialistScopeKey],
+  ).toBeUndefined();
+
+  // 2. Enqueue reportB from Main Control onto specialist queue, then edit + re-queue + manual "Send Now" inside specialist panel.
+  const quoteB = createQuoteAttachment({
+    id: "quote-routed-b",
+    text: "Confirm migration B",
+    reportId: reportB,
+  });
+  setAttachments(mainDraftKey, [quoteB]);
+  type(mainView.editor(), "@build verify migration B");
+  fireEvent.click(mainView.getByTestId("burst-browser-send"));
+  await waitFor(() =>
+    expect(
+      useSessionStore.getState().sessions[serverId]?.queuedMessages.get(buildSpecialist.id),
+    ).toHaveLength(1),
+  );
+  mainView.unmount();
+
+  const specialistView = mount(buildSpecialist.id, false, {
+    workspaceId,
+    useDirectSubmit: true,
+    settings: { burstDraftEnabled: false, sendBehavior: "queue", sendShortcut: "enter" },
+  });
+  await waitFor(() => expect(specialistView.editor().disabled).toBe(false));
+
+  // Edit the queued entry inside the specialist composer and re-queue it: frozen Main Control scope MUST survive!
+  fireEvent.click(specialistView.getByRole("button", { name: "Edit queued message" }));
+  await waitFor(() => expect(specialistView.editor().value).toBe("@build verify migration B"));
+  type(specialistView.editor(), "@build verify migration B revised");
+  fireEvent.click(specialistView.getByTestId("burst-browser-send"));
+
+  await waitFor(() => expect(specialistView.editor().value).toBe(""));
+  const reQueuedB = useSessionStore
+    .getState()
+    .sessions[serverId]?.queuedMessages.get(buildSpecialist.id);
+  expect(reQueuedB).toHaveLength(1);
+  expect(reQueuedB?.[0]?.text).toBe("@build verify migration B revised");
+  expect(reQueuedB?.[0]?.reportResolutionScope).toEqual(mainScope);
+
+  // Manual "Send queued message now" inside specialist panel resolves ONLY Main Control scope, NOT specialist scope.
+  fireEvent.click(specialistView.getByRole("button", { name: "Send queued message now" }));
+  await waitFor(() => expect(direct).toHaveBeenCalledTimes(2));
+  expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[mainScopeKey]).toEqual({
+    [reportA]: true,
+    [reportB]: true,
+  });
+  expect(
+    useSubagentReportsStore.getState().resolvedReportIdsByScope[specialistScopeKey],
+  ).toBeUndefined();
+
+  // 3. Legacy queue entry lacking reportResolutionScope sends normally via auto-drain and manual send-now
+  //    without reconstructing ownership from destination specialist scope.
+  const quoteLegacy = createQuoteAttachment({
+    id: "quote-routed-legacy",
+    text: "Confirm legacy",
+    reportId: reportLegacy,
+  });
+  queueComposerMessage({
+    agentId: buildSpecialist.id,
+    text: "Legacy auto-drain",
+    attachments: [quoteLegacy],
+    queue: {
+      read: (id) => useSessionStore.getState().sessions[serverId]?.queuedMessages.get(id) ?? [],
+      write: (update) => useSessionStore.getState().setQueuedMessages(serverId, update),
+    },
+  });
+  getHostRuntimeStore().drainQueuedAgentMessage(serverId, buildSpecialist.id);
+  await waitFor(() => expect(direct).toHaveBeenCalledTimes(3));
+
+  queueComposerMessage({
+    agentId: buildSpecialist.id,
+    text: "Legacy manual send",
+    attachments: [quoteLegacy],
+    queue: {
+      read: (id) => useSessionStore.getState().sessions[serverId]?.queuedMessages.get(id) ?? [],
+      write: (update) => useSessionStore.getState().setQueuedMessages(serverId, update),
+    },
+  });
+  await waitFor(() =>
+    expect(specialistView.getByRole("button", { name: "Send queued message now" })).toBeTruthy(),
+  );
+  fireEvent.click(specialistView.getByRole("button", { name: "Send queued message now" }));
+  await waitFor(() => expect(direct).toHaveBeenCalledTimes(4));
+
+  expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[mainScopeKey]).toEqual({
+    [reportA]: true,
+    [reportB]: true,
+  });
+  expect(
+    useSubagentReportsStore.getState().resolvedReportIdsByScope[specialistScopeKey],
+  ).toBeUndefined();
+
+  useSubagentReportsStore.getState().resetAll();
+  await useSubagentReportsStore.getState().waitForPersistence();
+});
+
+it("drops the report binding when a recalled merged queue message is replaced with ordinary text", async () => {
+  const mainAgentId = "main-control-merged-recall";
+  const workspaceId = "work";
+  const scopeKey = buildSubagentReportScopeKey({ serverId, workspaceId, mainAgentId });
+  const resolved = () => useSubagentReportsStore.getState().resolvedReportIdsByScope[scopeKey];
+  const reportId = "stream:msg-merged-recall";
+
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const direct = vi.fn<DaemonClient["sendAgentMessage"]>(async (_agentId, _text, options) => {
+    const opts = options as { reportReplyId?: string; reportReplyAttemptId?: string } | undefined;
+    return {
+      ...(opts?.reportReplyId ? { reportReplyId: opts.reportReplyId } : {}),
+      ...(opts?.reportReplyAttemptId ? { reportReplyAttemptId: opts.reportReplyAttemptId } : {}),
+    } as Awaited<ReturnType<DaemonClient["sendAgentMessage"]>>;
+  });
+  Object.assign(client, {
+    sendAgentMessage: direct,
+    supportsAgentReportReplyReceipt: () => true,
+  });
+  attachRuntimeClient(client);
+  const sessionStore = useSessionStore.getState();
+  sessionStore.initializeSession(serverId, client);
+  sessionStore.beginAgentMessageSubmission(
+    serverId,
+    buildSpecialist.id,
+    createUserMessage({ clientMessageId: "busy", text: "Busy", timestamp: new Date() }),
+  );
+  const queue = () =>
+    useSessionStore.getState().sessions[serverId]?.queuedMessages.get(buildSpecialist.id);
+  const quote = createQuoteAttachment({
+    id: "quote-merged-recall",
+    text: "Confirm the migration",
+    reportId,
+  });
+  const mainDraftKey = buildDraftStoreKey({ serverId, agentId: mainAgentId });
+  const mainView = mount(mainAgentId, false, {
+    mainControlRoute: buildRoute,
+    workspaceId,
+    useDirectSubmit: true,
+    settings: { burstDraftEnabled: true, sendBehavior: "queue", sendShortcut: "mod-enter" },
+  });
+  await waitFor(() => expect(mainView.editor().disabled).toBe(false));
+  setAttachments(mainDraftKey, [quote]);
+  type(mainView.editor(), "@build approve the migration");
+  enter(mainView.editor());
+  await waitFor(() =>
+    expect(mainView.getByTestId("composer-burst-count").textContent).toContain("1"),
+  );
+  type(mainView.editor(), "@build also check logs");
+  fireEvent.click(mainView.getByTestId("burst-browser-send"));
+  await waitFor(() => expect(queue()).toHaveLength(1));
+  const merged = queue()?.[0];
+  expect(merged?.text).toContain("Part 2:");
+  expect(merged?.attachments).toEqual([]);
+  expect(merged?.boundReportId).toBeDefined();
+  expect(resolved()).toBeUndefined();
+  mainView.unmount();
+
+  const specialist = mount(buildSpecialist.id, false, {
+    workspaceId,
+    useDirectSubmit: true,
+    settings: { burstDraftEnabled: false, sendBehavior: "queue", sendShortcut: "enter" },
+  });
+  await waitFor(() => expect(specialist.editor().disabled).toBe(false));
+  fireEvent.click(specialist.getByRole("button", { name: "Edit queued message" }));
+  await waitFor(() => expect(specialist.editor().value).toBe(merged?.text));
+  type(specialist.editor(), "Ordinary status update");
+  fireEvent.click(specialist.getByTestId("burst-browser-send"));
+  await waitFor(() => expect(queue()?.[0]?.text).toBe("Ordinary status update"));
+  expect(queue()?.[0]?.boundReportId).toBeUndefined();
+  expect(queue()?.[0]?.reportResolutionScope).toBeUndefined();
+  fireEvent.click(specialist.getByRole("button", { name: "Send queued message now" }));
+  await waitFor(() => expect(direct).toHaveBeenCalledTimes(1));
+  expect(direct.mock.calls[0]?.[1]).toBe("Ordinary status update");
+  expect(resolved()).toBeUndefined();
+  specialist.unmount();
+
+  const replyView = mount(mainAgentId, false, {
+    workspaceId,
+    useDirectSubmit: true,
+    settings: { burstDraftEnabled: false, sendBehavior: "steer", sendShortcut: "enter" },
+  });
+  await waitFor(() => expect(replyView.editor().disabled).toBe(false));
+  setAttachments(mainDraftKey, [quote]);
+  type(replyView.editor(), "I approve the migration");
+  direct.mockRejectedValueOnce(new Error("Temporary send failure"));
+  const sendReply = () => fireEvent.click(replyView.getByTestId("burst-browser-send"));
+  sendReply();
+  await waitFor(() => expect(replyView.getByText("Temporary send failure")).toBeTruthy());
+  expect(resolved()).toBeUndefined();
+  expect(replyView.editor().value).toBe("I approve the migration");
+  sendReply();
+  await waitFor(() => expect(resolved()).toEqual({ [reportId]: true }));
+  expect(direct.mock.calls[2]?.[1]).toContain("> Confirm the migration");
+});
+
+it("blocks recall of an unconfirmed report reply and advances the idle queue on its late receipt", async () => {
+  const mainAgentId = "main-control-late-report-receipt";
+  const workspaceId = "work-late-receipt";
+  const scope = { serverId, workspaceId, mainAgentId };
+  const scopeKey = buildSubagentReportScopeKey(scope);
+  const reportId = "report:corr-late-receipt";
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const send = vi
+    .spyOn(client, "sendAgentMessage")
+    .mockRejectedValueOnce(new Error("Response lost"))
+    .mockImplementation(async (_agentId, _text, options) => ({
+      reportReplyId: options?.reportReplyId,
+      reportReplyAttemptId: options?.reportReplyAttemptId,
+    }));
+  const outcome = vi
+    .spyOn(client, "getAgentReportReplyOutcome")
+    .mockResolvedValueOnce("unknown") // Idle drain
+    .mockResolvedValueOnce("unknown") // Manual retry
+    .mockResolvedValueOnce("unknown") // First page check
+    .mockResolvedValue("accepted");
+  vi.spyOn(client, "supportsAgentReportReplyReceipt").mockReturnValue(true);
+  attachRuntimeClient(client);
+  const session = useSessionStore.getState();
+  session.initializeSession(serverId, client);
+  session.updateSessionServerInfo(serverId, {
+    serverId,
+    hostname: null,
+    version: "0.17.4",
+    features: { subagentReportKinds: true },
+  });
+  session.setAgents(
+    serverId,
+    new Map([
+      [
+        mainAgentId,
+        normalizeAgentSnapshot(
+          {
+            id: mainAgentId,
+            workspaceId,
+            provider: "codex",
+            cwd: "/test",
+            createdAt: "2026-12-03T00:00:00.000Z",
+            updatedAt: "2026-12-03T00:00:00.000Z",
+            lastUserMessageAt: null,
+            status: "idle",
+            model: null,
+            capabilities: {
+              supportsStreaming: true,
+              supportsSessionPersistence: true,
+              supportsDynamicModes: true,
+              supportsMcpServers: true,
+              supportsReasoningStream: true,
+              supportsToolInvocations: true,
+            },
+            currentModeId: null,
+            availableModes: [],
+            pendingPermissions: [],
+            persistence: null,
+            title: null,
+            labels: {},
+          },
+          serverId,
+        ),
+      ],
+    ]),
+  );
+  const queue = {
+    read: (id: string) =>
+      useSessionStore.getState().sessions[serverId]?.queuedMessages.get(id) ?? [],
+    write: (update: Parameters<typeof session.setQueuedMessages>[1]) =>
+      session.setQueuedMessages(serverId, update),
+  };
+  const { queued: reply } = queueComposerMessage({
+    agentId: mainAgentId,
+    text: "Approved",
+    attachments: [
+      createQuoteAttachment({ id: "quote-late-receipt", text: "Confirm rollout", reportId }),
+    ],
+    reportResolutionScope: scope,
+    queue,
+  });
+  const view = mount(mainAgentId, false, { workspaceId, useDirectSubmit: true });
+  const sendNow = () => view.getAllByRole("button", { name: "Send queued message now" })[0]!;
+  await waitFor(() => expect(view.editor().disabled).toBe(false));
+  fireEvent.click(sendNow());
+  await waitFor(() => expect(view.getByText("Response lost")).toBeTruthy());
+  const original = queue.read(mainAgentId)[0]!;
+  expect(original.reportReplyUncertainty).toEqual({
+    ...scope,
+    targetAgentId: mainAgentId,
+    clientMessageId: reply!.id,
+    reportId,
+    attemptId: expect.any(String),
+  });
+  const expectedQuery = [
+    mainAgentId,
+    reply!.id,
+    reportId,
+    original.reportReplyUncertainty!.attemptId,
+  ];
+
+  fireEvent.click(view.getByRole("button", { name: "Edit queued message" }));
+  expect(view.getByTestId("composer-error").textContent).toBe(
+    "Send not confirmed. Use Send now to check this reply.",
+  );
+  expect(view.editor().value).toBe("");
+  await userEvent.click(view.editor());
+  await userEvent.keyboard("{Alt>}{ArrowUp}{/Alt}");
+  expect(view.editor().value).toBe("");
+  expect(queue.read(mainAgentId)).toEqual([original]);
+
+  const queueOrdinary = (text: string) =>
+    act(() => {
+      queueComposerMessage({ agentId: mainAgentId, text, attachments: [], queue });
+    });
+  queueOrdinary("Editable ordinary message");
+  await userEvent.keyboard("{Alt>}{ArrowUp}{/Alt}");
+  expect(view.editor().value).toBe("Editable ordinary message");
+  expect(queue.read(mainAgentId)).toEqual([original]);
+  type(view.editor(), "");
+  queueOrdinary("Next queued message");
+
+  const runtime = getHostRuntimeStore();
+  runtime.drainQueuedAgentMessage(serverId, mainAgentId);
+  await waitFor(() =>
+    expect(runtime.isDrainingQueuedAgentMessage(serverId, mainAgentId)).toBe(false),
+  );
+  fireEvent.click(sendNow());
+  await waitFor(() =>
+    expect(view.getByText("Send not confirmed. Try checking again.")).toBeTruthy(),
+  );
+  expect(outcome.mock.calls).toEqual([expectedQuery, expectedQuery]);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(queue.read(mainAgentId)[0]).toBe(original);
+
+  await dispatchComposerAgentMessage({
+    client,
+    agentId: "other-report-recipient",
+    text: "Confirmed in another reply",
+    attachments: original.attachments,
+    reportResolutionScope: scope,
+    encodeImages: async () => [],
+    submission: createMessageSubmissionWriter(serverId),
+  });
+  expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[scopeKey]).toEqual({
+    [reportId]: true,
+  });
+  expect(useSubagentReportsStore.getState().pendingReportRepliesByScope[scopeKey]).toEqual([
+    original.reportReplyUncertainty,
+  ]);
+
+  function ReportsProbe() {
+    useSubagentReportsController({
+      enabled: true,
+      serverId,
+      workspaceId,
+      mainAgentId,
+      workspaceHasTopic: false,
+      isPaneFocused: true,
+      items: [],
+      panelWidth: 1280,
+      contentMaxWidth: 820,
+      outlineInset: 0,
+      onJumpToReport: () => {},
+    });
+    return null;
+  }
+  const probe = render(
+    <QueryClientProvider client={view.queryClient}>
+      <ReportsProbe />
+    </QueryClientProvider>,
+  );
+  await waitFor(() => expect(queue.read(mainAgentId)).toEqual([]));
+  expect(view.queryByText("Send not confirmed. Try checking again.")).toBeNull();
+  expect(outcome.mock.calls).toEqual([expectedQuery, expectedQuery, expectedQuery, expectedQuery]);
+  expect(send.mock.calls.map(([, text]) => text)).toEqual([
+    expect.stringContaining("Approved"),
+    expect.stringContaining("Confirmed in another reply"),
+    "Next queued message",
+  ]);
+  expect(useSubagentReportsStore.getState().pendingReportRepliesByScope[scopeKey]).toBeUndefined();
+  expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[scopeKey]).toEqual({
+    [reportId]: true,
+  });
+  probe.unmount();
+  useSubagentReportsStore.getState().resetAll();
+  await useSubagentReportsStore.getState().waitForPersistence();
+});
+
+it("P1 #2/#4 (real Composer UI + old Host & storage failure): keeps old Host sends ordinary without clearing warning or polling, blocks wire send on storage failure, and resolves only on matching echo", async () => {
+  useSubagentReportsStore.getState().resetAll();
+  await useSubagentReportsStore.getState().waitForPersistence();
+
+  const mainAgentId = "main-control-old-daemon-unknown";
+  const workspaceId = "work-old";
+  const scopeKey = buildSubagentReportScopeKey({ serverId, workspaceId, mainAgentId });
+  const corrId = JSON.stringify([serverId, "sub-1", "corr-old-daemon"]);
+  const reportId = buildCanonicalSubagentReportId({ reportCorrelationId: corrId })!;
+
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  let hostSupportsReceipt = false;
+  const sendMock = vi.fn<DaemonClient["sendAgentMessage"]>(async (_agentId, _text, options) => {
+    const opts = options as { reportReplyId?: string; reportReplyAttemptId?: string } | undefined;
+    if (hostSupportsReceipt && opts?.reportReplyId && opts?.reportReplyAttemptId) {
+      return {
+        reportReplyId: opts.reportReplyId,
+        reportReplyAttemptId: opts.reportReplyAttemptId,
+      } as Awaited<ReturnType<DaemonClient["sendAgentMessage"]>>;
+    }
+    return {};
+  });
+  const outcomeMock = vi.fn<() => Promise<"accepted" | "unknown" | "absent">>(
+    async () => "unknown",
+  );
+  Object.assign(client, {
+    sendAgentMessage: sendMock,
+    supportsAgentReportReplyReceipt: () => hostSupportsReceipt,
+    getAgentReportReplyOutcome: outcomeMock,
+  });
+  attachRuntimeClient(client);
+  const sessionStore = useSessionStore.getState();
+  sessionStore.initializeSession(serverId, client);
+  const existingSession = useSessionStore.getState().sessions[serverId]!;
+  useSessionStore.setState({
+    sessions: {
+      ...useSessionStore.getState().sessions,
+      [serverId]: {
+        ...existingSession,
+        serverInfo: {
+          serverId,
+          hostname: null,
+          version: "0.17.4",
+          ...existingSession.serverInfo,
+          features: {
+            ...existingSession.serverInfo?.features,
+            subagentReportKinds: true,
+          },
+        },
+      },
+    },
+  });
+
+  const mainDraftKey = buildDraftStoreKey({ serverId, agentId: mainAgentId });
+  const quote = createQuoteAttachment({
+    id: "q-old-daemon",
+    text: "Confirm schema update",
+    reportId,
+  });
+
+  // 1. Old Host (supportsAgentReportReplyReceipt === false): ordinary send succeeds, does NOT clear warning,
+  //    does NOT persist pending intent, and recovery does NOT poll old Host.
+  const view = mount(mainAgentId, false, {
+    workspaceId,
+    useDirectSubmit: true,
+    settings: { burstDraftEnabled: false, sendBehavior: "steer", sendShortcut: "enter" },
+  });
+  await waitFor(() => expect(view.editor().disabled).toBe(false));
+
+  setAttachments(mainDraftKey, [quote]);
+  type(view.editor(), "Approved on old daemon");
+  fireEvent.click(view.getByTestId("burst-browser-send"));
+
+  await waitFor(() => expect(sendMock).toHaveBeenCalledTimes(1));
+  expect(sendMock.mock.calls[0]?.[2]).not.toHaveProperty("reportReplyId");
+  expect(sendMock.mock.calls[0]?.[2]).not.toHaveProperty("reportReplyAttemptId");
+  await useSubagentReportsStore.getState().waitForPersistence();
+  expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[scopeKey]).toBeUndefined();
+  expect(useSubagentReportsStore.getState().pendingReportRepliesByScope[scopeKey]).toBeUndefined();
+  view.unmount();
+
+  function OldHostReportsProbe() {
+    const controller = useSubagentReportsController({
+      enabled: true,
+      serverId,
+      workspaceId,
+      mainAgentId,
+      workspaceHasTopic: false,
+      isPaneFocused: true,
+      items: [],
+      panelWidth: 1280,
+      contentMaxWidth: 820,
+      outlineInset: 0,
+      onJumpToReport: () => {},
+    });
+    return <div data-testid="probe-enabled">{String(controller.enabled)}</div>;
+  }
+
+  // Even if a persisted pending intent exists from before, an old Host skips recovery with 0 queries.
+  useSubagentReportsStore.getState().recordPendingReportReply({
+    serverId,
+    workspaceId,
+    mainAgentId,
+    targetAgentId: mainAgentId,
+    clientMessageId: "cmsg-old-skip",
+    reportId,
+    attemptId: "attempt-old-skip",
+  });
+  await useSubagentReportsStore.getState().waitForPersistence();
+  const probe = render(
+    <QueryClientProvider
+      client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+    >
+      <OldHostReportsProbe />
+    </QueryClientProvider>,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  expect(outcomeMock).not.toHaveBeenCalled();
+  probe.unmount();
+
+  // 2. P1 #4 (supported Host + storage write failure): blocks sendAgentMessage (0 wire sends) and surfaces error in composer UI.
+  hostSupportsReceipt = true;
+  useSubagentReportsStore.getState().resetAll();
+  await useSubagentReportsStore.getState().waitForPersistence();
+  const storageErrorSpy = vi
+    .spyOn(useSubagentReportsStore.getState(), "persistPendingReportReply")
+    .mockRejectedValueOnce(new Error("Disk quota exceeded"));
+
+  const retryView = mount(mainAgentId, false, {
+    workspaceId,
+    useDirectSubmit: true,
+    settings: { burstDraftEnabled: false, sendBehavior: "steer", sendShortcut: "enter" },
+  });
+  await waitFor(() => expect(retryView.editor().disabled).toBe(false));
+  setAttachments(mainDraftKey, [quote]);
+  type(retryView.editor(), "Approved on new daemon");
+  fireEvent.click(retryView.getByTestId("burst-browser-send"));
+
+  await waitFor(() => expect(retryView.getByText("Disk quota exceeded")).toBeTruthy());
+  storageErrorSpy.mockRestore();
+  expect(sendMock).toHaveBeenCalledTimes(1); // zero wire sends on persistence failure!
+  expect(retryView.editor().value).toBe("Approved on new daemon");
+  expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[scopeKey]).toBeUndefined();
+
+  // 3. Supported Host retry succeeds with echoed reportReplyId + reportReplyAttemptId -> clears warning cleanly.
+  fireEvent.click(retryView.getByTestId("burst-browser-send"));
+  await waitFor(() =>
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[scopeKey]).toEqual({
+      [reportId]: true,
+    }),
+  );
+  expect(sendMock).toHaveBeenCalledTimes(2);
+  expect(sendMock.mock.calls[1]?.[2]).toMatchObject({
+    reportReplyId: reportId,
+    reportReplyAttemptId: expect.any(String),
+  });
+  expect(useSubagentReportsStore.getState().pendingReportRepliesByScope[scopeKey]).toBeUndefined();
+
+  retryView.unmount();
+  useSubagentReportsStore.getState().resetAll();
+  await useSubagentReportsStore.getState().waitForPersistence();
 });

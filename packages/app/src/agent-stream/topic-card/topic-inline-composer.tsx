@@ -61,6 +61,7 @@ import {
   resolveTopicReplyRoute,
   type TopicBurstRecipient,
 } from "./submit-topic-reply";
+import { createInlinedReportReplyBinding } from "../subagent-reports/model";
 
 const mutedIconMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 const ThemedReplyIcon = withUnistyles(MessageSquareReply, mutedIconMapping);
@@ -136,6 +137,7 @@ export interface TopicInlineComposerProps {
     attachments?: UserComposerAttachment[],
     expectedBurstRecipient?: TopicBurstRecipient,
     burstQuotesInlined?: boolean,
+    boundReportId?: string,
   ) => Promise<boolean> | boolean;
   onActivateCompactReply: (routeMode: TopicReplyRouteMode) => void;
 }
@@ -643,11 +645,12 @@ function TopicInlineComposerEditor({
         })
       : undefined;
     if (recipient === null) return rejectChangedRecipient();
-    const payload = buildInlineTopicReplyPayload(
-      segments,
-      { text: body, attachments: current.attachments },
-      { recipient, supportsTopicThreads, supportsForgeAttachments },
-    );
+    const tailInput = { text: body, attachments: current.attachments };
+    const payload = buildInlineTopicReplyPayload(segments, tailInput, {
+      recipient,
+      supportsTopicThreads,
+      supportsForgeAttachments,
+    });
     if (!payload.count) return;
     const effectiveMode =
       recipient?.kind === "main" ? "main" : resolveTopicReplyRoute({ routeMode }, body);
@@ -690,6 +693,7 @@ function TopicInlineComposerEditor({
         effectiveMode,
         clientMessageId,
         recipient,
+        payload.boundReportId,
       );
       if (!succeeded) return reportSendFailure();
       finishTopicSubmission(tailKey, clientMessageId, intent);
@@ -1016,17 +1020,29 @@ function submitInlineReply(
   routeMode: TopicReplyRouteMode,
   clientMessageId: string,
   recipient: TopicBurstRecipient | undefined,
+  boundReportId?: string,
 ) {
-  return recipient
-    ? submit(
-        payload.text,
-        routeMode,
-        clientMessageId,
-        payload.attachments,
-        recipient,
-        payload.count > 1,
-      )
-    : submit(payload.text, routeMode, clientMessageId, payload.attachments);
+  if (recipient) {
+    return boundReportId
+      ? submit(
+          payload.text,
+          routeMode,
+          clientMessageId,
+          payload.attachments,
+          recipient,
+          payload.count > 1,
+          boundReportId,
+        )
+      : submit(
+          payload.text,
+          routeMode,
+          clientMessageId,
+          payload.attachments,
+          recipient,
+          payload.count > 1,
+        );
+  }
+  return submit(payload.text, routeMode, clientMessageId, payload.attachments);
 }
 
 function buildInlineTopicReplyPayload(
@@ -1041,13 +1057,20 @@ function buildInlineTopicReplyPayload(
     supportsTopicThreads: boolean;
     supportsForgeAttachments: boolean;
   },
-) {
+): BurstInput<UserComposerAttachment> & { count: number; boundReportId?: string } {
   if (!recipient) return { ...tail, count: Number(Boolean(tail.text || tail.attachments.length)) };
-  return buildComposerBurstPayload(segments, tail, {
+  const payload = buildComposerBurstPayload(segments, tail, {
     format: resolveComposerAttachmentSubmitFormat({ supportsForgeAttachments }),
     quoteFormat: "blockquote",
     profile: recipient.kind === "main" && supportsTopicThreads ? "topic-thread" : undefined,
   });
+  return {
+    ...payload,
+    boundReportId:
+      payload.count > 1
+        ? createInlinedReportReplyBinding(payload.text, [...segments, tail])
+        : undefined,
+  };
 }
 
 function resolveInlineBurstSubmissionRecipient({

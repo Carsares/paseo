@@ -1,0 +1,1033 @@
+import type { AgentReportKind } from "@getpaseo/protocol/agent-message";
+import type { TopicThreadEntry } from "@getpaseo/protocol/messages";
+import { CHAT_COLUMN_BASE_GUTTER } from "@/chat-rail/gutters";
+import { getStreamItemMessageId, type StreamItem } from "@/types/stream";
+import { getAgentMessage } from "../agent-interactions";
+import { extractSubagentPreviewText, resolveSourceDisplayTitle } from "../reply-quote";
+
+export type SubagentReportSortMode = "lastActive" | "created";
+
+export const SUBAGENT_REPORT_PAGE_SIZE = 7;
+export const SUBAGENT_REPORT_KIND_ORDER: readonly AgentReportKind[] = [
+  "confirmation",
+  "proposal",
+  "finding",
+];
+
+/**
+ * Rail width + margins keep `railEnd = 12 + 200 + 12 = 224px`.
+ * With `contentMaxWidth = 820px`, symmetrical centering requires `2 * 224 + 820 = 1268px`,
+ * so both 1280px and 1440px viewports dock the rail with 0px shift and 0px column compression.
+ */
+export const SUBAGENT_REPORT_RAIL_WIDTH = 200;
+export const SUBAGENT_REPORT_RAIL_GAP = 12;
+export const SUBAGENT_REPORT_RAIL_LEFT = 12;
+
+const AGENT_MESSAGE_CALL_ID_PREFIX = "paseo-agent-message:";
+const CANONICAL_REPORT_PREFIX = "report:";
+const CANONICAL_STREAM_PREFIX = "stream:";
+const CANONICAL_THREAD_PREFIX = "thread:";
+const MULTI_TURN_DELTA_MS = 60_000;
+
+export interface CanonicalSubagentReportIdInput {
+  reportCorrelationId?: string | null;
+  sourceServerId?: string | null;
+  sourceAgentId?: string | null;
+  sourceMessageId?: string | null;
+  streamItemId?: string | null;
+  threadEntryId?: string | null;
+}
+
+export interface BoundReplyQuoteCandidate {
+  kind?: string;
+  reportId?: string;
+  sourceMessageId?: string;
+}
+
+export interface BoundReplySegment {
+  text: string;
+  attachments?: readonly BoundReplyQuoteCandidate[];
+}
+
+export interface ResolveBoundReplyReportIdInput {
+  text: string;
+  attachments?: readonly BoundReplyQuoteCandidate[];
+  /** Client metadata from an inlined burst. A legacy bare ID cannot establish a reply. */
+  boundReportId?: string;
+  burstParts?: readonly BoundReplySegment[];
+}
+
+export interface SubagentReportAgentMeta {
+  title?: string | null;
+  createdAtMs?: number | null;
+}
+
+export interface SubagentReportEntry {
+  /** Stable canonical ID scoped within this Main Session. */
+  id: string;
+  reportCorrelationId?: string;
+  reportKind: AgentReportKind;
+  sourceAgentId: string;
+  sourceServerId: string;
+  sourceAgentTitle: string;
+  title: string;
+  sourceMessageId?: string;
+  streamItemId?: string;
+  streamMessageId?: string;
+  threadEntryId?: string;
+  threadEntrySeq?: number;
+  topicKey?: string;
+  taskId?: string;
+  rootMessageId?: string;
+  epoch: string | null;
+  seq: number | null;
+  reportCreatedAtMs: number;
+  reportLastActiveAtMs: number;
+  isMultiTurn: boolean;
+  /** True only after this exact report was genuinely read in viewport. Keeps item in directory. */
+  isRead: boolean;
+  /** True only after a deterministically bound & succeeded user text reply resolved this confirmation. */
+  isResolved: boolean;
+  /** True only for unhandled `confirmation` reports. */
+  hasWarning: boolean;
+  /** Deterministic tie-breaker when timestamps match. */
+  orderIndex: number;
+}
+
+export interface SubagentReportGroup {
+  kind: AgentReportKind;
+  items: SubagentReportEntry[];
+  warningCount: number;
+}
+
+export interface SubagentReportGroupPageSlice {
+  page: number;
+  totalPages: number;
+  startIndex: number;
+  endIndex: number;
+  total: number;
+  items: SubagentReportEntry[];
+  showPager: boolean;
+}
+
+export interface SubagentReportLocation {
+  kind: AgentReportKind;
+  page: number;
+  totalPages: number;
+  index: number;
+}
+
+export interface ProjectSubagentReportsInput {
+  serverId: string;
+  items: readonly StreamItem[];
+  threadEntries?: readonly TopicThreadEntry[];
+  /** Per-scope single-report read records (keyed by canonical report ID). */
+  readReportIds?: Readonly<Record<string, true>>;
+  /** Per-scope single-report bound-reply resolution records (keyed by canonical report ID only). */
+  resolvedReportIds?: Readonly<Record<string, true>>;
+  readAgentMeta?: (serverId: string, agentId: string) => SubagentReportAgentMeta | undefined;
+  fallbackSenderTitle?: string;
+}
+
+interface RawReportDraft {
+  id: string;
+  reportCorrelationId?: string;
+  reportKind: AgentReportKind;
+  sourceAgentId: string;
+  sourceServerId: string;
+  rawSenderTitle?: string;
+  text: string;
+  sourceMessageId?: string;
+  streamItemId?: string;
+  streamMessageId?: string;
+  threadEntryId?: string;
+  threadEntrySeq?: number;
+  topicKey?: string;
+  taskId?: string;
+  rootMessageId?: string;
+  epoch: string | null;
+  seq: number | null;
+  explicitCreatedAtMs: number | null;
+  explicitLastActiveAtMs: number | null;
+  recordTimestampMs: number;
+  orderIndex: number;
+}
+
+export function normalizeReportSourceMessageId(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith(AGENT_MESSAGE_CALL_ID_PREFIX)) {
+    const stripped = trimmed.slice(AGENT_MESSAGE_CALL_ID_PREFIX.length).trim();
+    return stripped || undefined;
+  }
+  return trimmed;
+}
+
+function normalizeReportCorrelationId(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readReportCorrelationId(value: object | null | undefined): string | undefined {
+  if (!value || !("reportCorrelationId" in value)) return undefined;
+  return normalizeReportCorrelationId(
+    (value as { readonly reportCorrelationId?: unknown }).reportCorrelationId,
+  );
+}
+
+/**
+ * Builds an exact canonical report ID. Uses structured `reportCorrelationId` when present,
+ * otherwise falls back to the exact saved row ID; source provenance alone is never used.
+ */
+export function buildCanonicalSubagentReportId(
+  input: CanonicalSubagentReportIdInput,
+): string | undefined {
+  const reportCorrelationId = normalizeReportCorrelationId(input.reportCorrelationId);
+  if (reportCorrelationId) return `${CANONICAL_REPORT_PREFIX}${reportCorrelationId}`;
+  const streamItemId = input.streamItemId?.trim();
+  if (streamItemId) return `${CANONICAL_STREAM_PREFIX}${streamItemId}`;
+  const threadEntryId = input.threadEntryId?.trim();
+  if (threadEntryId) return `${CANONICAL_THREAD_PREFIX}${threadEntryId}`;
+  return undefined;
+}
+
+export function isCanonicalSubagentReportId(value: string | undefined | null): value is string {
+  if (typeof value !== "string" || value.length === 0) return false;
+  for (const prefix of [
+    CANONICAL_REPORT_PREFIX,
+    CANONICAL_STREAM_PREFIX,
+    CANONICAL_THREAD_PREFIX,
+  ]) {
+    if (value.startsWith(prefix)) {
+      const suffix = value.slice(prefix.length);
+      return suffix.length > 0 && suffix === suffix.trim();
+    }
+  }
+  return false;
+}
+
+function parseIsoMs(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function resolveTopicKeyFromRefs(refs: {
+  topicKey?: string;
+  taskId?: string;
+  rootMessageId?: string;
+}): string | undefined {
+  if (refs.topicKey) return refs.topicKey;
+  if (refs.taskId) return `task:${refs.taskId}`;
+  if (refs.rootMessageId) return `msg:${refs.rootMessageId}`;
+  return undefined;
+}
+
+function extractUniqueCanonicalQuoteReportId(
+  attachments: readonly BoundReplyQuoteCandidate[] | undefined,
+): string | null {
+  let singleReportId: string | null = null;
+  for (const attachment of attachments ?? []) {
+    if (attachment.kind !== "quote") continue;
+    if (!isCanonicalSubagentReportId(attachment.reportId)) return null;
+    if (singleReportId === null) {
+      singleReportId = attachment.reportId;
+    } else if (singleReportId !== attachment.reportId) {
+      return null;
+    }
+  }
+  return singleReportId;
+}
+
+/**
+ * Extracts a single exact canonical subagent report ID from pre-burst reply parts.
+ * Returns `null` unless at least one part has non-empty user text and every quote attachment
+ * across the submission refers to the exact same canonical `reportId`.
+ */
+export function resolveBoundReplyReportIdFromParts(
+  parts: readonly BoundReplySegment[],
+): string | null {
+  if (parts.length === 0) return null;
+  const hasReplyText = parts.some((part) => part.text.trim().length > 0);
+  if (!hasReplyText) return null;
+  const allQuotes: BoundReplyQuoteCandidate[] = [];
+  for (const part of parts) {
+    if (!part.attachments?.length) continue;
+    for (const attachment of part.attachments) {
+      if (attachment.kind === "quote") allQuotes.push(attachment);
+    }
+  }
+  return extractUniqueCanonicalQuoteReportId(allQuotes);
+}
+
+/**
+ * Carry the quote relationship through the existing client-only string field after
+ * burst formatting removes the quote attachments. The binding belongs to this exact text.
+ */
+export function createInlinedReportReplyBinding(
+  text: string,
+  parts: readonly BoundReplySegment[],
+): string | undefined {
+  const reportId = resolveBoundReplyReportIdFromParts(parts);
+  return text.trim() && reportId ? JSON.stringify([reportId, text.trim()]) : undefined;
+}
+
+function readInlinedReportReplyBinding(text: string, binding: string | undefined): string | null {
+  if (!binding?.startsWith("[")) return null;
+  try {
+    const value: unknown = JSON.parse(binding);
+    if (
+      Array.isArray(value) &&
+      value.length === 2 &&
+      isCanonicalSubagentReportId(value[0]) &&
+      value[1] === text.trim()
+    ) {
+      return value[0];
+    }
+  } catch {
+    // Treat malformed client metadata as unbound.
+  }
+  return null;
+}
+
+/**
+ * Resolves at most one exact canonical subagent report ID from structured submission metadata.
+ * Never parses or trusts user message text; fails closed on empty text, forged quotes,
+ * ambiguous `sourceMessageId`-only quotes, or multi-report combined quotes.
+ */
+export function resolveBoundReplyReportId(input: ResolveBoundReplyReportIdInput): string | null {
+  if (!input.text.trim()) return null;
+  const inlinedId = readInlinedReportReplyBinding(input.text, input.boundReportId);
+  const suppliedId = inlinedId ?? input.boundReportId;
+  const quotes = input.attachments?.filter((attachment) => attachment.kind === "quote") ?? [];
+  const quoteId = extractUniqueCanonicalQuoteReportId(quotes);
+  if (quotes.length && !quoteId) return null;
+  if (input.burstParts !== undefined) {
+    const partReportId = resolveBoundReplyReportIdFromParts(input.burstParts);
+    if (!partReportId || (quoteId && quoteId !== partReportId)) return null;
+    if (suppliedId !== undefined && suppliedId !== partReportId) return null;
+    return partReportId;
+  }
+  if (quoteId && suppliedId !== undefined && suppliedId !== quoteId) return null;
+  return quoteId ?? inlinedId;
+}
+
+export interface SubagentReportCanonicalIdLookup {
+  byStreamItemId: ReadonlyMap<string, string>;
+  byThreadEntryId: ReadonlyMap<string, string>;
+}
+
+/**
+ * Maps each rendered stream row or thread entry to its projected canonical report ID
+ * (shared `report:<correlationId>` for explicitly correlated dual-written reports, or
+ * exact `stream:` / `thread:` row ID for legacy uncorrelated reports).
+ */
+export function buildSubagentReportCanonicalIdLookup(
+  reports: readonly Pick<SubagentReportEntry, "id" | "streamItemId" | "threadEntryId">[],
+): SubagentReportCanonicalIdLookup {
+  const byStreamItemId = new Map<string, string>();
+  const byThreadEntryId = new Map<string, string>();
+  for (const report of reports) {
+    if (report.streamItemId) byStreamItemId.set(report.streamItemId, report.id);
+    if (report.threadEntryId) byThreadEntryId.set(report.threadEntryId, report.id);
+  }
+  return { byStreamItemId, byThreadEntryId };
+}
+
+/**
+ * Resolves the canonical report ID for a Timeline stream item using the same structured
+ * correlation rules as `projectSubagentReports`.
+ */
+export function resolveCanonicalSubagentReportIdForStreamItem(input: {
+  serverId: string;
+  items: readonly StreamItem[];
+  threadEntries?: readonly TopicThreadEntry[];
+  streamItemId: string;
+}): string | undefined {
+  const { serverId, items, threadEntries = [], streamItemId } = input;
+  const trimmedId = streamItemId.trim();
+  if (!trimmedId) return undefined;
+  const drafts = buildReportDrafts(serverId, items, threadEntries);
+  return drafts.find((draft) => draft.streamItemId === trimmedId)?.id;
+}
+
+function resolveReportDisplayTitle(text: string, fallbackTitle: string): string {
+  const preview = extractSubagentPreviewText(text, 72);
+  if (preview) return preview;
+  return fallbackTitle;
+}
+
+interface ExtractedStreamReportRecord {
+  item: StreamItem;
+  message: NonNullable<ReturnType<typeof getAgentMessage>> & { reportKind: AgentReportKind };
+  reportCorrelationId: string | undefined;
+  sourceServerId: string;
+  sourceAgentId: string;
+  sourceMessageId: string | undefined;
+  taskId: string | undefined;
+  rootMessageId: string | undefined;
+  topicKey: string | undefined;
+  explicitCreatedAtMs: number | null;
+  explicitLastActiveAtMs: number | null;
+}
+
+interface ExtractedThreadReportRecord {
+  entry: TopicThreadEntry & { reportKind: AgentReportKind; authorAgentId: string };
+  reportCorrelationId: string | undefined;
+  sourceServerId: string;
+  sourceAgentId: string;
+  sourceMessageId: string | undefined;
+  topicKey: string | undefined;
+  explicitCreatedAtMs: number | null;
+  explicitLastActiveAtMs: number | null;
+}
+
+function extractStreamReportRecords(
+  serverId: string,
+  items: readonly StreamItem[],
+): ExtractedStreamReportRecord[] {
+  const records: ExtractedStreamReportRecord[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const message = getAgentMessage(item);
+    if (!message?.reportKind || item.kind !== "tool_call" || item.payload.source !== "agent") {
+      continue;
+    }
+    const sourceAgentId = message.sender.id.trim();
+    if (!sourceAgentId || seen.has(item.id)) continue;
+    seen.add(item.id);
+    const sourceServerId = (message.sender.serverId ?? serverId).trim();
+    const sourceMessageId = normalizeReportSourceMessageId(item.payload.data.callId);
+    const taskId = message.taskId ?? item.taskId;
+    const rootMessageId = message.rootMessageId ?? item.rootMessageId;
+    const topicKey = resolveTopicKeyFromRefs({ topicKey: item.topicKey, taskId, rootMessageId });
+    records.push({
+      item,
+      message: { ...message, reportKind: message.reportKind },
+      reportCorrelationId: readReportCorrelationId(message),
+      sourceServerId,
+      sourceAgentId,
+      sourceMessageId,
+      taskId,
+      rootMessageId,
+      topicKey,
+      explicitCreatedAtMs: parseIsoMs(message.reportCreatedAt),
+      explicitLastActiveAtMs: parseIsoMs(message.reportLastActiveAt),
+    });
+  }
+  return records;
+}
+
+function extractThreadReportRecords(
+  serverId: string,
+  threadEntries: readonly TopicThreadEntry[],
+): ExtractedThreadReportRecord[] {
+  const records: ExtractedThreadReportRecord[] = [];
+  const seen = new Set<string>();
+  for (const entry of threadEntries) {
+    if (entry.origin !== "subagent_report" || !entry.reportKind || !entry.authorAgentId) continue;
+    const sourceAgentId = entry.authorAgentId.trim();
+    if (!sourceAgentId || seen.has(entry.entryId)) continue;
+    seen.add(entry.entryId);
+    const sourceServerId = (entry.sourceServerId ?? serverId).trim();
+    const sourceMessageId = normalizeReportSourceMessageId(entry.sourceMessageId);
+    records.push({
+      entry: { ...entry, reportKind: entry.reportKind, authorAgentId: sourceAgentId },
+      reportCorrelationId: readReportCorrelationId(entry),
+      sourceServerId,
+      sourceAgentId,
+      sourceMessageId,
+      topicKey: resolveTopicKeyFromRefs({
+        topicKey: entry.topicKey,
+        taskId: entry.taskId,
+        rootMessageId: entry.rootMessageId,
+      }),
+      explicitCreatedAtMs: parseIsoMs(entry.reportCreatedAt),
+      explicitLastActiveAtMs: parseIsoMs(entry.reportLastActiveAt),
+    });
+  }
+  return records;
+}
+
+function createStreamReportDraft(input: {
+  id: string;
+  reportCorrelationId?: string;
+  record: ExtractedStreamReportRecord;
+  orderIndex: number;
+}): RawReportDraft {
+  const { id, reportCorrelationId, record, orderIndex } = input;
+  const { item, message } = record;
+  return {
+    id,
+    reportCorrelationId,
+    reportKind: message.reportKind,
+    sourceAgentId: record.sourceAgentId,
+    sourceServerId: record.sourceServerId,
+    rawSenderTitle: message.sender.title,
+    text: message.text,
+    sourceMessageId: record.sourceMessageId,
+    streamItemId: item.id,
+    streamMessageId: getStreamItemMessageId(item),
+    topicKey: record.topicKey,
+    taskId: record.taskId,
+    rootMessageId: record.rootMessageId,
+    epoch: item.timelineCursor?.epoch ?? null,
+    seq: item.timelineCursor?.seq ?? null,
+    explicitCreatedAtMs: record.explicitCreatedAtMs,
+    explicitLastActiveAtMs: record.explicitLastActiveAtMs,
+    recordTimestampMs: item.timestamp.getTime(),
+    orderIndex,
+  };
+}
+
+function createThreadReportDraft(input: {
+  id: string;
+  reportCorrelationId?: string;
+  record: ExtractedThreadReportRecord;
+  orderIndex: number;
+}): RawReportDraft {
+  const { id, reportCorrelationId, record, orderIndex } = input;
+  const { entry } = record;
+  const recordTimestampMs = parseIsoMs(entry.updatedAt) ?? parseIsoMs(entry.createdAt) ?? 0;
+  return {
+    id,
+    reportCorrelationId,
+    reportKind: entry.reportKind,
+    sourceAgentId: record.sourceAgentId,
+    sourceServerId: record.sourceServerId,
+    rawSenderTitle: entry.authorTitle,
+    text: entry.text,
+    sourceMessageId: record.sourceMessageId,
+    threadEntryId: entry.entryId,
+    threadEntrySeq: entry.seq,
+    topicKey: record.topicKey,
+    taskId: entry.taskId,
+    rootMessageId: entry.rootMessageId,
+    epoch: null,
+    seq: null,
+    explicitCreatedAtMs: record.explicitCreatedAtMs,
+    explicitLastActiveAtMs: record.explicitLastActiveAtMs,
+    recordTimestampMs,
+    orderIndex,
+  };
+}
+
+function mergeThreadRecordIntoDraft(
+  draft: RawReportDraft,
+  record: ExtractedThreadReportRecord,
+): void {
+  const { entry } = record;
+  const threadTimestampMs = parseIsoMs(entry.updatedAt) ?? parseIsoMs(entry.createdAt) ?? 0;
+  draft.threadEntryId = entry.entryId;
+  draft.threadEntrySeq = entry.seq;
+  draft.topicKey = record.topicKey ?? draft.topicKey;
+  draft.taskId = entry.taskId ?? draft.taskId;
+  draft.rootMessageId = entry.rootMessageId ?? draft.rootMessageId;
+  draft.sourceMessageId = draft.sourceMessageId ?? record.sourceMessageId;
+  if (!draft.rawSenderTitle && entry.authorTitle) {
+    draft.rawSenderTitle = entry.authorTitle;
+  }
+  if (!draft.text.trim() && entry.text.trim()) {
+    draft.text = entry.text;
+  }
+  if (record.explicitCreatedAtMs !== null) {
+    draft.explicitCreatedAtMs =
+      draft.explicitCreatedAtMs !== null
+        ? Math.min(draft.explicitCreatedAtMs, record.explicitCreatedAtMs)
+        : record.explicitCreatedAtMs;
+  }
+  if (record.explicitLastActiveAtMs !== null) {
+    draft.explicitLastActiveAtMs =
+      draft.explicitLastActiveAtMs !== null
+        ? Math.max(draft.explicitLastActiveAtMs, record.explicitLastActiveAtMs)
+        : record.explicitLastActiveAtMs;
+  }
+  draft.recordTimestampMs = Math.max(draft.recordTimestampMs, threadTimestampMs);
+}
+
+function buildReportDrafts(
+  serverId: string,
+  items: readonly StreamItem[],
+  threadEntries: readonly TopicThreadEntry[],
+): RawReportDraft[] {
+  const streamRecords = extractStreamReportRecords(serverId, items);
+  const threadRecords = extractThreadReportRecords(serverId, threadEntries);
+
+  const streamByCorrelation = new Map<string, ExtractedStreamReportRecord | null>();
+  for (const record of streamRecords) {
+    const corr = record.reportCorrelationId;
+    if (!corr) continue;
+    streamByCorrelation.set(corr, streamByCorrelation.has(corr) ? null : record);
+  }
+  const threadByCorrelation = new Map<string, ExtractedThreadReportRecord | null>();
+  for (const record of threadRecords) {
+    const corr = record.reportCorrelationId;
+    if (!corr) continue;
+    threadByCorrelation.set(corr, threadByCorrelation.has(corr) ? null : record);
+  }
+  const isValidCorrelation = (corr: string | undefined): corr is string => {
+    if (!corr) return false;
+    const streamMatch = streamByCorrelation.get(corr);
+    const threadMatch = threadByCorrelation.get(corr);
+    if (streamMatch === null || threadMatch === null) return false;
+    if (
+      streamMatch &&
+      threadMatch &&
+      (streamMatch.sourceServerId !== threadMatch.sourceServerId ||
+        streamMatch.sourceAgentId !== threadMatch.sourceAgentId)
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  const drafts: RawReportDraft[] = [];
+  const mergedDraftByCorrelation = new Map<string, RawReportDraft>();
+  let orderCounter = 0;
+
+  for (const record of streamRecords) {
+    const corr = isValidCorrelation(record.reportCorrelationId)
+      ? record.reportCorrelationId
+      : undefined;
+    const id = corr
+      ? `${CANONICAL_REPORT_PREFIX}${corr}`
+      : `${CANONICAL_STREAM_PREFIX}${record.item.id}`;
+    const draft = createStreamReportDraft({
+      id,
+      reportCorrelationId: corr,
+      record,
+      orderIndex: orderCounter++,
+    });
+    drafts.push(draft);
+    if (corr) mergedDraftByCorrelation.set(corr, draft);
+  }
+
+  // Merge dual-written Timeline + Topic copies strictly by structured `reportCorrelationId`.
+  // Legacy records without `reportCorrelationId` never infer correlation from `sourceMessageId`.
+  for (const record of threadRecords) {
+    const corr = isValidCorrelation(record.reportCorrelationId)
+      ? record.reportCorrelationId
+      : undefined;
+    const existing = corr ? mergedDraftByCorrelation.get(corr) : undefined;
+    if (existing) {
+      mergeThreadRecordIntoDraft(existing, record);
+      continue;
+    }
+    const id = corr
+      ? `${CANONICAL_REPORT_PREFIX}${corr}`
+      : `${CANONICAL_THREAD_PREFIX}${record.entry.entryId}`;
+    const draft = createThreadReportDraft({
+      id,
+      reportCorrelationId: corr,
+      record,
+      orderIndex: orderCounter++,
+    });
+    drafts.push(draft);
+  }
+
+  return drafts;
+}
+
+function attachOptionalDraftFields(entry: SubagentReportEntry, draft: RawReportDraft): void {
+  if (draft.reportCorrelationId) entry.reportCorrelationId = draft.reportCorrelationId;
+  if (draft.sourceMessageId) entry.sourceMessageId = draft.sourceMessageId;
+  if (draft.streamItemId) entry.streamItemId = draft.streamItemId;
+  if (draft.streamMessageId) entry.streamMessageId = draft.streamMessageId;
+  if (draft.threadEntryId) entry.threadEntryId = draft.threadEntryId;
+  if (draft.threadEntrySeq !== undefined) entry.threadEntrySeq = draft.threadEntrySeq;
+  if (draft.topicKey) entry.topicKey = draft.topicKey;
+  if (draft.taskId) entry.taskId = draft.taskId;
+  if (draft.rootMessageId) entry.rootMessageId = draft.rootMessageId;
+}
+
+function hasMatchingReportState(
+  record: Readonly<Record<string, true>> | undefined,
+  draft: Pick<RawReportDraft, "id" | "streamItemId" | "threadEntryId">,
+): boolean {
+  if (!record) return false;
+  if (record[draft.id] === true) return true;
+  if (draft.streamItemId && record[`${CANONICAL_STREAM_PREFIX}${draft.streamItemId}`] === true) {
+    return true;
+  }
+  if (draft.threadEntryId && record[`${CANONICAL_THREAD_PREFIX}${draft.threadEntryId}`] === true) {
+    return true;
+  }
+  return false;
+}
+
+function finalizeReportDraft(input: {
+  draft: RawReportDraft;
+  reportCountByAgent: ReadonlyMap<string, number>;
+  readReportIds: Readonly<Record<string, true>> | undefined;
+  resolvedReportIds: Readonly<Record<string, true>> | undefined;
+  readAgentMeta?: (serverId: string, agentId: string) => SubagentReportAgentMeta | undefined;
+  fallbackSenderTitle: string;
+}): SubagentReportEntry {
+  const {
+    draft,
+    reportCountByAgent,
+    readReportIds,
+    resolvedReportIds,
+    readAgentMeta,
+    fallbackSenderTitle,
+  } = input;
+  const agentMeta = readAgentMeta?.(draft.sourceServerId, draft.sourceAgentId);
+  const liveTitle = agentMeta?.title?.trim() || undefined;
+  const sourceAgentTitle =
+    resolveSourceDisplayTitle({
+      id: draft.sourceAgentId,
+      liveTitle,
+      senderTitle: draft.rawSenderTitle,
+    }) || fallbackSenderTitle;
+  const reportLastActiveAtMs = draft.explicitLastActiveAtMs ?? draft.recordTimestampMs;
+  const fallbackCreatedAtMs =
+    typeof agentMeta?.createdAtMs === "number" && Number.isFinite(agentMeta.createdAtMs)
+      ? agentMeta.createdAtMs
+      : reportLastActiveAtMs;
+  const reportCreatedAtMs = draft.explicitCreatedAtMs ?? fallbackCreatedAtMs;
+  const agentCount =
+    reportCountByAgent.get(JSON.stringify([draft.sourceServerId, draft.sourceAgentId])) ?? 1;
+  const isMultiTurn =
+    agentCount > 1 || reportLastActiveAtMs - reportCreatedAtMs >= MULTI_TURN_DELTA_MS;
+
+  const isRead = hasMatchingReportState(readReportIds, draft);
+  const isResolved =
+    draft.reportKind === "confirmation" && hasMatchingReportState(resolvedReportIds, draft);
+
+  const entry: SubagentReportEntry = {
+    id: draft.id,
+    reportKind: draft.reportKind,
+    sourceAgentId: draft.sourceAgentId,
+    sourceServerId: draft.sourceServerId,
+    sourceAgentTitle,
+    title: resolveReportDisplayTitle(draft.text, sourceAgentTitle),
+    epoch: draft.epoch,
+    seq: draft.seq,
+    reportCreatedAtMs,
+    reportLastActiveAtMs,
+    isMultiTurn,
+    isRead,
+    isResolved,
+    hasWarning: draft.reportKind === "confirmation" && !isRead && !isResolved,
+    orderIndex: draft.orderIndex,
+  };
+  attachOptionalDraftFields(entry, draft);
+  return entry;
+}
+
+export function projectSubagentReports(input: ProjectSubagentReportsInput): SubagentReportEntry[] {
+  const {
+    serverId,
+    items,
+    threadEntries = [],
+    readReportIds,
+    resolvedReportIds,
+    readAgentMeta,
+    fallbackSenderTitle = "Subagent",
+  } = input;
+
+  const drafts = buildReportDrafts(serverId, items, threadEntries);
+
+  const reportCountByAgent = new Map<string, number>();
+  for (const draft of drafts) {
+    const key = JSON.stringify([draft.sourceServerId, draft.sourceAgentId]);
+    reportCountByAgent.set(key, (reportCountByAgent.get(key) ?? 0) + 1);
+  }
+
+  return drafts.map((draft) =>
+    finalizeReportDraft({
+      draft,
+      reportCountByAgent,
+      readReportIds,
+      resolvedReportIds,
+      readAgentMeta,
+      fallbackSenderTitle,
+    }),
+  );
+}
+
+/**
+ * Groups visible directory entries by fixed kind order (`confirmation -> proposal -> finding`).
+ * - Read confirmation reports keep their place in the directory with `hasWarning = false`.
+ * - Deterministically replied confirmation reports (`isResolved = true`) are removed from the
+ *   directory while preserving the original message in the conversation stream.
+ */
+export function buildSortedReportGroups(
+  reports: readonly SubagentReportEntry[],
+  sortBy: SubagentReportSortMode,
+): SubagentReportGroup[] {
+  const buckets: Record<AgentReportKind, SubagentReportEntry[]> = {
+    confirmation: [],
+    proposal: [],
+    finding: [],
+  };
+
+  for (const report of reports) {
+    if (report.reportKind === "confirmation" && report.isResolved) continue;
+    buckets[report.reportKind].push(report);
+  }
+
+  const groups: SubagentReportGroup[] = [];
+  for (const kind of SUBAGENT_REPORT_KIND_ORDER) {
+    const items = buckets[kind];
+    if (items.length === 0) continue;
+    items.sort((left, right) => {
+      if (sortBy === "created") {
+        return (
+          right.reportCreatedAtMs - left.reportCreatedAtMs ||
+          right.reportLastActiveAtMs - left.reportLastActiveAtMs ||
+          right.orderIndex - left.orderIndex
+        );
+      }
+      return (
+        right.reportLastActiveAtMs - left.reportLastActiveAtMs ||
+        right.reportCreatedAtMs - left.reportCreatedAtMs ||
+        right.orderIndex - left.orderIndex
+      );
+    });
+    const warningCount =
+      kind === "confirmation" ? items.filter((item) => item.hasWarning).length : 0;
+    groups.push({ kind, items, warningCount });
+  }
+  return groups;
+}
+
+export function clampReportGroupPages(
+  groups: readonly SubagentReportGroup[],
+  pages: Partial<Record<AgentReportKind, number>>,
+): Record<AgentReportKind, number> {
+  const clamped: Record<AgentReportKind, number> = {
+    confirmation: 1,
+    proposal: 1,
+    finding: 1,
+  };
+  for (const group of groups) {
+    const totalPages = Math.max(1, Math.ceil(group.items.length / SUBAGENT_REPORT_PAGE_SIZE));
+    const requested = pages[group.kind] ?? 1;
+    clamped[group.kind] = Math.min(totalPages, Math.max(1, requested));
+  }
+  return clamped;
+}
+
+export function sliceReportGroupPage(
+  items: readonly SubagentReportEntry[],
+  requestedPage: number,
+): SubagentReportGroupPageSlice {
+  const total = items.length;
+  const totalPages = Math.max(1, Math.ceil(total / SUBAGENT_REPORT_PAGE_SIZE));
+  const page = Math.min(totalPages, Math.max(1, requestedPage));
+  const startIndex = (page - 1) * SUBAGENT_REPORT_PAGE_SIZE;
+  const endIndex = Math.min(total, startIndex + SUBAGENT_REPORT_PAGE_SIZE);
+  return {
+    page,
+    totalPages,
+    startIndex,
+    endIndex,
+    total,
+    items: items.slice(startIndex, endIndex),
+    showPager: total > SUBAGENT_REPORT_PAGE_SIZE,
+  };
+}
+
+export function locateReportInGroups(
+  groups: readonly SubagentReportGroup[],
+  reportId: string,
+): SubagentReportLocation | null {
+  for (const group of groups) {
+    const index = group.items.findIndex((item) => item.id === reportId);
+    if (index >= 0) {
+      return {
+        kind: group.kind,
+        page: Math.floor(index / SUBAGENT_REPORT_PAGE_SIZE) + 1,
+        totalPages: Math.max(1, Math.ceil(group.items.length / SUBAGENT_REPORT_PAGE_SIZE)),
+        index,
+      };
+    }
+  }
+  return null;
+}
+
+export function resolveSubagentReportRailLeft(outlineInset: number): number {
+  return outlineInset > 0 ? outlineInset + 4 : SUBAGENT_REPORT_RAIL_LEFT;
+}
+
+export function resolveSubagentReportRailEnd(outlineInset: number): number {
+  return (
+    resolveSubagentReportRailLeft(outlineInset) +
+    SUBAGENT_REPORT_RAIL_WIDTH +
+    SUBAGENT_REPORT_RAIL_GAP
+  );
+}
+
+/**
+ * Requires symmetrical left & right clearance (`2 * railEnd + contentMaxWidth`) so docking the
+ * left rail NEVER compresses `contentMaxWidth` and NEVER shifts the centered column off-center.
+ */
+export function canDockSubagentReportRail(input: {
+  panelWidth: number;
+  contentMaxWidth: number | undefined;
+  outlineInset: number;
+  isCompact: boolean;
+  isNative: boolean;
+}): boolean {
+  if (input.isNative || input.isCompact || input.contentMaxWidth === undefined) {
+    return false;
+  }
+  if (!(input.panelWidth > 0)) return false;
+  const railEnd = resolveSubagentReportRailEnd(input.outlineInset);
+  const requiredWidth = 2 * railEnd + input.contentMaxWidth;
+  return input.panelWidth >= requiredWidth;
+}
+
+/**
+ * Returns the `outlineInset` passed into `resolveChatColumnGutters` (which adds `CHAT_COLUMN_BASE_GUTTER`
+ * on top). Subtracting `CHAT_COLUMN_BASE_GUTTER` aligns `paddingLeft = railEnd` and `paddingRight = railEnd`.
+ */
+export function resolveSubagentReportRailInset(input: {
+  docked: boolean;
+  hasReports: boolean;
+  outlineInset: number;
+}): number {
+  if (!input.docked || !input.hasReports) return input.outlineInset;
+  const railEnd = resolveSubagentReportRailEnd(input.outlineInset);
+  return Math.max(input.outlineInset, railEnd - CHAT_COLUMN_BASE_GUTTER);
+}
+
+/**
+ * Maps currently visible timeline row IDs directly to structured report IDs belonging to the
+ * current Main Session. Never walks backward across unrelated rows, so scrolling over arbitrary
+ * later messages cannot falsely activate or mark an earlier report read.
+ */
+export function resolveVisibleReportIds(input: {
+  visibleRowIds: readonly string[];
+  displayedRows: readonly StreamItem[];
+  reports: readonly SubagentReportEntry[];
+}): string[] {
+  const { visibleRowIds, displayedRows, reports } = input;
+  if (visibleRowIds.length === 0 || reports.length === 0) return [];
+
+  const byStreamId = new Map<string, SubagentReportEntry>();
+  const byMessageId = new Map<string, SubagentReportEntry>();
+  for (const report of reports) {
+    if (report.streamItemId) byStreamId.set(report.streamItemId, report);
+    if (report.streamMessageId) byMessageId.set(report.streamMessageId, report);
+  }
+
+  const rowById = new Map<string, StreamItem>();
+  for (const row of displayedRows) {
+    rowById.set(row.id, row);
+  }
+
+  const seen = new Set<string>();
+  const matchedIds: string[] = [];
+  for (const rowId of visibleRowIds) {
+    const row = rowById.get(rowId);
+    if (!row) continue;
+    const matched = byStreamId.get(row.id) ?? byMessageId.get(getStreamItemMessageId(row));
+    if (!matched || seen.has(matched.id)) continue;
+    seen.add(matched.id);
+    matchedIds.push(matched.id);
+  }
+  return matchedIds;
+}
+
+export type UnloadedTimelineSubagentReportJumpAction =
+  | { kind: "fetch_cursor"; epoch: string; seq: number }
+  | { kind: "load_older_for_correlation"; reportCorrelationId: string }
+  | { kind: "open_topic" }
+  | { kind: "stay_timeline" };
+
+export function extractSubagentReportCorrelationId(
+  report: Pick<SubagentReportEntry, "reportCorrelationId"> & { id?: string },
+): string | undefined {
+  const explicit = normalizeReportCorrelationId(report.reportCorrelationId);
+  if (explicit) return explicit;
+  if (report.id?.startsWith(CANONICAL_REPORT_PREFIX)) {
+    return normalizeReportCorrelationId(report.id.slice(CANONICAL_REPORT_PREFIX.length));
+  }
+  return undefined;
+}
+
+/**
+ * Decides what Timeline view should do when a clicked directory report is not yet in the loaded
+ * Timeline rows:
+ * - Explicit Timeline cursor: fetch that cursor in Timeline (never auto-switch to Topic).
+ * - Explicit Timeline row identity (`streamItemId`/`streamMessageId`): stay in Timeline.
+ * - Correlated dual-written report (`reportCorrelationId`): load older Timeline pages while
+ *   available to locate the Timeline copy by exact correlation ID; otherwise stay safely in
+ *   Timeline without auto-switching to Topic.
+ * - True Topic-only report (no Timeline copy, no `reportCorrelationId`, has Topic thread target):
+ *   open Topic when the workspace has Topic enabled.
+ */
+export function planUnloadedTimelineSubagentReportJump(input: {
+  report: Pick<
+    SubagentReportEntry,
+    | "reportCorrelationId"
+    | "streamItemId"
+    | "streamMessageId"
+    | "threadEntryId"
+    | "epoch"
+    | "seq"
+    | "topicKey"
+    | "taskId"
+    | "rootMessageId"
+  > & { id?: string };
+  workspaceHasTopic: boolean;
+  hasOlderTimeline: boolean;
+  cursorFetchSettled: boolean;
+  olderHistoryExhausted: boolean;
+}): UnloadedTimelineSubagentReportJumpAction {
+  const { report, workspaceHasTopic, hasOlderTimeline, cursorFetchSettled, olderHistoryExhausted } =
+    input;
+
+  if (report.epoch !== null && report.seq !== null) {
+    return cursorFetchSettled
+      ? { kind: "stay_timeline" }
+      : { kind: "fetch_cursor", epoch: report.epoch, seq: report.seq };
+  }
+
+  if (report.streamItemId || report.streamMessageId) {
+    return { kind: "stay_timeline" };
+  }
+
+  const reportCorrelationId = extractSubagentReportCorrelationId(report);
+  if (reportCorrelationId) {
+    return hasOlderTimeline && !olderHistoryExhausted
+      ? { kind: "load_older_for_correlation", reportCorrelationId }
+      : { kind: "stay_timeline" };
+  }
+
+  const hasTopicTarget = Boolean(
+    report.threadEntryId &&
+    resolveTopicKeyFromRefs({
+      topicKey: report.topicKey,
+      taskId: report.taskId,
+      rootMessageId: report.rootMessageId,
+    }),
+  );
+  if (workspaceHasTopic && hasTopicTarget) {
+    return { kind: "open_topic" };
+  }
+
+  return { kind: "stay_timeline" };
+}
+
+export function formatReportTimestamp(timestampMs: number, nowMs = Date.now()): string {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) return "--:--";
+  const date = new Date(timestampMs);
+  const now = new Date(nowMs);
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (sameDay) {
+    return `${hours}:${minutes}`;
+  }
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${month}/${day} ${hours}:${minutes}`;
+}

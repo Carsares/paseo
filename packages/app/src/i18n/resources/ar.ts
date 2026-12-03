@@ -34,7 +34,6 @@ export const ar: TranslationResources = {
         newChanges: "تغييرات جديدة",
         reviewRequest: "مراجعة مطلوبة",
         active: "نشط",
-        inboxCount: "الاستنتاجات غير المقروءة: {{total}}",
       },
       historyFold: {
         collapse: "طي العناصر السابقة ({{count}})",
@@ -1603,11 +1602,6 @@ export const ar: TranslationResources = {
     },
     pinned: {
       title: "المثبتة",
-    },
-    unreadConclusions: {
-      title: "الاستنتاجات غير المقروءة",
-      markAllRead: "تعليم الكل كمقروء",
-      markRead: "تعليم كمقروء",
     },
     host: {
       noHost: "لا مضيف",

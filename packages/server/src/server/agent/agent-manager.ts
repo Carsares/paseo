@@ -287,6 +287,7 @@ import {
 } from "./agent-messages/index.js";
 import {
   extractSubmittedPromptForkContext,
+  normalizeTimelineReport,
   stripContextHandoffEnvelope,
 } from "./agent-messages/envelope.js";
 import {
@@ -3358,7 +3359,15 @@ export class AgentManager {
 
   fetchTimeline(id: string, options?: AgentTimelineFetchOptions): AgentTimelineFetchResult {
     this.requireAgent(id);
-    return this.timelineStore.fetch(id, options);
+    return this.withTimelineReportKinds(this.timelineStore.fetch(id, options));
+  }
+
+  private withTimelineReportKinds(timeline: AgentTimelineFetchResult): AgentTimelineFetchResult {
+    timeline.rows = timeline.rows.map((row) => {
+      const item = normalizeTimelineReport(row.item);
+      return item === row.item ? row : { ...row, item };
+    });
+    return timeline;
   }
 
   async isSilentTopicMain(record: StoredAgentRecord | null | undefined): Promise<boolean> {
@@ -3393,7 +3402,8 @@ export class AgentManager {
     options?: AgentTimelineFetchOptions,
   ): Promise<AgentTimelineFetchResult> {
     const agentId = record.id;
-    if (this.timelineStore.has(agentId)) return this.timelineStore.fetch(agentId, options);
+    if (this.timelineStore.has(agentId))
+      return this.withTimelineReportKinds(this.timelineStore.fetch(agentId, options));
     const [prefix, committed] = await Promise.all([
       this.timelinePrefixes.load(agentId),
       this.durableTimelineStore?.getCommittedRows(agentId),
@@ -3405,7 +3415,7 @@ export class AgentManager {
       epoch: `silent-topic:${agentId}:${record.timelinePrefixSwitchId ?? "initial"}`,
       sealedThrough: maxTimelineSeq(prefix?.rows ?? []),
     });
-    return snapshot.fetch(agentId, options);
+    return this.withTimelineReportKinds(snapshot.fetch(agentId, options));
   }
 
   listProviderSubagents(parentAgentId: string): ProviderSubagentDescriptor[] {

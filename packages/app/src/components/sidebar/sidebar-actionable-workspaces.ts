@@ -1,6 +1,8 @@
-import { useEffect, useId, useMemo, useSyncExternalStore } from "react";
+import { useEffect, useId, useMemo, useReducer, useSyncExternalStore } from "react";
 import { create } from "zustand";
+import { useStoreWithEqualityFn } from "zustand/traditional";
 import { useRetainedPanelActive } from "@/components/retained-panel";
+import { queryClient } from "@/data/query-client";
 import type { SidebarStateBucket } from "@/hooks/sidebar-workspaces-view-model";
 import type {
   SidebarProjectEntry,
@@ -10,6 +12,7 @@ import type {
 import { getHostRuntimeStore, type HostRuntimeSnapshot } from "@/runtime/host-runtime";
 import type { ActiveWorkspaceSelection } from "@/stores/last-workspace-selection";
 import { useSessionStore, type SessionState } from "@/stores/session-store";
+import { useSidebarViewStore } from "@/stores/sidebar-view-store";
 import { workspaceBlockerScopeKey } from "@/workspace-blockers/model";
 import {
   createWorkspaceVisibilityPolicy,
@@ -17,8 +20,11 @@ import {
 } from "./sidebar-group-visibility";
 import type { SidebarWorkspaceGroup } from "./sidebar-labels";
 import {
+  areSidebarAttentionItemsEqual,
   isConfirmedUnreadConclusion,
+  selectSidebarUnreadConclusions,
   type SidebarAttentionItem,
+  type SidebarUnreadConclusionsOptions,
 } from "./sidebar-unread-conclusions";
 
 export interface SidebarActionableWorkspaceScope {
@@ -190,7 +196,7 @@ export function isSidebarVisibleWorkspaceCandidateActionable(
 /**
  * Deduplicated `(serverId, workspaceId)` keys with a real, visible reminder currently exposed
  * by the rendered sidebar:
- * - confirmed unread conclusions in `SidebarUnreadConclusionsSection` (never `navigationOnly`),
+ * - confirmed unread conclusions published for visible sidebar workspaces (never `navigationOnly`),
  * - logically visible workspace rows with an actionable online provider permission, or
  * - logically visible failed workspace rows.
  */
@@ -388,6 +394,39 @@ export function usePublishSidebarVisibleWorkspaces(
     },
     [sourceId],
   );
+}
+
+export function useSidebarUnreadConclusions(
+  options?: SidebarUnreadConclusionsOptions,
+): SidebarAttentionItem[] {
+  const storeShowBackground = useSidebarViewStore((state) => state.showBackground);
+  const showBackground = options?.showBackground ?? storeShowBackground;
+  const visibleWorkspaceKeys = options?.visibleWorkspaceKeys;
+  const [revision, invalidate] = useReducer((value: number) => value + 1, 0);
+  useEffect(
+    () =>
+      queryClient.getQueryCache().subscribe(({ type, query }) => {
+        if (
+          (type === "updated" || type === "removed") &&
+          (query.queryKey[0] === "workspace-topic-read" ||
+            query.queryKey[0] === "workspace-topic-entries" ||
+            query.queryKey[0] === "workspace-topic-anchors" ||
+            query.queryKey[0] === "workspace-task-ledger")
+        )
+          invalidate();
+      }),
+    [],
+  );
+  const select = useMemo(() => {
+    void revision;
+    const selectOptions: SidebarUnreadConclusionsOptions = {
+      showBackground,
+      visibleWorkspaceKeys,
+    };
+    return (state: ReturnType<typeof useSessionStore.getState>) =>
+      selectSidebarUnreadConclusions(state.sessions, selectOptions);
+  }, [revision, showBackground, visibleWorkspaceKeys]);
+  return useStoreWithEqualityFn(useSessionStore, select, areSidebarAttentionItemsEqual);
 }
 
 export function usePublishSidebarUnreadWorkspaces(items: readonly SidebarAttentionItem[]): void {

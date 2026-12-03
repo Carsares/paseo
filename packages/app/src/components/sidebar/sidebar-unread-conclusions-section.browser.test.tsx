@@ -26,16 +26,8 @@ import {
   type ProjectDescriptor,
   type WorkspaceDescriptor,
 } from "@/stores/session-store";
-import { useDecisionRecoveryStore, useDraftStore } from "@/stores/draft-store";
-import { createWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
-import { findPaneContainingTab } from "@/stores/workspace-layout-actions";
-import {
-  navigateToWorkspace,
-  type NavigateToWorkspaceDeps,
-} from "@/stores/navigation-active-workspace-store/navigation";
 import { useSidebarCollapsedSectionsStore } from "@/stores/sidebar-collapsed-sections-store";
 import { useSidebarViewStore, type SidebarGroupMode } from "@/stores/sidebar-view-store";
-import { buildTopicAgentKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
 import { TURN_LIVENESS_IDLE } from "@/timeline/turn-liveness";
 import { workspaceTopicReadQueryKey } from "@/topic-read/queries";
 import {
@@ -43,22 +35,16 @@ import {
   selectMacDockBadgeWorkspaceKeys,
   useMacDockBadgeSync,
 } from "@/utils/desktop-badge-state";
-import { resolveNavigateToAgent } from "@/utils/navigate-to-agent/resolve";
 import type { WorkspaceBlocker } from "@/workspace-blockers/model";
 import {
   createRuntimeHostBlockerAvailability,
+  usePublishSidebarUnreadWorkspaces,
   useSidebarActionableWorkspacesStore,
+  useSidebarUnreadConclusions,
   type HostBlockerAvailability,
 } from "./sidebar-actionable-workspaces";
 import type { SidebarWorkspaceGroup } from "./sidebar-labels";
 import { SidebarModelProvider, useSidebarModel } from "./sidebar-model";
-import { SidebarUnreadConclusionsSection } from "./sidebar-unread-conclusions-section";
-
-const navigateToAgent = vi.hoisted(() => vi.fn());
-vi.mock("@/utils/navigate-to-agent", () => ({
-  navigateToAgent,
-  openForkSourceAgent: vi.fn(),
-}));
 
 // App sources compile against the classic JSX runtime, which expects React on the global.
 beforeEach(() => {
@@ -72,7 +58,6 @@ let queryClient: QueryClient;
 
 beforeEach(async () => {
   await testI18n.changeLanguage("en");
-  navigateToAgent.mockReset();
   queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -92,7 +77,6 @@ afterEach(() => {
     collapsedProjectKeys: new Set(),
     collapsedWorkspaceGroupKeys: new Set(),
     collapsedPinned: false,
-    collapsedUnreadConclusions: false,
   });
   useSidebarViewStore.setState({
     groupMode: "project",
@@ -161,11 +145,17 @@ function createPinnedGroups(
   return { pinnedChats, unpinnedProjects };
 }
 
-function renderSection(onWorkspacePress?: () => void) {
+function UnreadWorkspacesPublisherHarness() {
+  const unread = useSidebarUnreadConclusions();
+  usePublishSidebarUnreadWorkspaces(unread);
+  return null;
+}
+
+function renderUnreadPublisher() {
   act(() =>
     root.render(
       <QueryClientProvider client={queryClient}>
-        <SidebarUnreadConclusionsSection onWorkspacePress={onWorkspacePress} />
+        <UnreadWorkspacesPublisherHarness />
       </QueryClientProvider>,
     ),
   );
@@ -223,267 +213,8 @@ function enableTopicRead({ serverId, agent }: ReturnType<typeof topicMain>, with
   });
 }
 
-describe("SidebarUnreadConclusionsSection", () => {
-  it("renders nothing when no conversation is waiting to be read", () => {
-    seed({ "host-a": [{ ...finishedAgent("quiet", 1), requiresAttention: false } as Agent] });
-    renderSection();
-
-    expect(container.firstChild).toBeNull();
-  });
-
-  it("shows one entry across hosts and opens the newest conversation without clearing it", async () => {
-    seed({
-      "host-a": [finishedAgent("older", 1), finishedAgent("other", 2)],
-      "host-b": [finishedAgent("newest", 3)],
-    });
-    const onWorkspacePress = vi.fn();
-    renderSection(onWorkspacePress);
-
-    const view = within(container);
-    expect(view.getAllByRole("button")).toHaveLength(1);
-    expect(view.queryByText("Conversation older")).toBeNull();
-    expect(view.getByText("3")).toBeTruthy();
-    await act(async () => page.getByTestId("sidebar-unread-conclusions-section").click());
-    expect(onWorkspacePress).toHaveBeenCalledOnce();
-    expect(navigateToAgent).toHaveBeenCalledWith({
-      serverId: "host-b",
-      workspaceId: "ws-1",
-      agentId: "newest",
-      asTab: true,
-      subagentPreview: true,
-    });
-    expect(
-      useSessionStore.getState().sessions["host-b"]?.agents.get("newest")?.requiresAttention,
-    ).toBe(true);
-  });
-
-  it("opens the unread reply at its authoritative topic and item ID", async () => {
-    const serverId = "topic-host";
-    const agentId = "main";
-    const workspaceId = "ws-1";
-    const agentKey = buildTopicAgentKey(serverId, agentId);
-    const scope = { workspaceId, mainAgentId: agentId };
-    const key = workspaceTopicReadQueryKey(serverId, workspaceId, agentId);
-    const main = {
-      ...finishedAgent(agentId, 1),
-      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
-    };
-    seed({ [serverId]: [main] });
-    const state = useSessionStore.getState();
-    const session = state.sessions[serverId]!;
-    act(() =>
-      useSessionStore.setState({
-        sessions: {
-          ...state.sessions,
-          [serverId]: {
-            ...session,
-            serverInfo: {
-              features: { workspaceTopicReadState: true },
-            } as typeof session.serverInfo,
-            agentStreamTail: new Map([
-              [
-                agentId,
-                [
-                  {
-                    kind: "user_message",
-                    id: "prompt",
-                    messageId: "original",
-                    text: "Topic",
-                    timestamp: new Date(1000),
-                    timelineCursor: { epoch: "one", seq: 1 },
-                  },
-                  {
-                    kind: "assistant_message",
-                    id: "reply",
-                    text: "Done",
-                    timestamp: new Date(2000),
-                    timelineCursor: { epoch: "one", seq: 2 },
-                  },
-                ],
-              ],
-            ]),
-          },
-        },
-      }),
-    );
-    const snapshot: WorkspaceTopicReadSnapshot = {
-      ...scope,
-      watermarkEpoch: "one",
-      watermarkSeq: 1,
-      watermarkTimestampMs: 0,
-      topics: [],
-      revision: 2,
-    };
-    sharedQueryClient.setQueryData(key, snapshot);
-    try {
-      renderSection();
-      await act(async () => page.getByTestId("sidebar-unread-conclusions-section").click());
-      expect(
-        useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey],
-      ).toMatchObject({
-        workspaceId,
-        topicKey: "msg:original",
-        attention: { kind: "reply", itemId: "reply" },
-      });
-      expect(navigateToAgent).toHaveBeenCalledWith({
-        serverId,
-        workspaceId,
-        agentId,
-        asTab: true,
-        subagentPreview: true,
-      });
-      expect(sharedQueryClient.getQueryData(key)).toEqual(snapshot);
-    } finally {
-      const store = useTopicStreamViewStore.getState();
-      const target = store.pendingScrollTopicByAgentKey[agentKey];
-      if (target) store.acknowledgeScrollToTopic(agentKey, target.requestId);
-      sharedQueryClient.removeQueries({ queryKey: key, exact: true });
-    }
-  });
-
-  it("skips cold-start main controls lacking read snapshots and reaches a verified reply directly", async () => {
-    const newest = topicMain("offline-newest", "pending", 4);
-    const oldHost = topicMain("old-host", "legacy-finished", 3);
-    const older = topicMain("loading-older", "becomes-ready", 2);
-    const { serverId, agent } = older;
-    const agentKey = buildTopicAgentKey(serverId, agent.id);
-    const key = workspaceTopicReadQueryKey(serverId, agent.workspaceId!, agent.id);
-    const snapshot: WorkspaceTopicReadSnapshot = {
-      workspaceId: agent.workspaceId!,
-      mainAgentId: agent.id,
-      watermarkEpoch: "one",
-      watermarkSeq: 1,
-      watermarkTimestampMs: 0,
-      topics: [],
-      revision: 2,
-    };
-    const openUnread = () =>
-      act(async () => page.getByTestId("sidebar-unread-conclusions-section").click());
-
-    seed({
-      [newest.serverId]: [newest.agent],
-      [oldHost.serverId]: [oldHost.agent],
-      [serverId]: [agent],
-    });
-    enableTopicRead(newest);
-    // oldHost intentionally has no workspaceTopicReadState feature (legacy host bare finished).
-    enableTopicRead(older, false);
-    const store = useTopicStreamViewStore.getState();
-    try {
-      renderSection();
-      // Neither cold-start main control nor old-host bare finished main control renders in unread.
-      expect(within(container).queryByTestId("sidebar-unread-conclusions-section")).toBeNull();
-
-      act(() => sharedQueryClient.setQueryData(key, snapshot));
-      // Host capability not enabled yet -> still excluded as legacy host.
-      expect(within(container).queryByTestId("sidebar-unread-conclusions-section")).toBeNull();
-
-      act(() => enableTopicRead(older));
-      expect(within(container).getByText("1")).toBeTruthy();
-      await openUnread();
-      expect(navigateToAgent).toHaveBeenLastCalledWith(
-        expect.objectContaining({ serverId, agentId: agent.id }),
-      );
-      expect(
-        useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey],
-      ).toMatchObject({
-        topicKey: "msg:original",
-        attention: { kind: "reply", itemId: "reply" },
-      });
-      expect(sharedQueryClient.getQueryData(key)).toEqual(snapshot);
-      expect(within(container).getByText("1")).toBeTruthy();
-      act(() => sharedQueryClient.setQueryData(key, { ...snapshot, watermarkSeq: 2, revision: 3 }));
-      expect(within(container).queryByTestId("sidebar-unread-conclusions-section")).toBeNull();
-    } finally {
-      const target = useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey];
-      if (target) store.acknowledgeScrollToTopic(agentKey, target.requestId);
-      store.setViewMode(agentKey, "timeline");
-      act(() => sharedQueryClient.removeQueries({ queryKey: key, exact: true }));
-    }
-  });
-
-  it("reuses desktop previews, keeps compact composer tabs, and retains an explicitly placed tab", async () => {
-    await Promise.all([
-      useDraftStore.persist.rehydrate(),
-      useDecisionRecoveryStore.persist.rehydrate(),
-    ]);
-    const serverId = "preview-host";
-    const workspaceId = "ws-1";
-    const workspaceKey = `${serverId}:${workspaceId}`;
-    const parent = { ...finishedAgent("parent", 0), requiresAttention: false };
-    const child = (id: string, minute: number) => ({
-      ...finishedAgent(id, minute),
-      parentAgentId: parent.id,
-    });
-    const one = { ...child("one", 1), backgroundWork: { count: 1, runningCount: 0 } };
-    const two = child("two", 2);
-    const compact = child("compact", 3);
-    const storage = new Map<string, string>();
-    const layoutStore = createWorkspaceLayoutStore(undefined, {
-      getItem: (key) => storage.get(key) ?? null,
-      setItem: (key, value) => void storage.set(key, value),
-      removeItem: (key) => void storage.delete(key),
-    });
-    const layout = layoutStore.getState();
-    const deps: NavigateToWorkspaceDeps = {
-      getSessionWorkspaces: () => useSessionStore.getState().sessions[serverId].workspaces,
-      isWorkspaceLayoutHydrated: () => true,
-      openTab: layout.openTab,
-      deferOpenTab: layout.deferOpenTab,
-      navigateToRoute: vi.fn(),
-      rememberLastWorkspace: vi.fn(),
-      revealTab: vi.fn(),
-      revealWorkspace: vi.fn(),
-    };
-    navigateToAgent.mockImplementation((input) =>
-      resolveNavigateToAgent(input, {
-        readAgentNavTarget: () => ({ agentWorkspaceId: workspaceId }),
-        navigateToHostAgent: vi.fn(),
-        navigateToWorkspace: (request) => navigateToWorkspace(request, deps),
-      }),
-    );
-    const tabs = () =>
-      layout.getWorkspaceTabs(workspaceKey).filter((tab) => tab.target.kind === "agent");
-    const openUnread = () =>
-      act(async () => page.getByTestId("sidebar-unread-conclusions-section").click());
-
-    seed({ [serverId]: [parent, one] });
-    renderSection();
-    await openUnread();
-    expect(tabs()).toMatchObject([{ tabId: "agent_one", subagentPreview: true }]);
-    expect(storage.get("workspace-layout-state")).not.toContain("agent_one");
-
-    seed({ [serverId]: [parent, one, two] });
-    await openUnread();
-    expect(tabs()).toMatchObject([{ tabId: "agent_two", subagentPreview: true }]);
-
-    layout.setLayoutMode("compact");
-    seed({ [serverId]: [parent, one, two, compact] });
-    await openUnread();
-    expect(tabs().find((tab) => tab.tabId === "agent_compact")).toBeDefined();
-    expect(storage.get("workspace-layout-state")).toContain("agent_compact");
-
-    layout.setLayoutMode("split-panes");
-    const sidePaneId = layout.ensureSidePane(workspaceKey);
-    expect(sidePaneId).toBeTruthy();
-    navigateToWorkspace(
-      {
-        serverId,
-        workspaceId,
-        target: { kind: "agent", agentId: two.id },
-        placement: { mode: "pane", paneId: sidePaneId! },
-      },
-      deps,
-    );
-    expect(tabs().find((tab) => tab.tabId === "agent_two")).toMatchObject({
-      keepSubagentTab: true,
-    });
-    expect(storage.get("workspace-layout-state")).toContain("agent_two");
-    const layoutRoot = layoutStore.getState().layoutByWorkspace[workspaceKey].root;
-    expect(findPaneContainingTab(layoutRoot, "agent_two")?.id).toBe(sidePaneId);
-  });
-
-  it("excludes cold-start, cache-evicted, and legacy-host main controls from both unread section and dock count while syncing read and manual unread", () => {
+describe("sidebar actionable workspaces and dock badge sync", () => {
+  it("excludes cold-start, cache-evicted, and legacy-host main controls from dock count while syncing read and manual unread without rendering a sidebar unread section", () => {
     const host = topicMain("dock-topic-host", "main-agent", 5);
     const legacyHost = topicMain("legacy-topic-host", "legacy-main", 6);
     const { serverId, agent } = host;
@@ -498,14 +229,14 @@ describe("SidebarUnreadConclusionsSection", () => {
     // legacyHost intentionally has no workspaceTopicReadState support.
     sharedQueryClient.removeQueries({ queryKey: readKey, exact: true });
     try {
-      renderSection();
-      // Cold start without readSnapshot AND legacy-host bare finished are excluded from both unread UI and Dock count.
-      expect(within(container).queryByTestId("sidebar-unread-conclusions-section")).toBeNull();
+      renderUnreadPublisher();
+      // Cold start without readSnapshot AND legacy-host bare finished are excluded from Dock count; no UI is rendered.
+      expect(container.firstChild).toBeNull();
       expect(
         selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline),
       ).toBeUndefined();
 
-      // Loading readSnapshot before the reply confirms a readable unread conclusion -> section + Dock count 1.
+      // Loading readSnapshot before the reply confirms a readable unread conclusion -> Dock count 1.
       const unreadSnapshot: WorkspaceTopicReadSnapshot = {
         workspaceId,
         mainAgentId: agent.id,
@@ -516,12 +247,12 @@ describe("SidebarUnreadConclusionsSection", () => {
         revision: 1,
       };
       act(() => sharedQueryClient.setQueryData(readKey, unreadSnapshot));
-      expect(within(container).getByTestId("sidebar-unread-conclusions-section")).toBeTruthy();
+      expect(container.firstChild).toBeNull();
       expect(
         selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline),
       ).toBe(1);
 
-      // Marking read clears both the unread section and Dock count.
+      // Marking read clears Dock count.
       act(() =>
         sharedQueryClient.setQueryData(readKey, {
           ...unreadSnapshot,
@@ -530,12 +261,11 @@ describe("SidebarUnreadConclusionsSection", () => {
           revision: 2,
         }),
       );
-      expect(within(container).queryByTestId("sidebar-unread-conclusions-section")).toBeNull();
       expect(
         selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline),
       ).toBeUndefined();
 
-      // Manually marking the topic unread restores both section and Dock count to 1.
+      // Manually marking the topic unread restores Dock count to 1.
       act(() =>
         sharedQueryClient.setQueryData(readKey, {
           ...unreadSnapshot,
@@ -553,14 +283,12 @@ describe("SidebarUnreadConclusionsSection", () => {
           revision: 3,
         }),
       );
-      expect(within(container).getByTestId("sidebar-unread-conclusions-section")).toBeTruthy();
       expect(
         selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline),
       ).toBe(1);
 
-      // Evicting readSnapshot removes both the unread section and Dock count.
+      // Evicting readSnapshot removes Dock count.
       act(() => sharedQueryClient.removeQueries({ queryKey: readKey, exact: true }));
-      expect(within(container).queryByTestId("sidebar-unread-conclusions-section")).toBeNull();
       expect(
         selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline),
       ).toBeUndefined();
@@ -716,6 +444,8 @@ describe("SidebarUnreadConclusionsSection", () => {
     }
 
     await renderWorkspaceList({ groupMode: "project" });
+    // Retired far-left unread conclusions section must not render even when an unread conclusion exists.
+    expect(within(container).queryByTestId("sidebar-unread-conclusions-section")).toBeNull();
     // Project blocked row + independent unread ws-1 = 2; unselected 21st pinned row is hidden.
     expect(selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline)).toBe(
       2,

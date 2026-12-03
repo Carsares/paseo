@@ -26,6 +26,10 @@ import { useAppVisible } from "@/hooks/use-app-visible";
 import { useHostFeature } from "@/runtime/host-features";
 import { getHostRuntimeStore, useHostRuntimeConnectionStatuses } from "@/runtime/host-runtime";
 import { generateMessageId } from "@/types/stream";
+import {
+  matchesTopicReplyEntry,
+  topicReplyResolution,
+} from "@/agent-stream/subagent-reports/topic-reply-resolution";
 
 // COMPAT(workspaceTopicThreads): added in v0.18.0, remove gate after 2027-06-01.
 const FEATURE = "workspaceTopicThreads";
@@ -69,19 +73,22 @@ function entryUpdatedMs(entry: TopicThreadEntry): number {
   return Number.isFinite(created) ? created : -Infinity;
 }
 
+function compareEntryRevision(existing: TopicThreadEntry, incoming: TopicThreadEntry): number {
+  const existingMs = entryUpdatedMs(existing);
+  const incomingMs = entryUpdatedMs(incoming);
+  // Recovery can reset a pending entry with a newer timestamp. Use phase only
+  // for writes in the same millisecond, when a queued receipt can trail its completion.
+  return incomingMs === existingMs
+    ? entryPhase[incoming.status] - entryPhase[existing.status]
+    : incomingMs - existingMs;
+}
+
 function mergeEntry(
   existing: TopicThreadEntry,
   incoming: TopicThreadEntry,
   preferExistingOnTie = false,
 ): TopicThreadEntry {
-  const existingMs = entryUpdatedMs(existing);
-  const incomingMs = entryUpdatedMs(incoming);
-  // Recovery can reset a pending entry with a newer timestamp. Use phase only
-  // for writes in the same millisecond, when a queued receipt can trail its completion.
-  const order =
-    incomingMs === existingMs
-      ? entryPhase[incoming.status] - entryPhase[existing.status]
-      : incomingMs - existingMs;
+  const order = compareEntryRevision(existing, incoming);
   const useIncoming = order > 0 || (order === 0 && !preferExistingOnTie);
   const newer = useIncoming ? incoming : existing;
   const older = useIncoming ? existing : incoming;
@@ -344,7 +351,7 @@ export function upsertTopicThreadEntry(
   return next.sort(compareEntries);
 }
 
-export function applyTopicThreadEntryToCache(
+function cacheTopicThreadEntry(
   queryClient: QueryClient,
   serverId: string,
   payload: WorkspaceTopicThreadUpdatedMessage["payload"],
@@ -364,6 +371,37 @@ export function applyTopicThreadEntryToCache(
       anchor: payload.anchor,
     });
   }
+}
+
+export function applyTopicThreadEntryToCache(
+  queryClient: QueryClient,
+  serverId: string,
+  payload: WorkspaceTopicThreadUpdatedMessage["payload"],
+): void {
+  if (
+    payload.entry.workspaceId !== payload.workspaceId ||
+    payload.entry.mainAgentId !== payload.mainAgentId
+  )
+    return;
+  const { entry } = payload;
+  if (entry.role === "user_followup" && isCurrentTopicEntry(queryClient, serverId, entry)) {
+    void topicReplyResolution.observe({ serverId, ...payload }, [entry]);
+  }
+  cacheTopicThreadEntry(queryClient, serverId, payload);
+}
+
+function isCurrentTopicEntry(
+  queryClient: QueryClient,
+  serverId: string,
+  entry: TopicThreadEntry,
+): boolean {
+  const key = workspaceTopicEntriesQueryKey(serverId, entry.workspaceId, entry.mainAgentId);
+  const cached = queryClient
+    .getQueryData<TopicThreadEntry[]>(key)
+    ?.find((current) => current.entryId === entry.entryId);
+  if (!cached) return true;
+  const revision = compareEntryRevision(cached, entry);
+  return revision > 0 || (revision === 0 && cached.status === entry.status);
 }
 
 export function useWorkspaceTopicEntries(
@@ -405,13 +443,20 @@ export function useWorkspaceTopicEntries(
       const response = await client.listWorkspaceTopicEntries({ workspaceId, mainAgentId });
       signal.throwIfAborted();
       if (response.error) throw new Error(response.error);
+      if (response.workspaceId !== workspaceId) throw new Error("Unexpected topic workspace");
       if (response.anchors) {
         const incomingAnchors = response.anchors;
         queryClient.setQueryData<TopicAnchorSummary[]>(anchorsKey, (current) =>
           mergeFetchedAnchors(incomingAnchors, beforeFetch, current ?? []),
         );
       }
-      const entries = [...response.entries];
+      const entries = response.entries.filter(
+        (entry) => entry.workspaceId === workspaceId && entry.mainAgentId === mainAgentId,
+      );
+      void topicReplyResolution.observe(
+        { serverId, workspaceId, mainAgentId },
+        entries.filter((entry) => isCurrentTopicEntry(queryClient, serverId, entry)),
+      );
       entriesBeforeFetch.set(entries, beforeEntries);
       return entries;
     },
@@ -435,7 +480,7 @@ export function useWorkspaceTopicEntries(
 /** A reply response explicitly declined the request. Transport failures leave its result unknown. */
 export class TopicReplyRejectedError extends Error {}
 
-export async function replyToWorkspaceTopic(input: {
+interface WorkspaceTopicReplyInput {
   queryClient: QueryClient;
   serverId: string;
   workspaceId: string;
@@ -449,10 +494,68 @@ export async function replyToWorkspaceTopic(input: {
   text: string;
   routeMode?: TopicReplyRouteMode;
   attachments?: AgentAttachment[];
-}): Promise<WorkspaceTopicReplyResponse["payload"]> {
+  reportReply?: { reportId: string; reportScopeKey: string; expectedAgentId?: string };
+}
+
+async function acceptTopicReplyReceipt(
+  input: WorkspaceTopicReplyInput,
+  address: Parameters<typeof matchesTopicReplyEntry>[0],
+  response: WorkspaceTopicReplyResponse["payload"],
+): Promise<void> {
+  const { entry } = response;
+  if (
+    !entry ||
+    response.workspaceId !== input.workspaceId ||
+    response.topicKey !== input.topicKey ||
+    response.targetAgentId !== entry.routedAgentId ||
+    (response.error && entry.status !== "error")
+  )
+    return;
+  const matchesRequest = matchesTopicReplyEntry(address, entry);
+  const matchesRetry =
+    input.retryOfEntryId === entry.entryId &&
+    entry.sourceMessageId !== undefined &&
+    matchesTopicReplyEntry({ ...address, clientMessageId: entry.sourceMessageId }, entry);
+  if (!matchesRequest && !matchesRetry) return;
+
+  const confirmable = isCurrentTopicEntry(input.queryClient, input.serverId, entry);
+  cacheTopicThreadEntry(input.queryClient, input.serverId, {
+    workspaceId: input.workspaceId,
+    mainAgentId: input.mainAgentId,
+    entry,
+  });
+  if (confirmable) {
+    await topicReplyResolution.observe(address, [entry]);
+  }
+}
+
+export async function replyToWorkspaceTopic(
+  input: WorkspaceTopicReplyInput,
+): Promise<WorkspaceTopicReplyResponse["payload"]> {
   const client = getOnlineThreadClient(input.serverId);
   if (!client) throw new Error("Host is offline");
   const trimmedPreview = input.rootPromptPreview?.trim();
+  const address = {
+    serverId: input.serverId,
+    workspaceId: input.workspaceId,
+    mainAgentId: input.mainAgentId,
+    topicKey: input.topicKey,
+    taskId: input.taskId,
+    rootMessageId: input.rootMessageId,
+    clientMessageId: input.clientMessageId?.trim() || generateMessageId(),
+    text: input.text,
+    expectedAgentId: input.reportReply?.expectedAgentId,
+  };
+  if (input.reportReply) {
+    await topicReplyResolution.remember({ ...address, ...input.reportReply });
+  } else if (input.retryOfEntryId) {
+    const failed = input.queryClient
+      .getQueryData<TopicThreadEntry[]>(
+        workspaceTopicEntriesQueryKey(input.serverId, input.workspaceId, input.mainAgentId),
+      )
+      ?.find((entry) => entry.entryId === input.retryOfEntryId);
+    await topicReplyResolution.rememberRetry(address, input.retryOfEntryId, failed);
+  }
   const response = await client.replyWorkspaceTopic({
     workspaceId: input.workspaceId,
     mainAgentId: input.mainAgentId,
@@ -460,7 +563,7 @@ export async function replyToWorkspaceTopic(input: {
     ...(input.taskId ? { taskId: input.taskId } : {}),
     ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
     ...(trimmedPreview ? { rootPromptPreview: trimmedPreview } : {}),
-    clientMessageId: input.clientMessageId?.trim() || generateMessageId(),
+    clientMessageId: address.clientMessageId,
     text: input.text,
     ...(input.retryOfEntryId ? { retryOfEntryId: input.retryOfEntryId } : {}),
     ...(input.routeMode ? { routeMode: input.routeMode } : {}),
@@ -468,13 +571,7 @@ export async function replyToWorkspaceTopic(input: {
       ? { attachments: input.attachments }
       : {}),
   });
-  if (response.entry) {
-    applyTopicThreadEntryToCache(input.queryClient, input.serverId, {
-      workspaceId: input.workspaceId,
-      mainAgentId: input.mainAgentId,
-      entry: response.entry,
-    });
-  }
+  await acceptTopicReplyReceipt(input, address, response);
   if (response.error) throw new TopicReplyRejectedError(response.error);
   return response;
 }

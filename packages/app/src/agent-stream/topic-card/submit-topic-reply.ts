@@ -27,6 +27,12 @@ import {
 import { replyToWorkspaceTopic } from "@/topic-threads/queries";
 import { generateMessageId } from "@/types/stream";
 import { encodeImages } from "@/utils/encode-images";
+import { resolveBoundReplyReportId } from "../subagent-reports/model";
+import {
+  buildSubagentReportScopeKey,
+  normalizeSubagentReportResolutionScope,
+  useSubagentReportsStore,
+} from "../subagent-reports/store";
 
 function decodeBase64ToBytes(base64: string): Uint8Array {
   const binary = globalThis.atob(base64);
@@ -182,6 +188,8 @@ export type TopicReplyControl = NonNullable<ActiveTopicReplyTarget["control"]> &
   canWrite?: () => boolean;
   expectedBurstRecipient?: TopicBurstRecipient;
   burstQuotesInlined?: boolean;
+  /** Client-only report binding for the exact text of an inlined burst. */
+  boundReportId?: string;
 };
 
 export function resolveTopicBurstRecipient(input: {
@@ -278,9 +286,14 @@ function describeTopicSubmission(
   target: ActiveTopicReplyTarget,
   payload: MessagePayload,
   routeResolved = false,
+  control?: TopicReplyControl,
 ) {
   const trimmed = payload.text.trim();
   const route = routeResolved ? target.routeMode : resolveTopicReplyRoute(target, trimmed);
+  const inlinedReportId =
+    payload.burstTopic?.quotesInlined || payload.boundReportId || control?.boundReportId
+      ? resolveTopicReplyReportId(payload, control)
+      : null;
   const signature = buildSubmissionSignature(
     trimmed,
     JSON.stringify([
@@ -288,6 +301,7 @@ function describeTopicSubmission(
       target.taskId,
       target.rootMessageId,
       replyRouteIdentity(target, route),
+      ...(inlinedReportId ? [inlinedReportId] : []),
     ]),
     payload.attachments,
   );
@@ -493,6 +507,64 @@ function assertBurstThreadReceipt(
   }
 }
 
+function resolveTopicReplyReportId(
+  payload: MessagePayload,
+  control?: TopicReplyControl,
+): string | null {
+  if (
+    payload.boundReportId !== undefined &&
+    control?.boundReportId !== undefined &&
+    payload.boundReportId !== control.boundReportId
+  ) {
+    return null;
+  }
+  return resolveBoundReplyReportId({
+    text: payload.text,
+    attachments: payload.attachments,
+    boundReportId: payload.boundReportId ?? control?.boundReportId,
+    ...(payload.burstTopic ? { burstParts: payload.burstTopic.parts } : {}),
+  });
+}
+
+function resolveBoundSubagentReportReply(input: {
+  serverId: string;
+  workspaceId: string;
+  agentId: string;
+  payload: MessagePayload;
+  control?: TopicReplyControl;
+}): { reportId: string; reportScopeKey: string } | undefined {
+  const { serverId, workspaceId, agentId, payload, control } = input;
+  // Queued replies must own a frozen scope before they can resolve a report.
+  if (payload.reportResolutionScope === null) return;
+  const scope = normalizeSubagentReportResolutionScope(
+    payload.reportResolutionScope ?? { serverId, workspaceId, mainAgentId: agentId },
+  );
+  if (!scope) return;
+  const reportId = resolveTopicReplyReportId(payload, control);
+  if (!reportId) return;
+  return { reportId, reportScopeKey: buildSubagentReportScopeKey(scope) };
+}
+
+function recordBoundSubagentReportResolution(
+  input: Parameters<typeof resolveBoundSubagentReportReply>[0],
+): void {
+  const reply = resolveBoundSubagentReportReply(input);
+  if (reply)
+    useSubagentReportsStore
+      .getState()
+      .markReportResolvedByReply(reply.reportScopeKey, reply.reportId);
+}
+
+function describeTopicThreadReportReply(input: Parameters<typeof submitActiveTopicReply>[0]) {
+  const reportReply = resolveBoundSubagentReportReply(input);
+  if (!reportReply) return undefined;
+  const expected = input.control?.expectedBurstRecipient;
+  return {
+    ...reportReply,
+    expectedAgentId: expected?.kind === "main" ? expected.agentId : undefined,
+  };
+}
+
 export async function submitActiveTopicReply(input: {
   queryClient: QueryClient;
   serverId: string;
@@ -533,6 +605,7 @@ export async function submitActiveTopicReply(input: {
     input.control ? { ...activeReplyTopic, control: input.control } : activeReplyTopic,
     payload,
     input.control?.burstQuotesInlined !== undefined,
+    input.control,
   );
   assertBurstRecipient(input.control, effectiveRouteMode, agentId, activeReplyTopic);
   const clientMessageId =
@@ -547,12 +620,28 @@ export async function submitActiveTopicReply(input: {
   const client = runtimeSnapshot?.connectionStatus === "online" ? runtimeSnapshot.client : null;
 
   if (shouldQueueTopicReply(input.control, effectiveRouteMode)) {
-    return submitVerifiedQueueReply(input, client, baseWire, composedText, clientMessageId);
+    const queued = await submitVerifiedQueueReply(
+      input,
+      client,
+      baseWire,
+      composedText,
+      clientMessageId,
+    );
+    if (queued) {
+      recordBoundSubagentReportResolution({
+        serverId,
+        workspaceId,
+        agentId,
+        payload,
+        control: input.control,
+      });
+    }
+    return queued;
   }
 
   if (!supportsTopicThreads) {
     if (!client) throw new Error(disconnectedMessage);
-    return sendLegacyQuotedTopicReply({
+    const sentLegacy = await sendLegacyQuotedTopicReply({
       client,
       agentId,
       activeReplyTopic,
@@ -561,6 +650,16 @@ export async function submitActiveTopicReply(input: {
       clientMessageId,
       control: input.control,
     });
+    if (sentLegacy) {
+      recordBoundSubagentReportResolution({
+        serverId,
+        workspaceId,
+        agentId,
+        payload,
+        control: input.control,
+      });
+    }
+    return sentLegacy;
   }
 
   const attachmentsToSend = await prepareTopicThreadAttachments({
@@ -574,6 +673,7 @@ export async function submitActiveTopicReply(input: {
 
   assertTopicReplyWritable(input.control);
   const submittedText = composedText || "[attachment]";
+  const reportReply = describeTopicThreadReportReply(input);
   const receipt = await replyToWorkspaceTopic({
     queryClient,
     serverId,
@@ -587,6 +687,7 @@ export async function submitActiveTopicReply(input: {
     text: submittedText,
     routeMode: effectiveRouteMode,
     attachments: attachmentsToSend,
+    reportReply,
   });
   assertBurstThreadReceipt(input, receipt, clientMessageId, submittedText);
   return true;
@@ -715,6 +816,11 @@ export async function deliverQueuedTopicReply(input: {
     }
     const sent = await submitActiveTopicReply({
       ...scope,
+      payload: {
+        ...scope.payload,
+        // Queued topic replies only resolve reports when a trusted scope was frozen at enqueue time.
+        reportResolutionScope: scope.payload.reportResolutionScope ?? null,
+      },
       workspaceId,
       activeReplyTopic: target,
       control,

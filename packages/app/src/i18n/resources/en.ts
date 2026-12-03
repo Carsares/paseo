@@ -21,7 +21,6 @@ export const en = {
         newChanges: "New changes",
         reviewRequest: "Review requested",
         active: "Active",
-        inboxCount: "Unread conclusions: {{total}}",
       },
       historyFold: {
         collapse: "Collapse earlier items ({{count}})",
@@ -1593,11 +1592,6 @@ export const en = {
     },
     pinned: {
       title: "Pinned",
-    },
-    unreadConclusions: {
-      title: "Unread conclusions",
-      markAllRead: "Mark all read",
-      markRead: "Mark as read",
     },
     host: {
       noHost: "No host",

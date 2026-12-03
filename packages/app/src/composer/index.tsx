@@ -14,6 +14,15 @@ import {
   usesHostTopicQueue,
 } from "@/agent-stream/topic-card/submit-topic-reply";
 import {
+  createInlinedReportReplyBinding,
+  resolveBoundReplyReportId,
+} from "@/agent-stream/subagent-reports/model";
+import {
+  normalizeSubagentReportResolutionScope,
+  type PendingReportReplyIntent,
+  type SubagentReportResolutionScope,
+} from "@/agent-stream/subagent-reports/store";
+import {
   useComposerEditingSession,
   useComposerFullscreen,
   type ComposerEditingSession,
@@ -123,6 +132,7 @@ import {
   dispatchComposerAgentMessage,
   editQueuedComposerMessage,
   findForgeItemByOption,
+  hasBoundSubagentReportCandidate,
   isAttachmentSelectedForForgeItem,
   openComposerAttachment,
   pickAndPersistImages,
@@ -1607,6 +1617,115 @@ function assertRouteWritable(delivery: MainControlRouteDelivery | undefined, mes
   if (delivery && !delivery.canWrite()) throw new Error(message);
 }
 
+interface RecalledReportBinding {
+  /** Frozen originating scope. Null means that the queued reply cannot resolve reports. */
+  scope: SubagentReportResolutionScope | null;
+  quoteIds: ReadonlySet<string>;
+  inlinedBinding?: string;
+}
+
+const recalledReportBinding = new Map<string, RecalledReportBinding>();
+
+function hasRecalledReportQuote(
+  recalled: RecalledReportBinding | undefined,
+  attachments: readonly ComposerAttachment[],
+): boolean {
+  return Boolean(
+    recalled && attachments.some((item) => item.kind === "quote" && recalled.quoteIds.has(item.id)),
+  );
+}
+
+function clearRecalledReportBinding(owner: string): void {
+  recalledReportBinding.delete(owner);
+}
+
+function clearChangedInlinedReportBinding(owner: string, text: string): void {
+  const recalled = recalledReportBinding.get(owner);
+  if (
+    recalled?.inlinedBinding &&
+    !resolveBoundReplyReportId({ text, boundReportId: recalled.inlinedBinding })
+  ) {
+    if (recalled.quoteIds.size) {
+      recalledReportBinding.set(owner, { scope: recalled.scope, quoteIds: recalled.quoteIds });
+    } else {
+      clearRecalledReportBinding(owner);
+    }
+  }
+}
+
+function resolveDraftReportReply(
+  owner: string,
+  tail: BurstInput<ComposerAttachment>,
+  parts: readonly BurstInput<ComposerAttachment>[] = [tail],
+  payload?: ComposerBurstPayload,
+): Pick<MessagePayload, "boundReportId" | "reportResolutionScope"> {
+  const recalled = recalledReportBinding.get(owner);
+  const inlinedBinding = recalled?.inlinedBinding;
+  const usesRecalledBinding =
+    inlinedBinding && resolveBoundReplyReportId({ text: tail.text, boundReportId: inlinedBinding });
+  const usesRecalledQuote = parts.some((part) =>
+    hasRecalledReportQuote(recalled, part.attachments),
+  );
+  const scope = usesRecalledBinding || usesRecalledQuote ? recalled?.scope : undefined;
+  if (payload && payload.count > 1) {
+    // A recalled compound message is now a text part. Its original quote data is unavailable
+    // when merging it again, so don't choose a report based only on the other parts.
+    if (usesRecalledBinding) return { reportResolutionScope: null };
+    return {
+      boundReportId: createInlinedReportReplyBinding(payload.text, parts),
+      reportResolutionScope: scope,
+    };
+  }
+  return {
+    boundReportId: usesRecalledBinding ? inlinedBinding : undefined,
+    reportResolutionScope: scope,
+  };
+}
+
+function resolveComposerReportResolutionScope(
+  serverId: string,
+  workspaceId: string | null | undefined,
+  mainAgentId: string,
+): SubagentReportResolutionScope | undefined {
+  return normalizeSubagentReportResolutionScope(
+    workspaceId ? { serverId, workspaceId, mainAgentId } : undefined,
+  );
+}
+
+function resolveEffectiveSubmittedReportScope(input: {
+  serverId: string;
+  workspaceId: string | null | undefined;
+  mainAgentId: string;
+  explicitScope?: SubagentReportResolutionScope | null;
+}): SubagentReportResolutionScope | undefined {
+  if (input.explicitScope !== undefined) {
+    return normalizeSubagentReportResolutionScope(input.explicitScope);
+  }
+  return resolveComposerReportResolutionScope(input.serverId, input.workspaceId, input.mainAgentId);
+}
+
+function buildComposerOverridePayload(input: {
+  text: string;
+  attachments: ComposerAttachment[];
+  cwd: string;
+  clientMessageId?: string;
+  burstTopic?: MessagePayload["burstTopic"];
+  boundReportId?: string;
+  reportResolutionScope?: SubagentReportResolutionScope | null;
+}): MessagePayload {
+  return {
+    text: input.text,
+    attachments: input.attachments,
+    cwd: input.cwd,
+    ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
+    ...(input.burstTopic ? { burstTopic: input.burstTopic } : {}),
+    ...(input.boundReportId ? { boundReportId: input.boundReportId } : {}),
+    ...(input.reportResolutionScope !== undefined
+      ? { reportResolutionScope: input.reportResolutionScope }
+      : {}),
+  };
+}
+
 function getComposerDeliveryBehavior(
   delivery: MainControlRouteDelivery | undefined,
   cached: AppSettings | undefined,
@@ -1769,9 +1888,11 @@ function ComposerContentImpl({
     [serverId, agentId],
   );
   const routePreviewRef = useRef<ReturnType<typeof useMainControlRoutePreview> | null>(null);
+  const replacingSubmittedText = useRef(false);
   const setUserInput = useCallback<ComposerContentProps["onChangeText"]>(
     (text) => {
       if (!isHandoffLocked() && !useBurstSubmissionLocks.getState().has(burstLockScope)) {
+        if (!replacingSubmittedText.current) clearChangedInlinedReportBinding(draftOwner, text);
         if (burstEnabled && !text.trim() && attachments.length === 0) {
           forgetBurstTail(burstDraftKey);
         }
@@ -1784,6 +1905,7 @@ function ComposerContentImpl({
       burstDraftKey,
       burstEnabled,
       burstLockScope,
+      draftOwner,
       isHandoffLocked,
       onChangeText,
     ],
@@ -1827,6 +1949,7 @@ function ComposerContentImpl({
   });
   const clearSentAttachments = useCallback(
     (sent: readonly ComposerAttachment[]) => {
+      clearRecalledReportBinding(draftOwner);
       removeRecalledWorkspaceAttachments(draftOwner, sent);
       clearSentLiveAttachments(sent.filter(isLiveWorkspaceAttachment));
     },
@@ -1896,7 +2019,9 @@ function ComposerContentImpl({
   const [pendingNativeImagePastes, setPendingNativeImagePastes] = useState(0);
   const editingSession = useComposerEditingSession(inputMode, providedEditingSession);
   const isFullscreen = useComposerFullscreen(editingSession);
-  const [sendError, setSendError] = useState<string | null>(null);
+  const [sendError, setSendError] = useState<string | { message: string; queuedId: string } | null>(
+    null,
+  );
   const quoteCommandProvider =
     agentControls?.selectedProvider ??
     (commandDraft?.status === "ready" ? commandDraft.config.provider : agentState.provider);
@@ -1976,9 +2101,10 @@ function ComposerContentImpl({
         messageInputRef.current.replaceText(text, selection);
         return;
       }
+      if (!replacingSubmittedText.current) clearChangedInlinedReportBinding(draftOwner, text);
       onChangeText(text);
     },
-    [isHandoffLocked, onChangeText],
+    [draftOwner, isHandoffLocked, onChangeText],
   );
 
   const insertUserInput = useCallback(
@@ -2100,6 +2226,7 @@ function ComposerContentImpl({
         messageInputRef.current?.blur();
       }
       const clearCommandDraft = () => {
+        clearRecalledReportBinding(draftOwner);
         clearDraft("sent");
         replaceUserInput("");
         setSelectedAttachments([]);
@@ -2128,6 +2255,7 @@ function ComposerContentImpl({
       allowSideChat,
       blurOnSubmit,
       clearDraft,
+      draftOwner,
       agentId,
       serverId,
       onClientSlashCommand,
@@ -2144,6 +2272,7 @@ function ComposerContentImpl({
   const runPluginClientSlashCommand = useCallback(
     (resolved: { command: (typeof pluginClientSlashCommands)[number]; args: string }): boolean => {
       if (blurOnSubmit) messageInputRef.current?.blur();
+      clearRecalledReportBinding(draftOwner);
       clearDraft("sent");
       replaceUserInput("");
       setSelectedAttachments([]);
@@ -2159,7 +2288,14 @@ function ComposerContentImpl({
       });
       return true;
     },
-    [blurOnSubmit, clearDraft, replaceUserInput, resetSuppression, setSelectedAttachments],
+    [
+      blurOnSubmit,
+      clearDraft,
+      draftOwner,
+      replaceUserInput,
+      resetSuppression,
+      setSelectedAttachments,
+    ],
   );
 
   const { pickImages } = useImageAttachmentPicker();
@@ -2225,16 +2361,23 @@ function ComposerContentImpl({
       clientMessageId?: string,
       burstTopic?: MessagePayload["burstTopic"],
       delivery?: MainControlRouteDelivery,
+      boundReportId?: string,
+      reportResolutionScope?: SubagentReportResolutionScope | null,
+      onReportReplyDispatched?: (intent: PendingReportReplyIntent) => void,
     ) => {
       if (!clientMessageId) onMessageSent?.();
       if (useOverride && onSubmitMessage) {
-        await onSubmitMessage({
-          text,
-          attachments: submitAttachments,
-          cwd,
-          ...(clientMessageId ? { clientMessageId } : {}),
-          ...(burstTopic ? { burstTopic } : {}),
-        });
+        await onSubmitMessage(
+          buildComposerOverridePayload({
+            text,
+            attachments: submitAttachments,
+            cwd,
+            clientMessageId,
+            burstTopic,
+            boundReportId,
+            reportResolutionScope,
+          }),
+        );
       } else {
         if (!client) {
           throw new Error(t("workspace.terminal.hostDisconnected"));
@@ -2248,13 +2391,21 @@ function ComposerContentImpl({
           queryClient.getQueryData<AppSettings>(APP_SETTINGS_QUERY_KEY),
           appSettings.sendBehavior,
         );
+        const providerSnapshot = supportsSnapshot ? { client, serverId, cwd } : undefined;
         await dispatchComposerAgentMessage({
           client,
           agentId: recipientAgentId,
           provider: session?.agents.get(recipientAgentId)?.provider,
-          ...(supportsSnapshot ? { providerSnapshot: { client, serverId, cwd } } : {}),
+          providerSnapshot,
           text,
           attachments: submitAttachments,
+          boundReportId,
+          reportResolutionScope: resolveEffectiveSubmittedReportScope({
+            serverId,
+            workspaceId,
+            mainAgentId: agentId,
+            explicitScope: reportResolutionScope,
+          }),
           attachmentSubmitFormat: resolveComposerAttachmentSubmitFormat({
             supportsForgeAttachments: supportsForgeSearch,
           }),
@@ -2267,6 +2418,7 @@ function ComposerContentImpl({
             : encodeImages,
           submission: createMessageSubmissionWriter(serverId),
           clientMessageId,
+          onReportReplyDispatched,
           activeTurnBehavior,
           activeTurnId: resolveDeliveryTurn(activeTurnBehavior, session, recipientAgentId),
         });
@@ -2287,6 +2439,7 @@ function ComposerContentImpl({
       supportsForgeSearch,
       supportsSnapshot,
       t,
+      workspaceId,
     ],
   );
 
@@ -2406,11 +2559,23 @@ function ComposerContentImpl({
               }),
             }
           : undefined;
+      const reportReply = resolveDraftReportReply(draftOwner, {
+        text: queuedMessage,
+        attachments: queuedAttachments,
+      });
+      const reportResolutionScope = resolveEffectiveSubmittedReportScope({
+        serverId,
+        workspaceId,
+        mainAgentId: agentId,
+        explicitScope: reportReply.reportResolutionScope,
+      });
       const result = queueComposerMessage({
         agentId,
         text: queuedMessage,
         attachments: queuedAttachments,
         topicReply,
+        boundReportId: reportReply.boundReportId,
+        reportResolutionScope,
         queue: queueWriter,
       });
       if (!result.queued) return false;
@@ -2425,7 +2590,9 @@ function ComposerContentImpl({
     [
       agentId,
       cwd,
+      draftOwner,
       getSubmitBlockReason,
+      serverId,
       topicQueue,
       workspaceId,
       clearSentAttachments,
@@ -2446,6 +2613,10 @@ function ComposerContentImpl({
       if (!finish) return;
       const unlockTopicDraft = topicQueue && beginTopicComposerDraftSubmit(topicQueue.draftKey);
       try {
+        const reportReply = resolveDraftReportReply(draftOwner, {
+          text: outgoingMessage,
+          attachments: outgoingAttachments,
+        });
         const hostQueues = isHostQueueSubmission(outgoingMessage, outgoingAttachments);
         const result = await submitAgentInput({
           message: outgoingMessage,
@@ -2465,10 +2636,27 @@ function ComposerContentImpl({
             if (topicQueue || submitBehavior !== "preserve-and-lock") {
               beginSubmit(submitAttachments);
             }
-            await submitMessage(submitText, submitAttachments);
+            await submitMessage(
+              submitText,
+              submitAttachments,
+              true,
+              undefined,
+              undefined,
+              undefined,
+              reportReply.boundReportId,
+              reportReply.reportResolutionScope,
+            );
           },
           clearDraft,
-          setUserInput: replaceUserInput,
+          setUserInput: (text) => {
+            // The send path temporarily clears the editor and restores it on failure.
+            replacingSubmittedText.current = true;
+            try {
+              replaceUserInput(text);
+            } finally {
+              replacingSubmittedText.current = false;
+            }
+          },
           setAttachments: (nextAttachments) => {
             setSelectedAttachments(
               composerWorkspaceAttachment.userAttachmentsOnly(nextAttachments),
@@ -2495,6 +2683,7 @@ function ComposerContentImpl({
       beginSubmit,
       clearDraft,
       clearSentAttachments,
+      draftOwner,
       hasExternalContent,
       isHostQueueSubmission,
       isAgentRunning,
@@ -2705,6 +2894,7 @@ function ComposerContentImpl({
         return;
       }
       if (!stageBurst(input, delivery?.scope ?? null)) return;
+      clearChangedInlinedReportBinding(draftOwner, "");
       setBurstSubmissionError(burstScope);
       forgetBurstTail(burstDraftKey);
       moveWorkspaceAttachmentsToBurst(attachmentScopeKeys, outgoingAttachments);
@@ -2741,6 +2931,7 @@ function ComposerContentImpl({
       group,
       target,
       payload,
+      reportReply,
       deliver,
     }: {
       tail: BurstInput<ComposerAttachment>;
@@ -2748,6 +2939,7 @@ function ComposerContentImpl({
       group: string | null;
       target: unknown;
       payload: ComposerBurstPayload;
+      reportReply: ReturnType<typeof resolveDraftReportReply>;
       deliver: (messageId: string) => Promise<void>;
     }) => {
       if (payload.count === 0) return;
@@ -2770,7 +2962,7 @@ function ComposerContentImpl({
         const groupId = group ?? burstTailGroupId(burstDraftKey, receipt.revision);
         const id = rememberBurstSubmission(
           groupId,
-          [serverId, workspaceId, agentId, target],
+          [serverId, workspaceId, agentId, target, reportReply],
           payload,
         );
         if (blurOnSubmit) messageInputRef.current?.blur();
@@ -2830,12 +3022,14 @@ function ComposerContentImpl({
         profile: delivery?.attachmentProfile,
         quoteFormat: delivery ? "blockquote" : undefined,
       });
+      const reportReply = resolveDraftReportReply(draftOwner, tail, parts, payload);
       return runBurstSubmission({
         tail,
         segments: burstSegments,
         group: burstGroupId,
         target: delivery?.scope,
         payload,
+        reportReply,
         deliver: (id) =>
           submitMessage(
             payload.text,
@@ -2843,6 +3037,9 @@ function ComposerContentImpl({
             !resolveBurstTopicDelivery || Boolean(delivery),
             id,
             delivery ? { delivery, parts, quotesInlined: payload.count > 1 } : undefined,
+            undefined,
+            reportReply.boundReportId,
+            reportReply.reportResolutionScope,
           ),
       });
     },
@@ -2850,6 +3047,7 @@ function ComposerContentImpl({
       burstDestination,
       burstGroupId,
       burstSegments,
+      draftOwner,
       isBurstBlocked,
       rejectBurstTarget,
       resolveBurstTopicDelivery,
@@ -2930,6 +3128,8 @@ function ComposerContentImpl({
       queueRequested = false,
     ) => {
       const canWrite = () => delivery.canWrite() && guard();
+      const routeParts =
+        tail.text.trim() || tail.attachments.length ? [...routeSegments, tail] : routeSegments;
       const payload = buildComposerBurstPayload(routeSegments, tail, {
         format: resolveComposerAttachmentSubmitFormat({
           supportsForgeAttachments: supportsForgeSearch,
@@ -2937,17 +3137,31 @@ function ComposerContentImpl({
         profile: delivery.attachmentProfile,
         quoteFormat: delivery.target.kind === "topic" ? "blockquote" : undefined,
       });
+      const reportReply = resolveDraftReportReply(draftOwner, tail, routeParts, payload);
+      const routeQueuedReportScope = resolveEffectiveSubmittedReportScope({
+        serverId,
+        workspaceId,
+        mainAgentId: agentId,
+        explicitScope: reportReply.reportResolutionScope,
+      });
       void runBurstSubmission({
         tail,
         segments: routeSegments,
         group: usesBurstSend ? burstGroupId : null,
         target: delivery.key,
         payload,
+        reportReply,
         deliver: async (clientMessageId) => {
           if (!canWrite()) throw new Error(t("topicWorkbench.control.targetChanged"));
           if (delivery.submit) {
             await delivery.submit(
-              { text: payload.text, attachments: payload.attachments, cwd, clientMessageId },
+              {
+                text: payload.text,
+                attachments: payload.attachments,
+                cwd,
+                clientMessageId,
+                ...reportReply,
+              },
               payload.count > 1,
               canWrite,
             );
@@ -2969,6 +3183,8 @@ function ComposerContentImpl({
                 agentId: recipientId,
                 text: payload.text,
                 attachments: payload.attachments,
+                boundReportId: reportReply.boundReportId,
+                reportResolutionScope: routeQueuedReportScope,
                 queue: queueWriter,
               });
               if (!queued) throw new Error(t("composer.errors.failedToSend"));
@@ -2983,14 +3199,18 @@ function ComposerContentImpl({
               clientMessageId,
               undefined,
               { ...delivery, canWrite },
+              reportReply.boundReportId,
+              reportReply.reportResolutionScope,
             );
           }
         },
       });
     },
     [
+      agentId,
       burstGroupId,
       cwd,
+      draftOwner,
       onMessageSent,
       queryClient,
       queueWriter,
@@ -3001,6 +3221,7 @@ function ComposerContentImpl({
       supportsForgeSearch,
       t,
       usesBurstSend,
+      workspaceId,
     ],
   );
 
@@ -3562,6 +3783,27 @@ function ComposerContentImpl({
           if (item.topicReply || topicDraftKey || topicQueue || input.getInputSnapshot().text) {
             return false;
           }
+          const inlinedBinding = resolveBoundReplyReportId({
+            text: item.text,
+            boundReportId: item.boundReportId,
+          })
+            ? item.boundReportId
+            : undefined;
+          const quoteIds = new Set(
+            item.attachments.flatMap((attachment) =>
+              attachment.kind === "quote" && attachment.reportId ? [attachment.id] : [],
+            ),
+          );
+          const hasReportOwnership = Boolean(inlinedBinding || quoteIds.size);
+          if (
+            hasReportOwnership &&
+            (hasBoundSubagentReportCandidate(selectedAttachments) ||
+              [...burstBoxes.values()].some(({ segments }) =>
+                segments.some((part) => hasBoundSubagentReportCandidate(part.attachments)),
+              ))
+          ) {
+            return false;
+          }
           const workspace = item.attachments.filter(composerWorkspaceAttachment.is);
           const currentContext = useWorkspaceAttachmentsStore.getState().attachmentsByScope;
           const keys = new Set(
@@ -3582,6 +3824,16 @@ function ComposerContentImpl({
             const user = composerWorkspaceAttachment.userAttachmentsOnly(item.attachments);
             setSelectedAttachments((current) => [...current, ...user]);
             retainRecalledWorkspaceAttachments(draftOwner, workspace);
+            if (hasReportOwnership) {
+              recalledReportBinding.set(draftOwner, {
+                scope:
+                  item.boundReportId === undefined || resolveBoundReplyReportId(item)
+                    ? (normalizeSubagentReportResolutionScope(item.reportResolutionScope) ?? null)
+                    : null,
+                quoteIds,
+                inlinedBinding,
+              });
+            }
             // Web normally publishes editor text after paint. Save it before removing the item.
             useDraftStore.getState().editDraftText({ draftKey: burstDraftKey, text: item.text });
             input.replaceText(item.text);
@@ -3592,22 +3844,34 @@ function ComposerContentImpl({
         },
       });
       if (!edited && !fromShortcut) {
-        toastErrorRef.current(
-          t("composer.errors.clearDraftToEditQueue", {
-            defaultValue: "Open the matching empty draft to edit this queued message.",
-          }),
-        );
+        const item = queueWriter.read(agentId).find((queued) => queued.id === id);
+        if (item?.reportReplyUncertainty) {
+          setSendError({
+            queuedId: id,
+            message: t("composer.errors.checkQueuedReportReplyBeforeEditing", {
+              defaultValue: "Send not confirmed. Use Send now to check this reply.",
+            }),
+          });
+        } else {
+          toastErrorRef.current(
+            t("composer.errors.clearDraftToEditQueue", {
+              defaultValue: "Open the matching empty draft to edit this queued message.",
+            }),
+          );
+        }
       }
       return edited;
     },
     [
       agentId,
       attachmentScopeKeys,
+      burstBoxes,
       burstDraftKey,
       canMutateDraft,
       draftOwner,
       hasPendingAttachmentWork,
       queueWriter,
+      selectedAttachments,
       serverId,
       setSelectedAttachments,
       t,
@@ -3648,36 +3912,80 @@ function ComposerContentImpl({
     async (id: string) => {
       const finish = beginComposerWork(serverId, agentId, "submit");
       if (!finish) return;
+      const runtime = getHostRuntimeStore();
       // Reuse the regular send path; server-side send atomically interrupts any active run.
       let recovered = false;
+      const finishQueueWork = runtime.beginQueuedAgentMessageWork(serverId, agentId);
       try {
+        if (!finishQueueWork) return;
         const result = await sendQueuedComposerMessageNow({
           agentId,
           messageId: id,
           queue: queueWriter,
-          submitMessage: ({ text, attachments: queuedAttachments, topicReply }) => {
+          reportReplyOutcome: client ? { serverId, client } : undefined,
+          unconfirmedReportReplyMessage: t("composer.errors.reportReplyUnconfirmed", {
+            defaultValue: "Send not confirmed. Try checking again.",
+          }),
+          submitMessage: async (
+            {
+              text,
+              attachments: queuedAttachments,
+              topicReply,
+              boundReportId,
+              reportResolutionScope,
+            },
+            meta,
+          ) => {
             if (topicReply) {
               if (!onDeliverQueuedTopic) throw new Error(t("composer.errors.failedToSend"));
               return onDeliverQueuedTopic(topicReply, {
                 text,
                 attachments: queuedAttachments,
                 cwd,
+                ...(boundReportId ? { boundReportId } : {}),
+                reportResolutionScope: reportResolutionScope ?? null,
               });
             }
-            return submitMessage(text, queuedAttachments, !topicQueue);
+            const isReportReply = Boolean(boundReportId || reportResolutionScope);
+            return submitMessage(
+              text,
+              queuedAttachments,
+              !topicQueue,
+              isReportReply ? meta.messageId : undefined,
+              undefined,
+              undefined,
+              boundReportId,
+              reportResolutionScope ?? null,
+              isReportReply ? meta.markReportReplyDispatched : undefined,
+            );
           },
           failedToSendMessage: t("composer.errors.failedToSend"),
         });
         if (result.status === "failed") {
           setSendError(result.errorMessage);
+        } else if (result.status === "unconfirmed") {
+          setSendError({ message: result.errorMessage, queuedId: id });
+        } else if (result.status === "recovered") {
+          setSendError(null);
         }
         recovered = result.status === "recovered";
       } finally {
         finish();
-        if (recovered) getHostRuntimeStore().resumeQueueAfterTopicRecovery(serverId, agentId);
+        if (recovered) runtime.resumeQueueAfterTopicRecovery(serverId, agentId);
+        finishQueueWork?.();
       }
     },
-    [agentId, cwd, onDeliverQueuedTopic, queueWriter, serverId, submitMessage, t, topicQueue],
+    [
+      agentId,
+      client,
+      cwd,
+      onDeliverQueuedTopic,
+      queueWriter,
+      serverId,
+      submitMessage,
+      t,
+      topicQueue,
+    ],
   );
 
   const handleQueue = useCallback(
@@ -4181,7 +4489,16 @@ function ComposerContentImpl({
       ) : null,
     [burstAvailable, burstEnabled, burstSegments.length, handleToggleBurst, isSubmitDisabled],
   );
-  const displayError = submitBlockReason || externalError || burstError || sendError;
+  let visibleSendError: string | null = null;
+  if (typeof sendError === "string") {
+    visibleSendError = sendError;
+  } else if (
+    sendError &&
+    queuedMessages.some((item) => item.id === sendError.queuedId && item.reportReplyUncertainty)
+  ) {
+    visibleSendError = sendError.message;
+  }
+  const displayError = submitBlockReason || externalError || burstError || visibleSendError;
   const sendErrorNode = useMemo(() => {
     if (!displayError && !recoveredPaste) return null;
     return (

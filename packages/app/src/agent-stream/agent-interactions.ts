@@ -61,8 +61,13 @@ export interface AgentSourceInfo {
   taskId?: string;
   rootMessageId?: string;
   sourceMessageId?: string;
+  /** Exact stream item ID for this projected source event (client-only). */
+  streamItemId?: string;
   reportStatus?: AgentMessage["reportStatus"];
   reportSummary?: AgentMessage["reportSummary"];
+  reportKind?: AgentMessage["reportKind"];
+  reportCreatedAt?: AgentMessage["reportCreatedAt"];
+  reportLastActiveAt?: AgentMessage["reportLastActiveAt"];
   status: AgentSourceStatus;
 }
 
@@ -120,7 +125,11 @@ export function requiresAgentSourceExpansion(status: AgentSourceStatus): boolean
   );
 }
 
-function sourceInfo(message: AgentMessage, sourceMessageId?: string): AgentSourceInfo {
+function sourceInfo(
+  message: AgentMessage,
+  sourceMessageId?: string,
+  streamItemId?: string,
+): AgentSourceInfo {
   return {
     event: message.event,
     sender: message.sender,
@@ -128,8 +137,12 @@ function sourceInfo(message: AgentMessage, sourceMessageId?: string): AgentSourc
     ...(message.taskId ? { taskId: message.taskId } : {}),
     ...(message.rootMessageId ? { rootMessageId: message.rootMessageId } : {}),
     ...(sourceMessageId ? { sourceMessageId } : {}),
+    ...(streamItemId ? { streamItemId } : {}),
     ...(message.reportStatus ? { reportStatus: message.reportStatus } : {}),
     ...(message.reportSummary?.length ? { reportSummary: message.reportSummary } : {}),
+    ...(message.reportKind ? { reportKind: message.reportKind } : {}),
+    ...(message.reportCreatedAt ? { reportCreatedAt: message.reportCreatedAt } : {}),
+    ...(message.reportLastActiveAt ? { reportLastActiveAt: message.reportLastActiveAt } : {}),
     status: resolveAgentSourceStatus(message),
   };
 }
@@ -156,6 +169,12 @@ function sameSourceTurn(previous: StreamItem | undefined, current: StreamItem): 
   return previous?.turnId !== undefined && previous.turnId === current.turnId;
 }
 
+function sourceGroupEntryKey(source: AgentSourceInfo): string {
+  const baseKey = agentSourceKey(source);
+  if (!source.reportKind) return baseKey;
+  return JSON.stringify([baseKey, source.streamItemId ?? source.sourceMessageId ?? null]);
+}
+
 function makeSourceGroup(
   run: readonly StreamItem[],
   sources: readonly AgentSourceInfo[],
@@ -163,7 +182,7 @@ function makeSourceGroup(
   return {
     firstItemId: run[0]!.id,
     itemCount: run.length,
-    sources: [...new Map(sources.map((source) => [agentSourceKey(source), source])).values()],
+    sources: [...new Map(sources.map((source) => [sourceGroupEntryKey(source), source])).values()],
     sourcesByItemId: new Map(run.map((item, index) => [item.id, sources[index]!])),
     requiresExpansion: sources.some((source) => requiresAgentSourceExpansion(source.status)),
   };
@@ -190,7 +209,7 @@ function buildAgentSourceGroups(
     if (!message || !sameSourceTurn(run.at(-1), item)) finishRun();
     if (!message) continue;
     run.push(item);
-    infos.push(sourceInfo(message, getSourceMessageId(item)));
+    infos.push(sourceInfo(message, getSourceMessageId(item), item.id));
   }
   finishRun();
   return groups;

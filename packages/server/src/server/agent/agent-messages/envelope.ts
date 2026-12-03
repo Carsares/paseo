@@ -3,7 +3,12 @@ import { WORKSPACE_TASK_LEDGER_HEADER } from "../task-ledger/index.js";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { AgentReportBlockerCategorySchema } from "@getpaseo/protocol/agent-message";
+import {
+  AgentReportBlockerCategorySchema,
+  AgentReportKindSchema,
+  type AgentMessage as AgentMessageMetadata,
+} from "@getpaseo/protocol/agent-message";
+import { isFinishedReportNotification, resolveReportKind } from "./report-kind.js";
 import { z } from "zod";
 import type {
   AgentPromptContentBlock,
@@ -48,6 +53,12 @@ const peerWorkspaceMetadataSchema = z.strictObject({
   subject: z.string().min(1).optional(),
 });
 
+const reportFields = {
+  reportKind: AgentReportKindSchema.optional(),
+  reportCreatedAt: z.iso.datetime().optional(),
+  reportLastActiveAt: z.iso.datetime().optional(),
+};
+
 const sourceSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("change-request-update"),
@@ -59,6 +70,8 @@ const sourceSchema = z.discriminatedUnion("kind", [
     serverId: z.string().min(1).optional(),
     title: z.string().min(1).optional(),
     reportStatus: z.enum(["completed", "blocked"]).optional(),
+    reportCorrelationId: z.string().min(1).optional(),
+    ...reportFields,
     blockerCategory: AgentReportBlockerCategorySchema.optional(),
     escalateToParent: z.boolean().optional(),
     taskId: z.string().min(1).optional(),
@@ -86,6 +99,7 @@ const sourceSchema = z.discriminatedUnion("kind", [
     serverId: z.string().min(1).optional(),
     title: z.string().min(1).optional(),
     event: z.enum(["finished", "errored", "permission-required", "closed"]),
+    ...reportFields,
     taskId: z.string().min(1).optional(),
     rootMessageId: z.string().min(1).optional(),
   }),
@@ -793,11 +807,19 @@ function formatPeerWorkspaceEnvelope(
 }
 
 function formatReportAttributes(source: AgentPromptSource | null) {
-  if (source?.kind !== "agent-message") return "";
+  if (source?.kind !== "agent-message" && source?.kind !== "agent-notification") return "";
   return (
-    xmlAttr("report-status", source.reportStatus) +
-    (source.reportStatus === "blocked" ? xmlAttr("blocker-category", source.blockerCategory) : "") +
-    (source.escalateToParent === true ? ' escalate-to-parent="true"' : "")
+    xmlAttr("report-kind", source.reportKind) +
+    xmlAttr("report-created-at", source.reportCreatedAt) +
+    xmlAttr("report-last-active-at", source.reportLastActiveAt) +
+    (source.kind === "agent-message"
+      ? xmlAttr("report-status", source.reportStatus) +
+        xmlAttr("report-correlation-id", source.reportCorrelationId) +
+        (source.reportStatus === "blocked"
+          ? xmlAttr("blocker-category", source.blockerCategory)
+          : "") +
+        (source.escalateToParent === true ? ' escalate-to-parent="true"' : "")
+      : "")
   );
 }
 
@@ -857,6 +879,24 @@ function parsePeerWorkspaceEnvelope(
   return { id, source: peerSource.data, text: cleanBody };
 }
 
+function parseReportAttributes(attributes: ReadonlyMap<string, string>) {
+  const reportStatus = attributes.get("report-status");
+  const reportCorrelationId = attributes.get("report-correlation-id");
+  const reportKind = attributes.get("report-kind");
+  const reportCreatedAt = attributes.get("report-created-at");
+  const reportLastActiveAt = attributes.get("report-last-active-at");
+  const blockerCategory = attributes.get("blocker-category");
+  return {
+    ...(reportStatus !== undefined ? { reportStatus } : {}),
+    ...(reportCorrelationId !== undefined ? { reportCorrelationId } : {}),
+    ...(reportKind !== undefined ? { reportKind } : {}),
+    ...(reportCreatedAt !== undefined ? { reportCreatedAt } : {}),
+    ...(reportLastActiveAt !== undefined ? { reportLastActiveAt } : {}),
+    ...(reportStatus === "blocked" && blockerCategory !== undefined ? { blockerCategory } : {}),
+    ...(attributes.get("escalate-to-parent") === "true" ? { escalateToParent: true } : {}),
+  };
+}
+
 export function parseAgentMessage(text: string): AgentMessage | null {
   const envelope = /^<paseo-system((?:\s+[a-z-]+="[^"<>]*")+)>\n([\s\S]*)\n<\/paseo-system>$/.exec(
     text,
@@ -886,11 +926,7 @@ export function parseAgentMessage(text: string): AgentMessage | null {
     event: attributes.get("event"),
     title: attributes.get("source-agent-title"),
     url: attributes.get("source-url"),
-    ...(attributes.has("report-status") ? { reportStatus: attributes.get("report-status") } : {}),
-    ...(attributes.get("report-status") === "blocked" && attributes.has("blocker-category")
-      ? { blockerCategory: attributes.get("blocker-category") }
-      : {}),
-    ...(attributes.get("escalate-to-parent") === "true" ? { escalateToParent: true } : {}),
+    ...parseReportAttributes(attributes),
     ...(attributes.has("task-id") ? { taskId: attributes.get("task-id") } : {}),
     ...(attributes.has("root-message-id")
       ? { rootMessageId: attributes.get("root-message-id") }
@@ -1145,9 +1181,17 @@ export function projectedPeerMessagePrefix(
 }
 
 function reportMetadata(source: Extract<AgentPromptSource, { kind: "agent-message" }>) {
-  const { reportStatus, blockerCategory, escalateToParent, taskId, rootMessageId } = source;
+  const {
+    reportStatus,
+    reportCorrelationId,
+    blockerCategory,
+    escalateToParent,
+    taskId,
+    rootMessageId,
+  } = source;
   return {
     ...(reportStatus ? { reportStatus } : {}),
+    ...(reportCorrelationId ? { reportCorrelationId } : {}),
     ...(reportStatus === "blocked" && blockerCategory ? { blockerCategory } : {}),
     ...(escalateToParent === true ? { escalateToParent: true } : {}),
     ...(taskId ? { taskId } : {}),
@@ -1156,7 +1200,7 @@ function reportMetadata(source: Extract<AgentPromptSource, { kind: "agent-messag
 }
 
 function projectAgentMessage(item: AgentTimelineItem): AgentTimelineItem | null {
-  if (item.type !== "user_message") return item;
+  if (item.type !== "user_message") return normalizeTimelineReport(item);
   const message = parseAgentMessage(item.text);
   if (!message) {
     if (!isSystemInjectedEnvelope(item.text)) return item;
@@ -1221,7 +1265,7 @@ function projectAgentMessage(item: AgentTimelineItem): AgentTimelineItem | null 
       detail: { type: "plain_text", text: projectedText, icon: "bot" },
     };
   }
-  return {
+  return normalizeTimelineReport({
     type: "tool_call",
     callId: `paseo-agent-message:${message.id}`,
     agentMessage: {
@@ -1233,6 +1277,9 @@ function projectAgentMessage(item: AgentTimelineItem): AgentTimelineItem | null 
       },
       text: message.text,
       ...(source.kind === "agent-message" ? reportMetadata(source) : {}),
+      ...(source.reportKind ? { reportKind: source.reportKind } : {}),
+      ...(source.reportCreatedAt ? { reportCreatedAt: source.reportCreatedAt } : {}),
+      ...(source.reportLastActiveAt ? { reportLastActiveAt: source.reportLastActiveAt } : {}),
     },
     // COMPAT(agentMessageToolEnvelope): added in v0.11.1; remove after 2027-04-08
     // once clients can accept a dedicated timeline variant. Older clients still
@@ -1241,7 +1288,22 @@ function projectAgentMessage(item: AgentTimelineItem): AgentTimelineItem | null 
     status: "completed",
     error: null,
     detail: { type: "plain_text", text: message.text, icon: "bot" },
-  };
+  });
+}
+
+export function normalizeTimelineReport(item: AgentTimelineItem): AgentTimelineItem {
+  if (item.type !== "tool_call" || !item.agentMessage) return item;
+  const message: AgentMessageMetadata = item.agentMessage;
+  if (
+    !message.reportStatus &&
+    !message.reportKind &&
+    !(message.event === "finished" && isFinishedReportNotification(message.text))
+  )
+    return item;
+  const reportKind = resolveReportKind(message);
+  return reportKind === message.reportKind
+    ? item
+    : { ...item, agentMessage: { ...message, reportKind } };
 }
 
 /**

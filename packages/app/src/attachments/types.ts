@@ -108,6 +108,8 @@ export interface QuoteTopicSourceMetadata {
   rootMessageId?: string;
   taskId?: string;
   sourceMessageId?: string;
+  /** Client-only canonical subagent report ID. Never serialized into prompt text or wire payloads. */
+  reportId?: string;
   /** The known author of the quoted text, independent of the card label. */
   sourceTitle?: string;
   sourceAgentId?: string;

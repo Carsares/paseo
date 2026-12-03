@@ -35,7 +35,6 @@ export const ko: TranslationResources = {
         newChanges: "새 변경 사항",
         reviewRequest: "검토 요청",
         active: "진행 중",
-        inboxCount: "읽지 않은 결론: {{total}}건",
       },
       historyFold: {
         collapse: "이전 항목 접기 ({{count}}개)",
@@ -1606,11 +1605,6 @@ export const ko: TranslationResources = {
     },
     pinned: {
       title: "고정됨",
-    },
-    unreadConclusions: {
-      title: "확인하지 않은 결론",
-      markAllRead: "모두 읽음으로 표시",
-      markRead: "읽음으로 표시",
     },
     host: {
       noHost: "호스트 없음",

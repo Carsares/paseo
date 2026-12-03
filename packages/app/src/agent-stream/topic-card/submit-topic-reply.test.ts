@@ -6,7 +6,19 @@ import type { ComposerAttachment } from "@/attachments/types";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import { useSessionStore } from "@/stores/session-store";
 import { encodeImages } from "@/utils/encode-images";
+import {
+  dispatchComposerAgentMessage,
+  queueComposerMessage,
+  sendQueuedComposerMessageNow,
+} from "@/composer/actions";
 import { submitAgentInput } from "@/composer/submit";
+import {
+  buildSubagentReportCanonicalIdLookup,
+  createInlinedReportReplyBinding,
+  projectSubagentReports,
+  resolveCanonicalSubagentReportIdForStreamItem,
+} from "../subagent-reports/model";
+import { buildSubagentReportScopeKey, useSubagentReportsStore } from "../subagent-reports/store";
 import {
   clearInlineTopicTailSubmission,
   deliverQueuedTopicReply,
@@ -463,6 +475,26 @@ it("separates group and normal submission IDs for a shared draft key", () => {
   finishTopicSubmission(key, ordinary);
 });
 
+it("reuses a merged reply ID only for the same report when two quotes render identically", () => {
+  const key = "identical-rendered-report-intents";
+  const target = { topicKey: "msg:root", promptPreview: "", routeMode: "main" as const };
+  const text = "Part 1:\n> Confirm\n\nProceed\n\nPart 2:\nCheck logs";
+  const payloadFor = (reportId: string) => ({
+    text,
+    attachments: [],
+    cwd: "",
+    boundReportId: createInlinedReportReplyBinding(text, [
+      { text: "Proceed", attachments: [{ kind: "quote", reportId }] },
+      { text: "Check logs" },
+    ]),
+  });
+  const a = payloadFor("stream:report-a");
+  const b = payloadFor("stream:report-b");
+  const first = rememberTopicSubmission(key, target, a);
+  expect(rememberTopicSubmission(key, target, a)).toBe(first);
+  expect(rememberTopicSubmission(key, target, b)).not.toBe(first);
+});
+
 it("invalidates the deleted tail without forgetting the staged group's send", () => {
   const key = "inline-tail-scope";
   const target = { topicKey: "msg:root", promptPreview: "", routeMode: "main" as const };
@@ -776,4 +808,634 @@ it("keeps a queued @main reply from sending without current write access", async
     host.mockRestore();
     vi.restoreAllMocks();
   }
+});
+
+describe("subagent confirmation report resolution on verified reply receipt", () => {
+  const SCOPE_KEY = buildSubagentReportScopeKey({
+    serverId: SERVER_ID,
+    workspaceId: WORKSPACE_ID,
+    mainAgentId: MAIN_AGENT_ID,
+  });
+  const OTHER_SCOPE_KEY = buildSubagentReportScopeKey({
+    serverId: SERVER_ID,
+    workspaceId: "ws-other",
+    mainAgentId: MAIN_AGENT_ID,
+  });
+  const REPORT_A = "stream:shared-msg";
+  const REPORT_B = "stream:other-report";
+
+  beforeEach(() => {
+    useSubagentReportsStore.getState().resetAll();
+  });
+
+  afterEach(() => {
+    useSubagentReportsStore.getState().resetAll();
+    vi.restoreAllMocks();
+  });
+
+  it("records a single exact canonical reportId only after replyWorkspaceTopic succeeds without error, rejecting failures, forged text, quote-only, ambiguous, and combined quotes", async () => {
+    const replyWorkspaceTopic = vi.fn();
+    const sendAgentMessage = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(getHostRuntimeStore(), "getSnapshot").mockReturnValue({
+      connectionStatus: "online",
+      client: { replyWorkspaceTopic, sendAgentMessage },
+    } as never);
+
+    const topic = {
+      topicKey: "task:T-1",
+      taskId: "T-1",
+      rootMessageId: "root-1",
+      promptPreview: "Deploy change",
+      routeMode: "auto" as const,
+    };
+    const quoteA = createQuoteAttachment({
+      id: "qa",
+      text: "Approve worker A",
+      topicKey: "task:T-1",
+      taskId: "T-1",
+      rootMessageId: "root-1",
+      sourceMessageId: "shared-msg",
+      reportId: REPORT_A,
+    });
+    const quoteB = createQuoteAttachment({
+      id: "qb",
+      text: "Approve worker B",
+      topicKey: "task:T-1",
+      taskId: "T-1",
+      rootMessageId: "root-1",
+      sourceMessageId: "shared-msg",
+      reportId: REPORT_B,
+    });
+    const sourceOnlyQuote = createQuoteAttachment({
+      id: "q-src-only",
+      text: "Missing canonical reportId",
+      topicKey: "task:T-1",
+      taskId: "T-1",
+      rootMessageId: "root-1",
+      sourceMessageId: "shared-msg",
+    });
+
+    const sendWith = (payload: {
+      text: string;
+      attachments: ComposerAttachment[];
+      boundReportId?: string;
+      burstTopic?: Parameters<typeof submitActiveTopicReply>[0]["payload"]["burstTopic"];
+    }) =>
+      submitActiveTopicReply({
+        queryClient: new QueryClient(),
+        serverId: SERVER_ID,
+        workspaceId: WORKSPACE_ID,
+        agentId: MAIN_AGENT_ID,
+        activeReplyTopic: topic,
+        payload: { cwd: "/repo", ...payload },
+        supportsTopicThreads: true,
+        supportsForgeAttachments: true,
+        disconnectedMessage: "Host disconnected",
+      });
+
+    // 1. RPC rejection must NOT resolve REPORT_A.
+    replyWorkspaceTopic.mockRejectedValueOnce(new Error("Host rejected"));
+    await expect(sendWith({ text: "Approved", attachments: [quoteA] })).rejects.toThrow(
+      "Host rejected",
+    );
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toBeUndefined();
+
+    const receipt = (
+      request: { text: string; clientMessageId: string },
+      status: "queued" | "error" | "completed",
+      mismatch = {},
+    ) => ({
+      requestId: "topic-reply",
+      workspaceId: WORKSPACE_ID,
+      topicKey: topic.topicKey,
+      routedTo: "lead" as const,
+      targetAgentId: "sub-a",
+      error: null,
+      entry: {
+        entryId: `e-${request.clientMessageId}`,
+        workspaceId: WORKSPACE_ID,
+        mainAgentId: MAIN_AGENT_ID,
+        topicKey: topic.topicKey,
+        taskId: topic.taskId,
+        rootMessageId: topic.rootMessageId,
+        sourceMessageId: request.clientMessageId,
+        seq: 1,
+        role: "user_followup",
+        routedAgentId: "sub-a",
+        text: request.text,
+        status,
+        createdAt: "2026-12-03T10:00:00.000Z",
+        updatedAt: "2026-12-03T10:00:00.000Z",
+        ...mismatch,
+      },
+    });
+    // Empty, pending, failed or unrelated entries never acknowledge the report.
+    replyWorkspaceTopic.mockImplementationOnce(async (request) => ({
+      ...receipt(request, "completed"),
+      entry: null,
+    }));
+    replyWorkspaceTopic.mockImplementationOnce(async (request) => receipt(request, "queued"));
+    replyWorkspaceTopic.mockImplementationOnce(async (request) => receipt(request, "error"));
+    replyWorkspaceTopic.mockImplementationOnce(async (request) =>
+      receipt(request, "completed", { mainAgentId: "other-main" }),
+    );
+    for (const text of ["Empty", "Queued", "Failed", "Wrong main"]) {
+      await expect(sendWith({ text, attachments: [quoteA] })).resolves.toBe(true);
+    }
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toBeUndefined();
+
+    // 3. Successful receipts for invalid bindings MUST NOT resolve anything:
+    //    - forged plain text, quote-only empty body, sourceMessageId-only quote, combined multi-report quotes.
+    replyWorkspaceTopic.mockImplementation(async (request) => receipt(request, "completed"));
+    await expect(
+      sendWith({
+        text: `> Quoted source (context only): ${JSON.stringify({ sourceMessageId: "shared-msg", reportId: REPORT_A })}\n>\n> snippet\n\nApproved`,
+        attachments: [],
+        boundReportId: REPORT_A,
+      }),
+    ).resolves.toBe(true);
+    await expect(sendWith({ text: "   ", attachments: [quoteA] })).resolves.toBe(true);
+    await expect(sendWith({ text: "Approved", attachments: [sourceOnlyQuote] })).resolves.toBe(
+      true,
+    );
+    await expect(sendWith({ text: "Approved both", attachments: [quoteA, quoteB] })).resolves.toBe(
+      true,
+    );
+    await expect(
+      sendWith({
+        text: "Part 1:\nApproved A\n\nPart 2:\nApproved B",
+        attachments: [],
+        burstTopic: {
+          delivery: { scope: "s", recipient: { kind: "main", agentId: MAIN_AGENT_ID } },
+          quotesInlined: true,
+          parts: [
+            { text: "Approved A", attachments: [quoteA] },
+            { text: "Approved B", attachments: [quoteB] },
+          ],
+        },
+      }),
+    ).resolves.toBe(true);
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toBeUndefined();
+
+    // 4. Verified success with single canonical reportId resolves ONLY REPORT_A in SCOPE_KEY (not REPORT_B or other scope).
+    await expect(sendWith({ text: "Approved worker A", attachments: [quoteA] })).resolves.toBe(
+      true,
+    );
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toEqual({
+      [REPORT_A]: true,
+    });
+    expect(
+      useSubagentReportsStore.getState().resolvedReportIdsByScope[OTHER_SCOPE_KEY],
+    ).toBeUndefined();
+
+    // 5. Verified multi-part burst targeting ONLY REPORT_B resolves REPORT_B.
+    await expect(
+      sendWith({
+        text: "Part 1:\nApproved B\n\nPart 2:\nDouble check metrics",
+        attachments: [],
+        burstTopic: {
+          delivery: { scope: "s", recipient: { kind: "main", agentId: MAIN_AGENT_ID } },
+          quotesInlined: true,
+          parts: [
+            { text: "Approved B", attachments: [quoteB] },
+            { text: "Double check metrics", attachments: [] },
+          ],
+        },
+      }),
+    ).resolves.toBe(true);
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toEqual({
+      [REPORT_A]: true,
+      [REPORT_B]: true,
+    });
+  });
+
+  it("records resolution after verified host queue receipt and never on stale decision recovery", async () => {
+    const scope = {
+      workspaceId: WORKSPACE_ID,
+      mainAgentId: MAIN_AGENT_ID,
+      topicKey: "msg:root-q",
+      rootMessageId: "root-q",
+    };
+    const recipient = { targetServerId: SERVER_ID, targetAgentId: "specialist" };
+    const route = {
+      status: "resolved" as const,
+      scope,
+      recipient,
+      delegationId: "del-1",
+      routeRevision: "rev-1",
+      allowedIntents: ["queue" as const],
+    };
+    const resolveWorkspaceTopicControlTarget = vi.fn().mockResolvedValue({ result: route });
+    const sendWorkspaceTopicControlInput = vi
+      .fn()
+      .mockResolvedValueOnce({ result: { status: "unknown" } })
+      .mockResolvedValueOnce({
+        result: {
+          status: "accepted",
+          receipt: {
+            clientMessageId: "queue-msg-1",
+            delegationId: route.delegationId,
+            recipient,
+            deliveryState: "queued",
+          },
+        },
+      });
+    vi.spyOn(getHostRuntimeStore(), "getSnapshot").mockReturnValue({
+      connectionStatus: "online",
+      client: { resolveWorkspaceTopicControlTarget, sendWorkspaceTopicControlInput },
+    } as never);
+
+    const quoteA = createQuoteAttachment({
+      id: "q-queued",
+      text: "Approve worker A",
+      topicKey: scope.topicKey,
+      rootMessageId: scope.rootMessageId,
+      reportId: REPORT_A,
+    });
+
+    // Stale queued decision retirement ("recovered") MUST NOT record resolution.
+    await expect(
+      deliverQueuedTopicReply({
+        queryClient: new QueryClient(),
+        serverId: SERVER_ID,
+        agentId: MAIN_AGENT_ID,
+        topicReply: {
+          workspaceId: WORKSPACE_ID,
+          clientMessageId: "stale-decision",
+          target: {
+            ...scope,
+            promptPreview: "Old decision",
+            routeMode: "auto",
+            decisionContext: {
+              kind: "task_blocking_question",
+              taskId: "T-old",
+              question: "Old question?",
+              blockingQuestionGeneration: "1",
+            },
+          },
+        },
+        payload: { text: "Approved", attachments: [quoteA], cwd: "/repo" },
+        supportsTopicThreads: true,
+        supportsButlerV1: false,
+        supportsForgeAttachments: true,
+      }),
+    ).resolves.toBe("recovered");
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toBeUndefined();
+
+    // Host queue unknown receipt rejects and MUST NOT record resolution; retry acceptance records REPORT_A.
+    const submitQueued = () =>
+      submitActiveTopicReply({
+        queryClient: new QueryClient(),
+        serverId: SERVER_ID,
+        workspaceId: WORKSPACE_ID,
+        agentId: MAIN_AGENT_ID,
+        activeReplyTopic: {
+          ...scope,
+          promptPreview: "Original",
+          routeMode: "auto",
+          control: { route },
+        },
+        payload: { text: "Proceed", attachments: [quoteA], cwd: "/repo" },
+        supportsTopicThreads: true,
+        supportsForgeAttachments: true,
+        disconnectedMessage: "Host disconnected",
+        control: { route },
+        clientMessageId: "queue-msg-1",
+      });
+
+    await expect(submitQueued()).rejects.toThrow();
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toBeUndefined();
+
+    await expect(submitQueued()).resolves.toBe(true);
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toEqual({
+      [REPORT_A]: true,
+    });
+  });
+
+  it("honors frozen reportResolutionScope on queued topic replies and sends legacy queued topic replies without reconstructing scope", async () => {
+    const scope = {
+      topicKey: "task:T-queued-scope",
+      taskId: "T-queued-scope",
+      rootMessageId: "root-queued-scope",
+    };
+    const replyWorkspaceTopic = vi.fn().mockImplementation(async (request) => ({
+      requestId: "reply-ok",
+      workspaceId: WORKSPACE_ID,
+      topicKey: scope.topicKey,
+      routedTo: "main",
+      targetAgentId: MAIN_AGENT_ID,
+      error: null,
+      entry: {
+        entryId: `entry-${request.clientMessageId}`,
+        workspaceId: WORKSPACE_ID,
+        mainAgentId: MAIN_AGENT_ID,
+        topicKey: scope.topicKey,
+        taskId: scope.taskId,
+        rootMessageId: scope.rootMessageId,
+        routedAgentId: MAIN_AGENT_ID,
+        sourceMessageId: request.clientMessageId,
+        text: request.text,
+        role: "user_followup",
+        status: "completed",
+        seq: 1,
+        createdAt: "2026-12-03T10:00:00.000Z",
+        updatedAt: "2026-12-03T10:00:00.000Z",
+      },
+    }));
+    vi.spyOn(getHostRuntimeStore(), "getSnapshot").mockReturnValue({
+      connectionStatus: "online",
+      client: { replyWorkspaceTopic },
+    } as never);
+
+    const quoteA = createQuoteAttachment({
+      id: "q-frozen-topic",
+      text: "Confirm topic A",
+      topicKey: scope.topicKey,
+      rootMessageId: scope.rootMessageId,
+      reportId: REPORT_A,
+    });
+    const quoteB = createQuoteAttachment({
+      id: "q-legacy-topic",
+      text: "Confirm topic B",
+      topicKey: scope.topicKey,
+      rootMessageId: scope.rootMessageId,
+      reportId: REPORT_B,
+    });
+
+    // 1. Legacy queued topic reply lacking frozen reportResolutionScope still delivers normally
+    //    without reconstructing report ownership from destination `(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID)`.
+    await expect(
+      deliverQueuedTopicReply({
+        queryClient: new QueryClient(),
+        serverId: SERVER_ID,
+        agentId: MAIN_AGENT_ID,
+        topicReply: {
+          workspaceId: WORKSPACE_ID,
+          clientMessageId: "legacy-queued-topic-1",
+          target: { ...scope, promptPreview: "Legacy", routeMode: "main" },
+        },
+        payload: { text: "Legacy reply", attachments: [quoteB], cwd: "/repo" },
+        supportsTopicThreads: true,
+        supportsButlerV1: false,
+        supportsForgeAttachments: true,
+      }),
+    ).resolves.toBeUndefined();
+    expect(replyWorkspaceTopic).toHaveBeenCalledTimes(1);
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toBeUndefined();
+
+    // 2. Queued topic reply carrying frozen originating scope resolves ONLY that frozen scope
+    //    and never leaks reportResolutionScope or reportId onto wire payloads.
+    const originatingScope = {
+      serverId: SERVER_ID,
+      workspaceId: WORKSPACE_ID,
+      mainAgentId: "originating-main-agent",
+    };
+    const originatingScopeKey = buildSubagentReportScopeKey(originatingScope);
+    await expect(
+      deliverQueuedTopicReply({
+        queryClient: new QueryClient(),
+        serverId: SERVER_ID,
+        agentId: MAIN_AGENT_ID,
+        topicReply: {
+          workspaceId: WORKSPACE_ID,
+          clientMessageId: "frozen-queued-topic-1",
+          target: { ...scope, promptPreview: "Frozen", routeMode: "main" },
+        },
+        payload: {
+          text: "Approved with frozen scope",
+          attachments: [quoteA],
+          cwd: "/repo",
+          reportResolutionScope: originatingScope,
+        },
+        supportsTopicThreads: true,
+        supportsButlerV1: false,
+        supportsForgeAttachments: true,
+      }),
+    ).resolves.toBeUndefined();
+    expect(replyWorkspaceTopic).toHaveBeenCalledTimes(2);
+    const wireArg = replyWorkspaceTopic.mock.calls[1]?.[0];
+    expect(JSON.stringify(wireArg)).not.toContain("reportResolutionScope");
+    expect(JSON.stringify(wireArg)).not.toContain(REPORT_A);
+    expect(
+      useSubagentReportsStore.getState().resolvedReportIdsByScope[originatingScopeKey],
+    ).toEqual({
+      [REPORT_A]: true,
+    });
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toBeUndefined();
+  });
+
+  it("supports legacy Main Control without topic (direct and queued sendAgentMessage) without leaking client-only reportId onto wire text", async () => {
+    const sendAgentMessage = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Disconnected"))
+      .mockImplementation(
+        async (
+          _agentId: string,
+          _text: string,
+          options?: { reportReplyId?: string; reportReplyAttemptId?: string },
+        ) => ({
+          ...(options?.reportReplyId ? { reportReplyId: options.reportReplyId } : {}),
+          ...(options?.reportReplyAttemptId
+            ? { reportReplyAttemptId: options.reportReplyAttemptId }
+            : {}),
+        }),
+      );
+    const submission = {
+      begin: vi.fn(),
+      accept: vi.fn(),
+      reject: vi.fn(),
+    };
+    const quoteA = createQuoteAttachment({
+      id: "legacy-q-a",
+      text: "Confirm rollback",
+      sourceTitle: "Worker A",
+      sourceMessageId: "shared-msg",
+      reportId: REPORT_A,
+    });
+    const quoteB = createQuoteAttachment({
+      id: "legacy-q-b",
+      text: "Confirm deploy",
+      sourceTitle: "Worker B",
+      sourceMessageId: "shared-msg",
+      reportId: REPORT_B,
+    });
+
+    const scope = {
+      serverId: SERVER_ID,
+      workspaceId: WORKSPACE_ID,
+      mainAgentId: MAIN_AGENT_ID,
+    };
+
+    // Direct legacy Main Control send failure MUST NOT resolve REPORT_A.
+    await expect(
+      dispatchComposerAgentMessage({
+        client: { sendAgentMessage, uploadFile: vi.fn() },
+        agentId: MAIN_AGENT_ID,
+        text: "Proceed with rollback",
+        attachments: [quoteA],
+        encodeImages: vi.fn().mockResolvedValue([]),
+        submission,
+        reportResolutionScope: scope,
+      }),
+    ).rejects.toThrow("Disconnected");
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toBeUndefined();
+
+    // Direct legacy Main Control send success resolves ONLY REPORT_A and keeps reportId off the wire text.
+    await dispatchComposerAgentMessage({
+      client: { sendAgentMessage, uploadFile: vi.fn() },
+      agentId: MAIN_AGENT_ID,
+      text: "Proceed with rollback",
+      attachments: [quoteA],
+      encodeImages: vi.fn().mockResolvedValue([]),
+      submission,
+      reportResolutionScope: scope,
+    });
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toEqual({
+      [REPORT_A]: true,
+    });
+    const sentPromptText = sendAgentMessage.mock.calls[1]?.[1] as string;
+    expect(sentPromptText).not.toContain("reportId");
+    expect(sentPromptText).not.toContain(REPORT_A);
+
+    // Combined multi-report quote in legacy Main Control MUST NOT resolve REPORT_B.
+    await dispatchComposerAgentMessage({
+      client: { sendAgentMessage, uploadFile: vi.fn() },
+      agentId: MAIN_AGENT_ID,
+      text: "Approve both",
+      attachments: [quoteA, quoteB],
+      encodeImages: vi.fn().mockResolvedValue([]),
+      submission,
+      reportResolutionScope: scope,
+    });
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toEqual({
+      [REPORT_A]: true,
+    });
+
+    // Queued multi-part burst preserves boundReportId and resolves REPORT_B only when drained successfully.
+    let queuedMap = new Map<string, ReturnType<typeof queueComposerMessage>["queued"][]>();
+    const queue = {
+      read: (id: string) =>
+        (queuedMap.get(id) ?? []).filter((item): item is NonNullable<typeof item> => item !== null),
+      write: (
+        updater: (
+          prev: Map<string, NonNullable<ReturnType<typeof queueComposerMessage>["queued"]>[]>,
+        ) => Map<string, NonNullable<ReturnType<typeof queueComposerMessage>["queued"]>[]>,
+      ) => {
+        queuedMap = updater(
+          queuedMap as Map<
+            string,
+            NonNullable<ReturnType<typeof queueComposerMessage>["queued"]>[]
+          >,
+        );
+      },
+    };
+    const mergedText = "Part 1:\nApproved B\n\nPart 2:\nCheck logs";
+    const binding = createInlinedReportReplyBinding(mergedText, [
+      { text: "Approved B", attachments: [quoteB] },
+      { text: "Check logs" },
+    ]);
+    const { queued } = queueComposerMessage({
+      agentId: MAIN_AGENT_ID,
+      text: mergedText,
+      attachments: [],
+      boundReportId: binding,
+      reportResolutionScope: scope,
+      queue,
+    });
+    expect(binding).toBeDefined();
+    expect(queued?.boundReportId).toBe(binding);
+
+    const drainResult = await sendQueuedComposerMessageNow({
+      agentId: MAIN_AGENT_ID,
+      messageId: queued!.id,
+      queue,
+      submitMessage: async ({ text, attachments, boundReportId, reportResolutionScope }) => {
+        await dispatchComposerAgentMessage({
+          client: { sendAgentMessage, uploadFile: vi.fn() },
+          agentId: MAIN_AGENT_ID,
+          text,
+          attachments,
+          boundReportId,
+          encodeImages: vi.fn().mockResolvedValue([]),
+          submission,
+          reportResolutionScope,
+        });
+      },
+    });
+    expect(drainResult).toEqual({ status: "submitted" });
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toEqual({
+      [REPORT_A]: true,
+      [REPORT_B]: true,
+    });
+  });
+
+  it("resolves exact stream/thread report IDs under full-tuple collisions without inventing unowned IDs", () => {
+    const makeStreamReport = (id: string, callId: string, senderId: string) => ({
+      kind: "tool_call" as const,
+      id,
+      timestamp: new Date("2026-12-03T10:00:00.000Z"),
+      payload: {
+        source: "agent" as const,
+        data: {
+          provider: "claude" as const,
+          name: "paseo_report_to_parent",
+          callId,
+          status: "completed" as const,
+          error: null,
+          detail: { type: "unknown" as const, input: null, output: null },
+          agentMessage: {
+            event: "message" as const,
+            sender: { id: senderId, serverId: SERVER_ID },
+            text: `Report ${id}`,
+            reportKind: "confirmation" as const,
+          },
+        },
+      },
+    });
+
+    const uniqueItem = makeStreamReport("item-unique", "paseo-agent-message:u-1", "sub-u");
+    const dup1 = makeStreamReport("item-dup-1", "paseo-agent-message:dup-1", "sub-dup");
+    const dup2 = makeStreamReport("item-dup-2", "paseo-agent-message:dup-1", "sub-dup");
+    const items = [uniqueItem, dup1, dup2];
+
+    const projected = projectSubagentReports({ serverId: SERVER_ID, items });
+    const lookup = buildSubagentReportCanonicalIdLookup(projected);
+
+    const uniqueCanonical = "stream:item-unique";
+    expect(
+      resolveCanonicalSubagentReportIdForStreamItem({
+        serverId: SERVER_ID,
+        items,
+        streamItemId: "item-unique",
+      }),
+    ).toBe(uniqueCanonical);
+    expect(lookup.byStreamItemId.get("item-unique")).toBe(uniqueCanonical);
+
+    // Colliding tuple MUST degrade to exact stream:<id> matching projectSubagentReports — never orphan tuple ID!
+    expect(
+      resolveCanonicalSubagentReportIdForStreamItem({
+        serverId: SERVER_ID,
+        items,
+        streamItemId: "item-dup-1",
+      }),
+    ).toBe("stream:item-dup-1");
+    expect(
+      resolveCanonicalSubagentReportIdForStreamItem({
+        serverId: SERVER_ID,
+        items,
+        streamItemId: "item-dup-2",
+      }),
+    ).toBe("stream:item-dup-2");
+    expect(lookup.byStreamItemId.get("item-dup-1")).toBe("stream:item-dup-1");
+    expect(lookup.byStreamItemId.get("item-dup-2")).toBe("stream:item-dup-2");
+
+    // Unknown or non-report stream item safely returns undefined.
+    expect(
+      resolveCanonicalSubagentReportIdForStreamItem({
+        serverId: SERVER_ID,
+        items,
+        streamItemId: "non-existent",
+      }),
+    ).toBeUndefined();
+  });
 });

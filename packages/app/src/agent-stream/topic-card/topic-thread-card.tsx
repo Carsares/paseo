@@ -44,6 +44,7 @@ import {
 import {
   memo,
   useCallback,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -62,6 +63,7 @@ import { PressHighlight } from "@/components/ui/press-highlight";
 import { StatusBadge, type StatusBadgeVariant } from "@/components/ui/status-badge";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { isNative } from "@/constants/platform";
+import { MIN_VISIBLE_ROW_OVERLAP_PX } from "../reading-anchor";
 import {
   buildTopicDisclosureKey,
   buildTopicReplyDraftKey,
@@ -72,6 +74,7 @@ import type { Theme } from "@/styles/theme";
 import { formatTodoDueTimestamp, isTodoOverdue } from "@/todos/model";
 import { useDisclosureHold } from "../disclosure";
 import { extractSubagentPreviewText } from "../reply-quote";
+import { useIsSubagentReportHighlighted } from "../subagent-reports/context";
 import { HoverEnvelope } from "./hover-envelope";
 import type { TopicLifecycleStatus, TopicRedirectTarget, TopicReplyItem, TopicUnit } from "./model";
 import { TopicConflictBanner } from "./topic-conflict-banner";
@@ -86,6 +89,26 @@ import { TopicReplyRow, TopicUserMessage } from "./topic-reply-row";
 import { useTopicAttentionRow } from "./use-topic-attention-row";
 import { useReplyLayoutOffset } from "./topic-reply-layout-scope";
 import { type SeenTopicWatermark, useTopicViewportRead } from "./use-topic-viewport-read";
+import type { SubagentReportCanonicalIdLookup } from "../subagent-reports/model";
+
+function resolveTopicReplyCanonicalReportId(
+  reply: TopicReplyItem,
+  lookup: SubagentReportCanonicalIdLookup | undefined,
+): string | undefined {
+  if (!lookup) return undefined;
+  if (reply.kind === "subagent_report") {
+    return reply.reportKind ? lookup.byStreamItemId.get(reply.id) : undefined;
+  }
+  if (
+    reply.kind === "thread_entry" &&
+    reply.entry.origin === "subagent_report" &&
+    reply.entry.reportKind &&
+    reply.entry.authorAgentId
+  ) {
+    return lookup.byThreadEntryId.get(reply.entry.entryId);
+  }
+  return undefined;
+}
 
 const mutedIconMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 const successIconMapping = (theme: Theme) => ({ color: theme.colors.statusSuccess });
@@ -276,6 +299,9 @@ export function computeSeenTopicWatermark(input: {
 
   // Fallback for direct component tests that pass explicit visibility without scroll viewport metrics.
   if (isVisibleInViewport === true) {
+    if (topic.unreadReplyCount > 0) {
+      return computeSeenReplyPrefix(topic.replies, () => true, epoch);
+    }
     return {
       seq: epoch === undefined ? topic.latestSeq : computeTopicReadSequence(topic, epoch),
       timestampMs: topic.latestTimestampMs,
@@ -312,9 +338,48 @@ function resolveAccentBarStyle(topic: TopicUnit) {
   return null;
 }
 
+const HIGHLIGHTED_REPORT_DATASET = { subagentReportHighlighted: "true" };
+
+export function isTopicElementVisibleInContainer(el: HTMLElement, container: HTMLElement): boolean {
+  if (!el.isConnected || !container.isConnected) return false;
+  const containerStyle = window.getComputedStyle(container);
+  if (
+    containerStyle.display === "none" ||
+    containerStyle.visibility === "hidden" ||
+    Number(containerStyle.opacity) <= 0
+  ) {
+    return false;
+  }
+  const elStyle = window.getComputedStyle(el);
+  if (
+    elStyle.display === "none" ||
+    elStyle.visibility === "hidden" ||
+    Number(elStyle.opacity) <= 0
+  ) {
+    return false;
+  }
+  const containerRect = container.getBoundingClientRect();
+  const elRect = el.getBoundingClientRect();
+  if (
+    !(containerRect.height > 0) ||
+    !(containerRect.width > 0) ||
+    !(elRect.height > 0) ||
+    !(elRect.width > 0)
+  ) {
+    return false;
+  }
+  const overlapX =
+    Math.min(elRect.right, containerRect.right) - Math.max(elRect.left, containerRect.left);
+  if (!(overlapX > 0)) return false;
+  const overlapY =
+    Math.min(elRect.bottom, containerRect.bottom) - Math.max(elRect.top, containerRect.top);
+  return overlapY >= Math.min(MIN_VISIBLE_ROW_OVERLAP_PX, elRect.height);
+}
+
 const ReplyLayoutSlot = memo(function ReplyLayoutSlot({
   topicKey,
   replyId,
+  canonicalReportId,
   requiredReport,
   hasBody,
   onRecordReplyLayout,
@@ -322,6 +387,7 @@ const ReplyLayoutSlot = memo(function ReplyLayoutSlot({
 }: {
   topicKey: string;
   replyId: string;
+  canonicalReportId?: string;
   requiredReport?: RequiredReportReply;
   hasBody: boolean;
   onRecordReplyLayout: (replyIds: readonly string[], layout: TopicLayoutRect | null) => void;
@@ -329,10 +395,14 @@ const ReplyLayoutSlot = memo(function ReplyLayoutSlot({
 }) {
   const idsKey = JSON.stringify(requiredReport?.replyIds ?? [replyId]);
   const replyIds = useMemo(() => JSON.parse(idsKey) as string[], [idsKey]);
-  const aliases = useMemo(
-    () => requiredReport && [...requiredReport.replyIds, requiredReport.sourceKey],
-    [requiredReport],
-  );
+  // Register ONLY unique row / canonical report keys — never shared sourceKey tuples that could
+  // collide across independent same-source reports.
+  const aliases = useMemo(() => {
+    const keys: string[] = [];
+    if (requiredReport) keys.push(...requiredReport.replyIds);
+    if (canonicalReportId) keys.push(canonicalReportId);
+    return keys.length > 0 ? keys : undefined;
+  }, [canonicalReportId, requiredReport]);
   const rowRef = useTopicAttentionRow(
     topicKey,
     hasBody ? { kind: "reply", itemId: replyId } : undefined,
@@ -352,8 +422,21 @@ const ReplyLayoutSlot = memo(function ReplyLayoutSlot({
     }
   }, [hasBody, layout, offset, onRecordReplyLayout, replyIds]);
   useLayoutEffect(() => () => onRecordReplyLayout(replyIds, null), [onRecordReplyLayout, replyIds]);
+  const isHighlighted = useIsSubagentReportHighlighted([
+    replyId,
+    canonicalReportId,
+    ...(requiredReport?.replyIds ?? []),
+    requiredReport?.sourceKey,
+  ]);
+  const rowDataSet = isHighlighted ? HIGHLIGHTED_REPORT_DATASET : undefined;
   return (
-    <View ref={rowRef} collapsable={rowRef ? false : undefined} onLayout={handleLayout}>
+    <View
+      ref={rowRef}
+      collapsable={rowRef ? false : undefined}
+      onLayout={handleLayout}
+      style={isHighlighted ? styles.highlightedSubagentReportRow : undefined}
+      dataSet={rowDataSet}
+    >
       {children}
     </View>
   );
@@ -622,6 +705,8 @@ export interface TopicThreadCardProps {
   topic: TopicUnit;
   mainAgentId?: string;
   workspaceHasTopic?: boolean;
+  /** Exact canonical report ID lookup owned by the Main Session report directory (client-only). */
+  subagentReportIdLookup?: SubagentReportCanonicalIdLookup;
   controlEnabled?: boolean;
   controlClient?: DaemonClient | null;
   control?: TopicControlView;
@@ -637,6 +722,7 @@ export interface TopicThreadCardProps {
   streamingConclusionId?: string;
   isFlushingInbox?: boolean;
   onOpenTimeline?: (topic: TopicUnit) => void;
+  onVisibleReportReplyIds?: (replyIds: readonly string[]) => void;
   onJumpToPeerTopic?: (peerTaskId: string) => void;
   onJumpToTopic?: (target: TopicRedirectTarget) => void;
   readEpoch?: string | null;
@@ -1503,6 +1589,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
   topic,
   mainAgentId,
   workspaceHasTopic = false,
+  subagentReportIdLookup,
   controlEnabled = false,
   controlClient = null,
   control,
@@ -1518,6 +1605,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
   streamingConclusionId,
   isFlushingInbox = false,
   onOpenTimeline,
+  onVisibleReportReplyIds,
   onJumpToPeerTopic,
   readEpoch,
   onAutoMarkRead,
@@ -1675,6 +1763,53 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
     onAutoMarkRead,
   });
 
+  useEffect(() => {
+    if (!onVisibleReportReplyIds) return;
+    if (
+      !viewportBounds?.measured ||
+      !(viewportBounds.height > 0) ||
+      !cardLayout ||
+      !(cardLayout.height > 0)
+    ) {
+      onVisibleReportReplyIds([]);
+      return;
+    }
+    const viewTop = viewportBounds.scrollY;
+    const viewBottom = viewportBounds.scrollY + viewportBounds.height;
+    const visibleIds: string[] = [];
+    for (let index = 0; index < topic.replies.length; index += 1) {
+      const reply = topic.replies[index]!;
+      if (
+        reply.kind !== "subagent_report" &&
+        !(reply.kind === "thread_entry" && reply.entry.origin === "subagent_report")
+      ) {
+        continue;
+      }
+      if (!visibleReplyIds.has(reply.id)) continue;
+      const rowLayout = replyLayoutsRef.current.get(reply.id);
+      if (!rowLayout || !(rowLayout.height > 0)) continue;
+      const rowTop = cardLayout.y + railBodyOffsetY + rowLayout.y;
+      const rowBottom = rowTop + rowLayout.height;
+      const overlap = Math.min(rowBottom, viewBottom) - Math.max(rowTop, viewTop);
+      if (overlap >= Math.min(MIN_VISIBLE_ROW_OVERLAP_PX, rowLayout.height)) {
+        visibleIds.push(reply.id);
+      }
+    }
+    onVisibleReportReplyIds(visibleIds);
+  }, [
+    cardLayout,
+    onVisibleReportReplyIds,
+    railBodyOffsetY,
+    replyLayoutVersion,
+    topic.replies,
+    viewportBounds,
+    visibleReplyIds,
+  ]);
+
+  const onVisibleReportReplyIdsRef = useRef(onVisibleReportReplyIds);
+  onVisibleReportReplyIdsRef.current = onVisibleReportReplyIds;
+  useEffect(() => () => onVisibleReportReplyIdsRef.current?.([]), []);
+
   const toggleProcess = useCallback(() => {
     hold(() => setProcessExpanded(disclosureKey, !processExpanded));
   }, [disclosureKey, hold, processExpanded, setProcessExpanded]);
@@ -1727,6 +1862,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
       attachments?: ComposerAttachment[],
       expectedBurstRecipient?: TopicBurstRecipient,
       burstQuotesInlined?: boolean,
+      boundReportId?: string,
     ) => {
       if (!canWrite()) return false;
       if (expectedBurstRecipient) {
@@ -1734,11 +1870,20 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
           ...(queueRoute ?? { route: null, canWrite }),
           expectedBurstRecipient,
           burstQuotesInlined,
+          ...(boundReportId ? { boundReportId } : {}),
         });
       }
-      return queueRoute
-        ? onSubmitDesktopReply(topic, text, routeMode, clientMessageId, attachments, queueRoute)
-        : onSubmitDesktopReply(topic, text, routeMode, clientMessageId, attachments);
+      if (queueRoute) {
+        return onSubmitDesktopReply(
+          topic,
+          text,
+          routeMode,
+          clientMessageId,
+          attachments,
+          boundReportId ? { ...queueRoute, boundReportId } : queueRoute,
+        );
+      }
+      return onSubmitDesktopReply(topic, text, routeMode, clientMessageId, attachments);
     },
     [canWrite, onSubmitDesktopReply, queueRoute, topic],
   );
@@ -1769,7 +1914,15 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
     [onActivateCompactReply, topic],
   );
   const handleQuote = useCallback(
-    ({ quote, label, topicKey, rootMessageId, taskId, sourceMessageId }: ComposerQuote) => {
+    ({
+      quote,
+      label,
+      topicKey,
+      rootMessageId,
+      taskId,
+      sourceMessageId,
+      reportId,
+    }: ComposerQuote) => {
       if (isReplying) return;
       const attachment = createQuoteAttachment({
         text: quote,
@@ -1778,6 +1931,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
         rootMessageId: rootMessageId ?? topic.rootMessageId,
         taskId: taskId ?? topic.taskId,
         sourceMessageId,
+        ...(reportId ? { reportId } : {}),
       });
       if (!attachment.text) return;
       if (isCompact) {
@@ -1888,11 +2042,13 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
         reply.kind === "thread_entry" && reply.entry.retryable === true
           ? retryUploadNames?.get(reply.entry.entryId)
           : undefined;
+      const canonicalReportId = resolveTopicReplyCanonicalReportId(reply, subagentReportIdLookup);
       return (
         <ReplyLayoutSlot
           key={reply.id}
           topicKey={topic.topicKey}
           replyId={reply.id}
+          canonicalReportId={canonicalReportId}
           requiredReport={requiredReport}
           hasBody={Boolean((reply.kind === "thread_entry" ? reply.entry.text : reply.text).trim())}
           onRecordReplyLayout={handleRecordReplyLayout}
@@ -1901,6 +2057,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
             agentKey={agentKey}
             topicKey={topic.topicKey}
             reply={reply}
+            canonicalReportId={canonicalReportId}
             showFullReport
             imageReader={imageReader}
             showNewDivider={topic.firstUnreadReplyIndex === index}
@@ -1944,6 +2101,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
       onRetryTopic,
       retryUploadNames,
       streamingConclusionId,
+      subagentReportIdLookup,
       topic,
     ],
   );
@@ -2347,5 +2505,12 @@ const styles = StyleSheet.create((theme) => ({
   redirectActionText: {
     color: theme.colors.foregroundMuted,
     fontSize: theme.fontSize.sm,
+  },
+  highlightedSubagentReportRow: {
+    backgroundColor: theme.colors.surface2,
+    borderRadius: theme.borderRadius.md,
+    paddingHorizontal: theme.spacing[2],
+    paddingVertical: theme.spacing[1],
+    marginHorizontal: -theme.spacing[2],
   },
 }));

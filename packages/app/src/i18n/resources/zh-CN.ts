@@ -22,7 +22,6 @@ export const zhCN: TranslationResources = {
         newChanges: "有新动态",
         reviewRequest: "待评审",
         active: "活跃",
-        inboxCount: "待读结论 {{total}} 项",
       },
       historyFold: {
         collapse: "收起之前 {{count}} 条",
@@ -1568,11 +1567,6 @@ export const zhCN: TranslationResources = {
     },
     pinned: {
       title: "已置顶",
-    },
-    unreadConclusions: {
-      title: "待查看结论",
-      markAllRead: "全部已读",
-      markRead: "标为已读",
     },
     host: {
       noHost: "没有 Host",

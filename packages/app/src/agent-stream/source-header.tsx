@@ -12,7 +12,7 @@ import { useTranslation } from "react-i18next";
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { skipToken } from "@tanstack/react-query";
-import type { WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
+import type { TopicThreadEntry, WorkspaceTaskSummary } from "@getpaseo/protocol/messages";
 import {
   ComposerQuoteProvider,
   useComposerQuote,
@@ -30,6 +30,7 @@ import { useHostRuntimeSnapshot } from "@/runtime/host-runtime";
 import { useSessionStore } from "@/stores/session-store";
 import { ICON_SIZE, type Theme } from "@/styles/theme";
 import { openSubagentFromTopic } from "@/subagents/open-from-topic";
+import { workspaceTopicEntriesQueryKey } from "@/topic-threads/queries";
 import type { StreamItem } from "@/types/stream";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
 import { useDisclosureHold } from "./disclosure";
@@ -46,6 +47,7 @@ import {
   splitSourceReport,
   stripReplyTemplate,
 } from "./reply-quote";
+import { resolveCanonicalSubagentReportIdForStreamItem } from "./subagent-reports/model";
 
 export const TimelineQuoteTargetContext = createContext<ComposerQuoteTarget | undefined>(undefined);
 
@@ -221,6 +223,32 @@ function resolveSourceTopicKey(source: AgentSourceInfo): string | undefined {
   return undefined;
 }
 
+function resolveTimelineSourceQuoteReportId(input: {
+  source: AgentSourceInfo;
+  serverId: string | undefined;
+  mainAgentId: string | undefined;
+  workspaceId: string | undefined;
+}): string | undefined {
+  const { source, serverId, mainAgentId, workspaceId } = input;
+  if (!source.reportKind || !source.streamItemId || !serverId || !mainAgentId) return undefined;
+  const session = useSessionStore.getState().sessions[serverId];
+  const tail = session?.agentStreamTail.get(mainAgentId);
+  const head = session?.agentStreamHead.get(mainAgentId);
+  const items = tail || head ? [...(tail ?? []), ...(head ?? [])] : [];
+  if (items.length === 0) return undefined;
+  const threadEntries = workspaceId
+    ? queryClient.getQueryData<TopicThreadEntry[]>(
+        workspaceTopicEntriesQueryKey(serverId, workspaceId, mainAgentId),
+      )
+    : undefined;
+  return resolveCanonicalSubagentReportIdForStreamItem({
+    serverId,
+    items,
+    threadEntries,
+    streamItemId: source.streamItemId,
+  });
+}
+
 function resolveSourceOpenParams(input: {
   source: AgentSourceInfo;
   host: string;
@@ -347,8 +375,22 @@ const SourceEntry = memo(function SourceEntry({
   const quoteReply = useCallback(() => {
     if (!hasQuotableText) return;
     const topicKey = resolveSourceTopicKey(source);
+    const effectiveServerId = fallbackServerId ?? host;
+    const effectiveMainAgentId =
+      mainAgentId ??
+      (paneContext?.target.kind === "agent" ? paneContext.target.agentId : undefined);
+    const effectiveWorkspaceId = workspaceId ?? paneContext?.workspaceId;
+    const reportId = resolveTimelineSourceQuoteReportId({
+      source,
+      serverId: effectiveServerId,
+      mainAgentId: effectiveMainAgentId,
+      workspaceId: effectiveWorkspaceId,
+    });
     const identity = topicKey
-      ? { topicKey }
+      ? {
+          topicKey,
+          ...(source.sourceMessageId ? { sourceMessageId: source.sourceMessageId } : {}),
+        }
       : {
           ...(sourceTitle ? { sourceTitle } : { sourceAgentId: id }),
           sourceMessageId: source.sourceMessageId,
@@ -357,10 +399,24 @@ const SourceEntry = memo(function SourceEntry({
       quote: quoteBody,
       label: title,
       ...identity,
+      ...(reportId ? { reportId } : {}),
       ...(source.rootMessageId ? { rootMessageId: source.rootMessageId } : {}),
       ...(source.taskId ? { taskId: source.taskId } : {}),
     });
-  }, [composerQuote, hasQuotableText, id, quoteBody, source, sourceTitle, title]);
+  }, [
+    composerQuote,
+    fallbackServerId,
+    hasQuotableText,
+    host,
+    id,
+    mainAgentId,
+    paneContext,
+    quoteBody,
+    source,
+    sourceTitle,
+    title,
+    workspaceId,
+  ]);
 
   return (
     <View style={styles.entry} testID="agent-source-entry">
@@ -470,7 +526,11 @@ export function AgentSourceHeader({
       <TimelineQuoteButtonScope>
         {group.sources.map((source, index) => (
           <SourceEntry
-            key={agentSourceKey(source)}
+            key={
+              source.reportKind && source.streamItemId
+                ? `${agentSourceKey(source)}:${source.streamItemId}`
+                : agentSourceKey(source)
+            }
             source={source}
             fallbackServerId={fallbackServerId}
             mainAgentId={mainAgentId}

@@ -21,6 +21,12 @@ import { useSessionStore, type Agent } from "@/stores/session-store";
 import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
 import { isAgentArchiving, setAgentArchiving } from "@/hooks/use-archive-agent";
 import { queueComposerMessage } from "@/composer/actions";
+import { createQuoteAttachment } from "@/attachments/quote";
+import { buildCanonicalSubagentReportId } from "@/agent-stream/subagent-reports/model";
+import {
+  buildSubagentReportScopeKey,
+  useSubagentReportsStore,
+} from "@/agent-stream/subagent-reports/store";
 import { resolveReplyComposerDraftKey } from "@/agent-stream/topic-card/submit-topic-reply";
 import {
   buildDecisionRecoveryScope,
@@ -137,6 +143,25 @@ class FakeDaemonClient {
     this.setConnectionState({ status: "disconnected", reason: "client_closed" });
   }
 
+  public supportsReportReplyReceipt = true;
+  public echoReportReplyReceipt = true;
+  public reportReplyOutcomeCalls: Array<[string, string, string, string]> = [];
+  public reportReplyOutcomes: Array<"accepted" | "unknown" | "absent"> = [];
+
+  supportsAgentReportReplyReceipt(): boolean {
+    return this.supportsReportReplyReceipt;
+  }
+
+  async getAgentReportReplyOutcome(
+    agentId: string,
+    messageId: string,
+    reportReplyId: string,
+    reportReplyAttemptId: string,
+  ): Promise<"accepted" | "unknown" | "absent"> {
+    this.reportReplyOutcomeCalls.push([agentId, messageId, reportReplyId, reportReplyAttemptId]);
+    return this.reportReplyOutcomes.shift() ?? "unknown";
+  }
+
   async sendAgentMessage(
     ...args: Parameters<DaemonClient["sendAgentMessage"]>
   ): ReturnType<DaemonClient["sendAgentMessage"]> {
@@ -146,6 +171,18 @@ class FakeDaemonClient {
     if (response) await response;
     const failure = this.sendAgentMessageFailures.shift();
     if (failure) throw failure;
+    const opts = args[2] as { reportReplyId?: string; reportReplyAttemptId?: string } | undefined;
+    if (
+      this.supportsReportReplyReceipt &&
+      this.echoReportReplyReceipt &&
+      opts?.reportReplyId &&
+      opts?.reportReplyAttemptId
+    ) {
+      return {
+        reportReplyId: opts.reportReplyId,
+        reportReplyAttemptId: opts.reportReplyAttemptId,
+      } as Awaited<ReturnType<DaemonClient["sendAgentMessage"]>>;
+    }
     return {};
   }
 
@@ -4821,6 +4858,400 @@ describe("HostRuntimeStore", () => {
     expect(fakeClient.sentAgentMessages).toEqual([]);
     sessionStore.clearSession(serverId);
     hostSnapshot.mockRestore();
+  });
+
+  it("drains a routed specialist queue entry using its frozen Main Control reportResolutionScope and skips resolution for legacy entries lacking a scope", async () => {
+    useSubagentReportsStore.getState().resetAll();
+    const serverId = "srv_queue_frozen_report_scope";
+    const workspaceId = "ws-frozen-scope";
+    const mainAgentId = "main-controller";
+    const specialistAgentId = "specialist-worker";
+    const mainScope = { serverId, workspaceId, mainAgentId };
+    const specialistScope = { serverId, workspaceId, mainAgentId: specialistAgentId };
+    const mainScopeKey = buildSubagentReportScopeKey(mainScope);
+    const specialistScopeKey = buildSubagentReportScopeKey(specialistScope);
+    const reportFrozen = buildCanonicalSubagentReportId({
+      streamItemId: "agent_tool_paseo-agent-message:msg-frozen",
+    })!;
+    const reportLegacy = buildCanonicalSubagentReportId({
+      streamItemId: "agent_tool_paseo-agent-message:msg-legacy",
+    })!;
+
+    const fakeClient = new FakeDaemonClient();
+    const client = fakeClient as unknown as DaemonClient;
+    const runtime = getHostRuntimeStore();
+    const hostSnapshot = vi.spyOn(runtime, "getSnapshot").mockReturnValue({
+      connectionStatus: "online",
+      client,
+    } as never);
+    const sessionStore = useSessionStore.getState();
+    sessionStore.initializeSession(serverId, client, 1);
+    sessionStore.setAgents(
+      serverId,
+      new Map([
+        [
+          specialistAgentId,
+          normalizeAgentSnapshot(
+            {
+              id: specialistAgentId,
+              workspaceId,
+              cwd: "/repo",
+              provider: "claude",
+              model: null,
+              thinkingOptionId: null,
+              status: "idle",
+              title: "Specialist",
+              createdAt: "2026-12-03T00:00:00.000Z",
+              updatedAt: "2026-12-03T00:00:00.000Z",
+              lastUserMessageAt: null,
+              capabilities: {
+                supportsStreaming: true,
+                supportsSessionPersistence: true,
+                supportsDynamicModes: true,
+                supportsMcpServers: true,
+                supportsReasoningStream: true,
+                supportsToolInvocations: true,
+              },
+              currentModeId: null,
+              availableModes: [],
+              pendingPermissions: [],
+              persistence: null,
+              requiresAttention: false,
+              attentionReason: null,
+              attentionTimestamp: null,
+              archivedAt: null,
+              labels: {},
+            },
+            serverId,
+          ),
+        ],
+      ]),
+    );
+
+    const queue = {
+      read: (id: string) =>
+        useSessionStore.getState().sessions[serverId]?.queuedMessages.get(id) ?? [],
+      write: (
+        update: (
+          prev: Map<
+            string,
+            ReturnType<typeof queueComposerMessage>["queued"] extends infer T
+              ? NonNullable<T>[]
+              : never
+          >,
+        ) => Map<
+          string,
+          ReturnType<typeof queueComposerMessage>["queued"] extends infer T
+            ? NonNullable<T>[]
+            : never
+        >,
+      ) => useSessionStore.getState().setQueuedMessages(serverId, update),
+    };
+
+    queueComposerMessage({
+      agentId: specialistAgentId,
+      text: "Verify frozen report",
+      attachments: [
+        createQuoteAttachment({ id: "q-frozen", text: "Confirm frozen", reportId: reportFrozen }),
+      ],
+      reportResolutionScope: mainScope,
+      queue,
+    });
+    queueComposerMessage({
+      agentId: specialistAgentId,
+      text: "Verify legacy report",
+      attachments: [
+        createQuoteAttachment({ id: "q-legacy", text: "Confirm legacy", reportId: reportLegacy }),
+      ],
+      queue,
+    });
+
+    // 1. Drain first entry -> delivers to specialistAgentId, resolves ONLY Main Control scope.
+    runtime.drainQueuedAgentMessage(serverId, specialistAgentId);
+    await vi.waitFor(() => {
+      expect(runtime.isDrainingQueuedAgentMessage(serverId, specialistAgentId)).toBe(false);
+      expect(fakeClient.sentAgentMessages).toHaveLength(1);
+    });
+    expect(fakeClient.sentAgentMessages[0]?.[0]).toBe(specialistAgentId);
+    expect(fakeClient.sentAgentMessages[0]?.[1]).not.toContain(reportFrozen);
+    expect(JSON.stringify(fakeClient.sentAgentMessages[0]?.[2])).not.toContain(
+      "reportResolutionScope",
+    );
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[mainScopeKey]).toEqual({
+      [reportFrozen]: true,
+    });
+    expect(
+      useSubagentReportsStore.getState().resolvedReportIdsByScope[specialistScopeKey],
+    ).toBeUndefined();
+
+    // 2. Drain second (legacy) entry -> delivers normally to specialistAgentId, resolves NEITHER scope.
+    runtime.drainQueuedAgentMessage(serverId, specialistAgentId);
+    await vi.waitFor(() => {
+      expect(runtime.isDrainingQueuedAgentMessage(serverId, specialistAgentId)).toBe(false);
+      expect(fakeClient.sentAgentMessages).toHaveLength(2);
+    });
+    expect(fakeClient.sentAgentMessages[1]?.[0]).toBe(specialistAgentId);
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[mainScopeKey]).toEqual({
+      [reportFrozen]: true,
+    });
+    expect(
+      useSubagentReportsStore.getState().resolvedReportIdsByScope[specialistScopeKey],
+    ).toBeUndefined();
+
+    sessionStore.clearSession(serverId);
+    hostSnapshot.mockRestore();
+    useSubagentReportsStore.getState().resetAll();
+  });
+
+  it("P1 #6: never auto-resends an uncertain queued report reply on subsequent drain, keeps it on absent/unknown, and clears queue + warning on read-only accepted", async () => {
+    useSubagentReportsStore.getState().resetAll();
+    await useSubagentReportsStore.getState().waitForPersistence();
+    const serverId = "srv_queue_uncertain_report_reply";
+    const workspaceId = "ws-uncertain";
+    const mainAgentId = "main-uncertain";
+    const mainScope = { serverId, workspaceId, mainAgentId };
+    const mainScopeKey = buildSubagentReportScopeKey(mainScope);
+    const reportId = "report:corr-queue-uncertain";
+
+    const fakeClient = new FakeDaemonClient();
+    const client = fakeClient as unknown as DaemonClient;
+    const runtime = getHostRuntimeStore();
+    const hostSnapshot = vi.spyOn(runtime, "getSnapshot").mockReturnValue({
+      connectionStatus: "online",
+      client,
+    } as never);
+    const sessionStore = useSessionStore.getState();
+    sessionStore.initializeSession(serverId, client, 1);
+    sessionStore.setAgents(
+      serverId,
+      new Map([
+        [
+          mainAgentId,
+          normalizeAgentSnapshot(
+            {
+              id: mainAgentId,
+              workspaceId,
+              cwd: "/repo",
+              provider: "claude",
+              model: null,
+              thinkingOptionId: null,
+              status: "idle",
+              title: "Main",
+              createdAt: "2026-12-03T00:00:00.000Z",
+              updatedAt: "2026-12-03T00:00:00.000Z",
+              lastUserMessageAt: null,
+              capabilities: {
+                supportsStreaming: true,
+                supportsSessionPersistence: true,
+                supportsDynamicModes: true,
+                supportsMcpServers: true,
+                supportsReasoningStream: true,
+                supportsToolInvocations: true,
+              },
+              currentModeId: null,
+              availableModes: [],
+              pendingPermissions: [],
+              persistence: null,
+              requiresAttention: false,
+              attentionReason: null,
+              attentionTimestamp: null,
+              archivedAt: null,
+              labels: {},
+            },
+            serverId,
+          ),
+        ],
+      ]),
+    );
+
+    const queue = {
+      read: (id: string) =>
+        useSessionStore.getState().sessions[serverId]?.queuedMessages.get(id) ?? [],
+      write: (
+        update: (
+          prev: Map<
+            string,
+            ReturnType<typeof queueComposerMessage>["queued"] extends infer T
+              ? NonNullable<T>[]
+              : never
+          >,
+        ) => Map<
+          string,
+          ReturnType<typeof queueComposerMessage>["queued"] extends infer T
+            ? NonNullable<T>[]
+            : never
+        >,
+      ) => useSessionStore.getState().setQueuedMessages(serverId, update),
+    };
+
+    const { queued: reportQueued } = queueComposerMessage({
+      agentId: mainAgentId,
+      text: "Approve queued report",
+      attachments: [createQuoteAttachment({ id: "q-u6", text: "Confirm U6", reportId })],
+      reportResolutionScope: mainScope,
+      queue,
+    });
+    queueComposerMessage({
+      agentId: mainAgentId,
+      text: "Ordinary follow-up behind report reply",
+      attachments: [],
+      queue,
+    });
+
+    // 1. First drain hits wire with queue item's original id, then loses response -> re-queued as uncertain.
+    fakeClient.sendAgentMessageFailures.push(new Error("Connection dropped mid-send"));
+    runtime.drainQueuedAgentMessage(serverId, mainAgentId);
+    await vi.waitFor(() => {
+      expect(runtime.isDrainingQueuedAgentMessage(serverId, mainAgentId)).toBe(false);
+      expect(fakeClient.sentAgentMessages).toHaveLength(1);
+    });
+    const firstOpts = fakeClient.sentAgentMessages[0]?.[2] as {
+      messageId?: string;
+      reportReplyId?: string;
+      reportReplyAttemptId?: string;
+    };
+    expect(firstOpts.messageId).toBe(reportQueued!.id);
+    expect(firstOpts.reportReplyId).toBe(reportId);
+    expect(firstOpts.reportReplyAttemptId).toBeTruthy();
+
+    const queuedAfterDrop = queue.read(mainAgentId);
+    expect(queuedAfterDrop).toHaveLength(2);
+    expect(queuedAfterDrop[0]?.id).toBe(reportQueued!.id);
+    expect(queuedAfterDrop[0]?.reportReplyUncertainty).toEqual({
+      ...mainScope,
+      targetAgentId: mainAgentId,
+      clientMessageId: reportQueued!.id,
+      reportId,
+      attemptId: firstOpts.reportReplyAttemptId,
+    });
+    expect(
+      useSubagentReportsStore.getState().resolvedReportIdsByScope[mainScopeKey],
+    ).toBeUndefined();
+
+    // 2. Subsequent idle/reconnect drain with "absent" outcome MUST NOT resend and keeps queue item for user.
+    fakeClient.reportReplyOutcomes.push("absent");
+    runtime.drainQueuedAgentMessage(serverId, mainAgentId);
+    await vi.waitFor(() => {
+      expect(runtime.isDrainingQueuedAgentMessage(serverId, mainAgentId)).toBe(false);
+      expect(fakeClient.reportReplyOutcomeCalls).toHaveLength(1);
+    });
+    expect(fakeClient.reportReplyOutcomeCalls[0]).toEqual([
+      mainAgentId,
+      reportQueued!.id,
+      reportId,
+      firstOpts.reportReplyAttemptId,
+    ]);
+    expect(fakeClient.sentAgentMessages).toHaveLength(1);
+    expect(queue.read(mainAgentId)).toHaveLength(2);
+    expect(
+      useSubagentReportsStore.getState().resolvedReportIdsByScope[mainScopeKey],
+    ).toBeUndefined();
+
+    // 3. Another idle check is still running when page recovery proves the original send.
+    //    Do not send the follow-up until that check releases the drain.
+    const checking = Promise.withResolvers<"unknown">();
+    const checkOutcome = vi
+      .spyOn(fakeClient, "getAgentReportReplyOutcome")
+      .mockReturnValueOnce(checking.promise);
+    runtime.drainQueuedAgentMessage(serverId, mainAgentId);
+    const intent = queuedAfterDrop[0]!.reportReplyUncertainty!;
+    runtime.removeConfirmedUncertainQueuedReply({ ...intent, workspaceId: "other-workspace" });
+    expect(queue.read(mainAgentId)).toHaveLength(2);
+    useSubagentReportsStore.getState().resolvePendingReportReply(mainScopeKey, intent);
+    runtime.removeConfirmedUncertainQueuedReply(intent);
+    expect(queue.read(mainAgentId).map((item) => item.text)).toEqual([
+      "Ordinary follow-up behind report reply",
+    ]);
+    expect(fakeClient.sentAgentMessages).toHaveLength(1);
+    checking.resolve("unknown");
+    await vi.waitFor(() => {
+      expect(runtime.isDrainingQueuedAgentMessage(serverId, mainAgentId)).toBe(false);
+      expect(fakeClient.sentAgentMessages).toHaveLength(2);
+    });
+    expect(checkOutcome).toHaveBeenCalledExactlyOnceWith(
+      mainAgentId,
+      reportQueued!.id,
+      reportId,
+      firstOpts.reportReplyAttemptId,
+    );
+    checkOutcome.mockRestore();
+    expect(fakeClient.sentAgentMessages[1]?.[1]).toBe("Ordinary follow-up behind report reply");
+    expect(queue.read(mainAgentId)).toEqual([]);
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[mainScopeKey]).toEqual({
+      [reportId]: true,
+    });
+
+    // 4. Stale read-only outcome confirmation for an older attemptId MUST NOT clear a queue entry
+    //    that was updated to a different/newer attemptId for the same messageId + reportId.
+    const reportId2 = "report:corr-queue-attempt-mismatch";
+    const { queued: attemptQueued } = queueComposerMessage({
+      agentId: mainAgentId,
+      text: "Attempt-guarded report reply",
+      attachments: [
+        createQuoteAttachment({ id: "q-u6-2", text: "Confirm U6-2", reportId: reportId2 }),
+      ],
+      reportResolutionScope: mainScope,
+      queue,
+    });
+    const oldAttemptIntent = {
+      ...mainScope,
+      targetAgentId: mainAgentId,
+      clientMessageId: attemptQueued!.id,
+      reportId: reportId2,
+      attemptId: "attempt-old-inflight",
+    };
+    sessionStore.setQueuedMessages(
+      serverId,
+      () =>
+        new Map([
+          [
+            mainAgentId,
+            [
+              {
+                ...attemptQueued!,
+                reportReplyUncertainty: oldAttemptIntent,
+              },
+            ],
+          ],
+        ]),
+    );
+    const deferredOutcome = Promise.withResolvers<"accepted" | "unknown" | "absent">();
+    const originalOutcome = fakeClient.getAgentReportReplyOutcome.bind(fakeClient);
+    fakeClient.getAgentReportReplyOutcome = async () => deferredOutcome.promise;
+    runtime.drainQueuedAgentMessage(serverId, mainAgentId);
+    // While oldAttemptIntent read-only check is in flight, queue item advances to a newer attemptId.
+    sessionStore.setQueuedMessages(
+      serverId,
+      () =>
+        new Map([
+          [
+            mainAgentId,
+            [
+              {
+                ...attemptQueued!,
+                reportReplyUncertainty: {
+                  ...oldAttemptIntent,
+                  attemptId: "attempt-newer-manual",
+                },
+              },
+            ],
+          ],
+        ]),
+    );
+    deferredOutcome.resolve("accepted");
+    await vi.waitFor(() => {
+      expect(runtime.isDrainingQueuedAgentMessage(serverId, mainAgentId)).toBe(false);
+    });
+    fakeClient.getAgentReportReplyOutcome = originalOutcome;
+    expect(queue.read(mainAgentId)).toHaveLength(1);
+    expect(queue.read(mainAgentId)[0]?.reportReplyUncertainty?.attemptId).toBe(
+      "attempt-newer-manual",
+    );
+
+    sessionStore.clearSession(serverId);
+    hostSnapshot.mockRestore();
+    useSubagentReportsStore.getState().resetAll();
+    await useSubagentReportsStore.getState().waitForPersistence();
   });
 
   it.each(["stale", "disconnected"])(

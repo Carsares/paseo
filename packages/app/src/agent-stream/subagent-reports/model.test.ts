@@ -1,0 +1,1179 @@
+import type { AgentMessage, AgentReportKind } from "@getpaseo/protocol/agent-message";
+import type { TopicThreadEntry } from "@getpaseo/protocol/messages";
+import { beforeEach, describe, expect, it } from "vitest";
+import {
+  composePromptTextWithQuotes,
+  createQuoteAttachment,
+  resolveReplyQuoteSource,
+  resolveSharedQuoteTopic,
+} from "@/attachments/quote";
+import { CHAT_COLUMN_BASE_GUTTER, resolveChatColumnGutters } from "@/chat-rail/gutters";
+import { DEFAULT_CONTENT_MAX_WIDTH } from "@/styles/theme";
+import type { StreamItem, ToolCallItem, UserMessageItem } from "@/types/stream";
+import {
+  SUBAGENT_REPORT_PAGE_SIZE,
+  buildCanonicalSubagentReportId,
+  buildSortedReportGroups,
+  buildSubagentReportCanonicalIdLookup,
+  canDockSubagentReportRail,
+  clampReportGroupPages,
+  createInlinedReportReplyBinding,
+  extractSubagentReportCorrelationId,
+  isCanonicalSubagentReportId,
+  locateReportInGroups,
+  normalizeReportSourceMessageId,
+  planUnloadedTimelineSubagentReportJump,
+  projectSubagentReports,
+  resolveBoundReplyReportId,
+  resolveBoundReplyReportIdFromParts,
+  resolveCanonicalSubagentReportIdForStreamItem,
+  resolveSubagentReportRailEnd,
+  resolveSubagentReportRailInset,
+  resolveVisibleReportIds,
+  sliceReportGroupPage,
+} from "./model";
+import { buildSubagentReportScopeKey, useSubagentReportsStore } from "./store";
+
+function makeAgentReportToolCall(input: {
+  id: string;
+  callId: string;
+  reportKind: AgentReportKind;
+  reportCorrelationId?: string;
+  senderId: string;
+  senderServerId?: string;
+  senderTitle?: string;
+  text: string;
+  timestampIso: string;
+  reportCreatedAt?: string;
+  reportLastActiveAt?: string;
+  topicKey?: string;
+  taskId?: string;
+  rootMessageId?: string;
+  epoch?: string;
+  seq?: number;
+}): ToolCallItem {
+  const agentMessage = {
+    event: "message",
+    sender: {
+      id: input.senderId,
+      ...(input.senderServerId ? { serverId: input.senderServerId } : {}),
+      ...(input.senderTitle ? { title: input.senderTitle } : {}),
+    },
+    text: input.text,
+    reportKind: input.reportKind,
+    ...(input.reportCorrelationId ? { reportCorrelationId: input.reportCorrelationId } : {}),
+    ...(input.reportCreatedAt ? { reportCreatedAt: input.reportCreatedAt } : {}),
+    ...(input.reportLastActiveAt ? { reportLastActiveAt: input.reportLastActiveAt } : {}),
+    ...(input.taskId ? { taskId: input.taskId } : {}),
+    ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
+  } as AgentMessage;
+  return {
+    kind: "tool_call",
+    id: input.id,
+    timestamp: new Date(input.timestampIso),
+    ...(input.topicKey ? { topicKey: input.topicKey } : {}),
+    ...(input.taskId ? { taskId: input.taskId } : {}),
+    ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
+    ...(input.epoch !== undefined && input.seq !== undefined
+      ? { timelineCursor: { epoch: input.epoch, seq: input.seq } }
+      : {}),
+    payload: {
+      source: "agent",
+      data: {
+        provider: "claude",
+        name: "paseo_report_to_parent",
+        callId: input.callId,
+        status: "completed",
+        error: null,
+        detail: { type: "unknown", input: null, output: null },
+        agentMessage,
+      },
+    },
+  };
+}
+
+function makeHumanMessage(input: {
+  id: string;
+  text: string;
+  timestampIso: string;
+  topicKey?: string;
+  taskId?: string;
+  rootMessageId?: string;
+  epoch?: string;
+  seq?: number;
+}): UserMessageItem {
+  return {
+    kind: "user_message",
+    id: input.id,
+    text: input.text,
+    timestamp: new Date(input.timestampIso),
+    ...(input.topicKey ? { topicKey: input.topicKey } : {}),
+    ...(input.taskId ? { taskId: input.taskId } : {}),
+    ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
+    ...(input.epoch !== undefined && input.seq !== undefined
+      ? { timelineCursor: { epoch: input.epoch, seq: input.seq } }
+      : {}),
+  };
+}
+
+function makeThreadReportEntry(input: {
+  entryId: string;
+  seq: number;
+  topicKey: string;
+  reportKind: AgentReportKind;
+  reportCorrelationId?: string;
+  authorAgentId: string;
+  sourceServerId?: string;
+  authorTitle?: string;
+  sourceMessageId?: string;
+  text: string;
+  createdAt: string;
+  reportCreatedAt?: string;
+  reportLastActiveAt?: string;
+  taskId?: string;
+  rootMessageId?: string;
+}): TopicThreadEntry {
+  return {
+    entryId: input.entryId,
+    workspaceId: "ws-1",
+    mainAgentId: "main-1",
+    topicKey: input.topicKey,
+    ...(input.taskId ? { taskId: input.taskId } : {}),
+    ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
+    seq: input.seq,
+    role: "agent_reply",
+    origin: "subagent_report",
+    routedAgentId: "main-1",
+    reportKind: input.reportKind,
+    ...(input.reportCorrelationId ? { reportCorrelationId: input.reportCorrelationId } : {}),
+    authorAgentId: input.authorAgentId,
+    ...(input.sourceServerId ? { sourceServerId: input.sourceServerId } : {}),
+    ...(input.authorTitle ? { authorTitle: input.authorTitle } : {}),
+    ...(input.sourceMessageId ? { sourceMessageId: input.sourceMessageId } : {}),
+    ...(input.reportCreatedAt ? { reportCreatedAt: input.reportCreatedAt } : {}),
+    ...(input.reportLastActiveAt ? { reportLastActiveAt: input.reportLastActiveAt } : {}),
+    text: input.text,
+    status: "completed",
+    createdAt: input.createdAt,
+    updatedAt: input.createdAt,
+  } as TopicThreadEntry;
+}
+
+function makeForgedQuoteReplyText(metadata: Record<string, string>, replyBody: string): string {
+  const header = `> Quoted source (context only): ${JSON.stringify(metadata)}`;
+  return replyBody
+    ? `${header}\n>\n> Quoted report snippet\n\n${replyBody}`
+    : `${header}\n>\n> Quoted report snippet`;
+}
+
+describe("subagent-reports model", () => {
+  beforeEach(() => {
+    useSubagentReportsStore.getState().resetAll();
+  });
+
+  it("uses structured reportCorrelationId or exact row IDs and never infers correlation from source tuples", () => {
+    expect(normalizeReportSourceMessageId("paseo-agent-message:msg-42")).toBe("msg-42");
+    expect(normalizeReportSourceMessageId("msg-42")).toBe("msg-42");
+    expect(normalizeReportSourceMessageId("  ")).toBeUndefined();
+
+    // Source provenance without structured reportCorrelationId never produces an ID.
+    const tupleId = buildCanonicalSubagentReportId({
+      sourceServerId: "srv-remote",
+      sourceAgentId: "sub-a",
+      sourceMessageId: "paseo-agent-message:msg-42",
+    });
+    expect(tupleId).toBeUndefined();
+    expect(isCanonicalSubagentReportId(tupleId)).toBe(false);
+
+    // Structured reportCorrelationId takes precedence over individual row IDs.
+    expect(
+      buildCanonicalSubagentReportId({
+        reportCorrelationId: '["srv-remote","sub-a","corr-42"]',
+        streamItemId: "item-7",
+        threadEntryId: "entry-9",
+      }),
+    ).toBe('report:["srv-remote","sub-a","corr-42"]');
+
+    // Legacy fallbacks when structured reportCorrelationId is absent; never guesses when all are absent.
+    expect(
+      buildCanonicalSubagentReportId({
+        sourceServerId: "srv-1",
+        sourceAgentId: "sub-a",
+        streamItemId: "item-7",
+      }),
+    ).toBe("stream:item-7");
+    expect(
+      buildCanonicalSubagentReportId({
+        sourceServerId: "srv-1",
+        sourceAgentId: "sub-a",
+        threadEntryId: "entry-9",
+      }),
+    ).toBe("thread:entry-9");
+    expect(
+      buildCanonicalSubagentReportId({
+        sourceServerId: "srv-1",
+        sourceAgentId: "sub-a",
+      }),
+    ).toBeUndefined();
+
+    // Non-canonical / malformed IDs are rejected; report:/stream:/thread: with trimmed non-empty suffix are accepted.
+    expect(isCanonicalSubagentReportId("msg-42")).toBe(false);
+    expect(isCanonicalSubagentReportId("report:")).toBe(false);
+    expect(isCanonicalSubagentReportId("report:  ")).toBe(false);
+    expect(isCanonicalSubagentReportId("report: padded")).toBe(false);
+    expect(isCanonicalSubagentReportId("other:msg-42")).toBe(false);
+    expect(isCanonicalSubagentReportId("stream:")).toBe(false);
+    expect(isCanonicalSubagentReportId("thread:  ")).toBe(false);
+    expect(isCanonicalSubagentReportId('report:["srv-1","sub-a","corr-1"]')).toBe(true);
+    expect(isCanonicalSubagentReportId("report:corr-1")).toBe(true);
+    expect(isCanonicalSubagentReportId("stream:item-7")).toBe(true);
+    expect(isCanonicalSubagentReportId("thread:entry-9")).toBe(true);
+  });
+
+  it("merges dual-written correlated Timeline and Topic copies under one shared report:<correlationId> while keeping both jump targets and load-order consistency", () => {
+    const time = "2026-12-03T10:15:00.000Z";
+    const corrA = JSON.stringify(["srv-remote", "sub-a", "corr-uuid-a"]);
+    const corrB = JSON.stringify(["srv-remote", "sub-a", "corr-uuid-b"]);
+    const sharedIdA = `report:${corrA}`;
+    const sharedIdB = `report:${corrB}`;
+
+    const streamA = makeAgentReportToolCall({
+      id: "stream-row-a",
+      callId: `paseo-agent-message:${corrA}`,
+      reportKind: "confirmation",
+      reportCorrelationId: corrA,
+      senderId: "sub-a",
+      senderServerId: "srv-remote",
+      text: "Report to parent (completed):\n\nPlease confirm deployment A.",
+      timestampIso: time,
+      reportCreatedAt: "2026-12-03T10:10:00.000Z",
+      reportLastActiveAt: time,
+      epoch: "ep-1",
+      seq: 11,
+    });
+    const threadA = makeThreadReportEntry({
+      entryId: "thread-entry-a",
+      seq: 2,
+      topicKey: "task:T-1",
+      taskId: "T-1",
+      rootMessageId: "root-1",
+      reportKind: "confirmation",
+      reportCorrelationId: corrA,
+      authorAgentId: "sub-a",
+      sourceServerId: "srv-remote",
+      sourceMessageId: corrA,
+      text: "Please confirm deployment A.",
+      createdAt: time,
+      reportCreatedAt: "2026-12-03T10:10:00.000Z",
+      reportLastActiveAt: time,
+    });
+    const streamB = makeAgentReportToolCall({
+      id: "stream-row-b",
+      callId: `paseo-agent-message:${corrB}`,
+      reportKind: "confirmation",
+      reportCorrelationId: corrB,
+      senderId: "sub-a",
+      senderServerId: "srv-remote",
+      text: "Please confirm deployment B.",
+      timestampIso: "2026-12-03T10:16:00.000Z",
+      reportLastActiveAt: "2026-12-03T10:16:00.000Z",
+      epoch: "ep-1",
+      seq: 12,
+    });
+
+    // Only Timeline loaded -> shared report:<corrA> identity.
+    const timelineOnly = projectSubagentReports({
+      serverId: "srv-local",
+      items: [streamA],
+      threadEntries: [],
+      readReportIds: { [sharedIdA]: true },
+    });
+    expect(timelineOnly).toHaveLength(1);
+    expect(timelineOnly[0]).toMatchObject({
+      id: sharedIdA,
+      reportCorrelationId: corrA,
+      streamItemId: "stream-row-a",
+      epoch: "ep-1",
+      seq: 11,
+      isRead: true,
+      hasWarning: false,
+    });
+    expect(timelineOnly[0]!.threadEntryId).toBeUndefined();
+    expect(
+      resolveCanonicalSubagentReportIdForStreamItem({
+        serverId: "srv-local",
+        items: [streamA],
+        streamItemId: "stream-row-a",
+      }),
+    ).toBe(sharedIdA);
+
+    // Only Topic loaded -> exact same shared report:<corrA> identity.
+    const topicOnly = projectSubagentReports({
+      serverId: "srv-local",
+      items: [],
+      threadEntries: [threadA],
+      readReportIds: { [sharedIdA]: true },
+    });
+    expect(topicOnly).toHaveLength(1);
+    expect(topicOnly[0]).toMatchObject({
+      id: sharedIdA,
+      reportCorrelationId: corrA,
+      threadEntryId: "thread-entry-a",
+      threadEntrySeq: 2,
+      topicKey: "task:T-1",
+      taskId: "T-1",
+      rootMessageId: "root-1",
+      isRead: true,
+      hasWarning: false,
+    });
+    expect(topicOnly[0]!.streamItemId).toBeUndefined();
+
+    // Both loaded -> ONE merged directory entry preserving BOTH Timeline and Topic jump targets.
+    const merged = projectSubagentReports({
+      serverId: "srv-local",
+      items: [streamA, streamB],
+      threadEntries: [threadA],
+      resolvedReportIds: { [sharedIdA]: true },
+    });
+    expect(merged).toHaveLength(2);
+    const mergedA = merged.find((entry) => entry.id === sharedIdA);
+    const mergedB = merged.find((entry) => entry.id === sharedIdB);
+    expect(mergedA).toMatchObject({
+      id: sharedIdA,
+      reportCorrelationId: corrA,
+      streamItemId: "stream-row-a",
+      threadEntryId: "thread-entry-a",
+      threadEntrySeq: 2,
+      topicKey: "task:T-1",
+      taskId: "T-1",
+      rootMessageId: "root-1",
+      epoch: "ep-1",
+      seq: 11,
+      isResolved: true,
+      hasWarning: false,
+    });
+    // Independent confirmation B stays unresolved with warning active.
+    expect(mergedB).toMatchObject({
+      id: sharedIdB,
+      isResolved: false,
+      hasWarning: true,
+    });
+
+    // Lookup maps BOTH stream row and thread entry to the exact shared report:<corrA>.
+    const lookup = buildSubagentReportCanonicalIdLookup(merged);
+    expect(lookup.byStreamItemId.get("stream-row-a")).toBe(sharedIdA);
+    expect(lookup.byThreadEntryId.get("thread-entry-a")).toBe(sharedIdA);
+    expect(lookup.byStreamItemId.get("stream-row-b")).toBe(sharedIdB);
+    expect(
+      resolveCanonicalSubagentReportIdForStreamItem({
+        serverId: "srv-local",
+        items: [streamA, streamB],
+        threadEntries: [threadA],
+        streamItemId: "stream-row-a",
+      }),
+    ).toBe(sharedIdA);
+
+    // Legacy persisted stream:/thread: confirmation IDs still honor exact matching merged entry without leaking to B.
+    const resolvedByLegacyThreadId = projectSubagentReports({
+      serverId: "srv-local",
+      items: [streamA, streamB],
+      threadEntries: [threadA],
+      resolvedReportIds: { "thread:thread-entry-a": true },
+    });
+    expect(resolvedByLegacyThreadId.find((r) => r.id === sharedIdA)?.isResolved).toBe(true);
+    expect(resolvedByLegacyThreadId.find((r) => r.id === sharedIdB)?.isResolved).toBe(false);
+
+    // Same-lane anomalous duplicate reportCorrelationId fails closed to per-row stream: IDs.
+    const dupStreamA = makeAgentReportToolCall({
+      id: "stream-row-a-dup",
+      callId: `paseo-agent-message:${corrA}`,
+      reportKind: "confirmation",
+      reportCorrelationId: corrA,
+      senderId: "sub-a",
+      senderServerId: "srv-remote",
+      text: "Duplicate replay",
+      timestampIso: time,
+    });
+    const collided = projectSubagentReports({
+      serverId: "srv-local",
+      items: [streamA, dupStreamA],
+      threadEntries: [threadA],
+    });
+    expect(collided.map((r) => r.id)).toEqual([
+      "stream:stream-row-a",
+      "stream:stream-row-a-dup",
+      "thread:thread-entry-a",
+    ]);
+  });
+
+  it("keeps both saved rows of a host report addressable when their histories load separately", () => {
+    const time = "2026-12-03T10:15:00.000Z";
+    // dispatchFinishReport uses this delivery ID for the provider envelope and the Topic copy.
+    const messageId = JSON.stringify([
+      "srv-remote",
+      "sub-a",
+      "1d531dec-9302-45a7-8105-5edb3822ae93",
+    ]);
+    const callId = `paseo-agent-message:${messageId}`;
+    const stream = makeAgentReportToolCall({
+      id: `agent_tool_${callId}`,
+      callId,
+      reportKind: "confirmation",
+      senderId: "sub-a",
+      senderServerId: "srv-remote",
+      text: "Report to parent (completed):\n\nPlease confirm deployment.",
+      timestampIso: time,
+      reportLastActiveAt: time,
+    });
+    const thread = makeThreadReportEntry({
+      entryId: "43b1ba52-d5bd-4fee-9083-d8bfa4db4075",
+      seq: 2,
+      topicKey: "task:T-1",
+      taskId: "T-1",
+      reportKind: "confirmation",
+      authorAgentId: "sub-a",
+      sourceServerId: "srv-remote",
+      sourceMessageId: messageId,
+      text: "Please confirm deployment.",
+      createdAt: time,
+      reportLastActiveAt: time,
+    });
+    const streamId = `stream:${stream.id}`;
+    const threadId = `thread:${thread.entryId}`;
+    const project = (items: StreamItem[], threadEntries: TopicThreadEntry[]) =>
+      projectSubagentReports({
+        serverId: "srv-local",
+        items,
+        threadEntries,
+        resolvedReportIds: { [threadId]: true },
+      });
+    const streamRow = { id: streamId, sourceMessageId: messageId, hasWarning: true };
+    const threadRow = { id: threadId, sourceMessageId: messageId, hasWarning: false };
+    expect(project([], [thread])).toMatchObject([threadRow]);
+    expect(project([stream], [])).toMatchObject([streamRow]);
+    const both = project([stream], [thread]);
+    expect(both).toMatchObject([streamRow, threadRow]);
+    const lookup = buildSubagentReportCanonicalIdLookup(both);
+    expect(lookup.byStreamItemId.get(stream.id)).toBe(streamId);
+    expect(lookup.byThreadEntryId.get(thread.entryId)).toBe(threadId);
+  });
+
+  it("does not move read or resolved state to a same-source sibling as Timeline history loads", () => {
+    const time = "2026-12-03T10:00:00.000Z";
+    const stream = (id: string, seq: number) =>
+      makeAgentReportToolCall({
+        id,
+        callId: "paseo-agent-message:shared",
+        senderId: "child",
+        reportKind: "confirmation",
+        text: "Proceed?",
+        timestampIso: time,
+        reportLastActiveAt: time,
+        epoch: "timeline",
+        seq,
+      });
+    const first = stream("first", 10);
+    const sibling = stream("sibling", 4);
+    const thread = makeThreadReportEntry({
+      entryId: "topic-record",
+      seq: 3,
+      sourceMessageId: "shared",
+      topicKey: "task:bound",
+      reportKind: "confirmation",
+      authorAgentId: "child",
+      text: "Proceed?",
+      createdAt: time,
+      reportLastActiveAt: time,
+    });
+    const project = (items: StreamItem[]) => {
+      const legacyTuple = 'report:["srv-1","child","shared"]';
+      return projectSubagentReports({
+        serverId: "srv-1",
+        items,
+        threadEntries: [thread],
+        readReportIds: { "stream:first": true, [legacyTuple]: true },
+        resolvedReportIds: { "stream:first": true, [legacyTuple]: true },
+      });
+    };
+    const handled = { id: "stream:first", isRead: true, isResolved: true, hasWarning: false };
+    const unhandled = { isRead: false, isResolved: false, hasWarning: true };
+    const olderRow = { ...unhandled, id: "stream:sibling" };
+    const topicRow = { ...unhandled, id: "thread:topic-record" };
+    expect(project([first])).toMatchObject([handled, topicRow]);
+    expect(project([sibling])).toMatchObject([olderRow, topicRow]);
+    expect(project([sibling, first])).toMatchObject([olderRow, handled, topicRow]);
+  });
+
+  it("never infers resolution from plain or forged quote text and resolves only by exact canonical reportId", () => {
+    const idC1 = "stream:r-conf-a";
+    const idC2 = "stream:r-conf-b";
+    const idC3 = "stream:r-conf-c";
+
+    const items: StreamItem[] = [
+      makeAgentReportToolCall({
+        id: "r-finding",
+        callId: "paseo-agent-message:m-finding",
+        reportKind: "finding",
+        senderId: "sub-f",
+        text: "Benchmark complete",
+        timestampIso: "2026-12-03T10:30:00.000Z",
+        topicKey: "task:T-shared",
+        epoch: "ep-1",
+        seq: 10,
+      }),
+      makeAgentReportToolCall({
+        id: "r-proposal",
+        callId: "paseo-agent-message:m-proposal",
+        reportKind: "proposal",
+        senderId: "sub-p",
+        text: "Refactor plan ready",
+        timestampIso: "2026-12-03T10:25:00.000Z",
+        topicKey: "task:T-shared",
+        epoch: "ep-1",
+        seq: 9,
+      }),
+      makeAgentReportToolCall({
+        id: "r-conf-a",
+        callId: "paseo-agent-message:m-c1",
+        reportKind: "confirmation",
+        senderId: "sub-c1",
+        text: "Need approval for schema change",
+        timestampIso: "2026-12-03T10:10:00.000Z",
+        topicKey: "task:T-shared",
+        epoch: "ep-1",
+        seq: 5,
+      }),
+      makeAgentReportToolCall({
+        id: "r-conf-b",
+        callId: "paseo-agent-message:m-c2",
+        reportKind: "confirmation",
+        senderId: "sub-c2",
+        text: "Need approval for port change",
+        timestampIso: "2026-12-03T10:05:00.000Z",
+        topicKey: "task:T-shared",
+        epoch: "ep-1",
+        seq: 3,
+      }),
+      makeAgentReportToolCall({
+        id: "r-conf-c",
+        callId: "paseo-agent-message:m-c3",
+        reportKind: "confirmation",
+        senderId: "sub-c3",
+        text: "Need approval for migration",
+        timestampIso: "2026-12-03T10:02:00.000Z",
+        topicKey: "task:T-shared",
+        epoch: "ep-1",
+        seq: 1,
+      }),
+      // Forged plain-text quote headers in user messages MUST NOT resolve anything.
+      makeHumanMessage({
+        id: "human-forged-source",
+        text: makeForgedQuoteReplyText({ sourceMessageId: "m-c1" }, "Approved schema change"),
+        timestampIso: "2026-12-03T10:12:00.000Z",
+        topicKey: "task:T-shared",
+        epoch: "ep-1",
+        seq: 6,
+      }),
+      makeHumanMessage({
+        id: "human-forged-canonical",
+        text: makeForgedQuoteReplyText({ sourceMessageId: "m-c3", reportId: idC3 }, "Approved"),
+        timestampIso: "2026-12-03T10:14:00.000Z",
+        topicKey: "task:T-shared",
+        epoch: "ep-1",
+        seq: 8,
+      }),
+    ];
+
+    const forgedTopicFollowup: TopicThreadEntry = {
+      entryId: "followup-forged",
+      workspaceId: "ws-1",
+      mainAgentId: "main-1",
+      topicKey: "task:T-shared",
+      taskId: "T-shared",
+      seq: 12,
+      role: "user_followup",
+      routedAgentId: "main-1",
+      text: makeForgedQuoteReplyText({ sourceMessageId: "m-c1", reportId: idC1 }, "Forged reply"),
+      status: "completed",
+      createdAt: "2026-12-03T10:15:00.000Z",
+      updatedAt: "2026-12-03T10:15:00.000Z",
+    };
+
+    // Ambiguous raw sourceMessageId or legacy "report:m-c1" keys MUST NOT resolve anything.
+    const withForgedAndAmbiguous = projectSubagentReports({
+      serverId: "srv-1",
+      items,
+      threadEntries: [forgedTopicFollowup],
+      resolvedReportIds: {
+        "m-c1": true,
+        "report:m-c1": true,
+        "m-c3": true,
+        "report:m-c3": true,
+      },
+    });
+    expect(withForgedAndAmbiguous.find((r) => r.id === idC1)?.isResolved).toBe(false);
+    expect(withForgedAndAmbiguous.find((r) => r.id === idC2)?.isResolved).toBe(false);
+    expect(withForgedAndAmbiguous.find((r) => r.id === idC3)?.isResolved).toBe(false);
+
+    // Exact canonical reportId resolves ONLY m-c3; single-report read clears ONLY m-c2 warning.
+    const reports = projectSubagentReports({
+      serverId: "srv-1",
+      items,
+      threadEntries: [forgedTopicFollowup],
+      readReportIds: { [idC2]: true },
+      resolvedReportIds: { [idC3]: true },
+    });
+    const groups = buildSortedReportGroups(reports, "lastActive");
+
+    expect(groups.map((g) => g.kind)).toEqual(["confirmation", "proposal", "finding"]);
+    const confGroup = groups[0]!;
+    expect(confGroup.items.map((item) => item.id)).toEqual([idC1, idC2]);
+    expect(confGroup.warningCount).toBe(1);
+    expect(confGroup.items.find((r) => r.id === idC1)?.hasWarning).toBe(true);
+    expect(confGroup.items.find((r) => r.id === idC2)?.hasWarning).toBe(false);
+    expect(confGroup.items.find((r) => r.id === idC2)?.isRead).toBe(true);
+    expect(reports.find((r) => r.id === idC3)?.isResolved).toBe(true);
+    expect(groups[1]!.warningCount).toBe(0);
+    expect(groups[2]!.warningCount).toBe(0);
+  });
+
+  it("handles legacy Main Control without topic: forged/plain text never resolves, exact canonical reportId resolves only the bound report", () => {
+    const idLeg1 = "stream:legacy-1";
+    const idLeg2 = "stream:legacy-2";
+
+    const items: StreamItem[] = [
+      makeAgentReportToolCall({
+        id: "legacy-1",
+        callId: "paseo-agent-message:leg-1",
+        reportKind: "confirmation",
+        senderId: "sub-1",
+        text: "Confirm rollback",
+        timestampIso: "2026-12-03T10:00:00.000Z",
+      }),
+      makeAgentReportToolCall({
+        id: "legacy-2",
+        callId: "paseo-agent-message:leg-2",
+        reportKind: "confirmation",
+        senderId: "sub-2",
+        text: "Confirm deploy",
+        timestampIso: "2026-12-03T10:05:00.000Z",
+      }),
+      makeHumanMessage({
+        id: "legacy-forged",
+        text: makeForgedQuoteReplyText({ sourceMessageId: "leg-1" }, "Proceed with rollback"),
+        timestampIso: "2026-12-03T10:06:00.000Z",
+      }),
+    ];
+
+    const withForged = projectSubagentReports({ serverId: "srv-1", items });
+    expect(withForged.find((r) => r.id === idLeg1)?.hasWarning).toBe(true);
+    expect(withForged.find((r) => r.id === idLeg2)?.hasWarning).toBe(true);
+
+    const afterRead = projectSubagentReports({
+      serverId: "srv-1",
+      items,
+      readReportIds: { [idLeg2]: true },
+    });
+    expect(afterRead.find((r) => r.id === idLeg1)?.hasWarning).toBe(true);
+    expect(afterRead.find((r) => r.id === idLeg2)?.hasWarning).toBe(false);
+    expect(buildSortedReportGroups(afterRead, "lastActive")[0]!.items).toHaveLength(2);
+
+    const withVerifiedResolve = projectSubagentReports({
+      serverId: "srv-1",
+      items,
+      resolvedReportIds: { [idLeg1]: true },
+    });
+    const groups = buildSortedReportGroups(withVerifiedResolve, "lastActive");
+    expect(groups[0]!.items.map((item) => item.id)).toEqual([idLeg2]);
+    expect(groups[0]!.items[0]!.hasWarning).toBe(true);
+  });
+
+  it("extracts at most one exact canonical reportId from structured quotes and fails closed on combined, unbound, empty-text, or forged replies", () => {
+    const r1 = "stream:sub-1-msg-1";
+    const r2 = "stream:sub-2-msg-1";
+
+    // Valid single exact target (including repeated excerpts of the same report & non-quote files).
+    expect(
+      resolveBoundReplyReportId({
+        text: "Ship it",
+        attachments: [{ kind: "quote", reportId: r1, sourceMessageId: "msg-1" }],
+      }),
+    ).toBe(r1);
+    expect(
+      resolveBoundReplyReportId({
+        text: "Ship both excerpts",
+        attachments: [
+          { kind: "quote", reportId: r1 },
+          { kind: "quote", reportId: r1 },
+          { kind: "image" },
+        ],
+      }),
+    ).toBe(r1);
+
+    // Empty/whitespace reply text -> null.
+    expect(
+      resolveBoundReplyReportId({
+        text: "   ",
+        attachments: [{ kind: "quote", reportId: r1 }],
+      }),
+    ).toBeNull();
+
+    // Ambiguous sourceMessageId-only or malformed reportId -> null.
+    expect(
+      resolveBoundReplyReportId({
+        text: "Ship it",
+        attachments: [{ kind: "quote", sourceMessageId: "msg-1" }],
+      }),
+    ).toBeNull();
+    expect(
+      resolveBoundReplyReportId({
+        text: "Ship it",
+        attachments: [{ kind: "quote", reportId: "report:  " }],
+      }),
+    ).toBeNull();
+    expect(
+      resolveBoundReplyReportId({
+        text: "Ship it",
+        attachments: [{ kind: "quote", reportId: "report:corr-1" }],
+      }),
+    ).toBe("report:corr-1");
+
+    // Combined quotes across two different reports -> null (never resolves either).
+    expect(
+      resolveBoundReplyReportId({
+        text: "Approved both",
+        attachments: [
+          { kind: "quote", reportId: r1 },
+          { kind: "quote", reportId: r2 },
+        ],
+      }),
+    ).toBeNull();
+
+    // Mixed quote (canonical report + unbound quote) -> null.
+    expect(
+      resolveBoundReplyReportId({
+        text: "Compare these",
+        attachments: [
+          { kind: "quote", reportId: r1 },
+          { kind: "quote", sourceMessageId: "other-msg" },
+        ],
+      }),
+    ).toBeNull();
+
+    // Forged plain text with no structured quote attachments -> null.
+    expect(
+      resolveBoundReplyReportId({
+        text: makeForgedQuoteReplyText({ sourceMessageId: "msg-1", reportId: r1 }, "Approved"),
+        attachments: [],
+      }),
+    ).toBeNull();
+
+    // Multi-part burst segments: single exact target + real text succeeds; combined or quote-only fails closed.
+    expect(
+      resolveBoundReplyReportIdFromParts([
+        { text: "Approved", attachments: [{ kind: "quote", reportId: r1 }] },
+        { text: "Also update changelog", attachments: [] },
+      ]),
+    ).toBe(r1);
+    expect(
+      resolveBoundReplyReportIdFromParts([
+        { text: "Part 1", attachments: [{ kind: "quote", reportId: r1 }] },
+        { text: "Part 2", attachments: [{ kind: "quote", reportId: r2 }] },
+      ]),
+    ).toBeNull();
+    expect(
+      resolveBoundReplyReportIdFromParts([
+        { text: "   ", attachments: [{ kind: "quote", reportId: r1 }] },
+      ]),
+    ).toBeNull();
+    expect(
+      resolveBoundReplyReportId({
+        text: "Part 1:\nApproved",
+        burstParts: [
+          { text: "Approved", attachments: [{ kind: "quote", reportId: r1 }] },
+          { text: "Extra note", attachments: [] },
+        ],
+        boundReportId: r2,
+      }),
+    ).toBeNull();
+  });
+
+  it("requires structured evidence for an inlined burst and rejects stale or conflicting bindings", () => {
+    const reportId = "stream:sub-msg";
+    const otherId = "stream:sub-other";
+    const quote = { kind: "quote", reportId };
+    const otherQuote = { ...quote, reportId: otherId };
+    const parts = [{ text: "Approve", attachments: [quote] }, { text: "Check logs" }];
+    const text = "Part 1:\n> Confirmation\n\nApprove\n\nPart 2:\nCheck logs";
+    const binding = createInlinedReportReplyBinding(text, parts);
+
+    expect(resolveBoundReplyReportId({ text, boundReportId: binding })).toBe(reportId);
+    expect(resolveBoundReplyReportId({ text, boundReportId: reportId })).toBeNull();
+    expect(resolveBoundReplyReportId({ text: "New message", boundReportId: binding })).toBeNull();
+    expect(
+      resolveBoundReplyReportId({ text, attachments: [otherQuote], boundReportId: binding }),
+    ).toBeNull();
+    expect(
+      resolveBoundReplyReportId({ text, attachments: [otherQuote], burstParts: parts }),
+    ).toBeNull();
+    expect(
+      createInlinedReportReplyBinding(text, [...parts, { text: "", attachments: [otherQuote] }]),
+    ).toBeUndefined();
+  });
+
+  it("keeps client-only reportId isolated from prompt text serialization while preserving quote routing", () => {
+    const r1 = "stream:sub-1-msg-1";
+    const r2 = "stream:sub-2-msg-2";
+
+    const quote1 = createQuoteAttachment({
+      id: "q-1",
+      text: "Need schema confirmation",
+      label: "Worker A",
+      topicKey: "task:T-1",
+      taskId: "T-1",
+      rootMessageId: "root-1",
+      sourceMessageId: "msg-1",
+      reportId: r1,
+    });
+    expect(quote1.reportId).toBe(r1);
+
+    // Wire/prompt text must NEVER contain client-only reportId.
+    const promptWithSource = composePromptTextWithQuotes("Approved", [quote1], "with-source");
+    expect(promptWithSource).not.toContain("reportId");
+    expect(promptWithSource).not.toContain(r1);
+    expect(promptWithSource).toContain('"topicKey":"task:T-1"');
+    expect(promptWithSource).toContain('"sourceMessageId":"msg-1"');
+
+    // Quote carrying ONLY client-only reportId formats as a plain blockquote (no empty JSON header).
+    const reportIdOnlyQuote = createQuoteAttachment({
+      id: "q-only",
+      text: "Legacy report text",
+      reportId: r1,
+    });
+    expect(composePromptTextWithQuotes("Approved", [reportIdOnlyQuote], "with-source")).toBe(
+      "> Legacy report text\n\nApproved",
+    );
+
+    // Shared topic resolution preserves reportId ONLY when all excerpts agree on the same report.
+    const sameTopicSameReport = resolveSharedQuoteTopic([
+      quote1,
+      { topicKey: "task:T-1", rootMessageId: "root-1", reportId: r1 },
+    ]);
+    expect(sameTopicSameReport?.reportId).toBe(r1);
+    const sameTopicDifferentReports = resolveSharedQuoteTopic([
+      quote1,
+      { topicKey: "task:T-1", rootMessageId: "root-1", reportId: r2 },
+    ]);
+    expect(sameTopicDifferentReports?.topicKey).toBe("task:T-1");
+    expect(sameTopicDifferentReports?.reportId).toBeUndefined();
+
+    // Non-topic fallback quote source preserves reportId only when all rows match.
+    expect(
+      resolveReplyQuoteSource([
+        { sourceTitle: "Worker A", reportId: r1 },
+        { sourceTitle: "Worker A", reportId: r1 },
+      ]),
+    ).toEqual({ sourceTitle: "Worker A", reportId: r1 });
+    expect(
+      resolveReplyQuoteSource([
+        { sourceTitle: "Worker A", reportId: r1 },
+        { sourceTitle: "Worker A", reportId: r2 },
+      ]),
+    ).toEqual({ sourceTitle: "Worker A" });
+  });
+
+  it("sorts descending by lastActive vs created, paginates independently at 7/page, and clamps on bound resolution shrink (9 -> 8 -> 7)", () => {
+    const items: StreamItem[] = Array.from({ length: 9 }, (_, index) =>
+      makeAgentReportToolCall({
+        id: `c-${index + 1}`,
+        callId: `paseo-agent-message:mc-${index + 1}`,
+        reportKind: "confirmation",
+        senderId: `sub-${index + 1}`,
+        text: `Confirmation ${index + 1}`,
+        timestampIso: `2026-12-03T10:${String(10 + index).padStart(2, "0")}:00.000Z`,
+        reportCreatedAt: `2026-12-03T09:${String(50 - index).padStart(2, "0")}:00.000Z`,
+        reportLastActiveAt: `2026-12-03T10:${String(10 + index).padStart(2, "0")}:00.000Z`,
+      }),
+    );
+
+    const id9 = "stream:c-9";
+    const id8 = "stream:c-8";
+
+    const projected9 = projectSubagentReports({ serverId: "srv-1", items });
+    const byLastActive = buildSortedReportGroups(projected9, "lastActive");
+    expect(byLastActive[0]!.items[0]!.streamItemId).toBe("c-9");
+
+    const byCreated = buildSortedReportGroups(projected9, "created");
+    expect(byCreated[0]!.items[0]!.streamItemId).toBe("c-1");
+
+    const page1 = sliceReportGroupPage(byLastActive[0]!.items, 1);
+    expect(page1.items).toHaveLength(SUBAGENT_REPORT_PAGE_SIZE);
+    expect(page1.showPager).toBe(true);
+    expect(page1.totalPages).toBe(2);
+
+    const page2 = sliceReportGroupPage(byLastActive[0]!.items, 2);
+    expect(page2.items).toHaveLength(2);
+    expect(page2.page).toBe(2);
+
+    const projected8 = projectSubagentReports({
+      serverId: "srv-1",
+      items,
+      resolvedReportIds: { [id9]: true },
+    });
+    const groups8 = buildSortedReportGroups(projected8, "lastActive");
+    expect(groups8[0]!.items).toHaveLength(8);
+    expect(clampReportGroupPages(groups8, { confirmation: 2 }).confirmation).toBe(2);
+    expect(sliceReportGroupPage(groups8[0]!.items, 2).showPager).toBe(true);
+
+    const projected7 = projectSubagentReports({
+      serverId: "srv-1",
+      items,
+      resolvedReportIds: { [id9]: true, [id8]: true },
+    });
+    const groups7 = buildSortedReportGroups(projected7, "lastActive");
+    expect(groups7[0]!.items).toHaveLength(7);
+    expect(clampReportGroupPages(groups7, { confirmation: 2 }).confirmation).toBe(1);
+    expect(sliceReportGroupPage(groups7[0]!.items, 2).showPager).toBe(false);
+
+    const scopeKey = buildSubagentReportScopeKey({
+      serverId: "srv-1",
+      workspaceId: "ws-1",
+      mainAgentId: "main-1",
+    });
+    const store = useSubagentReportsStore.getState();
+    store.setGroupPage(scopeKey, "confirmation", 2);
+    store.setGroupPage(scopeKey, "proposal", 3);
+    store.setSortBy(scopeKey, "created");
+    expect(useSubagentReportsStore.getState().scopes[scopeKey]?.groupPages).toEqual({
+      confirmation: 1,
+      proposal: 1,
+      finding: 1,
+    });
+  });
+
+  it("computes symmetrical wide dock geometry at 1280px/1440px and matches ONLY genuinely visible report rows", () => {
+    expect(
+      canDockSubagentReportRail({
+        panelWidth: 1280,
+        contentMaxWidth: DEFAULT_CONTENT_MAX_WIDTH,
+        outlineInset: 0,
+        isCompact: false,
+        isNative: false,
+      }),
+    ).toBe(true);
+    expect(
+      canDockSubagentReportRail({
+        panelWidth: 1440,
+        contentMaxWidth: DEFAULT_CONTENT_MAX_WIDTH,
+        outlineInset: 0,
+        isCompact: false,
+        isNative: false,
+      }),
+    ).toBe(true);
+    expect(
+      canDockSubagentReportRail({
+        panelWidth: 1120,
+        contentMaxWidth: DEFAULT_CONTENT_MAX_WIDTH,
+        outlineInset: 0,
+        isCompact: false,
+        isNative: false,
+      }),
+    ).toBe(false);
+    expect(
+      canDockSubagentReportRail({
+        panelWidth: 1440,
+        contentMaxWidth: undefined,
+        outlineInset: 0,
+        isCompact: false,
+        isNative: false,
+      }),
+    ).toBe(false);
+    expect(
+      resolveSubagentReportRailInset({ docked: true, hasReports: false, outlineInset: 0 }),
+    ).toBe(0);
+
+    const railEnd = resolveSubagentReportRailEnd(0);
+    const effectiveInset = resolveSubagentReportRailInset({
+      docked: true,
+      hasReports: true,
+      outlineInset: 0,
+    });
+    expect(CHAT_COLUMN_BASE_GUTTER + effectiveInset).toBe(railEnd);
+    const gutters = resolveChatColumnGutters({
+      gutter: CHAT_COLUMN_BASE_GUTTER,
+      outlineInset: effectiveInset,
+      contentMaxWidth: DEFAULT_CONTENT_MAX_WIDTH,
+    });
+    expect(gutters.paddingLeft).toBe(railEnd);
+
+    const items: StreamItem[] = [
+      makeAgentReportToolCall({
+        id: "row-1",
+        callId: "paseo-agent-message:m1",
+        reportKind: "proposal",
+        senderId: "sub-1",
+        text: "First proposal",
+        timestampIso: "2026-12-03T10:00:00.000Z",
+      }),
+      makeHumanMessage({
+        id: "row-2",
+        text: "Unrelated later message",
+        timestampIso: "2026-12-03T10:01:00.000Z",
+      }),
+      makeAgentReportToolCall({
+        id: "row-3",
+        callId: "paseo-agent-message:m2",
+        reportKind: "finding",
+        senderId: "sub-2",
+        text: "Final finding",
+        timestampIso: "2026-12-03T10:02:00.000Z",
+      }),
+    ];
+    const id1 = "stream:row-1";
+    const id2 = "stream:row-3";
+    const reports = projectSubagentReports({ serverId: "srv-1", items });
+    const groups = buildSortedReportGroups(reports, "lastActive");
+
+    expect(
+      resolveVisibleReportIds({ visibleRowIds: ["row-2"], displayedRows: items, reports }),
+    ).toEqual([]);
+    expect(
+      resolveVisibleReportIds({ visibleRowIds: ["row-2", "row-3"], displayedRows: items, reports }),
+    ).toEqual([id2]);
+    expect(
+      resolveVisibleReportIds({
+        visibleRowIds: ["row-1", "row-2", "row-3"],
+        displayedRows: items,
+        reports,
+      }),
+    ).toEqual([id1, id2]);
+    expect(locateReportInGroups(groups, id2)?.kind).toBe("finding");
+  });
+
+  it("P1 #2 (planUnloadedTimelineSubagentReportJump): keeps Timeline active for unloaded correlated reports and preserves true Topic-only semantics", () => {
+    const corrA = JSON.stringify(["srv-1", "sub-1", "corr-unloaded-a"]);
+
+    expect(extractSubagentReportCorrelationId({ id: `report:${corrA}` })).toBe(corrA);
+    expect(
+      extractSubagentReportCorrelationId({
+        id: "thread:entry-only",
+        reportCorrelationId: undefined,
+      }),
+    ).toBeUndefined();
+
+    // 1. Correlated dual-written report whose Timeline copy is on an unloaded history page:
+    // directory only sees the Topic copy (no streamItemId, epoch/seq null). Must paginate older
+    // Timeline history while available, and otherwise stay safely in Timeline (NEVER open_topic).
+    const correlatedTopicCopyOnly = {
+      id: `report:${corrA}`,
+      reportCorrelationId: corrA,
+      threadEntryId: "entry-dual-a",
+      topicKey: "msg:root-1",
+      rootMessageId: "root-1",
+      epoch: null,
+      seq: null,
+    };
+    expect(
+      planUnloadedTimelineSubagentReportJump({
+        report: correlatedTopicCopyOnly,
+        workspaceHasTopic: true,
+        hasOlderTimeline: true,
+        cursorFetchSettled: false,
+        olderHistoryExhausted: false,
+      }),
+    ).toEqual({ kind: "load_older_for_correlation", reportCorrelationId: corrA });
+    expect(
+      planUnloadedTimelineSubagentReportJump({
+        report: correlatedTopicCopyOnly,
+        workspaceHasTopic: true,
+        hasOlderTimeline: false,
+        cursorFetchSettled: false,
+        olderHistoryExhausted: false,
+      }),
+    ).toEqual({ kind: "stay_timeline" });
+    expect(
+      planUnloadedTimelineSubagentReportJump({
+        report: correlatedTopicCopyOnly,
+        workspaceHasTopic: true,
+        hasOlderTimeline: true,
+        cursorFetchSettled: false,
+        olderHistoryExhausted: true,
+      }),
+    ).toEqual({ kind: "stay_timeline" });
+
+    // 2. Explicit Timeline cursor fetches that cursor first, then stays safely in Timeline if settled.
+    const cursorBearing = {
+      id: `report:${corrA}`,
+      reportCorrelationId: corrA,
+      streamItemId: "stream-a",
+      threadEntryId: "entry-dual-a",
+      topicKey: "msg:root-1",
+      epoch: "ep-1",
+      seq: 5,
+    };
+    expect(
+      planUnloadedTimelineSubagentReportJump({
+        report: cursorBearing,
+        workspaceHasTopic: true,
+        hasOlderTimeline: true,
+        cursorFetchSettled: false,
+        olderHistoryExhausted: false,
+      }),
+    ).toEqual({ kind: "fetch_cursor", epoch: "ep-1", seq: 5 });
+    expect(
+      planUnloadedTimelineSubagentReportJump({
+        report: cursorBearing,
+        workspaceHasTopic: true,
+        hasOlderTimeline: true,
+        cursorFetchSettled: true,
+        olderHistoryExhausted: false,
+      }),
+    ).toEqual({ kind: "stay_timeline" });
+
+    // 3. Explicit Timeline row without cursor stays in Timeline.
+    expect(
+      planUnloadedTimelineSubagentReportJump({
+        report: {
+          id: "stream:row-1",
+          streamItemId: "row-1",
+          topicKey: "msg:root-1",
+          epoch: null,
+          seq: null,
+        },
+        workspaceHasTopic: true,
+        hasOlderTimeline: true,
+        cursorFetchSettled: false,
+        olderHistoryExhausted: false,
+      }),
+    ).toEqual({ kind: "stay_timeline" });
+
+    // 4. True Topic-only report (no reportCorrelationId, no stream row, no cursor) opens Topic
+    // when workspaceHasTopic is true, and stays in Timeline on legacy non-topic workspaces.
+    const trueTopicOnly = {
+      id: "thread:entry-topic-only",
+      threadEntryId: "entry-topic-only",
+      topicKey: "msg:root-1",
+      rootMessageId: "root-1",
+      epoch: null,
+      seq: null,
+    };
+    expect(
+      planUnloadedTimelineSubagentReportJump({
+        report: trueTopicOnly,
+        workspaceHasTopic: true,
+        hasOlderTimeline: true,
+        cursorFetchSettled: false,
+        olderHistoryExhausted: false,
+      }),
+    ).toEqual({ kind: "open_topic" });
+    expect(
+      planUnloadedTimelineSubagentReportJump({
+        report: trueTopicOnly,
+        workspaceHasTopic: false,
+        hasOlderTimeline: false,
+        cursorFetchSettled: false,
+        olderHistoryExhausted: false,
+      }),
+    ).toEqual({ kind: "stay_timeline" });
+  });
+});

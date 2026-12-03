@@ -117,6 +117,8 @@ export interface StreamRenderInput {
   // The history row under the top of the viewport, for surfaces that mark where the reader
   // is in the transcript. Only the web viewport measures it today.
   onReadingPositionChange?: (rowId: string | null) => void;
+  /** Row IDs intersecting the live visible viewport for scroll-spy positioning (empty when hidden/inactive). */
+  onVisibleRowIdsChange?: (rowIds: readonly string[]) => void;
   onNearHistoryStart: () => Promise<boolean>;
   isLoadingOlderHistory: boolean;
   hasOlderHistory: boolean;

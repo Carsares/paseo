@@ -1,3 +1,4 @@
+export { AgentReportKindSchema, type AgentReportKind } from "./agent-message.js";
 export {
   TopicAnchorSummarySchema,
   TopicBlockingResolutionKindSchema,

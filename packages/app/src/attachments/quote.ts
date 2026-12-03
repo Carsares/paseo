@@ -20,6 +20,7 @@ export function normalizeQuoteTopicMetadata(
   const rootMessageId = normalizeOptionalQuoteField(input.rootMessageId);
   const taskId = normalizeOptionalQuoteField(input.taskId);
   const sourceMessageId = normalizeOptionalQuoteField(input.sourceMessageId);
+  const reportId = normalizeOptionalQuoteField(input.reportId);
   const sourceTitle = normalizeOptionalQuoteField(input.sourceTitle);
   const sourceAgentId = normalizeOptionalQuoteField(input.sourceAgentId);
   return {
@@ -27,6 +28,7 @@ export function normalizeQuoteTopicMetadata(
     ...(rootMessageId ? { rootMessageId } : {}),
     ...(taskId ? { taskId } : {}),
     ...(sourceMessageId ? { sourceMessageId } : {}),
+    ...(reportId ? { reportId } : {}),
     ...(sourceTitle ? { sourceTitle } : {}),
     ...(sourceAgentId ? { sourceAgentId } : {}),
   };
@@ -39,16 +41,29 @@ export interface ConfirmedQuoteTopic extends QuoteTopicSourceMetadata {
 }
 
 function readConfirmedQuoteTopic(source: QuoteTopicSourceMetadata | undefined) {
-  const { topicKey, rootMessageId, taskId, sourceMessageId } = normalizeQuoteTopicMetadata(source);
+  const { topicKey, rootMessageId, taskId, sourceMessageId, reportId } =
+    normalizeQuoteTopicMetadata(source);
   if (topicKey?.startsWith("msg:")) {
     const root = topicKey.slice(4);
     if (!root || root !== root.trim() || (rootMessageId && rootMessageId !== root)) return;
-    return { topicKey, rootMessageId: root, taskId, sourceMessageId };
+    return {
+      topicKey,
+      rootMessageId: root,
+      taskId,
+      sourceMessageId,
+      ...(reportId ? { reportId } : {}),
+    };
   }
   if (topicKey?.startsWith("task:")) {
     const task = topicKey.slice(5);
     if (!task || task !== task.trim() || !rootMessageId || (taskId && taskId !== task)) return;
-    return { topicKey, rootMessageId, taskId: task, sourceMessageId };
+    return {
+      topicKey,
+      rootMessageId,
+      taskId: task,
+      sourceMessageId,
+      ...(reportId ? { reportId } : {}),
+    };
   }
 }
 
@@ -76,6 +91,9 @@ export function resolveSharedQuoteTopic(
       taskId: shared.taskId ?? topic.taskId,
       sourceMessageId:
         shared.sourceMessageId === topic.sourceMessageId ? shared.sourceMessageId : undefined,
+      ...(shared.reportId && shared.reportId === topic.reportId
+        ? { reportId: shared.reportId }
+        : {}),
     };
   }
   return shared;
@@ -90,13 +108,15 @@ export function resolveReplyQuoteSource(
   const first = rows[0];
   // Topic rows may carry legacy row IDs. Keep their existing attribution rules.
   if (!first || rows.some((row) => row?.topicKey)) return;
-  const { sourceMessageId, sourceTitle, sourceAgentId } = first;
+  const { sourceMessageId, reportId, sourceTitle, sourceAgentId } = first;
   const sharedId = sourceMessageId && rows.every((row) => row?.sourceMessageId === sourceMessageId);
+  const sharedReportId = reportId && rows.every((row) => row?.reportId === reportId);
   const sharedTitle = sourceTitle && rows.every((row) => row?.sourceTitle === sourceTitle);
   const sharedAgent = sourceAgentId && rows.every((row) => row?.sourceAgentId === sourceAgentId);
-  if (!sharedId && !sharedTitle && !sharedAgent) return;
+  if (!sharedId && !sharedReportId && !sharedTitle && !sharedAgent) return;
   return {
     ...(sharedId ? { sourceMessageId } : {}),
+    ...(sharedReportId ? { reportId } : {}),
     ...(sharedTitle ? { sourceTitle } : {}),
     ...(sharedAgent ? { sourceAgentId } : {}),
   };
@@ -172,7 +192,12 @@ export function providerRequiresUnquotedSlashCommand(provider: string | null | u
 
 function formatQuoteForPrompt(attachment: QuoteComposerAttachment): string {
   const body = formatQuoteAsMarkdownBlockquote(attachment.text);
-  const { sourceTitle, sourceAgentId, ...source } = normalizeQuoteTopicMetadata(attachment);
+  const {
+    sourceTitle,
+    sourceAgentId,
+    reportId: _clientOnlyReportId,
+    ...source
+  } = normalizeQuoteTopicMetadata(attachment);
   if (!sourceTitle && !sourceAgentId && Object.keys(source).length === 0) return body;
   const hasTopic = source.topicKey || source.rootMessageId || source.taskId;
   const label = hasTopic ? normalizeOptionalQuoteField(attachment.label) : undefined;

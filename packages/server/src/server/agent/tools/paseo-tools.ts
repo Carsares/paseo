@@ -7,7 +7,9 @@ import {
 import { describeAgentMessage } from "../agent-messages/guidance.js";
 import {
   AgentReportBlockerCategorySchema,
+  AgentReportKindSchema,
   type AgentReportBlockerCategory,
+  type AgentReportKind,
 } from "@getpaseo/protocol/agent-message";
 import {
   TopicMessageAttributionModeSchema,
@@ -8047,7 +8049,9 @@ function createToolCatalog(
       throw new PaseoToolInputError("Only subagents with a direct parent can report.");
     }
     const localParent = await requireParentReportTarget(parent, localServer);
-    return { caller, parent, localParent };
+    const reportCreatedAt =
+      caller.createdAt instanceof Date ? caller.createdAt.toISOString() : caller.createdAt;
+    return { caller, parent, localParent, reportCreatedAt };
   }
 
   registerTool(
@@ -8055,9 +8059,12 @@ function createToolCatalog(
     {
       title: "Report to parent",
       description:
-        "Deliver your final result or a blocking question directly to your parent agent so they can follow up.",
+        "Deliver a finding, proposal, or confirmation request to your direct parent agent.",
       inputSchema: {
         status: z.enum(["completed", "blocked"]).optional().default("completed"),
+        kind: AgentReportKindSchema.optional().describe(
+          'Use "confirmation" for a decision or answer you need, "proposal" for a suggested approach, and "finding" for a result or observation. Status "blocked" always produces a confirmation.',
+        ),
         blockerCategory: AgentReportBlockerCategorySchema.optional().describe(
           'Use only with status "blocked". Choose "technical" for an implementation or execution blocker, "clarification" for a missing requirement or decision, or "redline" when a safety rule or authorization boundary requires stopping. Ignored for completed reports.',
         ),
@@ -8091,6 +8098,7 @@ function createToolCatalog(
     },
     async ({
       status,
+      kind,
       blockerCategory,
       summary,
       escalateToParent,
@@ -8098,6 +8106,7 @@ function createToolCatalog(
       dispatch: receipt,
     }: {
       status: "completed" | "blocked";
+      kind?: AgentReportKind;
       blockerCategory?: AgentReportBlockerCategory;
       summary: string;
       escalateToParent?: boolean;
@@ -8109,7 +8118,7 @@ function createToolCatalog(
       const active = agentManager.captureDelegationReport(callerAgentId);
       const initialTurnId = currentParentReportTurnId(callerAgentId, initialTaskReport);
       const localServer = options.serverId ?? "self";
-      const { caller, parent, localParent } = await readParentReportRoute(
+      const { caller, parent, localParent, reportCreatedAt } = await readParentReportRoute(
         callerAgentId,
         localServer,
       );
@@ -8174,6 +8183,8 @@ function createToolCatalog(
         (!!topic.taskId || !!topic.rootMessageId);
       const report = {
         status,
+        kind,
+        reportCreatedAt,
         blockerCategory,
         ...(escalateToParent === true ? { escalateToParent: true } : {}),
         summary: neutralizePeerWorkspacePromptMarker(summary),

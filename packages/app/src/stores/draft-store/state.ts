@@ -101,6 +101,7 @@ export const QuoteComposerAttachmentSchema = z.strictObject({
   rootMessageId: z.string().optional(),
   taskId: z.string().optional(),
   sourceMessageId: z.string().optional(),
+  reportId: z.string().optional().catch(undefined),
   sourceTitle: z.string().optional(),
   sourceAgentId: z.string().optional(),
 });

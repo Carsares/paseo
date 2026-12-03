@@ -1,20 +1,48 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { UploadedFileAttachment } from "@getpaseo/protocol/messages";
+import { PortalProvider } from "@gorhom/portal";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
-import React, { type ComponentProps } from "react";
+import React, { useCallback, useMemo, useState, type ComponentProps } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
-import type { AttachmentMetadata } from "@/attachments/types";
+import {
+  ComposerQuoteProvider,
+  type ComposerQuoteTarget,
+} from "@/assistant-selection-copy/composer-quote";
+import { createQuoteAttachment } from "@/attachments/quote";
+import type {
+  AttachmentMetadata,
+  QuoteComposerAttachment,
+  QuoteTopicSourceMetadata,
+} from "@/attachments/types";
+import { RetainedPanel } from "@/components/retained-panel";
+import { dispatchComposerAgentMessage } from "@/composer/actions";
 import { BurstToggle } from "@/composer/burst/tray";
 import { APP_SETTINGS_QUERY_KEY, DEFAULT_CLIENT_SETTINGS } from "@/hooks/use-settings/storage";
 import { i18n } from "@/i18n/i18next";
+import { KeyboardActionDispatcherProvider } from "@/keyboard/keyboard-action-dispatcher-context";
+import { PaneProvider, type PaneContextValue } from "@/panels/pane-context";
 import { getHostRuntimeStore, type HostRuntimeSnapshot } from "@/runtime/host-runtime";
 import { useSessionStore } from "@/stores/session-store";
+import type { StreamItem, ToolCallItem } from "@/types/stream";
 import { encodeImages } from "@/utils/encode-images";
+import { createAgentSourceGrouping } from "../agent-interactions";
+import { AgentSourceHeader } from "../source-header";
+import {
+  SubagentReportDrawer,
+  buildSubagentReportCanonicalIdLookup,
+  buildSubagentReportScopeKey,
+  createSubagentReportsStore,
+  useSubagentReportsController,
+  useSubagentReportsStore,
+} from "../subagent-reports";
 import { buildInlineTopicBurstScope, submitActiveTopicReply } from "./submit-topic-reply";
 import type { ResolvedTopicRoute } from "./topic-control-actions";
 import { TopicInlineComposer } from "./topic-inline-composer";
+import { TopicReplyRow } from "./topic-reply-row";
+import type { TopicReplyItem } from "./model";
 import { buildTopicReplyDraftKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
 import { filesToImageAttachments } from "@/utils/image-attachments-from-files";
 
@@ -214,7 +242,7 @@ it("sends pasted and previously uploaded images in the numbered topic-thread ord
       sourceMessageId: request.clientMessageId,
       text: request.text,
       role: "user_followup",
-      status: "queued",
+      status: "running",
       seq: 1,
       createdAt: "2026-11-27T00:00:00.000Z",
       updatedAt: "2026-11-27T00:00:00.000Z",
@@ -921,4 +949,825 @@ it("retries each verified recipient's desktop draft with its own ID", async () =
   fireEvent.change(input(), { target: { value: message } });
   await send();
   expect(submit.mock.lastCall?.at(2)).not.toBe(initial);
+});
+
+function makeBrowserReportToolCall(input: {
+  id: string;
+  sourceMessageId: string;
+  senderId: string;
+  senderServerId?: string;
+  senderTitle?: string;
+  text: string;
+  timestampIso: string;
+  topicKey?: string;
+  taskId?: string;
+  rootMessageId?: string;
+}): ToolCallItem {
+  return {
+    kind: "tool_call",
+    id: input.id,
+    timestamp: new Date(input.timestampIso),
+    ...(input.topicKey ? { topicKey: input.topicKey } : {}),
+    ...(input.taskId ? { taskId: input.taskId } : {}),
+    ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
+    payload: {
+      source: "agent",
+      data: {
+        provider: "claude",
+        name: "paseo_report_to_parent",
+        callId: `paseo-agent-message:${input.sourceMessageId}`,
+        status: "completed",
+        error: null,
+        detail: { type: "unknown", input: null, output: null },
+        agentMessage: {
+          event: "message",
+          sender: {
+            id: input.senderId,
+            ...(input.senderServerId ? { serverId: input.senderServerId } : {}),
+            ...(input.senderTitle ? { title: input.senderTitle } : {}),
+          },
+          text: input.text,
+          reportKind: "confirmation",
+          reportCreatedAt: input.timestampIso,
+          reportLastActiveAt: input.timestampIso,
+          ...(input.taskId ? { taskId: input.taskId } : {}),
+          ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
+        },
+      },
+    },
+  };
+}
+
+function createBrowserTestPane(input: {
+  serverId: string;
+  workspaceId: string;
+  tabId: string;
+  agentId: string;
+}): PaneContextValue {
+  return {
+    serverId: input.serverId,
+    workspaceId: input.workspaceId,
+    tabId: input.tabId,
+    host: "main",
+    target: { kind: "agent", agentId: input.agentId },
+    openTab: () => {},
+    openPreferredTarget: () => {},
+    closeCurrentTab: () => {},
+    retargetCurrentTab: () => {},
+    setCurrentTabState: () => {},
+    openFileInWorkspace: () => {},
+    openImportSheet: () => {},
+  };
+}
+
+function createTopicSubagentReportReply(input: {
+  id: string;
+  serverId: string;
+  reportMessageId: string;
+  text: string;
+  timestampIso: string;
+}): TopicReplyItem {
+  return {
+    kind: "subagent_report",
+    id: input.id,
+    senderId: "sub-same",
+    senderServerId: input.serverId,
+    senderTitle: "Shared Worker",
+    reportMessageId: input.reportMessageId,
+    reportKind: "confirmation",
+    status: "completed",
+    text: input.text,
+    taskId: "T-confirm",
+    rootMessageId: "root-confirm",
+    epoch: null,
+    seq: null,
+    timestampMs: Date.parse(input.timestampIso),
+    isUnread: true,
+  };
+}
+
+function createCapturingQuoteTarget(sink: QuoteComposerAttachment[]): ComposerQuoteTarget {
+  return {
+    addQuoteAttachment: (
+      quoteText: string,
+      label?: string,
+      metadata?: QuoteTopicSourceMetadata,
+    ) => {
+      sink.push(createQuoteAttachment({ text: quoteText, label, ...metadata }));
+    },
+  };
+}
+
+const NOOP_FN = () => {};
+const EMPTY_THREAD_ENTRIES = [] as const;
+
+function TopicResolutionHarnessInner({
+  queryClient,
+  serverId,
+  workspaceId,
+  mainAgentId,
+  topicKey,
+  items,
+  replyA,
+  replyB,
+  burstEnabled = false,
+}: {
+  queryClient: QueryClient;
+  serverId: string;
+  workspaceId: string;
+  mainAgentId: string;
+  topicKey: string;
+  items: readonly StreamItem[];
+  replyA: TopicReplyItem;
+  replyB: TopicReplyItem;
+  burstEnabled?: boolean;
+}) {
+  const [pendingQuote, setPendingQuote] = useState<QuoteComposerAttachment | undefined>();
+  const controller = useSubagentReportsController({
+    enabled: true,
+    serverId,
+    workspaceId,
+    mainAgentId,
+    workspaceHasTopic: true,
+    isPaneFocused: true,
+    items,
+    threadEntries: EMPTY_THREAD_ENTRIES,
+    onJumpToReport: NOOP_FN,
+  });
+  const lookup = useMemo(
+    () => buildSubagentReportCanonicalIdLookup(controller.reports),
+    [controller.reports],
+  );
+  const handleQuote = useCallback(
+    (input: {
+      quote: string;
+      label?: string;
+      topicKey?: string;
+      rootMessageId?: string;
+      taskId?: string;
+      sourceMessageId?: string;
+      reportId?: string;
+    }) => {
+      setPendingQuote(
+        createQuoteAttachment({
+          text: input.quote,
+          label: input.label,
+          topicKey: input.topicKey ?? topicKey,
+          rootMessageId: input.rootMessageId ?? "root-confirm",
+          taskId: input.taskId ?? "T-confirm",
+          sourceMessageId: input.sourceMessageId,
+          ...(input.reportId ? { reportId: input.reportId } : {}),
+        }),
+      );
+    },
+    [topicKey],
+  );
+  const submitDesktop = useCallback<TopicInlineSubmit>(
+    async (
+      text,
+      routeMode,
+      clientMessageId,
+      attachments = [],
+      expectedBurstRecipient,
+      burstQuotesInlined,
+      boundReportId,
+    ) => {
+      try {
+        return await submitActiveTopicReply({
+          queryClient,
+          serverId,
+          workspaceId,
+          agentId: mainAgentId,
+          activeReplyTopic: {
+            topicKey,
+            taskId: "T-confirm",
+            rootMessageId: "root-confirm",
+            promptPreview: "Confirm migrations",
+            routeMode,
+          },
+          payload: { text, attachments, cwd: "/repo" },
+          supportsTopicThreads: true,
+          supportsForgeAttachments: true,
+          disconnectedMessage: "Disconnected",
+          clientMessageId,
+          ...(expectedBurstRecipient
+            ? {
+                control: {
+                  route: null,
+                  expectedBurstRecipient,
+                  burstQuotesInlined,
+                  ...(boundReportId ? { boundReportId } : {}),
+                },
+              }
+            : {}),
+        });
+      } catch {
+        return false;
+      }
+    },
+    [mainAgentId, queryClient, serverId, topicKey, workspaceId],
+  );
+  return (
+    <>
+      <SubagentReportDrawer
+        open={controller.drawerOpen}
+        onClose={controller.closeDrawer}
+        groups={controller.groups}
+        totalCount={controller.totalCount}
+        sortBy={controller.sortBy}
+        groupPages={controller.groupPages}
+        collapsedGroups={controller.collapsedGroups}
+        activeReportId={controller.activeReportId}
+        onSortChange={controller.setSortBy}
+        onToggleGroup={controller.toggleGroupCollapsed}
+        onChangeGroupPage={controller.setGroupPage}
+        onSelectReport={controller.handleSelectReport}
+        onOpenSubagent={controller.handleOpenSubagent}
+      />
+      <TopicReplyRow
+        agentKey={`${serverId}:${mainAgentId}`}
+        topicKey={topicKey}
+        reply={replyA}
+        canonicalReportId={lookup.byStreamItemId.get(replyA.id)}
+        showFullReport
+        onOpenAgentBeside={NOOP_FN}
+        onQuote={handleQuote}
+      />
+      <TopicReplyRow
+        agentKey={`${serverId}:${mainAgentId}`}
+        topicKey={topicKey}
+        reply={replyB}
+        canonicalReportId={lookup.byStreamItemId.get(replyB.id)}
+        showFullReport
+        onOpenAgentBeside={NOOP_FN}
+        onQuote={handleQuote}
+      />
+      <TopicInlineComposer
+        serverId={serverId}
+        workspaceId={workspaceId}
+        mainAgentId={mainAgentId}
+        agentKey={`${serverId}:${mainAgentId}`}
+        topicKey={topicKey}
+        taskId="T-confirm"
+        rootMessageId="root-confirm"
+        hasLeadAgent={false}
+        verifiedRecipient={burstEnabled ? null : undefined}
+        quoteToAppend={pendingQuote}
+        onSubmitDesktopReply={submitDesktop}
+        onActivateCompactReply={NOOP_FN}
+      />
+    </>
+  );
+}
+
+function TopicResolutionHarness(
+  props: ComponentProps<typeof TopicResolutionHarnessInner> & { pane: PaneContextValue },
+) {
+  const { pane, ...inner } = props;
+  return (
+    <QueryClientProvider client={inner.queryClient}>
+      <KeyboardActionDispatcherProvider>
+        <PortalProvider>
+          <PaneProvider value={pane}>
+            <RetainedPanel active>
+              <TopicResolutionHarnessInner {...inner} />
+            </RetainedPanel>
+          </PaneProvider>
+        </PortalProvider>
+      </KeyboardActionDispatcherProvider>
+    </QueryClientProvider>
+  );
+}
+
+function LegacyTimelineResolutionHarnessInner({
+  quoteTarget,
+  serverId,
+  workspaceId,
+  mainAgentId,
+  items,
+  groupLeg1,
+  groupDup1,
+}: {
+  quoteTarget: ComposerQuoteTarget;
+  serverId: string;
+  workspaceId: string;
+  mainAgentId: string;
+  items: readonly StreamItem[];
+  groupLeg1: ComponentProps<typeof AgentSourceHeader>["group"];
+  groupDup1: ComponentProps<typeof AgentSourceHeader>["group"];
+}) {
+  const controller = useSubagentReportsController({
+    enabled: true,
+    serverId,
+    workspaceId,
+    mainAgentId,
+    workspaceHasTopic: false,
+    isPaneFocused: true,
+    items,
+    onJumpToReport: NOOP_FN,
+  });
+  return (
+    <ComposerQuoteProvider target={quoteTarget}>
+      <SubagentReportDrawer
+        open={controller.drawerOpen}
+        onClose={controller.closeDrawer}
+        groups={controller.groups}
+        totalCount={controller.totalCount}
+        sortBy={controller.sortBy}
+        groupPages={controller.groupPages}
+        collapsedGroups={controller.collapsedGroups}
+        activeReportId={controller.activeReportId}
+        onSortChange={controller.setSortBy}
+        onToggleGroup={controller.toggleGroupCollapsed}
+        onChangeGroupPage={controller.setGroupPage}
+        onSelectReport={controller.handleSelectReport}
+        onOpenSubagent={controller.handleOpenSubagent}
+      />
+      <AgentSourceHeader
+        group={groupLeg1}
+        fallbackServerId={serverId}
+        mainAgentId={mainAgentId}
+        workspaceId={workspaceId}
+      />
+      <AgentSourceHeader
+        group={groupDup1}
+        fallbackServerId={serverId}
+        mainAgentId={mainAgentId}
+        workspaceId={workspaceId}
+      />
+    </ComposerQuoteProvider>
+  );
+}
+
+function LegacyTimelineResolutionHarness(
+  props: ComponentProps<typeof LegacyTimelineResolutionHarnessInner> & {
+    queryClient: QueryClient;
+    pane: PaneContextValue;
+  },
+) {
+  const { queryClient, pane, ...inner } = props;
+  return (
+    <QueryClientProvider client={queryClient}>
+      <KeyboardActionDispatcherProvider>
+        <PortalProvider>
+          <PaneProvider value={pane}>
+            <RetainedPanel active>
+              <LegacyTimelineResolutionHarnessInner {...inner} />
+            </RetainedPanel>
+          </PaneProvider>
+        </PortalProvider>
+      </KeyboardActionDispatcherProvider>
+    </QueryClientProvider>
+  );
+}
+
+it("resolves a single confirmation report via real Topic UI quote + verified receipt, preserves same-source sibling warning, rejects forged text and failures, supports burst text, and restores across reload", async () => {
+  const serverId = "srv-e2e-topic";
+  const workspaceId = "ws-e2e-topic";
+  const mainAgentId = "main-e2e-topic";
+  const topicKey = "task:T-confirm";
+  const scopeKey = buildSubagentReportScopeKey({ serverId, workspaceId, mainAgentId });
+
+  useSubagentReportsStore.getState().resetAll();
+  await useSubagentReportsStore.getState().waitForPersistence();
+
+  const session = useSessionStore.getState();
+  session.initializeSession(serverId, null);
+  session.updateSessionServerInfo(serverId, {
+    serverId,
+    hostname: null,
+    version: null,
+    features: { workspaceTopicThreads: true, forgeSearch: true, subagentReportKinds: true },
+  });
+
+  const reportItemA = makeBrowserReportToolCall({
+    id: "stream-rep-a",
+    sourceMessageId: "msg-a",
+    senderId: "sub-same",
+    senderServerId: serverId,
+    senderTitle: "Shared Worker",
+    text: "Confirm migration A",
+    timestampIso: "2026-12-03T10:00:00.000Z",
+    topicKey,
+    taskId: "T-confirm",
+    rootMessageId: "root-confirm",
+  });
+  const reportItemB = makeBrowserReportToolCall({
+    id: "stream-rep-b",
+    sourceMessageId: "msg-b",
+    senderId: "sub-same",
+    senderServerId: serverId,
+    senderTitle: "Shared Worker",
+    text: "Confirm migration B",
+    timestampIso: "2026-12-03T10:05:00.000Z",
+    topicKey,
+    taskId: "T-confirm",
+    rootMessageId: "root-confirm",
+  });
+  const items: StreamItem[] = [reportItemA, reportItemB];
+  const idA = "stream:stream-rep-a";
+  const idB = "stream:stream-rep-b";
+
+  const replyA = createTopicSubagentReportReply({
+    id: "stream-rep-a",
+    serverId,
+    reportMessageId: "msg-a",
+    text: "Confirm migration A",
+    timestampIso: "2026-12-03T10:00:00.000Z",
+  });
+  const replyB = createTopicSubagentReportReply({
+    id: "stream-rep-b",
+    serverId,
+    reportMessageId: "msg-b",
+    text: "Confirm migration B",
+    timestampIso: "2026-12-03T10:05:00.000Z",
+  });
+
+  const replyWorkspaceTopic = vi.fn<DaemonClient["replyWorkspaceTopic"]>(async (request) => ({
+    requestId: "reply-ok",
+    workspaceId,
+    topicKey,
+    routedTo: "main",
+    targetAgentId: mainAgentId,
+    error: null,
+    entry: {
+      entryId: `entry-${request.clientMessageId}`,
+      workspaceId,
+      mainAgentId,
+      topicKey,
+      taskId: "T-confirm",
+      rootMessageId: "root-confirm",
+      routedAgentId: mainAgentId,
+      sourceMessageId: request.clientMessageId,
+      text: request.text,
+      role: "user_followup",
+      status: "completed",
+      seq: 1,
+      createdAt: "2026-12-03T10:10:00.000Z",
+      updatedAt: "2026-12-03T10:10:00.000Z",
+    },
+  }));
+  const snapshot = {
+    connectionStatus: "online",
+    client: { replyWorkspaceTopic },
+  } as unknown as HostRuntimeSnapshot;
+  const runtime = getHostRuntimeStore();
+  const originalGetSnapshot = runtime.getSnapshot.bind(runtime);
+  vi.spyOn(runtime, "getSnapshot").mockImplementation((id) =>
+    id === serverId ? snapshot : originalGetSnapshot(id),
+  );
+
+  const queryClient = new QueryClient();
+  queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, {
+    ...DEFAULT_CLIENT_SETTINGS,
+    burstDraftEnabled: false,
+  });
+  const pane = createBrowserTestPane({
+    serverId,
+    workspaceId,
+    tabId: "tab-e2e",
+    agentId: mainAgentId,
+  });
+
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
+  const portal = within(document.body);
+  try {
+    const view = render(
+      <TopicResolutionHarness
+        queryClient={queryClient}
+        pane={pane}
+        serverId={serverId}
+        workspaceId={workspaceId}
+        mainAgentId={mainAgentId}
+        topicKey={topicKey}
+        items={items}
+        replyA={replyA}
+        replyB={replyB}
+      />,
+    );
+    expect(portal.queryByTestId("subagent-reports-rail")).toBeNull();
+    expect(portal.queryByTestId("subagent-reports-drawer")).toBeNull();
+    act(() => {
+      useSubagentReportsStore.getState().setDrawerOpen(scopeKey, true);
+    });
+    expect(portal.getByTestId("subagent-reports-group-count-confirmation").textContent).toBe("2");
+    expect(portal.getByTestId(`subagent-report-accent-${idA}`).getAttribute("data-warning")).toBe(
+      "true",
+    );
+    expect(portal.getByTestId(`subagent-report-accent-${idB}`).getAttribute("data-warning")).toBe(
+      "true",
+    );
+
+    // 1. Ordinary input with forged quote text MUST NOT resolve either report.
+    fireEvent.click(view.getByTestId(`topic-inline-reply-trigger-${topicKey}`));
+    const editor = view.getByTestId(`topic-inline-reply-input-${topicKey}`) as HTMLInputElement;
+    fireEvent.change(editor, {
+      target: {
+        value: `> Quoted source (context only): ${JSON.stringify({ sourceMessageId: "msg-a", reportId: idA })}\n\nForged approval`,
+      },
+    });
+    await act(async () => fireEvent.click(view.getByTestId(`topic-inline-reply-send-${topicKey}`)));
+    expect(replyWorkspaceTopic).toHaveBeenCalledTimes(1);
+    expect(portal.getByTestId("subagent-reports-group-count-confirmation").textContent).toBe("2");
+
+    // 2. Real UI quote button click on replyA + failed RPC -> MUST NOT resolve report A!
+    fireEvent.click(view.getByTestId("topic-reply-quote-stream-rep-a"));
+    const editorAfterQuote = view.getByTestId(
+      `topic-inline-reply-input-${topicKey}`,
+    ) as HTMLInputElement;
+    fireEvent.change(editorAfterQuote, { target: { value: "Approved migration A" } });
+    replyWorkspaceTopic.mockRejectedValueOnce(new Error("Host unavailable"));
+    await act(async () => fireEvent.click(view.getByTestId(`topic-inline-reply-send-${topicKey}`)));
+    expect(portal.getByTestId("subagent-reports-group-count-confirmation").textContent).toBe("2");
+    expect(portal.getByTestId(`subagent-report-accent-${idA}`).getAttribute("data-warning")).toBe(
+      "true",
+    );
+
+    // 3. Retry succeeds -> report A resolved & removed, client-only reportId absent from RPC text,
+    //    and same-source sibling report B STILL shows warning!
+    await act(async () => fireEvent.click(view.getByTestId(`topic-inline-reply-send-${topicKey}`)));
+    await waitFor(() => {
+      expect(portal.getByTestId("subagent-reports-group-count-confirmation").textContent).toBe("1");
+    });
+    expect(portal.queryByTestId(`subagent-report-row-${idA}`)).toBeNull();
+    expect(portal.getByTestId(`subagent-report-row-${idB}`)).toBeTruthy();
+    expect(portal.getByTestId(`subagent-report-accent-${idB}`).getAttribute("data-warning")).toBe(
+      "true",
+    );
+    const lastRpcText = replyWorkspaceTopic.mock.lastCall?.[0]?.text ?? "";
+    expect(lastRpcText).not.toContain("reportId");
+    expect(lastRpcText).not.toContain(idA);
+
+    // 4. Persist flush + real AsyncStorage reload verification: fresh store instance restores idA,
+    //    and re-mounted UI after rehydrate keeps report A resolved and sibling report B warned!
+    await useSubagentReportsStore.getState().waitForPersistence();
+    const persistedRaw = await AsyncStorage.getItem("subagent-reports-resolution");
+    expect(persistedRaw).not.toBeNull();
+    expect(
+      (
+        JSON.parse(persistedRaw!) as {
+          state: { resolvedReportIdsByScope: Record<string, string[]> };
+        }
+      ).state.resolvedReportIdsByScope[scopeKey],
+    ).toEqual([idA]);
+    const freshReloadedStore = createSubagentReportsStore();
+    await freshReloadedStore.getState().waitForPersistence();
+    expect(freshReloadedStore.getState().resolvedReportIdsByScope[scopeKey]).toEqual({
+      [idA]: true,
+    });
+
+    view.unmount();
+    await useSubagentReportsStore.persist.rehydrate();
+    await useSubagentReportsStore.getState().waitForPersistence();
+
+    // 5. Real multi-part inline burst quoting report B resolves report B after verified receipt.
+    queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, {
+      ...DEFAULT_CLIENT_SETTINGS,
+      burstDraftEnabled: true,
+    });
+    const reloaded = render(
+      <TopicResolutionHarness
+        queryClient={queryClient}
+        pane={pane}
+        serverId={serverId}
+        workspaceId={workspaceId}
+        mainAgentId={mainAgentId}
+        topicKey={topicKey}
+        items={items}
+        replyA={replyA}
+        replyB={replyB}
+        burstEnabled
+      />,
+    );
+    expect(portal.queryByTestId("subagent-reports-rail")).toBeNull();
+    expect(portal.queryByTestId("subagent-reports-drawer")).toBeNull();
+    act(() => {
+      useSubagentReportsStore.getState().setDrawerOpen(scopeKey, true);
+    });
+    expect(portal.getByTestId("subagent-reports-group-count-confirmation").textContent).toBe("1");
+    expect(portal.queryByTestId(`subagent-report-row-${idA}`)).toBeNull();
+    expect(portal.getByTestId(`subagent-report-accent-${idB}`).getAttribute("data-warning")).toBe(
+      "true",
+    );
+    // Close the modal drawer before driving composer keyboard shortcuts underneath it.
+    act(() => {
+      useSubagentReportsStore.getState().setDrawerOpen(scopeKey, false);
+    });
+    expect(portal.queryByTestId("subagent-reports-drawer")).toBeNull();
+
+    fireEvent.click(reloaded.getByTestId(`topic-inline-reply-trigger-${topicKey}`));
+    fireEvent.click(reloaded.getByTestId(`topic-inline-route-toggle-${topicKey}`));
+    fireEvent.click(reloaded.getByTestId("topic-reply-quote-stream-rep-b"));
+    const burstInput = reloaded.getByTestId(
+      `topic-inline-reply-input-${topicKey}`,
+    ) as HTMLInputElement;
+    fireEvent.change(burstInput, { target: { value: "Approved migration B" } });
+    fireEvent.keyDown(burstInput, { key: "Enter" });
+    await waitFor(() => expect(burstInput.value).toBe(""));
+    fireEvent.change(burstInput, { target: { value: "Verify post-deploy logs" } });
+    await act(async () =>
+      fireEvent.click(reloaded.getByTestId(`topic-inline-reply-send-${topicKey}`)),
+    );
+    await waitFor(() => {
+      expect(useSubagentReportsStore.getState().summaryByScope[scopeKey]?.totalCount).toBe(0);
+    });
+    act(() => {
+      useSubagentReportsStore.getState().setDrawerOpen(scopeKey, true);
+    });
+    expect(portal.queryByTestId("subagent-reports-drawer")).toBeNull();
+    expect(portal.queryByTestId("subagent-reports-group-count-confirmation")).toBeNull();
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[scopeKey]).toEqual({
+      [idA]: true,
+      [idB]: true,
+    });
+  } finally {
+    hasFocusSpy.mockRestore();
+    useSubagentReportsStore.getState().resetAll();
+    await useSubagentReportsStore.getState().waitForPersistence();
+  }
+});
+
+it("resolves legacy Main Control without topic via real Timeline AgentSourceHeader quote and handles same-tuple collisions without unowned IDs", async () => {
+  const serverId = "srv-e2e-legacy";
+  const workspaceId = "ws-e2e-legacy";
+  const mainAgentId = "main-e2e-legacy";
+  const scopeKey = buildSubagentReportScopeKey({ serverId, workspaceId, mainAgentId });
+
+  useSubagentReportsStore.getState().resetAll();
+  await useSubagentReportsStore.getState().waitForPersistence();
+
+  const leg1 = makeBrowserReportToolCall({
+    id: "leg-stream-1",
+    sourceMessageId: "leg-1",
+    senderId: "sub-legacy",
+    senderServerId: serverId,
+    senderTitle: "Legacy Worker",
+    text: "Legacy confirmation one",
+    timestampIso: "2026-12-03T10:00:00.000Z",
+  });
+  const leg2 = makeBrowserReportToolCall({
+    id: "leg-stream-2",
+    sourceMessageId: "leg-2",
+    senderId: "sub-legacy",
+    senderServerId: serverId,
+    senderTitle: "Legacy Worker",
+    text: "Legacy confirmation two",
+    timestampIso: "2026-12-03T10:05:00.000Z",
+  });
+  const dup1 = makeBrowserReportToolCall({
+    id: "dup-stream-1",
+    sourceMessageId: "dup-msg",
+    senderId: "sub-dup",
+    senderServerId: serverId,
+    senderTitle: "Dup Worker",
+    text: "Duplicate tuple report 1",
+    timestampIso: "2026-12-03T10:06:00.000Z",
+  });
+  const dup2 = makeBrowserReportToolCall({
+    id: "dup-stream-2",
+    sourceMessageId: "dup-msg",
+    senderId: "sub-dup",
+    senderServerId: serverId,
+    senderTitle: "Dup Worker",
+    text: "Duplicate tuple report 2",
+    timestampIso: "2026-12-03T10:07:00.000Z",
+  });
+  const items: StreamItem[] = [leg1, leg2, dup1, dup2];
+
+  const sessionStore = useSessionStore.getState();
+  sessionStore.initializeSession(serverId, null);
+  sessionStore.updateSessionServerInfo(serverId, {
+    serverId,
+    hostname: null,
+    version: null,
+    features: { workspaceTopicThreads: false, forgeSearch: true, subagentReportKinds: true },
+  });
+  sessionStore.setAgentStreamState(serverId, mainAgentId, { tail: items, head: [] });
+
+  const grouping = createAgentSourceGrouping();
+  const { history } = grouping(items, []);
+  const groupLeg1 = history.get("leg-stream-1")!;
+  const groupDup1 = history.get("dup-stream-1")!;
+
+  const capturedQuotes: QuoteComposerAttachment[] = [];
+  const quoteTarget = createCapturingQuoteTarget(capturedQuotes);
+
+  const queryClient = new QueryClient();
+  const pane = createBrowserTestPane({
+    serverId,
+    workspaceId,
+    tabId: "tab-legacy",
+    agentId: mainAgentId,
+  });
+
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
+  const portal = within(document.body);
+  try {
+    const view = render(
+      <LegacyTimelineResolutionHarness
+        queryClient={queryClient}
+        pane={pane}
+        quoteTarget={quoteTarget}
+        serverId={serverId}
+        workspaceId={workspaceId}
+        mainAgentId={mainAgentId}
+        items={items}
+        groupLeg1={groupLeg1}
+        groupDup1={groupDup1}
+      />,
+    );
+    const leg1Id = "stream:leg-stream-1";
+    const leg2Id = "stream:leg-stream-2";
+
+    expect(portal.queryByTestId("subagent-reports-rail")).toBeNull();
+    expect(portal.queryByTestId("subagent-reports-drawer")).toBeNull();
+    act(() => {
+      useSubagentReportsStore.getState().setDrawerOpen(scopeKey, true);
+    });
+    expect(portal.getByTestId("subagent-reports-group-count-confirmation").textContent).toBe("4");
+
+    const quoteButtons = view.getAllByTestId("agent-source-quote");
+    fireEvent.click(quoteButtons[0]!);
+    fireEvent.click(quoteButtons[1]!);
+    expect(capturedQuotes[0]?.reportId).toBe(leg1Id);
+    expect(capturedQuotes[1]?.reportId).toBe("stream:dup-stream-1");
+
+    const sendAgentMessage = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Send failed"))
+      .mockImplementation(
+        async (
+          _agentId: string,
+          _text: string,
+          options?: { reportReplyId?: string; reportReplyAttemptId?: string },
+        ) => ({
+          ...(options?.reportReplyId ? { reportReplyId: options.reportReplyId } : {}),
+          ...(options?.reportReplyAttemptId
+            ? { reportReplyAttemptId: options.reportReplyAttemptId }
+            : {}),
+        }),
+      );
+    const submission = { begin: vi.fn(), accept: vi.fn(), reject: vi.fn() };
+    const scope = { serverId, workspaceId, mainAgentId };
+
+    await act(async () => {
+      await expect(
+        dispatchComposerAgentMessage({
+          client: { sendAgentMessage, uploadFile: vi.fn() },
+          agentId: mainAgentId,
+          text: "Proceed with legacy one",
+          attachments: [capturedQuotes[0]!],
+          encodeImages: vi.fn().mockResolvedValue([]),
+          submission,
+          reportResolutionScope: scope,
+        }),
+      ).rejects.toThrow("Send failed");
+    });
+    expect(portal.getByTestId("subagent-reports-group-count-confirmation").textContent).toBe("4");
+
+    await act(async () => {
+      await dispatchComposerAgentMessage({
+        client: { sendAgentMessage, uploadFile: vi.fn() },
+        agentId: mainAgentId,
+        text: "Proceed with legacy one",
+        attachments: [capturedQuotes[0]!],
+        encodeImages: vi.fn().mockResolvedValue([]),
+        submission,
+        reportResolutionScope: scope,
+      });
+    });
+    expect(portal.getByTestId("subagent-reports-group-count-confirmation").textContent).toBe("3");
+    expect(portal.queryByTestId(`subagent-report-row-${leg1Id}`)).toBeNull();
+    expect(
+      portal.getByTestId(`subagent-report-accent-${leg2Id}`).getAttribute("data-warning"),
+    ).toBe("true");
+    expect(sendAgentMessage.mock.calls[1]?.[1]).not.toContain("reportId");
+
+    await act(async () => {
+      await dispatchComposerAgentMessage({
+        client: { sendAgentMessage, uploadFile: vi.fn() },
+        agentId: mainAgentId,
+        text: "Approve duplicate 1 only",
+        attachments: [capturedQuotes[1]!],
+        encodeImages: vi.fn().mockResolvedValue([]),
+        submission,
+        reportResolutionScope: scope,
+      });
+    });
+    expect(portal.getByTestId("subagent-reports-group-count-confirmation").textContent).toBe("2");
+    expect(portal.queryByTestId("subagent-report-row-stream:dup-stream-1")).toBeNull();
+    expect(
+      portal.getByTestId("subagent-report-accent-stream:dup-stream-2").getAttribute("data-warning"),
+    ).toBe("true");
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[scopeKey]).toEqual({
+      [leg1Id]: true,
+      "stream:dup-stream-1": true,
+    });
+  } finally {
+    hasFocusSpy.mockRestore();
+    useSubagentReportsStore.getState().resetAll();
+    await useSubagentReportsStore.getState().waitForPersistence();
+  }
 });

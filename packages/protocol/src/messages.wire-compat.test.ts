@@ -26,10 +26,12 @@ import {
   MainControlUpdateAutopilotRequestSchema,
   MainControlUpdateAutopilotResponseSchema,
   TopicAnchorSummarySchema,
+  SendAgentMessageRequestSchema,
   ServerInfoStatusPayloadSchema,
   SessionInboundMessageSchema,
   SessionOutboundMessageSchema,
   WSHelloMessageSchema,
+  WSInboundMessageSchema,
   WorkspaceSetupSnapshotSchema,
   WorkspaceSetupProgressMessageSchema,
   AgentTimelineEntryPayloadSchema,
@@ -50,6 +52,222 @@ import {
   WorkspaceTopicThreadUpdatedMessageSchema,
 } from "./messages.js";
 import { validateWSOutboundMessage } from "./validation/ws-outbound.js";
+
+describe("completion report metadata on the wire", () => {
+  const request = {
+    type: "send_agent_message_request",
+    requestId: "send-report",
+    agentId: "main",
+    text: "Use a queue.",
+    sourceAgentId: "child",
+    sourceAgentServerId: "child-host",
+    sourceAgentEvent: "finished",
+    messageId: "report-1",
+    activeTurnBehavior: "queue",
+    waitForDispatch: true,
+  };
+  const reportCreatedAt = "2026-09-01T09:04:00.000Z";
+  const reportLastActiveAt = "2026-09-02T15:14:00.000Z";
+  const fullReport = { reportKind: "proposal", reportCreatedAt, reportLastActiveAt };
+  const reports = [
+    {},
+    { reportKind: "proposal" },
+    { reportCreatedAt },
+    { reportLastActiveAt },
+    fullReport,
+  ];
+
+  test("accepts older, empty, partial, and full send-agent-message requests", () => {
+    const messages = [
+      request,
+      ...reports.map((sourceAgentReport) => ({ ...request, sourceAgentReport })),
+    ];
+    for (const message of messages) {
+      const frame = { type: "session", message };
+      expect(WSInboundMessageSchema.parse(frame)).toEqual(frame);
+    }
+    expect(
+      SendAgentMessageRequestSchema.omit({ sourceAgentReport: true }).parse({
+        ...request,
+        sourceAgentReport: fullReport,
+      }),
+    ).toEqual(request);
+  });
+
+  test.each([
+    ["reportKind", "unknown"],
+    ["reportCreatedAt", "yesterday"],
+    ["reportLastActiveAt", "yesterday"],
+    ["reportLastActiveAt", 123],
+  ])("rejects an invalid %s in send-agent-message requests", (field, value) => {
+    const result = WSInboundMessageSchema.safeParse({
+      type: "session",
+      message: { ...request, sourceAgentReport: { [field]: value } },
+    });
+    expect(result).toMatchObject({
+      success: false,
+      error: { issues: [{ path: ["message", "sourceAgentReport", field] }] },
+    });
+  });
+
+  test("the client timeline validator preserves partial report metadata", () => {
+    for (const report of [...reports, { ...fullReport, reportCorrelationId: "parent-report" }]) {
+      const frame = {
+        type: "session",
+        message: {
+          type: "agent_stream",
+          payload: {
+            agentId: "main",
+            timestamp: reportLastActiveAt,
+            event: {
+              type: "timeline",
+              provider: "codex",
+              item: {
+                type: "tool_call",
+                callId: "paseo-agent-message:report-1",
+                name: "agent_message",
+                status: "completed",
+                error: null,
+                detail: { type: "plain_text", text: request.text, icon: "bot" },
+                agentMessage: {
+                  event: "finished",
+                  sender: { id: "child", serverId: "child-host" },
+                  text: request.text,
+                  ...report,
+                },
+              },
+            },
+          },
+        },
+      };
+      expect(validateWSOutboundMessage(frame)).toEqual({ success: true, data: frame });
+    }
+  });
+});
+
+test("report reply bindings extend ordinary sends and have a correlated outcome request", () => {
+  const send = {
+    type: "send_agent_message_request",
+    requestId: "send",
+    agentId: "main",
+    messageId: "client-message",
+    text: "Proceed with the proposal.",
+  };
+  const binding = {
+    agentId: send.agentId,
+    messageId: send.messageId,
+    reportReplyId: "report:1",
+    reportReplyAttemptId: "attempt-1",
+  };
+  const bound = { ...send, ...binding };
+  expect(SessionInboundMessageSchema.parse(send)).toEqual(send);
+  expect(SessionInboundMessageSchema.parse(bound)).toEqual(bound);
+  expect(
+    SendAgentMessageRequestSchema.omit({
+      reportReplyId: true,
+      reportReplyAttemptId: true,
+    }).parse(bound),
+  ).toEqual(send);
+  const query = {
+    type: "agent.message.get_report_reply_outcome.request",
+    requestId: "query",
+    ...binding,
+  };
+  expect(SessionInboundMessageSchema.parse(query)).toEqual(query);
+  const { reportReplyAttemptId, ...legacyQuery } = query;
+  expect(SessionInboundMessageSchema.parse(legacyQuery)).toEqual(legacyQuery);
+  expect(
+    SessionInboundMessageSchema.safeParse({ ...query, reportReplyId: undefined }).success,
+  ).toBe(false);
+  const frame = {
+    type: "session",
+    message: {
+      type: "agent.message.get_report_reply_outcome.response",
+      payload: { requestId: query.requestId, outcome: "accepted", reportReplyAttemptId },
+    },
+  };
+  expect(validateWSOutboundMessage(frame)).toEqual({ success: true, data: frame });
+  const sent = {
+    type: "session",
+    message: {
+      type: "send_agent_message_response",
+      payload: { ...binding, requestId: send.requestId, accepted: true, error: null },
+    },
+  };
+  expect(validateWSOutboundMessage(sent)).toEqual({ success: true, data: sent });
+});
+
+test("report kind, timestamps, source host and capability are additive wire fields", () => {
+  const createdAt = "2026-09-01T09:04:00.000Z";
+  const reportedAt = "2026-09-02T15:14:00.000Z";
+  const metadata = {
+    reportKind: "proposal",
+    reportCreatedAt: createdAt,
+    reportLastActiveAt: reportedAt,
+  };
+  const legacyMessage = { event: "message", sender: { id: "child" }, text: "Use a queue." };
+  const currentMessage = { ...legacyMessage, ...metadata };
+  expect(AgentMessageSchema.parse(legacyMessage)).toEqual(legacyMessage);
+  expect(AgentMessageSchema.parse(currentMessage)).toEqual(currentMessage);
+  expect(
+    AgentMessageSchema.omit({
+      reportKind: true,
+      reportCreatedAt: true,
+      reportLastActiveAt: true,
+    }).parse(currentMessage),
+  ).toEqual(legacyMessage);
+  expect(AgentMessageSchema.safeParse({ ...currentMessage, reportKind: "unknown" }).success).toBe(
+    false,
+  );
+
+  const legacyEntry = {
+    entryId: "entry",
+    workspaceId: "workspace",
+    mainAgentId: "main",
+    topicKey: "msg:root",
+    role: "agent_reply",
+    origin: "subagent_report",
+    routedAgentId: "child",
+    text: legacyMessage.text,
+    status: "completed",
+    seq: 1,
+    createdAt: reportedAt,
+    updatedAt: reportedAt,
+  };
+  const currentEntry = { ...legacyEntry, ...metadata, sourceServerId: "child-host" };
+  expect(TopicThreadEntrySchema.parse(legacyEntry)).toEqual(legacyEntry);
+  expect(TopicThreadEntrySchema.parse(currentEntry)).toEqual(currentEntry);
+  expect(
+    TopicThreadEntrySchema.omit({
+      reportKind: true,
+      reportCreatedAt: true,
+      reportLastActiveAt: true,
+      sourceServerId: true,
+    }).parse(currentEntry),
+  ).toEqual(legacyEntry);
+  expect(
+    TopicThreadEntrySchema.safeParse({ ...currentEntry, reportLastActiveAt: "yesterday" }).success,
+  ).toBe(false);
+
+  const legacyInfo = {
+    status: "server_info",
+    serverId: "host",
+    hostname: null,
+    version: null,
+    features: {},
+  };
+  const currentInfo = { ...legacyInfo, features: { subagentReportKinds: true } };
+  expect(ServerInfoStatusPayloadSchema.parse(legacyInfo)).toEqual(legacyInfo);
+  expect(ServerInfoStatusPayloadSchema.parse(currentInfo)).toEqual(currentInfo);
+  const oldInfo = z.object({
+    status: z.literal("server_info"),
+    serverId: z.string(),
+    hostname: z.string().nullable(),
+    version: z.string().nullable(),
+    features: z.object({}).optional(),
+  });
+  expect(oldInfo.parse(currentInfo)).toEqual(legacyInfo);
+});
 
 test("optional autopilot revisions preserve old reads, events, and update requests", () => {
   const scope = { workspaceId: "ws-1", topicKey: "task:topic" };

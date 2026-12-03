@@ -50,10 +50,11 @@ import {
 import { useRetainedPanelActive } from "@/components/retained-panel";
 import { Button } from "@/components/ui/button";
 import { useWorkspaceTasks } from "@/composer/workspace-task-ledger/query";
-import { isWeb } from "@/constants/platform";
+import { isNative, isWeb } from "@/constants/platform";
 import { useLoadOlderAgentHistory } from "@/hooks/use-load-older-agent-history";
 import { useFilePicker } from "@/hooks/use-file-picker";
-import { useAppVisible } from "@/hooks/use-app-visible";
+import { useAppActivelyFocused, useAppVisible } from "@/hooks/use-app-visible";
+import { getIsAppActivelyFocused, subscribeAppActiveFocus } from "@/utils/app-visibility";
 import { usePaneContext } from "@/panels/pane-context";
 import { useHostFeature } from "@/runtime/host-features";
 import {
@@ -102,7 +103,25 @@ import {
 import type { PendingPermission } from "@/types/shared";
 import { generateMessageId, type StreamItem } from "@/types/stream";
 import { DisclosureRow } from "../disclosure";
+import { MIN_VISIBLE_ROW_OVERLAP_PX } from "../reading-anchor";
 import type { DisclosureTriggerEdge, StreamViewportHandle } from "../strategy";
+import { buildFullSubagentReportSourceKey } from "../subagent-reports/context";
+import {
+  HighlightedSubagentReportContext,
+  SubagentReportDrawer,
+  buildHighlightTargetForReport,
+  buildSubagentReportCanonicalIdLookup,
+  buildSubagentReportScopeKey,
+  useSubagentReportsController,
+  type HighlightedSubagentReportTarget,
+  type SubagentReportCanonicalIdLookup,
+  type SubagentReportEntry,
+} from "../subagent-reports";
+import {
+  cancelPendingTopicReportHighlight,
+  consumePendingTopicReportHighlight,
+  registerPendingTopicReportHighlight,
+} from "../subagent-reports/use-subagent-reports-controller";
 import {
   classifyTopicCardReplies,
   getHumanPromptRootIdentity,
@@ -123,6 +142,7 @@ import {
 import {
   resolveFlushableTaskId,
   computeTopicReadSequence,
+  isTopicElementVisibleInContainer,
   TopicThreadCard,
   type TopicLayoutRect,
   type TopicViewportBounds,
@@ -313,6 +333,814 @@ export interface TopicStreamListProps {
   onErrorToast?: (message: string) => void;
 }
 
+export function parseFullSourceIdentityTuple(
+  value: string,
+): readonly [string, string, string] | null {
+  if (!value.startsWith("[") || !value.endsWith("]")) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 3 &&
+      typeof parsed[0] === "string" &&
+      typeof parsed[1] === "string" &&
+      typeof parsed[2] === "string" &&
+      parsed[0].length > 0 &&
+      parsed[1].length > 0 &&
+      parsed[2].length > 0
+    ) {
+      return [parsed[0], parsed[1], parsed[2]];
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function replyMatchesExactThreadEntryId(
+  candidate: TopicUnit["replies"][number],
+  threadEntryId: string,
+): boolean {
+  return (
+    candidate.id === `thread:${threadEntryId}` ||
+    (candidate.kind === "thread_entry" && candidate.entry.entryId === threadEntryId)
+  );
+}
+
+function replyMatchesExactStreamItemId(
+  candidate: TopicUnit["replies"][number],
+  streamItemId: string,
+): boolean {
+  return candidate.id === streamItemId;
+}
+
+function replyMatchesFullSourceIdentity(
+  candidate: TopicUnit["replies"][number],
+  serverId: string,
+  agentId: string,
+  messageId: string,
+  localServerId: string,
+): boolean {
+  const fullTuple = JSON.stringify([serverId, agentId, messageId]);
+  if (candidate.kind === "subagent_report") {
+    const host = candidate.senderServerId ?? localServerId;
+    return (
+      host === serverId &&
+      candidate.senderId === agentId &&
+      (candidate.reportMessageId === messageId || candidate.reportMessageId === fullTuple)
+    );
+  }
+  if (candidate.kind !== "thread_entry" || candidate.entry.origin !== "subagent_report") {
+    return false;
+  }
+  const entry = candidate.entry;
+  if (entry.authorAgentId !== agentId) return false;
+  if (entry.sourceMessageId === fullTuple) return true;
+  if (!entry.sourceMessageId) return false;
+  const entryTuple = parseFullSourceIdentityTuple(entry.sourceMessageId);
+  if (entryTuple) {
+    return entryTuple[0] === serverId && entryTuple[1] === agentId && entryTuple[2] === messageId;
+  }
+  const entryHost = entry.sourceServerId ?? localServerId;
+  return entryHost === serverId && entry.sourceMessageId === messageId;
+}
+
+function extractCompleteReportIdentity(
+  report: Pick<SubagentReportEntry, "sourceServerId" | "sourceAgentId" | "sourceMessageId">,
+): readonly [string, string, string] | null {
+  if (!report.sourceServerId || !report.sourceAgentId || !report.sourceMessageId) return null;
+  const parsed = parseFullSourceIdentityTuple(report.sourceMessageId);
+  if (parsed) {
+    return parsed[0] === report.sourceServerId && parsed[1] === report.sourceAgentId
+      ? parsed
+      : null;
+  }
+  return [report.sourceServerId, report.sourceAgentId, report.sourceMessageId];
+}
+
+function replyConflictsWithReportExactIds(
+  candidate: TopicUnit["replies"][number],
+  report: Pick<SubagentReportEntry, "streamItemId" | "threadEntryId">,
+): boolean {
+  if (
+    candidate.kind === "subagent_report" &&
+    report.streamItemId !== undefined &&
+    candidate.id !== report.streamItemId
+  ) {
+    return true;
+  }
+  if (
+    candidate.kind === "thread_entry" &&
+    report.threadEntryId !== undefined &&
+    candidate.entry.entryId !== report.threadEntryId
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function extractReportCorrelationId(
+  report: Pick<SubagentReportEntry, "reportCorrelationId"> & { id?: string },
+): string | null {
+  const explicit = report.reportCorrelationId?.trim();
+  if (explicit) return explicit;
+  if (report.id?.startsWith("report:")) {
+    const fromId = report.id.slice("report:".length).trim();
+    if (fromId) return fromId;
+  }
+  return null;
+}
+
+function getReplyReportCorrelationId(candidate: TopicUnit["replies"][number]): string | null {
+  if (candidate.kind === "subagent_report") {
+    return candidate.reportCorrelationId?.trim() || null;
+  }
+  if (candidate.kind === "thread_entry" && candidate.entry.origin === "subagent_report") {
+    return candidate.entry.reportCorrelationId?.trim() || null;
+  }
+  return null;
+}
+
+function replyMatchesReportSender(
+  candidate: TopicUnit["replies"][number],
+  report: Pick<SubagentReportEntry, "sourceServerId" | "sourceAgentId">,
+  localServerId: string,
+): boolean {
+  if (!report.sourceAgentId) return true;
+  if (candidate.kind === "subagent_report") {
+    return (
+      candidate.senderId === report.sourceAgentId &&
+      (!report.sourceServerId ||
+        (candidate.senderServerId ?? localServerId) === report.sourceServerId)
+    );
+  }
+  if (candidate.kind === "thread_entry" && candidate.entry.origin === "subagent_report") {
+    return (
+      candidate.entry.authorAgentId === report.sourceAgentId &&
+      (!report.sourceServerId ||
+        (candidate.entry.sourceServerId ?? localServerId) === report.sourceServerId)
+    );
+  }
+  return false;
+}
+
+function replyMatchesStrictReportCorrelation(
+  candidate: TopicUnit["replies"][number],
+  correlationId: string,
+  report: Pick<
+    SubagentReportEntry,
+    "streamItemId" | "threadEntryId" | "sourceServerId" | "sourceAgentId"
+  >,
+  localServerId: string,
+  expectedKind?: "thread_entry" | "subagent_report",
+): boolean {
+  if (expectedKind && candidate.kind !== expectedKind) return false;
+  if (getReplyReportCorrelationId(candidate) !== correlationId) return false;
+  if (!replyMatchesReportSender(candidate, report, localServerId)) return false;
+  return !replyConflictsWithReportExactIds(candidate, report);
+}
+
+function findUniqueCorrelatedReply(
+  replies: readonly TopicUnit["replies"][number][],
+  correlationId: string,
+  report: Pick<
+    SubagentReportEntry,
+    "streamItemId" | "threadEntryId" | "sourceServerId" | "sourceAgentId"
+  >,
+  localServerId: string,
+): TopicUnit["replies"][number] | undefined {
+  const threadMatches = replies.filter((candidate) =>
+    replyMatchesStrictReportCorrelation(
+      candidate,
+      correlationId,
+      report,
+      localServerId,
+      "thread_entry",
+    ),
+  );
+  if (threadMatches.length === 1) return threadMatches[0];
+  if (threadMatches.length > 1) return undefined;
+
+  const streamMatches = replies.filter((candidate) =>
+    replyMatchesStrictReportCorrelation(
+      candidate,
+      correlationId,
+      report,
+      localServerId,
+      "subagent_report",
+    ),
+  );
+  return streamMatches.length === 1 ? streamMatches[0] : undefined;
+}
+
+export function findUniqueReplyForSubagentReport(
+  replies: readonly TopicUnit["replies"][number][],
+  report: Pick<
+    SubagentReportEntry,
+    "streamItemId" | "threadEntryId" | "sourceServerId" | "sourceAgentId" | "sourceMessageId"
+  > & { id?: string; reportCorrelationId?: string },
+  localServerId: string,
+): TopicUnit["replies"][number] | undefined {
+  if (report.threadEntryId) {
+    const threadMatches = replies.filter((candidate) =>
+      replyMatchesExactThreadEntryId(candidate, report.threadEntryId!),
+    );
+    if (threadMatches.length === 1) return threadMatches[0];
+    if (threadMatches.length > 1) return undefined;
+  }
+
+  if (report.streamItemId) {
+    const streamMatches = replies.filter((candidate) =>
+      replyMatchesExactStreamItemId(candidate, report.streamItemId!),
+    );
+    if (streamMatches.length === 1) return streamMatches[0];
+    if (streamMatches.length > 1) return undefined;
+  }
+
+  const correlationId = extractReportCorrelationId(report);
+  if (correlationId) {
+    return findUniqueCorrelatedReply(replies, correlationId, report, localServerId);
+  }
+
+  const fullIdentity = extractCompleteReportIdentity(report);
+  if (!fullIdentity) return undefined;
+  const aliasMatches = replies.filter(
+    (candidate) =>
+      getReplyReportCorrelationId(candidate) === null &&
+      replyMatchesFullSourceIdentity(
+        candidate,
+        fullIdentity[0],
+        fullIdentity[1],
+        fullIdentity[2],
+        localServerId,
+      ),
+  );
+  if (aliasMatches.length !== 1) return undefined;
+  const matched = aliasMatches[0]!;
+  return replyConflictsWithReportExactIds(matched, report) ? undefined : matched;
+}
+
+function findUniqueReplyHitAcrossTopics(
+  topics: readonly TopicUnit[],
+  predicate: (candidate: TopicUnit["replies"][number]) => boolean,
+):
+  | { status: "matched"; topic: TopicUnit; reply: TopicUnit["replies"][number] }
+  | { status: "ambiguous" }
+  | { status: "none" } {
+  let matched: { topic: TopicUnit; reply: TopicUnit["replies"][number] } | null = null;
+  for (const topic of topics) {
+    for (const candidate of topic.replies) {
+      if (!predicate(candidate)) continue;
+      if (matched) return { status: "ambiguous" };
+      matched = { topic, reply: candidate };
+    }
+  }
+  return matched ? { status: "matched", ...matched } : { status: "none" };
+}
+
+function resolveOffscreenTopicFallbackTarget(
+  topics: readonly TopicUnit[],
+  report: SubagentReportEntry,
+): {
+  topicKey: string;
+  taskId?: string;
+  rootMessageId?: string;
+  replyItemId?: string;
+} | null {
+  const exactReplyItemId =
+    (report.threadEntryId ? `thread:${report.threadEntryId}` : undefined) ?? report.streamItemId;
+  const fallbackTopicKey =
+    report.topicKey ??
+    (report.taskId ? `task:${report.taskId}` : undefined) ??
+    (report.rootMessageId ? `msg:${report.rootMessageId}` : undefined);
+  if (!fallbackTopicKey || !exactReplyItemId) return null;
+  const matchedTopic = topics.find((topic) =>
+    topicMatchesScrollTarget(topic, {
+      topicKey: fallbackTopicKey,
+      taskId: report.taskId,
+      rootMessageId: report.rootMessageId,
+    }),
+  );
+  return {
+    topicKey: matchedTopic?.topicKey ?? fallbackTopicKey,
+    taskId: matchedTopic?.taskId ?? report.taskId,
+    rootMessageId: matchedTopic?.rootMessageId ?? report.rootMessageId,
+    replyItemId: exactReplyItemId,
+  };
+}
+
+function toResolvedTopicTarget(hit: { topic: TopicUnit; reply: TopicUnit["replies"][number] }): {
+  topicKey: string;
+  taskId?: string;
+  rootMessageId?: string;
+  replyItemId?: string;
+} {
+  return {
+    topicKey: hit.topic.topicKey,
+    taskId: hit.topic.taskId,
+    rootMessageId: hit.topic.rootMessageId,
+    replyItemId: hit.reply.id,
+  };
+}
+
+function resolveStrictCorrelatedTopicTarget(
+  activeTopics: readonly TopicUnit[],
+  correlationId: string,
+  report: SubagentReportEntry,
+  localServerId: string,
+):
+  | { status: "matched"; target: ReturnType<typeof toResolvedTopicTarget> }
+  | { status: "ambiguous" }
+  | { status: "none" } {
+  const threadHit = findUniqueReplyHitAcrossTopics(activeTopics, (candidate) =>
+    replyMatchesStrictReportCorrelation(
+      candidate,
+      correlationId,
+      report,
+      localServerId,
+      "thread_entry",
+    ),
+  );
+  if (threadHit.status === "ambiguous") return { status: "ambiguous" };
+  if (threadHit.status === "matched") {
+    return { status: "matched", target: toResolvedTopicTarget(threadHit) };
+  }
+
+  const streamHit = findUniqueReplyHitAcrossTopics(activeTopics, (candidate) =>
+    replyMatchesStrictReportCorrelation(
+      candidate,
+      correlationId,
+      report,
+      localServerId,
+      "subagent_report",
+    ),
+  );
+  if (streamHit.status === "ambiguous") return { status: "ambiguous" };
+  if (streamHit.status === "matched") {
+    return { status: "matched", target: toResolvedTopicTarget(streamHit) };
+  }
+  return { status: "none" };
+}
+
+export function resolveTopicTargetForSubagentReport(
+  topics: readonly TopicUnit[],
+  report: SubagentReportEntry,
+  localServerId: string,
+): {
+  topicKey: string;
+  taskId?: string;
+  rootMessageId?: string;
+  replyItemId?: string;
+} | null {
+  const activeTopics = topics.filter((topic) => !topic.redirectedTo);
+
+  // Priority 1a: Exact mounted/projected Topic thread row (`threadEntryId`).
+  // Check `threadEntryId` before `streamItemId` so a merged dual-written report never
+  // self-collides when both rows are present, while preserving ambiguity protection within each ID.
+  if (report.threadEntryId) {
+    const threadHit = findUniqueReplyHitAcrossTopics(activeTopics, (candidate) =>
+      replyMatchesExactThreadEntryId(candidate, report.threadEntryId!),
+    );
+    if (threadHit.status === "ambiguous") return null;
+    if (threadHit.status === "matched") return toResolvedTopicTarget(threadHit);
+  }
+
+  // Priority 1b: Exact mounted/projected Timeline stream row (`streamItemId`).
+  if (report.streamItemId) {
+    const streamHit = findUniqueReplyHitAcrossTopics(activeTopics, (candidate) =>
+      replyMatchesExactStreamItemId(candidate, report.streamItemId!),
+    );
+    if (streamHit.status === "ambiguous") return null;
+    if (streamHit.status === "matched") return toResolvedTopicTarget(streamHit);
+  }
+
+  // Priority 1c: For explicitly correlated (`report:<corr>`) entries, ONLY match candidates with
+  // the exact same `reportCorrelationId`. Never fall through to legacy `sourceMessageId` matching
+  // where a sibling report with a different correlation ID could share an old source message ID.
+  const correlationId = extractReportCorrelationId(report);
+  if (correlationId) {
+    const correlatedHit = resolveStrictCorrelatedTopicTarget(
+      activeTopics,
+      correlationId,
+      report,
+      localServerId,
+    );
+    if (correlatedHit.status === "ambiguous") return null;
+    if (correlatedHit.status === "matched") return correlatedHit.target;
+    return resolveOffscreenTopicFallbackTarget(topics, report);
+  }
+
+  // Priority 2: Legacy non-correlated reports only — unique complete source identity across
+  // non-correlated candidates, guarded against same-lane row ID conflicts so offscreen colliding
+  // siblings never hijack a loaded sibling and fall through to Priority 3 legal offscreen fallback.
+  const fullIdentity = extractCompleteReportIdentity(report);
+  if (fullIdentity) {
+    const aliasHit = findUniqueReplyHitAcrossTopics(
+      activeTopics,
+      (candidate) =>
+        getReplyReportCorrelationId(candidate) === null &&
+        replyMatchesFullSourceIdentity(
+          candidate,
+          fullIdentity[0],
+          fullIdentity[1],
+          fullIdentity[2],
+          localServerId,
+        ),
+    );
+    if (aliasHit.status === "ambiguous") return null;
+    if (
+      aliasHit.status === "matched" &&
+      !replyConflictsWithReportExactIds(aliasHit.reply, report)
+    ) {
+      return toResolvedTopicTarget(aliasHit);
+    }
+  }
+
+  // Priority 3: Legal offscreen jump fallback when an exact reply row ID is known.
+  return resolveOffscreenTopicFallbackTarget(topics, report);
+}
+
+function matchSubagentReportByReplyId(
+  reports: readonly SubagentReportEntry[],
+  replyId: string,
+): string | null {
+  const matches = reports.filter(
+    (report) =>
+      report.streamItemId === replyId ||
+      report.threadEntryId === replyId ||
+      (report.threadEntryId !== undefined && `thread:${report.threadEntryId}` === replyId) ||
+      report.id === replyId,
+  );
+  return matches.length === 1 ? matches[0]!.id : null;
+}
+
+function renderTopicSubagentReportOverlay(
+  controller: ReturnType<typeof useSubagentReportsController>,
+) {
+  if (!controller.enabled) return null;
+  return (
+    <SubagentReportDrawer
+      open={controller.drawerOpen}
+      onClose={controller.closeDrawer}
+      groups={controller.groups}
+      totalCount={controller.totalCount}
+      sortBy={controller.sortBy}
+      groupPages={controller.groupPages}
+      collapsedGroups={controller.collapsedGroups}
+      activeReportId={controller.activeReportId}
+      onSortChange={controller.setSortBy}
+      onToggleGroup={controller.toggleGroupCollapsed}
+      onChangeGroupPage={controller.setGroupPage}
+      onSelectReport={controller.handleSelectReport}
+      onOpenSubagent={controller.handleOpenSubagent}
+    />
+  );
+}
+
+function pendingConflictsWithResolvedReply(
+  pending: HighlightedSubagentReportTarget,
+  resolvedReplyId: string,
+): boolean {
+  if (resolvedReplyId.startsWith("thread:")) {
+    return (
+      pending.threadEntryId !== undefined && resolvedReplyId !== `thread:${pending.threadEntryId}`
+    );
+  }
+  return pending.streamItemId !== undefined && resolvedReplyId !== pending.streamItemId;
+}
+
+function pendingMatchesExactReplyId(
+  pending: HighlightedSubagentReportTarget,
+  candidateId: string,
+): boolean {
+  return (
+    candidateId === pending.reportId ||
+    (pending.streamItemId !== undefined && candidateId === pending.streamItemId) ||
+    (pending.threadEntryId !== undefined &&
+      (candidateId === pending.threadEntryId || candidateId === `thread:${pending.threadEntryId}`))
+  );
+}
+
+export function pendingHighlightMatchesTopicReveal(
+  pending: HighlightedSubagentReportTarget,
+  attention?: TopicAttentionTarget,
+  resolvedReplyId?: string,
+): boolean {
+  if (!attention || attention.kind !== "reply") return false;
+  const targetId = attention.itemId;
+  const hasExactPendingRow =
+    pending.streamItemId !== undefined || pending.threadEntryId !== undefined;
+  const fullSourceKey = buildFullSubagentReportSourceKey(pending);
+  const isAliasAttention =
+    fullSourceKey !== undefined &&
+    (targetId === fullSourceKey || targetId === `report:${fullSourceKey}`);
+
+  if (resolvedReplyId !== undefined) {
+    if (pendingMatchesExactReplyId(pending, resolvedReplyId)) return true;
+    // Allow cross-representation unique alias landing (e.g. streamItemId -> thread:entryId)
+    // only when the resolved row does not conflict with the pending target's same-lane row ID.
+    if (isAliasAttention) {
+      return !pendingConflictsWithResolvedReply(pending, resolvedReplyId);
+    }
+    if (hasExactPendingRow) return false;
+  }
+  if (pendingMatchesExactReplyId(pending, targetId)) return true;
+  if (isAliasAttention) {
+    return resolvedReplyId === undefined || !hasExactPendingRow;
+  }
+  return false;
+}
+
+/**
+ * Normalizes a pending/landed highlight target to the verified actual row ID while preserving
+ * the original directory `reportId` identity and dropping any stale cross-representation row ID.
+ */
+export function buildTopicJumpHighlightTarget(
+  target: Pick<
+    HighlightedSubagentReportTarget,
+    "reportId" | "sourceServerId" | "sourceAgentId" | "sourceMessageId" | "requestId"
+  >,
+  resolvedReplyId: string,
+): HighlightedSubagentReportTarget {
+  const base: HighlightedSubagentReportTarget = {
+    reportId: target.reportId,
+    ...(target.sourceServerId ? { sourceServerId: target.sourceServerId } : {}),
+    ...(target.sourceAgentId ? { sourceAgentId: target.sourceAgentId } : {}),
+    ...(target.sourceMessageId ? { sourceMessageId: target.sourceMessageId } : {}),
+    ...(target.requestId !== undefined ? { requestId: target.requestId } : {}),
+  };
+  if (resolvedReplyId.startsWith("thread:")) {
+    return { ...base, threadEntryId: resolvedReplyId.slice("thread:".length) };
+  }
+  return { ...base, streamItemId: resolvedReplyId };
+}
+
+function enrichHighlightTargetWithResolvedReply(
+  target: HighlightedSubagentReportTarget,
+  resolvedReplyId: string,
+): HighlightedSubagentReportTarget {
+  return buildTopicJumpHighlightTarget(target, resolvedReplyId);
+}
+
+function mapReplyIdsToReportIds(
+  reports: readonly SubagentReportEntry[],
+  replyIds: readonly string[],
+): string[] {
+  const matchedIds: string[] = [];
+  for (const replyId of replyIds) {
+    const matched = matchSubagentReportByReplyId(reports, replyId);
+    if (matched && !matchedIds.includes(matched)) {
+      matchedIds.push(matched);
+    }
+  }
+  return matchedIds;
+}
+
+export interface NativeWindowRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export function isNativeWindowRectVisibleInViewport(
+  viewport: NativeWindowRect,
+  body: NativeWindowRect,
+): boolean {
+  if (!(viewport.width > 0) || !(viewport.height > 0) || !(body.width > 0) || !(body.height > 0)) {
+    return false;
+  }
+  const overlapX =
+    Math.min(body.x + body.width, viewport.x + viewport.width) - Math.max(body.x, viewport.x);
+  if (!(overlapX > 0)) return false;
+  const overlapY =
+    Math.min(body.y + body.height, viewport.y + viewport.height) - Math.max(body.y, viewport.y);
+  return overlapY >= Math.min(MIN_VISIBLE_ROW_OVERLAP_PX, body.height);
+}
+
+function collectReportReplyIds(topic: TopicUnit | undefined): string[] {
+  if (!topic) return [];
+  const ids: string[] = [];
+  for (const reply of topic.replies) {
+    if (
+      reply.kind === "subagent_report" ||
+      (reply.kind === "thread_entry" && reply.entry.origin === "subagent_report")
+    ) {
+      ids.push(reply.id);
+    }
+  }
+  return ids;
+}
+
+function useTopicSubagentReportsSection(input: {
+  serverId: string;
+  workspaceId: string;
+  mainAgentId: string;
+  workspaceHasTopic: boolean;
+  isPaneFocused: boolean;
+  agentKey: string;
+  tabId: string;
+  detailTopic: TopicUnit | undefined;
+  attentionLayoutVersion: number;
+  attentionRowsRef: React.RefObject<Map<string, View>>;
+  scrollViewRef: React.RefObject<ScrollView | null>;
+  items: readonly StreamItem[];
+  threadEntries: Parameters<typeof useSubagentReportsController>[0]["threadEntries"];
+  topics: readonly TopicUnit[];
+  requestScrollToTopic: ReturnType<typeof useTopicStreamViewStore.getState>["requestScrollToTopic"];
+}) {
+  const {
+    serverId,
+    workspaceId,
+    mainAgentId,
+    workspaceHasTopic,
+    isPaneFocused,
+    agentKey,
+    tabId,
+    detailTopic,
+    attentionLayoutVersion,
+    attentionRowsRef,
+    scrollViewRef,
+    items,
+    threadEntries,
+    topics,
+    requestScrollToTopic,
+  } = input;
+
+  const scopeKey = useMemo(
+    () => buildSubagentReportScopeKey({ serverId, workspaceId, mainAgentId }),
+    [mainAgentId, serverId, workspaceId],
+  );
+  const detailTopicRef = useRef(detailTopic);
+  detailTopicRef.current = detailTopic;
+
+  const handleJumpToSubagentReport = useCallback(
+    (report: SubagentReportEntry) => {
+      const target = resolveTopicTargetForSubagentReport(topics, report, serverId);
+      // Require an exact reply row target or unique complete source identity; never guess.
+      if (!target || !target.replyItemId) return;
+      const requestId = requestScrollToTopic(agentKey, target.topicKey, true, {
+        workspaceId,
+        tabId,
+        taskId: target.taskId,
+        rootMessageId: target.rootMessageId,
+        attention: { kind: "reply", itemId: target.replyItemId },
+      });
+      registerPendingTopicReportHighlight(
+        scopeKey,
+        requestId,
+        buildTopicJumpHighlightTarget(buildHighlightTargetForReport(report), target.replyItemId),
+      );
+    },
+    [agentKey, requestScrollToTopic, scopeKey, serverId, tabId, topics, workspaceId],
+  );
+
+  const subagentReports = useSubagentReportsController({
+    enabled: true,
+    serverId,
+    workspaceId,
+    mainAgentId,
+    workspaceHasTopic,
+    isPaneFocused,
+    items,
+    threadEntries,
+    onJumpToReport: handleJumpToSubagentReport,
+  });
+
+  const subagentReportsEnabled = subagentReports.enabled;
+  const subagentReportsRef = useRef(subagentReports);
+  subagentReportsRef.current = subagentReports;
+
+  const syncWebDomReportVisibility = useCallback((): boolean => {
+    if (!isWeb) return false;
+    const current = subagentReportsRef.current;
+    if (!current.enabled) return true;
+    const currentDetail = detailTopicRef.current;
+    const scroller: unknown = scrollViewRef.current?.getScrollableNode();
+    if (!currentDetail || !(scroller instanceof HTMLElement) || !scroller.isConnected) {
+      current.reportVisibleReportIds([]);
+      return true;
+    }
+    const visibleReplyIds: string[] = [];
+    for (const replyId of collectReportReplyIds(currentDetail)) {
+      const key = topicAttentionKey(currentDetail.topicKey, { kind: "reply", itemId: replyId });
+      const row: unknown = attentionRowsRef.current.get(key);
+      if (!(row instanceof HTMLElement) || !row.isConnected) continue;
+      if (isTopicElementVisibleInContainer(row, scroller)) {
+        visibleReplyIds.push(replyId);
+      }
+    }
+    current.reportVisibleReportIds(mapReplyIdsToReportIds(current.reports, visibleReplyIds));
+    return true;
+  }, [attentionRowsRef, scrollViewRef]);
+
+  const handleTopicScrollLanded = useCallback(
+    (
+      _topic: TopicUnit,
+      attention: TopicAttentionTarget | undefined,
+      requestId: number,
+      resolvedReplyId?: string,
+    ) => {
+      const current = subagentReportsRef.current;
+      if (!current.enabled || !attention || attention.kind !== "reply") {
+        cancelPendingTopicReportHighlight(scopeKey, requestId);
+        return;
+      }
+      const consumed = consumePendingTopicReportHighlight(scopeKey, requestId, (pending) =>
+        pendingHighlightMatchesTopicReveal(pending, attention, resolvedReplyId),
+      );
+      if (consumed) {
+        current.triggerLandedHighlight(
+          resolvedReplyId
+            ? enrichHighlightTargetWithResolvedReply(consumed, resolvedReplyId)
+            : consumed,
+        );
+      } else {
+        cancelPendingTopicReportHighlight(scopeKey, requestId);
+      }
+    },
+    [scopeKey],
+  );
+
+  const handleTopicScrollCancelledOrFailed = useCallback(
+    (requestId: number) => {
+      cancelPendingTopicReportHighlight(scopeKey, requestId);
+    },
+    [scopeKey],
+  );
+
+  const handleVisibleReportReplyIds = useCallback(
+    (replyIds: readonly string[]) => {
+      const current = subagentReportsRef.current;
+      if (!current.enabled) return;
+      if (isWeb && syncWebDomReportVisibility()) {
+        return;
+      }
+      current.reportVisibleReportIds(mapReplyIdsToReportIds(current.reports, replyIds));
+    },
+    [syncWebDomReportVisibility],
+  );
+
+  // Listen to Web DOM scroll events to keep directory scroll-spy in sync during smooth scrolling.
+  useEffect(() => {
+    if (!isWeb || !subagentReportsEnabled) return;
+    if (!detailTopic) {
+      subagentReportsRef.current.reportVisibleReportIds([]);
+      return;
+    }
+    syncWebDomReportVisibility();
+    const scroller: unknown = scrollViewRef.current?.getScrollableNode();
+    if (!(scroller instanceof HTMLElement)) return;
+    const onScroll = () => {
+      syncWebDomReportVisibility();
+    };
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      scroller.removeEventListener("scroll", onScroll);
+    };
+  }, [
+    attentionLayoutVersion,
+    detailTopic,
+    scrollViewRef,
+    subagentReportsEnabled,
+    syncWebDomReportVisibility,
+  ]);
+
+  return {
+    scopeKey,
+    subagentReports,
+    handleTopicScrollLanded,
+    handleTopicScrollCancelledOrFailed,
+    onVisibleReportReplyIds: subagentReportsEnabled ? handleVisibleReportReplyIds : undefined,
+  };
+}
+
+const EMPTY_SUBAGENT_REPORT_ID_LOOKUP: SubagentReportCanonicalIdLookup = {
+  byStreamItemId: new Map(),
+  byThreadEntryId: new Map(),
+};
+
+function serializeSubagentReportIdLookup(
+  reports: readonly Pick<SubagentReportEntry, "id" | "streamItemId" | "threadEntryId">[],
+): string {
+  if (reports.length === 0) return "";
+  return JSON.stringify(
+    reports.map((report) => [report.id, report.streamItemId ?? null, report.threadEntryId ?? null]),
+  );
+}
+
+function parseSubagentReportIdLookup(serialized: string): SubagentReportCanonicalIdLookup {
+  if (!serialized) return EMPTY_SUBAGENT_REPORT_ID_LOOKUP;
+  const entries = JSON.parse(serialized) as [string, string | null, string | null][];
+  return buildSubagentReportCanonicalIdLookup(
+    entries.map(([id, streamItemId, threadEntryId]) => ({
+      id,
+      streamItemId: streamItemId ?? undefined,
+      threadEntryId: threadEntryId ?? undefined,
+    })),
+  );
+}
+
 function canHandleTopicScroll(workspaceId: string, requestedWorkspaceId?: string) {
   return requestedWorkspaceId === undefined || workspaceId === requestedWorkspaceId;
 }
@@ -334,50 +1162,594 @@ function revealTopicTarget(
   if (attention.kind === "reply") revealReply(topic, attention.itemId);
 }
 
-function revealMeasuredAttention({
-  viewport,
-  row,
-  scroll,
-  viewportBoundsRef,
-  isCurrent,
-  onReveal,
-}: {
+export interface NativeScrollSignals {
+  onProgress: Set<() => void>;
+  onUserDrag: Set<() => void>;
+  onMomentumEnd: Set<() => void>;
+}
+
+interface ActiveRevealSettle {
+  requestId: number;
+  row: View;
+  abortOnly: () => void;
+}
+
+const SCROLL_INTERRUPT_KEYS = new Set([
+  "ArrowUp",
+  "ArrowDown",
+  "PageUp",
+  "PageDown",
+  "Home",
+  "End",
+  " ",
+]);
+const WEB_ARRIVAL_TOLERANCE_PX = 2;
+const WEB_STABLE_FRAMES_REQUIRED = 2;
+const WEB_NO_PROGRESS_TIMEOUT_MS = 450;
+const REVEAL_MAX_SETTLE_TIMEOUT_MS = 2500;
+const NATIVE_SETTLE_QUIET_MS = 140;
+const NATIVE_NO_PROGRESS_TIMEOUT_MS = 450;
+const MISSING_ROW_WATCHDOG_FRAMES = 24;
+const MISSING_ROW_WATCHDOG_MAX_MS = 600;
+const CONTROL_EXPECTED_MISSING_ROW_TIMEOUT_MS = 650;
+export const ATTENTION_JUMP_OVERALL_DEADLINE_MS = 4500;
+
+export type AttentionReplyMatchResult =
+  | { status: "matched"; reply: TopicUnit["replies"][number] }
+  | { status: "ambiguous" }
+  | { status: "missing" };
+
+export function findTopicReplyForAttention(
+  topic: TopicUnit,
+  itemId: string,
+  localServerId: string,
+): AttentionReplyMatchResult {
+  // Priority 1: Exact reply row identity (reply.id or thread entryId).
+  const exactMatches = topic.replies.filter(
+    (reply) =>
+      reply.id === itemId || (reply.kind === "thread_entry" && reply.entry.entryId === itemId),
+  );
+  if (exactMatches.length === 1) return { status: "matched", reply: exactMatches[0]! };
+  if (exactMatches.length > 1) return { status: "ambiguous" };
+
+  // Priority 2: Historical alias ONLY when itemId encodes a complete (serverId, agentId, messageId)
+  // source identity tuple (raw tuple or `report:<tuple>`) and matches a single unique reply.
+  const tupleCandidate = itemId.startsWith("report:") ? itemId.slice("report:".length) : itemId;
+  const fullTuple = parseFullSourceIdentityTuple(tupleCandidate);
+  if (!fullTuple) return { status: "missing" };
+  const aliasMatches = topic.replies.filter((reply) =>
+    replyMatchesFullSourceIdentity(reply, fullTuple[0], fullTuple[1], fullTuple[2], localServerId),
+  );
+  if (aliasMatches.length === 1) return { status: "matched", reply: aliasMatches[0]! };
+  if (aliasMatches.length > 1) return { status: "ambiguous" };
+  return { status: "missing" };
+}
+
+function hasTopicReplyBody(reply: TopicUnit["replies"][number]): boolean {
+  const text = reply.kind === "thread_entry" ? reply.entry.text : reply.text;
+  return Boolean(text.trim());
+}
+
+function isReplyExpectedByControl(
+  controlTopics: ReturnType<typeof useTopicControlObservation>["view"] extends infer V
+    ? V extends { topics?: infer T }
+      ? T
+      : never
+    : never,
+  topic: TopicUnit,
+  itemId: string,
+  localServerId: string,
+): boolean {
+  const control = matchTopicControl(controlTopics ?? null, topic);
+  if (!control) return false;
+  const fullTuple = parseFullSourceIdentityTuple(itemId);
+  return control.reportCoverage.reports.some((report) => {
+    if (!report.sourceMessageId) return false;
+    if (report.sourceMessageId === itemId || `thread:${report.sourceMessageId}` === itemId) {
+      return true;
+    }
+    if (!fullTuple) return false;
+    const recipientHost = report.recipient?.targetServerId ?? localServerId;
+    return (
+      report.sourceMessageId === fullTuple[2] &&
+      report.recipient?.targetAgentId === fullTuple[1] &&
+      recipientHost === fullTuple[0]
+    );
+  });
+}
+
+interface RevealMeasuredAttentionInput {
   viewport: View;
   row: View;
   scroll: ScrollView;
   viewportBoundsRef: React.RefObject<TopicViewportBounds>;
+  viewportContentHeightRef: React.RefObject<number>;
+  nativeScrollSignals: NativeScrollSignals;
   isCurrent: () => boolean;
-  onReveal: () => void;
-}) {
-  if (isWeb) {
-    const scroller: unknown = scroll.getScrollableNode();
-    if (scroller instanceof HTMLElement && row instanceof HTMLElement) {
-      const bounds = scroller.getBoundingClientRect();
-      const target = row.getBoundingClientRect();
-      if (bounds.height > 0 && target.height > 0 && isCurrent()) {
-        // Scroll events are throttled, so read the offset with the row's current position.
-        scroll.scrollTo({
-          y: Math.max(0, target.top - bounds.top + scroller.scrollTop - 12),
-          animated: true,
-        });
-        onReveal();
-      }
-      return;
+  onLanded: () => void;
+  onCancelledOrFailed: () => void;
+}
+
+function revealMeasuredAttention(input: RevealMeasuredAttentionInput): { abortOnly: () => void } {
+  return isWeb ? revealMeasuredAttentionWeb(input) : revealMeasuredAttentionNative(input);
+}
+
+function revealMeasuredAttentionWeb({
+  row,
+  scroll,
+  isCurrent,
+  onLanded,
+  onCancelledOrFailed,
+}: RevealMeasuredAttentionInput): { abortOnly: () => void } {
+  const scroller: unknown = scroll.getScrollableNode();
+  if (
+    !(scroller instanceof HTMLElement) ||
+    !(row instanceof HTMLElement) ||
+    !scroller.isConnected ||
+    !row.isConnected
+  ) {
+    if (isCurrent()) onCancelledOrFailed();
+    return { abortOnly: () => {} };
+  }
+
+  const measureWebState = () => {
+    if (!scroller.isConnected || !row.isConnected) return null;
+    const bounds = scroller.getBoundingClientRect();
+    const target = row.getBoundingClientRect();
+    if (
+      !(bounds.height > 0) ||
+      !(bounds.width > 0) ||
+      !(target.height > 0) ||
+      !(target.width > 0)
+    ) {
+      return null;
+    }
+    const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const desiredY = Math.max(0, target.top - bounds.top + scroller.scrollTop - 12);
+    const clampedTargetY = Math.min(maxScrollTop, desiredY);
+    const visible = isTopicElementVisibleInContainer(row, scroller);
+    const arrived = Math.abs(scroller.scrollTop - clampedTargetY) <= WEB_ARRIVAL_TOLERANCE_PX;
+    return {
+      clampedTargetY,
+      maxScrollTop,
+      scrollTop: scroller.scrollTop,
+      visible,
+      arrived,
+    };
+  };
+
+  const initial = measureWebState();
+  if (!initial || !isCurrent() || !getIsAppActivelyFocused()) {
+    if (isCurrent()) onCancelledOrFailed();
+    return { abortOnly: () => {} };
+  }
+
+  let finished = false;
+  let rafId: number | null = null;
+  let scrollEndSeen = false;
+  let lastScrollTop = initial.scrollTop;
+  const startTime = performance.now();
+  let lastProgressTime = startTime;
+  let stableArrivedFrames = 0;
+
+  let unsubscribeFocus: (() => void) | null = null;
+  const cleanup = () => {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    scroller.removeEventListener("wheel", handleUserInterrupt);
+    scroller.removeEventListener("touchstart", handleUserInterrupt);
+    scroller.removeEventListener("pointerdown", handleUserInterrupt);
+    scroller.removeEventListener("keydown", handleKeyDown);
+    scroller.removeEventListener("scrollend", handleScrollEnd);
+    unsubscribeFocus?.();
+    unsubscribeFocus = null;
+  };
+
+  const failOrCancel = () => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+    onCancelledOrFailed();
+  };
+
+  const succeed = () => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+    onLanded();
+  };
+
+  const abortOnly = () => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+  };
+
+  function handleUserInterrupt() {
+    failOrCancel();
+  }
+
+  function handleKeyDown(event: KeyboardEvent) {
+    if (SCROLL_INTERRUPT_KEYS.has(event.key)) {
+      failOrCancel();
     }
   }
-  let cancelled = false;
-  viewport.measureInWindow((_left, viewportY, _viewportWidth, viewportHeight) => {
-    if (cancelled || !(viewportHeight > 0) || !isCurrent()) return;
-    row.measureInWindow((_x, y, _width, height) => {
-      if (cancelled || !(height > 0) || !isCurrent()) return;
-      const offset = viewportBoundsRef.current.scrollY;
-      scroll.scrollTo({ y: Math.max(0, y - viewportY + offset - 12), animated: true });
-      onReveal();
+
+  function handleScrollEnd() {
+    scrollEndSeen = true;
+  }
+
+  scroller.addEventListener("wheel", handleUserInterrupt, { passive: true });
+  scroller.addEventListener("touchstart", handleUserInterrupt, { passive: true });
+  scroller.addEventListener("pointerdown", handleUserInterrupt, { passive: true });
+  scroller.addEventListener("keydown", handleKeyDown, { passive: true });
+  scroller.addEventListener("scrollend", handleScrollEnd, { passive: true });
+  unsubscribeFocus = subscribeAppActiveFocus((focused) => {
+    if (!focused) failOrCancel();
+  });
+
+  if (!(initial.arrived && initial.visible)) {
+    // Scroll events are throttled, so read the offset with the row's current position.
+    scroll.scrollTo({
+      y: initial.clampedTargetY,
+      animated: true,
+    });
+  }
+
+  const tick = () => {
+    rafId = null;
+    if (finished) return;
+    if (!isCurrent() || !getIsAppActivelyFocused()) {
+      failOrCancel();
+      return;
+    }
+    const state = measureWebState();
+    if (!state) {
+      failOrCancel();
+      return;
+    }
+    const now = performance.now();
+    if (Math.abs(state.scrollTop - lastScrollTop) > 0.5) {
+      lastScrollTop = state.scrollTop;
+      lastProgressTime = now;
+      stableArrivedFrames = 0;
+    }
+    if (state.arrived && state.visible) {
+      stableArrivedFrames += 1;
+      if (scrollEndSeen || stableArrivedFrames >= WEB_STABLE_FRAMES_REQUIRED) {
+        succeed();
+        return;
+      }
+    } else if (scrollEndSeen) {
+      scrollEndSeen = false;
+      const atBoundary = Math.abs(state.scrollTop - state.maxScrollTop) <= WEB_ARRIVAL_TOLERANCE_PX;
+      if (state.visible && (state.arrived || atBoundary)) {
+        succeed();
+        return;
+      }
+      if (now - startTime >= WEB_NO_PROGRESS_TIMEOUT_MS) {
+        failOrCancel();
+        return;
+      }
+    }
+    if (
+      now - startTime > REVEAL_MAX_SETTLE_TIMEOUT_MS ||
+      (!state.arrived && now - lastProgressTime > WEB_NO_PROGRESS_TIMEOUT_MS)
+    ) {
+      failOrCancel();
+      return;
+    }
+    rafId = requestAnimationFrame(tick);
+  };
+
+  rafId = requestAnimationFrame(tick);
+  return { abortOnly };
+}
+
+export interface NativeAttentionRevealMetrics {
+  scrollY: number;
+  viewportHeight: number;
+  contentHeight: number;
+}
+
+export interface StartNativeAttentionRevealInput {
+  measureViewport: (cb: (rect: NativeWindowRect | null) => void) => void;
+  measureRow: (cb: (rect: NativeWindowRect | null) => void) => void;
+  getScrollMetrics: () => NativeAttentionRevealMetrics;
+  scrollTo: (y: number) => void;
+  nativeScrollSignals: NativeScrollSignals;
+  isCurrent: () => boolean;
+  isAppFocused?: () => boolean;
+  subscribeFocus?: (listener: (focused: boolean) => void) => () => void;
+  onLanded: () => void;
+  onCancelledOrFailed: () => void;
+}
+
+function computeNativeRevealTargetState(
+  viewport: NativeWindowRect,
+  row: NativeWindowRect,
+  metrics: NativeAttentionRevealMetrics,
+) {
+  const effectiveViewportHeight = viewport.height > 0 ? viewport.height : metrics.viewportHeight;
+  const desiredY = Math.max(0, row.y - viewport.y + metrics.scrollY - 12);
+  const maxScrollY =
+    metrics.contentHeight > 0
+      ? Math.max(0, metrics.contentHeight - effectiveViewportHeight)
+      : Number.POSITIVE_INFINITY;
+  const clampedTargetY = Number.isFinite(maxScrollY) ? Math.min(maxScrollY, desiredY) : desiredY;
+  const visible = isNativeWindowRectVisibleInViewport(viewport, row);
+  const arrived = Math.abs(metrics.scrollY - clampedTargetY) <= WEB_ARRIVAL_TOLERANCE_PX;
+  return { clampedTargetY, visible, arrived };
+}
+
+/**
+ * Native animated-reveal settle controller: requires reaching the clamped target offset,
+ * coming genuinely to rest (no further scroll offset motion), and re-measuring live row/viewport
+ * visibility while still focused and current. A 450ms no-progress timeout strictly cancels/fails
+ * and NEVER bypasses arrival or rest verification.
+ */
+export function startNativeAttentionReveal(input: StartNativeAttentionRevealInput): {
+  abortOnly: () => void;
+} {
+  const {
+    measureViewport,
+    measureRow,
+    getScrollMetrics,
+    scrollTo,
+    nativeScrollSignals,
+    isCurrent,
+    isAppFocused = getIsAppActivelyFocused,
+    subscribeFocus = subscribeAppActiveFocus,
+    onLanded,
+    onCancelledOrFailed,
+  } = input;
+
+  let finished = false;
+  let waitingAlreadyAlignedVerify = false;
+  let measurementEpoch = 0;
+  let lastObservedScrollY = getScrollMetrics().scrollY;
+  let rafId: number | null = null;
+  let quietTimer: ReturnType<typeof setTimeout> | null = null;
+  let noProgressTimer: ReturnType<typeof setTimeout> | null = null;
+  let hardTimeout: ReturnType<typeof setTimeout> | null = null;
+  let unsubscribeFocus: (() => void) | null = null;
+
+  const clearTimers = () => {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (quietTimer !== null) {
+      clearTimeout(quietTimer);
+      quietTimer = null;
+    }
+    if (noProgressTimer !== null) {
+      clearTimeout(noProgressTimer);
+      noProgressTimer = null;
+    }
+    if (hardTimeout !== null) {
+      clearTimeout(hardTimeout);
+      hardTimeout = null;
+    }
+  };
+
+  const cleanup = () => {
+    measurementEpoch += 1;
+    clearTimers();
+    nativeScrollSignals.onProgress.delete(handleNativeProgress);
+    nativeScrollSignals.onUserDrag.delete(failOrCancel);
+    nativeScrollSignals.onMomentumEnd.delete(handleNativeMomentumEnd);
+    unsubscribeFocus?.();
+    unsubscribeFocus = null;
+  };
+
+  function failOrCancel() {
+    if (finished) return;
+    finished = true;
+    cleanup();
+    onCancelledOrFailed();
+  }
+
+  function succeed() {
+    if (finished) return;
+    finished = true;
+    cleanup();
+    onLanded();
+  }
+
+  function abortOnly() {
+    if (finished) return;
+    finished = true;
+    cleanup();
+  }
+
+  function armNoProgressTimer() {
+    if (noProgressTimer !== null) clearTimeout(noProgressTimer);
+    noProgressTimer = setTimeout(() => {
+      noProgressTimer = null;
+      // 450ms with no scroll progress strictly fails/cancels; never bypasses arrival+rest checks.
+      failOrCancel();
+    }, NATIVE_NO_PROGRESS_TIMEOUT_MS);
+  }
+
+  function verifySettled(expectedEpoch: number) {
+    if (finished || measurementEpoch !== expectedEpoch) return;
+    if (!isCurrent() || !isAppFocused()) {
+      failOrCancel();
+      return;
+    }
+    measureViewport((viewportRect) => {
+      if (finished || measurementEpoch !== expectedEpoch) return;
+      if (!viewportRect || !isCurrent() || !isAppFocused()) {
+        failOrCancel();
+        return;
+      }
+      measureRow((rowRect) => {
+        if (finished || measurementEpoch !== expectedEpoch) return;
+        if (!rowRect || !isCurrent() || !isAppFocused()) {
+          failOrCancel();
+          return;
+        }
+        const liveMetrics = getScrollMetrics();
+        if (Math.abs(liveMetrics.scrollY - lastObservedScrollY) > 0.5) {
+          // Scroll moved while native bridge measurement was in flight; discard and wait for rest.
+          return;
+        }
+        const state = computeNativeRevealTargetState(viewportRect, rowRect, liveMetrics);
+        if (state.arrived && state.visible) {
+          succeed();
+        } else if (waitingAlreadyAlignedVerify) {
+          failOrCancel();
+        }
+      });
+    });
+  }
+
+  function handleNativeProgress() {
+    if (finished) return;
+    if (!isCurrent() || !isAppFocused()) {
+      failOrCancel();
+      return;
+    }
+    const liveScrollY = getScrollMetrics().scrollY;
+    if (Math.abs(liveScrollY - lastObservedScrollY) <= 0.5) return;
+    waitingAlreadyAlignedVerify = false;
+    lastObservedScrollY = liveScrollY;
+    measurementEpoch += 1;
+    const progressEpoch = measurementEpoch;
+    armNoProgressTimer();
+    if (quietTimer !== null) clearTimeout(quietTimer);
+    quietTimer = setTimeout(() => {
+      quietTimer = null;
+      verifySettled(progressEpoch);
+    }, NATIVE_SETTLE_QUIET_MS);
+  }
+
+  function handleNativeMomentumEnd() {
+    if (finished) return;
+    if (!isCurrent() || !isAppFocused()) {
+      failOrCancel();
+      return;
+    }
+    if (quietTimer !== null) {
+      clearTimeout(quietTimer);
+      quietTimer = null;
+    }
+    const settleEpoch = measurementEpoch;
+    if (rafId !== null) cancelAnimationFrame(rafId);
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      verifySettled(settleEpoch);
+    });
+  }
+
+  if (!isCurrent() || !isAppFocused()) {
+    failOrCancel();
+    return { abortOnly };
+  }
+
+  nativeScrollSignals.onUserDrag.add(failOrCancel);
+  unsubscribeFocus = subscribeFocus((focused) => {
+    if (!focused) failOrCancel();
+  });
+  // Arm bounded watchdogs immediately so dropped initial measureInWindow callbacks or stalled
+  // already-aligned verification frames always exit and clean up cleanly.
+  armNoProgressTimer();
+  hardTimeout = setTimeout(() => {
+    hardTimeout = null;
+    failOrCancel();
+  }, REVEAL_MAX_SETTLE_TIMEOUT_MS);
+
+  const initialEpoch = measurementEpoch;
+  measureViewport((viewportRect) => {
+    if (finished || measurementEpoch !== initialEpoch) return;
+    if (!viewportRect || !isCurrent() || !isAppFocused()) {
+      failOrCancel();
+      return;
+    }
+    measureRow((rowRect) => {
+      if (finished || measurementEpoch !== initialEpoch) return;
+      if (!rowRect || !isCurrent() || !isAppFocused()) {
+        failOrCancel();
+        return;
+      }
+      const metrics = getScrollMetrics();
+      lastObservedScrollY = metrics.scrollY;
+      const initial = computeNativeRevealTargetState(viewportRect, rowRect, metrics);
+      if (initial.arrived && initial.visible) {
+        waitingAlreadyAlignedVerify = true;
+        nativeScrollSignals.onProgress.add(handleNativeProgress);
+        armNoProgressTimer();
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          verifySettled(initialEpoch);
+        });
+        return;
+      }
+
+      nativeScrollSignals.onProgress.add(handleNativeProgress);
+      nativeScrollSignals.onMomentumEnd.add(handleNativeMomentumEnd);
+      scrollTo(initial.clampedTargetY);
+      armNoProgressTimer();
     });
   });
-  return () => {
-    cancelled = true;
-  };
+
+  return { abortOnly };
+}
+
+function measureNativeNodeWithCallback(
+  node: View | null,
+  cb: (rect: NativeWindowRect | null) => void,
+): void {
+  if (!node || typeof node.measureInWindow !== "function") {
+    cb(null);
+    return;
+  }
+  node.measureInWindow((x, y, width, height) => {
+    if (
+      Number.isFinite(x) &&
+      Number.isFinite(y) &&
+      Number.isFinite(width) &&
+      Number.isFinite(height) &&
+      width > 0 &&
+      height > 0
+    ) {
+      cb({ x, y, width, height });
+    } else {
+      cb(null);
+    }
+  });
+}
+
+function revealMeasuredAttentionNative({
+  viewport,
+  row,
+  scroll,
+  viewportBoundsRef,
+  viewportContentHeightRef,
+  nativeScrollSignals,
+  isCurrent,
+  onLanded,
+  onCancelledOrFailed,
+}: RevealMeasuredAttentionInput): { abortOnly: () => void } {
+  return startNativeAttentionReveal({
+    measureViewport: (cb) => measureNativeNodeWithCallback(viewport, cb),
+    measureRow: (cb) => measureNativeNodeWithCallback(row, cb),
+    getScrollMetrics: () => ({
+      scrollY: viewportBoundsRef.current.scrollY,
+      viewportHeight: viewportBoundsRef.current.height,
+      contentHeight: viewportContentHeightRef.current,
+    }),
+    scrollTo: (y) => {
+      scroll.scrollTo({ y, animated: true });
+    },
+    nativeScrollSignals,
+    isCurrent,
+    onLanded,
+    onCancelledOrFailed,
+  });
 }
 
 function useTopicAttentionState({
@@ -463,8 +1835,396 @@ function canHandleTopicTab(tabId: string, requestedTabId: string | undefined) {
   return !requestedTabId || tabId === requestedTabId;
 }
 
+function startMissingRowWatchdog(
+  requestId: number,
+  mountWatchdogRef: React.RefObject<{ requestId: number; cancel: () => void } | null>,
+  onTimeout: () => void,
+  maxTimeoutMs: number = MISSING_ROW_WATCHDOG_MAX_MS,
+): void {
+  if (mountWatchdogRef.current?.requestId === requestId) return;
+  mountWatchdogRef.current?.cancel();
+  let cancelled = false;
+  let remaining = MISSING_ROW_WATCHDOG_FRAMES;
+  let rafId: number | null = null;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+
+  const fire = () => {
+    if (cancelled) return;
+    cancelled = true;
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    if (mountWatchdogRef.current?.requestId === requestId) {
+      mountWatchdogRef.current = null;
+    }
+    onTimeout();
+  };
+
+  const step = () => {
+    rafId = null;
+    if (cancelled) return;
+    remaining -= 1;
+    if (remaining <= 0) {
+      fire();
+      return;
+    }
+    rafId = requestAnimationFrame(step);
+  };
+
+  rafId = requestAnimationFrame(step);
+  timerId = setTimeout(fire, maxTimeoutMs);
+  mountWatchdogRef.current = {
+    requestId,
+    cancel: () => {
+      cancelled = true;
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+    },
+  };
+}
+
+interface RevealMatchedTopicScrollTargetInput {
+  serverId: string;
+  agentKey: string;
+  pendingScroll: PendingTopicScrollTarget;
+  matchedTopic: TopicUnit;
+  controlTopics: ReturnType<typeof useTopicControlObservation>["view"] extends infer V
+    ? V extends { topics?: infer T }
+      ? T
+      : never
+    : never;
+  detailTopicKey: string | undefined;
+  openDetail: (topicKey: string) => void;
+  isTimelineSynced: boolean;
+  hasOlder: boolean;
+  isLoadingOlder: boolean;
+  entriesLoading: boolean;
+  requestOlderPage: (attemptKey: string) => void;
+  historyFetchAttemptsRef: React.RefObject<Map<string, number>>;
+  cardLayoutsRef: React.RefObject<Map<string, TopicLayoutRect>>;
+  scrollViewRef: React.RefObject<ScrollView | null>;
+  setHighlightedTopicKey: (topicKey: string | null) => void;
+  attentionRowsRef: React.RefObject<Map<string, View>>;
+  viewportRef: React.RefObject<View | null>;
+  viewportBoundsRef: React.RefObject<TopicViewportBounds>;
+  viewportContentHeightRef: React.RefObject<number>;
+  nativeScrollSignals: NativeScrollSignals;
+  revealReply: (topic: TopicUnit, itemId: string) => void;
+  revealedRequestRef: React.RefObject<number | null>;
+  activeSettleRef: React.RefObject<ActiveRevealSettle | null>;
+  mountWatchdogRef: React.RefObject<{ requestId: number; cancel: () => void } | null>;
+  acknowledgeScroll: (agentKey: string, requestId: number) => void;
+  markAttentionLanded: (
+    topic: TopicUnit,
+    attention: TopicAttentionTarget,
+    requestId: number,
+    highlight: boolean,
+    resolvedReplyId?: string,
+  ) => void;
+  terminateAttentionRequest: (requestId: number) => void;
+}
+
+function startMountedAttentionReveal(
+  input: RevealMatchedTopicScrollTargetInput,
+  attention: TopicAttentionTarget,
+  key: string,
+  row: View,
+  viewport: View,
+  scroll: ScrollView,
+  failRequest: () => void,
+  resolvedReplyId?: string,
+): void {
+  const {
+    agentKey,
+    pendingScroll,
+    matchedTopic,
+    attentionRowsRef,
+    viewportBoundsRef,
+    viewportContentHeightRef,
+    nativeScrollSignals,
+    activeSettleRef,
+    mountWatchdogRef,
+    markAttentionLanded,
+  } = input;
+
+  if (mountWatchdogRef.current?.requestId === pendingScroll.requestId) {
+    mountWatchdogRef.current.cancel();
+    mountWatchdogRef.current = null;
+  }
+  // Keep an already-running settle for the same requestId and mounted row uninterrupted across re-renders.
+  if (
+    activeSettleRef.current?.requestId === pendingScroll.requestId &&
+    activeSettleRef.current.row === row
+  ) {
+    return;
+  }
+  activeSettleRef.current?.abortOnly();
+  let settledSynchronously = false;
+  const handle = revealMeasuredAttention({
+    viewport,
+    row,
+    scroll,
+    viewportBoundsRef,
+    viewportContentHeightRef,
+    nativeScrollSignals,
+    isCurrent: () =>
+      attentionRowsRef.current.get(key) === row &&
+      useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey]?.requestId ===
+        pendingScroll.requestId,
+    onLanded: () => {
+      settledSynchronously = true;
+      markAttentionLanded(
+        matchedTopic,
+        attention,
+        pendingScroll.requestId,
+        Boolean(pendingScroll.highlight),
+        resolvedReplyId,
+      );
+    },
+    onCancelledOrFailed: () => {
+      settledSynchronously = true;
+      failRequest();
+    },
+  });
+  if (!settledSynchronously) {
+    activeSettleRef.current = {
+      requestId: pendingScroll.requestId,
+      row,
+      abortOnly: handle.abortOnly,
+    };
+  }
+}
+
+/**
+ * Handles an unmounted reply attention target: fetches older history up to MAX_JUMP_HISTORY_FETCHES,
+ * terminates immediately once bounded pagination is exhausted without the exact row, and bounds
+ * waiting when the control plane still expects late delivery.
+ * Returns `true` when the request was already terminated or deferred to history loading.
+ */
+function resolveMissingReplyAttention(
+  input: RevealMatchedTopicScrollTargetInput,
+  itemId: string,
+  failRequest: () => void,
+): boolean {
+  const {
+    serverId,
+    pendingScroll,
+    matchedTopic,
+    controlTopics,
+    isTimelineSynced,
+    hasOlder,
+    isLoadingOlder,
+    entriesLoading,
+    requestOlderPage,
+    historyFetchAttemptsRef,
+    mountWatchdogRef,
+  } = input;
+
+  const attemptKey = `reply:${pendingScroll.requestId}`;
+  const attempts = historyFetchAttemptsRef.current.get(attemptKey) ?? 0;
+  if (hasOlder && canFetchOlderForJump(isLoadingOlder, attempts)) {
+    requestOlderPage(attemptKey);
+    return true;
+  }
+
+  const pagingExhausted = !hasOlder || attempts >= MAX_JUMP_HISTORY_FETCHES;
+
+  if (isReplyExpectedByControl(controlTopics, matchedTopic, itemId, serverId)) {
+    // Control plane records this report, so allow late delivery briefly, but NEVER hang forever:
+    // once loading settles without the exact reply mounting, cancel cleanly by requestId.
+    if (pagingExhausted && !isLoadingOlder && !entriesLoading) {
+      startMissingRowWatchdog(
+        pendingScroll.requestId,
+        mountWatchdogRef,
+        failRequest,
+        CONTROL_EXPECTED_MISSING_ROW_TIMEOUT_MS,
+      );
+    }
+    return false;
+  }
+
+  if (pagingExhausted && !isLoadingOlder && !entriesLoading) {
+    if (isTimelineSynced || itemId.startsWith("thread:") || attempts >= MAX_JUMP_HISTORY_FETCHES) {
+      failRequest();
+      return true;
+    }
+    startMissingRowWatchdog(pendingScroll.requestId, mountWatchdogRef, failRequest);
+  }
+  return false;
+}
+
+function revealMatchedTopicScrollTarget(input: RevealMatchedTopicScrollTargetInput): void {
+  const {
+    serverId,
+    agentKey,
+    pendingScroll,
+    matchedTopic,
+    detailTopicKey,
+    openDetail,
+    cardLayoutsRef,
+    scrollViewRef,
+    setHighlightedTopicKey,
+    attentionRowsRef,
+    viewportRef,
+    revealReply,
+    revealedRequestRef,
+    mountWatchdogRef,
+    acknowledgeScroll,
+    terminateAttentionRequest,
+  } = input;
+
+  if (detailTopicKey !== matchedTopic.topicKey) {
+    openDetail(matchedTopic.topicKey);
+    return;
+  }
+  const layout = cardLayoutsRef.current.get(matchedTopic.topicKey);
+  const scroll = scrollViewRef.current;
+  if (!layout || !scroll) return;
+
+  if (pendingScroll.attention) {
+    const attention = pendingScroll.attention;
+    const failRequest = () => terminateAttentionRequest(pendingScroll.requestId);
+    const viewport = viewportRef.current;
+
+    if (attention.kind === "reply") {
+      // Resolve exact row or unique historical alias FIRST so colliding same-source aliases fail
+      // closed and unique historical aliases resolve to their exact mounted row key.
+      const matchResult = findTopicReplyForAttention(matchedTopic, attention.itemId, serverId);
+      if (matchResult.status === "ambiguous") {
+        failRequest();
+        return;
+      }
+      if (matchResult.status === "matched") {
+        if (!hasTopicReplyBody(matchResult.reply)) {
+          failRequest();
+          return;
+        }
+        const resolvedReplyId = matchResult.reply.id;
+        const rowKey = topicAttentionKey(matchedTopic.topicKey, {
+          kind: "reply",
+          itemId: resolvedReplyId,
+        });
+        const row = attentionRowsRef.current.get(rowKey);
+        if (row && viewport) {
+          startMountedAttentionReveal(
+            input,
+            attention,
+            rowKey,
+            row,
+            viewport,
+            scroll,
+            failRequest,
+            resolvedReplyId,
+          );
+          return;
+        }
+        revealReply(matchedTopic, resolvedReplyId);
+        startMissingRowWatchdog(pendingScroll.requestId, mountWatchdogRef, failRequest);
+        if (revealedRequestRef.current === pendingScroll.requestId) return;
+        revealedRequestRef.current = pendingScroll.requestId;
+        scroll.scrollTo({ y: Math.max(0, layout.y - 12), animated: true });
+        return;
+      }
+
+      revealTopicTarget(matchedTopic, attention, revealReply);
+      if (resolveMissingReplyAttention(input, attention.itemId, failRequest)) {
+        return;
+      }
+      if (revealedRequestRef.current === pendingScroll.requestId) return;
+      revealedRequestRef.current = pendingScroll.requestId;
+      scroll.scrollTo({ y: Math.max(0, layout.y - 12), animated: true });
+      return;
+    }
+
+    const key = topicAttentionKey(matchedTopic.topicKey, attention);
+    const row = attentionRowsRef.current.get(key);
+    if (row && viewport) {
+      startMountedAttentionReveal(input, attention, key, row, viewport, scroll, failRequest);
+      return;
+    }
+    if (revealedRequestRef.current === pendingScroll.requestId) return;
+    revealedRequestRef.current = pendingScroll.requestId;
+    scroll.scrollTo({ y: Math.max(0, layout.y - 12), animated: true });
+    // Only the exact settled row acknowledges the request.
+    return;
+  }
+
+  // Plain topic jump (no exact attention target): preserve original topic-jump semantics without
+  // touching any report highlight state.
+  if (pendingScroll.highlight) {
+    setHighlightedTopicKey(matchedTopic.topicKey);
+  }
+  scroll.scrollTo({ y: Math.max(0, layout.y - 12), animated: true });
+  acknowledgeScroll(agentKey, pendingScroll.requestId);
+}
+
 function canFinishUnmatchedJump(loading: boolean, state: TopicRequestState) {
   return !loading && state === "ready";
+}
+
+function resolveUnmatchedTopicScrollTarget(input: {
+  agentKey: string;
+  requestId: number;
+  isAttentionJump: boolean;
+  isTimelineSynced: boolean;
+  hasOlder: boolean;
+  isLoadingOlder: boolean;
+  entriesLoading: boolean;
+  requestState: TopicRequestState;
+  historyFetchAttemptsRef: React.RefObject<Map<string, number>>;
+  requestOlderPage: (attemptKey: string) => void;
+  terminateAttentionRequest: (requestId: number) => void;
+  acknowledgeScroll: (agentKey: string, requestId: number) => void;
+}): void {
+  if (!input.isTimelineSynced) return;
+  const attemptKey = `scroll:${input.requestId}`;
+  const attempts = input.historyFetchAttemptsRef.current.get(attemptKey) ?? 0;
+  if (input.hasOlder && canFetchOlderForJump(input.isLoadingOlder, attempts)) {
+    input.requestOlderPage(attemptKey);
+    return;
+  }
+
+  if (input.isAttentionJump) {
+    const pagingExhausted = !input.hasOlder || attempts >= MAX_JUMP_HISTORY_FETCHES;
+    if (
+      pagingExhausted &&
+      !input.isLoadingOlder &&
+      !input.entriesLoading &&
+      input.requestState === "ready"
+    ) {
+      input.terminateAttentionRequest(input.requestId);
+    }
+    return;
+  }
+
+  if (input.hasOlder) {
+    return;
+  }
+
+  if (canFinishUnmatchedJump(input.isLoadingOlder, input.requestState)) {
+    input.acknowledgeScroll(input.agentKey, input.requestId);
+  }
+}
+
+function recordTerminatedRequestId(terminated: Set<number>, requestId: number): boolean {
+  if (terminated.has(requestId)) return false;
+  terminated.add(requestId);
+  if (terminated.size > 64) {
+    const oldest = terminated.values().next().value;
+    if (oldest !== undefined) terminated.delete(oldest);
+  }
+  return true;
 }
 
 function useTopicStreamScrollTargets(input: {
@@ -474,12 +2234,19 @@ function useTopicStreamScrollTargets(input: {
   mainAgentId: string;
   agentKey: string;
   active: boolean;
+  attentionActive: boolean;
   topics: readonly TopicUnit[];
+  controlTopics: ReturnType<typeof useTopicControlObservation>["view"] extends infer V
+    ? V extends { topics?: infer T }
+      ? T
+      : never
+    : never;
   detailTopicKey: string | undefined;
   openDetail: (topicKey: string) => void;
   isTimelineSynced: boolean;
   hasOlder: boolean;
   isLoadingOlder: boolean;
+  entriesLoading: boolean;
   loadOlder: () => Promise<boolean>;
   cardLayoutsRef: React.RefObject<Map<string, TopicLayoutRect>>;
   layoutVersion: number;
@@ -488,10 +2255,19 @@ function useTopicStreamScrollTargets(input: {
   revealReply: (topic: TopicUnit, itemId: string) => void;
   viewportRef: React.RefObject<View | null>;
   viewportBoundsRef: React.RefObject<TopicViewportBounds>;
+  viewportContentHeightRef: React.RefObject<number>;
+  nativeScrollSignals: NativeScrollSignals;
   scrollViewRef: React.RefObject<ScrollView | null>;
   setHighlightedTopicKey: (topicKey: string | null) => void;
   attentionState: (target: TopicAttentionTarget, topic?: TopicUnit) => "ready" | "waiting" | "gone";
   onMissingRequest: () => void;
+  onReplyAttentionRevealed?: (
+    topic: TopicUnit,
+    attention: TopicAttentionTarget | undefined,
+    requestId: number,
+    resolvedReplyId?: string,
+  ) => void;
+  onScrollCancelledOrFailed?: (requestId: number) => void;
 }) {
   const {
     serverId,
@@ -500,12 +2276,15 @@ function useTopicStreamScrollTargets(input: {
     mainAgentId,
     agentKey,
     active,
+    attentionActive,
     topics,
+    controlTopics,
     detailTopicKey,
     openDetail,
     isTimelineSynced,
     hasOlder,
     isLoadingOlder,
+    entriesLoading,
     loadOlder,
     cardLayoutsRef,
     layoutVersion,
@@ -514,10 +2293,14 @@ function useTopicStreamScrollTargets(input: {
     revealReply,
     viewportRef,
     viewportBoundsRef,
+    viewportContentHeightRef,
+    nativeScrollSignals,
     scrollViewRef,
     setHighlightedTopicKey,
     attentionState,
     onMissingRequest,
+    onReplyAttentionRevealed,
+    onScrollCancelledOrFailed,
   } = input;
 
   const pendingScroll = useTopicStreamViewStore(
@@ -529,7 +2312,213 @@ function useTopicStreamScrollTargets(input: {
   const historyFetchAttemptsRef = useRef<Map<string, number>>(new Map());
   const topicPromptJumpInFlightRef = useRef<number | null>(null);
   const [topicPromptJumpSettled, setTopicPromptJumpSettled] = useState(0);
+  const [olderFetchSettledTick, setOlderFetchSettledTick] = useState(0);
   const revealedRequestRef = useRef<number | null>(null);
+  // Tracks ONLY attention-bearing scroll requests (exact reply / permission locate).
+  // Plain topic jumps (without attention) preserve original semantics across blur/deactivation.
+  const ownedAttentionRequestIdRef = useRef<number | null>(null);
+  const ownershipEpochRef = useRef(0);
+  const terminatedRequestIdsRef = useRef<Set<number>>(new Set());
+  const activeSettleRef = useRef<ActiveRevealSettle | null>(null);
+  const mountWatchdogRef = useRef<{ requestId: number; cancel: () => void } | null>(null);
+  const overallDeadlineRef = useRef<{
+    requestId: number;
+    token: number;
+    cancel: () => void;
+  } | null>(null);
+  const wasAttentionActiveRef = useRef(attentionActive);
+  const isMountedRef = useRef(false);
+  const onReplyAttentionRevealedRef = useRef(onReplyAttentionRevealed);
+  onReplyAttentionRevealedRef.current = onReplyAttentionRevealed;
+  const onScrollCancelledOrFailedRef = useRef(onScrollCancelledOrFailed);
+  onScrollCancelledOrFailedRef.current = onScrollCancelledOrFailed;
+
+  const terminateAttentionRequestOnce = useCallback(
+    (requestId: number, acknowledgeInStore = true) => {
+      if (!recordTerminatedRequestId(terminatedRequestIdsRef.current, requestId)) return;
+      if (overallDeadlineRef.current?.requestId === requestId) {
+        overallDeadlineRef.current.cancel();
+        overallDeadlineRef.current = null;
+      }
+      if (activeSettleRef.current?.requestId === requestId) {
+        activeSettleRef.current.abortOnly();
+        activeSettleRef.current = null;
+      }
+      if (mountWatchdogRef.current?.requestId === requestId) {
+        mountWatchdogRef.current.cancel();
+        mountWatchdogRef.current = null;
+      }
+      if (ownedAttentionRequestIdRef.current === requestId) {
+        ownedAttentionRequestIdRef.current = null;
+      }
+      if (acknowledgeInStore) {
+        useTopicStreamViewStore.getState().acknowledgeScrollToTopic(agentKey, requestId);
+      }
+      onScrollCancelledOrFailedRef.current?.(requestId);
+    },
+    [agentKey],
+  );
+
+  const armOverallDeadline = useCallback(
+    (requestId: number) => {
+      if (overallDeadlineRef.current?.requestId === requestId) return;
+      overallDeadlineRef.current?.cancel();
+      overallDeadlineRef.current = null;
+      const token = ++ownershipEpochRef.current;
+      let cancelled = false;
+      const timerId = setTimeout(() => {
+        if (
+          cancelled ||
+          !isMountedRef.current ||
+          overallDeadlineRef.current?.requestId !== requestId ||
+          overallDeadlineRef.current?.token !== token ||
+          ownedAttentionRequestIdRef.current !== requestId
+        ) {
+          return;
+        }
+        const currentStoreReqId =
+          useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey]?.requestId;
+        if (currentStoreReqId !== undefined && currentStoreReqId !== requestId) {
+          overallDeadlineRef.current = null;
+          return;
+        }
+        overallDeadlineRef.current = null;
+        terminateAttentionRequestOnce(requestId, true);
+      }, ATTENTION_JUMP_OVERALL_DEADLINE_MS);
+      overallDeadlineRef.current = {
+        requestId,
+        token,
+        cancel: () => {
+          cancelled = true;
+          clearTimeout(timerId);
+        },
+      };
+    },
+    [agentKey, terminateAttentionRequestOnce],
+  );
+
+  const requestOlderPage = useCallback(
+    (attemptKey: string) => {
+      const nextAttempt = (historyFetchAttemptsRef.current.get(attemptKey) ?? 0) + 1;
+      historyFetchAttemptsRef.current.set(attemptKey, nextAttempt);
+      const run = async () => {
+        try {
+          const loaded = await loadOlder();
+          if (!loaded) {
+            historyFetchAttemptsRef.current.set(attemptKey, MAX_JUMP_HISTORY_FETCHES);
+          }
+        } catch {
+          historyFetchAttemptsRef.current.set(attemptKey, MAX_JUMP_HISTORY_FETCHES);
+        } finally {
+          if (isMountedRef.current) {
+            setOlderFetchSettledTick((value) => value + 1);
+          }
+        }
+      };
+      void run();
+    },
+    [loadOlder],
+  );
+
+  const markAttentionLanded = useCallback(
+    (
+      topic: TopicUnit,
+      attention: TopicAttentionTarget,
+      requestId: number,
+      highlight: boolean,
+      resolvedReplyId?: string,
+    ) => {
+      if (!recordTerminatedRequestId(terminatedRequestIdsRef.current, requestId)) return;
+      if (overallDeadlineRef.current?.requestId === requestId) {
+        overallDeadlineRef.current.cancel();
+        overallDeadlineRef.current = null;
+      }
+      if (activeSettleRef.current?.requestId === requestId) {
+        activeSettleRef.current = null;
+      }
+      if (mountWatchdogRef.current?.requestId === requestId) {
+        mountWatchdogRef.current.cancel();
+        mountWatchdogRef.current = null;
+      }
+      if (ownedAttentionRequestIdRef.current === requestId) {
+        ownedAttentionRequestIdRef.current = null;
+      }
+      if (highlight) {
+        setHighlightedTopicKey(topic.topicKey);
+      }
+      useTopicStreamViewStore.getState().acknowledgeScrollToTopic(agentKey, requestId);
+      onReplyAttentionRevealedRef.current?.(topic, attention, requestId, resolvedReplyId);
+    },
+    [agentKey, setHighlightedTopicKey],
+  );
+
+  // Cancel any in-flight attention request when losing active/focus/foreground state (including
+  // Android AppState "blur"), without disturbing plain topic jumps.
+  useEffect(() => {
+    const wasActive = wasAttentionActiveRef.current;
+    wasAttentionActiveRef.current = attentionActive;
+    if (wasActive && !attentionActive) {
+      const ownedId = ownedAttentionRequestIdRef.current;
+      overallDeadlineRef.current?.cancel();
+      overallDeadlineRef.current = null;
+      activeSettleRef.current?.abortOnly();
+      activeSettleRef.current = null;
+      mountWatchdogRef.current?.cancel();
+      mountWatchdogRef.current = null;
+      if (ownedId !== null) {
+        terminateAttentionRequestOnce(ownedId, true);
+      }
+    }
+  }, [attentionActive, terminateAttentionRequestOnce]);
+
+  useEffect(() => {
+    return subscribeAppActiveFocus((focused) => {
+      if (focused) return;
+      const ownedId = ownedAttentionRequestIdRef.current;
+      if (ownedId !== null) {
+        terminateAttentionRequestOnce(ownedId, true);
+      }
+    });
+  }, [terminateAttentionRequestOnce]);
+
+  // Cancel superseded attention request watchers/highlights when a newer requestId replaces it.
+  const currentPendingRequestId = pendingScroll?.requestId ?? null;
+  useEffect(() => {
+    const ownedId = ownedAttentionRequestIdRef.current;
+    if (ownedId !== null && ownedId !== currentPendingRequestId) {
+      terminateAttentionRequestOnce(ownedId, false);
+    }
+    if (
+      overallDeadlineRef.current &&
+      overallDeadlineRef.current.requestId !== currentPendingRequestId
+    ) {
+      overallDeadlineRef.current.cancel();
+      overallDeadlineRef.current = null;
+    }
+  }, [currentPendingRequestId, terminateAttentionRequestOnce]);
+
+  // Clean up owned attention requests on genuine unmount (StrictMode-safe).
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      ownershipEpochRef.current += 1;
+      overallDeadlineRef.current?.cancel();
+      overallDeadlineRef.current = null;
+      activeSettleRef.current?.abortOnly();
+      activeSettleRef.current = null;
+      mountWatchdogRef.current?.cancel();
+      mountWatchdogRef.current = null;
+      const ownedId = ownedAttentionRequestIdRef.current;
+      const unmountEpoch = ownershipEpochRef.current;
+      if (ownedId !== null) {
+        queueMicrotask(() => {
+          if (isMountedRef.current || ownershipEpochRef.current !== unmountEpoch) return;
+          terminateAttentionRequestOnce(ownedId, true);
+        });
+      }
+    };
+  }, [terminateAttentionRequestOnce]);
 
   // Timeline to topic jump consumption: only acknowledge once the target card is mounted & measured,
   // or after initial history sync finishes AND older history is genuinely exhausted.
@@ -615,104 +2604,119 @@ function useTopicStreamScrollTargets(input: {
     topics,
   ]);
 
-  // Direct topic scroll consumption (from Todo jump, Notification deep-link, Return-to-topic):
-  // matches across topicKey / taskId / rootMessageId, waits for initial sync & layout, and never
-  // discards the jump while older history still exists.
+  // Direct topic scroll consumption:
+  // - Attention jumps (exact reply / permission locate): require active focus, settle into real
+  //   viewport with exact row visible before confirming, and clean up once by requestId on cancel/fail.
+  // - Plain topic jumps (no attention): preserve original semantics across focus changes.
   useEffect(() => {
     if (
-      !active ||
       !pendingScroll ||
       !canHandleTopicScroll(workspaceId, pendingScroll.workspaceId) ||
       !canHandleTopicTab(tabId, pendingScroll.tabId)
-    )
+    ) {
       return;
+    }
+    const isAttentionJump = Boolean(pendingScroll.attention);
+    if (isAttentionJump ? !attentionActive : !active) return;
+    if (isAttentionJump) {
+      if (terminatedRequestIdsRef.current.has(pendingScroll.requestId)) return;
+      ownedAttentionRequestIdRef.current = pendingScroll.requestId;
+      armOverallDeadline(pendingScroll.requestId);
+    }
     const matchedTopic = matchScrollTopic(topics, pendingScroll);
     const requestState = getScrollRequestState(pendingScroll, matchedTopic, attentionState);
     if (
       shouldDeferTopicJump(requestState, matchedTopic, () => {
-        acknowledgeScroll(agentKey, pendingScroll.requestId);
+        if (isAttentionJump) {
+          terminateAttentionRequestOnce(pendingScroll.requestId, true);
+        } else {
+          acknowledgeScroll(agentKey, pendingScroll.requestId);
+        }
         onMissingRequest();
       })
     )
       return;
     if (matchedTopic) {
-      if (detailTopicKey !== matchedTopic.topicKey) {
-        openDetail(matchedTopic.topicKey);
-        return;
-      }
-      const layout = cardLayoutsRef.current.get(matchedTopic.topicKey);
-      const scroll = scrollViewRef.current;
-      if (!layout || !scroll) return;
-      if (pendingScroll.highlight) {
-        setHighlightedTopicKey(matchedTopic.topicKey);
-      }
-      if (pendingScroll.attention) {
-        const key = topicAttentionKey(matchedTopic.topicKey, pendingScroll.attention);
-        const row = attentionRowsRef.current.get(key);
-        const viewport = viewportRef.current;
-        if (row && viewport) {
-          return revealMeasuredAttention({
-            viewport,
-            row,
-            scroll,
-            viewportBoundsRef,
-            isCurrent: () =>
-              attentionRowsRef.current.get(key) === row &&
-              useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey]
-                ?.requestId === pendingScroll.requestId,
-            onReveal: () => acknowledgeScroll(agentKey, pendingScroll.requestId),
-          });
-        }
-        revealTopicTarget(matchedTopic, pendingScroll.attention, revealReply);
-        if (revealedRequestRef.current === pendingScroll.requestId) return;
-        revealedRequestRef.current = pendingScroll.requestId;
-        scroll.scrollTo({ y: Math.max(0, layout.y - 12), animated: true });
-        // Only the exact row acknowledges the request.
-        return;
-      }
-      scroll.scrollTo({ y: Math.max(0, layout.y - 12), animated: true });
-      acknowledgeScroll(agentKey, pendingScroll.requestId);
+      revealMatchedTopicScrollTarget({
+        serverId,
+        agentKey,
+        pendingScroll,
+        matchedTopic,
+        controlTopics,
+        detailTopicKey,
+        openDetail,
+        isTimelineSynced,
+        hasOlder,
+        isLoadingOlder,
+        entriesLoading,
+        requestOlderPage,
+        historyFetchAttemptsRef,
+        cardLayoutsRef,
+        scrollViewRef,
+        setHighlightedTopicKey,
+        attentionRowsRef,
+        viewportRef,
+        viewportBoundsRef,
+        viewportContentHeightRef,
+        nativeScrollSignals,
+        revealReply,
+        revealedRequestRef,
+        activeSettleRef,
+        mountWatchdogRef,
+        acknowledgeScroll,
+        markAttentionLanded,
+        terminateAttentionRequest: (reqId) => terminateAttentionRequestOnce(reqId, true),
+      });
       return;
     }
 
-    if (!isTimelineSynced) return;
-
-    const attemptKey = `scroll:${pendingScroll.requestId}`;
-    const attempts = historyFetchAttemptsRef.current.get(attemptKey) ?? 0;
-    if (hasOlder) {
-      if (canFetchOlderForJump(isLoadingOlder, attempts)) {
-        historyFetchAttemptsRef.current.set(attemptKey, attempts + 1);
-        void loadOlder();
-      }
-      return;
-    }
-
-    if (canFinishUnmatchedJump(isLoadingOlder, requestState)) {
-      acknowledgeScroll(agentKey, pendingScroll.requestId);
-    }
+    resolveUnmatchedTopicScrollTarget({
+      agentKey,
+      requestId: pendingScroll.requestId,
+      isAttentionJump,
+      isTimelineSynced,
+      hasOlder,
+      isLoadingOlder,
+      entriesLoading,
+      requestState,
+      historyFetchAttemptsRef,
+      requestOlderPage,
+      terminateAttentionRequest: (reqId) => terminateAttentionRequestOnce(reqId, true),
+      acknowledgeScroll,
+    });
   }, [
     acknowledgeScroll,
     active,
     agentKey,
+    armOverallDeadline,
+    attentionActive,
     attentionLayoutVersion,
     attentionRowsRef,
     attentionState,
     cardLayoutsRef,
+    controlTopics,
     detailTopicKey,
+    entriesLoading,
     hasOlder,
     isLoadingOlder,
     isTimelineSynced,
     layoutVersion,
-    loadOlder,
+    markAttentionLanded,
+    nativeScrollSignals,
+    olderFetchSettledTick,
     onMissingRequest,
     openDetail,
     pendingScroll,
+    requestOlderPage,
     revealReply,
     scrollViewRef,
+    serverId,
     setHighlightedTopicKey,
     tabId,
+    terminateAttentionRequestOnce,
     topics,
     viewportBoundsRef,
+    viewportContentHeightRef,
     viewportRef,
     workspaceId,
   ]);
@@ -727,6 +2731,85 @@ function createNoopStreamViewportHandle(
     prepareForViewportChange: () => undefined,
     holdRow: onHoldRow,
   };
+}
+
+function useNativeScrollSignals(): NativeScrollSignals {
+  const ref = useRef<NativeScrollSignals | null>(null);
+  ref.current ??= {
+    onProgress: new Set(),
+    onUserDrag: new Set(),
+    onMomentumEnd: new Set(),
+  };
+  return ref.current;
+}
+
+function TopicDetailHeader({
+  canArchiveDetail,
+  detailArchived,
+  onClose,
+  onArchive,
+}: {
+  canArchiveDetail: boolean;
+  detailArchived: boolean;
+  onClose: () => void;
+  onArchive: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <View style={styles.detailHeader}>
+      <Button
+        variant="ghost"
+        size="sm"
+        style={styles.detailButton}
+        onPress={onClose}
+        testID="topic-detail-back"
+      >
+        ‹ {t("topicWorkbench.topicStream.modeTopics")}
+      </Button>
+      {canArchiveDetail ? (
+        <Button
+          variant="secondary"
+          size="sm"
+          style={styles.detailButton}
+          onPress={onArchive}
+          testID={detailArchived ? "topic-detail-restore" : "topic-detail-archive"}
+        >
+          {t(
+            detailArchived
+              ? "topicWorkbench.topicStream.overview.restore"
+              : "topicWorkbench.topicStream.overview.archive",
+          )}
+        </Button>
+      ) : null}
+    </View>
+  );
+}
+
+function cancelPendingDetailTopicScroll(input: {
+  agentKey: string;
+  workspaceId: string;
+  tabId: string;
+  reportScopeKey: string;
+  detailTopic: TopicUnit | undefined;
+}): void {
+  const { agentKey, workspaceId, tabId, reportScopeKey, detailTopic } = input;
+  if (!detailTopic) return;
+  const store = useTopicStreamViewStore.getState();
+  const pending = store.pendingScrollTopicByAgentKey[agentKey];
+  if (
+    pending &&
+    canHandleTopicScroll(workspaceId, pending.workspaceId) &&
+    (!pending.tabId || pending.tabId === tabId) &&
+    topicMatchesScrollTarget(detailTopic, pending)
+  ) {
+    store.acknowledgeScrollToTopic(agentKey, pending.requestId);
+    cancelPendingTopicReportHighlight(reportScopeKey, pending.requestId);
+  }
+  const reply = store.activeReplyTopicByAgentKey[agentKey];
+  if (reply && topicMatchesScrollTarget(detailTopic, reply)) {
+    // The compact composer keeps its scoped draft, but the overview sends to Main.
+    store.setActiveReplyTopic(agentKey, null);
+  }
 }
 
 export const TopicStreamList = memo(function TopicStreamList({
@@ -753,6 +2836,7 @@ export const TopicStreamList = memo(function TopicStreamList({
   const online = useHostRuntimeIsConnected(serverId);
   const imageReader = useMessageImageReader(client, serverId, workspaceId);
   const appVisible = useAppVisible();
+  const appActivelyFocused = useAppActivelyFocused();
   const paneActive = useRetainedPanelActive();
   const { tabId } = usePaneContext();
   const topOverlayInset = useStreamTopOverlayInset();
@@ -1100,17 +3184,41 @@ export const TopicStreamList = memo(function TopicStreamList({
     );
   }
 
-  const handleScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const { contentOffset, layoutMeasurement } = event.nativeEvent;
-    const height = layoutMeasurement.height;
-    const next: TopicViewportBounds = {
-      scrollY: contentOffset.y,
-      height: height > 0 ? height : viewportBoundsRef.current.height,
-      measured: height > 0 || viewportBoundsRef.current.measured,
-    };
-    viewportBoundsRef.current = next;
-    setViewportBounds(next);
+  const nativeScrollSignals = useNativeScrollSignals();
+  const viewportContentHeightRef = useRef(0);
+
+  const handleScroll = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const { contentOffset, layoutMeasurement, contentSize } = event.nativeEvent;
+      if (contentSize && contentSize.height > 0) {
+        viewportContentHeightRef.current = contentSize.height;
+      }
+      const height = layoutMeasurement.height;
+      const next: TopicViewportBounds = {
+        scrollY: contentOffset.y,
+        height: height > 0 ? height : viewportBoundsRef.current.height,
+        measured: height > 0 || viewportBoundsRef.current.measured,
+      };
+      viewportBoundsRef.current = next;
+      setViewportBounds(next);
+      for (const listener of nativeScrollSignals.onProgress) listener();
+    },
+    [nativeScrollSignals],
+  );
+
+  const handleContentSizeChange = useCallback((_width: number, height: number) => {
+    if (height > 0) {
+      viewportContentHeightRef.current = height;
+    }
   }, []);
+
+  const handleScrollBeginDrag = useCallback(() => {
+    for (const listener of nativeScrollSignals.onUserDrag) listener();
+  }, [nativeScrollSignals]);
+
+  const handleMomentumScrollEnd = useCallback(() => {
+    for (const listener of nativeScrollSignals.onMomentumEnd) listener();
+  }, [nativeScrollSignals]);
 
   const handleViewportLayout = useCallback((event: LayoutChangeEvent) => {
     const height = event.nativeEvent.layout.height;
@@ -1149,7 +3257,38 @@ export const TopicStreamList = memo(function TopicStreamList({
     }
   }, []);
 
+  const {
+    scopeKey: reportScopeKey,
+    subagentReports,
+    handleTopicScrollLanded,
+    handleTopicScrollCancelledOrFailed,
+    onVisibleReportReplyIds,
+  } = useTopicSubagentReportsSection({
+    serverId,
+    workspaceId,
+    mainAgentId,
+    workspaceHasTopic,
+    isPaneFocused,
+    agentKey,
+    tabId,
+    detailTopic,
+    attentionLayoutVersion,
+    attentionRowsRef,
+    scrollViewRef,
+    items: combinedItems,
+    threadEntries,
+    topics: projection.topics,
+    requestScrollToTopic,
+  });
+
+  const subagentReportIdLookupKey = serializeSubagentReportIdLookup(subagentReports.reports);
+  const subagentReportIdLookup = useMemo(
+    () => parseSubagentReportIdLookup(subagentReportIdLookupKey),
+    [subagentReportIdLookupKey],
+  );
+
   const isPaneActive = paneActive && isPaneFocused && appVisible;
+  const isAttentionJumpActive = paneActive && isPaneFocused && appActivelyFocused;
   const attentionState = useTopicAttentionState({
     pendingAttention,
     control: controlObservation,
@@ -1165,12 +3304,15 @@ export const TopicStreamList = memo(function TopicStreamList({
     mainAgentId,
     agentKey,
     active: isPaneActive,
+    attentionActive: isAttentionJumpActive,
     topics: projection.topics,
+    controlTopics,
     detailTopicKey: detailCanonicalKey(detailTopic),
     openDetail,
     isTimelineSynced,
     hasOlder,
     isLoadingOlder,
+    entriesLoading,
     loadOlder,
     cardLayoutsRef,
     layoutVersion,
@@ -1179,10 +3321,14 @@ export const TopicStreamList = memo(function TopicStreamList({
     revealReply,
     viewportRef: attentionViewportRef,
     viewportBoundsRef,
+    viewportContentHeightRef,
+    nativeScrollSignals,
     scrollViewRef,
     setHighlightedTopicKey,
     attentionState,
     onMissingRequest: notifyMissingRequest,
+    onReplyAttentionRevealed: handleTopicScrollLanded,
+    onScrollCancelledOrFailed: handleTopicScrollCancelledOrFailed,
   });
 
   const handleAutoMarkRead = useCallback(
@@ -1286,7 +3432,7 @@ export const TopicStreamList = memo(function TopicStreamList({
       submitLocks.current.add(topic.topicKey);
       setReplyingTopics(new Set(submitLocks.current));
       try {
-        return await submitActiveTopicReply({
+        const sent = await submitActiveTopicReply({
           queryClient,
           serverId,
           workspaceId,
@@ -1308,6 +3454,7 @@ export const TopicStreamList = memo(function TopicStreamList({
           supportsForgeAttachments,
           disconnectedMessage: t("workspace.terminal.hostDisconnected"),
         });
+        return sent;
       } catch (err) {
         onErrorToast?.(err instanceof Error ? err.message : String(err));
         return false;
@@ -1623,24 +3770,15 @@ export const TopicStreamList = memo(function TopicStreamList({
     [agentKey, handleJumpToRedirectTarget, openDetail, requestScrollToTopic, tabId, workspaceId],
   );
   const handleCloseDetail = useCallback(() => {
-    const store = useTopicStreamViewStore.getState();
-    const pending = store.pendingScrollTopicByAgentKey[agentKey];
-    if (
-      pending &&
-      detailTopic &&
-      canHandleTopicScroll(workspaceId, pending.workspaceId) &&
-      (!pending.tabId || pending.tabId === tabId) &&
-      topicMatchesScrollTarget(detailTopic, pending)
-    ) {
-      store.acknowledgeScrollToTopic(agentKey, pending.requestId);
-    }
-    const reply = store.activeReplyTopicByAgentKey[agentKey];
-    if (reply && detailTopic && topicMatchesScrollTarget(detailTopic, reply)) {
-      // The compact composer keeps its scoped draft, but the overview sends to Main.
-      store.setActiveReplyTopic(agentKey, null);
-    }
+    cancelPendingDetailTopicScroll({
+      agentKey,
+      workspaceId,
+      tabId,
+      reportScopeKey,
+      detailTopic,
+    });
     openDetail(undefined);
-  }, [agentKey, detailTopic, openDetail, tabId, workspaceId]);
+  }, [agentKey, detailTopic, openDetail, reportScopeKey, tabId, workspaceId]);
   const handleArchiveDetail = useCallback(() => {
     if (toggleDetailArchive()) handleCloseDetail();
   }, [handleCloseDetail, toggleDetailArchive]);
@@ -1701,6 +3839,7 @@ export const TopicStreamList = memo(function TopicStreamList({
             serverId={serverId}
             workspaceId={workspaceId}
             workspaceHasTopic={workspaceHasTopic}
+            subagentReportIdLookup={subagentReportIdLookup}
             topic={detailTopic}
             localTopicKey={detailUiKey}
             mainAgentId={mainAgentId}
@@ -1718,6 +3857,7 @@ export const TopicStreamList = memo(function TopicStreamList({
             streamingConclusionId={streamingConclusionId}
             isFlushingInbox={flushingTopicKey === detailTopic.topicKey}
             onOpenTimeline={timelineJumpStore ? handleOpenTimeline : undefined}
+            onVisibleReportReplyIds={onVisibleReportReplyIds}
             onJumpToPeerTopic={handleJumpToPeerTopic}
             onJumpToTopic={handleJumpToRedirectTarget}
             readEpoch={projection.watermark.epoch}
@@ -1739,7 +3879,12 @@ export const TopicStreamList = memo(function TopicStreamList({
   );
   return (
     <View
-      style={[styles.root, inlineUnistylesStyle({ paddingTop: topOverlayInset })]}
+      style={[
+        styles.root,
+        inlineUnistylesStyle({
+          paddingTop: topOverlayInset,
+        }),
+      ]}
       testID="topic-stream-list"
     >
       <TopicOverview
@@ -1771,63 +3916,50 @@ export const TopicStreamList = memo(function TopicStreamList({
       />
       {detailTopic ? (
         <>
-          <View style={styles.detailHeader}>
-            <Button
-              variant="ghost"
-              size="sm"
-              style={styles.detailButton}
-              onPress={handleCloseDetail}
-              testID="topic-detail-back"
-            >
-              ‹ {t("topicWorkbench.topicStream.modeTopics")}
-            </Button>
-            {canArchiveDetail ? (
-              <Button
-                variant="secondary"
-                size="sm"
-                style={styles.detailButton}
-                onPress={handleArchiveDetail}
-                testID={detailArchived ? "topic-detail-restore" : "topic-detail-archive"}
-              >
-                {t(
-                  detailArchived
-                    ? "topicWorkbench.topicStream.overview.restore"
-                    : "topicWorkbench.topicStream.overview.archive",
-                )}
-              </Button>
-            ) : null}
-          </View>
+          <TopicDetailHeader
+            canArchiveDetail={canArchiveDetail}
+            detailArchived={detailArchived}
+            onClose={handleCloseDetail}
+            onArchive={handleArchiveDetail}
+          />
           <View
             ref={attentionViewportRef}
             collapsable={false}
             style={styles.scroll}
             onLayout={handleViewportLayout}
           >
-            <ScrollView
-              key={detailUiKey}
-              ref={scrollViewRef}
-              style={styles.scroll}
-              contentContainerStyle={[
-                styles.contentContainer,
-                bottomClearance > 0 &&
-                  inlineUnistylesStyle({ paddingBottom: bottomClearance + 24 }),
-              ]}
-              keyboardShouldPersistTaps="handled"
-              onScroll={handleScroll}
-              scrollEventThrottle={120}
-              testID="topic-detail"
-            >
-              <TopicPendingAttentionList
-                items={pendingAttention.filter(({ topic }) => topic === detailTopic)}
-                agentKey={agentKey}
-                workspaceId={workspaceId}
-              />
-              {card}
-              {originalPermissions}
-            </ScrollView>
+            <HighlightedSubagentReportContext.Provider value={subagentReports.highlightedTarget}>
+              <ScrollView
+                key={detailUiKey}
+                ref={scrollViewRef}
+                style={styles.scroll}
+                contentContainerStyle={[
+                  styles.contentContainer,
+                  bottomClearance > 0 &&
+                    inlineUnistylesStyle({ paddingBottom: bottomClearance + 24 }),
+                ]}
+                keyboardShouldPersistTaps="handled"
+                onScroll={handleScroll}
+                onContentSizeChange={handleContentSizeChange}
+                onScrollBeginDrag={handleScrollBeginDrag}
+                onTouchStart={isNative ? handleScrollBeginDrag : undefined}
+                onMomentumScrollEnd={handleMomentumScrollEnd}
+                scrollEventThrottle={16}
+                testID="topic-detail"
+              >
+                <TopicPendingAttentionList
+                  items={pendingAttention.filter(({ topic }) => topic === detailTopic)}
+                  agentKey={agentKey}
+                  workspaceId={workspaceId}
+                />
+                {card}
+                {originalPermissions}
+              </ScrollView>
+            </HighlightedSubagentReportContext.Provider>
           </View>
         </>
       ) : null}
+      {renderTopicSubagentReportOverlay(subagentReports)}
     </View>
   );
 });

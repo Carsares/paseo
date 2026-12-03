@@ -25,6 +25,10 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ChatResultVisibilityMenuItems } from "@/agent-stream/result-visibility/control";
+import {
+  SubagentReportsMenuItem,
+  type SubagentReportsScopeRef,
+} from "@/agent-stream/subagent-reports";
 import { TopicControlSurface } from "@/agent-stream/topic-card/topic-control-surface";
 import { WorkspaceAutopilotDefaultMenuItem } from "@/panels/main-control-autopilot";
 import { WorkspaceTodosView } from "@/todos/workspace-todos-view";
@@ -104,6 +108,7 @@ export interface WorkspaceHeaderWorkspaceActions {
   onOpenSetupTab: () => void;
   onUpgradeToTopic?: () => void;
   onOpenAuthorizations?: () => void;
+  reportDirectoryScope?: SubagentReportsScopeRef | null;
   todos?: {
     serverId: string;
     workspaceId: string;
@@ -337,6 +342,7 @@ function WorkspaceHeaderMenuDesktopContent({
           )}
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" width={220} pages={pages} testID="workspace-header-menu">
+          <SubagentReportsMenuItem scope={props.reportDirectoryScope ?? null} />
           {todos.item}
           {props.onOpenAuthorizations ? (
             <DropdownMenuItem
@@ -472,6 +478,7 @@ export function WorkspaceHeaderMenuMobile({
           pages={pages}
           sheetTitle={t("workspace.header.actions.workspaceActions")}
         >
+          <SubagentReportsMenuItem scope={workspaceActions.reportDirectoryScope ?? null} />
           {todos.item}
           {workspaceActions.onOpenAuthorizations ? (
             <DropdownMenuItem

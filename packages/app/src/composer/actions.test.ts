@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AgentAttachment, ForgeSearchItem } from "@getpaseo/protocol/messages";
+import {
+  buildPendingReportReplyKey,
+  buildSubagentReportScopeKey,
+  useSubagentReportsStore,
+} from "@/agent-stream/subagent-reports/store";
+import { createQuoteAttachment } from "@/attachments/quote";
 import type {
   AttachmentMetadata,
   ComposerAttachment,
@@ -24,6 +30,7 @@ import {
   editQueuedComposerMessage,
   findForgeItemByOption,
   isAttachmentSelectedForForgeItem,
+  matchesUncertainQueuedReportReply,
   openComposerAttachment,
   pickAndPersistImages,
   queueComposerMessage,
@@ -856,6 +863,260 @@ describe("dispatchComposerAgentMessage", () => {
       },
     ]);
   });
+
+  it("persists trusted report reply intent with independent attemptId BEFORE sendAgentMessage, requires exact receipt echo to resolve, respects old Host semantics, and blocks wire send on storage failure", async () => {
+    useSubagentReportsStore.getState().resetAll();
+    await useSubagentReportsStore.getState().waitForPersistence();
+
+    const scope = { serverId: "srv-p12", workspaceId: "ws-p12", mainAgentId: "main-p12" };
+    const scopeKey = buildSubagentReportScopeKey(scope);
+    const reportId = 'report:["srv-remote","sub-1","corr-p12"]';
+    const quote = createQuoteAttachment({
+      id: "q-p12",
+      text: "Approve release?",
+      reportId,
+    });
+
+    // 1. Live accepted send: pending intent (including independent attemptId) is durably persisted + marked in-flight BEFORE sendAgentMessage runs.
+    let pendingSeenBeforeWire: unknown;
+    let inFlightSeenBeforeWire: number | undefined;
+    let observedAttemptId: string | undefined;
+    const sendAccepted = vi.fn<ComposerSendClient["sendAgentMessage"]>(
+      async (_agentId, _text, options) => {
+        observedAttemptId = options.reportReplyAttemptId;
+        const state = useSubagentReportsStore.getState();
+        pendingSeenBeforeWire = state.pendingReportRepliesByScope[scopeKey];
+        inFlightSeenBeforeWire =
+          state.inFlightReportReplies[
+            buildPendingReportReplyKey(scopeKey, {
+              targetAgentId: "main-p12",
+              clientMessageId: "cmsg-ok",
+              reportId,
+              attemptId: options.reportReplyAttemptId!,
+            })
+          ];
+        return {
+          reportReplyId: options.reportReplyId,
+          reportReplyAttemptId: options.reportReplyAttemptId,
+        };
+      },
+    );
+
+    await dispatchComposerAgentMessage({
+      client: {
+        sendAgentMessage: sendAccepted,
+        supportsAgentReportReplyReceipt: () => true,
+        uploadFile: vi.fn(),
+      },
+      agentId: "main-p12",
+      text: "Approved",
+      attachments: [quote],
+      clientMessageId: "cmsg-ok",
+      reportResolutionScope: scope,
+      encodeImages: async () => [],
+      submission: createFakeStream(),
+    });
+
+    expect(observedAttemptId).toBeTruthy();
+    expect(pendingSeenBeforeWire).toEqual([
+      {
+        ...scope,
+        targetAgentId: "main-p12",
+        clientMessageId: "cmsg-ok",
+        reportId,
+        attemptId: observedAttemptId,
+      },
+    ]);
+    expect(inFlightSeenBeforeWire).toBe(1);
+    expect(sendAccepted).toHaveBeenCalledWith(
+      "main-p12",
+      expect.any(String),
+      expect.objectContaining({
+        messageId: "cmsg-ok",
+        reportReplyId: reportId,
+        reportReplyAttemptId: observedAttemptId,
+      }),
+    );
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[scopeKey]).toEqual({
+      [reportId]: true,
+    });
+    expect(
+      useSubagentReportsStore.getState().pendingReportRepliesByScope[scopeKey],
+    ).toBeUndefined();
+    expect(useSubagentReportsStore.getState().inFlightReportReplies).toEqual({});
+
+    // 2. Unconfirmed / mismatched receipt echo MUST NOT clear warning (and clears unconfirmed live attempt).
+    const reportUnconfirmed = "report:corr-unconfirmed";
+    const quoteUnconfirmed = createQuoteAttachment({
+      id: "q-unconfirmed",
+      text: "Confirm unconfirmed?",
+      reportId: reportUnconfirmed,
+    });
+    const sendMismatch = vi.fn<ComposerSendClient["sendAgentMessage"]>(
+      async (_agentId, _text, options) => ({
+        reportReplyId: options.reportReplyId,
+        reportReplyAttemptId: "wrong-attempt-id",
+      }),
+    );
+    await dispatchComposerAgentMessage({
+      client: {
+        sendAgentMessage: sendMismatch,
+        supportsAgentReportReplyReceipt: () => true,
+        uploadFile: vi.fn(),
+      },
+      agentId: "main-p12",
+      text: "Approved?",
+      attachments: [quoteUnconfirmed],
+      clientMessageId: "cmsg-mismatch",
+      reportResolutionScope: scope,
+      encodeImages: async () => [],
+      submission: createFakeStream(),
+    });
+    expect(
+      useSubagentReportsStore.getState().resolvedReportIdsByScope[scopeKey]?.[reportUnconfirmed],
+    ).toBeUndefined();
+    expect(
+      useSubagentReportsStore.getState().pendingReportRepliesByScope[scopeKey],
+    ).toBeUndefined();
+
+    // 3. Old Host (supportsAgentReportReplyReceipt === false): ordinary send succeeds, does NOT clear warning, does NOT persist pending intent.
+    const sendOldHost = vi.fn<ComposerSendClient["sendAgentMessage"]>().mockResolvedValue({});
+    await dispatchComposerAgentMessage({
+      client: {
+        sendAgentMessage: sendOldHost,
+        supportsAgentReportReplyReceipt: () => false,
+        uploadFile: vi.fn(),
+      },
+      agentId: "main-p12",
+      text: "Approved on old host",
+      attachments: [quoteUnconfirmed],
+      clientMessageId: "cmsg-old-host",
+      reportResolutionScope: scope,
+      encodeImages: async () => [],
+      submission: createFakeStream(),
+    });
+    expect(sendOldHost).toHaveBeenCalledTimes(1);
+    expect(sendOldHost.mock.calls[0]?.[2]).not.toHaveProperty("reportReplyId");
+    expect(sendOldHost.mock.calls[0]?.[2]).not.toHaveProperty("reportReplyAttemptId");
+    expect(
+      useSubagentReportsStore.getState().resolvedReportIdsByScope[scopeKey]?.[reportUnconfirmed],
+    ).toBeUndefined();
+    expect(
+      useSubagentReportsStore.getState().pendingReportRepliesByScope[scopeKey],
+    ).toBeUndefined();
+
+    // 4. P1 #4: storage write failure blocks sendAgentMessage (0 calls) and propagates error.
+    const sendBlockedByStorage = vi.fn<ComposerSendClient["sendAgentMessage"]>();
+    const persistSpy = vi
+      .spyOn(useSubagentReportsStore.getState(), "persistPendingReportReply")
+      .mockRejectedValueOnce(new Error("Storage write failed"));
+    const blockedSubmission = createFakeStream();
+    await expect(
+      dispatchComposerAgentMessage({
+        client: {
+          sendAgentMessage: sendBlockedByStorage,
+          supportsAgentReportReplyReceipt: () => true,
+          uploadFile: vi.fn(),
+        },
+        agentId: "main-p12",
+        text: "Proceed",
+        attachments: [quoteUnconfirmed],
+        clientMessageId: "cmsg-storage-fail",
+        reportResolutionScope: scope,
+        encodeImages: async () => [],
+        submission: blockedSubmission,
+      }),
+    ).rejects.toThrow("Storage write failed");
+    persistSpy.mockRestore();
+    expect(sendBlockedByStorage).not.toHaveBeenCalled();
+    expect(
+      useSubagentReportsStore.getState().resolvedReportIdsByScope[scopeKey]?.[reportUnconfirmed],
+    ).toBeUndefined();
+    expect(
+      useSubagentReportsStore.getState().pendingReportRepliesByScope[scopeKey],
+    ).toBeUndefined();
+
+    // 5. Lost / failed send: retains pending intent with attemptId for reload recovery, keeps unresolved, clears in-flight.
+    const reportLost = "report:corr-lost";
+    const quoteLost = createQuoteAttachment({
+      id: "q-lost",
+      text: "Approve migration?",
+      reportId: reportLost,
+    });
+    const sendLost = vi
+      .fn<ComposerSendClient["sendAgentMessage"]>()
+      .mockRejectedValueOnce(new Error("WebSocket closed before receipt"));
+
+    await expect(
+      dispatchComposerAgentMessage({
+        client: {
+          sendAgentMessage: sendLost,
+          supportsAgentReportReplyReceipt: () => true,
+          uploadFile: vi.fn(),
+        },
+        agentId: "expert-p12",
+        text: "Proceed",
+        attachments: [quoteLost],
+        clientMessageId: "cmsg-lost",
+        reportResolutionScope: scope,
+        encodeImages: async () => [],
+        submission: createFakeStream(),
+      }),
+    ).rejects.toThrow("WebSocket closed before receipt");
+
+    const lostAttemptId = sendLost.mock.calls[0]?.[2]?.reportReplyAttemptId;
+    expect(lostAttemptId).toBeTruthy();
+    expect(lostAttemptId).not.toBe(observedAttemptId);
+    expect(sendLost).toHaveBeenCalledWith(
+      "expert-p12",
+      expect.any(String),
+      expect.objectContaining({
+        messageId: "cmsg-lost",
+        reportReplyId: reportLost,
+        reportReplyAttemptId: lostAttemptId,
+      }),
+    );
+    expect(
+      useSubagentReportsStore.getState().resolvedReportIdsByScope[scopeKey]?.[reportLost],
+    ).toBeUndefined();
+    expect(useSubagentReportsStore.getState().pendingReportRepliesByScope[scopeKey]).toEqual([
+      {
+        ...scope,
+        targetAgentId: "expert-p12",
+        clientMessageId: "cmsg-lost",
+        reportId: reportLost,
+        attemptId: lostAttemptId,
+      },
+    ]);
+    expect(useSubagentReportsStore.getState().inFlightReportReplies).toEqual({});
+
+    // 6. Untrusted / plain / unbound quote never passes reportReplyId and never persists pending intent.
+    const sendPlain = vi.fn<ComposerSendClient["sendAgentMessage"]>().mockResolvedValue({});
+    await dispatchComposerAgentMessage({
+      client: {
+        sendAgentMessage: sendPlain,
+        supportsAgentReportReplyReceipt: () => true,
+        uploadFile: vi.fn(),
+      },
+      agentId: "main-p12",
+      text: "Regular reply",
+      attachments: [
+        { kind: "quote", id: "q-unbound", text: "Unbound quote", sourceMessageId: "m-1" },
+      ],
+      clientMessageId: "cmsg-plain",
+      reportResolutionScope: scope,
+      encodeImages: async () => [],
+      submission: createFakeStream(),
+    });
+    expect(sendPlain.mock.calls[0]?.[2]).not.toHaveProperty("reportReplyId");
+    expect(sendPlain.mock.calls[0]?.[2]).not.toHaveProperty("reportReplyAttemptId");
+    expect(useSubagentReportsStore.getState().pendingReportRepliesByScope[scopeKey]).toHaveLength(
+      1,
+    );
+
+    useSubagentReportsStore.getState().resetAll();
+    await useSubagentReportsStore.getState().waitForPersistence();
+  });
 });
 
 describe("queueComposerMessage", () => {
@@ -905,6 +1166,31 @@ describe("queueComposerMessage", () => {
 });
 
 describe("editQueuedComposerMessage", () => {
+  it("keeps an unconfirmed report reply and its original IDs queued without restoring a draft", () => {
+    const item: QueuedComposerMessage = {
+      id: "msg-unconfirmed",
+      text: "Approved",
+      attachments: [],
+      reportReplyUncertainty: {
+        serverId: "host",
+        workspaceId: "workspace",
+        mainAgentId: "main",
+        targetAgentId: "main",
+        clientMessageId: "msg-unconfirmed",
+        reportId: "report:approval",
+        attemptId: "original-attempt",
+      },
+    };
+    const queue = createFakeQueue(new Map([["main", [item]]]));
+    const acceptDraft = vi.fn(() => true);
+
+    expect(
+      editQueuedComposerMessage({ agentId: "main", messageId: item.id, queue, acceptDraft }),
+    ).toBe(false);
+    expect(acceptDraft).not.toHaveBeenCalled();
+    expect(queue.read("main")[0]).toBe(item);
+  });
+
   it("restores a queued quote as an attachment even without typed text", () => {
     const queue = createFakeQueue();
     const quote = { kind: "quote", id: "q1", text: "Selected text" } as const;
@@ -979,6 +1265,69 @@ describe("editQueuedComposerMessage", () => {
 });
 
 describe("sendQueuedComposerMessageNow", () => {
+  it.each(["during retry", "after retry fails"])(
+    "lets the original report reply confirmation remove the queue head %s",
+    async (arrival) => {
+      const agentId = "main";
+      const original = {
+        serverId: "host",
+        workspaceId: "workspace",
+        mainAgentId: agentId,
+        targetAgentId: agentId,
+        clientMessageId: "queued-reply",
+        reportId: "report:approval",
+        attemptId: "original",
+      };
+      const retry = { ...original, attemptId: "retry" };
+      const reply = {
+        id: original.clientMessageId,
+        text: "Approved",
+        attachments: [],
+        reportReplyUncertainty: original,
+      };
+      const next = { id: "next", text: "Next message", attachments: [] };
+      const queue = createFakeQueue(new Map([[agentId, [reply, next]]]));
+      const dispatched = Promise.withResolvers<void>();
+      const send = Promise.withResolvers<void>();
+      const result = sendQueuedComposerMessageNow({
+        agentId,
+        messageId: reply.id,
+        queue,
+        reportReplyOutcome: {
+          serverId: original.serverId,
+          client: { getAgentReportReplyOutcome: async () => "absent" },
+        },
+        submitMessage: (_, meta) => {
+          expect(meta.messageId).toBe(reply.id);
+          meta.markReportReplyDispatched(retry);
+          dispatched.resolve();
+          return send.promise;
+        },
+      });
+      await dispatched.promise;
+
+      if (arrival === "after retry fails") {
+        send.reject(new Error("Retry response lost"));
+        await expect(result).resolves.toEqual({
+          status: "failed",
+          errorMessage: "Retry response lost",
+        });
+        expect(queue.read(agentId)[0]?.reportReplyUncertainty).toEqual(retry);
+        expect(matchesUncertainQueuedReportReply(queue.read(agentId)[0]!, retry)).toBe(true);
+      }
+      const remaining = queue
+        .read(agentId)
+        .filter((item) => !matchesUncertainQueuedReportReply(item, original));
+      queue.write((entries) => new Map(entries).set(agentId, remaining));
+      expect(queue.read(agentId)).toEqual([next]);
+      if (arrival === "during retry") {
+        send.reject(new Error("Retry response lost"));
+        await expect(result).resolves.toEqual({ status: "recovered" });
+        expect(queue.read(agentId)).toEqual([next]);
+      }
+    },
+  );
+
   it("keeps the queued topic target, decision generation and transmission ID on manual resend", async () => {
     const queue = createFakeQueue();
     const topicReply = {
@@ -1011,9 +1360,13 @@ describe("sendQueuedComposerMessageNow", () => {
     const input = { agentId: "agent", messageId: queued!.id, queue, submitMessage };
     expect((await sendQueuedComposerMessageNow(input)).status).toBe("failed");
     expect((await sendQueuedComposerMessageNow(input)).status).toBe("submitted");
-    expect(submitMessage.mock.calls).toEqual([
-      [{ text: "Use A", attachments: [], topicReply }],
-      [{ text: "Use A", attachments: [], topicReply }],
+    expect(submitMessage.mock.calls.map(([payload]) => payload)).toEqual([
+      { text: "Use A", attachments: [], topicReply },
+      { text: "Use A", attachments: [], topicReply },
+    ]);
+    expect(submitMessage.mock.calls.map(([, meta]) => meta.messageId)).toEqual([
+      queued!.id,
+      queued!.id,
     ]);
   });
 
@@ -1051,6 +1404,131 @@ describe("sendQueuedComposerMessageNow", () => {
     expect(submitted).toEqual([{ text: "send me", attachments: [review] }]);
   });
 
+  it("freezes originating reportResolutionScope separately from destination agentId and never reconstructs scope for legacy queue entries", async () => {
+    useSubagentReportsStore.getState().resetAll();
+    const reportA = "stream:msg-a";
+    const reportLegacy = "stream:msg-legacy";
+    const mainScope = { serverId: "srv-queue", workspaceId: "ws-queue", mainAgentId: "main-1" };
+    const expertScope = { serverId: "srv-queue", workspaceId: "ws-queue", mainAgentId: "expert-1" };
+    const quoteA = createQuoteAttachment({
+      id: "q-a",
+      text: "Confirm A",
+      reportId: reportA,
+    });
+    const quoteLegacy = createQuoteAttachment({
+      id: "q-legacy",
+      text: "Confirm Legacy",
+      reportId: reportLegacy,
+    });
+
+    const queue = createFakeQueue();
+    const mutableScope = { ...mainScope };
+    const { queued } = queueComposerMessage({
+      agentId: "expert-1",
+      text: "Verify A",
+      attachments: [quoteA],
+      queue,
+      reportResolutionScope: mutableScope,
+    });
+    // Mutating caller scope object later must not mutate the frozen queue entry.
+    mutableScope.mainAgentId = "expert-1";
+    expect(queued?.reportResolutionScope).toEqual(mainScope);
+
+    // Legacy queue entry without frozen reportResolutionScope.
+    const { queued: legacyQueued } = queueComposerMessage({
+      agentId: "expert-1",
+      text: "Legacy verify",
+      attachments: [quoteLegacy],
+      queue,
+    });
+    expect(legacyQueued?.reportResolutionScope).toBeUndefined();
+
+    const sendAgentMessage = vi.fn<ComposerSendClient["sendAgentMessage"]>(
+      async (_agentId, _text, opts) => ({
+        ...(opts.reportReplyId ? { reportReplyId: opts.reportReplyId } : {}),
+        ...(opts.reportReplyAttemptId ? { reportReplyAttemptId: opts.reportReplyAttemptId } : {}),
+      }),
+    );
+    const client: ComposerSendClient = {
+      sendAgentMessage,
+      supportsAgentReportReplyReceipt: () => true,
+      uploadFile: vi.fn(),
+    };
+    const submission: MessageSubmissionWriter = {
+      begin: vi.fn(),
+      accept: vi.fn(),
+      reject: vi.fn<MessageSubmissionWriter["reject"]>(() => "unknown"),
+    };
+
+    const resA = await sendQueuedComposerMessageNow({
+      agentId: "expert-1",
+      messageId: queued!.id,
+      queue,
+      submitMessage: ({ text, attachments, boundReportId, reportResolutionScope }) =>
+        dispatchComposerAgentMessage({
+          client,
+          agentId: "expert-1",
+          text,
+          attachments,
+          boundReportId,
+          reportResolutionScope,
+          encodeImages: async () => [],
+          submission,
+        }),
+    });
+    expect(resA).toEqual({ status: "submitted" });
+    expect(sendAgentMessage).toHaveBeenCalledTimes(1);
+    const [destAgentId, sentText, sentOpts] = sendAgentMessage.mock.calls[0]!;
+    expect(destAgentId).toBe("expert-1");
+    expect(sentText).not.toContain("reportId");
+    expect(sentText).not.toContain(reportA);
+    expect(JSON.stringify(sentOpts)).not.toContain("reportResolutionScope");
+    expect(JSON.stringify(sentOpts)).not.toContain("boundReportId");
+
+    // Resolves ONLY originating Main Control scope, NOT destination expert scope.
+    expect(
+      useSubagentReportsStore.getState().resolvedReportIdsByScope[
+        buildSubagentReportScopeKey(mainScope)
+      ],
+    ).toEqual({ [reportA]: true });
+    expect(
+      useSubagentReportsStore.getState().resolvedReportIdsByScope[
+        buildSubagentReportScopeKey(expertScope)
+      ],
+    ).toBeUndefined();
+
+    // Legacy queue entry sends normally to expert-1 without resolving any scope.
+    const resLegacy = await sendQueuedComposerMessageNow({
+      agentId: "expert-1",
+      messageId: legacyQueued!.id,
+      queue,
+      submitMessage: ({ text, attachments, boundReportId, reportResolutionScope }) =>
+        dispatchComposerAgentMessage({
+          client,
+          agentId: "expert-1",
+          text,
+          attachments,
+          boundReportId,
+          reportResolutionScope,
+          encodeImages: async () => [],
+          submission,
+        }),
+    });
+    expect(resLegacy).toEqual({ status: "submitted" });
+    expect(sendAgentMessage).toHaveBeenCalledTimes(2);
+    expect(
+      useSubagentReportsStore.getState().resolvedReportIdsByScope[
+        buildSubagentReportScopeKey(mainScope)
+      ],
+    ).toEqual({ [reportA]: true });
+    expect(
+      useSubagentReportsStore.getState().resolvedReportIdsByScope[
+        buildSubagentReportScopeKey(expertScope)
+      ],
+    ).toBeUndefined();
+    useSubagentReportsStore.getState().resetAll();
+  });
+
   it("restores the queued entry to the front and surfaces the error message on failure", async () => {
     const queue = createFakeQueue(
       new Map([
@@ -1074,6 +1552,142 @@ describe("sendQueuedComposerMessageNow", () => {
     expect(result).toEqual({ status: "failed", errorMessage: "network down" });
     const state = queue.state.get("agent");
     expect(state?.map((m) => m.id)).toEqual(["msg-1", "msg-2"]);
+  });
+
+  it("P1 #6: marks reportReplyUncertainty ONLY after wire send starts and reuses queue item id as idempotent clientMessageId", async () => {
+    useSubagentReportsStore.getState().resetAll();
+    await useSubagentReportsStore.getState().waitForPersistence();
+    const scope = { serverId: "srv-q6", workspaceId: "ws-q6", mainAgentId: "main-q6" };
+    const reportId = "report:corr-q6";
+    const quote = createQuoteAttachment({ id: "q-q6", text: "Confirm Q6", reportId });
+    const queue = createFakeQueue();
+    const { queued } = queueComposerMessage({
+      agentId: "main-q6",
+      text: "Proceed Q6",
+      attachments: [quote],
+      reportResolutionScope: scope,
+      queue,
+    });
+    expect(queued).not.toBeNull();
+
+    const submission = createFakeStream();
+    const sendAgentMessage = vi
+      .fn<ComposerSendClient["sendAgentMessage"]>()
+      .mockRejectedValueOnce(new Error("Socket dropped mid-flight"));
+    const client: ComposerSendClient = {
+      sendAgentMessage,
+      supportsAgentReportReplyReceipt: () => true,
+      uploadFile: vi.fn(),
+    };
+
+    // 1. Pre-send persistence failure (#4) -> 0 wire sends, re-queued WITHOUT reportReplyUncertainty.
+    const persistSpy = vi
+      .spyOn(useSubagentReportsStore.getState(), "persistPendingReportReply")
+      .mockRejectedValueOnce(new Error("Storage offline"));
+    const preSendFail = await sendQueuedComposerMessageNow({
+      agentId: "main-q6",
+      messageId: queued!.id,
+      queue,
+      submitMessage: ({ text, attachments, boundReportId, reportResolutionScope }, meta) =>
+        dispatchComposerAgentMessage({
+          client,
+          agentId: "main-q6",
+          text,
+          attachments,
+          boundReportId,
+          reportResolutionScope,
+          clientMessageId: meta.messageId,
+          onReportReplyDispatched: meta.markReportReplyDispatched,
+          encodeImages: async () => [],
+          submission,
+        }),
+    });
+    persistSpy.mockRestore();
+    expect(preSendFail).toEqual({ status: "failed", errorMessage: "Storage offline" });
+    expect(sendAgentMessage).not.toHaveBeenCalled();
+    expect(queue.state.get("main-q6")?.[0]?.reportReplyUncertainty).toBeUndefined();
+
+    // 2. Wire send starts and loses response -> re-queued WITH reportReplyUncertainty bound to queued.id.
+    const wireFail = await sendQueuedComposerMessageNow({
+      agentId: "main-q6",
+      messageId: queued!.id,
+      queue,
+      submitMessage: ({ text, attachments, boundReportId, reportResolutionScope }, meta) =>
+        dispatchComposerAgentMessage({
+          client,
+          agentId: "main-q6",
+          text,
+          attachments,
+          boundReportId,
+          reportResolutionScope,
+          clientMessageId: meta.messageId,
+          onReportReplyDispatched: meta.markReportReplyDispatched,
+          encodeImages: async () => [],
+          submission,
+        }),
+    });
+    expect(wireFail).toEqual({ status: "failed", errorMessage: "Socket dropped mid-flight" });
+    expect(sendAgentMessage).toHaveBeenCalledTimes(1);
+    const wireOpts = sendAgentMessage.mock.calls[0]?.[2];
+    expect(wireOpts?.messageId).toBe(queued!.id);
+    expect(wireOpts?.reportReplyId).toBe(reportId);
+    expect(wireOpts?.reportReplyAttemptId).toBeTruthy();
+
+    const requeued = queue.state.get("main-q6")?.[0];
+    expect(requeued?.id).toBe(queued!.id);
+    expect(requeued?.reportReplyUncertainty).toEqual({
+      ...scope,
+      targetAgentId: "main-q6",
+      clientMessageId: queued!.id,
+      reportId,
+      attemptId: wireOpts?.reportReplyAttemptId,
+    });
+
+    const readOutcome = vi.fn().mockResolvedValue("absent");
+    sendAgentMessage.mockImplementationOnce(async (_agentId, _text, opts) => ({
+      reportReplyId: opts.reportReplyId,
+      reportReplyAttemptId: opts.reportReplyAttemptId,
+    }));
+    const retry = await sendQueuedComposerMessageNow({
+      agentId: "main-q6",
+      messageId: queued!.id,
+      queue,
+      reportReplyOutcome: {
+        serverId: scope.serverId,
+        client: { getAgentReportReplyOutcome: readOutcome },
+      },
+      submitMessage: ({ text, attachments, reportResolutionScope }, meta) =>
+        dispatchComposerAgentMessage({
+          client,
+          agentId: "main-q6",
+          text,
+          attachments,
+          reportResolutionScope,
+          clientMessageId: meta.messageId,
+          onReportReplyDispatched: meta.markReportReplyDispatched,
+          encodeImages: async () => [],
+          submission,
+        }),
+    });
+    expect(readOutcome).toHaveBeenCalledExactlyOnceWith(
+      "main-q6",
+      queued!.id,
+      reportId,
+      wireOpts?.reportReplyAttemptId,
+    );
+    expect(retry).toEqual({ status: "submitted" });
+    expect(queue.read("main-q6")).toEqual([]);
+    expect(sendAgentMessage.mock.calls[1]?.[2]).toMatchObject({
+      messageId: queued!.id,
+      reportReplyId: reportId,
+      reportReplyAttemptId: expect.any(String),
+    });
+    expect(sendAgentMessage.mock.calls[1]?.[2].reportReplyAttemptId).not.toBe(
+      wireOpts?.reportReplyAttemptId,
+    );
+
+    useSubagentReportsStore.getState().resetAll();
+    await useSubagentReportsStore.getState().waitForPersistence();
   });
 });
 

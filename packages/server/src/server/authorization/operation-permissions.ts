@@ -10,6 +10,7 @@ export type PermissionRequirement =
   | null;
 
 const RESIDENT_LIFECYCLE_PERMISSION = { all: ["workspace.write", "hub.execute"] } as const;
+const REPORT_REPLY_OUTCOME_PERMISSION = { all: ["workspace.read", "workspace.write"] } as const;
 
 const INBOUND_PERMISSION = {
   "hosts.list.request": "daemon.read",
@@ -31,6 +32,7 @@ const INBOUND_PERMISSION = {
   "agent.resident.set.request": "workspace.write",
   "agent.resident.create.request": RESIDENT_LIFECYCLE_PERMISSION,
   "agent.session.reset.request": RESIDENT_LIFECYCLE_PERMISSION,
+  "agent.message.get_report_reply_outcome.request": REPORT_REPLY_OUTCOME_PERMISSION,
   "agent.finish_reports.push.request": "workspace.write",
   "agent.finish_reports.confirm.response": "workspace.write",
   "agent.finish_reports.pull.request": "workspace.write",
@@ -362,6 +364,7 @@ const OUTBOUND_PERMISSION = {
   "agent.resident.set.response": "workspace.write",
   "agent.resident.create.response": RESIDENT_LIFECYCLE_PERMISSION,
   "agent.session.reset.response": RESIDENT_LIFECYCLE_PERMISSION,
+  "agent.message.get_report_reply_outcome.response": REPORT_REPLY_OUTCOME_PERMISSION,
   "agent.finish_reports.push.response": "workspace.write",
   "agent.finish_reports.confirm.request": "workspace.read",
   "agent.finish_reports.pull.response": "workspace.write",
