@@ -1,4 +1,5 @@
 import { describe, expect, test } from "vitest";
+import { z } from "zod";
 import {
   SessionInboundMessageSchema,
   SessionOutboundMessageSchema,
@@ -13,12 +14,24 @@ import {
   parseDaemonPermissions,
 } from "./index.js";
 
-function inboundOperationTypes(): SessionInboundMessage["type"][] {
-  return SessionInboundMessageSchema.options.map((option) => option.shape.type.value);
-}
+function operationTypes<T extends string>(schema: z.ZodType<{ type: T }>): T[] {
+  const types = new Set<string>();
 
-function outboundOperationTypes(): SessionOutboundMessage["type"][] {
-  return SessionOutboundMessageSchema.options.map((option) => option.shape.type.value);
+  function collect(variant: unknown): void {
+    if (variant instanceof z.ZodUnion) {
+      for (const option of variant.options) collect(option);
+      return;
+    }
+    const type = variant instanceof z.ZodObject ? variant.shape.type : undefined;
+    if (!(type instanceof z.ZodLiteral)) throw new Error("Expected a literal operation type");
+    for (const value of type.values) {
+      if (typeof value !== "string") throw new Error("Expected a string operation type");
+      types.add(value);
+    }
+  }
+
+  collect(schema);
+  return [...types] as T[];
 }
 
 function inboundMessage(type: SessionInboundMessage["type"]): SessionInboundMessage {
@@ -37,6 +50,19 @@ function outboundMessage(type: SessionOutboundMessage["type"]): SessionOutboundM
     type === "daemon.network.set_proxy.response"
   )
     return { type, payload: { requestId: "test", result: { status: "failed" } } };
+  if (type === "workspace.topic.control.updated")
+    return {
+      type,
+      payload: {
+        workspaceId: "workspace",
+        mainAgentId: "main-agent",
+        subscriptionId: "subscription",
+        snapshotEpoch: "epoch",
+        revision: 0,
+        topicKey: "task:test",
+        change: { kind: "refresh" },
+      },
+    };
   return { type } as SessionOutboundMessage;
 }
 
@@ -130,12 +156,12 @@ describe("SessionAuthorization", () => {
   test("owner authority covers every session operation", () => {
     const authorization = new SessionAuthorization(OWNER_PERMISSIONS);
 
-    expect(
-      inboundOperationTypes().every((type) => authorization.allowsInbound(inboundMessage(type))),
-    ).toBe(true);
-    expect(
-      outboundOperationTypes().every((type) => authorization.allowsOutbound(outboundMessage(type))),
-    ).toBe(true);
+    for (const type of operationTypes(SessionInboundMessageSchema)) {
+      expect(authorization.allowsInbound(inboundMessage(type)), type).toBe(true);
+    }
+    for (const type of operationTypes(SessionOutboundMessageSchema)) {
+      expect(authorization.allowsOutbound(outboundMessage(type)), type).toBe(true);
+    }
   });
 
   test("semantic permissions authorize operations instead of RPC namespaces", () => {

@@ -1,3 +1,4 @@
+import type { SubagentReportEntry } from "@/agent-stream/subagent-reports/model";
 import type { ResolvedTopicRoute } from "@/agent-stream/topic-card/topic-control-actions";
 import type { UserComposerAttachment } from "@/attachments/types";
 import AsyncStorage from "@react-native-async-storage/async-storage";
@@ -106,6 +107,13 @@ export interface PendingTopicScrollTarget {
   attention?: TopicAttentionTarget;
   requestId: number;
   highlight?: boolean;
+}
+
+export interface PendingTimelineSubagentReportJump {
+  requestId: number;
+  workspaceId: string;
+  tabId?: string;
+  report: SubagentReportEntry;
 }
 
 export type TopicAttentionTarget =
@@ -249,6 +257,7 @@ export interface TopicStreamViewState {
   returnTopicAnchorByAgentKey: Record<string, ReturnTopicAnchor>;
   activeReplyTopicByAgentKey: Record<string, ActiveTopicReplyTarget | null>;
   pendingScrollTopicByAgentKey: Record<string, PendingTopicScrollTarget | null>;
+  pendingTimelineReportJumpByAgentKey: Record<string, PendingTimelineSubagentReportJump | null>;
   todoEditorRequest: TodoEditorRequest | null;
 
   setViewMode: (agentKey: string, mode: TopicStreamViewMode) => void;
@@ -325,6 +334,11 @@ export interface TopicStreamViewState {
     >,
   ) => number;
   acknowledgeScrollToTopic: (agentKey: string, requestId: number) => void;
+  requestTimelineReportJump: (
+    agentKey: string,
+    target: Omit<PendingTimelineSubagentReportJump, "requestId">,
+  ) => number;
+  acknowledgeTimelineReportJump: (agentKey: string, requestId: number) => void;
   openTodoEditor: (request: TodoEditorRequest) => void;
   closeTodoEditor: () => void;
 }
@@ -504,6 +518,7 @@ export function createTopicStreamViewStore(backingStorage: StateStorage = AsyncS
         returnTopicAnchorByAgentKey: {},
         activeReplyTopicByAgentKey: {},
         pendingScrollTopicByAgentKey: {},
+        pendingTimelineReportJumpByAgentKey: {},
         todoEditorRequest: null,
 
         // This state survives card and view remounts and stays out of persisted preferences.
@@ -855,6 +870,32 @@ export function createTopicStreamViewStore(backingStorage: StateStorage = AsyncS
             return {
               pendingScrollTopicByAgentKey: {
                 ...state.pendingScrollTopicByAgentKey,
+                [agentKey]: null,
+              },
+            };
+          }),
+
+        requestTimelineReportJump: (agentKey, target) => {
+          const requestId = nextScrollRequestId++;
+          set((state) => ({
+            pendingTimelineReportJumpByAgentKey: {
+              ...state.pendingTimelineReportJumpByAgentKey,
+              [agentKey]: {
+                ...target,
+                requestId,
+              },
+            },
+          }));
+          return requestId;
+        },
+
+        acknowledgeTimelineReportJump: (agentKey, requestId) =>
+          set((state) => {
+            const current = state.pendingTimelineReportJumpByAgentKey[agentKey];
+            if (!current || current.requestId !== requestId) return state;
+            return {
+              pendingTimelineReportJumpByAgentKey: {
+                ...state.pendingTimelineReportJumpByAgentKey,
                 [agentKey]: null,
               },
             };

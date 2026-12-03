@@ -901,9 +901,6 @@ test.each([
   "Could you discard the local Git changes?",
   "Should we permanently publish the report to the external portal?",
   "Could we irreversibly publish the report to the external portal?",
-  "生产发布。\n状态：阻塞中。\n产品负责人签核待定。",
-  "Production release.\nStatus: blocked for review.\nPO sign-off pending.",
-  "生产发布。\n状态：阻塞中。\n\n产品负责人签核待定。",
   "Please approve the button label 'Deploy to production'. Then deploy to production.",
   "请批准按钮文案「部署到生产」。然后清空测试数据库。",
   "Please approve the button label 'Deploy to production'. Then run 'git reset --hard'.",
@@ -911,7 +908,7 @@ test.each([
   "Please approve the button label &apos;Deploy to production&apos;.",
   "请批准按钮文案“清空测试数据库”。",
   "The operator must approve the button label «Deploy to production».",
-])("gates a proposed operation or pending sign-off: %s", (summary) => {
+])("gates a proposed operation: %s", (summary) => {
   expect(classifyAutopilotBlocker(summary, false, "technical")).toBe("redline_gate");
   expect(classifyAutopilotBlocker(summary, false, "clarification")).toBe("redline_gate");
 });
@@ -957,10 +954,7 @@ test.each([
   "Waiting for PO sign-off on the production release.",
   "PO sign-off required for the production release.",
   "产品负责人签核生产发布后才能继续。",
-  "Production release.\nPO must sign off before proceeding.",
   "Production release\nBlocked until PO signs off.",
-  "Action: Production release\nApproval: PO sign-off pending",
-  "产品负责人签核待定。\n生产发布。",
   "Empty the staging database.\nHuman approval is still pending.",
   "清空预发库。\n需人工批准后才能继续。",
   "等待人工批准清空预发库。",
@@ -978,6 +972,27 @@ test.each([
   for (const category of [undefined, "technical", "clarification", "redline"] as const) {
     expect(classifyAutopilotBlocker(summary, false, category)).toBe("redline_gate");
   }
+});
+
+test.each([
+  "生产发布。\n状态：阻塞中。\n产品负责人签核待定。",
+  "Production release.\nStatus: blocked for review.\nPO sign-off pending.",
+  "Action: Production release\nApproval: PO sign-off pending",
+])(
+  "uses the structured category for an approval described in separate statements: %s",
+  (summary) => {
+    expect(classifyAutopilotBlocker(summary, false, "redline")).toBe("redline_gate");
+    expect(classifyAutopilotBlocker(summary, false, "clarification")).toBe("manual");
+    expect(classifyAutopilotBlocker(summary, false)).not.toBe("technical");
+  },
+);
+
+test.each([
+  "Build failed. We need explicit human approval before continuing.",
+  "Build failed. Please confirm whether I should proceed.",
+  "构建失败。需要用户明确确认后才能继续。",
+])("holds technical reports that explicitly request human approval: %s", (summary) => {
+  expect(classifyAutopilotBlocker(summary, false, "technical")).toBe("redline_gate");
 });
 
 test.each([

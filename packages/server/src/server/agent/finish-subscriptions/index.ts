@@ -8,7 +8,7 @@ import type { FinishObservationResult } from "./internal/observation-buffer.js";
 import type { AgentMessageDelivery, AgentPromptSource } from "../agent-messages/index.js";
 import { resolveReportTitle } from "../report-title.js";
 import { resolveReportKind } from "../agent-messages/report-kind.js";
-import { isAutopilotRedline } from "../main-control-autopilot.js";
+import { classifyAutopilotBlocker, isAutopilotRedline } from "../main-control-autopilot.js";
 import { getParentAddressFromLabels, PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { TASK_ID_LABEL } from "../hierarchy-policy.js";
 import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
@@ -180,15 +180,20 @@ function remoteReportId(record: FinishSubscription): string {
     : record.id;
 }
 
+// A blocked report can explicitly say approval is pending even if its category
+// disagrees. This checks the reported status without assigning it to an action.
+const pendingApprovalStatus =
+  /^[ \t]*(?:(?:approval[ \t]*:[ \t]*)?(?:(?:human|manual|PO|PM|product[ \t]+owner)[ \t]+)?(?:approval|sign[- ]off)[ \t]+(?:is[ \t]+)?pending|(?:PO|PM|product[ \t]+owner)[ \t]+must[ \t]+sign[ \t]+off[ \t]+before[ \t]+proceeding|(?:产品负责人|产品|人工)(?:审批|批准|签核)待定)[.。]?[ \t]*$/imu;
+
 export function isFinishReportRedline(report: AgentFinishReport): boolean {
-  return (
-    report.parentReportStatus === "blocked" &&
-    report.event === "finished" &&
-    isAutopilotRedline(
-      report.prompt.replace(/^Report to parent \(blocked\):\n\n/u, ""),
-      report.blockerCategory,
-    )
-  );
+  if (report.parentReportStatus !== "blocked" || report.event !== "finished") return false;
+  const summary = report.prompt.replace(/^Report to parent \(blocked\):\n\n/u, "");
+  if (pendingApprovalStatus.test(summary)) return true;
+  if (report.blockerCategory !== undefined)
+    return isAutopilotRedline(summary, report.blockerCategory);
+
+  // Legacy blocked reports without a clearly technical cause need a human decision.
+  return classifyAutopilotBlocker(summary, false) !== "technical";
 }
 
 function remoteReport(record: FinishSubscription, report: AgentFinishReport): AgentFinishReport {

@@ -101,7 +101,7 @@ import {
   useWorkspaceTopicEntries,
 } from "@/topic-threads/queries";
 import type { PendingPermission } from "@/types/shared";
-import { generateMessageId, type StreamItem } from "@/types/stream";
+import { generateMessageId, getStreamItemMessageId, type StreamItem } from "@/types/stream";
 import { DisclosureRow } from "../disclosure";
 import { MIN_VISIBLE_ROW_OVERLAP_PX } from "../reading-anchor";
 import type { DisclosureTriggerEdge, StreamViewportHandle } from "../strategy";
@@ -931,6 +931,36 @@ function collectReportReplyIds(topic: TopicUnit | undefined): string[] {
   return ids;
 }
 
+export function canHandoffUntopicedReportToTimeline(
+  report: Pick<
+    SubagentReportEntry,
+    | "topicKey"
+    | "taskId"
+    | "rootMessageId"
+    | "threadEntryId"
+    | "streamItemId"
+    | "streamMessageId"
+    | "epoch"
+    | "seq"
+  >,
+  items: readonly StreamItem[],
+): boolean {
+  // Topic-attributed reports must follow the topic path and never hijack to Timeline.
+  if (report.topicKey || report.taskId || report.rootMessageId || report.threadEntryId) {
+    return false;
+  }
+  if (report.epoch !== null && report.seq !== null) {
+    return true;
+  }
+  if (report.streamItemId) {
+    return items.some((item) => item.id === report.streamItemId);
+  }
+  if (report.streamMessageId) {
+    return items.some((item) => getStreamItemMessageId(item) === report.streamMessageId);
+  }
+  return false;
+}
+
 function useTopicSubagentReportsSection(input: {
   serverId: string;
   workspaceId: string;
@@ -974,24 +1004,39 @@ function useTopicSubagentReportsSection(input: {
   detailTopicRef.current = detailTopic;
 
   const handleJumpToSubagentReport = useCallback(
-    (report: SubagentReportEntry) => {
+    (report: SubagentReportEntry): boolean => {
       const target = resolveTopicTargetForSubagentReport(topics, report, serverId);
-      // Require an exact reply row target or unique complete source identity; never guess.
-      if (!target || !target.replyItemId) return;
-      const requestId = requestScrollToTopic(agentKey, target.topicKey, true, {
-        workspaceId,
-        tabId,
-        taskId: target.taskId,
-        rootMessageId: target.rootMessageId,
-        attention: { kind: "reply", itemId: target.replyItemId },
-      });
-      registerPendingTopicReportHighlight(
-        scopeKey,
-        requestId,
-        buildTopicJumpHighlightTarget(buildHighlightTargetForReport(report), target.replyItemId),
-      );
+      if (target && target.replyItemId) {
+        const requestId = requestScrollToTopic(agentKey, target.topicKey, true, {
+          workspaceId,
+          tabId,
+          taskId: target.taskId,
+          rootMessageId: target.rootMessageId,
+          attention: { kind: "reply", itemId: target.replyItemId },
+        });
+        registerPendingTopicReportHighlight(
+          scopeKey,
+          requestId,
+          buildTopicJumpHighlightTarget(buildHighlightTargetForReport(report), target.replyItemId),
+        );
+        return true;
+      }
+      // Hand off un-topiced exact timeline reports to the linear timeline in this same pane.
+      if (canHandoffUntopicedReportToTimeline(report, items)) {
+        cancelPendingTopicReportHighlight(scopeKey);
+        const topicViewStore = useTopicStreamViewStore.getState();
+        topicViewStore.requestTimelineReportJump(agentKey, {
+          workspaceId,
+          tabId,
+          report,
+        });
+        topicViewStore.setViewMode(agentKey, "timeline");
+        return true;
+      }
+      // Target is unreachable: keep directory drawer open and confirmation warning intact.
+      return false;
     },
-    [agentKey, requestScrollToTopic, scopeKey, serverId, tabId, topics, workspaceId],
+    [agentKey, items, requestScrollToTopic, scopeKey, serverId, tabId, topics, workspaceId],
   );
 
   const subagentReports = useSubagentReportsController({
@@ -1049,11 +1094,17 @@ function useTopicSubagentReportsSection(input: {
         pendingHighlightMatchesTopicReveal(pending, attention, resolvedReplyId),
       );
       if (consumed) {
-        current.triggerLandedHighlight(
-          resolvedReplyId
-            ? enrichHighlightTargetWithResolvedReply(consumed, resolvedReplyId)
-            : consumed,
-        );
+        if (getIsAppActivelyFocused()) {
+          const matchedReport = current.reports.find((item) => item.id === consumed.reportId);
+          if (matchedReport?.hasWarning) {
+            current.acknowledgeReport(consumed.reportId);
+          }
+          current.triggerLandedHighlight(
+            resolvedReplyId
+              ? enrichHighlightTargetWithResolvedReply(consumed, resolvedReplyId)
+              : consumed,
+          );
+        }
       } else {
         cancelPendingTopicReportHighlight(scopeKey, requestId);
       }

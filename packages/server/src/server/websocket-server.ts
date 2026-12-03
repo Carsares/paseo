@@ -1,6 +1,9 @@
 import { TopicControlService } from "./topic-control/service.js";
 import { delegationIdentity, sameBinding } from "./topic-control/store.js";
-import { mergeTopicDelegationAnchors } from "./agent/tools/topic-delegation.js";
+import {
+  mergeTopicDelegationAnchors,
+  resolveReportEvidenceTurn,
+} from "./agent/tools/topic-delegation.js";
 import { rewindDirectoriesOverlap } from "./agent-rewind-scope.js";
 import { handleHostProxyRequest, isHostProxyRequest } from "./network/host-proxy-rpc.js";
 import { isProtectedProxyIngress } from "./network/host-proxy-ingress.js";
@@ -2043,6 +2046,7 @@ export class VoiceAssistantWebSocketServer {
         paseoHome,
         serverId,
         manager: this.agentManager,
+        captureDelegationReport: (agentId) => this.agentManager.captureDelegationReport(agentId),
         storage: this.agentStorage,
         threads: this.topicThreadStore,
         onDelegationCompleted: ({ scope, turn }) =>
@@ -4660,12 +4664,17 @@ export class VoiceAssistantWebSocketServer {
   ) {
     if (!delegation || !report.parentReportStatus) return;
     const turnId = delegation.reportTurnId;
+    const { id } = decodeParentReportIdentity(report.id);
     await this.agentManager.topicDelegations?.recordReport(
       { ...delegation, turnId },
-      decodeParentReportIdentity(report.id).id,
+      id,
       report.parentReportStatus,
     );
     const topicEvidence = localTopicReportEvidence(record, delegation.messageId);
+    const evidenceTurn = topicEvidence
+      ? { turnId, sessionGeneration: topicEvidence.sessionGeneration }
+      : resolveReportEvidenceTurn(delegation, id, turnId);
+    if (!evidenceTurn) return;
     const saveEvidence = this.topicControl?.recordReport({
       scope: { workspaceId: delegation.workspaceId, mainAgentId: delegation.mainAgentId },
       delegationId: delegationIdentity(
@@ -4674,7 +4683,7 @@ export class VoiceAssistantWebSocketServer {
         record.childAgentId,
         delegation.messageId,
       ),
-      turnId,
+      ...evidenceTurn,
       targetAgentId: record.childAgentId,
       sourceMessageId,
       text: report.prompt.replace(/^Report to parent \(\w+\):\n\n/, ""),

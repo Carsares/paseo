@@ -174,6 +174,7 @@ const ACPRolePrefixRecordSchema = z.object({
   messageId: z.string().min(1),
   length: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   fingerprint: ACP_SHA256,
+  requiresReceipt: z.literal(true).optional(),
   bodyDigest: ACP_SHA256.optional(),
   promptText: z
     .object({
@@ -2735,7 +2736,11 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     const turnId = randomUUID();
     const messageId = options?.clientMessageId ?? randomUUID();
     const providerPrompt = toACPContentBlocks(prompt);
-    const rolePrefix = this.firstPromptRolePrefix(messageId, providerPrompt);
+    const rolePrefix = this.firstPromptRolePrefix(
+      messageId,
+      providerPrompt,
+      !!onTaskPromptAccepted,
+    );
     if (rolePrefix) providerPrompt.unshift(rolePrefix.block);
     if (!onTaskPromptAccepted) options?.assertProviderDispatchAllowed?.();
     this.activeForegroundTurnId = turnId;
@@ -2760,6 +2765,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
           assertAllowed: options?.assertProviderDispatchAllowed,
           timeout: setTimeout(() => this.expireTaskPrompt(turnId), ACP_TASK_RECEIPT_TIMEOUT_MS),
           accept: () => {
+            if (rolePrefix) this.roleFingerprint = rolePrefix.record.fingerprint;
             try {
               onTaskPromptAccepted(turnId);
             } catch (err) {
@@ -3964,6 +3970,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   private firstPromptRolePrefix(
     messageId: string,
     prompt: readonly ContentBlock[],
+    requiresReceipt: boolean,
   ): { block: ContentBlock; record: ACPRolePrefixRecord } | undefined {
     if (this.nativeRoleInstructions || this.resumePurpose === "history") return undefined;
     const instructions = this.roleInstructions();
@@ -3978,6 +3985,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       messageId,
       length: body.length,
       fingerprint,
+      ...(requiresReceipt ? { requiresReceipt: true as const } : {}),
       bodyDigest: acpTextDigest(body),
     };
     const promptText = prompt.map(contentBlockToText).join("");
@@ -4060,7 +4068,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     const pendingRole = this.pendingRolePrompt;
     if (pendingRole && params.messageId === pendingRole.messageId) {
       this.pendingRolePrompt = null;
-      this.roleFingerprint = pendingRole.fingerprint;
+      if (!pendingRole.requiresReceipt) this.roleFingerprint = pendingRole.fingerprint;
       this.rememberRolePrefix(pendingRole);
       if (Array.isArray(params.prompt)) this.rememberAmbiguousRoleEcho(params.prompt.slice(1));
       queueMicrotask(() => this.emitBootstrapThreadEvent());
@@ -4400,7 +4408,9 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     const events: AgentStreamEvent[] = [];
     for (const { text, messageId, rolePrefix } of readACPUserMessages(pending, this.rolePrefixes)) {
       if (rolePrefix && this.replayingHistory) {
-        this.replayedRoleFingerprint = rolePrefix.fingerprint;
+        // An echoed task prompt can have been rejected. Its prefix still belongs
+        // to the original message, but only a receipt can confirm delivery.
+        if (!rolePrefix.requiresReceipt) this.replayedRoleFingerprint = rolePrefix.fingerprint;
         this.rememberRolePrefix(rolePrefix);
       }
       if (rolePrefix && !text.trim()) continue;

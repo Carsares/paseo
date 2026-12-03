@@ -420,3 +420,53 @@ test("bounds the milestone history and keeps separate requests in newest revisio
   expect(revisions).toEqual([...revisions].sort((left, right) => right - left));
   expect(await run.getEvidence(a, initial.evidenceRef)).toEqual({ status: "unavailable" });
 });
+
+test("projects follow-up coverage from the same observed turn as the delegation", async (context) => {
+  const run = await setup(context);
+  const original = await run.admit("A", "dispatch-a", "reused-turn");
+  await run.start(original);
+  run.service.observe({ kind: "completed", binding: original });
+  await run.report(original, "first", "completed", "Original report", {
+    delegationMessageId: original.delegationMessageId!,
+    sessionGeneration: original.turn.sessionGeneration,
+    artifacts: [],
+  });
+  const first = (await run.list(original)).reportCoverage.reports[0]!;
+  expect(first).toMatchObject({ state: "received", evidenceRef: original.turn });
+
+  const followup = {
+    ...original,
+    sourceMessageId: "followup-message",
+    turn: { ...original.turn, sessionGeneration: "next-session" },
+  };
+  await run.start(followup);
+  expect(await run.list(followup)).toMatchObject({
+    delegations: [{ state: "running", turn: followup.turn }],
+    reportCoverage: { received: 0, reports: [{ state: "pending" }] },
+  });
+
+  await run.report(followup, "current", "completed", "Follow-up report", {
+    delegationMessageId: followup.delegationMessageId!,
+    sessionGeneration: followup.turn.sessionGeneration,
+    artifacts: [],
+  });
+  const current = (await run.list(followup)).reportCoverage.reports[0]!;
+  expect(current).toMatchObject({ state: "received", evidenceRef: followup.turn });
+
+  await run.report(original, "late", "completed", "Late original report", {
+    delegationMessageId: original.delegationMessageId!,
+    sessionGeneration: original.turn.sessionGeneration,
+    artifacts: [],
+  });
+  const afterLate = await run.list(followup);
+  expect(afterLate.reportCoverage.reports).toEqual([current]);
+  const late = afterLate.milestones.find(
+    ({ phase, turn }) =>
+      phase === "report_received" && turn.sessionGeneration === original.turn.sessionGeneration,
+  );
+  if (!late) throw new Error("Missing late report milestone");
+  expect(await run.getEvidence(original, late.evidenceRef)).toMatchObject({
+    status: "ok",
+    content: { kind: "summary", text: "Late original report" },
+  });
+});

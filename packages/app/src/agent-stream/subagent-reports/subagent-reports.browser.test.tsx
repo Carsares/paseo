@@ -285,13 +285,25 @@ function recordController(ctrl: ReturnType<typeof useSubagentReportsController>)
   recordedController = ctrl;
 }
 
+let rejectNextControlledJump = false;
+
+function recordControlledJump(report: SubagentReportEntry, onLanded: () => void): boolean {
+  if (rejectNextControlledJump) return false;
+  recordJump(report, onLanded);
+  return true;
+}
+
+const OTHER_PANE = { ...pane, tabId: "tab-other-pane" };
+
 function StreamHost({
   client,
   paneFocus,
+  paneValue = pane,
   children,
 }: {
   client: QueryClient;
   paneFocus: ReturnType<typeof createPaneFocusContextValue>;
+  paneValue?: typeof pane;
   children: React.ReactNode;
 }) {
   return (
@@ -300,7 +312,7 @@ function StreamHost({
         <ToastProvider>
           <KeyboardActionDispatcherProvider>
             <PaneFocusProvider value={paneFocus}>
-              <PaneProvider value={pane}>{children}</PaneProvider>
+              <PaneProvider value={paneValue}>{children}</PaneProvider>
             </PaneFocusProvider>
           </KeyboardActionDispatcherProvider>
         </ToastProvider>
@@ -327,7 +339,7 @@ interface HarnessProps {
   panelWidth: number;
   items: StreamItem[];
   threadEntries?: TopicThreadEntry[];
-  onJump?: (report: SubagentReportEntry, onLanded: () => void) => void;
+  onJump?: (report: SubagentReportEntry, onLanded: () => void) => boolean | void;
   onControllerRef?: (ctrl: ReturnType<typeof useSubagentReportsController>) => void;
 }
 
@@ -615,6 +627,7 @@ describe("subagent-reports browser integration", () => {
     useTopicStreamViewStore.setState({
       viewModeByAgentKey: {},
       pendingScrollTopicByAgentKey: {},
+      pendingTimelineReportJumpByAgentKey: {},
       activeReplyTopicByAgentKey: {},
       archivedTopicsByScope: {},
       archivedOnlyByScope: {},
@@ -734,8 +747,8 @@ describe("subagent-reports browser integration", () => {
     const mc9Id = streamReportId("conf-9");
     const mc8Id = streamReportId("conf-8");
 
-    // Clicking report body immediately acknowledges its warning (点击销账) while closing the drawer,
-    // keeping it in the directory, and leaving other confirmations warned; highlight still waits strictly for onLanded!
+    // Clicking report body closes the drawer once the jump starts, but BOTH highlight AND
+    // confirmation warning acknowledgement wait strictly for real landing via onLanded!
     const jumpMc9 = queryByTestId(document.body, `subagent-report-jump-${mc9Id}`)!;
     expect(jumpMc9).not.toBeNull();
     await act(async () => {
@@ -750,27 +763,36 @@ describe("subagent-reports browser integration", () => {
     await openReportsDrawer();
     expect(
       queryByTestId(document.body, `subagent-report-accent-${mc9Id}`)?.getAttribute("data-warning"),
-    ).toBeNull();
+    ).toBe("true");
     expect(queryByTestId(document.body, `subagent-report-row-${mc9Id}`)).not.toBeNull();
     expect(
       queryByTestId(document.body, `subagent-report-accent-${mc8Id}`)?.getAttribute("data-warning"),
     ).toBe("true");
 
-    // Jump failure (onLanded never called) leaves highlight false even after 2s.
+    // Jump failure (onLanded never called) leaves highlight false AND warning active even after 2s.
     await act(async () => {
       vi.advanceTimersByTime(2000);
     });
     expect(queryByTestId(container, "stream-probe-conf-9")?.getAttribute("data-highlighted")).toBe(
       "false",
     );
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${mc9Id}`)?.getAttribute("data-warning"),
+    ).toBe("true");
 
-    // Once real scroll landing calls onLanded(), highlight turns true.
+    // Once real scroll landing calls onLanded(), highlight turns true AND ONLY mc-9's warning clears.
     await act(async () => {
       recordedJumps[0]?.onLanded();
     });
     expect(queryByTestId(container, "stream-probe-conf-9")?.getAttribute("data-highlighted")).toBe(
       "true",
     );
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${mc9Id}`)?.getAttribute("data-warning"),
+    ).toBeNull();
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${mc8Id}`)?.getAttribute("data-warning"),
+    ).toBe("true");
 
     // Viewport visibility + dwelling >1500ms on mc-8 NEVER auto-clears mc-8's warning (停留不销账)!
     await act(async () => {
@@ -845,6 +867,7 @@ describe("subagent-reports browser integration", () => {
       }),
     ];
 
+    recordedJumps.length = 0;
     recordedController = undefined;
     await renderHarness(
       <SubagentReportsHarness
@@ -852,6 +875,7 @@ describe("subagent-reports browser integration", () => {
         workspaceHasTopic
         items={items}
         threadEntries={[]}
+        onJump={recordJump}
         onControllerRef={recordController}
       />,
     );
@@ -876,11 +900,18 @@ describe("subagent-reports browser integration", () => {
       queryByTestId(document.body, `subagent-report-accent-${stBId}`)?.getAttribute("data-warning"),
     ).toBe("true");
 
-    // Clicking report A clears ONLY report A; report B stays warned and legacy topic inbox read store is untouched!
+    // Clicking report A keeps warning active until landing, then clears ONLY report A; report B stays warned and legacy topic inbox read store is untouched!
     await act(async () => {
       queryByTestId(document.body, `subagent-report-jump-${stAId}`)!.click();
     });
+    expect(recordedJumps).toHaveLength(1);
     await openReportsDrawer();
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${stAId}`)?.getAttribute("data-warning"),
+    ).toBe("true");
+    await act(async () => {
+      recordedJumps[0]?.onLanded();
+    });
     expect(
       queryByTestId(document.body, `subagent-report-accent-${stAId}`)?.getAttribute("data-warning"),
     ).toBeNull();
@@ -1266,10 +1297,10 @@ describe("subagent-reports browser integration", () => {
         attention: { kind: "reply", itemId: "thread:entry-topic-only" },
       },
     );
-    // Directory click explicitly acknowledges warning while switching to Topics mode and requesting reply jump!
+    // Warning stays unconfirmed until TopicStreamList actually mounts and lands on the reply row!
     expect(
       useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[topicOnlyReportId],
-    ).toBe(true);
+    ).toBeUndefined();
 
     // Step 2: Render real TopicStreamList at 1280px -> opens topic detail, mounts & highlights reply row,
     // with ZERO persistent rail and ZERO extra column inset!
@@ -1305,6 +1336,9 @@ describe("subagent-reports browser integration", () => {
     await vi.waitFor(() => {
       expect(container.querySelector('[data-testid="topic-detail"]')).not.toBeNull();
       expect(container.querySelector('[data-subagent-report-highlighted="true"]')).not.toBeNull();
+      expect(
+        useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[topicOnlyReportId],
+      ).toBe(true);
     });
 
     // Verify ZERO persistent rail and exact centering of TopicThreadCard at 1280px!
@@ -1430,19 +1464,19 @@ describe("subagent-reports browser integration", () => {
       ),
     ).toBe("true");
 
-    // Clicking the directory item explicitly clears the warning and highlights after landing!
+    // Clicking the directory item clears the warning and highlights after landing!
     await act(async () => {
       queryByTestId(document.body, `subagent-report-jump-${reportId}`)!.click();
     });
-    expect(useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[reportId]).toBe(
-      true,
-    );
     await vi.waitFor(() => {
       expect(
         container
           .querySelector('[data-testid="timeline-subagent-report-p12-report-row"]')
           ?.getAttribute("data-subagent-report-highlighted"),
       ).toBe("true");
+      expect(useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[reportId]).toBe(
+        true,
+      );
     });
   });
 
@@ -1657,15 +1691,15 @@ describe("subagent-reports browser integration", () => {
       ),
     ).toBe("true");
 
-    // Clicking the directory item explicitly clears the warning and highlights after landing!
+    // Clicking the directory item clears the warning and highlights after landing!
     await act(async () => {
       queryByTestId(document.body, `subagent-report-jump-${reportId}`)!.click();
     });
-    expect(useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[reportId]).toBe(
-      true,
-    );
     await vi.waitFor(() => {
       expect(envelope.closest('[data-subagent-report-highlighted="true"]')).not.toBeNull();
+      expect(useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[reportId]).toBe(
+        true,
+      );
     });
   });
 
@@ -1845,26 +1879,26 @@ describe("subagent-reports browser integration", () => {
       warningCount: 3,
     });
 
-    // Clicking A in Timeline directory clears ONLY A's warning and highlights ONLY Timeline row stream-dual-a.
+    // Clicking A in Timeline directory clears ONLY A's warning after landing and highlights ONLY Timeline row stream-dual-a.
     await act(async () => {
       queryByTestId(document.body, `subagent-report-jump-${sharedIdA}`)!.click();
     });
-    expect(useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[sharedIdA]).toBe(
-      true,
-    );
-    expect(
-      useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[sharedIdB],
-    ).toBeUndefined();
-    expect(
-      useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[legacyIdC],
-    ).toBeUndefined();
     await vi.waitFor(() => {
       expect(
         container
           .querySelector('[data-testid="timeline-subagent-report-stream-dual-a"]')
           ?.getAttribute("data-subagent-report-highlighted"),
       ).toBe("true");
+      expect(useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[sharedIdA]).toBe(
+        true,
+      );
     });
+    expect(
+      useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[sharedIdB],
+    ).toBeUndefined();
+    expect(
+      useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[legacyIdC],
+    ).toBeUndefined();
     expect(
       container
         .querySelector('[data-testid="timeline-subagent-report-stream-dual-b"]')
@@ -1935,10 +1969,19 @@ describe("subagent-reports browser integration", () => {
       ),
     ).toBeFalsy();
 
-    // Clicking independent same-source report B clears B's warning (leaving C warning) and highlights ONLY thread-dual-b.
+    // Clicking independent same-source report B highlights ONLY thread-dual-b and clears B's warning
+    // strictly after real landing (leaving C's warning intact).
     await openReportsDrawer();
     await act(async () => {
       queryByTestId(document.body, `subagent-report-jump-${sharedIdB}`)!.click();
+    });
+    await vi.waitFor(() => {
+      const threadRowB = queryByTestId(container, "topic-reply-thread-thread-dual-b");
+      expect(threadRowB).not.toBeNull();
+      expect(threadRowB!.closest('[data-subagent-report-highlighted="true"]')).not.toBeNull();
+      expect(useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[sharedIdB]).toBe(
+        true,
+      );
     });
     await openReportsDrawer();
     expect(
@@ -1951,11 +1994,6 @@ describe("subagent-reports browser integration", () => {
         "data-warning",
       ),
     ).toBe("true");
-    await vi.waitFor(() => {
-      const threadRowB = queryByTestId(container, "topic-reply-thread-thread-dual-b");
-      expect(threadRowB).not.toBeNull();
-      expect(threadRowB!.closest('[data-subagent-report-highlighted="true"]')).not.toBeNull();
-    });
     expect(queryByTestId(container, "topic-reply-subagent-stream-dual-b")).toBeNull();
     expect(container.querySelectorAll('[data-subagent-report-highlighted="true"]')).toHaveLength(1);
     expect(
@@ -2890,26 +2928,43 @@ describe("subagent-reports browser integration", () => {
       expect(useTopicStreamViewStore.getState().viewModeByAgentKey[agentKey]).toBe("timeline");
       expect(queryByTestId(container, "active-view-topics")).toBeNull();
       expect(fetchTimelineSpy).not.toHaveBeenCalled();
+      expect(queryByTestId(document.body, "subagent-reports-drawer")).toBeNull();
 
       // 2. Dual-written report whose Timeline copy is on an unloaded older history page (directory
-      // only sees Topic copy): MUST NOT switch to Topic; loads older Timeline page via existing
-      // useLoadOlderAgentHistory and highlights ONLY the exact correlated Timeline row.
+      // only sees Topic copy): a failed history fetch keeps the drawer open for a retry.
+      // The retry lands on the exact correlated Timeline row and closes the drawer.
       await openReportsDrawer();
       await vi.waitFor(() => {
         expect(queryByTestId(document.body, `subagent-report-jump-${olderId}`)).not.toBeNull();
       });
+      const failedHistory = Promise.withResolvers<never>();
+      fetchTimelineSpy.mockImplementationOnce(() => failedHistory.promise);
+      await act(async () => {
+        queryByTestId(document.body, `subagent-report-jump-${olderId}`)!.click();
+      });
+      expect(fetchTimelineSpy).toHaveBeenCalledTimes(1);
+      expect(queryByTestId(document.body, "subagent-reports-drawer")).not.toBeNull();
+      await act(async () => {
+        failedHistory.reject(new Error("History fetch failed"));
+      });
+      expect(
+        queryByTestId(document.body, `subagent-report-accent-${olderId}`)?.getAttribute(
+          "data-warning",
+        ),
+      ).toBe("true");
       await act(async () => {
         queryByTestId(document.body, `subagent-report-jump-${olderId}`)!.click();
       });
       await vi.waitFor(() => {
-        expect(fetchTimelineSpy).toHaveBeenCalledTimes(1);
+        expect(fetchTimelineSpy).toHaveBeenCalledTimes(2);
         expect(
           container
             .querySelector('[data-testid="timeline-subagent-report-stream-dual-older"]')
             ?.getAttribute("data-subagent-report-highlighted"),
         ).toBe("true");
       });
-      expect(fetchTimelineSpy.mock.calls[0]?.[2]).toMatchObject({
+      expect(queryByTestId(document.body, "subagent-reports-drawer")).toBeNull();
+      expect(fetchTimelineSpy.mock.calls[1]?.[2]).toMatchObject({
         direction: "before",
         cursor: { epoch: "ep-nav", seq: 10 },
       });
@@ -2926,7 +2981,8 @@ describe("subagent-reports browser integration", () => {
       ).toBeNull();
 
       // 3. Correlated dual-written report with no Timeline copy even after history is exhausted:
-      // safely stays in Timeline, never switches to Topic, never hijacks sibling sharing old ID.
+      // safely stays in Timeline, never switches to Topic, never hijacks sibling sharing old ID,
+      // AND keeps both drawer and confirmation warning intact because the target is unreachable!
       await openReportsDrawer();
       await vi.waitFor(() => {
         expect(queryByTestId(document.body, `subagent-report-jump-${missingId}`)).not.toBeNull();
@@ -2937,6 +2993,15 @@ describe("subagent-reports browser integration", () => {
       await act(async () => {
         await Promise.resolve();
       });
+      expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).not.toBeNull();
+      expect(
+        queryByTestId(document.body, `subagent-report-accent-${missingId}`)?.getAttribute(
+          "data-warning",
+        ),
+      ).toBe("true");
+      expect(
+        useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[missingId],
+      ).toBeUndefined();
       expect(useTopicStreamViewStore.getState().viewModeByAgentKey[agentKey]).toBe("timeline");
       expect(
         useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey],
@@ -2944,7 +3009,7 @@ describe("subagent-reports browser integration", () => {
       expect(queryByTestId(container, "active-view-timeline")).not.toBeNull();
       expect(queryByTestId(container, "active-view-topics")).toBeNull();
       expect(container.querySelector('[data-subagent-report-highlighted="true"]')).toBeNull();
-      expect(fetchTimelineSpy).toHaveBeenCalledTimes(1);
+      expect(fetchTimelineSpy).toHaveBeenCalledTimes(2);
 
       // 4. True Topic-only report (no reportCorrelationId, sharing old sourceMessageId with a
       // loaded Timeline row): never guesses old ID; preserves Topic-only jump into real TopicStreamList.
@@ -3236,5 +3301,292 @@ describe("subagent-reports browser integration", () => {
       expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]?.totalCount).toBe(1);
     });
     await verifyOpenAndCloseViaOverflowMenu(reportIdA);
+  });
+
+  it("B1: hands off un-topiced exact timeline reports from Topics to Timeline in the same pane, preserves topic path, keeps drawer+warning on unreachable, and enforces race/cancellation guards", async () => {
+    seedSession({ subagentReportKinds: true, workspaceTopicThreads: true });
+    queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    const agentKey = buildTopicAgentKey(SERVER_ID, MAIN_AGENT_ID);
+    const topicKey = "msg:root-b1";
+
+    const rootItem: StreamItem = {
+      kind: "user_message",
+      id: "b1-root-user",
+      messageId: "root-b1",
+      text: "Start B1 verification",
+      timestamp: new Date("2026-12-03T10:00:00.000Z"),
+      timelineCursor: { epoch: "ep-b1", seq: 1 },
+    };
+    const identicalText = "Identical confirmation summary for B1 exact-ID landing";
+    const untopicedReportA = makeReportCall({
+      id: "stream-b1-untopiced-a",
+      sourceMessageId: "b1-untopiced-msg-a",
+      reportKind: "confirmation",
+      senderId: "sub-1",
+      senderTitle: "Schema Worker",
+      text: identicalText,
+      createdAt: "2026-12-03T10:02:00.000Z",
+      lastActiveAt: "2026-12-03T10:02:00.000Z",
+      epoch: "ep-b1",
+      seq: 2,
+    });
+    const untopicedReportB = makeReportCall({
+      id: "stream-b1-untopiced-b",
+      sourceMessageId: "b1-untopiced-msg-b",
+      reportKind: "confirmation",
+      senderId: "sub-1",
+      senderTitle: "Schema Worker",
+      text: identicalText,
+      createdAt: "2026-12-03T10:03:00.000Z",
+      lastActiveAt: "2026-12-03T10:03:00.000Z",
+      epoch: "ep-b1",
+      seq: 3,
+    });
+    const topicThreadReport: TopicThreadEntry = {
+      entryId: "entry-b1-topic",
+      workspaceId: WORKSPACE_ID,
+      mainAgentId: MAIN_AGENT_ID,
+      topicKey,
+      rootMessageId: "root-b1",
+      seq: 2,
+      role: "agent_reply",
+      origin: "subagent_report",
+      routedAgentId: MAIN_AGENT_ID,
+      reportKind: "confirmation",
+      authorAgentId: "sub-1",
+      sourceServerId: SERVER_ID,
+      authorTitle: "Schema Worker",
+      sourceMessageId: "b1-topic-msg",
+      reportCreatedAt: "2026-12-03T10:04:00.000Z",
+      reportLastActiveAt: "2026-12-03T10:04:00.000Z",
+      text: "Topic-attributed B1 confirmation",
+      status: "completed",
+      createdAt: "2026-12-03T10:04:00.000Z",
+      updatedAt: "2026-12-03T10:04:00.000Z",
+    };
+
+    queryClient.setQueryData(
+      workspaceTopicEntriesQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      [topicThreadReport],
+    );
+    queryClient.setQueryData(
+      workspaceTopicAnchorsQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      [],
+    );
+    queryClient.setQueryData(
+      workspaceTopicReadQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      null,
+    );
+
+    const streamItems: StreamItem[] = [rootItem, untopicedReportA, untopicedReportB];
+    const untopicedAId = streamReportId("stream-b1-untopiced-a");
+    const untopicedBId = streamReportId("stream-b1-untopiced-b");
+    const topicReportId = threadReportId("entry-b1-topic");
+
+    useTopicStreamViewStore.getState().setViewMode(agentKey, "topics");
+    const paneFocus = createPaneFocusContextValue({
+      isWorkspaceFocused: true,
+      isPaneFocused: true,
+    });
+
+    function DualModePane() {
+      const viewMode = useTopicStreamViewStore(
+        (state) => state.viewModeByAgentKey[agentKey] ?? "topics",
+      );
+      return (
+        <StreamHost client={queryClient} paneFocus={paneFocus}>
+          <RetainedPanel active>
+            <View
+              style={STREAM_BOX_1280}
+              testID={viewMode === "topics" ? "b1-topics-pane" : "b1-timeline-pane"}
+            >
+              {viewMode === "topics" ? (
+                <TopicStreamList
+                  serverId={SERVER_ID}
+                  workspaceId={WORKSPACE_ID}
+                  workspaceHasTopic
+                  mainAgentId={MAIN_AGENT_ID}
+                  streamItems={streamItems}
+                  streamHead={EMPTY_STREAM_HEAD}
+                  pendingPermissions={EMPTY_PENDING_PERMISSIONS}
+                  isTurnActive={false}
+                  isPaneFocused
+                />
+              ) : (
+                <AgentStreamView
+                  agentId={MAIN_AGENT_ID}
+                  serverId={SERVER_ID}
+                  context={AGENT_CONTEXT}
+                  streamItems={streamItems}
+                  streamHead={EMPTY_STREAM_HEAD}
+                  pendingPermissions={NO_PERMISSIONS}
+                  turnPresentation={TURN_PRESENTATION}
+                  canOpenTimelineTopic
+                  subagentReportsConfig={TOPIC_MAIN_REPORTS_CONFIG}
+                />
+              )}
+            </View>
+          </RetainedPanel>
+        </StreamHost>
+      );
+    }
+
+    container.style.width = "1280px";
+    container.style.height = "640px";
+    container.style.display = "flex";
+    container.style.flexDirection = "column";
+    await renderHarness(<DualModePane />);
+
+    // 1. Clicking a topic-attributed report in Topics stays in Topics, lands on the reply, and confirms only after landing.
+    await openReportsDrawer();
+    await vi.waitFor(() => {
+      expect(queryByTestId(document.body, `subagent-report-jump-${topicReportId}`)).not.toBeNull();
+      expect(queryByTestId(document.body, `subagent-report-jump-${untopicedBId}`)).not.toBeNull();
+    });
+    await act(async () => {
+      queryByTestId(document.body, `subagent-report-jump-${topicReportId}`)!.click();
+    });
+    await vi.waitFor(() => {
+      expect(useTopicStreamViewStore.getState().viewModeByAgentKey[agentKey]).toBe("topics");
+      expect(container.querySelector('[data-testid="topic-detail"]')).not.toBeNull();
+      expect(container.querySelector('[data-subagent-report-highlighted="true"]')).not.toBeNull();
+      expect(
+        useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[topicReportId],
+      ).toBe(true);
+    });
+
+    // 2. Clicking an un-topiced exact timeline report (B) from Topics switches the same pane to Timeline,
+    // highlights ONLY exact ID stream-b1-untopiced-b (never identical-text sibling A), and confirms B after landing.
+    await openReportsDrawer();
+    await vi.waitFor(() => {
+      expect(queryByTestId(document.body, `subagent-report-jump-${untopicedBId}`)).not.toBeNull();
+    });
+    await act(async () => {
+      queryByTestId(document.body, `subagent-report-jump-${untopicedBId}`)!.click();
+    });
+    await vi.waitFor(() => {
+      expect(useTopicStreamViewStore.getState().viewModeByAgentKey[agentKey]).toBe("timeline");
+      expect(queryByTestId(container, "b1-timeline-pane")).not.toBeNull();
+      expect(
+        container
+          .querySelector('[data-testid="timeline-subagent-report-stream-b1-untopiced-b"]')
+          ?.getAttribute("data-subagent-report-highlighted"),
+      ).toBe("true");
+      expect(
+        useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[untopicedBId],
+      ).toBe(true);
+    });
+    expect(
+      container
+        .querySelector('[data-testid="timeline-subagent-report-stream-b1-untopiced-a"]')
+        ?.getAttribute("data-subagent-report-highlighted"),
+    ).toBeNull();
+    expect(
+      useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[untopicedAId],
+    ).toBeUndefined();
+    expect(
+      useTopicStreamViewStore.getState().pendingTimelineReportJumpByAgentKey[agentKey],
+    ).toBeNull();
+
+    // 3. Another pane with a different tabId on the same mainAgentId does NOT consume pane A's handoff.
+    useTopicStreamViewStore.getState().requestTimelineReportJump(agentKey, {
+      workspaceId: WORKSPACE_ID,
+      tabId: pane.tabId,
+      report: {
+        id: untopicedAId,
+        reportKind: "confirmation",
+        sourceAgentId: "sub-1",
+        sourceServerId: SERVER_ID,
+        sourceAgentTitle: "Schema Worker",
+        title: identicalText,
+        streamItemId: "stream-b1-untopiced-a",
+        streamMessageId: "stream-b1-untopiced-a",
+        epoch: "ep-b1",
+        seq: 2,
+        reportCreatedAtMs: Date.parse("2026-12-03T10:02:00.000Z"),
+        reportLastActiveAtMs: Date.parse("2026-12-03T10:02:00.000Z"),
+        isMultiTurn: false,
+        isRead: false,
+        isResolved: false,
+        hasWarning: true,
+        orderIndex: 0,
+      },
+    });
+    await renderHarness(
+      <StreamHost client={queryClient} paneFocus={paneFocus} paneValue={OTHER_PANE}>
+        <RetainedPanel active>
+          <View style={STREAM_BOX_1280}>
+            <AgentStreamView
+              agentId={MAIN_AGENT_ID}
+              serverId={SERVER_ID}
+              context={AGENT_CONTEXT}
+              streamItems={streamItems}
+              streamHead={EMPTY_STREAM_HEAD}
+              pendingPermissions={NO_PERMISSIONS}
+              turnPresentation={TURN_PRESENTATION}
+              canOpenTimelineTopic
+              subagentReportsConfig={TOPIC_MAIN_REPORTS_CONFIG}
+            />
+          </View>
+        </RetainedPanel>
+      </StreamHost>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(
+      useTopicStreamViewStore.getState().pendingTimelineReportJumpByAgentKey[agentKey]?.tabId,
+    ).toBe(pane.tabId);
+    expect(
+      useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[untopicedAId],
+    ).toBeUndefined();
+
+    // 4. Unreachable jump (onJump returns false) keeps drawer open and confirmation warning intact;
+    // multi-click race prevents superseded first jump from confirming or highlighting.
+    recordedJumps.length = 0;
+    rejectNextControlledJump = true;
+    const controlledItems = [untopicedReportA, untopicedReportB];
+    await renderHarness(
+      <SubagentReportsHarness
+        panelWidth={1280}
+        items={controlledItems}
+        onJump={recordControlledJump}
+      />,
+    );
+    await openReportsDrawer();
+    await act(async () => {
+      queryByTestId(document.body, `subagent-report-jump-${untopicedAId}`)!.click();
+    });
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).not.toBeNull();
+    expect(
+      queryByTestId(document.body, `subagent-report-accent-${untopicedAId}`)?.getAttribute(
+        "data-warning",
+      ),
+    ).toBe("true");
+    expect(
+      useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[untopicedAId],
+    ).toBeUndefined();
+
+    // Multi-click race: click A then click B before A lands -> stale A onLanded must not confirm or highlight A.
+    rejectNextControlledJump = false;
+    await act(async () => {
+      queryByTestId(document.body, `subagent-report-jump-${untopicedAId}`)!.click();
+    });
+    await openReportsDrawer();
+    await act(async () => {
+      queryByTestId(document.body, `subagent-report-jump-${untopicedBId}`)!.click();
+    });
+    expect(recordedJumps).toHaveLength(2);
+    await act(async () => {
+      recordedJumps[0]?.onLanded();
+    });
+    expect(
+      useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[untopicedAId],
+    ).toBeUndefined();
+    expect(
+      queryByTestId(container, "stream-probe-stream-b1-untopiced-a")?.getAttribute(
+        "data-highlighted",
+      ),
+    ).toBe("false");
   });
 });

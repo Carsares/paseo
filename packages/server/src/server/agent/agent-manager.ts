@@ -261,6 +261,7 @@ import {
 } from "../topic-control/permission.js";
 import type {
   ParentReportDispatch,
+  TopicDelegationScope,
   TopicDelegationStore,
   TopicDelegationTurn,
 } from "./tools/topic-delegation.js";
@@ -2205,7 +2206,7 @@ export class AgentManager {
   >();
   private readonly foregroundDelegationTopics = new WeakMap<
     PendingForegroundRun,
-    AuthoritativeTopicAttribution
+    { attribution: AuthoritativeTopicAttribution; workspaceId: string; mainAgentId: string }
   >();
   private readonly turnTopicAttributions = new Map<
     string,
@@ -9509,9 +9510,10 @@ export class AgentManager {
         rootMessageId: topicFollowupScope.rootMessageId,
       });
     }
+    const delegationAttribution = this.foregroundDelegationTopics.get(pendingRun)?.attribution;
+    if (options?.[restartDelegation] && delegationAttribution) return delegationAttribution;
     const recoveryTopic = this.resolveRecoveryTopicAttribution(agent, options);
     if (recoveryTopic) return recoveryTopic;
-    const delegationAttribution = this.foregroundDelegationTopics.get(pendingRun);
     if (delegationAttribution) return delegationAttribution;
     if (options?.turnAuthorization === "peer-read-only") return undefined;
 
@@ -9738,11 +9740,7 @@ export class AgentManager {
       if (associated) {
         this.foregroundDispatchIds.set(pendingRun, messageId);
         const scope = await this.topicDelegations.readDispatch(original ?? dispatch);
-        const attribution = normalizeTopicAttribution({
-          taskId: scope?.taskId,
-          rootMessageId: scope?.rootMessageId,
-        });
-        if (attribution) this.foregroundDelegationTopics.set(pendingRun, attribution);
+        this.rememberPendingDelegationTopic(pendingRun, scope);
       }
     } catch (err) {
       this.logger.warn(
@@ -9750,6 +9748,17 @@ export class AgentManager {
         "Could not associate pending delegation",
       );
     }
+  }
+
+  private rememberPendingDelegationTopic(
+    run: PendingForegroundRun,
+    scope: TopicDelegationScope | undefined,
+  ): void {
+    if (!scope) return;
+    const { workspaceId, mainAgentId, taskId, rootMessageId } = scope;
+    const attribution = normalizeTopicAttribution({ taskId, rootMessageId });
+    if (attribution)
+      this.foregroundDelegationTopics.set(run, { attribution, workspaceId, mainAgentId });
   }
 
   private async recordPendingReportFollowup(
@@ -9867,7 +9876,7 @@ export class AgentManager {
     run: PendingForegroundRun,
   ): void {
     const observer = this.topicControlObserver;
-    const addresses = this.topicControlAddress(agent, options, attribution);
+    const addresses = this.topicControlAddress(agent, options, attribution, run);
     if (!observer || !addresses) return;
     const {
       workspaceId,
@@ -9912,25 +9921,22 @@ export class AgentManager {
     agent: ActiveManagedAgent,
     options: ForegroundRunMetadata | undefined,
     attribution: AuthoritativeTopicAttribution | undefined,
+    run: PendingForegroundRun,
   ) {
     const workspaceId = agent.workspaceId;
-    const sourceMessageId = options?.clientMessageId;
-    const rootMessageId = attribution?.rootMessageId;
-    if (!workspaceId || !sourceMessageId || !rootMessageId) return;
+    if (!workspaceId) return;
+    const source = this.topicControlSource(workspaceId, options, attribution, run);
+    if (!source) return;
+    const { sourceMessageId, topic, mainAgentId: recoveryMainAgentId } = source;
+    const rootMessageId = topic?.rootMessageId;
+    if (!sourceMessageId || !rootMessageId) return;
     const generation = this.getTopicSessionGeneration(agent.id);
     if (!generation) return;
     const addressed = options?.[topicControlRun];
     if (addressed && addressed.scope.workspaceId !== workspaceId) return;
-    let mainAgentId: string | null | undefined = addressed?.scope.mainAgentId;
-    if (!mainAgentId && agent.activeForegroundDelegation) {
-      mainAgentId = this.localHierarchyParentId(agent.labels);
-    }
-    if (
-      !mainAgentId &&
-      isMainControlAgentLabels(agent.labels) &&
-      this.isMainTopicControlTurn(agent.id, workspaceId, sourceMessageId, attribution, options)
-    )
-      mainAgentId = agent.id;
+    const mainAgentId =
+      (recoveryMainAgentId ?? addressed?.scope.mainAgentId) ||
+      this.inferTopicControlMainAgent(agent, workspaceId, sourceMessageId, topic, options);
     if (!mainAgentId) return;
     return {
       workspaceId,
@@ -9938,9 +9944,45 @@ export class AgentManager {
       generation,
       sourceMessageId,
       rootMessageId,
-      topicKey: attribution.topicKey,
-      taskId: attribution.taskId,
+      topicKey: topic.topicKey,
+      taskId: topic.taskId,
     };
+  }
+
+  private topicControlSource(
+    workspaceId: string,
+    options: ForegroundRunMetadata | undefined,
+    attribution: AuthoritativeTopicAttribution | undefined,
+    run: PendingForegroundRun,
+  ) {
+    if (!options?.[restartDelegation])
+      return { sourceMessageId: options?.clientMessageId, topic: attribution };
+    const recovered = this.foregroundDelegationTopics.get(run);
+    if (!recovered || recovered.workspaceId !== workspaceId) return;
+    // The accepted run's token identifies this continuation of the verified dispatch.
+    return {
+      sourceMessageId: run.token,
+      topic: recovered.attribution,
+      mainAgentId: recovered.mainAgentId,
+    };
+  }
+
+  private inferTopicControlMainAgent(
+    agent: ActiveManagedAgent,
+    workspaceId: string,
+    sourceMessageId: string,
+    topic: AuthoritativeTopicAttribution,
+    options: ForegroundRunMetadata | undefined,
+  ): string | undefined {
+    if (agent.activeForegroundDelegation) {
+      const parent = this.localHierarchyParentId(agent.labels);
+      if (parent) return parent;
+    }
+    if (
+      isMainControlAgentLabels(agent.labels) &&
+      this.isMainTopicControlTurn(agent.id, workspaceId, sourceMessageId, topic, options)
+    )
+      return agent.id;
   }
 
   private isMainTopicControlTurn(

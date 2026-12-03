@@ -76,10 +76,11 @@ export interface UseSubagentReportsControllerInput {
   contentMaxWidth?: number | undefined;
   outlineInset?: number;
   /**
-   * Executes the stream scroll / reveal for `report`. Must invoke `onLanded()` ONLY after the
-   * target row has actually mounted and settled into view (never on failure or before mount).
+   * Executes the stream scroll / reveal for `report`. Return `false` when the target is known to
+   * be unreachable, or `"pending"` to keep the drawer open until landing. Call `onLanded()` only
+   * after the target row has mounted and settled into view.
    */
-  onJumpToReport: (report: SubagentReportEntry, onLanded: () => void) => void;
+  onJumpToReport: (report: SubagentReportEntry, onLanded: () => void) => boolean | "pending" | void;
 }
 
 export interface SubagentReportsController {
@@ -710,28 +711,16 @@ export function useSubagentReportsController(
 
   const handleSelectReport = useCallback(
     (report: SubagentReportEntry) => {
-      const selectionSeq = ++jumpSelectionSeqRef.current;
+      const previousSelectionSeq = jumpSelectionSeqRef.current;
+      const selectionSeq = previousSelectionSeq + 1;
+      jumpSelectionSeqRef.current = selectionSeq;
       const location = locateReportInGroups(groups, report.id);
-      jumpLockUntilRef.current = Date.now() + SCROLL_SPY_LOCK_AFTER_JUMP_MS;
-      lastObservedReportIdRef.current = report.id;
       clearHighlight();
+      let closeDrawerOnLanding = false;
 
-      if (location) {
-        storeSetActiveReportAndPage(scopeKey, report.id, location.kind, location.page);
-      }
-
-      // Directory click explicitly acknowledges a confirmation warning while keeping the report
-      // in the directory; viewport dwell never auto-clears warnings.
-      if (report.hasWarning) {
-        storeMarkReportRead(scopeKey, report.id);
-      }
-
-      if (scopeState.drawerOpen) {
-        storeSetDrawerOpen(scopeKey, false);
-      }
-
-      // Highlight fires ONLY after real landing/mount via `onLanded` for this exact selection.
-      triggerJump(report, () => {
+      // Highlight and confirmation warning acknowledgement fire ONLY after real landing/mount
+      // via `onLanded` for this exact selection; unreachable targets keep the drawer & warning intact.
+      const initiated = triggerJump(report, () => {
         if (
           jumpSelectionSeqRef.current !== selectionSeq ||
           !isActivelyFocusedRef.current ||
@@ -739,8 +728,33 @@ export function useSubagentReportsController(
         ) {
           return;
         }
+        if (report.hasWarning) {
+          storeMarkReportRead(scopeKey, report.id);
+        }
+        if (closeDrawerOnLanding && scopeState.drawerOpen) {
+          storeSetDrawerOpen(scopeKey, false);
+        }
         triggerLandedHighlight(buildHighlightTargetForReport(report));
       });
+      closeDrawerOnLanding = initiated === "pending";
+
+      if (initiated === false) {
+        if (jumpSelectionSeqRef.current === selectionSeq) {
+          jumpSelectionSeqRef.current = previousSelectionSeq;
+        }
+        return;
+      }
+
+      jumpLockUntilRef.current = Date.now() + SCROLL_SPY_LOCK_AFTER_JUMP_MS;
+      lastObservedReportIdRef.current = report.id;
+
+      if (location) {
+        storeSetActiveReportAndPage(scopeKey, report.id, location.kind, location.page);
+      }
+
+      if (scopeState.drawerOpen && !closeDrawerOnLanding) {
+        storeSetDrawerOpen(scopeKey, false);
+      }
     },
     [
       clearHighlight,

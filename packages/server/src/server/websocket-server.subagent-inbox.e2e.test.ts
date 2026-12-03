@@ -13,8 +13,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { createTestLogger } from "../test-utils/test-logger.js";
+import { parseAgentMessages } from "./agent/agent-messages/index.js";
 import { REMOTE_HIERARCHY_DEPTH_LABEL } from "./agent/hierarchy-policy.js";
 import { createJsonFinishSubscriptionStore } from "./agent/finish-subscriptions/internal/json-store.js";
+import { parentReportDispatchSchema } from "./agent/tools/topic-delegation.js";
 import { MessageReceipts } from "./message-receipts/index.js";
 import { DaemonClient, createTestPaseoDaemon } from "./test-utils/index.js";
 import { createTestAgentClients } from "./test-utils/fake-agent-client.js";
@@ -22,12 +24,31 @@ import { VoiceAssistantWebSocketServer } from "./websocket-server.js";
 import { FileBackedWorkspaceRegistry } from "./workspace-registry.js";
 
 test("explicit MCP children wake their direct parent once for an error or approval", async () => {
+  const followupPrompt = "Complete this turn without reporting";
+  const approvalPrompt = "Approval child should run echo hello";
+  const assignments = new Map<string, string>();
+  const reminderDeliveries: string[] = [];
   const handle = await createTestPaseoDaemon({
     agentClients: createTestAgentClients({
       onStartTurn(prompt) {
         const text = JSON.stringify(prompt);
         if (text.includes("Fail explicit first turn") && !text.includes("agent-notification")) {
           throw new Error("Synthetic provider start failure");
+        }
+        const promptText =
+          typeof prompt === "string"
+            ? prompt
+            : prompt
+                .flatMap((block) =>
+                  block.type === "text" && !("mimeType" in block) ? [block.text] : [],
+                )
+                .join("\n");
+        for (const assignment of [followupPrompt, approvalPrompt]) {
+          if (promptText.includes(assignment)) assignments.set(assignment, promptText);
+        }
+        for (const message of parseAgentMessages(promptText) ?? []) {
+          if (message.text.startsWith("Missing parent report:"))
+            reminderDeliveries.push(message.id);
         }
       },
     }),
@@ -37,7 +58,11 @@ test("explicit MCP children wake their direct parent once for an error or approv
   const manager = handle.daemon.agentManager;
   try {
     await client.connect();
-    const parent = await client.createAgent({ provider: "codex", cwd: handle.staticDir });
+    const parent = await client.createAgent({
+      provider: "codex",
+      cwd: handle.staticDir,
+      modeId: "bypassPermissions",
+    });
     await manager.setAgentMainControl(parent.id, true);
     await tool.connect(
       new StreamableHTTPClientTransport(
@@ -53,6 +78,7 @@ test("explicit MCP children wake their direct parent once for an error or approv
           initialPrompt,
           parentReporting: "explicit",
           notifyOnFinish: false,
+          settings: { modeId: "default" },
         },
       });
       // A provider startup failure can return a tool error after registering the child.
@@ -62,39 +88,69 @@ test("explicit MCP children wake their direct parent once for an error or approv
       return child.id;
     };
     const delivered = () =>
-      manager
-        .getTimeline(parent.id)
-        .flatMap((item) =>
-          item.type === "tool_call" && item.agentMessage
-            ? [{ childId: item.agentMessage.sender.id, event: item.agentMessage.event }]
-            : [],
-        );
+      manager.getTimeline(parent.id).flatMap((item) =>
+        item.type === "tool_call" && item.agentMessage
+          ? [
+              {
+                childId: item.agentMessage.sender.id,
+                serverId: item.agentMessage.sender.serverId,
+                event: item.agentMessage.event,
+                text: item.agentMessage.text,
+                callId: item.callId,
+              },
+            ]
+          : [],
+      );
     const watches = () => createJsonFinishSubscriptionStore(handle.paseoHome).list();
+    const reminder = (childId: string, prompt: string) => {
+      const prefix =
+        "For report_to_parent on this assignment, pass this dispatch argument exactly: ";
+      const line = assignments
+        .get(prompt)
+        ?.split("\n")
+        .find((candidate) => candidate.startsWith(prefix));
+      const receipt = line?.slice(prefix.length).split(". Keep this receipt", 1)[0];
+      if (!receipt) throw new Error(`Missing provider dispatch receipt for ${prompt}`);
+      const { messageId } = parentReportDispatchSchema.parse(JSON.parse(receipt));
+      const turn = manager.getAgent(childId)?.lastTurnCompletion?.event;
+      expect(turn).toMatchObject({ type: "turn_completed", turnId: expect.any(String) });
+      return expect.objectContaining({
+        childId,
+        serverId: handle.daemon.getServerId(),
+        event: "finished",
+        text: expect.stringContaining(
+          `Missing parent report: child ${childId} ended its turn without calling report_to_parent for dispatch ${messageId} (turn ${turn?.turnId}).`,
+        ),
+      });
+    };
     const first = await createChild("First failure", "Fail explicit first turn");
-    await expect.poll(delivered, { timeout: 8000 }).toEqual([{ childId: first, event: "errored" }]);
-    const child = await createChild("Followup child", "Complete this turn silently");
+    const firstError = expect.objectContaining({ childId: first, event: "errored" });
+    await expect.poll(delivered, { timeout: 8000 }).toEqual([firstError]);
+    const child = await createChild("Followup child", followupPrompt);
     await expect
       .poll(async () => [
         manager.getAgent(child)?.lifecycle,
         (await watches()).filter((record) => record.childAgentId === child).length,
       ])
       .toEqual(["idle", 0]);
-    expect(delivered()).toEqual([{ childId: first, event: "errored" }]);
+    const firstReminder = reminder(child, followupPrompt);
+    await expect.poll(delivered, { timeout: 8000 }).toEqual([firstError, firstReminder]);
     const followup = await tool.callTool({
       name: "send_agent_prompt",
       arguments: { agentId: child, prompt: "Emit a turn failure" },
     });
     expect(followup.isError, JSON.stringify(followup)).not.toBe(true);
-    await expect.poll(delivered, { timeout: 8000 }).toEqual([
-      { childId: first, event: "errored" },
-      { childId: child, event: "errored" },
-    ]);
-    const approvalChild = await createChild("Approver", "Run echo hello");
+    const failure = [
+      firstError,
+      firstReminder,
+      expect.objectContaining({ childId: child, event: "errored" }),
+    ];
+    await expect.poll(delivered, { timeout: 8000 }).toEqual(failure);
+    const approvalChild = await createChild("Approver", approvalPrompt);
     await expect.poll(() => manager.getPendingPermissions(approvalChild)).toHaveLength(1);
     const approved = [
-      { childId: first, event: "errored" },
-      { childId: child, event: "errored" },
-      { childId: approvalChild, event: "permission-required" },
+      ...failure,
+      expect.objectContaining({ childId: approvalChild, event: "permission-required" }),
     ];
     await expect.poll(delivered, { timeout: 8000 }).toEqual(approved);
     await manager.respondToPermission(
@@ -114,7 +170,13 @@ test("explicit MCP children wake their direct parent once for an error or approv
         { timeout: 6000 },
       )
       .toEqual({ lifecycle: "idle", pending: [], watches: [] });
-    expect(delivered()).toEqual(approved);
+    const approvalReminder = reminder(approvalChild, approvalPrompt);
+    await expect.poll(delivered, { timeout: 8000 }).toEqual([...approved, approvalReminder]);
+    const notifications = delivered();
+    expect(reminderDeliveries.map((id) => `paseo-agent-message:${id}`)).toEqual([
+      notifications[1]!.callId,
+      notifications[4]!.callId,
+    ]);
   } finally {
     await tool.close();
     await client.close();

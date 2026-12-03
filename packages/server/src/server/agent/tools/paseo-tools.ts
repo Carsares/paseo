@@ -8010,6 +8010,8 @@ function createToolCatalog(
       isCurrent,
       taskReport,
       useCurrentContext,
+      // Queue supersession uses the original report identity. Topic Control
+      // resolves the persisted receipt separately when recording evidence.
       turnId: isCurrent
         ? (match?.turnId ?? identity.runToken)
         : (identity?.runToken ?? (ordinaryContext ? initialTurnId : undefined)),

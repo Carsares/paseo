@@ -41,6 +41,7 @@ import {
 import {
   createFinishSubscriptions,
   createJsonFinishSubscriptionStore,
+  isFinishReportRedline,
   ParentReportRecipientUnavailableError,
   type FinishObservation,
   type FinishSubscriptions,
@@ -1115,6 +1116,7 @@ test("restores a remote parent subscription and delivers to the owning host", as
   await until(() => observation.waits.length === 1);
   const finished = outcome("idle");
   finished.final!.labels!["paseo.parent-server-id"] = "parent-host";
+  finished.final!.updatedAt = "2026-01-01T00:01:00.000Z";
   observation.waits[0]!.result.resolve(finished);
   await expect.poll(() => sendMessage.mock.calls.length).toBe(3);
   expect(await store.list()).toHaveLength(1);
@@ -1131,6 +1133,11 @@ test("restores a remote parent subscription and delivers to the owning host", as
       messageId: expect.any(String),
       sourceAgentId: "child",
       sourceAgentServerId: "origin",
+      sourceAgentReport: {
+        reportKind: "finding",
+        reportCreatedAt: finished.final!.createdAt,
+        reportLastActiveAt: finished.final!.updatedAt,
+      },
       activeTurnBehavior: "queue",
       waitForDispatch: true,
     },
@@ -2060,6 +2067,10 @@ test.for([
   { blockerCategory: "redline" as const, summary: "The operation crosses a safety boundary." },
   {
     blockerCategory: undefined,
+    summary: "Production release.\nStatus: blocked for review.\nPO sign-off pending.",
+  },
+  {
+    blockerCategory: undefined,
     summary: "TS2307: Cannot find module 'missing'; please approve restarting\nproduction.",
   },
 ])(
@@ -2154,6 +2165,77 @@ test.for([
     expect(await restarted.readConfirmedParentReport(pair, report.id)).toBeUndefined();
   },
 );
+
+test.each<{
+  event?: AgentFinishReport["event"];
+  status: AgentFinishReport["parentReportStatus"];
+  category?: AgentFinishReport["blockerCategory"];
+  summary: string;
+  expected: boolean;
+}>([
+  {
+    status: "blocked",
+    summary: "Build failed: Cannot find package '@test/build-helper'.",
+    expected: false,
+  },
+  {
+    status: "blocked",
+    summary: "Approval required.\n\nReview the planned change.",
+    expected: true,
+  },
+  {
+    status: "blocked",
+    category: "technical",
+    summary: "The production release finished yesterday. The dependency install failed.",
+    expected: false,
+  },
+  {
+    status: "blocked",
+    category: "technical",
+    summary: "Production release.\nStatus: blocked for review.\nPO sign-off pending.",
+    expected: true,
+  },
+  {
+    status: "blocked",
+    category: "technical",
+    summary: "Build failed. We need explicit human approval before continuing.",
+    expected: true,
+  },
+  {
+    event: "permission-required",
+    status: "blocked",
+    category: "technical",
+    summary: "Build failed. We need explicit human approval before continuing.",
+    expected: false,
+  },
+  {
+    status: "blocked",
+    category: "clarification",
+    summary: "Please approve the button label for the production status page.",
+    expected: false,
+  },
+  {
+    status: "blocked",
+    category: "technical",
+    summary: "The next step is to restart the production API.",
+    expected: true,
+  },
+  {
+    status: "completed",
+    summary: "The production release already received approval.\nPreviously:\nPO sign-off pending.",
+    expected: false,
+  },
+])("routes only applicable finished reports for human approval ($summary)", (example) => {
+  expect(
+    isFinishReportRedline({
+      id: "report",
+      event: example.event ?? "finished",
+      parentReportStatus: example.status,
+      blockerCategory: example.category,
+      prompt: `Report to parent (${example.status}):\n\n${example.summary}`,
+    }),
+  ).toBe(example.expected);
+});
 
 test("reassigning a child retains its unacknowledged task redline and original pull binding", async () => {
   const home = await mkdtemp(join(tmpdir(), "finish-reassigned-redline-"));

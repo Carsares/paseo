@@ -61,6 +61,7 @@ import { computeSeenTopicWatermark } from "./topic-thread-card";
 import {
   ATTENTION_JUMP_OVERALL_DEADLINE_MS,
   buildTopicJumpHighlightTarget,
+  canHandoffUntopicedReportToTimeline,
   findTopicReplyForAttention,
   findUniqueReplyForSubagentReport,
   isNativeWindowRectVisibleInViewport,
@@ -4429,5 +4430,143 @@ describe("TopicStreamList & read-watermark integration", () => {
       "stream-corr-a-only",
       "thread:entry-legacy-vs-corr",
     ]);
+  });
+
+  it("B1 (canHandoffUntopicedReportToTimeline): allows only un-topiced exact timeline reports and keeps topic-attributed reports on the topic path", () => {
+    const timelineReportItem: StreamItem = {
+      kind: "tool_call",
+      id: "stream-untopiced-1",
+      turnId: "turn-1",
+      timestamp: new Date("2026-12-03T10:00:00.000Z"),
+      timelineCursor: { epoch: "ep-1", seq: 5 },
+      payload: {
+        source: "agent",
+        data: {
+          provider: "codex",
+          callId: "paseo-agent-message:msg-untopiced-1",
+          name: "agent_message",
+          status: "completed",
+          error: null,
+          detail: { type: "unknown", input: null, output: null },
+          agentMessage: {
+            event: "message",
+            sender: { id: "sub-1", serverId: SERVER_ID, title: "Worker" },
+            reportKind: "confirmation",
+            text: "Un-topiced confirmation report",
+          },
+        },
+      },
+    };
+
+    expect(
+      canHandoffUntopicedReportToTimeline(
+        {
+          streamItemId: "stream-untopiced-1",
+          epoch: null,
+          seq: null,
+        },
+        [timelineReportItem],
+      ),
+    ).toBe(true);
+
+    expect(
+      canHandoffUntopicedReportToTimeline(
+        {
+          streamMessageId: "stream-untopiced-1",
+          epoch: null,
+          seq: null,
+        },
+        [timelineReportItem],
+      ),
+    ).toBe(true);
+
+    expect(
+      canHandoffUntopicedReportToTimeline(
+        {
+          streamItemId: "stream-unloaded-cursor",
+          epoch: "ep-1",
+          seq: 2,
+        },
+        [timelineReportItem],
+      ),
+    ).toBe(true);
+
+    // Unreachable un-topiced report without loaded item or cursor must NOT switch to Timeline.
+    expect(
+      canHandoffUntopicedReportToTimeline(
+        {
+          streamItemId: "stream-missing",
+          epoch: null,
+          seq: null,
+        },
+        [timelineReportItem],
+      ),
+    ).toBe(false);
+
+    // Topic-attributed reports must NEVER hijack to Timeline even if a matching stream row exists.
+    for (const attributed of [
+      { topicKey: "msg:root-1" },
+      { taskId: "task-1" },
+      { rootMessageId: "root-1" },
+      { threadEntryId: "entry-1" },
+    ]) {
+      expect(
+        canHandoffUntopicedReportToTimeline(
+          {
+            ...attributed,
+            streamItemId: "stream-untopiced-1",
+            epoch: "ep-1",
+            seq: 5,
+          },
+          [timelineReportItem],
+        ),
+      ).toBe(false);
+    }
+
+    // CAS request/acknowledge semantics for pending timeline report handoff.
+    const agentKey = buildTopicAgentKey(SERVER_ID, MAIN_AGENT_ID);
+    const makeReport = (id: string) => ({
+      id: `stream:${id}`,
+      reportKind: "confirmation" as const,
+      sourceAgentId: "sub-1",
+      sourceServerId: SERVER_ID,
+      sourceAgentTitle: "Worker",
+      title: `Report ${id}`,
+      streamItemId: id,
+      epoch: "ep-1",
+      seq: 1,
+      reportCreatedAtMs: 1_000,
+      reportLastActiveAtMs: 1_000,
+      isMultiTurn: false,
+      isRead: false,
+      isResolved: false,
+      hasWarning: true,
+      orderIndex: 0,
+    });
+    const viewStore = useTopicStreamViewStore.getState();
+    const firstId = viewStore.requestTimelineReportJump(agentKey, {
+      workspaceId: WORKSPACE_ID,
+      tabId: "tab-1",
+      report: makeReport("item-1"),
+    });
+    const secondId = viewStore.requestTimelineReportJump(agentKey, {
+      workspaceId: WORKSPACE_ID,
+      tabId: "tab-1",
+      report: makeReport("item-2"),
+    });
+    expect(secondId).toBeGreaterThan(firstId);
+    viewStore.acknowledgeTimelineReportJump(agentKey, firstId);
+    expect(
+      useTopicStreamViewStore.getState().pendingTimelineReportJumpByAgentKey[agentKey],
+    ).toMatchObject({
+      requestId: secondId,
+      workspaceId: WORKSPACE_ID,
+      tabId: "tab-1",
+      report: { id: "stream:item-2" },
+    });
+    viewStore.acknowledgeTimelineReportJump(agentKey, secondId);
+    expect(
+      useTopicStreamViewStore.getState().pendingTimelineReportJumpByAgentKey[agentKey],
+    ).toBeNull();
   });
 });

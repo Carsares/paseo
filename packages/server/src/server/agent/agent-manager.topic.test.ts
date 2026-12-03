@@ -3,7 +3,11 @@ import { MessageReceipts } from "../message-receipts/index.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { PaseoToolCatalog } from "./tools/types.js";
-import { parentReportDispatchSchema } from "./tools/topic-delegation.js";
+import {
+  parentReportDispatchSchema,
+  resolveReportEvidenceTurn,
+  TopicDelegationStore,
+} from "./tools/topic-delegation.js";
 import {
   getOpenAgentTabLabel,
   PARENT_AGENT_ID_LABEL,
@@ -13,6 +17,7 @@ import {
   WORKSPACE_ROLE_LABEL,
 } from "@getpaseo/protocol/agent-labels";
 import { type WSOutboundMessage, WSOutboundMessageSchema } from "@getpaseo/protocol/messages";
+import type { TopicControlView } from "@getpaseo/protocol/topic-control";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { promises as fs } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -28,6 +33,7 @@ import {
   type TestAgentClientOptions,
 } from "../test-utils/fake-agent-client.js";
 import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
+import type { TurnBinding } from "../topic-control/store.js";
 import { topicAnchorsBeforeReset } from "../topic-threads/anchors.js";
 import { TopicThreadStore } from "../topic-threads/store.js";
 import {
@@ -51,7 +57,6 @@ import {
   type AgentStreamEvent,
 } from "./agent-sdk-types.js";
 import { AgentStorage } from "./agent-storage.js";
-import { createJsonFinishSubscriptionStore } from "./finish-subscriptions/index.js";
 import {
   TASK_ID_LABEL,
   TOPIC_ROOT_MESSAGE_ID_LABEL,
@@ -2460,6 +2465,7 @@ async function assertLateDispatchReport(lateReportTiming: "before" | "after") {
       title: "Specialist",
       initialPrompt: "Run first specialist turn",
       notifyOnFinish: false,
+      reportRequired: true,
     });
     const first = created.structuredContent as {
       agentId: string;
@@ -2509,6 +2515,7 @@ async function assertLateDispatchReport(lateReportTiming: "before" | "after") {
       agentId: first.agentId,
       prompt: "Run second specialist turn",
       notifyOnFinish: false,
+      reportRequired: true,
     });
     const second = sent.structuredContent as {
       topicDelegation: { messageId: string; rootMessageId: string };
@@ -2548,6 +2555,35 @@ async function assertLateDispatchReport(lateReportTiming: "before" | "after") {
       [],
     ]);
     firstReportId ??= await reportFirst();
+    const readCoverage = async (rootMessageId: string) => {
+      const { result } = await client.listWorkspaceTopicControl({
+        workspaceId: workspace.id,
+        mainAgentId: mainAgent.id,
+        topicKey: `msg:${rootMessageId}`,
+      });
+      if (result.status !== "ok") throw new Error("Topic Control snapshot unavailable");
+      return result.snapshot.topics[0]?.reportCoverage;
+    };
+    await vi.waitFor(async () => {
+      expect(await readCoverage(first.topicDelegation.rootMessageId)).toMatchObject({
+        received: 1,
+        reports: [
+          {
+            state: "received",
+            sourceMessageId: JSON.stringify([
+              daemon.daemon.getServerId(),
+              first.agentId,
+              firstReportId,
+            ]),
+            evidenceRef: { targetAgentId: first.agentId, turnId: "fake-turn-0" },
+          },
+        ],
+      });
+    });
+    expect(await readCoverage(second.topicDelegation.rootMessageId)).toMatchObject({
+      received: 0,
+      reports: [{ state: "pending" }],
+    });
     expect(await list()).toMatchObject([
       { ...first.topicDelegation, status: "completed", reportIds: [firstReportId] },
       { ...second.topicDelegation, status: "running" },
@@ -4545,7 +4581,7 @@ async function assertRecoveredDispatchReport(recoveryCase: "report" | "reminder"
       notifyOnFinish: false,
     });
     expect(created.isError, JSON.stringify(created.content)).toBeFalsy();
-    const { agentId, topicDelegation: first } = created.structuredContent as {
+    const { agentId: firstAgentId, topicDelegation: first } = created.structuredContent as {
       agentId: string;
       topicDelegation: { messageId: string; rootMessageId: string };
     };
@@ -4562,13 +4598,16 @@ async function assertRecoveredDispatchReport(recoveryCase: "report" | "reminder"
       expect(before.daemon.agentManager.hasInFlightRun(mainAgent.id)).toBe(false),
     );
     await setup.sendMessage(mainAgent.id, "Second topic request", { waitForDispatch: true });
-    const sent = await main.executeTool("send_agent_prompt", {
-      agentId,
-      prompt: "Keep the second dispatch running",
+    const sent = await main.executeTool("create_agent", {
+      provider: "codex/gpt-5.4",
+      title: "Second specialist",
+      initialPrompt: "Keep the second dispatch running",
       notifyOnFinish: false,
+      reportRequired: true,
     });
     expect(sent.isError, JSON.stringify(sent.content)).toBeFalsy();
-    const { topicDelegation: second } = sent.structuredContent as {
+    const { agentId, topicDelegation: second } = sent.structuredContent as {
+      agentId: string;
       topicDelegation: { messageId: string; rootMessageId: string };
     };
     await vi.waitFor(
@@ -4581,7 +4620,7 @@ async function assertRecoveredDispatchReport(recoveryCase: "report" | "reminder"
           {
             rootMessageId: second.rootMessageId,
             delegations: [
-              { messageId: second.messageId, status: "running", turnId: "fake-turn-1" },
+              { messageId: second.messageId, status: "running", turnId: "fake-turn-0" },
             ],
           },
         ]);
@@ -4591,6 +4630,16 @@ async function assertRecoveredDispatchReport(recoveryCase: "report" | "reminder"
     expect(
       await new MessageReceipts(join(before.paseoHome, "agent-requests")).queuedMessages(),
     ).toEqual([]);
+    const interruptedDispatch = parentReportReceipt(
+      sentPrompts.find((prompt) => prompt.includes("Keep the second dispatch running")) ?? "",
+    );
+    const interrupted = before.daemon.agentManager.getActiveTopicControlTurn(agentId);
+    expect(interrupted).toMatchObject({
+      scope: { ...scope, rootMessageId: second.rootMessageId },
+      delegationMessageId: second.messageId,
+      turn: { targetAgentId: agentId, turnId: "fake-turn-0" },
+    });
+    if (!interrupted) throw new Error("Missing interrupted topic turn");
     if (recoveryCase === "reminder") {
       const child = catalogs.get(agentId);
       if (!child) throw new Error("Missing original child tool catalog");
@@ -4598,9 +4647,7 @@ async function assertRecoveredDispatchReport(recoveryCase: "report" | "reminder"
         status: "blocked",
         blockerCategory: "technical",
         summary: "The first run is blocked",
-        dispatch: parentReportReceipt(
-          sentPrompts.find((prompt) => prompt.includes("Keep the second dispatch running")) ?? "",
-        ),
+        dispatch: interruptedDispatch,
       });
       expect(blocked.isError, JSON.stringify(blocked.content)).toBeFalsy();
       expect((await list(setup)).anchors?.[1]?.delegations?.[0]?.reportIds).toHaveLength(1);
@@ -4621,7 +4668,7 @@ async function assertRecoveredDispatchReport(recoveryCase: "report" | "reminder"
         serverId: before.daemon.getServerId(),
         workspaceId: workspace.id,
         messageId: second.messageId,
-        turnId: "fake-turn-1",
+        turnId: interrupted.turn.turnId,
       },
     });
 
@@ -4683,18 +4730,69 @@ async function assertRecoveredDispatchReport(recoveryCase: "report" | "reminder"
         );
         return;
       }
+      const dispatch = parentReportReceipt(
+        sentPrompts.find(
+          (prompt) =>
+            prompt.includes("Continue the interrupted work.") &&
+            prompt.includes("For report_to_parent on this assignment"),
+        ) ?? "",
+      );
+      const manager = after.daemon.agentManager;
+      const recovered = manager.getActiveTopicControlTurn(agentId);
+      expect(recovered).toMatchObject({
+        scope: interrupted.scope,
+        delegationId: interrupted.delegationId,
+        delegationMessageId: interruptedDispatch.messageId,
+        sourceMessageId: dispatch.runToken,
+        turn: { targetAgentId: agentId, turnId: interrupted.turn.turnId },
+      });
+      if (!recovered) throw new Error("Missing recovered topic turn");
+      expect(recovered.turn.sessionGeneration).not.toBe(interrupted.turn.sessionGeneration);
+      expect(dispatch.runToken).not.toBe(interruptedDispatch.runToken);
+      const readTopic = async () => {
+        const { result } = await reader.listWorkspaceTopicControl(recovered.scope);
+        if (result.status !== "ok") throw new Error("Topic Control snapshot unavailable");
+        return result.snapshot.topics[0]!;
+      };
+      held.get("Continue the interrupted work.")!.resolve();
+      await vi.waitFor(() => expect(manager.hasInFlightRun(agentId)).toBe(false));
+      const oldReport = await child.executeTool("report_to_parent", {
+        status: "completed",
+        summary: "Report from before the restart",
+        dispatch: interruptedDispatch,
+      });
+      expect(oldReport.isError, JSON.stringify(oldReport.content)).toBeFalsy();
+      await vi.waitFor(async () => {
+        const topic = await readTopic();
+        expect(topic.milestones).toContainEqual(
+          expect.objectContaining({ phase: "report_received", turn: interrupted.turn }),
+        );
+        expect(topic.reportCoverage).toMatchObject({
+          received: 0,
+          reports: [{ state: "ended_without_report" }],
+        });
+      });
       const report = await child.executeTool("report_to_parent", {
         status: "completed",
         summary: "Finished the interrupted dispatch",
-        dispatch: parentReportReceipt(
-          sentPrompts.find(
-            (prompt) =>
-              prompt.includes("Continue the interrupted work.") &&
-              prompt.includes("For report_to_parent on this assignment"),
-          ) ?? "",
-        ),
+        dispatch,
       });
       expect(report.isError, JSON.stringify(report.content)).toBeFalsy();
+      const { messageId: oldReportId } = oldReport.structuredContent as { messageId: string };
+      const { messageId } = report.structuredContent as { messageId: string };
+      await vi.waitFor(async () => {
+        expect((await readTopic()).reportCoverage).toMatchObject({
+          received: 1,
+          reports: [
+            {
+              state: "received",
+              evidenceRef: recovered.turn,
+              sourceMessageId: JSON.stringify([after.daemon.getServerId(), agentId, messageId]),
+            },
+          ],
+        });
+      });
+      await assertRecoveredReportEvidence(reader, await readTopic(), interrupted, recovered);
       const { anchors } = await list(reader);
       expect(anchors).toMatchObject([
         {
@@ -4704,22 +4802,44 @@ async function assertRecoveredDispatchReport(recoveryCase: "report" | "reminder"
         {
           rootMessageId: second.rootMessageId,
           delegations: [
-            { messageId: second.messageId, status: "completed", reportIds: [expect.any(String)] },
+            {
+              messageId: second.messageId,
+              status: "completed",
+              reportIds: [oldReportId, messageId],
+            },
           ],
         },
       ]);
-      const reports = createJsonFinishSubscriptionStore(
-        after.paseoHome,
-        "finish-followup-reports.json",
-      );
-      expect(await reports.list()).toMatchObject([
-        {
-          rootMessageId: second.rootMessageId,
-          childAgentId: agentId,
-          reportTurnId: "fake-turn-0",
-          report: { parentReportStatus: "completed" },
-        },
-      ]);
+      const store = new TopicDelegationStore(after.paseoHome);
+      const address = { ...scope, serverId: after.daemon.getServerId(), agentId };
+      const delegation = await store.forReport({
+        ...address,
+        turnId: dispatch.runToken,
+        reportId: messageId,
+      });
+      expect(delegation).toMatchObject({
+        messageId: second.messageId,
+        reportRuns: [
+          { reportId: oldReportId, token: interruptedDispatch.runToken },
+          { reportId: messageId, token: dispatch.runToken },
+        ],
+      });
+      if (!delegation) throw new Error("Missing recovered report receipt");
+      expect(resolveReportEvidenceTurn(delegation, messageId, dispatch.runToken)).toMatchObject({
+        turnId: recovered.turn.turnId,
+        sessionGeneration: recovered.turn.sessionGeneration,
+      });
+      expect(
+        resolveReportEvidenceTurn(delegation, messageId, interruptedDispatch.runToken),
+      ).toBeUndefined();
+      expect(
+        await store.forReport({
+          ...address,
+          agentId: firstAgentId,
+          turnId: dispatch.runToken,
+          reportId: messageId,
+        }),
+      ).toBeUndefined();
     } finally {
       await reader.close();
       await after.close();
@@ -4729,6 +4849,39 @@ async function assertRecoveredDispatchReport(recoveryCase: "report" | "reminder"
     await setup.close();
     await before.close();
   }
+}
+
+async function assertRecoveredReportEvidence(
+  reader: DaemonClient,
+  topic: TopicControlView,
+  interrupted: TurnBinding,
+  recovered: TurnBinding,
+) {
+  const originalEvidence = topic.milestones.find(
+    ({ phase, turn }) =>
+      phase === "report_received" && turn.sessionGeneration === interrupted.turn.sessionGeneration,
+  )?.evidenceRef;
+  const recoveredEvidence = topic.reportCoverage.reports[0]?.evidenceRef;
+  if (!originalEvidence || !recoveredEvidence) throw new Error("Missing report evidence");
+  const readEvidence = async (evidenceRef: typeof recoveredEvidence) =>
+    (
+      await reader.getWorkspaceTopicControlEvidence({
+        ...recovered.scope,
+        delegationId: recovered.delegationId,
+        ...evidenceRef,
+      })
+    ).result;
+  expect(await readEvidence(originalEvidence)).toMatchObject({
+    status: "ok",
+    content: { kind: "summary", text: "Report from before the restart" },
+  });
+  expect(await readEvidence(recoveredEvidence)).toMatchObject({
+    status: "ok",
+    content: { kind: "summary", text: "Finished the interrupted dispatch" },
+  });
+  expect(await readEvidence({ ...originalEvidence, ...recovered.turn })).toEqual({
+    status: "unavailable",
+  });
 }
 
 test("a legacy automatic finish alone still cannot wake stale autopilot settings", async () => {

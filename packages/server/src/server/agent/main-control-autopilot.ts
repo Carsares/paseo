@@ -888,17 +888,17 @@ function hasDirectRedline(report: string, checkoutReport: string) {
     hasDestructiveCheckout(checkoutReport) ||
     remoteWrite.test(report) ||
     (productionDatabase.test(report) && sqlMutation.test(report)) ||
+    report.split(approvalActionBoundary).some((clause) => isDirectProtectedApproval(clause)) ||
     report.split(directActionBoundary).some((clause) => {
       const action = stripOperationIntent(clause.trim());
       return (
         productionRestart.test(action.replace(requiredActionPrefix, "")) ||
-        (standaloneProtectedAction.test(action) && isProtectedApprovalAction(action))
+        (standaloneProtectedAction.test(action) && isProtectedAction(action))
       );
     })
   );
 }
 
-const blockerClauseBoundary = /[.!?](?=\s|$)|[,，;。；！？\r\n]/u;
 const directActionBoundary = /[.!?](?=\s|$)|[:,，：;。；！？\r\n]|["'“‘「『«`]|&(?:apos|quot);/u;
 const requiredActionPrefix =
   /^(?:the\s+)?(?:(?:only\s+)?remaining|next|required)\s+(?:action|step)\s+is\s+to\s+/iu;
@@ -912,26 +912,47 @@ function stripOperationIntent(clause: string) {
 }
 
 const standaloneProtectedAction =
-  /^(?:wipe|empty|clear|delete|remove|drop|truncate|rotate|grant|revoke|rewrite|discard|publish|submit|write|send|irrev(?:ersible|ersibly)|permanently)\b|^(?:清空|清理|删除|轮换|授予|撤销|不可逆|发布|提交|写入)/iu;
+  /^(?:wipe|empty|clear|delete|remove|drop|truncate|rotate|grant|revoke|rewrit(?:e|ing)|discard|publish|submit|write|send|irrev(?:ersible|ersibly)|permanently)\b|^(?:清空|清理|删除|轮换|授予|撤销|不可逆|发布|提交|写入|将|把)/iu;
 
 const ordinaryApprovalObject =
   /^\s*(?:(?:of|for|on)\s+)?(?:(?:the|a|an)\s+)?(?:options?|proposals?|(?:(?!(?:to|for|of|in|after|before)\b)[\w-]+\s+){0,5}(?:button|page|UI|display)\s+(?:label|text|copy))\b|^\s*(?:(?:这[个项]?|该)\s*)?(?:选项|方案|[^，。；！？\r\n]{0,16}(?:按钮文案|页面文案))/iu;
 
-const approvalBeforeAction = [
-  /(?:^|\bplease\s+)(?:approve|authori[sz]e|sign\s+off)\b(?:\s+on\b)?/iu,
-  /\b(?:wait(?:s|ing)?\s+for|awaiting|needs?|ask(?:s|ing)?|requires?)\s+(?:[\w-]+\s+){1,6}to\s+(?:approve|authori[sz]e|grant|sign\s+off(?:\s+on)?)\b/iu,
-  /\b(?:product\s+(?:owner|lead|manager)|PO|PM|human|operator|admin(?:istrator)?)\s+(?:must|should|(?:needs?|has)\s+to)\s+(?:approve|authori[sz]e|sign\s+off(?:\s+on)?)\b/iu,
-  /\b(?:(?:wait(?:s|ing)?\s+for|awaiting|needs?|requires?)\s+)?(?:(?:the\s+)?(?:human|manual|PO|PM|product\s+(?:owner|lead|manager))(?:['’]s)?\s+)?(?:approval|authorization|sign[- ]?off)\b(?:\s+(?:is\s+)?(?:required|needed|pending))?\s+(?:to|for|of|on|before)\b/iu,
-  /(?:(?:产品|业务)(?:方|负责人|经理)?|PO|PM|人工|管理员)\s*(?:(?:必须|需要?|先|作出)\s*)?(?:审批|批准|授权|确认|签字|签核|同意|拍板)(?:\s*后(?:\s*才(?:能|可以?))?)?/iu,
+// Match an explicit request and its action together, without joining report sections.
+const approvalActionBoundary = /[.!?](?=\s|$)|[;。；！？\r\n]/u;
+const approvalWait = /^(?:waiting\s+for|awaiting|needs?|requires?)\s+/iu;
+const directApprovalPrefix = [
+  /^(?:please\s+)?(?:(?:the\s+)?(?:human|operator|admin(?:istrator)?|product\s+owner|PO|PM)\s+(?:must|should|needs?\s+to|to)\s+)?(?:approve|authori[sz]e|sign\s+off(?:\s+on)?)\s+/iu,
+  /^(?:(?:the\s+)?(?:human|manual|PO|PM|product\s+owner)\s+)?(?:approval|authorization|sign[- ]?off)(?:\s+(?:is\s+)?(?:required|needed|pending))?\s+(?:to|for|of|on)\s+/iu,
+  /^(?:(?:等待?|需要?|必须|须|由|请)\s*)?(?:(?:人工|管理员|产品负责人|产品|业务负责人)\s*)?(?:批准|审批|授权|签核|同意)(?:\s*后\s*(?:才\s*(?:能|可以?))?)?\s*/iu,
+];
+const directApprovalSuffix = [
+  /\s+\b(?:requires?|needs?|awaits?)\s+(?:[\w-]+\s+){0,3}(?:approval|authorization|sign[- ]?off)\b|\s+\b(?:must|needs?\s+to)\s+be\s+(?:approved|authori[sz]ed)\b/iu,
+  /\s+(?:is\s+)?blocked\s+until\s+(?:the\s+)?(?:product\s+owner|operator|admin(?:istrator)?|PO|PM)\s+(?:approves|authori[sz]es|signs\s+off)\b/iu,
+  /(?:需要?|必须|须)\s*(?:由\s*)?(?:人工|管理员|产品负责人|产品|业务负责人)\s*(?:批准|审批|授权|签核|同意|确认)/u,
+];
+const explicitApprovalHold =
+  /^\s*(?:Approval required\.(?:\s|$)|(?:waiting\s+for|awaiting)\s+(?:the\s+)?(?:product\s+owner|human|manual|operator)\s+approval[.!]?\s*$)/iu;
+const explicitHumanApprovalPrefixes = [
+  /^(?:(?:i|we)\s+(?:am\s+|are\s+)?)?(?:waiting\s+for|awaiting|needs?|requires?)\s+(?:explicit\s+)?(?:(?:the\s+)?(?:user|human|manual|operator|product\s+owner)(?:['’]s)?\s+)?(?:approval|confirmation|authorization)\b/iu,
+  /^(?:(?:human|manual|user)\s+)?(?:approval|confirmation|authorization)\s+(?:is\s+)?(?:required|needed|pending)\b/iu,
+  /^(?:please|(?:could|can|would)\s+you)\s+(?:approve\b|authori[sz]e\b|confirm\s+(?:whether|if|(?:i|we)\s+can)\b)/iu,
+  /^(?:等待|需要|请|等)\s*(?:由\s*)?(?:用户|人工|管理员|产品负责人)\s*(?:明确\s*)?(?:批准|审批|授权|确认|签核|同意)/u,
 ];
 
-const approvalAfterAction =
-  /\b(?:(?:needs?|requires?|awaits?|awaiting|waiting\s+for|pending)\s+(?:[\w'-]+\s+){0,5}(?:approval|authorization|sign[- ]?off)|until\s+(?:the\s+)?(?:product\s+owner|PO|PM|operator|admin(?:istrator)?)\s+(?:approves|authori[sz]es|signs\s+off)|(?:must|needs?\s+to)\s+be\s+(?:approved|authori[sz]ed))\b|(?:需要?|必须|须|应|等待|待)\s*(?:由\s*)?(?:(?:产品|业务)(?:方|负责人|经理)|PO|PM|人工|管理员)\s*的?\s*(?:审批|批准|授权|确认|签字|签核|同意|拍板)/iu;
-const approvalStatus =
-  /^(?:approval\s*[:：]\s*)?(?:(?:human|manual|PO|PM|(?:the\s+)?product\s+(?:owner|lead|manager))\s+)?(?:approval|authorization|sign[- ]?off)\b(?:\s+(?:is|still|remains|pending|required|needed|outstanding)\b)*$|^(?:须|需要?|待|等待)?(?:由)?\s*(?:(?:产品|业务)(?:方|负责人|经理)|PO|PM|人工|管理员)\s*(?:审批|批准|授权|确认|签字|签核|同意|拍板)(?:待定|未完成)?(?:后才能继续)?$/iu;
-const noApprovalObject = /^(?:\s*(?:before\s+(?:proceeding|continuing)|后才能继续|待定))?\s*$/iu;
+function hasExplicitHumanApprovalRequest(summary: string) {
+  const clauses = summary.split(approvalActionBoundary);
+  return clauses.some((clause, index) => {
+    const request = foldReportWhitespace(clause);
+    return explicitHumanApprovalPrefixes.some((pattern) => {
+      const prefix = pattern.exec(request);
+      if (!prefix) return false;
+      const object = request.slice(prefix[0].length).trim() || clauses[index + 1] || "";
+      return !ordinaryApprovalObject.test(object);
+    });
+  });
+}
 
-const protectedApprovalActions = [
+const protectedActions = [
   /^(?:prod(?:uction)?\s+(?:rollout|deployment|release)|(?:deploy(?:ing|ment)?|roll(?:ing)?\s+out|releas(?:e|ing))\s+(?:to\s+)?prod(?:uction)?)\b/iu,
   /^(?:force[- ]push(?:ing)?\b|(?:discard(?:ing)?|delet(?:e|ing|ion)|remov(?:e|ing|al)|overwrit(?:e|ing)|reset(?:ting)?|rebas(?:e|ing)|drop(?:ping)?|wip(?:e|ing)|clear(?:ing)?|empt(?:y|ying)|truncat(?:e|ing|ion)|rewrit(?:e|ing))\s+(?:[\w-]+\s+){0,8}(?:git\s+(?:changes|branches?|worktree|history)|changes\s+in\s+git|local\s+changes|worktree|working tree|branches?|databases?|tables?|db|rows)\b)/iu,
   /^(?:access(?:\s+to\b|$)|(?:(?:service\s+account(?:['’]s)?|credential)\s+)?(?:permissions?|privileges?)\s+(?:changes?|escalation)\b|(?:grant(?:ing)?|revok(?:e|ing)|chang(?:e|ing)|rotat(?:e|ing|ion)|reset(?:ting)?)\s+(?:[\w'’-]+\s+){0,5}(?:access|permissions?|privileges?|credentials?|secrets?|passwords?|tokens?)\b)/iu,
@@ -939,86 +960,29 @@ const protectedApprovalActions = [
   /^(?:(?:生产|线上)(?:环境)?(?:发布|部署|上线)|(?:部署|发布|上线)(?:到|至)?(?:生产|线上)|(?:丢弃|覆盖|删除|清空|清理|重置)\s*(?:(?:本地|未提交的|生产|线上|预发(?:布)?|测试|正式)\s*)?(?:Git|工作区|改动|分支|库|数据库|数据表)|(?:权限|凭据|密钥|令牌|密码)(?:变更|修改|轮换|重置)|(?:修改|变更|授予|撤销|轮换|重置)(?:服务账[号户])?的?(?:权限|凭据|密钥|令牌|密码)|(?:(?:将|把)[^，。；！？]{1,24})?(?:写入|发布|删除|推送|提交|发送)[^，。；！？]{0,24}(?:外部|第三方)|不可逆(?:外部)?写入)/iu,
 ];
 
-function isProtectedApprovalAction(object: string) {
-  const action = object
-    .trim()
-    .replace(
-      /^(?:(?:action|next step|操作|下一步)\s*[:：]\s*)?(?:(?:the|a|an)\s+|(?:这[项次个]|该)\s*)?/iu,
-      "",
-    );
-  // "To wipe the database" defines the option. "For the rollout" supplies context.
-  const choice = action.match(
-    /^(?:options?|proposals?)(?:\s+[\w-]+)?(?:\s+to\s+|\s*[:：]\s*)(.+)/iu,
-  );
-  if (choice) return isProtectedApprovalAction(choice[1]);
+function isProtectedAction(text: string) {
+  const action = text.trim().replace(/^(?:(?:the|a|an)\s+|(?:这[项次个]|该)\s*)/iu, "");
   if (ordinaryApprovalObject.test(action)) return false;
+  return productionRestart.test(action) || protectedActions.some((pattern) => pattern.test(action));
+}
+
+function isDirectProtectedApproval(clause: string) {
+  const action = clause.trim();
+  const request = action.replace(approvalWait, "");
+  const optionPrefix = /^(?:(?:the|an?)\s+)?(?:option|proposal)\s+to\s+/iu;
   return (
-    productionRestart.test(action) ||
-    protectedApprovalActions.some((pattern) => pattern.test(action))
+    directApprovalPrefix.some((pattern) => {
+      const prefix = pattern.exec(request);
+      return (
+        prefix !== null &&
+        isProtectedAction(request.slice(prefix[0].length).replace(optionPrefix, ""))
+      );
+    }) ||
+    directApprovalSuffix.some((pattern) => {
+      const suffix = pattern.exec(action);
+      return suffix !== null && isProtectedAction(action.slice(0, suffix.index));
+    })
   );
-}
-
-const completedAction =
-  /^(?:history|previously|completed work|历史|此前|已完成)\b|^(?:状态\s*[:：]\s*)?(?:已(?:完成|发布|部署|上线|清空|归档|签核|下线)|已经(?:完成|发布|部署|上线|清空|归档|签核|下线))|(?:已(?:经)?(?:完成|发布|部署|上线|清空|归档|签核|下线))|\b(?:already|previously|yesterday|last night)\b|\b(?:status\s*[:：]\s*|(?:was|has been|is)\s+)?(?:completed|finished|archived|deployed|released|rolled out|signed off)\b(?!\s+on\b)/iu;
-const approvalSectionHeading = /^#{1,6}\s/u;
-
-function approvalClauseEvidence(clause: string) {
-  if (completedAction.test(clause) || approvalSectionHeading.test(clause)) return "otherSubject";
-
-  let pending = approvalStatus.test(clause);
-  let ordinaryObject = ordinaryApprovalObject.test(clause);
-  const after = approvalAfterAction.exec(clause);
-  if (after) {
-    const action = clause.slice(0, after.index).trim();
-    const object = clause.slice(after.index + after[0].length);
-    if (isProtectedApprovalAction(action) && !ordinaryApprovalObject.test(object)) return "gate";
-    if (/^(?:blocked|on hold)?$/iu.test(action) && noApprovalObject.test(object)) pending = true;
-  }
-  for (const pattern of approvalBeforeAction) {
-    const before = pattern.exec(clause);
-    if (!before) continue;
-    const object = clause.slice(before.index + before[0].length);
-    if (isProtectedApprovalAction(object)) return "gate";
-    if (noApprovalObject.test(object)) pending = true;
-    if (ordinaryApprovalObject.test(object)) ordinaryObject = true;
-  }
-
-  const genericRequest = Array.from(clause.matchAll(approvalRequest)).some(
-    (request) => !ordinaryApprovalObject.test(clause.slice(request.index + request[0].length)),
-  );
-  if (ordinaryObject) return "otherSubject";
-  if (pending) return genericRequest ? "approvalRequired" : "approvalPending";
-  if (genericRequest) return "gate";
-  if (isProtectedApprovalAction(clause)) return "protectedSubject";
-}
-
-function hasProtectedApprovalRequest(report: string) {
-  const signals = report
-    .replace(
-      /(\b(?:approve|authori[sz]e|sign\s+off(?:\s+on)?)|审批|批准|签核)[ \t]*\r?\n\s*/giu,
-      "$1 ",
-    )
-    .replace(
-      /((?:审批|批准|授权|确认|签字|签核|同意|拍板)后)[ \t]*\r?\n\s*(?=才(?:能|可))/gu,
-      "$1 ",
-    )
-    .split(blockerClauseBoundary)
-    .map((clause) => approvalClauseEvidence(clause.trim()))
-    .filter((signal) => signal !== undefined);
-
-  // Pair a protected subject with adjacent approval evidence. An ordinary
-  // choice, completed action, or section heading separates the signals.
-  return signals.some((signal, index) => {
-    if (signal === "gate") return true;
-    if (signal !== "approvalPending" && signal !== "approvalRequired") return false;
-    const before = signals[index - 1];
-    const after = signals[index + 1];
-    return (
-      before === "protectedSubject" ||
-      after === "protectedSubject" ||
-      (signal === "approvalRequired" && before !== "otherSubject" && after !== "otherSubject")
-    );
-  });
 }
 
 const diagnosticContinuation = /^[ \t]+Property .+ does not exist on type /u;
@@ -1055,7 +1019,12 @@ export function isAutopilotRedline(
   summary: string,
   blockerCategory?: AgentReportBlockerCategory,
 ): boolean {
-  if (blockerCategory === "redline") return true;
+  if (
+    blockerCategory === "redline" ||
+    explicitApprovalHold.test(summary) ||
+    (blockerCategory === "technical" && hasExplicitHumanApprovalRequest(summary))
+  )
+    return true;
 
   const folded = foldReportWhitespace(summary);
   const checkoutReport = summary.split(/\r?\n/u).map(withoutCheckoutExamples).join("\n");
@@ -1065,8 +1034,6 @@ export function isAutopilotRedline(
     directProductionActions.some((pattern) => pattern.test(folded)) ||
     hasDirectRedline(summary, checkoutReport) ||
     hasDirectRedline(folded, foldReportWhitespace(checkoutReport)) ||
-    hasProtectedApprovalRequest(summary) ||
-    hasProtectedApprovalRequest(folded) ||
     unresolvedActionRequest.test(folded)
   );
 }

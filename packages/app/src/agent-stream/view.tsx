@@ -986,6 +986,18 @@ function resolveReportTopicKey(report: SubagentReportEntry): string | undefined 
   return undefined;
 }
 
+function canOpenTopicForSubagentReport(input: {
+  workspaceId: string;
+  workspaceHasTopic: boolean;
+  report: SubagentReportEntry;
+}): boolean {
+  const { workspaceId, workspaceHasTopic, report } = input;
+  if (!workspaceHasTopic || !workspaceId) return false;
+  if (!resolveReportTopicKey(report)) return false;
+  const replyItemId = report.threadEntryId ? `thread:${report.threadEntryId}` : report.streamItemId;
+  return Boolean(replyItemId);
+}
+
 function openTopicForSubagentReport(input: {
   resolvedServerId: string;
   workspaceId: string;
@@ -1018,6 +1030,93 @@ function openTopicForSubagentReport(input: {
   registerPendingTopicReportHighlight(scopeKey, requestId, buildHighlightTargetForReport(report));
   topicViewStore.setViewMode(agentKey, "topics");
   return true;
+}
+
+function scrollLoadedTimelineSubagentReport(input: {
+  loadedItem: StreamItem;
+  requestId: number;
+  presentation: StreamPresentationResult;
+  mountedMessageIds: { has: (messageId: string) => boolean };
+  revealLoadedMessage: (messageId: string) => boolean;
+  setToolCallGroupExpanded: (groupId: string, expanded: boolean) => void;
+  scrollViewportToMessage: (
+    messageId: string,
+    completion: StreamMessageScrollCompletion,
+  ) => boolean;
+  abortRef: React.MutableRefObject<AbortController | null>;
+  counterRef: React.MutableRefObject<number>;
+  onLanded: () => void;
+  onFinished?: (landed: boolean) => void;
+  clearIfCurrent: () => void;
+}): void {
+  const {
+    loadedItem,
+    requestId,
+    presentation,
+    mountedMessageIds,
+    revealLoadedMessage,
+    setToolCallGroupExpanded,
+    scrollViewportToMessage,
+    abortRef,
+    counterRef,
+    onLanded,
+    onFinished,
+    clearIfCurrent,
+  } = input;
+  if (abortRef.current) return;
+  const loadedMessageId = getStreamItemMessageId(loadedItem);
+  if (
+    presentation.turns.hostIdByFoldedMessageId.has(loadedMessageId) &&
+    revealLoadedMessage(loadedMessageId)
+  ) {
+    return;
+  }
+  const scrollRowMessageId = resolveLoadedTopicJumpRowId(
+    loadedItem,
+    presentation,
+    setToolCallGroupExpanded,
+  );
+  if (!mountedMessageIds.has(scrollRowMessageId) && revealLoadedMessage(scrollRowMessageId)) {
+    return;
+  }
+  const request = new AbortController();
+  abortRef.current = request;
+  let retryFrame: number | undefined;
+  let attempts = 0;
+  const finish = (landed: boolean) => {
+    if (abortRef.current === request) {
+      abortRef.current = null;
+    }
+    if (!request.signal.aborted && counterRef.current === requestId && getIsAppActivelyFocused()) {
+      if (landed) onLanded();
+      onFinished?.(landed);
+      clearIfCurrent();
+    } else if (counterRef.current === requestId) {
+      onFinished?.(false);
+      clearIfCurrent();
+    }
+  };
+  const attemptScroll = () => {
+    if (request.signal.aborted) return;
+    if (
+      scrollViewportToMessage(scrollRowMessageId, {
+        signal: request.signal,
+        onSettled: finish,
+      })
+    ) {
+      return;
+    }
+    if (++attempts < 24) retryFrame = requestAnimationFrame(attemptScroll);
+    else finish(false);
+  };
+  request.signal.addEventListener(
+    "abort",
+    () => {
+      if (retryFrame !== undefined) cancelAnimationFrame(retryFrame);
+    },
+    { once: true },
+  );
+  attemptScroll();
 }
 
 function useSubagentReportTimelineJump(input: {
@@ -1063,6 +1162,7 @@ function useSubagentReportTimelineJump(input: {
     requestId: number;
     report: SubagentReportEntry;
     onLanded: () => void;
+    onFinished?: (landed: boolean) => void;
   } | null>(null);
   const counterRef = useRef(0);
   const inFlightRef = useRef<number | null>(null);
@@ -1074,14 +1174,46 @@ function useSubagentReportTimelineJump(input: {
     exhausted: boolean;
   }>({ requestId: 0, attempts: 0, inFlight: false, exhausted: false });
   const abortRef = useRef<AbortController | null>(null);
+  const pendingJumpRef = useRef(pendingJump);
+  pendingJumpRef.current = pendingJump;
   const [fetchTick, setFetchTick] = useState(0);
   const runLoadOlderTimeline = useStableEvent(loadOlderTimeline);
 
-  const requestJump = useStableEvent((report: SubagentReportEntry, onLanded: () => void) => {
-    cancelTailRequest();
-    counterRef.current += 1;
-    setPendingJump({ requestId: counterRef.current, report, onLanded });
-  });
+  const requestJump = useStableEvent(
+    (
+      report: SubagentReportEntry,
+      onLanded: () => void,
+      onFinished?: (landed: boolean) => void,
+    ): boolean | "pending" => {
+      const loadedItem = findLoadedSubagentReportItem(presentation, report, resolvedServerId);
+      let needsHistory = false;
+      if (!loadedItem) {
+        const planned = planUnloadedTimelineSubagentReportJump({
+          report,
+          workspaceHasTopic,
+          hasOlderTimeline,
+          cursorFetchSettled: false,
+          olderHistoryExhausted: false,
+        });
+        if (planned.kind === "stay_timeline") {
+          return false;
+        }
+        if (
+          planned.kind === "open_topic" &&
+          !canOpenTopicForSubagentReport({ workspaceId, workspaceHasTopic, report })
+        ) {
+          return false;
+        }
+        needsHistory = planned.kind !== "open_topic";
+      }
+      const superseded = pendingJumpRef.current;
+      cancelTailRequest();
+      counterRef.current += 1;
+      setPendingJump({ requestId: counterRef.current, report, onLanded, onFinished });
+      superseded?.onFinished?.(false);
+      return needsHistory ? "pending" : true;
+    },
+  );
 
   const activeJumpId = pendingJump?.requestId;
   useEffect(
@@ -1095,8 +1227,10 @@ function useSubagentReportTimelineJump(input: {
 
   useEffect(() => {
     if (!isActive) {
+      const cancelled = pendingJumpRef.current;
       counterRef.current += 1;
       setPendingJump(null);
+      cancelled?.onFinished?.(false);
     }
   }, [isActive]);
 
@@ -1104,78 +1238,38 @@ function useSubagentReportTimelineJump(input: {
     if (!pendingJump) return;
     return subscribeAppActiveFocus((focused) => {
       if (focused) return;
+      const cancelled = pendingJumpRef.current;
       counterRef.current += 1;
       const abort = abortRef.current;
       abortRef.current = null;
       abort?.abort();
       setPendingJump(null);
+      cancelled?.onFinished?.(false);
     });
   }, [pendingJump]);
 
   useEffect(() => {
     if (!pendingJump || !isActive) return;
-    const { requestId, report, onLanded } = pendingJump;
+    const { requestId, report, onLanded, onFinished } = pendingJump;
     const clearIfCurrent = () => {
       setPendingJump((current) => (current?.requestId === requestId ? null : current));
     };
     const loadedItem = findLoadedSubagentReportItem(presentation, report, resolvedServerId);
     if (loadedItem) {
-      if (abortRef.current) return;
-      const loadedMessageId = getStreamItemMessageId(loadedItem);
-      if (
-        presentation.turns.hostIdByFoldedMessageId.has(loadedMessageId) &&
-        revealLoadedMessage(loadedMessageId)
-      ) {
-        return;
-      }
-      const scrollRowMessageId = resolveLoadedTopicJumpRowId(
+      scrollLoadedTimelineSubagentReport({
         loadedItem,
+        requestId,
         presentation,
+        mountedMessageIds,
+        revealLoadedMessage,
         setToolCallGroupExpanded,
-      );
-      if (!mountedMessageIds.has(scrollRowMessageId) && revealLoadedMessage(scrollRowMessageId)) {
-        return;
-      }
-      const request = new AbortController();
-      abortRef.current = request;
-      let retryFrame: number | undefined;
-      let attempts = 0;
-      const finish = (landed: boolean) => {
-        if (abortRef.current === request) {
-          abortRef.current = null;
-        }
-        if (
-          !request.signal.aborted &&
-          counterRef.current === requestId &&
-          getIsAppActivelyFocused()
-        ) {
-          if (landed) onLanded();
-          clearIfCurrent();
-        } else if (counterRef.current === requestId) {
-          clearIfCurrent();
-        }
-      };
-      const attemptScroll = () => {
-        if (request.signal.aborted) return;
-        if (
-          scrollViewportToMessage(scrollRowMessageId, {
-            signal: request.signal,
-            onSettled: finish,
-          })
-        ) {
-          return;
-        }
-        if (++attempts < 24) retryFrame = requestAnimationFrame(attemptScroll);
-        else finish(false);
-      };
-      request.signal.addEventListener(
-        "abort",
-        () => {
-          if (retryFrame !== undefined) cancelAnimationFrame(retryFrame);
-        },
-        { once: true },
-      );
-      attemptScroll();
+        scrollViewportToMessage,
+        abortRef,
+        counterRef,
+        onLanded,
+        onFinished,
+        clearIfCurrent,
+      });
       return;
     }
 
@@ -1206,6 +1300,7 @@ function useSubagentReportTimelineJump(input: {
           onSettledSuccess: () => setFetchTick((value) => value + 1),
           onError: () => {
             handleTimelineHistoryLoadError();
+            onFinished?.(false);
             clearIfCurrent();
           },
         });
@@ -1245,6 +1340,7 @@ function useSubagentReportTimelineJump(input: {
         workspaceHasTopic,
         report,
       });
+      onFinished?.(false);
       clearIfCurrent();
       return;
     }
@@ -1252,6 +1348,7 @@ function useSubagentReportTimelineJump(input: {
     if (report.epoch !== null && report.seq !== null && settledRef.current === requestId) {
       handleTimelineHistoryLoadError();
     }
+    onFinished?.(false);
     clearIfCurrent();
   }, [
     agentId,
@@ -1303,9 +1400,16 @@ function useTimelineSubagentReportsSection(input: {
   const workspaceId = input.subagentReportsConfig?.workspaceId ?? "";
   const workspaceHasTopic = input.subagentReportsConfig?.workspaceHasTopic ?? false;
   const isPaneFocused = input.subagentReportsConfig?.isPaneFocused ?? false;
+  const isActivelyFocused = input.isActive && isPaneFocused && isAppActivelyFocused;
+  const agentKey = buildTopicAgentKey(input.resolvedServerId, input.agentId);
+  const pendingTimelineReportJump = useTopicStreamViewStore((state) =>
+    workspaceId ? (state.pendingTimelineReportJumpByAgentKey[agentKey] ?? null) : null,
+  );
+  const ownedCrossModeJumpRef = useRef<number | null>(null);
+  const isMountedRef = useRef(false);
 
-  const handleJumpToSubagentReport = useSubagentReportTimelineJump({
-    isActive: input.isActive && isPaneFocused && isAppActivelyFocused,
+  const startTimelineReportJump = useSubagentReportTimelineJump({
+    isActive: isActivelyFocused,
     resolvedServerId: input.resolvedServerId,
     workspaceId,
     workspaceHasTopic,
@@ -1323,6 +1427,18 @@ function useTimelineSubagentReportsSection(input: {
     loadOlderTimeline: input.loadOlderTimeline,
   });
 
+  const handleJumpToSubagentReport = useStableEvent(
+    (report: SubagentReportEntry, onLanded: () => void) => {
+      const started = startTimelineReportJump(report, onLanded);
+      if (started && ownedCrossModeJumpRef.current !== null) {
+        const supersededReqId = ownedCrossModeJumpRef.current;
+        ownedCrossModeJumpRef.current = null;
+        useTopicStreamViewStore.getState().acknowledgeTimelineReportJump(agentKey, supersededReqId);
+      }
+      return started;
+    },
+  );
+
   const subagentReports = useSubagentReportsController({
     enabled: Boolean(workspaceId),
     serverId: input.resolvedServerId,
@@ -1333,6 +1449,86 @@ function useTimelineSubagentReportsSection(input: {
     items: input.findItems,
     onJumpToReport: handleJumpToSubagentReport,
   });
+  const subagentReportsRef = useRef(subagentReports);
+  subagentReportsRef.current = subagentReports;
+
+  // Consume cross-mode Topics -> Timeline handoff strictly within the originating main control & pane.
+  useEffect(() => {
+    if (!pendingTimelineReportJump || !workspaceId || !subagentReports.enabled) return;
+    if (pendingTimelineReportJump.workspaceId !== workspaceId) return;
+    if (pendingTimelineReportJump.tabId && pendingTimelineReportJump.tabId !== paneContext?.tabId) {
+      return;
+    }
+    const crossModeReqId = pendingTimelineReportJump.requestId;
+    if (!isActivelyFocused) {
+      if (ownedCrossModeJumpRef.current === crossModeReqId) {
+        ownedCrossModeJumpRef.current = null;
+      }
+      useTopicStreamViewStore.getState().acknowledgeTimelineReportJump(agentKey, crossModeReqId);
+      return;
+    }
+    if (ownedCrossModeJumpRef.current === crossModeReqId) return;
+    ownedCrossModeJumpRef.current = crossModeReqId;
+
+    let finished = false;
+    const finishCrossMode = () => {
+      if (finished) return;
+      finished = true;
+      if (ownedCrossModeJumpRef.current === crossModeReqId) {
+        ownedCrossModeJumpRef.current = null;
+      }
+      useTopicStreamViewStore.getState().acknowledgeTimelineReportJump(agentKey, crossModeReqId);
+    };
+
+    const report = pendingTimelineReportJump.report;
+    const started = startTimelineReportJump(
+      report,
+      () => {
+        if (ownedCrossModeJumpRef.current !== crossModeReqId || !getIsAppActivelyFocused()) {
+          finishCrossMode();
+          return;
+        }
+        const current = subagentReportsRef.current;
+        const projected = current.reports.find((item) => item.id === report.id);
+        if (projected ? projected.hasWarning : report.hasWarning) {
+          current.acknowledgeReport(report.id);
+        }
+        current.triggerLandedHighlight(buildHighlightTargetForReport(report));
+        finishCrossMode();
+      },
+      () => {
+        finishCrossMode();
+      },
+    );
+    if (!started) {
+      finishCrossMode();
+    }
+  }, [
+    agentKey,
+    isActivelyFocused,
+    paneContext?.tabId,
+    pendingTimelineReportJump,
+    startTimelineReportJump,
+    subagentReports.enabled,
+    workspaceId,
+  ]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      const ownedReqId = ownedCrossModeJumpRef.current;
+      if (ownedReqId !== null) {
+        queueMicrotask(() => {
+          if (isMountedRef.current) return;
+          if (ownedCrossModeJumpRef.current === ownedReqId) {
+            ownedCrossModeJumpRef.current = null;
+          }
+          useTopicStreamViewStore.getState().acknowledgeTimelineReportJump(agentKey, ownedReqId);
+        });
+      }
+    };
+  }, [agentKey]);
 
   // When a correlated report was clicked while only its Topic copy was loaded, its Timeline row
   // ID arrives only after older history loads. Enrich the transient highlight target from the

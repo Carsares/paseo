@@ -2961,12 +2961,14 @@ it("scrolls from the authorization drawer to the second pending decision in a to
   await expect.element(drawer.getByRole("button", { name: "First authorization" })).toBeVisible();
   expect(drawer.getByText("Retired business decision").query()).toBeNull();
   await drawer.getByRole("button", { name: "First authorization" }).click();
-  await expect.element(drawer).not.toBeInTheDocument();
-  await expect.element(page.getByTestId("durable-item-card")).toBeVisible();
-  expect(page.getByTestId("durable-item-card").element().textContent).toContain(
-    "First authorization",
-  );
+  await expect.element(drawer).toBeVisible();
+  const card = drawer.getByTestId("durable-item-card");
+  await expect.element(card).toBeVisible();
+  expect(card.element().textContent).toContain("First authorization");
   expect(page.getByTestId("topic-decision-slot-msg:a").query()).toBeNull();
+  await drawer.getByRole("button", { name: i18n.t("common.back") }).click();
+  await expect.element(drawer.getByRole("button", { name: "First authorization" })).toBeVisible();
+  expect(drawer.getByText("Retired business decision").query()).toBeNull();
 });
 
 it.each([31, 32])(
@@ -3207,11 +3209,10 @@ it("reveals a deduplicated report by its original thread reply ID", async () => 
   await expect
     .element(retained.getByTestId("topic-reply-thread-empty-report"))
     .not.toBeInTheDocument();
-  expect(pending()?.attention).toEqual({ kind: "reply", itemId: emptyId });
+  await vi.waitFor(() => expect(pending()).toBeNull());
   expect(
     markRead.mock.calls.some(([input]) => input.timestampMs === Date.parse(empty.updatedAt)),
   ).toBe(false);
-  viewStore.acknowledgeScrollToTopic(agentKey, pending()!.requestId);
 });
 
 it.each([
@@ -5820,4 +5821,75 @@ it("keeps standalone decisions visible and opens the compact task ledger above t
   expectColumnsToAlign(decision, composerColumn as HTMLElement);
   await userEvent.click(page.getByTestId("workspace-task-ledger"));
   await expect.element(page.getByText(i18n.t("workspaceTaskLedger.empty"))).toBeVisible();
+});
+
+it("refuses orphaned auto-recipient side chat quotes without a visible Main panel and binds explicit recipients deterministically", async () => {
+  const sourceAgentId = "main-source-strict-draft";
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const navigate = vi.mocked(navigateToWorkspace).mockClear().mockReturnValue("/workspace");
+  const target = {
+    topicKey: "msg:auto-orphan",
+    rootMessageId: "auto-orphan",
+    routeMode: "auto" as const,
+    promptPreview: "Auto topic",
+  };
+  const sourceKey = buildTopicAgentKey(serverId, sourceAgentId);
+  const baseKey = resolveReplyComposerDraftKey({
+    serverId,
+    workspaceId: pane.workspaceId,
+    agentId: sourceAgentId,
+    target,
+  });
+  const orphanKey = `${baseKey}:unverified-recipient`;
+  const controlSelectionKey = buildTopicControlSelectionKey({
+    serverId,
+    workspaceId: pane.workspaceId,
+    mainAgentId: sourceAgentId,
+    topicKey: target.topicKey,
+  });
+  const explicitKey = scopeCompactReplyDraftKey(baseKey, target, {
+    route: null,
+    explicitDelegationId: "del-explicit",
+  });
+  try {
+    await mountTopicConversation(client, true, 390, false, [quoteAnswer], {
+      sideChatSourceId: sourceAgentId,
+      features: { workspaceTopicControlV1: true },
+    });
+    useTopicStreamViewStore.getState().setActiveReplyTopic(sourceKey, target);
+
+    // 1. Orphaned auto-recipient (no visible Main panel, no explicit delegation): conservative toast, no draft write, no navigation.
+    await quoteTimelinePassage();
+    await expect
+      .element(page.getByText(i18n.t("topicWorkbench.control.targetChanged")))
+      .toBeVisible();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(useDraftStore.getState().getDraftInput(orphanKey)).toBeUndefined();
+    expect(useDraftStore.getState().getDraftInput(baseKey)).toBeUndefined();
+
+    // 2. Explicit recipient selected in store binds deterministically even without a visible Main panel.
+    useTopicStreamViewStore
+      .getState()
+      .setExplicitControlRecipient(controlSelectionKey, "del-explicit");
+    await quoteTimelinePassage();
+    await vi.waitFor(() =>
+      expect(navigate).toHaveBeenCalledExactlyOnceWith({
+        serverId,
+        workspaceId: pane.workspaceId,
+        target: { kind: "agent", agentId: sourceAgentId },
+        asTab: true,
+      }),
+    );
+    expect(useDraftStore.getState().getDraftInput(explicitKey)?.attachments).toEqual([
+      expect.objectContaining({ kind: "quote", text: "Quote this passage" }),
+    ]);
+    expect(useDraftStore.getState().getDraftInput(orphanKey)).toBeUndefined();
+  } finally {
+    navigate.mockRestore();
+    window.getSelection()?.removeAllRanges();
+    useTopicStreamViewStore.getState().setActiveReplyTopic(sourceKey, null);
+    useTopicStreamViewStore.getState().setExplicitControlRecipient(controlSelectionKey, undefined);
+    useDraftStore.getState().clearDraftInput({ draftKey: orphanKey, lifecycle: "abandoned" });
+    useDraftStore.getState().clearDraftInput({ draftKey: explicitKey, lifecycle: "abandoned" });
+  }
 });

@@ -1286,7 +1286,12 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
 }) {
   const { t } = useTranslation();
   // The workspace sheet is for looking; Open as tab brings the agent back with its composer.
-  const paneHost = usePaneContext().host;
+  const { host: paneHost, tabId } = usePaneContext();
+  const panelInstanceIdRef = useRef<symbol | null>(null);
+  if (panelInstanceIdRef.current === null) {
+    panelInstanceIdRef.current = Symbol("agent-panel");
+  }
+  const panelInstanceId = panelInstanceIdRef.current;
   const showsComposer = draft !== null || paneHost !== "sheet";
   // The dock lays out fullscreen for the same session the composer edits in.
   const mainAgentId = useSessionStore((state) => {
@@ -1431,6 +1436,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       <AgentComposerSection
         agentId={agentId}
         serverId={serverId}
+        panelInstanceId={panelInstanceId}
         isPaneFocused={isPaneFocused}
         isArchivingCurrentAgent={isArchivingCurrentAgent}
         archivedAt={agentState.archivedAt}
@@ -1539,7 +1545,14 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       if (!quote.text) return;
       const draftKey = ordinary
         ? buildDraftStoreKey({ serverId, agentId })
-        : resolveVisibleReplyDraftKey(serverId, workspaceId, agentId);
+        : resolveVisibleReplyDraftKey(serverId, workspaceId, agentId, {
+            sourceTabId: tabId,
+            sourcePanelId: panelInstanceId,
+          });
+      if (!draftKey) {
+        toastApi.error(t("topicWorkbench.control.targetChanged"));
+        return;
+      }
       if (isTopicComposerDraftSubmitting(draftKey)) {
         toastApi.error(t("topicWorkbench.topicStream.quoteAfterSending"));
         return;
@@ -2438,6 +2451,7 @@ function DraftComposerSection({
 const AgentComposerSection = memo(function AgentComposerSection({
   agentId,
   serverId,
+  panelInstanceId,
   isPaneFocused,
   isArchivingCurrentAgent,
   archivedAt,
@@ -2454,6 +2468,7 @@ const AgentComposerSection = memo(function AgentComposerSection({
 }: {
   agentId?: string;
   serverId: string;
+  panelInstanceId: symbol;
   isPaneFocused: boolean;
   isArchivingCurrentAgent: boolean;
   archivedAt: Date | null;
@@ -2482,6 +2497,7 @@ const AgentComposerSection = memo(function AgentComposerSection({
     <ActiveAgentComposer
       agentId={agentId}
       serverId={serverId}
+      panelInstanceId={panelInstanceId}
       isPaneFocused={isPaneFocused}
       cwd={cwd}
       isSubmitLoading={isSubmitLoading}
@@ -2500,6 +2516,7 @@ const AgentComposerSection = memo(function AgentComposerSection({
 function ActiveAgentComposer({
   agentId,
   serverId,
+  panelInstanceId,
   isPaneFocused,
   cwd,
   isSubmitLoading,
@@ -2514,6 +2531,7 @@ function ActiveAgentComposer({
 }: {
   agentId: string;
   serverId: string;
+  panelInstanceId: symbol;
   isPaneFocused: boolean;
   cwd: string;
   isSubmitLoading: boolean;
@@ -2655,6 +2673,8 @@ function ActiveAgentComposer({
     workspaceId,
     workspaceHasTopic,
     agentId,
+    tabId,
+    panelInstanceId,
     agentInputDraft,
     onErrorToast,
     onMessageSent,
@@ -3115,13 +3135,38 @@ function topicSelectionKey(target: ActiveTopicReplyTarget) {
 
 // External quote actions resolve the same confirmed scope as the visible composer.
 interface VisibleTopicDraft {
+  tabId: string;
+  panelId: symbol;
   selection: string;
   delegationId?: string;
   key: string;
 }
+
+interface ResolveVisibleReplyDraftOptions {
+  sourceTabId?: string;
+  sourcePanelId?: symbol;
+}
+
 const visibleTopicDrafts = new Map<string, Set<VisibleTopicDraft>>();
 
-function resolveVisibleReplyDraftKey(serverId: string, workspaceId: string, agentId: string) {
+function uniqueVisibleDraftKey(candidates: readonly VisibleTopicDraft[]): string | null {
+  let resolvedKey: string | null = null;
+  for (const candidate of candidates) {
+    if (resolvedKey === null) {
+      resolvedKey = candidate.key;
+    } else if (resolvedKey !== candidate.key) {
+      return null;
+    }
+  }
+  return resolvedKey;
+}
+
+function resolveVisibleReplyDraftKey(
+  serverId: string,
+  workspaceId: string,
+  agentId: string,
+  options?: ResolveVisibleReplyDraftOptions,
+): string | null {
   const state = useTopicStreamViewStore.getState();
   const target = state.activeReplyTopicByAgentKey[buildTopicAgentKey(serverId, agentId)] ?? null;
   if (!target || target.decisionContext) {
@@ -3143,16 +3188,41 @@ function resolveVisibleReplyDraftKey(serverId: string, workspaceId: string, agen
       ]
     : undefined;
   const selection = topicSelectionKey(target);
-  return (
-    (bindings &&
-      [...bindings].findLast(
+  const matching = bindings
+    ? [...bindings].filter(
         (binding) => binding.selection === selection && binding.delegationId === delegationId,
-      )?.key) ??
-    compactTopicReplyDraftKey(
-      resolveReplyComposerDraftKey({ serverId, workspaceId, agentId, target }),
-      target,
-      supportsTopicControl ? { route: null, explicitDelegationId: delegationId } : undefined,
-    )
+      )
+    : [];
+
+  if (options?.sourcePanelId) {
+    const ownPanelMatches = matching.filter(
+      (binding) =>
+        binding.panelId === options.sourcePanelId &&
+        (!options.sourceTabId || binding.tabId === options.sourceTabId),
+    );
+    return ownPanelMatches.length > 0 ? uniqueVisibleDraftKey(ownPanelMatches) : null;
+  }
+
+  if (options?.sourceTabId) {
+    const ownTabMatches = matching.filter((binding) => binding.tabId === options.sourceTabId);
+    if (ownTabMatches.length > 0) {
+      return uniqueVisibleDraftKey(ownTabMatches);
+    }
+  } else if (matching.length > 0) {
+    // Multiple visible panels for the same agent must agree on one exact draft key; never guess.
+    return uniqueVisibleDraftKey(matching);
+  }
+
+  // Without a matching visible panel, bind only when the recipient is explicitly determined.
+  const hasExplicitRecipient =
+    !supportsTopicControl || target.routeMode === "main" || Boolean(delegationId);
+  if (!hasExplicitRecipient) {
+    return null;
+  }
+  return compactTopicReplyDraftKey(
+    resolveReplyComposerDraftKey({ serverId, workspaceId, agentId, target }),
+    target,
+    supportsTopicControl ? { route: null, explicitDelegationId: delegationId } : undefined,
   );
 }
 
@@ -3326,12 +3396,16 @@ function useCompactTopicDraftScope({
   serverId,
   workspaceId,
   agentId,
+  tabId,
+  panelInstanceId,
   activeReplyTopic,
   controlRoute,
 }: {
   serverId: string;
   workspaceId: string;
   agentId: string;
+  tabId: string;
+  panelInstanceId: symbol;
   activeReplyTopic: ActiveTopicReplyTarget | null;
   controlRoute?: ActiveTopicReplyTarget["control"];
 }) {
@@ -3380,9 +3454,12 @@ function useCompactTopicDraftScope({
   });
   const registrationKey = JSON.stringify([serverId, workspaceId, agentId]);
   const explicitDelegationId = controlRoute?.explicitDelegationId;
+  const isRetainedPanelActive = useRetainedPanelActive();
   useLayoutEffect(() => {
-    if (!selectionKey || !topicDraftKey) return;
-    const binding = {
+    if (!isRetainedPanelActive || !selectionKey || !topicDraftKey) return;
+    const binding: VisibleTopicDraft = {
+      tabId,
+      panelId: panelInstanceId,
       selection: selectionKey,
       delegationId: explicitDelegationId,
       key: topicDraftKey,
@@ -3394,11 +3471,23 @@ function useCompactTopicDraftScope({
       bindings.delete(binding);
       if (!bindings.size) visibleTopicDrafts.delete(registrationKey);
     };
-  }, [explicitDelegationId, registrationKey, selectionKey, topicDraftKey]);
+  }, [
+    explicitDelegationId,
+    isRetainedPanelActive,
+    panelInstanceId,
+    registrationKey,
+    selectionKey,
+    tabId,
+    topicDraftKey,
+  ]);
 
   const isCurrentTopicDraft = useCallback(
-    () => resolveVisibleReplyDraftKey(serverId, workspaceId, agentId) === topicDraftKey,
-    [agentId, serverId, topicDraftKey, workspaceId],
+    () =>
+      resolveVisibleReplyDraftKey(serverId, workspaceId, agentId, {
+        sourceTabId: tabId,
+        sourcePanelId: panelInstanceId,
+      }) === topicDraftKey,
+    [agentId, panelInstanceId, serverId, tabId, topicDraftKey, workspaceId],
   );
   return { topicDraftKey, topicBurstDraftKey, isCurrentTopicDraft };
 }
@@ -3459,6 +3548,8 @@ function useActiveTopicComposer({
   workspaceId,
   workspaceHasTopic,
   agentId,
+  tabId,
+  panelInstanceId,
   agentInputDraft,
   onErrorToast,
   onMessageSent,
@@ -3467,6 +3558,8 @@ function useActiveTopicComposer({
   workspaceId: string;
   workspaceHasTopic: boolean;
   agentId: string;
+  tabId: string;
+  panelInstanceId: symbol;
   agentInputDraft: AgentInputDraft;
   onErrorToast?: (message: string) => void;
   onMessageSent: () => void;
@@ -3539,6 +3632,8 @@ function useActiveTopicComposer({
     serverId,
     workspaceId,
     agentId,
+    tabId,
+    panelInstanceId,
     activeReplyTopic,
     controlRoute,
   });

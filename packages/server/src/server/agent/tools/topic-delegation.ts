@@ -34,11 +34,13 @@ const recordSchema = topicDelegationScopeSchema.extend({
   turnId: z.string().optional(),
   priorTurnIds: z.array(z.string()).optional(),
   runToken: z.string().optional(),
+  sessionGeneration: z.string().optional(),
   priorRuns: z
     .array(
       z.object({
         token: z.string().optional(),
         turnId: z.string().optional(),
+        sessionGeneration: z.string().optional(),
         followup: z.literal(true).optional(),
       }),
     )
@@ -115,6 +117,34 @@ function reportRunToken(entry: Record, turnId: string) {
   if (entry.turnId === turnId && !entry.recoveryPending)
     return matching.length ? undefined : entry.runToken;
   return matching.length === 1 ? matching[0]?.token : undefined;
+}
+
+function reportRun(entry: Record, token: string) {
+  const prior = entry.priorRuns?.find((run) => run.token === token);
+  if (prior) return prior;
+  if (entry.runToken === token && !entry.recoveryPending) return entry;
+}
+
+export function resolveReportEvidenceTurn(entry: Record, reportId: string, queuedTurnId: string) {
+  const reserved = entry.reportRuns?.find(({ reportId: id }) => id === reportId);
+  if (!reserved) {
+    // Older queues can carry the provider ID without a receipt reservation.
+    if (
+      entry.runToken === queuedTurnId ||
+      entry.priorRuns?.some(({ token }) => token === queuedTurnId)
+    )
+      return;
+    return { turnId: queuedTurnId };
+  }
+  const run = reportRun(entry, reserved.token);
+  if (!run?.turnId || (queuedTurnId !== reserved.token && queuedTurnId !== run.turnId)) return;
+  const { turnId, sessionGeneration } = run;
+  if (!sessionGeneration) {
+    // A provider may reuse its turn ID after a restart, even for the same dispatch.
+    const otherRuns = [entry, ...(entry.priorRuns ?? [])].filter((candidate) => candidate !== run);
+    if (otherRuns.some((other) => other.turnId === turnId)) return;
+  }
+  return { turnId, sessionGeneration };
 }
 
 function topicKey(entry: TopicDelegationScope) {
@@ -311,7 +341,9 @@ export class TopicDelegationStore {
         (entry.priorRuns ??= []).push({
           token: entry.runToken,
           turnId: entry.recoveryPending ? undefined : entry.turnId,
+          sessionGeneration: entry.sessionGeneration,
         });
+        delete entry.sessionGeneration;
         entry.runToken = runToken;
         entry.recoveryPending = true;
         associated = true;
@@ -409,6 +441,20 @@ export class TopicDelegationStore {
         associated = true;
       },
     ).then(() => associated);
+  }
+
+  bindReportEvidenceTurn(scope: ReportDispatch, runToken: string, sessionGeneration: string) {
+    return this.update(
+      scope.workspaceId,
+      (entry) => {
+        if (!sameDispatch(entry, scope) || entry.mainAgentId !== scope.mainAgentId) return false;
+        const run = reportRun(entry, runToken);
+        return run?.turnId === scope.turnId && !run.sessionGeneration;
+      },
+      (entry) => {
+        reportRun(entry, runToken)!.sessionGeneration = sessionGeneration;
+      },
+    );
   }
 
   async forReport(

@@ -5046,7 +5046,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         sessionCapabilities: {
           list: {},
           ...(setup === "new-only" ? {} : { resume: {} }),
-          ...(outcome === "hang" ? { close: {} } : {}),
+          ...(outcome.endsWith("hang") ? { close: {} } : {}),
         },
         ...(advertise === "yes" ? { _meta: meta } : {}),
       },
@@ -5063,7 +5063,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         replayPrompt(JSON.parse(row));
       }
     }
-    const accepted = outcome === "fallback" ? { [namespace]: { taskPromptReceipt: true } } : meta;
+    const accepted = outcome.startsWith("fallback") ? { [namespace]: { taskPromptReceipt: true } } : meta;
     reply({ sessionId, ...(agree === "yes" ? { _meta: accepted } : {}) });
   } else if (method === "session/prompt") {
     const correlationId = params._meta?.[namespace]?.correlationId;
@@ -5080,6 +5080,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       send(receipt({ correlationId: "another-request" }));
       send(receipt({ accepted: "true" }));
       send(result);
+    } else if (outcome === "fallback-retry") {
+      appendFileSync(history, JSON.stringify(params) + "\n");
+      replayPrompt(params);
+      const rejected = params.prompt.at(-1).text === "declined task";
+      if (correlationId) send(receipt({ accepted: !rejected }));
+      send(result);
     } else if (outcome === "reject") {
       process.stdout.write(encode(receipt({ accepted: false })) + encode(receipt()) + encode(result));
     } else if (outcome === "drop-before") {
@@ -5093,7 +5099,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       send(receipt({ accepted: "true" }));
       send(receipt());
       send(receipt());
-    } else if (outcome === "hang") {
+    } else if (outcome.endsWith("hang")) {
       lateReceipt = receipt();
     } else {
       appendFileSync(history, JSON.stringify(params) + "\n");
@@ -5712,14 +5718,15 @@ describe("ACP session extensions over stdio", () => {
   });
 
   test.each([
-    ["timeout", "load", "resume"],
-    ["timeout", "resume", "resume"],
-    ["timeout", "new-only", "recreate"],
-    ["stop", "load", "resume"],
+    ["timeout", "load", "resume", "hang"],
+    ["timeout", "load", "resume", "fallback-hang"],
+    ["timeout", "resume", "resume", "hang"],
+    ["timeout", "new-only", "recreate", "hang"],
+    ["stop", "load", "resume", "hang"],
   ])(
-    "retires the runtime for a written prompt with no receipt after %s (%s → %s)",
-    async (end, setup, recovery) => {
-      const session = track(await client(true, true, "hang", setup).createSession(config()));
+    "retires the runtime for a written prompt with no receipt after %s (%s → %s, %s)",
+    async (end, setup, recovery, outcome) => {
+      const session = track(await client(true, true, outcome, setup).createSession(config()));
       const accepted = vi.fn();
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       try {
@@ -5757,6 +5764,9 @@ describe("ACP session extensions over stdio", () => {
         expect(await wire("session/close")).toHaveLength(1);
         expect(await wire("session/prompt")).toHaveLength(1);
         expect(accepted).not.toHaveBeenCalled();
+        expect(typeof session.describePersistence()?.metadata?.acpRoleFingerprint).toBe(
+          outcome === "fallback-hang" ? "undefined" : "string",
+        );
         expect(vi.getTimerCount()).toBe(0);
       } finally {
         vi.useRealTimers();
@@ -5795,6 +5805,53 @@ describe("ACP session extensions over stdio", () => {
     expect(accepted).not.toHaveBeenCalled();
     expect(await wire("session/prompt")).toHaveLength(1);
   });
+
+  test.each(["live", "reloaded", "fresh import"])(
+    "resends fallback roles after explicit rejection (%s)",
+    async (mode) => {
+      const provider = client(true, true, "fallback-retry", "preserve");
+      let session = track(await provider.createSession(config()));
+      const accepted = vi.fn();
+      const options = { waitForProviderPrompt: true, onTaskPromptAccepted: accepted };
+      await expect(session.startTurn("declined task", options)).rejects.toThrow(
+        "rejected the task prompt",
+      );
+      const rejected = session.describePersistence()!;
+      expect(rejected.metadata?.acpRoleFingerprint).toBeUndefined();
+      expect(accepted).not.toHaveBeenCalled();
+
+      if (mode !== "live") {
+        await session.close();
+        const reader =
+          mode === "reloaded" ? provider : client(true, true, "fallback-retry", "preserve");
+        session = track(
+          await reader.resumeSession(
+            mode === "reloaded" ? rejected : { ...rejected, metadata: { cwd: directory } },
+            config(),
+          ),
+        );
+        expect(await replayedUserMessages(session)).toEqual([
+          { type: "user_message", text: "declined task", messageId: expect.any(String) },
+        ]);
+      }
+
+      await session.run("accepted task", options);
+      expect(session.describePersistence()?.metadata?.acpRoleFingerprint).toEqual(
+        expect.any(String),
+      );
+      await session.run("next task", options);
+      const roleBlock = expect.objectContaining({
+        type: "text",
+        text: expect.stringContaining(roles.systemPrompt),
+      });
+      expect((await wire("session/prompt")).map((frame) => frame.params.prompt)).toEqual([
+        [roleBlock, { type: "text", text: "declined task" }],
+        [roleBlock, { type: "text", text: "accepted task" }],
+        [{ type: "text", text: "next task" }],
+      ]);
+      expect(accepted).toHaveBeenCalledTimes(2);
+    },
+  );
 
   test.each([
     ["late", "ended without a task receipt"],

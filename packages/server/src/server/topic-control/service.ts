@@ -111,6 +111,7 @@ interface Dependencies {
   available: (scope: WorkspaceScope) => Promise<boolean>;
   logger: Logger;
   publish: (change: TopicControlContentUpdate) => void;
+  captureDelegationReport?: AgentManager["captureDelegationReport"];
   onDelegationCompleted?: (binding: TurnBinding) => void;
 }
 
@@ -464,6 +465,7 @@ export class TopicControlService implements TopicControlObserver {
   observe(event: TopicControlObservation): void {
     if (this.closed) return;
     const { binding } = event;
+    if (event.kind === "started") this.bindReportEvidenceTurn(binding);
     const observedAt = now();
     const promise =
       event.kind === "permission_resolved"
@@ -564,6 +566,28 @@ export class TopicControlService implements TopicControlObserver {
           "Could not save topic control observation",
         ),
       );
+  }
+
+  private bindReportEvidenceTurn(binding: TurnBinding): void {
+    const { delegationMessageId, scope, turn } = binding;
+    if (!delegationMessageId || turn.targetServerId !== this.deps.serverId) return;
+    const manager = this.deps.manager;
+    const receipt = this.deps.captureDelegationReport?.(turn.targetAgentId);
+    if (receipt?.messageId !== delegationMessageId) return;
+    void manager.topicDelegations
+      ?.bindReportEvidenceTurn(
+        {
+          workspaceId: scope.workspaceId,
+          mainAgentId: scope.mainAgentId,
+          messageId: delegationMessageId,
+          serverId: turn.targetServerId,
+          agentId: turn.targetAgentId,
+          turnId: turn.turnId,
+        },
+        receipt.runToken,
+        turn.sessionGeneration,
+      )
+      .catch((err: unknown) => this.deps.logger.warn({ err }, "Could not bind topic report turn"));
   }
 
   private async recordMilestoneDispatch(
@@ -1209,16 +1233,30 @@ export class TopicControlService implements TopicControlObserver {
     const permissions = data.permissions
       .filter((record) => targetMatches(record.binding, topic, record.binding.delegationId))
       .map((record) => this.permissionView(record, access));
+    const currentTurns = new Map(turns.map((turn) => [turn.delegationId, turn]));
     const delegations = topic.delegations.map((entry) =>
-      this.projectDelegation(topic, entry, turns, permissions, data.evidence),
+      this.projectDelegation(
+        topic,
+        entry,
+        currentTurns.get(this.delegationId(topic, entry)),
+        permissions,
+        data.evidence,
+      ),
     );
     const reports = topic.delegations
       .filter((entry) => topic.requiredReports.has(this.delegationId(topic, entry)))
       .sort(
         (a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.messageId.localeCompare(b.messageId),
       )
-      .map((entry) => this.projectReport(topic, entry, data.evidence));
-    const main = turns.findLast((turn) => turn.delegationId === this.mainId(topic));
+      .map((entry) =>
+        this.projectReport(
+          topic,
+          entry,
+          currentTurns.get(this.delegationId(topic, entry)),
+          data.evidence,
+        ),
+      );
+    const main = currentTurns.get(this.mainId(topic));
     if (main) {
       const { targetAgentId, targetServerId } = main.turn;
       const active = this.deps.manager.getActiveTopicControlTurn(targetAgentId);
@@ -1371,13 +1409,12 @@ export class TopicControlService implements TopicControlObserver {
   private projectDelegation(
     topic: Topic,
     entry: Delegation,
-    turns: TopicControlData["turns"],
+    observed: ObservedTurn | undefined,
     permissions: TopicControlPermissionView[],
     evidence: Evidence[],
   ): ProjectedDelegation {
     const delegationId = this.delegationId(topic, entry);
     const recipient = this.getTarget(topic, delegationId)!;
-    const observed = turns.findLast((turn) => turn.delegationId === delegationId);
     const fallback = {
       queued: "queued",
       running: "unknown",
@@ -1409,12 +1446,17 @@ export class TopicControlService implements TopicControlObserver {
     };
   }
 
-  private projectReport(topic: Topic, entry: Delegation, evidence: Evidence[]): Report {
+  private projectReport(
+    topic: Topic,
+    entry: Delegation,
+    observed: ObservedTurn | undefined,
+    evidence: Evidence[],
+  ): Report {
     const delegationId = this.delegationId(topic, entry);
     const recipient = { targetAgentId: entry.agentId, targetServerId: entry.serverId };
-    const report = evidence.findLast(
-      (item) => item.reportState && targetMatches(item.binding, topic, delegationId),
-    );
+    const report = observed
+      ? evidence.findLast((item) => item.reportState && sameBinding(item.binding, observed))
+      : undefined;
     if (report?.reportState)
       return {
         delegationId,
@@ -1428,8 +1470,13 @@ export class TopicControlService implements TopicControlObserver {
           evidenceRef,
         })),
       };
-    if (entry.status === "interrupted") return { delegationId, recipient, state: "cancelled" };
-    if (entry.status === "ended" || entry.status === "error")
+    if (observed ? observed.state === "stopped" : entry.status === "interrupted")
+      return { delegationId, recipient, state: "cancelled" };
+    if (
+      observed
+        ? observed.state === "completed" || observed.state === "failed"
+        : entry.status === "ended" || entry.status === "error"
+    )
       return { delegationId, recipient, state: "ended_without_report" };
     return { delegationId, recipient, state: "pending" };
   }
@@ -2691,6 +2738,7 @@ export class TopicControlService implements TopicControlObserver {
     text: string;
     status: "completed" | "blocked";
     observedAt?: string;
+    sessionGeneration?: string;
     topicEvidence?: ReportTopicEvidence;
     rootMessageId?: string;
     taskId?: string;
@@ -2701,6 +2749,8 @@ export class TopicControlService implements TopicControlObserver {
       turn.delegationId === input.delegationId &&
       turn.turn.turnId === input.turnId &&
       turn.turn.targetAgentId === input.targetAgentId &&
+      (input.sessionGeneration === undefined ||
+        turn.turn.sessionGeneration === input.sessionGeneration) &&
       (!input.topicEvidence ||
         (turn.turn.targetServerId === this.deps.serverId &&
           turn.turn.sessionGeneration === input.topicEvidence.sessionGeneration &&
