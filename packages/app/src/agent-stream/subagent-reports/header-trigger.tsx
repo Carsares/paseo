@@ -20,9 +20,9 @@ export interface SubagentReportsScopeRef {
 }
 
 /**
- * Single unified on-demand directory entry embedded inside the existing workspace overflow menu
- * (`⋯`) for both `WorkspaceHeaderMenuDesktop` (all widths) and `WorkspaceHeaderMenuMobile`.
- * Adds 0 new header buttons, header rows, or persistent rails.
+ * Overflow menu (`⋯`) directory entry for narrow desktop, compact, and mobile widths.
+ * Automatically hides when the wide-screen persistent left rail is already docked so the header
+ * menu does not present a redundant drawer trigger.
  */
 export const SubagentReportsMenuItem = memo(function SubagentReportsMenuItem({
   scope,
@@ -42,7 +42,7 @@ export const SubagentReportsMenuItem = memo(function SubagentReportsMenuItem({
     setDrawerOpen(scopeKey, true);
   }, [scopeKey, setDrawerOpen]);
 
-  if (!scopeKey || !summary || summary.totalCount === 0) {
+  if (!scopeKey || !summary || summary.totalCount === 0 || summary.isWideRailDocked) {
     return null;
   }
 

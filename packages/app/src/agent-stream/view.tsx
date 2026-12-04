@@ -162,11 +162,14 @@ import { resolveTimelineSubagentAction, useTimelineSubagentIndex } from "./timel
 import { buildTopicAgentKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
 import {
   HighlightedSubagentReportContext,
+  SubagentReportDockedRail,
   SubagentReportDrawer,
   buildHighlightTargetForReport,
   buildSubagentReportScopeKey,
+  resolveSubagentReportContentGutters,
   resolveVisibleReportIds,
   useIsSubagentReportHighlighted,
+  useMeasuredPanelWidth,
   useSubagentReportsController,
   type SubagentReportEntry,
 } from "./subagent-reports";
@@ -1393,6 +1396,10 @@ function useTimelineSubagentReportsSection(input: {
   loadOlderTimeline: () => boolean | Promise<boolean>;
   findItems: readonly StreamItem[];
   displayedRows: readonly StreamItem[];
+  streamViewportHostRef: React.RefObject<View | null>;
+  contentMaxWidth: number | undefined;
+  outlineInset: number;
+  chatOutlinePromptCount: number;
 }) {
   const paneContext = useOptionalPaneContext();
   const isAppActivelyFocused = useAppActivelyFocused();
@@ -1400,6 +1407,9 @@ function useTimelineSubagentReportsSection(input: {
   const workspaceId = input.subagentReportsConfig?.workspaceId ?? "";
   const workspaceHasTopic = input.subagentReportsConfig?.workspaceHasTopic ?? false;
   const isPaneFocused = input.subagentReportsConfig?.isPaneFocused ?? false;
+  const panelWidth = useMeasuredPanelWidth(input.streamViewportHostRef, Boolean(workspaceId));
+  const activeChatOutlineInset =
+    input.outlineInset > 0 && input.chatOutlinePromptCount >= 2 ? input.outlineInset : 0;
   const isActivelyFocused = input.isActive && isPaneFocused && isAppActivelyFocused;
   const agentKey = buildTopicAgentKey(input.resolvedServerId, input.agentId);
   const pendingTimelineReportJump = useTopicStreamViewStore((state) =>
@@ -1447,6 +1457,9 @@ function useTimelineSubagentReportsSection(input: {
     workspaceHasTopic,
     isPaneFocused,
     items: input.findItems,
+    panelWidth,
+    contentMaxWidth: input.contentMaxWidth,
+    outlineInset: activeChatOutlineInset,
     onJumpToReport: handleJumpToSubagentReport,
   });
   const subagentReportsRef = useRef(subagentReports);
@@ -1551,9 +1564,36 @@ function useTimelineSubagentReportsSection(input: {
     subagentReports.reportVisibleReportIds(visibleReportIds);
   });
 
+  const effectiveStreamOutlineInset = Math.max(
+    input.outlineInset,
+    subagentReports.effectiveOutlineInset,
+  );
+  const activePromptBarGutters = useMemo(
+    () =>
+      subagentReports.isWideRailDocked
+        ? resolveSubagentReportContentGutters({
+            docked: true,
+            hasReports: subagentReports.totalCount > 0,
+            panelWidth,
+            contentMaxWidth: input.contentMaxWidth,
+            outlineInset: activeChatOutlineInset,
+          })
+        : undefined,
+    [
+      activeChatOutlineInset,
+      input.contentMaxWidth,
+      panelWidth,
+      subagentReports.isWideRailDocked,
+      subagentReports.totalCount,
+    ],
+  );
+
   return {
     subagentReports,
     highlightedSubagentReport,
+    effectiveStreamOutlineInset,
+    activePromptBarGutters,
+    activePromptBarBackdropLeft: subagentReports.isWideRailDocked ? subagentReports.railEnd : 0,
     onVisibleRowIdsChange: subagentReports.enabled ? onVisibleRowIdsChange : undefined,
   };
 }
@@ -1561,21 +1601,39 @@ function useTimelineSubagentReportsSection(input: {
 function renderSubagentReportsOverlay(controller: ReturnType<typeof useSubagentReportsController>) {
   if (!controller.enabled) return null;
   return (
-    <SubagentReportDrawer
-      open={controller.drawerOpen}
-      onClose={controller.closeDrawer}
-      groups={controller.groups}
-      totalCount={controller.totalCount}
-      sortBy={controller.sortBy}
-      groupPages={controller.groupPages}
-      collapsedGroups={controller.collapsedGroups}
-      activeReportId={controller.activeReportId}
-      onSortChange={controller.setSortBy}
-      onToggleGroup={controller.toggleGroupCollapsed}
-      onChangeGroupPage={controller.setGroupPage}
-      onSelectReport={controller.handleSelectReport}
-      onOpenSubagent={controller.handleOpenSubagent}
-    />
+    <>
+      <SubagentReportDockedRail
+        docked={controller.isWideRailDocked}
+        railLeft={controller.railLeft}
+        railWidth={controller.railWidth}
+        groups={controller.groups}
+        totalCount={controller.totalCount}
+        sortBy={controller.sortBy}
+        groupPages={controller.groupPages}
+        collapsedGroups={controller.collapsedGroups}
+        activeReportId={controller.activeReportId}
+        onSortChange={controller.setSortBy}
+        onToggleGroup={controller.toggleGroupCollapsed}
+        onChangeGroupPage={controller.setGroupPage}
+        onSelectReport={controller.handleSelectReport}
+        onOpenSubagent={controller.handleOpenSubagent}
+      />
+      <SubagentReportDrawer
+        open={controller.drawerOpen}
+        onClose={controller.closeDrawer}
+        groups={controller.groups}
+        totalCount={controller.totalCount}
+        sortBy={controller.sortBy}
+        groupPages={controller.groupPages}
+        collapsedGroups={controller.collapsedGroups}
+        activeReportId={controller.activeReportId}
+        onSortChange={controller.setSortBy}
+        onToggleGroup={controller.toggleGroupCollapsed}
+        onChangeGroupPage={controller.setGroupPage}
+        onSelectReport={controller.handleSelectReport}
+        onOpenSubagent={controller.handleOpenSubagent}
+      />
+    </>
   );
 }
 
@@ -2862,9 +2920,13 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       () => [...visibleHistory, ...renderModel.segments.liveHead],
       [renderModel.segments.liveHead, visibleHistory],
     );
+    const streamViewportHostRef = useRef<View | null>(null);
     const {
       subagentReports,
       highlightedSubagentReport,
+      effectiveStreamOutlineInset,
+      activePromptBarGutters,
+      activePromptBarBackdropLeft,
       onVisibleRowIdsChange: handleVisibleRowIdsChange,
     } = useTimelineSubagentReportsSection({
       subagentReportsConfig,
@@ -2883,6 +2945,10 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       loadOlderTimeline: loadRemoteOlder,
       findItems,
       displayedRows,
+      streamViewportHostRef,
+      contentMaxWidth,
+      outlineInset,
+      chatOutlinePromptCount: chatOutline.prompts.length,
     });
     const handleReadingPositionChange = useStableEvent((rowId: string | null) => {
       const row =
@@ -2901,6 +2967,8 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       prompts: chatOutline.prompts,
       activePrompt: chatOutline.activePrompt,
       contentMaxWidth,
+      contentGutters: activePromptBarGutters,
+      backdropLeft: activePromptBarBackdropLeft,
       isPromptLoaded,
       onJumpToPrompt: jumpToOutlinePrompt,
       canReturn: chatOutline.canReturn,
@@ -2931,7 +2999,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
               subagentSpawnMode={spawnTarget?.mode}
               onSpawnSubagentFromSelection={onSpawnSubagentFromSelection}
             >
-              <View style={stylesheet.streamViewportHost}>
+              <View ref={streamViewportHostRef} style={stylesheet.streamViewportHost}>
                 <StreamExpansionProviders
                   toolCallExpansion={toolCallExpansion}
                   userMessageExpansion={userMessageExpansion}
@@ -2966,12 +3034,12 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
                       baseListContentContainerStyle: stylesheet.listContentContainer,
                       forwardListContentContainerStyle: stylesheet.forwardListContentContainer,
                       contentMaxWidth,
-                      outlineInset,
+                      outlineInset: effectiveStreamOutlineInset,
                     })}
                   </NativeReadingEpochContext.Provider>
                 </StreamExpansionProviders>
-                {renderChatOutlineRail(outlineInset, chatOutline, jumpToOutlinePrompt)}
                 {renderSubagentReportsOverlay(subagentReports)}
+                {renderChatOutlineRail(outlineInset, chatOutline, jumpToOutlinePrompt)}
                 {activePromptBar.native}
                 <ScrollToBottomButton
                   nearBottom={nearBottom}

@@ -1,9 +1,20 @@
 import type { AgentReportKind } from "@getpaseo/protocol/agent-message";
 import type { TopicThreadEntry } from "@getpaseo/protocol/messages";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { useTranslation } from "react-i18next";
+import type { View } from "react-native";
 import { useShallow } from "zustand/react/shallow";
 import { useRetainedPanelActive } from "@/components/retained-panel";
+import { useIsCompactFormFactor } from "@/constants/layout";
+import { isNative, isWeb } from "@/constants/platform";
 import { useAppActivelyFocused } from "@/hooks/use-app-visible";
 import { useStableEvent } from "@/hooks/use-stable-event";
 import { getSubagentReportsCopy } from "@/i18n/domains/subagent-reports";
@@ -19,9 +30,14 @@ import { getAgentMessage } from "../agent-interactions";
 import type { HighlightedSubagentReportTarget } from "./context";
 import {
   buildSortedReportGroups,
+  canDockSubagentReportRail,
   clampReportGroupPages,
   locateReportInGroups,
   projectSubagentReports,
+  resolveSubagentReportRailEnd,
+  resolveSubagentReportRailInset,
+  resolveSubagentReportRailLeft,
+  resolveSubagentReportRailWidth,
   type SubagentReportAgentMeta,
   type SubagentReportEntry,
   type SubagentReportGroup,
@@ -98,6 +114,8 @@ export interface SubagentReportsController {
   drawerOpen: boolean;
   isWideRailDocked: boolean;
   railLeft: number;
+  railWidth: number;
+  railEnd: number;
   effectiveOutlineInset: number;
   setSortBy: (sortBy: SubagentReportSortMode) => void;
   toggleGroupCollapsed: (kind: AgentReportKind) => void;
@@ -426,6 +444,76 @@ function useSubagentReportHighlight(scopeKey: string) {
   return { highlightedTarget, triggerLandedHighlight, clearHighlight };
 }
 
+function resolveDockedRailLayout(input: {
+  isActiveFeature: boolean;
+  totalCount: number;
+  panelWidth: number;
+  contentMaxWidth: number | undefined;
+  outlineInset: number;
+  isCompact: boolean;
+  isNative: boolean;
+}) {
+  const hasReports = input.totalCount > 0;
+  const canDockRail = canDockSubagentReportRail({
+    panelWidth: input.panelWidth,
+    contentMaxWidth: input.contentMaxWidth,
+    outlineInset: input.outlineInset,
+    isCompact: input.isCompact,
+    isNative: input.isNative,
+  });
+  const isWideRailDocked = input.isActiveFeature && canDockRail && hasReports;
+  const railWidth = resolveSubagentReportRailWidth(input.panelWidth, input.outlineInset);
+  return {
+    isWideRailDocked,
+    railWidth,
+    railLeft: isWideRailDocked ? resolveSubagentReportRailLeft(input.outlineInset) : 0,
+    railEnd: isWideRailDocked ? resolveSubagentReportRailEnd(input.outlineInset, railWidth) : 0,
+    effectiveOutlineInset: resolveSubagentReportRailInset({
+      docked: isWideRailDocked,
+      hasReports,
+      outlineInset: input.outlineInset,
+      panelWidth: input.panelWidth,
+    }),
+  };
+}
+
+/**
+ * Measures the host pane width synchronously on web mount and across resizes without triggering
+ * layout churn when retained tabs hide (`display: none` -> 0px). Returns `0` on native or when
+ * disabled.
+ */
+export function useMeasuredPanelWidth(
+  containerRef: RefObject<View | null>,
+  enabled = true,
+): number {
+  const [width, setWidth] = useState(0);
+
+  useLayoutEffect(() => {
+    if (!isWeb || !enabled) return;
+    const node = containerRef.current as unknown as HTMLElement | null;
+    if (!node || typeof node.getBoundingClientRect !== "function") return;
+
+    const update = (nextWidth: number) => {
+      // Retained inactive tabs sit under `display: none` and report 0; ignore them.
+      if (!(nextWidth > 0)) return;
+      const rounded = Math.round(nextWidth);
+      setWidth((current) => (current === rounded ? current : rounded));
+    };
+
+    update(node.getBoundingClientRect().width);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const measured =
+        entries[entries.length - 1]?.contentRect.width ?? node.getBoundingClientRect().width;
+      update(measured);
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [containerRef, enabled]);
+
+  return isWeb && enabled ? width : 0;
+}
+
 export function useSubagentReportsController(
   input: UseSubagentReportsControllerInput,
 ): SubagentReportsController {
@@ -438,12 +526,15 @@ export function useSubagentReportsController(
     isPaneFocused,
     items,
     threadEntries: externalThreadEntries,
+    panelWidth = 0,
+    contentMaxWidth,
     outlineInset = 0,
     onJumpToReport,
   } = input;
 
   const { i18n } = useTranslation();
   const copy = getSubagentReportsCopy(i18n.language);
+  const isCompact = useIsCompactFormFactor();
   const isRetainedPanelActive = useRetainedPanelActive();
   const isAppActivelyFocused = useAppActivelyFocused();
   const paneContext = useOptionalPaneContext();
@@ -583,11 +674,16 @@ export function useSubagentReportsController(
     [groups],
   );
 
-  // The report directory opens strictly on demand via the existing workspace overflow menu (`⋯`)
-  // drawer across all desktop and mobile widths, with zero persistent rail or reserved column inset.
-  const isWideRailDocked = false;
-  const railLeft = 0;
-  const effectiveOutlineInset = outlineInset;
+  const { isWideRailDocked, railWidth, railLeft, railEnd, effectiveOutlineInset } =
+    resolveDockedRailLayout({
+      isActiveFeature,
+      totalCount,
+      panelWidth,
+      contentMaxWidth,
+      outlineInset,
+      isCompact,
+      isNative,
+    });
 
   // Publish summary for the workspace overflow menu (`⋯`) without duplicating projection there.
   useEffect(() => {
@@ -598,9 +694,17 @@ export function useSubagentReportsController(
     storePublishSummary(scopeKey, {
       totalCount,
       warningCount,
-      isWideRailDocked: false,
+      isWideRailDocked,
     });
-  }, [isActiveFeature, scopeKey, storeClearSummary, storePublishSummary, totalCount, warningCount]);
+  }, [
+    isActiveFeature,
+    isWideRailDocked,
+    scopeKey,
+    storeClearSummary,
+    storePublishSummary,
+    totalCount,
+    warningCount,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -609,12 +713,13 @@ export function useSubagentReportsController(
   }, [scopeKey, storeClearSummary]);
 
   // Global Portal/Modal drawer MUST close immediately and stay closed whenever the panel leaves
-  // active/focused foreground state (workspace/tab switch, pane blur, app/window/Android blur).
+  // active/focused foreground state (workspace/tab switch, pane blur, app/window/Android blur)
+  // or widens enough for the persistent left rail to dock.
   const isActivelyFocused =
     isActiveFeature && isRetainedPanelActive && isPaneFocused && isAppActivelyFocused;
   const isActivelyFocusedRef = useRef(isActivelyFocused);
   isActivelyFocusedRef.current = isActivelyFocused;
-  const canShowDrawer = isActivelyFocused && totalCount > 0;
+  const canShowDrawer = isActivelyFocused && totalCount > 0 && !isWideRailDocked;
 
   useLayoutEffect(() => {
     if (!canShowDrawer && scopeState.drawerOpen) {
@@ -844,6 +949,8 @@ export function useSubagentReportsController(
     drawerOpen: canShowDrawer && scopeState.drawerOpen,
     isWideRailDocked,
     railLeft,
+    railWidth,
+    railEnd,
     effectiveOutlineInset,
     setSortBy,
     toggleGroupCollapsed,

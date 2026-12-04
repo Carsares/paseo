@@ -14,9 +14,13 @@ export {
 export { SubagentReportsMenuItem, type SubagentReportsScopeRef } from "./header-trigger";
 export {
   SUBAGENT_REPORT_KIND_ORDER,
+  SUBAGENT_REPORT_MIN_CONTENT_WIDTH,
+  SUBAGENT_REPORT_MIN_DOCK_AVAILABLE_WIDTH,
   SUBAGENT_REPORT_PAGE_SIZE,
   SUBAGENT_REPORT_RAIL_GAP,
   SUBAGENT_REPORT_RAIL_LEFT,
+  SUBAGENT_REPORT_RAIL_MAX_WIDTH,
+  SUBAGENT_REPORT_RAIL_MIN_WIDTH,
   SUBAGENT_REPORT_RAIL_WIDTH,
   buildCanonicalSubagentReportId,
   buildSortedReportGroups,
@@ -31,9 +35,11 @@ export {
   resolveBoundReplyReportId,
   resolveBoundReplyReportIdFromParts,
   resolveCanonicalSubagentReportIdForStreamItem,
+  resolveSubagentReportContentGutters,
   resolveSubagentReportRailEnd,
   resolveSubagentReportRailInset,
   resolveSubagentReportRailLeft,
+  resolveSubagentReportRailWidth,
   resolveVisibleReportIds,
   sliceReportGroupPage,
   type BoundReplyQuoteCandidate,
@@ -61,6 +67,7 @@ export {
 } from "./store";
 export {
   buildHighlightTargetForReport,
+  useMeasuredPanelWidth,
   useSubagentReportsController,
   type SubagentReportsController,
   type UseSubagentReportsControllerInput,

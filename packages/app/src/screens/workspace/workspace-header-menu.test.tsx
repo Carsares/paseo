@@ -374,6 +374,19 @@ describe("WorkspaceHeaderMenuMobile", () => {
     clickTestId("workspace-header-subagent-reports");
     expect(useSubagentReportsStore.getState().scopes[scopeKey]?.drawerOpen).toBe(true);
 
+    // Entry hides when wide-screen docked rail is already visible to avoid a redundant drawer trigger.
+    act(() => {
+      useSubagentReportsStore.getState().setDrawerOpen(scopeKey, false);
+      useSubagentReportsStore.getState().publishSummary(scopeKey, {
+        totalCount: 3,
+        warningCount: 1,
+        isWideRailDocked: true,
+      });
+    });
+    clickTestId("workspace-header-menu-trigger");
+    expect(container.querySelector('[data-testid="workspace-header-subagent-reports"]')).toBeNull();
+    clickTestId("workspace-header-menu-trigger");
+
     // Entry hides when there are 0 reports.
     act(() => {
       useSubagentReportsStore.getState().publishSummary(scopeKey, {

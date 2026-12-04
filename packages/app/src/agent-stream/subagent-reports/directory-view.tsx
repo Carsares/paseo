@@ -2,7 +2,7 @@ import type { AgentReportKind } from "@getpaseo/protocol/agent-message";
 import { ArrowUpRight, ChevronDown, ChevronLeft, ChevronRight } from "lucide-react-native";
 import { memo, useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Text, View } from "react-native";
+import { ScrollView, Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { ToolbarButton } from "@/components/ui/pane-content-toolbar";
 import { PressHighlight } from "@/components/ui/press-highlight";
@@ -12,9 +12,11 @@ import { isNative } from "@/constants/platform";
 import { usePointerCapabilities } from "@/hooks/pointer-capabilities";
 import { getSubagentReportsCopy, type SubagentReportsCopy } from "@/i18n/domains/subagent-reports";
 import type { Theme } from "@/styles/theme";
+import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
 import { HoverEnvelope } from "../topic-card/hover-envelope";
 import { TopicControlSurface } from "../topic-card/topic-control-surface";
 import {
+  SUBAGENT_REPORT_RAIL_WIDTH,
   formatReportTimestamp,
   sliceReportGroupPage,
   type SubagentReportEntry,
@@ -372,18 +374,54 @@ const SubagentReportRow = memo(function SubagentReportRow({
 export interface SubagentReportDockedRailProps extends SubagentReportDirectoryContentProps {
   docked: boolean;
   railLeft: number;
+  railWidth?: number;
   topOffset?: number;
   bottomOffset?: number;
 }
 
 /**
- * Retired persistent wide-screen docked rail. Kept as a no-op export so barrel re-exports
- * stay type-compatible while the directory opens exclusively on demand via `SubagentReportDrawer`.
+ * Wide-screen persistent left directory rail docked beside the Main Session conversation column.
+ * Renders nothing when not docked or when the session has 0 visible report entries.
  */
-export const SubagentReportDockedRail = memo(function SubagentReportDockedRail(
-  _props: SubagentReportDockedRailProps,
-) {
-  return null;
+export const SubagentReportDockedRail = memo(function SubagentReportDockedRail({
+  docked,
+  railLeft,
+  railWidth = SUBAGENT_REPORT_RAIL_WIDTH,
+  topOffset = 0,
+  bottomOffset = 0,
+  ...contentProps
+}: SubagentReportDockedRailProps) {
+  const { i18n } = useTranslation();
+  const copy = getSubagentReportsCopy(i18n.language);
+
+  if (!docked || contentProps.groups.length === 0) {
+    return null;
+  }
+
+  return (
+    <View
+      testID="subagent-reports-rail"
+      accessibilityLabel={copy.title}
+      style={[
+        styles.dockedRail,
+        inlineUnistylesStyle({
+          left: railLeft,
+          width: railWidth,
+          top: topOffset,
+          bottom: bottomOffset,
+        }),
+      ]}
+    >
+      <ScrollView
+        style={styles.dockedRailScroll}
+        contentContainerStyle={styles.dockedRailScrollContent}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+      >
+        <SubagentReportDirectoryContent {...contentProps} />
+      </ScrollView>
+    </View>
+  );
 });
 
 export interface SubagentReportDrawerProps extends SubagentReportDirectoryContentProps {
@@ -414,6 +452,23 @@ export const SubagentReportDrawer = memo(function SubagentReportDrawer({
 });
 
 const styles = StyleSheet.create((theme) => ({
+  dockedRail: {
+    position: "absolute",
+    zIndex: 1,
+    backgroundColor: theme.colors.surface0,
+    borderRightWidth: theme.borderWidth[1],
+    borderRightColor: theme.colors.border,
+    overflow: "hidden",
+  },
+  dockedRailScroll: {
+    flex: 1,
+  },
+  dockedRailScrollContent: {
+    paddingTop: theme.spacing[3],
+    paddingBottom: theme.spacing[4],
+    paddingRight: theme.spacing[2],
+    paddingLeft: theme.spacing[1],
+  },
   contentRoot: {
     gap: theme.spacing[2],
     minWidth: 0,
@@ -429,7 +484,7 @@ const styles = StyleSheet.create((theme) => ({
     flex: 1,
     minWidth: 0,
     fontSize: theme.fontSize.sm,
-    fontWeight: theme.fontWeight.semibold,
+    fontWeight: theme.fontWeight.medium,
     color: theme.colors.foregroundMuted,
   },
   headerTotal: {
@@ -443,6 +498,9 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     justifyContent: "space-between",
     gap: theme.spacing[2],
+    paddingBottom: theme.spacing[2],
+    borderBottomWidth: theme.borderWidth[1],
+    borderBottomColor: theme.colors.border,
   },
   groupsList: {
     gap: theme.spacing[3],
@@ -468,7 +526,7 @@ const styles = StyleSheet.create((theme) => ({
   },
   groupTitle: {
     fontSize: theme.fontSize.sm,
-    fontWeight: theme.fontWeight.semibold,
+    fontWeight: theme.fontWeight.medium,
     color: theme.colors.foregroundMuted,
   },
   groupTitleWarning: {

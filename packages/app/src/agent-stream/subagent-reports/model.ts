@@ -15,13 +15,22 @@ export const SUBAGENT_REPORT_KIND_ORDER: readonly AgentReportKind[] = [
 ];
 
 /**
- * Rail width + margins keep `railEnd = 12 + 200 + 12 = 224px`.
- * With `contentMaxWidth = 820px`, symmetrical centering requires `2 * 224 + 820 = 1268px`,
- * so both 1280px and 1440px viewports dock the rail with 0px shift and 0px column compression.
+ * Adaptive left rail width (`204–224px`, never exceeding `228px`) paired with practical desktop
+ * docking:
+ * - Requires at least `960px` of panel width after subtracting any active `outlineInset`, plus
+ *   `>= 640px` remaining for the readable content column.
+ * - On ultra-wide / `1280px+` default columns (`820px`), `resolveChatColumnGutters` keeps the
+ *   content column dead-center with `0px` shift and `0px` compression.
+ * - On typical 14"/15" laptop widths (`960–1276px`), `paddingLeft = railEnd` shifts the content
+ *   column cleanly beside the rail with zero overlap against text or `ChatOutlineRail`.
  */
-export const SUBAGENT_REPORT_RAIL_WIDTH = 200;
+export const SUBAGENT_REPORT_RAIL_MIN_WIDTH = 204;
+export const SUBAGENT_REPORT_RAIL_MAX_WIDTH = 224;
+export const SUBAGENT_REPORT_RAIL_WIDTH = SUBAGENT_REPORT_RAIL_MIN_WIDTH;
 export const SUBAGENT_REPORT_RAIL_GAP = 12;
 export const SUBAGENT_REPORT_RAIL_LEFT = 12;
+export const SUBAGENT_REPORT_MIN_DOCK_AVAILABLE_WIDTH = 960;
+export const SUBAGENT_REPORT_MIN_CONTENT_WIDTH = 640;
 
 const AGENT_MESSAGE_CALL_ID_PREFIX = "paseo-agent-message:";
 const CANONICAL_REPORT_PREFIX = "report:";
@@ -849,21 +858,31 @@ export function locateReportInGroups(
   return null;
 }
 
+export function resolveSubagentReportRailWidth(panelWidth?: number, outlineInset = 0): number {
+  if (!(panelWidth && panelWidth > 0)) return SUBAGENT_REPORT_RAIL_MIN_WIDTH;
+  const availableWidth = Math.max(0, panelWidth - Math.max(0, outlineInset));
+  if (availableWidth >= 1360) return SUBAGENT_REPORT_RAIL_MAX_WIDTH;
+  if (availableWidth >= 1300) return 216;
+  return SUBAGENT_REPORT_RAIL_MIN_WIDTH;
+}
+
 export function resolveSubagentReportRailLeft(outlineInset: number): number {
   return outlineInset > 0 ? outlineInset + 4 : SUBAGENT_REPORT_RAIL_LEFT;
 }
 
-export function resolveSubagentReportRailEnd(outlineInset: number): number {
-  return (
-    resolveSubagentReportRailLeft(outlineInset) +
-    SUBAGENT_REPORT_RAIL_WIDTH +
-    SUBAGENT_REPORT_RAIL_GAP
-  );
+export function resolveSubagentReportRailEnd(
+  outlineInset: number,
+  railWidth: number = SUBAGENT_REPORT_RAIL_WIDTH,
+): number {
+  return resolveSubagentReportRailLeft(outlineInset) + railWidth + SUBAGENT_REPORT_RAIL_GAP;
 }
 
 /**
- * Requires symmetrical left & right clearance (`2 * railEnd + contentMaxWidth`) so docking the
- * left rail NEVER compresses `contentMaxWidth` and NEVER shifts the centered column off-center.
+ * Docks the left report rail on non-compact web/desktop panes whenever the pane has enough width
+ * after deducting any active `outlineInset` (`>= 960px`) and still leaves a comfortable content
+ * column (`>= 640px`). Works for Default (`820px`), Wide (`1200px`), and Full (`undefined`)
+ * content widths; only truly narrow panes (`< 960px` available), compact layouts, or native
+ * platforms fall back to the on-demand overflow drawer.
  */
 export function canDockSubagentReportRail(input: {
   panelWidth: number;
@@ -872,27 +891,77 @@ export function canDockSubagentReportRail(input: {
   isCompact: boolean;
   isNative: boolean;
 }): boolean {
-  if (input.isNative || input.isCompact || input.contentMaxWidth === undefined) {
+  if (input.isNative || input.isCompact) {
     return false;
   }
   if (!(input.panelWidth > 0)) return false;
-  const railEnd = resolveSubagentReportRailEnd(input.outlineInset);
-  const requiredWidth = 2 * railEnd + input.contentMaxWidth;
-  return input.panelWidth >= requiredWidth;
+  const safeOutlineInset = Math.max(0, input.outlineInset);
+  const availableWidth = input.panelWidth - safeOutlineInset;
+  if (availableWidth < SUBAGENT_REPORT_MIN_DOCK_AVAILABLE_WIDTH) {
+    return false;
+  }
+  const railWidth = resolveSubagentReportRailWidth(input.panelWidth, safeOutlineInset);
+  const railEnd = resolveSubagentReportRailEnd(safeOutlineInset, railWidth);
+  const remainingContentWidth = input.panelWidth - railEnd - CHAT_COLUMN_BASE_GUTTER;
+  return remainingContentWidth >= SUBAGENT_REPORT_MIN_CONTENT_WIDTH;
 }
 
 /**
  * Returns the `outlineInset` passed into `resolveChatColumnGutters` (which adds `CHAT_COLUMN_BASE_GUTTER`
- * on top). Subtracting `CHAT_COLUMN_BASE_GUTTER` aligns `paddingLeft = railEnd` and `paddingRight = railEnd`.
+ * on top). Subtracting `CHAT_COLUMN_BASE_GUTTER` aligns `paddingLeft = railEnd` while letting
+ * `resolveChatColumnGutters` keep `paddingRight` symmetrical when slack allows and smoothly relax
+ * to `CHAT_COLUMN_BASE_GUTTER` on laptop widths (`960–1276px`) without ever overlapping the rail.
  */
 export function resolveSubagentReportRailInset(input: {
   docked: boolean;
   hasReports: boolean;
   outlineInset: number;
+  panelWidth?: number;
 }): number {
   if (!input.docked || !input.hasReports) return input.outlineInset;
-  const railEnd = resolveSubagentReportRailEnd(input.outlineInset);
-  return Math.max(input.outlineInset, railEnd - CHAT_COLUMN_BASE_GUTTER);
+  const safeOutlineInset = Math.max(0, input.outlineInset);
+  const railWidth = resolveSubagentReportRailWidth(input.panelWidth, safeOutlineInset);
+  const railEnd = resolveSubagentReportRailEnd(safeOutlineInset, railWidth);
+  return Math.max(safeOutlineInset, railEnd - CHAT_COLUMN_BASE_GUTTER);
+}
+
+/**
+ * Computes numeric horizontal gutters matching `resolveChatColumnGutters` for React Native Web
+ * containers (`TopicStreamList`, `ActivePromptBar`) that take numeric style values instead of CSS
+ * `clamp(...)` strings.
+ */
+export function resolveSubagentReportContentGutters(input: {
+  docked: boolean;
+  hasReports: boolean;
+  panelWidth: number;
+  contentMaxWidth: number | undefined;
+  outlineInset: number;
+  baseGutter?: number;
+}): { paddingLeft: number; paddingRight: number } {
+  const baseGutter = input.baseGutter ?? CHAT_COLUMN_BASE_GUTTER;
+  const safeOutlineInset = Math.max(0, input.outlineInset);
+  if (!input.docked || !input.hasReports) {
+    const paddingLeft = baseGutter + safeOutlineInset;
+    const paddingRight =
+      safeOutlineInset > 0 && input.contentMaxWidth !== undefined && input.panelWidth > 0
+        ? Math.max(
+            baseGutter,
+            Math.min(paddingLeft, input.panelWidth - (paddingLeft + input.contentMaxWidth)),
+          )
+        : baseGutter;
+    return { paddingLeft, paddingRight };
+  }
+  const railWidth = resolveSubagentReportRailWidth(input.panelWidth, safeOutlineInset);
+  const railEnd = resolveSubagentReportRailEnd(safeOutlineInset, railWidth);
+  const paddingLeft = Math.max(baseGutter + safeOutlineInset, railEnd);
+  const paddingRight =
+    input.contentMaxWidth !== undefined && input.panelWidth > 0
+      ? Math.max(
+          baseGutter,
+          Math.min(paddingLeft, input.panelWidth - (paddingLeft + input.contentMaxWidth)),
+        )
+      : baseGutter;
+  return { paddingLeft, paddingRight };
 }
 
 /**

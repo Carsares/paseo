@@ -34,6 +34,8 @@ const HIDE_DURING_CHAT_FIND =
 interface ActivePromptBarProps extends PromptDirectoryProps {
   activePrompt: ActivePromptSource;
   contentMaxWidth: number | undefined;
+  contentGutters?: { paddingLeft: number; paddingRight: number };
+  backdropLeft?: number;
   canReturn?: boolean;
   returnPromptOrdinal?: number | null;
   onReturn?: () => void;
@@ -43,6 +45,8 @@ export const ActivePromptBar = memo(function ActivePromptBar({
   prompts,
   activePrompt,
   contentMaxWidth,
+  contentGutters,
+  backdropLeft = 0,
   onJumpToPrompt,
   isPromptLoaded,
   canReturn,
@@ -76,17 +80,32 @@ export const ActivePromptBar = memo(function ActivePromptBar({
       ? t("agentStream.returnToPrompt", { ordinal: returnPromptOrdinal })
       : t("agentStream.returnToReadingPosition");
 
+  const overlayStyle = contentGutters
+    ? inlineUnistylesStyle({
+        top: topOverlayInset,
+        paddingLeft: contentGutters.paddingLeft,
+        paddingRight: contentGutters.paddingRight,
+      })
+    : inlineUnistylesStyle({ top: topOverlayInset });
+  const backdropOffsetStyle =
+    backdropLeft > 0 ? inlineUnistylesStyle({ left: backdropLeft }) : undefined;
+
   return (
     <View
       pointerEvents="box-none"
       dataSet={isWeb ? OVERLAY_DATASET : undefined}
-      style={[styles.overlay, inlineUnistylesStyle({ top: topOverlayInset })]}
+      style={[styles.overlay, overlayStyle]}
     >
       {isWeb ? <style>{HIDE_DURING_CHAT_FIND}</style> : null}
       {isWeb && currentPrompt ? (
         <>
-          <View pointerEvents="none" style={styles.backdrop} />
-          <EdgeFade edge="top" solidFraction={0} backdrop="surface0" style={styles.backdropFade} />
+          <View pointerEvents="none" style={[styles.backdrop, backdropOffsetStyle]} />
+          <EdgeFade
+            edge="top"
+            solidFraction={0}
+            backdrop="surface0"
+            style={[styles.backdropFade, backdropOffsetStyle]}
+          />
         </>
       ) : null}
       {currentPrompt ? (

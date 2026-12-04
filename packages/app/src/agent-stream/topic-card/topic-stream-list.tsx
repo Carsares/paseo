@@ -53,6 +53,7 @@ import { useWorkspaceTasks } from "@/composer/workspace-task-ledger/query";
 import { isNative, isWeb } from "@/constants/platform";
 import { useLoadOlderAgentHistory } from "@/hooks/use-load-older-agent-history";
 import { useFilePicker } from "@/hooks/use-file-picker";
+import { resolveContentMaxWidth, useAppSettings } from "@/hooks/use-settings";
 import { useAppActivelyFocused, useAppVisible } from "@/hooks/use-app-visible";
 import { getIsAppActivelyFocused, subscribeAppActiveFocus } from "@/utils/app-visibility";
 import { usePaneContext } from "@/panels/pane-context";
@@ -108,10 +109,13 @@ import type { DisclosureTriggerEdge, StreamViewportHandle } from "../strategy";
 import { buildFullSubagentReportSourceKey } from "../subagent-reports/context";
 import {
   HighlightedSubagentReportContext,
+  SubagentReportDockedRail,
   SubagentReportDrawer,
   buildHighlightTargetForReport,
   buildSubagentReportCanonicalIdLookup,
   buildSubagentReportScopeKey,
+  resolveSubagentReportContentGutters,
+  useMeasuredPanelWidth,
   useSubagentReportsController,
   type HighlightedSubagentReportTarget,
   type SubagentReportCanonicalIdLookup,
@@ -775,24 +779,44 @@ function matchSubagentReportByReplyId(
 
 function renderTopicSubagentReportOverlay(
   controller: ReturnType<typeof useSubagentReportsController>,
+  topOffset: number,
 ) {
   if (!controller.enabled) return null;
   return (
-    <SubagentReportDrawer
-      open={controller.drawerOpen}
-      onClose={controller.closeDrawer}
-      groups={controller.groups}
-      totalCount={controller.totalCount}
-      sortBy={controller.sortBy}
-      groupPages={controller.groupPages}
-      collapsedGroups={controller.collapsedGroups}
-      activeReportId={controller.activeReportId}
-      onSortChange={controller.setSortBy}
-      onToggleGroup={controller.toggleGroupCollapsed}
-      onChangeGroupPage={controller.setGroupPage}
-      onSelectReport={controller.handleSelectReport}
-      onOpenSubagent={controller.handleOpenSubagent}
-    />
+    <>
+      <SubagentReportDockedRail
+        docked={controller.isWideRailDocked}
+        railLeft={controller.railLeft}
+        railWidth={controller.railWidth}
+        topOffset={topOffset}
+        groups={controller.groups}
+        totalCount={controller.totalCount}
+        sortBy={controller.sortBy}
+        groupPages={controller.groupPages}
+        collapsedGroups={controller.collapsedGroups}
+        activeReportId={controller.activeReportId}
+        onSortChange={controller.setSortBy}
+        onToggleGroup={controller.toggleGroupCollapsed}
+        onChangeGroupPage={controller.setGroupPage}
+        onSelectReport={controller.handleSelectReport}
+        onOpenSubagent={controller.handleOpenSubagent}
+      />
+      <SubagentReportDrawer
+        open={controller.drawerOpen}
+        onClose={controller.closeDrawer}
+        groups={controller.groups}
+        totalCount={controller.totalCount}
+        sortBy={controller.sortBy}
+        groupPages={controller.groupPages}
+        collapsedGroups={controller.collapsedGroups}
+        activeReportId={controller.activeReportId}
+        onSortChange={controller.setSortBy}
+        onToggleGroup={controller.toggleGroupCollapsed}
+        onChangeGroupPage={controller.setGroupPage}
+        onSelectReport={controller.handleSelectReport}
+        onOpenSubagent={controller.handleOpenSubagent}
+      />
+    </>
   );
 }
 
@@ -976,6 +1000,8 @@ function useTopicSubagentReportsSection(input: {
   items: readonly StreamItem[];
   threadEntries: Parameters<typeof useSubagentReportsController>[0]["threadEntries"];
   topics: readonly TopicUnit[];
+  panelWidth: number;
+  contentMaxWidth: number | undefined;
   requestScrollToTopic: ReturnType<typeof useTopicStreamViewStore.getState>["requestScrollToTopic"];
 }) {
   const {
@@ -993,6 +1019,8 @@ function useTopicSubagentReportsSection(input: {
     items,
     threadEntries,
     topics,
+    panelWidth,
+    contentMaxWidth,
     requestScrollToTopic,
   } = input;
 
@@ -1048,6 +1076,9 @@ function useTopicSubagentReportsSection(input: {
     isPaneFocused,
     items,
     threadEntries,
+    panelWidth,
+    contentMaxWidth,
+    outlineInset: 0,
     onJumpToReport: handleJumpToSubagentReport,
   });
 
@@ -2796,17 +2827,19 @@ function useNativeScrollSignals(): NativeScrollSignals {
 function TopicDetailHeader({
   canArchiveDetail,
   detailArchived,
+  contentGutters,
   onClose,
   onArchive,
 }: {
   canArchiveDetail: boolean;
   detailArchived: boolean;
+  contentGutters?: { paddingLeft: number; paddingRight: number };
   onClose: () => void;
   onArchive: () => void;
 }) {
   const { t } = useTranslation();
   return (
-    <View style={styles.detailHeader}>
+    <View style={[styles.detailHeader, contentGutters && inlineUnistylesStyle(contentGutters)]}>
       <Button
         variant="ghost"
         size="sm"
@@ -2890,6 +2923,9 @@ export const TopicStreamList = memo(function TopicStreamList({
   const paneActive = useRetainedPanelActive();
   const { tabId } = usePaneContext();
   const topOverlayInset = useStreamTopOverlayInset();
+  const contentMaxWidth = resolveContentMaxWidth(useAppSettings().settings);
+  const rootRef = useRef<View | null>(null);
+  const panelWidth = useMeasuredPanelWidth(rootRef, true);
 
   const agentKey = buildTopicAgentKey(serverId, mainAgentId);
   const streamingConclusionId = getStreamingConclusionId(streamHead, isTurnActive);
@@ -3327,8 +3363,24 @@ export const TopicStreamList = memo(function TopicStreamList({
     items: combinedItems,
     threadEntries,
     topics: projection.topics,
+    panelWidth,
+    contentMaxWidth,
     requestScrollToTopic,
   });
+
+  const dockedContentGutters = useMemo(
+    () =>
+      subagentReports.isWideRailDocked
+        ? resolveSubagentReportContentGutters({
+            docked: true,
+            hasReports: subagentReports.totalCount > 0,
+            panelWidth,
+            contentMaxWidth,
+            outlineInset: 0,
+          })
+        : undefined,
+    [contentMaxWidth, panelWidth, subagentReports.isWideRailDocked, subagentReports.totalCount],
+  );
 
   const subagentReportIdLookupKey = serializeSubagentReportIdLookup(subagentReports.reports);
   const subagentReportIdLookup = useMemo(
@@ -3909,6 +3961,7 @@ export const TopicStreamList = memo(function TopicStreamList({
   );
   return (
     <View
+      ref={rootRef}
       style={[
         styles.root,
         inlineUnistylesStyle({
@@ -3926,6 +3979,7 @@ export const TopicStreamList = memo(function TopicStreamList({
         hidden={Boolean(detailTopic)}
         active={isPaneActive}
         bottomClearance={bottomClearance}
+        contentGutters={dockedContentGutters}
         historyComplete={historyIsComplete(
           isTimelineSynced,
           hasOlder,
@@ -3949,6 +4003,7 @@ export const TopicStreamList = memo(function TopicStreamList({
           <TopicDetailHeader
             canArchiveDetail={canArchiveDetail}
             detailArchived={detailArchived}
+            contentGutters={dockedContentGutters}
             onClose={handleCloseDetail}
             onArchive={handleArchiveDetail}
           />
@@ -3965,6 +4020,7 @@ export const TopicStreamList = memo(function TopicStreamList({
                 style={styles.scroll}
                 contentContainerStyle={[
                   styles.contentContainer,
+                  dockedContentGutters && inlineUnistylesStyle(dockedContentGutters),
                   bottomClearance > 0 &&
                     inlineUnistylesStyle({ paddingBottom: bottomClearance + 24 }),
                 ]}
@@ -3989,7 +4045,7 @@ export const TopicStreamList = memo(function TopicStreamList({
           </View>
         </>
       ) : null}
-      {renderTopicSubagentReportOverlay(subagentReports)}
+      {renderTopicSubagentReportOverlay(subagentReports, topOverlayInset)}
     </View>
   );
 });
@@ -4683,6 +4739,7 @@ const styles = StyleSheet.create((theme) => ({
   root: {
     flex: 1,
     minHeight: 0,
+    position: "relative",
     backgroundColor: theme.colors.surface0,
   },
   scroll: {

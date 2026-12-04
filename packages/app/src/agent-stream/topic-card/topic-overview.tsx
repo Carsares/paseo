@@ -32,6 +32,7 @@ interface TopicOverviewProps {
   active: boolean;
   hidden: boolean;
   bottomClearance: number;
+  contentGutters?: { paddingLeft: number; paddingRight: number };
   historyComplete: boolean;
   onArchivedOnlyChange: () => void;
   onOpen: (item: TopicOverviewItem) => void;
@@ -227,6 +228,7 @@ export function TopicOverview({
   active,
   hidden,
   bottomClearance,
+  contentGutters,
   historyComplete,
   onArchivedOnlyChange,
   onOpen,
@@ -281,9 +283,10 @@ export function TopicOverview({
           items: completedItems,
         },
       ];
+  const gutterStyle = contentGutters ? inlineUnistylesStyle(contentGutters) : undefined;
   return (
     <View style={hidden ? styles.hidden : styles.scroll}>
-      <View style={styles.headerBoundary}>
+      <View style={[styles.headerBoundary, gutterStyle]}>
         <View style={[styles.rail, styles.header]} testID="topic-overview-header">
           <Text accessibilityRole="header" style={styles.title}>
             {t("topicWorkbench.topicStream.modeTopics")}
@@ -320,6 +323,7 @@ export function TopicOverview({
         style={styles.scroll}
         contentContainerStyle={[
           styles.content,
+          gutterStyle,
           bottomClearance > 0 && inlineUnistylesStyle({ paddingBottom: bottomClearance + 24 }),
         ]}
         onLayout={handleLayout}
