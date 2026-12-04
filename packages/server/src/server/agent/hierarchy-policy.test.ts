@@ -71,6 +71,7 @@ const mainControlTools = [
   "list_profiles",
   "list_workspaces",
   "create_agent",
+  "create_schedule",
   "send_agent_prompt",
   "send_peer_message",
   "update_agent",
@@ -355,6 +356,11 @@ describe("agent orchestration", () => {
     expect(mainPolicy?.disabledTools).toEqual(base.disabledTools);
     expect(mainPolicy?.allowedTools).toEqual(mainControlTools);
     expect(isPaseoToolEnabled(mainPolicy, "create_agent")).toBe(true);
+    expect(isPaseoToolEnabled(mainPolicy, "create_schedule")).toBe(true);
+    expect(isPaseoToolEnabled(mainPolicy, "create_heartbeat")).toBe(false);
+    const prompt = buildHierarchyAppendSystemPrompt({ agent: main, ...hierarchy(main) });
+    expect(prompt).toContain("When the user authorizes a recurring schedule, use create_schedule");
+    expect(prompt).toContain("Each run starts a new agent in a separate workspace.");
     expect(isPaseoToolEnabled(mainPolicy, "request_human_decision")).toBe(false);
     expect(isPaseoToolEnabled(mainPolicy, "dispatch_topic_decision")).toBe(false);
     expect(isPaseoToolEnabled(mainPolicy, "archive_agent")).toBe(false);
@@ -1776,7 +1782,11 @@ it("enforces single-hop MCP orchestration, self mode changes, and refreshes poli
     ];
     for (const name of scheduleTools) {
       expect(humanCatalog.getTool(name)).toBeDefined();
-      expect(filteredMain.getTool(name)).toBeUndefined();
+      if (name === "create_schedule") {
+        expect(filteredMain.getTool(name)).toBeDefined();
+      } else {
+        expect(filteredMain.getTool(name)).toBeUndefined();
+      }
       expect(filteredWorker.getTool(name)).toBeUndefined();
     }
     await expect(mainCatalog.executeTool("run_schedule_once", { id: "any" })).rejects.toThrow(

@@ -149,6 +149,7 @@ import { TerminalInputModeTracker } from "@getpaseo/protocol/terminal-input-mode
 import type { CreatePaseoWorktreeWorkflowFn } from "../../worktree-session.js";
 import { computeNextRunAt, validateScheduleCadence } from "../../schedule/cron.js";
 import {
+  MAIN_CONTROL_SCHEDULE_TARGET_ERROR,
   ScheduleNotFoundError,
   ScheduleStateConflictError,
   type ScheduleService,
@@ -3082,6 +3083,9 @@ function createToolCatalog(
     const read = (id: string) => path.get(id);
     const depth = computeAgentDepth(callerAgentId, read);
     if (name === "create_agent" && caller) validateCanSpawnChild(caller, read);
+    if (name === "create_heartbeat" && isMainControlAgentLabels(caller?.labels)) {
+      throw new PaseoToolInputError(MAIN_CONTROL_SCHEDULE_TARGET_ERROR);
+    }
     if (
       !isPaseoToolEnabled(applyHierarchyPaseoToolPolicy(undefined, caller?.labels, depth), name)
     ) {
@@ -3860,6 +3864,7 @@ function createToolCatalog(
         })
       : null;
     const resolvedProvider = resolvedProviderModel?.provider ?? callerAgent.provider;
+    const isMainControl = isMainControlAgentLabels(callerAgent.labels);
     let resolvedModel: string | undefined;
     if (resolvedProviderModel?.model) {
       resolvedModel = resolvedProviderModel.model;
@@ -3869,13 +3874,13 @@ function createToolCatalog(
     return {
       provider: resolvedProvider,
       cwd: params?.cwd?.trim() ? expandUserPath(params.cwd) : callerAgent.cwd,
-      ...(callerAgent.currentModeId && callerAgent.provider === resolvedProvider
+      ...(!isMainControl && callerAgent.currentModeId && callerAgent.provider === resolvedProvider
         ? {
             modeId: callerAgent.currentModeId,
           }
         : {}),
       ...(resolvedModel ? { model: resolvedModel } : {}),
-      ...buildCallerAgentScheduleConfigExtras(callerAgent, resolvedProvider),
+      ...(isMainControl ? {} : buildCallerAgentScheduleConfigExtras(callerAgent, resolvedProvider)),
     };
   };
 
@@ -8930,7 +8935,8 @@ function createToolCatalog(
     "create_schedule",
     {
       title: "Create schedule",
-      description: "Create a recurring schedule that starts a new agent on a cron cadence.",
+      description:
+        "Create a recurring cron schedule. Each run starts a new top-level agent in its own workspace.",
       inputSchema: z
         .object({
           prompt: z.string().trim().min(1, "prompt is required"),
@@ -9046,7 +9052,8 @@ function createToolCatalog(
     "create_heartbeat",
     {
       title: "Create heartbeat",
-      description: "Create a recurring heartbeat that sends you a prompt on a cron cadence.",
+      description:
+        "Send a recurring cron prompt to the current agent. Main Control must use create_schedule for a separate workspace.",
       inputSchema: z
         .object({
           prompt: z.string().trim().min(1, "prompt is required"),
@@ -9074,17 +9081,19 @@ function createToolCatalog(
       resolveCallerAgent();
 
       const expiresAt = buildScheduleExpiry(expiresIn);
-      const schedule = await scheduleService.createOrReplace({
-        prompt: prompt.trim(),
-        cadence: buildCronScheduleCadence({
-          cron,
-          ...(timezone !== undefined ? { timezone } : {}),
+      const schedule = await runScheduleAction(() =>
+        scheduleService.createOrReplace({
+          prompt: prompt.trim(),
+          cadence: buildCronScheduleCadence({
+            cron,
+            ...(timezone !== undefined ? { timezone } : {}),
+          }),
+          target: { type: "agent", agentId: callerAgentId },
+          ...(name?.trim() ? { name: name.trim() } : {}),
+          ...(maxRuns === undefined ? {} : { maxRuns }),
+          ...(expiresAt === undefined ? {} : { expiresAt }),
         }),
-        target: { type: "agent", agentId: callerAgentId },
-        ...(name?.trim() ? { name: name.trim() } : {}),
-        ...(maxRuns === undefined ? {} : { maxRuns }),
-        ...(expiresAt === undefined ? {} : { expiresAt }),
-      });
+      );
 
       return {
         content: [],

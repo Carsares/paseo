@@ -66,6 +66,15 @@ export class ScheduleStateConflictError extends Error {
   }
 }
 
+export const MAIN_CONTROL_SCHEDULE_TARGET_ERROR =
+  "Schedules for Main Control must start an independent workspace task (new-agent). Use create_schedule instead of attaching a heartbeat to Main Control.";
+
+class MainControlScheduleTargetError extends ScheduleStateConflictError {
+  constructor() {
+    super(MAIN_CONTROL_SCHEDULE_TARGET_ERROR);
+  }
+}
+
 function advanceNextRunAtPast(
   cadence: StoredSchedule["cadence"],
   nextRunAt: Date,
@@ -365,7 +374,6 @@ export class ScheduleService {
     if (
       !caller ||
       caller.archivedAt ||
-      isMainControlAgentLabels(caller.labels) ||
       computeAgentDepth(callerAgentId, (id) => path.get(id)) >= MAX_SUBAGENT_DEPTH
     ) {
       throw new ScheduleStateConflictError(
@@ -374,7 +382,17 @@ export class ScheduleService {
     }
   }
 
+  private async assertScheduleTarget(target: ScheduleTarget): Promise<void> {
+    if (target.type !== "agent") return;
+    const stored = await this.agentStorage.get(target.agentId);
+    const live = this.agentManager.getAgent(target.agentId);
+    if (isMainControlAgentLabels(live?.labels ?? stored?.labels)) {
+      throw new MainControlScheduleTargetError();
+    }
+  }
+
   async create(input: CreateScheduleInput & { callerAgentId?: string }): Promise<PublicSchedule> {
+    await this.assertScheduleTarget(input.target);
     await this.assertScheduleCaller(input.target, input.callerAgentId);
     const prompt = normalizePrompt(input.prompt);
     validateScheduleCadence(input.cadence);
@@ -425,6 +443,7 @@ export class ScheduleService {
   async createOrReplace(
     input: CreateScheduleInput & { callerAgentId?: string },
   ): Promise<PublicSchedule> {
+    await this.assertScheduleTarget(input.target);
     await this.assertScheduleCaller(input.target, input.callerAgentId);
     const name = trimOptionalName(input.name);
     const prompt = normalizePrompt(input.prompt);
@@ -500,6 +519,7 @@ export class ScheduleService {
 
   async resume(id: string, callerAgentId?: string): Promise<PublicSchedule> {
     const resumed = await this.store.update(id, async (schedule) => {
+      await this.assertScheduleTarget(schedule.target);
       await this.assertScheduleCaller(schedule.target, callerAgentId);
       if (schedule.status === "completed") {
         throw new ScheduleStateConflictError(`Schedule ${id} is already completed`);
@@ -522,6 +542,7 @@ export class ScheduleService {
 
   async update(input: UpdateScheduleInput, callerAgentId?: string): Promise<PublicSchedule> {
     const next = await this.store.update(input.id, async (schedule) => {
+      await this.assertScheduleTarget(schedule.target);
       await this.assertScheduleCaller(schedule.target, callerAgentId);
       const now = this.now();
       let updated: StoredSchedule =
@@ -669,6 +690,7 @@ export class ScheduleService {
 
   async runOnce(id: string, callerAgentId?: string): Promise<PublicSchedule> {
     const schedule = await this.inspect(id);
+    await this.assertScheduleTarget(schedule.target);
     await this.assertScheduleCaller(schedule.target, callerAgentId);
     if (schedule.status === "completed") {
       throw new ScheduleStateConflictError(`Schedule ${id} is already completed`);
@@ -860,6 +882,7 @@ export class ScheduleService {
       }
 
       try {
+        await this.assertScheduleTarget(scheduleWithRun.target);
         await this.assertScheduleCaller(
           scheduleWithRun.target,
           manual ? options?.callerAgentId : scheduleWithRun.callerAgentId,
@@ -884,6 +907,7 @@ export class ScheduleService {
           output: null,
           error: error instanceof Error ? error.message : String(error),
           targetGone: error instanceof ScheduleTargetGoneError,
+          targetBlocked: error instanceof MainControlScheduleTargetError,
           manual,
         });
       }
@@ -963,6 +987,7 @@ export class ScheduleService {
     output: string | null;
     error: string | null;
     targetGone: boolean;
+    targetBlocked?: boolean;
     manual: boolean;
   }): Promise<void> {
     // A Stop can delete the schedule while its already launched turn is still running.
@@ -991,6 +1016,9 @@ export class ScheduleService {
         // The target is permanently gone; retrying only burns the schedule down to
         // its expiry, so complete it now regardless of manual/scheduled origin.
         updated = completeSchedule(updated, now);
+      } else if (params.targetBlocked && updated.status === "active") {
+        // Keep the legacy record and its error visible without retrying on every slot.
+        updated = { ...updated, status: "paused", nextRunAt: null, pausedAt: now.toISOString() };
       } else if (updated.status === "completed") {
         // Completed concurrently (e.g. the target agent was archived mid-run);
         // record the run outcome but leave the schedule terminal — don't advance.
@@ -1062,6 +1090,9 @@ export class ScheduleService {
         agentStorage: this.agentStorage,
         logger: this.logger,
       });
+      if (isMainControlAgentLabels(agent.labels)) {
+        throw new MainControlScheduleTargetError();
+      }
       if (this.agentManager.hasInFlightRun(agent.id)) {
         throw new Error(`Agent ${agent.id} already has an active run`);
       }
@@ -1088,10 +1119,7 @@ export class ScheduleService {
       };
     }
 
-    const config = schedule.target.type === "new-agent" ? schedule.target.config : null;
-    if (!config) {
-      throw new Error(`Schedule ${schedule.id} target changed during execution`);
-    }
+    const { config } = schedule.target;
     await this.assertNewAgentCwdDirectory(config.cwd);
     let workspace: PersistedWorkspaceRecord | null = null;
     let agentId: string | null = null;

@@ -6634,6 +6634,55 @@ describe("rename_workspace MCP tool", () => {
 describe("create_schedule MCP tool", () => {
   const logger = createTestLogger();
 
+  it("lets Main Control schedule an independent workspace without copying its session config", async () => {
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    const labels = { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE };
+    spies.agentManager.getAgent.mockReturnValue({
+      id: "main-agent",
+      provider: "codex",
+      cwd: REPO_CWD,
+      workspaceId: "wks_main",
+      labels,
+      lifecycle: "idle",
+      currentModeId: "read-only",
+      config: {
+        model: "gpt-5.4",
+        systemPrompt: "Coordinate this workspace.",
+        providerOptions: { disallowedTools: ["Bash"] },
+      },
+    } as ManagedAgent);
+    const createOrReplace = vi.fn(async (input: CreateScheduleInput) =>
+      createStoredSchedule(input),
+    );
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      scheduleService: { createOrReplace } as unknown as ScheduleService,
+      callerAgentId: "main-agent",
+      paseoToolPolicy: applyHierarchyPaseoToolPolicy(undefined, labels, 0),
+      logger,
+    });
+
+    const result = await invokeToolWithParsedInput(registeredTool(server, "create_schedule"), {
+      prompt: "Write the weekly summary.",
+      cron: "0 9 * * 1",
+    });
+
+    const target = {
+      type: "new-agent",
+      config: { provider: "codex", cwd: REPO_CWD, model: "gpt-5.4" },
+    };
+    expect(createOrReplace).toHaveBeenCalledWith({
+      callerAgentId: "main-agent",
+      prompt: "Write the weekly summary.",
+      cadence: { type: "cron", expression: "0 9 * * 1" },
+      target,
+    });
+    expect(result.structuredContent).toMatchObject({ target });
+    expect(lookupTool(server, "create_heartbeat")).toBeUndefined();
+  });
+
   it("requires provider for schedules", async () => {
     const { agentManager, agentStorage } = createTestDeps();
     const createOrReplace = vi.fn(async (input: CreateScheduleInput) =>
@@ -6877,6 +6926,33 @@ describe("create_schedule MCP tool", () => {
 
 describe("create_heartbeat MCP tool", () => {
   const logger = createTestLogger();
+
+  it("directs a Main Control caller with a stale tool list to create_schedule", async () => {
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    spies.agentManager.getAgent.mockReturnValue({
+      id: "main-agent",
+      cwd: REPO_CWD,
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+      config: { title: "Main Control" },
+    } as ManagedAgent);
+    const createOrReplace = vi.fn();
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      scheduleService: { createOrReplace } as unknown as ScheduleService,
+      callerAgentId: "main-agent",
+      logger,
+    });
+
+    await expect(
+      invokeToolWithParsedInput(registeredTool(server, "create_heartbeat"), {
+        prompt: "check status",
+        cron: "*/15 * * * *",
+      }),
+    ).rejects.toThrow("Use create_schedule");
+    expect(createOrReplace).not.toHaveBeenCalled();
+  });
 
   it("creates a self-targeted cron heartbeat", async () => {
     const { agentManager, agentStorage, spies } = createTestDeps();

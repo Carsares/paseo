@@ -99,42 +99,40 @@ export function formatDurationMs(durationMs: number): string {
   return parts.join("");
 }
 
-function resolveScheduleTarget(args: {
-  targetValue: string | undefined;
-  hasExplicitNewAgentOption: boolean;
-  createNewAgentTarget: () => ScheduleTarget;
+function parseScheduleCreateTarget(options: {
+  target?: string;
+  provider?: string;
+  mode?: string;
+  thinking?: string;
+  cwd: string;
 }): ScheduleTarget {
-  const { targetValue, hasExplicitNewAgentOption, createNewAgentTarget } = args;
-  if (!targetValue) {
-    return createNewAgentTarget();
-  }
-
-  if (targetValue === "new-agent") {
-    return createNewAgentTarget();
-  }
-
-  if (hasExplicitNewAgentOption) {
+  const target = options.target?.trim();
+  if (target && target !== "new-agent") {
     throw {
       code: "INVALID_TARGET",
-      message: "--provider/--mode/--thinking can only be used with a new-agent target",
-      details: "Use --target new-agent or omit --target to create a new agent schedule",
+      message: "Schedules must start an independent workspace task (new-agent).",
+      details: "Omit --target to create a schedule.",
     } satisfies CommandError;
   }
-
-  if (targetValue === "self") {
-    // COMPAT(scheduleSelfTarget): heartbeat creation moved to `paseo heartbeat create`.
-    // Added in v0.2.0; remove after 2027-01-17.
-    const currentAgentId = process.env.PASEO_AGENT_ID?.trim();
-    if (!currentAgentId) {
-      throw {
-        code: "INVALID_TARGET",
-        message: "--target self requires running inside a Paseo agent",
-      } satisfies CommandError;
-    }
-    return { type: "self", agentId: currentAgentId };
+  const modeId = options.mode?.trim();
+  const thinkingOptionId = options.thinking?.trim();
+  if (options.thinking !== undefined && !thinkingOptionId) {
+    throw {
+      code: "INVALID_THINKING_OPTION",
+      message: "--thinking cannot be empty",
+    } satisfies CommandError;
   }
-
-  return { type: "agent", agentId: targetValue };
+  const { provider, model } = resolveProviderAndModel({ provider: options.provider });
+  return {
+    type: "new-agent",
+    config: {
+      provider,
+      cwd: options.cwd,
+      ...(model ? { model } : {}),
+      ...(modeId ? { modeId } : {}),
+      ...(thinkingOptionId ? { thinkingOptionId } : {}),
+    },
+  };
 }
 
 export function parseScheduleCreateInput(options: {
@@ -181,37 +179,7 @@ export function parseScheduleCreateInput(options: {
 
   const runOnCreate = resolveRunOnCreate(options.runNow, cadence.type);
 
-  const targetValue = options.target?.trim();
-  const modeId = options.mode?.trim();
-  const thinkingOptionId = options.thinking?.trim();
-  if (options.thinking !== undefined && !thinkingOptionId) {
-    throw {
-      code: "INVALID_THINKING_OPTION",
-      message: "--thinking cannot be empty",
-    } satisfies CommandError;
-  }
-  const hasExplicitNewAgentOption =
-    options.provider !== undefined || options.mode !== undefined || options.thinking !== undefined;
-  const createNewAgentTarget = (): ScheduleTarget => {
-    const resolvedProviderModel = resolveProviderAndModel({
-      provider: options.provider,
-    });
-    return {
-      type: "new-agent",
-      config: {
-        provider: resolvedProviderModel.provider,
-        cwd: cwdInput ?? process.cwd(),
-        ...(resolvedProviderModel.model ? { model: resolvedProviderModel.model } : {}),
-        ...(modeId ? { modeId } : {}),
-        ...(thinkingOptionId ? { thinkingOptionId } : {}),
-      },
-    };
-  };
-  const target = resolveScheduleTarget({
-    targetValue,
-    hasExplicitNewAgentOption,
-    createNewAgentTarget,
-  });
+  const target = parseScheduleCreateTarget({ ...options, cwd: cwdInput ?? process.cwd() });
 
   const maxRuns =
     options.maxRuns === undefined ? undefined : parsePositiveInt(options.maxRuns, "--max-runs");

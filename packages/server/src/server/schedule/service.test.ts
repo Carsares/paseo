@@ -418,10 +418,7 @@ describe("ScheduleService", () => {
     const created = await open().createOrReplace(input);
     const { id } = created;
     expect(created).not.toHaveProperty("callerAgentId");
-    await agentStorage.upsert({
-      ...caller,
-      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
-    });
+    await agentStorage.upsert({ ...caller, archivedAt: now.toISOString() });
     const restarted = open();
     await expect(restarted.create(input)).rejects.toThrow("current hierarchy role");
     await expect(restarted.createOrReplace(input)).rejects.toThrow("current hierarchy role");
@@ -451,6 +448,65 @@ describe("ScheduleService", () => {
       expect.objectContaining({ prompt: "Human override" }),
       expect.any(String),
     );
+  });
+
+  test("blocks Main Control heartbeat mutations and dispatch while preserving legacy records", async () => {
+    const agentId = "00000000-0000-0000-0000-000000000001";
+    const target = { type: "agent", agentId } as const;
+    const caller = {
+      id: agentId,
+      provider: "codex" as const,
+      cwd: tempDir,
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      labels: {},
+    };
+    await agentStorage.upsert(caller);
+    const runner = vi.fn(async () => ({ agentId, output: "ran" }));
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentManager: new AgentManager({ logger: createTestLogger() }),
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+      runner,
+    });
+    const input = {
+      prompt: "Check status",
+      name: "status",
+      cadence: { type: "every", everyMs: 60_000 } as const,
+      target,
+    };
+    const legacy = await service.create(input);
+    const legacyToPause = await service.create({ ...input, name: "pause before due" });
+    await agentStorage.upsert({
+      ...caller,
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    });
+
+    const guidance = "independent workspace task (new-agent)";
+    await expect(service.create(input)).rejects.toThrow(guidance);
+    await expect(service.createOrReplace(input)).rejects.toThrow(guidance);
+    await expect(service.update({ id: legacy.id, prompt: "Override" })).rejects.toThrow(guidance);
+    await expect(service.runOnce(legacy.id)).rejects.toThrow(guidance);
+    expect(await service.list()).toEqual(expect.arrayContaining([legacy, legacyToPause]));
+    expect(await service.inspect(legacy.id)).toEqual(legacy);
+
+    expect(await service.pause(legacyToPause.id)).toMatchObject({ status: "paused" });
+    await expect(service.resume(legacyToPause.id)).rejects.toThrow(guidance);
+    await service.tick();
+    expect(runner).not.toHaveBeenCalled();
+    expect(await service.inspect(legacy.id)).toMatchObject({
+      status: "paused",
+      nextRunAt: null,
+      runs: [{ status: "failed", agentId: null, error: expect.stringContaining(guidance) }],
+    });
+
+    await service.delete(legacy.id);
+    expect(await service.list()).toEqual([
+      expect.objectContaining({ id: legacyToPause.id, status: "paused" }),
+    ]);
   });
 
   test.each(["new-agent", "agent", "maxRuns: 1"] as const)(

@@ -22,6 +22,20 @@ const baseCron = {
   provider: "claude",
 };
 
+describe("parseScheduleCreateInput target", () => {
+  test("accepts the explicit new-agent target", () => {
+    expect(parseScheduleCreateInput({ ...baseCron, target: "new-agent" }).target.type).toBe(
+      "new-agent",
+    );
+  });
+
+  test.each(["self", "existing-agent"])("rejects the legacy %s target", (target) => {
+    expect(() => parseScheduleCreateInput({ ...baseCron, target })).toThrow(
+      expect.objectContaining({ code: "INVALID_TARGET" }),
+    );
+  });
+});
+
 describe("parseScheduleCreateInput cwd/host validation", () => {
   test("no host, no cwd → defaults to process.cwd()", () => {
     const input = parseScheduleCreateInput(baseOptions);
