@@ -16,6 +16,7 @@ export type { PaseoHostActions } from "./hosts/index.js";
 export type { HostAdd, HostUpdate, HostSummary, HostDirectory } from "@getpaseo/protocol/hosts";
 import type { OwnedSubscription } from "./connection/index.js";
 export type { OwnedSubscription, SubscriptionObserver } from "./connection/index.js";
+export type { AgentTimelineLocateOptions, AgentTimelineLocatePayload } from "./daemon-client.js";
 export type {
   MainControlAutopilotAction,
   MainControlAutopilotPauseReason,
@@ -158,6 +159,8 @@ import type {
   FetchAgentTimelineDirection,
   FetchAgentTimelinePayload,
   FetchAgentTimelineProjection,
+  AgentTimelineLocateOptions,
+  AgentTimelineLocatePayload,
   ResetAgentSessionOptions,
   SendMessageOptions,
   SetAgentResidentOptions,
@@ -465,6 +468,7 @@ export type PaseoAgentTimelineSubscription = ReturnType<DaemonClient["subscribeA
 
 export interface PaseoAgentTimelineHandle {
   append(item: Omit<PluginTimelineItem, "pluginId">): Promise<{ seq: number; epoch: string }>;
+  locate(options: Omit<AgentTimelineLocateOptions, "agentId">): Promise<AgentTimelineLocatePayload>;
   /**
    * Fetches a fresh timeline page through the existing daemon RPC. If the daemon
    * includes an agent snapshot in the response, the parent handle is updated to
@@ -1194,6 +1198,7 @@ function createAgentHandleFactory(
       },
       timeline: {
         append: (item) => daemonClient.appendAgentTimelineItem(id, item),
+        locate: (options) => daemonClient.locateAgentTimeline({ ...options, agentId: id }),
         refetch: async (options) => {
           const result = await daemonClient.fetchAgentTimeline(id, options);
           if (result.agent) {

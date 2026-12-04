@@ -16,9 +16,11 @@ import {
   SUBAGENT_REPORT_RAIL_MAX_WIDTH,
   SUBAGENT_REPORT_RAIL_MIN_WIDTH,
   buildCanonicalSubagentReportId,
+  buildDirectoryTabsFromGroups,
   buildSortedReportGroups,
   buildSubagentReportCanonicalIdLookup,
   canDockSubagentReportRail,
+  clampDirectoryGroupPages,
   clampReportGroupPages,
   createInlinedReportReplyBinding,
   extractSubagentReportCorrelationId,
@@ -30,6 +32,7 @@ import {
   resolveBoundReplyReportId,
   resolveBoundReplyReportIdFromParts,
   resolveCanonicalSubagentReportIdForStreamItem,
+  resolveDefaultDirectoryTab,
   resolveSubagentReportContentGutters,
   resolveSubagentReportRailEnd,
   resolveSubagentReportRailInset,
@@ -755,13 +758,24 @@ describe("subagent-reports model", () => {
       }),
     ).toBeNull();
 
-    // Mixed quote (canonical report + unbound quote) -> null.
+    // Mixed quote (single canonical report + plain quote without reportId) -> preserves report binding.
     expect(
       resolveBoundReplyReportId({
         text: "Compare these",
         attachments: [
           { kind: "quote", reportId: r1 },
           { kind: "quote", sourceMessageId: "other-msg" },
+        ],
+      }),
+    ).toBe(r1);
+
+    // Mixed quote with malformed reportId alongside valid reportId -> fails closed (null).
+    expect(
+      resolveBoundReplyReportId({
+        text: "Compare these",
+        attachments: [
+          { kind: "quote", reportId: r1 },
+          { kind: "quote", reportId: "invalid-id" },
         ],
       }),
     ).toBeNull();
@@ -1326,5 +1340,144 @@ describe("subagent-reports model", () => {
         olderHistoryExhausted: false,
       }),
     ).toEqual({ kind: "stay_timeline" });
+  });
+
+  it("projects two fixed directory tabs with combined proposal+finding sorting, read-vs-resolved confirmation semantics, and combined conclusion pagination clamping", () => {
+    const cUnread = makeAgentReportToolCall({
+      id: "tab-c-unread",
+      callId: "paseo-agent-message:tc-1",
+      reportKind: "confirmation",
+      senderId: "sub-c1",
+      text: "Need deploy approval",
+      timestampIso: "2026-12-03T10:10:00.000Z",
+      reportCreatedAt: "2026-12-03T09:10:00.000Z",
+      reportLastActiveAt: "2026-12-03T10:10:00.000Z",
+    });
+    const cReadUnresolved = makeAgentReportToolCall({
+      id: "tab-c-read",
+      callId: "paseo-agent-message:tc-2",
+      reportKind: "confirmation",
+      senderId: "sub-c2",
+      text: "Viewed but not yet replied",
+      timestampIso: "2026-12-03T10:20:00.000Z",
+      reportCreatedAt: "2026-12-03T09:05:00.000Z",
+      reportLastActiveAt: "2026-12-03T10:20:00.000Z",
+    });
+    const cResolved = makeAgentReportToolCall({
+      id: "tab-c-resolved",
+      callId: "paseo-agent-message:tc-3",
+      reportKind: "confirmation",
+      senderId: "sub-c3",
+      text: "Already confirmed via reply",
+      timestampIso: "2026-12-03T10:30:00.000Z",
+      reportCreatedAt: "2026-12-03T09:30:00.000Z",
+      reportLastActiveAt: "2026-12-03T10:30:00.000Z",
+    });
+    const pMid = makeAgentReportToolCall({
+      id: "tab-p-mid",
+      callId: "paseo-agent-message:tp-1",
+      reportKind: "proposal",
+      senderId: "sub-p1",
+      text: "Migration proposal",
+      timestampIso: "2026-12-03T10:15:00.000Z",
+      reportCreatedAt: "2026-12-03T09:50:00.000Z",
+      reportLastActiveAt: "2026-12-03T10:15:00.000Z",
+    });
+    const fNewest = makeAgentReportToolCall({
+      id: "tab-f-newest",
+      callId: "paseo-agent-message:tf-1",
+      reportKind: "finding",
+      senderId: "sub-f1",
+      text: "Root cause finding",
+      timestampIso: "2026-12-03T10:25:00.000Z",
+      reportCreatedAt: "2026-12-03T09:20:00.000Z",
+      reportLastActiveAt: "2026-12-03T10:25:00.000Z",
+    });
+    const pOldest = makeAgentReportToolCall({
+      id: "tab-p-oldest",
+      callId: "paseo-agent-message:tp-2",
+      reportKind: "proposal",
+      senderId: "sub-p2",
+      text: "Rollback proposal",
+      timestampIso: "2026-12-03T10:05:00.000Z",
+      reportCreatedAt: "2026-12-03T09:55:00.000Z",
+      reportLastActiveAt: "2026-12-03T10:05:00.000Z",
+    });
+
+    const reports = projectSubagentReports({
+      serverId: "srv-1",
+      items: [cUnread, cReadUnresolved, cResolved, pMid, fNewest, pOldest],
+      readReportIds: { "stream:tab-c-read": true },
+      resolvedReportIds: { "stream:tab-c-resolved": true },
+    });
+
+    // Recent activity sort: confirmations keep read-but-unresolved item; conclusions interleave finding + proposal.
+    const recentGroups = buildSortedReportGroups(reports, "lastActive");
+    const recentTabs = buildDirectoryTabsFromGroups(recentGroups, "lastActive");
+    expect(recentTabs.confirmations.items.map((item) => item.id)).toEqual([
+      "stream:tab-c-read",
+      "stream:tab-c-unread",
+    ]);
+    expect(recentTabs.confirmations.warningCount).toBe(1);
+    expect(recentTabs.conclusions.items.map((item) => [item.id, item.reportKind])).toEqual([
+      ["stream:tab-f-newest", "finding"],
+      ["stream:tab-p-mid", "proposal"],
+      ["stream:tab-p-oldest", "proposal"],
+    ]);
+    expect(recentTabs.conclusions.warningCount).toBe(0);
+
+    // Created time sort re-orders both tabs cleanly.
+    const createdGroups = buildSortedReportGroups(reports, "created");
+    const createdTabs = buildDirectoryTabsFromGroups(createdGroups, "created");
+    expect(createdTabs.confirmations.items.map((item) => item.id)).toEqual([
+      "stream:tab-c-unread",
+      "stream:tab-c-read",
+    ]);
+    expect(createdTabs.conclusions.items.map((item) => item.id)).toEqual([
+      "stream:tab-p-oldest",
+      "stream:tab-p-mid",
+      "stream:tab-f-newest",
+    ]);
+
+    // Default tab selection chooses confirmations when non-empty, conclusions when confirmations empty,
+    // and always respects explicit manual tab selection.
+    expect(resolveDefaultDirectoryTab(recentTabs, null)).toBe("confirmations");
+    expect(resolveDefaultDirectoryTab(recentTabs, "conclusions")).toBe("conclusions");
+    const conclusionsOnlyTabs = buildDirectoryTabsFromGroups(
+      recentGroups.filter((group) => group.kind !== "confirmation"),
+      "lastActive",
+    );
+    expect(resolveDefaultDirectoryTab(conclusionsOnlyTabs, null)).toBe("conclusions");
+    expect(resolveDefaultDirectoryTab(conclusionsOnlyTabs, "confirmations")).toBe("confirmations");
+
+    // Combined conclusions pagination clamping allows page 2 when 5 proposals + 5 findings = 10 items.
+    const tenConclusionItems = Array.from({ length: 10 }, (_, index) =>
+      makeAgentReportToolCall({
+        id: `conc-${index + 1}`,
+        callId: `paseo-agent-message:conc-${index + 1}`,
+        reportKind: index < 5 ? "proposal" : "finding",
+        senderId: `sub-${index + 1}`,
+        text: `Conclusion item ${index + 1}`,
+        timestampIso: `2026-12-03T10:${String(index).padStart(2, "0")}:00.000Z`,
+      }),
+    );
+    const tenConclusionGroups = buildSortedReportGroups(
+      projectSubagentReports({ serverId: "srv-1", items: tenConclusionItems }),
+      "lastActive",
+    );
+    expect(
+      clampDirectoryGroupPages(tenConclusionGroups, { confirmation: 3, proposal: 2, finding: 2 }),
+    ).toEqual({
+      confirmation: 1,
+      proposal: 1,
+      finding: 2,
+    });
+    expect(
+      clampDirectoryGroupPages(tenConclusionGroups, { confirmation: 1, proposal: 1, finding: 5 }),
+    ).toEqual({
+      confirmation: 1,
+      proposal: 1,
+      finding: 2,
+    });
   });
 });

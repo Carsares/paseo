@@ -36,10 +36,6 @@ export const ko: TranslationResources = {
         reviewRequest: "검토 요청",
         active: "진행 중",
       },
-      historyFold: {
-        collapse: "이전 항목 접기 ({{count}}개)",
-        expand: "이전 항목 {{count}}개 접힘 · 펼치기",
-      },
       modeTopics: "주제 스트림",
       modeTimeline: "전체 타임라인",
       unreadOnly: "읽지 않은 항목만",

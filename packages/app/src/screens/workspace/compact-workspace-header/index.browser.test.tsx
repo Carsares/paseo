@@ -29,7 +29,6 @@ import { WorkspaceNewTabMenuContent } from "../workspace-new-tab-menu";
 import { DropdownMenu, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { View } from "react-native";
 import { ScreenHeader } from "@/components/headers/screen-header";
-import { TopicStreamModeControl } from "@/agent-stream/topic-card/topic-stream-mode-control";
 import {
   WorkspaceAutopilotProvider,
   WorkspaceAutopilotStatus,
@@ -222,10 +221,10 @@ function AutopilotScope({
   );
 }
 
-const modeSlotStyle = { width: 100, height: 44 };
+const conflictSlotStyle = { width: 100, height: 44 };
 const statusSlotStyle = { width: 104, height: 44 };
 const menuSlotStyle = { width: 44, height: 44 };
-const modePress = vi.fn();
+const conflictPress = vi.fn();
 const titlePress = vi.fn();
 const menuPress = vi.fn();
 function renderTestTitleSwitcher(title: ReactNode) {
@@ -235,10 +234,10 @@ function renderTestTitleSwitcher(title: ReactNode) {
     </button>
   );
 }
-const testModeControl = (
-  <View style={modeSlotStyle}>
-    <button type="button" onClick={modePress}>
-      View mode
+const testConflictAction = (
+  <View style={conflictSlotStyle}>
+    <button type="button" onClick={conflictPress}>
+      Resolve conflict
     </button>
   </View>
 );
@@ -502,7 +501,7 @@ it("adds exactly one 44pt row only when the measured controls cannot fit", async
           tabSwitcher={null}
           headerVariant="compact"
           renderTitleSwitcher={renderTestTitleSwitcher}
-          modeControl={testModeControl}
+          compactConflictAction={testConflictAction}
           workspaceStatus={testWorkspaceStatus}
         >
           <View style={menuSlotStyle}>
@@ -520,9 +519,9 @@ it("adds exactly one 44pt row only when the measured controls cannot fit", async
   await expect.element(secondRow).not.toBeInTheDocument();
   await expect.poll(getHeight).toBe(52);
   await act(async () => page.getByTestId("workspace-header-title").click());
-  await act(async () => page.getByRole("button", { name: "View mode" }).click());
+  await act(async () => page.getByRole("button", { name: "Resolve conflict" }).click());
   expect(titlePress).toHaveBeenCalledOnce();
-  expect(modePress).toHaveBeenCalledOnce();
+  expect(conflictPress).toHaveBeenCalledOnce();
   await act(async () => page.viewport(320, 700));
   await expect.element(secondRow).toBeVisible();
   await expect.poll(getHeight).toBe(96);
@@ -583,15 +582,6 @@ function targetsFit(bounds: DOMRect, rects: DOMRect[]) {
   );
 }
 
-const modeControl = (
-  <TopicStreamModeControl
-    serverId={autopilotHost}
-    workspaceId={autopilotWorkspace}
-    agentId={autopilotAgent}
-    compact
-    narrow
-  />
-);
 const compactStatus = <WorkspaceAutopilotStatus compact />;
 
 const headerPermission: PendingPermission = {
@@ -634,7 +624,6 @@ function CompactChromeHarness() {
       tabSwitcher={null}
       headerVariant="compact"
       renderTitleSwitcher={renderLongTitle}
-      modeControl={modeControl}
       workspaceStatus={compactStatus}
     >
       {mobileWorkspaceMenu}
@@ -676,10 +665,10 @@ it.each(["off", "active"] as const)(
       const count = page.getByTestId("workspace-header-menu-blockers");
       const targets = [
         page.getByTestId("workspace-tab-switcher-trigger"),
-        page.getByTestId("topic-stream-mode-trigger"),
         page.getByTestId("workspace-explorer-toggle"),
         page.getByTestId("workspace-header-menu-trigger"),
       ];
+      await expect.element(page.getByTestId("topic-stream-mode-trigger")).not.toBeInTheDocument();
       await expect.element(page.getByTestId("workspace-header-title")).toHaveTextContent(title);
       if (status === "active") {
         const pause = page.getByRole("button", { name: pauseLabel(), exact: true });
@@ -707,38 +696,6 @@ it.each(["off", "active"] as const)(
         await expect.element(count).not.toBeInTheDocument();
         await expect.poll(() => bounds().height).toBe(baselineHeight);
         await expect.poll(measure).toBeNull();
-      }
-
-      if (status === "off") return;
-      const initialLanguage = i18n.language;
-      const agentKey = buildTopicAgentKey(autopilotHost, autopilotAgent);
-      const { viewModeByAgentKey } = useTopicStreamViewStore.getState();
-      try {
-        await act(async () => {
-          useTopicStreamViewStore.getState().setViewMode(agentKey, "topics");
-          await page.viewport(390, 760);
-          await i18n.changeLanguage("fr");
-        });
-        const mode = page.getByTestId("topic-stream-mode-trigger");
-        await expect.element(mode).toHaveAccessibleName("Flux de sujets");
-        await act(async () => mode.click());
-        const topics = page.getByTestId("topic-stream-mode-topics");
-        const timeline = page.getByTestId("topic-stream-mode-timeline");
-        await expect.element(topics).toHaveTextContent("Flux de sujets");
-        await expect.element(timeline).toHaveTextContent("Chronologie complète");
-        await expect
-          .element(page.getByTestId("topic-stream-unread-only"))
-          .toHaveTextContent("Uniquement les sujets non lus");
-        await expect
-          .element(page.getByTestId("topic-stream-mark-all-read"))
-          .toHaveTextContent("Tout marquer comme lu");
-        await act(async () => timeline.click());
-        await expect.element(mode).toHaveAccessibleName("Chronologie complète");
-      } finally {
-        await act(async () => {
-          useTopicStreamViewStore.setState({ viewModeByAgentKey });
-          await i18n.changeLanguage(initialLanguage);
-        });
       }
     } finally {
       await act(async () => {
@@ -1336,7 +1293,6 @@ it("budgets each split rail and keeps one pause control through maximize and foc
         </button>
         <SplitContainer
           focusModeEnabled={focusMode}
-          topicViewMainAgentId={autopilotAgent}
           renderMainHeader={renderAutopilotHeader}
           focusModeHeaderActions={autopilotStatus}
           layout={layout}
@@ -1406,10 +1362,8 @@ it("budgets each split rail and keeps one pause control through maximize and foc
   } finally {
     await act(async () => useSessionStore.setState({ sessions }));
   }
-  const budget = (pane: typeof left) =>
-    pane.getByTestId("workspace-tab-topic-view-slot").element().getBoundingClientRect().width;
-  await expect.poll(() => budget(left)).toBe(88);
-  await expect.poll(() => budget(right)).toBeGreaterThan(130);
+  await expect.element(left.getByTestId("workspace-tab-topic-view-slot")).not.toBeInTheDocument();
+  await expect.element(right.getByTestId("workspace-tab-topic-view-slot")).not.toBeInTheDocument();
   expect(left.element().getBoundingClientRect().width).toBeLessThan(500);
   expect(right.element().getBoundingClientRect().width).toBeGreaterThan(500);
   await act(async () => maximize.click());

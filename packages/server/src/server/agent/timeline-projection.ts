@@ -26,6 +26,7 @@ export interface TimelineProjectionEntry {
   taskId?: string;
   rootMessageId?: string;
   turnMetrics?: AgentMetric[];
+  completedReply?: true;
   timestamp: string;
   seqStart: number;
   seqEnd: number;
@@ -123,6 +124,8 @@ function makeCanonicalEntries(rows: readonly AgentTimelineRow[]): WorkingEntry[]
       ...(row.taskId ? { taskId: row.taskId } : {}),
       ...(row.rootMessageId ? { rootMessageId: row.rootMessageId } : {}),
       ...(row.turnMetrics ? { turnMetrics: row.turnMetrics } : {}),
+      ...(row.completedReply ? { completedReply: true as const } : {}),
+      ...(row.confirmedPrompt ? { confirmedPrompt: true as const } : {}),
       seqStart: row.seq,
       seqEnd: row.seq,
       sourceSeqRanges: [{ startSeq: row.seq, endSeq: row.seq }],
@@ -305,6 +308,8 @@ function mergeAssistantChunks(entries: readonly WorkingEntry[]): WorkingEntry[] 
       collapsed: Array.from(collapsedKinds),
       // The turn's stats ride on its last row, which is the later chunk of a merged message.
       ...(entry.turnMetrics ? { turnMetrics: entry.turnMetrics } : {}),
+      // Completion belongs to the final chunk. A later chunk is fresh output.
+      completedReply: entry.completedReply,
     };
   }
 
@@ -564,6 +569,15 @@ export class TimelineProjection {
     const index = this.turnFooterRowIndex(turnId);
     if (index === null) return null;
     this.rows[index] = { ...this.rows[index], turnMetrics: metrics };
+    return { ...this.rows[index] };
+  }
+
+  stampCompletedReply(turnId: string): ProjectedTimelineRow | null {
+    const index = this.turnFooterRowIndex(turnId);
+    if (index === null) return null;
+    const row = this.rows[index];
+    if (row.turnId !== turnId || row.item.type !== "assistant_message") return null;
+    this.rows[index] = { ...row, completedReply: true };
     return { ...this.rows[index] };
   }
 

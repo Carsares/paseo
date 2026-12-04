@@ -27,6 +27,46 @@ import {
   type HiddenItemIds,
 } from "./agent-interactions";
 
+function isSafeMainTimelineTool(item: Extract<StreamItem, { kind: "tool_call" }>): boolean {
+  const { payload } = item;
+  if (payload.source !== "agent") return false;
+  const { agentMessage, detail, error, status } = payload.data;
+  if (agentMessage || status !== "completed" || error != null) return false;
+  switch (detail.type) {
+    case "shell":
+      return detail.exitCode === 0;
+    case "fetch":
+      return detail.code !== undefined && detail.code >= 200 && detail.code < 400;
+    case "read":
+    case "write":
+    case "edit":
+    case "search":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function isSafeMainTimelineDetail(item: StreamItem): boolean {
+  if (item.kind === "thought") return item.status === "ready";
+  if (item.kind === "tool_call") return isSafeMainTimelineTool(item);
+  return false;
+}
+
+/**
+ * Keeps failed/in-progress tools, active thoughts, assistant replies, notifications,
+ * todo lists, and plugin rows visible outside Main Control's built-in turn summaries.
+ */
+export function keepsMainTimelineDetailVisible(item: StreamItem): boolean {
+  if (item.kind === "thought" || item.kind === "tool_call") return !isSafeMainTimelineDetail(item);
+  return (
+    item.kind === "assistant_message" ||
+    item.kind === "notification" ||
+    item.kind === "todo_list" ||
+    item.kind === "plugin"
+  );
+}
+
 interface PresentationInput {
   tail: StreamItem[];
   head: StreamItem[];

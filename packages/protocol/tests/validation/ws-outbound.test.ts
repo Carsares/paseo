@@ -74,6 +74,62 @@ async function compileInlineSchema(sourceSchema: string): Promise<GeneratedSchem
 }
 
 describe("WS outbound zod-aot validation", () => {
+  it("validates timeline locate replies and accepts older hosts without the capability", () => {
+    const legacy = {
+      status: "server_info",
+      serverId: "host",
+      features: { wholeTurnTimeline: true },
+    };
+    expect(parseServerInfoStatusPayload(legacy)?.features?.agentTimelineLocate).toBeUndefined();
+    expect(
+      parseServerInfoStatusPayload({
+        ...legacy,
+        features: { ...legacy.features, agentTimelineLocate: true },
+      })?.features?.agentTimelineLocate,
+    ).toBe(true);
+
+    const request = {
+      type: "session",
+      message: {
+        type: "agent.timeline.locate.request",
+        requestId: "r",
+        agentId: "a",
+        reportId: "report:exact",
+      },
+    };
+    expect(WSInboundMessageSchema.safeParse(request).success).toBe(true);
+    expect(
+      WSInboundMessageSchema.safeParse({
+        ...request,
+        message: { ...request.message, reportId: 1 },
+      }).success,
+    ).toBe(false);
+
+    const result = { requestId: "r", agentId: "a", epoch: "e", error: null };
+    const frame = (payload: unknown) => ({
+      type: "session",
+      message: { type: "agent.timeline.locate.response", payload },
+    });
+    for (const payload of [
+      result,
+      { ...result, anchor: { kind: "assistant_reply", messageId: "m", seq: 4 } },
+      { ...result, anchor: { kind: "user_question", seq: 1 } },
+    ]) {
+      expect(validateWSOutboundMessage(frame(payload))).toEqual({
+        success: true,
+        data: frame(payload),
+      });
+    }
+    expect(
+      validateWSOutboundMessage(
+        frame({
+          ...result,
+          anchor: { kind: "assistant_reply", seq: 0 },
+        }),
+      ).success,
+    ).toBe(false);
+  });
+
   it("keeps auxiliary model fields optional for existing config and report messages", () => {
     const config = { mcp: { injectIntoAgents: false } };
     const legacyConfig = MutableDaemonConfigSchema.omit({ mainControlAuxiliaryModel: true });

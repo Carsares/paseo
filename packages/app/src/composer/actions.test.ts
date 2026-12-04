@@ -39,6 +39,7 @@ import {
   sendQueuedComposerMessageNow,
   toggleForgeAttachment,
   toggleForgeAttachmentFromPicker,
+  upsertBoundSubagentReportQuote,
   type MessageSubmissionWriter,
   type AttachmentPersister,
   type ComposerCancelClient,
@@ -2106,5 +2107,40 @@ describe("resolveQuotedTopicRoutingTarget", () => {
         ],
       }),
     ).toBeNull();
+  });
+});
+
+describe("upsertBoundSubagentReportQuote", () => {
+  it("replaces an existing bound report quote while keeping non-report attachments and plain quotes", () => {
+    const plainQuote = createQuoteAttachment({ text: "Plain quote", label: "User" });
+    const firstReportQuote = createQuoteAttachment({
+      text: "Confirm migration plan",
+      label: "Worker A",
+      reportId: "report:c1",
+      sourceAgentId: "worker-a",
+      topicKey: "task:T-1",
+      taskId: "T-1",
+    });
+    const secondReportQuote = createQuoteAttachment({
+      text: "Confirm rollout window",
+      label: "Worker B",
+      reportId: "report:c2",
+      sourceAgentId: "worker-b",
+      topicKey: "task:T-2",
+      taskId: "T-2",
+    });
+
+    const withFirst = upsertBoundSubagentReportQuote([plainQuote], firstReportQuote);
+    expect(withFirst).toEqual([plainQuote, firstReportQuote]);
+
+    const switched = upsertBoundSubagentReportQuote(withFirst, secondReportQuote);
+    expect(switched).toEqual([plainQuote, secondReportQuote]);
+
+    const plainQuoteTwo = createQuoteAttachment({ text: "Another plain quote" });
+    expect(upsertBoundSubagentReportQuote(switched, plainQuoteTwo)).toEqual([
+      plainQuote,
+      secondReportQuote,
+      plainQuoteTwo,
+    ]);
   });
 });

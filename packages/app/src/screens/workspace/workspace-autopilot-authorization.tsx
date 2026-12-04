@@ -471,7 +471,6 @@ function WorkspaceAuthorizationList({
       if (!isCurrentHost() || !mainAgentId || !revealMainAgent(mainAgentId)) return;
       const store = useTopicStreamViewStore.getState();
       const key = buildTopicAgentKey(serverId, mainAgentId);
-      store.setViewMode(key, "topics");
       store.requestScrollToTopic(key, scope.topicKey, true, { ...scope, workspaceId, attention });
       closeList();
     },

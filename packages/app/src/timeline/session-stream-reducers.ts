@@ -253,6 +253,7 @@ interface TimelinePathResult {
   older: "available" | "none" | "unchanged";
   sideEffects: TimelineReducerSideEffect[];
   acknowledgedClientMessageIds: string[];
+  discarded?: boolean;
 }
 
 function matchesProjectedRow(existing: StreamItem, incoming: StreamItem): boolean {
@@ -477,7 +478,12 @@ function mergeTimelineWindow(args: {
 }): TimelinePathResult {
   const { timelineUnits, payload, currentTail, currentHead, currentCursor, toHydratedEvents } =
     args;
-  if (!payload.startCursor || !payload.endCursor || currentCursor?.epoch !== payload.epoch) {
+  if (
+    !payload.startCursor ||
+    !payload.endCursor ||
+    !currentCursor ||
+    currentCursor.epoch !== payload.epoch
+  ) {
     return {
       tail: currentTail,
       head: currentHead,
@@ -486,6 +492,7 @@ function mergeTimelineWindow(args: {
       older: "unchanged",
       sideEffects: [],
       acknowledgedClientMessageIds: [],
+      discarded: true,
     };
   }
 
@@ -1372,6 +1379,21 @@ function applyTimelineIncrementalPath(args: {
   };
 }
 
+function finalizeTimelineResponseItems(
+  timelineResult: TimelinePathResult,
+  isDiscarded: boolean,
+  epoch: string,
+  pageEntries: ProcessTimelineResponseInput["payload"]["entries"],
+): { tail: StreamItem[]; head: StreamItem[] } {
+  if (isDiscarded) {
+    return { tail: timelineResult.tail, head: timelineResult.head };
+  }
+  return {
+    tail: stampTimelineTurnMetrics(timelineResult.tail, epoch, pageEntries),
+    head: stampTimelineTurnMetrics(timelineResult.head, epoch, pageEntries),
+  };
+}
+
 export function processTimelineResponse(
   input: ProcessTimelineResponseInput,
 ): ProcessTimelineResponseOutput {
@@ -1528,12 +1550,17 @@ export function processTimelineResponse(
     });
   }
 
-  const nextTail = stampTimelineTurnMetrics(timelineResult.tail, payload.epoch, pageEntries);
-  const nextHead = stampTimelineTurnMetrics(timelineResult.head, payload.epoch, pageEntries);
+  const isDiscarded = discard || timelineResult.discarded === true;
+  const { tail: nextTail, head: nextHead } = finalizeTimelineResponseItems(
+    timelineResult,
+    isDiscarded,
+    payload.epoch,
+    pageEntries,
+  );
   const { cursor: nextCursor, cursorChanged } = recordPageTurnBoundary(
     timelineResult,
     input,
-    discard,
+    isDiscarded,
   );
   sideEffects.push(...timelineResult.sideEffects);
 
@@ -1559,7 +1586,7 @@ export function processTimelineResponse(
     timelineResponseComplete;
 
   const initResolution: "resolve" | "reject" | null = shouldResolveDeferredInit ? "resolve" : null;
-  const commit = discard ? "discard" : "apply";
+  const commit = isDiscarded ? "discard" : "apply";
 
   return {
     commit,

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { createNotificationOpenRouter, parseNotificationOpenTarget } from "./model";
+import {
+  createNotificationOpenRouter,
+  parseNotificationOpenTarget,
+  parseNotificationTopicCoordinates,
+  parsePermissionAttentionKey,
+  resolveNotificationOpenAgentTarget,
+} from "./model";
 import type { NotificationOpenSource, NotificationTap } from "./source";
 
 class FakeSource implements NotificationOpenSource {
@@ -102,6 +108,44 @@ describe("notification open", () => {
         topicAttention: { kind: "report" },
       },
       { kind: "agent", serverId: "h", workspaceId: "w", agentId: "main", topicKey: "task:c" },
+    ],
+    [
+      {
+        serverId: "h",
+        workspaceId: "w",
+        agentId: "main",
+        topicKey: "task:a",
+        reason: "finished",
+        topicAttention: { kind: "report", entryId: "thread:report-a" },
+      },
+      {
+        kind: "agent",
+        serverId: "h",
+        workspaceId: "w",
+        agentId: "main",
+        topicKey: "task:a",
+        attention: { kind: "reply", itemId: "thread:report-a" },
+      },
+    ],
+    [
+      {
+        serverId: "h",
+        workspaceId: "w",
+        agentId: "main",
+        reason: "permission",
+        topicAttention: {
+          kind: "permission",
+          targetAgentId: "main",
+          sourceRequestId: "req-direct",
+        },
+      },
+      {
+        kind: "agent",
+        serverId: "h",
+        workspaceId: "w",
+        agentId: "main",
+        attention: { kind: "permission", requestKey: '["h","main","req-direct"]' },
+      },
     ],
     [
       {
@@ -239,5 +283,70 @@ describe("notification open", () => {
       { kind: "terminal", serverId: "host", workspaceId: "ws", terminalId: "term" },
     ]);
     stop();
+  });
+
+  it("extracts structured task/root coordinates and permission attention keys", () => {
+    expect(parseNotificationTopicCoordinates("task:T-99")).toEqual({ taskId: "T-99" });
+    expect(parseNotificationTopicCoordinates("msg:root-42")).toEqual({ rootMessageId: "root-42" });
+    expect(parseNotificationTopicCoordinates("task: ")).toEqual({});
+    expect(parseNotificationTopicCoordinates(undefined)).toEqual({});
+    expect(parsePermissionAttentionKey('["host-1","agent-2","req-7"]')).toEqual({
+      serverId: "host-1",
+      targetAgentId: "agent-2",
+      sourceRequestId: "req-7",
+    });
+    expect(parsePermissionAttentionKey("invalid-json")).toBeNull();
+    expect(parsePermissionAttentionKey('["host-1","agent-2",""]')).toBeNull();
+  });
+
+  it("routes permission notifications to the owning targetAgentId on the same server and rejects cross-server mismatches", () => {
+    expect(
+      resolveNotificationOpenAgentTarget({
+        serverId: "h",
+        workspaceId: "w",
+        agentId: "main",
+        topicKey: "task:b",
+        attention: { kind: "permission", requestKey: '["h","specialist","req-b"]' },
+      }),
+    ).toEqual({
+      serverId: "h",
+      workspaceId: "w",
+      agentId: "specialist",
+      topicKey: "task:b",
+      attention: { kind: "permission", requestKey: '["h","specialist","req-b"]' },
+    });
+
+    // Cross-server mismatch must never redirect across hosts or keep the foreign permission key.
+    expect(
+      resolveNotificationOpenAgentTarget({
+        serverId: "h-local",
+        workspaceId: "w",
+        agentId: "main",
+        topicKey: "task:b",
+        attention: { kind: "permission", requestKey: '["h-other","specialist","req-b"]' },
+      }),
+    ).toEqual({
+      serverId: "h-local",
+      workspaceId: "w",
+      agentId: "main",
+      topicKey: "task:b",
+    });
+
+    // Report notifications stay on Main Control.
+    expect(
+      resolveNotificationOpenAgentTarget({
+        serverId: "h",
+        workspaceId: "w",
+        agentId: "main",
+        topicKey: "task:a",
+        attention: { kind: "reply", itemId: "thread:report-a" },
+      }),
+    ).toEqual({
+      serverId: "h",
+      workspaceId: "w",
+      agentId: "main",
+      topicKey: "task:a",
+      attention: { kind: "reply", itemId: "thread:report-a" },
+    });
   });
 });

@@ -35,10 +35,6 @@ export const ar: TranslationResources = {
         reviewRequest: "مراجعة مطلوبة",
         active: "نشط",
       },
-      historyFold: {
-        collapse: "طي العناصر السابقة ({{count}})",
-        expand: "العناصر السابقة مطوية ({{count}}) · توسيع",
-      },
       modeTopics: "موجز المواضيع",
       modeTimeline: "الخط الزمني الكامل",
       unreadOnly: "غير المقروءة فقط",

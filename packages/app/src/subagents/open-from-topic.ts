@@ -187,7 +187,6 @@ export function returnFromSubagentToTopic(
       : undefined;
 
   const mainKey = buildTopicAgentKey(anchor.serverId, anchor.mainAgentId);
-  store.setViewMode(mainKey, "topics");
   store.requestScrollToTopic(mainKey, anchor.topicKey, true, {
     workspaceId: anchor.workspaceId,
     tabId: sourceTab?.tabId,

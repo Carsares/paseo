@@ -21,7 +21,6 @@ import type {
   MainControlAutopilotState,
   PendingSubagentInbox,
   ServerInfoStatusPayload,
-  TopicThreadEntry,
   WorkspaceDurableItem,
 } from "@getpaseo/protocol/messages";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -35,10 +34,25 @@ import { SafeAreaInsetsContext } from "react-native-safe-area-context";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { CHAT_OUTLINE_GUTTER_INSET } from "@/agent-stream/chat-outline/geometry";
-import { TopicStreamModeControl } from "@/agent-stream/topic-card/topic-stream-mode-control";
+import {
+  SubagentReportsMenuItem,
+  buildSubagentReportScopeKey,
+  useSubagentReportsStore,
+} from "@/agent-stream/subagent-reports";
+import { createQuoteAttachment } from "@/attachments/quote";
 import { TOPIC_VIEWPORT_AUTO_READ_MS } from "@/agent-stream/topic-card/use-topic-viewport-read";
 import { RetainedPanel } from "@/components/retained-panel";
+import {
+  usePublishSidebarUnreadWorkspaces,
+  useSidebarActionableWorkspacesStore,
+  useSidebarUnreadConclusions,
+} from "@/components/sidebar/sidebar-actionable-workspaces";
 import { selectSidebarUnreadConclusions } from "@/components/sidebar/sidebar-unread-conclusions";
+import { queryClient as appQueryClient } from "@/data/query-client";
+import {
+  selectMacDockBadgeCount,
+  selectMacDockBadgeWorkspaceKeys,
+} from "@/utils/desktop-badge-state";
 import {
   ComposerEditingScope,
   ComposerEditingSessionsProvider,
@@ -59,7 +73,11 @@ import {
   WorkspaceAutopilotStatus,
   WorkspaceAutopilotDefaultMenuItem,
 } from "@/panels/main-control-autopilot";
-import { DropdownMenu, DropdownMenuContent } from "@/components/ui/dropdown-menu";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Button } from "@/components/ui/button";
 import { ToolbarButton } from "@/components/ui/pane-content-toolbar";
 import { MobilePanelsProvider } from "@/mobile-panels/provider";
@@ -549,16 +567,14 @@ function TestWorkspaceTodosMenu({
 
 function TestConversationHeader({
   compact,
-  showMode,
   showAutopilot,
   onRevealTodoMainAgent,
 }: {
   compact: boolean;
-  showMode: boolean;
   showAutopilot: boolean;
   onRevealTodoMainAgent?: (id: string) => void;
 }) {
-  if (!showMode && !showAutopilot && !onRevealTodoMainAgent) return null;
+  if (!showAutopilot && !onRevealTodoMainAgent) return null;
   return (
     <View style={conversationHeaderStyle}>
       {showAutopilot ? (
@@ -580,15 +596,6 @@ function TestConversationHeader({
       ) : null}
       {onRevealTodoMainAgent ? (
         <TestWorkspaceTodosMenu compact={compact} onRevealMainAgent={onRevealTodoMainAgent} />
-      ) : null}
-      {showMode ? (
-        <TopicStreamModeControl
-          serverId={serverId}
-          workspaceId={pane.workspaceId}
-          agentId={agentId}
-          compact={compact}
-          narrow={compact}
-        />
       ) : null}
     </View>
   );
@@ -685,31 +692,28 @@ function mockConversationHost(client: DaemonClient, capture?: CaptureHostConnect
   }
 }
 
-type TestInitialTopicMode = "topics" | "timeline" | "default";
-
-function setTestInitialTopicMode(
-  mode: TestInitialTopicMode | undefined,
-  sideChatSourceId?: string,
+async function activateCompactTopicReply(
+  topicKey: string,
+  rootMessageId: string,
+  promptPreview: string,
+  routeMode: "auto" | "main" = "auto",
 ) {
-  const key = buildTopicAgentKey(serverId, agentId);
-  const topicView = useTopicStreamViewStore.getState();
-  if (mode === "default") {
-    const { [key]: _previous, ...remaining } = topicView.viewModeByAgentKey;
-    useTopicStreamViewStore.setState({ viewModeByAgentKey: remaining });
-  } else {
-    topicView.setViewMode(key, mode ?? (sideChatSourceId ? "timeline" : "topics"));
-  }
+  await act(async () => {
+    useTopicStreamViewStore.getState().setActiveReplyTopic(buildTopicAgentKey(serverId, agentId), {
+      topicKey,
+      rootMessageId,
+      promptPreview,
+      routeMode,
+    });
+  });
 }
 
 function topicMountTestId(options: {
-  initialMode?: TestInitialTopicMode;
   sideChatSourceId?: string;
   rewindRecovery?: "subagent" | "main";
 }) {
   if (options.sideChatSourceId || options.rewindRecovery === "subagent") return "assistant-message";
-  if (options.initialMode === "default" || options.initialMode === "timeline")
-    return "user-message-content";
-  return "topic-stream-list";
+  return "agent-chat-scroll";
 }
 
 async function mountTopicConversation(
@@ -734,7 +738,6 @@ async function mountTopicConversation(
     omitWorkspaceDescriptor?: boolean;
     captureHostConnection?: CaptureHostConnection;
     authorization?: TestWorkspaceAuthorizationOptions;
-    initialMode?: TestInitialTopicMode;
     lastPromptTurnId?: string;
     initialTasks?: Awaited<ReturnType<DaemonClient["listWorkspaceTasks"]>>;
     height?: number;
@@ -796,7 +799,6 @@ async function mountTopicConversation(
       ]),
     );
   }
-  setTestInitialTopicMode(options.initialMode, options.sideChatSourceId);
   store.applyAgentTimelineResponseState(serverId, agentId, {
     items: [
       ...(hasTopics
@@ -842,7 +844,6 @@ async function mountTopicConversation(
     ...(queueWhenRunning ? { sendBehavior: "queue" } : {}),
     ...(options.chatOutline ? { chatOutlineEnabled: true } : {}),
   });
-  const showMode = !options.sideChatSourceId && options.rewindRecovery !== "subagent";
   const showAutopilot = !options.legacyWorkspace && Boolean(options.features?.mainControlAutopilot);
   await act(async () =>
     root.render(
@@ -859,7 +860,6 @@ async function mountTopicConversation(
                 <ConversationPane paneHost={options.paneHost}>
                   <TestConversationHeader
                     compact={width < 600}
-                    showMode={showMode}
                     showAutopilot={showAutopilot}
                     onRevealTodoMainAgent={options.onRevealTodoMainAgent}
                   />
@@ -1072,7 +1072,7 @@ it("keeps the draft and attachment while a composer pill send blocks ordinary su
   const drafts = useDraftStore.getState();
   drafts.saveDraftInput({ draftKey, draft: { text: "My draft", attachments: [quote] } });
   try {
-    await mountTopicConversation(client, true, 1000, false, [], { initialMode: "timeline" });
+    await mountTopicConversation(client, true, 1000, false, []);
     const input = page.getByRole("textbox", { name: "Message agent..." });
     const attachment = page.getByTestId("composer-quote-card");
     const sendButton = page.getByRole("button", { name: "Send message", exact: true });
@@ -1149,41 +1149,13 @@ it.each([
   },
 );
 
-const modeTrigger = () => page.getByTestId("topic-stream-mode-trigger");
-
-async function selectTopicStreamMode(mode: "timeline" | "topics") {
-  await modeTrigger().click();
-  await page.getByTestId(`topic-stream-mode-${mode}`).click();
-}
-
 it.each([
-  {
-    width: 1000,
-    language: "en",
-    topicsLabel: "Topic stream",
-    timelineLabel: "Full timeline",
-    unreadLabel: "Unread topics",
-    topicActionsLabel: "Topic actions",
-  },
-  {
-    width: 390,
-    language: "en",
-    topicsLabel: "Topics",
-    timelineLabel: "Timeline",
-    unreadLabel: "Unread topics",
-    topicActionsLabel: "Topic actions",
-  },
-  {
-    width: 420,
-    language: "zh-CN",
-    topicsLabel: "话题",
-    timelineLabel: "时间线",
-    unreadLabel: "未读话题",
-    topicActionsLabel: "话题操作",
-  },
+  { width: 1000, language: "en" },
+  { width: 390, language: "en" },
+  { width: 420, language: "zh-CN" },
 ])(
-  "switches views and opens scoped workspace todos from the workspace menu at $width px ($language)",
-  async ({ width, language, topicsLabel, timelineLabel, unreadLabel, topicActionsLabel }) => {
+  "opens scoped workspace todos from the workspace menu and jumps to Main Control without mode switching at $width px ($language)",
+  async ({ width, language }) => {
     await i18n.changeLanguage(language);
     const revealTodoMainAgent = vi.fn();
     const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
@@ -1215,23 +1187,6 @@ it.each([
       ],
       error: null,
     });
-    vi.spyOn(client, "markWorkspaceTopicRead").mockImplementation(() => new Promise(() => {}));
-    const markAll = vi.spyOn(client, "markAllWorkspaceTopicsRead").mockResolvedValue({
-      requestId: "mark-all",
-      snapshots: [
-        {
-          workspaceId: pane.workspaceId,
-          mainAgentId: agentId,
-          watermarkEpoch: "browser-epoch",
-          watermarkSeq: 3,
-          watermarkTimestampMs: Date.parse("2026-04-20T00:01:00.000Z"),
-          topics: [],
-          revision: 2,
-        },
-      ],
-      error: null,
-    });
-    const agentKey = buildTopicAgentKey(serverId, agentId);
     await mountTopicConversation(
       client,
       true,
@@ -1250,64 +1205,14 @@ it.each([
       { features: { workspaceTodos: true }, onRevealTodoMainAgent: revealTodoMainAgent },
     );
 
-    const trigger = modeTrigger();
-    const topics = page.getByTestId("topic-stream-mode-topics");
-    const timeline = page.getByTestId("topic-stream-mode-timeline");
-    const unreadOnly = page.getByTestId("topic-stream-unread-only");
-    const markRead = page.getByTestId("topic-stream-mark-all-read");
-    const modeMenu = page.getByTestId("topic-stream-mode-menu");
-    const topicActions = modeMenu.getByText(topicActionsLabel, { exact: true });
-    await expect
-      .element(trigger)
-      .toHaveAccessibleName(i18n.t("topicWorkbench.topicStream.modeTopics"));
-    await expect.element(trigger.getByText(topicsLabel, { exact: true })).toBeVisible();
-    const bounds = trigger.element().getBoundingClientRect();
-    expect(bounds.right).toBeLessThanOrEqual(width);
-    if (width < 600) expect(bounds.height).toBeGreaterThanOrEqual(44);
+    expect(view.queryByTestId("topic-stream-mode-trigger")).toBeNull();
+    expect(view.queryByTestId("topic-stream-list")).toBeNull();
     expect(view.queryByTestId("topic-stream-top-bar")).toBeNull();
     expect(view.queryByTestId("subagents-track-header")).toBeNull();
-
-    await trigger.click();
-    await expect.element(topics).toHaveAttribute("aria-checked", "true");
-    await expect.element(topics).toHaveTextContent(i18n.t("topicWorkbench.topicStream.modeTopics"));
-    await expect
-      .element(timeline)
-      .toHaveTextContent(i18n.t("topicWorkbench.topicStream.modeTimeline"));
-    await expect.element(topicActions).not.toBeInTheDocument();
-    await expect.element(markRead).toBeEnabled();
-    await unreadOnly.click();
-    expect(useTopicStreamViewStore.getState().unreadOnlyByAgentKey[agentKey]).toBe(true);
-    const filteredAccessibleName = [
-      i18n.t("topicWorkbench.topicStream.modeTopics"),
-      i18n.t("topicWorkbench.topicStream.unreadOnly"),
-    ].join(" · ");
-    await expect.element(trigger).toHaveAccessibleName(filteredAccessibleName);
-    await expect.element(trigger.getByText(unreadLabel, { exact: true })).toBeVisible();
-    await expect.element(unreadOnly).toHaveAttribute("aria-checked", "true");
-    await unreadOnly.click();
-    await expect.element(unreadOnly).toHaveAttribute("aria-checked", "false");
-    await expect.element(trigger.getByText(topicsLabel, { exact: true })).toBeVisible();
-    await timeline.click();
-    await expect
-      .element(trigger)
-      .toHaveAccessibleName(i18n.t("topicWorkbench.topicStream.modeTimeline"));
-    await expect.element(trigger.getByText(timelineLabel, { exact: true })).toBeVisible();
     await expect.element(page.getByText("Unread answer", { exact: true })).toBeVisible();
-    await trigger.click();
-    await expect.element(timeline).toHaveAttribute("aria-checked", "true");
-    await expect.element(unreadOnly).not.toBeInTheDocument();
-    await expect.element(topicActions).toBeVisible();
-    await expect.element(markRead).toBeEnabled();
-    expect(topicActions.element().compareDocumentPosition(markRead.element())).toBe(
-      Node.DOCUMENT_POSITION_FOLLOWING,
-    );
+
     const workspaceMenu = page.getByTestId("workspace-header-menu-trigger");
     const todosEntry = page.getByTestId("workspace-header-todos");
-    await expect
-      .element(modeMenu.getByText(i18n.t("topicWorkbench.todos.title"), { exact: true }))
-      .not.toBeInTheDocument();
-    await userEvent.keyboard("{Escape}");
-    await expect.element(timeline).not.toBeInTheDocument();
     await workspaceMenu.click();
     await todosEntry.click();
     await expect.element(page.getByTestId("workspace-header-menu")).not.toBeInTheDocument();
@@ -1340,57 +1245,28 @@ it.each([
     await expect.element(page.getByTestId("todo-editor-sheet")).toBeVisible();
     await userEvent.keyboard("{Escape}");
     await expect.element(page.getByTestId("todo-editor-sheet")).not.toBeInTheDocument();
-    await trigger.click();
-    await markRead.click();
-    expect(markAll).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        workspaceId: pane.workspaceId,
-        mainAgentId: agentId,
-        epoch: "browser-epoch",
-        maxSeq: 3,
-      }),
-    );
-    await trigger.click();
-    await expect.element(topicActions).toBeVisible();
-    await expect.element(markRead).toBeDisabled();
-    await topics.click();
-    await expect.element(page.getByTestId("topic-stream-list")).toBeVisible();
 
-    await trigger.click();
-    await expect.element(topicActions).not.toBeInTheDocument();
-    await expect.element(markRead).toBeDisabled();
-    await expect.element(unreadOnly).toBeDisabled();
-    await timeline.click();
     await workspaceMenu.click();
     await todosEntry.click();
     const todo = page.getByTestId("workspace-todo-row-linked-todo");
     await todo.getByRole("button", { name: i18n.t("topicWorkbench.todos.jumpToTopic") }).click();
     expect(revealTodoMainAgent).toHaveBeenCalledExactlyOnceWith(agentId);
     await expect.element(page.getByTestId("topic-stream-todos-panel")).not.toBeInTheDocument();
-    await expect.element(page.getByTestId("topic-thread-card-msg:b")).toBeVisible();
+    await expect.element(page.getByText("Topic b", { exact: true })).toBeVisible();
+    expect(view.queryByTestId("topic-stream-list")).toBeNull();
   },
 );
 
-async function openOverviewTopic(topicKey: string) {
-  const current = view.queryByTestId(`topic-thread-card-${topicKey}`);
-  if (current) return;
-  if (view.queryByTestId("topic-detail-back")) await page.getByTestId("topic-detail-back").click();
-  await page.getByTestId(`topic-overview-row-${topicKey}`).click();
-}
-
-it("defaults an existing Main Control without a topic descriptor to the linear timeline", async () => {
+it("renders an existing Main Control without a topic descriptor in the sole linear timeline", async () => {
   const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
   const send = vi.spyOn(client, "sendAgentMessage").mockResolvedValue({});
   await mountTopicConversation(client, true, 1000, false, [], {
     legacyWorkspace: true,
-    initialMode: "default",
     features: { subagentInbox: true },
   });
   act(() => publishAgent(true, inbox, false, pane.workspaceId));
   await expect.element(page.getByText("Topic b", { exact: true })).toBeVisible();
-  await expect
-    .element(modeTrigger())
-    .toHaveAccessibleName(i18n.t("topicWorkbench.topicStream.modeTimeline"));
+  expect(view.queryByTestId("topic-stream-mode-trigger")).toBeNull();
   await expect.element(page.getByTestId("topic-overview")).not.toBeInTheDocument();
   expect(view.queryByTestId("pending-subagent-inbox-rail")).toBeNull();
   expect(view.queryByTestId("pending-subagent-inbox")).toBeNull();
@@ -1401,182 +1277,6 @@ it("defaults an existing Main Control without a topic descriptor to the linear t
   await expect
     .poll(() => send.mock.calls.map(([, message]) => message))
     .toEqual(["Legacy composer still sends"]);
-
-  await selectTopicStreamMode("topics");
-  await expect.element(page.getByTestId("topic-overview-row-msg:b")).toBeVisible();
-  expect(view.queryByTestId("pending-subagent-inbox-rail")).toBeNull();
-});
-
-it.each([
-  { width: 819, height: 800 },
-  { width: 821, height: 800 },
-  { width: 1280, height: 800 },
-  { width: 390, height: 844 },
-])("fits the overview at $width × $height with full row buttons", async ({ width, height }) => {
-  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
-  const items: StreamItem[] = Array.from({ length: 16 }, (_, index) => ({
-    kind: "user_message",
-    id: `overview-${index}`,
-    messageId: `overview-${index}`,
-    text: `Task ${index} with a title long enough to verify single-line truncation across layouts`,
-    timestamp: new Date(`2026-04-20T00:${String(index).padStart(2, "0")}:00.000Z`),
-    timelineCursor: { epoch: "browser-epoch", seq: index + 1 },
-  }));
-  await mountTopicConversation(client, false, width, false, items, { height });
-  const overview = page.getByTestId("topic-overview").element();
-  const rows = Array.from(
-    overview.querySelectorAll<HTMLElement>("[data-testid^='topic-overview-row-']"),
-  );
-  const bounds = overview.getBoundingClientRect();
-  const visible = rows.filter((row) => {
-    const rect = row.getBoundingClientRect();
-    return rect.top >= bounds.top && rect.bottom <= bounds.bottom;
-  });
-  expect(rows).toHaveLength(16);
-  expect(visible.length).toBeGreaterThanOrEqual(6);
-  // Putting the burst switch beside Send leaves room for one more overview row.
-  if (width >= 819) expect(visible.length).toBeLessThanOrEqual(9);
-  if (width === 390) {
-    expect(rows.every((row) => row.getBoundingClientRect().height >= 44)).toBe(true);
-  }
-  expect(overview.querySelector("[data-testid^='topic-inline-reply-']")).toBeNull();
-  const scrollNode = overview as HTMLElement;
-  scrollNode.scrollTop = scrollNode.scrollHeight;
-  await expect.poll(() => scrollNode.scrollTop).toBeGreaterThan(0);
-  const before = scrollNode.scrollTop;
-  await page.getByTestId("topic-overview-row-msg:overview-0").click();
-  await expect.element(page.getByTestId("topic-thread-card-msg:overview-0")).toBeVisible();
-  await page.getByTestId("topic-detail-back").click();
-  expect(scrollNode.scrollTop).toBe(before);
-});
-
-it("fits 6–8 rows from three overview groups in the first screen at 1280 × 800", async () => {
-  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
-  const timestamp = "2026-04-20T00:00:00.000Z";
-  const prompts: StreamItem[] = Array.from({ length: 14 }, (_, index) => ({
-    kind: "user_message",
-    id: `mixed-${index}`,
-    messageId: `mixed-${index}`,
-    text: `Topic ${index}`,
-    timestamp: new Date(Date.parse(timestamp) + 1000 * index),
-    timelineCursor: { epoch: "browser-epoch", seq: index + 1 },
-  }));
-  const tasks: Awaited<ReturnType<DaemonClient["listWorkspaceTasks"]>> = [
-    {
-      taskId: "mixed-blocked",
-      rootMessageId: "mixed-0",
-      title: "Topic 0",
-      status: "in_progress",
-      verificationState: "failed",
-      tier: "T1",
-      participants: [],
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    },
-    ...Array.from({ length: 11 }, (_, index) => ({
-      taskId: `completed-${index}`,
-      rootMessageId: `mixed-${index + 1}`,
-      title: `Topic ${index + 1}`,
-      status: "completed" as const,
-      tier: "T1" as const,
-      participants: [],
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    })),
-  ];
-  vi.spyOn(client, "listWorkspaceTasks").mockResolvedValue(tasks);
-  await mountTopicConversation(client, false, 1280, false, prompts, {
-    height: 800,
-    features: { workspaceTaskLedger: true },
-    // This layout case starts with the task groups loaded before the overview captures its order.
-    initialTasks: tasks,
-  });
-  const groups = ["needs-you", "active", "completed"].map((key) => `topic-overview-section-${key}`);
-  for (const group of groups) await expect.element(page.getByTestId(group)).toBeVisible();
-  const scroll = page.getByTestId("topic-overview").element() as HTMLElement;
-  scroll.scrollTop = 0;
-  const bounds = scroll.getBoundingClientRect();
-  const visible = [...scroll.querySelectorAll("[data-testid^='topic-overview-row-']")].filter(
-    (row) => {
-      const rect = row.getBoundingClientRect();
-      return rect.top >= bounds.top && rect.bottom <= bounds.bottom;
-    },
-  );
-  expect(visible.length).toBeGreaterThanOrEqual(6);
-  expect(visible.length).toBeLessThanOrEqual(8);
-  expect(
-    new Set(
-      visible.map((row) =>
-        row.closest("[data-testid^='topic-overview-section-']")?.getAttribute("data-testid"),
-      ),
-    ),
-  ).toEqual(new Set(groups));
-});
-
-it("does not reopen a withdrawn request after switching Timeline and Topics", async () => {
-  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
-  const pendingList =
-    Promise.withResolvers<Awaited<ReturnType<DaemonClient["listWorkspaceDurableItems"]>>>();
-  vi.spyOn(client, "listWorkspaceDurableItems").mockReturnValue(pendingList.promise);
-  await mountTopicConversation(client, true, 1000, false, [], {
-    features: { workspaceDurableItemsV1: true },
-  });
-  await openOverviewTopic("msg:a");
-  const agentKey = buildTopicAgentKey(serverId, agentId);
-  await act(async () => {
-    useTopicStreamViewStore.getState().requestScrollToTopic(agentKey, "msg:b", true, {
-      workspaceId: pane.workspaceId,
-      rootMessageId: "b",
-      attention: { kind: "durable_item", requestId: "withdrawn-before-layout" },
-    });
-  });
-  await expect.element(page.getByTestId("topic-thread-card-msg:a")).toBeVisible();
-  await act(async () => {
-    pendingList.resolve({ requestId: "list", nextCursor: null, items: [], error: null });
-  });
-  await expect.element(page.getByText("This request is no longer available.")).toBeVisible();
-  await expect.element(page.getByTestId("topic-thread-card-msg:a")).toBeVisible();
-  await selectTopicStreamMode("timeline");
-  await selectTopicStreamMode("topics");
-  await expect.element(page.getByTestId("topic-overview-row-msg:b")).toBeVisible();
-  await expect.element(page.getByTestId("topic-thread-card-msg:b")).not.toBeInTheDocument();
-  expect(useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey]).toBeNull();
-});
-
-it("jumps from a topic card to the correct timeline prompt among identical prompts", async () => {
-  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
-  const jumpStore = createTopicMessageJumpStore();
-  const requestJump = vi.spyOn(jumpStore, "requestJump");
-  const acknowledgeJump = vi.spyOn(jumpStore, "acknowledgeJump");
-  await mountTopicConversation(client, true, 390, false, [], {
-    jumpStore,
-    sameTopicPrompt: "Identical prompts",
-  });
-  const topic = "msg:b";
-  await openOverviewTopic(topic);
-  await page.getByTestId(`topic-card-menu-${topic}`).click();
-  await page.getByTestId(`topic-card-open-timeline-${topic}`).click();
-  const prompts = page
-    .getByTestId("agent-chat-scroll")
-    .getByText("Identical prompts", { exact: true });
-  await expect
-    .poll(() =>
-      prompts
-        .elements()
-        .map((node) => node.closest("[data-message-id]")?.getAttribute("data-message-id")),
-    )
-    .toEqual(["a", "b"]);
-  await expect.element(prompts.nth(1)).toBeVisible();
-  expect(requestJump).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ destination: "timeline", messageId: "b" }),
-  );
-  await expect
-    .poll(() => acknowledgeJump.mock.calls)
-    .toEqual([[requestJump.mock.results[0]?.value]]);
-  expect(jumpStore.getIntent()).toBeNull();
-  await expect
-    .element(modeTrigger())
-    .toHaveAccessibleName(i18n.t("topicWorkbench.topicStream.modeTimeline"));
 });
 
 const timelineReviewer = {
@@ -1659,7 +1359,6 @@ async function mountTimelineChildNavigation({
     );
     await mountTopicConversation(client, true, width, false, [...receipts, ...reports], {
       legacyWorkspace,
-      initialMode: legacyWorkspace ? "default" : "timeline",
       renderOpenedSpecialist: true,
       lastPromptTurnId,
     });
@@ -1748,17 +1447,14 @@ it.each([
       await expect.element(page.getByText("Topic a", { exact: true })).toBeVisible();
       await expect.element(page.getByTestId("timeline-open-subagents-a")).not.toBeInTheDocument();
       await expect.element(page.getByTestId(/^timeline-open-topic-/)).not.toBeInTheDocument();
-      await expect
-        .element(modeTrigger())
-        .toHaveAccessibleName(i18n.t("topicWorkbench.topicStream.modeTimeline"));
 
       const button = trigger.element();
       const promptRow = button.closest('[data-message-id="b"]')!;
-      const report = page.getByText("Review is complete.", { exact: true });
-      await expect.element(report).toBeVisible();
+      // Raw subagent report rows stay hidden in Main Control's linear timeline.
+      expect(view.queryByText("Review is complete.")).toBeNull();
       const triggerBounds = button.getBoundingClientRect();
       const rowBounds = promptRow.getBoundingClientRect();
-      expect(triggerBounds.left).toBeCloseTo(report.element().getBoundingClientRect().left, 0);
+      expect(triggerBounds.left).toBeGreaterThanOrEqual(rowBounds.left);
       expect(triggerBounds.right).toBeLessThan(rowBounds.left + rowBounds.width / 2);
 
       await trigger.click();
@@ -1991,8 +1687,14 @@ it("routes two dispatch turns sharing an old root before either child reports in
       },
     });
     await expect
-      .element(page.getByText("The builder replied after accepting the request.", { exact: true }))
-      .toBeVisible();
+      .poll(() =>
+        useSessionStore
+          .getState()
+          .sessions[serverId]?.agentStreamTail.get(agentId)
+          ?.some((item) => item.kind === "tool_call" && item.timelineCursor?.seq === 5),
+      )
+      .toBe(true);
+    expect(view.queryByText("The builder replied after accepting the request.")).toBeNull();
     await expect.element(trigger).toHaveAccessibleName(openSubagentLabel);
     await followUp.click();
     await expectTimelineChild(timelineBuilder, timelineReviewer);
@@ -2190,98 +1892,6 @@ it("keeps a non-main conversation track limited to its direct children", async (
   await expect.element(page.getByTestId("subagents-track-row-grandchild")).not.toBeInTheDocument();
 });
 
-it("preserves a wide detail draft after reading removes the topic from the unread filter", async () => {
-  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
-  window.dispatchEvent(new Event("focus"));
-  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
-  const response =
-    Promise.withResolvers<Awaited<ReturnType<DaemonClient["markWorkspaceTopicRead"]>>>();
-  const markRead = vi.spyOn(client, "markWorkspaceTopicRead").mockReturnValue(response.promise);
-  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
-    requestId: "entries",
-    workspaceId: pane.workspaceId,
-    entries: [],
-    error: null,
-  });
-  vi.spyOn(client, "getWorkspaceTopicReadState").mockResolvedValue({
-    requestId: "read-state",
-    snapshot: {
-      workspaceId: pane.workspaceId,
-      mainAgentId: agentId,
-      watermarkEpoch: "browser-epoch",
-      watermarkSeq: 0,
-      watermarkTimestampMs: 0,
-      topics: [],
-      revision: 1,
-    },
-    error: null,
-  });
-  const topicView = useTopicStreamViewStore.getState();
-  const agentKey = buildTopicAgentKey(serverId, agentId);
-  const timestamp = new Date("2026-04-20T00:01:00.000Z");
-  topicView.setUnreadOnly(agentKey, true);
-  try {
-    await mountTopicConversation(client, true, 1000, false, [
-      {
-        kind: "assistant_message",
-        id: "visible-answer",
-        messageId: "visible-answer",
-        text: "Answer visible in B",
-        timestamp,
-        timelineCursor: { epoch: "browser-epoch", seq: 2 },
-      },
-    ]);
-    await expect.element(page.getByTestId("topic-overview-row-msg:b")).toBeVisible();
-    await vi.waitFor(
-      () =>
-        expect(markRead).toHaveBeenCalledWith(
-          expect.objectContaining({ topicKey: "msg:b", epoch: "browser-epoch", seq: 2 }),
-        ),
-      5000,
-    );
-    await openOverviewTopic("msg:b");
-    await userEvent.click(page.getByTestId("topic-inline-reply-trigger-msg:b"));
-    const input = page.getByTestId("topic-inline-reply-input-msg:b");
-    await input.fill("Draft while reading");
-    const disclosure = page.getByRole("button", { name: "Final conclusions (1)" });
-    const body = page.getByTestId("topic-reply-conclusion-visible-answer");
-    await expect.element(disclosure).toHaveAttribute("aria-expanded", "false");
-    await expect.element(body).not.toBeInTheDocument();
-
-    await userEvent.click(disclosure);
-    await expect.element(disclosure).toHaveAttribute("aria-expanded", "true");
-    await expect.element(body).toBeVisible();
-    await act(async () => {
-      response.resolve({
-        requestId: "auto-read",
-        snapshot: {
-          workspaceId: pane.workspaceId,
-          mainAgentId: agentId,
-          watermarkEpoch: "browser-epoch",
-          watermarkSeq: 2,
-          watermarkTimestampMs: timestamp.getTime(),
-          topics: [],
-          revision: 2,
-        },
-        error: null,
-      });
-    });
-    await expect.element(input).toHaveValue("Draft while reading");
-    await page.getByTestId("topic-detail-back").click();
-    await expect.element(page.getByTestId("topic-overview-row-msg:b")).not.toBeInTheDocument();
-    await modeTrigger().click();
-    await expect.element(page.getByTestId("topic-stream-mark-all-read")).toBeDisabled();
-    await userEvent.click(page.getByTestId("topic-stream-unread-only"));
-    await userEvent.keyboard("{Escape}");
-    await openOverviewTopic("msg:b");
-    await expect.element(input).toHaveValue("Draft while reading");
-  } finally {
-    hasFocusSpy.mockRestore();
-    window.dispatchEvent(new Event("focus"));
-    topicView.setUnreadOnly(agentKey, false);
-  }
-});
-
 it.each([
   [390, false],
   [1000, true],
@@ -2327,9 +1937,6 @@ it.each([
 );
 
 it.each([
-  { from: "topic", outcome: "settled" },
-  { from: "topic", outcome: "revoked" },
-  { from: "topic", outcome: "invalidated" },
   { from: "authorization drawer", outcome: "settled" },
   { from: "authorization drawer", outcome: "revoked" },
   { from: "authorization drawer", outcome: "left" },
@@ -2392,9 +1999,6 @@ it.each([
         const listedWaiting = waiting;
         if (cursor && listedRevision === 1) await nextPage.promise;
         if (holdRefresh) await latePage.promise;
-        if (outcome === "invalidated" && listedRevision > 1) {
-          return { requestId: "list", result: { status: "denied" } };
-        }
         return {
           requestId: "list",
           result: {
@@ -2532,16 +2136,6 @@ it.each([
       await expect.element(open).not.toBeInTheDocument();
       await act(async () => nextPage.resolve());
       await expect.element(open).toBeVisible();
-      if (!fromDrawer) {
-        expect(
-          view.getByTestId("topic-unlocated-permissions").querySelectorAll("button"),
-        ).toHaveLength(34);
-        const section = page.getByTestId("topic-overview-section-needs-you");
-        await expect
-          .element(section.getByTestId("topic-overview-row-msg:a"))
-          .not.toBeInTheDocument();
-        await expect.element(section.getByTestId("topic-overview-row-msg:b")).toBeVisible();
-      }
       await open.click();
       const openedLayout = useWorkspaceLayoutStore.getState().layoutByWorkspace[topicWorkspaceKey!];
       if (fromDrawer) {
@@ -2578,8 +2172,6 @@ it.each([
           15000,
         );
         await act(async () => refresh(false));
-      } else if (outcome === "invalidated") {
-        await act(async () => refresh(true));
       } else if (outcome === "left") {
         await act(async () => {
           const tab = collectAllTabs(openedLayout!.root).find(
@@ -2979,7 +2571,6 @@ it("scrolls from the authorization drawer to the second pending decision in a to
   await mountTopicConversation(client, true, 1000, false, [], {
     features,
     authorization: { topicKey: "msg:a" },
-    initialMode: "default",
   });
   await page.getByRole("button", { name: "Open workspace authorizations" }).click();
   const drawer = page.getByTestId("workspace-autopilot-authorization");
@@ -3086,159 +2677,6 @@ it.each([31, 32])(
     }
   },
 );
-
-it("reveals a deduplicated report by its original thread reply ID", async () => {
-  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
-  const scope = {
-    workspaceId: pane.workspaceId,
-    mainAgentId: agentId,
-    topicKey: "msg:b",
-    rootMessageId: "b",
-  };
-  const address = {
-    workspaceId: scope.workspaceId,
-    mainAgentId: agentId,
-    subscriptionId: "report-attention",
-    snapshotEpoch: "reports",
-    revision: 1,
-  };
-  const recipient = { targetServerId: "specialist-host", targetAgentId: "specialist" };
-  const makeEntry = (entryId: string, seq: number, text: string): TopicThreadEntry => ({
-    ...scope,
-    entryId,
-    seq,
-    role: "agent_reply",
-    origin: "subagent_report",
-    authorAgentId: recipient.targetAgentId,
-    routedAgentId: recipient.targetAgentId,
-    sourceMessageId: JSON.stringify([recipient.targetServerId, recipient.targetAgentId, entryId]),
-    text,
-    status: "completed",
-    createdAt: `2026-04-20T00:01:0${seq}.000Z`,
-    updatedAt: `2026-04-20T00:01:0${seq}.000Z`,
-  });
-  const report = makeEntry("anchored-report", 1, "**Identical report body**");
-  const sameText = makeEntry("different-report", 2, report.text);
-  const empty = makeEntry("empty-report", 3, " ");
-  const markRead = vi.spyOn(client, "markWorkspaceTopicRead").mockResolvedValue({
-    requestId: "mark",
-    snapshot: null,
-    error: null,
-  });
-  vi.spyOn(client, "getWorkspaceTopicReadState").mockResolvedValue({
-    requestId: "read-state",
-    snapshot: {
-      workspaceId: scope.workspaceId,
-      mainAgentId: scope.mainAgentId,
-      watermarkEpoch: "browser-epoch",
-      watermarkSeq: 0,
-      watermarkTimestampMs: 0,
-      topics: [],
-      revision: 1,
-    },
-    error: null,
-  });
-  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
-    ...address,
-    requestId: "entries",
-    entries: [report, sameText, empty],
-    error: null,
-  });
-  vi.spyOn(client, "subscribeWorkspaceTopicControl").mockReturnValue({
-    subscriptionId: address.subscriptionId,
-    ready: new Promise<never>(() => {}),
-    subscribe(listener) {
-      listener.snapshot({ ...address, active: true, status: "ok", access: "read_only" });
-      return () => {};
-    },
-    release: async () => {},
-  });
-  vi.spyOn(client, "listWorkspaceTopicControl").mockResolvedValue({
-    requestId: "list",
-    result: {
-      status: "ok",
-      snapshot: {
-        ...address,
-        nextCursor: null,
-        topics: [
-          {
-            scope,
-            revision: 1,
-            delegations: [],
-            inputs: [],
-            permissions: [],
-            milestones: [],
-            reportCoverage: {
-              revision: 1,
-              required: 2,
-              received: 2,
-              reports: [report, empty].map((entry) => ({
-                delegationId: entry.entryId,
-                state: "received",
-                recipient,
-                sourceMessageId: entry.sourceMessageId,
-              })),
-            },
-            acceptance: { state: "not_requested" },
-          },
-        ],
-      },
-    },
-  });
-  const viewStore = useTopicStreamViewStore.getState();
-  const agentKey = buildTopicAgentKey(serverId, agentId);
-  const request = (itemId: string) => {
-    act(() =>
-      viewStore.requestScrollToTopic(agentKey, scope.topicKey, true, {
-        workspaceId: pane.workspaceId,
-        rootMessageId: scope.rootMessageId,
-        attention: { kind: "reply", itemId },
-      }),
-    );
-  };
-  const pending = () => useTopicStreamViewStore.getState().pendingScrollTopicByAgentKey[agentKey];
-  await mountTopicConversation(client, true, 780, false, [], {
-    features: { workspaceTopicControlV1: true },
-  });
-  await openOverviewTopic(scope.topicKey);
-  const reports = page.getByRole("button", { name: "Required reports (2)" });
-  await expect.element(reports).toHaveAttribute("aria-expanded", "false");
-  const retained = page.getByTestId("topic-control-report-anchored-report");
-  const otherBody = page.getByTestId("topic-reply-thread-different-report");
-  const realReplyId = `thread:${report.entryId}`;
-  await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 100));
-  expect(markRead).not.toHaveBeenCalled();
-  request(realReplyId);
-  await expect.element(retained.getByText("Identical report body")).toBeVisible();
-  await expect.element(otherBody).not.toBeInTheDocument();
-  await vi.waitFor(() => expect(pending()).toBeNull());
-  await expect.element(reports).toHaveAttribute("aria-expanded", "true");
-  await vi.waitFor(
-    () =>
-      expect(markRead).toHaveBeenCalledWith(
-        expect.objectContaining({
-          topicKey: scope.topicKey,
-          timestampMs: Date.parse(report.updatedAt),
-        }),
-      ),
-    5000,
-  );
-
-  request(`thread:${sameText.entryId}`);
-  await expect.element(otherBody.getByText("Identical report body")).toBeVisible();
-  await vi.waitFor(() => expect(pending()).toBeNull());
-
-  const emptyId = `thread:${empty.entryId}`;
-  request(emptyId);
-  await expect.element(page.getByTestId("topic-control-report-empty-report")).toBeVisible();
-  await expect
-    .element(retained.getByTestId("topic-reply-thread-empty-report"))
-    .not.toBeInTheDocument();
-  await vi.waitFor(() => expect(pending()).toBeNull());
-  expect(
-    markRead.mock.calls.some(([input]) => input.timestampMs === Date.parse(empty.updatedAt)),
-  ).toBe(false);
-});
 
 it.each([
   { host: "main", hasParentLabels: true },
@@ -3473,8 +2911,8 @@ it.each([true, false])(
         mainControlAutopilot: true,
       },
     });
-    await expect.element(page.getByTestId("topic-overview-row-msg:a")).toBeVisible();
-    await expect.element(page.getByTestId("topic-overview-row-msg:b")).toBeVisible();
+    await expect.element(page.getByText("Topic a", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("Topic b", { exact: true })).toBeVisible();
     expect(subscribe).not.toHaveBeenCalled();
     expect(list).not.toHaveBeenCalled();
     expect(readAutopilot).not.toHaveBeenCalled();
@@ -3513,7 +2951,7 @@ it.each(["loading", "missing", "denied", "transport"] as const)(
     await mountTopicConversation(client, true, 1000, false, [], {
       features: { workspaceTopicControlV1: true },
     });
-    await expect.element(page.getByTestId("topic-overview-row-msg:b")).toBeVisible();
+    await expect.element(page.getByText("Topic b", { exact: true })).toBeVisible();
     expect(list).toHaveBeenCalled();
     if (outcome === "transport")
       await expect.element(page.getByTestId("topic-control-transport-error")).toBeVisible();
@@ -3602,7 +3040,7 @@ it("keeps a disconnected report warning until a replacement snapshot finishes", 
       setStatus = set;
     },
   });
-  await expect.element(page.getByTestId("topic-overview-row-msg:b")).toBeVisible();
+  await expect.element(page.getByText("Topic b", { exact: true })).toBeVisible();
   expect(view.queryByTestId("topic-control-transport-error")).toBeNull();
   act(() => {
     disconnect();
@@ -4201,9 +3639,7 @@ it("keeps a compact topic draft and attachment while write access is revoked", a
     features: { workspaceTopicControlV1: true },
   });
   await expect.element(page.getByText("Topic a", { exact: true })).toBeVisible();
-  await openOverviewTopic("msg:a");
-  const trigger = page.getByTestId("topic-inline-reply-compact-msg:a");
-  await trigger.click();
+  await activateCompactTopicReply("msg:a", "a", "Topic a");
   const input = page.getByRole("textbox", { name: "Message agent..." });
   await expect.element(input).toHaveValue("@main Keep this compact draft");
   await expect
@@ -4332,8 +3768,7 @@ it("keeps compact reply tails with their recipients across burst toggles", async
         draft: { text: "Existing draft without a recipient", attachments: [] },
       });
     });
-    await openOverviewTopic(topicKey);
-    await page.getByTestId(`topic-inline-reply-compact-${topicKey}`).click();
+    await activateCompactTopicReply(topicKey, "a", "Topic a");
     const recipient = page.getByTestId("compact-topic-reply-route-toggle");
     const input = page.getByRole("textbox", { name: "Message agent..." });
     await expect.element(recipient).toHaveTextContent("specialist-a");
@@ -4405,8 +3840,7 @@ it("sends a legacy explicit reply individually while ordinary burst drafts are e
       "saved-delegation-from-new-host",
     );
   });
-  await openOverviewTopic(topicKey);
-  await page.getByTestId(`topic-inline-reply-compact-${topicKey}`).click();
+  await activateCompactTopicReply(topicKey, "a", "Topic a");
   const input = page.getByRole("textbox", { name: "Message agent..." });
   await input.fill("Legacy topic follow-up");
   await expect.element(page.getByTestId("composer-burst-store")).not.toBeInTheDocument();
@@ -4513,8 +3947,7 @@ it.each(["accepted", "rejected"] as const)(
       });
     }
     await mountTopicConversation(client, true, 390, false, [quoteAnswer]);
-    await openOverviewTopic("msg:a");
-    await userEvent.click(page.getByTestId("topic-inline-reply-compact-msg:a"));
+    await activateCompactTopicReply("msg:a", "a", "Topic a");
     await vi.waitFor(() =>
       expect(view.getByTestId("composer-file-attachment-pill").textContent).toContain("a.txt"),
     );
@@ -4529,10 +3962,6 @@ it.each(["accepted", "rejected"] as const)(
       ),
     );
     if (result === "accepted") {
-      const agentKey = buildTopicAgentKey(serverId, agentId);
-      act(() => {
-        useTopicStreamViewStore.getState().setViewMode(agentKey, "timeline");
-      });
       await quoteTimelinePassage();
       expect(drafts.getDraftInput(draftKey("msg:a"))?.attachments.map(({ kind }) => kind)).toEqual([
         "file",
@@ -4540,12 +3969,8 @@ it.each(["accepted", "rejected"] as const)(
       await expect
         .element(page.getByText("Wait for the current reply to finish before quoting."))
         .toBeVisible();
-      act(() => {
-        useTopicStreamViewStore.getState().setViewMode(agentKey, "topics");
-      });
     }
-    await openOverviewTopic("msg:b");
-    await userEvent.click(page.getByTestId("topic-inline-reply-compact-msg:b"));
+    await activateCompactTopicReply("msg:b", "b", "Topic b");
     await act(async () => {
       response.resolve({
         requestId: "request",
@@ -4561,8 +3986,7 @@ it.each(["accepted", "rejected"] as const)(
     expect(b?.text).toBe("Draft b");
     expect(b?.attachments).toHaveLength(1);
     expect(view.getByTestId("composer-file-attachment-pill").textContent).toContain("b.txt");
-    await openOverviewTopic("msg:a");
-    await userEvent.click(page.getByTestId("topic-inline-reply-compact-msg:a"));
+    await activateCompactTopicReply("msg:a", "a", "Topic a");
     const a = drafts.getDraftInput(draftKey("msg:a"));
     expect(a?.text ?? "").toBe(result === "accepted" ? "" : "Draft a");
     if (result === "accepted") {
@@ -4632,7 +4056,6 @@ it("quotes the source report intact and can remove it in the narrow fullscreen c
         agentMessage: {
           event: "message",
           sender: { id: "child", title: "评审\n报告" },
-          reportStatus: "completed",
           rootMessageId: "a",
           text: body,
         },
@@ -4645,7 +4068,6 @@ it("quotes the source report intact and can remove it in the narrow fullscreen c
       editor = session;
     },
   });
-  await selectTopicStreamMode("timeline");
   const quote = page.getByTestId("agent-source-quote");
   await quote.click();
   const card = page.getByTestId("composer-quote-card");
@@ -4702,9 +4124,7 @@ it("cancels a narrow fullscreen topic reply and preserves both drafts", async ()
   const rootText = "主控原有草稿";
   const replyText = "话题专用第一行\n话题专用第二行\n话题专用第三行\n话题专用第四行";
   await input.fill(rootText);
-  await openOverviewTopic("msg:a");
-  const replyTrigger = page.getByTestId("topic-inline-reply-compact-msg:a");
-  await replyTrigger.click();
+  await activateCompactTopicReply("msg:a", "a", title);
   await input.fill(replyText);
   act(() => editor!.setFullscreen(true));
   const context = page.getByTestId("compact-topic-reply-context");
@@ -4718,7 +4138,7 @@ it("cancels a narrow fullscreen topic reply and preserves both drafts", async ()
   await expect.element(input).toHaveValue(rootText);
   const exit = page.getByRole("button", { name: "Exit fullscreen" });
   await exit.click();
-  await replyTrigger.click();
+  await activateCompactTopicReply("msg:a", "a", title);
   await expect.element(input).toHaveValue(replyText);
   expect(reply).not.toHaveBeenCalled();
   for (const draftKey of [
@@ -4786,7 +4206,6 @@ it.each([false, true])(
       text: "同一轮的第二行。",
     };
     await mountTopicConversation(client, true, 1000, false, [first, second]);
-    await selectTopicStreamMode("timeline");
     const firstRow = page.getByText(first.text, { exact: true });
     const secondRow = page.getByText(second.text, { exact: true });
     await expect.element(firstRow).toBeVisible();
@@ -4872,18 +4291,11 @@ it.each(["ordinary", "reply"] as const)(
     });
     try {
       await mountTopicConversation(client, true, 390, false, [quoteAnswer]);
-      if (kind === "reply") {
-        await openOverviewTopic("msg:a");
-        await userEvent.click(page.getByTestId("topic-inline-reply-compact-msg:a"));
-      } else if (target) {
+      if (target) {
         act(() => {
           useTopicStreamViewStore.getState().setActiveReplyTopic(agentKey, target);
         });
       }
-      // Mode selection is exercised separately; this test starts from the resulting Timeline.
-      act(() => {
-        useTopicStreamViewStore.getState().setViewMode(agentKey, "timeline");
-      });
       await quoteTimelinePassage();
       await expect.element(page.getByTestId("composer-quote-card")).toBeVisible();
       expect(drafts.getDraftInput(draftKey)?.attachments).toEqual([
@@ -5086,6 +4498,7 @@ function quoteReport(
   seq: number,
   text: string,
   rootMessageId?: string,
+  options?: { asPeerMessage?: boolean },
 ): StreamItem {
   return {
     kind: "tool_call",
@@ -5105,7 +4518,7 @@ function quoteReport(
         agentMessage: {
           event: "message",
           sender,
-          reportStatus: "completed",
+          ...(options?.asPeerMessage ? {} : { reportStatus: "completed" as const }),
           text,
           ...(rootMessageId ? { rootMessageId } : {}),
         },
@@ -5157,6 +4570,8 @@ it.each([
       turnId,
       index * 2 + 1,
       `Report to parent (completed):\n\n${reportBody}`,
+      undefined,
+      { asPeerMessage: reportEntry },
     );
     if (reportEntry) return [report];
     return [
@@ -5184,7 +4599,6 @@ it.each([
       burstDraftEnabled: sendMode === "burst",
     });
   });
-  await selectTopicStreamMode("timeline");
 
   const clickQuote = async (index: number) => {
     if (reportEntry) {
@@ -5365,7 +4779,6 @@ it.each([true, false])(
     const draftKey = buildDraftStoreKey({ serverId, agentId });
     try {
       await mountTopicConversation(client, false, 390, false, [{ ...quoteAnswer, messageId }]);
-      await selectTopicStreamMode("timeline");
       await page.getByTestId("turn-quote-reply").click();
       await expect.element(page.getByTestId("composer-quote-card")).toBeVisible();
       await page.getByRole("textbox", { name: "Message agent..." }).fill("Check this reply");
@@ -5390,11 +4803,6 @@ it("does not offer Quote in a read-only sheet without a composer", async () => {
   try {
     await mountTopicConversation(client, true, 390, false, [quoteAnswer], {
       paneHost: "sheet",
-    });
-    act(() => {
-      useTopicStreamViewStore
-        .getState()
-        .setViewMode(buildTopicAgentKey(serverId, agentId), "timeline");
     });
     await openSelectionMenu();
     expect(view.queryByRole("textbox")).toBeNull();
@@ -5543,12 +4951,10 @@ it("sends queued topic A and an ordinary message to their own targets while B is
     .getState()
     .saveDraftInput({ draftKey, draft: { text: "Queued for topic A", attachments: [] } });
   await mountTopicConversation(client, true, 390, true);
-  await openOverviewTopic("msg:a");
-  await userEvent.click(page.getByTestId("topic-inline-reply-compact-msg:a"));
+  await activateCompactTopicReply("msg:a", "a", "Topic a");
   await userEvent.click(page.getByRole("button", { name: "Queue message", exact: true }));
   expect(reply).not.toHaveBeenCalled();
-  await openOverviewTopic("msg:b");
-  await userEvent.click(page.getByTestId("topic-inline-reply-compact-msg:b"));
+  await activateCompactTopicReply("msg:b", "b", "Topic b");
   await userEvent.click(page.getByRole("button", { name: "Send queued message now" }));
   expect(reply).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({
@@ -5564,8 +4970,7 @@ it("sends queued topic A and an ordinary message to their own targets while B is
   await page.getByRole("textbox").fill("Queued for the main conversation");
   await userEvent.click(page.getByRole("button", { name: "Queue message", exact: true }));
   expect(sendOrdinary).not.toHaveBeenCalled();
-  await openOverviewTopic("msg:b");
-  await userEvent.click(page.getByTestId("topic-inline-reply-compact-msg:b"));
+  await activateCompactTopicReply("msg:b", "b", "Topic b");
   await userEvent.click(page.getByRole("button", { name: "Send queued message now" }));
   await vi.waitFor(() =>
     expect(sendOrdinary).toHaveBeenCalledExactlyOnceWith(
@@ -5595,8 +5000,7 @@ it("sends a queued topic reply before its workspace descriptor loads", async () 
     omitWorkspaceDescriptor: true,
     features: { workspaceTopicControlV1: true },
   });
-  await openOverviewTopic("msg:a");
-  await userEvent.click(page.getByTestId("topic-inline-reply-compact-msg:a"));
+  await activateCompactTopicReply("msg:a", "a", "Topic a");
   await page.getByRole("textbox").fill("Send before workspace metadata arrives");
   await userEvent.click(page.getByRole("button", { name: "Queue message", exact: true }));
 
@@ -5760,7 +5164,7 @@ function createDecisionReminderClient(requestId: string) {
 
 const reminderFeatures = { workspaceDurableItemsV1: true, workspaceTaskLedger: true };
 
-it("aligns topic cards, decisions, tracks and composer while reserving the timeline outline gutter", async () => {
+it("aligns decisions, tracks and composer while reserving the timeline outline gutter", async () => {
   const width = 1320;
   await mountTopicConversation(
     createDecisionReminderClient("wide-decision"),
@@ -5772,8 +5176,6 @@ it("aligns topic cards, decisions, tracks and composer while reserving the timel
   );
 
   const railSelector = '[data-chat-rail-lane="true"]';
-  const topicCard = () =>
-    view.getByTestId("topic-overview-section-active").lastElementChild as HTMLElement;
   const tracks = () => view.getByTestId("composer-track-scroll");
   const decision = await view.findByTestId("durable-item-card");
   const decisionRail = view.getByTestId("agent-durable-items-rail");
@@ -5782,28 +5184,18 @@ it("aligns topic cards, decisions, tracks and composer while reserving the timel
     const input: HTMLElement = view.getByRole("textbox", { name: "Message agent..." });
     return input.closest<HTMLElement>(railSelector)!;
   };
-  const expectTopicColumns = (expectedWidth: number) => {
-    const card = topicCard();
+  const expectTimelineColumns = (expectedWidth: number) => {
     const rail = composerRail();
-    expect(rail.closest('[data-chat-rail-active="true"]')).toBeNull();
-    expect(getComputedStyle(rail).paddingLeft).toBe("16px");
-    expect(getComputedStyle(tracks().closest(railSelector)!).paddingLeft).toBe("16px");
-    expectColumnsToAlign(card, rail.firstElementChild as HTMLElement);
-    expectColumnsToAlign(card, tracks().closest(railSelector)!.firstElementChild as HTMLElement);
-    expectColumnsToAlign(decision, card);
-    expect(card.getBoundingClientRect().width).toBeCloseTo(expectedWidth);
-  };
-  const expectTracksBelowTopicViewport = () => {
-    const topicViewport = view.getByTestId("topic-stream-list").getBoundingClientRect();
-    const tracksRow = view.getByTestId("agent-tracks-row").getBoundingClientRect();
-    expect(topicViewport.bottom).toBeLessThanOrEqual(tracksRow.top);
-    expect(tracks().getBoundingClientRect().bottom).toBeLessThanOrEqual(tracksRow.bottom);
+    const composerColumn = rail.firstElementChild as HTMLElement;
+    expectColumnsToAlign(decision, composerColumn);
+    expectColumnsToAlign(
+      tracks().closest(railSelector)!.firstElementChild as HTMLElement,
+      composerColumn,
+    );
+    expect(composerColumn.getBoundingClientRect().width).toBeCloseTo(expectedWidth);
   };
 
   expect(decisionRail.matches(railSelector)).toBe(true);
-  expectTracksBelowTopicViewport();
-  expectTopicColumns(DEFAULT_CONTENT_MAX_WIDTH);
-  await selectTopicStreamMode("timeline");
   await vi.waitFor(() => {
     expect(view.queryByTestId("topic-stream-list")).toBeNull();
     expect(getComputedStyle(composerRail()).paddingLeft).toBe(
@@ -5820,21 +5212,19 @@ it("aligns topic cards, decisions, tracks and composer while reserving the timel
     );
     expect(getComputedStyle(decisionRail).paddingLeft).toBe(`${16 + CHAT_OUTLINE_GUTTER_INSET}px`);
     expect(getComputedStyle(decisionRail).paddingRight).toBe(`${16 + CHAT_OUTLINE_GUTTER_INSET}px`);
-    expectColumnsToAlign(decision, composerRail().firstElementChild as HTMLElement);
+    expectTimelineColumns(DEFAULT_CONTENT_MAX_WIDTH);
   });
 
-  await selectTopicStreamMode("topics");
   container.style.width = "420px";
-  await vi.waitFor(() => expectTopicColumns(420 - 32));
+  await vi.waitFor(() => expectTimelineColumns(420 - 32));
 
   container.style.width = `${width}px`;
   container.style.setProperty("--test-content-max-width", "1200px");
-  await vi.waitFor(() => expectTopicColumns(1200));
+  await vi.waitFor(() => expectTimelineColumns(1200));
   container.style.setProperty("--test-content-max-width", "100%");
-  await vi.waitFor(() => expectTopicColumns(width - 32));
+  await vi.waitFor(() => expectTimelineColumns(width - 32 - CHAT_OUTLINE_GUTTER_INSET * 2));
   await userEvent.click(page.getByRole("button", { name: "Dismiss reminder" }));
   expect(view.queryByTestId("agent-durable-items-rail")).toBeNull();
-  expectTracksBelowTopicViewport();
 });
 
 it("keeps standalone decisions visible and opens the compact task ledger above the composer", async () => {
@@ -6004,7 +5394,7 @@ it("auto-reads pre-entry topic and sibling ordinary conclusions on workspace ent
           timelineCursor: { epoch: "browser-epoch", seq: 2 },
         },
       ],
-      { initialMode: "timeline", features: { teamConclusionAttention: true } },
+      { features: { teamConclusionAttention: true } },
     );
 
     const main = useSessionStore.getState().sessions[serverId]!.agents.get(agentId)!;
@@ -6243,7 +5633,7 @@ it("keeps a new collapsed conclusion unread when switching conversation tabs in 
   }
 });
 
-it("keeps post-entry topic conclusions unread on arrival, then marks an explicitly expanded post-entry conclusion read via viewport dwell while keeping unopened topics unread", async () => {
+it("keeps post-entry topic conclusions and post-entry sibling unread on arrival without auto-swallowing them in the linear timeline", async () => {
   const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
   window.dispatchEvent(new Event("focus"));
   const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
@@ -6423,7 +5813,7 @@ it("keeps post-entry topic conclusions unread on arrival, then marks an explicit
       });
     });
 
-    // 1. Neither automatic entry batch clear nor passive overview wait may swallow seq 3, seq 5, or post-entry sibling.
+    // 1. Neither automatic entry batch clear nor passive timeline render may swallow seq 3, seq 5, or post-entry sibling.
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(markRead.mock.calls.some(([input]) => input.seq === 3 || input.seq === 5)).toBe(false);
     expect(clearAttention).not.toHaveBeenCalledWith("post-entry-sibling");
@@ -6433,32 +5823,10 @@ it("keeps post-entry topic conclusions unread on arrival, then marks an explicit
     expect(beforeOpen.some((item) => item.topic?.topicKey === "msg:b")).toBe(true);
     expect(beforeOpen.some((item) => item.topic?.topicKey === "msg:c")).toBe(true);
     expect(beforeOpen.some((item) => item.agentId === "post-entry-sibling")).toBe(true);
-
-    // 2. Explicitly open msg:b, expand Final conclusions, scroll into view, and dwell -> viewport read marks msg:b (seq 3) read.
-    await openOverviewTopic("msg:b");
-    const disclosure = page.getByRole("button", { name: /Final conclusions/ });
-    await userEvent.click(disclosure);
-    const postBody = page.getByTestId("topic-reply-conclusion-post-entry-answer");
-    await expect.element(postBody).toBeVisible();
-    postBody.element().scrollIntoView({ block: "center" });
-
-    await vi.waitFor(
-      () =>
-        expect(markRead).toHaveBeenCalledWith(
-          expect.objectContaining({ topicKey: "msg:b", epoch: "browser-epoch", seq: 3 }),
-        ),
-      5000,
-    );
-
-    // 3. Unopened topic msg:c (seq 5) and post-entry sibling STILL remain unread!
-    expect(markRead.mock.calls.some(([input]) => input.topicKey === "msg:c")).toBe(false);
-    expect(clearAttention).not.toHaveBeenCalledWith("post-entry-sibling");
-    const afterViewportRead = selectSidebarUnreadConclusions(useSessionStore.getState().sessions, {
-      queryClient: settings,
-    });
-    expect(afterViewportRead.some((item) => item.topic?.topicKey === "msg:b")).toBe(false);
-    expect(afterViewportRead.some((item) => item.topic?.topicKey === "msg:c")).toBe(true);
-    expect(afterViewportRead.some((item) => item.agentId === "post-entry-sibling")).toBe(true);
+    await expect.element(page.getByText("Post-entry answer in B", { exact: true })).toBeVisible();
+    await expect
+      .element(page.getByText("Unopened post-entry answer in C", { exact: true }))
+      .toBeVisible();
   } finally {
     hasFocusSpy.mockRestore();
     window.dispatchEvent(new Event("focus"));
@@ -6695,7 +6063,6 @@ it("clears legacy Main Control workspaces without workspace.topic via clearAgent
   try {
     await mountTopicConversation(client, true, 1000, false, [], {
       legacyWorkspace: true,
-      initialMode: "timeline",
       features: { workspaceTopicReadState: true, teamConclusionAttention: true },
     });
     await act(async () => {
@@ -6844,7 +6211,6 @@ it("freezes the entry upper bound while topic read state is still loading so a n
     });
     publishAgent(true, undefined, false, pane.workspaceId, "idle");
     seedConversationWorkspace();
-    setTestInitialTopicMode("topics");
     const preEntryItems: StreamItem[] = [
       {
         kind: "user_message",
@@ -6905,7 +6271,7 @@ it("freezes the entry upper bound while topic read state is still loading so a n
         </QueryClientProvider>,
       );
     });
-    await vi.waitFor(() => expect(view.getAllByTestId("topic-stream-list")).not.toHaveLength(0));
+    await vi.waitFor(() => expect(view.getAllByTestId("user-message-content")).not.toHaveLength(0));
     // Read state is still loading -> nothing cleared yet.
     expect(markRead).not.toHaveBeenCalled();
 
@@ -7000,7 +6366,6 @@ it("skips automatic entry clear on old hosts without teamConclusionAttention whi
       });
     });
     seedConversationWorkspace(undefined, undefined, true);
-    setTestInitialTopicMode("timeline");
     store.applyAgentTimelineResponseState(serverId, agentId, {
       items: [
         {
@@ -7085,5 +6450,925 @@ it("skips automatic entry clear on old hosts without teamConclusionAttention whi
   } finally {
     hasFocusSpy.mockRestore();
     window.dispatchEvent(new Event("focus"));
+  }
+});
+
+const TEST_REPORT_MENU_SCOPE = {
+  serverId,
+  workspaceId: pane.workspaceId,
+  mainAgentId: agentId,
+} as const;
+
+function TestReportsHeaderOverflow({ triggerTestID }: { triggerTestID: string }) {
+  return (
+    <View style={conversationHeaderStyle}>
+      <DropdownMenu>
+        <DropdownMenuTrigger testID={triggerTestID}>
+          <span>More</span>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent>
+          <SubagentReportsMenuItem scope={TEST_REPORT_MENU_SCOPE} />
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </View>
+  );
+}
+
+function TestMainControlWorkspaceHost({ triggerTestID }: { triggerTestID?: string }) {
+  return (
+    <WorkspaceAutopilotProvider
+      serverId={serverId}
+      workspaceId={pane.workspaceId}
+      mainAgentId={agentId}
+      enabled={false}
+    >
+      <TopicConversationNavigation>
+        <ConversationPane>
+          {triggerTestID ? <TestReportsHeaderOverflow triggerTestID={triggerTestID} /> : null}
+          <TestAgentConversationPanel />
+        </ConversationPane>
+      </TopicConversationNavigation>
+    </WorkspaceAutopilotProvider>
+  );
+}
+
+it("binds a clicked confirmation directory item into the Main Control composer alongside an existing plain quote and clears only that item after targeted reply submit", async () => {
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  vi.spyOn(client, "supportsAgentReportReplyReceipt").mockReturnValue(true);
+  const send = vi
+    .spyOn(client, "sendAgentMessage")
+    .mockImplementation(async (_id, _text, opts) => ({
+      ...(opts?.reportReplyId ? { reportReplyId: opts.reportReplyId } : {}),
+      ...(opts?.reportReplyAttemptId ? { reportReplyAttemptId: opts.reportReplyAttemptId } : {}),
+    }));
+  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+    requestId: "entries-confirm",
+    workspaceId: pane.workspaceId,
+    entries: [],
+    error: null,
+  });
+
+  try {
+    useSubagentReportsStore.setState({
+      scopes: {},
+      summaryByScope: {},
+      pendingHighlightByScope: {},
+      pendingReportRepliesByScope: {},
+      inFlightReportReplies: {},
+    });
+    mockConversationHost(client);
+    store.initializeSession(serverId, client);
+    store.updateSessionServerInfo(serverId, {
+      serverId,
+      hostname: null,
+      version: null,
+      features: {
+        subagentReportKinds: true,
+        workspaceTopicThreads: true,
+      },
+    });
+    publishAgent(true, undefined, false, pane.workspaceId, "idle");
+    seedConversationWorkspace();
+    store.applyAgentTimelineResponseState(serverId, agentId, {
+      items: [
+        {
+          kind: "user_message",
+          id: "confirm-root-1",
+          messageId: "confirm-root-1",
+          text: "Run rollout checks",
+          timestamp: new Date("2026-04-20T00:00:00.000Z"),
+          turnId: "turn-confirm-1",
+          timelineCursor: { epoch: "confirm-epoch", seq: 1 },
+        },
+        {
+          kind: "tool_call",
+          id: "confirm-row-1",
+          timestamp: new Date("2026-04-20T00:00:10.000Z"),
+          turnId: "turn-confirm-1",
+          timelineCursor: { epoch: "confirm-epoch", seq: 2 },
+          payload: {
+            source: "agent",
+            data: {
+              provider: "codex",
+              name: "agent_message",
+              status: "completed",
+              callId: "paseo-agent-message:confirm-msg-1",
+              error: null,
+              detail: { type: "unknown", input: null, output: null },
+              agentMessage: {
+                event: "message",
+                sender: { id: "worker-db", serverId },
+                text: "Approve schema migration before prod deploy?",
+                reportKind: "confirmation",
+                reportStatus: "blocked",
+                reportCorrelationId: "confirm-1",
+                rootMessageId: "confirm-root-1",
+              },
+            },
+          },
+        },
+        {
+          kind: "tool_call",
+          id: "confirm-row-2",
+          timestamp: new Date("2026-04-20T00:00:20.000Z"),
+          turnId: "turn-confirm-1",
+          timelineCursor: { epoch: "confirm-epoch", seq: 3 },
+          payload: {
+            source: "agent",
+            data: {
+              provider: "codex",
+              name: "agent_message",
+              status: "completed",
+              callId: "paseo-agent-message:confirm-msg-2",
+              error: null,
+              detail: { type: "unknown", input: null, output: null },
+              agentMessage: {
+                event: "message",
+                sender: { id: "worker-api", serverId },
+                text: "Approve API breaking header change?",
+                reportKind: "confirmation",
+                reportStatus: "blocked",
+                reportCorrelationId: "confirm-2",
+                rootMessageId: "confirm-root-1",
+              },
+            },
+          },
+        },
+      ],
+      head: [],
+      range: { epoch: "confirm-epoch", startSeq: 1, endSeq: 3 },
+      older: "none",
+      newer: false,
+      synchronized: true,
+      acknowledgedClientMessageIds: [],
+    });
+
+    // Pre-populate an existing plain quote in the Main Control draft before clicking a confirmation item.
+    const draftKey = buildDraftStoreKey({ serverId, agentId });
+    const plainQuote = createQuoteAttachment({
+      text: "Existing user note for rollout",
+      label: "User",
+    });
+    useDraftStore.getState().saveDraftInput({
+      draftKey,
+      draft: { text: "", attachments: [plainQuote] },
+    });
+
+    const reportScopeKey = buildSubagentReportScopeKey({
+      serverId,
+      workspaceId: pane.workspaceId,
+      mainAgentId: agentId,
+    });
+    const settings = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    settings.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={settings}>
+          <ConversationShell>
+            <TopicMessageJumpProvider store={createTopicMessageJumpStore()}>
+              <TestMainControlWorkspaceHost triggerTestID="confirm-header-overflow" />
+            </TopicMessageJumpProvider>
+          </ConversationShell>
+        </QueryClientProvider>,
+      );
+    });
+
+    // Wide desktop default (1000px): persistent left rail is docked immediately without opening the drawer.
+    await vi.waitFor(() => {
+      expect(useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.totalCount).toBe(2);
+      expect(
+        useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.isWideRailDocked,
+      ).toBe(true);
+    });
+    await expect.element(page.getByTestId("subagent-reports-rail")).toBeVisible();
+    expect(document.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+
+    // Verify both pending confirmations are directly accessible in the persistent docked rail.
+    const confirmationsTab = page.getByTestId("subagent-reports-tab-confirmations");
+    await expect.element(confirmationsTab).toBeVisible();
+    await userEvent.click(confirmationsTab);
+    const confirmRow1 = page.getByTestId("subagent-report-jump-report:confirm-1");
+    const confirmRow2 = page.getByTestId("subagent-report-jump-report:confirm-2");
+    await expect.element(confirmRow1).toBeVisible();
+    await expect.element(confirmRow2).toBeVisible();
+
+    // Clicking confirmation #1 in the docked rail binds its quote alongside the existing plain quote,
+    // keeps the docked rail visible, and focuses the composer.
+    await userEvent.click(confirmRow1);
+    const composerInput = page.getByRole("textbox");
+    await vi.waitFor(() => {
+      const attachments = useDraftStore.getState().getDraftInput(draftKey)?.attachments ?? [];
+      expect(
+        attachments.filter((item) => item.kind === "quote" && item.reportId === "report:confirm-1"),
+      ).toHaveLength(1);
+      expect(
+        attachments.filter(
+          (item) =>
+            item.kind === "quote" &&
+            item.reportId === undefined &&
+            item.text === "Existing user note for rollout",
+        ),
+      ).toHaveLength(1);
+      expect(document.activeElement).toBe(composerInput.element());
+      expect(document.querySelector('[data-testid="subagent-reports-rail"]')).not.toBeNull();
+      expect(document.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+    });
+
+    // Clicking confirmation #2 directly in the docked rail replaces confirmation #1 while keeping the plain quote intact.
+    await userEvent.click(page.getByTestId("subagent-report-jump-report:confirm-2"));
+    await vi.waitFor(() => {
+      const attachments = useDraftStore.getState().getDraftInput(draftKey)?.attachments ?? [];
+      const reportQuotes = attachments.filter((item) => item.kind === "quote" && item.reportId);
+      const plainQuotes = attachments.filter(
+        (item) => item.kind === "quote" && item.reportId === undefined,
+      );
+      expect(reportQuotes).toHaveLength(1);
+      expect(reportQuotes[0]?.kind === "quote" ? reportQuotes[0].reportId : null).toBe(
+        "report:confirm-2",
+      );
+      expect(plainQuotes).toHaveLength(1);
+      expect(plainQuotes[0]?.kind === "quote" ? plainQuotes[0].text : null).toBe(
+        "Existing user note for rollout",
+      );
+    });
+
+    // Switch back to confirmation #1, type a reply in the Main Control composer, and submit.
+    await userEvent.click(page.getByTestId("subagent-report-jump-report:confirm-1"));
+    await vi.waitFor(() => {
+      const boundQuote = (useDraftStore.getState().getDraftInput(draftKey)?.attachments ?? []).find(
+        (item) => item.kind === "quote" && item.reportId,
+      );
+      expect(boundQuote?.kind === "quote" ? boundQuote.reportId : null).toBe("report:confirm-1");
+    });
+
+    await userEvent.fill(composerInput, "Approved, run the migration now");
+    const sendButton = document.querySelector<HTMLElement>('[data-testid="composer-send-button"]');
+    if (sendButton) {
+      await userEvent.click(sendButton);
+    } else {
+      await userEvent.keyboard("{Enter}");
+    }
+
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const sentPrompt = send.mock.calls[0]?.[1] ?? "";
+    expect(sentPrompt).toContain("Existing user note for rollout");
+    expect(sentPrompt).toContain("Approve schema migration before prod deploy?");
+    expect(sentPrompt).toContain("Approved, run the migration now");
+    expect(send).toHaveBeenCalledWith(
+      agentId,
+      expect.any(String),
+      expect.objectContaining({
+        reportReplyId: "report:confirm-1",
+        reportReplyAttemptId: expect.any(String),
+      }),
+    );
+
+    // In the docked rail: ONLY confirmation #1 is cleared; confirmation #2 remains pending.
+    await expect
+      .element(page.getByTestId("subagent-report-jump-report:confirm-1"))
+      .not.toBeInTheDocument();
+    await expect.element(page.getByTestId("subagent-report-jump-report:confirm-2")).toBeVisible();
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
+  }
+});
+
+it("supports mixed plain quote + confirmation targeted reply on a legacy non-topic Main Control workspace", async () => {
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  vi.spyOn(client, "supportsAgentReportReplyReceipt").mockReturnValue(true);
+  const send = vi
+    .spyOn(client, "sendAgentMessage")
+    .mockImplementation(async (_id, _text, opts) => ({
+      ...(opts?.reportReplyId ? { reportReplyId: opts.reportReplyId } : {}),
+      ...(opts?.reportReplyAttemptId ? { reportReplyAttemptId: opts.reportReplyAttemptId } : {}),
+    }));
+
+  try {
+    useSubagentReportsStore.setState({
+      scopes: {},
+      summaryByScope: {},
+      pendingHighlightByScope: {},
+      pendingReportRepliesByScope: {},
+      inFlightReportReplies: {},
+    });
+    mockConversationHost(client);
+    store.initializeSession(serverId, client);
+    store.updateSessionServerInfo(serverId, {
+      serverId,
+      hostname: null,
+      version: null,
+      features: {
+        subagentReportKinds: true,
+      },
+    });
+    publishAgent(true, undefined, false, pane.workspaceId, "idle");
+    // Legacy workspace WITHOUT workspace.topic
+    seedConversationWorkspace(undefined, undefined, true);
+    store.applyAgentTimelineResponseState(serverId, agentId, {
+      items: [
+        {
+          kind: "user_message",
+          id: "legacy-confirm-root",
+          messageId: "legacy-confirm-root",
+          text: "Legacy rollout check",
+          timestamp: new Date("2026-04-20T00:00:00.000Z"),
+          turnId: "legacy-confirm-turn",
+          timelineCursor: { epoch: "legacy-confirm-epoch", seq: 1 },
+        },
+        {
+          kind: "tool_call",
+          id: "legacy-confirm-row-1",
+          timestamp: new Date("2026-04-20T00:00:10.000Z"),
+          turnId: "legacy-confirm-turn",
+          timelineCursor: { epoch: "legacy-confirm-epoch", seq: 2 },
+          payload: {
+            source: "agent",
+            data: {
+              provider: "codex",
+              name: "agent_message",
+              status: "completed",
+              callId: "paseo-agent-message:legacy-confirm-msg-1",
+              error: null,
+              detail: { type: "unknown", input: null, output: null },
+              agentMessage: {
+                event: "message",
+                sender: { id: "worker-legacy", serverId },
+                text: "Confirm legacy workspace restart?",
+                reportKind: "confirmation",
+                reportStatus: "blocked",
+                reportCorrelationId: "legacy-confirm-1",
+                rootMessageId: "legacy-confirm-root",
+              },
+            },
+          },
+        },
+      ],
+      head: [],
+      range: { epoch: "legacy-confirm-epoch", startSeq: 1, endSeq: 2 },
+      older: "none",
+      newer: false,
+      synchronized: true,
+      acknowledgedClientMessageIds: [],
+    });
+
+    const draftKey = buildDraftStoreKey({ serverId, agentId });
+    useDraftStore.getState().saveDraftInput({
+      draftKey,
+      draft: {
+        text: "",
+        attachments: [
+          createQuoteAttachment({
+            text: "Legacy context note",
+            label: "User",
+          }),
+        ],
+      },
+    });
+
+    const reportScopeKey = buildSubagentReportScopeKey({
+      serverId,
+      workspaceId: pane.workspaceId,
+      mainAgentId: agentId,
+    });
+    const settings = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    settings.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={settings}>
+          <ConversationShell>
+            <TopicMessageJumpProvider store={createTopicMessageJumpStore()}>
+              <TestMainControlWorkspaceHost triggerTestID="legacy-confirm-header-overflow" />
+            </TopicMessageJumpProvider>
+          </ConversationShell>
+        </QueryClientProvider>,
+      );
+    });
+
+    // Narrow width (<960px) falls back to the overflow menu on-demand drawer and closes it after binding.
+    await page.viewport(760, 760);
+    container.style.width = "760px";
+
+    await vi.waitFor(() => {
+      expect(useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.totalCount).toBe(1);
+      expect(
+        useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.isWideRailDocked,
+      ).toBe(false);
+    });
+    expect(document.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+
+    await userEvent.click(page.getByTestId("legacy-confirm-header-overflow"));
+    await userEvent.click(page.getByTestId("workspace-header-subagent-reports"));
+    await expect.element(page.getByTestId("subagent-reports-drawer")).toBeVisible();
+    await userEvent.click(page.getByTestId("subagent-reports-tab-confirmations"));
+    await userEvent.click(page.getByTestId("subagent-report-jump-report:legacy-confirm-1"));
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+    });
+
+    const composerInput = page.getByRole("textbox");
+    await userEvent.fill(composerInput, "Proceed with legacy restart");
+    const sendButton = document.querySelector<HTMLElement>('[data-testid="composer-send-button"]');
+    if (sendButton) {
+      await userEvent.click(sendButton);
+    } else {
+      await userEvent.keyboard("{Enter}");
+    }
+
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const sentPrompt = send.mock.calls[0]?.[1] ?? "";
+    expect(sentPrompt).toContain("Legacy context note");
+    expect(sentPrompt).toContain("Confirm legacy workspace restart?");
+    expect(sentPrompt).toContain("Proceed with legacy restart");
+    expect(send).toHaveBeenCalledWith(
+      agentId,
+      expect.any(String),
+      expect.objectContaining({
+        reportReplyId: "report:legacy-confirm-1",
+        reportReplyAttemptId: expect.any(String),
+      }),
+    );
+
+    // Confirm item is cleared from the legacy workspace's confirmations list.
+    await vi.waitFor(() => {
+      expect(useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.warningCount).toBe(
+        0,
+      );
+    });
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
+  }
+});
+
+const STAY_READ_VIEWPORT_STYLE = {
+  width: 1200,
+  height: 600,
+  display: "flex",
+  flexDirection: "column",
+  overflow: "hidden",
+} as const;
+
+it("advances read watermark while staying in a workspace only after a new Main Control conclusion is visible and focused, keeping Dock badge 1:1 aligned", async () => {
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
+  useSidebarActionableWorkspacesStore.getState().reset();
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const preEntryTs = new Date("2026-04-20T00:01:00.000Z");
+  const postEntryTs = new Date("2026-04-20T00:05:00.000Z");
+  const readEpoch = "stay-read-epoch";
+  let currentReadSnapshot = {
+    workspaceId: pane.workspaceId,
+    mainAgentId: agentId,
+    watermarkEpoch: readEpoch,
+    watermarkSeq: 0,
+    watermarkTimestampMs: 0,
+    topics: [] as Array<{
+      topicKey: string;
+      readUpToSeq: number;
+      readUpToTimestampMs: number;
+      markedUnreadAtMs: number | null;
+      updatedAt: string;
+    }>,
+    revision: 1,
+  };
+  vi.spyOn(client, "getWorkspaceTopicReadState").mockImplementation(async () => ({
+    requestId: "read-state-stay",
+    snapshot: currentReadSnapshot,
+    error: null,
+  }));
+  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+    requestId: "entries-stay",
+    workspaceId: pane.workspaceId,
+    entries: [],
+    error: null,
+  });
+  const markRead = vi.spyOn(client, "markWorkspaceTopicRead").mockImplementation(async (input) => {
+    currentReadSnapshot = {
+      ...currentReadSnapshot,
+      revision: currentReadSnapshot.revision + 1,
+      topics: [
+        ...currentReadSnapshot.topics.filter((t) => t.topicKey !== input.topicKey),
+        {
+          topicKey: input.topicKey,
+          readUpToSeq: typeof input.seq === "number" ? input.seq : 0,
+          readUpToTimestampMs: typeof input.timestampMs === "number" ? input.timestampMs : 0,
+          markedUnreadAtMs: null,
+          updatedAt: postEntryTs.toISOString(),
+        },
+      ],
+    };
+    return {
+      requestId: `mark-read-${currentReadSnapshot.revision}`,
+      snapshot: currentReadSnapshot,
+      error: null,
+    };
+  });
+
+  function SidebarDockBadgeBridge() {
+    const unread = useSidebarUnreadConclusions();
+    usePublishSidebarUnreadWorkspaces(unread);
+    return null;
+  }
+
+  try {
+    mockConversationHost(client);
+    store.initializeSession(serverId, client);
+    store.updateSessionServerInfo(serverId, {
+      serverId,
+      hostname: null,
+      version: null,
+      features: {
+        workspaceTopicReadState: true,
+        workspaceTopicThreads: true,
+        teamConclusionAttention: true,
+      },
+    });
+    publishAgent(true, undefined, false, pane.workspaceId, "idle");
+    seedConversationWorkspace();
+
+    // Tall history so scrolling to the top pushes the bottom conclusion completely out of viewport.
+    const fillerItems: StreamItem[] = [];
+    for (let i = 0; i < 14; i += 1) {
+      const seqBase = i * 2 + 1;
+      fillerItems.push(
+        {
+          kind: "user_message",
+          id: `stay-u-${seqBase}`,
+          messageId: `stay-u-${seqBase}`,
+          text: `Topic prompt ${i + 1}\nLine 2\nLine 3\nLine 4`,
+          timestamp: new Date("2026-04-20T00:00:10.000Z"),
+          timelineCursor: { epoch: readEpoch, seq: seqBase },
+        },
+        {
+          kind: "assistant_message",
+          id: `stay-a-${seqBase + 1}`,
+          messageId: `stay-a-${seqBase + 1}`,
+          text: `Topic answer ${i + 1}\nParagraph 2 for tall scroll height\nParagraph 3`,
+          timestamp: preEntryTs,
+          timelineCursor: { epoch: readEpoch, seq: seqBase + 1 },
+        },
+      );
+    }
+    store.applyAgentTimelineResponseState(serverId, agentId, {
+      items: fillerItems,
+      head: [],
+      range: { epoch: readEpoch, startSeq: 1, endSeq: 28 },
+      older: "none",
+      newer: false,
+      synchronized: true,
+      acknowledgedClientMessageIds: [],
+    });
+
+    const jumpStore = createTopicMessageJumpStore();
+    function StayWorkspaceContent() {
+      return (
+        <WorkspaceAutopilotProvider
+          serverId={serverId}
+          workspaceId={pane.workspaceId}
+          mainAgentId={agentId}
+          enabled={false}
+        >
+          <TopicConversationNavigation>
+            <ConversationPane>
+              <TestAgentConversationPanel />
+            </ConversationPane>
+          </TopicConversationNavigation>
+        </WorkspaceAutopilotProvider>
+      );
+    }
+    appQueryClient.clear();
+    appQueryClient.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    await act(async () => {
+      root.render(
+        <div style={STAY_READ_VIEWPORT_STYLE}>
+          <QueryClientProvider client={appQueryClient}>
+            <ConversationShell>
+              <SidebarDockBadgeBridge />
+              <TopicMessageJumpProvider store={jumpStore}>
+                <StayWorkspaceContent />
+              </TopicMessageJumpProvider>
+            </ConversationShell>
+          </QueryClientProvider>
+        </div>,
+      );
+    });
+
+    // 1. Entry auto-read settles pre-entry conclusions -> workspace unread = 0 and Dock badge = 0.
+    await vi.waitFor(() => {
+      expect(
+        selectSidebarUnreadConclusions(useSessionStore.getState().sessions, {
+          queryClient: appQueryClient,
+        }),
+      ).toHaveLength(0);
+      expect(
+        selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState()),
+      ).toBeUndefined();
+    });
+    const callsAfterEntry = markRead.mock.calls.length;
+
+    // 2. Wait for initial stick-to-bottom to settle, then scroll to top with real upward wheel
+    //    intent so followOutput disengages and the bottom is genuinely off-screen before seq 30 arrives.
+    const scroller = document.querySelector<HTMLElement>('[data-testid="agent-chat-scroll"]');
+    expect(scroller).not.toBeNull();
+    await vi.waitFor(() => {
+      expect(scroller!.scrollHeight).toBeGreaterThan(scroller!.clientHeight + 200);
+      expect(scroller!.scrollTop).toBeGreaterThan(200);
+    });
+    // Ensure the bottom scroll position is observed before scrolling upward.
+    await act(async () => {
+      scroller!.dispatchEvent(new Event("scroll"));
+    });
+    const scrollTopBefore = scroller!.scrollTop;
+    await act(async () => {
+      scroller!.dispatchEvent(new WheelEvent("wheel", { deltaY: -500, bubbles: true }));
+      scroller!.scrollTop = 0;
+      scroller!.dispatchEvent(new Event("scroll"));
+    });
+    await expect.element(page.getByTestId("scroll-to-bottom-button")).toBeInTheDocument();
+    await act(async () => {
+      store.applyAgentTimelineResponseState(serverId, agentId, {
+        items: [
+          ...fillerItems,
+          {
+            kind: "user_message",
+            id: "stay-new-u-29",
+            messageId: "stay-new-u-29",
+            text: "Fresh stay-in-workspace prompt",
+            timestamp: new Date("2026-04-20T00:04:00.000Z"),
+            timelineCursor: { epoch: readEpoch, seq: 29 },
+          },
+          {
+            kind: "assistant_message",
+            id: "stay-new-a-30",
+            messageId: "stay-new-a-30",
+            text: "Fresh Main Control conclusion arriving off-screen",
+            timestamp: postEntryTs,
+            timelineCursor: { epoch: readEpoch, seq: 30 },
+          },
+        ],
+        head: [],
+        range: { epoch: readEpoch, startSeq: 1, endSeq: 30 },
+        older: "none",
+        newer: false,
+        synchronized: true,
+        acknowledgedClientMessageIds: [],
+      });
+    });
+
+    // Confirm the viewport stayed scrolled well above the bottom so seq 30 is genuinely off-screen.
+    expect(scroller!.scrollTop).toBeLessThan(scrollTopBefore - 500);
+    const offscreenRow = document.querySelector<HTMLElement>(
+      '[data-history-row-id="stay-new-a-30"]',
+    );
+    if (offscreenRow) {
+      expect(offscreenRow.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+        scroller!.getBoundingClientRect().bottom,
+      );
+    }
+
+    // Wait longer than TOPIC_VIEWPORT_AUTO_READ_MS while off-screen: MUST NOT mark read!
+    await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 250));
+    expect(markRead.mock.calls.slice(callsAfterEntry)).toEqual([]);
+    expect(
+      selectSidebarUnreadConclusions(useSessionStore.getState().sessions, {
+        queryClient: appQueryClient,
+      }),
+    ).toHaveLength(1);
+    expect(selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState())).toBe(1);
+    expect(selectMacDockBadgeWorkspaceKeys(useSidebarActionableWorkspacesStore.getState())).toEqual(
+      [JSON.stringify([serverId, pane.workspaceId])],
+    );
+
+    // 3. Scroll conclusion into view, then blur before the dwell completes: still MUST NOT mark read.
+    await act(async () => {
+      scroller!.scrollTop = scroller!.scrollHeight;
+      scroller!.dispatchEvent(new Event("scroll"));
+    });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    hasFocusSpy.mockReturnValue(false);
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 200));
+    expect(markRead.mock.calls.slice(callsAfterEntry)).toHaveLength(0);
+    expect(selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState())).toBe(1);
+
+    // 4. Refocus window with the new conclusion visible in viewport -> advances watermark after dwell
+    //    and clears BOTH workspace unread and Dock badge 1:1.
+    hasFocusSpy.mockReturnValue(true);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await vi.waitFor(
+      () => {
+        expect(markRead).toHaveBeenCalledWith(
+          expect.objectContaining({
+            topicKey: "msg:stay-new-u-29",
+            epoch: readEpoch,
+            seq: 30,
+          }),
+        );
+        expect(
+          selectSidebarUnreadConclusions(useSessionStore.getState().sessions, {
+            queryClient: appQueryClient,
+          }),
+        ).toHaveLength(0);
+        expect(
+          selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState()),
+        ).toBeUndefined();
+      },
+      { timeout: TOPIC_VIEWPORT_AUTO_READ_MS + 2000 },
+    );
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
+    useSidebarActionableWorkspacesStore.getState().reset();
+    appQueryClient.clear();
+  }
+});
+
+it("never lets a visible old conclusion clear a newer attentionTimestamp in a legacy non-topic workspace over >1500ms, and clears Dock badge 1:1 once the matching new conclusion is visible", async () => {
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
+  useSidebarActionableWorkspacesStore.getState().reset();
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const t1 = new Date("2026-04-20T00:01:00.000Z");
+  const t2 = new Date("2026-04-20T00:05:00.000Z");
+  const legacyEpoch = "legacy-stay-read-epoch";
+  const clearAttention = vi.spyOn(client, "clearAgentAttention").mockImplementation(async () => {
+    store.setAgents(serverId, (agents) => {
+      const current = agents.get(agentId);
+      if (!current) return agents;
+      return new Map(agents).set(agentId, {
+        ...current,
+        requiresAttention: false,
+        attentionReason: null,
+        attentionTimestamp: null,
+      });
+    });
+  });
+
+  function LegacySidebarDockBadgeBridge() {
+    const unread = useSidebarUnreadConclusions();
+    usePublishSidebarUnreadWorkspaces(unread);
+    return null;
+  }
+
+  try {
+    mockConversationHost(client);
+    store.initializeSession(serverId, client);
+    store.updateSessionServerInfo(serverId, {
+      serverId,
+      hostname: null,
+      version: null,
+      features: {
+        workspaceTopicReadState: false,
+        teamConclusionAttention: true,
+      },
+    });
+    publishAgent(true, undefined, false, pane.workspaceId, "idle");
+    // Legacy workspace WITHOUT workspace.topic
+    seedConversationWorkspace(undefined, undefined, true);
+
+    const oldItems: StreamItem[] = [
+      {
+        kind: "user_message",
+        id: "legacy-u-1",
+        messageId: "legacy-u-1",
+        text: "First legacy prompt",
+        timestamp: new Date("2026-04-20T00:00:30.000Z"),
+        timelineCursor: { epoch: legacyEpoch, seq: 1 },
+      },
+      {
+        kind: "assistant_message",
+        id: "legacy-a-1",
+        messageId: "legacy-a-1",
+        text: "Old already-read legacy conclusion A1",
+        timestamp: t1,
+        timelineCursor: { epoch: legacyEpoch, seq: 2 },
+      },
+    ];
+    store.applyAgentTimelineResponseState(serverId, agentId, {
+      items: oldItems,
+      head: [],
+      range: { epoch: legacyEpoch, startSeq: 1, endSeq: 2 },
+      older: "none",
+      newer: false,
+      synchronized: true,
+      acknowledgedClientMessageIds: [],
+    });
+
+    appQueryClient.clear();
+    appQueryClient.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    await act(async () => {
+      root.render(
+        <div style={STAY_READ_VIEWPORT_STYLE}>
+          <QueryClientProvider client={appQueryClient}>
+            <ConversationShell>
+              <LegacySidebarDockBadgeBridge />
+              <TopicMessageJumpProvider store={createTopicMessageJumpStore()}>
+                <TestMainControlWorkspaceHost />
+              </TopicMessageJumpProvider>
+            </ConversationShell>
+          </QueryClientProvider>
+        </div>,
+      );
+    });
+
+    await expect.element(page.getByText("Old already-read legacy conclusion A1")).toBeVisible();
+    expect(selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState())).toBeUndefined();
+
+    // 1. Negative (>1500ms): new reminder T2 arrives BEFORE the new conclusion A2 is in the stream.
+    //    Old conclusion A1 remains visible in the focused viewport -> MUST NOT clear T2.
+    await act(async () => {
+      store.setAgents(serverId, (agents) => {
+        const current = agents.get(agentId)!;
+        return new Map(agents).set(agentId, {
+          ...current,
+          requiresAttention: true,
+          attentionReason: "finished",
+          attentionTimestamp: t2,
+        });
+      });
+    });
+
+    await vi.waitFor(() => {
+      expect(selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState())).toBe(1);
+      expect(
+        selectMacDockBadgeWorkspaceKeys(useSidebarActionableWorkspacesStore.getState()),
+      ).toEqual([JSON.stringify([serverId, pane.workspaceId])]);
+    });
+
+    // Wait genuinely longer than TOPIC_VIEWPORT_AUTO_READ_MS (1500ms) while A1 stays visible.
+    await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 350));
+    expect(clearAttention).not.toHaveBeenCalled();
+    expect(
+      useSessionStore.getState().sessions[serverId]?.agents.get(agentId)?.requiresAttention,
+    ).toBe(true);
+    expect(selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState())).toBe(1);
+
+    // 2. Positive: the matching new conclusion A2 (timestamp T2) arrives and becomes visible in viewport.
+    //    After dwell >= 1500ms, clearAgentAttention fires with T2 and clears BOTH workspace unread and Dock badge.
+    await act(async () => {
+      store.applyAgentTimelineResponseState(serverId, agentId, {
+        items: [
+          ...oldItems,
+          {
+            kind: "user_message",
+            id: "legacy-u-2",
+            messageId: "legacy-u-2",
+            text: "Follow-up legacy prompt",
+            timestamp: new Date("2026-04-20T00:04:00.000Z"),
+            timelineCursor: { epoch: legacyEpoch, seq: 3 },
+          },
+          {
+            kind: "assistant_message",
+            id: "legacy-a-2",
+            messageId: "legacy-a-2",
+            text: "New matching legacy conclusion A2",
+            timestamp: t2,
+            timelineCursor: { epoch: legacyEpoch, seq: 4 },
+          },
+        ],
+        head: [],
+        range: { epoch: legacyEpoch, startSeq: 1, endSeq: 4 },
+        older: "none",
+        newer: false,
+        synchronized: true,
+        acknowledgedClientMessageIds: [],
+      });
+    });
+
+    await expect.element(page.getByText("New matching legacy conclusion A2")).toBeVisible();
+    await vi.waitFor(
+      () => {
+        expect(clearAttention).toHaveBeenCalledWith(agentId, {
+          workspaceId: pane.workspaceId,
+          attentionTimestamp: t2.toISOString(),
+        });
+        expect(
+          useSessionStore.getState().sessions[serverId]?.agents.get(agentId)?.requiresAttention,
+        ).toBe(false);
+        expect(
+          selectSidebarUnreadConclusions(useSessionStore.getState().sessions, {
+            queryClient: appQueryClient,
+          }),
+        ).toHaveLength(0);
+        expect(
+          selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState()),
+        ).toBeUndefined();
+      },
+      { timeout: TOPIC_VIEWPORT_AUTO_READ_MS + 2000 },
+    );
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
+    useSidebarActionableWorkspacesStore.getState().reset();
+    appQueryClient.clear();
   }
 });

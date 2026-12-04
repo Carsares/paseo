@@ -26,6 +26,7 @@ import type { ActiveTurnBehavior } from "@getpaseo/protocol/messages";
 import type {
   AttachmentMetadata,
   ComposerAttachment,
+  QuoteComposerAttachment,
   UserComposerAttachment,
 } from "@/attachments/types";
 import {
@@ -125,6 +126,24 @@ export function hasBoundSubagentReportCandidate(
   return attachments.some(
     (attachment) => attachment.kind === "quote" && Boolean(attachment.reportId?.trim()),
   );
+}
+
+/**
+ * Binds a confirmation/subagent report quote into the composer draft without allowing two
+ * different report quotes to accumulate and cancel each other out. Non-report attachments
+ * (images, files, workspace files, forge refs) are preserved.
+ */
+export function upsertBoundSubagentReportQuote(
+  attachments: readonly UserComposerAttachment[],
+  quote: QuoteComposerAttachment,
+): UserComposerAttachment[] {
+  if (!quote.reportId?.trim()) {
+    return [...attachments, quote];
+  }
+  const withoutPreviousBoundReport = attachments.filter(
+    (attachment) => !(attachment.kind === "quote" && Boolean(attachment.reportId?.trim())),
+  );
+  return [...withoutPreviousBoundReport, quote];
 }
 
 export interface AttachmentPersister {

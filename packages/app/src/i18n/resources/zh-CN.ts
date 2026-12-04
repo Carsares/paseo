@@ -23,10 +23,6 @@ export const zhCN: TranslationResources = {
         reviewRequest: "待评审",
         active: "活跃",
       },
-      historyFold: {
-        collapse: "收起之前 {{count}} 条",
-        expand: "已收起之前 {{count}} 条 · 展开恢复",
-      },
       modeTopicsShort: "话题",
       modeTimelineShort: "时间线",
       modeUnreadTopics: "未读话题",

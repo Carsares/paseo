@@ -27,6 +27,7 @@ import { createTestLogger } from "../test-utils/test-logger.js";
 import { WebSocket, type RawData } from "ws";
 import type { AgentPromptInput, AgentStreamEvent, SteerResult } from "./agent/agent-sdk-types.js";
 import { AgentManager } from "./agent/agent-manager.js";
+import { SessionAuthorization } from "./authorization/index.js";
 import { ensureAgentLoaded } from "./agent/agent-loading.js";
 import { QueuedPromptLoadError, startAgentRun } from "./agent/agent-prompt.js";
 import { createJsonFinishSubscriptionStore } from "./agent/finish-subscriptions/index.js";
@@ -40,7 +41,10 @@ import { mapClaudeRunningToolCall } from "./agent/providers/claude/tool-call-map
 import { WorkspaceTaskLedgerStore } from "./agent/task-ledger/index.js";
 import { parentReportDispatchSchema } from "./agent/tools/topic-delegation.js";
 import { openDurableItemStore } from "./durable-items/requests.js";
-import { resetInMemoryPeerDispatchStateForTest } from "./agent/agent-messages/envelope.js";
+import {
+  formatAgentMessage,
+  resetInMemoryPeerDispatchStateForTest,
+} from "./agent/agent-messages/envelope.js";
 import { AgentRequestOutcomeUnknownError, MessageReceipts } from "./message-receipts/index.js";
 import { Session } from "./session.js";
 import { createTestAgentClients } from "./test-utils/fake-agent-client.js";
@@ -52,6 +56,7 @@ import { FileBackedWorkspaceRegistry } from "./workspace-registry.js";
 import { VoiceAssistantWebSocketServer } from "./websocket-server.js";
 import { TopicControlStore } from "./topic-control/store.js";
 import { TopicControlService } from "./topic-control/service.js";
+import { readCodexThreadHistory } from "./agent/providers/codex/thread-history.js";
 
 const LEGACY_CLIENT = "topic-tests-legacy";
 const CURRENT_CLIENT = "topic-tests-current";
@@ -6964,8 +6969,21 @@ test.for([
 ] as const)(
   "delivers a completion with only an unverified root label unscoped to $label",
   async ({ topic }, context) => {
-    const daemon = await startDaemon(context, { mcpEnabled: true });
-    const { socket } = topic
+    const summary = "The unscoped work is complete.";
+    const draft = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    context.onTestFinished(() => finish.resolve());
+    const daemon = await startDaemon(context, {
+      mcpEnabled: true,
+      agentClients: createTestAgentClients({
+        beforeTurnComplete: async (prompt) => {
+          if (typeof prompt !== "string" || !prompt.includes(summary)) return;
+          draft.resolve();
+          await finish.promise;
+        },
+      }),
+    });
+    const { socket, info } = topic
       ? await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
           [CLIENT_CAPS.workspaceButlerV1]: true,
           [CLIENT_CAPS.workspaceTopicThreads]: true,
@@ -6986,22 +7004,24 @@ test.for([
           create(config, {}),
         );
     if (!main) throw new Error("Missing Main Control");
+    expect(info.features?.agentTimelineLocate).toBe(true);
     const rootMessageId = randomUUID();
     await openInteractiveAgent(socket, main.id);
-    if (topic) {
+    const sendQuestion = async (messageId: string, text: string) => {
       const root = await request(
         socket,
         {
           type: "send_agent_message_request",
           agentId: main.id,
-          messageId: rootMessageId,
-          text: "Track a separate request",
+          messageId,
+          text,
         },
         "send_agent_message_response",
       );
       expect(root.payload.accepted).toBe(true);
       await vi.waitFor(() => expect(manager.hasInFlightRun(main.id)).toBe(false));
-    }
+    };
+    await sendQuestion(rootMessageId, "Track a separate request");
     const threads = new TopicThreadStore(daemon.paseoHome);
     const readTopic = () =>
       threads.listWithAnchors(
@@ -7025,7 +7045,6 @@ test.for([
       ),
     );
 
-    const summary = "The unscoped work is complete.";
     const result = await reporter.callTool({
       name: "report_to_parent",
       arguments: { status: "completed", summary },
@@ -7050,6 +7069,211 @@ test.for([
     });
     expect(delivered?.rootMessageId).toBeUndefined();
     expect(delivered?.taskId).toBeUndefined();
+
+    const reportId = (result.structuredContent as { messageId: string }).messageId;
+    const locate = async (identity: {
+      reportId?: string;
+      messageId?: string;
+      rootMessageId?: string;
+    }) =>
+      (
+        await request(
+          socket,
+          { type: "agent.timeline.locate.request", agentId: main.id, ...identity },
+          "agent.timeline.locate.response",
+        )
+      ).payload;
+    await draft.promise;
+    expect((await locate({ reportId })).anchor).toBeUndefined();
+    finish.resolve();
+    await vi.waitFor(() => expect(manager.hasInFlightRun(main.id)).toBe(false));
+    const first = await locate({ reportId });
+    expect(first).toMatchObject({ error: null, anchor: { kind: "assistant_reply" } });
+    expect(await locate({ rootMessageId })).toMatchObject({
+      error: null,
+      anchor: { kind: "user_question", messageId: rootMessageId },
+    });
+    expect(await locate({ reportId: "missing", rootMessageId })).toMatchObject({
+      error: null,
+      epoch: first.epoch,
+    });
+    expect((await locate({ reportId: "missing", rootMessageId })).anchor).toBeUndefined();
+
+    for (let index = 0; index < 5; index++)
+      await sendQuestion(randomUUID(), `Later question ${index}`);
+    const found = await locate({ reportId });
+    expect(found.anchor).toEqual(first.anchor);
+    const { epoch, anchor } = found;
+    if (!epoch || !anchor) throw new Error("Expected a located reply");
+    const fetch = async (cursor?: { epoch: string; seq: number }) =>
+      (
+        await request(
+          socket,
+          {
+            type: "fetch_agent_timeline_request",
+            agentId: main.id,
+            direction: cursor ? "before" : "tail",
+            cursor,
+            limit: 2,
+          },
+          "fetch_agent_timeline_response",
+        )
+      ).payload;
+    let page = await fetch();
+    for (let index = 0; index < 4; index++) {
+      expect(page.entries.map(({ seqEnd }) => seqEnd)).not.toContain(anchor.seq);
+      if (!page.startCursor) throw new Error("Expected earlier history");
+      page = await fetch(page.startCursor);
+    }
+    page = await fetch({ epoch, seq: anchor.seq + 1 });
+    expect(page.entries.find(({ seqEnd }) => seqEnd === anchor.seq)?.item.type).toBe(
+      "assistant_message",
+    );
+    const replaced = await fetch({ epoch: "previous-epoch", seq: anchor.seq + 1 });
+    expect(replaced).toMatchObject({ epoch, reset: true, staleCursor: true });
+  },
+);
+
+test("requires workspace read authority on both directions of timeline locate", () => {
+  for (const [permission, allowed] of [
+    ["workspace.read", true],
+    ["workspace.write", false],
+    ["hub.execute", false],
+  ] as const) {
+    const auth = new SessionAuthorization([permission]);
+    expect(auth.allowsInbound({ type: "agent.timeline.locate.request" })).toBe(allowed);
+    expect(
+      auth.allowsOutbound({
+        type: "agent.timeline.locate.response",
+        payload: { requestId: "locate", agentId: "main" },
+      }),
+    ).toBe(allowed);
+  }
+});
+
+test("locates confirmed provider history again after a real timeline epoch replacement", async (context) => {
+  const childId = randomUUID();
+  const reportId = "exact-report";
+  const deliveryId = JSON.stringify(["publisher", childId, reportId]);
+  const failedId = "failed-report";
+  const rootMessageId = "exact-user-question";
+  const assistantId = "final-reply";
+  const provider = "codex";
+  const event = (turnId: string, item: Extract<AgentStreamEvent, { type: "timeline" }>["item"]) =>
+    ({ type: "timeline", provider, turnId, item }) satisfies AgentStreamEvent;
+  const ingress = (id: string, correlation: string) => ({
+    type: "user_message" as const,
+    text: formatAgentMessage({
+      id,
+      source: {
+        kind: "agent-message",
+        agentId: childId,
+        serverId: "publisher",
+        reportStatus: "completed",
+        reportCorrelationId: correlation,
+        rootMessageId,
+      },
+      text: "Repeated report text",
+    }),
+  });
+  const assistant = (messageId: string) => ({
+    type: "assistant_message" as const,
+    text: "Repeated answer",
+    messageId,
+  });
+  const daemon = await startDaemon(context, {
+    agentClients: createTestAgentClients({
+      historyEvents: [
+        event("turn-question", {
+          type: "user_message",
+          text: formatAgentMessage({ id: rootMessageId, text: "Question" }),
+        }),
+        event("turn-failed", ingress(failedId, "failed-correlation")),
+        event("turn-failed", assistant("failed-draft")),
+        { type: "turn_failed", provider, turnId: "turn-failed", error: "Failed turn" },
+        event("turn-completed", ingress(deliveryId, "exact-correlation")),
+        event("turn-completed", assistant("earlier-draft")),
+        event("turn-completed", { type: "reasoning", text: "Intermediate reasoning" }),
+        event("turn-completed", assistant(assistantId)),
+        { type: "turn_completed", provider, turnId: "turn-completed" },
+        event("turn-later", assistant("unrelated-reply")),
+        { type: "turn_completed", provider, turnId: "turn-later" },
+      ],
+    }),
+  });
+  const { socket } = await daemon.connect(LEGACY_CLIENT);
+  const { workspace } = await createWorkspace(socket, directoryWorkspace(daemon));
+  expect(workspace.topic).toBeUndefined();
+  const manager = daemon.daemon.agentManager;
+  const main = await manager.withWorkspaceMainCreation({ workspaceId: workspace.id }, (create) =>
+    create({ provider, cwd: daemon.staticDir }, {}),
+  );
+  await openInteractiveAgent(socket, main.id);
+  const locate = async (identity: Record<string, string>) =>
+    (
+      await request(
+        socket,
+        { type: "agent.timeline.locate.request", agentId: main.id, ...identity },
+        "agent.timeline.locate.response",
+      )
+    ).payload;
+  await manager.hydrateTimelineFromProvider(main.id, { force: true });
+  const first = await locate({ reportId: "report:exact-correlation", rootMessageId });
+  expect(first).toMatchObject({
+    error: null,
+    anchor: { kind: "assistant_reply", messageId: assistantId },
+  });
+  expect((await locate({ reportCorrelationId: "failed-correlation" })).anchor).toBeUndefined();
+  expect(
+    (await locate({ reportCorrelationId: "exact-correlation", rootMessageId: "wrong-root" }))
+      .anchor,
+  ).toBeUndefined();
+  expect(await locate({ messageId: rootMessageId })).toMatchObject({
+    anchor: { kind: "user_question", messageId: rootMessageId },
+  });
+
+  await manager.hydrateTimelineFromProvider(main.id, { force: true });
+  const current = await locate({ messageId: deliveryId, reportCorrelationId: "exact-correlation" });
+  expect(current.epoch).not.toBe(first.epoch);
+  expect(current.anchor).toEqual(first.anchor);
+  const page = (
+    await request(
+      socket,
+      {
+        type: "fetch_agent_timeline_request",
+        agentId: main.id,
+        direction: "before",
+        cursor: { epoch: first.epoch, seq: first.anchor!.seq + 1 },
+        limit: 2,
+      },
+      "fetch_agent_timeline_response",
+    )
+  ).payload;
+  expect(page).toMatchObject({ epoch: current.epoch, staleCursor: true, reset: true });
+});
+
+test.for(["legacy", "paginated"] as const)(
+  "reads successful Codex turn status from $0 history for timeline locate",
+  async (historyMode) => {
+    const turns = [
+      { id: "ok", status: "completed" },
+      { id: "failed", status: "failed" },
+    ];
+    const provider = {
+      async request(method: string, params: unknown) {
+        if (method === "thread/read") return { thread: { historyMode, turns } };
+        if (method === "thread/turns/list") {
+          return (params as { cursor?: string }).cursor
+            ? { data: turns.slice(0, 1) }
+            : { data: turns.slice(1), nextCursor: "older-page" };
+        }
+        throw new Error(method);
+      },
+    };
+    const history = await readCodexThreadHistory(provider, "main-thread");
+    await expect(history.readCompletedTurns(new Set(["ok", "failed", "missing"]))).resolves.toEqual(
+      new Set(["ok"]),
+    );
   },
 );
 

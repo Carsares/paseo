@@ -1469,7 +1469,7 @@ interface CapturedAutopilotStop {
  */
 type ProviderHistoryEntry =
   | { type: "row"; event: Extract<AgentStreamEvent, { type: "timeline" }> }
-  | { type: "turn_metrics"; metrics: AgentMetric[] }
+  | { type: "turn_completed"; metrics: AgentMetric[]; turnId?: string }
   | { type: "session_metrics"; metrics: AgentMetric[] };
 
 interface ReplayedTimelineRow {
@@ -1486,7 +1486,7 @@ function providerHistoryEntries(event: AgentStreamEvent): ProviderHistoryEntry[]
   }
   if (event.type === "turn_completed") {
     const metrics = sanitizeAgentMetrics(event.metrics);
-    return metrics.length > 0 ? [{ type: "turn_metrics", metrics }] : [];
+    return [{ type: "turn_completed", metrics, turnId: event.turnId }];
   }
   if (event.type === "session_metrics_updated") {
     return [{ type: "session_metrics", metrics: sanitizeAgentMetrics(event.metrics) }];
@@ -16417,9 +16417,15 @@ export class AgentManager {
     entry: ProviderHistoryEntry,
     verifyHistory = false,
   ): ReplayedTimelineRow | null {
-    if (entry.type === "turn_metrics") {
-      if (verifyHistory) this.timelineStore.stampTurnMetrics(agent.id, entry.metrics);
-      else this.stampTurnMetrics(agent.id, entry.metrics);
+    if (entry.type === "turn_completed") {
+      if (entry.metrics.length) {
+        if (verifyHistory) this.timelineStore.stampTurnMetrics(agent.id, entry.metrics);
+        else this.stampTurnMetrics(agent.id, entry.metrics);
+      }
+      if (entry.turnId) {
+        const row = this.timelineStore.stampCompletedReply(agent.id, entry.turnId);
+        if (row && !verifyHistory) this.enqueueDurableTimelineUpdate(agent.id, row);
+      }
       return null;
     }
     if (entry.type === "session_metrics") {
@@ -16433,6 +16439,7 @@ export class AgentManager {
       topicKey: event.topicKey,
       taskId: event.taskId,
       rootMessageId: event.rootMessageId,
+      confirmedPrompt: event.item.type === "user_message" ? (true as const) : undefined,
     };
     if (verifyHistory) {
       const row = this.timelineStore.append(
@@ -17250,6 +17257,10 @@ export class AgentManager {
       "agent.manager.turn.completed",
     );
     if (terminalDisposition === "stale") return;
+    if (eventTurnId) {
+      const reply = this.timelineStore.stampCompletedReply(agent.id, eventTurnId);
+      if (reply) this.enqueueDurableTimelineUpdate(agent.id, reply);
+    }
     if (event.usage) {
       agent.lastUsage = { ...agent.lastUsage, ...event.usage };
     }
@@ -17919,6 +17930,7 @@ export class AgentManager {
       topicKey?: string;
       taskId?: string;
       rootMessageId?: string;
+      confirmedPrompt?: true;
     },
   ): AgentStreamEvent {
     const row = this.recordTimeline(agentId, item, { ...options, turnId });
@@ -17982,7 +17994,10 @@ export class AgentManager {
     for (const item of items) {
       // Human attempts stay in history on rejection; delivery notifications require acceptance.
       if (outcome === "rejected" && item.type !== "user_message") continue;
-      this.recordSubmittedPromptItem(agent, item, options);
+      this.recordSubmittedPromptItem(agent, item, {
+        ...options,
+        confirmedPrompt: outcome === "accepted" && item.type === "user_message" ? true : undefined,
+      });
       if (item.type === "tool_call" && item.agentMessage?.reportStatus)
         this.enrichMainControlReport(agent, item, options?.turnId);
     }
@@ -18087,7 +18102,7 @@ export class AgentManager {
   private recordSubmittedPromptItem(
     agent: ActiveManagedAgent,
     item: AgentTimelineItem,
-    options?: { providerMessageId?: string; turnId?: string },
+    options?: { providerMessageId?: string; turnId?: string; confirmedPrompt?: true },
   ): void {
     if (
       item.type === "user_message" &&
@@ -18206,6 +18221,7 @@ export class AgentManager {
       topicKey?: string;
       taskId?: string;
       rootMessageId?: string;
+      confirmedPrompt?: true;
     },
   ): AgentTimelineRow {
     item = limitAgentTimelineItemContent(item);

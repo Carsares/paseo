@@ -1,6 +1,3 @@
-import { getParentAddressFromLabels } from "@getpaseo/protocol/agent-labels";
-import { hostSupportsFeature } from "@/runtime/host-features";
-import { getHostRuntimeStore, isHostRuntimeConnected } from "@/runtime/host-runtime";
 import { useTranslation } from "react-i18next";
 import type { HostedDurableItem } from "@/durable-items/model";
 import { useGlobalDurableItems } from "@/durable-items/queries";
@@ -16,11 +13,7 @@ import { clearCommandCenterFocusRestoreElement } from "@/utils/command-center-fo
 import { navigateToAgent } from "@/utils/navigate-to-agent";
 import { resolveWorkspaceMapKeyByIdentity } from "@/utils/workspace-identity";
 import { joinSubtitleParts } from "./results";
-import {
-  buildPendingContributions,
-  locatePendingPermission,
-  type PendingPermissionSource,
-} from "./pending-items";
+import { buildPendingContributions, type PendingPermissionSource } from "./pending-items";
 
 function readWorkspace(serverId: string, workspaceId: string) {
   const workspaces = useSessionStore.getState().sessions[serverId]?.workspaces;
@@ -41,7 +34,6 @@ function openTopic(input: {
   const { serverId, workspaceId, agentId, topicKey, ...coordinates } = input;
   const store = useTopicStreamViewStore.getState();
   const agentKey = buildTopicAgentKey(serverId, agentId);
-  store.setViewMode(agentKey, "topics");
   store.requestScrollToTopic(agentKey, topicKey, true, { workspaceId, ...coordinates });
   navigateToAgent({ serverId, workspaceId, agentId, asTab: true });
 }
@@ -69,61 +61,14 @@ function openTodo({ serverId, item }: HostedWorkspaceTodoItem) {
   }
 }
 
-async function openPermission(source: PendingPermissionSource) {
+function openPermission(source: PendingPermissionSource) {
   clearCommandCenterFocusRestoreElement();
-  const sessions = useSessionStore.getState().sessions;
-  const runtime = getHostRuntimeStore();
-  const sourceSession = sessions[source.serverId];
-  const agent =
-    sourceSession?.agents.get(source.agentId) ?? sourceSession?.agentDetails.get(source.agentId);
-  const parent = getParentAddressFromLabels(agent?.labels, source.serverId);
-  const parentSession = parent && sessions[parent.serverId];
-  const parentAgent =
-    parent &&
-    (parentSession?.agents.get(parent.agentId) ?? parentSession?.agentDetails.get(parent.agentId));
-  const candidates = [
-    { serverId: source.serverId, workspaceId: agent?.workspaceId ?? source.workspaceId },
-    ...(parent && parentAgent?.workspaceId
-      ? [{ serverId: parent.serverId, workspaceId: parentAgent.workspaceId }]
-      : []),
-  ];
-  const visited = new Set<string>();
-  const scopes = candidates.flatMap(({ serverId, workspaceId }) => {
-    if (!workspaceId) return [];
-    const key = JSON.stringify([serverId, workspaceId]);
-    if (visited.has(key)) return [];
-    visited.add(key);
-    const mainAgentId = readWorkspace(serverId, workspaceId)?.topic?.mainAgentId;
-    const host = runtime.getSnapshot(serverId);
-    if (
-      !mainAgentId ||
-      !host?.client ||
-      !isHostRuntimeConnected(host) ||
-      !hostSupportsFeature(sessions[serverId]?.serverInfo, "workspaceTopicControlV1")
-    )
-      return [];
-    return [{ serverId, workspaceId, mainAgentId, client: host.client }];
+  navigateToAgent({
+    serverId: source.serverId,
+    workspaceId: source.workspaceId,
+    agentId: source.agentId,
+    asTab: true,
   });
-  const location = await locatePendingPermission(source, scopes);
-  if (
-    location &&
-    scopes.every(({ serverId, client }) => {
-      const host = runtime.getSnapshot(serverId);
-      return host?.client === client && isHostRuntimeConnected(host);
-    }) &&
-    readWorkspace(location.serverId, location.workspaceId)?.topic?.mainAgentId ===
-      location.mainAgentId
-  ) {
-    const { mainAgentId, requestKey, ...topic } = location;
-    openTopic({ ...topic, agentId: mainAgentId, attention: { kind: "permission", requestKey } });
-  } else {
-    navigateToAgent({
-      serverId: source.serverId,
-      workspaceId: source.workspaceId,
-      agentId: source.agentId,
-      asTab: true,
-    });
-  }
 }
 
 export function usePendingItems() {

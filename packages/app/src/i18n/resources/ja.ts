@@ -35,10 +35,6 @@ export const ja: TranslationResources = {
         reviewRequest: "レビュー依頼",
         active: "進行中",
       },
-      historyFold: {
-        collapse: "以前の項目を折りたたむ（{{count}} 件）",
-        expand: "以前の {{count}} 件を折りたたみました · 展開",
-      },
       modeTopics: "トピックストリーム",
       modeTimeline: "すべてのタイムライン",
       unreadOnly: "未読のみ",

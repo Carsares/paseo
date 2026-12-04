@@ -12,6 +12,10 @@ export interface AgentTimelineRow {
   readonly rootMessageId?: string;
   /** Metrics of the turn this row carries the footer for. */
   readonly turnMetrics?: AgentMetric[];
+  /** This assistant row was the final reply at successful provider completion. */
+  readonly completedReply?: true;
+  /** This user prompt was read back from provider history or acknowledged on submission. */
+  readonly confirmedPrompt?: true;
 }
 
 export interface AgentTimelineCursor {

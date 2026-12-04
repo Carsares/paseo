@@ -36,10 +36,6 @@ export const fr: TranslationResources = {
         reviewRequest: "Révision demandée",
         active: "Actif",
       },
-      historyFold: {
-        collapse: "Replier les éléments précédents ({{count}})",
-        expand: "Éléments précédents repliés ({{count}}) · Déplier",
-      },
       modeTopics: "Flux de sujets",
       modeTimeline: "Chronologie complète",
       unreadOnly: "Uniquement les sujets non lus",

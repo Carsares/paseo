@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { AccessibilityInfo, View, useWindowDimensions } from "react-native";
+import { AccessibilityInfo, Text, View, useWindowDimensions } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { AdaptiveModalSheet, SheetHeaderView } from "@/components/adaptive-modal-sheet";
+import { Button } from "@/components/ui/button";
 import { DismissBackdrop } from "@/components/ui/dismiss-backdrop";
+import type { TopicControlObservation } from "./topic-control-observation";
 import { useDismissibleOverlay } from "@/components/ui/overlay-dismissal";
 import { ScrollView } from "@/components/ui/scroll-view";
 import { useIsCompactFormFactor } from "@/constants/layout";
@@ -131,7 +133,36 @@ function WebTopicControlSurface({
   );
 }
 
+export function TopicControlTransportNotice({
+  observation,
+  refresh,
+}: {
+  observation: TopicControlObservation | null;
+  refresh: () => void;
+}) {
+  const { t } = useTranslation();
+  if (!observation?.transportFailed) return null;
+  return (
+    <View
+      style={styles.transportNotice}
+      accessibilityLiveRegion="polite"
+      testID="topic-control-transport-error"
+    >
+      <Text>{t("topicWorkbench.control.reportStatusUnavailable")}</Text>
+      {observation.access !== "none" ? (
+        <Button variant="ghost" size="sm" onPress={refresh}>
+          {t("mainControlAutopilot.retry")}
+        </Button>
+      ) : null}
+    </View>
+  );
+}
+
 const styles = StyleSheet.create((theme) => ({
+  transportNotice: {
+    alignItems: "center",
+    paddingVertical: theme.spacing[1],
+  },
   backdrop: {
     position: "absolute",
     top: 0,

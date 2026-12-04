@@ -216,6 +216,7 @@ import {
   REMOTE_CHILD_RESERVATION_LABEL,
 } from "./agent/agent-manager.js";
 import { buildTimelinePromptIndex } from "./agent/timeline-prompt-index.js";
+import { locateTimelineAnchor } from "./agent/timeline-locate.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import type {
   AgentManagerEvent,
@@ -5142,6 +5143,8 @@ export class Session {
     switch (msg.type) {
       case "fetch_agent_timeline_request":
         return this.handleFetchAgentTimelineRequest(msg, source);
+      case "agent.timeline.locate.request":
+        return this.handleAgentTimelineLocateRequest(msg, source);
       case "agent.timeline.append.request":
         return this.handleAgentTimelineAppendRequest(msg);
       case "agent.timeline.search.request":
@@ -12955,6 +12958,56 @@ export class Session {
         },
         source,
       );
+    }
+  }
+
+  private async handleAgentTimelineLocateRequest(
+    msg: Extract<SessionInboundMessage, { type: "agent.timeline.locate.request" }>,
+    source?: object,
+  ): Promise<void> {
+    const { agentId, requestId, reportId, messageId, reportCorrelationId, rootMessageId } = msg;
+    const reply = (
+      result: Omit<
+        Extract<SessionOutboundMessage, { type: "agent.timeline.locate.response" }>["payload"],
+        "agentId" | "requestId"
+      >,
+    ) =>
+      this.emitForSource(
+        {
+          type: "agent.timeline.locate.response",
+          payload: { agentId, requestId, ...result },
+        },
+        source,
+      );
+    try {
+      if (!reportId && !messageId && !reportCorrelationId && !rootMessageId) {
+        reply({ error: "A report or message identity is required." });
+        return;
+      }
+      if (!(await this.isReportReplyTargetVisible(agentId))) {
+        reply({ error: "Agent history is unavailable." });
+        return;
+      }
+      const { timeline } = await this.readAgentTimeline(agentId, { direction: "tail", limit: 0 });
+      const anchor = locateTimelineAnchor(timeline.rows, {
+        reportId,
+        messageId,
+        reportCorrelationId,
+        rootMessageId,
+      });
+      if (!(await this.isReportReplyTargetVisible(agentId))) {
+        reply({ error: "Agent history is unavailable." });
+        return;
+      }
+      const current = this.agentManager.getLoadedTimelineHead(agentId);
+      if (current && current.epoch !== timeline.epoch) {
+        reply({ error: "History changed. Locate this message again." });
+        return;
+      }
+      reply({ epoch: timeline.epoch, anchor, error: null });
+    } catch (error) {
+      this.sessionLogger.warn({ err: error, agentId }, "Could not locate agent timeline anchor");
+      reply({ error: "Could not locate the message in agent history." });
     }
   }
 

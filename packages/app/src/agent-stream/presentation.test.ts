@@ -14,12 +14,11 @@ import type { AgentStreamEventPayload } from "@getpaseo/protocol/messages";
 import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
 import { buildAgentStreamRenderModel } from "./model";
-import { createStreamPresentation } from "./presentation";
+import { createStreamPresentation, keepsMainTimelineDetailVisible } from "./presentation";
 import { createReadingAnchor } from "./reading-anchor";
 import { getAgentSourceGroup, isSubagentReportStreamItem } from "./agent-interactions";
 import { resolveHiddenReportTimelineTarget } from "./view";
 import type { AgentMessage } from "@getpaseo/protocol/agent-message";
-import { keepsMainTimelineDetailVisible } from "./history-fold/model";
 import { indexTimelineSubagents, resolveTimelineSubagentAction } from "./timeline-subagents";
 import { createZenTurnObserver, getResultVisibilitySummary } from "./result-visibility/model";
 import { layoutStream } from "./layout";
@@ -2163,7 +2162,7 @@ describe("Main Control hideSubagentReportsInStream presentation policy", () => {
     expect(defaultPresented.searchableTail).toBe(defaultPresented.sourceTail);
   });
 
-  it("resolves hidden timeline report jumps to the same-turn finished Main reply or falls back to confirmed user prompt", () => {
+  it("falls back to the confirmed user prompt instead of guessing a completed Main reply from local loaded history", () => {
     const prompt1: UserMessageItem = {
       kind: "user_message",
       id: "u-1",
@@ -2222,7 +2221,9 @@ describe("Main Control hideSubagentReportsInStream presentation policy", () => {
       activeTurnId: "t-2",
     });
 
-    // Both same-turn reports point to the shared finished Main Control final reply.
+    // Without authoritative server `completedReply` confirmation, never guess that a loaded
+    // assistant message is a completed final reply (e.g. partial text left after interruption);
+    // always fall back explicitly to the confirmed human root prompt.
     expect(
       resolveHiddenReportTimelineTarget({
         loadedReportItem: rep1a,
@@ -2231,18 +2232,18 @@ describe("Main Control hideSubagentReportsInStream presentation policy", () => {
         isTurnActive: true,
         activeTurnId: "t-2",
       }),
-    ).toEqual({ kind: "main_reply", item: mainFinal1 });
+    ).toEqual({ kind: "user_prompt", item: prompt1 });
     expect(
       resolveHiddenReportTimelineTarget({
         loadedReportItem: rep1b,
         report: { rootMessageId: "m-1" },
         presentation: presented,
-        isTurnActive: true,
-        activeTurnId: "t-2",
+        isTurnActive: false,
+        activeTurnId: null,
       }),
-    ).toEqual({ kind: "main_reply", item: mainFinal1 });
+    ).toEqual({ kind: "user_prompt", item: prompt1 });
 
-    // While turn t-2 is still streaming, never jump to the unfinished reply; fall back to rootMessageId prompt.
+    // While turn t-2 is still streaming, also fall back to the confirmed rootMessageId prompt.
     expect(
       resolveHiddenReportTimelineTarget({
         loadedReportItem: rep2Pending,
@@ -2252,5 +2253,132 @@ describe("Main Control hideSubagentReportsInStream presentation policy", () => {
         activeTurnId: "t-2",
       }),
     ).toEqual({ kind: "user_prompt", item: prompt1 });
+  });
+
+  it("keeps failed tools, active thoughts, and reply requests visible outside built-in Main Control summaries", () => {
+    const epoch = "main-epoch";
+    const userPrompt: UserMessageItem = {
+      id: "prompt-1",
+      kind: "user_message",
+      text: "Check the current setup",
+      timestamp: ts,
+      turnId: "turn-1",
+      timelineCursor: { epoch, seq: 1 },
+    };
+    const failedTool: ToolCallItem = {
+      id: "tool-failed",
+      kind: "tool_call",
+      timestamp: ts,
+      turnId: "turn-1",
+      timelineCursor: { epoch, seq: 2 },
+      payload: {
+        source: "agent",
+        data: {
+          callId: "call-failed",
+          name: "Read",
+          provider: "codex",
+          status: "failed",
+          error: "read failed",
+          detail: { type: "read", filePath: "/file.txt" },
+        },
+      },
+    };
+    const safeReadTool: ToolCallItem = {
+      id: "tool-safe-read",
+      kind: "tool_call",
+      timestamp: ts,
+      turnId: "turn-2",
+      timelineCursor: { epoch, seq: 5 },
+      payload: {
+        source: "agent",
+        data: {
+          callId: "call-safe-read",
+          name: "Read",
+          provider: "codex",
+          status: "completed",
+          error: null,
+          detail: { type: "read", filePath: "/file.txt" },
+        },
+      },
+    };
+    const safeShellTool: ToolCallItem = {
+      ...safeReadTool,
+      id: "tool-safe-shell",
+      payload: {
+        source: "agent",
+        data: {
+          callId: "call-safe-shell",
+          name: "Shell",
+          provider: "codex",
+          status: "completed",
+          error: null,
+          detail: { type: "shell", command: "ls", exitCode: 0 },
+        },
+      },
+    };
+    const nonZeroShellTool: ToolCallItem = {
+      ...safeReadTool,
+      id: "tool-bad-shell",
+      payload: {
+        source: "agent",
+        data: {
+          callId: "call-bad-shell",
+          name: "Shell",
+          provider: "codex",
+          status: "completed",
+          error: null,
+          detail: { type: "shell", command: "false", exitCode: 1 },
+        },
+      },
+    };
+    const readyThought: StreamItem = {
+      kind: "thought",
+      id: "thought-ready",
+      text: "Done thinking",
+      status: "ready",
+      timestamp: ts,
+    };
+    const streamingThought: StreamItem = {
+      kind: "thought",
+      id: "thought-loading",
+      text: "Still thinking",
+      status: "loading",
+      timestamp: ts,
+    };
+    const requestForReply: StreamItem = {
+      kind: "assistant_message",
+      id: "request-for-reply",
+      text: "Please confirm we can proceed.",
+      timelineCursor: { epoch, seq: 3 },
+      turnId: "turn-1",
+      timestamp: ts,
+    };
+    const closingText: StreamItem = {
+      kind: "assistant_message",
+      id: "closing-text",
+      text: "Here are the current checks.",
+      timelineCursor: { epoch, seq: 4 },
+      turnId: "turn-1",
+      timestamp: ts,
+    };
+
+    expect(keepsMainTimelineDetailVisible(safeReadTool)).toBe(false);
+    expect(keepsMainTimelineDetailVisible(safeShellTool)).toBe(false);
+    expect(keepsMainTimelineDetailVisible(readyThought)).toBe(false);
+    expect(keepsMainTimelineDetailVisible(failedTool)).toBe(true);
+    expect(keepsMainTimelineDetailVisible(nonZeroShellTool)).toBe(true);
+    expect(keepsMainTimelineDetailVisible(streamingThought)).toBe(true);
+    expect(keepsMainTimelineDetailVisible(requestForReply)).toBe(true);
+
+    const tail: StreamItem[] = [userPrompt, failedTool, requestForReply, closingText];
+    const presented = createStreamPresentation()({
+      ...presentationOptions,
+      display: "collapseTurns",
+      tail,
+      head: [],
+      transform: undefined,
+      keepTurnDetailVisible: keepsMainTimelineDetailVisible,
+    });
+    expect(presented.tail.map(({ id }) => id)).toEqual(tail.map(({ id }) => id));
   });
 });

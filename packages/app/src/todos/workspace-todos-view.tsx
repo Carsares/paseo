@@ -71,7 +71,6 @@ export const WorkspaceTodosView = memo(function WorkspaceTodosView({
   const setStatusMutation = useSetWorkspaceTodoStatus(serverId);
   const openTodoEditor = useTopicStreamViewStore((state) => state.openTodoEditor);
   const requestScrollToTopic = useTopicStreamViewStore((state) => state.requestScrollToTopic);
-  const setViewMode = useTopicStreamViewStore((state) => state.setViewMode);
 
   const [quickTitle, setQuickTitle] = useState("");
   const [quickResetKey, setQuickResetKey] = useState(0);
@@ -151,7 +150,6 @@ export const WorkspaceTodosView = memo(function WorkspaceTodosView({
       if (!mainAgentId || !source?.topicKey || source.mainAgentId !== mainAgentId) return;
       onRevealMainAgent?.(mainAgentId);
       const key = buildTopicAgentKey(serverId, mainAgentId);
-      setViewMode(key, "topics");
       requestScrollToTopic(key, source.topicKey, true, {
         workspaceId,
         taskId: source.taskId,
@@ -159,15 +157,7 @@ export const WorkspaceTodosView = memo(function WorkspaceTodosView({
       });
       close();
     },
-    [
-      close,
-      mainAgentId,
-      onRevealMainAgent,
-      requestScrollToTopic,
-      serverId,
-      setViewMode,
-      workspaceId,
-    ],
+    [close, mainAgentId, onRevealMainAgent, requestScrollToTopic, serverId, workspaceId],
   );
 
   const handleEditTodo = useCallback(

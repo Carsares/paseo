@@ -11,7 +11,11 @@ import {
   type TopicAttentionTarget,
 } from "@/stores/topic-stream-view-store";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
-import { createNotificationOpenRouter } from "../model";
+import {
+  createNotificationOpenRouter,
+  parseNotificationTopicCoordinates,
+  resolveNotificationOpenAgentTarget,
+} from "../model";
 import { createNotificationOpenSource } from "../source";
 
 let ready = false;
@@ -25,15 +29,33 @@ function focusNotificationTopic(
 ) {
   const store = useTopicStreamViewStore.getState();
   const agentKey = buildTopicAgentKey(serverId, agentId);
-  store.setViewMode(agentKey, "topics");
-  store.requestScrollToTopic(agentKey, topicKey, true, { workspaceId, attention });
+  const coordinates = parseNotificationTopicCoordinates(topicKey);
+  store.requestScrollToTopic(agentKey, topicKey, true, {
+    workspaceId,
+    ...coordinates,
+    attention,
+  });
 }
 
 const notificationRouter = createNotificationOpenRouter({
   source: createNotificationOpenSource(),
-  openAgent: ({ serverId, agentId, workspaceId, topicKey, attention }) => {
-    if (topicKey) focusNotificationTopic(serverId, agentId, topicKey, workspaceId, attention);
-    navigateToAgent({ serverId, agentId, workspaceId, pin: true });
+  openAgent: (target) => {
+    const resolved = resolveNotificationOpenAgentTarget(target);
+    if (resolved.topicKey || resolved.attention) {
+      focusNotificationTopic(
+        resolved.serverId,
+        resolved.agentId,
+        resolved.topicKey ?? "",
+        resolved.workspaceId,
+        resolved.attention,
+      );
+    }
+    navigateToAgent({
+      serverId: resolved.serverId,
+      agentId: resolved.agentId,
+      workspaceId: resolved.workspaceId,
+      pin: true,
+    });
   },
   openTerminal: ({ serverId, workspaceId, terminalId }) =>
     navigateToWorkspace({
@@ -42,7 +64,7 @@ const notificationRouter = createNotificationOpenRouter({
       target: { kind: "terminal", terminalId },
     }),
   openTodoDue: ({ serverId, workspaceId, agentId, topicKey }) => {
-    if (agentId && topicKey) focusNotificationTopic(serverId, agentId, topicKey);
+    if (agentId && topicKey) focusNotificationTopic(serverId, agentId, topicKey, workspaceId);
     if (agentId) {
       navigateToAgent({ serverId, agentId, workspaceId, pin: true });
     } else {

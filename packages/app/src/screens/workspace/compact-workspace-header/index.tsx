@@ -34,7 +34,6 @@ interface CompactWorkspaceHeaderProps {
   isRouteFocused: boolean;
   isCompact: boolean;
   compactConflictAction?: ReactNode;
-  modeControl?: ReactNode;
   workspaceStatus?: ReactNode;
   renderTitleSwitcher?: (titleContent: ReactNode) => ReactNode;
 }
@@ -54,7 +53,6 @@ export function CompactWorkspaceHeader({
   isRouteFocused,
   isCompact,
   compactConflictAction,
-  modeControl,
   workspaceStatus,
   renderTitleSwitcher,
 }: CompactWorkspaceHeaderProps) {
@@ -110,7 +108,6 @@ export function CompactWorkspaceHeader({
               </>
             )
           }
-          modeControl={modeControl}
           workspaceStatus={workspaceStatus}
           conflictAction={compactConflictAction}
         />
@@ -154,7 +151,6 @@ function MeasuredCompactHeader({
   titleLabel,
   hasTitleSwitcher,
   actions,
-  modeControl,
   workspaceStatus,
   conflictAction,
 }: {
@@ -163,7 +159,6 @@ function MeasuredCompactHeader({
   titleLabel: string;
   hasTitleSwitcher: boolean;
   actions: ReactNode;
-  modeControl: ReactNode;
   workspaceStatus: ReactNode;
   conflictAction: ReactNode;
 }) {
@@ -236,7 +231,6 @@ function MeasuredCompactHeader({
             style={[styles.controls, secondRow && styles.controlsConstrained]}
             onLayout={measureControls}
           >
-            {modeControl}
             <View style={styles.statusSlot}>{workspaceStatus}</View>
             {conflictAction}
           </View>

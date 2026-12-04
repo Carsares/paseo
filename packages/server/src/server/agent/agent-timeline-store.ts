@@ -257,6 +257,10 @@ export class InMemoryAgentTimelineStore {
     return this.requireState(agentId).projection.stampTurnMetrics(metrics, options?.turnId);
   }
 
+  stampCompletedReply(agentId: string, turnId: string): AgentTimelineRow | null {
+    return this.requireState(agentId).projection.stampCompletedReply(turnId);
+  }
+
   getEpoch(agentId: string): string {
     return this.requireState(agentId).epoch;
   }
@@ -321,6 +325,7 @@ export class InMemoryAgentTimelineStore {
       topicKey?: string;
       taskId?: string;
       rootMessageId?: string;
+      confirmedPrompt?: true;
     },
   ): AgentTimelineRow {
     const state = this.requireState(agentId);
@@ -333,6 +338,7 @@ export class InMemoryAgentTimelineStore {
       ...(options?.topicKey ? { topicKey: options.topicKey } : {}),
       ...(options?.taskId ? { taskId: options.taskId } : {}),
       ...(options?.rootMessageId ? { rootMessageId: options.rootMessageId } : {}),
+      ...(options?.confirmedPrompt ? { confirmedPrompt: true as const } : {}),
     };
     state.nextSeq += 1;
     if (state.minSeq === 0) state.minSeq = row.seq;

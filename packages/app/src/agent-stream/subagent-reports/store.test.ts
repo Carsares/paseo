@@ -665,4 +665,136 @@ describe("subagent-reports persisted resolution store", () => {
       recoveredIntent,
     ]);
   });
+
+  it("remembers per-tab page and scroll position independently, resets pages/scroll on sort change, and never lets highlight updates hijack manual tab or page", async () => {
+    const storage = new MemoryStateStorage();
+    const store = createSubagentReportsStore(storage);
+    await store.getState().waitForPersistence();
+
+    const scopeKey = buildSubagentReportScopeKey({
+      serverId: "srv-ui",
+      workspaceId: "ws-ui",
+      mainAgentId: "main-ui",
+    });
+
+    // Set independent page & scroll positions per tab.
+    store.getState().setActiveTab(scopeKey, "confirmations");
+    store.getState().setGroupPage(scopeKey, "confirmation", 2);
+    store.getState().setTabScrollOffset(scopeKey, "confirmations", 140);
+
+    store.getState().setActiveTab(scopeKey, "conclusions");
+    store.getState().setGroupPage(scopeKey, "finding", 3);
+    store.getState().setTabScrollOffset(scopeKey, "conclusions", 85);
+
+    expect(store.getState().scopes[scopeKey]).toMatchObject({
+      sortBy: "lastActive",
+      activeTab: "conclusions",
+      groupPages: { confirmation: 2, proposal: 1, finding: 3 },
+      tabScrollOffsets: { confirmations: 140, conclusions: 85 },
+    });
+
+    // Flipping page on conclusions resets ONLY conclusions scroll offset while preserving confirmations.
+    store.getState().setGroupPage(scopeKey, "finding", 2);
+    expect(store.getState().scopes[scopeKey]?.tabScrollOffsets).toEqual({
+      confirmations: 140,
+      conclusions: 0,
+    });
+    store.getState().setTabScrollOffset(scopeKey, "conclusions", 60);
+
+    // Updating active report highlight never hijacks activeTab, groupPages, or tabScrollOffsets.
+    store.getState().setActiveReportId(scopeKey, "stream:conf-1");
+    expect(store.getState().scopes[scopeKey]).toMatchObject({
+      activeReportId: "stream:conf-1",
+      activeTab: "conclusions",
+      groupPages: { confirmation: 2, proposal: 1, finding: 2 },
+      tabScrollOffsets: { confirmations: 140, conclusions: 60 },
+    });
+
+    // Changing sort mode resets BOTH tabs' pages and scroll offsets while preserving activeTab.
+    store.getState().setSortBy(scopeKey, "created");
+    expect(store.getState().scopes[scopeKey]).toMatchObject({
+      sortBy: "created",
+      activeTab: "conclusions",
+      groupPages: { confirmation: 1, proposal: 1, finding: 1 },
+      tabScrollOffsets: { confirmations: 0, conclusions: 0 },
+    });
+
+    // None of these UI state actions trigger durable resolution persistence writes.
+    await store.getState().waitForPersistence();
+    expect(storage.writeCount).toBe(0);
+  });
+
+  it("toggles docked rail collapse in wide mode and drawer visibility in narrow mode without durable writes", async () => {
+    const storage = new MemoryStateStorage();
+    const store = createSubagentReportsStore(storage);
+    await store.getState().waitForPersistence();
+    const scopeKey = buildSubagentReportScopeKey({
+      serverId: "srv-1",
+      workspaceId: "ws-toggle",
+      mainAgentId: "main-1",
+    });
+
+    // Empty summary -> no-op.
+    store.getState().publishSummary(scopeKey, {
+      totalCount: 0,
+      warningCount: 0,
+      isWideRailDocked: false,
+      canDockWideRail: false,
+    });
+    store.getState().toggleDirectoryVisibility(scopeKey);
+    expect(store.getState().scopes[scopeKey]).toBeUndefined();
+
+    // Wide mode: default expanded (`railCollapsed: false`), toggle collapses then re-expands.
+    store.getState().publishSummary(scopeKey, {
+      totalCount: 2,
+      warningCount: 1,
+      isWideRailDocked: true,
+      canDockWideRail: true,
+    });
+    store.getState().toggleDirectoryVisibility(scopeKey);
+    expect(store.getState().scopes[scopeKey]).toMatchObject({
+      railCollapsed: true,
+      drawerOpen: false,
+    });
+    store.getState().publishSummary(scopeKey, {
+      totalCount: 2,
+      warningCount: 1,
+      isWideRailDocked: false,
+      canDockWideRail: true,
+    });
+    // If the overflow drawer was opened while collapsed on wide mode, toggle closes the drawer first.
+    store.getState().setDrawerOpen(scopeKey, true);
+    store.getState().toggleDirectoryVisibility(scopeKey);
+    expect(store.getState().scopes[scopeKey]).toMatchObject({
+      railCollapsed: true,
+      drawerOpen: false,
+    });
+    // Next toggle re-expands the wide docked rail.
+    store.getState().toggleDirectoryVisibility(scopeKey);
+    expect(store.getState().scopes[scopeKey]).toMatchObject({
+      railCollapsed: false,
+      drawerOpen: false,
+    });
+
+    // Narrow mode (`canDockWideRail: false`): toggle opens and closes the overlay drawer.
+    store.getState().publishSummary(scopeKey, {
+      totalCount: 2,
+      warningCount: 1,
+      isWideRailDocked: false,
+      canDockWideRail: false,
+    });
+    store.getState().toggleDirectoryVisibility(scopeKey);
+    expect(store.getState().scopes[scopeKey]).toMatchObject({
+      railCollapsed: false,
+      drawerOpen: true,
+    });
+    store.getState().toggleDirectoryVisibility(scopeKey);
+    expect(store.getState().scopes[scopeKey]).toMatchObject({
+      railCollapsed: false,
+      drawerOpen: false,
+    });
+
+    await store.getState().waitForPersistence();
+    expect(storage.writeCount).toBe(0);
+  });
 });

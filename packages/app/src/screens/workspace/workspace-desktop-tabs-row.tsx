@@ -31,6 +31,8 @@ import {
   ExternalLink,
   Maximize,
   Minimize,
+  PanelLeft,
+  PanelLeftClose,
   Plus,
   Unlink,
   X,
@@ -59,7 +61,6 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "@/component
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useShortcutKeys } from "@/hooks/use-shortcut-keys";
 import { WORKSPACE_SECONDARY_HEADER_HEIGHT, useIsCompactFormFactor } from "@/constants/layout";
-import { TopicStreamModeControl } from "@/agent-stream/topic-card/topic-stream-mode-control";
 import { CONTROL_HEIGHTS } from "@/components/ui/control-geometry";
 import type { ShortcutKey } from "@/utils/format-shortcut";
 import { Shortcut } from "@/components/ui/shortcut";
@@ -119,6 +120,11 @@ import {
 } from "@/subagents/use-move-subagent-to-workspace";
 import { useResidentActions } from "@/subagents/resident-dialog";
 import { CrownOffIcon } from "@/components/icons/crown-off-icon";
+import { getSubagentReportsCopy } from "@/i18n/domains/subagent-reports";
+import {
+  buildSubagentReportScopeKey,
+  useSubagentReportsStore,
+} from "@/agent-stream/subagent-reports";
 
 const DROPDOWN_WIDTH = 220;
 const DEFAULT_INLINE_ADD_BUTTON_RESERVED_WIDTH = 36;
@@ -172,6 +178,9 @@ const ThemedRows2 = withUnistyles(Rows2);
 const ThemedEllipsis = withUnistyles(Ellipsis);
 const ThemedMaximize = withUnistyles(Maximize);
 const ThemedMinimize = withUnistyles(Minimize);
+const ThemedPanelLeft = withUnistyles(PanelLeft);
+const ThemedPanelLeftClose = withUnistyles(PanelLeftClose);
+const WARNING_DATASET = { warning: "true" };
 const foregroundColorMapping = (theme: Theme) => ({ color: theme.colors.foreground });
 const mutedColorMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 const extraMutedColorMapping = (theme: Theme) => ({ color: theme.colors.foregroundExtraMuted });
@@ -473,6 +482,70 @@ function WorkspaceExitFocusModeButton({
   );
 }
 
+function WorkspaceSubagentReportsToggleButton({
+  scopeKey,
+  onLayout,
+}: {
+  scopeKey: string | null;
+  onLayout: (event: LayoutChangeEvent) => void;
+}) {
+  const { i18n } = useTranslation();
+  const copy = getSubagentReportsCopy(i18n.language);
+  const summary = useSubagentReportsStore((state) =>
+    scopeKey ? state.summaryByScope[scopeKey] : undefined,
+  );
+  const drawerOpen = useSubagentReportsStore((state) =>
+    scopeKey ? (state.scopes[scopeKey]?.drawerOpen ?? false) : false,
+  );
+  const toggleDirectoryVisibility = useSubagentReportsStore(
+    (state) => state.toggleDirectoryVisibility,
+  );
+
+  const handlePress = useCallback(() => {
+    if (!scopeKey) return;
+    toggleDirectoryVisibility(scopeKey);
+  }, [scopeKey, toggleDirectoryVisibility]);
+
+  if (!scopeKey || !summary || summary.totalCount === 0) {
+    return null;
+  }
+
+  const isOpen = summary.isWideRailDocked || drawerOpen;
+  const hasCollapsedWarning = !isOpen && summary.warningCount > 0;
+  let label = copy.expandDirectoryLabel;
+  if (isOpen) {
+    label = copy.collapseDirectoryLabel;
+  } else if (hasCollapsedWarning) {
+    label = copy.expandDirectoryWithWarningsLabel(summary.warningCount);
+  }
+
+  return (
+    <View style={styles.reportsToggleSlot} onLayout={onLayout}>
+      <ToolbarButton
+        label={label}
+        selected={isOpen}
+        testID="workspace-subagent-reports-toggle"
+        onPress={handlePress}
+      >
+        <View style={styles.reportsToggleIconWrap}>
+          {isOpen ? (
+            <ThemedPanelLeftClose size={TAB_RAIL_GLYPH_SIZE} uniProps={foregroundColorMapping} />
+          ) : (
+            <ThemedPanelLeft size={TAB_RAIL_GLYPH_SIZE} uniProps={mutedColorMapping} />
+          )}
+          {hasCollapsedWarning ? (
+            <View
+              style={styles.reportsToggleWarningDot}
+              testID="workspace-subagent-reports-toggle-badge"
+              dataSet={WARNING_DATASET}
+            />
+          ) : null}
+        </View>
+      </ToolbarButton>
+    </View>
+  );
+}
+
 function TabContextMenuItem({
   entry,
 }: {
@@ -628,7 +701,6 @@ export interface WorkspaceDesktopTabsRowProps {
   focusModeEnabled: boolean;
   onExitFocusMode: () => void;
   focusModeHeaderActions?: ReactNode;
-  topicViewMainAgentId?: string | null;
 }
 
 interface ResolvedWorkspaceDesktopTabsRowProps extends Omit<WorkspaceDesktopTabsRowProps, "tabs"> {
@@ -1183,26 +1255,17 @@ function renderSeparatePaneMenu(
   ) : null;
 }
 
-function getActiveTopicViewAgentId(
-  tabs: ResolvedWorkspaceDesktopTabRowItem[],
-  mainAgentId?: string | null,
-) {
-  if (!mainAgentId) return null;
-  return tabs.some(({ isActive, tab }) => isActive && isWorkspaceMainTab(tab, mainAgentId))
-    ? mainAgentId
-    : null;
-}
-
 function useDesktopRailLayout({
   host,
   tabsContainerWidth,
   labelWidths,
   isCompact,
-  topicViewMainAgentId,
   focusModeHeaderActions,
   focusModeEnabled,
   focusActionsWidth,
   exitFocusModeWidth,
+  reportsToggleVisible,
+  reportsToggleWidth,
   showPaneSplitActions,
   showPaneMaximizeAction,
 }: {
@@ -1210,18 +1273,15 @@ function useDesktopRailLayout({
   tabsContainerWidth: number;
   labelWidths: number[];
   isCompact: boolean;
-  topicViewMainAgentId?: string | null;
   focusModeHeaderActions?: ReactNode;
   focusModeEnabled: boolean;
   focusActionsWidth: number;
   exitFocusModeWidth: number;
+  reportsToggleVisible: boolean;
+  reportsToggleWidth: number;
   showPaneSplitActions: boolean;
   showPaneMaximizeAction: boolean;
 }) {
-  const topicViewWidth =
-    topicViewMainAgentId && host === "main"
-      ? Math.min(144, Math.max(88, Math.floor(tabsContainerWidth * 0.24)))
-      : 0;
   const layoutMetrics = useMemo(
     () => ({
       rowHorizontalInset: 0,
@@ -1229,8 +1289,8 @@ function useDesktopRailLayout({
         0,
         DEFAULT_INLINE_ADD_BUTTON_RESERVED_WIDTH +
           (focusModeEnabled ? exitFocusModeWidth : 0) +
+          (reportsToggleVisible ? reportsToggleWidth : 0) +
           (focusModeHeaderActions ? focusActionsWidth : 0) +
-          topicViewWidth +
           (showPaneSplitActions || host === "main" ? PANE_SPLIT_ACTIONS_RESERVED_WIDTH : 0) +
           (showPaneMaximizeAction ? PANE_MAXIMIZE_ACTION_RESERVED_WIDTH : 0),
       ),
@@ -1249,9 +1309,10 @@ function useDesktopRailLayout({
       focusActionsWidth,
       focusModeHeaderActions,
       focusModeEnabled,
+      reportsToggleVisible,
+      reportsToggleWidth,
       showPaneMaximizeAction,
       showPaneSplitActions,
-      topicViewWidth,
     ],
   );
 
@@ -1279,49 +1340,21 @@ function useDesktopRailLayout({
     metrics: renderMetrics,
     compact: isCompact,
   });
-  return { layout, viewportWidth, showAllTabs, renderMetrics, topicViewWidth };
+  return { layout, viewportWidth, showAllTabs, renderMetrics };
 }
 
 function WorkspaceTabsTrailingSlots({
-  topicViewWidth,
-  activeMainAgentId,
-  serverId,
-  workspaceId,
   focusActions,
   onFocusActionsLayout,
 }: {
-  topicViewWidth: number;
-  activeMainAgentId: string | null;
-  serverId: string;
-  workspaceId: string;
   focusActions: ReactNode;
   onFocusActionsLayout: (event: LayoutChangeEvent) => void;
 }) {
-  const slotStyle = useMemo(
-    () => [styles.topicViewSlot, { width: topicViewWidth }],
-    [topicViewWidth],
-  );
+  if (!focusActions) return null;
   return (
-    <>
-      {topicViewWidth > 0 ? (
-        <View style={slotStyle} testID="workspace-tab-topic-view-slot">
-          {activeMainAgentId ? (
-            <TopicStreamModeControl
-              serverId={serverId}
-              workspaceId={workspaceId}
-              agentId={activeMainAgentId}
-              compact={false}
-              narrow={topicViewWidth < 132}
-            />
-          ) : null}
-        </View>
-      ) : null}
-      {focusActions ? (
-        <View style={styles.focusActions} onLayout={onFocusActionsLayout}>
-          {focusActions}
-        </View>
-      ) : null}
-    </>
+    <View style={styles.focusActions} onLayout={onFocusActionsLayout}>
+      {focusActions}
+    </View>
   );
 }
 
@@ -1360,7 +1393,6 @@ function ResolvedWorkspaceDesktopTabsRow({
   focusModeEnabled,
   onExitFocusMode,
   focusModeHeaderActions,
-  topicViewMainAgentId,
 }: ResolvedWorkspaceDesktopTabsRowProps) {
   const { t } = useTranslation();
   const isCompact = useIsCompactFormFactor();
@@ -1373,10 +1405,30 @@ function ResolvedWorkspaceDesktopTabsRow({
     workspaceId: normalizedWorkspaceId,
   });
   const [exitFocusModeWidth, setExitFocusModeWidth] = useState<number>(0);
+  const [reportsToggleWidth, setReportsToggleWidth] = useState<number>(0);
   const [focusActionsWidth, setFocusActionsWidth] = useState(0);
   const tabScrollBoundary = useHorizontalScrollBoundary();
   const measurementCache = useContext(TabMeasurementCache);
   const mainAgentId = useContext(WorkspaceMainTabContext)?.mainAgentId;
+  const reportsToggleScopeKey = useMemo(() => {
+    if (host !== "main" || !mainAgentId || !normalizedServerId || !normalizedWorkspaceId) {
+      return null;
+    }
+    const isMainActive = tabs.some(
+      (item) => item.isActive && isWorkspaceMainTab(item.tab, mainAgentId),
+    );
+    if (!isMainActive) return null;
+    return buildSubagentReportScopeKey({
+      serverId: normalizedServerId,
+      workspaceId: normalizedWorkspaceId,
+      mainAgentId,
+    });
+  }, [host, mainAgentId, normalizedServerId, normalizedWorkspaceId, tabs]);
+  const reportsToggleVisible = useSubagentReportsStore((state) => {
+    if (!reportsToggleScopeKey) return false;
+    const summary = state.summaryByScope[reportsToggleScopeKey];
+    return Boolean(summary && summary.totalCount > 0);
+  });
   const [labelMeasurements, setLabelMeasurements] = useState(() => new Map(measurementCache ?? []));
   useLayoutEffect(() => {
     if (!measurementCache) return;
@@ -1392,26 +1444,28 @@ function ResolvedWorkspaceDesktopTabsRow({
   const handleExitFocusModeLayout = useCallback((event: LayoutChangeEvent) => {
     updateMeasuredWidth(setExitFocusModeWidth, event);
   }, []);
+  const handleReportsToggleLayout = useCallback((event: LayoutChangeEvent) => {
+    updateMeasuredWidth(setReportsToggleWidth, event);
+  }, []);
   const handleFocusActionsLayout = useCallback((event: LayoutChangeEvent) => {
     updateMeasuredWidth(setFocusActionsWidth, event);
   }, []);
 
   const closeCompleted = useCloseCompletedSubagents(host, paneId, workspaceKey, mainAgentId);
-  const { layout, viewportWidth, showAllTabs, renderMetrics, topicViewWidth } =
-    useDesktopRailLayout({
-      host,
-      tabsContainerWidth,
-      labelWidths: trackSnapshot?.labelWidths ?? EMPTY_TAB_LABEL_WIDTHS,
-      isCompact,
-      topicViewMainAgentId,
-      focusModeHeaderActions,
-      focusModeEnabled,
-      focusActionsWidth,
-      exitFocusModeWidth,
-      showPaneSplitActions,
-      showPaneMaximizeAction,
-    });
-  const activeMainAgentId = getActiveTopicViewAgentId(tabs, topicViewMainAgentId);
+  const { layout, viewportWidth, showAllTabs, renderMetrics } = useDesktopRailLayout({
+    host,
+    tabsContainerWidth,
+    labelWidths: trackSnapshot?.labelWidths ?? EMPTY_TAB_LABEL_WIDTHS,
+    isCompact,
+    focusModeHeaderActions,
+    focusModeEnabled,
+    focusActionsWidth,
+    exitFocusModeWidth,
+    reportsToggleVisible,
+    reportsToggleWidth,
+    showPaneSplitActions,
+    showPaneMaximizeAction,
+  });
 
   const panePanelKinds = useMemo(() => tabs.map(({ tab }) => tab.kind), [tabs]);
 
@@ -1777,6 +1831,10 @@ function ResolvedWorkspaceDesktopTabsRow({
         onPress={onExitFocusMode}
         onLayout={handleExitFocusModeLayout}
       />
+      <WorkspaceSubagentReportsToggleButton
+        scopeKey={reportsToggleScopeKey}
+        onLayout={handleReportsToggleLayout}
+      />
       <View style={styles.tabsScrollContainer}>
         <Animated.ScrollView
           ref={tabsScrollRef}
@@ -1837,10 +1895,6 @@ function ResolvedWorkspaceDesktopTabsRow({
         onTogglePaneMaximized={onTogglePaneMaximized}
       />
       <WorkspaceTabsTrailingSlots
-        topicViewWidth={topicViewWidth}
-        activeMainAgentId={activeMainAgentId}
-        serverId={normalizedServerId}
-        workspaceId={normalizedWorkspaceId}
         focusActions={focusModeHeaderActions}
         onFocusActionsLayout={handleFocusActionsLayout}
       />
@@ -2064,7 +2118,6 @@ const styles = StyleSheet.create((theme) => ({
     backgroundColor: theme.colors.surfaceSidebar,
     height: WORKSPACE_SECONDARY_HEADER_HEIGHT,
   },
-  topicViewSlot: { flexShrink: 0, paddingRight: theme.spacing[3], justifyContent: "center" },
   focusActions: { flexShrink: 0, paddingRight: theme.spacing[3] },
   tabsScroll: {
     minWidth: 0,
@@ -2092,6 +2145,29 @@ const styles = StyleSheet.create((theme) => ({
     paddingHorizontal: theme.spacing[0.5],
     borderRightWidth: 1,
     borderRightColor: theme.colors.border,
+  },
+  reportsToggleSlot: {
+    alignSelf: "stretch",
+    flexDirection: "row",
+    alignItems: "center",
+    paddingLeft: theme.spacing[3],
+    paddingRight: 0,
+    flexShrink: 0,
+  },
+  reportsToggleIconWrap: {
+    position: "relative",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  reportsToggleWarningDot: {
+    position: "absolute",
+    top: -2,
+    right: -3,
+    width: 6,
+    height: 6,
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: theme.colors.statusWarning,
+    pointerEvents: "none",
   },
   inlineAddButton: {
     flexDirection: "row",

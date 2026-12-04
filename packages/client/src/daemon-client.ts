@@ -888,6 +888,16 @@ export interface AgentTimelineSearchOptions {
   includeAgentSourceBodies?: boolean;
 }
 
+export type AgentTimelineLocateOptions = Omit<
+  Extract<SessionInboundMessage, { type: "agent.timeline.locate.request" }>,
+  "type" | "requestId"
+> & { requestId?: string; timeout?: number };
+
+export type AgentTimelineLocatePayload = Extract<
+  SessionOutboundMessage,
+  { type: "agent.timeline.locate.response" }
+>["payload"];
+
 export type AgentTimelineSearchPayload = Extract<
   SessionOutboundMessage,
   { type: "agent.timeline.search.response" }
@@ -5257,6 +5267,25 @@ export class DaemonClient {
       },
       responseType: "agent.timeline.search.response",
     });
+    if (payload.error) throw new Error(payload.error);
+    return payload;
+  }
+
+  async locateAgentTimeline({
+    requestId,
+    timeout,
+    ...identity
+  }: AgentTimelineLocateOptions): Promise<AgentTimelineLocatePayload> {
+    if (!this.isConnected || !this.lastServerInfoMessage) throw this.unavailableError();
+    if (this.lastServerInfoMessage.features?.agentTimelineLocate !== true) {
+      throw new Error("Update the host to locate messages in agent history.");
+    }
+    const payload =
+      await this.sendNamespacedCorrelatedSessionRequest<"agent.timeline.locate.response">({
+        requestId,
+        timeout,
+        message: { type: "agent.timeline.locate.request", ...identity },
+      });
     if (payload.error) throw new Error(payload.error);
     return payload;
   }

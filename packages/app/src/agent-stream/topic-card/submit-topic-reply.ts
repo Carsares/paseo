@@ -768,6 +768,20 @@ export function scopeCompactReplyDraftKey(
   return `${key}:recipient:${JSON.stringify([target.taskId, target.rootMessageId, delegationId])}`;
 }
 
+export function compactTopicReplyDraftKey(
+  key: string,
+  target: ActiveTopicReplyTarget,
+  control?: ActiveTopicReplyTarget["control"],
+) {
+  return control &&
+    !target.decisionContext &&
+    target.routeMode === "auto" &&
+    !control.explicitDelegationId &&
+    !control.route
+    ? `${key}:unverified-recipient`
+    : scopeCompactReplyDraftKey(key, target, control);
+}
+
 export async function deliverQueuedTopicReply(input: {
   queryClient: QueryClient;
   serverId: string;

@@ -36,10 +36,6 @@ export const ptBR: TranslationResources = {
         reviewRequest: "Revisão solicitada",
         active: "Ativo",
       },
-      historyFold: {
-        collapse: "Recolher itens anteriores ({{count}})",
-        expand: "Itens anteriores recolhidos ({{count}}) · Expandir",
-      },
       modeTopics: "Fluxo de tópicos",
       modeTimeline: "Linha do tempo completa",
       unreadOnly: "Apenas não lidos",

@@ -35,10 +35,6 @@ export const ru: TranslationResources = {
         reviewRequest: "Запрошена проверка",
         active: "Активно",
       },
-      historyFold: {
-        collapse: "Свернуть предыдущие записи ({{count}})",
-        expand: "Предыдущие записи свёрнуты ({{count}}) · Развернуть",
-      },
       modeTopics: "Лента тем",
       modeTimeline: "Полная хронология",
       unreadOnly: "Только непрочитанные",

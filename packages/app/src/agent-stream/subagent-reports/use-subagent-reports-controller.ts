@@ -31,7 +31,7 @@ import type { HighlightedSubagentReportTarget } from "./context";
 import {
   buildSortedReportGroups,
   canDockSubagentReportRail,
-  clampReportGroupPages,
+  clampDirectoryGroupPages,
   locateReportInGroups,
   projectSubagentReports,
   resolveSubagentReportRailEnd,
@@ -115,6 +115,7 @@ export interface UseSubagentReportsControllerInput {
 
 export interface SubagentReportsController {
   enabled: boolean;
+  isLoadingThreadEntries: boolean;
   scopeKey: string;
   reports: readonly SubagentReportEntry[];
   groups: readonly SubagentReportGroup[];
@@ -126,6 +127,7 @@ export interface SubagentReportsController {
   activeReportId: string | null;
   highlightedTarget: HighlightedSubagentReportTarget | null;
   drawerOpen: boolean;
+  canDockWideRail: boolean;
   isWideRailDocked: boolean;
   railLeft: number;
   railWidth: number;
@@ -466,6 +468,7 @@ function resolveDockedRailLayout(input: {
   outlineInset: number;
   isCompact: boolean;
   isNative: boolean;
+  railCollapsed: boolean;
 }) {
   const hasReports = input.totalCount > 0;
   const canDockRail = canDockSubagentReportRail({
@@ -475,9 +478,11 @@ function resolveDockedRailLayout(input: {
     isCompact: input.isCompact,
     isNative: input.isNative,
   });
-  const isWideRailDocked = input.isActiveFeature && canDockRail && hasReports;
+  const canDockWideRail = input.isActiveFeature && canDockRail && hasReports;
+  const isWideRailDocked = canDockWideRail && !input.railCollapsed;
   const railWidth = resolveSubagentReportRailWidth(input.panelWidth, input.outlineInset);
   return {
+    canDockWideRail,
     isWideRailDocked,
     railWidth,
     railLeft: isWideRailDocked ? resolveSubagentReportRailLeft(input.outlineInset) : 0,
@@ -655,9 +660,7 @@ export function useSubagentReportsController(
   const storeSetGroupPage = useSubagentReportsStore((state) => state.setGroupPage);
   const storeSyncClampedPages = useSubagentReportsStore((state) => state.syncClampedPages);
   const storeToggleGroupCollapsed = useSubagentReportsStore((state) => state.toggleGroupCollapsed);
-  const storeSetActiveReportAndPage = useSubagentReportsStore(
-    (state) => state.setActiveReportAndPage,
-  );
+  const storeSetActiveReportId = useSubagentReportsStore((state) => state.setActiveReportId);
   const storeSetDrawerOpen = useSubagentReportsStore((state) => state.setDrawerOpen);
   const storeMarkReportRead = useSubagentReportsStore((state) => state.markReportRead);
   const storePublishSummary = useSubagentReportsStore((state) => state.publishSummary);
@@ -669,7 +672,7 @@ export function useSubagentReportsController(
   );
 
   const clampedPages = useMemo(
-    () => clampReportGroupPages(groups, scopeState.groupPages),
+    () => clampDirectoryGroupPages(groups, scopeState.groupPages),
     [groups, scopeState.groupPages],
   );
 
@@ -688,7 +691,7 @@ export function useSubagentReportsController(
     [groups],
   );
 
-  const { isWideRailDocked, railWidth, railLeft, railEnd, effectiveLeftInset } =
+  const { canDockWideRail, isWideRailDocked, railWidth, railLeft, railEnd, effectiveLeftInset } =
     resolveDockedRailLayout({
       isActiveFeature,
       totalCount,
@@ -697,9 +700,10 @@ export function useSubagentReportsController(
       outlineInset,
       isCompact,
       isNative,
+      railCollapsed: scopeState.railCollapsed,
     });
 
-  // Publish summary for the workspace overflow menu (`⋯`) without duplicating projection there.
+  // Publish summary for the workspace tab toggle and overflow menu (`⋯`) without duplicating projection there.
   useEffect(() => {
     if (!isActiveFeature) {
       storeClearSummary(scopeKey);
@@ -709,8 +713,10 @@ export function useSubagentReportsController(
       totalCount,
       warningCount,
       isWideRailDocked,
+      canDockWideRail,
     });
   }, [
+    canDockWideRail,
     isActiveFeature,
     isWideRailDocked,
     scopeKey,
@@ -868,7 +874,7 @@ export function useSubagentReportsController(
       lastObservedReportIdRef.current = report.id;
 
       if (location) {
-        storeSetActiveReportAndPage(scopeKey, report.id, location.kind, location.page);
+        storeSetActiveReportId(scopeKey, report.id);
       }
 
       if (scopeState.drawerOpen && !closeDrawerOnLanding) {
@@ -881,7 +887,7 @@ export function useSubagentReportsController(
       scopeKey,
       scopeState.drawerOpen,
       storeMarkReportRead,
-      storeSetActiveReportAndPage,
+      storeSetActiveReportId,
       storeSetDrawerOpen,
       triggerJump,
       triggerLandedHighlight,
@@ -931,14 +937,12 @@ export function useSubagentReportsController(
     const firstVisibleInDirectory =
       scopedVisible.find((reportId) => locateReportInGroups(groups, reportId) !== null) ?? null;
 
-    // Never hijack manual page flips when the stream's visible report stays unchanged.
+    // Right-side scroll updates row highlight only and NEVER hijacks manual Tab or page selection.
     if (firstVisibleInDirectory === lastObservedReportIdRef.current) return;
     lastObservedReportIdRef.current = firstVisibleInDirectory;
 
     if (!firstVisibleInDirectory) return;
-    const location = locateReportInGroups(groups, firstVisibleInDirectory);
-    if (!location) return;
-    storeSetActiveReportAndPage(scopeKey, firstVisibleInDirectory, location.kind, location.page);
+    storeSetActiveReportId(scopeKey, firstVisibleInDirectory);
   });
 
   const activeReportId = useMemo(() => {
@@ -950,6 +954,7 @@ export function useSubagentReportsController(
 
   return {
     enabled: isActiveFeature,
+    isLoadingThreadEntries: shouldFetchTopicData && fetchedEntries.isLoading,
     scopeKey,
     reports,
     groups,
@@ -961,6 +966,7 @@ export function useSubagentReportsController(
     activeReportId,
     highlightedTarget,
     drawerOpen: canShowDrawer && scopeState.drawerOpen,
+    canDockWideRail,
     isWideRailDocked,
     railLeft,
     railWidth,

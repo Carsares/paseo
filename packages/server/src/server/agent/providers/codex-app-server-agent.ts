@@ -127,6 +127,7 @@ import {
 } from "./provider-image-output.js";
 import { normalizeProviderReplayTimestamp } from "../provider-history-timestamps.js";
 import { limitAgentTimelineItemContent } from "../agent-timeline-content.js";
+import { projectAgentMessages } from "../agent-messages/envelope.js";
 import {
   formatProviderDiagnostic,
   formatProviderDiagnosticError,
@@ -639,6 +640,7 @@ interface PersistedTimelineEntry {
 interface CodexThreadHistory {
   timeline: PersistedTimelineEntry[];
   providerSubagentEvents: AgentStreamEvent[];
+  completedReportTurns?: ReadonlySet<string>;
 }
 
 interface PersistedSubAgentRoute {
@@ -652,6 +654,7 @@ interface CodexThreadHistoryProjection {
   timeline: PersistedTimelineEntry[];
   subAgentRoutes: PersistedSubAgentRoute[];
   status: CodexHistoryStatus | null;
+  completedReportTurns?: ReadonlySet<string>;
 }
 
 function mergeCodexConfiguredDefaults(
@@ -2578,10 +2581,12 @@ async function loadCodexThreadHistoryTimeline(params: {
   ancestorCanceled?: boolean;
   pendingCollabOutcomes: HistoricalCollabOutcomesByThread;
   readLatestTurn?: boolean;
+  readReportTurns?: boolean;
 }): Promise<CodexThreadHistoryProjection> {
   const timeline: PersistedTimelineEntry[] = [];
   const subAgentsByThreadId = new Map<string, HistoricalCodexSubAgent>();
   let status: CodexHistoryStatus | null = null;
+  let completedReportTurns: ReadonlySet<string> | undefined;
   const closedSubAgentThreadIds = new Set<string>();
   try {
     const history = await readCodexThreadHistory(params.client, params.threadId, {
@@ -2596,6 +2601,20 @@ async function loadCodexThreadHistoryTimeline(params: {
         closedSubAgentThreadIds,
       },
     );
+    if (params.readReportTurns) {
+      const reportTurns = new Set<string>();
+      for (const { item, providerTurnId } of timeline) {
+        if (
+          providerTurnId &&
+          item.type === "user_message" &&
+          projectAgentMessages(item).some(
+            (message) => message.type === "tool_call" && message.agentMessage?.reportStatus,
+          )
+        )
+          reportTurns.add(providerTurnId);
+      }
+      if (reportTurns.size) completedReportTurns = await history.readCompletedTurns(reportTurns);
+    }
   } catch (error) {
     if (!(error instanceof CodexThreadHistoryTooLargeError)) throw error;
     // The session stays usable; the row says why the history stops here.
@@ -2618,7 +2637,7 @@ async function loadCodexThreadHistoryTimeline(params: {
       ];
     },
   );
-  return { timeline, subAgentRoutes, status };
+  return { timeline, subAgentRoutes, status, completedReportTurns };
 }
 
 async function projectCodexThreadHistory(
@@ -2726,9 +2745,7 @@ async function projectCodexThreadHistory(
           // Cap each item as it is projected so a large history is never held uncapped.
           item: limitAgentTimelineItemContent(settledTimelineItem),
           timestamp: timestamp ?? undefined,
-          ...(timelineItem.type === "user_message" && row.turnId !== undefined
-            ? { providerTurnId: row.turnId }
-            : {}),
+          providerTurnId: row.turnId,
         });
         for (const childThreadId of readCodexSpawnedSubAgentThreadIds(item)) {
           subAgentsByThreadId.set(childThreadId, {
@@ -4807,12 +4824,15 @@ export class CodexAppServerAgentSession implements AgentSession {
       return { timeline: [], providerSubagentEvents: [] };
     }
     const pendingCollabOutcomes: HistoricalCollabOutcomesByThread = new Map();
-    const { timeline, subAgentRoutes } = await loadCodexThreadHistoryTimeline({
-      client,
-      threadId: this.currentThreadId,
-      cwd: this.config.cwd ?? null,
-      pendingCollabOutcomes,
-    });
+    const { timeline, subAgentRoutes, completedReportTurns } = await loadCodexThreadHistoryTimeline(
+      {
+        client,
+        threadId: this.currentThreadId,
+        cwd: this.config.cwd ?? null,
+        pendingCollabOutcomes,
+        readReportTurns: true,
+      },
+    );
     this.subAgentCallsByCallId.clear();
     this.subAgentCallIdByChildThreadId.clear();
     this.pendingSubAgentNotificationsByThreadId.clear();
@@ -4833,7 +4853,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       }
     }
     this.historyIndexed = true;
-    return { timeline, providerSubagentEvents };
+    return { timeline, providerSubagentEvents, completedReportTurns };
   }
 
   // Turns and rewind route by the thread's earlier turns and sub-agents. A resumed
@@ -5769,13 +5789,19 @@ export class CodexAppServerAgentSession implements AgentSession {
     for (const event of history.providerSubagentEvents) {
       yield event;
     }
-    for (const entry of history.timeline) {
+    for (let index = 0; index < history.timeline.length; index++) {
+      const entry = history.timeline[index];
+      const turnId = entry.providerTurnId;
+      const completedReportTurn = turnId && history.completedReportTurns?.has(turnId);
       yield {
         type: "timeline",
         provider: CODEX_PROVIDER,
         item: entry.item,
         timestamp: entry.timestamp,
+        ...(completedReportTurn ? { turnId } : {}),
       };
+      if (completedReportTurn && history.timeline[index + 1]?.providerTurnId !== turnId)
+        yield { type: "turn_completed", provider: CODEX_PROVIDER, turnId };
     }
   }
 

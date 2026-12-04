@@ -16,7 +16,12 @@ import { MobilePanelsProvider } from "@/mobile-panels/provider";
 import { AdaptiveWorkspaceChrome } from "./adaptive-workspace-chrome";
 import { ExplorerFrame } from "./explorer-sidebar/frame";
 import { WorkspaceDesktopTabsRow } from "./workspace-desktop-tabs-row";
+import { WorkspaceMainTabContext } from "./workspace-tab-menu";
 import type { WorkspaceTabDescriptor } from "./workspace-tabs-types";
+import {
+  buildSubagentReportScopeKey,
+  useSubagentReportsStore,
+} from "@/agent-stream/subagent-reports";
 
 vi.mock("@/constants/layout", async (importOriginal) => {
   const { useWindowDimensions } = await import("react-native");
@@ -102,7 +107,6 @@ it("keeps the desktop rail as Explorer narrows the column and uses compact chrom
                   isCloseHovered: false,
                   isClosingTab: false,
                 }))}
-                topicViewMainAgentId="main-agent"
                 setHoveredCloseTabKey={noop}
                 onNavigateTab={setActive}
                 onCloseTab={noop}
@@ -164,8 +168,7 @@ it("keeps the desktop rail as Explorer narrows the column and uses compact chrom
   expect(desktopHeader.height).toBe(36);
   expect(desktopTabs.height).toBe(36);
   expect(desktopTabs.bottom - desktopHeader.top).toBe(72);
-  const slot = page.getByTestId("workspace-tab-topic-view-slot");
-  await expect.poll(() => slot.element().getBoundingClientRect().width).toBe(144);
+  await expect.element(page.getByTestId("workspace-tab-topic-view-slot")).not.toBeInTheDocument();
   await expect.element(page.getByTestId("topic-stream-mode-trigger")).not.toBeInTheDocument();
   const fileChip = page.getByTestId(
     `workspace-tab-${buildDeterministicWorkspaceTabId(fileTab.target)}`,
@@ -174,11 +177,10 @@ it("keeps the desktop rail as Explorer narrows the column and uses compact chrom
     `workspace-tab-${buildDeterministicWorkspaceTabId(mainTab.target)}`,
   );
   const scroll = page.getByTestId("workspace-tabs-scroll");
-  const width = (locator: typeof slot) => locator.element().getBoundingClientRect().width;
+  const width = (locator: typeof scroll) => locator.element().getBoundingClientRect().width;
   const widths = [width(scroll), width(mainChip), width(fileChip)];
   await act(async () => mainChip.click());
-  await expect.element(page.getByTestId("topic-stream-mode-trigger")).toBeVisible();
-  expect(width(slot)).toBe(144);
+  await expect.element(page.getByTestId("topic-stream-mode-trigger")).not.toBeInTheDocument();
   expect([width(scroll), width(mainChip), width(fileChip)]).toEqual(widths);
   await act(async () => fileChip.click());
   await expect.element(page.getByTestId("topic-stream-mode-trigger")).not.toBeInTheDocument();
@@ -187,7 +189,6 @@ it("keeps the desktop rail as Explorer narrows the column and uses compact chrom
   await toggleExplorer();
   await expect.element(page.getByTestId("workspace-explorer")).toBeVisible();
   await expect.poll(centerWidth).toBeLessThan(500);
-  await expect.poll(() => slot.element().getBoundingClientRect().width).toBeLessThan(144);
   expect(rail.element()).toBe(desktopRail);
   await toggleExplorer();
   await expect.poll(centerWidth).toBe(600);
@@ -326,4 +327,161 @@ it("keeps tabs at least 120px wide, reveals selection, and offers quick close fr
   );
   await expect.element(all).toHaveTextContent("4");
   await expect.element(first).not.toBeInTheDocument();
+});
+
+const TOGGLE_MAIN_TAB_CTX = {
+  mainAgentId: "main-agent",
+  actionsForTab: () => undefined,
+};
+const TOGGLE_HOST_STYLE = { width: 900 } as const;
+
+it("renders the subagent reports collapse/expand toggle immediately left of Main Session tab and handles wide rail collapse vs narrow drawer open", async () => {
+  const queryClient = new QueryClient();
+  await page.viewport(1280, 720);
+  useSubagentReportsStore.getState().resetAll();
+  const scopeKey = buildSubagentReportScopeKey({
+    serverId: "host",
+    workspaceId: "workspace",
+    mainAgentId: "main-agent",
+  });
+  useSubagentReportsStore.getState().publishSummary(scopeKey, {
+    totalCount: 3,
+    warningCount: 2,
+    isWideRailDocked: true,
+    canDockWideRail: true,
+  });
+
+  function ToggleHarness() {
+    const [active, setActive] = useState(mainTab.tabId);
+    const tabs = useMemo(
+      () =>
+        [mainTab, fileTab].map((tab) => ({
+          tab,
+          isActive: tab.tabId === active,
+          isCloseHovered: false,
+          isClosingTab: false,
+        })),
+      [active],
+    );
+    return (
+      <WorkspaceMainTabContext.Provider value={TOGGLE_MAIN_TAB_CTX}>
+        <div style={TOGGLE_HOST_STYLE}>
+          <WorkspaceDesktopTabsRow
+            paneId="main"
+            isFocused
+            focusModeEnabled={false}
+            onExitFocusMode={noop}
+            normalizedServerId="host"
+            normalizedWorkspaceId="workspace"
+            tabs={tabs}
+            setHoveredCloseTabKey={noop}
+            onNavigateTab={setActive}
+            onCloseTab={noop}
+            onCopyResumeCommand={noop}
+            onCopyAgentId={noop}
+            onCopyTerminalId={noop}
+            onCopyFilePath={noop}
+            onReloadAgent={noop}
+            onRenameTab={noop}
+            onCloseTabsToLeft={noop}
+            onCloseTabsToRight={noop}
+            onCloseOtherTabs={noop}
+            onCreateNewTab={noop}
+            onReorderTabs={noop}
+          />
+        </div>
+      </WorkspaceMainTabContext.Provider>
+    );
+  }
+
+  try {
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ToastProvider>
+            <PortalProvider>
+              <KeyboardActionDispatcherProvider>
+                <NewTabLauncherProvider value={launcher}>
+                  <ToggleHarness />
+                </NewTabLauncherProvider>
+              </KeyboardActionDispatcherProvider>
+            </PortalProvider>
+          </ToastProvider>
+        </QueryClientProvider>,
+      ),
+    );
+
+    const toggle = page.getByTestId("workspace-subagent-reports-toggle");
+    const mainChip = page.getByTestId(
+      `workspace-tab-${buildDeterministicWorkspaceTabId(mainTab.target)}`,
+    );
+    const fileChip = page.getByTestId(
+      `workspace-tab-${buildDeterministicWorkspaceTabId(fileTab.target)}`,
+    );
+    await expect.element(toggle).toBeVisible();
+    await expect.element(mainChip).toBeVisible();
+
+    // Button sits strictly to the left of the Main Session tab chip.
+    expect(toggle.element().getBoundingClientRect().right).toBeLessThanOrEqual(
+      mainChip.element().getBoundingClientRect().left,
+    );
+    // Wide expanded default: no collapsed warning dot.
+    await expect
+      .element(page.getByTestId("workspace-subagent-reports-toggle-badge"))
+      .not.toBeInTheDocument();
+
+    // Clicking in wide mode collapses the docked rail and reveals the warning dot.
+    await act(async () => toggle.click());
+    expect(useSubagentReportsStore.getState().scopes[scopeKey]?.railCollapsed).toBe(true);
+    await act(async () => {
+      useSubagentReportsStore.getState().publishSummary(scopeKey, {
+        totalCount: 3,
+        warningCount: 2,
+        isWideRailDocked: false,
+        canDockWideRail: true,
+      });
+    });
+    await expect.element(page.getByTestId("workspace-subagent-reports-toggle-badge")).toBeVisible();
+
+    // Clicking again re-expands the wide docked rail.
+    await act(async () => toggle.click());
+    expect(useSubagentReportsStore.getState().scopes[scopeKey]?.railCollapsed).toBe(false);
+
+    // Narrow mode (`canDockWideRail: false`): starts collapsed with warning dot; clicking opens & closes drawer.
+    await act(async () => {
+      useSubagentReportsStore.getState().publishSummary(scopeKey, {
+        totalCount: 3,
+        warningCount: 2,
+        isWideRailDocked: false,
+        canDockWideRail: false,
+      });
+    });
+    await expect.element(page.getByTestId("workspace-subagent-reports-toggle-badge")).toBeVisible();
+    await act(async () => toggle.click());
+    expect(useSubagentReportsStore.getState().scopes[scopeKey]?.drawerOpen).toBe(true);
+    await expect
+      .element(page.getByTestId("workspace-subagent-reports-toggle-badge"))
+      .not.toBeInTheDocument();
+    await act(async () => toggle.click());
+    expect(useSubagentReportsStore.getState().scopes[scopeKey]?.drawerOpen).toBe(false);
+
+    // Switching away from Main Session hides the toggle; switching back restores it.
+    await act(async () => fileChip.click());
+    await expect.element(toggle).not.toBeInTheDocument();
+    await act(async () => mainChip.click());
+    await expect.element(toggle).toBeVisible();
+
+    // Zero reports hides the toggle cleanly.
+    await act(async () => {
+      useSubagentReportsStore.getState().publishSummary(scopeKey, {
+        totalCount: 0,
+        warningCount: 0,
+        isWideRailDocked: false,
+        canDockWideRail: false,
+      });
+    });
+    await expect.element(toggle).not.toBeInTheDocument();
+  } finally {
+    useSubagentReportsStore.getState().resetAll();
+  }
 });

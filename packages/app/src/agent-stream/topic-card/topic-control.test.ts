@@ -6,15 +6,11 @@ import type {
 } from "@getpaseo/protocol/topic-control";
 import { describe, expect, it, vi } from "vitest";
 import { queueVerifiedTopicInput, type ResolvedTopicRoute } from "./topic-control-actions";
-import { matchesTopicEvidence, selectCurrentConclusion } from "./topic-control-details";
 import {
   matchTopicControl,
   observeTopicControl,
   topicPermissions,
 } from "./topic-control-observation";
-import { stopExactTopicTurn } from "./topic-control-operations";
-import { topicPermissionAction } from "./topic-control-permission";
-import { milestonesForTopicRun } from "./topic-control-progress";
 import { classifyTopicCardReplies, type TopicReplyItem } from "./model";
 
 const scope = { workspaceId: "workspace", mainAgentId: "main" };
@@ -22,7 +18,6 @@ const time = "2026-11-27T02:00:00Z";
 const recipient = { targetServerId: "host", targetAgentId: "shared-specialist" };
 const turnA = { ...recipient, turnId: "turn-A", sessionGeneration: "session-A" };
 const turnB = { ...recipient, turnId: "turn-B", sessionGeneration: "session-B" };
-const evidence = { ...turnA, evidenceId: "evidence-A", evidenceRevision: 4 };
 
 function topic(topicKey: string, turn: TopicControlTurn): TopicControlView {
   return {
@@ -36,39 +31,6 @@ function topic(topicKey: string, turn: TopicControlTurn): TopicControlView {
     acceptance: { state: "not_requested" },
   };
 }
-
-it("uses the newest confirmed revision for the current delegation and full turn identity", () => {
-  const view = topic("A", turnA);
-  const delegation = view.delegations[0]!;
-  const started = {
-    delegationId: delegation.delegationId,
-    turn: turnA,
-    evidenceRef: evidence,
-    observedAt: time,
-    summary: "Started",
-    phase: "started",
-  };
-  const repeated = { ...started, evidenceRef: { ...evidence, evidenceRevision: 7 } };
-  const stale = {
-    ...started,
-    turn: turnB,
-    evidenceRef: { ...turnB, evidenceId: "old", evidenceRevision: 99 },
-  };
-  const misaddressed = { ...started, evidenceRef: { ...stale.evidenceRef, turnId: turnA.turnId } };
-  const prior = {
-    ...started,
-    summary: "Legacy fact",
-    phase: undefined,
-    evidenceRef: { ...evidence, evidenceId: "legacy", evidenceRevision: 5 },
-    observedAt: "2026-11-27T03:00:00Z",
-  };
-  expect(
-    milestonesForTopicRun([stale, prior, started, misaddressed, repeated], delegation).map(
-      ({ event }) => event,
-    ),
-  ).toEqual([repeated, prior]);
-  expect(milestonesForTopicRun([], delegation)).toEqual([]);
-});
 
 it("deduplicates only exact report addresses within their topic across required reports and activity", () => {
   const view = topic("A", turnA);
@@ -341,62 +303,6 @@ describe("topic control isolation", () => {
     expect(release).toHaveBeenCalledOnce();
   });
 
-  it("accepts only same-run summaries and the pinned evidence version", () => {
-    const a = topic("A", turnA);
-    const summary = {
-      resultKind: "report_summary" as const,
-      delegationId: a.delegations[0]!.delegationId,
-      turn: turnA,
-      evidenceRef: evidence,
-      preview: "A report",
-      verificationGaps: ["Native check pending"],
-    };
-    const delegation = { ...a.delegations[0]!, conclusion: summary };
-    expect(selectCurrentConclusion(delegation)).toEqual(summary);
-    expect(selectCurrentConclusion({ ...delegation, turn: turnB })).toBeUndefined();
-    expect(
-      selectCurrentConclusion({
-        ...delegation,
-        conclusion: { ...summary, evidenceRef: { ...evidence, ...turnB } },
-      }),
-    ).toBeUndefined();
-
-    const source = { scope: a.scope, delegationId: delegation.delegationId, ref: evidence };
-    const page = {
-      status: "ok" as const,
-      scope: a.scope,
-      delegationId: delegation.delegationId,
-      evidenceRef: evidence,
-      content: { kind: "body" as const, text: "A only" },
-      nextCursor: null,
-    };
-    expect(matchesTopicEvidence(source, page)).toBe(true);
-    expect(
-      matchesTopicEvidence(source, { ...page, evidenceRef: { ...evidence, evidenceRevision: 5 } }),
-    ).toBe(false);
-    expect(matchesTopicEvidence(source, { ...page, scope: topic("B", turnB).scope })).toBe(false);
-  });
-
-  it("sends only server-offered actions using normalized question answers", () => {
-    expect(
-      topicPermissionAction(permission, {
-        behavior: "allow",
-        updatedInput: { answers: { "q-1": "Yes" }, privateContext: "never sent" },
-      }),
-    ).toEqual(
-      expect.objectContaining({
-        action: expect.objectContaining({ id: "ask-answer" }),
-        answers: [{ questionId: "q-1", value: "Yes" }],
-      }),
-    );
-    expect(
-      topicPermissionAction(permission, { behavior: "allow", selectedActionId: "expired-action" }),
-    ).toBeNull();
-    expect(
-      topicPermissionAction(permission, { behavior: "deny", selectedActionId: "ask-answer" }),
-    ).toBeNull();
-  });
-
   it("queues the verified delegation and refuses a change to the same specialist's other topic", async () => {
     const a = topic("A", turnA);
     const route: ResolvedTopicRoute = {
@@ -442,54 +348,5 @@ describe("topic control isolation", () => {
       routeRevision: "route-A",
       intent: "queue",
     });
-  });
-
-  it("sends stop only after confirmation for the exact still-current turn", async () => {
-    const a = topic("A", turnA);
-    const delegation = { ...a.delegations[0]!, state: "running" as const };
-    const activeA = { ...a, delegations: [delegation] };
-    const client = {
-      stopWorkspaceTopicControl: vi.fn().mockResolvedValue({ result: { status: "accepted" } }),
-    };
-    await expect(
-      stopExactTopicTurn(
-        client,
-        activeA,
-        delegation,
-        turnA,
-        async () => false,
-        () => activeA,
-      ),
-    ).resolves.toBeNull();
-    await expect(
-      stopExactTopicTurn(
-        client,
-        activeA,
-        delegation,
-        turnA,
-        async () => true,
-        () => ({ ...activeA, delegations: [{ ...delegation, turn: turnB }] }),
-      ),
-    ).resolves.toBe("stale");
-    expect(client.stopWorkspaceTopicControl).not.toHaveBeenCalled();
-    await expect(
-      stopExactTopicTurn(
-        client,
-        activeA,
-        delegation,
-        turnA,
-        async () => true,
-        () => activeA,
-      ),
-    ).resolves.toBe("accepted");
-    expect(client.stopWorkspaceTopicControl).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        ...a.scope,
-        delegationId: "delegation-A",
-        expectedTurnId: "turn-A",
-        expectedSessionGeneration: "session-A",
-        confirmed: true,
-      }),
-    );
   });
 });

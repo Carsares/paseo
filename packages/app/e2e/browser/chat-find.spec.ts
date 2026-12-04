@@ -143,13 +143,14 @@ async function expectChatKeyboardScroll(page: Page, key: "PageUp" | "PageDown") 
 }
 
 for (const display of ["hideSuccessful", "zen"] as const) {
-  test(`Find preserves the Main Control history fold in ${display}`, async ({ page }) => {
+  test(`Find scrolls and highlights older Main Control matches in ${display} without a history fold pill`, async ({
+    page,
+  }) => {
     test.setTimeout(90_000);
-    const workspace = await seedWorkspace({ repoPrefix: "chat-find-folded-main-" });
-    const prefix = "Find the folded question";
+    const workspace = await seedWorkspace({ repoPrefix: "chat-find-main-" });
+    const prefix = "Find the earlier Main Control question";
     const firstPrompt = `${prefix} one.`;
     const secondPrompt = `${prefix} two.`;
-    const unrelatedPrompt = "Keep this other old question folded.";
     const reply = "Here is the answer.";
     try {
       const agent = await workspace.client.createAgent({
@@ -159,13 +160,13 @@ for (const display of ["hideSuccessful", "zen"] as const) {
         provider: "mock",
         modeId: "load-test",
         model: "e2e-fast-stream",
-        title: "Main Control with folded questions",
+        title: "Main Control history find",
         initialPrompt: firstPrompt,
         featureValues: { mockAssistantResponse: reply },
       });
       await workspace.client.waitForFinish(agent.id, 15_000);
       const recent = Array.from({ length: 5 }, (_, index) => `Recent question ${index}`);
-      for (const prompt of [secondPrompt, unrelatedPrompt, ...recent]) {
+      for (const prompt of [secondPrompt, ...recent]) {
         await workspace.client.sendAgentMessage(agent.id, prompt);
         await workspace.client.waitForFinish(agent.id, 15_000);
       }
@@ -176,41 +177,23 @@ for (const display of ["hideSuccessful", "zen"] as const) {
       }, display);
       await openAgentRoute(page, { workspaceId: workspace.workspaceId, agentId: agent.id });
       const chat = page.getByTestId("agent-chat-scroll").filter({ visible: true });
-      const fold = chat.getByTestId("main-history-fold");
       const first = chat.getByText(firstPrompt, { exact: true });
       const second = chat.getByText(secondPrompt, { exact: true });
-      const unrelated = chat.getByText(unrelatedPrompt, { exact: true });
       await expect(chat.getByText(recent.at(-1)!, { exact: true })).toBeVisible();
-      await expect(fold).toHaveAccessibleName(/Collapse earlier items/);
-      await fold.click();
-      await expect(fold).toHaveAccessibleName(/earlier items collapsed/);
-      const originalLabel = await fold.textContent();
-      await expect(first).toHaveCount(0);
-      await expect(second).toHaveCount(0);
-      await expect(unrelated).toHaveCount(0);
+      await expect(chat.getByTestId("main-history-fold")).toHaveCount(0);
 
       await searchChat(page, prefix);
       await expect(status(page)).toHaveText("1 of 2");
       await expectHighlight(page, prefix);
       await expect(first).toBeInViewport();
-      await expect(second).toHaveCount(0);
-      await expect(unrelated).toHaveCount(0);
-      await expect(fold).toHaveText(originalLabel!);
+      await expect(chat.getByTestId("main-history-fold")).toHaveCount(0);
 
       await expectNextMatch(page, "2 of 2", prefix);
       await expect(second).toBeInViewport();
-      await expect(first).toHaveCount(0);
-      await expect(unrelated).toHaveCount(0);
-      await expect(fold).toHaveText(originalLabel!);
-      await closeFind(page);
-      await expect(second).toHaveCount(0);
-      await expect(fold).toHaveText(originalLabel!);
+      await expect(chat.getByTestId("main-history-fold")).toHaveCount(0);
 
-      await page.reload();
-      await expect(fold).toHaveText(originalLabel!);
-      await expect(first).toHaveCount(0);
-      await expect(second).toHaveCount(0);
-      await expect(unrelated).toHaveCount(0);
+      await closeFind(page);
+      await expect(chat.getByTestId("main-history-fold")).toHaveCount(0);
     } finally {
       await workspace.cleanup();
     }

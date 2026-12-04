@@ -77,7 +77,6 @@ describe("returnFromSubagentToTopic", () => {
     vi.mocked(navigateToWorkspace).mockClear();
     useSessionStore.setState({ sessions: {} });
     useTopicStreamViewStore.setState({
-      viewModeByAgentKey: {},
       returnTopicAnchorByAgentKey: {},
       pendingScrollTopicByAgentKey: {},
     });
@@ -102,7 +101,6 @@ describe("returnFromSubagentToTopic", () => {
 
     const mainKey = buildTopicAgentKey("source-host", "main");
     const store = useTopicStreamViewStore.getState();
-    expect(store.viewModeByAgentKey[mainKey]).toBe("topics");
     expect(store.pendingScrollTopicByAgentKey[mainKey]).toMatchObject({
       workspaceId: "source-workspace",
       topicKey: "msg:root",
@@ -252,7 +250,6 @@ describe("returnFromSubagentToTopic", () => {
 
     const mainKey = buildTopicAgentKey(serverId, "main");
     const viewState = useTopicStreamViewStore.getState();
-    expect(viewState.viewModeByAgentKey[mainKey]).toBe("topics");
     expect(viewState.pendingScrollTopicByAgentKey[mainKey]).toMatchObject({
       workspaceId: originWorkspaceId,
       tabId: sourceTabA,

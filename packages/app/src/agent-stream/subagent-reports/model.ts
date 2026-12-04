@@ -6,12 +6,17 @@ import { getAgentMessage } from "../agent-interactions";
 import { extractSubagentPreviewText, resolveSourceDisplayTitle } from "../reply-quote";
 
 export type SubagentReportSortMode = "lastActive" | "created";
+export type SubagentReportDirectoryTab = "confirmations" | "conclusions";
 
 export const SUBAGENT_REPORT_PAGE_SIZE = 7;
 export const SUBAGENT_REPORT_KIND_ORDER: readonly AgentReportKind[] = [
   "confirmation",
   "proposal",
   "finding",
+];
+export const SUBAGENT_REPORT_TAB_ORDER: readonly SubagentReportDirectoryTab[] = [
+  "confirmations",
+  "conclusions",
 ];
 
 /**
@@ -107,6 +112,12 @@ export interface SubagentReportEntry {
 
 export interface SubagentReportGroup {
   kind: AgentReportKind;
+  items: SubagentReportEntry[];
+  warningCount: number;
+}
+
+export interface SubagentReportTabSection {
+  tab: SubagentReportDirectoryTab;
   items: SubagentReportEntry[];
   warningCount: number;
 }
@@ -242,6 +253,8 @@ function extractUniqueCanonicalQuoteReportId(
   let singleReportId: string | null = null;
   for (const attachment of attachments ?? []) {
     if (attachment.kind !== "quote") continue;
+    // Plain quotes without a `reportId` may coexist with a single bound report quote.
+    if (attachment.reportId === undefined) continue;
     if (!isCanonicalSubagentReportId(attachment.reportId)) return null;
     if (singleReportId === null) {
       singleReportId = attachment.reportId;
@@ -313,8 +326,9 @@ export function resolveBoundReplyReportId(input: ResolveBoundReplyReportIdInput)
   const inlinedId = readInlinedReportReplyBinding(input.text, input.boundReportId);
   const suppliedId = inlinedId ?? input.boundReportId;
   const quotes = input.attachments?.filter((attachment) => attachment.kind === "quote") ?? [];
+  const hasReportQuote = quotes.some((attachment) => attachment.reportId !== undefined);
   const quoteId = extractUniqueCanonicalQuoteReportId(quotes);
-  if (quotes.length && !quoteId) return null;
+  if (hasReportQuote && !quoteId) return null;
   if (input.burstParts !== undefined) {
     const partReportId = resolveBoundReplyReportIdFromParts(input.burstParts);
     if (!partReportId || (quoteId && quoteId !== partReportId)) return null;
@@ -759,6 +773,33 @@ export function projectSubagentReports(input: ProjectSubagentReportsInput): Suba
   );
 }
 
+export function compareSubagentReports(
+  left: SubagentReportEntry,
+  right: SubagentReportEntry,
+  sortBy: SubagentReportSortMode,
+): number {
+  if (sortBy === "created") {
+    return (
+      right.reportCreatedAtMs - left.reportCreatedAtMs ||
+      right.reportLastActiveAtMs - left.reportLastActiveAtMs ||
+      right.orderIndex - left.orderIndex
+    );
+  }
+  return (
+    right.reportLastActiveAtMs - left.reportLastActiveAtMs ||
+    right.reportCreatedAtMs - left.reportCreatedAtMs ||
+    right.orderIndex - left.orderIndex
+  );
+}
+
+export function mapDirectoryTabToPageKind(tab: SubagentReportDirectoryTab): AgentReportKind {
+  return tab === "confirmations" ? "confirmation" : "finding";
+}
+
+export function mapReportKindToDirectoryTab(kind: AgentReportKind): SubagentReportDirectoryTab {
+  return kind === "confirmation" ? "confirmations" : "conclusions";
+}
+
 /**
  * Groups visible directory entries by fixed kind order (`confirmation -> proposal -> finding`).
  * - Read confirmation reports keep their place in the directory with `hasWarning = false`.
@@ -784,25 +825,61 @@ export function buildSortedReportGroups(
   for (const kind of SUBAGENT_REPORT_KIND_ORDER) {
     const items = buckets[kind];
     if (items.length === 0) continue;
-    items.sort((left, right) => {
-      if (sortBy === "created") {
-        return (
-          right.reportCreatedAtMs - left.reportCreatedAtMs ||
-          right.reportLastActiveAtMs - left.reportLastActiveAtMs ||
-          right.orderIndex - left.orderIndex
-        );
-      }
-      return (
-        right.reportLastActiveAtMs - left.reportLastActiveAtMs ||
-        right.reportCreatedAtMs - left.reportCreatedAtMs ||
-        right.orderIndex - left.orderIndex
-      );
-    });
+    items.sort((left, right) => compareSubagentReports(left, right, sortBy));
     const warningCount =
       kind === "confirmation" ? items.filter((item) => item.hasWarning).length : 0;
     groups.push({ kind, items, warningCount });
   }
   return groups;
+}
+
+/**
+ * Projects the two fixed directory tabs from grouped reports:
+ * - `confirmations`: unresolved `confirmation` reports sorted by `sortBy`.
+ * - `conclusions`: combined `finding` + `proposal` reports sorted together by `sortBy`.
+ */
+export function buildDirectoryTabsFromGroups(
+  groups: readonly SubagentReportGroup[],
+  sortBy: SubagentReportSortMode,
+): Record<SubagentReportDirectoryTab, SubagentReportTabSection> {
+  const confirmations: SubagentReportEntry[] = [];
+  const conclusions: SubagentReportEntry[] = [];
+
+  for (const group of groups) {
+    if (group.kind === "confirmation") {
+      for (const item of group.items) {
+        if (!item.isResolved) confirmations.push(item);
+      }
+      continue;
+    }
+    conclusions.push(...group.items);
+  }
+
+  confirmations.sort((left, right) => compareSubagentReports(left, right, sortBy));
+  conclusions.sort((left, right) => compareSubagentReports(left, right, sortBy));
+
+  return {
+    confirmations: {
+      tab: "confirmations",
+      items: confirmations,
+      warningCount: confirmations.filter((item) => item.hasWarning).length,
+    },
+    conclusions: {
+      tab: "conclusions",
+      items: conclusions,
+      warningCount: 0,
+    },
+  };
+}
+
+export function resolveDefaultDirectoryTab(
+  tabs: Readonly<Record<SubagentReportDirectoryTab, SubagentReportTabSection>>,
+  selectedTab: SubagentReportDirectoryTab | null,
+): SubagentReportDirectoryTab {
+  if (selectedTab !== null) return selectedTab;
+  if (tabs.confirmations.items.length > 0) return "confirmations";
+  if (tabs.conclusions.items.length > 0) return "conclusions";
+  return "confirmations";
 }
 
 export function clampReportGroupPages(
@@ -820,6 +897,36 @@ export function clampReportGroupPages(
     clamped[group.kind] = Math.min(totalPages, Math.max(1, requested));
   }
   return clamped;
+}
+
+/**
+ * Clamps persisted `groupPages` for the two-tab directory where `confirmation` backs the
+ * `confirmations` tab and `finding` backs the combined `conclusions` (`proposal` + `finding`) tab.
+ */
+export function clampDirectoryGroupPages(
+  groups: readonly SubagentReportGroup[],
+  pages: Partial<Record<AgentReportKind, number>>,
+): Record<AgentReportKind, number> {
+  let confirmationCount = 0;
+  let proposalCount = 0;
+  let conclusionCount = 0;
+  for (const group of groups) {
+    if (group.kind === "confirmation") {
+      confirmationCount += group.items.length;
+    } else {
+      conclusionCount += group.items.length;
+      if (group.kind === "proposal") proposalCount += group.items.length;
+    }
+  }
+  const clampCount = (count: number, requested: number | undefined): number => {
+    const totalPages = Math.max(1, Math.ceil(count / SUBAGENT_REPORT_PAGE_SIZE));
+    return Math.min(totalPages, Math.max(1, requested ?? 1));
+  };
+  return {
+    confirmation: clampCount(confirmationCount, pages.confirmation),
+    proposal: clampCount(proposalCount, pages.proposal),
+    finding: clampCount(conclusionCount, pages.finding),
+  };
 }
 
 export function sliceReportGroupPage(

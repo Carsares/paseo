@@ -1,4 +1,3 @@
-import type { SubagentReportEntry } from "@/agent-stream/subagent-reports/model";
 import type { ResolvedTopicRoute } from "@/agent-stream/topic-card/topic-control-actions";
 import type { UserComposerAttachment } from "@/attachments/types";
 import AsyncStorage from "@react-native-async-storage/async-storage";
@@ -12,8 +11,6 @@ import { create } from "zustand";
 import { persist, type StateStorage } from "zustand/middleware";
 import { z } from "zod";
 import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
-
-export type TopicStreamViewMode = "topics" | "timeline";
 
 export interface ReturnTopicAnchor {
   serverId: string;
@@ -109,13 +106,6 @@ export interface PendingTopicScrollTarget {
   highlight?: boolean;
 }
 
-export interface PendingTimelineSubagentReportJump {
-  requestId: number;
-  workspaceId: string;
-  tabId?: string;
-  report: SubagentReportEntry;
-}
-
 export type TopicAttentionTarget =
   | { kind: "reply"; itemId: string }
   | { kind: "permission"; requestKey: string }
@@ -141,8 +131,9 @@ const TOPIC_STREAM_VIEW_STORAGE_KEY = "topic-stream-view";
 const TOPIC_STREAM_VIEW_STORE_VERSION = 1;
 const MAX_PERSISTED_AGENT_KEYS = 200;
 
-const TopicStreamViewPersistedSchema = z.strictObject({
-  viewModeByAgentKey: z.record(z.string(), z.enum(["topics", "timeline"])).optional(),
+// Use z.object (strip unknown keys) so legacy persisted `viewModeByAgentKey` entries
+// from earlier versions are dropped cleanly without discarding remaining user state.
+const TopicStreamViewPersistedSchema = z.object({
   unreadOnlyByAgentKey: z.record(z.string(), z.boolean()).optional(),
   archivedTopicsByScope: z.record(z.string(), z.record(z.string(), z.literal(true))).optional(),
   topicDraftAliasesByScope: z.record(z.string(), z.record(z.string(), z.string())).optional(),
@@ -242,7 +233,6 @@ export interface RefreshActiveDecisionContextUpdate {
 export interface TopicStreamViewState {
   explicitControlRecipientByTopic: Record<string, string>;
   setExplicitControlRecipient: (key: string, delegationId?: string) => void;
-  viewModeByAgentKey: Record<string, TopicStreamViewMode>;
   unreadOnlyByAgentKey: Record<string, boolean>;
   archivedTopicsByScope: Record<string, Record<string, true>>;
   topicDraftAliasesByScope: Record<string, Record<string, string>>;
@@ -257,10 +247,8 @@ export interface TopicStreamViewState {
   returnTopicAnchorByAgentKey: Record<string, ReturnTopicAnchor>;
   activeReplyTopicByAgentKey: Record<string, ActiveTopicReplyTarget | null>;
   pendingScrollTopicByAgentKey: Record<string, PendingTopicScrollTarget | null>;
-  pendingTimelineReportJumpByAgentKey: Record<string, PendingTimelineSubagentReportJump | null>;
   todoEditorRequest: TodoEditorRequest | null;
 
-  setViewMode: (agentKey: string, mode: TopicStreamViewMode) => void;
   setUnreadOnly: (agentKey: string, unreadOnly: boolean) => void;
   toggleUnreadOnly: (agentKey: string) => void;
   setTopicArchived: (scopeKey: string, topicKeys: readonly string[], archived: boolean) => void;
@@ -334,11 +322,6 @@ export interface TopicStreamViewState {
     >,
   ) => number;
   acknowledgeScrollToTopic: (agentKey: string, requestId: number) => void;
-  requestTimelineReportJump: (
-    agentKey: string,
-    target: Omit<PendingTimelineSubagentReportJump, "requestId">,
-  ) => number;
-  acknowledgeTimelineReportJump: (agentKey: string, requestId: number) => void;
   openTodoEditor: (request: TodoEditorRequest) => void;
   closeTodoEditor: () => void;
 }
@@ -504,7 +487,6 @@ export function createTopicStreamViewStore(backingStorage: StateStorage = AsyncS
             else delete next[key];
             return { explicitControlRecipientByTopic: next };
           }),
-        viewModeByAgentKey: {},
         unreadOnlyByAgentKey: {},
         archivedTopicsByScope: {},
         topicDraftAliasesByScope: {},
@@ -518,7 +500,6 @@ export function createTopicStreamViewStore(backingStorage: StateStorage = AsyncS
         returnTopicAnchorByAgentKey: {},
         activeReplyTopicByAgentKey: {},
         pendingScrollTopicByAgentKey: {},
-        pendingTimelineReportJumpByAgentKey: {},
         todoEditorRequest: null,
 
         // This state survives card and view remounts and stays out of persisted preferences.
@@ -528,17 +509,6 @@ export function createTopicStreamViewStore(backingStorage: StateStorage = AsyncS
             if (intent) next[key] = intent;
             else delete next[key];
             return { durableDecisionIntents: next };
-          }),
-
-        setViewMode: (agentKey, mode) =>
-          set((state) => {
-            if (state.viewModeByAgentKey[agentKey] === mode) return state;
-            return {
-              viewModeByAgentKey: boundRecord({
-                ...state.viewModeByAgentKey,
-                [agentKey]: mode,
-              }),
-            };
           }),
 
         setUnreadOnly: (agentKey, unreadOnly) =>
@@ -875,32 +845,6 @@ export function createTopicStreamViewStore(backingStorage: StateStorage = AsyncS
             };
           }),
 
-        requestTimelineReportJump: (agentKey, target) => {
-          const requestId = nextScrollRequestId++;
-          set((state) => ({
-            pendingTimelineReportJumpByAgentKey: {
-              ...state.pendingTimelineReportJumpByAgentKey,
-              [agentKey]: {
-                ...target,
-                requestId,
-              },
-            },
-          }));
-          return requestId;
-        },
-
-        acknowledgeTimelineReportJump: (agentKey, requestId) =>
-          set((state) => {
-            const current = state.pendingTimelineReportJumpByAgentKey[agentKey];
-            if (!current || current.requestId !== requestId) return state;
-            return {
-              pendingTimelineReportJumpByAgentKey: {
-                ...state.pendingTimelineReportJumpByAgentKey,
-                [agentKey]: null,
-              },
-            };
-          }),
-
         openTodoEditor: (request) => set({ todoEditorRequest: request }),
         closeTodoEditor: () => set({ todoEditorRequest: null }),
       }),
@@ -912,7 +856,6 @@ export function createTopicStreamViewStore(backingStorage: StateStorage = AsyncS
           TopicStreamViewPersistedSchema,
         ),
         partialize: (state) => ({
-          viewModeByAgentKey: state.viewModeByAgentKey,
           unreadOnlyByAgentKey: state.unreadOnlyByAgentKey,
           archivedTopicsByScope: state.archivedTopicsByScope,
           topicDraftAliasesByScope: state.topicDraftAliasesByScope,

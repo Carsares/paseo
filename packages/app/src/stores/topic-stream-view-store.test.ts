@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { buildTopicAgentKey, createTopicStreamViewStore } from "./topic-stream-view-store";
 
-it("restores local archive choices and the saved view when the store is recreated", async () => {
+it("restores local archive choices and ignores legacy persisted viewModeByAgentKey", async () => {
   const values = new Map<string, string>();
   const storage = {
     getItem: (key: string) => values.get(key) ?? null,
@@ -11,16 +11,24 @@ it("restores local archive choices and the saved view when the store is recreate
   const scope = JSON.stringify(["host", "workspace-a", "main-a"]);
   const otherScope = JSON.stringify(["host", "workspace-b", "main-b"]);
   const agentKey = buildTopicAgentKey("host", "main-a");
-  const original = createTopicStreamViewStore(storage);
-  await original.persist.rehydrate();
-  original.getState().setViewMode(agentKey, "topics");
-  original.getState().setArchivedOnly(scope, true);
-  original.getState().setTopicArchived(scope, ["msg:a", "msg:b"], true);
-  original.getState().setTopicArchived(otherScope, ["msg:a"], true);
+  values.set(
+    "topic-stream-view",
+    JSON.stringify({
+      state: {
+        viewModeByAgentKey: { [agentKey]: "topics" },
+        archivedOnlyByScope: { [scope]: true },
+        archivedTopicsByScope: {
+          [scope]: { "msg:a": true, "msg:b": true },
+          [otherScope]: { "msg:a": true },
+        },
+      },
+      version: 1,
+    }),
+  );
 
   const reopened = createTopicStreamViewStore(storage);
   await reopened.persist.rehydrate();
-  expect(reopened.getState().viewModeByAgentKey[agentKey]).toBe("topics");
+  expect("viewModeByAgentKey" in reopened.getState()).toBe(false);
   expect(reopened.getState().archivedOnlyByScope).toEqual({ [scope]: true });
   expect(reopened.getState().archivedTopicsByScope[scope]).toEqual({
     "msg:a": true,
@@ -28,6 +36,9 @@ it("restores local archive choices and the saved view when the store is recreate
   });
 
   reopened.getState().setTopicArchived(scope, ["msg:a"], false);
+  const persisted = JSON.parse(values.get("topic-stream-view") ?? "{}");
+  expect(persisted.state?.viewModeByAgentKey).toBeUndefined();
+
   const restored = createTopicStreamViewStore(storage);
   await restored.persist.rehydrate();
   expect(restored.getState().archivedTopicsByScope).toEqual({

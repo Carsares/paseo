@@ -3232,6 +3232,67 @@ describe("processTimelineResponse", () => {
     expect(result.older).toBe("unchanged");
   });
 
+  it("discards mergeWindow responses when the epoch differs from the loaded cursor", () => {
+    const currentTail: StreamItem[] = [
+      {
+        kind: "user_message",
+        id: "current-epoch-1",
+        text: "current-epoch-1",
+        timestamp: new Date(3200),
+        timelineCursor: { epoch: "epoch-1", seq: 200 },
+      },
+    ];
+    const existingCursor: TimelineCursor = {
+      epoch: "epoch-1",
+      startSeq: 200,
+      endSeq: 240,
+    };
+
+    const result = processTimelineResponse({
+      ...baseTimelineInput,
+      currentTail,
+      currentCursor: existingCursor,
+      payload: {
+        ...baseTimelineInput.payload,
+        direction: "before",
+        mergeWindow: true,
+        epoch: "epoch-2",
+        startCursor: { seq: 10 },
+        endCursor: { seq: 20 },
+        entries: [makeTimelineEntry(15, "cross-epoch entry", "assistant_message")],
+      },
+    });
+
+    expect(result.commit).toBe("discard");
+    expect(result.tail).toBe(currentTail);
+    expect(result.cursor).toBe(existingCursor);
+    expect(result.cursorChanged).toBe(false);
+    expect(result.older).toBe("unchanged");
+  });
+
+  it("discards mergeWindow responses when no current cursor is loaded", () => {
+    const currentTail: StreamItem[] = [];
+    const result = processTimelineResponse({
+      ...baseTimelineInput,
+      currentTail,
+      currentCursor: undefined,
+      payload: {
+        ...baseTimelineInput.payload,
+        direction: "before",
+        mergeWindow: true,
+        epoch: "epoch-2",
+        startCursor: { seq: 10 },
+        endCursor: { seq: 20 },
+        entries: [makeTimelineEntry(15, "orphaned merge entry", "assistant_message")],
+      },
+    });
+
+    expect(result.commit).toBe("discard");
+    expect(result.tail).toBe(currentTail);
+    expect(result.cursor).toBeUndefined();
+    expect(result.cursorChanged).toBe(false);
+  });
+
   it("does not reconcile an active submitted user message from a before-page response", () => {
     const submitted = makeSubmittedUserMessage("active prompt", "submitted-active");
     const existingCursor: TimelineCursor = {

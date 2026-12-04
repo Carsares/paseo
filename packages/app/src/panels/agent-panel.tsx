@@ -25,7 +25,7 @@ import {
   type ResolvedTopicRoute,
 } from "@/agent-stream/topic-card/topic-control-actions";
 import { buildTopicControlSelectionKey } from "@/stores/topic-stream-view-store";
-import type { QueuedTopicReply } from "@/composer/actions";
+import { upsertBoundSubagentReportQuote, type QueuedTopicReply } from "@/composer/actions";
 import { getHostRuntimeStore, isHostRuntimeConnected } from "@/runtime/host-runtime";
 import { Button } from "@/components/ui/button";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
@@ -34,21 +34,15 @@ import { getParentAddressFromLabels, isMainControlAgent } from "@getpaseo/protoc
 import type { TFunction } from "i18next";
 import { SquarePen } from "lucide-react-native";
 import { AgentLimitRecovery } from "./agent-limit-recovery";
-import {
-  compactTopicReplyDraftKey,
-  TopicControlTransportNotice,
-  TopicStreamList,
-} from "@/agent-stream/topic-card/topic-stream-list";
-import { useTopicStreamMode } from "@/agent-stream/topic-card/topic-stream-mode-control";
-import { TOPIC_NAVIGATION_HEIGHT } from "@/agent-stream/topic-card/topic-overview";
+import { TopicControlTransportNotice } from "@/agent-stream/topic-card/topic-control-surface";
 import { AdaptiveModalSheet } from "@/components/adaptive-modal-sheet";
-import { openSubagentFromTopic } from "@/subagents/open-from-topic";
 import {
   buildTopicAgentKey,
   type ActiveTopicReplyTarget,
   useTopicStreamViewStore,
 } from "@/stores/topic-stream-view-store";
 import {
+  compactTopicReplyDraftKey,
   deliverQueuedTopicReply,
   finishTopicSubmission,
   isTopicComposerDraftSubmitting,
@@ -1823,11 +1817,9 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       hasCachedHistory,
       showHistorySyncError,
     });
-  const useTopicCards = useTopicStreamMode(serverId, agentId) === "topics" && isMainControlStream;
   const topicControl = useMainTopicControl(serverId, workspaceId, agentId, {
     workspaceHasTopic,
     isMainControlStream,
-    useTopicCards,
   });
   const { reminderTrackClearance, streamTailClearance, streamControlClearance } =
     resolveAgentTrackClearances(
@@ -1835,11 +1827,8 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       hasActiveComposer,
       hasAgentTracks,
       reminders.items.length > 0,
-      useTopicCards,
     );
-  const handleFocusCompactComposer = useCallback(() => {
-    composerEditingSession.focus();
-  }, [composerEditingSession]);
+  const [composerFocusRequestId, setComposerFocusRequestId] = useState(0);
   const agentComposerSection = showsComposer ? (
     <RenderProfile id={`AgentComposerSection:${agentId}`}>
       <AgentLimitRecovery serverId={serverId} workspaceId={workspaceId} agentId={agentId} />
@@ -1853,6 +1842,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
         cwd={cwd}
         isSubmitLoading={false}
         agentInputDraft={agentInputDraft}
+        composerFocusRequestId={composerFocusRequestId}
         editingSession={composerEditingSession}
         workspaceHasTopic={workspaceHasTopic}
         onAttentionInputFocus={onAttentionInputFocus}
@@ -1927,7 +1917,10 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       }
       drafts.updateDraftInput({
         draftKey,
-        update: (current) => ({ ...current, attachments: [...current.attachments, quote] }),
+        update: (current) => ({
+          ...current,
+          attachments: upsertBoundSubagentReportQuote(current.attachments, quote),
+        }),
       });
       if (ordinary) {
         useTopicStreamViewStore
@@ -1969,12 +1962,18 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       }
       useDraftStore.getState().updateDraftInput({
         draftKey,
-        update: (current) => ({ ...current, attachments: [...current.attachments, quote] }),
+        update: (current) => ({
+          ...current,
+          attachments: upsertBoundSubagentReportQuote(current.attachments, quote),
+        }),
       });
       if (ordinary) {
         useTopicStreamViewStore
           .getState()
           .setActiveReplyTopic(buildTopicAgentKey(serverId, agentId), null);
+        if (quote.reportId) {
+          setComposerFocusRequestId((value) => value + 1);
+        }
       }
     },
   );
@@ -1994,10 +1993,9 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       <RenderProfile id={`AgentStreamSection:${agentId}`}>
         <AgentStreamSection
           isSubagent={isSubagent}
-          useTopicCards={useTopicCards}
           workspaceHasTopic={workspaceHasTopic}
           topicControl={topicControl}
-          canOpenTimelineTopic={isMainControlStream}
+          isMainControl={isMainControlStream}
           hideSubagentReportsInStream={isMainControlStream}
           expandConclusionsByDefault={isMainControlStream}
           isPaneFocused={isPaneFocused}
@@ -2018,7 +2016,6 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
           timelineQuoteTarget={timelineQuoteTarget}
           canSubmitSelection={canSubmitComposer}
           onOpenWorkspaceFile={onOpenWorkspaceFile}
-          onFocusCompactComposer={handleFocusCompactComposer}
         />
       </RenderProfile>
       <AgentDurableItems
@@ -2034,7 +2031,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
           parentAgentId={parentAgentId}
           showParent={showsComposer}
           paneFocused={isPaneFocused}
-          reserveSpace={useTopicCards}
+          reserveSpace={false}
           activeSubagentsOnly={isMainControlStream}
           hasAgentComposer={hasAgentComposer}
           editableMainControl={hasAgentComposer && paneHost === "main" && mainAgentId === agentId}
@@ -2071,19 +2068,14 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
         </View>
       ) : null}
 
-      <AgentPanelStatus
-        topicView={useTopicCards}
-        sync={timelineSync}
-        toast={toast}
-        onDismiss={dismiss}
-      />
+      <TimelineSyncStatus sync={timelineSync} toast={toast} onDismiss={dismiss} />
     </>
   );
 
   const dock = (
     <ChatSurface
       serverId={serverId}
-      allowOutline={!useTopicCards || !workspaceId}
+      allowOutline
       disabled={isArchivingCurrentAgent}
       fullscreen={isComposerFullscreen}
     >
@@ -2132,18 +2124,6 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
     children: content,
   });
 });
-
-function AgentPanelStatus({
-  topicView,
-  ...status
-}: React.ComponentProps<typeof TimelineSyncStatus> & { topicView: boolean }) {
-  if (!topicView) return <TimelineSyncStatus {...status} />;
-  return (
-    <View pointerEvents="box-none" style={styles.topicStatusOverlay}>
-      <TimelineSyncStatus {...status} />
-    </View>
-  );
-}
 
 function AgentPendingRewindFiles({
   agent,
@@ -2308,11 +2288,7 @@ function resolveAgentTrackClearances(
   hasActiveComposer: boolean,
   hasAgentTracks: boolean,
   hasReminders: boolean,
-  tracksInFlow: boolean,
 ) {
-  if (tracksInFlow) {
-    return { reminderTrackClearance: 0, streamControlClearance: 0, streamTailClearance: 0 };
-  }
   // The floating track bar reserves a stable lane even when its pills come and go. The
   // reminders take over that lane when visible, leaving only the transcript's trailing gap.
   const trackControlClearance = hasActiveComposer
@@ -2537,13 +2513,11 @@ function useMainTopicControl(
   {
     workspaceHasTopic,
     isMainControlStream,
-    useTopicCards,
-  }: { workspaceHasTopic: boolean; isMainControlStream: boolean; useTopicCards: boolean },
+  }: { workspaceHasTopic: boolean; isMainControlStream: boolean },
 ) {
   const client = useHostRuntimeClient(serverId);
   const supported = useHostFeature(serverId, "workspaceTopicControlV1");
-  const supportsAutopilot = useHostFeature(serverId, "mainControlAutopilot");
-  const enabled = workspaceHasTopic && isMainControlStream && (useTopicCards || supportsAutopilot);
+  const enabled = workspaceHasTopic && isMainControlStream;
   const active = useRetainedPanelActive();
   const appVisible = useAppVisible();
   return useTopicControlObservation(
@@ -2616,10 +2590,9 @@ function useTimelineSubagentSources(
 
 const AgentStreamSection = memo(function AgentStreamSection({
   isSubagent,
-  useTopicCards = false,
   workspaceHasTopic,
   topicControl,
-  canOpenTimelineTopic = false,
+  isMainControl = false,
   hideSubagentReportsInStream = false,
   expandConclusionsByDefault,
   isPaneFocused = true,
@@ -2640,13 +2613,11 @@ const AgentStreamSection = memo(function AgentStreamSection({
   timelineQuoteTarget,
   canSubmitSelection,
   onOpenWorkspaceFile,
-  onFocusCompactComposer,
 }: {
   isSubagent: boolean;
-  useTopicCards?: boolean;
   workspaceHasTopic: boolean;
   topicControl: ReturnType<typeof useTopicControlObservation>;
-  canOpenTimelineTopic?: boolean;
+  isMainControl?: boolean;
   hideSubagentReportsInStream?: boolean;
   expandConclusionsByDefault?: boolean;
   isPaneFocused?: boolean;
@@ -2667,32 +2638,13 @@ const AgentStreamSection = memo(function AgentStreamSection({
   timelineQuoteTarget?: ComposerQuoteTarget;
   canSubmitSelection?: (agentId: string, workspaceId: string) => boolean;
   onOpenWorkspaceFile?: (request: WorkspaceFileOpenRequest) => void;
-  onFocusCompactComposer?: () => void;
 }) {
-  const { tabId } = usePaneContext();
   const timelineSources = useTimelineSubagentSources(
     serverId,
     workspaceId,
-    canOpenTimelineTopic && !useTopicCards ? (agent?.id ?? null) : null,
-  );
-  const handleOpenOriginalPermission = useCallback(
-    (target: UnlocatedPermission, watch: WatchUnlocatedPermission) => {
-      if (!workspaceId || !selectOriginalPermission(serverId, target, watch)) return;
-      openSubagentFromTopic({
-        serverId,
-        workspaceId,
-        targetServerId: target.targetServerId,
-        targetAgentId: target.targetAgentId,
-        parentTabId: tabId,
-        location: "side",
-      });
-    },
-    [serverId, tabId, workspaceId],
+    isMainControl ? (agent?.id ?? null) : null,
   );
   const streamItemsRaw = useAgentStreamTail(serverId, agentId);
-  const streamHeadRaw = useSessionStore((state) =>
-    useTopicCards && agentId ? state.sessions[serverId]?.agentStreamHead.get(agentId) : undefined,
-  );
   const pendingMessageSubmissions = useSessionStore(
     useShallow((state) =>
       agentId
@@ -2708,9 +2660,6 @@ const AgentStreamSection = memo(function AgentStreamSection({
     ),
   );
   const streamItems = streamItemsRaw ?? EMPTY_STREAM_ITEMS;
-  const permissionClient = useSessionStore((state) =>
-    useTopicCards ? (state.sessions[serverId]?.client ?? null) : null,
-  );
   const pendingPermissionList = useStoreWithEqualityFn(
     useSessionStore,
     (state) => {
@@ -2737,20 +2686,13 @@ const AgentStreamSection = memo(function AgentStreamSection({
     }
     return new Map(pendingPermissionList.map((permission) => [permission.key, permission]));
   }, [pendingPermissionList]);
-  const renderOriginalPermissions = useCallback(
-    (permissions: readonly PendingPermission[]) =>
-      renderPendingPermissionsNode({ pendingPermissions: permissions, client: permissionClient }),
-    [permissionClient],
-  );
   // A draft's timeline exists only while its first prompt creates the agent. The created agent's
   // timeline then replaces this input in the same mounted view.
   const draftTimeline = useDraftTimeline({ serverId, draft });
   const subagentReportsConfig = useMemo(
     () =>
-      canOpenTimelineTopic && workspaceId
-        ? { workspaceId, workspaceHasTopic, isPaneFocused }
-        : undefined,
-    [canOpenTimelineTopic, isPaneFocused, workspaceHasTopic, workspaceId],
+      isMainControl && workspaceId ? { workspaceId, workspaceHasTopic, isPaneFocused } : undefined,
+    [isMainControl, isPaneFocused, workspaceHasTopic, workspaceId],
   );
 
   if (draftTimeline) {
@@ -2773,31 +2715,6 @@ const AgentStreamSection = memo(function AgentStreamSection({
   }
   if (!agent) {
     return null;
-  }
-  if (useTopicCards && workspaceId) {
-    return (
-      <ComposerQuoteProvider target={quoteTarget}>
-        <TopicStreamList
-          serverId={serverId}
-          workspaceId={workspaceId}
-          workspaceHasTopic={workspaceHasTopic}
-          topicControl={topicControl}
-          mainAgentId={agent.id}
-          streamItems={streamItems}
-          streamHead={streamHeadRaw ?? EMPTY_STREAM_ITEMS}
-          pendingPermissions={pendingPermissionList}
-          renderOriginalPermissions={renderOriginalPermissions}
-          onOpenOriginalPermission={handleOpenOriginalPermission}
-          isTurnActive={turnPresentation.isActive}
-          isPaneFocused={isPaneFocused}
-          hideSubagentReportsInStream={hideSubagentReportsInStream}
-          expandConclusionsByDefault={expandConclusionsByDefault}
-          bottomClearance={bottomOverlayTailClearance}
-          onFocusCompactComposer={onFocusCompactComposer}
-          onErrorToast={toast.error}
-        />
-      </ComposerQuoteProvider>
-    );
   }
   return (
     <ComposerQuoteProvider target={quoteTarget}>
@@ -2822,7 +2739,7 @@ const AgentStreamSection = memo(function AgentStreamSection({
           showAgentInteractions={isSubagent ? true : undefined}
           hideSubagentReportsInStream={hideSubagentReportsInStream}
           expandConclusionsByDefault={expandConclusionsByDefault}
-          canOpenTimelineTopic={canOpenTimelineTopic}
+          isMainControl={isMainControl}
           timelineSubagentAnchors={timelineSources.anchors}
           timelineSubagentTasks={timelineSources.tasks}
           subagentReportsConfig={subagentReportsConfig}
@@ -2882,6 +2799,7 @@ const AgentComposerSection = memo(function AgentComposerSection({
   cwd,
   isSubmitLoading,
   agentInputDraft,
+  composerFocusRequestId,
   editingSession,
   workspaceHasTopic,
   onAttentionInputFocus,
@@ -2899,6 +2817,7 @@ const AgentComposerSection = memo(function AgentComposerSection({
   cwd: string;
   isSubmitLoading: boolean;
   agentInputDraft: AgentInputDraft;
+  composerFocusRequestId: number;
   editingSession: ComposerEditingSession;
   workspaceHasTopic: boolean;
   onAttentionInputFocus: () => void;
@@ -2926,6 +2845,7 @@ const AgentComposerSection = memo(function AgentComposerSection({
       cwd={cwd}
       isSubmitLoading={isSubmitLoading}
       agentInputDraft={agentInputDraft}
+      composerFocusRequestId={composerFocusRequestId}
       editingSession={editingSession}
       workspaceHasTopic={workspaceHasTopic}
       onAttentionInputFocus={onAttentionInputFocus}
@@ -2945,6 +2865,7 @@ function ActiveAgentComposer({
   cwd,
   isSubmitLoading,
   agentInputDraft,
+  composerFocusRequestId,
   editingSession,
   workspaceHasTopic,
   onAttentionInputFocus,
@@ -2960,6 +2881,7 @@ function ActiveAgentComposer({
   cwd: string;
   isSubmitLoading: boolean;
   agentInputDraft: AgentInputDraft;
+  composerFocusRequestId: number;
   editingSession: ComposerEditingSession;
   workspaceHasTopic: boolean;
   onAttentionInputFocus: () => void;
@@ -3140,7 +3062,7 @@ function ActiveAgentComposer({
         clearDraft={agentInputDraft.clear}
         editingSession={editingSession}
         autoFocus
-        autoFocusKey={String(agentInputDraft.attachmentFocusRequestId)}
+        autoFocusKey={`${agentInputDraft.attachmentFocusRequestId}:${composerFocusRequestId}`}
         isSubmitLoading={
           isSubmitLoading || Boolean(topicDraftKey && submittingTopicDraftKey === topicDraftKey)
         }
@@ -4357,13 +4279,6 @@ const styles = StyleSheet.create((theme) => ({
     minWidth: 0,
     overflow: "hidden",
     ...(isWeb ? { userSelect: "none" as const } : {}),
-  },
-  topicStatusOverlay: {
-    position: "absolute",
-    top: TOPIC_NAVIGATION_HEIGHT,
-    right: 0,
-    bottom: 0,
-    left: 0,
   },
   timelineSyncCalloutRail: {
     width: "100%",

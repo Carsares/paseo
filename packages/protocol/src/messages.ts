@@ -2509,6 +2509,16 @@ export const AgentTimelineSearchRequestMessageSchema = z.object({
   includeAgentSourceBodies: z.boolean().optional(),
 });
 
+export const AgentTimelineLocateRequestMessageSchema = z.object({
+  type: z.literal("agent.timeline.locate.request"),
+  agentId: z.string().min(1),
+  requestId: z.string(),
+  reportId: z.string().min(1).optional(),
+  messageId: z.string().min(1).optional(),
+  reportCorrelationId: z.string().min(1).optional(),
+  rootMessageId: z.string().min(1).optional(),
+});
+
 export const AgentTimelineListPromptsRequestMessageSchema = z.object({
   type: z.literal("agent.timeline.list_prompts.request"),
   agentId: z.string(),
@@ -5550,6 +5560,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   RestartServerRequestMessageSchema,
   DaemonUpdateRequestMessageSchema,
   FetchAgentTimelineRequestMessageSchema,
+  AgentTimelineLocateRequestMessageSchema,
   AgentTimelineSearchRequestMessageSchema,
   AgentTimelineListPromptsRequestMessageSchema,
   ProviderSubagentListRequestMessageSchema,
@@ -6130,6 +6141,7 @@ export const ServerInfoStatusPayloadSchema = z
         // COMPAT(projectedSubagentTimeline): added after v0.8.0, remove gates after 2027-03-14; retain wire field.
         projectedSubagentTimeline: z.boolean().optional(),
         wholeTurnTimeline: z.boolean().optional(),
+        agentTimelineLocate: z.boolean().optional(),
         // COMPAT(providerSubagentNesting): added in v0.7, remove gate after 2027-03-04.
         providerSubagentNesting: z.boolean().optional(),
         // COMPAT(workspacePinning): added in v0.1.107, remove gate after 2027-01-12.
@@ -7227,6 +7239,23 @@ export const AgentTimelineSearchResponseMessageSchema = z.object({
     ),
     nextCursor: z.number().int().nonnegative().nullable(),
     error: z.string().nullable(),
+  }),
+});
+
+export const AgentTimelineLocateResponseMessageSchema = z.object({
+  type: z.literal("agent.timeline.locate.response"),
+  payload: z.object({
+    requestId: z.string(),
+    agentId: z.string(),
+    epoch: z.string().optional(),
+    anchor: z
+      .object({
+        kind: z.enum(["assistant_reply", "user_question"]),
+        seq: z.number().int().positive(),
+        messageId: z.string().min(1).optional(),
+      })
+      .optional(),
+    error: z.string().nullable().optional(),
   }),
 });
 
@@ -10377,6 +10406,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   ArchiveWorkspaceResponseMessageSchema,
   FetchAgentResponseMessageSchema,
   FetchAgentTimelineResponseMessageSchema,
+  AgentTimelineLocateResponseMessageSchema,
   AgentTimelineReplacementMessageSchema,
   AgentTimelineSearchResponseMessageSchema,
   AgentTimelineListPromptsResponseMessageSchema,

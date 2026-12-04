@@ -10,7 +10,12 @@ import {
 } from "zustand/middleware";
 import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
 import type { HighlightedSubagentReportTarget } from "./context";
-import { isCanonicalSubagentReportId, type SubagentReportSortMode } from "./model";
+import {
+  isCanonicalSubagentReportId,
+  mapReportKindToDirectoryTab,
+  type SubagentReportDirectoryTab,
+  type SubagentReportSortMode,
+} from "./model";
 
 const SUBAGENT_REPORTS_STORAGE_KEY = "subagent-reports-resolution";
 const SUBAGENT_REPORTS_STORE_VERSION = 1;
@@ -61,22 +66,36 @@ interface FlushWaiter {
 
 export interface SubagentReportScopeState {
   sortBy: SubagentReportSortMode;
+  activeTab: SubagentReportDirectoryTab | null;
   groupPages: Record<AgentReportKind, number>;
+  tabScrollOffsets: Record<SubagentReportDirectoryTab, number>;
   collapsedGroups: Record<AgentReportKind, boolean>;
   activeReportId: string | null;
   drawerOpen: boolean;
+  /** User-toggled manual collapse for the wide-screen persistent left rail (default expanded). */
+  railCollapsed: boolean;
 }
 
 export interface SubagentReportScopeSummary {
   totalCount: number;
   warningCount: number;
   isWideRailDocked: boolean;
+  /** True when the host pane has enough width to dock the persistent left rail on wide desktop. */
+  canDockWideRail?: boolean;
 }
 
 export const DEFAULT_SUBAGENT_REPORT_PAGES: Record<AgentReportKind, number> = {
   confirmation: 1,
   proposal: 1,
   finding: 1,
+};
+
+export const DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS: Record<
+  SubagentReportDirectoryTab,
+  number
+> = {
+  confirmations: 0,
+  conclusions: 0,
 };
 
 export const DEFAULT_SUBAGENT_REPORT_COLLAPSED: Record<AgentReportKind, boolean> = {
@@ -87,10 +106,13 @@ export const DEFAULT_SUBAGENT_REPORT_COLLAPSED: Record<AgentReportKind, boolean>
 
 export const DEFAULT_SUBAGENT_REPORT_SCOPE_STATE: SubagentReportScopeState = {
   sortBy: "lastActive",
+  activeTab: null,
   groupPages: DEFAULT_SUBAGENT_REPORT_PAGES,
+  tabScrollOffsets: DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS,
   collapsedGroups: DEFAULT_SUBAGENT_REPORT_COLLAPSED,
   activeReportId: null,
   drawerOpen: false,
+  railCollapsed: false,
 };
 
 export interface SubagentReportResolutionScope {
@@ -159,6 +181,8 @@ export interface SubagentReportsStoreState {
   /** Pending post-landing highlight target for cross-mode (Timeline -> Topics) or async Topic jumps. */
   pendingHighlightByScope: Record<string, HighlightedSubagentReportTarget | null>;
   setSortBy: (scopeKey: string, sortBy: SubagentReportSortMode) => void;
+  setActiveTab: (scopeKey: string, tab: SubagentReportDirectoryTab) => void;
+  setTabScrollOffset: (scopeKey: string, tab: SubagentReportDirectoryTab, offset: number) => void;
   setGroupPage: (scopeKey: string, kind: AgentReportKind, page: number) => void;
   syncClampedPages: (scopeKey: string, clamped: Record<AgentReportKind, number>) => void;
   toggleGroupCollapsed: (scopeKey: string, kind: AgentReportKind) => void;
@@ -171,6 +195,8 @@ export interface SubagentReportsStoreState {
   ) => void;
   setDrawerOpen: (scopeKey: string, open: boolean) => void;
   toggleDrawer: (scopeKey: string) => void;
+  setRailCollapsed: (scopeKey: string, collapsed: boolean) => void;
+  toggleDirectoryVisibility: (scopeKey: string) => void;
   markReportRead: (scopeKey: string, reportId: string) => void;
   /** Records a single exact canonical reportId as resolved for `scopeKey` (idempotent). */
   markReportResolvedByReply: (scopeKey: string, reportId: string) => boolean;
@@ -670,7 +696,9 @@ export function createSubagentReportsStore(backingStorage: StateStorage = AsyncS
                 current.sortBy === sortBy &&
                 current.groupPages.confirmation === 1 &&
                 current.groupPages.proposal === 1 &&
-                current.groupPages.finding === 1
+                current.groupPages.finding === 1 &&
+                current.tabScrollOffsets.confirmations === 0 &&
+                current.tabScrollOffsets.conclusions === 0
               ) {
                 return state;
               }
@@ -681,6 +709,41 @@ export function createSubagentReportsStore(backingStorage: StateStorage = AsyncS
                     ...current,
                     sortBy,
                     groupPages: { ...DEFAULT_SUBAGENT_REPORT_PAGES },
+                    tabScrollOffsets: { ...DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS },
+                  },
+                },
+              };
+            }),
+
+          setActiveTab: (scopeKey, tab) =>
+            set((state) => {
+              const current = getScope(state.scopes, scopeKey);
+              if (current.activeTab === tab) return state;
+              return {
+                scopes: {
+                  ...state.scopes,
+                  [scopeKey]: {
+                    ...current,
+                    activeTab: tab,
+                  },
+                },
+              };
+            }),
+
+          setTabScrollOffset: (scopeKey, tab, offset) =>
+            set((state) => {
+              const normalized = Math.max(0, Math.round(Number.isFinite(offset) ? offset : 0));
+              const current = getScope(state.scopes, scopeKey);
+              if (current.tabScrollOffsets[tab] === normalized) return state;
+              return {
+                scopes: {
+                  ...state.scopes,
+                  [scopeKey]: {
+                    ...current,
+                    tabScrollOffsets: {
+                      ...current.tabScrollOffsets,
+                      [tab]: normalized,
+                    },
                   },
                 },
               };
@@ -690,6 +753,7 @@ export function createSubagentReportsStore(backingStorage: StateStorage = AsyncS
             set((state) => {
               const normalized = Math.max(1, Math.floor(page));
               const current = getScope(state.scopes, scopeKey);
+              const tab = mapReportKindToDirectoryTab(kind);
               if (current.groupPages[kind] === normalized) return state;
               return {
                 scopes: {
@@ -700,6 +764,10 @@ export function createSubagentReportsStore(backingStorage: StateStorage = AsyncS
                       ...current.groupPages,
                       [kind]: normalized,
                     },
+                    tabScrollOffsets:
+                      current.tabScrollOffsets[tab] === 0
+                        ? current.tabScrollOffsets
+                        : { ...current.tabScrollOffsets, [tab]: 0 },
                   },
                 },
               };
@@ -804,6 +872,65 @@ export function createSubagentReportsStore(backingStorage: StateStorage = AsyncS
                   [scopeKey]: {
                     ...current,
                     drawerOpen: !current.drawerOpen,
+                  },
+                },
+              };
+            }),
+
+          setRailCollapsed: (scopeKey, collapsed) =>
+            set((state) => {
+              const current = getScope(state.scopes, scopeKey);
+              if (current.railCollapsed === collapsed && (collapsed || !current.drawerOpen)) {
+                return state;
+              }
+              return {
+                scopes: {
+                  ...state.scopes,
+                  [scopeKey]: {
+                    ...current,
+                    railCollapsed: collapsed,
+                    drawerOpen: collapsed ? current.drawerOpen : false,
+                  },
+                },
+              };
+            }),
+
+          toggleDirectoryVisibility: (scopeKey) =>
+            set((state) => {
+              const summary = state.summaryByScope[scopeKey];
+              if (!summary || summary.totalCount === 0) return state;
+              const current = getScope(state.scopes, scopeKey);
+              if (current.drawerOpen) {
+                return {
+                  scopes: {
+                    ...state.scopes,
+                    [scopeKey]: {
+                      ...current,
+                      drawerOpen: false,
+                    },
+                  },
+                };
+              }
+              const canDockWideRail = summary.canDockWideRail ?? summary.isWideRailDocked;
+              if (canDockWideRail) {
+                const nextCollapsed = !current.railCollapsed;
+                return {
+                  scopes: {
+                    ...state.scopes,
+                    [scopeKey]: {
+                      ...current,
+                      railCollapsed: nextCollapsed,
+                      drawerOpen: false,
+                    },
+                  },
+                };
+              }
+              return {
+                scopes: {
+                  ...state.scopes,
+                  [scopeKey]: {
+                    ...current,
+                    drawerOpen: true,
                   },
                 },
               };
@@ -1122,7 +1249,8 @@ export function createSubagentReportsStore(backingStorage: StateStorage = AsyncS
                 existing &&
                 existing.totalCount === summary.totalCount &&
                 existing.warningCount === summary.warningCount &&
-                existing.isWideRailDocked === summary.isWideRailDocked
+                existing.isWideRailDocked === summary.isWideRailDocked &&
+                existing.canDockWideRail === summary.canDockWideRail
               ) {
                 return state;
               }

@@ -22,10 +22,6 @@ export const en = {
         reviewRequest: "Review requested",
         active: "Active",
       },
-      historyFold: {
-        collapse: "Collapse earlier items ({{count}})",
-        expand: "{{count}} earlier items collapsed · Expand",
-      },
       modeTopicsShort: "Topics",
       modeTimelineShort: "Timeline",
       modeUnreadTopics: "Unread topics",

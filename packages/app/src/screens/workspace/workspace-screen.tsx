@@ -44,7 +44,6 @@ import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { getOpenAgentTabLabel, isMainControlAgent } from "@getpaseo/protocol/agent-labels";
 import {
   createContext,
-  createElement,
   memo,
   useCallback,
   useContext,
@@ -73,7 +72,6 @@ import { ScreenHeader } from "@/components/headers/screen-header";
 import { MenuHeader } from "@/components/headers/menu-header";
 import { FloatingHeaderLayout } from "@/components/floating-header";
 import { StreamTopOverlayProvider, supportsStreamTopOverlay } from "@/agent-stream/top-overlay";
-import { TopicStreamModeControl } from "@/agent-stream/topic-card/topic-stream-mode-control";
 import {
   WorkspaceAutopilotProvider,
   WorkspaceAutopilotStatus,
@@ -1185,15 +1183,9 @@ function resolveActiveMainReportScope(input: {
   };
 }
 
-function resolveWorkspaceHeaderScope(
-  isRouteFocused: boolean,
-  isTopicWorkspace: boolean,
-  supportsTopicWorkbench: boolean,
-  mainAgentId: string | null,
-) {
+function resolveWorkspaceHeaderScope(isRouteFocused: boolean, isTopicWorkspace: boolean) {
   return {
     autopilotEnabled: isRouteFocused && isTopicWorkspace,
-    topicViewMainAgentId: isTopicWorkspace && supportsTopicWorkbench ? mainAgentId : null,
   };
 }
 
@@ -1757,12 +1749,7 @@ function WorkspaceScreenContent({
   });
   const isTopicWorkspace = Boolean(topicWorkspace?.topic);
   const supportsTopicWorkbench = useHostFeature(normalizedServerId, "topicWorkbenchV1");
-  const { autopilotEnabled, topicViewMainAgentId } = resolveWorkspaceHeaderScope(
-    isRouteFocused,
-    isTopicWorkspace,
-    supportsTopicWorkbench,
-    mainAgentId,
-  );
+  const { autopilotEnabled } = resolveWorkspaceHeaderScope(isRouteFocused, isTopicWorkspace);
   const { onUpgradeToTopic, dialog: topicUpgradeDialog } = useWorkspaceTopicUpgrade({
     client,
     isRouteFocused,
@@ -4303,20 +4290,6 @@ function WorkspaceScreenContent({
   const renderCompactWorkspaceHeader = useCallback(
     (paneTabs: WorkspaceCompactHeaderTabs | null, actionsOnly = false) => {
       const tabSwitcher = paneTabs ? renderWorkspaceTabSwitcher(paneTabs) : null;
-      const tab = paneTabs?.tabs.find((item) => item.key === paneTabs.activeTabKey);
-      const modeMainAgent =
-        tab?.target.kind === "agent" && tab.target.agentId === topicViewMainAgentId
-          ? topicViewMainAgentId
-          : null;
-      const modeControl = modeMainAgent
-        ? createElement(TopicStreamModeControl, {
-            serverId: normalizedServerId,
-            workspaceId: normalizedWorkspaceId,
-            agentId: modeMainAgent,
-            compact: true,
-            narrow: true,
-          })
-        : null;
       function renderTitleSwitcher(titleContent: ReactNode) {
         return paneTabs
           ? renderWorkspaceTabSwitcher(paneTabs, titleContent, workspaceHeaderTitle)
@@ -4336,7 +4309,6 @@ function WorkspaceScreenContent({
           isSubtitleDistinct={isWorkspaceHeaderSubtitleDistinct}
           serverId={normalizedServerId}
           compactConflictAction={compactConflictAction}
-          modeControl={modeControl}
           workspaceStatus={compactWorkspaceStatus}
           renderTitleSwitcher={paneTabs ? renderTitleSwitcher : undefined}
         >
@@ -4378,7 +4350,6 @@ function WorkspaceScreenContent({
       renderWorkspaceTabSwitcher,
       showCreateBrowserTab,
       toggleFocusMode,
-      topicViewMainAgentId,
       workspaceHeaderSubtitle,
       workspaceHeaderTitle,
     ],
@@ -4417,7 +4388,6 @@ function WorkspaceScreenContent({
         renderMainHeader={renderWorkspaceScreenHeader}
         renderCompactHeader={renderCompactWorkspaceHeader}
         focusModeHeaderActions={desktopWorkspaceActions}
-        topicViewMainAgentId={topicViewMainAgentId}
         focusModeEnabled={desktopFocusModeEnabled}
         onExitFocusMode={toggleFocusMode}
         workspaceKey={persistenceKey}
@@ -4457,7 +4427,6 @@ function WorkspaceScreenContent({
     renderWorkspaceScreenHeader,
     renderCompactWorkspaceHeader,
     desktopWorkspaceActions,
-    topicViewMainAgentId,
     persistenceKey,
     desktopFocusModeEnabled,
     toggleFocusMode,
@@ -4611,7 +4580,6 @@ function WorkspaceScreenContent({
                   desktopFocusModeEnabled,
                   desktopWorkspaceActions,
                 )}
-                topicViewMainAgentId={topicViewMainAgentId}
               />
             </NewTabLauncherProvider>
           ) : null}

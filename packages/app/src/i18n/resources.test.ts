@@ -189,8 +189,6 @@ describe("translation resources", () => {
       "topicWorkbench.topicStream.unreadOnly",
       "topicWorkbench.topicStream.markAllRead",
       "topicWorkbench.topicStream.topicActions",
-      "topicWorkbench.topicStream.historyFold.collapse",
-      "topicWorkbench.topicStream.historyFold.expand",
       "topicWorkbench.topicStream.decisionNeedsInputBadge",
       "topicWorkbench.directory.permissionTag",
       "topicWorkbench.control.openUnlocatedPermission",
