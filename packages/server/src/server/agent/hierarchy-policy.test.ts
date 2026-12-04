@@ -39,6 +39,7 @@ import {
   applyHierarchyPaseoToolPolicy,
   assertTopicMainArchiveAllowed,
   buildHierarchyAppendSystemPrompt,
+  buildMainControlInstructions,
   computeAgentDepth,
   computeMaxSubtreeDepth,
   hasReservedHierarchyLabels,
@@ -399,6 +400,12 @@ describe("agent orchestration", () => {
     expect(prompt).toContain("Workspace Main Control Coordinator");
     expect(prompt).toContain("Call list_profiles to select the preset");
     expect(prompt).toContain('parentReporting: "explicit" and notifyOnFinish: false');
+    expect(prompt).toContain("create one direct Level-1 lead by default");
+    expect(prompt).toContain(
+      "explicitly requests multi-track parallel work or independent blind reviews",
+    );
+    expect(prompt).toContain("brief one-sentence acknowledgement describing the assignment");
+    expect(prompt).not.toContain("up to 30 characters");
     expect(prompt).toContain("call get_workspace_situation once");
     expect(prompt).toContain("Only after the user explicitly replies, use send_agent_prompt");
     expect(prompt).toContain('"batch_implement"');
@@ -472,6 +479,16 @@ describe("agent orchestration", () => {
     );
     expect(buildHierarchyAppendSystemPrompt({ agent: worker, ...graph })).toBe("");
     expect(buildHierarchyAppendSystemPrompt({ agent: root, ...graph })).toBe("");
+  });
+
+  it("allows explicit multi-track blind reviews and brief delegation acknowledgements in Main Control instructions", () => {
+    const prompt = buildMainControlInstructions();
+    expect(prompt).toContain("create one direct Level-1 lead by default");
+    expect(prompt).toContain(
+      "explicitly requests multi-track parallel work or independent blind reviews",
+    );
+    expect(prompt).toContain("brief one-sentence acknowledgement describing the assignment");
+    expect(prompt).not.toContain("up to 30 characters");
   });
 });
 

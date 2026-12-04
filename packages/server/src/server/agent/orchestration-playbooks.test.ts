@@ -134,13 +134,10 @@ describe("orchestration playbook contracts", () => {
     }).join("\n");
     expect(readonly).toContain("single-round layered, strictly read-only code review");
     expect(readonly).toContain("Never modify files, stage changes, commit, or push.");
-    expect(readonly).toContain(
-      "Assess these mandatory checks in the read-only review and report violations",
-    );
   });
 
   test.each(["batch_implement", "cr_fix_loop", "readonly_cr"] as const)(
-    "renders all four mandatory checks for %s",
+    "keeps %s playbook repository-agnostic without Paseo-private UI or refactor checks",
     (playbook) => {
       const contract = buildLeadPlaybookContract({
         parentAgentId: "main-1",
@@ -148,37 +145,12 @@ describe("orchestration playbook contracts", () => {
         commitPolicy: "none",
       }).join("\n");
 
-      expect(contract).toContain("header and sidebar budgets in docs/design.md");
-      expect(contract).toContain("at most two rows and 72px on desktop");
-      expect(contract).toContain("at most one row by default on phones");
-      expect(contract).toContain(
-        "zero net new persistent horizontal bars and no persistent middle sidebar",
-      );
-      expect(contract).toContain("workspace or topic changes");
-      expect(contract).toContain("legacy Main Control workspaces without a topic");
-      expect(contract).toMatch(
-        /fallbacks.*findLast.*guess ownership.*regex.*over 20 lines.*internal prose.*review blockers/,
-      );
-      expect(contract).toMatch(/Cross-package refactors touching more than 25 files.*two phases/);
-      expect(contract).toMatch(
-        /Phase one.*protocol and state machine.*within 15 files.*Phase two.*UI and localization/,
-      );
-    },
-  );
-
-  test.each(["batch_implement", "cr_fix_loop"] as const)(
-    "requires %s to pass the checks to Level-2 and block violations",
-    (playbook) => {
-      const contract = buildLeadPlaybookContract({
-        parentAgentId: "main-1",
-        playbook,
-        commitPolicy: "none",
-      }).join("\n");
-
-      expect(contract).toContain(
-        "Include these mandatory checks in Level-2 prompts and targeted verification",
-      );
-      expect(contract).toContain("Treat violations within the approved scope as blockers");
+      expect(contract).not.toContain("docs/design.md");
+      expect(contract).not.toContain("72px");
+      expect(contract).not.toContain("legacy Main Control workspaces without a topic");
+      expect(contract).not.toContain("findLast");
+      expect(contract).not.toContain("25 files");
+      expect(contract).not.toMatch(/mandatory checks/i);
     },
   );
 
