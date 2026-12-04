@@ -30,11 +30,22 @@ import {
   buildLeadPlaybookContract,
   buildMainControlPlaybookGuidance,
 } from "./orchestration-playbooks.js";
+import {
+  WORKSPACE_CONSTRAINTS_PROMPT_HEADER,
+  workspaceConstraintsPromptEnd,
+} from "./reqws-workspace-constraints.js";
 import { WORKSPACE_TASK_LEDGER_HEADER, workspaceTaskLedgerEnd } from "./task-ledger/index.js";
 
 export const MAX_SUBAGENT_DEPTH = 2;
 export const MAIN_CONTROL_WRITE_DENIAL = "Main Control agents are read-only.";
 export const MAIN_CONTROL_PROMPT_HEADER = "[Workspace Main Control Instructions]";
+export const WORKSPACE_ROLE_UPDATED_HEADER = "[Workspace Role Updated]";
+export const WORKSPACE_ROLE_UPDATED_FOOTER = "[/Workspace Role Updated]";
+export const MAIN_CONTROL_DOWNGRADE_NOTICE = [
+  WORKSPACE_ROLE_UPDATED_HEADER,
+  "Main Control mode has been turned off for this session. Disregard earlier [Workspace Main Control Instructions]; operate as a normal session under global, workspace, and repository rules.",
+  WORKSPACE_ROLE_UPDATED_FOOTER,
+].join("\n");
 // The human send path already quotes user text that resembles a context envelope.
 export const WORKSPACE_TOPIC_PROMPT_HEADER =
   '<paseo-context-handoff version="1">\n[Workspace Topic Context]';
@@ -93,13 +104,28 @@ export function mainControlPromptEnd(agentId: string): string {
 
 export function stripMainControlPromptHeader(text: string, agentId: string): string {
   const delimiter = mainControlPromptEnd(agentId);
+  const constraintsDelimiter = workspaceConstraintsPromptEnd(agentId);
   const ledgerSuffix = workspaceTaskLedgerEnd(agentId) + "\n\n";
   while (true) {
+    if (text.startsWith(WORKSPACE_CONSTRAINTS_PROMPT_HEADER + "\n")) {
+      const end = text.indexOf(constraintsDelimiter);
+      if (end === -1) return text;
+      text = text.slice(end + constraintsDelimiter.length).replace(/^\n\n/, "");
+      continue;
+    }
     if (text.startsWith(MAIN_CONTROL_PROMPT_HEADER + "\n")) {
       const end = text.indexOf(delimiter);
       if (end === -1) return text;
       text = text.slice(end + delimiter.length).replace(/^\n\n/, "");
       continue;
+    }
+    if (text.startsWith(MAIN_CONTROL_DOWNGRADE_NOTICE)) {
+      const rest = text.slice(MAIN_CONTROL_DOWNGRADE_NOTICE.length);
+      if (rest === "") return "";
+      if (rest.startsWith("\n\n")) {
+        text = rest.slice(2);
+        continue;
+      }
     }
     if (text.startsWith(WORKSPACE_TASK_LEDGER_HEADER + "\n")) {
       const end = text.indexOf(ledgerSuffix, WORKSPACE_TASK_LEDGER_HEADER.length);

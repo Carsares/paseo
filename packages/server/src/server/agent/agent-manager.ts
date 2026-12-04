@@ -329,6 +329,7 @@ import {
   type HierarchyAgent,
   isMainControlWritePermissionBlocked,
   isTopicWorkspaceMain,
+  MAIN_CONTROL_DOWNGRADE_NOTICE,
   MAIN_CONTROL_WRITE_DENIAL,
   MAIN_CONTROL_PROMPT_HEADER,
   mainControlPromptEnd,
@@ -345,6 +346,13 @@ import {
   validateCanSpawnChild,
   validateSetAgentParent,
 } from "./hierarchy-policy.js";
+import {
+  formatWorkspaceConstraintsEnvelope,
+  readReqwsWorkspaceConstraints,
+  resolveAncestorReqwsRoots,
+  type AncestorReqwsConstraints,
+  type AncestorReqwsRoot,
+} from "./reqws-workspace-constraints.js";
 import {
   ProviderSubagentStore,
   type ProviderSubagentDescriptor,
@@ -366,7 +374,6 @@ import {
   toAgentPersistenceHandle,
 } from "../persistence-hooks.js";
 
-const HIERARCHY_SYSTEM_PROMPT_ADAPTERS = new Set(["claude", "codex", "opencode", "pi", "omp"]);
 // Retain the migrated pair so stale observers can be retired after a crash.
 const MIGRATED_REPORTING_PARENT_LABEL = "paseo.migrated-reporting-parent";
 const RELOAD_SESSION_CLOSE_TIMEOUT_MS = 3_000;
@@ -742,7 +749,26 @@ function assertCanLaunchForRead(
 
 interface PrepareSessionConfigOptions extends NormalizeConfigOptions {
   labels?: Record<string, string>;
-  mainControlSystemPrompt?: string;
+}
+
+interface TurnPromptContext {
+  handoff: PendingContextHandoff | undefined;
+  ancestorConstraints: AncestorReqwsConstraints | undefined;
+  mainControl: { instructions: string; fingerprint: string } | undefined;
+  downgradeNotice: boolean;
+  residentSpecialists: string;
+  taskLedger: string | undefined;
+}
+
+interface TurnPromptResolution {
+  context: TurnPromptContext;
+  ledger:
+    | {
+        sessionId: string | undefined;
+        text: string;
+        valid: () => boolean;
+      }
+    | undefined;
 }
 
 interface AgentRelationshipUpdate {
@@ -780,6 +806,7 @@ interface MainControlRoleUpdate {
   modeId?: string;
   enabled: boolean;
   mainControlSystemPrompt?: string;
+  pendingMainControlDowngrade?: boolean;
 }
 
 function mainControlRoleUpdateSettings(input: {
@@ -1287,6 +1314,7 @@ interface TaskReportAttribution {
 interface ManagedAgentBase extends StoredAgentTurnState {
   id: string;
   mainControlSystemPrompt?: string;
+  pendingMainControlDowngrade?: boolean;
   provider: AgentProvider;
   providerAdapter?: AgentProvider;
   cwd: string;
@@ -2165,7 +2193,13 @@ export class AgentManager {
   private readonly hierarchySessionUpdates = new Set<string>();
   private readonly mainControlRoleUpdates = new Set<string>();
   private readonly mainControlRoleVersions = new Map<string, number>();
-  private readonly promptedMainControlRoleVersions = new Map<string, number>();
+  private readonly injectedMainControlFingerprints = new WeakMap<AgentSession, string>();
+  private readonly injectedWorkspaceConstraintsFingerprints = new WeakMap<AgentSession, string>();
+  private readonly sessionAncestorReqwsRoots = new WeakMap<
+    AgentSession,
+    readonly AncestorReqwsRoot[]
+  >();
+  private readonly pendingMainControlDowngrade = new Set<string>();
   private readonly promptedResidentSpecialists = new WeakMap<AgentSession, string>();
   private readonly promptedTaskLedger = new WeakMap<
     AgentSession,
@@ -2240,7 +2274,6 @@ export class AgentManager {
   >();
   private readonly humanPromptRuns = new WeakMap<PendingForegroundRun, AgentSession>();
   private readonly resumedProviderSessions = new WeakSet<AgentSession>();
-  private readonly inPlaceMainControlSessions = new WeakSet<AgentSession>();
   private readonly launchMainControlRoleVersions = new WeakMap<AgentSessionConfig, number>();
   private readonly pendingCancellations = new Map<string, Promise<unknown>>();
   private readonly agentStreamCoalescer: AgentStreamCoalescer;
@@ -3708,6 +3741,7 @@ export class AgentManager {
           {
             labels: record.labels,
             mainControlSystemPrompt: record.mainControlSystemPrompt,
+            pendingMainControlDowngrade: record.pendingMainControlDowngrade,
             metadata: record.metadata,
             workspaceId: record.workspaceId,
             owner: record.owner,
@@ -3726,7 +3760,7 @@ export class AgentManager {
     config: AgentSessionConfig,
     resolvedAgentId: string,
     options: CreateAgentOptions &
-      Pick<StoredAgentRecord, "mainControlSystemPrompt"> &
+      Pick<StoredAgentRecord, "mainControlSystemPrompt" | "pendingMainControlDowngrade"> &
       StoredAgentTurnState,
     retainedPrefix?: PersistedTimelinePrefix | null,
     canLaunchForRead?: (provider: AgentProvider) => boolean,
@@ -3762,7 +3796,6 @@ export class AgentManager {
       {
         env: options.env,
         labels: options.labels,
-        mainControlSystemPrompt: options.mainControlSystemPrompt,
         canLaunchForRead,
       },
     );
@@ -3824,6 +3857,7 @@ export class AgentManager {
       launchedOptions,
       labels: options.labels,
       mainControlSystemPrompt: options.mainControlSystemPrompt,
+      pendingMainControlDowngrade: options.pendingMainControlDowngrade,
       metadata: options.metadata,
       initialTitle: options.initialTitle,
       workspaceId: options.workspaceId,
@@ -3958,7 +3992,7 @@ export class AgentManager {
     const purpose = await resolveResumePurpose(record, resumeOptions?.purpose, mergedConfig.cwd);
     const currentResumeOptions = { purpose } satisfies AgentResumeSessionOptions;
 
-    const { launchEnv, mainControlSystemPrompt } = record ?? {};
+    const { launchEnv, mainControlSystemPrompt, pendingMainControlDowngrade } = record ?? {};
     const workspaceId = resolveResumeWorkspaceId({ options, record });
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
       mergedConfig,
@@ -3967,7 +4001,6 @@ export class AgentManager {
         purpose,
         env: launchEnv,
         labels: record?.labels ?? options?.labels,
-        mainControlSystemPrompt,
         canLaunchForRead,
       },
     );
@@ -4028,6 +4061,7 @@ export class AgentManager {
       workspaceId,
       launchEnv,
       mainControlSystemPrompt,
+      pendingMainControlDowngrade,
       ...pickStoredAgentTurnState(record),
       persistence:
         purpose === "interactive" && session.persistenceUpdatedOnResume
@@ -4071,7 +4105,7 @@ export class AgentManager {
         cwd: input.cwd,
       },
       resolvedAgentId,
-      { resolveDefaultModel: false, labels: input.labels, mainControlSystemPrompt },
+      { resolveDefaultModel: false, labels: input.labels },
     );
     this.paseoToolPolicies.set(resolvedAgentId, paseoToolPolicy);
     const launchContext = await this.buildLaunchContext(
@@ -4184,19 +4218,17 @@ export class AgentManager {
     overrides?: Partial<AgentSessionConfig>,
     {
       rehydrateFromDisk = false,
-      mainControlRole,
       refreshHierarchy = false,
       canLaunchForRead,
     }: {
       rehydrateFromDisk?: boolean;
-      mainControlRole?: MainControlRoleUpdate;
       refreshHierarchy?: boolean;
       canLaunchForRead?: (provider: AgentProvider) => boolean;
     } = {},
   ): Promise<ManagedAgent> {
     this.assertAcceptingAgentRegistrations();
     let existing = this.requireSessionAgent(agentId);
-    if (this.shouldCancelRunForReload(existing, { mainControlRole, refreshHierarchy })) {
+    if (this.shouldCancelRunForReload(existing, { refreshHierarchy })) {
       await this.cancelAgentRunBefore(agentId, "reload");
       existing = this.requireSessionAgent(agentId);
     }
@@ -4212,11 +4244,11 @@ export class AgentManager {
       ...overrides,
       provider,
     } as AgentSessionConfig;
-    const { labels, mainControlSystemPrompt } = mainControlRole ?? existing;
+    const { labels, mainControlSystemPrompt } = existing;
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
       refreshConfig,
       agentId,
-      { env: existing.launchEnv, labels, mainControlSystemPrompt, canLaunchForRead },
+      { env: existing.launchEnv, labels, canLaunchForRead },
     );
     const hadPreviousPaseoToolPolicy = this.paseoToolPolicies.has(agentId);
     const previousPaseoToolPolicy = this.paseoToolPolicies.get(agentId);
@@ -4255,7 +4287,6 @@ export class AgentManager {
       this.cancelRunningProviderSubagents(agentId);
       this.clearProviderBackgroundWork(agentId);
       closedExisting = this.prepareAgentForClosure(existing, "agent reloaded");
-      this.applyReloadedHierarchy(closedExisting, storedConfig, mainControlRole);
       await this.persistSnapshot(closedExisting);
       this.assertAcceptingAgentRegistrations();
 
@@ -4298,6 +4329,7 @@ export class AgentManager {
         launchedOptions,
         labels,
         mainControlSystemPrompt,
+        pendingMainControlDowngrade: existing.pendingMainControlDowngrade,
         metadata: existing.metadata,
         workspaceId: existing.workspaceId,
         owner: existing.owner,
@@ -4332,39 +4364,15 @@ export class AgentManager {
           session,
           hadPreviousPaseoToolPolicy,
           previousPaseoToolPolicy,
-          closedExisting,
-          mainControlRole,
         );
       }
     }
   }
 
-  private applyReloadedHierarchy(
-    agent: ManagedAgentClosed,
-    config: AgentSessionConfig,
-    role?: MainControlRoleUpdate,
-  ): void {
-    if (!role) return;
-    agent.labels = role.labels;
-    agent.mainControlSystemPrompt = role.mainControlSystemPrompt;
-    agent.config = config;
-    if (role.modeId !== undefined) {
-      agent.currentModeId = role.modeId;
-      if (agent.runtimeInfo) {
-        agent.runtimeInfo = { ...agent.runtimeInfo, modeId: role.modeId };
-      }
-    }
-    this.touchUpdatedAt(agent);
-  }
-
   private shouldCancelRunForReload(
     agent: ManagedAgent,
-    options: { mainControlRole?: MainControlRoleUpdate; refreshHierarchy: boolean },
+    options: { refreshHierarchy: boolean },
   ): boolean {
-    if (options.mainControlRole) {
-      this.assertMainControlAgentIdle(agent.id);
-      return false;
-    }
     if (options.refreshHierarchy) {
       if (this.hasRunningHierarchyTurn(agent)) {
         throw new Error("Cannot refresh hierarchy during an active turn.");
@@ -4379,10 +4387,8 @@ export class AgentManager {
     session: AgentSession | undefined,
     hadPreviousPolicy: boolean,
     previousPolicy: PaseoToolPolicy | undefined,
-    closedExisting?: ManagedAgentClosed,
-    mainControlRole?: MainControlRoleUpdate,
   ): Promise<void> {
-    if (hadPreviousPolicy && !(closedExisting && mainControlRole)) {
+    if (hadPreviousPolicy) {
       this.paseoToolPolicies.set(agentId, previousPolicy);
     } else {
       this.paseoToolPolicies.delete(agentId);
@@ -5709,11 +5715,11 @@ export class AgentManager {
       topic?: Awaited<ReturnType<AgentManager["topicHistoryScope"]>>;
     } = {},
   ) {
-    const { id, cwd, labels, launchEnv, mainControlSystemPrompt } = agent;
+    const { id, cwd, labels, launchEnv } = agent;
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
       config,
       id,
-      { env: launchEnv, labels, mainControlSystemPrompt },
+      { env: launchEnv, labels },
     );
     this.requireEnabledProvider(storedConfig.provider);
     const client = await this.requireAvailableClient({ provider: storedConfig.provider });
@@ -5754,6 +5760,7 @@ export class AgentManager {
         next.attention = { requiresAttention: false };
         next.historyPrimed = true;
         next.finalizedForegroundTurnIds = new Set();
+        next.pendingMainControlDowngrade = undefined;
       }
       this.assertAgentRegistrationActive(agent);
 
@@ -5798,8 +5805,9 @@ export class AgentManager {
         reset?.clearVisibleTimeline ? durableRows : undefined,
       );
       if (!reset) await this.finalizeSwitchedTimelinePrefix(id, prefix);
+      await this.cacheSessionAncestorReqwsRoot(session, cwd, agent.internal);
       this.paseoToolPolicies.set(id, paseoToolPolicy);
-      this.promptedMainControlRoleVersions.delete(id);
+      if (reset) this.pendingMainControlDowngrade.delete(id);
       this.pendingHierarchySessionReloads.delete(id);
       this.runtimeCleanupIdentities.set(session, Object.freeze({ openedAt: Date.now() }));
       this.resolvePendingPermissionsForAgent(
@@ -7170,7 +7178,6 @@ export class AgentManager {
     // won't be in the live map until its provider has finished opening.
     for (const id of changingIds) {
       this.mainControlRoleVersions.set(id, (this.mainControlRoleVersions.get(id) ?? 0) + 1);
-      this.promptedMainControlRoleVersions.delete(id);
     }
     for (const child of this.agents.values()) {
       const parentId = this.localHierarchyParentId(child.labels);
@@ -7224,12 +7231,17 @@ export class AgentManager {
         ? restore.mainControlSystemPrompt
         : this.mainControlAppendSystemPrompt;
     }
+    let pendingMainControlDowngrade: boolean | undefined;
+    if (restore) pendingMainControlDowngrade = restore.pendingMainControlDowngrade;
+    else if (!enabled) pendingMainControlDowngrade = true;
+
     if (current) {
       return this.applyLiveMainControlRole(current, {
         labels,
         modeId,
         enabled,
         mainControlSystemPrompt,
+        pendingMainControlDowngrade,
       });
     }
 
@@ -7238,14 +7250,21 @@ export class AgentManager {
         ...record,
         labels,
         mainControlSystemPrompt,
+        pendingMainControlDowngrade,
         updatedAt: this.nextStoredUpdatedAt(record),
       },
       modeId,
     );
     await registry.upsert(next);
+    this.syncPendingMainControlDowngrade(agentId, pendingMainControlDowngrade);
     this.paseoToolPolicies.delete(agentId);
     this.dispatchStoredAgentState(next);
     return { record: next, live: false };
+  }
+
+  private syncPendingMainControlDowngrade(agentId: string, pending?: boolean): void {
+    if (pending) this.pendingMainControlDowngrade.add(agentId);
+    else this.pendingMainControlDowngrade.delete(agentId);
   }
 
   // COMPAT(mainControlReadOnlyMode): added in v0.17.0, remove after 2027-06-01
@@ -7266,34 +7285,33 @@ export class AgentManager {
     current: ActiveManagedAgent,
     role: MainControlRoleUpdate,
   ): Promise<AgentRelationshipUpdate> {
-    const shouldReload =
-      Boolean(current.persistence && current.capabilities.supportsSessionPersistence) &&
-      this.handlesHierarchySystemPrompt(current);
-    return shouldReload
-      ? this.reloadWithMainControlRole(current.id, role)
-      : this.updateLiveMainControlRole(current, role);
+    return this.updateLiveMainControlRole(current, role);
   }
 
   private async updateLiveMainControlRole(
     current: ActiveManagedAgent,
-    { labels, modeId, enabled, mainControlSystemPrompt }: MainControlRoleUpdate,
+    { labels, modeId, mainControlSystemPrompt, pendingMainControlDowngrade }: MainControlRoleUpdate,
   ): Promise<AgentRelationshipUpdate> {
     const agentId = current.id;
     const previousLabels = current.labels;
     const previousMainControlSystemPrompt = current.mainControlSystemPrompt;
+    const previousPendingDowngrade = current.pendingMainControlDowngrade;
     const previousConfig = current.config;
     const previousModeId = current.currentModeId;
     const previousRuntimeInfo = current.runtimeInfo;
     const previousUpdatedAt = current.updatedAt;
     const hadPreviousPolicy = this.paseoToolPolicies.has(agentId);
     const previousPolicy = this.paseoToolPolicies.get(agentId);
-    const wasInPlaceSession = this.inPlaceMainControlSessions.has(current.session);
+    const hadPreviousFingerprint = this.injectedMainControlFingerprints.has(current.session);
+    const previousFingerprint = this.injectedMainControlFingerprints.get(current.session);
+    const hadPendingDowngrade = this.pendingMainControlDowngrade.has(agentId);
 
     // COMPAT(mainControlReadOnlyMode): added in v0.17.0, remove after 2027-06-01
     const restoreMode = modeId !== undefined && modeId !== previousModeId;
     if (restoreMode) await current.session.setMode(modeId);
     current.labels = labels;
     current.mainControlSystemPrompt = mainControlSystemPrompt;
+    current.pendingMainControlDowngrade = pendingMainControlDowngrade;
     if (modeId !== undefined) {
       current.config = { ...current.config, modeId };
       current.currentModeId = modeId;
@@ -7309,25 +7327,27 @@ export class AgentManager {
     );
     if (policy === undefined) this.paseoToolPolicies.delete(agentId);
     else this.paseoToolPolicies.set(agentId, policy);
-    if (enabled && this.handlesHierarchySystemPrompt(current)) {
-      this.inPlaceMainControlSessions.add(current.session);
-    } else {
-      this.inPlaceMainControlSessions.delete(current.session);
-    }
+    this.injectedMainControlFingerprints.delete(current.session);
+    this.syncPendingMainControlDowngrade(agentId, pendingMainControlDowngrade);
 
     try {
       await this.persistSnapshot(current);
     } catch (error) {
       current.labels = previousLabels;
       current.mainControlSystemPrompt = previousMainControlSystemPrompt;
+      current.pendingMainControlDowngrade = previousPendingDowngrade;
       current.config = previousConfig;
       current.currentModeId = previousModeId;
       current.runtimeInfo = previousRuntimeInfo;
       current.updatedAt = previousUpdatedAt;
       if (hadPreviousPolicy) this.paseoToolPolicies.set(agentId, previousPolicy);
       else this.paseoToolPolicies.delete(agentId);
-      if (wasInPlaceSession) this.inPlaceMainControlSessions.add(current.session);
-      else this.inPlaceMainControlSessions.delete(current.session);
+      if (hadPreviousFingerprint && previousFingerprint !== undefined) {
+        this.injectedMainControlFingerprints.set(current.session, previousFingerprint);
+      } else {
+        this.injectedMainControlFingerprints.delete(current.session);
+      }
+      this.syncPendingMainControlDowngrade(agentId, hadPendingDowngrade);
       // COMPAT(mainControlReadOnlyMode): added in v0.17.0, remove after 2027-06-01
       const previousMode = previousModeId ?? previousConfig.modeId;
       if (restoreMode && previousMode != null) {
@@ -7357,35 +7377,6 @@ export class AgentManager {
         { cause: restoreError },
       );
     }
-  }
-
-  private async reloadWithMainControlRole(
-    agentId: string,
-    role: MainControlRoleUpdate,
-  ): Promise<AgentRelationshipUpdate> {
-    try {
-      await this.trackAgentRegistrationOperation(
-        this.reloadAgentSessionInternal(
-          agentId,
-          role.modeId === undefined ? undefined : { modeId: role.modeId },
-          { mainControlRole: role },
-        ),
-      );
-    } catch (error) {
-      const committed = await this.requireRegistry().get(agentId);
-      if (
-        this.agents.has(agentId) ||
-        !committed ||
-        isMainControlAgentLabels(committed.labels) !== role.enabled
-      ) {
-        throw error;
-      }
-      this.logger.warn({ err: error, agentId }, "Agent will reopen with its new role on demand");
-      return { record: committed, live: false };
-    }
-    const record = await this.requireRegistry().get(agentId);
-    if (!record) throw new Error(`Agent not found after updating Main Control: ${agentId}`);
-    return { record, live: true };
   }
 
   async setAgentParent(
@@ -8497,7 +8488,8 @@ export class AgentManager {
 
     const demoted =
       isMainControlAgentLabels(record.labels) && !isMainControlAgentLabels(nextRecord.labels);
-    if (demoted || (await this.shouldDemoteRestoredMainControl(nextRecord))) {
+    const autoDemoted = demoted || (await this.shouldDemoteRestoredMainControl(nextRecord));
+    if (autoDemoted) {
       // COMPAT(mainControlReadOnlyMode): added in v0.17.0, remove after 2027-06-01
       nextRecord = this.withMainControlModeRestored(
         nextRecord,
@@ -8511,7 +8503,9 @@ export class AgentManager {
     if (!isMainControlAgentLabels(nextRecord.labels)) {
       nextRecord.mainControlSystemPrompt = undefined;
     }
+    if (autoDemoted) nextRecord.pendingMainControlDowngrade = true;
     await registry.upsert(nextRecord);
+    if (autoDemoted) this.pendingMainControlDowngrade.add(agentId);
 
     if (this.getAgent(agentId)) {
       this.notifyAgentState(agentId);
@@ -10901,44 +10895,54 @@ export class AgentManager {
   private prepareProviderTurnPrompt(
     agent: ActiveManagedAgent,
     prompt: AgentPromptInput,
-    handoff: PendingContextHandoff | undefined,
-    addMainControl: boolean,
-    residentSpecialists: string,
-    taskLedger: string | undefined,
+    context: TurnPromptContext,
     promptStart?: ForegroundPromptStart,
   ): Promise<AgentPromptInput> | undefined {
     const mayAddTopic =
       isMainControlAgentLabels(agent.labels) && isHumanForegroundPrompt(promptStart);
-    if (!handoff && !addMainControl && !residentSpecialists && !taskLedger && !mayAddTopic) return;
-    return this.composeProviderTurnPrompt(
-      agent,
-      prompt,
-      handoff,
-      addMainControl,
-      residentSpecialists,
-      taskLedger,
-      promptStart,
-    );
+    if (
+      !context.handoff &&
+      !context.ancestorConstraints &&
+      !context.mainControl &&
+      !context.downgradeNotice &&
+      !context.residentSpecialists &&
+      !context.taskLedger &&
+      !mayAddTopic
+    ) {
+      return;
+    }
+    return this.composeProviderTurnPrompt(agent, prompt, context, promptStart);
   }
 
   private async composeProviderTurnPrompt(
     agent: ActiveManagedAgent,
     prompt: AgentPromptInput,
-    handoff: PendingContextHandoff | undefined,
-    addMainControl: boolean,
-    residentSpecialists: string,
-    taskLedger: string | undefined,
+    context: TurnPromptContext,
     promptStart?: ForegroundPromptStart,
   ): Promise<AgentPromptInput> {
-    const envelope = handoff && (await this.prepareContextForSend(agent, handoff));
+    const envelope = context.handoff && (await this.prepareContextForSend(agent, context.handoff));
     const basePrompt = envelope ? injectContextHandoffIntoPrompt(prompt, envelope) : prompt;
     const topicPrompt = this.prepareTopicProviderPrompt(agent, basePrompt, promptStart);
     const providerPrompt = topicPrompt ? await topicPrompt : basePrompt;
-    let prefix = residentSpecialists + (taskLedger ? `${taskLedger}\n\n` : "");
-    if (addMainControl) {
-      const instructions = buildMainControlInstructions(agent.mainControlSystemPrompt);
-      prefix = `${MAIN_CONTROL_PROMPT_HEADER}\n${instructions}${mainControlPromptEnd(agent.id)}\n\n${prefix}`;
+
+    const prefixParts: string[] = [];
+    if (context.ancestorConstraints) {
+      prefixParts.push(formatWorkspaceConstraintsEnvelope(agent.id, context.ancestorConstraints));
     }
+    if (context.mainControl) {
+      prefixParts.push(
+        `${MAIN_CONTROL_PROMPT_HEADER}\n${context.mainControl.instructions}${mainControlPromptEnd(agent.id)}\n\n`,
+      );
+    } else if (context.downgradeNotice) {
+      prefixParts.push(`${MAIN_CONTROL_DOWNGRADE_NOTICE}\n\n`);
+    }
+    if (context.residentSpecialists) {
+      prefixParts.push(context.residentSpecialists);
+    }
+    if (context.taskLedger) {
+      prefixParts.push(`${context.taskLedger}\n\n`);
+    }
+    const prefix = prefixParts.join("");
     if (!prefix) return providerPrompt;
     if (typeof providerPrompt === "string") return prefix + providerPrompt;
     const [first, ...rest] = providerPrompt;
@@ -11023,26 +11027,162 @@ export class AgentManager {
     return tasks;
   }
 
-  private handlesHierarchySystemPrompt(agent: ActiveManagedAgent): boolean {
-    return (
-      HIERARCHY_SYSTEM_PROMPT_ADAPTERS.has(this.adapterOf(agent.provider)) ||
-      agent.session.capabilities.handlesSessionRoleInstructions === true
-    );
-  }
-
-  private needsMainControlPrompt(agent: ActiveManagedAgent, roleVersion: number): boolean {
-    return (
-      isMainControlAgentLabels(agent.labels) &&
-      (!this.handlesHierarchySystemPrompt(agent) ||
-        this.inPlaceMainControlSessions.has(agent.session)) &&
-      this.promptedMainControlRoleVersions.get(agent.id) !== roleVersion
-    );
-  }
-
   private assertPendingTurnStart(agentId: string, pendingRun: PendingForegroundRun): void {
     if (pendingRun.settled) {
       throw new Error(`Agent ${agentId} run was canceled before its turn started`);
     }
+  }
+
+  private async cacheSessionAncestorReqwsRoot(
+    session: AgentSession,
+    cwd: string,
+    internal?: boolean,
+  ): Promise<void> {
+    this.sessionAncestorReqwsRoots.set(
+      session,
+      internal ? [] : await resolveAncestorReqwsRoots(cwd),
+    );
+  }
+
+  private async resolveAncestorConstraintsForTurn(
+    session: AgentSession,
+  ): Promise<AncestorReqwsConstraints | undefined> {
+    const reqwsRoots = this.sessionAncestorReqwsRoots.get(session);
+    if (!reqwsRoots?.length) return undefined;
+    const resolved = await readReqwsWorkspaceConstraints(reqwsRoots);
+    if (
+      !resolved ||
+      this.injectedWorkspaceConstraintsFingerprints.get(session) === resolved.fingerprint
+    ) {
+      return undefined;
+    }
+    return resolved;
+  }
+
+  private resolveRolePromptForTurn(
+    agent: ActiveManagedAgent,
+    agentId: string,
+    session: AgentSession,
+    isMain: boolean,
+  ): Pick<TurnPromptContext, "mainControl" | "downgradeNotice"> {
+    if (isMain) {
+      const instructions = buildMainControlInstructions(this.mainControlAppendSystemPrompt);
+      const promptFingerprint = createHash("sha256").update(instructions).digest("hex");
+      if (this.injectedMainControlFingerprints.get(session) !== promptFingerprint) {
+        return {
+          mainControl: { instructions, fingerprint: promptFingerprint },
+          downgradeNotice: false,
+        };
+      }
+      return { mainControl: undefined, downgradeNotice: false };
+    }
+    return {
+      mainControl: undefined,
+      downgradeNotice: Boolean(
+        agent.pendingMainControlDowngrade || this.pendingMainControlDowngrade.has(agentId),
+      ),
+    };
+  }
+
+  private resolveTurnPromptContext(
+    agent: ActiveManagedAgent,
+    agentId: string,
+    session: AgentSession,
+    prompt: AgentPromptInput,
+    handoff: PendingContextHandoff | undefined,
+  ): TurnPromptResolution | Promise<TurnPromptResolution> {
+    const isMain = isMainControlAgentLabels(agent.labels);
+    const rawCommand =
+      typeof prompt === "string" ? (parseAgentMessage(prompt)?.text ?? prompt) : "";
+    const skipDynamicEnvelopes =
+      agent.internal || /^\/compact(?:\s|$)/.test(rawCommand.trimStart());
+    const rolePrompt = skipDynamicEnvelopes
+      ? { mainControl: undefined, downgradeNotice: false }
+      : this.resolveRolePromptForTurn(agent, agentId, session, isMain);
+    const hasReqwsRoots =
+      !skipDynamicEnvelopes && (this.sessionAncestorReqwsRoots.get(session)?.length ?? 0) > 0;
+    const needsLedger = Boolean(this.taskLedger && agent.workspaceId && isMain);
+    if (!hasReqwsRoots && !isMain && !needsLedger) {
+      return {
+        context: {
+          handoff,
+          ancestorConstraints: undefined,
+          ...rolePrompt,
+          residentSpecialists: "",
+          taskLedger: undefined,
+        },
+        ledger: undefined,
+      };
+    }
+    return this.resolveTurnPromptContextAsync(
+      agent,
+      session,
+      prompt,
+      handoff,
+      rolePrompt,
+      hasReqwsRoots,
+      isMain,
+    );
+  }
+
+  private async resolveTurnPromptContextAsync(
+    agent: ActiveManagedAgent,
+    session: AgentSession,
+    prompt: AgentPromptInput,
+    handoff: PendingContextHandoff | undefined,
+    rolePrompt: Pick<TurnPromptContext, "mainControl" | "downgradeNotice">,
+    hasReqwsRoots: boolean,
+    isMain: boolean,
+  ): Promise<TurnPromptResolution> {
+    const ancestorConstraints = hasReqwsRoots
+      ? await this.resolveAncestorConstraintsForTurn(session)
+      : undefined;
+    const residentSpecialists = isMain ? await this.residentSpecialistsPrompt(agent) : "";
+    const ledger = await this.workspaceTaskLedgerPrompt(agent, prompt);
+    return {
+      context: {
+        handoff,
+        ancestorConstraints,
+        ...rolePrompt,
+        residentSpecialists,
+        taskLedger: ledger?.text,
+      },
+      ledger,
+    };
+  }
+
+  private commitTurnPromptState(
+    agent: ActiveManagedAgent,
+    agentId: string,
+    session: AgentSession,
+    context: TurnPromptContext,
+    ledger: TurnPromptResolution["ledger"],
+  ): boolean {
+    if (ledger) {
+      const sessionId = ledger.sessionId ?? session.describePersistence()?.sessionId;
+      this.promptedTaskLedger.set(session, { sessionId, text: ledger.text });
+    }
+    if (context.residentSpecialists) {
+      this.promptedResidentSpecialists.set(session, context.residentSpecialists);
+    }
+    if (context.ancestorConstraints) {
+      this.injectedWorkspaceConstraintsFingerprints.set(
+        session,
+        context.ancestorConstraints.fingerprint,
+      );
+    }
+    const clearedDowngrade = Boolean(
+      (context.mainControl || context.downgradeNotice) &&
+      (agent.pendingMainControlDowngrade || this.pendingMainControlDowngrade.has(agentId)),
+    );
+    if (context.mainControl) {
+      this.injectedMainControlFingerprints.set(session, context.mainControl.fingerprint);
+    }
+    if (clearedDowngrade) {
+      agent.pendingMainControlDowngrade = undefined;
+      this.pendingMainControlDowngrade.delete(agentId);
+    }
+    return clearedDowngrade;
   }
 
   private async startPendingForegroundTurn(params: {
@@ -11062,35 +11202,23 @@ export class AgentManager {
     let notify = false;
     try {
       const handoff = this.contextHandoffs.get(agentId);
-      const roleVersion = this.mainControlRoleVersions.get(agentId) ?? 0;
-      const addedMainControl = this.needsMainControlPrompt(agent, roleVersion);
-      const isMain = isMainControlAgentLabels(agent.labels);
-      const specialists = isMain ? await this.residentSpecialistsPrompt(agent) : "";
-      const ledger = await this.workspaceTaskLedgerPrompt(agent, prompt);
       const session = agent.session;
-      const composed = this.prepareProviderTurnPrompt(
-        agent,
-        prompt,
-        handoff,
-        addedMainControl,
-        specialists,
-        ledger?.text,
-        promptStart,
-      );
+      const resolved = this.resolveTurnPromptContext(agent, agentId, session, prompt, handoff);
+      const { context, ledger } = resolved instanceof Promise ? await resolved : resolved;
+      const composed = this.prepareProviderTurnPrompt(agent, prompt, context, promptStart);
       const providerPrompt = composed ? await composed : prompt;
       if (isExplicitParentReportingLabels(agent.labels)) {
         notification = await this.registerExceptionalParentFinish?.(agent);
       }
-      await this.recordPendingReportFollowup(agent, pendingRun, params.options);
+      if (this.topicDelegations && agent.workspaceId) {
+        await this.recordPendingReportFollowup(agent, pendingRun, params.options);
+      }
       const decoratedPrompt = this.prepareParentReportPrompt(params, providerPrompt);
       const result = await this.startAdmittedProviderTurn(params, decoratedPrompt, ledger?.valid);
       notify = true;
-      if (ledger) {
-        const sessionId = ledger.sessionId ?? session.describePersistence()?.sessionId;
-        this.promptedTaskLedger.set(session, { sessionId, text: ledger.text });
+      if (this.commitTurnPromptState(agent, agentId, session, context, ledger)) {
+        await this.persistSnapshot(agent);
       }
-      if (specialists) this.promptedResidentSpecialists.set(agent.session, specialists);
-      if (addedMainControl) this.promptedMainControlRoleVersions.set(agentId, roleVersion);
       if (handoff) await this.consumeContextHandoff(agentId, handoff);
       this.assertPendingTurnStart(agentId, pendingRun);
       return result.turnId;
@@ -15230,6 +15358,7 @@ export class AgentManager {
   }
 
   async deleteAgentState(agentId: string): Promise<void> {
+    this.pendingMainControlDowngrade.delete(agentId);
     this.discardRetainedAgentState(agentId);
     await this.timelinePrefixes.delete(agentId);
     await this.deleteCommittedTimeline(agentId);
@@ -15538,6 +15667,7 @@ export class AgentManager {
       lastUserMessageAt?: Date | null;
       labels?: Record<string, string>;
       mainControlSystemPrompt?: string;
+      pendingMainControlDowngrade?: boolean;
       metadata?: AgentMetadata;
       timeline?: AgentTimelineItem[];
       timelineRows?: AgentTimelineRow[];
@@ -15619,7 +15749,9 @@ export class AgentManager {
         }
       }
 
+      await this.cacheSessionAncestorReqwsRoot(session, config.cwd, config.internal);
       this.assertAcceptingAgentRegistrations();
+      this.syncPendingMainControlDowngrade(resolvedAgentId, managed.pendingMainControlDowngrade);
       if (options.resumedProviderSession) this.resumedProviderSessions.add(session);
       this.runtimeCleanupIdentities.set(session, Object.freeze({ openedAt: Date.now() }));
       this.agents.set(resolvedAgentId, managed);
@@ -15773,6 +15905,7 @@ export class AgentManager {
           lastUserMessageAt?: Date | null;
           labels?: Record<string, string>;
           mainControlSystemPrompt?: string;
+          pendingMainControlDowngrade?: boolean;
           metadata?: AgentMetadata;
           historyPrimed?: boolean;
           lastUsage?: AgentUsage;
@@ -15800,15 +15933,17 @@ export class AgentManager {
       durableTimelineHasRows,
       options,
     } = params;
+    const opts = options ?? {};
     return {
       id: resolvedAgentId,
       provider: config.provider,
       providerAdapter: this.adapterOf(config.provider),
       cwd: config.cwd,
-      workspaceId: options?.workspaceId,
-      mainControlSystemPrompt: options?.mainControlSystemPrompt,
-      owner: options?.owner,
-      launchEnv: options?.launchEnv,
+      workspaceId: opts.workspaceId,
+      mainControlSystemPrompt: opts.mainControlSystemPrompt,
+      pendingMainControlDowngrade: opts.pendingMainControlDowngrade || undefined,
+      owner: opts.owner,
+      launchEnv: opts.launchEnv,
       session,
       capabilities: session.capabilities,
       config,
@@ -15816,8 +15951,8 @@ export class AgentManager {
       effectiveOptions,
       runtimeInfo: undefined,
       lifecycle: "initializing",
-      createdAt: options?.createdAt ?? now,
-      updatedAt: options?.updatedAt ?? now,
+      createdAt: opts.createdAt ?? now,
+      updatedAt: opts.updatedAt ?? now,
       availableModes: [],
       currentModeId: null,
       pendingPermissions: new Map<string, AgentPermissionRequest>(),
@@ -15832,18 +15967,18 @@ export class AgentManager {
       finalizedForegroundTurnIds: new Set<string>(),
       unsubscribeSession: null,
       persistence: normalizePersistenceForConfig(
-        options?.persistence ?? session.describePersistence(),
+        opts.persistence ?? session.describePersistence(),
         config,
       ),
       historyPrimed:
-        options?.historyPrimed ??
+        opts.historyPrimed ??
         (durableTimelineHasRows && !this.unprimedRetainedTimelines.has(resolvedAgentId)),
-      lastUserMessageAt: options?.lastUserMessageAt ?? null,
+      lastUserMessageAt: opts.lastUserMessageAt ?? null,
       ...pickStoredAgentTurnState(options),
-      sessionMetrics: options?.sessionMetrics,
-      lastError: options?.lastError,
+      sessionMetrics: opts.sessionMetrics,
+      lastError: opts.lastError,
       ...pickLimitState(options),
-      attention: resolveInitialAttention(options?.attention),
+      attention: resolveInitialAttention(opts.attention),
       internal: config.internal ?? false,
       background: params.background,
       ...agentEntityData(options),
@@ -18743,20 +18878,15 @@ export class AgentManager {
     const agent = { id: agentId, labels: options.labels };
     const readAgent = (id: string) => (id === agentId ? agent : hierarchy.get(id));
     const depth = computeAgentDepth(agentId, readAgent);
-    const adapter = this.adapterOf(storedConfig.provider);
-    // Main Control for adapters without role instructions is injected by prepareProviderTurnPrompt.
-    const hierarchyPrompt =
-      isMainControlAgentLabels(agent.labels) &&
-      !HIERARCHY_SYSTEM_PROMPT_ADAPTERS.has(adapter) &&
-      !this.isAcpPromptSession(storedConfig.provider)
-        ? ""
-        : buildHierarchyAppendSystemPrompt({
-            agent,
-            mainControlSystemPrompt: options.mainControlSystemPrompt,
-            serverId: this.serverId,
-            readAgent,
-            listActiveAgents: () => hierarchy.values(),
-          });
+    // Main Control instructions are always injected via turn-prefix envelopes after native layers 1-3.
+    const hierarchyPrompt = isMainControlAgentLabels(agent.labels)
+      ? ""
+      : buildHierarchyAppendSystemPrompt({
+          agent,
+          serverId: this.serverId,
+          readAgent,
+          listActiveAgents: () => hierarchy.values(),
+        });
     const paseoToolPolicy = resolveAgentPaseoToolPolicy(
       this.basePaseoToolPolicy(storedConfig.provider),
       agent,

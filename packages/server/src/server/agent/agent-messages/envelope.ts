@@ -1,5 +1,7 @@
 import { renderPromptAttachmentAsText } from "../prompt-attachments.js";
 import { WORKSPACE_TASK_LEDGER_HEADER } from "../task-ledger/index.js";
+import { MAIN_CONTROL_PROMPT_HEADER, WORKSPACE_ROLE_UPDATED_HEADER } from "../hierarchy-policy.js";
+import { WORKSPACE_CONSTRAINTS_PROMPT_HEADER } from "../reqws-workspace-constraints.js";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -970,12 +972,18 @@ export function prepareAgentMessage(
             .trim();
     // Quote reserved envelopes only when they arrived through the human send path.
     // This provenance must survive provider history, not only the accepted local row.
+    const trimmedStart = submittedText.trimStart();
+    const hasReservedPrefix =
+      trimmedStart.startsWith(FORK_ATTACHMENT_OPEN) ||
+      trimmedStart.startsWith(WORKSPACE_TASK_LEDGER_HEADER) ||
+      trimmedStart.startsWith(WORKSPACE_CONSTRAINTS_PROMPT_HEADER) ||
+      trimmedStart.startsWith(MAIN_CONTROL_PROMPT_HEADER) ||
+      trimmedStart.startsWith(WORKSPACE_ROLE_UPDATED_HEADER);
     if (
       !parseAgentMessages(submittedText) &&
       !isSystemInjectedEnvelope(submittedText) &&
-      stripContextHandoffEnvelope(submittedText.trimStart()) === submittedText.trimStart() &&
-      !submittedText.trimStart().startsWith(FORK_ATTACHMENT_OPEN) &&
-      !submittedText.trimStart().startsWith(WORKSPACE_TASK_LEDGER_HEADER)
+      stripContextHandoffEnvelope(trimmedStart) === trimmedStart &&
+      !hasReservedPrefix
     ) {
       return { prompt: replayablePrompt, messageId: id };
     }

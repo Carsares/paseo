@@ -70,6 +70,7 @@ import {
   WORKSPACE_ROLE_LABEL,
 } from "@getpaseo/protocol/agent-labels";
 import {
+  MAIN_CONTROL_DOWNGRADE_NOTICE,
   REMOTE_HIERARCHY_DEPTH_LABEL,
   TASK_ID_LABEL,
   TOPIC_ROOT_MESSAGE_ID_LABEL,
@@ -2176,10 +2177,7 @@ test("a failed switch preserves the original session and pending sidecar", async
     const rows = manager.fetchTimeline(id, { limit: 0 });
     const prefix = await storage.timelinePrefixes.load(id);
     const record = await storage.get(id);
-    expect(client.createdConfigs.at(-1)?.daemonAppendSystemPrompt).toContain("First policy");
-    expect(client.createdConfigs.at(-1)?.daemonAppendSystemPrompt).not.toContain(
-      "Current host policy",
-    );
+    expect(client.createdConfigs.at(-1)?.daemonAppendSystemPrompt).toBeUndefined();
     expect(record?.mainControlSystemPrompt).toBe("First policy");
     vi.spyOn(client, "createSession").mockRejectedValueOnce(new Error("Model unavailable"));
     const switchAgain = () =>
@@ -8735,11 +8733,49 @@ test("cold reporting migration uses the child's own submitted human input and pr
   );
 });
 
-test("Main Control prompt snapshots survive reloads and disk reopen without affecting other roles", async () => {
+function createRecordingMainControlClient(workdir: string) {
+  const receivedByAgent = new Map<string, AgentPromptInput[]>();
+  const recordPrompt = (agentId: string, prompt: AgentPromptInput | undefined) => {
+    if (prompt === undefined) return;
+    const list = receivedByAgent.get(agentId) ?? [];
+    list.push(prompt);
+    receivedByAgent.set(agentId, list);
+  };
+  const makeSession = (config: AgentSessionConfig, agentId: string) =>
+    new (class extends TestAgentSession {
+      override async startTurn(prompt?: AgentPromptInput) {
+        recordPrompt(agentId, prompt);
+        return super.startTurn();
+      }
+    })(config);
+  const client = new (class extends TestAgentClient {
+    override async createSession(config: AgentSessionConfig, context?: AgentLaunchContext) {
+      this.createdConfigs.push(config);
+      return makeSession(config, context?.agentId ?? "unknown");
+    }
+
+    override async resumeSession(
+      handle: AgentPersistenceHandle,
+      overrides?: Partial<AgentSessionConfig>,
+      context?: AgentLaunchContext,
+    ) {
+      this.resumeOverrides.push(overrides);
+      return makeSession(
+        { provider: handle.provider, cwd: workdir, ...overrides },
+        context?.agentId ?? "unknown",
+      );
+    }
+  })();
+  return { client, receivedByAgent };
+}
+
+test("Main Control dynamically reads live host instructions across reload and disk reopen without affecting other roles", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-main-prompt-"));
   const storagePath = join(workdir, "agents");
   const storage = new AgentStorage(storagePath, logger);
-  const client = new TestAgentClient();
+  const { client, receivedByAgent } = createRecordingMainControlClient(workdir);
+  const promptsFor = (agentId: string) => receivedByAgent.get(agentId) ?? [];
+  const lastCreatedPrompt = () => client.createdConfigs.at(-1)?.daemonAppendSystemPrompt;
   const lastResumePrompt = () => client.resumeOverrides.at(-1)?.daemonAppendSystemPrompt;
   const buildManager = (registry: AgentStorage, mainControlAppendSystemPrompt: string) =>
     new AgentManager({
@@ -8764,47 +8800,66 @@ test("Main Control prompt snapshots survive reloads and disk reopen without affe
   });
 
   const live = await createMain("first");
-  const firstPrompt = client.createdConfigs.at(-1)?.daemonAppendSystemPrompt;
-  expect(firstPrompt).toMatch(/\nFirst policy$/);
-  expect(firstPrompt).not.toContain("Direct Level-1 children");
+  expect(lastCreatedPrompt()).toBeUndefined();
+  await manager.runAgent(live.id, "First live turn");
+  expect(promptsFor(live.id)[0]).toEqual(
+    expect.stringContaining("\nFirst policy\n[/Workspace Main Control Instructions:"),
+  );
+  await manager.runAgent(live.id, "Repeat live turn");
+  expect(promptsFor(live.id)[1]).toBe("Repeat live turn");
+
   const silent = await createSilent("silent");
   const legacy = await createSilent("legacy");
   await storage.upsert({ ...legacy, mainControlSystemPrompt: undefined });
 
+  // Hot reload updates the live Main Control session on its next turn without restarting CLI.
   manager.setMainControlAppendSystemPrompt("Second policy");
+  const liveSessionBeforeHotReload = manager.getAgent(live.id)?.session;
   await manager.setAgentMainControl(live.id, true);
+  await manager.runAgent(live.id, "Hot reloaded turn");
+  expect(manager.getAgent(live.id)?.session).toBe(liveSessionBeforeHotReload);
+  expect(promptsFor(live.id)[2]).toEqual(
+    expect.stringContaining("\nSecond policy\n[/Workspace Main Control Instructions:"),
+  );
+  await manager.runAgent(live.id, "After hot reload");
+  expect(promptsFor(live.id)[3]).toBe("After hot reload");
+
   await manager.reloadAgentSession(live.id);
-  expect(lastResumePrompt()).toContain("First policy");
-  expect(lastResumePrompt()).not.toContain("Second policy");
+  expect(lastResumePrompt()).toBeUndefined();
   const collected = await runtimeCleanup(manager)({ now: new Date(Date.now() + 61 * 60_000) });
   expect(collected.collected.map(({ agentId }) => agentId)).toEqual([live.id]);
   expect(manager.getAgent(live.id)).toBeNull();
   await ensureAgentLoaded(live.id, { agentManager: manager, agentStorage: storage, logger });
-  expect(lastResumePrompt()).toContain("First policy");
+  expect(lastResumePrompt()).toBeUndefined();
 
   const second = await createMain("second");
-  expect(client.createdConfigs.at(-1)?.daemonAppendSystemPrompt).toContain("Second policy");
+  expect(lastCreatedPrompt()).toBeUndefined();
   const child = await manager.createAgent(config, undefined, {
     workspaceId: "second",
     labels: { [PARENT_AGENT_ID_LABEL]: second.id },
   });
-  const childPrompt = client.createdConfigs.at(-1)?.daemonAppendSystemPrompt;
+  const childPrompt = lastCreatedPrompt();
   expect(childPrompt).toContain("Role: Level-1 Module Lead");
   expect(childPrompt).not.toContain("Second policy");
   const grandchild = await manager.createAgent(config, undefined, {
     workspaceId: "second",
     labels: { [PARENT_AGENT_ID_LABEL]: child.id },
   });
-  expect(client.createdConfigs.at(-1)?.daemonAppendSystemPrompt).toBeUndefined();
+  expect(lastCreatedPrompt()).toContain(
+    'Start an automatically reported final response with "Confirmation:"',
+  );
   const independent = await manager.createAgent(config, undefined, { workspaceId: "second" });
-  expect(client.createdConfigs.at(-1)?.daemonAppendSystemPrompt).toBeUndefined();
+  expect(lastCreatedPrompt()).toBeUndefined();
+  await manager.runAgent(independent.id, "Normal root turn");
+  expect(promptsFor(independent.id)).toEqual(["Normal root turn"]);
 
   manager.setMainControlAppendSystemPrompt("");
   const blank = await createMain("blank");
-  const builtInPrompt = client.createdConfigs.at(-1)?.daemonAppendSystemPrompt;
-  expect(builtInPrompt).toContain("Workspace Main Control Coordinator");
+  expect(lastCreatedPrompt()).toBeUndefined();
   await closeAll(manager);
 
+  // Reopening from disk preserves optional StoredAgentRecord.mainControlSystemPrompt compatibility
+  // while runtime always reads live mainControlAppendSystemPrompt rather than stale snapshots.
   const reloadedStorage = new AgentStorage(storagePath, logger);
   const reopened = buildManager(reloadedStorage, "Restarted with different policy");
   managers.push(reopened);
@@ -8812,13 +8867,30 @@ test("Main Control prompt snapshots survive reloads and disk reopen without affe
   if (!liveRecord?.persistence) throw new Error("Main Control persistence handle was not saved");
   expect(liveRecord.mainControlSystemPrompt).toBe("First policy");
   await reopened.resumeAgentFromPersistence(liveRecord.persistence, config, live.id);
-  expect(lastResumePrompt()).toContain("First policy");
+  expect(lastResumePrompt()).toBeUndefined();
+  await reopened.runAgent(live.id, "Resumed after daemon restart");
+  expect(promptsFor(live.id).at(-1)).toEqual(
+    expect.stringContaining(
+      "\nRestarted with different policy\n[/Workspace Main Control Instructions:",
+    ),
+  );
+  expect(promptsFor(live.id).at(-1)).not.toContain("First policy");
 
   await reopened.createAgentFromRecord(silent.id);
-  expect(client.createdConfigs.at(-1)?.daemonAppendSystemPrompt).toContain("First policy");
+  await reopened.runAgent(silent.id, "Opened silent main");
+  expect(promptsFor(silent.id)[0]).toEqual(
+    expect.stringContaining(
+      "\nRestarted with different policy\n[/Workspace Main Control Instructions:",
+    ),
+  );
   await reopened.createAgentFromRecord(legacy.id);
-  expect(client.createdConfigs.at(-1)?.daemonAppendSystemPrompt).toBe(builtInPrompt);
   expect((await reloadedStorage.get(legacy.id))?.mainControlSystemPrompt).toBeUndefined();
+  await reopened.runAgent(legacy.id, "Opened legacy main");
+  expect(promptsFor(legacy.id)[0]).toEqual(
+    expect.stringContaining(
+      "\nRestarted with different policy\n[/Workspace Main Control Instructions:",
+    ),
+  );
   await reopened.archiveSnapshot(blank.id, new Date().toISOString());
   await expect(reopened.unarchiveSnapshot(blank.id)).resolves.toBe(true);
   await ensureAgentLoaded(blank.id, {
@@ -8826,19 +8898,20 @@ test("Main Control prompt snapshots survive reloads and disk reopen without affe
     agentStorage: reloadedStorage,
     logger,
   });
-  expect(lastResumePrompt()).toBe(builtInPrompt);
+  expect(lastResumePrompt()).toBeUndefined();
   expect((await reloadedStorage.get(blank.id))?.mainControlSystemPrompt).toBe("");
   for (const agent of [child, grandchild, independent]) {
     expect((await reloadedStorage.get(agent.id))?.mainControlSystemPrompt).toBeUndefined();
   }
 });
 
-test("a live promotion delivers its saved Main Control prompt on the next provider turn", async () => {
+test("bidirectional Main Control toggle injects live instructions on enable and one-time downgrade notice on disable", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-main-turn-prompt-"));
   const storage = new AgentStorage(join(workdir, "agents"), logger);
   const received: AgentPromptInput[] = [];
   const client = new (class extends TestAgentClient {
     override async createSession(config: AgentSessionConfig) {
+      this.createdConfigs.push(config);
       return new (class extends TestAgentSession {
         override async startTurn(prompt?: AgentPromptInput) {
           if (prompt === undefined) throw new Error("Expected a provider prompt");
@@ -8856,57 +8929,272 @@ test("a live promotion delivers its saved Main Control prompt on the next provid
   const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
     workspaceId: "workspace",
   });
+  const initialSession = manager.getAgent(agent.id)?.session;
+
   manager.setMainControlAppendSystemPrompt("At promotion");
   await manager.setAgentMainControl(agent.id, true);
+  expect(manager.getAgent(agent.id)?.session).toBe(initialSession);
   manager.setMainControlAppendSystemPrompt("After promotion");
   await manager.runAgent(agent.id, "First turn");
-  expect(received[0]).toEqual(expect.stringContaining("\nAt promotion\n[/Workspace"));
+  expect(received[0]).toEqual(expect.stringContaining("\nAfter promotion\n[/Workspace"));
   await manager.runAgent(agent.id, "Second turn");
   expect(received[1]).toBe("Second turn");
 
   await manager.setAgentMainControl(agent.id, false);
+  expect(manager.getAgent(agent.id)?.session).toBe(initialSession);
   expect((await storage.get(agent.id))?.mainControlSystemPrompt).toBeUndefined();
   await manager.runAgent(agent.id, "After demotion");
-  expect(received[2]).toBe("After demotion");
+  expect(received[2]).toBe(`${MAIN_CONTROL_DOWNGRADE_NOTICE}\n\nAfter demotion`);
+  await manager.runAgent(agent.id, "Second after demotion");
+  expect(received[3]).toBe("Second after demotion");
+
   await manager.setAgentMainControl(agent.id, true);
   await manager.runAgent(agent.id, "After re-promotion");
-  expect(received[3]).toEqual(expect.stringContaining("\nAfter promotion\n[/Workspace"));
+  expect(received[4]).toEqual(expect.stringContaining("\nAfter promotion\n[/Workspace"));
+  expect(received[4]).not.toContain("[Workspace Role Updated]");
 });
 
-test("Main Control sends the saved prompt once for providers using the first turn", async () => {
-  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-main-turn-fallback-"));
-  const received: AgentPromptInput[] = [];
-  const client = new (class extends TestAgentClient {
-    override async createSession(config: AgentSessionConfig) {
-      this.createdConfigs.push(config);
-      return new (class extends TestAgentSession {
-        override async startTurn(prompt?: AgentPromptInput) {
-          if (prompt === undefined) throw new Error("Expected a provider prompt");
-          received.push(prompt);
-          return super.startTurn();
-        }
-      })(config);
-    }
-  })("antigravity");
-  const manager = new AgentManager({
-    clients: { antigravity: client },
+test("pendingMainControlDowngrade persists across daemon restart and clears on disk after one turn", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-downgrade-restart-"));
+  const storagePath = join(workdir, "agents");
+  const firstStorage = new AgentStorage(storagePath, logger);
+  const { client, receivedByAgent } = createRecordingMainControlClient(workdir);
+  const firstManager = new AgentManager({
+    clients: { codex: client },
+    registry: firstStorage,
     logger,
-    mainControlAppendSystemPrompt: "Saved policy",
+    mainControlAppendSystemPrompt: "Host main policy",
+  });
+  const managers = [firstManager];
+  onTestFinished(async () => {
+    for (const owner of managers) {
+      await Promise.all(owner.listAgents().map(({ id }) => owner.closeAgent(id)));
+    }
+    rmSync(workdir, { recursive: true, force: true });
+  });
+
+  const agent = await firstManager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+    workspaceId: "workspace",
+    labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+  });
+  await firstManager.runAgent(agent.id, "Turn while main");
+  expect(receivedByAgent.get(agent.id)?.[0]).toMatch(/^\[Workspace Main Control Instructions\]\n/);
+
+  // Demote and verify pendingMainControlDowngrade is durably written before restart.
+  await firstManager.setAgentMainControl(agent.id, false);
+  expect((await firstStorage.get(agent.id))?.pendingMainControlDowngrade).toBe(true);
+  await firstManager.closeAgent(agent.id);
+
+  // Simulate daemon restart with brand-new AgentStorage and AgentManager instances.
+  const restartedStorage = new AgentStorage(storagePath, logger);
+  const restartedManager = new AgentManager({
+    clients: { codex: client },
+    registry: restartedStorage,
+    logger,
+    mainControlAppendSystemPrompt: "Host main policy",
+  });
+  managers.push(restartedManager);
+  const persisted = await restartedStorage.get(agent.id);
+  if (!persisted?.persistence) throw new Error("Expected persisted session handle");
+  expect(persisted.pendingMainControlDowngrade).toBe(true);
+
+  await restartedManager.resumeAgentFromPersistence(
+    persisted.persistence,
+    { provider: "codex", cwd: workdir },
+    agent.id,
+  );
+  await restartedManager.runAgent(agent.id, "First turn after restart");
+  expect(receivedByAgent.get(agent.id)?.at(-1)).toBe(
+    `${MAIN_CONTROL_DOWNGRADE_NOTICE}\n\nFirst turn after restart`,
+  );
+  expect((await restartedStorage.get(agent.id))?.pendingMainControlDowngrade).toBeUndefined();
+
+  await restartedManager.runAgent(agent.id, "Second turn after restart");
+  expect(receivedByAgent.get(agent.id)?.at(-1)).toBe("Second turn after restart");
+});
+
+test("Claude, Codex, and Antigravity Main Control all use deferred turn envelopes and hot-reload live policy", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-main-turn-fallback-"));
+  const received = new Map<string, AgentPromptInput[]>();
+  const makeClient = (provider: "claude" | "codex" | "antigravity") =>
+    new (class extends TestAgentClient {
+      override async createSession(config: AgentSessionConfig) {
+        this.createdConfigs.push(config);
+        return new (class extends TestAgentSession {
+          override async startTurn(prompt?: AgentPromptInput) {
+            if (prompt === undefined) throw new Error("Expected a provider prompt");
+            const list = received.get(provider) ?? [];
+            list.push(prompt);
+            received.set(provider, list);
+            return super.startTurn();
+          }
+        })(config);
+      }
+    })(provider);
+
+  const claude = makeClient("claude");
+  const codex = makeClient("codex");
+  const antigravity = makeClient("antigravity");
+  const manager = new AgentManager({
+    clients: { claude, codex, antigravity },
+    logger,
+    mainControlAppendSystemPrompt: "Initial policy",
   });
   onTestFinished(async () => {
     for (const { id } of manager.listAgents()) await manager.closeAgent(id);
     rmSync(workdir, { recursive: true, force: true });
   });
-  const agent = await manager.createAgent({ provider: "antigravity", cwd: workdir }, undefined, {
-    workspaceId: "workspace",
+
+  const providers = [
+    { name: "claude" as const, client: claude },
+    { name: "codex" as const, client: codex },
+    { name: "antigravity" as const, client: antigravity },
+  ];
+  const agents = [];
+  for (const { name } of providers) {
+    agents.push(
+      await manager.createAgent({ provider: name, cwd: workdir }, undefined, {
+        workspaceId: `ws-${name}`,
+        labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+      }),
+    );
+  }
+  manager.setMainControlAppendSystemPrompt("Live host policy");
+  for (const agent of agents) {
+    await manager.runAgent(agent.id, "First turn");
+    await manager.runAgent(agent.id, "Second turn");
+  }
+  manager.setMainControlAppendSystemPrompt("Hot-reloaded policy");
+  for (const agent of agents) {
+    await manager.runAgent(agent.id, "Third turn");
+  }
+
+  for (const { name, client } of providers) {
+    expect(client.createdConfigs[0]?.daemonAppendSystemPrompt).toBeUndefined();
+    expect(received.get(name)).toEqual([
+      expect.stringMatching(/^\[Workspace Main Control Instructions\]\n/),
+      "Second turn",
+      expect.stringContaining("\nHot-reloaded policy\n[/Workspace Main Control Instructions:"),
+    ]);
+    expect(received.get(name)?.[0]).toContain("\nLive host policy\n[/Workspace");
+  }
+});
+
+test("reqws subrepo cwd auto-injects layer-2 ancestor constraints before layer-4 Main Control with fingerprint dedup and clean timeline", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-manager-reqws-layer2-"));
+  const reqwsRoot = join(root, "ws-req");
+  const subrepo = join(reqwsRoot, "sub-repo");
+  const normalRepo = join(root, "normal-repo");
+  mkdirSync(subrepo, { recursive: true });
+  mkdirSync(normalRepo, { recursive: true });
+  writeFileSync(join(reqwsRoot, ".req-workspace.json"), '{"name":"demo"}\n', "utf8");
+  writeFileSync(join(reqwsRoot, "AGENTS.md"), "Layer-2 workspace rule v1", "utf8");
+
+  const received = new Map<string, AgentPromptInput[]>();
+  const storage = new AgentStorage(join(root, "agents"), logger);
+  const client = new (class extends TestAgentClient {
+    override async createSession(config: AgentSessionConfig, context?: AgentLaunchContext) {
+      this.createdConfigs.push(config);
+      const agentId = context?.agentId ?? "unknown";
+      return new (class extends TestAgentSession {
+        override async startTurn(prompt?: AgentPromptInput) {
+          if (prompt !== undefined) {
+            const list = received.get(agentId) ?? [];
+            list.push(prompt);
+            received.set(agentId, list);
+          }
+          const echoed = typeof prompt === "string" ? prompt : "";
+          const turnId = `turn-${randomUUID()}`;
+          setTimeout(() => {
+            this.pushEvent({ type: "turn_started", provider: config.provider, turnId });
+            this.pushEvent({
+              type: "timeline",
+              provider: config.provider,
+              turnId,
+              item: { type: "user_message", text: echoed },
+            });
+            this.pushEvent({ type: "turn_completed", provider: config.provider, turnId });
+          }, 0);
+          return { turnId };
+        }
+      })(config);
+    }
+  })("claude");
+
+  const manager = new AgentManager({
+    clients: { claude: client },
+    registry: storage,
+    logger,
+    mainControlAppendSystemPrompt: "Layer-4 main control rule",
+  });
+  onTestFinished(async () => {
+    for (const { id } of manager.listAgents()) await manager.closeAgent(id);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // 1. Ordinary session in reqws subrepo: gets layer-2 once, zero layer-4 Main Control.
+  const subNormal = await manager.createAgent({ provider: "claude", cwd: subrepo }, undefined, {
+    workspaceId: "ws-sub-normal",
+  });
+  await manager.runAgent(subNormal.id, "Normal turn 1");
+  await manager.runAgent(subNormal.id, "Normal turn 2");
+  const subNormalTurn1 = String(received.get(subNormal.id)?.[0] ?? "");
+  expect(subNormalTurn1).toMatch(/^\[Workspace Ancestor Constraints\]\n/);
+  expect(subNormalTurn1).toContain("Layer-2 workspace rule v1");
+  expect(subNormalTurn1).not.toContain("[Workspace Main Control Instructions]");
+  expect(received.get(subNormal.id)?.[1]).toBe("Normal turn 2");
+
+  // Updating reqwsRoot/AGENTS.md re-injects layer-2 once on content fingerprint change.
+  writeFileSync(join(reqwsRoot, "AGENTS.md"), "Layer-2 workspace rule v2", "utf8");
+  await manager.runAgent(subNormal.id, "Normal turn 3");
+  expect(String(received.get(subNormal.id)?.[2] ?? "")).toContain("Layer-2 workspace rule v2");
+  await manager.runAgent(subNormal.id, "Normal turn 4");
+  expect(received.get(subNormal.id)?.[3]).toBe("Normal turn 4");
+  expect(
+    manager
+      .getTimeline(subNormal.id)
+      .flatMap((item) => (item.type === "user_message" ? [item.text] : [])),
+  ).toEqual(["Normal turn 1", "Normal turn 2", "Normal turn 3", "Normal turn 4"]);
+
+  // 2. Main Control session in reqws subrepo: layer-2 strictly BEFORE layer-4, timeline stays clean,
+  // and dynamic downgrade emits one-time [Workspace Role Updated] also stripped from timeline.
+  const subMain = await manager.createAgent({ provider: "claude", cwd: subrepo }, undefined, {
+    workspaceId: "ws-sub-main",
     labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
   });
-  manager.setMainControlAppendSystemPrompt("Current host policy");
-  await manager.runAgent(agent.id, "First turn");
-  await manager.runAgent(agent.id, "Second turn");
+  await manager.runAgent(subMain.id, "Main turn 1");
+  const subMainTurn1 = String(received.get(subMain.id)?.[0] ?? "");
+  const layer2Idx = subMainTurn1.indexOf("[Workspace Ancestor Constraints]");
+  const layer4Idx = subMainTurn1.indexOf("[Workspace Main Control Instructions]");
+  const userIdx = subMainTurn1.indexOf("Main turn 1");
+  expect(layer2Idx).toBe(0);
+  expect(layer4Idx).toBeGreaterThan(layer2Idx);
+  expect(userIdx).toBeGreaterThan(layer4Idx);
+  expect(subMainTurn1).toContain("Layer-2 workspace rule v2");
+  expect(subMainTurn1).toContain("Layer-4 main control rule");
 
-  expect(client.createdConfigs[0]?.daemonAppendSystemPrompt).toBeUndefined();
-  expect(received).toEqual([expect.stringContaining("\nSaved policy\n[/Workspace"), "Second turn"]);
+  await manager.setAgentMainControl(subMain.id, false);
+  await manager.runAgent(subMain.id, "Demoted turn 2");
+  expect(received.get(subMain.id)?.[1]).toBe(`${MAIN_CONTROL_DOWNGRADE_NOTICE}\n\nDemoted turn 2`);
+  expect(
+    manager
+      .getTimeline(subMain.id)
+      .flatMap((item) => (item.type === "user_message" ? [item.text] : [])),
+  ).toEqual(["Main turn 1", "Demoted turn 2"]);
+
+  // 3. reqwsRoot cwd and normal repo cwd: zero layer-2 duplicate injection.
+  const rootNormal = await manager.createAgent({ provider: "claude", cwd: reqwsRoot }, undefined, {
+    workspaceId: "ws-reqws-root",
+  });
+  const plainNormal = await manager.createAgent(
+    { provider: "claude", cwd: normalRepo },
+    undefined,
+    { workspaceId: "ws-plain-repo" },
+  );
+  await manager.runAgent(rootNormal.id, "At reqws root");
+  await manager.runAgent(plainNormal.id, "At normal repo");
+  expect(received.get(rootNormal.id)).toEqual(["At reqws root"]);
+  expect(received.get(plainNormal.id)).toEqual(["At normal repo"]);
 });
 
 test("task ledger records live L1 and L2 writes on the task bound to each turn", async () => {

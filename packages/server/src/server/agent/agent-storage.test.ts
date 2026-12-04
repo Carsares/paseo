@@ -984,4 +984,22 @@ describe("AgentStorage", () => {
     await storage.remove(agentId);
     expect(await new AgentStorage(storagePath, logger).hasDeletedAgent(agentId)).toBe(true);
   });
+
+  test("round-trips pendingMainControlDowngrade and keeps legacy records without it valid", async () => {
+    const agentId = "pending-downgrade-roundtrip";
+    await storage.applySnapshot({
+      ...createManagedAgent({ id: agentId }),
+      pendingMainControlDowngrade: true,
+    });
+
+    const reloaded = new AgentStorage(storagePath, logger);
+    expect((await reloaded.get(agentId))?.pendingMainControlDowngrade).toBe(true);
+
+    await storage.applySnapshot({
+      ...createManagedAgent({ id: agentId }),
+      pendingMainControlDowngrade: undefined,
+    });
+    const cleared = new AgentStorage(storagePath, logger);
+    expect((await cleared.get(agentId))?.pendingMainControlDowngrade).toBeUndefined();
+  });
 });

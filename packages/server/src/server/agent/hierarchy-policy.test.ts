@@ -44,6 +44,7 @@ import {
   computeMaxSubtreeDepth,
   hasReservedHierarchyLabels,
   isMainControlWritePermissionBlocked,
+  MAIN_CONTROL_DOWNGRADE_NOTICE,
   REMOTE_HIERARCHY_DEPTH_LABEL,
   resolveInheritedHierarchyMode,
   stripMainControlPromptHeader,
@@ -160,6 +161,33 @@ it("strips leading task ledger snapshots from replay alongside other injected he
   );
   expect(stripMainControlPromptHeader("[Workspace Task Ledger]\nIncomplete", main.id)).toBe(
     "[Workspace Task Ledger]\nIncomplete",
+  );
+});
+
+it("strips ancestor constraints and role-updated downgrade notices while leaving user text intact", () => {
+  const constraints =
+    "[Workspace Ancestor Constraints]\nSource: /ws/AGENTS.md\nFollow workspace rules.\n[/Workspace Ancestor Constraints: main]\n\n";
+  const mainInstructions =
+    "[Workspace Main Control Instructions]\nDelegate.\n[/Workspace Main Control Instructions: main]\n\n";
+  const downgrade = `${MAIN_CONTROL_DOWNGRADE_NOTICE}\n\n`;
+  const prompt = "Check the status.";
+
+  expect(stripMainControlPromptHeader(constraints + prompt, main.id)).toBe(prompt);
+  expect(stripMainControlPromptHeader(constraints + prompt, "another-agent")).toBe(
+    constraints + prompt,
+  );
+  expect(stripMainControlPromptHeader(constraints + mainInstructions + prompt, main.id)).toBe(
+    prompt,
+  );
+  expect(stripMainControlPromptHeader(constraints + downgrade + prompt, main.id)).toBe(prompt);
+  expect(stripMainControlPromptHeader(downgrade + prompt, main.id)).toBe(prompt);
+  expect(stripMainControlPromptHeader(MAIN_CONTROL_DOWNGRADE_NOTICE, main.id)).toBe("");
+  expect(stripMainControlPromptHeader(prompt + "\n" + downgrade, main.id)).toBe(
+    prompt + "\n" + downgrade,
+  );
+  const customBracket = "[Workspace Role Updated]\nUser quoted text\n[/Workspace Role Updated]\n\n";
+  expect(stripMainControlPromptHeader(customBracket + prompt, main.id)).toBe(
+    customBracket + prompt,
   );
 });
 
@@ -475,9 +503,14 @@ describe("agent orchestration", () => {
       labels: { ...worker.labels, [PARENT_REPORTING_LABEL]: EXPLICIT_PARENT_REPORTING },
     };
     expect(buildHierarchyAppendSystemPrompt({ agent: explicitWorker, ...graph })).toBe(
-      "Call report_to_parent once all verification is complete, with a concise outcome and changed files. If you need a decision from your parent to proceed, use report_to_parent with status blocked and the question.",
+      [
+        "Call report_to_parent once all verification is complete, with a concise outcome and changed files. If you need a decision from your parent to proceed, use report_to_parent with status blocked and the question.",
+        'Set report_to_parent kind to "finding" for a result, "proposal" for a recommended approach, or "confirmation" for a question requiring an answer.',
+      ].join("\n"),
     );
-    expect(buildHierarchyAppendSystemPrompt({ agent: worker, ...graph })).toBe("");
+    expect(buildHierarchyAppendSystemPrompt({ agent: worker, ...graph })).toBe(
+      'Start an automatically reported final response with "Confirmation:", "Proposal:", or "Finding:" when it asks for an answer, suggests an approach, or reports a result.',
+    );
     expect(buildHierarchyAppendSystemPrompt({ agent: root, ...graph })).toBe("");
   });
 
@@ -662,6 +695,8 @@ it("preapproves just Main Control's enabled tools on the injected Paseo server",
     await manager.reloadAgentSession(mainAgent.id);
     expect(resolveRuntimeMcpToolPolicy(launches.at(-1)!)).toEqual(expected);
     await manager.setAgentMainControl(mainAgent.id, false);
+    expect(manager.getPaseoToolPolicy(mainAgent.id)).toBeUndefined();
+    await manager.reloadAgentSession(mainAgent.id);
     expect(resolveRuntimeMcpToolPolicy(launches.at(-1)!)).toBeUndefined();
 
     expect(
@@ -698,8 +733,8 @@ it("switches live Main Control without overriding either agent's mode or Codex o
     expect(launchedConfigs.get("codex")?.at(-1)).toMatchObject({
       modeId: "full-access",
       providerOptions: { sandbox_mode: "danger-full-access", approval_policy: "on-request" },
-      daemonAppendSystemPrompt: expect.stringContaining("Workspace Main Control Coordinator"),
     });
+    expect(launchedConfigs.get("codex")?.at(-1)?.daemonAppendSystemPrompt).toBeUndefined();
     await expect(manager.setAgentMode(first.id, "workspace-write")).resolves.toBeNull();
     await expect(
       manager.setAgentOptions(first.id, {
@@ -1168,8 +1203,8 @@ it("keeps pending turns intact when either Main Control role is busy", async () 
   });
 });
 
-it("starts a new prompt on the replacement session when a Main Control switch is in progress", async () => {
-  await withAgents(async ({ manager, cwd }) => {
+it("starts a new prompt on the updated session when a Main Control switch is in progress", async () => {
+  await withAgents(async ({ manager, storage, cwd }) => {
     const agent = await manager.createAgent(
       { provider: "codex", cwd, modeId: "workspace-write" },
       undefined,
@@ -1179,26 +1214,29 @@ it("starts a new prompt on the replacement session when a Main Control switch is
     );
     const session = manager.getAgent(agent.id)?.session;
     if (!session) throw new Error("Expected a live session");
-    const closing = Promise.withResolvers<void>();
-    const releaseClose = Promise.withResolvers<void>();
-    const close = session.close.bind(session);
-    vi.spyOn(session, "close").mockImplementationOnce(async () => {
-      closing.resolve();
-      await releaseClose.promise;
-      await close();
+    const saving = Promise.withResolvers<void>();
+    const releaseSave = Promise.withResolvers<void>();
+    const applySnapshot = storage.applySnapshot.bind(storage);
+    const spy = vi.spyOn(storage, "applySnapshot").mockImplementation(async (target, options) => {
+      if (target.id === agent.id) {
+        saving.resolve();
+        await releaseSave.promise;
+      }
+      await applySnapshot(target, options);
     });
     const switchRole = manager.setAgentMainControl(agent.id, true);
     try {
-      await Promise.race([closing.promise, switchRole]);
+      await Promise.race([saving.promise, switchRole]);
       const run = manager.runAgent(agent.id, "Run after the role changes");
       expect(manager.hasInFlightRun(agent.id)).toBe(false);
-      releaseClose.resolve();
+      releaseSave.resolve();
       await switchRole;
       await expect(run).resolves.toMatchObject({ canceled: false });
-      expect(manager.getAgent(agent.id)?.session).not.toBe(session);
+      expect(manager.getAgent(agent.id)?.session).toBe(session);
       expect(manager.getAgent(agent.id)?.currentModeId).toBe("workspace-write");
     } finally {
-      releaseClose.resolve();
+      spy.mockRestore();
+      releaseSave.resolve();
       await switchRole;
     }
   });
@@ -1248,8 +1286,8 @@ it("refreshes both sets of direct children before their next turns after switchi
   });
 });
 
-it("queues an explicit replacement while the Main Control runtime is reopening", async () => {
-  await withAgents(async ({ manager, cwd, codex }) => {
+it("queues an explicit replacement while the Main Control role update is committing", async () => {
+  await withAgents(async ({ manager, storage, cwd }) => {
     const agent = await manager.createAgent(
       { provider: "codex", cwd, modeId: "workspace-write" },
       undefined,
@@ -1257,25 +1295,27 @@ it("queues an explicit replacement while the Main Control runtime is reopening",
         workspaceId: "workspace",
       },
     );
-    const reopening = Promise.withResolvers<void>();
+    const saving = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    const resume = codex.resumeSession.bind(codex);
-    vi.spyOn(codex, "resumeSession").mockImplementationOnce(async (...args) => {
-      reopening.resolve();
-      await release.promise;
-      return resume(...args);
+    const applySnapshot = storage.applySnapshot.bind(storage);
+    const spy = vi.spyOn(storage, "applySnapshot").mockImplementation(async (target, options) => {
+      if (target.id === agent.id) {
+        saving.resolve();
+        await release.promise;
+      }
+      await applySnapshot(target, options);
     });
 
     const switchRole = manager.setAgentMainControl(agent.id, true);
     try {
-      await Promise.race([reopening.promise, switchRole]);
-      expect(manager.getAgent(agent.id)).toBeNull();
+      await Promise.race([saving.promise, switchRole]);
       const turn = await manager.replaceAgentRun(agent.id, "Work in Main Control");
       release.resolve();
       const events = await Array.fromAsync(turn);
       expect(events.some((event) => event.type === "turn_completed")).toBe(true);
       expect(manager.getAgent(agent.id)?.currentModeId).toBe("workspace-write");
     } finally {
+      spy.mockRestore();
       release.resolve();
       await switchRole;
     }
@@ -1283,7 +1323,7 @@ it("queues an explicit replacement while the Main Control runtime is reopening",
 });
 
 it("waits for a parent's role change before starting an idle child's turn", async () => {
-  await withAgents(async ({ manager, cwd, launchedConfigs }) => {
+  await withAgents(async ({ manager, storage, cwd, launchedConfigs }) => {
     const options = { workspaceId: "workspace" };
     const parent = await manager.createAgent({ provider: "codex", cwd }, undefined, options);
     const childAgent = await manager.createAgent(
@@ -1294,20 +1334,20 @@ it("waits for a parent's role change before starting an idle child's turn", asyn
         labels: { [PARENT_AGENT_ID_LABEL]: parent.id },
       },
     );
-    const session = manager.getAgent(parent.id)?.session;
-    if (!session) throw new Error("Expected a live parent");
-    const closing = Promise.withResolvers<void>();
+    const saving = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    const close = session.close.bind(session);
-    vi.spyOn(session, "close").mockImplementationOnce(async () => {
-      closing.resolve();
-      await release.promise;
-      await close();
+    const applySnapshot = storage.applySnapshot.bind(storage);
+    const spy = vi.spyOn(storage, "applySnapshot").mockImplementation(async (target, opts) => {
+      if (target.id === parent.id) {
+        saving.resolve();
+        await release.promise;
+      }
+      await applySnapshot(target, opts);
     });
 
     const switchRole = manager.setAgentMainControl(parent.id, true);
     try {
-      await Promise.race([closing.promise, switchRole]);
+      await Promise.race([saving.promise, switchRole]);
       const run = manager.runAgent(childAgent.id, "Work as a lead");
       expect(manager.hasInFlightRun(childAgent.id)).toBe(false);
       release.resolve();
@@ -1316,6 +1356,7 @@ it("waits for a parent's role change before starting an idle child's turn", asyn
         "Level-1 Module Lead",
       );
     } finally {
+      spy.mockRestore();
       release.resolve();
       await switchRole;
     }
@@ -1625,7 +1666,7 @@ it("preserves Claude options, surfaces shell requests, and auto-denies file writ
     await manager.setAgentMainControl(claudeAgent.id, true);
     const mainLaunch = launchedConfigs.get("claude")?.at(-1);
     expect(mainLaunch?.providerOptions?.disallowedTools).toEqual(["WebFetch", "Bash"]);
-    expect(mainLaunch?.daemonAppendSystemPrompt).toContain("Workspace Main Control Coordinator");
+    expect(mainLaunch?.daemonAppendSystemPrompt).toBeUndefined();
     const mainPolicy = manager.getPaseoToolPolicy(claudeAgent.id);
     for (const tool of [
       "create_terminal",
@@ -1700,9 +1741,9 @@ it("preserves Claude options, surfaces shell requests, and auto-denies file writ
     ]);
 
     await manager.setAgentMainControl(claudeAgent.id, false);
-    const restoredLaunch = launchedConfigs.get("claude")?.at(-1);
-    expect(restoredLaunch?.providerOptions?.disallowedTools).toEqual(["WebFetch"]);
-    expect(restoredLaunch?.daemonAppendSystemPrompt).toBeUndefined();
+    expect(manager.getAgent(claudeAgent.id)?.config.providerOptions?.disallowedTools).toEqual([
+      "WebFetch",
+    ]);
     expect(manager.getAgent(claudeAgent.id)?.currentModeId).toBe("default");
     expect((await storage.get(claudeAgent.id))?.labels).toEqual({});
     expect(manager.getPaseoToolPolicy(claudeAgent.id)).toBeUndefined();
@@ -1722,9 +1763,16 @@ it("enforces single-hop MCP orchestration, self mode changes, and refreshes poli
       workspaceId: "ordinary-ws",
       labels: { [PARENT_AGENT_ID_LABEL]: ordinaryRoot.id },
     });
-    expect(
-      launchedConfigs.get("codex")?.every((cfg) => cfg.daemonAppendSystemPrompt === undefined),
-    ).toBe(true);
+    const ordinaryRootLaunch = launchedConfigs
+      .get("codex")
+      ?.find((cfg) => cfg.title === "Ordinary");
+    const ordinaryChildLaunch = launchedConfigs
+      .get("codex")
+      ?.find((cfg) => cfg.title === "Ordinary Child");
+    expect(ordinaryRootLaunch?.daemonAppendSystemPrompt).toBeUndefined();
+    expect(ordinaryChildLaunch?.daemonAppendSystemPrompt).toBe(
+      'Start an automatically reported final response with "Confirmation:", "Proposal:", or "Finding:" when it asks for an answer, suggests an approach, or reports a result.',
+    );
 
     const mainAgent = await manager.createAgent(
       { provider: "claude", cwd, title: "Main", modeId: "default" },

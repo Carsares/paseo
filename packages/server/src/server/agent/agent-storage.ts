@@ -151,6 +151,7 @@ const RAW_STORED_AGENT_SCHEMA = z.object({
   title: z.string().nullable().optional(),
   labels: z.record(z.string(), z.string()).default({}),
   mainControlSystemPrompt: z.string().optional(),
+  pendingMainControlDowngrade: z.boolean().optional(),
   metadata: z.record(z.string(), z.custom<JsonValue>()).default({}),
   lastStatus: AgentStatusSchema.default("closed"),
   lastUsage: STORED_AGENT_USAGE_SCHEMA.optional(),
@@ -893,6 +894,7 @@ export class AgentStorage {
           internal: hasInternalOverride ? internalOverride : (agent.internal ?? existing?.internal),
         });
         record.mainControlSystemPrompt = agent.mainControlSystemPrompt;
+        record.pendingMainControlDowngrade = agent.pendingMainControlDowngrade || undefined;
         if (confirmed) record.confirmedRewinds = appendConfirmedRewind(agent, existing, confirmed);
 
         // Preserve soft-delete/archive status across snapshot flushes. The

@@ -157,7 +157,7 @@ async function topicScenario(
   };
 }
 
-test("ACP role instructions are passed once for a legacy Main Control workspace", async () => {
+test("ACP Main Control instructions are injected once via turn envelope for a legacy Main Control workspace", async () => {
   const onStartTurn = vi.fn();
   const { firstClient, createSilentMain, manager, workspaces, send } = await topicScenario({
     legacy: true,
@@ -180,15 +180,23 @@ test("ACP role instructions are passed once for a legacy Main Control workspace"
   });
   if (result.disposition !== "turn_started") throw new Error("Expected a foreground turn");
   await result.started;
-  expect(onStartTurn).toHaveBeenCalledExactlyOnceWith(
-    expect.stringContaining("Legacy workspace request"),
-    expect.objectContaining({
-      daemonAppendSystemPrompt: expect.stringContaining(frozenInstructions),
-    }),
-    undefined,
-  );
-  expect(onStartTurn.mock.calls[0]?.[0]).not.toContain(frozenInstructions);
   await vi.waitFor(() => expect(manager.hasInFlightRun(main.id)).toBe(false));
+  expect(onStartTurn).toHaveBeenCalledOnce();
+  expect(onStartTurn.mock.calls[0]?.[0]).toMatch(/^\[Workspace Main Control Instructions\]\n/);
+  expect(onStartTurn.mock.calls[0]?.[0]).toContain(frozenInstructions);
+  expect(onStartTurn.mock.calls[0]?.[0]).toContain("Legacy workspace request");
+  expect(onStartTurn.mock.calls[0]?.[1]?.daemonAppendSystemPrompt).toBeUndefined();
+
+  const second = await sendPromptToAgent({
+    ...send,
+    agentId: main.id,
+    prompt: "Second legacy request",
+  });
+  if (second.disposition !== "turn_started") throw new Error("Expected a foreground turn");
+  await second.started;
+  await vi.waitFor(() => expect(manager.hasInFlightRun(main.id)).toBe(false));
+  expect(onStartTurn).toHaveBeenCalledTimes(2);
+  expect(onStartTurn.mock.calls[1]?.[0]).toBe("Second legacy request");
 });
 
 async function acpTaskScenario(negotiated: boolean, stdioCommand?: string[]) {
