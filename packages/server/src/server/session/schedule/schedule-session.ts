@@ -1,6 +1,17 @@
 import type pino from "pino";
 import type { SessionInboundMessage, SessionOutboundMessage } from "../../messages.js";
-import type { ScheduleService } from "../../schedule/service.js";
+import {
+  ScheduleNotFoundError,
+  ScheduleResultOffsetError,
+  ScheduleRunNotFoundError,
+  ScheduleStateConflictError,
+  type ScheduleService,
+} from "../../schedule/service.js";
+
+type ScheduleWorkbenchRequest = Extract<
+  SessionInboundMessage,
+  { type: `schedule.workbench.${string}.request` }
+>;
 
 export interface ScheduleSessionHost {
   emit(msg: SessionOutboundMessage): void;
@@ -243,6 +254,78 @@ export class ScheduleSession {
       });
     } catch (error) {
       this.emitScheduleRpcError(request, error);
+    }
+  }
+
+  async handleScheduleWorkbenchRequest(request: ScheduleWorkbenchRequest): Promise<void> {
+    const { requestId } = request;
+    try {
+      switch (request.type) {
+        case "schedule.workbench.list_plans.request":
+          this.host.emit({
+            type: "schedule.workbench.list_plans.response",
+            payload: { requestId, plans: await this.scheduleService.listWorkbenchPlans() },
+          });
+          break;
+        case "schedule.workbench.list_runs.request":
+          this.host.emit({
+            type: "schedule.workbench.list_runs.response",
+            payload: { requestId, ...(await this.scheduleService.listWorkbenchRuns(request)) },
+          });
+          break;
+        case "schedule.workbench.get_run_result.request":
+          this.host.emit({
+            type: "schedule.workbench.get_run_result.response",
+            payload: {
+              requestId,
+              result: await this.scheduleService.getWorkbenchRunResult(request),
+            },
+          });
+          break;
+        case "schedule.workbench.start_run.request":
+          this.host.emit({
+            type: "schedule.workbench.start_run.response",
+            payload: {
+              requestId,
+              runId: await this.scheduleService.startWorkbenchRun(request.scheduleId),
+            },
+          });
+          break;
+        case "schedule.workbench.update_plan.request": {
+          const { type: _type, requestId: _requestId, scheduleId, ...fields } = request;
+          this.host.emit({
+            type: "schedule.workbench.update_plan.response",
+            payload: {
+              requestId,
+              plan: await this.scheduleService.updateWorkbenchPlan({ id: scheduleId, ...fields }),
+            },
+          });
+          break;
+        }
+      }
+    } catch (error) {
+      let code = "schedule_request_failed";
+      if (error instanceof ScheduleNotFoundError || error instanceof ScheduleRunNotFoundError) {
+        code = "not_found";
+      } else if (error instanceof ScheduleStateConflictError) {
+        code = "conflict";
+      } else if (error instanceof ScheduleResultOffsetError) {
+        code = "invalid_argument";
+      } else {
+        this.logger.error(
+          { err: error, requestType: request.type },
+          "Schedule workbench request failed",
+        );
+      }
+      this.host.emit({
+        type: "rpc_error",
+        payload: {
+          requestId,
+          requestType: request.type,
+          code,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
     }
   }
 }

@@ -5800,6 +5800,12 @@ export class Session {
         return this.scheduleSession.handleScheduleRunOnceRequest(msg);
       case "schedule/update":
         return this.scheduleSession.handleScheduleUpdateRequest(msg);
+      case "schedule.workbench.list_plans.request":
+      case "schedule.workbench.list_runs.request":
+      case "schedule.workbench.get_run_result.request":
+      case "schedule.workbench.start_run.request":
+      case "schedule.workbench.update_plan.request":
+        return this.scheduleSession.handleScheduleWorkbenchRequest(msg);
       default:
         return undefined;
     }

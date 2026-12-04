@@ -1,9 +1,10 @@
 import { router, usePathname } from "expo-router";
-import { CalendarClock, History, Plus, Search } from "lucide-react-native";
+import { History, Plus, Search } from "lucide-react-native";
 import { memo, useCallback, useMemo, useRef, type ComponentType, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { View, type StyleProp, type ViewStyle } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
+import { SidebarScheduleTree } from "@/components/schedules/sidebar-schedule-tree";
 import { SidebarHeaderRow } from "@/components/sidebar/sidebar-header-row";
 import { useShortcutKeys } from "@/hooks/use-shortcut-keys";
 import { PluginSidebarItem } from "@/plugins/sidebar-items";
@@ -18,14 +19,12 @@ import { useSidebarNavItems } from "@/sidebar-nav/use-sidebar-nav-items";
 import { useKeyboardShortcutsStore } from "@/stores/keyboard-shortcuts-store";
 import { useActiveWorkspaceSelection } from "@/stores/navigation-active-workspace-store";
 import { useWorkspace } from "@/stores/session-store-hooks";
-import {
-  buildNewWorkspaceRoute,
-  buildSchedulesRoute,
-  buildSessionsRoute,
-} from "@/utils/host-routes";
+import { buildNewWorkspaceRoute, buildSessionsRoute } from "@/utils/host-routes";
 
 interface SidebarNavRowProps {
   onBeforeNavigate?: () => void;
+  /** Placed beside the header row of a multi-row nav section when it is the first item. */
+  headerTrailing?: ReactNode;
 }
 
 interface SidebarNavRowsProps extends SidebarNavRowProps {
@@ -52,7 +51,10 @@ export function SidebarNavRows({ style, onBeforeNavigate, firstRowTrailing }: Si
 
   if (visibleItems.length === 0 && !firstRowTrailing) return null;
 
-  const [firstRow, ...restRows] = visibleItems.map((item) => {
+  const [firstItem, ...restItems] = visibleItems;
+  const firstIsSchedules = firstItem?.kind === "builtin" && firstItem.id === "schedules";
+
+  const renderItem = (item: (typeof visibleItems)[number], headerTrailing?: ReactNode) => {
     if (item.kind === "plugin") {
       return (
         <PluginSidebarItem
@@ -65,20 +67,29 @@ export function SidebarNavRows({ style, onBeforeNavigate, firstRowTrailing }: Si
       );
     }
     const Row = BUILTIN_ROWS[item.id];
-    return <Row key={item.key} onBeforeNavigate={onBeforeNavigate} />;
-  });
+    return (
+      <Row key={item.key} onBeforeNavigate={onBeforeNavigate} headerTrailing={headerTrailing} />
+    );
+  };
+
+  let firstRowContent: ReactNode = null;
+  if (firstIsSchedules && firstItem) {
+    firstRowContent = renderItem(firstItem, firstRowTrailing);
+  } else if (firstRowTrailing) {
+    firstRowContent = (
+      <View style={styles.firstRow}>
+        <View style={styles.firstRowItem}>{firstItem ? renderItem(firstItem) : null}</View>
+        {firstRowTrailing}
+      </View>
+    );
+  } else if (firstItem) {
+    firstRowContent = renderItem(firstItem);
+  }
 
   return (
     <View ref={groupRef} collapsable={false} style={style}>
-      {firstRowTrailing ? (
-        <View style={styles.firstRow}>
-          <View style={styles.firstRowItem}>{firstRow}</View>
-          {firstRowTrailing}
-        </View>
-      ) : (
-        firstRow
-      )}
-      {restRows}
+      {firstRowContent}
+      {restItems.map((item) => renderItem(item))}
     </View>
   );
 }
@@ -170,23 +181,9 @@ function SidebarSearchRow() {
   );
 }
 
-function SidebarSchedulesRow({ onBeforeNavigate }: SidebarNavRowProps) {
-  const { t } = useTranslation();
-  const pathname = usePathname();
-  const handlePress = useCallback(() => {
-    onBeforeNavigate?.();
-    router.push(buildSchedulesRoute());
-  }, [onBeforeNavigate]);
-
+function SidebarSchedulesRow({ onBeforeNavigate, headerTrailing }: SidebarNavRowProps) {
   return (
-    <SidebarHeaderRow
-      icon={CalendarClock}
-      label={t(builtinSidebarNavLabelKey("schedules"))}
-      onPress={handlePress}
-      isActive={pathname.includes("/schedules")}
-      testID="sidebar-schedules"
-      variant="compact"
-    />
+    <SidebarScheduleTree onBeforeNavigate={onBeforeNavigate} headerTrailing={headerTrailing} />
   );
 }
 

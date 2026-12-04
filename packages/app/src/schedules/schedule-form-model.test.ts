@@ -387,11 +387,75 @@ describe("schedule form model", () => {
       selectedProjectOptionId: "",
       selectedModelDisplay: null,
       selectedThinkingDisplay: null,
-      archiveOnFinish: true,
+      archiveOnFinish: false,
       isolation: "local",
       effectiveIsolation: "local",
       providerResolutionByServerId: {},
+      isDirty: false,
     });
+  });
+
+  it("tracks dirty state across user edits while ignoring late snapshot hydration", () => {
+    const form = open({
+      mode: "edit",
+      schedule: scheduleOnHost({
+        serverId: "host-a",
+        serverName: "Host A",
+        cwd: "/repo/a",
+        model: "model-a",
+      }),
+      defaults: { serverId: null, projectTargets: PROJECT_TARGETS, preferences: {} },
+    });
+
+    expect(form.getState().isDirty).toBe(false);
+    form.applyProviderSnapshot("host-a", providerSnapshot(ALL_MODELS));
+    expect(form.getState().isDirty).toBe(false);
+
+    form.setName("Updated nightly");
+    expect(form.getState().isDirty).toBe(true);
+
+    form.setName("Nightly");
+    expect(form.getState().isDirty).toBe(false);
+
+    form.setExpiresAt("2027-01-15 09:30");
+    expect(form.getState().isDirty).toBe(true);
+    expect(form.getState().expiresAtError).toBeNull();
+    expect(form.getState().submitExpiresAt).toBe(new Date("2027-01-15T09:30").toISOString());
+
+    form.setExpiresAt("not-a-date");
+    expect(form.getState().expiresAtError).not.toBeNull();
+    expect(form.getState().canSubmit).toBe(false);
+
+    form.setExpiresAt("");
+    expect(form.getState().expiresAtError).toBeNull();
+    expect(form.getState().submitExpiresAt).toBeNull();
+    expect(form.getState().isDirty).toBe(false);
+
+    form.setArchiveOnFinish(true);
+    expect(form.getState().isDirty).toBe(true);
+    form.markClean();
+    expect(form.getState().isDirty).toBe(false);
+  });
+
+  it("preserves legacy undefined archiveOnFinish as true when editing", () => {
+    const legacySchedule = scheduleOnHost({
+      serverId: "host-a",
+      serverName: "Host A",
+      cwd: "/repo/a",
+      model: "model-a",
+    });
+    if (legacySchedule.target.type === "new-agent") {
+      delete legacySchedule.target.config.archiveOnFinish;
+    }
+
+    const editForm = open({
+      mode: "edit",
+      schedule: legacySchedule,
+      defaults: { serverId: null, projectTargets: PROJECT_TARGETS, preferences: {} },
+    });
+
+    expect(editForm.getState().archiveOnFinish).toBe(true);
+    expect(editForm.getState().submitArchiveOnFinish).toBe(true);
   });
 
   it("derives the host to project to model disclosure chain from model state", () => {

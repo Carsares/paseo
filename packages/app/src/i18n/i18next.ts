@@ -1,10 +1,15 @@
 import { createInstance, type BackendModule } from "i18next";
 import { initReactI18next } from "react-i18next";
+import { scheduleWorkbench } from "./domains/schedule-workbench";
 import { workspaceBlockers } from "./domains/workspace-blockers";
 import { observeI18nInit } from "./init";
 import { en } from "./resources/en";
 
-const englishTranslation = { ...en, workspaceBlockers: workspaceBlockers.en };
+const englishTranslation = {
+  ...en,
+  workspaceBlockers: workspaceBlockers.en,
+  scheduleWorkbench: scheduleWorkbench.en,
+};
 
 // Literal requires keep every locale bundled for offline use, while evaluating
 // its resource module only when selected. Synchronous reads preserve the language
@@ -42,6 +47,7 @@ const bundledTranslations: BackendModule = {
         callback(null, {
           ...require("./resources/zh-CN").zhCN,
           workspaceBlockers: workspaceBlockers["zh-CN"],
+          scheduleWorkbench: scheduleWorkbench["zh-CN"],
         });
         return;
       default:

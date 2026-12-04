@@ -18,6 +18,13 @@ import type { OwnedSubscription } from "./connection/index.js";
 export type { OwnedSubscription, SubscriptionObserver } from "./connection/index.js";
 export type { AgentTimelineLocateOptions, AgentTimelineLocatePayload } from "./daemon-client.js";
 export type {
+  ScheduleRunResult,
+  ScheduleRunWorkspace,
+  ScheduleWorkbenchCursor,
+  ScheduleWorkbenchPlan,
+  ScheduleWorkbenchRun,
+} from "@getpaseo/protocol/schedule/types";
+export type {
   MainControlAutopilotAction,
   MainControlAutopilotPauseReason,
   MainControlAutopilotScope,

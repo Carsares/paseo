@@ -1682,6 +1682,9 @@ export async function createPaseoDaemon(
         requestId: "schedule-run-finish",
       },
     );
+    if (!(await workspaceRegistry.get(workspaceId))?.archivedAt) {
+      throw new Error(`Scheduled workspace was not archived: ${workspaceId}`);
+    }
   };
   const scheduleService = new ScheduleService({
     paseoHome: config.paseoHome,
@@ -1692,6 +1695,7 @@ export async function createPaseoDaemon(
     createDirectoryWorkspace: createScheduleLocalWorkspaceExternal,
     createPaseoWorktreeWorkspace: createSchedulePaseoWorktreeExternal,
     archiveWorkspace: archiveScheduleWorkspaceExternal,
+    getWorkspace: (workspaceId) => workspaceRegistry.get(workspaceId),
   });
   await scheduleService.start();
 

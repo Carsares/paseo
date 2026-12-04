@@ -88,6 +88,9 @@ export interface ScheduleFormState {
   name: string;
   prompt: string;
   maxRuns: string;
+  expiresAt: string;
+  expiresAtError: string | null;
+  submitExpiresAt: string | null;
   cadence: ScheduleCadence;
   submitCadence: CronCadence | undefined;
   hosts: ScheduleFormHost[];
@@ -115,6 +118,7 @@ export interface ScheduleFormState {
   providerResolutionByServerId: Record<string, ProviderResolutionStatus>;
   providerSnapshotRequest: ScheduleProviderSnapshotRequest | null;
   disclosure: ScheduleDisclosureState;
+  isDirty: boolean;
   canSubmit: boolean;
   submitError: string | null;
 }
@@ -135,10 +139,12 @@ export interface ScheduleFormModel {
   setName: (value: string) => void;
   setPrompt: (value: string) => void;
   setMaxRuns: (value: string) => void;
+  setExpiresAt: (value: string) => void;
   setCadence: (value: ScheduleCadence) => void;
   setIsolation: (value: "local" | "worktree") => void;
   setArchiveOnFinish: (value: boolean) => void;
   setSubmitError: (value: string | null) => void;
+  markClean: () => void;
 }
 
 const DEFAULT_CADENCE: ScheduleCadence = { type: "every", everyMs: 60 * 60 * 1000 };
@@ -550,9 +556,93 @@ function resolveDisclosure(state: ScheduleFormState): ScheduleDisclosureState {
   };
 }
 
+function parseExpiresAtInput(raw: string): {
+  submitExpiresAt: string | null;
+  expiresAtError: string | null;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { submitExpiresAt: null, expiresAtError: null };
+  }
+  const normalized = trimmed.includes("T") ? trimmed : trimmed.replace(" ", "T");
+  const parsed = Date.parse(normalized);
+  if (!Number.isFinite(parsed)) {
+    return {
+      submitExpiresAt: null,
+      expiresAtError: "Enter a valid expiration date/time.",
+    };
+  }
+  return {
+    submitExpiresAt: new Date(parsed).toISOString(),
+    expiresAtError: null,
+  };
+}
+
+interface ScheduleFormDirtyBaseline {
+  name: string;
+  prompt: string;
+  maxRuns: string;
+  expiresAt: string;
+  cadenceKey: string;
+  selectedServerId: string | null;
+  workingDir: string;
+  selectedProvider: AgentProvider | null;
+  selectedModel: string;
+  selectedMode: string;
+  selectedThinkingOptionId: string;
+  isolation: "local" | "worktree";
+  archiveOnFinish: boolean;
+}
+
+function serializeCadenceForDirty(cadence: ScheduleCadence): string {
+  if (cadence.type === "cron") {
+    return `cron:${cadence.expression.trim()}:${cadence.timezone?.trim() ?? ""}`;
+  }
+  return `every:${cadence.everyMs}`;
+}
+
+function captureDirtyBaseline(state: ScheduleFormState): ScheduleFormDirtyBaseline {
+  return {
+    name: state.name,
+    prompt: state.prompt,
+    maxRuns: state.maxRuns,
+    expiresAt: state.expiresAt,
+    cadenceKey: serializeCadenceForDirty(state.cadence),
+    selectedServerId: state.selectedServerId,
+    workingDir: state.workingDir,
+    selectedProvider: state.selectedProvider,
+    selectedModel: state.selectedModel,
+    selectedMode: state.selectedMode,
+    selectedThinkingOptionId: state.selectedThinkingOptionId,
+    isolation: state.isolation,
+    archiveOnFinish: state.archiveOnFinish,
+  };
+}
+
+function computeIsDirty(state: ScheduleFormState, baseline: ScheduleFormDirtyBaseline): boolean {
+  return (
+    state.name !== baseline.name ||
+    state.prompt !== baseline.prompt ||
+    state.maxRuns !== baseline.maxRuns ||
+    state.expiresAt !== baseline.expiresAt ||
+    serializeCadenceForDirty(state.cadence) !== baseline.cadenceKey ||
+    state.selectedServerId !== baseline.selectedServerId ||
+    state.workingDir !== baseline.workingDir ||
+    state.selectedProvider !== baseline.selectedProvider ||
+    state.selectedModel !== baseline.selectedModel ||
+    state.selectedMode !== baseline.selectedMode ||
+    state.selectedThinkingOptionId !== baseline.selectedThinkingOptionId ||
+    state.isolation !== baseline.isolation ||
+    state.archiveOnFinish !== baseline.archiveOnFinish
+  );
+}
+
 function resolveCanSubmit(state: ScheduleFormState): boolean {
   if (state.targetKind === "agent") {
     return state.submitCadence !== undefined;
+  }
+  if (state.expiresAtError !== null) {
+    return false;
   }
   if (state.prompt.trim().length === 0) {
     return false;
@@ -604,8 +694,11 @@ function updateDerivedState(input: {
     serverId: input.state.selectedServerId,
     cwd: input.state.workingDir,
   });
+  const expiresAtParsed = parseExpiresAtInput(input.state.expiresAt);
   const nextState: ScheduleFormState = {
     ...input.state,
+    expiresAtError: expiresAtParsed.expiresAtError,
+    submitExpiresAt: expiresAtParsed.submitExpiresAt,
     hosts: [...input.hosts],
     projectOptions: buildProjectOptions(input.targets, input.state.selectedServerId),
     projectDisplay: resolveProjectDisplay({
@@ -637,6 +730,35 @@ function updateDerivedState(input: {
   return { ...nextState, disclosure, canSubmit: resolveCanSubmit({ ...nextState, disclosure }) };
 }
 
+function resolveInitialArchiveOnFinish(
+  mode: "create" | "edit",
+  config: ReturnType<typeof newAgentConfig>,
+): boolean {
+  if (mode === "create") {
+    return false;
+  }
+  return config?.archiveOnFinish ?? true;
+}
+
+function resolveInitialScheduleMeta(
+  schedule: ScheduleFormSnapshot["schedule"],
+  defaultTimezone: string | undefined,
+) {
+  const initialCadence = normalizeScheduleFormCadence(
+    schedule?.cadence ?? DEFAULT_CADENCE,
+    defaultTimezone ?? DEFAULT_TIMEZONE,
+  );
+  return {
+    name: schedule?.name ?? "",
+    prompt: schedule?.prompt ?? "",
+    maxRuns: formatInitialMaxRuns(schedule),
+    expiresAt: schedule?.expiresAt ?? "",
+    submitExpiresAt: schedule?.expiresAt ?? null,
+    initialCadence,
+    submitCadence: resolveInitialSubmitCadence(schedule, initialCadence),
+  };
+}
+
 function buildInitialState(snapshot: ScheduleFormSnapshot): ScheduleFormState {
   const selectedServerId = resolveInitialServerId(snapshot);
   const config = newAgentConfig(snapshot.schedule);
@@ -652,21 +774,21 @@ function buildInitialState(snapshot: ScheduleFormSnapshot): ScheduleFormState {
     selectedServerId,
     workingDir,
   });
-  const initialCadence = normalizeScheduleFormCadence(
-    snapshot.schedule?.cadence ?? DEFAULT_CADENCE,
-    snapshot.defaults.timezone ?? DEFAULT_TIMEZONE,
-  );
+  const meta = resolveInitialScheduleMeta(snapshot.schedule, snapshot.defaults.timezone);
   const initialModel = config?.model ?? "";
   const initialMode = config?.modeId ?? "";
   const initialThinking = config?.thinkingOptionId ?? "";
   const state: ScheduleFormState = {
     mode: snapshot.mode,
     targetKind,
-    name: snapshot.schedule?.name ?? "",
-    prompt: snapshot.schedule?.prompt ?? "",
-    maxRuns: formatInitialMaxRuns(snapshot.schedule),
-    cadence: initialCadence,
-    submitCadence: resolveInitialSubmitCadence(snapshot.schedule, initialCadence),
+    name: meta.name,
+    prompt: meta.prompt,
+    maxRuns: meta.maxRuns,
+    expiresAt: meta.expiresAt,
+    expiresAtError: null,
+    submitExpiresAt: meta.submitExpiresAt,
+    cadence: meta.initialCadence,
+    submitCadence: meta.submitCadence,
     hosts: [...snapshot.hosts],
     projectOptions: buildProjectOptions(snapshot.defaults.projectTargets, selectedServerId),
     selectedServerId,
@@ -687,7 +809,7 @@ function buildInitialState(snapshot: ScheduleFormSnapshot): ScheduleFormState {
     modelSelectorProviders: [],
     modeOptions: [],
     availableThinkingOptions: [],
-    archiveOnFinish: config?.archiveOnFinish ?? true,
+    archiveOnFinish: resolveInitialArchiveOnFinish(snapshot.mode, config),
     isolation: resolveInitialIsolation({ config, preferences: snapshot.defaults.preferences }),
     effectiveIsolation: "local",
     submitArchiveOnFinish: undefined,
@@ -703,6 +825,7 @@ function buildInitialState(snapshot: ScheduleFormSnapshot): ScheduleFormState {
       showIsolationField: false,
       showArchiveOnFinishField: false,
     },
+    isDirty: false,
     canSubmit: false,
     submitError: null,
   };
@@ -869,17 +992,35 @@ export function openScheduleForm(snapshot: ScheduleFormSnapshot): ScheduleFormMo
   let userModified = { ...INITIAL_USER_MODIFIED, isolation: false };
   const timezone = snapshot.defaults.timezone ?? DEFAULT_TIMEZONE;
   let state = buildInitialState(snapshot);
+  let baseline = captureDirtyBaseline(state);
+
+  function syncUntouchedBaseline(nextState: ScheduleFormState): void {
+    baseline = {
+      ...baseline,
+      ...(userModified.provider ? {} : { selectedProvider: nextState.selectedProvider }),
+      ...(userModified.model ? {} : { selectedModel: nextState.selectedModel }),
+      ...(userModified.modeId ? {} : { selectedMode: nextState.selectedMode }),
+      ...(userModified.thinkingOptionId
+        ? {}
+        : { selectedThinkingOptionId: nextState.selectedThinkingOptionId }),
+      ...(userModified.isolation ? {} : { isolation: nextState.isolation }),
+    };
+  }
 
   function publish(nextState: ScheduleFormState): void {
     if (closed) {
       return;
     }
-    state = updateDerivedState({
+    const derived = updateDerivedState({
       state: nextState,
       hosts,
       targets: projectTargets,
       providerEntries,
     });
+    state = {
+      ...derived,
+      isDirty: computeIsDirty(derived, baseline),
+    };
     for (const listener of listeners) {
       listener();
     }
@@ -980,7 +1121,9 @@ export function openScheduleForm(snapshot: ScheduleFormSnapshot): ScheduleFormMo
       }
       preferences = normalizedPreferences;
       seedThinkingDrafts(thinkingDrafts, preferences);
-      publish(resolvePreferences(state));
+      const resolved = resolvePreferences(state);
+      syncUntouchedBaseline(resolved);
+      publish(resolved);
     },
     applyProviderSnapshot(serverId, providerSnapshot) {
       if (closed || state.selectedServerId !== serverId) {
@@ -1006,6 +1149,7 @@ export function openScheduleForm(snapshot: ScheduleFormSnapshot): ScheduleFormMo
       if (isPendingResolution) {
         providerResolutionByServerId[serverId] = "complete";
       }
+      syncUntouchedBaseline(resolved);
       publish({
         ...resolved,
         modelSelectorProviders: buildSelectableProviderSelectorProviders(providerEntries, {
@@ -1120,8 +1264,18 @@ export function openScheduleForm(snapshot: ScheduleFormSnapshot): ScheduleFormMo
     setMaxRuns(value) {
       publish({ ...state, maxRuns: value });
     },
+    setExpiresAt(value) {
+      publish({ ...state, expiresAt: value });
+    },
     setCadence(value) {
-      const cadence = normalizeScheduleFormCadence(value, timezone);
+      const cadence =
+        value.type === "cron" && "timezone" in value
+          ? {
+              type: "cron" as const,
+              expression: value.expression,
+              ...(value.timezone?.trim() ? { timezone: value.timezone.trim() } : {}),
+            }
+          : normalizeScheduleFormCadence(value, timezone);
       publish({ ...state, cadence, submitCadence: cadence });
     },
     setIsolation(value) {
@@ -1133,6 +1287,10 @@ export function openScheduleForm(snapshot: ScheduleFormSnapshot): ScheduleFormMo
     },
     setSubmitError(value) {
       publish({ ...state, submitError: value });
+    },
+    markClean() {
+      baseline = captureDirtyBaseline(state);
+      publish(state);
     },
   };
 }

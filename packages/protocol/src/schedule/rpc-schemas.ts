@@ -1,10 +1,14 @@
 import { z } from "zod";
 import {
   ScheduleCadenceSchema,
+  ScheduleRunResultSchema,
   ScheduleRunSchema,
   ScheduleSummarySchema,
   StoredScheduleSchema,
   ScheduleTargetSchema,
+  ScheduleWorkbenchCursorSchema,
+  ScheduleWorkbenchPlanSchema,
+  ScheduleWorkbenchRunSchema,
 } from "./types.js";
 
 const ScheduleCreateNewAgentConfigSchema = ScheduleTargetSchema.options[1].shape.config;
@@ -178,4 +182,68 @@ export const ScheduleUpdateResponseSchema = z.object({
     schedule: StoredScheduleSchema.nullable(),
     error: z.string().nullable(),
   }),
+});
+
+const workbenchRequestId = z.string().max(128);
+const workbenchScheduleId = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
+const workbenchRunId = z.string().min(1).max(128);
+
+export const ScheduleWorkbenchListPlansRequestSchema = z.object({
+  type: z.literal("schedule.workbench.list_plans.request"),
+  requestId: workbenchRequestId,
+});
+export const ScheduleWorkbenchListRunsRequestSchema = z.object({
+  type: z.literal("schedule.workbench.list_runs.request"),
+  requestId: workbenchRequestId,
+  scheduleId: workbenchScheduleId,
+  cursor: ScheduleWorkbenchCursorSchema.optional(),
+  limit: z.number().int().min(1).max(50).optional(),
+});
+export const ScheduleWorkbenchGetRunResultRequestSchema = z.object({
+  type: z.literal("schedule.workbench.get_run_result.request"),
+  requestId: workbenchRequestId,
+  scheduleId: workbenchScheduleId,
+  runId: workbenchRunId,
+  offset: z.number().int().nonnegative().optional(),
+});
+export const ScheduleWorkbenchStartRunRequestSchema = z.object({
+  type: z.literal("schedule.workbench.start_run.request"),
+  requestId: workbenchRequestId,
+  scheduleId: workbenchScheduleId,
+});
+export const ScheduleWorkbenchUpdatePlanRequestSchema = ScheduleUpdateRequestSchema.extend({
+  type: z.literal("schedule.workbench.update_plan.request"),
+  requestId: workbenchRequestId,
+  scheduleId: workbenchScheduleId,
+});
+
+export const ScheduleWorkbenchListPlansResponseSchema = z.object({
+  type: z.literal("schedule.workbench.list_plans.response"),
+  payload: z.object({
+    requestId: z.string(),
+    plans: z.array(ScheduleWorkbenchPlanSchema),
+  }),
+});
+export const ScheduleWorkbenchListRunsResponseSchema = z.object({
+  type: z.literal("schedule.workbench.list_runs.response"),
+  payload: z.object({
+    requestId: z.string(),
+    runs: z.array(ScheduleWorkbenchRunSchema),
+    nextCursor: ScheduleWorkbenchCursorSchema.nullable(),
+  }),
+});
+export const ScheduleWorkbenchGetRunResultResponseSchema = z.object({
+  type: z.literal("schedule.workbench.get_run_result.response"),
+  payload: z.object({
+    requestId: z.string(),
+    result: ScheduleRunResultSchema,
+  }),
+});
+export const ScheduleWorkbenchStartRunResponseSchema = z.object({
+  type: z.literal("schedule.workbench.start_run.response"),
+  payload: z.object({ requestId: z.string(), runId: z.string() }),
+});
+export const ScheduleWorkbenchUpdatePlanResponseSchema = z.object({
+  type: z.literal("schedule.workbench.update_plan.response"),
+  payload: z.object({ requestId: z.string(), plan: ScheduleWorkbenchPlanSchema }),
 });

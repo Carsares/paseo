@@ -17,6 +17,7 @@ import type {
   FetchAggregatedSchedulesState,
 } from "@/schedules/aggregated-schedules";
 import { schedulesQueryBaseKey } from "@/schedules/aggregated-schedules";
+import { scheduleWorkbenchPlansQueryBaseKey } from "@/schedules/schedule-workbench-queries";
 import { useSessionStore } from "@/stores/session-store";
 
 export type CreateScheduleInput = Omit<CreateScheduleOptions, "requestId">;
@@ -115,6 +116,7 @@ export function useScheduleMutations({
 
   const invalidate = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: schedulesQueryBaseKey });
+    void queryClient.invalidateQueries({ queryKey: scheduleWorkbenchPlansQueryBaseKey });
   }, [queryClient]);
 
   const createMutation = useMutation({

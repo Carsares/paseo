@@ -3502,6 +3502,7 @@ export class VoiceAssistantWebSocketServer {
         projectedSubagentTimeline: true,
         wholeTurnTimeline: true,
         agentTimelineLocate: true,
+        scheduleWorkbench: true,
         // COMPAT(providerSubagentNesting): added in v0.7, remove gate after 2027-03-04.
         providerSubagentNesting: true,
         // COMPAT(workspacePinning): added in v0.1.107, remove gate after 2027-01-12.

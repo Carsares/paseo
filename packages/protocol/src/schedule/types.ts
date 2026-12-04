@@ -79,6 +79,56 @@ export const ScheduleSummarySchema = StoredScheduleSchema.omit({
 });
 export type ScheduleSummary = z.infer<typeof ScheduleSummarySchema>;
 
+export const ScheduleWorkbenchCursorSchema = z.object({
+  startedAt: z.string().max(64),
+  runId: z.string().max(128),
+});
+export type ScheduleWorkbenchCursor = z.infer<typeof ScheduleWorkbenchCursorSchema>;
+
+export const ScheduleRunWorkspaceSchema = z.object({
+  workspaceId: z.string().nullable(),
+  agentId: z.guid().nullable(),
+  state: z.enum(["active", "archived", "missing", "uncreated"]),
+});
+export type ScheduleRunWorkspace = z.infer<typeof ScheduleRunWorkspaceSchema>;
+
+export const ScheduleRunArchiveSchema = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("pending") }),
+  z.object({ state: z.literal("archived") }),
+  z.object({ state: z.literal("failed"), error: z.string() }),
+]);
+
+export const ScheduleWorkbenchRunSchema = ScheduleRunSchema.omit({
+  id: true,
+  agentId: true,
+  workspaceId: true,
+  output: true,
+}).extend({
+  runId: z.string(),
+  durationMs: z.number().nonnegative(),
+  summary: z.string().nullable(),
+  workspace: ScheduleRunWorkspaceSchema,
+  archive: ScheduleRunArchiveSchema.nullable(),
+});
+export type ScheduleWorkbenchRun = z.infer<typeof ScheduleWorkbenchRunSchema>;
+
+export const ScheduleWorkbenchPlanSchema = ScheduleSummarySchema.extend({
+  target: ScheduleTargetSchema.options[1],
+  runCount: z.number().int().nonnegative(),
+  succeededRunCount: z.number().int().nonnegative(),
+  recentRuns: z.array(ScheduleWorkbenchRunSchema),
+});
+export type ScheduleWorkbenchPlan = z.infer<typeof ScheduleWorkbenchPlanSchema>;
+
+export const ScheduleRunResultSchema = z.object({
+  state: z.enum(["running", "empty", "available"]),
+  source: z.enum(["final_assistant", "legacy_output"]).nullable(),
+  text: z.string().nullable(),
+  totalBytes: z.number().int().nonnegative(),
+  nextOffset: z.number().int().nonnegative().nullable(),
+});
+export type ScheduleRunResult = z.infer<typeof ScheduleRunResultSchema>;
+
 export interface CreateScheduleInput {
   name?: string | null;
   prompt: string;
@@ -112,4 +162,5 @@ export interface UpdateScheduleInput {
 export interface ScheduleExecutionResult {
   agentId: string | null;
   output: string | null;
+  finalAssistantText?: string | null;
 }

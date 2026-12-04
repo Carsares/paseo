@@ -1307,6 +1307,7 @@ type WorkbenchRequest = Extract<
   {
     type:
       | `checkout.git.${string}.request`
+      | `schedule.workbench.${string}.request`
       | `workspace.topic.${string}.request`
       | "workspace.tasks.set_status.request"
       | `workspace.durable_item.${string}.request`;
@@ -1316,6 +1317,7 @@ type WorkbenchOperation<T = WorkbenchRequest["type"]> = T extends `${infer Opera
   ? Operation
   : never;
 type WorkbenchFeature =
+  | "scheduleWorkbench"
   | "topicWorkbenchV1"
   | "workspaceDurableItemsV1"
   | "workspaceBlockerDispositions"
@@ -9920,6 +9922,48 @@ export class DaemonClient {
       responseType: "capture_terminal_response",
       options: { skipQueue: true },
     });
+  }
+
+  supportsScheduleWorkbench(): boolean {
+    return this.isConnected && this.lastServerInfoMessage?.features?.scheduleWorkbench === true;
+  }
+
+  async scheduleWorkbenchListPlans(
+    options: WorkbenchRequestOptions<"schedule.workbench.list_plans"> = {},
+  ): Promise<WorkbenchResponsePayload<"schedule.workbench.list_plans">> {
+    return this.sendWorkbenchRequest("schedule.workbench.list_plans", "scheduleWorkbench", options);
+  }
+
+  async scheduleWorkbenchListRuns(
+    options: WorkbenchRequestOptions<"schedule.workbench.list_runs">,
+  ): Promise<WorkbenchResponsePayload<"schedule.workbench.list_runs">> {
+    return this.sendWorkbenchRequest("schedule.workbench.list_runs", "scheduleWorkbench", options);
+  }
+
+  async scheduleWorkbenchGetRunResult(
+    options: WorkbenchRequestOptions<"schedule.workbench.get_run_result">,
+  ): Promise<WorkbenchResponsePayload<"schedule.workbench.get_run_result">> {
+    return this.sendWorkbenchRequest(
+      "schedule.workbench.get_run_result",
+      "scheduleWorkbench",
+      options,
+    );
+  }
+
+  async scheduleWorkbenchStartRun(
+    options: WorkbenchRequestOptions<"schedule.workbench.start_run">,
+  ): Promise<WorkbenchResponsePayload<"schedule.workbench.start_run">> {
+    return this.sendWorkbenchRequest("schedule.workbench.start_run", "scheduleWorkbench", options);
+  }
+
+  async scheduleWorkbenchUpdatePlan(
+    options: WorkbenchRequestOptions<"schedule.workbench.update_plan">,
+  ): Promise<WorkbenchResponsePayload<"schedule.workbench.update_plan">> {
+    return this.sendWorkbenchRequest(
+      "schedule.workbench.update_plan",
+      "scheduleWorkbench",
+      options,
+    );
   }
 
   async scheduleCreate(options: CreateScheduleOptions): Promise<ScheduleCreatePayload> {

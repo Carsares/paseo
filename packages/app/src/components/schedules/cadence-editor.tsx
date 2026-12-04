@@ -21,6 +21,9 @@ export interface CadenceEditorProps {
   onChange: (next: ScheduleCadence) => void;
   error?: string;
   size?: ControlSize;
+  showTimezone?: boolean;
+  timezoneLabel?: string;
+  timezonePlaceholder?: string;
 }
 
 const PRESET_OPTIONS: SelectFieldOption<string>[] = CADENCE_PRESET_OPTIONS.map((option) => ({
@@ -30,30 +33,52 @@ const PRESET_OPTIONS: SelectFieldOption<string>[] = CADENCE_PRESET_OPTIONS.map((
   testID: `schedule-cadence-preset-${option.id}`,
 }));
 
-function getCronPreview(expression: string, timezone: string, error: string | null): string | null {
+function getCronPreview(
+  expression: string,
+  timezone: string | undefined,
+  error: string | null,
+): string | null {
   if (error || !expression) {
     return null;
   }
   return describeCron({ type: "cron", expression, timezone }) ?? expression;
 }
 
-function buildCronCadence(expression: string, timezone: string): CronCadence {
-  return { type: "cron", expression, timezone };
+function buildCronCadence(expression: string, timezone: string | undefined): CronCadence {
+  const trimmedTz = timezone?.trim();
+  return {
+    type: "cron",
+    expression,
+    ...(trimmedTz ? { timezone: trimmedTz } : { timezone: undefined }),
+  };
 }
 
-export function CadenceEditor({ value, onChange, error, size = "md" }: CadenceEditorProps) {
+export function CadenceEditor({
+  value,
+  onChange,
+  error,
+  size = "md",
+  showTimezone = false,
+  timezoneLabel = "Timezone",
+  timezonePlaceholder = "IANA timezone (optional, e.g. UTC)",
+}: CadenceEditorProps) {
   const deviceTimeZone = useMemo(getDeviceTimeZone, []);
   const normalizedValue = normalizeScheduleFormCadence(value, deviceTimeZone);
   const [cronText, setCronText] = useState(() => normalizedValue.expression);
+  const [timezoneText, setTimezoneText] = useState(() =>
+    value.type === "cron" ? (value.timezone ?? "") : deviceTimeZone,
+  );
   const [fieldResetKey, bumpFieldResetKey] = useReducer((key: number) => key + 1, 0);
-  const cronTimeZone = normalizedValue.timezone ?? deviceTimeZone;
+  const effectiveTimeZone = showTimezone
+    ? timezoneText.trim() || undefined
+    : (normalizedValue.timezone ?? deviceTimeZone);
   const trimmedCron = cronText.trim();
   const localCronError = trimmedCron ? validateCron(trimmedCron) : null;
   const effectiveError = error ?? localCronError;
-  const preview = getCronPreview(trimmedCron, cronTimeZone, effectiveError ?? null);
+  const preview = getCronPreview(trimmedCron, effectiveTimeZone, effectiveError ?? null);
   const currentCadence = useMemo<CronCadence>(
-    () => buildCronCadence(trimmedCron, cronTimeZone),
-    [cronTimeZone, trimmedCron],
+    () => buildCronCadence(trimmedCron, effectiveTimeZone),
+    [effectiveTimeZone, trimmedCron],
   );
   const selectedPresetId = resolveCronPresetId(currentCadence);
   const selectedPresetDisplay = resolveCronPresetDisplay(currentCadence);
@@ -66,17 +91,25 @@ export function CadenceEditor({ value, onChange, error, size = "md" }: CadenceEd
       }
       setCronText(preset.expression);
       bumpFieldResetKey();
-      onChange(buildCronCadence(preset.expression, cronTimeZone));
+      onChange(buildCronCadence(preset.expression, effectiveTimeZone));
     },
-    [cronTimeZone, onChange],
+    [effectiveTimeZone, onChange],
   );
 
   const handleCronChange = useCallback(
     (text: string) => {
       setCronText(text);
-      onChange(buildCronCadence(text.trim(), cronTimeZone));
+      onChange(buildCronCadence(text.trim(), effectiveTimeZone));
     },
-    [cronTimeZone, onChange],
+    [effectiveTimeZone, onChange],
+  );
+
+  const handleTimezoneChange = useCallback(
+    (text: string) => {
+      setTimezoneText(text);
+      onChange(buildCronCadence(trimmedCron, text.trim() || undefined));
+    },
+    [onChange, trimmedCron],
   );
 
   let feedback: ReactNode = null;
@@ -117,6 +150,21 @@ export function CadenceEditor({ value, onChange, error, size = "md" }: CadenceEd
           spellCheck={false}
           style={styles.cronInput}
         />
+        {showTimezone ? (
+          <Field label={timezoneLabel}>
+            <FormTextInput
+              size={size}
+              testID="cadence-timezone-input"
+              accessibilityLabel={timezoneLabel}
+              initialValue={timezoneText}
+              onChangeText={handleTimezoneChange}
+              placeholder={timezonePlaceholder}
+              autoCapitalize="none"
+              autoCorrect={false}
+              spellCheck={false}
+            />
+          </Field>
+        ) : null}
         {feedback}
       </View>
     </Field>

@@ -2,12 +2,25 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { Logger } from "pino";
-import { StoredScheduleSchema, type ScheduleTarget } from "@getpaseo/protocol/schedule/types";
+import {
+  ScheduleRunArchiveSchema,
+  ScheduleRunSchema,
+  StoredScheduleSchema,
+  type ScheduleTarget,
+} from "@getpaseo/protocol/schedule/types";
 import { z } from "zod";
 import { writeJsonFileAtomic } from "../atomic-file.js";
 
+const PersistedScheduleRunSchema = ScheduleRunSchema.extend({
+  finalAssistantText: z.string().nullable().optional(),
+  archiveOnFinish: z.boolean().optional(),
+  archive: ScheduleRunArchiveSchema.optional(),
+});
+export type PersistedScheduleRun = z.infer<typeof PersistedScheduleRunSchema>;
+
 const PersistedScheduleSchema = StoredScheduleSchema.extend({
   callerAgentId: z.string().min(1).optional(),
+  runs: z.array(PersistedScheduleRunSchema),
 });
 export type PersistedSchedule = z.infer<typeof PersistedScheduleSchema>;
 type StoredSchedule = PersistedSchedule;

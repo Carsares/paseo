@@ -22,6 +22,9 @@ import type {
   AgentStreamEvent,
 } from "../agent/agent-sdk-types.js";
 import { createTestAgentClients } from "../test-utils/fake-agent-client.js";
+import { DaemonClient } from "../test-utils/daemon-client.js";
+import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
+import * as atomicFile from "../atomic-file.js";
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import type { ProviderSnapshotManager } from "../agent/provider-snapshot-manager.js";
 import { createWorkspaceProvisioningService } from "../session/workspace-provisioning/workspace-provisioning-service.js";
@@ -217,6 +220,7 @@ function createScheduleService(options: TestScheduleServiceOptions): ScheduleSer
         };
       }),
     archiveWorkspace: options.archiveWorkspace ?? archiveDefaultWorkspace,
+    getWorkspace: options.getWorkspace ?? (async (id) => workspaces.get(id) ?? null),
   });
 }
 
@@ -347,6 +351,379 @@ describe("ScheduleService", () => {
     // ENOTEMPTY races when AgentManager flushes a snapshot mid-cleanup.
     await agentStorage.flush();
     await rm(tempDir, { recursive: true, force: true });
+  });
+
+  test("serves the five workbench operations through the isolated WebSocket daemon", async () => {
+    const markdown = "# Report\n\n" + "汉💡\n".repeat(1500);
+    const host = await createTestPaseoDaemon({
+      paseoHomeRoot: join(tempDir, "daemon"),
+      staticDir: tempDir,
+      cleanup: false,
+      mcpEnabled: false,
+      agentClients: createTestAgentClients({ assistantText: () => markdown }),
+    });
+    const client = new DaemonClient({
+      url: `ws://127.0.0.1:${host.port}/ws`,
+      appVersion: "0.17.4",
+    });
+    try {
+      await client.connect();
+      expect(client.supportsScheduleWorkbench()).toBe(true);
+      const created = await client.scheduleCreate({
+        name: "Wire plan",
+        prompt: "Write a report",
+        cadence: { type: "every", everyMs: 60_000 },
+        target: {
+          type: "new-agent",
+          config: { provider: "codex", cwd: tempDir, archiveOnFinish: false },
+        },
+      });
+      expect(created.error).toBeNull();
+      const scheduleId = created.schedule!.id;
+      const updated = await client.scheduleWorkbenchUpdatePlan({
+        scheduleId,
+        name: "Updated wire plan",
+      });
+      expect(updated.plan.name).toBe("Updated wire plan");
+      expect((await client.scheduleWorkbenchListPlans()).plans.map((plan) => plan.id)).toEqual([
+        scheduleId,
+      ]);
+
+      const { runId } = await client.scheduleWorkbenchStartRun({ scheduleId });
+      expect(runId).toBeTruthy();
+      const runs = () => client.scheduleWorkbenchListRuns({ scheduleId });
+      await expect
+        .poll(async () => (await runs()).runs[0], { timeout: 10_000 })
+        .toMatchObject({
+          runId,
+          status: "succeeded",
+          workspace: {
+            state: "active",
+            agentId: expect.any(String),
+            workspaceId: expect.any(String),
+          },
+        });
+      const { result: first } = await client.scheduleWorkbenchGetRunResult({ scheduleId, runId });
+      expect(first).toMatchObject({
+        state: "available",
+        source: "final_assistant",
+        nextOffset: expect.any(Number),
+      });
+      const { result: rest } = await client.scheduleWorkbenchGetRunResult({
+        scheduleId,
+        runId,
+        offset: first.nextOffset!,
+      });
+      expect(rest.nextOffset).toBeNull();
+      expect(first.text! + rest.text!).toBe(markdown);
+      await expect(
+        client.scheduleWorkbenchGetRunResult({ scheduleId, runId: "unknown-run" }),
+      ).rejects.toMatchObject({ code: "not_found" });
+      const oldResponse = await client.scheduleInspect({ id: scheduleId });
+      expect(oldResponse.schedule?.runs[0]).toMatchObject({ id: runId, status: "succeeded" });
+      expect(oldResponse.schedule?.runs[0]).not.toHaveProperty("finalAssistantText");
+    } finally {
+      try {
+        await client.close();
+      } finally {
+        await host.close();
+      }
+    }
+  });
+
+  test("retries a failed outcome write without executing another run", async () => {
+    const logger = createTestLogger();
+    const logError = vi.spyOn(logger, "error");
+    const runner = vi.fn(async () => ({
+      agentId: null,
+      output: "done",
+      finalAssistantText: "done",
+    }));
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger,
+      agentManager: new AgentManager({ logger }),
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+      runner,
+    });
+    const { id } = await service.create({
+      prompt: "Finish once",
+      cadence: { type: "every", everyMs: 60_000 },
+      target: { type: "new-agent", config: { provider: "claude", cwd: tempDir } },
+    });
+    await service.pause(id);
+    const realWrite = atomicFile.writeJsonFileAtomic;
+    const diskError = new Error("Temporary schedule write failure");
+    const writer = vi
+      .spyOn(atomicFile, "writeJsonFileAtomic")
+      .mockImplementationOnce(realWrite)
+      .mockRejectedValueOnce(diskError);
+    try {
+      const runId = await service.startWorkbenchRun(id);
+      await expect
+        .poll(() => logError, { timeout: 2_000 })
+        .toHaveBeenCalledWith(
+          expect.objectContaining({ err: diskError, runId }),
+          "Failed to save scheduled run",
+        );
+      expect((await service.logs(id))[0].status).toBe("running");
+      await expect(service.startWorkbenchRun(id)).rejects.toThrow("already running");
+      await service.tick();
+      expect(await service.logs(id)).toMatchObject([{ id: runId, status: "succeeded" }]);
+      expect(runner).toHaveBeenCalledTimes(1);
+    } finally {
+      writer.mockRestore();
+      logError.mockRestore();
+    }
+  });
+
+  test("workbench claims before replying, shares the run lock, and persists final text before archiving", async () => {
+    const manager = new AgentManager({
+      logger: createTestLogger(),
+      clients: createTestAgentClients(),
+      registry: agentStorage,
+    });
+    const originalRun = manager.runAgent.bind(manager);
+    const providerStarted = Promise.withResolvers<void>();
+    const finishProvider = Promise.withResolvers<void>();
+    const archiveStarted = Promise.withResolvers<void>();
+    const finishArchive = Promise.withResolvers<void>();
+    const finalText = "\u0000".repeat(8191) + "🌏汉字\n" + "结果".repeat(9000);
+    manager.runAgent = async (...args) => {
+      const result = await originalRun(...args);
+      providerStarted.resolve();
+      await finishProvider.promise;
+      return { ...result, finalText };
+    };
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentManager: manager,
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+      archiveWorkspace: async () => {
+        archiveStarted.resolve();
+        await finishArchive.promise;
+        throw new Error("archive unavailable");
+      },
+    });
+    const schedule = await service.create({
+      prompt: "collect a full report",
+      cadence: { type: "every", everyMs: 60_000 },
+      target: { type: "new-agent", config: { provider: "claude", cwd: tempDir } },
+    });
+    const scheduleId = schedule.id;
+    const runId = await service.startWorkbenchRun(scheduleId);
+    try {
+      await providerStarted.promise;
+      expect(await service.getWorkbenchRunResult({ scheduleId, runId })).toMatchObject({
+        state: "running",
+        text: null,
+      });
+      expect((await service.inspect(scheduleId)).nextRunAt).toBe(schedule.nextRunAt);
+      await expect(service.runOnce(scheduleId)).rejects.toThrow("already running");
+      await expect(service.startWorkbenchRun(scheduleId)).rejects.toThrow("already running");
+      await service.tick();
+      await service.pause(scheduleId);
+      finishProvider.resolve();
+      await archiveStarted.promise;
+
+      const plans = await service.listWorkbenchPlans();
+      expect(plans[0]).toMatchObject({
+        status: "paused",
+        runCount: 1,
+        recentRuns: [
+          {
+            runId,
+            status: "succeeded",
+            archive: { state: "pending" },
+            workspace: { state: "active" },
+          },
+        ],
+      });
+      const fragments: string[] = [];
+      let offset: number | null = 0;
+      while (offset !== null) {
+        const page = await service.getWorkbenchRunResult({ scheduleId, runId, offset });
+        expect(page).toMatchObject({
+          state: "available",
+          source: "final_assistant",
+          totalBytes: Buffer.byteLength(finalText),
+        });
+        expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(64 * 1024);
+        fragments.push(page.text ?? "");
+        offset = page.nextOffset;
+      }
+      expect(fragments.join("")).toBe(finalText);
+      await expect(
+        service.getWorkbenchRunResult({ scheduleId, runId, offset: 8192 }),
+      ).rejects.toThrow("UTF-8 boundary");
+      expect(Buffer.byteLength(plans[0].recentRuns[0].summary ?? "")).toBeLessThanOrEqual(1024);
+      expect((await service.inspect(scheduleId)).runs[0]).not.toHaveProperty("finalAssistantText");
+    } finally {
+      finishProvider.resolve();
+      finishArchive.resolve();
+      await vi.waitFor(async () => {
+        const [plan] = await service.listWorkbenchPlans();
+        expect(plan.recentRuns[0]).toMatchObject({
+          status: "succeeded",
+          archive: { state: "failed", error: "archive unavailable" },
+        });
+      });
+    }
+  });
+
+  test("workbench pages tied run times and only attributes legacy workspaces with unique dual labels", async () => {
+    const { workspaceRegistry, createDirectoryWorkspace } =
+      await createRegistryBackedScheduleWorkspaceDeps(tempDir);
+    const workspace = await createDirectoryWorkspace({
+      cwd: tempDir,
+      firstAgentContext: { prompt: "legacy report" },
+    });
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentManager: new AgentManager({ logger: createTestLogger() }),
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      getWorkspace: (id) => workspaceRegistry.get(id),
+      now: () => now,
+    });
+    const { id: scheduleId } = await service.create({
+      prompt: "legacy report",
+      cadence: { type: "every", everyMs: 60_000 },
+      target: { type: "new-agent", config: { provider: "claude", cwd: tempDir } },
+    });
+    const iso = now.toISOString();
+    const agentId = "e385463b-b2a4-4f1f-bfcd-7cb279b6ef00";
+    const duplicateId = "d61ebc02-a9e9-4ae7-b6fc-5e1fbd81ab00";
+    const record = {
+      ...buildAgentRecord({ id: agentId, cwd: tempDir, iso }),
+      workspaceId: workspace.workspaceId,
+    };
+    const labels = { "paseo.schedule-id": scheduleId, "paseo.schedule-run": "d" };
+    await agentStorage.upsert({ ...record, labels });
+    await agentStorage.upsert({
+      ...record,
+      id: duplicateId,
+      labels: { "paseo.schedule-id": scheduleId },
+    });
+    const runs: StoredSchedule["runs"] = ["a", "b", "c", "d"].map((id) => ({
+      id,
+      scheduledFor: iso,
+      startedAt: iso,
+      endedAt: iso,
+      status: "succeeded",
+      agentId: null,
+      workspaceId: id === "c" ? "missing-workspace" : undefined,
+      output: "legacy report",
+      error: null,
+    }));
+    const store = new ScheduleStore(join(tempDir, "schedules"), createTestLogger());
+    await store.update(scheduleId, (schedule) => ({ ...schedule, runs }));
+    const first = await service.listWorkbenchRuns({ scheduleId, limit: 2 });
+    expect(first).toMatchObject({
+      nextCursor: { startedAt: iso, runId: "c" },
+      runs: [
+        { runId: "d", workspace: { state: "active", workspaceId: workspace.workspaceId, agentId } },
+        { runId: "c", workspace: { state: "missing", workspaceId: "missing-workspace" } },
+      ],
+    });
+    const second = await service.listWorkbenchRuns({
+      scheduleId,
+      cursor: first.nextCursor!,
+      limit: 2,
+    });
+    expect(second.runs.map((run) => run.runId)).toEqual(["b", "a"]);
+    expect(second.nextCursor).toBeNull();
+    expect((await service.listWorkbenchPlans())[0].recentRuns.map((run) => run.runId)).toEqual([
+      "d",
+      "c",
+      "b",
+    ]);
+    expect(await service.getWorkbenchRunResult({ scheduleId, runId: "d" })).toMatchObject({
+      source: "legacy_output",
+      text: "legacy report",
+    });
+    await workspaceRegistry.archive(workspace.workspaceId, iso);
+    expect(
+      (await service.listWorkbenchRuns({ scheduleId, limit: 1 })).runs[0].workspace.state,
+    ).toBe("archived");
+    await agentStorage.upsert({ ...record, id: duplicateId, labels });
+    expect((await service.listWorkbenchRuns({ scheduleId, limit: 1 })).runs[0].workspace).toEqual({
+      state: "uncreated",
+      workspaceId: null,
+      agentId: null,
+    });
+
+    const otherWorkspace = await createDirectoryWorkspace({
+      cwd: tempDir,
+      firstAgentContext: { prompt: "unrelated workspace" },
+    });
+    const conflictingRuns = [
+      ...runs.filter((run) => run.id !== "d"),
+      { ...runs.find((run) => run.id === "d")!, workspaceId: otherWorkspace.workspaceId, agentId },
+    ];
+    await store.update(scheduleId, (schedule) => ({ ...schedule, runs: conflictingRuns }));
+    expect((await service.listWorkbenchRuns({ scheduleId, limit: 1 })).runs[0].workspace).toEqual({
+      state: "missing",
+      workspaceId: null,
+      agentId: null,
+    });
+  });
+
+  test("deleting a claimed plan preserves the executing root and its workspace", async () => {
+    const { workspaceRegistry, createDirectoryWorkspace } =
+      await createRegistryBackedScheduleWorkspaceDeps(tempDir);
+    const workspaceCreated = Promise.withResolvers<PersistedWorkspaceRecord>();
+    const finishProvisioning = Promise.withResolvers<void>();
+    const archiveWorkspace = vi.fn(async () => {});
+    const manager = new AgentManager({
+      logger: createTestLogger(),
+      clients: createTestAgentClients(),
+      registry: agentStorage,
+    });
+    const runAgent = vi.spyOn(manager, "runAgent");
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentManager: manager,
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      getWorkspace: (id) => workspaceRegistry.get(id),
+      createDirectoryWorkspace: async (input) => {
+        const workspace = await createDirectoryWorkspace(input);
+        workspaceCreated.resolve(workspace);
+        await finishProvisioning.promise;
+        return workspace;
+      },
+      archiveWorkspace,
+      now: () => now,
+    });
+    const { id: scheduleId } = await service.create({
+      prompt: "finish this even if the plan is gone",
+      cadence: { type: "every", everyMs: 60_000 },
+      target: { type: "new-agent", config: { provider: "claude", cwd: tempDir } },
+    });
+    const finished = expect(service.runOnce(scheduleId)).rejects.toThrow("Schedule not found");
+    const { workspaceId } = await workspaceCreated.promise;
+    try {
+      await service.delete(scheduleId);
+    } finally {
+      finishProvisioning.resolve();
+      await finished;
+    }
+    expect(runAgent).toHaveBeenCalledOnce();
+    expect(archiveWorkspace).not.toHaveBeenCalled();
+    expect(await workspaceRegistry.get(workspaceId)).toMatchObject({ archivedAt: null });
+    const agents = await agentStorage.listByWorkspace(workspaceId);
+    expect(agents).toHaveLength(1);
+    expect(agents[0].archivedAt ?? null).toBeNull();
+    expect(agents[0].labels).not.toHaveProperty(PARENT_AGENT_ID_LABEL);
+    expect(await service.listWorkbenchPlans()).toEqual([]);
   });
 
   test("ticks due schedules and records run history on disk", async () => {
@@ -1044,6 +1421,8 @@ describe("ScheduleService", () => {
       expect.stringContaining(`Schedule fired (id=${schedule.id}, run=`),
       undefined,
       expect.any(ForegroundPromptStart),
+      undefined,
+      undefined,
     ]);
   });
 
@@ -1122,73 +1501,97 @@ describe("ScheduleService", () => {
     expect(await workspaceRegistry.listAll()).toEqual([]);
   });
 
-  test("archiveOnFinish=false local runs create one active workspace per run", async () => {
-    const {
-      workspaceRegistry,
-      createDirectoryWorkspace: createScheduleDirectoryWorkspace,
-      createArchiveWorkspace,
-    } = await createRegistryBackedScheduleWorkspaceDeps(tempDir);
-    const manager = new AgentManager({
-      logger: createTestLogger(),
-      clients: createTestAgentClients(),
-      registry: agentStorage,
-    });
-    const service = createScheduleService({
-      paseoHome: tempDir,
-      logger: createTestLogger(),
-      agentManager: manager,
-      agentStorage,
-      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
-      createDirectoryWorkspace: createScheduleDirectoryWorkspace,
-      archiveWorkspace: createArchiveWorkspace({
+  test.each([WORKSPACE_MAIN_ROLE, "ordinary"] as const)(
+    "local schedules created by %s start each run in an independent workspace",
+    async (role) => {
+      const {
+        workspaceRegistry,
+        createDirectoryWorkspace: createScheduleDirectoryWorkspace,
+        createArchiveWorkspace,
+      } = await createRegistryBackedScheduleWorkspaceDeps(tempDir);
+      const manager = new AgentManager({
+        logger: createTestLogger(),
+        clients: createTestAgentClients(),
+        registry: agentStorage,
+      });
+      const callerAgentId = "schedule-creator";
+      const callerWorkspaceId = "wks_caller";
+      await agentStorage.upsert({
+        id: callerAgentId,
+        provider: "codex",
+        cwd: tempDir,
+        workspaceId: callerWorkspaceId,
+        createdAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+        labels: role === WORKSPACE_MAIN_ROLE ? { [WORKSPACE_ROLE_LABEL]: role } : {},
+      });
+      const service = createScheduleService({
+        paseoHome: tempDir,
+        logger: createTestLogger(),
         agentManager: manager,
         agentStorage,
-      }),
-      now: () => now,
-    });
+        providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+        createDirectoryWorkspace: createScheduleDirectoryWorkspace,
+        archiveWorkspace: createArchiveWorkspace({
+          agentManager: manager,
+          agentStorage,
+        }),
+        now: () => now,
+      });
 
-    const created = await service.create({
-      prompt: "repeat in separate workspaces",
-      cadence: { type: "every", everyMs: 60_000 },
-      target: {
-        type: "new-agent",
-        config: {
-          provider: "claude",
-          model: "test-model",
-          cwd: tempDir,
-          archiveOnFinish: false,
-          isolation: "local",
+      const created = await service.createOrReplace({
+        callerAgentId,
+        prompt: "repeat in separate workspaces",
+        cadence: { type: "every", everyMs: 60_000 },
+        target: {
+          type: "new-agent",
+          config: {
+            provider: "claude",
+            model: "test-model",
+            cwd: tempDir,
+            archiveOnFinish: false,
+            isolation: "local",
+          },
         },
-      },
-      maxRuns: 2,
-    });
+        maxRuns: 2,
+      });
 
-    await service.tick();
-    now = new Date("2026-01-01T00:01:00.000Z");
-    await service.tick();
+      await service.tick();
+      now = new Date("2026-01-01T00:01:00.000Z");
+      await service.tick();
 
-    const inspected = await service.inspect(created.id);
-    expect(inspected.runs).toHaveLength(2);
-    const firstAgent = await agentStorage.get(inspected.runs[0]!.agentId!);
-    const secondAgent = await agentStorage.get(inspected.runs[1]!.agentId!);
-    expect(firstAgent?.workspaceId).toMatch(/^wks_/);
-    expect(secondAgent?.workspaceId).toMatch(/^wks_/);
-    expect(firstAgent?.workspaceId).not.toBe(secondAgent?.workspaceId);
-    expect(firstAgent?.archivedAt ?? null).toBeNull();
-    expect(secondAgent?.archivedAt ?? null).toBeNull();
-    expect(await workspaceRegistry.listAll()).toEqual([
-      expect.objectContaining({
-        workspaceId: firstAgent?.workspaceId,
-        cwd: tempDir,
-        archivedAt: null,
-      }),
-      expect.objectContaining({
-        workspaceId: secondAgent?.workspaceId,
-        cwd: tempDir,
-        archivedAt: null,
-      }),
-    ]);
-  });
+      const inspected = await service.inspect(created.id);
+      expect(inspected.runs).toHaveLength(2);
+      const firstAgent = await agentStorage.get(inspected.runs[0]!.agentId!);
+      const secondAgent = await agentStorage.get(inspected.runs[1]!.agentId!);
+      expect(firstAgent?.workspaceId).toMatch(/^wks_/);
+      expect(secondAgent?.workspaceId).toMatch(/^wks_/);
+      expect(firstAgent?.workspaceId).not.toBe(secondAgent?.workspaceId);
+      for (const [run, agent] of [
+        [inspected.runs[0], firstAgent],
+        [inspected.runs[1], secondAgent],
+      ] as const) {
+        expect(run).toMatchObject({ status: "succeeded", workspaceId: agent?.workspaceId });
+        expect(agent?.workspaceId).not.toBe(callerWorkspaceId);
+        expect(agent?.labels).not.toHaveProperty([PARENT_AGENT_ID_LABEL]);
+        expect(agent?.labels).not.toHaveProperty([WORKSPACE_ROLE_LABEL]);
+      }
+      expect(firstAgent?.archivedAt ?? null).toBeNull();
+      expect(secondAgent?.archivedAt ?? null).toBeNull();
+      expect(await workspaceRegistry.listAll()).toEqual([
+        expect.objectContaining({
+          workspaceId: firstAgent?.workspaceId,
+          cwd: tempDir,
+          archivedAt: null,
+        }),
+        expect.objectContaining({
+          workspaceId: secondAgent?.workspaceId,
+          cwd: tempDir,
+          archivedAt: null,
+        }),
+      ]);
+    },
+  );
 
   test("archiveOnFinish=true archives the run workspace through workspace archive", async () => {
     const {
@@ -1299,9 +1702,8 @@ describe("ScheduleService", () => {
       runOnCreate: false,
     });
 
-    await expect(
-      (service as unknown as ScheduleServiceInternals).executeSchedule(created, "run-create-fails"),
-    ).rejects.toThrow("provider misconfigured");
+    const failed = await service.runOnce(created.id);
+    expect(failed.runs[0]).toMatchObject({ status: "failed", error: "provider misconfigured" });
 
     expect(await workspaceRegistry.listAll()).toEqual([
       expect.objectContaining({
