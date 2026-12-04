@@ -2689,10 +2689,30 @@ const AgentStreamSection = memo(function AgentStreamSection({
   // A draft's timeline exists only while its first prompt creates the agent. The created agent's
   // timeline then replaces this input in the same mounted view.
   const draftTimeline = useDraftTimeline({ serverId, draft });
+  const { isWorkspaceFocused, focusPane } = usePaneFocus();
+  const handleFocusPane = useStableEvent(() => {
+    if (isWorkspaceFocused) {
+      focusPane();
+    }
+  });
   const subagentReportsConfig = useMemo(
     () =>
-      isMainControl && workspaceId ? { workspaceId, workspaceHasTopic, isPaneFocused } : undefined,
-    [isMainControl, isPaneFocused, workspaceHasTopic, workspaceId],
+      isMainControl && workspaceId
+        ? {
+            workspaceId,
+            workspaceHasTopic,
+            isPaneFocused,
+            onFocusPane: isWorkspaceFocused ? handleFocusPane : undefined,
+          }
+        : undefined,
+    [
+      handleFocusPane,
+      isMainControl,
+      isPaneFocused,
+      isWorkspaceFocused,
+      workspaceHasTopic,
+      workspaceId,
+    ],
   );
 
   if (draftTimeline) {

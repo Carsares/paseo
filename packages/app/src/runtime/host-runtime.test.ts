@@ -24,6 +24,11 @@ import { queueComposerMessage } from "@/composer/actions";
 import { createQuoteAttachment } from "@/attachments/quote";
 import { buildCanonicalSubagentReportId } from "@/agent-stream/subagent-reports/model";
 import {
+  buildSubagentReportLocatePlan,
+  locateAndMergeTimelineAnchor,
+  readSessionAppliedTimeline,
+} from "@/agent-stream/main-timeline-locate";
+import {
   buildSubagentReportScopeKey,
   useSubagentReportsStore,
 } from "@/agent-stream/subagent-reports/store";
@@ -2879,6 +2884,132 @@ async function readRegistry(storage: HostRuntimeStorage): Promise<unknown> {
 }
 
 describe("HostRuntimeStore", () => {
+  it("cancels a report jump when flushing queued live events advances the timeline epoch", async () => {
+    const host = makeHost();
+    const agentId = "timeline-agent";
+    const fake = new FakeDaemonClient();
+    const tailPage = (epoch: string) =>
+      ({
+        requestId: `tail-${epoch}`,
+        agentId,
+        agent: null,
+        direction: "tail",
+        projection: "projected",
+        epoch,
+        reset: false,
+        staleCursor: false,
+        gap: false,
+        window: { minSeq: 1, maxSeq: 1, nextSeq: 2 },
+        startCursor: { epoch, seq: 1 },
+        endCursor: { epoch, seq: 1 },
+        hasOlder: false,
+        hasNewer: false,
+        entries: [
+          {
+            seqStart: 1,
+            seqEnd: 1,
+            sourceSeqRanges: [{ startSeq: 1, endSeq: 1 }],
+            collapsed: [],
+            provider: "codex",
+            timestamp: new Date(0).toISOString(),
+            turnId: "turn-1",
+            item: { type: "assistant_message", text: `Reply from ${epoch}` },
+          },
+        ],
+        error: null,
+      }) satisfies Awaited<ReturnType<DaemonClient["fetchAgentTimeline"]>>;
+    const requestedTail = Promise.withResolvers<void>();
+    const delayedTail = Promise.withResolvers<ReturnType<typeof tailPage>>();
+    const fetchAgentTimeline = vi.fn(() => {
+      requestedTail.resolve();
+      return delayedTail.promise;
+    });
+    const locateAgentTimeline: DaemonClient["locateAgentTimeline"] = async () => ({
+      requestId: "locate-report",
+      agentId,
+      epoch: "epoch-2",
+      anchor: { kind: "assistant_reply", seq: 1 },
+    });
+    const client = Object.assign(fake, {
+      fetchAgentTimeline,
+      locateAgentTimeline,
+    }) as unknown as DaemonClient;
+    fake.setConnectionState({ status: "connected" });
+    const store = new HostRuntimeStore({
+      deps: {
+        createClient: () => client,
+        connectToDaemon: async () => ({ client, serverId: host.serverId, hostname: null }),
+        getClientId: async () => "cid_test_runtime",
+      },
+    });
+    store.syncHosts([host]);
+    await waitForHostOnline(store, host.serverId);
+    const owner = store.createViewedTimelineOwner(host.serverId, {
+      canCheckFreshness: () => false,
+      observe: () => ({ ready: Promise.resolve(), release: async () => {} }),
+      readCursor: () => undefined,
+      fetchPage: async () => tailPage("epoch-1"),
+      fetchLatestTail: async () => tailPage("epoch-1"),
+      reportError: (error) => {
+        throw error;
+      },
+    });
+    useSessionStore.getState().setViewedTimelineSync(host.serverId, owner);
+    const readTimeline = () => readSessionAppliedTimeline(host.serverId, agentId);
+    const onBeginOwnedEpochSwitch = vi.fn();
+    const observedEpochs: Array<string | undefined> = [];
+    let unsubscribe = () => {};
+    try {
+      owner.applyTimelineResponse(tailPage("epoch-1"));
+      const jump = locateAndMergeTimelineAnchor({
+        serverId: host.serverId,
+        agentId,
+        plan: buildSubagentReportLocatePlan({ id: "report:one", reportCorrelationId: "one" }),
+        supportsLocate: true,
+        client,
+        runtime: store,
+        getPresentation: () => ({ tail: [], head: [], sourceTail: [], sourceHead: [] }),
+        isCurrentRequest: () => true,
+        epochGuard: { onBeginOwnedEpochSwitch },
+      });
+      await requestedTail.promise;
+      unsubscribe = useSessionStore.subscribe((state, previous) => {
+        const epoch = state.sessions[host.serverId]?.agentTimelineCursor.get(agentId)?.epoch;
+        const previousEpoch =
+          previous.sessions[host.serverId]?.agentTimelineCursor.get(agentId)?.epoch;
+        if (epoch !== previousEpoch) observedEpochs.push(epoch);
+      });
+
+      owner.applyStreamEvent(agentId, {
+        event: {
+          type: "timeline",
+          provider: "codex",
+          item: { type: "assistant_message", text: "Live reply from epoch-3" },
+        },
+        seq: 1,
+        epoch: "epoch-3",
+        timestamp: new Date(0),
+      });
+      expect(readTimeline()?.cursor?.epoch).toBe("epoch-1");
+      delayedTail.resolve(tailPage("epoch-2"));
+
+      const result = await jump;
+      expect(observedEpochs).toEqual(["epoch-3"]);
+      expect(readTimeline()?.cursor).toEqual({ epoch: "epoch-3", startSeq: 1, endSeq: 1 });
+      expect(result).toEqual({ status: "cancelled" });
+      expect(onBeginOwnedEpochSwitch).not.toHaveBeenCalled();
+      expect(fetchAgentTimeline).toHaveBeenCalledExactlyOnceWith(
+        agentId,
+        expect.objectContaining({ direction: "tail" }),
+      );
+    } finally {
+      unsubscribe();
+      owner.dispose();
+      store.syncHosts([]);
+      useSessionStore.getState().clearSession(host.serverId);
+    }
+  });
+
   it.each([
     { capable: true, requested: true, boundary: 5 },
     { capable: true, requested: false, boundary: undefined },

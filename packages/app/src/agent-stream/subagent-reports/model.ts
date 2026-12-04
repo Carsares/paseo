@@ -8,7 +8,6 @@ import { extractSubagentPreviewText, resolveSourceDisplayTitle } from "../reply-
 export type SubagentReportSortMode = "lastActive" | "created";
 export type SubagentReportDirectoryTab = "confirmations" | "conclusions";
 
-export const SUBAGENT_REPORT_PAGE_SIZE = 7;
 export const SUBAGENT_REPORT_KIND_ORDER: readonly AgentReportKind[] = [
   "confirmation",
   "proposal",
@@ -130,6 +129,36 @@ export interface SubagentReportGroupPageSlice {
   total: number;
   items: SubagentReportEntry[];
   showPager: boolean;
+}
+
+export interface SubagentReportDynamicPageMetrics {
+  /** Actual constrained list viewport height (`H`) in CSS pixels / logical points. */
+  availableHeight: number;
+  /** Total vertical padding inside the list scroll container (`P`). */
+  verticalPadding: number;
+  /** Vertical gap between adjacent rows (`G`). */
+  rowGap: number;
+  /** Single report row height (`R`). */
+  rowHeight: number;
+  /**
+   * Vertical height reserved for the pager including its own spacing (`F`),
+   * such that `k` rows + pager fit inside `H` iff `P + k * (R + G) + F <= H`.
+   */
+  pagerHeight: number;
+}
+
+export interface SubagentReportDynamicPageCapacity {
+  /** Max items that fit without rendering the pager: `floor((H - P + G) / (R + G))`. */
+  maxItemsWithoutPager: number;
+  /** Items per page when pagination is active: `max(1, floor((H - P - F) / (R + G)))`. */
+  pageSizeWithPager: number;
+}
+
+export interface ResolveAnchoredReportPageInput {
+  items: readonly Pick<SubagentReportEntry, "id">[];
+  anchorReportId: string | null;
+  anchorIndex: number;
+  capacity: SubagentReportDynamicPageCapacity;
 }
 
 export interface SubagentReportLocation {
@@ -882,19 +911,141 @@ export function resolveDefaultDirectoryTab(
   return "confirmations";
 }
 
+function normalizeReportPageSize(pageSize: number): number {
+  return Number.isFinite(pageSize) ? Math.max(1, Math.floor(pageSize)) : 1;
+}
+
+function normalizeRequestedPage(requestedPage: number | undefined): number {
+  return typeof requestedPage === "number" && Number.isFinite(requestedPage)
+    ? Math.max(1, Math.floor(requestedPage))
+    : 1;
+}
+
+/**
+ * Computes dynamic per-viewport report capacity from the actual constrained list height:
+ * - Without pager: `floor((H - P + G) / (R + G))`
+ * - With pager: `max(1, floor((H - P - F) / (R + G)))`, where `F` includes pager spacing.
+ */
+export function resolveDynamicReportPageCapacity(
+  metrics: SubagentReportDynamicPageMetrics,
+): SubagentReportDynamicPageCapacity {
+  const availableHeight = Number.isFinite(metrics.availableHeight)
+    ? Math.max(0, Math.floor(metrics.availableHeight))
+    : 0;
+  const verticalPadding = Number.isFinite(metrics.verticalPadding)
+    ? Math.max(0, metrics.verticalPadding)
+    : 0;
+  const rowGap = Number.isFinite(metrics.rowGap) ? Math.max(0, metrics.rowGap) : 0;
+  const rowHeight =
+    Number.isFinite(metrics.rowHeight) && metrics.rowHeight > 0 ? metrics.rowHeight : 1;
+  const pagerHeight = Number.isFinite(metrics.pagerHeight) ? Math.max(0, metrics.pagerHeight) : 0;
+  const stride = rowHeight + rowGap;
+
+  const maxItemsWithoutPager = Math.max(
+    0,
+    Math.floor((availableHeight - verticalPadding + rowGap) / stride),
+  );
+  const pageSizeWithPager = Math.max(
+    1,
+    Math.floor((availableHeight - verticalPadding - pagerHeight) / stride),
+  );
+
+  return { maxItemsWithoutPager, pageSizeWithPager };
+}
+
+export function areDynamicReportPageCapacitiesEqual(
+  left: SubagentReportDynamicPageCapacity | null,
+  right: SubagentReportDynamicPageCapacity | null,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.maxItemsWithoutPager === right.maxItemsWithoutPager &&
+    left.pageSizeWithPager === right.pageSizeWithPager
+  );
+}
+
+/**
+ * Slices a tab's report list against a measured dynamic capacity.
+ * When all items fit within `maxItemsWithoutPager`, renders every item on page 1 with no pager.
+ */
+export function sliceDynamicReportPage(
+  items: readonly SubagentReportEntry[],
+  requestedPage: number,
+  capacity: SubagentReportDynamicPageCapacity,
+): SubagentReportGroupPageSlice {
+  const total = items.length;
+  if (total === 0) {
+    return {
+      page: 1,
+      totalPages: 1,
+      startIndex: 0,
+      endIndex: 0,
+      total: 0,
+      items: [],
+      showPager: false,
+    };
+  }
+  const withoutPagerLimit = Math.max(
+    1,
+    Number.isFinite(capacity.maxItemsWithoutPager) ? Math.floor(capacity.maxItemsWithoutPager) : 0,
+  );
+  if (total <= withoutPagerLimit) {
+    return {
+      page: 1,
+      totalPages: 1,
+      startIndex: 0,
+      endIndex: total,
+      total,
+      items: items.slice(),
+      showPager: false,
+    };
+  }
+  return sliceReportGroupPage(items, requestedPage, capacity.pageSizeWithPager);
+}
+
+/**
+ * Recomputes a tab's page after a viewport resize using the previous page-top `reportId`,
+ * falling back to its prior 0-based order index when that item is no longer present,
+ * and atomically clamping to the new page range.
+ */
+export function resolveAnchoredDynamicReportPage(input: ResolveAnchoredReportPageInput): number {
+  const { items, anchorReportId, anchorIndex, capacity } = input;
+  const total = items.length;
+  if (total === 0) return 1;
+
+  const withoutPagerLimit = Math.max(
+    1,
+    Number.isFinite(capacity.maxItemsWithoutPager) ? Math.floor(capacity.maxItemsWithoutPager) : 0,
+  );
+  if (total <= withoutPagerLimit) return 1;
+
+  const pageSize = normalizeReportPageSize(capacity.pageSizeWithPager);
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const matchedIndex = anchorReportId ? items.findIndex((item) => item.id === anchorReportId) : -1;
+  const fallbackIndex = Number.isFinite(anchorIndex)
+    ? Math.min(Math.max(0, Math.floor(anchorIndex)), total - 1)
+    : 0;
+  const effectiveIndex = matchedIndex >= 0 ? matchedIndex : fallbackIndex;
+  const rawPage = Math.floor(effectiveIndex / pageSize) + 1;
+  return Math.min(totalPages, Math.max(1, rawPage));
+}
+
 export function clampReportGroupPages(
   groups: readonly SubagentReportGroup[],
   pages: Partial<Record<AgentReportKind, number>>,
+  pageSize: number,
 ): Record<AgentReportKind, number> {
+  const safePageSize = normalizeReportPageSize(pageSize);
   const clamped: Record<AgentReportKind, number> = {
     confirmation: 1,
     proposal: 1,
     finding: 1,
   };
   for (const group of groups) {
-    const totalPages = Math.max(1, Math.ceil(group.items.length / SUBAGENT_REPORT_PAGE_SIZE));
-    const requested = pages[group.kind] ?? 1;
-    clamped[group.kind] = Math.min(totalPages, Math.max(1, requested));
+    const totalPages = Math.max(1, Math.ceil(group.items.length / safePageSize));
+    const requested = normalizeRequestedPage(pages[group.kind]);
+    clamped[group.kind] = Math.min(totalPages, requested);
   }
   return clamped;
 }
@@ -902,11 +1053,14 @@ export function clampReportGroupPages(
 /**
  * Clamps persisted `groupPages` for the two-tab directory where `confirmation` backs the
  * `confirmations` tab and `finding` backs the combined `conclusions` (`proposal` + `finding`) tab.
+ * When `pageSize` is omitted (legacy 2-arg caller), bounds pages only by item count (`pageSize = 1`).
  */
 export function clampDirectoryGroupPages(
   groups: readonly SubagentReportGroup[],
   pages: Partial<Record<AgentReportKind, number>>,
+  pageSize?: number,
 ): Record<AgentReportKind, number> {
+  const safePageSize = pageSize === undefined ? 1 : normalizeReportPageSize(pageSize);
   let confirmationCount = 0;
   let proposalCount = 0;
   let conclusionCount = 0;
@@ -919,8 +1073,8 @@ export function clampDirectoryGroupPages(
     }
   }
   const clampCount = (count: number, requested: number | undefined): number => {
-    const totalPages = Math.max(1, Math.ceil(count / SUBAGENT_REPORT_PAGE_SIZE));
-    return Math.min(totalPages, Math.max(1, requested ?? 1));
+    const totalPages = Math.max(1, Math.ceil(count / safePageSize));
+    return Math.min(totalPages, normalizeRequestedPage(requested));
   };
   return {
     confirmation: clampCount(confirmationCount, pages.confirmation),
@@ -932,12 +1086,14 @@ export function clampDirectoryGroupPages(
 export function sliceReportGroupPage(
   items: readonly SubagentReportEntry[],
   requestedPage: number,
+  pageSize: number,
 ): SubagentReportGroupPageSlice {
+  const safePageSize = normalizeReportPageSize(pageSize);
   const total = items.length;
-  const totalPages = Math.max(1, Math.ceil(total / SUBAGENT_REPORT_PAGE_SIZE));
-  const page = Math.min(totalPages, Math.max(1, requestedPage));
-  const startIndex = (page - 1) * SUBAGENT_REPORT_PAGE_SIZE;
-  const endIndex = Math.min(total, startIndex + SUBAGENT_REPORT_PAGE_SIZE);
+  const totalPages = Math.max(1, Math.ceil(total / safePageSize));
+  const page = Math.min(totalPages, normalizeRequestedPage(requestedPage));
+  const startIndex = (page - 1) * safePageSize;
+  const endIndex = Math.min(total, startIndex + safePageSize);
   return {
     page,
     totalPages,
@@ -945,21 +1101,26 @@ export function sliceReportGroupPage(
     endIndex,
     total,
     items: items.slice(startIndex, endIndex),
-    showPager: total > SUBAGENT_REPORT_PAGE_SIZE,
+    showPager: total > safePageSize,
   };
 }
 
 export function locateReportInGroups(
   groups: readonly SubagentReportGroup[],
   reportId: string,
+  pageSize?: number,
 ): SubagentReportLocation | null {
   for (const group of groups) {
     const index = group.items.findIndex((item) => item.id === reportId);
     if (index >= 0) {
+      const safePageSize =
+        pageSize === undefined
+          ? Math.max(1, group.items.length)
+          : normalizeReportPageSize(pageSize);
       return {
         kind: group.kind,
-        page: Math.floor(index / SUBAGENT_REPORT_PAGE_SIZE) + 1,
-        totalPages: Math.max(1, Math.ceil(group.items.length / SUBAGENT_REPORT_PAGE_SIZE)),
+        page: Math.floor(index / safePageSize) + 1,
+        totalPages: Math.max(1, Math.ceil(group.items.length / safePageSize)),
         index,
       };
     }
@@ -1184,6 +1345,74 @@ export function planUnloadedTimelineSubagentReportJump(input: {
   }
 
   return { kind: "stay_timeline" };
+}
+
+export type SubagentReportDirectorySurface = "rail" | "drawer";
+
+export interface SubagentReportTabPageAnchor {
+  page: number;
+  anchorReportId: string | null;
+  anchorIndex: number;
+}
+
+export interface SubagentReportDrawerStageGeometryInput {
+  overlayTop: number;
+  overlayBottom: number;
+  hostBottom: number;
+  bottomClearance: number;
+  compact: boolean;
+}
+
+export interface SubagentReportDrawerStageGeometry {
+  topInset: number;
+  bottomInset: number;
+  compactPanelHeight: number | null;
+}
+
+const COMPACT_DRAWER_FLOATED_RATIO = 0.85;
+const MIN_COMPACT_FLOATED_DRAWER_HEIGHT = 240;
+
+export const DEFAULT_SUBAGENT_REPORT_DRAWER_STAGE_GEOMETRY: SubagentReportDrawerStageGeometry = {
+  topInset: 0,
+  bottomInset: 0,
+  compactPanelHeight: null,
+};
+
+/**
+ * Computes modal drawer stage insets so the drawer stays strictly above the owning pane's
+ * bottom track lane (`hostBottom - bottomClearance`) on both web and native without ever trading
+ * away zero task-bar overlap for a fixed minimum height.
+ */
+export function resolveSubagentReportDrawerStageGeometry(
+  input: SubagentReportDrawerStageGeometryInput,
+): SubagentReportDrawerStageGeometry {
+  const safeOverlayTop = Number.isFinite(input.overlayTop) ? Math.max(0, input.overlayTop) : 0;
+  const topInset = Math.ceil(safeOverlayTop);
+  const overlayHeight = Math.max(0, input.overlayBottom - safeOverlayTop);
+  if (!(overlayHeight > 0)) {
+    return { ...DEFAULT_SUBAGENT_REPORT_DRAWER_STAGE_GEOMETRY, topInset };
+  }
+  const safeClearance = Number.isFinite(input.bottomClearance)
+    ? Math.max(0, input.bottomClearance)
+    : 0;
+  const safeBottomY = input.hostBottom - safeClearance;
+  const rawBottomInset = Math.max(0, Math.ceil(input.overlayBottom - safeBottomY));
+  const maxBottomInset = Math.max(0, Math.floor(overlayHeight - 1));
+  const bottomInset = Math.min(rawBottomInset, maxBottomInset);
+
+  if (!input.compact || bottomInset <= 0) {
+    return { topInset, bottomInset, compactPanelHeight: null };
+  }
+
+  const availableHeight = Math.max(0, Math.floor(overlayHeight - bottomInset));
+  if (!(availableHeight > 0)) {
+    return { topInset, bottomInset, compactPanelHeight: null };
+  }
+
+  const preferredHeight = Math.round(availableHeight * COMPACT_DRAWER_FLOATED_RATIO);
+  const minCompactHeight = Math.min(availableHeight, MIN_COMPACT_FLOATED_DRAWER_HEIGHT);
+  const compactPanelHeight = Math.min(availableHeight, Math.max(preferredHeight, minCompactHeight));
+  return { topInset, bottomInset, compactPanelHeight };
 }
 
 export function formatReportTimestamp(timestampMs: number, nowMs = Date.now()): string {

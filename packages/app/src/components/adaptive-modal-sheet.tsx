@@ -88,6 +88,47 @@ const styles = StyleSheet.create((theme) => ({
   nativeDialogBackground: {
     backgroundColor: "transparent",
   },
+  nativeBoundedBackdrop: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: "rgba(0,0,0,0.35)",
+  },
+  nativeBoundedStage: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    alignItems: "flex-end",
+    justifyContent: "flex-start",
+  },
+  nativeBoundedStageCompact: {
+    alignItems: "center",
+    justifyContent: "flex-end",
+  },
+  nativeBoundedPanel: {
+    width: "100%",
+    maxWidth: 420,
+    height: "100%",
+    minHeight: 0,
+    backgroundColor: theme.colors.surface0,
+    borderTopLeftRadius: theme.borderRadius.lg,
+    borderBottomLeftRadius: theme.borderRadius.lg,
+    overflow: "hidden",
+  },
+  nativeBoundedPanelCompact: {
+    maxWidth: "100%",
+    height: "75%",
+    maxHeight: "90%",
+    borderTopLeftRadius: theme.borderRadius.lg,
+    borderTopRightRadius: theme.borderRadius.lg,
+    borderBottomLeftRadius: 0,
+    borderBottomRightRadius: 0,
+  },
+  nativeBoundedPanelCompactFloated: {
+    maxHeight: "100%",
+    borderBottomLeftRadius: theme.borderRadius.lg,
+    borderBottomRightRadius: theme.borderRadius.lg,
+    borderBottomWidth: theme.borderWidth[1],
+    borderBottomColor: theme.colors.border,
+  },
   desktopOverlay: {
     ...StyleSheet.absoluteFill,
     backgroundColor: "rgba(0,0,0,0.55)",
@@ -563,6 +604,14 @@ export function SheetFooter({
   return <View style={[styles.footer, style]}>{children}</View>;
 }
 
+export interface NativeSheetStageBounds {
+  topInset: number;
+  bottomInset: number;
+  compact: boolean;
+  compactPanelHeight: number | null;
+  safeAreaBottom?: number;
+}
+
 export interface AdaptiveModalSheetProps {
   /**
    * The title row with the close button. Leave it out when the body draws its own chrome, such as
@@ -597,6 +646,80 @@ export interface AdaptiveModalSheetProps {
   contentStyle?: StyleProp<ViewStyle>;
   /** Re-establishes caller-owned contexts inside the native or compact sheet portal. */
   contextBridge?: ContextBridge | null;
+  /**
+   * Optional native-only stage bounds measured from an owning pane boundary so a drawer stays
+   * strictly above bottom track pills without changing any default sheet caller.
+   */
+  nativeStageBounds?: NativeSheetStageBounds | null;
+}
+
+function NativeBoundedStageContent({
+  bounds,
+  dismissLabel,
+  onClose,
+  modalLayer,
+  contentStyle,
+  testID,
+  children,
+}: {
+  bounds: NativeSheetStageBounds;
+  dismissLabel: string;
+  onClose: () => void;
+  modalLayer: number;
+  contentStyle?: StyleProp<ViewStyle>;
+  testID?: string;
+  children: ReactNode;
+}) {
+  const stageStyle = useMemo(
+    () => [
+      styles.nativeBoundedStage,
+      bounds.compact && styles.nativeBoundedStageCompact,
+      {
+        top: Math.max(0, bounds.topInset),
+        bottom: Math.max(0, bounds.bottomInset),
+      },
+    ],
+    [bounds.bottomInset, bounds.compact, bounds.topInset],
+  );
+  const panelStyle = useMemo(() => {
+    const dynamic: ViewStyle = {};
+    if (bounds.compactPanelHeight !== null) {
+      dynamic.height = bounds.compactPanelHeight;
+    }
+    const safeAreaBottom = bounds.safeAreaBottom ?? 0;
+    const needsBottomInset = bounds.compact && bounds.bottomInset <= 0 && safeAreaBottom > 0;
+    return [
+      styles.nativeBoundedPanel,
+      bounds.compact && styles.nativeBoundedPanelCompact,
+      bounds.compact && bounds.bottomInset > 0 && styles.nativeBoundedPanelCompactFloated,
+      dynamic,
+      contentStyle,
+      needsBottomInset && { paddingBottom: safeAreaBottom },
+    ];
+  }, [
+    bounds.bottomInset,
+    bounds.compact,
+    bounds.compactPanelHeight,
+    bounds.safeAreaBottom,
+    contentStyle,
+  ]);
+
+  return (
+    <View style={styles.nativeDialogSurface}>
+      <View style={styles.nativeBoundedBackdrop}>
+        <DismissBackdrop label={dismissLabel} onPress={onClose} />
+        <View
+          pointerEvents="box-none"
+          style={stageStyle}
+          testID={testID ? `${testID}-stage` : undefined}
+        >
+          <View style={panelStyle} testID={testID} accessibilityViewIsModal>
+            <OverlayLayerProvider layer={modalLayer}>{children}</OverlayLayerProvider>
+          </View>
+        </View>
+      </View>
+    </View>
+  );
 }
 
 /**
@@ -696,6 +819,7 @@ export function AdaptiveModalSheet({
   contentStyle,
   bodyStyle,
   contextBridge = null,
+  nativeStageBounds = null,
 }: AdaptiveModalSheetProps) {
   const { t } = useTranslation();
   const isMobile = useIsCompactFormFactor();
@@ -785,6 +909,40 @@ export function AdaptiveModalSheet({
     }, WEB_EXIT_DURATION_MS);
     return () => window.clearTimeout(timeout);
   }, [visible, isMobile, onDismiss, shouldRenderWeb]);
+
+  if (!isWeb && nativeStageBounds != null) {
+    return (
+      <IsolatedBottomSheetModal
+        ref={sheetRef}
+        contextBridge={contextBridge}
+        snapPoints={NATIVE_DIALOG_SNAP_POINTS}
+        index={0}
+        enableDynamicSizing={false}
+        onChange={handleSheetChange}
+        onDismiss={handleDismiss}
+        handleComponent={null}
+        backgroundStyle={styles.nativeDialogBackground}
+        enablePanDownToClose={false}
+        enableHandlePanningGesture={false}
+        enableContentPanningGesture={false}
+        keyboardBehavior="extend"
+        keyboardBlurBehavior="restore"
+        accessible={false}
+        presentation={presentation}
+      >
+        <NativeBoundedStageContent
+          bounds={nativeStageBounds}
+          dismissLabel={t("common.actions.dismiss")}
+          onClose={onClose}
+          modalLayer={modalLayer}
+          contentStyle={contentStyle}
+          testID={testID}
+        >
+          {children}
+        </NativeBoundedStageContent>
+      </IsolatedBottomSheetModal>
+    );
+  }
 
   if (isMobile) {
     return (

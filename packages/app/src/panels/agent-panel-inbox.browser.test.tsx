@@ -352,14 +352,16 @@ function ConversationPane({
   children,
   paneHost = pane.host,
   paneValue = paneHost === "sheet" ? sheetPane : pane,
+  paneFocusValue = paneFocus,
 }: {
   children: ReactNode;
   paneHost?: PaneContextValue["host"];
   paneValue?: PaneContextValue;
+  paneFocusValue?: ReturnType<typeof createPaneFocusContextValue>;
 }) {
   return (
     <PaneProvider value={paneValue}>
-      <PaneFocusProvider value={paneFocus}>
+      <PaneFocusProvider value={paneFocusValue}>
         <DiffDocumentWorkspaceCacheProvider>
           <SheetPaneHostProvider value={sheetHost}>
             <KeyboardProvider>
@@ -7370,5 +7372,357 @@ it("never lets a visible old conclusion clear a newer attentionTimestamp in a le
     window.dispatchEvent(new Event("focus"));
     useSidebarActionableWorkspacesStore.getState().reset();
     appQueryClient.clear();
+  }
+});
+
+it("activates an unfocused split pane on confirmation click, keeps timeline anchored after draft bind + composer focus, and prevents superseded confirmations from mutating the draft", async () => {
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const splitEpoch = "split-confirm-epoch";
+  let resolveSlowConfirm2Locate: (() => void) | null = null;
+  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+    requestId: "entries-split-confirm",
+    workspaceId: pane.workspaceId,
+    entries: [],
+    error: null,
+  });
+  vi.spyOn(client, "locateAgentTimeline").mockImplementation(
+    (req) =>
+      new Promise((resolve) => {
+        if (req.reportCorrelationId === "split-confirm-1") {
+          resolve({
+            requestId: "loc-1",
+            agentId,
+            epoch: splitEpoch,
+            anchor: { kind: "user_question", seq: 1 },
+            error: null,
+          });
+          return;
+        }
+        if (req.reportCorrelationId === "split-confirm-2") {
+          resolveSlowConfirm2Locate = () =>
+            resolve({
+              requestId: "loc-2",
+              agentId,
+              epoch: splitEpoch,
+              anchor: { kind: "user_question", seq: 3 },
+              error: null,
+            });
+          return;
+        }
+        resolve({
+          requestId: "loc-3",
+          agentId,
+          epoch: splitEpoch,
+          anchor: { kind: "assistant_reply", seq: 6 },
+          error: null,
+        });
+      }),
+  );
+
+  try {
+    useSubagentReportsStore.setState({
+      scopes: {},
+      summaryByScope: {},
+      pendingHighlightByScope: {},
+      pendingReportRepliesByScope: {},
+      inFlightReportReplies: {},
+    });
+    mockConversationHost(client);
+    const runtime = getHostRuntimeStore();
+    const originalGetClient = runtime.getClient.bind(runtime);
+    vi.spyOn(runtime, "getClient").mockImplementation((id) =>
+      id === serverId ? client : originalGetClient(id),
+    );
+    store.initializeSession(serverId, client);
+    store.updateSessionServerInfo(serverId, {
+      serverId,
+      hostname: null,
+      version: null,
+      features: {
+        subagentReportKinds: true,
+        workspaceTopicThreads: true,
+        agentTimelineLocate: true,
+      },
+    });
+    publishAgent(true, undefined, false, pane.workspaceId, "idle");
+    seedConversationWorkspace();
+
+    const items: StreamItem[] = [
+      {
+        kind: "user_message",
+        id: "split-root-1",
+        messageId: "split-root-1",
+        text: "Historical rollout prompt #1\nLine 2\nLine 3",
+        timestamp: new Date("2026-04-20T00:00:00.000Z"),
+        turnId: "turn-split-1",
+        timelineCursor: { epoch: splitEpoch, seq: 1 },
+      },
+      {
+        kind: "tool_call",
+        id: "split-confirm-row-1",
+        timestamp: new Date("2026-04-20T00:00:10.000Z"),
+        turnId: "turn-split-1",
+        timelineCursor: { epoch: splitEpoch, seq: 2 },
+        payload: {
+          source: "agent",
+          data: {
+            provider: "codex",
+            name: "agent_message",
+            status: "completed",
+            callId: "paseo-agent-message:split-confirm-msg-1",
+            error: null,
+            detail: { type: "unknown", input: null, output: null },
+            agentMessage: {
+              event: "message",
+              sender: { id: "worker-db", serverId },
+              text: "Approve early historical schema step?",
+              reportKind: "confirmation",
+              reportStatus: "blocked",
+              reportCorrelationId: "split-confirm-1",
+              rootMessageId: "split-root-1",
+            },
+          },
+        },
+      },
+      {
+        kind: "user_message",
+        id: "split-root-2",
+        messageId: "split-root-2",
+        text: "Historical rollout prompt #2\nLine 2\nLine 3",
+        timestamp: new Date("2026-04-20T00:01:00.000Z"),
+        turnId: "turn-split-2",
+        timelineCursor: { epoch: splitEpoch, seq: 3 },
+      },
+      {
+        kind: "tool_call",
+        id: "split-confirm-row-2",
+        timestamp: new Date("2026-04-20T00:01:10.000Z"),
+        turnId: "turn-split-2",
+        timelineCursor: { epoch: splitEpoch, seq: 4 },
+        payload: {
+          source: "agent",
+          data: {
+            provider: "codex",
+            name: "agent_message",
+            status: "completed",
+            callId: "paseo-agent-message:split-confirm-msg-2",
+            error: null,
+            detail: { type: "unknown", input: null, output: null },
+            agentMessage: {
+              event: "message",
+              sender: { id: "worker-api", serverId },
+              text: "Approve superseded API change?",
+              reportKind: "confirmation",
+              reportStatus: "blocked",
+              reportCorrelationId: "split-confirm-2",
+              rootMessageId: "split-root-2",
+            },
+          },
+        },
+      },
+      {
+        kind: "tool_call",
+        id: "split-finding-row-3",
+        timestamp: new Date("2026-04-20T00:02:00.000Z"),
+        turnId: "turn-split-3",
+        timelineCursor: { epoch: splitEpoch, seq: 5 },
+        payload: {
+          source: "agent",
+          data: {
+            provider: "codex",
+            name: "agent_message",
+            status: "completed",
+            callId: "paseo-agent-message:split-finding-msg-3",
+            error: null,
+            detail: { type: "unknown", input: null, output: null },
+            agentMessage: {
+              event: "message",
+              sender: { id: "worker-audit", serverId },
+              text: "Audit finding winner",
+              reportKind: "finding",
+              reportStatus: "completed",
+              reportCorrelationId: "split-finding-3",
+              rootMessageId: "split-root-2",
+            },
+          },
+        },
+      },
+      {
+        kind: "assistant_message",
+        id: "split-answer-6",
+        messageId: "split-answer-6",
+        text: "Completed audit conclusion #3\nParagraph 2\nParagraph 3",
+        timestamp: new Date("2026-04-20T00:02:10.000Z"),
+        turnId: "turn-split-3",
+        timelineCursor: { epoch: splitEpoch, seq: 6 },
+      },
+    ];
+    for (let index = 0; index < 14; index += 1) {
+      const baseSeq = 7 + index * 2;
+      items.push(
+        {
+          kind: "user_message",
+          id: `split-filler-u-${baseSeq}`,
+          messageId: `split-filler-u-${baseSeq}`,
+          text: `Later conversation turn ${index + 1}\nLine 2\nLine 3\nLine 4`,
+          timestamp: new Date("2026-04-20T00:03:00.000Z"),
+          turnId: `turn-filler-${index + 1}`,
+          timelineCursor: { epoch: splitEpoch, seq: baseSeq },
+        },
+        {
+          kind: "assistant_message",
+          id: `split-filler-a-${baseSeq + 1}`,
+          messageId: `split-filler-a-${baseSeq + 1}`,
+          text: `Later reply ${index + 1}\nTall content paragraph 2\nTall content paragraph 3`,
+          timestamp: new Date("2026-04-20T00:03:10.000Z"),
+          turnId: `turn-filler-${index + 1}`,
+          timelineCursor: { epoch: splitEpoch, seq: baseSeq + 1 },
+        },
+      );
+    }
+    store.applyAgentTimelineResponseState(serverId, agentId, {
+      items,
+      head: [],
+      range: { epoch: splitEpoch, startSeq: 1, endSeq: 34 },
+      older: "none",
+      newer: false,
+      synchronized: true,
+      acknowledgedClientMessageIds: [],
+    });
+
+    const draftKey = buildDraftStoreKey({ serverId, agentId });
+    useDraftStore.getState().saveDraftInput({
+      draftKey,
+      draft: {
+        text: "",
+        attachments: [
+          createQuoteAttachment({
+            text: "Keep existing note",
+            label: "User",
+          }),
+        ],
+      },
+    });
+
+    const onFocusPaneSpy = vi.fn();
+    function SplitPaneStatefulHost() {
+      const [focused, setFocused] = React.useState(false);
+      const handleFocusPane = useCallback(() => {
+        onFocusPaneSpy();
+        setFocused(true);
+      }, []);
+      const statefulPaneFocus = useMemo(
+        () =>
+          createPaneFocusContextValue({
+            isWorkspaceFocused: true,
+            isPaneFocused: focused,
+            onFocusPane: handleFocusPane,
+          }),
+        [focused, handleFocusPane],
+      );
+      return (
+        <WorkspaceAutopilotProvider
+          serverId={serverId}
+          workspaceId={pane.workspaceId}
+          mainAgentId={agentId}
+          enabled={false}
+        >
+          <TopicConversationNavigation>
+            <ConversationPane paneFocusValue={statefulPaneFocus}>
+              <TestAgentConversationPanel />
+            </ConversationPane>
+          </TopicConversationNavigation>
+        </WorkspaceAutopilotProvider>
+      );
+    }
+
+    const reportScopeKey = buildSubagentReportScopeKey({
+      serverId,
+      workspaceId: pane.workspaceId,
+      mainAgentId: agentId,
+    });
+    const settings = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    settings.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    await page.viewport(1280, 640);
+    container.style.width = "1280px";
+    await act(async () => {
+      root.render(
+        <div style={STAY_READ_VIEWPORT_STYLE}>
+          <QueryClientProvider client={settings}>
+            <ConversationShell>
+              <TopicMessageJumpProvider store={createTopicMessageJumpStore()}>
+                <SplitPaneStatefulHost />
+              </TopicMessageJumpProvider>
+            </ConversationShell>
+          </QueryClientProvider>
+        </div>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.totalCount).toBe(3);
+      expect(
+        useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.isWideRailDocked,
+      ).toBe(true);
+    });
+
+    const scroller = document.querySelector<HTMLElement>('[data-testid="agent-chat-scroll"]')!;
+    await vi.waitFor(() => {
+      expect(scroller.scrollHeight).toBeGreaterThan(scroller.clientHeight + 300);
+      expect(scroller.scrollTop).toBeGreaterThan(300);
+    });
+    const bottomScrollTop = scroller.scrollTop;
+
+    // 1. Click historical confirmation #1 while left pane is unfocused (right split pane active).
+    await userEvent.click(page.getByTestId("subagent-report-jump-report:split-confirm-1"));
+
+    expect(onFocusPaneSpy).toHaveBeenCalledTimes(1);
+    const composerInput = page.getByRole("textbox");
+    await vi.waitFor(() => {
+      const attachments = useDraftStore.getState().getDraftInput(draftKey)?.attachments ?? [];
+      expect(
+        attachments.filter(
+          (item) => item.kind === "quote" && item.reportId === "report:split-confirm-1",
+        ),
+      ).toHaveLength(1);
+      expect(document.activeElement).toBe(composerInput.element());
+      expect(
+        document.querySelector('[data-subagent-report-highlighted="true"]')?.textContent ?? "",
+      ).toContain("Historical rollout prompt #1");
+    });
+
+    // Wait several frames after composer quote expansion + focus: timeline MUST NOT snap back to bottom!
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(scroller.scrollTop).toBeLessThan(bottomScrollTop - 250);
+
+    // 2. Rapid click: Confirmation #2 (pending locate) superseded by Finding #3 ->
+    //    late Confirmation #2 response MUST NOT replace draft quote with report:split-confirm-2!
+    await userEvent.click(page.getByTestId("subagent-report-jump-report:split-confirm-2"));
+    await vi.waitFor(() => expect(resolveSlowConfirm2Locate).not.toBeNull());
+    await userEvent.click(page.getByTestId("subagent-reports-tab-conclusions"));
+    await userEvent.click(page.getByTestId("subagent-report-jump-report:split-finding-3"));
+    resolveSlowConfirm2Locate!();
+
+    await vi.waitFor(() => {
+      expect(
+        document.querySelector('[data-subagent-report-highlighted="true"]')?.textContent ?? "",
+      ).toContain("Completed audit conclusion #3");
+    });
+    const finalAttachments = useDraftStore.getState().getDraftInput(draftKey)?.attachments ?? [];
+    expect(
+      finalAttachments.filter(
+        (item) => item.kind === "quote" && item.reportId === "report:split-confirm-2",
+      ),
+    ).toHaveLength(0);
+    expect(
+      finalAttachments.filter(
+        (item) => item.kind === "quote" && item.reportId === "report:split-confirm-1",
+      ),
+    ).toHaveLength(1);
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
   }
 });

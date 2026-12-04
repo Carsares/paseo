@@ -22,7 +22,16 @@ import React, {
 import { useTranslation } from "react-i18next";
 import { shallow, useShallow } from "zustand/shallow";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { View, Text, Pressable, Platform, type StyleProp, type ViewStyle } from "react-native";
+import {
+  View,
+  Text,
+  Pressable,
+  Platform,
+  type LayoutChangeEvent,
+  type LayoutRectangle,
+  type StyleProp,
+  type ViewStyle,
+} from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
@@ -187,6 +196,7 @@ import {
   parseNotificationTopicCoordinates,
   parsePermissionAttentionKey,
 } from "@/notification-open/model";
+import { getSubagentReportsCopy } from "@/i18n/domains/subagent-reports";
 import {
   HighlightedSubagentReportContext,
   SubagentReportDockedRail,
@@ -686,6 +696,7 @@ export interface AgentStreamViewProps {
     workspaceId: string;
     workspaceHasTopic: boolean;
     isPaneFocused: boolean;
+    onFocusPane?: () => void;
   };
   historyPagination?: {
     hasOlder: boolean;
@@ -1103,9 +1114,86 @@ export function resolveHiddenReportTimelineTarget(input: {
   return fallbackPrompt ? { kind: "user_prompt", item: fallbackPrompt } : null;
 }
 
+export type SubagentReportJumpOutcome = "success" | "no_target" | "failed" | "cancelled";
+
+interface SubagentReportJumpCoords {
+  readonly serverId: string;
+  readonly workspaceId: string;
+  readonly agentId: string;
+}
+
+interface SubagentReportJumpEpochState {
+  expectedEpoch: string | null;
+  pendingOwnedEpoch: string | null;
+  settled: boolean;
+}
+
+function readLiveTimelineEpoch(serverId: string, agentId: string): string | null {
+  return (
+    useSessionStore.getState().sessions[serverId]?.agentTimelineCursor.get(agentId)?.epoch ?? null
+  );
+}
+
+function isJumpEpochAligned(
+  state: SubagentReportJumpEpochState,
+  liveEpoch: string | null,
+): boolean {
+  return (
+    liveEpoch === state.expectedEpoch ||
+    (state.pendingOwnedEpoch !== null && liveEpoch === state.pendingOwnedEpoch)
+  );
+}
+
+function matchesJumpExpectedEpoch(
+  epochState: SubagentReportJumpEpochState,
+  candidateEpoch: string | undefined,
+): boolean {
+  return (
+    epochState.expectedEpoch === null ||
+    !candidateEpoch ||
+    candidateEpoch === epochState.expectedEpoch
+  );
+}
+
+function resolvePendingJumpTargetItem(input: {
+  pendingJump: PendingSubagentReportJump;
+  presentation: StreamPresentationResult;
+  hideSubagentReportsInStream: boolean;
+  isTurnActive: boolean;
+  activeTurnId: string | null;
+}): StreamItem | undefined {
+  const { pendingJump, presentation, hideSubagentReportsInStream, isTurnActive, activeTurnId } =
+    input;
+  if (pendingJump.resolvedAnchor) {
+    return findLoadedAnchorItem(presentation, pendingJump.resolvedAnchor);
+  }
+  if (pendingJump.resolvedLocalItemId) {
+    return findUniqueTimelineStreamItem(
+      presentation,
+      (item) => item.id === pendingJump.resolvedLocalItemId,
+    );
+  }
+  if (pendingJump.locatePlan) return undefined;
+  const loadedItem = findLoadedSubagentReportItem(
+    presentation,
+    pendingJump.report,
+    pendingJump.coords.serverId,
+  );
+  if (!loadedItem) return undefined;
+  if (!hideSubagentReportsInStream) return loadedItem;
+  return (
+    resolveHiddenReportTimelineTarget({
+      loadedReportItem: loadedItem,
+      report: pendingJump.report,
+      presentation,
+      isTurnActive,
+      activeTurnId,
+    })?.item ?? undefined
+  );
+}
+
 function scrollLoadedTimelineSubagentReport(input: {
   loadedItem: StreamItem;
-  requestId: number;
   presentation: StreamPresentationResult;
   mountedMessageIds: { has: (messageId: string) => boolean };
   revealLoadedMessage: (messageId: string) => boolean;
@@ -1115,26 +1203,25 @@ function scrollLoadedTimelineSubagentReport(input: {
     completion: StreamMessageScrollCompletion,
   ) => boolean;
   abortRef: React.MutableRefObject<AbortController | null>;
-  counterRef: React.MutableRefObject<number>;
-  onLanded: () => void;
-  onFinished?: (landed: boolean) => void;
-  clearIfCurrent: () => void;
+  isCurrentRequest: () => boolean;
+  onOutcome: (outcome: "success" | "failed" | "cancelled") => void;
 }): void {
   const {
     loadedItem,
-    requestId,
     presentation,
     mountedMessageIds,
     revealLoadedMessage,
     setToolCallGroupExpanded,
     scrollViewportToMessage,
     abortRef,
-    counterRef,
-    onLanded,
-    onFinished,
-    clearIfCurrent,
+    isCurrentRequest,
+    onOutcome,
   } = input;
   if (abortRef.current) return;
+  if (!isCurrentRequest()) {
+    onOutcome("cancelled");
+    return;
+  }
   const loadedMessageId = getStreamItemMessageId(loadedItem);
   if (
     presentation.turns.hostIdByFoldedMessageId.has(loadedMessageId) &&
@@ -1158,17 +1245,18 @@ function scrollLoadedTimelineSubagentReport(input: {
     if (abortRef.current === request) {
       abortRef.current = null;
     }
-    if (!request.signal.aborted && counterRef.current === requestId && getIsAppActivelyFocused()) {
-      if (landed) onLanded();
-      onFinished?.(landed);
-      clearIfCurrent();
-    } else if (counterRef.current === requestId) {
-      onFinished?.(false);
-      clearIfCurrent();
+    if (request.signal.aborted || !isCurrentRequest() || !getIsAppActivelyFocused()) {
+      onOutcome("cancelled");
+      return;
     }
+    onOutcome(landed ? "success" : "failed");
   };
   const attemptScroll = () => {
     if (request.signal.aborted) return;
+    if (!isCurrentRequest()) {
+      finish(false);
+      return;
+    }
     if (
       scrollViewportToMessage(scrollRowMessageId, {
         signal: request.signal,
@@ -1198,14 +1286,16 @@ function doesHostSupportTimelineLocate(serverId: string): boolean {
 }
 
 interface PendingSubagentReportJump {
-  requestId: number;
-  report: SubagentReportEntry;
-  onLanded: (landing?: SubagentReportJumpLanding) => void;
-  onFinished?: (landed: boolean) => void;
-  locatePlan: SubagentReportLocatePlan | null;
-  resolvedAnchor: ResolvedTimelineLocateAnchor | null;
-  resolvedLocalItemId: string | null;
-  landAsMainTarget: boolean;
+  readonly requestId: number;
+  readonly coords: SubagentReportJumpCoords;
+  readonly epochState: SubagentReportJumpEpochState;
+  readonly report: SubagentReportEntry;
+  readonly onLanded: (landing?: SubagentReportJumpLanding) => void;
+  readonly onFinished?: (outcome: SubagentReportJumpOutcome) => void;
+  readonly locatePlan: SubagentReportLocatePlan | null;
+  readonly resolvedAnchor: ResolvedTimelineLocateAnchor | null;
+  readonly resolvedLocalItemId: string | null;
+  readonly landAsMainTarget: boolean;
 }
 
 type ReportJumpPlanDecision =
@@ -1334,9 +1424,12 @@ function useSubagentReportTimelineJump(input: {
     messageId: string,
     completion: StreamMessageScrollCompletion,
   ) => boolean;
+  subscribeToScrollIntent: (listener: () => void) => () => void;
   cancelTailRequest: () => void;
   handleTimelineHistoryLoadError: () => void;
   handleUpdateHostForLocate: () => void;
+  handleReportJumpNoTarget: () => void;
+  handleReportJumpScrollFailed: () => void;
 }) {
   const {
     isActive,
@@ -1351,9 +1444,12 @@ function useSubagentReportTimelineJump(input: {
     revealLoadedMessage,
     setToolCallGroupExpanded,
     scrollViewportToMessage,
+    subscribeToScrollIntent,
     cancelTailRequest,
     handleTimelineHistoryLoadError,
     handleUpdateHostForLocate,
+    handleReportJumpNoTarget,
+    handleReportJumpScrollFailed,
   } = input;
   const [pendingJump, setPendingJump] = useState<PendingSubagentReportJump | null>(null);
   const counterRef = useRef(0);
@@ -1364,10 +1460,57 @@ function useSubagentReportTimelineJump(input: {
   pendingJumpRef.current = pendingJump;
   const presentationRef = useRef(presentation);
   presentationRef.current = presentation;
+  const currentCoordsRef = useRef<SubagentReportJumpCoords>({
+    serverId: resolvedServerId,
+    workspaceId,
+    agentId,
+  });
+  currentCoordsRef.current = { serverId: resolvedServerId, workspaceId, agentId };
   const [fetchTick, setFetchTick] = useState(0);
+
+  const isJumpContextCurrent = useStableEvent((jump: PendingSubagentReportJump): boolean => {
+    if (jump.epochState.settled || counterRef.current !== jump.requestId) return false;
+    const coords = currentCoordsRef.current;
+    if (
+      coords.serverId !== jump.coords.serverId ||
+      coords.workspaceId !== jump.coords.workspaceId ||
+      coords.agentId !== jump.coords.agentId
+    ) {
+      return false;
+    }
+    return isJumpEpochAligned(
+      jump.epochState,
+      readLiveTimelineEpoch(jump.coords.serverId, jump.coords.agentId),
+    );
+  });
+
+  const finishJump = useStableEvent(
+    (
+      jump: PendingSubagentReportJump,
+      outcome: SubagentReportJumpOutcome,
+      onBeforeFinish?: () => void,
+    ) => {
+      if (jump.epochState.settled) return;
+      jump.epochState.settled = true;
+      jump.epochState.pendingOwnedEpoch = null;
+      if (pendingJumpRef.current?.requestId === jump.requestId) {
+        pendingJumpRef.current = null;
+      }
+      if (inFlightRef.current === jump.requestId) {
+        inFlightRef.current = null;
+      }
+      if (counterRef.current === jump.requestId) {
+        counterRef.current += 1;
+      }
+      setPendingJump((current) => (current?.requestId === jump.requestId ? null : current));
+      onBeforeFinish?.();
+      jump.onFinished?.(outcome);
+    },
+  );
 
   const cancelCurrentJump = useStableEvent(() => {
     const cancelled = pendingJumpRef.current;
+    pendingJumpRef.current = null;
     counterRef.current += 1;
     inFlightRef.current = null;
     settledRef.current = null;
@@ -1375,15 +1518,34 @@ function useSubagentReportTimelineJump(input: {
     abortRef.current = null;
     abort?.abort();
     setPendingJump(null);
-    cancelled?.onFinished?.(false);
+    if (cancelled && !cancelled.epochState.settled) {
+      cancelled.epochState.settled = true;
+      cancelled.epochState.pendingOwnedEpoch = null;
+      cancelled.onFinished?.("cancelled");
+    }
   });
 
   const requestJump = useStableEvent(
     (
       report: SubagentReportEntry,
       onLanded: (landing?: SubagentReportJumpLanding) => void,
-      onFinished?: (landed: boolean) => void,
+      onFinished?: (outcome: SubagentReportJumpOutcome) => void,
     ): boolean | "pending" => {
+      const superseded = pendingJumpRef.current;
+      pendingJumpRef.current = null;
+      cancelTailRequest();
+      counterRef.current += 1;
+      const abort = abortRef.current;
+      abortRef.current = null;
+      abort?.abort();
+      inFlightRef.current = null;
+      settledRef.current = null;
+      if (superseded && !superseded.epochState.settled) {
+        superseded.epochState.settled = true;
+        superseded.epochState.pendingOwnedEpoch = null;
+        superseded.onFinished?.("cancelled");
+      }
+
       const decision = planSubagentReportJump({
         report,
         presentation,
@@ -1392,23 +1554,31 @@ function useSubagentReportTimelineJump(input: {
         isTurnActive,
         activeTurnId,
       });
-      if (decision.status === "reject") return false;
-      if (decision.status === "update_host") {
-        handleUpdateHostForLocate();
+      if (decision.status === "reject") {
+        if (superseded) setPendingJump(null);
+        handleReportJumpNoTarget();
+        onFinished?.("no_target");
         return false;
       }
-      const { needsRemoteLocate, locatePlan, resolvedLocalItemId, landAsMainTarget } = decision;
-
-      const superseded = pendingJumpRef.current;
-      cancelTailRequest();
-      const abort = abortRef.current;
-      abortRef.current = null;
-      abort?.abort();
-      inFlightRef.current = null;
-      settledRef.current = null;
-      counterRef.current += 1;
-      setPendingJump({
+      if (decision.status === "update_host") {
+        if (superseded) setPendingJump(null);
+        handleUpdateHostForLocate();
+        onFinished?.("failed");
+        return false;
+      }
+      const { locatePlan, resolvedLocalItemId, landAsMainTarget } = decision;
+      const nextJump: PendingSubagentReportJump = {
         requestId: counterRef.current,
+        coords: {
+          serverId: resolvedServerId,
+          workspaceId,
+          agentId,
+        },
+        epochState: {
+          expectedEpoch: readLiveTimelineEpoch(resolvedServerId, agentId),
+          pendingOwnedEpoch: null,
+          settled: false,
+        },
         report,
         onLanded,
         onFinished,
@@ -1416,9 +1586,10 @@ function useSubagentReportTimelineJump(input: {
         resolvedAnchor: null,
         resolvedLocalItemId,
         landAsMainTarget,
-      });
-      superseded?.onFinished?.(false);
-      return needsRemoteLocate ? "pending" : true;
+      };
+      pendingJumpRef.current = nextJump;
+      setPendingJump(nextJump);
+      return "pending";
     },
   );
 
@@ -1437,129 +1608,190 @@ function useSubagentReportTimelineJump(input: {
   }, [agentId, cancelCurrentJump, resolvedServerId, workspaceId]);
 
   useEffect(() => {
-    if (!isActive) {
+    if (!isActive && pendingJump) {
       cancelCurrentJump();
     }
-  }, [cancelCurrentJump, isActive]);
+  }, [cancelCurrentJump, isActive, pendingJump]);
 
   useEffect(() => {
-    if (!pendingJump) return;
+    if (activeJumpId === undefined) return;
+    const syncEpochOwnership = () => {
+      const active = pendingJumpRef.current;
+      if (!active || active.requestId !== activeJumpId || active.epochState.settled) return;
+      const liveEpoch = readLiveTimelineEpoch(active.coords.serverId, active.coords.agentId);
+      if (
+        active.epochState.pendingOwnedEpoch !== null &&
+        liveEpoch === active.epochState.pendingOwnedEpoch
+      ) {
+        active.epochState.expectedEpoch = liveEpoch;
+        active.epochState.pendingOwnedEpoch = null;
+        return;
+      }
+      if (liveEpoch !== active.epochState.expectedEpoch) {
+        cancelCurrentJump();
+      }
+    };
+    syncEpochOwnership();
+    return useSessionStore.subscribe(syncEpochOwnership);
+  }, [activeJumpId, cancelCurrentJump]);
+
+  useEffect(() => {
+    if (activeJumpId === undefined) return;
     return subscribeAppActiveFocus((focused) => {
       if (!focused) {
         cancelCurrentJump();
       }
     });
-  }, [cancelCurrentJump, pendingJump]);
+  }, [activeJumpId, cancelCurrentJump]);
+
+  useEffect(() => {
+    if (activeJumpId === undefined) return;
+    return subscribeToScrollIntent(cancelCurrentJump);
+  }, [activeJumpId, cancelCurrentJump, subscribeToScrollIntent]);
 
   useEffect(() => {
     return () => {
+      const cancelled = pendingJumpRef.current;
+      pendingJumpRef.current = null;
       counterRef.current += 1;
+      inFlightRef.current = null;
+      settledRef.current = null;
       abortRef.current?.abort();
       abortRef.current = null;
+      if (cancelled && !cancelled.epochState.settled) {
+        cancelled.epochState.settled = true;
+        cancelled.epochState.pendingOwnedEpoch = null;
+        cancelled.onFinished?.("cancelled");
+      }
     };
   }, []);
 
   useEffect(() => {
     if (!pendingJump || !isActive) return;
+    if (!isJumpContextCurrent(pendingJump)) {
+      finishJump(pendingJump, "cancelled");
+      return;
+    }
     const {
       requestId,
+      coords,
+      epochState,
       report,
       onLanded,
-      onFinished,
       locatePlan,
       resolvedAnchor,
-      resolvedLocalItemId,
       landAsMainTarget,
     } = pendingJump;
-    const clearIfCurrent = () => {
-      setPendingJump((current) => (current?.requestId === requestId ? null : current));
-    };
-
-    let targetItem: StreamItem | undefined;
-    if (resolvedAnchor) {
-      targetItem = findLoadedAnchorItem(presentation, resolvedAnchor);
-    } else if (resolvedLocalItemId) {
-      targetItem = findUniqueTimelineStreamItem(
-        presentation,
-        (item) => item.id === resolvedLocalItemId,
-      );
-    } else if (!locatePlan) {
-      const loadedItem = findLoadedSubagentReportItem(presentation, report, resolvedServerId);
-      if (loadedItem) {
-        if (hideSubagentReportsInStream) {
-          targetItem =
-            resolveHiddenReportTimelineTarget({
-              loadedReportItem: loadedItem,
-              report,
-              presentation,
-              isTurnActive,
-              activeTurnId,
-            })?.item ?? undefined;
-        } else {
-          targetItem = loadedItem;
-        }
-      }
+    if (!matchesJumpExpectedEpoch(epochState, resolvedAnchor?.epoch)) {
+      finishJump(pendingJump, "cancelled");
+      return;
     }
 
+    const targetItem = resolvePendingJumpTargetItem({
+      pendingJump,
+      presentation,
+      hideSubagentReportsInStream,
+      isTurnActive,
+      activeTurnId,
+    });
+
     if (targetItem) {
+      if (!matchesJumpExpectedEpoch(epochState, targetItem.timelineCursor?.epoch)) {
+        finishJump(pendingJump, "cancelled");
+        return;
+      }
       const landedItem = targetItem;
       scrollLoadedTimelineSubagentReport({
         loadedItem: landedItem,
-        requestId,
         presentation,
         mountedMessageIds,
         revealLoadedMessage,
         setToolCallGroupExpanded,
         scrollViewportToMessage,
         abortRef,
-        counterRef,
-        onLanded: () =>
-          landAsMainTarget || hideSubagentReportsInStream
-            ? onLanded({
-                highlightTarget: {
-                  reportId: report.id,
-                  streamItemId: landedItem.id,
-                },
-                markRead: false,
-              })
-            : onLanded(),
-        onFinished,
-        clearIfCurrent,
+        isCurrentRequest: () => isJumpContextCurrent(pendingJump),
+        onOutcome: (outcome) => {
+          if (outcome === "success") {
+            if (
+              !isJumpContextCurrent(pendingJump) ||
+              epochState.pendingOwnedEpoch !== null ||
+              !getIsAppActivelyFocused()
+            ) {
+              finishJump(pendingJump, "cancelled");
+              return;
+            }
+            finishJump(pendingJump, "success", () => {
+              if (landAsMainTarget || hideSubagentReportsInStream) {
+                onLanded({
+                  highlightTarget: {
+                    reportId: report.id,
+                    streamItemId: landedItem.id,
+                  },
+                  markRead: false,
+                });
+              } else {
+                onLanded();
+              }
+            });
+            return;
+          }
+          if (outcome === "failed") {
+            finishJump(pendingJump, "failed", handleReportJumpScrollFailed);
+            return;
+          }
+          finishJump(pendingJump, "cancelled");
+        },
       });
       return;
     }
 
     if (settledRef.current === requestId) {
-      handleTimelineHistoryLoadError();
-      onFinished?.(false);
-      clearIfCurrent();
+      finishJump(pendingJump, "failed", handleTimelineHistoryLoadError);
       return;
     }
 
     if (!locatePlan) {
-      onFinished?.(false);
-      clearIfCurrent();
+      finishJump(pendingJump, "no_target", handleReportJumpNoTarget);
       return;
     }
 
     if (inFlightRef.current !== requestId) {
       inFlightRef.current = requestId;
       const runtime = getHostRuntimeStore();
-      const client = runtime.getClient(resolvedServerId);
-      const isCurrentRequest = () => counterRef.current === requestId;
+      const client = runtime.getClient(coords.serverId);
+      const isCurrentRequest = () => isJumpContextCurrent(pendingJump);
       void (async () => {
         const result = await locateAndMergeTimelineAnchor({
-          serverId: resolvedServerId,
-          agentId,
+          serverId: coords.serverId,
+          agentId: coords.agentId,
           plan: locatePlan,
-          supportsLocate: doesHostSupportTimelineLocate(resolvedServerId),
+          supportsLocate: doesHostSupportTimelineLocate(coords.serverId),
           client,
           runtime,
           getPresentation: () => presentationRef.current,
           isCurrentRequest,
+          epochGuard: {
+            expectedEpoch: epochState.expectedEpoch,
+            onBeginOwnedEpochSwitch: (nextEpoch) => {
+              if (!isJumpContextCurrent(pendingJump)) return;
+              epochState.pendingOwnedEpoch = nextEpoch;
+            },
+            onCommitOwnedEpochSwitch: (nextEpoch) => {
+              if (epochState.settled || counterRef.current !== requestId) return;
+              epochState.expectedEpoch = nextEpoch;
+              epochState.pendingOwnedEpoch = null;
+            },
+            onAbortOwnedEpochSwitch: () => {
+              if (epochState.settled || counterRef.current !== requestId) return;
+              epochState.pendingOwnedEpoch = null;
+            },
+          },
         });
         if (inFlightRef.current === requestId) inFlightRef.current = null;
-        if (!isCurrentRequest() || result.status === "cancelled") return;
+        if (!isCurrentRequest() || result.status === "cancelled") {
+          finishJump(pendingJump, "cancelled");
+          return;
+        }
         if (result.status === "ready") {
           settledRef.current = requestId;
           setPendingJump((current) =>
@@ -1588,7 +1820,7 @@ function useSubagentReportTimelineJump(input: {
           const loadedReport = findLoadedSubagentReportItem(
             currentPresentation,
             report,
-            resolvedServerId,
+            coords.serverId,
           );
           const fallbackPrompt = loadedReport
             ? resolveLoadedFallbackPromptItem({
@@ -1597,7 +1829,12 @@ function useSubagentReportTimelineJump(input: {
                 presentation: currentPresentation,
               })
             : null;
-          if (fallbackPrompt) {
+          if (
+            fallbackPrompt &&
+            (epochState.expectedEpoch === null ||
+              !fallbackPrompt.timelineCursor?.epoch ||
+              fallbackPrompt.timelineCursor.epoch === epochState.expectedEpoch)
+          ) {
             settledRef.current = requestId;
             setPendingJump((current) =>
               current?.requestId === requestId
@@ -1608,23 +1845,29 @@ function useSubagentReportTimelineJump(input: {
             return;
           }
         }
-        if (result.status === "update_host") {
-          handleUpdateHostForLocate();
-        } else if (result.status === "error") {
-          handleTimelineHistoryLoadError();
+        if (result.status === "not_found") {
+          finishJump(pendingJump, "no_target", handleReportJumpNoTarget);
+          return;
         }
-        onFinished?.(false);
-        clearIfCurrent();
+        if (result.status === "update_host") {
+          finishJump(pendingJump, "failed", handleUpdateHostForLocate);
+          return;
+        }
+        finishJump(pendingJump, "failed", handleTimelineHistoryLoadError);
       })();
     }
   }, [
     activeTurnId,
     agentId,
     fetchTick,
+    finishJump,
+    handleReportJumpNoTarget,
+    handleReportJumpScrollFailed,
     handleTimelineHistoryLoadError,
     handleUpdateHostForLocate,
     hideSubagentReportsInStream,
     isActive,
+    isJumpContextCurrent,
     isTurnActive,
     mountedMessageIds,
     pendingJump,
@@ -2402,9 +2645,13 @@ function useTimelineSubagentReportsSection(input: {
     messageId: string,
     completion: StreamMessageScrollCompletion,
   ) => boolean;
+  subscribeToScrollIntent: (listener: () => void) => () => void;
   cancelTailRequest: () => void;
   handleTimelineHistoryLoadError: () => void;
   handleUpdateHostForLocate: () => void;
+  handleReportJumpNoTarget: () => void;
+  handleReportJumpScrollFailed: () => void;
+  onReportLanded?: (report: SubagentReportEntry, landing?: SubagentReportJumpLanding) => void;
   reportItems: readonly StreamItem[];
   displayedRows: readonly StreamItem[];
   streamViewportHostRef: React.RefObject<View | null>;
@@ -2416,6 +2663,7 @@ function useTimelineSubagentReportsSection(input: {
   const workspaceId = input.subagentReportsConfig?.workspaceId ?? "";
   const workspaceHasTopic = input.subagentReportsConfig?.workspaceHasTopic ?? false;
   const isPaneFocused = input.subagentReportsConfig?.isPaneFocused ?? false;
+  const onFocusPane = input.subagentReportsConfig?.onFocusPane;
   const panelWidth = useMeasuredPanelWidth(input.streamViewportHostRef, Boolean(workspaceId));
   const isActivelyFocused = input.isActive && isPaneFocused && isAppActivelyFocused;
 
@@ -2432,9 +2680,12 @@ function useTimelineSubagentReportsSection(input: {
     revealLoadedMessage: input.revealLoadedMessage,
     setToolCallGroupExpanded: input.setToolCallGroupExpanded,
     scrollViewportToMessage: input.scrollViewportToMessage,
+    subscribeToScrollIntent: input.subscribeToScrollIntent,
     cancelTailRequest: input.cancelTailRequest,
     handleTimelineHistoryLoadError: input.handleTimelineHistoryLoadError,
     handleUpdateHostForLocate: input.handleUpdateHostForLocate,
+    handleReportJumpNoTarget: input.handleReportJumpNoTarget,
+    handleReportJumpScrollFailed: input.handleReportJumpScrollFailed,
   });
 
   const handleJumpToSubagentReport = useStableEvent(
@@ -2449,11 +2700,13 @@ function useTimelineSubagentReportsSection(input: {
     mainAgentId: input.agentId,
     workspaceHasTopic,
     isPaneFocused,
+    onFocusPane,
     items: input.reportItems,
     panelWidth,
     contentMaxWidth: input.contentMaxWidth,
     outlineInset: input.outlineInset,
     onJumpToReport: handleJumpToSubagentReport,
+    onReportLanded: input.onReportLanded,
   });
 
   // When a report's timeline row ID arrives after a merged historical window,
@@ -2812,7 +3065,7 @@ function resolveLegacyMainAttentionToken(input: {
   return matched ? agentMeta.attentionTimestampIso : null;
 }
 
-function useConfirmationReplyBinder(readOnly: boolean, onBound?: () => void) {
+function useConfirmationReplyBinder(readOnly: boolean) {
   const timelineQuoteTarget = useContext(TimelineQuoteTargetContext);
   const handleBindConfirmationReply = useStableEvent((report: SubagentReportEntry) => {
     if (readOnly || !timelineQuoteTarget || report.reportKind !== "confirmation") return;
@@ -2825,8 +3078,6 @@ function useConfirmationReplyBinder(readOnly: boolean, onBound?: () => void) {
       taskId: report.taskId,
       rootMessageId: report.rootMessageId,
     });
-    // Close the on-demand reports drawer so the newly focused Main Control composer is immediately usable.
-    onBound?.();
   });
   return timelineQuoteTarget && !readOnly ? handleBindConfirmationReply : undefined;
 }
@@ -3243,9 +3494,43 @@ function useMainTimelineViewportRead(input: {
   };
 }
 
+function useStreamViewportHost() {
+  const ref = useRef<View | null>(null);
+  const [node, setNode] = useState<View | null>(null);
+  const [layout, setLayout] = useState<LayoutRectangle>();
+  const attach = useCallback((host: View | null) => {
+    ref.current = host;
+    setNode(host);
+  }, []);
+  const handleLayout = useCallback((event: LayoutChangeEvent) => {
+    const next = event.nativeEvent.layout;
+    setLayout((previous) =>
+      previous?.width === next.width &&
+      previous.height === next.height &&
+      previous.x === next.x &&
+      previous.y === next.y
+        ? previous
+        : next,
+    );
+  }, []);
+  return {
+    ref,
+    node,
+    layout,
+    props: {
+      ref: attach,
+      collapsable: isWeb ? undefined : false,
+      onLayout: isWeb ? undefined : handleLayout,
+    },
+  };
+}
+
 function renderSubagentReportsOverlay(
   controller: ReturnType<typeof useSubagentReportsController>,
-  onBindConfirmationReply?: (report: SubagentReportEntry) => void,
+  drawerBoundaryNode: View | null,
+  drawerBoundaryRef: RefObject<View | null>,
+  drawerBoundaryLayout: LayoutRectangle | undefined,
+  drawerBottomClearance: number | undefined,
 ) {
   if (!controller.enabled) return null;
   return (
@@ -3264,12 +3549,15 @@ function renderSubagentReportsOverlay(
         onToggleGroup={controller.toggleGroupCollapsed}
         onChangeGroupPage={controller.setGroupPage}
         onSelectReport={controller.handleSelectReport}
-        onBindConfirmationReply={onBindConfirmationReply}
         onOpenSubagent={controller.handleOpenSubagent}
       />
       <SubagentReportDrawer
         open={controller.drawerOpen}
         onClose={controller.closeDrawer}
+        boundaryNode={drawerBoundaryNode}
+        boundaryRef={drawerBoundaryRef}
+        boundaryLayout={drawerBoundaryLayout}
+        bottomClearance={drawerBottomClearance}
         groups={controller.groups}
         totalCount={controller.totalCount}
         sortBy={controller.sortBy}
@@ -3280,7 +3568,6 @@ function renderSubagentReportsOverlay(
         onToggleGroup={controller.toggleGroupCollapsed}
         onChangeGroupPage={controller.setGroupPage}
         onSelectReport={controller.handleSelectReport}
-        onBindConfirmationReply={onBindConfirmationReply}
         onOpenSubagent={controller.handleOpenSubagent}
       />
     </>
@@ -3513,7 +3800,8 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
   ) {
     const hideSubagentReports = Boolean(hideSubagentReportsInStream);
     const expandConclusions = Boolean(expandConclusionsByDefault);
-    const { t } = useTranslation();
+    const { t, i18n } = useTranslation();
+    const subagentReportsCopy = getSubagentReportsCopy(i18n.language);
     const autoExpandReasoning = useSettings((settings) => settings.autoExpandReasoning);
     const configuredShowAgentInteractions = useSettings(
       (settings) => settings.showAgentInteractions,
@@ -3846,6 +4134,12 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     const handleUpdateHostForLocate = useCallback(() => {
       toast?.error(t("topicWorkbench.topicStream.updateHostToLocateHistory"));
     }, [t, toast]);
+    const handleReportJumpNoTarget = useCallback(() => {
+      toast?.error(subagentReportsCopy.jumpNoTargetError);
+    }, [subagentReportsCopy.jumpNoTargetError, toast]);
+    const handleReportJumpScrollFailed = useCallback(() => {
+      toast?.error(subagentReportsCopy.jumpScrollFailedError);
+    }, [subagentReportsCopy.jumpScrollFailedError, toast]);
     // Chat find and the chat outline address messages, and an assistant message is a
     // group of block rows, so these hold message ids and never row ids. Only the head
     // changes per streamed delta, so the history set is keyed on mounted history alone.
@@ -3971,6 +4265,10 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     const scrollViewportToMessage = useStableEvent(
       (messageId: string, completion: StreamMessageScrollCompletion) =>
         viewportRef.current?.scrollToMessage?.(messageId, undefined, completion) === true,
+    );
+    const subscribeToScrollIntent = useStableEvent(
+      (listener: () => void) =>
+        viewportRef.current?.subscribeToScrollIntent?.(listener) ?? (() => undefined),
     );
     useTopicMessageJumpEffect({
       isActive,
@@ -4549,7 +4847,8 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       () => [...baseRenderModel.history, ...renderModel.segments.liveHead],
       [baseRenderModel.history, renderModel.segments.liveHead],
     );
-    const streamViewportHostRef = useRef<View | null>(null);
+    const bindConfirmationReply = useConfirmationReplyBinder(readOnly);
+    const streamViewportHost = useStreamViewportHost();
     const {
       subagentReports,
       highlightedSubagentReport,
@@ -4570,16 +4869,19 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       revealLoadedMessage,
       setToolCallGroupExpanded,
       scrollViewportToMessage,
+      subscribeToScrollIntent,
       cancelTailRequest,
       handleTimelineHistoryLoadError,
       handleUpdateHostForLocate,
+      handleReportJumpNoTarget,
+      handleReportJumpScrollFailed,
+      onReportLanded: bindConfirmationReply,
       reportItems,
       displayedRows,
-      streamViewportHostRef,
+      streamViewportHostRef: streamViewportHost.ref,
       contentMaxWidth,
       outlineInset,
     });
-    const bindConfirmationReply = useConfirmationReplyBinder(readOnly, subagentReports.closeDrawer);
     const mainTimelineViewportRead = useMainTimelineViewportRead({
       isMainControl,
       isActive,
@@ -4674,7 +4976,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
               subagentSpawnMode={spawnTarget?.mode}
               onSpawnSubagentFromSelection={onSpawnSubagentFromSelection}
             >
-              <View ref={streamViewportHostRef} style={stylesheet.streamViewportHost}>
+              <View {...streamViewportHost.props} style={stylesheet.streamViewportHost}>
                 <StreamExpansionProviders
                   toolCallExpansion={toolCallExpansion}
                   userMessageExpansion={userMessageExpansion}
@@ -4714,7 +5016,13 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
                     })}
                   </NativeReadingEpochContext.Provider>
                 </StreamExpansionProviders>
-                {renderSubagentReportsOverlay(subagentReports, bindConfirmationReply)}
+                {renderSubagentReportsOverlay(
+                  subagentReports,
+                  streamViewportHost.node,
+                  streamViewportHost.ref,
+                  streamViewportHost.layout,
+                  bottomOverlayControlClearance,
+                )}
                 {renderChatOutlineRail(outlineInset, chatOutline, jumpToOutlinePrompt)}
                 {activePromptBar.native}
                 <ScrollToBottomButton
@@ -4844,7 +5152,8 @@ function collectStreamDisplayDiffs(left: AgentStreamViewProps, right: AgentStrea
     left.subagentReportsConfig?.workspaceId !== right.subagentReportsConfig?.workspaceId ||
     left.subagentReportsConfig?.workspaceHasTopic !==
       right.subagentReportsConfig?.workspaceHasTopic ||
-    left.subagentReportsConfig?.isPaneFocused !== right.subagentReportsConfig?.isPaneFocused
+    left.subagentReportsConfig?.isPaneFocused !== right.subagentReportsConfig?.isPaneFocused ||
+    left.subagentReportsConfig?.onFocusPane !== right.subagentReportsConfig?.onFocusPane
   ) {
     reasons.push("subagentReportsConfig");
   }

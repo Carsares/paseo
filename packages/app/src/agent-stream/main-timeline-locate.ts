@@ -46,6 +46,82 @@ export interface AppliedTimelineSnapshot {
   head: readonly StreamItem[];
 }
 
+export interface TimelineLocateEpochGuard {
+  /**
+   * Authoritative epoch captured when the jump started (`null` if no cursor existed yet,
+   * `undefined` if no local applied timeline snapshot is tracked).
+   */
+  expectedEpoch?: string | null;
+  /**
+   * Invoked synchronously inside `canApply` right before a jump-owned tail fetch writes
+   * `nextEpoch`, allowing external-epoch watchers to distinguish this jump's single owned refresh
+   * from an external writer.
+   */
+  onBeginOwnedEpochSwitch?: (nextEpoch: string) => void;
+  /** Invoked once the jump-owned tail fetch has committed `nextEpoch` to the applied timeline. */
+  onCommitOwnedEpochSwitch?: (nextEpoch: string) => void;
+  /** Invoked if a jump-owned tail fetch was rejected without changing the applied epoch. */
+  onAbortOwnedEpochSwitch?: () => void;
+}
+
+interface EpochOwnershipTracker {
+  getExpectedEpoch: () => string | null | undefined;
+  hasExternalEpochChanged: () => boolean;
+  canStartOwnedEpochSwitch: () => boolean;
+  beginOwnedSwitch: (nextEpoch: string) => void;
+  commitOwnedSwitch: (nextEpoch: string) => void;
+  abortOwnedSwitch: () => void;
+}
+
+function resolveInitialExpectedEpoch(
+  initialSnapshot: AppliedTimelineSnapshot | null,
+  epochGuard?: TimelineLocateEpochGuard,
+): string | null | undefined {
+  if (initialSnapshot === null) return undefined;
+  if (epochGuard && "expectedEpoch" in epochGuard) return epochGuard.expectedEpoch;
+  return initialSnapshot.cursor?.epoch ?? null;
+}
+
+function isItemAlignedWithExpectedEpoch(
+  item: StreamItem,
+  expectedEpoch: string | null | undefined,
+): boolean {
+  if (expectedEpoch === undefined || expectedEpoch === null) return true;
+  const itemEpoch = item.timelineCursor?.epoch;
+  return !itemEpoch || itemEpoch === expectedEpoch;
+}
+
+function createEpochOwnershipTracker(
+  readAppliedTimeline: () => AppliedTimelineSnapshot | null,
+  epochGuard?: TimelineLocateEpochGuard,
+): EpochOwnershipTracker {
+  const initialSnapshot = readAppliedTimeline();
+  let expectedEpoch = resolveInitialExpectedEpoch(initialSnapshot, epochGuard);
+  let ownedSwitchUsed = false;
+
+  return {
+    getExpectedEpoch: () => expectedEpoch,
+    hasExternalEpochChanged: () => {
+      if (expectedEpoch === undefined) return false;
+      const snapshot = readAppliedTimeline();
+      if (snapshot === null) return true;
+      return (snapshot.cursor?.epoch ?? null) !== expectedEpoch;
+    },
+    canStartOwnedEpochSwitch: () => !ownedSwitchUsed,
+    beginOwnedSwitch: (nextEpoch) => {
+      epochGuard?.onBeginOwnedEpochSwitch?.(nextEpoch);
+    },
+    commitOwnedSwitch: (nextEpoch) => {
+      expectedEpoch = nextEpoch;
+      ownedSwitchUsed = true;
+      epochGuard?.onCommitOwnedEpochSwitch?.(nextEpoch);
+    },
+    abortOwnedSwitch: () => {
+      epochGuard?.onAbortOwnedEpochSwitch?.();
+    },
+  };
+}
+
 export function readSessionAppliedTimeline(
   serverId: string,
   agentId: string,
@@ -248,33 +324,39 @@ async function resolveLocateAnchorAttempt(input: {
   client: TimelineLocateClient;
   getPresentation: () => TimelinePresentationLists;
   isCurrentRequest: () => boolean;
+  epochTracker: EpochOwnershipTracker;
 }): Promise<LocateAttemptResolution> {
-  const { agentId, plan, client, getPresentation, isCurrentRequest } = input;
+  const { agentId, plan, client, getPresentation, isCurrentRequest, epochTracker } = input;
+  const isActiveAndAligned = () => isCurrentRequest() && !epochTracker.hasExternalEpochChanged();
   try {
     if (plan.reportIdentity) {
       const result = await client.locateAgentTimeline({
         agentId,
         ...plan.reportIdentity,
       });
-      if (!isCurrentRequest()) return { status: "cancelled" };
+      if (!isActiveAndAligned()) return { status: "cancelled" };
       if (result.epoch && result.anchor) {
         return { status: "located", located: { epoch: result.epoch, anchor: result.anchor } };
       }
     }
 
     if (plan.questionRootMessageId) {
+      if (!isActiveAndAligned()) return { status: "cancelled" };
       const localQuestion = findLoadedQuestionByRootMessageId(
         getPresentation(),
         plan.questionRootMessageId,
       );
-      if (localQuestion) {
+      if (
+        localQuestion &&
+        isItemAlignedWithExpectedEpoch(localQuestion, epochTracker.getExpectedEpoch())
+      ) {
         return { status: "loaded_local", item: localQuestion };
       }
       const questionResult = await client.locateAgentTimeline({
         agentId,
         rootMessageId: plan.questionRootMessageId,
       });
-      if (!isCurrentRequest()) return { status: "cancelled" };
+      if (!isActiveAndAligned()) return { status: "cancelled" };
       if (questionResult.epoch && questionResult.anchor) {
         return {
           status: "located",
@@ -283,7 +365,7 @@ async function resolveLocateAnchorAttempt(input: {
       }
     }
   } catch {
-    return isCurrentRequest() ? { status: "error" } : { status: "cancelled" };
+    return isActiveAndAligned() ? { status: "error" } : { status: "cancelled" };
   }
   return { status: "not_found" };
 }
@@ -302,26 +384,80 @@ type EpochSwitchResult =
   | { status: "cancelled" }
   | { status: "error" };
 
+function finalizeUnappliedEpochSwitch(input: {
+  page: Awaited<ReturnType<TimelineLocateFetch["fetchAgentTimeline"]>>;
+  located: ResolvedTimelineLocateAnchor;
+  isCurrentRequest: () => boolean;
+  epochTracker: EpochOwnershipTracker;
+  allowRetry: boolean;
+}): EpochSwitchResult {
+  const { page, located, isCurrentRequest, epochTracker, allowRetry } = input;
+  if (!isCurrentRequest() || epochTracker.hasExternalEpochChanged()) {
+    return { status: "cancelled" };
+  }
+  if (page.error) return { status: "error" };
+  if (page.epoch !== located.epoch || page.staleCursor) {
+    return allowRetry ? { status: "retry" } : { status: "error" };
+  }
+  return { status: "error" };
+}
+
+function finalizeAppliedEpochSwitch(input: {
+  afterSwitch: AppliedTimelineSnapshot | null;
+  located: ResolvedTimelineLocateAnchor;
+  previousExpectedEpoch: string | null | undefined;
+  isCurrentRequest: () => boolean;
+  epochTracker: EpochOwnershipTracker;
+}): EpochSwitchResult {
+  const { afterSwitch, located, previousExpectedEpoch, isCurrentRequest, epochTracker } = input;
+  if (!isCurrentRequest()) {
+    epochTracker.abortOwnedSwitch();
+    return { status: "cancelled" };
+  }
+  if (afterSwitch && afterSwitch.cursor?.epoch === located.epoch) {
+    epochTracker.commitOwnedSwitch(located.epoch);
+    if (!isCurrentRequest()) return { status: "cancelled" };
+    return hasAppliedAnchor(afterSwitch, located)
+      ? { status: "ready", located }
+      : { status: "switched" };
+  }
+  epochTracker.abortOwnedSwitch();
+  if (
+    previousExpectedEpoch !== undefined &&
+    (afterSwitch === null || (afterSwitch.cursor?.epoch ?? null) !== previousExpectedEpoch)
+  ) {
+    return { status: "cancelled" };
+  }
+  return { status: "error" };
+}
+
 async function switchTimelineEpochForLocate(input: {
   serverId: string;
   agentId: string;
   located: ResolvedTimelineLocateAnchor;
-  initialEpoch: string | null;
   runtime: TimelineLocateFetch;
   readAppliedTimeline: () => AppliedTimelineSnapshot | null;
   isCurrentRequest: () => boolean;
+  epochTracker: EpochOwnershipTracker;
   allowRetry: boolean;
 }): Promise<EpochSwitchResult> {
   const {
     serverId,
     agentId,
     located,
-    initialEpoch,
     runtime,
     readAppliedTimeline,
     isCurrentRequest,
+    epochTracker,
     allowRetry,
   } = input;
+  if (!isCurrentRequest() || epochTracker.hasExternalEpochChanged()) {
+    return { status: "cancelled" };
+  }
+  if (!epochTracker.canStartOwnedEpochSwitch()) {
+    return { status: "error" };
+  }
+  const previousExpectedEpoch = epochTracker.getExpectedEpoch();
   let applied = false;
   let page: Awaited<ReturnType<TimelineLocateFetch["fetchAgentTimeline"]>>;
   try {
@@ -329,34 +465,39 @@ async function switchTimelineEpochForLocate(input: {
       canApply: (candidate) => {
         const ok =
           isCurrentRequest() &&
+          !epochTracker.hasExternalEpochChanged() &&
           !candidate.error &&
           !candidate.staleCursor &&
           candidate.epoch === located.epoch;
-        if (ok) applied = true;
+        if (ok) {
+          applied = true;
+          epochTracker.beginOwnedSwitch(located.epoch);
+        }
         return ok;
       },
     });
   } catch {
-    return isCurrentRequest() ? { status: "error" } : { status: "cancelled" };
+    if (applied) epochTracker.abortOwnedSwitch();
+    return !isCurrentRequest() || epochTracker.hasExternalEpochChanged()
+      ? { status: "cancelled" }
+      : { status: "error" };
   }
-  if (!isCurrentRequest()) return { status: "cancelled" };
-  if (page.error) return { status: "error" };
-  if (page.epoch !== located.epoch || page.staleCursor) {
-    return allowRetry ? { status: "retry" } : { status: "error" };
+  if (!applied) {
+    return finalizeUnappliedEpochSwitch({
+      page,
+      located,
+      isCurrentRequest,
+      epochTracker,
+      allowRetry,
+    });
   }
-  if (!applied) return { status: "error" };
-
-  const afterSwitch = readAppliedTimeline();
-  if (!afterSwitch || afterSwitch.cursor?.epoch !== located.epoch) {
-    if (allowRetry && afterSwitch?.cursor?.epoch && afterSwitch.cursor.epoch !== initialEpoch) {
-      return { status: "retry" };
-    }
-    return { status: "error" };
-  }
-  if (hasAppliedAnchor(afterSwitch, located)) {
-    return { status: "ready", located };
-  }
-  return { status: "switched" };
+  return finalizeAppliedEpochSwitch({
+    afterSwitch: readAppliedTimeline(),
+    located,
+    previousExpectedEpoch,
+    isCurrentRequest,
+    epochTracker,
+  });
 }
 
 function pageContainsLocatedAnchor(
@@ -401,10 +542,23 @@ async function fetchAndMergeLocateWindow(input: {
   runtime: TimelineLocateFetch;
   readAppliedTimeline: () => AppliedTimelineSnapshot | null;
   isCurrentRequest: () => boolean;
+  epochTracker: EpochOwnershipTracker;
   allowRetry: boolean;
 }): Promise<FetchWindowAttemptResult> {
-  const { serverId, agentId, located, runtime, readAppliedTimeline, isCurrentRequest, allowRetry } =
-    input;
+  const {
+    serverId,
+    agentId,
+    located,
+    runtime,
+    readAppliedTimeline,
+    isCurrentRequest,
+    epochTracker,
+    allowRetry,
+  } = input;
+
+  if (!isCurrentRequest() || epochTracker.hasExternalEpochChanged()) {
+    return { status: "cancelled" };
+  }
 
   const beforeMerge = readAppliedTimeline();
   if (beforeMerge && beforeMerge.cursor?.epoch !== located.epoch) {
@@ -412,13 +566,17 @@ async function fetchAndMergeLocateWindow(input: {
       serverId,
       agentId,
       located,
-      initialEpoch: beforeMerge.cursor?.epoch ?? null,
       runtime,
       readAppliedTimeline,
       isCurrentRequest,
+      epochTracker,
       allowRetry,
     });
     if (switched.status !== "switched") return switched;
+  }
+
+  if (!isCurrentRequest() || epochTracker.hasExternalEpochChanged()) {
+    return { status: "cancelled" };
   }
 
   let applied = false;
@@ -435,6 +593,7 @@ async function fetchAndMergeLocateWindow(input: {
             currentSnapshot === null || currentSnapshot.cursor?.epoch === located.epoch;
           const ok =
             isCurrentRequest() &&
+            !epochTracker.hasExternalEpochChanged() &&
             epochAligned &&
             !candidate.error &&
             !candidate.staleCursor &&
@@ -447,9 +606,13 @@ async function fetchAndMergeLocateWindow(input: {
       },
     );
   } catch {
-    return isCurrentRequest() ? { status: "error" } : { status: "cancelled" };
+    return !isCurrentRequest() || epochTracker.hasExternalEpochChanged()
+      ? { status: "cancelled" }
+      : { status: "error" };
   }
-  if (!isCurrentRequest()) return { status: "cancelled" };
+  if (!isCurrentRequest() || epochTracker.hasExternalEpochChanged()) {
+    return { status: "cancelled" };
+  }
   if (page.epoch !== located.epoch || page.staleCursor || page.reset) {
     return allowRetry ? { status: "retry" } : { status: "error" };
   }
@@ -465,6 +628,31 @@ async function fetchAndMergeLocateWindow(input: {
   });
 }
 
+function isLocatedAnchorAlreadyLoaded(input: {
+  located: ResolvedTimelineLocateAnchor;
+  expectedEpoch: string | null | undefined;
+  presentation: TimelinePresentationLists;
+  appliedSnapshot: AppliedTimelineSnapshot | null;
+}): boolean {
+  const { located, expectedEpoch, presentation, appliedSnapshot } = input;
+  if (expectedEpoch !== undefined && located.epoch !== expectedEpoch) return false;
+  return Boolean(
+    findLoadedAnchorItem(presentation, located) ||
+    (appliedSnapshot !== null && hasAppliedAnchor(appliedSnapshot, located)),
+  );
+}
+
+function tryResolveLocalQuestionWithoutLocate(
+  plan: SubagentReportLocatePlan,
+  presentation: TimelinePresentationLists,
+  expectedEpoch: string | null | undefined,
+): StreamItem | null {
+  if (plan.reportIdentity || !plan.questionRootMessageId) return null;
+  const localQuestion = findLoadedQuestionByRootMessageId(presentation, plan.questionRootMessageId);
+  if (!localQuestion || !isItemAlignedWithExpectedEpoch(localQuestion, expectedEpoch)) return null;
+  return localQuestion;
+}
+
 export async function locateAndMergeTimelineAnchor(input: {
   serverId: string;
   agentId: string;
@@ -475,6 +663,7 @@ export async function locateAndMergeTimelineAnchor(input: {
   getPresentation: () => TimelinePresentationLists;
   readAppliedTimeline?: () => AppliedTimelineSnapshot | null;
   isCurrentRequest: () => boolean;
+  epochGuard?: TimelineLocateEpochGuard;
 }): Promise<LocateAndMergeAnchorResult> {
   const {
     serverId,
@@ -486,34 +675,41 @@ export async function locateAndMergeTimelineAnchor(input: {
     getPresentation,
     readAppliedTimeline = () => readSessionAppliedTimeline(serverId, agentId),
     isCurrentRequest,
+    epochGuard,
   } = input;
-  if (!plan.reportIdentity && !plan.questionRootMessageId) {
-    return { status: "not_found" };
-  }
-  if (!plan.reportIdentity && plan.questionRootMessageId) {
-    const localQuestion = findLoadedQuestionByRootMessageId(
-      getPresentation(),
-      plan.questionRootMessageId,
-    );
-    if (localQuestion) return { status: "loaded_local", item: localQuestion };
-  }
+  const epochTracker = createEpochOwnershipTracker(readAppliedTimeline, epochGuard);
+  const isActiveAndAligned = () => isCurrentRequest() && !epochTracker.hasExternalEpochChanged();
+  if (!isActiveAndAligned()) return { status: "cancelled" };
+  if (!plan.reportIdentity && !plan.questionRootMessageId) return { status: "not_found" };
+
+  const localQuestion = tryResolveLocalQuestionWithoutLocate(
+    plan,
+    getPresentation(),
+    epochTracker.getExpectedEpoch(),
+  );
+  if (localQuestion) return { status: "loaded_local", item: localQuestion };
   if (!supportsLocate) return { status: "update_host" };
   if (!client) return { status: "error" };
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    if (!isCurrentRequest()) return { status: "cancelled" };
+    if (!isActiveAndAligned()) return { status: "cancelled" };
     const resolution = await resolveLocateAnchorAttempt({
       agentId,
       plan,
       client,
       getPresentation,
       isCurrentRequest,
+      epochTracker,
     });
     if (resolution.status !== "located") return resolution;
-    const appliedSnapshot = readAppliedTimeline();
+    if (!isActiveAndAligned()) return { status: "cancelled" };
     if (
-      findLoadedAnchorItem(getPresentation(), resolution.located) ||
-      (appliedSnapshot !== null && hasAppliedAnchor(appliedSnapshot, resolution.located))
+      isLocatedAnchorAlreadyLoaded({
+        located: resolution.located,
+        expectedEpoch: epochTracker.getExpectedEpoch(),
+        presentation: getPresentation(),
+        appliedSnapshot: readAppliedTimeline(),
+      })
     ) {
       return { status: "ready", located: resolution.located };
     }
@@ -524,6 +720,7 @@ export async function locateAndMergeTimelineAnchor(input: {
       runtime,
       readAppliedTimeline,
       isCurrentRequest,
+      epochTracker,
       allowRetry: attempt === 0,
     });
     if (fetched.status === "retry") continue;

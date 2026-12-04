@@ -13,8 +13,10 @@ import type { HighlightedSubagentReportTarget } from "./context";
 import {
   isCanonicalSubagentReportId,
   mapReportKindToDirectoryTab,
+  type SubagentReportDirectorySurface,
   type SubagentReportDirectoryTab,
   type SubagentReportSortMode,
+  type SubagentReportTabPageAnchor,
 } from "./model";
 
 const SUBAGENT_REPORTS_STORAGE_KEY = "subagent-reports-resolution";
@@ -64,10 +66,25 @@ interface FlushWaiter {
   onFailureRollback?: () => void;
 }
 
+export type SubagentReportSurfaceTabAnchors = Partial<
+  Record<SubagentReportDirectoryTab, SubagentReportTabPageAnchor>
+>;
+
+export type SubagentReportTabPageAnchorsBySurface = Record<
+  SubagentReportDirectorySurface,
+  SubagentReportSurfaceTabAnchors
+>;
+
 export interface SubagentReportScopeState {
   sortBy: SubagentReportSortMode;
   activeTab: SubagentReportDirectoryTab | null;
   groupPages: Record<AgentReportKind, number>;
+  /**
+   * Per-surface (`rail` vs `drawer`) and per-tab page-top anchors (`reportId` + original index)
+   * kept in memory so closing and reopening a drawer after a viewport resize restores the exact
+   * anchor without cross-contaminating a docked rail or another surface.
+   */
+  tabPageAnchorsBySurface: SubagentReportTabPageAnchorsBySurface;
   tabScrollOffsets: Record<SubagentReportDirectoryTab, number>;
   collapsedGroups: Record<AgentReportKind, boolean>;
   activeReportId: string | null;
@@ -104,10 +121,17 @@ export const DEFAULT_SUBAGENT_REPORT_COLLAPSED: Record<AgentReportKind, boolean>
   finding: false,
 };
 
+export const DEFAULT_SUBAGENT_REPORT_TAB_PAGE_ANCHORS_BY_SURFACE: SubagentReportTabPageAnchorsBySurface =
+  {
+    rail: {},
+    drawer: {},
+  };
+
 export const DEFAULT_SUBAGENT_REPORT_SCOPE_STATE: SubagentReportScopeState = {
   sortBy: "lastActive",
   activeTab: null,
   groupPages: DEFAULT_SUBAGENT_REPORT_PAGES,
+  tabPageAnchorsBySurface: DEFAULT_SUBAGENT_REPORT_TAB_PAGE_ANCHORS_BY_SURFACE,
   tabScrollOffsets: DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS,
   collapsedGroups: DEFAULT_SUBAGENT_REPORT_COLLAPSED,
   activeReportId: null,
@@ -183,6 +207,17 @@ export interface SubagentReportsStoreState {
   setSortBy: (scopeKey: string, sortBy: SubagentReportSortMode) => void;
   setActiveTab: (scopeKey: string, tab: SubagentReportDirectoryTab) => void;
   setTabScrollOffset: (scopeKey: string, tab: SubagentReportDirectoryTab, offset: number) => void;
+  setSurfaceTabPageAnchor: (
+    scopeKey: string,
+    surface: SubagentReportDirectorySurface,
+    tab: SubagentReportDirectoryTab,
+    anchor: SubagentReportTabPageAnchor,
+  ) => void;
+  setSurfaceTabPageAnchors: (
+    scopeKey: string,
+    surface: SubagentReportDirectorySurface,
+    anchors: SubagentReportSurfaceTabAnchors,
+  ) => void;
   setGroupPage: (scopeKey: string, kind: AgentReportKind, page: number) => void;
   syncClampedPages: (scopeKey: string, clamped: Record<AgentReportKind, number>) => void;
   toggleGroupCollapsed: (scopeKey: string, kind: AgentReportKind) => void;
@@ -222,6 +257,34 @@ export interface SubagentReportsStoreState {
   clearSummary: (scopeKey: string) => void;
   waitForPersistence: () => Promise<void>;
   resetAll: () => void;
+}
+
+function normalizeTabPageAnchor(anchor: SubagentReportTabPageAnchor): SubagentReportTabPageAnchor {
+  return {
+    page: Math.max(1, Math.floor(Number.isFinite(anchor.page) ? anchor.page : 1)),
+    anchorReportId: anchor.anchorReportId?.trim() || null,
+    anchorIndex: Math.max(
+      0,
+      Math.floor(Number.isFinite(anchor.anchorIndex) ? anchor.anchorIndex : 0),
+    ),
+  };
+}
+
+function areTabPageAnchorsEqual(
+  a: SubagentReportTabPageAnchor | undefined,
+  b: SubagentReportTabPageAnchor | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.page === b.page && a.anchorReportId === b.anchorReportId && a.anchorIndex === b.anchorIndex
+  );
+}
+
+function hasAnySurfaceTabAnchors(anchorsBySurface: SubagentReportTabPageAnchorsBySurface): boolean {
+  return (
+    Object.keys(anchorsBySurface.rail).length > 0 || Object.keys(anchorsBySurface.drawer).length > 0
+  );
 }
 
 function getScope(
@@ -698,7 +761,8 @@ export function createSubagentReportsStore(backingStorage: StateStorage = AsyncS
                 current.groupPages.proposal === 1 &&
                 current.groupPages.finding === 1 &&
                 current.tabScrollOffsets.confirmations === 0 &&
-                current.tabScrollOffsets.conclusions === 0
+                current.tabScrollOffsets.conclusions === 0 &&
+                !hasAnySurfaceTabAnchors(current.tabPageAnchorsBySurface)
               ) {
                 return state;
               }
@@ -709,6 +773,7 @@ export function createSubagentReportsStore(backingStorage: StateStorage = AsyncS
                     ...current,
                     sortBy,
                     groupPages: { ...DEFAULT_SUBAGENT_REPORT_PAGES },
+                    tabPageAnchorsBySurface: { rail: {}, drawer: {} },
                     tabScrollOffsets: { ...DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS },
                   },
                 },
@@ -749,9 +814,62 @@ export function createSubagentReportsStore(backingStorage: StateStorage = AsyncS
               };
             }),
 
+          setSurfaceTabPageAnchor: (scopeKey, surface, tab, anchor) =>
+            set((state) => {
+              const normalized = normalizeTabPageAnchor(anchor);
+              const current = getScope(state.scopes, scopeKey);
+              const currentSurface = current.tabPageAnchorsBySurface[surface];
+              if (areTabPageAnchorsEqual(currentSurface[tab], normalized)) return state;
+              return {
+                scopes: {
+                  ...state.scopes,
+                  [scopeKey]: {
+                    ...current,
+                    tabPageAnchorsBySurface: {
+                      ...current.tabPageAnchorsBySurface,
+                      [surface]: {
+                        ...currentSurface,
+                        [tab]: normalized,
+                      },
+                    },
+                  },
+                },
+              };
+            }),
+
+          setSurfaceTabPageAnchors: (scopeKey, surface, anchors) =>
+            set((state) => {
+              const current = getScope(state.scopes, scopeKey);
+              const currentSurface = current.tabPageAnchorsBySurface[surface];
+              let changed = false;
+              const nextSurface: SubagentReportSurfaceTabAnchors = { ...currentSurface };
+              for (const tab of ["confirmations", "conclusions"] as const) {
+                const candidate = anchors[tab];
+                if (!candidate) continue;
+                const normalized = normalizeTabPageAnchor(candidate);
+                if (!areTabPageAnchorsEqual(currentSurface[tab], normalized)) {
+                  nextSurface[tab] = normalized;
+                  changed = true;
+                }
+              }
+              if (!changed) return state;
+              return {
+                scopes: {
+                  ...state.scopes,
+                  [scopeKey]: {
+                    ...current,
+                    tabPageAnchorsBySurface: {
+                      ...current.tabPageAnchorsBySurface,
+                      [surface]: nextSurface,
+                    },
+                  },
+                },
+              };
+            }),
+
           setGroupPage: (scopeKey, kind, page) =>
             set((state) => {
-              const normalized = Math.max(1, Math.floor(page));
+              const normalized = Math.max(1, Math.floor(Number.isFinite(page) ? page : 1));
               const current = getScope(state.scopes, scopeKey);
               const tab = mapReportKindToDirectoryTab(kind);
               if (current.groupPages[kind] === normalized) return state;

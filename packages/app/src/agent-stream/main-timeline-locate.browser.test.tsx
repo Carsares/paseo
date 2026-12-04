@@ -7,7 +7,7 @@ import type {
 } from "@getpaseo/protocol/messages";
 import { PortalProvider } from "@gorhom/portal";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useMemo, type ReactNode } from "react";
+import { useMemo, type ContextType, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { View } from "react-native";
@@ -23,6 +23,7 @@ import {
 import { ToastProvider } from "@/contexts/toast-context";
 import { APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS } from "@/hooks/use-settings/storage";
 import { defaultHostAppearance } from "@/hosts/appearance";
+import { getSubagentReportsCopy } from "@/i18n/domains/subagent-reports";
 import { i18n } from "@/i18n/i18next";
 import { KeyboardActionDispatcherProvider } from "@/keyboard/keyboard-action-dispatcher-context";
 import {
@@ -45,6 +46,7 @@ import {
   buildSubagentReportScopeKey,
   useSubagentReportsStore,
 } from "./subagent-reports";
+import { TimelineQuoteTargetContext } from "./source-header";
 import { createTopicMessageJumpStore, TopicMessageJumpProvider } from "./topic-message-jump-store";
 import { useAgentStreamTail } from "./use-agent-stream-tail";
 import { AgentStreamView, type AgentStreamViewProps } from "./view";
@@ -256,7 +258,7 @@ function buildTimelineResponse(input: {
   };
 }
 
-function makeRecentTail(): StreamItem[] {
+function makeRecentTail(tailEpoch = epoch): StreamItem[] {
   const items: StreamItem[] = [];
   for (let i = 0; i < 12; i += 1) {
     const userSeq = 40 + i * 2;
@@ -269,7 +271,7 @@ function makeRecentTail(): StreamItem[] {
         text: `Recent Main Control prompt ${i + 1}\nLine 2\nLine 3`,
         timestamp: clientTimestamp,
         turnId: `turn-recent-${i + 1}`,
-        timelineCursor: { epoch, seq: userSeq },
+        timelineCursor: { epoch: tailEpoch, seq: userSeq },
       },
       {
         kind: "assistant_message",
@@ -278,7 +280,7 @@ function makeRecentTail(): StreamItem[] {
         text: `Recent Main Control reply ${i + 1}\nSummary paragraph for viewport height\nAdditional details`,
         timestamp: clientTimestamp,
         turnId: `turn-recent-${i + 1}`,
-        timelineCursor: { epoch, seq: replySeq },
+        timelineCursor: { epoch: tailEpoch, seq: replySeq },
       },
     );
   }
@@ -336,15 +338,25 @@ function TestProviders({
   );
 }
 
+type QuoteAttachmentHandler = NonNullable<
+  ContextType<typeof TimelineQuoteTargetContext>
+>["addQuoteAttachment"];
+
 function LiveStreamHarness({
   toast,
   workspaceHasTopic = true,
+  isPaneFocused = true,
+  onFocusPane,
+  addQuoteAttachment,
   jumpStore,
   pendingPermissions = noPermissions,
   timelineSubagentAnchors,
 }: {
   toast: ToastApi;
   workspaceHasTopic?: boolean;
+  isPaneFocused?: boolean;
+  onFocusPane?: () => void;
+  addQuoteAttachment?: QuoteAttachmentHandler;
   jumpStore: ReturnType<typeof createTopicMessageJumpStore>;
   pendingPermissions?: Map<string, PendingPermission>;
   timelineSubagentAnchors?: TopicAnchorSummary[];
@@ -354,26 +366,33 @@ function LiveStreamHarness({
     () => ({
       workspaceId,
       workspaceHasTopic,
-      isPaneFocused: true,
+      isPaneFocused,
+      onFocusPane,
     }),
-    [workspaceHasTopic],
+    [isPaneFocused, onFocusPane, workspaceHasTopic],
+  );
+  const quoteTarget = useMemo(
+    () => (addQuoteAttachment ? { addQuoteAttachment } : undefined),
+    [addQuoteAttachment],
   );
   return (
     <TopicMessageJumpProvider store={jumpStore}>
-      <AgentStreamView
-        isMainControl
-        hideSubagentReportsInStream
-        expandConclusionsByDefault
-        context={context}
-        agentId={agentId}
-        serverId={serverId}
-        streamItems={streamItems}
-        pendingPermissions={pendingPermissions}
-        turnPresentation={turnPresentation}
-        toast={toast}
-        subagentReportsConfig={subagentReportsConfig}
-        timelineSubagentAnchors={timelineSubagentAnchors}
-      />
+      <TimelineQuoteTargetContext.Provider value={quoteTarget}>
+        <AgentStreamView
+          isMainControl
+          hideSubagentReportsInStream
+          expandConclusionsByDefault
+          context={context}
+          agentId={agentId}
+          serverId={serverId}
+          streamItems={streamItems}
+          pendingPermissions={pendingPermissions}
+          turnPresentation={turnPresentation}
+          toast={toast}
+          subagentReportsConfig={subagentReportsConfig}
+          timelineSubagentAnchors={timelineSubagentAnchors}
+        />
+      </TimelineQuoteTargetContext.Provider>
     </TopicMessageJumpProvider>
   );
 }
@@ -400,6 +419,9 @@ async function setupHarness(input: {
   threadEntries?: TopicThreadEntry[];
   anchors?: TopicAnchorSummary[];
   workspaceHasTopic?: boolean;
+  isPaneFocused?: boolean;
+  onFocusPane?: () => void;
+  addQuoteAttachment?: QuoteAttachmentHandler;
   pendingPermissions?: Map<string, PendingPermission>;
 }) {
   const toast = createMockToast();
@@ -489,17 +511,29 @@ async function setupHarness(input: {
   }
 
   const jumpStore = createTopicMessageJumpStore();
+  let currentPaneFocused = input.isPaneFocused ?? true;
+  let currentOnFocusPane = input.onFocusPane;
   const renderTree = (
     pendingPermissions: Map<string, PendingPermission> = input.pendingPermissions ?? noPermissions,
+    options?: {
+      isPaneFocused?: boolean;
+      onFocusPane?: () => void;
+      boxStyle?: typeof viewportBoxStyle | typeof narrowViewportBoxStyle;
+    },
   ) => {
+    if (options?.isPaneFocused !== undefined) currentPaneFocused = options.isPaneFocused;
+    if (options && "onFocusPane" in options) currentOnFocusPane = options.onFocusPane;
     flushSync(() => {
       root.render(
         <TestProviders client={queryClient}>
           <RetainedPanel active>
-            <View style={viewportBoxStyle}>
+            <View style={options?.boxStyle ?? viewportBoxStyle}>
               <LiveStreamHarness
                 toast={toast}
                 workspaceHasTopic={input.workspaceHasTopic ?? true}
+                isPaneFocused={currentPaneFocused}
+                onFocusPane={currentOnFocusPane}
+                addQuoteAttachment={input.addQuoteAttachment}
                 jumpStore={jumpStore}
                 pendingPermissions={pendingPermissions}
                 timelineSubagentAnchors={input.anchors}
@@ -2138,4 +2172,611 @@ it("fails closed when the timeline reducer rejects or an owner switch discards a
     .toBeGreaterThan(0);
   expect(host.textContent).not.toContain("DISCARDED MERGE ENTRY");
   expect(host.querySelector('[data-subagent-report-highlighted="true"]')).toBeNull();
+});
+
+it("activates an unfocused split pane on docked report click and immediately locates and highlights the far historical reply", async () => {
+  let renderTreeRef:
+    | ((
+        pendingPermissions?: Map<string, PendingPermission>,
+        options?: { isPaneFocused?: boolean; onFocusPane?: () => void },
+      ) => void)
+    | null = null;
+  const focusPane = vi.fn(() => {
+    renderTreeRef?.(noPermissions, { isPaneFocused: true, onFocusPane: focusPane });
+  });
+
+  const { locateRequests, fetchRequests, toast, renderTree } = await setupHarness({
+    isPaneFocused: false,
+    onFocusPane: focusPane,
+    threadEntries: [
+      makeReportThreadEntry({
+        entryId: "entry-split-unfocused",
+        correlationId: "corr-split-unfocused",
+        rootMessageId: "root-split-unfocused",
+        text: "Finding Topic Report 01 in unfocused split pane",
+      }),
+    ],
+    handlers: {
+      onLocate(req, deliver) {
+        queueMicrotask(() =>
+          deliver({
+            type: "agent.timeline.locate.response",
+            payload: {
+              requestId: req.requestId,
+              agentId,
+              epoch,
+              anchor: { kind: "assistant_reply", seq: 4 },
+              error: null,
+            },
+          }),
+        );
+      },
+      onFetchTimeline(req, deliver) {
+        queueMicrotask(() =>
+          deliver(
+            buildTimelineResponse({
+              requestId: req.requestId,
+              epoch,
+              entries: [
+                {
+                  seq: 3,
+                  turnId: "turn-split-1",
+                  item: { type: "user_message", text: "Topic-question-01" },
+                },
+                {
+                  seq: 4,
+                  turnId: "turn-split-1",
+                  item: {
+                    type: "assistant_message",
+                    text: "Topic-answer-01 landed from split click",
+                  },
+                },
+              ],
+            }),
+          ),
+        );
+      },
+    },
+  });
+  renderTreeRef = renderTree;
+
+  await openReportsDrawer();
+  await userEvent.click(page.getByTestId("subagent-report-jump-report:corr-split-unfocused"));
+
+  expect(focusPane).toHaveBeenCalledTimes(1);
+  await expect.poll(() => locateRequests.length).toBe(1);
+  await expect.poll(() => fetchRequests.length).toBe(1);
+  await expect.element(page.getByText("Topic-answer-01 landed from split click")).toBeVisible();
+  await expect
+    .poll(() => host.querySelector('[data-subagent-report-highlighted="true"]')?.textContent ?? "")
+    .toContain("Topic-answer-01 landed from split click");
+  expect(toast.error).not.toHaveBeenCalled();
+});
+
+it("cancels without error or dormant ghost jump when clicking a docked report on a pane whose focus stays suppressed", async () => {
+  const blockedFocusPane = vi.fn();
+  const { locateRequests, fetchRequests, toast, renderTree } = await setupHarness({
+    isPaneFocused: false,
+    onFocusPane: blockedFocusPane,
+    threadEntries: [
+      makeReportThreadEntry({
+        entryId: "entry-suppressed",
+        correlationId: "corr-suppressed",
+        rootMessageId: "root-suppressed",
+        text: "Suppressed focus report",
+      }),
+    ],
+  });
+
+  await openReportsDrawer();
+  await userEvent.click(page.getByTestId("subagent-report-jump-report:corr-suppressed"));
+
+  expect(blockedFocusPane).toHaveBeenCalledTimes(1);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  expect(locateRequests).toHaveLength(0);
+  expect(fetchRequests).toHaveLength(0);
+  expect(toast.error).not.toHaveBeenCalled();
+
+  // Returning pane focus later MUST NOT revive the cancelled click as a ghost jump.
+  renderTree(noPermissions, { isPaneFocused: true, onFocusPane: blockedFocusPane });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  expect(locateRequests).toHaveLength(0);
+  expect(fetchRequests).toHaveLength(0);
+  expect(toast.error).not.toHaveBeenCalled();
+  expect(host.querySelector('[data-subagent-report-highlighted="true"]')).toBeNull();
+});
+
+it("cancels an in-flight locate cleanly on pane blur or manual user scroll without false error toasts", async () => {
+  const pendingResolvers: Array<() => void> = [];
+  const { locateRequests, fetchRequests, toast, renderTree } = await setupHarness({
+    threadEntries: [
+      makeReportThreadEntry({
+        entryId: "entry-cancel-blur",
+        correlationId: "corr-cancel-blur",
+        rootMessageId: "root-cancel-blur",
+        text: "Report cancelled on pane blur",
+      }),
+      makeReportThreadEntry({
+        entryId: "entry-cancel-wheel",
+        correlationId: "corr-cancel-wheel",
+        rootMessageId: "root-cancel-wheel",
+        text: "Report cancelled on manual scroll",
+      }),
+    ],
+    handlers: {
+      onLocate(req, deliver) {
+        pendingResolvers.push(() =>
+          deliver({
+            type: "agent.timeline.locate.response",
+            payload: {
+              requestId: req.requestId,
+              agentId,
+              epoch,
+              anchor: { kind: "assistant_reply", seq: 6 },
+              error: null,
+            },
+          }),
+        );
+      },
+    },
+  });
+
+  await openReportsDrawer();
+
+  // 1. Pane blur mid-locate cancels silently and discards the late locate response.
+  await userEvent.click(page.getByTestId("subagent-report-jump-report:corr-cancel-blur"));
+  await expect.poll(() => locateRequests.length).toBe(1);
+  renderTree(noPermissions, { isPaneFocused: false });
+  pendingResolvers[0]?.();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  expect(fetchRequests).toHaveLength(0);
+  expect(toast.error).not.toHaveBeenCalled();
+  expect(host.querySelector('[data-subagent-report-highlighted="true"]')).toBeNull();
+
+  // 2. Refocus, start another jump, then manually wheel-scroll the timeline -> cancels silently.
+  renderTree(noPermissions, { isPaneFocused: true });
+  await userEvent.click(page.getByTestId("subagent-report-jump-report:corr-cancel-wheel"));
+  await expect.poll(() => locateRequests.length).toBe(2);
+  const scroller = host.querySelector<HTMLElement>('[data-testid="agent-chat-scroll"]')!;
+  scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
+  pendingResolvers[1]?.();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  expect(fetchRequests).toHaveLength(0);
+  expect(toast.error).not.toHaveBeenCalled();
+  expect(host.querySelector('[data-subagent-report-highlighted="true"]')).toBeNull();
+});
+
+it("shows a single clear error toast and keeps the narrow drawer open on no-anchor and scroll failure", async () => {
+  const copy = getSubagentReportsCopy("en");
+  const { toast, renderTree } = await setupHarness({
+    threadEntries: [
+      makeReportThreadEntry({
+        entryId: "entry-no-anchor",
+        correlationId: "corr-no-anchor",
+        rootMessageId: "root-no-anchor",
+        text: "Unreachable report with no anchor",
+      }),
+    ],
+    handlers: {
+      onLocate(req, deliver) {
+        queueMicrotask(() =>
+          deliver({
+            type: "agent.timeline.locate.response",
+            payload: {
+              requestId: req.requestId,
+              agentId,
+              epoch,
+              error: null,
+            },
+          }),
+        );
+      },
+    },
+  });
+
+  // Switch to narrow 760px drawer mode so drawer persistence on failure is verified too.
+  host.style.width = "760px";
+  await page.viewport(760, 900);
+  renderTree(noPermissions, { boxStyle: narrowViewportBoxStyle });
+  await expect
+    .poll(() => useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.isWideRailDocked)
+    .toBe(false);
+  useSubagentReportsStore.getState().setDrawerOpen(reportScopeKey, true);
+  await expect.element(page.getByTestId("subagent-reports-drawer")).toBeVisible();
+
+  await userEvent.click(page.getByTestId("subagent-report-jump-report:corr-no-anchor"));
+  await expect.poll(() => (toast.error as ReturnType<typeof vi.fn>).mock.calls.length).toBe(1);
+  expect(toast.error).toHaveBeenCalledWith(copy.jumpNoTargetError);
+  await expect.element(page.getByTestId("subagent-reports-drawer")).toBeVisible();
+  expect(host.querySelector('[data-subagent-report-highlighted="true"]')).toBeNull();
+});
+
+it("shows a single clear scroll-failure toast and keeps the narrow drawer open when target scroll cannot settle", async () => {
+  const copy = getSubagentReportsCopy("en");
+  const { toast, renderTree } = await setupHarness({
+    workspaceHasTopic: false,
+    initialTail: [
+      {
+        kind: "user_message",
+        id: "scroll-fail-root",
+        messageId: "scroll-fail-root",
+        text: "Prompt whose row fails to scroll",
+        timestamp: clientTimestamp,
+        turnId: "turn-scroll-fail",
+        timelineCursor: { epoch, seq: 1 },
+      },
+      {
+        kind: "tool_call",
+        id: "scroll-fail-report",
+        timestamp: clientTimestamp,
+        turnId: "turn-scroll-fail",
+        timelineCursor: { epoch, seq: 2 },
+        payload: {
+          source: "agent",
+          data: {
+            provider: "codex",
+            name: "agent_message",
+            status: "completed",
+            callId: "paseo-agent-message:scroll-fail-msg",
+            error: null,
+            detail: { type: "unknown", input: null, output: null },
+            agentMessage: {
+              event: "message",
+              sender: { id: "sub-scroll-fail", serverId },
+              text: "Scroll failure test report",
+              reportKind: "finding",
+              reportStatus: "completed",
+              reportCorrelationId: "corr-scroll-fail",
+              rootMessageId: "scroll-fail-root",
+            },
+          },
+        },
+      },
+    ],
+    cursor: { epoch, startSeq: 1, endSeq: 2 },
+    handlers: {
+      supportsLocate: false,
+    },
+  });
+
+  host.style.width = "760px";
+  await page.viewport(760, 900);
+  renderTree(noPermissions, { boxStyle: narrowViewportBoxStyle });
+  await expect
+    .poll(() => useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.isWideRailDocked)
+    .toBe(false);
+  useSubagentReportsStore.getState().setDrawerOpen(reportScopeKey, true);
+  await expect.element(page.getByTestId("subagent-reports-drawer")).toBeVisible();
+
+  // Force the viewport's message lookup to miss so scrollToMessage exhausts its retry budget.
+  const originalQuerySelector = HTMLElement.prototype.querySelector;
+  const querySpy = vi.spyOn(HTMLElement.prototype, "querySelector").mockImplementation(function (
+    this: HTMLElement,
+    selector: string,
+  ) {
+    if (selector.includes('data-message-id="scroll-fail-root"')) {
+      return null;
+    }
+    return originalQuerySelector.call(this, selector);
+  });
+  try {
+    await userEvent.click(page.getByTestId("subagent-report-jump-report:corr-scroll-fail"));
+    await expect
+      .poll(() => (toast.error as ReturnType<typeof vi.fn>).mock.calls.length, { timeout: 3000 })
+      .toBe(1);
+    expect(toast.error).toHaveBeenCalledWith(copy.jumpScrollFailedError);
+    await expect.element(page.getByTestId("subagent-reports-drawer")).toBeVisible();
+    expect(host.querySelector('[data-subagent-report-highlighted="true"]')).toBeNull();
+  } finally {
+    querySpy.mockRestore();
+  }
+});
+
+it("silently cancels a held E1 locate response when an external writer switches the same agent to E2 without regressing epoch, highlighting, or binding a confirmation draft", async () => {
+  const addQuoteAttachment = vi.fn();
+  const heldLocates: Array<() => void> = [];
+  const externalEpoch = "locate-epoch-2";
+
+  const { locateRequests, fetchRequests, toast } = await setupHarness({
+    addQuoteAttachment,
+    threadEntries: [
+      {
+        ...makeReportThreadEntry({
+          entryId: "entry-e1-held",
+          correlationId: "corr-e1-held",
+          rootMessageId: "root-e1-held",
+          text: "Confirmation report clicked during E1",
+        }),
+        reportKind: "confirmation",
+        reportStatus: "blocked",
+      },
+    ],
+    handlers: {
+      onLocate(req, deliver) {
+        heldLocates.push(() =>
+          deliver({
+            type: "agent.timeline.locate.response",
+            payload: {
+              requestId: req.requestId,
+              agentId,
+              epoch,
+              anchor: { kind: "assistant_reply", seq: 4 },
+              error: null,
+            },
+          }),
+        );
+      },
+      onFetchTimeline(req, deliver) {
+        // If a regression wrongly dispatches tail/before for E1, respond with stale E1 content
+        // so the test decisively catches epoch rollback.
+        queueMicrotask(() =>
+          deliver(
+            buildTimelineResponse({
+              requestId: req.requestId,
+              epoch,
+              direction: req.direction ?? "before",
+              mergeWindow: req.direction !== "tail",
+              entries: [
+                {
+                  seq: 4,
+                  item: { type: "assistant_message", text: "STALE E1 REPLY MUST NOT REGRESS E2" },
+                },
+              ],
+            }),
+          ),
+        );
+      },
+    },
+  });
+
+  await openReportsDrawer();
+  await userEvent.click(page.getByTestId("subagent-report-jump-report:corr-e1-held"));
+  await expect.poll(() => locateRequests.length).toBe(1);
+  expect(heldLocates).toHaveLength(1);
+
+  // External writer switches the same agent to E2 while E1 locate is still held.
+  useSessionStore.getState().applyAgentTimelineResponseState(serverId, agentId, {
+    items: [
+      {
+        kind: "user_message",
+        id: "e2-prompt-1",
+        messageId: "e2-prompt-1",
+        text: "Epoch 2 external prompt",
+        timestamp: clientTimestamp,
+        turnId: "turn-e2-1",
+        timelineCursor: { epoch: externalEpoch, seq: 1 },
+      },
+      {
+        kind: "assistant_message",
+        id: "e2-reply-2",
+        messageId: "e2-reply-2",
+        text: "Authoritative Epoch 2 reply must stay intact",
+        timestamp: clientTimestamp,
+        turnId: "turn-e2-1",
+        timelineCursor: { epoch: externalEpoch, seq: 2 },
+      },
+    ],
+    head: [],
+    range: { epoch: externalEpoch, startSeq: 1, endSeq: 2 },
+    older: "none",
+    newer: false,
+    synchronized: true,
+    acknowledgedClientMessageIds: [],
+  });
+  await expect
+    .element(page.getByText("Authoritative Epoch 2 reply must stay intact"))
+    .toBeVisible();
+
+  // Release the held E1 locate response: must silently cancel with zero tail/before fetches.
+  heldLocates[0]?.();
+  await new Promise((resolve) => setTimeout(resolve, 80));
+
+  expect(fetchRequests).toHaveLength(0);
+  expect(
+    useSessionStore.getState().sessions[serverId]?.agentTimelineCursor.get(agentId)?.epoch,
+  ).toBe(externalEpoch);
+  await expect
+    .element(page.getByText("Authoritative Epoch 2 reply must stay intact"))
+    .toBeVisible();
+  expect(host.textContent).not.toContain("STALE E1 REPLY MUST NOT REGRESS E2");
+  expect(host.querySelector('[data-subagent-report-highlighted="true"]')).toBeNull();
+  expect(addQuoteAttachment).not.toHaveBeenCalled();
+  expect(toast.error).not.toHaveBeenCalled();
+});
+
+it("silently cancels an in-flight E1 history fetch when an external writer switches the same agent to E2", async () => {
+  const addQuoteAttachment = vi.fn();
+  const heldFetches: Array<() => void> = [];
+  const externalEpoch = "locate-epoch-2";
+
+  const { locateRequests, fetchRequests, toast } = await setupHarness({
+    addQuoteAttachment,
+    threadEntries: [
+      {
+        ...makeReportThreadEntry({
+          entryId: "entry-e1-before-held",
+          correlationId: "corr-e1-before-held",
+          rootMessageId: "root-e1-before-held",
+          text: "Report whose E1 before-fetch races an external E2 update",
+        }),
+        reportKind: "confirmation",
+        reportStatus: "blocked",
+      },
+    ],
+    handlers: {
+      onLocate(req, deliver) {
+        queueMicrotask(() =>
+          deliver({
+            type: "agent.timeline.locate.response",
+            payload: {
+              requestId: req.requestId,
+              agentId,
+              epoch,
+              anchor: { kind: "assistant_reply", seq: 12 },
+              error: null,
+            },
+          }),
+        );
+      },
+      onFetchTimeline(req, deliver) {
+        heldFetches.push(() =>
+          deliver(
+            buildTimelineResponse({
+              requestId: req.requestId,
+              epoch,
+              direction: "before",
+              mergeWindow: true,
+              entries: [
+                {
+                  seq: 11,
+                  item: { type: "user_message", text: "Stale E1 historical question" },
+                },
+                {
+                  seq: 12,
+                  item: { type: "assistant_message", text: "STALE E1 BEFORE REPLY MUST NOT LAND" },
+                },
+              ],
+            }),
+          ),
+        );
+      },
+    },
+  });
+
+  await openReportsDrawer();
+  await userEvent.click(page.getByTestId("subagent-report-jump-report:corr-e1-before-held"));
+  await expect.poll(() => locateRequests.length).toBe(1);
+  await expect.poll(() => fetchRequests.length).toBe(1);
+  expect(fetchRequests[0]?.direction).toBe("before");
+  expect(heldFetches).toHaveLength(1);
+
+  // External writer switches the same agent to E2 AFTER the E1 before-fetch is already dispatched.
+  useSessionStore.getState().applyAgentTimelineResponseState(serverId, agentId, {
+    items: [
+      {
+        kind: "user_message",
+        id: "e2-mid-fetch-prompt",
+        messageId: "e2-mid-fetch-prompt",
+        text: "Mid-fetch E2 prompt",
+        timestamp: clientTimestamp,
+        turnId: "turn-e2-mid",
+        timelineCursor: { epoch: externalEpoch, seq: 1 },
+      },
+      {
+        kind: "assistant_message",
+        id: "e2-mid-fetch-reply",
+        messageId: "e2-mid-fetch-reply",
+        text: "Mid-fetch authoritative E2 reply",
+        timestamp: clientTimestamp,
+        turnId: "turn-e2-mid",
+        timelineCursor: { epoch: externalEpoch, seq: 2 },
+      },
+    ],
+    head: [],
+    range: { epoch: externalEpoch, startSeq: 1, endSeq: 2 },
+    older: "none",
+    newer: false,
+    synchronized: true,
+    acknowledgedClientMessageIds: [],
+  });
+  await expect.element(page.getByText("Mid-fetch authoritative E2 reply")).toBeVisible();
+
+  // Release the stale E1 before-window response: canApply must reject it and no retry/tail may run.
+  heldFetches[0]?.();
+  await new Promise((resolve) => setTimeout(resolve, 80));
+
+  expect(fetchRequests).toHaveLength(1);
+  expect(
+    useSessionStore.getState().sessions[serverId]?.agentTimelineCursor.get(agentId)?.epoch,
+  ).toBe(externalEpoch);
+  await expect.element(page.getByText("Mid-fetch authoritative E2 reply")).toBeVisible();
+  expect(host.textContent).not.toContain("STALE E1 BEFORE REPLY MUST NOT LAND");
+  expect(host.querySelector('[data-subagent-report-highlighted="true"]')).toBeNull();
+  expect(addQuoteAttachment).not.toHaveBeenCalled();
+  expect(toast.error).not.toHaveBeenCalled();
+});
+
+it("allows a legitimate jump-owned refresh to an opaque lexicographically smaller epoch and binds confirmation draft on landing", async () => {
+  const addQuoteAttachment = vi.fn();
+  const initialOpaqueEpoch = "epoch-z-stale-local";
+  const freshOpaqueEpoch = "epoch-a-authoritative";
+
+  const { fetchRequests, toast } = await setupHarness({
+    addQuoteAttachment,
+    initialTail: makeRecentTail(initialOpaqueEpoch),
+    cursor: { epoch: initialOpaqueEpoch, startSeq: 40, endSeq: 63 },
+    threadEntries: [
+      {
+        ...makeReportThreadEntry({
+          entryId: "entry-opaque-refresh",
+          correlationId: "corr-opaque-refresh",
+          rootMessageId: "root-opaque-refresh",
+          text: "Confirmation report refreshed across opaque epoch",
+        }),
+        reportKind: "confirmation",
+        reportStatus: "blocked",
+      },
+    ],
+    handlers: {
+      onLocate(req, deliver) {
+        queueMicrotask(() =>
+          deliver({
+            type: "agent.timeline.locate.response",
+            payload: {
+              requestId: req.requestId,
+              agentId,
+              epoch: freshOpaqueEpoch,
+              anchor: { kind: "assistant_reply", seq: 2 },
+              error: null,
+            },
+          }),
+        );
+      },
+      onFetchTimeline(req, deliver) {
+        queueMicrotask(() => {
+          expect(req.direction).toBe("tail");
+          deliver(
+            buildTimelineResponse({
+              requestId: req.requestId,
+              epoch: freshOpaqueEpoch,
+              direction: "tail",
+              mergeWindow: false,
+              hasOlder: false,
+              hasNewer: false,
+              entries: [
+                {
+                  seq: 1,
+                  item: { type: "user_message", text: "Opaque epoch prompt" },
+                },
+                {
+                  seq: 2,
+                  item: {
+                    type: "assistant_message",
+                    text: "Opaque epoch confirmation reply landed cleanly",
+                  },
+                },
+              ],
+            }),
+          );
+        });
+      },
+    },
+  });
+
+  await openReportsDrawer();
+  await userEvent.click(page.getByTestId("subagent-report-jump-report:corr-opaque-refresh"));
+
+  await expect.poll(() => fetchRequests.length).toBe(1);
+  expect(fetchRequests[0]?.direction).toBe("tail");
+  await expect
+    .element(page.getByText("Opaque epoch confirmation reply landed cleanly"))
+    .toBeVisible();
+  await expect
+    .poll(() => host.querySelector('[data-subagent-report-highlighted="true"]')?.textContent ?? "")
+    .toContain("Opaque epoch confirmation reply landed cleanly");
+  expect(
+    useSessionStore.getState().sessions[serverId]?.agentTimelineCursor.get(agentId)?.epoch,
+  ).toBe(freshOpaqueEpoch);
+  expect(addQuoteAttachment).toHaveBeenCalledTimes(1);
+  expect(toast.error).not.toHaveBeenCalled();
 });

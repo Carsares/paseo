@@ -31,8 +31,6 @@ import type { HighlightedSubagentReportTarget } from "./context";
 import {
   buildSortedReportGroups,
   canDockSubagentReportRail,
-  clampDirectoryGroupPages,
-  locateReportInGroups,
   projectSubagentReports,
   resolveSubagentReportRailEnd,
   resolveSubagentReportRailInset,
@@ -96,6 +94,8 @@ export interface UseSubagentReportsControllerInput {
   mainAgentId: string;
   workspaceHasTopic: boolean;
   isPaneFocused: boolean;
+  /** Activates the owning split pane when a report row is clicked while another split pane is focused. */
+  onFocusPane?: () => void;
   items: readonly StreamItem[];
   /** Optional externally-fetched topic thread entries (avoids duplicate queries in TopicStreamList). */
   threadEntries?: readonly TopicThreadEntry[];
@@ -111,6 +111,8 @@ export interface UseSubagentReportsControllerInput {
     report: SubagentReportEntry,
     onLanded: (landing?: SubagentReportJumpLanding) => void,
   ) => boolean | "pending" | void;
+  /** Invoked ONLY after the latest report jump genuinely lands while actively focused. */
+  onReportLanded?: (report: SubagentReportEntry, landing?: SubagentReportJumpLanding) => void;
 }
 
 export interface SubagentReportsController {
@@ -247,6 +249,10 @@ function resolveEffectiveThreadEntries(
 ): readonly TopicThreadEntry[] {
   if (!isActiveFeature || !workspaceHasTopic) return [];
   return externalThreadEntries ?? fetchedEntries;
+}
+
+function hasReportInGroups(groups: readonly SubagentReportGroup[], reportId: string): boolean {
+  return groups.some((group) => group.items.some((item) => item.id === reportId));
 }
 
 function filterScopedReportIds(
@@ -543,12 +549,14 @@ export function useSubagentReportsController(
     mainAgentId,
     workspaceHasTopic,
     isPaneFocused,
+    onFocusPane,
     items,
     threadEntries: externalThreadEntries,
     panelWidth = 0,
     contentMaxWidth,
     outlineInset = 0,
     onJumpToReport,
+    onReportLanded,
   } = input;
 
   const { i18n } = useTranslation();
@@ -658,7 +666,6 @@ export function useSubagentReportsController(
   );
   const storeSetSortBy = useSubagentReportsStore((state) => state.setSortBy);
   const storeSetGroupPage = useSubagentReportsStore((state) => state.setGroupPage);
-  const storeSyncClampedPages = useSubagentReportsStore((state) => state.syncClampedPages);
   const storeToggleGroupCollapsed = useSubagentReportsStore((state) => state.toggleGroupCollapsed);
   const storeSetActiveReportId = useSubagentReportsStore((state) => state.setActiveReportId);
   const storeSetDrawerOpen = useSubagentReportsStore((state) => state.setDrawerOpen);
@@ -670,17 +677,6 @@ export function useSubagentReportsController(
     () => (isActiveFeature ? buildSortedReportGroups(reports, scopeState.sortBy) : []),
     [isActiveFeature, reports, scopeState.sortBy],
   );
-
-  const clampedPages = useMemo(
-    () => clampDirectoryGroupPages(groups, scopeState.groupPages),
-    [groups, scopeState.groupPages],
-  );
-
-  // When report counts shrink (e.g. 9 -> 8 -> 7), clamp persisted pages back cleanly.
-  useEffect(() => {
-    if (!isActiveFeature) return;
-    storeSyncClampedPages(scopeKey, clampedPages);
-  }, [clampedPages, isActiveFeature, scopeKey, storeSyncClampedPages]);
 
   const totalCount = useMemo(
     () => groups.reduce((acc, group) => acc + group.items.length, 0),
@@ -826,6 +822,15 @@ export function useSubagentReportsController(
   }, [scopeKey, storeSetDrawerOpen]);
 
   const triggerJump = useStableEvent(onJumpToReport);
+  const triggerFocusPane = useStableEvent(() => {
+    onFocusPane?.();
+  });
+  const notifyReportLanded = useStableEvent(
+    (report: SubagentReportEntry, landing?: SubagentReportJumpLanding) => {
+      onReportLanded?.(report, landing);
+    },
+  );
+  const hasFocusPaneHandler = Boolean(onFocusPane);
 
   const acknowledgeReport = useCallback(
     (reportId: string) => {
@@ -836,15 +841,24 @@ export function useSubagentReportsController(
 
   const handleSelectReport = useCallback(
     (report: SubagentReportEntry) => {
-      const previousSelectionSeq = jumpSelectionSeqRef.current;
-      const selectionSeq = previousSelectionSeq + 1;
+      if (!isActiveFeature || !isRetainedPanelActive || !getIsAppActivelyFocused()) {
+        return;
+      }
+      if (!isPaneFocused) {
+        if (!hasFocusPaneHandler) {
+          return;
+        }
+        triggerFocusPane();
+      }
+      const selectionSeq = jumpSelectionSeqRef.current + 1;
       jumpSelectionSeqRef.current = selectionSeq;
-      const location = locateReportInGroups(groups, report.id);
+      const isMember = hasReportInGroups(groups, report.id);
       clearHighlight();
       let closeDrawerOnLanding = false;
 
-      // Highlight and confirmation warning acknowledgement fire ONLY after real landing/mount
-      // via `onLanded` for this exact selection; unreachable targets keep the drawer & warning intact.
+      // Highlight, drawer close (for pending jumps), confirmation binding, and warning
+      // acknowledgement fire ONLY after real landing/mount via `onLanded` for this exact selection;
+      // unreachable, failed, cancelled, or superseded targets leave drawer, warning, and draft intact.
       const initiated = triggerJump(report, (landing) => {
         if (
           jumpSelectionSeqRef.current !== selectionSeq ||
@@ -856,24 +870,22 @@ export function useSubagentReportsController(
         if (landing?.markRead !== false && report.hasWarning) {
           storeMarkReportRead(scopeKey, report.id);
         }
-        if (closeDrawerOnLanding && scopeState.drawerOpen) {
+        if (closeDrawerOnLanding) {
           storeSetDrawerOpen(scopeKey, false);
         }
         triggerLandedHighlight(landing?.highlightTarget ?? buildHighlightTargetForReport(report));
+        notifyReportLanded(report, landing);
       });
       closeDrawerOnLanding = initiated === "pending";
 
       if (initiated === false) {
-        if (jumpSelectionSeqRef.current === selectionSeq) {
-          jumpSelectionSeqRef.current = previousSelectionSeq;
-        }
         return;
       }
 
       jumpLockUntilRef.current = Date.now() + SCROLL_SPY_LOCK_AFTER_JUMP_MS;
       lastObservedReportIdRef.current = report.id;
 
-      if (location) {
+      if (isMember) {
         storeSetActiveReportId(scopeKey, report.id);
       }
 
@@ -884,11 +896,17 @@ export function useSubagentReportsController(
     [
       clearHighlight,
       groups,
+      hasFocusPaneHandler,
+      isActiveFeature,
+      isPaneFocused,
+      isRetainedPanelActive,
+      notifyReportLanded,
       scopeKey,
       scopeState.drawerOpen,
       storeMarkReportRead,
       storeSetActiveReportId,
       storeSetDrawerOpen,
+      triggerFocusPane,
       triggerJump,
       triggerLandedHighlight,
     ],
@@ -935,7 +953,7 @@ export function useSubagentReportsController(
     if (Date.now() < jumpLockUntilRef.current) return;
 
     const firstVisibleInDirectory =
-      scopedVisible.find((reportId) => locateReportInGroups(groups, reportId) !== null) ?? null;
+      scopedVisible.find((reportId) => hasReportInGroups(groups, reportId)) ?? null;
 
     // Right-side scroll updates row highlight only and NEVER hijacks manual Tab or page selection.
     if (firstVisibleInDirectory === lastObservedReportIdRef.current) return;
@@ -947,9 +965,7 @@ export function useSubagentReportsController(
 
   const activeReportId = useMemo(() => {
     if (!isActiveFeature || !scopeState.activeReportId) return null;
-    return locateReportInGroups(groups, scopeState.activeReportId)
-      ? scopeState.activeReportId
-      : null;
+    return hasReportInGroups(groups, scopeState.activeReportId) ? scopeState.activeReportId : null;
   }, [groups, isActiveFeature, scopeState.activeReportId]);
 
   return {
@@ -961,7 +977,7 @@ export function useSubagentReportsController(
     totalCount,
     warningCount,
     sortBy: scopeState.sortBy,
-    groupPages: clampedPages,
+    groupPages: scopeState.groupPages,
     collapsedGroups: scopeState.collapsedGroups,
     activeReportId,
     highlightedTarget,

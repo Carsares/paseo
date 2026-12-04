@@ -612,4 +612,386 @@ describe("locateAndMergeTimelineAnchor", () => {
 
     expect(result).toEqual({ status: "error" });
   });
+
+  it("cancels silently without fetching history when an external writer switches epoch while locate is in flight", async () => {
+    let snapshot: AppliedTimelineSnapshot = {
+      cursor: { epoch: "epoch-1", startSeq: 40, endSeq: 63 },
+      tail: [makeAssistantItem("e1-tail", 63, "epoch-1")],
+      head: [],
+    };
+    const deferredLocate = Promise.withResolvers<unknown>();
+    const locateAgentTimeline = vi.fn().mockReturnValue(deferredLocate.promise);
+    const fetchAgentTimeline = vi.fn();
+
+    const promise = locateAndMergeTimelineAnchor({
+      serverId: "host-1",
+      agentId: "main-1",
+      plan: buildSubagentReportLocatePlan({
+        id: "report:stale-e1",
+        reportCorrelationId: "stale-e1",
+      }),
+      supportsLocate: true,
+      client: { locateAgentTimeline } as unknown as TimelineLocateClient,
+      runtime: { fetchAgentTimeline } as unknown as TimelineLocateFetch,
+      getPresentation: () => emptyPresentation([...snapshot.tail]),
+      readAppliedTimeline: () => snapshot,
+      isCurrentRequest: () => true,
+      epochGuard: { expectedEpoch: "epoch-1" },
+    });
+
+    // External writer moves the same agent to epoch-2 before the held epoch-1 locate resolves.
+    snapshot = {
+      cursor: { epoch: "epoch-2", startSeq: 1, endSeq: 10 },
+      tail: [makeAssistantItem("e2-tail", 10, "epoch-2")],
+      head: [],
+    };
+    deferredLocate.resolve({
+      requestId: "loc-stale-e1",
+      agentId: "main-1",
+      epoch: "epoch-1",
+      anchor: { kind: "assistant_reply", seq: 12 },
+    });
+
+    await expect(promise).resolves.toEqual({ status: "cancelled" });
+    expect(fetchAgentTimeline).not.toHaveBeenCalled();
+    expect(snapshot.cursor?.epoch).toBe("epoch-2");
+  });
+
+  it("cancels silently and rejects canApply when an external writer switches epoch while before-window fetch is in flight", async () => {
+    let snapshot: AppliedTimelineSnapshot = {
+      cursor: { epoch: "epoch-1", startSeq: 40, endSeq: 63 },
+      tail: [makeAssistantItem("e1-tail", 63, "epoch-1")],
+      head: [],
+    };
+    const locateAgentTimeline = vi.fn().mockResolvedValue({
+      requestId: "loc-e1",
+      agentId: "main-1",
+      epoch: "epoch-1",
+      anchor: { kind: "assistant_reply", seq: 12 },
+    });
+    const fetchGate = Promise.withResolvers<void>();
+    let canApplyResult: boolean | null = null;
+    const fetchAgentTimeline = vi.fn(async (_s, _a, _req, options) => {
+      await fetchGate.promise;
+      const page = {
+        requestId: "f-before-e1",
+        agentId: "main-1",
+        direction: "before",
+        epoch: "epoch-1",
+        entries: [
+          {
+            seqStart: 12,
+            seqEnd: 12,
+            timestamp: "2026-06-01T00:00:00.000Z",
+            provider: "codex",
+            item: { type: "assistant_message", text: "Stale E1 history" },
+          },
+        ],
+        startCursor: { epoch: "epoch-1", seq: 12 },
+        endCursor: { epoch: "epoch-1", seq: 12 },
+        hasOlder: false,
+        hasNewer: true,
+        window: { minSeq: 1, maxSeq: 63 },
+        reset: false,
+        staleCursor: false,
+        mergeWindow: true,
+        error: null,
+      };
+      canApplyResult = options?.canApply(page as never) ?? false;
+      return page as never;
+    });
+
+    const promise = locateAndMergeTimelineAnchor({
+      serverId: "host-1",
+      agentId: "main-1",
+      plan: buildSubagentReportLocatePlan({
+        id: "report:mid-before",
+        reportCorrelationId: "mid-before",
+      }),
+      supportsLocate: true,
+      client: { locateAgentTimeline } as unknown as TimelineLocateClient,
+      runtime: { fetchAgentTimeline } as unknown as TimelineLocateFetch,
+      getPresentation: () => emptyPresentation([...snapshot.tail]),
+      readAppliedTimeline: () => snapshot,
+      isCurrentRequest: () => true,
+      epochGuard: { expectedEpoch: "epoch-1" },
+    });
+
+    await vi.waitFor(() => expect(fetchAgentTimeline).toHaveBeenCalledTimes(1));
+    // External writer applies epoch-2 after the epoch-1 before-window fetch is already dispatched.
+    snapshot = {
+      cursor: { epoch: "epoch-2", startSeq: 1, endSeq: 5 },
+      tail: [makeAssistantItem("e2-tail", 5, "epoch-2")],
+      head: [],
+    };
+    fetchGate.resolve();
+
+    await expect(promise).resolves.toEqual({ status: "cancelled" });
+    expect(canApplyResult).toBe(false);
+    expect(fetchAgentTimeline).toHaveBeenCalledTimes(1);
+    expect(snapshot.cursor?.epoch).toBe("epoch-2");
+  });
+
+  it("cancels silently when an external writer switches epoch while a jump-owned tail fetch is in flight", async () => {
+    let snapshot: AppliedTimelineSnapshot = {
+      cursor: { epoch: "epoch-1", startSeq: 40, endSeq: 63 },
+      tail: [makeAssistantItem("e1-tail", 63, "epoch-1")],
+      head: [],
+    };
+    const locateAgentTimeline = vi.fn().mockResolvedValue({
+      requestId: "loc-e2",
+      agentId: "main-1",
+      epoch: "epoch-2",
+      anchor: { kind: "assistant_reply", seq: 12 },
+    });
+    const tailGate = Promise.withResolvers<void>();
+    const onBeginOwnedEpochSwitch = vi.fn();
+    const onCommitOwnedEpochSwitch = vi.fn();
+    const onAbortOwnedEpochSwitch = vi.fn();
+    let canApplyResult: boolean | null = null;
+    const fetchAgentTimeline = vi.fn(async (_s, _a, request, options) => {
+      expect(request.direction).toBe("tail");
+      await tailGate.promise;
+      const page = {
+        requestId: "f-tail-e2",
+        agentId: "main-1",
+        direction: "tail",
+        epoch: "epoch-2",
+        entries: [
+          {
+            seqStart: 50,
+            seqEnd: 50,
+            timestamp: "2026-06-01T00:00:00.000Z",
+            provider: "codex",
+            item: { type: "assistant_message", text: "Epoch 2 tail" },
+          },
+        ],
+        startCursor: { epoch: "epoch-2", seq: 50 },
+        endCursor: { epoch: "epoch-2", seq: 50 },
+        hasOlder: true,
+        hasNewer: false,
+        window: { minSeq: 1, maxSeq: 50 },
+        reset: false,
+        staleCursor: false,
+        error: null,
+      };
+      canApplyResult = options?.canApply(page as never) ?? false;
+      return page as never;
+    });
+
+    const promise = locateAndMergeTimelineAnchor({
+      serverId: "host-1",
+      agentId: "main-1",
+      plan: buildSubagentReportLocatePlan({
+        id: "report:mid-tail",
+        reportCorrelationId: "mid-tail",
+      }),
+      supportsLocate: true,
+      client: { locateAgentTimeline } as unknown as TimelineLocateClient,
+      runtime: { fetchAgentTimeline } as unknown as TimelineLocateFetch,
+      getPresentation: () => emptyPresentation([...snapshot.tail]),
+      readAppliedTimeline: () => snapshot,
+      isCurrentRequest: () => true,
+      epochGuard: {
+        expectedEpoch: "epoch-1",
+        onBeginOwnedEpochSwitch,
+        onCommitOwnedEpochSwitch,
+        onAbortOwnedEpochSwitch,
+      },
+    });
+
+    await vi.waitFor(() => expect(fetchAgentTimeline).toHaveBeenCalledTimes(1));
+    snapshot = {
+      cursor: { epoch: "epoch-3", startSeq: 1, endSeq: 3 },
+      tail: [makeAssistantItem("e3-tail", 3, "epoch-3")],
+      head: [],
+    };
+    tailGate.resolve();
+
+    await expect(promise).resolves.toEqual({ status: "cancelled" });
+    expect(canApplyResult).toBe(false);
+    expect(onBeginOwnedEpochSwitch).not.toHaveBeenCalled();
+    expect(onCommitOwnedEpochSwitch).not.toHaveBeenCalled();
+    expect(snapshot.cursor?.epoch).toBe("epoch-3");
+  });
+
+  it("allows at most one jump-owned epoch refresh and notifies epochGuard lifecycle hooks", async () => {
+    let snapshot: AppliedTimelineSnapshot = {
+      cursor: { epoch: "epoch-1", startSeq: 40, endSeq: 63 },
+      tail: [makeAssistantItem("e1-tail", 63, "epoch-1")],
+      head: [],
+    };
+    const locateAgentTimeline = vi
+      .fn()
+      .mockResolvedValueOnce({
+        requestId: "loc-1",
+        agentId: "main-1",
+        epoch: "epoch-2",
+        anchor: { kind: "assistant_reply", seq: 12 },
+      })
+      .mockResolvedValueOnce({
+        requestId: "loc-2",
+        agentId: "main-1",
+        epoch: "epoch-3",
+        anchor: { kind: "assistant_reply", seq: 14 },
+      });
+    const onBeginOwnedEpochSwitch = vi.fn();
+    const onCommitOwnedEpochSwitch = vi.fn();
+    const onAbortOwnedEpochSwitch = vi.fn();
+    const fetchAgentTimeline = vi
+      .fn()
+      .mockImplementationOnce(async (_s, _a, request, options) => {
+        expect(request.direction).toBe("tail");
+        const page = {
+          requestId: "f-tail-e2",
+          agentId: "main-1",
+          direction: "tail",
+          epoch: "epoch-2",
+          entries: [
+            {
+              seqStart: 50,
+              seqEnd: 50,
+              timestamp: "2026-06-01T00:00:00.000Z",
+              provider: "codex",
+              item: { type: "assistant_message", text: "Epoch 2 tail" },
+            },
+          ],
+          startCursor: { epoch: "epoch-2", seq: 50 },
+          endCursor: { epoch: "epoch-2", seq: 50 },
+          hasOlder: true,
+          hasNewer: false,
+          window: { minSeq: 1, maxSeq: 50 },
+          reset: false,
+          staleCursor: false,
+          error: null,
+        };
+        if (options?.canApply(page as never)) {
+          snapshot = {
+            cursor: { epoch: "epoch-2", startSeq: 50, endSeq: 50 },
+            tail: [makeAssistantItem("e2-tail", 50, "epoch-2")],
+            head: [],
+          };
+        }
+        return page as never;
+      })
+      .mockImplementationOnce(async (_s, _a, request, options) => {
+        expect(request.direction).toBe("before");
+        const page = {
+          requestId: "f-before-stale",
+          agentId: "main-1",
+          direction: "before",
+          epoch: "epoch-3",
+          entries: [],
+          startCursor: { epoch: "epoch-3", seq: 1 },
+          endCursor: { epoch: "epoch-3", seq: 1 },
+          hasOlder: false,
+          hasNewer: false,
+          window: { minSeq: 1, maxSeq: 20 },
+          reset: false,
+          staleCursor: true,
+          mergeWindow: true,
+          error: null,
+        };
+        expect(options?.canApply(page as never)).toBe(false);
+        return page as never;
+      });
+
+    const result = await locateAndMergeTimelineAnchor({
+      serverId: "host-1",
+      agentId: "main-1",
+      plan: buildSubagentReportLocatePlan({
+        id: "report:single-switch",
+        reportCorrelationId: "single-switch",
+      }),
+      supportsLocate: true,
+      client: { locateAgentTimeline } as unknown as TimelineLocateClient,
+      runtime: { fetchAgentTimeline } as unknown as TimelineLocateFetch,
+      getPresentation: () => emptyPresentation([...snapshot.tail]),
+      readAppliedTimeline: () => snapshot,
+      isCurrentRequest: () => true,
+      epochGuard: {
+        expectedEpoch: "epoch-1",
+        onBeginOwnedEpochSwitch,
+        onCommitOwnedEpochSwitch,
+        onAbortOwnedEpochSwitch,
+      },
+    });
+
+    expect(onBeginOwnedEpochSwitch).toHaveBeenCalledExactlyOnceWith("epoch-2");
+    expect(onCommitOwnedEpochSwitch).toHaveBeenCalledExactlyOnceWith("epoch-2");
+    expect(onAbortOwnedEpochSwitch).not.toHaveBeenCalled();
+    expect(fetchAgentTimeline).toHaveBeenCalledTimes(2);
+    expect(result).toEqual({ status: "error" });
+    expect(snapshot.cursor?.epoch).toBe("epoch-2");
+  });
+
+  it("aborts owned epoch switch and fails closed when reducer discards a jump-owned tail fetch", async () => {
+    const snapshot: AppliedTimelineSnapshot = {
+      cursor: { epoch: "epoch-1", startSeq: 40, endSeq: 63 },
+      tail: [makeAssistantItem("e1-tail", 63, "epoch-1")],
+      head: [],
+    };
+    const locateAgentTimeline = vi.fn().mockResolvedValue({
+      requestId: "loc-e2",
+      agentId: "main-1",
+      epoch: "epoch-2",
+      anchor: { kind: "assistant_reply", seq: 12 },
+    });
+    const onBeginOwnedEpochSwitch = vi.fn();
+    const onCommitOwnedEpochSwitch = vi.fn();
+    const onAbortOwnedEpochSwitch = vi.fn();
+    const fetchAgentTimeline = vi.fn(async (_s, _a, _req, options) => {
+      const page = {
+        requestId: "f-tail-discarded",
+        agentId: "main-1",
+        direction: "tail",
+        epoch: "epoch-2",
+        entries: [
+          {
+            seqStart: 50,
+            seqEnd: 50,
+            timestamp: "2026-06-01T00:00:00.000Z",
+            provider: "codex",
+            item: { type: "assistant_message", text: "Discarded tail" },
+          },
+        ],
+        startCursor: { epoch: "epoch-2", seq: 50 },
+        endCursor: { epoch: "epoch-2", seq: 50 },
+        hasOlder: true,
+        hasNewer: false,
+        window: { minSeq: 1, maxSeq: 50 },
+        reset: false,
+        staleCursor: false,
+        error: null,
+      };
+      expect(options?.canApply(page as never)).toBe(true);
+      return page as never;
+    });
+
+    const result = await locateAndMergeTimelineAnchor({
+      serverId: "host-1",
+      agentId: "main-1",
+      plan: buildSubagentReportLocatePlan({
+        id: "report:tail-discard",
+        reportCorrelationId: "tail-discard",
+      }),
+      supportsLocate: true,
+      client: { locateAgentTimeline } as unknown as TimelineLocateClient,
+      runtime: { fetchAgentTimeline } as unknown as TimelineLocateFetch,
+      getPresentation: () => emptyPresentation([...snapshot.tail]),
+      readAppliedTimeline: () => snapshot,
+      isCurrentRequest: () => true,
+      epochGuard: {
+        expectedEpoch: "epoch-1",
+        onBeginOwnedEpochSwitch,
+        onCommitOwnedEpochSwitch,
+        onAbortOwnedEpochSwitch,
+      },
+    });
+
+    expect(onBeginOwnedEpochSwitch).toHaveBeenCalledExactlyOnceWith("epoch-2");
+    expect(onCommitOwnedEpochSwitch).not.toHaveBeenCalled();
+    expect(onAbortOwnedEpochSwitch).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({ status: "error" });
+  });
 });

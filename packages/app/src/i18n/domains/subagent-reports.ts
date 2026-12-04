@@ -38,6 +38,8 @@ const en = {
   previousPageLabel: (label: string) => `${label} previous page`,
   nextPageLabel: (label: string) => `${label} next page`,
   warningCountA11y: (count: number) => `${count} awaiting confirmation`,
+  jumpNoTargetError: "No matching message found in the timeline",
+  jumpScrollFailedError: "Unable to scroll to the matching message",
   fallbackSenderTitle: "Subagent",
 };
 
@@ -80,6 +82,8 @@ const zhCN: SubagentReportsCopy = {
   previousPageLabel: (label: string) => `${label} 上一页`,
   nextPageLabel: (label: string) => `${label} 下一页`,
   warningCountA11y: (count: number) => `${count} 条待确认`,
+  jumpNoTargetError: "未在时间线中找到对应消息",
+  jumpScrollFailedError: "无法滚动到对应消息",
   fallbackSenderTitle: "子会话",
 };
 

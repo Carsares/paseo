@@ -3,24 +3,30 @@ import { ArrowUpRight, ChevronLeft, ChevronRight, Settings2, X } from "lucide-re
 import {
   memo,
   useCallback,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ReactElement,
+  type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import {
+  Keyboard,
   ScrollView,
   Text,
   View,
   useWindowDimensions,
+  type LayoutChangeEvent,
+  type LayoutRectangle,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
-import { AdaptiveModalSheet } from "@/components/adaptive-modal-sheet";
+import { AdaptiveModalSheet, type NativeSheetStageBounds } from "@/components/adaptive-modal-sheet";
 import { DismissBackdrop } from "@/components/ui/dismiss-backdrop";
 import {
   DropdownMenu,
@@ -31,8 +37,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import {
   mutedIconColorMapping,
+  smallIconButtonChromeFrameSize,
   useIconButtonChromeGlyphSize,
 } from "@/components/ui/icon-button-chrome";
+import type { ContextBridge } from "@/components/ui/isolated-bottom-sheet-modal";
 import { useDismissibleOverlay } from "@/components/ui/overlay-dismissal";
 import { ToolbarButton } from "@/components/ui/pane-content-toolbar";
 import { PressHighlight } from "@/components/ui/press-highlight";
@@ -42,28 +50,39 @@ import { usePointerCapabilities } from "@/hooks/pointer-capabilities";
 import { getSubagentReportsCopy, type SubagentReportsCopy } from "@/i18n/domains/subagent-reports";
 import { useOverlayRegistration, type KeyboardInputEvent } from "@/keyboard";
 import { getOverlayRoot, OverlayLayerProvider, useGlobalOverlayLayer } from "@/lib/overlay-root";
-import { useOptionalPaneContext } from "@/panels/pane-context";
-import type { Theme } from "@/styles/theme";
+import { PaneProvider, useOptionalPaneContext } from "@/panels/pane-context";
+import { SPACING, type Theme } from "@/styles/theme";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
 import { HoverEnvelope } from "../topic-card/hover-envelope";
 import {
+  DEFAULT_SUBAGENT_REPORT_DRAWER_STAGE_GEOMETRY,
   SUBAGENT_REPORT_RAIL_WIDTH,
   SUBAGENT_REPORT_TAB_ORDER,
+  areDynamicReportPageCapacitiesEqual,
   buildDirectoryTabsFromGroups,
   formatReportTimestamp,
   mapDirectoryTabToPageKind,
+  resolveAnchoredDynamicReportPage,
   resolveDefaultDirectoryTab,
-  sliceReportGroupPage,
+  resolveDynamicReportPageCapacity,
+  resolveSubagentReportDrawerStageGeometry,
+  sliceDynamicReportPage,
+  type SubagentReportDirectorySurface,
   type SubagentReportDirectoryTab,
+  type SubagentReportDrawerStageGeometry,
+  type SubagentReportDynamicPageCapacity,
+  type SubagentReportDynamicPageMetrics,
   type SubagentReportEntry,
   type SubagentReportGroup,
   type SubagentReportSortMode,
+  type SubagentReportTabPageAnchor,
 } from "./model";
 import {
   DEFAULT_SUBAGENT_REPORT_SCOPE_STATE,
   DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS,
   buildSubagentReportScopeKey,
   useSubagentReportsStore,
+  type SubagentReportSurfaceTabAnchors,
 } from "./store";
 
 const ThemedChevronRight = withUnistyles(ChevronRight);
@@ -77,8 +96,756 @@ const foregroundIconMapping = (theme: Theme) => ({ color: theme.colors.foregroun
 const WARNING_DATASET = { warning: "true" };
 const ACTIVE_DATASET = { active: "true" };
 const ACTIVE_WARNING_DATASET = { warning: "true", active: "true" };
-const DRAWER_SNAP_POINTS = ["75%", "92%"];
 const SORT_SUBMENU_PAGE_ID = "sort";
+
+const LIST_PADDING_TOP = SPACING[2];
+const LIST_PADDING_BOTTOM = SPACING[2];
+const LIST_VERTICAL_PADDING = LIST_PADDING_TOP + LIST_PADDING_BOTTOM;
+const ROW_GAP = SPACING[0.5];
+const ROW_MIN_HEIGHT = 44;
+const PAGER_PADDING_TOP = SPACING[1];
+const UNMEASURED_PAGE_CAPACITY: SubagentReportDynamicPageCapacity = {
+  maxItemsWithoutPager: 0,
+  pageSizeWithPager: 1,
+};
+
+function toHtmlElement(node: View | null | undefined): HTMLElement | null {
+  const candidate = node as unknown as HTMLElement | null | undefined;
+  if (!candidate || typeof candidate.getBoundingClientRect !== "function") {
+    return null;
+  }
+  return candidate;
+}
+
+function areDrawerStageGeometriesEqual(
+  a: SubagentReportDrawerStageGeometry,
+  b: SubagentReportDrawerStageGeometry,
+): boolean {
+  return (
+    a.topInset === b.topInset &&
+    a.bottomInset === b.bottomInset &&
+    a.compactPanelHeight === b.compactPanelHeight
+  );
+}
+
+function measureWebDrawerStageGeometry(
+  hostNode: HTMLElement | null,
+  bottomClearance: number,
+  compact: boolean,
+): SubagentReportDrawerStageGeometry {
+  if (!isWeb || !hostNode || !hostNode.isConnected) {
+    return DEFAULT_SUBAGENT_REPORT_DRAWER_STAGE_GEOMETRY;
+  }
+  const overlayRoot = getOverlayRoot();
+  const hostRect = hostNode.getBoundingClientRect();
+  const overlayRect = overlayRoot.getBoundingClientRect();
+  if (!(hostRect.height > 0) || !(overlayRect.height > 0)) {
+    return DEFAULT_SUBAGENT_REPORT_DRAWER_STAGE_GEOMETRY;
+  }
+  return resolveSubagentReportDrawerStageGeometry({
+    overlayTop: overlayRect.top,
+    overlayBottom: overlayRect.bottom,
+    hostBottom: hostRect.bottom,
+    bottomClearance,
+    compact,
+  });
+}
+
+function useWebDrawerStageGeometry(
+  boundaryNode: View | null | undefined,
+  boundaryRef: RefObject<View | null> | undefined,
+  bottomClearance: number,
+  compact: boolean,
+): SubagentReportDrawerStageGeometry {
+  const currentRefNode = boundaryNode === undefined ? toHtmlElement(boundaryRef?.current) : null;
+  const [refHostNode, setRefHostNode] = useState<HTMLElement | null>(currentRefNode);
+  const hostNode = boundaryNode !== undefined ? toHtmlElement(boundaryNode) : refHostNode;
+  const [geometry, setGeometry] = useState<SubagentReportDrawerStageGeometry>(() =>
+    measureWebDrawerStageGeometry(hostNode, bottomClearance, compact),
+  );
+
+  // When a caller passes only a mutable `boundaryRef` (without reactive `boundaryNode`), an
+  // ancestor `<View ref={boundaryRef}>` attaches or replaces its host ref AFTER child
+  // `useLayoutEffect` in the same React commit. Syncing in a passive effect observes late mount
+  // attachment and host-node replacement without timers or polling.
+  useEffect(() => {
+    if (!isWeb || boundaryNode !== undefined) return;
+    const nextNode = toHtmlElement(boundaryRef?.current);
+    setRefHostNode((current) => (current === nextNode ? current : nextNode));
+  }, [boundaryNode, boundaryRef, currentRefNode]);
+
+  useLayoutEffect(() => {
+    if (!isWeb) return;
+    if (!hostNode) {
+      setGeometry((current) =>
+        areDrawerStageGeometriesEqual(current, DEFAULT_SUBAGENT_REPORT_DRAWER_STAGE_GEOMETRY)
+          ? current
+          : DEFAULT_SUBAGENT_REPORT_DRAWER_STAGE_GEOMETRY,
+      );
+      return;
+    }
+    const overlayRoot = getOverlayRoot();
+
+    const update = () => {
+      if (!hostNode.isConnected) return;
+      const hostRect = hostNode.getBoundingClientRect();
+      const overlayRect = overlayRoot.getBoundingClientRect();
+      if (!(hostRect.height > 0) || !(overlayRect.height > 0)) return;
+      const next = resolveSubagentReportDrawerStageGeometry({
+        overlayTop: overlayRect.top,
+        overlayBottom: overlayRect.bottom,
+        hostBottom: hostRect.bottom,
+        bottomClearance,
+        compact,
+      });
+      setGeometry((current) => (areDrawerStageGeometriesEqual(current, next) ? current : next));
+    };
+
+    update();
+
+    const observer =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => update()) : null;
+    observer?.observe(hostNode);
+    observer?.observe(overlayRoot);
+    window.addEventListener("resize", update);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, [bottomClearance, compact, hostNode]);
+
+  return geometry;
+}
+
+interface MeasurableNativeHost {
+  measureInWindow: (
+    callback: (x: number, y: number, width: number, height: number) => void,
+  ) => void;
+}
+
+function toMeasurableNativeHost(node: View | null | undefined): MeasurableNativeHost | null {
+  const candidate = node as unknown as Partial<MeasurableNativeHost> | null | undefined;
+  if (!candidate || typeof candidate.measureInWindow !== "function") {
+    return null;
+  }
+  return candidate as MeasurableNativeHost;
+}
+
+function useNativeDrawerStageGeometry(
+  boundaryNode: View | null | undefined,
+  boundaryRef: RefObject<View | null> | undefined,
+  boundaryLayout: LayoutRectangle | undefined,
+  bottomClearance: number,
+  compact: boolean,
+): NativeSheetStageBounds {
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const safeAreaInsets = useSafeAreaInsets();
+  const [keyboardSeq, setKeyboardSeq] = useState(0);
+  const [geometry, setGeometry] = useState<SubagentReportDrawerStageGeometry>(() => ({
+    topInset: Math.max(0, Math.ceil(safeAreaInsets.top)),
+    bottomInset: Math.max(0, Math.ceil(Number.isFinite(bottomClearance) ? bottomClearance : 0)),
+    compactPanelHeight: null,
+  }));
+
+  useEffect(() => {
+    if (isWeb) return;
+    const bump = () => setKeyboardSeq((seq) => seq + 1);
+    const showSub = Keyboard.addListener("keyboardDidShow", bump);
+    const hideSub = Keyboard.addListener("keyboardDidHide", bump);
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isWeb) return;
+    const host = toMeasurableNativeHost(boundaryNode ?? boundaryRef?.current);
+    if (!host || !(windowHeight > 0)) {
+      const fallback = resolveSubagentReportDrawerStageGeometry({
+        overlayTop: safeAreaInsets.top,
+        overlayBottom: windowHeight,
+        hostBottom: windowHeight,
+        bottomClearance,
+        compact,
+      });
+      setGeometry((current) =>
+        areDrawerStageGeometriesEqual(current, fallback) ? current : fallback,
+      );
+      return;
+    }
+
+    let cancelled = false;
+    host.measureInWindow((_x, y, width, height) => {
+      if (cancelled || !Number.isFinite(y) || !Number.isFinite(height)) return;
+      if (!(width > 0) || !(height > 0)) return;
+      const next = resolveSubagentReportDrawerStageGeometry({
+        overlayTop: safeAreaInsets.top,
+        overlayBottom: windowHeight,
+        hostBottom: y + height,
+        bottomClearance,
+        compact,
+      });
+      setGeometry((current) => (areDrawerStageGeometriesEqual(current, next) ? current : next));
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    bottomClearance,
+    boundaryLayout,
+    boundaryNode,
+    boundaryRef,
+    compact,
+    keyboardSeq,
+    safeAreaInsets.bottom,
+    safeAreaInsets.top,
+    windowHeight,
+    windowWidth,
+  ]);
+
+  return useMemo<NativeSheetStageBounds>(
+    () => ({
+      ...geometry,
+      compact,
+      safeAreaBottom: safeAreaInsets.bottom,
+    }),
+    [compact, geometry, safeAreaInsets.bottom],
+  );
+}
+
+type DirectoryTabPageCursor = SubagentReportTabPageAnchor;
+
+type DirectoryTabPagesState = Record<SubagentReportDirectoryTab, DirectoryTabPageCursor>;
+
+interface DirectoryPaginationState {
+  scopeKey: string | null;
+  sortBy: SubagentReportSortMode;
+  capacity: SubagentReportDynamicPageCapacity | null;
+  tabs: DirectoryTabPagesState;
+}
+
+const RESET_TAB_PAGES: DirectoryTabPagesState = {
+  confirmations: { page: 1, anchorReportId: null, anchorIndex: 0 },
+  conclusions: { page: 1, anchorReportId: null, anchorIndex: 0 },
+};
+
+function normalizeDirectoryPage(page: number | undefined): number {
+  return typeof page === "number" && Number.isFinite(page) ? Math.max(1, Math.floor(page)) : 1;
+}
+
+function readStoredSurfaceAnchors(
+  scopeKey: string | null,
+  surface: SubagentReportDirectorySurface | undefined,
+): SubagentReportSurfaceTabAnchors | undefined {
+  if (!scopeKey || !surface) return undefined;
+  return useSubagentReportsStore.getState().scopes[scopeKey]?.tabPageAnchorsBySurface[surface];
+}
+
+function createSeededTabPages(
+  groupPages: Record<AgentReportKind, number>,
+  storedAnchors?: SubagentReportSurfaceTabAnchors,
+): DirectoryTabPagesState {
+  const storedConfirmations = storedAnchors?.confirmations;
+  const storedConclusions = storedAnchors?.conclusions;
+  return {
+    confirmations: storedConfirmations
+      ? { ...storedConfirmations }
+      : {
+          page: normalizeDirectoryPage(groupPages.confirmation),
+          anchorReportId: null,
+          anchorIndex: 0,
+        },
+    conclusions: storedConclusions
+      ? { ...storedConclusions }
+      : {
+          page: normalizeDirectoryPage(groupPages.finding),
+          anchorReportId: null,
+          anchorIndex: 0,
+        },
+  };
+}
+
+function resolveEffectiveTabPages(
+  state: DirectoryPaginationState,
+  scopeChanged: boolean,
+  sortChanged: boolean,
+  groupPages: Record<AgentReportKind, number>,
+  storedAnchors?: SubagentReportSurfaceTabAnchors,
+): DirectoryTabPagesState {
+  if (scopeChanged) return createSeededTabPages(groupPages, storedAnchors);
+  if (sortChanged) return RESET_TAB_PAGES;
+  return state.tabs;
+}
+
+function resolveCursorAfterSlice(
+  cursor: DirectoryTabPageCursor,
+  tabItems: readonly SubagentReportEntry[],
+  nextSlice: ReturnType<typeof sliceDynamicReportPage>,
+): DirectoryTabPageCursor {
+  if (cursor.anchorReportId !== null) {
+    const liveIndex = tabItems.findIndex((item) => item.id === cursor.anchorReportId);
+    if (liveIndex >= 0) {
+      return {
+        page: nextSlice.page,
+        anchorReportId: cursor.anchorReportId,
+        anchorIndex: liveIndex,
+      };
+    }
+  }
+  return {
+    page: nextSlice.page,
+    anchorReportId: nextSlice.items[0]?.id ?? null,
+    anchorIndex: nextSlice.startIndex,
+  };
+}
+
+function computeNextMeasuredTabs(
+  current: DirectoryPaginationState,
+  latestTabs: Record<SubagentReportDirectoryTab, { items: SubagentReportEntry[] }>,
+  nextCapacity: SubagentReportDynamicPageCapacity,
+): DirectoryTabPagesState {
+  const nextTabs: DirectoryTabPagesState = { ...current.tabs };
+  for (const tab of SUBAGENT_REPORT_TAB_ORDER) {
+    const tabItems = latestTabs[tab].items;
+    const cursor = current.tabs[tab];
+    const hasExplicitAnchor = cursor.anchorReportId !== null || cursor.anchorIndex > 0;
+    const targetPage =
+      current.capacity === null && !hasExplicitAnchor
+        ? cursor.page
+        : resolveAnchoredDynamicReportPage({
+            items: tabItems,
+            anchorReportId: cursor.anchorReportId,
+            anchorIndex: cursor.anchorIndex,
+            capacity: nextCapacity,
+          });
+    const nextSlice = sliceDynamicReportPage(tabItems, targetPage, nextCapacity);
+    nextTabs[tab] = resolveCursorAfterSlice(cursor, tabItems, nextSlice);
+  }
+  return nextTabs;
+}
+
+function readMeasuredElementHeight(node: HTMLElement | null): number | null {
+  if (!node || typeof node.getBoundingClientRect !== "function") return null;
+  const height = Math.ceil(node.getBoundingClientRect().height - 0.01);
+  return height > 0 ? height : null;
+}
+
+function useDirectoryDynamicPagination(input: {
+  derivedScopeKey: string | null;
+  surface: SubagentReportDirectorySurface | undefined;
+  sortBy: SubagentReportSortMode;
+  groupPages: Record<AgentReportKind, number>;
+  tabs: Record<SubagentReportDirectoryTab, { items: SubagentReportEntry[] }>;
+  effectiveTab: SubagentReportDirectoryTab;
+  hasGroups: boolean;
+  defaultPagerHeight: number;
+}) {
+  const {
+    derivedScopeKey,
+    surface,
+    sortBy,
+    groupPages,
+    tabs,
+    effectiveTab,
+    hasGroups,
+    defaultPagerHeight,
+  } = input;
+
+  const [paginationState, setPaginationState] = useState<DirectoryPaginationState>(() => ({
+    scopeKey: derivedScopeKey,
+    sortBy,
+    capacity: null,
+    tabs: createSeededTabPages(groupPages, readStoredSurfaceAnchors(derivedScopeKey, surface)),
+  }));
+
+  const scopeChanged = paginationState.scopeKey !== derivedScopeKey;
+  const sortChanged = !scopeChanged && paginationState.sortBy !== sortBy;
+  const effectiveTabPages = useMemo(
+    () =>
+      resolveEffectiveTabPages(
+        paginationState,
+        scopeChanged,
+        sortChanged,
+        groupPages,
+        scopeChanged ? readStoredSurfaceAnchors(derivedScopeKey, surface) : undefined,
+      ),
+    [derivedScopeKey, groupPages, paginationState, scopeChanged, sortChanged, surface],
+  );
+  const effectiveCapacity = paginationState.capacity ?? UNMEASURED_PAGE_CAPACITY;
+
+  const slicesByTab = useMemo(
+    () => ({
+      confirmations: sliceDynamicReportPage(
+        tabs.confirmations.items,
+        effectiveTabPages.confirmations.page,
+        effectiveCapacity,
+      ),
+      conclusions: sliceDynamicReportPage(
+        tabs.conclusions.items,
+        effectiveTabPages.conclusions.page,
+        effectiveCapacity,
+      ),
+    }),
+    [effectiveCapacity, effectiveTabPages, tabs],
+  );
+  const slice = slicesByTab[effectiveTab];
+
+  const listViewportRef = useRef<View | null>(null);
+  const pagerRef = useRef<View | null>(null);
+  const measuredHeightRef = useRef<number | null>(null);
+  const measuredRowHeightRef = useRef<number>(ROW_MIN_HEIGHT);
+  const measuredPagerHeightRef = useRef<number>(defaultPagerHeight);
+  const defaultPagerHeightRef = useRef<number>(defaultPagerHeight);
+  defaultPagerHeightRef.current = defaultPagerHeight;
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const groupPagesRef = useRef(groupPages);
+  groupPagesRef.current = groupPages;
+
+  const applyMeasuredHeight = useCallback((rawHeight: number) => {
+    // Retained inactive tabs sit under `display: none` and report 0; ignore them.
+    if (!Number.isFinite(rawHeight) || !(rawHeight > 0)) return;
+    const roundedHeight = Math.floor(rawHeight + 0.01);
+    if (!(roundedHeight > 0)) return;
+    measuredHeightRef.current = roundedHeight;
+    const metrics: SubagentReportDynamicPageMetrics = {
+      availableHeight: roundedHeight,
+      verticalPadding: LIST_VERTICAL_PADDING,
+      rowGap: ROW_GAP,
+      rowHeight: Math.max(ROW_MIN_HEIGHT, measuredRowHeightRef.current),
+      pagerHeight: Math.max(defaultPagerHeightRef.current, measuredPagerHeightRef.current),
+    };
+    const nextCapacity = resolveDynamicReportPageCapacity(metrics);
+    setPaginationState((current) => {
+      if (areDynamicReportPageCapacitiesEqual(current.capacity, nextCapacity)) {
+        return current;
+      }
+      return {
+        ...current,
+        capacity: nextCapacity,
+        tabs: computeNextMeasuredTabs(current, tabsRef.current, nextCapacity),
+      };
+    });
+  }, []);
+
+  const syncWebItemMetrics = useCallback((viewportNode: HTMLElement) => {
+    const sampleRow = viewportNode.querySelector(
+      '[data-testid^="subagent-report-row-"]',
+    ) as HTMLElement | null;
+    const rowHeight = readMeasuredElementHeight(sampleRow);
+    if (rowHeight !== null) {
+      measuredRowHeightRef.current = Math.max(ROW_MIN_HEIGHT, rowHeight);
+    }
+    const pagerHeight = readMeasuredElementHeight(
+      pagerRef.current as unknown as HTMLElement | null,
+    );
+    if (pagerHeight !== null) {
+      measuredPagerHeightRef.current = Math.max(defaultPagerHeightRef.current, pagerHeight);
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!isWeb || !hasGroups) return;
+    const node = listViewportRef.current as unknown as HTMLElement | null;
+    if (!node || typeof node.getBoundingClientRect !== "function") return;
+
+    syncWebItemMetrics(node);
+    applyMeasuredHeight(node.getBoundingClientRect().height);
+
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      syncWebItemMetrics(node);
+      const measured =
+        entries[entries.length - 1]?.contentRect.height ?? node.getBoundingClientRect().height;
+      applyMeasuredHeight(measured);
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [applyMeasuredHeight, hasGroups, syncWebItemMetrics]);
+
+  const hasVisibleRows = slice.items.length > 0;
+  useLayoutEffect(() => {
+    measuredPagerHeightRef.current = defaultPagerHeight;
+    if (isWeb && hasGroups) {
+      const node = listViewportRef.current as unknown as HTMLElement | null;
+      if (node) syncWebItemMetrics(node);
+    }
+    if (measuredHeightRef.current !== null) {
+      applyMeasuredHeight(measuredHeightRef.current);
+    }
+  }, [
+    applyMeasuredHeight,
+    defaultPagerHeight,
+    hasGroups,
+    hasVisibleRows,
+    slice.showPager,
+    syncWebItemMetrics,
+  ]);
+
+  const handleListViewportLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      if (isWeb) return;
+      applyMeasuredHeight(event.nativeEvent.layout.height);
+    },
+    [applyMeasuredHeight],
+  );
+
+  const handleFirstRowLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      if (isWeb) return;
+      const nextRowHeight = Math.max(
+        ROW_MIN_HEIGHT,
+        Math.ceil(event.nativeEvent.layout.height - 0.01),
+      );
+      if (nextRowHeight === measuredRowHeightRef.current) return;
+      measuredRowHeightRef.current = nextRowHeight;
+      if (measuredHeightRef.current !== null) applyMeasuredHeight(measuredHeightRef.current);
+    },
+    [applyMeasuredHeight],
+  );
+
+  const handlePagerLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      if (isWeb) return;
+      const nextPagerHeight = Math.max(
+        defaultPagerHeightRef.current,
+        Math.ceil(event.nativeEvent.layout.height - 0.01),
+      );
+      if (nextPagerHeight === measuredPagerHeightRef.current) return;
+      measuredPagerHeightRef.current = nextPagerHeight;
+      if (measuredHeightRef.current !== null) applyMeasuredHeight(measuredHeightRef.current);
+    },
+    [applyMeasuredHeight],
+  );
+
+  useLayoutEffect(() => {
+    setPaginationState((current) => {
+      const isScopeChange = current.scopeKey !== derivedScopeKey;
+      const isSortChange = !isScopeChange && current.sortBy !== sortBy;
+      if (!isScopeChange && !isSortChange) return current;
+      const baseTabs = isScopeChange
+        ? createSeededTabPages(
+            groupPagesRef.current,
+            readStoredSurfaceAnchors(derivedScopeKey, surface),
+          )
+        : RESET_TAB_PAGES;
+      if (current.capacity === null) {
+        return { ...current, scopeKey: derivedScopeKey, sortBy, tabs: baseTabs };
+      }
+      const nextTabs: DirectoryTabPagesState = { ...baseTabs };
+      for (const tab of SUBAGENT_REPORT_TAB_ORDER) {
+        const tabItems = tabsRef.current[tab].items;
+        const cursor = baseTabs[tab];
+        const hasExplicitAnchor = cursor.anchorReportId !== null || cursor.anchorIndex > 0;
+        const targetPage = hasExplicitAnchor
+          ? resolveAnchoredDynamicReportPage({
+              items: tabItems,
+              anchorReportId: cursor.anchorReportId,
+              anchorIndex: cursor.anchorIndex,
+              capacity: current.capacity,
+            })
+          : cursor.page;
+        const resolvedSlice = sliceDynamicReportPage(tabItems, targetPage, current.capacity);
+        nextTabs[tab] = resolveCursorAfterSlice(cursor, tabItems, resolvedSlice);
+      }
+      return { ...current, scopeKey: derivedScopeKey, sortBy, tabs: nextTabs };
+    });
+  }, [derivedScopeKey, sortBy, surface]);
+
+  const confClampedPage = slicesByTab.confirmations.page;
+  const confTopId = slicesByTab.confirmations.items[0]?.id ?? null;
+  const confStartIndex = slicesByTab.confirmations.startIndex;
+  const concClampedPage = slicesByTab.conclusions.page;
+  const concTopId = slicesByTab.conclusions.items[0]?.id ?? null;
+  const concStartIndex = slicesByTab.conclusions.startIndex;
+
+  useLayoutEffect(() => {
+    if (paginationState.capacity === null || scopeChanged || sortChanged) return;
+    setPaginationState((current) => {
+      if (
+        current.capacity === null ||
+        current.scopeKey !== derivedScopeKey ||
+        current.sortBy !== sortBy
+      ) {
+        return current;
+      }
+      const nextConf = resolveCursorAfterSlice(
+        current.tabs.confirmations,
+        tabs.confirmations.items,
+        {
+          ...slicesByTab.confirmations,
+          page: confClampedPage,
+          startIndex: confStartIndex,
+        },
+      );
+      const nextConc = resolveCursorAfterSlice(current.tabs.conclusions, tabs.conclusions.items, {
+        ...slicesByTab.conclusions,
+        page: concClampedPage,
+        startIndex: concStartIndex,
+      });
+      const conf = current.tabs.confirmations;
+      const conc = current.tabs.conclusions;
+      const confChanged =
+        conf.page !== nextConf.page ||
+        conf.anchorReportId !== nextConf.anchorReportId ||
+        conf.anchorIndex !== nextConf.anchorIndex;
+      const concChanged =
+        conc.page !== nextConc.page ||
+        conc.anchorReportId !== nextConc.anchorReportId ||
+        conc.anchorIndex !== nextConc.anchorIndex;
+      if (!confChanged && !concChanged) return current;
+      return {
+        ...current,
+        tabs: {
+          confirmations: confChanged ? nextConf : conf,
+          conclusions: concChanged ? nextConc : conc,
+        },
+      };
+    });
+  }, [
+    concClampedPage,
+    concStartIndex,
+    concTopId,
+    confClampedPage,
+    confStartIndex,
+    confTopId,
+    derivedScopeKey,
+    paginationState.capacity,
+    scopeChanged,
+    slicesByTab.conclusions,
+    slicesByTab.confirmations,
+    sortBy,
+    sortChanged,
+    tabs.conclusions.items,
+    tabs.confirmations.items,
+  ]);
+
+  useEffect(() => {
+    if (!derivedScopeKey || !surface || paginationState.capacity === null) return;
+    if (scopeChanged || sortChanged) return;
+    useSubagentReportsStore
+      .getState()
+      .setSurfaceTabPageAnchors(derivedScopeKey, surface, paginationState.tabs);
+  }, [
+    derivedScopeKey,
+    paginationState.capacity,
+    paginationState.tabs,
+    scopeChanged,
+    sortChanged,
+    surface,
+  ]);
+
+  const setManualTabPage = useCallback(
+    (tab: SubagentReportDirectoryTab, targetPage: number): number => {
+      const nextSlice = sliceDynamicReportPage(
+        tabsRef.current[tab].items,
+        targetPage,
+        effectiveCapacity,
+      );
+      const nextCursor: DirectoryTabPageCursor = {
+        page: nextSlice.page,
+        anchorReportId: nextSlice.items[0]?.id ?? null,
+        anchorIndex: nextSlice.startIndex,
+      };
+      setPaginationState((current) => ({
+        ...current,
+        scopeKey: derivedScopeKey,
+        sortBy,
+        tabs: {
+          ...current.tabs,
+          [tab]: nextCursor,
+        },
+      }));
+      if (derivedScopeKey && surface) {
+        useSubagentReportsStore
+          .getState()
+          .setSurfaceTabPageAnchor(derivedScopeKey, surface, tab, nextCursor);
+      }
+      return nextSlice.page;
+    },
+    [derivedScopeKey, effectiveCapacity, sortBy, surface],
+  );
+
+  return {
+    listViewportRef,
+    pagerRef,
+    slice,
+    handleListViewportLayout,
+    handleFirstRowLayout,
+    handlePagerLayout,
+    setManualTabPage,
+  };
+}
+
+const SubagentReportPager = memo(function SubagentReportPager({
+  pagerRef,
+  tab,
+  activeTabLabel,
+  startIndex,
+  endIndex,
+  total,
+  page,
+  totalPages,
+  isCompact,
+  glyphSize,
+  copy,
+  onLayout,
+  onPrevPage,
+  onNextPage,
+}: {
+  pagerRef: RefObject<View | null>;
+  tab: SubagentReportDirectoryTab;
+  activeTabLabel: string;
+  startIndex: number;
+  endIndex: number;
+  total: number;
+  page: number;
+  totalPages: number;
+  isCompact: boolean;
+  glyphSize: number;
+  copy: SubagentReportsCopy;
+  onLayout?: (event: LayoutChangeEvent) => void;
+  onPrevPage: () => void;
+  onNextPage: () => void;
+}): ReactElement {
+  return (
+    <View
+      ref={pagerRef}
+      style={styles.pagerRow}
+      onLayout={onLayout}
+      testID={`subagent-reports-pager-${tab}`}
+    >
+      <Text style={styles.pagerRange} numberOfLines={1}>
+        {copy.pagerRange(startIndex + 1, endIndex, total)}
+      </Text>
+      <View style={styles.pagerControls}>
+        <ToolbarButton
+          compact={isCompact}
+          label={copy.previousPageLabel(activeTabLabel)}
+          disabled={page <= 1}
+          onPress={onPrevPage}
+          testID={`subagent-reports-pager-prev-${tab}`}
+        >
+          <ThemedChevronLeft size={glyphSize} uniProps={mutedIconMapping} />
+        </ToolbarButton>
+        <Text style={styles.pagerPage} testID={`subagent-reports-pager-page-${tab}`}>
+          {copy.pagerPage(page, totalPages)}
+        </Text>
+        <ToolbarButton
+          compact={isCompact}
+          label={copy.nextPageLabel(activeTabLabel)}
+          disabled={page >= totalPages}
+          onPress={onNextPage}
+          testID={`subagent-reports-pager-next-${tab}`}
+        >
+          <ThemedChevronRight size={glyphSize} uniProps={mutedIconMapping} />
+        </ToolbarButton>
+      </View>
+    </View>
+  );
+});
 
 function resolveRowAccentDataSet(
   hasWarning: boolean,
@@ -243,10 +1010,10 @@ export interface SubagentReportDirectoryContentProps {
   onToggleGroup: (kind: AgentReportKind) => void;
   onChangeGroupPage: (kind: AgentReportKind, page: number) => void;
   onSelectReport: (report: SubagentReportEntry) => void;
-  onBindConfirmationReply?: (report: SubagentReportEntry) => void;
   onOpenSubagent: (report: SubagentReportEntry) => void;
   trailingAction?: ReactElement;
   scopeKey?: string;
+  surface?: SubagentReportDirectorySurface;
 }
 
 export const SubagentReportDirectoryContent = memo(function SubagentReportDirectoryContent({
@@ -257,15 +1024,18 @@ export const SubagentReportDirectoryContent = memo(function SubagentReportDirect
   onSortChange,
   onChangeGroupPage,
   onSelectReport,
-  onBindConfirmationReply,
   onOpenSubagent,
   trailingAction,
   scopeKey,
+  surface,
 }: SubagentReportDirectoryContentProps) {
   const { i18n } = useTranslation();
   const copy = getSubagentReportsCopy(i18n.language);
   const pointer = usePointerCapabilities();
   const isCompact = useIsCompactFormFactor();
+  const pagerGlyphSize = useIconButtonChromeGlyphSize("small", isCompact);
+  const pagerControlHeight = smallIconButtonChromeFrameSize(isCompact);
+  const defaultPagerHeight = PAGER_PADDING_TOP + pagerControlHeight;
   const alwaysShowOpenAction = !pointer.finePointer || isNative || isCompact;
 
   const derivedScopeKey = useDerivedDirectoryScopeKey(scopeKey);
@@ -276,54 +1046,81 @@ export const SubagentReportDirectoryContent = memo(function SubagentReportDirect
   const storeSetTabScrollOffset = useSubagentReportsStore((state) => state.setTabScrollOffset);
 
   const [localActiveTab, setLocalActiveTab] = useState<SubagentReportDirectoryTab | null>(null);
-  const [localScrollOffsets, setLocalScrollOffsets] = useState<
-    Record<SubagentReportDirectoryTab, number>
-  >(DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS);
+  const [manualPageFlipSeq, setManualPageFlipSeq] = useState(0);
 
   const selectedTab = derivedScopeKey ? (storeScopeState?.activeTab ?? null) : localActiveTab;
-  const tabScrollOffsets = derivedScopeKey
-    ? (storeScopeState?.tabScrollOffsets ?? DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS)
-    : localScrollOffsets;
 
   const tabs = useMemo(() => buildDirectoryTabsFromGroups(groups, sortBy), [groups, sortBy]);
   const effectiveTab = resolveDefaultDirectoryTab(tabs, selectedTab);
-  const currentTabSection = tabs[effectiveTab];
   const currentPageKind = mapDirectoryTabToPageKind(effectiveTab);
-  const requestedPage = groupPages[currentPageKind] ?? 1;
-  const slice = useMemo(
-    () => sliceReportGroupPage(currentTabSection.items, requestedPage),
-    [currentTabSection.items, requestedPage],
-  );
+  const hasGroups = groups.length > 0;
+
+  const {
+    listViewportRef,
+    pagerRef,
+    slice,
+    handleListViewportLayout,
+    handleFirstRowLayout,
+    handlePagerLayout,
+    setManualTabPage,
+  } = useDirectoryDynamicPagination({
+    derivedScopeKey,
+    surface,
+    sortBy,
+    groupPages,
+    tabs,
+    effectiveTab,
+    hasGroups,
+    defaultPagerHeight,
+  });
 
   const scrollViewRef = useRef<ScrollView | null>(null);
+  const localScrollOffsetsRef = useRef<Record<SubagentReportDirectoryTab, number>>({
+    ...(derivedScopeKey
+      ? (storeScopeState?.tabScrollOffsets ?? DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS)
+      : DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS),
+  });
   const latestScrollYRef = useRef(0);
   const renderedTabRef = useRef<SubagentReportDirectoryTab>(effectiveTab);
   const ignoreRestoredScrollYRef = useRef<number | null>(null);
-  const tabScrollOffsetsRef = useRef(tabScrollOffsets);
-  tabScrollOffsetsRef.current = tabScrollOffsets;
+  const syncedScopeKeyRef = useRef<string | null>(derivedScopeKey);
+  const syncedSortByRef = useRef<SubagentReportSortMode>(sortBy);
+
+  if (syncedScopeKeyRef.current !== derivedScopeKey) {
+    syncedScopeKeyRef.current = derivedScopeKey;
+    syncedSortByRef.current = sortBy;
+    const scopeOffsets = derivedScopeKey
+      ? (useSubagentReportsStore.getState().scopes[derivedScopeKey]?.tabScrollOffsets ??
+        DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS)
+      : DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS;
+    localScrollOffsetsRef.current = { ...scopeOffsets };
+  } else if (syncedSortByRef.current !== sortBy) {
+    syncedSortByRef.current = sortBy;
+    localScrollOffsetsRef.current = { ...DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS };
+  }
 
   const saveTabScrollOffset = useCallback(
     (tab: SubagentReportDirectoryTab, offset: number) => {
       const normalized = Math.max(0, Math.round(Number.isFinite(offset) ? offset : 0));
+      if (localScrollOffsetsRef.current[tab] !== normalized) {
+        localScrollOffsetsRef.current = {
+          ...localScrollOffsetsRef.current,
+          [tab]: normalized,
+        };
+      }
       if (derivedScopeKey) {
         storeSetTabScrollOffset(derivedScopeKey, tab, normalized);
-        return;
       }
-      setLocalScrollOffsets((current) =>
-        current[tab] === normalized ? current : { ...current, [tab]: normalized },
-      );
     },
     [derivedScopeKey, storeSetTabScrollOffset],
   );
 
   const handleSortChange = useCallback(
     (nextSort: SubagentReportSortMode) => {
-      if (!derivedScopeKey) {
-        setLocalScrollOffsets(DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS);
-      }
+      localScrollOffsetsRef.current = { ...DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS };
       onSortChange(nextSort);
     },
-    [derivedScopeKey, onSortChange],
+    [onSortChange],
   );
 
   const handleSelectTab = useCallback(
@@ -347,12 +1144,12 @@ export const SubagentReportDirectoryContent = memo(function SubagentReportDirect
   );
 
   useLayoutEffect(() => {
-    const targetY = tabScrollOffsetsRef.current[effectiveTab] ?? 0;
+    const targetY = localScrollOffsetsRef.current[effectiveTab] ?? 0;
     ignoreRestoredScrollYRef.current = targetY;
     applyScrollTop(scrollViewRef.current, targetY);
     latestScrollYRef.current = targetY;
     renderedTabRef.current = effectiveTab;
-  }, [effectiveTab, slice.page, sortBy]);
+  }, [derivedScopeKey, effectiveTab, manualPageFlipSeq, sortBy]);
 
   const handleListScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -372,38 +1169,27 @@ export const SubagentReportDirectoryContent = memo(function SubagentReportDirect
     [effectiveTab, saveTabScrollOffset],
   );
 
+  const commitManualPage = useCallback(
+    (targetPage: number) => {
+      const nextPage = setManualTabPage(effectiveTab, targetPage);
+      saveTabScrollOffset(effectiveTab, 0);
+      setManualPageFlipSeq((seq) => seq + 1);
+      onChangeGroupPage(currentPageKind, nextPage);
+    },
+    [currentPageKind, effectiveTab, onChangeGroupPage, saveTabScrollOffset, setManualTabPage],
+  );
+
   const handlePrevPage = useCallback(() => {
     if (slice.page <= 1) return;
-    if (!derivedScopeKey) {
-      saveTabScrollOffset(effectiveTab, 0);
-    }
-    onChangeGroupPage(currentPageKind, slice.page - 1);
-  }, [
-    currentPageKind,
-    derivedScopeKey,
-    effectiveTab,
-    onChangeGroupPage,
-    saveTabScrollOffset,
-    slice.page,
-  ]);
+    commitManualPage(slice.page - 1);
+  }, [commitManualPage, slice.page]);
 
   const handleNextPage = useCallback(() => {
     if (slice.page >= slice.totalPages) return;
-    if (!derivedScopeKey) {
-      saveTabScrollOffset(effectiveTab, 0);
-    }
-    onChangeGroupPage(currentPageKind, slice.page + 1);
-  }, [
-    currentPageKind,
-    derivedScopeKey,
-    effectiveTab,
-    onChangeGroupPage,
-    saveTabScrollOffset,
-    slice.page,
-    slice.totalPages,
-  ]);
+    commitManualPage(slice.page + 1);
+  }, [commitManualPage, slice.page, slice.totalPages]);
 
-  if (groups.length === 0) return null;
+  if (!hasGroups) return null;
 
   const activeTabLabel = copy.tabs[effectiveTab];
   const emptyTabCopy =
@@ -445,72 +1231,77 @@ export const SubagentReportDirectoryContent = memo(function SubagentReportDirect
         </View>
       </View>
 
-      <ScrollView
-        ref={scrollViewRef}
-        style={styles.listScroll}
-        contentContainerStyle={styles.listScrollContent}
-        showsVerticalScrollIndicator={false}
-        keyboardShouldPersistTaps="handled"
-        scrollEventThrottle={16}
-        onScroll={handleListScroll}
-        testID="subagent-reports-list-scroll"
+      <View
+        ref={listViewportRef}
+        style={styles.listViewport}
+        onLayout={!isWeb ? handleListViewportLayout : undefined}
+        testID="subagent-reports-list-viewport"
       >
-        {slice.items.length === 0 ? (
-          <View style={styles.emptyState} testID={`subagent-reports-empty-${effectiveTab}`}>
-            <Text style={styles.emptyStateText}>{emptyTabCopy}</Text>
-          </View>
-        ) : (
-          <View style={styles.rowsContainer} testID={`subagent-reports-tab-panel-${effectiveTab}`}>
-            {slice.items.map((report) => (
-              <SubagentReportRow
-                key={report.id}
-                report={report}
-                copy={copy}
-                sortBy={sortBy}
-                isActive={activeReportId === report.id}
-                alwaysShowOpenAction={alwaysShowOpenAction}
-                onSelectReport={onSelectReport}
-                onBindConfirmationReply={onBindConfirmationReply}
-                onOpenSubagent={onOpenSubagent}
-              />
-            ))}
+        <ScrollView
+          ref={scrollViewRef}
+          style={styles.listScroll}
+          contentContainerStyle={styles.listScrollContent}
+          showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+          scrollEventThrottle={16}
+          onScroll={handleListScroll}
+          testID="subagent-reports-list-scroll"
+        >
+          {slice.items.length === 0 ? (
+            <View style={styles.emptyState} testID={`subagent-reports-empty-${effectiveTab}`}>
+              <Text style={styles.emptyStateText}>{emptyTabCopy}</Text>
+            </View>
+          ) : (
+            <View
+              style={styles.rowsContainer}
+              testID={`subagent-reports-tab-panel-${effectiveTab}`}
+            >
+              {slice.items.map((report, index) => {
+                const rowNode = (
+                  <SubagentReportRow
+                    key={report.id}
+                    report={report}
+                    copy={copy}
+                    sortBy={sortBy}
+                    isActive={activeReportId === report.id}
+                    isCompact={isCompact}
+                    alwaysShowOpenAction={alwaysShowOpenAction}
+                    onSelectReport={onSelectReport}
+                    onOpenSubagent={onOpenSubagent}
+                  />
+                );
+                if (!isWeb && index === 0) {
+                  return (
+                    <View key={report.id} onLayout={handleFirstRowLayout}>
+                      {rowNode}
+                    </View>
+                  );
+                }
+                return rowNode;
+              })}
 
-            {slice.showPager ? (
-              <View style={styles.pagerRow} testID={`subagent-reports-pager-${effectiveTab}`}>
-                <Text style={styles.pagerRange} numberOfLines={1}>
-                  {copy.pagerRange(slice.startIndex + 1, slice.endIndex, slice.total)}
-                </Text>
-                <View style={styles.pagerControls}>
-                  <ToolbarButton
-                    compact
-                    label={copy.previousPageLabel(activeTabLabel)}
-                    disabled={slice.page <= 1}
-                    onPress={handlePrevPage}
-                    testID={`subagent-reports-pager-prev-${effectiveTab}`}
-                  >
-                    <ThemedChevronLeft size={13} uniProps={mutedIconMapping} />
-                  </ToolbarButton>
-                  <Text
-                    style={styles.pagerPage}
-                    testID={`subagent-reports-pager-page-${effectiveTab}`}
-                  >
-                    {copy.pagerPage(slice.page, slice.totalPages)}
-                  </Text>
-                  <ToolbarButton
-                    compact
-                    label={copy.nextPageLabel(activeTabLabel)}
-                    disabled={slice.page >= slice.totalPages}
-                    onPress={handleNextPage}
-                    testID={`subagent-reports-pager-next-${effectiveTab}`}
-                  >
-                    <ThemedChevronRight size={13} uniProps={mutedIconMapping} />
-                  </ToolbarButton>
-                </View>
-              </View>
-            ) : null}
-          </View>
-        )}
-      </ScrollView>
+              {slice.showPager ? (
+                <SubagentReportPager
+                  pagerRef={pagerRef}
+                  tab={effectiveTab}
+                  activeTabLabel={activeTabLabel}
+                  startIndex={slice.startIndex}
+                  endIndex={slice.endIndex}
+                  total={slice.total}
+                  page={slice.page}
+                  totalPages={slice.totalPages}
+                  isCompact={isCompact}
+                  glyphSize={pagerGlyphSize}
+                  copy={copy}
+                  onLayout={!isWeb ? handlePagerLayout : undefined}
+                  onPrevPage={handlePrevPage}
+                  onNextPage={handleNextPage}
+                />
+              ) : null}
+            </View>
+          )}
+        </ScrollView>
+      </View>
     </View>
   );
 });
@@ -572,29 +1363,27 @@ const SubagentReportRow = memo(function SubagentReportRow({
   copy,
   sortBy,
   isActive,
+  isCompact,
   alwaysShowOpenAction,
   onSelectReport,
-  onBindConfirmationReply,
   onOpenSubagent,
 }: {
   report: SubagentReportEntry;
   copy: SubagentReportsCopy;
   sortBy: SubagentReportSortMode;
   isActive: boolean;
+  isCompact: boolean;
   alwaysShowOpenAction: boolean;
   onSelectReport: (report: SubagentReportEntry) => void;
-  onBindConfirmationReply?: (report: SubagentReportEntry) => void;
   onOpenSubagent: (report: SubagentReportEntry) => void;
 }) {
   const [hovered, setHovered] = useState(false);
   const [actionFocused, setActionFocused] = useState(false);
+  const openGlyphSize = useIconButtonChromeGlyphSize("small", isCompact);
 
   const handleSelect = useCallback(() => {
     onSelectReport(report);
-    if (report.reportKind === "confirmation") {
-      onBindConfirmationReply?.(report);
-    }
-  }, [onBindConfirmationReply, onSelectReport, report]);
+  }, [onSelectReport, report]);
 
   const handleOpen = useCallback(() => {
     onOpenSubagent(report);
@@ -663,7 +1452,7 @@ const SubagentReportRow = memo(function SubagentReportRow({
         style={[styles.rowOpenSlot, showOpenAction ? styles.rowOpenVisible : styles.rowOpenHidden]}
       >
         <ToolbarButton
-          compact
+          compact={isCompact}
           label={copy.openSubagentLabel(report.sourceAgentTitle)}
           onPress={handleOpen}
           onFocus={handleActionFocus}
@@ -671,7 +1460,7 @@ const SubagentReportRow = memo(function SubagentReportRow({
           testID={`subagent-report-open-${report.id}`}
         >
           <ThemedArrowUpRight
-            size={13}
+            size={openGlyphSize}
             uniProps={hovered || actionFocused ? foregroundIconMapping : mutedIconMapping}
           />
         </ToolbarButton>
@@ -722,7 +1511,7 @@ export const SubagentReportDockedRail = memo(function SubagentReportDockedRail({
       ]}
     >
       <View style={styles.dockedRailInner}>
-        <SubagentReportDirectoryContent {...contentProps} />
+        <SubagentReportDirectoryContent {...contentProps} surface="rail" />
       </View>
     </View>
   );
@@ -731,6 +1520,14 @@ export const SubagentReportDockedRail = memo(function SubagentReportDockedRail({
 export interface SubagentReportDrawerProps extends SubagentReportDirectoryContentProps {
   open: boolean;
   onClose: () => void;
+  /** Reactive owning stream viewport host node used to keep the drawer above bottom track pills. */
+  boundaryNode?: View | null;
+  /** Fallback ref for callers that do not pass a reactive `boundaryNode`. */
+  boundaryRef?: RefObject<View | null>;
+  /** Native host layout changes invalidate its window measurement. */
+  boundaryLayout?: LayoutRectangle;
+  /** Bottom clearance reserved inside the boundary host (e.g. floating workspace task bar lane). */
+  bottomClearance?: number;
 }
 
 const SubagentReportDrawerCloseButton = memo(function SubagentReportDrawerCloseButton({
@@ -757,17 +1554,29 @@ function WebSubagentReportDrawer({
   title,
   onClose,
   trailingAction,
+  boundaryNode,
+  boundaryRef,
+  bottomClearance = 0,
   contentProps,
 }: {
   title: string;
   onClose: () => void;
   trailingAction: ReactElement;
+  boundaryNode?: View | null;
+  boundaryRef?: RefObject<View | null>;
+  bottomClearance?: number;
   contentProps: SubagentReportDirectoryContentProps;
 }) {
   const { t } = useTranslation();
   const isCompactFormFactor = useIsCompactFormFactor();
   const { width } = useWindowDimensions();
   const compact = isCompactFormFactor || (width > 0 && width < 600);
+  const { bottomInset, compactPanelHeight } = useWebDrawerStageGeometry(
+    boundaryNode,
+    boundaryRef,
+    bottomClearance,
+    compact,
+  );
   const layer = useGlobalOverlayLayer("modal", true);
   useDismissibleOverlay(true, onClose);
   const onKeyDown = useCallback(
@@ -789,25 +1598,36 @@ function WebSubagentReportDrawer({
 
   return createPortal(
     <OverlayLayerProvider layer={layer}>
-      <View
-        style={[
-          styles.drawerBackdrop,
-          compact && styles.drawerBackdropCompact,
-          inlineUnistylesStyle({ zIndex: layer }),
-        ]}
-      >
+      <View style={[styles.drawerBackdrop, inlineUnistylesStyle({ zIndex: layer })]}>
         <DismissBackdrop label={t("common.actions.dismiss")} onPress={onClose} />
         <View
-          ref={register}
-          tabIndex={-1}
-          role="dialog"
-          aria-modal
-          aria-label={title}
-          testID="subagent-reports-drawer"
-          style={[styles.drawerPanel, compact && styles.drawerPanelCompact]}
+          style={[
+            styles.drawerStage,
+            compact && styles.drawerStageCompact,
+            bottomInset > 0 && inlineUnistylesStyle({ bottom: bottomInset }),
+          ]}
         >
-          <View style={styles.drawerBody}>
-            <SubagentReportDirectoryContent {...contentProps} trailingAction={trailingAction} />
+          <View
+            ref={register}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal
+            aria-label={title}
+            testID="subagent-reports-drawer"
+            style={[
+              styles.drawerPanel,
+              compact && styles.drawerPanelCompact,
+              compact && bottomInset > 0 && styles.drawerPanelCompactFloated,
+              compactPanelHeight !== null && inlineUnistylesStyle({ height: compactPanelHeight }),
+            ]}
+          >
+            <View style={styles.drawerBody}>
+              <SubagentReportDirectoryContent
+                {...contentProps}
+                surface="drawer"
+                trailingAction={trailingAction}
+              />
+            </View>
           </View>
         </View>
       </View>
@@ -816,9 +1636,68 @@ function WebSubagentReportDrawer({
   );
 }
 
+function NativeSubagentReportDrawer({
+  onClose,
+  trailingAction,
+  boundaryNode,
+  boundaryRef,
+  boundaryLayout,
+  bottomClearance = 0,
+  contentProps,
+}: {
+  onClose: () => void;
+  trailingAction: ReactElement;
+  boundaryNode?: View | null;
+  boundaryRef?: RefObject<View | null>;
+  boundaryLayout?: LayoutRectangle;
+  bottomClearance?: number;
+  contentProps: SubagentReportDirectoryContentProps;
+}) {
+  const isCompactFormFactor = useIsCompactFormFactor();
+  const { width } = useWindowDimensions();
+  const compact = isCompactFormFactor || (width > 0 && width < 600);
+  const nativeStageBounds = useNativeDrawerStageGeometry(
+    boundaryNode,
+    boundaryRef,
+    boundaryLayout,
+    bottomClearance,
+    compact,
+  );
+  const paneContext = useOptionalPaneContext();
+  const contextBridge = useMemo<ContextBridge | null>(() => {
+    if (!paneContext) return null;
+    return (content) => <PaneProvider value={paneContext}>{content}</PaneProvider>;
+  }, [paneContext]);
+
+  return (
+    <AdaptiveModalSheet
+      visible
+      onClose={onClose}
+      showCloseButton={false}
+      scrollable={false}
+      contextBridge={contextBridge}
+      nativeStageBounds={nativeStageBounds}
+      contentStyle={styles.nativeDrawerContent}
+      testID="subagent-reports-drawer"
+    >
+      <View style={styles.drawerBody}>
+        <SubagentReportDirectoryContent
+          {...contentProps}
+          surface="drawer"
+          trailingAction={trailingAction}
+        />
+      </View>
+    </AdaptiveModalSheet>
+  );
+}
+
 export const SubagentReportDrawer = memo(function SubagentReportDrawer({
   open,
   onClose,
+  boundaryNode,
+  boundaryRef,
+  boundaryLayout,
+  bottomClearance = 0,
   ...contentProps
 }: SubagentReportDrawerProps) {
   const { i18n } = useTranslation();
@@ -837,23 +1716,24 @@ export const SubagentReportDrawer = memo(function SubagentReportDrawer({
         title={copy.drawerTitle}
         onClose={onClose}
         trailingAction={closeAction}
+        boundaryNode={boundaryNode}
+        boundaryRef={boundaryRef}
+        bottomClearance={bottomClearance}
         contentProps={contentProps}
       />
     );
   }
 
   return (
-    <AdaptiveModalSheet
-      visible
+    <NativeSubagentReportDrawer
       onClose={onClose}
-      showCloseButton={false}
-      scrollable={false}
-      snapPoints={DRAWER_SNAP_POINTS}
-      contentStyle={styles.nativeDrawerContent}
-      testID="subagent-reports-drawer"
-    >
-      <SubagentReportDirectoryContent {...contentProps} trailingAction={closeAction} />
-    </AdaptiveModalSheet>
+      trailingAction={closeAction}
+      boundaryNode={boundaryNode}
+      boundaryRef={boundaryRef}
+      boundaryLayout={boundaryLayout}
+      bottomClearance={bottomClearance}
+      contentProps={contentProps}
+    />
   );
 });
 
@@ -957,17 +1837,23 @@ const styles = StyleSheet.create((theme) => ({
   tabCountTextWarning: {
     color: theme.colors.statusWarning,
   },
+  listViewport: {
+    flex: 1,
+    minHeight: 0,
+    minWidth: 0,
+    overflow: "hidden",
+  },
   listScroll: {
     flex: 1,
     minHeight: 0,
   },
   // Theme-free padding only so ScrollView contentContainerStyle never carries stale theme colors.
   listScrollContent: {
-    paddingTop: 8,
-    paddingBottom: 16,
+    paddingTop: LIST_PADDING_TOP,
+    paddingBottom: LIST_PADDING_BOTTOM,
   },
   rowsContainer: {
-    gap: 2,
+    gap: ROW_GAP,
   },
   emptyState: {
     paddingVertical: theme.spacing[6],
@@ -984,7 +1870,7 @@ const styles = StyleSheet.create((theme) => ({
   rowEnvelope: {
     flexDirection: "row",
     alignItems: "center",
-    minHeight: 44,
+    minHeight: ROW_MIN_HEIGHT,
     borderRadius: theme.borderRadius.md,
     paddingRight: 2,
     overflow: "hidden",
@@ -1022,6 +1908,7 @@ const styles = StyleSheet.create((theme) => ({
   },
   rowTitle: {
     fontSize: theme.fontSize.sm,
+    lineHeight: Math.round(theme.fontSize.sm * 1.33),
     fontWeight: theme.fontWeight.normal,
     color: theme.colors.foreground,
   },
@@ -1054,6 +1941,7 @@ const styles = StyleSheet.create((theme) => ({
     flex: 1,
     minWidth: 0,
     fontSize: theme.fontSize.sm,
+    lineHeight: Math.round(theme.fontSize.sm * 1.33),
     fontWeight: theme.fontWeight.normal,
     color: theme.colors.foregroundMuted,
     fontVariant: ["tabular-nums"],
@@ -1075,10 +1963,11 @@ const styles = StyleSheet.create((theme) => ({
     justifyContent: "space-between",
     gap: theme.spacing[1],
     paddingLeft: theme.spacing[2],
-    paddingTop: theme.spacing[1],
+    paddingTop: PAGER_PADDING_TOP,
   },
   pagerRange: {
     fontSize: theme.fontSize.sm,
+    lineHeight: Math.round(theme.fontSize.sm * 1.33),
     fontWeight: theme.fontWeight.normal,
     color: theme.colors.foregroundMuted,
     fontVariant: ["tabular-nums"],
@@ -1092,6 +1981,7 @@ const styles = StyleSheet.create((theme) => ({
     minWidth: 26,
     textAlign: "center",
     fontSize: theme.fontSize.sm,
+    lineHeight: Math.round(theme.fontSize.sm * 1.33),
     fontWeight: theme.fontWeight.normal,
     color: theme.colors.foregroundMuted,
     fontVariant: ["tabular-nums"],
@@ -1102,12 +1992,20 @@ const styles = StyleSheet.create((theme) => ({
     right: 0,
     bottom: 0,
     left: 0,
-    alignItems: "flex-end",
-    justifyContent: "center",
     backgroundColor: "rgba(0,0,0,0.35)",
     pointerEvents: "auto",
   },
-  drawerBackdropCompact: {
+  drawerStage: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    pointerEvents: "none",
+    alignItems: "flex-end",
+    justifyContent: "flex-start",
+  },
+  drawerStageCompact: {
     alignItems: "center",
     justifyContent: "flex-end",
   },
@@ -1116,6 +2014,7 @@ const styles = StyleSheet.create((theme) => ({
     maxWidth: 420,
     height: "100%",
     minHeight: 0,
+    pointerEvents: "auto",
     backgroundColor: theme.colors.surface0,
     borderTopLeftRadius: theme.borderRadius.lg,
     borderBottomLeftRadius: theme.borderRadius.lg,
@@ -1129,6 +2028,13 @@ const styles = StyleSheet.create((theme) => ({
     borderTopRightRadius: theme.borderRadius.lg,
     borderBottomLeftRadius: 0,
     borderBottomRightRadius: 0,
+  },
+  drawerPanelCompactFloated: {
+    maxHeight: "100%",
+    borderBottomLeftRadius: theme.borderRadius.lg,
+    borderBottomRightRadius: theme.borderRadius.lg,
+    borderBottomWidth: theme.borderWidth[1],
+    borderBottomColor: theme.colors.border,
   },
   drawerBody: {
     flex: 1,

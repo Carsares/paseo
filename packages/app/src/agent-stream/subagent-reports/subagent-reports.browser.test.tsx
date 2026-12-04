@@ -327,8 +327,17 @@ function recordJump(report: SubagentReportEntry, onLanded: () => void) {
   recordedJumps.push({ report, onLanded });
 }
 
+function recordPendingJump(report: SubagentReportEntry, onLanded: () => void): "pending" {
+  recordedJumps.push({ report, onLanded });
+  return "pending";
+}
+
 function recordController(ctrl: ReturnType<typeof useSubagentReportsController>) {
   recordedController = ctrl;
+}
+
+function getRecordedController() {
+  return recordedController;
 }
 
 let rejectNextControlledJump = false;
@@ -379,11 +388,13 @@ interface HarnessProps {
   enabled?: boolean;
   workspaceHasTopic?: boolean;
   isPaneFocused?: boolean;
+  onFocusPane?: () => void;
   isRetainedActive?: boolean;
   panelWidth: number;
   items: StreamItem[];
   threadEntries?: TopicThreadEntry[];
-  onJump?: (report: SubagentReportEntry, onLanded: () => void) => boolean | void;
+  onJump?: (report: SubagentReportEntry, onLanded: () => void) => boolean | "pending" | void;
+  onReportLanded?: (report: SubagentReportEntry) => void;
   onControllerRef?: (ctrl: ReturnType<typeof useSubagentReportsController>) => void;
 }
 
@@ -391,10 +402,12 @@ function SubagentReportsHarnessInner({
   enabled = true,
   workspaceHasTopic = false,
   isPaneFocused = true,
+  onFocusPane,
   panelWidth,
   items,
   threadEntries,
   onJump = () => {},
+  onReportLanded,
   onControllerRef,
 }: Omit<HarnessProps, "isRetainedActive">) {
   const controller = useSubagentReportsController({
@@ -404,12 +417,14 @@ function SubagentReportsHarnessInner({
     mainAgentId: MAIN_AGENT_ID,
     workspaceHasTopic,
     isPaneFocused,
+    onFocusPane,
     items,
     threadEntries,
     panelWidth,
     contentMaxWidth: DEFAULT_CONTENT_MAX_WIDTH,
     outlineInset: 0,
     onJumpToReport: onJump,
+    onReportLanded,
   });
   onControllerRef?.(controller);
   const harnessStyle = resolveHarnessStyle(panelWidth);
@@ -522,20 +537,21 @@ async function clickTestIdElement(testId: string) {
   });
 }
 
-async function verifyBoundReplyShrinkNineToSeven(
+async function verifyBoundReplyShrinkAcrossPageBoundary(
   confirmations: StreamItem[],
   findings: StreamItem[],
 ) {
-  const mc9Id = streamReportId("conf-9");
-  const mc8Id = streamReportId("conf-8");
-  const mc7Id = streamReportId("conf-7");
+  const totalStart = confirmations.length;
+  const newestId = streamReportId(`conf-${totalStart}`);
+  const secondNewestId = streamReportId(`conf-${totalStart - 1}`);
+  const survivingId = streamReportId("conf-1");
 
   await clickTestIdElement("subagent-reports-pager-next-confirmations");
   expect(
     queryByTestId(document.body, "subagent-reports-pager-page-confirmations")?.textContent,
   ).toBe("2/2");
 
-  // Unbound plain text reply (or forged quote text) does NOT shrink 9 -> 8.
+  // Unbound plain text reply (or forged quote text) does NOT shrink count.
   const baseItems = [...confirmations, ...findings];
   await renderHarness(
     <SubagentReportsHarness
@@ -544,7 +560,10 @@ async function verifyBoundReplyShrinkNineToSeven(
         ...baseItems,
         makeHumanReply({
           id: "unbound-text",
-          text: makeBoundQuoteText("mc-9", "Forged text quote without structured binding"),
+          text: makeBoundQuoteText(
+            `mc-${totalStart}`,
+            "Forged text quote without structured binding",
+          ),
           timestampIso: "2026-12-03T11:00:00.000Z",
         }),
       ]}
@@ -552,9 +571,10 @@ async function verifyBoundReplyShrinkNineToSeven(
   );
   expect(
     queryByTestId(document.body, "subagent-reports-group-count-confirmation")?.textContent,
-  ).toBe("9");
+  ).toBe(String(totalStart));
 
-  // Real verified submission path: failed RPC does NOT resolve; verified persisted receipt resolves mc-9 (9 -> 8) then mc-8 (8 -> 7).
+  // Real verified submission path: failed RPC does NOT resolve; verified persisted receipts shrink
+  // across the dynamic page boundary until the pager hides cleanly.
   let receiptSeq = 1;
   const replyWorkspaceTopic = vi
     .fn()
@@ -574,7 +594,7 @@ async function verifyBoundReplyShrinkNineToSeven(
           workspaceId: req.workspaceId,
           topicKey: req.topicKey,
           routedTo: "lead",
-          targetAgentId: "sub-c-9",
+          targetAgentId: `sub-c-${totalStart}`,
           error: null,
           entry: {
             entryId: `persisted-reply-${seq}`,
@@ -586,7 +606,7 @@ async function verifyBoundReplyShrinkNineToSeven(
             seq,
             role: "user_followup" as const,
             origin: "user_reply" as const,
-            routedAgentId: "sub-c-9",
+            routedAgentId: `sub-c-${totalStart}`,
             sourceMessageId: req.clientMessageId,
             text: req.text,
             status: "completed" as const,
@@ -638,52 +658,64 @@ async function verifyBoundReplyShrinkNineToSeven(
     });
   };
   try {
-    // Failed submission leaves count at 9.
+    // Failed submission leaves count unchanged.
     await act(async () => {
-      await expect(submitBoundReportReply(mc9Id, "mc-9", "Approved mc-9")).rejects.toThrow(
-        "Transient failure",
-      );
+      await expect(
+        submitBoundReportReply(newestId, `mc-${totalStart}`, `Approved mc-${totalStart}`),
+      ).rejects.toThrow("Transient failure");
     });
     expect(
       queryByTestId(document.body, "subagent-reports-group-count-confirmation")?.textContent,
-    ).toBe("9");
+    ).toBe(String(totalStart));
 
-    // Verified success resolves mc-9 (9 -> 8), page 2 still visible with 1 item.
+    // Verified success resolves newest confirmation while keeping stream row intact.
     await act(async () => {
-      await expect(submitBoundReportReply(mc9Id, "mc-9", "Approved mc-9")).resolves.toBe(true);
+      await expect(
+        submitBoundReportReply(newestId, `mc-${totalStart}`, `Approved mc-${totalStart}`),
+      ).resolves.toBe(true);
     });
     expect(
       queryByTestId(document.body, "subagent-reports-group-count-confirmation")?.textContent,
-    ).toBe("8");
-    expect(
-      queryByTestId(document.body, "subagent-reports-pager-page-confirmations")?.textContent,
-    ).toBe("2/2");
-    expect(queryByTestId(container, "stream-probe-conf-9")).not.toBeNull();
+    ).toBe(String(totalStart - 1));
+    expect(queryByTestId(container, `stream-probe-conf-${totalStart}`)).not.toBeNull();
+    expect(queryByTestId(document.body, `subagent-report-row-${newestId}`)).toBeNull();
 
-    // Verified success resolves mc-8 (8 -> 7): clamps page 2 -> 1 and hides pager!
-    await act(async () => {
-      await expect(submitBoundReportReply(mc8Id, "mc-8", "Approved mc-8")).resolves.toBe(true);
-    });
-    expect(
-      queryByTestId(document.body, "subagent-reports-group-count-confirmation")?.textContent,
-    ).toBe("7");
+    // Resolve remaining overflow confirmations until the list fits cleanly on 1 dynamic page.
+    let nextOrdinal = totalStart - 1;
+    let remaining = totalStart - 1;
+    while (
+      queryByTestId(document.body, "subagent-reports-pager-confirmations") !== null &&
+      nextOrdinal > 1
+    ) {
+      const targetId = streamReportId(`conf-${nextOrdinal}`);
+      await act(async () => {
+        await expect(
+          submitBoundReportReply(targetId, `mc-${nextOrdinal}`, `Approved mc-${nextOrdinal}`),
+        ).resolves.toBe(true);
+      });
+      remaining -= 1;
+      expect(
+        queryByTestId(document.body, "subagent-reports-group-count-confirmation")?.textContent,
+      ).toBe(String(remaining));
+      nextOrdinal -= 1;
+    }
     expect(queryByTestId(document.body, "subagent-reports-pager-confirmations")).toBeNull();
-    expect(queryByTestId(document.body, `subagent-report-row-${mc9Id}`)).toBeNull();
+    expect(queryByTestId(document.body, `subagent-report-row-${newestId}`)).toBeNull();
+    expect(queryByTestId(document.body, `subagent-report-row-${secondNewestId}`)).toBeNull();
   } finally {
     snapshotSpy.mockRestore();
   }
-  expect(queryByTestId(document.body, `subagent-report-row-${mc8Id}`)).toBeNull();
-  expect(queryByTestId(document.body, `subagent-report-row-${mc7Id}`)).not.toBeNull();
+  expect(queryByTestId(document.body, `subagent-report-row-${survivingId}`)).not.toBeNull();
 }
 
-function makeNineConfirmations(): StreamItem[] {
-  return Array.from({ length: 9 }, (_, index) =>
+function makeConfirmations(count: number): StreamItem[] {
+  return Array.from({ length: count }, (_, index) =>
     makeReportCall({
       id: `conf-${index + 1}`,
       sourceMessageId: `mc-${index + 1}`,
       reportKind: "confirmation",
       senderId: `sub-c-${index + 1}`,
-      senderServerId: index === 8 ? "srv-remote" : SERVER_ID,
+      senderServerId: index === count - 1 ? "srv-remote" : SERVER_ID,
       senderTitle: `Worker C${index + 1}`,
       text: `Confirm task ${index + 1}`,
       createdAt: `2026-12-03T09:${String(50 - index).padStart(2, "0")}:00.000Z`,
@@ -752,10 +784,10 @@ describe("subagent-reports browser integration", () => {
     expect(container.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
   });
 
-  it("separates click, post-landing highlight, dwell read, scroll-spy, and bound reply 9->8->7 removal", async () => {
+  it("separates click, post-landing highlight, dwell read, scroll-spy, and bound reply page-boundary removal", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     seedSession({ subagentReportKinds: true });
-    const confirmations = makeNineConfirmations();
+    const confirmations = makeConfirmations(15);
     const proposals: StreamItem[] = Array.from({ length: 8 }, (_, index) =>
       makeReportCall({
         id: `prop-${index + 1}`,
@@ -810,67 +842,79 @@ describe("subagent-reports browser integration", () => {
         ?.textContent,
     ).toBe("9");
 
-    const mc9Id = streamReportId("conf-9");
-    const mc8Id = streamReportId("conf-8");
+    const mc15Id = streamReportId("conf-15");
+    const mc14Id = streamReportId("conf-14");
 
     // Clicking report body in the docked rail keeps the rail open, while BOTH
     // highlight AND confirmation warning acknowledgement wait strictly for real landing via onLanded!
-    const jumpMc9 = queryByTestId(document.body, `subagent-report-jump-${mc9Id}`)!;
-    expect(jumpMc9).not.toBeNull();
+    const jumpMc15 = queryByTestId(document.body, `subagent-report-jump-${mc15Id}`)!;
+    expect(jumpMc15).not.toBeNull();
     await act(async () => {
-      jumpMc9.click();
+      jumpMc15.click();
     });
     expect(container.querySelector('[data-testid="subagent-reports-rail"]')).not.toBeNull();
     expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
     expect(recordedJumps).toHaveLength(1);
-    expect(recordedJumps[0]?.report.id).toBe(mc9Id);
-    expect(queryByTestId(container, "stream-probe-conf-9")?.getAttribute("data-highlighted")).toBe(
+    expect(recordedJumps[0]?.report.id).toBe(mc15Id);
+    expect(queryByTestId(container, "stream-probe-conf-15")?.getAttribute("data-highlighted")).toBe(
       "false",
     );
     expect(
-      queryByTestId(document.body, `subagent-report-accent-${mc9Id}`)?.getAttribute("data-warning"),
+      queryByTestId(document.body, `subagent-report-accent-${mc15Id}`)?.getAttribute(
+        "data-warning",
+      ),
     ).toBe("true");
-    expect(queryByTestId(document.body, `subagent-report-row-${mc9Id}`)).not.toBeNull();
+    expect(queryByTestId(document.body, `subagent-report-row-${mc15Id}`)).not.toBeNull();
     expect(
-      queryByTestId(document.body, `subagent-report-accent-${mc8Id}`)?.getAttribute("data-warning"),
+      queryByTestId(document.body, `subagent-report-accent-${mc14Id}`)?.getAttribute(
+        "data-warning",
+      ),
     ).toBe("true");
 
     // Jump failure (onLanded never called) leaves highlight false AND warning active even after 2s.
     await act(async () => {
       vi.advanceTimersByTime(2000);
     });
-    expect(queryByTestId(container, "stream-probe-conf-9")?.getAttribute("data-highlighted")).toBe(
+    expect(queryByTestId(container, "stream-probe-conf-15")?.getAttribute("data-highlighted")).toBe(
       "false",
     );
     expect(
-      queryByTestId(document.body, `subagent-report-accent-${mc9Id}`)?.getAttribute("data-warning"),
+      queryByTestId(document.body, `subagent-report-accent-${mc15Id}`)?.getAttribute(
+        "data-warning",
+      ),
     ).toBe("true");
 
-    // Once real scroll landing calls onLanded(), highlight turns true AND ONLY mc-9's warning clears.
+    // Once real scroll landing calls onLanded(), highlight turns true AND ONLY mc-15's warning clears.
     await act(async () => {
       recordedJumps[0]?.onLanded();
     });
-    expect(queryByTestId(container, "stream-probe-conf-9")?.getAttribute("data-highlighted")).toBe(
+    expect(queryByTestId(container, "stream-probe-conf-15")?.getAttribute("data-highlighted")).toBe(
       "true",
     );
     expect(
-      queryByTestId(document.body, `subagent-report-accent-${mc9Id}`)?.getAttribute("data-warning"),
+      queryByTestId(document.body, `subagent-report-accent-${mc15Id}`)?.getAttribute(
+        "data-warning",
+      ),
     ).toBeNull();
     expect(
-      queryByTestId(document.body, `subagent-report-accent-${mc8Id}`)?.getAttribute("data-warning"),
+      queryByTestId(document.body, `subagent-report-accent-${mc14Id}`)?.getAttribute(
+        "data-warning",
+      ),
     ).toBe("true");
 
-    // Viewport visibility + dwelling >1500ms on mc-8 NEVER auto-clears mc-8's warning (停留不销账)!
+    // Viewport visibility + dwelling >1500ms on mc-14 NEVER auto-clears mc-14's warning (停留不销账)!
     await act(async () => {
-      recordedController?.reportVisibleReportIds([mc8Id]);
+      recordedController?.reportVisibleReportIds([mc14Id]);
     });
     await act(async () => {
       vi.advanceTimersByTime(TOPIC_VIEWPORT_AUTO_READ_MS + 500);
     });
     expect(
-      queryByTestId(document.body, `subagent-report-accent-${mc8Id}`)?.getAttribute("data-warning"),
+      queryByTestId(document.body, `subagent-report-accent-${mc14Id}`)?.getAttribute(
+        "data-warning",
+      ),
     ).toBe("true");
-    expect(queryByTestId(document.body, `subagent-report-row-${mc9Id}`)).not.toBeNull();
+    expect(queryByTestId(document.body, `subagent-report-row-${mc15Id}`)).not.toBeNull();
 
     // Manual page flip to page 2 is NOT stolen when visible report changes on the right.
     await clickTestIdElement("subagent-reports-pager-next-confirmations");
@@ -878,7 +922,7 @@ describe("subagent-reports browser integration", () => {
       queryByTestId(document.body, "subagent-reports-pager-page-confirmations")?.textContent,
     ).toBe("2/2");
     await act(async () => {
-      recordedController?.reportVisibleReportIds([mc8Id]);
+      recordedController?.reportVisibleReportIds([mc14Id]);
     });
     expect(
       queryByTestId(document.body, "subagent-reports-pager-page-confirmations")?.textContent,
@@ -886,25 +930,25 @@ describe("subagent-reports browser integration", () => {
 
     // Quick-open button invokes openSubagentFromTopic with exact sourceServerId & sourceAgentId.
     await clickTestIdElement("subagent-reports-pager-prev-confirmations");
-    const openMc9 = queryByTestId(document.body, `subagent-report-open-${mc9Id}`)!;
-    expect(openMc9).not.toBeNull();
+    const openMc15 = queryByTestId(document.body, `subagent-report-open-${mc15Id}`)!;
+    expect(openMc15).not.toBeNull();
     await act(async () => {
-      openMc9.focus();
-      openMc9.click();
+      openMc15.focus();
+      openMc15.click();
     });
     expect(openSubagentFromTopic).toHaveBeenCalledWith(
       expect.objectContaining({
         serverId: SERVER_ID,
         workspaceId: WORKSPACE_ID,
         targetServerId: "srv-remote",
-        targetAgentId: "sub-c-9",
+        targetAgentId: "sub-c-15",
         mainAgentId: MAIN_AGENT_ID,
         location: "main",
       }),
     );
 
-    // Move back to page 2, then resolve 2 confirmations via deterministically bound text replies: 9 -> 8 -> 7!
-    await verifyBoundReplyShrinkNineToSeven(confirmations, findings);
+    // Move back to page 2, then resolve overflow confirmations across the dynamic page boundary.
+    await verifyBoundReplyShrinkAcrossPageBoundary(confirmations, findings);
   });
 
   it("viewport dwell updates scroll-spy only and never clears warnings, while directory click isolates single-report acknowledgement within the same topic", async () => {
@@ -3793,5 +3837,90 @@ describe("subagent-reports browser integration", () => {
       snapshotSpy.mockRestore();
       clientSpy.mockRestore();
     }
+  });
+
+  it("exposes raw groupPages without fixed-7 clamping and gates onFocusPane + onReportLanded strictly on latest focused landing", async () => {
+    seedSession({ subagentReportKinds: true });
+    const reportA = makeReportCall({
+      id: "ctrl-conf-a",
+      sourceMessageId: "ctrl-msg-a",
+      reportKind: "confirmation",
+      senderId: "sub-1",
+      text: "Confirmation A",
+      createdAt: "2026-12-03T10:00:00.000Z",
+      lastActiveAt: "2026-12-03T10:05:00.000Z",
+    });
+    const reportB = makeReportCall({
+      id: "ctrl-conf-b",
+      sourceMessageId: "ctrl-msg-b",
+      reportKind: "confirmation",
+      senderId: "sub-1",
+      text: "Confirmation B",
+      createdAt: "2026-12-03T10:01:00.000Z",
+      lastActiveAt: "2026-12-03T10:06:00.000Z",
+    });
+    const idA = streamReportId("ctrl-conf-a");
+    const idB = streamReportId("ctrl-conf-b");
+    const onFocusPane = vi.fn();
+    const onReportLanded = vi.fn();
+    recordedJumps.length = 0;
+    recordedController = undefined;
+
+    const items = [reportA, reportB];
+    await renderHarness(
+      <SubagentReportsHarness
+        panelWidth={1280}
+        isPaneFocused={false}
+        onFocusPane={onFocusPane}
+        onReportLanded={onReportLanded}
+        items={items}
+        onJump={recordPendingJump}
+        onControllerRef={recordController}
+      />,
+    );
+
+    // 1. Controller no longer clamps/overwrites raw groupPages to fixed 7-item pages.
+    await act(async () => {
+      getRecordedController()?.setGroupPage("confirmation", 5);
+    });
+    expect(getRecordedController()?.groupPages.confirmation).toBe(5);
+    expect(useSubagentReportsStore.getState().scopes[SCOPE_KEY]?.groupPages.confirmation).toBe(5);
+
+    // 2. Clicking report A while unfocused activates pane via onFocusPane and registers jump;
+    //    clicking report B supersedes A so stale A onLanded cannot fire onReportLanded.
+    await act(async () => {
+      queryByTestId(document.body, `subagent-report-jump-${idA}`)!.click();
+    });
+    expect(onFocusPane).toHaveBeenCalledTimes(1);
+    expect(recordedJumps).toHaveLength(1);
+    expect(onReportLanded).not.toHaveBeenCalled();
+
+    // Pane gains focus after activation; rapid click B supersedes A.
+    await renderHarness(
+      <SubagentReportsHarness
+        panelWidth={1280}
+        isPaneFocused
+        onFocusPane={onFocusPane}
+        onReportLanded={onReportLanded}
+        items={items}
+        onJump={recordPendingJump}
+        onControllerRef={recordController}
+      />,
+    );
+    await act(async () => {
+      queryByTestId(document.body, `subagent-report-jump-${idB}`)!.click();
+    });
+    expect(recordedJumps).toHaveLength(2);
+    await act(async () => {
+      recordedJumps[0]?.onLanded();
+    });
+    expect(onReportLanded).not.toHaveBeenCalled();
+
+    // Only latest selection B landing fires onReportLanded.
+    await act(async () => {
+      recordedJumps[1]?.onLanded();
+    });
+    expect(onReportLanded).toHaveBeenCalledTimes(1);
+    expect(onReportLanded.mock.calls[0]?.[0]?.id).toBe(idB);
   });
 });

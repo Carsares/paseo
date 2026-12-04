@@ -701,6 +701,21 @@ describe("subagent-reports persisted resolution store", () => {
     });
     store.getState().setTabScrollOffset(scopeKey, "conclusions", 60);
 
+    // Dynamic pagination supports arbitrary positive pages without fixed-7 limits and sanitizes invalid inputs.
+    store.getState().setGroupPage(scopeKey, "finding", 6);
+    expect(store.getState().scopes[scopeKey]?.groupPages.finding).toBe(6);
+    store.getState().setGroupPage(scopeKey, "finding", Number.NaN);
+    expect(store.getState().scopes[scopeKey]?.groupPages.finding).toBe(1);
+    store.getState().setGroupPage(scopeKey, "finding", 2);
+    store.getState().setTabScrollOffset(scopeKey, "conclusions", 60);
+
+    // syncClampedPages never zeroes tabScrollOffsets (only manual setGroupPage does).
+    store.getState().syncClampedPages(scopeKey, { confirmation: 2, proposal: 1, finding: 2 });
+    expect(store.getState().scopes[scopeKey]?.tabScrollOffsets).toEqual({
+      confirmations: 140,
+      conclusions: 60,
+    });
+
     // Updating active report highlight never hijacks activeTab, groupPages, or tabScrollOffsets.
     store.getState().setActiveReportId(scopeKey, "stream:conf-1");
     expect(store.getState().scopes[scopeKey]).toMatchObject({
@@ -794,6 +809,71 @@ describe("subagent-reports persisted resolution store", () => {
       drawerOpen: false,
     });
 
+    await store.getState().waitForPersistence();
+    expect(storage.writeCount).toBe(0);
+  });
+
+  it("isolates per-surface (rail vs drawer) and per-tab page anchors by scope, resets them on sort change, and never writes them to durable storage", async () => {
+    const storage = new MemoryStateStorage();
+    const store = createSubagentReportsStore(storage);
+    await store.getState().waitForPersistence();
+    const scopeA = buildSubagentReportScopeKey({
+      serverId: "srv-1",
+      workspaceId: "ws-anchors",
+      mainAgentId: "main-a",
+    });
+    const scopeB = buildSubagentReportScopeKey({
+      serverId: "srv-1",
+      workspaceId: "ws-anchors",
+      mainAgentId: "main-b",
+    });
+
+    store.getState().setSurfaceTabPageAnchor(scopeA, "drawer", "confirmations", {
+      page: 3,
+      anchorReportId: "stream:report-16",
+      anchorIndex: 16,
+    });
+    store.getState().setSurfaceTabPageAnchor(scopeA, "drawer", "conclusions", {
+      page: 2,
+      anchorReportId: "stream:report-9",
+      anchorIndex: 8,
+    });
+    store.getState().setSurfaceTabPageAnchor(scopeA, "rail", "confirmations", {
+      page: 2,
+      anchorReportId: "stream:report-11",
+      anchorIndex: 11,
+    });
+    store.getState().setSurfaceTabPageAnchor(scopeB, "drawer", "confirmations", {
+      page: 4,
+      anchorReportId: "stream:other-20",
+      anchorIndex: 20,
+    });
+
+    // Rail and drawer anchors for scopeA stay completely isolated; scopeB stays isolated.
+    expect(store.getState().scopes[scopeA]?.tabPageAnchorsBySurface.drawer).toEqual({
+      confirmations: { page: 3, anchorReportId: "stream:report-16", anchorIndex: 16 },
+      conclusions: { page: 2, anchorReportId: "stream:report-9", anchorIndex: 8 },
+    });
+    expect(store.getState().scopes[scopeA]?.tabPageAnchorsBySurface.rail).toEqual({
+      confirmations: { page: 2, anchorReportId: "stream:report-11", anchorIndex: 11 },
+    });
+    expect(store.getState().scopes[scopeB]?.tabPageAnchorsBySurface.drawer).toEqual({
+      confirmations: { page: 4, anchorReportId: "stream:other-20", anchorIndex: 20 },
+    });
+
+    // Changing sort mode clears surface anchors for that scope without touching scopeB.
+    store.getState().setSortBy(scopeA, "created");
+    expect(store.getState().scopes[scopeA]?.tabPageAnchorsBySurface).toEqual({
+      rail: {},
+      drawer: {},
+    });
+    expect(store.getState().scopes[scopeB]?.tabPageAnchorsBySurface.drawer.confirmations).toEqual({
+      page: 4,
+      anchorReportId: "stream:other-20",
+      anchorIndex: 20,
+    });
+
+    // Pure in-memory UI navigation state never writes to AsyncStorage.
     await store.getState().waitForPersistence();
     expect(storage.writeCount).toBe(0);
   });

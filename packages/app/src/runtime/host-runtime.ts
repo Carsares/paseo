@@ -3260,19 +3260,18 @@ export class HostRuntimeStore {
       ? this.captureWholeTurnTimelineRequest(serverId)
       : undefined;
     const page = await directory.fetchTimeline(agentId, request);
-    if (
-      owner &&
-      useSessionStore.getState().sessions[serverId]?.viewedTimelineSync === owner &&
-      (!options || options.canApply(page))
-    ) {
-      owner.flushStreamAgent(agentId);
-      owner.applyTimelineResponse(
-        options?.forceTailReplacement && page.direction === "tail"
-          ? { ...page, reset: true }
-          : page,
-        confirmWholeTurnRequest?.(),
-      );
+    if (!owner || useSessionStore.getState().sessions[serverId]?.viewedTimelineSync !== owner) {
+      return page;
     }
+    // Queued live events can change the epoch or notify subscribers that replace the owner.
+    owner.flushStreamAgent(agentId);
+    if (useSessionStore.getState().sessions[serverId]?.viewedTimelineSync !== owner) return page;
+    if (options && !options.canApply(page)) return page;
+
+    owner.applyTimelineResponse(
+      options?.forceTailReplacement && page.direction === "tail" ? { ...page, reset: true } : page,
+      confirmWholeTurnRequest?.(),
+    );
     return page;
   }
 

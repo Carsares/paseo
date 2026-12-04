@@ -12,9 +12,9 @@ import { DEFAULT_CONTENT_MAX_WIDTH } from "@/styles/theme";
 import type { StreamItem, ToolCallItem, UserMessageItem } from "@/types/stream";
 import {
   SUBAGENT_REPORT_MIN_DOCK_AVAILABLE_WIDTH,
-  SUBAGENT_REPORT_PAGE_SIZE,
   SUBAGENT_REPORT_RAIL_MAX_WIDTH,
   SUBAGENT_REPORT_RAIL_MIN_WIDTH,
+  areDynamicReportPageCapacitiesEqual,
   buildCanonicalSubagentReportId,
   buildDirectoryTabsFromGroups,
   buildSortedReportGroups,
@@ -29,16 +29,20 @@ import {
   normalizeReportSourceMessageId,
   planUnloadedTimelineSubagentReportJump,
   projectSubagentReports,
+  resolveAnchoredDynamicReportPage,
   resolveBoundReplyReportId,
   resolveBoundReplyReportIdFromParts,
   resolveCanonicalSubagentReportIdForStreamItem,
   resolveDefaultDirectoryTab,
+  resolveDynamicReportPageCapacity,
   resolveSubagentReportContentGutters,
+  resolveSubagentReportDrawerStageGeometry,
   resolveSubagentReportRailEnd,
   resolveSubagentReportRailInset,
   resolveSubagentReportRailLeft,
   resolveSubagentReportRailWidth,
   resolveVisibleReportIds,
+  sliceDynamicReportPage,
   sliceReportGroupPage,
 } from "./model";
 import { buildSubagentReportScopeKey, useSubagentReportsStore } from "./store";
@@ -926,12 +930,12 @@ describe("subagent-reports model", () => {
     const byCreated = buildSortedReportGroups(projected9, "created");
     expect(byCreated[0]!.items[0]!.streamItemId).toBe("c-1");
 
-    const page1 = sliceReportGroupPage(byLastActive[0]!.items, 1);
-    expect(page1.items).toHaveLength(SUBAGENT_REPORT_PAGE_SIZE);
+    const page1 = sliceReportGroupPage(byLastActive[0]!.items, 1, 7);
+    expect(page1.items).toHaveLength(7);
     expect(page1.showPager).toBe(true);
     expect(page1.totalPages).toBe(2);
 
-    const page2 = sliceReportGroupPage(byLastActive[0]!.items, 2);
+    const page2 = sliceReportGroupPage(byLastActive[0]!.items, 2, 7);
     expect(page2.items).toHaveLength(2);
     expect(page2.page).toBe(2);
 
@@ -942,8 +946,8 @@ describe("subagent-reports model", () => {
     });
     const groups8 = buildSortedReportGroups(projected8, "lastActive");
     expect(groups8[0]!.items).toHaveLength(8);
-    expect(clampReportGroupPages(groups8, { confirmation: 2 }).confirmation).toBe(2);
-    expect(sliceReportGroupPage(groups8[0]!.items, 2).showPager).toBe(true);
+    expect(clampReportGroupPages(groups8, { confirmation: 2 }, 7).confirmation).toBe(2);
+    expect(sliceReportGroupPage(groups8[0]!.items, 2, 7).showPager).toBe(true);
 
     const projected7 = projectSubagentReports({
       serverId: "srv-1",
@@ -952,8 +956,8 @@ describe("subagent-reports model", () => {
     });
     const groups7 = buildSortedReportGroups(projected7, "lastActive");
     expect(groups7[0]!.items).toHaveLength(7);
-    expect(clampReportGroupPages(groups7, { confirmation: 2 }).confirmation).toBe(1);
-    expect(sliceReportGroupPage(groups7[0]!.items, 2).showPager).toBe(false);
+    expect(clampReportGroupPages(groups7, { confirmation: 2 }, 7).confirmation).toBe(1);
+    expect(sliceReportGroupPage(groups7[0]!.items, 2, 7).showPager).toBe(false);
 
     const scopeKey = buildSubagentReportScopeKey({
       serverId: "srv-1",
@@ -1450,7 +1454,7 @@ describe("subagent-reports model", () => {
     expect(resolveDefaultDirectoryTab(conclusionsOnlyTabs, null)).toBe("conclusions");
     expect(resolveDefaultDirectoryTab(conclusionsOnlyTabs, "confirmations")).toBe("confirmations");
 
-    // Combined conclusions pagination clamping allows page 2 when 5 proposals + 5 findings = 10 items.
+    // Combined conclusions pagination clamping allows page 2 when 5 proposals + 5 findings = 10 items at pageSize=7.
     const tenConclusionItems = Array.from({ length: 10 }, (_, index) =>
       makeAgentReportToolCall({
         id: `conc-${index + 1}`,
@@ -1466,18 +1470,282 @@ describe("subagent-reports model", () => {
       "lastActive",
     );
     expect(
-      clampDirectoryGroupPages(tenConclusionGroups, { confirmation: 3, proposal: 2, finding: 2 }),
+      clampDirectoryGroupPages(
+        tenConclusionGroups,
+        { confirmation: 3, proposal: 2, finding: 2 },
+        7,
+      ),
     ).toEqual({
       confirmation: 1,
       proposal: 1,
       finding: 2,
     });
     expect(
-      clampDirectoryGroupPages(tenConclusionGroups, { confirmation: 1, proposal: 1, finding: 5 }),
+      clampDirectoryGroupPages(
+        tenConclusionGroups,
+        { confirmation: 1, proposal: 1, finding: 5 },
+        7,
+      ),
     ).toEqual({
       confirmation: 1,
       proposal: 1,
       finding: 2,
     });
+    // Legacy 2-arg call (before controller removes clamping) does not impose a fixed-7 cap.
+    expect(
+      clampDirectoryGroupPages(tenConclusionGroups, { confirmation: 1, proposal: 1, finding: 5 }),
+    ).toEqual({
+      confirmation: 1,
+      proposal: 1,
+      finding: 5,
+    });
+  });
+
+  it("computes dynamic full-page capacity from viewport metrics, hides pager when all items fit, preserves 2-arg locateReportInGroups membership, and re-anchors pages on resize", () => {
+    // Desktop pointer metrics: P=16 (8+8), G=2, R=44, F=24 (4px paddingTop + 20px pointer button).
+    const desktopBase = { verticalPadding: 16, rowGap: 2, rowHeight: 44, pagerHeight: 24 };
+    expect(resolveDynamicReportPageCapacity({ ...desktopBase, availableHeight: 379 })).toEqual({
+      maxItemsWithoutPager: 7,
+      pageSizeWithPager: 7,
+    });
+    expect(resolveDynamicReportPageCapacity({ ...desktopBase, availableHeight: 659 })).toEqual({
+      maxItemsWithoutPager: 14,
+      pageSizeWithPager: 13,
+    });
+    expect(resolveDynamicReportPageCapacity({ ...desktopBase, availableHeight: 909 })).toEqual({
+      maxItemsWithoutPager: 19,
+      pageSizeWithPager: 18,
+    });
+
+    // Exact tight boundaries: 3 rows without pager = 16 + 3*44 + 2*2 = 152; 3 rows + pager = 16 + 3*(44+2) + 24 = 178.
+    expect(resolveDynamicReportPageCapacity({ ...desktopBase, availableHeight: 152 })).toEqual({
+      maxItemsWithoutPager: 3,
+      pageSizeWithPager: 2,
+    });
+    expect(resolveDynamicReportPageCapacity({ ...desktopBase, availableHeight: 151 })).toEqual({
+      maxItemsWithoutPager: 2,
+      pageSizeWithPager: 2,
+    });
+    expect(resolveDynamicReportPageCapacity({ ...desktopBase, availableHeight: 178 })).toEqual({
+      maxItemsWithoutPager: 3,
+      pageSizeWithPager: 3,
+    });
+    expect(resolveDynamicReportPageCapacity({ ...desktopBase, availableHeight: 177 })).toEqual({
+      maxItemsWithoutPager: 3,
+      pageSizeWithPager: 2,
+    });
+
+    // Sub-pixel rounding floors safely and capacity equality ignores same-capacity pixel jitter.
+    const cap659 = resolveDynamicReportPageCapacity({ ...desktopBase, availableHeight: 659.9 });
+    const cap650 = resolveDynamicReportPageCapacity({ ...desktopBase, availableHeight: 650 });
+    expect(cap659).toEqual({ maxItemsWithoutPager: 14, pageSizeWithPager: 13 });
+    expect(
+      areDynamicReportPageCapacitiesEqual(cap659, {
+        maxItemsWithoutPager: 14,
+        pageSizeWithPager: 13,
+      }),
+    ).toBe(true);
+    expect(areDynamicReportPageCapacitiesEqual(cap659, cap650)).toBe(false);
+
+    // Compact touch metrics: F=48 (4px paddingTop + 44px touch button).
+    const compactBase = { verticalPadding: 16, rowGap: 2, rowHeight: 44, pagerHeight: 48 };
+    expect(resolveDynamicReportPageCapacity({ ...compactBase, availableHeight: 395 })).toEqual({
+      maxItemsWithoutPager: 8,
+      pageSizeWithPager: 7,
+    });
+    expect(resolveDynamicReportPageCapacity({ ...compactBase, availableHeight: 500 })).toEqual({
+      maxItemsWithoutPager: 10,
+      pageSizeWithPager: 9,
+    });
+
+    // Tiny viewport clamps pageSizeWithPager to 1; single item never shows a pager.
+    const tinyCap = resolveDynamicReportPageCapacity({ ...desktopBase, availableHeight: 40 });
+    expect(tinyCap).toEqual({ maxItemsWithoutPager: 0, pageSizeWithPager: 1 });
+
+    const twentyItems = Array.from({ length: 20 }, (_, index) =>
+      makeAgentReportToolCall({
+        id: `dyn-${index + 1}`,
+        callId: `paseo-agent-message:dyn-${index + 1}`,
+        reportKind: "finding",
+        senderId: `sub-dyn-${index + 1}`,
+        text: `Dynamic finding ${index + 1}`,
+        timestampIso: `2026-12-03T10:${String(index).padStart(2, "0")}:00.000Z`,
+      }),
+    );
+    const twentyReports = buildSortedReportGroups(
+      projectSubagentReports({ serverId: "srv-1", items: twentyItems }),
+      "lastActive",
+    )[0]!.items;
+
+    // 1 item on tiny viewport -> no pager.
+    const singleSlice = sliceDynamicReportPage(twentyReports.slice(0, 1), 3, tinyCap);
+    expect(singleSlice).toMatchObject({ page: 1, totalPages: 1, showPager: false });
+    expect(singleSlice.items).toHaveLength(1);
+
+    // 14 items at H=659 (maxWithoutPager=14, pageSizeWithPager=13) -> fits WITHOUT pager!
+    const fourteenSlice = sliceDynamicReportPage(twentyReports.slice(0, 14), 2, cap659);
+    expect(fourteenSlice).toMatchObject({
+      page: 1,
+      totalPages: 1,
+      startIndex: 0,
+      endIndex: 14,
+      total: 14,
+      showPager: false,
+    });
+
+    // 15 items at H=659 -> shows pager with 13 on page 1, 2 on page 2.
+    const fifteenP1 = sliceDynamicReportPage(twentyReports.slice(0, 15), 1, cap659);
+    expect(fifteenP1).toMatchObject({
+      page: 1,
+      totalPages: 2,
+      startIndex: 0,
+      endIndex: 13,
+      showPager: true,
+    });
+    const fifteenP2 = sliceDynamicReportPage(twentyReports.slice(0, 15), 2, cap659);
+    expect(fifteenP2).toMatchObject({
+      page: 2,
+      totalPages: 2,
+      startIndex: 13,
+      endIndex: 15,
+      showPager: true,
+    });
+
+    // Anchored resize: old page top item stays on the new page across shrink/grow; missing item falls back to old index.
+    const anchorItem = twentyReports[12]!; // 13th item (0-based index 12)
+    expect(
+      resolveAnchoredDynamicReportPage({
+        items: twentyReports,
+        anchorReportId: anchorItem.id,
+        anchorIndex: 12,
+        capacity: { maxItemsWithoutPager: 10, pageSizeWithPager: 9 },
+      }),
+    ).toBe(2); // floor(12 / 9) + 1 = 2
+    expect(
+      resolveAnchoredDynamicReportPage({
+        items: twentyReports,
+        anchorReportId: anchorItem.id,
+        anchorIndex: 12,
+        capacity: { maxItemsWithoutPager: 6, pageSizeWithPager: 5 },
+      }),
+    ).toBe(3); // floor(12 / 5) + 1 = 3
+    // Missing anchor falls back to original order index and clamps atomically.
+    expect(
+      resolveAnchoredDynamicReportPage({
+        items: twentyReports.slice(0, 11),
+        anchorReportId: "stream:deleted-report",
+        anchorIndex: 15,
+        capacity: { maxItemsWithoutPager: 6, pageSizeWithPager: 5 },
+      }),
+    ).toBe(3); // clamped index 10 -> floor(10 / 5) + 1 = 3 (totalPages = 3)
+    // Fits without pager collapses to page 1.
+    expect(
+      resolveAnchoredDynamicReportPage({
+        items: twentyReports.slice(0, 14),
+        anchorReportId: anchorItem.id,
+        anchorIndex: 12,
+        capacity: cap659,
+      }),
+    ).toBe(1);
+
+    // locateReportInGroups: 2-arg membership compat (no fixed-7 math) & 3-arg explicit pageSize.
+    const twentyGroups = buildSortedReportGroups(
+      projectSubagentReports({ serverId: "srv-1", items: twentyItems }),
+      "lastActive",
+    );
+    expect(locateReportInGroups(twentyGroups, twentyReports[18]!.id)).toEqual({
+      kind: "finding",
+      page: 1,
+      totalPages: 1,
+      index: 18,
+    });
+    expect(locateReportInGroups(twentyGroups, twentyReports[18]!.id, 5)).toEqual({
+      kind: "finding",
+      page: 4,
+      totalPages: 4,
+      index: 18,
+    });
+    expect(locateReportInGroups(twentyGroups, "stream:missing")).toBeNull();
+  });
+
+  it("resolves web and native drawer stage geometry above the task bar across portrait, tablet, rotation, ultra-short, and no-task-bar viewports", () => {
+    // Web 820x800 right drawer: hostBottom 668 - clearance 52 = 616 -> bottomInset 184.
+    expect(
+      resolveSubagentReportDrawerStageGeometry({
+        overlayTop: 0,
+        overlayBottom: 800,
+        hostBottom: 668,
+        bottomClearance: 52,
+        compact: false,
+      }),
+    ).toEqual({ topInset: 0, bottomInset: 184, compactPanelHeight: null });
+
+    // Web 390x800 phone bottom drawer: hostBottom 664 - clearance 48 = 616 -> height round(616 * 0.85) = 524.
+    expect(
+      resolveSubagentReportDrawerStageGeometry({
+        overlayTop: 0,
+        overlayBottom: 800,
+        hostBottom: 664,
+        bottomClearance: 48,
+        compact: true,
+      }),
+    ).toEqual({ topInset: 0, bottomInset: 184, compactPanelHeight: 524 });
+
+    // Native iPhone (393x852, notch top 59, hostBottom 653, clearance 48 -> safeBottomY 605):
+    // topInset 59, bottomInset 247, availableHeight 546 -> compactPanelHeight round(546 * 0.85) = 464.
+    expect(
+      resolveSubagentReportDrawerStageGeometry({
+        overlayTop: 59,
+        overlayBottom: 852,
+        hostBottom: 653,
+        bottomClearance: 48,
+        compact: true,
+      }),
+    ).toEqual({ topInset: 59, bottomInset: 247, compactPanelHeight: 464 });
+
+    // Native tablet (820x1180, status bar 24, hostBottom 1048, clearance 52): right drawer below status bar & above task bar.
+    expect(
+      resolveSubagentReportDrawerStageGeometry({
+        overlayTop: 24,
+        overlayBottom: 1180,
+        hostBottom: 1048,
+        bottomClearance: 52,
+        compact: false,
+      }),
+    ).toEqual({ topInset: 24, bottomInset: 184, compactPanelHeight: null });
+
+    // Native landscape rotation (852x393, hostBottom 260, clearance 48): uses full 212px above task bar with zero overlap.
+    expect(
+      resolveSubagentReportDrawerStageGeometry({
+        overlayTop: 0,
+        overlayBottom: 393,
+        hostBottom: 260,
+        bottomClearance: 48,
+        compact: true,
+      }),
+    ).toEqual({ topInset: 0, bottomInset: 181, compactPanelHeight: 212 });
+
+    // Ultra-short viewport (390x240, hostBottom 120, clearance 48 -> safeBottomY 72):
+    // never sacrifices task-bar zero overlap for a 120px floor.
+    expect(
+      resolveSubagentReportDrawerStageGeometry({
+        overlayTop: 0,
+        overlayBottom: 240,
+        hostBottom: 120,
+        bottomClearance: 48,
+        compact: true,
+      }),
+    ).toEqual({ topInset: 0, bottomInset: 168, compactPanelHeight: 72 });
+
+    // No composer / no task bar (full-height host, clearance 0): falls back to bottomInset 0.
+    expect(
+      resolveSubagentReportDrawerStageGeometry({
+        overlayTop: 59,
+        overlayBottom: 852,
+        hostBottom: 852,
+        bottomClearance: 0,
+        compact: true,
+      }),
+    ).toEqual({ topInset: 59, bottomInset: 0, compactPanelHeight: null });
   });
 });
