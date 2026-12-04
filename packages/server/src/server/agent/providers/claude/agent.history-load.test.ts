@@ -1,4 +1,5 @@
 import { measureMainThreadWork } from "../../../../test-utils/main-thread-work.js";
+import { randomUUID } from "node:crypto";
 import fs, { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
@@ -8,11 +9,14 @@ import pino from "pino";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestPaseoDaemon } from "../../../test-utils/paseo-daemon.js";
+import { DaemonClient } from "../../../test-utils/daemon-client.js";
 import type { ClaudeRewindSdk } from "./rewind.js";
 import { ClaudeAgentClient } from "./agent.js";
 import { claudeProjectDirSync } from "./project-dir.js";
 import { withClaudeReplayHistory } from "./transcript-history.js";
 import type { AgentSession, AgentStreamEvent } from "../../agent-sdk-types.js";
+import { formatAgentMessage } from "../../agent-messages/envelope.js";
+import { MAIN_CONTROL_PROMPT_HEADER, mainControlPromptEnd } from "../../hierarchy-policy.js";
 import type { ClaudeQueryFactory } from "./query.js";
 import { collectSessionTurnEvents } from "../test-utils/session-stream-adapter.js";
 
@@ -52,7 +56,13 @@ describe("ClaudeAgentSession persisted history load", () => {
       resolveVersion: async () => "2.1.220",
       rewindSdk,
     });
-    return client.resumeSession({ provider: "claude", sessionId: SESSION_ID }, { cwd });
+    return client.resumeSession(
+      { provider: "claude", sessionId: SESSION_ID },
+      { cwd },
+      {
+        agentId: "main-control",
+      },
+    );
   }
 
   function replyFactory(text: string, messageId = "live-reply"): ClaudeQueryFactory {
@@ -97,6 +107,180 @@ describe("ClaudeAgentSession persisted history load", () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  test.each(["completed", "unfinished", "failed", "broken link", "invalid tail"] as const)(
+    "replays a first report after dynamic Main Control instructions (%s)",
+    async (outcome) => {
+      const report = formatAgentMessage({
+        id: "first-report",
+        source: { kind: "agent-message", agentId: "child", reportStatus: "completed" },
+        text: "Work delivered",
+      });
+      const text = `${MAIN_CONTROL_PROMPT_HEADER}\nFirst-turn guidance${mainControlPromptEnd("main-control")}\n\n${report}`;
+      const transcriptRecords = [
+        { type: "user", uuid: "prompt", sessionId: SESSION_ID, message: { content: text } },
+        {
+          type: "assistant",
+          uuid: "answer",
+          parentUuid: outcome === "broken link" ? "other-prompt" : "prompt",
+          sessionId: SESSION_ID,
+          isApiErrorMessage: outcome === "failed",
+          message: {
+            content: "Main Control's answer",
+            stop_reason: outcome === "unfinished" ? "tool_use" : "end_turn",
+          },
+        },
+      ];
+      const transcript = transcriptPath();
+      mkdirSync(path.dirname(transcript), { recursive: true });
+      const lines = transcriptRecords.map((entry) => JSON.stringify(entry));
+      if (outcome === "invalid tail") lines.push('{"type":"user"');
+      writeFileSync(transcript, lines.join("\n"));
+
+      const session = await resume();
+      try {
+        const events = await Array.fromAsync(session.streamHistory());
+        const completed = events.filter((event) => event.type === "turn_completed");
+        if (outcome === "completed") {
+          const turnId = `claude-history:${SESSION_ID}:prompt`;
+          expect(events).toMatchObject([
+            { type: "timeline", turnId, item: { type: "user_message" } },
+            { type: "timeline", turnId, item: { type: "assistant_message", messageId: "answer" } },
+            { type: "turn_completed", turnId },
+          ]);
+        } else {
+          expect(completed).toEqual([]);
+        }
+      } finally {
+        await session.close();
+      }
+    },
+  );
+
+  test("locates the first completed report reply before a restored subagent notification", async () => {
+    const reportId = "first-report";
+    const agentId = randomUUID();
+    const toolUseId = "toolu_background";
+    const subagentId = "background-agent";
+    const body = "Main Control's completed reply";
+    const report = formatAgentMessage({
+      id: reportId,
+      source: { kind: "agent-message", agentId: "child", reportStatus: "completed" },
+      text: "Work delivered",
+    });
+    const text = `${MAIN_CONTROL_PROMPT_HEADER}\nFirst-turn guidance${mainControlPromptEnd(agentId)}\n\n${report}`;
+    const transcript = [
+      { type: "user", uuid: "prompt", sessionId: SESSION_ID, message: { content: text } },
+      {
+        type: "assistant",
+        uuid: "launch",
+        parentUuid: "prompt",
+        sessionId: SESSION_ID,
+        message: {
+          stop_reason: "tool_use",
+          content: [{ type: "tool_use", id: toolUseId, name: "Agent", input: {} }],
+        },
+      },
+      {
+        type: "user",
+        uuid: "launched",
+        parentUuid: "launch",
+        sessionId: SESSION_ID,
+        message: {
+          content: [
+            { type: "tool_result", tool_use_id: toolUseId, content: `agentId: ${subagentId}` },
+          ],
+        },
+        toolUseResult: { status: "async_launched", agentId: subagentId },
+      },
+      {
+        type: "assistant",
+        uuid: "answer",
+        parentUuid: "launched",
+        sessionId: SESSION_ID,
+        message: { content: body, stop_reason: "end_turn" },
+      },
+      {
+        type: "user",
+        uuid: "notification",
+        parentUuid: "answer",
+        sessionId: SESSION_ID,
+        origin: { kind: "task-notification" },
+        message: {
+          role: "user",
+          content: `<task-notification><task-id>${subagentId}</task-id><tool-use-id>${toolUseId}</tool-use-id><status>completed</status><summary>Background work completed</summary></task-notification>`,
+        },
+      },
+    ];
+    const subagents = path.join(path.dirname(transcriptPath()), SESSION_ID, "subagents");
+    mkdirSync(subagents, { recursive: true });
+    writeFileSync(transcriptPath(), transcript.map((row) => JSON.stringify(row)).join("\n"));
+    writeFileSync(
+      path.join(subagents, `agent-${subagentId}.meta.json`),
+      JSON.stringify({ toolUseId }),
+    );
+    writeFileSync(
+      path.join(subagents, `agent-${subagentId}.jsonl`),
+      JSON.stringify({
+        type: "assistant",
+        isSidechain: true,
+        agentId: subagentId,
+        sessionId: SESSION_ID,
+        message: { content: "Finished background work", stop_reason: "end_turn" },
+      }),
+    );
+
+    const daemon = await createTestPaseoDaemon({
+      agentClients: {
+        claude: new ClaudeAgentClient({
+          logger: pino({ level: "silent" }),
+          queryFactory: () => {
+            throw new Error("Report replay must not start a query");
+          },
+          resolveBinary: async () => process.execPath,
+          resolveVersion: async () => "2.1.220",
+        }),
+      },
+    });
+    const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+    try {
+      const { agentStorage, agentManager } = daemon.daemon;
+      const now = new Date().toISOString();
+      await agentStorage.upsert({
+        id: agentId,
+        provider: "claude",
+        cwd,
+        createdAt: now,
+        updatedAt: now,
+        labels: {},
+        metadata: {},
+        lastStatus: "closed",
+        persistence: { provider: "claude", sessionId: SESSION_ID },
+      });
+      await client.connect();
+      const result = await client.locateAgentTimeline({ agentId, reportId });
+      const rows = agentManager.fetchTimeline(agentId, { limit: 0 }).rows;
+      expect(agentManager.listProviderSubagents(agentId)).toMatchObject([
+        { id: toolUseId, status: "completed" },
+      ]);
+      expect(
+        rows.some(({ item }) => item.type === "tool_call" && item.name === "task_notification"),
+      ).toBe(false);
+      const reply = rows.at(-1);
+      expect(reply?.item).toMatchObject({
+        type: "assistant_message",
+        messageId: "answer",
+        text: body,
+      });
+      expect(result).toMatchObject({
+        error: null,
+        anchor: { kind: "assistant_reply", messageId: "answer", seq: reply?.seqEnd },
+      });
+    } finally {
+      await client.close();
+      await daemon.close();
+    }
   });
 
   test("resumes many records within a chunk-sized event-loop turn budget", async () => {

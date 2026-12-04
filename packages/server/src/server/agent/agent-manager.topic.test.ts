@@ -58,6 +58,8 @@ import {
 } from "./agent-sdk-types.js";
 import { AgentStorage } from "./agent-storage.js";
 import {
+  MAIN_CONTROL_PROMPT_HEADER,
+  mainControlPromptEnd,
   TASK_ID_LABEL,
   TOPIC_ROOT_MESSAGE_ID_LABEL,
   TopicMainArchiveError,
@@ -4936,6 +4938,226 @@ test("a legacy automatic finish alone still cannot wake stale autopilot settings
     { reason: "interrupted" },
   ]);
 });
+
+test.each([
+  ["legacy", true],
+  ["legacy with task notification", true, true],
+  ["scoped", true],
+  ["scoped before session ID", true],
+  ["unfinished", false, true],
+  ["different turn", false],
+  ["missing report stamp", false],
+  ["missing reply stamp", false],
+  ["unstamped final reply", false],
+] as const)(
+  "locates a Claude report reply after rebuilding the timeline (%s)",
+  async (scenario, shouldLocate, taskNotification) => {
+    const root = await mkdtemp(join(tmpdir(), "paseo-claude-report-replay-"));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const staticDir = join(root, "project");
+    await mkdir(staticDir);
+    const options = { paseoHomeRoot: root, staticDir, cleanup: false };
+    const scoped = !scenario.startsWith("legacy");
+    const attribution = scoped ? { taskId: "task-a", rootMessageId: "root-a" } : {};
+    const report = (id: string) =>
+      formatAgentMessage({
+        id,
+        source: {
+          kind: "agent-message",
+          agentId: "specialist",
+          reportStatus: "completed",
+          ...attribution,
+        },
+        text: "Work delivered",
+      });
+    const body = "Ready";
+    const live = createTestAgentClient("claude", { assistantText: () => body });
+    const create = live.createSession.bind(live);
+    let replyId = "live-reply";
+    vi.spyOn(live, "createSession").mockImplementation(async (...args) => {
+      const session = await create(...args);
+      const describe = session.describePersistence.bind(session);
+      let sessionKnown = scenario !== "scoped before session ID";
+      session.describePersistence = () => (sessionKnown ? describe() : null);
+      const subscribe = session.subscribe.bind(session);
+      session.subscribe = (callback) =>
+        subscribe((event) => {
+          if (event.type === "thread_started") sessionKnown = true;
+          if (event.type === "timeline" && event.item.type === "assistant_message") {
+            callback({ ...event, item: { ...event.item, messageId: replyId } });
+          } else {
+            callback(event);
+          }
+        });
+      return session;
+    });
+    const first = await createTestPaseoDaemon({ ...options, agentClients: { claude: live } });
+    const firstClient = new DaemonClient({ url: `ws://127.0.0.1:${first.port}/ws` });
+    let agentId: string;
+    let sessionId: string;
+    let turnId: string;
+    const reportId = scenario === "missing report stamp" ? "unstamped-report" : "delivered-report";
+    try {
+      await firstClient.connect();
+      const { workspace, mainAgent } = await firstClient.createWorkspace({
+        source: { kind: "directory", path: staticDir },
+        title: "Report replay",
+        ...(scoped ? { topic: { hideFromModel: true } } : {}),
+        mainAgent: { config: { provider: "claude", cwd: staticDir } },
+      });
+      if (!workspace || !mainAgent) throw new Error("Missing Main Control");
+      expect(Boolean(workspace.topic)).toBe(scoped);
+      agentId = mainAgent.id;
+      const manager = first.daemon.agentManager;
+      const deliver = async (id: string) => {
+        for await (const _event of manager.streamAgent(agentId, report(id), {
+          clientMessageId: id,
+        })) {
+          // Wait for the submitted report, reply and completion to be committed.
+        }
+      };
+      await deliver("delivered-report");
+      const reply = manager
+        .fetchTimeline(agentId, { limit: 0 })
+        .rows.find(({ item }) => item.type === "assistant_message" && item.messageId === replyId);
+      const persistence = manager.getAgent(agentId)?.persistence;
+      if (!reply?.turnId || !persistence) throw new Error("Missing live turn");
+      expect(reply).toMatchObject({ completedReply: true, ...attribution });
+      turnId = reply.turnId;
+      sessionId = persistence.sessionId;
+      if (scenario === "different turn") {
+        replyId = "other-turn-reply";
+        await deliver("other-report");
+      }
+      await manager.flush();
+      await manager.deleteCommittedTimeline(agentId);
+    } finally {
+      await firstClient.close();
+      await first.close();
+    }
+
+    const configDir = join(root, "claude-config");
+    const dir = claudeProjectDirSync(staticDir, { configDir });
+    await mkdir(dir, { recursive: true });
+    const text = `${MAIN_CONTROL_PROMPT_HEADER}\nFirst-turn guidance${mainControlPromptEnd(agentId)}\n\n${report(reportId)}`;
+    const priorReply =
+      scenario === "unstamped final reply"
+        ? [
+            {
+              type: "assistant",
+              uuid: "partial-reply",
+              parentUuid: "report-prompt",
+              sessionId,
+              message: {
+                id: replyId,
+                stop_reason: "tool_use",
+                content: [{ type: "text", text: "Working" }],
+              },
+            },
+          ]
+        : [];
+    const missingFinalStamp = scenario === "missing reply stamp" || priorReply.length > 0;
+    const transcript = [
+      { type: "user", uuid: "report-prompt", sessionId, message: { content: text } },
+      ...priorReply,
+      {
+        type: "assistant",
+        uuid: "transcript-reply",
+        parentUuid: priorReply[0]?.uuid ?? "report-prompt",
+        sessionId,
+        message: {
+          id: missingFinalStamp ? "unstamped-reply" : replyId,
+          stop_reason: scenario === "unfinished" ? "tool_use" : "end_turn",
+          content: [{ type: "text", text: body }],
+        },
+      },
+      ...(taskNotification
+        ? [
+            {
+              type: "user",
+              uuid: "notification-delivery",
+              parentUuid: "transcript-reply",
+              sessionId,
+              origin: { kind: "task-notification" },
+              message: {
+                role: "user",
+                content:
+                  "<task-notification>\n<task-id>bg-1</task-id>\n<status>completed</status>\n<summary>Background command completed</summary>\n</task-notification>",
+              },
+            },
+          ]
+        : []),
+    ];
+    await writeFile(
+      join(dir, `${sessionId}.jsonl`),
+      transcript.map((row) => JSON.stringify(row)).join("\n"),
+    );
+    const queryFactory = vi.fn<ClaudeQueryFactory>(() => {
+      throw new Error("Report history should not start a query");
+    });
+    const cold = new ClaudeAgentClient({
+      logger: createTestLogger(),
+      queryFactory,
+      resolveBinary: async () => process.execPath,
+      resolveVersion: async () => "2.1.220",
+    });
+    const resume = cold.resumeSession.bind(cold);
+    vi.spyOn(cold, "resumeSession").mockImplementation((handle, config, context, resumeOptions) =>
+      resume(
+        handle,
+        config,
+        { ...context, env: { ...context?.env, CLAUDE_CONFIG_DIR: configDir } },
+        resumeOptions,
+      ),
+    );
+    const restarted = await createTestPaseoDaemon({ ...options, agentClients: { claude: cold } });
+    const client = new DaemonClient({ url: `ws://127.0.0.1:${restarted.port}/ws` });
+    try {
+      await client.connect();
+      const result = await client.locateAgentTimeline({
+        agentId,
+        reportId,
+        rootMessageId: attribution.rootMessageId,
+      });
+      const rows = restarted.daemon.agentManager.fetchTimeline(agentId, { limit: 0 }).rows;
+      const [reportRow] = rows;
+      const replyIndex = 1 + priorReply.length;
+      const reply = rows[replyIndex];
+      expect(rows).toHaveLength(transcript.length);
+      rows.slice(replyIndex + 1).forEach((row) => {
+        expect(row.item).toMatchObject({ type: "tool_call", name: "task_notification" });
+        expect(row.turnId).toBeUndefined();
+        expect(row.completedReply).toBeUndefined();
+      });
+      expect(reportRow.item).toMatchObject({
+        type: "tool_call",
+        agentMessage: { text: "Work delivered" },
+      });
+      expect(reply.item).toMatchObject({
+        type: "assistant_message",
+        text: body,
+        messageId: "transcript-reply",
+      });
+      if (shouldLocate) {
+        const expectedTurn = scoped ? turnId : `claude-history:${sessionId}:report-prompt`;
+        expect(result.anchor).toEqual({
+          kind: "assistant_reply",
+          messageId: "transcript-reply",
+          seq: reply.seqEnd,
+        });
+        expect(reportRow).toMatchObject({ turnId: expectedTurn, ...attribution });
+        expect(reply).toMatchObject({ turnId: expectedTurn, completedReply: true, ...attribution });
+      } else {
+        expect(rows.filter((row) => row.completedReply)).toEqual([]);
+        expect(result.anchor).toBeUndefined();
+      }
+      expect(queryFactory).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+      await restarted.close();
+    }
+  },
+);
 
 test("stamps single-topic turns on AgentManager and avoids stamping multi-topic batches", async () => {
   const { manager, createSilentMain } = await topicScenario();

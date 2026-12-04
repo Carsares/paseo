@@ -109,6 +109,7 @@ import {
 } from "./rewind.js";
 import { normalizeProviderReplayTimestamp } from "../../provider-history-timestamps.js";
 import { projectAgentMessages } from "../../agent-messages/envelope.js";
+import { stripMainControlPromptHeader } from "../../hierarchy-policy.js";
 import { claudeConfigDir, claudeProjectDirSync, claudeTranscriptPath } from "./project-dir.js";
 import {
   compareWithLatestRelease,
@@ -6295,6 +6296,7 @@ class ClaudeAgentSession implements AgentSession {
       reportTurn = observeClaudeReplayReportTurn({
         entry,
         sessionId,
+        agentId: this.agentId,
         timeline,
         firstRow,
         reportTurn,
@@ -7314,25 +7316,32 @@ function completeClaudeReplayReportTurn(
 interface ClaudeReplayReportRecord {
   entry: ClaudeHistoryEntry;
   sessionId: string;
+  agentId: string | undefined;
   timeline: PersistedTimelineEntry[];
   firstRow: number;
   reportTurn: ClaudeReplayReportTurn | undefined;
 }
 
 function beginClaudeReplayReportTurn(
-  { entry, sessionId, timeline, firstRow, reportTurn }: ClaudeReplayReportRecord,
+  { entry, sessionId, agentId, timeline, firstRow, reportTurn }: ClaudeReplayReportRecord,
   uuid: string,
 ): ClaudeReplayReportTurn | undefined {
   const prompt = timeline[firstRow]?.item;
-  if (prompt?.type !== "user_message" || timeline.length !== firstRow + 1) return;
-  if (reportTurn && entry.parentUuid === reportTurn.tip) {
+  const hasOneRow = timeline.length === firstRow + 1;
+  // Restored subagents can own the notification, leaving no row on the parent timeline.
+  const isTaskNotification =
+    readTaskNotificationOutcomeFromHistoryRecord(entry) !== null ||
+    (hasOneRow && prompt?.type === "tool_call" && prompt.name === "task_notification");
+  if (!isTaskNotification && (!hasOneRow || prompt?.type !== "user_message")) return;
+  if (reportTurn && entry.parentUuid === reportTurn.tip && uuid !== reportTurn.tip) {
     completeClaudeReplayReportTurn(timeline, reportTurn, firstRow);
   }
-  const sources = projectAgentMessages(prompt).map((item) =>
+  if (isTaskNotification || prompt?.type !== "user_message") return;
+  const text = agentId ? stripMainControlPromptHeader(prompt.text, agentId) : prompt.text;
+  const sources = projectAgentMessages({ ...prompt, text }).map((item) =>
     item.type === "tool_call" ? item.agentMessage : undefined,
   );
-  // Scoped turns already use daemon-owned attribution. Recover unscoped reports here.
-  if (sources.some((source) => !source || source.taskId || source.rootMessageId)) return;
+  if (sources.some((source) => !source)) return;
   if (!sources.some((source) => source?.reportStatus)) return;
   return {
     firstRow,
@@ -7346,6 +7355,7 @@ function observeClaudeReplayReportTurn(
   input: ClaudeReplayReportRecord,
 ): ClaudeReplayReportTurn | undefined {
   const { entry, sessionId, timeline, firstRow, reportTurn } = input;
+  if (entry.isSidechain) return reportTurn;
   const isConversation = entry.type === "user" || entry.type === "assistant";
   if (!isConversation) {
     if (timeline.length === firstRow) return reportTurn;
@@ -7355,13 +7365,13 @@ function observeClaudeReplayReportTurn(
   }
   const { uuid } = entry;
   if (entry.sessionId !== sessionId || typeof uuid !== "string" || !uuid) return;
+  if (entry.aborted === true || entry.isApiErrorMessage === true) return;
 
   if (entry.type === "user" && !isToolResultUserEntry(entry)) {
     return beginClaudeReplayReportTurn(input, uuid);
   }
 
   if (!reportTurn || entry.parentUuid !== reportTurn.tip || uuid === reportTurn.tip) return;
-  if (entry.aborted === true || entry.isApiErrorMessage === true) return;
   const rows = timeline.slice(firstRow);
   if (rows.some(({ item }) => item.type === "user_message")) return;
   const completed =

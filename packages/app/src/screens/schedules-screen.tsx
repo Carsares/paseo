@@ -109,7 +109,14 @@ import type { Theme } from "@/styles/theme";
 import { confirmDialog } from "@/utils/confirm-dialog";
 import { getDeviceTimeZone } from "@/utils/device-timezone";
 import { resolveScheduleTitle } from "@/utils/schedule-format";
-import { resolveSchedulesScreenBodyState } from "./schedules-screen-state";
+import {
+  isPendingCreatedPlanConfirmed,
+  isSelectedPlanAuthoritativelyDeleted,
+  resolveActiveWorkbenchPlanEntry,
+  resolveCreatedDraftHandoff,
+  resolveSchedulesScreenBodyState,
+  type CreatedDraftHandoffState,
+} from "./schedules-screen-state";
 
 const ThemedCalendarClock = withUnistyles(CalendarClock);
 const mutedIconProps = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
@@ -126,12 +133,6 @@ type LegacyFormState =
   | { mode: "closed" }
   | { mode: "create"; serverId?: string }
   | { mode: "edit"; serverId: string; schedule: ScheduleSummary };
-
-interface PendingCreatedPlanState {
-  entry: ScheduleWorkbenchPlanEntry;
-  draftHandoff: ScheduleFormDraftHandoff | null;
-  formRevision: number;
-}
 
 type CompactView = "list" | "detail" | "config" | "archive";
 
@@ -454,6 +455,7 @@ async function submitScheduleWorkbenchForm(input: {
  */
 function ScheduleWorkbenchFormHost({
   mode,
+  canSubmitEdit,
   serverId,
   plan,
   hosts,
@@ -468,6 +470,7 @@ function ScheduleWorkbenchFormHost({
   renderLayout,
 }: {
   mode: "create" | "edit";
+  canSubmitEdit: boolean;
   serverId: string | null;
   plan: ScheduleWorkbenchPlan | null;
   hosts: readonly ScheduleFormHost[];
@@ -541,7 +544,11 @@ function ScheduleWorkbenchFormHost({
 
   const handleSubmit = useCallback(() => {
     const submittedState = model.getState();
-    if (!submittedState.canSubmit || isSubmittingRef.current) {
+    if (
+      !submittedState.canSubmit ||
+      isSubmittingRef.current ||
+      (mode === "edit" && !canSubmitEdit)
+    ) {
       return;
     }
     const targetServerId = submittedState.selectedServerId ?? serverId;
@@ -619,11 +626,22 @@ function ScheduleWorkbenchFormHost({
         }
       }
     })();
-  }, [mode, model, mutations, onCreated, onUpdated, plan, serverId, toast, updatePreferences]);
+  }, [
+    canSubmitEdit,
+    mode,
+    model,
+    mutations,
+    onCreated,
+    onUpdated,
+    plan,
+    serverId,
+    toast,
+    updatePreferences,
+  ]);
 
   return renderLayout({
     model,
-    state,
+    state: mode === "edit" && !canSubmitEdit ? { ...state, canSubmit: false } : state,
     providerSnapshot,
     isSubmitting,
     onSubmit: handleSubmit,
@@ -816,6 +834,7 @@ function WideCenterBody({
 function CompactWorkbenchLayout({
   compactView,
   isCreateMode,
+  showConfig,
   activePlanEntry,
   activePlanHostCapability,
   activePlanTitle,
@@ -841,6 +860,7 @@ function CompactWorkbenchLayout({
 }: {
   compactView: CompactView;
   isCreateMode: boolean;
+  showConfig: boolean;
   activePlanEntry: ScheduleWorkbenchPlanEntry | null;
   activePlanHostCapability: ScheduleWorkbenchHostCapability | null;
   activePlanTitle: string;
@@ -923,7 +943,7 @@ function CompactWorkbenchLayout({
     t,
   ]);
 
-  if (compactView === "config") {
+  if (compactView === "config" && showConfig) {
     const configTitle = isCreateMode
       ? t("scheduleWorkbench.config.createTitle")
       : t("scheduleWorkbench.config.editTitle");
@@ -1124,12 +1144,14 @@ function SchedulesWorkbenchBody({
   isConfigOpen,
   prefersReducedMotion,
   activePlanEntry,
+  retainedFormPlan,
   activePlanHostCapability,
   activePlanTitle,
   activePlanState,
   activePlanHasRunning,
   activePlanResolved,
   canRunActivePlan,
+  canMutateActivePlan,
   canCreatePlan,
   archiveRun,
   activeRuns,
@@ -1159,12 +1181,14 @@ function SchedulesWorkbenchBody({
   isConfigOpen: boolean;
   prefersReducedMotion: boolean;
   activePlanEntry: ScheduleWorkbenchPlanEntry | null;
+  retainedFormPlan: ScheduleWorkbenchPlanEntry | null;
   activePlanHostCapability: ScheduleWorkbenchHostCapability | null;
   activePlanTitle: string;
   activePlanState: ScheduleDerivedState;
   activePlanHasRunning: boolean;
   activePlanResolved: ResolvedWorkbenchPlanRow | null;
   canRunActivePlan: boolean;
+  canMutateActivePlan: boolean;
   canCreatePlan: boolean;
   archiveRun: ScheduleWorkbenchRun | null;
   activeRuns: readonly ScheduleWorkbenchRun[];
@@ -1188,7 +1212,8 @@ function SchedulesWorkbenchBody({
   onDiscardConfig: () => void;
   onDeleteActivePlan: () => void;
 }): ReactElement {
-  const deleteHandler = !isCreateMode && activePlanEntry ? onDeleteActivePlan : undefined;
+  const deleteHandler = !isCreateMode && canMutateActivePlan ? onDeleteActivePlan : undefined;
+  const hasConfigPlan = isCreateMode || retainedFormPlan !== null;
 
   const compactConfig = useMemo(
     () => (
@@ -1221,6 +1246,7 @@ function SchedulesWorkbenchBody({
       <CompactWorkbenchLayout
         compactView={compactView}
         isCreateMode={isCreateMode}
+        showConfig={hasConfigPlan}
         activePlanEntry={activePlanEntry}
         activePlanHostCapability={activePlanHostCapability}
         activePlanTitle={activePlanTitle}
@@ -1247,15 +1273,21 @@ function SchedulesWorkbenchBody({
     );
   }
 
-  const showRightConfig = isCreateMode || isConfigOpen;
+  const showRightConfig = isCreateMode || (isConfigOpen && hasConfigPlan);
+  const headerPlanEntry =
+    activePlanEntry ?? (isConfigOpen && !isCreateMode ? retainedFormPlan : null);
   return (
     <View style={styles.wideRoot} testID="schedule-workbench-wide">
       <View style={styles.leftRail}>{planListElement}</View>
       <View style={styles.centerAndRight}>
         <View style={styles.centerPane} testID="schedule-workbench-center">
           <WideWorkbenchHeader
-            activePlanEntry={activePlanEntry}
-            activePlanTitle={activePlanTitle}
+            activePlanEntry={headerPlanEntry}
+            activePlanTitle={
+              headerPlanEntry && !activePlanEntry
+                ? resolveScheduleTitle(headerPlanEntry.plan)
+                : activePlanTitle
+            }
             activePlanState={activePlanState}
             activePlanHasRunning={activePlanHasRunning}
             canRunActivePlan={canRunActivePlan}
@@ -1360,8 +1392,13 @@ function useRetainSelectedRun(
 function useRetainFormPlan(
   selection: SchedulePlanSelection | null,
   entry: ScheduleWorkbenchPlanEntry | null,
+  isAuthoritativelyDeleted: boolean,
 ): ScheduleWorkbenchPlanEntry | null {
   const lastEntry = useRef<ScheduleWorkbenchPlanEntry | null>(null);
+  if (isAuthoritativelyDeleted) {
+    lastEntry.current = null;
+    return null;
+  }
   if (entry) lastEntry.current = entry;
   if (
     lastEntry.current?.serverId === selection?.serverId &&
@@ -1457,9 +1494,29 @@ function useAutoSelectFirstPlan(input: {
 
 function resolveWorkbenchLoadKind(
   workbench: ReturnType<typeof useScheduleWorkbenchPlans>,
+  config: {
+    retainedFormPlan: ScheduleWorkbenchPlanEntry | null;
+    isCreateMode: boolean;
+    isCompact: boolean;
+    compactView: CompactView;
+    isConfigOpen: boolean;
+  },
 ): "loading" | "error" | null {
   if (workbench.loadState.status === "loaded") return null;
+  const isEditing = !config.isCreateMode && config.retainedFormPlan !== null;
+  const isConfigVisible = config.isCompact ? config.compactView === "config" : config.isConfigOpen;
+  if (isEditing && isConfigVisible) return null;
   return workbench.isError ? "error" : "loading";
+}
+
+function resolveMutablePlanEntry(
+  entry: ScheduleWorkbenchPlanEntry | null,
+  authoritativeServerIds: ReadonlySet<string>,
+  isAuthoritativelyDeleted: boolean,
+): ScheduleWorkbenchPlanEntry | null {
+  return entry && !isAuthoritativelyDeleted && authoritativeServerIds.has(entry.serverId)
+    ? entry
+    : null;
 }
 
 function SchedulesStatusPlaceholder({
@@ -1510,41 +1567,6 @@ function resolvePinnedLegacyCreateHost(
     return selectedHost;
   }
   return hosts.length === 1 ? hosts[0]?.serverId : undefined;
-}
-
-function resolvePendingCreatedEntry(
-  pendingCreatedPlan: PendingCreatedPlanState | null,
-  selectedPlan: SchedulePlanSelection | null,
-): ScheduleWorkbenchPlanEntry | null {
-  if (
-    !pendingCreatedPlan ||
-    !selectedPlan ||
-    pendingCreatedPlan.entry.serverId !== selectedPlan.serverId ||
-    pendingCreatedPlan.entry.plan.id !== selectedPlan.scheduleId
-  ) {
-    return null;
-  }
-  return pendingCreatedPlan.entry;
-}
-
-function resolveActiveDraftHandoff(input: {
-  isCreateMode: boolean;
-  pendingCreatedPlan: PendingCreatedPlanState | null;
-  retainedFormPlan: ScheduleWorkbenchPlanEntry | null;
-  formRevision: number;
-}): ScheduleFormDraftHandoff | undefined {
-  const { isCreateMode, pendingCreatedPlan, retainedFormPlan, formRevision } = input;
-  if (
-    isCreateMode ||
-    !pendingCreatedPlan?.draftHandoff ||
-    !retainedFormPlan ||
-    pendingCreatedPlan.formRevision !== formRevision ||
-    pendingCreatedPlan.entry.serverId !== retainedFormPlan.serverId ||
-    pendingCreatedPlan.entry.plan.id !== retainedFormPlan.plan.id
-  ) {
-    return undefined;
-  }
-  return pendingCreatedPlan.draftHandoff;
 }
 
 function shouldShowLegacySchedulesView(input: {
@@ -1648,7 +1670,10 @@ function SchedulesScreenContent({
     routeParams.runId ? "output" : "runs",
   );
   const [legacyForm, setLegacyForm] = useState<LegacyFormState>({ mode: "closed" });
-  const [pendingCreatedPlan, setPendingCreatedPlan] = useState<PendingCreatedPlanState | null>(
+  const [pendingCreatedPlan, setPendingCreatedPlan] = useState<ScheduleWorkbenchPlanEntry | null>(
+    null,
+  );
+  const [createdDraftHandoff, setCreatedDraftHandoff] = useState<CreatedDraftHandoffState | null>(
     null,
   );
   const [deletingHeartbeatKeys, setDeletingHeartbeatKeys] = useState<ReadonlySet<string>>(
@@ -1707,6 +1732,10 @@ function SchedulesScreenContent({
         if ((isCreateMode || !samePlan) && !(await confirmDiscardIfDirty())) return;
         if (!isCurrent()) return;
         pendingStartedRunRef.current = null;
+        if (!samePlan) {
+          setPendingCreatedPlan(null);
+          setCreatedDraftHandoff(null);
+        }
         setIsCreateMode(false);
         setSelectedPlan({ serverId, scheduleId });
         setSelectedRunId(runId);
@@ -1739,22 +1768,69 @@ function SchedulesScreenContent({
     setSelectedPlan,
   });
 
+  const pendingCreatedConfirmed = useMemo(
+    () =>
+      isPendingCreatedPlanConfirmed({
+        pendingCreatedPlan,
+        authoritativePlans: workbench.authoritativePlans,
+        authoritativeServerIds: workbench.authoritativeServerIds,
+      }),
+    [pendingCreatedPlan, workbench.authoritativePlans, workbench.authoritativeServerIds],
+  );
+
+  useEffect(() => {
+    if (pendingCreatedConfirmed) {
+      setPendingCreatedPlan(null);
+    }
+  }, [pendingCreatedConfirmed]);
+
+  const effectivePendingCreatedPlan = pendingCreatedConfirmed ? null : pendingCreatedPlan;
   const fetchedActivePlanEntry = useMemo(
     () => findPlanInHostScope(workbench.plans, selectedPlan),
     [selectedPlan, workbench.plans],
   );
-  const activePlanEntry =
-    fetchedActivePlanEntry ?? resolvePendingCreatedEntry(pendingCreatedPlan, selectedPlan);
-  const retainedFormPlan = useRetainFormPlan(selectedPlan, activePlanEntry);
+  const activePlanEntry = resolveActiveWorkbenchPlanEntry({
+    selectedPlan,
+    fetchedActivePlanEntry,
+    pendingCreatedPlan: effectivePendingCreatedPlan,
+  });
+  const selectedPlanDeleted = isSelectedPlanAuthoritativelyDeleted({
+    isCreateMode,
+    selectedPlan,
+    pendingCreatedPlan: effectivePendingCreatedPlan,
+    authoritativePlans: workbench.authoritativePlans,
+    authoritativeServerIds: workbench.authoritativeServerIds,
+  });
+
+  useEffect(() => {
+    if (!selectedPlanDeleted) {
+      return;
+    }
+    setCreatedDraftHandoff(null);
+    setArchiveRunId(null);
+    setSelectedRunId(null);
+    setIsConfigOpen(false);
+    if (isCompact) {
+      setCompactView("list");
+    }
+  }, [isCompact, selectedPlanDeleted]);
+
+  const retainedFormPlan = useRetainFormPlan(selectedPlan, activePlanEntry, selectedPlanDeleted);
+  const mutablePlanEntry = resolveMutablePlanEntry(
+    activePlanEntry,
+    workbench.authoritativeServerIds,
+    selectedPlanDeleted,
+  );
+  const canMutateActivePlan = Boolean(mutablePlanEntry);
   const activeDraftHandoff = useMemo(
     () =>
-      resolveActiveDraftHandoff({
+      resolveCreatedDraftHandoff({
         isCreateMode,
-        pendingCreatedPlan,
+        createdDraftHandoff,
         retainedFormPlan,
         formRevision,
       }),
-    [formRevision, isCreateMode, pendingCreatedPlan, retainedFormPlan],
+    [createdDraftHandoff, formRevision, isCreateMode, retainedFormPlan],
   );
 
   const activePlanResolved = useMemo(() => {
@@ -1816,6 +1892,7 @@ function SchedulesScreenContent({
         }
         if (!samePlan) {
           setPendingCreatedPlan(null);
+          setCreatedDraftHandoff(null);
         }
         setIsCreateMode(false);
         setArchiveRunId(null);
@@ -1842,6 +1919,7 @@ function SchedulesScreenContent({
         return;
       }
       setPendingCreatedPlan(null);
+      setCreatedDraftHandoff(null);
       setIsCreateMode(true);
       setArchiveRunId(null);
       setIsConfigOpen(true);
@@ -1915,10 +1993,10 @@ function SchedulesScreenContent({
   }, [isCompact]);
 
   const handleRunNow = useCallback(() => {
-    if (!activePlanEntry || mutations.isStartingRun) {
+    if (!mutablePlanEntry || mutations.isStartingRun) {
       return;
     }
-    const { serverId, plan } = activePlanEntry;
+    const { serverId, plan } = mutablePlanEntry;
     void (async () => {
       try {
         const { runId } = await mutations.startRun({ serverId, scheduleId: plan.id });
@@ -1938,24 +2016,24 @@ function SchedulesScreenContent({
         toast.error(extractScheduleRpcErrorMessage(error));
       }
     })();
-  }, [activePlanEntry, isCompact, mutations, toast]);
+  }, [isCompact, mutablePlanEntry, mutations, toast]);
 
   const handleTogglePause = useCallback(() => {
-    if (!activePlanEntry) {
+    if (!mutablePlanEntry) {
       return;
     }
-    const { serverId, plan } = activePlanEntry;
+    const { serverId, plan } = mutablePlanEntry;
     const mutate = plan.status === "paused" ? mutations.resumePlan : mutations.pausePlan;
     void mutate({ serverId, scheduleId: plan.id }).catch((error) => {
       toast.error(extractScheduleRpcErrorMessage(error));
     });
-  }, [activePlanEntry, mutations, toast]);
+  }, [mutablePlanEntry, mutations, toast]);
 
   const handleDeleteActivePlan = useCallback(() => {
-    if (!activePlanEntry || mutations.isDeletingPlan) {
+    if (!mutablePlanEntry || mutations.isDeletingPlan) {
       return;
     }
-    const { serverId, plan } = activePlanEntry;
+    const { serverId, plan } = mutablePlanEntry;
     void (async () => {
       const confirmed = await confirmDialog({
         title: t("scheduleWorkbench.config.deleteTitle"),
@@ -1980,7 +2058,10 @@ function SchedulesScreenContent({
         return;
       isFormDirtyRef.current = false;
       setPendingCreatedPlan((current) =>
-        current?.entry.serverId === serverId && current.entry.plan.id === plan.id ? null : current,
+        current?.serverId === serverId && current.plan.id === plan.id ? null : current,
+      );
+      setCreatedDraftHandoff((current) =>
+        current?.serverId === serverId && current.scheduleId === plan.id ? null : current,
       );
       setArchiveRunId(null);
       setSelectedPlan(null);
@@ -1990,7 +2071,7 @@ function SchedulesScreenContent({
         setCompactView("list");
       }
     })();
-  }, [activePlanEntry, isCompact, mutations, t, toast]);
+  }, [isCompact, mutablePlanEntry, mutations, t, toast]);
 
   const handleDiscardConfig = useCallback(() => {
     if (isCreateMode) {
@@ -1999,6 +2080,7 @@ function SchedulesScreenContent({
           return;
         }
         setPendingCreatedPlan(null);
+        setCreatedDraftHandoff(null);
         setIsCreateMode(false);
         setIsConfigOpen(false);
         if (isCompact) {
@@ -2007,7 +2089,7 @@ function SchedulesScreenContent({
       })();
       return;
     }
-    setPendingCreatedPlan((current) => (current ? { ...current, draftHandoff: null } : null));
+    setCreatedDraftHandoff(null);
     setFormRevision((rev) => rev + 1);
   }, [activePlanEntry, confirmDiscardIfDirty, isCompact, isCreateMode]);
 
@@ -2023,10 +2105,12 @@ function SchedulesScreenContent({
     }) => {
       const serverName = hosts.find((host) => host.serverId === serverId)?.label ?? serverId;
       const entry = toCreatedPlanEntry({ serverId, serverName, schedule });
-      setPendingCreatedPlan(
-        entry
+      setPendingCreatedPlan(entry);
+      setCreatedDraftHandoff(
+        entry && draftHandoff
           ? {
-              entry,
+              serverId,
+              scheduleId: schedule.id,
               draftHandoff,
               formRevision: formRevisionRef.current,
             }
@@ -2061,15 +2145,17 @@ function SchedulesScreenContent({
       hasRemainingEdits: boolean;
     }) => {
       setPendingCreatedPlan((current) => {
-        if (!current || current.entry.serverId !== serverId || current.entry.plan.id !== plan.id) {
+        if (!current || current.serverId !== serverId || current.plan.id !== plan.id) {
           return current;
         }
         return {
           ...current,
-          entry: { ...current.entry, plan },
-          draftHandoff: null,
+          plan,
         };
       });
+      setCreatedDraftHandoff((current) =>
+        current?.serverId === serverId && current.scheduleId === plan.id ? null : current,
+      );
       if (isCompact && !hasRemainingEdits) {
         setCompactView("detail");
       }
@@ -2143,6 +2229,7 @@ function SchedulesScreenContent({
         void (async () => {
           if (!(await confirmDiscardIfDirty())) return;
           setPendingCreatedPlan(null);
+          setCreatedDraftHandoff(null);
           setIsCreateMode(false);
           setSelectedPlan(null);
           setSelectedRunId(null);
@@ -2219,7 +2306,13 @@ function SchedulesScreenContent({
     ],
   );
 
-  const workbenchLoadKind = resolveWorkbenchLoadKind(workbench);
+  const workbenchLoadKind = resolveWorkbenchLoadKind(workbench, {
+    retainedFormPlan,
+    isCreateMode,
+    isCompact,
+    compactView,
+    isConfigOpen,
+  });
   const renderWorkbenchLayout = useCallback(
     (formProps: WorkbenchFormController): ReactElement => {
       if (workbenchLoadKind) {
@@ -2233,12 +2326,14 @@ function SchedulesScreenContent({
           isConfigOpen={isConfigOpen}
           prefersReducedMotion={prefersReducedMotion}
           activePlanEntry={activePlanEntry}
+          retainedFormPlan={retainedFormPlan}
           activePlanHostCapability={activePlanHostCapability}
           activePlanTitle={activePlanTitle}
           activePlanState={activePlanState}
           activePlanHasRunning={activePlanHasRunning}
           activePlanResolved={activePlanResolved}
-          canRunActivePlan={canRunActivePlan}
+          canRunActivePlan={canRunActivePlan && canMutateActivePlan}
+          canMutateActivePlan={canMutateActivePlan}
           canCreatePlan={canCreatePlan}
           archiveRun={archiveRun}
           activeRuns={activeRuns}
@@ -2274,6 +2369,7 @@ function SchedulesScreenContent({
       activeRuns,
       archiveRun,
       canCreatePlan,
+      canMutateActivePlan,
       canRunActivePlan,
       compactDetailTab,
       compactView,
@@ -2294,6 +2390,7 @@ function SchedulesScreenContent({
       mutations,
       planListElement,
       prefersReducedMotion,
+      retainedFormPlan,
       runsQuery,
       selectedRunId,
       workbench.refetch,
@@ -2351,6 +2448,7 @@ function SchedulesScreenContent({
         <ScheduleWorkbenchFormHost
           key={formHostKey}
           mode={formMode}
+          canSubmitEdit={canMutateActivePlan}
           serverId={formServerId}
           plan={formPlan}
           hosts={formHostList}

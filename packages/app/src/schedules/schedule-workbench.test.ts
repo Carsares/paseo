@@ -3,6 +3,14 @@ import type {
   ScheduleWorkbenchRun,
 } from "@getpaseo/protocol/schedule/types";
 import { describe, expect, it, vi } from "vitest";
+import {
+  applyRunResultError,
+  applyRunResultInitialSuccess,
+  applyRunResultPageSuccess,
+  beginRunResultInitialLoad,
+  resolveAuthoritativeWorkbenchPlans,
+  selectBoundRunResult,
+} from "@/hooks/use-schedule-workbench";
 import { i18n } from "@/i18n/i18next";
 import {
   ALL_WORKBENCH_HOSTS_FAILED_MESSAGE,
@@ -496,5 +504,162 @@ describe("schedule-workbench-route & focus reconciliation", () => {
     );
     expect(i18n.t("scheduleWorkbench.sidebar.allRuns")).toBe("全部运行");
     await i18n.changeLanguage("en");
+  });
+
+  it("strictly binds run-result snapshots and pagination updates to (serverId, scheduleId, runId) and generation", () => {
+    const keyA1 = scheduleRunCompositeKey("host-a", "sched-1", "run-1");
+    const keyA2 = scheduleRunCompositeKey("host-a", "sched-1", "run-2");
+    const keyB1 = scheduleRunCompositeKey("host-b", "sched-1", "run-1");
+
+    const loadingA1 = beginRunResultInitialLoad(keyA1, 1);
+    const loadedA1 = applyRunResultInitialSuccess(loadingA1, {
+      ownerKey: keyA1,
+      generation: 1,
+      result: {
+        state: "available",
+        source: "final_assistant",
+        text: "Chunk 1 ",
+        totalBytes: 16,
+        nextOffset: 8,
+      },
+    });
+
+    expect(selectBoundRunResult(loadedA1, keyA1)).toMatchObject({
+      resultKey: keyA1,
+      text: "Chunk 1 ",
+      nextOffset: 8,
+      hasMore: true,
+      isLoading: false,
+    });
+    // Viewing a different run or different host with the same runId must never expose A1's text or cursor.
+    expect(selectBoundRunResult(loadedA1, keyA2)).toMatchObject({
+      resultKey: null,
+      text: "",
+      nextOffset: null,
+      hasMore: false,
+      isLoading: true,
+    });
+    expect(selectBoundRunResult(loadedA1, keyB1)).toMatchObject({
+      resultKey: null,
+      text: "",
+      nextOffset: null,
+      hasMore: false,
+      isLoading: true,
+    });
+
+    // Late page or error from a different triple or stale generation must be discarded.
+    const afterWrongTriple = applyRunResultPageSuccess(loadedA1, {
+      ownerKey: keyA2,
+      generation: 1,
+      result: {
+        state: "available",
+        source: "final_assistant",
+        text: "WRONG TRIPLE",
+        totalBytes: 32,
+        nextOffset: 24,
+      },
+    });
+    expect(afterWrongTriple).toBe(loadedA1);
+
+    const afterStaleGen = applyRunResultPageSuccess(loadedA1, {
+      ownerKey: keyA1,
+      generation: 0,
+      result: {
+        state: "available",
+        source: "final_assistant",
+        text: "STALE GEN",
+        totalBytes: 32,
+        nextOffset: 24,
+      },
+    });
+    expect(afterStaleGen).toBe(loadedA1);
+
+    const afterWrongError = applyRunResultError(loadedA1, {
+      ownerKey: keyB1,
+      generation: 1,
+      errorMessage: "Stale error",
+    });
+    expect(afterWrongError).toBe(loadedA1);
+
+    // Matching triple and generation appends cleanly.
+    const appendedA1 = applyRunResultPageSuccess(loadedA1, {
+      ownerKey: keyA1,
+      generation: 1,
+      result: {
+        state: "available",
+        source: "final_assistant",
+        text: "Chunk 2.",
+        totalBytes: 16,
+        nextOffset: null,
+      },
+    });
+    expect(selectBoundRunResult(appendedA1, keyA1)).toMatchObject({
+      resultKey: keyA1,
+      text: "Chunk 1 Chunk 2.",
+      nextOffset: null,
+      hasMore: false,
+      isLoading: false,
+    });
+  });
+
+  it("never treats placeholder keepPreviousData or failed hosts as authoritative workbench plans", () => {
+    const planB = { serverId: "host-b", serverName: "Host B", plan: makePlan({ id: "sched-b" }) };
+    const bothSupported = new Map<"host-a" | "host-b", "supported">([
+      ["host-a", "supported"],
+      ["host-b", "supported"],
+    ]);
+
+    const loadedHostBOnly = {
+      status: "loaded" as const,
+      plans: [planB],
+      hostErrors: [],
+      unsupportedHosts: [],
+      supportedServerIds: ["host-b"],
+      capabilityByServerId: new Map<string, "offline" | "supported">([
+        ["host-a", "offline"],
+        ["host-b", "supported"],
+      ]),
+    };
+
+    // Placeholder data from (host-a:offline|host-b:supported) while (host-a:supported|host-b:supported)
+    // is fetching must yield zero authoritative hosts/plans.
+    const placeholder = resolveAuthoritativeWorkbenchPlans({
+      data: loadedHostBOnly,
+      isPlaceholderData: true,
+      capabilityByServerId: bothSupported,
+    });
+    expect(placeholder.authoritativePlans).toEqual([]);
+    expect(Array.from(placeholder.authoritativeServerIds)).toEqual([]);
+
+    // Non-placeholder partial failure: only Host B is authoritative; failing Host A is excluded.
+    const partialFailure = resolveAuthoritativeWorkbenchPlans({
+      data: {
+        status: "loaded",
+        plans: [planB],
+        hostErrors: [{ serverId: "host-a", serverName: "Host A", message: "Timeout" }],
+        unsupportedHosts: [],
+        supportedServerIds: ["host-a", "host-b"],
+        capabilityByServerId: bothSupported,
+      },
+      isPlaceholderData: false,
+      capabilityByServerId: bothSupported,
+    });
+    expect(partialFailure.authoritativePlans).toEqual([planB]);
+    expect(Array.from(partialFailure.authoritativeServerIds)).toEqual(["host-b"]);
+
+    // Non-placeholder success across both hosts marks both as authoritative.
+    const fullSuccess = resolveAuthoritativeWorkbenchPlans({
+      data: {
+        status: "loaded",
+        plans: [planB],
+        hostErrors: [],
+        unsupportedHosts: [],
+        supportedServerIds: ["host-a", "host-b"],
+        capabilityByServerId: bothSupported,
+      },
+      isPlaceholderData: false,
+      capabilityByServerId: bothSupported,
+    });
+    expect(Array.from(fullSuccess.authoritativeServerIds)).toEqual(["host-a", "host-b"]);
   });
 });

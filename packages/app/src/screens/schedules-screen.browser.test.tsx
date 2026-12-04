@@ -12,6 +12,7 @@ import { I18nextProvider } from "react-i18next";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
 import { ToastProvider } from "@/contexts/toast-context";
+import { ScheduleRunReader } from "@/components/schedules/schedule-run-reader";
 import { useScheduleWorkbenchPlans } from "@/hooks/use-schedule-workbench";
 import { i18n } from "@/i18n/i18next";
 import { KeyboardActionDispatcherProvider } from "@/keyboard/keyboard-action-dispatcher-context";
@@ -214,6 +215,33 @@ const SECOND_PLAN_PARAMS: ScheduleWorkbenchRouteParams = {
   runId: null,
   view: null,
 };
+
+const HOST_B_RECONNECT_PARAMS: ScheduleWorkbenchRouteParams = {
+  serverId: "host-b",
+  scheduleId: "sched-b",
+  runId: "run-b-1",
+  view: null,
+};
+
+function makePlanEntry(serverId: string, serverName: string, plan: ScheduleWorkbenchPlan) {
+  return { serverId, serverName, plan };
+}
+
+async function waitForOptionByText(label: string, timeoutMs = 4000): Promise<HTMLElement> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const match = Array.from(document.querySelectorAll<HTMLElement>("div,button")).find(
+      (el) => el.textContent === label,
+    );
+    if (match) {
+      return match;
+    }
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+  }
+  throw new Error(`Timed out waiting for option "${label}"`);
+}
 
 interface MockHostClient {
   supportsScheduleWorkbench: ReturnType<typeof vi.fn>;
@@ -2207,4 +2235,707 @@ describe("SchedulesScreen workbench browser regression", () => {
     expect(legacyClient.scheduleWorkbenchListRuns).not.toHaveBeenCalled();
     expect(legacyClient.scheduleWorkbenchGetRunResult).not.toHaveBeenCalled();
   });
+
+  it("clears stale run text, cursor, and copy state when switching runs during host reconnect", async () => {
+    const hostAPlan = makePlan({
+      id: "sched-a",
+      name: "Host A Online Plan",
+      recentRuns: [makeRun({ runId: "run-a" })],
+    });
+    const runB1 = makeRun({
+      runId: "run-b-1",
+      startedAt: "2026-12-04T11:00:00.000Z",
+      summary: "Run B1 summary",
+    });
+    const runB2 = makeRun({
+      runId: "run-b-2",
+      startedAt: "2026-12-04T10:00:00.000Z",
+      summary: "Run B2 summary",
+    });
+    const hostBPlan = makePlan({
+      id: "sched-b",
+      name: "Host B Reconnect Plan",
+      target: {
+        type: "new-agent",
+        config: { provider: "codex", cwd: "/repo/beta", archiveOnFinish: false },
+      },
+      recentRuns: [runB1, runB2],
+    });
+
+    const clientA = createMockClient({ plans: [hostAPlan] });
+    const clientB = createMockClient({
+      plans: [hostBPlan],
+      runsBySchedule: { "sched-b": [runB1, runB2] },
+      resultByRun: {
+        "run-b-1": (offset) =>
+          offset === 0
+            ? {
+                state: "available",
+                source: "final_assistant",
+                text: "Run B1 page 1. ",
+                totalBytes: 30,
+                nextOffset: 15,
+              }
+            : {
+                state: "available",
+                source: "final_assistant",
+                text: "Run B1 page 2.",
+                totalBytes: 30,
+                nextOffset: null,
+              },
+        "run-b-2": (offset) =>
+          offset === 0
+            ? {
+                state: "available",
+                source: "final_assistant",
+                text: "Run B2 page 1. ",
+                totalBytes: 45,
+                nextOffset: 27,
+              }
+            : {
+                state: "available",
+                source: "final_assistant",
+                text: "Run B2 page 2.",
+                totalBytes: 45,
+                nextOffset: null,
+              },
+      },
+    });
+
+    installHosts([
+      { serverId: "host-a", label: "Host A", client: clientA, connectionStatus: "online" },
+      { serverId: "host-b", label: "Host B", client: clientB, connectionStatus: "online" },
+    ]);
+
+    await renderHarness(<SchedulesScreen routeParams={HOST_B_RECONNECT_PARAMS} />);
+    await waitForText("Run B1 page 1.");
+    await waitForSelector('[data-testid="schedule-result-load-more"]');
+    await waitForSelector('[data-testid="schedule-result-copy"]');
+
+    // Host B enters reconnecting while Host A stays online (and plans refresh is in flight),
+    // keeping ScheduleRunReader mounted with hostCapability === "connecting".
+    const pendingPlansRefresh = Promise.withResolvers<{
+      requestId: string;
+      plans: ScheduleWorkbenchPlan[];
+    }>();
+    clientA.scheduleWorkbenchListPlans.mockImplementationOnce(() => pendingPlansRefresh.promise);
+
+    await act(async () => {
+      installHosts([
+        { serverId: "host-a", label: "Host A", client: clientA, connectionStatus: "online" },
+        { serverId: "host-b", label: "Host B", client: clientB, connectionStatus: "connecting" },
+      ]);
+    });
+
+    const runB2Row = await waitForSelector(
+      `[data-testid="schedule-run-row-${scheduleRunCompositeKey("host-b", "sched-b", "run-b-2")}"]`,
+    );
+    await act(async () => {
+      runB2Row.click();
+    });
+
+    // While Host B is still connecting, Run B1's text, copy button, and cursor must not leak onto Run B2.
+    expect(container.textContent).not.toContain("Run B1 page 1.");
+    expect(container.querySelector('[data-testid="schedule-result-copy"]')).toBeNull();
+    expect(container.querySelector('[data-testid="schedule-result-load-more"]')).toBeNull();
+    await waitForSelector('[data-testid="schedule-result-loading"]');
+
+    // Host B reconnects: Run B2 loads fresh from offset 0, paginates with its own cursor (27), and copies only Run B2.
+    clientB.scheduleWorkbenchGetRunResult.mockClear();
+    await act(async () => {
+      pendingPlansRefresh.resolve({ requestId: "req-a-mid", plans: [hostAPlan] });
+      installHosts([
+        { serverId: "host-a", label: "Host A", client: clientA, connectionStatus: "online" },
+        { serverId: "host-b", label: "Host B", client: clientB, connectionStatus: "online" },
+      ]);
+    });
+    await waitForText("Run B2 page 1.");
+    expect(clientB.scheduleWorkbenchGetRunResult).toHaveBeenCalledWith({
+      scheduleId: "sched-b",
+      runId: "run-b-2",
+      offset: 0,
+    });
+
+    const loadMoreB2 = await waitForSelector('[data-testid="schedule-result-load-more"]');
+    await act(async () => {
+      loadMoreB2.click();
+    });
+    await waitForText("Run B2 page 2.");
+    expect(clientB.scheduleWorkbenchGetRunResult).toHaveBeenLastCalledWith({
+      scheduleId: "sched-b",
+      runId: "run-b-2",
+      offset: 27,
+    });
+
+    const copyB2 = await waitForSelector('[data-testid="schedule-result-copy"]');
+    await act(async () => {
+      copyB2.click();
+    });
+    expect(copyToClipboard).toHaveBeenLastCalledWith("Run B2 page 1. Run B2 page 2.");
+  });
+
+  it("discards late run-result chunks, stale cursors, and cross-triple copy write-backs", async () => {
+    const run1 = makeRun({
+      runId: "run-shared",
+      startedAt: "2026-12-04T11:00:00.000Z",
+      summary: "Shared run on Host A",
+    });
+    const run2 = makeRun({
+      runId: "run-2",
+      startedAt: "2026-12-04T10:00:00.000Z",
+      summary: "Second run on Host A",
+    });
+    const planA = makePlan({
+      id: "sched-shared",
+      name: "Host A Plan",
+      recentRuns: [run1, run2],
+    });
+    const planB = makePlan({
+      id: "sched-shared",
+      name: "Host B Plan",
+      target: {
+        type: "new-agent",
+        config: { provider: "codex", cwd: "/repo/beta", archiveOnFinish: false },
+      },
+      recentRuns: [makeRun({ runId: "run-shared", summary: "Shared run on Host B" })],
+    });
+
+    const lateRun1Page2 = Promise.withResolvers<{
+      requestId: string;
+      result: {
+        state: "available";
+        source: "final_assistant";
+        text: string;
+        totalBytes: number;
+        nextOffset: number | null;
+      };
+    }>();
+
+    const clientA = createMockClient({
+      plans: [planA],
+      runsBySchedule: { "sched-shared": [run1, run2] },
+    });
+    clientA.scheduleWorkbenchGetRunResult.mockImplementation(
+      async ({ runId, offset = 0 }: { scheduleId: string; runId: string; offset?: number }) => {
+        if (runId === "run-shared" && offset === 0) {
+          return {
+            requestId: "req-a-1-0",
+            result: {
+              state: "available" as const,
+              source: "final_assistant" as const,
+              text: "Host A Run 1 page 1. ",
+              totalBytes: 40,
+              nextOffset: 21,
+            },
+          };
+        }
+        if (runId === "run-shared" && offset === 21) {
+          return lateRun1Page2.promise;
+        }
+        if (runId === "run-2" && offset === 0) {
+          return {
+            requestId: "req-a-2-0",
+            result: {
+              state: "available" as const,
+              source: "final_assistant" as const,
+              text: "Host A Run 2 page 1. ",
+              totalBytes: 50,
+              nextOffset: 33,
+            },
+          };
+        }
+        return {
+          requestId: "req-a-2-33",
+          result: {
+            state: "available" as const,
+            source: "final_assistant" as const,
+            text: "Host A Run 2 page 2.",
+            totalBytes: 50,
+            nextOffset: null,
+          },
+        };
+      },
+    );
+
+    const clientB = createMockClient({
+      plans: [planB],
+      runsBySchedule: { "sched-shared": planB.recentRuns },
+      resultByRun: {
+        "run-shared": () => ({
+          state: "available",
+          source: "final_assistant",
+          text: "Host B Shared Run output",
+          totalBytes: 24,
+          nextOffset: null,
+        }),
+      },
+    });
+
+    installHosts([
+      { serverId: "host-a", label: "Host A", client: clientA },
+      { serverId: "host-b", label: "Host B", client: clientB },
+    ]);
+
+    await renderHarness(<SchedulesScreen />);
+    await waitForText("Host A Run 1 page 1.");
+
+    // Trigger copy on (host-a, sched-shared, run-shared), then switch to (host-b, sched-shared, run-shared):
+    // copied indicator must be bound to the full (serverId, scheduleId, runId) triple.
+    const delayedCopy = Promise.withResolvers<void>();
+    vi.mocked(copyToClipboard).mockImplementationOnce(() => delayedCopy.promise);
+    const copyRun1Btn = await waitForSelector('[data-testid="schedule-result-copy"]');
+    await act(async () => {
+      copyRun1Btn.click();
+    });
+
+    // Also start loadMore on run-shared before switching to run-2.
+    const loadMoreRun1Btn = await waitForSelector('[data-testid="schedule-result-load-more"]');
+    await act(async () => {
+      loadMoreRun1Btn.click();
+    });
+
+    const run2Row = await waitForSelector(
+      `[data-testid="schedule-run-row-${scheduleRunCompositeKey("host-a", "sched-shared", "run-2")}"]`,
+    );
+    await act(async () => {
+      run2Row.click();
+    });
+    await waitForText("Host A Run 2 page 1.");
+
+    // Copy on Run 2 first so Run 2 displays "Copied", then release Run 1's stale copy & chunk.
+    const run2CopyBtn = await waitForSelector('[data-testid="schedule-result-copy"]');
+    await act(async () => {
+      run2CopyBtn.click();
+    });
+    await expect.poll(() => run2CopyBtn.textContent).toBe("Copied");
+    expect(copyToClipboard).toHaveBeenLastCalledWith("Host A Run 2 page 1. ");
+
+    // Resolve both the late Run 1 chunk and the late Run 1 copy after Run 2 is already "Copied".
+    await act(async () => {
+      lateRun1Page2.resolve({
+        requestId: "req-a-1-late",
+        result: {
+          state: "available",
+          source: "final_assistant",
+          text: "STALE RUN 1 PAGE 2",
+          totalBytes: 99,
+          nextOffset: 88,
+        },
+      });
+      delayedCopy.resolve();
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain("Host A Run 2 page 1.");
+    expect(container.textContent).not.toContain("STALE RUN 1 PAGE 2");
+    // Late Run 1 copy resolution must NOT overwrite Run 2's active "Copied" state.
+    expect(run2CopyBtn.textContent).toBe("Copied");
+
+    // Subsequent pagination on Run 2 uses Run 2's cursor (33), never Run 1's stale cursor (88 or 21).
+    const loadMoreRun2Btn = await waitForSelector('[data-testid="schedule-result-load-more"]');
+    await act(async () => {
+      loadMoreRun2Btn.click();
+    });
+    await waitForText("Host A Run 2 page 2.");
+    expect(clientA.scheduleWorkbenchGetRunResult).toHaveBeenLastCalledWith({
+      scheduleId: "sched-shared",
+      runId: "run-2",
+      offset: 33,
+    });
+
+    await act(async () => {
+      run2CopyBtn.click();
+    });
+    expect(copyToClipboard).toHaveBeenLastCalledWith("Host A Run 2 page 1. Host A Run 2 page 2.");
+
+    // Re-rendering ScheduleRunReader directly from (host-a, sched-shared, run-shared) to
+    // (host-b, sched-shared, run-shared) without unmounting must NOT leak Host A's "Copied" state.
+    const hostAEntry = makePlanEntry("host-a", "Host A", planA);
+    const hostBEntry = makePlanEntry("host-b", "Host B", planB);
+    const hostARuns = [run1, run2];
+    const noop = vi.fn();
+
+    await renderHarness(
+      <ScheduleRunReader
+        entry={hostAEntry}
+        hostCapability="supported"
+        targetLabel="Repo Alpha"
+        runs={hostARuns}
+        runsLoading={false}
+        runsErrorMessage={null}
+        hasMoreRuns={false}
+        isLoadingMoreRuns={false}
+        onLoadMoreRuns={noop}
+        onRetryRuns={noop}
+        selectedRunId="run-shared"
+        onSelectRun={noop}
+        onOpenArchive={noop}
+      />,
+    );
+    await waitForText("Host A Run 1 page 1.");
+    const copyHostABtn = await waitForSelector('[data-testid="schedule-result-copy"]');
+    await act(async () => {
+      copyHostABtn.click();
+    });
+    await expect.poll(() => copyHostABtn.textContent).toBe("Copied");
+
+    await renderHarness(
+      <ScheduleRunReader
+        entry={hostBEntry}
+        hostCapability="supported"
+        targetLabel="Repo Beta"
+        runs={planB.recentRuns}
+        runsLoading={false}
+        runsErrorMessage={null}
+        hasMoreRuns={false}
+        isLoadingMoreRuns={false}
+        onLoadMoreRuns={noop}
+        onRetryRuns={noop}
+        selectedRunId="run-shared"
+        onSelectRun={noop}
+        onOpenArchive={noop}
+      />,
+    );
+    await waitForText("Host B Shared Run output");
+    const copyHostBBtn = await waitForSelector('[data-testid="schedule-result-copy"]');
+    expect(copyHostBBtn.textContent).toBe("Copy");
+  });
+
+  it("clears temporary creation receipt once confirmed in the authoritative list and shows empty state without stale actions after remote deletion", async () => {
+    const existingPlan = makePlan({
+      id: "sched-existing",
+      name: "Existing Plan",
+      prompt: "Existing prompt",
+    });
+    let hostAPlans: ScheduleWorkbenchPlan[] = [existingPlan];
+    const client = createMockClient({ plans: hostAPlans });
+    client.scheduleWorkbenchListPlans.mockImplementation(async () => ({
+      requestId: "req-plans-live",
+      plans: [...hostAPlans],
+    }));
+
+    const delayedCreate = Promise.withResolvers<{
+      requestId: string;
+      schedule: ScheduleSummary;
+      error: null;
+    }>();
+    client.scheduleCreate.mockImplementationOnce(() => delayedCreate.promise);
+
+    const createdPlanV1 = makePlan({
+      id: "sched-ephemeral",
+      name: "Ephemeral Plan",
+      prompt: "Check ephemeral",
+      runCount: 0,
+      succeededRunCount: 0,
+      recentRuns: [],
+    });
+    const createdPlanV2 = makePlan({
+      id: "sched-ephemeral",
+      name: "Ephemeral Plan Edited",
+      prompt: "Check ephemeral",
+      runCount: 0,
+      succeededRunCount: 0,
+      recentRuns: [],
+    });
+    client.scheduleWorkbenchUpdatePlan.mockImplementationOnce(async () => {
+      hostAPlans = [existingPlan, createdPlanV2];
+      return {
+        requestId: "req-update-ephemeral",
+        plan: createdPlanV2,
+      };
+    });
+
+    installHosts([{ serverId: "host-a", label: "Host A", client }]);
+    await renderHarness(<SchedulesScreen />);
+    await waitForText("Existing Plan");
+
+    // 1. Create a new plan and edit its name while create is in flight so draft handoff is active.
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedules-new"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-project-trigger"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-project-option-proj-a"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-model-trigger"]')).click();
+    });
+    await page.getByText("GPT-5.4", { exact: true }).click();
+    const nameInput = (await waitForSelector(
+      '[data-testid="schedule-name-input"]',
+    )) as HTMLInputElement;
+    const promptInput = (await waitForSelector(
+      '[data-testid="schedule-prompt-input"]',
+    )) as HTMLTextAreaElement;
+    await page.elementLocator(nameInput).fill("Ephemeral Plan");
+    await page.elementLocator(promptInput).fill("Check ephemeral");
+
+    const createSubmit = (await waitForSelector(
+      '[data-testid="schedule-form-submit"]',
+    )) as HTMLButtonElement;
+    await expect.poll(() => createSubmit.disabled).toBe(false);
+    await act(async () => {
+      createSubmit.click();
+    });
+    expect(client.scheduleCreate).toHaveBeenCalledTimes(1);
+
+    await page.elementLocator(nameInput).fill("Ephemeral Plan Edited");
+
+    // 2. Create resolves and the authoritative list confirms the newly created plan.
+    hostAPlans = [existingPlan, createdPlanV1];
+    await act(async () => {
+      delayedCreate.resolve({
+        requestId: "req-create-ephemeral",
+        schedule: createdPlanV1,
+        error: null,
+      });
+      await Promise.resolve();
+    });
+
+    const createdRowSelector = `[data-testid="schedule-workbench-plan-${scheduleCompositeKey("host-a", "sched-ephemeral")}"]`;
+    await waitForSelector(createdRowSelector);
+
+    // Draft handoff must remain intact independently after the temporary creation receipt is cleared.
+    await expect
+      .poll(
+        () =>
+          (
+            container.querySelector(
+              '[data-testid="schedule-name-input"]',
+            ) as HTMLInputElement | null
+          )?.value,
+      )
+      .toBe("Ephemeral Plan Edited");
+    const handedOffSave = (await waitForSelector(
+      '[data-testid="schedule-form-submit"]',
+    )) as HTMLButtonElement;
+    await expect.poll(() => handedOffSave.disabled).toBe(false);
+    await act(async () => {
+      handedOffSave.click();
+    });
+    await expect.poll(() => handedOffSave.disabled).toBe(true);
+
+    // 3. Another client deletes the plan remotely and the authoritative list refreshes without it.
+    hostAPlans = [existingPlan];
+    await act(async () => {
+      await queryClient.invalidateQueries();
+    });
+    await expect.poll(() => container.querySelector(createdRowSelector)).toBeNull();
+
+    // Detail must not fall back to the stale creation receipt or expose invalid action buttons.
+    await waitForSelector('[data-testid="schedule-workbench-no-selection"]');
+    expect(container.querySelector('[data-testid="schedule-run-reader"]')).toBeNull();
+    expect(container.querySelector('[data-testid="schedule-action-run-now"]')).toBeNull();
+    expect(container.querySelector('[data-testid="schedule-action-toggle-pause"]')).toBeNull();
+    expect(container.querySelector('[data-testid="schedule-action-toggle-config"]')).toBeNull();
+    expect(container.querySelector('[data-testid="schedule-workbench-right-config"]')).toBeNull();
+    expect(container.querySelector('[data-testid="schedule-config-delete"]')).toBeNull();
+    expect(container.querySelector('[data-testid="schedule-form-submit"]')).toBeNull();
+  });
+
+  it("returns compact mobile view to empty list without stale actions when a confirmed created plan is remotely deleted", async () => {
+    mockCompactState.isCompact = true;
+    await page.viewport(390, 760);
+
+    let hostAPlans: ScheduleWorkbenchPlan[] = [];
+    const createdMobilePlan = makePlan({
+      id: "sched-mobile-ephemeral",
+      name: "Mobile Ephemeral Plan",
+      prompt: "Check mobile ephemeral",
+      runCount: 0,
+      succeededRunCount: 0,
+      recentRuns: [],
+    });
+
+    const client = createMockClient({ plans: hostAPlans });
+    client.scheduleWorkbenchListPlans.mockImplementation(async () => ({
+      requestId: "req-plans-mobile",
+      plans: [...hostAPlans],
+    }));
+    client.scheduleCreate.mockImplementationOnce(async () => {
+      hostAPlans = [createdMobilePlan];
+      return {
+        requestId: "req-create-mobile",
+        schedule: createdMobilePlan,
+        error: null,
+      };
+    });
+
+    installHosts([{ serverId: "host-a", label: "Host A", client }]);
+    await renderHarness(<SchedulesScreen />);
+    await waitForSelector('[data-testid="schedule-workbench-compact-list"]');
+
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedules-new"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-project-trigger"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-project-option-proj-a"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-model-trigger"]')).click();
+    });
+    const modelOption = await waitForOptionByText("GPT-5.4");
+    await act(async () => {
+      modelOption.click();
+    });
+    await page
+      .elementLocator(await waitForSelector('[data-testid="schedule-name-input"]'))
+      .fill("Mobile Ephemeral Plan");
+    await page
+      .elementLocator(await waitForSelector('[data-testid="schedule-prompt-input"]'))
+      .fill("Check mobile ephemeral");
+
+    const createSubmit = (await waitForSelector(
+      '[data-testid="schedule-form-submit"]',
+    )) as HTMLButtonElement;
+    await expect.poll(() => createSubmit.disabled).toBe(false);
+    await act(async () => {
+      createSubmit.click();
+    });
+
+    await waitForSelector('[data-testid="schedule-workbench-compact-detail"]');
+    await waitForSelector('[data-testid="schedule-action-run-now"]');
+    await expect.poll(() => client.scheduleWorkbenchListPlans.mock.calls.length).toBeGreaterThan(1);
+
+    // Another client deletes the confirmed plan remotely.
+    hostAPlans = [];
+    await act(async () => {
+      await queryClient.invalidateQueries();
+    });
+
+    await waitForSelector('[data-testid="schedule-workbench-compact-list"]');
+    await waitForText("No active schedules");
+    expect(container.querySelector('[data-testid="schedule-workbench-compact-detail"]')).toBeNull();
+    expect(container.querySelector('[data-testid="schedule-action-run-now"]')).toBeNull();
+    expect(container.querySelector('[data-testid="schedule-action-toggle-pause"]')).toBeNull();
+    expect(container.querySelector('[data-testid="schedule-compact-open-config"]')).toBeNull();
+    expect(container.querySelector('[data-testid="schedule-run-reader"]')).toBeNull();
+  });
+
+  it.each(["desktop", "compact"] as const)(
+    "keeps %s config mounted while Host A reconnects onto an uncached query key",
+    async (layout) => {
+      const compact = layout === "compact";
+      mockCompactState.isCompact = compact;
+      if (compact) await page.viewport(390, 760);
+      const configId = compact
+        ? "schedule-workbench-compact-config"
+        : "schedule-workbench-right-config";
+      const planA = makePlan({
+        id: "sched-a",
+        name: "Host A Plan",
+        prompt: "Check Host A",
+      });
+      const planB = makePlan({
+        id: "sched-b",
+        name: "Host B Plan",
+        prompt: "Check Host B",
+        target: {
+          type: "new-agent",
+          config: { provider: "codex", cwd: "/repo/beta", archiveOnFinish: false },
+        },
+      });
+
+      let hostAPlans: ScheduleWorkbenchPlan[] = [planA];
+      const clientA = createMockClient({ plans: hostAPlans });
+      clientA.scheduleWorkbenchListPlans.mockImplementation(async () => ({
+        requestId: "req-plans-a",
+        plans: [...hostAPlans],
+      }));
+      const clientB = createMockClient({ plans: [planB] });
+
+      // Start with Host A alone so the combined (host-a:supported|host-b:supported) key has no cache yet.
+      installHosts([
+        { serverId: "host-a", label: "Host A", client: clientA, connectionStatus: "online" },
+      ]);
+
+      await renderHarness(<SchedulesScreen />);
+      await waitForText("Host A Plan");
+
+      if (compact) {
+        await page
+          .getByTestId(`schedule-workbench-plan-${scheduleCompositeKey("host-a", planA.id)}`)
+          .click();
+      }
+      const openConfig = compact ? "schedule-compact-open-config" : "schedule-action-toggle-config";
+      await act(async () => {
+        (await waitForSelector(`[data-testid="${openConfig}"]`)).click();
+      });
+      const nameInput = (await waitForSelector(
+        '[data-testid="schedule-name-input"]',
+      )) as HTMLInputElement;
+      await page.elementLocator(nameInput).fill("Unsaved Host A Draft");
+
+      // Host A goes offline while Host B is online and returns [planB] (without planA and without host-a errors).
+      await act(async () => {
+        installHosts([
+          { serverId: "host-a", label: "Host A", client: clientA, connectionStatus: "offline" },
+          { serverId: "host-b", label: "Host B", client: clientB, connectionStatus: "online" },
+        ]);
+      });
+      await expect.poll(() => clientB.scheduleWorkbenchListPlans.mock.calls.length).toBe(1);
+      await expect.poll(() => queryClient.isFetching()).toBe(0);
+
+      // Host A reconnects onto the uncached (host-a:supported|host-b:supported) query key with a delayed response.
+      // During this window, keepPreviousData serves Host B's list while Host A's live capability is already "supported".
+      const delayedReconnectPlansA = Promise.withResolvers<{
+        requestId: string;
+        plans: ScheduleWorkbenchPlan[];
+      }>();
+      const reconnectStarted = vi.fn(() => delayedReconnectPlansA.promise);
+      clientA.scheduleWorkbenchListPlans.mockImplementationOnce(reconnectStarted);
+
+      await act(async () => {
+        installHosts([
+          { serverId: "host-a", label: "Host A", client: clientA, connectionStatus: "online" },
+          { serverId: "host-b", label: "Host B", client: clientB, connectionStatus: "online" },
+        ]);
+      });
+      await expect.poll(() => reconnectStarted.mock.calls.length).toBe(1);
+      await expect.element(page.getByTestId(configId)).toBeVisible();
+      await expect.element(page.getByTestId("schedule-name-input")).toBeVisible();
+      expect(container.querySelector('[data-testid="schedule-name-input"]')).toBe(nameInput);
+      expect(nameInput.value).toBe("Unsaved Host A Draft");
+      await expect.element(page.getByTestId("schedule-form-submit")).toBeDisabled();
+      expect(container.querySelector('[data-testid="schedule-config-delete"]')).toBeNull();
+      if (!compact) {
+        await expect.element(page.getByTestId("schedule-action-run-now")).toBeDisabled();
+        await expect.element(page.getByTestId("schedule-action-toggle-pause")).toBeDisabled();
+      }
+
+      // Resolve Host A's real authoritative response: config stays open and unsaved draft is preserved.
+      await act(async () => {
+        delayedReconnectPlansA.resolve({
+          requestId: "req-plans-a-reconnect",
+          plans: [planA],
+        });
+        await Promise.resolve();
+      });
+
+      await expect.element(page.getByTestId("schedule-form-submit")).toBeEnabled();
+      await expect.element(page.getByTestId("schedule-config-delete")).toBeEnabled();
+      expect(container.querySelector('[data-testid="schedule-name-input"]')).toBe(nameInput);
+      expect(nameInput.value).toBe("Unsaved Host A Draft");
+
+      // Once Host A later returns an authoritative list without planA (real remote deletion),
+      // the screen clears the deleted plan, closes config, and removes stale actions.
+      hostAPlans = [];
+      await act(async () => {
+        await queryClient.invalidateQueries();
+      });
+      await expect.element(page.getByTestId(configId)).not.toBeInTheDocument();
+      await waitForSelector(
+        compact
+          ? '[data-testid="schedule-workbench-compact-list"]'
+          : '[data-testid="schedule-workbench-no-selection"]',
+      );
+      expect(container.querySelector('[data-testid="schedule-action-run-now"]')).toBeNull();
+      expect(container.querySelector('[data-testid="schedule-action-toggle-pause"]')).toBeNull();
+    },
+  );
 });

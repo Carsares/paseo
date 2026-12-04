@@ -26,6 +26,7 @@ import {
   fetchAggregatedScheduleWorkbenchPlans,
   materializeScheduleWorkbenchHostCapabilities,
   resolveScheduleWorkbenchHostCapabilities,
+  scheduleRunCompositeKey,
   scheduleWorkbenchPlansQueryBaseKey,
   scheduleWorkbenchPlansQueryKey,
   scheduleWorkbenchRunsQueryBaseKey,
@@ -47,6 +48,7 @@ const EMPTY_PLANS: ScheduleWorkbenchPlanEntry[] = [];
 const EMPTY_HOST_ERRORS: ScheduleHostError[] = [];
 const EMPTY_UNSUPPORTED_HOSTS: ScheduleHostInput[] = [];
 const EMPTY_SERVER_IDS: string[] = [];
+const EMPTY_SERVER_ID_SET: ReadonlySet<string> = new Set();
 const EMPTY_CAPABILITY_MAP: ReadonlyMap<string, ScheduleWorkbenchHostCapability> = new Map();
 const EMPTY_RUNS: ScheduleWorkbenchRun[] = [];
 
@@ -61,6 +63,8 @@ export interface UseScheduleWorkbenchPlansOptions {
 
 export interface UseScheduleWorkbenchPlansResult {
   plans: ScheduleWorkbenchPlanEntry[];
+  authoritativePlans: ScheduleWorkbenchPlanEntry[];
+  authoritativeServerIds: ReadonlySet<string>;
   refetch: () => void;
   loadState: ScheduleWorkbenchLoadState;
   hostErrors: ScheduleHostError[];
@@ -136,6 +140,8 @@ function derivePlansLoadState(
 function buildDisabledPlansResult(refetch: () => void): UseScheduleWorkbenchPlansResult {
   return {
     plans: EMPTY_PLANS,
+    authoritativePlans: EMPTY_PLANS,
+    authoritativeServerIds: EMPTY_SERVER_ID_SET,
     refetch,
     loadState: { status: "loading" },
     hostErrors: EMPTY_HOST_ERRORS,
@@ -152,6 +158,36 @@ function buildDisabledPlansResult(refetch: () => void): UseScheduleWorkbenchPlan
   };
 }
 
+export function resolveAuthoritativeWorkbenchPlans(input: {
+  data: FetchScheduleWorkbenchPlansState | undefined;
+  isPlaceholderData: boolean;
+  capabilityByServerId: ReadonlyMap<string, ScheduleWorkbenchHostCapability>;
+}): {
+  authoritativePlans: ScheduleWorkbenchPlanEntry[];
+  authoritativeServerIds: ReadonlySet<string>;
+} {
+  if (input.isPlaceholderData || input.data?.status !== "loaded") {
+    return {
+      authoritativePlans: EMPTY_PLANS,
+      authoritativeServerIds: EMPTY_SERVER_ID_SET,
+    };
+  }
+  const failedServerIds = new Set(input.data.hostErrors.map((error) => error.serverId));
+  const authoritativeServerIds = new Set<string>();
+  for (const serverId of input.data.supportedServerIds) {
+    if (
+      !failedServerIds.has(serverId) &&
+      input.capabilityByServerId.get(serverId) === "supported"
+    ) {
+      authoritativeServerIds.add(serverId);
+    }
+  }
+  return {
+    authoritativePlans: input.data.plans,
+    authoritativeServerIds,
+  };
+}
+
 function plansPollInterval(data: FetchScheduleWorkbenchPlansState | undefined): number {
   if (data?.status !== "loaded") {
     return POLL_IDLE_MS;
@@ -164,6 +200,8 @@ function plansPollInterval(data: FetchScheduleWorkbenchPlansState | undefined): 
 
 function buildEnabledPlansResult(input: {
   data: FetchScheduleWorkbenchPlansState | undefined;
+  authoritativePlans: ScheduleWorkbenchPlanEntry[];
+  authoritativeServerIds: ReadonlySet<string>;
   capabilities: ReturnType<typeof resolveScheduleWorkbenchHostCapabilities>;
   isLoading: boolean;
   isError: boolean;
@@ -185,6 +223,8 @@ function buildEnabledPlansResult(input: {
 
   return {
     plans,
+    authoritativePlans: input.authoritativePlans,
+    authoritativeServerIds: input.authoritativeServerIds,
     refetch: input.refetch,
     loadState,
     hostErrors,
@@ -243,6 +283,16 @@ export function useScheduleWorkbenchPlans(
       : false,
   });
 
+  const authoritative = useMemo(
+    () =>
+      resolveAuthoritativeWorkbenchPlans({
+        data: query.data,
+        isPlaceholderData: query.isPlaceholderData,
+        capabilityByServerId: capabilities.byServerId,
+      }),
+    [capabilities.byServerId, query.data, query.isPlaceholderData],
+  );
+
   const refetch = useCallback(() => {
     if (!enabled) {
       return;
@@ -256,6 +306,8 @@ export function useScheduleWorkbenchPlans(
 
   return buildEnabledPlansResult({
     data: query.data,
+    authoritativePlans: authoritative.authoritativePlans,
+    authoritativeServerIds: authoritative.authoritativeServerIds,
     capabilities,
     isLoading: query.isLoading,
     isError: query.isError,
@@ -480,6 +532,7 @@ export interface UseScheduleWorkbenchRunResultOptions {
 }
 
 export interface UseScheduleWorkbenchRunResultState {
+  resultKey: string | null;
   state: ScheduleRunResult["state"] | null;
   source: ScheduleRunResult["source"];
   text: string;
@@ -493,6 +546,40 @@ export interface UseScheduleWorkbenchRunResultState {
   loadMore: () => Promise<void>;
   reload: () => Promise<void>;
 }
+
+export interface RunResultSnapshot {
+  ownerKey: string | null;
+  generation: number;
+  state: ScheduleRunResult["state"] | null;
+  source: ScheduleRunResult["source"];
+  text: string;
+  loadedBytes: number;
+  totalBytes: number;
+  nextOffset: number | null;
+  isLoading: boolean;
+  isLoadingMore: boolean;
+  errorMessage: string | null;
+}
+
+interface BoundResultCursor {
+  ownerKey: string;
+  generation: number;
+  offset: number;
+}
+
+export const EMPTY_RUN_RESULT_SNAPSHOT: RunResultSnapshot = {
+  ownerKey: null,
+  generation: 0,
+  state: null,
+  source: null,
+  text: "",
+  loadedBytes: 0,
+  totalBytes: 0,
+  nextOffset: null,
+  isLoading: false,
+  isLoadingMore: false,
+  errorMessage: null,
+};
 
 const textEncoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
 
@@ -513,6 +600,136 @@ function resolveInitialLoadedBytes(result: ScheduleRunResult, chunkText: string)
   return utf8ByteLength(chunkText);
 }
 
+function makeBoundCursor(
+  ownerKey: string,
+  generation: number,
+  offset: number | null,
+): BoundResultCursor | null {
+  if (offset === null) {
+    return null;
+  }
+  return { ownerKey, generation, offset };
+}
+
+function resolveActiveBoundCursor(input: {
+  targetKey: string | null;
+  activeKey: string | null;
+  generation: number;
+  cursor: BoundResultCursor | null;
+  inFlight: BoundResultCursor | null;
+}): BoundResultCursor | null {
+  if (
+    input.targetKey === null ||
+    input.activeKey !== input.targetKey ||
+    input.cursor === null ||
+    input.inFlight !== null ||
+    input.cursor.ownerKey !== input.targetKey ||
+    input.cursor.generation !== input.generation
+  ) {
+    return null;
+  }
+  return input.cursor;
+}
+
+function beginRunResultLoadMore(
+  prev: RunResultSnapshot,
+  input: { ownerKey: string; generation: number },
+): RunResultSnapshot {
+  if (prev.ownerKey !== input.ownerKey || prev.generation !== input.generation) {
+    return prev;
+  }
+  return { ...prev, isLoadingMore: true, errorMessage: null };
+}
+
+export function beginRunResultInitialLoad(ownerKey: string, generation: number): RunResultSnapshot {
+  return {
+    ...EMPTY_RUN_RESULT_SNAPSHOT,
+    ownerKey,
+    generation,
+    isLoading: true,
+  };
+}
+
+export function applyRunResultInitialSuccess(
+  prev: RunResultSnapshot,
+  input: { ownerKey: string; generation: number; result: ScheduleRunResult },
+): RunResultSnapshot {
+  if (prev.ownerKey !== input.ownerKey || prev.generation !== input.generation) {
+    return prev;
+  }
+  const chunkText = input.result.text ?? "";
+  return {
+    ownerKey: input.ownerKey,
+    generation: input.generation,
+    state: input.result.state,
+    source: input.result.source,
+    text: chunkText,
+    loadedBytes: resolveInitialLoadedBytes(input.result, chunkText),
+    totalBytes: input.result.totalBytes,
+    nextOffset: input.result.nextOffset,
+    isLoading: false,
+    isLoadingMore: false,
+    errorMessage: null,
+  };
+}
+
+export function applyRunResultPageSuccess(
+  prev: RunResultSnapshot,
+  input: { ownerKey: string; generation: number; result: ScheduleRunResult },
+): RunResultSnapshot {
+  if (prev.ownerKey !== input.ownerKey || prev.generation !== input.generation) {
+    return prev;
+  }
+  const chunkText = input.result.text ?? "";
+  const nextLoadedBytes = input.result.nextOffset ?? input.result.totalBytes;
+  return {
+    ...prev,
+    state: input.result.state,
+    source: input.result.source,
+    text: prev.text + chunkText,
+    loadedBytes: nextLoadedBytes,
+    totalBytes: input.result.totalBytes,
+    nextOffset: input.result.nextOffset,
+    isLoadingMore: false,
+    errorMessage: null,
+  };
+}
+
+export function applyRunResultError(
+  prev: RunResultSnapshot,
+  input: { ownerKey: string; generation: number; errorMessage: string },
+): RunResultSnapshot {
+  if (prev.ownerKey !== input.ownerKey || prev.generation !== input.generation) {
+    return prev;
+  }
+  return {
+    ...prev,
+    isLoading: false,
+    isLoadingMore: false,
+    errorMessage: input.errorMessage,
+  };
+}
+
+export function selectBoundRunResult(
+  snapshot: RunResultSnapshot,
+  targetKey: string | null,
+): Omit<UseScheduleWorkbenchRunResultState, "loadMore" | "reload"> {
+  const matchesTarget = targetKey !== null && snapshot.ownerKey === targetKey;
+  return {
+    resultKey: matchesTarget ? snapshot.ownerKey : null,
+    state: matchesTarget ? snapshot.state : null,
+    source: matchesTarget ? snapshot.source : null,
+    text: matchesTarget ? snapshot.text : "",
+    loadedBytes: matchesTarget ? snapshot.loadedBytes : 0,
+    totalBytes: matchesTarget ? snapshot.totalBytes : 0,
+    nextOffset: matchesTarget ? snapshot.nextOffset : null,
+    hasMore: matchesTarget && snapshot.nextOffset !== null,
+    isLoading: matchesTarget ? snapshot.isLoading : targetKey !== null,
+    isLoadingMore: matchesTarget && snapshot.isLoadingMore,
+    errorMessage: matchesTarget ? snapshot.errorMessage : null,
+  };
+}
+
 export function useScheduleWorkbenchRunResult(
   options: UseScheduleWorkbenchRunResultOptions,
 ): UseScheduleWorkbenchRunResultState {
@@ -521,57 +738,67 @@ export function useScheduleWorkbenchRunResult(
 
   const targetKey =
     enabled && serverId && scheduleId && runId
-      ? `${serverId}\u0000${scheduleId}\u0000${runId}`
+      ? scheduleRunCompositeKey(serverId, scheduleId, runId)
       : null;
 
-  const [state, setState] = useState<ScheduleRunResult["state"] | null>(null);
-  const [source, setSource] = useState<ScheduleRunResult["source"]>(null);
-  const [text, setText] = useState("");
-  const [loadedBytes, setLoadedBytes] = useState(0);
-  const [totalBytes, setTotalBytes] = useState(0);
-  const [nextOffset, setNextOffset] = useState<number | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
-  const [isLoadingMore, setIsLoadingMore] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [snapshot, setSnapshot] = useState<RunResultSnapshot>(EMPTY_RUN_RESULT_SNAPSHOT);
 
   const activeKeyRef = useRef<string | null>(targetKey);
   const generationRef = useRef(0);
-  const inFlightOffsetRef = useRef<number | null>(null);
-  const nextOffsetRef = useRef<number | null>(null);
+  const inFlightRef = useRef<BoundResultCursor | null>(null);
+  const cursorRef = useRef<BoundResultCursor | null>(null);
+  const pendingInitialTargetKeyRef = useRef<string | null>(null);
+  const prevRunStatusRef = useRef<ScheduleWorkbenchRun["status"] | null>(runStatus);
+  const prevTargetKeyRef = useRef<string | null>(null);
+  const prevCapabilityRef = useRef<ScheduleWorkbenchHostCapability | null>(hostCapability);
 
   activeKeyRef.current = targetKey;
-  nextOffsetRef.current = nextOffset;
+
+  useEffect(() => {
+    return () => {
+      generationRef.current += 1;
+      inFlightRef.current = null;
+      cursorRef.current = null;
+      pendingInitialTargetKeyRef.current = null;
+      prevTargetKeyRef.current = null;
+    };
+  }, []);
 
   const fetchInitial = useCallback(async () => {
     if (!enabled || !serverId || !scheduleId || !runId || !targetKey) {
       return;
     }
+    const capturedKey = targetKey;
     const generation = generationRef.current + 1;
     generationRef.current = generation;
-    inFlightOffsetRef.current = 0;
+    cursorRef.current = null;
+    inFlightRef.current = { ownerKey: capturedKey, generation, offset: 0 };
+    pendingInitialTargetKeyRef.current = null;
 
-    setIsLoading(true);
-    setIsLoadingMore(false);
-    setErrorMessage(null);
-    setText("");
-    setLoadedBytes(0);
-    setTotalBytes(0);
-    setNextOffset(null);
-    setState(null);
-    setSource(null);
+    setSnapshot(beginRunResultInitialLoad(capturedKey, generation));
 
     if (hostCapability !== "supported") {
-      inFlightOffsetRef.current = null;
-      setErrorMessage(resolveCapabilityUnavailableMessage(hostCapability));
-      setIsLoading(false);
+      inFlightRef.current = null;
+      setSnapshot((prev) =>
+        applyRunResultError(prev, {
+          ownerKey: capturedKey,
+          generation,
+          errorMessage: resolveCapabilityUnavailableMessage(hostCapability),
+        }),
+      );
       return;
     }
 
     const client = runtime.getClient(serverId);
     if (!client) {
-      inFlightOffsetRef.current = null;
-      setErrorMessage("Host unavailable");
-      setIsLoading(false);
+      inFlightRef.current = null;
+      setSnapshot((prev) =>
+        applyRunResultError(prev, {
+          ownerKey: capturedKey,
+          generation,
+          errorMessage: "Host unavailable",
+        }),
+      );
       return;
     }
 
@@ -581,45 +808,47 @@ export function useScheduleWorkbenchRunResult(
         runId,
         offset: 0,
       });
-      if (activeKeyRef.current !== targetKey || generationRef.current !== generation) {
+      if (activeKeyRef.current !== capturedKey || generationRef.current !== generation) {
         return;
       }
-      const chunkText = response.result.text ?? "";
-      setState(response.result.state);
-      setSource(response.result.source);
-      setText(chunkText);
-      setLoadedBytes(resolveInitialLoadedBytes(response.result, chunkText));
-      setTotalBytes(response.result.totalBytes);
-      setNextOffset(response.result.nextOffset);
-      nextOffsetRef.current = response.result.nextOffset;
+      cursorRef.current =
+        response.result.nextOffset !== null
+          ? { ownerKey: capturedKey, generation, offset: response.result.nextOffset }
+          : null;
+      setSnapshot((prev) =>
+        applyRunResultInitialSuccess(prev, {
+          ownerKey: capturedKey,
+          generation,
+          result: response.result,
+        }),
+      );
     } catch (error) {
-      if (activeKeyRef.current !== targetKey || generationRef.current !== generation) {
+      if (activeKeyRef.current !== capturedKey || generationRef.current !== generation) {
         return;
       }
-      setErrorMessage(extractScheduleRpcErrorMessage(error));
+      setSnapshot((prev) =>
+        applyRunResultError(prev, {
+          ownerKey: capturedKey,
+          generation,
+          errorMessage: extractScheduleRpcErrorMessage(error),
+        }),
+      );
     } finally {
-      if (activeKeyRef.current === targetKey && generationRef.current === generation) {
-        inFlightOffsetRef.current = null;
-        setIsLoading(false);
+      if (activeKeyRef.current === capturedKey && generationRef.current === generation) {
+        inFlightRef.current = null;
       }
     }
   }, [enabled, hostCapability, runId, runtime, scheduleId, serverId, targetKey]);
 
-  const prevRunStatusRef = useRef<ScheduleWorkbenchRun["status"] | null>(runStatus);
-  const prevTargetKeyRef = useRef<string | null>(null);
-  const prevCapabilityRef = useRef<ScheduleWorkbenchHostCapability | null>(hostCapability);
-
   useEffect(() => {
     const targetChanged = prevTargetKeyRef.current !== targetKey;
     const statusFinished =
-      prevTargetKeyRef.current === targetKey &&
+      !targetChanged &&
       prevRunStatusRef.current === "running" &&
       runStatus !== null &&
       runStatus !== "running";
     const becameSupported =
-      prevTargetKeyRef.current === targetKey &&
-      prevCapabilityRef.current !== "supported" &&
-      hostCapability === "supported";
+      !targetChanged && prevCapabilityRef.current !== "supported" && hostCapability === "supported";
 
     prevTargetKeyRef.current = targetKey;
     prevRunStatusRef.current = runStatus;
@@ -627,93 +856,108 @@ export function useScheduleWorkbenchRunResult(
 
     if (!targetKey) {
       generationRef.current += 1;
-      inFlightOffsetRef.current = null;
-      setState(null);
-      setSource(null);
-      setText("");
-      setLoadedBytes(0);
-      setTotalBytes(0);
-      setNextOffset(null);
-      setIsLoading(false);
-      setIsLoadingMore(false);
-      setErrorMessage(null);
+      inFlightRef.current = null;
+      cursorRef.current = null;
+      pendingInitialTargetKeyRef.current = null;
+      setSnapshot(EMPTY_RUN_RESULT_SNAPSHOT);
       return;
+    }
+
+    if (targetChanged) {
+      generationRef.current += 1;
+      inFlightRef.current = null;
+      cursorRef.current = null;
+      pendingInitialTargetKeyRef.current = targetKey;
+      setSnapshot(EMPTY_RUN_RESULT_SNAPSHOT);
+    } else if (statusFinished) {
+      pendingInitialTargetKeyRef.current = targetKey;
     }
 
     if (hostCapability === "connecting") {
       return;
     }
 
-    if (targetChanged || statusFinished || becameSupported) {
+    const hasPendingInitial = pendingInitialTargetKeyRef.current === targetKey;
+    if (targetChanged || statusFinished || becameSupported || hasPendingInitial) {
       void fetchInitial();
     }
   }, [fetchInitial, hostCapability, runStatus, targetKey]);
 
   const loadMore = useCallback(async () => {
-    const offset = nextOffsetRef.current;
-    const canLoadOffset =
-      Boolean(targetKey) &&
-      prevTargetKeyRef.current === targetKey &&
-      offset !== null &&
-      inFlightOffsetRef.current === null;
-    if (!canLoadOffset || !serverId || !scheduleId || !runId) {
+    const cursor = resolveActiveBoundCursor({
+      targetKey,
+      activeKey: activeKeyRef.current,
+      generation: generationRef.current,
+      cursor: cursorRef.current,
+      inFlight: inFlightRef.current,
+    });
+    if (!cursor || !serverId || !scheduleId || !runId || hostCapability === "connecting") {
       return;
     }
+    const {
+      ownerKey: capturedKey,
+      generation: capturedGeneration,
+      offset: capturedOffset,
+    } = cursor;
+
     const client = hostCapability === "supported" ? runtime.getClient(serverId) : null;
     if (!client) {
-      setErrorMessage(resolveCapabilityUnavailableMessage(hostCapability));
+      setSnapshot((prev) =>
+        applyRunResultError(prev, {
+          ownerKey: capturedKey,
+          generation: capturedGeneration,
+          errorMessage: resolveCapabilityUnavailableMessage(hostCapability),
+        }),
+      );
       return;
     }
 
-    const generation = generationRef.current;
-    inFlightOffsetRef.current = offset;
-    setIsLoadingMore(true);
-    setErrorMessage(null);
+    inFlightRef.current = cursor;
+    setSnapshot((prev) =>
+      beginRunResultLoadMore(prev, { ownerKey: capturedKey, generation: capturedGeneration }),
+    );
 
     try {
       const response = await client.scheduleWorkbenchGetRunResult({
         scheduleId,
         runId,
-        offset,
+        offset: capturedOffset,
       });
-      const isCurrent = activeKeyRef.current === targetKey && generationRef.current === generation;
-      if (!isCurrent) {
+      if (activeKeyRef.current !== capturedKey || generationRef.current !== capturedGeneration) {
         return;
       }
-      const chunkText = response.result.text ?? "";
-      const nextLoadedBytes = response.result.nextOffset ?? response.result.totalBytes;
-
-      setState(response.result.state);
-      setSource(response.result.source);
-      setText((prev) => prev + chunkText);
-      setLoadedBytes(nextLoadedBytes);
-      setTotalBytes(response.result.totalBytes);
-      setNextOffset(response.result.nextOffset);
-      nextOffsetRef.current = response.result.nextOffset;
+      cursorRef.current = makeBoundCursor(
+        capturedKey,
+        capturedGeneration,
+        response.result.nextOffset,
+      );
+      setSnapshot((prev) =>
+        applyRunResultPageSuccess(prev, {
+          ownerKey: capturedKey,
+          generation: capturedGeneration,
+          result: response.result,
+        }),
+      );
     } catch (error) {
-      if (activeKeyRef.current === targetKey && generationRef.current === generation) {
-        setErrorMessage(extractScheduleRpcErrorMessage(error));
+      if (activeKeyRef.current === capturedKey && generationRef.current === capturedGeneration) {
+        setSnapshot((prev) =>
+          applyRunResultError(prev, {
+            ownerKey: capturedKey,
+            generation: capturedGeneration,
+            errorMessage: extractScheduleRpcErrorMessage(error),
+          }),
+        );
       }
     } finally {
-      if (activeKeyRef.current === targetKey && generationRef.current === generation) {
-        inFlightOffsetRef.current = null;
-        setIsLoadingMore(false);
+      if (activeKeyRef.current === capturedKey && generationRef.current === capturedGeneration) {
+        inFlightRef.current = null;
       }
     }
   }, [hostCapability, runId, runtime, scheduleId, serverId, targetKey]);
 
-  const belongsToTarget = prevTargetKeyRef.current === targetKey;
+  const bound = selectBoundRunResult(snapshot, targetKey);
   return {
-    state: belongsToTarget ? state : null,
-    source: belongsToTarget ? source : null,
-    text: belongsToTarget ? text : "",
-    loadedBytes: belongsToTarget ? loadedBytes : 0,
-    totalBytes: belongsToTarget ? totalBytes : 0,
-    nextOffset: belongsToTarget ? nextOffset : null,
-    hasMore: belongsToTarget && nextOffset !== null,
-    isLoading: belongsToTarget ? isLoading : targetKey !== null,
-    isLoadingMore: belongsToTarget && isLoadingMore,
-    errorMessage: belongsToTarget ? errorMessage : null,
+    ...bound,
     loadMore,
     reload: fetchInitial,
   };

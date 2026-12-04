@@ -1500,6 +1500,71 @@ type ProviderHistoryEntry =
   | { type: "turn_completed"; metrics: AgentMetric[]; turnId?: string }
   | { type: "session_metrics"; metrics: AgentMetric[] };
 
+type ReplayHistoryRow = Extract<ProviderHistoryEntry, { type: "row" }>;
+
+function reconcileClaudeReplayReportTurns(
+  entries: ProviderHistoryEntry[],
+  lookup: (row: ReplayHistoryRow) => ReplayTopicStamp | undefined,
+): void {
+  const nativeTurns = new Map<string, ReplayHistoryRow[]>();
+  for (const entry of entries) {
+    if (entry.type === "row") {
+      const { turnId, provider } = entry.event;
+      if (provider !== "claude" || !turnId?.startsWith("claude-history:")) continue;
+      const rows = nativeTurns.get(turnId);
+      if (rows) rows.push(entry);
+      else nativeTurns.set(turnId, [entry]);
+      continue;
+    }
+    if (entry.type !== "turn_completed" || !entry.turnId) continue;
+    const rows = nativeTurns.get(entry.turnId);
+    if (!rows) continue;
+    nativeTurns.delete(entry.turnId);
+
+    const members = rows.map((row) => ({ row, stamp: lookup(row) }));
+    const scoped = members.some(({ row, stamp }) => {
+      const { item } = row.event;
+      return (
+        stamp ||
+        (item.type === "tool_call" &&
+          (item.agentMessage?.taskId || item.agentMessage?.rootMessageId))
+      );
+    });
+    if (!scoped) continue;
+
+    // Native replay proves the boundary. Only daemon stamps can link that boundary
+    // to a managed topic turn, and both the delivery and the final reply must match.
+    const completed = resolveClaudeReplayReportStamp(members);
+    entry.turnId = completed?.turnId;
+    for (const row of rows) {
+      row.event = { ...row.event, turnId: undefined, ...completed };
+    }
+  }
+}
+
+function resolveClaudeReplayReportStamp(
+  members: Array<{ row: ReplayHistoryRow; stamp: ReplayTopicStamp | undefined }>,
+): ReplayTopicStamp | undefined {
+  let finalReply: ReplayTopicStamp | undefined;
+  for (const { row, stamp } of members) {
+    if (row.event.item.type === "assistant_message") finalReply = stamp;
+  }
+  if (!finalReply) return;
+  for (const { row, stamp } of members) {
+    if (stamp && !isDeepStrictEqual(stamp, finalReply)) return;
+    const { item } = row.event;
+    if (item.type !== "tool_call" || !item.agentMessage?.reportStatus) continue;
+    const { taskId, rootMessageId } = item.agentMessage;
+    if (
+      !stamp ||
+      (taskId && taskId !== stamp.taskId) ||
+      (rootMessageId && rootMessageId !== stamp.rootMessageId)
+    )
+      return;
+  }
+  return finalReply;
+}
+
 interface ReplayedTimelineRow {
   event: Extract<AgentStreamEvent, { type: "timeline" }>;
   row: AgentTimelineRow;
@@ -2164,6 +2229,10 @@ export class AgentManager {
   private readonly liveReplayTopicStamps = new WeakMap<
     ActiveManagedAgent,
     { turnId: string; entries: Map<string, string> }
+  >();
+  private readonly pendingReplayReportStamps = new WeakMap<
+    AgentSession,
+    { turnId: string; rows: AgentTimelineRow[] }
   >();
   private readonly previousStatuses = new Map<string, AgentLifecycleStatus>();
   private readonly backgroundTasks = new Set<Promise<void>>();
@@ -9752,7 +9821,20 @@ export class AgentManager {
   private rememberReplayTopicStamp(agentId: string, row: AgentTimelineRow): void {
     if (!this.topicHistoryDirectory || !row.topicKey || !row.turnId) return;
     const agent = this.agents.get(agentId);
-    if (!agent?.session || !agent.persistence?.sessionId) return;
+    if (!agent?.session) return;
+    if (!agent.persistence?.sessionId) {
+      // Claude can accept its first prompt before it announces the native session.
+      if (
+        agent.provider === "claude" &&
+        row.item.type === "tool_call" &&
+        row.item.agentMessage?.reportStatus
+      ) {
+        const pending = this.pendingReplayReportStamps.get(agent.session);
+        if (pending?.turnId === row.turnId) pending.rows.push(row);
+        else this.pendingReplayReportStamps.set(agent.session, { turnId: row.turnId, rows: [row] });
+      }
+      return;
+    }
     const keys = this.sessionReplayTopicKeys(agent, row.item, row.providerMessageId);
     if (!keys.length) return;
 
@@ -9807,7 +9889,32 @@ export class AgentManager {
     agent: ActiveManagedAgent,
     entries: ProviderHistoryEntry[],
   ): Promise<void> {
-    if (!this.topicHistoryDirectory || !agent.persistence?.sessionId) return;
+    const stamps = await this.readReplayTopicStamps(agent);
+    const lookup = ({ event }: ReplayHistoryRow) => {
+      if (!stamps.size) return;
+      const keys = this.sessionReplayTopicKeys(agent, event.item, event.historyAssistantMessageId);
+      return keys.map((key) => stamps.get(key)).find((candidate) => candidate !== undefined);
+    };
+    if (agent.provider === "claude") reconcileClaudeReplayReportTurns(entries, lookup);
+    if (!stamps.size) return;
+    for (const entry of entries) {
+      if (entry.type !== "row") continue;
+      const { event } = entry;
+      const stamp = lookup(entry);
+      if (!stamp || (event.turnId && event.turnId !== stamp.turnId)) continue;
+      entry.event = {
+        ...event,
+        turnId: event.turnId ?? stamp.turnId,
+        ...(!event.topicKey ? stamp : {}),
+      };
+    }
+  }
+
+  private async readReplayTopicStamps(
+    agent: ActiveManagedAgent,
+  ): Promise<Map<string, ReplayTopicStamp>> {
+    const stamps = new Map<string, ReplayTopicStamp>();
+    if (!this.topicHistoryDirectory || !agent.persistence?.sessionId) return stamps;
     await this.topicHistoryWrites.get(agent.id);
     let contents: string;
     try {
@@ -9815,9 +9922,8 @@ export class AgentManager {
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT")
         this.logger.warn({ err, agentId: agent.id }, "Failed to read timeline topic attribution");
-      return;
+      return stamps;
     }
-    const stamps = new Map<string, ReplayTopicStamp>();
     for (const line of contents.split("\n")) {
       if (!line) continue;
       try {
@@ -9829,18 +9935,7 @@ export class AgentManager {
         // An incomplete append cannot erase earlier complete entries.
       }
     }
-    for (const entry of entries) {
-      if (entry.type !== "row") continue;
-      const { event } = entry;
-      const keys = this.sessionReplayTopicKeys(agent, event.item, event.historyAssistantMessageId);
-      const stamp = keys.map((key) => stamps.get(key)).find((candidate) => candidate !== undefined);
-      if (!stamp || (event.turnId && event.turnId !== stamp.turnId)) continue;
-      entry.event = {
-        ...event,
-        turnId: event.turnId ?? stamp.turnId,
-        ...(!event.topicKey ? stamp : {}),
-      };
-    }
+    return stamps;
   }
 
   private async restoreReportSummaries(
@@ -17265,6 +17360,12 @@ export class AgentManager {
     const previousSessionId = agent.persistence?.sessionId ?? null;
     this.refreshSessionPersistence(agent);
     if (agent.persistence?.sessionId !== previousSessionId) {
+      const pending = this.pendingReplayReportStamps.get(agent.session);
+      if (pending) {
+        this.pendingReplayReportStamps.delete(agent.session);
+        if (pending.turnId === agent.activeForegroundTurnId)
+          for (const row of pending.rows) this.rememberReplayTopicStamp(agent.id, row);
+      }
       this.emitState(agent);
     }
     void this.refreshRuntimeInfo(agent);

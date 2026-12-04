@@ -510,8 +510,10 @@ export function ScheduleRunReader({
   const isCompact = useIsCompactFormFactor();
   const [measuredWidth, setMeasuredWidth] = useState<number | null>(null);
   const [internalTab, setInternalTab] = useState<"runs" | "output">("runs");
-  const [copiedRunId, setCopiedRunId] = useState<string | null>(null);
+  const [copiedRunKey, setCopiedRunKey] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copySeqRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const activeTab = compactTab ?? internalTab;
   const setActiveTab = onCompactTabChange ?? setInternalTab;
@@ -522,7 +524,10 @@ export function ScheduleRunReader({
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      copySeqRef.current += 1;
       if (copyTimerRef.current) {
         clearTimeout(copyTimerRef.current);
       }
@@ -533,6 +538,20 @@ export function ScheduleRunReader({
     () => runs.find((run) => run.runId === selectedRunId) ?? null,
     [runs, selectedRunId],
   );
+  const selectedRunKey = selectedRun
+    ? scheduleRunCompositeKey(entry.serverId, entry.plan.id, selectedRun.runId)
+    : null;
+  const activeRunKeyRef = useRef<string | null>(selectedRunKey);
+  activeRunKeyRef.current = selectedRunKey;
+
+  useEffect(() => {
+    copySeqRef.current += 1;
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopiedRunKey((current) => (current === selectedRunKey ? current : null));
+  }, [selectedRunKey]);
 
   const result = useScheduleWorkbenchRunResult({
     serverId: entry.serverId,
@@ -542,6 +561,28 @@ export function ScheduleRunReader({
     hostCapability,
     enabled: Boolean(selectedRun),
   });
+
+  const resultMatchesSelectedRun = selectedRunKey !== null && result.resultKey === selectedRunKey;
+  const boundResult = useMemo<UseScheduleWorkbenchRunResultState>(
+    () =>
+      resultMatchesSelectedRun
+        ? result
+        : {
+            ...result,
+            resultKey: null,
+            state: null,
+            source: null,
+            text: "",
+            loadedBytes: 0,
+            totalBytes: 0,
+            nextOffset: null,
+            hasMore: false,
+            isLoading: selectedRunKey !== null,
+            isLoadingMore: false,
+            errorMessage: null,
+          },
+    [result, resultMatchesSelectedRun, selectedRunKey],
+  );
 
   const handleSelectRunRow = useCallback(
     (runId: string) => {
@@ -553,25 +594,37 @@ export function ScheduleRunReader({
     [isCompact, measuredWidth, onSelectRun, setActiveTab],
   );
 
-  const clearCopiedForRun = useCallback((runId: string) => {
-    setCopiedRunId((current) => (current === runId ? null : current));
+  const clearCopiedForRun = useCallback((runKey: string) => {
+    setCopiedRunKey((current) => (current === runKey ? null : current));
   }, []);
 
   const handleCopy = useCallback(() => {
-    if (!selectedRun || !result.text) {
+    if (!selectedRunKey || !resultMatchesSelectedRun || !boundResult.text) {
       return;
     }
-    const runId = selectedRun.runId;
-    const textToCopy = result.text;
+    if (activeRunKeyRef.current !== selectedRunKey) {
+      return;
+    }
+    const capturedRunKey = selectedRunKey;
+    const textToCopy = boundResult.text;
+    const copySeq = copySeqRef.current + 1;
+    copySeqRef.current = copySeq;
     void (async () => {
       await copyToClipboard(textToCopy);
-      setCopiedRunId(runId);
+      if (
+        !mountedRef.current ||
+        copySeqRef.current !== copySeq ||
+        activeRunKeyRef.current !== capturedRunKey
+      ) {
+        return;
+      }
+      setCopiedRunKey(capturedRunKey);
       if (copyTimerRef.current) {
         clearTimeout(copyTimerRef.current);
       }
-      copyTimerRef.current = setTimeout(() => clearCopiedForRun(runId), 1800);
+      copyTimerRef.current = setTimeout(() => clearCopiedForRun(capturedRunKey), 1800);
     })();
-  }, [clearCopiedForRun, result.text, selectedRun]);
+  }, [boundResult.text, clearCopiedForRun, resultMatchesSelectedRun, selectedRunKey]);
 
   const handleOpenWorkspace = useCallback(() => {
     if (!selectedRun?.workspace.workspaceId) {
@@ -594,8 +647,11 @@ export function ScheduleRunReader({
   }, [onOpenArchive, selectedRun]);
 
   const handleLoadMoreResultPress = useCallback(() => {
+    if (!selectedRunKey || !resultMatchesSelectedRun) {
+      return;
+    }
     void result.loadMore();
-  }, [result]);
+  }, [result, resultMatchesSelectedRun, selectedRunKey]);
 
   const handleReloadResultPress = useCallback(() => {
     void result.reload();
@@ -603,7 +659,7 @@ export function ScheduleRunReader({
 
   const useSideBySide =
     !isCompact && (measuredWidth === null || measuredWidth >= SIDE_BY_SIDE_MIN_WIDTH);
-  const isCopied = Boolean(selectedRun && copiedRunId === selectedRun.runId);
+  const isCopied = Boolean(selectedRunKey && copiedRunKey === selectedRunKey);
 
   const runsColumn = (
     <View
@@ -659,7 +715,7 @@ export function ScheduleRunReader({
         <>
           <RunReaderHeader
             selectedRun={selectedRun}
-            hasText={result.text.length > 0}
+            hasText={boundResult.text.length > 0}
             isCopied={isCopied}
             onCopy={handleCopy}
             onOpenWorkspace={handleOpenWorkspace}
@@ -684,7 +740,7 @@ export function ScheduleRunReader({
             <RunArchiveAlert run={selectedRun} />
 
             <RunResultBody
-              result={result}
+              result={boundResult}
               onLoadMore={handleLoadMoreResultPress}
               onReload={handleReloadResultPress}
             />
