@@ -277,25 +277,33 @@ function locatedPermissions(
   view: TopicControlObservation | null,
   topicKey: string | undefined,
   openTopic: OpenTopic,
+  openOriginalPermission: OpenOriginalPermission,
 ): WorkspaceRequest[] {
   if (!view?.isCurrentTopic) return [];
-  const { isCurrentTopic } = view;
+  const { isCurrentTopic, watchLocatedPermission } = view;
   return [...(view.topics ?? [])].flatMap(([key, topic]) => {
     if ((topicKey && key !== topicKey) || !isCurrentTopic(key)) return [];
     return topicPermissions(topic)
       .filter((permission) => permission.state === "pending")
       .map((permission) => {
-        const requestKey = originalPermissionKey({
-          ...permission.turn,
+        const address: UnlocatedPermission = {
+          targetServerId: permission.turn.targetServerId,
+          targetAgentId: permission.turn.targetAgentId,
           sourceRequestId: permission.sourceRequestId,
-        });
+        };
+        const requestKey = originalPermissionKey(address);
         return {
           id: JSON.stringify([key, requestKey]),
           label:
             permission.request?.title || permission.request?.name || permission.sourceRequestId,
           kind: "permission",
           open: () => {
-            if (isCurrentTopic(key)) openTopic(topic.scope, { kind: "permission", requestKey });
+            if (!isCurrentTopic(key)) return;
+            if (view.access === "write" && watchLocatedPermission) {
+              void openOriginalPermission(address, watchLocatedPermission);
+              return;
+            }
+            openTopic(topic.scope, { kind: "permission", requestKey });
           },
         };
       });
@@ -493,7 +501,7 @@ function WorkspaceAuthorizationList({
   const requests = useMemo(() => {
     if (!canRead) return [];
     return [
-      ...locatedPermissions(view, topicKey, openTopic),
+      ...locatedPermissions(view, topicKey, openTopic, openOriginalPermission),
       ...(topicKey ? [] : unlocatedPermissions(view, t, openOriginalPermission)),
       ...pendingAuthorizations(decisions ?? [], topicKey, openAuthorization),
     ];

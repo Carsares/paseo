@@ -2277,7 +2277,7 @@ export class TopicControlService implements TopicControlObserver {
     if (!claimed) throw new TopicTurnChangedError();
   }
 
-  private finishInput(
+  private async finishInput(
     input: InputRecord,
     state: InputRecord["receipt"]["deliveryState"],
     {
@@ -2287,21 +2287,27 @@ export class TopicControlService implements TopicControlObserver {
     }: { turn?: TopicControlTurn; reason?: string; binding?: TurnBinding } = {},
   ): Promise<InputRecord["receipt"] | undefined> {
     const observedAt = now();
-    return this.change(input.scope, (data, revision) => {
-      const current = data.inputs.find(
-        ({ receipt }) => receipt.operationId === input.receipt.operationId,
-      );
-      if (!current) return;
-      if (
-        current.receipt.deliveryState === "queued" ||
-        (current.receipt.deliveryState === "delivered" && state === "unknown")
-      ) {
-        if (state === "delivered" && binding)
-          this.markInputDelivered(data, current, binding, revision, observedAt);
-        else this.setInput(current, revision, state, turn, reason);
-      }
-      return current.receipt;
-    });
+    const result = await this.change(
+      input.scope,
+      (data, revision) => {
+        const current = data.inputs.find(
+          ({ receipt }) => receipt.operationId === input.receipt.operationId,
+        );
+        if (!current) return;
+        const changed =
+          current.receipt.deliveryState === "queued" ||
+          (current.receipt.deliveryState === "delivered" && state === "unknown");
+        if (changed) {
+          if (state === "delivered" && binding)
+            this.markInputDelivered(data, current, binding, revision, observedAt);
+          else this.setInput(current, revision, state, turn, reason);
+        }
+        // A late handoff result can return the existing receipt without invalidating lists.
+        return { receipt: current.receipt, changed };
+      },
+      ({ changed }) => changed,
+    );
+    return result?.receipt;
   }
 
   private wake(workspaceId: string): void {

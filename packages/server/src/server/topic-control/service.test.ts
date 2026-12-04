@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TopicControlEvidenceRef } from "@getpaseo/protocol";
+import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import pino from "pino";
 import { test, expect, vi, type TestContext } from "vitest";
 import type { AgentManager } from "../agent/agent-manager.js";
@@ -11,7 +12,13 @@ import type { ReportTopicEvidence } from "../agent/finish-subscriptions/artifact
 import { TopicDelegationStore } from "../agent/tools/topic-delegation.js";
 import { TopicThreadStore } from "../topic-threads/store.js";
 import { TopicControlService, type TopicControlAccess } from "./service.js";
-import { delegationIdentity, fingerprint, type TurnBinding } from "./store.js";
+import {
+  delegationIdentity,
+  fingerprint,
+  TopicControlStore,
+  type InputRecord,
+  type TurnBinding,
+} from "./store.js";
 
 const workspace = { workspaceId: "workspace", mainAgentId: "main" };
 const clock = (second: number) => new Date(Date.UTC(2026, 10, 27, 0, 0, second));
@@ -21,6 +28,7 @@ const readOnly: TopicControlAccess = {
   canRead: () => true,
   canWrite: () => false,
 };
+const writer = { ...readOnly, owner: "writer", canWrite: () => true };
 
 async function setup(context: TestContext) {
   const paseoHome = await mkdtemp(join(tmpdir(), "paseo-topic-control-"));
@@ -44,7 +52,7 @@ async function setup(context: TestContext) {
     listItems: async () => [],
     available: async () => true,
     logger: pino({ level: "silent" }),
-    publish: () => {},
+    publish: vi.fn<ConstructorParameters<typeof TopicControlService>[0]["publish"]>(),
   };
   let service = new TopicControlService(deps);
   context.onTestFinished(async () => {
@@ -96,17 +104,20 @@ async function setup(context: TestContext) {
     service.observe({ kind: "started", binding });
     await revision();
   }
-  async function list(binding: TurnBinding) {
+  async function snapshot(scope: typeof workspace & { topicKey?: string }, access = readOnly) {
     const response = await service.handle(
-      { type: "workspace.topic.control.list.request", requestId: "list", ...binding.scope },
-      readOnly,
+      { type: "workspace.topic.control.list.request", requestId: "list", ...scope },
+      access,
     );
     if (
       response.type !== "workspace.topic.control.list.response" ||
       response.payload.result.status !== "ok"
     )
       throw new Error("Topic snapshot unavailable");
-    return response.payload.result.snapshot.topics[0]!;
+    return response.payload.result.snapshot;
+  }
+  async function list(binding: TurnBinding, access = readOnly) {
+    return (await snapshot(binding.scope, access)).topics[0]!;
   }
   async function getEvidence(
     binding: TurnBinding,
@@ -158,9 +169,13 @@ async function setup(context: TestContext) {
       return service;
     },
     paseoHome,
+    manager: deps.manager,
+    storage: deps.storage,
+    publish: deps.publish,
     admit,
     start,
     list,
+    snapshot,
     getEvidence,
     report,
     revision,
@@ -170,6 +185,148 @@ async function setup(context: TestContext) {
     },
   };
 }
+
+function savedQueueInput(binding: TurnBinding, operationId: string, revision: number): InputRecord {
+  const { targetAgentId, targetServerId, sessionGeneration } = binding.turn;
+  return {
+    scope: binding.scope,
+    owner: writer.owner,
+    fingerprint: operationId,
+    claimed: false,
+    generation: sessionGeneration,
+    receipt: {
+      operationId,
+      clientMessageId: operationId,
+      delegationId: binding.delegationId,
+      recipient: { targetAgentId, targetServerId },
+      deliveryState: "queued",
+      revision,
+      updatedAt: clock(1).toISOString(),
+    },
+    input: { text: "Follow up in the same topic" },
+    intent: "queue",
+  };
+}
+
+test("lists a restored queue without publishing a second settlement after the turn completes", async (context) => {
+  const run = await setup(context);
+  vi.setSystemTime(clock(1));
+  const first = await run.admit("A", "dispatch-a", "turn-a");
+  const second = await run.admit("B", "dispatch-b", "turn-b", "other");
+  const restored = new TopicControlStore(run.paseoHome);
+  await restored.run(workspace.workspaceId, async (data, write) => {
+    data.inputs.push(savedQueueInput(first, "first-input", data.revision));
+    data.inputs.push(savedQueueInput(second, "second-input", data.revision));
+    await write();
+  });
+
+  const checkedNextInput = Promise.withResolvers<void>();
+  Object.assign(run.storage, { get: async () => undefined });
+  Object.assign(run.manager, {
+    getAgent: (id: string) => ({
+      id,
+      workspaceId: workspace.workspaceId,
+      labels: { [PARENT_AGENT_ID_LABEL]: workspace.mainAgentId },
+    }),
+    getTopicSessionGeneration: () => "session",
+    hasInFlightRun: (id: string) => {
+      if (id !== second.turn.targetAgentId) return false;
+      checkedNextInput.resolve();
+      return true;
+    },
+    getPendingPermissions: () => [],
+    runTopicControlInput: async ({
+      admit,
+      operationId,
+    }: Parameters<AgentManager["runTopicControlInput"]>[0]) => {
+      await admit();
+      const binding = { ...first, operationId, sourceMessageId: operationId ?? "" };
+      run.service.observe({ kind: "started", binding });
+      run.service.observe({
+        kind: "completed",
+        binding,
+        body: { sourceMessageId: "reply", text: "Completed follow-up" },
+      });
+      await run.revision();
+      throw new Error("The handoff failed after the completion was recorded");
+    },
+  } satisfies Partial<Pick<AgentManager, "runTopicControlInput">>);
+
+  const followupLists: ReturnType<typeof run.snapshot>[] = [];
+  run.publish.mockImplementation(() => {
+    followupLists.push(run.snapshot(workspace, writer));
+  });
+  await run.snapshot(workspace, writer);
+  await checkedNextInput.promise;
+  run.publish.mockImplementation(() => {});
+  await Promise.all(followupLists);
+
+  const settled = await run.snapshot(workspace, writer);
+  expect(settled.topics[0]?.inputs).toMatchObject([
+    { operationId: "first-input", deliveryState: "effective", evidence: first.turn },
+  ]);
+  expect(settled.topics[1]?.inputs).toMatchObject([
+    { operationId: "second-input", deliveryState: "queued" },
+  ]);
+  expect(run.publish.mock.calls.map(([event]) => event.revision)).toEqual([1, 2, 3]);
+  expect(settled.revision).toBe(3);
+  vi.setSystemTime(clock(40));
+  expect(
+    await Promise.all([run.snapshot(workspace, writer), run.snapshot(workspace, writer)]),
+  ).toEqual([settled, settled]);
+  expect(run.publish).toHaveBeenCalledTimes(3);
+});
+
+test("publishes delivered input recovery once when an update starts another list", async (context) => {
+  const run = await setup(context);
+  vi.setSystemTime(clock(1));
+  const binding = await run.admit("A", "dispatch-a", "turn-a");
+  const operationId = "delivered-input";
+  const restored = new TopicControlStore(run.paseoHome);
+  await restored.run(workspace.workspaceId, async (data, write) => {
+    const input = savedQueueInput(binding, operationId, data.revision);
+    input.claimed = true;
+    input.input = undefined;
+    input.receipt = { ...input.receipt, turn: binding.turn, deliveryState: "delivered" };
+    data.inputs.push(input);
+    data.turns.push({
+      ...binding,
+      state: "running",
+      observedAt: clock(1).toISOString(),
+      operationId,
+      sourceMessageId: operationId,
+      inputReply: { sourceMessageId: "reply", text: "Recovered follow-up" },
+    });
+    await write();
+  });
+
+  expect((await run.list(binding)).inputs).toEqual([]);
+  expect(run.publish).not.toHaveBeenCalled();
+  const followupLists: ReturnType<typeof run.snapshot>[] = [];
+  run.publish.mockImplementation(() => {
+    followupLists.push(run.snapshot(workspace, writer));
+  });
+  vi.setSystemTime(clock(2));
+  const [recovered] = await Promise.all([
+    run.snapshot(workspace, writer),
+    run.snapshot(workspace, writer),
+  ]);
+  run.publish.mockImplementation(() => {});
+  expect(await Promise.all(followupLists)).toEqual([recovered]);
+  expect(recovered.topics[0]?.inputs).toMatchObject([
+    { operationId, deliveryState: "effective", revision: 1, updatedAt: clock(2).toISOString() },
+  ]);
+  expect(run.publish).toHaveBeenCalledExactlyOnceWith({
+    ...workspace,
+    topicKey: binding.scope.topicKey,
+    snapshotEpoch: recovered.snapshotEpoch,
+    revision: recovered.revision,
+    change: { kind: "refresh" },
+  });
+  vi.setSystemTime(clock(40));
+  expect(await run.snapshot(workspace, writer)).toEqual(recovered);
+  expect(run.publish).toHaveBeenCalledTimes(1);
+});
 
 test("keeps permission milestones on their own topic and preserves evidence time on replay and restart", async (context) => {
   const run = await setup(context);

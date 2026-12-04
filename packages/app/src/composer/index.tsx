@@ -100,7 +100,23 @@ import {
   selectAgentSentMessages,
   selectAgentTurnPresentation,
   useSessionStore,
+  type Agent,
 } from "@/stores/session-store";
+import { DaemonConnectionError, type DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { useAppVisible } from "@/hooks/use-app-visible";
+import {
+  CANCEL_SNAPSHOT_TIMEOUT_MS,
+  TURN_LIVENESS_IDLE,
+  createCancellationRecoveryController,
+  reduceTurnLiveness,
+  type CancellationClearApplication,
+  type CancellationDebugEvent,
+  type CancellationLiveState,
+  type CancellationRecoveryController,
+  type TurnLiveness,
+} from "@/timeline/turn-liveness";
+import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
+import { applyLegacyDaemonWorkspaceOwnership } from "@/workspace/legacy-daemon-workspaces";
 import { useFilePicker } from "@/hooks/use-file-picker";
 import { useFileDrop } from "@/components/file-drop/use-file-drop";
 import type { DroppedItem } from "@/components/file-drop/types";
@@ -666,6 +682,108 @@ function resolveErrorMessage(error: unknown): string | null {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;
   return null;
+}
+
+type FetchAgentSnapshotResult = Awaited<ReturnType<DaemonClient["fetchAgent"]>>;
+
+const cancellationClientIds = new WeakMap<object, number>();
+let nextCancellationClientId = 0;
+
+function resolveCancellationConnectionToken(
+  client: object | null,
+  connectionEpoch: number | undefined,
+): string | null {
+  if (!client) return null;
+  let clientId = cancellationClientIds.get(client);
+  if (clientId === undefined) {
+    clientId = ++nextCancellationClientId;
+    cancellationClientIds.set(client, clientId);
+  }
+  return `${clientId}:${connectionEpoch ?? ""}`;
+}
+
+function useHostRuntimeConnectionEpoch(serverId: string): number | undefined {
+  const store = getHostRuntimeStore();
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => store.subscribe(serverId, onStoreChange),
+    [serverId, store],
+  );
+  const getSnapshot = useCallback(
+    () => store.getSnapshot(serverId)?.connectionEpoch,
+    [serverId, store],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+function readAgentLiveCancellationState(serverId: string, agentId: string): CancellationLiveState {
+  const session = useSessionStore.getState().sessions[serverId];
+  const presentation = selectAgentTurnPresentation(session, agentId);
+  const agent = session?.agents.get(agentId) ?? session?.agentDetails.get(agentId);
+  return {
+    isConnected: getHostRuntimeStore().getSnapshot(serverId)?.connectionStatus === "online",
+    isActive: presentation.isActive,
+    isCancelling: presentation.isCancelling,
+    liveness: agent?.turn ?? TURN_LIVENESS_IDLE,
+    snapshotUpdatedAt: agent?.updatedAt.getTime(),
+  };
+}
+
+function logComposerCancellationEvent(event: CancellationDebugEvent): void {
+  console.debug("[ComposerCancel]", event);
+}
+
+function applyCancellationSnapshotResult(
+  serverId: string,
+  agentId: string,
+  application: CancellationClearApplication<FetchAgentSnapshotResult>,
+): void {
+  const runtime = getHostRuntimeStore();
+  runtime.applyAgentTurnLiveness(serverId, agentId, application.transitions);
+
+  const store = useSessionStore.getState();
+  const session = store.sessions[serverId];
+  const fetched = application.artifact;
+  if (!fetched) {
+    if (session?.agentDetails.has(agentId) && !session.agents.has(agentId)) {
+      store.setAgentDetails(serverId, (previous) => {
+        const existing = previous.get(agentId);
+        if (!existing) return previous;
+        const nextTurn = application.transitions.reduce(reduceTurnLiveness, existing.turn);
+        if (nextTurn === existing.turn) return previous;
+        const next = new Map(previous);
+        next.set(agentId, { ...existing, turn: nextTurn });
+        return next;
+      });
+    }
+    return;
+  }
+
+  const existing = session?.agents.get(agentId) ?? session?.agentDetails.get(agentId);
+  const normalized = normalizeAgentSnapshot(fetched.agent, serverId);
+  const convergedTurn: TurnLiveness = application.nextActiveTurn
+    ? { phase: "open", ...application.nextActiveTurn, cancellationRequestId: null }
+    : TURN_LIVENESS_IDLE;
+  const hydrated: Agent = applyLegacyDaemonWorkspaceOwnership({
+    serverId,
+    agent: {
+      ...normalized,
+      turn: convergedTurn,
+      projectPlacement: fetched.project ?? existing?.projectPlacement ?? null,
+    },
+  });
+
+  if (
+    session?.agents.has(agentId) ||
+    (!hydrated.archivedAt && Boolean(hydrated.projectPlacement))
+  ) {
+    runtime.acceptAgentSnapshot(serverId, hydrated);
+  } else if (session?.agentDetails.has(agentId)) {
+    store.setAgentDetails(serverId, (previous) => {
+      const next = new Map(previous);
+      next.set(hydrated.id, hydrated);
+      return next;
+    });
+  }
 }
 
 interface AttemptStartRealtimeVoiceArgs {
@@ -1796,6 +1914,7 @@ function ComposerContentImpl({
   const { t } = useTranslation();
   const client = useHostRuntimeClient(serverId);
   const isConnected = useHostRuntimeIsConnected(serverId);
+  const hostConnectionEpoch = useHostRuntimeConnectionEpoch(serverId);
   const agentDirectoryStatus = useHostRuntimeAgentDirectoryStatus(serverId);
   const toast = useToast();
   const toastErrorRef = useRef(toast.error);
@@ -2300,7 +2419,6 @@ function ComposerContentImpl({
 
   const { pickImages } = useImageAttachmentPicker();
   const { pickFiles } = useFilePicker();
-  const agentIdRef = useRef(agentId);
   const addImages = useCallback(
     (images: ImageAttachment[]) => {
       setSelectedAttachments((prev) => [
@@ -2347,10 +2465,6 @@ function ComposerContentImpl({
   useEffect(() => {
     onFocusInput?.(focusInput);
   }, [focusInput, onFocusInput]);
-
-  useEffect(() => {
-    agentIdRef.current = agentId;
-  }, [agentId]);
 
   const queryClient = useQueryClient();
   const submitMessage = useCallback(
@@ -2443,11 +2557,23 @@ function ComposerContentImpl({
     ],
   );
 
+  const isAppVisible = useAppVisible();
   const hasActiveTurn = useSessionStore(
     (state) => selectAgentTurnPresentation(state.sessions[serverId], agentId).isActive,
   );
   const isCancellingAgent = useSessionStore(
     (state) => selectAgentTurnPresentation(state.sessions[serverId], agentId).isCancelling,
+  );
+  const pendingCancellationRequestId = useSessionStore((state) => {
+    const session = state.sessions[serverId];
+    const turn = session?.agents.get(agentId)?.turn ?? session?.agentDetails.get(agentId)?.turn;
+    return turn?.cancellationRequestId ?? null;
+  });
+  const activeTurnId = useSessionStore(
+    (state) => selectAgentTurnPresentation(state.sessions[serverId], agentId).turnId,
+  );
+  const activeTurnStartedAt = useSessionStore(
+    (state) => selectAgentTurnPresentation(state.sessions[serverId], agentId).startedAt,
   );
   const isAgentRunning = hasActiveTurn;
   // Queueing behind a permission prompt would strand the message: the turn is
@@ -3728,29 +3854,103 @@ function ComposerContentImpl({
     [openAttachment],
   );
 
-  const handleCancelAgent = useCallback(() => {
-    const targetAgentId = agentIdRef.current;
-    const cancellation = cancelComposerAgent({
-      client,
-      agentId: targetAgentId,
-      isAgentRunning,
-      isCancellingAgent,
-      isConnected,
-    });
-    if (!cancellation) return;
-    const requestId = getHostRuntimeStore().beginAgentCancellation(serverId, targetAgentId);
-    void cancellation
-      .catch((error) => {
+  const cancelConnectionToken = resolveCancellationConnectionToken(client, hostConnectionEpoch);
+  const cancelClientRef = useRef(client);
+  cancelClientRef.current = client;
+  const cancelConnectionTokenRef = useRef(cancelConnectionToken);
+  cancelConnectionTokenRef.current = cancelConnectionToken;
+  const cancelConnectedRef = useRef(isConnected);
+  cancelConnectedRef.current = isConnected;
+  const cancelAppVisibleRef = useRef(isAppVisible);
+  cancelAppVisibleRef.current = isAppVisible;
+  const cancelControllerRef = useRef<CancellationRecoveryController | null>(null);
+
+  useLayoutEffect(() => {
+    const controller = createCancellationRecoveryController<FetchAgentSnapshotResult>({
+      agentId,
+      initialConnected: cancelConnectedRef.current,
+      initialVisible: cancelAppVisibleRef.current,
+      initialClientToken: cancelConnectionTokenRef.current,
+      readState: () => readAgentLiveCancellationState(serverId, agentId),
+      dispatchCancel: (live) =>
+        cancelComposerAgent({
+          client: cancelClientRef.current,
+          agentId,
+          isAgentRunning: live.isActive,
+          isCancellingAgent: live.isCancelling,
+          isConnected: live.isConnected,
+        }),
+      beginCancellation: () => getHostRuntimeStore().beginAgentCancellation(serverId, agentId),
+      settleCancellation: (requestId) =>
+        getHostRuntimeStore().settleAgentCancellation(serverId, agentId, requestId),
+      fetchAuthoritativeSnapshot: async () => {
+        const currentClient = cancelClientRef.current;
+        if (!currentClient) {
+          throw new Error("Host client unavailable for cancellation snapshot");
+        }
+        const runtime = getHostRuntimeStore();
+        const connectionEpoch = runtime.getSnapshot(serverId)?.connectionEpoch;
+        const fetched = await currentClient.fetchAgent({
+          agentId,
+          timeout: CANCEL_SNAPSHOT_TIMEOUT_MS,
+        });
+        const currentHost = runtime.getSnapshot(serverId);
+        if (
+          currentHost?.client !== currentClient ||
+          currentHost.connectionEpoch !== connectionEpoch ||
+          (fetched && fetched.agent.id !== agentId)
+        ) {
+          throw new Error("Cancellation snapshot source changed");
+        }
+        return { snapshot: fetched?.agent ?? null, artifact: fetched };
+      },
+      applyClearedSnapshot: (application) =>
+        applyCancellationSnapshotResult(serverId, agentId, application),
+      isConnectionLost: (error) =>
+        error instanceof DaemonConnectionError && error.code === "DAEMON_CONNECTION_LOST",
+      onCancelError: (error) => {
         const message = resolveErrorMessage(error);
         if (message && message.trim().length > 0) {
           toastErrorRef.current(message);
         }
-      })
-      .finally(() => {
-        getHostRuntimeStore().settleAgentCancellation(serverId, targetAgentId, requestId);
-      });
+      },
+      onDebugLog: logComposerCancellationEvent,
+    });
+    cancelControllerRef.current = controller;
+    const live = readAgentLiveCancellationState(serverId, agentId);
+    controller.syncPendingCancellation(
+      live.liveness.cancellationRequestId,
+      live.liveness.phase === "open" ? live.liveness.turnId : null,
+      live.liveness.phase === "open" ? live.liveness.startedAt : null,
+    );
+    return () => {
+      if (cancelControllerRef.current === controller) {
+        cancelControllerRef.current = null;
+      }
+      controller.dispose();
+    };
+  }, [agentId, serverId]);
+
+  useEffect(() => {
+    cancelControllerRef.current?.syncPendingCancellation(
+      pendingCancellationRequestId,
+      activeTurnId,
+      activeTurnStartedAt,
+    );
+  }, [activeTurnId, activeTurnStartedAt, pendingCancellationRequestId]);
+
+  useLayoutEffect(() => {
+    cancelControllerRef.current?.syncEnvironment({
+      isConnected,
+      isVisible: isAppVisible,
+      clientToken: cancelConnectionToken,
+    });
+  }, [cancelConnectionToken, isAppVisible, isConnected]);
+
+  const handleCancelAgent = useCallback(() => {
+    if (!cancelControllerRef.current?.triggerCancel()) return;
     messageInputRef.current?.focus();
-  }, [client, isAgentRunning, isCancellingAgent, isConnected, serverId]);
+  }, []);
 
   const focusMessageInputForKeyboardAction = useCallback(() => {
     focusMessageInputWithPlatformStrategy(messageInputRef);

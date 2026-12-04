@@ -15,6 +15,7 @@ export type WatchUnlocatedPermission = (
 ) => (() => void) | undefined;
 const NO_UNLOCATED_PERMISSIONS: readonly UnlocatedPermission[] = [];
 const UNLOCATED_PERMISSIONS_REFRESH = "scope:unlocated-permissions";
+export const TOPIC_CONTROL_REFRESH_COALESCE_MS = 300;
 
 export function originalPermissionKey(permission: UnlocatedPermission) {
   return JSON.stringify([
@@ -33,6 +34,7 @@ export interface TopicControlObservation {
   transportFailed?: true;
   isCurrentTopic?: (topicKey: string) => boolean;
   watchUnlocatedPermission?: WatchUnlocatedPermission;
+  watchLocatedPermission?: WatchUnlocatedPermission;
 }
 
 function readAccessChange(change: unknown): Access | undefined {
@@ -71,27 +73,81 @@ function isCurrentSnapshot(
   );
 }
 
-export function observeTopicControl(
+interface TopicControlSubscriber {
+  active: boolean;
+  authority: AbortController;
+  publish: (observation: TopicControlObservation) => void;
+}
+
+interface SharedTopicControlObserver {
+  attach: (publish: (observation: TopicControlObservation) => void) => {
+    refresh: () => void;
+    stop: () => void;
+  };
+}
+
+const sharedObserversByClient = new WeakMap<Client, Map<string, SharedTopicControlObserver>>();
+const listRequestsByClient = new WeakMap<Client, Map<string, Promise<void>>>();
+
+function scopeMapKey(scope: Scope): string {
+  return JSON.stringify([scope.workspaceId, scope.mainAgentId]);
+}
+
+async function listTopicControlPage(
   client: Client,
   scope: Scope,
-  publish: (observation: TopicControlObservation) => void,
+  cursor: string | undefined,
+  signal: AbortSignal,
 ) {
+  let requests = listRequestsByClient.get(client);
+  if (!requests) {
+    requests = new Map();
+    listRequestsByClient.set(client, requests);
+  }
+  const key = scopeMapKey(scope);
+  // The SDK owns the request timeout. An observer can stop before its request settles.
+  for (let previous = requests.get(key); previous; previous = requests.get(key)) {
+    await previous;
+  }
+  signal.throwIfAborted();
+  const request = Promise.withResolvers<void>();
+  requests.set(key, request.promise);
+  try {
+    return await client.listWorkspaceTopicControl({ ...scope, cursor });
+  } finally {
+    requests.delete(key);
+    request.resolve();
+  }
+}
+
+function createSharedTopicControlObserver(
+  client: Client,
+  scope: Scope,
+  onDispose: () => void,
+): SharedTopicControlObserver {
   let current: (Watermark & { subscriptionId: string }) | null = null;
   let access: Access = "none";
   let stopped = false;
-  let paneObserving = true;
-  let authority = new AbortController();
-  let request: AbortController | undefined;
+  let hasEmitted = false;
   let topics: Topics | null = null;
   let unlocatedPermissions = NO_UNLOCATED_PERMISSIONS;
   const pending = new Set<string>();
+  const dirtyDuringInFlight = new Set<string>();
+  const subscribers = new Set<TopicControlSubscriber>();
   const permissionWatchers = new Set<{
     key: string;
+    scope: "unlocated" | "located";
     onStatus: Parameters<WatchUnlocatedPermission>[1];
   }>();
   let permissionsPending = false;
+  let permissionsDirtyDuringInFlight = false;
   let listedRevision: number | undefined;
   let transportFailed = false;
+  let refreshGeneration = 0;
+  let inFlight: { generation: number; controller: AbortController } | null = null;
+  let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
+  let followUpPending = false;
+  let followUpImmediate = false;
 
   const hasUnlocatedPermission = (key: string) =>
     unlocatedPermissions.some((permission) => originalPermissionKey(permission) === key) &&
@@ -101,48 +157,119 @@ export function observeTopicControl(
       ),
     );
 
-  const watchUnlocatedPermission: WatchUnlocatedPermission = (permission, onStatus) => {
-    const key = originalPermissionKey(permission);
-    if (
-      !paneObserving ||
-      stopped ||
-      access !== "write" ||
-      permissionsPending ||
-      !hasUnlocatedPermission(key)
-    )
-      return;
-    const watcher = { key, onStatus };
-    permissionWatchers.add(watcher);
-    // The destination can outlive the topic pane. Keep this exact source observed until it closes.
-    return () => {
-      permissionWatchers.delete(watcher);
-      stopIfUnused();
+  const hasLocatedPendingPermission = (key: string) =>
+    [...(topics?.values() ?? [])].some((topic) =>
+      topicPermissions(topic).some(
+        (permission) =>
+          permission.state === "pending" &&
+          originalPermissionKey({
+            ...permission.turn,
+            sourceRequestId: permission.sourceRequestId,
+          }) === key,
+      ),
+    );
+
+  const createWatchUnlocatedPermission =
+    (subscriber: TopicControlSubscriber): WatchUnlocatedPermission =>
+    (permission, onStatus) => {
+      const key = originalPermissionKey(permission);
+      if (
+        !subscriber.active ||
+        stopped ||
+        access !== "write" ||
+        permissionsPending ||
+        !hasUnlocatedPermission(key)
+      )
+        return;
+      const watcher = { key, scope: "unlocated" as const, onStatus };
+      permissionWatchers.add(watcher);
+      // The destination can outlive the topic pane. Keep this exact source observed until it closes.
+      return () => {
+        permissionWatchers.delete(watcher);
+        stopIfUnused();
+      };
     };
+
+  const createWatchLocatedPermission =
+    (subscriber: TopicControlSubscriber): WatchUnlocatedPermission =>
+    (permission, onStatus) => {
+      const key = originalPermissionKey(permission);
+      if (
+        !subscriber.active ||
+        stopped ||
+        access !== "write" ||
+        permissionsPending ||
+        !hasLocatedPendingPermission(key)
+      )
+        return;
+      const watcher = { key, scope: "located" as const, onStatus };
+      permissionWatchers.add(watcher);
+      return () => {
+        permissionWatchers.delete(watcher);
+        stopIfUnused();
+      };
+    };
+
+  const emitToSubscriber = (subscriber: TopicControlSubscriber) => {
+    if (!subscriber.active || stopped) return;
+    const { signal } = subscriber.authority;
+    subscriber.publish({
+      topics,
+      unlocatedPermissions,
+      access,
+      pending: new Set(pending),
+      signal,
+      ...(transportFailed ? { transportFailed: true } : {}),
+      isCurrentTopic: (topicKey) =>
+        !signal.aborted && Boolean(topics?.has(topicKey)) && !pending.has(topicKey),
+      watchUnlocatedPermission: createWatchUnlocatedPermission(subscriber),
+      watchLocatedPermission: createWatchLocatedPermission(subscriber),
+    });
   };
 
   const emit = () => {
-    const { signal } = authority;
-    if (paneObserving)
-      publish({
-        topics,
-        unlocatedPermissions,
-        access,
-        pending: new Set(pending),
-        signal,
-        ...(transportFailed ? { transportFailed: true } : {}),
-        isCurrentTopic: (topicKey) =>
-          !signal.aborted && Boolean(topics?.has(topicKey)) && !pending.has(topicKey),
-        watchUnlocatedPermission,
-      });
-    for (const { key, onStatus } of permissionWatchers) {
-      if (access !== "write" || !hasUnlocatedPermission(key)) onStatus("invalid");
+    hasEmitted = true;
+    for (const subscriber of Array.from(subscribers)) {
+      emitToSubscriber(subscriber);
+    }
+    for (const { key, scope: watcherScope, onStatus } of Array.from(permissionWatchers)) {
+      const stillPresent =
+        watcherScope === "unlocated"
+          ? hasUnlocatedPermission(key)
+          : hasLocatedPendingPermission(key);
+      if (access !== "write" || !stillPresent) onStatus("invalid");
       else onStatus(permissionsPending ? "checking" : "verified");
     }
   };
+
+  const clearCoalesceTimer = () => {
+    if (coalesceTimer !== null) {
+      clearTimeout(coalesceTimer);
+      coalesceTimer = null;
+    }
+  };
+
+  const cancelRefreshWork = () => {
+    refreshGeneration += 1;
+    clearCoalesceTimer();
+    followUpPending = false;
+    followUpImmediate = false;
+    dirtyDuringInFlight.clear();
+    permissionsDirtyDuringInFlight = false;
+    inFlight?.controller.abort();
+    inFlight = null;
+  };
+
+  const rotateSubscriberAuthorities = () => {
+    for (const subscriber of subscribers) {
+      subscriber.authority.abort();
+      subscriber.authority = new AbortController();
+    }
+  };
+
   const reset = (next: Access) => {
-    request?.abort();
-    authority.abort();
-    authority = new AbortController();
+    cancelRefreshWork();
+    rotateSubscriberAuthorities();
     access = next;
     topics = null;
     unlocatedPermissions = NO_UNLOCATED_PERMISSIONS;
@@ -151,92 +278,203 @@ export function observeTopicControl(
     pending.clear();
     emit();
   };
+
   const transportFailure = (_error: DaemonConnectionError) => {
     if (stopped) return;
     transportFailed = true;
     current = null;
     reset("none");
   };
-  const subscription = client.subscribeWorkspaceTopicControl(scope, {
-    onTransportFailure: transportFailure,
-  });
 
-  const refresh = (expected: Watermark) => {
-    if (access === "none") return;
-    request?.abort();
+  const startRefresh = () => {
+    if (stopped || !current || access === "none" || inFlight) return;
+    const generation = ++refreshGeneration;
     const controller = new AbortController();
-    request = controller;
     const { signal } = controller;
+    const expected: Watermark = {
+      snapshotEpoch: current.snapshotEpoch,
+      revision: current.revision,
+    };
+    const expectedSubscriptionId = current.subscriptionId;
+    dirtyDuringInFlight.clear();
+    permissionsDirtyDuringInFlight = false;
+    inFlight = { generation, controller };
+
+    const isStillCurrentRun = () =>
+      !stopped &&
+      !signal.aborted &&
+      inFlight?.generation === generation &&
+      current !== null &&
+      current.subscriptionId === expectedSubscriptionId &&
+      current.snapshotEpoch === expected.snapshotEpoch;
+
+    const finishInFlightAndDrainFollowUp = () => {
+      if (inFlight?.generation !== generation) return;
+      inFlight = null;
+      if (stopped || !current || access === "none") {
+        clearCoalesceTimer();
+        followUpPending = false;
+        followUpImmediate = false;
+        return;
+      }
+      if (followUpPending && (followUpImmediate || coalesceTimer === null)) {
+        clearCoalesceTimer();
+        followUpPending = false;
+        followUpImmediate = false;
+        startRefresh();
+      }
+    };
+
+    const collectSnapshotPage = (
+      snapshot: TopicControlSnapshot,
+      next: Map<string, TopicControlView>,
+      nextUnlocated: Map<string, UnlocatedPermission>,
+    ) => {
+      for (const permission of snapshot.unlocatedPermissions ?? []) {
+        nextUnlocated.set(originalPermissionKey(permission), permission);
+      }
+      for (const topic of snapshot.topics) {
+        const address = topic.scope;
+        if (
+          address.workspaceId === scope.workspaceId &&
+          address.mainAgentId === scope.mainAgentId &&
+          address.topicKey !== "*"
+        ) {
+          next.set(address.topicKey, access === "read_only" ? readOnlyProjection(topic) : topic);
+        }
+      }
+    };
+
+    const commitListedSnapshot = (
+      revision: number,
+      next: Map<string, TopicControlView>,
+      nextUnlocated: Map<string, UnlocatedPermission>,
+    ) => {
+      if (current && revision > current.revision) current.revision = revision;
+      listedRevision = revision;
+      topics = next;
+      unlocatedPermissions = [...nextUnlocated.values()];
+      const hasUnsettledFollowUp = followUpPending;
+      permissionsPending = hasUnsettledFollowUp && permissionsDirtyDuringInFlight;
+      pending.clear();
+      if (hasUnsettledFollowUp) {
+        for (const key of dirtyDuringInFlight) pending.add(key);
+      }
+      transportFailed = false;
+      emit();
+      finishInFlightAndDrainFollowUp();
+    };
+
+    const runSingleAttempt = async (): Promise<"completed" | "retry" | "abort"> => {
+      let cursor: string | undefined;
+      let revision: number | undefined;
+      const visited = new Set<string>();
+      const next = new Map<string, TopicControlView>();
+      const nextUnlocated = new Map<string, UnlocatedPermission>();
+      do {
+        const { result } = await listTopicControlPage(client, scope, cursor, signal);
+        if (!isStillCurrentRun()) return "abort";
+        if (result.status === "stale_cursor") {
+          permissionsPending = true;
+          emit();
+          return "retry";
+        }
+        if (result.status !== "ok") {
+          transportFailed = false;
+          reset("none");
+          return "abort";
+        }
+        const snapshot = result.snapshot;
+        if (!isCurrentSnapshot(snapshot, scope, expected, revision)) return "retry";
+        collectSnapshotPage(snapshot, next, nextUnlocated);
+        revision = snapshot.revision;
+        cursor = snapshot.nextCursor ?? undefined;
+        if (!cursor) {
+          commitListedSnapshot(revision, next, nextUnlocated);
+          return "completed";
+        }
+        if (visited.has(cursor)) return "retry";
+        visited.add(cursor);
+      } while (cursor);
+      return "retry";
+    };
+
     void (async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
-        if (signal.aborted) return;
-        let cursor: string | undefined;
-        let revision: number | undefined;
-        const visited = new Set<string>();
-        const next = new Map<string, TopicControlView>();
-        const nextUnlocated = new Map<string, UnlocatedPermission>();
-        do {
-          const { result } = await client.listWorkspaceTopicControl({ ...scope, cursor });
-          if (signal.aborted) return;
-          if (result.status === "stale_cursor") {
-            permissionsPending = true;
-            emit();
-            break;
-          }
-          if (result.status !== "ok") {
-            transportFailed = false;
-            reset("none");
-            return;
-          }
-          const snapshot = result.snapshot;
-          if (!isCurrentSnapshot(snapshot, scope, expected, revision)) break;
-          for (const permission of snapshot.unlocatedPermissions ?? []) {
-            nextUnlocated.set(originalPermissionKey(permission), permission);
-          }
-          revision = snapshot.revision;
-          for (const topic of snapshot.topics) {
-            const address = topic.scope;
-            if (
-              address.workspaceId === scope.workspaceId &&
-              address.mainAgentId === scope.mainAgentId &&
-              address.topicKey !== "*"
-            ) {
-              next.set(
-                address.topicKey,
-                access === "read_only" ? readOnlyProjection(topic) : topic,
-              );
-            }
-          }
-          cursor = snapshot.nextCursor ?? undefined;
-          if (!cursor) {
-            if (current) current.revision = revision;
-            listedRevision = revision;
-            topics = next;
-            unlocatedPermissions = [...nextUnlocated.values()];
-            permissionsPending = false;
-            pending.clear();
-            transportFailed = false;
-            emit();
-            return;
-          }
-          if (visited.has(cursor)) break;
-          visited.add(cursor);
-        } while (cursor);
+        if (!isStillCurrentRun()) return;
+        const outcome = await runSingleAttempt();
+        if (outcome !== "retry") return;
       }
-      if (!signal.aborted) reset(access);
+      if (!isStillCurrentRun()) return;
+      const shouldFollowUp = followUpPending;
+      const nextAccess = access;
+      reset(nextAccess);
+      if (
+        shouldFollowUp &&
+        !stopped &&
+        !inFlight &&
+        current !== null &&
+        current.subscriptionId === expectedSubscriptionId &&
+        current.snapshotEpoch === expected.snapshotEpoch &&
+        access === nextAccess
+      ) {
+        scheduleRefresh("coalesced");
+      }
     })().catch((error: unknown) => {
-      if (signal.aborted) return;
+      if (!isStillCurrentRun()) return;
       if (error instanceof DaemonConnectionError) {
         // The snapshot RPC can time out while the subscription is still valid.
+        const hasNewerUpdate = current !== null && current.revision > expected.revision;
         transportFailed = true;
         reset(access);
+        if (hasNewerUpdate) scheduleRefresh("coalesced");
       } else {
         reset("none");
       }
     });
   };
 
-  const updateAccess = (change: unknown, expected: Watermark) => {
+  const armCoalesceTimer = () => {
+    if (coalesceTimer !== null) return;
+    coalesceTimer = setTimeout(() => {
+      coalesceTimer = null;
+      if (stopped || !current || access === "none") return;
+      if (inFlight) {
+        followUpImmediate = true;
+        return;
+      }
+      if (followUpPending) {
+        followUpPending = false;
+        followUpImmediate = false;
+        startRefresh();
+      }
+    }, TOPIC_CONTROL_REFRESH_COALESCE_MS);
+  };
+
+  const scheduleRefresh = (mode: "immediate" | "coalesced") => {
+    if (stopped || !current || access === "none") return;
+    if (inFlight) {
+      followUpPending = true;
+      if (mode === "immediate") {
+        followUpImmediate = true;
+        clearCoalesceTimer();
+      } else if (!followUpImmediate) {
+        armCoalesceTimer();
+      }
+      return;
+    }
+    if (mode === "immediate") {
+      clearCoalesceTimer();
+      followUpPending = false;
+      followUpImmediate = false;
+      startRefresh();
+      return;
+    }
+    followUpPending = true;
+    armCoalesceTimer();
+  };
+
+  const updateAccess = (change: unknown) => {
     const next = readAccessChange(change);
     // Recovery from no read access needs a new SDK acknowledgement.
     if (next === "none") {
@@ -244,93 +482,165 @@ export function observeTopicControl(
       reset("none");
     } else if (next && access !== "none" && next !== access) {
       reset(next);
-      refresh(expected);
+      scheduleRefresh("immediate");
     }
   };
 
-  const unsubscribe = subscription.subscribe({
-    snapshot(ack) {
-      if (
-        stopped ||
-        !ack.active ||
-        ack.workspaceId !== scope.workspaceId ||
-        ack.mainAgentId !== scope.mainAgentId
-      )
-        return;
-      current = { ...ack };
-      // COMPAT(topicControlAckAccess): added in v0.18.0, remove after 2027-06-01.
-      reset(ack.access ?? "read_only");
-      refresh(current);
-    },
-    update(message) {
-      if (stopped || message.type !== "workspace.topic.control.updated" || !current) return;
-      const update = message.payload;
-      if (
-        update.subscriptionId !== current.subscriptionId ||
-        update.workspaceId !== scope.workspaceId ||
-        update.mainAgentId !== scope.mainAgentId ||
-        update.snapshotEpoch !== current.snapshotEpoch
-      )
-        return;
-      if (update.topicKey === "*") {
-        updateAccess(update.change, current);
-        return;
-      }
-      if (access === "none") return;
-      const permissionRefresh =
-        update.topicKey === UNLOCATED_PERMISSIONS_REFRESH &&
-        update.revision > (listedRevision ?? -1);
-      if (permissionRefresh) permissionsPending = true;
-      if (update.revision <= current.revision) {
-        if (permissionRefresh) emit();
-        return;
-      }
-      current.revision = update.revision;
-      pending.add(update.topicKey);
-      if (update.change.kind === "removed" && topics?.has(update.topicKey)) {
-        const remaining = new Map(topics);
-        remaining.delete(update.topicKey);
-        topics = remaining;
-      }
-      emit();
-      refresh(current);
-    },
-    error(error) {
-      if (stopped) return;
-      if (error instanceof DaemonConnectionError) {
-        transportFailure(error);
-        return;
-      }
-      current = null;
-      transportFailed = false;
-      reset("none");
-    },
-  });
-  void subscription.ready.catch(() => {});
+  const isCurrentUpdateScope = (update: {
+    subscriptionId: string;
+    workspaceId: string;
+    mainAgentId: string;
+    snapshotEpoch: string;
+  }) =>
+    current !== null &&
+    update.subscriptionId === current.subscriptionId &&
+    update.workspaceId === scope.workspaceId &&
+    update.mainAgentId === scope.mainAgentId &&
+    update.snapshotEpoch === current.snapshotEpoch;
+
+  let subscription: ReturnType<Client["subscribeWorkspaceTopicControl"]> | null = null;
+  let unsubscribe: (() => void) | null = null;
+
+  const ensureSubscribed = () => {
+    if (subscription || stopped) return;
+    subscription = client.subscribeWorkspaceTopicControl(scope, {
+      onTransportFailure: transportFailure,
+    });
+    unsubscribe = subscription.subscribe({
+      snapshot(ack) {
+        if (
+          stopped ||
+          !ack.active ||
+          ack.workspaceId !== scope.workspaceId ||
+          ack.mainAgentId !== scope.mainAgentId
+        )
+          return;
+        current = { ...ack };
+        // COMPAT(topicControlAckAccess): added in v0.18.0, remove after 2027-06-01.
+        reset(ack.access ?? "read_only");
+        scheduleRefresh("immediate");
+      },
+      update(message) {
+        if (stopped || message.type !== "workspace.topic.control.updated" || !current) return;
+        const update = message.payload;
+        if (!isCurrentUpdateScope(update)) return;
+        if (update.topicKey === "*") {
+          updateAccess(update.change);
+          return;
+        }
+        if (access === "none") return;
+        const permissionRefresh =
+          update.topicKey === UNLOCATED_PERMISSIONS_REFRESH &&
+          update.revision > (listedRevision ?? -1);
+        if (permissionRefresh) permissionsPending = true;
+        if (update.revision <= current.revision) {
+          if (permissionRefresh) emit();
+          return;
+        }
+        current.revision = update.revision;
+        pending.add(update.topicKey);
+        if (inFlight) {
+          dirtyDuringInFlight.add(update.topicKey);
+          if (permissionRefresh) permissionsDirtyDuringInFlight = true;
+        }
+        if (update.change.kind === "removed" && topics?.has(update.topicKey)) {
+          const remaining = new Map(topics);
+          remaining.delete(update.topicKey);
+          topics = remaining;
+        }
+        emit();
+        // Active permission watchers hide the open dialog while checking; verify immediately instead of adding 300ms latency.
+        scheduleRefresh(
+          permissionRefresh && permissionWatchers.size > 0 ? "immediate" : "coalesced",
+        );
+      },
+      error(error) {
+        if (stopped) return;
+        if (error instanceof DaemonConnectionError) {
+          transportFailure(error);
+          return;
+        }
+        current = null;
+        transportFailed = false;
+        reset("none");
+      },
+    });
+    void subscription.ready.catch(() => {});
+  };
 
   function stopIfUnused() {
-    if (stopped || paneObserving || permissionWatchers.size) return;
+    if (stopped || subscribers.size || permissionWatchers.size) return;
     stopped = true;
-    request?.abort();
-    authority.abort();
+    cancelRefreshWork();
     current = null;
-    unsubscribe();
-    void subscription.release().catch(() => {});
+    onDispose();
+    unsubscribe?.();
+    unsubscribe = null;
+    const activeSubscription = subscription;
+    subscription = null;
+    if (activeSubscription) {
+      void activeSubscription.release().catch(() => {});
+    }
   }
 
   return {
-    refresh() {
-      if (!current || access === "none") return;
-      for (const key of topics?.keys() ?? []) pending.add(key);
-      emit();
-      refresh(current);
-    },
-    stop() {
-      paneObserving = false;
-      authority.abort();
-      stopIfUnused();
+    attach(publish) {
+      const subscriber: TopicControlSubscriber = {
+        active: true,
+        authority: new AbortController(),
+        publish,
+      };
+      subscribers.add(subscriber);
+      if (!subscription) {
+        ensureSubscribed();
+      } else if (hasEmitted) {
+        emitToSubscriber(subscriber);
+      }
+      return {
+        refresh() {
+          if (!subscriber.active || stopped || !current || access === "none") return;
+          for (const key of topics?.keys() ?? []) {
+            pending.add(key);
+            if (inFlight) dirtyDuringInFlight.add(key);
+          }
+          emit();
+          scheduleRefresh("immediate");
+        },
+        stop() {
+          if (!subscriber.active) return;
+          subscriber.active = false;
+          subscriber.authority.abort();
+          subscribers.delete(subscriber);
+          stopIfUnused();
+        },
+      };
     },
   };
+}
+
+export function observeTopicControl(
+  client: Client,
+  scope: Scope,
+  publish: (observation: TopicControlObservation) => void,
+) {
+  let byScope = sharedObserversByClient.get(client);
+  if (!byScope) {
+    byScope = new Map();
+    sharedObserversByClient.set(client, byScope);
+  }
+  const key = scopeMapKey(scope);
+  let shared = byScope.get(key);
+  if (!shared) {
+    const scopeMap = byScope;
+    const created = createSharedTopicControlObserver(client, scope, () => {
+      if (scopeMap.get(key) === created) {
+        scopeMap.delete(key);
+      }
+    });
+    shared = created;
+    scopeMap.set(key, shared);
+  }
+  return shared.attach(publish);
 }
 
 export function useTopicControlObservation(
@@ -370,10 +680,12 @@ export function useTopicControlObservation(
 
   useLayoutEffect(() => {
     if (!source) return;
+    let activeEffect = true;
     const watcher = observeTopicControl(
       source.client,
       { workspaceId: source.workspaceId, mainAgentId: source.mainAgentId },
-      (view) =>
+      (view) => {
+        if (!activeEffect) return;
         setSnapshot({
           source,
           view: {
@@ -388,11 +700,23 @@ export function useTopicControlObservation(
                 release();
               };
             },
+            watchLocatedPermission(permission, onStatus) {
+              const release = view.watchLocatedPermission?.(permission, onStatus);
+              if (!release) return;
+              const retained = { ...source, invalidate: () => onStatus("invalid") };
+              retainedWatch.current = retained;
+              return () => {
+                if (retainedWatch.current === retained) retainedWatch.current = null;
+                release();
+              };
+            },
           },
-        }),
+        });
+      },
     );
     observation.current = { source, refresh: watcher.refresh };
     return () => {
+      activeEffect = false;
       observation.current = null;
       watcher.stop();
     };
