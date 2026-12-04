@@ -14,6 +14,8 @@ export interface ChatFindProps {
   revealLoadedMessage(messageId: string): boolean;
   visibleMessageIds: MountedMessageIds;
   showAgentInteractions: boolean;
+  hideSubagentReportsInStream?: boolean;
+  excludedSeqs?: ReadonlySet<number>;
   children: ReactNode;
 }
 export interface ChatFindExpansionProps {

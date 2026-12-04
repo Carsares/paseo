@@ -68,6 +68,7 @@ import {
   type NativeScrollSignals,
   type NativeWindowRect,
   pendingHighlightMatchesTopicReveal,
+  resolveHiddenReportTopicTarget,
   resolveTopicTargetForSubagentReport,
   startNativeAttentionReveal,
   topicMatchesScrollTarget,
@@ -4568,5 +4569,183 @@ describe("TopicStreamList & read-watermark integration", () => {
     expect(
       useTopicStreamViewStore.getState().pendingTimelineReportJumpByAgentKey[agentKey],
     ).toBeNull();
+  });
+
+  it("resolves hidden topic-card report jumps to the same-turn finished main_conclusion or falls back to topic_header", () => {
+    const ts = new Date("2026-12-04T09:00:00.000Z");
+    const rootItem: StreamItem = {
+      kind: "user_message",
+      id: "u-topic-hide",
+      messageId: "m-topic-hide",
+      turnId: "turn-1",
+      text: "请对比两套方案",
+      timestamp: ts,
+      timelineCursor: { epoch: "ep-1", seq: 1 },
+    };
+    const reportItemA: StreamItem = {
+      kind: "tool_call",
+      id: "stream-rep-a",
+      turnId: "turn-1",
+      timestamp: new Date(ts.getTime() + 1_000),
+      timelineCursor: { epoch: "ep-1", seq: 2 },
+      payload: {
+        source: "agent",
+        data: {
+          provider: "codex",
+          callId: "paseo-agent-message:msg-rep-a",
+          name: "agent_message",
+          status: "completed",
+          error: null,
+          detail: { type: "plain_text", text: "Report A" },
+          agentMessage: {
+            event: "message",
+            reportStatus: "completed",
+            reportKind: "finding",
+            sender: { id: "sub-a", serverId: SERVER_ID, title: "Worker A" },
+            text: "Finding A",
+            rootMessageId: "m-topic-hide",
+          },
+        },
+      },
+    };
+    const reportItemB: StreamItem = {
+      ...reportItemA,
+      id: "stream-rep-b",
+      timestamp: new Date(ts.getTime() + 2_000),
+      timelineCursor: { epoch: "ep-1", seq: 3 },
+      payload: {
+        source: "agent",
+        data: {
+          provider: "codex",
+          callId: "paseo-agent-message:msg-rep-b",
+          name: "agent_message",
+          status: "completed",
+          error: null,
+          detail: { type: "plain_text", text: "Report B" },
+          agentMessage: {
+            event: "message",
+            reportStatus: "completed",
+            reportKind: "proposal",
+            sender: { id: "sub-b", serverId: SERVER_ID, title: "Worker B" },
+            text: "Proposal B",
+            rootMessageId: "m-topic-hide",
+          },
+        },
+      },
+    };
+    const mainConclusion1: StreamItem = {
+      kind: "assistant_message",
+      id: "a-topic-final-1",
+      turnId: "turn-1",
+      topicKey: "msg:m-topic-hide",
+      rootMessageId: "m-topic-hide",
+      text: "主控最终翻译结论：推荐使用方案 A。",
+      timestamp: new Date(ts.getTime() + 3_000),
+      timelineCursor: { epoch: "ep-1", seq: 4 },
+    };
+    const reportItemPending: StreamItem = {
+      ...reportItemA,
+      id: "stream-rep-pending",
+      turnId: "turn-2",
+      timestamp: new Date(ts.getTime() + 5_000),
+      timelineCursor: { epoch: "ep-1", seq: 5 },
+      payload: {
+        source: "agent",
+        data: {
+          provider: "codex",
+          callId: "paseo-agent-message:msg-rep-pending",
+          name: "agent_message",
+          status: "completed",
+          error: null,
+          detail: { type: "plain_text", text: "Need confirmation" },
+          agentMessage: {
+            event: "message",
+            reportStatus: "blocked",
+            reportKind: "confirmation",
+            sender: { id: "sub-c", serverId: SERVER_ID, title: "Worker C" },
+            text: "Confirm deploy?",
+            rootMessageId: "m-topic-hide",
+          },
+        },
+      },
+    };
+    const streamingReply2: StreamItem = {
+      kind: "assistant_message",
+      id: "a-topic-streaming-2",
+      turnId: "turn-2",
+      topicKey: "msg:m-topic-hide",
+      rootMessageId: "m-topic-hide",
+      text: "正在汇总第二轮…",
+      timestamp: new Date(ts.getTime() + 6_000),
+      timelineCursor: { epoch: "ep-1", seq: 6 },
+    };
+
+    const items: StreamItem[] = [
+      rootItem,
+      reportItemA,
+      reportItemB,
+      mainConclusion1,
+      reportItemPending,
+      streamingReply2,
+    ];
+    const topics = projectTopicUnits({ items }).topics;
+    const reports = projectSubagentReports({ serverId: SERVER_ID, items });
+    const entryA = reports.find((entry) => entry.streamItemId === "stream-rep-a")!;
+    const entryB = reports.find((entry) => entry.streamItemId === "stream-rep-b")!;
+    const entryPending = reports.find((entry) => entry.streamItemId === "stream-rep-pending")!;
+
+    // Multiple reports in the same finished turn point to the shared finished main_conclusion.
+    expect(
+      resolveHiddenReportTopicTarget({
+        topics,
+        report: entryA,
+        localServerId: SERVER_ID,
+        items,
+        streamHead: [streamingReply2],
+        isTurnActive: true,
+        streamingConclusionId: streamingReply2.id,
+      }),
+    ).toEqual({
+      kind: "main_conclusion",
+      topicKey: "msg:m-topic-hide",
+      taskId: undefined,
+      rootMessageId: "m-topic-hide",
+      replyItemId: "a-topic-final-1",
+    });
+    expect(
+      resolveHiddenReportTopicTarget({
+        topics,
+        report: entryB,
+        localServerId: SERVER_ID,
+        items,
+        streamHead: [streamingReply2],
+        isTurnActive: true,
+        streamingConclusionId: streamingReply2.id,
+      }),
+    ).toEqual({
+      kind: "main_conclusion",
+      topicKey: "msg:m-topic-hide",
+      taskId: undefined,
+      rootMessageId: "m-topic-hide",
+      replyItemId: "a-topic-final-1",
+    });
+
+    // When the turn's Main Control conclusion is still streaming (unfinished), fall back to topic_header.
+    expect(
+      resolveHiddenReportTopicTarget({
+        topics,
+        report: entryPending,
+        localServerId: SERVER_ID,
+        items,
+        streamHead: [streamingReply2],
+        isTurnActive: true,
+        streamingConclusionId: streamingReply2.id,
+      }),
+    ).toEqual({
+      kind: "topic_header",
+      topicKey: "msg:m-topic-hide",
+      taskId: undefined,
+      rootMessageId: "m-topic-hide",
+    });
   });
 });

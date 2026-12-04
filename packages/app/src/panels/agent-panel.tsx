@@ -1998,6 +1998,8 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
           workspaceHasTopic={workspaceHasTopic}
           topicControl={topicControl}
           canOpenTimelineTopic={isMainControlStream}
+          hideSubagentReportsInStream={isMainControlStream}
+          expandConclusionsByDefault={isMainControlStream}
           isPaneFocused={isPaneFocused}
           workspaceId={workspaceId}
           streamViewRef={streamViewRef}
@@ -2614,6 +2616,8 @@ const AgentStreamSection = memo(function AgentStreamSection({
   workspaceHasTopic,
   topicControl,
   canOpenTimelineTopic = false,
+  hideSubagentReportsInStream = false,
+  expandConclusionsByDefault,
   isPaneFocused = true,
   workspaceId = "",
   streamViewRef,
@@ -2639,6 +2643,8 @@ const AgentStreamSection = memo(function AgentStreamSection({
   workspaceHasTopic: boolean;
   topicControl: ReturnType<typeof useTopicControlObservation>;
   canOpenTimelineTopic?: boolean;
+  hideSubagentReportsInStream?: boolean;
+  expandConclusionsByDefault?: boolean;
   isPaneFocused?: boolean;
   workspaceId?: string;
   streamViewRef: React.RefObject<AgentStreamViewHandle | null>;
@@ -2780,6 +2786,8 @@ const AgentStreamSection = memo(function AgentStreamSection({
           onOpenOriginalPermission={handleOpenOriginalPermission}
           isTurnActive={turnPresentation.isActive}
           isPaneFocused={isPaneFocused}
+          hideSubagentReportsInStream={hideSubagentReportsInStream}
+          expandConclusionsByDefault={expandConclusionsByDefault}
           bottomClearance={bottomOverlayTailClearance}
           onFocusCompactComposer={onFocusCompactComposer}
           onErrorToast={toast.error}
@@ -2808,6 +2816,8 @@ const AgentStreamSection = memo(function AgentStreamSection({
           pendingMessageSubmissions={pendingMessageSubmissions}
           turnPresentation={turnPresentation}
           showAgentInteractions={isSubagent ? true : undefined}
+          hideSubagentReportsInStream={hideSubagentReportsInStream}
+          expandConclusionsByDefault={expandConclusionsByDefault}
           canOpenTimelineTopic={canOpenTimelineTopic}
           timelineSubagentAnchors={timelineSources.anchors}
           timelineSubagentTasks={timelineSources.tasks}

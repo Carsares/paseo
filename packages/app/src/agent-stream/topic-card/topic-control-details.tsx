@@ -397,10 +397,13 @@ function TopicRunProgress({
   );
 }
 
+const HIGHLIGHTED_SUMMARY_DATASET = { subagentReportHighlighted: "true" };
+
 function TopicConclusion({
   conclusion,
   summary,
   summaryRowRef,
+  summaryHighlighted,
   showEvidence,
   openSource,
   requestConclusion,
@@ -408,6 +411,7 @@ function TopicConclusion({
   conclusion: TopicControlConclusion;
   summary?: string;
   summaryRowRef?: Ref<View>;
+  summaryHighlighted?: boolean;
   showEvidence: ShowEvidence;
   openSource: OpenSource;
   requestConclusion?: (delegationId: string) => void;
@@ -425,7 +429,8 @@ function TopicConclusion({
     <View
       ref={summaryRowRef}
       collapsable={summaryRowRef ? false : undefined}
-      style={styles.conclusion}
+      style={[styles.conclusion, summaryHighlighted && styles.conclusionHighlighted]}
+      dataSet={summaryHighlighted ? HIGHLIGHTED_SUMMARY_DATASET : undefined}
       testID={`topic-control-conclusion-${conclusion.delegationId}`}
     >
       <Text style={styles.label}>
@@ -483,6 +488,7 @@ export function TopicControlDetails({
   canOpenEvidence,
   currentSummary,
   summaryRowRef,
+  summaryHighlighted,
   reportsExpanded,
   renderReportBody,
   children,
@@ -497,6 +503,7 @@ export function TopicControlDetails({
   controlSignal?: AbortSignal;
   currentSummary?: string;
   summaryRowRef?: Ref<View>;
+  summaryHighlighted?: boolean;
   reportsExpanded: boolean;
   renderReportBody?: (delegationId: string) => ReactNode;
   children: ReactNode;
@@ -578,6 +585,7 @@ export function TopicControlDetails({
                     conclusion={conclusion}
                     summary={currentSummary}
                     summaryRowRef={summaryRowRef}
+                    summaryHighlighted={summaryHighlighted}
                     showEvidence={showEvidence}
                     openSource={openSource}
                     requestConclusion={
@@ -728,6 +736,10 @@ const styles = StyleSheet.create((theme) => ({
     borderColor: theme.colors.border,
     borderWidth: 1,
     borderRadius: theme.borderRadius.md,
+  },
+  conclusionHighlighted: {
+    backgroundColor: theme.colors.surface2,
+    borderColor: theme.colors.accent,
   },
   actions: { flexDirection: "row", flexWrap: "wrap", gap: theme.spacing[2] },
   label: {

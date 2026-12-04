@@ -69,6 +69,7 @@ export {
   buildHighlightTargetForReport,
   useMeasuredPanelWidth,
   useSubagentReportsController,
+  type SubagentReportJumpLanding,
   type SubagentReportsController,
   type UseSubagentReportsControllerInput,
 } from "./use-subagent-reports-controller";

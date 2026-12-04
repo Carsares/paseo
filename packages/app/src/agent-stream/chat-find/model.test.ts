@@ -561,3 +561,70 @@ it("counts one match per message from a host that reports no counts", async () =
     model.close();
   }
 });
+
+it("skips hidden subagent report sequences so search never resurrects them", async () => {
+  const revealed: string[] = [];
+  const model = new ChatFindModel({
+    async search() {
+      return response([
+        { seq: 2, role: "user", count: 1 },
+        { seq: 3, role: "assistant", count: 1 },
+      ]);
+    },
+    async load() {
+      model.updateHistory("epoch", [message(3)], true, new Set([2]));
+    },
+    async reveal(id) {
+      revealed.push(id);
+      return { count: 1, occurrence: 0 };
+    },
+    clear() {},
+  });
+  try {
+    model.updateHistory("epoch", [message(3)], true, new Set([2]));
+    model.open();
+    model.setQuery("secret");
+    await expect.poll(() => model.getSnapshot().phase).toBe("ready");
+    expect(model.getSnapshot()).toMatchObject({
+      selectedItemId: "row-3",
+      count: 1,
+      occurrence: 0,
+      failure: null,
+    });
+    expect(revealed).toEqual(["row-3"]);
+  } finally {
+    model.close();
+  }
+});
+
+it("reports zero matches cleanly when an unloaded search hit turns out to be a hidden report", async () => {
+  const revealed: string[] = [];
+  const model = new ChatFindModel({
+    async search() {
+      return response([{ seq: 2, role: "user", count: 1 }]);
+    },
+    async load() {
+      model.updateHistory("epoch", [message(3)], true, new Set([2]));
+    },
+    async reveal(id) {
+      revealed.push(id);
+      return { count: 1, occurrence: 0 };
+    },
+    clear() {},
+  });
+  try {
+    model.updateHistory("epoch", [], true);
+    model.open();
+    model.setQuery("secret");
+    await expect.poll(() => model.getSnapshot().phase).toBe("ready");
+    expect(model.getSnapshot()).toMatchObject({
+      selectedItemId: null,
+      count: 0,
+      occurrence: 0,
+      failure: null,
+    });
+    expect(revealed).toEqual([]);
+  } finally {
+    model.close();
+  }
+});

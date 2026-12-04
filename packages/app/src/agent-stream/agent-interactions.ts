@@ -101,6 +101,31 @@ export function getAgentMessage(item: StreamItem): AgentMessage | undefined {
   return item.payload.data.agentMessage;
 }
 
+/**
+ * Identifies structured subagent report and finish-notification rows in the raw stream
+ * purely from structured metadata (never by guessing from body prose).
+ * Cross-workspace peer messages (`event: "message"` without report metadata), plain human
+ * prompts, and Main Control's own assistant messages return `false`.
+ */
+export function isSubagentReportStreamItem(item: StreamItem): boolean {
+  if (item.kind === "user_message") {
+    return item.sender !== undefined;
+  }
+  const message = getAgentMessage(item);
+  if (!message) return false;
+  return (
+    message.reportKind !== undefined ||
+    message.reportStatus !== undefined ||
+    message.reportCorrelationId !== undefined ||
+    message.blockerCategory !== undefined ||
+    message.escalateToParent === true ||
+    (message.reportSummary !== undefined && message.reportSummary.length > 0) ||
+    message.event === "finished" ||
+    message.event === "errored" ||
+    message.event === "closed"
+  );
+}
+
 export function resolveAgentSourceStatus(message: AgentMessage): AgentSourceStatus {
   if (message.event === "errored") return "error";
   if (message.event === "permission-required") return "permission-required";

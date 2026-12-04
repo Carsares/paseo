@@ -129,6 +129,7 @@ import {
 import {
   classifyTopicCardReplies,
   getHumanPromptRootIdentity,
+  isReportReply,
   projectTopicUnits,
   getTopicProjectionAgentAddresses,
   type TopicAgentRuntime,
@@ -331,6 +332,10 @@ export interface TopicStreamListProps {
   ) => void;
   isTurnActive: boolean;
   isPaneFocused: boolean;
+  /** Main Control hides raw subagent report rows inside topic cards while keeping raw TopicUnit data. */
+  hideSubagentReportsInStream?: boolean;
+  /** Main Control expands current topic conclusions by default instead of showing a collapsed summary preview. */
+  expandConclusionsByDefault?: boolean;
   bottomClearance?: number;
   onFocusCompactComposer?: () => void;
   onErrorToast?: (message: string) => void;
@@ -763,6 +768,215 @@ export function resolveTopicTargetForSubagentReport(
   return resolveOffscreenTopicFallbackTarget(topics, report);
 }
 
+export type HiddenReportTopicJumpTarget =
+  | {
+      kind: "main_conclusion";
+      topicKey: string;
+      taskId?: string;
+      rootMessageId?: string;
+      replyItemId: string;
+    }
+  | {
+      kind: "topic_header";
+      topicKey: string;
+      taskId?: string;
+      rootMessageId?: string;
+    };
+
+type TopicMainConclusionReply = Extract<TopicUnit["replies"][number], { kind: "main_conclusion" }>;
+
+function toTopicHeaderTarget(target: {
+  topicKey: string;
+  taskId?: string;
+  rootMessageId?: string;
+}): HiddenReportTopicJumpTarget {
+  return {
+    kind: "topic_header",
+    topicKey: target.topicKey,
+    taskId: target.taskId,
+    rootMessageId: target.rootMessageId,
+  };
+}
+
+function isTopicUserFollowupReply(reply: TopicUnit["replies"][number]): boolean {
+  return (
+    reply.kind === "attributed_user_message" ||
+    (reply.kind === "thread_entry" && reply.entry.role === "user_followup")
+  );
+}
+
+function isFinishedTopicConclusionReply(
+  reply: TopicUnit["replies"][number],
+  options: {
+    streamingConclusionId?: string;
+    activeHeadIds: ReadonlySet<string> | null;
+    suppressedTurnId?: string;
+  },
+): reply is TopicMainConclusionReply {
+  if (reply.kind !== "main_conclusion") return false;
+  if (reply.text.trim().length === 0 || reply.item.turnCanceled) return false;
+  if (reply.item.id === options.streamingConclusionId) return false;
+  if (options.activeHeadIds?.has(reply.item.id)) return false;
+  return !options.suppressedTurnId || reply.item.turnId !== options.suppressedTurnId;
+}
+
+function findFinishedConclusionAfterReportInTurn(input: {
+  replies: readonly TopicUnit["replies"][number][];
+  reportIndex: number;
+  reportTurnId: string;
+  isFinishedConclusion: (reply: TopicUnit["replies"][number]) => reply is TopicMainConclusionReply;
+}): TopicMainConclusionReply | null {
+  const { replies, reportIndex, reportTurnId, isFinishedConclusion } = input;
+  let resolvedConclusion: TopicMainConclusionReply | null = null;
+  for (let index = reportIndex + 1; index < replies.length; index += 1) {
+    const candidate = replies[index]!;
+    if (isTopicUserFollowupReply(candidate)) break;
+    if (candidate.kind !== "main_conclusion" && candidate.kind !== "main_progress") continue;
+    if (candidate.item.turnId !== undefined && candidate.item.turnId !== reportTurnId) {
+      if (resolvedConclusion) break;
+      continue;
+    }
+    if (isFinishedConclusion(candidate)) {
+      resolvedConclusion = candidate;
+    }
+  }
+  return resolvedConclusion;
+}
+
+function findFinishedConclusionAfterReportWithoutTurn(input: {
+  replies: readonly TopicUnit["replies"][number][];
+  reportIndex: number;
+  isFinishedConclusion: (reply: TopicUnit["replies"][number]) => reply is TopicMainConclusionReply;
+}): TopicMainConclusionReply | null {
+  const { replies, reportIndex, isFinishedConclusion } = input;
+  let resolvedConclusion: TopicMainConclusionReply | null = null;
+  let matchedTurnKey: string | undefined;
+  for (let index = reportIndex + 1; index < replies.length; index += 1) {
+    const candidate = replies[index]!;
+    if (isTopicUserFollowupReply(candidate)) break;
+    if (resolvedConclusion && isReportReply(candidate)) break;
+    if (!isFinishedConclusion(candidate)) continue;
+    const turnKey = candidate.item.turnId ?? candidate.cardTurnKey ?? candidate.id;
+    if (matchedTurnKey !== undefined && matchedTurnKey !== turnKey) break;
+    matchedTurnKey = turnKey;
+    resolvedConclusion = candidate;
+  }
+  return resolvedConclusion;
+}
+
+function findMatchedReportReplyIndex(
+  matchedTopic: TopicUnit,
+  replyItemId: string | undefined,
+  report: SubagentReportEntry,
+  localServerId: string,
+): { reply: TopicUnit["replies"][number]; index: number } | null {
+  const matchedReply =
+    (replyItemId ? matchedTopic.replies.find((reply) => reply.id === replyItemId) : undefined) ??
+    findUniqueReplyForSubagentReport(matchedTopic.replies, report, localServerId);
+  if (!matchedReply) return null;
+  const index = matchedTopic.replies.indexOf(matchedReply);
+  return index >= 0 ? { reply: matchedReply, index } : null;
+}
+
+function resolveReportStreamItemTurnId(
+  items: readonly StreamItem[],
+  replyId: string,
+  streamItemId: string | undefined,
+): string | undefined {
+  const matchedItem =
+    items.find((item) => item.id === replyId) ??
+    (streamItemId ? items.find((item) => item.id === streamItemId) : undefined);
+  return matchedItem?.turnId;
+}
+
+/**
+ * Resolves the visible Topic-mode landing target for a Main Control directory click when raw
+ * subagent reports are hidden inside topic cards:
+ * 1. Resolves the exact report against the raw `TopicUnit` projection.
+ * 2. Finds the last finished `main_conclusion` in the same turn after that report.
+ * 3. Falls back to the confirmed topic card header (`topic_header`) when no reliable finished
+ *    Main Control conclusion exists yet. Never returns a hidden subagent report reply ID.
+ */
+export function resolveHiddenReportTopicTarget(input: {
+  topics: readonly TopicUnit[];
+  report: SubagentReportEntry;
+  localServerId: string;
+  items?: readonly StreamItem[];
+  streamHead?: readonly StreamItem[];
+  isTurnActive?: boolean;
+  streamingConclusionId?: string;
+  controlTopics?: ReturnType<typeof useTopicControlObservation>["view"] extends infer V
+    ? V extends { topics?: infer T }
+      ? T
+      : never
+    : never;
+}): HiddenReportTopicJumpTarget | null {
+  const {
+    topics,
+    report,
+    localServerId,
+    items = [],
+    streamHead = [],
+    isTurnActive = false,
+    streamingConclusionId,
+    controlTopics,
+  } = input;
+  const rawTarget = resolveTopicTargetForSubagentReport(topics, report, localServerId);
+  if (!rawTarget) return null;
+
+  const matchedTopic = topics.find(
+    (topic) => !topic.redirectedTo && topicMatchesScrollTarget(topic, rawTarget),
+  );
+  if (!matchedTopic) return toTopicHeaderTarget(rawTarget);
+
+  const matched = findMatchedReportReplyIndex(
+    matchedTopic,
+    rawTarget.replyItemId,
+    report,
+    localServerId,
+  );
+  if (!matched) return toTopicHeaderTarget(matchedTopic);
+
+  const control = matchTopicControl(controlTopics ?? null, matchedTopic);
+  const { main, mainConclusion } = selectTopicCardConclusion(control, localServerId);
+  const suppressedTurnId =
+    mainConclusion?.resultKind === "final_body" ? undefined : main?.turn?.turnId;
+  const activeHeadIds = isTurnActive ? new Set(streamHead.map((item) => item.id)) : null;
+
+  const reportTurnId = resolveReportStreamItemTurnId(items, matched.reply.id, report.streamItemId);
+  const isFinishedConclusion = (
+    reply: TopicUnit["replies"][number],
+  ): reply is TopicMainConclusionReply =>
+    isFinishedTopicConclusionReply(reply, {
+      streamingConclusionId,
+      activeHeadIds,
+      suppressedTurnId,
+    });
+
+  const resolvedConclusion =
+    reportTurnId !== undefined
+      ? findFinishedConclusionAfterReportInTurn({
+          replies: matchedTopic.replies,
+          reportIndex: matched.index,
+          reportTurnId,
+          isFinishedConclusion,
+        })
+      : findFinishedConclusionAfterReportWithoutTurn({
+          replies: matchedTopic.replies,
+          reportIndex: matched.index,
+          isFinishedConclusion,
+        });
+
+  if (!resolvedConclusion) return toTopicHeaderTarget(matchedTopic);
+  return {
+    kind: "main_conclusion",
+    topicKey: matchedTopic.topicKey,
+    taskId: matchedTopic.taskId,
+    rootMessageId: matchedTopic.rootMessageId,
+    replyItemId: resolvedConclusion.id,
+  };
+}
+
 function matchSubagentReportByReplyId(
   reports: readonly SubagentReportEntry[],
   replyId: string,
@@ -991,6 +1205,15 @@ function useTopicSubagentReportsSection(input: {
   mainAgentId: string;
   workspaceHasTopic: boolean;
   isPaneFocused: boolean;
+  hideSubagentReportsInStream: boolean;
+  isTurnActive: boolean;
+  streamHead: readonly StreamItem[];
+  streamingConclusionId: string | undefined;
+  controlTopics: ReturnType<typeof useTopicControlObservation>["view"] extends infer V
+    ? V extends { topics?: infer T }
+      ? T
+      : never
+    : never;
   agentKey: string;
   tabId: string;
   detailTopic: TopicUnit | undefined;
@@ -1010,6 +1233,11 @@ function useTopicSubagentReportsSection(input: {
     mainAgentId,
     workspaceHasTopic,
     isPaneFocused,
+    hideSubagentReportsInStream,
+    isTurnActive,
+    streamHead,
+    streamingConclusionId,
+    controlTopics,
     agentKey,
     tabId,
     detailTopic,
@@ -1033,21 +1261,61 @@ function useTopicSubagentReportsSection(input: {
 
   const handleJumpToSubagentReport = useCallback(
     (report: SubagentReportEntry): boolean => {
-      const target = resolveTopicTargetForSubagentReport(topics, report, serverId);
-      if (target && target.replyItemId) {
-        const requestId = requestScrollToTopic(agentKey, target.topicKey, true, {
-          workspaceId,
-          tabId,
-          taskId: target.taskId,
-          rootMessageId: target.rootMessageId,
-          attention: { kind: "reply", itemId: target.replyItemId },
+      if (hideSubagentReportsInStream) {
+        const target = resolveHiddenReportTopicTarget({
+          topics,
+          report,
+          localServerId: serverId,
+          items,
+          streamHead,
+          isTurnActive,
+          streamingConclusionId,
+          controlTopics,
         });
-        registerPendingTopicReportHighlight(
-          scopeKey,
-          requestId,
-          buildTopicJumpHighlightTarget(buildHighlightTargetForReport(report), target.replyItemId),
-        );
-        return true;
+        if (target?.kind === "main_conclusion") {
+          const requestId = requestScrollToTopic(agentKey, target.topicKey, true, {
+            workspaceId,
+            tabId,
+            taskId: target.taskId,
+            rootMessageId: target.rootMessageId,
+            attention: { kind: "reply", itemId: target.replyItemId },
+          });
+          registerPendingTopicReportHighlight(scopeKey, requestId, {
+            reportId: report.id,
+            streamItemId: target.replyItemId,
+          });
+          return true;
+        }
+        if (target?.kind === "topic_header") {
+          cancelPendingTopicReportHighlight(scopeKey);
+          requestScrollToTopic(agentKey, target.topicKey, true, {
+            workspaceId,
+            tabId,
+            taskId: target.taskId,
+            rootMessageId: target.rootMessageId,
+          });
+          return true;
+        }
+      } else {
+        const target = resolveTopicTargetForSubagentReport(topics, report, serverId);
+        if (target && target.replyItemId) {
+          const requestId = requestScrollToTopic(agentKey, target.topicKey, true, {
+            workspaceId,
+            tabId,
+            taskId: target.taskId,
+            rootMessageId: target.rootMessageId,
+            attention: { kind: "reply", itemId: target.replyItemId },
+          });
+          registerPendingTopicReportHighlight(
+            scopeKey,
+            requestId,
+            buildTopicJumpHighlightTarget(
+              buildHighlightTargetForReport(report),
+              target.replyItemId,
+            ),
+          );
+          return true;
+        }
       }
       // Hand off un-topiced exact timeline reports to the linear timeline in this same pane.
       if (canHandoffUntopicedReportToTimeline(report, items)) {
@@ -1064,7 +1332,21 @@ function useTopicSubagentReportsSection(input: {
       // Target is unreachable: keep directory drawer open and confirmation warning intact.
       return false;
     },
-    [agentKey, items, requestScrollToTopic, scopeKey, serverId, tabId, topics, workspaceId],
+    [
+      agentKey,
+      controlTopics,
+      hideSubagentReportsInStream,
+      isTurnActive,
+      items,
+      requestScrollToTopic,
+      scopeKey,
+      serverId,
+      streamHead,
+      streamingConclusionId,
+      tabId,
+      topics,
+      workspaceId,
+    ],
   );
 
   const subagentReports = useSubagentReportsController({
@@ -1126,9 +1408,11 @@ function useTopicSubagentReportsSection(input: {
       );
       if (consumed) {
         if (getIsAppActivelyFocused()) {
-          const matchedReport = current.reports.find((item) => item.id === consumed.reportId);
-          if (matchedReport?.hasWarning) {
-            current.acknowledgeReport(consumed.reportId);
+          if (!hideSubagentReportsInStream) {
+            const matchedReport = current.reports.find((item) => item.id === consumed.reportId);
+            if (matchedReport?.hasWarning) {
+              current.acknowledgeReport(consumed.reportId);
+            }
           }
           current.triggerLandedHighlight(
             resolvedReplyId
@@ -1140,7 +1424,7 @@ function useTopicSubagentReportsSection(input: {
         cancelPendingTopicReportHighlight(scopeKey, requestId);
       }
     },
-    [scopeKey],
+    [hideSubagentReportsInStream, scopeKey],
   );
 
   const handleTopicScrollCancelledOrFailed = useCallback(
@@ -1978,6 +2262,7 @@ function startMissingRowWatchdog(
 interface RevealMatchedTopicScrollTargetInput {
   serverId: string;
   agentKey: string;
+  hideSubagentReportsInStream: boolean;
   pendingScroll: PendingTopicScrollTarget;
   matchedTopic: TopicUnit;
   controlTopics: ReturnType<typeof useTopicControlObservation>["view"] extends infer V
@@ -2149,6 +2434,7 @@ function revealMatchedTopicScrollTarget(input: RevealMatchedTopicScrollTargetInp
   const {
     serverId,
     agentKey,
+    hideSubagentReportsInStream,
     pendingScroll,
     matchedTopic,
     detailTopicKey,
@@ -2187,6 +2473,10 @@ function revealMatchedTopicScrollTarget(input: RevealMatchedTopicScrollTargetInp
         return;
       }
       if (matchResult.status === "matched") {
+        if (hideSubagentReportsInStream && isReportReply(matchResult.reply)) {
+          failRequest();
+          return;
+        }
         if (!hasTopicReplyBody(matchResult.reply)) {
           failRequest();
           return;
@@ -2314,6 +2604,7 @@ function useTopicStreamScrollTargets(input: {
   tabId: string;
   mainAgentId: string;
   agentKey: string;
+  hideSubagentReportsInStream: boolean;
   active: boolean;
   attentionActive: boolean;
   topics: readonly TopicUnit[];
@@ -2356,6 +2647,7 @@ function useTopicStreamScrollTargets(input: {
     tabId,
     mainAgentId,
     agentKey,
+    hideSubagentReportsInStream,
     active,
     attentionActive,
     topics,
@@ -2721,6 +3013,7 @@ function useTopicStreamScrollTargets(input: {
       revealMatchedTopicScrollTarget({
         serverId,
         agentKey,
+        hideSubagentReportsInStream,
         pendingScroll,
         matchedTopic,
         controlTopics,
@@ -2779,6 +3072,7 @@ function useTopicStreamScrollTargets(input: {
     detailTopicKey,
     entriesLoading,
     hasOlder,
+    hideSubagentReportsInStream,
     isLoadingOlder,
     isTimelineSynced,
     layoutVersion,
@@ -2895,6 +3189,17 @@ function cancelPendingDetailTopicScroll(input: {
   }
 }
 
+function resolveTopicDetailContentContainerStyle(
+  dockedContentGutters: ReturnType<typeof resolveSubagentReportContentGutters> | undefined,
+  bottomClearance: number,
+) {
+  return [
+    styles.contentContainer,
+    dockedContentGutters && inlineUnistylesStyle(dockedContentGutters),
+    bottomClearance > 0 && inlineUnistylesStyle({ paddingBottom: bottomClearance + 24 }),
+  ];
+}
+
 export const TopicStreamList = memo(function TopicStreamList({
   serverId,
   workspaceId,
@@ -2909,10 +3214,14 @@ export const TopicStreamList = memo(function TopicStreamList({
   onOpenOriginalPermission,
   isTurnActive,
   isPaneFocused,
+  hideSubagentReportsInStream,
+  expandConclusionsByDefault,
   bottomClearance = 0,
   onFocusCompactComposer,
   onErrorToast,
 }: TopicStreamListProps) {
+  const hideSubagentReports = Boolean(hideSubagentReportsInStream);
+  const expandConclusions = Boolean(expandConclusionsByDefault);
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const client = useHostRuntimeClient(serverId);
@@ -3135,6 +3444,7 @@ export const TopicStreamList = memo(function TopicStreamList({
         control,
         serverId,
         supportsTopicControl,
+        hideSubagentReports,
       );
       const store = useTopicStreamViewStore.getState();
       if (disclosure.conclusions.some((reply) => reply.id === itemId)) {
@@ -3146,12 +3456,13 @@ export const TopicStreamList = memo(function TopicStreamList({
         store.setHistoryExpanded(sectionKey, true);
         store.setHistoryExpanded(JSON.stringify([sectionKey, itemId]), true);
       } else if (
+        !hideSubagentReports &&
         [...disclosure.requiredReports.values()].some(
           ({ replyIds, sourceKey }) => replyIds.includes(itemId) || sourceKey === itemId,
         )
       ) {
         store.setHistoryExpanded(`${disclosureKey}:required-reports`, true);
-      } else if (disclosure.reports.some((reply) => reply.id === itemId)) {
+      } else if (!hideSubagentReports && disclosure.reports.some((reply) => reply.id === itemId)) {
         store.setHistoryExpanded(
           `${disclosureKey}:${supportsTopicControl ? "required-reports" : "reports"}`,
           true,
@@ -3160,7 +3471,15 @@ export const TopicStreamList = memo(function TopicStreamList({
         store.setHistoryExpanded(`${disclosureKey}:activity`, true);
       }
     },
-    [agentKey, controlTopics, serverId, streamingConclusionId, supportsTopicControl, topicAliases],
+    [
+      agentKey,
+      controlTopics,
+      hideSubagentReports,
+      serverId,
+      streamingConclusionId,
+      supportsTopicControl,
+      topicAliases,
+    ],
   );
 
   const {
@@ -3354,6 +3673,11 @@ export const TopicStreamList = memo(function TopicStreamList({
     mainAgentId,
     workspaceHasTopic,
     isPaneFocused,
+    hideSubagentReportsInStream: hideSubagentReports,
+    isTurnActive,
+    streamHead,
+    streamingConclusionId,
+    controlTopics,
     agentKey,
     tabId,
     detailTopic,
@@ -3404,6 +3728,7 @@ export const TopicStreamList = memo(function TopicStreamList({
     tabId,
     mainAgentId,
     agentKey,
+    hideSubagentReportsInStream: hideSubagentReports,
     active: isPaneActive,
     attentionActive: isAttentionJumpActive,
     topics: projection.topics,
@@ -3923,6 +4248,8 @@ export const TopicStreamList = memo(function TopicStreamList({
             serverId={serverId}
             workspaceId={workspaceId}
             workspaceHasTopic={workspaceHasTopic}
+            hideSubagentReportsInStream={hideSubagentReports}
+            expandConclusionsByDefault={expandConclusions}
             subagentReportIdLookup={subagentReportIdLookup}
             topic={detailTopic}
             localTopicKey={detailUiKey}
@@ -4018,12 +4345,10 @@ export const TopicStreamList = memo(function TopicStreamList({
                 key={detailUiKey}
                 ref={scrollViewRef}
                 style={styles.scroll}
-                contentContainerStyle={[
-                  styles.contentContainer,
-                  dockedContentGutters && inlineUnistylesStyle(dockedContentGutters),
-                  bottomClearance > 0 &&
-                    inlineUnistylesStyle({ paddingBottom: bottomClearance + 24 }),
-                ]}
+                contentContainerStyle={resolveTopicDetailContentContainerStyle(
+                  dockedContentGutters,
+                  bottomClearance,
+                )}
                 keyboardShouldPersistTaps="handled"
                 onScroll={handleScroll}
                 onContentSizeChange={handleContentSizeChange}

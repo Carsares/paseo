@@ -21,6 +21,7 @@ import { createQuoteAttachment, type QuoteComposerAttachment } from "@/attachmen
 import { QuoteTopicProvider, type ComposerQuote } from "@/assistant-selection-copy/composer-quote";
 import {
   classifyTopicCardReplies,
+  isReportReply,
   type RequiredReportReply,
   type TopicRetryCandidate,
 } from "./model";
@@ -688,6 +689,10 @@ export interface TopicThreadCardProps {
   topic: TopicUnit;
   mainAgentId?: string;
   workspaceHasTopic?: boolean;
+  /** Main Control hides raw subagent report rows inside topic cards while preserving raw TopicUnit data. */
+  hideSubagentReportsInStream?: boolean;
+  /** Main Control expands current topic conclusions by default instead of collapsing them behind a summary preview. */
+  expandConclusionsByDefault?: boolean;
   /** Exact canonical report ID lookup owned by the Main Session report directory (client-only). */
   subagentReportIdLookup?: SubagentReportCanonicalIdLookup;
   controlEnabled?: boolean;
@@ -1087,6 +1092,87 @@ function HistoricalTopicConclusion({
   );
 }
 
+function resolveTopicCardReportCount(input: {
+  hideSubagentReportsInStream: boolean;
+  controlEnabled: boolean;
+  control?: TopicControlView;
+  disclosure: ReturnType<typeof classifyTopicCardReplies>;
+}): number {
+  if (input.hideSubagentReportsInStream) return 0;
+  if (input.controlEnabled) {
+    return input.control?.reportCoverage.reports.length ?? 0;
+  }
+  return input.disclosure.reports.length;
+}
+
+function TopicCurrentSummaryBlock({
+  currentSummary,
+  hasHostConclusion,
+  summaryRowRef,
+  isSummaryHighlighted,
+}: {
+  currentSummary?: string;
+  hasHostConclusion: boolean;
+  summaryRowRef?: (row: View | null) => void;
+  isSummaryHighlighted: boolean;
+}) {
+  const { t } = useTranslation();
+  if (hasHostConclusion || !currentSummary) return null;
+  return (
+    <View
+      ref={summaryRowRef}
+      collapsable={false}
+      style={isSummaryHighlighted ? styles.highlightedSubagentReportRow : undefined}
+      dataSet={isSummaryHighlighted ? HIGHLIGHTED_REPORT_DATASET : undefined}
+    >
+      <Text style={styles.retryLabel}>{t("topicWorkbench.control.currentConclusion")}</Text>
+      <Text selectable style={styles.conclusionSummary}>
+        {currentSummary}
+      </Text>
+    </View>
+  );
+}
+
+function TopicExpandedConclusions({
+  topic,
+  conclusions,
+  currentReply,
+  conclusionsExpanded,
+  conclusionDisclosureKey,
+  visibleReplyIds,
+  renderReply,
+}: {
+  topic: TopicUnit;
+  conclusions: readonly FinalReply[];
+  currentReply?: FinalReply;
+  conclusionsExpanded: boolean;
+  conclusionDisclosureKey: string;
+  visibleReplyIds: ReadonlySet<string>;
+  renderReply: (reply: TopicReplyItem, index: number, report?: RequiredReportReply) => ReactNode;
+}) {
+  if (!conclusionsExpanded) return null;
+  return (
+    <>
+      {currentReply ? renderReply(currentReply, topic.replies.indexOf(currentReply)) : null}
+      {conclusions
+        .filter((reply) => reply !== currentReply)
+        .map((reply) => {
+          const expanded = visibleReplyIds.has(reply.id);
+          return (
+            <HistoricalTopicConclusion
+              key={reply.id}
+              reply={reply}
+              expanded={expanded}
+              disclosureKey={historicalDisclosureKey(conclusionDisclosureKey, reply.id)}
+            >
+              {expanded ? renderReply(reply, topic.replies.indexOf(reply)) : null}
+            </HistoricalTopicConclusion>
+          );
+        })}
+    </>
+  );
+}
+
 function TopicCardReplySections({
   topic,
   disclosure,
@@ -1101,6 +1187,8 @@ function TopicCardReplySections({
   reportDisclosureKey,
   activityDisclosureKey,
   controlEnabled,
+  hideSubagentReportsInStream,
+  expandConclusionsByDefault,
   control,
   client,
   isPaneFocused,
@@ -1124,6 +1212,8 @@ function TopicCardReplySections({
   reportDisclosureKey: string;
   activityDisclosureKey: string;
   controlEnabled: boolean;
+  hideSubagentReportsInStream: boolean;
+  expandConclusionsByDefault: boolean;
   control?: TopicControlView;
   client: DaemonClient | null;
   controlSignal?: AbortSignal;
@@ -1134,11 +1224,13 @@ function TopicCardReplySections({
   requestConclusion: (delegationId: string) => void;
   renderReply: (reply: TopicReplyItem, index: number, report?: RequiredReportReply) => ReactNode;
 }) {
-  const { t } = useTranslation();
   const summaryRowRef = useSummaryAttentionRow(
     topic.topicKey,
     currentSummaryReplyId,
     conclusionsExpanded,
+  );
+  const isSummaryHighlighted = useIsSubagentReportHighlighted(
+    currentSummaryReplyId && !conclusionsExpanded ? [currentSummaryReplyId] : [],
   );
   const conclusionIds = new Set(disclosure.conclusions.map(({ id }) => id));
   const requiredReportReplyIds = new Set(
@@ -1147,9 +1239,15 @@ function TopicCardReplySections({
   const hasHostConclusion = Boolean(
     client && selectTopicCardConclusion(control, serverId).conclusion,
   );
-  const reportCount = controlEnabled
-    ? (control?.reportCoverage.reports.length ?? 0)
-    : disclosure.reports.length;
+  const skipLocalSummary =
+    hasHostConclusion || Boolean(expandConclusionsByDefault && conclusionsExpanded && currentReply);
+  const reportCount = resolveTopicCardReportCount({
+    hideSubagentReportsInStream,
+    controlEnabled,
+    control,
+    disclosure,
+  });
+  const effectiveReportsExpanded = hideSubagentReportsInStream ? false : reportsExpanded;
   const reportDisclosure =
     reportCount > 0 ? (
       <TopicReplyDisclosure
@@ -1157,11 +1255,12 @@ function TopicCardReplySections({
         disclosureKey={reportDisclosureKey}
         kind={controlEnabled ? "requiredReports" : "reports"}
         count={reportCount}
-        expanded={reportsExpanded}
+        expanded={effectiveReportsExpanded}
       />
     ) : null;
   const renderReportBody = useCallback(
     (delegationId: string) => {
+      if (hideSubagentReportsInStream) return null;
       const report = disclosure.requiredReports.get(delegationId);
       if (!report) return null;
       const unreadIndex = topic.firstUnreadReplyIndex;
@@ -1169,26 +1268,31 @@ function TopicCardReplySections({
         unreadIndex !== null && report.replyIds.includes(topic.replies[unreadIndex]?.id ?? "");
       return renderReply(report.reply, hasUnreadDivider ? unreadIndex : -1, report);
     },
-    [disclosure.requiredReports, renderReply, topic.firstUnreadReplyIndex, topic.replies],
+    [
+      disclosure.requiredReports,
+      hideSubagentReportsInStream,
+      renderReply,
+      topic.firstUnreadReplyIndex,
+      topic.replies,
+    ],
   );
   return (
     <>
-      {!hasHostConclusion && currentSummary ? (
-        <View ref={summaryRowRef} collapsable={false}>
-          <Text style={styles.retryLabel}>{t("topicWorkbench.control.currentConclusion")}</Text>
-          <Text selectable style={styles.conclusionSummary}>
-            {currentSummary}
-          </Text>
-        </View>
-      ) : null}
+      <TopicCurrentSummaryBlock
+        currentSummary={currentSummary}
+        hasHostConclusion={skipLocalSummary}
+        summaryRowRef={summaryRowRef}
+        isSummaryHighlighted={isSummaryHighlighted}
+      />
       {control && client ? (
         <TopicControlDetails
           client={client}
           control={control}
-          reportsExpanded={reportsExpanded}
-          renderReportBody={renderReportBody}
+          reportsExpanded={effectiveReportsExpanded}
+          renderReportBody={hideSubagentReportsInStream ? undefined : renderReportBody}
           currentSummary={currentSummary}
           summaryRowRef={summaryRowRef}
+          summaryHighlighted={isSummaryHighlighted}
           serverId={serverId}
           canOpenEvidence={isPaneFocused}
           openSource={openSource}
@@ -1207,26 +1311,15 @@ function TopicCardReplySections({
           expanded={conclusionsExpanded}
         />
       ) : null}
-      {conclusionsExpanded && currentReply
-        ? renderReply(currentReply, topic.replies.indexOf(currentReply))
-        : null}
-      {conclusionsExpanded
-        ? disclosure.conclusions
-            .filter((reply) => reply !== currentReply)
-            .map((reply) => {
-              const expanded = visibleReplyIds.has(reply.id);
-              return (
-                <HistoricalTopicConclusion
-                  key={reply.id}
-                  reply={reply}
-                  expanded={expanded}
-                  disclosureKey={historicalDisclosureKey(conclusionDisclosureKey, reply.id)}
-                >
-                  {expanded ? renderReply(reply, topic.replies.indexOf(reply)) : null}
-                </HistoricalTopicConclusion>
-              );
-            })
-        : null}
+      <TopicExpandedConclusions
+        topic={topic}
+        conclusions={disclosure.conclusions}
+        currentReply={currentReply}
+        conclusionsExpanded={conclusionsExpanded}
+        conclusionDisclosureKey={conclusionDisclosureKey}
+        visibleReplyIds={visibleReplyIds}
+        renderReply={renderReply}
+      />
       {!controlEnabled ? reportDisclosure : null}
       {disclosure.activity.length ? (
         <TopicReplyDisclosure
@@ -1238,6 +1331,7 @@ function TopicCardReplySections({
         />
       ) : null}
       {topic.replies.map((reply, index) =>
+        !(hideSubagentReportsInStream && isReportReply(reply)) &&
         visibleReplyIds.has(reply.id) &&
         !conclusionIds.has(reply.id) &&
         !requiredReportReplyIds.has(reply.id)
@@ -1392,6 +1486,8 @@ function useTopicReplyDisclosure(
   control: TopicControlView | undefined,
   controlEnabled: boolean,
   serverId: string | undefined,
+  hideSubagentReportsInStream: boolean,
+  expandConclusionsByDefault: boolean,
 ) {
   const reportDisclosureKey = `${disclosureKey}:${controlEnabled ? "required-reports" : "reports"}`;
   const activityDisclosureKey = `${disclosureKey}:activity`;
@@ -1414,8 +1510,17 @@ function useTopicReplyDisclosure(
         control,
         serverId,
         controlEnabled,
+        hideSubagentReportsInStream,
       ),
-    [control, controlEnabled, streamingConclusionId, suppressedTurnId, replies, serverId],
+    [
+      control,
+      controlEnabled,
+      hideSubagentReportsInStream,
+      streamingConclusionId,
+      suppressedTurnId,
+      replies,
+      serverId,
+    ],
   );
   const currentReply = disclosure.conclusions.find((reply) =>
     mainTurn?.turn
@@ -1435,7 +1540,8 @@ function useTopicReplyDisclosure(
     mainTurn?.turn?.turnId ?? disclosure.currentTurn?.id,
   ]);
   const conclusionsExpanded = useTopicStreamViewStore(
-    (state) => state.expandedHistoryByTopicKey[conclusionDisclosureKey] ?? false,
+    (state) =>
+      state.expandedHistoryByTopicKey[conclusionDisclosureKey] ?? expandConclusionsByDefault,
   );
   const visibleConclusions = useTopicStreamViewStore(
     useShallow((state) =>
@@ -1553,6 +1659,8 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
   topic,
   mainAgentId,
   workspaceHasTopic = false,
+  hideSubagentReportsInStream = false,
+  expandConclusionsByDefault,
   subagentReportIdLookup,
   controlEnabled = false,
   controlClient = null,
@@ -1639,6 +1747,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
     hold(() => setProcessExpanded(toolsDisclosureKey, !toolsExpanded));
   }, [hold, setProcessExpanded, toolsDisclosureKey, toolsExpanded]);
 
+  const expandConclusions = Boolean(expandConclusionsByDefault);
   const {
     disclosure,
     visibleReplyIds,
@@ -1658,6 +1767,8 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
     control,
     controlEnabled,
     serverId,
+    hideSubagentReportsInStream,
+    expandConclusions,
   );
 
   const [railBodyOffsetY, setRailBodyOffsetY] = useState(0);
@@ -1994,6 +2105,9 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
 
   const renderReply = useCallback(
     (reply: TopicReplyItem, index: number, requiredReport?: RequiredReportReply) => {
+      if (hideSubagentReportsInStream && isReportReply(reply)) {
+        return null;
+      }
       const uploadNames =
         reply.kind === "thread_entry" && reply.entry.retryable === true
           ? retryUploadNames?.get(reply.entry.entryId)
@@ -2051,6 +2165,7 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
       handleQuote,
       handleRecordReplyLayout,
       handleRetryReply,
+      hideSubagentReportsInStream,
       imageReader,
       isReplying,
       mayControl,
@@ -2118,6 +2233,8 @@ const TopicFullThreadCard = memo(function TopicFullThreadCard({
             reportDisclosureKey={reportDisclosureKey}
             activityDisclosureKey={activityDisclosureKey}
             controlEnabled={controlEnabled}
+            hideSubagentReportsInStream={hideSubagentReportsInStream}
+            expandConclusionsByDefault={expandConclusions}
             control={control}
             client={controlClient}
             isPaneFocused={isPaneFocused}

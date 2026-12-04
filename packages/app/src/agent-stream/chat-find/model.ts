@@ -5,6 +5,7 @@ import { getAgentMessage, getMergedAssistantFragmentSeqs } from "../agent-intera
 import { splitSourceReport } from "../reply-quote";
 
 const markdown = createMarkdownParser({ linkify: false });
+const EMPTY_EXCLUDED_SEQS: ReadonlySet<number> = new Set();
 
 function searchPattern(query: string): RegExp {
   return new RegExp(
@@ -128,6 +129,7 @@ export class ChatFindModel {
   private historyListeners = new Set<() => void>();
   private items: StreamItem[] = [];
   private includeAgentSourceBodies = false;
+  private excludedSeqs: ReadonlySet<number> = new Set();
   private epoch: string | null = null;
   private resultEpoch: string | null = null;
   private locations: Location[] = [];
@@ -222,12 +224,20 @@ export class ChatFindModel {
       // COMPAT(timelineSearchInteractionProjection): added in v0.16.0, remove the loaded-row fallback after 2027-05-20.
       if (!agentInteractionsHidden) this.addLoadedMergedMatches();
       if (this.includeAgentSourceBodies) this.addLoadedAgentSourceMatches();
+      if (this.excludedSeqs.size > 0) {
+        this.locations = this.locations.filter((location) => !this.excludedSeqs.has(location.seq));
+      }
       await this.navigate(0, 1, signal);
     } catch (error) {
       this.fail(error, signal);
     }
   }
-  updateHistory(epoch: string | null, items: StreamItem[], includeAgentSourceBodies = false) {
+  updateHistory(
+    epoch: string | null,
+    items: StreamItem[],
+    includeAgentSourceBodies = false,
+    excludedSeqs?: ReadonlySet<number>,
+  ) {
     if (
       this.resultEpoch !== null &&
       epoch !== null &&
@@ -239,6 +249,7 @@ export class ChatFindModel {
     this.epoch = epoch;
     this.items = items;
     this.includeAgentSourceBodies = includeAgentSourceBodies;
+    this.excludedSeqs = excludedSeqs ?? EMPTY_EXCLUDED_SEQS;
     this.historyListeners.forEach((listener) => listener());
   }
   private addLoadedMergedMatches() {
@@ -315,18 +326,23 @@ export class ChatFindModel {
     }
     return null;
   }
-  private waitForTarget(location: Location, signal: AbortSignal): Promise<Target> {
+  private waitForTarget(location: Location, signal: AbortSignal): Promise<Target | null> {
     return new Promise((resolve, reject) => {
-      const finish = (target?: Target) => {
+      const finish = (outcome?: { kind: "target"; target: Target } | { kind: "excluded" }) => {
         clearTimeout(timeout);
         this.historyListeners.delete(check);
         signal.removeEventListener("abort", cancelled);
-        if (target) resolve(target);
+        if (outcome?.kind === "target") resolve(outcome.target);
+        else if (outcome?.kind === "excluded") resolve(null);
         else reject(new ChatFindFailureError("reveal"));
       };
       const check = () => {
+        if (this.excludedSeqs.has(location.seq)) {
+          finish({ kind: "excluded" });
+          return;
+        }
         const target = this.target(location, false);
-        if (target) finish(target);
+        if (target) finish({ kind: "target", target });
       };
       const cancelled = () => finish();
       const timeout = setTimeout(() => finish(), 5000);
@@ -336,6 +352,27 @@ export class ChatFindModel {
       else check();
     });
   }
+  private async resolveLocationTarget(
+    location: Location,
+    epoch: string,
+    signal: AbortSignal,
+  ): Promise<Target | null> {
+    if (this.excludedSeqs.has(location.seq)) return null;
+    const cached = this.resolved.get(location);
+    const cachedItem =
+      cached &&
+      this.items.find((item) => item.id === cached.id && item.timelineCursor?.epoch === epoch);
+    const stillLoaded =
+      cached && cachedItem
+        ? (mergedAssistantTarget(cachedItem, location, false) ??
+          (cachedItem.timelineCursor?.seq === cached.seq ? cached : null))
+        : null;
+    const loaded = stillLoaded ?? this.target(location, true);
+    if (loaded) return loaded;
+    await tagged("connection", this.operations.load(epoch, location.seq));
+    if (signal.aborted) return null;
+    return this.waitForTarget(location, signal);
+  }
   private async navigate(index: number, direction: 1 | -1, signal: AbortSignal) {
     const epoch = this.resultEpoch;
     if (epoch === null) return;
@@ -344,20 +381,12 @@ export class ChatFindModel {
     while (remaining-- > 0 && this.locations.length) {
       index = (index + this.locations.length) % this.locations.length;
       const location = this.locations[index]!;
-      const cached = this.resolved.get(location);
-      const cachedItem =
-        cached &&
-        this.items.find((item) => item.id === cached.id && item.timelineCursor?.epoch === epoch);
-      const stillLoaded =
-        cached && cachedItem
-          ? (mergedAssistantTarget(cachedItem, location, false) ??
-            (cachedItem.timelineCursor?.seq === cached.seq ? cached : null))
-          : null;
-      let target = stillLoaded ?? this.target(location, true);
+      const target = await this.resolveLocationTarget(location, epoch, signal);
+      if (signal.aborted) return;
       if (!target) {
-        await tagged("connection", this.operations.load(epoch, location.seq));
-        if (signal.aborted) return;
-        target = await this.waitForTarget(location, signal);
+        this.locations.splice(index, 1);
+        if (direction === -1) index--;
+        continue;
       }
       if (signal.aborted) return;
       this.resolved.set(location, target);

@@ -159,6 +159,22 @@ function topicReplyTurnKey(reply: TopicMainReply) {
   return reply.item.turnId ?? reply.cardTurnKey ?? reply.id;
 }
 
+function isVisibleCardConclusion(
+  reply: TopicReplyItem,
+  latestByTurn: ReadonlyMap<string, TopicMainReply>,
+  streamingId?: string,
+  suppressedTurnId?: string,
+): reply is Extract<TopicMainReply, { kind: "main_conclusion" }> {
+  return (
+    reply.kind === "main_conclusion" &&
+    latestByTurn.get(topicReplyTurnKey(reply)) === reply &&
+    reply.item.id !== streamingId &&
+    (!suppressedTurnId || reply.item.turnId !== suppressedTurnId) &&
+    !reply.item.turnCanceled &&
+    Boolean(reply.text.trim())
+  );
+}
+
 export function classifyTopicCardReplies(
   replies: readonly TopicReplyItem[],
   streamingId?: string,
@@ -166,14 +182,18 @@ export function classifyTopicCardReplies(
   control?: TopicControlView,
   serverId?: string,
   controlEnabled = Boolean(control),
+  hideSubagentReports = false,
 ) {
+  const visibleReplies = hideSubagentReports
+    ? replies.filter((reply) => !isReportReply(reply))
+    : replies;
   const latestByTurn = new Map<string, TopicMainReply>();
-  for (const reply of replies) {
+  for (const reply of visibleReplies) {
     if (reply.kind === "main_conclusion" || reply.kind === "main_progress") {
       latestByTurn.set(topicReplyTurnKey(reply), reply);
     }
   }
-  const currentTurn = replies.findLast(
+  const currentTurn = visibleReplies.findLast(
     (reply) => reply.kind === "main_conclusion" || reply.kind === "main_progress",
   );
   const conclusions: Extract<TopicMainReply, { kind: "main_conclusion" }>[] = [];
@@ -181,21 +201,14 @@ export function classifyTopicCardReplies(
   const activity: TopicReplyItem[] = [];
   const reportSection = controlEnabled ? activity : reports;
   const requiredReports =
-    controlEnabled && control
-      ? matchRequiredReportReplies(replies, control, serverId)
+    !hideSubagentReports && controlEnabled && control
+      ? matchRequiredReportReplies(visibleReplies, control, serverId)
       : new Map<string, RequiredReportReply>();
   const requiredReportReplyIds = new Set(
     [...requiredReports.values()].flatMap(({ replyIds }) => replyIds),
   );
-  for (const reply of replies) {
-    if (
-      reply.kind === "main_conclusion" &&
-      latestByTurn.get(topicReplyTurnKey(reply)) === reply &&
-      reply.item.id !== streamingId &&
-      (!suppressedTurnId || reply.item.turnId !== suppressedTurnId) &&
-      !reply.item.turnCanceled &&
-      reply.text.trim()
-    ) {
+  for (const reply of visibleReplies) {
+    if (isVisibleCardConclusion(reply, latestByTurn, streamingId, suppressedTurnId)) {
       conclusions.push(reply);
     } else if (!requiredReportReplyIds.has(reply.id)) {
       (isReportReply(reply) ? reportSection : activity).push(reply);
@@ -206,7 +219,7 @@ export function classifyTopicCardReplies(
 
 type ReportReply = Extract<TopicReplyItem, { kind: "subagent_report" | "thread_entry" }>;
 
-function isReportReply(reply: TopicReplyItem): reply is ReportReply {
+export function isReportReply(reply: TopicReplyItem): reply is ReportReply {
   return (
     reply.kind === "subagent_report" ||
     (reply.kind === "thread_entry" && reply.entry.origin === "subagent_report")

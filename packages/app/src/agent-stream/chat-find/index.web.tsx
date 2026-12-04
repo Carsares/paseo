@@ -67,6 +67,8 @@ export function ChatFind({
   revealLoadedMessage,
   visibleMessageIds,
   showAgentInteractions,
+  hideSubagentReportsInStream = false,
+  excludedSeqs,
   onRevealedMessageChange,
   children,
 }: ChatFindProps & { onRevealedMessageChange?: (messageId: string | null) => void }) {
@@ -78,6 +80,7 @@ export function ChatFind({
   const onRevealChange = useRef(onRevealedMessageChange);
   const historyEpoch = useRef(epoch);
   const showInteractions = useRef(showAgentInteractions);
+  const hideSubagentReports = useRef(hideSubagentReportsInStream);
   const [userMessageExpansion, setUserMessageExpansion] = useState<FindUserMessageExpansion | null>(
     null,
   );
@@ -103,7 +106,8 @@ export function ChatFind({
           query,
           cursor,
           hideAgentInteractions: !showInteractions.current,
-          includeAgentSourceBodies: !showInteractions.current || undefined,
+          includeAgentSourceBodies:
+            (!showInteractions.current && !hideSubagentReports.current) || undefined,
         });
       },
       load(targetEpoch, seq) {
@@ -135,12 +139,13 @@ export function ChatFind({
     // epoch is reported by the model as changed history.
     if (historyEpoch.current !== null && epoch === null) model.close();
     historyEpoch.current = epoch;
-    model.updateHistory(epoch, items, !showAgentInteractions);
-  }, [model, epoch, items, showAgentInteractions]);
+    model.updateHistory(epoch, items, !showAgentInteractions, excludedSeqs);
+  }, [model, epoch, items, showAgentInteractions, excludedSeqs]);
   useLayoutEffect(() => {
     showInteractions.current = showAgentInteractions;
+    hideSubagentReports.current = hideSubagentReportsInStream;
     return () => model.close();
-  }, [model, showAgentInteractions]);
+  }, [model, showAgentInteractions, hideSubagentReportsInStream]);
   useLayoutEffect(() => {
     if (!active) model.close();
   }, [active, model]);

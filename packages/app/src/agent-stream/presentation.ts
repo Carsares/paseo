@@ -21,6 +21,7 @@ import {
   createAgentInteractionProjection,
   createAgentSourceGrouping,
   getAgentMessage,
+  isSubagentReportStreamItem,
   setAgentSourcePresentation,
   type AgentSourceGroup,
   type HiddenItemIds,
@@ -41,13 +42,20 @@ interface PresentationInput {
   revealedMessageId?: string | null;
   /** Main chats hide agent lifecycle rows by default; detail panes pass true explicitly. */
   showAgentInteractions?: boolean;
+  /** Main Control hides raw subagent report rows from the linear stream while keeping source rows for the directory. */
+  hideSubagentReportsInStream?: boolean;
 }
 
 export interface StreamPresentation extends ToolCallDetailProjection {
   /** Source rows after interaction filtering, before plugins and display grouping. */
   sourceTail: StreamItem[];
   sourceHead: StreamItem[];
+  /** Policy-filtered source rows eligible for display and in-session search. */
+  searchableTail: StreamItem[];
+  searchableHead: StreamItem[];
   hiddenItemIds: HiddenItemIds;
+  /** Raw stream item IDs hidden by `hideSubagentReportsInStream`. */
+  hiddenSubagentReportIds: HiddenItemIds;
   turns: Omit<TurnCollapse, "tail">;
   readingRowReplacements: ReadingRowReplacements & {
     /** Resolve an addressed message through its projections, without changing messages. */
@@ -120,6 +128,10 @@ interface ReadingProjectionInput {
     tail: OmittedSourceProjection;
     head: OmittedSourceProjection;
   };
+  hiddenReports?: {
+    tail: OmittedSourceProjection;
+    head: OmittedSourceProjection;
+  };
   revealedMessageId: string | null | undefined;
   turns: StreamPresentation["turns"];
 }
@@ -180,10 +192,12 @@ function staysInEpochToSegmentEdge(
 }
 
 function adjacentOmittedSourceReplacement(
-  input: ReadingProjectionInput,
+  omittedSources: ReadingProjectionInput["omittedSources"],
+  displayedRows: StreamRowIdentities,
+  revealedMessageId: string | null | undefined,
   sourceId: string,
 ): string | undefined {
-  const { tail, head } = input.omittedSources;
+  const { tail, head } = omittedSources;
   const tailPosition = tail.positions.get(sourceId);
   const fromTail = tailPosition !== undefined;
   const position = tailPosition ?? head.positions.get(sourceId);
@@ -197,18 +211,31 @@ function adjacentOmittedSourceReplacement(
   if (!staysInEpochToSegmentEdge(source, position, step, epoch)) return undefined;
 
   const adjacent = fromTail ? head.source : tail.source;
-  const displayed = fromTail ? input.displayed.head : input.displayed.tail;
+  const displayed = fromTail ? displayedRows.head : displayedRows.tail;
   for (let i = fromTail ? 0 : adjacent.length - 1; i >= 0 && i < adjacent.length; i += step) {
     const item = adjacent[i]!;
     const candidateEpoch = item.timelineCursor?.epoch;
     if (candidateEpoch === undefined) continue;
     if (candidateEpoch !== epoch) break;
     const id = getStreamItemMessageId(item);
-    if (id === input.revealedMessageId) continue;
+    if (id === revealedMessageId) continue;
     const row = displayed.rowIdBySourceId.get(id);
     if (row !== undefined) return row;
   }
   return undefined;
+}
+
+function resolveOmittedReplacement(
+  omittedSources: ReadingProjectionInput["omittedSources"],
+  displayed: StreamRowIdentities,
+  revealedMessageId: string | null | undefined,
+  sourceId: string,
+): string | undefined {
+  return (
+    omittedSourceReplacement(omittedSources.tail, displayed.tail, sourceId, revealedMessageId) ??
+    omittedSourceReplacement(omittedSources.head, displayed.head, sourceId, revealedMessageId) ??
+    adjacentOmittedSourceReplacement(omittedSources, displayed, revealedMessageId, sourceId)
+  );
 }
 
 function readingRowReplacements(
@@ -243,19 +270,20 @@ function readingRowReplacements(
       if (target !== undefined) return target;
       const sourceId = getSourceId(id);
       return (
-        omittedSourceReplacement(
-          input.omittedSources.tail,
-          input.displayed.tail,
-          sourceId,
+        resolveOmittedReplacement(
+          input.omittedSources,
+          input.displayed,
           input.revealedMessageId,
-        ) ??
-        omittedSourceReplacement(
-          input.omittedSources.head,
-          input.displayed.head,
           sourceId,
-          input.revealedMessageId,
         ) ??
-        adjacentOmittedSourceReplacement(input, sourceId)
+        (input.hiddenReports
+          ? resolveOmittedReplacement(
+              input.hiddenReports,
+              input.displayed,
+              input.revealedMessageId,
+              sourceId,
+            )
+          : undefined)
       );
     },
   };
@@ -287,8 +315,91 @@ const NO_COLLAPSED_TURNS: StreamPresentation["turns"] = collapseTurns({
 
 type DisplayProjection = Omit<
   StreamPresentation,
-  "readingRowReplacements" | "sourceTail" | "sourceHead" | "hiddenItemIds"
+  | "readingRowReplacements"
+  | "sourceTail"
+  | "sourceHead"
+  | "searchableTail"
+  | "searchableHead"
+  | "hiddenItemIds"
+  | "hiddenSubagentReportIds"
 >;
+
+const NO_HIDDEN_REPORTS: HiddenItemIds = new Set();
+
+function filterSubagentReportSegment(items: StreamItem[]): {
+  rows: StreamItem[];
+  omitted: OmittedSourceProjection;
+  hiddenIds: ReadonlySet<string>;
+} {
+  let rows: StreamItem[] | null = null;
+  const positions = new Map<string, number>();
+  const hiddenIds = new Set<string>();
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]!;
+    if (isSubagentReportStreamItem(item)) {
+      if (rows === null) rows = items.slice(0, index);
+      positions.set(getStreamItemMessageId(item), index);
+      hiddenIds.add(item.id);
+      continue;
+    }
+    if (rows !== null) rows.push(item);
+  }
+  return {
+    rows: rows ?? items,
+    omitted: { source: items, positions },
+    hiddenIds,
+  };
+}
+
+function createSubagentReportDisplayFilter() {
+  let tailSource: StreamItem[] | undefined;
+  let tailHide = false;
+  let tailResult: ReturnType<typeof filterSubagentReportSegment> | undefined;
+  let lastHeadRows: StreamItem[] | undefined;
+
+  return (tail: StreamItem[], head: StreamItem[], hide: boolean) => {
+    if (!hide) {
+      return {
+        tail,
+        head,
+        hiddenIds: NO_HIDDEN_REPORTS,
+        omitted: undefined,
+      };
+    }
+    if (!tailResult || tailSource !== tail || tailHide !== hide) {
+      tailResult = filterSubagentReportSegment(tail);
+      tailSource = tail;
+      tailHide = hide;
+    }
+    const headResult = filterSubagentReportSegment(head);
+    let filteredHead = headResult.rows;
+    if (
+      lastHeadRows &&
+      filteredHead.length === lastHeadRows.length &&
+      filteredHead.every((row, index) => row === lastHeadRows![index])
+    ) {
+      filteredHead = lastHeadRows;
+    } else {
+      lastHeadRows = filteredHead;
+    }
+    let hiddenIds: HiddenItemIds = NO_HIDDEN_REPORTS;
+    if (tailResult.hiddenIds.size > 0 && headResult.hiddenIds.size > 0) {
+      hiddenIds = new Set([...tailResult.hiddenIds, ...headResult.hiddenIds]);
+    } else if (tailResult.hiddenIds.size > 0) {
+      hiddenIds = tailResult.hiddenIds;
+    } else if (headResult.hiddenIds.size > 0) {
+      hiddenIds = headResult.hiddenIds;
+    }
+    const omitted =
+      hiddenIds.size > 0 ? { tail: tailResult.omitted, head: headResult.omitted } : undefined;
+    return {
+      tail: tailResult.rows,
+      head: filteredHead,
+      hiddenIds,
+      omitted,
+    };
+  };
+}
 
 function mergeMaps<K, V>(a: ReadonlyMap<K, V>, b: ReadonlyMap<K, V>): ReadonlyMap<K, V> {
   if (a.size === 0) return b;
@@ -365,6 +476,7 @@ function createSelectedFoldProjection() {
 /** Source messages reach plugins before display projection. */
 export function createStreamPresentation(observeTurn?: ReturnType<typeof createZenTurnObserver>) {
   const projectAgentInteractions = createAgentInteractionProjection();
+  const filterSubagentReports = createSubagentReportDisplayFilter();
   const groupAgentSources = createAgentSourceGrouping();
   const userMessageCache = new WeakMap<UserMessageItem, UserMessageItem>();
   const pluginSources = new WeakMap<StreamItem, StreamItem>();
@@ -587,8 +699,9 @@ export function createStreamPresentation(observeTurn?: ReturnType<typeof createZ
 
   return (input: PresentationInput): StreamPresentation => {
     // Interaction rows are removed before plugin transforms, tool grouping, and turn folding.
-    // Keep the source projection alongside the display projection so search and the outline
-    // use the same ungrouped filtered timeline.
+    // Keep the raw source projection intact for the left 3-category report directory and jump
+    // resolution, while applying Main Control's subagent-report display policy before visible
+    // row derivation, source grouping, turn folding, and in-session search.
     const interactionProjection = projectAgentInteractions({
       tail: input.tail,
       head: input.head,
@@ -596,8 +709,14 @@ export function createStreamPresentation(observeTurn?: ReturnType<typeof createZ
     });
     const sourceTail = interactionProjection.tail;
     const sourceHead = interactionProjection.head;
+    const hideSubagentReports = input.hideSubagentReportsInStream === true;
+    const reportFilter = filterSubagentReports(sourceTail, sourceHead, hideSubagentReports);
+    const displaySourceTail = reportFilter.tail;
+    const displaySourceHead = reportFilter.head;
     const showInteractions = input.showAgentInteractions === true;
-    const sources = showInteractions ? undefined : groupAgentSources(sourceTail, sourceHead);
+    const sources = showInteractions
+      ? undefined
+      : groupAgentSources(displaySourceTail, displaySourceHead);
     const usesResultVisibility = input.display === "hideSuccessful" || input.display === "zen";
     // In Main Control, the turn summary owns tool folding so a completed call
     // cannot become the visible host of a group containing a failed or opaque one.
@@ -606,35 +725,35 @@ export function createStreamPresentation(observeTurn?: ReturnType<typeof createZ
     const level: ToolCallDetailLevel = canGroupTools ? "overview" : "detailed";
     // Retained history is not reprojected or regrouped on each live text update.
     if (
-      historySource !== sourceTail ||
+      historySource !== displaySourceTail ||
       historyTransform !== input.transform ||
       historyShowInteractions !== showInteractions ||
       historySourceBoundary !== sources?.boundary
     ) {
       const history = projectRows(
-        sourceTail,
+        displaySourceTail,
         input.transform,
         showInteractions,
         (id) => sources?.boundary.get(id) ?? sources?.history.get(id),
       );
       historyRows = history.rows;
       historyOmittedSources = history.omitted;
-      historySource = sourceTail;
+      historySource = displaySourceTail;
       historyTransform = input.transform;
       historyShowInteractions = showInteractions;
       historySourceBoundary = sources?.boundary;
       hasHistorySources = historyRows.some((item) => sources?.history.has(item.id));
     }
     const projectedHead = projectRows(
-      sourceHead,
+      displaySourceHead,
       input.transform,
       showInteractions,
       (id) => sources?.boundary.get(id) ?? sources?.live.get(id),
       true,
     );
     const revealedMessageId = usesResultVisibility ? input.revealedMessageId : undefined;
-    const visibleHistory = selectHistorySource(historyRows, sourceTail, revealedMessageId);
-    const head = selectHeadSource(projectedHead.rows, sourceHead, revealedMessageId);
+    const visibleHistory = selectHistorySource(historyRows, displaySourceTail, revealedMessageId);
+    const head = selectHeadSource(projectedHead.rows, displaySourceHead, revealedMessageId);
     if (
       preparedTail !== historyRows ||
       preparedLevel !== level ||
@@ -683,6 +802,7 @@ export function createStreamPresentation(observeTurn?: ReturnType<typeof createZ
       turns: collapsedResult.turns,
       visibility,
       omittedSources: { tail: historyOmittedSources, head: projectedHead.omitted },
+      hiddenReports: reportFilter.omitted,
       revealedMessageId,
     });
     previousDisplayedRows = displayed;
@@ -690,7 +810,10 @@ export function createStreamPresentation(observeTurn?: ReturnType<typeof createZ
       ...result,
       sourceTail,
       sourceHead,
+      searchableTail: displaySourceTail,
+      searchableHead: displaySourceHead,
       hiddenItemIds: interactionProjection.hiddenItemIds,
+      hiddenSubagentReportIds: reportFilter.hiddenIds,
       readingRowReplacements: replacements,
     };
   };

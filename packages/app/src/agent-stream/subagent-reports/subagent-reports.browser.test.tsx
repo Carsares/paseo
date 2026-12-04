@@ -16,6 +16,7 @@ import { ToastProvider } from "@/contexts/toast-context";
 import { APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS } from "@/hooks/use-settings/storage";
 import { i18n } from "@/i18n/i18next";
 import { KeyboardActionDispatcherProvider } from "@/keyboard/keyboard-action-dispatcher-context";
+import { findShortcutPlatform } from "@/pane-find";
 import {
   PaneFocusProvider,
   PaneProvider,
@@ -36,6 +37,7 @@ import {
 import type { PendingPermission } from "@/types/shared";
 import type { StreamItem, ToolCallItem, UserMessageItem } from "@/types/stream";
 import { WorkspaceHeaderMenuDesktop } from "@/screens/workspace/workspace-header-menu";
+import { CONCLUSION_PREVIEW_HEIGHT } from "../conclusion-preview";
 import { submitActiveTopicReply } from "../topic-card/submit-topic-reply";
 import { TopicStreamList } from "../topic-card/topic-stream-list";
 import { TOPIC_VIEWPORT_AUTO_READ_MS } from "../topic-card/use-topic-viewport-read";
@@ -72,6 +74,9 @@ const FOCUSED_SUBAGENT_REPORTS_CONFIG = {
   workspaceHasTopic: false,
   isPaneFocused: true,
 } as const;
+const RENDER_INDEPENDENT_PERMISSION_CONTROL = () => (
+  <View testID="independent-permission-control" />
+);
 
 const pane: PaneContextValue = {
   serverId: SERVER_ID,
@@ -3727,5 +3732,736 @@ describe("subagent-reports browser integration", () => {
         "data-highlighted",
       ),
     ).toBe("false");
+  });
+
+  it("hides raw subagent reports in Main Control linear timeline while keeping Main replies, directory jump-to-conclusion/prompt fallback, ↗ open, and search isolation", async () => {
+    seedSession({ subagentReportKinds: true, workspaceTopicThreads: false });
+    const searchTimelineMock = vi.fn(async ({ query }: { query: string }) => ({
+      epoch: "ep-hide-tl",
+      agentInteractionsHidden: true,
+      locations: query.includes("HIDDEN_SUBAGENT_TOKEN_ALPHA")
+        ? [{ seq: 3, role: "user" as const, count: 1 }]
+        : [],
+      nextCursor: null,
+    }));
+    const hostRuntime = getHostRuntimeStore();
+    const originalGetClient = hostRuntime.getClient.bind(hostRuntime);
+    const getClientSpy = vi
+      .spyOn(hostRuntime, "getClient")
+      .mockImplementation((id) =>
+        id === SERVER_ID
+          ? ({ searchAgentTimeline: searchTimelineMock } as never)
+          : originalGetClient(id),
+      );
+    try {
+      const session = useSessionStore.getState().sessions[SERVER_ID]!;
+      session.agentTimelineCursor.set(MAIN_AGENT_ID, {
+        epoch: "ep-hide-tl",
+        startSeq: 1,
+        endSeq: 7,
+      });
+
+      const prompt1: UserMessageItem = {
+        kind: "user_message",
+        id: "u-hide-1",
+        messageId: "m-hide-1",
+        turnId: "turn-hide-1",
+        text: "请并行分析接口超时原因",
+        timestamp: new Date("2026-12-04T09:00:00.000Z"),
+        timelineCursor: { epoch: "ep-hide-tl", seq: 1 },
+      };
+      const dispatch1: StreamItem = {
+        kind: "assistant_message",
+        id: "a-dispatch-1",
+        messageId: "m-dispatch-1",
+        turnId: "turn-hide-1",
+        text: "已分派两位专家并行排查，完成后立即汇总给你。",
+        timestamp: new Date("2026-12-04T09:00:05.000Z"),
+        timelineCursor: { epoch: "ep-hide-tl", seq: 2 },
+      };
+      const report1Finding = makeReportCall({
+        id: "rep-hide-1-finding",
+        sourceMessageId: "src-hide-1-finding",
+        reportKind: "finding",
+        senderId: "sub-1",
+        senderTitle: "Schema Worker",
+        text: "Report to parent (completed): HIDDEN_SUBAGENT_TOKEN_ALPHA 详细排查日志",
+        createdAt: "2026-12-04T09:00:10.000Z",
+        lastActiveAt: "2026-12-04T09:00:10.000Z",
+        rootMessageId: "m-hide-1",
+        epoch: "ep-hide-tl",
+        seq: 3,
+      });
+      report1Finding.turnId = "turn-hide-1";
+      if (report1Finding.payload.source === "agent" && report1Finding.payload.data.agentMessage) {
+        report1Finding.payload.data.agentMessage.reportStatus = "completed";
+      }
+      const report1Confirm = makeReportCall({
+        id: "rep-hide-1-confirm",
+        sourceMessageId: "src-hide-1-confirm",
+        reportKind: "confirmation",
+        senderId: "sub-2",
+        senderTitle: "Infra Worker",
+        text: "Report to parent (blocked): HIDDEN_SUBAGENT_TOKEN_BETA 是否调整网关超时？",
+        createdAt: "2026-12-04T09:00:15.000Z",
+        lastActiveAt: "2026-12-04T09:00:15.000Z",
+        rootMessageId: "m-hide-1",
+        epoch: "ep-hide-tl",
+        seq: 4,
+      });
+      report1Confirm.turnId = "turn-hide-1";
+      if (report1Confirm.payload.source === "agent" && report1Confirm.payload.data.agentMessage) {
+        report1Confirm.payload.data.agentMessage.reportStatus = "blocked";
+      }
+      const mainFinal1: StreamItem = {
+        kind: "assistant_message",
+        id: "a-final-1",
+        messageId: "m-final-1",
+        turnId: "turn-hide-1",
+        text: "主控最终翻译结论：根因是网关读超时仅 5 秒，建议调至 30 秒。",
+        timestamp: new Date("2026-12-04T09:00:20.000Z"),
+        timelineCursor: { epoch: "ep-hide-tl", seq: 5 },
+      };
+      const prompt2: UserMessageItem = {
+        kind: "user_message",
+        id: "u-hide-2",
+        messageId: "m-hide-2",
+        turnId: "turn-hide-2",
+        text: "第二轮问题：请确认数据库迁移窗口",
+        timestamp: new Date("2026-12-04T09:01:00.000Z"),
+        timelineCursor: { epoch: "ep-hide-tl", seq: 6 },
+      };
+      const report2Pending = makeReportCall({
+        id: "rep-hide-2-pending",
+        sourceMessageId: "src-hide-2-pending",
+        reportKind: "confirmation",
+        senderId: "sub-1",
+        senderTitle: "Schema Worker",
+        text: "Report to parent (blocked): HIDDEN_SUBAGENT_TOKEN_GAMMA 需要批准停机窗口",
+        createdAt: "2026-12-04T09:01:10.000Z",
+        lastActiveAt: "2026-12-04T09:01:10.000Z",
+        rootMessageId: "m-hide-2",
+        epoch: "ep-hide-tl",
+        seq: 7,
+      });
+      report2Pending.turnId = "turn-hide-2";
+      if (report2Pending.payload.source === "agent" && report2Pending.payload.data.agentMessage) {
+        report2Pending.payload.data.agentMessage.reportStatus = "blocked";
+      }
+
+      const items: StreamItem[] = [
+        prompt1,
+        dispatch1,
+        report1Finding,
+        report1Confirm,
+        mainFinal1,
+        prompt2,
+        report2Pending,
+      ];
+      const findingId = streamReportId("rep-hide-1-finding");
+      const confirm1Id = streamReportId("rep-hide-1-confirm");
+      const confirm2Id = streamReportId("rep-hide-2-pending");
+      const paneFocus = createPaneFocusContextValue({
+        isWorkspaceFocused: true,
+        isPaneFocused: true,
+      });
+
+      await renderHarness(
+        <StreamHost client={queryClient} paneFocus={paneFocus}>
+          <RetainedPanel active>
+            <View style={STREAM_BOX_1280}>
+              <AgentStreamView
+                agentId={MAIN_AGENT_ID}
+                serverId={SERVER_ID}
+                context={AGENT_CONTEXT}
+                streamItems={items}
+                streamHead={EMPTY_STREAM_HEAD}
+                pendingPermissions={NO_PERMISSIONS}
+                turnPresentation={TURN_PRESENTATION}
+                canOpenTimelineTopic
+                hideSubagentReportsInStream
+                subagentReportsConfig={FOCUSED_SUBAGENT_REPORTS_CONFIG}
+              />
+            </View>
+          </RetainedPanel>
+        </StreamHost>,
+      );
+
+      await expect.poll(() => queryByTestId(container, "subagent-reports-rail")).not.toBeNull();
+
+      // Stream completely hides raw subagent report rows & collapse headers while keeping Main replies.
+      expect(container.querySelector('[data-testid^="timeline-subagent-report-"]')).toBeNull();
+      expect(queryByTestId(container, "agent-source-original-toggle")).toBeNull();
+      expect(queryByTestId(container, "agent-source-original")).toBeNull();
+      expect(queryByTestId(container, "turn-summary")).toBeNull();
+      const streamColumnText =
+        container.querySelector('[data-testid="subagent-reports-rail"]')?.parentElement
+          ?.textContent ?? "";
+      expect(streamColumnText).toContain("已分派两位专家并行排查，完成后立即汇总给你。");
+      expect(streamColumnText).toContain("主控最终翻译结论：根因是网关读超时仅 5 秒");
+      expect(streamColumnText).toContain("第二轮问题：请确认数据库迁移窗口");
+      // Only the left rail carries short titles; raw report rows must never appear in the timeline.
+      const railEl = queryByTestId(container, "subagent-reports-rail")!;
+      const timelineOnlyText = streamColumnText.replace(railEl.textContent ?? "", "");
+      expect(timelineOnlyText).not.toContain("HIDDEN_SUBAGENT_TOKEN_ALPHA");
+      expect(timelineOnlyText).not.toContain("HIDDEN_SUBAGENT_TOKEN_BETA");
+      expect(timelineOnlyText).not.toContain("HIDDEN_SUBAGENT_TOKEN_GAMMA");
+      expect(timelineOnlyText).not.toContain("已完成汇报");
+
+      // Left 3-category directory projects all 3 reports.
+      expect(queryByTestId(container, `subagent-report-row-${findingId}`)).not.toBeNull();
+      expect(queryByTestId(container, `subagent-report-row-${confirm1Id}`)).not.toBeNull();
+      expect(queryByTestId(container, `subagent-report-row-${confirm2Id}`)).not.toBeNull();
+
+      // Clicking either same-turn report jumps to & highlights the shared Main Control final conclusion
+      // WITHOUT revealing the hidden report or falsely marking confirmation as read.
+      await act(async () => {
+        queryByTestId(container, `subagent-report-jump-${confirm1Id}`)!.click();
+      });
+      await expect
+        .poll(
+          () =>
+            container.querySelector('[data-subagent-report-highlighted="true"]')?.textContent ?? "",
+        )
+        .toContain("主控最终翻译结论");
+      expect(container.querySelector('[data-testid^="timeline-subagent-report-"]')).toBeNull();
+      expect(
+        useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[confirm1Id],
+      ).toBeUndefined();
+      expect(
+        queryByTestId(container, `subagent-report-accent-${confirm1Id}`)?.getAttribute(
+          "data-warning",
+        ),
+      ).toBe("true");
+
+      // Clicking the second-turn report (no finished Main reply yet) falls back to its confirmed user prompt.
+      await act(async () => {
+        queryByTestId(container, `subagent-report-jump-${confirm2Id}`)!.click();
+      });
+      await expect
+        .poll(
+          () =>
+            container.querySelector('[data-subagent-report-highlighted="true"]')?.textContent ?? "",
+        )
+        .toContain("第二轮问题：请确认数据库迁移窗口");
+      expect(container.querySelector('[data-testid^="timeline-subagent-report-"]')).toBeNull();
+      expect(
+        useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[confirm2Id],
+      ).toBeUndefined();
+
+      // Clicking ↗ still opens the independent subagent tab via openSubagentFromTopic.
+      vi.mocked(openSubagentFromTopic).mockClear();
+      await act(async () => {
+        queryByTestId(container, `subagent-report-open-${findingId}`)!.click();
+      });
+      expect(openSubagentFromTopic).toHaveBeenCalledWith(
+        expect.objectContaining({
+          targetAgentId: "sub-1",
+          mainAgentId: MAIN_AGENT_ID,
+        }),
+      );
+
+      // In-session Find must never resurrect hidden subagent reports even if the host returns its seq.
+      const { isMac } = findShortcutPlatform();
+      await act(async () => {
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "f",
+            metaKey: isMac,
+            ctrlKey: !isMac,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      await expect
+        .poll(() => container.querySelector('[data-chat-find-widget="true"] input'))
+        .not.toBeNull();
+      const findInput = container.querySelector(
+        '[data-chat-find-widget="true"] input',
+      ) as HTMLInputElement;
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        setter?.call(findInput, "HIDDEN_SUBAGENT_TOKEN_ALPHA");
+        findInput.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await expect.poll(() => searchTimelineMock.mock.calls.length).toBeGreaterThan(0);
+      expect(searchTimelineMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          includeAgentSourceBodies: undefined,
+        }),
+      );
+      await expect
+        .poll(() => container.querySelector('[data-chat-find-widget="true"]')?.textContent ?? "")
+        .toMatch(/No matches|无匹配|0/);
+      expect(container.querySelector('[data-testid^="timeline-subagent-report-"]')).toBeNull();
+    } finally {
+      getClientSpy.mockRestore();
+    }
+  });
+
+  it("hides raw subagent reports in Main Control topic cards while keeping Main conclusions, permission controls, directory jump-to-conclusion/header fallback, and ↗ open", async () => {
+    seedSession({ subagentReportKinds: true, workspaceTopicThreads: true });
+    const prompt1: UserMessageItem = {
+      kind: "user_message",
+      id: "u-topic-hide-1",
+      messageId: "m-topic-hide-1",
+      turnId: "turn-th-1",
+      text: "话题一：排查队列积压",
+      timestamp: new Date("2026-12-04T09:10:00.000Z"),
+      timelineCursor: { epoch: "ep-hide-topic", seq: 1 },
+    };
+    const dispatch1: StreamItem = {
+      kind: "assistant_message",
+      id: "a-topic-dispatch-1",
+      turnId: "turn-th-1",
+      topicKey: "msg:m-topic-hide-1",
+      rootMessageId: "m-topic-hide-1",
+      text: "已分派排查队列积压。",
+      timestamp: new Date("2026-12-04T09:10:05.000Z"),
+      timelineCursor: { epoch: "ep-hide-topic", seq: 2 },
+    };
+    const report1Stream = makeReportCall({
+      id: "rep-topic-hide-1",
+      sourceMessageId: "src-topic-hide-1",
+      reportKind: "confirmation",
+      senderId: "sub-1",
+      senderTitle: "Schema Worker",
+      text: "Report to parent (blocked): RAW_TOPIC_HIDDEN_STREAM_REPORT",
+      createdAt: "2026-12-04T09:10:10.000Z",
+      lastActiveAt: "2026-12-04T09:10:10.000Z",
+      topicKey: "msg:m-topic-hide-1",
+      rootMessageId: "m-topic-hide-1",
+      epoch: "ep-hide-topic",
+      seq: 3,
+    });
+    report1Stream.turnId = "turn-th-1";
+    const mainConclusion1: StreamItem = {
+      kind: "assistant_message",
+      id: "a-topic-final-1",
+      turnId: "turn-th-1",
+      topicKey: "msg:m-topic-hide-1",
+      rootMessageId: "m-topic-hide-1",
+      text: "主控话题最终汇总结论：消费者并发不足，扩容即可恢复。",
+      timestamp: new Date("2026-12-04T09:10:20.000Z"),
+      timelineCursor: { epoch: "ep-hide-topic", seq: 4 },
+    };
+    const prompt2: UserMessageItem = {
+      kind: "user_message",
+      id: "u-topic-hide-2",
+      messageId: "m-topic-hide-2",
+      turnId: "turn-th-2",
+      text: "话题二：等待汇报汇总",
+      timestamp: new Date("2026-12-04T09:11:00.000Z"),
+      timelineCursor: { epoch: "ep-hide-topic", seq: 5 },
+    };
+    const report2Only = makeReportCall({
+      id: "rep-topic-hide-2",
+      sourceMessageId: "src-topic-hide-2",
+      reportKind: "confirmation",
+      senderId: "sub-2",
+      senderTitle: "Deploy Worker",
+      text: "Report to parent (blocked): RAW_TOPIC_HIDDEN_ONLY_REPORT",
+      createdAt: "2026-12-04T09:11:10.000Z",
+      lastActiveAt: "2026-12-04T09:11:10.000Z",
+      topicKey: "msg:m-topic-hide-2",
+      rootMessageId: "m-topic-hide-2",
+      epoch: "ep-hide-topic",
+      seq: 6,
+    });
+    report2Only.turnId = "turn-th-2";
+
+    const threadEntries: TopicThreadEntry[] = [
+      {
+        entryId: "te-topic-hide-1",
+        seq: 1,
+        workspaceId: WORKSPACE_ID,
+        mainAgentId: MAIN_AGENT_ID,
+        topicKey: "msg:m-topic-hide-1",
+        rootMessageId: "m-topic-hide-1",
+        role: "agent_reply",
+        origin: "subagent_report",
+        routedAgentId: MAIN_AGENT_ID,
+        authorAgentId: "sub-1",
+        authorTitle: "Schema Worker",
+        reportStatus: "completed",
+        reportKind: "finding",
+        text: "RAW_TOPIC_HIDDEN_THREAD_REPORT",
+        status: "completed",
+        createdAt: "2026-12-04T09:10:12.000Z",
+        updatedAt: "2026-12-04T09:10:12.000Z",
+      },
+    ];
+    queryClient.setQueryData(
+      workspaceTopicEntriesQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      threadEntries,
+    );
+    queryClient.setQueryData(
+      workspaceTopicAnchorsQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      [],
+    );
+
+    const pendingPermission: PendingPermission = {
+      key: "perm-hide-1",
+      agentId: MAIN_AGENT_ID,
+      request: {
+        id: "req-hide-1",
+        name: "shell",
+        kind: "command",
+        title: "Run migration",
+        description: "Independent permission control",
+        input: { command: "echo ok" },
+      } as never,
+    };
+
+    const rep1Id = streamReportId("rep-topic-hide-1");
+    const rep1ThreadId = threadReportId("te-topic-hide-1");
+    const rep2Id = streamReportId("rep-topic-hide-2");
+    const paneFocus = createPaneFocusContextValue({
+      isWorkspaceFocused: true,
+      isPaneFocused: true,
+    });
+
+    const runtime = getHostRuntimeStore();
+    const originalGetSnapshot = runtime.getSnapshot.bind(runtime);
+    const onlineSnapshot = {
+      connectionStatus: "online",
+      client: null,
+    } as unknown as HostRuntimeSnapshot;
+    const snapshotSpy = vi
+      .spyOn(runtime, "getSnapshot")
+      .mockImplementation((id) => (id === SERVER_ID ? onlineSnapshot : originalGetSnapshot(id)));
+    const topicHideItems: StreamItem[] = [
+      prompt1,
+      dispatch1,
+      report1Stream,
+      mainConclusion1,
+      prompt2,
+      report2Only,
+    ];
+    const topicPendingPermissions = [pendingPermission];
+    try {
+      await renderHarness(
+        <StreamHost client={queryClient} paneFocus={paneFocus}>
+          <RetainedPanel active>
+            <View style={TOPIC_BOX_1280}>
+              <TopicStreamList
+                serverId={SERVER_ID}
+                workspaceId={WORKSPACE_ID}
+                workspaceHasTopic
+                mainAgentId={MAIN_AGENT_ID}
+                streamItems={topicHideItems}
+                streamHead={EMPTY_STREAM_HEAD}
+                pendingPermissions={topicPendingPermissions}
+                renderOriginalPermissions={RENDER_INDEPENDENT_PERMISSION_CONTROL}
+                isTurnActive={false}
+                isPaneFocused
+                hideSubagentReportsInStream
+              />
+            </View>
+          </RetainedPanel>
+        </StreamHost>,
+      );
+
+      await expect.poll(() => queryByTestId(container, "subagent-reports-rail")).not.toBeNull();
+      expect(queryByTestId(container, `subagent-report-row-${rep1Id}`)).not.toBeNull();
+      expect(queryByTestId(container, `subagent-report-row-${rep1ThreadId}`)).not.toBeNull();
+      expect(queryByTestId(container, `subagent-report-row-${rep2Id}`)).not.toBeNull();
+
+      // Clicking Topic 1 report opens Topic 1 and highlights its finished Main Control conclusion
+      // while keeping all raw subagent reports and report disclosures completely hidden.
+      await act(async () => {
+        queryByTestId(container, `subagent-report-jump-${rep1Id}`)!.click();
+      });
+      await expect
+        .poll(
+          () =>
+            container.querySelector('[data-subagent-report-highlighted="true"]')?.textContent ?? "",
+        )
+        .toContain("主控话题最终汇总结论");
+      expect(container.querySelector('[data-testid^="topic-reply-subagent-"]')).toBeNull();
+      expect(queryByTestId(container, "topic-reply-thread-te-topic-hide-1")).toBeNull();
+      expect(queryByTestId(container, "topic-reports-toggle-msg:m-topic-hide-1")).toBeNull();
+      expect(
+        useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[rep1Id],
+      ).toBeUndefined();
+
+      // Clicking Topic 2 report (no finished Main conclusion yet) falls back to Topic 2 card header
+      // with zero empty report/activity disclosures and keeps confirmation warning unread.
+      await act(async () => {
+        queryByTestId(container, `subagent-report-jump-${rep2Id}`)!.click();
+      });
+      await expect
+        .poll(() => queryByTestId(container, "topic-thread-card-msg:m-topic-hide-2"))
+        .not.toBeNull();
+      expect(container.querySelector('[data-testid^="topic-reply-subagent-"]')).toBeNull();
+      expect(queryByTestId(container, "topic-reports-toggle-msg:m-topic-hide-2")).toBeNull();
+      expect(queryByTestId(container, "topic-activity-toggle-msg:m-topic-hide-2")).toBeNull();
+      expect(
+        useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[rep2Id],
+      ).toBeUndefined();
+      expect(
+        queryByTestId(container, `subagent-report-accent-${rep2Id}`)?.getAttribute("data-warning"),
+      ).toBe("true");
+      // Independent permission control remains intact.
+      expect(queryByTestId(container, "independent-permission-control")).not.toBeNull();
+
+      // Clicking ↗ still opens the independent subagent tab.
+      vi.mocked(openSubagentFromTopic).mockClear();
+      await act(async () => {
+        queryByTestId(container, `subagent-report-open-${rep2Id}`)!.click();
+      });
+      expect(openSubagentFromTopic).toHaveBeenCalledWith(
+        expect.objectContaining({
+          targetAgentId: "sub-2",
+          mainAgentId: MAIN_AGENT_ID,
+        }),
+      );
+    } finally {
+      snapshotSpy.mockRestore();
+    }
+  });
+
+  it("keeps default subagent report display intact for non-Main-Control / independent subagent tabs", async () => {
+    seedSession({ subagentReportKinds: true, workspaceTopicThreads: false });
+    const subagentReport = makeReportCall({
+      id: "rep-non-main-visible",
+      sourceMessageId: "src-non-main-visible",
+      reportKind: "finding",
+      senderId: "sub-child",
+      senderTitle: "Nested Worker",
+      text: "Report to parent (completed): VISIBLE_IN_NON_MAIN_TAB",
+      createdAt: "2026-12-04T09:20:00.000Z",
+      lastActiveAt: "2026-12-04T09:20:00.000Z",
+      epoch: "ep-non-main",
+      seq: 1,
+    });
+    const paneFocus = createPaneFocusContextValue({
+      isWorkspaceFocused: true,
+      isPaneFocused: true,
+    });
+
+    const subTabItems: StreamItem[] = [subagentReport];
+    await renderHarness(
+      <StreamHost client={queryClient} paneFocus={paneFocus}>
+        <RetainedPanel active>
+          <View style={STREAM_BOX_1280}>
+            <AgentStreamView
+              agentId="sub-tab-agent"
+              serverId={SERVER_ID}
+              context={AGENT_CONTEXT}
+              streamItems={subTabItems}
+              streamHead={EMPTY_STREAM_HEAD}
+              pendingPermissions={NO_PERMISSIONS}
+              turnPresentation={TURN_PRESENTATION}
+            />
+          </View>
+        </RetainedPanel>
+      </StreamHost>,
+    );
+
+    await expect
+      .poll(() => queryByTestId(container, "timeline-subagent-report-rep-non-main-visible"))
+      .not.toBeNull();
+    expect(container.textContent).toContain("VISIBLE_IN_NON_MAIN_TAB");
+  });
+
+  it("renders long Main Control conclusions expanded in full without Expand full text in both linear and topic views, while keeping non-Main tabs clipped", async () => {
+    await i18n.changeLanguage("zh-CN");
+    seedSession({
+      subagentReportKinds: true,
+      workspaceTopicThreads: true,
+      workspaceTopicReadState: true,
+    });
+    const longConclusionText = [
+      "## 结论：全部改动已按最小边界拆分完成",
+      "",
+      "分批清单：",
+      ...Array.from(
+        { length: 24 },
+        (_, idx) => `${idx + 1}. 批次 ${idx + 1}：已完成校验并确认没有阻塞项。`,
+      ),
+      "",
+      "最终尾部验证标记：LONG_CONCLUSION_TAIL_MARKER",
+    ].join("\n");
+
+    const promptItem: UserMessageItem = {
+      kind: "user_message",
+      id: "m-long-root",
+      messageId: "m-long-root",
+      turnId: "turn-long",
+      text: "请汇总完整分批清单",
+      timestamp: new Date("2026-12-04T09:30:00.000Z"),
+      timelineCursor: { epoch: "ep-long", seq: 1 },
+    };
+    const hiddenReport: ToolCallItem = {
+      ...makeReportCall({
+        id: "rep-long-hidden",
+        sourceMessageId: "src-long-hidden",
+        reportKind: "finding",
+        senderId: "sub-long",
+        senderTitle: "Batch Worker",
+        rootMessageId: "m-long-root",
+        text: "Report to parent (completed): HIDDEN_RAW_SUBAGENT_REPORT_TEXT",
+        createdAt: "2026-12-04T09:30:05.000Z",
+        lastActiveAt: "2026-12-04T09:30:05.000Z",
+        epoch: "ep-long",
+        seq: 2,
+      }),
+      turnId: "turn-long",
+    };
+    const longMainConclusion: StreamItem = {
+      kind: "assistant_message",
+      id: "m-long-main",
+      messageId: "m-long-main",
+      turnId: "turn-long",
+      text: longConclusionText,
+      timestamp: new Date("2026-12-04T09:30:10.000Z"),
+      timelineCursor: { epoch: "ep-long", seq: 3 },
+    };
+
+    const paneFocus = createPaneFocusContextValue({
+      isWorkspaceFocused: true,
+      isPaneFocused: true,
+    });
+    const mainLinearItems: StreamItem[] = [promptItem, hiddenReport, longMainConclusion];
+
+    // 1. Main Control linear timeline renders the entire long conclusion without clipping or "展开全文".
+    await renderHarness(
+      <StreamHost client={queryClient} paneFocus={paneFocus}>
+        <RetainedPanel active>
+          <View style={STREAM_BOX_1280}>
+            <AgentStreamView
+              agentId={MAIN_AGENT_ID}
+              serverId={SERVER_ID}
+              context={AGENT_CONTEXT}
+              streamItems={mainLinearItems}
+              streamHead={EMPTY_STREAM_HEAD}
+              pendingPermissions={NO_PERMISSIONS}
+              turnPresentation={TURN_PRESENTATION}
+              hideSubagentReportsInStream
+              expandConclusionsByDefault
+              subagentReportsConfig={FOCUSED_SUBAGENT_REPORTS_CONFIG}
+            />
+          </View>
+        </RetainedPanel>
+      </StreamHost>,
+    );
+
+    await expect.poll(() => container.textContent ?? "").toContain("LONG_CONCLUSION_TAIL_MARKER");
+    expect(queryByTestId(container, "conclusion-preview")).toBeNull();
+    expect(queryByTestId(container, "conclusion-preview-toggle")).toBeNull();
+    expect(queryByTestId(container, "timeline-subagent-report-rep-long-hidden")).toBeNull();
+    expect(container.textContent).not.toContain("展开全文");
+    expect(container.textContent).not.toContain("Expand full text");
+    const assistantNode = queryByTestId(container, "assistant-message");
+    expect(assistantNode).not.toBeNull();
+    expect(assistantNode!.textContent).not.toContain("HIDDEN_RAW_SUBAGENT_REPORT_TEXT");
+    expect(assistantNode!.getBoundingClientRect().height).toBeGreaterThan(
+      CONCLUSION_PREVIEW_HEIGHT,
+    );
+
+    // 2. Main Control topic card opens with the full conclusion expanded by default (no 220-char truncation or "展开全文").
+    queryClient.setQueryData(
+      workspaceTopicEntriesQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      [],
+    );
+    queryClient.setQueryData(
+      workspaceTopicAnchorsQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      [],
+    );
+    queryClient.setQueryData(workspaceTopicReadQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID), {
+      topics: [],
+      updatedAt: "2026-12-04T09:30:00.000Z",
+    });
+
+    const runtime = getHostRuntimeStore();
+    const originalGetSnapshot = runtime.getSnapshot.bind(runtime);
+    const onlineSnapshot = {
+      connectionStatus: "online",
+      client: null,
+    } as unknown as HostRuntimeSnapshot;
+    const snapshotSpy = vi
+      .spyOn(runtime, "getSnapshot")
+      .mockImplementation((id) => (id === SERVER_ID ? onlineSnapshot : originalGetSnapshot(id)));
+    const repLongId = streamReportId("rep-long-hidden");
+    const noPendingPermissions: PendingPermission[] = [];
+    try {
+      await renderHarness(
+        <StreamHost client={queryClient} paneFocus={paneFocus}>
+          <RetainedPanel active>
+            <View style={TOPIC_BOX_1280}>
+              <TopicStreamList
+                serverId={SERVER_ID}
+                workspaceId={WORKSPACE_ID}
+                workspaceHasTopic
+                mainAgentId={MAIN_AGENT_ID}
+                streamItems={mainLinearItems}
+                streamHead={EMPTY_STREAM_HEAD}
+                pendingPermissions={noPendingPermissions}
+                isTurnActive={false}
+                isPaneFocused
+                hideSubagentReportsInStream
+                expandConclusionsByDefault
+              />
+            </View>
+          </RetainedPanel>
+        </StreamHost>,
+      );
+
+      await expect
+        .poll(() => queryByTestId(container, "topic-overview-row-msg:m-long-root"))
+        .not.toBeNull();
+      await act(async () => {
+        queryByTestId(container, "topic-overview-row-msg:m-long-root")!.click();
+      });
+      // Full conclusion renders immediately on initial topic open without clicking any disclosure toggle.
+      await expect
+        .poll(() => queryByTestId(container, "topic-reply-conclusion-m-long-main"))
+        .not.toBeNull();
+      expect(
+        queryByTestId(container, "topic-reply-conclusion-m-long-main")?.textContent ?? "",
+      ).toContain("LONG_CONCLUSION_TAIL_MARKER");
+      expect(queryByTestId(container, "conclusion-preview-toggle")).toBeNull();
+      expect(container.textContent).not.toContain("展开全文");
+      expect(queryByTestId(container, "topic-detail")?.textContent ?? "").not.toContain(
+        "HIDDEN_RAW_SUBAGENT_REPORT_TEXT",
+      );
+      expect(container.querySelector('[data-testid^="topic-reply-subagent-"]')).toBeNull();
+      // Directory entry remains available via raw projection.
+      await expect
+        .poll(() => queryByTestId(container, `subagent-report-row-${repLongId}`))
+        .not.toBeNull();
+    } finally {
+      snapshotSpy.mockRestore();
+      await i18n.changeLanguage("en");
+    }
+
+    // 3. Non-Main-Control / independent subagent tab keeps default ConclusionPreview clipping + "Expand full text".
+    const nonMainLongItems: StreamItem[] = [longMainConclusion];
+    await renderHarness(
+      <StreamHost client={queryClient} paneFocus={paneFocus}>
+        <RetainedPanel active>
+          <View style={STREAM_BOX_1280}>
+            <AgentStreamView
+              agentId="sub-tab-long"
+              serverId={SERVER_ID}
+              context={AGENT_CONTEXT}
+              streamItems={nonMainLongItems}
+              streamHead={EMPTY_STREAM_HEAD}
+              pendingPermissions={NO_PERMISSIONS}
+              turnPresentation={TURN_PRESENTATION}
+            />
+          </View>
+        </RetainedPanel>
+      </StreamHost>,
+    );
+
+    await expect
+      .poll(() => queryByTestId(container, "conclusion-preview-toggle")?.textContent ?? "")
+      .toBe("Expand full text");
+    expect(queryByTestId(container, "conclusion-preview")!.getBoundingClientRect().height).toBe(
+      CONCLUSION_PREVIEW_HEIGHT,
+    );
   });
 });

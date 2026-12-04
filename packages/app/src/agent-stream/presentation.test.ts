@@ -16,7 +16,8 @@ import { describe, expect, it } from "vitest";
 import { buildAgentStreamRenderModel } from "./model";
 import { createStreamPresentation } from "./presentation";
 import { createReadingAnchor } from "./reading-anchor";
-import { getAgentSourceGroup } from "./agent-interactions";
+import { getAgentSourceGroup, isSubagentReportStreamItem } from "./agent-interactions";
+import { resolveHiddenReportTimelineTarget } from "./view";
 import type { AgentMessage } from "@getpaseo/protocol/agent-message";
 import { keepsMainTimelineDetailVisible } from "./history-fold/model";
 import { indexTimelineSubagents, resolveTimelineSubagentAction } from "./timeline-subagents";
@@ -2010,4 +2011,246 @@ describe("result visibility projection", () => {
       expect(resolveTimelineSubagentAction(indexed, prompts[1]!)).toBeUndefined();
     },
   );
+});
+
+describe("Main Control hideSubagentReportsInStream presentation policy", () => {
+  const ts = new Date("2026-12-04T09:00:00.000Z");
+
+  it("hides structured subagent reports across history/head and display modes while preserving sourceTail/sourceHead, Main replies, and peer messages", () => {
+    const prompt: UserMessageItem = {
+      kind: "user_message",
+      id: "u-main",
+      messageId: "m-main",
+      turnId: "turn-1",
+      timelineCursor: { epoch: "ep-hide", seq: 1 },
+      timestamp: ts,
+      text: "Report to parent (completed): 请帮我查一下接口超时原因",
+    };
+    const dispatchReply: StreamItem = {
+      kind: "assistant_message",
+      id: "a-dispatch",
+      messageId: "m-dispatch",
+      turnId: "turn-1",
+      timelineCursor: { epoch: "ep-hide", seq: 2 },
+      timestamp: ts,
+      text: "已分派子会话排查，完成后立即汇总给你。",
+    };
+    const explicitReport = sourceReport("rep-explicit", "turn-1", {
+      event: "message",
+      reportStatus: "completed",
+      reportKind: "finding",
+      sender: { id: "sub-1", title: "Investigator" },
+      text: "Report to parent (completed): RAW_SUBAGENT_SECRET_FINDING",
+      rootMessageId: "m-main",
+    });
+    explicitReport.timelineCursor = { epoch: "ep-hide", seq: 3 };
+    const finishNotice = sourceReport("rep-finish", "turn-1", {
+      event: "finished",
+      sender: { id: "sub-2", title: "Runner" },
+      text: "Agent sub-2 finished.\nRAW_FINISH_BODY",
+      rootMessageId: "m-main",
+    });
+    finishNotice.timelineCursor = { epoch: "ep-hide", seq: 4 };
+    const legacySenderEnvelope: UserMessageItem = {
+      kind: "user_message",
+      id: "rep-legacy-sender",
+      turnId: "turn-1",
+      timelineCursor: { epoch: "ep-hide", seq: 5 },
+      timestamp: ts,
+      sender: { id: "sub-legacy", title: "Legacy Child" },
+      text: "RAW_LEGACY_SENDER_REPORT",
+    };
+    const peerMessage = sourceReport("peer-align", "turn-1", {
+      event: "message",
+      sender: { id: "peer-root", serverId: "srv-peer", title: "[other_ws] Root" },
+      text: "Workspace: other_ws · align (hop 1/4)\n\nProtocol confirmed.",
+    });
+    peerMessage.timelineCursor = { epoch: "ep-hide", seq: 6 };
+    const finalReply: StreamItem = {
+      kind: "assistant_message",
+      id: "a-final",
+      messageId: "m-final",
+      turnId: "turn-1",
+      timelineCursor: { epoch: "ep-hide", seq: 7 },
+      timestamp: ts,
+      text: "主控最终翻译结论：接口超时由上游读超时配置过短引起。",
+    };
+    const liveHeadReport = sourceReport("rep-head", "turn-2", {
+      event: "message",
+      reportStatus: "blocked",
+      reportKind: "confirmation",
+      sender: { id: "sub-3", title: "Deployer" },
+      text: "Report to parent (blocked): RAW_LIVE_HEAD_CONFIRMATION",
+    });
+    liveHeadReport.timelineCursor = { epoch: "ep-hide", seq: 8 };
+
+    expect(isSubagentReportStreamItem(prompt)).toBe(false);
+    expect(isSubagentReportStreamItem(dispatchReply)).toBe(false);
+    expect(isSubagentReportStreamItem(peerMessage)).toBe(false);
+    expect(isSubagentReportStreamItem(explicitReport)).toBe(true);
+    expect(isSubagentReportStreamItem(finishNotice)).toBe(true);
+    expect(isSubagentReportStreamItem(legacySenderEnvelope)).toBe(true);
+    expect(isSubagentReportStreamItem(liveHeadReport)).toBe(true);
+
+    const tail: StreamItem[] = [
+      prompt,
+      dispatchReply,
+      explicitReport,
+      finishNotice,
+      legacySenderEnvelope,
+      peerMessage,
+      finalReply,
+    ];
+    const head: StreamItem[] = [liveHeadReport];
+
+    for (const display of ["full", "collapseTurns", "hideSuccessful", "zen"] as const) {
+      for (const showAgentInteractions of [false, true]) {
+        const presented = createStreamPresentation()({
+          ...presentationOptions,
+          display,
+          showAgentInteractions,
+          hideSubagentReportsInStream: true,
+          revealedMessageId: explicitReport.id,
+          tail,
+          head,
+          transform: undefined,
+          isTurnActive: false,
+        });
+        const visibleIds = [...presented.tail, ...presented.head].map((row) => row.id);
+        expect(visibleIds).not.toContain(explicitReport.id);
+        expect(visibleIds).not.toContain(finishNotice.id);
+        expect(visibleIds).not.toContain(legacySenderEnvelope.id);
+        expect(visibleIds).not.toContain(liveHeadReport.id);
+        expect(visibleIds).not.toContain(`turn-summary:${explicitReport.id}`);
+        expect(visibleIds).not.toContain(`turn-summary:${finishNotice.id}`);
+        expect(visibleIds).toContain(prompt.id);
+        expect(visibleIds).toContain(finalReply.id);
+        expect(visibleIds).toContain(peerMessage.id);
+        if (display === "full" || display === "hideSuccessful") {
+          expect(visibleIds).toContain(dispatchReply.id);
+        }
+        // Raw source lanes retain structured reports for the left 3-category directory.
+        expect(presented.sourceTail.map((row) => row.id)).toContain(explicitReport.id);
+        expect(presented.sourceTail.map((row) => row.id)).toContain(finishNotice.id);
+        expect(presented.sourceHead.map((row) => row.id)).toContain(liveHeadReport.id);
+        // Searchable lanes exclude hidden subagent reports so Find never resurrects them.
+        expect(presented.searchableTail.map((row) => row.id)).not.toContain(explicitReport.id);
+        expect(presented.searchableTail.map((row) => row.id)).not.toContain(finishNotice.id);
+        expect(presented.searchableTail.map((row) => row.id)).not.toContain(
+          legacySenderEnvelope.id,
+        );
+        expect(presented.searchableHead.map((row) => row.id)).not.toContain(liveHeadReport.id);
+        expect(presented.hiddenSubagentReportIds.has(explicitReport.id)).toBe(true);
+        expect(presented.hiddenSubagentReportIds.has(liveHeadReport.id)).toBe(true);
+      }
+    }
+
+    // Default (non-main-control / independent subagent tab) keeps original report presentation
+    // (folded behind its explicit turn-summary in closed turns, and raw in live head).
+    const defaultPresented = createStreamPresentation()({
+      ...presentationOptions,
+      display: "full",
+      hideSubagentReportsInStream: false,
+      tail,
+      head,
+      transform: undefined,
+      isTurnActive: false,
+    });
+    expect(defaultPresented.tail.map((row) => row.id)).toContain(
+      `turn-summary:${explicitReport.id}`,
+    );
+    expect(defaultPresented.head.map((row) => row.id)).toContain(liveHeadReport.id);
+    expect(defaultPresented.searchableTail).toBe(defaultPresented.sourceTail);
+  });
+
+  it("resolves hidden timeline report jumps to the same-turn finished Main reply or falls back to confirmed user prompt", () => {
+    const prompt1: UserMessageItem = {
+      kind: "user_message",
+      id: "u-1",
+      messageId: "m-1",
+      turnId: "t-1",
+      timestamp: ts,
+      text: "请并行检查两端配置",
+    };
+    const rep1a = sourceReport("rep-1a", "t-1", {
+      event: "message",
+      reportStatus: "completed",
+      reportKind: "finding",
+      sender: { id: "sub-a" },
+      text: "Finding A",
+      rootMessageId: "m-1",
+    });
+    const rep1b = sourceReport("rep-1b", "t-1", {
+      event: "message",
+      reportStatus: "completed",
+      reportKind: "proposal",
+      sender: { id: "sub-b" },
+      text: "Proposal B",
+      rootMessageId: "m-1",
+    });
+    const mainFinal1: StreamItem = {
+      kind: "assistant_message",
+      id: "a-final-1",
+      turnId: "t-1",
+      timestamp: ts,
+      text: "主控合并结论 1",
+    };
+    const rep2Pending = sourceReport("rep-2-pending", "t-2", {
+      event: "message",
+      reportStatus: "blocked",
+      reportKind: "confirmation",
+      sender: { id: "sub-c" },
+      text: "Waiting for confirmation",
+      rootMessageId: "m-1",
+    });
+    const mainStreaming2: StreamItem = {
+      kind: "assistant_message",
+      id: "a-streaming-2",
+      turnId: "t-2",
+      timestamp: ts,
+      text: "正在汇总…",
+    };
+
+    const presented = createStreamPresentation()({
+      ...presentationOptions,
+      display: "full",
+      hideSubagentReportsInStream: true,
+      tail: [prompt1, rep1a, rep1b, mainFinal1, rep2Pending],
+      head: [mainStreaming2],
+      transform: undefined,
+      isTurnActive: true,
+      activeTurnId: "t-2",
+    });
+
+    // Both same-turn reports point to the shared finished Main Control final reply.
+    expect(
+      resolveHiddenReportTimelineTarget({
+        loadedReportItem: rep1a,
+        report: { rootMessageId: "m-1" },
+        presentation: presented,
+        isTurnActive: true,
+        activeTurnId: "t-2",
+      }),
+    ).toEqual({ kind: "main_reply", item: mainFinal1 });
+    expect(
+      resolveHiddenReportTimelineTarget({
+        loadedReportItem: rep1b,
+        report: { rootMessageId: "m-1" },
+        presentation: presented,
+        isTurnActive: true,
+        activeTurnId: "t-2",
+      }),
+    ).toEqual({ kind: "main_reply", item: mainFinal1 });
+
+    // While turn t-2 is still streaming, never jump to the unfinished reply; fall back to rootMessageId prompt.
+    expect(
+      resolveHiddenReportTimelineTarget({
+        loadedReportItem: rep2Pending,
+        report: { rootMessageId: "m-1" },
+        presentation: presented,
+        isTurnActive: true,
+        activeTurnId: "t-2",
+      }),
+    ).toEqual({ kind: "user_prompt", item: prompt1 });
+  });
 });

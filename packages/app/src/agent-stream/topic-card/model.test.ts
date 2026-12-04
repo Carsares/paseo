@@ -2876,4 +2876,114 @@ describe("authoritative topic stamps, tightened dispatching, and attribution", (
     expect(dedupedTasks.topics[0]!.task).toEqual(newerTask);
     expect(dedupedTasks.topics[0]!.activeBlockingPrompt).toBeNull();
   });
+
+  it("hides subagent_report and thread_entry subagent reports in classifyTopicCardReplies while preserving Main replies and raw TopicUnit.replies", () => {
+    const humanPrompt = makeHumanPrompt({
+      id: "u-hide-topic",
+      messageId: "m-hide-topic",
+      text: "请排查超时原因",
+      seq: 1,
+      ts: 1_000,
+    });
+    const dispatch: StreamItem = {
+      kind: "assistant_message",
+      id: "a-dispatch-topic",
+      turnId: "turn-1",
+      text: "已分派子会话排查，完成后立即汇总给你。",
+      topicKey: "msg:m-hide-topic",
+      rootMessageId: "m-hide-topic",
+      timestamp: new Date(2_000),
+      timelineCursor: { epoch: "ep-1", seq: 2 },
+    };
+    const streamReport = makeSubagentReport({
+      id: "paseo-agent-message:rep-topic-1",
+      turnId: "turn-1",
+      senderId: "sub-1",
+      senderTitle: "Worker",
+      text: "Report to parent (completed): RAW_TOPIC_STREAM_REPORT",
+      reportStatus: "completed",
+      rootMessageId: "m-hide-topic",
+      seq: 3,
+      ts: 3_000,
+    });
+    const mainConclusion: StreamItem = {
+      kind: "assistant_message",
+      id: "a-final-topic",
+      turnId: "turn-1",
+      text: "主控最终翻译结论：已确认根因。",
+      topicKey: "msg:m-hide-topic",
+      rootMessageId: "m-hide-topic",
+      timestamp: new Date(4_000),
+      timelineCursor: { epoch: "ep-1", seq: 4 },
+    };
+    const threadEntries: TopicThreadEntry[] = [
+      {
+        entryId: "te-sub-report",
+        seq: 1,
+        workspaceId: "ws-1",
+        mainAgentId: "main-1",
+        topicKey: "msg:m-hide-topic",
+        rootMessageId: "m-hide-topic",
+        role: "agent_reply",
+        origin: "subagent_report",
+        routedAgentId: "main-1",
+        authorAgentId: "sub-2",
+        authorTitle: "Reviewer",
+        reportStatus: "completed",
+        reportKind: "proposal",
+        text: "RAW_TOPIC_THREAD_REPORT",
+        status: "completed",
+        createdAt: "2026-12-04T00:00:03.500Z",
+        updatedAt: "2026-12-04T00:00:03.500Z",
+      },
+      {
+        entryId: "te-user-follow",
+        seq: 2,
+        workspaceId: "ws-1",
+        mainAgentId: "main-1",
+        topicKey: "msg:m-hide-topic",
+        rootMessageId: "m-hide-topic",
+        role: "user_followup",
+        routedAgentId: "main-1",
+        text: "请补充风险点",
+        status: "completed",
+        createdAt: "2026-12-04T00:00:05.000Z",
+        updatedAt: "2026-12-04T00:00:05.000Z",
+      },
+    ];
+
+    const topic = projectTopicUnits({
+      items: [humanPrompt, dispatch, streamReport, mainConclusion],
+      threadEntries,
+    }).topics[0]!;
+
+    // Raw TopicUnit.replies keeps full subagent reports for directory & attribution.
+    expect(topic.replies.some((reply) => reply.kind === "subagent_report")).toBe(true);
+    expect(
+      topic.replies.some(
+        (reply) => reply.kind === "thread_entry" && reply.entry.origin === "subagent_report",
+      ),
+    ).toBe(true);
+
+    // Default classification keeps reports; hideSubagentReports = true strips both report kinds.
+    const shown = classifyTopicCardReplies(topic.replies);
+    expect(shown.reports).toHaveLength(2);
+
+    const hidden = classifyTopicCardReplies(
+      topic.replies,
+      undefined,
+      undefined,
+      undefined,
+      "srv-1",
+      false,
+      true,
+    );
+    expect(hidden.reports).toEqual([]);
+    expect(hidden.requiredReports.size).toBe(0);
+    expect(hidden.conclusions.map((reply) => reply.id)).toEqual(["a-final-topic"]);
+    expect(hidden.activity.map((reply) => reply.id)).toEqual([
+      "a-dispatch-topic",
+      "thread:te-user-follow",
+    ]);
+  });
 });

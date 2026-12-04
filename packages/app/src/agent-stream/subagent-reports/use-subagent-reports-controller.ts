@@ -78,6 +78,17 @@ function getClientInstanceId(client: object): number {
   return assigned;
 }
 
+export interface SubagentReportJumpLanding {
+  /** Override the highlighted target row when the original report row is hidden in the stream. */
+  highlightTarget?: HighlightedSubagentReportTarget;
+  /**
+   * Whether landing should acknowledge/mark the report as read. Set `false` when landing on a
+   * shared Main Control conclusion or fallback prompt/topic header so it never impersonates reading
+   * the hidden original report.
+   */
+  markRead?: boolean;
+}
+
 export interface UseSubagentReportsControllerInput {
   enabled: boolean;
   serverId: string;
@@ -96,7 +107,10 @@ export interface UseSubagentReportsControllerInput {
    * be unreachable, or `"pending"` to keep the drawer open until landing. Call `onLanded()` only
    * after the target row has mounted and settled into view.
    */
-  onJumpToReport: (report: SubagentReportEntry, onLanded: () => void) => boolean | "pending" | void;
+  onJumpToReport: (
+    report: SubagentReportEntry,
+    onLanded: (landing?: SubagentReportJumpLanding) => void,
+  ) => boolean | "pending" | void;
 }
 
 export interface SubagentReportsController {
@@ -825,7 +839,7 @@ export function useSubagentReportsController(
 
       // Highlight and confirmation warning acknowledgement fire ONLY after real landing/mount
       // via `onLanded` for this exact selection; unreachable targets keep the drawer & warning intact.
-      const initiated = triggerJump(report, () => {
+      const initiated = triggerJump(report, (landing) => {
         if (
           jumpSelectionSeqRef.current !== selectionSeq ||
           !isActivelyFocusedRef.current ||
@@ -833,13 +847,13 @@ export function useSubagentReportsController(
         ) {
           return;
         }
-        if (report.hasWarning) {
+        if (landing?.markRead !== false && report.hasWarning) {
           storeMarkReportRead(scopeKey, report.id);
         }
         if (closeDrawerOnLanding && scopeState.drawerOpen) {
           storeSetDrawerOpen(scopeKey, false);
         }
-        triggerLandedHighlight(buildHighlightTargetForReport(report));
+        triggerLandedHighlight(landing?.highlightTarget ?? buildHighlightTargetForReport(report));
       });
       closeDrawerOnLanding = initiated === "pending";
 
