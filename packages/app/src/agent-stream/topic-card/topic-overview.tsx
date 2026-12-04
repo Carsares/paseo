@@ -431,13 +431,15 @@ function TopicOverviewRow({
 
 const styles = StyleSheet.create((theme) => ({
   hidden: { display: "none" },
-  scroll: { flex: 1 },
+  scroll: { flex: 1, minWidth: 0 },
   headerBoundary: {
+    minWidth: 0,
     paddingHorizontal: theme.spacing[4],
     paddingTop: theme.spacing[2],
     paddingBottom: theme.spacing[1],
   },
   content: {
+    minWidth: 0,
     paddingHorizontal: theme.spacing[4],
     paddingBottom: theme.spacing[3],
   },
@@ -445,6 +447,7 @@ const styles = StyleSheet.create((theme) => ({
     alignSelf: "center",
     width: "100%",
     maxWidth: theme.contentMaxWidth,
+    minWidth: 0,
     gap: theme.spacing[2],
   },
   header: {

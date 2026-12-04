@@ -9,7 +9,7 @@ export interface ChatColumnRailSurfaceProps {
 export interface ChatOutlineRailState {
   /** Whether the chat outline feature is enabled for this pane (independent of pane width). */
   readonly enabled: boolean;
-  /** Left gutter inset currently reserved for the outline rail (`0` or `44` on web). */
+  /** Right gutter inset currently reserved for the outline rail (`0` or `24` on web). */
   readonly inset: number;
 }
 
@@ -38,3 +38,6 @@ export function ChatColumnRailSurface({ children }: ChatColumnRailSurfaceProps) 
 export function useChatOutlineRail(): ChatOutlineRailState {
   return DISABLED_CHAT_OUTLINE_RAIL;
 }
+
+/** Registers a docked left rail inset with the enclosing chat rail surface (no-op on native). */
+export function useRegisterChatColumnLeftInset(_inset: number): void {}

@@ -130,7 +130,7 @@ export interface SubagentReportsController {
   railLeft: number;
   railWidth: number;
   railEnd: number;
-  effectiveOutlineInset: number;
+  effectiveLeftInset: number;
   setSortBy: (sortBy: SubagentReportSortMode) => void;
   toggleGroupCollapsed: (kind: AgentReportKind) => void;
   setGroupPage: (kind: AgentReportKind, page: number) => void;
@@ -482,7 +482,7 @@ function resolveDockedRailLayout(input: {
     railWidth,
     railLeft: isWideRailDocked ? resolveSubagentReportRailLeft(input.outlineInset) : 0,
     railEnd: isWideRailDocked ? resolveSubagentReportRailEnd(input.outlineInset, railWidth) : 0,
-    effectiveOutlineInset: resolveSubagentReportRailInset({
+    effectiveLeftInset: resolveSubagentReportRailInset({
       docked: isWideRailDocked,
       hasReports,
       outlineInset: input.outlineInset,
@@ -688,7 +688,7 @@ export function useSubagentReportsController(
     [groups],
   );
 
-  const { isWideRailDocked, railWidth, railLeft, railEnd, effectiveOutlineInset } =
+  const { isWideRailDocked, railWidth, railLeft, railEnd, effectiveLeftInset } =
     resolveDockedRailLayout({
       isActiveFeature,
       totalCount,
@@ -965,7 +965,7 @@ export function useSubagentReportsController(
     railLeft,
     railWidth,
     railEnd,
-    effectiveOutlineInset,
+    effectiveLeftInset,
     setSortBy,
     toggleGroupCollapsed,
     setGroupPage,

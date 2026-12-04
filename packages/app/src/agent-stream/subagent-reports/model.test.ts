@@ -1014,7 +1014,7 @@ describe("subagent-reports model", () => {
       }),
     ).toBe(true);
 
-    // Truly narrow (< 960px available after outlineInset), compact, and native fall back to overflow drawer.
+    // Truly narrow (< 960px available after right-edge outlineInset), compact, and native fall back to overflow drawer.
     expect(
       canDockSubagentReportRail({
         panelWidth: 959,
@@ -1035,18 +1035,18 @@ describe("subagent-reports model", () => {
     ).toBe(false);
     expect(
       canDockSubagentReportRail({
-        panelWidth: 1000,
+        panelWidth: 980,
         contentMaxWidth: DEFAULT_CONTENT_MAX_WIDTH,
-        outlineInset: 44,
+        outlineInset: 24,
         isCompact: false,
         isNative: false,
       }),
     ).toBe(false);
     expect(
       canDockSubagentReportRail({
-        panelWidth: 1004,
+        panelWidth: 984,
         contentMaxWidth: DEFAULT_CONTENT_MAX_WIDTH,
-        outlineInset: 44,
+        outlineInset: 24,
         isCompact: false,
         isNative: false,
       }),
@@ -1070,55 +1070,64 @@ describe("subagent-reports model", () => {
       }),
     ).toBe(false);
 
-    // Adaptive rail width stays within [204, 224] (<= 228) and clears ChatOutlineRail when outlineInset > 0.
+    // Adaptive rail width stays within [204, 224] (<= 228) and always sits flush at 12px on the left
+    // because ChatOutlineRail now lives on the right edge.
     expect(resolveSubagentReportRailWidth(1120, 0)).toBe(SUBAGENT_REPORT_RAIL_MIN_WIDTH);
     expect(resolveSubagentReportRailWidth(1280, 0)).toBe(SUBAGENT_REPORT_RAIL_MIN_WIDTH);
     expect(resolveSubagentReportRailWidth(1440, 0)).toBe(SUBAGENT_REPORT_RAIL_MAX_WIDTH);
     expect(resolveSubagentReportRailLeft(0)).toBe(12);
-    expect(resolveSubagentReportRailLeft(44)).toBe(48);
+    expect(resolveSubagentReportRailLeft(24)).toBe(12);
 
-    // Empty reports reserve zero extra inset.
+    // Empty reports reserve zero extra left inset.
     expect(
       resolveSubagentReportRailInset({
         docked: true,
         hasReports: false,
-        outlineInset: 0,
+        outlineInset: 24,
         panelWidth: 1280,
       }),
     ).toBe(0);
 
-    // At 1120px laptop width, paddingLeft clears railEnd and paddingRight relaxes smoothly without compressing 820px content.
-    const railWidth1120 = resolveSubagentReportRailWidth(1120, 0);
-    const railEnd1120 = resolveSubagentReportRailEnd(0, railWidth1120);
-    const effectiveInset1120 = resolveSubagentReportRailInset({
+    // Docked rail reserves railEnd on the left and baseGutter + outlineInset on the right so the
+    // content column centers cleanly between the left docked rail and right outline rail without
+    // overflowing the right edge across 1120px, 1280px, and 1440px.
+    const railWidth1120 = resolveSubagentReportRailWidth(1120, 24);
+    const railEnd1120 = resolveSubagentReportRailEnd(24, railWidth1120);
+    const effectiveLeftInset1120 = resolveSubagentReportRailInset({
       docked: true,
       hasReports: true,
-      outlineInset: 0,
+      outlineInset: 24,
       panelWidth: 1120,
     });
-    expect(CHAT_COLUMN_BASE_GUTTER + effectiveInset1120).toBe(railEnd1120);
+    expect(CHAT_COLUMN_BASE_GUTTER + effectiveLeftInset1120).toBe(railEnd1120);
     const gutters1120 = resolveSubagentReportContentGutters({
       docked: true,
       hasReports: true,
       panelWidth: 1120,
       contentMaxWidth: DEFAULT_CONTENT_MAX_WIDTH,
-      outlineInset: 0,
+      outlineInset: 24,
     });
-    expect(gutters1120.paddingLeft).toBe(railEnd1120);
-    expect(1120 - gutters1120.paddingLeft - gutters1120.paddingRight).toBe(
+    expect(gutters1120).toEqual({
+      paddingLeft: railEnd1120,
+      paddingRight: CHAT_COLUMN_BASE_GUTTER + 24,
+    });
+    expect(1120 - gutters1120.paddingLeft - gutters1120.paddingRight).toBeGreaterThanOrEqual(
       DEFAULT_CONTENT_MAX_WIDTH,
     );
 
-    // At 1280px and 1440px, gutters stay symmetrical so centered 820px column has 0px shift and 0px compression.
-    const railEnd1280 = resolveSubagentReportRailEnd(0, resolveSubagentReportRailWidth(1280, 0));
+    const railEnd1280 = resolveSubagentReportRailEnd(24, resolveSubagentReportRailWidth(1280, 24));
     const gutters1280 = resolveSubagentReportContentGutters({
       docked: true,
       hasReports: true,
       panelWidth: 1280,
       contentMaxWidth: DEFAULT_CONTENT_MAX_WIDTH,
-      outlineInset: 0,
+      outlineInset: 24,
     });
-    expect(gutters1280).toEqual({ paddingLeft: railEnd1280, paddingRight: railEnd1280 });
+    expect(gutters1280).toEqual({
+      paddingLeft: railEnd1280,
+      paddingRight: CHAT_COLUMN_BASE_GUTTER + 24,
+    });
+
     const railEnd1440 = resolveSubagentReportRailEnd(0, resolveSubagentReportRailWidth(1440, 0));
     const gutters1440 = resolveSubagentReportContentGutters({
       docked: true,
@@ -1127,19 +1136,26 @@ describe("subagent-reports model", () => {
       contentMaxWidth: DEFAULT_CONTENT_MAX_WIDTH,
       outlineInset: 0,
     });
-    expect(gutters1440).toEqual({ paddingLeft: railEnd1440, paddingRight: railEnd1440 });
+    expect(gutters1440).toEqual({
+      paddingLeft: railEnd1440,
+      paddingRight: CHAT_COLUMN_BASE_GUTTER,
+    });
 
     const webGutters1280 = resolveChatColumnGutters({
       gutter: CHAT_COLUMN_BASE_GUTTER,
-      outlineInset: resolveSubagentReportRailInset({
+      leftInset: resolveSubagentReportRailInset({
         docked: true,
         hasReports: true,
-        outlineInset: 0,
+        outlineInset: 24,
         panelWidth: 1280,
       }),
+      rightInset: 24,
       contentMaxWidth: DEFAULT_CONTENT_MAX_WIDTH,
     });
-    expect(webGutters1280.paddingLeft).toBe(railEnd1280);
+    expect(webGutters1280).toEqual({
+      paddingLeft: railEnd1280,
+      paddingRight: CHAT_COLUMN_BASE_GUTTER + 24,
+    });
 
     const items: StreamItem[] = [
       makeAgentReportToolCall({

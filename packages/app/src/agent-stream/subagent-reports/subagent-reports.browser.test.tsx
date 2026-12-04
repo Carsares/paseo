@@ -9,6 +9,7 @@ import { View } from "react-native";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
 import { createQuoteAttachment } from "@/attachments/quote";
+import { CHAT_COLUMN_RAIL_DATASET, ChatColumnRailSurface } from "@/chat-rail";
 import { dispatchComposerAgentMessage } from "@/composer/actions";
 import { createMessageSubmissionWriter } from "@/composer/submission/writer";
 import { RetainedPanel } from "@/components/retained-panel";
@@ -37,6 +38,11 @@ import {
 import type { PendingPermission } from "@/types/shared";
 import type { StreamItem, ToolCallItem, UserMessageItem } from "@/types/stream";
 import { WorkspaceHeaderMenuDesktop } from "@/screens/workspace/workspace-header-menu";
+import {
+  CHAT_OUTLINE_GUTTER_INSET,
+  CHAT_OUTLINE_RAIL_RIGHT,
+  CHAT_OUTLINE_RAIL_WIDTH,
+} from "../chat-outline/geometry";
 import { CONCLUSION_PREVIEW_HEIGHT } from "../conclusion-preview";
 import { submitActiveTopicReply } from "../topic-card/submit-topic-reply";
 import { TopicStreamList } from "../topic-card/topic-stream-list";
@@ -69,6 +75,25 @@ const SCOPE_KEY = buildSubagentReportScopeKey({
   mainAgentId: MAIN_AGENT_ID,
 });
 const TOPIC_BOX_1280 = { width: 1280, height: 400 } as const;
+const ALIGNED_STREAM_AREA_STYLE = { flex: 1, minWidth: 0, minHeight: 0 } as const;
+const ALIGNED_COMPOSER_LANE_STYLE = {
+  width: "100%",
+  alignItems: "center",
+  paddingHorizontal: 16,
+  paddingVertical: 12,
+} as const;
+const ALIGNED_COMPOSER_BOX_STYLE = {
+  width: "100%",
+  maxWidth: DEFAULT_CONTENT_MAX_WIDTH,
+  height: 44,
+} as const;
+const ALIGNED_PANE_HOST_STYLES = {
+  760: { width: 760, height: 520, position: "relative", overflow: "hidden" },
+  1120: { width: 1120, height: 520, position: "relative", overflow: "hidden" },
+  1280: { width: 1280, height: 520, position: "relative", overflow: "hidden" },
+  1440: { width: 1440, height: 520, position: "relative", overflow: "hidden" },
+} as const;
+const NO_PENDING_TOPIC_PERMISSIONS: PendingPermission[] = [];
 const FOCUSED_SUBAGENT_REPORTS_CONFIG = {
   workspaceId: WORKSPACE_ID,
   workspaceHasTopic: false,
@@ -103,6 +128,7 @@ function seedSession(options: {
   subagentReportKinds: boolean;
   workspaceTopicThreads?: boolean;
   workspaceTopicReadState?: boolean;
+  agentTimelinePromptIndex?: boolean;
 }) {
   useSessionStore.getState().initializeSession(SERVER_ID, null);
   const current = useSessionStore.getState().sessions[SERVER_ID]!;
@@ -121,6 +147,7 @@ function seedSession(options: {
             subagentReportKinds: options.subagentReportKinds,
             ...(options.workspaceTopicThreads ? { workspaceTopicThreads: true } : {}),
             ...(options.workspaceTopicReadState ? { workspaceTopicReadState: true } : {}),
+            ...(options.agentTimelinePromptIndex ? { agentTimelinePromptIndex: true } : {}),
           },
         },
         agents: new Map([
@@ -484,13 +511,17 @@ function assertDockedRailAndNonOverlappingColumn(input: {
   expect(railRect.width).toBeGreaterThanOrEqual(204);
   expect(railRect.width).toBeLessThanOrEqual(228);
   // Zero overlap between docked left rail and conversation column.
+  expect(Math.round(railRect.left - hostRect.left)).toBe(12);
   expect(railRect.right).toBeLessThan(contentRect.left);
-  // Content column keeps its exact baseline width without rail compression.
+  // Content column keeps its exact baseline width without rail compression or right-edge clipping.
   expect(Math.abs(contentRect.width - input.expectedContentWidth)).toBeLessThanOrEqual(2);
+  expect(contentRect.right).toBeLessThanOrEqual(hostRect.right - 16 + 1);
   if (input.expectSymmetricalCenter) {
-    const hostCenter = hostRect.left + hostRect.width / 2;
+    const laneLeft = railRect.right + 12;
+    const laneRight = hostRect.right - 16;
+    const laneCenter = (laneLeft + laneRight) / 2;
     const contentCenter = contentRect.left + contentRect.width / 2;
-    expect(Math.abs(contentCenter - hostCenter)).toBeLessThanOrEqual(2);
+    expect(Math.abs(contentCenter - laneCenter)).toBeLessThanOrEqual(2);
   }
 }
 
@@ -4463,5 +4494,322 @@ describe("subagent-reports browser integration", () => {
     expect(queryByTestId(container, "conclusion-preview")!.getBoundingClientRect().height).toBe(
       CONCLUSION_PREVIEW_HEIGHT,
     );
+  });
+
+  it("places ChatOutlineRail on the right edge with leftward preview and aligns docked left rail, stream, ActivePromptBar, composer, and Topic view across 1120px/1280px/1440px with zero right-edge overflow", async () => {
+    seedSession({
+      subagentReportKinds: true,
+      workspaceTopicThreads: true,
+      workspaceTopicReadState: true,
+      agentTimelinePromptIndex: true,
+    });
+    const session = useSessionStore.getState().sessions[SERVER_ID]!;
+    session.agentTimelineCursor.set(MAIN_AGENT_ID, {
+      epoch: "ep-align",
+      startSeq: 1,
+      endSeq: 6,
+    });
+    queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, {
+      ...DEFAULT_APP_SETTINGS,
+      chatOutlineEnabled: true,
+    });
+    queryClient.setQueryData(
+      workspaceTopicEntriesQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      [],
+    );
+    queryClient.setQueryData(
+      workspaceTopicAnchorsQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      [],
+    );
+    queryClient.setQueryData(workspaceTopicReadQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID), {
+      topics: [],
+      updatedAt: "2026-12-04T10:00:00.000Z",
+    });
+
+    const longProse =
+      "主控会话正文应当在扣除左侧常驻汇报目录轨和右侧问次进度条之后于可视区内自动换行，绝不在右边缘出现隐藏子会话正文被裁切或溢出的现象。".repeat(
+        6,
+      );
+    const longCode = [
+      "```ts",
+      `const veryLongIdentifierWithoutSpaces = "${"alignment_check_segment_".repeat(12)}";`,
+      "export function verifyColumnAlignment() { return veryLongIdentifierWithoutSpaces; }",
+      "```",
+    ].join("\n");
+
+    const promptOne: UserMessageItem = {
+      kind: "user_message",
+      id: "align-u1",
+      messageId: "m-align-u1",
+      text: "第一问：检查进度条位置与左侧目录轨对齐",
+      timestamp: new Date("2026-12-04T10:00:00.000Z"),
+      timelineCursor: { epoch: "ep-align", seq: 1 },
+    };
+    const reportOne = makeReportCall({
+      id: "align-rep-1",
+      sourceMessageId: "m-align-rep-1",
+      reportKind: "finding",
+      senderId: "sub-1",
+      senderTitle: "Layout Auditor",
+      text: "Verified right-edge outline rail and left docked rail.",
+      createdAt: "2026-12-04T10:01:00.000Z",
+      lastActiveAt: "2026-12-04T10:01:00.000Z",
+      rootMessageId: "m-align-u1",
+      epoch: "ep-align",
+      seq: 2,
+    });
+    const answerOne: StreamItem = {
+      kind: "assistant_message",
+      id: "align-a1",
+      messageId: "m-align-a1",
+      turnId: "turn-align-1",
+      text: `${longProse}\n\n${longCode}\n\n${"补充段落用于撑开滚动高度以触发顶部 ActivePromptBar 显示。".repeat(20)}`,
+      timestamp: new Date("2026-12-04T10:02:00.000Z"),
+      timelineCursor: { epoch: "ep-align", seq: 3 },
+    };
+    const promptTwo: UserMessageItem = {
+      kind: "user_message",
+      id: "align-u2",
+      messageId: "m-align-u2",
+      text: "第二问：确认底部输入框与正文列左右边界严格一致",
+      timestamp: new Date("2026-12-04T10:03:00.000Z"),
+      timelineCursor: { epoch: "ep-align", seq: 4 },
+    };
+    const answerTwo: StreamItem = {
+      kind: "assistant_message",
+      id: "align-a2",
+      messageId: "m-align-a2",
+      turnId: "turn-align-2",
+      text: `${longProse}\n\n${"尾部内容用于保持可滚动视口。".repeat(20)}`,
+      timestamp: new Date("2026-12-04T10:04:00.000Z"),
+      timelineCursor: { epoch: "ep-align", seq: 5 },
+    };
+    const streamItems: StreamItem[] = [promptOne, reportOne, answerOne, promptTwo, answerTwo];
+
+    const paneFocus = createPaneFocusContextValue({
+      isPaneFocused: true,
+      isWorkspaceFocused: true,
+    });
+    const runtime = getHostRuntimeStore();
+    const originalGetSnapshot = runtime.getSnapshot.bind(runtime);
+    const originalGetClient = runtime.getClient.bind(runtime);
+    const promptIndexClient = {
+      listAgentTimelinePrompts: vi.fn().mockResolvedValue({
+        agentId: MAIN_AGENT_ID,
+        epoch: "ep-align",
+        prompts: [
+          {
+            seq: 1,
+            timestamp: promptOne.timestamp.toISOString(),
+            preview: promptOne.text,
+          },
+          {
+            seq: 4,
+            timestamp: promptTwo.timestamp.toISOString(),
+            preview: promptTwo.text,
+          },
+        ],
+      }),
+    };
+    const onlineSnapshot = {
+      connectionStatus: "online",
+      connectionEpoch: 1,
+      client: promptIndexClient,
+    } as unknown as HostRuntimeSnapshot;
+    const snapshotSpy = vi
+      .spyOn(runtime, "getSnapshot")
+      .mockImplementation((id) => (id === SERVER_ID ? onlineSnapshot : originalGetSnapshot(id)));
+    const clientSpy = vi
+      .spyOn(runtime, "getClient")
+      .mockImplementation((id) =>
+        id === SERVER_ID ? (promptIndexClient as never) : originalGetClient(id),
+      );
+
+    const renderAlignedSurface = async (
+      mode: "timeline" | "topics",
+      width: keyof typeof ALIGNED_PANE_HOST_STYLES,
+    ) => {
+      await renderHarness(
+        <StreamHost client={queryClient} paneFocus={paneFocus}>
+          <RetainedPanel active>
+            <View testID="aligned-pane-host" style={ALIGNED_PANE_HOST_STYLES[width]}>
+              <ChatColumnRailSurface serverId={SERVER_ID} allowOutline={mode === "timeline"}>
+                <View style={ALIGNED_STREAM_AREA_STYLE}>
+                  {mode === "timeline" ? (
+                    <AgentStreamView
+                      agentId={MAIN_AGENT_ID}
+                      serverId={SERVER_ID}
+                      context={AGENT_CONTEXT}
+                      streamItems={streamItems}
+                      streamHead={EMPTY_STREAM_HEAD}
+                      pendingPermissions={NO_PERMISSIONS}
+                      turnPresentation={TURN_PRESENTATION}
+                      hideSubagentReportsInStream
+                      expandConclusionsByDefault
+                      subagentReportsConfig={FOCUSED_SUBAGENT_REPORTS_CONFIG}
+                    />
+                  ) : (
+                    <TopicStreamList
+                      serverId={SERVER_ID}
+                      workspaceId={WORKSPACE_ID}
+                      workspaceHasTopic
+                      mainAgentId={MAIN_AGENT_ID}
+                      streamItems={streamItems}
+                      streamHead={EMPTY_STREAM_HEAD}
+                      pendingPermissions={NO_PENDING_TOPIC_PERMISSIONS}
+                      isTurnActive={false}
+                      isPaneFocused
+                      hideSubagentReportsInStream
+                      expandConclusionsByDefault
+                    />
+                  )}
+                </View>
+                <View
+                  testID="simulated-composer-lane"
+                  dataSet={CHAT_COLUMN_RAIL_DATASET}
+                  style={ALIGNED_COMPOSER_LANE_STYLE}
+                >
+                  <View testID="simulated-composer-box" style={ALIGNED_COMPOSER_BOX_STYLE} />
+                </View>
+              </ChatColumnRailSurface>
+            </View>
+          </RetainedPanel>
+        </StreamHost>,
+      );
+    };
+
+    try {
+      for (const width of [1120, 1280, 1440] as const) {
+        await renderAlignedSurface("timeline", width);
+
+        await vi.waitFor(() => {
+          expect(queryByTestId(container, "subagent-reports-rail")).not.toBeNull();
+          expect(queryByTestId(container, "chat-outline-rail")).not.toBeNull();
+          expect(queryByTestId(container, "simulated-composer-box")).not.toBeNull();
+          expect(queryByTestId(container, "assistant-message")).not.toBeNull();
+        });
+
+        const hostEl = queryByTestId(container, "aligned-pane-host")!;
+        const hostRect = hostEl.getBoundingClientRect();
+        const leftRailRect = queryByTestId(
+          container,
+          "subagent-reports-rail",
+        )!.getBoundingClientRect();
+        const rightOutlineRect = queryByTestId(
+          container,
+          "chat-outline-rail",
+        )!.getBoundingClientRect();
+        const composerLane = queryByTestId(container, "simulated-composer-lane")!;
+        const composerBoxRect = queryByTestId(
+          container,
+          "simulated-composer-box",
+        )!.getBoundingClientRect();
+        const scroller = queryByTestId(container, "agent-chat-scroll")!;
+
+        // 1. Left docked report rail sits flush at 12px on the left; right outline rail sits on
+        // the right edge with no collision.
+        expect(Math.round(leftRailRect.left - hostRect.left)).toBe(12);
+        expect(Math.round(hostRect.right - rightOutlineRect.right)).toBe(CHAT_OUTLINE_RAIL_RIGHT);
+        expect(Math.round(rightOutlineRect.width)).toBe(CHAT_OUTLINE_RAIL_WIDTH);
+        expect(leftRailRect.right).toBeLessThan(composerBoxRect.left);
+        expect(composerBoxRect.right).toBeLessThanOrEqual(rightOutlineRect.left);
+
+        // 2. Scroll down slightly so ActivePromptBar renders, then verify horizontal alignment of
+        // ActivePromptBar, stream message rows, and bottom composer, plus zero right-edge overflow.
+        await act(async () => {
+          scroller.scrollTop = 180;
+          scroller.dispatchEvent(new Event("scroll"));
+        });
+        await vi.waitFor(() => {
+          expect(queryByTestId(container, "active-prompt-bar")).not.toBeNull();
+        });
+
+        const promptBarRect = queryByTestId(
+          container,
+          "active-prompt-bar",
+        )!.getBoundingClientRect();
+        const assistantMessages = Array.from(
+          container.querySelectorAll<HTMLElement>('[data-testid="assistant-message"]'),
+        );
+        expect(assistantMessages.length).toBeGreaterThan(0);
+
+        expect(Math.abs(promptBarRect.left - composerBoxRect.left)).toBeLessThanOrEqual(2);
+        expect(Math.abs(promptBarRect.right - composerBoxRect.right)).toBeLessThanOrEqual(2);
+        expect(promptBarRect.right).toBeLessThanOrEqual(rightOutlineRect.left);
+        expect(getComputedStyle(composerLane).paddingRight).toBe(
+          `${16 + CHAT_OUTLINE_GUTTER_INSET}px`,
+        );
+
+        for (const msg of assistantMessages) {
+          const wrapper = msg.parentElement!;
+          const wrapperRect = wrapper.getBoundingClientRect();
+          expect(Math.abs(wrapperRect.left - composerBoxRect.left)).toBeLessThanOrEqual(2);
+          expect(Math.abs(wrapperRect.right - composerBoxRect.right)).toBeLessThanOrEqual(2);
+          expect(wrapperRect.right).toBeLessThanOrEqual(rightOutlineRect.left);
+          expect(msg.scrollWidth).toBeLessThanOrEqual(msg.clientWidth + 1);
+        }
+        expect(scroller.scrollWidth).toBeLessThanOrEqual(scroller.clientWidth + 1);
+
+        // 3. Focusing a tick on the right-edge outline rail opens its preview popover to the LEFT
+        // without clipping against the right edge of the pane.
+        const firstTick = queryByTestId(container, "chat-outline-tick-1")!;
+        await act(async () => {
+          firstTick.focus();
+        });
+        await vi.waitFor(() => {
+          expect(queryByTestId(container, "chat-outline-preview")).not.toBeNull();
+        });
+        const previewRect = queryByTestId(
+          container,
+          "chat-outline-preview",
+        )!.getBoundingClientRect();
+        expect(previewRect.right).toBeLessThanOrEqual(rightOutlineRect.left);
+        expect(previewRect.left).toBeGreaterThanOrEqual(hostRect.left);
+        expect(previewRect.right).toBeLessThanOrEqual(hostRect.right);
+        await act(async () => {
+          firstTick.blur();
+        });
+      }
+
+      // 4. Topic mode at 1280px aligns TopicOverview + TopicDetail with the left docked rail and
+      // bottom composer lane, with no right outline rail rendered.
+      await renderAlignedSurface("topics", 1280);
+      await vi.waitFor(() => {
+        expect(queryByTestId(container, "subagent-reports-rail")).not.toBeNull();
+        expect(queryByTestId(container, "topic-overview-header")).not.toBeNull();
+        expect(queryByTestId(container, "simulated-composer-box")).not.toBeNull();
+      });
+      expect(queryByTestId(container, "chat-outline-rail")).toBeNull();
+      const topicHostRect = queryByTestId(container, "aligned-pane-host")!.getBoundingClientRect();
+      const topicRailRect = queryByTestId(
+        container,
+        "subagent-reports-rail",
+      )!.getBoundingClientRect();
+      const topicHeaderRect = queryByTestId(
+        container,
+        "topic-overview-header",
+      )!.getBoundingClientRect();
+      const topicComposerRect = queryByTestId(
+        container,
+        "simulated-composer-box",
+      )!.getBoundingClientRect();
+      expect(Math.round(topicRailRect.left - topicHostRect.left)).toBe(12);
+      expect(topicRailRect.right).toBeLessThan(topicHeaderRect.left);
+      expect(Math.abs(topicHeaderRect.left - topicComposerRect.left)).toBeLessThanOrEqual(2);
+      expect(Math.abs(topicHeaderRect.right - topicComposerRect.right)).toBeLessThanOrEqual(2);
+
+      // 5. Narrow 760px falls back cleanly: neither docked rail nor right outline rail renders.
+      await renderAlignedSurface("timeline", 760);
+      await vi.waitFor(() => {
+        expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]).toMatchObject({
+          isWideRailDocked: false,
+        });
+      });
+      expect(queryByTestId(container, "subagent-reports-rail")).toBeNull();
+      expect(queryByTestId(container, "chat-outline-rail")).toBeNull();
+    } finally {
+      snapshotSpy.mockRestore();
+      clientSpy.mockRestore();
+    }
   });
 });

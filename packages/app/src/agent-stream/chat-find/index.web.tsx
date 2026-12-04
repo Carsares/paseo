@@ -38,7 +38,10 @@ const FAILURE_TEXT: Record<ChatFindFailure, string> = {
 const WIDGET_DATASET = { chatFindWidget: "true" };
 const ROOT_STYLE = {
   display: "flex",
+  flexDirection: "column",
   flex: 1,
+  width: "100%",
+  minWidth: 0,
   minHeight: 0,
   position: "relative",
   outline: "none",

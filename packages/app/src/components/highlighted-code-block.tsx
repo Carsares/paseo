@@ -154,8 +154,14 @@ interface SplitStyles {
   innerTextStyle: StyleProp<TextStyle>;
 }
 
-const CONTAINER_BASE: ViewStyle = { position: "relative" };
-const WEB_SELECTABLE: TextStyle = isWeb ? ({ userSelect: "text" } as TextStyle) : {};
+const CONTAINER_BASE: ViewStyle = {
+  position: "relative",
+  minWidth: 0,
+  maxWidth: "100%",
+};
+const WEB_SELECTABLE: TextStyle = isWeb
+  ? ({ userSelect: "text", overflowWrap: "anywhere" } as TextStyle)
+  : {};
 
 function splitFenceStyle(inheritedStyles: TextStyle, textStyle: TextStyle): SplitStyles {
   const { fontFamily, fontSize, color, ...box } = textStyle;

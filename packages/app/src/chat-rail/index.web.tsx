@@ -1,5 +1,6 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useLayoutEffect,
   useMemo,
@@ -20,9 +21,9 @@ export type { ChatColumnRailSurfaceProps, ChatOutlineRailState };
 
 const STYLE_ID = "paseo-chat-column-rail";
 // React Native Web turns `dataSet={{ chatRailLane: "true" }}` into `data-chat-rail-lane="true"`.
-// When the enclosing pane reserves an outline gutter, every tagged rail consumer receives
-// the same horizontal gutters in the browser's layout pass without re-rendering React subtrees
-// or growing Unistyles' CSS registry.
+// When the enclosing pane reserves a left docked rail or right outline gutter, every tagged rail
+// consumer receives the same horizontal gutters in the browser's layout pass without re-rendering
+// React subtrees or growing Unistyles' CSS registry.
 const RAIL_RULE =
   '[data-chat-rail-active="true"] [data-chat-rail-lane="true"]{padding-left:var(--paseo-chat-rail-left)!important;padding-right:var(--paseo-chat-rail-right)!important;}';
 
@@ -40,6 +41,7 @@ const DISABLED_CHAT_OUTLINE_RAIL: ChatOutlineRailState = Object.freeze({
 });
 
 const ChatOutlineRailContext = createContext<ChatOutlineRailState>(DISABLED_CHAT_OUTLINE_RAIL);
+const ChatColumnLeftInsetContext = createContext<((inset: number) => void) | null>(null);
 
 export const CHAT_COLUMN_RAIL_DATASET: Record<string, string> | undefined = Object.freeze({
   chatRailLane: "true",
@@ -63,8 +65,8 @@ function cssLength(value: number | string): string {
  *
  * Measures the pane width once against `CHAT_OUTLINE_MIN_PANEL_WIDTH` (ignoring 0px
  * measurements from hidden retained tabs) and publishes the resolved horizontal gutters
- * via CSS custom properties to the composer, track bar, and callouts. Only the outline
- * enabled flag and reserved inset (`0` or `44`) enter React context for `AgentStreamView`.
+ * (combining any docked left rail inset and right-edge outline inset) via CSS custom
+ * properties to the prompt bar, composer, track bar, and callouts.
  */
 export function ChatColumnRailSurface({
   serverId,
@@ -73,6 +75,7 @@ export function ChatColumnRailSurface({
 }: ChatColumnRailSurfaceProps) {
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const [isBelow, setIsBelow] = useState(true);
+  const [leftRailInset, setLeftRailInsetState] = useState(0);
   const chatOutlineEnabled = useSettings((settings) => settings.chatOutlineEnabled);
   const contentMaxWidth = useSettings(resolveContentMaxWidth);
   const supportsChatOutline = useSessionStore(
@@ -99,14 +102,20 @@ export function ChatColumnRailSurface({
     return () => observer.disconnect();
   }, []);
 
+  const setLeftRailInset = useCallback((next: number) => {
+    const normalized = next > 0 ? Math.round(next) : 0;
+    setLeftRailInsetState((current) => (current === normalized ? current : normalized));
+  }, []);
+
   const enabled = allowOutline && supportsChatOutline && chatOutlineEnabled;
   const inset = enabled && !isBelow ? CHAT_OUTLINE_GUTTER_INSET : 0;
+  const hasActiveRail = leftRailInset > 0 || inset > 0;
 
   useLayoutEffect(() => {
-    if (inset > 0) {
+    if (hasActiveRail) {
       ensureChatColumnRailStyle();
     }
-  }, [inset]);
+  }, [hasActiveRail]);
 
   const outlineRail = useMemo<ChatOutlineRailState>(
     () => (enabled ? { enabled, inset } : DISABLED_CHAT_OUTLINE_RAIL),
@@ -114,12 +123,13 @@ export function ChatColumnRailSurface({
   );
 
   const surfaceStyle = useMemo((): CSSProperties => {
-    if (inset === 0) {
+    if (!hasActiveRail) {
       return BASE_SURFACE_STYLE;
     }
     const gutters = resolveChatColumnGutters({
       gutter: CHAT_COLUMN_BASE_GUTTER,
-      outlineInset: inset,
+      leftInset: leftRailInset,
+      rightInset: inset,
       contentMaxWidth,
     });
     return {
@@ -127,21 +137,34 @@ export function ChatColumnRailSurface({
       "--paseo-chat-rail-left": cssLength(gutters.paddingLeft),
       "--paseo-chat-rail-right": cssLength(gutters.paddingRight),
     } as CSSProperties;
-  }, [contentMaxWidth, inset]);
+  }, [contentMaxWidth, hasActiveRail, inset, leftRailInset]);
 
   return (
     <ChatOutlineRailContext.Provider value={outlineRail}>
-      <div
-        ref={surfaceRef}
-        style={surfaceStyle}
-        data-chat-rail-active={inset > 0 ? "true" : undefined}
-      >
-        {children}
-      </div>
+      <ChatColumnLeftInsetContext.Provider value={setLeftRailInset}>
+        <div
+          ref={surfaceRef}
+          style={surfaceStyle}
+          data-chat-rail-active={hasActiveRail ? "true" : undefined}
+        >
+          {children}
+        </div>
+      </ChatColumnLeftInsetContext.Provider>
     </ChatOutlineRailContext.Provider>
   );
 }
 
 export function useChatOutlineRail(): ChatOutlineRailState {
   return useContext(ChatOutlineRailContext);
+}
+
+export function useRegisterChatColumnLeftInset(inset: number): void {
+  const setLeftRailInset = useContext(ChatColumnLeftInsetContext);
+  useLayoutEffect(() => {
+    if (!setLeftRailInset) return;
+    setLeftRailInset(inset);
+    return () => {
+      setLeftRailInset(0);
+    };
+  }, [inset, setLeftRailInset]);
 }

@@ -17,12 +17,14 @@ export const SUBAGENT_REPORT_KIND_ORDER: readonly AgentReportKind[] = [
 /**
  * Adaptive left rail width (`204–224px`, never exceeding `228px`) paired with practical desktop
  * docking:
- * - Requires at least `960px` of panel width after subtracting any active `outlineInset`, plus
- *   `>= 640px` remaining for the readable content column.
- * - On ultra-wide / `1280px+` default columns (`820px`), `resolveChatColumnGutters` keeps the
- *   content column dead-center with `0px` shift and `0px` compression.
- * - On typical 14"/15" laptop widths (`960–1276px`), `paddingLeft = railEnd` shifts the content
- *   column cleanly beside the rail with zero overlap against text or `ChatOutlineRail`.
+ * - `ChatOutlineRail` lives on the right edge, so the docked report rail always sits flush with
+ *   the left margin (`railLeft = 12px`).
+ * - Requires at least `960px` of panel width after subtracting any active right-edge `outlineInset`,
+ *   plus `>= 640px` remaining for the readable content column after deducting both the left rail
+ *   (`railEnd`) and the right gutter (`CHAT_COLUMN_BASE_GUTTER + outlineInset`).
+ * - `resolveChatColumnGutters` keeps both gutters at their exact clearance bounds whenever the
+ *   left rail is docked so the stream, top prompt bar, tracks, and bottom composer align cleanly
+ *   and center within the remaining lane without overlapping either rail or overflowing right.
  */
 export const SUBAGENT_REPORT_RAIL_MIN_WIDTH = 204;
 export const SUBAGENT_REPORT_RAIL_MAX_WIDTH = 224;
@@ -866,12 +868,12 @@ export function resolveSubagentReportRailWidth(panelWidth?: number, outlineInset
   return SUBAGENT_REPORT_RAIL_MIN_WIDTH;
 }
 
-export function resolveSubagentReportRailLeft(outlineInset: number): number {
-  return outlineInset > 0 ? outlineInset + 4 : SUBAGENT_REPORT_RAIL_LEFT;
+export function resolveSubagentReportRailLeft(_outlineInset = 0): number {
+  return SUBAGENT_REPORT_RAIL_LEFT;
 }
 
 export function resolveSubagentReportRailEnd(
-  outlineInset: number,
+  outlineInset = 0,
   railWidth: number = SUBAGENT_REPORT_RAIL_WIDTH,
 ): number {
   return resolveSubagentReportRailLeft(outlineInset) + railWidth + SUBAGENT_REPORT_RAIL_GAP;
@@ -879,10 +881,10 @@ export function resolveSubagentReportRailEnd(
 
 /**
  * Docks the left report rail on non-compact web/desktop panes whenever the pane has enough width
- * after deducting any active `outlineInset` (`>= 960px`) and still leaves a comfortable content
- * column (`>= 640px`). Works for Default (`820px`), Wide (`1200px`), and Full (`undefined`)
- * content widths; only truly narrow panes (`< 960px` available), compact layouts, or native
- * platforms fall back to the on-demand overflow drawer.
+ * after deducting any active right-edge `outlineInset` (`>= 960px`) and still leaves a comfortable
+ * content column (`>= 640px`) between `railEnd` and the right gutter. Works for Default (`820px`),
+ * Wide (`1200px`), and Full (`undefined`) content widths; only truly narrow panes (`< 960px`
+ * available), compact layouts, or native platforms fall back to the on-demand overflow drawer.
  */
 export function canDockSubagentReportRail(input: {
   panelWidth: number;
@@ -902,15 +904,14 @@ export function canDockSubagentReportRail(input: {
   }
   const railWidth = resolveSubagentReportRailWidth(input.panelWidth, safeOutlineInset);
   const railEnd = resolveSubagentReportRailEnd(safeOutlineInset, railWidth);
-  const remainingContentWidth = input.panelWidth - railEnd - CHAT_COLUMN_BASE_GUTTER;
+  const rightGutter = CHAT_COLUMN_BASE_GUTTER + safeOutlineInset;
+  const remainingContentWidth = input.panelWidth - railEnd - rightGutter;
   return remainingContentWidth >= SUBAGENT_REPORT_MIN_CONTENT_WIDTH;
 }
 
 /**
- * Returns the `outlineInset` passed into `resolveChatColumnGutters` (which adds `CHAT_COLUMN_BASE_GUTTER`
- * on top). Subtracting `CHAT_COLUMN_BASE_GUTTER` aligns `paddingLeft = railEnd` while letting
- * `resolveChatColumnGutters` keep `paddingRight` symmetrical when slack allows and smoothly relax
- * to `CHAT_COLUMN_BASE_GUTTER` on laptop widths (`960–1276px`) without ever overlapping the rail.
+ * Returns the extra left inset (above `CHAT_COLUMN_BASE_GUTTER`) reserved by the docked left
+ * subagent report rail. Right-side `outlineInset` is tracked independently on the right gutter.
  */
 export function resolveSubagentReportRailInset(input: {
   docked: boolean;
@@ -918,11 +919,11 @@ export function resolveSubagentReportRailInset(input: {
   outlineInset: number;
   panelWidth?: number;
 }): number {
-  if (!input.docked || !input.hasReports) return input.outlineInset;
+  if (!input.docked || !input.hasReports) return 0;
   const safeOutlineInset = Math.max(0, input.outlineInset);
   const railWidth = resolveSubagentReportRailWidth(input.panelWidth, safeOutlineInset);
   const railEnd = resolveSubagentReportRailEnd(safeOutlineInset, railWidth);
-  return Math.max(safeOutlineInset, railEnd - CHAT_COLUMN_BASE_GUTTER);
+  return Math.max(0, railEnd - CHAT_COLUMN_BASE_GUTTER);
 }
 
 /**
@@ -939,29 +940,24 @@ export function resolveSubagentReportContentGutters(input: {
   baseGutter?: number;
 }): { paddingLeft: number; paddingRight: number } {
   const baseGutter = input.baseGutter ?? CHAT_COLUMN_BASE_GUTTER;
-  const safeOutlineInset = Math.max(0, input.outlineInset);
+  const safeRightInset = Math.max(0, input.outlineInset);
+  const minRight = baseGutter + safeRightInset;
   if (!input.docked || !input.hasReports) {
-    const paddingLeft = baseGutter + safeOutlineInset;
-    const paddingRight =
-      safeOutlineInset > 0 && input.contentMaxWidth !== undefined && input.panelWidth > 0
+    const paddingLeft =
+      safeRightInset > 0 && input.contentMaxWidth !== undefined && input.panelWidth > 0
         ? Math.max(
             baseGutter,
-            Math.min(paddingLeft, input.panelWidth - (paddingLeft + input.contentMaxWidth)),
+            Math.min(minRight, input.panelWidth - (minRight + input.contentMaxWidth)),
           )
         : baseGutter;
-    return { paddingLeft, paddingRight };
+    return { paddingLeft, paddingRight: minRight };
   }
-  const railWidth = resolveSubagentReportRailWidth(input.panelWidth, safeOutlineInset);
-  const railEnd = resolveSubagentReportRailEnd(safeOutlineInset, railWidth);
-  const paddingLeft = Math.max(baseGutter + safeOutlineInset, railEnd);
-  const paddingRight =
-    input.contentMaxWidth !== undefined && input.panelWidth > 0
-      ? Math.max(
-          baseGutter,
-          Math.min(paddingLeft, input.panelWidth - (paddingLeft + input.contentMaxWidth)),
-        )
-      : baseGutter;
-  return { paddingLeft, paddingRight };
+  const railWidth = resolveSubagentReportRailWidth(input.panelWidth, safeRightInset);
+  const railEnd = resolveSubagentReportRailEnd(safeRightInset, railWidth);
+  return {
+    paddingLeft: Math.max(baseGutter, railEnd),
+    paddingRight: minRight,
+  };
 }
 
 /**

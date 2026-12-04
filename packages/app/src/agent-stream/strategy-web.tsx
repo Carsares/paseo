@@ -80,7 +80,7 @@ const historyStartSlotStyle: CSSProperties = {
   flexShrink: 0,
 };
 
-const streamRowsHostStyle: CSSProperties = { position: "relative", width: "100%" };
+const streamRowsHostStyle: CSSProperties = { position: "relative", width: "100%", minWidth: 0 };
 const initialFillStyle: CSSProperties = {
   position: "absolute",
   inset: 0,
@@ -96,6 +96,7 @@ const streamRowStyle: CSSProperties = {
   display: "flex",
   flexDirection: "column",
   width: "100%",
+  minWidth: 0,
 };
 
 function isScrollContainerNearBottom(
@@ -323,6 +324,7 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     olderHistoryProgressKey,
     scrollEnabled,
     contentMaxWidth,
+    leftRailInset = 0,
     outlineInset = 0,
     isMobileBreakpoint,
   } = props;
@@ -498,7 +500,7 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
   useLayoutEffect(() => {
     // Discard offscreen sizes measured with the previous text wrapping.
     rowVirtualizer.measure();
-  }, [contentMaxWidth, outlineInset, rowVirtualizer]);
+  }, [contentMaxWidth, leftRailInset, outlineInset, rowVirtualizer]);
   // Scroll correction belongs to the viewport's committed layout. The virtualizer
   // otherwise writes scrollTop before React applies its new row positions.
   rowVirtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false;
@@ -1346,12 +1348,15 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
     const gutter = isMobileBreakpoint ? 8 : CHAT_COLUMN_BASE_GUTTER;
     const { paddingLeft, paddingRight } = resolveChatColumnGutters({
       gutter,
-      outlineInset,
+      leftInset: leftRailInset,
+      rightInset: outlineInset,
       contentMaxWidth,
     });
     return {
       display: "flex",
       flexDirection: "column",
+      width: "100%",
+      minWidth: 0,
       minHeight: "100%",
       paddingTop: CONTENT_PADDING_TOP_PX,
       paddingBottom: 16,
@@ -1359,12 +1364,13 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
       paddingRight,
       boxSizing: "border-box",
     };
-  }, [contentMaxWidth, isMobileBreakpoint, outlineInset]);
+  }, [contentMaxWidth, isMobileBreakpoint, leftRailInset, outlineInset]);
   const scrollContainerStyle = useMemo((): CSSProperties => {
     const overlayScrollbarEnabled = scrollEnabled && !isMobileBreakpoint;
     return {
       width: "100%",
       height: "100%",
+      minWidth: 0,
       overflowX: "hidden",
       overflowY: scrollEnabled ? "auto" : "hidden",
       overscrollBehaviorY: "contain",
@@ -1399,6 +1405,7 @@ function WebStreamViewport(props: StreamRenderInput & { isMobileBreakpoint: bool
       display: "flex",
       flexDirection: "column",
       width: "100%",
+      minWidth: 0,
       transform: `translateY(${start - VIRTUALIZER_SCROLL_MARGIN_PX}px)`,
     }),
     [],

@@ -6,6 +6,7 @@ import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { EdgeFade } from "@/components/ui/edge-fade";
 import { ToolbarButton } from "@/components/ui/pane-content-toolbar";
 import { PressHighlight } from "@/components/ui/press-highlight";
+import { CHAT_COLUMN_RAIL_DATASET } from "@/chat-rail";
 import { isWeb } from "@/constants/platform";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
 import { useStreamTopOverlayInset } from "../top-overlay";
@@ -26,7 +27,10 @@ const ThemedUndo = withUnistyles(Undo2, (theme) => ({
   size: theme.iconSize.sm,
 }));
 
-const OVERLAY_DATASET = { activePromptOverlay: "true" };
+const OVERLAY_DATASET = {
+  activePromptOverlay: "true",
+  ...CHAT_COLUMN_RAIL_DATASET,
+};
 // On web the prompt bar and the find widget share the same transcript wrapper.
 const HIDE_DURING_CHAT_FIND =
   "[data-active-prompt-overlay]:has(~ [data-chat-find-widget]) { display: none; }";
@@ -183,6 +187,7 @@ const styles = StyleSheet.create((theme) => ({
     position: "absolute",
     left: 0,
     right: 0,
+    minWidth: 0,
     alignItems: "center",
     paddingTop: theme.spacing[2],
     paddingBottom: isWeb ? theme.spacing[2] : 0,
@@ -208,6 +213,7 @@ const styles = StyleSheet.create((theme) => ({
     flexDirection: "row",
     alignItems: "center",
     width: "100%",
+    minWidth: 0,
     backgroundColor: theme.colors.surface2,
     borderWidth: theme.borderWidth[1],
     borderColor: theme.colors.borderAccent,
@@ -231,6 +237,7 @@ const styles = StyleSheet.create((theme) => ({
   },
   returnRail: {
     width: "100%",
+    minWidth: 0,
     alignItems: "flex-end",
     paddingTop: theme.spacing[1],
   },

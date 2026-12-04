@@ -48,6 +48,7 @@ import {
   type TopicReplyControl,
 } from "./submit-topic-reply";
 import { useRetainedPanelActive } from "@/components/retained-panel";
+import { useRegisterChatColumnLeftInset } from "@/chat-rail";
 import { Button } from "@/components/ui/button";
 import { useWorkspaceTasks } from "@/composer/workspace-task-ledger/query";
 import { isNative, isWeb } from "@/constants/platform";
@@ -3134,30 +3135,32 @@ function TopicDetailHeader({
   const { t } = useTranslation();
   return (
     <View style={[styles.detailHeader, contentGutters && inlineUnistylesStyle(contentGutters)]}>
-      <Button
-        variant="ghost"
-        size="sm"
-        style={styles.detailButton}
-        onPress={onClose}
-        testID="topic-detail-back"
-      >
-        ‹ {t("topicWorkbench.topicStream.modeTopics")}
-      </Button>
-      {canArchiveDetail ? (
+      <View style={styles.detailHeaderInner}>
         <Button
-          variant="secondary"
+          variant="ghost"
           size="sm"
           style={styles.detailButton}
-          onPress={onArchive}
-          testID={detailArchived ? "topic-detail-restore" : "topic-detail-archive"}
+          onPress={onClose}
+          testID="topic-detail-back"
         >
-          {t(
-            detailArchived
-              ? "topicWorkbench.topicStream.overview.restore"
-              : "topicWorkbench.topicStream.overview.archive",
-          )}
+          ‹ {t("topicWorkbench.topicStream.modeTopics")}
         </Button>
-      ) : null}
+        {canArchiveDetail ? (
+          <Button
+            variant="secondary"
+            size="sm"
+            style={styles.detailButton}
+            onPress={onArchive}
+            testID={detailArchived ? "topic-detail-restore" : "topic-detail-archive"}
+          >
+            {t(
+              detailArchived
+                ? "topicWorkbench.topicStream.overview.restore"
+                : "topicWorkbench.topicStream.overview.archive",
+            )}
+          </Button>
+        ) : null}
+      </View>
     </View>
   );
 }
@@ -3691,6 +3694,11 @@ export const TopicStreamList = memo(function TopicStreamList({
     contentMaxWidth,
     requestScrollToTopic,
   });
+
+  const dockedLeftRailInset = subagentReports.isWideRailDocked
+    ? subagentReports.effectiveLeftInset
+    : 0;
+  useRegisterChatColumnLeftInset(dockedLeftRailInset);
 
   const dockedContentGutters = useMemo(
     () =>
@@ -5063,23 +5071,34 @@ export function useTopicStreamMarkAllRead(input: {
 const styles = StyleSheet.create((theme) => ({
   root: {
     flex: 1,
+    minWidth: 0,
     minHeight: 0,
     position: "relative",
     backgroundColor: theme.colors.surface0,
   },
   scroll: {
     flex: 1,
+    minWidth: 0,
   },
   contentContainer: {
+    minWidth: 0,
     paddingHorizontal: theme.spacing[4],
     paddingVertical: theme.spacing[3],
     gap: theme.spacing[3],
   },
   detailHeader: {
+    width: "100%",
+    minWidth: 0,
+    alignItems: "center",
+    paddingHorizontal: theme.spacing[4],
+  },
+  detailHeaderInner: {
+    width: "100%",
+    maxWidth: theme.contentMaxWidth,
+    minWidth: 0,
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
-    paddingHorizontal: theme.spacing[4],
   },
   detailButton: { minHeight: TOPIC_NAVIGATION_HEIGHT },
   loadOlderBar: {

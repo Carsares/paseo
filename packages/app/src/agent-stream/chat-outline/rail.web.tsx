@@ -4,7 +4,7 @@ import { StyleSheet } from "react-native-unistyles";
 import { useReducedMotion } from "react-native-reanimated";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
-import { CHAT_OUTLINE_RAIL_LEFT, CHAT_OUTLINE_RAIL_WIDTH } from "./geometry";
+import { CHAT_OUTLINE_RAIL_RIGHT, CHAT_OUTLINE_RAIL_WIDTH } from "./geometry";
 import { createChatOutlineHoverIntent } from "./hover-intent";
 import { promptTickMagnification } from "./model";
 import type { ChatOutlineRailProps } from "./rail";
@@ -12,14 +12,14 @@ import type { ChatOutlineRailProps } from "./rail";
 // Hover tracking lives on the rail and the slots, outside the press target:
 // magnifying a slot must not move the box the pointer is resting on. See docs/hover.md.
 const RAIL_WIDTH = CHAT_OUTLINE_RAIL_WIDTH;
-const RAIL_LEFT = CHAT_OUTLINE_RAIL_LEFT;
+const RAIL_RIGHT = CHAT_OUTLINE_RAIL_RIGHT;
 const SLOT_HEIGHT = 8;
 const RESTING_PILL_HEIGHT = 2;
 const ACTIVE_PILL_HEIGHT = 3;
 const MAGNIFIED_PILL_HEIGHT = 4;
 const RESTING_PILL_WIDTH = 10;
-const ACTIVE_PILL_WIDTH = 18;
-const MAGNIFIED_PILL_WIDTH = 26;
+const ACTIVE_PILL_WIDTH = 16;
+const MAGNIFIED_PILL_WIDTH = 24;
 const PREVIEW_WIDTH = 260;
 const PREVIEW_HEIGHT = 48;
 const PREVIEW_GAP = 4;
@@ -179,7 +179,7 @@ const ChatOutlineTick = memo(function ChatOutlineTick({
 const styles = StyleSheet.create((theme) => ({
   rail: {
     position: "absolute",
-    left: RAIL_LEFT,
+    right: RAIL_RIGHT,
     top: "10%",
     bottom: "10%",
     width: RAIL_WIDTH,
@@ -196,14 +196,14 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     justifyContent: "center",
   },
-  // Pills share one left rail and grow rightward, so magnification reads as a bulge moving
+  // Pills share one right rail and grow leftward, so magnification reads as a bulge moving
   // with the pointer instead of every tick breathing about its own centre.
   target: {
     width: "100%",
     height: "100%",
-    alignItems: "flex-start",
+    alignItems: "flex-end",
     justifyContent: "center",
-    paddingLeft: theme.spacing[1],
+    paddingRight: theme.spacing[1],
     borderRadius: theme.borderRadius.base,
   },
   // At rest the pills use low-emphasis chrome so the column stays readable peripherally
@@ -223,7 +223,7 @@ const styles = StyleSheet.create((theme) => ({
   },
   preview: {
     position: "absolute",
-    left: RAIL_WIDTH + PREVIEW_GAP,
+    right: RAIL_WIDTH + PREVIEW_GAP,
     top: "50%",
     marginTop: -PREVIEW_HEIGHT / 2,
     width: PREVIEW_WIDTH,

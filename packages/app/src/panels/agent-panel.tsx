@@ -2204,7 +2204,11 @@ function AgentPendingRewindFileNotice({
   });
   if (!recovery?.length) return null;
   return (
-    <View style={styles.timelineSyncCalloutRail} testID="agent-pending-rewind-files">
+    <View
+      style={styles.timelineSyncCalloutRail}
+      dataSet={CHAT_COLUMN_RAIL_DATASET}
+      testID="agent-pending-rewind-files"
+    >
       <View style={styles.timelineSyncCalloutContent}>{recovery}</View>
     </View>
   );
@@ -4326,9 +4330,11 @@ const foregroundColorMapping = (theme: Theme) => ({
 const animatedStaticStyles = RNStyleSheet.create({
   content: {
     flex: 1,
+    minWidth: 0,
   },
   inputAreaWrapper: {
     width: "100%",
+    minWidth: 0,
     flexShrink: 1,
     // Content-sized inline; fills the dock's fullscreen slot.
     flexGrow: 1,
@@ -4338,14 +4344,17 @@ const animatedStaticStyles = RNStyleSheet.create({
 const styles = StyleSheet.create((theme) => ({
   root: {
     flex: 1,
+    minWidth: 0,
     backgroundColor: theme.colors.surface0,
   },
   container: {
     flex: 1,
+    minWidth: 0,
     backgroundColor: theme.colors.surface0,
   },
   contentContainer: {
     flex: 1,
+    minWidth: 0,
     overflow: "hidden",
     ...(isWeb ? { userSelect: "none" as const } : {}),
   },

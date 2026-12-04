@@ -5809,10 +5809,17 @@ it("aligns topic cards, decisions, tracks and composer while reserving the timel
     expect(getComputedStyle(composerRail()).paddingLeft).toBe(
       `${16 + CHAT_OUTLINE_GUTTER_INSET}px`,
     );
+    expect(getComputedStyle(composerRail()).paddingRight).toBe(
+      `${16 + CHAT_OUTLINE_GUTTER_INSET}px`,
+    );
     expect(getComputedStyle(tracks().closest(railSelector)!).paddingLeft).toBe(
       `${16 + CHAT_OUTLINE_GUTTER_INSET}px`,
     );
+    expect(getComputedStyle(tracks().closest(railSelector)!).paddingRight).toBe(
+      `${16 + CHAT_OUTLINE_GUTTER_INSET}px`,
+    );
     expect(getComputedStyle(decisionRail).paddingLeft).toBe(`${16 + CHAT_OUTLINE_GUTTER_INSET}px`);
+    expect(getComputedStyle(decisionRail).paddingRight).toBe(`${16 + CHAT_OUTLINE_GUTTER_INSET}px`);
     expectColumnsToAlign(decision, composerRail().firstElementChild as HTMLElement);
   });
 

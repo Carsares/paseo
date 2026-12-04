@@ -27,17 +27,21 @@ describe("resolveChatColumnGutters", () => {
     ).toEqual({ paddingLeft: 16, paddingRight: 16 });
   });
 
-  it("reserves only the left outline gutter when content width is Full", () => {
+  it("reserves only the right outline gutter when content width is Full", () => {
     expect(
       resolveChatColumnGutters({
         gutter: CHAT_COLUMN_BASE_GUTTER,
         outlineInset: CHAT_OUTLINE_GUTTER_INSET,
         contentMaxWidth: undefined,
       }),
-    ).toEqual({ paddingLeft: 60, paddingRight: 16 });
+    ).toEqual({
+      paddingLeft: 16,
+      paddingRight: 16 + CHAT_OUTLINE_GUTTER_INSET,
+    });
   });
 
-  it("balances capped columns with a clamped right gutter from the remaining width", () => {
+  it("balances capped columns with a clamped left gutter from the remaining width when only the right outline is active", () => {
+    const rightGutter = CHAT_COLUMN_BASE_GUTTER + CHAT_OUTLINE_GUTTER_INSET;
     expect(
       resolveChatColumnGutters({
         gutter: CHAT_COLUMN_BASE_GUTTER,
@@ -45,8 +49,8 @@ describe("resolveChatColumnGutters", () => {
         contentMaxWidth: 820,
       }),
     ).toEqual({
-      paddingLeft: 60,
-      paddingRight: "clamp(16px, calc(100% - 880px), 60px)",
+      paddingLeft: `clamp(16px, calc(100% - ${rightGutter + 820}px), ${rightGutter}px)`,
+      paddingRight: rightGutter,
     });
 
     expect(
@@ -56,8 +60,35 @@ describe("resolveChatColumnGutters", () => {
         contentMaxWidth: 1200,
       }),
     ).toEqual({
-      paddingLeft: 60,
-      paddingRight: "clamp(16px, calc(100% - 1260px), 60px)",
+      paddingLeft: `clamp(16px, calc(100% - ${rightGutter + 1200}px), ${rightGutter}px)`,
+      paddingRight: rightGutter,
+    });
+  });
+
+  it("keeps exact left and right clearance bounds when a docked left rail is active", () => {
+    const rightGutter = CHAT_COLUMN_BASE_GUTTER + CHAT_OUTLINE_GUTTER_INSET;
+    expect(
+      resolveChatColumnGutters({
+        gutter: CHAT_COLUMN_BASE_GUTTER,
+        leftInset: 212,
+        rightInset: CHAT_OUTLINE_GUTTER_INSET,
+        contentMaxWidth: 820,
+      }),
+    ).toEqual({
+      paddingLeft: 228,
+      paddingRight: rightGutter,
+    });
+
+    expect(
+      resolveChatColumnGutters({
+        gutter: CHAT_COLUMN_BASE_GUTTER,
+        leftInset: 212,
+        rightInset: 0,
+        contentMaxWidth: 820,
+      }),
+    ).toEqual({
+      paddingLeft: 228,
+      paddingRight: 16,
     });
   });
 });

@@ -113,7 +113,11 @@ import {
   shouldTrackChatOutline,
   useChatOutline,
 } from "@/agent-stream/chat-outline/use-chat-outline";
-import { CHAT_COLUMN_RAIL_DATASET, useChatOutlineRail } from "@/chat-rail";
+import {
+  CHAT_COLUMN_RAIL_DATASET,
+  useChatOutlineRail,
+  useRegisterChatColumnLeftInset,
+} from "@/chat-rail";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import { planTimelinePromptJump, planTimelineTailFetch } from "@/timeline/timeline-sync-plan";
 import {
@@ -1670,7 +1674,6 @@ function useTimelineSubagentReportsSection(input: {
   streamViewportHostRef: React.RefObject<View | null>;
   contentMaxWidth: number | undefined;
   outlineInset: number;
-  chatOutlinePromptCount: number;
 }) {
   const paneContext = useOptionalPaneContext();
   const isAppActivelyFocused = useAppActivelyFocused();
@@ -1679,8 +1682,6 @@ function useTimelineSubagentReportsSection(input: {
   const workspaceHasTopic = input.subagentReportsConfig?.workspaceHasTopic ?? false;
   const isPaneFocused = input.subagentReportsConfig?.isPaneFocused ?? false;
   const panelWidth = useMeasuredPanelWidth(input.streamViewportHostRef, Boolean(workspaceId));
-  const activeChatOutlineInset =
-    input.outlineInset > 0 && input.chatOutlinePromptCount >= 2 ? input.outlineInset : 0;
   const isActivelyFocused = input.isActive && isPaneFocused && isAppActivelyFocused;
   const agentKey = buildTopicAgentKey(input.resolvedServerId, input.agentId);
   const pendingTimelineReportJump = useTopicStreamViewStore((state) =>
@@ -1733,7 +1734,7 @@ function useTimelineSubagentReportsSection(input: {
     items: input.reportItems,
     panelWidth,
     contentMaxWidth: input.contentMaxWidth,
-    outlineInset: activeChatOutlineInset,
+    outlineInset: input.outlineInset,
     onJumpToReport: handleJumpToSubagentReport,
   });
   const subagentReportsRef = useRef(subagentReports);
@@ -1840,24 +1841,25 @@ function useTimelineSubagentReportsSection(input: {
     subagentReports.reportVisibleReportIds(visibleReportIds);
   });
 
-  const effectiveStreamOutlineInset = Math.max(
-    input.outlineInset,
-    subagentReports.effectiveOutlineInset,
-  );
+  const dockedLeftRailInset = subagentReports.isWideRailDocked
+    ? subagentReports.effectiveLeftInset
+    : 0;
+  useRegisterChatColumnLeftInset(dockedLeftRailInset);
+
   const activePromptBarGutters = useMemo(
     () =>
-      subagentReports.isWideRailDocked
+      subagentReports.isWideRailDocked || input.outlineInset > 0
         ? resolveSubagentReportContentGutters({
-            docked: true,
+            docked: subagentReports.isWideRailDocked,
             hasReports: subagentReports.totalCount > 0,
             panelWidth,
             contentMaxWidth: input.contentMaxWidth,
-            outlineInset: activeChatOutlineInset,
+            outlineInset: input.outlineInset,
           })
         : undefined,
     [
-      activeChatOutlineInset,
       input.contentMaxWidth,
+      input.outlineInset,
       panelWidth,
       subagentReports.isWideRailDocked,
       subagentReports.totalCount,
@@ -1867,7 +1869,7 @@ function useTimelineSubagentReportsSection(input: {
   return {
     subagentReports,
     highlightedSubagentReport,
-    effectiveStreamOutlineInset,
+    dockedLeftRailInset,
     activePromptBarGutters,
     activePromptBarBackdropLeft: subagentReports.isWideRailDocked ? subagentReports.railEnd : 0,
     onVisibleRowIdsChange: subagentReports.enabled ? onVisibleRowIdsChange : undefined,
@@ -3247,7 +3249,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     const {
       subagentReports,
       highlightedSubagentReport,
-      effectiveStreamOutlineInset,
+      dockedLeftRailInset,
       activePromptBarGutters,
       activePromptBarBackdropLeft,
       onVisibleRowIdsChange: handleVisibleRowIdsChange,
@@ -3274,7 +3276,6 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       streamViewportHostRef,
       contentMaxWidth,
       outlineInset,
-      chatOutlinePromptCount: chatOutline.prompts.length,
     });
     const handleReadingPositionChange = useStableEvent((rowId: string | null) => {
       const row =
@@ -3362,7 +3363,8 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
                       baseListContentContainerStyle: stylesheet.listContentContainer,
                       forwardListContentContainerStyle: stylesheet.forwardListContentContainer,
                       contentMaxWidth,
-                      outlineInset: effectiveStreamOutlineInset,
+                      leftRailInset: dockedLeftRailInset,
+                      outlineInset,
                     })}
                   </NativeReadingEpochContext.Provider>
                 </StreamExpansionProviders>
@@ -3643,10 +3645,12 @@ function ToolCallSlot({
 const stylesheet = StyleSheet.create((theme) => ({
   container: {
     flex: 1,
+    minWidth: 0,
     backgroundColor: theme.colors.surface0,
   },
   streamViewportHost: {
     flex: 1,
+    minWidth: 0,
     minHeight: 0,
     position: "relative",
   },
@@ -3660,6 +3664,7 @@ const stylesheet = StyleSheet.create((theme) => ({
   contentWrapper: {
     width: "100%",
     maxWidth: theme.contentMaxWidth,
+    minWidth: 0,
     alignSelf: "center",
     paddingHorizontal: theme.spacing[2],
   },
@@ -3681,6 +3686,7 @@ const stylesheet = StyleSheet.create((theme) => ({
   streamItemWrapper: {
     width: "100%",
     maxWidth: theme.contentMaxWidth,
+    minWidth: 0,
     alignSelf: "center",
     paddingHorizontal: theme.spacing[2],
   },
@@ -3692,9 +3698,11 @@ const stylesheet = StyleSheet.create((theme) => ({
   },
   permissionsContainer: {
     gap: theme.spacing[2],
+    minWidth: 0,
   },
   listHeaderContent: {
     gap: theme.spacing[3],
+    minWidth: 0,
   },
   syncingIndicator: {
     flexDirection: "row",
