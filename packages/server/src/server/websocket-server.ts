@@ -1127,6 +1127,11 @@ export class VoiceAssistantWebSocketServer {
       isRunning: (agentId) => agentManager.hasInFlightRun(agentId),
       canSteer: (agentId) => agentManager.canSteer(agentId),
       hasPendingPermission: (agentId) => agentManager.hasPendingPermissions(agentId),
+      onSlowReport: (event) =>
+        this.logger.warn(
+          { ...event, ...agentManager.getReportRecipientActivity(event.recipientAgentId) },
+          "Explicit parent report is still queued",
+        ),
       validateParentOwnership: (address) => this.validateFinishSubscriptionParent(address),
       unavailableHeldRecipient: async (agentId) => {
         const stored = await agentStorage.get(agentId);
@@ -1976,7 +1981,8 @@ export class VoiceAssistantWebSocketServer {
         listWithAnchors: (scope) => this.topicThreadStore.listWithAnchors(scope),
         getReadState: (scope) => this.topicReadState.getState(scope),
         getTimeline: (agentId) => this.agentManager.fetchTimeline(agentId, { limit: 0 }),
-        listAgents: () => this.agentManager.listAgents(),
+        listAgents: () => this.agentManager.listAgents({ includeParentReports: true }),
+        listStoredAgents: () => this.agentStorage.listByWorkspaces([workspaceId]),
         readTaskParticipantReuse: (...args) => this.agentManager.readTaskParticipantReuse(...args),
       },
       workspaceId,
@@ -4629,12 +4635,12 @@ export class VoiceAssistantWebSocketServer {
     return { ...delegation, reportTurnId: turnId };
   }
 
-  private async readLocalCompletionRoot(
+  private async readLocalTopicReportRoot(
     record: FinishSubscription,
     report: AgentFinishReport,
     rootMessageId: string | undefined,
   ) {
-    if (!rootMessageId || report.parentReportStatus !== "completed") return rootMessageId;
+    if (!rootMessageId || !report.parentReportStatus) return rootMessageId;
     const delegation = await this.readFinishReportDelegation(
       record,
       report,
@@ -4797,7 +4803,7 @@ export class VoiceAssistantWebSocketServer {
       : (record.rootMessageId ?? reportIdentity?.rootMessageId);
     const rootMessageId =
       localReport && !taskId
-        ? await this.readLocalCompletionRoot(record, report, reportRoot)
+        ? await this.readLocalTopicReportRoot(record, report, reportRoot)
         : reportRoot;
     return { reportIdentity, taskId, rootMessageId };
   }
@@ -4857,11 +4863,57 @@ export class VoiceAssistantWebSocketServer {
       const parent = await this.agentStorage.get(record.callerAgentId);
       return parent?.workspaceId ?? this.agentManager.getAgent(record.callerAgentId)?.workspaceId;
     };
+    const reportStatus = report.parentReportStatus;
+    const reportTimestamp = report.reportedAt ?? new Date().toISOString();
+    const observeDelivery = async (deliveryStatus: "queued" | "delivered" | "unconfirmed") => {
+      if (!reportStatus || childServerId !== this.serverId) return;
+      const workspaceId = await readRecipientWorkspaceId();
+      if (!workspaceId) return;
+      this.agentManager.observeParentReportDelivery({
+        workspaceId,
+        childAgentId: record.childAgentId,
+        recipientAgentId: record.callerAgentId,
+        reportId: messageId,
+        reportStatus,
+        deliveryStatus,
+        reportedAt: reportTimestamp,
+      });
+    };
+    const confirmDelivery = async () => {
+      const accepted =
+        explicit &&
+        (await receipts.outcome(
+          record.callerAgentId,
+          messageId,
+          fingerprintMessageRequest(request),
+        )) === "accepted";
+      if (accepted) await observeDelivery("delivered");
+      if (
+        accepted &&
+        topicKey &&
+        this.featureOverrides.workspaceButlerV1 !== false &&
+        (await readDelegation())?.providerReportIds?.includes(reportId)
+      ) {
+        const workspaceId = await readRecipientWorkspaceId();
+        if (workspaceId) {
+          const scope = { workspaceId, mainAgentId: record.callerAgentId };
+          const entry = await this.topicThreadStore.confirmParentReportDelivery(scope, messageId);
+          if (entry)
+            this.broadcast(
+              wrapSessionMessage({
+                type: "workspace.topic.thread.updated",
+                payload: { ...scope, entry },
+              }),
+            );
+        }
+      }
+    };
     const saveTopicCopy = async (
       delegation: NonNullable<Awaited<ReturnType<typeof readDelegation>>>,
       reportedAt: string | undefined,
     ) => {
-      if (!topicKey || this.featureOverrides.workspaceButlerV1 === false) return;
+      const status = report.parentReportStatus;
+      if (!status || !topicKey || this.featureOverrides.workspaceButlerV1 === false) return;
       const { workspaceId, mainAgentId, rootPromptText } = delegation;
       const scope = { workspaceId, mainAgentId };
       const workspace = await this.workspaceRegistry.get(workspaceId);
@@ -4903,7 +4955,9 @@ export class VoiceAssistantWebSocketServer {
         authorTitle: title,
         sourceMessageId: messageId,
         reportCorrelationId: messageId,
-        reportStatus: "completed",
+        reportStatus: status,
+        blockerCategory: finishReportBlockerCategory(report),
+        pendingParentDelivery: true,
         ...finishReportMetadata(report, reportedAt),
         sourceServerId: childServerId,
         text: report.prompt.replace(/^Report to parent \(\w+\):\n\n/u, ""),
@@ -4944,7 +4998,7 @@ export class VoiceAssistantWebSocketServer {
             rootMessageId,
             preserveCompletion: !delegation || delegation.deliveryIntent === "silent",
           });
-        if (report.parentReportStatus === "completed" && delegation) {
+        if (delegation && reportStatus === "completed") {
           // The direct report still needs its provider handoff if the topic copy fails.
           reportCorrelationId = await saveTopicCopy(delegation, reportedAt).catch(
             (err: unknown) => {
@@ -4954,12 +5008,14 @@ export class VoiceAssistantWebSocketServer {
           );
         }
       }
-      if (!isRedline && report.parentReportStatus === "blocked" && reportedAt)
+      if (!isRedline && reportStatus === "blocked" && reportedAt)
         await this.agentManager.notifyPersistedBlockedSubagentReport(
           record.callerAgentId,
           JSON.stringify([childServerId, record.childAgentId, reportId]),
           reportedAt,
         );
+      if (!needsTaskReassignment && delegation && reportStatus === "blocked")
+        reportCorrelationId = await saveTopicCopy(delegation, reportedAt);
       return reportCorrelationId;
     };
     const mayHaveUnreceiptedTopicDelivery = async (workspaceId: string) => {
@@ -5012,6 +5068,7 @@ export class VoiceAssistantWebSocketServer {
           entry.sourceMessageId === messageId &&
           entry.origin === "subagent_report" &&
           entry.reportStatus === status &&
+          entry.status === "completed" &&
           entry.authorAgentId === record.childAgentId,
       );
     };
@@ -5109,6 +5166,7 @@ export class VoiceAssistantWebSocketServer {
               this.agentManager.supportsMainControlAutopilot(record.callerAgentId) !== false)
           );
         };
+        await observeDelivery("queued");
         const receipt = this.agentMessages.enqueue({
           recipientId: record.callerAgentId,
           allowAutopilotWake: wakeScope ? mayWake : undefined,
@@ -5129,7 +5187,10 @@ export class VoiceAssistantWebSocketServer {
               await beforeProviderDispatch();
             },
             declined,
-            onProviderOutcome,
+            onProviderOutcome: async (outcome) => {
+              await onProviderOutcome(outcome);
+              if (outcome === "unknown") await observeDelivery("unconfirmed");
+            },
           },
         });
         try {
@@ -5140,6 +5201,7 @@ export class VoiceAssistantWebSocketServer {
         }
       },
     });
+    await confirmDelivery();
     await autopilot?.completeReportWake(reportWakeId);
     if (explicit && report.parentReportStatus === "completed" && childServerId === this.serverId) {
       const workspaceId = await readRecipientWorkspaceId();

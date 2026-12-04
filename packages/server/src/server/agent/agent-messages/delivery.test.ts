@@ -56,6 +56,53 @@ function createClock() {
   };
 }
 
+test.each(["recipient_busy", "stop", "permission", "background"] as const)(
+  "logs a stalled explicit report once with reason %s",
+  async (reason) => {
+    const clock = createClock();
+    let stop = (_recipientId: string) => {};
+    const onSlowReport = vi.fn();
+    const delivery = createAgentMessageDelivery({
+      schedule: clock.schedule,
+      isRunning: () => true,
+      hasPendingPermission: () => reason === "permission",
+      onStop(listener) {
+        stop = listener;
+        return () => {};
+      },
+      onSlowReport,
+      dispatch: async () => {
+        throw new Error("Report dispatched while busy");
+      },
+      onError() {},
+    });
+    const release = reason === "background" ? delivery.holdBackgroundDelivery("main") : undefined;
+    try {
+      delivery.enqueue({
+        recipientId: "main",
+        messageId: "report",
+        source: { kind: "agent-message", agentId: "lead", reportStatus: "blocked" },
+        childReported: true,
+        prompt: "Waiting for input",
+      });
+      if (reason === "stop") stop("main");
+      clock.advance(14_999);
+      expect(onSlowReport).not.toHaveBeenCalled();
+      clock.advance(1);
+      clock.advance(30_000);
+      expect(onSlowReport).toHaveBeenCalledExactlyOnceWith({
+        recipientAgentId: "main",
+        messageId: "report",
+        reason,
+        waitedMs: 15_000,
+      });
+    } finally {
+      release?.();
+      await delivery.close();
+    }
+  },
+);
+
 test("archive expires pending autopilot reports only in its workspace", async () => {
   const scenario = reportScenario();
   let expired = false;

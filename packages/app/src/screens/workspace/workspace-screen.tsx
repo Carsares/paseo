@@ -78,6 +78,7 @@ import {
   WorkspaceAutopilotProvider,
   WorkspaceAutopilotStatus,
 } from "@/panels/main-control-autopilot";
+import { WorkspaceEntryReadProvider } from "@/panels/agent-panel";
 import { WorkspaceAutopilotAuthorization } from "./workspace-autopilot-authorization";
 import type { WorkspaceNavigationOwner } from "@/stores/navigation-active-workspace-store";
 import {
@@ -710,6 +711,8 @@ function WorkspaceShellProviders({
   workspaceDescriptor,
   client,
   serverId,
+  workspaceId,
+  isWorkspaceFocused,
   workspaceDirectory,
   openMarkdownPath,
   toast,
@@ -723,11 +726,22 @@ function WorkspaceShellProviders({
   workspaceDescriptor: WorkspaceDescriptor | null;
   client: ReturnType<typeof useHostRuntimeClient>;
   serverId: string;
+  workspaceId: string;
+  isWorkspaceFocused: boolean;
   workspaceDirectory: string | null;
   openMarkdownPath: Parameters<typeof WorkspaceMarkdownLinks>[0]["onOpenWorkspaceFile"];
   toast: Parameters<typeof WorkspaceMarkdownLinks>[0]["toast"];
   children: ReactNode;
 }) {
+  const workspaceContent = (
+    <WorkspaceEntryReadProvider
+      serverId={serverId}
+      workspaceId={workspaceId}
+      active={isWorkspaceFocused}
+    >
+      {children}
+    </WorkspaceEntryReadProvider>
+  );
   return (
     <WorkspaceContentProviders
       key={persistenceKey}
@@ -745,7 +759,7 @@ function WorkspaceShellProviders({
             onOpenWorkspaceFile={openMarkdownPath}
             toast={toast}
           >
-            {children}
+            {workspaceContent}
           </WorkspaceMarkdownLinks>
         </GitGraphNavigationIntentProvider>
       </TopicMessageJumpProvider>
@@ -4793,6 +4807,8 @@ function WorkspaceScreenContent({
       workspaceDescriptor={workspaceDescriptor}
       client={client}
       serverId={normalizedServerId}
+      workspaceId={normalizedWorkspaceId}
+      isWorkspaceFocused={isRouteFocused}
       workspaceDirectory={workspaceDirectory}
       openMarkdownPath={openMarkdownPath}
       toast={toast}

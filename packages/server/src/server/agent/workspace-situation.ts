@@ -5,7 +5,9 @@ import type {
   WorkspaceTodoItem,
   WorkspaceTopicReadSnapshot,
 } from "@getpaseo/protocol/messages";
-import type { AgentManager, ManagedAgent } from "./agent-manager.js";
+import type { AgentManager, ManagedAgent, WorkspaceSessionAgent } from "./agent-manager.js";
+import type { StoredAgentRecord } from "./agent-storage.js";
+import { findCoordinatingLeads, isWorkingSession } from "./workspace-agents-summary.js";
 import { isSystemInjectedEnvelope, parseAgentMessages } from "./agent-messages/envelope.js";
 import type { AgentTimelineFetchResult } from "./agent-timeline-store-types.js";
 import {
@@ -41,7 +43,8 @@ interface SituationSources {
   listWithAnchors(scope: SituationScope): Promise<SituationThread>;
   getReadState(scope: SituationScope): Promise<WorkspaceTopicReadSnapshot>;
   getTimeline(mainAgentId: string): Pick<AgentTimelineFetchResult, "epoch" | "rows">;
-  listAgents(): ManagedAgent[];
+  listAgents(): WorkspaceSessionAgent[];
+  listStoredAgents?(): Promise<StoredAgentRecord[]>;
   readTaskParticipantReuse: AgentManager["readTaskParticipantReuse"];
   now?: () => number;
 }
@@ -294,7 +297,8 @@ type SituationRow =
   | ReturnType<typeof projectBlockingQuestion>
   | ReturnType<typeof projectConflict>
   | ReturnType<typeof projectTopic>
-  | ReturnType<typeof projectAgent>;
+  | ReturnType<typeof projectAgent>
+  | ReturnType<typeof projectInactiveAgent>;
 
 function projectDurableItem(item: WorkspaceDurableItem) {
   return {
@@ -357,11 +361,27 @@ function projectTopic(view: TopicView) {
   };
 }
 
-function projectAgent(agent: ManagedAgent) {
+function projectAgent(agent: WorkspaceSessionAgent) {
   return {
     agentId: agent.id,
     title: previewText(agent.config.title ?? undefined, 160),
     lifecycle: agent.lifecycle,
+    latestParentReport: agent.latestParentReport,
+  };
+}
+
+function projectInactiveAgent(
+  agent: WorkspaceSessionAgent | StoredAgentRecord,
+  coordinating: ReadonlySet<string>,
+) {
+  const live = "lifecycle" in agent;
+  const lifecycle = live ? agent.lifecycle : "closed";
+  return {
+    agentId: agent.id,
+    title: previewText(live ? (agent.config.title ?? undefined) : (agent.title ?? undefined), 160),
+    lifecycle,
+    status: lifecycle === "idle" && coordinating.has(agent.id) ? "coordinating" : lifecycle,
+    latestParentReport: live ? agent.latestParentReport : undefined,
   };
 }
 
@@ -372,15 +392,17 @@ export async function readWorkspaceSituation(
   options: WorkspaceSituationOptions,
 ) {
   const scope = { workspaceId, mainAgentId };
-  const [taskRecords, durableItems, todos, thread, readState, timeline, live] = await Promise.all([
-    sources.listTasks(workspaceId),
-    sources.listPendingDurableItems(workspaceId),
-    sources.listPendingTodos(workspaceId),
-    sources.listWithAnchors(scope),
-    sources.getReadState(scope),
-    Promise.resolve().then(() => sources.getTimeline(mainAgentId)),
-    Promise.resolve().then(() => sources.listAgents()),
-  ]);
+  const [taskRecords, durableItems, todos, thread, readState, timeline, live, stored] =
+    await Promise.all([
+      sources.listTasks(workspaceId),
+      sources.listPendingDurableItems(workspaceId),
+      sources.listPendingTodos(workspaceId),
+      sources.listWithAnchors(scope),
+      sources.getReadState(scope),
+      Promise.resolve().then(() => sources.getTimeline(mainAgentId)),
+      Promise.resolve().then(() => sources.listAgents()),
+      sources.listStoredAgents?.() ?? [],
+    ]);
   const tasks = taskRecords.map(withoutRetiredTaskWait);
   const agents = new Map(
     live
@@ -430,20 +452,37 @@ export async function readWorkspaceSituation(
   const completedTopics = topicViews.filter(({ status }) => status === "completed");
   const completedLimit = options.includeCompletedTasks ? options.completedLimit : 0;
   const includedCompleted = completedTopics.slice(0, completedLimit);
-  function isSubagent(agent: ManagedAgent) {
-    const visited = new Set<string>([agent.id]);
-    let parentId = getParentAgentIdFromLabels(agent.labels);
+  const sessions = new Map<string, WorkspaceSessionAgent | StoredAgentRecord>();
+  for (const agent of [...stored, ...live]) {
+    if (agent.workspaceId === workspaceId && !agent.internal && !agent.background)
+      sessions.set(agent.id, agent);
+  }
+  const parents = new Map(
+    [...sessions].map(([id, agent]) => [id, getParentAgentIdFromLabels(agent.labels)]),
+  );
+  function isSubagent(id: string) {
+    const visited = new Set([id]);
+    let parentId = parents.get(id);
     while (parentId && !visited.has(parentId)) {
       if (parentId === mainAgentId) return true;
       visited.add(parentId);
-      parentId = getParentAgentIdFromLabels(agents.get(parentId)?.labels);
+      parentId = parents.get(parentId);
     }
     return false;
   }
-  const activeAgents = [...agents.values()].filter(
-    (agent) =>
-      (agent.lifecycle === "initializing" || agent.lifecycle === "running") && isSubagent(agent),
+  const activeAgents = [...sessions.values()].filter(
+    (agent): agent is WorkspaceSessionAgent =>
+      "lifecycle" in agent && isWorkingSession(agent.lifecycle) && isSubagent(agent.id),
   );
+  const workingIds = new Set(activeAgents.map(({ id }) => id));
+  const coordinating = findCoordinatingLeads(mainAgentId, parents, workingIds);
+  const inactiveAgents = [...sessions.values()]
+    .filter(({ id }) => isSubagent(id) && !workingIds.has(id))
+    .sort((a, b) => {
+      const updated = (agent: typeof a) =>
+        "lifecycle" in agent ? agent.updatedAt.toISOString() : agent.updatedAt;
+      return updated(b).localeCompare(updated(a)) || a.id.localeCompare(b.id);
+    });
   const result = {
     workspaceId,
     counts: {
@@ -466,6 +505,7 @@ export async function readWorkspaceSituation(
     fileConflicts: [] as ReturnType<typeof projectConflict>[],
     topics: [] as ReturnType<typeof projectTopic>[],
     activeAgents: [] as ReturnType<typeof projectAgent>[],
+    inactiveAgents: [] as ReturnType<typeof projectInactiveAgent>[],
     truncation: {
       byteLimitExclusive: WORKSPACE_SITUATION_MAX_BYTES,
       previewTextLimits: {
@@ -483,6 +523,7 @@ export async function readWorkspaceSituation(
         fileConflicts: 0,
         topics: 0,
         activeAgents: 0,
+        inactiveAgents: 0,
       },
     },
   };
@@ -526,6 +567,11 @@ export async function readWorkspaceSituation(
     view("fileConflicts", conflictViews, result.fileConflicts),
     view("topics", topicCandidates.map(projectTopic), result.topics),
     view("activeAgents", agentViews, result.activeAgents),
+    view(
+      "inactiveAgents",
+      inactiveAgents.map((agent) => projectInactiveAgent(agent, coordinating)),
+      result.inactiveAgents,
+    ),
   ];
   // Omitted counts can only get shorter. Reserve their full initial JSON size.
   let bytesLeft =

@@ -48,6 +48,7 @@ import { describeAgentMessage, type AgentMessageBehavior } from "./guidance.js";
 const QUIET_MS = 2000;
 /** Steady arrivals cannot keep a quiet window open longer than this. */
 const MAX_COLLECTING_MS = 10_000;
+const SLOW_REPORT_MS = 15_000;
 
 interface Message {
   recipientId: string;
@@ -85,6 +86,7 @@ interface Receipt {
   dispatched: Promise<PromptDispatchDisposition>;
 }
 interface Admitted extends Message {
+  cancelSlowReportDiagnostic?: () => void;
   /** Withdrawal matches the sender's source; dispatch uses the admission snapshot. */
   originalSource: AgentPromptSource;
   withdrawIfReturned?: boolean;
@@ -237,6 +239,12 @@ interface Dependencies {
   awaitStart?(recipientId: string, started: Promise<void>): Promise<void>;
   validateParentOwnership?(address: ParentNotificationAddress): Promise<void>;
   onError(error: unknown, request: DispatchRequest): void;
+  onSlowReport?(event: {
+    recipientAgentId: string;
+    messageId: string;
+    reason: string;
+    waitedMs: number;
+  }): void;
   /** Return a cancellation function. Production uses the daemon's event loop. */
   schedule?: (delayMs: number, callback: () => void) => () => void;
 }
@@ -277,6 +285,8 @@ export interface AgentMessageDelivery {
     taskId?: string;
     rootMessageId?: string;
   }) => Promise<{ workspaceId: string; mayWake(): boolean; archiveExpired(): boolean } | undefined>;
+  /** Reconsider queued messages when a condition outside the recipient's state changes. */
+  refreshRecipientWakeup?(recipientId: string): void;
   /**
    * Send a prompt that does not wait its turn. The messages admitted before it go ahead of it
    * in the same provider prompt, so none starts a turn of its own afterwards. Its place is
@@ -605,6 +615,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
 
   /** The message reached its end: delivered, failed, or withdrawn. */
   function settle(message: Admitted, state: "claimed" | "rejected" | "withdrawn"): void {
+    message.cancelSlowReportDiagnostic?.();
     message.state = state;
     const inbox = inboxes.get(message.recipientId);
     const index = inbox?.messages.indexOf(message) ?? -1;
@@ -1213,6 +1224,27 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     };
     inboxes.set(item.recipientId, inbox);
     inbox.messages.push(item);
+    if (item.childReported && dependencies.onSlowReport) {
+      item.cancelSlowReportDiagnostic = schedule(SLOW_REPORT_MS, () => {
+        if (closed || !inbox.messages.includes(item)) return;
+        const recipientAgentId = item.recipientId;
+        let reason = "queue_order";
+        if (item.outcomeUnknown) reason = "provider_outcome_unknown";
+        else if (item.held || inbox.phase === "held") reason = "stop";
+        else if (dependencies.hasPendingPermission?.(recipientAgentId)) reason = "permission";
+        else if (isBackgroundDeliveryHeld(recipientAgentId)) reason = "background";
+        else if (isRunning(recipientAgentId)) reason = "recipient_busy";
+        else if (item.state === "claimed") reason = "provider_handoff";
+        else if (item.waitingForPeerRecipient) reason = "peer_recipient_unavailable";
+        else if (item.allowAutopilotWake?.() === false) reason = "autopilot";
+        dependencies.onSlowReport?.({
+          recipientAgentId,
+          messageId: item.receipt.messageId,
+          reason,
+          waitedMs: SLOW_REPORT_MS,
+        });
+      });
+    }
     if (item.held) rejectUnavailableHeldMessages(item.recipientId);
     if (item.heldAfterStop && inbox.messages.every((message) => message.held)) {
       inbox.phase = "held";
@@ -1596,6 +1628,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     expireWorkspaceAutopilotReports(workspaceId) {
       for (const recipientId of inboxes.keys()) expireAutopilotReports(recipientId, workspaceId);
     },
+    refreshRecipientWakeup(recipientId) {
+      if (!closed && inboxes.get(recipientId)?.phase === "waiting") attempt(recipientId);
+    },
     refreshAutopilotWakeups() {
       for (const recipientId of inboxes.keys()) expireAutopilotReports(recipientId);
       for (const [recipientId, inbox] of inboxes) {
@@ -1820,6 +1855,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       for (const [recipientId, inbox] of inboxes) {
         inbox.cancelTimer();
         inbox.cancelCap();
+        for (const message of inbox.messages) message.cancelSlowReportDiagnostic?.();
         const retainHeld = (message: Admitted) =>
           Boolean(message.waitingForPeerRecipient) ||
           (inbox.phase === "held" && Boolean(message.handoff?.holdAfterStop)) ||

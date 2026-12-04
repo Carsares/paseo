@@ -1,8 +1,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
-  selectSidebarActionableWorkspaceKeys,
-  useHostPermissionAvailability,
+  selectSidebarOrdinaryUnreadWorkspaceKeys,
   useSidebarActionableWorkspacesStore,
   type HostBlockerAvailability,
   type SidebarActionableWorkspacesState,
@@ -27,27 +26,28 @@ function areNormalizedKeysEqual(left: readonly string[], right: readonly string[
 }
 
 /**
- * Returns the deduplicated, sorted `(serverId, workspaceId)` keys with a currently visible,
- * actionable reminder published by the rendered sidebar.
+ * Returns the deduplicated, sorted `(serverId, workspaceId)` keys with a currently reachable
+ * ordinary unread conclusion published by the rendered sidebar. Standalone permissions and
+ * persistent failures are excluded from the ordinary unread badge count.
  */
 export function selectMacDockBadgeWorkspaceKeys(
   state: SidebarActionableWorkspacesState,
-  availability?: HostBlockerAvailability,
+  _availability?: HostBlockerAvailability,
 ): readonly string[] {
-  const keys = selectSidebarActionableWorkspaceKeys(state, availability);
+  const keys = selectSidebarOrdinaryUnreadWorkspaceKeys(state);
   if (keys.size === 0) return EMPTY_BADGE_WORKSPACE_KEYS;
   return normalizeBadgeWorkspaceKeys([...keys]);
 }
 
 /**
- * Counts deduplicated `(serverId, workspaceId)` pairs with a currently visible, clickable
- * reminder published by the rendered sidebar.
+ * Counts deduplicated `(serverId, workspaceId)` pairs with a currently reachable ordinary unread
+ * conclusion published by the rendered sidebar.
  */
 export function selectMacDockBadgeCount(
   state: SidebarActionableWorkspacesState,
-  availability?: HostBlockerAvailability,
+  _availability?: HostBlockerAvailability,
 ): number | undefined {
-  const count = selectSidebarActionableWorkspaceKeys(state, availability).size;
+  const count = selectSidebarOrdinaryUnreadWorkspaceKeys(state).size;
   return count > 0 ? count : undefined;
 }
 
@@ -93,13 +93,11 @@ function selectEmptyBadgeWorkspaceKeys(): readonly string[] {
   return EMPTY_BADGE_WORKSPACE_KEYS;
 }
 
-export function useMacDockBadgeSync(serverIds: readonly string[], isMacDesktop: boolean): void {
-  const hostPermissionAvailability = useHostPermissionAvailability(serverIds, isMacDesktop);
+export function useMacDockBadgeSync(_serverIds: readonly string[], isMacDesktop: boolean): void {
   const selectDockBadgeKeys = useMemo(() => {
     if (!isMacDesktop) return selectEmptyBadgeWorkspaceKeys;
-    return (state: SidebarActionableWorkspacesState) =>
-      selectMacDockBadgeWorkspaceKeys(state, hostPermissionAvailability);
-  }, [hostPermissionAvailability, isMacDesktop]);
+    return (state: SidebarActionableWorkspacesState) => selectMacDockBadgeWorkspaceKeys(state);
+  }, [isMacDesktop]);
   const dockBadgeKeys = useSidebarActionableWorkspacesStore(useShallow(selectDockBadgeKeys));
   const dockBadgeSyncRef = useRef<MacDockBadgeKeysSyncTracker | null>(null);
 

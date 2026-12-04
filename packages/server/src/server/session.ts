@@ -9132,7 +9132,7 @@ export class Session {
       }
       if (teamConclusion) {
         if (typeof agentId !== "string") return;
-        await this.agentManager.clearTeamConclusionAttention(agentId, teamConclusion);
+        await this.agentManager.clearVisibleFinishedSessionAttention(agentId, teamConclusion);
       } else {
         await Promise.all(agentIds.map((id) => this.agentManager.clearAgentAttention(id)));
       }

@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { QueryClient } from "@tanstack/react-query";
 import { WORKSPACE_MAIN_ROLE, WORKSPACE_ROLE_LABEL } from "@getpaseo/protocol/agent-labels";
+import { clampSeenTopicWatermark } from "@/agent-stream/topic-card/use-topic-viewport-read";
 import { queryClient } from "@/data/query-client";
 import type { Agent, WorkspaceDescriptor } from "@/stores/session-store";
 import type { StreamItem } from "@/types/stream";
@@ -8,6 +10,10 @@ import { workspaceTopicEntriesQueryKey } from "@/topic-threads/queries";
 import {
   areSidebarAttentionItemsEqual,
   canMarkSidebarAttentionRead,
+  captureWorkspaceEntryReadSnapshot,
+  clearWorkspaceEntryReadSnapshot,
+  hasUnreadConclusionCoordinates,
+  hydrateWorkspaceEntryReadSnapshot,
   isConfirmedUnreadConclusion,
   selectSidebarUnreadConclusions,
   type SidebarAttentionItem,
@@ -65,9 +71,17 @@ describe("selectSidebarUnreadConclusions", () => {
     const key = workspaceTopicReadQueryKey("host", scope.workspaceId, scope.mainAgentId);
     const sessions = {
       host: {
-        ...session([main]),
+        ...session(
+          [main],
+          [
+            workspace({
+              id: "ws-1",
+              topic: { mainAgentId: main.id } as WorkspaceDescriptor["topic"],
+            }),
+          ],
+        ),
         serverInfo: {
-          features: { workspaceTopicReadState: true },
+          features: { workspaceTopicReadState: true, teamConclusionAttention: true },
         } as SidebarAttentionSession["serverInfo"],
         agentStreamTail: new Map<string, StreamItem[]>([
           [
@@ -157,7 +171,7 @@ describe("selectSidebarUnreadConclusions", () => {
           }),
         ]),
         serverInfo: {
-          features: { workspaceTopicReadState: true },
+          features: { workspaceTopicReadState: true, teamConclusionAttention: true },
         } as SidebarAttentionSession["serverInfo"],
         agentStreamTail: new Map<string, StreamItem[]>([
           [
@@ -647,9 +661,17 @@ describe("selectSidebarUnreadConclusions", () => {
     ];
     const sessions: Record<string, SidebarAttentionSession> = {
       host: {
-        ...session([main]),
+        ...session(
+          [main],
+          [
+            workspace({
+              id: "ws-1",
+              topic: { mainAgentId: main.id } as WorkspaceDescriptor["topic"],
+            }),
+          ],
+        ),
         serverInfo: {
-          features: { workspaceTopicReadState: true },
+          features: { workspaceTopicReadState: true, teamConclusionAttention: true },
         } as SidebarAttentionSession["serverInfo"],
         agentStreamTail: new Map([[main.id, stream]]),
       },
@@ -739,5 +761,561 @@ describe("selectSidebarUnreadConclusions", () => {
     } finally {
       queryClient.removeQueries({ queryKey: readKey, exact: true });
     }
+  });
+
+  it("excludes conclusions without valid coordinates or from mismatched epochs", () => {
+    const main = agent({
+      id: "coord-main",
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    });
+    const localQueryClient = new QueryClient();
+    const readKey = workspaceTopicReadQueryKey("host", "ws-1", main.id);
+    localQueryClient.setQueryData(readKey, {
+      workspaceId: "ws-1",
+      mainAgentId: main.id,
+      watermarkEpoch: "ep-current",
+      watermarkSeq: 1,
+      watermarkTimestampMs: 1000,
+      topics: [],
+      revision: 1,
+    });
+    const sessions: Record<string, SidebarAttentionSession> = {
+      host: {
+        ...session([
+          main,
+          agent({
+            id: "zero-ts",
+            attentionTimestamp: new Date(0),
+            updatedAt: new Date(0),
+          }),
+        ]),
+        serverInfo: {
+          features: { workspaceTopicReadState: true, teamConclusionAttention: true },
+        } as SidebarAttentionSession["serverInfo"],
+        agentStreamTail: new Map<string, StreamItem[]>([
+          [
+            main.id,
+            [
+              {
+                kind: "user_message",
+                id: "p1",
+                messageId: "m1",
+                text: "Stale epoch question",
+                timestamp: new Date(1000),
+                timelineCursor: { epoch: "ep-stale", seq: 1 },
+              },
+              {
+                kind: "assistant_message",
+                id: "a1",
+                text: "Mismatched epoch answer",
+                timestamp: new Date(2000),
+                timelineCursor: { epoch: "ep-stale", seq: 2 },
+              },
+              {
+                kind: "user_message",
+                id: "p2",
+                messageId: "m2",
+                text: "Coordinate-less question",
+                timestamp: new Date(3000),
+                timelineCursor: { epoch: "ep-current", seq: 1 },
+              },
+              {
+                kind: "assistant_message",
+                id: "a2",
+                text: "No coordinates answer",
+                timestamp: new Date(0),
+              },
+            ],
+          ],
+        ]),
+      },
+    };
+    expect(selectSidebarUnreadConclusions(sessions, { queryClient: localQueryClient })).toEqual([]);
+    expect(
+      hasUnreadConclusionCoordinates({
+        kind: "finished",
+        serverId: "host",
+        workspaceId: "ws-1",
+        workspaceKey: "host:ws-1",
+        agentId: "zero-ts",
+        title: "Zero",
+        workspaceName: "ws-1",
+        projectName: null,
+        timestampMs: 0,
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("workspace-entry snapshot-capped auto-read", () => {
+  it("captures and clears pre-entry main-control topics and sibling finished subagents while preserving post-entry content and partial failures", async () => {
+    const localQueryClient = new QueryClient();
+    const main = agent({
+      id: "main-1",
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    });
+    const sibling = agent({
+      id: "sub-1",
+      parentAgentId: main.id,
+      attentionTimestamp: new Date(3000),
+    });
+    const postEntrySibling = agent({
+      id: "sub-2",
+      parentAgentId: main.id,
+      attentionTimestamp: new Date(4000),
+    });
+    const errored = agent({
+      id: "err-1",
+      status: "error",
+      attentionReason: "error",
+      attentionTimestamp: new Date(3500),
+    });
+    const readKey = workspaceTopicReadQueryKey("host", "ws-1", main.id);
+    const initialReadSnapshot = {
+      workspaceId: "ws-1",
+      mainAgentId: main.id,
+      watermarkEpoch: "ep-1",
+      watermarkSeq: 1,
+      watermarkTimestampMs: 1000,
+      topics: [],
+      revision: 1,
+    };
+    localQueryClient.setQueryData(readKey, initialReadSnapshot);
+
+    const sessions: Record<string, SidebarAttentionSession> = {
+      host: {
+        ...session(
+          [main, sibling, postEntrySibling, errored],
+          [
+            workspace({
+              id: "ws-1",
+              topic: { mainAgentId: main.id } as WorkspaceDescriptor["topic"],
+            }),
+          ],
+        ),
+        serverInfo: {
+          features: { workspaceTopicReadState: true, teamConclusionAttention: true },
+        } as SidebarAttentionSession["serverInfo"],
+        agentStreamTail: new Map<string, StreamItem[]>([
+          [
+            main.id,
+            [
+              {
+                kind: "user_message",
+                id: "p-a",
+                messageId: "a",
+                text: "Topic A",
+                timestamp: new Date(1000),
+                timelineCursor: { epoch: "ep-1", seq: 1 },
+              },
+              {
+                kind: "assistant_message",
+                id: "r-a",
+                text: "Old conclusion A",
+                timestamp: new Date(2000),
+                timelineCursor: { epoch: "ep-1", seq: 2 },
+              },
+              {
+                kind: "user_message",
+                id: "p-b",
+                messageId: "b",
+                text: "Topic B",
+                timestamp: new Date(2100),
+                timelineCursor: { epoch: "ep-1", seq: 3 },
+              },
+              {
+                kind: "assistant_message",
+                id: "r-b",
+                text: "Old conclusion B",
+                timestamp: new Date(2500),
+                timelineCursor: { epoch: "ep-1", seq: 4 },
+              },
+            ],
+          ],
+        ]),
+      },
+    };
+
+    const snapshot = captureWorkspaceEntryReadSnapshot({
+      serverId: "host",
+      workspaceId: "ws-1",
+      sessions,
+      queryClient: localQueryClient,
+    });
+    expect(snapshot.workspaceHasTopic).toBe(true);
+    expect(snapshot.topicTargets.map((t) => [t.topicKey, t.seq])).toEqual([
+      ["msg:a", 2],
+      ["msg:b", 4],
+    ]);
+    expect(snapshot.agentTargets.map((a) => a.agentId).sort()).toEqual(["sub-1", "sub-2"]);
+
+    // Before clearing runs, postEntrySibling finishes a newer turn after entry!
+    sessions.host!.agents = new Map([
+      [main.id, main],
+      [sibling.id, sibling],
+      [postEntrySibling.id, { ...postEntrySibling, attentionTimestamp: new Date(9000) }],
+      [errored.id, errored],
+    ]);
+
+    // Simulate partial failure: msg:a succeeds, msg:b fails with server error, sub-1 fails network.
+    const markWorkspaceTopicRead = vi.fn(async (req: { topicKey: string; seq?: number }) => {
+      if (req.topicKey === "msg:a") {
+        return {
+          requestId: "r1",
+          snapshot: {
+            ...initialReadSnapshot,
+            topics: [
+              {
+                topicKey: "msg:a",
+                readUpToSeq: req.seq ?? 2,
+                readUpToTimestampMs: 0,
+                markedUnreadAtMs: null,
+                updatedAt: "2026-01-01T00:00:05.000Z",
+              },
+            ],
+            revision: 2,
+          },
+          error: null,
+        };
+      }
+      return { requestId: "r2", snapshot: null, error: "Temporary failure" };
+    });
+    const clearAgentAttention = vi.fn(async (id: string) => {
+      if (id === "sub-1") throw new Error("Network blip");
+    });
+
+    const result = await clearWorkspaceEntryReadSnapshot({
+      snapshot,
+      queryClient: localQueryClient,
+      getSessions: () => sessions,
+      getOnlineClient: () => ({ markWorkspaceTopicRead, clearAgentAttention }),
+    });
+
+    expect(result.clearedKeys).toEqual([JSON.stringify(["topic", main.id, "msg:a"])]);
+    expect(result.failedKeys.sort()).toEqual([
+      JSON.stringify(["agent", "sub-1"]),
+      JSON.stringify(["topic", main.id, "msg:b"]),
+    ]);
+    expect(result.skippedKeys).toEqual([JSON.stringify(["agent", "sub-2"])]);
+    // postEntrySibling (newer attentionTimestamp) was NOT cleared; errored agent was never touched;
+    // sub-1 used the guarded `{ workspaceId, attentionTimestamp }` contract.
+    expect(clearAgentAttention).toHaveBeenCalledExactlyOnceWith("sub-1", {
+      workspaceId: "ws-1",
+      attentionTimestamp: new Date(3000).toISOString(),
+    });
+    // Only msg:a's confirmed snapshot was applied; msg:b remains unread in cache.
+    const remaining = selectSidebarUnreadConclusions(sessions, { queryClient: localQueryClient });
+    expect(remaining.some((item) => item.topic?.topicKey === "msg:a")).toBe(false);
+    expect(remaining.some((item) => item.topic?.topicKey === "msg:b")).toBe(true);
+    expect(remaining.some((item) => item.agentId === "sub-1")).toBe(true);
+    expect(remaining.some((item) => item.agentId === "sub-2")).toBe(true);
+  });
+
+  it("handles legacy Main Control workspaces without workspace.topic using bounded clearAgentAttention instead of topic read RPCs", async () => {
+    const localQueryClient = new QueryClient();
+    const legacyMain = agent({
+      id: "legacy-main",
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+      attentionTimestamp: new Date("2026-01-01T00:00:10.000Z"),
+    });
+    const sessions: Record<string, SidebarAttentionSession> = {
+      host: {
+        ...session([legacyMain], [workspace({ id: "ws-1" })]), // No workspace.topic
+        serverInfo: {
+          features: { workspaceTopicReadState: true, teamConclusionAttention: true },
+        } as SidebarAttentionSession["serverInfo"],
+      },
+    };
+
+    // Legacy Main Control without `workspace.topic` must be visible in ordinary unread conclusions.
+    expect(selectSidebarUnreadConclusions(sessions, { queryClient: localQueryClient })).toEqual([
+      expect.objectContaining({
+        serverId: "host",
+        workspaceId: "ws-1",
+        agentId: "legacy-main",
+      }),
+    ]);
+
+    const snapshot = captureWorkspaceEntryReadSnapshot({
+      serverId: "host",
+      workspaceId: "ws-1",
+      sessions,
+      queryClient: localQueryClient,
+    });
+    expect(snapshot.workspaceHasTopic).toBe(false);
+    expect(snapshot.topicTargets).toEqual([]);
+    expect(snapshot.agentTargets).toEqual([
+      {
+        key: JSON.stringify(["agent", "legacy-main"]),
+        agentId: "legacy-main",
+        attentionTimestampMs: Date.parse("2026-01-01T00:00:10.000Z"),
+        attentionTimestampIso: "2026-01-01T00:00:10.000Z",
+        isMainControl: true,
+      },
+    ]);
+
+    const markWorkspaceTopicRead = vi.fn();
+    const clearAgentAttention = vi.fn(async () => {});
+    const result = await clearWorkspaceEntryReadSnapshot({
+      snapshot,
+      queryClient: localQueryClient,
+      getSessions: () => sessions,
+      getOnlineClient: () => ({ markWorkspaceTopicRead, clearAgentAttention }),
+    });
+
+    expect(markWorkspaceTopicRead).not.toHaveBeenCalled();
+    expect(clearAgentAttention).toHaveBeenCalledExactlyOnceWith("legacy-main", {
+      workspaceId: "ws-1",
+      attentionTimestamp: "2026-01-01T00:00:10.000Z",
+    });
+    expect(result.clearedKeys).toEqual([JSON.stringify(["agent", "legacy-main"])]);
+  });
+
+  it("clamps topic viewport auto-read strictly to the workspace-entry snapshot cap", () => {
+    const cap = {
+      active: true,
+      ready: true,
+      topicsByKey: new Map([
+        [
+          "msg:a",
+          {
+            epoch: "ep-1",
+            seq: 2,
+            timestampMs: 2000,
+            fallbackItemIds: ["r-a-old"],
+          },
+        ],
+      ]),
+    };
+
+    // Unready cap blocks viewport auto-read.
+    expect(
+      clampSeenTopicWatermark({
+        topicKey: "msg:a",
+        epoch: "ep-1",
+        seenWatermark: { seq: 2, timestampMs: 2000, fallbackItemIds: ["r-a-old"] },
+        cap: { ...cap, ready: false },
+      }),
+    ).toBeNull();
+
+    // Post-entry new topic is blocked.
+    expect(
+      clampSeenTopicWatermark({
+        topicKey: "msg:new-after-entry",
+        epoch: "ep-1",
+        seenWatermark: { seq: 5, timestampMs: 5000, fallbackItemIds: ["r-new"] },
+        cap,
+      }),
+    ).toBeNull();
+
+    // Post-entry new reply on existing topic is blocked when only post-entry reply is visible.
+    expect(
+      clampSeenTopicWatermark({
+        topicKey: "msg:a",
+        epoch: "ep-1",
+        seenWatermark: { seq: 4, timestampMs: 4000, fallbackItemIds: ["r-a-new"] },
+        cap,
+      }),
+    ).toBeNull();
+
+    // Mixed pre-entry + post-entry visible replies clamp down to pre-entry upper bound.
+    expect(
+      clampSeenTopicWatermark({
+        topicKey: "msg:a",
+        epoch: "ep-1",
+        seenWatermark: { seq: 4, timestampMs: 4000, fallbackItemIds: ["r-a-old", "r-a-new"] },
+        cap,
+      }),
+    ).toEqual({ seq: 2, timestampMs: 2000, fallbackItemIds: ["r-a-old"] });
+
+    // Once entry auto-read has settled (topicsByKey: null), explicitly seen conclusions pass through.
+    expect(
+      clampSeenTopicWatermark({
+        topicKey: "msg:new-after-entry",
+        epoch: "ep-1",
+        seenWatermark: { seq: 5, timestampMs: 5000, fallbackItemIds: ["r-new"] },
+        cap: { active: true, ready: true, topicsByKey: null },
+      }),
+    ).toEqual({ seq: 5, timestampMs: 5000, fallbackItemIds: ["r-new"] });
+  });
+
+  it("freezes the entry-instant upper bound across cold topic hydration so arrivals during loading stay unread", () => {
+    const localQueryClient = new QueryClient();
+    const main = agent({
+      id: "cold-main",
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    });
+    const readKey = workspaceTopicReadQueryKey("host", "ws-1", main.id);
+    const sessions: Record<string, SidebarAttentionSession> = {
+      host: {
+        ...session(
+          [main],
+          [
+            workspace({
+              id: "ws-1",
+              topic: { mainAgentId: main.id } as WorkspaceDescriptor["topic"],
+            }),
+          ],
+        ),
+        serverInfo: {
+          features: { workspaceTopicReadState: true, teamConclusionAttention: true },
+        } as SidebarAttentionSession["serverInfo"],
+        agentStreamTail: new Map<string, StreamItem[]>([
+          [
+            main.id,
+            [
+              {
+                kind: "user_message",
+                id: "p-a",
+                messageId: "a",
+                text: "Topic A",
+                timestamp: new Date(1000),
+                timelineCursor: { epoch: "ep-1", seq: 1 },
+              },
+              {
+                kind: "assistant_message",
+                id: "r-old",
+                text: "Old conclusion",
+                timestamp: new Date(2000),
+                timelineCursor: { epoch: "ep-1", seq: 2 },
+              },
+            ],
+          ],
+        ]),
+      },
+    };
+
+    // 1. Entry while topic read state is still cold: freezes seq <= 2 upper bound.
+    const entrySnapshot = captureWorkspaceEntryReadSnapshot({
+      serverId: "host",
+      workspaceId: "ws-1",
+      sessions,
+      queryClient: localQueryClient,
+    });
+    expect(entrySnapshot.topicReadSnapshotLoaded).toBe(false);
+    expect(entrySnapshot.entryUpperBound?.timelineKnown).toBe(true);
+    expect(entrySnapshot.entryUpperBound?.timelineMaxSeqByEpoch.get("ep-1")).toBe(2);
+
+    // 2. While waiting for read state, a NEW conclusion (seq 3) arrives in the SAME topic!
+    sessions.host!.agentStreamTail = new Map<string, StreamItem[]>([
+      [
+        main.id,
+        [
+          ...(sessions.host!.agentStreamTail?.get(main.id) ?? []),
+          {
+            kind: "assistant_message",
+            id: "r-new",
+            text: "New conclusion during loading",
+            timestamp: new Date(3000),
+            timelineCursor: { epoch: "ep-1", seq: 3 },
+          },
+        ],
+      ],
+    ]);
+    localQueryClient.setQueryData(readKey, {
+      workspaceId: "ws-1",
+      mainAgentId: main.id,
+      watermarkEpoch: "ep-1",
+      watermarkSeq: 1,
+      watermarkTimestampMs: 1000,
+      topics: [],
+      revision: 1,
+    });
+
+    // 3. Hydrating only clears up to entry seq 2, leaving seq 3 unread.
+    const hydrated = hydrateWorkspaceEntryReadSnapshot(entrySnapshot, {
+      sessions,
+      queryClient: localQueryClient,
+    });
+    expect(hydrated.topicReadSnapshotLoaded).toBe(true);
+    expect(hydrated.topicTargets).toEqual([
+      expect.objectContaining({ topicKey: "msg:a", epoch: "ep-1", seq: 2 }),
+    ]);
+
+    // 4. Cold timeline (unknown upper bound at entry) keeps newly fetched replies unread.
+    const coldSessions: Record<string, SidebarAttentionSession> = {
+      host: {
+        ...sessions.host!,
+        agentStreamTail: new Map(),
+      },
+    };
+    const unknownEntry = captureWorkspaceEntryReadSnapshot({
+      serverId: "host",
+      workspaceId: "ws-1",
+      sessions: coldSessions,
+      queryClient: new QueryClient(),
+      isAgentDataReady: false,
+    });
+    expect(unknownEntry.entryUpperBound?.timelineKnown).toBe(false);
+    coldSessions.host!.agentStreamTail = sessions.host!.agentStreamTail;
+    const unknownHydrated = hydrateWorkspaceEntryReadSnapshot(unknownEntry, {
+      sessions: coldSessions,
+      queryClient: localQueryClient,
+    });
+    expect(unknownHydrated.topicTargets).toEqual([]);
+  });
+
+  it("skips automatic entry agent clearing without unconditional fallback when teamConclusionAttention is unsupported or attentionTimestamp is missing", async () => {
+    const localQueryClient = new QueryClient();
+    const withRealTs = agent({
+      id: "ordinary-1",
+      attentionTimestamp: new Date("2026-01-01T00:00:10.000Z"),
+    });
+    const withoutRealTs = agent({
+      id: "ordinary-no-iso",
+      attentionTimestamp: undefined,
+      updatedAt: new Date("2026-01-01T00:00:12.000Z"),
+    });
+
+    const oldHostSessions: Record<string, SidebarAttentionSession> = {
+      "old-host": {
+        ...session([withRealTs], [workspace({ id: "ws-1" })]),
+        serverInfo: {
+          features: { teamConclusionAttention: false },
+        } as SidebarAttentionSession["serverInfo"],
+      },
+      "new-host": {
+        ...session([withoutRealTs], [workspace({ id: "ws-1" })]),
+        serverInfo: {
+          features: { teamConclusionAttention: true },
+        } as SidebarAttentionSession["serverInfo"],
+      },
+    };
+
+    const clearAgentAttention = vi.fn(async () => {});
+    const markWorkspaceTopicRead = vi.fn();
+
+    const oldSnap = captureWorkspaceEntryReadSnapshot({
+      serverId: "old-host",
+      workspaceId: "ws-1",
+      sessions: oldHostSessions,
+      queryClient: localQueryClient,
+    });
+    const oldResult = await clearWorkspaceEntryReadSnapshot({
+      snapshot: oldSnap,
+      queryClient: localQueryClient,
+      getSessions: () => oldHostSessions,
+      getOnlineClient: () => ({ markWorkspaceTopicRead, clearAgentAttention }),
+    });
+    expect(clearAgentAttention).not.toHaveBeenCalled();
+    expect(oldResult.clearedKeys).toEqual([]);
+    expect(oldResult.skippedKeys).toEqual([JSON.stringify(["agent", "ordinary-1"])]);
+
+    const noIsoSnap = captureWorkspaceEntryReadSnapshot({
+      serverId: "new-host",
+      workspaceId: "ws-1",
+      sessions: oldHostSessions,
+      queryClient: localQueryClient,
+    });
+    expect(noIsoSnap.agentTargets[0]?.attentionTimestampIso).toBeNull();
+    const noIsoResult = await clearWorkspaceEntryReadSnapshot({
+      snapshot: noIsoSnap,
+      queryClient: localQueryClient,
+      getSessions: () => oldHostSessions,
+      getOnlineClient: () => ({ markWorkspaceTopicRead, clearAgentAttention }),
+    });
+    expect(clearAgentAttention).not.toHaveBeenCalled();
+    expect(noIsoResult.clearedKeys).toEqual([]);
+    expect(noIsoResult.skippedKeys).toEqual([JSON.stringify(["agent", "ordinary-no-iso"])]);
   });
 });

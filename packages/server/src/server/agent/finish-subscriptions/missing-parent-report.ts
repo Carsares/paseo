@@ -21,6 +21,8 @@ export type ExplicitParentDispatchTerminal = "ended" | "canceled" | "closed";
 export interface MissingParentReportObservation {
   active(childAgentId: string): readonly ExplicitParentDispatch[];
   parentAwaitingPermission(callerAgentId: string): boolean;
+  isCoordinating?(childAgentId: string, callerAgentId: string): boolean;
+  subscribeAgentState?(notify: () => void): () => void;
   subscribe(
     terminal: (dispatch: ExplicitParentDispatch, reason: ExplicitParentDispatchTerminal) => void,
   ): () => void;
@@ -28,6 +30,8 @@ export interface MissingParentReportObservation {
 
 interface PendingReminder {
   dispatch: ExplicitParentDispatch;
+  reason: ExplicitParentDispatchTerminal;
+  waitingForDescendants?: boolean;
   timer?: ReturnType<typeof setTimeout>;
   stop?: ReturnType<NonNullable<AgentMessageDelivery["captureStopSince"]>>;
   source?: AgentPromptSource;
@@ -45,6 +49,7 @@ export function createMissingParentReports(input: {
   const reported = new WeakSet<ExplicitParentDispatch>();
   const terminal = new WeakSet<ExplicitParentDispatch>();
   let unsubscribe: (() => void) | undefined;
+  let unsubscribeState: (() => void) | undefined;
   let closed = false;
 
   function clear(key: string, entry: PendingReminder, withdraw = false) {
@@ -88,6 +93,7 @@ export function createMissingParentReports(input: {
       closed: "was closed during its turn",
     }[reason];
     const mayWake = () =>
+      !isCoordinating(entry) &&
       !stop?.isHeld() &&
       !input.observation.parentAwaitingPermission(callerAgentId) &&
       (wake?.mayWake() ?? true);
@@ -110,22 +116,30 @@ export function createMissingParentReports(input: {
       },
     });
     entry.source = source;
+    entry.waitingForDescendants = isCoordinating(entry);
     return receipt;
   }
 
-  function observe(dispatch: ExplicitParentDispatch, reason: ExplicitParentDispatchTerminal) {
-    if (closed || terminal.has(dispatch) || reported.has(dispatch)) return;
-    const { childAgentId, callerAgentId, messageId, turnId, runToken } = dispatch;
-    const key = JSON.stringify([childAgentId, callerAgentId, messageId, runToken]);
-    if (pending.has(key)) return;
-    terminal.add(dispatch);
-    const entry: PendingReminder = {
-      dispatch,
-      stop: input.messages().captureStopSince?.(callerAgentId),
-    };
+  function isCoordinating({ dispatch, reason }: PendingReminder) {
+    return (
+      reason === "ended" &&
+      input.observation.isCoordinating?.(dispatch.childAgentId, dispatch.callerAgentId) === true
+    );
+  }
+
+  function schedule(key: string, entry: PendingReminder) {
+    const { dispatch, reason } = entry;
+    const { childAgentId, callerAgentId, messageId, turnId } = dispatch;
+    entry.waitingForDescendants = isCoordinating(entry);
+    if (entry.waitingForDescendants) return;
     entry.timer = setTimeout(() => {
       void input
         .serialize(async () => {
+          if (pending.get(key) !== entry) return;
+          if (isCoordinating(entry)) {
+            entry.waitingForDescendants = true;
+            return;
+          }
           const receipt = await enqueueReminder(entry, reason);
           if (!receipt) return clear(key, entry);
           const settled = () => clear(key, entry);
@@ -140,16 +154,45 @@ export function createMissingParentReports(input: {
         });
     }, input.graceMs);
     entry.timer.unref();
+  }
+
+  function observe(dispatch: ExplicitParentDispatch, reason: ExplicitParentDispatchTerminal) {
+    if (closed || terminal.has(dispatch) || reported.has(dispatch)) return;
+    const { childAgentId, callerAgentId, messageId, runToken } = dispatch;
+    const key = JSON.stringify([childAgentId, callerAgentId, messageId, runToken]);
+    if (pending.has(key)) return;
+    terminal.add(dispatch);
+    const entry: PendingReminder = {
+      dispatch,
+      reason,
+      stop: input.messages().captureStopSince?.(callerAgentId),
+    };
     pending.set(key, entry);
+    schedule(key, entry);
   }
 
   return {
     start() {
-      if (!closed && !unsubscribe) unsubscribe = input.observation.subscribe(observe);
+      if (closed || unsubscribe) return;
+      unsubscribe = input.observation.subscribe(observe);
+      unsubscribeState = input.observation.subscribeAgentState?.(() => {
+        for (const [key, entry] of pending) {
+          const coordinating = isCoordinating(entry);
+          if (entry.source) {
+            const wasCoordinating = entry.waitingForDescendants;
+            entry.waitingForDescendants = coordinating;
+            if (wasCoordinating && !coordinating)
+              input.messages().refreshRecipientWakeup?.(entry.dispatch.callerAgentId);
+          } else if (entry.waitingForDescendants && !coordinating) {
+            schedule(key, entry);
+          }
+        }
+      });
     },
     close() {
       closed = true;
       unsubscribe?.();
+      unsubscribeState?.();
       for (const [key, entry] of pending) clear(key, entry, true);
     },
     /** Bind when the report enters the service, before waiting for the durable write. */

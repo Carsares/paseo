@@ -2012,6 +2012,107 @@ test(
   TEST_TIMEOUT,
 );
 
+test("conditionally clears only the observed finished attention of an ordinary session", async (context) => {
+  const daemon = await startDaemon(context);
+  const { socket, info } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION);
+  expect(info.features?.teamConclusionAttention).toBe(true);
+  const { workspace } = await createWorkspace(socket, directoryWorkspace(daemon, {}));
+  const other = await createWorkspace(
+    socket,
+    directoryWorkspace(daemon, {
+      title: "Different attention scope",
+    }),
+  );
+  expect(workspace.topic).toBeUndefined();
+  const workspaceId = workspace.id;
+  const manager = daemon.daemon.agentManager;
+  const storage = daemon.daemon.agentStorage;
+  const { id: agentId } = await manager.createAgent(
+    {
+      provider: "codex",
+      cwd: daemon.staticDir,
+      modeId: "always-ask",
+    },
+    undefined,
+    { workspaceId },
+  );
+  const clear = (teamConclusion?: { workspaceId: string; attentionTimestamp: string }) =>
+    request(
+      socket,
+      { type: "clear_agent_attention", agentId, teamConclusion },
+      "clear_agent_attention_response",
+    );
+  const readAttention = () => manager.getAgent(agentId)?.attention;
+  const timestamp = () => {
+    const attention = readAttention();
+    if (!attention?.requiresAttention) throw new Error("Expected unread attention");
+    return attention.attentionTimestamp.toISOString();
+  };
+  const awaited = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  context.onTestFinished(() => release.resolve());
+  const handle = manager.clearVisibleFinishedSessionAttention.bind(manager);
+  const intercept = vi
+    .spyOn(manager, "clearVisibleFinishedSessionAttention")
+    .mockImplementationOnce(async (...args) => {
+      awaited.resolve();
+      await release.promise;
+      return handle(...args);
+    });
+  context.onTestFinished(() => intercept.mockRestore());
+  await manager.markAgentUnread(agentId);
+  const firstTimestamp = timestamp();
+  const delayed = clear({ workspaceId, attentionTimestamp: firstTimestamp });
+  await awaited.promise;
+  try {
+    for await (const _ of manager.streamAgent(agentId, "A newer completion")) {
+      // Wait for the next completion to replace the observed timestamp.
+    }
+  } finally {
+    release.resolve();
+  }
+  await delayed;
+  const freshTimestamp = timestamp();
+  expect(freshTimestamp).not.toBe(firstTimestamp);
+  await clear({ workspaceId: other.workspace.id, attentionTimestamp: freshTimestamp });
+  expect(timestamp()).toBe(freshTimestamp);
+  await clear({ workspaceId, attentionTimestamp: freshTimestamp });
+  expect(readAttention()).toEqual({ requiresAttention: false });
+
+  const run = (async () => {
+    for await (const _ of manager.streamAgent(
+      agentId,
+      'Create a file named "attention-permission.txt" with the content "permission"',
+    )) {
+      // Drain provider events after cancellation.
+    }
+  })();
+  try {
+    await expect.poll(() => manager.hasPendingPermissions(agentId)).toBe(true);
+    const pending = manager.getPendingPermissions(agentId);
+    const attentionBeforeClear = readAttention();
+    await clear({ workspaceId, attentionTimestamp: freshTimestamp });
+    expect(readAttention()).toEqual(attentionBeforeClear);
+    expect(manager.getPendingPermissions(agentId)).toEqual(pending);
+    expect(manager.hasInFlightRun(agentId)).toBe(true);
+  } finally {
+    await manager.cancelAgentRun(agentId);
+    await run;
+  }
+  // Old explicit clears and conditionally clearing a persisted session both avoid opening a provider.
+  await clear();
+  await manager.closeAgent(agentId);
+  await manager.markAgentUnread(agentId);
+  const stored = await storage.get(agentId);
+  expect(stored?.attentionReason).toBe("finished");
+  if (!stored?.attentionTimestamp) throw new Error("Expected a persisted unread timestamp");
+  await clear({ workspaceId, attentionTimestamp: firstTimestamp });
+  expect((await storage.get(agentId))?.attentionTimestamp).toBe(stored.attentionTimestamp);
+  await clear({ workspaceId, attentionTimestamp: stored.attentionTimestamp });
+  expect((await storage.get(agentId))?.requiresAttention).toBe(false);
+  expect(manager.getAgent(agentId)).toBeNull();
+});
+
 async function failTopicReads(daemon: TestPaseoDaemon, workspaceId: string, context: TestContext) {
   const file = join(await fs.realpath(daemon.paseoHome), "topic-threads", `${workspaceId}.json`);
   const error = Object.assign(new Error("Topic file could not be read"), { code: "EIO" });
@@ -2537,25 +2638,49 @@ test.for([
     wakes: 1,
   },
   { tool: "legacy dispatch", intent: undefined, task: false, topic: true, replay: false, wakes: 1 },
+  {
+    tool: "send_agent_prompt",
+    intent: undefined,
+    task: false,
+    topic: true,
+    replay: true,
+    wakes: 1,
+    blocked: true,
+  },
+  {
+    tool: "send_agent_prompt",
+    intent: undefined,
+    task: false,
+    topic: false,
+    replay: false,
+    wakes: 1,
+    blocked: true,
+  },
 ] as const)(
-  "delivers an actual Main Control completion according to its dispatch ($tool, $intent, task $task, topic $topic)",
-  async ({ tool, intent, task, topic, replay, wakes }, context) => {
+  "delivers an actual Main Control report according to its dispatch ($tool, $intent, task $task, topic $topic, blocked $blocked)",
+  async (scenario, context) => {
+    const { tool, intent, task, topic, replay, wakes } = scenario;
+    const status = "blocked" in scenario ? "blocked" : "completed";
     const requestText = "Please have a specialist verify this result";
     const delegatedText = "Verify the exact result";
     const summary = "The specialist verified the result.";
     const mainReady = Promise.withResolvers<void>();
     const childReady = Promise.withResolvers<void>();
     const nextChildReady = Promise.withResolvers<void>();
+    const descendantReady = Promise.withResolvers<void>();
     const releaseMain = Promise.withResolvers<void>();
     const releaseChild = Promise.withResolvers<void>();
     const releaseNextChild = Promise.withResolvers<void>();
+    const releaseDescendant = Promise.withResolvers<void>();
     const nextAssignment = "Check one more result";
+    const descendantPrompt = "Gather evidence for the follow-up";
     const wake = vi.fn();
     const missingReport = vi.fn();
     context.onTestFinished(() => {
       releaseMain.resolve();
       releaseChild.resolve();
       releaseNextChild.resolve();
+      releaseDescendant.resolve();
     });
     const agentClients = () =>
       createTestAgentClients({
@@ -2572,6 +2697,10 @@ test.for([
           if (text.includes(nextAssignment)) {
             nextChildReady.resolve();
             await releaseNextChild.promise;
+          }
+          if (text.includes(descendantPrompt)) {
+            descendantReady.resolve();
+            await releaseDescendant.promise;
           }
         },
         onStartTurn: (prompt) => {
@@ -2680,7 +2809,7 @@ test.for([
       : undefined;
     const report = await childTools.callTool({
       name: "report_to_parent",
-      arguments: { status: "completed", summary },
+      arguments: { status, summary },
     });
     expect(report.structuredContent).toMatchObject({ deliveryStatus: "queued" });
     const reportId = report.structuredContent?.messageId;
@@ -2691,12 +2820,33 @@ test.for([
     const saved = replay ? await readReport() : undefined;
     const sourceMessageId = JSON.stringify([serverId, childId, reportId]);
     const thread = new TopicThreadStore(daemon.paseoHome);
-    if (topicReport) {
+    const latestReport = () =>
+      manager.listAgents({ includeParentReports: true }).find(({ id }) => id === childId)
+        ?.latestParentReport;
+    await expect.poll(() => latestReport()?.deliveryStatus).toBe("queued");
+    if (!topic && status === "blocked") {
+      const sessions = await mainTools.callTool({ name: "summarize_workspace_agents" });
+      expect(sessions.structuredContent).toMatchObject({
+        summaryText: expect.stringContaining("- Latest parent report: blocked (queued)"),
+      });
+      const situation = await mainTools.callTool({ name: "get_workspace_situation" });
+      expect(situation.structuredContent).toMatchObject({
+        topics: [{ topicKey: `msg:${rootMessageId}` }],
+        activeAgents: [{ agentId: childId, latestParentReport: { deliveryStatus: "queued" } }],
+      });
+    }
+    const pendingCopy = await topicReport;
+    const failedConfirmation = Promise.withResolvers<void>();
+    const retryConfirmation = replay && status === "completed";
+    if (pendingCopy) {
       expect(saved?.report).toMatchObject({ id: reportId });
-      expect(await topicReport).toMatchObject({
+      expect(pendingCopy).toMatchObject({
         sourceMessageId,
         reportCorrelationId: sourceMessageId,
+        reportStatus: status,
+        status: "queued",
       });
+      expect(wake).not.toHaveBeenCalled();
       const stop = await request(
         socket,
         {
@@ -2718,6 +2868,27 @@ test.for([
       );
       expect(checkpoint.payload.status).toBe("idle");
       expect(wake).not.toHaveBeenCalled();
+      const { payload: listed } = await request(
+        socket,
+        { type: "workspace.topic.list_entries.request", ...scope },
+        "workspace.topic.list_entries.response",
+      );
+      expect(listed.error).toBeNull();
+      expect(listed.entries).toContainEqual(
+        expect.objectContaining({
+          entryId: pendingCopy.entryId,
+          reportStatus: status,
+          status: "queued",
+        }),
+      );
+      if (retryConfirmation) {
+        const confirm = vi.spyOn(TopicThreadStore.prototype, "confirmParentReportDelivery");
+        context.onTestFinished(() => confirm.mockRestore());
+        confirm.mockImplementationOnce(async () => {
+          failedConfirmation.resolve();
+          throw new Error("Topic copy confirmation was interrupted");
+        });
+      }
       const resumed = await request(
         socket,
         {
@@ -2732,6 +2903,14 @@ test.for([
     }
     releaseChild.resolve();
     releaseMain.resolve();
+    if (retryConfirmation) {
+      await failedConfirmation.promise;
+      const receipts = new MessageReceipts(join(daemon.paseoHome, "parent-report-receipts"));
+      await expect(receipts.outcome(mainAgentId, sourceMessageId)).resolves.toBe("accepted");
+      expect(await thread.list(scope)).toContainEqual(
+        expect.objectContaining({ entryId: pendingCopy?.entryId, status: "queued" }),
+      );
+    }
     const checkDelivery = async () => {
       expect(await readReport()).toBeUndefined();
       expect(wake).toHaveBeenCalledTimes(wakes);
@@ -2745,8 +2924,10 @@ test.for([
                 sourceMessageId,
                 reportCorrelationId: sourceMessageId,
                 topicKey: taskId ? `task:${taskId}` : `msg:${rootMessageId}`,
-                reportStatus: "completed",
+                reportStatus: status,
+                status: "completed",
                 text: summary,
+                ...(pendingCopy ? { entryId: pendingCopy.entryId, seq: pendingCopy.seq } : {}),
               }),
             ]
           : [],
@@ -2767,7 +2948,13 @@ test.for([
       if (message?.type !== "tool_call") throw new Error("Missing timeline report");
       expect(message.agentMessage?.reportCorrelationId).toBe(topic ? sourceMessageId : undefined);
     });
-    if (!topic) {
+    expect(latestReport()).toMatchObject({
+      reportId: sourceMessageId,
+      reportStatus: status,
+      deliveryStatus: "delivered",
+    });
+    const checkLegacyDescendant = async () => {
+      if (topic || status !== "completed") return;
       const unreported = await mainTools.callTool({
         name: "send_agent_prompt",
         arguments: { agentId: childId, prompt: nextAssignment, notifyOnFinish: false },
@@ -2783,7 +2970,33 @@ test.for([
       expect(late.isError).toBe(true);
       expect(JSON.stringify(late.content)).toContain("Pass the exact dispatch receipt");
       expect(await savedReports().list()).toEqual([]);
+      const descendant = await manager.createAgent(config, undefined, {
+        workspaceId: scope.workspaceId,
+        labels: { [PARENT_AGENT_ID_LABEL]: childId },
+      });
+      const descendantRun = (async () => {
+        for await (const _ of manager.streamAgent(descendant.id, descendantPrompt)) {
+          // Let the descendant finish independently of the first-level child.
+        }
+      })();
       releaseNextChild.resolve();
+      try {
+        await descendantReady.promise;
+        await expect.poll(() => manager.hasInFlightRun(childId)).toBe(false);
+        const sessions = await mainTools.callTool({ name: "summarize_workspace_agents" });
+        expect(sessions.structuredContent).toMatchObject({
+          summaryText: expect.stringContaining("- Status: coordinating (idle turn)"),
+        });
+        const situation = await mainTools.callTool({ name: "get_workspace_situation" });
+        expect(situation.structuredContent).toMatchObject({
+          activeAgents: [{ agentId: descendant.id, lifecycle: "running" }],
+          inactiveAgents: [{ agentId: childId, lifecycle: "idle", status: "coordinating" }],
+        });
+        expect(missingReport).not.toHaveBeenCalled();
+      } finally {
+        releaseDescendant.resolve();
+        await descendantRun;
+      }
       // The later unreported assignment exercises the same reminder queue.
       await vi.waitFor(
         () =>
@@ -2795,7 +3008,8 @@ test.for([
         { timeout: 9000 },
       );
       expect(wake).toHaveBeenCalledTimes(wakes);
-    }
+    };
+    await checkLegacyDescendant();
     if (saved) {
       const firstHome = daemon.paseoHome;
       await childTools.close();

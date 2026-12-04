@@ -38,6 +38,7 @@ import {
 import type { WorkspaceBlocker } from "@/workspace-blockers/model";
 import {
   createRuntimeHostBlockerAvailability,
+  selectSidebarActionableWorkspaceKeys,
   usePublishSidebarUnreadWorkspaces,
   useSidebarActionableWorkspacesStore,
   useSidebarUnreadConclusions,
@@ -92,6 +93,7 @@ function finishedAgent(id: string, minute: number): Agent {
   return {
     id,
     status: "idle",
+    turn: TURN_LIVENESS_IDLE,
     title: `Conversation ${id}`,
     workspaceId: "ws-1",
     parentAgentId: null,
@@ -175,11 +177,25 @@ function enableTopicRead({ serverId, agent }: ReturnType<typeof topicMain>, with
   act(() => {
     const { sessions } = useSessionStore.getState();
     const session = sessions[serverId];
+    const nextWorkspaces = new Map(session.workspaces);
+    const existingWs = nextWorkspaces.get("ws-1");
+    if (existingWs) {
+      nextWorkspaces.set("ws-1", {
+        ...existingWs,
+        topic: {
+          revision: 1,
+          summary: null,
+          hideFromModel: false,
+          mainAgentId: agent.id,
+        },
+      });
+    }
     useSessionStore.setState({
       sessions: {
         ...sessions,
         [serverId]: {
           ...session,
+          workspaces: nextWorkspaces,
           serverInfo: {
             features: { workspaceTopicReadState: true },
           } as typeof session.serverInfo,
@@ -446,48 +462,55 @@ describe("sidebar actionable workspaces and dock badge sync", () => {
     await renderWorkspaceList({ groupMode: "project" });
     // Retired far-left unread conclusions section must not render even when an unread conclusion exists.
     expect(within(container).queryByTestId("sidebar-unread-conclusions-section")).toBeNull();
-    // Project blocked row + independent unread ws-1 = 2; unselected 21st pinned row is hidden.
+    // Standalone permission blocker keeps its orange warning visible without inflating ordinary Dock count;
+    // confirmed unread ws-1 renders its unread indicator -> Dock count 1.
+    expect(
+      within(container).getByTestId(`sidebar-workspace-unread-indicator-${serverId}:ws-1`),
+    ).toBeTruthy();
     expect(selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline)).toBe(
-      2,
+      1,
     );
-    // Offline host drops cached decision blocker, leaving only confirmed unread ws-1 -> 1.
     expect(
       selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOffline),
     ).toBe(1);
 
-    // Collapsing the project hides proj-blocked while independent unread ws-1 still counts -> 1.
+    // Collapsing the project shows the same-metric unread count (1) on the project row and keeps Dock = 1.
     await renderWorkspaceList({
       groupMode: "project",
       collapsedProjectKeys: new Set([projectViewKey]),
     });
+    expect(
+      within(container).getByTestId(`sidebar-project-unread-count-${projectViewKey}`).textContent,
+    ).toBe("1");
     expect(selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline)).toBe(
       1,
     );
 
-    // Expanding pinned section via real Show more button exposes 21st pinned failed row -> 2.
+    // Expanding pinned section reveals 21st pinned failed-only row -> standalone failure stays excluded from Dock (still 1).
     await act(async () => page.getByTestId("sidebar-pinned-show-more").click());
     expect(selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline)).toBe(
-      2,
+      1,
     );
 
-    // Collapsing pinned section via real section header hides 21st pinned failed row again -> 1 (unread only).
+    // Collapsing pinned section via real section header keeps project unread count = 1.
     await act(async () => page.getByTestId("sidebar-pinned-section-header").click());
     expect(useSidebarCollapsedSectionsStore.getState().collapsedPinned).toBe(true);
     expect(selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline)).toBe(
       1,
     );
 
-    // Switch to status mode: needs_input group visible (2), collapsing it hides proj-blocked (1).
+    // Switch to status mode: ws-1 is not in statusGroups (only needs_input proj-blocked is rendered),
+    // so ordinary Dock count drops to undefined (no phantom unread without a visible sidebar row).
     await renderWorkspaceList({ groupMode: "status" });
-    expect(selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline)).toBe(
-      2,
-    );
+    expect(
+      selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline),
+    ).toBeUndefined();
     await act(async () => {
       useSidebarCollapsedSectionsStore.getState().toggleWorkspaceGroupCollapsed("needs_input");
     });
-    expect(selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline)).toBe(
-      1,
-    );
+    expect(
+      selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline),
+    ).toBeUndefined();
 
     // Unmounting clears all published sources cleanly.
     await act(async () => {
@@ -568,7 +591,11 @@ describe("sidebar actionable workspaces and dock badge sync", () => {
     const getHostsSpy = vi.spyOn(hostStore, "getHosts").mockReturnValue([hostProfile]);
     const demandSpy = vi.spyOn(hostStore, "acquireDirectoryDemand").mockReturnValue(() => {});
     try {
-      // Seed single-workspace cached restore BEFORE directory snapshot is ready.
+      // Seed single-workspace cached restore BEFORE directory snapshot is ready (including an unread agent).
+      const unreadCachedAgent = {
+        ...finishedAgent("cached-unread-agent", 5),
+        workspaceId: failedWorkspace.id,
+      };
       await act(async () => {
         useSessionStore.getState().initializeSession(serverId, null);
         const session = useSessionStore.getState().sessions[serverId]!;
@@ -581,6 +608,7 @@ describe("sidebar actionable workspaces and dock badge sync", () => {
               hasWorkspaceDirectorySnapshot: false,
               projects: new Map([[project.projectId, project]]),
               workspaces: new Map([[failedWorkspace.id, failedWorkspace]]),
+              agents: new Map([[unreadCachedAgent.id, unreadCachedAgent]]),
             },
           },
         });
@@ -753,7 +781,7 @@ describe("sidebar actionable workspaces and dock badge sync", () => {
 
     await renderWithActivity(true);
     expect(selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline)).toBe(
-      2,
+      1,
     );
 
     await renderWithActivity(false);
@@ -763,7 +791,7 @@ describe("sidebar actionable workspaces and dock badge sync", () => {
 
     await renderWithActivity(true);
     expect(selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline)).toBe(
-      2,
+      1,
     );
   });
 
@@ -807,30 +835,34 @@ describe("sidebar actionable workspaces and dock badge sync", () => {
       ]);
 
       expect(
-        selectMacDockBadgeCount(
+        selectSidebarActionableWorkspaceKeys(
           useSidebarActionableWorkspacesStore.getState(),
           createRuntimeHostBlockerAvailability(),
-        ),
+        ).size,
       ).toBe(1);
+      // Standalone permission without an ordinary unread conclusion does not count in Dock.
+      expect(
+        selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState()),
+      ).toBeUndefined();
 
       // Reconnect online bumps connectionEpoch -> permission blocker is held until directory confirms epoch 2.
       epoch = 2;
       expect(
-        selectMacDockBadgeCount(
+        selectSidebarActionableWorkspaceKeys(
           useSidebarActionableWorkspacesStore.getState(),
           createRuntimeHostBlockerAvailability(),
-        ),
-      ).toBeUndefined();
+        ).size,
+      ).toBe(0);
 
       // Directory refresh confirms epoch 2 -> permission blocker restores cleanly.
       useSessionStore
         .getState()
         .setAgentDirectoryConfirmedSource(serverId, { clientGeneration: 3, connectionEpoch: 2 });
       expect(
-        selectMacDockBadgeCount(
+        selectSidebarActionableWorkspaceKeys(
           useSidebarActionableWorkspacesStore.getState(),
           createRuntimeHostBlockerAvailability(),
-        ),
+        ).size,
       ).toBe(1);
     } finally {
       getSnapshotSpy.mockRestore();
@@ -999,17 +1031,20 @@ describe("sidebar actionable workspaces and dock badge sync", () => {
       const queryRowNeedsInputBadge = () =>
         within(container).queryByRole("status", { name: "Needs input" });
 
-      // 1. Online epoch 1, BEFORE directory confirmation: row, status group, and Dock all hide stale permission.
+      // 1. Online epoch 1, BEFORE directory confirmation: row, status group, and actionable set hide stale permission.
       expect(queryRowNeedsInputBadge()).toBeNull();
       expect(latestStatusGroupKeys).not.toContain("needs_input");
-      expect(
-        selectMacDockBadgeWorkspaceKeys(
+      expect([
+        ...selectSidebarActionableWorkspaceKeys(
           useSidebarActionableWorkspacesStore.getState(),
           createRuntimeHostBlockerAvailability(),
         ),
+      ]).toEqual([]);
+      expect(
+        selectMacDockBadgeWorkspaceKeys(useSidebarActionableWorkspacesStore.getState()),
       ).toEqual([]);
 
-      // 2. Directory confirms (generation 1, epoch 1): row, status group, and Dock all activate together.
+      // 2. Directory confirms (generation 1, epoch 1): row and status group activate while Dock ordinary unread stays empty.
       await act(async () => {
         useSessionStore
           .getState()
@@ -1017,28 +1052,31 @@ describe("sidebar actionable workspaces and dock badge sync", () => {
       });
       expect(queryRowNeedsInputBadge()).toBeTruthy();
       expect(latestStatusGroupKeys).toContain("needs_input");
-      expect(
-        selectMacDockBadgeWorkspaceKeys(
+      expect([
+        ...selectSidebarActionableWorkspaceKeys(
           useSidebarActionableWorkspacesStore.getState(),
           createRuntimeHostBlockerAvailability(),
         ),
-      ).toEqual([expectedKey]);
+      ]).toEqual([expectedKey]);
+      expect(
+        selectMacDockBadgeWorkspaceKeys(useSidebarActionableWorkspacesStore.getState()),
+      ).toEqual([]);
 
-      // 3. Same-client reconnect bumps epoch to 2: row, status group, and Dock all immediately drop cached permission.
+      // 3. Same-client reconnect bumps epoch to 2: row and status group drop cached permission.
       await act(async () => {
         runtimeState = { ...runtimeState, connectionEpoch: 2 };
         emitRuntime();
       });
       expect(queryRowNeedsInputBadge()).toBeNull();
       expect(latestStatusGroupKeys).not.toContain("needs_input");
-      expect(
-        selectMacDockBadgeWorkspaceKeys(
+      expect([
+        ...selectSidebarActionableWorkspaceKeys(
           useSidebarActionableWorkspacesStore.getState(),
           createRuntimeHostBlockerAvailability(),
         ),
-      ).toEqual([]);
+      ]).toEqual([]);
 
-      // 4. Directory reconfirms epoch 2: row, status group, and Dock all immediately restore together.
+      // 4. Directory reconfirms epoch 2: row and status group restore cleanly.
       await act(async () => {
         useSessionStore
           .getState()
@@ -1046,12 +1084,12 @@ describe("sidebar actionable workspaces and dock badge sync", () => {
       });
       expect(queryRowNeedsInputBadge()).toBeTruthy();
       expect(latestStatusGroupKeys).toContain("needs_input");
-      expect(
-        selectMacDockBadgeWorkspaceKeys(
+      expect([
+        ...selectSidebarActionableWorkspaceKeys(
           useSidebarActionableWorkspacesStore.getState(),
           createRuntimeHostBlockerAvailability(),
         ),
-      ).toEqual([expectedKey]);
+      ]).toEqual([expectedKey]);
 
       // 5. Switch to project mode while confirmed -> WorkspaceStatusIndicator shows needs_input; going offline clears it too.
       await act(async () => {
@@ -1059,19 +1097,19 @@ describe("sidebar actionable workspaces and dock badge sync", () => {
       });
       expect(within(container).getByTestId("workspace-status-indicator-needs_input")).toBeTruthy();
 
-      // 6. Host goes offline: project-mode row, status groups, and Dock all immediately clear together.
+      // 6. Host goes offline: project-mode row and status groups immediately clear together.
       await act(async () => {
         runtimeState = { ...runtimeState, connectionStatus: "offline", client: null };
         emitRuntime();
       });
       expect(within(container).queryByTestId("workspace-status-indicator-needs_input")).toBeNull();
       expect(latestStatusGroupKeys).not.toContain("needs_input");
-      expect(
-        selectMacDockBadgeWorkspaceKeys(
+      expect([
+        ...selectSidebarActionableWorkspaceKeys(
           useSidebarActionableWorkspacesStore.getState(),
           createRuntimeHostBlockerAvailability(),
         ),
-      ).toEqual([]);
+      ]).toEqual([]);
     } finally {
       useSidebarViewStore.setState({ groupMode: previousGroupMode });
       getHostsSpy.mockRestore();
@@ -1189,6 +1227,307 @@ describe("sidebar actionable workspaces and dock badge sync", () => {
       window.paseoDesktop = previousDesktop;
       getHostsSpy.mockRestore();
       demandSpy.mockRestore();
+    }
+  });
+
+  it("aligns Dock ordinary unread 1-to-1 across expanded >7-row projects, orange/red coexistence, and collapsed project counts", async () => {
+    const serverId = "align-host";
+    const projectViewKey = "proj-align";
+    const allOnline: HostBlockerAvailability = {
+      canHandlePermissions: () => true,
+    };
+
+    const makePlacement = (id: string): SidebarWorkspacePlacement => ({
+      workspaceKey: `${serverId}:${id}`,
+      serverId,
+      workspaceId: id,
+      projectViewKey,
+      projectName: "AlignRepo",
+      projectKind: "git",
+      workspaceKind: "local_checkout",
+      workspaceDirectory: `/repo/${id}`,
+      name: id,
+    });
+    const makeEntry = (
+      placement: SidebarWorkspacePlacement,
+      statusBucket: SidebarWorkspaceEntry["statusBucket"],
+      hasPermissionBlocker = false,
+    ): SidebarWorkspaceEntry => ({
+      ...placement,
+      workspaceDirectory: placement.workspaceDirectory ?? "",
+      workspaceDirectoryLabel: placement.workspaceDirectory ?? "",
+      title: null,
+      currentBranch: null,
+      statusBucket,
+      archivingAt: null,
+      statusEnteredAt: null,
+      diffStat: null,
+      prHint: null,
+      archiveHasUncommittedChanges: null,
+      archiveUnpushedCommitCount: null,
+      scripts: [],
+      hasRunningScripts: false,
+      blockers: hasPermissionBlocker
+        ? [
+            {
+              kind: "permission",
+              key: `${placement.workspaceId}-perm:perm-1`,
+              agentId: `${placement.workspaceId}-perm`,
+              agentTitle: "Perm",
+              permissionId: "perm-1",
+              toolName: "exec",
+              title: "Approve",
+              description: "Approve command",
+            } as unknown as WorkspaceBlocker,
+          ]
+        : [],
+    });
+
+    const placements = Array.from({ length: 10 }, (_, index) => makePlacement(`ws-${index + 1}`));
+    const entriesMap = new Map<string, SidebarWorkspaceEntry>();
+    for (let index = 0; index < placements.length; index += 1) {
+      const placement = placements[index]!;
+      if (placement.workspaceId === "ws-2") {
+        entriesMap.set(placement.workspaceKey, makeEntry(placement, "needs_input", true));
+      } else if (placement.workspaceId === "ws-3") {
+        entriesMap.set(placement.workspaceKey, makeEntry(placement, "failed"));
+      } else {
+        entriesMap.set(placement.workspaceKey, makeEntry(placement, "done"));
+      }
+    }
+
+    const project: SidebarProjectEntry = {
+      viewKey: projectViewKey,
+      projectName: "AlignRepo",
+      projectKind: "git",
+      iconWorkingDir: "/repo",
+      hosts: [
+        {
+          serverId,
+          projectId: projectViewKey,
+          iconWorkingDir: "/repo",
+          worktreeSupport: "supported",
+        },
+      ],
+      workspaces: placements,
+    };
+
+    const topicMain9 = {
+      ...finishedAgent("topic-main-9", 9),
+      workspaceId: "ws-9",
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    };
+    const ws1Unread = { ...finishedAgent("agent-ws-1", 1), workspaceId: "ws-1" };
+    const ws2Unread = { ...finishedAgent("agent-ws-2", 2), workspaceId: "ws-2" };
+    const ws2SecondUnread = { ...finishedAgent("agent-ws-2-extra", 3), workspaceId: "ws-2" };
+    const ws4LegacyMain = {
+      ...finishedAgent("legacy-main-ws-4", 4),
+      workspaceId: "ws-4",
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    };
+
+    const client = { id: "align-client" } as never;
+    const hostStore = getHostRuntimeStore();
+    const getSnapshotSpy = vi.spyOn(hostStore, "getSnapshot").mockImplementation((id) =>
+      id === serverId
+        ? ({
+            connectionStatus: "online",
+            client,
+            clientGeneration: 1,
+            connectionEpoch: 1,
+          } as never)
+        : null,
+    );
+
+    const statusForWorkspaceId = (id: string): WorkspaceDescriptor["status"] => {
+      if (id === "ws-2") return "needs_input";
+      if (id === "ws-3") return "failed";
+      return "done";
+    };
+    const workspaces = new Map<string, WorkspaceDescriptor>();
+    for (const placement of placements) {
+      workspaces.set(placement.workspaceId, {
+        id: placement.workspaceId,
+        projectId: projectViewKey,
+        projectDisplayName: "AlignRepo",
+        projectCustomName: null,
+        projectRootPath: "/repo",
+        workspaceDirectory: placement.workspaceDirectory ?? `/repo/${placement.workspaceId}`,
+        projectKind: "git",
+        workspaceKind: "local_checkout",
+        name: placement.name,
+        title: null,
+        status: statusForWorkspaceId(placement.workspaceId),
+        archivingAt: null,
+        statusEnteredAt: null,
+        createdAt: null,
+        lastUserMessageAt: null,
+        diffStat: null,
+        scripts: [],
+        ...(placement.workspaceId === "ws-9"
+          ? {
+              topic: {
+                revision: 1,
+                summary: null,
+                hideFromModel: false,
+                mainAgentId: topicMain9.id,
+              },
+            }
+          : {}),
+      });
+    }
+
+    act(() => {
+      useSessionStore.getState().initializeSession(serverId, client, 1);
+      const session = useSessionStore.getState().sessions[serverId]!;
+      useSessionStore.setState({
+        sessions: {
+          ...useSessionStore.getState().sessions,
+          [serverId]: {
+            ...session,
+            client,
+            clientGeneration: 1,
+            agentDirectoryConfirmedSource: { clientGeneration: 1, connectionEpoch: 1 },
+            serverInfo: {
+              features: { workspaceTopicReadState: true, teamConclusionAttention: true },
+            } as typeof session.serverInfo,
+            workspaces,
+            agents: new Map([
+              [ws1Unread.id, ws1Unread],
+              [ws2Unread.id, ws2Unread],
+              [ws2SecondUnread.id, ws2SecondUnread],
+              [ws4LegacyMain.id, ws4LegacyMain],
+              [topicMain9.id, topicMain9],
+            ]),
+            agentStreamTail: new Map([
+              [
+                topicMain9.id,
+                [
+                  {
+                    kind: "user_message" as const,
+                    id: "prompt-9",
+                    messageId: "prompt-9",
+                    text: "Topic beyond 7 rows",
+                    timestamp: new Date(1000),
+                    timelineCursor: { epoch: "ep-9", seq: 1 },
+                  },
+                  {
+                    kind: "assistant_message" as const,
+                    id: "reply-9",
+                    text: "Finished beyond 7 rows",
+                    timestamp: new Date(2000),
+                    timelineCursor: { epoch: "ep-9", seq: 2 },
+                  },
+                ],
+              ],
+            ]),
+          },
+        },
+      });
+    });
+
+    const topicReadKey = workspaceTopicReadQueryKey(serverId, "ws-9", topicMain9.id);
+    sharedQueryClient.setQueryData(topicReadKey, {
+      workspaceId: "ws-9",
+      mainAgentId: topicMain9.id,
+      watermarkEpoch: "ep-9",
+      watermarkSeq: 1,
+      watermarkTimestampMs: 1000,
+      topics: [],
+      revision: 1,
+    });
+
+    const pinnedGroups = createPinnedGroups([], [project]);
+    const shortcutIndex = new Map<string, number>();
+
+    const renderProject = async (collapsed: boolean) => {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <ToastProvider>
+              <PortalProvider>
+                <SidebarWorkspaceList
+                  groupMode="project"
+                  workspaceGroups={[]}
+                  projectIconTargets={[]}
+                  pinnedGroups={pinnedGroups}
+                  projects={[project]}
+                  hasProjectsBeforeFilter
+                  hasActiveProjectFilter={false}
+                  workspaceEntriesByKey={entriesMap}
+                  collapsedProjectKeys={collapsed ? new Set([projectViewKey]) : new Set()}
+                  onToggleProjectCollapsed={noopToggleProjectCollapsed}
+                  shortcutIndexByWorkspaceKey={shortcutIndex}
+                />
+                <FloatingPanelPortalHost />
+              </PortalProvider>
+            </ToastProvider>
+          </QueryClientProvider>,
+        );
+      });
+    };
+
+    try {
+      // Expanded: ws-1, ws-2 (deduplicated across 2 agents + coexists with orange),
+      // ws-4 (legacy Main Control without workspace.topic), and ws-9 (>7 rows) are all visibly marked;
+      // ws-3 (failed-only) keeps red warning without unread/Dock inflation.
+      await renderProject(false);
+      expect(
+        selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline),
+      ).toBe(4);
+      expect(
+        within(container).getByTestId(`sidebar-workspace-unread-indicator-${serverId}:ws-1`),
+      ).toBeTruthy();
+      expect(
+        within(container).getByTestId(`sidebar-workspace-unread-indicator-${serverId}:ws-2`),
+      ).toBeTruthy();
+      expect(
+        within(container).getByTestId(`sidebar-workspace-unread-indicator-${serverId}:ws-4`),
+      ).toBeTruthy();
+      expect(
+        within(container).getByTestId(`sidebar-workspace-unread-indicator-${serverId}:ws-9`),
+      ).toBeTruthy();
+      expect(
+        within(container).queryByTestId(`sidebar-workspace-unread-indicator-${serverId}:ws-3`),
+      ).toBeNull();
+      expect(within(container).getByTestId("workspace-status-indicator-needs_input")).toBeTruthy();
+      expect(within(container).getByTestId("workspace-status-indicator-failed")).toBeTruthy();
+      expect(
+        within(container).queryByTestId(`sidebar-project-unread-badge-${projectViewKey}`),
+      ).toBeNull();
+
+      // Collapsed: project row displays exact same-metric unread count "4", matching Dock 1-to-1.
+      await renderProject(true);
+      expect(
+        within(container).getByTestId(`sidebar-project-unread-badge-${projectViewKey}`),
+      ).toBeTruthy();
+      expect(
+        within(container).getByTestId(`sidebar-project-unread-count-${projectViewKey}`).textContent,
+      ).toBe("4");
+      expect(
+        selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline),
+      ).toBe(4);
+
+      // Re-expanded: collapsed badge hides and all 4 unread rows (including ws-4 and ws-9) remain locatable.
+      await renderProject(false);
+      expect(
+        within(container).queryByTestId(`sidebar-project-unread-badge-${projectViewKey}`),
+      ).toBeNull();
+      expect(
+        within(container).getByTestId(`sidebar-workspace-unread-indicator-${serverId}:ws-4`),
+      ).toBeTruthy();
+      expect(
+        within(container).getByTestId(`sidebar-workspace-unread-indicator-${serverId}:ws-9`),
+      ).toBeTruthy();
+      expect(
+        selectMacDockBadgeCount(useSidebarActionableWorkspacesStore.getState(), allOnline),
+      ).toBe(4);
+    } finally {
+      getSnapshotSpy.mockRestore();
+      act(() => {
+        sharedQueryClient.removeQueries({ queryKey: topicReadKey, exact: true });
+        useSessionStore.getState().clearSession(serverId);
+      });
     }
   });
 });

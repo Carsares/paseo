@@ -98,6 +98,8 @@ import { getForgePresentation, normalizeForge } from "@/git/forge";
 import { hasVisibleOrderChanged, mergeWithRemainder } from "@/utils/sidebar-reorder";
 import { confirmDialog } from "@/utils/confirm-dialog";
 import { aggregateSidebarStateBuckets, type SidebarStateBucket } from "@/utils/sidebar-agent-state";
+import { getStatusDotColor } from "@/utils/status-dot-color";
+import { STATUS_INDICATOR_FILLED_DOT_SIZE } from "@/utils/status-indicator-geometry";
 import { SidebarStatusWorkspaceList } from "@/components/sidebar/sidebar-status-list";
 import type { SidebarWorkspaceGroup } from "@/components/sidebar/sidebar-labels";
 import type { TopicWorkspaceFacts } from "@/components/sidebar/sidebar-topic-view-model";
@@ -109,12 +111,16 @@ import { useLongPressDragInteraction } from "@/components/sidebar/use-long-press
 import { SidebarSectionHeader } from "@/components/sidebar/sidebar-section-header";
 import { SidebarGroupToggleRow } from "@/components/sidebar/sidebar-group-toggle-row";
 import {
+  collectLocatableProjectModeWorkspaceKeys,
   collectVisibleProjectModeWorkspaceEntries,
+  createUnreadAwareWorkspaceVisibilityPolicy,
+  selectVisibleRowWorkspaceKeys,
   usePublishSidebarUnreadWorkspaces,
   usePublishSidebarVisibleWorkspaces,
+  useSidebarActionableWorkspacesStore,
   useSidebarUnreadConclusions,
 } from "@/components/sidebar/sidebar-actionable-workspaces";
-import { createWorkspaceVisibilityPolicy } from "@/components/sidebar/sidebar-group-visibility";
+import { hasUnreadConclusionCoordinates } from "@/components/sidebar/sidebar-unread-conclusions";
 import { useLimitedSidebarGroup } from "@/components/sidebar/use-limited-sidebar-group";
 import {
   SidebarWorkspaceRowFrame,
@@ -268,6 +274,7 @@ interface ProjectHeaderRowProps {
   displayName: string;
   iconDataUri: string | null;
   statusBucket: SidebarStateBucket | null;
+  unreadCount?: number;
   selected?: boolean;
   chevron: "expand" | "collapse" | null;
   onPress: () => void;
@@ -299,6 +306,7 @@ interface WorkspaceRowInnerProps {
   isDragging: boolean;
   isArchiving: boolean;
   isCreating?: boolean;
+  hasUnread?: boolean;
   dragHandleProps?: DraggableListDragHandleProps;
   menuController: ReturnType<typeof useContextMenu> | null;
   archiveLabel?: string;
@@ -882,6 +890,7 @@ function ProjectHeaderRow({
   displayName,
   iconDataUri,
   statusBucket,
+  unreadCount = 0,
   selected = false,
   chevron,
   onPress,
@@ -899,6 +908,7 @@ function ProjectHeaderRow({
   removeProjectStatus = "idle",
   dragHandleProps,
 }: ProjectHeaderRowProps) {
+  const { t } = useTranslation();
   const [isHovered, setIsHovered] = useState(false);
   const [isHighlighted, setIsHighlighted] = useState(false);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
@@ -976,6 +986,25 @@ function ProjectHeaderRow({
           <Text style={styles.projectTitle} numberOfLines={1}>
             {displayName}
           </Text>
+          {unreadCount > 0 ? (
+            <View
+              style={styles.projectUnreadBadge}
+              role="status"
+              accessibilityLabel={t("sidebar.project.unreadCount", {
+                count: unreadCount,
+                defaultValue: `${unreadCount} unread`,
+              })}
+              testID={`sidebar-project-unread-badge-${project.viewKey}`}
+            >
+              <View style={styles.projectUnreadDot} />
+              <Text
+                style={styles.projectUnreadCount}
+                testID={`sidebar-project-unread-count-${project.viewKey}`}
+              >
+                {unreadCount}
+              </Text>
+            </View>
+          ) : null}
         </View>
       </View>
       <ProjectRowTrailingActions
@@ -1080,6 +1109,7 @@ function WorkspaceRowInner({
   isDragging,
   isArchiving,
   isCreating = false,
+  hasUnread,
   dragHandleProps,
   menuController,
   archiveLabel,
@@ -1183,6 +1213,7 @@ function WorkspaceRowInner({
                 isHovered={isHovered}
                 isLoading={isArchiving || isCreating}
                 isCreating={isCreating}
+                hasUnread={hasUnread}
                 shortcutNumber={shortcutNumber}
                 showShortcutBadge={showShortcutBadge}
                 reserveIdleStatusIndicatorSpace={reserveIdleStatusIndicatorSpace}
@@ -1236,6 +1267,7 @@ function WorkspaceRowWithMenu({
   onToggleWorkspacePin,
   reserveIdleStatusIndicatorSpace = true,
   isCreating = false,
+  hasUnread,
 }: {
   workspace: SidebarWorkspaceEntry;
   hostBadge?: HostBadgeModel | null;
@@ -1253,6 +1285,7 @@ function WorkspaceRowWithMenu({
   onToggleWorkspacePin: ToggleSidebarWorkspacePin;
   reserveIdleStatusIndicatorSpace?: boolean;
   isCreating?: boolean;
+  hasUnread?: boolean;
 }) {
   const { t } = useTranslation();
   const toast = useToast();
@@ -1332,6 +1365,7 @@ function WorkspaceRowWithMenu({
         isDragging={isDragging}
         isArchiving={isArchiving}
         isCreating={isCreating}
+        hasUnread={hasUnread}
         dragHandleProps={dragHandleProps}
         menuController={null}
         archiveLabel={t("sidebar.workspace.actions.archive")}
@@ -1367,6 +1401,7 @@ interface WorkspaceRowItemProps {
   onToggleWorkspacePin: ToggleSidebarWorkspacePin;
   reserveIdleStatusIndicatorSpace?: boolean;
   isCreating?: boolean;
+  hasUnread?: boolean;
   selectionEnabled: boolean;
   activeWorkspaceSelection: ActiveWorkspaceSelection | null;
   onWorkspacePress?: () => void;
@@ -1388,6 +1423,7 @@ function WorkspaceRowItem({
   onToggleWorkspacePin,
   reserveIdleStatusIndicatorSpace = true,
   isCreating = false,
+  hasUnread,
   selectionEnabled,
   activeWorkspaceSelection,
   drag,
@@ -1414,6 +1450,7 @@ function WorkspaceRowItem({
       onToggleWorkspacePin={onToggleWorkspacePin}
       reserveIdleStatusIndicatorSpace={reserveIdleStatusIndicatorSpace}
       isCreating={isCreating}
+      hasUnread={hasUnread}
       selected={isWorkspaceSelected({
         selection: activeWorkspaceSelection,
         serverId: workspace.serverId,
@@ -1457,6 +1494,7 @@ function areWorkspaceRowItemPropsEqual(
     previous.onToggleWorkspacePin === next.onToggleWorkspacePin &&
     previous.reserveIdleStatusIndicatorSpace === next.reserveIdleStatusIndicatorSpace &&
     previous.isCreating === next.isCreating &&
+    previous.hasUnread === next.hasUnread &&
     previous.onWorkspacePress === next.onWorkspacePress &&
     previous.drag === next.drag &&
     previous.isDragging === next.isDragging &&
@@ -1483,6 +1521,7 @@ function WorkspaceRow({
   onToggleWorkspacePin,
   reserveIdleStatusIndicatorSpace = true,
   isCreating = false,
+  hasUnread,
   selected,
 }: {
   workspaceEntry: SidebarWorkspaceEntry | null;
@@ -1500,6 +1539,7 @@ function WorkspaceRow({
   onToggleWorkspacePin: ToggleSidebarWorkspacePin;
   reserveIdleStatusIndicatorSpace?: boolean;
   isCreating?: boolean;
+  hasUnread?: boolean;
   selected: boolean;
 }) {
   if (!workspaceEntry) {
@@ -1524,6 +1564,7 @@ function WorkspaceRow({
       onToggleWorkspacePin={onToggleWorkspacePin}
       reserveIdleStatusIndicatorSpace={reserveIdleStatusIndicatorSpace}
       isCreating={isCreating}
+      hasUnread={hasUnread}
     />
   );
 }
@@ -1531,6 +1572,7 @@ function WorkspaceRow({
 function ProjectBlock({
   project,
   workspaceEntriesByKey,
+  unreadWorkspaceKeys,
   collapsed,
   displayName,
   iconDataUri,
@@ -1559,6 +1601,7 @@ function ProjectBlock({
 }: {
   project: SidebarProjectEntry;
   workspaceEntriesByKey: ReadonlyMap<string, SidebarWorkspaceEntry>;
+  unreadWorkspaceKeys: ReadonlySet<string>;
   collapsed: boolean;
   displayName: string;
   iconDataUri: string | null;
@@ -1587,8 +1630,12 @@ function ProjectBlock({
   onToggleWorkspacePin: ToggleSidebarWorkspacePin;
 }) {
   const visibilityPolicy = useMemo(
-    () => createWorkspaceVisibilityPolicy<SidebarWorkspacePlacement>(workspaceEntriesByKey),
-    [workspaceEntriesByKey],
+    () =>
+      createUnreadAwareWorkspaceVisibilityPolicy<SidebarWorkspacePlacement>(
+        workspaceEntriesByKey,
+        unreadWorkspaceKeys,
+      ),
+    [unreadWorkspaceKeys, workspaceEntriesByKey],
   );
   const {
     leadingItem: leadingWorkspace,
@@ -1630,6 +1677,17 @@ function ProjectBlock({
     return buckets.length > 0 ? aggregateSidebarStateBuckets(buckets) : null;
   }, [collapsed, hostStatusBucket, project.workspaces, workspaceEntriesByKey]);
 
+  const collapsedUnreadCount = useMemo(() => {
+    if (!collapsed || unreadWorkspaceKeys.size === 0) return 0;
+    const seen = new Set<string>();
+    for (const workspace of project.workspaces) {
+      if (unreadWorkspaceKeys.has(workspace.workspaceKey)) {
+        seen.add(`${workspace.serverId}\0${workspace.workspaceId}`);
+      }
+    }
+    return seen.size;
+  }, [collapsed, project.workspaces, unreadWorkspaceKeys]);
+
   const active = isProjectSelectedByRoute({
     selection: activeWorkspaceSelection,
     project,
@@ -1657,6 +1715,7 @@ function ProjectBlock({
           canPin={supportsPinningByServerId.get(item.serverId) === true}
           onToggleWorkspacePin={onToggleWorkspacePin}
           isCreating={creatingWorkspaceIds.has(item.workspaceId)}
+          hasUnread={unreadWorkspaceKeys.has(item.workspaceKey)}
           selectionEnabled={selectionEnabled}
           activeWorkspaceSelection={activeWorkspaceSelection}
           onWorkspacePress={onWorkspacePress}
@@ -1677,6 +1736,7 @@ function ProjectBlock({
       selectionEnabled,
       shortcutIndexByWorkspaceKey,
       showShortcutBadges,
+      unreadWorkspaceKeys,
       workspaceEntriesByKey,
     ],
   );
@@ -1833,6 +1893,7 @@ function ProjectBlock({
         displayName={displayName}
         iconDataUri={iconDataUri}
         statusBucket={aggregateStatusBucket}
+        unreadCount={collapsedUnreadCount}
         selected={false}
         chevron={rowModel.chevron}
         onPress={handleToggleCollapsed}
@@ -1863,6 +1924,7 @@ function areProjectBlockPropsEqual(previous: ProjectBlockProps, next: ProjectBlo
   return (
     previous.project === next.project &&
     projectWorkspaceEntriesEqual(previous, next) &&
+    projectUnreadWorkspaceKeysEqual(previous, next) &&
     previous.collapsed === next.collapsed &&
     previous.displayName === next.displayName &&
     previous.iconDataUri === next.iconDataUri &&
@@ -1914,6 +1976,17 @@ function projectWorkspaceEntriesEqual(
     ({ workspaceKey }) =>
       previous.workspaceEntriesByKey.get(workspaceKey) ===
       next.workspaceEntriesByKey.get(workspaceKey),
+  );
+}
+
+function projectUnreadWorkspaceKeysEqual(
+  previous: ProjectBlockProps,
+  next: ProjectBlockProps,
+): boolean {
+  if (previous.unreadWorkspaceKeys === next.unreadWorkspaceKeys) return true;
+  return next.project.workspaces.every(
+    ({ workspaceKey }) =>
+      previous.unreadWorkspaceKeys.has(workspaceKey) === next.unreadWorkspaceKeys.has(workspaceKey),
   );
 }
 
@@ -1985,11 +2058,17 @@ function useActiveWorkspaceHiddenInTopicMode(topicMode: boolean, pathname: strin
   return !activeDescriptor.topic;
 }
 
-const SidebarUnreadWorkspacesPublisher = memo(function SidebarUnreadWorkspacesPublisher({
-  visibleWorkspaceKeys,
-}: {
-  visibleWorkspaceKeys?: ReadonlySet<string>;
-}) {
+const GroupedModeUnreadPublisher = memo(function GroupedModeUnreadPublisher() {
+  const visibleRowKeysToken = useSidebarActionableWorkspacesStore((state) => {
+    const keys = [...selectVisibleRowWorkspaceKeys(state)];
+    if (keys.length === 0) return "";
+    keys.sort();
+    return JSON.stringify(keys);
+  });
+  const visibleWorkspaceKeys = useMemo(
+    () => new Set<string>(visibleRowKeysToken ? (JSON.parse(visibleRowKeysToken) as string[]) : []),
+    [visibleRowKeysToken],
+  );
   const unread = useSidebarUnreadConclusions({ visibleWorkspaceKeys });
   usePublishSidebarUnreadWorkspaces(unread);
   return null;
@@ -2152,10 +2231,6 @@ export function SidebarWorkspaceList({
     />
   );
 
-  const visibleWorkspaceKeys = useMemo(
-    () => new Set(workspaceEntriesByKey.keys()),
-    [workspaceEntriesByKey],
-  );
   const content = (
     <>
       {groups}
@@ -2168,7 +2243,6 @@ export function SidebarWorkspaceList({
 
   return (
     <View style={styles.container}>
-      <SidebarUnreadWorkspacesPublisher visibleWorkspaceKeys={visibleWorkspaceKeys} />
       {platformIsNative ? (
         <NestableScrollContainer
           {...nativeScrollGestureProps}
@@ -2274,26 +2348,29 @@ function SidebarGroupedModeList({
   );
 
   return (
-    <SidebarStatusWorkspaceList
-      groups={workspaceGroups}
-      pinnedWorkspaces={pinnedWorkspaces}
-      projectIconByProjectViewKey={projectIconByProjectViewKey}
-      shortcutIndexByWorkspaceKey={_projectShortcutIndex}
-      showShortcutBadges={showShortcutBadges}
-      onWorkspacePress={onWorkspacePress}
-      hostBadgeByServerId={hostBadgeByServerId}
-      supportsPinningByServerId={supportsPinningByServerId}
-      onToggleWorkspacePin={onToggleWorkspacePin}
-      onPinnedWorkspaceReorder={onPinnedWorkspaceReorder}
-      forceShowProject={forceShowProject}
-      topicFactsByWorkspaceKey={topicFactsByWorkspaceKey}
-      emptyStateComponent={emptyStateComponent}
-      listFooterComponent={listFooterComponent}
-      listHeaderComponent={listHeaderComponent}
-      sidebarFilterEmpty={sidebarFilterEmpty}
-      parentGestureRef={parentGestureRef}
-      dragGestureHostActive={dragGestureHostActive}
-    />
+    <>
+      <GroupedModeUnreadPublisher />
+      <SidebarStatusWorkspaceList
+        groups={workspaceGroups}
+        pinnedWorkspaces={pinnedWorkspaces}
+        projectIconByProjectViewKey={projectIconByProjectViewKey}
+        shortcutIndexByWorkspaceKey={_projectShortcutIndex}
+        showShortcutBadges={showShortcutBadges}
+        onWorkspacePress={onWorkspacePress}
+        hostBadgeByServerId={hostBadgeByServerId}
+        supportsPinningByServerId={supportsPinningByServerId}
+        onToggleWorkspacePin={onToggleWorkspacePin}
+        onPinnedWorkspaceReorder={onPinnedWorkspaceReorder}
+        forceShowProject={forceShowProject}
+        topicFactsByWorkspaceKey={topicFactsByWorkspaceKey}
+        emptyStateComponent={emptyStateComponent}
+        listFooterComponent={listFooterComponent}
+        listHeaderComponent={listHeaderComponent}
+        sidebarFilterEmpty={sidebarFilterEmpty}
+        parentGestureRef={parentGestureRef}
+        dragGestureHostActive={dragGestureHostActive}
+      />
+    </>
   );
 }
 
@@ -2388,6 +2465,38 @@ function ProjectModeList({
     selection: selectionEnabled ? activeWorkspaceSelection : null,
     expanded: pinnedChatsExpanded,
   });
+  const locatableWorkspaceKeys = useMemo(
+    () =>
+      collectLocatableProjectModeWorkspaceKeys({
+        pinnedChats,
+        pinnedCollapsed,
+        leadingPinnedChat,
+        visiblePinnedChats,
+        unpinnedProjects,
+        projectsCount: projects.length,
+        sidebarFilterEmpty,
+        workspaceEntriesByKey,
+      }),
+    [
+      leadingPinnedChat,
+      pinnedChats,
+      pinnedCollapsed,
+      projects.length,
+      sidebarFilterEmpty,
+      unpinnedProjects,
+      visiblePinnedChats,
+      workspaceEntriesByKey,
+    ],
+  );
+  const unreadItems = useSidebarUnreadConclusions({ visibleWorkspaceKeys: locatableWorkspaceKeys });
+  usePublishSidebarUnreadWorkspaces(unreadItems);
+  const unreadWorkspaceKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const item of unreadItems) {
+      if (hasUnreadConclusionCoordinates(item)) keys.add(item.workspaceKey);
+    }
+    return keys;
+  }, [unreadItems]);
   const visibleWorkspaceEntries = useMemo(
     () =>
       collectVisibleProjectModeWorkspaceEntries({
@@ -2402,6 +2511,7 @@ function ProjectModeList({
         sidebarFilterEmpty,
         selection: selectionEnabled ? activeWorkspaceSelection : null,
         workspaceEntriesByKey,
+        unreadWorkspaceKeys,
       }),
     [
       activeWorkspaceSelection,
@@ -2414,6 +2524,7 @@ function ProjectModeList({
       selectionEnabled,
       sidebarFilterEmpty,
       unpinnedProjects,
+      unreadWorkspaceKeys,
       visiblePinnedChats,
       workspaceEntriesByKey,
     ],
@@ -2552,6 +2663,7 @@ function ProjectModeList({
           key={item.viewKey}
           project={item}
           workspaceEntriesByKey={workspaceEntriesByKey}
+          unreadWorkspaceKeys={unreadWorkspaceKeys}
           collapsed={collapsedProjectKeys.has(item.viewKey)}
           displayName={item.projectName}
           iconDataUri={projectIconByProjectViewKey.get(item.viewKey) ?? null}
@@ -2600,6 +2712,7 @@ function ProjectModeList({
       selectionEnabled,
       shortcutIndexByWorkspaceKey,
       showShortcutBadges,
+      unreadWorkspaceKeys,
       workspaceEntriesByKey,
       creatingWorkspaceIds,
     ],
@@ -2635,6 +2748,7 @@ function ProjectModeList({
         canPin={supportsPinningByServerId.get(workspace.serverId) === true}
         onToggleWorkspacePin={onToggleWorkspacePin}
         isCreating={creatingWorkspaceIds.has(workspace.workspaceId)}
+        hasUnread={unreadWorkspaceKeys.has(workspace.workspaceKey)}
         selectionEnabled={selectionEnabled}
         activeWorkspaceSelection={activeWorkspaceSelection}
         onWorkspacePress={onWorkspacePress}
@@ -2654,6 +2768,7 @@ function ProjectModeList({
       supportsPinningByServerId,
       onToggleWorkspacePin,
       projectIconByProjectViewKey,
+      unreadWorkspaceKeys,
       workspaceEntriesByKey,
     ],
   );
@@ -2874,6 +2989,24 @@ const styles = StyleSheet.create((theme) => ({
     fontWeight: "400",
     minWidth: 0,
     flexShrink: 1,
+  },
+  projectUnreadBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[1],
+    flexShrink: 0,
+  },
+  projectUnreadDot: {
+    width: STATUS_INDICATOR_FILLED_DOT_SIZE,
+    height: STATUS_INDICATOR_FILLED_DOT_SIZE,
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: getStatusDotColor({ theme, bucket: "attention" }) ?? undefined,
+  },
+  projectUnreadCount: {
+    color: theme.colors.foreground,
+    fontSize: theme.fontSize.sm,
+    fontWeight: theme.fontWeight.normal,
+    lineHeight: 16,
   },
   projectActionButton: {
     flexDirection: "row",

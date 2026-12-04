@@ -7,7 +7,11 @@ import {
 import type { AgentAttachment, WorkspaceAgentSummaryEntry } from "@getpaseo/protocol/messages";
 import pLimit from "p-limit";
 import type { Logger } from "pino";
-import type { AgentManager, ManagedAgent } from "./agent-manager.js";
+import type {
+  AgentManager,
+  ParentReportDeliveryState,
+  WorkspaceSessionAgent,
+} from "./agent-manager.js";
 import { SUMMARY_TIMELINE_READ_CONCURRENCY } from "./agent-manager.js";
 import type { AgentStorage, StoredAgentRecord } from "./agent-storage.js";
 import type { AgentTimelineItem } from "./agent-sdk-types.js";
@@ -67,13 +71,48 @@ function summarizeTimeline(
   return { firstUserPrompt, lastAssistantSummary, todos, touchedFiles };
 }
 
-function buildSummaryText(entries: WorkspaceAgentSummaryEntry[]): string {
+export function findCoordinatingLeads(
+  mainAgentId: string | undefined,
+  parents: ReadonlyMap<string, string | null>,
+  activeIds: Iterable<string>,
+) {
+  const leads = new Set<string>();
+  if (!mainAgentId) return leads;
+  for (const id of activeIds) {
+    const visited = new Set([id]);
+    for (let parentId = parents.get(id); parentId && !visited.has(parentId); ) {
+      const next = parents.get(parentId);
+      if (next === mainAgentId) {
+        leads.add(parentId);
+        break;
+      }
+      visited.add(parentId);
+      parentId = next;
+    }
+  }
+  return leads;
+}
+
+export function isWorkingSession(status: WorkspaceAgentSummaryEntry["status"]): boolean {
+  return status === "running" || status === "initializing";
+}
+
+function buildSummaryText(
+  entries: WorkspaceAgentSummaryEntry[],
+  coordinating: ReadonlySet<string>,
+  reports: ReadonlyMap<string, ParentReportDeliveryState>,
+): string {
   const lines: string[] = [];
   for (const group of ["active", "closed"] as const) {
-    lines.push(group === "active" ? "## Active Sessions" : "## Closed Sessions", "");
+    lines.push(group === "active" ? "## Active Sessions" : "## Inactive Sessions", "");
     const sessions = entries.filter((entry) => entry.stateGroup === group);
     if (!sessions.length) lines.push("None.", "");
     for (const entry of sessions) {
+      const report = reports.get(entry.agentId);
+      const status =
+        !entry.archivedAt && entry.status === "idle" && coordinating.has(entry.agentId)
+          ? "coordinating (idle turn)"
+          : entry.status;
       const relationship =
         entry.relationship === "standalone" && entry.parentAgentId
           ? `outside Main Control tree (parent: ${entry.parentAgentId})`
@@ -82,7 +121,8 @@ function buildSummaryText(entries: WorkspaceAgentSummaryEntry[]): string {
         `### ${entry.title ?? "Untitled session"}`,
         `- ID: ${entry.agentId}`,
         `- Relationship: ${relationship}`,
-        `- Status: ${entry.status}${entry.archivedAt ? " (archived)" : ""}`,
+        `- Status: ${status}${entry.archivedAt ? " (archived)" : ""}`,
+        `- Latest parent report: ${report ? `${report.reportStatus} (${report.deliveryStatus})` : "Unavailable"}`,
         `- First prompt: ${entry.firstUserPrompt ?? "Unavailable"}`,
         `- Latest conclusion: ${entry.lastAssistantSummary ?? "Unavailable"}`,
         "- Todos:",
@@ -102,7 +142,7 @@ function buildSummaryText(entries: WorkspaceAgentSummaryEntry[]): string {
 
 interface SummaryAgent {
   id: string;
-  live?: ManagedAgent;
+  live?: WorkspaceSessionAgent;
   record?: StoredAgentRecord;
 }
 type SummaryMetadata = Omit<WorkspaceAgentSummaryEntry, keyof SummaryDetails>;
@@ -124,7 +164,7 @@ function relationshipToMain(
 }
 
 function isActive(status: SummaryMetadata["status"], labels: Record<string, string>): boolean {
-  return status === "running" || status === "initializing" || hasOpenAgentTab(labels);
+  return isWorkingSession(status) || hasOpenAgentTab(labels);
 }
 
 function getSummaryModel({ live, record }: SummaryAgent): string | null {
@@ -162,7 +202,7 @@ function summarizeAgentMetadata(
 
 function collectWorkspaceAgents(
   workspaceId: string,
-  liveAgents: ManagedAgent[],
+  liveAgents: WorkspaceSessionAgent[],
   records: StoredAgentRecord[],
 ): SummaryAgent[] {
   const agents = new Map<string, SummaryAgent>();
@@ -208,12 +248,14 @@ export async function summarizeWorkspaceAgents({
   const workspace = workspaceId.trim() && (await workspaceRegistry.get(workspaceId));
   if (!workspace) throw new Error(`Workspace not found: ${workspaceId}`);
   let entries: WorkspaceAgentSummaryEntry[] = [];
+  let coordinating = new Set<string>();
+  const reports = new Map<string, ParentReportDeliveryState>();
   if (!workspace.background) {
     // Archived records still supply parent links and mark corresponding live agents as archived.
     const records = await agentStorage.listByWorkspaces([workspaceId], { includeArchived: true });
     const agents = collectWorkspaceAgents(
       workspaceId,
-      agentManager.listAgents({ includeInternal: true }),
+      agentManager.listAgents({ includeInternal: true, includeParentReports: true }),
       records,
     );
     const mainAgent = agents.find(
@@ -226,6 +268,16 @@ export async function summarizeWorkspaceAgents({
         getParentAgentIdFromLabels((live ?? record)?.labels),
       ]),
     );
+    coordinating = findCoordinatingLeads(
+      mainAgent?.id,
+      parentByAgentId,
+      agents.flatMap(({ id, live, record }) =>
+        live && !record?.archivedAt && isWorkingSession(live.lifecycle) ? [id] : [],
+      ),
+    );
+    for (const { id, live } of agents) {
+      if (live?.latestParentReport) reports.set(id, live.latestParentReport);
+    }
     const candidates = agents
       .filter(({ live, record }) => {
         if (!includeArchived && record?.archivedAt) return false;
@@ -282,7 +334,7 @@ export async function summarizeWorkspaceAgents({
   }
   const start = "<workspace-agents-summary>\n";
   const end = "\n</workspace-agents-summary>";
-  const rawText = buildSummaryText(entries);
+  const rawText = buildSummaryText(entries, coordinating, reports);
   const maxLength = 80_000 - start.length - end.length;
   const truncated = "\n\n[Summary truncated]";
   const summaryText =

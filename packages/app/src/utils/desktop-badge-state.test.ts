@@ -1,9 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
-import type {
-  HostBlockerAvailability,
-  SidebarActionableWorkspacesState,
-  SidebarVisibleWorkspaceCandidate,
+import {
+  collectLocatableProjectModeWorkspaceKeys,
+  createUnreadAwareWorkspaceVisibilityPolicy,
+  hasSidebarOrdinaryUnreadWorkspace,
+  selectSidebarOrdinaryUnreadWorkspaceKeys,
+  type HostBlockerAvailability,
+  type SidebarActionableWorkspacesState,
+  type SidebarVisibleWorkspaceCandidate,
 } from "@/components/sidebar/sidebar-actionable-workspaces";
+import { selectSidebarGroupVisibility } from "@/components/sidebar/sidebar-group-visibility";
+import type {
+  SidebarProjectEntry,
+  SidebarWorkspaceEntry,
+  SidebarWorkspacePlacement,
+} from "@/hooks/use-sidebar-workspaces-list";
 import {
   createMacDockBadgeKeysSyncTracker,
   createMacDockBadgeSyncTracker,
@@ -29,13 +39,19 @@ function candidate(
 }
 
 describe("desktop-badge-state", () => {
-  it("returns undefined when no visible sidebar reminders are actionable", () => {
+  it("returns undefined when there are no ordinary unread conclusions (excluding standalone permissions and failures)", () => {
     const state: SidebarActionableWorkspacesState = {
       visibleRowSources: {
         list: [
           candidate({ workspaceId: "ws-done", statusBucket: "done" }),
           candidate({ workspaceId: "ws-running", statusBucket: "running" }),
           candidate({ workspaceId: "ws-bare-attention", statusBucket: "attention" }),
+          candidate({ workspaceId: "ws-failed", statusBucket: "failed" }),
+          candidate({
+            workspaceId: "ws-permission",
+            statusBucket: "needs_input",
+            hasPermissionBlocker: true,
+          }),
           candidate({
             workspaceId: "ws-archiving-failed",
             statusBucket: "failed",
@@ -46,13 +62,14 @@ describe("desktop-badge-state", () => {
       unreadSources: {},
     };
     expect(selectMacDockBadgeCount(state, ALL_ONLINE)).toBeUndefined();
+    expect(selectMacDockBadgeWorkspaceKeys(state, ALL_ONLINE)).toEqual([]);
   });
 
-  it("counts deduplicated visible failures, online provider permissions, and confirmed unread conclusions across hosts", () => {
+  it("counts deduplicated (serverId, workspaceId) ordinary unread conclusions across hosts while excluding standalone permissions and persistent failures", () => {
     const state: SidebarActionableWorkspacesState = {
       visibleRowSources: {
         list: [
-          candidate({ workspaceId: "ws-failed", statusBucket: "failed" }),
+          candidate({ workspaceId: "ws-failed-only", statusBucket: "failed" }),
           candidate({
             workspaceId: "ws-multi",
             statusBucket: "needs_input",
@@ -60,7 +77,7 @@ describe("desktop-badge-state", () => {
           }),
           candidate({
             serverId: "srv-b",
-            workspaceId: "ws-multi",
+            workspaceId: "ws-perm-only",
             statusBucket: "needs_input",
             hasPermissionBlocker: true,
           }),
@@ -69,16 +86,28 @@ describe("desktop-badge-state", () => {
       unreadSources: {
         unread: [
           { serverId: "srv-a", workspaceId: "ws-multi" },
+          { serverId: "srv-a", workspaceId: "ws-multi" },
+          { serverId: "srv-b", workspaceId: "ws-multi" },
           { serverId: "srv-a", workspaceId: "ws-unread-only" },
         ],
       },
     };
-    // srv-a:ws-failed, srv-a:ws-multi (deduped across permission/unread),
-    // srv-b:ws-multi (distinct host), srv-a:ws-unread-only -> 4
-    expect(selectMacDockBadgeCount(state, ALL_ONLINE)).toBe(4);
+    // srv-a:ws-multi (coexists with permission, deduped to 1), srv-b:ws-multi (distinct host),
+    // srv-a:ws-unread-only -> 3. ws-failed-only and srv-b:ws-perm-only are excluded.
+    expect(selectMacDockBadgeCount(state, ALL_ONLINE)).toBe(3);
+    expect(selectSidebarOrdinaryUnreadWorkspaceKeys(state)).toEqual(
+      new Set([
+        JSON.stringify(["srv-a", "ws-multi"]),
+        JSON.stringify(["srv-b", "ws-multi"]),
+        JSON.stringify(["srv-a", "ws-unread-only"]),
+      ]),
+    );
+    expect(hasSidebarOrdinaryUnreadWorkspace(state, "srv-a", "ws-multi")).toBe(true);
+    expect(hasSidebarOrdinaryUnreadWorkspace(state, "srv-a", "ws-failed-only")).toBe(false);
+    expect(hasSidebarOrdinaryUnreadWorkspace(state, "srv-b", "ws-perm-only")).toBe(false);
   });
 
-  it("drops cached permissions when their host disconnects and restores them on reconnect", () => {
+  it("keeps ordinary unread count independent of standalone permission host availability", () => {
     const state: SidebarActionableWorkspacesState = {
       visibleRowSources: {
         list: [
@@ -90,12 +119,14 @@ describe("desktop-badge-state", () => {
           }),
         ],
       },
-      unreadSources: {},
+      unreadSources: {
+        unread: [{ serverId: "srv-a", workspaceId: "ws-unread" }],
+      },
     };
     const offline: HostBlockerAvailability = {
       canHandlePermissions: () => false,
     };
-    expect(selectMacDockBadgeCount(state, offline)).toBeUndefined();
+    expect(selectMacDockBadgeCount(state, offline)).toBe(1);
     expect(selectMacDockBadgeCount(state, ALL_ONLINE)).toBe(1);
   });
 
@@ -117,7 +148,7 @@ describe("desktop-badge-state", () => {
     expect(tracker.shouldSync(undefined)).toBe(true);
   });
 
-  it("returns sorted, deduplicated actionable workspace keys for multi-window badge sync", () => {
+  it("returns sorted, deduplicated ordinary unread workspace keys for multi-window badge sync", () => {
     const emptyState: SidebarActionableWorkspacesState = {
       visibleRowSources: {},
       unreadSources: {},
@@ -127,7 +158,7 @@ describe("desktop-badge-state", () => {
     const state: SidebarActionableWorkspacesState = {
       visibleRowSources: {
         list: [
-          candidate({ serverId: "srv-b", workspaceId: "ws-2", statusBucket: "failed" }),
+          candidate({ serverId: "srv-b", workspaceId: "ws-failed-only", statusBucket: "failed" }),
           candidate({
             serverId: "srv-a",
             workspaceId: "ws-1",
@@ -137,13 +168,129 @@ describe("desktop-badge-state", () => {
         ],
       },
       unreadSources: {
-        unread: [{ serverId: "srv-a", workspaceId: "ws-1" }],
+        unread: [
+          { serverId: "srv-b", workspaceId: "ws-2" },
+          { serverId: "srv-a", workspaceId: "ws-1" },
+          { serverId: "srv-a", workspaceId: "ws-1" },
+        ],
       },
     };
     expect(selectMacDockBadgeWorkspaceKeys(state, ALL_ONLINE)).toEqual([
       JSON.stringify(["srv-a", "ws-1"]),
       JSON.stringify(["srv-b", "ws-2"]),
     ]);
+  });
+
+  it("keeps unread workspaces past the 7-row default limit visible and limits locatable pinned workspaces to rendered rows", () => {
+    const makePlacement = (
+      id: string,
+    ): { p: SidebarWorkspacePlacement; e: SidebarWorkspaceEntry } => {
+      const workspaceKey = `srv:${id}`;
+      const p: SidebarWorkspacePlacement = {
+        workspaceKey,
+        serverId: "srv",
+        workspaceId: id,
+        projectViewKey: "proj-1",
+        projectName: "Repo",
+        projectKind: "git",
+        workspaceKind: "local_checkout",
+        workspaceDirectory: `/repo/${id}`,
+        name: id,
+      };
+      const e: SidebarWorkspaceEntry = {
+        ...p,
+        workspaceDirectory: `/repo/${id}`,
+        workspaceDirectoryLabel: `/repo/${id}`,
+        title: null,
+        currentBranch: null,
+        statusBucket: "done",
+        archivingAt: null,
+        statusEnteredAt: null,
+        diffStat: null,
+        prHint: null,
+        archiveHasUncommittedChanges: null,
+        archiveUnpushedCommitCount: null,
+        scripts: [],
+        hasRunningScripts: false,
+      };
+      return { p, e };
+    };
+
+    const projectItems = Array.from({ length: 10 }, (_, i) => makePlacement(`ws-${i + 1}`));
+    const pinnedItems = Array.from({ length: 21 }, (_, i) => makePlacement(`pin-${i + 1}`));
+    const entriesByKey = new Map<string, SidebarWorkspaceEntry>([
+      ...projectItems.map((item) => [item.e.workspaceKey, item.e] as const),
+      ...pinnedItems.map((item) => [item.e.workspaceKey, item.e] as const),
+    ]);
+    const unreadKeys = new Set(["srv:ws-9"]);
+    const policy = createUnreadAwareWorkspaceVisibilityPolicy<SidebarWorkspacePlacement>(
+      entriesByKey,
+      unreadKeys,
+    );
+    const visibility = selectSidebarGroupVisibility({
+      items: projectItems.map((item) => item.p),
+      expanded: false,
+      selection: null,
+      policy,
+    });
+    expect(visibility.visibleItems.map((item) => item.workspaceId)).toEqual([
+      "ws-1",
+      "ws-2",
+      "ws-3",
+      "ws-4",
+      "ws-5",
+      "ws-6",
+      "ws-7",
+      "ws-9",
+    ]);
+
+    const project: SidebarProjectEntry = {
+      viewKey: "proj-1",
+      projectName: "Repo",
+      projectKind: "git",
+      iconWorkingDir: "/repo",
+      hosts: [
+        {
+          serverId: "srv",
+          projectId: "proj-1",
+          iconWorkingDir: "/repo",
+          worktreeSupport: "supported",
+        },
+      ],
+      workspaces: projectItems.map((item) => item.p),
+    };
+    const pinnedVisibility = selectSidebarGroupVisibility({
+      items: pinnedItems.map((item) => item.p),
+      expanded: false,
+      selection: null,
+      policy: { kind: "pinned" },
+    });
+    const locatable = collectLocatableProjectModeWorkspaceKeys({
+      pinnedChats: pinnedItems.map((item) => item.p),
+      pinnedCollapsed: false,
+      leadingPinnedChat: pinnedVisibility.leadingItem,
+      visiblePinnedChats: pinnedVisibility.visibleItems,
+      unpinnedProjects: [project],
+      projectsCount: 1,
+      sidebarFilterEmpty: false,
+      workspaceEntriesByKey: entriesByKey,
+    });
+    expect(locatable.has("srv:ws-9")).toBe(true);
+    expect(locatable.has("srv:pin-20")).toBe(true);
+    expect(locatable.has("srv:pin-21")).toBe(false);
+
+    const locatableWhenPinnedCollapsed = collectLocatableProjectModeWorkspaceKeys({
+      pinnedChats: pinnedItems.map((item) => item.p),
+      pinnedCollapsed: true,
+      leadingPinnedChat: pinnedVisibility.leadingItem,
+      visiblePinnedChats: pinnedVisibility.visibleItems,
+      unpinnedProjects: [project],
+      projectsCount: 1,
+      sidebarFilterEmpty: false,
+      workspaceEntriesByKey: entriesByKey,
+    });
+    expect(locatableWhenPinnedCollapsed.has("srv:pin-1")).toBe(false);
+    expect(locatableWhenPinnedCollapsed.has("srv:ws-9")).toBe(true);
   });
 
   it("syncs initial empty key sets, detects same-count workspace swaps, and suppresses equivalent sets", () => {

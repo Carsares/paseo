@@ -56,6 +56,7 @@ export type TopicReportInput = Pick<
   TopicReportMetadata &
   Required<Pick<TopicThreadEntry, "authorAgentId" | "sourceMessageId" | "reportStatus">> & {
     routedAgentId?: string;
+    pendingParentDelivery?: boolean;
   };
 export interface TopicMessageAttributionInput {
   workspaceId: string;
@@ -686,7 +687,7 @@ export class TopicThreadStore {
   }
 
   appendReportEntry(
-    input: TopicReportInput,
+    { pendingParentDelivery, ...input }: TopicReportInput,
     assertCurrent?: () => void,
     taskRedlineProof?: string,
   ): Promise<EntryWrite> {
@@ -700,7 +701,28 @@ export class TopicThreadStore {
       },
       assertCurrent,
       taskRedlineProof,
+      pendingParentDelivery ? "queued" : "completed",
     );
+  }
+
+  confirmParentReportDelivery(
+    scope: ThreadScope,
+    reportCorrelationId: string,
+  ): Promise<TopicThreadEntry | undefined> {
+    return this.run(scope.workspaceId, async (data, file) => {
+      const entry = data.entries.find(
+        (candidate) =>
+          sameThreadScope(candidate, scope) &&
+          candidate.origin === "subagent_report" &&
+          candidate.reportCorrelationId === reportCorrelationId &&
+          candidate.status === "queued",
+      );
+      if (!entry) return;
+      // Delivery does not make the already visible report new again.
+      entry.status = "completed";
+      await writeJsonFileAtomic(file, data);
+      return publicEntry(entry);
+    });
   }
 
   hasTaskRedlineProof(
@@ -748,6 +770,7 @@ export class TopicThreadStore {
     input: CompletedEntryInput,
     assertCurrent?: () => void,
     taskRedlineProof?: string,
+    status: "queued" | "completed" = "completed",
   ): Promise<EntryWrite> {
     return this.run(input.workspaceId, async (data, file) => {
       checkTopicAddress(input);
@@ -784,7 +807,7 @@ export class TopicThreadStore {
       }
       const blockerCategory = completedReportCategory(input);
       const category = blockerCategory === undefined ? {} : { blockerCategory };
-      const entry = this.newEntry(data, { ...input, ...category }, "completed");
+      const entry = this.newEntry(data, { ...input, ...category }, status);
       if (taskRedlineProof) data.entries.push({ ...entry, taskRedlineProof });
       else data.entries.push(entry);
       assertCurrent?.();

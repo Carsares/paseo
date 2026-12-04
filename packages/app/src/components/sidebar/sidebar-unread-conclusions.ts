@@ -1,3 +1,4 @@
+import type { QueryClient } from "@tanstack/react-query";
 import {
   getParentAddressFromLabels,
   isExplicitParentReportingLabels,
@@ -32,7 +33,11 @@ import {
 import { readWatermarkForConclusion } from "@/topic-read/attention";
 import type { AssistantMessageItem } from "@/types/stream";
 import type { SeenTopicWatermark } from "@/agent-stream/topic-card/use-topic-viewport-read";
-import { markTopicReadOnHost, workspaceTopicReadQueryKey } from "@/topic-read/queries";
+import {
+  applyTopicReadSnapshotToCache,
+  markTopicReadOnHost,
+  workspaceTopicReadQueryKey,
+} from "@/topic-read/queries";
 import {
   workspaceTopicAnchorsQueryKey,
   workspaceTopicEntriesQueryKey,
@@ -68,6 +73,8 @@ export interface SidebarAttentionItem {
     preview?: string;
     epoch: string | null;
     markRead: SeenTopicWatermark | null;
+    /** Watermark covering all currently unread replies in this topic for workspace-entry auto-read. */
+    entryMarkRead?: SeenTopicWatermark | null;
   };
   /** A topic conversation with no authoritative, loaded conclusion to mark. */
   navigationOnly?: boolean;
@@ -115,6 +122,8 @@ export interface SidebarUnreadConclusionsOptions {
   showBackground?: boolean;
   /** Restrict unread conclusions to workspaces visible in the current sidebar projection. */
   visibleWorkspaceKeys?: ReadonlySet<string>;
+  /** Optional query client override (defaults to the app's shared query client). */
+  queryClient?: QueryClient;
 }
 
 interface ScopedChildEntry {
@@ -372,17 +381,59 @@ function isStandaloneConclusion(
  * Finished workspace conversations and their settled subagents across every host.
  * Newest first.
  */
-function isWorkspaceMainControlAgent(
-  agent: AttentionAgent,
-  session: SidebarAttentionSession,
-): boolean {
-  if (isMainControlAgent(agent)) return true;
+type MainControlUnreadMode = "ordinary" | "topic" | "excluded";
+
+function resolveMainControlUnreadMode(input: {
+  serverId: string;
+  agent: AttentionAgent;
+  session: SidebarAttentionSession;
+  supportsTopicReadState: boolean;
+  supportsTeamConclusionAttention: boolean;
+  targetQueryClient: QueryClient;
+}): MainControlUnreadMode {
+  const { serverId, agent, session } = input;
   const workspaceKey = resolveWorkspaceMapKeyByIdentity({
     workspaces: session.workspaces,
     workspaceId: agent.workspaceId,
   });
   const workspace = workspaceKey === null ? undefined : session.workspaces.get(workspaceKey);
-  return workspace?.topic?.mainAgentId === agent.id;
+  if (workspace?.topic) {
+    return workspace.topic.mainAgentId === agent.id || isMainControlAgent(agent)
+      ? "topic"
+      : "ordinary";
+  }
+  if (!isMainControlAgent(agent)) return "ordinary";
+  if (
+    workspace &&
+    input.supportsTopicReadState &&
+    input.targetQueryClient.getQueryData(
+      workspaceTopicReadQueryKey(serverId, workspace.id, agent.id),
+    )
+  ) {
+    return "topic";
+  }
+  // Legacy Main Control workspace without `workspace.topic`: only surface as an ordinary finished
+  // conclusion on hosts with current workspace metadata or guarded attention support, never on
+  // ancient hosts that only emit unverified bare finished flags.
+  return input.supportsTopicReadState || input.supportsTeamConclusionAttention
+    ? "ordinary"
+    : "excluded";
+}
+
+function isEligibleUnreadAgentCandidate(
+  agent: AttentionAgent,
+  serverId: string,
+  session: SidebarAttentionSession,
+  finished: boolean,
+  mainControlMode: MainControlUnreadMode,
+  supportsTopicReadState: boolean,
+): boolean {
+  if (agent.archivedAt || agent.background || mainControlMode === "excluded") return false;
+  if (!finished && !(mainControlMode === "topic" && supportsTopicReadState)) return false;
+  return (
+    isRootCandidateInSession(agent, serverId, session) ||
+    (finished && isFinishedChildInWorkspace(agent, serverId, session))
+  );
 }
 
 export function selectSidebarUnreadConclusions(
@@ -393,6 +444,7 @@ export function selectSidebarUnreadConclusions(
   const finishedRows: SidebarAttentionItem[] = [];
   const mirroredSources = new Set<string>();
   let childrenByParent: ReadonlyMap<string, ScopedChildEntry[]> | null = null;
+  const targetQueryClient = options.queryClient ?? queryClient;
 
   for (const [serverId, session] of Object.entries(sessions)) {
     if (!session) continue;
@@ -400,28 +452,48 @@ export function selectSidebarUnreadConclusions(
       session.serverInfo,
       "workspaceTopicReadState",
     );
+    const supportsTeamConclusionAttention = hostSupportsFeature(
+      session.serverInfo,
+      "teamConclusionAttention",
+    );
 
     for (const agent of session.agents.values()) {
-      if (agent.archivedAt || agent.background) continue;
       const finished = isSettledFinished(agent, session);
-      const isTopicMainAgent = isWorkspaceMainControlAgent(agent, session);
-      if (!finished && !(isTopicMainAgent && supportsTopicReadState)) continue;
+      const mainControlMode = resolveMainControlUnreadMode({
+        serverId,
+        agent,
+        session,
+        supportsTopicReadState,
+        supportsTeamConclusionAttention,
+        targetQueryClient,
+      });
       if (
-        !isRootCandidateInSession(agent, serverId, session) &&
-        !(finished && isFinishedChildInWorkspace(agent, serverId, session))
+        !isEligibleUnreadAgentCandidate(
+          agent,
+          serverId,
+          session,
+          finished,
+          mainControlMode,
+          supportsTopicReadState,
+        )
       ) {
         continue;
       }
 
       const base = createAttentionRow(serverId, session, agent, options);
       if (!base) continue;
-      if (isTopicMainAgent) {
+      if (mainControlMode === "topic") {
         if (!supportsTopicReadState) continue;
-        const projected = projectSidebarConclusions(session, base, mirroredSources);
+        const projected = projectSidebarConclusions(
+          session,
+          base,
+          mirroredSources,
+          targetQueryClient,
+        );
         if (projected) retainNewestTopicRows(topicRows, projected);
         continue;
       }
-      if (!finished) continue;
+      if (!finished || !Number.isFinite(base.timestampMs) || base.timestampMs <= 0) continue;
       childrenByParent ??= indexChildrenAcrossHosts(sessions);
       if (isDispatchInProgress({ rootServerId: serverId, root: agent, childrenByParent })) continue;
       finishedRows.push(base);
@@ -512,24 +584,28 @@ export function areSidebarAttentionItemsEqual(
   });
 }
 
+function equalTopicWatermark(
+  left: SeenTopicWatermark | null | undefined,
+  right: SeenTopicWatermark | null | undefined,
+): boolean {
+  return left?.seq === right?.seq && left?.timestampMs === right?.timestampMs;
+}
+
 function equalTopicTargets(
   left: SidebarAttentionItem["topic"],
   right: SidebarAttentionItem["topic"],
 ) {
+  if (left === right) return true;
+  if (!left || !right) return false;
   return (
-    left === right ||
-    Boolean(
-      left &&
-      right &&
-      left.topicKey === right.topicKey &&
-      left.taskId === right.taskId &&
-      left.rootMessageId === right.rootMessageId &&
-      left.itemId === right.itemId &&
-      left.preview === right.preview &&
-      left.epoch === right.epoch &&
-      left.markRead?.seq === right.markRead?.seq &&
-      left.markRead?.timestampMs === right.markRead?.timestampMs,
-    )
+    left.topicKey === right.topicKey &&
+    left.taskId === right.taskId &&
+    left.rootMessageId === right.rootMessageId &&
+    left.itemId === right.itemId &&
+    left.preview === right.preview &&
+    left.epoch === right.epoch &&
+    equalTopicWatermark(left.markRead, right.markRead) &&
+    equalTopicWatermark(left.entryMarkRead, right.entryMarkRead)
   );
 }
 
@@ -537,12 +613,92 @@ export function sidebarAttentionKey(item: SidebarAttentionItem): string {
   return JSON.stringify([item.serverId, item.workspaceId, item.agentId, item.topic?.topicKey]);
 }
 
+export interface WorkspaceEntryTopicUpperBound {
+  timelineKnown: boolean;
+  timelineItemIds: ReadonlySet<string>;
+  timelineMaxSeqByEpoch: ReadonlyMap<string, number>;
+  timelineMaxTimestampMs: number;
+  threadEntriesKnown: boolean;
+  threadEntryIds: ReadonlySet<string>;
+  threadEntriesMaxTimestampMs: number;
+}
+
+function isReplyWithinEntryUpperBound(
+  reply: TopicReplyItem,
+  epoch: string | null,
+  bound: WorkspaceEntryTopicUpperBound | null | undefined,
+): boolean {
+  if (!bound) return true;
+  if (reply.kind === "thread_entry") {
+    return (
+      bound.threadEntriesKnown &&
+      bound.threadEntryIds.has(reply.entry.entryId) &&
+      reply.timestampMs <= bound.threadEntriesMaxTimestampMs
+    );
+  }
+  if (!bound.timelineKnown) return false;
+  if (reply.seq !== null && epoch && reply.epoch === epoch) {
+    const maxSeq = bound.timelineMaxSeqByEpoch.get(epoch);
+    return maxSeq !== undefined && reply.seq <= maxSeq;
+  }
+  return bound.timelineItemIds.has(reply.id) && reply.timestampMs <= bound.timelineMaxTimestampMs;
+}
+
+function collectTopicWatermark(
+  replies: readonly TopicReplyItem[],
+  epoch: string | null,
+  entryUpperBound?: WorkspaceEntryTopicUpperBound | null,
+): SeenTopicWatermark | null {
+  let maxSeq: number | null = null;
+  let maxNonSeqTimestampMs = 0;
+  const fallbackItemIds: string[] = [];
+
+  for (const reply of replies) {
+    if (!reply.isUnread) continue;
+    if (!isReplyWithinEntryUpperBound(reply, epoch, entryUpperBound)) continue;
+    if (reply.kind !== "thread_entry" && reply.epoch && reply.epoch !== epoch) {
+      continue;
+    }
+    const seq = reply.kind !== "thread_entry" && epoch && reply.epoch === epoch ? reply.seq : null;
+    if (seq !== null) {
+      maxSeq = maxSeq === null ? seq : Math.max(maxSeq, seq);
+      fallbackItemIds.push(reply.id);
+      continue;
+    }
+    if (Number.isFinite(reply.timestampMs) && reply.timestampMs > 0) {
+      maxNonSeqTimestampMs = Math.max(maxNonSeqTimestampMs, reply.timestampMs);
+      fallbackItemIds.push(reply.id);
+    }
+  }
+
+  if (maxSeq === null && maxNonSeqTimestampMs <= 0) return null;
+  return {
+    seq: maxSeq,
+    timestampMs: maxNonSeqTimestampMs,
+    fallbackItemIds,
+  };
+}
+
+export function readWatermarkForTopicEntry(
+  topic: TopicUnit,
+  epoch: string | null,
+  entryUpperBound?: WorkspaceEntryTopicUpperBound | null,
+): SeenTopicWatermark | null {
+  const boundedReplies = entryUpperBound
+    ? topic.replies.filter((reply) => isReplyWithinEntryUpperBound(reply, epoch, entryUpperBound))
+    : topic.replies;
+  const { conclusions, reports } = classifyTopicCardReplies(boundedReplies);
+  const readableReplies: TopicReplyItem[] = [...conclusions, ...reports.filter(isReadableReport)];
+  return collectTopicWatermark(readableReplies, epoch, entryUpperBound);
+}
+
 function projectSidebarConclusions(
   session: SidebarAttentionSession,
   base: SidebarAttentionItem,
   mirroredSources: Set<string>,
+  targetQueryClient: QueryClient = queryClient,
 ) {
-  const projection = projectSidebarTopics(session, base);
+  const projection = projectSidebarTopics(session, base, targetQueryClient);
   if (!projection) return null;
   // Read state can arrive before history. Until there is something to inspect, keep the address.
   if (
@@ -562,6 +718,8 @@ function projectSidebarConclusions(
       conclusions.find((reply) => reply.isUnread) ??
       readableReports.find((reply) => reply.isUnread);
     if (!conclusion) continue;
+    const entryMarkRead = readWatermarkForTopicEntry(topic, projection.watermark.epoch);
+    if (!entryMarkRead) continue;
     rows.push({
       ...base,
       title: trimmed(topic.rootPrompt.text) || base.title,
@@ -574,6 +732,7 @@ function projectSidebarConclusions(
         preview: conclusion.kind === "thread_entry" ? conclusion.entry.text : conclusion.text,
         epoch: projection.watermark.epoch,
         markRead: readWatermarkForConclusion(topic, conclusion.id, projection.watermark.epoch),
+        entryMarkRead,
       },
     });
   }
@@ -647,9 +806,13 @@ function recordMirroredReport(
   }
 }
 
-function projectSidebarTopics(session: SidebarAttentionSession, item: SidebarAttentionItem) {
+function projectSidebarTopics(
+  session: SidebarAttentionSession,
+  item: SidebarAttentionItem,
+  targetQueryClient: QueryClient = queryClient,
+) {
   const { serverId, workspaceId, agentId } = item;
-  const readSnapshot = queryClient.getQueryData<WorkspaceTopicReadSnapshot>(
+  const readSnapshot = targetQueryClient.getQueryData<WorkspaceTopicReadSnapshot>(
     workspaceTopicReadQueryKey(serverId, workspaceId, agentId),
   );
   if (!readSnapshot) return null;
@@ -660,7 +823,7 @@ function projectSidebarTopics(session: SidebarAttentionSession, item: SidebarAtt
       ...(session.agentStreamTail?.get(agentId) ?? []),
       ...(session.agentStreamHead?.get(agentId) ?? []),
     ],
-    tasks: queryClient.getQueryData<WorkspaceTaskSummary[]>(
+    tasks: targetQueryClient.getQueryData<WorkspaceTaskSummary[]>(
       workspaceTasksQueryKey(
         serverId,
         workspaceId,
@@ -668,10 +831,10 @@ function projectSidebarTopics(session: SidebarAttentionSession, item: SidebarAtt
         source?.connectionEpoch,
       ),
     ),
-    threadEntries: queryClient.getQueryData<TopicThreadEntry[]>(
+    threadEntries: targetQueryClient.getQueryData<TopicThreadEntry[]>(
       workspaceTopicEntriesQueryKey(serverId, workspaceId, agentId),
     ),
-    topicAnchors: queryClient.getQueryData<TopicAnchorSummary[]>(
+    topicAnchors: targetQueryClient.getQueryData<TopicAnchorSummary[]>(
       workspaceTopicAnchorsQueryKey(serverId, workspaceId, agentId),
     ),
     readSnapshot,
@@ -687,11 +850,556 @@ export function isConfirmedUnreadConclusion(
   return item.navigationOnly !== true;
 }
 
+/**
+ * Whether an unread conclusion item is confirmed and carries valid mark-read coordinates.
+ * Both Dock badge counts and sidebar unread indicators filter through this predicate.
+ */
+export function hasUnreadConclusionCoordinates(item: SidebarAttentionItem): boolean {
+  if (item.kind !== "finished" || !isConfirmedUnreadConclusion(item)) return false;
+  if (item.topic) {
+    const watermark = item.topic.entryMarkRead ?? item.topic.markRead;
+    return Boolean(watermark && (watermark.seq !== null || watermark.timestampMs > 0));
+  }
+  return Boolean(item.agentId && Number.isFinite(item.timestampMs) && item.timestampMs > 0);
+}
+
 export function canMarkSidebarAttentionRead(item: SidebarAttentionItem): boolean {
   return (
     item.kind === "finished" &&
     isConfirmedUnreadConclusion(item) &&
     (!item.topic || !!item.topic.markRead)
+  );
+}
+
+export interface WorkspaceEntryTopicReadTarget {
+  key: string;
+  mainAgentId: string;
+  topicKey: string;
+  epoch: string | null;
+  seq: number | null;
+  timestampMs: number;
+  fallbackItemIds: readonly string[];
+}
+
+export interface WorkspaceEntryAgentReadTarget {
+  key: string;
+  agentId: string;
+  attentionTimestampMs: number;
+  attentionTimestampIso: string | null;
+  isMainControl: boolean;
+}
+
+export interface WorkspaceEntryReadSnapshot {
+  serverId: string;
+  workspaceId: string;
+  workspaceHasTopic: boolean;
+  topicMainAgentId: string | null;
+  topicReadSnapshotLoaded: boolean;
+  entryUpperBound: WorkspaceEntryTopicUpperBound | null;
+  topicTargets: readonly WorkspaceEntryTopicReadTarget[];
+  agentTargets: readonly WorkspaceEntryAgentReadTarget[];
+}
+
+export type WorkspaceEntryReadClient = Pick<
+  NonNullable<SessionState["client"]>,
+  "markWorkspaceTopicRead" | "clearAgentAttention"
+>;
+
+export interface WorkspaceEntryReadSession extends SidebarAttentionSession {
+  agentDetails?: ReadonlyMap<string, AttentionAgent>;
+}
+
+function parseThreadEntryTimestampMs(entry: TopicThreadEntry): number {
+  const updated = Date.parse(entry.updatedAt);
+  if (Number.isFinite(updated) && updated > 0) return updated;
+  const created = Date.parse(entry.createdAt);
+  return Number.isFinite(created) && created > 0 ? created : 0;
+}
+
+function captureWorkspaceEntryTopicUpperBound(input: {
+  serverId: string;
+  workspaceId: string;
+  topicMainAgentId: string;
+  session: WorkspaceEntryReadSession;
+  targetQueryClient: QueryClient;
+  isAgentDataReady?: boolean;
+}): WorkspaceEntryTopicUpperBound {
+  const items = [
+    ...(input.session.agentStreamTail?.get(input.topicMainAgentId) ?? []),
+    ...(input.session.agentStreamHead?.get(input.topicMainAgentId) ?? []),
+  ];
+  const timelineItemIds = new Set<string>();
+  const timelineMaxSeqByEpoch = new Map<string, number>();
+  let timelineMaxTimestampMs = 0;
+
+  for (const item of items) {
+    timelineItemIds.add(item.id);
+    const ts = item.timestamp.getTime();
+    if (Number.isFinite(ts) && ts > timelineMaxTimestampMs) {
+      timelineMaxTimestampMs = ts;
+    }
+    const cursor = item.timelineCursor;
+    if (cursor && typeof cursor.epoch === "string" && typeof cursor.seq === "number") {
+      const prev = timelineMaxSeqByEpoch.get(cursor.epoch);
+      if (prev === undefined || cursor.seq > prev) {
+        timelineMaxSeqByEpoch.set(cursor.epoch, cursor.seq);
+      }
+    }
+  }
+
+  const timelineKnown =
+    items.length > 0 ||
+    input.isAgentDataReady === true ||
+    input.session.agentAuthoritativeHistoryApplied?.get(input.topicMainAgentId) === true;
+
+  const cachedEntries = input.targetQueryClient.getQueryData<TopicThreadEntry[]>(
+    workspaceTopicEntriesQueryKey(input.serverId, input.workspaceId, input.topicMainAgentId),
+  );
+  const threadEntryIds = new Set<string>();
+  let threadEntriesMaxTimestampMs = 0;
+  for (const entry of cachedEntries ?? []) {
+    threadEntryIds.add(entry.entryId);
+    const ts = parseThreadEntryTimestampMs(entry);
+    if (ts > threadEntriesMaxTimestampMs) {
+      threadEntriesMaxTimestampMs = ts;
+    }
+  }
+
+  return {
+    timelineKnown,
+    timelineItemIds,
+    timelineMaxSeqByEpoch,
+    timelineMaxTimestampMs,
+    threadEntriesKnown: cachedEntries !== undefined,
+    threadEntryIds,
+    threadEntriesMaxTimestampMs,
+  };
+}
+
+function collectWorkspaceCandidateAgents(
+  session: WorkspaceEntryReadSession,
+  workspaceId: string,
+  activeAgentId?: string,
+): Map<string, AttentionAgent> {
+  const normalizedTargetWsId = normalizeWorkspaceOpaqueId(workspaceId);
+  const candidatesById = new Map<string, AttentionAgent>();
+  const maybeAdd = (agent: AttentionAgent | undefined) => {
+    if (!agent || agent.archivedAt || agent.background) return;
+    if (normalizeWorkspaceOpaqueId(agent.workspaceId) !== normalizedTargetWsId) return;
+    candidatesById.set(agent.id, agent);
+  };
+  for (const agent of session.agents.values()) {
+    maybeAdd(agent);
+  }
+  if (activeAgentId && !candidatesById.has(activeAgentId)) {
+    maybeAdd(session.agentDetails?.get(activeAgentId));
+  }
+  return candidatesById;
+}
+
+function resolveWorkspaceTopicMainAgentId(input: {
+  useTopicRead: boolean;
+  workspace: WorkspaceDescriptor | undefined;
+  candidatesById: ReadonlyMap<string, AttentionAgent>;
+  serverId: string;
+  session: WorkspaceEntryReadSession;
+}): string | null {
+  if (!input.useTopicRead) return null;
+  const declaredMainId = input.workspace?.topic?.mainAgentId;
+  if (declaredMainId && input.candidatesById.has(declaredMainId)) {
+    return declaredMainId;
+  }
+  for (const agent of input.candidatesById.values()) {
+    if (
+      isMainControlAgent(agent) &&
+      isRootCandidateInSession(agent, input.serverId, input.session)
+    ) {
+      return agent.id;
+    }
+  }
+  return null;
+}
+
+function collectTopicEntryTargets(input: {
+  serverId: string;
+  workspaceId: string;
+  workspace: WorkspaceDescriptor | undefined;
+  session: WorkspaceEntryReadSession;
+  candidatesById: ReadonlyMap<string, AttentionAgent>;
+  topicMainAgentId: string;
+  targetQueryClient: QueryClient;
+  mirroredSources: Set<string>;
+  entryUpperBound: WorkspaceEntryTopicUpperBound | null;
+}): {
+  topicReadSnapshotLoaded: boolean;
+  topicTargets: WorkspaceEntryTopicReadTarget[];
+} {
+  const { serverId, workspaceId, topicMainAgentId, targetQueryClient } = input;
+  const readSnapshot = targetQueryClient.getQueryData<WorkspaceTopicReadSnapshot>(
+    workspaceTopicReadQueryKey(serverId, workspaceId, topicMainAgentId),
+  );
+  const topicTargets: WorkspaceEntryTopicReadTarget[] = [];
+  if (!readSnapshot) {
+    return { topicReadSnapshotLoaded: false, topicTargets };
+  }
+
+  const mainAgent = input.candidatesById.get(topicMainAgentId);
+  const base: SidebarAttentionItem = {
+    kind: "finished",
+    serverId,
+    workspaceId,
+    workspaceKey: `${serverId}:${workspaceId}`,
+    agentId: topicMainAgentId,
+    title: trimmed(mainAgent?.title),
+    workspaceName: trimmed(input.workspace?.title) || trimmed(input.workspace?.name),
+    projectName: null,
+    timestampMs: 0,
+  };
+  const projection = projectSidebarTopics(input.session, base, targetQueryClient);
+  if (!projection) {
+    return { topicReadSnapshotLoaded: true, topicTargets };
+  }
+
+  for (const topic of projection.topics) {
+    if (topic.redirectedTo) continue;
+    const { conclusions, reports } = classifyTopicCardReplies(topic.replies);
+    const readableReports = reports.filter(isReadableReport);
+    for (const reply of readableReports) {
+      recordMirroredReport(input.mirroredSources, base, topic, reply);
+    }
+    if (!topic.hasUnread || !canNotifyTopicConclusion(topic)) continue;
+    const conclusion =
+      conclusions.find((reply) => reply.isUnread) ??
+      readableReports.find((reply) => reply.isUnread);
+    if (!conclusion) continue;
+    const watermark = readWatermarkForTopicEntry(
+      topic,
+      projection.watermark.epoch,
+      input.entryUpperBound,
+    );
+    if (!watermark) continue;
+    topicTargets.push({
+      key: JSON.stringify(["topic", topicMainAgentId, topic.topicKey]),
+      mainAgentId: topicMainAgentId,
+      topicKey: topic.topicKey,
+      epoch: projection.watermark.epoch,
+      seq: watermark.seq,
+      timestampMs: watermark.timestampMs,
+      fallbackItemIds: watermark.fallbackItemIds,
+    });
+  }
+
+  return { topicReadSnapshotLoaded: true, topicTargets };
+}
+
+function readRealAttentionTimestampIso(agent: AttentionAgent): string | null {
+  if (!agent.attentionTimestamp) return null;
+  const ms = agent.attentionTimestamp.getTime();
+  return Number.isFinite(ms) && ms > 0 ? agent.attentionTimestamp.toISOString() : null;
+}
+
+function collectAgentEntryTargets(input: {
+  serverId: string;
+  workspaceId: string;
+  workspace: WorkspaceDescriptor | undefined;
+  session: WorkspaceEntryReadSession;
+  sessions: Readonly<Record<string, WorkspaceEntryReadSession | undefined>>;
+  candidatesById: ReadonlyMap<string, AttentionAgent>;
+  excludedAgentId: string | null;
+  mirroredSources: ReadonlySet<string>;
+}): WorkspaceEntryAgentReadTarget[] {
+  const { serverId, workspaceId, session, sessions } = input;
+  const workspaceName = trimmed(input.workspace?.title) || trimmed(input.workspace?.name);
+  const agentTargets: WorkspaceEntryAgentReadTarget[] = [];
+  let childrenByParent: ReadonlyMap<string, ScopedChildEntry[]> | null = null;
+
+  for (const agent of input.candidatesById.values()) {
+    if (agent.id === input.excludedAgentId || !isSettledFinished(agent, session)) continue;
+    const eligible =
+      isRootCandidateInSession(agent, serverId, session) ||
+      isFinishedChildInWorkspace(agent, serverId, session);
+    if (!eligible) continue;
+
+    const timestampMs = (agent.attentionTimestamp ?? agent.updatedAt).getTime();
+    if (!Number.isFinite(timestampMs) || timestampMs <= 0) continue;
+    childrenByParent ??= indexChildrenAcrossHosts(sessions);
+    if (isDispatchInProgress({ rootServerId: serverId, root: agent, childrenByParent })) continue;
+
+    const item: SidebarAttentionItem = {
+      kind: "finished",
+      serverId,
+      workspaceId,
+      workspaceKey: `${serverId}:${workspaceId}`,
+      agentId: agent.id,
+      title: trimmed(agent.title),
+      workspaceName,
+      projectName: null,
+      timestampMs,
+    };
+    if (!isStandaloneConclusion(item, sessions, input.mirroredSources)) continue;
+    agentTargets.push({
+      key: JSON.stringify(["agent", agent.id]),
+      agentId: agent.id,
+      attentionTimestampMs: timestampMs,
+      attentionTimestampIso: readRealAttentionTimestampIso(agent),
+      isMainControl: isMainControlAgent(agent),
+    });
+  }
+
+  return agentTargets;
+}
+
+export function captureWorkspaceEntryReadSnapshot(input: {
+  serverId: string;
+  workspaceId: string;
+  sessions?: Readonly<Record<string, WorkspaceEntryReadSession | undefined>>;
+  queryClient?: QueryClient;
+  activeAgentId?: string;
+  isAgentDataReady?: boolean;
+}): WorkspaceEntryReadSnapshot {
+  const { serverId, workspaceId } = input;
+  const sessions = input.sessions ?? useSessionStore.getState().sessions;
+  const targetQueryClient = input.queryClient ?? queryClient;
+  const session = sessions[serverId];
+  if (!session) {
+    return {
+      serverId,
+      workspaceId,
+      workspaceHasTopic: false,
+      topicMainAgentId: null,
+      topicReadSnapshotLoaded: true,
+      entryUpperBound: null,
+      topicTargets: [],
+      agentTargets: [],
+    };
+  }
+
+  const workspaceKey = resolveWorkspaceMapKeyByIdentity({
+    workspaces: session.workspaces,
+    workspaceId,
+  });
+  const workspace = workspaceKey === null ? undefined : session.workspaces.get(workspaceKey);
+  const workspaceHasTopic = Boolean(workspace?.topic);
+  const useTopicRead =
+    workspaceHasTopic && hostSupportsFeature(session.serverInfo, "workspaceTopicReadState");
+  const candidatesById = collectWorkspaceCandidateAgents(session, workspaceId, input.activeAgentId);
+  const topicMainAgentId = resolveWorkspaceTopicMainAgentId({
+    useTopicRead,
+    workspace,
+    candidatesById,
+    serverId,
+    session,
+  });
+  const entryUpperBound =
+    useTopicRead && topicMainAgentId
+      ? captureWorkspaceEntryTopicUpperBound({
+          serverId,
+          workspaceId,
+          topicMainAgentId,
+          session,
+          targetQueryClient,
+          isAgentDataReady: input.isAgentDataReady,
+        })
+      : null;
+
+  const mirroredSources = new Set<string>();
+  const topicResult =
+    useTopicRead && topicMainAgentId
+      ? collectTopicEntryTargets({
+          serverId,
+          workspaceId,
+          workspace,
+          session,
+          candidatesById,
+          topicMainAgentId,
+          targetQueryClient,
+          mirroredSources,
+          entryUpperBound,
+        })
+      : { topicReadSnapshotLoaded: true, topicTargets: [] };
+
+  const agentTargets = collectAgentEntryTargets({
+    serverId,
+    workspaceId,
+    workspace,
+    session,
+    sessions,
+    candidatesById,
+    excludedAgentId: useTopicRead ? topicMainAgentId : null,
+    mirroredSources,
+  });
+
+  return {
+    serverId,
+    workspaceId,
+    workspaceHasTopic,
+    topicMainAgentId,
+    topicReadSnapshotLoaded: topicResult.topicReadSnapshotLoaded,
+    entryUpperBound,
+    topicTargets: topicResult.topicTargets,
+    agentTargets,
+  };
+}
+
+/**
+ * Hydrates topic targets once a cold topic-read snapshot arrives, strictly bounded by the
+ * upper bound frozen at workspace entry so arrivals during loading are never swallowed.
+ */
+export function hydrateWorkspaceEntryReadSnapshot(
+  existing: WorkspaceEntryReadSnapshot,
+  input: {
+    sessions?: Readonly<Record<string, WorkspaceEntryReadSession | undefined>>;
+    queryClient?: QueryClient;
+    activeAgentId?: string;
+  } = {},
+): WorkspaceEntryReadSnapshot {
+  const { serverId, workspaceId } = existing;
+  if (!existing.workspaceHasTopic || !existing.topicMainAgentId) {
+    return { ...existing, topicReadSnapshotLoaded: true };
+  }
+  const sessions = input.sessions ?? useSessionStore.getState().sessions;
+  const targetQueryClient = input.queryClient ?? queryClient;
+  const session = sessions[serverId];
+  if (!session) {
+    return { ...existing, topicReadSnapshotLoaded: true, topicTargets: [] };
+  }
+  const workspaceKey = resolveWorkspaceMapKeyByIdentity({
+    workspaces: session.workspaces,
+    workspaceId,
+  });
+  const workspace = workspaceKey === null ? undefined : session.workspaces.get(workspaceKey);
+  const candidatesById = collectWorkspaceCandidateAgents(session, workspaceId, input.activeAgentId);
+  const mirroredSources = new Set<string>();
+  const topicResult = collectTopicEntryTargets({
+    serverId,
+    workspaceId,
+    workspace,
+    session,
+    candidatesById,
+    topicMainAgentId: existing.topicMainAgentId,
+    targetQueryClient,
+    mirroredSources,
+    entryUpperBound: existing.entryUpperBound,
+  });
+  return {
+    ...existing,
+    topicReadSnapshotLoaded: topicResult.topicReadSnapshotLoaded,
+    topicTargets: topicResult.topicTargets,
+  };
+}
+
+export interface ClearWorkspaceEntryReadResult {
+  clearedKeys: string[];
+  failedKeys: string[];
+  skippedKeys: string[];
+}
+
+export async function clearWorkspaceEntryReadSnapshot(input: {
+  snapshot: WorkspaceEntryReadSnapshot;
+  queryClient?: QueryClient;
+  alreadyClearedKeys?: ReadonlySet<string>;
+  getSessions?: () => Readonly<Record<string, WorkspaceEntryReadSession | undefined>>;
+  getOnlineClient?: (serverId: string) => WorkspaceEntryReadClient | null;
+}): Promise<ClearWorkspaceEntryReadResult> {
+  const { snapshot, alreadyClearedKeys } = input;
+  const targetQueryClient = input.queryClient ?? queryClient;
+  const getSessions = input.getSessions ?? (() => useSessionStore.getState().sessions);
+  const getOnlineClient =
+    input.getOnlineClient ??
+    ((serverId: string) => {
+      const runtimeSnapshot = getHostRuntimeStore().getSnapshot(serverId);
+      return runtimeSnapshot?.connectionStatus === "online" ? runtimeSnapshot.client : null;
+    });
+
+  const clearedKeys: string[] = [];
+  const failedKeys: string[] = [];
+  const skippedKeys: string[] = [];
+
+  const topicTasks = snapshot.topicTargets
+    .filter((target) => !alreadyClearedKeys?.has(target.key))
+    .map(async (target) => {
+      const client = getOnlineClient(snapshot.serverId);
+      if (!client) {
+        failedKeys.push(target.key);
+        return;
+      }
+      try {
+        const response = await client.markWorkspaceTopicRead({
+          workspaceId: snapshot.workspaceId,
+          mainAgentId: target.mainAgentId,
+          topicKey: target.topicKey,
+          mode: "read",
+          ...(target.epoch !== undefined ? { epoch: target.epoch } : {}),
+          ...(target.seq !== null ? { seq: target.seq } : {}),
+          ...(target.timestampMs > 0 ? { timestampMs: target.timestampMs } : {}),
+        });
+        if (response.error || !response.snapshot) {
+          failedKeys.push(target.key);
+          return;
+        }
+        applyTopicReadSnapshotToCache(targetQueryClient, snapshot.serverId, response.snapshot);
+        clearedKeys.push(target.key);
+      } catch {
+        failedKeys.push(target.key);
+      }
+    });
+
+  const agentTasks = snapshot.agentTargets
+    .filter((target) => !alreadyClearedKeys?.has(target.key))
+    .map(async (target) => {
+      const sessions = getSessions();
+      const session = sessions[snapshot.serverId];
+      const agent =
+        session?.agents.get(target.agentId) ?? session?.agentDetails?.get(target.agentId);
+      if (!session || !agent || !isSettledFinished(agent, session)) {
+        skippedKeys.push(target.key);
+        return;
+      }
+      const currentTimestampIso = readRealAttentionTimestampIso(agent);
+      if (
+        !hostSupportsFeature(session.serverInfo, "teamConclusionAttention") ||
+        !target.attentionTimestampIso ||
+        currentTimestampIso !== target.attentionTimestampIso
+      ) {
+        // Guarded automatic entry clear requires server support and a matching real ISO timestamp.
+        // Never fall back to unconditional clearing or optimistic mutation on legacy hosts.
+        skippedKeys.push(target.key);
+        return;
+      }
+      const client = getOnlineClient(snapshot.serverId);
+      if (!client) {
+        failedKeys.push(target.key);
+        return;
+      }
+      try {
+        await client.clearAgentAttention(target.agentId, {
+          workspaceId: snapshot.workspaceId,
+          attentionTimestamp: target.attentionTimestampIso,
+        });
+        clearedKeys.push(target.key);
+      } catch {
+        failedKeys.push(target.key);
+      }
+    });
+
+  await Promise.allSettled([...topicTasks, ...agentTasks]);
+  return { clearedKeys, failedKeys, skippedKeys };
+}
+
+function shouldSkipSidebarAgentClear(
+  session: SessionState,
+  workspaceId: string,
+  agent: AttentionAgent,
+): boolean {
+  const workspaceKey = resolveWorkspaceMapKeyByIdentity({
+    workspaces: session.workspaces,
+    workspaceId,
+  });
+  const workspace = workspaceKey === null ? undefined : session.workspaces.get(workspaceKey);
+  return Boolean(
+    workspace?.topic &&
+    isMainControlAgent(agent) &&
+    hostSupportsFeature(session.serverInfo, "workspaceTopicReadState"),
   );
 }
 
@@ -719,14 +1427,10 @@ export async function clearSidebarAttention(items: readonly SidebarAttentionItem
         return;
       }
       const session = sessions[serverId];
-      const agent = session?.agents.get(agentId) ?? session?.agentDetails.get(agentId);
+      const agent = session?.agents.get(agentId) ?? session?.agentDetails?.get(agentId);
       if (!session || !agent || !isSettledFinished(agent, session)) return;
       if ((agent.attentionTimestamp ?? agent.updatedAt).getTime() !== item.timestampMs) return;
-      if (
-        isMainControlAgent(agent) &&
-        hostSupportsFeature(session.serverInfo, "workspaceTopicReadState")
-      )
-        return;
+      if (shouldSkipSidebarAgentClear(session, workspaceId, agent)) return;
       const client = runtime.getSnapshot(serverId)?.client;
       if (client) await client.clearAgentAttention(agentId);
     }),

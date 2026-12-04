@@ -480,7 +480,7 @@ test("summarizes only the selected workspace and releases a failed cold reader",
     });
     expect(result.entries[2]).toMatchObject({ title: "Incomplete history", firstUserPrompt: null });
     expect(result.summaryText).toContain("## Active Sessions");
-    expect(result.summaryText).toContain("## Closed Sessions");
+    expect(result.summaryText).toContain("## Inactive Sessions");
     expect(result.summaryText).toContain("src/example.ts");
     expect(result.summaryText).not.toMatch(/Add coverage|Added coverage|Run tests/);
     expect(result.attachment.text).toBe(

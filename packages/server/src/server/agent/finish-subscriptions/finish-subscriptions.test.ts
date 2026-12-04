@@ -193,6 +193,8 @@ async function missingReportScenario(
   let allowWrite: Promise<void> | undefined;
   let running = false;
   let awaitingPermission = false;
+  let coordinating = false;
+  let notifyAgentState = () => {};
   let stop: (agentId: string) => void = () => {};
   const parentListeners = new Set<(agentId: string, releaseInbox: boolean) => void>();
   let beforeHandoff: (() => Promise<void>) | undefined;
@@ -285,6 +287,13 @@ async function missingReportScenario(
     missingParentReports: {
       active: () => active,
       parentAwaitingPermission: () => awaitingPermission,
+      isCoordinating: () => coordinating,
+      subscribeAgentState(listener) {
+        notifyAgentState = listener;
+        return () => {
+          notifyAgentState = () => {};
+        };
+      },
       subscribe(listener) {
         notify = listener;
         return () => {
@@ -309,6 +318,10 @@ async function missingReportScenario(
     dispatch,
     validations,
     durableWriteStarted,
+    setCoordinating(value: boolean) {
+      coordinating = value;
+      notifyAgentState();
+    },
     setWrite: (write: Promise<void>) => {
       allowWrite = write;
     },
@@ -336,6 +349,38 @@ async function missingReportScenario(
     },
   };
 }
+
+test.each([false, true])(
+  "a coordinating child defers the reminder until descendants settle (reported %s)",
+  async (reported) => {
+    const s = await missingReportScenario();
+    try {
+      s.setCoordinating(true);
+      s.terminal("ended");
+      const readUnreported = vi.spyOn(s.dispatch, "readUnreported");
+      expect(s.service.hasPendingForCaller(intent.callerAgentId)).toBe(true);
+      if (reported) {
+        await s.service.queueParentReport(intent, {
+          status: "completed",
+          summary: "The descendants finished.",
+          turnId: s.dispatch.runToken,
+        });
+      }
+      expect(readUnreported).not.toHaveBeenCalled();
+      s.setCoordinating(false);
+      if (!reported) {
+        await expect.poll(() => s.enqueue.mock.calls.length).toBe(1);
+        s.runQueue();
+        await expect.poll(() => s.seen[0]?.text).toContain("Missing parent report");
+      }
+      await expect.poll(() => s.service.hasPendingForCaller(intent.callerAgentId)).toBe(false);
+      expect(s.enqueue).toHaveBeenCalledTimes(reported ? 0 : 1);
+    } finally {
+      await s.service.close();
+      await s.messages.close();
+    }
+  },
+);
 
 test("missing parent report loses the race to a durable report captured in the exact turn", async () => {
   const s = await missingReportScenario();
@@ -532,6 +577,51 @@ test.each(["before queueing", "after queueing"] as const)(
         .toEqual([expect.stringContaining("ended its turn without calling report_to_parent")]);
     } finally {
       graceCheck.resolve();
+      await s.service.close();
+      await s.messages.close();
+    }
+  },
+);
+
+test.each(["settles", "reports"] as const)(
+  "a newly active descendant parks a reserved missing parent report until it %s",
+  async (descendantResult) => {
+    const s = await missingReportScenario();
+    const handoffStarted = deferred<void>();
+    const continueHandoff = deferred<void>();
+    const handoff = vi.fn(async () => {
+      handoffStarted.resolve();
+      await continueHandoff.promise;
+    });
+    try {
+      s.setBeforeHandoff(handoff);
+      s.terminal("ended");
+      await expect.poll(() => s.enqueue.mock.calls.length).toBe(1);
+      s.runQueue();
+      await handoffStarted.promise;
+      s.setCoordinating(true);
+      continueHandoff.resolve();
+      s.runQueue();
+      await s.messages.waitForDispatch(intent.callerAgentId, new AbortController().signal);
+      expect(s.seen).toEqual([]);
+      expect(handoff).toHaveBeenCalledOnce();
+
+      if (descendantResult === "reports") {
+        await s.service.queueParentReport(intent, {
+          status: "completed",
+          summary: "The new descendant finished.",
+          turnId: s.dispatch.turnId,
+        });
+        await expect.poll(() => s.confirmed).toMatchObject([{ parentReportStatus: "completed" }]);
+      }
+      s.setCoordinating(false);
+      await s.messages.waitForDispatch(intent.callerAgentId, new AbortController().signal);
+      expect(s.seen.map(({ text }) => text)).toEqual(
+        descendantResult === "reports" ? [] : [expect.stringContaining("Missing parent report")],
+      );
+      expect(s.enqueue).toHaveBeenCalledOnce();
+    } finally {
+      continueHandoff.resolve();
       await s.service.close();
       await s.messages.close();
     }

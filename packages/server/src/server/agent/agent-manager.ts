@@ -1330,7 +1330,7 @@ interface ManagedAgentBase extends StoredAgentTurnState {
   sessionMetrics?: AgentMetric[];
   lastError?: string;
   attention: AttentionState;
-  lastMainAttentionTimestampMs?: number;
+  lastAttentionTimestampMs?: number;
   foregroundTurnWaiters: Set<ForegroundTurnWaiter>;
   finalizedForegroundTurnIds: Set<string>;
   unsubscribeSession: (() => void) | null;
@@ -1405,6 +1405,20 @@ export type ManagedAgent =
   | ManagedAgentRunning
   | ManagedAgentError
   | ManagedAgentClosed;
+
+export interface ParentReportDeliveryState {
+  workspaceId: string;
+  childAgentId: string;
+  recipientAgentId: string;
+  reportId: string;
+  reportStatus: "completed" | "blocked";
+  deliveryStatus: "queued" | "delivered" | "unconfirmed";
+  reportedAt: string;
+}
+
+export type WorkspaceSessionAgent = ManagedAgent & {
+  latestParentReport?: ParentReportDeliveryState;
+};
 
 export interface AgentMetricsSnapshot {
   total: number;
@@ -1944,12 +1958,20 @@ class SummaryTimelineReadPool {
   }
 }
 
-interface TeamConclusionAttentionExpectation {
+interface WorkspaceAttentionIdentity {
   workspaceId: string;
   attentionTimestamp: string;
+}
+
+interface TeamConclusionAttentionExpectation extends WorkspaceAttentionIdentity {
   reason?: "finished";
   delegationTurn?: TurnBinding["turn"];
 }
+
+type AttentionClearCondition =
+  | { kind: "teamConclusion"; expected: TeamConclusionAttentionExpectation }
+  | { kind: "visibleFinishedSession"; expected: WorkspaceAttentionIdentity };
+const attentionTimestampSchema = z.iso.datetime();
 
 export class AgentManager {
   private topicControlObserver?: TopicControlObserver;
@@ -2624,6 +2646,18 @@ export class AgentManager {
     return (this.agents.get(agentId)?.pendingPermissions.size ?? 0) > 0;
   }
 
+  getReportRecipientActivity(agentId: string) {
+    const agent = this.agents.get(agentId);
+    const run = this.runs.getPendingRun(agentId);
+    return {
+      provider: agent?.provider ?? null,
+      turnId:
+        agent?.activeForegroundTurnId ??
+        agent?.activeTurnId ??
+        (run?.start.status === "started" ? run.start.turnId : null),
+    };
+  }
+
   /**
    * The agent's session can take a prompt into a running turn. A session declares it by offering
    * steerActiveTurn. A provider can still refuse one steer; the prompt then replaces the turn.
@@ -2696,10 +2730,40 @@ export class AgentManager {
     return this.subscribers.size;
   }
 
-  listAgents(options?: { includeInternal?: boolean }): ManagedAgent[] {
+  private readonly latestParentReports = new Map<string, ParentReportDeliveryState>();
+
+  observeParentReportDelivery(state: ParentReportDeliveryState): void {
+    const previous = this.latestParentReports.get(state.childAgentId);
+    if (
+      previous?.reportId === state.reportId ||
+      !previous ||
+      previous.reportedAt <= state.reportedAt
+    ) {
+      if (previous?.reportId === state.reportId && previous.deliveryStatus === "delivered") return;
+      this.latestParentReports.set(state.childAgentId, state);
+    }
+  }
+
+  listAgents(options?: {
+    includeInternal?: boolean;
+    includeParentReports?: boolean;
+  }): WorkspaceSessionAgent[] {
     return Array.from(this.agents.values())
       .filter((agent) => options?.includeInternal === true || !agent.internal)
-      .map((agent) => Object.assign({}, agent));
+      .map((agent) => {
+        const snapshot: WorkspaceSessionAgent = Object.assign({}, agent);
+        if (!options?.includeParentReports) return snapshot;
+        const report = this.latestParentReports.get(agent.id);
+        const parent = getParentAddressFromLabels(agent.labels, this.serverId ?? "self");
+        if (
+          report &&
+          report.workspaceId === agent.workspaceId &&
+          parent?.agentId === report.recipientAgentId &&
+          parent.serverId === (this.serverId ?? "self")
+        )
+          snapshot.latestParentReport = report;
+        return snapshot;
+      });
   }
 
   /** Archived internal agents still readable by id; see getRetiredInternalAgent. */
@@ -8027,6 +8091,15 @@ export class AgentManager {
     return this.runLifecycleMutation(agentId, () => this.clearAgentAttentionUnlocked(agentId));
   }
 
+  clearVisibleFinishedSessionAttention(
+    agentId: string,
+    expected: WorkspaceAttentionIdentity,
+  ): Promise<void> {
+    return this.runLifecycleMutation(agentId, () =>
+      this.clearAgentAttentionUnlocked(agentId, { kind: "visibleFinishedSession", expected }),
+    );
+  }
+
   async clearTeamConclusionAttention(
     agentId: string,
     expected: TeamConclusionAttentionExpectation,
@@ -8035,7 +8108,7 @@ export class AgentManager {
     return this.runLifecycleMutation(agentId, async () => {
       if (expected.delegationTurn && !checkCoverage) return;
       if (checkCoverage && !(await checkCoverage())) return;
-      await this.clearAgentAttentionUnlocked(agentId, expected);
+      await this.clearAgentAttentionUnlocked(agentId, { kind: "teamConclusion", expected });
     });
   }
 
@@ -8134,18 +8207,54 @@ export class AgentManager {
     );
   }
 
+  private matchesLiveAttentionClear(
+    agent: ManagedAgent,
+    { kind, expected }: AttentionClearCondition,
+  ) {
+    if (kind === "teamConclusion" || isMainControlAgentLabels(agent.labels))
+      return this.matchesLiveTeamConclusion(agent, expected);
+    return (
+      agent.workspaceId === expected.workspaceId &&
+      raisesAttention(agent) &&
+      unreadAttentionReason(agent.lifecycle) === "finished" &&
+      !agent.activeTurnId &&
+      !this.hasInFlightRun(agent.id) &&
+      agent.pendingPermissions.size === 0 &&
+      agent.attention.requiresAttention &&
+      agent.attention.attentionReason === "finished" &&
+      agent.attention.attentionTimestamp.toISOString() === expected.attentionTimestamp
+    );
+  }
+
+  private matchesStoredAttentionClear(
+    record: StoredAgentRecord,
+    { kind, expected }: AttentionClearCondition,
+  ) {
+    if (kind === "teamConclusion" || isMainControlAgentLabels(record.labels))
+      return this.matchesStoredTeamConclusion(record, expected);
+    return (
+      record.workspaceId === expected.workspaceId &&
+      !record.background &&
+      unreadAttentionReason(record.lastStatus) === "finished" &&
+      !this.hasInFlightRun(record.id) &&
+      record.attentionReason === "finished" &&
+      attentionTimestampSchema.safeParse(expected.attentionTimestamp).success &&
+      record.attentionTimestamp === expected.attentionTimestamp
+    );
+  }
+
   private async clearAgentAttentionUnlocked(
     agentId: string,
-    expected?: TeamConclusionAttentionExpectation,
+    condition?: AttentionClearCondition,
   ): Promise<void> {
-    if (expected) {
-      const workspace = await this.workspaceRegistry?.get(expected.workspaceId);
+    if (condition) {
+      const workspace = await this.workspaceRegistry?.get(condition.expected.workspaceId);
       if (!workspace || workspace.archivedAt) return;
     }
 
     const agent = this.agents.get(agentId);
     if (agent) {
-      if (expected && !this.matchesLiveTeamConclusion(agent, expected)) return;
+      if (condition && !this.matchesLiveAttentionClear(agent, condition)) return;
       if (agent.attention.requiresAttention) {
         agent.attention = { requiresAttention: false };
         await this.persistSnapshot(agent);
@@ -8159,7 +8268,7 @@ export class AgentManager {
     if (!record || record.internal || record.archivedAt || record.requiresAttention !== true) {
       return;
     }
-    if (expected && !this.matchesStoredTeamConclusion(record, expected)) return;
+    if (condition && !this.matchesStoredAttentionClear(record, condition)) return;
     const nextRecord: StoredAgentRecord = {
       ...record,
       updatedAt: this.nextStoredUpdatedAt(record),
@@ -9073,11 +9182,51 @@ export class AgentManager {
         return child ? [...(this.explicitParentDispatches.get(child) ?? [])] : [];
       },
       parentAwaitingPermission: (callerId) => this.hasPendingPermissions(callerId),
+      isCoordinating: (childId, callerId) => this.isDelegatingChildWork(childId, callerId),
+      subscribeAgentState: (notify) =>
+        this.subscribe(
+          (event) => {
+            if (event.type === "agent_state" || event.type === "agent_removed") notify();
+          },
+          { replayState: false },
+        ),
       subscribe: (listener) => {
         this.missingParentReportListeners.add(listener);
         return () => this.missingParentReportListeners.delete(listener);
       },
     };
+  }
+
+  private isDelegatingChildWork(childId: string, callerId: string): boolean {
+    const child = this.agents.get(childId);
+    const caller = this.agents.get(callerId);
+    if (!child?.workspaceId) return false;
+    const workspaceId = child.workspaceId;
+    const serverId = this.serverId ?? "self";
+    if (caller?.workspaceId !== workspaceId || !isMainControlAgentLabels(caller.labels))
+      return false;
+    const localParentId = (agent: ManagedAgent) => {
+      const address = getParentAddressFromLabels(agent.labels, serverId);
+      return address?.serverId === serverId ? address.agentId : undefined;
+    };
+    if (localParentId(child) !== callerId) return false;
+    for (const descendant of this.agents.values()) {
+      if (
+        descendant.workspaceId !== workspaceId ||
+        descendant.internal ||
+        descendant.background ||
+        !(descendant.lifecycle === "initializing" || this.hasInFlightRun(descendant.id))
+      )
+        continue;
+      const visited = new Set([descendant.id]);
+      for (let parentId = localParentId(descendant); parentId && !visited.has(parentId); ) {
+        if (parentId === childId) return true;
+        visited.add(parentId);
+        const parent = this.agents.get(parentId);
+        parentId = parent?.workspaceId === workspaceId ? localParentId(parent) : undefined;
+      }
+    }
+    return false;
   }
 
   private isLegacyExplicitDispatchIngress(
@@ -18129,12 +18278,11 @@ export class AgentManager {
   }
 
   private nextAttentionTimestamp(agent: ManagedAgent): Date {
-    if (!isMainControlAgentLabels(agent.labels)) return new Date();
     const previous = agent.attention.requiresAttention
       ? agent.attention.attentionTimestamp.getTime()
       : 0;
-    const next = Math.max(Date.now(), previous + 1, (agent.lastMainAttentionTimestampMs ?? 0) + 1);
-    agent.lastMainAttentionTimestampMs = next;
+    const next = Math.max(Date.now(), previous + 1, (agent.lastAttentionTimestampMs ?? 0) + 1);
+    agent.lastAttentionTimestampMs = next;
     return new Date(next);
   }
 
@@ -18158,10 +18306,12 @@ export class AgentManager {
     if (agent.attention.requiresAttention) {
       if (
         finished &&
-        (isMainControlAgentLabels(agent.labels) || getParentAgentIdFromLabels(agent.labels)) &&
-        agent.attention.attentionReason !== "permission"
+        agent.attention.attentionReason !== "permission" &&
+        (agent.attention.attentionReason === "finished" ||
+          isMainControlAgentLabels(agent.labels) ||
+          getParentAgentIdFromLabels(agent.labels))
       ) {
-        // A later team conclusion has its own receipt, even if the previous one is unread.
+        // A later completion must invalidate a pending read of the earlier one.
         agent.attention = {
           requiresAttention: true,
           attentionReason: agent.attention.attentionReason,
@@ -18170,8 +18320,6 @@ export class AgentManager {
         if (agent.attention.attentionReason === "finished") {
           this.broadcastAgentAttention(agent, "finished");
         }
-      } else if (finished && agent.attention.attentionReason === "finished") {
-        this.broadcastAgentAttention(agent, "finished");
       }
       return;
     }

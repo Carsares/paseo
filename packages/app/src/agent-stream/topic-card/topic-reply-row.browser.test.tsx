@@ -145,3 +145,24 @@ it("renders a long silent report as plain preview and restores complete Markdown
   fireEvent.click(highlights.getByRole("button", { name: "Show evidence" }));
   expect(highlights.getByText("**Final evidence**")).toBeTruthy();
 });
+
+it("removes the queued report badge from the same row when main control receives it", () => {
+  const reply = silentReport("Report body");
+  const queryClient = new QueryClient();
+  const onOpenAgentBeside = vi.fn();
+  const tree = (item: typeof reply) => (
+    <QueryClientProvider client={queryClient}>
+      <TopicReplyRow reply={item} onOpenAgentBeside={onOpenAgentBeside} />
+    </QueryClientProvider>
+  );
+  const blockedEntry = { ...reply.entry, reportStatus: "blocked" as const };
+  const view = render(tree({ ...reply, entry: { ...blockedEntry, status: "queued" } }));
+  const row = view.getByTestId("topic-reply-thread-silent");
+  expect(within(row).getByText("Blocked")).toBeTruthy();
+  expect(within(row).getByText("Queued report")).toBeTruthy();
+
+  view.rerender(tree({ ...reply, entry: { ...blockedEntry, status: "completed" } }));
+  expect(view.getByTestId("topic-reply-thread-silent")).toBe(row);
+  expect(within(row).getByText("Blocked")).toBeTruthy();
+  expect(within(row).queryByText("Queued report")).toBeNull();
+});

@@ -65,8 +65,10 @@ import type {
   ResolveBurstTopicDelivery,
 } from "@/composer/types";
 import React, {
+  createContext,
   memo,
   type ReactNode,
+  useContext,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -95,8 +97,20 @@ import { ArchivedAgentCallout } from "@/components/archived-agent-callout";
 import { ComposerDock } from "@/composer/dock";
 import { FileDropZone } from "@/components/file-drop/file-drop-zone";
 import { useRetainedPanelActive } from "@/components/retained-panel";
-import { useAppVisible } from "@/hooks/use-app-visible";
+import { useAppActivelyFocused, useAppVisible } from "@/hooks/use-app-visible";
 import { selectWorkspace } from "@/stores/session-store-hooks/selectors";
+import {
+  TopicViewportReadCapContext,
+  type TopicViewportReadCap,
+} from "@/agent-stream/topic-card/use-topic-viewport-read";
+import {
+  captureWorkspaceEntryReadSnapshot,
+  clearWorkspaceEntryReadSnapshot,
+  hydrateWorkspaceEntryReadSnapshot,
+  type WorkspaceEntryReadSnapshot,
+} from "@/components/sidebar/sidebar-unread-conclusions";
+import { useWorkspaceTopicReadState, workspaceTopicReadQueryKey } from "@/topic-read/queries";
+import { workspaceTopicEntriesQueryKey } from "@/topic-threads/queries";
 import { RetainedChatContent } from "./retained-chat-content";
 import { Composer } from "@/composer";
 import type { ComposerReplyContext } from "@/composer/quote-card";
@@ -233,6 +247,8 @@ interface ChatAgentSelectedState extends ChatAgentStateShape {
   archivedAt: Date | null;
   requiresAttention: boolean;
   attentionReason: Agent["attentionReason"] | null;
+  attentionTimestampMs: number | null;
+  attentionTimestampIso: string | null;
 }
 
 function resolveChatAgentFromSession(
@@ -273,6 +289,8 @@ const EMPTY_CHAT_AGENT_STATE: ChatAgentSelectedState = {
   archivedAt: null,
   requiresAttention: false,
   attentionReason: null,
+  attentionTimestampMs: null,
+  attentionTimestampIso: null,
 };
 
 function selectChatAgentState(
@@ -282,6 +300,11 @@ function selectChatAgentState(
 ): ChatAgentSelectedState {
   const agent = resolveChatAgentFromSession(state, serverId, agentId);
   if (!agent) return EMPTY_CHAT_AGENT_STATE;
+  const rawAttentionMs = agent.attentionTimestamp?.getTime() ?? Number.NaN;
+  const attentionTimestampIso =
+    agent.attentionTimestamp && Number.isFinite(rawAttentionMs) && rawAttentionMs > 0
+      ? agent.attentionTimestamp.toISOString()
+      : null;
   return {
     serverId: agent.serverId,
     id: agent.id,
@@ -301,6 +324,8 @@ function selectChatAgentState(
     archivedAt: agent.archivedAt ?? null,
     requiresAttention: agent.requiresAttention ?? false,
     attentionReason: agent.attentionReason ?? null,
+    attentionTimestampMs: (agent.attentionTimestamp ?? agent.updatedAt)?.getTime() ?? null,
+    attentionTimestampIso,
   };
 }
 
@@ -825,12 +850,378 @@ function useSuppressTopicFocusClear(
   agentId: string | undefined,
 ): boolean {
   const isTopicMainControl = useSessionStore((state) => {
+    const workspace = selectWorkspace(state, serverId, workspaceId);
+    if (!workspace?.topic) return false;
     const agent = resolveChatAgentFromSession(state, serverId, agentId);
     return Boolean(agent && isWorkspaceRootAgent(agent, workspaceId) && isMainControlAgent(agent));
   });
   const supportsTopicReadState = useHostFeature(serverId, "workspaceTopicReadState");
-  const topicViewMode = useTopicStreamMode(serverId, agentId);
-  return isTopicMainControl && supportsTopicReadState && topicViewMode === "topics";
+  return isTopicMainControl && supportsTopicReadState;
+}
+
+interface EntryReadSessionState {
+  snapshot: WorkspaceEntryReadSnapshot;
+  clearedKeys: Set<string>;
+  inFlight: boolean;
+  lastAttemptToken: string | null;
+}
+
+function isTopicReadQueriesReady(input: {
+  useTopicRead: boolean;
+  hasSnapshot: boolean;
+  isLoading: boolean;
+  topicReadStatus: string | undefined;
+  topicEntriesStatus: string | undefined;
+  topicEntriesFetchStatus: string | undefined;
+}): boolean {
+  if (!input.useTopicRead) return true;
+  return (
+    input.hasSnapshot &&
+    !input.isLoading &&
+    input.topicReadStatus !== "error" &&
+    input.topicEntriesStatus !== "error" &&
+    input.topicEntriesFetchStatus !== "fetching"
+  );
+}
+
+function hasPendingEntryReadTargets(session: EntryReadSessionState): boolean {
+  return (
+    session.snapshot.topicTargets.some((target) => !session.clearedKeys.has(target.key)) ||
+    session.snapshot.agentTargets.some((target) => !session.clearedKeys.has(target.key))
+  );
+}
+
+function createEntryReadSession(snapshot: WorkspaceEntryReadSnapshot): EntryReadSessionState {
+  return {
+    snapshot,
+    clearedKeys: new Set(),
+    inFlight: false,
+    lastAttemptToken: null,
+  };
+}
+
+const WorkspaceEntryReadContext = createContext<{
+  sessionRef: React.RefObject<EntryReadSessionState | null>;
+  settledSession: EntryReadSessionState | null;
+  setSettledSession: (session: EntryReadSessionState) => void;
+} | null>(null);
+
+export function WorkspaceEntryReadProvider({
+  serverId,
+  workspaceId,
+  active,
+  children,
+}: {
+  serverId: string;
+  workspaceId: string;
+  active: boolean;
+  children: ReactNode;
+}) {
+  const queryClient = useQueryClient();
+  // The session follows the workspace activation across all its tabs and panes.
+  const sessionRef = useRef<EntryReadSessionState | null>(null);
+  const [settledSession, setSettledSession] = useState<EntryReadSessionState | null>(null);
+  useLayoutEffect(() => {
+    if (!active || !workspaceId) return;
+    const snapshot = captureWorkspaceEntryReadSnapshot({ serverId, workspaceId, queryClient });
+    if (
+      snapshot.topicMainAgentId &&
+      queryClient.getQueryState(
+        workspaceTopicEntriesQueryKey(serverId, workspaceId, snapshot.topicMainAgentId),
+      )?.fetchStatus === "fetching"
+    ) {
+      snapshot.topicReadSnapshotLoaded = false;
+    }
+    sessionRef.current = createEntryReadSession(snapshot);
+    return () => {
+      sessionRef.current = null;
+    };
+  }, [active, queryClient, serverId, workspaceId]);
+  const value = useMemo(
+    () => ({ sessionRef, settledSession, setSettledSession }),
+    [sessionRef, settledSession],
+  );
+  return (
+    <WorkspaceEntryReadContext.Provider value={value}>
+      {children}
+    </WorkspaceEntryReadContext.Provider>
+  );
+}
+
+function useWorkspaceEntrySession(input: {
+  serverId: string;
+  workspaceId: string;
+  agentId: string | undefined;
+  isWorkspaceFocused: boolean;
+  isAgentDataReady: boolean;
+  topicEntriesFetching: boolean;
+}) {
+  const {
+    serverId,
+    workspaceId,
+    agentId,
+    isWorkspaceFocused,
+    isAgentDataReady,
+    topicEntriesFetching,
+  } = input;
+  const queryClient = useQueryClient();
+  const workspaceEntry = useContext(WorkspaceEntryReadContext);
+  const localEntryRef = useRef<EntryReadSessionState | null>(null);
+  const [localSettledSession, setLocalSettledSession] = useState<EntryReadSessionState | null>(
+    null,
+  );
+  const hasWorkspaceEntry = workspaceEntry !== null;
+
+  useEffect(() => {
+    if (hasWorkspaceEntry) return;
+    if (!isWorkspaceFocused || !workspaceId) {
+      localEntryRef.current = null;
+      return;
+    }
+    if (
+      localEntryRef.current?.snapshot.serverId === serverId &&
+      localEntryRef.current.snapshot.workspaceId === workspaceId
+    ) {
+      return;
+    }
+    const snapshot = captureWorkspaceEntryReadSnapshot({
+      serverId,
+      workspaceId,
+      queryClient,
+      activeAgentId: agentId,
+      isAgentDataReady,
+    });
+    if (topicEntriesFetching) snapshot.topicReadSnapshotLoaded = false;
+    localEntryRef.current = createEntryReadSession(snapshot);
+  }, [
+    agentId,
+    hasWorkspaceEntry,
+    isAgentDataReady,
+    isWorkspaceFocused,
+    queryClient,
+    serverId,
+    topicEntriesFetching,
+    workspaceId,
+  ]);
+
+  return (
+    workspaceEntry ?? {
+      sessionRef: localEntryRef,
+      settledSession: localSettledSession,
+      setSettledSession: setLocalSettledSession,
+    }
+  );
+}
+
+function useWorkspaceEntryAutoRead(input: {
+  serverId: string;
+  workspaceId: string;
+  agentId: string | undefined;
+  client: ReturnType<typeof useHostRuntimeClient>;
+  isConnected: boolean;
+  isPaneFocused: boolean;
+  isPaneVisible: boolean;
+  isAgentDataReady: boolean;
+  isViewReady: boolean;
+  hasTimelineSyncError: boolean;
+  historySyncGeneration: number;
+}): TopicViewportReadCap {
+  const {
+    serverId,
+    workspaceId,
+    agentId,
+    client,
+    isConnected,
+    isPaneFocused,
+    isPaneVisible,
+    isAgentDataReady,
+    isViewReady,
+    hasTimelineSyncError,
+    historySyncGeneration,
+  } = input;
+  const queryClient = useQueryClient();
+  const isAppActivelyFocused = useAppActivelyFocused();
+  const workspaceTopicMainAgentId = useSessionStore(
+    (state) => selectWorkspace(state, serverId, workspaceId)?.topic?.mainAgentId ?? null,
+  );
+  const supportsTopicReadState = useHostFeature(serverId, "workspaceTopicReadState");
+  const useTopicRead = Boolean(workspaceTopicMainAgentId) && supportsTopicReadState;
+  const topicReadState = useWorkspaceTopicReadState(
+    serverId,
+    workspaceId,
+    useTopicRead ? workspaceTopicMainAgentId : null,
+    isPaneVisible && useTopicRead,
+  );
+  const [queryCacheRevision, setQueryCacheRevision] = useState(0);
+
+  useEffect(() => {
+    if (!useTopicRead || !workspaceTopicMainAgentId) return;
+    return queryClient.getQueryCache().subscribe(({ type, query }) => {
+      if (type !== "updated" && type !== "removed") return;
+      const [prefix, qServerId, qWorkspaceId, qMainAgentId] = query.queryKey;
+      const isTopicQuery =
+        prefix === "workspace-topic-read" || prefix === "workspace-topic-entries";
+      if (
+        isTopicQuery &&
+        qServerId === serverId &&
+        qWorkspaceId === workspaceId &&
+        qMainAgentId === workspaceTopicMainAgentId
+      ) {
+        setQueryCacheRevision((value) => value + 1);
+      }
+    });
+  }, [queryClient, serverId, useTopicRead, workspaceId, workspaceTopicMainAgentId]);
+
+  void queryCacheRevision;
+  const topicReadQueryState =
+    useTopicRead && workspaceTopicMainAgentId
+      ? queryClient.getQueryState(
+          workspaceTopicReadQueryKey(serverId, workspaceId, workspaceTopicMainAgentId),
+        )
+      : undefined;
+  const topicEntriesQueryState =
+    useTopicRead && workspaceTopicMainAgentId
+      ? queryClient.getQueryState(
+          workspaceTopicEntriesQueryKey(serverId, workspaceId, workspaceTopicMainAgentId),
+        )
+      : undefined;
+  const isTopicReadReady = isTopicReadQueriesReady({
+    useTopicRead,
+    hasSnapshot: topicReadState.snapshot !== null,
+    isLoading: topicReadState.isLoading,
+    topicReadStatus: topicReadQueryState?.status,
+    topicEntriesStatus: topicEntriesQueryState?.status,
+    topicEntriesFetchStatus: topicEntriesQueryState?.fetchStatus,
+  });
+  const isWorkspaceContentReady =
+    Boolean(client && isConnected && isAgentDataReady) &&
+    isViewReady &&
+    !hasTimelineSyncError &&
+    isTopicReadReady;
+
+  const { isWorkspaceFocused } = usePaneFocus();
+  const { sessionRef, settledSession, setSettledSession } = useWorkspaceEntrySession({
+    serverId,
+    workspaceId,
+    agentId,
+    isWorkspaceFocused,
+    isAgentDataReady,
+    topicEntriesFetching: topicEntriesQueryState?.fetchStatus === "fetching",
+  });
+
+  useEffect(() => {
+    if (!isWorkspaceFocused) return;
+    const activeSession = sessionRef.current;
+    if (
+      !isPaneFocused ||
+      !activeSession ||
+      activeSession.snapshot.serverId !== serverId ||
+      activeSession.snapshot.workspaceId !== workspaceId
+    ) {
+      return;
+    }
+    if (!activeSession.snapshot.topicReadSnapshotLoaded && isTopicReadReady && isAgentDataReady) {
+      activeSession.snapshot = hydrateWorkspaceEntryReadSnapshot(activeSession.snapshot, {
+        queryClient,
+        activeAgentId: agentId,
+      });
+      activeSession.lastAttemptToken = null;
+    }
+    if (!isWorkspaceContentReady || !activeSession.snapshot.topicReadSnapshotLoaded) return;
+
+    const hasPending = hasPendingEntryReadTargets(activeSession);
+    if (!hasPending) {
+      setSettledSession(activeSession);
+      return;
+    }
+    if (activeSession.inFlight || !isPaneVisible || !isAppActivelyFocused) return;
+
+    const attemptToken = JSON.stringify([
+      isConnected,
+      isAppActivelyFocused,
+      historySyncGeneration,
+      topicReadState.snapshot?.revision ?? null,
+      queryCacheRevision,
+    ]);
+    if (activeSession.lastAttemptToken === attemptToken) return;
+
+    activeSession.inFlight = true;
+    activeSession.lastAttemptToken = attemptToken;
+    void clearWorkspaceEntryReadSnapshot({
+      snapshot: activeSession.snapshot,
+      queryClient,
+      alreadyClearedKeys: activeSession.clearedKeys,
+    }).then(
+      (result) => {
+        for (const key of result.clearedKeys) activeSession.clearedKeys.add(key);
+        for (const key of result.skippedKeys) activeSession.clearedKeys.add(key);
+        activeSession.inFlight = false;
+        if (result.failedKeys.length === 0 && sessionRef.current === activeSession) {
+          setSettledSession(activeSession);
+        }
+        return undefined;
+      },
+      () => {
+        activeSession.inFlight = false;
+        return undefined;
+      },
+    );
+  }, [
+    agentId,
+    historySyncGeneration,
+    isAgentDataReady,
+    isAppActivelyFocused,
+    isConnected,
+    isPaneFocused,
+    isPaneVisible,
+    isTopicReadReady,
+    isWorkspaceContentReady,
+    isWorkspaceFocused,
+    queryCacheRevision,
+    queryClient,
+    serverId,
+    sessionRef,
+    setSettledSession,
+    topicReadState.snapshot?.revision,
+    workspaceId,
+  ]);
+
+  const currentSession = sessionRef.current;
+  return useMemo<TopicViewportReadCap>(
+    () => ({
+      active: useTopicRead,
+      ready:
+        isWorkspaceContentReady &&
+        isWorkspaceFocused &&
+        settledSession === currentSession &&
+        settledSession?.snapshot.serverId === serverId &&
+        settledSession?.snapshot.workspaceId === workspaceId,
+      topicsByKey: null,
+    }),
+    [
+      currentSession,
+      isWorkspaceContentReady,
+      isWorkspaceFocused,
+      serverId,
+      settledSession,
+      useTopicRead,
+      workspaceId,
+    ],
+  );
+}
+
+function readAgentViewSyncFlags(
+  viewState: AgentScreenViewState,
+  visibilityCatchUpStatus: ViewedTimelineStatus,
+) {
+  const readySync = viewState.tag === "ready" ? viewState.sync : null;
+  return {
+    effectiveAgent: viewState.tag === "ready" ? viewState.agent : null,
+    hasTimelineSyncError: visibilityCatchUpStatus === "error" || readySync?.status === "sync_error",
+    showHistorySyncOverlay: readySync?.status === "catching_up" && readySync.ui === "overlay",
+    showHistorySyncError: readySync?.status === "sync_error",
+    isRetryingHistorySync: readySync?.status === "sync_error" && readySync.isRetrying,
+  };
 }
 
 function ChatAgentContent({
@@ -942,16 +1333,23 @@ function ChatAgentContent({
     [toastApi],
   );
   const suppressTopicFocusClear = useSuppressTopicFocusClear(serverId, workspaceId, agentId);
+  const supportsGuardedAttentionClear = useHostFeature(serverId, "teamConclusionAttention");
+  const isAgentDataReady = agentHistorySyncGeneration === historySyncGeneration;
   const attentionController = useAgentAttentionClear({
     agentId,
+    workspaceId,
     client,
     isConnected,
-    isAgentDataReady: agentHistorySyncGeneration === historySyncGeneration,
+    isAgentDataReady: isAgentDataReady && visibilityCatchUpStatus !== "error",
     requiresAttention: agentState.requiresAttention,
     attentionReason: agentState.attentionReason,
+    attentionTimestampMs: agentState.attentionTimestampMs,
+    attentionTimestampIso: agentState.attentionTimestampIso,
+    supportsGuardedAttentionClear,
     isScreenFocused: isPaneFocused,
     focusRequest,
     suppressFocusClear: suppressTopicFocusClear,
+    suppressAutoFocusClear: Boolean(workspaceId),
     onError: reportAttentionError,
   });
   const isArchivingCurrentAgent = Boolean(agentId && isArchivingAgent({ serverId, agentId }));
@@ -1008,7 +1406,26 @@ function ChatAgentContent({
     },
   });
 
-  const effectiveAgent = viewState.tag === "ready" ? viewState.agent : null;
+  const {
+    effectiveAgent,
+    hasTimelineSyncError,
+    showHistorySyncOverlay,
+    showHistorySyncError,
+    isRetryingHistorySync,
+  } = readAgentViewSyncFlags(viewState, visibilityCatchUpStatus);
+  const topicViewportReadCap = useWorkspaceEntryAutoRead({
+    serverId,
+    workspaceId,
+    agentId,
+    client,
+    isConnected,
+    isPaneFocused,
+    isPaneVisible,
+    isAgentDataReady: target.kind === "draft" ? true : isAgentDataReady,
+    isViewReady: target.kind === "draft" ? true : viewState.tag === "ready",
+    hasTimelineSyncError,
+    historySyncGeneration,
+  });
   const routeEntryKey = agentId ? `${serverId}:${agentId}` : null;
   routeBottomAnchorRequestRef.current = deriveRouteBottomAnchorIntent({
     cachedIntent: routeBottomAnchorRequestRef.current,
@@ -1166,46 +1583,39 @@ function ChatAgentContent({
     onRetryLoad: retryAgentLoad,
   });
   if (nonReadyView) return nonReadyView;
-  const showHistorySyncOverlay =
-    viewState.tag === "ready" &&
-    viewState.sync.status === "catching_up" &&
-    viewState.sync.ui === "overlay";
-  const showHistorySyncError = viewState.tag === "ready" && viewState.sync.status === "sync_error";
-  const isRetryingHistorySync =
-    viewState.tag === "ready" &&
-    viewState.sync.status === "sync_error" &&
-    viewState.sync.isRetrying;
 
   return (
-    <ChatAgentReadyContent
-      serverId={serverId}
-      workspaceId={workspaceId}
-      agentId={agentId ?? tabId}
-      draft={draft}
-      isPaneFocused={isPaneFocused}
-      isArchivingCurrentAgent={isArchivingCurrentAgent}
-      agentState={agentState}
-      effectiveAgent={effectiveAgent}
-      routeBottomAnchorRequest={routeBottomAnchorRequest}
-      hasAppliedAuthoritativeHistory={hasAppliedAuthoritativeHistory}
-      hasCachedHistory={replicaTimelineStatus === "painted"}
-      toastApi={toastApi}
-      toast={toastState}
-      dismiss={dismissToast}
-      streamViewRef={streamViewRef}
-      handleComposerHeightChange={handleComposerHeightChange}
-      handleMessageSent={handleMessageSent}
-      timelineSync={isPaneVisible && viewState.tag === "ready" ? viewState.sync : null}
-      showHistorySyncOverlay={showHistorySyncOverlay}
-      showHistorySyncError={showHistorySyncError}
-      isRetryingHistorySync={isRetryingHistorySync}
-      cwd={agentState.cwd ?? ""}
-      retryTimelineSync={retryTimelineSync}
-      onAttentionInputFocus={attentionController.clearOnInputFocus}
-      onAttentionUserInteraction={attentionController.clearOnUserInteraction}
-      onAttentionPromptSend={attentionController.clearOnPromptSend}
-      onOpenWorkspaceFile={onOpenWorkspaceFile}
-    />
+    <TopicViewportReadCapContext.Provider value={topicViewportReadCap}>
+      <ChatAgentReadyContent
+        serverId={serverId}
+        workspaceId={workspaceId}
+        agentId={agentId ?? tabId}
+        draft={draft}
+        isPaneFocused={isPaneFocused}
+        isArchivingCurrentAgent={isArchivingCurrentAgent}
+        agentState={agentState}
+        effectiveAgent={effectiveAgent}
+        routeBottomAnchorRequest={routeBottomAnchorRequest}
+        hasAppliedAuthoritativeHistory={hasAppliedAuthoritativeHistory}
+        hasCachedHistory={replicaTimelineStatus === "painted"}
+        toastApi={toastApi}
+        toast={toastState}
+        dismiss={dismissToast}
+        streamViewRef={streamViewRef}
+        handleComposerHeightChange={handleComposerHeightChange}
+        handleMessageSent={handleMessageSent}
+        timelineSync={isPaneVisible && viewState.tag === "ready" ? viewState.sync : null}
+        showHistorySyncOverlay={showHistorySyncOverlay}
+        showHistorySyncError={showHistorySyncError}
+        isRetryingHistorySync={isRetryingHistorySync}
+        cwd={agentState.cwd ?? ""}
+        retryTimelineSync={retryTimelineSync}
+        onAttentionInputFocus={attentionController.clearOnInputFocus}
+        onAttentionUserInteraction={attentionController.clearOnUserInteraction}
+        onAttentionPromptSend={attentionController.clearOnPromptSend}
+        onOpenWorkspaceFile={onOpenWorkspaceFile}
+      />
+    </TopicViewportReadCapContext.Provider>
   );
 }
 

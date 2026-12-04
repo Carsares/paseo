@@ -503,8 +503,10 @@ const SubagentReportRow = memo(function SubagentReportRow({
 
 const ThreadEntryStatusBadge = memo(function ThreadEntryStatusBadge({
   status,
+  queuedReport = false,
 }: {
   status: Extract<TopicReplyItem, { kind: "thread_entry" }>["entry"]["status"];
+  queuedReport?: boolean;
 }) {
   const { t } = useTranslation();
   if (status === "running" || status === "queued") {
@@ -512,7 +514,11 @@ const ThreadEntryStatusBadge = memo(function ThreadEntryStatusBadge({
       <StatusBadge
         size="xs"
         variant="muted"
-        label={t("topicWorkbench.topicStream.status.dispatching")}
+        label={t(
+          queuedReport
+            ? "topicWorkbench.directory.pendingInboxTag"
+            : "topicWorkbench.topicStream.status.dispatching",
+        )}
       />
     );
   }
@@ -801,7 +807,9 @@ const ThreadEntryRow = memo(function ThreadEntryRow({
           <Text style={styles.senderTitle} numberOfLines={1}>
             {authorLabel}
           </Text>
-          {!isSilentReport ? <ThreadEntryStatusBadge status={entry.status} /> : null}
+          {!isSilentReport || entry.status === "queued" ? (
+            <ThreadEntryStatusBadge status={entry.status} queuedReport={isSilentReport} />
+          ) : null}
           <ThreadEntryActions
             entry={entry}
             showActions={showActions}

@@ -21,7 +21,7 @@ import {
 import type { SidebarWorkspaceGroup } from "./sidebar-labels";
 import {
   areSidebarAttentionItemsEqual,
-  isConfirmedUnreadConclusion,
+  hasUnreadConclusionCoordinates,
   selectSidebarUnreadConclusions,
   type SidebarAttentionItem,
   type SidebarUnreadConclusionsOptions,
@@ -194,6 +194,105 @@ export function isSidebarVisibleWorkspaceCandidateActionable(
 }
 
 /**
+ * Deduplicated `(serverId, workspaceId)` keys for ordinary unread conclusions currently exposed
+ * by the rendered sidebar. Shared 1-to-1 by the macOS Dock badge, expanded workspace rows, and
+ * collapsed project unread counts — never includes standalone permissions or persistent failures.
+ */
+export function selectSidebarOrdinaryUnreadWorkspaceKeys(
+  state: SidebarActionableWorkspacesState,
+): Set<string> {
+  const unread = new Set<string>();
+  for (const scopes of Object.values(state.unreadSources)) {
+    for (const scope of scopes) {
+      unread.add(workspaceBlockerScopeKey(scope));
+    }
+  }
+  return unread;
+}
+
+export function hasSidebarOrdinaryUnreadWorkspace(
+  state: SidebarActionableWorkspacesState,
+  serverId: string,
+  workspaceId: string,
+): boolean {
+  for (const scopes of Object.values(state.unreadSources)) {
+    for (const scope of scopes) {
+      if (scope.serverId === serverId && scope.workspaceId === workspaceId) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Composite `"serverId:workspaceId"` keys currently rendered as visible workspace rows.
+ * Used by grouped (status/topic) modes so Dock and sidebar never count hidden/collapsed rows.
+ */
+export function selectVisibleRowWorkspaceKeys(
+  state: SidebarActionableWorkspacesState,
+): Set<string> {
+  const keys = new Set<string>();
+  for (const rows of Object.values(state.visibleRowSources)) {
+    for (const row of rows) {
+      keys.add(`${row.serverId}:${row.workspaceId}`);
+    }
+  }
+  return keys;
+}
+
+export function createUnreadAwareWorkspaceVisibilityPolicy<T extends { workspaceKey: string }>(
+  entriesByKey: ReadonlyMap<string, { statusBucket: SidebarStateBucket }>,
+  unreadWorkspaceKeys?: ReadonlySet<string>,
+) {
+  if (!unreadWorkspaceKeys || unreadWorkspaceKeys.size === 0) {
+    return createWorkspaceVisibilityPolicy<T>(entriesByKey);
+  }
+  return {
+    kind: "workspaces" as const,
+    getStatusBucket: (item: T): SidebarStateBucket => {
+      if (unreadWorkspaceKeys.has(item.workspaceKey)) return "attention";
+      return entriesByKey.get(item.workspaceKey)?.statusBucket ?? "done";
+    },
+  };
+}
+
+/**
+ * Workspaces in project mode that have a visible, locatable unread surface in the sidebar:
+ * - currently rendered pinned rows (never collapsed pinned or >20 rows hidden behind Show more),
+ * - all workspaces inside unpinned projects (expanded projects keep unread rows past the 7-row
+ *   limit; collapsed project headers show the matching unread count/indicator).
+ */
+export function collectLocatableProjectModeWorkspaceKeys(input: {
+  pinnedChats: readonly SidebarWorkspacePlacement[];
+  pinnedCollapsed: boolean;
+  leadingPinnedChat: SidebarWorkspacePlacement | null;
+  visiblePinnedChats: readonly SidebarWorkspacePlacement[];
+  unpinnedProjects: readonly SidebarProjectEntry[];
+  projectsCount: number;
+  sidebarFilterEmpty: boolean;
+  workspaceEntriesByKey: ReadonlyMap<string, SidebarWorkspaceEntry>;
+}): Set<string> {
+  const locatable = new Set<string>();
+  const addPlacement = (placement: SidebarWorkspacePlacement) => {
+    if (input.workspaceEntriesByKey.has(placement.workspaceKey)) {
+      locatable.add(placement.workspaceKey);
+    }
+  };
+
+  if (input.pinnedChats.length > 0 && !input.pinnedCollapsed) {
+    if (input.leadingPinnedChat) addPlacement(input.leadingPinnedChat);
+    for (const placement of input.visiblePinnedChats) addPlacement(placement);
+  }
+
+  if (!input.sidebarFilterEmpty && input.projectsCount > 0) {
+    for (const project of input.unpinnedProjects) {
+      for (const placement of project.workspaces) addPlacement(placement);
+    }
+  }
+
+  return locatable;
+}
+
+/**
  * Deduplicated `(serverId, workspaceId)` keys with a real, visible reminder currently exposed
  * by the rendered sidebar:
  * - confirmed unread conclusions published for visible sidebar workspaces (never `navigationOnly`),
@@ -204,12 +303,7 @@ export function selectSidebarActionableWorkspaceKeys(
   state: SidebarActionableWorkspacesState,
   availability: HostBlockerAvailability = createRuntimeHostBlockerAvailability(),
 ): Set<string> {
-  const actionable = new Set<string>();
-  for (const scopes of Object.values(state.unreadSources)) {
-    for (const scope of scopes) {
-      actionable.add(workspaceBlockerScopeKey(scope));
-    }
-  }
+  const actionable = selectSidebarOrdinaryUnreadWorkspaceKeys(state);
   for (const rows of Object.values(state.visibleRowSources)) {
     for (const row of rows) {
       if (isSidebarVisibleWorkspaceCandidateActionable(row, availability)) {
@@ -232,6 +326,7 @@ export function collectVisibleProjectModeWorkspaceEntries(input: {
   sidebarFilterEmpty: boolean;
   selection: ActiveWorkspaceSelection | null;
   workspaceEntriesByKey: ReadonlyMap<string, SidebarWorkspaceEntry>;
+  unreadWorkspaceKeys?: ReadonlySet<string>;
 }): SidebarWorkspaceEntry[] {
   const visible: SidebarWorkspaceEntry[] = [];
   const pushPlacement = (placement: SidebarWorkspacePlacement) => {
@@ -245,8 +340,9 @@ export function collectVisibleProjectModeWorkspaceEntries(input: {
   }
 
   if (!input.sidebarFilterEmpty && input.projectsCount > 0) {
-    const visibilityPolicy = createWorkspaceVisibilityPolicy<SidebarWorkspacePlacement>(
+    const visibilityPolicy = createUnreadAwareWorkspaceVisibilityPolicy<SidebarWorkspacePlacement>(
       input.workspaceEntriesByKey,
+      input.unreadWorkspaceKeys,
     );
     for (const project of input.unpinnedProjects) {
       if (input.collapsedProjectKeys.has(project.viewKey) || project.workspaces.length === 0) {
@@ -437,7 +533,7 @@ export function usePublishSidebarUnreadWorkspaces(items: readonly SidebarAttenti
     const seen = new Set<string>();
     const next: SidebarActionableWorkspaceScope[] = [];
     for (const item of items) {
-      if (!isConfirmedUnreadConclusion(item)) continue;
+      if (!hasUnreadConclusionCoordinates(item)) continue;
       const scopeKey = workspaceBlockerScopeKey(item);
       if (seen.has(scopeKey)) continue;
       seen.add(scopeKey);

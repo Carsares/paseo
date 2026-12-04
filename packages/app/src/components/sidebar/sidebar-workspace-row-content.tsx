@@ -1,5 +1,6 @@
 import { memo, useMemo, useCallback, useState, type ReactNode } from "react";
 import { Text, View, type ViewStyle } from "react-native";
+import { useTranslation } from "react-i18next";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { CircleAlert, Folder, FolderGit2, Monitor } from "lucide-react-native";
 import { ProjectStatusIndicator } from "@/components/sidebar/project-leading-visual";
@@ -34,7 +35,11 @@ import {
   ARCHIVE_BUTTON_FOOTPRINT,
   SidebarWorkspaceArchiveButton,
 } from "@/components/sidebar/sidebar-workspace-menu";
-import { useCanHandleHostPermissions } from "@/components/sidebar/sidebar-actionable-workspaces";
+import {
+  hasSidebarOrdinaryUnreadWorkspace,
+  useCanHandleHostPermissions,
+  useSidebarActionableWorkspacesStore,
+} from "@/components/sidebar/sidebar-actionable-workspaces";
 import { useWorkspaceLabelDefinitions } from "@/workspace-labels";
 
 const needsInputColorMapping = (theme: Theme) => ({
@@ -105,6 +110,27 @@ function resolveLeadingStatusBucket(
   return statusBucket;
 }
 
+function hasWorkspacePermissionStatus(workspace: SidebarWorkspaceEntry): boolean {
+  return (
+    workspace.statusBucket === "needs_input" ||
+    Boolean(workspace.blockers?.some((blocker) => blocker.kind === "permission"))
+  );
+}
+
+function shouldLeadingSlotShowUnread(input: {
+  hasUnread: boolean;
+  leadingProjectName: string | null;
+  isLoading: boolean;
+  statusBucket: SidebarStateBucket;
+}): boolean {
+  return (
+    input.hasUnread &&
+    !input.leadingProjectName &&
+    !input.isLoading &&
+    (input.statusBucket === "done" || input.statusBucket === "attention")
+  );
+}
+
 export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowContent({
   workspace,
   hostBadge,
@@ -117,6 +143,7 @@ export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowConte
   isHovered,
   isLoading,
   isCreating = false,
+  hasUnread: hasUnreadProp,
   shortcutNumber = null,
   showShortcutBadge = false,
   reserveIdleStatusIndicatorSpace = true,
@@ -136,6 +163,8 @@ export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowConte
   isHovered: boolean;
   isLoading: boolean;
   isCreating?: boolean;
+  /** Whether this workspace belongs to the shared ordinary unread set. */
+  hasUnread?: boolean;
   shortcutNumber?: number | null;
   showShortcutBadge?: boolean;
   /** Keep the empty leading slot when the workspace has no active status. */
@@ -144,6 +173,7 @@ export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowConte
   titleEditor?: ReactNode;
   children?: ReactNode;
 }) {
+  const { t } = useTranslation();
   const {
     settings: { workspaceTitleSource },
   } = useAppSettings();
@@ -151,19 +181,32 @@ export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowConte
   // The workspace carries label names; their colors live in its host's catalog, so the row is
   // where the two meet — the meta line is handed finished definitions.
   const labels = useWorkspaceLabelDefinitions(workspace.serverId, workspace.labels);
+  const hasStoreUnread = useSidebarActionableWorkspacesStore((state) =>
+    hasSidebarOrdinaryUnreadWorkspace(state, workspace.serverId, workspace.workspaceId),
+  );
+  const hasUnread = hasUnreadProp ?? hasStoreUnread;
   const workspaceBranchTextStyle = useMemo(
     () => [
       styles.workspaceBranchText,
+      hasUnread && styles.workspaceBranchTextUnread,
       isHovered && styles.workspaceBranchTextHovered,
       isCreating && styles.workspaceBranchTextCreating,
     ],
-    [isHovered, isCreating],
+    [hasUnread, isHovered, isCreating],
   );
-  const hasPermissionStatus =
-    workspace.statusBucket === "needs_input" ||
-    Boolean(workspace.blockers?.some((blocker) => blocker.kind === "permission"));
-  const canHandlePermissions = useCanHandleHostPermissions(workspace.serverId, hasPermissionStatus);
+  const canHandlePermissions = useCanHandleHostPermissions(
+    workspace.serverId,
+    hasWorkspacePermissionStatus(workspace),
+  );
   const statusBucket = resolveLeadingStatusBucket(workspace, canHandlePermissions);
+  const leadingSlotShowsUnread = shouldLeadingSlotShowUnread({
+    hasUnread,
+    leadingProjectName,
+    isLoading,
+    statusBucket,
+  });
+  const showInlineUnreadIndicator = hasUnread && !leadingSlotShowsUnread;
+  const unreadLabel = t("sidebar.workspace.status.unread", { defaultValue: "Unread" });
 
   return (
     <View style={styles.workspaceRowContent}>
@@ -182,6 +225,9 @@ export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowConte
           <WorkspaceStatusIndicator
             bucket={statusBucket}
             workspaceKind={workspace.workspaceKind}
+            workspaceKey={workspace.workspaceKey}
+            showUnread={leadingSlotShowsUnread}
+            unreadLabel={unreadLabel}
             loading={isLoading}
             reserveIdleSpace={reserveIdleStatusIndicatorSpace}
           />
@@ -199,6 +245,16 @@ export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowConte
                 {workspaceLabel}
               </Text>
             )}
+            {showInlineUnreadIndicator ? (
+              <View
+                style={styles.inlineUnreadSlot}
+                role="status"
+                accessibilityLabel={unreadLabel}
+                testID={`sidebar-workspace-unread-indicator-${workspace.workspaceKey}`}
+              >
+                <View style={styles.unreadStatusDot} />
+              </View>
+            ) : null}
             <View style={sidebarWorkspaceRowStyles.rowRight}>{children}</View>
           </View>
           <WorkspaceMetaRow
@@ -227,11 +283,17 @@ export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowConte
 function WorkspaceStatusIndicator({
   bucket,
   workspaceKind,
+  workspaceKey,
+  showUnread = false,
+  unreadLabel = "Unread",
   loading = false,
   reserveIdleSpace = true,
 }: {
   bucket: SidebarWorkspaceEntry["statusBucket"];
   workspaceKind: SidebarWorkspaceEntry["workspaceKind"];
+  workspaceKey: string;
+  showUnread?: boolean;
+  unreadLabel?: string;
   loading?: boolean;
   reserveIdleSpace?: boolean;
 }) {
@@ -263,11 +325,20 @@ function WorkspaceStatusIndicator({
     );
   }
 
-  if (bucket === "attention") {
-    return reserveIdleSpace ? <View style={styles.workspaceStatusDot} /> : null;
+  if (showUnread) {
+    return (
+      <View
+        style={styles.workspaceStatusDot}
+        role="status"
+        accessibilityLabel={unreadLabel}
+        testID={`sidebar-workspace-unread-indicator-${workspaceKey}`}
+      >
+        <View style={styles.unreadStatusDot} />
+      </View>
+    );
   }
 
-  if (bucket === "done") {
+  if (bucket === "attention" || bucket === "done") {
     // An idle row still gets a dot rather than an empty slot. Nested rows are marked as
     // workspaces by indentation alone, and with nothing in the leading slot the rail has no
     // edge to read against — a workspace carrying its own glyph starts looking like a project
@@ -571,6 +642,18 @@ const styles = StyleSheet.create((theme) => ({
     backgroundColor: theme.colors.foregroundExtraMuted,
     opacity: 0.3,
   },
+  unreadStatusDot: {
+    width: STATUS_INDICATOR_FILLED_DOT_SIZE,
+    height: STATUS_INDICATOR_FILLED_DOT_SIZE,
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: getStatusDotColor({ theme, bucket: "attention" }) ?? undefined,
+  },
+  inlineUnreadSlot: {
+    height: TITLE_LINE_HEIGHT,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
   // The title owns the first line outright now that the host, change request and CI moved
   // to the meta row, so it takes the full width the trailing slot leaves behind.
   workspaceBranchText: {
@@ -581,6 +664,9 @@ const styles = StyleSheet.create((theme) => ({
     opacity: 0.76,
     flex: 1,
     minWidth: 0,
+  },
+  workspaceBranchTextUnread: {
+    opacity: 1,
   },
   workspaceTitleEditorSlot: {
     height: TITLE_LINE_HEIGHT,

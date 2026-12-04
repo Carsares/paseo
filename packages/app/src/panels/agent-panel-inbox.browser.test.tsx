@@ -37,6 +37,8 @@ import { page, userEvent } from "vitest/browser";
 import { CHAT_OUTLINE_GUTTER_INSET } from "@/agent-stream/chat-outline/geometry";
 import { TopicStreamModeControl } from "@/agent-stream/topic-card/topic-stream-mode-control";
 import { TOPIC_VIEWPORT_AUTO_READ_MS } from "@/agent-stream/topic-card/use-topic-viewport-read";
+import { RetainedPanel } from "@/components/retained-panel";
+import { selectSidebarUnreadConclusions } from "@/components/sidebar/sidebar-unread-conclusions";
 import {
   ComposerEditingScope,
   ComposerEditingSessionsProvider,
@@ -126,7 +128,7 @@ import { hydrateStreamState, type StreamItem } from "@/types/stream";
 import { normalizeAgentSnapshot, projectAgentSnapshot } from "@/utils/agent-snapshots";
 import { openSubagentFromTopic } from "@/subagents/open-from-topic";
 import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
-import { AgentConversationPanel } from "./agent-panel";
+import { AgentConversationPanel, WorkspaceEntryReadProvider } from "./agent-panel";
 
 vi.mock("@/stores/navigation-active-workspace-store", { spy: true });
 
@@ -736,6 +738,7 @@ async function mountTopicConversation(
     lastPromptTurnId?: string;
     initialTasks?: Awaited<ReturnType<DaemonClient["listWorkspaceTasks"]>>;
     height?: number;
+    renderTabs?: (conversation: ReactNode) => ReactNode;
   } = {},
 ) {
   compactTestLayout = width < 600;
@@ -863,7 +866,11 @@ async function mountTopicConversation(
                   {options.authorization ? (
                     <TestWorkspaceAuthorization {...options.authorization} />
                   ) : null}
-                  <TestAgentConversationPanel capture={options.captureEditingSession} />
+                  {options.renderTabs ? (
+                    options.renderTabs(<TestAgentConversationPanel />)
+                  ) : (
+                    <TestAgentConversationPanel capture={options.captureEditingSession} />
+                  )}
                 </ConversationPane>
               </TopicConversationNavigation>
               {options.onRevealTodoMainAgent ? <TodoEditorSheet /> : null}
@@ -2184,10 +2191,31 @@ it("keeps a non-main conversation track limited to its direct children", async (
 });
 
 it("preserves a wide detail draft after reading removes the topic from the unread filter", async () => {
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
   const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
   const response =
     Promise.withResolvers<Awaited<ReturnType<DaemonClient["markWorkspaceTopicRead"]>>>();
   const markRead = vi.spyOn(client, "markWorkspaceTopicRead").mockReturnValue(response.promise);
+  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+    requestId: "entries",
+    workspaceId: pane.workspaceId,
+    entries: [],
+    error: null,
+  });
+  vi.spyOn(client, "getWorkspaceTopicReadState").mockResolvedValue({
+    requestId: "read-state",
+    snapshot: {
+      workspaceId: pane.workspaceId,
+      mainAgentId: agentId,
+      watermarkEpoch: "browser-epoch",
+      watermarkSeq: 0,
+      watermarkTimestampMs: 0,
+      topics: [],
+      revision: 1,
+    },
+    error: null,
+  });
   const topicView = useTopicStreamViewStore.getState();
   const agentKey = buildTopicAgentKey(serverId, agentId);
   const timestamp = new Date("2026-04-20T00:01:00.000Z");
@@ -2204,8 +2232,13 @@ it("preserves a wide detail draft after reading removes the topic from the unrea
       },
     ]);
     await expect.element(page.getByTestId("topic-overview-row-msg:b")).toBeVisible();
-    await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 100));
-    expect(markRead).not.toHaveBeenCalled();
+    await vi.waitFor(
+      () =>
+        expect(markRead).toHaveBeenCalledWith(
+          expect.objectContaining({ topicKey: "msg:b", epoch: "browser-epoch", seq: 2 }),
+        ),
+      5000,
+    );
     await openOverviewTopic("msg:b");
     await userEvent.click(page.getByTestId("topic-inline-reply-trigger-msg:b"));
     const input = page.getByTestId("topic-inline-reply-input-msg:b");
@@ -2214,20 +2247,10 @@ it("preserves a wide detail draft after reading removes the topic from the unrea
     const body = page.getByTestId("topic-reply-conclusion-visible-answer");
     await expect.element(disclosure).toHaveAttribute("aria-expanded", "false");
     await expect.element(body).not.toBeInTheDocument();
-    await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 100));
-    expect(markRead).not.toHaveBeenCalled();
 
     await userEvent.click(disclosure);
     await expect.element(disclosure).toHaveAttribute("aria-expanded", "true");
     await expect.element(body).toBeVisible();
-    body.element().scrollIntoView({ block: "center" });
-    await vi.waitFor(
-      () =>
-        expect(markRead).toHaveBeenCalledWith(
-          expect.objectContaining({ topicKey: "msg:b", epoch: "browser-epoch", seq: 2 }),
-        ),
-      5000,
-    );
     await act(async () => {
       response.resolve({
         requestId: "auto-read",
@@ -2253,6 +2276,8 @@ it("preserves a wide detail draft after reading removes the topic from the unrea
     await openOverviewTopic("msg:b");
     await expect.element(input).toHaveValue("Draft while reading");
   } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
     topicView.setUnreadOnly(agentKey, false);
   }
 });
@@ -5891,5 +5916,1167 @@ it("refuses orphaned auto-recipient side chat quotes without a visible Main pane
     useTopicStreamViewStore.getState().setExplicitControlRecipient(controlSelectionKey, undefined);
     useDraftStore.getState().clearDraftInput({ draftKey: orphanKey, lifecycle: "abandoned" });
     useDraftStore.getState().clearDraftInput({ draftKey: explicitKey, lifecycle: "abandoned" });
+  }
+});
+
+it("auto-reads pre-entry topic and sibling ordinary conclusions on workspace entry even in default timeline mode", async () => {
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const preEntryTs = new Date("2026-04-20T00:01:00.000Z");
+  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+    requestId: "entries",
+    workspaceId: pane.workspaceId,
+    entries: [],
+    error: null,
+  });
+  let currentReadSnapshot = {
+    workspaceId: pane.workspaceId,
+    mainAgentId: agentId,
+    watermarkEpoch: "browser-epoch",
+    watermarkSeq: 0,
+    watermarkTimestampMs: 0,
+    topics: [],
+    revision: 1,
+  };
+  vi.spyOn(client, "getWorkspaceTopicReadState").mockImplementation(async () => {
+    await Promise.resolve();
+    return {
+      requestId: "read-state",
+      snapshot: currentReadSnapshot,
+      error: null,
+    };
+  });
+  const markRead = vi.spyOn(client, "markWorkspaceTopicRead").mockImplementation(async () => {
+    currentReadSnapshot = {
+      workspaceId: pane.workspaceId,
+      mainAgentId: agentId,
+      watermarkEpoch: "browser-epoch",
+      watermarkSeq: 2,
+      watermarkTimestampMs: preEntryTs.getTime(),
+      topics: [],
+      revision: currentReadSnapshot.revision + 1,
+    };
+    return {
+      requestId: "mark-read",
+      snapshot: currentReadSnapshot,
+      error: null,
+    };
+  });
+  const clearAgentAttentionInStore = (idOrIds: string | string[]) => {
+    const ids = Array.isArray(idOrIds) ? idOrIds : [idOrIds];
+    store.setAgents(serverId, (agents) => {
+      const next = new Map(agents);
+      for (const id of ids) {
+        const current = next.get(id);
+        if (current) {
+          next.set(id, { ...current, requiresAttention: false, attentionReason: null });
+        }
+      }
+      return next;
+    });
+  };
+  const clearAttention = vi.spyOn(client, "clearAgentAttention").mockImplementation(async (id) => {
+    act(() => clearAgentAttentionInStore(id));
+  });
+
+  try {
+    const siblingId = "sibling-ordinary";
+    const settings = await mountTopicConversation(
+      client,
+      true,
+      1000,
+      false,
+      [
+        {
+          kind: "assistant_message",
+          id: "entry-conclusion",
+          messageId: "entry-conclusion",
+          text: "Pre-entry conclusion",
+          timestamp: preEntryTs,
+          timelineCursor: { epoch: "browser-epoch", seq: 2 },
+        },
+      ],
+      { initialMode: "timeline", features: { teamConclusionAttention: true } },
+    );
+
+    const main = useSessionStore.getState().sessions[serverId]!.agents.get(agentId)!;
+    const sibling: Agent = {
+      ...main,
+      id: siblingId,
+      parentAgentId: agentId,
+      labels: { [PARENT_AGENT_ID_LABEL]: agentId },
+      requiresAttention: true,
+      attentionReason: "finished",
+      attentionTimestamp: preEntryTs,
+    };
+    await vi.waitFor(() =>
+      expect(markRead).toHaveBeenCalledWith(
+        expect.objectContaining({
+          workspaceId: pane.workspaceId,
+          mainAgentId: agentId,
+          topicKey: "msg:b",
+          epoch: "browser-epoch",
+          seq: 2,
+        }),
+      ),
+    );
+    await vi.waitFor(() => {
+      const unread = selectSidebarUnreadConclusions(useSessionStore.getState().sessions, {
+        queryClient: settings,
+      });
+      expect(unread).toHaveLength(0);
+    });
+
+    // Re-enter with BOTH unread topic and unread sibling present before entry snapshot capture.
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    markRead.mockClear();
+    clearAttention.mockClear();
+    store.setAgents(serverId, (agents) => new Map(agents).set(siblingId, sibling));
+    currentReadSnapshot = {
+      workspaceId: pane.workspaceId,
+      mainAgentId: agentId,
+      watermarkEpoch: "browser-epoch",
+      watermarkSeq: 0,
+      watermarkTimestampMs: 0,
+      topics: [],
+      revision: currentReadSnapshot.revision + 1,
+    };
+    settings.setQueryData(
+      workspaceTopicReadQueryKey(serverId, pane.workspaceId, agentId),
+      currentReadSnapshot,
+    );
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={settings}>
+          <ConversationShell>
+            <TopicMessageJumpProvider store={createTopicMessageJumpStore()}>
+              <WorkspaceAutopilotProvider
+                serverId={serverId}
+                workspaceId={pane.workspaceId}
+                mainAgentId={agentId}
+                enabled={false}
+              >
+                <TopicConversationNavigation>
+                  <ConversationPane>
+                    <TestAgentConversationPanel />
+                  </ConversationPane>
+                </TopicConversationNavigation>
+              </WorkspaceAutopilotProvider>
+            </TopicMessageJumpProvider>
+          </ConversationShell>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(markRead).toHaveBeenCalledWith(
+        expect.objectContaining({ topicKey: "msg:b", epoch: "browser-epoch", seq: 2 }),
+      );
+      expect(clearAttention).toHaveBeenCalledWith(siblingId, {
+        workspaceId: pane.workspaceId,
+        attentionTimestamp: preEntryTs.toISOString(),
+      });
+    });
+    await vi.waitFor(() => {
+      const unread = selectSidebarUnreadConclusions(useSessionStore.getState().sessions, {
+        queryClient: settings,
+      });
+      expect(unread).toHaveLength(0);
+    });
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
+  }
+});
+
+it("keeps a new collapsed conclusion unread when switching conversation tabs in the same workspace", async () => {
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const siblingId = "same-workspace-sibling";
+  const initial = {
+    kind: "assistant_message",
+    id: "tab-entry-answer",
+    messageId: "tab-entry-answer",
+    text: "Conclusion at entry",
+    timestamp: new Date("2026-04-20T00:01:00Z"),
+    timelineCursor: { epoch: "browser-epoch", seq: 2 },
+  } satisfies StreamItem;
+  const arrival = {
+    ...initial,
+    id: "tab-new-answer",
+    messageId: "tab-new-answer",
+    text: "Conclusion after entry",
+    timestamp: new Date("2026-04-20T00:02:00Z"),
+    timelineCursor: { epoch: "browser-epoch", seq: 3 },
+  };
+  let snapshot: NonNullable<
+    Awaited<ReturnType<DaemonClient["getWorkspaceTopicReadState"]>>["snapshot"]
+  > = {
+    workspaceId: pane.workspaceId,
+    mainAgentId: agentId,
+    watermarkEpoch: "browser-epoch",
+    watermarkSeq: 0,
+    watermarkTimestampMs: 0,
+    topics: [],
+    revision: 1,
+  };
+  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+    requestId: "entries",
+    workspaceId: pane.workspaceId,
+    entries: [],
+    error: null,
+  });
+  vi.spyOn(client, "getWorkspaceTopicReadState").mockImplementation(async () => {
+    await Promise.resolve();
+    return { requestId: "read-state", snapshot, error: null };
+  });
+  const markRead = vi.spyOn(client, "markWorkspaceTopicRead").mockImplementation(async (input) => {
+    snapshot = {
+      ...snapshot,
+      topics: [
+        {
+          topicKey: input.topicKey,
+          readUpToSeq: input.seq ?? 0,
+          readUpToTimestampMs: input.timestampMs ?? 0,
+          markedUnreadAtMs: null,
+          updatedAt: initial.timestamp.toISOString(),
+        },
+      ],
+      revision: snapshot.revision + 1,
+    };
+    return { requestId: "mark-read", snapshot, error: null };
+  });
+  function ConversationTabs({ children }: { children: ReactNode }) {
+    const [siblingActive, setSiblingActive] = React.useState(false);
+    const switchTab = useCallback(() => setSiblingActive((value) => !value), []);
+    return (
+      <WorkspaceEntryReadProvider serverId={serverId} workspaceId={pane.workspaceId} active>
+        <button type="button" onClick={switchTab}>
+          {siblingActive ? "Main conversation tab" : "Sibling conversation tab"}
+        </button>
+        <RetainedPanel active={!siblingActive}>
+          <PaneFocusProvider
+            value={createPaneFocusContextValue({
+              isWorkspaceFocused: true,
+              isPaneFocused: !siblingActive,
+            })}
+          >
+            {children}
+          </PaneFocusProvider>
+        </RetainedPanel>
+        {siblingActive ? (
+          <PaneProvider
+            value={specialistPaneValue(pane, "main", siblingId, {
+              kind: "agent",
+              agentId: siblingId,
+            })}
+          >
+            <AgentConversationPanel />
+          </PaneProvider>
+        ) : null}
+      </WorkspaceEntryReadProvider>
+    );
+  }
+
+  try {
+    const settings = await mountTopicConversation(client, true, 1000, false, [initial], {
+      renderTabs: (conversation) => <ConversationTabs>{conversation}</ConversationTabs>,
+    });
+    const unread = () =>
+      selectSidebarUnreadConclusions(useSessionStore.getState().sessions, {
+        queryClient: settings,
+      }).filter((item) => item.topic?.topicKey === "msg:b");
+    await vi.waitFor(() => {
+      expect(markRead).toHaveBeenCalledWith(expect.objectContaining({ seq: 2 }));
+      expect(unread()).toHaveLength(0);
+    });
+    const session = useSessionStore.getState().sessions[serverId]!;
+    const main = session.agents.get(agentId)!;
+    await act(async () => {
+      store.setAgents(serverId, (agents) =>
+        new Map(agents).set(siblingId, {
+          ...main,
+          id: siblingId,
+          title: "Sibling conversation",
+          parentAgentId: agentId,
+          labels: { [PARENT_AGENT_ID_LABEL]: agentId },
+        }),
+      );
+      store.applyAgentTimelineResponseState(serverId, siblingId, {
+        items: [],
+        head: [],
+        range: null,
+        older: "none",
+        newer: false,
+        synchronized: true,
+        acknowledgedClientMessageIds: [],
+      });
+      store.applyAgentTimelineResponseState(serverId, agentId, {
+        items: [...(session.agentStreamTail.get(agentId) ?? []), arrival],
+        head: [],
+        range: null,
+        older: "none",
+        newer: false,
+        synchronized: true,
+        acknowledgedClientMessageIds: [],
+      });
+    });
+    await vi.waitFor(() => expect(unread()).toHaveLength(1));
+    await userEvent.click(page.getByRole("button", { name: "Sibling conversation tab" }));
+    await userEvent.click(page.getByRole("button", { name: "Main conversation tab" }));
+    expect(view.queryByTestId("topic-reply-conclusion-tab-new-answer")).toBeNull();
+    expect(markRead).toHaveBeenCalledTimes(1);
+    expect(unread()).toHaveLength(1);
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
+  }
+});
+
+it("keeps post-entry topic conclusions unread on arrival, then marks an explicitly expanded post-entry conclusion read via viewport dwell while keeping unopened topics unread", async () => {
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const preEntryTs = new Date("2026-04-20T00:01:00.000Z");
+  const postEntryTs = new Date("2026-04-20T00:02:00.000Z");
+  const unopenedTs = new Date("2026-04-20T00:03:00.000Z");
+  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+    requestId: "entries",
+    workspaceId: pane.workspaceId,
+    entries: [],
+    error: null,
+  });
+  let currentPostReadSnapshot: {
+    workspaceId: string;
+    mainAgentId: string;
+    watermarkEpoch: string;
+    watermarkSeq: number;
+    watermarkTimestampMs: number;
+    topics: Array<{
+      topicKey: string;
+      readUpToSeq: number;
+      readUpToTimestampMs: number;
+      markedUnreadAtMs: number | null;
+      updatedAt: string;
+    }>;
+    revision: number;
+  } = {
+    workspaceId: pane.workspaceId,
+    mainAgentId: agentId,
+    watermarkEpoch: "browser-epoch",
+    watermarkSeq: 0,
+    watermarkTimestampMs: 0,
+    topics: [],
+    revision: 1,
+  };
+  vi.spyOn(client, "getWorkspaceTopicReadState").mockImplementation(async () => {
+    await Promise.resolve();
+    return {
+      requestId: "read-state",
+      snapshot: currentPostReadSnapshot,
+      error: null,
+    };
+  });
+  let revision = 2;
+  const markRead = vi.spyOn(client, "markWorkspaceTopicRead").mockImplementation(async (req) => {
+    const nextRevision = revision;
+    revision += 1;
+    if (req.seq === 2) {
+      currentPostReadSnapshot = {
+        workspaceId: pane.workspaceId,
+        mainAgentId: agentId,
+        watermarkEpoch: "browser-epoch",
+        watermarkSeq: 2,
+        watermarkTimestampMs: preEntryTs.getTime(),
+        topics: [],
+        revision: nextRevision,
+      };
+      return {
+        requestId: "mark-read-entry",
+        snapshot: currentPostReadSnapshot,
+        error: null,
+      };
+    }
+    currentPostReadSnapshot = {
+      workspaceId: pane.workspaceId,
+      mainAgentId: agentId,
+      watermarkEpoch: "browser-epoch",
+      watermarkSeq: 2,
+      watermarkTimestampMs: preEntryTs.getTime(),
+      topics: [
+        {
+          topicKey: req.topicKey,
+          readUpToSeq: req.seq ?? 3,
+          readUpToTimestampMs: req.timestampMs ?? postEntryTs.getTime(),
+          markedUnreadAtMs: null,
+          updatedAt: postEntryTs.toISOString(),
+        },
+      ],
+      revision: nextRevision,
+    };
+    return {
+      requestId: "mark-read-viewport",
+      snapshot: currentPostReadSnapshot,
+      error: null,
+    };
+  });
+  const clearAttention = vi.spyOn(client, "clearAgentAttention").mockResolvedValue(undefined);
+
+  try {
+    const settings = await mountTopicConversation(client, true, 1000, false, [
+      {
+        kind: "assistant_message",
+        id: "pre-entry-answer",
+        messageId: "pre-entry-answer",
+        text: "Pre-entry answer",
+        timestamp: preEntryTs,
+        timelineCursor: { epoch: "browser-epoch", seq: 2 },
+      },
+    ]);
+
+    await vi.waitFor(() =>
+      expect(markRead).toHaveBeenCalledWith(
+        expect.objectContaining({ topicKey: "msg:b", epoch: "browser-epoch", seq: 2 }),
+      ),
+    );
+
+    const main = useSessionStore.getState().sessions[serverId]!.agents.get(agentId)!;
+    await act(async () => {
+      store.setAgents(serverId, (agents) =>
+        new Map(agents).set("post-entry-sibling", {
+          ...main,
+          id: "post-entry-sibling",
+          parentAgentId: agentId,
+          labels: { [PARENT_AGENT_ID_LABEL]: agentId },
+          requiresAttention: true,
+          attentionReason: "finished",
+          attentionTimestamp: postEntryTs,
+        }),
+      );
+      store.applyAgentTimelineResponseState(serverId, agentId, {
+        items: [
+          {
+            kind: "user_message",
+            id: "a",
+            messageId: "a",
+            text: "Topic a",
+            timestamp: new Date("2026-04-20T00:00:00.000Z"),
+            timelineCursor: { epoch: "browser-epoch", seq: -1 },
+          },
+          {
+            kind: "user_message",
+            id: "b",
+            messageId: "b",
+            text: "Topic b",
+            timestamp: new Date("2026-04-20T00:00:00.000Z"),
+            timelineCursor: { epoch: "browser-epoch", seq: 0 },
+          },
+          {
+            kind: "assistant_message",
+            id: "pre-entry-answer",
+            messageId: "pre-entry-answer",
+            text: "Pre-entry answer",
+            timestamp: preEntryTs,
+            timelineCursor: { epoch: "browser-epoch", seq: 2 },
+          },
+          {
+            kind: "assistant_message",
+            id: "post-entry-answer",
+            messageId: "post-entry-answer",
+            text: "Post-entry answer in B",
+            timestamp: postEntryTs,
+            timelineCursor: { epoch: "browser-epoch", seq: 3 },
+          },
+          {
+            kind: "user_message",
+            id: "c",
+            messageId: "c",
+            text: "Topic c",
+            timestamp: unopenedTs,
+            timelineCursor: { epoch: "browser-epoch", seq: 4 },
+          },
+          {
+            kind: "assistant_message",
+            id: "unopened-post-entry-answer",
+            messageId: "unopened-post-entry-answer",
+            text: "Unopened post-entry answer in C",
+            timestamp: unopenedTs,
+            timelineCursor: { epoch: "browser-epoch", seq: 5 },
+          },
+        ],
+        head: [],
+        range: null,
+        older: "none",
+        newer: false,
+        synchronized: true,
+        acknowledgedClientMessageIds: [],
+      });
+    });
+
+    // 1. Neither automatic entry batch clear nor passive overview wait may swallow seq 3, seq 5, or post-entry sibling.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(markRead.mock.calls.some(([input]) => input.seq === 3 || input.seq === 5)).toBe(false);
+    expect(clearAttention).not.toHaveBeenCalledWith("post-entry-sibling");
+    const beforeOpen = selectSidebarUnreadConclusions(useSessionStore.getState().sessions, {
+      queryClient: settings,
+    });
+    expect(beforeOpen.some((item) => item.topic?.topicKey === "msg:b")).toBe(true);
+    expect(beforeOpen.some((item) => item.topic?.topicKey === "msg:c")).toBe(true);
+    expect(beforeOpen.some((item) => item.agentId === "post-entry-sibling")).toBe(true);
+
+    // 2. Explicitly open msg:b, expand Final conclusions, scroll into view, and dwell -> viewport read marks msg:b (seq 3) read.
+    await openOverviewTopic("msg:b");
+    const disclosure = page.getByRole("button", { name: /Final conclusions/ });
+    await userEvent.click(disclosure);
+    const postBody = page.getByTestId("topic-reply-conclusion-post-entry-answer");
+    await expect.element(postBody).toBeVisible();
+    postBody.element().scrollIntoView({ block: "center" });
+
+    await vi.waitFor(
+      () =>
+        expect(markRead).toHaveBeenCalledWith(
+          expect.objectContaining({ topicKey: "msg:b", epoch: "browser-epoch", seq: 3 }),
+        ),
+      5000,
+    );
+
+    // 3. Unopened topic msg:c (seq 5) and post-entry sibling STILL remain unread!
+    expect(markRead.mock.calls.some(([input]) => input.topicKey === "msg:c")).toBe(false);
+    expect(clearAttention).not.toHaveBeenCalledWith("post-entry-sibling");
+    const afterViewportRead = selectSidebarUnreadConclusions(useSessionStore.getState().sessions, {
+      queryClient: settings,
+    });
+    expect(afterViewportRead.some((item) => item.topic?.topicKey === "msg:b")).toBe(false);
+    expect(afterViewportRead.some((item) => item.topic?.topicKey === "msg:c")).toBe(true);
+    expect(afterViewportRead.some((item) => item.agentId === "post-entry-sibling")).toBe(true);
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
+  }
+});
+
+it("does not clear while window is unfocused or topic read state fails, and only clears entry snapshot once focused", async () => {
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const preEntryTs = new Date("2026-04-20T00:01:00.000Z");
+  const postEntryTs = new Date("2026-04-20T00:02:00.000Z");
+  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+    requestId: "entries",
+    workspaceId: pane.workspaceId,
+    entries: [],
+    error: null,
+  });
+  let currentReadSnapshot = {
+    workspaceId: pane.workspaceId,
+    mainAgentId: agentId,
+    watermarkEpoch: "browser-epoch",
+    watermarkSeq: 0,
+    watermarkTimestampMs: 0,
+    topics: [],
+    revision: 1,
+  };
+  vi.spyOn(client, "getWorkspaceTopicReadState").mockImplementation(async () => {
+    await Promise.resolve();
+    return {
+      requestId: "read-state",
+      snapshot: currentReadSnapshot,
+      error: null,
+    };
+  });
+  const markRead = vi.spyOn(client, "markWorkspaceTopicRead").mockImplementation(async () => {
+    currentReadSnapshot = {
+      workspaceId: pane.workspaceId,
+      mainAgentId: agentId,
+      watermarkEpoch: "browser-epoch",
+      watermarkSeq: 2,
+      watermarkTimestampMs: preEntryTs.getTime(),
+      topics: [],
+      revision: currentReadSnapshot.revision + 1,
+    };
+    return {
+      requestId: "mark-read",
+      snapshot: currentReadSnapshot,
+      error: null,
+    };
+  });
+
+  // 1. Blur the window before entering workspace: no auto-read may fire while unfocused.
+  window.dispatchEvent(new Event("blur"));
+  try {
+    await mountTopicConversation(client, true, 1000, false, [
+      {
+        kind: "assistant_message",
+        id: "blur-entry-answer",
+        messageId: "blur-entry-answer",
+        text: "Old conclusion before blur",
+        timestamp: preEntryTs,
+        timelineCursor: { epoch: "browser-epoch", seq: 2 },
+      },
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(markRead).not.toHaveBeenCalled();
+
+    // A newer post-entry conclusion arrives while still unfocused.
+    await act(async () => {
+      store.applyAgentTimelineResponseState(serverId, agentId, {
+        items: [
+          {
+            kind: "user_message",
+            id: "a",
+            messageId: "a",
+            text: "Topic a",
+            timestamp: new Date("2026-04-20T00:00:00.000Z"),
+            timelineCursor: { epoch: "browser-epoch", seq: -1 },
+          },
+          {
+            kind: "user_message",
+            id: "b",
+            messageId: "b",
+            text: "Topic b",
+            timestamp: new Date("2026-04-20T00:00:00.000Z"),
+            timelineCursor: { epoch: "browser-epoch", seq: 0 },
+          },
+          {
+            kind: "assistant_message",
+            id: "blur-entry-answer",
+            messageId: "blur-entry-answer",
+            text: "Old conclusion before blur",
+            timestamp: preEntryTs,
+            timelineCursor: { epoch: "browser-epoch", seq: 2 },
+          },
+          {
+            kind: "assistant_message",
+            id: "post-blur-answer",
+            messageId: "post-blur-answer",
+            text: "New conclusion while blurred",
+            timestamp: postEntryTs,
+            timelineCursor: { epoch: "browser-epoch", seq: 3 },
+          },
+        ],
+        head: [],
+        range: null,
+        older: "none",
+        newer: false,
+        synchronized: true,
+        acknowledgedClientMessageIds: [],
+      });
+    });
+
+    // Regain focus: only the entry snapshot (seq 2) is cleared, never seq 3.
+    hasFocusSpy.mockReturnValue(true);
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await vi.waitFor(() =>
+      expect(markRead).toHaveBeenCalledWith(
+        expect.objectContaining({ topicKey: "msg:b", epoch: "browser-epoch", seq: 2 }),
+      ),
+    );
+    expect(markRead.mock.calls.some(([input]) => input.seq === 3)).toBe(false);
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
+  }
+});
+
+it("does not falsely clear when topic read state fails to load", async () => {
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+    requestId: "entries",
+    workspaceId: pane.workspaceId,
+    entries: [],
+    error: null,
+  });
+  vi.spyOn(client, "getWorkspaceTopicReadState").mockResolvedValue({
+    requestId: "read-fail",
+    snapshot: null,
+    error: "read state failed",
+  });
+  const markRead = vi.spyOn(client, "markWorkspaceTopicRead").mockResolvedValue({
+    requestId: "mark-read",
+    snapshot: null,
+    error: null,
+  });
+  const clearAttention = vi.spyOn(client, "clearAgentAttention").mockResolvedValue(undefined);
+
+  try {
+    await mountTopicConversation(client, true, 1000, false, []);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(markRead).not.toHaveBeenCalled();
+    expect(clearAttention).not.toHaveBeenCalled();
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
+  }
+});
+
+it("preserves unread state on partial failure without optimistically swallowing the failed target", async () => {
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const preEntryTs = new Date("2026-04-20T00:01:00.000Z");
+  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+    requestId: "entries",
+    workspaceId: pane.workspaceId,
+    entries: [],
+    error: null,
+  });
+  vi.spyOn(client, "getWorkspaceTopicReadState").mockResolvedValue({
+    requestId: "read-state",
+    snapshot: {
+      workspaceId: pane.workspaceId,
+      mainAgentId: agentId,
+      watermarkEpoch: "browser-epoch",
+      watermarkSeq: 0,
+      watermarkTimestampMs: 0,
+      topics: [],
+      revision: 1,
+    },
+    error: null,
+  });
+  const markRead = vi.spyOn(client, "markWorkspaceTopicRead").mockResolvedValue({
+    requestId: "mark-fail",
+    snapshot: null,
+    error: "server write failed",
+  });
+  const clearAttention = vi.spyOn(client, "clearAgentAttention").mockResolvedValue(undefined);
+
+  try {
+    const settings = await mountTopicConversation(client, true, 1000, false, [
+      {
+        kind: "assistant_message",
+        id: "partial-fail-answer",
+        messageId: "partial-fail-answer",
+        text: "Must remain unread when markWorkspaceTopicRead fails",
+        timestamp: preEntryTs,
+        timelineCursor: { epoch: "browser-epoch", seq: 2 },
+      },
+    ]);
+
+    await vi.waitFor(() => expect(markRead).toHaveBeenCalled());
+    expect(clearAttention).not.toHaveBeenCalled();
+    const unread = selectSidebarUnreadConclusions(useSessionStore.getState().sessions, {
+      queryClient: settings,
+    });
+    expect(unread).toEqual([
+      expect.objectContaining({
+        workspaceId: pane.workspaceId,
+        topic: expect.objectContaining({ topicKey: "msg:b" }),
+      }),
+    ]);
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
+  }
+});
+
+it("clears legacy Main Control workspaces without workspace.topic via clearAgentAttention and preserves post-entry newer attention", async () => {
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const preEntryIso = "2026-04-20T00:01:00.000Z";
+  const postEntryIso = "2026-04-20T00:02:00.000Z";
+  const markRead = vi.spyOn(client, "markWorkspaceTopicRead");
+  const clearAttention = vi.spyOn(client, "clearAgentAttention").mockResolvedValue(undefined);
+
+  // 1. Focused entry on legacy Main Control workspace (no workspace.topic): clears via clearAgentAttention with teamConclusion timestamp.
+  window.dispatchEvent(new Event("blur"));
+  try {
+    await mountTopicConversation(client, true, 1000, false, [], {
+      legacyWorkspace: true,
+      initialMode: "timeline",
+      features: { workspaceTopicReadState: true, teamConclusionAttention: true },
+    });
+    await act(async () => {
+      store.setAgents(serverId, (agents) => {
+        const current = agents.get(agentId)!;
+        return new Map(agents).set(agentId, {
+          ...current,
+          requiresAttention: true,
+          attentionReason: "finished",
+          attentionTimestamp: new Date(preEntryIso),
+        });
+      });
+    });
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    hasFocusSpy.mockReturnValue(true);
+    window.dispatchEvent(new Event("focus"));
+    const settings = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    settings.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={settings}>
+          <ConversationShell>
+            <TopicMessageJumpProvider store={createTopicMessageJumpStore()}>
+              <WorkspaceAutopilotProvider
+                serverId={serverId}
+                workspaceId={pane.workspaceId}
+                mainAgentId={agentId}
+                enabled={false}
+              >
+                <TopicConversationNavigation>
+                  <ConversationPane>
+                    <TestAgentConversationPanel />
+                  </ConversationPane>
+                </TopicConversationNavigation>
+              </WorkspaceAutopilotProvider>
+            </TopicMessageJumpProvider>
+          </ConversationShell>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() =>
+      expect(clearAttention).toHaveBeenCalledWith(agentId, {
+        workspaceId: pane.workspaceId,
+        attentionTimestamp: preEntryIso,
+      }),
+    );
+    expect(markRead).not.toHaveBeenCalled();
+
+    // 2. Unfocused entry where a newer conclusion arrives before focus: post-entry conclusion is NOT cleared.
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    clearAttention.mockClear();
+    hasFocusSpy.mockReturnValue(false);
+    window.dispatchEvent(new Event("blur"));
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={settings}>
+          <ConversationShell>
+            <TopicMessageJumpProvider store={createTopicMessageJumpStore()}>
+              <WorkspaceAutopilotProvider
+                serverId={serverId}
+                workspaceId={pane.workspaceId}
+                mainAgentId={agentId}
+                enabled={false}
+              >
+                <TopicConversationNavigation>
+                  <ConversationPane>
+                    <TestAgentConversationPanel />
+                  </ConversationPane>
+                </TopicConversationNavigation>
+              </WorkspaceAutopilotProvider>
+            </TopicMessageJumpProvider>
+          </ConversationShell>
+        </QueryClientProvider>,
+      );
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(clearAttention).not.toHaveBeenCalled();
+    await act(async () => {
+      store.setAgents(serverId, (agents) => {
+        const current = agents.get(agentId)!;
+        return new Map(agents).set(agentId, {
+          ...current,
+          requiresAttention: true,
+          attentionReason: "finished",
+          attentionTimestamp: new Date(postEntryIso),
+        });
+      });
+    });
+    hasFocusSpy.mockReturnValue(true);
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(clearAttention).not.toHaveBeenCalled();
+    expect(markRead).not.toHaveBeenCalled();
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
+  }
+});
+
+it("freezes the entry upper bound while topic read state is still loading so a new conclusion arriving mid-load stays unread", async () => {
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const preEntryTs = new Date("2026-04-20T00:01:00.000Z");
+  const midLoadTs = new Date("2026-04-20T00:02:00.000Z");
+  const readStateDeferred =
+    Promise.withResolvers<Awaited<ReturnType<DaemonClient["getWorkspaceTopicReadState"]>>>();
+  vi.spyOn(client, "getWorkspaceTopicReadState").mockReturnValue(readStateDeferred.promise);
+  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+    requestId: "entries",
+    workspaceId: pane.workspaceId,
+    entries: [],
+    error: null,
+  });
+  const markRead = vi.spyOn(client, "markWorkspaceTopicRead").mockResolvedValue({
+    requestId: "mark-read-midload",
+    snapshot: {
+      workspaceId: pane.workspaceId,
+      mainAgentId: agentId,
+      watermarkEpoch: "browser-epoch",
+      watermarkSeq: 2,
+      watermarkTimestampMs: preEntryTs.getTime(),
+      topics: [],
+      revision: 2,
+    },
+    error: null,
+  });
+
+  try {
+    mockConversationHost(client);
+    store.initializeSession(serverId, client);
+    store.updateSessionServerInfo(serverId, {
+      serverId,
+      hostname: null,
+      version: null,
+      features: {
+        workspaceTopicReadState: true,
+        workspaceTopicThreads: true,
+        teamConclusionAttention: true,
+      },
+    });
+    publishAgent(true, undefined, false, pane.workspaceId, "idle");
+    seedConversationWorkspace();
+    setTestInitialTopicMode("topics");
+    const preEntryItems: StreamItem[] = [
+      {
+        kind: "user_message",
+        id: "a",
+        messageId: "a",
+        text: "Topic a",
+        timestamp: new Date("2026-04-20T00:00:00.000Z"),
+        timelineCursor: { epoch: "browser-epoch", seq: -1 },
+      },
+      {
+        kind: "user_message",
+        id: "b",
+        messageId: "b",
+        text: "Topic b",
+        timestamp: new Date("2026-04-20T00:00:00.000Z"),
+        timelineCursor: { epoch: "browser-epoch", seq: 0 },
+      },
+      {
+        kind: "assistant_message",
+        id: "pre-entry-midload",
+        messageId: "pre-entry-midload",
+        text: "Old conclusion present at entry",
+        timestamp: preEntryTs,
+        timelineCursor: { epoch: "browser-epoch", seq: 2 },
+      },
+    ];
+    store.applyAgentTimelineResponseState(serverId, agentId, {
+      items: preEntryItems,
+      head: [],
+      range: null,
+      older: "none",
+      newer: false,
+      synchronized: true,
+      acknowledgedClientMessageIds: [],
+    });
+
+    const settings = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    settings.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={settings}>
+          <ConversationShell>
+            <TopicMessageJumpProvider store={createTopicMessageJumpStore()}>
+              <WorkspaceAutopilotProvider
+                serverId={serverId}
+                workspaceId={pane.workspaceId}
+                mainAgentId={agentId}
+                enabled={false}
+              >
+                <TopicConversationNavigation>
+                  <ConversationPane>
+                    <TestAgentConversationPanel />
+                  </ConversationPane>
+                </TopicConversationNavigation>
+              </WorkspaceAutopilotProvider>
+            </TopicMessageJumpProvider>
+          </ConversationShell>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => expect(view.getAllByTestId("topic-stream-list")).not.toHaveLength(0));
+    // Read state is still loading -> nothing cleared yet.
+    expect(markRead).not.toHaveBeenCalled();
+
+    // A NEW conclusion arrives in the SAME topic msg:b while getWorkspaceTopicReadState is still pending!
+    await act(async () => {
+      store.applyAgentTimelineResponseState(serverId, agentId, {
+        items: [
+          ...preEntryItems,
+          {
+            kind: "assistant_message",
+            id: "midload-new-answer",
+            messageId: "midload-new-answer",
+            text: "New conclusion arrived while loading",
+            timestamp: midLoadTs,
+            timelineCursor: { epoch: "browser-epoch", seq: 3 },
+          },
+        ],
+        head: [],
+        range: null,
+        older: "none",
+        newer: false,
+        synchronized: true,
+        acknowledgedClientMessageIds: [],
+      });
+    });
+
+    // Now getWorkspaceTopicReadState resolves: entry auto-read MUST cap at entry seq 2, never seq 3!
+    await act(async () => {
+      readStateDeferred.resolve({
+        requestId: "read-state",
+        snapshot: {
+          workspaceId: pane.workspaceId,
+          mainAgentId: agentId,
+          watermarkEpoch: "browser-epoch",
+          watermarkSeq: 0,
+          watermarkTimestampMs: 0,
+          topics: [],
+          revision: 1,
+        },
+        error: null,
+      });
+    });
+
+    await vi.waitFor(() =>
+      expect(markRead).toHaveBeenCalledWith(
+        expect.objectContaining({ topicKey: "msg:b", epoch: "browser-epoch", seq: 2 }),
+      ),
+    );
+    expect(markRead.mock.calls.some(([input]) => input.seq === 3)).toBe(false);
+    // msg:b remains unread because seq 3 arrived after the frozen entry upper bound.
+    const remaining = selectSidebarUnreadConclusions(useSessionStore.getState().sessions, {
+      queryClient: settings,
+    });
+    expect(remaining).toEqual([
+      expect.objectContaining({
+        workspaceId: pane.workspaceId,
+        topic: expect.objectContaining({ topicKey: "msg:b" }),
+      }),
+    ]);
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
+  }
+});
+
+it("skips automatic entry clear on old hosts without teamConclusionAttention while allowing explicit user interaction to clear ordinary post-entry conclusions", async () => {
+  const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  window.dispatchEvent(new Event("focus"));
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const preEntryIso = "2026-04-20T00:01:00.000Z";
+  const postEntryIso = "2026-04-20T00:02:00.000Z";
+  const clearAttention = vi.spyOn(client, "clearAgentAttention").mockResolvedValue(undefined);
+
+  try {
+    mockConversationHost(client);
+    store.initializeSession(serverId, client);
+    // Old host without teamConclusionAttention.
+    store.updateSessionServerInfo(serverId, {
+      serverId,
+      hostname: null,
+      version: null,
+      features: { workspaceTopicReadState: false, teamConclusionAttention: false },
+    });
+    publishAgent(false, undefined, true, pane.workspaceId, "idle");
+    store.setAgents(serverId, (agents) => {
+      const current = agents.get(agentId)!;
+      return new Map(agents).set(agentId, {
+        ...current,
+        requiresAttention: true,
+        attentionReason: "finished",
+        attentionTimestamp: new Date(preEntryIso),
+      });
+    });
+    seedConversationWorkspace(undefined, undefined, true);
+    setTestInitialTopicMode("timeline");
+    store.applyAgentTimelineResponseState(serverId, agentId, {
+      items: [
+        {
+          kind: "user_message",
+          id: "u1",
+          messageId: "u1",
+          text: "Question",
+          timestamp: new Date("2026-04-20T00:00:00.000Z"),
+        },
+        {
+          kind: "assistant_message",
+          id: "a1",
+          messageId: "a1",
+          text: "Old ordinary answer",
+          timestamp: new Date(preEntryIso),
+        },
+      ],
+      head: [],
+      range: null,
+      older: "none",
+      newer: false,
+      synchronized: true,
+      acknowledgedClientMessageIds: [],
+    });
+
+    const settings = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    settings.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={settings}>
+          <ConversationShell>
+            <TopicMessageJumpProvider store={createTopicMessageJumpStore()}>
+              <WorkspaceAutopilotProvider
+                serverId={serverId}
+                workspaceId={pane.workspaceId}
+                mainAgentId={agentId}
+                enabled={false}
+              >
+                <TopicConversationNavigation>
+                  <ConversationPane>
+                    <TestAgentConversationPanel />
+                  </ConversationPane>
+                </TopicConversationNavigation>
+              </WorkspaceAutopilotProvider>
+            </TopicMessageJumpProvider>
+          </ConversationShell>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => expect(view.getAllByTestId("user-message-content")).not.toHaveLength(0));
+
+    // 1. Old host without teamConclusionAttention: automatic entry path skips, never falls back to unconditional clear.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(clearAttention).not.toHaveBeenCalled();
+    expect(
+      useSessionStore.getState().sessions[serverId]!.agents.get(agentId)?.requiresAttention,
+    ).toBe(true);
+
+    // 2. Post-entry conclusion arrives and window blurs/refocuses: passive blur/focus does NOT swallow it.
+    await act(async () => {
+      store.setAgents(serverId, (agents) => {
+        const current = agents.get(agentId)!;
+        return new Map(agents).set(agentId, {
+          ...current,
+          requiresAttention: true,
+          attentionReason: "finished",
+          attentionTimestamp: new Date(postEntryIso),
+        });
+      });
+    });
+    hasFocusSpy.mockReturnValue(false);
+    act(() => window.dispatchEvent(new Event("blur")));
+    hasFocusSpy.mockReturnValue(true);
+    act(() => window.dispatchEvent(new Event("focus")));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(clearAttention).not.toHaveBeenCalled();
+
+    // 3. Explicit user interaction (clicking/focusing the composer textbox) clears normally via explicit clear path.
+    const composerInput = page.getByRole("textbox");
+    await userEvent.click(composerInput);
+    await vi.waitFor(() => expect(clearAttention).toHaveBeenCalledWith(agentId));
+  } finally {
+    hasFocusSpy.mockRestore();
+    window.dispatchEvent(new Event("focus"));
   }
 });
