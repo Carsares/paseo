@@ -92,9 +92,13 @@ export {
 } from "./store";
 export {
   buildHighlightTargetForReport,
+  resolveSubagentReportDirectoryEnabled,
   useMeasuredPanelWidth,
+  useResolvedSubagentReportsController,
   useSubagentReportsController,
+  useSubagentReportsDirectoryEnabled,
   type SubagentReportJumpLanding,
+  type SubagentReportsCapabilityInput,
   type SubagentReportsController,
   type UseSubagentReportsControllerInput,
 } from "./use-subagent-reports-controller";

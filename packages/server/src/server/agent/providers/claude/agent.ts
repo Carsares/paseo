@@ -108,6 +108,7 @@ import {
   type ClaudeRewindSdk,
 } from "./rewind.js";
 import { normalizeProviderReplayTimestamp } from "../../provider-history-timestamps.js";
+import { projectAgentMessages } from "../../agent-messages/envelope.js";
 import { claudeConfigDir, claudeProjectDirSync, claudeTranscriptPath } from "./project-dir.js";
 import {
   compareWithLatestRelease,
@@ -407,6 +408,15 @@ interface PersistedTimelineEntry {
   item: AgentTimelineItem;
   timestamp?: string;
   historyAssistantMessageId?: string;
+  turnId?: string;
+  completesTurn?: true;
+}
+
+interface ClaudeReplayReportTurn {
+  firstRow: number;
+  turnId: string;
+  tip: string;
+  completed: boolean;
 }
 
 interface ClaudeRewindTurnAnchor {
@@ -3181,10 +3191,14 @@ class ClaudeAgentSession implements AgentSession {
         item: entry.item,
         provider: "claude",
         timestamp: entry.timestamp,
+        ...(entry.turnId ? { turnId: entry.turnId } : {}),
         ...(entry.historyAssistantMessageId
           ? { historyAssistantMessageId: entry.historyAssistantMessageId }
           : {}),
       };
+      if (entry.completesTurn) {
+        yield { type: "turn_completed", provider: "claude", turnId: entry.turnId };
+      }
     }
     yield* providerSubagentEvents;
   }
@@ -6245,6 +6259,7 @@ class ClaudeAgentSession implements AgentSession {
           history.parentEntries,
           replay,
           sessionId,
+          history.parentHasInvalidTail,
         );
         return turnEnded && !history.parentHasInvalidTail;
       });
@@ -6263,8 +6278,10 @@ class ClaudeAgentSession implements AgentSession {
     entries: Iterable<ClaudeHistoryEntry> | AsyncIterable<ClaudeHistoryEntry>,
     replay: ClaudeReplayOwnership,
     sessionId: string,
+    invalidTail: boolean,
   ): Promise<boolean> {
     const timeline: PersistedTimelineEntry[] = [];
+    let reportTurn: ClaudeReplayReportTurn | undefined;
     let idle = false;
     for await (const entry of entries) {
       if (entry.type === "assistant" || entry.type === "user") {
@@ -6273,8 +6290,17 @@ class ClaudeAgentSession implements AgentSession {
           entry.type === "assistant" &&
           entry.message?.stop_reason === "end_turn";
       }
+      const firstRow = timeline.length;
       await this.ingestPersistedHistoryEntry(entry, timeline, replay);
+      reportTurn = observeClaudeReplayReportTurn({
+        entry,
+        sessionId,
+        timeline,
+        firstRow,
+        reportTurn,
+      });
     }
+    if (!invalidTail) completeClaudeReplayReportTurn(timeline, reportTurn, timeline.length);
 
     if (timeline.length > 0) {
       this.persistedHistory = [...this.persistedHistory, ...timeline];
@@ -7273,6 +7299,76 @@ interface ClaudeHistoryEntry {
   uuid?: unknown;
   message?: { content?: unknown; [key: string]: unknown };
   [key: string]: unknown;
+}
+
+function completeClaudeReplayReportTurn(
+  timeline: PersistedTimelineEntry[],
+  turn: ClaudeReplayReportTurn | undefined,
+  end: number,
+): void {
+  if (!turn?.completed) return;
+  for (let index = turn.firstRow; index < end; index++) timeline[index].turnId = turn.turnId;
+  timeline[end - 1].completesTurn = true;
+}
+
+interface ClaudeReplayReportRecord {
+  entry: ClaudeHistoryEntry;
+  sessionId: string;
+  timeline: PersistedTimelineEntry[];
+  firstRow: number;
+  reportTurn: ClaudeReplayReportTurn | undefined;
+}
+
+function beginClaudeReplayReportTurn(
+  { entry, sessionId, timeline, firstRow, reportTurn }: ClaudeReplayReportRecord,
+  uuid: string,
+): ClaudeReplayReportTurn | undefined {
+  const prompt = timeline[firstRow]?.item;
+  if (prompt?.type !== "user_message" || timeline.length !== firstRow + 1) return;
+  if (reportTurn && entry.parentUuid === reportTurn.tip) {
+    completeClaudeReplayReportTurn(timeline, reportTurn, firstRow);
+  }
+  const sources = projectAgentMessages(prompt).map((item) =>
+    item.type === "tool_call" ? item.agentMessage : undefined,
+  );
+  // Scoped turns already use daemon-owned attribution. Recover unscoped reports here.
+  if (sources.some((source) => !source || source.taskId || source.rootMessageId)) return;
+  if (!sources.some((source) => source?.reportStatus)) return;
+  return {
+    firstRow,
+    turnId: `claude-history:${sessionId}:${uuid}`,
+    tip: uuid,
+    completed: false,
+  };
+}
+
+function observeClaudeReplayReportTurn(
+  input: ClaudeReplayReportRecord,
+): ClaudeReplayReportTurn | undefined {
+  const { entry, sessionId, timeline, firstRow, reportTurn } = input;
+  const isConversation = entry.type === "user" || entry.type === "assistant";
+  if (!isConversation) {
+    if (timeline.length === firstRow) return reportTurn;
+    // A visible system record closes the replay segment after the proven reply.
+    if (entry.type === "system") completeClaudeReplayReportTurn(timeline, reportTurn, firstRow);
+    return;
+  }
+  const { uuid } = entry;
+  if (entry.sessionId !== sessionId || typeof uuid !== "string" || !uuid) return;
+
+  if (entry.type === "user" && !isToolResultUserEntry(entry)) {
+    return beginClaudeReplayReportTurn(input, uuid);
+  }
+
+  if (!reportTurn || entry.parentUuid !== reportTurn.tip || uuid === reportTurn.tip) return;
+  if (entry.aborted === true || entry.isApiErrorMessage === true) return;
+  const rows = timeline.slice(firstRow);
+  if (rows.some(({ item }) => item.type === "user_message")) return;
+  const completed =
+    entry.type === "assistant" &&
+    entry.message?.stop_reason === "end_turn" &&
+    rows.some(({ item }) => item.type === "assistant_message");
+  return { ...reportTurn, tip: uuid, completed };
 }
 
 function claudeHistoryTimelineEntry(

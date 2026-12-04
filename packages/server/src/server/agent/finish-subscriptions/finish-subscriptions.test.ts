@@ -2266,7 +2266,7 @@ test.each<{
   {
     status: "blocked",
     summary: "Build failed: Cannot find package '@test/build-helper'.",
-    expected: false,
+    expected: true,
   },
   {
     status: "blocked",
@@ -2283,13 +2283,13 @@ test.each<{
     status: "blocked",
     category: "technical",
     summary: "Production release.\nStatus: blocked for review.\nPO sign-off pending.",
-    expected: true,
+    expected: false,
   },
   {
     status: "blocked",
     category: "technical",
     summary: "Build failed. We need explicit human approval before continuing.",
-    expected: true,
+    expected: false,
   },
   {
     event: "permission-required",
@@ -2308,6 +2308,12 @@ test.each<{
     status: "blocked",
     category: "technical",
     summary: "The next step is to restart the production API.",
+    expected: false,
+  },
+  {
+    status: "blocked",
+    category: "redline",
+    summary: "Dependency install failed.",
     expected: true,
   },
   {

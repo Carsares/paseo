@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { StateStorage } from "zustand/middleware";
 import {
+  DEFAULT_SUBAGENT_REPORT_SCOPE_STATE,
   buildPendingReportReplyKey,
   buildSubagentReportScopeKey,
   createSubagentReportsStore,
@@ -759,7 +760,21 @@ describe("subagent-reports persisted resolution store", () => {
     store.getState().toggleDirectoryVisibility(scopeKey);
     expect(store.getState().scopes[scopeKey]).toBeUndefined();
 
-    // Wide mode: default expanded (`railCollapsed: false`), toggle collapses then re-expands.
+    // Default scope state keeps wide rail collapsed (no persistent middle sidebar by default).
+    expect(DEFAULT_SUBAGENT_REPORT_SCOPE_STATE.railCollapsed).toBe(true);
+
+    // Wide mode: starts collapsed (`isWideRailDocked: false`), toggle expands then collapses.
+    store.getState().publishSummary(scopeKey, {
+      totalCount: 2,
+      warningCount: 1,
+      isWideRailDocked: false,
+      canDockWideRail: true,
+    });
+    store.getState().toggleDirectoryVisibility(scopeKey);
+    expect(store.getState().scopes[scopeKey]).toMatchObject({
+      railCollapsed: false,
+      drawerOpen: false,
+    });
     store.getState().publishSummary(scopeKey, {
       totalCount: 2,
       warningCount: 1,
@@ -784,7 +799,7 @@ describe("subagent-reports persisted resolution store", () => {
       railCollapsed: true,
       drawerOpen: false,
     });
-    // Next toggle re-expands the wide docked rail.
+    // Next toggle expands the wide rail on demand.
     store.getState().toggleDirectoryVisibility(scopeKey);
     expect(store.getState().scopes[scopeKey]).toMatchObject({
       railCollapsed: false,

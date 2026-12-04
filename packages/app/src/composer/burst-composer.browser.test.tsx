@@ -21,6 +21,7 @@ import {
 } from "./actions";
 import type { MessagePayload, ResolveBurstTopicDelivery } from "./types";
 import { createQuoteAttachment } from "@/attachments/quote";
+import { createWorkspaceFileAttachment } from "@/attachments/workspace-file";
 import type { AttachmentMetadata, UserComposerAttachment } from "@/attachments/types";
 import {
   buildCanonicalSubagentReportId,
@@ -35,8 +36,17 @@ import { FileDropZone } from "@/components/file-drop/file-drop-zone";
 import { agentCommandsQueryKey } from "@/agent-commands/cache";
 import { useSessionStore } from "@/stores/session-store";
 import { createUserMessage } from "@/types/stream";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { buildDraftStoreKey } from "@/stores/draft-keys";
-import { useDraftStore } from "@/stores/draft-store";
+import {
+  buildDecisionRecoveryScope,
+  buildLegacyDecisionRecoveryDraftKey,
+  flushDraftPersistStorage,
+  recoverPersistedDecisionDraftsForComposer,
+  useDecisionRecoveryStore,
+  useDraftStore,
+  type RecoveredTopicReplyTarget,
+} from "@/stores/draft-store";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import { DirectorySync } from "@/runtime/directory-sync";
 import { SendingSection } from "@/screens/settings/general/sending-section";
@@ -1862,4 +1872,692 @@ it("P1 #2/#4 (real Composer UI + old Host & storage failure): keeps old Host sen
   retryView.unmount();
   useSubagentReportsStore.getState().resetAll();
   await useSubagentReportsStore.getState().waitForPersistence();
+});
+
+it("B2 (real Composer Web editor): preserves concurrent typing during async recovery migration, keeps persisted recovery record on storage failure, and merges cleanly on retry", async () => {
+  const agentId = "b2-composer-editor-agent";
+  const workspaceId = "b2-composer-editor-ws";
+  const ordinaryDraftKey = buildDraftStoreKey({ serverId, agentId });
+  const scope = buildDecisionRecoveryScope(serverId, workspaceId, agentId);
+  const target: RecoveredTopicReplyTarget = {
+    recoveryId: "rec-browser-1",
+    topicKey: "task:browser-b2",
+    taskId: "task-browser-1",
+    promptPreview: "Confirm browser recovery",
+    routeMode: "main",
+    decisionContext: {
+      kind: "task_blocking_question",
+      question: "Proceed with browser migration?",
+      blockingQuestionGeneration: "gen-browser-1",
+    },
+  };
+  const legacyDraftKey = buildLegacyDecisionRecoveryDraftKey({
+    serverId,
+    workspaceId,
+    agentId,
+    target,
+  });
+  const existingQuote = createQuoteAttachment({
+    id: "q-browser-existing",
+    text: "Existing composer quote",
+  });
+  const recoveredQuote = createQuoteAttachment({
+    id: "q-browser-recovered",
+    text: "Recovered legacy quote",
+  });
+
+  useDraftStore.getState().saveDraftInput({
+    draftKey: ordinaryDraftKey,
+    draft: { text: "Live draft", attachments: [existingQuote] },
+  });
+  useDraftStore.getState().saveDraftInput({
+    draftKey: legacyDraftKey,
+    draft: { text: "Recovered legacy reply", attachments: [recoveredQuote] },
+  });
+  useDecisionRecoveryStore.getState().add(scope, target);
+  await flushDraftPersistStorage();
+  await waitFor(async () => {
+    const raw = await AsyncStorage.getItem("paseo-topic-decision-recovery");
+    expect(raw ? JSON.parse(raw).state.byScope[scope] : undefined).toEqual([target]);
+  });
+
+  const view = mount(agentId, false, { workspaceId });
+  try {
+    await waitFor(() => expect(view.editor().value).toBe("Live draft"));
+
+    // 1. Fail storage writes while user keeps typing in the real Web editor:
+    //    live editor text + existing quote + persisted recovery record MUST stay intact.
+    const originalSetItem = AsyncStorage.setItem.bind(AsyncStorage);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const failSpy = vi.spyOn(AsyncStorage, "setItem").mockImplementation(async (key, value) => {
+      if (key === "paseo-drafts") {
+        throw new Error("Simulated browser storage failure");
+      }
+      return originalSetItem(key, value);
+    });
+
+    type(view.editor(), "Live draft + typed before fail");
+    const failed = await recoverPersistedDecisionDraftsForComposer({
+      serverId,
+      workspaceId,
+      agentId,
+    });
+    expect(failed).toEqual({ recoveredCount: 0, remainingCount: 1, failed: true });
+    failSpy.mockRestore();
+    warnSpy.mockRestore();
+
+    await waitFor(() => expect(view.editor().value).toBe("Live draft + typed before fail"));
+    expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)?.attachments).toEqual([
+      existingQuote,
+    ]);
+    const persistedRecoveryOnFailure = await AsyncStorage.getItem("paseo-topic-decision-recovery");
+    expect(
+      persistedRecoveryOnFailure ? JSON.parse(persistedRecoveryOnFailure).state.byScope[scope] : [],
+    ).toEqual([target]);
+
+    // 2. Gate the first persistence write on retry while user types again in the real Web editor.
+    const firstWriteStarted = Promise.withResolvers<void>();
+    const releaseFirstWrite = Promise.withResolvers<void>();
+    let gatedOnce = false;
+    const gateSpy = vi.spyOn(AsyncStorage, "setItem").mockImplementation(async (key, value) => {
+      if (key === "paseo-drafts" && !gatedOnce) {
+        gatedOnce = true;
+        firstWriteStarted.resolve();
+        await releaseFirstWrite.promise;
+      }
+      return originalSetItem(key, value);
+    });
+
+    const retryPromise = recoverPersistedDecisionDraftsForComposer({
+      serverId,
+      workspaceId,
+      agentId,
+    });
+    await firstWriteStarted.promise;
+
+    // User keeps typing in the real DOM textarea while migration flush is paused.
+    type(view.editor(), "Live draft + typed before fail + typed during retry");
+    releaseFirstWrite.resolve();
+    const retried = await retryPromise;
+    gateSpy.mockRestore();
+
+    expect(retried).toEqual({ recoveredCount: 1, remainingCount: 0, failed: false });
+    const expectedMerged =
+      "Live draft + typed before fail + typed during retry\n\nRecovered legacy reply";
+    await waitFor(() => expect(view.editor().value).toBe(expectedMerged));
+    expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual({
+      text: expectedMerged,
+      attachments: [existingQuote, recoveredQuote],
+    });
+    await waitFor(async () => {
+      const raw = await AsyncStorage.getItem("paseo-topic-decision-recovery");
+      expect(raw ? JSON.parse(raw).state.byScope[scope] : undefined).toBeUndefined();
+    });
+  } finally {
+    view.unmount();
+    useDecisionRecoveryStore.setState({ byScope: {} });
+    useDraftStore
+      .getState()
+      .clearDraftInput({ draftKey: ordinaryDraftKey, lifecycle: "abandoned" });
+    useDraftStore.getState().clearDraftInput({ draftKey: legacyDraftKey, lifecycle: "abandoned" });
+    await flushDraftPersistStorage();
+  }
+});
+
+it("B2 (real Composer Web editor readback barrier): prevents unconfirmed migrated attachments from leaking when Web typing publishes to store and user edits attachments before readback fails, then retries without duplication", async () => {
+  const agentId = "b2-composer-barrier-agent";
+  const workspaceId = "b2-composer-barrier-ws";
+  const ordinaryDraftKey = buildDraftStoreKey({ serverId, agentId });
+  const scope = buildDecisionRecoveryScope(serverId, workspaceId, agentId);
+  const target: RecoveredTopicReplyTarget = {
+    recoveryId: "rec-browser-barrier-1",
+    topicKey: "task:browser-barrier",
+    taskId: "task-browser-barrier-1",
+    promptPreview: "Confirm browser readback barrier",
+    routeMode: "main",
+    decisionContext: {
+      kind: "task_blocking_question",
+      question: "Proceed only after readback?",
+      blockingQuestionGeneration: "gen-browser-barrier-1",
+    },
+  };
+  const legacyDraftKey = buildLegacyDecisionRecoveryDraftKey({
+    serverId,
+    workspaceId,
+    agentId,
+    target,
+  });
+  const keepQuote = createQuoteAttachment({
+    id: "q-browser-keep",
+    text: "Original quote to keep",
+  });
+  const deletedQuote = createQuoteAttachment({
+    id: "q-browser-deleted",
+    text: "Original quote user deletes",
+  });
+  const userAddedQuote = createQuoteAttachment({
+    id: "q-browser-added",
+    text: "Quote added by user during readback",
+  });
+  const migratedQuote = createQuoteAttachment({
+    id: "q-browser-migrated",
+    text: "Unconfirmed migrated quote",
+  });
+
+  useDraftStore.getState().saveDraftInput({
+    draftKey: ordinaryDraftKey,
+    draft: { text: "Editor original", attachments: [keepQuote, deletedQuote] },
+  });
+  useDraftStore.getState().saveDraftInput({
+    draftKey: legacyDraftKey,
+    draft: { text: "Recovered browser reply", attachments: [migratedQuote] },
+  });
+  useDecisionRecoveryStore.getState().add(scope, target);
+  await flushDraftPersistStorage();
+  await waitFor(async () => {
+    const raw = await AsyncStorage.getItem("paseo-topic-decision-recovery");
+    expect(raw ? JSON.parse(raw).state.byScope[scope] : undefined).toEqual([target]);
+  });
+
+  const view = mount(agentId, false, { workspaceId });
+  try {
+    await waitFor(() => expect(view.editor().value).toBe("Editor original"));
+    const initialStoreRecord = useDraftStore.getState().drafts[ordinaryDraftKey];
+
+    const originalSetItem = AsyncStorage.setItem.bind(AsyncStorage);
+    const originalGetItem = AsyncStorage.getItem.bind(AsyncStorage);
+    const readbackReached = Promise.withResolvers<void>();
+    const releaseReadback = Promise.withResolvers<void>();
+    let candidateWritten = false;
+    let barrierArmed = true;
+
+    const setSpy = vi.spyOn(AsyncStorage, "setItem").mockImplementation(async (key, value) => {
+      if (key === "paseo-drafts" && value.includes("Recovered browser reply")) {
+        candidateWritten = true;
+      }
+      return originalSetItem(key, value);
+    });
+    const getSpy = vi.spyOn(AsyncStorage, "getItem").mockImplementation(async (key) => {
+      if (key === "paseo-drafts" && candidateWritten && barrierArmed) {
+        barrierArmed = false;
+        readbackReached.resolve();
+        await releaseReadback.promise;
+        throw new Error("Simulated browser readback failure");
+      }
+      return originalGetItem(key);
+    });
+
+    const migrationPromise = recoverPersistedDecisionDraftsForComposer({
+      serverId,
+      workspaceId,
+      agentId,
+    });
+    await readbackReached.promise;
+
+    // Unconfirmed migrated attachment is never exposed in live store or composer UI while readback is pending.
+    expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual({
+      text: "Editor original",
+      attachments: [keepQuote, deletedQuote],
+    });
+    expect(view.queryByText("Unconfirmed migrated quote")).toBeNull();
+
+    // User types in the real DOM textarea and AfterPaintPublication genuinely publishes to store
+    // (replacing the DraftRecord object), and user removes deletedQuote + adds userAddedQuote.
+    type(view.editor(), "Editor original + published");
+    await waitFor(() =>
+      expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)?.text).toBe(
+        "Editor original + published",
+      ),
+    );
+    setAttachments(ordinaryDraftKey, [keepQuote, userAddedQuote]);
+    expect(useDraftStore.getState().drafts[ordinaryDraftKey]).not.toBe(initialStoreRecord);
+
+    // Fail readback now.
+    releaseReadback.resolve();
+    const failed = await migrationPromise;
+    setSpy.mockRestore();
+    getSpy.mockRestore();
+
+    expect(failed).toEqual({ recoveredCount: 0, remainingCount: 1, failed: true });
+    expect(view.editor().value).toBe("Editor original + published");
+    expect(view.queryByText("Unconfirmed migrated quote")).toBeNull();
+    expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual({
+      text: "Editor original + published",
+      attachments: [keepQuote, userAddedQuote],
+    });
+    // Persisted recovery record remains durably readable on disk.
+    const persistedRecovery = await AsyncStorage.getItem("paseo-topic-decision-recovery");
+    expect(
+      persistedRecovery ? JSON.parse(persistedRecovery).state.byScope[scope] : undefined,
+    ).toEqual([target]);
+
+    // Retry succeeds cleanly without duplicating text/attachments or resurrecting deletedQuote.
+    const retried = await recoverPersistedDecisionDraftsForComposer({
+      serverId,
+      workspaceId,
+      agentId,
+    });
+    expect(retried).toEqual({ recoveredCount: 1, remainingCount: 0, failed: false });
+    const expectedMerged = "Editor original + published\n\nRecovered browser reply";
+    await waitFor(() => expect(view.editor().value).toBe(expectedMerged));
+    expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual({
+      text: expectedMerged,
+      attachments: [keepQuote, userAddedQuote, migratedQuote],
+    });
+    await waitFor(async () => {
+      const raw = await AsyncStorage.getItem("paseo-topic-decision-recovery");
+      expect(raw ? JSON.parse(raw).state.byScope[scope] : undefined).toBeUndefined();
+    });
+  } finally {
+    view.unmount();
+    useDecisionRecoveryStore.setState({ byScope: {} });
+    useDraftStore
+      .getState()
+      .clearDraftInput({ draftKey: ordinaryDraftKey, lifecycle: "abandoned" });
+    useDraftStore.getState().clearDraftInput({ draftKey: legacyDraftKey, lifecycle: "abandoned" });
+    await flushDraftPersistStorage();
+  }
+});
+
+it("B2 (real Composer delayed non-burst receipt): protects migrated draft B (with attachments) and unpublished Web typing across delayed success and failure receipts of A, keeping B sendable", async () => {
+  const agentId = "b2-delayed-receipt-agent";
+  const workspaceId = "b2-delayed-receipt-ws";
+  const ordinaryDraftKey = buildDraftStoreKey({ serverId, agentId });
+  const scope = buildDecisionRecoveryScope(serverId, workspaceId, agentId);
+  const makeTarget = (recoveryId: string): RecoveredTopicReplyTarget => ({
+    recoveryId,
+    topicKey: `task:${recoveryId}`,
+    taskId: `task-${recoveryId}`,
+    promptPreview: `Recovered ${recoveryId}`,
+    routeMode: "main",
+    decisionContext: {
+      kind: "task_blocking_question",
+      question: "Proceed?",
+      blockingQuestionGeneration: `gen-${recoveryId}`,
+    },
+  });
+
+  const quoteA = createQuoteAttachment({ id: "q-receipt-a", text: "Quote from A" });
+  const quoteB = createQuoteAttachment({ id: "q-receipt-b", text: "Quote from B" });
+  const fileB = createWorkspaceFileAttachment({ path: "src/recovered-b.ts" });
+
+  const submittedPayloads: MessagePayload[] = [];
+  let nextSubmitDeferred: ReturnType<typeof Promise.withResolvers<void>> | null = null;
+  const onSubmit = vi.fn(async (payload: MessagePayload) => {
+    submittedPayloads.push(payload);
+    if (nextSubmitDeferred) {
+      const active = nextSubmitDeferred;
+      nextSubmitDeferred = null;
+      await active.promise;
+    }
+  });
+
+  const view = mount(agentId, false, {
+    workspaceId,
+    onSubmit,
+    settings: { burstDraftEnabled: false, sendBehavior: "steer", sendShortcut: "enter" },
+  });
+  const legacyKeysToClean: string[] = [];
+
+  try {
+    await waitFor(() => expect(view.editor().disabled).toBe(false));
+
+    // --- 1. Delayed SUCCESS receipt of A while background migration B completes & deletes source ---
+    const targetSuccess = makeTarget("rec-receipt-success");
+    const legacySuccessKey = buildLegacyDecisionRecoveryDraftKey({
+      serverId,
+      workspaceId,
+      agentId,
+      target: targetSuccess,
+    });
+    legacyKeysToClean.push(legacySuccessKey);
+    setAttachments(ordinaryDraftKey, [quoteA]);
+    type(view.editor(), "Message A");
+    useDraftStore.getState().saveDraftInput({
+      draftKey: legacySuccessKey,
+      draft: { text: "Recovered B", attachments: [quoteB, fileB] },
+    });
+    useDecisionRecoveryStore.getState().add(scope, targetSuccess);
+    await flushDraftPersistStorage();
+    await waitFor(() => expect(view.editor().value).toBe("Message A"));
+
+    const sendADeferred = Promise.withResolvers<void>();
+    nextSubmitDeferred = sendADeferred;
+    fireEvent.click(view.getByTestId("burst-browser-send"));
+
+    await waitFor(() => expect(submittedPayloads).toHaveLength(1));
+    expect(submittedPayloads[0]).toMatchObject({ text: "Message A", attachments: [quoteA] });
+    expect(view.editor().value).toBe("");
+
+    // Background migration B completes and deletes its persisted source while A is still in flight.
+    const migrated1 = await recoverPersistedDecisionDraftsForComposer({
+      serverId,
+      workspaceId,
+      agentId,
+    });
+    expect(migrated1).toEqual({ recoveredCount: 1, remainingCount: 0, failed: false });
+    await waitFor(() => expect(view.editor().value).toBe("Recovered B"));
+    expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual({
+      text: "Recovered B",
+      attachments: [quoteB, fileB],
+    });
+    await waitFor(async () => {
+      const raw = await AsyncStorage.getItem("paseo-topic-decision-recovery");
+      expect(raw ? JSON.parse(raw).state.byScope[scope] : undefined).toBeUndefined();
+    });
+
+    // Now A's delayed SUCCESS receipt arrives: B must NOT be swallowed and A must NOT be re-attached!
+    sendADeferred.resolve();
+    await waitFor(() => expect(view.getByTestId("burst-browser-send")).toBeTruthy());
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(view.editor().value).toBe("Recovered B");
+    expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual({
+      text: "Recovered B",
+      attachments: [quoteB, fileB],
+    });
+
+    // B is intact and directly sendable; after B sends cleanly, normal "sent" empty-draft semantics run.
+    fireEvent.click(view.getByTestId("burst-browser-send"));
+    await waitFor(() => expect(submittedPayloads).toHaveLength(2));
+    expect(submittedPayloads[1]).toMatchObject({
+      text: "Recovered B",
+      attachments: [quoteB, fileB],
+    });
+    await waitFor(() => expect(view.editor().value).toBe(""));
+    await waitFor(() =>
+      expect(useDraftStore.getState().drafts[ordinaryDraftKey]?.lifecycle).toBe("sent"),
+    );
+
+    // --- 2. Delayed FAILURE receipt of A while background migration B completes & deletes source ---
+    const targetFail = makeTarget("rec-receipt-fail");
+    const legacyFailKey = buildLegacyDecisionRecoveryDraftKey({
+      serverId,
+      workspaceId,
+      agentId,
+      target: targetFail,
+    });
+    legacyKeysToClean.push(legacyFailKey);
+    setAttachments(ordinaryDraftKey, [quoteA]);
+    type(view.editor(), "Failed Message A");
+    useDraftStore.getState().saveDraftInput({
+      draftKey: legacyFailKey,
+      draft: { text: "Recovered B on fail", attachments: [quoteB, fileB] },
+    });
+    useDecisionRecoveryStore.getState().add(scope, targetFail);
+    await flushDraftPersistStorage();
+    await waitFor(() => expect(view.editor().value).toBe("Failed Message A"));
+
+    const failADeferred = Promise.withResolvers<void>();
+    nextSubmitDeferred = failADeferred;
+    fireEvent.click(view.getByTestId("burst-browser-send"));
+
+    await waitFor(() => expect(submittedPayloads).toHaveLength(3));
+    expect(submittedPayloads[2]).toMatchObject({
+      text: "Failed Message A",
+      attachments: [quoteA],
+    });
+    expect(view.editor().value).toBe("");
+
+    // Background migration B completes and deletes its source while A is still in flight.
+    const migrated2 = await recoverPersistedDecisionDraftsForComposer({
+      serverId,
+      workspaceId,
+      agentId,
+    });
+    expect(migrated2).toEqual({ recoveredCount: 1, remainingCount: 0, failed: false });
+    await waitFor(() => expect(view.editor().value).toBe("Recovered B on fail"));
+
+    // Now A's delayed FAILURE receipt arrives: BOTH B (with attachments) and failed A must survive!
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    failADeferred.reject(new Error("Delayed send failure"));
+    try {
+      await waitFor(() => expect(view.getByText("Delayed send failure")).toBeTruthy());
+    } finally {
+      errorSpy.mockRestore();
+    }
+
+    const expectedCombined = "Recovered B on fail\n\nFailed Message A";
+    await waitFor(() => expect(view.editor().value).toBe(expectedCombined));
+    expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual({
+      text: expectedCombined,
+      attachments: [quoteB, fileB, quoteA],
+    });
+
+    // Sending the preserved combined draft succeeds cleanly with all attachments intact.
+    fireEvent.click(view.getByTestId("burst-browser-send"));
+    await waitFor(() => expect(submittedPayloads).toHaveLength(4));
+    expect(submittedPayloads[3]).toMatchObject({
+      text: expectedCombined,
+      attachments: [quoteB, fileB, quoteA],
+    });
+    await waitFor(() => expect(view.editor().value).toBe(""));
+
+    // --- 3. Delayed SUCCESS receipt does NOT swallow unpublished Web typing staged in flight ---
+    type(view.editor(), "Quick first send");
+    const stagedDeferred = Promise.withResolvers<void>();
+    nextSubmitDeferred = stagedDeferred;
+    fireEvent.click(view.getByTestId("burst-browser-send"));
+    await waitFor(() => expect(submittedPayloads).toHaveLength(5));
+    expect(view.editor().value).toBe("");
+
+    // User immediately types new Web text (staged in AfterPaintPublication) right before A succeeds.
+    type(view.editor(), "Staged follow-up text");
+    stagedDeferred.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(view.editor().value).toBe("Staged follow-up text");
+    await waitFor(() =>
+      expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)?.text).toBe(
+        "Staged follow-up text",
+      ),
+    );
+  } finally {
+    view.unmount();
+    useDecisionRecoveryStore.setState({ byScope: {} });
+    useDraftStore
+      .getState()
+      .clearDraftInput({ draftKey: ordinaryDraftKey, lifecycle: "abandoned" });
+    for (const key of legacyKeysToClean) {
+      useDraftStore.getState().clearDraftInput({ draftKey: key, lifecycle: "abandoned" });
+    }
+    await flushDraftPersistStorage();
+  }
+});
+
+it("B2 (real Composer RED->GREEN): does not resurrect deleted text from delivered B when user edits B to C (still staged on Web) before A fails, while still preserving undelivered B without duplication", async () => {
+  const agentId = "b2-edit-c-undelivered-b-agent";
+  const workspaceId = "b2-edit-c-undelivered-b-ws";
+  const ordinaryDraftKey = buildDraftStoreKey({ serverId, agentId });
+  const scope = buildDecisionRecoveryScope(serverId, workspaceId, agentId);
+  const makeTarget = (recoveryId: string): RecoveredTopicReplyTarget => ({
+    recoveryId,
+    topicKey: `task:${recoveryId}`,
+    taskId: `task-${recoveryId}`,
+    promptPreview: `Recovered ${recoveryId}`,
+    routeMode: "main",
+    decisionContext: {
+      kind: "task_blocking_question",
+      question: "Proceed?",
+      blockingQuestionGeneration: `gen-${recoveryId}`,
+    },
+  });
+
+  const quoteA = createQuoteAttachment({ id: "q-editc-a", text: "Quote A" });
+  const quoteB = createQuoteAttachment({ id: "q-editc-b", text: "Quote B" });
+  const fileB = createWorkspaceFileAttachment({ path: "src/editc-b.ts" });
+
+  const submittedPayloads: MessagePayload[] = [];
+  let nextSubmitDeferred: ReturnType<typeof Promise.withResolvers<void>> | null = null;
+  const onSubmit = vi.fn(async (payload: MessagePayload) => {
+    submittedPayloads.push(payload);
+    if (nextSubmitDeferred) {
+      const active = nextSubmitDeferred;
+      nextSubmitDeferred = null;
+      await active.promise;
+    }
+  });
+
+  const view = mount(agentId, false, {
+    workspaceId,
+    onSubmit,
+    settings: { burstDraftEnabled: false, sendBehavior: "steer", sendShortcut: "enter" },
+  });
+  const legacyKeysToClean: string[] = [];
+
+  try {
+    await waitFor(() => expect(view.editor().disabled).toBe(false));
+
+    // === Case 1: B is delivered & shown -> user edits B into C (still staged in Web textPublication) -> A fails ===
+    const targetDelivered = makeTarget("rec-delivered-b");
+    const legacyDeliveredKey = buildLegacyDecisionRecoveryDraftKey({
+      serverId,
+      workspaceId,
+      agentId,
+      target: targetDelivered,
+    });
+    legacyKeysToClean.push(legacyDeliveredKey);
+
+    setAttachments(ordinaryDraftKey, [quoteA]);
+    type(view.editor(), "Message A");
+    useDraftStore.getState().saveDraftInput({
+      draftKey: legacyDeliveredKey,
+      draft: { text: "Recovered B original", attachments: [quoteB, fileB] },
+    });
+    useDecisionRecoveryStore.getState().add(scope, targetDelivered);
+    await flushDraftPersistStorage();
+    await waitFor(() => expect(view.editor().value).toBe("Message A"));
+
+    const failDeliveredDeferred = Promise.withResolvers<void>();
+    nextSubmitDeferred = failDeliveredDeferred;
+    fireEvent.click(view.getByTestId("burst-browser-send"));
+    await waitFor(() => expect(submittedPayloads).toHaveLength(1));
+    expect(view.editor().value).toBe("");
+
+    // Background migration B completes and IS delivered to the DOM editor.
+    const migratedDelivered = await recoverPersistedDecisionDraftsForComposer({
+      serverId,
+      workspaceId,
+      agentId,
+    });
+    expect(migratedDelivered).toEqual({ recoveredCount: 1, remainingCount: 0, failed: false });
+    await waitFor(() => expect(view.editor().value).toBe("Recovered B original"));
+
+    // User edits B into C (removing "Recovered B original"); C stays staged in Web textPublication
+    // (store STILL holds stale "Recovered B original"!) when A fails.
+    type(view.editor(), "Edited C");
+    expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)?.text).toBe(
+      "Recovered B original",
+    );
+
+    const errorSpy1 = vi.spyOn(console, "error").mockImplementation(() => {});
+    failDeliveredDeferred.reject(new Error("Failure while C staged"));
+    try {
+      await waitFor(() => expect(view.getByText("Failure while C staged")).toBeTruthy());
+    } finally {
+      errorSpy1.mockRestore();
+    }
+
+    // Must keep ONLY Edited C + Message A (NEVER resurrect deleted "Recovered B original"!).
+    await waitFor(() => expect(view.editor().value).toBe("Edited C\n\nMessage A"));
+    expect(view.editor().value).not.toContain("Recovered B original");
+    expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual({
+      text: "Edited C\n\nMessage A",
+      attachments: [quoteB, fileB, quoteA],
+    });
+
+    // Clear by sending cleanly so we can run the undelivered control case on the same editor.
+    fireEvent.click(view.getByTestId("burst-browser-send"));
+    await waitFor(() => expect(submittedPayloads).toHaveLength(2));
+    expect(submittedPayloads[1]).toMatchObject({
+      text: "Edited C\n\nMessage A",
+      attachments: [quoteB, fileB, quoteA],
+    });
+    await waitFor(() => expect(view.editor().value).toBe(""));
+
+    // === Case 2 (Control): B commits to store, replacement has NOT yet reached the editor, user staged U -> A fails ===
+    const targetUndelivered = makeTarget("rec-undelivered-b");
+    const legacyUndeliveredKey = buildLegacyDecisionRecoveryDraftKey({
+      serverId,
+      workspaceId,
+      agentId,
+      target: targetUndelivered,
+    });
+    legacyKeysToClean.push(legacyUndeliveredKey);
+
+    setAttachments(ordinaryDraftKey, [quoteA]);
+    type(view.editor(), "Second Message A");
+    useDraftStore.getState().saveDraftInput({
+      draftKey: legacyUndeliveredKey,
+      draft: { text: "Undelivered B body", attachments: [quoteB, fileB] },
+    });
+    useDecisionRecoveryStore.getState().add(scope, targetUndelivered);
+    await flushDraftPersistStorage();
+    await waitFor(() => expect(view.editor().value).toBe("Second Message A"));
+
+    const failUndeliveredDeferred = Promise.withResolvers<void>();
+    nextSubmitDeferred = failUndeliveredDeferred;
+    fireEvent.click(view.getByTestId("burst-browser-send"));
+    await waitFor(() => expect(submittedPayloads).toHaveLength(3));
+    expect(view.editor().value).toBe("");
+
+    // Synchronously stage pre-delivery typing U AND reject A the instant B bumps
+    // textReplacementRequestByDraftKey — BEFORE React delivers B to the editor!
+    let triggeredBeforeDelivery = false;
+    const unsubscribe = useDraftStore.subscribe((state, previous) => {
+      if (
+        !triggeredBeforeDelivery &&
+        (state.textReplacementRequestByDraftKey[ordinaryDraftKey] ?? 0) >
+          (previous.textReplacementRequestByDraftKey[ordinaryDraftKey] ?? 0)
+      ) {
+        triggeredBeforeDelivery = true;
+        // Editor still shows "" (B not delivered yet); user types U and A fails right away.
+        type(view.editor(), "Typed U before delivery");
+        failUndeliveredDeferred.reject(new Error("Failure before B delivered"));
+      }
+    });
+
+    const errorSpy2 = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const migratedUndelivered = await recoverPersistedDecisionDraftsForComposer({
+        serverId,
+        workspaceId,
+        agentId,
+      });
+      expect(migratedUndelivered).toEqual({ recoveredCount: 1, remainingCount: 0, failed: false });
+      await waitFor(() => expect(view.getByText("Failure before B delivered")).toBeTruthy());
+    } finally {
+      unsubscribe();
+      errorSpy2.mockRestore();
+    }
+
+    expect(triggeredBeforeDelivery).toBe(true);
+    // Let any queued React replacement effects settle to prove B is NOT duplicated.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    const expectedControlText = "Typed U before delivery\n\nUndelivered B body\n\nSecond Message A";
+    expect(view.editor().value).toBe(expectedControlText);
+    expect(view.editor().value.split("Undelivered B body")).toHaveLength(2);
+    expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual({
+      text: expectedControlText,
+      attachments: [quoteB, fileB, quoteA],
+    });
+
+    // Preserved combined draft is directly sendable.
+    fireEvent.click(view.getByTestId("burst-browser-send"));
+    await waitFor(() => expect(submittedPayloads).toHaveLength(4));
+    expect(submittedPayloads[3]).toMatchObject({
+      text: expectedControlText,
+      attachments: [quoteB, fileB, quoteA],
+    });
+  } finally {
+    view.unmount();
+    useDecisionRecoveryStore.setState({ byScope: {} });
+    useDraftStore
+      .getState()
+      .clearDraftInput({ draftKey: ordinaryDraftKey, lifecycle: "abandoned" });
+    for (const key of legacyKeysToClean) {
+      useDraftStore.getState().clearDraftInput({ draftKey: key, lifecycle: "abandoned" });
+    }
+    await flushDraftPersistStorage();
+  }
 });

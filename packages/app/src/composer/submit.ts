@@ -105,6 +105,24 @@ export function finishBurstSubmission(groupId: string): void {
 
 export type AgentInputSubmitResult = "noop" | "queued" | "submitted" | "failed";
 
+export interface AgentInputSubmitDraftReceipt<TAttachment> {
+  /**
+   * Returns whether the composer draft still matches the identity and revision captured for this
+   * submission. Returning `false` protects concurrent edits or background draft migrations from
+   * being cleared by a delayed success receipt.
+   */
+  isUnchanged: () => boolean;
+  /**
+   * Restores a failed clear-on-submit payload while respecting whether the draft changed during
+   * the in-flight send (for example, merging with recovered content instead of overwriting it).
+   */
+  restoreFailedDraft?: (input: {
+    message: string;
+    attachments: TAttachment[];
+    unchanged: boolean;
+  }) => void;
+}
+
 export interface AgentInputSubmitActionInput<TAttachment> {
   message: string;
   attachments: TAttachment[];
@@ -121,8 +139,29 @@ export interface AgentInputSubmitActionInput<TAttachment> {
   setAttachments: (attachments: TAttachment[]) => void;
   setSendError: (message: string | null) => void;
   setIsProcessing: (isProcessing: boolean) => void;
+  captureDraftReceipt?: () => AgentInputSubmitDraftReceipt<TAttachment>;
   onSubmitError?: (error: unknown) => void;
   failedToSendMessage?: string;
+}
+
+function restoreFailedSubmittedDraft<TAttachment>(input: {
+  draftReceipt: AgentInputSubmitDraftReceipt<TAttachment> | undefined;
+  message: string;
+  attachments: TAttachment[];
+  setUserInput: (text: string) => void;
+  setAttachments: (attachments: TAttachment[]) => void;
+}): void {
+  const { draftReceipt, message, attachments, setUserInput, setAttachments } = input;
+  if (draftReceipt?.restoreFailedDraft) {
+    draftReceipt.restoreFailedDraft({
+      message,
+      attachments,
+      unchanged: draftReceipt.isUnchanged(),
+    });
+    return;
+  }
+  setUserInput(message);
+  setAttachments(attachments);
 }
 
 export async function submitAgentInput<TAttachment>(
@@ -159,19 +198,27 @@ export async function submitAgentInput<TAttachment>(
     input.setUserInput("");
     input.setAttachments([]);
   }
+  const draftReceipt = input.captureDraftReceipt?.();
   input.setSendError(null);
   input.setIsProcessing(true);
 
   try {
     await input.submitMessage({ message: trimmedMessage, attachments });
-    input.clearDraft("sent");
+    if (!draftReceipt || draftReceipt.isUnchanged()) {
+      input.clearDraft("sent");
+    }
     input.setIsProcessing(false);
     return "submitted";
   } catch (error) {
     input.onSubmitError?.(error);
     if (shouldClearOnSubmit) {
-      input.setUserInput(trimmedMessage);
-      input.setAttachments(attachments);
+      restoreFailedSubmittedDraft({
+        draftReceipt,
+        message: trimmedMessage,
+        attachments,
+        setUserInput: input.setUserInput,
+        setAttachments: input.setAttachments,
+      });
     }
     input.setSendError(
       error instanceof Error

@@ -46,6 +46,7 @@ import {
   sliceReportGroupPage,
 } from "./model";
 import { buildSubagentReportScopeKey, useSubagentReportsStore } from "./store";
+import { resolveSubagentReportDirectoryEnabled } from "./use-subagent-reports-controller";
 
 function makeAgentReportToolCall(input: {
   id: string;
@@ -1747,5 +1748,44 @@ describe("subagent-reports model", () => {
         compact: true,
       }),
     ).toEqual({ topInset: 59, bottomInset: 0, compactPanelHeight: null });
+  });
+
+  it("gates both directory enablement and raw-report hiding on the same subagentReportKinds capability", () => {
+    expect(
+      resolveSubagentReportDirectoryEnabled({
+        enabled: true,
+        serverId: "srv-legacy",
+        workspaceId: "ws-no-topic",
+        mainAgentId: "main-1",
+        supportsSubagentReportKinds: false,
+      }),
+    ).toBe(false);
+    expect(
+      resolveSubagentReportDirectoryEnabled({
+        enabled: true,
+        serverId: "srv-modern",
+        workspaceId: "ws-no-topic",
+        mainAgentId: "main-1",
+        supportsSubagentReportKinds: true,
+      }),
+    ).toBe(true);
+    expect(
+      resolveSubagentReportDirectoryEnabled({
+        enabled: true,
+        serverId: "srv-modern",
+        workspaceId: "",
+        mainAgentId: "main-1",
+        supportsSubagentReportKinds: true,
+      }),
+    ).toBe(false);
+    expect(
+      resolveSubagentReportDirectoryEnabled({
+        enabled: false,
+        serverId: "srv-modern",
+        workspaceId: "ws-no-topic",
+        mainAgentId: "main-1",
+        supportsSubagentReportKinds: true,
+      }),
+    ).toBe(false);
   });
 });

@@ -23,7 +23,13 @@ import {
   type ProviderSelectionState,
 } from "@/provider-selection/provider-selection";
 import { findThinkingOptionReplacement } from "@/provider-selection/resolve-agent-form";
-import { useDraftStore, type DraftInput } from "@/stores/draft-store";
+import {
+  getPendingRecoveryReplacementsAfter,
+  mergeRecoveredDraftInput,
+  registerLiveDraftTextBridge,
+  useDraftStore,
+  type DraftInput,
+} from "@/stores/draft-store";
 import { AfterPaintPublication } from "@/composer/after-paint-publication";
 import { useShallow } from "zustand/shallow";
 import type { ComposerTextSource } from "@/composer/text-source";
@@ -32,8 +38,11 @@ import { isWeb } from "@/constants/platform";
 const NO_METADATA: Record<string, JsonValue> = {};
 
 export interface DraftComposerTextSource extends ComposerTextSource {
+  draftKey?: string;
   peekPendingText: () => string | null;
+  flushPendingText?: () => void;
   cancelPendingText: () => void;
+  getShownReplacementRequest?: () => number;
 }
 
 type AttachmentUpdater =
@@ -112,10 +121,20 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
       }),
     [draftKey],
   );
+  const replacementRequest = useDraftStore(
+    (state) => state.textReplacementRequestByDraftKey[draftKey] ?? 0,
+  );
+  const shownReplacementRequestRef = useRef({ draftKey, request: replacementRequest });
   const textSource = useMemo<DraftComposerTextSource>(
     () => ({
+      draftKey,
       peekPendingText: () => textPublication.peek(),
+      flushPendingText: () => textPublication.flush(),
       cancelPendingText: () => textPublication.cancel(),
+      getShownReplacementRequest: () =>
+        shownReplacementRequestRef.current.draftKey === draftKey
+          ? shownReplacementRequestRef.current.request
+          : 0,
       getSnapshot: () => {
         const record = useDraftStore.getState().drafts[draftKey];
         return record?.lifecycle === "active" ? record.input.text : "";
@@ -161,17 +180,58 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
     [draftKey],
   );
 
-  // Text another module put in the draft (a plugin writing to a composer that is not on screen)
-  // reaches the input the way a rewind restore does.
-  const replacementRequest = useDraftStore(
-    (state) => state.textReplacementRequestByDraftKey[draftKey] ?? 0,
+  useEffect(
+    () =>
+      registerLiveDraftTextBridge(draftKey, {
+        peekPendingText: () => textPublication.peek(),
+        flushPendingText: () => textPublication.flush(),
+      }),
+    [draftKey, textPublication],
   );
-  const shownReplacementRequestRef = useRef({ draftKey, request: replacementRequest });
+
+  // Text another module put in the draft (a plugin writing to a composer that is not on screen)
+  // reaches the input the way a rewind restore does. Recovery migrations additionally preserve any
+  // unpublished Web text staged between migration commit and this effect running.
   useEffect(() => {
     const shown = shownReplacementRequestRef.current;
     if (shown.draftKey === draftKey && shown.request === replacementRequest) return;
+    const isSameDraftReplacement = shown.draftKey === draftKey;
+    const previousRequest = isSameDraftReplacement ? shown.request : 0;
     shownReplacementRequestRef.current = { draftKey, request: replacementRequest };
+    const pendingText = textPublication.peek();
+    const undeliveredRecoveries = isSameDraftReplacement
+      ? getPendingRecoveryReplacementsAfter(draftKey, previousRequest, replacementRequest)
+      : [];
     textPublication.cancel();
+    if (undeliveredRecoveries.length > 0) {
+      const store = useDraftStore.getState();
+      const currentRecord = store.drafts[draftKey];
+      if (currentRecord?.lifecycle === "active") {
+        const storeText = currentRecord.input.text;
+        let reconciled: DraftInput = {
+          text: pendingText ?? storeText,
+          attachments: currentRecord.input.attachments,
+        };
+        for (const recovery of undeliveredRecoveries) {
+          reconciled = mergeRecoveredDraftInput(reconciled, recovery);
+        }
+        if (reconciled.text !== storeText) {
+          store.editDraftText({ draftKey, text: reconciled.text });
+        }
+        publishTextReplacement("replace", reconciled.text);
+        return;
+      }
+      let reconciled: DraftInput | undefined =
+        pendingText !== null ? { text: pendingText, attachments: [] } : undefined;
+      for (const recovery of undeliveredRecoveries) {
+        reconciled = mergeRecoveredDraftInput(reconciled, recovery);
+      }
+      if (reconciled) {
+        store.saveDraftInput({ draftKey, draft: reconciled });
+        publishTextReplacement("replace", reconciled.text);
+        return;
+      }
+    }
     publishTextReplacement("replace", textSource.getSnapshot());
   }, [draftKey, publishTextReplacement, replacementRequest, textPublication, textSource]);
 

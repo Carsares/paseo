@@ -71,7 +71,13 @@ import {
 import { buildDraftStoreKey } from "@/stores/draft-keys";
 import { Button } from "@/components/ui/button";
 import { confirmDialog } from "@/utils/confirm-dialog";
-import { useDraftStore } from "@/stores/draft-store";
+import {
+  getPendingRecoveryReplacementsAfter,
+  mergeRecoveredDraftInput,
+  useDraftStore,
+  type DraftInput,
+} from "@/stores/draft-store";
+import type { DraftComposerTextSource } from "@/composer/draft/input-draft";
 import { usePanelStore, type MobilePanelView } from "@/stores/panel-store";
 import { usePointerCapabilities } from "@/hooks/pointer-capabilities";
 import { useShallow } from "zustand/shallow";
@@ -206,6 +212,7 @@ import {
   submitAgentInput,
   useBurstSubmissionLocks,
   useBurstSubmissionErrors,
+  type AgentInputSubmitDraftReceipt,
 } from "@/composer/submit";
 import {
   isCurrentBurstSelection,
@@ -1672,6 +1679,179 @@ function captureBurstTail({
   };
 }
 
+type DraftAwareTextSource = ComposerTextSource & Partial<DraftComposerTextSource>;
+
+interface NormalSubmitDraftReceiptInput {
+  shouldClearOnSubmit: boolean;
+  latestDraftRef: React.RefObject<{
+    draftKey: string;
+    textSource: DraftAwareTextSource;
+    attachments: UserComposerAttachment[];
+  }>;
+  deliveredReplacementRef: React.RefObject<{
+    draftKey: string;
+    request: number;
+  }>;
+  messageInputRef: React.RefObject<MessageInputRef | null>;
+  restoreUserInput: (text: string) => void;
+  setSelectedAttachments: ComposerContentProps["onChangeAttachments"];
+}
+
+function resolveConcurrentEditableDraft(input: {
+  submittedDraftKey: string;
+  isStoreBackedDraft: boolean;
+  latest: {
+    draftKey: string;
+    textSource: DraftAwareTextSource;
+    attachments: UserComposerAttachment[];
+  };
+  deliveredReplacement: { draftKey: string; request: number };
+  liveDomText: string | undefined;
+}): DraftInput {
+  const { submittedDraftKey, isStoreBackedDraft, latest, deliveredReplacement, liveDomText } =
+    input;
+  const store = useDraftStore.getState();
+  const latestReplacementRequest = isStoreBackedDraft
+    ? (store.textReplacementRequestByDraftKey[submittedDraftKey] ?? 0)
+    : 0;
+  const deliveredRequest =
+    deliveredReplacement.draftKey === submittedDraftKey ? deliveredReplacement.request : 0;
+  const hasUndeliveredReplacement =
+    isStoreBackedDraft && latestReplacementRequest > deliveredRequest;
+  const undeliveredRecoveries = hasUndeliveredReplacement
+    ? getPendingRecoveryReplacementsAfter(
+        submittedDraftKey,
+        deliveredRequest,
+        latestReplacementRequest,
+      )
+    : [];
+  const pendingText = latest.textSource.peekPendingText?.() ?? null;
+  const currentStoreDraft = isStoreBackedDraft ? store.getDraftInput(submittedDraftKey) : undefined;
+  const storeText = currentStoreDraft?.text ?? latest.textSource.getSnapshot();
+  // Once the editor has already received the latest replacement revision, staged Web text or the
+  // live DOM value IS the complete editable text (including deletions) and must not be merged back
+  // with stale store text. Only recovery revisions strictly newer than what reached the editor are
+  // merged as undelivered recovery deltas.
+  const baseText = hasUndeliveredReplacement
+    ? (pendingText ?? storeText)
+    : (pendingText ?? liveDomText ?? storeText);
+  const currentAttachments = isStoreBackedDraft
+    ? (currentStoreDraft?.attachments ?? [])
+    : composerWorkspaceAttachment.userAttachmentsOnly(latest.attachments);
+
+  let currentDraft: DraftInput = { text: baseText, attachments: currentAttachments };
+  for (const recovery of undeliveredRecoveries) {
+    currentDraft = mergeRecoveredDraftInput(currentDraft, recovery);
+  }
+  return currentDraft;
+}
+
+function captureNormalSubmitDraftReceipt({
+  shouldClearOnSubmit,
+  latestDraftRef,
+  deliveredReplacementRef,
+  messageInputRef,
+  restoreUserInput,
+  setSelectedAttachments,
+}: NormalSubmitDraftReceiptInput): AgentInputSubmitDraftReceipt<ComposerAttachment> {
+  const initial = latestDraftRef.current;
+  const submittedDraftKey = initial.draftKey;
+  const isStoreBackedDraft = Boolean(initial.textSource.draftKey);
+
+  // Pin staged Web after-paint text before snapshotting so a deferred flush of the pre-submit
+  // clear (or pre-submit text in `preserve-and-lock`) never looks like a later user edit, and
+  // concurrent background migrations see the cleared draft instead of re-attaching sent text.
+  initial.textSource.flushPendingText?.();
+  if (
+    shouldClearOnSubmit &&
+    isStoreBackedDraft &&
+    useDraftStore.getState().getDraftInput(submittedDraftKey)?.text
+  ) {
+    useDraftStore.getState().editDraftText({ draftKey: submittedDraftKey, text: "" });
+  }
+
+  const storeSnapshot = useDraftStore.getState();
+  const capturedRecord = isStoreBackedDraft ? storeSnapshot.drafts[submittedDraftKey] : undefined;
+  const capturedReplacement = isStoreBackedDraft
+    ? (storeSnapshot.textReplacementRequestByDraftKey[submittedDraftKey] ?? 0)
+    : 0;
+  const expectedLiveText = shouldClearOnSubmit
+    ? ""
+    : (messageInputRef.current?.getInputSnapshot().text ?? initial.textSource.getSnapshot());
+
+  const isUnchanged = (): boolean => {
+    const latest = latestDraftRef.current;
+    if (latest.draftKey !== submittedDraftKey) return false;
+    const pendingText = latest.textSource.peekPendingText?.() ?? null;
+    if (pendingText !== null && pendingText !== expectedLiveText) return false;
+    const liveInputText = messageInputRef.current?.getInputSnapshot().text;
+    if (liveInputText !== undefined && liveInputText !== expectedLiveText) return false;
+    if (isStoreBackedDraft) {
+      const currentStore = useDraftStore.getState();
+      return (
+        currentStore.drafts[submittedDraftKey] === capturedRecord &&
+        (currentStore.textReplacementRequestByDraftKey[submittedDraftKey] ?? 0) ===
+          capturedReplacement
+      );
+    }
+    if (latest.textSource.getSnapshot() !== expectedLiveText) return false;
+    return !(shouldClearOnSubmit && latest.attachments.length > 0);
+  };
+
+  const restoreFailedDraft = ({
+    message,
+    attachments,
+    unchanged,
+  }: {
+    message: string;
+    attachments: ComposerAttachment[];
+    unchanged: boolean;
+  }) => {
+    const failedUserAttachments = composerWorkspaceAttachment.userAttachmentsOnly(attachments);
+    if (unchanged) {
+      restoreUserInput(message);
+      setSelectedAttachments(failedUserAttachments);
+      return;
+    }
+
+    const failedDraft: DraftInput = { text: message, attachments: failedUserAttachments };
+    const latest = latestDraftRef.current;
+    if (latest.draftKey !== submittedDraftKey) {
+      if (isStoreBackedDraft) {
+        const store = useDraftStore.getState();
+        const existingOnSubmitted = store.getDraftInput(submittedDraftKey);
+        store.saveDraftInput({
+          draftKey: submittedDraftKey,
+          draft: mergeRecoveredDraftInput(existingOnSubmitted, failedDraft),
+        });
+      }
+      return;
+    }
+
+    const currentDraft = resolveConcurrentEditableDraft({
+      submittedDraftKey,
+      isStoreBackedDraft,
+      latest,
+      deliveredReplacement: deliveredReplacementRef.current,
+      liveDomText: messageInputRef.current?.getInputSnapshot().text,
+    });
+    const merged = mergeRecoveredDraftInput(currentDraft, failedDraft);
+
+    latest.textSource.cancelPendingText?.();
+    if (isStoreBackedDraft) {
+      const store = useDraftStore.getState();
+      store.saveDraftInput({ draftKey: submittedDraftKey, draft: merged });
+      store.replaceDraftText({ draftKey: submittedDraftKey, text: merged.text });
+      restoreUserInput(merged.text);
+      return;
+    }
+    restoreUserInput(merged.text);
+    setSelectedAttachments(merged.attachments);
+  };
+
+  return { isUnchanged, restoreFailedDraft };
+}
+
 interface BeginComposerBurstInput {
   serverId: string;
   agentId: string;
@@ -1957,6 +2137,28 @@ function ComposerContentImpl({
     resetIfCurrent: resetBurstIfCurrent,
   } = useBurstDraft<ComposerAttachment>(burstScope);
   const burstDraftKey = topicDraftKey ?? buildDraftStoreKey({ serverId, agentId });
+  const draftAwareTextSource = textSource as DraftAwareTextSource;
+  const activeDraftKey = draftAwareTextSource.draftKey ?? burstDraftKey;
+  const latestComposerDraftRef = useRef({
+    draftKey: activeDraftKey,
+    textSource: draftAwareTextSource,
+    attachments,
+  });
+  latestComposerDraftRef.current = {
+    draftKey: activeDraftKey,
+    textSource: draftAwareTextSource,
+    attachments,
+  };
+  const deliveredReplacementRef = useRef({
+    draftKey: activeDraftKey,
+    request: draftAwareTextSource.getShownReplacementRequest?.() ?? 0,
+  });
+  useEffect(() => {
+    deliveredReplacementRef.current = {
+      draftKey: activeDraftKey,
+      request: draftAwareTextSource.getShownReplacementRequest?.() ?? 0,
+    };
+  }, [activeDraftKey, draftAwareTextSource, textReplacement.key]);
   const draftOwner = JSON.stringify([workspaceId, burstDraftKey, topicBurstDraftKey]);
   const burstLockScope = JSON.stringify(["composer-draft", topicBurstDraftKey ?? burstDraftKey]);
   const burstLocked = useBurstSubmissionLocks((locks) => locks.has(burstLockScope));
@@ -2744,13 +2946,23 @@ function ComposerContentImpl({
           attachments: outgoingAttachments,
         });
         const hostQueues = isHostQueueSubmission(outgoingMessage, outgoingAttachments);
+        const effectiveSubmitBehavior = hostQueues ? "preserve-and-lock" : submitBehavior;
+        const replaceSubmittedUserInput = (text: string) => {
+          // The send path temporarily clears the editor and restores it on failure.
+          replacingSubmittedText.current = true;
+          try {
+            replaceUserInput(text);
+          } finally {
+            replacingSubmittedText.current = false;
+          }
+        };
         const result = await submitAgentInput({
           message: outgoingMessage,
           attachments: outgoingAttachments,
           hasExternalContent,
           allowEmptySubmit,
           forceSend: forceSend || hostQueues,
-          submitBehavior: hostQueues ? "preserve-and-lock" : submitBehavior,
+          submitBehavior: effectiveSubmitBehavior,
           isAgentRunning,
           // Parent-managed submits are still valid submit paths even when the
           // transport is disconnected, because the parent decides the failure mode.
@@ -2774,20 +2986,21 @@ function ComposerContentImpl({
             );
           },
           clearDraft,
-          setUserInput: (text) => {
-            // The send path temporarily clears the editor and restores it on failure.
-            replacingSubmittedText.current = true;
-            try {
-              replaceUserInput(text);
-            } finally {
-              replacingSubmittedText.current = false;
-            }
-          },
+          setUserInput: replaceSubmittedUserInput,
           setAttachments: (nextAttachments) => {
             setSelectedAttachments(
               composerWorkspaceAttachment.userAttachmentsOnly(nextAttachments),
             );
           },
+          captureDraftReceipt: () =>
+            captureNormalSubmitDraftReceipt({
+              shouldClearOnSubmit: effectiveSubmitBehavior !== "preserve-and-lock",
+              latestDraftRef: latestComposerDraftRef,
+              deliveredReplacementRef,
+              messageInputRef,
+              restoreUserInput: replaceSubmittedUserInput,
+              setSelectedAttachments,
+            }),
           setSendError,
           setIsProcessing,
           onSubmitError: (error) => {

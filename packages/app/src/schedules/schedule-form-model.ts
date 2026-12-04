@@ -41,6 +41,48 @@ export interface ScheduleFormHost {
   supportsWorkspaceMultiplicity?: boolean;
 }
 
+export interface ScheduleFormDirtyBaseline {
+  name: string;
+  prompt: string;
+  maxRuns: string;
+  expiresAt: string;
+  cadenceKey: string;
+  selectedServerId: string | null;
+  workingDir: string;
+  selectedProvider: AgentProvider | null;
+  selectedModel: string;
+  selectedMode: string;
+  selectedThinkingOptionId: string;
+  isolation: "local" | "worktree";
+  archiveOnFinish: boolean;
+}
+
+export interface ScheduleFormDraftHandoff {
+  baseline: ScheduleFormDirtyBaseline;
+  draft: Pick<
+    ScheduleFormState,
+    | "name"
+    | "prompt"
+    | "maxRuns"
+    | "expiresAt"
+    | "cadence"
+    | "submitCadence"
+    | "selectedServerId"
+    | "workingDir"
+    | "projectDisplay"
+    | "selectedProjectOptionId"
+    | "selectedProvider"
+    | "selectedModel"
+    | "selectedMode"
+    | "selectedThinkingOptionId"
+    | "selectedModelDisplay"
+    | "selectedModeDisplay"
+    | "selectedThinkingDisplay"
+    | "isolation"
+    | "archiveOnFinish"
+  >;
+}
+
 export interface ScheduleFormSnapshot {
   mode: "create" | "edit";
   schedule?: ScheduleSummary & { serverId?: string; serverName?: string };
@@ -51,6 +93,7 @@ export interface ScheduleFormSnapshot {
     preferences?: FormPreferences;
     timezone?: string;
   };
+  draftHandoff?: ScheduleFormDraftHandoff;
 }
 
 export interface ScheduleFormProviderSnapshot {
@@ -144,7 +187,8 @@ export interface ScheduleFormModel {
   setIsolation: (value: "local" | "worktree") => void;
   setArchiveOnFinish: (value: boolean) => void;
   setSubmitError: (value: string | null) => void;
-  markClean: () => void;
+  captureDirtyBaseline: () => ScheduleFormDirtyBaseline;
+  markClean: (savedBaseline?: ScheduleFormDirtyBaseline) => void;
 }
 
 const DEFAULT_CADENCE: ScheduleCadence = { type: "every", everyMs: 60 * 60 * 1000 };
@@ -578,22 +622,6 @@ function parseExpiresAtInput(raw: string): {
   };
 }
 
-interface ScheduleFormDirtyBaseline {
-  name: string;
-  prompt: string;
-  maxRuns: string;
-  expiresAt: string;
-  cadenceKey: string;
-  selectedServerId: string | null;
-  workingDir: string;
-  selectedProvider: AgentProvider | null;
-  selectedModel: string;
-  selectedMode: string;
-  selectedThinkingOptionId: string;
-  isolation: "local" | "worktree";
-  archiveOnFinish: boolean;
-}
-
 function serializeCadenceForDirty(cadence: ScheduleCadence): string {
   if (cadence.type === "cron") {
     return `cron:${cadence.expression.trim()}:${cadence.timezone?.trim() ?? ""}`;
@@ -966,6 +994,156 @@ function canonicalizeThinkingDrafts(
   }
 }
 
+interface DraftHandoffDiff {
+  cadenceChanged: boolean;
+  projectChanged: boolean;
+  providerChanged: boolean;
+  modelChanged: boolean;
+  modeChanged: boolean;
+  thinkingChanged: boolean;
+  isolationChanged: boolean;
+}
+
+function computeDraftHandoffDiff(
+  initialState: ScheduleFormState,
+  handoff: ScheduleFormDraftHandoff,
+): DraftHandoffDiff {
+  const { draft, baseline } = handoff;
+  const sameHost = draft.selectedServerId === initialState.selectedServerId;
+  return {
+    cadenceChanged: serializeCadenceForDirty(draft.cadence) !== baseline.cadenceKey,
+    projectChanged: sameHost && draft.workingDir !== baseline.workingDir,
+    providerChanged: sameHost && draft.selectedProvider !== baseline.selectedProvider,
+    modelChanged: sameHost && draft.selectedModel !== baseline.selectedModel,
+    modeChanged: sameHost && draft.selectedMode !== baseline.selectedMode,
+    thinkingChanged:
+      sameHost && draft.selectedThinkingOptionId !== baseline.selectedThinkingOptionId,
+    isolationChanged: draft.isolation !== baseline.isolation,
+  };
+}
+
+function pickChangedField<T>(draftValue: T, baselineValue: T, initialValue: T): T {
+  return draftValue !== baselineValue ? draftValue : initialValue;
+}
+
+function overlayDraftHandoffMeta(
+  initialState: ScheduleFormState,
+  handoff: ScheduleFormDraftHandoff,
+  diff: DraftHandoffDiff,
+  timezone: string,
+): Partial<ScheduleFormState> {
+  const { draft, baseline } = handoff;
+  return {
+    name: pickChangedField(draft.name, baseline.name, initialState.name),
+    prompt: pickChangedField(draft.prompt, baseline.prompt, initialState.prompt),
+    maxRuns: pickChangedField(draft.maxRuns, baseline.maxRuns, initialState.maxRuns),
+    expiresAt: pickChangedField(draft.expiresAt, baseline.expiresAt, initialState.expiresAt),
+    cadence: diff.cadenceChanged ? draft.cadence : initialState.cadence,
+    submitCadence: diff.cadenceChanged
+      ? (draft.submitCadence ?? normalizeScheduleFormCadence(draft.cadence, timezone))
+      : initialState.submitCadence,
+    isolation: diff.isolationChanged ? draft.isolation : initialState.isolation,
+    archiveOnFinish: pickChangedField(
+      draft.archiveOnFinish,
+      baseline.archiveOnFinish,
+      initialState.archiveOnFinish,
+    ),
+  };
+}
+
+function overlayDraftHandoffTarget(
+  initialState: ScheduleFormState,
+  draft: ScheduleFormDraftHandoff["draft"],
+  diff: DraftHandoffDiff,
+  thinkingDrafts: Map<string, string>,
+): Partial<ScheduleFormState> {
+  const workingDir = diff.projectChanged ? draft.workingDir : initialState.workingDir;
+  const providerSnapshotRequest = diff.projectChanged
+    ? buildProviderSnapshotRequest({
+        targetKind: initialState.targetKind,
+        selectedServerId: initialState.selectedServerId,
+        workingDir,
+      })
+    : initialState.providerSnapshotRequest;
+  const selectedProvider = diff.providerChanged
+    ? draft.selectedProvider
+    : initialState.selectedProvider;
+  const selectedModel = diff.modelChanged ? draft.selectedModel : initialState.selectedModel;
+  const selectedThinkingOptionId = diff.thinkingChanged
+    ? draft.selectedThinkingOptionId
+    : initialState.selectedThinkingOptionId;
+  if (selectedProvider && selectedModel && selectedThinkingOptionId) {
+    thinkingDrafts.set(thinkingDraftKey(selectedProvider, selectedModel), selectedThinkingOptionId);
+  }
+  return {
+    workingDir,
+    projectDisplay: diff.projectChanged ? draft.projectDisplay : initialState.projectDisplay,
+    selectedProjectOptionId: diff.projectChanged
+      ? draft.selectedProjectOptionId
+      : initialState.selectedProjectOptionId,
+    selectedProvider,
+    selectedModel,
+    selectedMode: diff.modeChanged ? draft.selectedMode : initialState.selectedMode,
+    selectedThinkingOptionId,
+    selectedModelDisplay: diff.modelChanged
+      ? draft.selectedModelDisplay
+      : initialState.selectedModelDisplay,
+    selectedModeDisplay: diff.modeChanged
+      ? draft.selectedModeDisplay
+      : initialState.selectedModeDisplay,
+    selectedThinkingDisplay: diff.thinkingChanged
+      ? draft.selectedThinkingDisplay
+      : initialState.selectedThinkingDisplay,
+    providerSnapshotRequest,
+    providerResolutionByServerId: diff.projectChanged
+      ? buildInitialProviderResolution(providerSnapshotRequest)
+      : initialState.providerResolutionByServerId,
+  };
+}
+
+function applyDraftHandoffToInitialState(input: {
+  initialState: ScheduleFormState;
+  handoff: ScheduleFormDraftHandoff;
+  baseline: ScheduleFormDirtyBaseline;
+  hosts: readonly ScheduleFormHost[];
+  targets: readonly ScheduleProjectTarget[];
+  providerEntries: readonly ProviderSnapshotEntry[];
+  timezone: string;
+  thinkingDrafts: Map<string, string>;
+}): {
+  state: ScheduleFormState;
+  userModified: UserModifiedFields & { isolation: boolean };
+} {
+  const { initialState, handoff, baseline, hosts, targets, providerEntries, timezone } = input;
+  const diff = computeDraftHandoffDiff(initialState, handoff);
+  const overlaid: ScheduleFormState = {
+    ...initialState,
+    ...overlayDraftHandoffMeta(initialState, handoff, diff, timezone),
+    ...overlayDraftHandoffTarget(initialState, handoff.draft, diff, input.thinkingDrafts),
+  };
+  const derived = updateDerivedState({
+    state: overlaid,
+    hosts,
+    targets,
+    providerEntries,
+  });
+
+  return {
+    state: {
+      ...derived,
+      isDirty: computeIsDirty(derived, baseline),
+    },
+    userModified: {
+      ...INITIAL_USER_MODIFIED,
+      provider: diff.providerChanged,
+      model: diff.modelChanged,
+      modeId: diff.modeChanged,
+      thinkingOptionId: diff.thinkingChanged,
+      isolation: diff.isolationChanged,
+    },
+  };
+}
+
 export function openScheduleForm(snapshot: ScheduleFormSnapshot): ScheduleFormModel {
   const listeners = new Set<() => void>();
   const initialValues = normalizeInitialValues({
@@ -991,8 +1169,28 @@ export function openScheduleForm(snapshot: ScheduleFormSnapshot): ScheduleFormMo
   let providerEntries: ProviderSnapshotEntry[] = [];
   let userModified = { ...INITIAL_USER_MODIFIED, isolation: false };
   const timezone = snapshot.defaults.timezone ?? DEFAULT_TIMEZONE;
-  let state = buildInitialState(snapshot);
-  let baseline = captureDirtyBaseline(state);
+  const initialState = buildInitialState(snapshot);
+  let baseline = captureDirtyBaseline(initialState);
+  let state = initialState;
+
+  if (
+    snapshot.mode === "edit" &&
+    snapshot.draftHandoff &&
+    snapshot.draftHandoff.draft.selectedServerId === initialState.selectedServerId
+  ) {
+    const applied = applyDraftHandoffToInitialState({
+      initialState,
+      handoff: snapshot.draftHandoff,
+      baseline,
+      hosts,
+      targets: projectTargets,
+      providerEntries,
+      timezone,
+      thinkingDrafts,
+    });
+    state = applied.state;
+    userModified = applied.userModified;
+  }
 
   function syncUntouchedBaseline(nextState: ScheduleFormState): void {
     baseline = {
@@ -1288,8 +1486,11 @@ export function openScheduleForm(snapshot: ScheduleFormSnapshot): ScheduleFormMo
     setSubmitError(value) {
       publish({ ...state, submitError: value });
     },
-    markClean() {
-      baseline = captureDirtyBaseline(state);
+    captureDirtyBaseline() {
+      return captureDirtyBaseline(state);
+    },
+    markClean(savedBaseline) {
+      baseline = savedBaseline ?? captureDirtyBaseline(state);
       publish(state);
     },
   };

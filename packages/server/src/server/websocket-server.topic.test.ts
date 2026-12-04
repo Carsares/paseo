@@ -37,6 +37,8 @@ import {
   TOPIC_ROOT_MESSAGE_ID_LABEL,
 } from "./agent/hierarchy-policy.js";
 import { autopilotGateId } from "./agent/main-control-autopilot.js";
+import { ClaudeAgentClient } from "./agent/providers/claude/agent.js";
+import { claudeProjectDirSync } from "./agent/providers/claude/project-dir.js";
 import { mapClaudeRunningToolCall } from "./agent/providers/claude/tool-call-mapper.js";
 import { WorkspaceTaskLedgerStore } from "./agent/task-ledger/index.js";
 import { parentReportDispatchSchema } from "./agent/tools/topic-delegation.js";
@@ -7151,6 +7153,176 @@ test("requires workspace read authority on both directions of timeline locate", 
   }
 });
 
+test("locates exact Claude report replies in legacy Main Control after restart", async (context) => {
+  const first = await startDaemon(context);
+  const { socket } = await first.connect(LEGACY_CLIENT);
+  const { workspace } = await createWorkspace(socket, directoryWorkspace(first));
+  expect(workspace.topic).toBeUndefined();
+  const config = { provider: "claude" as const, cwd: first.staticDir };
+  const manager = first.daemon.agentManager;
+  const main = await manager.withWorkspaceMainCreation({ workspaceId: workspace.id }, (create) =>
+    create(config, {}),
+  );
+  const storage = first.daemon.agentStorage;
+  const record = await storage.get(main.id);
+  if (!record) throw new Error("Missing legacy Main Control");
+  const sessionId = randomUUID();
+  socket.terminate();
+  await first.daemon.stop();
+  await storage.upsert({ ...record, persistence: { provider: "claude", sessionId } });
+  await storage.flush();
+
+  const configDir = join(dirname(first.paseoHome), "claude");
+  vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+  context.onTestFinished(() => vi.unstubAllEnvs());
+  const transcriptDir = claudeProjectDirSync(config.cwd, { configDir });
+  await mkdir(transcriptDir, { recursive: true });
+  const child = randomUUID();
+  const report = (id: string) =>
+    formatAgentMessage({
+      id,
+      source: { kind: "agent-message", agentId: child, reportStatus: "completed" },
+      text: "The same report body",
+    });
+  const user = (uuid: string, parentUuid: string | null, text: string) => ({
+    uuid,
+    parentUuid,
+    sessionId,
+    isSidechain: false,
+    type: "user",
+    message: { role: "user", content: [{ type: "text", text }] },
+  });
+  const assistant = (uuid: string, parentUuid: string, stopReason: string | null) => ({
+    uuid,
+    parentUuid,
+    sessionId,
+    isSidechain: false,
+    type: "assistant",
+    message: {
+      id: `model-${uuid}`,
+      type: "message",
+      role: "assistant",
+      stop_reason: stopReason,
+      content: [{ type: "text", text: "The same answer body" }],
+    },
+  });
+  const compaction = (uuid: string, parentUuid: string) => ({
+    uuid,
+    parentUuid,
+    sessionId,
+    isSidechain: false,
+    type: "system",
+    subtype: "compact_boundary",
+    compactMetadata: { trigger: "auto", preTokens: 1200 },
+  });
+  const transcript = [
+    user("u-finished", null, [report("finished-report"), report("batched-report")].join("\n\n")),
+    assistant("a-finished", "u-finished", "end_turn"),
+    compaction("s-finished", "a-finished"),
+    assistant("a-after-finished", "a-finished", "end_turn"),
+    user("u-canceled", "a-after-finished", report("canceled-report")),
+    { ...assistant("a-canceled", "u-canceled", null), aborted: true },
+    { ...user("interrupt", "a-canceled", "[Request interrupted by user]"), isMeta: true },
+    user("u-adjacent", "interrupt", "Unrelated question"),
+    assistant("a-adjacent", "u-adjacent", "end_turn"),
+    user("u-foreign", "a-adjacent", report("foreign-report")),
+    { ...assistant("a-foreign", "u-foreign", "end_turn"), sessionId: randomUUID() },
+    user("u-forked", "a-adjacent", report("forked-report")),
+    assistant("a-forked", "a-adjacent", "end_turn"),
+    user("u-unproven", "a-forked", report("unproven-report")),
+    assistant("a-unproven", "u-unproven", null),
+    compaction("s-unproven", "a-unproven"),
+    assistant("a-after-compaction", "a-unproven", "end_turn"),
+  ];
+  await writeFile(
+    join(transcriptDir, `${sessionId}.jsonl`),
+    transcript.map((row) => JSON.stringify(row)).join("\n") + "\n",
+  );
+  const query = vi.fn(() => {
+    throw new Error("Replay must not launch Claude");
+  });
+  const servers = vi.spyOn(VoiceAssistantWebSocketServer.prototype, "beginAcceptingConnections");
+  context.onTestFinished(() => servers.mockRestore());
+  const restarted = await startDaemon(context, {
+    cleanup: false,
+    paseoHomeRoot: dirname(first.paseoHome),
+    staticDir: first.staticDir,
+    agentClients: {
+      ...createTestAgentClients(),
+      claude: new ClaudeAgentClient({
+        logger: createTestLogger(),
+        queryFactory: query,
+        resolveBinary: async () => process.execPath,
+        resolveVersion: async () => "2.1.220",
+      }),
+    },
+  });
+  const { socket: reader } = await restarted.connect(LEGACY_CLIENT);
+  await openInteractiveAgent(reader, main.id);
+  const locate = (reportId: string, agentId = main.id) =>
+    request(
+      reader,
+      { type: "agent.timeline.locate.request", agentId, reportId },
+      "agent.timeline.locate.response",
+    );
+  const found = await locate("finished-report");
+  expect(found.payload).toMatchObject({
+    error: null,
+    anchor: { kind: "assistant_reply", messageId: "a-finished" },
+  });
+  expect((await locate("batched-report")).payload.anchor).toEqual(found.payload.anchor);
+  for (const reportId of [
+    "canceled-report",
+    "foreign-report",
+    "forked-report",
+    "unproven-report",
+  ]) {
+    const missing = await locate(reportId);
+    expect(missing.payload.error).toBeNull();
+    expect(missing.payload.anchor).toBeUndefined();
+  }
+  const timeline = await request(
+    reader,
+    { type: "fetch_agent_timeline_request", agentId: main.id, direction: "tail", limit: 0 },
+    "fetch_agent_timeline_response",
+  );
+  const compactions = timeline.payload.entries.filter(({ item }) => item.type === "compaction");
+  expect(compactions.map(({ turnId }) => turnId)).toEqual([undefined, undefined]);
+  const afterCompaction = timeline.payload.entries.filter(
+    ({ item }) =>
+      item.type === "assistant_message" &&
+      (item.messageId === "a-after-finished" || item.messageId === "a-after-compaction"),
+  );
+  expect(afterCompaction.map(({ turnId }) => turnId)).toEqual([undefined, undefined]);
+  expect(timeline.payload.entries.map(({ item }) => item)).toEqual(
+    expect.arrayContaining([
+      { type: "assistant_message", messageId: "a-unproven", text: "The same answer body" },
+      { type: "assistant_message", messageId: "a-adjacent", text: "The same answer body" },
+    ]),
+  );
+  const unrelated = await restarted.daemon.agentManager.createAgent(
+    {
+      provider: "codex",
+      cwd: first.staticDir,
+    },
+    undefined,
+    { workspaceId: workspace.id },
+  );
+  expect((await locate("finished-report", unrelated.id)).payload.anchor).toBeUndefined();
+  const server = servers.mock.contexts[0];
+  if (!(server instanceof VoiceAssistantWebSocketServer))
+    throw new Error("Missing WebSocket server");
+  server.updatePrincipalPermissions("owner", ["daemon.read"]);
+  const denied = await request(
+    reader,
+    { type: "agent.timeline.locate.request", agentId: main.id, reportId: "finished-report" },
+    "rpc_error",
+  );
+  expect(denied.payload.code).toBe("access_denied");
+  expect(denied.payload).not.toHaveProperty("anchor");
+  expect(query).not.toHaveBeenCalled();
+});
+
 test("locates confirmed provider history again after a real timeline epoch replacement", async (context) => {
   const childId = randomUUID();
   const reportId = "exact-report";
@@ -8947,9 +9119,9 @@ test.for(["with task", "without task"] as const)(
   TEST_TIMEOUT,
 );
 
-test(
-  "delivers an untasked redline to legacy Main Control in a workspace without a topic",
-  async (context) => {
+test.for(["redline", "technical"] as const)(
+  "delivers an untasked $0 report with its structured category to legacy Main Control",
+  async (blockerCategory, context) => {
     const mainTurns = vi.fn();
     const daemon = await startDaemon(context, {
       mcpEnabled: true,
@@ -9008,7 +9180,7 @@ test(
     context.onTestFinished(() => dispatch.mockRestore());
     const result = await tools.callTool({
       name: "report_to_parent",
-      arguments: { status: "blocked", blockerCategory: "redline", summary },
+      arguments: { status: "blocked", blockerCategory, summary },
     });
     expect(result.structuredContent).toMatchObject({ success: true, deliveryStatus: "queued" });
     await vi.waitFor(() => expect(dispatch).toHaveBeenCalled());
@@ -9016,6 +9188,17 @@ test(
     expect(mainTurns.mock.calls.map(([prompt]) => JSON.stringify(prompt))).toEqual([
       expect.stringContaining(summary),
     ]);
+    const delivery = manager
+      .getTimeline(main.id)
+      .find((item) => item.type === "tool_call" && item.agentMessage?.sender.id === child.id);
+    expect(delivery).toMatchObject({
+      type: "tool_call",
+      agentMessage: { reportStatus: "blocked", blockerCategory },
+    });
+    if (delivery?.type !== "tool_call") throw new Error("Missing delivered report");
+    expect(delivery.agentMessage?.text?.includes("Human approval required.")).toBe(
+      blockerCategory === "redline",
+    );
   },
   TEST_TIMEOUT,
 );

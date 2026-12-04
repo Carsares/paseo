@@ -496,6 +496,12 @@ async function openReportsDrawer() {
   });
 }
 
+async function expandWideReportsRail() {
+  await act(async () => {
+    useSubagentReportsStore.getState().setRailCollapsed(SCOPE_KEY, false);
+  });
+}
+
 function assertDockedRailAndNonOverlappingColumn(input: {
   containerEl: HTMLElement;
   contentEl: HTMLElement;
@@ -823,7 +829,10 @@ describe("subagent-reports browser integration", () => {
       />,
     );
 
-    // Wide desktop renders the persistent left docked rail by default without opening the drawer.
+    // Wide desktop starts collapsed with no persistent middle rail or overlay drawer, then docks on demand.
+    expect(container.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+    await expandWideReportsRail();
     expect(container.querySelector('[data-testid="subagent-reports-rail"]')).not.toBeNull();
     expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
     // Warning ONLY on Pending Confirmation tab count, NEVER on Conclusions tab count.
@@ -992,6 +1001,9 @@ describe("subagent-reports browser integration", () => {
 
     const stAId = streamReportId("same-topic-a");
     const stBId = streamReportId("same-topic-b");
+    expect(container.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    await expandWideReportsRail();
+    expect(container.querySelector('[data-testid="subagent-reports-rail"]')).not.toBeNull();
 
     // Report A enters viewport and dwells well past 1500ms while fully focused -> scroll-spy updates
     // activeReportId, but warning stays active (no dwell auto-clear)!
@@ -1117,15 +1129,18 @@ describe("subagent-reports browser integration", () => {
     await renderHarness(<SubagentReportsHarness panelWidth={700} isPaneFocused items={items} />);
     expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
 
-    // Reopen, then resize to wide desktop 1280px -> permanently closes narrow drawer and docks left rail!
+    // Reopen, then resize to wide desktop 1280px -> permanently closes narrow drawer without forcing
+    // a persistent middle rail; wide rail docks only when explicitly expanded.
     await act(async () => {
       useSubagentReportsStore.getState().setDrawerOpen(SCOPE_KEY, true);
     });
     expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).not.toBeNull();
     await renderHarness(<SubagentReportsHarness panelWidth={1280} items={items} />);
-    expect(container.querySelector('[data-testid="subagent-reports-rail"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
     expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
     expect(useSubagentReportsStore.getState().scopes[SCOPE_KEY]?.drawerOpen).toBe(false);
+    await expandWideReportsRail();
+    expect(container.querySelector('[data-testid="subagent-reports-rail"]')).not.toBeNull();
     // Shrinking back to narrow keeps drawer closed (no unexpected reopen).
     await renderHarness(<SubagentReportsHarness panelWidth={700} items={items} />);
     expect(container.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
@@ -1224,8 +1239,19 @@ describe("subagent-reports browser integration", () => {
     expect(baselineColumnWidth).toBeGreaterThanOrEqual(800);
 
     // At 1280px, initially scrolled at bottom (over unrelated filler rows):
-    // Docked left rail is visible by default, and BOTH confirmations MUST remain warned!
+    // Left rail stays collapsed by default (zero persistent middle sidebar), then docks on demand,
+    // and BOTH confirmations MUST remain warned!
     await renderAtWidth(1280, true);
+    await vi.waitFor(() => {
+      expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]).toMatchObject({
+        totalCount: 2,
+        warningCount: 2,
+        canDockWideRail: true,
+        isWideRailDocked: false,
+      });
+      expect(container.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    });
+    await expandWideReportsRail();
     await vi.waitFor(() => {
       expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]).toMatchObject({
         totalCount: 2,
@@ -1412,6 +1438,8 @@ describe("subagent-reports browser integration", () => {
 
     await new Promise((resolve) => setTimeout(resolve, TOPIC_VIEWPORT_AUTO_READ_MS + 300));
     expect(useSubagentReportsStore.getState().scopes[SCOPE_KEY]?.activeReportId).toBe(reportId);
+    expect(container.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    await expandWideReportsRail();
     expect(container.querySelector('[data-testid="subagent-reports-rail"]')).not.toBeNull();
     expect(
       queryByTestId(container, `subagent-report-accent-${reportId}`)?.getAttribute("data-warning"),
@@ -1586,6 +1614,16 @@ describe("subagent-reports browser integration", () => {
       </StreamHost>,
     );
 
+    await vi.waitFor(() => {
+      expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]).toMatchObject({
+        totalCount: 3,
+        warningCount: 3,
+        canDockWideRail: true,
+        isWideRailDocked: false,
+      });
+      expect(container.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    });
+    await expandWideReportsRail();
     await vi.waitFor(() => {
       expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]).toMatchObject({
         totalCount: 3,
@@ -1918,6 +1956,7 @@ describe("subagent-reports browser integration", () => {
       </StreamHost>,
     );
 
+    await expandWideReportsRail();
     await vi.waitFor(
       () => {
         expect(getAgentReportReplyOutcome.mock.calls.length).toBeGreaterThanOrEqual(2);
@@ -2139,6 +2178,7 @@ describe("subagent-reports browser integration", () => {
     vi.useFakeTimers();
     try {
       await renderView(true);
+      await expandWideReportsRail();
       await vi.advanceTimersByTimeAsync(0);
 
       // matchQueueIntent confirms immediately and removes ONLY its matching attemptId queue item.
@@ -2559,6 +2599,15 @@ describe("subagent-reports browser integration", () => {
         expect(queryByTestId(container, "active-view-timeline")).not.toBeNull();
         expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]).toMatchObject({
           totalCount: 5,
+          canDockWideRail: true,
+          isWideRailDocked: false,
+        });
+        expect(container.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+      });
+      await expandWideReportsRail();
+      await vi.waitFor(() => {
+        expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]).toMatchObject({
+          totalCount: 5,
           isWideRailDocked: true,
         });
         expect(container.querySelector('[data-testid="subagent-reports-rail"]')).not.toBeNull();
@@ -2842,13 +2891,32 @@ describe("subagent-reports browser integration", () => {
       );
     };
 
-    // 1. Laptop wide 1120px Timeline: persistent left rail is docked by default with zero overlap,
+    // 1. Laptop wide 1120px Timeline: collapsed by default (zero persistent middle sidebar),
+    // overflow menu (`⋯ → 汇报目录 (N)`) expands the wide 2-tab rail on demand with zero overlap,
     // includes server-backfilled legacy report, supports jump, and opens subagent tab via ↗!
     await renderDesktopSurface("timeline", 1120);
     await vi.waitFor(() => {
       expect(
         container.querySelector('[data-testid="timeline-subagent-report-stream-p14-a"]'),
       ).not.toBeNull();
+      expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]).toMatchObject({
+        totalCount: 2,
+        canDockWideRail: true,
+        isWideRailDocked: false,
+      });
+      expect(container.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    });
+    expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+    await act(async () => {
+      queryByTestId(container, "workspace-header-menu-trigger")!.click();
+    });
+    await vi.waitFor(() => {
+      expect(queryByTestId(document.body, "workspace-header-subagent-reports")).not.toBeNull();
+    });
+    await act(async () => {
+      queryByTestId(document.body, "workspace-header-subagent-reports")!.click();
+    });
+    await vi.waitFor(() => {
       expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]).toMatchObject({
         totalCount: 2,
         isWideRailDocked: true,
@@ -2864,7 +2932,7 @@ describe("subagent-reports browser integration", () => {
       .querySelector('[data-testid="timeline-subagent-report-stream-p14-a"]')!
       .getBoundingClientRect();
     expect(timelineRailRect1120.right).toBeLessThan(timelineRowRect1120.left);
-    // Overflow menu hides the redundant directory entry while the left rail is docked!
+    // Overflow menu hides the redundant directory entry while the left rail is explicitly docked!
     await act(async () => {
       queryByTestId(container, "workspace-header-menu-trigger")!.click();
     });
@@ -3224,6 +3292,12 @@ describe("subagent-reports browser integration", () => {
         </StreamHost>,
       );
 
+      // Directory starts collapsed with no persistent rail while raw reports are hidden in stream.
+      await expect
+        .poll(() => useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]?.totalCount)
+        .toBe(3);
+      expect(queryByTestId(container, "subagent-reports-rail")).toBeNull();
+      await expandWideReportsRail();
       await expect.poll(() => queryByTestId(container, "subagent-reports-rail")).not.toBeNull();
 
       // Stream completely hides raw subagent report rows & collapse headers while keeping Main replies.
@@ -3665,6 +3739,28 @@ describe("subagent-reports browser integration", () => {
     };
 
     try {
+      // 0. Default wide desktop 1280px renders ZERO persistent middle rail and reserves zero left inset.
+      await renderAlignedSurface(1280);
+      await vi.waitFor(() => {
+        expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]).toMatchObject({
+          canDockWideRail: true,
+          isWideRailDocked: false,
+        });
+        expect(queryByTestId(container, "subagent-reports-rail")).toBeNull();
+        expect(queryByTestId(container, "simulated-composer-box")).not.toBeNull();
+      });
+      const defaultComposerLeft1280 = queryByTestId(
+        container,
+        "simulated-composer-box",
+      )!.getBoundingClientRect().left;
+      await expandWideReportsRail();
+      await vi.waitFor(() => {
+        expect(queryByTestId(container, "subagent-reports-rail")).not.toBeNull();
+      });
+      expect(
+        queryByTestId(container, "simulated-composer-box")!.getBoundingClientRect().left,
+      ).toBeGreaterThan(defaultComposerLeft1280);
+
       for (const width of [1120, 1280, 1440] as const) {
         await renderAlignedSurface(width);
 
@@ -3886,8 +3982,10 @@ describe("subagent-reports browser integration", () => {
     expect(getRecordedController()?.groupPages.confirmation).toBe(5);
     expect(useSubagentReportsStore.getState().scopes[SCOPE_KEY]?.groupPages.confirmation).toBe(5);
 
-    // 2. Clicking report A while unfocused activates pane via onFocusPane and registers jump;
-    //    clicking report B supersedes A so stale A onLanded cannot fire onReportLanded.
+    // 2. Expand the wide rail on demand, then click report A while unfocused (activates pane via
+    //    onFocusPane and registers jump); clicking report B supersedes A so stale A onLanded cannot
+    //    fire onReportLanded.
+    await expandWideReportsRail();
     await act(async () => {
       queryByTestId(document.body, `subagent-report-jump-${idA}`)!.click();
     });
@@ -3922,5 +4020,139 @@ describe("subagent-reports browser integration", () => {
     });
     expect(onReportLanded).toHaveBeenCalledTimes(1);
     expect(onReportLanded.mock.calls[0]?.[0]?.id).toBe(idB);
+  });
+
+  it("B1: keeps legacy reportStatus subagent reports visible in a no-topic Main Control stream when the host lacks subagentReportKinds, and hides them once modern subagentReportKinds enables the directory", async () => {
+    seedSession({ subagentReportKinds: false, workspaceTopicThreads: false });
+    const paneFocus = createPaneFocusContextValue({
+      isWorkspaceFocused: true,
+      isPaneFocused: true,
+    });
+    const promptItem: UserMessageItem = {
+      kind: "user_message",
+      id: "u-legacy-b1",
+      messageId: "m-legacy-b1",
+      turnId: "turn-legacy-b1",
+      text: "Inspect legacy daemon report visibility",
+      timestamp: new Date("2026-12-04T10:00:00.000Z"),
+      timelineCursor: { epoch: "ep-legacy-b1", seq: 1 },
+    };
+    const legacyReportItem: ToolCallItem = {
+      kind: "tool_call",
+      id: "legacy-b1-row",
+      timestamp: new Date("2026-12-04T10:01:00.000Z"),
+      turnId: "turn-legacy-b1",
+      timelineCursor: { epoch: "ep-legacy-b1", seq: 2 },
+      payload: {
+        source: "agent",
+        data: {
+          provider: "claude",
+          name: "paseo_report_to_parent",
+          callId: "paseo-agent-message:legacy-b1-1",
+          status: "completed",
+          error: null,
+          detail: { type: "unknown", input: null, output: null },
+          agentMessage: {
+            event: "message",
+            sender: {
+              id: "sub-legacy-1",
+              serverId: SERVER_ID,
+              title: "Legacy Worker",
+            },
+            reportStatus: "completed",
+            reportCreatedAt: "2026-12-04T10:01:00.000Z",
+            reportLastActiveAt: "2026-12-04T10:01:00.000Z",
+            text: "LEGACY_B1_VISIBLE_REPORT_BODY",
+          },
+        },
+      },
+    };
+    const modernReportItem = makeReportCall({
+      id: "modern-b1-row",
+      sourceMessageId: "modern-b1-msg",
+      reportKind: "finding",
+      senderId: "sub-legacy-1",
+      senderTitle: "Legacy Worker",
+      text: "MODERN_B1_DIRECTORY_ONLY_REPORT_BODY",
+      createdAt: "2026-12-04T10:01:00.000Z",
+      lastActiveAt: "2026-12-04T10:01:00.000Z",
+      rootMessageId: "m-legacy-b1",
+      epoch: "ep-legacy-b1",
+      seq: 2,
+    });
+    modernReportItem.turnId = "turn-legacy-b1";
+    if (modernReportItem.payload.source === "agent" && modernReportItem.payload.data.agentMessage) {
+      modernReportItem.payload.data.agentMessage.reportStatus = "completed";
+    }
+    const renderMainControlStream = (streamItems: StreamItem[]) =>
+      renderHarness(
+        <StreamHost client={queryClient} paneFocus={paneFocus}>
+          <RetainedPanel active>
+            <View style={STREAM_BOX_1280}>
+              <AgentStreamView
+                agentId={MAIN_AGENT_ID}
+                serverId={SERVER_ID}
+                context={AGENT_CONTEXT}
+                streamItems={streamItems}
+                streamHead={EMPTY_STREAM_HEAD}
+                pendingPermissions={NO_PERMISSIONS}
+                turnPresentation={TURN_PRESENTATION}
+                isMainControl
+                hideSubagentReportsInStream
+                subagentReportsConfig={LEGACY_MAIN_REPORTS_CONFIG}
+              />
+            </View>
+          </RetainedPanel>
+        </StreamHost>,
+      );
+
+    container.style.width = "1280px";
+    container.style.height = "640px";
+    container.style.display = "flex";
+    container.style.flexDirection = "column";
+
+    // 1. Legacy daemon without `subagentReportKinds`: directory stays disabled AND the raw
+    // `reportStatus` report remains visible in the no-topic Main Control linear stream (first via
+    // its legacy source header preview, and expanding to the full report row on click).
+    await renderMainControlStream([promptItem, legacyReportItem]);
+    await expect.poll(() => queryByTestId(container, "turn-summary")).not.toBeNull();
+    expect(container.textContent).toContain("LEGACY_B1_VISIBLE_REPORT_BODY");
+    expect(useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]).toBeUndefined();
+    expect(queryByTestId(container, "subagent-reports-rail")).toBeNull();
+    expect(queryByTestId(document.body, "subagent-reports-drawer")).toBeNull();
+
+    const expandDetailsButton = queryByTestId(container, "agent-source-details");
+    expect(expandDetailsButton).not.toBeNull();
+    await act(async () => {
+      expandDetailsButton!.click();
+    });
+    await expect
+      .poll(() => queryByTestId(container, "timeline-subagent-report-legacy-b1-row"))
+      .not.toBeNull();
+
+    // 2. Modern host advertising `subagentReportKinds`: the same shared gate enables the
+    // on-demand directory and hides the raw report (both summary header and expanded row) from
+    // the Main Control linear stream.
+    seedSession({ subagentReportKinds: true, workspaceTopicThreads: false });
+    await renderMainControlStream([promptItem, modernReportItem]);
+    await expect
+      .poll(() => useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY])
+      .toMatchObject({
+        totalCount: 1,
+        canDockWideRail: true,
+        isWideRailDocked: false,
+      });
+    expect(queryByTestId(container, "turn-summary")).toBeNull();
+    expect(queryByTestId(container, "timeline-subagent-report-modern-b1-row")).toBeNull();
+    expect(container.textContent).not.toContain("MODERN_B1_DIRECTORY_ONLY_REPORT_BODY");
+    expect(queryByTestId(container, "subagent-reports-rail")).toBeNull();
+
+    await act(async () => {
+      useSubagentReportsStore.getState().toggleDirectoryVisibility(SCOPE_KEY);
+    });
+    await expect.poll(() => queryByTestId(container, "subagent-reports-rail")).not.toBeNull();
+    expect(
+      queryByTestId(container, `subagent-report-row-${streamReportId("modern-b1-row")}`),
+    ).not.toBeNull();
   });
 });

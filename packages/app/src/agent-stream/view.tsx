@@ -205,9 +205,11 @@ import {
   resolveVisibleReportIds,
   useIsSubagentReportHighlighted,
   useMeasuredPanelWidth,
-  useSubagentReportsController,
+  useResolvedSubagentReportsController,
+  useSubagentReportsDirectoryEnabled,
   type SubagentReportEntry,
   type SubagentReportJumpLanding,
+  type SubagentReportsController,
 } from "./subagent-reports";
 import { extractSubagentReportCorrelationId } from "./subagent-reports/model";
 import {
@@ -941,7 +943,7 @@ interface StreamExpansionProvidersProps {
   userMessageExpansion: ReturnType<typeof useAgentUserMessageExpansion>;
   assistantMessageExpansion: ReturnType<typeof useAgentAssistantMessageExpansion>;
   unreadSourceGroupId: string | null;
-  highlightedSubagentReport: ReturnType<typeof useSubagentReportsController>["highlightedTarget"];
+  highlightedSubagentReport: SubagentReportsController["highlightedTarget"];
   children: ReactNode;
 }
 
@@ -2631,6 +2633,7 @@ function usePendingTopicScrollEffect(input: {
 
 function useTimelineSubagentReportsSection(input: {
   subagentReportsConfig: AgentStreamViewProps["subagentReportsConfig"];
+  subagentReportDirectoryEnabled: boolean;
   hideSubagentReportsInStream: boolean;
   isTurnActive: boolean;
   activeTurnId: string | null;
@@ -2664,7 +2667,10 @@ function useTimelineSubagentReportsSection(input: {
   const workspaceHasTopic = input.subagentReportsConfig?.workspaceHasTopic ?? false;
   const isPaneFocused = input.subagentReportsConfig?.isPaneFocused ?? false;
   const onFocusPane = input.subagentReportsConfig?.onFocusPane;
-  const panelWidth = useMeasuredPanelWidth(input.streamViewportHostRef, Boolean(workspaceId));
+  const panelWidth = useMeasuredPanelWidth(
+    input.streamViewportHostRef,
+    input.subagentReportDirectoryEnabled,
+  );
   const isActivelyFocused = input.isActive && isPaneFocused && isAppActivelyFocused;
 
   const startTimelineReportJump = useSubagentReportTimelineJump({
@@ -2693,8 +2699,8 @@ function useTimelineSubagentReportsSection(input: {
       startTimelineReportJump(report, onLanded),
   );
 
-  const subagentReports = useSubagentReportsController({
-    enabled: Boolean(workspaceId),
+  const subagentReports = useResolvedSubagentReportsController({
+    enabled: input.subagentReportDirectoryEnabled,
     serverId: input.resolvedServerId,
     workspaceId,
     mainAgentId: input.agentId,
@@ -3526,7 +3532,7 @@ function useStreamViewportHost() {
 }
 
 function renderSubagentReportsOverlay(
-  controller: ReturnType<typeof useSubagentReportsController>,
+  controller: SubagentReportsController,
   drawerBoundaryNode: View | null,
   drawerBoundaryRef: RefObject<View | null>,
   drawerBoundaryLayout: LayoutRectangle | undefined,
@@ -3766,6 +3772,29 @@ function collectHiddenFindSeqs(
   return seqs.size > 0 ? seqs : undefined;
 }
 
+function useResolvedSubagentReportGate(input: {
+  serverId: string | undefined;
+  contextServerId: string | undefined;
+  agentId: string;
+  subagentReportsConfig: AgentStreamViewProps["subagentReportsConfig"];
+  hideSubagentReportsInStream: boolean | undefined;
+}) {
+  const resolvedServerId = input.serverId ?? input.contextServerId ?? "";
+  // Single capability result decides both the subagent report directory and hiding raw reports.
+  const subagentReportDirectoryEnabled = useSubagentReportsDirectoryEnabled({
+    enabled: Boolean(input.subagentReportsConfig?.workspaceId),
+    serverId: resolvedServerId,
+    workspaceId: input.subagentReportsConfig?.workspaceId,
+    mainAgentId: input.agentId,
+  });
+  return {
+    resolvedServerId,
+    subagentReportDirectoryEnabled,
+    hideSubagentReports:
+      Boolean(input.hideSubagentReportsInStream) && subagentReportDirectoryEnabled,
+  };
+}
+
 const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamViewProps>(
   function AgentStreamView(
     {
@@ -3798,7 +3827,6 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     },
     ref,
   ) {
-    const hideSubagentReports = Boolean(hideSubagentReportsInStream);
     const expandConclusions = Boolean(expandConclusionsByDefault);
     const { t, i18n } = useTranslation();
     const subagentReportsCopy = getSubagentReportsCopy(i18n.language);
@@ -3828,8 +3856,15 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       new Set(),
     );
 
-    // Get serverId (fallback to agent's serverId if not provided)
-    const resolvedServerId = serverId ?? context.serverId ?? "";
+    // Single capability result decides both the subagent report directory and hiding raw reports.
+    const { resolvedServerId, subagentReportDirectoryEnabled, hideSubagentReports } =
+      useResolvedSubagentReportGate({
+        serverId,
+        contextServerId: context.serverId,
+        agentId,
+        subagentReportsConfig,
+        hideSubagentReportsInStream,
+      });
     const transformTimelineItem = useInstalledTimelineTransform(resolvedServerId);
 
     const client = useSessionStore((state) => state.sessions[resolvedServerId]?.client ?? null);
@@ -4858,6 +4893,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       onVisibleRowIdsChange: handleSubagentReportVisibleRowIdsChange,
     } = useTimelineSubagentReportsSection({
       subagentReportsConfig,
+      subagentReportDirectoryEnabled,
       hideSubagentReportsInStream: hideSubagentReports,
       isTurnActive,
       activeTurnId: effectiveTurnPresentation.turnId,

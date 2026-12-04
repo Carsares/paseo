@@ -80,29 +80,43 @@ const {
     projects: [
       {
         viewKey: "proj-a",
-        name: "Repo Alpha",
+        projectName: "Repo Alpha",
+        totalWorkspaceCount: 0,
+        hostCount: 1,
+        onlineHostCount: 1,
         hosts: [
           {
             serverId: "host-a",
+            serverName: "Host A",
+            isOnline: true,
             projectId: "proj-a",
-            projectKey: "proj-a",
             projectName: "Repo Alpha",
+            projectCustomName: null,
             repoRoot: "/repo/alpha",
-            isGit: true,
+            workspaceCount: 0,
+            workspaces: [],
+            gitRuntime: { isGitRepo: true },
           },
         ],
       },
       {
         viewKey: "proj-b",
-        name: "Repo Beta",
+        projectName: "Repo Beta",
+        totalWorkspaceCount: 0,
+        hostCount: 1,
+        onlineHostCount: 1,
         hosts: [
           {
             serverId: "host-b",
+            serverName: "Host B",
+            isOnline: true,
             projectId: "proj-b",
-            projectKey: "proj-b",
             projectName: "Repo Beta",
+            projectCustomName: null,
             repoRoot: "/repo/beta",
-            isGit: true,
+            workspaceCount: 0,
+            workspaces: [],
+            gitRuntime: { isGitRepo: true },
           },
         ],
       },
@@ -119,13 +133,23 @@ const {
     entries: [
       {
         provider: "codex",
+        label: "Codex",
+        enabled: true,
         status: "ready",
         models: [
           {
+            provider: "codex",
             id: "gpt-5.4",
             label: "GPT-5.4",
             thinkingOptions: [{ id: "high", label: "High" }],
             defaultThinkingOptionId: "high",
+          },
+          {
+            provider: "codex",
+            id: "gpt-5.4-mini",
+            label: "GPT-5.4 Mini",
+            thinkingOptions: [{ id: "medium", label: "Medium" }],
+            defaultThinkingOptionId: "medium",
           },
         ],
         modes: [{ id: "auto", label: "Auto" }],
@@ -200,6 +224,7 @@ interface MockHostClient {
   scheduleWorkbenchUpdatePlan: ReturnType<typeof vi.fn>;
   scheduleList: ReturnType<typeof vi.fn>;
   scheduleCreate: ReturnType<typeof vi.fn>;
+  scheduleUpdate: ReturnType<typeof vi.fn>;
   schedulePause: ReturnType<typeof vi.fn>;
   scheduleResume: ReturnType<typeof vi.fn>;
   scheduleDelete: ReturnType<typeof vi.fn>;
@@ -317,6 +342,11 @@ function createMockClient(input: {
     scheduleCreate: vi.fn(async () => ({
       requestId: "req-create",
       schedule: makePlan({ id: "sched-created", name: "Created Plan" }),
+      error: null,
+    })),
+    scheduleUpdate: vi.fn(async () => ({
+      requestId: "req-legacy-update",
+      schedule: null,
       error: null,
     })),
     schedulePause: vi.fn(async () => ({ requestId: "req-pause", schedule: null, error: null })),
@@ -475,7 +505,9 @@ async function renderHarness(node: ReactNode) {
 async function waitForSelector(selector: string, timeoutMs = 4000): Promise<HTMLElement> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const el = container.querySelector<HTMLElement>(selector);
+    const el =
+      container.querySelector<HTMLElement>(selector) ??
+      document.querySelector<HTMLElement>(selector);
     if (el) {
       return el;
     }
@@ -1114,5 +1146,1065 @@ describe("SchedulesScreen workbench browser regression", () => {
     await waitForSelector('[data-testid="schedules-legacy-view"]');
     await waitForText("Old Host's Plan");
     expect(legacyClient.scheduleWorkbenchListPlans).not.toHaveBeenCalled();
+  });
+
+  it("preserves concurrent edits during delayed update, hands off post-create edits, and ignores stale receipts", async () => {
+    const plan1 = makePlan({ id: "sched-1", name: "Plan V1", prompt: "Prompt V1" });
+    const plan2 = makePlan({ id: "sched-2", name: "Second Plan", prompt: "Prompt 2" });
+    const client = createMockClient({ plans: [plan1, plan2] });
+
+    const firstUpdate = Promise.withResolvers<{ requestId: string; plan: ScheduleWorkbenchPlan }>();
+    const secondUpdate = Promise.withResolvers<{
+      requestId: string;
+      plan: ScheduleWorkbenchPlan;
+    }>();
+    client.scheduleWorkbenchUpdatePlan
+      .mockImplementationOnce(() => firstUpdate.promise)
+      .mockImplementationOnce(() => secondUpdate.promise);
+
+    installHosts([{ serverId: "host-a", label: "Host A", client }]);
+    await renderHarness(<SchedulesScreen />);
+
+    const toggleBtn = await waitForSelector('[data-testid="schedule-action-toggle-config"]');
+    await act(async () => {
+      toggleBtn.click();
+    });
+
+    const nameInput = (await waitForSelector(
+      '[data-testid="schedule-name-input"]',
+    )) as HTMLInputElement;
+    await page.elementLocator(nameInput).fill("Plan V2");
+    const submitBtn = (await waitForSelector(
+      '[data-testid="schedule-form-submit"]',
+    )) as HTMLButtonElement;
+    await act(async () => {
+      submitBtn.click();
+    });
+    expect(client.scheduleWorkbenchUpdatePlan).toHaveBeenCalledTimes(1);
+    expect(client.scheduleWorkbenchUpdatePlan).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ scheduleId: "sched-1", name: "Plan V2" }),
+    );
+
+    // Edit again while the first update is still in flight.
+    await page.elementLocator(nameInput).fill("Plan V3");
+    await act(async () => {
+      firstUpdate.resolve({
+        requestId: "req-u1",
+        plan: makePlan({ id: "sched-1", name: "Plan V2", prompt: "Prompt V1" }),
+      });
+      await Promise.resolve();
+    });
+
+    // Receipt acknowledged V2 only, so V3 stays in the input and Save stays enabled.
+    expect(nameInput.value).toBe("Plan V3");
+    await expect.poll(() => submitBtn.disabled).toBe(false);
+
+    // Save the follow-up edit V3.
+    await act(async () => {
+      submitBtn.click();
+    });
+    expect(client.scheduleWorkbenchUpdatePlan).toHaveBeenCalledTimes(2);
+    expect(client.scheduleWorkbenchUpdatePlan).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ scheduleId: "sched-1", name: "Plan V3" }),
+    );
+    await act(async () => {
+      secondUpdate.resolve({
+        requestId: "req-u2",
+        plan: makePlan({ id: "sched-1", name: "Plan V3", prompt: "Prompt V1" }),
+      });
+      await Promise.resolve();
+    });
+    await expect.poll(() => submitBtn.disabled).toBe(true);
+
+    // Delayed create receipt with post-submit edits hands off remaining diff to the new plan.
+    const delayedCreate = Promise.withResolvers<{
+      requestId: string;
+      schedule: ScheduleSummary;
+      error: null;
+    }>();
+    client.scheduleCreate.mockImplementationOnce(() => delayedCreate.promise);
+    const createdPlanV1 = makePlan({
+      id: "sched-created-1",
+      name: "Created V1",
+      prompt: "Create prompt V1",
+    });
+
+    const newBtn = await waitForSelector('[data-testid="schedules-new"]');
+    await act(async () => {
+      newBtn.click();
+    });
+    const projectTrigger = await waitForSelector('[data-testid="schedule-project-trigger"]');
+    await act(async () => {
+      projectTrigger.click();
+    });
+    const projectOpt = await waitForSelector('[data-testid="schedule-project-option-proj-a"]');
+    await act(async () => {
+      projectOpt.click();
+    });
+    const modelTrigger = await waitForSelector('[data-testid="schedule-model-trigger"]');
+    await act(async () => {
+      modelTrigger.click();
+    });
+    await page.getByText("GPT-5.4", { exact: true }).click();
+    const createNameInput = (await waitForSelector(
+      '[data-testid="schedule-name-input"]',
+    )) as HTMLInputElement;
+    const createPromptInput = (await waitForSelector(
+      '[data-testid="schedule-prompt-input"]',
+    )) as HTMLTextAreaElement;
+    await page.elementLocator(createNameInput).fill("Created V1");
+    await page.elementLocator(createPromptInput).fill("Create prompt V1");
+
+    const createSubmit = (await waitForSelector(
+      '[data-testid="schedule-form-submit"]',
+    )) as HTMLButtonElement;
+    await expect.poll(() => createSubmit.disabled).toBe(false);
+    await act(async () => {
+      createSubmit.click();
+    });
+    expect(client.scheduleCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "Created V1", prompt: "Create prompt V1" }),
+    );
+
+    // Edit name during in-flight create.
+    await page.elementLocator(createNameInput).fill("Created V2");
+    await act(async () => {
+      delayedCreate.resolve({
+        requestId: "req-create-delayed",
+        schedule: createdPlanV1,
+        error: null,
+      });
+      await Promise.resolve();
+    });
+
+    // The newly mounted edit form keeps "Created V2" and can save it onto sched-created-1.
+    await expect
+      .poll(
+        () =>
+          (
+            container.querySelector(
+              '[data-testid="schedule-name-input"]',
+            ) as HTMLInputElement | null
+          )?.value,
+      )
+      .toBe("Created V2");
+    const handedOffSave = (await waitForSelector(
+      '[data-testid="schedule-form-submit"]',
+    )) as HTMLButtonElement;
+    await expect.poll(() => handedOffSave.disabled).toBe(false);
+    await act(async () => {
+      handedOffSave.click();
+    });
+    expect(client.scheduleWorkbenchUpdatePlan).toHaveBeenLastCalledWith(
+      expect.objectContaining({ scheduleId: "sched-created-1", name: "Created V2" }),
+    );
+
+    // Stale create receipt after switching away to Plan 2 does not hijack selection.
+    const staleCreate = Promise.withResolvers<{
+      requestId: string;
+      schedule: ScheduleSummary;
+      error: null;
+    }>();
+    client.scheduleCreate.mockImplementationOnce(() => staleCreate.promise);
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedules-new"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-project-trigger"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-project-option-proj-a"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-model-trigger"]')).click();
+    });
+    await page.getByText("GPT-5.4", { exact: true }).click();
+    await page
+      .elementLocator(await waitForSelector('[data-testid="schedule-prompt-input"]'))
+      .fill("Stale prompt");
+    const staleSubmit = (await waitForSelector(
+      '[data-testid="schedule-form-submit"]',
+    )) as HTMLButtonElement;
+    await expect.poll(() => staleSubmit.disabled).toBe(false);
+    await act(async () => {
+      staleSubmit.click();
+    });
+
+    vi.mocked(confirmDialog).mockResolvedValueOnce(true);
+    const plan2Row = await waitForSelector(
+      `[data-testid="schedule-workbench-plan-${scheduleCompositeKey("host-a", "sched-2")}"]`,
+    );
+    await act(async () => {
+      plan2Row.click();
+    });
+    await expect
+      .poll(
+        () =>
+          (
+            container.querySelector(
+              '[data-testid="schedule-name-input"]',
+            ) as HTMLInputElement | null
+          )?.value,
+      )
+      .toBe("Second Plan");
+
+    await act(async () => {
+      staleCreate.resolve({
+        requestId: "req-stale-create",
+        schedule: makePlan({ id: "sched-stale", name: "Stale Plan" }),
+        error: null,
+      });
+      await Promise.resolve();
+    });
+    expect(
+      (container.querySelector('[data-testid="schedule-name-input"]') as HTMLInputElement).value,
+    ).toBe("Second Plan");
+  });
+
+  it("keeps an open legacy ScheduleFormSheet draft and save target across modern host reconnect", async () => {
+    const legacySchedule: ScheduleSummary = {
+      id: "legacy-1",
+      name: "Legacy Nightly",
+      prompt: "Original legacy prompt",
+      cadence: { type: "cron", expression: "0 9 * * *", timezone: "UTC" },
+      target: {
+        type: "new-agent",
+        config: {
+          provider: "codex",
+          cwd: "/repo/beta",
+          model: "gpt-5.4",
+          modeId: "auto",
+          archiveOnFinish: false,
+        },
+      },
+      status: "active",
+      createdAt: "2026-12-04T08:00:00.000Z",
+      updatedAt: "2026-12-04T08:00:00.000Z",
+      nextRunAt: "2026-12-05T09:00:00.000Z",
+      lastRunAt: null,
+      pausedAt: null,
+      expiresAt: null,
+      maxRuns: null,
+    };
+    const modernClient = createMockClient({
+      supported: true,
+      plans: [makePlan({ id: "modern-1", name: "Modern Plan" })],
+    });
+    const legacyClient = createMockClient({
+      supported: false,
+      legacySchedules: [legacySchedule],
+    });
+
+    installHosts([
+      {
+        serverId: "host-a",
+        label: "Modern Host",
+        client: modernClient,
+        supported: true,
+        connectionStatus: "offline",
+      },
+      {
+        serverId: "host-b",
+        label: "Old Host",
+        client: legacyClient,
+        supported: false,
+        connectionStatus: "online",
+      },
+    ]);
+
+    await renderHarness(<SchedulesScreen />);
+    await waitForSelector('[data-testid="schedules-legacy-view"]');
+    const legacyRow = await waitForSelector('[data-testid="schedule-row-legacy-1"]');
+    await act(async () => {
+      legacyRow.click();
+    });
+    await waitForSelector('[data-testid="schedule-form-sheet"]');
+
+    const nameInput = (await waitForSelector(
+      '[data-testid="schedule-name-input"]',
+    )) as HTMLInputElement;
+    await page.elementLocator(nameInput).fill("Legacy Draft Before Reconnect");
+
+    // Modern host reconnects, flipping the background view from legacy to workbench.
+    await act(async () => {
+      installHosts([
+        {
+          serverId: "host-a",
+          label: "Modern Host",
+          client: modernClient,
+          supported: true,
+          connectionStatus: "online",
+        },
+        {
+          serverId: "host-b",
+          label: "Old Host",
+          client: legacyClient,
+          supported: false,
+          connectionStatus: "online",
+        },
+      ]);
+    });
+    await renderHarness(<SchedulesScreen />);
+    await waitForSelector('[data-testid="schedule-workbench-wide"]');
+
+    // The same legacy form sheet remains open with draft intact.
+    const survivingInput = (await waitForSelector(
+      '[data-testid="schedule-name-input"]',
+    )) as HTMLInputElement;
+    expect(survivingInput.value).toBe("Legacy Draft Before Reconnect");
+
+    await page.elementLocator(survivingInput).fill("Legacy Draft Final");
+    const submitBtn = await waitForSelector('[data-testid="schedule-form-submit"]');
+    await act(async () => {
+      submitBtn.click();
+    });
+
+    expect(legacyClient.scheduleUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "legacy-1",
+        name: "Legacy Draft Final",
+      }),
+    );
+    expect(modernClient.scheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it("deletes paused heartbeats on desktop and compact while isolating identical IDs across hosts", async () => {
+    const makePausedHeartbeat = (name: string): ScheduleSummary => ({
+      id: "hb-shared",
+      name,
+      prompt: "Ping agent",
+      cadence: { type: "cron", expression: "*/15 * * * *", timezone: "UTC" },
+      target: { type: "agent", agentId: "agent-1" },
+      status: "paused",
+      createdAt: "2026-12-04T08:00:00.000Z",
+      updatedAt: "2026-12-04T08:30:00.000Z",
+      nextRunAt: null,
+      lastRunAt: null,
+      pausedAt: "2026-12-04T08:30:00.000Z",
+      expiresAt: null,
+      maxRuns: null,
+    });
+
+    const createHeartbeatHostClient = (planId: string, heartbeatName: string) => {
+      let heartbeats = [makePausedHeartbeat(heartbeatName)];
+      const client = createMockClient({ plans: [makePlan({ id: planId })] });
+      const removeById = (targetId: string) => {
+        heartbeats = heartbeats.filter((entry) => entry.id !== targetId);
+      };
+      client.scheduleList.mockImplementation(async () => ({
+        requestId: `req-list-${planId}`,
+        schedules: heartbeats,
+        error: null,
+      }));
+      client.scheduleDelete.mockImplementation(async ({ id }: { id: string }) => {
+        removeById(id);
+        return { requestId: `req-del-${planId}`, scheduleId: id, error: null };
+      });
+      return client;
+    };
+
+    const clientA = createHeartbeatHostClient("plan-a", "Host A Paused Heartbeat");
+    const clientB = createHeartbeatHostClient("plan-b", "Host B Paused Heartbeat");
+
+    installHosts([
+      { serverId: "host-a", label: "Host A", client: clientA },
+      { serverId: "host-b", label: "Host B", client: clientB },
+    ]);
+
+    await renderHarness(<SchedulesScreen />);
+    await waitForSelector('[data-testid="schedule-workbench-heartbeat-host-a-hb-shared"]');
+    await waitForSelector('[data-testid="schedule-workbench-heartbeat-host-b-hb-shared"]');
+
+    const hostAKey = scheduleCompositeKey("host-a", "hb-shared");
+    const kebabA = await waitForSelector(`[data-testid="schedule-kebab-${hostAKey}"]`);
+    await act(async () => {
+      kebabA.click();
+    });
+    const deleteA = await waitForSelector(`[data-testid="schedule-menu-delete-${hostAKey}"]`);
+    await act(async () => {
+      deleteA.click();
+    });
+
+    expect(clientA.scheduleDelete).toHaveBeenCalledWith({ id: "hb-shared" });
+    expect(clientB.scheduleDelete).not.toHaveBeenCalled();
+    await expect
+      .poll(() =>
+        container.querySelector('[data-testid="schedule-workbench-heartbeat-host-a-hb-shared"]'),
+      )
+      .toBeNull();
+    expect(
+      container.querySelector('[data-testid="schedule-workbench-heartbeat-host-b-hb-shared"]'),
+    ).not.toBeNull();
+
+    // Switch to compact viewport and delete Host B's paused heartbeat as well.
+    mockCompactState.isCompact = true;
+    await page.viewport(390, 760);
+    await renderHarness(<SchedulesScreen />);
+    await waitForSelector('[data-testid="schedule-workbench-heartbeat-host-b-hb-shared"]');
+
+    const hostBKey = scheduleCompositeKey("host-b", "hb-shared");
+    const kebabB = await waitForSelector(`[data-testid="schedule-kebab-${hostBKey}"]`);
+    await act(async () => {
+      kebabB.click();
+    });
+    const deleteB = await waitForSelector(`[data-testid="schedule-menu-delete-${hostBKey}"]`);
+    await act(async () => {
+      deleteB.click();
+    });
+
+    expect(clientB.scheduleDelete).toHaveBeenCalledWith({ id: "hb-shared" });
+    await expect
+      .poll(() =>
+        container.querySelector('[data-testid="schedule-workbench-heartbeat-host-b-hb-shared"]'),
+      )
+      .toBeNull();
+  });
+
+  it("blocks opening the workbench create form when no supported host is online and never downgrades a failing modern host", async () => {
+    const failingModernClient = createMockClient({ supported: true });
+    failingModernClient.scheduleWorkbenchListPlans.mockRejectedValue(
+      Object.assign(new Error("Local modern host error"), { code: "unsupported_feature" }),
+    );
+    const legacyClient = createMockClient({
+      supported: false,
+      legacySchedules: [makePlan({ id: "legacy-1", name: "Legacy Plan" })],
+    });
+
+    installHosts([
+      {
+        serverId: "host-a",
+        label: "Modern Host",
+        client: failingModernClient,
+        supported: true,
+        connectionStatus: "online",
+      },
+      {
+        serverId: "host-b",
+        label: "Old Host",
+        client: legacyClient,
+        supported: false,
+        connectionStatus: "online",
+      },
+    ]);
+
+    await renderHarness(<SchedulesScreen />);
+    await waitForSelector('[data-testid="schedule-workbench-wide"]');
+    await waitForSelector('[data-testid="schedules-host-errors"]');
+    expect(container.querySelector('[data-testid="schedules-legacy-view"]')).toBeNull();
+    expect(legacyClient.scheduleWorkbenchListPlans).not.toHaveBeenCalled();
+
+    // Mixed fleet: opening New schedule excludes the unsupported host, leaving only Modern Host.
+    const newBtn = (await waitForSelector('[data-testid="schedules-new"]')) as HTMLButtonElement;
+    expect(newBtn.disabled).toBe(false);
+    await act(async () => {
+      newBtn.click();
+    });
+    await waitForSelector('[data-testid="schedule-config-panel"]');
+    expect(container.querySelector('[data-testid="schedule-host-trigger"]')).toBeNull();
+
+    // Dirty the create form so going offline on Modern Host keeps the workbench mounted;
+    // with zero online supported hosts, New schedule is disabled so it cannot target Old Host.
+    await page
+      .elementLocator(await waitForSelector('[data-testid="schedule-name-input"]'))
+      .fill("Unsaved mixed draft");
+    await act(async () => {
+      installHosts([
+        {
+          serverId: "host-a",
+          label: "Modern Host",
+          client: failingModernClient,
+          supported: true,
+          connectionStatus: "offline",
+        },
+        {
+          serverId: "host-b",
+          label: "Old Host",
+          client: legacyClient,
+          supported: false,
+          connectionStatus: "online",
+        },
+      ]);
+    });
+    await renderHarness(<SchedulesScreen />);
+    const disabledNewBtn = (await waitForSelector(
+      '[data-testid="schedules-new"]',
+    )) as HTMLButtonElement;
+    expect(disabledNewBtn.disabled).toBe(true);
+    expect(legacyClient.scheduleWorkbenchListPlans).not.toHaveBeenCalled();
+
+    // Discard dirty draft and verify settling modern host keeps the screen in loading state
+    // rather than prematurely flipping to legacy view.
+    vi.mocked(confirmDialog).mockResolvedValueOnce(true);
+    const discardBtn = await waitForSelector('[data-testid="schedule-config-discard"]');
+    await act(async () => {
+      discardBtn.click();
+    });
+    await act(async () => {
+      installHosts([
+        {
+          serverId: "host-a",
+          label: "Modern Host",
+          client: failingModernClient,
+          supported: true,
+          connectionStatus: "connecting",
+        },
+        {
+          serverId: "host-b",
+          label: "Old Host",
+          client: legacyClient,
+          supported: false,
+          connectionStatus: "online",
+        },
+      ]);
+    });
+    await renderHarness(<SchedulesScreen />);
+    await waitForSelector('[data-testid="schedule-workbench-loading"]');
+    expect(legacyClient.scheduleWorkbenchListPlans).not.toHaveBeenCalled();
+  });
+
+  it("keeps Host B create draft intact and refreshes Host A list when a delayed Host A create receipt arrives", async () => {
+    const hostAPlans: ScheduleWorkbenchPlan[] = [
+      makePlan({ id: "plan-a-existing", name: "Existing A Plan" }),
+    ];
+    const hostBPlans: ScheduleWorkbenchPlan[] = [
+      makePlan({
+        id: "plan-b-existing",
+        name: "Existing B Plan",
+        target: {
+          type: "new-agent",
+          config: {
+            provider: "codex",
+            cwd: "/repo/beta",
+            model: "gpt-5.4",
+            archiveOnFinish: false,
+          },
+        },
+      }),
+    ];
+
+    const clientA = createMockClient({ plans: hostAPlans });
+    clientA.scheduleWorkbenchListPlans.mockImplementation(async () => ({
+      requestId: "req-plans-a",
+      plans: [...hostAPlans],
+    }));
+    const clientB = createMockClient({ plans: hostBPlans });
+    clientB.scheduleWorkbenchListPlans.mockImplementation(async () => ({
+      requestId: "req-plans-b",
+      plans: [...hostBPlans],
+    }));
+
+    const delayedCreateA = Promise.withResolvers<{
+      requestId: string;
+      schedule: ScheduleSummary;
+      error: null;
+    }>();
+    clientA.scheduleCreate.mockImplementationOnce(() => delayedCreateA.promise);
+
+    const createdPlanB = makePlan({
+      id: "sched-b-new",
+      name: "Host B Draft",
+      prompt: "Run on Host B",
+      target: {
+        type: "new-agent",
+        config: {
+          provider: "codex",
+          cwd: "/repo/beta",
+          model: "gpt-5.4-mini",
+          archiveOnFinish: false,
+        },
+      },
+    });
+    clientB.scheduleCreate.mockImplementationOnce(async () => {
+      hostBPlans.push(createdPlanB);
+      return {
+        requestId: "req-create-b",
+        schedule: createdPlanB,
+        error: null,
+      };
+    });
+
+    installHosts([
+      { serverId: "host-a", label: "Host A", client: clientA },
+      { serverId: "host-b", label: "Host B", client: clientB },
+    ]);
+
+    await renderHarness(<SchedulesScreen />);
+    await waitForText("Existing A Plan");
+    await waitForText("Existing B Plan");
+
+    // Open create form and configure a Host A schedule.
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedules-new"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-host-trigger"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-host-option-host-a"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-project-trigger"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-project-option-proj-a"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-model-trigger"]')).click();
+    });
+    await page.getByText("GPT-5.4", { exact: true }).click();
+    await page
+      .elementLocator(await waitForSelector('[data-testid="schedule-name-input"]'))
+      .fill("Host A Plan");
+    await page
+      .elementLocator(await waitForSelector('[data-testid="schedule-prompt-input"]'))
+      .fill("Run on Host A");
+
+    const submitBtn = (await waitForSelector(
+      '[data-testid="schedule-form-submit"]',
+    )) as HTMLButtonElement;
+    await expect.poll(() => submitBtn.disabled).toBe(false);
+    await act(async () => {
+      submitBtn.click();
+    });
+    expect(clientA.scheduleCreate).toHaveBeenCalledTimes(1);
+    expect(clientA.scheduleCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "Host A Plan",
+        prompt: "Run on Host A",
+        target: expect.objectContaining({
+          type: "new-agent",
+          config: expect.objectContaining({
+            cwd: "/repo/alpha",
+            provider: "codex",
+            model: "gpt-5.4",
+          }),
+        }),
+      }),
+    );
+
+    // While Host A create is still in flight, switch the create draft to Host B
+    // and select Host B's project and model.
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-host-trigger"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-host-option-host-b"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-project-trigger"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-project-option-proj-b"]')).click();
+    });
+    await act(async () => {
+      (await waitForSelector('[data-testid="schedule-model-trigger"]')).click();
+    });
+    await page.getByText("GPT-5.4 Mini", { exact: true }).click();
+    await page
+      .elementLocator(await waitForSelector('[data-testid="schedule-name-input"]'))
+      .fill("Host B Draft");
+    await page
+      .elementLocator(await waitForSelector('[data-testid="schedule-prompt-input"]'))
+      .fill("Run on Host B");
+
+    // Resolve Host A's delayed receipt: Host A's list refreshes with the new plan,
+    // while Host B's create draft remains open with all Host B configuration intact.
+    const createdPlanA = makePlan({
+      id: "sched-a-new",
+      name: "Host A Plan",
+      prompt: "Run on Host A",
+    });
+    hostAPlans.push(createdPlanA);
+    await act(async () => {
+      delayedCreateA.resolve({
+        requestId: "req-create-a",
+        schedule: createdPlanA,
+        error: null,
+      });
+      await Promise.resolve();
+    });
+
+    await waitForSelector(
+      `[data-testid="schedule-workbench-plan-${scheduleCompositeKey("host-a", "sched-a-new")}"]`,
+    );
+    expect(container.querySelector('[data-testid="schedule-config-delete"]')).toBeNull();
+    expect(container.querySelector('[data-testid="schedule-host-trigger"]')?.textContent).toContain(
+      "Host B",
+    );
+    expect(
+      container.querySelector('[data-testid="schedule-project-trigger"]')?.textContent,
+    ).toContain("Repo Beta");
+    expect(
+      container.querySelector('[data-testid="schedule-model-trigger"]')?.textContent,
+    ).toContain("GPT-5.4 Mini");
+    expect(
+      (container.querySelector('[data-testid="schedule-name-input"]') as HTMLInputElement | null)
+        ?.value,
+    ).toBe("Host B Draft");
+    expect(
+      (
+        container.querySelector(
+          '[data-testid="schedule-prompt-input"]',
+        ) as HTMLTextAreaElement | null
+      )?.value,
+    ).toBe("Run on Host B");
+    expect(clientA.scheduleWorkbenchUpdatePlan).not.toHaveBeenCalled();
+
+    // Submitting now creates Host B's draft on Host B with Host B's project and model.
+    const hostBSubmit = (await waitForSelector(
+      '[data-testid="schedule-form-submit"]',
+    )) as HTMLButtonElement;
+    await expect.poll(() => hostBSubmit.disabled).toBe(false);
+    await act(async () => {
+      hostBSubmit.click();
+    });
+    await expect.poll(() => clientB.scheduleCreate.mock.calls.length).toBe(1);
+    expect(clientB.scheduleCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "Host B Draft",
+        prompt: "Run on Host B",
+        target: expect.objectContaining({
+          type: "new-agent",
+          config: expect.objectContaining({
+            cwd: "/repo/beta",
+            provider: "codex",
+            model: "gpt-5.4-mini",
+          }),
+        }),
+      }),
+    );
+    expect(clientA.scheduleCreate).toHaveBeenCalledTimes(1);
+    expect(clientA.scheduleWorkbenchUpdatePlan).not.toHaveBeenCalled();
+  });
+
+  it("gates per-host capabilities once in useScheduleWorkbenchPlans and reuses them across queryFn refetches", async () => {
+    const modernClient = createMockClient({
+      plans: [makePlan({ id: "sched-single-gate", name: "Single Gate Plan" })],
+      supported: true,
+    });
+    const legacyClient = createMockClient({
+      supported: false,
+      legacySchedules: [makePlan({ id: "legacy-only", name: "Legacy Only" })],
+    });
+    installHosts([
+      { serverId: "host-a", label: "Modern Host", client: modernClient, supported: true },
+      { serverId: "host-b", label: "Legacy Host", client: legacyClient, supported: false },
+    ]);
+
+    function SingleGateProbe() {
+      const state = useScheduleWorkbenchPlans({ enabled: true, poll: false });
+      return (
+        <div>
+          <div data-testid="single-gate-summary">
+            {`${state.plans.length}|${state.supportedServerIds.join(",")}|${state.unsupportedHosts.map((h) => h.serverId).join(",")}`}
+          </div>
+          <button data-testid="single-gate-refetch" onClick={state.refetch} type="button">
+            Refetch
+          </button>
+        </div>
+      );
+    }
+
+    await renderHarness(<SingleGateProbe />);
+    await waitForText("1|host-a|host-b");
+    expect(modernClient.scheduleWorkbenchListPlans).toHaveBeenCalledTimes(1);
+    expect(legacyClient.scheduleWorkbenchListPlans).not.toHaveBeenCalled();
+
+    // Clearing capability spies and refetching proves queryFn consumes the subscribed
+    // capability state rather than re-reading supportsScheduleWorkbench before dispatching RPCs.
+    let capabilityReadsInsideQueryFn = -1;
+    modernClient.scheduleWorkbenchListPlans.mockImplementationOnce(async () => {
+      capabilityReadsInsideQueryFn =
+        modernClient.supportsScheduleWorkbench.mock.calls.length +
+        legacyClient.supportsScheduleWorkbench.mock.calls.length;
+      return {
+        requestId: "req-plans-refetch",
+        plans: [makePlan({ id: "sched-single-gate", name: "Single Gate Plan" })],
+      };
+    });
+    modernClient.supportsScheduleWorkbench.mockClear();
+    legacyClient.supportsScheduleWorkbench.mockClear();
+
+    const refetchBtn = await waitForSelector('[data-testid="single-gate-refetch"]');
+    await act(async () => {
+      refetchBtn.click();
+    });
+    await expect.poll(() => modernClient.scheduleWorkbenchListPlans.mock.calls.length).toBe(2);
+    expect(capabilityReadsInsideQueryFn).toBe(0);
+    expect(legacyClient.scheduleWorkbenchListPlans).not.toHaveBeenCalled();
+  });
+
+  it("threads page hostCapability to desktop and compact ScheduleRunReader across reconnects without secondary capability reads", async () => {
+    const plan = makePlan({
+      id: "sched-result-gate",
+      name: "Result Gate Plan",
+      recentRuns: [makeRun({ runId: "run-1" })],
+    });
+    const legacyClient = createMockClient({
+      supported: false,
+      legacySchedules: [makePlan({ id: "legacy-only", name: "Legacy Plan" })],
+    });
+
+    // 1. Desktop wide layout: WideCenterBody -> ScheduleRunReader -> useScheduleWorkbenchRunResult
+    let desktopReconnected = false;
+    const desktopClient = createMockClient({
+      plans: [plan],
+      supported: true,
+      resultByRun: {
+        "run-1": (offset) => {
+          if (desktopReconnected) {
+            return {
+              state: "available",
+              source: "final_assistant",
+              text: "Desktop after reconnect",
+              totalBytes: 23,
+              nextOffset: null,
+            };
+          }
+          if (offset === 0) {
+            return {
+              state: "available",
+              source: "final_assistant",
+              text: "Desktop chunk 1",
+              totalBytes: 30,
+              nextOffset: 15,
+            };
+          }
+          return {
+            state: "available",
+            source: "final_assistant",
+            text: " Desktop chunk 2",
+            totalBytes: 30,
+            nextOffset: null,
+          };
+        },
+      },
+    });
+
+    installHosts([
+      {
+        serverId: "host-a",
+        label: "Modern Host",
+        client: desktopClient,
+        supported: true,
+        connectionStatus: "online",
+      },
+      {
+        serverId: "host-b",
+        label: "Legacy Host",
+        client: legacyClient,
+        supported: false,
+        connectionStatus: "online",
+      },
+    ]);
+
+    await renderHarness(<SchedulesScreen />);
+    await waitForSelector('[data-testid="schedule-workbench-wide"]');
+    await waitForText("Desktop chunk 1");
+    expect(legacyClient.scheduleWorkbenchListPlans).not.toHaveBeenCalled();
+    expect(legacyClient.scheduleWorkbenchListRuns).not.toHaveBeenCalled();
+    expect(legacyClient.scheduleWorkbenchGetRunResult).not.toHaveBeenCalled();
+
+    // Loading more result bytes re-renders only ScheduleRunReader; zero capability reads proves
+    // the result hook consumes the page's activePlanHostCapability without a second subscription.
+    desktopClient.supportsScheduleWorkbench.mockClear();
+    legacyClient.supportsScheduleWorkbench.mockClear();
+    const desktopLoadMore = await waitForSelector('[data-testid="schedule-result-load-more"]');
+    await act(async () => {
+      desktopLoadMore.click();
+    });
+    await waitForText("Desktop chunk 2");
+    expect(desktopClient.supportsScheduleWorkbench).not.toHaveBeenCalled();
+    expect(legacyClient.supportsScheduleWorkbench).not.toHaveBeenCalled();
+
+    // Reconnect on mounted desktop page: connecting -> online reloads result cleanly.
+    const desktopResultCallsBeforeReconnect =
+      desktopClient.scheduleWorkbenchGetRunResult.mock.calls.length;
+    await act(async () => {
+      installHosts([
+        {
+          serverId: "host-a",
+          label: "Modern Host",
+          client: desktopClient,
+          supported: true,
+          connectionStatus: "connecting",
+        },
+        {
+          serverId: "host-b",
+          label: "Legacy Host",
+          client: legacyClient,
+          supported: false,
+          connectionStatus: "online",
+        },
+      ]);
+    });
+    await waitForSelector('[data-testid="schedule-workbench-loading"]');
+    expect(desktopClient.scheduleWorkbenchGetRunResult).toHaveBeenCalledTimes(
+      desktopResultCallsBeforeReconnect,
+    );
+    expect(legacyClient.scheduleWorkbenchGetRunResult).not.toHaveBeenCalled();
+
+    desktopReconnected = true;
+    await act(async () => {
+      installHosts([
+        {
+          serverId: "host-a",
+          label: "Modern Host",
+          client: desktopClient,
+          supported: true,
+          connectionStatus: "online",
+        },
+        {
+          serverId: "host-b",
+          label: "Legacy Host",
+          client: legacyClient,
+          supported: false,
+          connectionStatus: "online",
+        },
+      ]);
+    });
+    await waitForText("Desktop after reconnect");
+    expect(legacyClient.scheduleWorkbenchListPlans).not.toHaveBeenCalled();
+    expect(legacyClient.scheduleWorkbenchGetRunResult).not.toHaveBeenCalled();
+
+    // 2. Compact narrow layout: CompactWorkbenchLayout -> ScheduleRunReader -> useScheduleWorkbenchRunResult
+    await act(async () => {
+      root.unmount();
+    });
+    queryClient.clear();
+    root = createRoot(container);
+
+    let compactReconnected = false;
+    const compactClient = createMockClient({
+      plans: [plan],
+      supported: true,
+      resultByRun: {
+        "run-1": (offset) => {
+          if (compactReconnected) {
+            return {
+              state: "available",
+              source: "final_assistant",
+              text: "Compact after reconnect",
+              totalBytes: 23,
+              nextOffset: null,
+            };
+          }
+          if (offset === 0) {
+            return {
+              state: "available",
+              source: "final_assistant",
+              text: "Compact chunk 1",
+              totalBytes: 30,
+              nextOffset: 15,
+            };
+          }
+          return {
+            state: "available",
+            source: "final_assistant",
+            text: " Compact chunk 2",
+            totalBytes: 30,
+            nextOffset: null,
+          };
+        },
+      },
+    });
+
+    mockCompactState.isCompact = true;
+    await page.viewport(390, 760);
+    installHosts([
+      {
+        serverId: "host-a",
+        label: "Modern Host",
+        client: compactClient,
+        supported: true,
+        connectionStatus: "online",
+      },
+      {
+        serverId: "host-b",
+        label: "Legacy Host",
+        client: legacyClient,
+        supported: false,
+        connectionStatus: "online",
+      },
+    ]);
+
+    await renderHarness(<SchedulesScreen />);
+    await waitForSelector('[data-testid="schedule-workbench-compact-list"]');
+    const planRow = await waitForSelector(
+      `[data-testid="schedule-workbench-plan-${scheduleCompositeKey("host-a", "sched-result-gate")}"]`,
+    );
+    await act(async () => {
+      planRow.click();
+    });
+    await waitForSelector('[data-testid="schedule-workbench-compact-detail"]');
+    const runRow = await waitForSelector(
+      `[data-testid="schedule-run-row-${scheduleRunCompositeKey("host-a", "sched-result-gate", "run-1")}"]`,
+    );
+    await act(async () => {
+      runRow.click();
+    });
+    await waitForText("Compact chunk 1");
+
+    compactClient.supportsScheduleWorkbench.mockClear();
+    legacyClient.supportsScheduleWorkbench.mockClear();
+    const compactLoadMore = await waitForSelector('[data-testid="schedule-result-load-more"]');
+    await act(async () => {
+      compactLoadMore.click();
+    });
+    await waitForText("Compact chunk 2");
+    expect(compactClient.supportsScheduleWorkbench).not.toHaveBeenCalled();
+    expect(legacyClient.supportsScheduleWorkbench).not.toHaveBeenCalled();
+
+    const compactResultCallsBeforeReconnect =
+      compactClient.scheduleWorkbenchGetRunResult.mock.calls.length;
+    await act(async () => {
+      installHosts([
+        {
+          serverId: "host-a",
+          label: "Modern Host",
+          client: compactClient,
+          supported: true,
+          connectionStatus: "connecting",
+        },
+        {
+          serverId: "host-b",
+          label: "Legacy Host",
+          client: legacyClient,
+          supported: false,
+          connectionStatus: "online",
+        },
+      ]);
+    });
+    await waitForSelector('[data-testid="schedule-workbench-loading"]');
+    expect(compactClient.scheduleWorkbenchGetRunResult).toHaveBeenCalledTimes(
+      compactResultCallsBeforeReconnect,
+    );
+
+    compactReconnected = true;
+    await act(async () => {
+      installHosts([
+        {
+          serverId: "host-a",
+          label: "Modern Host",
+          client: compactClient,
+          supported: true,
+          connectionStatus: "online",
+        },
+        {
+          serverId: "host-b",
+          label: "Legacy Host",
+          client: legacyClient,
+          supported: false,
+          connectionStatus: "online",
+        },
+      ]);
+    });
+    await waitForSelector('[data-testid="schedule-workbench-compact-detail"]');
+    await waitForText("Compact after reconnect");
+    expect(legacyClient.scheduleWorkbenchListPlans).not.toHaveBeenCalled();
+    expect(legacyClient.scheduleWorkbenchListRuns).not.toHaveBeenCalled();
+    expect(legacyClient.scheduleWorkbenchGetRunResult).not.toHaveBeenCalled();
   });
 });

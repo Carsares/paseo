@@ -1,5 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import type { PersistStorage, StorageValue } from "zustand/middleware";
+import { buildDraftStoreKey } from "@/stores/draft-keys";
+import {
+  buildDecisionRecoveryScope,
+  buildLegacyDecisionRecoveryDraftKey,
+  flushDraftPersistStorage,
+  recoverPersistedDecisionDraftsForComposer,
+  useDecisionRecoveryStore,
+  useDraftStore,
+  type RecoveredTopicReplyTarget,
+} from "./index";
 import {
   createDraftPersistStorage,
   DRAFT_PERSIST_INTERVAL_MS,
@@ -384,4 +395,255 @@ describe("draft persistence", () => {
     await flush;
     expect(flushed).toBe(true);
   });
+});
+
+describe("legacy decision recovery migration to ordinary composer draft", () => {
+  const serverId = "srv-upgrade";
+  const workspaceId = "ws-upgrade";
+  const agentId = "main-upgrade";
+  const otherAgentId = "other-agent";
+  const scope = buildDecisionRecoveryScope(serverId, workspaceId, agentId);
+  const otherScope = buildDecisionRecoveryScope(serverId, workspaceId, otherAgentId);
+  const ordinaryDraftKey = buildDraftStoreKey({ serverId, agentId });
+
+  const makeRecoveryTarget = (recoveryId: string, topicKey: string): RecoveredTopicReplyTarget => ({
+    recoveryId,
+    topicKey,
+    taskId: `task-${recoveryId}`,
+    promptPreview: `Question ${recoveryId}`,
+    routeMode: "main",
+    decisionContext: {
+      kind: "task_blocking_question",
+      question: "Proceed?",
+      blockingQuestionGeneration: "gen-1",
+    },
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    useDraftStore.setState({ drafts: {}, createModalDraft: null });
+    useDecisionRecoveryStore.setState({ byScope: {} });
+    await flushDraftPersistStorage();
+    await AsyncStorage.clear();
+  });
+
+  it("upgrades persisted recovery records and drafts (text, quote, file) into the ordinary composer and verifies durable readback before removal", async () => {
+    const target = makeRecoveryTarget("rec-1", "task:one");
+    const otherTarget = makeRecoveryTarget("rec-other", "task:other");
+    const legacyDraftKey = buildLegacyDecisionRecoveryDraftKey({
+      serverId,
+      workspaceId,
+      agentId,
+      target,
+    });
+    const otherLegacyKey = buildLegacyDecisionRecoveryDraftKey({
+      serverId,
+      workspaceId,
+      agentId: otherAgentId,
+      target: otherTarget,
+    });
+    const recoveredQuote = {
+      kind: "quote" as const,
+      id: "q-rec-1",
+      text: "Original blocking question context",
+    };
+    const recoveredFile = {
+      kind: "workspace_file" as const,
+      path: "docs/migration.md",
+      selection: { kind: "whole_file" as const },
+    };
+
+    // Seed real persistent storage as left behind by a pre-retirement Paseo version.
+    const quoteAware = createQuoteAwareDraftStorage(AsyncStorage);
+    await quoteAware.setItem(key, {
+      state: {
+        drafts: {
+          [legacyDraftKey]: {
+            input: {
+              text: "Approve migration with rollback plan",
+              attachments: [recoveredQuote, recoveredFile],
+            },
+            lifecycle: "active",
+            updatedAt: 1000,
+            version: 1,
+          },
+          [otherLegacyKey]: {
+            input: { text: "Unrelated agent draft", attachments: [] },
+            lifecycle: "active",
+            updatedAt: 1000,
+            version: 1,
+          },
+        },
+        createModalDraft: null,
+      },
+      version: 5,
+    });
+    await AsyncStorage.setItem(
+      "paseo-topic-decision-recovery",
+      JSON.stringify({
+        state: {
+          byScope: {
+            [scope]: [target],
+            [otherScope]: [otherTarget],
+          },
+        },
+        version: 0,
+      }),
+    );
+
+    await Promise.all([
+      useDraftStore.persist.rehydrate(),
+      useDecisionRecoveryStore.persist.rehydrate(),
+    ]);
+
+    const result = await recoverPersistedDecisionDraftsForComposer({
+      serverId,
+      workspaceId,
+      agentId,
+    });
+    expect(result).toEqual({ recoveredCount: 1, remainingCount: 0, failed: false });
+
+    // Ordinary composer draft contains exact recovered text and attachments in order.
+    expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual({
+      text: "Approve migration with rollback plan",
+      attachments: [recoveredQuote, recoveredFile],
+    });
+    // Durable readback from AsyncStorage confirms both body and quote journal persisted cleanly.
+    await flushDraftPersistStorage();
+    const durable = await createQuoteAwareDraftStorage(AsyncStorage).getItem(key);
+    const durableRecord = durable?.state.drafts?.[ordinaryDraftKey];
+    expect(durableRecord && "input" in durableRecord ? durableRecord.input : undefined).toEqual({
+      text: "Approve migration with rollback plan",
+      attachments: [recoveredQuote, recoveredFile],
+    });
+    // Legacy record and draft for this scope are removed; unrelated scopes remain untouched.
+    expect(useDecisionRecoveryStore.getState().byScope[scope]).toBeUndefined();
+    expect(useDraftStore.getState().getDraftInput(legacyDraftKey)).toBeUndefined();
+    expect(useDecisionRecoveryStore.getState().byScope[otherScope]).toEqual([otherTarget]);
+    expect(useDraftStore.getState().getDraftInput(otherLegacyKey)?.text).toBe(
+      "Unrelated agent draft",
+    );
+  });
+
+  it("preserves an existing non-empty ordinary composer draft and attachment order on conflict", async () => {
+    const first = makeRecoveryTarget("rec-first", "task:first");
+    const second = makeRecoveryTarget("rec-second", "task:second");
+    const firstKey = buildLegacyDecisionRecoveryDraftKey({
+      serverId,
+      workspaceId,
+      agentId,
+      target: first,
+    });
+    const secondKey = buildLegacyDecisionRecoveryDraftKey({
+      serverId,
+      workspaceId,
+      agentId,
+      target: second,
+    });
+    const existingQuote = { kind: "quote" as const, id: "q-existing", text: "Existing quote" };
+    const firstQuote = { kind: "quote" as const, id: "q-first", text: "First recovered quote" };
+    const secondFile = {
+      kind: "workspace_file" as const,
+      path: "README.md",
+      selection: { kind: "whole_file" as const },
+    };
+
+    useDraftStore.getState().saveDraftInput({
+      draftKey: ordinaryDraftKey,
+      draft: { text: "Existing user draft", attachments: [existingQuote] },
+    });
+    useDraftStore.getState().saveDraftInput({
+      draftKey: firstKey,
+      draft: { text: "First recovered answer", attachments: [firstQuote] },
+    });
+    useDraftStore.getState().saveDraftInput({
+      draftKey: secondKey,
+      draft: { text: "Second recovered answer", attachments: [secondFile] },
+    });
+    useDecisionRecoveryStore.getState().add(scope, first);
+    useDecisionRecoveryStore.getState().add(scope, second);
+    await flushDraftPersistStorage();
+
+    const result = await recoverPersistedDecisionDraftsForComposer({
+      serverId,
+      workspaceId,
+      agentId,
+    });
+    expect(result).toEqual({ recoveredCount: 2, remainingCount: 0, failed: false });
+    expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual({
+      text: "Existing user draft\n\nFirst recovered answer\n\nSecond recovered answer",
+      attachments: [existingQuote, firstQuote, secondFile],
+    });
+    expect(useDecisionRecoveryStore.getState().byScope[scope]).toBeUndefined();
+  });
+
+  it.each([key, quotesKey] as const)(
+    "keeps legacy recovery record and existing draft intact when %s persistence fails, then succeeds idempotently on retry",
+    async (failingStorageKey) => {
+      const target = makeRecoveryTarget("rec-retry", "task:retry");
+      const legacyKey = buildLegacyDecisionRecoveryDraftKey({
+        serverId,
+        workspaceId,
+        agentId,
+        target,
+      });
+      const existingDraft = {
+        text: "Existing draft kept safe",
+        attachments: [{ kind: "quote" as const, id: "q-keep", text: "Existing quote" }],
+      };
+      const recoveredQuote = {
+        kind: "quote" as const,
+        id: "q-recover",
+        text: "Recovered quote must survive",
+      };
+      useDraftStore.getState().saveDraftInput({
+        draftKey: ordinaryDraftKey,
+        draft: existingDraft,
+      });
+      useDraftStore.getState().saveDraftInput({
+        draftKey: legacyKey,
+        draft: { text: "Recovered decision answer", attachments: [recoveredQuote] },
+      });
+      useDecisionRecoveryStore.getState().add(scope, target);
+      await flushDraftPersistStorage();
+
+      const originalSetItem = AsyncStorage.setItem.bind(AsyncStorage);
+      let failWrites = true;
+      vi.spyOn(AsyncStorage, "setItem").mockImplementation(async (name, value) => {
+        if (failWrites && name === failingStorageKey) {
+          throw new Error(`Simulated write failure for ${failingStorageKey}`);
+        }
+        return originalSetItem(name, value);
+      });
+
+      const failedResult = await recoverPersistedDecisionDraftsForComposer({
+        serverId,
+        workspaceId,
+        agentId,
+      });
+      expect(failedResult).toEqual({ recoveredCount: 0, remainingCount: 1, failed: true });
+      // Old recovery record and legacy draft remain untouched; existing draft is preserved.
+      expect(useDecisionRecoveryStore.getState().byScope[scope]).toEqual([target]);
+      expect(useDraftStore.getState().getDraftInput(legacyKey)).toEqual({
+        text: "Recovered decision answer",
+        attachments: [recoveredQuote],
+      });
+      expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual(existingDraft);
+
+      // Once storage recovers, retrying migrates cleanly without duplicating content.
+      failWrites = false;
+      const retryResult = await recoverPersistedDecisionDraftsForComposer({
+        serverId,
+        workspaceId,
+        agentId,
+      });
+      expect(retryResult).toEqual({ recoveredCount: 1, remainingCount: 0, failed: false });
+      expect(useDecisionRecoveryStore.getState().byScope[scope]).toBeUndefined();
+      expect(useDraftStore.getState().getDraftInput(legacyKey)).toBeUndefined();
+      expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual({
+        text: "Existing draft kept safe\n\nRecovered decision answer",
+        attachments: [existingDraft.attachments[0], recoveredQuote],
+      });
+    },
+  );
 });

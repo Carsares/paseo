@@ -179,6 +179,8 @@ export const scheduleWorkbench = {
       deleteDescription:
         "Deleting this schedule clears its run history. Any run already in progress will not be stopped, and existing workspaces will be kept.",
       deleteConfirm: "Delete schedule",
+      deleteHeartbeatTitle: "Delete heartbeat?",
+      deleteHeartbeatDescription: 'Delete "{{name}}"? This cannot be undone.',
     },
   },
   "zh-CN": {
@@ -359,6 +361,8 @@ export const scheduleWorkbench = {
       deleteDescription:
         "删除后将清空该计划的运行历史。已启动且仍在运行中的任务不会被停止，已创建的工作区也会保留。",
       deleteConfirm: "确认删除",
+      deleteHeartbeatTitle: "删除此心跳？",
+      deleteHeartbeatDescription: "确认删除“{{name}}”？此操作不可撤销。",
     },
   },
 };

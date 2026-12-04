@@ -16,6 +16,7 @@ import { useAppVisible } from "@/hooks/use-app-visible";
 import { getHostRuntimeStore, useHosts } from "@/runtime/host-runtime";
 import {
   schedulesQueryBaseKey,
+  type FetchAggregatedSchedulesState,
   type ScheduleHostError,
   type ScheduleHostInput,
 } from "@/schedules/aggregated-schedules";
@@ -23,22 +24,30 @@ import {
   deduplicateWorkbenchRuns,
   extractScheduleRpcErrorMessage,
   fetchAggregatedScheduleWorkbenchPlans,
+  materializeScheduleWorkbenchHostCapabilities,
+  resolveScheduleWorkbenchHostCapabilities,
   scheduleWorkbenchPlansQueryBaseKey,
   scheduleWorkbenchPlansQueryKey,
   scheduleWorkbenchRunsQueryBaseKey,
   scheduleWorkbenchRunsQueryKey,
   type FetchScheduleWorkbenchPlansState,
+  type ScheduleWorkbenchHostCapability,
   type ScheduleWorkbenchLoadState,
   type ScheduleWorkbenchPlanEntry,
 } from "@/schedules/schedule-workbench-queries";
 import { useSessionStore } from "@/stores/session-store";
 
-export type { ScheduleWorkbenchLoadState, ScheduleWorkbenchPlanEntry };
+export type {
+  ScheduleWorkbenchHostCapability,
+  ScheduleWorkbenchLoadState,
+  ScheduleWorkbenchPlanEntry,
+};
 
 const EMPTY_PLANS: ScheduleWorkbenchPlanEntry[] = [];
 const EMPTY_HOST_ERRORS: ScheduleHostError[] = [];
 const EMPTY_UNSUPPORTED_HOSTS: ScheduleHostInput[] = [];
 const EMPTY_SERVER_IDS: string[] = [];
+const EMPTY_CAPABILITY_MAP: ReadonlyMap<string, ScheduleWorkbenchHostCapability> = new Map();
 const EMPTY_RUNS: ScheduleWorkbenchRun[] = [];
 
 const POLL_ACTIVE_RUN_MS = 5_000;
@@ -57,6 +66,7 @@ export interface UseScheduleWorkbenchPlansResult {
   hostErrors: ScheduleHostError[];
   unsupportedHosts: ScheduleHostInput[];
   supportedServerIds: string[];
+  capabilityByServerId: ReadonlyMap<string, ScheduleWorkbenchHostCapability>;
   hasSupportedHost: boolean;
   hasUnsupportedHost: boolean;
   allConnectedHostsUnsupported: boolean;
@@ -68,71 +78,47 @@ export interface UseScheduleWorkbenchPlansResult {
 
 const NOOP_UNSUBSCRIBE = () => {};
 
-function encodeFeatureFlag(flag: boolean | undefined): string {
-  if (flag === true) {
-    return "1";
-  }
-  if (flag === false) {
-    return "0";
-  }
-  return "?";
-}
-
-function useEnabledHostWorkbenchStateKey(serverIds: readonly string[], enabled: boolean): string {
+function useWorkbenchCapabilityStoreKey(readKey: () => string, enabled: boolean): string {
   const runtime = getHostRuntimeStore();
 
-  const subscribeRuntime = useCallback(
+  const subscribe = useCallback(
     (onStoreChange: () => void) => {
       if (!enabled) {
         return NOOP_UNSUBSCRIBE;
       }
-      return runtime.subscribeAll(onStoreChange);
+      const unsubscribeRuntime = runtime.subscribeAll(onStoreChange);
+      const unsubscribeSessions = useSessionStore.subscribe(onStoreChange);
+      return () => {
+        unsubscribeRuntime();
+        unsubscribeSessions();
+      };
     },
     [enabled, runtime],
   );
 
-  const readRuntimeKey = useCallback(() => {
-    if (!enabled) {
-      return "disabled";
-    }
-    return serverIds
-      .map((serverId) => {
-        const status = runtime.getSnapshot(serverId)?.connectionStatus ?? "connecting";
-        const client = runtime.getClient(serverId);
-        const supported = client?.supportsScheduleWorkbench() === true ? "1" : "0";
-        return `${serverId}:${status}:${supported}`;
-      })
-      .join("|");
-  }, [enabled, runtime, serverIds]);
+  const getSnapshot = useCallback(() => (enabled ? readKey() : "disabled"), [enabled, readKey]);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
 
-  const runtimeKey = useSyncExternalStore(subscribeRuntime, readRuntimeKey, readRuntimeKey);
+function useEnabledHostWorkbenchCapabilities(
+  hosts: readonly ScheduleHostInput[],
+  enabled: boolean,
+) {
+  const runtime = getHostRuntimeStore();
 
-  const subscribeSessions = useCallback(
-    (onStoreChange: () => void) => {
-      if (!enabled) {
-        return NOOP_UNSUBSCRIBE;
-      }
-      return useSessionStore.subscribe(onStoreChange);
-    },
-    [enabled],
+  const readStateKey = useCallback(
+    () => resolveScheduleWorkbenchHostCapabilities({ hosts, runtime }).stateKey,
+    [hosts, runtime],
   );
 
-  const readFeatureKey = useCallback(() => {
-    if (!enabled) {
-      return "disabled";
-    }
-    const sessions = useSessionStore.getState().sessions;
-    return serverIds
-      .map(
-        (serverId) =>
-          `${serverId}:${encodeFeatureFlag(sessions[serverId]?.serverInfo?.features?.scheduleWorkbench)}`,
-      )
-      .join("|");
-  }, [enabled, serverIds]);
+  const stateKey = useWorkbenchCapabilityStoreKey(readStateKey, enabled);
 
-  const featureKey = useSyncExternalStore(subscribeSessions, readFeatureKey, readFeatureKey);
+  const capabilities = useMemo(
+    () => materializeScheduleWorkbenchHostCapabilities(hosts, stateKey),
+    [hosts, stateKey],
+  );
 
-  return `${runtimeKey}::${featureKey}`;
+  return { stateKey, capabilities };
 }
 
 function derivePlansLoadState(
@@ -155,6 +141,7 @@ function buildDisabledPlansResult(refetch: () => void): UseScheduleWorkbenchPlan
     hostErrors: EMPTY_HOST_ERRORS,
     unsupportedHosts: EMPTY_UNSUPPORTED_HOSTS,
     supportedServerIds: EMPTY_SERVER_IDS,
+    capabilityByServerId: EMPTY_CAPABILITY_MAP,
     hasSupportedHost: false,
     hasUnsupportedHost: false,
     allConnectedHostsUnsupported: false,
@@ -177,6 +164,7 @@ function plansPollInterval(data: FetchScheduleWorkbenchPlansState | undefined): 
 
 function buildEnabledPlansResult(input: {
   data: FetchScheduleWorkbenchPlansState | undefined;
+  capabilities: ReturnType<typeof resolveScheduleWorkbenchHostCapabilities>;
   isLoading: boolean;
   isError: boolean;
   error: Error | null;
@@ -186,10 +174,14 @@ function buildEnabledPlansResult(input: {
   const loadState = derivePlansLoadState(input.data);
   const plans = input.data?.status === "loaded" ? input.data.plans : EMPTY_PLANS;
   const hostErrors = input.data?.status === "loaded" ? input.data.hostErrors : EMPTY_HOST_ERRORS;
-  const unsupportedHosts = input.data?.unsupportedHosts ?? EMPTY_UNSUPPORTED_HOSTS;
-  const supportedServerIds = input.data?.supportedServerIds ?? EMPTY_SERVER_IDS;
-  const hasSupportedHost = supportedServerIds.length > 0;
-  const hasUnsupportedHost = unsupportedHosts.length > 0;
+  const {
+    unsupportedHosts,
+    supportedServerIds,
+    byServerId: capabilityByServerId,
+    hasSupportedHost,
+    hasUnsupportedHost,
+    hasSettlingHost,
+  } = input.capabilities;
 
   return {
     plans,
@@ -198,10 +190,11 @@ function buildEnabledPlansResult(input: {
     hostErrors,
     unsupportedHosts,
     supportedServerIds,
+    capabilityByServerId,
     hasSupportedHost,
     hasUnsupportedHost,
     allConnectedHostsUnsupported:
-      loadState.status === "loaded" && !hasSupportedHost && hasUnsupportedHost,
+      loadState.status === "loaded" && !hasSettlingHost && !hasSupportedHost && hasUnsupportedHost,
     isLoading:
       input.isLoading || loadState.status === "loading" || loadState.status === "connecting",
     isError: input.isError,
@@ -227,12 +220,20 @@ export function useScheduleWorkbenchPlans(
     () => hostInputs.map((host) => host.serverId).sort(),
     [hostInputs],
   );
-  const hostStateKey = useEnabledHostWorkbenchStateKey(sortedServerIds, enabled);
+  const { stateKey: hostStateKey, capabilities } = useEnabledHostWorkbenchCapabilities(
+    hostInputs,
+    enabled,
+  );
   const shouldPoll = enabled && poll && isAppVisible;
 
   const query = useFetchQuery({
     queryKey: scheduleWorkbenchPlansQueryKey(sortedServerIds, hostStateKey),
-    queryFn: () => fetchAggregatedScheduleWorkbenchPlans({ hosts: hostInputs, runtime }),
+    queryFn: () =>
+      fetchAggregatedScheduleWorkbenchPlans({
+        hosts: hostInputs,
+        runtime,
+        capabilities,
+      }),
     dataShape: "list",
     staleTimeMs: 5_000,
     enabled,
@@ -255,6 +256,7 @@ export function useScheduleWorkbenchPlans(
 
   return buildEnabledPlansResult({
     data: query.data,
+    capabilities,
     isLoading: query.isLoading,
     isError: query.isError,
     error: query.error,
@@ -266,6 +268,7 @@ export function useScheduleWorkbenchPlans(
 export interface UseScheduleWorkbenchRunsOptions {
   serverId: string | null;
   scheduleId: string | null;
+  hostCapability: ScheduleWorkbenchHostCapability | null;
   enabled?: boolean;
   poll?: boolean;
 }
@@ -307,15 +310,60 @@ function runsPollInterval(page: ScheduleWorkbenchRunsPage | undefined): number {
   return hasRunning ? POLL_ACTIVE_RUN_MS : POLL_IDLE_MS;
 }
 
+function resolveCapabilityUnavailableMessage(
+  capability: ScheduleWorkbenchHostCapability | null,
+): string {
+  return capability === "unsupported"
+    ? "Host does not support schedule workbench"
+    : "Host unavailable";
+}
+
+function appendOlderRunsPage(
+  prev: OlderRunsState,
+  capturedScope: string,
+  response: { runs: ScheduleWorkbenchRun[]; nextCursor: ScheduleWorkbenchCursor | null },
+): OlderRunsState {
+  const base =
+    prev.scopeKey === capturedScope ? prev : { ...EMPTY_OLDER_STATE, scopeKey: capturedScope };
+  return {
+    scopeKey: capturedScope,
+    pages: [...base.pages, response.runs],
+    nextCursor: response.nextCursor,
+    initializedFromTail: true,
+    errorMessage: null,
+  };
+}
+
+function setOlderRunsError(
+  prev: OlderRunsState,
+  capturedScope: string,
+  error: unknown,
+): OlderRunsState {
+  const base =
+    prev.scopeKey === capturedScope ? prev : { ...EMPTY_OLDER_STATE, scopeKey: capturedScope };
+  return {
+    ...base,
+    errorMessage: extractScheduleRpcErrorMessage(error),
+  };
+}
+
+function mergeWorkbenchRuns(
+  headRuns: ScheduleWorkbenchRun[],
+  olderPages: ScheduleWorkbenchRun[][],
+): ScheduleWorkbenchRun[] {
+  return olderPages.length === 0 ? headRuns : deduplicateWorkbenchRuns([headRuns, ...olderPages]);
+}
+
 export function useScheduleWorkbenchRuns(
   options: UseScheduleWorkbenchRunsOptions,
 ): UseScheduleWorkbenchRunsResult {
-  const { serverId, scheduleId, enabled = true, poll = false } = options;
+  const { serverId, scheduleId, hostCapability, enabled = true, poll = false } = options;
   const runtime = getHostRuntimeStore();
   const isAppVisible = useAppVisible();
   const isActive = Boolean(enabled && serverId && scheduleId);
+  const canQueryRuns = isActive && hostCapability === "supported";
   const scopeKey = isActive ? `${serverId}\u0000${scheduleId}` : "";
-  const shouldPoll = isActive && poll && isAppVisible;
+  const shouldPoll = canQueryRuns && poll && isAppVisible;
 
   const [olderState, setOlderState] = useState<OlderRunsState>(EMPTY_OLDER_STATE);
   const [isFetchingNextPage, setIsFetchingNextPage] = useState(false);
@@ -334,7 +382,7 @@ export function useScheduleWorkbenchRuns(
     // A previous page contains actionable workspace IDs from a different plan or host.
     dataShape: "value",
     staleTimeMs: 5_000,
-    enabled: isActive,
+    enabled: canQueryRuns,
     refetchOnMount: true,
     refetchInterval: shouldPoll ? (activeQuery) => runsPollInterval(activeQuery.state.data) : false,
     queryFn: async (): Promise<ScheduleWorkbenchRunsPage> => {
@@ -342,8 +390,8 @@ export function useScheduleWorkbenchRuns(
         return { runs: EMPTY_RUNS, nextCursor: null };
       }
       const client = runtime.getClient(serverId);
-      if (!client || !client.supportsScheduleWorkbench()) {
-        throw new Error("Host does not support schedule workbench");
+      if (!client) {
+        throw new Error("Host unavailable");
       }
       const response = await client.scheduleWorkbenchListRuns({
         scheduleId,
@@ -358,20 +406,17 @@ export function useScheduleWorkbenchRuns(
     ? effectiveOlder.nextCursor
     : (query.data?.nextCursor ?? null);
 
-  const runs = useMemo(() => {
-    const headRuns = query.data?.runs ?? EMPTY_RUNS;
-    if (effectiveOlder.pages.length === 0) {
-      return headRuns;
-    }
-    return deduplicateWorkbenchRuns([headRuns, ...effectiveOlder.pages]);
-  }, [effectiveOlder.pages, query.data?.runs]);
+  const runs = useMemo(
+    () => mergeWorkbenchRuns(query.data?.runs ?? EMPTY_RUNS, effectiveOlder.pages),
+    [effectiveOlder.pages, query.data?.runs],
+  );
 
   const fetchNextPage = useCallback(() => {
-    if (!isActive || !serverId || !scheduleId || !nextCursor || fetchingNextRef.current) {
+    if (!canQueryRuns || !serverId || !scheduleId || !nextCursor || fetchingNextRef.current) {
       return;
     }
     const client = runtime.getClient(serverId);
-    if (!client || !client.supportsScheduleWorkbench()) {
+    if (!client) {
       return;
     }
     const capturedScope = scopeKey;
@@ -388,29 +433,12 @@ export function useScheduleWorkbenchRuns(
         if (scopeKeyRef.current !== capturedScope) {
           return;
         }
-        setOlderState((prev) => {
-          const base =
-            prev.scopeKey === capturedScope
-              ? prev
-              : { ...EMPTY_OLDER_STATE, scopeKey: capturedScope };
-          return {
-            scopeKey: capturedScope,
-            pages: [...base.pages, response.runs],
-            nextCursor: response.nextCursor,
-            initializedFromTail: true,
-            errorMessage: null,
-          };
-        });
+        setOlderState((prev) => appendOlderRunsPage(prev, capturedScope, response));
       } catch (error) {
         if (scopeKeyRef.current !== capturedScope) {
           return;
         }
-        setOlderState((prev) => ({
-          ...(prev.scopeKey === capturedScope
-            ? prev
-            : { ...EMPTY_OLDER_STATE, scopeKey: capturedScope }),
-          errorMessage: extractScheduleRpcErrorMessage(error),
-        }));
+        setOlderState((prev) => setOlderRunsError(prev, capturedScope, error));
       } finally {
         if (scopeKeyRef.current === capturedScope) {
           fetchingNextRef.current = false;
@@ -418,24 +446,25 @@ export function useScheduleWorkbenchRuns(
         }
       }
     })();
-  }, [isActive, nextCursor, runtime, scheduleId, scopeKey, serverId]);
+  }, [canQueryRuns, nextCursor, runtime, scheduleId, scopeKey, serverId]);
 
   const refetch = useCallback(() => {
-    if (!isActive) {
-      return;
+    if (canQueryRuns) {
+      void query.refetch();
     }
-    void query.refetch();
-  }, [isActive, query]);
+  }, [canQueryRuns, query]);
 
-  const queryError = query.error ? extractScheduleRpcErrorMessage(query.error) : null;
+  const errorMessage = query.error
+    ? extractScheduleRpcErrorMessage(query.error)
+    : effectiveOlder.errorMessage;
 
   return {
     runs,
     hasNextPage: nextCursor !== null,
-    isLoading: isActive && query.isLoading,
+    isLoading: canQueryRuns && query.isLoading,
     isFetchingNextPage,
     isError: query.isError || effectiveOlder.errorMessage !== null,
-    errorMessage: queryError ?? effectiveOlder.errorMessage,
+    errorMessage,
     fetchNextPage,
     refetch,
   };
@@ -446,6 +475,7 @@ export interface UseScheduleWorkbenchRunResultOptions {
   scheduleId: string | null;
   runId: string | null;
   runStatus?: ScheduleWorkbenchRun["status"] | null;
+  hostCapability: ScheduleWorkbenchHostCapability | null;
   enabled?: boolean;
 }
 
@@ -486,7 +516,7 @@ function resolveInitialLoadedBytes(result: ScheduleRunResult, chunkText: string)
 export function useScheduleWorkbenchRunResult(
   options: UseScheduleWorkbenchRunResultOptions,
 ): UseScheduleWorkbenchRunResultState {
-  const { serverId, scheduleId, runId, runStatus = null, enabled = true } = options;
+  const { serverId, scheduleId, runId, runStatus = null, hostCapability, enabled = true } = options;
   const runtime = getHostRuntimeStore();
 
   const targetKey =
@@ -530,8 +560,15 @@ export function useScheduleWorkbenchRunResult(
     setState(null);
     setSource(null);
 
+    if (hostCapability !== "supported") {
+      inFlightOffsetRef.current = null;
+      setErrorMessage(resolveCapabilityUnavailableMessage(hostCapability));
+      setIsLoading(false);
+      return;
+    }
+
     const client = runtime.getClient(serverId);
-    if (!client || !client.supportsScheduleWorkbench()) {
+    if (!client) {
       inFlightOffsetRef.current = null;
       setErrorMessage("Host unavailable");
       setIsLoading(false);
@@ -566,10 +603,11 @@ export function useScheduleWorkbenchRunResult(
         setIsLoading(false);
       }
     }
-  }, [enabled, runId, runtime, scheduleId, serverId, targetKey]);
+  }, [enabled, hostCapability, runId, runtime, scheduleId, serverId, targetKey]);
 
   const prevRunStatusRef = useRef<ScheduleWorkbenchRun["status"] | null>(runStatus);
   const prevTargetKeyRef = useRef<string | null>(null);
+  const prevCapabilityRef = useRef<ScheduleWorkbenchHostCapability | null>(hostCapability);
 
   useEffect(() => {
     const targetChanged = prevTargetKeyRef.current !== targetKey;
@@ -578,9 +616,14 @@ export function useScheduleWorkbenchRunResult(
       prevRunStatusRef.current === "running" &&
       runStatus !== null &&
       runStatus !== "running";
+    const becameSupported =
+      prevTargetKeyRef.current === targetKey &&
+      prevCapabilityRef.current !== "supported" &&
+      hostCapability === "supported";
 
     prevTargetKeyRef.current = targetKey;
     prevRunStatusRef.current = runStatus;
+    prevCapabilityRef.current = hostCapability;
 
     if (!targetKey) {
       generationRef.current += 1;
@@ -597,28 +640,28 @@ export function useScheduleWorkbenchRunResult(
       return;
     }
 
-    if (targetChanged || statusFinished) {
+    if (hostCapability === "connecting") {
+      return;
+    }
+
+    if (targetChanged || statusFinished || becameSupported) {
       void fetchInitial();
     }
-  }, [fetchInitial, runStatus, targetKey]);
+  }, [fetchInitial, hostCapability, runStatus, targetKey]);
 
   const loadMore = useCallback(async () => {
     const offset = nextOffsetRef.current;
-    if (
-      !enabled ||
-      !serverId ||
-      !scheduleId ||
-      !runId ||
-      !targetKey ||
-      prevTargetKeyRef.current !== targetKey ||
-      offset === null ||
-      inFlightOffsetRef.current !== null
-    ) {
+    const canLoadOffset =
+      Boolean(targetKey) &&
+      prevTargetKeyRef.current === targetKey &&
+      offset !== null &&
+      inFlightOffsetRef.current === null;
+    if (!canLoadOffset || !serverId || !scheduleId || !runId) {
       return;
     }
-    const client = runtime.getClient(serverId);
-    if (!client || !client.supportsScheduleWorkbench()) {
-      setErrorMessage("Host unavailable");
+    const client = hostCapability === "supported" ? runtime.getClient(serverId) : null;
+    if (!client) {
+      setErrorMessage(resolveCapabilityUnavailableMessage(hostCapability));
       return;
     }
 
@@ -633,7 +676,8 @@ export function useScheduleWorkbenchRunResult(
         runId,
         offset,
       });
-      if (activeKeyRef.current !== targetKey || generationRef.current !== generation) {
+      const isCurrent = activeKeyRef.current === targetKey && generationRef.current === generation;
+      if (!isCurrent) {
         return;
       }
       const chunkText = response.result.text ?? "";
@@ -647,17 +691,16 @@ export function useScheduleWorkbenchRunResult(
       setNextOffset(response.result.nextOffset);
       nextOffsetRef.current = response.result.nextOffset;
     } catch (error) {
-      if (activeKeyRef.current !== targetKey || generationRef.current !== generation) {
-        return;
+      if (activeKeyRef.current === targetKey && generationRef.current === generation) {
+        setErrorMessage(extractScheduleRpcErrorMessage(error));
       }
-      setErrorMessage(extractScheduleRpcErrorMessage(error));
     } finally {
       if (activeKeyRef.current === targetKey && generationRef.current === generation) {
         inFlightOffsetRef.current = null;
         setIsLoadingMore(false);
       }
     }
-  }, [enabled, runId, runtime, scheduleId, serverId, targetKey]);
+  }, [hostCapability, runId, runtime, scheduleId, serverId, targetKey]);
 
   const belongsToTarget = prevTargetKeyRef.current === targetKey;
   return {
@@ -753,6 +796,24 @@ export function useScheduleWorkbenchMutations(): UseScheduleWorkbenchMutationsRe
       const { serverId: _serverId, ...payload } = input;
       return client.scheduleWorkbenchUpdatePlan(payload);
     },
+    onSuccess: (data, variables) => {
+      queryClient.setQueriesData<FetchScheduleWorkbenchPlansState>(
+        { queryKey: scheduleWorkbenchPlansQueryBaseKey },
+        (current) => {
+          if (!current || current.status !== "loaded") {
+            return current;
+          }
+          return {
+            ...current,
+            plans: current.plans.map((entry) =>
+              entry.serverId === variables.serverId && entry.plan.id === variables.scheduleId
+                ? { ...entry, plan: data.plan }
+                : entry,
+            ),
+          };
+        },
+      );
+    },
     onSettled: (_data, _error, variables) => {
       invalidateAll({ serverId: variables.serverId, scheduleId: variables.scheduleId });
     },
@@ -805,6 +866,38 @@ export function useScheduleWorkbenchMutations(): UseScheduleWorkbenchMutationsRe
       if (response.error) {
         throw new Error(response.error);
       }
+    },
+    onSuccess: (_data, variables) => {
+      queryClient.setQueriesData<FetchScheduleWorkbenchPlansState>(
+        { queryKey: scheduleWorkbenchPlansQueryBaseKey },
+        (current) => {
+          if (!current || current.status !== "loaded") {
+            return current;
+          }
+          return {
+            ...current,
+            plans: current.plans.filter(
+              (entry) =>
+                !(entry.serverId === variables.serverId && entry.plan.id === variables.scheduleId),
+            ),
+          };
+        },
+      );
+      queryClient.setQueriesData<FetchAggregatedSchedulesState>(
+        { queryKey: schedulesQueryBaseKey },
+        (current) => {
+          if (!current || current.status !== "loaded") {
+            return current;
+          }
+          return {
+            ...current,
+            data: current.data.filter(
+              (schedule) =>
+                !(schedule.serverId === variables.serverId && schedule.id === variables.scheduleId),
+            ),
+          };
+        },
+      );
     },
     onSettled: (_data, _error, variables) => {
       invalidateAll(variables);

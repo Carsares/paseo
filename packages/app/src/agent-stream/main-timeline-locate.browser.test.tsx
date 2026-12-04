@@ -563,6 +563,15 @@ async function openReportsDrawer() {
     .poll(() => useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.totalCount ?? 0)
     .toBeGreaterThan(0);
   await expect
+    .poll(() => useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.canDockWideRail)
+    .toBe(true);
+  if (!useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.isWideRailDocked) {
+    expect(host.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    flushSync(() => {
+      useSubagentReportsStore.getState().toggleDirectoryVisibility(reportScopeKey);
+    });
+  }
+  await expect
     .poll(() => useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.isWideRailDocked)
     .toBe(true);
   await expect.element(page.getByTestId("subagent-reports-rail")).toBeVisible();
@@ -1970,11 +1979,24 @@ it("docks the 2-tab subagent reports rail by default on wide desktop and falls b
     });
   };
 
-  // 1. Wide desktop (1280px): persistent left rail is docked by default with 2 tabs and report visible.
+  // 1. Wide desktop (1280px): collapsed by default (no persistent middle rail), then opens the
+  // 2-tab rail on demand from the existing workspace overflow menu.
   renderWithBoxStyle(viewportBoxStyle);
   await expect
-    .poll(() => useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.totalCount ?? 0)
-    .toBe(1);
+    .poll(() => useSubagentReportsStore.getState().summaryByScope[reportScopeKey])
+    .toMatchObject({
+      totalCount: 1,
+      canDockWideRail: true,
+      isWideRailDocked: false,
+    });
+  expect(host.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+  expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+
+  await userEvent.click(page.getByTestId("test-header-overflow-trigger"));
+  const wideMenuItem = page.getByTestId("workspace-header-subagent-reports");
+  await expect.element(wideMenuItem).toBeVisible();
+  await userEvent.click(wideMenuItem);
+
   await expect
     .poll(() => useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.isWideRailDocked)
     .toBe(true);
@@ -1991,8 +2013,11 @@ it("docks the 2-tab subagent reports rail by default on wide desktop and falls b
   await page.viewport(760, 900);
   renderWithBoxStyle(narrowViewportBoxStyle);
   await expect
-    .poll(() => useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.isWideRailDocked)
-    .toBe(false);
+    .poll(() => useSubagentReportsStore.getState().summaryByScope[reportScopeKey])
+    .toMatchObject({
+      canDockWideRail: false,
+      isWideRailDocked: false,
+    });
   expect(host.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
   expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
 
@@ -2379,8 +2404,11 @@ it("shows a single clear error toast and keeps the narrow drawer open on no-anch
   await page.viewport(760, 900);
   renderTree(noPermissions, { boxStyle: narrowViewportBoxStyle });
   await expect
-    .poll(() => useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.isWideRailDocked)
-    .toBe(false);
+    .poll(() => useSubagentReportsStore.getState().summaryByScope[reportScopeKey])
+    .toMatchObject({
+      canDockWideRail: false,
+      isWideRailDocked: false,
+    });
   useSubagentReportsStore.getState().setDrawerOpen(reportScopeKey, true);
   await expect.element(page.getByTestId("subagent-reports-drawer")).toBeVisible();
 
@@ -2443,8 +2471,11 @@ it("shows a single clear scroll-failure toast and keeps the narrow drawer open w
   await page.viewport(760, 900);
   renderTree(noPermissions, { boxStyle: narrowViewportBoxStyle });
   await expect
-    .poll(() => useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.isWideRailDocked)
-    .toBe(false);
+    .poll(() => useSubagentReportsStore.getState().summaryByScope[reportScopeKey])
+    .toMatchObject({
+      canDockWideRail: false,
+      isWideRailDocked: false,
+    });
   useSubagentReportsStore.getState().setDrawerOpen(reportScopeKey, true);
   await expect.element(page.getByTestId("subagent-reports-drawer")).toBeVisible();
 

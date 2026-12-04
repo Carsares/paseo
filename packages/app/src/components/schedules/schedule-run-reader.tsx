@@ -14,6 +14,7 @@ import { StatusBadge } from "@/components/ui/status-badge";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import {
   useScheduleWorkbenchRunResult,
+  type ScheduleWorkbenchHostCapability,
   type ScheduleWorkbenchPlanEntry,
   type UseScheduleWorkbenchRunResultState,
 } from "@/hooks/use-schedule-workbench";
@@ -33,6 +34,7 @@ const UNSELECTED_A11Y_STATE = { selected: false } as const;
 
 export interface ScheduleRunReaderProps {
   entry: ScheduleWorkbenchPlanEntry;
+  hostCapability: ScheduleWorkbenchHostCapability | null;
   targetLabel: string;
   runs: readonly ScheduleWorkbenchRun[];
   runsLoading: boolean;
@@ -488,6 +490,7 @@ function RunReaderHeader({
 
 export function ScheduleRunReader({
   entry,
+  hostCapability,
   targetLabel,
   runs,
   runsLoading,
@@ -536,6 +539,7 @@ export function ScheduleRunReader({
     scheduleId: entry.plan.id,
     runId: selectedRun?.runId ?? null,
     runStatus: selectedRun?.status ?? null,
+    hostCapability,
     enabled: Boolean(selectedRun),
   });
 

@@ -20,9 +20,9 @@ export interface SubagentReportsScopeRef {
 }
 
 /**
- * Overflow menu (`⋯`) directory entry for narrow desktop, compact, and mobile widths.
- * Automatically hides when the wide-screen persistent left rail is already docked so the header
- * menu does not present a redundant drawer trigger.
+ * Overflow menu (`⋯`) directory entry for wide (when collapsed), narrow desktop, compact, and
+ * mobile widths. Automatically hides only while the wide-screen rail is explicitly expanded so the
+ * header menu does not present a redundant drawer trigger.
  */
 export const SubagentReportsMenuItem = memo(function SubagentReportsMenuItem({
   scope,
@@ -35,12 +35,18 @@ export const SubagentReportsMenuItem = memo(function SubagentReportsMenuItem({
   const summary = useSubagentReportsStore((state) =>
     scopeKey ? state.summaryByScope[scopeKey] : undefined,
   );
-  const setDrawerOpen = useSubagentReportsStore((state) => state.setDrawerOpen);
-
   const handleSelect = useCallback(() => {
     if (!scopeKey) return;
-    setDrawerOpen(scopeKey, true);
-  }, [scopeKey, setDrawerOpen]);
+    const state = useSubagentReportsStore.getState();
+    const currentSummary = state.summaryByScope[scopeKey];
+    const canDockWideRail =
+      currentSummary?.canDockWideRail ?? currentSummary?.isWideRailDocked ?? false;
+    if (canDockWideRail) {
+      state.setRailCollapsed(scopeKey, false);
+      return;
+    }
+    state.setDrawerOpen(scopeKey, true);
+  }, [scopeKey]);
 
   if (!scopeKey || !summary || summary.totalCount === 0 || summary.isWideRailDocked) {
     return null;

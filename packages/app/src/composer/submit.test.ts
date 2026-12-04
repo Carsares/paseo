@@ -318,4 +318,137 @@ describe("submitAgentInput", () => {
     });
     expect(clearDraft).toHaveBeenCalledWith("sent");
   });
+
+  it("skips clearDraft('sent') on delayed success when the draft receipt reports concurrent changes", async () => {
+    const deferred = createDeferredPromise<void>();
+    const clearDraft = vi.fn();
+    const setUserInput = vi.fn();
+    const setAttachments = vi.fn();
+    const setSendError = vi.fn();
+    const setIsProcessing = vi.fn();
+    let draftChanged = false;
+
+    const submitPromise = submitAgentInput({
+      message: "Message A",
+      attachments: [{ id: "att-a" }],
+      isAgentRunning: false,
+      canSubmit: true,
+      queueMessage: vi.fn(),
+      submitMessage: async () => {
+        await deferred.promise;
+      },
+      clearDraft,
+      setUserInput,
+      setAttachments,
+      setSendError,
+      setIsProcessing,
+      captureDraftReceipt: () => ({
+        isUnchanged: () => !draftChanged,
+      }),
+    });
+
+    // Clear happened before captureDraftReceipt, then background migration B changed the draft.
+    expect(setUserInput).toHaveBeenCalledWith("");
+    expect(setAttachments).toHaveBeenCalledWith([]);
+    draftChanged = true;
+
+    deferred.resolve();
+    await expect(submitPromise).resolves.toBe("submitted");
+    expect(clearDraft).not.toHaveBeenCalled();
+    expect(setIsProcessing).toHaveBeenLastCalledWith(false);
+  });
+
+  it("delegates failed restoration with unchanged=false when concurrent content arrived in flight", async () => {
+    const deferred = createDeferredPromise<void>();
+    const setUserInput = vi.fn();
+    const setAttachments = vi.fn();
+    const restoreFailedDraft = vi.fn();
+    let draftChanged = false;
+
+    const submitPromise = submitAgentInput({
+      message: "  Message A  ",
+      attachments: [{ id: "att-a" }],
+      isAgentRunning: false,
+      canSubmit: true,
+      queueMessage: vi.fn(),
+      submitMessage: async () => {
+        await deferred.promise;
+      },
+      clearDraft: vi.fn(),
+      setUserInput,
+      setAttachments,
+      setSendError: vi.fn(),
+      setIsProcessing: vi.fn(),
+      captureDraftReceipt: () => ({
+        isUnchanged: () => !draftChanged,
+        restoreFailedDraft,
+      }),
+    });
+
+    draftChanged = true;
+    deferred.reject(new Error("Temporary failure"));
+    await expect(submitPromise).resolves.toBe("failed");
+
+    expect(restoreFailedDraft).toHaveBeenCalledExactlyOnceWith({
+      message: "Message A",
+      attachments: [{ id: "att-a" }],
+      unchanged: false,
+    });
+    // Must not blindly overwrite via setUserInput/setAttachments after the pre-submit clear.
+    expect(setUserInput).toHaveBeenCalledTimes(1);
+    expect(setAttachments).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves preserve-and-lock semantics with a draft receipt on both success and failure", async () => {
+    const deferredSuccess = createDeferredPromise<void>();
+    const clearDraft = vi.fn();
+    const restoreFailedDraft = vi.fn();
+
+    const successPromise = submitAgentInput({
+      message: "Locked message",
+      attachments: [{ id: "att-1" }],
+      submitBehavior: "preserve-and-lock",
+      isAgentRunning: false,
+      canSubmit: true,
+      queueMessage: vi.fn(),
+      submitMessage: async () => {
+        await deferredSuccess.promise;
+      },
+      clearDraft,
+      setUserInput: vi.fn(),
+      setAttachments: vi.fn(),
+      setSendError: vi.fn(),
+      setIsProcessing: vi.fn(),
+      captureDraftReceipt: () => ({
+        isUnchanged: () => true,
+        restoreFailedDraft,
+      }),
+    });
+    deferredSuccess.resolve();
+    await expect(successPromise).resolves.toBe("submitted");
+    expect(clearDraft).toHaveBeenCalledWith("sent");
+
+    const failPromise = submitAgentInput({
+      message: "Locked fail",
+      attachments: [{ id: "att-2" }],
+      submitBehavior: "preserve-and-lock",
+      isAgentRunning: false,
+      canSubmit: true,
+      queueMessage: vi.fn(),
+      submitMessage: async () => {
+        throw new Error("Host offline");
+      },
+      clearDraft: vi.fn(),
+      setUserInput: vi.fn(),
+      setAttachments: vi.fn(),
+      setSendError: vi.fn(),
+      setIsProcessing: vi.fn(),
+      captureDraftReceipt: () => ({
+        isUnchanged: () => false,
+        restoreFailedDraft,
+      }),
+    });
+    await expect(failPromise).resolves.toBe("failed");
+    expect(restoreFailedDraft).not.toHaveBeenCalled();
+  });
 });

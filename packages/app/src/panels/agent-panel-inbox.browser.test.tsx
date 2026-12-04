@@ -93,6 +93,8 @@ import { getHostRuntimeStore, type HostRuntimeSnapshot } from "@/runtime/host-ru
 import { SheetPaneHostProvider, type SheetPaneHost } from "@/screens/workspace/sheet-pane/host";
 import {
   buildDecisionRecoveryScope,
+  buildLegacyDecisionRecoveryDraftKey,
+  flushDraftPersistStorage,
   useDecisionRecoveryStore,
   useDraftStore,
 } from "@/stores/draft-store";
@@ -763,6 +765,7 @@ async function mountTopicConversation(
     features: {
       workspaceTopicReadState: true,
       workspaceTopicThreads: true,
+      subagentReportKinds: true,
       rewindPendingFiles: Boolean(options.rewindRecovery),
       agentTimelinePromptIndex: Boolean(options.chatOutline),
       ...options.features,
@@ -4817,7 +4820,7 @@ it("does not offer Quote in a read-only sheet without a composer", async () => {
   }
 });
 
-it("silently ignores persisted decision recovery records and drops stale queued decision targets without calling decideWorkspaceTopic", async () => {
+it("recovers persisted decision recovery drafts and queued decision content into the ordinary composer without calling decideWorkspaceTopic", async () => {
   const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
   const decide = vi.spyOn(client, "decideWorkspaceTopic");
   const target = {
@@ -4833,6 +4836,7 @@ it("silently ignores persisted decision recovery records and drops stale queued 
     },
   };
   const scope = buildDecisionRecoveryScope(serverId, pane.workspaceId, agentId);
+  const ordinaryDraftKey = buildDraftStoreKey({ serverId, agentId });
   const persistedRecord = {
     recoveryId: "old-submission",
     topicKey: "msg:a",
@@ -4842,7 +4846,32 @@ it("silently ignores persisted decision recovery records and drops stale queued 
     routeMode: "main" as const,
     decisionContext: target.decisionContext,
   };
+  const legacyDraftKey = buildLegacyDecisionRecoveryDraftKey({
+    serverId,
+    workspaceId: pane.workspaceId,
+    agentId,
+    target: persistedRecord,
+  });
+  const preservedPersistedQuote = {
+    kind: "quote" as const,
+    id: "persisted-quote",
+    text: "Persisted decision quote",
+  };
+  const queuedQuote = {
+    kind: "quote" as const,
+    id: "preserved",
+    text: "Original context",
+  };
+  useDraftStore.getState().saveDraftInput({
+    draftKey: ordinaryDraftKey,
+    draft: { text: "Existing composer note", attachments: [] },
+  });
+  useDraftStore.getState().saveDraftInput({
+    draftKey: legacyDraftKey,
+    draft: { text: "Persisted unsent decision", attachments: [preservedPersistedQuote] },
+  });
   useDecisionRecoveryStore.setState({ byScope: { [scope]: [persistedRecord] } });
+  await flushDraftPersistStorage();
   try {
     await mountTopicConversation(client, true, 390, true);
     act(() => {
@@ -4861,11 +4890,11 @@ it("silently ignores persisted decision recovery records and drops stale queued 
               {
                 id: "old-decision",
                 text: "Old reply",
-                attachments: [{ kind: "quote", id: "preserved", text: "Original context" }],
+                attachments: [queuedQuote],
                 topicReply: {
                   workspaceId: pane.workspaceId,
                   target,
-                  clientMessageId: "old-submission",
+                  clientMessageId: "old-queued-submission",
                 },
               },
             ],
@@ -4880,6 +4909,16 @@ it("silently ignores persisted decision recovery records and drops stale queued 
       .element(page.getByRole("button", { name: "Review unsent decision" }))
       .not.toBeInTheDocument();
     await expect.element(page.getByTestId("compact-topic-reply-context")).not.toBeInTheDocument();
+
+    // Persisted recovery record migrates into the ordinary composer draft while preserving existing text.
+    await vi.waitFor(() => {
+      expect(useDecisionRecoveryStore.getState().byScope[scope]).toBeUndefined();
+      expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual({
+        text: "Existing composer note\n\nPersisted unsent decision",
+        attachments: [preservedPersistedQuote],
+      });
+    });
+
     await userEvent.click(page.getByRole("button", { name: "Send queued message now" }));
     await vi.waitFor(() =>
       expect(useSessionStore.getState().sessions[serverId]?.queuedMessages.get(agentId)).toEqual(
@@ -4887,10 +4926,18 @@ it("silently ignores persisted decision recovery records and drops stale queued 
       ),
     );
     expect(decide).not.toHaveBeenCalled();
-    // Historical persisted recovery records stay intact on disk without deletion.
-    expect(useDecisionRecoveryStore.getState().byScope[scope]).toEqual([persistedRecord]);
+    expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual({
+      text: "Existing composer note\n\nPersisted unsent decision\n\nOld reply",
+      attachments: [preservedPersistedQuote, queuedQuote],
+    });
   } finally {
     useDecisionRecoveryStore.getState().remove(scope, "old-submission");
+    useDraftStore.getState().clearDraftInput({ draftKey: legacyDraftKey, lifecycle: "abandoned" });
+    useDraftStore.getState().clearDraftInput({
+      draftKey: ordinaryDraftKey,
+      lifecycle: "abandoned",
+    });
+    await flushDraftPersistStorage();
   }
 });
 
@@ -6637,9 +6684,21 @@ it("binds a clicked confirmation directory item into the Main Control composer a
       );
     });
 
-    // Wide desktop default (1000px): persistent left rail is docked immediately without opening the drawer.
+    // Wide desktop default (1000px): rail stays collapsed by default (no persistent middle sidebar).
     await vi.waitFor(() => {
       expect(useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.totalCount).toBe(2);
+      expect(
+        useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.isWideRailDocked,
+      ).toBe(false);
+    });
+    expect(document.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    expect(document.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
+
+    // Expanding on demand via toggleDirectoryVisibility docks the wide rail.
+    act(() => {
+      useSubagentReportsStore.getState().toggleDirectoryVisibility(reportScopeKey);
+    });
+    await vi.waitFor(() => {
       expect(
         useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.isWideRailDocked,
       ).toBe(true);
@@ -7665,6 +7724,14 @@ it("activates an unfocused split pane on confirmation click, keeps timeline anch
       expect(useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.totalCount).toBe(3);
       expect(
         useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.isWideRailDocked,
+      ).toBe(false);
+    });
+    act(() => {
+      useSubagentReportsStore.getState().toggleDirectoryVisibility(reportScopeKey);
+    });
+    await vi.waitFor(() => {
+      expect(
+        useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.isWideRailDocked,
       ).toBe(true);
     });
 
@@ -7724,5 +7791,96 @@ it("activates an unfocused split pane on confirmation click, keeps timeline anch
   } finally {
     hasFocusSpy.mockRestore();
     window.dispatchEvent(new Event("focus"));
+  }
+});
+
+it("keeps legacy reportStatus subagent reports visible in a no-topic Main Control stream when the host lacks subagentReportKinds", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  try {
+    useSubagentReportsStore.setState({
+      scopes: {},
+      summaryByScope: {},
+      pendingHighlightByScope: {},
+      pendingReportRepliesByScope: {},
+      inFlightReportReplies: {},
+    });
+    mockConversationHost(client);
+    store.initializeSession(serverId, client);
+    // Legacy daemon: does NOT advertise `subagentReportKinds`.
+    store.updateSessionServerInfo(serverId, {
+      serverId,
+      hostname: null,
+      version: "0.17.4",
+      features: {},
+    });
+    publishAgent(true, undefined, false, pane.workspaceId, "idle");
+    // Legacy Main Control workspace WITHOUT `workspace.topic`.
+    seedConversationWorkspace(undefined, undefined, true);
+    store.applyAgentTimelineResponseState(serverId, agentId, {
+      items: [
+        {
+          kind: "user_message",
+          id: "legacy-root-1",
+          messageId: "legacy-root-1",
+          text: "Run legacy check",
+          timestamp: new Date("2026-04-20T00:00:00.000Z"),
+          turnId: "legacy-turn-1",
+          timelineCursor: { epoch: "legacy-ep", seq: 1 },
+        },
+        {
+          kind: "tool_call",
+          id: "legacy-report-row",
+          timestamp: new Date("2026-04-20T00:00:10.000Z"),
+          turnId: "legacy-turn-1",
+          timelineCursor: { epoch: "legacy-ep", seq: 2 },
+          payload: {
+            source: "agent",
+            data: {
+              provider: "codex",
+              name: "agent_message",
+              status: "completed",
+              callId: "paseo-agent-message:legacy-report-msg",
+              error: null,
+              detail: { type: "unknown", input: null, output: null },
+              agentMessage: {
+                event: "message",
+                sender: { id: "worker-legacy", serverId },
+                text: "LEGACY_REPORT_BODY_STAYS_VISIBLE",
+                reportStatus: "completed",
+                reportSummary: [{ text: "Legacy summary line", evidence: "legacy-check" }],
+                rootMessageId: "legacy-root-1",
+              },
+            },
+          },
+        },
+      ],
+      head: [],
+      range: { epoch: "legacy-ep", startSeq: 1, endSeq: 2 },
+      older: "none",
+      newer: false,
+      synchronized: true,
+      acknowledgedClientMessageIds: [],
+    });
+    const settings = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    settings.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={settings}>
+          <ConversationShell>
+            <TopicMessageJumpProvider store={createTopicMessageJumpStore()}>
+              <TestMainControlWorkspaceHost />
+            </TopicMessageJumpProvider>
+          </ConversationShell>
+        </QueryClientProvider>,
+      );
+    });
+
+    // Directory is disabled AND legacy reportStatus report remains visible in the linear stream.
+    await expect.element(page.getByText("LEGACY_REPORT_BODY_STAYS_VISIBLE")).toBeVisible();
+    expect(document.querySelector('[data-testid="subagent-reports-rail"]')).toBeNull();
+    const scopeKey = buildSubagentReportScopeKey(TEST_REPORT_MENU_SCOPE);
+    expect(useSubagentReportsStore.getState().summaryByScope[scopeKey]).toBeUndefined();
+  } finally {
+    useSubagentReportsStore.getState().resetAll();
   }
 });

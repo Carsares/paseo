@@ -1,11 +1,16 @@
-import { useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
+import { buildTopicReplyDraftKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
 import { TopicReplyRouteModeSchema } from "@getpaseo/protocol/messages";
 import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
 import { z } from "zod";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import type { AttachmentMetadata, WorkspaceFileComposerAttachment } from "@/attachments/types";
+import type {
+  AttachmentMetadata,
+  UserComposerAttachment,
+  WorkspaceFileComposerAttachment,
+} from "@/attachments/types";
+import { buildDraftStoreKey } from "@/stores/draft-keys";
 import { appendWorkspaceFileAttachment } from "@/attachments/workspace-file";
 import {
   garbageCollectAttachments,
@@ -418,6 +423,7 @@ export const useDraftStore = create<DraftStore>()(
       },
 
       replaceDraftText: ({ draftKey, text }) => {
+        pendingRecoveryReplacementsByDraftKey.delete(draftKey);
         get().editDraftText({ draftKey, text });
         set((state) => ({
           textReplacementRequestByDraftKey: {
@@ -623,3 +629,459 @@ export const useDecisionRecoveryStore = create<
 );
 
 export const decisionRecoveryHydrated = useDecisionRecoveryStore.persist.rehydrate();
+
+export function buildLegacyDecisionRecoveryDraftKey(input: {
+  serverId: string;
+  workspaceId: string;
+  agentId: string;
+  target: Pick<RecoveredTopicReplyTarget, "topicKey" | "recoveryId">;
+}): string {
+  const baseKey = buildTopicReplyDraftKey({
+    serverId: input.serverId,
+    workspaceId: input.workspaceId,
+    agentId: input.agentId,
+    topicKey: input.target.topicKey,
+    decision: true,
+  });
+  return `${baseKey}:recovery:${input.target.recoveryId}`;
+}
+
+function serializeDraftAttachment(attachment: UserComposerAttachment): string {
+  return JSON.stringify(normalizeComposerAttachment(attachment));
+}
+
+export function mergeRecoveredDraftText(existingText: string, incomingText: string): string {
+  if (!incomingText.trim()) return existingText;
+  if (!existingText.trim()) return incomingText;
+  if (existingText === incomingText || existingText.endsWith(`\n\n${incomingText}`)) {
+    return existingText;
+  }
+  return `${existingText}\n\n${incomingText}`;
+}
+
+export function mergeRecoveredDraftInput(
+  existing: DraftInput | undefined,
+  incoming: DraftInput,
+): DraftInput {
+  const normalizedExisting: DraftInput = existing
+    ? {
+        text: existing.text,
+        attachments: existing.attachments.map(normalizeComposerAttachment),
+      }
+    : { text: "", attachments: [] };
+  const normalizedIncoming: DraftInput = {
+    text: incoming.text,
+    attachments: incoming.attachments.map(normalizeComposerAttachment),
+  };
+  const text = mergeRecoveredDraftText(normalizedExisting.text, normalizedIncoming.text);
+  const attachments = [...normalizedExisting.attachments];
+  const seen = new Set(attachments.map(serializeDraftAttachment));
+  for (const attachment of normalizedIncoming.attachments) {
+    const key = serializeDraftAttachment(attachment);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    attachments.push(attachment);
+  }
+  return { text, attachments };
+}
+
+function areAttachmentListsEqual(
+  left: readonly UserComposerAttachment[],
+  right: readonly UserComposerAttachment[],
+): boolean {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (serializeDraftAttachment(left[index]!) !== serializeDraftAttachment(right[index]!)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areDraftInputsEqual(left: DraftInput | undefined, right: DraftInput): boolean {
+  if (!left) return false;
+  if (left.text !== right.text) return false;
+  return areAttachmentListsEqual(left.attachments, right.attachments);
+}
+
+export interface LiveDraftTextBridge {
+  peekPendingText: () => string | null;
+  flushPendingText: () => void;
+}
+
+const liveDraftTextBridgesByKey = new Map<string, Set<LiveDraftTextBridge>>();
+
+/**
+ * Registers a mounted composer input's pending after-paint text publication so async draft
+ * migrations can flush and reconcile live Web edits without losing unpublished keystrokes.
+ */
+export function registerLiveDraftTextBridge(
+  draftKey: string,
+  bridge: LiveDraftTextBridge,
+): () => void {
+  let bridges = liveDraftTextBridgesByKey.get(draftKey);
+  if (!bridges) {
+    bridges = new Set();
+    liveDraftTextBridgesByKey.set(draftKey, bridges);
+  }
+  bridges.add(bridge);
+  return () => {
+    const current = liveDraftTextBridgesByKey.get(draftKey);
+    if (!current) return;
+    current.delete(bridge);
+    if (current.size === 0) {
+      liveDraftTextBridgesByKey.delete(draftKey);
+    }
+  };
+}
+
+function peekLiveDraftPendingText(draftKey: string): string | null {
+  const bridges = liveDraftTextBridgesByKey.get(draftKey);
+  if (!bridges) return null;
+  for (const bridge of bridges) {
+    const pending = bridge.peekPendingText();
+    if (pending !== null) return pending;
+  }
+  return null;
+}
+
+function flushLiveDraftTextBridges(draftKey: string): boolean {
+  const bridges = liveDraftTextBridgesByKey.get(draftKey);
+  if (!bridges) return false;
+  let flushed = false;
+  for (const bridge of bridges) {
+    if (bridge.peekPendingText() !== null) {
+      bridge.flushPendingText();
+      flushed = true;
+    }
+  }
+  return flushed;
+}
+
+const MAX_PENDING_RECOVERY_REPLACEMENTS = 16;
+
+const pendingRecoveryReplacementsByDraftKey = new Map<
+  string,
+  Array<{ request: number; incoming: DraftInput }>
+>();
+
+/**
+ * Returns verified recovery drafts committed at replacement revisions strictly after
+ * `deliveredRequest` and up to `upToRequest`, in commit order.
+ */
+export function getPendingRecoveryReplacementsAfter(
+  draftKey: string,
+  deliveredRequest: number,
+  upToRequest: number,
+): DraftInput[] {
+  if (upToRequest <= deliveredRequest) return [];
+  const entries = pendingRecoveryReplacementsByDraftKey.get(draftKey);
+  if (!entries || entries.length === 0) return [];
+  return entries
+    .filter((entry) => entry.request > deliveredRequest && entry.request <= upToRequest)
+    .map((entry) => entry.incoming);
+}
+
+const MAX_MIGRATION_RECONCILE_ATTEMPTS = 6;
+
+async function isAlreadyDurableWithoutConcurrentEdits(input: {
+  targetDraftKey: string;
+  initialRecord: DraftRecord | undefined;
+  initialDraft: DraftInput | undefined;
+  initialMerged: DraftInput;
+}): Promise<boolean> {
+  const { targetDraftKey, initialRecord, initialDraft, initialMerged } = input;
+  if (!initialDraft || !areDraftInputsEqual(initialDraft, initialMerged)) return false;
+  try {
+    await flushDraftPersistStorage();
+    const durable = await readDurableDraftInput(targetDraftKey);
+    return (
+      peekLiveDraftPendingText(targetDraftKey) === null &&
+      useDraftStore.getState().drafts[targetDraftKey] === initialRecord &&
+      areDraftInputsEqual(durable, initialMerged)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function matchesDurableSnapshot(
+  durable: DraftInput | undefined,
+  expected: DraftInput | undefined,
+): boolean {
+  if (expected === undefined) return durable === undefined;
+  return areDraftInputsEqual(durable, expected);
+}
+
+async function persistAndVerifyMigrationCandidate(input: {
+  targetDraftKey: string;
+  merged: DraftInput;
+  candidateRecord: DraftRecord;
+  stateBeforeWrite: Pick<DraftStoreState, "drafts" | "createModalDraft">;
+}): Promise<"verified" | "retry" | "failed"> {
+  const { targetDraftKey, merged, candidateRecord, stateBeforeWrite } = input;
+  let durable: DraftInput | undefined;
+  try {
+    draftPersistStorage.setItem("paseo-drafts", {
+      state: {
+        drafts: {
+          ...stateBeforeWrite.drafts,
+          [targetDraftKey]: candidateRecord,
+        },
+        createModalDraft: stateBeforeWrite.createModalDraft,
+      },
+      version: DRAFT_STORE_VERSION,
+    });
+    await flushDraftPersistStorage();
+    durable = await readDurableDraftInput(targetDraftKey);
+  } catch {
+    return "failed";
+  }
+  const currentState = useDraftStore.getState();
+  const storeChanged =
+    currentState.drafts !== stateBeforeWrite.drafts ||
+    currentState.createModalDraft !== stateBeforeWrite.createModalDraft;
+  const livePending = peekLiveDraftPendingText(targetDraftKey) !== null;
+  if (!storeChanged && !livePending) {
+    return areDraftInputsEqual(durable, merged) ? "verified" : "failed";
+  }
+  if (!storeChanged && !areDraftInputsEqual(durable, merged)) {
+    return "failed";
+  }
+  const currentDraft = toDraftInputIfReady(currentState.drafts[targetDraftKey]);
+  if (
+    !draftPersistStorage.hasPendingWrite() &&
+    !areDraftInputsEqual(durable, merged) &&
+    !matchesDurableSnapshot(durable, currentDraft)
+  ) {
+    return "failed";
+  }
+  return "retry";
+}
+
+async function restoreDurableDraftCheckpoint(): Promise<void> {
+  const latest = useDraftStore.getState();
+  draftPersistStorage.setItem("paseo-drafts", {
+    state: {
+      drafts: latest.drafts,
+      createModalDraft: latest.createModalDraft,
+    },
+    version: DRAFT_STORE_VERSION,
+  });
+  try {
+    await flushDraftPersistStorage();
+  } catch {
+    // Best-effort checkpoint restore; backing storage is already failing.
+  }
+}
+
+function commitVerifiedMigration(input: {
+  targetDraftKey: string;
+  candidateRecord: DraftRecord;
+  finalMerged: DraftInput;
+  lastObservedBaseText: string;
+  normalizedIncoming: DraftInput;
+  notifyComposer: boolean;
+}): void {
+  const {
+    targetDraftKey,
+    candidateRecord,
+    finalMerged,
+    lastObservedBaseText,
+    normalizedIncoming,
+    notifyComposer,
+  } = input;
+  useDraftStore.setState((state) => {
+    const drafts = { ...state.drafts, [targetDraftKey]: candidateRecord };
+    if (!notifyComposer || finalMerged.text === lastObservedBaseText) {
+      return { drafts };
+    }
+    const nextRequest = (state.textReplacementRequestByDraftKey[targetDraftKey] ?? 0) + 1;
+    const existingEntries = pendingRecoveryReplacementsByDraftKey.get(targetDraftKey) ?? [];
+    const nextEntries = [
+      ...existingEntries.filter((entry) => entry.request < nextRequest),
+      { request: nextRequest, incoming: normalizedIncoming },
+    ].slice(-MAX_PENDING_RECOVERY_REPLACEMENTS);
+    pendingRecoveryReplacementsByDraftKey.set(targetDraftKey, nextEntries);
+    return {
+      drafts,
+      textReplacementRequestByDraftKey: {
+        ...state.textReplacementRequestByDraftKey,
+        [targetDraftKey]: nextRequest,
+      },
+    };
+  });
+  scheduleAttachmentGc();
+}
+
+async function readDurableDraftInput(draftKey: string): Promise<DraftInput | undefined> {
+  const persisted = await draftPersistStorage?.getItem("paseo-drafts");
+  const record = persisted?.state?.drafts?.[draftKey];
+  if (!record || !("input" in record)) return undefined;
+  return toDraftInputIfReady(record as DraftRecord);
+}
+
+let draftMigrationChain: Promise<unknown> = Promise.resolve();
+
+function serializeDraftMigration<T>(task: () => Promise<T>): Promise<T> {
+  const next = draftMigrationChain.then(task, task);
+  draftMigrationChain = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
+export interface MigrateDraftToOrdinaryComposerResult {
+  ok: boolean;
+  draft?: DraftInput;
+}
+
+/**
+ * Merges recovered draft content into the ordinary composer draft key while preserving any
+ * existing non-empty draft (including unpublished Web after-paint text). Persists the merged
+ * candidate and verifies durable readback of BOTH text and attachments BEFORE mutating live
+ * `useDraftStore` state, so unconfirmed migration text/attachments are never exposed during
+ * async flush/readback or leaked into concurrent user edits on failure.
+ */
+export function migrateDraftToOrdinaryComposer(input: {
+  targetDraftKey: string;
+  incoming: DraftInput;
+  notifyComposer?: boolean;
+}): Promise<MigrateDraftToOrdinaryComposerResult> {
+  const { targetDraftKey, incoming, notifyComposer = true } = input;
+  return serializeDraftMigration(async () => {
+    const normalizedIncoming: DraftInput = {
+      text: incoming.text,
+      attachments: incoming.attachments.map(normalizeComposerAttachment),
+    };
+    if (!hasDraftContent(normalizedIncoming)) {
+      return { ok: true, draft: normalizedIncoming };
+    }
+    if (hydration) await hydration.done;
+    const store = useDraftStore.getState();
+    await store.hydrateDraftInput({ draftKey: targetDraftKey });
+    flushLiveDraftTextBridges(targetDraftKey);
+
+    const initialRecord = useDraftStore.getState().drafts[targetDraftKey];
+    const initialDraft = toDraftInputIfReady(initialRecord);
+    const initialMerged = mergeRecoveredDraftInput(initialDraft, normalizedIncoming);
+
+    if (
+      await isAlreadyDurableWithoutConcurrentEdits({
+        targetDraftKey,
+        initialRecord,
+        initialDraft,
+        initialMerged,
+      })
+    ) {
+      return { ok: true, draft: initialMerged };
+    }
+
+    let lastCandidateVersion = initialRecord?.version ?? 0;
+    let lastObservedBaseText = initialDraft?.text ?? "";
+    let verifiedCandidate: { record: DraftRecord; draft: DraftInput } | undefined;
+
+    for (let attempt = 0; attempt < MAX_MIGRATION_RECONCILE_ATTEMPTS; attempt += 1) {
+      flushLiveDraftTextBridges(targetDraftKey);
+      const stateBeforeWrite = useDraftStore.getState();
+      const preWriteRecord = stateBeforeWrite.drafts[targetDraftKey];
+      const preWriteDraft = toDraftInputIfReady(preWriteRecord);
+      lastObservedBaseText = preWriteDraft?.text ?? "";
+
+      const merged = mergeRecoveredDraftInput(preWriteDraft, normalizedIncoming);
+      const candidateRecord = createDraftRecord({
+        draft: merged,
+        lifecycle: "active",
+        previousVersion: Math.max(preWriteRecord?.version ?? 0, lastCandidateVersion),
+      });
+      lastCandidateVersion = candidateRecord.version;
+
+      const outcome = await persistAndVerifyMigrationCandidate({
+        targetDraftKey,
+        merged,
+        candidateRecord,
+        stateBeforeWrite,
+      });
+      if (outcome === "verified") {
+        verifiedCandidate = { record: candidateRecord, draft: merged };
+        break;
+      }
+      if (outcome === "failed") break;
+    }
+
+    if (!verifiedCandidate) {
+      await restoreDurableDraftCheckpoint();
+      return { ok: false };
+    }
+
+    commitVerifiedMigration({
+      targetDraftKey,
+      candidateRecord: verifiedCandidate.record,
+      finalMerged: verifiedCandidate.draft,
+      lastObservedBaseText,
+      normalizedIncoming,
+      notifyComposer,
+    });
+    return { ok: true, draft: verifiedCandidate.draft };
+  });
+}
+
+export interface RecoverPersistedDecisionDraftsResult {
+  recoveredCount: number;
+  remainingCount: number;
+  failed: boolean;
+}
+
+/**
+ * Recovers legacy persisted blocking-question recovery records for `(serverId, workspaceId, agentId)`
+ * into the agent's ordinary composer draft, preserving any existing non-empty draft. Only removes
+ * a legacy recovery record and clears its legacy draft key AFTER durable readback of the merged
+ * text and attachments succeeds.
+ */
+export async function recoverPersistedDecisionDraftsForComposer(input: {
+  serverId: string;
+  workspaceId: string;
+  agentId: string;
+}): Promise<RecoverPersistedDecisionDraftsResult> {
+  const { serverId, workspaceId, agentId } = input;
+  if (!serverId || !workspaceId || !agentId) {
+    return { recoveredCount: 0, remainingCount: 0, failed: false };
+  }
+  await decisionRecoveryHydrated;
+  if (hydration) await hydration.done;
+  const scope = buildDecisionRecoveryScope(serverId, workspaceId, agentId);
+  const records = useDecisionRecoveryStore.getState().byScope[scope] ?? [];
+  if (records.length === 0) {
+    return { recoveredCount: 0, remainingCount: 0, failed: false };
+  }
+  const targetDraftKey = buildDraftStoreKey({ serverId, agentId });
+  let recoveredCount = 0;
+  for (const target of records) {
+    const legacyDraftKey = buildLegacyDecisionRecoveryDraftKey({
+      serverId,
+      workspaceId,
+      agentId,
+      target,
+    });
+    const legacyDraft = await useDraftStore
+      .getState()
+      .hydrateDraftInput({ draftKey: legacyDraftKey });
+    if (legacyDraft && hasDraftContent(legacyDraft)) {
+      const migrated = await migrateDraftToOrdinaryComposer({
+        targetDraftKey,
+        incoming: legacyDraft,
+        notifyComposer: true,
+      });
+      if (!migrated.ok) {
+        const remaining = useDecisionRecoveryStore.getState().byScope[scope]?.length ?? 0;
+        return { recoveredCount, remainingCount: remaining, failed: true };
+      }
+      recoveredCount += 1;
+    }
+    useDecisionRecoveryStore.getState().remove(scope, target.recoveryId);
+    useDraftStore.getState().clearDraftInput({ draftKey: legacyDraftKey, lifecycle: "abandoned" });
+  }
+  const remaining = useDecisionRecoveryStore.getState().byScope[scope]?.length ?? 0;
+  return { recoveredCount, remainingCount: remaining, failed: false };
+}

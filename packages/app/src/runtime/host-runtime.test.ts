@@ -1,3 +1,4 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppStateStatus } from "react-native";
 import {
@@ -32,12 +33,14 @@ import {
   buildSubagentReportScopeKey,
   useSubagentReportsStore,
 } from "@/agent-stream/subagent-reports/store";
-import { resolveReplyComposerDraftKey } from "@/agent-stream/topic-card/submit-topic-reply";
+import { buildDraftStoreKey } from "@/stores/draft-keys";
 import {
   buildDecisionRecoveryScope,
+  flushDraftPersistStorage,
   useDecisionRecoveryStore,
   useDraftStore,
 } from "@/stores/draft-store";
+import { createQuoteAwareDraftStorage } from "@/stores/draft-store/quote-persistence";
 import { queryClient } from "@/data/query-client";
 import { checkoutStatusQueryKey } from "@/git/query-keys";
 import {
@@ -5385,27 +5388,14 @@ describe("HostRuntimeStore", () => {
     await useSubagentReportsStore.getState().waitForPersistence();
   });
 
-  it.each(["stale", "disconnected"])(
-    "only advances the idle queue after a definitive decision rejection (%s)",
+  it.each(["migrated", "persist_failed"] as const)(
+    "only advances the idle queue after retired decision content is durably migrated to the ordinary composer draft (%s)",
     async (outcome) => {
       const serverId = `srv_queue_recovery_${outcome}`;
       const agentId = "main";
       const workspaceId = "workspace";
       const fakeClient = new FakeDaemonClient();
-      const decideWorkspaceTopic = vi.fn().mockImplementation(async () => {
-        if (outcome === "disconnected") throw new Error("Socket closed");
-        return {
-          requestId: "stale",
-          workspaceId,
-          topicKey: "task:one",
-          accepted: false,
-          task: null,
-          durableItem: null,
-          entry: null,
-          error: "The blocking question changed.",
-          errorCode: "stale_blocking_question",
-        };
-      });
+      const decideWorkspaceTopic = vi.fn();
       const client = Object.assign(fakeClient, { decideWorkspaceTopic }) as unknown as DaemonClient;
       const runtime = getHostRuntimeStore();
       const snapshot = vi.spyOn(runtime, "getSnapshot").mockReturnValue({
@@ -5431,12 +5421,17 @@ describe("HostRuntimeStore", () => {
         topicReply: { workspaceId, clientMessageId: "decision-original-id", target },
       };
       const following = { id: "following", text: "Next ordinary message", attachments: [] };
-      const draftKey = resolveReplyComposerDraftKey({
-        serverId,
-        workspaceId,
-        agentId,
-        target: Object.assign({}, target, { recoveryId: item.topicReply.clientMessageId }),
-      });
+      const ordinaryDraftKey = buildDraftStoreKey({ serverId, agentId });
+      const originalSetItem = AsyncStorage.setItem.bind(AsyncStorage);
+      let failPersist = outcome === "persist_failed";
+      const setItemSpy = vi
+        .spyOn(AsyncStorage, "setItem")
+        .mockImplementation(async (name, value) => {
+          if (failPersist && name === "paseo-drafts") {
+            throw new Error("Disk full");
+          }
+          return originalSetItem(name, value);
+        });
       store.initializeSession(serverId, client, 1);
       store.setAgents(
         serverId,
@@ -5463,35 +5458,52 @@ describe("HostRuntimeStore", () => {
       store.setQueuedMessages(serverId, new Map([[agentId, [item, following]]]));
       try {
         runtime.drainQueuedAgentMessage(serverId, agentId);
-        if (outcome === "stale") await fakeClient.waitForSentMessages(1);
+        if (outcome === "migrated") await fakeClient.waitForSentMessages(1);
         await vi.waitFor(() =>
           expect(runtime.isDrainingQueuedAgentMessage(serverId, agentId)).toBe(false),
         );
-        expect(decideWorkspaceTopic).toHaveBeenCalledExactlyOnceWith(
-          expect.objectContaining({
-            clientMessageId: "decision-original-id",
-            expectedBlockingQuestionGeneration: "old",
-          }),
-        );
+        // Retired topic.decide RPC is never called.
+        expect(decideWorkspaceTopic).not.toHaveBeenCalled();
         const session = useSessionStore.getState().sessions[serverId];
-        const recoveries =
-          useDecisionRecoveryStore.getState().byScope[
-            buildDecisionRecoveryScope(serverId, workspaceId, agentId)
-          ];
-        if (outcome === "stale") {
+        if (outcome === "migrated") {
           expect(session?.queuedMessages.get(agentId)).toEqual([]);
-          expect(recoveries).toHaveLength(1);
           expect(fakeClient.sentAgentMessages[0]?.slice(0, 2)).toEqual([agentId, following.text]);
-          expect(useDraftStore.getState().getDraftInput(draftKey)).toEqual({
+          expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual({
+            text: item.text,
+            attachments: item.attachments,
+          });
+          const durable = await createQuoteAwareDraftStorage(AsyncStorage).getItem("paseo-drafts");
+          const durableRecord = durable?.state.drafts?.[ordinaryDraftKey];
+          expect(
+            durableRecord && "input" in durableRecord ? durableRecord.input : undefined,
+          ).toEqual({
             text: item.text,
             attachments: item.attachments,
           });
         } else {
+          // Persistence failure keeps the queue head intact and does not advance to `following`.
           expect(session?.queuedMessages.get(agentId)).toEqual([item, following]);
-          expect(recoveries).toBeUndefined();
           expect(fakeClient.sentAgentMessages).toEqual([]);
+          expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toBeUndefined();
+
+          // Once persistence recovers, retrying migrates content and delivers `following` in order.
+          failPersist = false;
+          runtime.drainQueuedAgentMessage(serverId, agentId);
+          await fakeClient.waitForSentMessages(1);
+          await vi.waitFor(() =>
+            expect(runtime.isDrainingQueuedAgentMessage(serverId, agentId)).toBe(false),
+          );
+          expect(
+            useSessionStore.getState().sessions[serverId]?.queuedMessages.get(agentId),
+          ).toEqual([]);
+          expect(fakeClient.sentAgentMessages[0]?.slice(0, 2)).toEqual([agentId, following.text]);
+          expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual({
+            text: item.text,
+            attachments: item.attachments,
+          });
         }
       } finally {
+        setItemSpy.mockRestore();
         snapshot.mockRestore();
         useDecisionRecoveryStore
           .getState()
@@ -5500,7 +5512,11 @@ describe("HostRuntimeStore", () => {
             item.topicReply.clientMessageId,
           );
         store.clearSession(serverId);
-        useDraftStore.getState().clearDraftInput({ draftKey, lifecycle: "abandoned" });
+        useDraftStore.getState().clearDraftInput({
+          draftKey: ordinaryDraftKey,
+          lifecycle: "abandoned",
+        });
+        await flushDraftPersistStorage();
       }
     },
   );

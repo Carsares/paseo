@@ -539,7 +539,43 @@ export function useMeasuredPanelWidth(
   return isWeb && enabled ? width : 0;
 }
 
-export function useSubagentReportsController(
+export interface SubagentReportsCapabilityInput {
+  enabled: boolean;
+  serverId: string | null | undefined;
+  workspaceId: string | null | undefined;
+  mainAgentId: string | null | undefined;
+}
+
+export function resolveSubagentReportDirectoryEnabled(
+  input: SubagentReportsCapabilityInput & { supportsSubagentReportKinds: boolean },
+): boolean {
+  return (
+    input.enabled &&
+    Boolean(input.serverId && input.workspaceId && input.mainAgentId) &&
+    input.supportsSubagentReportKinds
+  );
+}
+
+/**
+ * Single capability gate shared by the subagent report directory and Main Control's raw-report
+ * stream hiding policy. Legacy hosts that do not advertise `subagentReportKinds` keep the
+ * directory disabled AND keep raw reports visible in the linear stream.
+ */
+export function useSubagentReportsDirectoryEnabled(input: SubagentReportsCapabilityInput): boolean {
+  // COMPAT(subagentReportKinds): added after v0.17.4, remove gate after 2027-06-03.
+  const supportsSubagentReportKinds = useHostFeature(input.serverId, "subagentReportKinds");
+  return resolveSubagentReportDirectoryEnabled({
+    ...input,
+    supportsSubagentReportKinds,
+  });
+}
+
+/**
+ * Controller core that consumes an already-resolved capability gate (`input.enabled`) so
+ * `AgentStreamView` reads `useHostFeature(..., "subagentReportKinds")` once and passes the result
+ * down without re-reading the feature flag in lower layers.
+ */
+export function useResolvedSubagentReportsController(
   input: UseSubagentReportsControllerInput,
 ): SubagentReportsController {
   const {
@@ -566,10 +602,7 @@ export function useSubagentReportsController(
   const isAppActivelyFocused = useAppActivelyFocused();
   const paneContext = useOptionalPaneContext();
 
-  // COMPAT(subagentReportKinds): added after v0.17.4, remove gate after 2027-06-03.
-  const supportsSubagentReportKinds = useHostFeature(serverId, "subagentReportKinds");
-  const isActiveFeature =
-    enabled && Boolean(serverId && workspaceId && mainAgentId) && supportsSubagentReportKinds;
+  const isActiveFeature = Boolean(enabled && serverId && workspaceId && mainAgentId);
 
   const scopeKey = useMemo(
     () => buildSubagentReportScopeKey({ serverId, workspaceId, mainAgentId }),
@@ -730,12 +763,12 @@ export function useSubagentReportsController(
 
   // Global Portal/Modal drawer MUST close immediately and stay closed whenever the panel leaves
   // active/focused foreground state (workspace/tab switch, pane blur, app/window/Android blur)
-  // or widens enough for the persistent left rail to dock.
+  // or widens enough to support the on-demand wide rail (`canDockWideRail`).
   const isActivelyFocused =
     isActiveFeature && isRetainedPanelActive && isPaneFocused && isAppActivelyFocused;
   const isActivelyFocusedRef = useRef(isActivelyFocused);
   isActivelyFocusedRef.current = isActivelyFocused;
-  const canShowDrawer = isActivelyFocused && totalCount > 0 && !isWideRailDocked;
+  const canShowDrawer = isActivelyFocused && totalCount > 0 && !canDockWideRail;
 
   useLayoutEffect(() => {
     if (!canShowDrawer && scopeState.drawerOpen) {
@@ -998,4 +1031,23 @@ export function useSubagentReportsController(
     triggerLandedHighlight,
     reportVisibleReportIds,
   };
+}
+
+/**
+ * Standalone entry point for harnesses/callers that mount the controller outside `AgentStreamView`.
+ * Reads `subagentReportKinds` once and delegates to `useResolvedSubagentReportsController`.
+ */
+export function useSubagentReportsController(
+  input: UseSubagentReportsControllerInput,
+): SubagentReportsController {
+  const isActiveFeature = useSubagentReportsDirectoryEnabled({
+    enabled: input.enabled,
+    serverId: input.serverId,
+    workspaceId: input.workspaceId,
+    mainAgentId: input.mainAgentId,
+  });
+  return useResolvedSubagentReportsController({
+    ...input,
+    enabled: isActiveFeature,
+  });
 }

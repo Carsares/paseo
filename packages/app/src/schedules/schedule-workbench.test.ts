@@ -9,6 +9,9 @@ import {
   deduplicateWorkbenchRuns,
   extractScheduleRpcErrorMessage,
   fetchAggregatedScheduleWorkbenchPlans,
+  materializeScheduleWorkbenchHostCapabilities,
+  resolveScheduleWorkbenchHostCapabilities,
+  resolveScheduleWorkbenchHostCapability,
   scheduleCompositeKey,
   scheduleRunCompositeKey,
   type ScheduleWorkbenchRuntime,
@@ -191,6 +194,229 @@ describe("schedule-workbench-queries", () => {
         [r2, r3],
       ]).map((r) => r.runId),
     ).toEqual(["r1", "r2", "r3"]);
+  });
+
+  it("classifies every host into a single mutually exclusive capability state during reconnects", () => {
+    expect(resolveScheduleWorkbenchHostCapability({ snapshot: undefined, client: null })).toBe(
+      "connecting",
+    );
+    expect(
+      resolveScheduleWorkbenchHostCapability({
+        snapshot: { connectionStatus: "connecting" },
+        client: { supportsScheduleWorkbench: () => true },
+      }),
+    ).toBe("connecting");
+    expect(
+      resolveScheduleWorkbenchHostCapability({
+        snapshot: { connectionStatus: "offline" },
+        client: { supportsScheduleWorkbench: () => true },
+      }),
+    ).toBe("offline");
+    expect(
+      resolveScheduleWorkbenchHostCapability({
+        snapshot: { connectionStatus: "online" },
+        client: { supportsScheduleWorkbench: () => true },
+      }),
+    ).toBe("supported");
+    expect(
+      resolveScheduleWorkbenchHostCapability({
+        snapshot: { connectionStatus: "online" },
+        client: { supportsScheduleWorkbench: () => false },
+      }),
+    ).toBe("unsupported");
+
+    const capabilities = resolveScheduleWorkbenchHostCapabilities({
+      hosts: [
+        { serverId: "host-modern", serverName: "Modern" },
+        { serverId: "host-reconnecting", serverName: "Reconnecting" },
+        { serverId: "host-offline", serverName: "Offline" },
+        { serverId: "host-legacy", serverName: "Legacy" },
+      ],
+      runtime: {
+        getSnapshot: (serverId) => {
+          if (serverId === "host-reconnecting") return { connectionStatus: "connecting" };
+          if (serverId === "host-offline") return { connectionStatus: "offline" };
+          return { connectionStatus: "online" };
+        },
+        getClient: (serverId) => {
+          if (serverId === "host-offline") return null;
+          return { supportsScheduleWorkbench: () => serverId === "host-modern" };
+        },
+      },
+    });
+
+    expect(capabilities.supportedServerIds).toEqual(["host-modern"]);
+    expect(capabilities.unsupportedHosts).toEqual([
+      { serverId: "host-legacy", serverName: "Legacy" },
+    ]);
+    expect(capabilities.byServerId.get("host-reconnecting")).toBe("connecting");
+    expect(capabilities.byServerId.get("host-offline")).toBe("offline");
+    expect(capabilities.hasSettlingHost).toBe(true);
+    // Mutual exclusion invariant: no host appears in both sets.
+    const unsupportedSet = new Set(capabilities.unsupportedHosts.map((h) => h.serverId));
+    for (const id of capabilities.supportedServerIds) {
+      expect(unsupportedSet.has(id)).toBe(false);
+    }
+  });
+
+  it("never downgrades a modern host to unsupportedHosts on local or unsupported_feature errors", async () => {
+    const legacyListPlans = vi.fn();
+    const localUnsupportedErr = Object.assign(new Error("Local feature error"), {
+      code: "unsupported_feature",
+    });
+
+    const runtime: ScheduleWorkbenchRuntime = {
+      getSnapshot: () => ({ connectionStatus: "online" }),
+      getClient: (serverId) => {
+        if (serverId === "legacy") {
+          return {
+            supportsScheduleWorkbench: () => false,
+            scheduleWorkbenchListPlans: legacyListPlans,
+          };
+        }
+        return {
+          supportsScheduleWorkbench: () => true,
+          scheduleWorkbenchListPlans: async () => {
+            throw localUnsupportedErr;
+          },
+        };
+      },
+    };
+
+    const result = await fetchAggregatedScheduleWorkbenchPlans({
+      hosts: [
+        { serverId: "modern", serverName: "Modern Host" },
+        { serverId: "legacy", serverName: "Legacy Host" },
+      ],
+      runtime,
+    });
+
+    expect(legacyListPlans).not.toHaveBeenCalled();
+    expect(result.status).toBe("loaded");
+    if (result.status !== "loaded") return;
+    expect(result.supportedServerIds).toEqual(["modern"]);
+    expect(result.unsupportedHosts).toEqual([{ serverId: "legacy", serverName: "Legacy Host" }]);
+    expect(result.hostErrors).toEqual([
+      { serverId: "modern", serverName: "Modern Host", message: "Local feature error" },
+    ]);
+  });
+
+  it("stays connecting when a modern host is settling alongside an online legacy host", async () => {
+    const legacyListPlans = vi.fn();
+    const settlingListPlans = vi.fn();
+    const result = await fetchAggregatedScheduleWorkbenchPlans({
+      hosts: [
+        { serverId: "modern", serverName: "Modern Host" },
+        { serverId: "legacy", serverName: "Legacy Host" },
+      ],
+      runtime: {
+        getSnapshot: (serverId) => ({
+          connectionStatus: serverId === "modern" ? "connecting" : "online",
+        }),
+        getClient: (serverId) =>
+          serverId === "modern"
+            ? {
+                supportsScheduleWorkbench: () => true,
+                scheduleWorkbenchListPlans: settlingListPlans,
+              }
+            : {
+                supportsScheduleWorkbench: () => false,
+                scheduleWorkbenchListPlans: legacyListPlans,
+              },
+      },
+    });
+
+    expect(result.status).toBe("connecting");
+    expect(legacyListPlans).not.toHaveBeenCalled();
+    expect(settlingListPlans).not.toHaveBeenCalled();
+    expect(result.supportedServerIds).toEqual([]);
+    expect(result.unsupportedHosts).toEqual([{ serverId: "legacy", serverName: "Legacy Host" }]);
+  });
+
+  it("materializes per-host capabilities purely from stateKey across connecting -> supported transitions", () => {
+    const hosts = [
+      { serverId: "host:modern|1", serverName: "Modern" },
+      { serverId: "host-legacy", serverName: "Legacy" },
+    ];
+    let modernStatus: "connecting" | "online" = "connecting";
+    const runtime = {
+      getSnapshot: (serverId: string) => ({
+        connectionStatus: serverId === "host:modern|1" ? modernStatus : "online",
+      }),
+      getClient: (serverId: string) => ({
+        supportsScheduleWorkbench: () => serverId === "host:modern|1",
+      }),
+    };
+
+    const initialKey = resolveScheduleWorkbenchHostCapabilities({ hosts, runtime }).stateKey;
+    const initial = materializeScheduleWorkbenchHostCapabilities(hosts, initialKey);
+    expect(initial.byServerId.get("host:modern|1")).toBe("connecting");
+    expect(initial.byServerId.get("host-legacy")).toBe("unsupported");
+    expect(initial.supportedServerIds).toEqual([]);
+    expect(initial.hasSettlingHost).toBe(true);
+
+    modernStatus = "online";
+    const onlineKey = resolveScheduleWorkbenchHostCapabilities({ hosts, runtime }).stateKey;
+    expect(onlineKey).not.toBe(initialKey);
+
+    const online = materializeScheduleWorkbenchHostCapabilities(hosts, onlineKey);
+    expect(online.byServerId.get("host:modern|1")).toBe("supported");
+    expect(online.byServerId.get("host-legacy")).toBe("unsupported");
+    expect(online.supportedServerIds).toEqual(["host:modern|1"]);
+    expect(online.unsupportedHosts).toEqual([{ serverId: "host-legacy", serverName: "Legacy" }]);
+    expect(online.hasSettlingHost).toBe(false);
+  });
+
+  it("reuses pre-resolved capabilities in fetchAggregatedScheduleWorkbenchPlans without re-reading runtime capability state", async () => {
+    const hosts = [
+      { serverId: "modern", serverName: "Modern Host" },
+      { serverId: "legacy", serverName: "Legacy Host" },
+    ];
+    const modernPlan = makePlan({ id: "modern-single-gate", name: "Single Gate Plan" });
+    const modernSupports = vi.fn(() => true);
+    const legacySupports = vi.fn(() => false);
+    const modernListPlans = vi.fn(async () => ({
+      requestId: "req-modern",
+      plans: [modernPlan],
+    }));
+    const legacyListPlans = vi.fn();
+    const getSnapshot = vi.fn(() => ({ connectionStatus: "online" as const }));
+
+    const runtime: ScheduleWorkbenchRuntime = {
+      getSnapshot,
+      getClient: (serverId) =>
+        serverId === "modern"
+          ? {
+              supportsScheduleWorkbench: modernSupports,
+              scheduleWorkbenchListPlans: modernListPlans,
+            }
+          : {
+              supportsScheduleWorkbench: legacySupports,
+              scheduleWorkbenchListPlans: legacyListPlans,
+            },
+    };
+
+    const capabilities = resolveScheduleWorkbenchHostCapabilities({ hosts, runtime });
+    getSnapshot.mockClear();
+    modernSupports.mockClear();
+    legacySupports.mockClear();
+
+    const result = await fetchAggregatedScheduleWorkbenchPlans({
+      hosts,
+      runtime,
+      capabilities,
+    });
+
+    expect(getSnapshot).not.toHaveBeenCalled();
+    expect(modernSupports).not.toHaveBeenCalled();
+    expect(legacySupports).not.toHaveBeenCalled();
+    expect(legacyListPlans).not.toHaveBeenCalled();
+    expect(modernListPlans).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe("loaded");
+    if (result.status !== "loaded") return;
+    expect(result.supportedServerIds).toEqual(["modern"]);
+    expect(result.unsupportedHosts).toEqual([{ serverId: "legacy", serverName: "Legacy Host" }]);
+    expect(result.plans).toHaveLength(1);
   });
 });
 

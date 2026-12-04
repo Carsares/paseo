@@ -712,7 +712,7 @@ describe("subagent-reports 2-Tab directory & sort menu (isolated Chromium)", () 
     await useSubagentReportsStore.getState().waitForPersistence();
   });
 
-  it("docks the wide desktop left rail by default and renders two fixed tabs, combined proposal+finding order, independent scroll & page memory, non-hijacking scroll-spy, and preserved ↗ open", async () => {
+  it("keeps the wide desktop rail collapsed by default with zero inset and expands on demand with two fixed tabs, combined proposal+finding order, independent scroll & page memory, non-hijacking scroll-spy, and preserved ↗ open", async () => {
     await page.viewport(1280, 360);
     seedSession(true);
     const allItems = makeTwoTabDataset();
@@ -726,7 +726,17 @@ describe("subagent-reports 2-Tab directory & sort menu (isolated Chromium)", () 
       />,
     );
 
-    // Wide desktop default: persistent left rail is docked immediately without opening the drawer.
+    // Wide desktop default (D1): no persistent left rail and zero reserved left inset.
+    expect(queryByTestId(container, "subagent-reports-rail")).toBeNull();
+    expect(recordedController?.canDockWideRail).toBe(true);
+    expect(recordedController?.isWideRailDocked).toBe(false);
+    expect(recordedController?.effectiveLeftInset).toBe(0);
+    expect(queryByTestId(document.body, "subagent-reports-drawer")).toBeNull();
+
+    // Expanding on demand via toggleDirectoryVisibility docks the wide 2-tab rail.
+    await act(async () => {
+      useSubagentReportsStore.getState().toggleDirectoryVisibility(SCOPE_KEY);
+    });
     const railEl = queryByTestId(container, "subagent-reports-rail")!;
     expect(railEl).not.toBeNull();
     expect(recordedController?.isWideRailDocked).toBe(true);
@@ -871,6 +881,10 @@ describe("subagent-reports 2-Tab directory & sort menu (isolated Chromium)", () 
     const allItems = makeSizedTwoTabDataset(16);
 
     await renderNode(<DirectoryHarness panelWidth={1280} items={allItems} />);
+    expect(queryByTestId(container, "subagent-reports-rail")).toBeNull();
+    await act(async () => {
+      useSubagentReportsStore.getState().setRailCollapsed(SCOPE_KEY, false);
+    });
     const rail1280 = queryByTestId(container, "subagent-reports-rail")!;
     expect(rail1280).not.toBeNull();
     expect(queryByTestId(document.body, "subagent-reports-drawer")).toBeNull();
@@ -1035,6 +1049,10 @@ describe("subagent-reports 2-Tab directory & sort menu (isolated Chromium)", () 
         items={[conf1, conf2, finding1]}
       />,
     );
+    expect(queryByTestId(container, "subagent-reports-rail")).toBeNull();
+    await act(async () => {
+      useSubagentReportsStore.getState().setRailCollapsed(SCOPE_KEY, false);
+    });
     expect(queryByTestId(container, "subagent-reports-rail")).not.toBeNull();
 
     expect(
@@ -1224,6 +1242,10 @@ describe("subagent-reports 2-Tab directory & sort menu (isolated Chromium)", () 
     // 1. Wide 696px host (list viewport ~659px): fills >7 rows per page matching the exact DOM
     //    formula, zero vertical overflow, minimal bottom whitespace (< 1 row stride), and 20x20 pointer buttons.
     await renderNode(<DirectoryHarness panelWidth={1280} panelHeight={696} items={items16} />);
+    expect(queryByTestId(container, "subagent-reports-rail")).toBeNull();
+    await act(async () => {
+      useSubagentReportsStore.getState().setRailCollapsed(SCOPE_KEY, false);
+    });
     const rail = queryByTestId(container, "subagent-reports-rail")!;
     const listViewport = queryByTestId(rail, "subagent-reports-list-viewport")!;
     const listScroll = queryByTestId(rail, "subagent-reports-list-scroll")!;
@@ -1298,6 +1320,10 @@ describe("subagent-reports 2-Tab directory & sort menu (isolated Chromium)", () 
 
     // Start at height 340 (listViewport ~303px -> 5 rows/page with 48px rows -> 4 pages for 20 items).
     await renderNode(<DirectoryHarness panelWidth={1280} panelHeight={340} items={items20} />);
+    expect(queryByTestId(container, "subagent-reports-rail")).toBeNull();
+    await act(async () => {
+      useSubagentReportsStore.getState().setRailCollapsed(SCOPE_KEY, false);
+    });
     const rail = queryByTestId(container, "subagent-reports-rail")!;
     expect(listRenderedReportRowIds(rail)).toHaveLength(5);
     expect(queryByTestId(rail, "subagent-reports-pager-page-confirmations")?.textContent).toBe(

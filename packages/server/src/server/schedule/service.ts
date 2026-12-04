@@ -365,6 +365,7 @@ interface ScheduleWorkspaceCreateInput {
 interface ScheduleRunOutcome {
   scheduleId: string;
   runId: string;
+  endedAt: Date;
   status: "succeeded" | "failed";
   agentId: string | null;
   output: string | null;
@@ -979,7 +980,7 @@ export class ScheduleService {
   async startWorkbenchRun(id: string): Promise<string> {
     const claim = await this.claimRun(id, { manual: true, workbench: true });
     if (!claim) throw new ScheduleStateConflictError(`Could not claim schedule ${id}`);
-    void this.executeClaimedRun(claim, true).catch((error) => {
+    void this.executeClaimedRun(claim).catch((error) => {
       this.logger.error(
         { err: error, scheduleId: id, runId: claim.runId },
         "Failed to save scheduled run",
@@ -1154,10 +1155,15 @@ export class ScheduleService {
     }
   }
 
-  private async executeClaimedRun(
-    { schedule, runId, manual }: { schedule: StoredSchedule; runId: string; manual: boolean },
-    retryOutcome = false,
-  ): Promise<void> {
+  private async executeClaimedRun({
+    schedule,
+    runId,
+    manual,
+  }: {
+    schedule: StoredSchedule;
+    runId: string;
+    manual: boolean;
+  }): Promise<void> {
     try {
       let result: ScheduleExecutionResult;
       try {
@@ -1167,48 +1173,48 @@ export class ScheduleService {
         }
         result = await this.runner(schedule, runId);
       } catch (error) {
-        await this.saveRunOutcome(
-          {
-            scheduleId: schedule.id,
-            runId,
-            status: "failed",
-            agentId: null,
-            output: null,
-            error: error instanceof Error ? error.message : String(error),
-            targetGone: error instanceof ScheduleTargetGoneError,
-            targetBlocked: error instanceof MainControlScheduleTargetError,
-            manual,
-          },
-          retryOutcome,
-        );
+        await this.saveRunOutcome({
+          scheduleId: schedule.id,
+          runId,
+          endedAt: this.now(),
+          status: "failed",
+          agentId: null,
+          output: null,
+          error: error instanceof Error ? error.message : String(error),
+          targetGone: error instanceof ScheduleTargetGoneError,
+          targetBlocked: error instanceof MainControlScheduleTargetError,
+          manual,
+        });
         return;
       }
 
-      await this.saveRunOutcome(
-        {
-          scheduleId: schedule.id,
-          runId,
-          status: "succeeded",
-          agentId: result.agentId,
-          output: result.output,
-          finalAssistantText: result.finalAssistantText,
-          error: null,
-          targetGone: false,
-          manual,
-        },
-        retryOutcome,
-      );
+      await this.saveRunOutcome({
+        scheduleId: schedule.id,
+        runId,
+        endedAt: this.now(),
+        status: "succeeded",
+        agentId: result.agentId,
+        output: result.output,
+        finalAssistantText: result.finalAssistantText,
+        error: null,
+        targetGone: false,
+        manual,
+      });
     } finally {
       this.runningScheduleIds.delete(schedule.id);
     }
   }
 
-  private async saveRunOutcome(outcome: ScheduleRunOutcome, retryOutcome: boolean): Promise<void> {
-    // start_run has already replied, so the daemon still owns delivery of its result.
-    if (retryOutcome) this.pendingRunOutcomes.set(outcome.scheduleId, outcome);
+  private async saveRunOutcome(outcome: ScheduleRunOutcome): Promise<void> {
+    // A claimed final slot has no nextRunAt. Keep its result retryable independently of cadence.
+    this.pendingRunOutcomes.set(outcome.scheduleId, outcome);
+    await this.settleRunOutcome(outcome);
+  }
+
+  private async settleRunOutcome(outcome: ScheduleRunOutcome): Promise<void> {
     await this.finishRun(outcome);
     await this.archiveFinishedRun(outcome.scheduleId, outcome.runId);
-    if (retryOutcome) this.pendingRunOutcomes.delete(outcome.scheduleId);
+    this.pendingRunOutcomes.delete(outcome.scheduleId);
   }
 
   private async retryPendingRunOutcomes(): Promise<void> {
@@ -1216,7 +1222,7 @@ export class ScheduleService {
       if (this.runningScheduleIds.has(scheduleId)) continue;
       this.runningScheduleIds.add(scheduleId);
       try {
-        await this.saveRunOutcome(outcome, true);
+        await this.settleRunOutcome(outcome);
       } catch (error) {
         this.logger.debug(
           { err: error, scheduleId, runId: outcome.runId },
@@ -1301,6 +1307,7 @@ export class ScheduleService {
         return schedule;
       }
       const now = this.now();
+      const endedAt = params.endedAt.toISOString();
       const completedRuns = schedule.runs.map((run): PersistedScheduleRun => {
         if (run.id !== params.runId) return run;
         const agentId = params.agentId ?? run.agentId;
@@ -1311,7 +1318,7 @@ export class ScheduleService {
         return {
           ...run,
           status: params.status,
-          endedAt: now.toISOString(),
+          endedAt,
           agentId,
           output: params.output,
           ...(params.finalAssistantText !== undefined
@@ -1324,7 +1331,7 @@ export class ScheduleService {
       let updated: StoredSchedule = {
         ...schedule,
         runs: completedRuns,
-        lastRunAt: now.toISOString(),
+        lastRunAt: endedAt,
         updatedAt: now.toISOString(),
       };
 
@@ -1357,7 +1364,7 @@ export class ScheduleService {
         // Move an overdue cursor past a long run without advancing a future one twice.
         updated = {
           ...updated,
-          nextRunAt: advanceNextRunAtPast(updated.cadence, nextRunAt, now).toISOString(),
+          nextRunAt: advanceNextRunAtPast(updated.cadence, nextRunAt, params.endedAt).toISOString(),
         };
       }
 
@@ -1366,31 +1373,34 @@ export class ScheduleService {
   }
 
   private async archiveFinishedRun(scheduleId: string, runId: string): Promise<void> {
-    const schedule = await this.store.get(scheduleId);
-    const run = schedule?.runs.find((candidate) => candidate.id === runId);
-    if (run?.archive?.state !== "pending" || !run.workspaceId) return;
+    // Keep the pending check and the archive side effect in the same update as deletion.
+    await this.store.update(scheduleId, async (schedule) => {
+      const run = schedule.runs.find((candidate) => candidate.id === runId);
+      if (run?.archive?.state !== "pending" || !run.workspaceId) return schedule;
 
-    const workspaceId = run.workspaceId;
-    let archive: NonNullable<PersistedScheduleRun["archive"]> = { state: "archived" };
-    try {
-      const workspace = await this.getWorkspace(workspaceId);
-      // Recover a previous archive that finished before its outcome was saved.
-      if (!workspace?.archivedAt && (await this.store.get(scheduleId))) {
-        await this.archiveWorkspace(workspaceId);
+      const workspaceId = run.workspaceId;
+      let archive: NonNullable<PersistedScheduleRun["archive"]> = { state: "archived" };
+      try {
+        const workspace = await this.getWorkspace(workspaceId);
+        // Recover a previous archive that finished before its outcome was saved.
+        if (!workspace?.archivedAt) await this.archiveWorkspace(workspaceId);
+      } catch (error) {
+        archive = {
+          state: "failed",
+          error: error instanceof Error ? error.message : String(error),
+        };
+        this.logger.warn(
+          { err: error, agentId: run.agentId, workspaceId, scheduleId, runId },
+          "Failed to archive scheduled workspace",
+        );
       }
-    } catch (error) {
-      archive = { state: "failed", error: error instanceof Error ? error.message : String(error) };
-      this.logger.warn(
-        { err: error, agentId: run.agentId, workspaceId, scheduleId, runId },
-        "Failed to archive scheduled workspace",
-      );
-    }
-    await this.store.update(scheduleId, (current) => ({
-      ...current,
-      runs: current.runs.map((candidate) =>
-        candidate.id === runId ? { ...candidate, archive } : candidate,
-      ),
-    }));
+      return {
+        ...schedule,
+        runs: schedule.runs.map((candidate) =>
+          candidate.id === runId ? { ...candidate, archive } : candidate,
+        ),
+      };
+    });
   }
 
   private async recordRunWorkspace(params: {

@@ -138,7 +138,12 @@ import {
   type ToastState,
 } from "@/components/toast-host";
 import { createQuoteAttachment } from "@/attachments/quote";
-import { useDraftStore } from "@/stores/draft-store";
+import {
+  buildDecisionRecoveryScope,
+  recoverPersistedDecisionDraftsForComposer,
+  useDecisionRecoveryStore,
+  useDraftStore,
+} from "@/stores/draft-store";
 import type {
   ComposerAttachment,
   QuoteTopicSourceMetadata,
@@ -3940,6 +3945,17 @@ function useActiveTopicComposer({
   );
   // Silently ignore retired decisionContext targets so old decision flows can never reopen.
   const activeReplyTopic = rawActiveReplyTopic?.decisionContext ? null : rawActiveReplyTopic;
+  const decisionRecoveryScope =
+    serverId && workspaceId && agentId
+      ? buildDecisionRecoveryScope(serverId, workspaceId, agentId)
+      : null;
+  const hasPersistedDecisionRecoveries = useDecisionRecoveryStore((state) =>
+    decisionRecoveryScope ? (state.byScope[decisionRecoveryScope]?.length ?? 0) > 0 : false,
+  );
+  useEffect(() => {
+    if (!hasPersistedDecisionRecoveries || !serverId || !workspaceId || !agentId) return;
+    void recoverPersistedDecisionDraftsForComposer({ serverId, workspaceId, agentId });
+  }, [agentId, hasPersistedDecisionRecoveries, serverId, workspaceId]);
   const {
     canWrite,
     checkingTopicWriteAccess,

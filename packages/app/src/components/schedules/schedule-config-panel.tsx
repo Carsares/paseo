@@ -543,6 +543,13 @@ export function ScheduleConfigPanel({
           />
         </Field>
 
+        <ScheduleConfigTargetFields
+          model={model}
+          state={state}
+          providerSnapshot={providerSnapshot}
+          controlSize={controlSize}
+        />
+
         <CadenceEditor
           value={state.cadence}
           onChange={model.setCadence}
@@ -551,13 +558,6 @@ export function ScheduleConfigPanel({
           showTimezone
           timezoneLabel={t("scheduleWorkbench.config.timezoneLabel")}
           timezonePlaceholder={t("scheduleWorkbench.config.timezonePlaceholder")}
-        />
-
-        <ScheduleConfigTargetFields
-          model={model}
-          state={state}
-          providerSnapshot={providerSnapshot}
-          controlSize={controlSize}
         />
 
         <Field label={t("scheduleWorkbench.config.maxRunsLabel")}>

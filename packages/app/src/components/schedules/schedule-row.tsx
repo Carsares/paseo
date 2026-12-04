@@ -264,15 +264,20 @@ const deleteLeading = <ThemedTrash2 size={MENU_ICON_SIZE} uniProps={destructiveC
 
 function ScheduleExecutionMenuItems({
   schedule,
+  testIdSuffix,
   canRun,
   pending,
   onPause,
   onResume,
   onRunNow,
-}: Pick<ScheduleRowProps, "schedule" | "pending" | "onPause" | "onResume" | "onRunNow"> & {
+}: Pick<ScheduleRowProps, "schedule" | "pending"> & {
+  testIdSuffix: string;
   canRun: boolean;
+  onPause?: () => void;
+  onResume?: () => void;
+  onRunNow?: () => void;
 }): ReactElement | null {
-  if (schedule.target.type === "agent") {
+  if (schedule.target.type === "agent" || !onPause || !onResume || !onRunNow) {
     return null;
   }
 
@@ -285,7 +290,7 @@ function ScheduleExecutionMenuItems({
         status={pending?.resume ? "pending" : "idle"}
         pendingLabel="Resuming..."
         onSelect={onResume}
-        testID={`schedule-menu-resume-${schedule.id}`}
+        testID={`schedule-menu-resume-${testIdSuffix}`}
       >
         Resume schedule
       </DropdownMenuItem>
@@ -298,7 +303,7 @@ function ScheduleExecutionMenuItems({
         status={pending?.pause ? "pending" : "idle"}
         pendingLabel="Pausing..."
         onSelect={onPause}
-        testID={`schedule-menu-pause-${schedule.id}`}
+        testID={`schedule-menu-pause-${testIdSuffix}`}
       >
         Pause schedule
       </DropdownMenuItem>
@@ -314,7 +319,7 @@ function ScheduleExecutionMenuItems({
         status={pending?.runNow ? "pending" : "idle"}
         pendingLabel="Starting..."
         onSelect={onRunNow}
-        testID={`schedule-menu-run-${schedule.id}`}
+        testID={`schedule-menu-run-${testIdSuffix}`}
       >
         Run now
       </DropdownMenuItem>
@@ -331,23 +336,32 @@ function renderKebabTriggerIcon({ hovered }: { hovered?: boolean }): ReactElemen
   );
 }
 
-function ScheduleKebabMenu({
+export interface ScheduleKebabMenuProps {
+  schedule: ScheduleSummary;
+  canRun?: boolean;
+  pending?: ScheduleRowPending;
+  testIdSuffix?: string;
+  onEdit: () => void;
+  onPause?: () => void;
+  onResume?: () => void;
+  onRunNow?: () => void;
+  onDelete: () => void;
+}
+
+export function ScheduleKebabMenu({
   schedule,
-  canRun,
+  canRun = false,
   pending,
+  testIdSuffix,
   onEdit,
   onPause,
   onResume,
   onRunNow,
   onDelete,
-}: Pick<
-  ScheduleRowProps,
-  "schedule" | "pending" | "onEdit" | "onPause" | "onResume" | "onRunNow" | "onDelete"
-> & {
-  canRun: boolean;
-}): ReactElement {
+}: ScheduleKebabMenuProps): ReactElement {
   const productName = scheduleProductName(schedule);
   const productNameLower = productName.toLowerCase();
+  const suffix = testIdSuffix ?? schedule.id;
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
@@ -355,7 +369,7 @@ function ScheduleKebabMenu({
         style={kebabTriggerStyle}
         accessibilityRole={isNative ? "button" : undefined}
         accessibilityLabel={`${productName} actions`}
-        testID={`schedule-kebab-${schedule.id}`}
+        testID={`schedule-kebab-${suffix}`}
       >
         {renderKebabTriggerIcon}
       </DropdownMenuTrigger>
@@ -363,12 +377,13 @@ function ScheduleKebabMenu({
         <DropdownMenuItem
           leading={editLeading}
           onSelect={onEdit}
-          testID={`schedule-menu-edit-${schedule.id}`}
+          testID={`schedule-menu-edit-${suffix}`}
         >
           Edit {productNameLower}
         </DropdownMenuItem>
         <ScheduleExecutionMenuItems
           schedule={schedule}
+          testIdSuffix={suffix}
           canRun={canRun}
           pending={pending}
           onPause={onPause}
@@ -382,7 +397,7 @@ function ScheduleKebabMenu({
           status={pending?.delete ? "pending" : "idle"}
           pendingLabel="Deleting..."
           onSelect={onDelete}
-          testID={`schedule-menu-delete-${schedule.id}`}
+          testID={`schedule-menu-delete-${suffix}`}
         >
           Delete {productNameLower}
         </DropdownMenuItem>

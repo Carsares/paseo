@@ -874,4 +874,151 @@ describe("schedule form model", () => {
       isolation: "worktree",
     });
   });
+
+  it("only acknowledges the submitted baseline on markClean so concurrent edits stay dirty", () => {
+    const form = open({
+      mode: "edit",
+      schedule: scheduleOnHost({
+        serverId: "host-a",
+        serverName: "Host A",
+        cwd: "/repo/a",
+        model: "model-a",
+      }),
+      defaults: { serverId: null, projectTargets: PROJECT_TARGETS, preferences: {} },
+    });
+    form.applyProviderSnapshot("host-a", providerSnapshot(ALL_MODELS));
+
+    form.setName("Submitted V2");
+    form.setPrompt("Submitted prompt V2");
+    expect(form.getState().isDirty).toBe(true);
+
+    const submittedBaseline = form.captureDirtyBaseline();
+
+    // User edits again while save request is still in flight.
+    form.setName("Post-submit V3");
+    expect(form.getState().isDirty).toBe(true);
+
+    // Delayed receipt confirms only the submitted snapshot ("Submitted V2").
+    form.markClean(submittedBaseline);
+    expect(form.getState().isDirty).toBe(true);
+    expect(form.getState().name).toBe("Post-submit V3");
+    expect(form.getState().prompt).toBe("Submitted prompt V2");
+
+    // Reverting name back to the confirmed snapshot makes the form clean.
+    form.setName("Submitted V2");
+    expect(form.getState().isDirty).toBe(false);
+  });
+
+  it("hands off post-create edits onto the created schedule while keeping the saved plan as baseline", () => {
+    const createForm = open({
+      mode: "create",
+      defaults: { serverId: "host-a", projectTargets: PROJECT_TARGETS, preferences: {} },
+    });
+    createForm.setProject(buildProjectOptionId("host-a", "project-a"), { label: "Project A" });
+    createForm.applyProviderSnapshot("host-a", providerSnapshot(ALL_MODELS));
+    createForm.setModel("mock", "model-a");
+    createForm.setName("Created V1");
+    createForm.setPrompt("Initial prompt V1");
+
+    const submittedBaseline = createForm.captureDirtyBaseline();
+
+    // User continues typing while createPlan is in flight.
+    createForm.setName("Created V2");
+    createForm.setPrompt("Follow-up prompt V2");
+    createForm.setArchiveOnFinish(true);
+
+    createForm.markClean(submittedBaseline);
+    const remaining = createForm.getState();
+    expect(remaining.isDirty).toBe(true);
+
+    const createdSchedule = scheduleOnHost({
+      serverId: "host-a",
+      serverName: "Host A",
+      cwd: "/repo/a",
+      model: "model-a",
+    });
+    createdSchedule.name = "Created V1";
+    createdSchedule.prompt = "Initial prompt V1";
+    if (createdSchedule.target.type === "new-agent") {
+      createdSchedule.target.config.archiveOnFinish = false;
+      createdSchedule.target.config.isolation = "local";
+    }
+
+    const editForm = open({
+      mode: "edit",
+      schedule: createdSchedule,
+      defaults: { serverId: "host-a", projectTargets: PROJECT_TARGETS, preferences: {} },
+      draftHandoff: {
+        baseline: submittedBaseline,
+        draft: remaining,
+      },
+    });
+    editForm.applyProviderSnapshot("host-a", providerSnapshot(ALL_MODELS));
+
+    expect(editForm.getState()).toMatchObject({
+      mode: "edit",
+      name: "Created V2",
+      prompt: "Follow-up prompt V2",
+      archiveOnFinish: true,
+      isDirty: true,
+      canSubmit: true,
+    });
+
+    // Reverting the handed-off fields back to the created schedule clears isDirty.
+    editForm.setName("Created V1");
+    editForm.setPrompt("Initial prompt V1");
+    editForm.setArchiveOnFinish(false);
+    expect(editForm.getState().isDirty).toBe(false);
+  });
+
+  it("ignores cross-host draftHandoff when opening an edit form for another host", () => {
+    const createForm = open({
+      mode: "create",
+      defaults: { serverId: "host-a", projectTargets: PROJECT_TARGETS, preferences: {} },
+    });
+    createForm.setProject(buildProjectOptionId("host-a", "project-a"), { label: "Project A" });
+    createForm.applyProviderSnapshot("host-a", providerSnapshot(ALL_MODELS));
+    createForm.setModel("mock", "model-a");
+    createForm.setName("Host A Created");
+    createForm.setPrompt("Host A Prompt");
+    const submittedBaseline = createForm.captureDirtyBaseline();
+
+    // User retargeted create draft to Host B while Host A create was in flight.
+    createForm.setHost("host-b");
+    createForm.setProject(buildProjectOptionId("host-b", "project-b"), { label: "Project B" });
+    createForm.applyProviderSnapshot("host-b", providerSnapshot(HOST_B_MODELS));
+    createForm.setModel("mock", "model-b");
+    createForm.setName("Host B Draft");
+    createForm.setPrompt("Host B Prompt");
+
+    const hostASchedule = scheduleOnHost({
+      serverId: "host-a",
+      serverName: "Host A",
+      cwd: "/repo/a",
+      model: "model-a",
+    });
+    hostASchedule.name = "Host A Created";
+    hostASchedule.prompt = "Host A Prompt";
+
+    const editForm = open({
+      mode: "edit",
+      schedule: hostASchedule,
+      defaults: { serverId: "host-a", projectTargets: PROJECT_TARGETS, preferences: {} },
+      draftHandoff: {
+        baseline: submittedBaseline,
+        draft: createForm.getState(),
+      },
+    });
+    editForm.applyProviderSnapshot("host-a", providerSnapshot(ALL_MODELS));
+
+    expect(editForm.getState()).toMatchObject({
+      mode: "edit",
+      selectedServerId: "host-a",
+      workingDir: "/repo/a",
+      selectedModel: "model-a",
+      name: "Host A Created",
+      prompt: "Host A Prompt",
+      isDirty: false,
+    });
+  });
 });

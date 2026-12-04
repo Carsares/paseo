@@ -1,4 +1,4 @@
-import { expect, test } from "../support/fixtures";
+import { expect, test, type Page } from "../support/fixtures";
 import { gotoAppShell } from "../support/helpers/app";
 import {
   addScheduleHostAndReload,
@@ -7,9 +7,17 @@ import {
   SECONDARY_MODEL_LABEL,
 } from "../support/helpers/schedule-host";
 import { seedWorkspace, type SeededWorkspace } from "../support/helpers/seed-client";
+import { getServerId } from "../support/helpers/server-id";
 import { expectSettled, expectStableHeight } from "../support/helpers/settled";
-import { waitForSidebarHydration } from "../support/helpers/workspace-ui";
 import { buildSchedulesRoute } from "../../src/utils/host-routes";
+
+function schedulePlanRowTestId(serverId: string, scheduleId: string): string {
+  return `schedule-workbench-plan-${encodeURIComponent(serverId)}::${encodeURIComponent(scheduleId)}`;
+}
+
+async function waitForAppShellSidebar(page: Page): Promise<void> {
+  await expect(page.getByRole("button", { name: "Schedules" })).toBeVisible({ timeout: 30_000 });
+}
 
 interface ScheduleSeedClient {
   scheduleCreate(input: {
@@ -84,25 +92,28 @@ test.describe("Schedules", () => {
   }) => {
     const workspace = await seedWorkspace({ repoPrefix: "schedule-model-hydration-" });
     cleanupTasks.push(() => workspace.cleanup());
+    const serverId = getServerId();
     const scheduleName = `Hydrate model ${Date.now()}`;
     const scheduleId = await seedMockSchedule(workspace, scheduleName);
     cleanupTasks.push(() => deleteSeededSchedule(workspace, scheduleId));
 
     await page.goto(buildSchedulesRoute());
-    const row = page.getByTestId(`schedule-row-${scheduleId}`);
+    const row = page.getByTestId(schedulePlanRowTestId(serverId, scheduleId));
     await expect(row).toBeVisible({ timeout: 30_000 });
     await expect(row).toContainText(workspace.projectDisplayName, { timeout: 30_000 });
 
     await row.click();
-    const formSheet = page.getByTestId("schedule-form-sheet");
+    await page.getByTestId("schedule-action-toggle-config").click();
+
+    const configPanel = page.getByTestId("schedule-config-panel");
     const hostTrigger = page.getByTestId("schedule-host-trigger");
     const projectTrigger = page.getByTestId("schedule-project-trigger");
     const modelTrigger = page.getByTestId("schedule-model-trigger");
     const thinkingTrigger = page.getByTestId("schedule-thinking-trigger");
     const modeTrigger = page.getByTestId("schedule-mode-trigger");
     await test.step("edit form hydrates the saved model and controls", async () => {
-      await expect(formSheet).toBeVisible({ timeout: 10_000 });
-      await expectStableHeight(formSheet);
+      await expect(configPanel).toBeVisible({ timeout: 10_000 });
+      await expectStableHeight(configPanel);
       await expect(hostTrigger).toBeVisible({ timeout: 30_000 });
       await expect(hostTrigger).toBeDisabled();
       await expectSettled(hostTrigger);
@@ -118,15 +129,15 @@ test.describe("Schedules", () => {
       await expect(page.getByTestId("cadence-interval-value")).toHaveCount(0);
       await expect(page.getByTestId("schedule-cadence-preset-trigger")).toContainText("Daily 9:00");
       await expect(page.getByText(/Times are in/)).toHaveCount(0);
-      await expect(formSheet.getByText("Cron", { exact: true })).toHaveCount(0);
+      await expect(configPanel.getByText("Cron", { exact: true })).toHaveCount(0);
     });
 
     await test.step("closing edit leaves the new schedule form pristine", async () => {
-      await page.getByRole("button", { name: "Cancel" }).click();
-      await expect(formSheet).toHaveCount(0, { timeout: 30_000 });
+      await page.getByTestId("schedule-config-collapse").click();
+      await expect(configPanel).toHaveCount(0, { timeout: 30_000 });
 
       await page.getByTestId("schedules-new").click();
-      await expect(formSheet).toBeVisible({ timeout: 10_000 });
+      await expect(configPanel).toBeVisible({ timeout: 10_000 });
       await expect(projectTrigger).toContainText(/select project/i);
       await expectSettled(projectTrigger);
       await expect(page.getByTestId("schedule-model-trigger")).toHaveCount(0);
@@ -149,7 +160,7 @@ test.describe("Schedules", () => {
     cleanupTasks.push(() => deleteSeededSchedule(secondary, scheduleId));
 
     await gotoAppShell(page);
-    await waitForSidebarHydration(page);
+    await waitForAppShellSidebar(page);
     await page.goto(buildSchedulesRoute());
     await addScheduleHostAndReload({
       page,
@@ -159,13 +170,14 @@ test.describe("Schedules", () => {
     });
     await page.reload();
 
-    const row = page.getByTestId(`schedule-row-${scheduleId}`);
+    const row = page.getByTestId(schedulePlanRowTestId(secondary.serverId, scheduleId));
     await expect(row).toBeVisible({ timeout: 30_000 });
     await row.click();
+    await page.getByTestId("schedule-action-toggle-config").click();
 
-    const formSheet = page.getByTestId("schedule-form-sheet");
-    await expect(formSheet).toBeVisible({ timeout: 10_000 });
-    await expectStableHeight(formSheet);
+    const configPanel = page.getByTestId("schedule-config-panel");
+    await expect(configPanel).toBeVisible({ timeout: 10_000 });
+    await expectStableHeight(configPanel);
     const hostTrigger = page.getByTestId("schedule-host-trigger");
     const projectTrigger = page.getByTestId("schedule-project-trigger");
     const modelTrigger = page.getByTestId("schedule-model-trigger");

@@ -16,8 +16,17 @@ import {
 } from "@/composer/attachments/submit";
 import type { MessagePayload } from "@/composer/types";
 import { i18n } from "@/i18n/i18next";
+import { userAttachmentsOnly } from "@/attachments/workspace-attachment-utils";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import { buildDraftStoreKey } from "@/stores/draft-keys";
+import {
+  buildDecisionRecoveryScope,
+  buildLegacyDecisionRecoveryDraftKey,
+  decisionRecoveryHydrated,
+  migrateDraftToOrdinaryComposer,
+  useDecisionRecoveryStore,
+  useDraftStore,
+} from "@/stores/draft-store";
 import { useSessionStore } from "@/stores/session-store";
 import { selectWorkspace } from "@/stores/session-store-hooks/selectors";
 import {
@@ -795,9 +804,43 @@ export async function deliverQueuedTopicReply(input: {
   const { topicReply, ...scope } = input;
   const { serverId, agentId } = scope;
   const { target, workspaceId, clientMessageId } = topicReply;
-  // Silently retire leftover queued blocking-question decisions without sending topic.decide
-  // or persisting new recovery drafts.
+  // Migrate leftover queued blocking-question decisions into the ordinary composer draft without
+  // invoking the retired topic.decide RPC. Preserve existing non-empty drafts and keep the queue
+  // head intact if durable readback verification fails.
   if (target.decisionContext) {
+    const targetDraftKey = buildDraftStoreKey({ serverId, agentId });
+    const migrated = await migrateDraftToOrdinaryComposer({
+      targetDraftKey,
+      incoming: {
+        text: scope.payload.text,
+        attachments: userAttachmentsOnly(scope.payload.attachments),
+      },
+      notifyComposer: true,
+    });
+    if (!migrated.ok) {
+      throw new Error(i18n.t("composer.errors.failedToSend"));
+    }
+    await decisionRecoveryHydrated;
+    const recoveryScope = buildDecisionRecoveryScope(serverId, workspaceId, agentId);
+    const matchingRecoveryIds = new Set(
+      [clientMessageId, getTopicReplyRecoveryId(target)].filter(
+        (id): id is string => typeof id === "string" && id.length > 0,
+      ),
+    );
+    const existingRecords = useDecisionRecoveryStore.getState().byScope[recoveryScope] ?? [];
+    for (const record of existingRecords) {
+      if (!matchingRecoveryIds.has(record.recoveryId)) continue;
+      useDecisionRecoveryStore.getState().remove(recoveryScope, record.recoveryId);
+      useDraftStore.getState().clearDraftInput({
+        draftKey: buildLegacyDecisionRecoveryDraftKey({
+          serverId,
+          workspaceId,
+          agentId,
+          target: record,
+        }),
+        lifecycle: "abandoned",
+      });
+    }
     return "recovered" as const;
   }
   const online = getHostRuntimeStore().getSnapshot(serverId);

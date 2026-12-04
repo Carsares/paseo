@@ -89,7 +89,7 @@ export interface SubagentReportScopeState {
   collapsedGroups: Record<AgentReportKind, boolean>;
   activeReportId: string | null;
   drawerOpen: boolean;
-  /** User-toggled manual collapse for the wide-screen persistent left rail (default expanded). */
+  /** User-toggled manual collapse for the wide-screen left rail (default collapsed; opens on demand). */
   railCollapsed: boolean;
 }
 
@@ -136,7 +136,7 @@ export const DEFAULT_SUBAGENT_REPORT_SCOPE_STATE: SubagentReportScopeState = {
   collapsedGroups: DEFAULT_SUBAGENT_REPORT_COLLAPSED,
   activeReportId: null,
   drawerOpen: false,
-  railCollapsed: false,
+  railCollapsed: true,
 };
 
 export interface SubagentReportResolutionScope {
@@ -1031,7 +1031,7 @@ export function createSubagentReportsStore(backingStorage: StateStorage = AsyncS
               }
               const canDockWideRail = summary.canDockWideRail ?? summary.isWideRailDocked;
               if (canDockWideRail) {
-                const nextCollapsed = !current.railCollapsed;
+                const nextCollapsed = summary.isWideRailDocked || !current.railCollapsed;
                 return {
                   scopes: {
                     ...state.scopes,

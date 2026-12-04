@@ -576,6 +576,85 @@ describe("ScheduleService", () => {
     }
   });
 
+  test.for([
+    ["tick", "succeeded"],
+    ["tick", "failed"],
+    ["runOnce", "succeeded"],
+    ["runOnce", "failed"],
+  ] as const)(
+    "%s retries saving the original %s outcome before archiving",
+    async ([entry, status], ctx) => {
+      const manager = new AgentManager({
+        logger: createTestLogger(),
+        clients: createTestAgentClients(),
+        registry: agentStorage,
+      });
+      const runAgent = manager.runAgent.bind(manager);
+      const provider = vi.spyOn(manager, "runAgent").mockImplementation(async (...args) => {
+        if (status === "failed") throw new Error("provider rejected the turn");
+        return { ...(await runAgent(...args)), finalText: "Confirmed output" };
+      });
+      const store = new ScheduleStore(join(tempDir, "schedules"), createTestLogger());
+      const readAtArchive = vi.fn(async (id: string) => (await store.get(id))?.runs[0]);
+      const service = createScheduleService({
+        paseoHome: tempDir,
+        logger: createTestLogger(),
+        agentManager: manager,
+        agentStorage,
+        providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+        archiveWorkspace: async () => {
+          await readAtArchive(id);
+        },
+        now: () => now,
+      });
+      const { id } = await service.create({
+        prompt: "Preserve the original outcome",
+        cadence: { type: "every", everyMs: 60_000 },
+        maxRuns: 1,
+        target: { type: "new-agent", config: { provider: "claude", cwd: tempDir } },
+      });
+      const write = atomicFile.writeJsonFileAtomic;
+      const diskError = new Error("transient result write failure");
+      const writer = vi
+        .spyOn(atomicFile, "writeJsonFileAtomic")
+        .mockImplementation((file, value) => {
+          const current = value as Awaited<ReturnType<ScheduleStore["get"]>>;
+          if (current?.id === id && current.runs[0]?.status === status) {
+            writer.mockRestore();
+            return Promise.reject(diskError);
+          }
+          return write(file, value);
+        });
+      ctx.onTestFinished(() => writer.mockRestore());
+
+      now = new Date("2026-01-01T00:01:00.000Z");
+      const first = entry === "tick" ? service.tick() : service.runOnce(id);
+      await expect(first).rejects.toBe(diskError);
+      const interrupted = await store.get(id);
+      expect(interrupted?.runs[0].status).toBe("running");
+      if (entry === "tick") expect(interrupted?.nextRunAt).toBeNull();
+      expect(readAtArchive).not.toHaveBeenCalled();
+      await expect(service.runOnce(id)).rejects.toThrow("already running");
+      await service.tick();
+      await service.tick();
+      const originalOutcome = {
+        id: interrupted?.runs[0].id,
+        status,
+        error: status === "failed" ? "provider rejected the turn" : null,
+        ...(status === "succeeded" ? { finalAssistantText: "Confirmed output" } : { output: null }),
+      };
+      expect(await readAtArchive.mock.results[0]?.value).toMatchObject({
+        ...originalOutcome,
+        archive: { state: "pending" },
+      });
+      expect((await store.get(id))?.runs).toMatchObject([
+        { ...originalOutcome, archive: { state: "archived" } },
+      ]);
+      expect(readAtArchive).toHaveBeenCalledOnce();
+      expect(provider).toHaveBeenCalledOnce();
+    },
+  );
+
   test("workbench pages tied run times and only attributes legacy workspaces with unique dual labels", async () => {
     const { workspaceRegistry, createDirectoryWorkspace } =
       await createRegistryBackedScheduleWorkspaceDeps(tempDir);
@@ -725,6 +804,79 @@ describe("ScheduleService", () => {
     expect(agents[0].labels).not.toHaveProperty(PARENT_AGENT_ID_LABEL);
     expect(await service.listWorkbenchPlans()).toEqual([]);
   });
+
+  test.for(["delete", "archive"] as const)(
+    "serializes deletion with the real archive boundary when %s wins",
+    async (winner, ctx) => {
+      const reachedBoundary = Promise.withResolvers<void>();
+      const releaseBoundary = Promise.withResolvers<void>();
+      const store = new ScheduleStore(join(tempDir, "schedules"), createTestLogger());
+      const archiveFinished = vi.fn();
+      const manager = new AgentManager({
+        logger: createTestLogger(),
+        clients: createTestAgentClients(),
+        registry: agentStorage,
+      });
+      const provider = vi.spyOn(manager, "runAgent");
+      const service = createScheduleService({
+        paseoHome: tempDir,
+        logger: createTestLogger(),
+        agentManager: manager,
+        agentStorage,
+        providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+        now: () => now,
+        archiveWorkspace: async () => {
+          reachedBoundary.resolve();
+          await releaseBoundary.promise;
+          expect((await store.get(id))?.runs[0].status).toBe("succeeded");
+          archiveFinished();
+        },
+      });
+      const { id } = await service.create({
+        prompt: "Finish independently of deletion",
+        cadence: { type: "every", everyMs: 60_000 },
+        maxRuns: 1,
+        target: { type: "new-agent", config: { provider: "claude", cwd: tempDir } },
+      });
+      const write = atomicFile.writeJsonFileAtomic;
+      if (winner === "delete") {
+        const writer = vi
+          .spyOn(atomicFile, "writeJsonFileAtomic")
+          .mockImplementation(async (file, value) => {
+            await write(file, value);
+            const current = value as Awaited<ReturnType<ScheduleStore["get"]>>;
+            if (current?.id === id && current.runs[0]?.archive?.state === "pending") {
+              reachedBoundary.resolve();
+              await releaseBoundary.promise;
+            }
+          });
+        ctx.onTestFinished(() => writer.mockRestore());
+      }
+      now = new Date("2026-01-01T00:01:00.000Z");
+      const tick = service.tick();
+      try {
+        await Promise.race([reachedBoundary.promise, tick]);
+        expect((await store.get(id))?.runs[0].archive).toEqual({ state: "pending" });
+        const deleted = service.delete(id);
+        if (winner === "archive") {
+          const pending = await Promise.race([
+            deleted.then(() => false),
+            new Promise<true>((resolve) => setTimeout(() => resolve(true), 30)),
+          ]);
+          expect(pending).toBe(true);
+        }
+        releaseBoundary.resolve();
+        await deleted;
+        expect(archiveFinished).toHaveBeenCalledTimes(winner === "archive" ? 1 : 0);
+      } finally {
+        releaseBoundary.resolve();
+        await tick;
+      }
+      expect(await store.get(id)).toBeNull();
+      expect(archiveFinished).toHaveBeenCalledTimes(winner === "archive" ? 1 : 0);
+      expect(provider).toHaveBeenCalledOnce();
+    },
+  );
 
   test("ticks due schedules and records run history on disk", async () => {
     const service = createScheduleService({
@@ -1035,6 +1187,10 @@ describe("ScheduleService", () => {
       await service.tick();
       const result = await service.inspect(created.id);
       expect(dispatches).toBe(2);
+      expect(result.runs.map(({ status, endedAt }) => ({ status, endedAt }))).toEqual([
+        { status: "succeeded", endedAt: "2026-01-01T00:01:00.000Z" },
+        { status: "succeeded", endedAt: "2026-01-01T00:02:00.000Z" },
+      ]);
       expect(result.runs.map((run) => run.scheduledFor)).toEqual([
         "2026-01-01T00:01:00.000Z",
         "2026-01-01T00:02:00.000Z",
@@ -2971,74 +3127,101 @@ describe("ScheduleService", () => {
     await service2.stop();
   });
 
-  test("startup recovery archives an interrupted run workspace with an associated agent", async () => {
-    const service1 = createScheduleService({
-      paseoHome: tempDir,
-      logger: createTestLogger(),
-      agentManager: new AgentManager({ logger: createTestLogger() }),
-      agentStorage,
-      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
-      now: () => now,
-      runner: async () => ({ agentId: null, output: "ok" }),
-    });
-    const created = await service1.create({
-      prompt: "Interrupted after creating an agent",
-      cadence: { type: "every", everyMs: 60_000 },
-      target: {
-        type: "new-agent",
-        config: { provider: "claude", cwd: tempDir },
-      },
-      runOnCreate: false,
-    });
-    await service1.stop();
-
-    const interruptedAt = now.toISOString();
-    const associatedAgentId = "11111111-1111-4111-8111-111111111111";
-    const workspaceId = "wks_interrupted_with_agent";
-    const store = new ScheduleStore(join(tempDir, "schedules"), createTestLogger());
-    await store.update(created.id, (schedule) => ({
-      ...schedule,
-      runs: [
-        ...schedule.runs,
-        {
-          id: "run-interrupted-with-agent",
-          scheduledFor: interruptedAt,
-          startedAt: interruptedAt,
-          endedAt: null,
-          status: "running",
-          agentId: associatedAgentId,
-          workspaceId,
-          output: null,
-          error: null,
+  test.for(["interrupted", "pending archive", "already archived"] as const)(
+    "startup recovery preserves the outcome and finishes archiving a run that is %s",
+    async (state, ctx) => {
+      const service1 = createScheduleService({
+        paseoHome: tempDir,
+        logger: createTestLogger(),
+        agentManager: new AgentManager({ logger: createTestLogger() }),
+        agentStorage,
+        providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+        now: () => now,
+        runner: async () => ({ agentId: null, output: "ok" }),
+      });
+      const created = await service1.create({
+        prompt: "Interrupted after creating an agent",
+        cadence: { type: "every", everyMs: 60_000 },
+        target: {
+          type: "new-agent",
+          config: { provider: "claude", cwd: tempDir },
         },
-      ],
-    }));
+        runOnCreate: false,
+      });
+      await service1.stop();
 
-    const archiveCalls: string[] = [];
-    now = new Date("2026-01-01T00:10:00.000Z");
-    const service2 = createScheduleService({
-      paseoHome: tempDir,
-      logger: createTestLogger(),
-      agentManager: new AgentManager({ logger: createTestLogger() }),
-      agentStorage,
-      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
-      now: () => now,
-      runner: async () => ({ agentId: null, output: "ok" }),
-      archiveWorkspace: async (archivedWorkspaceId) => {
-        archiveCalls.push(archivedWorkspaceId);
-      },
-    });
-    await service2.start();
+      const interruptedAt = now.toISOString();
+      const interrupted = state === "interrupted";
+      const associatedAgentId = "11111111-1111-4111-8111-111111111111";
+      const workspaceId = "wks_interrupted_with_agent";
+      const store = new ScheduleStore(join(tempDir, "schedules"), createTestLogger());
+      await store.update(created.id, (schedule) => ({
+        ...schedule,
+        runs: [
+          ...schedule.runs,
+          {
+            id: "run-interrupted-with-agent",
+            scheduledFor: interruptedAt,
+            startedAt: interruptedAt,
+            endedAt: interrupted ? null : interruptedAt,
+            status: interrupted ? "running" : "succeeded",
+            agentId: associatedAgentId,
+            workspaceId,
+            output: interrupted ? null : "Saved result",
+            ...(interrupted
+              ? {}
+              : {
+                  finalAssistantText: "Saved full reply",
+                  archive: { state: "pending" as const },
+                }),
+            error: null,
+          },
+        ],
+      }));
 
-    expect(archiveCalls).toEqual([workspaceId]);
-    const inspected = await service2.inspect(created.id);
-    expect(inspected.runs[0]).toMatchObject({
-      status: "failed",
-      agentId: associatedAgentId,
-      error: "Daemon restarted before the scheduled run completed",
-    });
-    await service2.stop();
-  });
+      const archiveCalls: string[] = [];
+      const runWorkspace: PersistedWorkspaceRecord = {
+        workspaceId,
+        projectId: "schedule-test",
+        cwd: tempDir,
+        kind: "directory",
+        displayName: "Recovered run",
+        title: "Recovered run",
+        branch: null,
+        baseBranch: null,
+        createdAt: interruptedAt,
+        updatedAt: interruptedAt,
+        archivedAt: state === "already archived" ? interruptedAt : null,
+      };
+      now = new Date("2026-01-01T00:10:00.000Z");
+      const service2 = createScheduleService({
+        paseoHome: tempDir,
+        logger: createTestLogger(),
+        agentManager: new AgentManager({ logger: createTestLogger() }),
+        agentStorage,
+        providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+        now: () => now,
+        runner: async () => ({ agentId: null, output: "ok" }),
+        getWorkspace: async () => runWorkspace,
+        archiveWorkspace: async (archivedWorkspaceId) => {
+          archiveCalls.push(archivedWorkspaceId);
+        },
+      });
+      ctx.onTestFinished(() => service2.stop());
+      await service2.start();
+
+      expect(archiveCalls).toEqual(state === "already archived" ? [] : [workspaceId]);
+      expect((await store.get(created.id))?.runs[0]).toMatchObject({
+        status: interrupted ? "failed" : "succeeded",
+        endedAt: interrupted ? now.toISOString() : interruptedAt,
+        agentId: associatedAgentId,
+        output: interrupted ? null : "Saved result",
+        error: interrupted ? "Daemon restarted before the scheduled run completed" : null,
+        archive: { state: "archived" },
+        ...(interrupted ? {} : { finalAssistantText: "Saved full reply" }),
+      });
+    },
+  );
 
   test("startup recovery archives an interrupted run workspace even before agent association", async () => {
     const service1 = createScheduleService({

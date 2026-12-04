@@ -1,9 +1,12 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createQuoteAttachment } from "@/attachments/quote";
 import type { ComposerAttachment } from "@/attachments/types";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
+import { buildDraftStoreKey } from "@/stores/draft-keys";
+import { flushDraftPersistStorage, useDraftStore } from "@/stores/draft-store";
 import { useSessionStore } from "@/stores/session-store";
 import { encodeImages } from "@/utils/encode-images";
 import {
@@ -1053,8 +1056,18 @@ describe("subagent confirmation report resolution on verified reply receipt", ()
       reportId: REPORT_A,
     });
 
-    // Stale queued decision retirement ("recovered") MUST NOT record resolution.
-    await expect(
+    // Stale queued decision retirement ("recovered") migrates content into the ordinary composer
+    // draft without resolving the bound report, and rejects if durable write verification fails.
+    const ordinaryDraftKey = buildDraftStoreKey({ serverId: SERVER_ID, agentId: MAIN_AGENT_ID });
+    const originalSetItem = AsyncStorage.setItem.bind(AsyncStorage);
+    let failQuoteWrite = true;
+    const setItemSpy = vi.spyOn(AsyncStorage, "setItem").mockImplementation(async (name, value) => {
+      if (failQuoteWrite && name === "paseo-drafts-quotes") {
+        throw new Error("Quote journal unavailable");
+      }
+      return originalSetItem(name, value);
+    });
+    const deliverRetiredDecision = () =>
       deliverQueuedTopicReply({
         queryClient: new QueryClient(),
         serverId: SERVER_ID,
@@ -1078,9 +1091,28 @@ describe("subagent confirmation report resolution on verified reply receipt", ()
         supportsTopicThreads: true,
         supportsButlerV1: false,
         supportsForgeAttachments: true,
-      }),
-    ).resolves.toBe("recovered");
-    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY]).toBeUndefined();
+      });
+    try {
+      await expect(deliverRetiredDecision()).rejects.toThrow();
+      expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toBeUndefined();
+
+      failQuoteWrite = false;
+      await expect(deliverRetiredDecision()).resolves.toBe("recovered");
+      expect(useDraftStore.getState().getDraftInput(ordinaryDraftKey)).toEqual({
+        text: "Approved",
+        attachments: [quoteA],
+      });
+      expect(
+        useSubagentReportsStore.getState().resolvedReportIdsByScope[SCOPE_KEY],
+      ).toBeUndefined();
+    } finally {
+      setItemSpy.mockRestore();
+      useDraftStore.getState().clearDraftInput({
+        draftKey: ordinaryDraftKey,
+        lifecycle: "abandoned",
+      });
+      await flushDraftPersistStorage();
+    }
 
     // Host queue unknown receipt rejects and MUST NOT record resolution; retry acceptance records REPORT_A.
     const submitQueued = () =>

@@ -1,10 +1,11 @@
 import { CalendarClock, Plus } from "lucide-react-native";
-import { useCallback, useState, type ReactElement } from "react";
+import { useCallback, useMemo, useState, type ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 import { ScrollView, Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { HostFilter } from "@/components/hosts/host-filter";
 import { useProviderIcon } from "@/components/provider-icons";
+import { ScheduleKebabMenu } from "@/components/schedules/schedule-row";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { ExternalLink } from "@/components/ui/external-link";
@@ -75,7 +76,10 @@ export interface SchedulePlanListProps {
   unsupportedHosts: readonly ScheduleHostInput[];
   onSelectPlan: (entry: ScheduleWorkbenchPlanEntry) => void;
   onCreatePlan: () => void;
+  canCreatePlan?: boolean;
   onEditHeartbeat: (schedule: AggregatedSchedule) => void;
+  onDeleteHeartbeat: (schedule: AggregatedSchedule) => void;
+  deletingHeartbeatKeys?: ReadonlySet<string>;
   onOpenLegacyHosts?: () => void;
   singleHost: boolean;
 }
@@ -208,29 +212,36 @@ function PlanListRow({
 function HeartbeatRow({
   row,
   singleHost,
+  isDeleting,
   onEdit,
+  onDelete,
 }: {
   row: ResolvedHeartbeatRow;
   singleHost: boolean;
+  isDeleting: boolean;
   onEdit: (schedule: AggregatedSchedule) => void;
+  onDelete: (schedule: AggregatedSchedule) => void;
 }): ReactElement {
   const { t } = useTranslation();
   const isCompact = useIsCompactFormFactor();
   const [isHovered, setIsHovered] = useState(false);
   const handlePointerEnter = useCallback(() => setIsHovered(true), []);
   const handlePointerLeave = useCallback(() => setIsHovered(false), []);
-  const handlePress = useCallback(() => onEdit(row.schedule), [onEdit, row.schedule]);
+  const handleEdit = useCallback(() => onEdit(row.schedule), [onEdit, row.schedule]);
+  const handleDelete = useCallback(() => onDelete(row.schedule), [onDelete, row.schedule]);
+  const pending = useMemo(() => (isDeleting ? { delete: true } : undefined), [isDeleting]);
   const title = resolveScheduleTitle(row.schedule);
+  const compositeKey = scheduleCompositeKey(row.schedule.serverId, row.schedule.id);
 
   return (
     <View
-      style={styles.rowEnvelope}
+      style={[styles.heartbeatRow, isHovered && !isCompact && styles.planRowHovered]}
       onPointerEnter={handlePointerEnter}
       onPointerLeave={handlePointerLeave}
     >
       <PressHighlight
-        onPress={handlePress}
-        style={[styles.planRow, isHovered && !isCompact && styles.planRowHovered]}
+        onPress={handleEdit}
+        style={styles.heartbeatMain}
         highlightStyle={styles.planRowPressed}
         accessibilityRole="button"
         accessibilityLabel={title}
@@ -255,6 +266,15 @@ function HeartbeatRow({
             .join(" · ")}
         </Text>
       </PressHighlight>
+      <View style={styles.heartbeatActions}>
+        <ScheduleKebabMenu
+          schedule={row.schedule}
+          pending={pending}
+          testIdSuffix={compositeKey}
+          onEdit={handleEdit}
+          onDelete={handleDelete}
+        />
+      </View>
     </View>
   );
 }
@@ -273,7 +293,10 @@ export function SchedulePlanList({
   unsupportedHosts,
   onSelectPlan,
   onCreatePlan,
+  canCreatePlan = true,
   onEditHeartbeat,
+  onDeleteHeartbeat,
+  deletingHeartbeatKeys,
   singleHost,
 }: SchedulePlanListProps): ReactElement {
   const { t } = useTranslation();
@@ -316,6 +339,7 @@ export function SchedulePlanList({
             size="sm"
             leftIcon={Plus}
             onPress={onCreatePlan}
+            disabled={!canCreatePlan}
             testID="schedules-new"
           >
             {t("scheduleWorkbench.actions.newPlan")}
@@ -362,6 +386,7 @@ export function SchedulePlanList({
           selectedPlanKey={selectedPlanKey}
           statusFilter={statusFilter}
           singleHost={singleHost}
+          canCreatePlan={canCreatePlan}
           onSelectPlan={onSelectPlan}
           onCreatePlan={onCreatePlan}
         />
@@ -372,14 +397,19 @@ export function SchedulePlanList({
               {t("scheduleWorkbench.planList.heartbeatsTitle")}
             </Text>
             <View style={styles.listStack}>
-              {heartbeats.map((row) => (
-                <HeartbeatRow
-                  key={`${row.schedule.serverId}:${row.schedule.id}`}
-                  row={row}
-                  singleHost={singleHost}
-                  onEdit={onEditHeartbeat}
-                />
-              ))}
+              {heartbeats.map((row) => {
+                const compositeKey = scheduleCompositeKey(row.schedule.serverId, row.schedule.id);
+                return (
+                  <HeartbeatRow
+                    key={compositeKey}
+                    row={row}
+                    singleHost={singleHost}
+                    isDeleting={deletingHeartbeatKeys?.has(compositeKey) ?? false}
+                    onEdit={onEditHeartbeat}
+                    onDelete={onDeleteHeartbeat}
+                  />
+                );
+              })}
             </View>
           </View>
         ) : null}
@@ -393,6 +423,7 @@ function PlanListContent({
   selectedPlanKey,
   statusFilter,
   singleHost,
+  canCreatePlan,
   onSelectPlan,
   onCreatePlan,
 }: {
@@ -400,6 +431,7 @@ function PlanListContent({
   selectedPlanKey: string | null;
   statusFilter: ScheduleBucket;
   singleHost: boolean;
+  canCreatePlan: boolean;
   onSelectPlan: (entry: ScheduleWorkbenchPlanEntry) => void;
   onCreatePlan: () => void;
 }): ReactElement {
@@ -449,6 +481,7 @@ function PlanListContent({
         size="sm"
         leftIcon={Plus}
         onPress={onCreatePlan}
+        disabled={!canCreatePlan}
         testID="schedules-empty-new"
       >
         {t("scheduleWorkbench.actions.newPlan")}
@@ -490,6 +523,25 @@ const styles = StyleSheet.create((theme) => ({
   },
   rowEnvelope: {
     position: "relative",
+  },
+  heartbeatRow: {
+    position: "relative",
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: theme.borderRadius.lg,
+  },
+  heartbeatMain: {
+    flex: 1,
+    minWidth: 0,
+    borderRadius: theme.borderRadius.lg,
+    paddingHorizontal: theme.spacing[3],
+    paddingVertical: theme.spacing[2],
+    gap: theme.spacing[1],
+    minHeight: 68,
+  },
+  heartbeatActions: {
+    paddingRight: theme.spacing[2],
+    flexShrink: 0,
   },
   planRow: {
     borderRadius: theme.borderRadius.lg,
