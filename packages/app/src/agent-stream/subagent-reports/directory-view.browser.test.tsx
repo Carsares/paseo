@@ -422,7 +422,18 @@ describe("subagent-reports 2-Tab directory & sort menu (isolated Chromium)", () 
     expect(recordedController?.effectiveLeftInset).toBeGreaterThan(0);
     expect(queryByTestId(document.body, "subagent-reports-drawer")).toBeNull();
     expect(queryByTestId(railEl, "subagent-reports-sort-control")).toBeNull();
-    expect(queryByTestId(railEl, "subagent-reports-total-count")?.textContent).toBe("18 条");
+    // Redundant title + total count row is removed; Settings2 sits on the same row as the 2 tabs.
+    expect(queryByTestId(railEl, "subagent-reports-header")).toBeNull();
+    expect(queryByTestId(railEl, "subagent-reports-total-count")).toBeNull();
+    expect(railEl.textContent ?? "").not.toContain("本会话汇报目录");
+    const railTabRow = queryByTestId(railEl, "subagent-reports-tab-bar-row")!;
+    const railTabs = queryByTestId(railEl, "subagent-reports-tabs")!;
+    const railSortTrigger = queryByTestId(railEl, "subagent-reports-sort-menu-trigger")!;
+    expect(railTabRow.contains(railTabs)).toBe(true);
+    expect(railTabRow.contains(railSortTrigger)).toBe(true);
+    expect(railSortTrigger.getBoundingClientRect().left).toBeGreaterThanOrEqual(
+      railTabs.getBoundingClientRect().right - 1,
+    );
     expect(
       queryByTestId(railEl, "subagent-reports-group-count-confirmation")?.getAttribute(
         "data-warning",
@@ -592,7 +603,11 @@ describe("subagent-reports 2-Tab directory & sort menu (isolated Chromium)", () 
     });
     const drawer760 = queryByTestId(document.body, "subagent-reports-drawer")!;
     expect(drawer760).not.toBeNull();
+    expect(queryByTestId(drawer760, "subagent-reports-header")).toBeNull();
+    expect(queryByTestId(drawer760, "subagent-reports-total-count")).toBeNull();
+    expect(drawer760.textContent ?? "").not.toContain("本会话汇报目录");
     expect(queryByTestId(drawer760, "subagent-reports-sort-menu-trigger")).not.toBeNull();
+    expect(queryByTestId(drawer760, "subagent-reports-drawer-close")).not.toBeNull();
     expect(queryByTestId(drawer760, "subagent-reports-pager-page-conclusions")?.textContent).toBe(
       "2/2",
     );
@@ -608,13 +623,19 @@ describe("subagent-reports 2-Tab directory & sort menu (isolated Chromium)", () 
     });
     const drawerEl = queryByTestId(document.body, "subagent-reports-drawer")!;
     expect(drawerEl).not.toBeNull();
-    expect(queryByTestId(drawerEl, "subagent-reports-total-count")?.textContent).toBe("18 条");
+    expect(queryByTestId(drawerEl, "subagent-reports-header")).toBeNull();
+    expect(queryByTestId(drawerEl, "subagent-reports-total-count")).toBeNull();
+    expect(drawerEl.textContent ?? "").not.toContain("本会话汇报目录");
     expect(queryByTestId(drawerEl, "subagent-reports-tab-panel-conclusions")).not.toBeNull();
     expect(queryByTestId(drawerEl, "subagent-reports-pager-page-conclusions")?.textContent).toBe(
       "2/2",
     );
 
     const narrowSortTrigger = queryByTestId(drawerEl, "subagent-reports-sort-menu-trigger")!;
+    const narrowCloseBtn = queryByTestId(drawerEl, "subagent-reports-drawer-close")!;
+    const narrowTabRow = queryByTestId(drawerEl, "subagent-reports-tab-bar-row")!;
+    expect(narrowTabRow.contains(narrowSortTrigger)).toBe(true);
+    expect(narrowTabRow.contains(narrowCloseBtn)).toBe(true);
     expect(narrowSortTrigger).not.toBeNull();
     await act(async () => {
       narrowSortTrigger.click();

@@ -10,7 +10,6 @@ const en = {
   collapseDirectoryLabel: "Hide session reports",
   expandDirectoryWithWarningsLabel: (count: number) =>
     `Show session reports (${count} awaiting confirmation)`,
-  totalCount: (count: number) => `${count}`,
   sortMenuLabel: "Sort options",
   sortLabel: "Sort",
   sortLastActive: "Recent",
@@ -53,7 +52,6 @@ const zhCN: SubagentReportsCopy = {
   expandDirectoryLabel: "展开汇报目录",
   collapseDirectoryLabel: "收起汇报目录",
   expandDirectoryWithWarningsLabel: (count: number) => `展开汇报目录（${count} 条待确认）`,
-  totalCount: (count: number) => `${count} 条`,
   sortMenuLabel: "排序选项",
   sortLabel: "排序",
   sortLastActive: "最近活跃",

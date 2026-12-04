@@ -1,5 +1,5 @@
 import type { AgentReportKind } from "@getpaseo/protocol/agent-message";
-import { ArrowUpRight, ChevronLeft, ChevronRight, Settings2 } from "lucide-react-native";
+import { ArrowUpRight, ChevronLeft, ChevronRight, Settings2, X } from "lucide-react-native";
 import {
   memo,
   useCallback,
@@ -20,12 +20,7 @@ import {
   type NativeSyntheticEvent,
 } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
-import {
-  AdaptiveModalSheet,
-  SheetHeaderSubtitle,
-  SheetHeaderView,
-  type SheetHeader,
-} from "@/components/adaptive-modal-sheet";
+import { AdaptiveModalSheet } from "@/components/adaptive-modal-sheet";
 import { DismissBackdrop } from "@/components/ui/dismiss-backdrop";
 import {
   DropdownMenu,
@@ -75,6 +70,7 @@ const ThemedChevronRight = withUnistyles(ChevronRight);
 const ThemedChevronLeft = withUnistyles(ChevronLeft);
 const ThemedArrowUpRight = withUnistyles(ArrowUpRight);
 const ThemedSettings2 = withUnistyles(Settings2);
+const ThemedX = withUnistyles(X);
 
 const mutedIconMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 const foregroundIconMapping = (theme: Theme) => ({ color: theme.colors.foreground });
@@ -249,13 +245,12 @@ export interface SubagentReportDirectoryContentProps {
   onSelectReport: (report: SubagentReportEntry) => void;
   onBindConfirmationReply?: (report: SubagentReportEntry) => void;
   onOpenSubagent: (report: SubagentReportEntry) => void;
-  hideHeaderTitle?: boolean;
+  trailingAction?: ReactElement;
   scopeKey?: string;
 }
 
 export const SubagentReportDirectoryContent = memo(function SubagentReportDirectoryContent({
   groups,
-  totalCount,
   sortBy,
   groupPages,
   activeReportId,
@@ -264,7 +259,7 @@ export const SubagentReportDirectoryContent = memo(function SubagentReportDirect
   onSelectReport,
   onBindConfirmationReply,
   onOpenSubagent,
-  hideHeaderTitle = false,
+  trailingAction,
   scopeKey,
 }: SubagentReportDirectoryContentProps) {
   const { i18n } = useTranslation();
@@ -416,44 +411,38 @@ export const SubagentReportDirectoryContent = memo(function SubagentReportDirect
 
   return (
     <View style={styles.contentRoot} testID="subagent-reports-directory">
-      {hideHeaderTitle ? null : (
-        <View style={styles.headerRow} testID="subagent-reports-header">
-          <Text style={styles.headerTitle} numberOfLines={1}>
-            {copy.title}
-          </Text>
-          <Text style={styles.headerTotal} testID="subagent-reports-total-count">
-            {copy.totalCount(totalCount)}
-          </Text>
-          <SubagentReportSortMenu sortBy={sortBy} onSortChange={handleSortChange} copy={copy} />
+      <View style={styles.tabBarRow} testID="subagent-reports-tab-bar-row">
+        <View style={styles.tabBar} accessibilityRole="tablist" testID="subagent-reports-tabs">
+          {SUBAGENT_REPORT_TAB_ORDER.map((tab) => {
+            const section = tabs[tab];
+            const isSelected = effectiveTab === tab;
+            const count = section.items.length;
+            const isConfirmationTab = tab === "confirmations";
+            const hasTabWarning = isConfirmationTab && count > 0;
+            const label = copy.tabs[tab];
+            return (
+              <SubagentReportTabButton
+                key={tab}
+                tab={tab}
+                label={label}
+                count={count}
+                accessibilityLabel={copy.tabLabel(label, count)}
+                selected={isSelected}
+                hasWarning={hasTabWarning}
+                countTestID={
+                  isConfirmationTab
+                    ? "subagent-reports-group-count-confirmation"
+                    : "subagent-reports-tab-count-conclusions"
+                }
+                onSelect={handleSelectTab}
+              />
+            );
+          })}
         </View>
-      )}
-
-      <View style={styles.tabBar} accessibilityRole="tablist" testID="subagent-reports-tabs">
-        {SUBAGENT_REPORT_TAB_ORDER.map((tab) => {
-          const section = tabs[tab];
-          const isSelected = effectiveTab === tab;
-          const count = section.items.length;
-          const isConfirmationTab = tab === "confirmations";
-          const hasTabWarning = isConfirmationTab && count > 0;
-          const label = copy.tabs[tab];
-          return (
-            <SubagentReportTabButton
-              key={tab}
-              tab={tab}
-              label={label}
-              count={count}
-              accessibilityLabel={copy.tabLabel(label, count)}
-              selected={isSelected}
-              hasWarning={hasTabWarning}
-              countTestID={
-                isConfirmationTab
-                  ? "subagent-reports-group-count-confirmation"
-                  : "subagent-reports-tab-count-conclusions"
-              }
-              onSelect={handleSelectTab}
-            />
-          );
-        })}
+        <View style={styles.tabBarActions}>
+          <SubagentReportSortMenu sortBy={sortBy} onSortChange={handleSortChange} copy={copy} />
+          {trailingAction}
+        </View>
       </View>
 
       <ScrollView
@@ -744,15 +733,35 @@ export interface SubagentReportDrawerProps extends SubagentReportDirectoryConten
   onClose: () => void;
 }
 
+const SubagentReportDrawerCloseButton = memo(function SubagentReportDrawerCloseButton({
+  onClose,
+}: {
+  onClose: () => void;
+}): ReactElement {
+  const { t } = useTranslation();
+  const compact = useIsCompactFormFactor();
+  const glyphSize = useIconButtonChromeGlyphSize("small", compact);
+  return (
+    <ToolbarButton
+      label={t("common.actions.close")}
+      compact={compact}
+      onPress={onClose}
+      testID="subagent-reports-drawer-close"
+    >
+      <ThemedX size={glyphSize} uniProps={mutedIconColorMapping} />
+    </ToolbarButton>
+  );
+});
+
 function WebSubagentReportDrawer({
-  header,
   title,
   onClose,
+  trailingAction,
   contentProps,
 }: {
-  header: SheetHeader;
   title: string;
   onClose: () => void;
+  trailingAction: ReactElement;
   contentProps: SubagentReportDirectoryContentProps;
 }) {
   const { t } = useTranslation();
@@ -797,9 +806,8 @@ function WebSubagentReportDrawer({
           testID="subagent-reports-drawer"
           style={[styles.drawerPanel, compact && styles.drawerPanelCompact]}
         >
-          <SheetHeaderView header={header} onClose={onClose} />
           <View style={styles.drawerBody}>
-            <SubagentReportDirectoryContent {...contentProps} hideHeaderTitle />
+            <SubagentReportDirectoryContent {...contentProps} trailingAction={trailingAction} />
           </View>
         </View>
       </View>
@@ -816,24 +824,9 @@ export const SubagentReportDrawer = memo(function SubagentReportDrawer({
   const { i18n } = useTranslation();
   const copy = getSubagentReportsCopy(i18n.language);
 
-  const drawerHeader = useMemo<SheetHeader>(
-    () => ({
-      title: copy.drawerTitle,
-      subtitle: (
-        <SheetHeaderSubtitle
-          text={copy.totalCount(contentProps.totalCount)}
-          testID="subagent-reports-total-count"
-        />
-      ),
-      actions: (
-        <SubagentReportSortMenu
-          sortBy={contentProps.sortBy}
-          onSortChange={contentProps.onSortChange}
-          copy={copy}
-        />
-      ),
-    }),
-    [contentProps.onSortChange, contentProps.sortBy, contentProps.totalCount, copy],
+  const closeAction = useMemo(
+    () => <SubagentReportDrawerCloseButton onClose={onClose} />,
+    [onClose],
   );
 
   if (!open || contentProps.groups.length === 0) return null;
@@ -841,9 +834,9 @@ export const SubagentReportDrawer = memo(function SubagentReportDrawer({
   if (isWeb) {
     return (
       <WebSubagentReportDrawer
-        header={drawerHeader}
         title={copy.drawerTitle}
         onClose={onClose}
+        trailingAction={closeAction}
         contentProps={contentProps}
       />
     );
@@ -853,13 +846,13 @@ export const SubagentReportDrawer = memo(function SubagentReportDrawer({
     <AdaptiveModalSheet
       visible
       onClose={onClose}
-      header={drawerHeader}
+      showCloseButton={false}
       scrollable={false}
       snapPoints={DRAWER_SNAP_POINTS}
       contentStyle={styles.nativeDrawerContent}
       testID="subagent-reports-drawer"
     >
-      <SubagentReportDirectoryContent {...contentProps} hideHeaderTitle />
+      <SubagentReportDirectoryContent {...contentProps} trailingAction={closeAction} />
     </AdaptiveModalSheet>
   );
 });
@@ -877,7 +870,7 @@ const styles = StyleSheet.create((theme) => ({
     flex: 1,
     minHeight: 0,
     overflow: "hidden",
-    paddingTop: theme.spacing[2],
+    paddingTop: theme.spacing[1],
     paddingRight: theme.spacing[2],
     paddingLeft: theme.spacing[1],
   },
@@ -886,36 +879,27 @@ const styles = StyleSheet.create((theme) => ({
     minHeight: 0,
     minWidth: 0,
   },
-  headerRow: {
+  tabBarRow: {
     flexShrink: 0,
     flexDirection: "row",
     alignItems: "center",
     gap: theme.spacing[1],
-    minHeight: 32,
-    paddingHorizontal: theme.spacing[1],
-  },
-  headerTitle: {
-    flex: 1,
-    minWidth: 0,
-    fontSize: theme.fontSize.sm,
-    fontWeight: theme.fontWeight.medium,
-    color: theme.colors.foreground,
-  },
-  headerTotal: {
-    flexShrink: 0,
-    fontSize: theme.fontSize.sm,
-    fontWeight: theme.fontWeight.normal,
-    color: theme.colors.foregroundMuted,
-    fontVariant: ["tabular-nums"],
+    borderBottomWidth: theme.borderWidth[1],
+    borderBottomColor: theme.colors.border,
   },
   tabBar: {
-    flexShrink: 0,
+    flex: 1,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "stretch",
     gap: theme.spacing[1],
-    borderBottomWidth: theme.borderWidth[1],
-    borderBottomColor: theme.colors.border,
-    paddingTop: theme.spacing[1],
+  },
+  tabBarActions: {
+    flexShrink: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[0.5],
+    paddingBottom: theme.spacing[0.5],
   },
   tabButton: {
     flex: 1,
@@ -1149,12 +1133,14 @@ const styles = StyleSheet.create((theme) => ({
   drawerBody: {
     flex: 1,
     minHeight: 0,
+    paddingTop: theme.spacing[2],
     paddingHorizontal: theme.spacing[4],
   },
   nativeDrawerContent: {
     flex: 1,
     minHeight: 0,
-    paddingVertical: 0,
+    paddingTop: theme.spacing[1],
+    paddingBottom: 0,
     gap: 0,
   },
 }));
