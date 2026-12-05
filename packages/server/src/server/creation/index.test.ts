@@ -116,12 +116,18 @@ test("workspace readiness is observable before provider startup and duplicate re
   expect(f.calls).toEqual(["workspace"]);
   expect(f.updates.map((s) => s.phase)).toEqual(["accepted", "workspace_ready"]);
   expect(f.updates[0]).toMatchObject({ workspaceId: workspace.id, agentId: agent.id });
-  const duplicate = f.service.create(f.input);
+  const replay = {
+    ...f.input,
+    validateAgentCreation: () => {
+      throw new Error("An old request would now be rejected");
+    },
+  };
+  const duplicate = f.service.create(replay);
   f.provider.resolve();
   expect(await first).toMatchObject({ phase: "completed", error: null, workspace, agent });
   expect(await duplicate).toEqual(await first);
   expect(f.calls).toEqual(["workspace", "agent", "prompt"]);
-  expect(await new CreationService(f.directory, silentLogger).create(f.input)).toEqual(await first);
+  expect(await new CreationService(f.directory, silentLogger).create(replay)).toEqual(await first);
   expect(f.calls).toEqual(["workspace", "agent", "prompt"]);
 });
 
@@ -162,7 +168,17 @@ test("a failed agent startup retries only that stage with the reserved IDs", asy
     outcomeUnknown: false,
     workspace,
   });
-  expect(await new CreationService(f.directory, silentLogger).create(f.input)).toMatchObject({
+  const restarted = new CreationService(f.directory, silentLogger);
+  await expect(
+    restarted.create({
+      ...f.input,
+      validateAgentCreation: () => {
+        throw new Error("An old request would now be rejected");
+      },
+    }),
+  ).rejects.toThrow("An old request would now be rejected");
+  expect(attempts).toBe(1);
+  expect(await restarted.create(f.input)).toMatchObject({
     phase: "completed",
     agent,
   });
@@ -840,6 +856,9 @@ test.each(["pending", "completed"])(
       hasPrompt: false,
       exists: async () => true,
       readAgent: async () => agent,
+      validateAgentCreation: () => {
+        throw new Error("An old request would now be rejected");
+      },
       createAgent: async () => {
         throw new Error("Must not create again");
       },

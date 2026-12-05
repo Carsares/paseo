@@ -33,8 +33,7 @@ import { normalizeClientMessageId, resolveClientMessageId } from "../../client-m
 import { resolveRequiredProviderModel, type ResolvedProviderModel } from "../mcp-shared.js";
 import {
   AGENT_WORKSPACE_CREATION_ERROR,
-  inheritAgentBackground,
-  inheritWorkspaceBackground,
+  resolveAgentCreationBackground,
   resolveCreateAgentIntent,
 } from "./intent.js";
 import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
@@ -146,7 +145,6 @@ export interface CreateAgentFromMcpInput {
   commitPolicy?: LeadCommitPolicy;
   resident?: { profileId?: string; role?: string };
   internal?: boolean;
-  /** Omitted with a caller, the caller agent's own background applies. */
   background?: boolean;
   detached?: boolean;
   owner?: AgentOwner;
@@ -430,7 +428,7 @@ async function createMcpResident(
   input: CreateAgentFromMcpInput,
   resolved: ResolvedCreateAgent,
 ): Promise<ManagedAgent> {
-  if (!input.callerAgentId || input.detached || resolved.createOptions.background) {
+  if (!input.callerAgentId || input.detached) {
     throw new Error("Resident specialists must be visible subagents in the caller's workspace.");
   }
   const { agentManager, agentStorage, logger } = dependencies;
@@ -519,6 +517,17 @@ async function resolveSessionCreateAgent(
   input: CreateAgentFromSessionInput,
   options?: Pick<CreateAgentOptions, "inheritParentWorkspace">,
 ): Promise<ResolvedCreateAgent> {
+  const labels: Record<string, string> = {
+    ...input.labels,
+    ...(input.callerAgentId ? { [PARENT_AGENT_ID_LABEL]: input.callerAgentId } : {}),
+  };
+  const parent = getParentAddressFromLabels(labels, dependencies.serverId ?? "");
+  const background = resolveAgentCreationBackground(input.background, parent !== null);
+  const isRemoteChild =
+    parent && dependencies.serverId && parent.serverId !== dependencies.serverId;
+  if (!input.callerAgentId && !isRemoteChild) {
+    delete labels[PARENT_REPORTING_LABEL];
+  }
   const trimmedPrompt = input.initialPrompt?.trim();
   const builtSessionConfig = foldFeatureValues(input.config);
   const resolvedCreateConfig = await dependencies.providerSnapshotManager.resolveCreateConfig({
@@ -546,17 +555,6 @@ async function resolveSessionCreateAgent(
         }
       : undefined;
   const workspaceId = input.workspaceId;
-  const labels: Record<string, string> = {
-    ...input.labels,
-    ...(input.callerAgentId ? { [PARENT_AGENT_ID_LABEL]: input.callerAgentId } : {}),
-  };
-  const parent = getParentAddressFromLabels(labels, dependencies.serverId ?? "");
-  const isRemoteChild =
-    parent && dependencies.serverId && parent.serverId !== dependencies.serverId;
-  if (!input.callerAgentId && !isRemoteChild) {
-    delete labels[PARENT_REPORTING_LABEL];
-  }
-
   return {
     config: sessionConfig,
     createOptions: {
@@ -571,7 +569,7 @@ async function resolveSessionCreateAgent(
       ...(sessionConfig.internal ? { persistSession: false } : {}),
       workspaceId: requireResolvedWorkspaceId(workspaceId),
       ...(options?.inheritParentWorkspace ? { inheritParentWorkspace: true } : {}),
-      background: input.background,
+      background,
     },
     prompt: hasPromptContent ? prompt : undefined,
     source: input.source,
@@ -593,6 +591,10 @@ async function resolveMcpCreateAgent(
   const parentAgent = input.callerAgentId
     ? requireParentAgent(dependencies.agentManager, input.callerAgentId)
     : null;
+  const background = resolveAgentCreationBackground(
+    input.background,
+    parentAgent !== null || hasMcpRemoteParent(input, dependencies.serverId),
+  );
   assertMcpCallerPlacement(input, parentAgent, dependencies.workspaceRegistry);
   resolveLeadPlaybookInput({
     playbook: input.playbook,
@@ -604,7 +606,7 @@ async function resolveMcpCreateAgent(
   });
   const cwd = resolveMcpInitialCwd(input, parentAgent);
   const workspaceIntent = {
-    background: inheritWorkspaceBackground(input.background, parentAgent),
+    background: input.background,
     callerWorkspaceId: parentAgent?.workspaceId,
   };
   const { resolvedCwd, createdWorkspaceId, createdWorktree } = await resolveMcpCwd({
@@ -649,7 +651,7 @@ async function resolveMcpCreateAgent(
       inheritParentWorkspace:
         Boolean(intent.parentAgentId) && !createdWorkspaceId && input.workspaceId === undefined,
       owner: input.owner,
-      background: inheritAgentBackground(input.background, parentAgent),
+      background,
       env: input.env,
       ...(input.requireTaskPromptConfirmation && { requireTaskPromptConfirmation: true }),
     },
@@ -663,6 +665,12 @@ async function resolveMcpCreateAgent(
     createdWorktree,
     promptFailure: input.promptFailure ?? "log",
   };
+}
+
+function hasMcpRemoteParent(input: CreateAgentFromMcpInput, serverId?: string): boolean {
+  if (!serverId || input.detached) return false;
+  const parent = getParentAddressFromLabels(input.labels, serverId);
+  return parent !== null && parent.serverId !== serverId;
 }
 
 function resolveMcpInitialCwd(

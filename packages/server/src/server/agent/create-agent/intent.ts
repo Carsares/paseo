@@ -19,12 +19,16 @@ export interface BackgroundCaller {
   background?: boolean;
 }
 
-/** Omitted, an agent inherits its caller agent's own background; without a caller it is visible. */
-export function inheritAgentBackground(
+export function resolveAgentCreationBackground(
   requested: boolean | undefined,
-  caller: BackgroundCaller | null | undefined,
+  hasParent: boolean,
 ): boolean {
-  return requested ?? caller?.background === true;
+  if (requested === true && hasParent) {
+    throw new Error(
+      "Subagents cannot be created in the background. Remove background or set it to false and retry.",
+    );
+  }
+  return requested ?? false;
 }
 
 /**

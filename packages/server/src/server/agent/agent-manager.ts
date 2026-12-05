@@ -124,7 +124,10 @@ import {
   QueuedAgentMessageWithdrawnError,
   withWorkspaceTopicPrompt,
 } from "./agent-prompt.js";
-import { AGENT_WORKSPACE_CREATION_ERROR } from "./create-agent/intent.js";
+import {
+  AGENT_WORKSPACE_CREATION_ERROR,
+  resolveAgentCreationBackground,
+} from "./create-agent/intent.js";
 
 import {
   AgentTurnStartCanceledError,
@@ -3674,6 +3677,10 @@ export class AgentManager {
     agentId: string | undefined,
     options: CreateAgentOptions,
   ): Promise<ManagedAgent> {
+    resolveAgentCreationBackground(
+      options.background,
+      getParentAgentIdFromLabels(options.labels) !== null,
+    );
     const resolvedAgentId = validateAgentId(agentId ?? this.idFactory(), "createAgent");
     const createInLifecycleLane = (
       resolvedOptions: CreateAgentOptions = options,
@@ -6758,7 +6765,6 @@ export class AgentManager {
       await this.requireResidentParent(parentAgentId, defaultForMain);
       await this.registerNewResident(id, storedConfig, labels, {
         workspaceId: parent.workspaceId,
-        background: parent.background,
         requireTaskPromptConfirmation,
       });
       return { agentId: id, created: true };
@@ -6769,10 +6775,7 @@ export class AgentManager {
     id: string,
     config: AgentSessionConfig,
     labels: Record<string, string>,
-    options: Pick<
-      CreateAgentOptions,
-      "workspaceId" | "background" | "requireTaskPromptConfirmation"
-    >,
+    options: Pick<CreateAgentOptions, "workspaceId" | "requireTaskPromptConfirmation">,
   ): Promise<void> {
     const title = config.title?.trim() || getResidentRoleFromLabels(labels);
     if (options.requireTaskPromptConfirmation && !this.canConfirmTaskPrompt(config.provider)) {
@@ -6797,7 +6800,6 @@ export class AgentManager {
       lastStatus: "closed",
       lastModeId: config.modeId ?? null,
       config: buildSerializableConfig(config),
-      ...(options.background ? { background: true } : {}),
     };
     await this.requireRegistry().upsert(record);
     this.dispatchStoredAgentState(record);

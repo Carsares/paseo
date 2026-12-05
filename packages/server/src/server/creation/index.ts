@@ -1,6 +1,6 @@
 import type { Logger } from "pino";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import {
@@ -46,6 +46,7 @@ interface CreationRequest extends CreationRecovery {
   hasPrompt: boolean;
   promptMessageId?: string;
   promptReceiptFingerprint?: string;
+  validateAgentCreation?: () => void | Promise<void>;
   exists: (kind: "workspace" | "agent", id: string) => Promise<boolean>;
   provision?: (
     workspaceId: string,
@@ -101,7 +102,6 @@ export class CreationService {
     const identity = identityFor(input.kind, input.key);
     const pending = this.active.get(identity);
     const admitted = this.admit(async () => {
-      await mkdir(this.directory, { recursive: true });
       const fingerprint = digest(input.request);
       const activeOnRead = this.active.get(identity);
       let record = await this.read(identity);
@@ -124,6 +124,7 @@ export class CreationService {
           };
         }
       }
+      if (input.hasAgent && !record?.snapshot.agent) await input.validateAgentCreation?.();
       if (!record) {
         // A retry only authorizes the named refusal, never a new creation.
         if (input.retryPromptRevision !== undefined) {

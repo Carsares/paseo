@@ -1321,7 +1321,7 @@ describe("Suite E: Workspace Tools", () => {
     }
   }, 30_000);
 
-  test("a background agent's children and workspaces are background unless it overrides", async () => {
+  test("a background agent can only create foreground children in its workspace", async () => {
     const visibleAgentId = await createTopLevelAgent();
     const workspaceId = daemonHandle.daemon.agentManager.getAgent(visibleAgentId)?.workspaceId;
     const caller = await callToolStructured(topLevelClient, "create_agent", {
@@ -1339,25 +1339,29 @@ describe("Suite E: Workspace Tools", () => {
       `http://127.0.0.1:${daemonHandle.port}/mcp/agents?callerAgentId=${callerId}`,
     );
     try {
-      const inheritedChild = await callToolStructured(scoped, "create_agent", {
+      const childInput = {
         relationship: { kind: "subagent" },
         workspace: { kind: "current" },
-        title: "Inherited child",
+        title: "Foreground child",
         provider: "claude/claude-test-model",
         initialPrompt: "Say done.",
         notifyOnFinish: false,
-      });
-      expect(background(str(inheritedChild.agentId))).toBe(true);
-      const visibleChild = await callToolStructured(scoped, "create_agent", {
-        relationship: { kind: "subagent" },
-        workspace: { kind: "current" },
-        title: "Visible child",
-        provider: "claude/claude-test-model",
-        initialPrompt: "Say done.",
-        notifyOnFinish: false,
-        background: false,
-      });
-      expect(background(str(visibleChild.agentId))).toBe(false);
+      };
+      const beforeChildCreate = await readDirectoryCounts();
+      await expectToolError(
+        scoped,
+        "create_agent",
+        { ...childInput, background: true },
+        /Subagents cannot be created in the background/,
+      );
+      expect(await readDirectoryCounts()).toEqual(beforeChildCreate);
+      for (const options of [{}, { background: false }]) {
+        const child = await callToolStructured(scoped, "create_agent", {
+          ...childInput,
+          ...options,
+        });
+        expect(background(str(child.agentId))).toBe(false);
+      }
       const beforeWorkspaceCreate = await readDirectoryCounts();
       await expectToolError(
         scoped,
@@ -1373,12 +1377,12 @@ describe("Suite E: Workspace Tools", () => {
     }
   });
 
-  test("a background subagent stays out of default lists, notifies its parent and archives with it", async () => {
+  test("a foreground subagent appears in default lists, notifies its parent and archives with it", async () => {
     const callerPrompts: string[] = [];
     const daemon = await createTestPaseoDaemon({
       agentClients: createTestAgentClients({
         onStartTurn(prompt, config) {
-          if (config.title === "Background parent" && typeof prompt === "string")
+          if (config.title === "Foreground parent" && typeof prompt === "string")
             callerPrompts.push(prompt);
         },
       }),
@@ -1391,7 +1395,7 @@ describe("Suite E: Workspace Tools", () => {
       const caller = await client.createAgent({
         provider: "claude",
         cwd: daemon.paseoHome,
-        title: "Background parent",
+        title: "Foreground parent",
         modeId: "bypassPermissions",
       });
       mcp = await createMcpClient(
@@ -1401,19 +1405,17 @@ describe("Suite E: Workspace Tools", () => {
         relationship: { kind: "subagent" },
         workspace: { kind: "current" },
         provider: "codex/gpt-5.4",
-        title: "Background child",
+        title: "Foreground child",
         initialPrompt: "say done and stop",
         notifyOnFinish: true,
-        background: true,
         settings: { modeId: "full-access" },
       });
       const childId = str(created.agentId);
       expect((await client.fetchAgent(childId))?.agent).toMatchObject({
-        background: true,
         workspaceId: caller.workspaceId,
         labels: { [PARENT_AGENT_ID_LABEL]: caller.id },
       });
-      expect((await client.fetchAgents()).entries.map((entry) => entry.agent.id)).not.toContain(
+      expect((await client.fetchAgents()).entries.map((entry) => entry.agent.id)).toContain(
         childId,
       );
       expect(
@@ -1432,7 +1434,6 @@ describe("Suite E: Workspace Tools", () => {
         agentId: childId,
         event: "finished",
       });
-      expect((await client.fetchAgent(childId))?.agent.requiresAttention).toBe(false);
 
       await waitFor({
         timeoutMs: 10000,

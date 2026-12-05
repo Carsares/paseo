@@ -1795,6 +1795,155 @@ describe("create_agent MCP tool", () => {
     );
   });
 
+  it("keeps MCP subagents foreground and rejects background requests before delegation", async () => {
+    const workdir = await mkdtemp(join(tmpdir(), "mcp-subagent-visibility-"));
+    const storage = new AgentStorage(join(workdir, "agents"), logger);
+    const provider = new HeldTurnAgentClient("codex", false);
+    const agentManager = new AgentManager({
+      clients: { codex: provider },
+      registry: storage,
+      logger,
+    });
+    const taskLedger = new WorkspaceTaskLedgerStore(workdir);
+    const listTasks = vi.spyOn(taskLedger, "list");
+    const workspaceRegistry = testWorkspaceRegistry("wks_parent", workdir);
+    const getWorkspace = vi.spyOn(workspaceRegistry, "get");
+    const ensureWorkspace = vi.fn(async () => "unexpected-workspace");
+
+    try {
+      const parent = await agentManager.createAgent(
+        { provider: "codex", cwd: workdir },
+        undefined,
+        {
+          workspaceId: "wks_parent",
+          background: true,
+          labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+        },
+      );
+      const server = await createAgentMcpServer({
+        agentManager,
+        agentStorage: storage,
+        callerAgentId: parent.id,
+        verifiedCallerAgentId: parent.id,
+        providerSnapshotManager: createOpenCodeManager().manager,
+        workspaceRegistry,
+        ensureWorkspaceForCreate: ensureWorkspace,
+        taskLedger,
+        logger,
+      });
+      const client = await connectInMemoryMcpClient(server);
+      try {
+        const { tools } = await client.listTools();
+        const tool = tools.find(({ name }) => name === "create_agent");
+        expect(tool?.inputSchema.properties).toHaveProperty("initialPrompt");
+        expect(tool?.inputSchema.properties).not.toHaveProperty("background");
+        expect(tool?.description).not.toContain("background");
+
+        const input = {
+          title: "Reviewer",
+          provider: "codex/gpt-5.4",
+          initialPrompt: "Review the change",
+        };
+        const legacy = subagentCurrentWorkspace();
+        const sessionCount = provider.sessions.length;
+        for (const placement of [{}, legacy]) {
+          const result = await client.callTool({
+            name: "create_agent",
+            arguments: {
+              ...input,
+              ...placement,
+              background: true,
+              notifyOnFinish: true,
+              taskBinding: { taskId: "review", title: "Review the change" },
+            },
+          });
+          expect(result).toEqual({
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "Subagents cannot be created in the background. Remove background or set it to false and retry.",
+              },
+            ],
+          });
+        }
+        expect(getWorkspace).not.toHaveBeenCalled();
+        expect(listTasks).not.toHaveBeenCalled();
+        expect(ensureWorkspace).not.toHaveBeenCalled();
+        expect(agentManager.listAgents().map(({ id }) => id)).toEqual([parent.id]);
+        expect(provider.sessions).toHaveLength(sessionCount);
+        expect(serverSubscriptionRecords.get(server)?.size).toBe(0);
+
+        for (const fields of [{}, { background: false }, { ...legacy, background: false }]) {
+          const result = await client.callTool({
+            name: "create_agent",
+            arguments: { ...input, ...fields, notifyOnFinish: false },
+          });
+          expect(result.isError).toBeUndefined();
+          const { agentId } = z.object({ agentId: z.string() }).parse(result.structuredContent);
+          expect(agentManager.getAgent(agentId)?.background).toBe(false);
+          const stored = await storage.get(agentId);
+          expect(stored).toMatchObject({
+            workspaceId: "wks_parent",
+            labels: { [PARENT_AGENT_ID_LABEL]: parent.id },
+          });
+          expect(stored?.background).toBeUndefined();
+        }
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    } finally {
+      await removeAgentStateDir(agentManager, storage, workdir);
+    }
+  });
+
+  it("advertises and creates background agents through top-level MCP", async () => {
+    const workdir = await mkdtemp(join(tmpdir(), "mcp-root-visibility-"));
+    const storage = new AgentStorage(join(workdir, "agents"), logger);
+    const agentManager = new AgentManager({
+      clients: { codex: new HeldTurnAgentClient("codex", false) },
+      registry: storage,
+      logger,
+    });
+    try {
+      const server = await createAgentMcpServer({
+        agentManager,
+        agentStorage: storage,
+        providerSnapshotManager: createOpenCodeManager().manager,
+        workspaceRegistry: testWorkspaceRegistry("wks_root", workdir),
+        logger,
+      });
+      const client = await connectInMemoryMcpClient(server);
+      try {
+        const { tools } = await client.listTools();
+        expect(
+          tools.find(({ name }) => name === "create_agent")?.inputSchema.properties,
+        ).toHaveProperty("background");
+        const result = await client.callTool({
+          name: "create_agent",
+          arguments: {
+            title: "Classifier",
+            provider: "codex/gpt-5.4",
+            initialPrompt: "Classify this",
+            workspaceId: "wks_root",
+            background: true,
+          },
+        });
+        expect(result.isError).toBeUndefined();
+        const { agentId } = z.object({ agentId: z.string() }).parse(result.structuredContent);
+        const created = await storage.get(agentId);
+        expect(created).toMatchObject({ background: true, workspaceId: "wks_root" });
+        expect(created?.labels).not.toHaveProperty(PARENT_AGENT_ID_LABEL);
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    } finally {
+      await removeAgentStateDir(agentManager, storage, workdir);
+    }
+  });
+
   it("rejects creation with a foreign parent before provisioning or routing", async () => {
     const { agentManager, agentStorage, spies } = createTestDeps();
     const ensureWorkspace = vi.fn(async () => "unwanted-workspace");

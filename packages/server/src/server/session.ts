@@ -232,7 +232,7 @@ import {
 } from "./agent/create-agent/create.js";
 import {
   AGENT_WORKSPACE_CREATION_ERROR,
-  inheritAgentBackground,
+  resolveAgentCreationBackground,
   resolveCreateAgentIntent,
   type CreateAgentIntent,
   type CreateAgentCaller,
@@ -7972,7 +7972,7 @@ export class Session {
     } else if (workspaceRole === "main") {
       this.assertExplicitMainCreationAllowed(request, !request.workspaceId || !!request.worktree);
     }
-    await this.preflightAgentWorkspace(request);
+    const callerAgent = await this.preflightAgentWorkspace(request);
     const topic =
       workspaceRole === "main" && request.workspaceId && !request.worktree
         ? (await this.workspaceRegistry.get(request.workspaceId))?.topic
@@ -7999,6 +7999,9 @@ export class Session {
         ...this.creationRecovery,
         retryPromptRevision,
         retryTopicPrompt: this.topicPromptRetry(idempotencyKey, topic ? request : undefined),
+        validateAgentCreation: () => {
+          resolveAgentCreationBackground(request.background, callerAgent !== null);
+        },
         exists: this.creationResourceExists,
         readAgent: async (id) => {
           const record = await this.agentStorage.get(id);
@@ -8124,6 +8127,9 @@ export class Session {
           ...this.creationRecovery,
           retryPromptRevision,
           retryTopicPrompt: this.topicPromptRetry(idempotencyKey, topicAgent),
+          validateAgentCreation: () => {
+            resolveAgentCreationBackground(agentInput?.background, mainAgentInput !== undefined);
+          },
           provision: async (id) => {
             const descriptor = await this.createRequestedWorkspace(
               {
@@ -8233,7 +8239,8 @@ export class Session {
       let agent: AgentSnapshotPayload;
       if (msg.idempotencyKey !== undefined) {
         if (msg.initialPrompt !== undefined) {
-          await this.preflightAgentWorkspace(msg);
+          const callerAgent = await this.preflightAgentWorkspace(msg);
+          resolveAgentCreationBackground(msg.background, callerAgent !== null);
           throw new Error("Idempotent creation requires sending the initial prompt separately");
         }
         const creation = await this.createRequestedAgent({ ...msg, type: "agent.create.request" });
@@ -8302,6 +8309,7 @@ export class Session {
     const sideChat = msg.sideChatFromAgentId !== undefined;
     if (sideChat) await this.preflightSideChat(msg, options?.workspaceRole);
     const callerAgent = await this.preflightAgentWorkspace(msg);
+    resolveAgentCreationBackground(msg.background, callerAgent !== null);
     const forkedTimelineRows = await this.readForkedTimeline(msg.forkFrom, sideChat);
     const prepared = { callerAgent, forkedTimelineRows };
     if (!sideChat || !hasInitialCreationPrompt(msg)) {
@@ -8525,7 +8533,7 @@ export class Session {
 
   private async resolveSessionCreateAgentIntent(input: {
     request: CreateAgentRequestMessage;
-    callerAgent: (CreateAgentCaller & { background?: boolean }) | null;
+    callerAgent: CreateAgentCaller | null;
     createdWorktree: CreatePaseoWorktreeWorkflowResult | null;
     workspacePromptTitle: string | null;
   }): Promise<ResolvedSessionCreateAgentIntent> {
@@ -8587,7 +8595,7 @@ export class Session {
     return {
       config,
       intent,
-      background: inheritAgentBackground(request.background, callerAgent),
+      background: request.background ?? false,
       createdDirectoryWorkspace: !createdWorktree && !request.workspaceId && !callerAgent,
     };
   }
@@ -11423,9 +11431,7 @@ export class Session {
     }
   }
 
-  private async resolveCreationCaller(
-    callerAgentId?: string,
-  ): Promise<(CreateAgentCaller & { background?: boolean }) | null> {
+  private async resolveCreationCaller(callerAgentId?: string): Promise<CreateAgentCaller | null> {
     if (callerAgentId === undefined) return null;
     const stored = await this.agentStorage.get(callerAgentId);
     const caller = this.agentManager.getAgent(callerAgentId) ?? stored;
@@ -11434,7 +11440,6 @@ export class Session {
       id: caller.id,
       cwd: caller.cwd,
       workspaceId: caller.workspaceId,
-      background: caller.background,
     };
   }
 
@@ -11546,6 +11551,7 @@ export class Session {
     if (request.callerAgentId === undefined && request.initialPromptOrigin !== "agent") {
       return null;
     }
+    const caller = await this.resolveCreationCaller(request.callerAgentId);
     if (
       request.worktree !== undefined ||
       request.worktreeName !== undefined ||
@@ -11554,7 +11560,6 @@ export class Session {
       throw new Error(AGENT_WORKSPACE_CREATION_ERROR);
     }
 
-    const caller = await this.resolveCreationCaller(request.callerAgentId);
     const workspaceId = caller?.workspaceId;
     if (
       !workspaceId ||

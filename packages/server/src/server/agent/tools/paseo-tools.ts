@@ -138,6 +138,7 @@ import {
 import {
   AGENT_WORKSPACE_CREATION_ERROR,
   inheritWorkspaceBackground,
+  resolveAgentCreationBackground,
 } from "../create-agent/intent.js";
 import type { VoiceCallerContext, VoiceSpeakHandler } from "../../voice-types.js";
 import type { FirstAgentContext } from "../../messages.js";
@@ -3174,6 +3175,7 @@ function createToolCatalog(
     name: string,
     destination: string,
     input: LegacyPlacement & {
+      background?: unknown;
       labels?: Record<string, string>;
       profileId?: string;
       resident?: boolean;
@@ -3185,6 +3187,14 @@ function createToolCatalog(
     }
     if (name !== "create_agent") return;
     if (scope === "agent") {
+      if (callerAgentId && input.background === true) {
+        try {
+          resolveAgentCreationBackground(input.background, true);
+        } catch (error) {
+          if (!(error instanceof Error)) throw error;
+          throw new PaseoToolInputError(error.message);
+        }
+      }
       if (destination !== (options.serverId ?? "self")) {
         throw new PaseoToolInputError(AGENT_WORKSPACE_CREATION_ERROR);
       }
@@ -4142,13 +4152,8 @@ function createToolCatalog(
       .trim()
       .min(1, "initialPrompt is required")
       .describe("Required first task to run immediately after creation."),
-    background: z
-      .boolean()
-      .optional()
-      .describe(
-        "True creates a background agent: hidden from tabs, default lists, your subagent track and notifications. You still get its finish notification and can address it by id. Omit to inherit your own value (false without a caller); use it for helpers the user does not need to watch.",
-      ),
   };
+  const backgroundCreateAgentField = z.boolean().optional();
   const legacyCreateAgentPlacementFields = {
     relationship: AgentRelationshipInputSchema.describe(
       "Whether the created agent is a subagent under you or a detached root agent.",
@@ -4193,6 +4198,9 @@ function createToolCatalog(
   };
   const canonicalTopLevelInputSchema = {
     ...canonicalCreateAgentFields,
+    background: backgroundCreateAgentField.describe(
+      "Set true for a root agent hidden from tabs and default lists. You can still address it by id. Defaults to false.",
+    ),
     notifyOnFinish: z
       .boolean()
       .optional()
@@ -4204,6 +4212,7 @@ function createToolCatalog(
   const legacyAgentToAgentInputSchema = {
     ...commonCreateAgentFields,
     ...legacyCreateAgentPlacementFields,
+    background: backgroundCreateAgentField,
     parentReporting: agentToAgentInputSchema.parentReporting,
     notifyOnFinish: agentToAgentInputSchema.notifyOnFinish,
     playbook: agentToAgentInputSchema.playbook,
@@ -4211,6 +4220,7 @@ function createToolCatalog(
   };
   const legacyTopLevelCreateAgentInputSchema = {
     ...commonCreateAgentFields,
+    background: canonicalTopLevelInputSchema.background,
     relationship: legacyCreateAgentPlacementFields.relationship.optional(),
     workspace: legacyCreateAgentPlacementFields.workspace.optional(),
     notifyOnFinish: canonicalTopLevelInputSchema.notifyOnFinish,
@@ -4231,7 +4241,9 @@ function createToolCatalog(
   const createAgentInputSchema = z
     .object(scope === "agent" ? agentToAgentInputSchema : canonicalTopLevelInputSchema)
     .passthrough();
-  const agentToAgentCreateAgentArgsSchema = z.object(agentToAgentInputSchema).strict();
+  const agentToAgentCreateAgentArgsSchema = z
+    .object({ ...agentToAgentInputSchema, background: backgroundCreateAgentField })
+    .strict();
   const legacyAgentToAgentCreateAgentArgsSchema = z.object(legacyAgentToAgentInputSchema).strict();
   const canonicalTopLevelCreateAgentArgsSchema = z.object(canonicalTopLevelInputSchema).strict();
   const legacyTopLevelCreateAgentArgsSchema = z

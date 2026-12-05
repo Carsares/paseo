@@ -2093,60 +2093,74 @@ test(
   },
 );
 
-test("local MCP and SDK children inherit a background parent", { timeout: 30000 }, async () => {
-  const a = await daemon();
-  const b = await daemon();
-  const { paseo } = await api(a);
-  const bApi = await api(b);
-  const workspace = await paseo.workspaces.create({
-    source: { kind: "directory", path: a.staticDir },
-  });
-  const parent = await workspace.agents.create({
-    config: { provider: "claude/claude-test" },
-    title: "Background parent",
-    background: true,
-  });
-  const mcp = new Client({ name: "background-delegation", version: "1" });
-  cleanup.push(() => mcp.close());
-  await mcp.connect(
-    new StreamableHTTPClientTransport(
-      new URL(`http://127.0.0.1:${a.port}/mcp/agents?callerAgentId=${parent.id}`),
-    ),
-  );
-  for (const background of [undefined, false]) {
-    const response = await mcp.callTool({
-      name: "create_agent",
-      arguments: {
-        title: "Local helper",
-        provider: "claude/claude-test",
-        initialPrompt: "Summarize",
-        background,
-      },
+test(
+  "local MCP and SDK children do not inherit a parent's background flag",
+  { timeout: 30000 },
+  async () => {
+    const a = await daemon();
+    const b = await daemon();
+    const { paseo } = await api(a);
+    const bApi = await api(b);
+    const workspace = await paseo.workspaces.create({
+      source: { kind: "directory", path: a.staticDir },
     });
-    expect(response.isError, JSON.stringify(response)).not.toBe(true);
-    const { agentId } = z.object({ agentId: z.string() }).parse(response.structuredContent);
-    expect((await paseo.agents.ref(agentId).refresh())?.agent.background).toBe(
-      background === false ? undefined : true,
+    const parent = await workspace.agents.create({
+      config: { provider: "claude/claude-test" },
+      title: "Background parent",
+      background: true,
+    });
+    const mcp = new Client({ name: "background-delegation", version: "1" });
+    cleanup.push(() => mcp.close());
+    await mcp.connect(
+      new StreamableHTTPClientTransport(
+        new URL(`http://127.0.0.1:${a.port}/mcp/agents?callerAgentId=${parent.id}`),
+      ),
     );
-  }
+    for (const background of [undefined, false]) {
+      const response = await mcp.callTool({
+        name: "create_agent",
+        arguments: {
+          title: "Local helper",
+          provider: "claude/claude-test",
+          initialPrompt: "Summarize",
+          background,
+        },
+      });
+      expect(response.isError, JSON.stringify(response)).not.toBe(true);
+      const { agentId } = z.object({ agentId: z.string() }).parse(response.structuredContent);
+      expect((await paseo.agents.ref(agentId).refresh())?.agent.background).toBeUndefined();
+    }
 
-  const hidden = await bApi.paseo.workspaces.create({
-    source: { kind: "directory", path: b.staticDir },
-    background: true,
-  });
-  const workspaces = await bApi.client.fetchWorkspaces({ includeBackground: true });
-  expect(workspaces.entries.find((entry) => entry.id === hidden.id)).toMatchObject({
-    background: true,
-  });
-  const config = { provider: "claude/claude-test" };
-  const sdkParent = await hidden.agents.create({ config, background: true });
-  const sdkChild = await hidden.agents.create({
-    config,
-    title: "SDK helper",
-    parent: sdkParent,
-  });
-  expect(sdkChild.current()).toMatchObject({ background: true });
-});
+    const hidden = await bApi.paseo.workspaces.create({
+      source: { kind: "directory", path: b.staticDir },
+      background: true,
+    });
+    const workspaces = await bApi.client.fetchWorkspaces({ includeBackground: true });
+    expect(workspaces.entries.find((entry) => entry.id === hidden.id)).toMatchObject({
+      background: true,
+    });
+    const config = { provider: "claude/claude-test" };
+    const sdkParent = await hidden.agents.create({ config, background: true });
+    const sdkChildOptions = {
+      config,
+      title: "SDK helper",
+      parent: sdkParent,
+    };
+    await expect(hidden.agents.create({ ...sdkChildOptions, background: true })).rejects.toThrow(
+      "Subagents cannot be created in the background",
+    );
+    const sdkChild = await hidden.agents.create(sdkChildOptions);
+    expect(sdkChild.current()?.background).toBeUndefined();
+    expect((await bApi.client.fetchAgents()).entries.map((entry) => entry.agent.id)).not.toContain(
+      sdkChild.id,
+    );
+    expect(
+      (await bApi.client.fetchAgents({ filter: { includeBackground: true } })).entries.map(
+        (entry) => entry.agent.id,
+      ),
+    ).toContain(sdkChild.id);
+  },
+);
 
 test(
   "remote agent reports, local CLI sends and automatic completion reach the same recipient",

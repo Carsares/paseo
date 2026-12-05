@@ -2389,6 +2389,36 @@ test("resident creation checks the parent workspace before reuse or persistence"
   ).resolves.toEqual({ agentId: existing.agentId, created: false });
 });
 
+test("default residents of a background Main Control agent are foreground", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "paseo-background-main-resident-"));
+  const storage = new AgentStorage(join(cwd, "agents"), logger);
+  const manager = new AgentManager({
+    clients: { codex: new TestAgentClient() },
+    logger,
+    registry: storage,
+  });
+  onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
+  const parent = await manager.createSilentWorkspaceMainAgent({
+    config: { provider: "codex", cwd },
+    workspaceId: "workspace",
+    background: true,
+  });
+  const request = { parentAgentId: parent.id, provider: "codex", role: "Review" };
+  await expect(manager.createSilentResidentSubagent(request)).rejects.toThrow(
+    "Parent agent is not public.",
+  );
+  const { agentId } = await manager.createSilentResidentSubagent({
+    ...request,
+    defaultForMain: true,
+  });
+  const child = await storage.get(agentId);
+  expect(child).toMatchObject({
+    workspaceId: parent.workspaceId,
+    labels: { [PARENT_AGENT_ID_LABEL]: parent.id },
+  });
+  expect(child?.background).toBeUndefined();
+});
+
 test("resident specialist roster is retried, sorted, and resent after reset", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "paseo-resident-roster-"));
   const storage = new AgentStorage(join(cwd, "agents"), logger);

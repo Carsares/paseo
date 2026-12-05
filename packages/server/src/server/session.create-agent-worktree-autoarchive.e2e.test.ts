@@ -478,7 +478,11 @@ test("background workspaces keep durable agents addressable through restart and 
     ),
   ).toContain(hidden.id);
   const child = await ctx.client.createAgent({ config, callerAgentId: hidden.id });
-  expect(child).toMatchObject({ workspaceId: hidden.workspaceId, background: true });
+  expect(child.workspaceId).toBe(hidden.workspaceId);
+  expect(child.background).toBeUndefined();
+  expect((await ctx.client.fetchAgents()).entries.map((entry) => entry.agent.id)).not.toContain(
+    child.id,
+  );
   const worktrees = () => execFileSync("git", ["worktree", "list", "--porcelain"], { cwd });
   const beforeWorktrees = worktrees();
   for (const background of [undefined, false]) {

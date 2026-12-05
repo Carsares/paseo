@@ -233,17 +233,16 @@ and the agents in background workspaces are ordinary durable agents: provider hi
 hooks, parentage, finish notifications to a caller, archive, and restart recovery keep their
 normal behavior. Both flags are fixed at creation.
 
-- **Agent.** `create_agent_request.background` marks the agent. Use it for helpers the user does
-  not watch, such as a plugin's classifier in the user's open workspace. A background agent never
-  raises attention, adds nothing to its workspace's status bucket or Last prompt time, and stays
-  out of tabs, the parent's subagent track and agent lists in the app. A tab opened by id still
-  works.
+- **Root agent.** Use `background: true` for standalone helpers such as a plugin's classifier
+  in the user's open workspace. A background agent stays out of tabs and default agent lists,
+  adds nothing to workspace status or Last prompt time, and never raises attention. A tab opened
+  by id still works.
+- **Subagent.** New subagents always have `agent.background: false`. Omit `background` or set it
+  to `false`. If a request sets it to `true`, correct the value and retry. Workspace visibility
+  still applies, and existing background subagents stay out of the parent's subagent track.
 - **Workspace.** `workspace.background` hides the workspace from the sidebar unless **Show
-  background** is on.
-- **Inheritance.** When `background` is omitted, an agent created by a caller agent takes the
-  caller's own `background`. A human request
-  that creates its workspace applies `background` to both the agent and the workspace. Explicit
-  true or false always wins.
+  background** is on. A human request that creates a root agent together with its workspace
+  applies `background` to both.
 
 `AgentDirectory` (`packages/server/src/server/agent/directory.ts`) owns visibility for lists.
 Default workspace and agent lists, including History requests, exclude background work;
@@ -259,7 +258,7 @@ Sequenced directories keep complete canonical collections. A filtered read must 
 those collections with its subset. Inclusive and default observations have distinct cursor
 scopes, so changing scope requires a fresh snapshot rather than reusing an incomplete cache.
 Clients gate background workspaces and inclusive discovery on `features.backgroundWorkspaces`.
-They gate a background agent placed in an existing workspace or under a caller on
+They gate a background root agent placed in an existing workspace on
 `features.backgroundAgents`.
 
 ### Private daemon helpers

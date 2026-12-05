@@ -39,6 +39,7 @@ test("creates a silent Main Session and scopes summary and history to the new wo
     appVersion: "0.16.0",
     clientId: "creation-main-session",
   });
+  const peer = await connectCreationPeer(daemon.port);
   try {
     await client.connect();
     const source = { kind: "directory", path: directory } as const;
@@ -66,6 +67,21 @@ test("creates a silent Main Session and scopes summary and history to the new wo
       mainAgent: { config: { provider: "claude", cwd: directory } },
       agent: { config: { provider: "codex", cwd: directory }, initialPrompt: "Write a test" },
     };
+    const blocked = await peer.request({
+      ...input,
+      type: "workspace.create.request",
+      requestId: "background-child",
+      agent: { ...input.agent, background: true },
+    });
+    expect(blocked).toMatchObject({
+      type: "workspace.create.response",
+      payload: {
+        workspace: null,
+        error:
+          "Subagents cannot be created in the background. Remove background or set it to false and retry.",
+      },
+    });
+    expect(opened).toEqual(["codex"]);
     const created = await client.createWorkspace(input);
     expect(created.error).toBeNull();
     if (!created.workspace || !created.agent || !created.mainAgent) {
@@ -78,6 +94,7 @@ test("creates a silent Main Session and scopes summary and history to the new wo
       labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
     });
     expect(agent.labels).toMatchObject({ [PARENT_AGENT_ID_LABEL]: mainAgent.id });
+    expect(agent.background).toBeUndefined();
     expect(created.creation?.mainAgent?.id).toBe(mainAgent.id);
     const duplicate = await client.createWorkspace(input);
     expect(duplicate.mainAgent?.id).toBe(mainAgent.id);
@@ -100,6 +117,7 @@ test("creates a silent Main Session and scopes summary and history to the new wo
     expect(daemon.daemon.agentManager.getAgent(mainAgent.id)).toBeNull();
     expect(opened).toEqual(["codex", "codex"]);
   } finally {
+    peer.close();
     await client.close();
     await daemon.close();
     await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
@@ -1047,6 +1065,95 @@ test.each(["create_agent_request", "agent.create.request"] as const)(
   },
   60000,
 );
+
+test.each([
+  { type: "agent.create.request", idempotencyKey: "modern" },
+  { type: "create_agent_request", idempotencyKey: "legacy" },
+  { type: "create_agent_request", idempotencyKey: undefined },
+] as const)(
+  "rejects a background subagent before creating it ($type, key=$idempotencyKey)",
+  async ({ type, idempotencyKey }) => {
+    const directory = await mkdtemp(join(tmpdir(), "creation-background-subagent-"));
+    const daemon = await createCreationDaemon();
+    const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+    const peer = await connectCreationPeer(daemon.port);
+    try {
+      await client.connect();
+      const config = { provider: "codex", cwd: directory };
+      const parent = await client.createAgent({ config });
+      const input = {
+        type,
+        idempotencyKey,
+        config,
+        workspaceId: parent.workspaceId,
+        callerAgentId: parent.id,
+        initialPromptOrigin: "user" as const,
+      };
+      const before = await daemon.daemon.agentManager.listAgents();
+      const rejected = await peer.request({ ...input, requestId: "background", background: true });
+      expect(rejected).toMatchObject({
+        payload: {
+          error:
+            "Subagents cannot be created in the background. Remove background or set it to false and retry.",
+        },
+      });
+      expect(daemon.daemon.agentManager.listAgents()).toEqual(before);
+      const created = await peer.request({ ...input, requestId: "foreground", background: false });
+      if (
+        created.type !== "agent.create.response" &&
+        !(created.type === "status" && created.payload.status === "agent_created")
+      ) {
+        throw new Error(`Unexpected creation response ${JSON.stringify(created)}`);
+      }
+      expect(created.payload.agent).toMatchObject({
+        workspaceId: parent.workspaceId,
+        labels: { [PARENT_AGENT_ID_LABEL]: parent.id },
+      });
+      expect(created.payload.agent?.background).toBeUndefined();
+    } finally {
+      peer.close();
+      await client.close();
+      await daemon.close();
+      await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    }
+  },
+  60_000,
+);
+
+test("keyed child creation rechecks the caller before replaying a completed receipt", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "creation-replay-caller-"));
+  const daemon = await createCreationDaemon();
+  const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  const peer = await connectCreationPeer(daemon.port);
+  try {
+    await client.connect();
+    const config = { provider: "codex", cwd: directory };
+    const parent = await client.createAgent({ config });
+    const input = {
+      type: "agent.create.request" as const,
+      config,
+      workspaceId: parent.workspaceId,
+      callerAgentId: parent.id,
+      idempotencyKey: "child",
+    };
+    expect(await peer.request({ ...input, requestId: "create" })).toMatchObject({
+      type: "agent.create.response",
+      payload: { error: null, creation: { phase: "completed" } },
+    });
+
+    await client.archiveAgent(parent.id);
+
+    expect(await peer.request({ ...input, requestId: "replay" })).toMatchObject({
+      type: "agent.create.response",
+      payload: { agent: null, error: `Caller agent ${parent.id} not found` },
+    });
+  } finally {
+    peer.close();
+    await client.close();
+    await daemon.close();
+    await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  }
+}, 60_000);
 
 test("legacy keyed creation preserves checkout error codes", async () => {
   const directory = await mkdtemp(join(tmpdir(), "creation-checkout-error-"));
