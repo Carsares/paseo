@@ -3443,6 +3443,7 @@ export const WorkspaceTopicReplyRequestSchema = z.object({
   rootMessageId: z.string().min(1).optional(),
   clientMessageId: z.string().min(1),
   retryOfEntryId: z.string().min(1).optional(),
+  reportReplyId: z.string().min(1).optional(),
   text: z.string().min(1),
   attachments: z.array(AgentAttachmentSchema).optional(),
   routeMode: TopicReplyRouteModeSchema.optional(),
@@ -3594,6 +3595,27 @@ export const TopicReadEntrySchema = z.object({
 });
 export type TopicReadEntry = z.infer<typeof TopicReadEntrySchema>;
 
+export const WorkspaceTopicReadOutputSchema = z.object({
+  entryId: z.string().min(1),
+  kind: AgentReportKindSchema,
+  preview: z.string(),
+  timestampMs: z.number(),
+  topicKey: z.string().optional(),
+  messageId: z.string().optional(),
+  turnId: z.string().optional(),
+  seq: z.number().int().optional(),
+  threadEntryId: z.string().optional(),
+  resolved: z.boolean().optional(),
+});
+export type WorkspaceTopicReadOutput = z.infer<typeof WorkspaceTopicReadOutputSchema>;
+
+export const WorkspaceTopicReadSummarySchema = z.object({
+  epoch: z.string().nullable(),
+  entries: z.array(WorkspaceTopicReadOutputSchema),
+  unreadEntryIds: z.array(z.string()),
+});
+export type WorkspaceTopicReadSummary = z.infer<typeof WorkspaceTopicReadSummarySchema>;
+
 export const WorkspaceTopicReadSnapshotSchema = z.object({
   workspaceId: z.string().min(1),
   mainAgentId: z.string().min(1),
@@ -3604,6 +3626,7 @@ export const WorkspaceTopicReadSnapshotSchema = z.object({
   watermarkTimelineTimestampMs: z.number().optional(),
   topics: z.array(TopicReadEntrySchema),
   revision: z.number().int().nonnegative(),
+  summary: WorkspaceTopicReadSummarySchema.optional(),
 });
 export type WorkspaceTopicReadSnapshot = z.infer<typeof WorkspaceTopicReadSnapshotSchema>;
 
@@ -3638,6 +3661,7 @@ export const WorkspaceTopicReadMarkRequestSchema = z.object({
   epoch: z.string().nullable().optional(),
   seq: z.number().int().optional(),
   timestampMs: z.number().optional(),
+  entryId: z.string().min(1).optional(),
 });
 export type WorkspaceTopicReadMarkRequest = z.infer<typeof WorkspaceTopicReadMarkRequestSchema>;
 export const WorkspaceTopicReadMarkResponseSchema = z.object({
@@ -3645,6 +3669,7 @@ export const WorkspaceTopicReadMarkResponseSchema = z.object({
   payload: z.object({
     requestId: z.string(),
     snapshot: WorkspaceTopicReadSnapshotSchema.nullable(),
+    applied: z.boolean().optional(),
     error: z.string().nullable(),
   }),
 });
@@ -3658,6 +3683,7 @@ export const WorkspaceTopicReadMarkAllRequestSchema = z.object({
   epoch: z.string().nullable().optional(),
   maxSeq: z.number().int().optional(),
   maxTimestampMs: z.number().optional(),
+  observedRevision: z.number().int().nonnegative().optional(),
 });
 export type WorkspaceTopicReadMarkAllRequest = z.infer<
   typeof WorkspaceTopicReadMarkAllRequestSchema
@@ -3667,6 +3693,7 @@ export const WorkspaceTopicReadMarkAllResponseSchema = z.object({
   payload: z.object({
     requestId: z.string(),
     snapshots: z.array(WorkspaceTopicReadSnapshotSchema),
+    applied: z.boolean().optional(),
     error: z.string().nullable(),
   }),
 });
@@ -3674,11 +3701,28 @@ export type WorkspaceTopicReadMarkAllResponse = z.infer<
   typeof WorkspaceTopicReadMarkAllResponseSchema
 >;
 
-// Broadcast only to sources advertising CLIENT_CAPS.workspaceTopicReadState.
+export const WorkspaceTopicReadSubscribeRequestSchema = z.object({
+  type: z.literal("workspace.topic_read.subscribe.request"),
+  requestId: z.string(),
+  workspaceId: z.string().min(1),
+  mainAgentId: z.string().min(1),
+});
+
+export const WorkspaceTopicReadSubscribeResponseSchema = z.object({
+  type: z.literal("workspace.topic_read.subscribe.response"),
+  payload: z.object({
+    requestId: z.string(),
+    subscriptionId: z.string(),
+    snapshot: WorkspaceTopicReadSnapshotSchema,
+  }),
+});
+
+// Scoped to the subscription for sources advertising workspaceTopicReadEntries.
 export const WorkspaceTopicReadUpdatedMessageSchema = z.object({
   type: z.literal("workspace.topic_read.updated"),
   payload: z.object({
     snapshot: WorkspaceTopicReadSnapshotSchema,
+    subscriptionId: z.string().optional(),
   }),
 });
 export type WorkspaceTopicReadUpdatedMessage = z.infer<
@@ -5473,6 +5517,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   MainControlRecommendRouteRequestSchema,
   MainControlCancelRouteMessageSchema,
   WorkspaceTopicListEntriesRequestSchema,
+  WorkspaceTopicReadSubscribeRequestSchema,
   WorkspaceTopicReadGetStateRequestSchema,
   WorkspaceTopicReadMarkRequestSchema,
   WorkspaceTopicReadMarkAllRequestSchema,
@@ -6098,6 +6143,7 @@ export const ServerInfoStatusPayloadSchema = z
         workspaceTopicControlV1: z.boolean().optional(),
         // COMPAT(workspaceTopicReadState): added in v0.18.0, remove gate after 2027-06-01.
         workspaceTopicReadState: z.boolean().optional(),
+        workspaceTopicReadEntries: z.boolean().optional(),
         // COMPAT(workspaceTodos): added in v0.18.0, remove gate after 2027-06-01.
         workspaceTodos: z.boolean().optional(),
         // COMPAT(workspaceButlerV1): added in v0.18.0, remove gate after 2027-06-01.
@@ -10509,6 +10555,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceTopicThreadUpdatedMessageSchema,
   ...workspaceTopicControlOutbound,
   WorkspaceTopicAnchorUpdatedMessageSchema,
+  WorkspaceTopicReadSubscribeResponseSchema,
   WorkspaceTopicReadGetStateResponseSchema,
   WorkspaceTopicReadMarkResponseSchema,
   WorkspaceTopicReadMarkAllResponseSchema,

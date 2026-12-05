@@ -144,6 +144,7 @@ function requireMatchingFollowup(previous: TopicThreadEntry, followup: Followup)
 
 const deliverySchema = z.object({
   routeMode: TopicReplyRouteModeSchema.optional(),
+  reportReplyId: z.string().min(1).optional(),
   attachments: z.array(AgentAttachmentSchema).optional(),
   decisionPrompt: z.string().optional(),
   taskCreatedAt: z.iso.datetime().optional(),
@@ -151,6 +152,7 @@ const deliverySchema = z.object({
 });
 export type TopicDelivery = z.infer<typeof deliverySchema>;
 const storedEntrySchema = TopicThreadEntrySchema.extend({
+  providerAccepted: z.literal(true).optional(),
   taskRedlineProof: z.string().optional(),
   handoffPending: z.boolean().optional(),
   followupSuppressed: z.boolean().optional(),
@@ -309,6 +311,7 @@ const pendingByFile = new Map<string, Promise<void>>();
 const activeEntries = new Set<string>();
 
 function couldHaveHandedOff(entry: StoredEntry) {
+  if (entry.providerAccepted) return true;
   // A retry needs a durable marker that rules out a prior handoff. Older first
   // attempts only wrote the running status after the turn started.
   return entry.retryOfEntryId
@@ -317,7 +320,23 @@ function couldHaveHandedOff(entry: StoredEntry) {
         (entry.handoffPending === undefined && entry.status === "running");
 }
 
+function acceptedReportBinding(entries: readonly StoredEntry[], followup: StoredEntry) {
+  if (followup.routedAgentId !== followup.mainAgentId) return undefined;
+  // Existing running/completed entries also reached the provider-start callback.
+  if (
+    !followup.providerAccepted &&
+    followup.status !== "running" &&
+    followup.status !== "completed"
+  )
+    return undefined;
+  const original = followup.retryOfEntryId
+    ? entries.find((entry) => entry.entryId === followup.retryOfEntryId)
+    : followup;
+  return original?.delivery?.reportReplyId;
+}
+
 function publicEntry({
+  providerAccepted: _accepted,
   taskRedlineProof: _redlineProof,
   handoffPending: _,
   followupSuppressed: _suppressed,
@@ -923,6 +942,7 @@ export class TopicThreadStore {
     entry: TopicThreadEntry;
     changed: boolean;
     release?: () => void;
+    acceptedReportReplyId?: string;
     sourceUpdate?: TopicThreadEntry;
     retryAttachments?: TopicDelivery["attachments"];
   }> {
@@ -1010,11 +1030,13 @@ export class TopicThreadStore {
     if (previous.retryOfEntryId !== retryOfEntryId)
       throw new Error("This message ID is already used by another topic operation.");
     const key = `${file}:${previous.entryId}`;
+    const entryBeforeRecovery = publicEntry(previous);
+    const acceptedReportReplyId = acceptedReportBinding(data.entries, previous);
     if (previous.status === "completed" || previous.status === "error" || activeEntries.has(key))
-      return { entry: publicEntry(previous), changed: false };
+      return { entry: entryBeforeRecovery, changed: false, acceptedReportReplyId };
 
-    const possibleHandoff = couldHaveHandedOff(previous);
-    const receipt = possibleHandoff ? undefined : await wasAccepted?.(publicEntry(previous));
+    const possibleHandoff = couldHaveHandedOff(previous) || acceptedReportReplyId !== undefined;
+    const receipt = possibleHandoff ? undefined : await wasAccepted?.(entryBeforeRecovery);
     if (previous.retryOfEntryId && !possibleHandoff && receipt === undefined)
       throw new Error("The original delivery cannot be retried safely.");
     const handedOff = possibleHandoff || receipt === true;
@@ -1030,6 +1052,7 @@ export class TopicThreadStore {
     data.entries[index] = {
       ...previous,
       ...entry,
+      ...(acceptedReportReplyId ? { providerAccepted: true } : {}),
       handoffPending: handedOff ? undefined : false,
       retryAttachments: savedRetryAttachments,
     };
@@ -1039,6 +1062,7 @@ export class TopicThreadStore {
       entry,
       changed: true,
       release: handedOff ? undefined : this.claim(file, entry),
+      acceptedReportReplyId,
       retryAttachments: savedRetryAttachments,
     };
   }
@@ -1060,6 +1084,13 @@ export class TopicThreadStore {
     await this.changeQueued(workspaceId, entryId, (entry) => ({
       ...entry,
       handoffPending: pending,
+    }));
+  }
+
+  async recordProviderAcceptance(workspaceId: string, entryId: string): Promise<void> {
+    await this.changeQueued(workspaceId, entryId, (entry) => ({
+      ...entry,
+      providerAccepted: true,
     }));
   }
 

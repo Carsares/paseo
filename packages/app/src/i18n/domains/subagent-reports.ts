@@ -38,9 +38,13 @@ const en = {
   previousPageLabel: (label: string) => `${label} previous page`,
   nextPageLabel: (label: string) => `${label} next page`,
   warningCountA11y: (count: number) => `${count} awaiting confirmation`,
+  markAllReadLabel: "Mark all as read",
+  markAllReadPendingLabel: "Marking all as read...",
+  unreadEntryLabel: "Unread",
   jumpNoTargetError: "No matching message found in the timeline",
   jumpScrollFailedError: "Unable to scroll to the matching message",
   fallbackSenderTitle: "Subagent",
+  mainControlTitle: "Main Control",
 };
 
 export type SubagentReportsCopy = typeof en;
@@ -82,9 +86,13 @@ const zhCN: SubagentReportsCopy = {
   previousPageLabel: (label: string) => `${label} 上一页`,
   nextPageLabel: (label: string) => `${label} 下一页`,
   warningCountA11y: (count: number) => `${count} 条待确认`,
+  markAllReadLabel: "全部标为已读",
+  markAllReadPendingLabel: "正在全部标为已读...",
+  unreadEntryLabel: "未读",
   jumpNoTargetError: "未在时间线中找到对应消息",
   jumpScrollFailedError: "无法滚动到对应消息",
   fallbackSenderTitle: "子会话",
+  mainControlTitle: "主控",
 };
 
 export function getSubagentReportsCopy(language: string | undefined): SubagentReportsCopy {

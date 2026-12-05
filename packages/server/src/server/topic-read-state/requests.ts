@@ -28,6 +28,8 @@ export interface TopicReadRequestOptions {
   reconcileFinishedAttention?: (
     snapshot: WorkspaceTopicReadUpdatedMessage["payload"]["snapshot"],
   ) => Promise<void>;
+  includeSummary?: boolean;
+  canContinue?: () => boolean;
   onError?: (error: unknown) => void;
 }
 
@@ -36,6 +38,11 @@ export async function handleTopicReadRequest(
   options: TopicReadRequestOptions,
 ): Promise<TopicReadResponse> {
   const { requestId, workspaceId, mainAgentId } = request;
+  const forClient = (snapshot: WorkspaceTopicReadUpdatedMessage["payload"]["snapshot"]) => {
+    if (options.includeSummary !== false) return snapshot;
+    const { summary: _summary, ...legacy } = snapshot;
+    return legacy;
+  };
   try {
     const resolved = await options.resolveScopes({ workspaceId, mainAgentId });
     const scopes = resolved.filter(
@@ -43,39 +50,60 @@ export async function handleTopicReadRequest(
         (workspaceId === undefined || scope.workspaceId === workspaceId) &&
         (mainAgentId === undefined || scope.mainAgentId === mainAgentId),
     );
+    if (options.canContinue?.() === false)
+      return errorResponse(request, "Workspace topic access changed.");
+    const guarded = (scope: TopicReadScope) => ({ ...scope, canContinue: options.canContinue });
     switch (request.type) {
       case "workspace.topic_read.get_state.request": {
         const scope = scopes[0];
         if (!scope) return errorResponse(request, "Workspace topic scope is unavailable.");
-        const snapshot = await options.store.getState(scope);
+        const mutation = await options.store.refresh(guarded(scope));
+        await publishMutation(options, mutation, false);
+        const { snapshot } = mutation;
         return {
           type: "workspace.topic_read.get_state.response",
-          payload: { requestId, snapshot, error: null },
+          payload: { requestId, snapshot: forClient(snapshot), error: null },
         };
       }
       case "workspace.topic_read.mark.request": {
         const scope = scopes[0];
         if (!scope) return errorResponse(request, "Workspace topic scope is unavailable.");
-        const mutation = await options.store.mark(scope, request);
-        await publishMutation(options, mutation, request.mode === "read");
+        const mutation = await options.store.mark(guarded(scope), request);
+        await publishMutation(
+          options,
+          mutation,
+          request.mode === "read" && request.entryId === undefined,
+        );
         return {
           type: "workspace.topic_read.mark.response",
-          payload: { requestId, snapshot: mutation.snapshot, error: null },
+          payload: {
+            requestId,
+            snapshot: forClient(mutation.snapshot),
+            applied: mutation.applied,
+            error: null,
+          },
         };
       }
       case "workspace.topic_read.mark_all.request": {
+        if (
+          request.observedRevision !== undefined &&
+          (workspaceId === undefined || mainAgentId === undefined)
+        )
+          return errorResponse(request, "Select a workspace and Main Control for this revision.");
         if (scopes.length === 0 && (workspaceId !== undefined || mainAgentId !== undefined)) {
           return errorResponse(request, "Workspace topic scope is unavailable.");
         }
         const snapshots = [];
+        let applied = true;
         for (const scope of scopes) {
-          const mutation = await options.store.markAll(scope, request);
-          await publishMutation(options, mutation, true);
-          snapshots.push(mutation.snapshot);
+          const mutation = await options.store.markAll(guarded(scope), request);
+          await publishMutation(options, mutation, request.observedRevision === undefined);
+          applied &&= mutation.applied;
+          snapshots.push(forClient(mutation.snapshot));
         }
         return {
           type: "workspace.topic_read.mark_all.response",
-          payload: { requestId, snapshots, error: null },
+          payload: { requestId, snapshots, applied, error: null },
         };
       }
     }
@@ -113,12 +141,12 @@ function errorResponse(request: TopicReadRequest, error: string): TopicReadRespo
     case "workspace.topic_read.mark.request":
       return {
         type: "workspace.topic_read.mark.response",
-        payload: { requestId, snapshot: null, error },
+        payload: { requestId, snapshot: null, applied: false, error },
       };
     case "workspace.topic_read.mark_all.request":
       return {
         type: "workspace.topic_read.mark_all.response",
-        payload: { requestId, snapshots: [], error },
+        payload: { requestId, snapshots: [], applied: false, error },
       };
   }
 }

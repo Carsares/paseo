@@ -153,7 +153,7 @@ function userIds(row: ProjectedTimelineRow): string[] {
     : [];
 }
 
-function createTopicKeys(
+export function createTopicKeys(
   rows: readonly ProjectedTimelineRow[],
   tasks: readonly WorkspaceTask[],
   thread: readonly TopicThreadEntry[],

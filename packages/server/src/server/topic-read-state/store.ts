@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
@@ -6,7 +7,9 @@ import {
   type TopicReadEntry,
   type WorkspaceTopicReadMarkAllRequest,
   type WorkspaceTopicReadMarkRequest,
+  type WorkspaceTopicReadOutput,
   type WorkspaceTopicReadSnapshot,
+  type WorkspaceTopicReadSummary,
 } from "@getpaseo/protocol/messages";
 import { z } from "zod";
 import { writeJsonFileAtomic } from "../atomic-file.js";
@@ -19,6 +22,8 @@ const TopicScopeFileSchema = WorkspaceTopicReadSnapshotSchema.extend({
   watermarkSeq: WorkspaceTopicReadSnapshotSchema.shape.watermarkSeq.default(NO_SEQ),
   watermarkTimestampMs: WorkspaceTopicReadSnapshotSchema.shape.watermarkTimestampMs.default(0),
   topics: z.array(TopicReadEntrySchema).optional(),
+  readOutputIds: z.array(z.string()).optional(),
+  removedOutputIds: z.array(z.string()).optional(),
   revision: WorkspaceTopicReadSnapshotSchema.shape.revision.default(0),
 });
 const TopicFileSchema = z.union([
@@ -27,6 +32,20 @@ const TopicFileSchema = z.union([
   z.strictObject({}),
   z.null(),
 ]);
+
+type StoredSnapshot = WorkspaceTopicReadSnapshot & {
+  readOutputIds?: string[];
+  removedOutputIds?: string[];
+};
+type OutputProjection = Omit<WorkspaceTopicReadSummary, "unreadEntryIds">;
+export type TopicReadOutputChange =
+  | { turnId: string }
+  | { threadEntryId: string }
+  | {
+      replacement: true;
+      removedAssistantMessages?: { turnId: string; messageIds: readonly string[] };
+      clearedVisibleTimeline?: true;
+    };
 
 export type TopicReadKey = Pick<WorkspaceTopicReadSnapshot, "workspaceId" | "mainAgentId">;
 export interface TopicReadCoordinates {
@@ -40,13 +59,16 @@ export interface TopicReadCoordinates {
   }) => Promise<number | undefined>;
 }
 
-export type TopicReadScope = TopicReadKey &
-  (TopicReadCoordinates | { readCoordinates: () => Promise<TopicReadCoordinates> });
+export type TopicReadScope = TopicReadKey & {
+  readOutputs?: () => Promise<OutputProjection>;
+  outputChange?: TopicReadOutputChange;
+  canContinue?: () => boolean;
+} & (TopicReadCoordinates | { readCoordinates: () => Promise<TopicReadCoordinates> });
 
 type MarkInput = Omit<WorkspaceTopicReadMarkRequest, "type" | "requestId">;
 export type TopicReadBounds = Pick<
   WorkspaceTopicReadMarkAllRequest,
-  "epoch" | "maxSeq" | "maxTimestampMs"
+  "epoch" | "maxSeq" | "maxTimestampMs" | "observedRevision"
 >;
 
 interface TopicReadMutation {
@@ -69,6 +91,218 @@ function emptySnapshot(key: TopicReadKey): WorkspaceTopicReadSnapshot {
   };
 }
 
+function publicSnapshot({
+  readOutputIds: _readOutputIds,
+  removedOutputIds: _removed,
+  ...snapshot
+}: StoredSnapshot) {
+  return snapshot;
+}
+
+function legacyRead(
+  snapshot: WorkspaceTopicReadSnapshot,
+  projection: OutputProjection,
+  entry: OutputProjection["entries"][number],
+): boolean {
+  const topic = snapshot.topics.find(({ topicKey }) => topicKey === entry.topicKey);
+  if (topic?.markedUnreadAtMs != null) return false;
+  if (
+    entry.seq !== undefined &&
+    projection.epoch === snapshot.watermarkEpoch &&
+    entry.seq <= Math.max(snapshot.watermarkSeq, topic?.readUpToSeq ?? NO_SEQ)
+  )
+    return true;
+  // COMPAT(topicReadEntryMigration): v0.18.0 clients sent a timestamp even when
+  // they also sent a sequence. Use that boundary once for existing history.
+  return (
+    entry.timestampMs <=
+    Math.max(
+      snapshot.watermarkTimestampMs,
+      topic?.readUpToTimestampMs ?? 0,
+      snapshot.watermarkTimelineTimestampMs ?? 0,
+      topic?.readUpToTimelineTimestampMs ?? 0,
+    )
+  );
+}
+
+function matchesOutputChange(
+  entry: OutputProjection["entries"][number],
+  change: TopicReadOutputChange | undefined,
+): boolean {
+  if (!change) return false;
+  if ("turnId" in change) return change.turnId === entry.turnId;
+  return "threadEntryId" in change && change.threadEntryId === entry.threadEntryId;
+}
+
+function removedOutputs(current: StoredSnapshot, change: TopicReadOutputChange | undefined) {
+  const removed = new Set(current.removedOutputIds);
+  if (!change || !("replacement" in change)) return removed;
+  for (const entry of current.summary?.entries ?? []) {
+    if (change.clearedVisibleTimeline && !entry.threadEntryId) removed.add(entry.entryId);
+    const retracted = change.removedAssistantMessages;
+    if (
+      retracted &&
+      entry.messageId &&
+      entry.turnId === retracted.turnId &&
+      retracted.messageIds.includes(entry.messageId)
+    )
+      removed.add(entry.entryId);
+  }
+  return removed;
+}
+
+function bindExistingOutput(
+  prior: WorkspaceTopicReadOutput | undefined,
+  entry: WorkspaceTopicReadOutput,
+): WorkspaceTopicReadOutput {
+  if (!prior) return entry;
+  return {
+    ...entry,
+    entryId: prior.entryId,
+    ...(prior.threadEntryId ? { threadEntryId: prior.threadEntryId } : {}),
+    ...(prior.resolved ? { resolved: true } : {}),
+  };
+}
+
+function retainUnprojectedOutputs(
+  entries: Map<string, WorkspaceTopicReadOutput>,
+  before: WorkspaceTopicReadSummary | undefined,
+  removed: ReadonlySet<string>,
+): void {
+  for (const prior of before?.entries ?? []) {
+    if (entries.has(prior.entryId) || removed.has(prior.entryId)) continue;
+    // An incomplete replay cannot delete an output. Drop its unverified sequence.
+    const { seq: _seq, ...historical } = prior;
+    entries.set(prior.entryId, historical);
+  }
+}
+
+function withOutputs(
+  current: StoredSnapshot,
+  projection: OutputProjection,
+  change: TopicReadOutputChange | undefined,
+): StoredSnapshot {
+  const before = current.summary;
+  const readIds = new Set(current.readOutputIds);
+  const removed = removedOutputs(current, change);
+  const previousById = new Map(before?.entries.map((entry) => [entry.entryId, entry]));
+  const previousByThread = new Map(
+    before?.entries.flatMap((entry) => (entry.threadEntryId ? [[entry.threadEntryId, entry]] : [])),
+  );
+  const entries = new Map<string, OutputProjection["entries"][number]>();
+  for (const entry of projection.entries) {
+    const prior =
+      previousById.get(entry.entryId) ??
+      (entry.threadEntryId ? previousByThread.get(entry.threadEntryId) : undefined);
+    const isNewOutput = matchesOutputChange(entry, change);
+    if (before && !prior && !isNewOutput) continue;
+    const bound = bindExistingOutput(prior, entry);
+    if (removed.has(bound.entryId)) continue;
+    if (!before && legacyRead(current, projection, entry)) readIds.add(entry.entryId);
+    entries.set(bound.entryId, bound);
+  }
+  retainUnprojectedOutputs(entries, before, removed);
+  const sorted = [...entries.values()].sort(
+    (a, b) => a.timestampMs - b.timestampMs || a.entryId.localeCompare(b.entryId),
+  );
+  const summary = {
+    epoch: projection.epoch,
+    entries: sorted,
+    unreadEntryIds: sorted
+      .filter(({ entryId }) => !readIds.has(entryId))
+      .map(({ entryId }) => entryId),
+  };
+  const readOutputIds = [...readIds];
+  const removedOutputIds = removed.size ? [...removed] : undefined;
+  if (
+    isDeepStrictEqual(summary, before) &&
+    isDeepStrictEqual(readOutputIds, current.readOutputIds) &&
+    isDeepStrictEqual(removedOutputIds, current.removedOutputIds)
+  )
+    return current;
+  return { ...current, summary, readOutputIds, removedOutputIds };
+}
+
+function markOneOutput(current: StoredSnapshot, input: MarkInput): StoredSnapshot | null {
+  const summary = current.summary;
+  const entry = summary?.entries.find(({ entryId }) => entryId === input.entryId);
+  if (
+    !summary ||
+    !entry ||
+    input.mode !== "read" ||
+    input.epoch !== summary.epoch ||
+    (entry.topicKey !== undefined && input.topicKey !== entry.topicKey) ||
+    (input.seq !== undefined && input.seq !== entry.seq) ||
+    (input.timestampMs !== undefined && input.timestampMs !== entry.timestampMs)
+  )
+    return null;
+  return markOutputs(current, [entry.entryId]);
+}
+
+function resolveOutput(current: StoredSnapshot, entryId: string): StoredSnapshot {
+  const summary = current.summary;
+  if (!summary) return current;
+  const index = summary.entries.findIndex((entry) => entry.entryId === entryId);
+  const entry = summary.entries[index];
+  if (!entry || entry.kind !== "confirmation" || entry.resolved) return current;
+  const entries = summary.entries.slice();
+  entries[index] = { ...entry, resolved: true };
+  return markOutputs({ ...current, summary: { ...summary, entries } }, [entryId]);
+}
+
+function markOutputs(current: StoredSnapshot, ids: readonly string[]): StoredSnapshot {
+  const summary = current.summary;
+  if (!summary || ids.length === 0) return current;
+  const readIds = new Set(current.readOutputIds);
+  for (const id of ids) readIds.add(id);
+  if (readIds.size === current.readOutputIds?.length) return current;
+  return {
+    ...current,
+    readOutputIds: [...readIds],
+    summary: {
+      ...summary,
+      unreadEntryIds: summary.unreadEntryIds.filter((id) => !readIds.has(id)),
+    },
+  };
+}
+
+function markCoveredOutputs(
+  current: StoredSnapshot,
+  coordinates: TopicReadCoordinates,
+  bounds: { topicKey?: string; seq?: number; timestampMs?: number },
+): StoredSnapshot {
+  const summary = current.summary;
+  if (!summary || summary.epoch !== coordinates.epoch) return current;
+  const ids: string[] = [];
+  for (const entry of summary.entries) {
+    if (bounds.topicKey !== undefined && bounds.topicKey !== entry.topicKey) continue;
+    if (entry.seq !== undefined) {
+      if (bounds.seq !== undefined && entry.seq <= bounds.seq) ids.push(entry.entryId);
+    } else if (
+      entry.threadEntryId &&
+      bounds.timestampMs !== undefined &&
+      entry.timestampMs <= bounds.timestampMs
+    ) {
+      ids.push(entry.entryId);
+    }
+  }
+  return markOutputs(current, ids);
+}
+
+function applyLegacyCardMark(
+  current: StoredSnapshot,
+  coordinates: TopicReadCoordinates,
+  entry: TopicReadEntry,
+  seq: number | undefined,
+  timestampMs: number | undefined,
+): StoredSnapshot {
+  const topics = current.topics.filter((topic) => topic.topicKey !== entry.topicKey);
+  const next = { ...current, topics: boundTopics([...topics, entry]) };
+  return entry.markedUnreadAtMs === null
+    ? markCoveredOutputs(next, coordinates, { topicKey: entry.topicKey, seq, timestampMs })
+    : next;
+}
+
 function boundTopics(entries: TopicReadEntry[]): TopicReadEntry[] {
   const topics = new Map<string, TopicReadEntry>();
   for (const entry of entries) {
@@ -78,10 +312,7 @@ function boundTopics(entries: TopicReadEntry[]): TopicReadEntry[] {
   return Array.from(topics.values()).slice(-MAX_TOPIC_ENTRIES);
 }
 
-function alignEpoch(
-  current: WorkspaceTopicReadSnapshot,
-  epoch: string | null,
-): WorkspaceTopicReadSnapshot {
+function alignEpoch(current: StoredSnapshot, epoch: string | null): StoredSnapshot {
   if (current.watermarkEpoch === epoch) return current;
   return {
     ...current,
@@ -162,8 +393,8 @@ export class TopicReadStateStore {
 
   async getState(key: TopicReadKey): Promise<WorkspaceTopicReadSnapshot> {
     const snapshots = await this.read(key.workspaceId);
-    return (
-      snapshots.find((snapshot) => snapshot.mainAgentId === key.mainAgentId) ?? emptySnapshot(key)
+    return publicSnapshot(
+      snapshots.find((snapshot) => snapshot.mainAgentId === key.mainAgentId) ?? emptySnapshot(key),
     );
   }
 
@@ -174,7 +405,18 @@ export class TopicReadStateStore {
     return this.serialize(key.workspaceId, () => this.getState(key).then(operation));
   }
 
+  refresh(scope: TopicReadScope): Promise<TopicReadMutation> {
+    return this.mutate(scope, (current) => current, true);
+  }
+
+  resolveConfirmation(key: TopicReadKey, entryId: string): Promise<TopicReadMutation> {
+    return this.mutate({ ...key, epoch: null }, (current) => resolveOutput(current, entryId));
+  }
+
   mark(scope: TopicReadScope, input: MarkInput): Promise<TopicReadMutation> {
+    if (input.entryId !== undefined) {
+      return this.mutate(scope, (current) => markOneOutput(current, input), true);
+    }
     return this.mutate(scope, async (current, coordinates) => {
       if (typeof input.epoch === "string" && !matchesObservedEpoch(coordinates, input.epoch))
         return null;
@@ -207,12 +449,28 @@ export class TopicReadStateStore {
         markedUnreadAtMs: isRead ? null : now,
         updatedAt: new Date(now).toISOString(),
       };
-      const otherTopics = aligned.topics.filter((topic) => topic.topicKey !== entry.topicKey);
-      return { ...aligned, topics: boundTopics([...otherTopics, entry]) };
+      return applyLegacyCardMark(aligned, coordinates, entry, observedSeq, input.timestampMs);
     });
   }
 
   markAll(scope: TopicReadScope, bounds: TopicReadBounds): Promise<TopicReadMutation> {
+    if (bounds.observedRevision !== undefined) {
+      return this.mutate(
+        scope,
+        (current, _coordinates, projectionChanged) => {
+          const summary = current.summary;
+          if (
+            !summary ||
+            bounds.epoch !== summary.epoch ||
+            bounds.observedRevision !== current.revision ||
+            projectionChanged
+          )
+            return null;
+          return markOutputs(current, summary.unreadEntryIds);
+        },
+        true,
+      );
+    }
     return this.mutate(scope, (current, coordinates) => {
       if (typeof bounds.epoch === "string" && !matchesObservedEpoch(coordinates, bounds.epoch))
         return null;
@@ -234,22 +492,22 @@ export class TopicReadStateStore {
         aligned.watermarkTimelineTimestampMs,
         maxSeq === undefined ? maxTimestampMs : undefined,
       );
-      if (
+      const sameWatermark =
         aligned === current &&
         watermarkSeq === current.watermarkSeq &&
         watermarkTimestampMs === current.watermarkTimestampMs &&
         watermarkTimelineTimestampMs === current.watermarkTimelineTimestampMs &&
-        topics.every((topic, index) => topic === current.topics[index])
-      ) {
-        return current;
-      }
-      return {
-        ...aligned,
-        watermarkSeq,
-        watermarkTimestampMs,
-        ...(watermarkTimelineTimestampMs === undefined ? {} : { watermarkTimelineTimestampMs }),
-        topics,
-      };
+        topics.every((topic, index) => topic === current.topics[index]);
+      const next = sameWatermark
+        ? current
+        : {
+            ...aligned,
+            watermarkSeq,
+            watermarkTimestampMs,
+            ...(watermarkTimelineTimestampMs === undefined ? {} : { watermarkTimelineTimestampMs }),
+            topics,
+          };
+      return markCoveredOutputs(next, coordinates, { seq: maxSeq, timestampMs: maxTimestampMs });
     });
   }
 
@@ -261,7 +519,7 @@ export class TopicReadStateStore {
     return resolve(this.dir, `${safeId}.json`);
   }
 
-  private async read(workspaceId: string): Promise<WorkspaceTopicReadSnapshot[]> {
+  private async read(workspaceId: string): Promise<StoredSnapshot[]> {
     let raw: string;
     try {
       raw = await readFile(this.filePath(workspaceId), "utf8");
@@ -277,7 +535,7 @@ export class TopicReadStateStore {
     else if (typeof parsed.mainAgentId === "string")
       snapshots = [TopicScopeFileSchema.parse(parsed)];
     else return [];
-    const normalized: WorkspaceTopicReadSnapshot[] = [];
+    const normalized: StoredSnapshot[] = [];
     for (const { workspaceId: storedWorkspaceId, topics, ...snapshot } of snapshots) {
       if (storedWorkspaceId !== undefined && storedWorkspaceId !== workspaceId) {
         throw new Error("Topic read state belongs to a different workspace");
@@ -290,28 +548,43 @@ export class TopicReadStateStore {
   private mutate(
     key: TopicReadScope,
     update: (
-      current: WorkspaceTopicReadSnapshot,
+      current: StoredSnapshot,
       coordinates: TopicReadCoordinates,
-    ) => Promise<WorkspaceTopicReadSnapshot | null> | WorkspaceTopicReadSnapshot | null,
+      projectionChanged: boolean,
+    ) => Promise<StoredSnapshot | null> | StoredSnapshot | null,
+    useProjectionCoordinates = false,
   ): Promise<TopicReadMutation> {
     const filePath = this.filePath(key.workspaceId);
     return this.serialize(key.workspaceId, async () => {
       const snapshots = await this.read(key.workspaceId);
       const index = snapshots.findIndex((snapshot) => snapshot.mainAgentId === key.mainAgentId);
       const current = snapshots[index] ?? emptySnapshot(key);
-      const coordinates = "readCoordinates" in key ? await key.readCoordinates() : key;
-      const next = await update(current, coordinates);
-      if (next === null) return { snapshot: current, changed: false, applied: false };
-      if (next === current) return { snapshot: current, changed: false, applied: true };
+      const projection = await key.readOutputs?.();
+      const projected = projection ? withOutputs(current, projection, key.outputChange) : current;
+      let coordinates: TopicReadCoordinates;
+      if (projection && useProjectionCoordinates) coordinates = { epoch: projection.epoch };
+      else coordinates = "readCoordinates" in key ? await key.readCoordinates() : key;
+      const next = await update(projected, coordinates, projected !== current);
+      if (key.canContinue?.() === false)
+        return { snapshot: publicSnapshot(current), changed: false, applied: false };
+      const candidate = next ?? projected;
+      const applied = next !== null;
+      if (candidate === current)
+        return { snapshot: publicSnapshot(current), changed: false, applied };
 
-      const snapshot = WorkspaceTopicReadSnapshotSchema.parse({
-        ...next,
+      const snapshot = TopicScopeFileSchema.parse({
+        ...candidate,
         revision: current.revision + 1,
       });
-      if (index < 0) snapshots.push(snapshot);
-      else snapshots[index] = snapshot;
+      const stored: StoredSnapshot = {
+        ...snapshot,
+        workspaceId: key.workspaceId,
+        topics: snapshot.topics ?? [],
+      };
+      if (index < 0) snapshots.push(stored);
+      else snapshots[index] = stored;
       await writeJsonFileAtomic(filePath, { snapshots });
-      return { snapshot, changed: true, applied: true };
+      return { snapshot: publicSnapshot(stored), changed: true, applied };
     });
   }
 

@@ -26,6 +26,7 @@ import {
 import {
   uploadFileAttachments,
   cancelComposerAgent,
+  checkUncertainReportReplyOutcome,
   dispatchComposerAgentMessage,
   editQueuedComposerMessage,
   findForgeItemByOption,
@@ -1114,6 +1115,92 @@ describe("dispatchComposerAgentMessage", () => {
     expect(useSubagentReportsStore.getState().pendingReportRepliesByScope[scopeKey]).toHaveLength(
       1,
     );
+
+    useSubagentReportsStore.getState().resetAll();
+    await useSubagentReportsStore.getState().waitForPersistence();
+  });
+
+  it("sends wire reportReplyId and attemptId for server-backed main-output:* confirmations without writing local resolution or pending store bypasses", async () => {
+    useSubagentReportsStore.getState().resetAll();
+    await useSubagentReportsStore.getState().waitForPersistence();
+
+    const scope = { serverId: "srv-mo", workspaceId: "ws-mo", mainAgentId: "main-mo" };
+    const scopeKey = buildSubagentReportScopeKey(scope);
+    const mainOutputId = "main-output:message:msg-confirm-1";
+    const quote = createQuoteAttachment({
+      id: "q-mo",
+      text: "Confirmation: Ship v1?",
+      reportId: mainOutputId,
+    });
+
+    const dispatchedIntents: unknown[] = [];
+    const sendAccepted = vi.fn<ComposerSendClient["sendAgentMessage"]>(
+      async (_agentId, _text, options) => ({
+        reportReplyId: options.reportReplyId,
+        reportReplyAttemptId: options.reportReplyAttemptId,
+      }),
+    );
+
+    await dispatchComposerAgentMessage({
+      client: {
+        sendAgentMessage: sendAccepted,
+        supportsAgentReportReplyReceipt: () => true,
+        uploadFile: vi.fn(),
+      },
+      agentId: "main-mo",
+      text: "Approved",
+      attachments: [quote],
+      clientMessageId: "cmsg-mo-1",
+      reportResolutionScope: scope,
+      onReportReplyDispatched: (intent) => {
+        dispatchedIntents.push(intent);
+      },
+      encodeImages: async () => [],
+      submission: createFakeStream(),
+    });
+
+    const attemptId = sendAccepted.mock.calls[0]?.[2]?.reportReplyAttemptId;
+    expect(attemptId).toBeTruthy();
+    expect(sendAccepted).toHaveBeenCalledWith(
+      "main-mo",
+      expect.any(String),
+      expect.objectContaining({
+        messageId: "cmsg-mo-1",
+        reportReplyId: mainOutputId,
+        reportReplyAttemptId: attemptId,
+      }),
+    );
+    expect(dispatchedIntents).toEqual([
+      {
+        ...scope,
+        targetAgentId: "main-mo",
+        clientMessageId: "cmsg-mo-1",
+        reportId: mainOutputId,
+        attemptId,
+      },
+    ]);
+    // Must NEVER write local client-only resolution or pending state for main-output:*.
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[scopeKey]).toBeUndefined();
+    expect(
+      useSubagentReportsStore.getState().pendingReportRepliesByScope[scopeKey],
+    ).toBeUndefined();
+
+    // Queued uncertainty recovery still checks server outcome without writing local resolution.
+    const outcome = await checkUncertainReportReplyOutcome({
+      client: {
+        supportsAgentReportReplyReceipt: () => true,
+        getAgentReportReplyOutcome: vi.fn(async () => "accepted" as const),
+      },
+      intent: {
+        ...scope,
+        targetAgentId: "main-mo",
+        clientMessageId: "cmsg-mo-1",
+        reportId: mainOutputId,
+        attemptId: attemptId!,
+      },
+    });
+    expect(outcome).toBe("accepted");
+    expect(useSubagentReportsStore.getState().resolvedReportIdsByScope[scopeKey]).toBeUndefined();
 
     useSubagentReportsStore.getState().resetAll();
     await useSubagentReportsStore.getState().waitForPersistence();

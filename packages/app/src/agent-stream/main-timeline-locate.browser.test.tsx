@@ -4,6 +4,7 @@ import type {
   SessionOutboundMessage,
   TopicAnchorSummary,
   TopicThreadEntry,
+  WorkspaceTopicReadSnapshot,
 } from "@getpaseo/protocol/messages";
 import { PortalProvider } from "@gorhom/portal";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -39,6 +40,7 @@ import { useSessionStore } from "@/stores/session-store";
 import { buildTopicAgentKey, useTopicStreamViewStore } from "@/stores/topic-stream-view-store";
 import type { ViewedTimelineOwner } from "@/timeline/viewed-timeline-sync";
 import { workspaceTopicEntriesQueryKey } from "@/topic-threads/queries";
+import { workspaceTopicReadQueryKey } from "@/topic-read/queries";
 import type { PendingPermission } from "@/types/shared";
 import type { StreamItem } from "@/types/stream";
 import {
@@ -417,6 +419,8 @@ async function setupHarness(input: {
   initialTail?: StreamItem[];
   cursor?: { epoch: string; startSeq: number; endSeq: number };
   threadEntries?: TopicThreadEntry[];
+  deferredThreadEntries?: Promise<TopicThreadEntry[]>;
+  topicReadSnapshot?: WorkspaceTopicReadSnapshot;
   anchors?: TopicAnchorSummary[];
   workspaceHasTopic?: boolean;
   isPaneFocused?: boolean;
@@ -475,6 +479,7 @@ async function setupHarness(input: {
       wholeTurnTimeline: true,
       workspaceTopicThreads: true,
       subagentReportKinds: true,
+      ...(input.topicReadSnapshot ? { workspaceTopicReadEntries: true } : {}),
       ...(input.handlers?.supportsLocate !== false ? { agentTimelineLocate: true } : {}),
     },
   });
@@ -496,13 +501,19 @@ async function setupHarness(input: {
 
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
-  vi.spyOn(client, "listWorkspaceTopicEntries").mockResolvedValue({
+  if (input.topicReadSnapshot) {
+    queryClient.setQueryData(
+      workspaceTopicReadQueryKey(serverId, workspaceId, agentId),
+      input.topicReadSnapshot,
+    );
+  }
+  vi.spyOn(client, "listWorkspaceTopicEntries").mockImplementation(async () => ({
     requestId: "entries-req",
     workspaceId,
-    entries: input.threadEntries ?? [],
+    entries: (await input.deferredThreadEntries) ?? input.threadEntries ?? [],
     anchors: input.anchors ?? [],
     error: null,
-  });
+  }));
   if (input.threadEntries) {
     queryClient.setQueryData(
       workspaceTopicEntriesQueryKey(serverId, workspaceId, agentId),
@@ -557,6 +568,114 @@ const REPORT_MENU_SCOPE = { serverId, workspaceId, mainAgentId: agentId };
 const reportScopeKey = buildSubagentReportScopeKey(REPORT_MENU_SCOPE);
 
 const narrowViewportBoxStyle = { width: 760, height: 900, flex: 1 } as const;
+
+it("waits for a thread-only reply clicked before the thread loads and marks it read on landing", async () => {
+  const tail = makeRecentTail();
+  const firstTime = new Date(tail[0].timestamp.getTime() - 1_000);
+  const text = "Finding: The thread-only reply verified the rollout.";
+  const makeThreadReply = (entryId: string, preview: string, time: Date): TopicThreadEntry => ({
+    workspaceId,
+    mainAgentId: agentId,
+    entryId,
+    topicKey: "msg:thread-root",
+    rootMessageId: "thread-root",
+    role: "agent_reply",
+    origin: "topic_reply",
+    routedAgentId: agentId,
+    authorAgentId: agentId,
+    seq: 1,
+    text: preview + "\n<!-- paseo-main-output:finding -->",
+    status: "completed",
+    createdAt: time.toISOString(),
+    updatedAt: time.toISOString(),
+  });
+  const threadEntries = [
+    makeThreadReply("thread-only-target", text, firstTime),
+    makeThreadReply("thread-only-other", "Finding: Another unread reply", tail.at(-1)!.timestamp),
+  ];
+  const entries = threadEntries.map((entry) => ({
+    entryId: `main-output:thread:${entry.entryId}`,
+    kind: "finding" as const,
+    preview: entry.text.split("\n")[0],
+    timestampMs: Date.parse(entry.createdAt),
+    topicKey: entry.topicKey,
+    threadEntryId: entry.entryId,
+  }));
+  const [target, other] = entries;
+  const snapshot: WorkspaceTopicReadSnapshot = {
+    workspaceId,
+    mainAgentId: agentId,
+    revision: 1,
+    watermarkEpoch: epoch,
+    watermarkSeq: 0,
+    watermarkTimestampMs: 0,
+    topics: [],
+    summary: { epoch, entries, unreadEntryIds: [target.entryId, other.entryId] },
+  };
+  const pendingThread = Promise.withResolvers<TopicThreadEntry[]>();
+  const harness = await setupHarness({
+    initialTail: tail,
+    deferredThreadEntries: pendingThread.promise,
+    topicReadSnapshot: snapshot,
+  });
+  const viewportBounds = () =>
+    host.querySelector('[data-testid="agent-chat-scroll"]')?.getBoundingClientRect();
+  const targetBounds = () =>
+    host
+      .querySelector('[data-history-row-id="thread:thread-only-target"]')
+      ?.getBoundingClientRect();
+  const accepted =
+    Promise.withResolvers<Awaited<ReturnType<DaemonClient["markWorkspaceTopicReadEntry"]>>>();
+  const mark = vi
+    .spyOn(client!, "markWorkspaceTopicReadEntry")
+    .mockImplementation(() => accepted.promise);
+  await openReportsDrawer();
+  const dot = page.getByTestId(`subagent-report-unread-dot-${target.entryId}`);
+  await expect.element(dot).toBeVisible();
+  expect(mark).not.toHaveBeenCalled();
+  await userEvent.click(page.getByTestId(`subagent-report-jump-${target.entryId}`));
+  expect(targetBounds()).toBeUndefined();
+  expect(mark).not.toHaveBeenCalled();
+  pendingThread.resolve(threadEntries);
+  await expect
+    .poll(() => host.querySelector('[data-subagent-report-highlighted="true"]')?.textContent)
+    .toContain(text);
+  await expect
+    .poll(() => {
+      const targetRect = targetBounds();
+      const viewport = viewportBounds();
+      return Boolean(
+        targetRect &&
+        viewport &&
+        targetRect.bottom > viewport.top &&
+        targetRect.top < viewport.bottom,
+      );
+    })
+    .toBe(true);
+  expect(mark).toHaveBeenCalledExactlyOnceWith({
+    workspaceId,
+    mainAgentId: agentId,
+    entryId: target.entryId,
+    epoch,
+    topicKey: target.topicKey,
+  });
+  await expect.element(dot).toBeVisible();
+  accepted.resolve({
+    requestId: "mark-thread-only",
+    snapshot: {
+      ...snapshot,
+      revision: 2,
+      summary: { ...snapshot.summary!, unreadEntryIds: [other.entryId] },
+    },
+    applied: true,
+    error: null,
+  });
+  await expect.element(dot).not.toBeInTheDocument();
+  await expect
+    .element(page.getByTestId(`subagent-report-unread-dot-${other.entryId}`))
+    .toBeVisible();
+  expect(harness.locateRequests).toEqual([]);
+});
 
 async function openReportsDrawer() {
   await expect

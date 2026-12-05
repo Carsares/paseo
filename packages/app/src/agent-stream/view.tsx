@@ -175,7 +175,9 @@ import type {
   TopicAnchorSummary,
   TopicThreadEntry,
   WorkspaceTaskSummary,
+  WorkspaceTopicReadOutput,
   WorkspaceTopicReadSnapshot,
+  WorkspaceTopicReadSummary,
 } from "@getpaseo/protocol/messages";
 import { classifyTopicCardReplies, projectTopicUnits, type TopicUnit } from "./topic-card/model";
 import {
@@ -185,7 +187,11 @@ import {
   type SeenTopicWatermark,
   type TopicViewportReadCap,
 } from "./topic-card/use-topic-viewport-read";
-import { markTopicReadOnHost, useWorkspaceTopicReadState } from "@/topic-read/queries";
+import {
+  markTopicReadOnHost,
+  markWorkspaceTopicReadEntryOnHost,
+  useWorkspaceTopicReadState,
+} from "@/topic-read/queries";
 import { workspaceTopicEntriesQueryKey } from "@/topic-threads/queries";
 import {
   buildTopicAgentKey,
@@ -211,7 +217,12 @@ import {
   type SubagentReportJumpLanding,
   type SubagentReportsController,
 } from "./subagent-reports";
-import { extractSubagentReportCorrelationId } from "./subagent-reports/model";
+import {
+  extractSubagentReportCorrelationId,
+  mergeThreadOnlyMainOutputs,
+  planMainOutputReportJump,
+  resolveVisibleUnreadMainOutputEntries,
+} from "./subagent-reports/model";
 import {
   buildSubagentReportLocatePlan,
   findLoadedAnchorItem,
@@ -219,7 +230,10 @@ import {
   findUniqueTimelineStreamItem,
   isPlainHumanPromptItem,
   locateAndMergeTimelineAnchor,
+  matchesLocateAnchorEntryType,
   matchesMainMessageReference,
+  planTimelineLocateWindowFetch,
+  readSessionAppliedTimeline,
   type ResolvedTimelineLocateAnchor,
   type SubagentReportLocatePlan,
 } from "./main-timeline-locate";
@@ -1287,6 +1301,135 @@ function doesHostSupportTimelineLocate(serverId: string): boolean {
   return client?.getLastServerInfoMessage?.()?.features?.agentTimelineLocate === true;
 }
 
+function isExactMainOutputFormalReply(item: StreamItem): boolean {
+  return item.kind === "assistant_message" && !item.turnCanceled;
+}
+
+function hasDirectAnchorInEntries(
+  entries: ReadonlyArray<{ seqEnd: number; item: { type: string } }>,
+  located: ResolvedTimelineLocateAnchor,
+): boolean {
+  return entries.some(
+    (entry) =>
+      entry.seqEnd === located.anchor.seq &&
+      matchesLocateAnchorEntryType(entry.item.type, located.anchor.kind),
+  );
+}
+
+async function alignDirectAnchorEpoch(input: {
+  serverId: string;
+  agentId: string;
+  located: ResolvedTimelineLocateAnchor;
+  runtime: ReturnType<typeof getHostRuntimeStore>;
+  isCurrentRequest: () => boolean;
+  epochGuard: {
+    onBeginOwnedEpochSwitch: (nextEpoch: string) => void;
+    onCommitOwnedEpochSwitch: (nextEpoch: string) => void;
+    onAbortOwnedEpochSwitch: () => void;
+  };
+}): Promise<"ready" | "aligned" | "error" | "cancelled"> {
+  const { serverId, agentId, located, runtime, isCurrentRequest, epochGuard } = input;
+  const beforeSnapshot = readSessionAppliedTimeline(serverId, agentId);
+  if (!beforeSnapshot || beforeSnapshot.cursor?.epoch === located.epoch) return "aligned";
+
+  let switched = false;
+  try {
+    const tailPage = await runtime.fetchAgentTimeline(serverId, agentId, planTimelineTailFetch(), {
+      canApply: (candidate) => {
+        const ok =
+          isCurrentRequest() &&
+          !candidate.error &&
+          !candidate.staleCursor &&
+          candidate.epoch === located.epoch;
+        if (ok) {
+          switched = true;
+          epochGuard.onBeginOwnedEpochSwitch(located.epoch);
+        }
+        return ok;
+      },
+    });
+    if (!isCurrentRequest()) {
+      if (switched) epochGuard.onAbortOwnedEpochSwitch();
+      return "cancelled";
+    }
+    if (!switched || tailPage.error || tailPage.epoch !== located.epoch) return "error";
+    epochGuard.onCommitOwnedEpochSwitch(located.epoch);
+  } catch {
+    if (switched) epochGuard.onAbortOwnedEpochSwitch();
+    return isCurrentRequest() ? "error" : "cancelled";
+  }
+
+  const afterSwitch = readSessionAppliedTimeline(serverId, agentId);
+  const alreadyLoaded =
+    afterSwitch?.cursor?.epoch === located.epoch &&
+    Boolean(
+      findLoadedAnchorItem(
+        {
+          sourceTail: afterSwitch.tail,
+          sourceHead: afterSwitch.head,
+          tail: afterSwitch.tail,
+          head: afterSwitch.head,
+        },
+        located,
+      ),
+    );
+  return alreadyLoaded ? "ready" : "aligned";
+}
+
+async function fetchAndMergeDirectTimelineAnchor(input: {
+  serverId: string;
+  agentId: string;
+  located: ResolvedTimelineLocateAnchor;
+  runtime: ReturnType<typeof getHostRuntimeStore>;
+  isCurrentRequest: () => boolean;
+  epochGuard: {
+    onBeginOwnedEpochSwitch: (nextEpoch: string) => void;
+    onCommitOwnedEpochSwitch: (nextEpoch: string) => void;
+    onAbortOwnedEpochSwitch: () => void;
+  };
+}): Promise<"ready" | "not_found" | "error" | "cancelled"> {
+  const { serverId, agentId, located, runtime, isCurrentRequest } = input;
+  if (!isCurrentRequest()) return "cancelled";
+
+  const aligned = await alignDirectAnchorEpoch(input);
+  if (aligned !== "aligned") return aligned;
+  if (!isCurrentRequest()) return "cancelled";
+
+  let applied = false;
+  let page: Awaited<ReturnType<typeof runtime.fetchAgentTimeline>>;
+  try {
+    page = await runtime.fetchAgentTimeline(
+      serverId,
+      agentId,
+      planTimelineLocateWindowFetch(located),
+      {
+        canApply: (candidate) => {
+          const snapshot = readSessionAppliedTimeline(serverId, agentId);
+          const epochAligned = snapshot === null || snapshot.cursor?.epoch === located.epoch;
+          const ok =
+            isCurrentRequest() &&
+            epochAligned &&
+            !candidate.error &&
+            !candidate.staleCursor &&
+            !candidate.reset &&
+            candidate.epoch === located.epoch &&
+            hasDirectAnchorInEntries(candidate.entries, located);
+          if (ok) applied = true;
+          return ok;
+        },
+      },
+    );
+  } catch {
+    return isCurrentRequest() ? "error" : "cancelled";
+  }
+  if (!isCurrentRequest()) return "cancelled";
+  if (page.error || page.epoch !== located.epoch || page.staleCursor || page.reset) {
+    return "error";
+  }
+  if (applied) return "ready";
+  return hasDirectAnchorInEntries(page.entries, located) ? "error" : "not_found";
+}
+
 interface PendingSubagentReportJump {
   readonly requestId: number;
   readonly coords: SubagentReportJumpCoords;
@@ -1295,26 +1438,66 @@ interface PendingSubagentReportJump {
   readonly onLanded: (landing?: SubagentReportJumpLanding) => void;
   readonly onFinished?: (outcome: SubagentReportJumpOutcome) => void;
   readonly locatePlan: SubagentReportLocatePlan | null;
+  readonly directAnchor: ResolvedTimelineLocateAnchor | null;
   readonly resolvedAnchor: ResolvedTimelineLocateAnchor | null;
   readonly resolvedLocalItemId: string | null;
   readonly landAsMainTarget: boolean;
+  readonly markReadOnLand: boolean;
 }
 
-type ReportJumpPlanDecision =
+export type ReportJumpPlanDecision =
   | { status: "reject" }
   | { status: "update_host" }
   | {
       status: "run";
       needsRemoteLocate: boolean;
       locatePlan: SubagentReportLocatePlan | null;
+      directAnchor: ResolvedTimelineLocateAnchor | null;
       resolvedLocalItemId: string | null;
       landAsMainTarget: boolean;
+      markReadOnLand: boolean;
     };
+
+function planMainOutputTimelineJumpDecision(input: {
+  report: SubagentReportEntry;
+  presentation: StreamPresentationResult;
+  resolvedServerId: string;
+  timelineEpoch: string | null;
+  isFetchingThreadEntries: boolean;
+}): ReportJumpPlanDecision {
+  const { report, presentation, resolvedServerId, timelineEpoch } = input;
+  const decision = planMainOutputReportJump({
+    report,
+    items: [
+      ...presentation.sourceTail,
+      ...presentation.sourceHead,
+      ...presentation.tail,
+      ...presentation.head,
+    ],
+    timelineEpoch,
+    supportsTimelineLocate: doesHostSupportTimelineLocate(resolvedServerId),
+    isFetchingThreadEntries: input.isFetchingThreadEntries,
+  });
+  if (decision.status !== "run") return decision;
+  return {
+    status: "run",
+    needsRemoteLocate: decision.needsRemoteLocate,
+    locatePlan: decision.locateMessageId
+      ? { reportIdentity: { messageId: decision.locateMessageId }, questionRootMessageId: null }
+      : null,
+    directAnchor: decision.directAnchor,
+    resolvedLocalItemId: decision.resolvedLocalItemId,
+    landAsMainTarget: true,
+    markReadOnLand: decision.markReadOnLand,
+  };
+}
 
 function planSubagentReportJump(input: {
   report: SubagentReportEntry;
   presentation: StreamPresentationResult;
   resolvedServerId: string;
+  timelineEpoch: string | null;
+  isFetchingThreadEntries: boolean;
   hideSubagentReportsInStream: boolean;
   isTurnActive: boolean;
   activeTurnId: string | null;
@@ -1323,10 +1506,20 @@ function planSubagentReportJump(input: {
     report,
     presentation,
     resolvedServerId,
+    timelineEpoch,
     hideSubagentReportsInStream,
     isTurnActive,
     activeTurnId,
   } = input;
+  if (report.entrySource === "main_output") {
+    return planMainOutputTimelineJumpDecision({
+      report,
+      presentation,
+      resolvedServerId,
+      timelineEpoch,
+      isFetchingThreadEntries: input.isFetchingThreadEntries,
+    });
+  }
   const loadedItem = findLoadedSubagentReportItem(presentation, report, resolvedServerId);
   const supportsLocate = doesHostSupportTimelineLocate(resolvedServerId);
 
@@ -1336,8 +1529,10 @@ function planSubagentReportJump(input: {
         status: "run",
         needsRemoteLocate: false,
         locatePlan: null,
+        directAnchor: null,
         resolvedLocalItemId: loadedItem.id,
         landAsMainTarget: false,
+        markReadOnLand: true,
       };
     }
     const plan = buildSubagentReportLocatePlan(report);
@@ -1349,8 +1544,10 @@ function planSubagentReportJump(input: {
         status: "run",
         needsRemoteLocate: true,
         locatePlan: plan,
+        directAnchor: null,
         resolvedLocalItemId: null,
         landAsMainTarget: true,
+        markReadOnLand: false,
       };
     }
     const target = resolveHiddenReportTimelineTarget({
@@ -1365,8 +1562,10 @@ function planSubagentReportJump(input: {
         status: "run",
         needsRemoteLocate: false,
         locatePlan: null,
+        directAnchor: null,
         resolvedLocalItemId: target.item.id,
         landAsMainTarget: true,
+        markReadOnLand: false,
       };
     }
     const rootMessageId = report.rootMessageId?.trim() || null;
@@ -1376,8 +1575,10 @@ function planSubagentReportJump(input: {
       status: "run",
       needsRemoteLocate: true,
       locatePlan: { reportIdentity: null, questionRootMessageId: rootMessageId },
+      directAnchor: null,
       resolvedLocalItemId: null,
       landAsMainTarget: true,
+      markReadOnLand: false,
     };
   }
 
@@ -1395,8 +1596,10 @@ function planSubagentReportJump(input: {
         status: "run",
         needsRemoteLocate: false,
         locatePlan: null,
+        directAnchor: null,
         resolvedLocalItemId: localQuestion.id,
         landAsMainTarget: true,
+        markReadOnLand: false,
       };
     }
   }
@@ -1405,9 +1608,38 @@ function planSubagentReportJump(input: {
     status: "run",
     needsRemoteLocate: true,
     locatePlan: plan,
+    directAnchor: null,
     resolvedLocalItemId: null,
     landAsMainTarget: true,
+    markReadOnLand: false,
   };
+}
+
+function resolveHiddenReportFallbackPromptId(input: {
+  report: SubagentReportEntry;
+  serverId: string;
+  presentation: StreamPresentationResult;
+  expectedEpoch: string | null;
+}): string | null {
+  const { report, serverId, presentation, expectedEpoch } = input;
+  if (report.entrySource === "main_output") return null;
+  const loadedReport = findLoadedSubagentReportItem(presentation, report, serverId);
+  const fallbackPrompt = loadedReport
+    ? resolveLoadedFallbackPromptItem({
+        loadedReportItem: loadedReport,
+        report,
+        presentation,
+      })
+    : null;
+  if (
+    !fallbackPrompt ||
+    (expectedEpoch !== null &&
+      fallbackPrompt.timelineCursor?.epoch &&
+      fallbackPrompt.timelineCursor.epoch !== expectedEpoch)
+  ) {
+    return null;
+  }
+  return fallbackPrompt.id;
 }
 
 function useSubagentReportTimelineJump(input: {
@@ -1415,6 +1647,8 @@ function useSubagentReportTimelineJump(input: {
   resolvedServerId: string;
   workspaceId: string;
   agentId: string;
+  timelineEpoch: string | null;
+  isFetchingThreadEntries: boolean;
   hideSubagentReportsInStream: boolean;
   isTurnActive: boolean;
   activeTurnId: string | null;
@@ -1438,6 +1672,7 @@ function useSubagentReportTimelineJump(input: {
     resolvedServerId,
     workspaceId,
     agentId,
+    timelineEpoch,
     hideSubagentReportsInStream,
     isTurnActive,
     activeTurnId,
@@ -1552,6 +1787,8 @@ function useSubagentReportTimelineJump(input: {
         report,
         presentation,
         resolvedServerId,
+        timelineEpoch,
+        isFetchingThreadEntries: input.isFetchingThreadEntries,
         hideSubagentReportsInStream,
         isTurnActive,
         activeTurnId,
@@ -1568,7 +1805,8 @@ function useSubagentReportTimelineJump(input: {
         onFinished?.("failed");
         return false;
       }
-      const { locatePlan, resolvedLocalItemId, landAsMainTarget } = decision;
+      const { locatePlan, directAnchor, resolvedLocalItemId, landAsMainTarget, markReadOnLand } =
+        decision;
       const nextJump: PendingSubagentReportJump = {
         requestId: counterRef.current,
         coords: {
@@ -1585,9 +1823,11 @@ function useSubagentReportTimelineJump(input: {
         onLanded,
         onFinished,
         locatePlan,
+        directAnchor,
         resolvedAnchor: null,
         resolvedLocalItemId,
         landAsMainTarget,
+        markReadOnLand,
       };
       pendingJumpRef.current = nextJump;
       setPendingJump(nextJump);
@@ -1681,8 +1921,10 @@ function useSubagentReportTimelineJump(input: {
       report,
       onLanded,
       locatePlan,
+      directAnchor,
       resolvedAnchor,
       landAsMainTarget,
+      markReadOnLand,
     } = pendingJump;
     if (!matchesJumpExpectedEpoch(epochState, resolvedAnchor?.epoch)) {
       finishJump(pendingJump, "cancelled");
@@ -1722,6 +1964,10 @@ function useSubagentReportTimelineJump(input: {
               finishJump(pendingJump, "cancelled");
               return;
             }
+            if (report.entrySource === "main_output" && !isExactMainOutputFormalReply(landedItem)) {
+              finishJump(pendingJump, "no_target", handleReportJumpNoTarget);
+              return;
+            }
             finishJump(pendingJump, "success", () => {
               if (landAsMainTarget || hideSubagentReportsInStream) {
                 onLanded({
@@ -1729,7 +1975,7 @@ function useSubagentReportTimelineJump(input: {
                     reportId: report.id,
                     streamItemId: landedItem.id,
                   },
-                  markRead: false,
+                  markRead: markReadOnLand,
                 });
               } else {
                 onLanded();
@@ -1752,7 +1998,14 @@ function useSubagentReportTimelineJump(input: {
       return;
     }
 
-    if (!locatePlan) {
+    if (!locatePlan && !directAnchor) {
+      if (
+        input.isFetchingThreadEntries &&
+        report.entrySource === "main_output" &&
+        report.threadEntryId &&
+        pendingJump.resolvedLocalItemId === `thread:${report.threadEntryId}`
+      )
+        return;
       finishJump(pendingJump, "no_target", handleReportJumpNoTarget);
       return;
     }
@@ -1762,39 +2015,60 @@ function useSubagentReportTimelineJump(input: {
       const runtime = getHostRuntimeStore();
       const client = runtime.getClient(coords.serverId);
       const isCurrentRequest = () => isJumpContextCurrent(pendingJump);
+      const ownedEpochGuard = {
+        expectedEpoch: epochState.expectedEpoch,
+        onBeginOwnedEpochSwitch: (nextEpoch: string) => {
+          if (!isJumpContextCurrent(pendingJump)) return;
+          epochState.pendingOwnedEpoch = nextEpoch;
+        },
+        onCommitOwnedEpochSwitch: (nextEpoch: string) => {
+          if (epochState.settled || counterRef.current !== requestId) return;
+          epochState.expectedEpoch = nextEpoch;
+          epochState.pendingOwnedEpoch = null;
+        },
+        onAbortOwnedEpochSwitch: () => {
+          if (epochState.settled || counterRef.current !== requestId) return;
+          epochState.pendingOwnedEpoch = null;
+        },
+      };
       void (async () => {
-        const result = await locateAndMergeTimelineAnchor({
-          serverId: coords.serverId,
-          agentId: coords.agentId,
-          plan: locatePlan,
-          supportsLocate: doesHostSupportTimelineLocate(coords.serverId),
-          client,
-          runtime,
-          getPresentation: () => presentationRef.current,
-          isCurrentRequest,
-          epochGuard: {
-            expectedEpoch: epochState.expectedEpoch,
-            onBeginOwnedEpochSwitch: (nextEpoch) => {
-              if (!isJumpContextCurrent(pendingJump)) return;
-              epochState.pendingOwnedEpoch = nextEpoch;
-            },
-            onCommitOwnedEpochSwitch: (nextEpoch) => {
-              if (epochState.settled || counterRef.current !== requestId) return;
-              epochState.expectedEpoch = nextEpoch;
-              epochState.pendingOwnedEpoch = null;
-            },
-            onAbortOwnedEpochSwitch: () => {
-              if (epochState.settled || counterRef.current !== requestId) return;
-              epochState.pendingOwnedEpoch = null;
-            },
-          },
-        });
+        const result = directAnchor
+          ? await fetchAndMergeDirectTimelineAnchor({
+              serverId: coords.serverId,
+              agentId: coords.agentId,
+              located: directAnchor,
+              runtime,
+              isCurrentRequest,
+              epochGuard: ownedEpochGuard,
+            }).then((status) =>
+              status === "ready"
+                ? ({ status: "ready", located: directAnchor } as const)
+                : { status },
+            )
+          : await locateAndMergeTimelineAnchor({
+              serverId: coords.serverId,
+              agentId: coords.agentId,
+              plan: locatePlan!,
+              supportsLocate: doesHostSupportTimelineLocate(coords.serverId),
+              client,
+              runtime,
+              getPresentation: () => presentationRef.current,
+              isCurrentRequest,
+              epochGuard: ownedEpochGuard,
+            });
         if (inFlightRef.current === requestId) inFlightRef.current = null;
         if (!isCurrentRequest() || result.status === "cancelled") {
           finishJump(pendingJump, "cancelled");
           return;
         }
         if (result.status === "ready") {
+          if (
+            report.entrySource === "main_output" &&
+            result.located.anchor.kind !== "assistant_reply"
+          ) {
+            finishJump(pendingJump, "no_target", handleReportJumpNoTarget);
+            return;
+          }
           settledRef.current = requestId;
           setPendingJump((current) =>
             current?.requestId === requestId
@@ -1805,6 +2079,10 @@ function useSubagentReportTimelineJump(input: {
           return;
         }
         if (result.status === "loaded_local") {
+          if (report.entrySource === "main_output" && !isExactMainOutputFormalReply(result.item)) {
+            finishJump(pendingJump, "no_target", handleReportJumpNoTarget);
+            return;
+          }
           settledRef.current = requestId;
           setPendingJump((current) =>
             current?.requestId === requestId
@@ -1817,30 +2095,19 @@ function useSubagentReportTimelineJump(input: {
         if (result.status === "not_found" && hideSubagentReportsInStream) {
           // Server confirmed there is no completedReply for this report (e.g., interrupted turn
           // left partial assistant text) and no rootMessageId anchor was found. Fall back ONLY
-          // to a confirmed same-turn human prompt if loaded — never to partial assistant text.
-          const currentPresentation = presentationRef.current;
-          const loadedReport = findLoadedSubagentReportItem(
-            currentPresentation,
+          // to a confirmed same-turn human prompt for hidden raw subagent reports — never for
+          // server-backed main_output entries and never to partial assistant text.
+          const fallbackPromptId = resolveHiddenReportFallbackPromptId({
             report,
-            coords.serverId,
-          );
-          const fallbackPrompt = loadedReport
-            ? resolveLoadedFallbackPromptItem({
-                loadedReportItem: loadedReport,
-                report,
-                presentation: currentPresentation,
-              })
-            : null;
-          if (
-            fallbackPrompt &&
-            (epochState.expectedEpoch === null ||
-              !fallbackPrompt.timelineCursor?.epoch ||
-              fallbackPrompt.timelineCursor.epoch === epochState.expectedEpoch)
-          ) {
+            serverId: coords.serverId,
+            presentation: presentationRef.current,
+            expectedEpoch: epochState.expectedEpoch,
+          });
+          if (fallbackPromptId) {
             settledRef.current = requestId;
             setPendingJump((current) =>
               current?.requestId === requestId
-                ? { ...current, resolvedLocalItemId: fallbackPrompt.id, landAsMainTarget: true }
+                ? { ...current, resolvedLocalItemId: fallbackPromptId, landAsMainTarget: true }
                 : current,
             );
             setFetchTick((value) => value + 1);
@@ -1869,6 +2136,7 @@ function useSubagentReportTimelineJump(input: {
     handleUpdateHostForLocate,
     hideSubagentReportsInStream,
     isActive,
+    input.isFetchingThreadEntries,
     isJumpContextCurrent,
     isTurnActive,
     mountedMessageIds,
@@ -2640,6 +2908,8 @@ function useTimelineSubagentReportsSection(input: {
   isActive: boolean;
   resolvedServerId: string;
   agentId: string;
+  timelineEpoch: string | null;
+  isFetchingThreadEntries: boolean;
   presentation: StreamPresentationResult;
   mountedMessageIds: { has: (messageId: string) => boolean };
   revealLoadedMessage: (messageId: string) => boolean;
@@ -2662,6 +2932,7 @@ function useTimelineSubagentReportsSection(input: {
   outlineInset: number;
 }) {
   const isAppActivelyFocused = useAppActivelyFocused();
+  const [programmaticJumpSeq, setProgrammaticJumpSeq] = useState(0);
 
   const workspaceId = input.subagentReportsConfig?.workspaceId ?? "";
   const workspaceHasTopic = input.subagentReportsConfig?.workspaceHasTopic ?? false;
@@ -2678,6 +2949,8 @@ function useTimelineSubagentReportsSection(input: {
     resolvedServerId: input.resolvedServerId,
     workspaceId,
     agentId: input.agentId,
+    timelineEpoch: input.timelineEpoch,
+    isFetchingThreadEntries: input.isFetchingThreadEntries,
     hideSubagentReportsInStream: input.hideSubagentReportsInStream,
     isTurnActive: input.isTurnActive,
     activeTurnId: input.activeTurnId,
@@ -2695,8 +2968,10 @@ function useTimelineSubagentReportsSection(input: {
   });
 
   const handleJumpToSubagentReport = useStableEvent(
-    (report: SubagentReportEntry, onLanded: (landing?: SubagentReportJumpLanding) => void) =>
-      startTimelineReportJump(report, onLanded),
+    (report: SubagentReportEntry, onLanded: (landing?: SubagentReportJumpLanding) => void) => {
+      setProgrammaticJumpSeq((value) => value + 1);
+      return startTimelineReportJump(report, onLanded);
+    },
   );
 
   const subagentReports = useResolvedSubagentReportsController({
@@ -2708,6 +2983,7 @@ function useTimelineSubagentReportsSection(input: {
     isPaneFocused,
     onFocusPane,
     items: input.reportItems,
+    timelineEpoch: input.timelineEpoch,
     panelWidth,
     contentMaxWidth: input.contentMaxWidth,
     outlineInset: input.outlineInset,
@@ -2767,6 +3043,7 @@ function useTimelineSubagentReportsSection(input: {
     activePromptBarGutters,
     activePromptBarBackdropLeft: subagentReports.isWideRailDocked ? subagentReports.railEnd : 0,
     onVisibleRowIdsChange: subagentReports.enabled ? onVisibleRowIdsChange : undefined,
+    programmaticJumpSeq,
   };
 }
 
@@ -3297,10 +3574,142 @@ function useTopicViewportAutoReadTimers(input: {
   ]);
 }
 
+function useTopicEntryViewportAutoReadTimers(input: {
+  useTopicReadEntries: boolean;
+  canAdvance: boolean;
+  canAdvanceRef: RefObject<boolean>;
+  userScrollEngaged: boolean;
+  userScrollEngagedRef: RefObject<boolean>;
+  queryClient: ReturnType<typeof useQueryClient>;
+  serverId: string;
+  workspaceId: string;
+  agentId: string;
+  summary: WorkspaceTopicReadSummary | null;
+  visibleUnreadEntries: readonly WorkspaceTopicReadOutput[];
+}) {
+  const {
+    useTopicReadEntries,
+    canAdvance,
+    canAdvanceRef,
+    userScrollEngaged,
+    userScrollEngagedRef,
+    queryClient,
+    serverId,
+    workspaceId,
+    agentId,
+    summary,
+    visibleUnreadEntries,
+  } = input;
+  const timersRef = useRef(
+    new Map<string, { token: string; timerId: ReturnType<typeof setTimeout> }>(),
+  );
+  const attemptedTokensRef = useRef(new Map<string, string>());
+  const latestSummaryRef = useRef(summary);
+  latestSummaryRef.current = summary;
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    const attempted = attemptedTokensRef.current;
+    return () => {
+      for (const entry of timers.values()) clearTimeout(entry.timerId);
+      timers.clear();
+      attempted.clear();
+    };
+  }, [agentId, serverId, workspaceId]);
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    const attempted = attemptedTokensRef.current;
+    if (
+      !useTopicReadEntries ||
+      !canAdvance ||
+      !userScrollEngaged ||
+      !summary ||
+      visibleUnreadEntries.length === 0
+    ) {
+      for (const entry of timers.values()) clearTimeout(entry.timerId);
+      timers.clear();
+      if (visibleUnreadEntries.length === 0) {
+        attempted.clear();
+      }
+      return;
+    }
+
+    const summaryEpoch = summary.epoch;
+    const activeByEntryId = new Map<string, { entry: WorkspaceTopicReadOutput; token: string }>();
+    for (const entry of visibleUnreadEntries) {
+      activeByEntryId.set(entry.entryId, {
+        entry,
+        token: JSON.stringify([entry.entryId, summaryEpoch]),
+      });
+    }
+
+    for (const [entryId, running] of timers.entries()) {
+      const next = activeByEntryId.get(entryId);
+      if (!next || next.token !== running.token) {
+        clearTimeout(running.timerId);
+        timers.delete(entryId);
+      }
+    }
+
+    // Clear attempted tokens only after the entry leaves the visible viewport so a rejected
+    // (`applied: false`) or failed mutation never loops while the item stays on screen.
+    for (const entryId of attempted.keys()) {
+      if (!activeByEntryId.has(entryId)) {
+        attempted.delete(entryId);
+      }
+    }
+
+    for (const { entry, token } of activeByEntryId.values()) {
+      if (attempted.get(entry.entryId) === token) continue;
+      if (timers.get(entry.entryId)?.token === token) continue;
+      const timerId = setTimeout(() => {
+        if (timers.get(entry.entryId)?.timerId === timerId) {
+          timers.delete(entry.entryId);
+        }
+        if (!canAdvanceRef.current || !userScrollEngagedRef.current || !getIsAppActivelyFocused()) {
+          return;
+        }
+        const liveSummary = latestSummaryRef.current;
+        if (
+          !liveSummary ||
+          liveSummary.epoch !== summaryEpoch ||
+          !liveSummary.unreadEntryIds.includes(entry.entryId)
+        ) {
+          return;
+        }
+        attempted.set(entry.entryId, token);
+        void markWorkspaceTopicReadEntryOnHost({
+          queryClient,
+          serverId,
+          workspaceId,
+          mainAgentId: agentId,
+          entryId: entry.entryId,
+          epoch: summaryEpoch,
+        }).catch(() => undefined);
+      }, TOPIC_VIEWPORT_AUTO_READ_MS);
+      timers.set(entry.entryId, { token, timerId });
+    }
+  }, [
+    agentId,
+    canAdvance,
+    canAdvanceRef,
+    queryClient,
+    serverId,
+    summary,
+    useTopicReadEntries,
+    userScrollEngaged,
+    userScrollEngagedRef,
+    visibleUnreadEntries,
+    workspaceId,
+  ]);
+}
+
 function resolveMainViewportReadModes(input: {
   isMainControl: boolean | undefined;
   subagentReportsConfig?: AgentStreamViewProps["subagentReportsConfig"];
   fallbackWorkspaceId?: string;
+  supportsTopicReadEntries: boolean;
   supportsTopicReadState: boolean;
   supportsGuardedAttentionClear: boolean;
 }) {
@@ -3308,11 +3717,16 @@ function resolveMainViewportReadModes(input: {
   const workspaceId = input.subagentReportsConfig?.workspaceId ?? input.fallbackWorkspaceId ?? "";
   const workspaceHasTopic = input.subagentReportsConfig?.workspaceHasTopic ?? false;
   const eligible = Boolean(input.isMainControl && workspaceId);
-  const useTopicRead = eligible && workspaceHasTopic && input.supportsTopicReadState;
+  const useTopicReadEntries = eligible && workspaceHasTopic && input.supportsTopicReadEntries;
+  const useLegacyTopicRead =
+    eligible && workspaceHasTopic && input.supportsTopicReadState && !useTopicReadEntries;
+  const useTopicRead = useTopicReadEntries || useLegacyTopicRead;
   const useLegacyMainRead = eligible && !workspaceHasTopic && input.supportsGuardedAttentionClear;
   return {
     isPaneFocused,
     workspaceId,
+    useTopicReadEntries,
+    useLegacyTopicRead,
     useTopicRead,
     useLegacyMainRead,
     enabled: useTopicRead || useLegacyMainRead,
@@ -3350,49 +3764,323 @@ function useCachedWorkspaceTopicEntries(
     : undefined;
 }
 
+function useTimelineWithThreadOutputs(input: {
+  isMainControl: boolean | undefined;
+  directoryEnabled: boolean;
+  isActive: boolean;
+  serverId: string;
+  workspaceId: AgentStreamViewProps["context"]["workspaceId"];
+  subagentReportsConfig: AgentStreamViewProps["subagentReportsConfig"];
+  agentId: string;
+  tail: StreamItem[];
+  head: StreamItem[] | undefined;
+  timelineEpoch: string | null;
+}) {
+  const {
+    isMainControl,
+    directoryEnabled,
+    isActive,
+    serverId,
+    agentId,
+    tail,
+    head,
+    timelineEpoch,
+  } = input;
+  const workspaceId = input.subagentReportsConfig?.workspaceId ?? input.workspaceId ?? "";
+  const enabled = Boolean(isMainControl && directoryEnabled);
+  const state = useWorkspaceTopicReadState(
+    serverId,
+    workspaceId,
+    enabled ? agentId : null,
+    isActive,
+  );
+  const summary = state.entriesSupported ? state.snapshot?.summary : undefined;
+  const queryClient = useQueryClient();
+  const entries = useCachedWorkspaceTopicEntries(
+    queryClient,
+    enabled,
+    serverId,
+    workspaceId,
+    agentId,
+  );
+  const items = useMemo(
+    () =>
+      summary && entries
+        ? mergeThreadOnlyMainOutputs({
+            tail,
+            head: head ?? EMPTY_STREAM_HEAD,
+            threadEntries: entries,
+            summary,
+            timelineEpoch,
+          })
+        : tail,
+    [entries, head, summary, tail, timelineEpoch],
+  );
+  const isFetchingThreadEntries =
+    enabled &&
+    queryClient.getQueryState(workspaceTopicEntriesQueryKey(serverId, workspaceId, agentId))
+      ?.fetchStatus === "fetching";
+  return { items, isFetchingThreadEntries };
+}
+
+function useEntryViewportScrollEngagement(input: {
+  useTopicReadEntries: boolean;
+  isActive: boolean;
+  isPaneFocused: boolean;
+  isAppActivelyFocused: boolean;
+  isInitialHistoryLoading: boolean;
+  canAdvanceEntriesRef: RefObject<boolean>;
+  programmaticJumpSeq: number;
+  serverId: string;
+  workspaceId: string;
+  agentId: string;
+  streamViewportHostNode: View | null;
+  subscribeToScrollIntent: (listener: () => void) => () => void;
+}) {
+  const {
+    useTopicReadEntries,
+    isActive,
+    isPaneFocused,
+    isAppActivelyFocused,
+    isInitialHistoryLoading,
+    canAdvanceEntriesRef,
+    programmaticJumpSeq,
+    serverId,
+    workspaceId,
+    agentId,
+    streamViewportHostNode,
+    subscribeToScrollIntent,
+  } = input;
+  // Entry-backed viewport dwell requires genuine user scroll engagement after mount/tab entry,
+  // focus loss, or any programmatic jump so initial positioning or background focus never wipes the screen.
+  const [userScrollEngaged, setUserScrollEngaged] = useState(false);
+  const userScrollEngagedRef = useRef(false);
+
+  const disarm = useCallback(() => {
+    userScrollEngagedRef.current = false;
+    setUserScrollEngaged(false);
+  }, []);
+
+  const markUserScrollEngaged = useStableEvent(() => {
+    if (!canAdvanceEntriesRef.current || !getIsAppActivelyFocused()) return;
+    if (userScrollEngagedRef.current) return;
+    userScrollEngagedRef.current = true;
+    setUserScrollEngaged(true);
+  });
+
+  useEffect(() => {
+    disarm();
+  }, [agentId, disarm, isActive, programmaticJumpSeq, serverId, useTopicReadEntries, workspaceId]);
+
+  useEffect(() => {
+    if (isInitialHistoryLoading || !isPaneFocused || !isAppActivelyFocused) {
+      disarm();
+    }
+  }, [disarm, isAppActivelyFocused, isInitialHistoryLoading, isPaneFocused]);
+
+  useEffect(() => {
+    if (!useTopicReadEntries || !isActive) return;
+    return subscribeAppActiveFocus((focused) => {
+      if (!focused) disarm();
+    });
+  }, [disarm, isActive, useTopicReadEntries]);
+
+  useEffect(() => {
+    if (!useTopicReadEntries || !isActive) return;
+    return subscribeToScrollIntent(markUserScrollEngaged);
+  }, [
+    agentId,
+    isActive,
+    isInitialHistoryLoading,
+    markUserScrollEngaged,
+    serverId,
+    streamViewportHostNode,
+    subscribeToScrollIntent,
+    useTopicReadEntries,
+    workspaceId,
+  ]);
+
+  return { userScrollEngaged, userScrollEngagedRef, markUserScrollEngaged };
+}
+
+function useEntryTimelineViewportAutoRead(input: {
+  useTopicReadEntries: boolean;
+  entriesSupported: boolean;
+  isActive: boolean;
+  isPaneFocused: boolean;
+  isAppActivelyFocused: boolean;
+  isInitialHistoryLoading: boolean;
+  isAuthoritativeHistoryReady: boolean;
+  cap: TopicViewportReadCap | null;
+  programmaticJumpSeq: number;
+  queryClient: ReturnType<typeof useQueryClient>;
+  serverId: string;
+  workspaceId: string;
+  agentId: string;
+  timelineEpoch: string | null;
+  summary: WorkspaceTopicReadSummary | null;
+  visibleRowIds: readonly string[];
+  displayedRows: readonly StreamItem[];
+  threadEntries?: readonly TopicThreadEntry[];
+  streamViewportHostNode: View | null;
+  subscribeToScrollIntent: (listener: () => void) => () => void;
+}) {
+  const {
+    useTopicReadEntries,
+    entriesSupported,
+    isActive,
+    isPaneFocused,
+    isAppActivelyFocused,
+    isInitialHistoryLoading,
+    isAuthoritativeHistoryReady,
+    cap,
+    programmaticJumpSeq,
+    queryClient,
+    serverId,
+    workspaceId,
+    agentId,
+    timelineEpoch,
+    summary,
+    visibleRowIds,
+    displayedRows,
+    threadEntries,
+    streamViewportHostNode,
+    subscribeToScrollIntent,
+  } = input;
+
+  const activeEntriesMode = useTopicReadEntries && entriesSupported;
+  const capReadyForEntries = cap?.active ? cap.ready : true;
+  const canAdvanceEntries = Boolean(
+    activeEntriesMode &&
+    isActive &&
+    isPaneFocused &&
+    isAppActivelyFocused &&
+    !isInitialHistoryLoading &&
+    isAuthoritativeHistoryReady &&
+    capReadyForEntries,
+  );
+  const canAdvanceEntriesRef = useRef(canAdvanceEntries);
+  canAdvanceEntriesRef.current = canAdvanceEntries;
+
+  const { userScrollEngaged, userScrollEngagedRef, markUserScrollEngaged } =
+    useEntryViewportScrollEngagement({
+      useTopicReadEntries: activeEntriesMode,
+      isActive,
+      isPaneFocused,
+      isAppActivelyFocused,
+      isInitialHistoryLoading,
+      canAdvanceEntriesRef,
+      programmaticJumpSeq,
+      serverId,
+      workspaceId,
+      agentId,
+      streamViewportHostNode,
+      subscribeToScrollIntent,
+    });
+
+  const activeTopicReadSummary = activeEntriesMode ? summary : null;
+  const visibleUnreadEntries = useMemo(() => {
+    if (!canAdvanceEntries || !userScrollEngaged || !activeTopicReadSummary) return [];
+    return resolveVisibleUnreadMainOutputEntries({
+      visibleRowIds,
+      displayedRows,
+      topicReadSummary: activeTopicReadSummary,
+      timelineEpoch,
+      threadEntries,
+    });
+  }, [
+    activeTopicReadSummary,
+    canAdvanceEntries,
+    displayedRows,
+    threadEntries,
+    timelineEpoch,
+    userScrollEngaged,
+    visibleRowIds,
+  ]);
+
+  useTopicEntryViewportAutoReadTimers({
+    useTopicReadEntries: activeEntriesMode,
+    canAdvance: canAdvanceEntries,
+    canAdvanceRef: canAdvanceEntriesRef,
+    userScrollEngaged,
+    userScrollEngagedRef,
+    queryClient,
+    serverId,
+    workspaceId,
+    agentId,
+    summary: activeTopicReadSummary,
+    visibleUnreadEntries,
+  });
+
+  return { markUserScrollEngaged };
+}
+
 function useMainTimelineViewportRead(input: {
   isMainControl: boolean | undefined;
   isActive: boolean;
+  isInitialHistoryLoading: boolean;
+  isAuthoritativeHistoryReady: boolean;
   subagentReportsConfig?: AgentStreamViewProps["subagentReportsConfig"];
   fallbackWorkspaceId?: string;
   serverId: string;
   agentId: string;
+  timelineEpoch: string | null;
   items: readonly StreamItem[];
+  displayedRows: readonly StreamItem[];
   isTurnActive: boolean;
   timelineSubagentTasks?: AgentStreamViewProps["timelineSubagentTasks"];
   timelineSubagentAnchors?: AgentStreamViewProps["timelineSubagentAnchors"];
   client: DaemonClient | null;
   subagentReportsEnabled: boolean;
+  programmaticJumpSeq: number;
+  streamViewportHostNode: View | null;
+  subscribeToScrollIntent: (listener: () => void) => () => void;
   onSubagentReportVisibleRowIdsChange?: (visibleRowIds: readonly string[]) => void;
 }) {
   const {
     isMainControl,
     isActive,
+    isInitialHistoryLoading,
+    isAuthoritativeHistoryReady,
     subagentReportsConfig,
     fallbackWorkspaceId,
     serverId,
     agentId,
+    timelineEpoch,
     items,
+    displayedRows,
     isTurnActive,
     timelineSubagentTasks,
     timelineSubagentAnchors,
     client,
     onSubagentReportVisibleRowIdsChange,
     subagentReportsEnabled,
+    programmaticJumpSeq,
+    streamViewportHostNode,
+    subscribeToScrollIntent,
   } = input;
   const queryClient = useQueryClient();
   const isAppActivelyFocused = useAppActivelyFocused();
   const cap = useContext(TopicViewportReadCapContext);
+  const supportsTopicReadEntries = useHostFeature(serverId, "workspaceTopicReadEntries");
   const supportsTopicReadState = useHostFeature(serverId, "workspaceTopicReadState");
   const supportsGuardedAttentionClear = useHostFeature(serverId, "teamConclusionAttention");
-  const { isPaneFocused, workspaceId, useTopicRead, useLegacyMainRead, enabled } =
-    resolveMainViewportReadModes({
-      isMainControl,
-      subagentReportsConfig,
-      fallbackWorkspaceId,
-      supportsTopicReadState,
-      supportsGuardedAttentionClear,
-    });
+  const {
+    isPaneFocused,
+    workspaceId,
+    useTopicReadEntries,
+    useLegacyTopicRead,
+    useTopicRead,
+    useLegacyMainRead,
+    enabled,
+  } = resolveMainViewportReadModes({
+    isMainControl,
+    subagentReportsConfig,
+    fallbackWorkspaceId,
+    supportsTopicReadEntries,
+    supportsTopicReadState,
+    supportsGuardedAttentionClear,
+  });
 
   const [visibleRowIds, setVisibleRowIds] = useState<readonly string[]>([]);
   const reportVisibleRowIds = useStableEvent((nextIds: readonly string[]) => {
@@ -3426,15 +4114,38 @@ function useMainTimelineViewportRead(input: {
     useShallow((state) => selectMainViewportReadAgentMeta(state, serverId, agentId)),
   );
 
-  const canAdvance = Boolean(
+  const canAdvanceLegacy = Boolean(
     enabled && isActive && isPaneFocused && isAppActivelyFocused && cap?.ready,
   );
-  const canAdvanceRef = useRef(canAdvance);
-  canAdvanceRef.current = canAdvance;
+  const canAdvanceLegacyRef = useRef(canAdvanceLegacy);
+  canAdvanceLegacyRef.current = canAdvanceLegacy;
+
+  const { markUserScrollEngaged } = useEntryTimelineViewportAutoRead({
+    useTopicReadEntries,
+    entriesSupported: topicReadState.entriesSupported,
+    isActive,
+    isPaneFocused,
+    isAppActivelyFocused,
+    isInitialHistoryLoading,
+    isAuthoritativeHistoryReady,
+    cap,
+    programmaticJumpSeq,
+    queryClient,
+    serverId,
+    workspaceId,
+    agentId,
+    timelineEpoch,
+    summary: topicReadState.snapshot?.summary ?? null,
+    visibleRowIds,
+    displayedRows,
+    threadEntries: cachedThreadEntries,
+    streamViewportHostNode,
+    subscribeToScrollIntent,
+  });
 
   const visibleRowIdSet = useMemo(() => new Set(visibleRowIds), [visibleRowIds]);
   const visibleTopicCandidates = useMemo(() => {
-    if (!useTopicRead || !canAdvance || !topicReadState.snapshot) return [];
+    if (!useLegacyTopicRead || !canAdvanceLegacy || !topicReadState.snapshot) return [];
     return computeVisibleMainConclusionWatermarks({
       serverId,
       items,
@@ -3450,7 +4161,7 @@ function useMainTimelineViewportRead(input: {
   }, [
     agentMeta.pendingInboxItems,
     cachedThreadEntries,
-    canAdvance,
+    canAdvanceLegacy,
     cap,
     isTurnActive,
     items,
@@ -3458,14 +4169,14 @@ function useMainTimelineViewportRead(input: {
     timelineSubagentAnchors,
     timelineSubagentTasks,
     topicReadState.snapshot,
-    useTopicRead,
+    useLegacyTopicRead,
     visibleRowIdSet,
   ]);
 
   useTopicViewportAutoReadTimers({
-    useTopicRead,
-    canAdvance,
-    canAdvanceRef,
+    useTopicRead: useLegacyTopicRead,
+    canAdvance: canAdvanceLegacy,
+    canAdvanceRef: canAdvanceLegacyRef,
     queryClient,
     serverId,
     workspaceId,
@@ -3475,8 +4186,8 @@ function useMainTimelineViewportRead(input: {
 
   useLegacyMainViewportAutoRead({
     useLegacyMainRead,
-    canAdvance,
-    canAdvanceRef,
+    canAdvance: canAdvanceLegacy,
+    canAdvanceRef: canAdvanceLegacyRef,
     client,
     serverId,
     workspaceId,
@@ -3495,6 +4206,7 @@ function useMainTimelineViewportRead(input: {
   return {
     enabled,
     reportVisibleRowIds,
+    markUserScrollEngaged,
     onVisibleRowIdsChange:
       subagentReportsEnabled || enabled ? handleCombinedVisibleRowIdsChange : undefined,
   };
@@ -3547,6 +4259,9 @@ function renderSubagentReportsOverlay(
         railWidth={controller.railWidth}
         groups={controller.groups}
         totalCount={controller.totalCount}
+        unreadCount={controller.unreadCount}
+        canMarkAllRead={controller.canMarkAllRead}
+        isMarkingAllRead={controller.isMarkingAllRead}
         sortBy={controller.sortBy}
         groupPages={controller.groupPages}
         collapsedGroups={controller.collapsedGroups}
@@ -3556,6 +4271,7 @@ function renderSubagentReportsOverlay(
         onChangeGroupPage={controller.setGroupPage}
         onSelectReport={controller.handleSelectReport}
         onOpenSubagent={controller.handleOpenSubagent}
+        onMarkAllRead={controller.handleMarkAllRead}
       />
       <SubagentReportDrawer
         open={controller.drawerOpen}
@@ -3566,6 +4282,9 @@ function renderSubagentReportsOverlay(
         bottomClearance={drawerBottomClearance}
         groups={controller.groups}
         totalCount={controller.totalCount}
+        unreadCount={controller.unreadCount}
+        canMarkAllRead={controller.canMarkAllRead}
+        isMarkingAllRead={controller.isMarkingAllRead}
         sortBy={controller.sortBy}
         groupPages={controller.groupPages}
         collapsedGroups={controller.collapsedGroups}
@@ -3575,6 +4294,7 @@ function renderSubagentReportsOverlay(
         onChangeGroupPage={controller.setGroupPage}
         onSelectReport={controller.handleSelectReport}
         onOpenSubagent={controller.handleOpenSubagent}
+        onMarkAllRead={controller.handleMarkAllRead}
       />
     </>
   );
@@ -3780,7 +4500,10 @@ function useResolvedSubagentReportGate(input: {
   hideSubagentReportsInStream: boolean | undefined;
 }) {
   const resolvedServerId = input.serverId ?? input.contextServerId ?? "";
-  // Single capability result decides both the subagent report directory and hiding raw reports.
+  // COMPAT(subagentReportKinds): added after v0.17.4, remove gate after 2027-06-03.
+  const supportsSubagentReportKinds = useHostFeature(resolvedServerId, "subagentReportKinds");
+  // Single capability result decides the subagent report directory; raw reports hide only when
+  // `subagentReportKinds` is advertised by the host.
   const subagentReportDirectoryEnabled = useSubagentReportsDirectoryEnabled({
     enabled: Boolean(input.subagentReportsConfig?.workspaceId),
     serverId: resolvedServerId,
@@ -3791,7 +4514,9 @@ function useResolvedSubagentReportGate(input: {
     resolvedServerId,
     subagentReportDirectoryEnabled,
     hideSubagentReports:
-      Boolean(input.hideSubagentReportsInStream) && subagentReportDirectoryEnabled,
+      Boolean(input.hideSubagentReportsInStream) &&
+      subagentReportDirectoryEnabled &&
+      supportsSubagentReportKinds,
   };
 }
 
@@ -4027,6 +4752,19 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     // the component reads the current (fresh) streamItems/streamHead from props.
     const effectiveStreamItems = useRetainedValue(streamItems, isActive, presenters.scope);
     const effectiveStreamHead = useRetainedValue(streamHead, isActive, presenters.scope);
+    const { items: streamItemsWithThreadOutputs, isFetchingThreadEntries } =
+      useTimelineWithThreadOutputs({
+        isMainControl,
+        directoryEnabled: subagentReportDirectoryEnabled,
+        isActive,
+        serverId: resolvedServerId,
+        workspaceId: context.workspaceId,
+        subagentReportsConfig,
+        agentId,
+        tail: effectiveStreamItems,
+        head: effectiveStreamHead,
+        timelineEpoch,
+      });
     const effectiveTurnPresentation = useRetainedValue(
       turnPresentation,
       isActive,
@@ -4057,7 +4795,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
         zenRestoration.observer.restore(zenRestoration.boundaries);
       }
       const input = {
-        tail: effectiveStreamItems,
+        tail: streamItemsWithThreadOutputs,
         head: effectiveStreamHead ?? EMPTY_STREAM_HEAD,
         transform: transformTimelineItem,
         display: chatDisplay,
@@ -4089,7 +4827,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     }, [
       presenters,
       zenRestoration,
-      effectiveStreamItems,
+      streamItemsWithThreadOutputs,
       effectiveStreamHead,
       transformTimelineItem,
       chatDisplay,
@@ -4118,7 +4856,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       loadOlder,
     } = useStreamHistoryWindow({
       items: persistentHistory.tail,
-      sourceItems: effectiveStreamItems,
+      sourceItems: streamItemsWithThreadOutputs,
       scope: presenters.scope,
       replacements: persistentHistory.readingRowReplacements,
       loadRemoteOlder,
@@ -4891,6 +5629,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       activePromptBarGutters,
       activePromptBarBackdropLeft,
       onVisibleRowIdsChange: handleSubagentReportVisibleRowIdsChange,
+      programmaticJumpSeq,
     } = useTimelineSubagentReportsSection({
       subagentReportsConfig,
       subagentReportDirectoryEnabled,
@@ -4900,6 +5639,8 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       isActive,
       resolvedServerId,
       agentId,
+      timelineEpoch,
+      isFetchingThreadEntries,
       presentation,
       mountedMessageIds,
       revealLoadedMessage,
@@ -4921,19 +5662,30 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     const mainTimelineViewportRead = useMainTimelineViewportRead({
       isMainControl,
       isActive,
+      isInitialHistoryLoading: Boolean(isInitialHistoryLoading),
+      isAuthoritativeHistoryReady,
       subagentReportsConfig,
       fallbackWorkspaceId: context.workspaceId,
       serverId: resolvedServerId,
       agentId,
+      timelineEpoch,
       items: reportItems,
+      displayedRows,
       isTurnActive,
       timelineSubagentTasks,
       timelineSubagentAnchors,
       client,
       subagentReportsEnabled: subagentReports.enabled,
+      programmaticJumpSeq,
+      streamViewportHostNode: streamViewportHost.node,
+      subscribeToScrollIntent,
       onSubagentReportVisibleRowIdsChange: handleSubagentReportVisibleRowIdsChange,
     });
     const handleVisibleRowIdsChange = mainTimelineViewportRead.onVisibleRowIdsChange;
+    const handleUserScrollToBottom = useStableEvent(() => {
+      mainTimelineViewportRead.markUserScrollEngaged();
+      scrollToBottom();
+    });
     usePendingTopicScrollEffect({
       isMainControl,
       isActive,
@@ -5065,7 +5817,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
                   nearBottom={nearBottom}
                   isTimelineDetached={isTimelineDetached}
                   bottomOffset={scrollToBottomOffset}
-                  onPress={scrollToBottom}
+                  onPress={handleUserScrollToBottom}
                   client={client}
                   serverId={resolvedServerId}
                   agentId={agentId}

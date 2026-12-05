@@ -294,6 +294,7 @@ import { listWorkspaceTaskSummaries, setWorkspaceTaskStatus } from "./task-ledge
 import { retiredTopicDecision } from "./topic-threads/decide.js";
 import { handleDurableItemRequest } from "./durable-items/requests.js";
 import type { DurableItemStore } from "./durable-items/store.js";
+import { readTopicReadOutputs } from "./topic-read-state/outputs.js";
 import { handleTopicReadRequest, type TopicReadRequest } from "./topic-read-state/requests.js";
 import type { TopicReadScope, TopicReadStateStore } from "./topic-read-state/store.js";
 import { handleTodoRequest, type TodoRequest } from "./todos/requests.js";
@@ -1298,6 +1299,13 @@ export class SourceDeliveryClosedError extends Error {
   }
 }
 
+interface TopicReadObserver {
+  owner: OwnedSubscription;
+  scope: TopicReadScope;
+  latest?: WorkspaceTopicReadUpdatedMessage["payload"]["snapshot"];
+  ready: boolean;
+}
+
 export class Session {
   private readonly connectedHostSession: ConnectedHostSession | null;
   private routed = false;
@@ -1426,6 +1434,7 @@ export class Session {
     Map<string, MainControlAutopilotScope>
   >();
   private readonly topicReadState: TopicReadStateStore | undefined;
+  private readonly topicReadSubscriptions = new Map<string, TopicReadObserver>();
   private readonly todos: WorkspaceTodoStore | undefined;
   private readonly topicReplyRouter: SessionOptions["topicReplyRouter"];
   private readonly topicThreadStore: TopicThreadStore | undefined;
@@ -3339,6 +3348,16 @@ export class Session {
     this.authorization.replacePermissions(permissions);
     this.updateTopicControlAccess(previousAccess);
     this.connectedHostSession?.revoke();
+    if (!this.authorization.allowsPermission("workspace.read")) {
+      void this.delivery
+        .releaseFamily("workspace-topic-read")
+        .catch((error) =>
+          this.sessionLogger.error(
+            { err: error },
+            "Failed to release revoked topic read subscriptions",
+          ),
+        );
+    }
     if (!this.authorization.allowsPermission("workspace.write")) {
       void this.delivery
         .releaseFamily("browser-host")
@@ -4010,6 +4029,8 @@ export class Session {
     if (msg.type === "main_control.autopilot.subscribe.request")
       return this.subscribeMainControlAutopilot(msg.requestId, source);
     if (msg.type === "workspace.setup.subscribe.request") return this.subscribeWorkspaceSetup(msg);
+    if (msg.type === "workspace.topic_read.subscribe.request")
+      return this.subscribeWorkspaceTopicRead(msg);
     if (msg.type === "browser.host.register.request") return this.registerBrowserHost(msg);
     if (msg.type === "provider.installation.update.subscribe.request")
       return this.subscribeProviderUpdates(msg);
@@ -4412,6 +4433,9 @@ export class Session {
             msg,
             this.isDirectHumanPromptIngress(),
             this.workspaceFilesSession.getUploadAccess(this.hostSourceId),
+            this.supportsAgentReportReplyReceipt()
+              ? (entryId) => this.resolveAcceptedMainControlConfirmation(msg.mainAgentId, entryId)
+              : undefined,
           )
         : this.topicReplyRouter.list(msg);
     return response.then((value) => this.emitForSource(value, source));
@@ -4498,6 +4522,91 @@ export class Session {
     }
   }
 
+  private async subscribeWorkspaceTopicRead(
+    request: Extract<SessionInboundMessage, { type: "workspace.topic_read.subscribe.request" }>,
+  ): Promise<void> {
+    const store = this.topicReadState;
+    if (
+      !store ||
+      !this.supports(CLIENT_CAPS.workspaceTopicReadEntries) ||
+      !this.delivery.isModern(this.delivery.currentSource)
+    )
+      throw new Error("Workspace topic read observation requires owned subscriptions");
+    const readGeneration = this.workspaceReadGeneration;
+    const canRead = () => this.workspaceReadGeneration === readGeneration;
+    const [scope] = await this.resolveTopicReadScopes(request);
+    if (!scope) throw new Error("Workspace topic scope is unavailable.");
+    if (this.delivery.requestSignal.aborted) return;
+    if (!canRead()) return this.replyTopicAccessChanged(request);
+    const owner = this.delivery.begin("workspace-topic-read", undefined, (id) => {
+      this.topicReadSubscriptions.delete(id);
+    });
+    const observer: TopicReadObserver = {
+      owner,
+      scope,
+      ready: false,
+    };
+    this.topicReadSubscriptions.set(owner.id, observer);
+    try {
+      const { snapshot, changed } = await store.refresh({
+        ...scope,
+        canContinue: () => canRead() && !owner.signal.aborted,
+      });
+      if (changed)
+        this.publishTopicReadUpdate?.({
+          type: "workspace.topic_read.updated",
+          payload: { snapshot },
+        });
+      if (!canRead()) return this.replyTopicAccessChanged(request);
+      if (owner.signal.aborted) return;
+      const current =
+        observer.latest && observer.latest.revision >= snapshot.revision
+          ? observer.latest
+          : snapshot;
+      observer.latest = current;
+      observer.ready = true;
+      this.emit({
+        type: "workspace.topic_read.subscribe.response",
+        payload: {
+          requestId: request.requestId,
+          subscriptionId: owner.responseId,
+          snapshot: current,
+        },
+      });
+    } catch (error) {
+      await owner.release();
+      throw error;
+    }
+  }
+
+  public publishWorkspaceTopicRead(message: WorkspaceTopicReadUpdatedMessage): void {
+    if (!this.authorization.allowsOutbound(message)) return;
+    const { snapshot } = message.payload;
+    for (const observer of this.topicReadSubscriptions.values()) {
+      if (
+        observer.scope.workspaceId !== snapshot.workspaceId ||
+        observer.scope.mainAgentId !== snapshot.mainAgentId ||
+        (observer.latest && observer.latest.revision >= snapshot.revision)
+      )
+        continue;
+      observer.latest = snapshot;
+      if (observer.ready) observer.owner.emit(message);
+    }
+    // COMPAT(workspaceTopicReadEntries): existing clients consume capability-gated
+    // updates without a subscription. Modern sources only receive owned updates.
+    const { summary: _summary, ...legacySnapshot } = snapshot;
+    for (const [source, { capabilities }] of this.clientSources) {
+      if (
+        capabilities.has(CLIENT_CAPS.workspaceTopicReadState) &&
+        !capabilities.has(CLIENT_CAPS.workspaceTopicReadEntries)
+      )
+        this.emitCapabilityMessageToSource(CLIENT_CAPS.workspaceTopicReadState, source, {
+          ...message,
+          payload: { snapshot: legacySnapshot },
+        });
+    }
+  }
+
   private dispatchWorkspaceTopicReadMessage(
     msg: SessionInboundMessage,
     source?: object,
@@ -4509,13 +4618,37 @@ export class Session {
     )
       return undefined;
     if (!this.topicReadState) throw new Error("Workspace topic read state is unavailable.");
+    const generation =
+      msg.type === "workspace.topic_read.get_state.request"
+        ? () => this.workspaceReadGeneration
+        : () => this.workspaceWriteGeneration;
+    const acceptedGeneration = generation();
+    const readGeneration = this.workspaceReadGeneration;
+    const canContinue = () =>
+      generation() === acceptedGeneration &&
+      this.workspaceReadGeneration === readGeneration &&
+      this.allowsInbound(msg);
+    const canRead = this.authorization.allowsPermission("workspace.read");
+    if (
+      !canRead &&
+      (("entryId" in msg && msg.entryId !== undefined) ||
+        ("observedRevision" in msg && msg.observedRevision !== undefined))
+    ) {
+      this.replyTopicAccessChanged(msg);
+      return Promise.resolve();
+    }
     return handleTopicReadRequest(msg as TopicReadRequest, {
       store: this.topicReadState,
       resolveScopes: (selector) => this.resolveTopicReadScopes(selector),
+      canContinue,
+      includeSummary: canRead && this.supports(CLIENT_CAPS.workspaceTopicReadEntries),
       emitUpdated: (message) => this.publishTopicReadUpdate?.(message),
       reconcileFinishedAttention: (snapshot) => this.reconcileFinishedAttention(snapshot),
       onError: (error) => this.sessionLogger.warn({ err: error }, "Topic read update failed"),
-    }).then((response) => this.emitForSource(response, source));
+    }).then((response) => {
+      if (canContinue()) return this.emitForSource(response, source);
+      return this.replyTopicAccessChanged(msg);
+    });
   }
 
   private dispatchWorkspaceTodoMessage(
@@ -4553,6 +4686,16 @@ export class Session {
       scopes.push({
         workspaceId: workspace.workspaceId,
         mainAgentId,
+        readOutputs: () =>
+          readTopicReadOutputs(
+            { workspaceId: workspace.workspaceId, mainAgentId },
+            {
+              agentManager: this.agentManager,
+              agentStorage: this.agentStorage,
+              taskLedger: this.taskLedger,
+              topicThreadStore: this.topicThreadStore,
+            },
+          ),
         readCoordinates: async () => {
           const readCurrentTimeline = async () => {
             const head = this.agentManager.getLoadedTimelineHead(mainAgentId);
@@ -14191,6 +14334,36 @@ export class Session {
     return Boolean(agent && !agent.internal && this.isProviderVisibleToClient(agent.provider));
   }
 
+  private async resolveAcceptedMainControlConfirmation(
+    agentId: string,
+    entryId: string | undefined,
+  ): Promise<void> {
+    const store = this.topicReadState;
+    if (!store || !entryId?.startsWith("main-output:")) return;
+    try {
+      const agent = this.agentManager.getAgent(agentId) ?? (await this.agentStorage.get(agentId));
+      if (!agent?.workspaceId || agent.internal || !isMainControlAgentLabels(agent.labels)) return;
+      const [scope] = await this.resolveTopicReadScopes({
+        workspaceId: agent.workspaceId,
+        mainAgentId: agentId,
+      });
+      if (!scope) return;
+      const { snapshot, changed } = await store.resolveConfirmation(scope, entryId);
+      if (changed)
+        this.publishTopicReadUpdate?.({
+          type: "workspace.topic_read.updated",
+          payload: { snapshot },
+        });
+    } catch (error) {
+      // The provider accepted the reply already. Receipt lookup or an idempotent resend
+      // can finish publishing the resolution without submitting another provider turn.
+      this.sessionLogger.warn(
+        { err: error, agentId },
+        "Failed to record Main Control confirmation reply",
+      );
+    }
+  }
+
   private async handleAgentReportReplyOutcome(
     msg: Extract<SessionInboundMessage, { type: "agent.message.get_report_reply_outcome.request" }>,
   ): Promise<void> {
@@ -14210,6 +14383,8 @@ export class Session {
     } catch (error) {
       this.sessionLogger.warn({ err: error, agentId }, "Failed to read report reply receipt");
     }
+    if (outcome === "accepted")
+      await this.resolveAcceptedMainControlConfirmation(agentId, reportReplyId);
     if (!this.authorization.allowsInbound(msg)) return;
     const response = {
       type: "agent.message.get_report_reply_outcome.response",
@@ -14407,6 +14582,7 @@ export class Session {
       });
       if (msg.waitForDispatch) await sent;
       else await Promise.race([sent, admitted]);
+      await this.resolveAcceptedMainControlConfirmation(agentId, msg.reportReplyId);
 
       this.emit({
         type: "send_agent_message_response",

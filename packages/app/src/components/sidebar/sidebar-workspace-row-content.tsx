@@ -199,6 +199,11 @@ export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowConte
     hasWorkspacePermissionStatus(workspace),
   );
   const statusBucket = resolveLeadingStatusBucket(workspace, canHandlePermissions);
+  // Pinned and grouped rows render ProjectStatusIndicator instead of WorkspaceStatusIndicator.
+  // Suppress raw `"attention"` corner dots there so outer unread green dots come exclusively from
+  // the authoritative `hasUnread` set (matching Dock 1:1 with zero stray or duplicate dots).
+  const projectIndicatorStatusBucket: SidebarStateBucket =
+    statusBucket === "attention" ? "done" : statusBucket;
   const leadingSlotShowsUnread = shouldLeadingSlotShowUnread({
     hasUnread,
     leadingProjectName,
@@ -216,7 +221,7 @@ export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowConte
             iconDataUri={leadingProjectIconDataUri}
             displayName={leadingProjectName}
             projectViewKey={workspace.projectViewKey}
-            statusBucket={statusBucket}
+            statusBucket={projectIndicatorStatusBucket}
             backdrop={backdrop}
             loading={isLoading}
             testID={`sidebar-row-project-icon-${workspace.workspaceKey}`}

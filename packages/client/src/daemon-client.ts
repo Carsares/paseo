@@ -1323,6 +1323,7 @@ type WorkbenchFeature =
   | "workspaceBlockerDispositions"
   | "workspaceTopicThreads"
   | "workspaceTopicReadState"
+  | "workspaceTopicReadEntries"
   | "workspaceTodos"
   | "mainControlAutopilot"
   | "mainControlAuxiliaryModel"
@@ -3289,6 +3290,15 @@ export class DaemonClient {
           this.requireWorkbenchFeature("mainControlAutopilot");
         if (query.type === "workspace.setup.subscribe.request")
           this.requireWorkspaceSetupObservation();
+        if (query.type === "workspace.topic_read.subscribe.request") {
+          this.requireWorkbenchFeature("workspaceTopicReadEntries");
+          if (
+            this.lastServerInfoMessage?.features?.ownedSubscriptions !== true ||
+            this.config.capabilities?.[CLIENT_CAPS.ownedSubscriptions] === false ||
+            this.config.capabilities?.[CLIENT_CAPS.workspaceTopicReadEntries] === false
+          )
+            throw new Error("Update the host to observe workspace topic read state");
+        }
         if (
           query.type === "session.events.set_subscription.request" &&
           query.workspaceBlockers === true
@@ -6883,6 +6893,7 @@ export class DaemonClient {
 
   replyWorkspaceTopic({
     rootPromptPreview,
+    reportReplyId,
     ...input
   }: Omit<WorkspaceTopicReplyRequest, "type" | "requestId">) {
     this.requireWorkbenchFeature("workspaceTopicThreads");
@@ -6894,6 +6905,9 @@ export class DaemonClient {
     return this.sendNamespacedCorrelatedSessionRequest<"workspace.topic.reply.response">({
       message: {
         ...input,
+        ...(this.lastServerInfoMessage?.features?.workspaceTopicReadEntries && reportReplyId
+          ? { reportReplyId }
+          : {}),
         ...(supportsRootPromptPreview ? { rootPromptPreview } : {}),
         type: "workspace.topic.reply.request",
       },
@@ -6979,6 +6993,33 @@ export class DaemonClient {
     };
   }
 
+  observeWorkspaceTopicRead(
+    input: Omit<WorkspaceTopicReadGetStateRequest, "type" | "requestId">,
+    options?: { signal?: AbortSignal },
+  ): OwnedSubscription<CorrelatedResponsePayload<"workspace.topic_read.subscribe.response">> {
+    return this.observe(
+      "workspace.topic_read.subscribe.response",
+      { type: "workspace.topic_read.subscribe.request", ...input },
+      options,
+    );
+  }
+
+  markWorkspaceTopicReadEntry(input: {
+    workspaceId: string;
+    mainAgentId: string;
+    entryId: string;
+    topicKey?: string;
+    epoch: string | null;
+    seq?: number;
+    timestampMs?: number;
+  }) {
+    return this.markWorkspaceTopicRead({
+      ...input,
+      topicKey: input.topicKey ?? input.entryId,
+      mode: "read",
+    });
+  }
+
   getWorkspaceTopicReadState(input: Omit<WorkspaceTopicReadGetStateRequest, "type" | "requestId">) {
     this.requireWorkbenchFeature("workspaceTopicReadState");
     return this.sendNamespacedCorrelatedSessionRequest<"workspace.topic_read.get_state.response">({
@@ -6987,14 +7028,20 @@ export class DaemonClient {
   }
 
   markWorkspaceTopicRead(input: Omit<WorkspaceTopicReadMarkRequest, "type" | "requestId">) {
-    this.requireWorkbenchFeature("workspaceTopicReadState");
+    this.requireWorkbenchFeature(
+      input.entryId ? "workspaceTopicReadEntries" : "workspaceTopicReadState",
+    );
     return this.sendNamespacedCorrelatedSessionRequest<"workspace.topic_read.mark.response">({
       message: { ...input, type: "workspace.topic_read.mark.request" },
     });
   }
 
   markAllWorkspaceTopicsRead(input?: Omit<WorkspaceTopicReadMarkAllRequest, "type" | "requestId">) {
-    this.requireWorkbenchFeature("workspaceTopicReadState");
+    this.requireWorkbenchFeature(
+      input?.observedRevision !== undefined
+        ? "workspaceTopicReadEntries"
+        : "workspaceTopicReadState",
+    );
     return this.sendNamespacedCorrelatedSessionRequest<"workspace.topic_read.mark_all.response">({
       message: { ...input, type: "workspace.topic_read.mark_all.request" },
     });

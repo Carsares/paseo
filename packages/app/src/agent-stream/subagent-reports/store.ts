@@ -12,6 +12,7 @@ import { createValidatedPersistStorage } from "@/storage/validated-persist-stora
 import type { HighlightedSubagentReportTarget } from "./context";
 import {
   isCanonicalSubagentReportId,
+  isMainOutputReportId,
   mapReportKindToDirectoryTab,
   type SubagentReportDirectorySurface,
   type SubagentReportDirectoryTab,
@@ -96,6 +97,8 @@ export interface SubagentReportScopeState {
 export interface SubagentReportScopeSummary {
   totalCount: number;
   warningCount: number;
+  /** Authoritative unread count from `summary.unreadEntryIds` when `workspaceTopicReadEntries` is active. */
+  unreadCount?: number;
   isWideRailDocked: boolean;
   /** True when the host pane has enough width to dock the persistent left rail on wide desktop. */
   canDockWideRail?: boolean;
@@ -294,12 +297,16 @@ function getScope(
   return scopes[scopeKey] ?? DEFAULT_SUBAGENT_REPORT_SCOPE_STATE;
 }
 
+function isLocallyPersistableReportId(value: string | undefined | null): value is string {
+  return isCanonicalSubagentReportId(value) && !isMainOutputReportId(value);
+}
+
 function boundCanonicalReportIds(ids: readonly string[]): string[] {
   const seen = new Set<string>();
   const dedupedReversed: string[] = [];
   for (let index = ids.length - 1; index >= 0; index -= 1) {
     const id = ids[index];
-    if (!isCanonicalSubagentReportId(id) || seen.has(id)) continue;
+    if (!isLocallyPersistableReportId(id) || seen.has(id)) continue;
     seen.add(id);
     dedupedReversed.push(id);
     if (dedupedReversed.length >= MAX_RESOLVED_REPORTS_PER_SCOPE) break;
@@ -337,7 +344,7 @@ function normalizePendingReportReplyIntent(
   const clientMessageId = intent.clientMessageId.trim();
   const reportId = intent.reportId.trim();
   const attemptId = intent.attemptId?.trim() ?? "";
-  if (!targetAgentId || !clientMessageId || !attemptId || !isCanonicalSubagentReportId(reportId)) {
+  if (!targetAgentId || !clientMessageId || !attemptId || !isLocallyPersistableReportId(reportId)) {
     return undefined;
   }
   return {
@@ -356,7 +363,7 @@ function normalizePendingReportReplyMatch(
   const clientMessageId = match.clientMessageId.trim();
   const reportId = match.reportId.trim();
   const attemptId = match.attemptId.trim();
-  if (!targetAgentId || !clientMessageId || !attemptId || !isCanonicalSubagentReportId(reportId)) {
+  if (!targetAgentId || !clientMessageId || !attemptId || !isLocallyPersistableReportId(reportId)) {
     return undefined;
   }
   return { targetAgentId, clientMessageId, reportId, attemptId };
@@ -1071,7 +1078,7 @@ export function createSubagentReportsStore(backingStorage: StateStorage = AsyncS
             }),
 
           markReportResolvedByReply: (scopeKey, reportId) => {
-            if (!scopeKey.trim() || !isCanonicalSubagentReportId(reportId)) return false;
+            if (!scopeKey.trim() || !isLocallyPersistableReportId(reportId)) return false;
             const resolvedByScope = get().resolvedReportIdsByScope;
             const existing = resolvedByScope[scopeKey];
             if (existing?.[reportId]) return false;
@@ -1367,6 +1374,7 @@ export function createSubagentReportsStore(backingStorage: StateStorage = AsyncS
                 existing &&
                 existing.totalCount === summary.totalCount &&
                 existing.warningCount === summary.warningCount &&
+                existing.unreadCount === summary.unreadCount &&
                 existing.isWideRailDocked === summary.isWideRailDocked &&
                 existing.canDockWideRail === summary.canDockWideRail
               ) {

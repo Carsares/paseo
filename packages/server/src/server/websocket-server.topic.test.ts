@@ -48,6 +48,7 @@ import {
   resetInMemoryPeerDispatchStateForTest,
 } from "./agent/agent-messages/envelope.js";
 import { AgentRequestOutcomeUnknownError, MessageReceipts } from "./message-receipts/index.js";
+import { TopicReadStateStore } from "./topic-read-state/store.js";
 import { Session } from "./session.js";
 import { createTestAgentClients } from "./test-utils/fake-agent-client.js";
 import { createTestPaseoDaemon, type TestPaseoDaemon } from "./test-utils/paseo-daemon.js";
@@ -1929,6 +1930,471 @@ test(
     expect(onLegacyMessage.mock.results.map((item) => item.value)).not.toContain(
       "workspace.tasks.updated",
     );
+  },
+  TEST_TIMEOUT,
+);
+
+test.for(["agent message", "topic reply"] as const)(
+  "observes formal topic reads on two owned connections and restores their marks cold via %s",
+  async (replyKind, context) => {
+    const cancelGate = Promise.withResolvers<void>();
+    const onStartTurn = vi.fn();
+    context.onTestFinished(() => cancelGate.resolve());
+    const daemon = await startDaemon(context, {
+      cleanup: false,
+      resumeOnStartup: false,
+      agentClients: createTestAgentClients({
+        onStartTurn,
+        assistantText: (prompt) => {
+          if (prompt.includes("fail after output"))
+            return "这条回复失败了。\n\n<!-- paseo-main-output:proposal -->";
+          if (prompt.includes("cancel this"))
+            return "这条回复被取消。\n\n<!-- paseo-main-output:finding -->";
+          if (prompt.includes("dispatch only")) return "Finding: dispatched and waiting";
+          if (prompt.includes("批准第二步。")) return "收到。";
+          if (prompt.includes("second"))
+            return "是否批准第二步？\n\n<!-- paseo-main-output:confirmation -->";
+          if (prompt.includes("first"))
+            return "第一步已通过验证。\n\n<!-- paseo-main-output:finding -->";
+          return "收到。";
+        },
+        beforeTurnComplete: async (prompt) => {
+          if (String(prompt).includes("cancel this")) await cancelGate.promise;
+          if (String(prompt).includes("fail after output")) return "failed";
+        },
+      }),
+    });
+    const root = dirname(daemon.paseoHome);
+    context.onTestFinished(async () => {
+      await rm(root, { recursive: true, force: true });
+      await rm(daemon.staticDir, { recursive: true, force: true });
+    });
+    const caps = {
+      [CLIENT_CAPS.ownedSubscriptions]: true,
+      [CLIENT_CAPS.workspaceTopicReadState]: true,
+      [CLIENT_CAPS.workspaceTopicReadEntries]: true,
+    };
+    const { socket, info } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, caps);
+    const { socket: sibling } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, caps);
+    const { socket: quiet } = await daemon.connect("quiet", CURRENT_APP_VERSION, caps);
+    const { socket: legacy } = await daemon.connect(LEGACY_CLIENT, CURRENT_APP_VERSION, {
+      [CLIENT_CAPS.workspaceTopicReadState]: true,
+    });
+    expect(info.features?.workspaceTopicReadEntries).toBe(true);
+    const { workspace, mainAgent } = await createWorkspace(
+      socket,
+      directoryWorkspace(daemon, {
+        title: "Formal read state",
+        topic: {},
+        mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+      }),
+    );
+    const scope = { workspaceId: workspace.id, mainAgentId: mainAgent!.id };
+    await openInteractiveAgent(socket, scope.mainAgentId);
+
+    const observe = (transport: WebSocket) =>
+      request(
+        transport,
+        { type: "workspace.topic_read.subscribe.request", ...scope },
+        "workspace.topic_read.subscribe.response",
+      );
+    const dispatch = vi.spyOn(Session.prototype, "handleMessage");
+    context.onTestFinished(() => dispatch.mockRestore());
+    const quietPing = randomUUID();
+    await request(quiet, { type: "ping", requestId: quietPing }, "pong");
+    const quietSession =
+      dispatch.mock.contexts[
+        dispatch.mock.calls.findIndex(
+          ([message]) => message.type === "ping" && message.requestId === quietPing,
+        )
+      ]!;
+    quietSession.setPermissions(["daemon.read"]);
+    await expect(observe(quiet)).rejects.toThrow("access_denied");
+    const [left, right] = await Promise.all([observe(socket), observe(sibling)]);
+    expect(right.payload.subscriptionId).not.toBe(left.payload.subscriptionId);
+    const unsolicited: string[] = [];
+    quiet.on("message", (data, binary) => {
+      if (!binary && data.toString().includes("workspace.topic_read.updated"))
+        unsolicited.push(data.toString());
+    });
+
+    const updates = () =>
+      [socket, sibling].map((transport, index) =>
+        waitForSession(transport, "owned topic read update", (message) => {
+          if (message.type !== "workspace.topic_read.updated") return;
+          expect(message.payload.subscriptionId).toBe([left, right][index]!.payload.subscriptionId);
+          return message.payload.snapshot;
+        }),
+      );
+    const manager = daemon.daemon.agentManager;
+    async function run(prompt: string) {
+      for await (const _event of manager.streamAgent(scope.mainAgentId, prompt, {
+        clientMessageId: prompt,
+      })) {
+        // Consume the managed stream through its terminal event.
+      }
+    }
+
+    const firstUpdates = Promise.all(updates());
+    await run("first");
+    const [first, firstSibling] = await firstUpdates;
+    expect(firstSibling).toEqual(first);
+    const firstEntry = first!.summary!.entries[0]!;
+    expect(firstEntry).toMatchObject({ kind: "finding", preview: "第一步已通过验证。" });
+    expect(onStartTurn.mock.calls[0]?.[0]).toContain("<!-- paseo-main-output:confirmation -->");
+    expect(first!.summary!.unreadEntryIds).toEqual([firstEntry.entryId]);
+
+    await run("dispatch only");
+    await manager.appendTimelineItem(scope.mainAgentId, {
+      type: "tool_call",
+      callId: "paseo-agent-message:raw-child",
+      name: "agent_message",
+      status: "completed",
+      error: null,
+      detail: { type: "plain_text", text: "子任务完成" },
+      agentMessage: {
+        event: "message",
+        sender: { id: "child" },
+        text: "子任务完成\n\n<!-- paseo-main-output:finding -->",
+        reportStatus: "completed",
+      },
+    });
+    await run("fail after output");
+    expect(manager.fetchTimeline(scope.mainAgentId).rows).toContainEqual(
+      expect.objectContaining({
+        item: expect.objectContaining({ text: expect.stringContaining("这条回复失败了。") }),
+      }),
+    );
+    const canceled = run("cancel this");
+    await vi.waitFor(() =>
+      expect(manager.fetchTimeline(scope.mainAgentId).rows).toContainEqual(
+        expect.objectContaining({
+          item: expect.objectContaining({ text: expect.stringContaining("这条回复被取消。") }),
+        }),
+      ),
+    );
+    await manager.cancelAgentRun(scope.mainAgentId);
+    cancelGate.resolve();
+    await canceled;
+    const unchanged = await request(
+      socket,
+      { type: "workspace.topic_read.get_state.request", ...scope },
+      "workspace.topic_read.get_state.response",
+    );
+    expect(unchanged.payload.snapshot?.summary?.entries).toEqual([firstEntry]);
+
+    const secondUpdates = Promise.all(updates());
+    await run("second");
+    const [second] = await secondUpdates;
+    const pending = second!.summary!.entries.find((entry) => entry.kind === "confirmation")!;
+    expect(second!.summary!.unreadEntryIds).toEqual([firstEntry.entryId, pending.entryId]);
+    const stale = await request(
+      socket,
+      {
+        type: "workspace.topic_read.mark_all.request",
+        ...scope,
+        epoch: first!.summary!.epoch,
+        observedRevision: first!.revision,
+      },
+      "workspace.topic_read.mark_all.response",
+    );
+    expect(stale.payload).toMatchObject({ applied: false, snapshots: [second] });
+
+    const markUpdates = Promise.all(updates());
+    const mark = await request(
+      legacy,
+      {
+        type: "workspace.topic_read.mark.request",
+        ...scope,
+        mode: "read",
+        topicKey: firstEntry.topicKey,
+        seq: firstEntry.seq,
+        epoch: second!.summary!.epoch,
+      },
+      "workspace.topic_read.mark.response",
+    );
+    expect(mark.payload).toMatchObject({ applied: true });
+    expect(mark.payload.snapshot?.summary).toBeUndefined();
+    const [marked, markedSibling] = await markUpdates;
+    expect(markedSibling).toEqual(marked);
+    expect(marked?.summary?.unreadEntryIds).toEqual([pending.entryId]);
+
+    const confirmationReply = {
+      type: "send_agent_message_request",
+      agentId: scope.mainAgentId,
+      messageId: randomUUID(),
+      text: "批准第二步。",
+      reportReplyId: pending.entryId,
+      reportReplyAttemptId: randomUUID(),
+    };
+    const rejected = await request(
+      socket,
+      { ...confirmationReply, idleOnly: true },
+      "send_agent_message_response",
+    );
+    expect(rejected.payload.accepted).toBe(false);
+    const beforeReply = await request(
+      sibling,
+      { type: "workspace.topic_read.get_state.request", ...scope },
+      "workspace.topic_read.get_state.response",
+    );
+    expect(beforeReply.payload.snapshot).toEqual(marked);
+    const topicReply = {
+      type: "workspace.topic.reply.request",
+      ...scope,
+      topicKey: "msg:second",
+      rootMessageId: "second",
+      clientMessageId: confirmationReply.messageId,
+      text: confirmationReply.text,
+      routeMode: "main",
+      reportReplyId: pending.entryId,
+    };
+    let revisionBeforeReply = marked!.revision;
+    if (replyKind === "topic reply") {
+      const viewedUpdates = Promise.all(updates());
+      await request(
+        socket,
+        {
+          type: "workspace.topic_read.mark.request",
+          ...scope,
+          mode: "read",
+          entryId: pending.entryId,
+          topicKey: pending.topicKey,
+          epoch: second!.summary!.epoch,
+        },
+        "workspace.topic_read.mark.response",
+      );
+      const [viewed] = await viewedUpdates;
+      expect(viewed?.summary?.unreadEntryIds).toEqual([]);
+      revisionBeforeReply = viewed!.revision;
+      const denied = await request(
+        socket,
+        { ...topicReply, text: " ", clientMessageId: randomUUID() },
+        "workspace.topic.reply.response",
+      );
+      expect(denied.payload.error).toEqual(expect.any(String));
+
+      const messageId = randomUUID();
+      const ordinary = await request(
+        socket,
+        { ...topicReply, clientMessageId: messageId, reportReplyId: undefined },
+        "workspace.topic.reply.response",
+      );
+      expect(ordinary.payload.error).toBeNull();
+      const threadStore = new TopicThreadStore(daemon.paseoHome);
+      await vi.waitFor(async () => {
+        const entries = await threadStore.list(scope);
+        expect(entries.find((entry) => entry.sourceMessageId === messageId)?.status).toBe(
+          "completed",
+        );
+      });
+      const stillPending = await request(
+        sibling,
+        { type: "workspace.topic_read.get_state.request", ...scope },
+        "workspace.topic_read.get_state.response",
+      );
+      expect(stillPending.payload.snapshot).toEqual(viewed);
+    }
+    const resolvedUpdates = Promise.all(updates());
+    const sendConfirmation = async () => {
+      if (replyKind === "topic reply") {
+        const accepted = await request(socket, topicReply, "workspace.topic.reply.response");
+        expect(accepted.payload).toMatchObject({ error: null, targetAgentId: scope.mainAgentId });
+      } else {
+        const accepted = await request(socket, confirmationReply, "send_agent_message_response");
+        expect(accepted.payload).toMatchObject({ accepted: true, reportReplyId: pending.entryId });
+      }
+    };
+    await sendConfirmation();
+    const [resolved, resolvedSibling] = await resolvedUpdates;
+    expect(resolvedSibling).toEqual(resolved);
+    expect(resolved).toMatchObject({
+      summary: {
+        entries: expect.arrayContaining([
+          expect.objectContaining({ entryId: pending.entryId, resolved: true }),
+        ]),
+        unreadEntryIds: [],
+      },
+    });
+    expect(resolved!.revision).toBe(revisionBeforeReply + 1);
+    await sendConfirmation();
+    const replayed = await request(
+      sibling,
+      { type: "workspace.topic_read.get_state.request", ...scope },
+      "workspace.topic_read.get_state.response",
+    );
+    expect(replayed.payload.snapshot).toEqual(resolved);
+    expect(unsolicited).toEqual([]);
+    await vi.waitFor(() => expect(manager.hasInFlightRun(scope.mainAgentId)).toBe(false));
+    await manager.flush();
+    for (const transport of [socket, sibling, quiet]) transport.terminate();
+    await daemon.close();
+
+    const restarted = await startDaemon(context, {
+      paseoHomeRoot: root,
+      staticDir: daemon.staticDir,
+      resumeOnStartup: false,
+    });
+    expect(restarted.daemon.agentManager.getAgent(scope.mainAgentId)).toBeNull();
+    const cold = new DaemonClient({
+      url: `ws://127.0.0.1:${restarted.port}/ws`,
+      clientId: "cold-topic-read-sdk",
+      appVersion: CURRENT_APP_VERSION,
+    });
+    context.onTestFinished(() => cold.close());
+    await cold.connect();
+    const coldObserver = cold.observeWorkspaceTopicRead(scope);
+    const restored = (await coldObserver.ready).snapshot;
+    expect(restored.summary?.entries.map((entry) => entry.entryId)).toEqual(
+      second!.summary!.entries.map((entry) => entry.entryId),
+    );
+    expect(restored.summary?.unreadEntryIds).toEqual([]);
+    expect(
+      restored.summary?.entries.find((entry) => entry.entryId === pending.entryId)?.resolved,
+    ).toBe(true);
+    expect(restored.revision).toBeGreaterThan(resolved!.revision);
+    await coldObserver.release();
+  },
+  TEST_TIMEOUT,
+);
+
+test.for(["running", "queued"] as const)(
+  "recovers a confirmed topic binding from the %s checkpoint before settlement",
+  async (statusAtRestart, context) => {
+    const onStartTurn = vi.fn();
+    const provider = createTestAgentClients({
+      onStartTurn,
+      assistantText: (prompt) =>
+        prompt.includes("Need approval")
+          ? "Approve this change?\n\n<!-- paseo-main-output:confirmation -->"
+          : "Acknowledged.",
+    });
+    const initial = await startDaemon(context, { agentClients: provider, resumeOnStartup: false });
+    const { socket } = await initial.connect(CURRENT_CLIENT, CURRENT_APP_VERSION);
+    const { workspace, mainAgent } = await createWorkspace(
+      socket,
+      directoryWorkspace(initial, {
+        title: "Topic reply recovery",
+        topic: {},
+        mainAgent: { config: { provider: "codex", cwd: initial.staticDir } },
+      }),
+    );
+    const scope = { workspaceId: workspace.id, mainAgentId: mainAgent!.id };
+    await openInteractiveAgent(socket, scope.mainAgentId);
+    const manager = initial.daemon.agentManager;
+    for await (const _event of manager.streamAgent(scope.mainAgentId, "Need approval", {
+      clientMessageId: "approval-root",
+    })) {
+      // Drain the provider turn before submitting the follow-up.
+    }
+    const readStore = new TopicReadStateStore(join(initial.paseoHome, "topic-read-state"));
+    await vi.waitFor(async () => {
+      expect((await readStore.getState(scope)).summary?.entries).toHaveLength(1);
+    });
+    const pending = (await readStore.getState(scope)).summary!.entries[0];
+    const paused = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    context.onTestFinished(() => release.resolve());
+    const stopBeforeWrite = async (): Promise<never> => {
+      paused.resolve();
+      await release.promise;
+      throw new Error("Interrupted before confirmation settlement");
+    };
+    const interrupted =
+      statusAtRestart === "running"
+        ? vi
+            .spyOn(TopicReadStateStore.prototype, "resolveConfirmation")
+            .mockImplementationOnce(stopBeforeWrite)
+        : vi.spyOn(TopicThreadStore.prototype, "update").mockImplementationOnce(function (...args) {
+            expect(args[2]).toBe("running");
+            return stopBeforeWrite();
+          });
+    context.onTestFinished(() => interrupted.mockRestore());
+    const reply = {
+      type: "workspace.topic.reply.request",
+      ...scope,
+      topicKey: "msg:approval-root",
+      rootMessageId: "approval-root",
+      clientMessageId: "bound-topic-followup",
+      text: "Approved.",
+      routeMode: "main",
+      reportReplyId: pending.entryId,
+    };
+    expect(
+      (await request(socket, reply, "workspace.topic.reply.response")).payload.error,
+    ).toBeNull();
+    await paused.promise;
+    const thread = new TopicThreadStore(initial.paseoHome);
+    expect(await thread.list(scope)).toEqual([
+      expect.objectContaining({ status: statusAtRestart, sourceMessageId: reply.clientMessageId }),
+    ]);
+    await manager.flush();
+    expect(await manager.getTimelineRows(scope.mainAgentId)).toContainEqual(
+      expect.objectContaining({
+        confirmedPrompt: true,
+        topicKey: reply.topicKey,
+        rootMessageId: reply.rootMessageId,
+        item: expect.objectContaining({ clientMessageId: reply.clientMessageId }),
+      }),
+    );
+    expect((await readStore.getState(scope)).summary?.unreadEntryIds).toEqual([pending.entryId]);
+
+    const restartRoot = await mkdtemp(join(tmpdir(), "paseo-topic-confirmation-recovery-"));
+    context.onTestFinished(() => rm(restartRoot, { recursive: true, force: true }));
+    await cp(initial.paseoHome, join(restartRoot, ".paseo"), { recursive: true });
+    release.resolve();
+    interrupted.mockRestore();
+    await initial.close();
+
+    const recovered = await startDaemon(context, {
+      paseoHomeRoot: restartRoot,
+      resumeOnStartup: false,
+      agentClients: provider,
+    });
+    const caps = {
+      [CLIENT_CAPS.ownedSubscriptions]: true,
+      [CLIENT_CAPS.workspaceTopicReadEntries]: true,
+    };
+    const { socket: left } = await recovered.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, caps);
+    const { socket: right } = await recovered.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, caps);
+    const isResolvedBinding = (entry: { entryId: string; resolved?: boolean }) =>
+      entry.entryId === pending.entryId && entry.resolved === true;
+    const updates = await Promise.all(
+      [left, right].map(async (connection) => {
+        const observation = await request(
+          connection,
+          { type: "workspace.topic_read.subscribe.request", ...scope },
+          "workspace.topic_read.subscribe.response",
+        );
+        expect(observation.payload.snapshot.summary?.unreadEntryIds).toEqual([pending.entryId]);
+        return {
+          snapshot: waitForSession(connection, "recovered confirmation", (message) => {
+            if (
+              message.type === "workspace.topic_read.updated" &&
+              message.payload.subscriptionId === observation.payload.subscriptionId &&
+              message.payload.snapshot.summary?.entries.some(isResolvedBinding)
+            ) {
+              return message.payload.snapshot;
+            }
+          }),
+        };
+      }),
+    );
+    const replay = await request(
+      left,
+      { ...reply, reportReplyId: "main-output:message:forged" },
+      "workspace.topic.reply.response",
+    );
+    expect(replay.payload).toMatchObject({ error: null, entry: { status: "error" } });
+    const [leftUpdate, rightUpdate] = await Promise.all(updates.map(({ snapshot }) => snapshot));
+    expect(leftUpdate).toEqual(rightUpdate);
+    expect(leftUpdate.summary?.unreadEntryIds).toEqual([]);
+    expect(
+      await new TopicReadStateStore(join(recovered.paseoHome, "topic-read-state")).getState(scope),
+    ).toEqual(leftUpdate);
+    expect(
+      onStartTurn.mock.calls.filter(([prompt]) => String(prompt).includes("Approved.")),
+    ).toHaveLength(1);
   },
   TEST_TIMEOUT,
 );

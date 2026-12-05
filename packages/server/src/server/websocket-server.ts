@@ -81,8 +81,13 @@ import type {
 import { CreationService } from "./creation/index.js";
 import { openDurableItemStore } from "./durable-items/requests.js";
 import type { DurableItemStore } from "./durable-items/store.js";
+import { readTopicReadOutputs } from "./topic-read-state/outputs.js";
 import { reconcileDelegationFinishedAttention } from "./topic-read-state/attention.js";
-import { TopicReadStateStore, type TopicReadKey } from "./topic-read-state/store.js";
+import {
+  TopicReadStateStore,
+  type TopicReadKey,
+  type TopicReadOutputChange,
+} from "./topic-read-state/store.js";
 import {
   TopicThreadStore,
   type TopicMessageAttributionInput,
@@ -301,6 +306,7 @@ export interface ServerFeatureOverrides {
   workspaceTopicControlV1?: boolean;
   workspaceTopicThreads?: boolean;
   workspaceTopicReadState?: boolean;
+  workspaceTopicReadEntries?: boolean;
   workspaceTodos?: boolean;
   workspaceButlerV1?: boolean;
   workspaceDurableItemsV1?: boolean;
@@ -1021,6 +1027,8 @@ export class VoiceAssistantWebSocketServer {
   private readonly topicControl?: TopicControlService;
   private readonly topicThreadStore: TopicThreadStore;
   private readonly topicReadState: TopicReadStateStore;
+  private readonly unsubscribeTopicRead: () => void;
+  private readonly pendingTopicReadRefreshes = new Set<Promise<void>>();
   private readonly todos: WorkspaceTodoStore;
   private readonly topicReplyRouter: ReturnType<typeof createTopicReplyRouter>;
   private readonly todoDeadlineScheduler: TodoDeadlineScheduler;
@@ -1299,6 +1307,31 @@ export class VoiceAssistantWebSocketServer {
     this.topicThreadStore = new TopicThreadStore(paseoHome);
     this.unsubscribeTopicDelegations = this.observeTopicDelegations();
     this.topicReadState = new TopicReadStateStore(join(paseoHome, "topic-read-state"));
+    this.unsubscribeTopicRead = agentManager.subscribe(
+      (event) => {
+        let change: TopicReadOutputChange;
+        if (
+          event.type === "agent_stream" &&
+          event.event.type === "turn_completed" &&
+          event.event.turnId
+        ) {
+          change = { turnId: event.event.turnId };
+        } else if (event.type === "timeline_replacement") {
+          change = {
+            replacement: true,
+            removedAssistantMessages: event.removedAssistantMessages,
+            clearedVisibleTimeline: event.clearedVisibleTimeline,
+          };
+        } else return;
+        const agent = agentManager.getAgent(event.agentId);
+        if (agent?.workspaceId && isMainControlAgentLabels(agent.labels)) {
+          this.refreshTopicRead({ workspaceId: agent.workspaceId, mainAgentId: agent.id }, change);
+        } else if (!agent && "replacement" in change && change.clearedVisibleTimeline) {
+          this.refreshTopicRead({ mainAgentId: event.agentId }, change);
+        }
+      },
+      { replayState: false },
+    );
     this.todos = new WorkspaceTodoStore(join(paseoHome, "todos"));
     this.topicReplyRouter = createTopicReplyRouter({
       serverId,
@@ -1681,6 +1714,20 @@ export class VoiceAssistantWebSocketServer {
       return;
     }
     if (message.type === "session") {
+      if (message.message.type === "workspace.topic_read.updated") {
+        for (const connection of new Set(this.sessions.values()))
+          connection.session.publishWorkspaceTopicRead(message.message);
+        return;
+      }
+      if (message.message.type === "workspace.topic.thread.updated") {
+        const { entry, ...scope } = message.message.payload;
+        if (
+          entry.role === "agent_reply" &&
+          entry.routedAgentId === scope.mainAgentId &&
+          entry.status === "completed"
+        )
+          this.refreshTopicRead(scope, { threadEntryId: entry.entryId });
+      }
       for (const connection of new Set(this.sessions.values())) {
         const capability = this.capabilityForSessionMessage(message.message);
         if (capability) connection.session.emitCapabilityMessage(capability, message.message);
@@ -1689,6 +1736,46 @@ export class VoiceAssistantWebSocketServer {
       return;
     }
     this.sendMessageToSockets(this.sessions.keys(), message);
+  }
+
+  private refreshTopicRead(
+    target: Pick<TopicReadKey, "mainAgentId"> & Partial<Pick<TopicReadKey, "workspaceId">>,
+    outputChange: TopicReadOutputChange,
+  ): void {
+    if (this.connectionLifecycle === "stopping") return;
+    const refresh = (async () => {
+      let workspaceId = target.workspaceId;
+      if (!workspaceId) {
+        // Clearing a cold agent's visible history also emits a replacement.
+        const stored = await this.agentStorage.get(target.mainAgentId);
+        if (!stored || stored.internal || !isMainControlAgentLabels(stored.labels)) return;
+        workspaceId = stored.workspaceId;
+      }
+      if (!workspaceId) return;
+      const key = { workspaceId, mainAgentId: target.mainAgentId };
+      const workspace = await this.workspaceRegistry.get(workspaceId);
+      if (!workspace?.topic || workspace.archivedAt) return;
+      const { snapshot, changed } = await this.topicReadState.refresh({
+        ...key,
+        epoch: null,
+        outputChange,
+        readOutputs: () =>
+          readTopicReadOutputs(key, {
+            agentManager: this.agentManager,
+            agentStorage: this.agentStorage,
+            taskLedger: this.taskLedger,
+            topicThreadStore: this.topicThreadStore,
+          }),
+      });
+      if (changed && this.connectionLifecycle !== "stopping")
+        this.broadcast(
+          wrapSessionMessage({ type: "workspace.topic_read.updated", payload: { snapshot } }),
+        );
+    })().catch((err) =>
+      this.logger.warn({ err, ...target }, "Could not refresh workspace topic read state"),
+    );
+    this.pendingTopicReadRefreshes.add(refresh);
+    void refresh.finally(() => this.pendingTopicReadRefreshes.delete(refresh));
   }
 
   private async handleTodoDue(trigger: ClaimedTodoDeadline): Promise<void> {
@@ -1767,7 +1854,6 @@ export class VoiceAssistantWebSocketServer {
       message.type === "workspace.durable_item.updated"
     )
       return CLIENT_CAPS.workspaceButlerV1;
-    if (message.type === "workspace.topic_read.updated") return CLIENT_CAPS.workspaceTopicReadState;
     if (
       message.type === "workspace.todo.updated" ||
       message.type === "workspace.todo.due_triggered"
@@ -2125,6 +2211,7 @@ export class VoiceAssistantWebSocketServer {
     workspaceTopicThreads?: true;
     workspaceTopicReplyRetry?: true;
     workspaceTopicReadState?: true;
+    workspaceTopicReadEntries?: true;
     workspaceTodos?: true;
     workspaceButlerV1?: true;
     workspaceTopicAnchorEvents?: true;
@@ -2136,6 +2223,7 @@ export class VoiceAssistantWebSocketServer {
       workspaceTopicThreads?: true;
       workspaceTopicReplyRetry?: true;
       workspaceTopicReadState?: true;
+      workspaceTopicReadEntries?: true;
       workspaceTodos?: true;
       workspaceButlerV1?: true;
       workspaceTopicAnchorEvents?: true;
@@ -2149,6 +2237,11 @@ export class VoiceAssistantWebSocketServer {
           true;
     if (this.featureOverrides.workspaceTopicReadState !== false)
       features.workspaceTopicReadState = true;
+    if (
+      features.workspaceTopicReadState &&
+      this.featureOverrides.workspaceTopicReadEntries !== false
+    )
+      features.workspaceTopicReadEntries = true;
     if (this.featureOverrides.workspaceTodos !== false) features.workspaceTodos = true;
     if (this.featureOverrides.workspaceButlerV1 !== false) features.workspaceButlerV1 = true;
     if (this.topicControl) features.workspaceTopicControlV1 = true;
@@ -2288,6 +2381,8 @@ export class VoiceAssistantWebSocketServer {
     this.unsubscribeWorkspaceArchiveStarts();
     this.unsubscribeTaskLedger();
     this.unsubscribeTopicDelegations?.();
+    this.unsubscribeTopicRead();
+    await Promise.all(this.pendingTopicReadRefreshes);
     this.unsubscribeDurableItems();
     this.topicControl?.close();
     for (const timer of this.pendingTaskUpdates.values()) clearTimeout(timer);

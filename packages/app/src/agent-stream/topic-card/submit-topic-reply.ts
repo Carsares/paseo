@@ -36,7 +36,7 @@ import {
 import { replyToWorkspaceTopic } from "@/topic-threads/queries";
 import { generateMessageId } from "@/types/stream";
 import { encodeImages } from "@/utils/encode-images";
-import { resolveBoundReplyReportId } from "../subagent-reports/model";
+import { isMainOutputReportId, resolveBoundReplyReportId } from "../subagent-reports/model";
 import {
   buildSubagentReportScopeKey,
   normalizeSubagentReportResolutionScope,
@@ -564,13 +564,22 @@ function recordBoundSubagentReportResolution(
       .markReportResolvedByReply(reply.reportScopeKey, reply.reportId);
 }
 
-function describeTopicThreadReportReply(input: Parameters<typeof submitActiveTopicReply>[0]) {
+function describeTopicThreadReportReply(
+  input: Parameters<typeof submitActiveTopicReply>[0],
+): Pick<Parameters<typeof replyToWorkspaceTopic>[0], "reportReplyId" | "reportReply"> {
   const reportReply = resolveBoundSubagentReportReply(input);
-  if (!reportReply) return undefined;
+  if (!reportReply) return {};
+  if (isMainOutputReportId(reportReply.reportId)) {
+    const { serverId, workspaceId, agentId } = input;
+    const scopeKey = buildSubagentReportScopeKey({ serverId, workspaceId, mainAgentId: agentId });
+    return reportReply.reportScopeKey === scopeKey ? { reportReplyId: reportReply.reportId } : {};
+  }
   const expected = input.control?.expectedBurstRecipient;
   return {
-    ...reportReply,
-    expectedAgentId: expected?.kind === "main" ? expected.agentId : undefined,
+    reportReply: {
+      ...reportReply,
+      expectedAgentId: expected?.kind === "main" ? expected.agentId : undefined,
+    },
   };
 }
 
@@ -682,7 +691,6 @@ export async function submitActiveTopicReply(input: {
 
   assertTopicReplyWritable(input.control);
   const submittedText = composedText || "[attachment]";
-  const reportReply = describeTopicThreadReportReply(input);
   const receipt = await replyToWorkspaceTopic({
     queryClient,
     serverId,
@@ -696,7 +704,7 @@ export async function submitActiveTopicReply(input: {
     text: submittedText,
     routeMode: effectiveRouteMode,
     attachments: attachmentsToSend,
-    reportReply,
+    ...describeTopicThreadReportReply(input),
   });
   assertBurstThreadReceipt(input, receipt, clientMessageId, submittedText);
   return true;

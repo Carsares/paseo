@@ -30,6 +30,170 @@ afterEach(async () => {
 });
 
 describe("TopicReadStateStore", () => {
+  it("keeps stable marks after an epoch change and rejects stale all-read", async () => {
+    const first = {
+      entryId: "main-output:message:first",
+      kind: "finding" as const,
+      topicKey: "msg:first",
+      preview: "Finding: first",
+      timestampMs: 100,
+      seq: 3,
+    };
+    const pending = { ...first, entryId: "main-output:message:pending", seq: 5, turnId: "pending" };
+    let epoch = scope.epoch;
+    let entries = [first];
+    const outputScope = { ...scope, readOutputs: async () => ({ epoch, entries }) };
+    const observed = (await store.refresh(outputScope)).snapshot;
+    const mark = {
+      ...key,
+      mode: "read" as const,
+      entryId: first.entryId,
+      topicKey: first.topicKey,
+      seq: 3,
+    };
+    expect((await store.mark(outputScope, mark)).applied).toBe(true);
+
+    epoch = "epoch-2";
+    entries = [{ ...first, seq: 11 }, pending];
+    const reloaded = new TopicReadStateStore(join(dir, "topic-read"));
+    const denied = await reloaded.mark(
+      { ...outputScope, outputChange: { turnId: "pending" } },
+      mark,
+    );
+    expect(denied).toMatchObject({
+      applied: false,
+      snapshot: { summary: { epoch, unreadEntryIds: [pending.entryId] } },
+    });
+    expect(denied.snapshot.revision).toBeGreaterThan(observed.revision);
+    expect(
+      await reloaded.markAll(outputScope, { epoch, observedRevision: observed.revision }),
+    ).toMatchObject({ applied: false, snapshot: denied.snapshot });
+
+    entries = [
+      ...entries,
+      {
+        ...pending,
+        entryId: "main-output:message:concurrent",
+        turnId: "concurrent",
+        timestampMs: 200,
+      },
+    ];
+    const raced = await reloaded.markAll(
+      { ...outputScope, outputChange: { turnId: "concurrent" } },
+      {
+        epoch,
+        observedRevision: denied.snapshot.revision,
+      },
+    );
+    expect(raced).toMatchObject({
+      applied: false,
+      snapshot: {
+        summary: { unreadEntryIds: [pending.entryId, "main-output:message:concurrent"] },
+      },
+    });
+    expect(
+      await reloaded.markAll(outputScope, { epoch, observedRevision: raced.snapshot.revision }),
+    ).toMatchObject({ applied: true, snapshot: { summary: { unreadEntryIds: [] } } });
+  });
+
+  it("retains both topics through cold replacement and rebinds only verified coordinates", async () => {
+    const finding = {
+      entryId: "main-output:message:first",
+      messageId: "first",
+      turnId: "turn-a",
+      topicKey: "msg:a",
+      kind: "finding" as const,
+      timestampMs: 100,
+      preview: "已完成。",
+      seq: 3,
+    };
+    const pending = {
+      ...finding,
+      entryId: "main-output:message:pending",
+      messageId: "pending",
+      turnId: "turn-b",
+      topicKey: "msg:b",
+      timestampMs: 150,
+      seq: 5,
+      kind: "confirmation" as const,
+    };
+    let epoch = scope.epoch;
+    let entries = [finding, pending];
+    const fixture = {
+      ...scope,
+      readCoordinates: async () => ({ epoch, headSeq: 20 }),
+      readOutputs: async () => ({ entries, epoch }),
+    };
+    await store.refresh(fixture);
+    const accepted = await store.mark(fixture, {
+      ...key,
+      mode: "read",
+      topicKey: finding.topicKey,
+      seq: finding.seq,
+    });
+    expect(accepted.snapshot.summary?.unreadEntryIds).toEqual([pending.entryId]);
+    epoch = "new-epoch";
+    entries = [];
+    const reloaded = new TopicReadStateStore(join(dir, "topic-read"));
+    const cold = await reloaded.refresh({ ...fixture, outputChange: { replacement: true } });
+    const { seq: _findingSeq, ...retainedFinding } = finding;
+    const { seq: _pendingSeq, ...retainedPending } = pending;
+    expect(cold.snapshot.summary).toEqual({
+      epoch,
+      entries: [retainedFinding, retainedPending],
+      unreadEntryIds: [pending.entryId],
+    });
+    entries = [
+      { ...finding, seq: 7 },
+      { ...pending, seq: 12 },
+    ];
+    const stale = await reloaded.markAll(fixture, {
+      epoch: scope.epoch,
+      maxSeq: 20,
+      maxTimestampMs: 200,
+    });
+    expect(stale.applied).toBe(false);
+    expect(stale.snapshot.summary?.unreadEntryIds).toEqual([pending.entryId]);
+    expect(stale.snapshot.summary?.entries.map(({ seq }) => seq)).toEqual([7, 12]);
+    const bounded = await reloaded.markAll(fixture, { epoch, maxSeq: 7, maxTimestampMs: 200 });
+    expect(bounded.applied).toBe(true);
+    expect(bounded.snapshot.summary?.unreadEntryIds).toEqual([pending.entryId]);
+    const removed = await reloaded.refresh({
+      ...fixture,
+      outputChange: {
+        replacement: true,
+        removedAssistantMessages: { turnId: "turn-a", messageIds: ["first"] },
+      },
+    });
+    expect(removed.snapshot.summary?.entries.map(({ entryId }) => entryId)).toEqual([
+      pending.entryId,
+    ]);
+    const replay = await reloaded.refresh({ ...fixture, outputChange: { turnId: "turn-a" } });
+    expect(replay.snapshot).toEqual(removed.snapshot);
+  });
+
+  it("imports legacy coverage once and does not announce historical hydration", async () => {
+    await store.mark(scope, {
+      ...key,
+      mode: "read",
+      topicKey: "msg:old",
+      seq: 3,
+      timestampMs: 100,
+    });
+    const base = { kind: "finding" as const, preview: "Finding: old", timestampMs: 100, seq: 4 };
+    const old = { ...base, entryId: "old", topicKey: "msg:old" };
+    const other = { ...base, entryId: "other", topicKey: "msg:other" };
+    const hydrated = { ...base, entryId: "hydrated", topicKey: "msg:old", turnId: "readback" };
+    const epoch = "replayed-epoch";
+    let entries = [old, other];
+    const fixture = { ...scope, readOutputs: async () => ({ entries, epoch }) };
+    const migrated = await store.refresh(fixture);
+    expect(migrated.snapshot.summary?.unreadEntryIds).toEqual(["other"]);
+    entries = [...entries, hydrated];
+    const readback = await store.refresh(fixture);
+    expect(readback).toMatchObject({ changed: false, snapshot: migrated.snapshot });
+  });
+
   it("preserves card and workspace boundaries during concurrent writes", async () => {
     const secondScope = { ...scope, mainAgentId: "main-2", epoch: "other-epoch" };
     await Promise.all([
@@ -320,6 +484,12 @@ describe("TopicReadStateStore", () => {
       expect.objectContaining({ watermarkSeq: 8 }),
     );
     expect(await todoStore.list({ workspaceIds: [scope.workspaceId] })).toEqual([todo]);
-    expect(await durableItems.list({ serverId: "local" })).toMatchObject({ items: [item] });
+    expect(
+      await durableItems.get({
+        serverId: "local",
+        workspaceId: item.workspaceId,
+        requestId: item.requestId,
+      }),
+    ).toEqual(item);
   });
 });

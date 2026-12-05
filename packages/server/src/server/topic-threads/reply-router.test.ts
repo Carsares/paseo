@@ -1191,6 +1191,50 @@ test.each([
   expect(dispatch).not.toHaveBeenCalled();
 });
 
+test.each(["uncertain handoff", "rejected before handoff"])(
+  "does not settle a bound topic reply after %s",
+  async (outcome) => {
+    const { dispatch } = setup();
+    const payload: WorkspaceTopicReplyRequest = {
+      ...request,
+      topicKey: "msg:root",
+      taskId: undefined,
+      routeMode: "main",
+      reportReplyId: "main-output:message:pending",
+    };
+    const accepted = vi.fn(async () => {});
+    const interrupted = Promise.withResolvers<void>();
+    dispatch.mockImplementationOnce(async ({ onHandoff, signal }) => {
+      if (outcome === "uncertain handoff") {
+        await onHandoff(true);
+        interrupted.resolve();
+        signal.throwIfAborted();
+        await new Promise<void>((resolve) =>
+          signal.addEventListener("abort", () => resolve(), { once: true }),
+        );
+      }
+      throw new Error("Provider acceptance is unconfirmed");
+    });
+    const queued = await router.reply(payload, true, undefined, accepted);
+    expect(queued.payload.error).toBeNull();
+    if (outcome === "uncertain handoff") await interrupted.promise;
+    else await vi.waitFor(async () => expect((await store.list(payload))[0].status).toBe("error"));
+    await router.close();
+    store = new TopicThreadStore(home);
+    const { dispatch: restarted } = setup();
+    Object.assign(restarted, { wasAccepted: vi.fn(async () => false) });
+    const replay = await router.reply(
+      { ...payload, reportReplyId: "main-output:message:replacement" },
+      true,
+      undefined,
+      accepted,
+    );
+    expect(replay.payload).toMatchObject({ error: null, entry: { status: "error" } });
+    expect(accepted).not.toHaveBeenCalled();
+    expect(restarted).not.toHaveBeenCalled();
+  },
+);
+
 test("retries only a confirmed rejected operation, using its stored attachments and route", async () => {
   const { dispatch, broadcast } = setup();
   await ledger.upsert(request.workspaceId, {

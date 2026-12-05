@@ -1,5 +1,6 @@
+import { useQueryClient } from "@tanstack/react-query";
 import type { AgentReportKind } from "@getpaseo/protocol/agent-message";
-import type { TopicThreadEntry } from "@getpaseo/protocol/messages";
+import type { TopicThreadEntry, WorkspaceTopicReadSummary } from "@getpaseo/protocol/messages";
 import {
   useCallback,
   useEffect,
@@ -23,6 +24,11 @@ import { useHostFeature } from "@/runtime/host-features";
 import { getHostRuntimeStore, useHostRuntimeSnapshot } from "@/runtime/host-runtime";
 import { useSessionStore } from "@/stores/session-store";
 import { openSubagentFromTopic } from "@/subagents/open-from-topic";
+import {
+  markAllWorkspaceTopicReadEntriesOnHost,
+  markWorkspaceTopicReadEntryOnHost,
+  useWorkspaceTopicReadState,
+} from "@/topic-read/queries";
 import { useWorkspaceTopicEntries } from "@/topic-threads/queries";
 import type { StreamItem } from "@/types/stream";
 import { getIsAppActivelyFocused, subscribeAppActiveFocus } from "@/utils/app-visibility";
@@ -77,8 +83,8 @@ function getClientInstanceId(client: object): number {
 }
 
 export interface SubagentReportJumpLanding {
-  /** Override the highlighted target row when the original report row is hidden in the stream. */
-  highlightTarget?: HighlightedSubagentReportTarget;
+  /** Override the highlighted target row when the original report row is hidden in the stream, or `null` to skip highlight. */
+  highlightTarget?: HighlightedSubagentReportTarget | null;
   /**
    * Whether landing should acknowledge/mark the report as read. Set `false` when landing on a
    * shared Main Control conclusion or fallback prompt/topic header so it never impersonates reading
@@ -97,6 +103,8 @@ export interface UseSubagentReportsControllerInput {
   /** Activates the owning split pane when a report row is clicked while another split pane is focused. */
   onFocusPane?: () => void;
   items: readonly StreamItem[];
+  /** Current authoritative timeline epoch used to bind formal Main Control outputs to loaded rows. */
+  timelineEpoch?: string | null;
   /** Optional externally-fetched topic thread entries (avoids duplicate queries in TopicStreamList). */
   threadEntries?: readonly TopicThreadEntry[];
   panelWidth?: number;
@@ -118,11 +126,16 @@ export interface UseSubagentReportsControllerInput {
 export interface SubagentReportsController {
   enabled: boolean;
   isLoadingThreadEntries: boolean;
+  entriesSupported: boolean;
+  topicReadSummary: WorkspaceTopicReadSummary | null;
   scopeKey: string;
   reports: readonly SubagentReportEntry[];
   groups: readonly SubagentReportGroup[];
   totalCount: number;
   warningCount: number;
+  unreadCount: number;
+  canMarkAllRead: boolean;
+  isMarkingAllRead: boolean;
   sortBy: SubagentReportSortMode;
   groupPages: Record<AgentReportKind, number>;
   collapsedGroups: Record<AgentReportKind, boolean>;
@@ -141,6 +154,8 @@ export interface SubagentReportsController {
   closeDrawer: () => void;
   handleSelectReport: (report: SubagentReportEntry) => void;
   handleOpenSubagent: (report: SubagentReportEntry) => void;
+  handleMarkAllRead: () => Promise<boolean>;
+  markReadEntry: (entryId: string, epochOverride?: string | null) => Promise<boolean>;
   /** Explicitly acknowledges a confirmation report warning (keeps item in directory). */
   acknowledgeReport: (reportId: string) => void;
   /** Triggers transient highlight after a target row has actually mounted/settled in view. */
@@ -547,93 +562,185 @@ export interface SubagentReportsCapabilityInput {
 }
 
 export function resolveSubagentReportDirectoryEnabled(
-  input: SubagentReportsCapabilityInput & { supportsSubagentReportKinds: boolean },
+  input: SubagentReportsCapabilityInput & {
+    supportsSubagentReportKinds: boolean;
+    supportsWorkspaceTopicReadEntries?: boolean;
+  },
 ): boolean {
   return (
     input.enabled &&
     Boolean(input.serverId && input.workspaceId && input.mainAgentId) &&
-    input.supportsSubagentReportKinds
+    (input.supportsSubagentReportKinds || Boolean(input.supportsWorkspaceTopicReadEntries))
   );
 }
 
 /**
  * Single capability gate shared by the subagent report directory and Main Control's raw-report
- * stream hiding policy. Legacy hosts that do not advertise `subagentReportKinds` keep the
- * directory disabled AND keep raw reports visible in the linear stream.
+ * stream hiding policy. Legacy hosts that do not advertise `subagentReportKinds` or
+ * `workspaceTopicReadEntries` keep the directory disabled AND keep raw reports visible.
  */
 export function useSubagentReportsDirectoryEnabled(input: SubagentReportsCapabilityInput): boolean {
   // COMPAT(subagentReportKinds): added after v0.17.4, remove gate after 2027-06-03.
   const supportsSubagentReportKinds = useHostFeature(input.serverId, "subagentReportKinds");
+  // COMPAT(workspaceTopicReadEntries): added in v0.18.0, remove gate after 2027-06-01.
+  const supportsWorkspaceTopicReadEntries = useHostFeature(
+    input.serverId,
+    "workspaceTopicReadEntries",
+  );
   return resolveSubagentReportDirectoryEnabled({
     ...input,
     supportsSubagentReportKinds,
+    supportsWorkspaceTopicReadEntries,
   });
 }
 
-/**
- * Controller core that consumes an already-resolved capability gate (`input.enabled`) so
- * `AgentStreamView` reads `useHostFeature(..., "subagentReportKinds")` once and passes the result
- * down without re-reading the feature flag in lower layers.
- */
-export function useResolvedSubagentReportsController(
-  input: UseSubagentReportsControllerInput,
-): SubagentReportsController {
+function countAuthoritativeUnreadEntries(summary: WorkspaceTopicReadSummary | null): number {
+  if (!summary) return 0;
+  const entryIds = new Set(summary.entries.map((entry) => entry.entryId));
+  let count = 0;
+  const seen = new Set<string>();
+  for (const id of summary.unreadEntryIds) {
+    if (seen.has(id) || !entryIds.has(id)) continue;
+    seen.add(id);
+    count += 1;
+  }
+  return count;
+}
+
+function collectScopedSenderAddresses(input: {
+  isActiveFeature: boolean;
+  serverId: string;
+  mainAgentId: string;
+  items: readonly StreamItem[];
+  threadEntries: readonly TopicThreadEntry[];
+  hasMainOutputs: boolean;
+}): SenderAddress[] {
+  if (!input.isActiveFeature) return [];
+  const addresses = collectSenderAddresses(input.serverId, input.items, input.threadEntries);
+  if (
+    input.hasMainOutputs &&
+    input.mainAgentId &&
+    !addresses.some(
+      (address) => address.serverId === input.serverId && address.agentId === input.mainAgentId,
+    )
+  ) {
+    addresses.push({ serverId: input.serverId, agentId: input.mainAgentId });
+  }
+  return addresses;
+}
+
+function useAuthoritativeTopicReadActions(input: {
+  isActiveFeature: boolean;
+  scopeKey: string;
+  serverId: string;
+  workspaceId: string;
+  mainAgentId: string;
+  entriesSupported: boolean;
+  snapshot: ReturnType<typeof useWorkspaceTopicReadState>["snapshot"];
+}) {
   const {
-    enabled,
+    isActiveFeature,
+    scopeKey,
     serverId,
     workspaceId,
     mainAgentId,
-    workspaceHasTopic,
-    isPaneFocused,
-    onFocusPane,
-    items,
-    threadEntries: externalThreadEntries,
-    panelWidth = 0,
-    contentMaxWidth,
-    outlineInset = 0,
-    onJumpToReport,
-    onReportLanded,
+    entriesSupported,
+    snapshot,
   } = input;
+  const queryClient = useQueryClient();
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const entriesSupportedRef = useRef(entriesSupported);
+  entriesSupportedRef.current = entriesSupported;
 
-  const { i18n } = useTranslation();
-  const copy = getSubagentReportsCopy(i18n.language);
-  const isCompact = useIsCompactFormFactor();
-  const isRetainedPanelActive = useRetainedPanelActive();
-  const isAppActivelyFocused = useAppActivelyFocused();
-  const paneContext = useOptionalPaneContext();
+  const [isMarkingAllRead, setIsMarkingAllRead] = useState(false);
+  const markAllInFlightRef = useRef(false);
+  useEffect(() => {
+    markAllInFlightRef.current = false;
+    setIsMarkingAllRead(false);
+  }, [scopeKey]);
 
-  const isActiveFeature = Boolean(enabled && serverId && workspaceId && mainAgentId);
-
-  const scopeKey = useMemo(
-    () => buildSubagentReportScopeKey({ serverId, workspaceId, mainAgentId }),
-    [mainAgentId, serverId, workspaceId],
+  const markReadEntry = useCallback(
+    async (entryId: string, epochOverride?: string | null): Promise<boolean> => {
+      if (!isActiveFeature || !entriesSupportedRef.current) return false;
+      const summary = snapshotRef.current?.summary;
+      if (!summary || !summary.unreadEntryIds.includes(entryId)) return false;
+      const epoch = epochOverride !== undefined ? epochOverride : summary.epoch;
+      try {
+        return await markWorkspaceTopicReadEntryOnHost({
+          queryClient,
+          serverId,
+          workspaceId,
+          mainAgentId,
+          entryId,
+          epoch,
+        });
+      } catch {
+        return false;
+      }
+    },
+    [isActiveFeature, mainAgentId, queryClient, serverId, workspaceId],
   );
 
-  usePendingReportReplyRecovery({
-    isActiveFeature: isActiveFeature && isRetainedPanelActive,
+  const handleMarkAllRead = useCallback(async (): Promise<boolean> => {
+    if (!isActiveFeature || !entriesSupportedRef.current || markAllInFlightRef.current) {
+      return false;
+    }
+    const currentSnapshot = snapshotRef.current;
+    const summary = currentSnapshot?.summary;
+    if (!currentSnapshot || !summary || summary.unreadEntryIds.length === 0) {
+      return false;
+    }
+    markAllInFlightRef.current = true;
+    setIsMarkingAllRead(true);
+    try {
+      return await markAllWorkspaceTopicReadEntriesOnHost({
+        queryClient,
+        serverId,
+        workspaceId,
+        mainAgentId,
+        epoch: summary.epoch,
+        observedRevision: currentSnapshot.revision,
+      });
+    } catch {
+      return false;
+    } finally {
+      markAllInFlightRef.current = false;
+      setIsMarkingAllRead(false);
+    }
+  }, [isActiveFeature, mainAgentId, queryClient, serverId, workspaceId]);
+
+  return {
+    isMarkingAllRead,
+    markReadEntry,
+    handleMarkAllRead,
+  };
+}
+
+function useProjectedSubagentReports(input: {
+  isActiveFeature: boolean;
+  serverId: string;
+  mainAgentId: string;
+  scopeKey: string;
+  items: readonly StreamItem[];
+  threadEntries: readonly TopicThreadEntry[];
+  topicReadSummary: WorkspaceTopicReadSummary | null;
+  timelineEpoch: string | null | undefined;
+  fallbackSenderTitle: string;
+  fallbackMainControlTitle: string;
+}): SubagentReportEntry[] {
+  const {
+    isActiveFeature,
     serverId,
+    mainAgentId,
     scopeKey,
-  });
-
-  const shouldFetchTopicData =
-    isActiveFeature && workspaceHasTopic && externalThreadEntries === undefined;
-  const fetchedEntries = useWorkspaceTopicEntries(
-    serverId,
-    workspaceId,
-    shouldFetchTopicData ? mainAgentId : null,
-    shouldFetchTopicData && isRetainedPanelActive,
-  );
-
-  const threadEntries = useMemo(
-    () =>
-      resolveEffectiveThreadEntries(
-        isActiveFeature,
-        workspaceHasTopic,
-        externalThreadEntries,
-        fetchedEntries.entries,
-      ),
-    [externalThreadEntries, fetchedEntries.entries, isActiveFeature, workspaceHasTopic],
-  );
+    items,
+    threadEntries,
+    topicReadSummary,
+    timelineEpoch,
+    fallbackSenderTitle,
+    fallbackMainControlTitle,
+  } = input;
 
   const readReportIds = useSubagentReportsStore((state) =>
     isActiveFeature ? state.readReportIdsByScope[scopeKey] : undefined,
@@ -642,9 +749,18 @@ export function useResolvedSubagentReportsController(
     isActiveFeature ? state.resolvedReportIdsByScope[scopeKey] : undefined,
   );
 
+  const hasMainOutputs = Boolean(topicReadSummary && topicReadSummary.entries.length > 0);
   const senderAddresses = useMemo(
-    () => (isActiveFeature ? collectSenderAddresses(serverId, items, threadEntries) : []),
-    [isActiveFeature, items, serverId, threadEntries],
+    () =>
+      collectScopedSenderAddresses({
+        isActiveFeature,
+        serverId,
+        mainAgentId,
+        items,
+        threadEntries,
+        hasMainOutputs,
+      }),
+    [hasMainOutputs, isActiveFeature, items, mainAgentId, serverId, threadEntries],
   );
 
   const senderAgents = useSessionStore(
@@ -662,77 +778,67 @@ export function useResolvedSubagentReportsController(
       const address = senderAddresses[index]!;
       const agent = senderAgents[index];
       if (!agent) continue;
-      const createdAtMs = resolveAgentCreatedAtMs(agent.createdAt);
       map.set(JSON.stringify([address.serverId, address.agentId]), {
         title: agent.title ?? null,
-        createdAtMs,
+        createdAtMs: resolveAgentCreatedAtMs(agent.createdAt),
       });
     }
     return map;
   }, [senderAddresses, senderAgents]);
 
-  const reports = useMemo(() => {
+  return useMemo(() => {
     if (!isActiveFeature) return [];
     return projectSubagentReports({
       serverId,
+      mainAgentId,
       items,
       threadEntries,
+      topicReadSummary,
+      timelineEpoch,
       readReportIds,
       resolvedReportIds,
       readAgentMeta: (targetServerId, targetAgentId) =>
         senderMetaMap.get(JSON.stringify([targetServerId, targetAgentId])),
-      fallbackSenderTitle: copy.fallbackSenderTitle,
+      fallbackSenderTitle,
+      fallbackMainControlTitle,
     });
   }, [
-    copy.fallbackSenderTitle,
+    fallbackMainControlTitle,
+    fallbackSenderTitle,
     isActiveFeature,
     items,
+    mainAgentId,
     readReportIds,
     resolvedReportIds,
     senderMetaMap,
     serverId,
     threadEntries,
+    timelineEpoch,
+    topicReadSummary,
   ]);
+}
 
-  const scopeState = useSubagentReportsStore(
-    (state) => state.scopes[scopeKey] ?? DEFAULT_SUBAGENT_REPORT_SCOPE_STATE,
-  );
-  const storeSetSortBy = useSubagentReportsStore((state) => state.setSortBy);
-  const storeSetGroupPage = useSubagentReportsStore((state) => state.setGroupPage);
-  const storeToggleGroupCollapsed = useSubagentReportsStore((state) => state.toggleGroupCollapsed);
-  const storeSetActiveReportId = useSubagentReportsStore((state) => state.setActiveReportId);
-  const storeSetDrawerOpen = useSubagentReportsStore((state) => state.setDrawerOpen);
-  const storeMarkReportRead = useSubagentReportsStore((state) => state.markReportRead);
+function useSubagentReportSummarySync(input: {
+  isActiveFeature: boolean;
+  scopeKey: string;
+  totalCount: number;
+  warningCount: number;
+  unreadCount: number;
+  isWideRailDocked: boolean;
+  canDockWideRail: boolean;
+}) {
+  const {
+    isActiveFeature,
+    scopeKey,
+    totalCount,
+    warningCount,
+    unreadCount,
+    isWideRailDocked,
+    canDockWideRail,
+  } = input;
   const storePublishSummary = useSubagentReportsStore((state) => state.publishSummary);
   const storeClearSummary = useSubagentReportsStore((state) => state.clearSummary);
 
-  const groups = useMemo(
-    () => (isActiveFeature ? buildSortedReportGroups(reports, scopeState.sortBy) : []),
-    [isActiveFeature, reports, scopeState.sortBy],
-  );
-
-  const totalCount = useMemo(
-    () => groups.reduce((acc, group) => acc + group.items.length, 0),
-    [groups],
-  );
-  const warningCount = useMemo(
-    () => groups.reduce((acc, group) => acc + group.warningCount, 0),
-    [groups],
-  );
-
-  const { canDockWideRail, isWideRailDocked, railWidth, railLeft, railEnd, effectiveLeftInset } =
-    resolveDockedRailLayout({
-      isActiveFeature,
-      totalCount,
-      panelWidth,
-      contentMaxWidth,
-      outlineInset,
-      isCompact,
-      isNative,
-      railCollapsed: scopeState.railCollapsed,
-    });
-
-  // Publish summary for the workspace tab toggle and overflow menu (`⋯`) without duplicating projection there.
   useEffect(() => {
     if (!isActiveFeature) {
       storeClearSummary(scopeKey);
@@ -741,6 +847,7 @@ export function useResolvedSubagentReportsController(
     storePublishSummary(scopeKey, {
       totalCount,
       warningCount,
+      unreadCount,
       isWideRailDocked,
       canDockWideRail,
     });
@@ -752,6 +859,7 @@ export function useResolvedSubagentReportsController(
     storeClearSummary,
     storePublishSummary,
     totalCount,
+    unreadCount,
     warningCount,
   ]);
 
@@ -760,40 +868,45 @@ export function useResolvedSubagentReportsController(
       storeClearSummary(scopeKey);
     };
   }, [scopeKey, storeClearSummary]);
+}
 
-  // Global Portal/Modal drawer MUST close immediately and stay closed whenever the panel leaves
-  // active/focused foreground state (workspace/tab switch, pane blur, app/window/Android blur)
-  // or widens enough to support the on-demand wide rail (`canDockWideRail`).
-  const isActivelyFocused =
-    isActiveFeature && isRetainedPanelActive && isPaneFocused && isAppActivelyFocused;
-  const isActivelyFocusedRef = useRef(isActivelyFocused);
-  isActivelyFocusedRef.current = isActivelyFocused;
-  const canShowDrawer = isActivelyFocused && totalCount > 0 && !canDockWideRail;
+function useSubagentReportDrawerAutoClose(input: {
+  scopeKey: string;
+  canShowDrawer: boolean;
+  drawerOpen: boolean;
+}) {
+  const { scopeKey, canShowDrawer, drawerOpen } = input;
+  const storeSetDrawerOpen = useSubagentReportsStore((state) => state.setDrawerOpen);
 
   useLayoutEffect(() => {
-    if (!canShowDrawer && scopeState.drawerOpen) {
+    if (!canShowDrawer && drawerOpen) {
       storeSetDrawerOpen(scopeKey, false);
     }
-  }, [canShowDrawer, scopeKey, scopeState.drawerOpen, storeSetDrawerOpen]);
+  }, [canShowDrawer, drawerOpen, scopeKey, storeSetDrawerOpen]);
 
-  // Permanently close drawer immediately on window/app/Android blur so returning focus never reopens it.
   useEffect(() => {
-    if (!scopeState.drawerOpen) return;
+    if (!drawerOpen) return;
     return subscribeAppActiveFocus((focused) => {
       if (!focused) {
         useSubagentReportsStore.getState().setDrawerOpen(scopeKey, false);
       }
     });
-  }, [scopeKey, scopeState.drawerOpen]);
+  }, [drawerOpen, scopeKey]);
 
   useEffect(() => {
     return () => {
       useSubagentReportsStore.getState().setDrawerOpen(scopeKey, false);
     };
   }, [scopeKey]);
+}
 
-  const { highlightedTarget, triggerLandedHighlight, clearHighlight } =
-    useSubagentReportHighlight(scopeKey);
+function useJumpSelectionLifecycle(input: {
+  scopeKey: string;
+  isActiveFeature: boolean;
+  isRetainedPanelActive: boolean;
+  isActivelyFocused: boolean;
+}) {
+  const { scopeKey, isActiveFeature, isRetainedPanelActive, isActivelyFocused } = input;
   const jumpSelectionSeqRef = useRef(0);
   const jumpLockUntilRef = useRef(0);
   const lastObservedReportIdRef = useRef<string | null>(null);
@@ -829,6 +942,456 @@ export function useResolvedSubagentReportsController(
     }
   }, [isActiveFeature, isRetainedPanelActive]);
 
+  return {
+    jumpSelectionSeqRef,
+    jumpLockUntilRef,
+    lastObservedReportIdRef,
+  };
+}
+
+function useSubagentReportSelectionAndSpy(input: {
+  scopeKey: string;
+  serverId: string;
+  workspaceId: string;
+  mainAgentId: string;
+  isActiveFeature: boolean;
+  isRetainedPanelActive: boolean;
+  isPaneFocused: boolean;
+  isActivelyFocused: boolean;
+  drawerOpen: boolean;
+  parentTabId?: string;
+  reports: readonly SubagentReportEntry[];
+  groups: readonly SubagentReportGroup[];
+  onFocusPane?: () => void;
+  onJumpToReport: UseSubagentReportsControllerInput["onJumpToReport"];
+  onReportLanded?: UseSubagentReportsControllerInput["onReportLanded"];
+  markReadEntry: (entryId: string) => Promise<boolean>;
+  clearHighlight: () => void;
+  triggerLandedHighlight: (target: HighlightedSubagentReportTarget) => void;
+}) {
+  const {
+    scopeKey,
+    serverId,
+    workspaceId,
+    mainAgentId,
+    isActiveFeature,
+    isRetainedPanelActive,
+    isPaneFocused,
+    isActivelyFocused,
+    drawerOpen,
+    parentTabId,
+    reports,
+    groups,
+    onFocusPane,
+    onJumpToReport,
+    onReportLanded,
+    markReadEntry,
+    clearHighlight,
+    triggerLandedHighlight,
+  } = input;
+
+  const storeSetActiveReportId = useSubagentReportsStore((state) => state.setActiveReportId);
+  const storeSetDrawerOpen = useSubagentReportsStore((state) => state.setDrawerOpen);
+  const storeMarkReportRead = useSubagentReportsStore((state) => state.markReportRead);
+
+  const isActivelyFocusedRef = useRef(isActivelyFocused);
+  isActivelyFocusedRef.current = isActivelyFocused;
+  const { jumpSelectionSeqRef, jumpLockUntilRef, lastObservedReportIdRef } =
+    useJumpSelectionLifecycle({
+      scopeKey,
+      isActiveFeature,
+      isRetainedPanelActive,
+      isActivelyFocused,
+    });
+
+  const triggerJump = useStableEvent(onJumpToReport);
+  const triggerFocusPane = useStableEvent(() => {
+    onFocusPane?.();
+  });
+  const notifyReportLanded = useStableEvent(
+    (report: SubagentReportEntry, landing?: SubagentReportJumpLanding) => {
+      onReportLanded?.(report, landing);
+    },
+  );
+  const hasFocusPaneHandler = Boolean(onFocusPane);
+
+  const handleSelectReport = useCallback(
+    (report: SubagentReportEntry) => {
+      if (!isActiveFeature || !isRetainedPanelActive || !getIsAppActivelyFocused()) {
+        return;
+      }
+      if (!isPaneFocused) {
+        if (!hasFocusPaneHandler) {
+          return;
+        }
+        triggerFocusPane();
+      }
+      const selectionSeq = jumpSelectionSeqRef.current + 1;
+      jumpSelectionSeqRef.current = selectionSeq;
+      const isMember = hasReportInGroups(groups, report.id);
+      clearHighlight();
+      let closeDrawerOnLanding = false;
+
+      // Highlight, drawer close (for pending jumps), confirmation binding, and read/warning
+      // acknowledgement fire ONLY after real landing/mount via `onLanded` for this exact selection;
+      // unreachable, failed, cancelled, or superseded targets leave drawer, warning, unread dot,
+      // and draft intact.
+      const initiated = triggerJump(report, (landing) => {
+        if (
+          jumpSelectionSeqRef.current !== selectionSeq ||
+          !isActivelyFocusedRef.current ||
+          !getIsAppActivelyFocused()
+        ) {
+          return;
+        }
+        if (landing?.markRead !== false) {
+          if (report.readEntryId) {
+            void markReadEntry(report.readEntryId);
+          } else if (report.hasWarning) {
+            storeMarkReportRead(scopeKey, report.id);
+          }
+        }
+        if (closeDrawerOnLanding) {
+          storeSetDrawerOpen(scopeKey, false);
+        }
+        if (landing?.highlightTarget !== null) {
+          triggerLandedHighlight(landing?.highlightTarget ?? buildHighlightTargetForReport(report));
+        }
+        notifyReportLanded(report, landing);
+      });
+      closeDrawerOnLanding = initiated === "pending";
+
+      if (initiated === false) {
+        return;
+      }
+
+      jumpLockUntilRef.current = Date.now() + SCROLL_SPY_LOCK_AFTER_JUMP_MS;
+      lastObservedReportIdRef.current = report.id;
+
+      if (isMember) {
+        storeSetActiveReportId(scopeKey, report.id);
+      }
+
+      if (drawerOpen && !closeDrawerOnLanding) {
+        storeSetDrawerOpen(scopeKey, false);
+      }
+    },
+    [
+      clearHighlight,
+      drawerOpen,
+      groups,
+      hasFocusPaneHandler,
+      isActiveFeature,
+      isPaneFocused,
+      isRetainedPanelActive,
+      jumpLockUntilRef,
+      jumpSelectionSeqRef,
+      lastObservedReportIdRef,
+      markReadEntry,
+      notifyReportLanded,
+      scopeKey,
+      storeMarkReportRead,
+      storeSetActiveReportId,
+      storeSetDrawerOpen,
+      triggerFocusPane,
+      triggerJump,
+      triggerLandedHighlight,
+    ],
+  );
+
+  const handleOpenSubagent = useCallback(
+    (report: SubagentReportEntry) => {
+      if (report.entrySource === "main_output" || !report.sourceAgentId) return;
+      if (drawerOpen) {
+        storeSetDrawerOpen(scopeKey, false);
+      }
+      openSubagentFromTopic({
+        serverId,
+        workspaceId,
+        targetServerId: report.sourceServerId,
+        targetAgentId: report.sourceAgentId,
+        mainAgentId,
+        topicKey: report.topicKey,
+        taskId: report.taskId,
+        rootMessageId: report.rootMessageId,
+        promptPreview: report.title,
+        parentTabId,
+        location: "main",
+      });
+    },
+    [drawerOpen, mainAgentId, parentTabId, scopeKey, serverId, storeSetDrawerOpen, workspaceId],
+  );
+
+  const reportVisibleReportIds = useStableEvent((candidateReportIds: readonly string[]) => {
+    if (!isActiveFeature || !isRetainedPanelActive) {
+      return;
+    }
+
+    const validReportIds = new Set(reports.map((report) => report.id));
+    const scopedVisible = filterScopedReportIds(candidateReportIds, validReportIds);
+
+    if (Date.now() < jumpLockUntilRef.current) return;
+
+    const firstVisibleInDirectory =
+      scopedVisible.find((reportId) => hasReportInGroups(groups, reportId)) ?? null;
+
+    // Right-side scroll updates row highlight only and NEVER hijacks manual Tab or page selection.
+    if (firstVisibleInDirectory === lastObservedReportIdRef.current) return;
+    lastObservedReportIdRef.current = firstVisibleInDirectory;
+
+    if (!firstVisibleInDirectory) return;
+    storeSetActiveReportId(scopeKey, firstVisibleInDirectory);
+  });
+
+  return {
+    handleSelectReport,
+    handleOpenSubagent,
+    reportVisibleReportIds,
+  };
+}
+
+function useSubagentReportDataModel(input: {
+  isActiveFeature: boolean;
+  isRetainedPanelActive: boolean;
+  workspaceHasTopic: boolean;
+  serverId: string;
+  workspaceId: string;
+  mainAgentId: string;
+  scopeKey: string;
+  items: readonly StreamItem[];
+  timelineEpoch?: string | null;
+  externalThreadEntries: readonly TopicThreadEntry[] | undefined;
+  sortBy: SubagentReportSortMode;
+  fallbackSenderTitle: string;
+  fallbackMainControlTitle: string;
+}) {
+  const {
+    isActiveFeature,
+    isRetainedPanelActive,
+    workspaceHasTopic,
+    serverId,
+    workspaceId,
+    mainAgentId,
+    scopeKey,
+    items,
+    timelineEpoch,
+    externalThreadEntries,
+    sortBy,
+    fallbackSenderTitle,
+    fallbackMainControlTitle,
+  } = input;
+
+  const shouldObserveTopicRead = isActiveFeature && workspaceHasTopic;
+  const topicReadState = useWorkspaceTopicReadState(
+    serverId,
+    workspaceId,
+    shouldObserveTopicRead ? mainAgentId : null,
+    shouldObserveTopicRead && isRetainedPanelActive,
+  );
+  const topicReadSummary = topicReadState.entriesSupported
+    ? (topicReadState.snapshot?.summary ?? null)
+    : null;
+  const { isMarkingAllRead, markReadEntry, handleMarkAllRead } = useAuthoritativeTopicReadActions({
+    isActiveFeature,
+    scopeKey,
+    serverId,
+    workspaceId,
+    mainAgentId,
+    entriesSupported: topicReadState.entriesSupported,
+    snapshot: topicReadState.snapshot,
+  });
+
+  const shouldFetchTopicData =
+    isActiveFeature && workspaceHasTopic && externalThreadEntries === undefined;
+  const fetchedEntries = useWorkspaceTopicEntries(
+    serverId,
+    workspaceId,
+    shouldFetchTopicData ? mainAgentId : null,
+    shouldFetchTopicData && isRetainedPanelActive,
+  );
+
+  const threadEntries = useMemo(
+    () =>
+      resolveEffectiveThreadEntries(
+        isActiveFeature,
+        workspaceHasTopic,
+        externalThreadEntries,
+        fetchedEntries.entries,
+      ),
+    [externalThreadEntries, fetchedEntries.entries, isActiveFeature, workspaceHasTopic],
+  );
+
+  const reports = useProjectedSubagentReports({
+    isActiveFeature,
+    serverId,
+    mainAgentId,
+    scopeKey,
+    items,
+    threadEntries,
+    topicReadSummary,
+    timelineEpoch,
+    fallbackSenderTitle,
+    fallbackMainControlTitle,
+  });
+
+  const groups = useMemo(
+    () => (isActiveFeature ? buildSortedReportGroups(reports, sortBy) : []),
+    [isActiveFeature, reports, sortBy],
+  );
+  const totalCount = useMemo(
+    () => groups.reduce((acc, group) => acc + group.items.length, 0),
+    [groups],
+  );
+  const warningCount = useMemo(
+    () => groups.reduce((acc, group) => acc + group.warningCount, 0),
+    [groups],
+  );
+  const unreadCount = useMemo(
+    () => (isActiveFeature ? countAuthoritativeUnreadEntries(topicReadSummary) : 0),
+    [isActiveFeature, topicReadSummary],
+  );
+
+  return {
+    isLoadingThreadEntries: shouldFetchTopicData && fetchedEntries.isLoading,
+    entriesSupported: topicReadState.entriesSupported,
+    topicReadSummary,
+    reports,
+    groups,
+    totalCount,
+    warningCount,
+    unreadCount,
+    canMarkAllRead: Boolean(
+      isActiveFeature && topicReadState.entriesSupported && topicReadSummary !== null,
+    ),
+    isMarkingAllRead,
+    markReadEntry,
+    handleMarkAllRead,
+  };
+}
+
+/**
+ * Controller core that consumes an already-resolved capability gate (`input.enabled`) so
+ * `AgentStreamView` reads `useHostFeature(..., "subagentReportKinds")` once and passes the result
+ * down without re-reading the feature flag in lower layers.
+ */
+export function useResolvedSubagentReportsController(
+  input: UseSubagentReportsControllerInput,
+): SubagentReportsController {
+  const {
+    enabled,
+    serverId,
+    workspaceId,
+    mainAgentId,
+    workspaceHasTopic,
+    isPaneFocused,
+    onFocusPane,
+    items,
+    timelineEpoch,
+    threadEntries: externalThreadEntries,
+    panelWidth = 0,
+    contentMaxWidth,
+    outlineInset = 0,
+    onJumpToReport,
+    onReportLanded,
+  } = input;
+
+  const { i18n } = useTranslation();
+  const copy = getSubagentReportsCopy(i18n.language);
+  const isCompact = useIsCompactFormFactor();
+  const isRetainedPanelActive = useRetainedPanelActive();
+  const isAppActivelyFocused = useAppActivelyFocused();
+  const paneContext = useOptionalPaneContext();
+
+  const isActiveFeature = Boolean(enabled && serverId && workspaceId && mainAgentId);
+
+  const scopeKey = useMemo(
+    () => buildSubagentReportScopeKey({ serverId, workspaceId, mainAgentId }),
+    [mainAgentId, serverId, workspaceId],
+  );
+
+  usePendingReportReplyRecovery({
+    isActiveFeature: isActiveFeature && isRetainedPanelActive,
+    serverId,
+    scopeKey,
+  });
+
+  const scopeState = useSubagentReportsStore(
+    (state) => state.scopes[scopeKey] ?? DEFAULT_SUBAGENT_REPORT_SCOPE_STATE,
+  );
+  const storeSetSortBy = useSubagentReportsStore((state) => state.setSortBy);
+  const storeSetGroupPage = useSubagentReportsStore((state) => state.setGroupPage);
+  const storeToggleGroupCollapsed = useSubagentReportsStore((state) => state.toggleGroupCollapsed);
+  const storeSetDrawerOpen = useSubagentReportsStore((state) => state.setDrawerOpen);
+  const storeMarkReportRead = useSubagentReportsStore((state) => state.markReportRead);
+
+  const {
+    isLoadingThreadEntries,
+    entriesSupported,
+    topicReadSummary,
+    reports,
+    groups,
+    totalCount,
+    warningCount,
+    unreadCount,
+    canMarkAllRead,
+    isMarkingAllRead,
+    markReadEntry,
+    handleMarkAllRead,
+  } = useSubagentReportDataModel({
+    isActiveFeature,
+    isRetainedPanelActive,
+    workspaceHasTopic,
+    serverId,
+    workspaceId,
+    mainAgentId,
+    scopeKey,
+    items,
+    timelineEpoch,
+    externalThreadEntries,
+    sortBy: scopeState.sortBy,
+    fallbackSenderTitle: copy.fallbackSenderTitle,
+    fallbackMainControlTitle: copy.mainControlTitle,
+  });
+
+  const { canDockWideRail, isWideRailDocked, railWidth, railLeft, railEnd, effectiveLeftInset } =
+    resolveDockedRailLayout({
+      isActiveFeature,
+      totalCount,
+      panelWidth,
+      contentMaxWidth,
+      outlineInset,
+      isCompact,
+      isNative,
+      railCollapsed: scopeState.railCollapsed,
+    });
+
+  // Publish summary for the workspace tab toggle and overflow menu (`⋯`) without duplicating projection there.
+  useSubagentReportSummarySync({
+    isActiveFeature,
+    scopeKey,
+    totalCount,
+    warningCount,
+    unreadCount,
+    isWideRailDocked,
+    canDockWideRail,
+  });
+
+  // Global Portal/Modal drawer MUST close immediately and stay closed whenever the panel leaves
+  // active/focused foreground state (workspace/tab switch, pane blur, app/window/Android blur)
+  // or widens enough to support the on-demand wide rail (`canDockWideRail`).
+  const isActivelyFocused =
+    isActiveFeature && isRetainedPanelActive && isPaneFocused && isAppActivelyFocused;
+  const canShowDrawer = isActivelyFocused && totalCount > 0 && !canDockWideRail;
+
+  useSubagentReportDrawerAutoClose({
+    scopeKey,
+    canShowDrawer,
+    drawerOpen: scopeState.drawerOpen,
+  });
+
+  const { highlightedTarget, triggerLandedHighlight, clearHighlight } =
+    useSubagentReportHighlight(scopeKey);
+
   const setSortBy = useCallback(
     (nextSort: SubagentReportSortMode) => {
       storeSetSortBy(scopeKey, nextSort);
@@ -854,17 +1417,6 @@ export function useResolvedSubagentReportsController(
     storeSetDrawerOpen(scopeKey, false);
   }, [scopeKey, storeSetDrawerOpen]);
 
-  const triggerJump = useStableEvent(onJumpToReport);
-  const triggerFocusPane = useStableEvent(() => {
-    onFocusPane?.();
-  });
-  const notifyReportLanded = useStableEvent(
-    (report: SubagentReportEntry, landing?: SubagentReportJumpLanding) => {
-      onReportLanded?.(report, landing);
-    },
-  );
-  const hasFocusPaneHandler = Boolean(onFocusPane);
-
   const acknowledgeReport = useCallback(
     (reportId: string) => {
       storeMarkReportRead(scopeKey, reportId);
@@ -872,129 +1424,27 @@ export function useResolvedSubagentReportsController(
     [scopeKey, storeMarkReportRead],
   );
 
-  const handleSelectReport = useCallback(
-    (report: SubagentReportEntry) => {
-      if (!isActiveFeature || !isRetainedPanelActive || !getIsAppActivelyFocused()) {
-        return;
-      }
-      if (!isPaneFocused) {
-        if (!hasFocusPaneHandler) {
-          return;
-        }
-        triggerFocusPane();
-      }
-      const selectionSeq = jumpSelectionSeqRef.current + 1;
-      jumpSelectionSeqRef.current = selectionSeq;
-      const isMember = hasReportInGroups(groups, report.id);
-      clearHighlight();
-      let closeDrawerOnLanding = false;
-
-      // Highlight, drawer close (for pending jumps), confirmation binding, and warning
-      // acknowledgement fire ONLY after real landing/mount via `onLanded` for this exact selection;
-      // unreachable, failed, cancelled, or superseded targets leave drawer, warning, and draft intact.
-      const initiated = triggerJump(report, (landing) => {
-        if (
-          jumpSelectionSeqRef.current !== selectionSeq ||
-          !isActivelyFocusedRef.current ||
-          !getIsAppActivelyFocused()
-        ) {
-          return;
-        }
-        if (landing?.markRead !== false && report.hasWarning) {
-          storeMarkReportRead(scopeKey, report.id);
-        }
-        if (closeDrawerOnLanding) {
-          storeSetDrawerOpen(scopeKey, false);
-        }
-        triggerLandedHighlight(landing?.highlightTarget ?? buildHighlightTargetForReport(report));
-        notifyReportLanded(report, landing);
-      });
-      closeDrawerOnLanding = initiated === "pending";
-
-      if (initiated === false) {
-        return;
-      }
-
-      jumpLockUntilRef.current = Date.now() + SCROLL_SPY_LOCK_AFTER_JUMP_MS;
-      lastObservedReportIdRef.current = report.id;
-
-      if (isMember) {
-        storeSetActiveReportId(scopeKey, report.id);
-      }
-
-      if (scopeState.drawerOpen && !closeDrawerOnLanding) {
-        storeSetDrawerOpen(scopeKey, false);
-      }
-    },
-    [
-      clearHighlight,
-      groups,
-      hasFocusPaneHandler,
-      isActiveFeature,
-      isPaneFocused,
-      isRetainedPanelActive,
-      notifyReportLanded,
+  const { handleSelectReport, handleOpenSubagent, reportVisibleReportIds } =
+    useSubagentReportSelectionAndSpy({
       scopeKey,
-      scopeState.drawerOpen,
-      storeMarkReportRead,
-      storeSetActiveReportId,
-      storeSetDrawerOpen,
-      triggerFocusPane,
-      triggerJump,
-      triggerLandedHighlight,
-    ],
-  );
-
-  const handleOpenSubagent = useCallback(
-    (report: SubagentReportEntry) => {
-      if (scopeState.drawerOpen) {
-        storeSetDrawerOpen(scopeKey, false);
-      }
-      openSubagentFromTopic({
-        serverId,
-        workspaceId,
-        targetServerId: report.sourceServerId,
-        targetAgentId: report.sourceAgentId,
-        mainAgentId,
-        topicKey: report.topicKey,
-        taskId: report.taskId,
-        rootMessageId: report.rootMessageId,
-        promptPreview: report.title,
-        parentTabId: paneContext?.tabId,
-        location: "main",
-      });
-    },
-    [
-      mainAgentId,
-      paneContext?.tabId,
-      scopeKey,
-      scopeState.drawerOpen,
       serverId,
-      storeSetDrawerOpen,
       workspaceId,
-    ],
-  );
-
-  const reportVisibleReportIds = useStableEvent((candidateReportIds: readonly string[]) => {
-    if (!isActiveFeature || !isRetainedPanelActive) {
-      return;
-    }
-
-    const validReportIds = new Set(reports.map((report) => report.id));
-    const scopedVisible = filterScopedReportIds(candidateReportIds, validReportIds);
-
-    if (Date.now() < jumpLockUntilRef.current) return;
-
-    const firstVisibleInDirectory =
-      scopedVisible.find((reportId) => hasReportInGroups(groups, reportId)) ?? null;
-
-    // Right-side scroll updates row highlight only and NEVER hijacks manual Tab or page selection.
-    if (firstVisibleInDirectory === lastObservedReportIdRef.current) return;
-    lastObservedReportIdRef.current = firstVisibleInDirectory;
-
-    if (!firstVisibleInDirectory) return;
-    storeSetActiveReportId(scopeKey, firstVisibleInDirectory);
-  });
+      mainAgentId,
+      isActiveFeature,
+      isRetainedPanelActive,
+      isPaneFocused,
+      isActivelyFocused,
+      drawerOpen: scopeState.drawerOpen,
+      parentTabId: paneContext?.tabId,
+      reports,
+      groups,
+      onFocusPane,
+      onJumpToReport,
+      onReportLanded,
+      markReadEntry,
+      clearHighlight,
+      triggerLandedHighlight,
+    });
 
   const activeReportId = useMemo(() => {
     if (!isActiveFeature || !scopeState.activeReportId) return null;
@@ -1003,12 +1453,17 @@ export function useResolvedSubagentReportsController(
 
   return {
     enabled: isActiveFeature,
-    isLoadingThreadEntries: shouldFetchTopicData && fetchedEntries.isLoading,
+    isLoadingThreadEntries,
+    entriesSupported,
+    topicReadSummary,
     scopeKey,
     reports,
     groups,
     totalCount,
     warningCount,
+    unreadCount,
+    canMarkAllRead,
+    isMarkingAllRead,
     sortBy: scopeState.sortBy,
     groupPages: scopeState.groupPages,
     collapsedGroups: scopeState.collapsedGroups,
@@ -1027,6 +1482,8 @@ export function useResolvedSubagentReportsController(
     closeDrawer,
     handleSelectReport,
     handleOpenSubagent,
+    handleMarkAllRead,
+    markReadEntry,
     acknowledgeReport,
     triggerLandedHighlight,
     reportVisibleReportIds,

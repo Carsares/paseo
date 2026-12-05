@@ -166,7 +166,7 @@ import {
 } from "@/hooks/use-agent-screen-state-machine";
 import { useQueryClient } from "@tanstack/react-query";
 import { TopicEmptyState, useTopicWorkspace } from "@/panels/topic-empty-state";
-import { useHostFeature } from "@/runtime/host-features";
+import { hostSupportsFeature, useHostFeature } from "@/runtime/host-features";
 import { applyTopicAnchorToCache, useWorkspaceTopicEntries } from "@/topic-threads/queries";
 import { isAgentArchiving, useArchiveAgent } from "@/hooks/use-archive-agent";
 import { useStableEvent } from "@/hooks/use-stable-event";
@@ -855,7 +855,8 @@ function useSuppressTopicFocusClear(
     return Boolean(agent && isWorkspaceRootAgent(agent, workspaceId) && isMainControlAgent(agent));
   });
   const supportsTopicReadState = useHostFeature(serverId, "workspaceTopicReadState");
-  return isTopicMainControl && supportsTopicReadState;
+  const supportsTopicReadEntries = useHostFeature(serverId, "workspaceTopicReadEntries");
+  return isTopicMainControl && (supportsTopicReadState || supportsTopicReadEntries);
 }
 
 interface EntryReadSessionState {
@@ -867,6 +868,7 @@ interface EntryReadSessionState {
 
 function isTopicReadQueriesReady(input: {
   useTopicRead: boolean;
+  entriesSupported: boolean;
   hasSnapshot: boolean;
   isLoading: boolean;
   topicReadStatus: string | undefined;
@@ -874,6 +876,9 @@ function isTopicReadQueriesReady(input: {
   topicEntriesFetchStatus: string | undefined;
 }): boolean {
   if (!input.useTopicRead) return true;
+  if (input.entriesSupported) {
+    return input.hasSnapshot && !input.isLoading && input.topicReadStatus !== "error";
+  }
   return (
     input.hasSnapshot &&
     !input.isLoading &&
@@ -922,6 +927,17 @@ export function WorkspaceEntryReadProvider({
   const [settledSession, setSettledSession] = useState<EntryReadSessionState | null>(null);
   useLayoutEffect(() => {
     if (!active || !workspaceId) return;
+    const state = useSessionStore.getState();
+    const session = state.sessions[serverId];
+    const workspace = selectWorkspace(state, serverId, workspaceId);
+    if (
+      workspace?.topic?.mainAgentId &&
+      hostSupportsFeature(session?.serverInfo, "workspaceTopicReadEntries")
+    ) {
+      // Entry-backed Main Control workspaces never auto-clear cold history on workspace entry.
+      sessionRef.current = null;
+      return;
+    }
     const snapshot = captureWorkspaceEntryReadSnapshot({ serverId, workspaceId, queryClient });
     if (
       snapshot.topicMainAgentId &&
@@ -1012,6 +1028,219 @@ function useWorkspaceEntrySession(input: {
   );
 }
 
+function useTopicReadCacheSubscription(input: {
+  queryClient: ReturnType<typeof useQueryClient>;
+  enabled: boolean;
+  entriesSupported: boolean;
+  serverId: string;
+  workspaceId: string;
+  mainAgentId: string | null;
+}): number {
+  const { queryClient, enabled, entriesSupported, serverId, workspaceId, mainAgentId } = input;
+  const [queryCacheRevision, setQueryCacheRevision] = useState(0);
+
+  useEffect(() => {
+    if (!enabled || !mainAgentId) return;
+    return queryClient.getQueryCache().subscribe(({ type, query }) => {
+      if (type !== "updated" && type !== "removed") return;
+      const [prefix, qServerId, qWorkspaceId, qMainAgentId] = query.queryKey;
+      const isTopicQuery = entriesSupported
+        ? prefix === "workspace-topic-read"
+        : prefix === "workspace-topic-read" || prefix === "workspace-topic-entries";
+      if (
+        isTopicQuery &&
+        qServerId === serverId &&
+        qWorkspaceId === workspaceId &&
+        qMainAgentId === mainAgentId
+      ) {
+        setQueryCacheRevision((value) => value + 1);
+      }
+    });
+  }, [enabled, entriesSupported, mainAgentId, queryClient, serverId, workspaceId]);
+
+  return queryCacheRevision;
+}
+
+function useLegacyWorkspaceEntryClearEffect(input: {
+  disabled: boolean;
+  serverId: string;
+  workspaceId: string;
+  agentId: string | undefined;
+  queryClient: ReturnType<typeof useQueryClient>;
+  sessionRef: React.RefObject<EntryReadSessionState | null>;
+  setSettledSession: (session: EntryReadSessionState) => void;
+  isConnected: boolean;
+  isPaneFocused: boolean;
+  isPaneVisible: boolean;
+  isWorkspaceFocused: boolean;
+  isAppActivelyFocused: boolean;
+  isAgentDataReady: boolean;
+  isTopicReadReady: boolean;
+  isWorkspaceContentReady: boolean;
+  historySyncGeneration: number;
+  topicReadRevision: number | null;
+  queryCacheRevision: number;
+}) {
+  const {
+    disabled,
+    serverId,
+    workspaceId,
+    agentId,
+    queryClient,
+    sessionRef,
+    setSettledSession,
+    isConnected,
+    isPaneFocused,
+    isPaneVisible,
+    isWorkspaceFocused,
+    isAppActivelyFocused,
+    isAgentDataReady,
+    isTopicReadReady,
+    isWorkspaceContentReady,
+    historySyncGeneration,
+    topicReadRevision,
+    queryCacheRevision,
+  } = input;
+
+  useEffect(() => {
+    if (disabled || !isWorkspaceFocused || !isPaneFocused) return;
+    const activeSession = sessionRef.current;
+    if (
+      !activeSession ||
+      activeSession.snapshot.serverId !== serverId ||
+      activeSession.snapshot.workspaceId !== workspaceId
+    ) {
+      return;
+    }
+    if (!activeSession.snapshot.topicReadSnapshotLoaded && isTopicReadReady && isAgentDataReady) {
+      activeSession.snapshot = hydrateWorkspaceEntryReadSnapshot(activeSession.snapshot, {
+        queryClient,
+        activeAgentId: agentId,
+      });
+      activeSession.lastAttemptToken = null;
+    }
+    if (!isWorkspaceContentReady || !activeSession.snapshot.topicReadSnapshotLoaded) return;
+
+    if (!hasPendingEntryReadTargets(activeSession)) {
+      setSettledSession(activeSession);
+      return;
+    }
+    if (activeSession.inFlight || !isPaneVisible || !isAppActivelyFocused) return;
+
+    const attemptToken = JSON.stringify([
+      isConnected,
+      isAppActivelyFocused,
+      historySyncGeneration,
+      topicReadRevision,
+      queryCacheRevision,
+    ]);
+    if (activeSession.lastAttemptToken === attemptToken) return;
+
+    activeSession.inFlight = true;
+    activeSession.lastAttemptToken = attemptToken;
+    void clearWorkspaceEntryReadSnapshot({
+      snapshot: activeSession.snapshot,
+      queryClient,
+      alreadyClearedKeys: activeSession.clearedKeys,
+    }).then(
+      (result) => {
+        for (const key of result.clearedKeys) activeSession.clearedKeys.add(key);
+        for (const key of result.skippedKeys) activeSession.clearedKeys.add(key);
+        activeSession.inFlight = false;
+        if (result.failedKeys.length === 0 && sessionRef.current === activeSession) {
+          setSettledSession(activeSession);
+        }
+        return undefined;
+      },
+      () => {
+        activeSession.inFlight = false;
+        return undefined;
+      },
+    );
+  }, [
+    agentId,
+    disabled,
+    historySyncGeneration,
+    isAgentDataReady,
+    isAppActivelyFocused,
+    isConnected,
+    isPaneFocused,
+    isPaneVisible,
+    isTopicReadReady,
+    isWorkspaceContentReady,
+    isWorkspaceFocused,
+    queryCacheRevision,
+    queryClient,
+    serverId,
+    sessionRef,
+    setSettledSession,
+    topicReadRevision,
+    workspaceId,
+  ]);
+}
+
+function useWorkspaceTopicReadReadiness(input: {
+  queryClient: ReturnType<typeof useQueryClient>;
+  serverId: string;
+  workspaceId: string;
+  isPaneVisible: boolean;
+}) {
+  const { queryClient, serverId, workspaceId, isPaneVisible } = input;
+  const workspaceTopicMainAgentId = useSessionStore(
+    (state) => selectWorkspace(state, serverId, workspaceId)?.topic?.mainAgentId ?? null,
+  );
+  const supportsTopicReadState = useHostFeature(serverId, "workspaceTopicReadState");
+  const supportsTopicReadEntries = useHostFeature(serverId, "workspaceTopicReadEntries");
+  const useTopicRead =
+    Boolean(workspaceTopicMainAgentId) && (supportsTopicReadState || supportsTopicReadEntries);
+  const topicReadState = useWorkspaceTopicReadState(
+    serverId,
+    workspaceId,
+    useTopicRead ? workspaceTopicMainAgentId : null,
+    isPaneVisible && useTopicRead,
+  );
+  const useTopicReadEntries = Boolean(workspaceTopicMainAgentId) && topicReadState.entriesSupported;
+  const queryCacheRevision = useTopicReadCacheSubscription({
+    queryClient,
+    enabled: useTopicRead,
+    entriesSupported: useTopicReadEntries,
+    serverId,
+    workspaceId,
+    mainAgentId: workspaceTopicMainAgentId,
+  });
+
+  const topicReadQueryState =
+    useTopicRead && workspaceTopicMainAgentId
+      ? queryClient.getQueryState(
+          workspaceTopicReadQueryKey(serverId, workspaceId, workspaceTopicMainAgentId),
+        )
+      : undefined;
+  const topicEntriesQueryState =
+    useTopicRead && !useTopicReadEntries && workspaceTopicMainAgentId
+      ? queryClient.getQueryState(
+          workspaceTopicEntriesQueryKey(serverId, workspaceId, workspaceTopicMainAgentId),
+        )
+      : undefined;
+  const isTopicReadReady = isTopicReadQueriesReady({
+    useTopicRead,
+    entriesSupported: useTopicReadEntries,
+    hasSnapshot: topicReadState.snapshot !== null,
+    isLoading: topicReadState.isLoading,
+    topicReadStatus: topicReadQueryState?.status,
+    topicEntriesStatus: topicEntriesQueryState?.status,
+    topicEntriesFetchStatus: topicEntriesQueryState?.fetchStatus,
+  });
+
+  return {
+    useTopicRead,
+    useTopicReadEntries,
+    isTopicReadReady,
+    topicEntriesFetching: topicEntriesQueryState?.fetchStatus === "fetching",
+    topicReadRevision: topicReadState.snapshot?.revision ?? null,
+    queryCacheRevision,
+  };
+}
+
 function useWorkspaceEntryAutoRead(input: {
   serverId: string;
   workspaceId: string;
@@ -1040,58 +1269,20 @@ function useWorkspaceEntryAutoRead(input: {
   } = input;
   const queryClient = useQueryClient();
   const isAppActivelyFocused = useAppActivelyFocused();
-  const workspaceTopicMainAgentId = useSessionStore(
-    (state) => selectWorkspace(state, serverId, workspaceId)?.topic?.mainAgentId ?? null,
-  );
-  const supportsTopicReadState = useHostFeature(serverId, "workspaceTopicReadState");
-  const useTopicRead = Boolean(workspaceTopicMainAgentId) && supportsTopicReadState;
-  const topicReadState = useWorkspaceTopicReadState(
+  const {
+    useTopicRead,
+    useTopicReadEntries,
+    isTopicReadReady,
+    topicEntriesFetching,
+    topicReadRevision,
+    queryCacheRevision,
+  } = useWorkspaceTopicReadReadiness({
+    queryClient,
     serverId,
     workspaceId,
-    useTopicRead ? workspaceTopicMainAgentId : null,
-    isPaneVisible && useTopicRead,
-  );
-  const [queryCacheRevision, setQueryCacheRevision] = useState(0);
-
-  useEffect(() => {
-    if (!useTopicRead || !workspaceTopicMainAgentId) return;
-    return queryClient.getQueryCache().subscribe(({ type, query }) => {
-      if (type !== "updated" && type !== "removed") return;
-      const [prefix, qServerId, qWorkspaceId, qMainAgentId] = query.queryKey;
-      const isTopicQuery =
-        prefix === "workspace-topic-read" || prefix === "workspace-topic-entries";
-      if (
-        isTopicQuery &&
-        qServerId === serverId &&
-        qWorkspaceId === workspaceId &&
-        qMainAgentId === workspaceTopicMainAgentId
-      ) {
-        setQueryCacheRevision((value) => value + 1);
-      }
-    });
-  }, [queryClient, serverId, useTopicRead, workspaceId, workspaceTopicMainAgentId]);
-
-  void queryCacheRevision;
-  const topicReadQueryState =
-    useTopicRead && workspaceTopicMainAgentId
-      ? queryClient.getQueryState(
-          workspaceTopicReadQueryKey(serverId, workspaceId, workspaceTopicMainAgentId),
-        )
-      : undefined;
-  const topicEntriesQueryState =
-    useTopicRead && workspaceTopicMainAgentId
-      ? queryClient.getQueryState(
-          workspaceTopicEntriesQueryKey(serverId, workspaceId, workspaceTopicMainAgentId),
-        )
-      : undefined;
-  const isTopicReadReady = isTopicReadQueriesReady({
-    useTopicRead,
-    hasSnapshot: topicReadState.snapshot !== null,
-    isLoading: topicReadState.isLoading,
-    topicReadStatus: topicReadQueryState?.status,
-    topicEntriesStatus: topicEntriesQueryState?.status,
-    topicEntriesFetchStatus: topicEntriesQueryState?.fetchStatus,
+    isPaneVisible,
   });
+
   const isWorkspaceContentReady =
     Boolean(client && isConnected && isAgentDataReady) &&
     isViewReady &&
@@ -1103,109 +1294,45 @@ function useWorkspaceEntryAutoRead(input: {
     serverId,
     workspaceId,
     agentId,
-    isWorkspaceFocused,
+    isWorkspaceFocused: useTopicReadEntries ? false : isWorkspaceFocused,
     isAgentDataReady,
-    topicEntriesFetching: topicEntriesQueryState?.fetchStatus === "fetching",
+    topicEntriesFetching,
   });
 
-  useEffect(() => {
-    if (!isWorkspaceFocused) return;
-    const activeSession = sessionRef.current;
-    if (
-      !isPaneFocused ||
-      !activeSession ||
-      activeSession.snapshot.serverId !== serverId ||
-      activeSession.snapshot.workspaceId !== workspaceId
-    ) {
-      return;
-    }
-    if (!activeSession.snapshot.topicReadSnapshotLoaded && isTopicReadReady && isAgentDataReady) {
-      activeSession.snapshot = hydrateWorkspaceEntryReadSnapshot(activeSession.snapshot, {
-        queryClient,
-        activeAgentId: agentId,
-      });
-      activeSession.lastAttemptToken = null;
-    }
-    if (!isWorkspaceContentReady || !activeSession.snapshot.topicReadSnapshotLoaded) return;
-
-    const hasPending = hasPendingEntryReadTargets(activeSession);
-    if (!hasPending) {
-      setSettledSession(activeSession);
-      return;
-    }
-    if (activeSession.inFlight || !isPaneVisible || !isAppActivelyFocused) return;
-
-    const attemptToken = JSON.stringify([
-      isConnected,
-      isAppActivelyFocused,
-      historySyncGeneration,
-      topicReadState.snapshot?.revision ?? null,
-      queryCacheRevision,
-    ]);
-    if (activeSession.lastAttemptToken === attemptToken) return;
-
-    activeSession.inFlight = true;
-    activeSession.lastAttemptToken = attemptToken;
-    void clearWorkspaceEntryReadSnapshot({
-      snapshot: activeSession.snapshot,
-      queryClient,
-      alreadyClearedKeys: activeSession.clearedKeys,
-    }).then(
-      (result) => {
-        for (const key of result.clearedKeys) activeSession.clearedKeys.add(key);
-        for (const key of result.skippedKeys) activeSession.clearedKeys.add(key);
-        activeSession.inFlight = false;
-        if (result.failedKeys.length === 0 && sessionRef.current === activeSession) {
-          setSettledSession(activeSession);
-        }
-        return undefined;
-      },
-      () => {
-        activeSession.inFlight = false;
-        return undefined;
-      },
-    );
-  }, [
+  useLegacyWorkspaceEntryClearEffect({
+    disabled: useTopicReadEntries,
+    serverId,
+    workspaceId,
     agentId,
-    historySyncGeneration,
-    isAgentDataReady,
-    isAppActivelyFocused,
+    queryClient,
+    sessionRef,
+    setSettledSession,
     isConnected,
     isPaneFocused,
     isPaneVisible,
+    isWorkspaceFocused,
+    isAppActivelyFocused,
+    isAgentDataReady,
     isTopicReadReady,
     isWorkspaceContentReady,
-    isWorkspaceFocused,
+    historySyncGeneration,
+    topicReadRevision,
     queryCacheRevision,
-    queryClient,
-    serverId,
-    sessionRef,
-    setSettledSession,
-    topicReadState.snapshot?.revision,
-    workspaceId,
-  ]);
+  });
 
   const currentSession = sessionRef.current;
+  const legacySettled =
+    settledSession === currentSession &&
+    settledSession?.snapshot.serverId === serverId &&
+    settledSession?.snapshot.workspaceId === workspaceId;
   return useMemo<TopicViewportReadCap>(
     () => ({
       active: useTopicRead,
       ready:
-        isWorkspaceContentReady &&
-        isWorkspaceFocused &&
-        settledSession === currentSession &&
-        settledSession?.snapshot.serverId === serverId &&
-        settledSession?.snapshot.workspaceId === workspaceId,
+        isWorkspaceContentReady && isWorkspaceFocused && (useTopicReadEntries || legacySettled),
       topicsByKey: null,
     }),
-    [
-      currentSession,
-      isWorkspaceContentReady,
-      isWorkspaceFocused,
-      serverId,
-      settledSession,
-      useTopicRead,
-      workspaceId,
-    ],
+    [isWorkspaceContentReady, isWorkspaceFocused, legacySettled, useTopicRead, useTopicReadEntries],
   );
 }
 

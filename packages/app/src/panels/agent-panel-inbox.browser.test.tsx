@@ -139,7 +139,7 @@ import {
 } from "@/screens/workspace/workspace-header-menu";
 import { WorkspaceAutopilotAuthorization } from "@/screens/workspace/workspace-autopilot-authorization";
 import { TodoEditorSheet } from "@/todos/todo-editor-sheet";
-import { workspaceTopicReadQueryKey } from "@/topic-read/queries";
+import { applyTopicReadSnapshotToCache, workspaceTopicReadQueryKey } from "@/topic-read/queries";
 import {
   createSessionAgentStreamReducerQueue,
   type AgentStreamReducerEvent,
@@ -3813,6 +3813,116 @@ it("keeps compact reply tails with their recipients across burst toggles", async
         useDraftStore.getState().clearDraftInput({ draftKey, lifecycle: "abandoned" });
       }
     });
+  }
+});
+
+it("sends a bound confirmation in the compact topic composer and removes it from Pending only on host resolution", async () => {
+  const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+  const topicKey = "msg:a";
+  const reportId = "main-output:message:confirm-topic-a";
+  const preview = "Confirmation: Approve topic A?";
+  const draftKey = buildTopicReplyDraftKey({
+    serverId,
+    workspaceId: pane.workspaceId,
+    agentId,
+    topicKey,
+  });
+  const drafts = useDraftStore.getState();
+  drafts.saveDraftInput({
+    draftKey,
+    draft: {
+      text: "Proceed with topic A",
+      attachments: [
+        createQuoteAttachment({ text: preview, reportId, topicKey, rootMessageId: "a" }),
+      ],
+    },
+  });
+  const receipt = {
+    requestId: "reply",
+    workspaceId: pane.workspaceId,
+    topicKey,
+    routedTo: "main" as const,
+    targetAgentId: agentId,
+    entry: null,
+    error: null,
+  };
+  const reply = vi
+    .spyOn(client, "replyWorkspaceTopic")
+    .mockResolvedValueOnce({ ...receipt, error: "Topic reply rejected" })
+    .mockResolvedValue(receipt);
+  try {
+    const settings = await mountTopicConversation(client, true, 390, false, [], {
+      features: { workspaceTopicReadEntries: true },
+    });
+    const entry = {
+      entryId: reportId,
+      kind: "confirmation" as const,
+      preview,
+      timestampMs: 1,
+      topicKey,
+    };
+    const snapshot = {
+      workspaceId: pane.workspaceId,
+      mainAgentId: agentId,
+      revision: 1,
+      watermarkEpoch: "browser-epoch",
+      watermarkSeq: 0,
+      watermarkTimestampMs: 0,
+      topics: [],
+      summary: { epoch: "browser-epoch", entries: [entry], unreadEntryIds: [reportId] },
+    };
+    const scopeKey = buildSubagentReportScopeKey({
+      serverId,
+      workspaceId: pane.workspaceId,
+      mainAgentId: agentId,
+    });
+    act(() => applyTopicReadSnapshotToCache(settings, serverId, snapshot));
+    await activateCompactTopicReply(topicKey, "a", "Topic a", "main");
+    const input = page.getByRole("textbox", { name: "Message agent..." });
+    await expect.element(input).toHaveValue("Proceed with topic A");
+    await expect
+      .poll(() => useSubagentReportsStore.getState().summaryByScope[scopeKey]?.warningCount)
+      .toBe(1);
+    const send = page.getByRole("button", { name: "Send message", exact: true });
+    await send.click();
+    await vi.waitFor(() => expect(reply).toHaveBeenCalledOnce());
+    await expect
+      .element(page.getByTestId("composer-error"))
+      .toHaveTextContent("Topic reply rejected");
+    await expect.element(input).toHaveValue("Proceed with topic A");
+    expect(useSubagentReportsStore.getState().summaryByScope[scopeKey]?.warningCount).toBe(1);
+
+    await send.click();
+    await vi.waitFor(() => expect(reply).toHaveBeenCalledTimes(2));
+    for (const [request] of reply.mock.calls) {
+      expect(request).toEqual(
+        expect.objectContaining({ topicKey, routeMode: "main", reportReplyId: reportId }),
+      );
+    }
+    await expect.element(input).toHaveValue("");
+    expect(useSubagentReportsStore.getState().summaryByScope[scopeKey]?.warningCount).toBe(1);
+    act(() =>
+      applyTopicReadSnapshotToCache(settings, serverId, {
+        ...snapshot,
+        revision: 2,
+        summary: {
+          ...snapshot.summary,
+          entries: [{ ...entry, resolved: true }],
+          unreadEntryIds: [],
+        },
+      }),
+    );
+    await expect
+      .poll(() => useSubagentReportsStore.getState().summaryByScope[scopeKey]?.warningCount)
+      .toBe(0);
+
+    await activateCompactTopicReply(topicKey, "a", "Topic a", "main");
+    await input.fill("Ordinary follow-up");
+    await send.click();
+    await vi.waitFor(() => expect(reply).toHaveBeenCalledTimes(3));
+    expect(reply.mock.calls[2]?.[0]).not.toHaveProperty("reportReplyId");
+  } finally {
+    drafts.clearDraftInput({ draftKey, lifecycle: "abandoned" });
   }
 });
 

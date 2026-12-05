@@ -1,5 +1,12 @@
 import type { AgentReportKind } from "@getpaseo/protocol/agent-message";
-import { ArrowUpRight, ChevronLeft, ChevronRight, Settings2, X } from "lucide-react-native";
+import {
+  ArrowUpRight,
+  CheckCheck,
+  ChevronLeft,
+  ChevronRight,
+  Settings2,
+  X,
+} from "lucide-react-native";
 import {
   memo,
   useCallback,
@@ -53,6 +60,8 @@ import { getOverlayRoot, OverlayLayerProvider, useGlobalOverlayLayer } from "@/l
 import { PaneProvider, useOptionalPaneContext } from "@/panels/pane-context";
 import { SPACING, type Theme } from "@/styles/theme";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
+import { getStatusDotColor } from "@/utils/status-dot-color";
+import { STATUS_INDICATOR_FILLED_DOT_SIZE } from "@/utils/status-indicator-geometry";
 import { HoverEnvelope } from "../topic-card/hover-envelope";
 import {
   DEFAULT_SUBAGENT_REPORT_DRAWER_STAGE_GEOMETRY,
@@ -88,12 +97,14 @@ import {
 const ThemedChevronRight = withUnistyles(ChevronRight);
 const ThemedChevronLeft = withUnistyles(ChevronLeft);
 const ThemedArrowUpRight = withUnistyles(ArrowUpRight);
+const ThemedCheckCheck = withUnistyles(CheckCheck);
 const ThemedSettings2 = withUnistyles(Settings2);
 const ThemedX = withUnistyles(X);
 
 const mutedIconMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 const foregroundIconMapping = (theme: Theme) => ({ color: theme.colors.foreground });
 const WARNING_DATASET = { warning: "true" };
+const UNREAD_DATASET = { unread: "true" };
 const ACTIVE_DATASET = { active: "true" };
 const ACTIVE_WARNING_DATASET = { warning: "true", active: "true" };
 const SORT_SUBMENU_PAGE_ID = "sort";
@@ -999,9 +1010,90 @@ const SubagentReportSortMenu = memo(function SubagentReportSortMenu({
   );
 });
 
+const SubagentReportDirectoryHeader = memo(function SubagentReportDirectoryHeader({
+  tabs,
+  effectiveTab,
+  unreadCount,
+  canMarkAllRead,
+  isMarkingAllRead,
+  isCompact,
+  glyphSize,
+  sortBy,
+  copy,
+  trailingAction,
+  onSelectTab,
+  onSortChange,
+  onMarkAllRead,
+}: {
+  tabs: Record<SubagentReportDirectoryTab, { items: SubagentReportEntry[]; unreadCount: number }>;
+  effectiveTab: SubagentReportDirectoryTab;
+  unreadCount: number;
+  canMarkAllRead: boolean;
+  isMarkingAllRead: boolean;
+  isCompact: boolean;
+  glyphSize: number;
+  sortBy: SubagentReportSortMode;
+  copy: SubagentReportsCopy;
+  trailingAction?: ReactElement;
+  onSelectTab: (tab: SubagentReportDirectoryTab) => void;
+  onSortChange: (sortBy: SubagentReportSortMode) => void;
+  onMarkAllRead?: () => void | Promise<unknown>;
+}): ReactElement {
+  return (
+    <View style={styles.tabBarRow} testID="subagent-reports-tab-bar-row">
+      <View style={styles.tabBar} accessibilityRole="tablist" testID="subagent-reports-tabs">
+        {SUBAGENT_REPORT_TAB_ORDER.map((tab) => {
+          const section = tabs[tab];
+          const isSelected = effectiveTab === tab;
+          const count = section.items.length;
+          const isConfirmationTab = tab === "confirmations";
+          const hasTabWarning = isConfirmationTab && count > 0;
+          const label = copy.tabs[tab];
+          return (
+            <SubagentReportTabButton
+              key={tab}
+              tab={tab}
+              label={label}
+              count={count}
+              unreadCount={section.unreadCount}
+              accessibilityLabel={copy.tabLabel(label, count)}
+              selected={isSelected}
+              hasWarning={hasTabWarning}
+              countTestID={
+                isConfirmationTab
+                  ? "subagent-reports-group-count-confirmation"
+                  : "subagent-reports-tab-count-conclusions"
+              }
+              onSelect={onSelectTab}
+            />
+          );
+        })}
+      </View>
+      <View style={styles.tabBarActions}>
+        {canMarkAllRead && onMarkAllRead ? (
+          <ToolbarButton
+            compact={isCompact}
+            label={isMarkingAllRead ? copy.markAllReadPendingLabel : copy.markAllReadLabel}
+            disabled={unreadCount === 0 || isMarkingAllRead}
+            onPress={onMarkAllRead}
+            testID="subagent-reports-mark-all-read"
+          >
+            <ThemedCheckCheck size={glyphSize} uniProps={mutedIconColorMapping} />
+          </ToolbarButton>
+        ) : null}
+        <SubagentReportSortMenu sortBy={sortBy} onSortChange={onSortChange} copy={copy} />
+        {trailingAction}
+      </View>
+    </View>
+  );
+});
+
 export interface SubagentReportDirectoryContentProps {
   groups: readonly SubagentReportGroup[];
   totalCount: number;
+  unreadCount?: number;
+  canMarkAllRead?: boolean;
+  isMarkingAllRead?: boolean;
   sortBy: SubagentReportSortMode;
   groupPages: Record<AgentReportKind, number>;
   collapsedGroups: Record<AgentReportKind, boolean>;
@@ -1011,13 +1103,121 @@ export interface SubagentReportDirectoryContentProps {
   onChangeGroupPage: (kind: AgentReportKind, page: number) => void;
   onSelectReport: (report: SubagentReportEntry) => void;
   onOpenSubagent: (report: SubagentReportEntry) => void;
+  onMarkAllRead?: () => void | Promise<unknown>;
   trailingAction?: ReactElement;
   scopeKey?: string;
   surface?: SubagentReportDirectorySurface;
 }
 
+function useDirectoryTabScrollState(input: {
+  derivedScopeKey: string | null;
+  sortBy: SubagentReportSortMode;
+  effectiveTab: SubagentReportDirectoryTab;
+  manualPageFlipSeq: number;
+  initialOffsets: Record<SubagentReportDirectoryTab, number> | undefined;
+  storeSetTabScrollOffset: (
+    scopeKey: string,
+    tab: SubagentReportDirectoryTab,
+    offset: number,
+  ) => void;
+}) {
+  const {
+    derivedScopeKey,
+    sortBy,
+    effectiveTab,
+    manualPageFlipSeq,
+    initialOffsets,
+    storeSetTabScrollOffset,
+  } = input;
+
+  const scrollViewRef = useRef<ScrollView | null>(null);
+  const localScrollOffsetsRef = useRef<Record<SubagentReportDirectoryTab, number>>({
+    ...(initialOffsets ?? DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS),
+  });
+  const latestScrollYRef = useRef(0);
+  const renderedTabRef = useRef<SubagentReportDirectoryTab>(effectiveTab);
+  const ignoreRestoredScrollYRef = useRef<number | null>(null);
+  const syncedScopeKeyRef = useRef<string | null>(derivedScopeKey);
+  const syncedSortByRef = useRef<SubagentReportSortMode>(sortBy);
+
+  if (syncedScopeKeyRef.current !== derivedScopeKey) {
+    syncedScopeKeyRef.current = derivedScopeKey;
+    syncedSortByRef.current = sortBy;
+    const scopeOffsets = derivedScopeKey
+      ? (useSubagentReportsStore.getState().scopes[derivedScopeKey]?.tabScrollOffsets ??
+        DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS)
+      : DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS;
+    localScrollOffsetsRef.current = { ...scopeOffsets };
+  } else if (syncedSortByRef.current !== sortBy) {
+    syncedSortByRef.current = sortBy;
+    localScrollOffsetsRef.current = { ...DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS };
+  }
+
+  const saveTabScrollOffset = useCallback(
+    (tab: SubagentReportDirectoryTab, offset: number) => {
+      const normalized = Math.max(0, Math.round(Number.isFinite(offset) ? offset : 0));
+      if (localScrollOffsetsRef.current[tab] !== normalized) {
+        localScrollOffsetsRef.current = {
+          ...localScrollOffsetsRef.current,
+          [tab]: normalized,
+        };
+      }
+      if (derivedScopeKey) {
+        storeSetTabScrollOffset(derivedScopeKey, tab, normalized);
+      }
+    },
+    [derivedScopeKey, storeSetTabScrollOffset],
+  );
+
+  const resetLocalScrollOffsets = useCallback(() => {
+    localScrollOffsetsRef.current = { ...DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS };
+  }, []);
+
+  const readCurrentTabScrollY = useCallback(
+    () => readScrollTop(scrollViewRef.current) ?? latestScrollYRef.current,
+    [],
+  );
+
+  useLayoutEffect(() => {
+    const targetY = localScrollOffsetsRef.current[effectiveTab] ?? 0;
+    ignoreRestoredScrollYRef.current = targetY;
+    applyScrollTop(scrollViewRef.current, targetY);
+    latestScrollYRef.current = targetY;
+    renderedTabRef.current = effectiveTab;
+  }, [derivedScopeKey, effectiveTab, manualPageFlipSeq, sortBy]);
+
+  const handleListScroll = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      if (renderedTabRef.current !== effectiveTab) return;
+      const y = Math.max(0, Math.round(event.nativeEvent.contentOffset.y));
+      if (
+        ignoreRestoredScrollYRef.current !== null &&
+        Math.abs(y - ignoreRestoredScrollYRef.current) <= 1
+      ) {
+        ignoreRestoredScrollYRef.current = null;
+        return;
+      }
+      ignoreRestoredScrollYRef.current = null;
+      latestScrollYRef.current = y;
+      saveTabScrollOffset(effectiveTab, y);
+    },
+    [effectiveTab, saveTabScrollOffset],
+  );
+
+  return {
+    scrollViewRef,
+    saveTabScrollOffset,
+    resetLocalScrollOffsets,
+    readCurrentTabScrollY,
+    handleListScroll,
+  };
+}
+
 export const SubagentReportDirectoryContent = memo(function SubagentReportDirectoryContent({
   groups,
+  unreadCount,
+  canMarkAllRead = false,
+  isMarkingAllRead = false,
   sortBy,
   groupPages,
   activeReportId,
@@ -1025,6 +1225,7 @@ export const SubagentReportDirectoryContent = memo(function SubagentReportDirect
   onChangeGroupPage,
   onSelectReport,
   onOpenSubagent,
+  onMarkAllRead,
   trailingAction,
   scopeKey,
   surface,
@@ -1074,53 +1275,27 @@ export const SubagentReportDirectoryContent = memo(function SubagentReportDirect
     defaultPagerHeight,
   });
 
-  const scrollViewRef = useRef<ScrollView | null>(null);
-  const localScrollOffsetsRef = useRef<Record<SubagentReportDirectoryTab, number>>({
-    ...(derivedScopeKey
-      ? (storeScopeState?.tabScrollOffsets ?? DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS)
-      : DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS),
+  const {
+    scrollViewRef,
+    saveTabScrollOffset,
+    resetLocalScrollOffsets,
+    readCurrentTabScrollY,
+    handleListScroll,
+  } = useDirectoryTabScrollState({
+    derivedScopeKey,
+    sortBy,
+    effectiveTab,
+    manualPageFlipSeq,
+    initialOffsets: derivedScopeKey ? storeScopeState?.tabScrollOffsets : undefined,
+    storeSetTabScrollOffset,
   });
-  const latestScrollYRef = useRef(0);
-  const renderedTabRef = useRef<SubagentReportDirectoryTab>(effectiveTab);
-  const ignoreRestoredScrollYRef = useRef<number | null>(null);
-  const syncedScopeKeyRef = useRef<string | null>(derivedScopeKey);
-  const syncedSortByRef = useRef<SubagentReportSortMode>(sortBy);
-
-  if (syncedScopeKeyRef.current !== derivedScopeKey) {
-    syncedScopeKeyRef.current = derivedScopeKey;
-    syncedSortByRef.current = sortBy;
-    const scopeOffsets = derivedScopeKey
-      ? (useSubagentReportsStore.getState().scopes[derivedScopeKey]?.tabScrollOffsets ??
-        DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS)
-      : DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS;
-    localScrollOffsetsRef.current = { ...scopeOffsets };
-  } else if (syncedSortByRef.current !== sortBy) {
-    syncedSortByRef.current = sortBy;
-    localScrollOffsetsRef.current = { ...DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS };
-  }
-
-  const saveTabScrollOffset = useCallback(
-    (tab: SubagentReportDirectoryTab, offset: number) => {
-      const normalized = Math.max(0, Math.round(Number.isFinite(offset) ? offset : 0));
-      if (localScrollOffsetsRef.current[tab] !== normalized) {
-        localScrollOffsetsRef.current = {
-          ...localScrollOffsetsRef.current,
-          [tab]: normalized,
-        };
-      }
-      if (derivedScopeKey) {
-        storeSetTabScrollOffset(derivedScopeKey, tab, normalized);
-      }
-    },
-    [derivedScopeKey, storeSetTabScrollOffset],
-  );
 
   const handleSortChange = useCallback(
     (nextSort: SubagentReportSortMode) => {
-      localScrollOffsetsRef.current = { ...DEFAULT_SUBAGENT_REPORT_TAB_SCROLL_OFFSETS };
+      resetLocalScrollOffsets();
       onSortChange(nextSort);
     },
-    [onSortChange],
+    [onSortChange, resetLocalScrollOffsets],
   );
 
   const handleSelectTab = useCallback(
@@ -1132,41 +1307,21 @@ export const SubagentReportDirectoryContent = memo(function SubagentReportDirect
         }
         return;
       }
-      const liveY = readScrollTop(scrollViewRef.current) ?? latestScrollYRef.current;
-      saveTabScrollOffset(effectiveTab, liveY);
+      saveTabScrollOffset(effectiveTab, readCurrentTabScrollY());
       if (derivedScopeKey) {
         storeSetActiveTab(derivedScopeKey, nextTab);
       } else {
         setLocalActiveTab(nextTab);
       }
     },
-    [derivedScopeKey, effectiveTab, saveTabScrollOffset, selectedTab, storeSetActiveTab],
-  );
-
-  useLayoutEffect(() => {
-    const targetY = localScrollOffsetsRef.current[effectiveTab] ?? 0;
-    ignoreRestoredScrollYRef.current = targetY;
-    applyScrollTop(scrollViewRef.current, targetY);
-    latestScrollYRef.current = targetY;
-    renderedTabRef.current = effectiveTab;
-  }, [derivedScopeKey, effectiveTab, manualPageFlipSeq, sortBy]);
-
-  const handleListScroll = useCallback(
-    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
-      if (renderedTabRef.current !== effectiveTab) return;
-      const y = Math.max(0, Math.round(event.nativeEvent.contentOffset.y));
-      if (
-        ignoreRestoredScrollYRef.current !== null &&
-        Math.abs(y - ignoreRestoredScrollYRef.current) <= 1
-      ) {
-        ignoreRestoredScrollYRef.current = null;
-        return;
-      }
-      ignoreRestoredScrollYRef.current = null;
-      latestScrollYRef.current = y;
-      saveTabScrollOffset(effectiveTab, y);
-    },
-    [effectiveTab, saveTabScrollOffset],
+    [
+      derivedScopeKey,
+      effectiveTab,
+      readCurrentTabScrollY,
+      saveTabScrollOffset,
+      selectedTab,
+      storeSetActiveTab,
+    ],
   );
 
   const commitManualPage = useCallback(
@@ -1194,42 +1349,26 @@ export const SubagentReportDirectoryContent = memo(function SubagentReportDirect
   const activeTabLabel = copy.tabs[effectiveTab];
   const emptyTabCopy =
     effectiveTab === "confirmations" ? copy.emptyConfirmations : copy.emptyConclusions;
+  const effectiveUnreadCount =
+    unreadCount ?? tabs.confirmations.unreadCount + tabs.conclusions.unreadCount;
 
   return (
     <View style={styles.contentRoot} testID="subagent-reports-directory">
-      <View style={styles.tabBarRow} testID="subagent-reports-tab-bar-row">
-        <View style={styles.tabBar} accessibilityRole="tablist" testID="subagent-reports-tabs">
-          {SUBAGENT_REPORT_TAB_ORDER.map((tab) => {
-            const section = tabs[tab];
-            const isSelected = effectiveTab === tab;
-            const count = section.items.length;
-            const isConfirmationTab = tab === "confirmations";
-            const hasTabWarning = isConfirmationTab && count > 0;
-            const label = copy.tabs[tab];
-            return (
-              <SubagentReportTabButton
-                key={tab}
-                tab={tab}
-                label={label}
-                count={count}
-                accessibilityLabel={copy.tabLabel(label, count)}
-                selected={isSelected}
-                hasWarning={hasTabWarning}
-                countTestID={
-                  isConfirmationTab
-                    ? "subagent-reports-group-count-confirmation"
-                    : "subagent-reports-tab-count-conclusions"
-                }
-                onSelect={handleSelectTab}
-              />
-            );
-          })}
-        </View>
-        <View style={styles.tabBarActions}>
-          <SubagentReportSortMenu sortBy={sortBy} onSortChange={handleSortChange} copy={copy} />
-          {trailingAction}
-        </View>
-      </View>
+      <SubagentReportDirectoryHeader
+        tabs={tabs}
+        effectiveTab={effectiveTab}
+        unreadCount={effectiveUnreadCount}
+        canMarkAllRead={canMarkAllRead}
+        isMarkingAllRead={isMarkingAllRead}
+        isCompact={isCompact}
+        glyphSize={pagerGlyphSize}
+        sortBy={sortBy}
+        copy={copy}
+        trailingAction={trailingAction}
+        onSelectTab={handleSelectTab}
+        onSortChange={handleSortChange}
+        onMarkAllRead={onMarkAllRead}
+      />
 
       <View
         ref={listViewportRef}
@@ -1310,6 +1449,7 @@ const SubagentReportTabButton = memo(function SubagentReportTabButton({
   tab,
   label,
   count,
+  unreadCount = 0,
   accessibilityLabel,
   selected,
   hasWarning,
@@ -1319,6 +1459,7 @@ const SubagentReportTabButton = memo(function SubagentReportTabButton({
   tab: SubagentReportDirectoryTab;
   label: string;
   count: number;
+  unreadCount?: number;
   accessibilityLabel: string;
   selected: boolean;
   hasWarning: boolean;
@@ -1354,6 +1495,13 @@ const SubagentReportTabButton = memo(function SubagentReportTabButton({
           </Text>
         </View>
       </View>
+      {unreadCount > 0 ? (
+        <View
+          style={styles.tabUnreadDot}
+          dataSet={UNREAD_DATASET}
+          testID={`subagent-reports-tab-unread-dot-${tab}`}
+        />
+      ) : null}
     </PressHighlight>
   );
 });
@@ -1393,8 +1541,10 @@ const SubagentReportRow = memo(function SubagentReportRow({
   const handleActionBlur = useCallback(() => setActionFocused(false), []);
 
   const showOpenAction = alwaysShowOpenAction || hovered || actionFocused;
+  const canOpenSubagent = report.entrySource !== "main_output" && Boolean(report.sourceAgentId);
   const metaText = formatRowMetaText(report, sortBy, copy);
   const isProposal = report.reportKind === "proposal";
+  const isUnread = report.isUnread === true;
   const accessibilityState = useMemo(() => ({ selected: isActive }), [isActive]);
   const accentDataSet = resolveRowAccentDataSet(report.hasWarning, isActive);
 
@@ -1426,16 +1576,26 @@ const SubagentReportRow = memo(function SubagentReportRow({
         highlightStyle={styles.rowPressHighlight}
         testID={`subagent-report-jump-${report.id}`}
       >
-        <Text
-          style={[
-            styles.rowTitle,
-            isActive && styles.rowTitleActive,
-            report.hasWarning && styles.rowTitleWarning,
-          ]}
-          numberOfLines={1}
-        >
-          {report.title}
-        </Text>
+        <View style={styles.rowTitleRow}>
+          {isUnread ? (
+            <View
+              style={styles.rowUnreadDot}
+              dataSet={UNREAD_DATASET}
+              testID={`subagent-report-unread-dot-${report.id}`}
+              accessibilityLabel={copy.unreadEntryLabel}
+            />
+          ) : null}
+          <Text
+            style={[
+              styles.rowTitle,
+              isActive && styles.rowTitleActive,
+              report.hasWarning && styles.rowTitleWarning,
+            ]}
+            numberOfLines={1}
+          >
+            {report.title}
+          </Text>
+        </View>
         <View style={styles.rowMetaRow}>
           {isProposal ? (
             <View style={styles.proposalTag} testID={`subagent-report-proposal-tag-${report.id}`}>
@@ -1448,23 +1608,28 @@ const SubagentReportRow = memo(function SubagentReportRow({
         </View>
       </PressHighlight>
 
-      <View
-        style={[styles.rowOpenSlot, showOpenAction ? styles.rowOpenVisible : styles.rowOpenHidden]}
-      >
-        <ToolbarButton
-          compact={isCompact}
-          label={copy.openSubagentLabel(report.sourceAgentTitle)}
-          onPress={handleOpen}
-          onFocus={handleActionFocus}
-          onBlur={handleActionBlur}
-          testID={`subagent-report-open-${report.id}`}
+      {canOpenSubagent ? (
+        <View
+          style={[
+            styles.rowOpenSlot,
+            showOpenAction ? styles.rowOpenVisible : styles.rowOpenHidden,
+          ]}
         >
-          <ThemedArrowUpRight
-            size={openGlyphSize}
-            uniProps={hovered || actionFocused ? foregroundIconMapping : mutedIconMapping}
-          />
-        </ToolbarButton>
-      </View>
+          <ToolbarButton
+            compact={isCompact}
+            label={copy.openSubagentLabel(report.sourceAgentTitle)}
+            onPress={handleOpen}
+            onFocus={handleActionFocus}
+            onBlur={handleActionBlur}
+            testID={`subagent-report-open-${report.id}`}
+          >
+            <ThemedArrowUpRight
+              size={openGlyphSize}
+              uniProps={hovered || actionFocused ? foregroundIconMapping : mutedIconMapping}
+            />
+          </ToolbarButton>
+        </View>
+      ) : null}
     </HoverEnvelope>
   );
 });
@@ -1782,6 +1947,7 @@ const styles = StyleSheet.create((theme) => ({
     paddingBottom: theme.spacing[0.5],
   },
   tabButton: {
+    position: "relative",
     flex: 1,
     minWidth: 0,
     minHeight: 32,
@@ -1793,6 +1959,15 @@ const styles = StyleSheet.create((theme) => ({
     borderTopLeftRadius: theme.borderRadius.md,
     borderTopRightRadius: theme.borderRadius.md,
     justifyContent: "center",
+  },
+  tabUnreadDot: {
+    position: "absolute",
+    top: theme.spacing[1],
+    right: theme.spacing[0.5],
+    width: STATUS_INDICATOR_FILLED_DOT_SIZE,
+    height: STATUS_INDICATOR_FILLED_DOT_SIZE,
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: getStatusDotColor({ theme, bucket: "attention" }) ?? undefined,
   },
   tabButtonSelected: {
     borderBottomColor: theme.colors.accent,
@@ -1906,7 +2081,22 @@ const styles = StyleSheet.create((theme) => ({
   rowPressHighlight: {
     backgroundColor: theme.colors.interactionHighlight,
   },
+  rowTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[1.5],
+    minWidth: 0,
+  },
+  rowUnreadDot: {
+    width: STATUS_INDICATOR_FILLED_DOT_SIZE,
+    height: STATUS_INDICATOR_FILLED_DOT_SIZE,
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: getStatusDotColor({ theme, bucket: "attention" }) ?? undefined,
+    flexShrink: 0,
+  },
   rowTitle: {
+    flex: 1,
+    minWidth: 0,
     fontSize: theme.fontSize.sm,
     lineHeight: Math.round(theme.fontSize.sm * 1.33),
     fontWeight: theme.fontWeight.normal,

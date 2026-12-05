@@ -892,4 +892,60 @@ describe("subagent-reports persisted resolution store", () => {
     await store.getState().waitForPersistence();
     expect(storage.writeCount).toBe(0);
   });
+
+  it("publishes unreadCount in scope summaries and blocks local resolution/pending persistence for server-backed main-output:* IDs", async () => {
+    const storage = new MemoryStateStorage();
+    const store = createSubagentReportsStore(storage);
+    await store.getState().waitForPersistence();
+    const scope = {
+      serverId: "srv-1",
+      workspaceId: "ws-main-output",
+      mainAgentId: "main-1",
+    };
+    const scopeKey = buildSubagentReportScopeKey(scope);
+
+    store.getState().publishSummary(scopeKey, {
+      totalCount: 3,
+      warningCount: 1,
+      unreadCount: 2,
+      isWideRailDocked: true,
+      canDockWideRail: true,
+    });
+    expect(store.getState().summaryByScope[scopeKey]).toEqual({
+      totalCount: 3,
+      warningCount: 1,
+      unreadCount: 2,
+      isWideRailDocked: true,
+      canDockWideRail: true,
+    });
+
+    store.getState().publishSummary(scopeKey, {
+      totalCount: 3,
+      warningCount: 0,
+      unreadCount: 0,
+      isWideRailDocked: true,
+      canDockWideRail: true,
+    });
+    expect(store.getState().summaryByScope[scopeKey]?.unreadCount).toBe(0);
+
+    // P1 #5: main-output:* confirmations resolve exclusively via server snapshot; local store
+    // must reject writing them to resolvedReportIdsByScope or pendingReportRepliesByScope.
+    const mainOutputId = "main-output:epoch-1:seq:12";
+    const mainOutputIntent = {
+      ...scope,
+      targetAgentId: scope.mainAgentId,
+      clientMessageId: "cmsg-1",
+      reportId: mainOutputId,
+      attemptId: "att-1",
+    };
+    expect(store.getState().markReportResolvedByReply(scopeKey, mainOutputId)).toBe(false);
+    expect(store.getState().recordPendingReportReply(mainOutputIntent)).toBe(false);
+    await expect(store.getState().persistPendingReportReply(mainOutputIntent)).rejects.toThrow(
+      "Invalid pending report reply intent",
+    );
+    await store.getState().waitForPersistence();
+    expect(storage.writeCount).toBe(0);
+    expect(store.getState().resolvedReportIdsByScope[scopeKey]).toBeUndefined();
+    expect(store.getState().pendingReportRepliesByScope[scopeKey]).toBeUndefined();
+  });
 });

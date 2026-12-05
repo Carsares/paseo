@@ -63,6 +63,7 @@ export const CLIENT_CAPS = {
   workspaceTopicThreads: "workspace_topic_threads",
   workspaceTopicControlV1: "workspace_topic_control_v1",
   workspaceTopicReadState: "workspace_topic_read_state",
+  workspaceTopicReadEntries: "workspace_topic_read_entries",
   workspaceTodos: "workspace_todos",
   mainControlAutopilot: "main_control_autopilot",
   workspaceButlerV1: "workspace_butler_v1",

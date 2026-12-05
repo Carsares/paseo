@@ -103,10 +103,10 @@ export function useMacDockBadgeSync(_serverIds: readonly string[], isMacDesktop:
 
   useEffect(() => {
     if (!isMacDesktop) return;
-    dockBadgeSyncRef.current ??= createMacDockBadgeKeysSyncTracker();
-    if (!dockBadgeSyncRef.current.shouldSync(dockBadgeKeys)) return;
     const desktopWindow = getDesktopHost()?.window?.getCurrentWindow?.() ?? null;
     if (!desktopWindow) return;
+    dockBadgeSyncRef.current ??= createMacDockBadgeKeysSyncTracker();
+    if (!dockBadgeSyncRef.current.shouldSync(dockBadgeKeys)) return;
     void syncMacDockBadgeWorkspaceKeys(desktopWindow, dockBadgeKeys).catch((error) => {
       console.warn("[useFaviconStatus] Failed to update macOS dock badge", error);
     });

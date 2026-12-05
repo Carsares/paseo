@@ -918,7 +918,13 @@ export type AgentManagerEvent =
   | { type: "agent_removed"; agentId: string; workspaceId?: string; internal: boolean }
   | { type: "provider_subagent"; event: ProviderSubagentStoreEvent }
   | { type: "background_work"; agentId: string; items: AgentBackgroundWorkItem[] }
-  | { type: "timeline_replacement"; agentId: string; epoch: string }
+  | {
+      type: "timeline_replacement";
+      agentId: string;
+      epoch: string;
+      removedAssistantMessages?: { turnId: string; messageIds: readonly string[] };
+      clearedVisibleTimeline?: true;
+    }
   | {
       type: "agent_stream";
       agentId: string;
@@ -5754,6 +5760,7 @@ export class AgentManager {
       type: "timeline_replacement",
       agentId: id,
       epoch: this.timelineStore.getEpoch(id),
+      ...(options.clearVisibleTimeline ? { clearedVisibleTimeline: true as const } : {}),
     });
   }
 
@@ -17402,6 +17409,7 @@ export class AgentManager {
       type: "timeline_replacement",
       agentId,
       epoch: this.timelineStore.getEpoch(agentId),
+      removedAssistantMessages: { turnId, messageIds },
     });
   }
 

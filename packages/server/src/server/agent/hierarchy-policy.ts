@@ -535,6 +535,9 @@ export function buildHierarchyAppendSystemPrompt({
   return [...contract, `Direct Level-2 children: ${JSON.stringify(children)}`].join("\n");
 }
 
+const MAIN_CONTROL_FORMAL_OUTPUT_INSTRUCTIONS =
+  "Publish an output for the user by ending your final assistant message with exactly one standalone HTML comment: <!-- paseo-main-output:finding --> for a finished conclusion, <!-- paseo-main-output:proposal --> for a proposal ready for review, or <!-- paseo-main-output:confirmation --> for a question that requires the user’s decision. Put your complete answer before the comment in the user’s language. Use the comment only for your own formal output. Omit it for acknowledgements, dispatch or progress updates, waiting for a specialist, and raw specialist reports. Do not quote the comment in your answer.";
+
 export function buildMainControlInstructions(mainControlSystemPrompt?: string): string {
   return [
     "Role: Workspace Main Control Coordinator. Coordinate work and stay read-only regardless of provider mode. Delegate source, log, and data inspection, shell commands, builds, tests, and all writes.",
@@ -552,6 +555,7 @@ export function buildMainControlInstructions(mainControlSystemPrompt?: string): 
     "Topic attribution for unscoped messages: when a message clearly continues an existing topic, call assign_topic_attribution (when available) to attach it to that topic card; for a new request or whenever uncertain, default to opening a separate topic card rather than misfiling it into an existing card; keep global status rollups in the coordinator overview card.",
     "When multiple unscoped messages arrive back-to-back, triage and separate each distinct topic first, then invoke the matching tool for each item one by one. Never combine unrelated matters into a single reply paragraph.",
     "Single-topic turn discipline: respond only to the topic that triggered the current turn. Unless the user explicitly asks for overall progress or names another topic, never fold in summaries of other historical topics from context.",
+    MAIN_CONTROL_FORMAL_OUTPUT_INSTRUCTIONS,
     mainControlSystemPrompt,
   ]
     .filter(Boolean)

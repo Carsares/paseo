@@ -15,7 +15,9 @@ import {
   hasUnreadConclusionCoordinates,
   hydrateWorkspaceEntryReadSnapshot,
   isConfirmedUnreadConclusion,
+  selectSidebarTopicReadObservationScopes,
   selectSidebarUnreadConclusions,
+  sidebarAttentionKey,
   type SidebarAttentionItem,
   type SidebarAttentionSession,
 } from "./sidebar-unread-conclusions";
@@ -1317,5 +1319,476 @@ describe("workspace-entry snapshot-capped auto-read", () => {
     expect(clearAgentAttention).not.toHaveBeenCalled();
     expect(noIsoResult.clearedKeys).toEqual([]);
     expect(noIsoResult.skippedKeys).toEqual([JSON.stringify(["agent", "ordinary-no-iso"])]);
+  });
+});
+
+describe("authoritative workspaceTopicReadEntries unread model", () => {
+  it("uses summary.unreadEntryIds exclusively in cold history, excludes raw subagents and timeline fallbacks, and preserves non-Main-Control ordinary rules", () => {
+    const localQueryClient = new QueryClient();
+    const main = agent({
+      id: "main-authoritative",
+      workspaceId: "ws-main",
+      status: "idle",
+      requiresAttention: false,
+      attentionReason: null,
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    });
+    const rawChild = agent({
+      id: "sub-finished",
+      workspaceId: "ws-main",
+      parentAgentId: main.id,
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "finished",
+    });
+    const coldEmptyMain = agent({
+      id: "main-empty",
+      workspaceId: "ws-main-empty",
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "finished",
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    });
+    const ordinaryIdle = agent({
+      id: "ordinary-done",
+      workspaceId: "ws-ordinary",
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "finished",
+    });
+    const ordinaryUnfinished = agent({
+      id: "ordinary-open",
+      workspaceId: "ws-ordinary-open",
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "finished",
+      turn: { phase: "open", turnId: "t1", startedAt: null, cancellationRequestId: null },
+    });
+
+    const sessions: Record<string, SidebarAttentionSession> = {
+      modern: {
+        ...session(
+          [main, rawChild, coldEmptyMain, ordinaryIdle, ordinaryUnfinished],
+          [
+            workspace({
+              id: "ws-main",
+              topic: { mainAgentId: main.id } as WorkspaceDescriptor["topic"],
+            }),
+            workspace({
+              id: "ws-cold-unhydrated",
+              topic: { mainAgentId: "main-cold-only" } as WorkspaceDescriptor["topic"],
+            }),
+            workspace({
+              id: "ws-main-empty",
+              topic: { mainAgentId: coldEmptyMain.id } as WorkspaceDescriptor["topic"],
+            }),
+            workspace({ id: "ws-ordinary" }),
+            workspace({ id: "ws-ordinary-open" }),
+          ],
+        ),
+        serverInfo: {
+          features: {
+            workspaceTopicReadState: true,
+            workspaceTopicReadEntries: true,
+            teamConclusionAttention: true,
+          },
+        } as SidebarAttentionSession["serverInfo"],
+        // Even with local stream messages present on ws-main-empty, summary.unreadEntryIds is the
+        // sole truth source and must NOT fall back to timeline/history heuristics.
+        agentStreamTail: new Map<string, StreamItem[]>([
+          [
+            coldEmptyMain.id,
+            [
+              {
+                kind: "user_message",
+                id: "p1",
+                messageId: "q1",
+                text: "Question",
+                timestamp: new Date(1000),
+                timelineCursor: { epoch: "ep-empty", seq: 1 },
+              },
+              {
+                kind: "assistant_message",
+                id: "a1",
+                text: "Ordinary progress update",
+                timestamp: new Date(2000),
+                timelineCursor: { epoch: "ep-empty", seq: 2 },
+              },
+            ],
+          ],
+        ]),
+      },
+    };
+
+    // Cold observation scopes include every eligible Main Control workspace (even when mainAgent is not live in session.agents).
+    expect(selectSidebarTopicReadObservationScopes(sessions)).toEqual([
+      { serverId: "modern", workspaceId: "ws-cold-unhydrated", mainAgentId: "main-cold-only" },
+      { serverId: "modern", workspaceId: "ws-main", mainAgentId: "main-authoritative" },
+      { serverId: "modern", workspaceId: "ws-main-empty", mainAgentId: "main-empty" },
+    ]);
+
+    // Before snapshots arrive: only ordinary non-Main-Control finished workspace appears; no fallback green dot on Main Control workspaces or their subagents!
+    const beforeSnapshots = selectSidebarUnreadConclusions(sessions, {
+      queryClient: localQueryClient,
+    });
+    expect(beforeSnapshots.map((item) => `${item.workspaceId}:${item.agentId}`)).toEqual([
+      "ws-ordinary:ordinary-done",
+    ]);
+
+    // Seed authoritative snapshots for ws-main (2 unread entries in same topic), ws-cold-unhydrated (1 unread entry with cold/absent mainAgent), and ws-main-empty (0 unread).
+    localQueryClient.setQueryData(workspaceTopicReadQueryKey("modern", "ws-main", main.id), {
+      workspaceId: "ws-main",
+      mainAgentId: main.id,
+      watermarkEpoch: null,
+      watermarkSeq: -1,
+      watermarkTimestampMs: 0,
+      topics: [],
+      revision: 4,
+      summary: {
+        epoch: "ep-main",
+        entries: [
+          {
+            entryId: "main-output:message:e1",
+            kind: "finding",
+            preview: "Finding: Root cause fixed",
+            timestampMs: 5_000,
+            topicKey: "msg:shared",
+            messageId: "e1",
+            seq: 2,
+          },
+          {
+            entryId: "main-output:message:e2",
+            kind: "confirmation",
+            preview: "Confirmation: Ready to ship?",
+            timestampMs: 6_000,
+            topicKey: "msg:shared",
+            messageId: "e2",
+            seq: 4,
+          },
+        ],
+        unreadEntryIds: ["main-output:message:e1", "main-output:message:e2"],
+      },
+    });
+    localQueryClient.setQueryData(
+      workspaceTopicReadQueryKey("modern", "ws-cold-unhydrated", "main-cold-only"),
+      {
+        workspaceId: "ws-cold-unhydrated",
+        mainAgentId: "main-cold-only",
+        watermarkEpoch: null,
+        watermarkSeq: -1,
+        watermarkTimestampMs: 0,
+        topics: [],
+        revision: 2,
+        summary: {
+          epoch: null,
+          entries: [
+            {
+              entryId: "main-output:turn:t-cold",
+              kind: "proposal",
+              preview: "Proposal: Cold persisted plan",
+              timestampMs: 4_000,
+            },
+          ],
+          unreadEntryIds: ["main-output:turn:t-cold"],
+        },
+      },
+    );
+    localQueryClient.setQueryData(
+      workspaceTopicReadQueryKey("modern", "ws-main-empty", coldEmptyMain.id),
+      {
+        workspaceId: "ws-main-empty",
+        mainAgentId: coldEmptyMain.id,
+        watermarkEpoch: "ep-empty",
+        watermarkSeq: 1,
+        watermarkTimestampMs: 1000,
+        topics: [],
+        revision: 1,
+        summary: {
+          epoch: "ep-empty",
+          entries: [],
+          unreadEntryIds: [],
+        },
+      },
+    );
+
+    const loaded = selectSidebarUnreadConclusions(sessions, { queryClient: localQueryClient });
+    expect(
+      loaded.map((item) => ({
+        workspaceId: item.workspaceId,
+        agentId: item.agentId,
+        entryId: item.topic?.entryId ?? null,
+        entryKind: item.topic?.entryKind ?? null,
+      })),
+    ).toEqual([
+      {
+        workspaceId: "ws-ordinary",
+        agentId: "ordinary-done",
+        entryId: null,
+        entryKind: null,
+      },
+      {
+        workspaceId: "ws-main",
+        agentId: main.id,
+        entryId: "main-output:message:e2",
+        entryKind: "confirmation",
+      },
+      {
+        workspaceId: "ws-main",
+        agentId: main.id,
+        entryId: "main-output:message:e1",
+        entryKind: "finding",
+      },
+      {
+        workspaceId: "ws-cold-unhydrated",
+        agentId: "main-cold-only",
+        entryId: "main-output:turn:t-cold",
+        entryKind: "proposal",
+      },
+    ]);
+
+    // Every entry-backed item has distinct attention keys, valid coordinates, and is markable.
+    const keys = new Set(loaded.map((item) => sidebarAttentionKey(item)));
+    expect(keys.size).toBe(4);
+    expect(loaded.every(hasUnreadConclusionCoordinates)).toBe(true);
+    expect(loaded.every(canMarkSidebarAttentionRead)).toBe(true);
+  });
+
+  it("never auto-clears Main Control entries on workspace focus when workspaceTopicReadEntries is enabled while preserving ordinary workspace focus clearing", async () => {
+    const localQueryClient = new QueryClient();
+    const main = agent({
+      id: "main-focus",
+      workspaceId: "ws-main",
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    });
+    const child = agent({
+      id: "child-focus",
+      workspaceId: "ws-main",
+      parentAgentId: main.id,
+      attentionTimestamp: new Date("2026-01-01T00:00:10.000Z"),
+    });
+    const ordinary = agent({
+      id: "ordinary-focus",
+      workspaceId: "ws-ordinary",
+      attentionTimestamp: new Date("2026-01-01T00:00:10.000Z"),
+    });
+    const sessions: Record<string, SidebarAttentionSession> = {
+      modern: {
+        ...session(
+          [main, child, ordinary],
+          [
+            workspace({
+              id: "ws-main",
+              topic: { mainAgentId: main.id } as WorkspaceDescriptor["topic"],
+            }),
+            workspace({ id: "ws-ordinary" }),
+          ],
+        ),
+        serverInfo: {
+          features: {
+            workspaceTopicReadState: true,
+            workspaceTopicReadEntries: true,
+            teamConclusionAttention: true,
+          },
+        } as SidebarAttentionSession["serverInfo"],
+      },
+    };
+    localQueryClient.setQueryData(workspaceTopicReadQueryKey("modern", "ws-main", main.id), {
+      workspaceId: "ws-main",
+      mainAgentId: main.id,
+      watermarkEpoch: null,
+      watermarkSeq: -1,
+      watermarkTimestampMs: 0,
+      topics: [],
+      revision: 2,
+      summary: {
+        epoch: "ep-1",
+        entries: [
+          {
+            entryId: "main-output:message:e1",
+            kind: "finding",
+            preview: "Finding: Keep unread on focus",
+            timestampMs: 2_000,
+            topicKey: "msg:q1",
+          },
+        ],
+        unreadEntryIds: ["main-output:message:e1"],
+      },
+    });
+
+    const mainEntry = captureWorkspaceEntryReadSnapshot({
+      serverId: "modern",
+      workspaceId: "ws-main",
+      sessions,
+      queryClient: localQueryClient,
+    });
+    expect(mainEntry.workspaceHasTopic).toBe(true);
+    expect(mainEntry.topicReadSnapshotLoaded).toBe(true);
+    expect(mainEntry.topicTargets).toEqual([]);
+    expect(mainEntry.agentTargets).toEqual([]);
+
+    const hydratedMain = hydrateWorkspaceEntryReadSnapshot(mainEntry, {
+      sessions,
+      queryClient: localQueryClient,
+    });
+    expect(hydratedMain.topicTargets).toEqual([]);
+
+    const markWorkspaceTopicRead = vi.fn();
+    const clearAgentAttention = vi.fn(async () => {});
+    const mainClear = await clearWorkspaceEntryReadSnapshot({
+      snapshot: mainEntry,
+      queryClient: localQueryClient,
+      getSessions: () => sessions,
+      getOnlineClient: () => ({ markWorkspaceTopicRead, clearAgentAttention }),
+    });
+    expect(markWorkspaceTopicRead).not.toHaveBeenCalled();
+    expect(clearAgentAttention).not.toHaveBeenCalled();
+    expect(mainClear).toEqual({ clearedKeys: [], failedKeys: [], skippedKeys: [] });
+
+    // Non-Main-Control workspace still captures and clears via guarded clearAgentAttention.
+    const ordinaryEntry = captureWorkspaceEntryReadSnapshot({
+      serverId: "modern",
+      workspaceId: "ws-ordinary",
+      sessions,
+      queryClient: localQueryClient,
+    });
+    expect(ordinaryEntry.agentTargets.map((target) => target.agentId)).toEqual(["ordinary-focus"]);
+    await clearWorkspaceEntryReadSnapshot({
+      snapshot: ordinaryEntry,
+      queryClient: localQueryClient,
+      getSessions: () => sessions,
+      getOnlineClient: () => ({ markWorkspaceTopicRead, clearAgentAttention }),
+    });
+    expect(clearAgentAttention).toHaveBeenCalledExactlyOnceWith("ordinary-focus", {
+      workspaceId: "ws-ordinary",
+      attentionTimestamp: "2026-01-01T00:00:10.000Z",
+    });
+  });
+
+  it("keeps authoritative Main Control unread entries surfaced while running or waiting on permission, while ordinary workspaces keep idle+finished+settled semantics", () => {
+    const localQueryClient = new QueryClient();
+    const runningMain = agent({
+      id: "main-running",
+      workspaceId: "ws-main-running",
+      status: "running",
+      requiresAttention: false,
+      attentionReason: null,
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    });
+    const runningChild = agent({
+      id: "sub-running",
+      workspaceId: "ws-main-running",
+      parentAgentId: runningMain.id,
+      status: "running",
+      requiresAttention: false,
+      attentionReason: null,
+    });
+    const permissionMain = agent({
+      id: "main-perm",
+      workspaceId: "ws-main-perm",
+      status: "idle",
+      pendingPermissions: [{ id: "perm-1" }] as Agent["pendingPermissions"],
+      requiresAttention: true,
+      attentionReason: "permission",
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    });
+    const ordinaryRunning = agent({
+      id: "ord-running",
+      workspaceId: "ws-ord-running",
+      status: "running",
+      requiresAttention: true,
+      attentionReason: "finished",
+    });
+    const ordinaryPermission = agent({
+      id: "ord-perm",
+      workspaceId: "ws-ord-perm",
+      status: "idle",
+      pendingPermissions: [{ id: "perm-2" }] as Agent["pendingPermissions"],
+      requiresAttention: true,
+      attentionReason: "finished",
+    });
+
+    const sessions: Record<string, SidebarAttentionSession> = {
+      modern: {
+        ...session(
+          [runningMain, runningChild, permissionMain, ordinaryRunning, ordinaryPermission],
+          [
+            workspace({
+              id: "ws-main-running",
+              topic: { mainAgentId: runningMain.id } as WorkspaceDescriptor["topic"],
+            }),
+            workspace({
+              id: "ws-main-perm",
+              topic: { mainAgentId: permissionMain.id } as WorkspaceDescriptor["topic"],
+            }),
+            workspace({ id: "ws-ord-running" }),
+            workspace({ id: "ws-ord-perm" }),
+          ],
+        ),
+        serverInfo: {
+          features: {
+            workspaceTopicReadState: true,
+            workspaceTopicReadEntries: true,
+            teamConclusionAttention: true,
+          },
+        } as SidebarAttentionSession["serverInfo"],
+      },
+    };
+
+    localQueryClient.setQueryData(
+      workspaceTopicReadQueryKey("modern", "ws-main-running", runningMain.id),
+      {
+        workspaceId: "ws-main-running",
+        mainAgentId: runningMain.id,
+        watermarkEpoch: null,
+        watermarkSeq: -1,
+        watermarkTimestampMs: 0,
+        topics: [],
+        revision: 3,
+        summary: {
+          epoch: "ep-run",
+          entries: [
+            {
+              entryId: "main-output:message:done-before-next-turn",
+              kind: "finding",
+              preview: "Finding: Earlier formal conclusion",
+              timestampMs: 3_000,
+              topicKey: "msg:earlier",
+            },
+          ],
+          unreadEntryIds: ["main-output:message:done-before-next-turn"],
+        },
+      },
+    );
+    localQueryClient.setQueryData(
+      workspaceTopicReadQueryKey("modern", "ws-main-perm", permissionMain.id),
+      {
+        workspaceId: "ws-main-perm",
+        mainAgentId: permissionMain.id,
+        watermarkEpoch: null,
+        watermarkSeq: -1,
+        watermarkTimestampMs: 0,
+        topics: [],
+        revision: 2,
+        summary: {
+          epoch: "ep-perm",
+          entries: [
+            {
+              entryId: "main-output:message:done-before-perm",
+              kind: "proposal",
+              preview: "Proposal: Ready while another turn waits for approval",
+              timestampMs: 4_000,
+              topicKey: "msg:earlier-perm",
+            },
+          ],
+          unreadEntryIds: ["main-output:message:done-before-perm"],
+        },
+      },
+    );
+
+    const items = selectSidebarUnreadConclusions(sessions, { queryClient: localQueryClient });
+    expect(items.map((item) => [item.workspaceId, item.topic?.entryId])).toEqual([
+      ["ws-main-perm", "main-output:message:done-before-perm"],
+      ["ws-main-running", "main-output:message:done-before-next-turn"],
+    ]);
   });
 });

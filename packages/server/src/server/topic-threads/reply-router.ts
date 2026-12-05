@@ -236,6 +236,7 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
     route: Route,
     humanInitiated: boolean,
     uploads: TopicUploadAccess | undefined,
+    onReportReplyAccepted: ((entryId: string) => Promise<void>) | undefined,
     originalTaskCreatedAt?: string,
     boundRetryTask?: WorkspaceTask,
   ) {
@@ -324,7 +325,11 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
           await store.setHandoffPending(workspaceId, entryId, pending);
         },
         onStarted: async () => {
+          const reportReplyId = target.routedTo === "main" && request.reportReplyId;
+          if (reportReplyId && onReportReplyAccepted)
+            await store.recordProviderAcceptance(workspaceId, entryId);
           for (const update of await store.update(workspaceId, entryId, "running")) publish(update);
+          if (reportReplyId) await onReportReplyAccepted?.(reportReplyId);
         },
         signal: shutdown.signal,
       });
@@ -550,6 +555,7 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
         text: previous.text,
         attachments: stored.attachments,
         routeMode: stored.routeMode,
+        reportReplyId: stored.reportReplyId,
       };
     }
     if (!request.text.trim() && !request.attachments?.some((file) => file.type === "uploaded_file"))
@@ -561,6 +567,7 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
         }
       : {
           routeMode: request.routeMode,
+          reportReplyId: request.reportReplyId,
           attachments: request.attachments,
           taskCreatedAt: task?.createdAt,
         };
@@ -604,6 +611,7 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
       request: WorkspaceTopicReplyRequest,
       humanInitiated = false,
       uploads?: TopicUploadAccess,
+      onReportReplyAccepted?: (entryId: string) => Promise<void>,
     ): Promise<WorkspaceTopicReplyResponse> {
       const { requestId, workspaceId, topicKey } = request;
       const respond = (
@@ -615,6 +623,8 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
       try {
         shutdown.signal.throwIfAborted();
         await requireMain(request);
+        if (!onReportReplyAccepted && request.reportReplyId)
+          request = { ...request, reportReplyId: undefined };
         const {
           request: preparedRequest,
           delivery,
@@ -664,6 +674,7 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
           entry,
           changed,
           release,
+          acceptedReportReplyId,
           anchorWrite,
           sourceUpdate,
           retryAttachments: claimedAttachments,
@@ -677,6 +688,7 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
             route,
             humanInitiated,
             uploads,
+            onReportReplyAccepted,
             delivery.taskCreatedAt,
             boundRetryTask,
           ).catch((error) => {
@@ -687,6 +699,8 @@ export function createTopicReplyRouter(deps: RouterDependencies) {
             release();
             inFlight.delete(work);
           });
+        } else if (acceptedReportReplyId) {
+          await onReportReplyAccepted?.(acceptedReportReplyId);
         }
         return respond({
           ...(entry.routedAgentId === route.targetAgentId

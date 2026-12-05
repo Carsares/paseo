@@ -7,7 +7,10 @@ import {
   providerRequiresUnquotedSlashCommand,
   resolveSharedQuoteTopic,
 } from "@/attachments/quote";
-import { resolveBoundReplyReportId } from "@/agent-stream/subagent-reports/model";
+import {
+  isMainOutputReportId,
+  resolveBoundReplyReportId,
+} from "@/agent-stream/subagent-reports/model";
 import {
   buildSubagentReportScopeKey,
   normalizeSubagentReportResolutionScope,
@@ -396,7 +399,7 @@ export async function checkUncertainReportReplyOutcome(input: {
       input.intent.reportId,
       input.intent.attemptId,
     );
-    if (outcome === "accepted") {
+    if (outcome === "accepted" && !isMainOutputReportId(input.intent.reportId)) {
       useSubagentReportsStore.getState().resolvePendingReportReply(scopeKey, input.intent);
     }
     return outcome;
@@ -432,6 +435,16 @@ function createPendingReportReplyTracker(input: {
     attemptId,
   };
   const intent: PendingReportReplyIntent = { ...scope, ...match };
+  // Server-backed `main_output` confirmations resolve exclusively through the authoritative
+  // `WorkspaceTopicReadSnapshot` once the host accepts `reportReplyId` + `reportReplyAttemptId`.
+  // Still attach wire binding & queued uncertainty metadata without writing local resolution state.
+  if (isMainOutputReportId(reportId)) {
+    return {
+      beginAndPersist: async () => intent,
+      settleLiveReceipt: () => {},
+      endInFlight: () => {},
+    };
+  }
   let markedInFlight = false;
   return {
     beginAndPersist: async () => {

@@ -494,6 +494,7 @@ interface WorkspaceTopicReplyInput {
   text: string;
   routeMode?: TopicReplyRouteMode;
   attachments?: AgentAttachment[];
+  reportReplyId?: string;
   reportReply?: { reportId: string; reportScopeKey: string; expectedAgentId?: string };
 }
 
@@ -565,6 +566,7 @@ export async function replyToWorkspaceTopic(
     ...(trimmedPreview ? { rootPromptPreview: trimmedPreview } : {}),
     clientMessageId: address.clientMessageId,
     text: input.text,
+    ...(input.reportReplyId ? { reportReplyId: input.reportReplyId } : {}),
     ...(input.retryOfEntryId ? { retryOfEntryId: input.retryOfEntryId } : {}),
     ...(input.routeMode ? { routeMode: input.routeMode } : {}),
     ...(input.attachments && input.attachments.length > 0

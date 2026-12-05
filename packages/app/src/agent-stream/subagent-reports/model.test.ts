@@ -1,5 +1,5 @@
 import type { AgentMessage, AgentReportKind } from "@getpaseo/protocol/agent-message";
-import type { TopicThreadEntry } from "@getpaseo/protocol/messages";
+import type { TopicThreadEntry, WorkspaceTopicReadSummary } from "@getpaseo/protocol/messages";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   composePromptTextWithQuotes,
@@ -9,7 +9,12 @@ import {
 } from "@/attachments/quote";
 import { CHAT_COLUMN_BASE_GUTTER, resolveChatColumnGutters } from "@/chat-rail/gutters";
 import { DEFAULT_CONTENT_MAX_WIDTH } from "@/styles/theme";
-import type { StreamItem, ToolCallItem, UserMessageItem } from "@/types/stream";
+import type {
+  AssistantMessageItem,
+  StreamItem,
+  ToolCallItem,
+  UserMessageItem,
+} from "@/types/stream";
 import {
   SUBAGENT_REPORT_MIN_DOCK_AVAILABLE_WIDTH,
   SUBAGENT_REPORT_RAIL_MAX_WIDTH,
@@ -25,8 +30,10 @@ import {
   createInlinedReportReplyBinding,
   extractSubagentReportCorrelationId,
   isCanonicalSubagentReportId,
+  isMainOutputReportId,
   locateReportInGroups,
   normalizeReportSourceMessageId,
+  planMainOutputReportJump,
   planUnloadedTimelineSubagentReportJump,
   projectSubagentReports,
   resolveAnchoredDynamicReportPage,
@@ -35,6 +42,7 @@ import {
   resolveCanonicalSubagentReportIdForStreamItem,
   resolveDefaultDirectoryTab,
   resolveDynamicReportPageCapacity,
+  resolveMainOutputTimelineAnchor,
   resolveSubagentReportContentGutters,
   resolveSubagentReportDrawerStageGeometry,
   resolveSubagentReportRailEnd,
@@ -42,8 +50,10 @@ import {
   resolveSubagentReportRailLeft,
   resolveSubagentReportRailWidth,
   resolveVisibleReportIds,
+  resolveVisibleUnreadMainOutputEntries,
   sliceDynamicReportPage,
   sliceReportGroupPage,
+  type WorkspaceTopicReadOutputWithResolved,
 } from "./model";
 import { buildSubagentReportScopeKey, useSubagentReportsStore } from "./store";
 import { resolveSubagentReportDirectoryEnabled } from "./use-subagent-reports-controller";
@@ -1787,5 +1797,579 @@ describe("subagent-reports model", () => {
         supportsSubagentReportKinds: true,
       }),
     ).toBe(false);
+    expect(
+      resolveSubagentReportDirectoryEnabled({
+        enabled: true,
+        serverId: "srv-entries-only",
+        workspaceId: "ws-topic",
+        mainAgentId: "main-1",
+        supportsSubagentReportKinds: false,
+        supportsWorkspaceTopicReadEntries: true,
+      }),
+    ).toBe(true);
+  });
+
+  it("projects authoritative main_output entries even when summary arrives before timeline rows, never marks raw subagent reports unread, and keeps viewed confirmations in Pending until reply resolves them", () => {
+    const rawReport = makeAgentReportToolCall({
+      id: "stream-raw-1",
+      callId: "call-raw-1",
+      reportKind: "finding",
+      senderId: "sub-1",
+      senderTitle: "Worker A",
+      text: "Raw subagent finding",
+      timestampIso: "2026-06-01T10:00:00.000Z",
+      seq: 3,
+    });
+
+    const summary: WorkspaceTopicReadSummary = {
+      epoch: "epoch-1",
+      entries: [
+        {
+          entryId: "main-output:epoch-1:seq:10",
+          kind: "confirmation",
+          preview: "Confirmation: Approve production cutover?",
+          timestampMs: Date.parse("2026-06-01T10:05:00.000Z"),
+          seq: 10,
+          messageId: "msg-confirm-10",
+        },
+        {
+          entryId: "main-output:epoch-1:seq:12",
+          kind: "proposal",
+          preview: "Proposal: Roll out canary to 10%",
+          timestampMs: Date.parse("2026-06-01T10:06:00.000Z"),
+          seq: 12,
+          messageId: "msg-proposal-12",
+        },
+        {
+          entryId: "main-output:epoch-1:seq:14",
+          kind: "finding",
+          preview: "Finding: Cold history summary verified",
+          timestampMs: Date.parse("2026-06-01T10:07:00.000Z"),
+          seq: 14,
+        },
+      ],
+      unreadEntryIds: ["main-output:epoch-1:seq:10", "main-output:epoch-1:seq:14"],
+    };
+
+    // Summary-first: timeline has only the raw subagent report (no main assistant messages yet).
+    const projected = projectSubagentReports({
+      serverId: "srv-1",
+      mainAgentId: "main-1",
+      items: [rawReport],
+      topicReadSummary: summary,
+      timelineEpoch: "epoch-1",
+      fallbackMainControlTitle: "Main Control",
+    });
+
+    const rawEntry = projected.find((entry) => entry.entrySource === "subagent_report");
+    expect(rawEntry).toBeDefined();
+    expect(rawEntry?.isUnread).toBe(false);
+    expect(rawEntry?.readEntryId).toBeUndefined();
+
+    const confirmEntry = projected.find((entry) => entry.id === "main-output:epoch-1:seq:10");
+    const proposalEntry = projected.find((entry) => entry.id === "main-output:epoch-1:seq:12");
+    const findingEntry = projected.find((entry) => entry.id === "main-output:epoch-1:seq:14");
+    expect(confirmEntry).toMatchObject({
+      entrySource: "main_output",
+      readEntryId: "main-output:epoch-1:seq:10",
+      reportKind: "confirmation",
+      isUnread: true,
+      isRead: false,
+      isResolved: false,
+      hasWarning: true,
+      epoch: "epoch-1",
+      seq: 10,
+      streamMessageId: "msg-confirm-10",
+    });
+    expect(proposalEntry).toMatchObject({
+      entrySource: "main_output",
+      readEntryId: "main-output:epoch-1:seq:12",
+      reportKind: "proposal",
+      isUnread: false,
+      isRead: true,
+    });
+    expect(findingEntry).toMatchObject({
+      entrySource: "main_output",
+      readEntryId: "main-output:epoch-1:seq:14",
+      reportKind: "finding",
+      isUnread: true,
+      isRead: false,
+    });
+
+    const groups = buildSortedReportGroups(projected, "lastActive");
+    const tabs = buildDirectoryTabsFromGroups(groups, "lastActive");
+    expect(tabs.confirmations.items.map((item) => item.id)).toEqual(["main-output:epoch-1:seq:10"]);
+    expect(tabs.confirmations.unreadCount).toBe(1);
+    expect(tabs.conclusions.unreadCount).toBe(1);
+
+    // Once the confirmation is marked read in the authoritative summary, its green dot clears
+    // while it stays in the Pending (confirmations) tab until resolved by user reply.
+    const viewedSummary: WorkspaceTopicReadSummary = {
+      ...summary,
+      unreadEntryIds: ["main-output:epoch-1:seq:14"],
+    };
+    const afterViewed = projectSubagentReports({
+      serverId: "srv-1",
+      mainAgentId: "main-1",
+      items: [rawReport],
+      topicReadSummary: viewedSummary,
+      timelineEpoch: "epoch-1",
+    });
+    const viewedConfirm = afterViewed.find((entry) => entry.id === "main-output:epoch-1:seq:10");
+    expect(viewedConfirm?.isUnread).toBe(false);
+    expect(viewedConfirm?.isRead).toBe(true);
+    expect(viewedConfirm?.isResolved).toBe(false);
+    expect(viewedConfirm?.hasWarning).toBe(false);
+    const tabsAfterView = buildDirectoryTabsFromGroups(
+      buildSortedReportGroups(afterViewed, "lastActive"),
+      "lastActive",
+    );
+    expect(tabsAfterView.confirmations.items.map((item) => item.id)).toEqual([
+      "main-output:epoch-1:seq:10",
+    ]);
+    expect(tabsAfterView.confirmations.unreadCount).toBe(0);
+
+    // Local client-only resolvedReportIds MUST NOT hide/resolve a server-backed main_output
+    // confirmation (prevents single-window local bypass and two-window divergence).
+    expect(isCanonicalSubagentReportId("main-output:epoch-1:seq:10")).toBe(true);
+    expect(isMainOutputReportId("main-output:epoch-1:seq:10")).toBe(true);
+    const windowAWithLocalBypass = projectSubagentReports({
+      serverId: "srv-1",
+      mainAgentId: "main-1",
+      items: [rawReport],
+      topicReadSummary: viewedSummary,
+      timelineEpoch: "epoch-1",
+      resolvedReportIds: { "main-output:epoch-1:seq:10": true },
+    });
+    const windowBWithoutLocal = projectSubagentReports({
+      serverId: "srv-1",
+      mainAgentId: "main-1",
+      items: [rawReport],
+      topicReadSummary: viewedSummary,
+      timelineEpoch: "epoch-1",
+    });
+    expect(
+      buildDirectoryTabsFromGroups(
+        buildSortedReportGroups(windowAWithLocalBypass, "lastActive"),
+        "lastActive",
+      ).confirmations.items.map((item) => item.id),
+    ).toEqual(["main-output:epoch-1:seq:10"]);
+    expect(
+      buildDirectoryTabsFromGroups(
+        buildSortedReportGroups(windowBWithoutLocal, "lastActive"),
+        "lastActive",
+      ).confirmations.items.map((item) => item.id),
+    ).toEqual(["main-output:epoch-1:seq:10"]);
+
+    // Authoritative server resolved: true removes the confirmation from Pending across both windows.
+    const resolvedFirstEntry: WorkspaceTopicReadOutputWithResolved = {
+      ...viewedSummary.entries[0]!,
+      resolved: true,
+    };
+    const serverResolvedSummary: WorkspaceTopicReadSummary = {
+      ...viewedSummary,
+      entries: [resolvedFirstEntry, ...viewedSummary.entries.slice(1)],
+    };
+    const windowAAfterServerResolve = projectSubagentReports({
+      serverId: "srv-1",
+      mainAgentId: "main-1",
+      items: [rawReport],
+      topicReadSummary: serverResolvedSummary,
+      timelineEpoch: "epoch-1",
+    });
+    const windowBAfterServerResolve = projectSubagentReports({
+      serverId: "srv-1",
+      mainAgentId: "main-1",
+      items: [rawReport],
+      topicReadSummary: serverResolvedSummary,
+      timelineEpoch: "epoch-1",
+    });
+    expect(
+      buildDirectoryTabsFromGroups(
+        buildSortedReportGroups(windowAAfterServerResolve, "lastActive"),
+        "lastActive",
+      ).confirmations.items,
+    ).toEqual([]);
+    expect(
+      buildDirectoryTabsFromGroups(
+        buildSortedReportGroups(windowBAfterServerResolve, "lastActive"),
+        "lastActive",
+      ).confirmations.items,
+    ).toEqual([]);
+  });
+
+  it("keeps a formal reply unread across epoch rollover when progress shares its turn, preview and sequence", () => {
+    const preview = "Finding: ".padEnd(320, "x");
+    const timestamp = new Date("2026-06-01T10:10:00.000Z");
+    const output = {
+      entryId: "main-output:message:formal",
+      kind: "finding" as const,
+      preview,
+      timestampMs: timestamp.getTime(),
+      messageId: "formal",
+      turnId: "same-turn",
+      seq: 10,
+    };
+    const summary = { epoch: "old", entries: [output], unreadEntryIds: [output.entryId] };
+    const progress: AssistantMessageItem = {
+      kind: "assistant_message",
+      id: "progress",
+      messageId: "progress",
+      text: preview,
+      timestamp,
+      turnId: output.turnId,
+      timelineCursor: { epoch: "current", seq: 10 },
+    };
+    const exact = {
+      ...progress,
+      id: "formal",
+      messageId: "formal",
+      text: preview + " verified\n<!-- paseo-main-output:finding -->",
+      timelineCursor: { epoch: "current", seq: 20 },
+    };
+    const input = {
+      displayedRows: [progress, exact],
+      topicReadSummary: summary,
+      timelineEpoch: "current",
+    };
+    expect(
+      resolveVisibleUnreadMainOutputEntries({ ...input, visibleRowIds: [progress.id] }),
+    ).toEqual([]);
+    expect(resolveVisibleUnreadMainOutputEntries({ ...input, visibleRowIds: [exact.id] })).toEqual([
+      output,
+    ]);
+    // The host retains unprojected outputs after a partial refresh, with the new
+    // summary epoch and no sequence. The preview and turn still match progress.
+    const { seq: _oldSeq, ...retained } = output;
+    const refreshed = {
+      ...input,
+      topicReadSummary: { ...summary, epoch: "current", entries: [retained] },
+    };
+    expect(
+      resolveVisibleUnreadMainOutputEntries({
+        ...refreshed,
+        displayedRows: [progress],
+        visibleRowIds: [progress.id],
+      }),
+    ).toEqual([]);
+    expect(
+      resolveVisibleUnreadMainOutputEntries({ ...refreshed, visibleRowIds: [exact.id] }),
+    ).toEqual([retained]);
+    expect(
+      planMainOutputReportJump({
+        report: projectSubagentReports({
+          serverId: "server",
+          mainAgentId: "main",
+          items: [progress],
+          topicReadSummary: refreshed.topicReadSummary,
+          timelineEpoch: "current",
+        })[0],
+        items: [progress],
+        timelineEpoch: "current",
+        supportsTimelineLocate: true,
+      }),
+    ).toMatchObject({ status: "run", needsRemoteLocate: true, locateMessageId: "formal" });
+    expect(
+      resolveMainOutputTimelineAnchor({
+        output: { ...output, messageId: undefined },
+        summaryEpoch: "old",
+        timelineEpoch: "current",
+        items: [progress],
+      }),
+    ).toBeUndefined();
+    const sameEpoch = { ...exact, timelineCursor: { epoch: "old", seq: 10 } };
+    expect(
+      resolveMainOutputTimelineAnchor({
+        output: { ...output, messageId: undefined },
+        summaryEpoch: "old",
+        timelineEpoch: "old",
+        items: [sameEpoch],
+      }),
+    ).toBe(sameEpoch);
+  });
+
+  it("binds main_output anchors, rejects canceled/raw/topic-root rows, plans exact jumps only, and resolves visible unread entries accurately", () => {
+    const makeAssistant = (
+      overrides: Partial<AssistantMessageItem> & { id: string },
+    ): AssistantMessageItem => ({
+      kind: "assistant_message",
+      text: "Finding: Main conclusion",
+      timestamp: new Date("2026-06-01T10:10:00.000Z"),
+      ...overrides,
+    });
+
+    const topicRootPrompt: UserMessageItem = {
+      kind: "user_message",
+      id: "user-root-1",
+      messageId: "root-msg-1",
+      text: "Please check deployment",
+      timestamp: new Date("2026-06-01T10:09:00.000Z"),
+      timelineCursor: { epoch: "epoch-2", seq: 9 },
+    };
+    const rowSeqMatch = makeAssistant({
+      id: "row-seq-10",
+      text: "Confirmation: Deploy release?",
+      timelineCursor: { epoch: "epoch-2", seq: 10 },
+      messageId: "msg-10",
+      turnId: "turn-10",
+    });
+    const rowWrongEpoch = makeAssistant({
+      id: "row-old-epoch",
+      text: "Confirmation: Deploy release?",
+      timelineCursor: { epoch: "epoch-1", seq: 10 },
+      messageId: "msg-10-old",
+    });
+    const rowCanceled = makeAssistant({
+      id: "row-canceled",
+      text: "Finding: Canceled output",
+      timelineCursor: { epoch: "epoch-2", seq: 11 },
+      messageId: "msg-11",
+      turnCanceled: true,
+    });
+    const rowMessageMatch = makeAssistant({
+      id: "row-msg-12",
+      text: "Proposal: Use option B",
+      timelineCursor: { epoch: "epoch-2", seq: 12 },
+      messageId: "msg-12",
+    });
+    const rowTurnMatch = makeAssistant({
+      id: "row-turn-13",
+      text: "Finding: Turn-bound summary with unique text",
+      timelineCursor: { epoch: "epoch-2", seq: 13 },
+      turnId: "turn-13",
+      timestamp: new Date("2026-06-01T10:13:00.000Z"),
+    });
+    const rowThreadReply = makeAssistant({
+      id: "thread:te-reply-15",
+      text: "Finding: Thread reply rendered directly",
+      timelineCursor: { epoch: "epoch-2", seq: 15 },
+      timestamp: new Date("2026-06-01T10:15:00.000Z"),
+    });
+    const rawSubagentRow = makeAgentReportToolCall({
+      id: "row-raw-sub",
+      callId: "call-raw-sub",
+      reportKind: "finding",
+      senderId: "sub-2",
+      text: "Raw worker output",
+      timestampIso: "2026-06-01T10:14:00.000Z",
+      epoch: "epoch-2",
+      seq: 14,
+    });
+
+    const displayedRows: StreamItem[] = [
+      topicRootPrompt,
+      rowWrongEpoch,
+      rowSeqMatch,
+      rowCanceled,
+      rowMessageMatch,
+      rowTurnMatch,
+      rawSubagentRow,
+      rowThreadReply,
+    ];
+
+    // Cross-epoch summary fails closed (returns undefined).
+    expect(
+      resolveMainOutputTimelineAnchor({
+        output: {
+          entryId: "main-output:epoch-1:seq:10",
+          seq: 10,
+        },
+        summaryEpoch: "epoch-1",
+        items: displayedRows,
+        timelineEpoch: "epoch-2",
+      }),
+    ).toBeUndefined();
+
+    // Canceled assistant row is never accepted as an anchor.
+    expect(
+      resolveMainOutputTimelineAnchor({
+        output: {
+          entryId: "main-output:epoch-2:seq:11",
+          seq: 11,
+          messageId: "msg-11",
+        },
+        summaryEpoch: "epoch-2",
+        items: displayedRows,
+        timelineEpoch: "epoch-2",
+      }),
+    ).toBeUndefined();
+
+    const summary: WorkspaceTopicReadSummary = {
+      epoch: "epoch-2",
+      entries: [
+        {
+          entryId: "main-output:epoch-2:seq:10",
+          kind: "confirmation",
+          preview: "Confirmation: Deploy release?",
+          timestampMs: Date.parse("2026-06-01T10:10:00.000Z"),
+          seq: 10,
+        },
+        {
+          entryId: "main-output:epoch-2:msg:msg-12",
+          kind: "proposal",
+          preview: "Proposal: Use option B",
+          timestampMs: Date.parse("2026-06-01T10:12:00.000Z"),
+          messageId: "msg-12",
+        },
+        {
+          entryId: "main-output:epoch-2:turn:turn-13",
+          kind: "finding",
+          preview: "Finding: Turn-bound summary with unique text",
+          timestampMs: Date.parse("2026-06-01T10:13:00.000Z"),
+          turnId: "turn-13",
+          seq: 13,
+        },
+        {
+          entryId: "main-output:thread:te-reply-15",
+          kind: "finding",
+          preview: "Finding: Thread reply rendered directly",
+          timestampMs: Date.parse("2026-06-01T10:15:00.000Z"),
+          threadEntryId: "te-reply-15",
+          topicKey: "msg:root-msg-1",
+        },
+        {
+          entryId: "main-output:thread:te-unrendered-only",
+          kind: "finding",
+          preview: "Finding: Thread-only without rendered reply",
+          timestampMs: Date.parse("2026-06-01T10:16:00.000Z"),
+          threadEntryId: "te-unrendered-only",
+          topicKey: "msg:root-msg-1",
+        },
+      ],
+      unreadEntryIds: [
+        "main-output:epoch-2:seq:10",
+        "main-output:epoch-2:turn:turn-13",
+        "main-output:thread:te-reply-15",
+        "main-output:thread:te-unrendered-only",
+      ],
+    };
+
+    // Topic root user_message alone NEVER triggers viewport unread resolution for thread-only or
+    // unloaded entries.
+    expect(
+      resolveVisibleUnreadMainOutputEntries({
+        visibleRowIds: ["user-root-1"],
+        displayedRows,
+        topicReadSummary: summary,
+        timelineEpoch: "epoch-2",
+      }),
+    ).toEqual([]);
+
+    // Only visible + unread current-epoch main_output entries are returned (msg-12 is read,
+    // turn-13 is off-screen, raw-sub is not a main_output).
+    const visible = resolveVisibleUnreadMainOutputEntries({
+      visibleRowIds: ["row-seq-10", "row-msg-12", "row-raw-sub", "row-old-epoch"],
+      displayedRows,
+      topicReadSummary: summary,
+      timelineEpoch: "epoch-2",
+    });
+    expect(visible.map((entry) => entry.entryId)).toEqual(["main-output:epoch-2:seq:10"]);
+
+    // When turn-13 or rendered thread reply scrolls into view, they resolve accurately;
+    // unrendered thread-only output stays excluded.
+    const visibleTurnAndThread = resolveVisibleUnreadMainOutputEntries({
+      visibleRowIds: ["row-turn-13", "thread:te-reply-15", "user-root-1"],
+      displayedRows,
+      topicReadSummary: summary,
+      timelineEpoch: "epoch-2",
+    });
+    expect(visibleTurnAndThread.map((entry) => entry.entryId)).toEqual([
+      "main-output:epoch-2:turn:turn-13",
+      "main-output:thread:te-reply-15",
+    ]);
+
+    // P1 #4: Directory click jump planning for main_output:
+    // 1. Topic-root-only (only rootMessageId/topicKey, no formal reply anchor) MUST reject (never mark read).
+    expect(
+      planMainOutputReportJump({
+        report: {
+          id: "main-output:thread:te-unrendered-only",
+          epoch: null,
+          seq: null,
+          threadEntryId: "te-unrendered-only",
+        },
+        items: [topicRootPrompt],
+        timelineEpoch: "epoch-2",
+        supportsTimelineLocate: true,
+      }),
+    ).toEqual({ status: "reject" });
+
+    // 2. Anchorless summary-only entry MUST reject (no silent mark_read_only).
+    expect(
+      planMainOutputReportJump({
+        report: {
+          id: "main-output:anchorless",
+          epoch: null,
+          seq: null,
+        },
+        items: displayedRows,
+        timelineEpoch: "epoch-2",
+        supportsTimelineLocate: true,
+      }),
+    ).toEqual({ status: "reject" });
+
+    // 3. Exact loaded formal assistant reply lands directly and marks read on land.
+    expect(
+      planMainOutputReportJump({
+        report: {
+          id: "main-output:epoch-2:seq:10",
+          epoch: "epoch-2",
+          seq: 10,
+        },
+        items: displayedRows,
+        timelineEpoch: "epoch-2",
+        supportsTimelineLocate: true,
+      }),
+    ).toEqual({
+      status: "run",
+      needsRemoteLocate: false,
+      resolvedLocalItemId: "row-seq-10",
+      directAnchor: null,
+      locateMessageId: null,
+      markReadOnLand: true,
+    });
+
+    // 4. Unloaded formal reply with server (epoch, seq) fetches exact assistant_reply window.
+    expect(
+      planMainOutputReportJump({
+        report: {
+          id: "main-output:epoch-2:seq:99",
+          epoch: "epoch-2",
+          seq: 99,
+        },
+        items: displayedRows,
+        timelineEpoch: "epoch-2",
+        supportsTimelineLocate: true,
+      }),
+    ).toEqual({
+      status: "run",
+      needsRemoteLocate: true,
+      resolvedLocalItemId: null,
+      directAnchor: { epoch: "epoch-2", anchor: { kind: "assistant_reply", seq: 99 } },
+      locateMessageId: null,
+      markReadOnLand: true,
+    });
+
+    // 5. Unloaded formal reply with streamMessageId (no seq) locates strictly by messageId (no root prompt fallback).
+    expect(
+      planMainOutputReportJump({
+        report: {
+          id: "main-output:message:msg-unloaded",
+          streamMessageId: "msg-unloaded",
+          epoch: null,
+          seq: null,
+        },
+        items: displayedRows,
+        timelineEpoch: "epoch-2",
+        supportsTimelineLocate: true,
+      }),
+    ).toEqual({
+      status: "run",
+      needsRemoteLocate: true,
+      resolvedLocalItemId: null,
+      directAnchor: null,
+      locateMessageId: "msg-unloaded",
+      markReadOnLand: true,
+    });
   });
 });

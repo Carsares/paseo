@@ -153,6 +153,7 @@ export const DEFAULT_CLIENT_CAPABILITIES = {
   [CLIENT_CAPS.workspaceTopicThreads]: true,
   [CLIENT_CAPS.workspaceTopicControlV1]: true,
   [CLIENT_CAPS.workspaceTopicReadState]: true,
+  [CLIENT_CAPS.workspaceTopicReadEntries]: true,
   [CLIENT_CAPS.workspaceTodos]: true,
   [CLIENT_CAPS.mainControlAutopilot]: true,
   [CLIENT_CAPS.workspaceButlerV1]: true,

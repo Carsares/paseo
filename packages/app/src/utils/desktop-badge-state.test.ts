@@ -1,3 +1,5 @@
+import { QueryClient } from "@tanstack/react-query";
+import { WORKSPACE_MAIN_ROLE, WORKSPACE_ROLE_LABEL } from "@getpaseo/protocol/agent-labels";
 import { describe, expect, it, vi } from "vitest";
 import {
   collectLocatableProjectModeWorkspaceKeys,
@@ -8,12 +10,19 @@ import {
   type SidebarActionableWorkspacesState,
   type SidebarVisibleWorkspaceCandidate,
 } from "@/components/sidebar/sidebar-actionable-workspaces";
+import {
+  hasUnreadConclusionCoordinates,
+  selectSidebarUnreadConclusions,
+  type SidebarAttentionSession,
+} from "@/components/sidebar/sidebar-unread-conclusions";
 import { selectSidebarGroupVisibility } from "@/components/sidebar/sidebar-group-visibility";
 import type {
   SidebarProjectEntry,
   SidebarWorkspaceEntry,
   SidebarWorkspacePlacement,
 } from "@/hooks/use-sidebar-workspaces-list";
+import type { Agent, WorkspaceDescriptor } from "@/stores/session-store";
+import { applyTopicReadSnapshotToCache } from "@/topic-read/queries";
 import {
   createMacDockBadgeKeysSyncTracker,
   createMacDockBadgeSyncTracker,
@@ -336,5 +345,155 @@ describe("desktop-badge-state", () => {
     await syncMacDockBadgeWorkspaceKeys({ setBadgeCount: legacySetBadgeCount }, ["srv-a:ws-1"]);
     await syncMacDockBadgeWorkspaceKeys({ setBadgeCount: legacySetBadgeCount }, []);
     expect(legacySetBadgeCount.mock.calls).toEqual([[undefined], [1], [undefined]]);
+  });
+
+  it("keeps outer workspace unread indicator and macOS Dock 1-to-1 with authoritative workspaceTopicReadEntries across cold start, partial read, stale revision rejection, and final clear", () => {
+    const localQueryClient = new QueryClient();
+    const serverId = "srv-modern";
+    const main = {
+      id: "main-1",
+      status: "idle",
+      title: "Main Control",
+      workspaceId: "ws-main",
+      parentAgentId: null,
+      archivedAt: null,
+      background: false,
+      requiresAttention: false,
+      attentionReason: null,
+      attentionTimestamp: null,
+      updatedAt: new Date("2026-01-01T00:00:00Z"),
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    } as unknown as Agent;
+    const rawSubagent = {
+      id: "sub-1",
+      status: "idle",
+      title: "Worker",
+      workspaceId: "ws-main",
+      parentAgentId: "main-1",
+      archivedAt: null,
+      background: false,
+      requiresAttention: true,
+      attentionReason: "finished",
+      attentionTimestamp: new Date("2026-01-01T00:00:05Z"),
+      updatedAt: new Date("2026-01-01T00:00:05Z"),
+      labels: {},
+    } as unknown as Agent;
+    const wsMain = {
+      id: "ws-main",
+      name: "Main Workspace",
+      title: null,
+      projectDisplayName: "Paseo",
+      projectCustomName: null,
+      archivingAt: null,
+      topic: { mainAgentId: "main-1" },
+    } as unknown as WorkspaceDescriptor;
+    const sessions: Record<string, SidebarAttentionSession> = {
+      [serverId]: {
+        agents: new Map([
+          [main.id, main],
+          [rawSubagent.id, rawSubagent],
+        ]),
+        workspaces: new Map([[wsMain.id, wsMain]]),
+        serverInfo: {
+          features: {
+            workspaceTopicReadState: true,
+            workspaceTopicReadEntries: true,
+            teamConclusionAttention: true,
+          },
+        } as SidebarAttentionSession["serverInfo"],
+      },
+    };
+
+    const publishState = (): SidebarActionableWorkspacesState => {
+      const items = selectSidebarUnreadConclusions(sessions, { queryClient: localQueryClient });
+      return {
+        visibleRowSources: {},
+        unreadSources: {
+          sidebar: items
+            .filter(hasUnreadConclusionCoordinates)
+            .map((item) => ({ serverId: item.serverId, workspaceId: item.workspaceId })),
+        },
+      };
+    };
+
+    // Cold before snapshot: raw finished subagent does NOT create a green dot or Dock badge.
+    expect(selectMacDockBadgeCount(publishState(), ALL_ONLINE)).toBeUndefined();
+    expect(hasSidebarOrdinaryUnreadWorkspace(publishState(), serverId, "ws-main")).toBe(false);
+
+    // Cold snapshot arrives with 2 unread formal entries -> outer unread = true, Dock = 1 workspace.
+    const entries = [
+      {
+        entryId: "e1",
+        kind: "finding" as const,
+        preview: "Finding: One",
+        timestampMs: 1_000,
+        topicKey: "msg:q1",
+      },
+      {
+        entryId: "e2",
+        kind: "proposal" as const,
+        preview: "Proposal: Two",
+        timestampMs: 2_000,
+        topicKey: "msg:q2",
+      },
+    ];
+    applyTopicReadSnapshotToCache(localQueryClient, serverId, {
+      workspaceId: "ws-main",
+      mainAgentId: "main-1",
+      watermarkEpoch: null,
+      watermarkSeq: -1,
+      watermarkTimestampMs: 0,
+      topics: [],
+      revision: 2,
+      summary: { epoch: "ep-1", entries, unreadEntryIds: ["e1", "e2"] },
+    });
+    expect(hasSidebarOrdinaryUnreadWorkspace(publishState(), serverId, "ws-main")).toBe(true);
+    expect(selectMacDockBadgeCount(publishState(), ALL_ONLINE)).toBe(1);
+    expect(selectMacDockBadgeWorkspaceKeys(publishState(), ALL_ONLINE)).toEqual([
+      JSON.stringify([serverId, "ws-main"]),
+    ]);
+
+    // Marking e1 read leaves e2 unread -> outer green dot and Dock STILL 1.
+    applyTopicReadSnapshotToCache(localQueryClient, serverId, {
+      workspaceId: "ws-main",
+      mainAgentId: "main-1",
+      watermarkEpoch: null,
+      watermarkSeq: -1,
+      watermarkTimestampMs: 0,
+      topics: [],
+      revision: 3,
+      summary: { epoch: "ep-1", entries, unreadEntryIds: ["e2"] },
+    });
+    expect(hasSidebarOrdinaryUnreadWorkspace(publishState(), serverId, "ws-main")).toBe(true);
+    expect(selectMacDockBadgeCount(publishState(), ALL_ONLINE)).toBe(1);
+
+    // Stale older snapshot (revision 1 with empty unread) is rejected -> outer + Dock stay 1.
+    applyTopicReadSnapshotToCache(localQueryClient, serverId, {
+      workspaceId: "ws-main",
+      mainAgentId: "main-1",
+      watermarkEpoch: null,
+      watermarkSeq: -1,
+      watermarkTimestampMs: 0,
+      topics: [],
+      revision: 1,
+      summary: { epoch: "ep-1", entries, unreadEntryIds: [] },
+    });
+    expect(hasSidebarOrdinaryUnreadWorkspace(publishState(), serverId, "ws-main")).toBe(true);
+    expect(selectMacDockBadgeCount(publishState(), ALL_ONLINE)).toBe(1);
+
+    // Marking e2 read clears unreadEntryIds -> outer green dot clears and Dock drops to undefined/[].
+    applyTopicReadSnapshotToCache(localQueryClient, serverId, {
+      workspaceId: "ws-main",
+      mainAgentId: "main-1",
+      watermarkEpoch: null,
+      watermarkSeq: -1,
+      watermarkTimestampMs: 0,
+      topics: [],
+      revision: 4,
+      summary: { epoch: "ep-1", entries, unreadEntryIds: [] },
+    });
+    expect(hasSidebarOrdinaryUnreadWorkspace(publishState(), serverId, "ws-main")).toBe(false);
+    expect(selectMacDockBadgeCount(publishState(), ALL_ONLINE)).toBeUndefined();
+    expect(selectMacDockBadgeWorkspaceKeys(publishState(), ALL_ONLINE)).toEqual([]);
   });
 });

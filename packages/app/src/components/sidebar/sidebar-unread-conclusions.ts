@@ -9,6 +9,7 @@ import type {
   TopicAnchorSummary,
   TopicThreadEntry,
   WorkspaceTaskSummary,
+  WorkspaceTopicReadOutput,
   WorkspaceTopicReadSnapshot,
 } from "@getpaseo/protocol/messages";
 import {
@@ -34,8 +35,13 @@ import { readWatermarkForConclusion } from "@/topic-read/attention";
 import type { AssistantMessageItem } from "@/types/stream";
 import type { SeenTopicWatermark } from "@/agent-stream/topic-card/use-topic-viewport-read";
 import {
+  TOPIC_READ_ENTRIES_FEATURE,
+  type WorkspaceTopicReadObservationScope,
+} from "@/topic-read/observation";
+import {
   applyTopicReadSnapshotToCache,
   markTopicReadOnHost,
+  markWorkspaceTopicReadEntryOnHost,
   workspaceTopicReadQueryKey,
 } from "@/topic-read/queries";
 import {
@@ -70,6 +76,9 @@ export interface SidebarAttentionItem {
     taskId?: string;
     rootMessageId?: string;
     itemId: string;
+    entryId?: string;
+    entryKind?: WorkspaceTopicReadOutput["kind"];
+    revision?: number;
     preview?: string;
     epoch: string | null;
     markRead: SeenTopicWatermark | null;
@@ -436,10 +445,178 @@ function isEligibleUnreadAgentCandidate(
   );
 }
 
+function isEligibleSidebarWorkspace(
+  serverId: string,
+  session: SidebarAttentionSession,
+  workspace: WorkspaceDescriptor,
+  options: Pick<SidebarUnreadConclusionsOptions, "showBackground" | "visibleWorkspaceKeys">,
+): boolean {
+  if (
+    workspace.archivingAt ||
+    isWorkspaceDeferred(workspace) ||
+    (workspace.background && !options.showBackground) ||
+    !hasActiveProjectForWorkspace(session, workspace)
+  ) {
+    return false;
+  }
+  const compositeKey = `${serverId}:${workspace.id}`;
+  return !options.visibleWorkspaceKeys || options.visibleWorkspaceKeys.has(compositeKey);
+}
+
+function compareObservationScopes(
+  left: WorkspaceTopicReadObservationScope,
+  right: WorkspaceTopicReadObservationScope,
+): number {
+  if (left.serverId !== right.serverId) return left.serverId < right.serverId ? -1 : 1;
+  if (left.workspaceId !== right.workspaceId) return left.workspaceId < right.workspaceId ? -1 : 1;
+  if (left.mainAgentId !== right.mainAgentId) return left.mainAgentId < right.mainAgentId ? -1 : 1;
+  return 0;
+}
+
+export function selectSidebarTopicReadObservationScopes(
+  sessions: Readonly<Record<string, SidebarAttentionSession | undefined>>,
+  options: Pick<SidebarUnreadConclusionsOptions, "showBackground" | "visibleWorkspaceKeys"> = {},
+): WorkspaceTopicReadObservationScope[] {
+  const seen = new Set<string>();
+  const scopes: WorkspaceTopicReadObservationScope[] = [];
+  for (const [serverId, session] of Object.entries(sessions)) {
+    if (!session || !hostSupportsFeature(session.serverInfo, TOPIC_READ_ENTRIES_FEATURE)) {
+      continue;
+    }
+    for (const workspace of session.workspaces.values()) {
+      const mainAgentId = workspace.topic?.mainAgentId;
+      if (!mainAgentId) continue;
+      if (!isEligibleSidebarWorkspace(serverId, session, workspace, options)) continue;
+      const mainAgent = session.agents.get(mainAgentId);
+      if (mainAgent && (mainAgent.archivedAt || mainAgent.background)) continue;
+      const key = JSON.stringify([serverId, workspace.id, mainAgentId]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      scopes.push({ serverId, workspaceId: workspace.id, mainAgentId });
+    }
+  }
+  return scopes.sort(compareObservationScopes);
+}
+
+export function areTopicReadObservationScopesEqual(
+  left: readonly WorkspaceTopicReadObservationScope[],
+  right: readonly WorkspaceTopicReadObservationScope[],
+): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    const a = left[index];
+    const b = right[index];
+    if (
+      a.serverId !== b.serverId ||
+      a.workspaceId !== b.workspaceId ||
+      a.mainAgentId !== b.mainAgentId
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function projectAuthoritativeTopicReadEntries(input: {
+  serverId: string;
+  session: SidebarAttentionSession;
+  workspace: WorkspaceDescriptor;
+  mainAgentId: string;
+  targetQueryClient: QueryClient;
+}): SidebarAttentionItem[] {
+  const { serverId, session, workspace, mainAgentId, targetQueryClient } = input;
+  const readSnapshot = targetQueryClient.getQueryData<WorkspaceTopicReadSnapshot | null>(
+    workspaceTopicReadQueryKey(serverId, workspace.id, mainAgentId),
+  );
+  const summary = readSnapshot?.summary;
+  if (!readSnapshot || !summary || summary.unreadEntryIds.length === 0) {
+    return [];
+  }
+
+  const entriesById = new Map<string, WorkspaceTopicReadOutput>();
+  for (const entry of summary.entries) {
+    entriesById.set(entry.entryId, entry);
+  }
+  const mainAgent = session.agents.get(mainAgentId);
+  const workspaceName = trimmed(workspace.title) || trimmed(workspace.name);
+  const title = trimmed(mainAgent?.title) || workspaceName;
+  const projectName =
+    trimmed(workspace.projectCustomName) || trimmed(workspace.projectDisplayName) || null;
+  const compositeKey = `${serverId}:${workspace.id}`;
+  const seenEntryIds = new Set<string>();
+  const rows: SidebarAttentionItem[] = [];
+
+  for (const entryId of summary.unreadEntryIds) {
+    if (seenEntryIds.has(entryId)) continue;
+    const entry = entriesById.get(entryId);
+    if (!entry) continue;
+    seenEntryIds.add(entryId);
+    rows.push({
+      kind: "finished",
+      serverId,
+      workspaceId: workspace.id,
+      workspaceKey: compositeKey,
+      agentId: mainAgentId,
+      title,
+      workspaceName,
+      projectName,
+      timestampMs:
+        Number.isFinite(entry.timestampMs) && entry.timestampMs > 0 ? entry.timestampMs : 0,
+      topic: {
+        topicKey: entry.topicKey ?? entry.entryId,
+        itemId: entry.entryId,
+        entryId: entry.entryId,
+        entryKind: entry.kind,
+        revision: readSnapshot.revision,
+        preview: entry.preview,
+        epoch: summary.epoch,
+        markRead: null,
+        entryMarkRead: null,
+      },
+    });
+  }
+  return rows;
+}
+
+function collectAuthoritativeTopicEntriesForSession(input: {
+  serverId: string;
+  session: SidebarAttentionSession;
+  options: SidebarUnreadConclusionsOptions;
+  targetQueryClient: QueryClient;
+  entryRows: SidebarAttentionItem[];
+}): Set<string> {
+  const { serverId, session, options, targetQueryClient, entryRows } = input;
+  const authoritativeTopicWorkspaceIds = new Set<string>();
+  const seenWorkspaceIds = new Set<string>();
+  for (const workspace of session.workspaces.values()) {
+    const mainAgentId = workspace.topic?.mainAgentId;
+    if (!mainAgentId) continue;
+    const normalizedWsId = normalizeWorkspaceOpaqueId(workspace.id);
+    if (normalizedWsId) authoritativeTopicWorkspaceIds.add(normalizedWsId);
+    if (seenWorkspaceIds.has(workspace.id)) continue;
+    seenWorkspaceIds.add(workspace.id);
+    if (!isEligibleSidebarWorkspace(serverId, session, workspace, options)) continue;
+    const mainAgent = session.agents.get(mainAgentId);
+    if (mainAgent && (mainAgent.archivedAt || mainAgent.background)) continue;
+    entryRows.push(
+      ...projectAuthoritativeTopicReadEntries({
+        serverId,
+        session,
+        workspace,
+        mainAgentId,
+        targetQueryClient,
+      }),
+    );
+  }
+  return authoritativeTopicWorkspaceIds;
+}
+
 export function selectSidebarUnreadConclusions(
   sessions: Readonly<Record<string, SidebarAttentionSession | undefined>>,
   options: SidebarUnreadConclusionsOptions = {},
 ): SidebarAttentionItem[] {
+  const entryRows: SidebarAttentionItem[] = [];
   const topicRows = new Map<string, SidebarAttentionItem>();
   const finishedRows: SidebarAttentionItem[] = [];
   const mirroredSources = new Set<string>();
@@ -448,6 +625,10 @@ export function selectSidebarUnreadConclusions(
 
   for (const [serverId, session] of Object.entries(sessions)) {
     if (!session) continue;
+    const supportsTopicReadEntries = hostSupportsFeature(
+      session.serverInfo,
+      TOPIC_READ_ENTRIES_FEATURE,
+    );
     const supportsTopicReadState = hostSupportsFeature(
       session.serverInfo,
       "workspaceTopicReadState",
@@ -457,7 +638,25 @@ export function selectSidebarUnreadConclusions(
       "teamConclusionAttention",
     );
 
+    // Authoritative entry-backed hosts derive Main Control workspace unread state solely from
+    // `summary.unreadEntryIds`, even in cold history and never falling back to local timeline heuristics.
+    const authoritativeTopicWorkspaceIds = supportsTopicReadEntries
+      ? collectAuthoritativeTopicEntriesForSession({
+          serverId,
+          session,
+          options,
+          targetQueryClient,
+          entryRows,
+        })
+      : null;
+
     for (const agent of session.agents.values()) {
+      if (authoritativeTopicWorkspaceIds) {
+        const agentWorkspaceId = normalizeWorkspaceOpaqueId(agent.workspaceId);
+        if (agentWorkspaceId && authoritativeTopicWorkspaceIds.has(agentWorkspaceId)) {
+          continue;
+        }
+      }
       const finished = isSettledFinished(agent, session);
       const mainControlMode = resolveMainControlUnreadMode({
         serverId,
@@ -503,7 +702,7 @@ export function selectSidebarUnreadConclusions(
   const standalone = finishedRows.filter((item) =>
     isStandaloneConclusion(item, sessions, mirroredSources),
   );
-  return [...topicRows.values(), ...standalone].sort(compareAttentionItems);
+  return [...entryRows, ...topicRows.values(), ...standalone].sort(compareAttentionItems);
 }
 
 function hasActiveProjectForWorkspace(
@@ -531,20 +730,11 @@ function createAttentionRow(
     workspaceId: agent.workspaceId,
   });
   const workspace = workspaceKey === null ? undefined : session.workspaces.get(workspaceKey);
-  if (
-    !workspace ||
-    workspace.archivingAt ||
-    isWorkspaceDeferred(workspace) ||
-    (workspace.background && !options.showBackground) ||
-    !hasActiveProjectForWorkspace(session, workspace)
-  ) {
+  if (!workspace || !isEligibleSidebarWorkspace(serverId, session, workspace, options)) {
     return null;
   }
 
   const compositeKey = `${serverId}:${workspace.id}`;
-  if (options.visibleWorkspaceKeys && !options.visibleWorkspaceKeys.has(compositeKey)) {
-    return null;
-  }
 
   const workspaceName = trimmed(workspace.title) || trimmed(workspace.name);
   return {
@@ -602,6 +792,9 @@ function equalTopicTargets(
     left.taskId === right.taskId &&
     left.rootMessageId === right.rootMessageId &&
     left.itemId === right.itemId &&
+    left.entryId === right.entryId &&
+    left.entryKind === right.entryKind &&
+    left.revision === right.revision &&
     left.preview === right.preview &&
     left.epoch === right.epoch &&
     equalTopicWatermark(left.markRead, right.markRead) &&
@@ -610,6 +803,15 @@ function equalTopicTargets(
 }
 
 export function sidebarAttentionKey(item: SidebarAttentionItem): string {
+  if (item.topic?.entryId) {
+    return JSON.stringify([
+      item.serverId,
+      item.workspaceId,
+      item.agentId,
+      "entry",
+      item.topic.entryId,
+    ]);
+  }
   return JSON.stringify([item.serverId, item.workspaceId, item.agentId, item.topic?.topicKey]);
 }
 
@@ -857,6 +1059,7 @@ export function isConfirmedUnreadConclusion(
 export function hasUnreadConclusionCoordinates(item: SidebarAttentionItem): boolean {
   if (item.kind !== "finished" || !isConfirmedUnreadConclusion(item)) return false;
   if (item.topic) {
+    if (item.topic.entryId) return true;
     const watermark = item.topic.entryMarkRead ?? item.topic.markRead;
     return Boolean(watermark && (watermark.seq !== null || watermark.timestampMs > 0));
   }
@@ -867,7 +1070,7 @@ export function canMarkSidebarAttentionRead(item: SidebarAttentionItem): boolean
   return (
     item.kind === "finished" &&
     isConfirmedUnreadConclusion(item) &&
-    (!item.topic || !!item.topic.markRead)
+    (!item.topic || Boolean(item.topic.entryId) || !!item.topic.markRead)
   );
 }
 
@@ -1180,6 +1383,22 @@ export function captureWorkspaceEntryReadSnapshot(input: {
   });
   const workspace = workspaceKey === null ? undefined : session.workspaces.get(workspaceKey);
   const workspaceHasTopic = Boolean(workspace?.topic);
+  const useTopicReadEntries =
+    workspaceHasTopic && hostSupportsFeature(session.serverInfo, TOPIC_READ_ENTRIES_FEATURE);
+  if (useTopicReadEntries) {
+    // Entry-backed Main Control workspaces require explicit per-entry or mark-all read actions.
+    // Focusing the workspace in the sidebar must never auto-clear remaining unread entries.
+    return {
+      serverId,
+      workspaceId,
+      workspaceHasTopic: true,
+      topicMainAgentId: workspace?.topic?.mainAgentId ?? null,
+      topicReadSnapshotLoaded: true,
+      entryUpperBound: null,
+      topicTargets: [],
+      agentTargets: [],
+    };
+  }
   const useTopicRead =
     workspaceHasTopic && hostSupportsFeature(session.serverInfo, "workspaceTopicReadState");
   const candidatesById = collectWorkspaceCandidateAgents(session, workspaceId, input.activeAgentId);
@@ -1261,6 +1480,9 @@ export function hydrateWorkspaceEntryReadSnapshot(
   const targetQueryClient = input.queryClient ?? queryClient;
   const session = sessions[serverId];
   if (!session) {
+    return { ...existing, topicReadSnapshotLoaded: true, topicTargets: [] };
+  }
+  if (hostSupportsFeature(session.serverInfo, TOPIC_READ_ENTRIES_FEATURE)) {
     return { ...existing, topicReadSnapshotLoaded: true, topicTargets: [] };
   }
   const workspaceKey = resolveWorkspaceMapKeyByIdentity({
@@ -1398,8 +1620,9 @@ function shouldSkipSidebarAgentClear(
   const workspace = workspaceKey === null ? undefined : session.workspaces.get(workspaceKey);
   return Boolean(
     workspace?.topic &&
-    isMainControlAgent(agent) &&
-    hostSupportsFeature(session.serverInfo, "workspaceTopicReadState"),
+    (hostSupportsFeature(session.serverInfo, TOPIC_READ_ENTRIES_FEATURE) ||
+      (isMainControlAgent(agent) &&
+        hostSupportsFeature(session.serverInfo, "workspaceTopicReadState"))),
   );
 }
 
@@ -1411,6 +1634,18 @@ export async function clearSidebarAttention(items: readonly SidebarAttentionItem
   await Promise.allSettled(
     [...distinct.values()].filter(canMarkSidebarAttentionRead).map(async (item) => {
       const { serverId, workspaceId, agentId, topic } = item;
+      if (topic?.entryId) {
+        await markWorkspaceTopicReadEntryOnHost({
+          queryClient,
+          serverId,
+          workspaceId,
+          mainAgentId: agentId,
+          entryId: topic.entryId,
+          topicKey: topic.topicKey,
+          epoch: topic.epoch,
+        });
+        return;
+      }
       if (topic?.markRead) {
         await markTopicReadOnHost({
           queryClient,

@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useReducer, useSyncExternalStore } from "react";
+import { useEffect, useId, useMemo, useReducer, useRef, useSyncExternalStore } from "react";
 import { create } from "zustand";
 import { useStoreWithEqualityFn } from "zustand/traditional";
 import { useRetainedPanelActive } from "@/components/retained-panel";
@@ -13,6 +13,8 @@ import { getHostRuntimeStore, type HostRuntimeSnapshot } from "@/runtime/host-ru
 import type { ActiveWorkspaceSelection } from "@/stores/last-workspace-selection";
 import { useSessionStore, type SessionState } from "@/stores/session-store";
 import { useSidebarViewStore } from "@/stores/sidebar-view-store";
+import type { WorkspaceTopicReadObservationScope } from "@/topic-read/observation";
+import { retainWorkspaceTopicReadScope } from "@/topic-read/queries";
 import { workspaceBlockerScopeKey } from "@/workspace-blockers/model";
 import {
   createWorkspaceVisibilityPolicy,
@@ -21,7 +23,9 @@ import {
 import type { SidebarWorkspaceGroup } from "./sidebar-labels";
 import {
   areSidebarAttentionItemsEqual,
+  areTopicReadObservationScopesEqual,
   hasUnreadConclusionCoordinates,
+  selectSidebarTopicReadObservationScopes,
   selectSidebarUnreadConclusions,
   type SidebarAttentionItem,
   type SidebarUnreadConclusionsOptions,
@@ -492,16 +496,24 @@ export function usePublishSidebarVisibleWorkspaces(
   );
 }
 
+const EMPTY_TOPIC_READ_SCOPES: readonly WorkspaceTopicReadObservationScope[] = [];
+
+function topicReadObservationScopeKey(scope: WorkspaceTopicReadObservationScope): string {
+  return JSON.stringify([scope.serverId, scope.workspaceId, scope.mainAgentId]);
+}
+
 export function useSidebarUnreadConclusions(
   options?: SidebarUnreadConclusionsOptions,
 ): SidebarAttentionItem[] {
+  const active = useRetainedPanelActive();
   const storeShowBackground = useSidebarViewStore((state) => state.showBackground);
   const showBackground = options?.showBackground ?? storeShowBackground;
   const visibleWorkspaceKeys = options?.visibleWorkspaceKeys;
+  const targetQueryClient = options?.queryClient ?? queryClient;
   const [revision, invalidate] = useReducer((value: number) => value + 1, 0);
   useEffect(
     () =>
-      queryClient.getQueryCache().subscribe(({ type, query }) => {
+      targetQueryClient.getQueryCache().subscribe(({ type, query }) => {
         if (
           (type === "updated" || type === "removed") &&
           (query.queryKey[0] === "workspace-topic-read" ||
@@ -511,17 +523,70 @@ export function useSidebarUnreadConclusions(
         )
           invalidate();
       }),
-    [],
+    [targetQueryClient],
   );
+
+  const selectObservationScopes = useMemo(() => {
+    if (!active) {
+      return () => EMPTY_TOPIC_READ_SCOPES;
+    }
+    const scopeOptions = { showBackground, visibleWorkspaceKeys };
+    return (state: ReturnType<typeof useSessionStore.getState>) =>
+      selectSidebarTopicReadObservationScopes(state.sessions, scopeOptions);
+  }, [active, showBackground, visibleWorkspaceKeys]);
+  const observationScopes = useStoreWithEqualityFn(
+    useSessionStore,
+    selectObservationScopes,
+    areTopicReadObservationScopesEqual,
+  );
+  const heldObservationsRef = useRef<{
+    client: typeof targetQueryClient;
+    releases: Map<string, () => void>;
+  }>({
+    client: targetQueryClient,
+    releases: new Map(),
+  });
+  useEffect(() => {
+    const held = heldObservationsRef.current;
+    if (held.client !== targetQueryClient) {
+      for (const release of held.releases.values()) release();
+      held.releases.clear();
+      held.client = targetQueryClient;
+    }
+    const desired = new Map<string, WorkspaceTopicReadObservationScope>();
+    for (const scope of observationScopes) {
+      desired.set(topicReadObservationScopeKey(scope), scope);
+    }
+    for (const [key, release] of held.releases) {
+      if (!desired.has(key)) {
+        held.releases.delete(key);
+        release();
+      }
+    }
+    for (const [key, scope] of desired) {
+      if (!held.releases.has(key)) {
+        held.releases.set(key, retainWorkspaceTopicReadScope(targetQueryClient, scope));
+      }
+    }
+  }, [observationScopes, targetQueryClient]);
+  useEffect(() => {
+    const held = heldObservationsRef.current;
+    return () => {
+      for (const release of held.releases.values()) release();
+      held.releases.clear();
+    };
+  }, []);
+
   const select = useMemo(() => {
     void revision;
     const selectOptions: SidebarUnreadConclusionsOptions = {
       showBackground,
       visibleWorkspaceKeys,
+      queryClient: targetQueryClient,
     };
     return (state: ReturnType<typeof useSessionStore.getState>) =>
       selectSidebarUnreadConclusions(state.sessions, selectOptions);
-  }, [revision, showBackground, visibleWorkspaceKeys]);
+  }, [revision, showBackground, targetQueryClient, visibleWorkspaceKeys]);
   return useStoreWithEqualityFn(useSessionStore, select, areSidebarAttentionItemsEqual);
 }
 

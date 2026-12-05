@@ -1,12 +1,17 @@
 import type { AgentReportKind } from "@getpaseo/protocol/agent-message";
-import type { TopicThreadEntry } from "@getpaseo/protocol/messages";
+import type {
+  TopicThreadEntry,
+  WorkspaceTopicReadOutput,
+  WorkspaceTopicReadSummary,
+} from "@getpaseo/protocol/messages";
 import { CHAT_COLUMN_BASE_GUTTER } from "@/chat-rail/gutters";
-import { getStreamItemMessageId, type StreamItem } from "@/types/stream";
+import { getStreamItemMessageId, type AssistantMessageItem, type StreamItem } from "@/types/stream";
 import { getAgentMessage } from "../agent-interactions";
 import { extractSubagentPreviewText, resolveSourceDisplayTitle } from "../reply-quote";
 
 export type SubagentReportSortMode = "lastActive" | "created";
 export type SubagentReportDirectoryTab = "confirmations" | "conclusions";
+export type SubagentReportEntrySource = "subagent_report" | "main_output";
 
 export const SUBAGENT_REPORT_KIND_ORDER: readonly AgentReportKind[] = [
   "confirmation",
@@ -42,6 +47,7 @@ const AGENT_MESSAGE_CALL_ID_PREFIX = "paseo-agent-message:";
 const CANONICAL_REPORT_PREFIX = "report:";
 const CANONICAL_STREAM_PREFIX = "stream:";
 const CANONICAL_THREAD_PREFIX = "thread:";
+const CANONICAL_MAIN_OUTPUT_PREFIX = "main-output:";
 const MULTI_TURN_DELTA_MS = 60_000;
 
 export interface CanonicalSubagentReportIdInput {
@@ -80,6 +86,10 @@ export interface SubagentReportAgentMeta {
 export interface SubagentReportEntry {
   /** Stable canonical ID scoped within this Main Session. */
   id: string;
+  /** Distinguishes authoritative formal Main Control outputs from raw subagent reports. */
+  entrySource?: SubagentReportEntrySource;
+  /** Authoritative `summary.entries[].entryId` for formal Main Control outputs; never set on raw subagent reports. */
+  readEntryId?: string;
   reportCorrelationId?: string;
   reportKind: AgentReportKind;
   sourceAgentId: string;
@@ -99,6 +109,8 @@ export interface SubagentReportEntry {
   reportCreatedAtMs: number;
   reportLastActiveAtMs: number;
   isMultiTurn: boolean;
+  /** True ONLY for formal Main Control outputs present in authoritative `summary.unreadEntryIds`. Raw subagent reports are never unread/green. */
+  isUnread?: boolean;
   /** True only after this exact report was genuinely read in viewport. Keeps item in directory. */
   isRead: boolean;
   /** True only after a deterministically bound & succeeded user text reply resolved this confirmation. */
@@ -113,12 +125,14 @@ export interface SubagentReportGroup {
   kind: AgentReportKind;
   items: SubagentReportEntry[];
   warningCount: number;
+  unreadCount?: number;
 }
 
 export interface SubagentReportTabSection {
   tab: SubagentReportDirectoryTab;
   items: SubagentReportEntry[];
   warningCount: number;
+  unreadCount: number;
 }
 
 export interface SubagentReportGroupPageSlice {
@@ -170,14 +184,20 @@ export interface SubagentReportLocation {
 
 export interface ProjectSubagentReportsInput {
   serverId: string;
+  mainAgentId?: string;
   items: readonly StreamItem[];
   threadEntries?: readonly TopicThreadEntry[];
+  /** Authoritative Main Control formal outputs & unread IDs from `workspace.topic_read`. */
+  topicReadSummary?: WorkspaceTopicReadSummary | null;
+  /** Current authoritative timeline epoch used to validate stable timeline anchor binding. */
+  timelineEpoch?: string | null;
   /** Per-scope single-report read records (keyed by canonical report ID). */
   readReportIds?: Readonly<Record<string, true>>;
   /** Per-scope single-report bound-reply resolution records (keyed by canonical report ID only). */
   resolvedReportIds?: Readonly<Record<string, true>>;
   readAgentMeta?: (serverId: string, agentId: string) => SubagentReportAgentMeta | undefined;
   fallbackSenderTitle?: string;
+  fallbackMainControlTitle?: string;
 }
 
 interface RawReportDraft {
@@ -244,12 +264,19 @@ export function buildCanonicalSubagentReportId(
   return undefined;
 }
 
+export function isMainOutputReportId(value: string | undefined | null): value is string {
+  if (typeof value !== "string" || !value.startsWith(CANONICAL_MAIN_OUTPUT_PREFIX)) return false;
+  const suffix = value.slice(CANONICAL_MAIN_OUTPUT_PREFIX.length);
+  return suffix.length > 0 && suffix === suffix.trim();
+}
+
 export function isCanonicalSubagentReportId(value: string | undefined | null): value is string {
   if (typeof value !== "string" || value.length === 0) return false;
   for (const prefix of [
     CANONICAL_REPORT_PREFIX,
     CANONICAL_STREAM_PREFIX,
     CANONICAL_THREAD_PREFIX,
+    CANONICAL_MAIN_OUTPUT_PREFIX,
   ]) {
     if (value.startsWith(prefix)) {
       const suffix = value.slice(prefix.length);
@@ -711,6 +738,374 @@ function hasMatchingReportState(
   return false;
 }
 
+function extractTopicKeyCoordinates(topicKey: string | undefined): {
+  taskId?: string;
+  rootMessageId?: string;
+} {
+  if (!topicKey) return {};
+  if (topicKey.startsWith("task:")) {
+    const taskId = topicKey.slice(5).trim();
+    return taskId ? { taskId } : {};
+  }
+  if (topicKey.startsWith("msg:")) {
+    const rootMessageId = topicKey.slice(4).trim();
+    return rootMessageId ? { rootMessageId } : {};
+  }
+  return {};
+}
+
+function isEpochCompatibleAssistantItem(
+  item: StreamItem,
+  epoch: string | null,
+): item is AssistantMessageItem {
+  if (item.kind !== "assistant_message" || item.turnCanceled) return false;
+  const itemEpoch = item.timelineCursor?.epoch;
+  return itemEpoch === undefined || epoch === null || itemEpoch === epoch;
+}
+
+function matchMainOutputBySeq(
+  candidates: readonly AssistantMessageItem[],
+  summaryEpoch: string | null,
+  seq: number | undefined,
+): AssistantMessageItem | undefined {
+  if (summaryEpoch === null || typeof seq !== "number") return undefined;
+  const bySeq = candidates.filter(
+    (item) => item.timelineCursor?.epoch === summaryEpoch && item.timelineCursor.seq === seq,
+  );
+  return bySeq.length === 1 ? bySeq[0] : undefined;
+}
+
+function matchMainOutputByMessageId(
+  candidates: readonly AssistantMessageItem[],
+  messageId: string | undefined,
+): AssistantMessageItem | undefined {
+  const normalized = messageId?.trim();
+  if (!normalized) return undefined;
+  const byMessage = candidates.filter(
+    (item) => item.messageId === normalized || item.id === normalized,
+  );
+  return byMessage.length === 1 ? byMessage[0] : undefined;
+}
+
+function collectEpochCompatibleAssistantCandidates(
+  items: readonly StreamItem[],
+  epoch: string | null,
+): AssistantMessageItem[] {
+  const candidates: AssistantMessageItem[] = [];
+  const seenIds = new Set<string>();
+  for (const item of items) {
+    if (seenIds.has(item.id) || !isEpochCompatibleAssistantItem(item, epoch)) {
+      continue;
+    }
+    seenIds.add(item.id);
+    candidates.push(item);
+  }
+  return candidates;
+}
+
+export type WorkspaceTopicReadOutputWithResolved = WorkspaceTopicReadOutput & {
+  resolved?: boolean;
+};
+
+function normalizeNonSyntheticThreadSourceMessageId(
+  matchedThread: TopicThreadEntry | undefined,
+): string | undefined {
+  const source = matchedThread?.sourceMessageId?.trim();
+  if (!source || source.startsWith("topic-reply:")) return undefined;
+  return source;
+}
+
+function matchMainOutputByThreadEntryId(
+  candidates: readonly AssistantMessageItem[],
+  threadEntryId: string | undefined,
+): AssistantMessageItem | undefined {
+  const normalized = threadEntryId?.trim();
+  if (!normalized) return undefined;
+  const prefixed = `${CANONICAL_THREAD_PREFIX}${normalized}`;
+  const matched = candidates.filter((item) => item.id === normalized || item.id === prefixed);
+  return matched.length === 1 ? matched[0] : undefined;
+}
+
+/**
+ * Deterministically binds a formal Main Control output from `summary.entries` to its unique
+ * `assistant_message` anchor. Across epochs only exact message and thread IDs can bind.
+ */
+export function resolveMainOutputTimelineAnchor(input: {
+  output: Pick<WorkspaceTopicReadOutput, "entryId" | "messageId" | "seq" | "threadEntryId">;
+  summaryEpoch: string | null;
+  items: readonly StreamItem[];
+  timelineEpoch?: string | null;
+  matchedThread?: TopicThreadEntry;
+}): AssistantMessageItem | undefined {
+  const { output, summaryEpoch, items, timelineEpoch, matchedThread } = input;
+  const epochMismatch =
+    summaryEpoch !== null &&
+    timelineEpoch !== undefined &&
+    timelineEpoch !== null &&
+    summaryEpoch !== timelineEpoch;
+  const candidates = collectEpochCompatibleAssistantCandidates(
+    items,
+    timelineEpoch ?? summaryEpoch,
+  );
+  if (candidates.length === 0) return undefined;
+
+  const effectiveMessageId =
+    output.messageId ?? normalizeNonSyntheticThreadSourceMessageId(matchedThread);
+  return (
+    (epochMismatch ? undefined : matchMainOutputBySeq(candidates, summaryEpoch, output.seq)) ??
+    matchMainOutputByThreadEntryId(candidates, output.threadEntryId) ??
+    matchMainOutputByMessageId(candidates, effectiveMessageId)
+  );
+}
+
+export function mergeThreadOnlyMainOutputs(input: {
+  tail: StreamItem[];
+  head: readonly StreamItem[];
+  threadEntries: readonly TopicThreadEntry[];
+  summary: WorkspaceTopicReadSummary;
+  timelineEpoch: string | null;
+}): StreamItem[] {
+  const { tail, head, threadEntries, summary, timelineEpoch } = input;
+  const loaded = [...tail, ...head];
+  const threadById = new Map(threadEntries.map((entry) => [entry.entryId, entry]));
+  const rows: AssistantMessageItem[] = [];
+  for (const output of summary.entries) {
+    if (!output.threadEntryId || output.seq !== undefined) continue;
+    const entry = threadById.get(output.threadEntryId);
+    if (!entry || entry.role !== "agent_reply" || entry.status !== "completed") continue;
+    if (
+      resolveMainOutputTimelineAnchor({
+        output,
+        summaryEpoch: summary.epoch,
+        items: loaded,
+        timelineEpoch,
+        matchedThread: entry,
+      })
+    )
+      continue;
+    rows.push({
+      kind: "assistant_message",
+      id: `${CANONICAL_THREAD_PREFIX}${entry.entryId}`,
+      text: entry.text,
+      timestamp: new Date(output.timestampMs),
+      topicKey: entry.topicKey,
+      taskId: entry.taskId,
+      rootMessageId: entry.rootMessageId,
+    });
+  }
+  if (rows.length === 0) return tail;
+  rows.sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
+  const merged: StreamItem[] = [];
+  let next = 0;
+  for (const item of tail) {
+    while (next < rows.length && rows[next].timestamp <= item.timestamp) {
+      merged.push(rows[next++]);
+    }
+    merged.push(item);
+  }
+  return merged.concat(rows.slice(next));
+}
+
+function resolveMainOutputTimestampMs(
+  output: WorkspaceTopicReadOutput,
+  matchedItem: AssistantMessageItem | undefined,
+  matchedThread: TopicThreadEntry | undefined,
+): number {
+  if (Number.isFinite(output.timestampMs) && output.timestampMs > 0) return output.timestampMs;
+  return (
+    matchedItem?.timestamp.getTime() ??
+    parseIsoMs(matchedThread?.updatedAt) ??
+    parseIsoMs(matchedThread?.createdAt) ??
+    0
+  );
+}
+
+function compactDefinedFields<T extends Record<string, unknown>>(fields: T): Partial<T> {
+  const result: Partial<T> = {};
+  for (const [key, value] of Object.entries(fields)) {
+    if (value !== undefined && value !== "") {
+      (result as Record<string, unknown>)[key] = value;
+    }
+  }
+  return result;
+}
+
+function resolveMainOutputOptionalFields(input: {
+  output: WorkspaceTopicReadOutput;
+  matchedItem: AssistantMessageItem | undefined;
+  matchedThread: TopicThreadEntry | undefined;
+  topicKey: string | undefined;
+}): Partial<SubagentReportEntry> {
+  const { output, matchedItem, matchedThread, topicKey } = input;
+  const topicCoords = extractTopicKeyCoordinates(topicKey);
+  const taskId = matchedItem?.taskId ?? matchedThread?.taskId ?? topicCoords.taskId;
+  const rootMessageId =
+    matchedItem?.rootMessageId ?? matchedThread?.rootMessageId ?? topicCoords.rootMessageId;
+  const streamMessageId = matchedItem
+    ? getStreamItemMessageId(matchedItem)
+    : (output.messageId ?? normalizeNonSyntheticThreadSourceMessageId(matchedThread));
+
+  return compactDefinedFields({
+    streamItemId: matchedItem?.id,
+    streamMessageId,
+    threadEntryId: output.threadEntryId,
+    threadEntrySeq: matchedThread?.seq,
+    topicKey,
+    taskId,
+    rootMessageId,
+  });
+}
+
+function resolveMainOutputCursor(
+  output: WorkspaceTopicReadOutput,
+  summaryEpoch: string | null,
+  matchedItem: AssistantMessageItem | undefined,
+): { epoch: string | null; seq: number | null } {
+  if (typeof output.seq === "number") {
+    return { epoch: summaryEpoch, seq: output.seq };
+  }
+  return {
+    epoch: matchedItem?.timelineCursor?.epoch ?? null,
+    seq: matchedItem?.timelineCursor?.seq ?? null,
+  };
+}
+
+/**
+ * Authoritative resolution check for server-backed `main_output` confirmations:
+ * only the host's persisted `output.resolved === true` removes a `main_output` confirmation
+ * from Pending, eliminating local client-only bypasses and multi-window divergence.
+ */
+function isMainOutputResolved(output: WorkspaceTopicReadOutputWithResolved): boolean {
+  return output.kind === "confirmation" && output.resolved === true;
+}
+
+function buildMainOutputReportEntry(input: {
+  output: WorkspaceTopicReadOutputWithResolved;
+  serverId: string;
+  mainAgentId: string;
+  mainTitle: string;
+  summaryEpoch: string | null;
+  items: readonly StreamItem[];
+  timelineEpoch: string | null | undefined;
+  threadById: ReadonlyMap<string, TopicThreadEntry>;
+  unreadSet: ReadonlySet<string>;
+  orderIndex: number;
+}): SubagentReportEntry {
+  const {
+    output,
+    serverId,
+    mainAgentId,
+    mainTitle,
+    summaryEpoch,
+    items,
+    timelineEpoch,
+    threadById,
+    unreadSet,
+    orderIndex,
+  } = input;
+
+  const matchedThread = output.threadEntryId ? threadById.get(output.threadEntryId) : undefined;
+  const matchedItem = resolveMainOutputTimelineAnchor({
+    output,
+    summaryEpoch,
+    items,
+    timelineEpoch,
+    matchedThread,
+  });
+  const topicKey = output.topicKey ?? matchedItem?.topicKey ?? matchedThread?.topicKey;
+  const isUnread = unreadSet.has(output.entryId);
+  const isResolved = isMainOutputResolved(output);
+  const timestampMs = resolveMainOutputTimestampMs(output, matchedItem, matchedThread);
+  const cursor = resolveMainOutputCursor(output, summaryEpoch, matchedItem);
+  const displayText = matchedItem?.text ?? matchedThread?.text ?? output.preview;
+  const optionalFields = resolveMainOutputOptionalFields({
+    output,
+    matchedItem,
+    matchedThread,
+    topicKey,
+  });
+
+  return {
+    id: output.entryId,
+    entrySource: "main_output",
+    readEntryId: output.entryId,
+    reportKind: output.kind,
+    sourceAgentId: mainAgentId,
+    sourceServerId: serverId,
+    sourceAgentTitle: mainTitle,
+    title: resolveReportDisplayTitle(displayText, mainTitle),
+    epoch: cursor.epoch,
+    seq: cursor.seq,
+    reportCreatedAtMs: timestampMs,
+    reportLastActiveAtMs: timestampMs,
+    isMultiTurn: false,
+    isUnread,
+    isRead: !isUnread,
+    isResolved,
+    hasWarning: output.kind === "confirmation" && isUnread && !isResolved,
+    orderIndex,
+    ...optionalFields,
+  };
+}
+
+function projectMainOutputEntries(input: {
+  serverId: string;
+  mainAgentId?: string;
+  items: readonly StreamItem[];
+  threadEntries: readonly TopicThreadEntry[];
+  topicReadSummary: WorkspaceTopicReadSummary;
+  timelineEpoch?: string | null;
+  readAgentMeta?: (serverId: string, agentId: string) => SubagentReportAgentMeta | undefined;
+  fallbackMainControlTitle: string;
+  startOrderIndex: number;
+}): SubagentReportEntry[] {
+  const {
+    serverId,
+    mainAgentId = "",
+    items,
+    threadEntries,
+    topicReadSummary,
+    timelineEpoch,
+    readAgentMeta,
+    fallbackMainControlTitle,
+    startOrderIndex,
+  } = input;
+
+  if (topicReadSummary.entries.length === 0) return [];
+
+  const unreadSet = new Set(topicReadSummary.unreadEntryIds);
+  const threadById = new Map<string, TopicThreadEntry>(
+    threadEntries.map((entry) => [entry.entryId, entry]),
+  );
+  const mainMeta = mainAgentId ? readAgentMeta?.(serverId, mainAgentId) : undefined;
+  const mainTitle = mainMeta?.title?.trim() || fallbackMainControlTitle;
+
+  const projected: SubagentReportEntry[] = [];
+  const seenEntryIds = new Set<string>();
+  let orderIndex = startOrderIndex;
+
+  for (const output of topicReadSummary.entries) {
+    if (!output.entryId || seenEntryIds.has(output.entryId)) continue;
+    seenEntryIds.add(output.entryId);
+    projected.push(
+      buildMainOutputReportEntry({
+        output: output as WorkspaceTopicReadOutputWithResolved,
+        serverId,
+        mainAgentId,
+        mainTitle,
+        summaryEpoch: topicReadSummary.epoch,
+        items,
+        timelineEpoch,
+        threadById,
+        unreadSet,
+        orderIndex: orderIndex++,
+      }),
+    );
+  }
+
+  return projected;
+}
+
 function finalizeReportDraft(input: {
   draft: RawReportDraft;
   reportCountByAgent: ReadonlyMap<string, number>;
@@ -752,6 +1147,7 @@ function finalizeReportDraft(input: {
 
   const entry: SubagentReportEntry = {
     id: draft.id,
+    entrySource: "subagent_report",
     reportKind: draft.reportKind,
     sourceAgentId: draft.sourceAgentId,
     sourceServerId: draft.sourceServerId,
@@ -762,6 +1158,8 @@ function finalizeReportDraft(input: {
     reportCreatedAtMs,
     reportLastActiveAtMs,
     isMultiTurn,
+    // Raw subagent reports never show the authoritative Main Control green unread dot.
+    isUnread: false,
     isRead,
     isResolved,
     hasWarning: draft.reportKind === "confirmation" && !isRead && !isResolved,
@@ -774,12 +1172,16 @@ function finalizeReportDraft(input: {
 export function projectSubagentReports(input: ProjectSubagentReportsInput): SubagentReportEntry[] {
   const {
     serverId,
+    mainAgentId,
     items,
     threadEntries = [],
+    topicReadSummary,
+    timelineEpoch,
     readReportIds,
     resolvedReportIds,
     readAgentMeta,
     fallbackSenderTitle = "Subagent",
+    fallbackMainControlTitle = "Main Control",
   } = input;
 
   const drafts = buildReportDrafts(serverId, items, threadEntries);
@@ -790,7 +1192,7 @@ export function projectSubagentReports(input: ProjectSubagentReportsInput): Suba
     reportCountByAgent.set(key, (reportCountByAgent.get(key) ?? 0) + 1);
   }
 
-  return drafts.map((draft) =>
+  const subagentEntries = drafts.map((draft) =>
     finalizeReportDraft({
       draft,
       reportCountByAgent,
@@ -800,6 +1202,24 @@ export function projectSubagentReports(input: ProjectSubagentReportsInput): Suba
       fallbackSenderTitle,
     }),
   );
+
+  if (!topicReadSummary || topicReadSummary.entries.length === 0) {
+    return subagentEntries;
+  }
+
+  const mainOutputEntries = projectMainOutputEntries({
+    serverId,
+    mainAgentId,
+    items,
+    threadEntries,
+    topicReadSummary,
+    timelineEpoch,
+    readAgentMeta,
+    fallbackMainControlTitle,
+    startOrderIndex: subagentEntries.length,
+  });
+
+  return [...subagentEntries, ...mainOutputEntries];
 }
 
 export function compareSubagentReports(
@@ -857,7 +1277,8 @@ export function buildSortedReportGroups(
     items.sort((left, right) => compareSubagentReports(left, right, sortBy));
     const warningCount =
       kind === "confirmation" ? items.filter((item) => item.hasWarning).length : 0;
-    groups.push({ kind, items, warningCount });
+    const unreadCount = items.filter((item) => item.isUnread === true).length;
+    groups.push({ kind, items, warningCount, unreadCount });
   }
   return groups;
 }
@@ -892,11 +1313,13 @@ export function buildDirectoryTabsFromGroups(
       tab: "confirmations",
       items: confirmations,
       warningCount: confirmations.filter((item) => item.hasWarning).length,
+      unreadCount: confirmations.filter((item) => item.isUnread === true).length,
     },
     conclusions: {
       tab: "conclusions",
       items: conclusions,
       warningCount: 0,
+      unreadCount: conclusions.filter((item) => item.isUnread === true).length,
     },
   };
 }
@@ -1264,6 +1687,178 @@ export function resolveVisibleReportIds(input: {
     matchedIds.push(matched.id);
   }
   return matchedIds;
+}
+
+/**
+ * Maps currently visible displayed timeline rows to authoritative unread formal Main Control
+ * outputs (`summary.entries` ∩ `summary.unreadEntryIds`) bound to a stable anchor in the
+ * displayed timeline. Across epochs, only exact message or thread identity can bind.
+ */
+export function resolveVisibleUnreadMainOutputEntries(input: {
+  visibleRowIds: readonly string[];
+  displayedRows: readonly StreamItem[];
+  topicReadSummary: WorkspaceTopicReadSummary | null | undefined;
+  timelineEpoch: string | null;
+  threadEntries?: readonly TopicThreadEntry[];
+}): WorkspaceTopicReadOutput[] {
+  const { visibleRowIds, displayedRows, topicReadSummary, timelineEpoch, threadEntries } = input;
+  if (
+    visibleRowIds.length === 0 ||
+    displayedRows.length === 0 ||
+    !topicReadSummary ||
+    topicReadSummary.unreadEntryIds.length === 0
+  ) {
+    return [];
+  }
+
+  const visibleIdSet = new Set(visibleRowIds);
+  const unreadIdSet = new Set(topicReadSummary.unreadEntryIds);
+  const threadById =
+    threadEntries && threadEntries.length > 0
+      ? new Map(threadEntries.map((entry) => [entry.entryId, entry]))
+      : null;
+  const matched: WorkspaceTopicReadOutput[] = [];
+  const seen = new Set<string>();
+  for (const output of topicReadSummary.entries) {
+    if (!unreadIdSet.has(output.entryId) || seen.has(output.entryId)) continue;
+    const matchedThread =
+      output.threadEntryId && threadById ? threadById.get(output.threadEntryId) : undefined;
+    const anchor = resolveMainOutputTimelineAnchor({
+      output,
+      summaryEpoch: topicReadSummary.epoch,
+      items: displayedRows,
+      timelineEpoch,
+      matchedThread,
+    });
+    if (!anchor || !visibleIdSet.has(anchor.id)) continue;
+    seen.add(output.entryId);
+    matched.push(output);
+  }
+  return matched;
+}
+
+export type MainOutputJumpPlan =
+  | { status: "reject" }
+  | { status: "update_host" }
+  | {
+      status: "run";
+      needsRemoteLocate: boolean;
+      resolvedLocalItemId: string | null;
+      directAnchor: { epoch: string; anchor: { kind: "assistant_reply"; seq: number } } | null;
+      locateMessageId: string | null;
+      markReadOnLand: true;
+    };
+
+function findExactLoadedMainOutputItem(input: {
+  report: Pick<
+    SubagentReportEntry,
+    "id" | "streamItemId" | "streamMessageId" | "threadEntryId" | "epoch" | "seq"
+  >;
+  items: readonly StreamItem[];
+  timelineEpoch: string | null;
+}): AssistantMessageItem | undefined {
+  const { report, items, timelineEpoch } = input;
+  const epochMismatch =
+    report.epoch !== null && timelineEpoch !== null && report.epoch !== timelineEpoch;
+  if (!epochMismatch && report.streamItemId) {
+    const matchedById: AssistantMessageItem[] = [];
+    const seen = new Set<string>();
+    for (const item of items) {
+      if (
+        seen.has(item.id) ||
+        item.id !== report.streamItemId ||
+        !isEpochCompatibleAssistantItem(item, timelineEpoch ?? report.epoch)
+      ) {
+        continue;
+      }
+      seen.add(item.id);
+      matchedById.push(item);
+    }
+    if (matchedById.length === 1) return matchedById[0];
+  }
+
+  return resolveMainOutputTimelineAnchor({
+    output: {
+      entryId: report.id,
+      messageId: report.streamMessageId,
+      seq: report.seq ?? undefined,
+      threadEntryId: report.threadEntryId,
+    },
+    summaryEpoch: report.epoch,
+    items,
+    timelineEpoch,
+  });
+}
+
+/**
+ * Plans directory click navigation for a server-backed `main_output` entry.
+ * Only lands and marks read on an exact formal reply (loaded `assistant_message` or rendered
+ * `thread:<threadEntryId>` reply, or server-fetched `(epoch, seq)` / `messageId` `assistant_reply`).
+ * Topic-root-only (`rootMessageId`/`topicKey`) and anchorless entries fail closed (`reject`)
+ * without ever falling back to a `user_message` prompt or silently marking read.
+ */
+export function planMainOutputReportJump(input: {
+  report: Pick<
+    SubagentReportEntry,
+    "id" | "streamItemId" | "streamMessageId" | "threadEntryId" | "epoch" | "seq"
+  >;
+  items: readonly StreamItem[];
+  timelineEpoch: string | null;
+  supportsTimelineLocate: boolean;
+  isFetchingThreadEntries?: boolean;
+}): MainOutputJumpPlan {
+  const { report, items, timelineEpoch, supportsTimelineLocate } = input;
+  const loadedMain = findExactLoadedMainOutputItem({ report, items, timelineEpoch });
+  if (loadedMain) {
+    return {
+      status: "run",
+      needsRemoteLocate: false,
+      resolvedLocalItemId: loadedMain.id,
+      directAnchor: null,
+      locateMessageId: null,
+      markReadOnLand: true,
+    };
+  }
+  if (report.threadEntryId && report.seq === null && input.isFetchingThreadEntries) {
+    return {
+      status: "run",
+      needsRemoteLocate: false,
+      resolvedLocalItemId: `${CANONICAL_THREAD_PREFIX}${report.threadEntryId}`,
+      directAnchor: null,
+      locateMessageId: null,
+      markReadOnLand: true,
+    };
+  }
+  if (
+    report.epoch !== null &&
+    report.seq !== null &&
+    (timelineEpoch === null || report.epoch === timelineEpoch)
+  ) {
+    return {
+      status: "run",
+      needsRemoteLocate: true,
+      resolvedLocalItemId: null,
+      directAnchor: {
+        epoch: report.epoch,
+        anchor: { kind: "assistant_reply", seq: report.seq },
+      },
+      locateMessageId: null,
+      markReadOnLand: true,
+    };
+  }
+  const messageId = report.streamMessageId?.trim() || undefined;
+  if (messageId) {
+    if (!supportsTimelineLocate) return { status: "update_host" };
+    return {
+      status: "run",
+      needsRemoteLocate: true,
+      resolvedLocalItemId: null,
+      directAnchor: null,
+      locateMessageId: messageId,
+      markReadOnLand: true,
+    };
+  }
+  return { status: "reject" };
 }
 
 export type UnloadedTimelineSubagentReportJumpAction =

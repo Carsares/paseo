@@ -86,7 +86,7 @@ interface FakeAgentSessionOptions {
     options?: AgentRunOptions,
   ) => void;
   assistantText?: (prompt: string) => string;
-  beforeTurnComplete?: (prompt: AgentPromptInput) => Promise<void>;
+  beforeTurnComplete?: (prompt: AgentPromptInput) => Promise<void | "failed">;
   steerActiveTurn?: AgentSession["steerActiveTurn"];
   onInterrupt?: () => void;
   beforeSetMode?: (modeId: string) => Promise<void>;
@@ -103,7 +103,7 @@ export interface TestAgentClientOptions {
     options?: AgentRunOptions,
   ) => void;
   assistantText?: (prompt: string) => string;
-  beforeTurnComplete?: (prompt: AgentPromptInput) => Promise<void>;
+  beforeTurnComplete?: (prompt: AgentPromptInput) => Promise<void | "failed">;
   steerActiveTurn?: AgentSession["steerActiveTurn"];
   onInterrupt?: () => void;
   beforeSetMode?: (modeId: string) => Promise<void>;
@@ -388,7 +388,7 @@ class FakeAgentSession implements AgentSession {
   private readonly closeSession: (() => Promise<void>) | undefined;
   private readonly assistantText: NonNullable<FakeAgentSessionOptions["assistantText"]>;
   private readonly onStartTurn: TestAgentClientOptions["onStartTurn"];
-  private readonly beforeTurnComplete: ((prompt: AgentPromptInput) => Promise<void>) | undefined;
+  private readonly beforeTurnComplete: TestAgentClientOptions["beforeTurnComplete"];
   private readonly historyEvents: readonly AgentStreamEvent[] | undefined;
 
   constructor(options: FakeAgentSessionOptions) {
@@ -906,14 +906,21 @@ class FakeAgentSession implements AgentSession {
         this.notifySubscribers(assistantChunkB);
       }
 
-      await this.beforeTurnComplete?.(prompt);
-      const completed: AgentStreamEvent = {
-        type: "turn_completed",
-        provider: this.providerName,
-        usage: { inputTokens: 1, outputTokens: 1 },
-      };
-      await this.appendHistoryEvent(completed);
-      this.notifySubscribers(completed);
+      const result = await this.beforeTurnComplete?.(prompt);
+      const terminal: AgentStreamEvent =
+        result === "failed"
+          ? {
+              type: "turn_failed",
+              provider: this.providerName,
+              error: "Requested fake provider failure",
+            }
+          : {
+              type: "turn_completed",
+              provider: this.providerName,
+              usage: { inputTokens: 1, outputTokens: 1 },
+            };
+      await this.appendHistoryEvent(terminal);
+      this.notifySubscribers(terminal);
     } finally {
       this.activeForegroundTurnId = null;
     }
