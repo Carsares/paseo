@@ -652,6 +652,7 @@ export interface SwitchAgentProviderResult {
 }
 
 export interface CreateWorkspaceRequestOptions {
+  purpose?: WorkspaceCreateRequest["purpose"];
   source: WorkspaceCreateRequest["source"];
   title?: string;
   topic?: WorkspaceCreateRequest["topic"];
@@ -7714,6 +7715,9 @@ export class DaemonClient {
   }
 
   private assertWorkspaceCreationFeatures(input: CreateWorkspaceRequestOptions): void {
+    if (input.purpose && !this.lastServerInfoMessage?.features?.projectMainControl) {
+      throw new Error("Update the host to create Project Main Control.");
+    }
     if (input.topic !== undefined) {
       this.requireWorkbenchFeature("topicWorkbenchV1");
       if (!input.title?.trim()) throw new Error("A topic requires a workspace title.");

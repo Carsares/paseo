@@ -30,6 +30,7 @@ import { getParentAddressFromLabels } from "@getpaseo/protocol/agent-labels";
 import { getCachedHostMachineKind, primeHostMachineKind } from "./host-machine-kind.js";
 import { getHostName } from "./host-name.js";
 import path from "node:path";
+import { readFile } from "node:fs/promises";
 import { createMcpHandler, ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import type { Logger } from "pino";
@@ -198,6 +199,7 @@ import { WorkspaceReconciliationService } from "./workspace-reconciliation-servi
 import {
   FileBackedProjectRegistry,
   FileBackedWorkspaceRegistry,
+  resolveProjectDisplayName,
   type WorkspaceArchiveContext,
 } from "./workspace-registry.js";
 import { CheckoutDiffManager } from "./checkout-diff-manager.js";
@@ -1129,6 +1131,21 @@ export async function createPaseoDaemon(
       daemonConfigStore.get().agentProfiles?.find((profile) => profile.id === id),
     appendSystemPrompt: config.appendSystemPrompt,
     mainControlAppendSystemPrompt: daemonConfigStore.get().mainControlAppendSystemPrompt,
+    readProjectMainPromptContext: async (projectId) => {
+      const [project, userExtraPrompt] = await Promise.all([
+        projectRegistry.get(projectId),
+        readFile(path.join(config.paseoHome, "project-main-prompt.md"), "utf8").catch(
+          (error: NodeJS.ErrnoException) => {
+            if (error.code !== "ENOENT") throw error;
+            return undefined;
+          },
+        ),
+      ]);
+      return {
+        projectName: project ? resolveProjectDisplayName(project) : undefined,
+        userExtraPrompt,
+      };
+    },
     onWorkspaceStateMayHaveChanged: ({ cwd }) => {
       workspaceGitService.onWorkspaceStateMayHaveChanged(cwd);
     },

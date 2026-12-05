@@ -38,6 +38,34 @@ import {
 import { WORKSPACE_TASK_LEDGER_HEADER, workspaceTaskLedgerEnd } from "./task-ledger/index.js";
 
 export const MAX_SUBAGENT_DEPTH = 2;
+export const PROJECT_MAIN_ROLE_LABEL = "paseo.project-main-role";
+export const isProjectMain = (labels?: Record<string, string>) =>
+  labels?.[PROJECT_MAIN_ROLE_LABEL] === "main";
+export const isProjectMainChild = (labels?: Record<string, string>) =>
+  labels?.[PROJECT_MAIN_ROLE_LABEL] === "child";
+export const isProjectMainReadOnly = (labels?: Record<string, string>) =>
+  isProjectMain(labels) || isProjectMainChild(labels);
+
+export function resolveProjectMainDispatchTarget(
+  caller: { id: string; workspaceId?: string | null },
+  target: { labels?: Record<string, string> },
+  workspace: { workspaceId: string; purpose?: "project-main" },
+  serverId: string,
+): "child" | "workspace-main" | null {
+  const parent = getParentAddressFromLabels(target.labels, serverId);
+  if (
+    workspace.workspaceId === caller.workspaceId &&
+    isProjectMainChild(target.labels) &&
+    parent?.agentId === caller.id &&
+    parent.serverId === serverId
+  ) {
+    return "child";
+  }
+  return !workspace.purpose && !parent && isMainControlAgentLabels(target.labels)
+    ? "workspace-main"
+    : null;
+}
+
 export const MAIN_CONTROL_WRITE_DENIAL = "Main Control agents are read-only.";
 export const MAIN_CONTROL_PROMPT_HEADER = "[Workspace Main Control Instructions]";
 export const WORKSPACE_ROLE_UPDATED_HEADER = "[Workspace Role Updated]";
@@ -92,6 +120,8 @@ export function assertTopicMainArchiveAllowed(
   agent: TopicWorkspaceAgent | null | undefined,
   workspace: TopicWorkspaceSnapshot | null | undefined,
 ): void {
+  if (isProjectMain(agent?.labels))
+    throw new Error("Archive the workspace to archive Project Main Control.");
   if (isTopicWorkspaceMain(agent, workspace)) throw new TopicMainArchiveError();
 }
 
@@ -169,6 +199,7 @@ export const RESERVED_HIERARCHY_LABELS = [
   PARENT_SERVER_ID_LABEL,
   PARENT_REPORTING_LABEL,
   WORKSPACE_ROLE_LABEL,
+  PROJECT_MAIN_ROLE_LABEL,
   MAIN_PRIOR_MODE_ID_LABEL,
   REMOTE_HIERARCHY_DEPTH_LABEL,
   SIDE_CHAT_LABEL,
@@ -286,6 +317,8 @@ export function computeMaxSubtreeDepth(
 
 export function validateCanSpawnChild(parentAgent: HierarchyAgent, readAgent: ReadAgent): void {
   if (parentAgent.archivedAt) throw new Error("Archived agents cannot spawn subagents.");
+  if (isProjectMainChild(parentAgent.labels))
+    throw new Error("Project Main Control children cannot create subagents.");
   if (isSideChatAgentLabels(parentAgent.labels)) {
     throw new Error("Side chats cannot spawn subagents.");
   }
@@ -310,6 +343,9 @@ export function validateSetAgentParent({
   serverId?: string;
 }): void {
   if (agent.id === parentAgent.id) throw new Error("An agent cannot be its own parent.");
+  if (isProjectMainReadOnly(agent.labels) || isProjectMainReadOnly(parentAgent.labels)) {
+    throw new Error("Project Main Control relationships are fixed at creation.");
+  }
   if (agent.archivedAt || parentAgent.archivedAt) {
     throw new Error("Cannot reparent an archived agent or attach to an archived parent.");
   }
@@ -467,11 +503,29 @@ const LEVEL_TWO_DISABLED_TOOLS = [
   "reset_agent_session",
 ];
 
+const PROJECT_MAIN_READ_TOOLS = [
+  "list_workspaces",
+  "get_workspace_situation",
+  "summarize_workspace_agents",
+  "list_workspace_tasks",
+  "list_agents",
+  "get_agent_status",
+];
+
 export function applyHierarchyPaseoToolPolicy(
   policy: ProviderPaseoToolsPolicy | undefined,
   labels: HierarchyAgent["labels"],
   depth: number,
 ): PaseoToolPolicy | undefined {
+  if (isProjectMain(labels)) {
+    return {
+      ...policy,
+      allowedTools: [...PROJECT_MAIN_READ_TOOLS, "create_agent", "send_agent_prompt"],
+    };
+  }
+  if (isProjectMainChild(labels)) {
+    return { ...policy, allowedTools: [...PROJECT_MAIN_READ_TOOLS, "report_to_parent"] };
+  }
   const mainControl = isMainControlAgentLabels(labels);
   const levelTwo = depth >= MAX_SUBAGENT_DEPTH;
   if (!mainControl && depth === 1) return { ...policy, allowedTools: LEVEL_ONE_TOOLS };

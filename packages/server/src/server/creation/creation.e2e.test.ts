@@ -8,6 +8,8 @@ import {
   WORKSPACE_MAIN_ROLE,
 } from "@getpaseo/protocol/agent-labels";
 import { WebSocket } from "ws";
+import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { SessionInboundMessageSchema, WSOutboundMessageSchema } from "@getpaseo/protocol/messages";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
@@ -141,6 +143,168 @@ test("creates a silent Main Session and scopes summary and history to the new wo
     await client.close();
     await daemon.close();
     await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  }
+}, 60_000);
+
+test("creates one active Project Main Control and releases its slot on archive", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "project-main-creation-"));
+  const turns: { prompt: unknown; modeId?: string }[] = [];
+  const daemon = await createCreationDaemon({
+    agentProfiles: [
+      { id: "claude-review", name: "Claude review", provider: "claude", defaultResident: true },
+    ],
+    agentClients: createTestAgentClients({
+      onStartTurn: (prompt, { modeId, internal }) => {
+        if (!internal) turns.push({ prompt, modeId });
+      },
+    }),
+  });
+  const client = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.17.4",
+    clientId: "project-main-creation",
+  });
+  const mcp = new McpClient({ name: "project-main-creation", version: "1.0.0" });
+  try {
+    await client.connect();
+    const { workspace: ordinaryWorkspace, mainAgent: ordinaryMain } = await client.createWorkspace({
+      source: { kind: "directory", path: directory },
+      mainAgent: { config: { provider: "claude", cwd: directory, modeId: "default" } },
+    });
+    expect(ordinaryWorkspace).toBeTruthy();
+    const request = {
+      purpose: "project-main",
+      source: { kind: "directory", path: directory, projectId: ordinaryWorkspace!.projectId },
+      mainAgent: { config: { provider: "codex", cwd: directory } },
+    } as const;
+    const outcomes = await Promise.all([
+      client.createWorkspace(request),
+      client.createWorkspace(request),
+    ]);
+    const successful = outcomes.filter(({ error }) => !error);
+    expect(successful).toHaveLength(1);
+    expect(outcomes.find(({ error }) => error)?.error).toMatch(
+      /already has an active Project Main Control/,
+    );
+    const [{ workspace, mainAgent }] = successful;
+    expect(workspace).toMatchObject({
+      purpose: "project-main",
+      workspaceKind: "directory",
+      scripts: [],
+    });
+    expect(mainAgent?.labels).toMatchObject({
+      [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE,
+      "paseo.project-main-role": "main",
+    });
+    expect((await client.openProject(directory)).workspace?.id).toBe(ordinaryWorkspace!.id);
+    await writeFile(join(daemon.paseoHome, "project-main-prompt.md"), "Project-specific policy");
+    await client.sendAgentMessage(mainAgent!.id, "Summarize project status");
+    await expect
+      .poll(() => turns[0])
+      .toMatchObject({
+        modeId: "read-only",
+        prompt: expect.stringContaining("Project-specific policy"),
+      });
+
+    const token = daemon.daemon.agentManager.getMcpAuthToken(mainAgent!.id);
+    if (!token) throw new Error("Missing project main MCP token");
+    await mcp.connect(
+      new StreamableHTTPClientTransport(
+        new URL(`http://127.0.0.1:${daemon.port}/mcp/agents?callerAgentId=${mainAgent!.id}`),
+        { requestInit: { headers: { Authorization: `Bearer ${token}` } } },
+      ),
+    );
+    for (const selection of [
+      {},
+      { provider: "claude/claude-test-model" },
+      { profileId: "claude-review" },
+      { provider: "codex/codex-test-model", settings: { modeId: "full-access" } },
+    ]) {
+      const result = await mcp.callTool({
+        name: "create_agent",
+        arguments: {
+          ...selection,
+          title: "Read workspace status",
+          initialPrompt: "Inspect the workspace",
+          parentReporting: "explicit",
+        },
+      });
+      expect(result).toMatchObject({
+        structuredContent: {
+          type: "codex",
+          currentModeId: "read-only",
+          workspaceId: workspace!.id,
+        },
+      });
+    }
+    const children = (await daemon.daemon.agentStorage.listByWorkspaces([workspace!.id])).filter(
+      (record) => record.id !== mainAgent!.id,
+    );
+    expect(children).toHaveLength(4);
+    for (const child of children) {
+      expect(child).toMatchObject({
+        provider: "codex",
+        labels: {
+          [PARENT_AGENT_ID_LABEL]: mainAgent!.id,
+          "paseo.project-main-role": "child",
+        },
+        config: { providerOptions: { sandbox_mode: "read-only", approval_policy: "never" } },
+      });
+    }
+
+    await expect(
+      mcp.callTool({
+        name: "send_agent_prompt",
+        arguments: { agentId: ordinaryMain!.id, prompt: "Inspect ordinary workspace" },
+      }),
+    ).resolves.toMatchObject({ structuredContent: { success: true, deliveryStatus: "queued" } });
+    await expect
+      .poll(
+        () =>
+          turns.find(({ prompt }) => JSON.stringify(prompt).includes("Inspect ordinary workspace")),
+        { timeout: 5_000 },
+      )
+      .toMatchObject({ modeId: "default" });
+    await expect
+      .poll(() => daemon.daemon.agentManager.getAgent(ordinaryMain!.id))
+      .toMatchObject({ provider: "claude", lifecycle: "idle" });
+    const manager = daemon.daemon.agentManager;
+    const staleDispatch = deferred<unknown>();
+    const validate = manager.assertProjectMainDispatch.bind(manager);
+    const validation = vi
+      .spyOn(manager, "assertProjectMainDispatch")
+      .mockImplementation(async (...args) => {
+        try {
+          await validate(...args);
+        } catch (error) {
+          staleDispatch.resolve(error);
+          throw error;
+        }
+      });
+    await expect(
+      mcp.callTool({
+        name: "send_agent_prompt",
+        arguments: { agentId: ordinaryMain!.id, prompt: "Queued before removing workspace role" },
+      }),
+    ).resolves.toMatchObject({ structuredContent: { success: true, deliveryStatus: "queued" } });
+    await manager.setAgentMainControl(ordinaryMain!.id, false);
+    await expect(staleDispatch.promise).resolves.toMatchObject({
+      message: "Project Main Control dispatch is no longer available.",
+    });
+    validation.mockRestore();
+
+    expect((await client.archiveWorkspace(workspace!.id)).error).toBeNull();
+    const replacement = await client.createWorkspace(request);
+    expect(replacement.error).toBeNull();
+    expect(replacement.workspace?.id).not.toBe(workspace!.id);
+    await expect(client.restoreWorkspace(workspace!.id)).rejects.toThrow(
+      /already has an active Project Main Control/,
+    );
+  } finally {
+    await mcp.close();
+    await client.close();
+    await daemon.close();
+    await rm(directory, { recursive: true, force: true });
   }
 }, 60_000);
 

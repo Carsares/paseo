@@ -28,6 +28,7 @@ const QueuedMessageSchema = z.object({
     title: z.string().optional(),
   }),
   directParent: AddressSchema.optional(),
+  projectMainDispatchWorkspaceId: z.string().min(1).optional(),
   notifyOnFinish: z.boolean().optional(),
   notifyLocalCaller: z.boolean().optional(),
   sessionMode: z.string().optional(),

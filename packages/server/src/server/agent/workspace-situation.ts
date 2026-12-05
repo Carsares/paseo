@@ -22,6 +22,7 @@ import {
 import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
 
 export interface WorkspaceSituationOptions {
+  includeArchived?: boolean;
   includeCompletedTasks: boolean;
   completedLimit: number;
 }
@@ -44,7 +45,7 @@ interface SituationSources {
   getReadState(scope: SituationScope): Promise<WorkspaceTopicReadSnapshot>;
   getTimeline(mainAgentId: string): Pick<AgentTimelineFetchResult, "epoch" | "rows">;
   listAgents(): WorkspaceSessionAgent[];
-  listStoredAgents?(): Promise<StoredAgentRecord[]>;
+  listStoredAgents?(includeArchived?: boolean): Promise<StoredAgentRecord[]>;
   readTaskParticipantReuse: AgentManager["readTaskParticipantReuse"];
   now?: () => number;
 }
@@ -385,24 +386,35 @@ function projectInactiveAgent(
   };
 }
 
+async function readSituationTopicContext(
+  sources: SituationSources,
+  workspaceId: string,
+  mainAgentId: string | null,
+) {
+  if (mainAgentId === null) return null;
+  const scope = { workspaceId, mainAgentId };
+  const [thread, readState, timeline] = await Promise.all([
+    sources.listWithAnchors(scope),
+    sources.getReadState(scope),
+    Promise.resolve().then(() => sources.getTimeline(mainAgentId)),
+  ]);
+  return { mainAgentId, thread, readState, timeline };
+}
+
 export async function readWorkspaceSituation(
   sources: SituationSources,
   workspaceId: string,
-  mainAgentId: string,
+  mainAgentId: string | null,
   options: WorkspaceSituationOptions,
 ) {
-  const scope = { workspaceId, mainAgentId };
-  const [taskRecords, durableItems, todos, thread, readState, timeline, live, stored] =
-    await Promise.all([
-      sources.listTasks(workspaceId),
-      sources.listPendingDurableItems(workspaceId),
-      sources.listPendingTodos(workspaceId),
-      sources.listWithAnchors(scope),
-      sources.getReadState(scope),
-      Promise.resolve().then(() => sources.getTimeline(mainAgentId)),
-      Promise.resolve().then(() => sources.listAgents()),
-      sources.listStoredAgents?.() ?? [],
-    ]);
+  const [taskRecords, durableItems, todos, topicContext, live, stored] = await Promise.all([
+    sources.listTasks(workspaceId),
+    sources.listPendingDurableItems(workspaceId),
+    sources.listPendingTodos(workspaceId),
+    readSituationTopicContext(sources, workspaceId, mainAgentId),
+    Promise.resolve().then(() => sources.listAgents()),
+    sources.listStoredAgents?.(options.includeArchived) ?? [],
+  ]);
   const tasks = taskRecords.map(withoutRetiredTaskWait);
   const agents = new Map(
     live
@@ -418,14 +430,18 @@ export async function readWorkspaceSituation(
   const pendingTodos = todos.filter(
     (item) => item.workspaceId === workspaceId && item.status === "pending",
   );
-  const reuse = await sources.readTaskParticipantReuse(mainAgentId, workspaceId, tasks);
-  const topicViews = buildTopics(
-    thread,
-    projectTaskParticipantReuse(tasks, reuse),
-    readState,
-    timeline,
-    agents,
-  );
+  const topicViews = topicContext
+    ? buildTopics(
+        topicContext.thread,
+        projectTaskParticipantReuse(
+          tasks,
+          await sources.readTaskParticipantReuse(topicContext.mainAgentId, workspaceId, tasks),
+        ),
+        topicContext.readState,
+        topicContext.timeline,
+        agents,
+      )
+    : [];
   const active = tasks.filter(isActiveWorkspaceTask);
   const completed = tasks.filter(({ status }) => status === "completed");
   const conflicts = computeWorkspaceTaskFileConflicts(tasks);
@@ -461,6 +477,7 @@ export async function readWorkspaceSituation(
     [...sessions].map(([id, agent]) => [id, getParentAgentIdFromLabels(agent.labels)]),
   );
   function isSubagent(id: string) {
+    if (!mainAgentId) return true;
     const visited = new Set([id]);
     let parentId = parents.get(id);
     while (parentId && !visited.has(parentId)) {
@@ -475,7 +492,7 @@ export async function readWorkspaceSituation(
       "lifecycle" in agent && isWorkingSession(agent.lifecycle) && isSubagent(agent.id),
   );
   const workingIds = new Set(activeAgents.map(({ id }) => id));
-  const coordinating = findCoordinatingLeads(mainAgentId, parents, workingIds);
+  const coordinating = findCoordinatingLeads(mainAgentId ?? undefined, parents, workingIds);
   const inactiveAgents = [...sessions.values()]
     .filter(({ id }) => isSubagent(id) && !workingIds.has(id))
     .sort((a, b) => {

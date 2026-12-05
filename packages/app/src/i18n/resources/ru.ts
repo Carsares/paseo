@@ -1656,6 +1656,11 @@ export const ru: TranslationResources = {
       openProjectSettings: "Открыть настройки проекта",
     },
     project: {
+      mainControl: {
+        create: "Создать главный сеанс проекта",
+        label: "Главный сеанс проекта · Только чтение",
+        failed: "Не удалось создать главный сеанс проекта.",
+      },
       actions: {
         menu: "Действия проекта",
         openSettings: "Открыть настройки проекта",

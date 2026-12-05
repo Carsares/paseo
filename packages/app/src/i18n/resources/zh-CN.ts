@@ -1596,6 +1596,11 @@ export const zhCN: TranslationResources = {
       openProjectSettings: "打开 project 设置",
     },
     project: {
+      mainControl: {
+        create: "创建项目主控",
+        label: "项目主控 · 只读",
+        failed: "创建项目主控失败。",
+      },
       actions: {
         menu: "Project 操作",
         openSettings: "打开 project 设置",

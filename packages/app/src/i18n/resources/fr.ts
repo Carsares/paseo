@@ -1667,6 +1667,11 @@ export const fr: TranslationResources = {
       openProjectSettings: "Ouvrir les paramètres du projet",
     },
     project: {
+      mainControl: {
+        create: "Créer le contrôle principal du projet",
+        label: "Contrôle principal du projet · Lecture seule",
+        failed: "Impossible de créer le contrôle principal du projet.",
+      },
       actions: {
         menu: "Actions du projet",
         openSettings: "Ouvrir les paramètres du projet",

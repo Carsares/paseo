@@ -230,9 +230,13 @@ import {
   applyHierarchyPaseoToolPolicy,
   computeAgentDepth,
   hasReservedHierarchyLabels,
+  isProjectMain,
+  isProjectMainChild,
+  isProjectMainReadOnly,
   readAgentHierarchyPath,
   RESERVED_HIERARCHY_LABELS_ERROR,
   resolveInheritedHierarchyMode,
+  resolveProjectMainDispatchTarget,
   requiresSingleHopOrchestration,
   TASK_ID_LABEL,
   TOPIC_ROOT_MESSAGE_ID_LABEL,
@@ -296,7 +300,7 @@ export interface PaseoToolHostDependencies {
   listActiveWorkspaces?: ArchiveDependencies["listActiveWorkspaces"];
   archiveWorkspaceRecord?: ArchiveDependencies["archiveWorkspaceRecord"];
   emitWorkspaceUpdatesForWorkspaceIds?: ArchiveDependencies["emitWorkspaceUpdatesForWorkspaceIds"];
-  workspaceRegistry?: Pick<WorkspaceRegistry, "get" | "listActive" | "update">;
+  workspaceRegistry?: Pick<WorkspaceRegistry, "get" | "listActive" | "listAll" | "update">;
   projectRegistry?: Pick<ProjectRegistry, "get" | "list">;
   createDirectoryWorkspace?: (
     cwd: string,
@@ -330,7 +334,7 @@ export interface PaseoToolHostDependencies {
   durableItems?: DurableItemStore;
   getWorkspaceSituation?: (
     workspaceId: string,
-    mainAgentId: string,
+    mainAgentId: string | null,
     options: WorkspaceSituationOptions,
   ) => Promise<WorkspaceSituation>;
   upsertTopicAnchor?: (input: TopicAnchorInput) => Promise<unknown>;
@@ -369,6 +373,8 @@ interface ProviderSummary {
 }
 
 const WorkspaceAutomationSummarySchema = z.object({
+  purpose: z.literal("project-main").optional(),
+  archivedAt: z.string().optional(),
   parentWorkspaceId: z.string().optional(),
   workspaceId: z.string(),
   projectId: z.string(),
@@ -383,6 +389,8 @@ function toWorkspaceAutomationSummary(workspace: PersistedWorkspaceRecord) {
   return {
     workspaceId: workspace.workspaceId,
     projectId: workspace.projectId,
+    ...(workspace.purpose ? { purpose: workspace.purpose } : {}),
+    ...(workspace.archivedAt ? { archivedAt: workspace.archivedAt } : {}),
     cwd: workspace.cwd,
     isolation: workspace.kind === "worktree" ? ("worktree" as const) : ("local" as const),
     kind: workspace.kind,
@@ -3128,6 +3136,71 @@ function createToolCatalog(
     return false;
   }
 
+  async function readProjectMainCaller() {
+    const caller = callerAgentId ? await readHierarchyAgent(callerAgentId) : null;
+    return isProjectMainReadOnly(caller?.labels) ? caller! : null;
+  }
+
+  async function requireProjectMainWorkspace(
+    caller: HierarchyAgent,
+    workspaceId: string | null | undefined,
+    includeArchived = false,
+  ): Promise<PersistedWorkspaceRecord> {
+    const registry = options.workspaceRegistry!;
+    const own = caller.workspaceId ? await registry.get(caller.workspaceId) : null;
+    const target =
+      workspaceId && workspaceId !== caller.workspaceId ? await registry.get(workspaceId) : own;
+    if (!own || own.archivedAt || caller.archivedAt) {
+      throw new PaseoToolInputError("Project Main Control workspace is no longer active.");
+    }
+    if (!target || target.projectId !== own.projectId) {
+      throw new PaseoToolInputError("Only workspaces in this project are available.");
+    }
+    if (target.archivedAt && !includeArchived) {
+      throw new PaseoToolInputError("The workspace is archived. Set includeArchived to read it.");
+    }
+    return target;
+  }
+
+  async function checkProjectMainPromptTarget(caller: HierarchyAgent, targetId: string) {
+    const target = await readHierarchyAgent(targetId);
+    if (!target?.workspaceId || target.archivedAt) {
+      throw new PaseoToolInputError("The destination has no active Main Control session.");
+    }
+    const workspace = await requireProjectMainWorkspace(caller, target.workspaceId);
+    const kind = resolveProjectMainDispatchTarget(
+      caller,
+      target,
+      workspace,
+      options.serverId ?? "self",
+    );
+    if (!kind) {
+      throw new PaseoToolInputError(
+        "Choose the destination workspace's active Main Control session.",
+      );
+    }
+    return { workspace, requireParentOwnership: kind === "child", targetLabels: target.labels };
+  }
+
+  function checkProjectMainTool(
+    caller: HierarchyAgent,
+    name: string,
+    args: Record<string, unknown> & { agentId?: string },
+    isLocal: boolean,
+  ): OrchestrationCheck | Promise<OrchestrationCheck> {
+    if (!isLocal)
+      throw new PaseoToolInputError("Project Main Control tools are local to this host.");
+    if (args.taskBinding !== undefined || args.sessionMode !== undefined) {
+      throw new PaseoToolInputError(
+        "Project Main Control cannot bind tasks or change the target's mode.",
+      );
+    }
+    if (name === "send_agent_prompt" && args.agentId) {
+      return checkProjectMainPromptTarget(caller, args.agentId);
+    }
+    return { requireParentOwnership: false };
+  }
+
   async function checkHierarchy(
     name: string,
     args: { agentId?: string; serverId?: string; labels?: Record<string, string> } & Record<
@@ -3160,6 +3233,9 @@ function createToolCatalog(
     }
     const localServer = options.serverId ?? "self";
     const destination = args.serverId ?? localServer;
+    if (isProjectMainReadOnly(caller?.labels)) {
+      return checkProjectMainTool(caller!, name, args, destination === localServer);
+    }
     const targetsSelf = args.agentId === callerAgentId && destination === localServer;
     if (assertLevel2SelfScope(name, depth, targetsSelf)) return unrestricted;
     if (!args.agentId || !orchestrationTools.has(name)) return unrestricted;
@@ -4581,17 +4657,28 @@ function createToolCatalog(
     "list_workspaces",
     {
       title: "List workspaces",
-      description: "List active workspaces.",
-      inputSchema: { includeBackground: z.boolean().optional().default(false) },
+      description: "List active workspaces. Project Main Control sees its own project.",
+      inputSchema: {
+        includeBackground: z.boolean().optional().default(false),
+        includeArchived: z.boolean().optional().default(false),
+      },
       outputSchema: { workspaces: z.array(WorkspaceAutomationSummarySchema) },
     },
-    async ({ includeBackground = false }) => {
+    async ({ includeBackground = false, includeArchived = false }) => {
       if (!options.workspaceRegistry) {
         throw new Error("Workspace registry is not configured");
       }
-      const workspaces = (await options.workspaceRegistry.listActive())
+      const caller = await readProjectMainCaller();
+      const own = caller ? await requireProjectMainWorkspace(caller, caller.workspaceId) : null;
+      const records =
+        includeArchived && own
+          ? await options.workspaceRegistry.listAll()
+          : await options.workspaceRegistry.listActive();
+      const workspaces = records
         .filter(
-          (workspace) => !workspace.archivedAt && (includeBackground || !workspace.background),
+          (workspace) =>
+            (!own || workspace.projectId === own.projectId) &&
+            (includeBackground || !workspace.background),
         )
         .map(toWorkspaceAutomationSummary);
       return {
@@ -4623,6 +4710,8 @@ function createToolCatalog(
     async ({ workspaceId: requestedWorkspaceId, includeArchived }) => {
       if (!options.workspaceRegistry) throw new Error("Workspace registry is not configured");
       const workspaceId = resolveWorkspaceIdForRename(requestedWorkspaceId);
+      const caller = await readProjectMainCaller();
+      if (caller) await requireProjectMainWorkspace(caller, workspaceId, includeArchived);
       const { summaryText, entries } = await summarizeWorkspaceAgents({
         workspaceId,
         includeArchived,
@@ -4756,10 +4845,28 @@ function createToolCatalog(
       {
         title: "List workspace tasks",
         description: "Read the task ledger for your current workspace.",
-        inputSchema: z.object({ workspaceId: workspaceIdSchema }).strict(),
+        inputSchema: z
+          .object({
+            workspaceId: workspaceIdSchema,
+            includeArchived: z.boolean().optional().default(false),
+          })
+          .strict(),
       },
-      async ({ workspaceId: requestedWorkspaceId }) =>
-        withTaskLedger(requestedWorkspaceId, async (ledger, workspaceId) => {
+      async ({ workspaceId: requestedWorkspaceId, includeArchived }) => {
+        const caller = await readProjectMainCaller();
+        if (caller) {
+          const workspace = await requireProjectMainWorkspace(
+            caller,
+            requestedWorkspaceId,
+            includeArchived,
+          );
+          const tasks = await taskLedger!.list(workspace.workspaceId);
+          return {
+            content: [],
+            structuredContent: ensureValidJson({ workspaceId: workspace.workspaceId, tasks }),
+          };
+        }
+        return withTaskLedger(requestedWorkspaceId, async (ledger, workspaceId) => {
           const tasks = await ledger.list(workspaceId);
           const reuse = await agentManager.readTaskParticipantReuse(
             callerAgentId!,
@@ -4779,7 +4886,8 @@ function createToolCatalog(
               ...(topicVerificationDeliveries?.length ? { topicVerificationDeliveries } : {}),
             }),
           };
-        }),
+        });
+      },
     );
   }
   registerTaskLedgerTools();
@@ -4791,6 +4899,7 @@ function createToolCatalog(
       const live = agentManager.getAgent(callerAgentId);
       if (
         live &&
+        !isProjectMainChild(live.labels) &&
         (!isMainControlAgentLabels(live.labels) || getParentAgentIdFromLabels(live.labels))
       )
         return;
@@ -4801,6 +4910,7 @@ function createToolCatalog(
     const workspaceIdSchema = z.string().trim().min(1).optional();
     const situationInputSchema = z.strictObject({
       workspaceId: workspaceIdSchema,
+      includeArchived: z.boolean().default(false),
       includeCompletedTasks: z.boolean().default(false),
       completedLimit: z.number().int().positive().max(20).default(5),
     });
@@ -4812,12 +4922,40 @@ function createToolCatalog(
           "Read your workspace's topics, active work, human decisions, todos and file conflicts without waking any agents.",
         inputSchema: situationInputSchema,
       },
-      async ({ workspaceId: requested, ...input }: z.output<typeof situationInputSchema>) => {
-        const { workspaceId, mainAgentId } = await requireButlerCaller(requested);
+      async ({
+        workspaceId: requested,
+        includeArchived,
+        ...input
+      }: z.output<typeof situationInputSchema>) => {
+        const caller = await readProjectMainCaller();
+        const projectScope = caller
+          ? await requireProjectMainWorkspace(caller, requested, includeArchived)
+          : null;
+        const { workspaceId, mainAgentId } = projectScope
+          ? {
+              workspaceId: projectScope.workspaceId,
+              mainAgentId:
+                (
+                  await agentStorage.listByWorkspaces([projectScope.workspaceId], {
+                    includeArchived: Boolean(projectScope.archivedAt),
+                  })
+                ).find(
+                  (record) =>
+                    (!record.archivedAt || projectScope.archivedAt) &&
+                    !record.internal &&
+                    isMainControlAgentLabels(record.labels),
+                )?.id ?? null,
+            }
+          : await requireButlerCaller(requested);
         if (!options.getWorkspaceSituation)
           throw new PaseoToolInputError("Workspace situation is unavailable on this host.");
-        const situation = await options.getWorkspaceSituation(workspaceId, mainAgentId, input);
-        await requireButlerCaller(workspaceId);
+        const situation = await options.getWorkspaceSituation(
+          workspaceId,
+          mainAgentId,
+          projectScope && includeArchived ? { ...input, includeArchived } : input,
+        );
+        if (caller) await requireProjectMainWorkspace(caller, workspaceId, includeArchived);
+        else await requireButlerCaller(workspaceId);
         const json = JSON.stringify(situation);
         if (Buffer.byteLength(json, "utf8") >= WORKSPACE_SITUATION_MAX_BYTES)
           throw new PaseoToolInputError("Workspace situation exceeded its output limit.");
@@ -5312,6 +5450,19 @@ function createToolCatalog(
     }
   }
 
+  function assertProjectMainChildCreate(
+    caller: HierarchyAgent | null,
+    settings: ReturnType<typeof resolveCreateToolProviderSettings>,
+    playbook: ReturnType<typeof resolveCreateLeadPlaybook>,
+  ) {
+    if (!isProjectMain(caller?.labels)) return;
+    if (settings.resident || playbook) {
+      throw new PaseoToolInputError(
+        "Project Main Control creates direct read-only inspection sessions.",
+      );
+    }
+  }
+
   registerTool(
     "create_agent",
     {
@@ -5351,7 +5502,10 @@ function createToolCatalog(
         parentReporting = resolvedArgs.parsedArgs.parentReporting;
       }
       const activePeerTurn = callerAgentId ? getActivePeerTurnContext(callerAgentId) : null;
-      const baseProviderSettings = resolveCreateToolProviderSettings(parsedArgs);
+      const baseProviderSettings = isProjectMain(callerSnapshot?.labels)
+        ? resolveProjectMainCreateSettings(parsedArgs)
+        : resolveCreateToolProviderSettings(parsedArgs);
+      assertProjectMainChildCreate(callerSnapshot, baseProviderSettings, resolvedPlaybook);
       const effectiveProviderSettings = activePeerTurn
         ? await enforcePeerReadOnlyCreateSettings(parsedArgs, baseProviderSettings)
         : baseProviderSettings;
@@ -5553,6 +5707,25 @@ function createToolCatalog(
       mode,
       thinking: input.settings?.thinkingOptionId ?? providerProfile?.thinkingOptionId,
       providerOptions,
+    };
+  }
+
+  function resolveProjectMainCreateSettings(
+    input: ResolvedCreateAgentToolArgs["parsedArgs"],
+  ): ReturnType<typeof resolveCreateToolProviderSettings> {
+    const profile = getCreateToolProfile(input.profileId);
+    const requested = input.provider ? resolveRequiredProviderModel(input.provider) : profile;
+    const model = requested?.provider === "codex" ? requested.model : undefined;
+    const thinking =
+      requested?.provider === "codex"
+        ? (input.settings?.thinkingOptionId ??
+          (profile?.provider === "codex" ? profile.thinkingOptionId : undefined))
+        : undefined;
+    return {
+      provider: formatProviderModel("codex", model),
+      thinking,
+      providerOptions: { sandbox_mode: "read-only", approval_policy: "never" },
+      resident: resolveCreateToolResidency(input, undefined),
     };
   }
 
@@ -6336,12 +6509,28 @@ function createToolCatalog(
   function resolveInheritedTargetTask(
     labels: Record<string, string> | undefined,
     taskBinding: Awaited<ReturnType<typeof prepareTaskBinding>> | undefined,
+    allowTaskInheritance = true,
   ): { taskId: string; rootMessageId?: string } | undefined {
-    if (taskBinding || isResidentAgentLabels(labels)) return undefined;
+    if (!allowTaskInheritance || taskBinding || isResidentAgentLabels(labels)) return undefined;
     const taskId = labels?.[TASK_ID_LABEL]?.trim();
     if (!taskId) return undefined;
     const rootMessageId = labels?.[TOPIC_ROOT_MESSAGE_ID_LABEL]?.trim() || undefined;
     return { taskId, rootMessageId };
+  }
+
+  async function resolveLocalPromptRecipient(
+    sender: ReturnType<typeof resolveCallerAgent>,
+    senderWorkspaceId: string | null,
+    agentId: string,
+    mainControl: boolean,
+  ) {
+    const target = await requireLocalPromptTarget(agentId, mainControl);
+    if (sender && isProjectMain(sender.labels)) {
+      const { workspace } = await checkProjectMainPromptTarget(sender, agentId);
+      return { target, expectedWorkspaceId: workspace.workspaceId, projectMain: true };
+    }
+    assertSamePromptWorkspace(senderWorkspaceId, target.workspaceId);
+    return { target, expectedWorkspaceId: senderWorkspaceId, projectMain: false };
   }
 
   async function sendLocalAgentPrompt(
@@ -6365,12 +6554,20 @@ function createToolCatalog(
   ) {
     await ensurePeerRuntimeLoaded(peerRuntime);
     const { sender, senderWorkspaceId, mainControl } = await resolveLocalPromptSender(senderId);
-    const target = await requireLocalPromptTarget(agentId, mainControl);
-    assertSamePromptWorkspace(senderWorkspaceId, target.workspaceId);
+    const { target, expectedWorkspaceId, projectMain } = await resolveLocalPromptRecipient(
+      sender,
+      senderWorkspaceId,
+      agentId,
+      mainControl,
+    );
     if (taskBinding && !requireParentOwnership) {
       throw new PaseoToolInputError("Task binding requires a local direct subagent.");
     }
-    const inheritedTargetTask = resolveInheritedTargetTask(target.labels, taskBinding);
+    const inheritedTargetTask = resolveInheritedTargetTask(
+      target.labels,
+      taskBinding,
+      !projectMain,
+    );
     const delegationScope = delegationReportScope(
       mainControl ? await readDelegationScope(taskBinding, inheritedTargetTask) : undefined,
       { deliveryIntent, reportRequired, replacesDelegationMessageId },
@@ -6416,7 +6613,8 @@ function createToolCatalog(
           directParent: requireParentOwnership
             ? { agentId: senderId, serverId: options.serverId ?? "self" }
             : undefined,
-          expectedWorkspaceId: senderWorkspaceId,
+          expectedWorkspaceId,
+          ...(projectMain ? { projectMainDispatchWorkspaceId: expectedWorkspaceId! } : {}),
           topicDelegation: delegationScope,
           sessionMode,
           activeTurnBehavior: behavior,
@@ -8508,6 +8706,7 @@ function createToolCatalog(
         "Return the latest snapshot for an agent, including lifecycle state, capabilities, and pending permissions.",
       inputSchema: {
         agentId: z.string(),
+        includeArchived: z.boolean().optional().default(false),
       },
       outputSchema: {
         status: AgentStatusEnum,
@@ -8517,7 +8716,15 @@ function createToolCatalog(
         consecutiveErrors: z.number().int().nonnegative().optional(),
       },
     },
-    async ({ agentId }) => {
+    async ({ agentId, includeArchived = false }) => {
+      const caller = await readProjectMainCaller();
+      if (caller) {
+        const target = await readHierarchyAgent(agentId);
+        if (!target?.workspaceId || (target.archivedAt && !includeArchived)) {
+          throw new PaseoToolInputError(`Agent ${agentId} not found`);
+        }
+        await requireProjectMainWorkspace(caller, target.workspaceId, includeArchived);
+      }
       const snapshot = agentManager.getAgent(agentId);
       if (snapshot) {
         if (!isToolVisibleAgent(snapshot))
@@ -8550,6 +8757,27 @@ function createToolCatalog(
     },
   );
 
+  async function resolveAgentListWorkspaceIds(
+    caller: HierarchyAgent | null,
+    workspaceId: string | undefined,
+    includeArchived: boolean,
+  ): Promise<Set<string> | null> {
+    if (!caller) return workspaceId === undefined ? null : new Set([workspaceId]);
+    const projectWorkspace = await requireProjectMainWorkspace(
+      caller,
+      workspaceId,
+      includeArchived,
+    );
+    if (workspaceId) return new Set([workspaceId]);
+    const registry = options.workspaceRegistry!;
+    const workspaces = await (includeArchived ? registry.listAll() : registry.listActive());
+    return new Set(
+      workspaces
+        .filter((record) => record.projectId === projectWorkspace.projectId)
+        .map((record) => record.workspaceId),
+    );
+  }
+
   registerTool(
     "list_agents",
     {
@@ -8559,6 +8787,7 @@ function createToolCatalog(
         includeBackground: z.boolean().optional().default(false),
         includeArchived: z.boolean().optional().default(false),
         cwd: z.string().optional(),
+        workspaceId: z.string().optional(),
         sinceHours: z
           .number()
           .int()
@@ -8577,13 +8806,16 @@ function createToolCatalog(
       includeBackground = false,
       includeArchived = false,
       cwd,
+      workspaceId,
       sinceHours = 48,
       statuses,
       limit = 50,
     }) => {
-      const callerCwd = callerAgentId ? resolveCallerAgent()?.cwd : undefined;
+      const caller = await readProjectMainCaller();
+      const callerCwd = callerAgentId && !caller ? resolveCallerAgent()?.cwd : undefined;
       const requestedCwd = cwd?.trim() ? expandUserPath(cwd) : callerCwd;
       if (!options.workspaceRegistry) throw new Error("Workspace registry is not configured");
+      const workspaceIds = await resolveAgentListWorkspaceIds(caller, workspaceId, includeArchived);
       const directory = new AgentDirectory({
         manager: agentManager,
         storage: agentStorage,
@@ -8598,7 +8830,11 @@ function createToolCatalog(
           ),
       });
       const agents = selectAgentListItems(
-        (await directory.list({ includeBackground, includeArchived })).filter(isToolVisibleAgent),
+        (await directory.list({ includeBackground, includeArchived })).filter(
+          (agent) =>
+            isToolVisibleAgent(agent) &&
+            (!workspaceIds || (agent.workspaceId && workspaceIds.has(agent.workspaceId))),
+        ),
         { cwd: requestedCwd, statuses, sinceHours, limit },
       );
 

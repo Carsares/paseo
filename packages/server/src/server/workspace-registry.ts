@@ -57,6 +57,7 @@ const PersistedProjectRecordSchema = z.object({
 });
 
 const PersistedWorkspaceRecordFieldsSchema = z.object({
+  purpose: z.literal("project-main").optional(),
   parentWorkspaceId: z.string().optional(),
   workspaceId: z.string(),
   projectId: z.string(),
@@ -621,6 +622,23 @@ export class FileBackedProjectRegistry
   }
 }
 
+function assertProjectMainAvailable(
+  records: ReadonlyMap<string, PersistedWorkspaceRecord>,
+  workspace: PersistedWorkspaceRecord,
+): void {
+  if (workspace.purpose !== "project-main" || workspace.archivedAt) return;
+  for (const candidate of records.values()) {
+    if (
+      candidate.workspaceId !== workspace.workspaceId &&
+      candidate.projectId === workspace.projectId &&
+      candidate.purpose === "project-main" &&
+      !candidate.archivedAt
+    ) {
+      throw new Error("This project already has an active Project Main Control workspace.");
+    }
+  }
+}
+
 export class FileBackedWorkspaceRegistry
   extends FileBackedRegistry<PersistedWorkspaceRecord>
   implements WorkspaceRegistry
@@ -667,6 +685,7 @@ export class FileBackedWorkspaceRegistry
       const next = updater(existing);
       if (next === existing && existing.topic) return existing;
       const updated = PersistedWorkspaceRecordSchema.parse(withTopicRevision(existing, next));
+      assertProjectMainAvailable(records, updated);
       records.set(workspaceId, updated);
       changed = true;
       return updated;
@@ -693,6 +712,7 @@ export class FileBackedWorkspaceRegistry
           })
         : record;
       const persisted = PersistedWorkspaceRecordSchema.parse(next);
+      assertProjectMainAvailable(records, persisted);
       records.set(persisted.workspaceId, persisted);
       return persisted;
     });
@@ -819,6 +839,7 @@ export function resolveProjectDisplayName(record: PersistedProjectRecord): strin
 }
 
 export function createPersistedWorkspaceRecord(input: {
+  purpose?: PersistedWorkspaceRecord["purpose"];
   parentWorkspaceId?: string;
   workspaceId: string;
   projectId: string;

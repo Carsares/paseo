@@ -31,6 +31,7 @@ export interface SidebarWorkspacePlacement {
   workspaceDirectory?: string;
   projectKind: WorkspaceStructureProject["projectKind"];
   workspaceKind: WorkspaceDescriptor["workspaceKind"];
+  purpose?: WorkspaceDescriptor["purpose"];
   background?: boolean;
   name: string;
 }
@@ -166,6 +167,7 @@ export function createSidebarWorkspaceEntry(input: {
       input.workspace.worktreeSlug ?? shortenPath(input.workspace.workspaceDirectory),
     projectKind: input.workspace.projectKind,
     workspaceKind: input.workspace.workspaceKind,
+    purpose: input.workspace.purpose,
     background: input.workspace.background,
     name: input.workspace.name,
     title: input.workspace.title ?? null,

@@ -412,7 +412,10 @@ export function createWorkspaceProvisioningService(deps: {
     // Opening a directory explicitly recovers an archived workspace at that path.
     const workspaces = (await workspaceRegistry.listAll())
       .filter(
-        (workspace) => !workspace.background && areEquivalentPaths(workspace.cwd, normalizedCwd),
+        (workspace) =>
+          !workspace.purpose &&
+          !workspace.background &&
+          areEquivalentPaths(workspace.cwd, normalizedCwd),
       )
       .sort(
         (left, right) =>

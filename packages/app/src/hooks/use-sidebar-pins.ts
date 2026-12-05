@@ -36,7 +36,10 @@ function projectWithoutPinnedWorkspaces(
 
 function buildPinnedSidebarKeys(
   projects: SidebarProjectEntry[],
-  workspaceMaps: ReadonlyMap<string, ReadonlyMap<string, { pinnedAt?: string | null }>>,
+  workspaceMaps: ReadonlyMap<
+    string,
+    ReadonlyMap<string, { pinnedAt?: string | null; purpose?: "project-main" }>
+  >,
 ): PinnedSidebarKeys {
   const pinnedWorkspaceKeys: string[] = [];
   const pinnedAtByKey: Record<string, string> = {};
@@ -44,7 +47,7 @@ function buildPinnedSidebarKeys(
   for (const project of projects) {
     for (const placement of project.workspaces) {
       const workspace = workspaceMaps.get(placement.serverId)?.get(placement.workspaceId);
-      if (workspace?.pinnedAt) {
+      if (workspace?.pinnedAt && workspace.purpose !== "project-main") {
         pinnedWorkspaceKeys.push(placement.workspaceKey);
         pinnedAtByKey[placement.workspaceKey] = workspace.pinnedAt;
       }

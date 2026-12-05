@@ -137,6 +137,7 @@ export interface WorkspaceDescriptor {
   setupStatus?: WorkspaceDescriptorPayload["setupStatus"];
   projectKind: WorkspaceDescriptorPayload["projectKind"];
   workspaceKind: WorkspaceDescriptorPayload["workspaceKind"];
+  purpose?: WorkspaceDescriptorPayload["purpose"];
   background?: boolean;
   hasActiveMainAgent?: boolean;
   topic?: WorkspaceDescriptorPayload["topic"];
@@ -197,6 +198,7 @@ export function normalizeWorkspaceDescriptor(
     setupStatus: payload.setupStatus ?? null,
     projectKind: payload.projectKind,
     workspaceKind: payload.workspaceKind,
+    purpose: payload.purpose,
     background: payload.background ?? false,
     ...normalizeOptionalWorkspaceFlags(payload),
     parentWorkspaceId: payload.parentWorkspaceId,

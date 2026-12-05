@@ -1635,6 +1635,11 @@ export const ko: TranslationResources = {
       openProjectSettings: "프로젝트 설정 열기",
     },
     project: {
+      mainControl: {
+        create: "프로젝트 기본 제어 만들기",
+        label: "프로젝트 기본 제어 · 읽기 전용",
+        failed: "프로젝트 기본 제어를 만들 수 없습니다.",
+      },
       actions: {
         menu: "프로젝트 작업",
         openSettings: "프로젝트 설정 열기",

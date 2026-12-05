@@ -1622,6 +1622,11 @@ export const en = {
       openProjectSettings: "Open project settings",
     },
     project: {
+      mainControl: {
+        create: "Create Project Main Control",
+        label: "Project Main Control · Read-only",
+        failed: "Could not create Project Main Control.",
+      },
       actions: {
         menu: "Project actions",
         openSettings: "Open project settings",

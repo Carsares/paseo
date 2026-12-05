@@ -981,7 +981,7 @@ function createPaseoWorktreeForMcpTest(options: {
 function testWorkspaceRegistry(
   workspaceId: string,
   cwd: string,
-): Pick<WorkspaceRegistry, "get" | "listActive" | "update"> {
+): Pick<WorkspaceRegistry, "get" | "listActive" | "listAll" | "update"> {
   const workspace = createPersistedWorkspaceRecord({
     workspaceId,
     projectId: "project-test",
@@ -994,6 +994,7 @@ function testWorkspaceRegistry(
   return {
     get: async (id) => (id === workspaceId ? workspace : null),
     listActive: async () => [workspace],
+    listAll: async () => [workspace],
     update: async () => null,
   };
 }
@@ -1036,7 +1037,12 @@ async function createAgentMcpServer(
     finishSubscriptions: () => subscriptions,
     workspaceRegistry: options.callerAgentId
       ? testWorkspaceRegistry("wks_parent", process.cwd())
-      : { get: async () => null, listActive: async () => [], update: async () => null },
+      : {
+          get: async () => null,
+          listActive: async () => [],
+          listAll: async () => [],
+          update: async () => null,
+        },
     ...options,
   });
   serverSubscriptionRecords.set(server, records);
@@ -3139,6 +3145,7 @@ describe("create_agent MCP tool", () => {
       workspaceRegistry: {
         get: vi.fn(async () => workspace),
         listActive: vi.fn(async () => [workspace]),
+        listAll: vi.fn(async () => [workspace]),
         update: vi.fn(async () => null),
       },
       logger,
@@ -3172,6 +3179,7 @@ describe("create_agent MCP tool", () => {
       workspaceRegistry: {
         get: vi.fn(async () => backgroundWorkspace),
         listActive: vi.fn(async () => [backgroundWorkspace]),
+        listAll: vi.fn(async () => [backgroundWorkspace]),
         update: vi.fn(async () => null),
       },
       createDirectoryWorkspace: async (cwd, _title, _projectId, context) => {
@@ -4302,6 +4310,108 @@ describe("workspace task ledger MCP tools", () => {
       ledger: new WorkspaceTaskLedgerStore(paseoHome),
     };
   }
+
+  it("scopes Project Main Control reads and dispatch to its own project", async () => {
+    const { main, ordinary, child, other, spies, makeServer, queueAgentPrompt, ledger } =
+      await setup();
+    main.labels = { ...main.labels, "paseo.project-main-role": "main" };
+    child.labels = { ...child.labels, "paseo.project-main-role": "child" };
+    const destination = createManagedAgent({
+      id: "destination",
+      workspaceId: "ws-destination",
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    });
+    other.labels = destination.labels;
+    const agents = new Map(
+      [main, ordinary, child, other, destination].map((agent) => [agent.id, agent]),
+    );
+    spies.agentManager.getAgent.mockImplementation((id) => agents.get(id));
+    const timestamp = "2026-11-01T00:00:00.000Z";
+    const workspace = (workspaceId: string, projectId: string, archivedAt?: string) =>
+      createPersistedWorkspaceRecord({
+        workspaceId,
+        projectId,
+        cwd: process.cwd(),
+        kind: "directory",
+        displayName: workspaceId,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        archivedAt,
+      });
+    const workspaces = [
+      workspace("wks_parent", "p1"),
+      workspace("ws-destination", "p1"),
+      workspace("ws-archived", "p1", timestamp),
+      workspace("wks_other", "p2"),
+    ];
+    const workspaceRegistry = {
+      get: async (id: string) => workspaces.find((record) => record.workspaceId === id) ?? null,
+      listActive: async () => workspaces.filter((record) => !record.archivedAt),
+      listAll: async () => workspaces,
+      update: async () => null,
+    };
+    const getWorkspaceSituation = vi.fn(async (workspaceId) => ({ workspaceId }));
+    const server = await makeServer(main, true, { workspaceRegistry, getWorkspaceSituation });
+    const invoke = (name: string, input: Record<string, unknown>) =>
+      invokeToolWithParsedInput(registeredTool(server, name), input, false);
+    const visible = (ids: string[]) => ({
+      structuredContent: {
+        workspaces: ids.map((workspaceId) => expect.objectContaining({ workspaceId })),
+      },
+    });
+    await expect(invoke("list_workspaces", {})).resolves.toMatchObject(
+      visible(["wks_parent", "ws-destination"]),
+    );
+    await expect(invoke("list_workspaces", { includeArchived: true })).resolves.toMatchObject(
+      visible(["wks_parent", "ws-destination", "ws-archived"]),
+    );
+    await expect(invoke("list_workspace_tasks", { workspaceId: "wks_other" })).rejects.toThrow(
+      /in this project/,
+    );
+    await expect(invoke("list_workspace_tasks", { workspaceId: "ws-archived" })).rejects.toThrow(
+      /archived/,
+    );
+    expect(await ledger.list("ws-archived")).toEqual([]);
+    await expect(
+      invoke("list_workspace_tasks", { workspaceId: "ws-archived", includeArchived: true }),
+    ).resolves.toMatchObject({
+      structuredContent: { workspaceId: "ws-archived", tasks: [] },
+    });
+    await expect(
+      invoke("get_workspace_situation", { workspaceId: "ws-destination" }),
+    ).resolves.toMatchObject({
+      structuredContent: { workspaceId: "ws-destination" },
+    });
+    await expect(invoke("get_workspace_situation", { workspaceId: "wks_other" })).rejects.toThrow(
+      /in this project/,
+    );
+    await expect(invoke("get_agent_status", { agentId: other.id })).resolves.toMatchObject({
+      isError: true,
+      structuredContent: { error: expect.stringMatching(/in this project/) },
+    });
+    await expect(
+      invoke("send_agent_prompt", { agentId: destination.id, prompt: "Check progress" }),
+    ).resolves.toMatchObject({
+      structuredContent: { success: true },
+    });
+    expect(queueAgentPrompt).toHaveBeenCalledWith(
+      destination.id,
+      expect.objectContaining({
+        expectedWorkspaceId: "ws-destination",
+        unarchive: false,
+      }),
+    );
+    await expect(
+      invoke("send_agent_prompt", { agentId: ordinary.id, prompt: "Dispatch" }),
+    ).rejects.toThrow(/active Main Control/);
+    await expect(
+      invoke("send_agent_prompt", { agentId: other.id, prompt: "Dispatch" }),
+    ).rejects.toThrow(/in this project/);
+    const childServer = await makeServer(child, true, { workspaceRegistry });
+    expect(lookupTool(childServer, "create_agent")).toBeUndefined();
+    expect(lookupTool(childServer, "send_agent_prompt")).toBeUndefined();
+    expect(lookupTool(childServer, "upsert_workspace_task")).toBeUndefined();
+  });
 
   it("exposes the ledger only to Main Control and checks its current role and workspace", async () => {
     const { main, ordinary, spies, makeServer, invoke } = await setup();
@@ -6606,10 +6716,11 @@ describe("rename_workspace MCP tool", () => {
   function registryForRename(
     workspaces: Map<string, PersistedWorkspaceRecord>,
     writes: PersistedWorkspaceRecord[],
-  ): Pick<WorkspaceRegistry, "get" | "listActive" | "update"> {
+  ): Pick<WorkspaceRegistry, "get" | "listActive" | "listAll" | "update"> {
     return {
       get: async (id) => workspaces.get(id) ?? null,
       listActive: async () => [...workspaces.values()].filter((record) => !record.archivedAt),
+      listAll: async () => [...workspaces.values()],
       update: async (id, updater) => {
         const workspace = workspaces.get(id);
         if (!workspace) return null;

@@ -4864,6 +4864,7 @@ export const WorkspaceCreateRequestSchema = z.object({
     .optional(),
   agent: WorkspaceInitialAgentSchema.optional(),
   mainAgent: WorkspaceMainAgentInitSchema.optional(),
+  purpose: z.literal("project-main").optional(),
   retryPromptRevision: z.number().int().nonnegative().optional(),
   subscribe: z.boolean().optional(),
   requestId: z.string(),
@@ -6261,6 +6262,7 @@ export const ServerInfoStatusPayloadSchema = z
         // COMPAT(mainControlAppendSystemPrompt): added in v0.17.0, keep optional while old daemons are supported.
         mainControlAppendSystemPrompt: z.boolean().optional(),
         workspaceSetupObservation: z.boolean().optional(),
+        projectMainControl: z.boolean().optional(),
         mainControlAuxiliaryModel: z.boolean().optional(),
         workspaceSortTimes: z.boolean().optional(),
         // COMPAT(canonicalSubmittedPrompts): added in v0.2.6, remove gate after 2027-01-30.
@@ -6596,6 +6598,7 @@ export const WorkspaceDescriptorPayloadSchema = z
   .object({
     // Informational creation ancestry; independent of placement and lifecycle.
     parentWorkspaceId: z.string().optional(),
+    purpose: z.literal("project-main").optional(),
     id: z.string(),
     projectId: z.string(),
     projectDisplayName: z.string(),

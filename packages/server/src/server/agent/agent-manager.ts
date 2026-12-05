@@ -332,6 +332,11 @@ import {
   computeAgentDepth,
   getLegacyMainControlPriorMode,
   hasReservedHierarchyLabels,
+  isProjectMain,
+  isProjectMainChild,
+  isProjectMainReadOnly,
+  PROJECT_MAIN_ROLE_LABEL,
+  resolveProjectMainDispatchTarget,
   type HierarchyAgent,
   isMainControlWritePermissionBlocked,
   isTopicWorkspaceMain,
@@ -352,6 +357,11 @@ import {
   validateCanSpawnChild,
   validateSetAgentParent,
 } from "./hierarchy-policy.js";
+import {
+  buildProjectMainSystemPrompt,
+  PROJECT_MAIN_READONLY_CHILD_PROMPT_SUFFIX,
+  type ProjectMainPromptOptions,
+} from "./project-main-prompt.js";
 import {
   formatWorkspaceConstraintsEnvelope,
   readReqwsWorkspaceConstraints,
@@ -1178,6 +1188,9 @@ export interface AgentManagerOptions {
   mainControlAutopilot?: MainControlAutopilot;
   hasPendingAutopilotReport?: (agentId: string, topicKey: string) => boolean;
   mainControlAppendSystemPrompt?: string;
+  readProjectMainPromptContext?: (
+    projectId: string,
+  ) => Promise<Pick<ProjectMainPromptOptions, "projectName" | "userExtraPrompt">>;
   agentStreamCoalesceWindowMs?: number;
   rescueTimeouts?: AgentManagerRescueTimeouts;
   beforeSteerUnavailableFallback?: (input: {
@@ -1924,6 +1937,9 @@ function describeSubagentMoveSource(
   if (storedRecord?.archivedAt) {
     throw new Error(`Agent is archived: ${agentId}`);
   }
+  if (isProjectMainReadOnly(current.labels)) {
+    throw new Error("Project Main Control relationships are fixed at creation.");
+  }
   const parent = getParentAddressFromLabels(current.labels, serverId);
   const previousParentAgentId = parent?.serverId === serverId ? parent.agentId : null;
   const sourceWorkspaceId = (current.workspaceId ?? storedRecord?.workspaceId)?.trim();
@@ -2388,6 +2404,7 @@ export class AgentManager {
   >();
   private readonly autopilotPermissionActivity = new WeakMap<AgentSession, object>();
   private mainControlAppendSystemPrompt: string;
+  private readonly readProjectMainPromptContext: AgentManagerOptions["readProjectMainPromptContext"];
   private onAgentAttention?: AgentAttentionCallback;
   private onAgentArchived?: AgentArchivedCallback;
   private onAgentRunAccepted?: AgentRunAcceptedCallback;
@@ -2441,6 +2458,7 @@ export class AgentManager {
     this.observeAutopilotMainChanges();
     this.hasPendingAutopilotReport = options.hasPendingAutopilotReport;
     this.mainControlAppendSystemPrompt = options.mainControlAppendSystemPrompt ?? "";
+    this.readProjectMainPromptContext = options.readProjectMainPromptContext;
     this.logger = options.logger.child({ module: "agent", component: "agent-manager" });
     this.rescueTimeouts = {
       reloadSessionCloseMs:
@@ -2613,7 +2631,8 @@ export class AgentManager {
   ): Promise<AgentToolResult> {
     const agent = this.getAgent(agentId);
     if (!agent || agent.lifecycle === "closed") throw new Error(`Agent is not live: ${agentId}`);
-    if (isMainControlAgentLabels(agent.labels)) throw new Error(MAIN_CONTROL_WRITE_DENIAL);
+    if (isMainControlAgentLabels(agent.labels) || isProjectMainChild(agent.labels))
+      throw new Error(MAIN_CONTROL_WRITE_DENIAL);
     if (!this.pluginAgentTools) throw new Error("Plugin tools are unavailable");
     const record = await this.registry?.get(agentId);
     return this.pluginAgentTools.callTool(
@@ -2634,6 +2653,43 @@ export class AgentManager {
 
   getPaseoToolPolicy(agentId: string): PaseoToolPolicy | undefined {
     return this.paseoToolPolicies.get(agentId);
+  }
+
+  async assertProjectMainDispatch(
+    callerId: string,
+    targetId: string,
+    expectedWorkspaceId: string,
+  ): Promise<void> {
+    const registry = this.requireRegistry();
+    const [callerRecord, targetRecord] = await Promise.all([
+      registry.get(callerId),
+      registry.get(targetId),
+    ]);
+    const caller = this.agents.get(callerId) ?? callerRecord;
+    const target = this.agents.get(targetId) ?? targetRecord;
+    const unavailable = "Project Main Control dispatch is no longer available.";
+    if (callerRecord?.archivedAt || targetRecord?.archivedAt) throw new Error(unavailable);
+    if (
+      !caller?.workspaceId ||
+      !isProjectMain(caller.labels) ||
+      target?.workspaceId !== expectedWorkspaceId
+    ) {
+      throw new Error(unavailable);
+    }
+    const [own, destination] = await Promise.all([
+      this.workspaceRegistry!.get(caller.workspaceId),
+      this.workspaceRegistry!.get(expectedWorkspaceId),
+    ]);
+    if (
+      !own ||
+      own.archivedAt ||
+      !destination ||
+      destination.archivedAt ||
+      destination.projectId !== own.projectId ||
+      !resolveProjectMainDispatchTarget(caller, target, destination, this.serverId ?? "self")
+    ) {
+      throw new Error(unavailable);
+    }
   }
 
   private async readHierarchyAgents() {
@@ -3718,7 +3774,13 @@ export class AgentManager {
             }
             await this.requireActiveParentWorkspace(workspaceId);
             return createInLifecycleLane(
-              { ...options, workspaceId },
+              {
+                ...options,
+                workspaceId,
+                labels: isProjectMain(parent.labels)
+                  ? { ...options.labels, [PROJECT_MAIN_ROLE_LABEL]: "child" }
+                  : options.labels,
+              },
               { ...config, cwd: parent.cwd },
             );
           })
@@ -5288,6 +5350,7 @@ export class AgentManager {
   ): Promise<{ agent: ManagedAgent; notice: AgentProviderNotice | null }> {
     const source = this.getAgent(agentId) ?? (await this.registry?.get(agentId));
     if (source?.internal) throw new AgentNotFoundError(agentId);
+    if (isProjectMainReadOnly(source?.labels)) this.assertProjectMainProvider(input.provider);
     if (source) this.assertExpectedAgentWorkspace(source, input.expectedWorkspaceId);
     const stored = await this.trackAgentRegistrationOperation(
       this.runLifecycleMutation(agentId, async () => {
@@ -6084,6 +6147,8 @@ export class AgentManager {
   ): Promise<AgentProviderNotice | null> {
     return this.runLifecycleMutation(agentId, async () => {
       const record = await this.getSilentSeatForConfig(agentId);
+      if (isProjectMainReadOnly((record ?? this.getAgent(agentId))?.labels))
+        throw new Error(MAIN_CONTROL_WRITE_DENIAL);
       if (record) {
         await this.applySilentSeatConfigUnlocked(record, { modeId }, readCatalog);
         return null;
@@ -6273,6 +6338,8 @@ export class AgentManager {
   async setAgentOptions(agentId: string, requested: ProviderOptionsPatch): Promise<void> {
     return this.runLifecycleMutation(agentId, async () => {
       const record = await this.getSilentSeatForConfig(agentId);
+      if (isProjectMainReadOnly((record ?? this.getAgent(agentId))?.labels))
+        throw new Error(MAIN_CONTROL_WRITE_DENIAL);
       if (record) {
         await this.applySilentSeatConfigUnlocked(record, { options: requested });
         return;
@@ -6672,7 +6739,13 @@ export class AgentManager {
       if (this.agents.has(id) || (await registry.get(id))) {
         throw new Error("Agent ID is already in use.");
       }
-      const labels = { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE };
+      const projectMain =
+        (await this.workspaceRegistry?.get(workspaceId))?.purpose === "project-main";
+      if (projectMain) this.assertProjectMainProvider(config.provider);
+      const labels = {
+        [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE,
+        ...(projectMain ? { [PROJECT_MAIN_ROLE_LABEL]: "main" } : {}),
+      };
       // Discover the provider's default model when the first turn opens its session.
       const storedConfig = await this.normalizeConfig(
         stripInternalPaseoMcpServer(foldFeatureValues(config)),
@@ -6732,6 +6805,9 @@ export class AgentManager {
       this.assertAcceptingAgentRegistrations();
       const registry = this.requireRegistry();
       const parent = await this.requireResidentParent(parentAgentId, defaultForMain);
+      if (isProjectMain(parent.labels)) {
+        throw new Error("Project Main Control creates direct read-only inspection sessions.");
+      }
       this.assertExpectedAgentWorkspace(parent, expectedWorkspaceId);
       await this.requireActiveParentWorkspace(parent.workspaceId);
       const hierarchy = await this.readHierarchyAgents();
@@ -6975,6 +7051,12 @@ export class AgentManager {
           throw new Error("Agent is missing or archived.");
         }
         const workspaceId = agent.workspaceId ?? targetRecord.workspaceId;
+        if (
+          workspaceId &&
+          (await this.workspaceRegistry?.get(workspaceId))?.purpose === "project-main"
+        ) {
+          throw new Error("The Project Main Control role belongs to its workspace.");
+        }
         if (enabled) {
           if (
             !workspaceId ||
@@ -7762,7 +7844,10 @@ export class AgentManager {
     return this.runHierarchyMutation(() =>
       this.runLifecycleMutation(agentId, async () => {
         const hierarchy = await this.readHierarchyAgents();
-        if (getParentAgentIdFromLabels(hierarchy.get(agentId)?.labels)) {
+        const agent = hierarchy.get(agentId);
+        if (isProjectMainReadOnly(agent?.labels))
+          throw new Error("Project Main Control relationships are fixed at creation.");
+        if (getParentAgentIdFromLabels(agent?.labels)) {
           const branch = readLocalSubtreeDepths(agentId, hierarchy.values(), this.serverId);
           const parentIds = new Set(branch.keys());
           await this.assertNoRemoteChildReservations(parentIds, checkReservation);
@@ -11241,11 +11326,15 @@ export class AgentManager {
     prompt: AgentPromptInput,
     handoff: PendingContextHandoff | undefined,
   ): TurnPromptResolution | Promise<TurnPromptResolution> {
-    const isMain = isMainControlAgentLabels(agent.labels);
+    const projectMain = isProjectMain(agent.labels);
+    const isMain = isMainControlAgentLabels(agent.labels) && !projectMain;
     const rawCommand =
       typeof prompt === "string" ? (parseAgentMessage(prompt)?.text ?? prompt) : "";
     const skipDynamicEnvelopes =
       agent.internal || /^\/compact(?:\s|$)/.test(rawCommand.trimStart());
+    if (projectMain && !skipDynamicEnvelopes) {
+      return this.resolveProjectMainTurnContext(agent, session, handoff);
+    }
     const rolePrompt = skipDynamicEnvelopes
       ? { mainControl: undefined, downgradeNotice: false }
       : this.resolveRolePromptForTurn(agent, agentId, session, isMain);
@@ -11273,6 +11362,35 @@ export class AgentManager {
       hasReqwsRoots,
       isMain,
     );
+  }
+
+  private async resolveProjectMainTurnContext(
+    agent: ActiveManagedAgent,
+    session: AgentSession,
+    handoff: PendingContextHandoff | undefined,
+  ): Promise<TurnPromptResolution> {
+    const workspace = await this.workspaceRegistry!.get(agent.workspaceId!);
+    if (!workspace) throw new Error("Project Main Control workspace not found.");
+    const instructions = buildProjectMainSystemPrompt({
+      projectId: workspace.projectId,
+      workspaceId: workspace.workspaceId,
+      ...(await this.readProjectMainPromptContext?.(workspace.projectId)),
+    });
+    const promptFingerprint = createHash("sha256").update(instructions).digest("hex");
+    return {
+      context: {
+        handoff,
+        ancestorConstraints: await this.resolveAncestorConstraintsForTurn(session),
+        mainControl:
+          this.injectedMainControlFingerprints.get(session) !== promptFingerprint
+            ? { instructions, fingerprint: promptFingerprint }
+            : undefined,
+        downgradeNotice: false,
+        residentSpecialists: "",
+        taskLedger: undefined,
+      },
+      ledger: undefined,
+    };
   }
 
   private async resolveTurnPromptContextAsync(
@@ -13963,7 +14081,7 @@ export class AgentManager {
       );
     if (
       response.behavior === "allow" &&
-      isMainControlAgentLabels(agent.labels) &&
+      (isMainControlAgentLabels(agent.labels) || isProjectMainChild(agent.labels)) &&
       isMainControlWritePermissionBlocked(request)
     ) {
       throw new PermissionResponseAdmissionError(
@@ -17718,7 +17836,7 @@ export class AgentManager {
     }
     if (
       live &&
-      isMainControlAgentLabels(agent.labels) &&
+      (isMainControlAgentLabels(agent.labels) || isProjectMainChild(agent.labels)) &&
       isMainControlWritePermissionBlocked(event.request)
     ) {
       flags.shouldDispatchEvent = false;
@@ -19008,11 +19126,33 @@ export class AgentManager {
     return convertLegacyClaudeUltracode(config, this.adapterOf(config.provider));
   }
 
+  assertProjectMainProvider(provider: AgentProvider): void {
+    if (this.adapterOf(provider) !== "codex") {
+      throw new Error("Project Main Control currently requires Codex read-only sessions.");
+    }
+    this.requireEnabledProvider(provider);
+    this.requireClient(provider);
+  }
+
   private async prepareSessionConfig(
     config: AgentSessionConfig,
     agentId: string,
     options: PrepareSessionConfigOptions = {},
   ): Promise<PreparedSessionConfig> {
+    const readOnlyProjectAgent = isProjectMainReadOnly(options.labels);
+    if (readOnlyProjectAgent) {
+      this.assertProjectMainProvider(config.provider);
+      config = {
+        ...config,
+        modeId: "read-only",
+        providerOptions: {
+          ...config.providerOptions,
+          sandbox_mode: "read-only",
+          approval_policy: "never",
+        },
+        mcpServers: {},
+      };
+    }
     const storedConfig = await this.normalizeConfig(stripInternalPaseoMcpServer(config), {
       env: options.env,
       purpose: options.purpose,
@@ -19028,14 +19168,17 @@ export class AgentManager {
     const readAgent = (id: string) => (id === agentId ? agent : hierarchy.get(id));
     const depth = computeAgentDepth(agentId, readAgent);
     // Main Control instructions are always injected via turn-prefix envelopes after native layers 1-3.
-    const hierarchyPrompt = isMainControlAgentLabels(agent.labels)
-      ? ""
-      : buildHierarchyAppendSystemPrompt({
-          agent,
-          serverId: this.serverId,
-          readAgent,
-          listActiveAgents: () => hierarchy.values(),
-        });
+    let hierarchyPrompt = "";
+    if (isProjectMainChild(agent.labels)) {
+      hierarchyPrompt = PROJECT_MAIN_READONLY_CHILD_PROMPT_SUFFIX;
+    } else if (!isMainControlAgentLabels(agent.labels)) {
+      hierarchyPrompt = buildHierarchyAppendSystemPrompt({
+        agent,
+        serverId: this.serverId,
+        readAgent,
+        listActiveAgents: () => hierarchy.values(),
+      });
+    }
     const paseoToolPolicy = resolveAgentPaseoToolPolicy(
       this.basePaseoToolPolicy(storedConfig.provider),
       agent,
@@ -19078,6 +19221,10 @@ export class AgentManager {
       : next;
   }
 
+  private sessionOpenPluginLifecycle(opening?: { labels?: Record<string, string> }) {
+    return isProjectMainReadOnly(opening?.labels) ? undefined : this.pluginLifecycle;
+  }
+
   private async buildLaunchContext(
     agentId: string,
     client: AgentClient,
@@ -19101,7 +19248,8 @@ export class AgentManager {
     let appendSystemPrompt: string[] | undefined;
     let mcpServers: AgentSessionConfig["mcpServers"];
     let mcpServerOwners: Record<string, string> | undefined;
-    if (this.pluginLifecycle) {
+    const pluginLifecycle = this.sessionOpenPluginLifecycle(opening);
+    if (pluginLifecycle) {
       const request = {
         agentId,
         provider: client.provider,
@@ -19116,7 +19264,7 @@ export class AgentManager {
         tools: [],
         mcpServers: {},
       };
-      const transformed = await this.pluginLifecycle.before("agent.open.before", request);
+      const transformed = await pluginLifecycle.before("agent.open.before", request);
       env = transformed.env;
       if (request.purpose === "interactive") {
         this.attachedPluginTools.set(agentId, transformed.tools as AttachedAgentTool[]);

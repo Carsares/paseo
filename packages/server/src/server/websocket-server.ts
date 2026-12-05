@@ -2055,7 +2055,7 @@ export class VoiceAssistantWebSocketServer {
 
   getWorkspaceSituation(
     workspaceId: string,
-    mainAgentId: string,
+    mainAgentId: string | null,
     options: WorkspaceSituationOptions,
   ): Promise<WorkspaceSituation> {
     return readWorkspaceSituation(
@@ -2068,7 +2068,8 @@ export class VoiceAssistantWebSocketServer {
         getReadState: (scope) => this.topicReadState.getState(scope),
         getTimeline: (agentId) => this.agentManager.fetchTimeline(agentId, { limit: 0 }),
         listAgents: () => this.agentManager.listAgents({ includeParentReports: true }),
-        listStoredAgents: () => this.agentStorage.listByWorkspaces([workspaceId]),
+        listStoredAgents: (includeArchived) =>
+          this.agentStorage.listByWorkspaces([workspaceId], { includeArchived }),
         readTaskParticipantReuse: (...args) => this.agentManager.readTaskParticipantReuse(...args),
       },
       workspaceId,
@@ -3465,6 +3466,7 @@ export class VoiceAssistantWebSocketServer {
         // COMPAT(workspaceSetupRun): added in v0.7.3, remove gate after 2027-09-02.
         workspaceSetupRun: true,
         workspaceSetupObservation: true,
+        projectMainControl: true,
         mainControlAuxiliaryModel: true,
         workspaceTaskLedger: true,
         workspaceBlockerDispositions: true,

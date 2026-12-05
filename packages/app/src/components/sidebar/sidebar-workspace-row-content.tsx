@@ -2,7 +2,7 @@ import { memo, useMemo, useCallback, useState, type ReactNode } from "react";
 import { Text, View, type ViewStyle } from "react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
-import { CircleAlert, Folder, FolderGit2, Monitor } from "lucide-react-native";
+import { CircleAlert, Folder, FolderGit2, Shield, Monitor } from "lucide-react-native";
 import { ProjectStatusIndicator } from "@/components/sidebar/project-leading-visual";
 import type { SidebarSurfaceBackdrop } from "@/styles/surface-backdrop";
 import {
@@ -131,6 +131,17 @@ function shouldLeadingSlotShowUnread(input: {
   );
 }
 
+function getSidebarWorkspaceLabel(
+  workspace: SidebarWorkspaceEntry,
+  workspaceTitleSource: Parameters<
+    typeof resolveSidebarWorkspacePrimaryLabel
+  >[0]["workspaceTitleSource"],
+  t: ReturnType<typeof useTranslation>["t"],
+) {
+  if (workspace.purpose === "project-main") return t("sidebar.project.mainControl.label");
+  return resolveSidebarWorkspacePrimaryLabel({ workspace, workspaceTitleSource });
+}
+
 export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowContent({
   workspace,
   hostBadge,
@@ -177,7 +188,8 @@ export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowConte
   const {
     settings: { workspaceTitleSource },
   } = useAppSettings();
-  const workspaceLabel = resolveSidebarWorkspacePrimaryLabel({ workspace, workspaceTitleSource });
+  const projectMain = workspace.purpose === "project-main";
+  const workspaceLabel = getSidebarWorkspaceLabel(workspace, workspaceTitleSource, t);
   // The workspace carries label names; their colors live in its host's catalog, so the row is
   // where the two meet — the meta line is handed finished definitions.
   const labels = useWorkspaceLabelDefinitions(workspace.serverId, workspace.labels);
@@ -230,6 +242,7 @@ export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowConte
           <WorkspaceStatusIndicator
             bucket={statusBucket}
             workspaceKind={workspace.workspaceKind}
+            projectMain={projectMain}
             workspaceKey={workspace.workspaceKey}
             showUnread={leadingSlotShowsUnread}
             unreadLabel={unreadLabel}
@@ -288,6 +301,7 @@ export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowConte
 function WorkspaceStatusIndicator({
   bucket,
   workspaceKind,
+  projectMain = false,
   workspaceKey,
   showUnread = false,
   unreadLabel = "Unread",
@@ -296,6 +310,7 @@ function WorkspaceStatusIndicator({
 }: {
   bucket: SidebarWorkspaceEntry["statusBucket"];
   workspaceKind: SidebarWorkspaceEntry["workspaceKind"];
+  projectMain?: boolean;
   workspaceKey: string;
   showUnread?: boolean;
   unreadLabel?: string;
@@ -344,6 +359,13 @@ function WorkspaceStatusIndicator({
   }
 
   if (bucket === "attention" || bucket === "done") {
+    if (projectMain) {
+      return (
+        <View style={styles.workspaceStatusDot}>
+          <DensityIcon icon={Shield} size="sm" color="foregroundMuted" />
+        </View>
+      );
+    }
     // An idle row still gets a dot rather than an empty slot. Nested rows are marked as
     // workspaces by indentation alone, and with nothing in the leading slot the rail has no
     // edge to read against — a workspace carrying its own glyph starts looking like a project

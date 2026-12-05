@@ -314,6 +314,7 @@ import {
 import { resolveWorkspaceIdForPath } from "./resolve-workspace-id-for-path.js";
 import {
   captureWorkspaceArchivePermit,
+  createPersistedWorkspaceRecord,
   isWorkspaceArchivePending,
   resolveProjectDisplayName,
   resolveWorkspaceDisplayName,
@@ -817,6 +818,7 @@ export async function enqueueRecoverableAgentMessage(
   validateExtraDispatch?: () => Promise<void>,
 ) {
   const parent = message.directParent;
+  const projectMainWorkspaceId = message.projectMainDispatchWorkspaceId;
   const scope = message.topicDelegation;
   const delegations = context.agentManager.topicDelegations;
   const dispatch =
@@ -846,7 +848,7 @@ export async function enqueueRecoverableAgentMessage(
         }
       : undefined;
   const validateDispatch =
-    parent || restoring || validateExtraDispatch
+    parent || restoring || validateExtraDispatch || projectMainWorkspaceId
       ? async () => {
           if (parent)
             await validateDirectParentPrompt(
@@ -858,6 +860,13 @@ export async function enqueueRecoverableAgentMessage(
           if (restoring) {
             const stored = await context.agentStorage.get(agentId);
             if (!stored || stored.archivedAt) throw new Error("Queued recipient is unavailable");
+          }
+          if (projectMainWorkspaceId) {
+            await context.agentManager.assertProjectMainDispatch(
+              message.source.agentId,
+              agentId,
+              projectMainWorkspaceId,
+            );
           }
           await validateExtraDispatch?.();
         }
@@ -8236,9 +8245,12 @@ export class Session {
         )
       : undefined;
     try {
+      if (request.purpose) this.assertProjectMainCreationAllowed(request);
       this.assertWorkspaceCreationWithAgentsAllowed(request);
       const agentInput = request.agent;
       const mainAgentInput = request.mainAgent;
+      if (request.purpose === "project-main")
+        this.agentManager.assertProjectMainProvider(mainAgentInput!.config.provider);
       const topicAgent = request.topic ? agentInput : undefined;
       const promptReceipt = topicAgent ? firstQuestionReceipt(topicAgent) : {};
       const resolveAgentCwd = async (
@@ -8295,7 +8307,10 @@ export class Session {
           },
           createMainAgent: mainAgentInput
             ? async (workspace, agentId) => {
-                const config = await resolveAgentCwd(mainAgentInput.config, workspace);
+                const config =
+                  workspace.purpose === "project-main"
+                    ? { ...mainAgentInput.config, cwd: workspace.workspaceDirectory! }
+                    : await resolveAgentCwd(mainAgentInput.config, workspace);
                 const finish = this.reserveWorkspaceMove(workspace.id);
                 try {
                   const storedWorkspace = await this.requireMoveSourceWorkspace(workspace.id);
@@ -10255,6 +10270,7 @@ export class Session {
       projectCustomIconRevision: resolvedProjectRecord?.customIconRevision ?? null,
       projectRootPath: resolvedProjectRecord?.rootPath ?? workspace.cwd,
       workspaceDirectory: workspace.cwd,
+      purpose: workspace.purpose,
       setupStatus: this.workspaceSetupObservation.status(workspace),
       worktreeSlug,
       projectKind: (resolvedProjectRecord?.kind ?? "directory") === "git" ? "git" : "non_git",
@@ -10274,7 +10290,10 @@ export class Session {
       activityAt: null,
       createdAt: workspace.createdAt,
       diffStat,
-      scripts: await this.buildWorkspaceScriptPayloadSnapshot(workspace, resolvedProjectRecord),
+      scripts:
+        workspace.purpose === "project-main"
+          ? []
+          : await this.buildWorkspaceScriptPayloadSnapshot(workspace, resolvedProjectRecord),
       ...(resolvedProjectRecord
         ? {
             project: await this.buildProjectPlacementForWorkspace(workspace, resolvedProjectRecord),
@@ -11648,6 +11667,26 @@ export class Session {
     }
   }
 
+  private assertProjectMainCreationAllowed(
+    request: Extract<SessionInboundMessage, { type: "workspace.create.request" }>,
+  ): void {
+    if (
+      request.source.kind !== "directory" ||
+      !request.source.projectId ||
+      !request.mainAgent ||
+      request.agent ||
+      request.topic ||
+      request.background ||
+      request.firstAgentContext ||
+      request.internal
+    ) {
+      throw new SessionRequestError(
+        "invalid_request",
+        "Project Main Control requires a project and one Main Session.",
+      );
+    }
+  }
+
   private assertWorkspaceCreationWithAgentsAllowed(
     request: Extract<SessionInboundMessage, { type: "workspace.create.request" }>,
   ): void {
@@ -11791,6 +11830,25 @@ export class Session {
       throw new Error(
         "Public internal workspaces were removed; use background workspace creation.",
       );
+    if (request.purpose === "project-main") {
+      const project = await this.projectRegistry.get(request.source.projectId!);
+      if (!project || project.archivedAt) throw new Error("Project not found.");
+      const now = new Date().toISOString();
+      const workspace = createPersistedWorkspaceRecord({
+        purpose: request.purpose,
+        projectId: project.projectId,
+        workspaceId: workspaceId ?? generateWorkspaceId(),
+        cwd: project.rootPath,
+        kind: "directory",
+        displayName: "Project Main Control",
+        createdAt: now,
+        updatedAt: now,
+      });
+      await this.workspaceRegistry.upsert(workspace);
+      const descriptor = await this.describeWorkspaceRecord(workspace, project);
+      await this.emitCreatedWorkspaceUpdate(descriptor);
+      return descriptor;
+    }
     const originalSource = request.source;
     if (originalSource.kind === "worktree") assertFixedStartPointSource(originalSource);
     let creationRequest = request;

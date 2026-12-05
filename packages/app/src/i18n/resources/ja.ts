@@ -1645,6 +1645,11 @@ export const ja: TranslationResources = {
       openProjectSettings: "プロジェクト設定を開く",
     },
     project: {
+      mainControl: {
+        create: "プロジェクト主制御を作成",
+        label: "プロジェクト主制御 · 読み取り専用",
+        failed: "プロジェクト主制御を作成できませんでした。",
+      },
       actions: {
         menu: "プロジェクトアクション",
         openSettings: "プロジェクト設定を開く",

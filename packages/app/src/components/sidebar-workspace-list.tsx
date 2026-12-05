@@ -70,7 +70,8 @@ import {
   type SidebarWorkspacePlacement,
 } from "@/hooks/use-sidebar-workspaces-list";
 import { useSidebarOrderStore } from "@/stores/sidebar-order-store";
-import { useSessionStore } from "@/stores/session-store";
+import { normalizeWorkspaceDescriptor, useSessionStore } from "@/stores/session-store";
+import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
 import {
   hasActiveSidebarLabelFilter,
   useSidebarViewStore,
@@ -289,6 +290,7 @@ interface ProjectHeaderRowProps {
   isArchiving?: boolean;
   menuController: ReturnType<typeof useContextMenu> | null;
   onRemoveProject?: () => void;
+  onCreateProjectMain?: () => void;
   removeProjectStatus?: "idle" | "pending";
   dragHandleProps?: DraggableListDragHandleProps;
 }
@@ -442,6 +444,7 @@ function ProjectRowTrailingActions({
   isProjectActive,
   onBeginWorkspaceSetup,
   onRemoveProject,
+  onCreateProjectMain,
   removeProjectStatus,
 }: {
   projectViewKey: string;
@@ -454,6 +457,7 @@ function ProjectRowTrailingActions({
   isProjectActive: boolean;
   onBeginWorkspaceSetup: () => void;
   onRemoveProject?: () => void;
+  onCreateProjectMain?: () => void;
   removeProjectStatus: "idle" | "pending" | "success";
 }) {
   const actionsVisible = isHovered || platformIsNative || isMobileBreakpoint;
@@ -478,6 +482,7 @@ function ProjectRowTrailingActions({
             settingsTarget={settingsTarget}
             projectPath={projectPath}
             onRemoveProject={onRemoveProject}
+            onCreateProjectMain={onCreateProjectMain}
             removeProjectStatus={removeProjectStatus}
           />
         </View>
@@ -506,12 +511,14 @@ function ProjectKebabMenu({
   settingsTarget,
   projectPath,
   onRemoveProject,
+  onCreateProjectMain,
   removeProjectStatus,
 }: {
   projectViewKey: string;
   settingsTarget: { serverId: string; projectId: string } | null;
   projectPath: string;
   onRemoveProject: () => void;
+  onCreateProjectMain?: () => void;
   removeProjectStatus: "idle" | "pending" | "success";
 }) {
   const { t } = useTranslation();
@@ -533,6 +540,7 @@ function ProjectKebabMenu({
           settingsTarget={settingsTarget}
           projectPath={projectPath}
           onRemoveProject={onRemoveProject}
+          onCreateProjectMain={onCreateProjectMain}
           removeProjectStatus={removeProjectStatus}
         />
       </DropdownMenuContent>
@@ -561,6 +569,7 @@ function ProjectMenuItems({
   settingsTarget,
   projectPath,
   onRemoveProject,
+  onCreateProjectMain,
   removeProjectStatus,
 }: {
   surface: ProjectMenuSurface;
@@ -568,6 +577,7 @@ function ProjectMenuItems({
   settingsTarget: { serverId: string; projectId: string } | null;
   projectPath: string;
   onRemoveProject: () => void;
+  onCreateProjectMain?: () => void;
   removeProjectStatus: "idle" | "pending" | "success";
 }) {
   const { t } = useTranslation();
@@ -590,6 +600,15 @@ function ProjectMenuItems({
 
   return (
     <>
+      {onCreateProjectMain ? (
+        <ProjectMenuItem
+          surface={surface}
+          testID={`sidebar-project-menu-create-main-${projectViewKey}`}
+          onSelect={onCreateProjectMain}
+        >
+          {t("sidebar.project.mainControl.create")}
+        </ProjectMenuItem>
+      ) : null}
       {settingsTarget ? (
         <ProjectMenuItem
           surface={surface}
@@ -905,6 +924,7 @@ function ProjectHeaderRow({
   isArchiving = false,
   menuController,
   onRemoveProject,
+  onCreateProjectMain,
   removeProjectStatus = "idle",
   dragHandleProps,
 }: ProjectHeaderRowProps) {
@@ -1018,6 +1038,7 @@ function ProjectHeaderRow({
         isProjectActive={isProjectActive}
         onBeginWorkspaceSetup={handleBeginWorkspaceSetup}
         onRemoveProject={onRemoveProject}
+        onCreateProjectMain={onCreateProjectMain}
         removeProjectStatus={removeProjectStatus}
       />
       {showShortcutBadge && shortcutNumber !== null ? (
@@ -1089,6 +1110,7 @@ function ProjectHeaderRow({
           settingsTarget={settingsTarget}
           projectPath={projectPath}
           onRemoveProject={onRemoveProject}
+          onCreateProjectMain={onCreateProjectMain}
           removeProjectStatus={removeProjectStatus}
         />
       </ContextMenuContent>
@@ -1629,6 +1651,16 @@ function ProjectBlock({
   supportsPinningByServerId: ReadonlyMap<string, boolean>;
   onToggleWorkspacePin: ToggleSidebarWorkspacePin;
 }) {
+  const { projectMain, ordinaryWorkspaces } = useMemo(() => {
+    const isProjectMainWorkspace = ({ workspaceKey }: SidebarWorkspacePlacement) =>
+      workspaceEntriesByKey.get(workspaceKey)?.purpose === "project-main";
+    return {
+      projectMain: project.workspaces.find(isProjectMainWorkspace),
+      ordinaryWorkspaces: project.workspaces.filter(
+        (workspace) => !isProjectMainWorkspace(workspace),
+      ),
+    };
+  }, [project.workspaces, workspaceEntriesByKey]);
   const visibilityPolicy = useMemo(
     () =>
       createUnreadAwareWorkspaceVisibilityPolicy<SidebarWorkspacePlacement>(
@@ -1642,7 +1674,7 @@ function ProjectBlock({
     visibleItems: visibleWorkspaces,
     canToggle: canToggleWorkspaces,
   } = useLimitedSidebarGroup({
-    items: project.workspaces,
+    items: ordinaryWorkspaces,
     selection: selectionEnabled ? activeWorkspaceSelection : null,
     expanded: workspacesExpanded,
     policy: visibilityPolicy,
@@ -1711,8 +1743,8 @@ function ProjectBlock({
           hostBadge={hostBadgeByServerId.get(item.serverId) ?? null}
           shortcutNumber={shortcutIndexByWorkspaceKey.get(item.workspaceKey) ?? null}
           showShortcutBadge={showShortcutBadges}
-          canCopyBranchName={project.projectKind === "git"}
-          canPin={supportsPinningByServerId.get(item.serverId) === true}
+          canCopyBranchName={item !== projectMain && project.projectKind === "git"}
+          canPin={item !== projectMain && supportsPinningByServerId.get(item.serverId) === true}
           onToggleWorkspacePin={onToggleWorkspacePin}
           isCreating={creatingWorkspaceIds.has(item.workspaceId)}
           hasUnread={unreadWorkspaceKeys.has(item.workspaceKey)}
@@ -1727,6 +1759,7 @@ function ProjectBlock({
     },
     [
       project.projectKind,
+      projectMain,
       onToggleWorkspacePin,
       supportsPinningByServerId,
       activeWorkspaceSelection,
@@ -1767,6 +1800,43 @@ function ProjectBlock({
   const toast = useToast();
   const { t } = useTranslation();
   const [isRemovingProject, setIsRemovingProject] = useState(false);
+  const [isCreatingProjectMain, setIsCreatingProjectMain] = useState(false);
+  const projectServerIds = useMemo(
+    () => project.hosts.map(({ serverId }) => serverId),
+    [project.hosts],
+  );
+  const projectMainSupport = useHostFeatureMap(projectServerIds, "projectMainControl");
+  const projectMainTarget = project.hosts.find(({ serverId }) => projectMainSupport.get(serverId));
+
+  const handleCreateProjectMain = useCallback(async () => {
+    if (!projectMainTarget || projectMain || isCreatingProjectMain) return;
+    const { serverId, projectId, iconWorkingDir } = projectMainTarget;
+    const runtime = getHostRuntimeStore();
+    const client = runtime.getClient(serverId);
+    if (!client) {
+      toast.error(t("sidebar.project.toasts.hostDisconnected"));
+      return;
+    }
+    setIsCreatingProjectMain(true);
+    try {
+      const result = await client.createWorkspace({
+        purpose: "project-main",
+        source: { kind: "directory", path: iconWorkingDir, projectId },
+        mainAgent: { config: { provider: "codex", cwd: iconWorkingDir } },
+      });
+      if (result.error || !result.workspace)
+        throw new Error(result.error ?? t("sidebar.project.mainControl.failed"));
+      runtime.acceptWorkspaceSnapshots(serverId, [normalizeWorkspaceDescriptor(result.workspace)]);
+      if (result.mainAgent)
+        runtime.acceptAgentSnapshot(serverId, normalizeAgentSnapshot(result.mainAgent, serverId));
+      onWorkspacePress?.();
+      navigateToWorkspace({ serverId, workspaceId: result.workspace.id });
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : t("sidebar.project.mainControl.failed"));
+    } finally {
+      setIsCreatingProjectMain(false);
+    }
+  }, [projectMainTarget, projectMain, isCreatingProjectMain, toast, t, onWorkspacePress]);
 
   const handleRemoveProject = useCallback(() => {
     if (isRemovingProject) {
@@ -1830,7 +1900,7 @@ function ProjectBlock({
 
   let projectChildren = null;
   if (!collapsed) {
-    if (project.workspaces.length > 0) {
+    if (ordinaryWorkspaces.length > 0) {
       const leadingWorkspaceRow = leadingWorkspace ? renderWorkspaceRow(leadingWorkspace) : null;
       projectChildren = (
         <>
@@ -1886,7 +1956,7 @@ function ProjectBlock({
     <View
       role="group"
       accessibilityLabel={displayName}
-      style={projectChildren ? styles.projectBlockExpanded : undefined}
+      style={projectMain || projectChildren ? styles.projectBlockExpanded : undefined}
     >
       <ProjectHeaderRow
         project={project}
@@ -1908,10 +1978,16 @@ function ProjectBlock({
         isArchiving={isRemovingProject}
         menuController={null}
         onRemoveProject={handleRemoveProject}
+        onCreateProjectMain={
+          !projectMain && projectMainTarget && !isCreatingProjectMain
+            ? handleCreateProjectMain
+            : undefined
+        }
         removeProjectStatus={isRemovingProject ? "pending" : "idle"}
         dragHandleProps={dragHandleProps}
       />
 
+      {projectMain ? renderWorkspaceRow(projectMain) : null}
       {projectChildren}
     </View>
   );

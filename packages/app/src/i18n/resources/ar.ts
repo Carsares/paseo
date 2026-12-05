@@ -1632,6 +1632,11 @@ export const ar: TranslationResources = {
       openProjectSettings: "افتح إعدادات المشروع",
     },
     project: {
+      mainControl: {
+        create: "إنشاء جلسة التحكم الرئيسية للمشروع",
+        label: "جلسة التحكم الرئيسية للمشروع · للقراءة فقط",
+        failed: "تعذّر إنشاء جلسة التحكم الرئيسية للمشروع.",
+      },
       actions: {
         menu: "إجراءات المشروع",
         openSettings: "افتح إعدادات المشروع",
