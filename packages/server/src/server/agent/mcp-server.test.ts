@@ -3551,6 +3551,9 @@ describe("create_agent MCP tool", () => {
       cwd: existingCwd,
       workspaceId: "wks_parent",
       provider: "claude",
+      availableModes: [
+        { id: "bypassPermissions", label: "Bypass permissions", isUnattended: true },
+      ],
       currentModeId: "bypassPermissions",
     } as ManagedAgent);
     spies.agentManager.createAgent.mockResolvedValue({
@@ -3650,18 +3653,16 @@ describe("create_agent MCP tool", () => {
       expect.any(Object),
     );
 
-    await registeredTool(server, "create_agent").handler({
-      ...subagentCurrentWorkspace(),
-      title: "Claude child",
-      provider: "claude/sonnet",
-      initialPrompt: "Do work",
-      settings: { modeId: "default" },
-    });
-    expect(spies.agentManager.createAgent).toHaveBeenLastCalledWith(
-      expect.not.objectContaining({ providerOptions: expect.anything() }),
-      undefined,
-      expect.any(Object),
-    );
+    await expect(
+      registeredTool(server, "create_agent").handler({
+        ...subagentCurrentWorkspace(),
+        title: "Claude child",
+        provider: "claude/sonnet",
+        initialPrompt: "Do work",
+        settings: { modeId: "default" },
+      }),
+    ).rejects.toThrow("Cannot map the parent's permission settings");
+    expect(spies.agentManager.createAgent).toHaveBeenCalledTimes(1);
   });
 
   it("inherits the parent's workspaceId when an MCP child is created in the parent's working tree", async () => {
@@ -3870,6 +3871,9 @@ describe("create_agent MCP tool", () => {
       cwd: existingCwd,
       workspaceId: "wks_parent",
       provider: "claude",
+      availableModes: [
+        { id: "bypassPermissions", label: "Bypass permissions", isUnattended: true },
+      ],
       currentModeId: "bypassPermissions",
     } as ManagedAgent;
     spies.agentManager.getAgent.mockReturnValue(parentAgent);
@@ -3923,6 +3927,9 @@ describe("create_agent MCP tool", () => {
       cwd: existingCwd,
       workspaceId: "wks_parent",
       provider: "claude",
+      availableModes: [
+        { id: "bypassPermissions", label: "Bypass permissions", isUnattended: true },
+      ],
       currentModeId: "bypassPermissions",
     } as ManagedAgent);
     spies.agentManager.createAgent.mockResolvedValue({

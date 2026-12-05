@@ -43,3 +43,18 @@ export function withModelMetric(
   if (!model || metrics.some((metric) => metric.label.toLowerCase() === "model")) return metrics;
   return [{ label: "Model", value: model }, ...metrics];
 }
+
+const orchestrationDurationFields = {
+  impl: "impl_ms",
+  gate: "gate_ms",
+  review_r1: "review_r1_ms",
+  repair: "repair_ms",
+  review_r2: "review_r2_ms",
+  human_wait: "human_wait_ms",
+} as const;
+
+export function orchestrationDuration(phase: string | undefined, startMs: number, endMs: number) {
+  if (!phase || !Object.hasOwn(orchestrationDurationFields, phase)) return;
+  const field = orchestrationDurationFields[phase as keyof typeof orchestrationDurationFields];
+  return { [field]: Math.max(0, endMs - startMs) };
+}

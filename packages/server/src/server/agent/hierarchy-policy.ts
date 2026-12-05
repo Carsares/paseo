@@ -27,6 +27,7 @@ import type { ProviderPaseoToolsPolicy } from "@getpaseo/protocol/provider-confi
 import type { WorkspaceTopic } from "@getpaseo/protocol/messages";
 import type { AgentPermissionRequest } from "./agent-sdk-types.js";
 import {
+  DISPATCH_GUIDANCE,
   buildLeadPlaybookContract,
   buildMainControlPlaybookGuidance,
 } from "./orchestration-playbooks.js";
@@ -392,6 +393,42 @@ const MAIN_CONTROL_TOOLS: readonly string[] = [
   "assign_topic_attribution",
 ];
 
+const LEVEL_ONE_TOOLS = [
+  "create_agent",
+  "send_agent_prompt",
+  "send_peer_message",
+  "report_to_parent",
+  "update_agent",
+  "archive_agent",
+  "reset_agent_session",
+  "get_agent_activity",
+  "get_agent_status",
+  "list_agents",
+  "list_profiles",
+  "list_providers",
+  "inspect_provider",
+  "list_workspaces",
+  "list_hosts",
+  "browser_list_hosts",
+  "browser_list_tabs",
+  "browser_new_tab",
+  "browser_close_tab",
+  "browser_navigate",
+  "browser_snapshot",
+  "browser_screenshot",
+  "browser_click",
+  "browser_fill",
+  "browser_type",
+  "browser_select",
+  "browser_keypress",
+  "browser_scroll",
+  "browser_wait",
+  "browser_logs",
+  "browser_hover",
+  "set_agent_mode",
+  "respond_to_permission",
+];
+
 export interface PaseoToolPolicy extends ProviderPaseoToolsPolicy {
   allowedTools?: readonly string[];
 }
@@ -437,6 +474,7 @@ export function applyHierarchyPaseoToolPolicy(
 ): PaseoToolPolicy | undefined {
   const mainControl = isMainControlAgentLabels(labels);
   const levelTwo = depth >= MAX_SUBAGENT_DEPTH;
+  if (!mainControl && depth === 1) return { ...policy, allowedTools: LEVEL_ONE_TOOLS };
   if (!mainControl && !levelTwo) return policy;
   return {
     ...policy,
@@ -507,6 +545,7 @@ export function buildHierarchyAppendSystemPrompt({
         })
       : [
           `Role: Level-1 Module Lead (Flexible Mode) under Main Control Agent ${parent.id}.`,
+          DISPATCH_GUIDANCE,
           "Refine the task's requirements, edge cases, and file boundaries. For small-to-medium single-module tasks, complete the investigation, changes, and targeted verification yourself without spawning unnecessary Level-2 Sub-Agents. Use create_agent to spawn Level-2 Sub-Agents only for cross-module parallel implementation or when the task explicitly requires role-isolated independent review or blind verification.",
         ];
   }
@@ -543,10 +582,9 @@ export function buildMainControlInstructions(mainControlSystemPrompt?: string): 
     "Role: Workspace Main Control Coordinator. Coordinate work and stay read-only regardless of provider mode. Delegate source, log, and data inspection, shell commands, builds, tests, and all writes.",
     `Use only these Paseo orchestration tools: ${MAIN_CONTROL_TOOLS.join(", ")}. Call list_profiles to select the preset whose description fits the task and its authorized scope.`,
     "Reuse a matching Workspace Resident Specialist with send_agent_prompt. Use reset_agent_session for a fresh conversation with the same specialist when needed.",
-    'For other tasks, use create_agent with parentReporting: "explicit" and notifyOnFinish: false to create one direct Level-1 lead by default; only create multiple independent direct Level-1 leads when the user explicitly requests multi-track parallel work or independent blind reviews.',
+    'For other tasks, use create_agent with parentReporting: "explicit" and notifyOnFinish: false to create one direct Level-1 lead by default; use a flat pair for 4–8 files or when the user explicitly requests multi-track parallel work or independent blind reviews.',
     "When the user authorizes a recurring schedule, use create_schedule. Each run starts a new agent in a separate workspace. Never attach a schedule or heartbeat to Main Control or create a subagent to host the schedule.",
     ...buildMainControlPlaybookGuidance(),
-    "For every task, cap the review or review-and-fix stage at two rounds total. Pass this limit to the lead and never start a third round. If issues remain after round two, stop the stage immediately and summarize the unresolved issues for the user to decide or address in the next phase.",
     "Coordinate through that lead with send_agent_prompt and update_agent. Keep notifyOnFinish: false for follow-ups. End your turn to wait for the lead to call report_to_parent with the outcome or a blocking question. Do not poll or use a blocking wait.",
     "Explicit reports are delivered to the direct parent. Use the returned result to answer the user's request.",
     "When this turn only delegates, use create_agent or send_agent_prompt and reply with a brief one-sentence acknowledgement describing the assignment.",

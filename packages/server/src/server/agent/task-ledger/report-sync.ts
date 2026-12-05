@@ -49,7 +49,7 @@ export function shouldBypassMainControlWakeup(check: MainControlWakeupCheck): bo
 function isEligibleBypassCandidate(check: MainControlWakeupCheck): boolean {
   if (!isExplicitTopicMainReport(check)) return false;
   if (check.sourceKind === "peer-workspace-message") return false;
-  if (check.status !== "completed" && check.status !== "blocked") return false;
+  if (check.status !== "completed") return false;
   if (check.shouldHoldInbox || check.hasBufferedTaskReports) return false;
   return (
     check.escalateToParent !== true &&
@@ -65,7 +65,6 @@ function canBypassTaskReport(
   if (!isActiveWorkspaceTask(task) || task.leadAgentId !== check.childAgentId) return false;
   if ((task.leadServerId ?? check.localServerId) !== check.childServerId) return false;
   if (hasReportFileConflict(task, check)) return false;
-  if (check.status === "blocked") return true;
   if (task.decisionRef) return false;
   return task.closure?.verification?.state !== "failed";
 }

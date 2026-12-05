@@ -51,8 +51,7 @@ describe("task report wakeup", () => {
     expect(shouldBypassMainControlWakeup({ ...check, tasks: [task, peer] })).toBe(false);
   });
 
-  it("allows all four single-topic bypass categories", () => {
-    // 1. Lightweight untasked msg:<root> completion
+  it("allows lightweight and verifying completions", () => {
     expect(
       shouldBypassMainControlWakeup({
         ...eligible,
@@ -61,19 +60,10 @@ describe("task report wakeup", () => {
         rootMessageId: "root-msg-1",
       }),
     ).toBe(true);
-    // 3. Verifying task single-lead completion (when verification did not fail)
     expect(
       shouldBypassMainControlWakeup({
         ...eligible,
         task: { ...task, status: "verifying" },
-      }),
-    ).toBe(true);
-    // 4. Routine single-lead blocked question without @主控 or escalateToParent
-    expect(
-      shouldBypassMainControlWakeup({
-        ...eligible,
-        status: "blocked",
-        summary: "Should we enable feature X by default?",
       }),
     ).toBe(true);
   });
@@ -95,6 +85,7 @@ describe("task report wakeup", () => {
       touchedFiles: ["src/shared.ts"],
       tasks: [{ ...task, taskId: "peer", touchedFiles: ["src/shared.ts"] }],
     },
+    "routine blocked question": { status: "blocked", summary: "Which default?" },
     "different lead": { childAgentId: "other" },
     "remote ID collision": { childServerId: "another-host" },
     "pending decision": { task: { ...task, decisionRef: { requestId: "decision" } } },

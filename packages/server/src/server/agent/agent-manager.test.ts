@@ -58,6 +58,8 @@ import {
   EXPLICIT_PARENT_REPORTING,
   getOpenAgentTabLabel,
   MAIN_PRIOR_MODE_ID_LABEL,
+  LEAD_COMMIT_POLICY_LABEL,
+  LEAD_PLAYBOOK_LABEL,
   PARENT_AGENT_ID_LABEL,
   PARENT_REPORTING_LABEL,
   PARENT_SERVER_ID_LABEL,
@@ -20624,4 +20626,62 @@ test("importProviderSession keeps the stats the provider reported with its histo
     ["user_message", null],
     ["assistant_message", null],
   ]);
+});
+
+test("only the current main may refresh a direct writable lead's commit policy", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "paseo-commit-policy-"));
+  const storage = new AgentStorage(join(cwd, "agents"), logger);
+  const resumed: Array<Partial<AgentSessionConfig> | undefined> = [];
+  class Session extends TestAgentSession {
+    override readonly capabilities = { ...TEST_CAPABILITIES, supportsSessionPersistence: true };
+  }
+  const client = new (class extends TestAgentClient {
+    override async createSession(config: AgentSessionConfig) {
+      return new Session(config);
+    }
+    override async resumeSession(
+      _handle: AgentPersistenceHandle,
+      config?: Partial<AgentSessionConfig>,
+    ) {
+      resumed.push(config);
+      return new Session({ ...config, provider: "codex", cwd });
+    }
+  })();
+  const manager = new AgentManager({ clients: { codex: client }, registry: storage, logger });
+  onTestFinished(async () => {
+    await Promise.all(manager.listAgents().map(({ id }) => manager.closeAgent(id)));
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  const config = { provider: "codex", cwd };
+  const main = await manager.createAgent(config, undefined, {
+    workspaceId: "one",
+    labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+  });
+  const createChild = (workspaceId: string, playbook: string) =>
+    manager.createAgent(config, undefined, {
+      workspaceId,
+      labels: {
+        [PARENT_AGENT_ID_LABEL]: main.id,
+        [LEAD_PLAYBOOK_LABEL]: playbook,
+        [LEAD_COMMIT_POLICY_LABEL]: "none",
+      },
+    });
+  const lead = await createChild("one", "batch_implement");
+  const readOnly = await createChild("one", "readonly_cr");
+  const elsewhere = await manager.createAgent(config, undefined, {
+    workspaceId: "two",
+    labels: { [LEAD_PLAYBOOK_LABEL]: "batch_implement" },
+  });
+  await expect(manager.setLeadCommitPolicy(lead.id, lead.id, "scoped_only")).rejects.toThrow(
+    "current workspace Main Control",
+  );
+  for (const other of [readOnly, elsewhere, main]) {
+    await expect(manager.setLeadCommitPolicy(main.id, other.id, "scoped_only")).rejects.toThrow(
+      "direct, local, writable",
+    );
+  }
+  await manager.setLeadCommitPolicy(main.id, lead.id, "scoped_only");
+  await manager.runAgent(lead.id, "Check the updated commit policy");
+  expect((await storage.get(lead.id))?.labels[LEAD_COMMIT_POLICY_LABEL]).toBe("scoped_only");
+  expect(resumed.at(-1)?.daemonAppendSystemPrompt).toContain("git commit --only");
 });

@@ -67,3 +67,36 @@ describe("GenericACPAgentClient", () => {
     ]);
   });
 });
+
+test("inherits unattended operation only from an authorized parent and honors explicit narrowing", () => {
+  const client = new GenericACPAgentClient({
+    command: ["grok", "acp"],
+    logger: createTestLogger(),
+  });
+  const base = {
+    provider: "grok",
+    parent: { provider: "codex", modeId: "full-access", isUnattended: true },
+    requestedMode: undefined,
+    availableModes: [
+      { id: "plan", label: "Plan" },
+      { id: "unattended", label: "Unattended", isUnattended: true },
+    ],
+    providerOptions: undefined,
+    unattended: true,
+  };
+  expect(client.resolveCreateConfig(base)).toEqual({
+    modeId: "unattended",
+    providerOptions: { auto_accept: true },
+  });
+  expect(client.resolveCreateConfig({ ...base, requestedMode: "plan" })).toEqual({
+    modeId: "plan",
+    providerOptions: { auto_accept: false },
+  });
+  expect(
+    client.resolveCreateConfig({
+      ...base,
+      parent: { provider: "grok", modeId: "plan", isUnattended: false },
+      providerOptions: { auto_accept: true },
+    }),
+  ).toEqual({ modeId: "plan", providerOptions: { auto_accept: false } });
+});

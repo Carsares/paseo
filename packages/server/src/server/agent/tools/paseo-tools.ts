@@ -20,6 +20,7 @@ import {
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { ChangeRequestWatches } from "../change-request-watches/index.js";
 import { changeRequestStatusSchema } from "../../../services/change-request-source.js";
 import { registerPluginTools } from "./plugin-tools.js";
@@ -90,7 +91,6 @@ import type {
   AgentMode,
   AgentPromptInput,
   AgentProvider,
-  AgentSessionConfig,
   AgentTimelineItem,
 } from "../agent-sdk-types.js";
 import type {
@@ -232,6 +232,7 @@ import {
   hasReservedHierarchyLabels,
   readAgentHierarchyPath,
   RESERVED_HIERARCHY_LABELS_ERROR,
+  resolveInheritedHierarchyMode,
   requiresSingleHopOrchestration,
   TASK_ID_LABEL,
   TOPIC_ROOT_MESSAGE_ID_LABEL,
@@ -837,6 +838,70 @@ const PEER_READ_ONLY_TOOLS = new Set([
   "browser_screenshot",
   "browser_logs",
 ]);
+
+const CHILD_PERMISSION_OPTIONS = new Set([
+  "sandbox_mode",
+  "sandbox_workspace_write",
+  "approval_policy",
+  "approvals_reviewer",
+  "disallowedTools",
+  "allowedTools",
+  "permission",
+  "mainControlReadOnly",
+  "auto_accept",
+]);
+
+function isUnrestrictedChildOption(key: string, value: unknown): boolean {
+  switch (key) {
+    case "sandbox_mode":
+      return value === "danger-full-access";
+    case "approval_policy":
+      return value === "never";
+    case "auto_accept":
+      return value === true;
+    case "mainControlReadOnly":
+      return value === false;
+    default:
+      return false;
+  }
+}
+
+function maySetChildPermission(
+  key: string,
+  value: unknown,
+  inherited: unknown,
+  parentMode: string | null | undefined,
+  unrestricted: boolean,
+): boolean {
+  if (isDeepStrictEqual(value, inherited)) return true;
+  if (inherited === undefined && unrestricted) return true;
+  switch (key) {
+    case "sandbox_mode":
+      if (value === "read-only") return true;
+      if (inherited === "read-only" || parentMode === "read-only" || parentMode === "plan")
+        return false;
+      return value === "workspace-write";
+    case "approval_policy":
+      return value === "untrusted" || (inherited === "never" && value === "on-request");
+    case "disallowedTools":
+      return (
+        Array.isArray(value) &&
+        (inherited === undefined ||
+          (Array.isArray(inherited) && inherited.every((tool) => value.includes(tool))))
+      );
+    case "allowedTools":
+      return (
+        Array.isArray(value) &&
+        value.every((tool) => Array.isArray(inherited) && inherited.includes(tool))
+      );
+    case "auto_accept":
+      return value === false;
+    case "mainControlReadOnly":
+      return value === true;
+    default:
+      return false;
+  }
+}
 
 const PEER_ALLOWED_EXPLICIT_MODES = new Set(["read-only", "plan"]);
 
@@ -3087,12 +3152,12 @@ function createToolCatalog(
     if (name === "create_heartbeat" && isMainControlAgentLabels(caller?.labels)) {
       throw new PaseoToolInputError(MAIN_CONTROL_SCHEDULE_TARGET_ERROR);
     }
+    await assertPeerTurnToolAllowed(name, args, caller, depth, path);
     if (
       !isPaseoToolEnabled(applyHierarchyPaseoToolPolicy(undefined, caller?.labels, depth), name)
     ) {
       throw new PaseoToolInputError(`Paseo tool is disabled for your hierarchy role: ${name}`);
     }
-    await assertPeerTurnToolAllowed(name, args, caller, depth, path);
     const localServer = options.serverId ?? "self";
     const destination = args.serverId ?? localServer;
     const targetsSelf = args.agentId === callerAgentId && destination === localServer;
@@ -3413,18 +3478,6 @@ function createToolCatalog(
     return {
       background: inheritWorkspaceBackground(background, caller),
       callerWorkspaceId: caller?.workspaceId,
-    };
-  };
-
-  const resolveInheritedProviderConfig = (
-    selectedProvider: string,
-  ): Pick<AgentSessionConfig, "providerOptions"> | undefined => {
-    const callerAgent = resolveCallerAgent();
-    if (callerAgent?.provider !== selectedProvider || !callerAgent.config?.providerOptions) {
-      return undefined;
-    }
-    return {
-      providerOptions: callerAgent.config.providerOptions,
     };
   };
 
@@ -4180,20 +4233,18 @@ function createToolCatalog(
     parentReporting: z
       .enum(["auto", "explicit"])
       .optional()
-      .describe(
-        'Set "explicit" to have the child report via report_to_parent and skip automatic completion notifications by default. Set "auto" to keep automatic follow-up notifications even when skipping the first notification.',
-      ),
+      .describe("Use explicit for report_to_parent or auto for completion notifications."),
     notifyOnFinish: z
       .boolean()
       .optional()
       .describe(
-        "Get notified when the first turn finishes, errors, or needs permission. Set false to skip that notification. Main Control also defaults the child to explicit reporting in that case unless parentReporting is set.",
+        "Notify on first-turn completion, error, or permission request. False defaults Main Control children to explicit reporting.",
       ),
     playbook: LeadPlaybookSchema.optional().describe(
-      'Main Control only: attach a built-in Level-1 orchestration contract ("batch_implement", "cr_fix_loop", or "readonly_cr"). Forces explicit parent reporting and notifyOnFinish: false.',
+      "Main Control lead contract. Forces explicit reporting and notifyOnFinish: false.",
     ),
     commitPolicy: LeadCommitPolicySchema.optional().describe(
-      'Commit policy for "batch_implement" or "cr_fix_loop": "none" (default, leave verified edits uncommitted) or "scoped_only" (commit owned files via git commit --only when explicitly authorized).',
+      "Default none. Use scoped_only for owned files only with explicit user commit authorization.",
     ),
   };
   const canonicalTopLevelInputSchema = {
@@ -5483,23 +5534,96 @@ function createToolCatalog(
     const profile = getCreateToolProfile(input.profileId);
     const { provider: providerId, model } = selectCreateToolProvider(input.provider, profile);
     const providerProfile = providerId === profile?.provider ? profile : undefined;
-    const inheritedConfig = resolveInheritedProviderConfig(providerId);
+    const mode = input.settings?.modeId ?? providerProfile?.modeId;
+    const requestedOptions = providerProfile
+      ? {
+          ...providerProfile.featureValues,
+          ...providerProfile.options,
+          ...input.settings?.features,
+        }
+      : input.settings?.features;
+    const caller = resolveCallerAgent();
+    const providerOptions = caller
+      ? resolveChildPermissionOptions(caller, providerId, mode, requestedOptions)
+      : requestedOptions;
     return {
       provider: formatProviderModel(providerId, model),
-      config: profile
-        ? { ...inheritedConfig, model, systemPrompt: profile.rolePrompt }
-        : inheritedConfig,
+      config: profile ? { model, systemPrompt: profile.rolePrompt } : undefined,
       resident: resolveCreateToolResidency(input, profile),
-      mode: input.settings?.modeId ?? providerProfile?.modeId,
+      mode,
       thinking: input.settings?.thinkingOptionId ?? providerProfile?.thinkingOptionId,
-      providerOptions: providerProfile
-        ? {
-            ...providerProfile.featureValues,
-            ...providerProfile.options,
-            ...input.settings?.features,
-          }
-        : input.settings?.features,
+      providerOptions,
     };
+  }
+
+  function resolveChildPermissionOptions(
+    caller: ManagedAgent,
+    provider: string,
+    requestedMode: string | undefined,
+    requestedOptions: Record<string, unknown> | undefined,
+  ): Record<string, unknown> | undefined {
+    const parentMode = resolveInheritedHierarchyMode(
+      caller.currentModeId ?? caller.config.modeId,
+      caller.labels,
+    );
+    const effective = caller.effectiveOptions ?? caller.config.providerOptions;
+    const inherited = Object.fromEntries(
+      Object.entries(effective ?? {}).filter(([key]) => CHILD_PERMISSION_OPTIONS.has(key)),
+    );
+    const sameProvider = provider === caller.provider;
+    const parentUnrestricted =
+      !parentMode ||
+      parentMode === "full-access" ||
+      caller.availableModes.some((mode) => mode.id === parentMode && mode.isUnattended);
+    const restrictedOptions = Object.entries(inherited).some(
+      ([key, value]) => !isUnrestrictedChildOption(key, value),
+    );
+    if (!sameProvider) {
+      if (!parentUnrestricted || restrictedOptions) {
+        throw new PaseoToolInputError(
+          "Cannot map the parent's permission settings to a different provider.",
+        );
+      }
+      return requestedOptions;
+    }
+    const readOnly = requestedMode === "plan" || requestedMode === "read-only";
+    if (requestedMode && requestedMode !== parentMode && !parentUnrestricted && !readOnly) {
+      throw new PaseoToolInputError(
+        "A child must inherit the parent mode or explicitly narrow it.",
+      );
+    }
+    return mergeChildPermissions(
+      inherited,
+      requestedOptions,
+      parentMode,
+      requestedMode,
+      caller.provider,
+      parentUnrestricted && !restrictedOptions,
+    );
+  }
+
+  function mergeChildPermissions(
+    inherited: Record<string, unknown>,
+    requestedOptions: Record<string, unknown> | undefined,
+    parentMode: string | null | undefined,
+    requestedMode: string | undefined,
+    provider: string,
+    unrestricted: boolean,
+  ) {
+    const child = { ...inherited };
+    if (requestedMode === "read-only" && provider === "codex") child.sandbox_mode = "read-only";
+    if (requestedMode === "auto" && child.sandbox_mode === "danger-full-access")
+      child.sandbox_mode = "workspace-write";
+    for (const [key, value] of Object.entries(requestedOptions ?? {})) {
+      if (
+        CHILD_PERMISSION_OPTIONS.has(key) &&
+        !maySetChildPermission(key, value, child[key], parentMode, unrestricted)
+      ) {
+        throw new PaseoToolInputError(`A child cannot widen the parent permission: ${key}.`);
+      }
+      child[key] = value;
+    }
+    return Object.keys(child).length ? child : undefined;
   }
 
   function buildAdapterReadOnlyProviderOptions(
@@ -8569,6 +8693,9 @@ function createToolCatalog(
         agentId: z.string(),
         name: z.string().optional(),
         labels: z.record(z.string(), z.string()).optional().describe("Labels to set on the agent"),
+        commitPolicy: LeadCommitPolicySchema.optional().describe(
+          "Verified Main Control only. Change a direct implementation lead’s commit policy within the user's explicit authorization.",
+        ),
         settings: UpdateAgentSettingsInputSchema.optional().describe(
           "Runtime settings to apply to the agent.",
         ),
@@ -8577,9 +8704,21 @@ function createToolCatalog(
         success: z.boolean(),
       },
     },
-    async ({ agentId, name, labels, settings }) => {
+    async ({ agentId, name, labels, settings, commitPolicy }) => {
       if (hasReservedHierarchyLabels(labels)) {
         throw new PaseoToolInputError(RESERVED_HIERARCHY_LABELS_ERROR);
+      }
+      if (commitPolicy !== undefined) {
+        if (
+          !callerAgentId ||
+          scope !== "agent" ||
+          options.verifiedCallerAgentId !== callerAgentId
+        ) {
+          throw new PaseoToolInputError(
+            "Changing commit policy requires a verified Main Control caller.",
+          );
+        }
+        await agentManager.setLeadCommitPolicy(callerAgentId, agentId, commitPolicy);
       }
       if (settings?.modeId !== undefined) {
         await agentManager.setAgentMode(agentId, settings.modeId);
@@ -8594,7 +8733,7 @@ function createToolCatalog(
         await agentManager.setAgentOptions(agentId, settings.features);
       }
 
-      await updateAgentCommand({ agentManager }, { agentId, name, labels });
+      if (name || labels) await updateAgentCommand({ agentManager }, { agentId, name, labels });
 
       return {
         content: [],

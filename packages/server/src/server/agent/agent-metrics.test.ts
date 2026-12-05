@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { sanitizeAgentMetrics, withModelMetric } from "./agent-metrics.js";
+import { orchestrationDuration, sanitizeAgentMetrics, withModelMetric } from "./agent-metrics.js";
 
 describe("sanitizeAgentMetrics", () => {
   it("keeps well-formed metrics in the provider's order", () => {
@@ -62,4 +62,14 @@ describe("withModelMetric", () => {
     expect(withModelMetric([], null)).toEqual([]);
     expect(withModelMetric([], undefined)).toEqual([]);
   });
+});
+
+it.each(["impl", "gate", "review_r1", "repair", "review_r2", "human_wait"])(
+  "records elapsed %s time from lifecycle timestamps",
+  (phase) => {
+    expect(orchestrationDuration(phase, 10, 42)).toEqual({ [phase + "_ms"]: 32 });
+  },
+);
+it("omits unclassified turns", () => {
+  expect(orchestrationDuration("unknown", 10, 42)).toBeUndefined();
 });

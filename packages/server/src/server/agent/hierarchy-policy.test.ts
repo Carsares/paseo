@@ -1,3 +1,5 @@
+import { PaseoToolInputError } from "./tools/types.js";
+import { BrowserToolsBroker } from "../browser-tools/broker.js";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import {
   EXPLICIT_PARENT_REPORTING,
@@ -393,7 +395,9 @@ describe("agent orchestration", () => {
     expect(isPaseoToolEnabled(mainPolicy, "request_human_decision")).toBe(false);
     expect(isPaseoToolEnabled(mainPolicy, "dispatch_topic_decision")).toBe(false);
     expect(isPaseoToolEnabled(mainPolicy, "archive_agent")).toBe(false);
-    expect(applyHierarchyPaseoToolPolicy(base, lead.labels, 1)).toBe(base);
+    expect(applyHierarchyPaseoToolPolicy(base, lead.labels, 1)?.disabledTools).toEqual(
+      base.disabledTools,
+    );
     expect(applyHierarchyPaseoToolPolicy(undefined, root.labels, 0)).toBeUndefined();
     expect(applyHierarchyPaseoToolPolicy({ enabled: false }, worker.labels, 2)).toEqual({
       enabled: false,
@@ -438,11 +442,7 @@ describe("agent orchestration", () => {
     expect(prompt).toContain("Only after the user explicitly replies, use send_agent_prompt");
     expect(prompt).toContain('"batch_implement"');
     expect(prompt).toContain('commitPolicy: "none"');
-    expect(prompt).toContain("cap the review or review-and-fix stage at two rounds total");
-    expect(prompt).toContain("Pass this limit to the lead and never start a third round");
-    expect(prompt).toContain(
-      "stop the stage immediately and summarize the unresolved issues for the user to decide or address in the next phase",
-    );
+    expect(prompt).toContain("one full baseline review");
     expect(prompt).toContain("discover workspaces with list_workspaces and use send_peer_message");
     expect(prompt).toContain('kind="peer-workspace-message"');
     expect(prompt).toContain("End your turn to wait for the lead to call report_to_parent");
@@ -767,6 +767,70 @@ function legacyReadOnlyMain(record: StoredAgentRecord): StoredAgentRecord {
   };
 }
 
+it("launches children with the parent's effective permission options only", async () => {
+  await withAgents(async ({ manager, storage, cwd, codex, launchedConfigs }) => {
+    const open = codex.createSession.bind(codex);
+    codex.createSession = async (config, context, options) => {
+      const session = await open(config, context, options);
+      if (config.title === "Parent")
+        Object.assign(session, {
+          openOptionsPatch: { sandbox_mode: "workspace-write", approval_policy: "on-request" },
+        });
+      return session;
+    };
+    const parent = await manager.createAgent(
+      {
+        provider: "codex",
+        cwd,
+        title: "Parent",
+        modeId: "full-access",
+        providerOptions: { sandbox_mode: "danger-full-access", fast_mode: true },
+      },
+      undefined,
+      { workspaceId: "workspace" },
+    );
+    const catalog = createPaseoToolCatalog({
+      agentManager: manager,
+      agentStorage: storage,
+      callerAgentId: parent.id,
+      providerSnapshotManager: createProviderSnapshotManagerStub().manager,
+      workspaceRegistry: testWorkspaceRegistry(cwd),
+      logger: createTestLogger(),
+    });
+    const input = {
+      provider: "codex/gpt-5",
+      title: "Child",
+      initialPrompt: "Inspect",
+      notifyOnFinish: false,
+    };
+    await catalog.executeTool("create_agent", input);
+    expect(launchedConfigs.get("codex")?.at(-1)?.providerOptions).toEqual({
+      sandbox_mode: "workspace-write",
+      approval_policy: "on-request",
+    });
+    await catalog.executeTool("create_agent", {
+      ...input,
+      settings: { features: { sandbox_mode: "read-only" } },
+    });
+    expect(launchedConfigs.get("codex")?.at(-1)?.providerOptions).toEqual({
+      sandbox_mode: "read-only",
+      approval_policy: "on-request",
+    });
+    for (const features of [{ approval_policy: "never" }, { sandbox_mode: "danger-full-access" }]) {
+      await expect(
+        catalog.executeTool("create_agent", { ...input, settings: { features } }),
+      ).rejects.toThrow(PaseoToolInputError);
+    }
+    await expect(
+      catalog.executeTool("create_agent", {
+        ...input,
+        provider: "claude/sonnet",
+        settings: { modeId: "plan" },
+      }),
+    ).rejects.toThrow("Cannot map");
+  });
+});
+
 it.each([true, false])(
   "passes the saved mode to same-host child creation for legacy=$legacy",
   async (legacy) => {
@@ -801,6 +865,22 @@ it.each([true, false])(
       expect((await storage.get(childId))?.config?.modeId).toBe(
         legacy ? "full-access" : "read-only",
       );
+      if (!legacy) {
+        for (const settings of [
+          { modeId: "full-access" },
+          { features: { sandbox_mode: "danger-full-access" } },
+        ]) {
+          await expect(
+            catalog.executeTool("create_agent", {
+              provider: "codex/gpt-5",
+              title: "Restricted",
+              initialPrompt: "Inspect",
+              settings,
+            }),
+          ).rejects.toThrow(PaseoToolInputError);
+        }
+        expect(resolveCreateConfig).toHaveBeenCalledTimes(1);
+      }
     });
   },
 );
@@ -1823,6 +1903,8 @@ it("enforces single-hop MCP orchestration, self mode changes, and refreshes poli
         workspaceRegistry,
         serverId,
         durableItems,
+        browserToolsEnabled: true,
+        browserToolsBroker: new BrowserToolsBroker({}),
         paseoToolPolicy: filterTools ? manager.getPaseoToolPolicy(callerAgentId) : undefined,
         verifiedCallerAgentId: callerAgentId,
         paseoHome: cwd,
@@ -1837,6 +1919,18 @@ it("enforces single-hop MCP orchestration, self mode changes, and refreshes poli
       logger,
     });
     const filteredMain = makeCatalog(mainAgent.id, true);
+    const filteredLead = makeCatalog(leadA.id, true);
+    expect(filteredLead.tools.size).toBe(33);
+    for (const name of [
+      "create_agent",
+      "send_agent_prompt",
+      "report_to_parent",
+      "update_agent",
+      "browser_click",
+    ]) {
+      expect(filteredLead.getTool(name)).toBeDefined();
+    }
+    expect(filteredLead.getTool("update_schedule")).toBeUndefined();
     const filteredWorker = makeCatalog(workerA.id, true);
     expect([...filteredMain.tools.keys()].sort()).toEqual([...mainControlTools].sort());
     const scheduleTools = [

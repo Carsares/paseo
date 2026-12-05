@@ -100,7 +100,7 @@ import {
   waitForTimelineToolCall,
 } from "./codex/test-utils/fake-app-server.js";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
-import { asInternals as castInternals, createStub } from "../../test-utils/class-mocks.js";
+import { asInternals as castInternals } from "../../test-utils/class-mocks.js";
 import { AgentManager } from "../agent-manager.js";
 import { AgentStorage } from "../agent-storage.js";
 import { buildProviderRegistry } from "../provider-registry.js";
@@ -1245,7 +1245,7 @@ describe("Codex app-server provider", () => {
       throw new Error(`Unexpected request: ${method}`);
     });
     session.activeForegroundTurnId = null;
-    session.client = createStub<CodexClientLike>({ request });
+    session.client = { request };
 
     await session.setMode("auto");
     await session.startTurn("needs approval");
@@ -1352,7 +1352,7 @@ describe("Codex app-server provider", () => {
       throw new Error(`Unexpected request: ${method}`);
     });
     session.activeForegroundTurnId = null;
-    session.client = createStub<CodexClientLike>({ request });
+    session.client = { request };
 
     await session.startTurn("needs approval");
 
@@ -1373,7 +1373,7 @@ describe("Codex app-server provider", () => {
       throw new Error(`Unexpected request: ${method}`);
     });
     session.activeForegroundTurnId = null;
-    session.client = createStub<CodexClientLike>({ request });
+    session.client = { request };
 
     await session.startTurn("inherit config");
 
@@ -1402,7 +1402,7 @@ describe("Codex app-server provider", () => {
       throw new Error(`Unexpected request: ${method}`);
     });
     session.activeForegroundTurnId = null;
-    session.client = createStub<CodexClientLike>({ request });
+    session.client = { request };
 
     await session.startTurn("use writable roots");
 
@@ -1858,7 +1858,7 @@ describe("Codex app-server provider", () => {
       throw new Error(`Unexpected request: ${method}`);
     });
     session.activeForegroundTurnId = null;
-    session.client = createStub<CodexClientLike>({ request });
+    session.client = { request };
 
     await session.startTurn("finish");
 
@@ -3954,7 +3954,7 @@ describe("Codex app-server provider", () => {
     });
 
     session.activeForegroundTurnId = null;
-    session.client = createStub<CodexClientLike>({ request });
+    session.client = { request };
 
     await session.startTurn("Return JSON", {
       outputSchema: {
@@ -4010,7 +4010,7 @@ describe("Codex app-server provider", () => {
     });
 
     session.activeForegroundTurnId = null;
-    session.client = createStub<CodexClientLike>({ request });
+    session.client = { request };
 
     await session.startTurn("/paseo-implement in a worktree, remember to use Claude for the UI");
 
@@ -4580,8 +4580,8 @@ describe("Codex app-server provider", () => {
 
     void asInternals(session).handleToolApprovalRequest({
       itemId: "call-question-1",
-      threadId: "thread-1",
-      turnId: "turn-1",
+      threadId: "test-thread",
+      turnId: "test-turn",
       questions: [
         {
           id: "favorite_drink",
@@ -4647,8 +4647,8 @@ describe("Codex app-server provider", () => {
           },
           metadata: {
             itemId: "call-question-1",
-            threadId: "thread-1",
-            turnId: "turn-1",
+            threadId: "test-thread",
+            turnId: "test-turn",
             questions: [
               {
                 id: "favorite_drink",
@@ -7855,8 +7855,8 @@ describe("Codex app-server provider", () => {
 
     const pendingResponse = asInternals(session).handleToolApprovalRequest({
       itemId: "call-question-2",
-      threadId: "thread-1",
-      turnId: "turn-1",
+      threadId: "test-thread",
+      turnId: "test-turn",
       questions: [
         {
           id: "favorite_drink",
@@ -8096,13 +8096,13 @@ describe("Codex app-server provider", () => {
     expect(pendingPlan).toBeDefined();
 
     session.activeForegroundTurnId = null;
-    session.client = createStub<CodexClientLike>({
+    session.client = {
       request: async (method) => {
         if (method === "thread/loaded/list") return { data: ["test-thread"] };
         if (method === "turn/start") return {};
         throw new Error(`Unexpected request: ${method}`);
       },
-    });
+    };
 
     await session.startTurn("Revise the plan to include tests");
 
@@ -8110,6 +8110,7 @@ describe("Codex app-server provider", () => {
     expect(events).toContainEqual({
       type: "permission_resolved",
       provider: "codex",
+      turnId: "test-turn",
       requestId: pendingPlan!.id,
       resolution: {
         behavior: "deny",
@@ -8141,7 +8142,7 @@ describe("Codex app-server provider", () => {
       markPromptSetupStarted = resolve;
     });
     session.activeForegroundTurnId = null;
-    session.client = createStub<CodexClientLike>({
+    session.client = {
       request: async (method) => {
         if (method === "thread/loaded/list") {
           markPromptSetupStarted?.();
@@ -8153,7 +8154,7 @@ describe("Codex app-server provider", () => {
         if (method === "turn/start") return {};
         throw new Error(`Unexpected request: ${method}`);
       },
-    });
+    };
 
     const startTurn = session.startTurn("Revise the plan");
     await promptSetupStarted;
@@ -8193,7 +8194,7 @@ describe("Codex app-server provider", () => {
       markPromptRequested = resolve;
     });
     session.activeForegroundTurnId = null;
-    session.client = createStub<CodexClientLike>({
+    session.client = {
       request: async (method) => {
         if (method === "thread/loaded/list") return { data: ["test-thread"] };
         if (method === "turn/start") {
@@ -8204,7 +8205,7 @@ describe("Codex app-server provider", () => {
         }
         throw new Error(`Unexpected request: ${method}`);
       },
-    });
+    };
 
     const startTurn = session.startTurn("Revise the plan");
     await promptRequested;
@@ -8240,13 +8241,13 @@ describe("Codex app-server provider", () => {
     expect(pendingPlan).toBeDefined();
 
     session.activeForegroundTurnId = null;
-    session.client = createStub<CodexClientLike>({
+    session.client = {
       request: async (method) => {
         if (method === "thread/loaded/list") return { data: ["test-thread"] };
         if (method === "turn/start") throw new Error("Prompt rejected");
         throw new Error(`Unexpected request: ${method}`);
       },
-    });
+    };
 
     await expect(session.startTurn("Revise the plan")).rejects.toThrow("Prompt rejected");
 
@@ -8893,6 +8894,7 @@ describe("Codex app-server provider", () => {
     expect(events.at(-1)).toEqual({
       type: "permission_resolved",
       provider: "codex",
+      turnId: "test-turn",
       requestId: request.request.id,
       resolution: {
         behavior: "allow",
@@ -8972,7 +8974,7 @@ describe("Codex app-server provider", () => {
     });
 
     session.activeForegroundTurnId = null;
-    session.client = createStub<CodexClientLike>({ request });
+    session.client = { request };
 
     const events: AgentStreamEvent[] = [];
     session.subscribe((event) => events.push(event));
@@ -10040,4 +10042,59 @@ describe("Codex failed reply retraction", () => {
     ]);
     await session.close();
   });
+});
+
+test("inherits delegated Codex access from the actual parent", () => {
+  const client = new CodexAppServerAgentClient(createTestLogger());
+  const input = {
+    provider: "codex",
+    parent: { provider: "codex", modeId: "read-only", isUnattended: false },
+    availableModes: [],
+    requestedMode: undefined,
+    providerOptions: undefined,
+    unattended: true,
+  };
+  expect(client.resolveCreateConfig(input).modeId).toBe("read-only");
+  expect(() => client.resolveCreateConfig({ ...input, requestedMode: "full-access" })).toThrow(
+    "full-access parent",
+  );
+  expect(
+    client.resolveCreateConfig({
+      ...input,
+      parent: { provider: "claude", modeId: "bypassPermissions", isUnattended: true },
+    }).modeId,
+  ).toBe("full-access");
+  expect(
+    client.isCreateConfigUnattended({
+      modeId: "full-access",
+      config: createConfig({ providerOptions: { sandbox_mode: "read-only" } }),
+      availableModes: [],
+    }),
+  ).toBe(false);
+});
+
+test("passes inherited sandbox and approval limits through a full-access workflow at thread and turn start", async () => {
+  const session = createSession({
+    modeId: "full-access",
+    thinkingOptionId: "medium",
+    providerOptions: { sandbox_mode: "read-only", approval_policy: "on-request" },
+  });
+  session.activeForegroundTurnId = null;
+  session.currentThreadId = null;
+  const request = vi.fn(async (method: string, _params?: unknown) => {
+    if (method === "thread/start") return { thread: { id: "limited" } };
+    if (method === "turn/start") return {};
+    throw new Error("Unexpected method " + method);
+  });
+  session.client = { request };
+  await session.startTurn("Inspect the workspace");
+  const thread = request.mock.calls.find(([method]) => method === "thread/start")?.[1];
+  const turn = request.mock.calls.find(([method]) => method === "turn/start")?.[1];
+  expect(thread).toMatchObject({
+    config: { sandbox_mode: "read-only", approval_policy: "on-request" },
+  });
+  expect(thread).not.toHaveProperty("sandbox");
+  expect(thread).not.toHaveProperty("approvalPolicy");
+  expect(turn).toMatchObject({ sandboxPolicy: { type: "readOnly" } });
+  expect(turn).not.toHaveProperty("approvalPolicy");
 });

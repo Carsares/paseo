@@ -3,7 +3,7 @@ import {
   AUTOPILOT_CORRECTION_INSTRUCTIONS,
   AUTOPILOT_INSTRUCTIONS,
   autopilotGateId,
-  isAutopilotPunt,
+  needsDeliveryEvidence,
   type AutopilotStopTarget,
   type MainControlAutopilot,
 } from "./main-control-autopilot.js";
@@ -70,6 +70,9 @@ import {
   EXPLICIT_PARENT_REPORTING,
   getAgentProfileIdFromLabels,
   getMainPriorModeIdFromLabels,
+  getLeadPlaybookFromLabels,
+  LEAD_COMMIT_POLICY_LABEL,
+  type LeadCommitPolicy,
   getOpenAgentTabLabel,
   getParentAddressFromLabels,
   getParentAgentIdFromLabels,
@@ -174,7 +177,7 @@ import {
 import { buildArchivedAgentRecord, type ArchivedStoredAgentRecord } from "./agent-archive.js";
 import type { JsonValue, ProviderOptions } from "@getpaseo/protocol/agent-types";
 import { buildSerializableConfig, toStoredAgentRecord } from "./agent-projections.js";
-import { sanitizeAgentMetrics, withModelMetric } from "./agent-metrics.js";
+import { orchestrationDuration, sanitizeAgentMetrics, withModelMetric } from "./agent-metrics.js";
 import {
   applyProviderOptionsPatch,
   exposeFeatureValuesToHook,
@@ -561,7 +564,7 @@ type ForegroundRunMetadata = AgentRunOptions & {
   [permissionReportContinuation]?: ParentDispatchSlot;
   [restartMainControlTopic]?: RestartMainControlTopic;
   [limitRecoveryTopic]?: TopicTaskScope;
-  [autopilotCorrection]?: { current: () => boolean; taskEvidence?: string };
+  [autopilotCorrection]?: { current: () => boolean };
   [backgroundReportReplacement]?: {
     turnId: string | undefined;
     onInterrupted: () => void;
@@ -991,7 +994,6 @@ interface AutopilotTurn {
   generation: number;
   automatic: boolean;
   correction: boolean;
-  taskEvidence?: string;
   applied: boolean;
   redline: boolean;
 }
@@ -2088,6 +2090,7 @@ export class AgentManager {
   >();
   private readonly topicControlPermissions = new WeakMap<AgentSession, Map<string, TurnBinding>>();
   private readonly permissionSessionGenerations = new WeakMap<AgentSession, string>();
+  private readonly humanWaitStartedAt = new WeakMap<AgentPermissionRequest, number>();
   private readonly permissionResponseRequests = new WeakMap<
     AgentSession,
     Map<string, AgentPermissionRequest>
@@ -7457,6 +7460,49 @@ export class AgentManager {
     }
   }
 
+  async setLeadCommitPolicy(
+    mainAgentId: string,
+    childAgentId: string,
+    policy: LeadCommitPolicy,
+  ): Promise<void> {
+    return this.runHierarchyMutationAfterMainCreation(childAgentId, () =>
+      this.runLifecycleMutation(childAgentId, async () => {
+        const registry = this.requireRegistry();
+        const [main, child] = await Promise.all([
+          registry.get(mainAgentId),
+          registry.get(childAgentId),
+        ]);
+        if (
+          !main?.workspaceId ||
+          getParentAgentIdFromLabels(main.labels) ||
+          (await this.getWorkspaceAutopilotMain(main.workspaceId))?.id !== mainAgentId
+        ) {
+          throw new Error("Only the current workspace Main Control can change commit policy.");
+        }
+        const playbook = getLeadPlaybookFromLabels(child?.labels);
+        if (
+          !child ||
+          child.archivedAt ||
+          child.internal ||
+          child.workspaceId !== main.workspaceId ||
+          this.localHierarchyParentId(child.labels) !== mainAgentId ||
+          isResidentAgentLabels(child.labels) ||
+          (playbook !== "batch_implement" && playbook !== "cr_fix_loop")
+        ) {
+          throw new Error(
+            "Commit policy requires a direct, local, writable playbook lead in the same workspace.",
+          );
+        }
+        if (child.labels[LEAD_COMMIT_POLICY_LABEL] === policy) return;
+        const { record, live } = await this.writeLabels(childAgentId, {
+          [LEAD_COMMIT_POLICY_LABEL]: policy,
+        });
+        if (live) await this.refreshHierarchySessionUnlocked(childAgentId);
+        else if (record) this.dispatchStoredAgentState(record);
+      }),
+    );
+  }
+
   async setAgentParent(
     agentId: string,
     parentAgentId: string,
@@ -11833,7 +11879,6 @@ export class AgentManager {
         generation: store.generation(scope),
         automatic,
         correction: Boolean(isCorrection),
-        taskEvidence: isCorrection?.taskEvidence,
         applied: false,
         redline: false,
       };
@@ -12517,9 +12562,8 @@ export class AgentManager {
     const scope = this.mainControlAutopilot?.canonicalScope(turn.scope) ?? turn.scope;
     const topicKey = scope.topicKey;
     if (!topicKey) return;
-    const text = agent.lastTurnCompletion?.lastMessage ?? "";
-    const punt = isAutopilotPunt(text);
-    if (!turn.correction && !punt) return;
+    if (!topicKey.startsWith("task:") || !this.taskLedger) return;
+    const ledger = this.taskLedger;
     const review = this.runForegroundMutation(agent.id, async () => {
       const current = () =>
         this.agents.get(agent.id) === agent &&
@@ -12530,17 +12574,17 @@ export class AgentManager {
         turn.lease() &&
         agent.lastTurnCompletion?.event.turnId === turnId;
       if (!current() || (await this.hasAutopilotChildWork(agent, topicKey))) return;
-      const taskEvidence = await this.readAutopilotTaskEvidence(scope);
-      if (!current()) return;
+      const task = (await ledger.list(scope.workspaceId)).find(
+        (row) => row.taskId === topicKey.slice(5),
+      );
+      if (!task || !current() || (!failed && !needsDeliveryEvidence(task))) return;
       if (turn.correction) {
-        const progressed =
-          !failed &&
-          !punt &&
-          ((taskEvidence !== undefined && taskEvidence !== turn.taskEvidence) ||
-            this.hasAutopilotToolProgress(agent.id, turnId));
-        if (progressed) return;
         // Queue the durable pause while the completed turn still owns the foreground lock.
         // Do not await: a user pause ahead of it may itself be waiting for this lock.
+        this.logger.info(
+          { agentId: agent.id, ...scope, cap_hit_reason: "missing_delivery_evidence" },
+          "Orchestration correction exhausted",
+        );
         const exhausted = this.mainControlAutopilot?.pauseIfActive(
           scope,
           "autopilot_budget_exhausted",
@@ -12560,12 +12604,12 @@ export class AgentManager {
       }
       const options: ForegroundRunMetadata = {
         ...topicFollowupRunOptions({ ...scope, mainAgentId: agent.id }),
-        [autopilotCorrection]: { current: turn.lease, taskEvidence },
+        [autopilotCorrection]: { current: turn.lease },
         waitForProviderPrompt: true,
       };
       const correction = this.reserveAgentRun(
         agent.id,
-        "Reassess the preceding turn and continue within its existing scope.",
+        "Inspect the existing local deliverable and record its evidence in the task ledger. Do not repeat any write.",
         options,
       );
       this.trackBackgroundTask(
@@ -12583,38 +12627,6 @@ export class AgentManager {
         this.logger.warn({ err, agentId: agent.id }, "Could not assess automatic advancement");
       }),
     );
-  }
-
-  private async readAutopilotTaskEvidence(scope: MainControlAutopilotScope) {
-    if (!scope.topicKey?.startsWith("task:") || !this.taskLedger) return;
-    const taskId = scope.topicKey.slice(5);
-    const task = (await this.taskLedger.list(scope.workspaceId)).find(
-      (record) => record.taskId === taskId,
-    );
-    if (task)
-      return JSON.stringify([
-        task.status,
-        task.closure?.verification,
-        task.touchedFiles,
-        task.participants,
-      ]);
-  }
-
-  private hasAutopilotToolProgress(agentId: string, turnId: string): boolean {
-    return this.timelineStore.getRows(agentId).some(({ item, turnId: sourceTurn }) => {
-      if (sourceTurn !== turnId || item.type !== "tool_call" || item.status !== "completed")
-        return false;
-      const detail = item.detail;
-      return (
-        detail.type === "edit" ||
-        detail.type === "write" ||
-        (detail.type === "shell" &&
-          detail.exitCode === 0 &&
-          /\b(?:vitest|pytest|tsc|tsgo|(?:npm|pnpm|yarn) (?:test|run (?:test|build|typecheck))|go (?:test|build))\b/u.test(
-            detail.command,
-          ))
-      );
-    });
   }
 
   private async hasAutopilotChildWork(
@@ -13301,6 +13313,19 @@ export class AgentManager {
     if (fromHistory) return "stale";
     if (!agent.activeTurnId) return "untracked";
     if (turnId && agent.activeTurnId !== turnId) return "stale";
+    const phase = agent.labels.orchestrationPhase;
+    if (phase && agent.activeTurnStartedAt) {
+      const duration = orchestrationDuration(
+        phase,
+        agent.activeTurnStartedAt.getTime(),
+        Date.now(),
+      );
+      if (duration)
+        this.logger.info(
+          { agentId: agent.id, workspaceId: agent.workspaceId, turnId, ...duration },
+          "Orchestration phase finished",
+        );
+    }
     agent.activeTurnId = null;
     agent.activeTurnStartedAt = null;
     return "closed_current";
@@ -14086,6 +14111,18 @@ export class AgentManager {
       agent.pendingPermissions.delete(requestId);
     }
     this.resolveAutopilotPermission(agent, requestId, { request });
+    const startedAt = this.humanWaitStartedAt.get(request);
+    if (startedAt !== undefined) {
+      this.humanWaitStartedAt.delete(request);
+      this.logger.info(
+        {
+          agentId: agent.id,
+          requestId,
+          ...orchestrationDuration("human_wait", startedAt, Date.now()),
+        },
+        "Permission response received",
+      );
+    }
     if (binding)
       await this.topicControlObserver?.finishPermission(binding, requestId, response.behavior);
 
@@ -17697,6 +17734,7 @@ export class AgentManager {
     }
     const hadPendingPermissions = agent.pendingPermissions.size > 0;
     if (live && !agent.pendingPermissions.has(event.request.id)) {
+      this.humanWaitStartedAt.set(event.request, Date.now());
       this.observeTopicControlPermission(agent, event);
       this.wakeDeferredWorkspace(agent);
     }

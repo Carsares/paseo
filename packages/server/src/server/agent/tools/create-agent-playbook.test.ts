@@ -246,6 +246,7 @@ describe("create_agent orchestration playbooks", () => {
       const batchCreated = await catalog.executeTool("create_agent", {
         profileId: "profile-default-resident",
         title: "Batch implementation lead",
+        labels: { orchestrationPhase: "impl" },
         initialPrompt: "Implement approved multi-track batch",
         playbook: "batch_implement",
       });
@@ -269,6 +270,33 @@ describe("create_agent orchestration playbooks", () => {
       expect(batchLaunchPrompt).toContain('Set blockerCategory to "technical"');
       expect(batchLaunchPrompt).not.toContain("Flexible Mode");
 
+      const updated = await catalog.executeTool("update_agent", {
+        agentId: batchId,
+        labels: { orchestrationPhase: "gate" },
+        commitPolicy: "scoped_only",
+      });
+      expect(updated.structuredContent).toMatchObject({ success: true });
+      expect((await agentStorage.get(batchId))?.labels[LEAD_COMMIT_POLICY_LABEL]).toBe(
+        "scoped_only",
+      );
+      expect(storedBatch?.labels.orchestrationPhase).toBe("impl");
+      expect((await agentStorage.get(batchId))?.labels).toMatchObject({
+        orchestrationPhase: "gate",
+        [LEAD_PLAYBOOK_LABEL]: "batch_implement",
+      });
+      const unverified = createPaseoToolCatalog({
+        callerAgentId: main.id,
+        agentManager,
+        agentStorage,
+        providerSnapshotManager: createProviderSnapshotManagerStub().manager,
+        logger,
+      });
+      await expect(
+        unverified.executeTool("update_agent", {
+          agentId: batchId,
+          commitPolicy: "none",
+        }),
+      ).rejects.toThrow("verified Main Control");
       const crCreated = await catalog.executeTool("create_agent", {
         provider: "codex/gpt-5.4",
         title: "CR loop lead",

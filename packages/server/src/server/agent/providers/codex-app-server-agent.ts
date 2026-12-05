@@ -1,3 +1,4 @@
+import { resolveDefaultAgentCreateConfig } from "../create-agent-mode.js";
 import { spawnScopedProviderProcess } from "../scoped-provider-process.js";
 import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
 import { applyProviderOptionsPatch } from "../option-controls.js";
@@ -48,6 +49,8 @@ import {
   type ProviderCatalog,
   type ProviderRefreshContext,
   type ResolveAgentDefaultModeInput,
+  type ResolveAgentCreateConfigInput,
+  type AgentCreateConfigUnattendedInput,
 } from "../agent-sdk-types.js";
 import { importSessionFromPersistence } from "../provider-session-import.js";
 import { runProviderRefreshActivity } from "../provider-refresh-deadline.js";
@@ -374,6 +377,7 @@ const CODEX_MODES: AgentMode[] = [
   },
   {
     id: "full-access",
+    isUnattended: true,
     label: "Full Access",
     description: "Edit files, run commands, and access the network without additional prompts.",
   },
@@ -9081,6 +9085,33 @@ async function readCodexReleaseSource(realPath: string, version: string) {
 
 export class CodexAppServerAgentClient implements AgentClient {
   readonly provider = CODEX_PROVIDER;
+  isCreateConfigUnattended({ modeId, config }: AgentCreateConfigUnattendedInput): boolean {
+    const preset = modeId ? MODE_PRESETS[modeId] : undefined;
+    return (
+      (config.providerOptions?.sandbox_mode ?? preset?.sandbox) === "danger-full-access" &&
+      (config.providerOptions?.approval_policy ?? preset?.approvalPolicy) === "never"
+    );
+  }
+
+  resolveCreateConfig(input: ResolveAgentCreateConfigInput) {
+    const parent = input.parent;
+    if (parent && input.requestedMode === undefined) {
+      if (parent.provider === input.provider && parent.modeId) {
+        return { modeId: parent.modeId, providerOptions: input.providerOptions };
+      }
+      if (parent.isUnattended) {
+        return { modeId: "full-access", providerOptions: input.providerOptions };
+      }
+    }
+    if (parent && !parent.isUnattended && input.requestedMode === "full-access") {
+      throw new Error("Full access requires a full-access parent.");
+    }
+    return resolveDefaultAgentCreateConfig({
+      ...input,
+      unattended: parent?.isUnattended ?? input.unattended,
+    });
+  }
+
   readonly capabilities = CODEX_APP_SERVER_CAPABILITIES;
   readonly installation: AgentClientInstallation = {
     installUrl: CODEX_INSTALL_URL,

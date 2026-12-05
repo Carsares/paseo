@@ -802,11 +802,9 @@ test("hard-locks peer-triggered turns to read-only Paseo tools, blocks A->B->C l
       });
 
       await expect(
-        catalogB.executeTool("dispatch_topic_decision", {
-          clientMessageId: "peer-decision",
-          topicKey: "task:injected",
-          resolutionKind: "task_blocking_question",
-          note: "Proceed",
+        catalogB.executeTool("update_agent", {
+          agentId: preExistingWriteChild.id,
+          commitPolicy: "scoped_only",
         }),
       ).rejects.toThrow(/read-only \(A0 READ\)/);
 
@@ -913,7 +911,10 @@ test("hard-locks peer-triggered turns to read-only Paseo tools, blocks A->B->C l
       expect(firstChildPrompt).toContain("[Read-Only Peer Inspection Boundary:");
 
       await expect(
-        makeCatalog(childId).executeTool("rename_workspace", { title: "Hijacked" }),
+        makeCatalog(childId).executeTool("update_agent", {
+          agentId: preExistingWriteChild.id,
+          name: "Hijacked",
+        }),
       ).rejects.toThrow(/read-only \(A0 READ\)/);
 
       const reply = await catalogB.executeTool("send_peer_message", {

@@ -8642,61 +8642,90 @@ test("autopilot observes only its capable authenticated source and preserves top
   expect(unsolicited).not.toHaveBeenCalled();
 });
 
-test("autopilot sends one scoped correction for an unambiguous punt, then pauses", async (context) => {
-  const policies: Array<string | undefined> = [];
-  const daemon = await startDaemon(context, {
-    agentClients: createTestAgentClients({
-      assistantText: () =>
-        policies.length < 2 ? "Should I continue?" : "I have no further findings to share.",
-      onStartTurn: (_prompt, _configuration, options) => {
-        policies.push(options?.getMainControlAutopilotInstructions?.());
-      },
-    }),
-  });
-  const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
-    [CLIENT_CAPS.mainControlAutopilot]: true,
-  });
-  const workspace = await createWorkspace(
-    socket,
-    directoryWorkspace(daemon, {
-      title: "Autopilot correction",
-      topic: { summary: "Autopilot correction" },
-      mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
-    }),
-  );
-  const workspaceId = workspace.workspace.id;
-  const agentId = workspace.mainAgent?.id;
-  if (!agentId) throw new Error("Missing Main Control");
-  await request(
-    socket,
-    { type: "main_control.update_autopilot.request", workspaceId, action: "enable" },
-    "main_control.update_autopilot.response",
-  );
-  const messageId = randomUUID();
-  await request(
-    socket,
-    {
-      type: "send_agent_message_request",
-      agentId,
-      messageId,
-      text: "Check the local build",
-    },
-    "send_agent_message_response",
-  );
-  const scope = { workspaceId, topicKey: `msg:${messageId}` };
-  await vi.waitFor(() => {
-    expect(daemon.daemon.agentManager.mainControlAutopilot?.get(scope)).toMatchObject({
-      status: "paused",
-      pauseReason: "autopilot_budget_exhausted",
+test.for(["ordinary", "verified", "missing", "remote"] as const)(
+  "autopilot delivery evidence for %s turns",
+  async (scenario, context) => {
+    const policies: Array<string | undefined> = [];
+    const daemon = await startDaemon(context, {
+      agentClients: createTestAgentClients({
+        assistantText: () => (scenario === "ordinary" ? "Should I continue?" : "Completed."),
+        onStartTurn: (_prompt, _configuration, options) => {
+          policies.push(options?.getMainControlAutopilotInstructions?.());
+        },
+      }),
     });
-  });
-  expect(policies).toHaveLength(2);
-  expect(policies[0]).toContain("active for this turn only");
-  expect(policies[1]).toContain("only internal correction");
-  expect(daemon.daemon.agentManager.mainControlAutopilot?.get({ workspaceId }).status).toBe(
-    "active",
-  );
-});
+    const { socket } = await daemon.connect(CURRENT_CLIENT, CURRENT_APP_VERSION, {
+      [CLIENT_CAPS.mainControlAutopilot]: true,
+    });
+    const workspace = await createWorkspace(
+      socket,
+      directoryWorkspace(daemon, {
+        title: "Autopilot correction",
+        topic: { summary: "Autopilot correction" },
+        mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+      }),
+    );
+    const workspaceId = workspace.workspace.id;
+    const agentId = workspace.mainAgent?.id;
+    if (!agentId) throw new Error("Missing Main Control");
+    await request(
+      socket,
+      { type: "main_control.update_autopilot.request", workspaceId, action: "enable" },
+      "main_control.update_autopilot.response",
+    );
+    const messageId = randomUUID();
+    if (scenario !== "ordinary") {
+      const ledger = new WorkspaceTaskLedgerStore(daemon.paseoHome);
+      await ledger.upsert(workspaceId, {
+        taskId: "delivery",
+        title: "Delivery",
+        status: "completed",
+        rootMessageId: messageId,
+        closure: {
+          writeScope: scenario === "remote" ? "remote" : "local",
+          ...(scenario === "verified" ? { verification: { state: "passed" } } : {}),
+        },
+      });
+      await request(
+        socket,
+        { type: "main_control.get_autopilot.request", workspaceId, topicKey: "task:delivery" },
+        "main_control.get_autopilot.response",
+      );
+    }
+    await request(
+      socket,
+      {
+        type: "send_agent_message_request",
+        agentId,
+        messageId,
+        text: "Check the local build",
+      },
+      "send_agent_message_response",
+    );
+    const scope = { workspaceId, topicKey: `msg:${messageId}` };
+    const manager = daemon.daemon.agentManager;
+    await vi.waitFor(() => {
+      expect(policies.length).toBeGreaterThan(0);
+      expect(manager.getAgent(agentId)?.lifecycle).toBe("idle");
+    });
+    await manager.flush();
+    if (scenario === "missing") {
+      expect(manager.mainControlAutopilot?.get(scope)).toMatchObject({
+        status: "paused",
+        pauseReason: "autopilot_budget_exhausted",
+      });
+      expect(policies).toHaveLength(2);
+      expect(policies[1]).toContain("only internal correction");
+    } else {
+      expect(policies).toHaveLength(1);
+      expect(manager.mainControlAutopilot?.get(scope).status).toBe("active");
+    }
+    expect(policies[0]).toContain("active for this turn only");
+    expect(daemon.daemon.agentManager.mainControlAutopilot?.get({ workspaceId }).status).toBe(
+      "active",
+    );
+  },
+);
 
 function holdWorkspaceArchive(socket: WebSocket, workspaceId: string, fail: boolean) {
   const entered = Promise.withResolvers<FileBackedWorkspaceRegistry>();

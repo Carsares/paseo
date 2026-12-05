@@ -2,7 +2,8 @@ import type { Logger } from "pino";
 import { isAbsolute } from "node:path";
 
 import { spawnProcess } from "../../../utils/spawn.js";
-import type { AgentClientInstallation } from "../agent-sdk-types.js";
+import type { AgentClientInstallation, ResolveAgentCreateConfigInput } from "../agent-sdk-types.js";
+import { resolveDefaultAgentCreateConfig } from "../create-agent-mode.js";
 import { acquireInstallationProcess } from "../provider-installation/installation-activity.js";
 import { currentCustomProviderLaunch } from "../scoped-custom-provider-launch.js";
 import {
@@ -38,6 +39,23 @@ interface GenericACPAgentClientOptions {
 }
 
 export class GenericACPAgentClient extends ACPAgentClient {
+  override readonly resolveCreateConfig = (input: ResolveAgentCreateConfigInput) => {
+    const parent = input.parent;
+    const sameProvider = parent?.provider === input.provider;
+    const modeId = input.requestedMode ?? (sameProvider ? parent.modeId : undefined);
+    const nativeUnattended = input.availableModes?.find((mode) => mode.isUnattended);
+    const unattended =
+      (parent?.isUnattended ?? input.unattended) &&
+      (!modeId || modeId === nativeUnattended?.id || (sameProvider && modeId === parent.modeId));
+    let providerOptions = input.providerOptions;
+    if (unattended) providerOptions = { auto_accept: true, ...providerOptions };
+    else if (parent) providerOptions = { ...providerOptions, auto_accept: false };
+    if (unattended && !sameProvider && modeId === undefined) {
+      return { modeId: nativeUnattended?.id, providerOptions };
+    }
+    return resolveDefaultAgentCreateConfig({ ...input, unattended, providerOptions });
+  };
+
   private readonly command: [string, ...string[]];
   private readonly providerId?: string;
   private readonly label?: string;

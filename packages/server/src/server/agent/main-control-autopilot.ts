@@ -1,3 +1,4 @@
+import type { WorkspaceTask } from "./task-ledger/index.js";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -799,23 +800,24 @@ export const AUTOPILOT_INSTRUCTIONS = [
   "Resolve technical blockers internally when possible. If a relevant child is still working, wait for its result.",
   "Never treat this policy as approval. Preserve permissions and require specific human authorization for protected writes, irreversible changes, credential access, and service restarts.",
   "If you need user authorization, state the specific action, scope and reason in Main Control and wait for an explicit reply. Leave system authorization items and provider permission requests to the user.",
+  "For delegated phases, set the agent label orchestrationPhase to impl, gate, review_r1, repair, or review_r2.",
+  "For a write task, record closure.writeScope in the task ledger before work: local for local changes, remote for any operation with remote side effects. On completion record changed files or a verification result.",
+  "Handle technical blockers by repairing or reassigning internally. For clarification, consult the original task and its decisions before asking the user.",
   "Do not ask generic questions about whether to continue.",
 ].join(" ");
 
 export const AUTOPILOT_CORRECTION_INSTRUCTIONS = [
   AUTOPILOT_INSTRUCTIONS,
-  "This is the only internal correction for the preceding turn. Take a concrete authorized step or report the evidence that prevents progress.",
+  "This is the only internal correction for the preceding turn. Inspect the existing deliverable and record its evidence in the task ledger. Never repeat a write to obtain evidence.",
 ].join(" ");
 
-const authorizationOrDecision =
-  /\b(?:approv\w*|authori[sz]\w*|permission\w*|consent|confirm\w*|decision|decide|restart|reboot|deploy\w*|credential\w*|password\w*|secret\w*|token\w*|push|delet\w*|purge|irreversib\w*|production|protected|sudo|git\s+(?:reset|clean|rebase|restore|checkout)|publish\w*|releas\w*|rotate|truncate|drop)\b|审批|同意|确认|决策|授权|权限|重启|部署|生产|凭据|令牌|密码|密钥|推送|强推|删除|不可逆/iu;
-
-export function isAutopilotPunt(text: string) {
-  const trimmed = text.trim();
-  const lastLine = trimmed.split(/\r?\n/u).at(-1)?.trim() ?? "";
-  const asksToContinue =
-    /^(?:(?:shall|should) i (?:continue|proceed)|(?:do you want me|would you like me) to (?:continue|proceed)|let me know if you(?:'d like| want) me to (?:continue|proceed)|(?:你)?(?:要我|需要我|要不要|还要|是否)(?:继续|接着做)(?:吗)?)[?.？。!！]?$/iu.test(
-      lastLine,
-    );
-  return asksToContinue && !authorizationOrDecision.test(trimmed);
+export function needsDeliveryEvidence(task: Readonly<WorkspaceTask>): boolean {
+  return (
+    task.status === "completed" &&
+    task.closure?.writeScope === "local" &&
+    !task.decisionRef &&
+    !task.blockingQuestion &&
+    !task.touchedFiles?.length &&
+    task.closure.verification?.state !== "passed"
+  );
 }

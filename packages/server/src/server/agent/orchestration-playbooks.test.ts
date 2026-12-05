@@ -162,12 +162,10 @@ describe("orchestration playbook contracts", () => {
         playbook,
         commitPolicy: "none",
       }).join("\n");
-      expect(contract).toContain("Cap the review or review-and-fix stage at two rounds total");
-      expect(contract).toContain("Never start a third round");
-      expect(contract).toContain(
-        "After round two, stop immediately and report any unresolved issues to Main Control",
-      );
-      expect(contract).not.toMatch(/\b3 (?:consecutive )?rounds\b/);
+      expect(contract).toContain("one full baseline review");
+      expect(contract).toContain("at most two targeted repair-and-verify cycles");
+      expect(contract).toContain("after every repair before deciding to stop");
+      expect(contract).toContain("P0/P1 count is zero");
     },
   );
 });

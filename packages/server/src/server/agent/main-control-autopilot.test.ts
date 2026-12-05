@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { expect, onTestFinished, test, vi } from "vitest";
 import {
   autopilotGateId,
-  isAutopilotPunt,
+  needsDeliveryEvidence,
   MainControlAutopilot,
 } from "./main-control-autopilot.js";
 
@@ -469,13 +469,27 @@ test("an unconfirmed stop stays pending across restart and never revives a prior
   expect(original()).toBe(false);
 });
 
-test("corrects generic continuation questions while leaving authorization decisions to a person", () => {
-  expect(isAutopilotPunt("Should I continue?")).toBe(true);
-  expect(isAutopilotPunt("测试通过。\n是否继续？")).toBe(true);
-  expect(isAutopilotPunt("I need permission to restart.\nShould I continue?")).toBe(false);
-  expect(isAutopilotPunt("A production release requires approval.\nShould I continue?")).toBe(
+test("checks the ledger for missing local write evidence and excludes remote operations", () => {
+  const task = {
+    taskId: "one",
+    title: "one",
+    status: "completed",
+    tier: "T1",
+    participants: [],
+    createdAt: "",
+    updatedAt: "",
+    closure: { writeScope: "local" },
+  } as const;
+  const check = (patch: Partial<import("./task-ledger/index.js").WorkspaceTask>) =>
+    needsDeliveryEvidence({ ...task, participants: [], ...patch });
+  expect(check({})).toBe(true);
+  expect(check({ touchedFiles: ["a.ts"] })).toBe(false);
+  expect(check({ closure: { writeScope: "local", verification: { state: "passed" } } })).toBe(
     false,
   );
+  expect(check({ closure: { writeScope: "remote" } })).toBe(false);
+  expect(check({ status: "in_progress" })).toBe(false);
+  expect(check({ closure: undefined })).toBe(false);
 });
 
 test("a manual pause retires earlier wakes for inherited and bound topics", async (ctx) => {
