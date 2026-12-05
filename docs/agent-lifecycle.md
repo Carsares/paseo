@@ -241,8 +241,9 @@ normal behavior. Both flags are fixed at creation.
   to `false`. If a request sets it to `true`, correct the value and retry. Workspace visibility
   still applies, and existing background subagents stay out of the parent's subagent track.
 - **Workspace.** `workspace.background` hides the workspace from the sidebar unless **Show
-  background** is on. A human request that creates a root agent together with its workspace
-  applies `background` to both.
+  background** is on. For `workspace.create.request`, set `background` on the workspace
+  and omit it from the initial agent. A root agent creation request that provisions its own
+  workspace applies `background` to both.
 
 `AgentDirectory` (`packages/server/src/server/agent/directory.ts`) owns visibility for lists.
 Default workspace and agent lists, including History requests, exclude background work;

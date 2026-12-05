@@ -8128,7 +8128,11 @@ export class Session {
           retryPromptRevision,
           retryTopicPrompt: this.topicPromptRetry(idempotencyKey, topicAgent),
           validateAgentCreation: () => {
-            resolveAgentCreationBackground(agentInput?.background, mainAgentInput !== undefined);
+            if (agentInput?.background !== undefined) {
+              throw new Error(
+                "Remove agent.background and retry. Set background on the workspace if needed.",
+              );
+            }
           },
           provision: async (id) => {
             const descriptor = await this.createRequestedWorkspace(
@@ -11644,8 +11648,6 @@ export class Session {
       throw new Error(
         "Public internal workspaces were removed; use background workspace creation.",
       );
-    if (request.agent?.background !== undefined)
-      throw new Error("Configure background on the workspace, not its initial agent.");
     const originalSource = request.source;
     if (originalSource.kind === "worktree") assertFixedStartPointSource(originalSource);
     let creationRequest = request;

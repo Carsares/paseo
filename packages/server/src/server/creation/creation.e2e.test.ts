@@ -62,27 +62,40 @@ test("creates a silent Main Session and scopes summary and history to the new wo
     });
     expect(opened).toEqual(["codex"]);
     const input = {
+      type: "workspace.create.request" as const,
       source,
       idempotencyKey: "default-main",
       mainAgent: { config: { provider: "claude", cwd: directory } },
       agent: { config: { provider: "codex", cwd: directory }, initialPrompt: "Write a test" },
     };
-    const blocked = await peer.request({
-      ...input,
-      type: "workspace.create.request",
-      requestId: "background-child",
-      agent: { ...input.agent, background: true },
-    });
-    expect(blocked).toMatchObject({
-      type: "workspace.create.response",
-      payload: {
-        workspace: null,
-        error:
-          "Subagents cannot be created in the background. Remove background or set it to false and retry.",
-      },
-    });
+    const errors = [];
+    for (const background of [true, false]) {
+      const blocked = await peer.request({
+        ...input,
+        requestId: `background-child-${background}`,
+        agent: { ...input.agent, background },
+      });
+      if (blocked.type !== "workspace.create.response")
+        throw new Error("Expected workspace response");
+      expect(blocked.payload.workspace).toBeNull();
+      errors.push(blocked.payload.error);
+      expect(
+        await peer.request({
+          type: "creation.subscribe.request",
+          requestId: `background-receipt-${background}`,
+          kind: "workspace",
+          idempotencyKey: input.idempotencyKey,
+        }),
+      ).toMatchObject({ type: "creation.subscribe.response", payload: { snapshot: null } });
+    }
+    const retryMessage =
+      "Remove agent.background and retry. Set background on the workspace if needed.";
+    expect(errors).toEqual([retryMessage, retryMessage]);
     expect(opened).toEqual(["codex"]);
-    const created = await client.createWorkspace(input);
+    const response = await peer.request({ ...input, requestId: "foreground-child" });
+    if (response.type !== "workspace.create.response")
+      throw new Error("Expected workspace response");
+    const created = response.payload;
     expect(created.error).toBeNull();
     if (!created.workspace || !created.agent || !created.mainAgent) {
       throw new Error("Expected the workspace, Main Session, and coding session");
@@ -96,9 +109,16 @@ test("creates a silent Main Session and scopes summary and history to the new wo
     expect(agent.labels).toMatchObject({ [PARENT_AGENT_ID_LABEL]: mainAgent.id });
     expect(agent.background).toBeUndefined();
     expect(created.creation?.mainAgent?.id).toBe(mainAgent.id);
-    const duplicate = await client.createWorkspace(input);
-    expect(duplicate.mainAgent?.id).toBe(mainAgent.id);
-    expect(duplicate.agent?.id).toBe(agent.id);
+    const duplicate = await peer.request({ ...input, requestId: "replay-foreground-child" });
+    expect(duplicate).toMatchObject({
+      type: "workspace.create.response",
+      payload: {
+        error: null,
+        workspace: { id: workspace.id },
+        mainAgent: { id: mainAgent.id },
+        agent: { id: agent.id },
+      },
+    });
     const history = await client.fetchAgentHistory({ filter: { workspaceIds: [workspace.id] } });
     expect(history.entries.map(({ agent: entry }) => entry.id).sort()).toEqual(
       [mainAgent.id, agent.id].sort(),
