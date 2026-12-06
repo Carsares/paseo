@@ -1,3 +1,4 @@
+import * as gitCommands from "../../../utils/run-git-command.js";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import {
   chmodSync,
@@ -22,15 +23,17 @@ import { AgentRequestOutcomeUnknownError, MessageReceipts } from "../../message-
 import { retainQueuedAgentMessage } from "../../session.js";
 import { createTestAgentClients } from "../../test-utils/fake-agent-client.js";
 import { createProviderSnapshotManagerStub } from "../../test-utils/session-stubs.js";
+import { isCheckoutUntrusted } from "../../workspace-automation-gate.js";
 import {
   createPersistedWorkspaceRecord,
+  FileBackedWorkspaceRegistry,
   type PersistedWorkspaceRecord,
   type WorkspaceRegistry,
 } from "../../workspace-registry.js";
 import { AgentManager } from "../agent-manager.js";
 import { toAgentPayload } from "../agent-projections.js";
 import { AgentTurnBusyError, QueuedPromptLoadError } from "../agent-prompt.js";
-import type { AgentSession } from "../agent-sdk-types.js";
+import type { AgentClient, AgentLaunchContext, AgentSession } from "../agent-sdk-types.js";
 import {
   createAgentMessageDelivery,
   formatSystemNotificationPrompt,
@@ -97,6 +100,7 @@ function makeWorkspace(
 async function withPeerHarness(
   fn: (ctx: {
     workdir: string;
+    codex: AgentClient;
     agentManager: AgentManager;
     agentStorage: AgentStorage;
     workspaceRegistry: ReturnType<typeof createMemoryWorkspaceRegistry>;
@@ -231,6 +235,7 @@ async function withPeerHarness(
   try {
     await fn({
       workdir,
+      codex,
       agentManager,
       agentStorage,
       workspaceRegistry,
@@ -2495,6 +2500,324 @@ test("enforces single-round reply convergence, maxHops ceiling, and pairwise cir
         success: true,
         deliveryStatus: "queued",
       });
+    },
+  );
+});
+
+test("exposes preflight on the native startup catalog using effective provider permissions", async () => {
+  await withPeerHarness(async ({ workdir, codex, agentManager, makeCatalog }) => {
+    const cwd = join(workdir, "paseo");
+    const workspaceId = "wks_paseo";
+    const taskLedger = new WorkspaceTaskLedgerStore(workdir);
+    const launchContexts = new Map<string, AgentLaunchContext>();
+    Object.assign(codex.capabilities, { supportsNativePaseoTools: true });
+    let defaultSandbox = "workspace-write";
+    codex.effectiveOptions = (own) => ({ sandbox_mode: defaultSandbox, ...own });
+    const open = codex.createSession.bind(codex);
+    codex.createSession = async (config, context, options) => {
+      expect(agentManager.getAgent(context!.agentId)).toBeNull();
+      launchContexts.set(context!.agentId, context!);
+      return open(config, context, options);
+    };
+    agentManager.setPaseoToolCatalogFactory((runtime) =>
+      makeCatalog(runtime.callerAgentId!, {
+        ...runtime,
+        taskLedger,
+      }),
+    );
+
+    const create = (parent?: string) =>
+      agentManager.createAgent({ provider: "codex", cwd, modeId: "default" }, undefined, {
+        workspaceId,
+        labels: parent ? { [PARENT_AGENT_ID_LABEL]: parent } : undefined,
+      });
+    const main = await create();
+    await agentManager.setAgentMainControl(main.id, true);
+    const lead = await create(main.id);
+    const worker = await create(lead.id);
+    const getTool = (id: string) =>
+      launchContexts.get(id)!.paseoTools?.getTool("check_shared_worktree");
+    expect(getTool(main.id)).toBeUndefined();
+    expect(getTool(lead.id)).toBeDefined();
+    expect(getTool(worker.id)).toBeDefined();
+    await expect(
+      launchContexts
+        .get(worker.id)!
+        .paseoTools!.executeTool("check_shared_worktree", { paths: ["src/x.ts"] }),
+    ).resolves.toMatchObject({ structuredContent: { conflicts: [] } });
+
+    defaultSandbox = "read-only";
+    const reader = await create(main.id);
+    expect(reader.config.providerOptions?.sandbox_mode).toBeUndefined();
+    expect(reader.effectiveOptions?.sandbox_mode).toBe("read-only");
+    expect(getTool(reader.id)).toBeUndefined();
+    expect(makeCatalog(reader.id, { taskLedger }).getTool("check_shared_worktree")).toBeUndefined();
+
+    await agentManager.setAgentOptions(worker.id, { sandbox_mode: "read-only" });
+    await expect(
+      launchContexts
+        .get(worker.id)!
+        .paseoTools!.executeTool("check_shared_worktree", { paths: ["src/x.ts"] }),
+    ).rejects.toThrow(/write-capable subagent/);
+  });
+});
+
+test("checks active sibling tasks and deduplicates three shared-worktree alignment stages", async () => {
+  await withPeerHarness(
+    async ({
+      workdir,
+      agentManager,
+      workspaceRegistry,
+      makeCatalog,
+      waitForDispatch,
+      dispatchedBatches,
+    }) => {
+      const root = join(workdir, "paseo");
+      const nested = join(root, "src");
+      mkdirSync(nested);
+      mkdirSync(join(root, ".git", "objects"), { recursive: true });
+      mkdirSync(join(root, ".git", "refs"));
+      writeFileSync(join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
+
+      const a = "wks_paseo";
+      const b = "wks_oncall";
+      const projectId = workspaceRegistry.records.get(a)!.projectId;
+      workspaceRegistry.records.set(b, makeWorkspace(b, nested, { projectId }));
+      const create = (workspaceId: string, cwd: string, parent?: string, sandbox?: "read-only") =>
+        agentManager.createAgent(
+          {
+            provider: "codex",
+            cwd,
+            ...(sandbox ? { providerOptions: { sandbox_mode: sandbox } } : {}),
+          },
+          undefined,
+          {
+            workspaceId,
+            ...(parent ? { labels: { [PARENT_AGENT_ID_LABEL]: parent } } : {}),
+          },
+        );
+      const mainA = await create(a, root);
+      const mainB = await create(b, nested);
+      await agentManager.setAgentMainControl(mainA.id, true);
+      const lead = await create(a, root, mainA.id);
+      const worker = await create(a, root, lead.id);
+      const reader = await create(a, root, mainA.id, "read-only");
+      const taskLedger = new WorkspaceTaskLedgerStore(workdir);
+      const historyPath = "src/thread-history.ts";
+      const plannedPath = "src/other-change.ts";
+      for (const [workspaceId, taskId, paths] of [
+        [a, "a-task", [historyPath, plannedPath]],
+        [b, "b-task", ["thread-history.ts", "other-change.ts"]],
+      ] as const) {
+        await taskLedger.upsert(workspaceId, {
+          taskId,
+          title: taskId,
+          status: "in_progress",
+          tier: "T2",
+        });
+        await taskLedger.addTouchedFiles(workspaceId, taskId, paths);
+      }
+
+      const catalogA = makeCatalog(mainA.id, { taskLedger });
+      const catalogB = makeCatalog(mainB.id, { taskLedger });
+      const check = (paths: string[]) =>
+        makeCatalog(worker.id, { taskLedger }).executeTool("check_shared_worktree", { paths });
+      expect(catalogA.getTool("check_shared_worktree")).toBeUndefined();
+      expect(
+        makeCatalog(reader.id, { taskLedger }).getTool("check_shared_worktree"),
+      ).toBeUndefined();
+      expect(makeCatalog(lead.id, { taskLedger }).getTool("check_shared_worktree")).toBeDefined();
+      expect((await check([historyPath])).structuredContent).toEqual({ conflicts: [] });
+      const singletonRegistry = new FileBackedWorkspaceRegistry(
+        join(workdir, "singleton-workspaces.json"),
+        logger,
+      );
+      await singletonRegistry.upsert(workspaceRegistry.records.get(a)!);
+      const broadRead = vi.spyOn(singletonRegistry, "listActive");
+      const listAll = vi.spyOn(singletonRegistry, "listAll");
+      const listAgents = vi.spyOn(agentManager, "listAgents");
+      const gitRead = vi.spyOn(gitCommands, "runGitCommand");
+      const timelineRead = vi.spyOn(agentManager, "getTimeline");
+      try {
+        const singleton = makeCatalog(worker.id, {
+          taskLedger,
+          workspaceRegistry: singletonRegistry,
+          isCheckoutUntrusted: (cwd) => isCheckoutUntrusted(singletonRegistry, cwd),
+        });
+        expect(
+          (
+            await singleton.executeTool("check_shared_worktree", {
+              paths: [historyPath],
+            })
+          ).structuredContent,
+        ).toEqual({ conflicts: [] });
+        await singletonRegistry.upsert(workspaceRegistry.records.get(b)!);
+        expect(
+          await singletonRegistry.listVisibleProjectPeers(workspaceRegistry.records.get(a)!),
+        ).toMatchObject([{ workspaceId: b }]);
+        expect(
+          (
+            await singleton.executeTool("check_shared_worktree", {
+              paths: [historyPath],
+            })
+          ).structuredContent,
+        ).toEqual({ conflicts: [] });
+        expect(listAll).not.toHaveBeenCalled();
+        expect(listAgents).not.toHaveBeenCalled();
+        expect(broadRead).not.toHaveBeenCalled();
+        expect(gitRead).not.toHaveBeenCalled();
+        expect(timelineRead).not.toHaveBeenCalled();
+      } finally {
+        timelineRead.mockRestore();
+        listAgents.mockRestore();
+        gitRead.mockRestore();
+      }
+      await agentManager.setAgentMainControl(mainB.id, true);
+      for (const overrides of [{ background: true }, { archivedAt: "2026-11-30T00:00:00.000Z" }]) {
+        workspaceRegistry.records.set(b, {
+          ...makeWorkspace(b, nested, { projectId }),
+          ...overrides,
+        });
+        expect((await check([historyPath])).structuredContent).toEqual({ conflicts: [] });
+      }
+      workspaceRegistry.records.set(b, makeWorkspace(b, nested, { projectId }));
+      expect((await check(["elsewhere/thread-history.ts"])).structuredContent).toEqual({
+        conflicts: [],
+      });
+      expect((await check([historyPath])).structuredContent).toEqual({
+        conflicts: [
+          { workspaceId: b, mainAgentId: mainB.id, taskId: "b-task", matchedPaths: [historyPath] },
+        ],
+      });
+
+      // Leave prompts queued while both Main Controls initiate the same conflict alignment.
+      const deferredDelivery = createAgentMessageDelivery({
+        schedule: () => () => {},
+        dispatch: async () => {
+          throw new Error("Unexpected dispatch");
+        },
+        onError: () => {},
+      });
+      const queuedA = makeCatalog(mainA.id, { taskLedger, agentMessages: () => deferredDelivery });
+      const queuedB = makeCatalog(mainB.id, { taskLedger, agentMessages: () => deferredDelivery });
+      const align = (taskId: string, target: string, targetTaskId: string, paths: string[]) => ({
+        taskId,
+        targetWorkspaceId: target,
+        intent: "align",
+        message: "Confirm which task owns the matching paths.",
+        sharedWorktreeAlignment: { phase: "pre_write", targetTaskId, paths },
+      });
+      try {
+        const responses = await Promise.all([
+          queuedA.executeTool(
+            "send_peer_message",
+            align("a-task", b, "b-task", [historyPath, plannedPath]),
+          ),
+          queuedB.executeTool(
+            "send_peer_message",
+            align("b-task", a, "a-task", [plannedPath, historyPath]),
+          ),
+        ]);
+        expect(
+          responses
+            .map(
+              ({ structuredContent }) =>
+                (structuredContent as { deliveryStatus: string }).deliveryStatus,
+            )
+            .sort(),
+        ).toEqual(["duplicate", "queued"]);
+      } finally {
+        await deferredDelivery.close();
+      }
+
+      const blocked = {
+        ...align("a-task", b, "b-task", [historyPath]),
+        sharedWorktreeAlignment: {
+          phase: "check_blocked",
+          targetTaskId: "b-task",
+          paths: [historyPath],
+        },
+      };
+      await expect(
+        catalogA.executeTool("send_peer_message", {
+          ...blocked,
+          sharedWorktreeAlignment: {
+            ...blocked.sharedWorktreeAlignment,
+            paths: ["elsewhere/thread-history.ts"],
+          },
+        }),
+      ).rejects.toThrow(/active touched files/);
+      const diagnostic = await catalogA.executeTool("send_peer_message", blocked);
+      expect(diagnostic.structuredContent).toMatchObject({
+        deliveryStatus: "queued",
+        maxHops: 2,
+        expectReply: true,
+      });
+      await waitForDispatch(mainB.id);
+      await expect(
+        catalogB.executeTool("set_agent_mode", {
+          agentId: mainB.id,
+          modeId: "default",
+        }),
+      ).rejects.toThrow(/read-only/);
+
+      const received = () =>
+        dispatchedBatches
+          .filter(({ recipientId }) => recipientId === mainB.id)
+          .map(({ prompt }) => parseAgentMessages(prompt)?.[0]?.text);
+      const alignmentText = (phase: string, paths: string[]) =>
+        `Shared worktree alignment: ${JSON.stringify({ phase, taskId: "a-task", targetTaskId: "b-task", paths })}\n\n${blocked.message}`;
+      expect(received()).toEqual([alignmentText("check_blocked", [historyPath])]);
+
+      await catalogA.executeTool("send_peer_message", align("a-task", b, "b-task", [plannedPath]));
+      await waitForDispatch(mainB.id);
+      await catalogA.executeTool("send_peer_message", align("a-task", b, "b-task", [historyPath]));
+      await waitForDispatch(mainB.id);
+      expect(received()).toEqual([
+        alignmentText("check_blocked", [historyPath]),
+        alignmentText("pre_write", [plannedPath]),
+        alignmentText("pre_write", [historyPath]),
+      ]);
+
+      const commit = {
+        targetWorkspaceId: b,
+        intent: "align",
+        message: "The overlapping change was committed.",
+        sharedWorktreeAlignment: { phase: "post_commit", commitSha: "ab".repeat(20) },
+        maxHops: 4,
+        expectReply: true,
+      };
+      const denied = makeCatalog(mainA.id, {
+        taskLedger,
+        crossWorkspacePeerPolicy: { allowLocalPeerMessages: false },
+      });
+      await expect(denied.executeTool("send_peer_message", commit)).rejects.toThrow(
+        /fast peer admission/,
+      );
+      const failedQueue = makeCatalog(mainA.id, {
+        taskLedger,
+        queueAgentPrompt: async () => {
+          throw new Error("Failed before queue admission");
+        },
+      });
+      await expect(failedQueue.executeTool("send_peer_message", commit)).rejects.toThrow(
+        /Failed before queue admission/,
+      );
+      const post = await catalogA.executeTool("send_peer_message", commit);
+      expect(post.structuredContent).toMatchObject({
+        deliveryStatus: "queued",
+        maxHops: 1,
+        expectReply: false,
+      });
+      await waitForDispatch(mainB.id);
+      const repeated = await catalogA.executeTool("send_peer_message", commit);
+      expect(repeated.structuredContent).toMatchObject({
+        deliveryStatus: "duplicate",
+        expectReply: false,
+      });
+      expect(dispatchedBatches.filter(({ recipientId }) => recipientId === mainB.id)).toHaveLength(
+        4,
+      );
     },
   );
 });

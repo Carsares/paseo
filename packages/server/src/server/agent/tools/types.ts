@@ -1,4 +1,6 @@
 import type { z } from "zod";
+import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
+import type { AgentProvider } from "../agent-sdk-types.js";
 import type { PaseoToolPolicy } from "../hierarchy-policy.js";
 
 export class PaseoToolInputError extends Error {
@@ -47,7 +49,18 @@ export interface PaseoToolCatalog {
   ): Promise<PaseoToolResult>;
 }
 
+export interface PaseoToolCallerPermissions {
+  depth: number;
+  labels?: Record<string, string>;
+  readOnlyReview: boolean;
+  hidden: boolean;
+  provider: AgentProvider;
+  modeId?: string | null;
+  effectiveOptions: ProviderOptions;
+}
+
 export interface PaseoToolRuntimeContext {
+  launchCallerPermissions?: PaseoToolCallerPermissions;
   callerAgentId?: string;
   verifiedCallerAgentId?: string;
   paseoToolPolicy?: PaseoToolPolicy;

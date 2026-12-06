@@ -189,7 +189,27 @@ describe("workspace situation", () => {
       sources(tasks, items, [todo("now")]),
       scope.workspaceId,
       scope.mainAgentId,
-      options,
+      {
+        ...options,
+        listSharedWorktreePeers: async () => [
+          {
+            workspaceId: "peer",
+            mainAgentId: "peer-main",
+            taskId: "peer-task",
+            touchedFiles: ["src/path.ts"],
+          },
+          {
+            workspaceId: "peer",
+            mainAgentId: "peer-main",
+            taskId: "large",
+            touchedFiles: ["x".repeat(32_000)],
+          },
+        ],
+      },
+    );
+    expect(result.sharedWorktreePeers?.some(({ taskId }) => taskId === "large")).toBe(false);
+    expect(result.truncation.sharedWorktreePeersOmitted).toBe(
+      2 - (result.sharedWorktreePeers?.length ?? 0),
     );
     expect(Buffer.byteLength(JSON.stringify(result), "utf8")).toBeLessThan(32_000);
     expect(result.counts).toMatchObject({

@@ -1,3 +1,4 @@
+import type { SharedWorktreePeer } from "./shared-worktree.js";
 import type {
   TopicAnchorSummary,
   TopicThreadEntry,
@@ -25,6 +26,7 @@ export interface WorkspaceSituationOptions {
   includeArchived?: boolean;
   includeCompletedTasks: boolean;
   completedLimit: number;
+  listSharedWorktreePeers?: () => Promise<SharedWorktreePeer[]>;
 }
 
 interface SituationScope {
@@ -401,20 +403,81 @@ async function readSituationTopicContext(
   return { mainAgentId, thread, readState, timeline };
 }
 
+function readSituationAgents(
+  stored: readonly StoredAgentRecord[],
+  live: readonly WorkspaceSessionAgent[],
+  workspaceId: string,
+  mainAgentId: string | null,
+) {
+  const sessions = new Map<string, WorkspaceSessionAgent | StoredAgentRecord>();
+  for (const agent of [...stored, ...live]) {
+    if (agent.workspaceId === workspaceId && !agent.internal && !agent.background)
+      sessions.set(agent.id, agent);
+  }
+  const parents = new Map(
+    [...sessions].map(([id, agent]) => [id, getParentAgentIdFromLabels(agent.labels)]),
+  );
+  function isSubagent(id: string) {
+    if (!mainAgentId) return true;
+    const visited = new Set([id]);
+    let parentId = parents.get(id);
+    while (parentId && !visited.has(parentId)) {
+      if (parentId === mainAgentId) return true;
+      visited.add(parentId);
+      parentId = parents.get(parentId);
+    }
+    return false;
+  }
+  const activeAgents = [...sessions.values()].filter(
+    (agent): agent is WorkspaceSessionAgent =>
+      "lifecycle" in agent && isWorkingSession(agent.lifecycle) && isSubagent(agent.id),
+  );
+  const workingIds = new Set(activeAgents.map(({ id }) => id));
+  const coordinating = findCoordinatingLeads(mainAgentId ?? undefined, parents, workingIds);
+  const inactiveAgents = [...sessions.values()]
+    .filter(({ id }) => isSubagent(id) && !workingIds.has(id))
+    .sort((a, b) => {
+      const updated = (agent: typeof a) =>
+        "lifecycle" in agent ? agent.updatedAt.toISOString() : agent.updatedAt;
+      return updated(b).localeCompare(updated(a)) || a.id.localeCompare(b.id);
+    });
+  return { activeAgents, inactiveAgents, coordinating };
+}
+
+function createSharedWorktreeView(peers: readonly SharedWorktreePeer[]) {
+  const rows: SharedWorktreePeer[] | undefined = peers.length ? [] : undefined;
+  return {
+    rows,
+    omitted: rows ? peers.length : undefined,
+    addRows(bytesLeft: number) {
+      if (!rows) return undefined;
+      for (const peer of peers) {
+        const bytes = Buffer.byteLength(JSON.stringify(peer), "utf8") + Number(rows.length > 0);
+        if (bytes > bytesLeft) continue;
+        rows.push(peer);
+        bytesLeft -= bytes;
+      }
+      return peers.length - rows.length;
+    },
+  };
+}
+
 export async function readWorkspaceSituation(
   sources: SituationSources,
   workspaceId: string,
   mainAgentId: string | null,
   options: WorkspaceSituationOptions,
 ) {
-  const [taskRecords, durableItems, todos, topicContext, live, stored] = await Promise.all([
-    sources.listTasks(workspaceId),
-    sources.listPendingDurableItems(workspaceId),
-    sources.listPendingTodos(workspaceId),
-    readSituationTopicContext(sources, workspaceId, mainAgentId),
-    Promise.resolve().then(() => sources.listAgents()),
-    sources.listStoredAgents?.(options.includeArchived) ?? [],
-  ]);
+  const [taskRecords, durableItems, todos, topicContext, live, stored, sharedWorktreePeers] =
+    await Promise.all([
+      sources.listTasks(workspaceId),
+      sources.listPendingDurableItems(workspaceId),
+      sources.listPendingTodos(workspaceId),
+      readSituationTopicContext(sources, workspaceId, mainAgentId),
+      Promise.resolve().then(() => sources.listAgents()),
+      sources.listStoredAgents?.(options.includeArchived) ?? [],
+      options.listSharedWorktreePeers?.() ?? [],
+    ]);
   const tasks = taskRecords.map(withoutRetiredTaskWait);
   const agents = new Map(
     live
@@ -468,38 +531,13 @@ export async function readWorkspaceSituation(
   const completedTopics = topicViews.filter(({ status }) => status === "completed");
   const completedLimit = options.includeCompletedTasks ? options.completedLimit : 0;
   const includedCompleted = completedTopics.slice(0, completedLimit);
-  const sessions = new Map<string, WorkspaceSessionAgent | StoredAgentRecord>();
-  for (const agent of [...stored, ...live]) {
-    if (agent.workspaceId === workspaceId && !agent.internal && !agent.background)
-      sessions.set(agent.id, agent);
-  }
-  const parents = new Map(
-    [...sessions].map(([id, agent]) => [id, getParentAgentIdFromLabels(agent.labels)]),
+  const { activeAgents, inactiveAgents, coordinating } = readSituationAgents(
+    stored,
+    live,
+    workspaceId,
+    mainAgentId,
   );
-  function isSubagent(id: string) {
-    if (!mainAgentId) return true;
-    const visited = new Set([id]);
-    let parentId = parents.get(id);
-    while (parentId && !visited.has(parentId)) {
-      if (parentId === mainAgentId) return true;
-      visited.add(parentId);
-      parentId = parents.get(parentId);
-    }
-    return false;
-  }
-  const activeAgents = [...sessions.values()].filter(
-    (agent): agent is WorkspaceSessionAgent =>
-      "lifecycle" in agent && isWorkingSession(agent.lifecycle) && isSubagent(agent.id),
-  );
-  const workingIds = new Set(activeAgents.map(({ id }) => id));
-  const coordinating = findCoordinatingLeads(mainAgentId ?? undefined, parents, workingIds);
-  const inactiveAgents = [...sessions.values()]
-    .filter(({ id }) => isSubagent(id) && !workingIds.has(id))
-    .sort((a, b) => {
-      const updated = (agent: typeof a) =>
-        "lifecycle" in agent ? agent.updatedAt.toISOString() : agent.updatedAt;
-      return updated(b).localeCompare(updated(a)) || a.id.localeCompare(b.id);
-    });
+  const peerView = createSharedWorktreeView(sharedWorktreePeers);
   const result = {
     workspaceId,
     counts: {
@@ -519,6 +557,7 @@ export async function readWorkspaceSituation(
       blockingQuestions: [] as ReturnType<typeof projectBlockingQuestion>[],
       todos: [] as ReturnType<typeof projectTodo>[],
     },
+    sharedWorktreePeers: peerView.rows,
     fileConflicts: [] as ReturnType<typeof projectConflict>[],
     topics: [] as ReturnType<typeof projectTopic>[],
     activeAgents: [] as ReturnType<typeof projectAgent>[],
@@ -542,6 +581,7 @@ export async function readWorkspaceSituation(
         activeAgents: 0,
         inactiveAgents: 0,
       },
+      sharedWorktreePeersOmitted: peerView.omitted,
     },
   };
   const durableViews = pendingItems
@@ -598,6 +638,7 @@ export async function readWorkspaceSituation(
   for (let index = 0; index < rows && bytesLeft > 0; index++) {
     for (const source of views) bytesLeft -= source.add(index, bytesLeft);
   }
+  result.truncation.sharedWorktreePeersOmitted = peerView.addRows(bytesLeft);
   return result;
 }
 

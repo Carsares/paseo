@@ -319,7 +319,7 @@ import {
   withRuntimePaseoMcpServer,
 } from "./runtime-mcp-config.js";
 import { resolveCreateAgentTitles } from "./create-agent-title.js";
-import type { PaseoToolCatalogFactory } from "./tools/types.js";
+import type { PaseoToolCallerPermissions, PaseoToolCatalogFactory } from "./tools/types.js";
 import {
   isPaseoToolEnabled,
   isPaseoToolPolicyEnabled,
@@ -740,6 +740,9 @@ interface PreparedSessionConfig {
   storedConfig: AgentSessionConfig;
   launchConfig: AgentSessionConfig;
   paseoToolPolicy: PaseoToolPolicy | undefined;
+  hierarchyDepth: number;
+  hierarchyLabels?: Record<string, string>;
+  readOnlyReview: boolean;
 }
 
 interface NormalizeConfigOptions {
@@ -3932,15 +3935,12 @@ export class AgentManager {
     if (!retainedPrefix) {
       await this.deleteAgentState(resolvedAgentId);
     }
-    const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
-      config,
-      resolvedAgentId,
-      {
-        env: options.env,
-        labels: options.labels,
-        canLaunchForRead,
-      },
-    );
+    const prepared = await this.prepareSessionConfig(config, resolvedAgentId, {
+      env: options.env,
+      labels: options.labels,
+      canLaunchForRead,
+    });
+    const { storedConfig, launchConfig, paseoToolPolicy } = prepared;
     assertCanLaunchForRead(storedConfig.provider, canLaunchForRead);
     this.requireEnabledProvider(storedConfig.provider);
     const client = await this.requireAvailableClient({
@@ -3950,8 +3950,7 @@ export class AgentManager {
     const launchContext = await this.buildLaunchContext(
       resolvedAgentId,
       client,
-      storedConfig.cwd,
-      paseoToolPolicy,
+      prepared,
       options.env,
       {
         reason: "create",
@@ -4136,16 +4135,13 @@ export class AgentManager {
 
     const { launchEnv, mainControlSystemPrompt, pendingMainControlDowngrade } = record ?? {};
     const workspaceId = resolveResumeWorkspaceId({ options, record });
-    const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
-      mergedConfig,
-      resolvedAgentId,
-      {
-        purpose,
-        env: launchEnv,
-        labels: record?.labels ?? options?.labels,
-        canLaunchForRead,
-      },
-    );
+    const prepared = await this.prepareSessionConfig(mergedConfig, resolvedAgentId, {
+      purpose,
+      env: launchEnv,
+      labels: record?.labels ?? options?.labels,
+      canLaunchForRead,
+    });
+    const { storedConfig, launchConfig, paseoToolPolicy } = prepared;
     assertCanLaunchForRead(handle.provider, canLaunchForRead);
     const client = this.requireClient(handle.provider);
     const available = await client.isAvailable();
@@ -4158,8 +4154,7 @@ export class AgentManager {
     const launchContext = await this.buildLaunchContext(
       resolvedAgentId,
       client,
-      storedConfig.cwd,
-      paseoToolPolicy,
+      prepared,
       launchEnv,
       {
         reason: "resume",
@@ -4251,7 +4246,7 @@ export class AgentManager {
     }
 
     const mainControlSystemPrompt = this.snapshotMainControlPrompt(input.labels);
-    const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
+    const prepared = await this.prepareSessionConfig(
       {
         provider: input.provider,
         cwd: input.cwd,
@@ -4259,12 +4254,12 @@ export class AgentManager {
       resolvedAgentId,
       { resolveDefaultModel: false, labels: input.labels },
     );
+    const { storedConfig, launchConfig, paseoToolPolicy } = prepared;
     this.paseoToolPolicies.set(resolvedAgentId, paseoToolPolicy);
     const launchContext = await this.buildLaunchContext(
       resolvedAgentId,
       client,
-      storedConfig.cwd,
-      paseoToolPolicy,
+      prepared,
       undefined,
       {
         reason: "import",
@@ -4397,18 +4392,18 @@ export class AgentManager {
       provider,
     } as AgentSessionConfig;
     const { labels, mainControlSystemPrompt } = existing;
-    const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
-      refreshConfig,
-      agentId,
-      { env: existing.launchEnv, labels, canLaunchForRead },
-    );
+    const prepared = await this.prepareSessionConfig(refreshConfig, agentId, {
+      env: existing.launchEnv,
+      labels,
+      canLaunchForRead,
+    });
+    const { storedConfig, launchConfig, paseoToolPolicy } = prepared;
     const hadPreviousPaseoToolPolicy = this.paseoToolPolicies.has(agentId);
     const previousPaseoToolPolicy = this.paseoToolPolicies.get(agentId);
     const launchContext = await this.buildLaunchContext(
       agentId,
       client,
-      storedConfig.cwd,
-      paseoToolPolicy,
+      prepared,
       existing.launchEnv,
       {
         reason: "refresh",
@@ -5872,12 +5867,9 @@ export class AgentManager {
       topic?: Awaited<ReturnType<AgentManager["topicHistoryScope"]>>;
     } = {},
   ) {
-    const { id, cwd, labels, launchEnv } = agent;
-    const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
-      config,
-      id,
-      { env: launchEnv, labels },
-    );
+    const { id, labels, launchEnv } = agent;
+    const prepared = await this.prepareSessionConfig(config, id, { env: launchEnv, labels });
+    const { storedConfig, launchConfig, paseoToolPolicy } = prepared;
     this.requireEnabledProvider(storedConfig.provider);
     const client = await this.requireAvailableClient({ provider: storedConfig.provider });
     const priorTools = this.attachedPluginTools.get(id);
@@ -5891,19 +5883,12 @@ export class AgentManager {
     let prefixWritten = false;
     let installed = false;
     try {
-      const launchContext = await this.buildLaunchContext(
-        id,
-        client,
-        cwd,
-        paseoToolPolicy,
-        launchEnv,
-        {
-          ...agent,
-          reason: "create",
-          purpose: "interactive",
-          title: config.title,
-        },
-      );
+      const launchContext = await this.buildLaunchContext(id, client, prepared, launchEnv, {
+        ...agent,
+        reason: "create",
+        purpose: "interactive",
+        title: config.title,
+      });
       const providerConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
       const session = await this.openProviderSession(client, providerConfig, launchContext);
       opened = session;
@@ -19186,7 +19171,17 @@ export class AgentManager {
     if (mainControlRoleVersion !== undefined) {
       this.launchMainControlRoleVersions.set(storedConfig, mainControlRoleVersion);
     }
-    return { storedConfig, launchConfig, paseoToolPolicy };
+    const parent = parentId ? hierarchy.get(parentId) : undefined;
+    return {
+      storedConfig,
+      launchConfig,
+      paseoToolPolicy,
+      hierarchyDepth: depth,
+      hierarchyLabels: agent.labels,
+      readOnlyReview:
+        getLeadPlaybookFromLabels(agent.labels) === "readonly_cr" ||
+        getLeadPlaybookFromLabels(parent?.labels) === "readonly_cr",
+    };
   }
 
   private applyDaemonAppendSystemPrompt(
@@ -19211,11 +19206,30 @@ export class AgentManager {
     return isProjectMainReadOnly(opening?.labels) ? undefined : this.pluginLifecycle;
   }
 
+  private toolLaunchCallerPermissions(
+    prepared: PreparedSessionConfig,
+    client: AgentClient,
+    opening?: { background?: boolean; purpose: AgentResumePurpose },
+  ): PaseoToolCallerPermissions {
+    const { launchConfig, hierarchyDepth, hierarchyLabels, readOnlyReview } = prepared;
+    return {
+      depth: hierarchyDepth,
+      labels: hierarchyLabels,
+      readOnlyReview,
+      hidden:
+        launchConfig.internal === true ||
+        opening?.background === true ||
+        opening?.purpose === "history",
+      provider: launchConfig.provider,
+      modeId: launchConfig.modeId,
+      effectiveOptions: this.launchOptionsFor({ client, own: launchConfig.providerOptions }),
+    };
+  }
+
   private async buildLaunchContext(
     agentId: string,
     client: AgentClient,
-    cwd: string,
-    paseoToolPolicy: PaseoToolPolicy | undefined,
+    prepared: PreparedSessionConfig,
     env?: Record<string, string>,
     opening?: {
       reason: PluginSessionOpenRequest["reason"];
@@ -19229,6 +19243,8 @@ export class AgentManager {
   ): Promise<AgentLaunchContext> {
     // A plugin changing during this open must still make the resulting session stale.
     const generation = this.sessionOpenGeneration;
+    const { launchConfig, paseoToolPolicy } = prepared;
+    const { cwd } = launchConfig;
     const purpose = opening?.purpose ?? "interactive";
     this.detachPluginTools(agentId);
     let appendSystemPrompt: string[] | undefined;
@@ -19282,6 +19298,7 @@ export class AgentManager {
           callerAgentId: agentId,
           verifiedCallerAgentId: agentId,
           paseoToolPolicy,
+          launchCallerPermissions: this.toolLaunchCallerPermissions(prepared, client, opening),
         });
         if (useNativeTools) {
           context.paseoTools = catalog;

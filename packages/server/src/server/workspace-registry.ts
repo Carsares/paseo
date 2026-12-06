@@ -185,6 +185,9 @@ export interface WorkspaceRegistry {
   existsOnDisk(): Promise<boolean>;
   listAll(): Promise<PersistedWorkspaceRecord[]>;
   listActive(): Promise<PersistedWorkspaceRecord[]>;
+  listVisibleProjectPeers?(
+    workspace: PersistedWorkspaceRecord,
+  ): Promise<PersistedWorkspaceRecord[]>;
   get(workspaceId: string): Promise<PersistedWorkspaceRecord | null>;
   /** Inspect the current committed record after the registry has been loaded. */
   getCommitted?(workspaceId: string): PersistedWorkspaceRecord | null;
@@ -294,6 +297,7 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
   private readonly schema: z.ZodType<TRecord, unknown>;
   private readonly getId: (record: TRecord) => string;
   private readonly activeIds = new Set<string>();
+  private readonly visibleWorkspacesByProject = new Map<string, PersistedWorkspaceRecord[]>();
   private loadPromise: Promise<void> | undefined;
   private readonly cache = new Map<string, TRecord>();
   private mutationQueue: Promise<void> = Promise.resolve();
@@ -463,9 +467,24 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     }
   }
 
+  protected async visibleProjectPeers(workspace: PersistedWorkspaceRecord) {
+    await this.load();
+    const project = this.visibleWorkspacesByProject.get(workspace.projectId);
+    if (!project || project.length <= 1) return [];
+    return project.filter(({ workspaceId }) => workspaceId !== workspace.workspaceId);
+  }
+
   private rebuildActiveIndex(): void {
     this.activeIds.clear();
-    for (const [id, record] of this.cache) if (!record.archivedAt) this.activeIds.add(id);
+    this.visibleWorkspacesByProject.clear();
+    for (const [id, record] of this.cache) {
+      if (record.archivedAt) continue;
+      this.activeIds.add(id);
+      if (!("workspaceId" in record) || record.background) continue;
+      const project = this.visibleWorkspacesByProject.get(record.projectId);
+      if (project) project.push(record);
+      else this.visibleWorkspacesByProject.set(record.projectId, [record]);
+    }
   }
 
   protected freezeMutationsUntilRestart(): void {
@@ -665,6 +684,10 @@ export class FileBackedWorkspaceRegistry
       component: "workspaces",
       writeRecords: options?.writeRecords,
     });
+  }
+
+  listVisibleProjectPeers(workspace: PersistedWorkspaceRecord) {
+    return this.visibleProjectPeers(workspace);
   }
 
   subscribeToMutations(

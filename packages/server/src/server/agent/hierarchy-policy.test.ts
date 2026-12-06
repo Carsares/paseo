@@ -387,6 +387,19 @@ describe("agent orchestration", () => {
     expect(mainPolicy?.disabledTools).toEqual(base.disabledTools);
     expect(mainPolicy?.allowedTools).toEqual(mainControlTools);
     expect(isPaseoToolEnabled(mainPolicy, "create_agent")).toBe(true);
+    expect(isPaseoToolEnabled(mainPolicy, "check_shared_worktree")).toBe(false);
+    expect(
+      isPaseoToolEnabled(
+        applyHierarchyPaseoToolPolicy(base, lead.labels, 1),
+        "check_shared_worktree",
+      ),
+    ).toBe(true);
+    expect(
+      isPaseoToolEnabled(
+        applyHierarchyPaseoToolPolicy(base, worker.labels, 2),
+        "check_shared_worktree",
+      ),
+    ).toBe(true);
     expect(isPaseoToolEnabled(mainPolicy, "create_schedule")).toBe(true);
     expect(isPaseoToolEnabled(mainPolicy, "create_heartbeat")).toBe(false);
     const prompt = buildHierarchyAppendSystemPrompt({ agent: main, ...hierarchy(main) });
@@ -502,15 +515,19 @@ describe("agent orchestration", () => {
       ...worker,
       labels: { ...worker.labels, [PARENT_REPORTING_LABEL]: EXPLICIT_PARENT_REPORTING },
     };
-    expect(buildHierarchyAppendSystemPrompt({ agent: explicitWorker, ...graph })).toBe(
-      [
-        "Call report_to_parent once all verification is complete, with a concise outcome and changed files. If you need a decision from your parent to proceed, use report_to_parent with status blocked and the question.",
-        'Set report_to_parent kind to "finding" for a result, "proposal" for a recommended approach, or "confirmation" for a question requiring an answer.',
-      ].join("\n"),
+    const explicitWorkerPrompt = buildHierarchyAppendSystemPrompt({
+      agent: explicitWorker,
+      ...graph,
+    });
+    expect(explicitWorkerPrompt).toContain(
+      "Call report_to_parent once all verification is complete",
     );
-    expect(buildHierarchyAppendSystemPrompt({ agent: worker, ...graph })).toBe(
-      'Start an automatically reported final response with "Confirmation:", "Proposal:", or "Finding:" when it asks for an answer, suggests an approach, or reports a result.',
+    expect(explicitWorkerPrompt).toContain("call check_shared_worktree once");
+    const workerPrompt = buildHierarchyAppendSystemPrompt({ agent: worker, ...graph });
+    expect(workerPrompt).toContain(
+      'Start an automatically reported final response with "Confirmation:"',
     );
+    expect(workerPrompt).toContain("call check_shared_worktree once");
     expect(buildHierarchyAppendSystemPrompt({ agent: root, ...graph })).toBe("");
   });
 
@@ -1850,7 +1867,7 @@ it("enforces single-hop MCP orchestration, self mode changes, and refreshes poli
       .get("codex")
       ?.find((cfg) => cfg.title === "Ordinary Child");
     expect(ordinaryRootLaunch?.daemonAppendSystemPrompt).toBeUndefined();
-    expect(ordinaryChildLaunch?.daemonAppendSystemPrompt).toBe(
+    expect(ordinaryChildLaunch?.daemonAppendSystemPrompt).toContain(
       'Start an automatically reported final response with "Confirmation:", "Proposal:", or "Finding:" when it asks for an answer, suggests an approach, or reports a result.',
     );
 
@@ -1920,8 +1937,9 @@ it("enforces single-hop MCP orchestration, self mode changes, and refreshes poli
     });
     const filteredMain = makeCatalog(mainAgent.id, true);
     const filteredLead = makeCatalog(leadA.id, true);
-    expect(filteredLead.tools.size).toBe(33);
+    expect(filteredLead.tools.size).toBe(34);
     for (const name of [
+      "check_shared_worktree",
       "create_agent",
       "send_agent_prompt",
       "report_to_parent",

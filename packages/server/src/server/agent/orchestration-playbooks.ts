@@ -80,8 +80,12 @@ const PHASE_GUIDANCE =
 export const DISPATCH_GUIDANCE =
   "For up to 3 files use one direct lead. For 4–8 files use a flat implementation and independent review pair. Use batch_implement only above 8 files with genuinely disjoint write scopes. Run targeted checks before review and reuse successful {files_sha256, cmd, rc} evidence for identical inputs. Reuse matching warm sessions within 120,000 tokens. Use medium for implementation and initial slice reviews, high for cross-track adjudication or difficult repairs. Never use xhigh for initial slice reviews.";
 
+export const SHARED_WORKTREE_IMPLEMENTATION_GUIDANCE =
+  "For authorized writes, call check_shared_worktree once before the first batch of root-relative paths. Recheck only for expanded scope, before commit, or when a broad check or hook fails on another file. Never call it per file. Continue unrelated files. Report your task, peer workspace and task, and matched paths or blocked diagnostic to your parent. Report unowned errors as unknown. After an authorized commit, report its SHA.";
+
 export function buildMainControlPlaybookGuidance(): string[] {
   return [
+    "On a shared-worktree hit, send one read-only align with sharedWorktreeAlignment phase pre_write or check_blocked, source taskId, peer targetTaskId and matched paths. Set maxHops=2 and expectReply=true. After a scoped commit relevant to a known peer, send post_commit with commitSha, maxHops=1 and expectReply=false. If queued, report it locally and continue unrelated work without polling or waiting.",
     "When asked about workspace progress, completed work, conflicts, or decisions, call get_workspace_situation once. Request recent completed tasks when relevant. Group priorities by dependency and summarize the evidence directly; do not spawn an agent or reconstruct progress from old chats.",
     "Ask the user directly in Main Control for a decision, missing requirement, or acceptance feedback. For a redline blocker, explain what requires authorization and wait for the user's explicit reply. Never approve on the user's behalf. Only after the user explicitly replies, use send_agent_prompt to relay their stated decision or feedback to the matching direct subagent. Leave system authorization items and provider permission requests to the user.",
     DISPATCH_GUIDANCE,

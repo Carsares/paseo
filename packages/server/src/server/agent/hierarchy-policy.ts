@@ -30,6 +30,7 @@ import {
   DISPATCH_GUIDANCE,
   buildLeadPlaybookContract,
   buildMainControlPlaybookGuidance,
+  SHARED_WORKTREE_IMPLEMENTATION_GUIDANCE,
 } from "./orchestration-playbooks.js";
 import { DYNAMIC_CONTEXT_END, DYNAMIC_CONTEXT_HEADER } from "./dynamic-context-tracker.js";
 import {
@@ -437,6 +438,7 @@ const MAIN_CONTROL_TOOLS: readonly string[] = [
 ];
 
 const LEVEL_ONE_TOOLS = [
+  "check_shared_worktree",
   "create_agent",
   "send_agent_prompt",
   "send_peer_message",
@@ -568,6 +570,22 @@ export function isMainControlWritePermissionBlocked(
   );
 }
 
+function appendSharedWorktreeGuidance(
+  contract: string[],
+  agent: HierarchyAgent,
+  parent: HierarchyAgent | null | undefined,
+) {
+  if (
+    parent &&
+    !parent.archivedAt &&
+    !isProjectMainChild(agent.labels) &&
+    getLeadPlaybookFromLabels(agent.labels) !== "readonly_cr" &&
+    getLeadPlaybookFromLabels(parent.labels) !== "readonly_cr"
+  ) {
+    contract.push(SHARED_WORKTREE_IMPLEMENTATION_GUIDANCE);
+  }
+}
+
 export function buildHierarchyAppendSystemPrompt({
   agent,
   mainControlSystemPrompt,
@@ -620,6 +638,7 @@ export function buildHierarchyAppendSystemPrompt({
       'Start an automatically reported final response with "Confirmation:", "Proposal:", or "Finding:" when it asks for an answer, suggests an approach, or reports a result.',
     );
   }
+  appendSharedWorktreeGuidance(contract, agent, parent);
   if (!isLead) return contract.join("\n");
   const children = [...listActiveAgents()]
     .filter((child) => {

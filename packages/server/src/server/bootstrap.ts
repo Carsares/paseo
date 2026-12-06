@@ -1981,6 +1981,7 @@ export async function createPaseoDaemon(
       (runtime.callerAgentId ? agentManager.getPaseoToolPolicy(runtime.callerAgentId) : undefined),
     paseoHome: config.paseoHome,
     worktreesRoot: config.worktreesRoot,
+    launchCallerPermissions: runtime.launchCallerPermissions,
     callerAgentId: runtime.callerAgentId,
     verifiedCallerAgentId: runtime.verifiedCallerAgentId,
     taskLedger,

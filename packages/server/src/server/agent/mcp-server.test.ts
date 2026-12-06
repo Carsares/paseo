@@ -4851,6 +4851,7 @@ describe("workspace butler MCP tools", () => {
       expect(getWorkspaceSituation).toHaveBeenCalledExactlyOnceWith(workspaceId, main.id, {
         includeCompletedTasks: false,
         completedLimit: 5,
+        listSharedWorktreePeers: expect.any(Function),
       });
     } finally {
       await removeTempDir(directory);

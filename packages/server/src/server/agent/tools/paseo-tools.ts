@@ -1,4 +1,16 @@
 import {
+  isSharedWorktreeCandidate,
+  matchSharedWorktreePaths,
+  projectSharedWorktreeTasks,
+  readSharedCheckoutPair,
+  sharedWorktreeAlignmentKey,
+} from "../shared-worktree.js";
+import {
+  isActiveWorkspaceTask,
+  isNormalizedTouchedFile,
+  TASK_TOUCHED_FILE_LIMIT,
+} from "../task-ledger/touched-files.js";
+import {
   type ParentReportDispatch,
   type TopicDelegationScope,
   parentReportDispatchSchema,
@@ -194,6 +206,7 @@ import {
   resolveWorkspaceDisplayName,
   type PersistedWorkspaceRecord,
   type ProjectRegistry,
+  isWorkspaceArchivePending,
   type WorkspaceRegistry,
 } from "../../workspace-registry.js";
 import { resolveWorktreeSourceCwd } from "../../workspace-source.js";
@@ -208,6 +221,7 @@ import type { BrowserToolsBroker } from "../../browser-tools/broker.js";
 import {
   PaseoToolInputError,
   type PaseoToolCatalog,
+  type PaseoToolCallerPermissions,
   type PaseoToolConfig,
   type PaseoToolDefinition,
   type PaseoToolExecutionContext,
@@ -300,7 +314,10 @@ export interface PaseoToolHostDependencies {
   listActiveWorkspaces?: ArchiveDependencies["listActiveWorkspaces"];
   archiveWorkspaceRecord?: ArchiveDependencies["archiveWorkspaceRecord"];
   emitWorkspaceUpdatesForWorkspaceIds?: ArchiveDependencies["emitWorkspaceUpdatesForWorkspaceIds"];
-  workspaceRegistry?: Pick<WorkspaceRegistry, "get" | "listActive" | "listAll" | "update">;
+  workspaceRegistry?: Pick<
+    WorkspaceRegistry,
+    "get" | "listActive" | "listAll" | "update" | "listVisibleProjectPeers"
+  >;
   projectRegistry?: Pick<ProjectRegistry, "get" | "list">;
   createDirectoryWorkspace?: (
     cwd: string,
@@ -330,6 +347,7 @@ export interface PaseoToolHostDependencies {
   callerAgentId?: string;
   /** Caller ID verified by the entry point and bound to this invocation's authority. */
   verifiedCallerAgentId?: string;
+  launchCallerPermissions?: PaseoToolCallerPermissions;
   taskLedger?: WorkspaceTaskLedgerStore;
   durableItems?: DurableItemStore;
   getWorkspaceSituation?: (
@@ -1008,6 +1026,7 @@ type PersistedPeerEnvelope = Extract<AgentPromptSource, { kind: "peer-workspace-
   deliveryOutcome?: "accepted" | "outcome_unknown";
   legacyUnconfirmed?: true;
   replyToHop?: number;
+  sharedWorktreeKey?: string;
   inboundThread?: SerializedPeerThread;
 };
 
@@ -3201,6 +3220,17 @@ function createToolCatalog(
     return { requireParentOwnership: false };
   }
 
+  function assertHierarchyCreationAllowed(
+    name: string,
+    caller: HierarchyAgent | undefined,
+    read: (id: string) => HierarchyAgent | undefined,
+  ) {
+    if (name === "create_agent" && caller) validateCanSpawnChild(caller, read);
+    if (name === "create_heartbeat" && isMainControlAgentLabels(caller?.labels)) {
+      throw new PaseoToolInputError(MAIN_CONTROL_SCHEDULE_TARGET_ERROR);
+    }
+  }
+
   async function checkHierarchy(
     name: string,
     args: { agentId?: string; serverId?: string; labels?: Record<string, string> } & Record<
@@ -3221,10 +3251,7 @@ function createToolCatalog(
     const caller = path.get(callerAgentId);
     const read = (id: string) => path.get(id);
     const depth = computeAgentDepth(callerAgentId, read);
-    if (name === "create_agent" && caller) validateCanSpawnChild(caller, read);
-    if (name === "create_heartbeat" && isMainControlAgentLabels(caller?.labels)) {
-      throw new PaseoToolInputError(MAIN_CONTROL_SCHEDULE_TARGET_ERROR);
-    }
+    assertHierarchyCreationAllowed(name, caller, read);
     await assertPeerTurnToolAllowed(name, args, caller, depth, path);
     if (
       !isPaseoToolEnabled(applyHierarchyPaseoToolPolicy(undefined, caller?.labels, depth), name)
@@ -3480,7 +3507,7 @@ function createToolCatalog(
     } else {
       const run = handler;
       handler = async (input, context) => {
-        await checkHierarchy(name, input, context);
+        if (name !== "check_shared_worktree") await checkHierarchy(name, input, context);
         return run(input, context);
       };
     }
@@ -4949,11 +4976,13 @@ function createToolCatalog(
           : await requireButlerCaller(requested);
         if (!options.getWorkspaceSituation)
           throw new PaseoToolInputError("Workspace situation is unavailable on this host.");
-        const situation = await options.getWorkspaceSituation(
-          workspaceId,
-          mainAgentId,
-          projectScope && includeArchived ? { ...input, includeArchived } : input,
-        );
+        const situation = await options.getWorkspaceSituation(workspaceId, mainAgentId, {
+          ...input,
+          ...(projectScope && includeArchived ? { includeArchived } : {}),
+          ...(mainAgentId && options.workspaceRegistry && taskLedger
+            ? { listSharedWorktreePeers: () => listSharedWorktreePeers(workspaceId) }
+            : {}),
+        });
         if (caller) await requireProjectMainWorkspace(caller, workspaceId, includeArchived);
         else await requireButlerCaller(workspaceId);
         const json = JSON.stringify(situation);
@@ -6764,6 +6793,20 @@ function createToolCatalog(
     },
   );
 
+  const sharedPathsSchema = z
+    .array(z.string().refine(isNormalizedTouchedFile, "Expected a worktree-root-relative path."))
+    .max(TASK_TOUCHED_FILE_LIMIT);
+  const sharedAlignmentSchema = z.discriminatedUnion("phase", [
+    z.strictObject({
+      phase: z.enum(["pre_write", "check_blocked"]),
+      targetTaskId: z.string().trim().min(1),
+      paths: sharedPathsSchema.min(1),
+    }),
+    z.strictObject({
+      phase: z.literal("post_commit"),
+      commitSha: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i),
+    }),
+  ]);
   const sendPeerMessageInputSchema = z
     .object({
       targetWorkspaceId: z
@@ -6826,6 +6869,7 @@ function createToolCatalog(
         .min(1)
         .optional()
         .describe("Optional task ID in your own workspace task ledger for local reference."),
+      sharedWorktreeAlignment: sharedAlignmentSchema.optional(),
     })
     .strict();
 
@@ -6915,6 +6959,9 @@ function createToolCatalog(
   }
 
   type SendPeerMessageInput = z.infer<typeof sendPeerMessageInputSchema>;
+  type StructuredAlignmentInput = SendPeerMessageInput & {
+    sharedWorktreeAlignment: NonNullable<SendPeerMessageInput["sharedWorktreeAlignment"]>;
+  };
 
   async function inspectPeerCallerSessionState(callerId: string) {
     const path = await readAgentHierarchyPath(callerId, readHierarchyAgent);
@@ -6974,8 +7021,7 @@ function createToolCatalog(
     if (!targetWorkspace || targetWorkspace.archivedAt) {
       throw new PaseoToolInputError(`Target workspace ${targetWorkspaceId} not found`);
     }
-    const lockedCwd = callerContext?.lockedCwd?.trim();
-    if (lockedCwd && !isSameOrDescendantPath(expandUserPath(lockedCwd), targetWorkspace.cwd)) {
+    if (!canReadPeerWorkspace(targetWorkspace)) {
       throw new PaseoToolInputError(`Workspace ${targetWorkspaceId} is outside the allowed cwd`);
     }
     return { sourceWorkspaceId, sourceWorkspace, targetWorkspace };
@@ -7389,6 +7435,205 @@ function createToolCatalog(
     };
   }
 
+  function canReadPeerWorkspace(workspace: PersistedWorkspaceRecord): boolean {
+    const lockedCwd = callerContext?.lockedCwd?.trim();
+    return !lockedCwd || isSameOrDescendantPath(expandUserPath(lockedCwd), workspace.cwd);
+  }
+
+  async function findSharedWorktreeMain(workspaceId: string) {
+    // Query workspace ownership through storage's index. An opening session is
+    // eligible after registration persists it; live state can disqualify stale records.
+    for (const stored of await agentStorage.listByWorkspaces([workspaceId])) {
+      const base = toStoredPeerCandidate(stored);
+      const live = agentManager.getAgent(stored.id);
+      const candidate = live ? mergeLivePeerCandidate(live, base) : base;
+      if (
+        isMainControlAgentLabels(candidate.labels) &&
+        isEligiblePeerRootCandidate(candidate, workspaceId)
+      ) {
+        return candidate;
+      }
+    }
+    return undefined;
+  }
+
+  async function shortlistSharedWorktreePeers(workspaceId: string) {
+    const registry = options.workspaceRegistry!;
+    const source = await registry.get(workspaceId);
+    if (
+      !source ||
+      source.archivedAt ||
+      source.background ||
+      !canReadPeerWorkspace(source) ||
+      isWorkspaceArchivePending(registry, source.workspaceId) ||
+      workspaceRequiresPeerApproval(source)
+    )
+      return null;
+
+    const candidates = (
+      await (registry.listVisibleProjectPeers
+        ? registry.listVisibleProjectPeers(source)
+        : registry.listActive())
+    ).filter(
+      (target) =>
+        isSharedWorktreeCandidate(source, target) &&
+        canReadPeerWorkspace(target) &&
+        !isWorkspaceArchivePending(registry, target.workspaceId) &&
+        !workspaceRequiresPeerApproval(target),
+    );
+    if (!candidates.length) return null;
+
+    const mains = (
+      await Promise.all(
+        candidates.map(async (target) => {
+          const main = await findSharedWorktreeMain(target.workspaceId);
+          if (
+            !main ||
+            !evaluatePeerFastAdmission({
+              sourceWorkspace: source,
+              targetWorkspace: target,
+              sourceUntrusted: Boolean(source.untrustedSource),
+              targetUntrusted: Boolean(target.untrustedSource),
+              resolvedTarget: main,
+              intent: "align",
+            })
+          )
+            return [];
+          return [{ target, mainAgentId: main.id }];
+        }),
+      )
+    ).flat();
+    if (!mains.length || (await isWorkspaceUntrusted(source))) return null;
+
+    const trusted = await Promise.all(
+      mains.map(async (candidate) =>
+        (await isWorkspaceUntrusted(candidate.target)) ? [] : [candidate],
+      ),
+    );
+    return { source, candidates: trusted.flat() };
+  }
+
+  async function readSharedWorktreePeerTasks({
+    source,
+    candidates,
+  }: NonNullable<Awaited<ReturnType<typeof shortlistSharedWorktreePeers>>>) {
+    const groups = await Promise.all(
+      candidates.map(async ({ target, mainAgentId }) => {
+        const tasks = await taskLedger!.list(target.workspaceId);
+        if (!tasks.some((task) => isActiveWorkspaceTask(task) && task.touchedFiles?.length))
+          return [];
+        const checkout = await readSharedCheckoutPair(source.cwd, target.cwd);
+        return checkout
+          ? projectSharedWorktreeTasks(checkout, target.workspaceId, mainAgentId, tasks)
+          : [];
+      }),
+    );
+    return groups.flat();
+  }
+
+  async function listSharedWorktreePeers(workspaceId: string) {
+    const shortlist = await shortlistSharedWorktreePeers(workspaceId);
+    return shortlist ? readSharedWorktreePeerTasks(shortlist) : [];
+  }
+
+  function canCheckSharedWorktree(permissions: PaseoToolCallerPermissions) {
+    const { depth, labels, hidden, readOnlyReview, modeId, provider, effectiveOptions } =
+      permissions;
+    return (
+      (depth === 1 || depth === 2) &&
+      !hidden &&
+      !readOnlyReview &&
+      !isMainControlAgentLabels(labels) &&
+      !isProjectMainReadOnly(labels) &&
+      (modeId == null || isPeerExplicitModeDisallowed(modeId)) &&
+      !hasEnforcedAdapterReadOnlyOptions(
+        resolveSubagentAdapter(provider),
+        effectiveOptions,
+        undefined,
+      )
+    );
+  }
+
+  function readLiveSharedWorktreePermissions(
+    live: ManagedAgent,
+    depth: number,
+    ancestors: Iterable<HierarchyAgent>,
+  ): PaseoToolCallerPermissions {
+    return {
+      depth,
+      labels: live.labels,
+      hidden: Boolean(live.internal || live.background),
+      readOnlyReview: [...ancestors].some(
+        ({ labels }) => getLeadPlaybookFromLabels(labels) === "readonly_cr",
+      ),
+      provider: live.provider,
+      modeId: live.currentModeId ?? live.config.modeId,
+      effectiveOptions: live.effectiveOptions ?? live.config.providerOptions ?? {},
+    };
+  }
+
+  function shouldRegisterSharedWorktreeTool() {
+    if (scope !== "agent" || !options.workspaceRegistry || !taskLedger) return false;
+    if (!callerAgentId) return true; // The provider manifest has no session identity.
+    if (options.verifiedCallerAgentId !== callerAgentId) return false;
+    if (options.launchCallerPermissions)
+      return canCheckSharedWorktree(options.launchCallerPermissions);
+    const live = agentManager.getAgent(callerAgentId);
+    if (!live) return false;
+    const hierarchy = new Map<string, ManagedAgent>([[live.id, live]]);
+    for (
+      let parentId = getParentAgentIdFromLabels(live.labels);
+      parentId && !hierarchy.has(parentId);
+    ) {
+      const parent = agentManager.getAgent(parentId);
+      if (!parent) break;
+      hierarchy.set(parentId, parent);
+      parentId = getParentAgentIdFromLabels(parent.labels);
+    }
+    const depth = computeAgentDepth(live.id, (id) => hierarchy.get(id));
+    return canCheckSharedWorktree(
+      readLiveSharedWorktreePermissions(live, depth, hierarchy.values()),
+    );
+  }
+
+  async function checkSharedWorktree({ paths }: { paths: string[] }) {
+    const hierarchy = await readAgentHierarchyPath(callerAgentId!, readHierarchyAgent);
+    const caller = hierarchy.get(callerAgentId!);
+    const live = agentManager.getAgent(callerAgentId!);
+    const depth = computeAgentDepth(callerAgentId!, (id) => hierarchy.get(id));
+    if (
+      !caller ||
+      caller.archivedAt ||
+      !live ||
+      !canCheckSharedWorktree(readLiveSharedWorktreePermissions(live, depth, hierarchy.values()))
+    ) {
+      throw new PaseoToolInputError("Shared worktree checks require a write-capable subagent.");
+    }
+    const shortlist =
+      caller.workspaceId && paths.length
+        ? await shortlistSharedWorktreePeers(caller.workspaceId)
+        : null;
+    if (!shortlist?.candidates.length) return { content: [], structuredContent: { conflicts: [] } };
+    if (getActivePeerTurnContext(callerAgentId!, hierarchy)) {
+      throw new PaseoToolInputError("Shared worktree checks require a write-capable subagent.");
+    }
+    const conflicts = matchSharedWorktreePaths(await readSharedWorktreePeerTasks(shortlist), paths);
+    return { content: [], structuredContent: { conflicts } };
+  }
+
+  function registerSharedWorktreeTool() {
+    if (!shouldRegisterSharedWorktreeTool()) return;
+    registerTool(
+      "check_shared_worktree",
+      {
+        description: "Find peer tasks touching these worktree-root-relative paths.",
+        inputSchema: z.strictObject({ paths: sharedPathsSchema }),
+      },
+      checkSharedWorktree,
+    );
+  }
+  registerSharedWorktreeTool();
+
   async function isWorkspaceUntrusted(workspace: PersistedWorkspaceRecord): Promise<boolean> {
     if (workspace.untrustedSource) return true;
     return Boolean(await options.isCheckoutUntrusted?.(workspace.cwd));
@@ -7511,6 +7756,7 @@ function createToolCatalog(
     senderAgentId?: string;
     senderServerId?: string;
     expectedServerId?: string;
+    sharedWorktreeKey?: string;
   }): Promise<void> {
     if (params.recipientId !== params.expectedTargetId) {
       throw new PaseoToolInputError("Peer message recipient changed before dispatch.");
@@ -7553,6 +7799,18 @@ function createToolCatalog(
       intent: params.intent,
       inboundThread: effectiveInboundThread,
     });
+    if (
+      params.sharedWorktreeKey &&
+      (!stillFastAdmitted ||
+        !isMainControlAgentLabels(currentTarget.labels) ||
+        !isSharedWorktreeCandidate(sourceWorkspace, targetWorkspace) ||
+        !canReadPeerWorkspace(sourceWorkspace) ||
+        isWorkspaceArchivePending(options.workspaceRegistry!, sourceWorkspace.workspaceId) ||
+        isWorkspaceArchivePending(options.workspaceRegistry!, targetWorkspace.workspaceId) ||
+        !(await readSharedCheckoutPair(sourceWorkspace.cwd, targetWorkspace.cwd)))
+    ) {
+      throw new PaseoToolInputError("Shared worktree alignment is no longer eligible at dispatch.");
+    }
     if (!stillFastAdmitted) {
       const approved = await isPeerDurableApprovalGranted(
         sourceWorkspace,
@@ -7605,6 +7863,7 @@ function createToolCatalog(
         senderAgentId: request.senderAgentId,
         senderServerId: request.senderServerId,
         expectedServerId: record.serverId,
+        sharedWorktreeKey: record.sharedWorktreeKey,
       });
       return;
     }
@@ -7727,6 +7986,63 @@ function createToolCatalog(
       : `[${sourceWorkspaceTitle}] ${callerId.slice(0, 8)}`;
   }
 
+  async function resolveSharedWorktreeAlignment(
+    rawInput: StructuredAlignmentInput,
+    source: PersistedWorkspaceRecord,
+    target: PersistedWorkspaceRecord,
+    resolvedTarget: PeerTargetCandidate,
+  ): Promise<{ key: string; text: string }> {
+    const { sharedWorktreeAlignment: alignment, taskId, intent, correlationId, message } = rawInput;
+    if (
+      intent !== "align" ||
+      correlationId ||
+      !isMainControlAgentLabels(resolvedTarget.labels) ||
+      !isSharedWorktreeCandidate(source, target) ||
+      !canReadPeerWorkspace(source) ||
+      !taskLedger ||
+      isWorkspaceArchivePending(options.workspaceRegistry!, source.workspaceId) ||
+      isWorkspaceArchivePending(options.workspaceRegistry!, target.workspaceId)
+    ) {
+      throw new PaseoToolInputError(
+        "Shared worktree alignment requires a new align to a sibling Main Control.",
+      );
+    }
+    const checkout = await readSharedCheckoutPair(source.cwd, target.cwd);
+    if (!checkout)
+      throw new PaseoToolInputError("The workspaces do not share a physical worktree.");
+    if (alignment.phase === "post_commit") {
+      return {
+        key: sharedWorktreeAlignmentKey(checkout.tree, target.workspaceId, alignment),
+        text: `Shared worktree alignment (${alignment.phase}, ${alignment.commitSha}): ${message}`,
+      };
+    }
+    if (!taskId) throw new PaseoToolInputError("Conflict alignment requires the source taskId.");
+    const tasks = await taskLedger.list(target.workspaceId);
+    const peers = projectSharedWorktreeTasks(
+      checkout,
+      target.workspaceId,
+      resolvedTarget.id,
+      tasks.filter((task) => task.taskId === alignment.targetTaskId),
+    );
+    const [match] = matchSharedWorktreePaths(peers, alignment.paths);
+    if (!match || match.matchedPaths.length !== new Set(alignment.paths).size) {
+      throw new PaseoToolInputError(
+        "Conflict paths must match the sibling task's active touched files.",
+      );
+    }
+    const { phase, targetTaskId } = alignment;
+    const { matchedPaths } = match;
+    return {
+      key: sharedWorktreeAlignmentKey(checkout.tree, target.workspaceId, {
+        phase,
+        source: [source.workspaceId, taskId],
+        target: [target.workspaceId, targetTaskId],
+        matchedPaths,
+      }),
+      text: `Shared worktree alignment: ${JSON.stringify({ phase, taskId, targetTaskId, paths: matchedPaths })}\n\n${message}`,
+    };
+  }
+
   async function enqueueReservedPeerPrompt(params: {
     callerId: string;
     callerIsMainControl: boolean;
@@ -7737,8 +8053,10 @@ function createToolCatalog(
     correlationId: string;
     replyToHop?: number;
     rawInput: SendPeerMessageInput;
+    alignment?: Awaited<ReturnType<typeof resolveSharedWorktreeAlignment>>;
   }) {
     const {
+      alignment,
       callerId,
       callerIsMainControl,
       sourceWorkspaceId,
@@ -7750,13 +8068,10 @@ function createToolCatalog(
       rawInput,
     } = params;
     const { intent, subject, message, targetWorkspaceId, targetAgentId } = rawInput;
+    const sharedWorktreeKey = alignment?.key;
     const dispatchId = randomUUID();
     // Atomic copy-on-write pre-enqueue commit: disk failure leaves in-memory runtime completely untouched.
-    const {
-      step: reserved,
-      peerDisplayMetadata: metadata,
-      undoDraft,
-    } = await commitPeerStateTransaction(
+    const reservation = await commitPeerStateTransaction(
       peerRuntime,
       async (draft) => {
         const step = resolvePeerStep({
@@ -7816,6 +8131,7 @@ function createToolCatalog(
             title: senderTitle,
             recipientAgentId: resolvedTargetId,
             settled: false,
+            ...(sharedWorktreeKey ? { sharedWorktreeKey } : {}),
             ...(replyToHop !== undefined ? { replyToHop } : {}),
             ...(step.inboundThread
               ? { inboundThread: serializePeerThread(step.inboundThread) }
@@ -7856,44 +8172,46 @@ function createToolCatalog(
       countLocalHumanMessages,
     );
 
-    const transportSecret = await resolvePeerTransportSecret(options.paseoHome);
-    const encodedPrompt = encodePeerWorkspacePrompt(
-      {
-        dispatchId,
-        senderAgentId: callerId,
-        ...(options.serverId ? { senderServerId: options.serverId } : {}),
-        recipientAgentId: resolvedTargetId,
-        ...metadata,
-      },
-      message,
-      transportSecret,
-    );
-    registerPromptDispatchVerifier(
-      dispatchId,
-      {
-        kind: "peer-workspace",
-        recipientId: resolvedTargetId,
-        senderAgentId: callerId,
-        senderServerId: options.serverId,
-      },
-      (recipientId, attemptId) =>
-        verifyQueuedPeerDispatchBoundary({
-          dispatchId,
-          attemptId,
-          correlationId: reserved.correlationId,
-          callerId,
-          recipientId,
-          expectedTargetId: resolvedTargetId,
-          sourceWorkspaceId,
-          targetWorkspaceId,
-          intent,
-          inboundThread: reserved.inboundThread,
-          expectedServerId: options.serverId,
-        }),
-      (outcome, context) => handlePeerDispatchOutcome(dispatchId, outcome, context),
-    );
-
+    const { step: reserved, peerDisplayMetadata: metadata, undoDraft } = reservation;
     try {
+      const transportSecret = await resolvePeerTransportSecret(options.paseoHome);
+      const encodedPrompt = encodePeerWorkspacePrompt(
+        {
+          dispatchId,
+          senderAgentId: callerId,
+          ...(options.serverId ? { senderServerId: options.serverId } : {}),
+          recipientAgentId: resolvedTargetId,
+          ...metadata,
+        },
+        alignment?.text ?? message,
+        transportSecret,
+      );
+      registerPromptDispatchVerifier(
+        dispatchId,
+        {
+          kind: "peer-workspace",
+          recipientId: resolvedTargetId,
+          senderAgentId: callerId,
+          senderServerId: options.serverId,
+        },
+        (recipientId, attemptId) =>
+          verifyQueuedPeerDispatchBoundary({
+            dispatchId,
+            attemptId,
+            correlationId: reserved.correlationId,
+            callerId,
+            recipientId,
+            expectedTargetId: resolvedTargetId,
+            sourceWorkspaceId,
+            targetWorkspaceId,
+            intent,
+            inboundThread: reserved.inboundThread,
+            expectedServerId: options.serverId,
+            sharedWorktreeKey,
+          }),
+        (outcome, context) => handlePeerDispatchOutcome(dispatchId, outcome, context),
+      );
+
       const messageId = await enqueueLocalAgentPrompt(resolvedTargetId, {
         prompt: encodedPrompt,
         source: {
@@ -7913,6 +8231,12 @@ function createToolCatalog(
     }
   }
 
+  function withSharedWorktreeHopBudget(input: SendPeerMessageInput): SendPeerMessageInput {
+    if (!input.sharedWorktreeAlignment) return input;
+    const expectReply = input.sharedWorktreeAlignment.phase !== "post_commit";
+    return { ...input, expectReply, maxHops: expectReply ? 2 : 1 };
+  }
+
   async function executeSendPeerMessageUnlocked(
     callerId: string,
     rawInput: SendPeerMessageInput,
@@ -7923,7 +8247,8 @@ function createToolCatalog(
       liveCaller?.workspaceId ?? storedCaller?.workspaceId,
       rawInput.targetWorkspaceId,
     );
-    const { targetWorkspaceId, targetAgentId, intent, taskId } = rawInput;
+    const { targetWorkspaceId, targetAgentId, intent, taskId, sharedWorktreeAlignment } = rawInput;
+    rawInput = withSharedWorktreeHopBudget(rawInput);
     const step = resolvePeerStep({
       rawInput,
       callerId,
@@ -7960,6 +8285,11 @@ function createToolCatalog(
       inboundThread: step.inboundThread,
     });
     if (!fastAdmitted) {
+      if (sharedWorktreeAlignment) {
+        throw new PaseoToolInputError(
+          "Shared worktree alignment requires existing fast peer admission.",
+        );
+      }
       const approval = await requestOrReadPeerDurableApproval({
         callerId,
         sourceWorkspace,
@@ -7983,6 +8313,36 @@ function createToolCatalog(
       storedCaller,
       liveCaller,
     );
+    const alignment = sharedWorktreeAlignment
+      ? await resolveSharedWorktreeAlignment(
+          { ...rawInput, sharedWorktreeAlignment },
+          sourceWorkspace,
+          targetWorkspace,
+          resolvedTarget,
+        )
+      : undefined;
+    // executeSendPeerMessage holds the same mutex through this read and the enqueue reservation.
+    const duplicate =
+      alignment &&
+      [...peerRuntime.byMessageId.values()].find(
+        (record) => record.sharedWorktreeKey === alignment.key,
+      );
+    if (duplicate) {
+      return {
+        content: [],
+        structuredContent: {
+          success: true,
+          deliveryStatus: "duplicate",
+          correlationId: duplicate.correlationId,
+          hop: duplicate.hop,
+          maxHops: duplicate.maxHops,
+          expectReply: false,
+          targetWorkspaceId,
+          targetAgentId: resolvedTarget.id,
+          guidance: "The same alignment was already reserved. Continue unrelated work.",
+        },
+      };
+    }
     const { messageId, step: reserved } = await enqueueReservedPeerPrompt({
       callerId,
       callerIsMainControl,
@@ -7993,6 +8353,7 @@ function createToolCatalog(
       rawInput,
       correlationId: step.correlationId,
       replyToHop: intent === "reply" ? step.inboundThread?.hop : undefined,
+      alignment,
     });
 
     return {
@@ -8009,12 +8370,14 @@ function createToolCatalog(
         targetAgentId: resolvedTarget.id,
         status: agentManager.getAgent(resolvedTarget.id)?.lifecycle ?? "idle",
         ...(taskId ? { taskId } : {}),
-        guidance: buildPeerDispatchGuidance(
-          resolvedTarget.id,
-          reserved.correlationId,
-          reserved.effectiveExpectReply,
-          intent,
-        ),
+        guidance: sharedWorktreeAlignment
+          ? "Alignment queued. Continue unrelated work without polling or waiting."
+          : buildPeerDispatchGuidance(
+              resolvedTarget.id,
+              reserved.correlationId,
+              reserved.effectiveExpectReply,
+              intent,
+            ),
       }),
     };
   }
@@ -8051,7 +8414,7 @@ function createToolCatalog(
         inputSchema: sendPeerMessageInputSchema,
         outputSchema: {
           success: z.boolean(),
-          deliveryStatus: z.enum(["queued", "awaiting_approval"]),
+          deliveryStatus: z.enum(["queued", "awaiting_approval", "duplicate"]),
           messageId: z.string().optional(),
           correlationId: z.string(),
           hop: z.number().int().min(1),
