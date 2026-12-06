@@ -7874,6 +7874,11 @@ test("locates confirmed provider history again after a real timeline epoch repla
   const current = await locate({ messageId: deliveryId, reportCorrelationId: "exact-correlation" });
   expect(current.epoch).not.toBe(first.epoch);
   expect(current.anchor).toEqual(first.anchor);
+  expect(await locate({ messageId: assistantId })).toMatchObject({
+    epoch: current.epoch,
+    anchor: current.anchor,
+    error: null,
+  });
   const page = (
     await request(
       socket,

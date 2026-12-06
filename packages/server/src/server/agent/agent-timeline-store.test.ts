@@ -5,6 +5,67 @@ import { describe, expect, it } from "vitest";
 import { selectReferenceProjectedTimelinePage } from "./test-utils/timeline-page-reference.js";
 import type { AgentTimelineItem } from "./agent-sdk-types.js";
 import { InMemoryAgentTimelineStore } from "./agent-timeline-store.js";
+import { locateTimelineAnchor } from "./timeline-locate.js";
+
+describe("timeline locate", () => {
+  it.each([
+    { event: "message" as const, text: "Report", reportKind: "finding" as const },
+    { event: "finished" as const, text: "Agent helper finished." },
+  ])("locates the formal reply after a $event report without report status", (agentMessage) => {
+    const store = new InMemoryAgentTimelineStore();
+    store.initialize("main");
+    store.append(
+      "main",
+      {
+        type: "tool_call",
+        name: "agent_message",
+        callId: "paseo-agent-message:legacy-report",
+        status: "completed",
+        error: null,
+        agentMessage: { ...agentMessage, sender: { id: "helper" } },
+      },
+      { turnId: "report-turn" },
+    );
+    store.append(
+      "main",
+      { type: "assistant_message", messageId: "reply", text: "Final reply" },
+      { turnId: "report-turn" },
+    );
+    store.stampCompletedReply("main", "report-turn");
+    const rows = store.fetch("main", { limit: 0 }).rows;
+    expect(
+      locateTimelineAnchor(rows, { messageId: "legacy-report", reportId: "thread:1" }),
+    ).toEqual({ kind: "assistant_reply", seq: 2, messageId: "reply" });
+    expect(locateTimelineAnchor([...rows, ...rows], { reportId: "legacy-report" })).toBeUndefined();
+    expect(locateTimelineAnchor(rows, { reportId: "missing-report" })).toBeUndefined();
+  });
+
+  it("locates a unique completed assistant message by its exact ID", () => {
+    const store = new InMemoryAgentTimelineStore();
+    store.initialize("main");
+    store.append(
+      "main",
+      { type: "assistant_message", messageId: "final-reply", text: "Final reply" },
+      { turnId: "completed-turn" },
+    );
+    store.stampCompletedReply("main", "completed-turn");
+    store.append(
+      "main",
+      { type: "assistant_message", messageId: "partial-reply", text: "Partial reply" },
+      { turnId: "interrupted-turn" },
+    );
+    const rows = store.fetch("main", { limit: 0 }).rows;
+    expect(locateTimelineAnchor(rows, { messageId: "final-reply" })).toEqual({
+      kind: "assistant_reply",
+      seq: 1,
+      messageId: "final-reply",
+    });
+    expect(locateTimelineAnchor(rows, { messageId: "partial-reply" })).toBeUndefined();
+    expect(locateTimelineAnchor(rows, { messageId: "missing-reply" })).toBeUndefined();
+    expect(locateTimelineAnchor(rows, { reportId: "final-reply" })).toBeUndefined();
+    expect(locateTimelineAnchor([...rows, ...rows], { messageId: "final-reply" })).toBeUndefined();
+  });
+});
 
 describe("InMemoryAgentTimelineStore", () => {
   it("retracts merged failed replies only in their turn and invalidates old cursors", () => {

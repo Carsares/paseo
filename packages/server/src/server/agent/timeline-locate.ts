@@ -1,4 +1,5 @@
 import { continuesTimelineTurn, isTimelineTurnTrigger } from "@getpaseo/protocol/timeline-turn";
+import { normalizeTimelineReport } from "./agent-messages/envelope.js";
 import type { ProjectedTimelineRow } from "./timeline-projection.js";
 
 interface TimelineIdentity {
@@ -9,13 +10,9 @@ interface TimelineIdentity {
 }
 
 function readReportIdentity(row: ProjectedTimelineRow) {
-  const { item } = row;
-  if (
-    item.type !== "tool_call" ||
-    item.name !== "agent_message" ||
-    !item.agentMessage?.reportStatus
-  )
-    return;
+  if (row.item.type !== "tool_call" || row.item.name !== "agent_message") return;
+  const item = normalizeTimelineReport(row.item);
+  if (item.type !== "tool_call" || !item.agentMessage?.reportKind) return;
   const messagePrefix = "paseo-agent-message:";
   let callId = item.callId;
   while (callId.startsWith("paseo-context:")) callId = callId.slice("paseo-context:".length);
@@ -77,23 +74,10 @@ function anchor(row: ProjectedTimelineRow, kind: "assistant_reply" | "user_quest
   return { kind, seq, ...(messageId ? { messageId } : {}) };
 }
 
-export function locateTimelineAnchor(
+function locateReportReply(
   rows: readonly ProjectedTimelineRow[],
   identity: TimelineIdentity,
 ): ReturnType<typeof anchor> | undefined {
-  const { messageId, rootMessageId, reportId, reportCorrelationId } = identity;
-  const questionId = reportId || reportCorrelationId ? undefined : (messageId ?? rootMessageId);
-  const questions = questionId
-    ? rows.filter(
-        ({ item, turnId, providerMessageId, confirmedPrompt, rootMessageId: root }) =>
-          item.type === "user_message" &&
-          (confirmedPrompt || turnId || providerMessageId || !item.clientMessageId) &&
-          (!messageId || !rootMessageId || !root || root === rootMessageId) &&
-          [item.messageId, item.clientMessageId, providerMessageId].includes(questionId),
-      )
-    : [];
-  if (questions.length === 1) return anchor(questions[0], "user_question");
-  if (questions.length > 1 || (!reportId && !reportCorrelationId && !messageId)) return;
   const reports = rows.filter((row) => matchesReport(row, identity));
   if (reports.length !== 1 || !reports[0].turnId) return;
   const report = reports[0];
@@ -106,4 +90,30 @@ export function locateTimelineAnchor(
     reply = row.completedReply ? row : undefined;
   }
   if (reply) return anchor(reply, "assistant_reply");
+}
+
+export function locateTimelineAnchor(
+  rows: readonly ProjectedTimelineRow[],
+  identity: TimelineIdentity,
+): ReturnType<typeof anchor> | undefined {
+  const { messageId, rootMessageId, reportId, reportCorrelationId } = identity;
+  const directId = reportId || reportCorrelationId ? undefined : (messageId ?? rootMessageId);
+  const directMatches = directId
+    ? rows.filter(({ item, turnId, providerMessageId, confirmedPrompt, rootMessageId: root }) => {
+        if (messageId && rootMessageId && root && root !== rootMessageId) return false;
+        if (item.type === "assistant_message")
+          return messageId === directId && item.messageId === directId;
+        return (
+          item.type === "user_message" &&
+          (confirmedPrompt || turnId || providerMessageId || !item.clientMessageId) &&
+          [item.messageId, item.clientMessageId, providerMessageId].includes(directId)
+        );
+      })
+    : [];
+  if (directMatches.length > 1) return;
+  const [direct] = directMatches;
+  if (direct?.item.type === "user_message") return anchor(direct, "user_question");
+  if (direct?.completedReply) return anchor(direct, "assistant_reply");
+  if (direct || (!reportId && !reportCorrelationId && !messageId)) return;
+  return locateReportReply(rows, identity);
 }
