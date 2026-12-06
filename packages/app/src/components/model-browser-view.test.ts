@@ -6,8 +6,10 @@ import type {
 import {
   resolveInitialModelBrowserView,
   resolveModelBrowserAllView,
+  resolveProviderRowStatusKind,
   groupProfilesByProviderModel,
   resolveModelBrowserScrolling,
+  shouldShowCliSwitcher,
 } from "./model-browser-view";
 
 function provider(
@@ -232,5 +234,45 @@ describe("model browser all view", () => {
         isSearchFocused: true,
       }),
     ).toEqual({ kind: "noSearchMatches" });
+  });
+});
+
+describe("CLI switcher and provider row status", () => {
+  const codex = provider("codex", "Codex");
+  const claude = provider("claude", "Claude Code");
+
+  it("shows the CLI switcher only when multiple CLIs are present", () => {
+    expect(shouldShowCliSwitcher([])).toBe(false);
+    expect(shouldShowCliSwitcher([codex])).toBe(false);
+    expect(shouldShowCliSwitcher([codex, claude])).toBe(true);
+  });
+
+  it("distinguishes current CLI from pending deferred switch target", () => {
+    const pendingSwitch = {
+      provider: "claude",
+      providerLabel: "Claude Code",
+      modelLabel: "Sonnet",
+    };
+    expect(
+      resolveProviderRowStatusKind({
+        providerId: "codex",
+        selectedProvider: "codex",
+        pendingSwitch,
+      }),
+    ).toBe("current");
+    expect(
+      resolveProviderRowStatusKind({
+        providerId: "claude",
+        selectedProvider: "codex",
+        pendingSwitch,
+      }),
+    ).toBe("pending-target");
+    expect(
+      resolveProviderRowStatusKind({
+        providerId: "pi",
+        selectedProvider: "codex",
+        pendingSwitch,
+      }),
+    ).toBe("none");
   });
 });

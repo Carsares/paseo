@@ -13,6 +13,8 @@ export const scheduleWorkbench = {
     actions: {
       newPlan: "New schedule",
       runNow: "Run now",
+      stopRun: "Stop run",
+      stopRunOffline: "Connect to the host to stop the run.",
       runningNow: "Starting...",
       pause: "Pause",
       pausing: "Pausing...",
@@ -167,6 +169,9 @@ export const scheduleWorkbench = {
       isolationWorktree: "Git worktree",
       archiveOnFinishLabel: "Archive workspace when run finishes",
       archiveOnFinishHint: "Keep workspaces open by default so you can inspect or continue them.",
+      reuseSessionLabel: "Reuse the plan’s session",
+      reuseSessionHint:
+        "Each run continues in the same project directory. Changing the model, directory or isolation starts a new context.",
       maxRunsLabel: "Max runs",
       maxRunsPlaceholder: "Unlimited",
       expiresAtLabel: "Expires at",
@@ -197,6 +202,8 @@ export const scheduleWorkbench = {
     actions: {
       newPlan: "新建计划",
       runNow: "立即运行",
+      stopRun: "停止本轮",
+      stopRunOffline: "连接主机后可停止本轮。",
       runningNow: "正在启动...",
       pause: "暂停",
       pausing: "正在暂停...",
@@ -349,6 +356,8 @@ export const scheduleWorkbench = {
       isolationWorktree: "Git Worktree",
       archiveOnFinishLabel: "运行完成后自动归档工作区",
       archiveOnFinishHint: "默认保留工作区，便于查看与继续对话。",
+      reuseSessionLabel: "沿用计划会话",
+      reuseSessionHint: "每轮在同一项目目录继续。更换模型、目录或隔离方式会开启新的上下文。",
       maxRunsLabel: "最大运行次数",
       maxRunsPlaceholder: "不限制",
       expiresAtLabel: "到期时间",

@@ -5,6 +5,10 @@ import { z } from "zod";
 import type { Logger } from "pino";
 import type { AgentUsage, JsonValue } from "@getpaseo/protocol/agent-types";
 import {
+  AgentProviderSwitchRequestMessageSchema,
+  ProviderSwitchFailureSchema,
+} from "@getpaseo/protocol/messages";
+import {
   hasOpenAgentTab,
   isMainControlAgentLabels,
   isSideChatAgentLabels,
@@ -180,7 +184,28 @@ const RAW_STORED_AGENT_SCHEMA = z.object({
   persistence: PERSISTENCE_HANDLE_SCHEMA,
   confirmedRewinds: z.array(confirmedRewindSchema).optional(),
   timelinePrefixSwitchId: z.string().nullable().optional(),
+  pendingProviderSwitch: z
+    .object({
+      target: AgentProviderSwitchRequestMessageSchema.pick({
+        provider: true,
+        model: true,
+        modeId: true,
+        thinkingOptionId: true,
+        options: true,
+        context: true,
+        modelReplacement: true,
+      }),
+      source: z.object({
+        provider: z.string(),
+        model: z.string().optional(),
+        workspaceId: z.string().optional(),
+        resetEpoch: z.number().optional(),
+        timelinePrefixSwitchId: z.string().nullable().optional(),
+      }),
+    })
+    .optional(),
   sessionMetrics: z.array(AgentMetricSchema).optional(),
+  providerSwitchFailure: ProviderSwitchFailureSchema.optional(),
   lastError: z.string().nullable().optional(),
   failedConversationLimit: FailedConversationLimitSchema.optional(),
   limitContinuation: AgentLimitContinuationSchema.optional(),
@@ -437,6 +462,26 @@ export class AgentStorage {
   async get(agentId: string): Promise<StoredAgentRecord | null> {
     await this.load();
     return this.cache.get(agentId) ?? null;
+  }
+
+  getPendingProviderSwitch(agentId: string): StoredAgentRecord["pendingProviderSwitch"] {
+    return this.cache.get(agentId)?.pendingProviderSwitch;
+  }
+
+  async setPendingProviderSwitch(
+    agentId: string,
+    pendingProviderSwitch: StoredAgentRecord["pendingProviderSwitch"],
+  ): Promise<void> {
+    await this.load();
+    await this.queueRecordMutation(
+      agentId,
+      (record) => {
+        if (!record || record.archivedAt)
+          throw new Error(`Agent ${agentId} is missing or archived`);
+        return { ...record, pendingProviderSwitch };
+      },
+      true,
+    );
   }
 
   async hasDeletedAgent(agentId: string): Promise<boolean> {
@@ -867,6 +912,8 @@ export class AgentStorage {
       internal?: boolean;
       requireWritable?: boolean;
       timelinePrefixSwitchId?: string | null;
+      clearPendingProviderSwitch?: true;
+      providerSwitchFailure?: StoredAgentRecord["providerSwitchFailure"];
       confirmedRewind?: ConfirmedRewind;
     },
   ): Promise<void> {
@@ -880,6 +927,11 @@ export class AgentStorage {
     const hasInternalOverride =
       options !== undefined && Object.prototype.hasOwnProperty.call(options, "internal");
     const switchId = options?.timelinePrefixSwitchId;
+    const clearPendingProviderSwitch = options?.clearPendingProviderSwitch;
+    const providerSwitchFailure = options?.providerSwitchFailure;
+    const replaceProviderSwitchFailure = clearPendingProviderSwitch || switchId !== undefined;
+    const projectProviderSwitchFailure = (existing: StoredAgentRecord | null) =>
+      replaceProviderSwitchFailure ? providerSwitchFailure : existing?.providerSwitchFailure;
     const internalOverride = options?.internal;
     const confirmed = options?.confirmedRewind;
     await this.queueRecordMutation(
@@ -903,6 +955,10 @@ export class AgentStorage {
         record.archivedAt = existing?.archivedAt;
         record.timelinePrefixSwitchId =
           switchId === undefined ? existing?.timelinePrefixSwitchId : switchId;
+        record.pendingProviderSwitch = clearPendingProviderSwitch
+          ? undefined
+          : existing?.pendingProviderSwitch;
+        record.providerSwitchFailure = projectProviderSwitchFailure(existing);
         // Background is fixed at creation; a runtime opened without it cannot clear it.
         if (existing?.background) record.background = true;
         record.resumeOnStartup =

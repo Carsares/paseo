@@ -7,6 +7,7 @@ import {
   applyRunResultError,
   applyRunResultInitialSuccess,
   applyRunResultPageSuccess,
+  applyRunResultPollSuccess,
   beginRunResultInitialLoad,
   resolveAuthoritativeWorkbenchPlans,
   selectBoundRunResult,
@@ -22,9 +23,11 @@ import {
   resolveScheduleWorkbenchHostCapability,
   scheduleCompositeKey,
   scheduleRunCompositeKey,
+  scheduleRunResultCompositeKey,
   type ScheduleWorkbenchRuntime,
 } from "@/schedules/schedule-workbench-queries";
 import {
+  buildScheduleWorkbenchRouteHref,
   findPlanInHostScope,
   formatByteCount,
   formatRunDuration,
@@ -462,6 +465,130 @@ describe("schedule-workbench-route & focus reconciliation", () => {
       scheduleId: "sched-1",
       runId: "run-9",
       view: "archive",
+    });
+  });
+
+  it("builds canonical /schedules route hrefs and preserves settling run selections", () => {
+    expect(buildScheduleWorkbenchRouteHref({ serverId: "host-a", scheduleId: "sched-1" })).toEqual({
+      pathname: "/schedules",
+      params: { serverId: "host-a", scheduleId: "sched-1" },
+    });
+    expect(
+      buildScheduleWorkbenchRouteHref({
+        serverId: "host-a",
+        scheduleId: "sched-1",
+        runId: "run-9",
+      }),
+    ).toEqual({
+      pathname: "/schedules",
+      params: { serverId: "host-a", scheduleId: "sched-1", runId: "run-9" },
+    });
+    expect(
+      buildScheduleWorkbenchRouteHref({
+        serverId: "host-a",
+        scheduleId: "sched-1",
+        runId: "run-9",
+        view: "archive",
+      }),
+    ).toEqual({
+      pathname: "/schedules",
+      params: { serverId: "host-a", scheduleId: "sched-1", runId: "run-9", view: "archive" },
+    });
+    expect(
+      buildScheduleWorkbenchRouteHref({
+        serverId: "host-a",
+        scheduleId: "sched-1",
+        runId: null,
+        view: "archive",
+      }),
+    ).toEqual({
+      pathname: "/schedules",
+      params: { serverId: "host-a", scheduleId: "sched-1" },
+    });
+
+    const runs = [makeRun({ runId: "run-3" }), makeRun({ runId: "run-2" })];
+    expect(
+      reconcileSelectedRunId({
+        currentRunId: "run-older",
+        runs,
+        preserveMissingSelection: true,
+      }),
+    ).toBe("run-older");
+    expect(
+      reconcileSelectedRunId({
+        currentRunId: "run-older",
+        runs,
+        preserveMissingSelection: false,
+      }),
+    ).toBe("run-3");
+  });
+
+  it("isolates default and timeline result keys and binds live poll updates to (ownerKey, generation)", () => {
+    const defaultKey = scheduleRunResultCompositeKey("host-a", "sched-1", "run-1", "default");
+    const timelineKey = scheduleRunResultCompositeKey("host-a", "sched-1", "run-1", "timeline");
+    expect(defaultKey).toBe(scheduleRunCompositeKey("host-a", "sched-1", "run-1"));
+    expect(timelineKey).not.toBe(defaultKey);
+
+    const loading = beginRunResultInitialLoad(timelineKey, 3);
+    const live = applyRunResultInitialSuccess(loading, {
+      ownerKey: timelineKey,
+      generation: 3,
+      result: {
+        state: "available",
+        source: null,
+        text: "Prompt: Inspect",
+        totalBytes: 15,
+        nextOffset: null,
+      },
+    });
+
+    const wrongGen = applyRunResultPollSuccess(live, {
+      ownerKey: timelineKey,
+      generation: 2,
+      result: {
+        state: "available",
+        source: null,
+        text: "STALE",
+        totalBytes: 5,
+        nextOffset: null,
+      },
+    });
+    expect(wrongGen).toBe(live);
+
+    const wrongView = applyRunResultPollSuccess(live, {
+      ownerKey: defaultKey,
+      generation: 3,
+      result: {
+        state: "available",
+        source: "final_assistant",
+        text: "WRONG VIEW",
+        totalBytes: 10,
+        nextOffset: null,
+      },
+    });
+    expect(wrongView).toBe(live);
+
+    const refreshed = applyRunResultPollSuccess(live, {
+      ownerKey: timelineKey,
+      generation: 3,
+      result: {
+        state: "available",
+        source: null,
+        text: "Prompt: Inspect\n\nTool: check done",
+        totalBytes: 33,
+        nextOffset: null,
+      },
+      loadedBytes: 33,
+    });
+    expect(selectBoundRunResult(refreshed, timelineKey)).toMatchObject({
+      resultKey: timelineKey,
+      state: "available",
+      text: "Prompt: Inspect\n\nTool: check done",
+      loadedBytes: 33,
+      totalBytes: 33,
+      hasMore: false,
+      isLoading: false,
+      errorMessage: null,
     });
   });
 

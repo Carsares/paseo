@@ -1922,6 +1922,294 @@ test("refreshing an agent replaces the injected timeline store instead of append
   }
 });
 
+test("a confirmed replacement selects the model without a native setter and rolls back a mismatched model", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "paseo-model-replacement-"));
+  const storage = new AgentStorage(join(cwd, "agents"), logger);
+  const finish = Promise.withResolvers<void>();
+  const started = vi.fn();
+  const client = createTestAgentClient("codex", {
+    onStartTurn: started,
+    beforeTurnComplete: (prompt) =>
+      prompt === "Before replacement" ? finish.promise : Promise.resolve(),
+  });
+  const manager = new AgentManager({ clients: { codex: client }, logger, registry: storage });
+  const { id } = await manager.createAgent(
+    { cwd, provider: "codex", model: "gpt-5.4" },
+    undefined,
+    {},
+  );
+  const original = manager.getAgent(id)?.persistence?.sessionId;
+  const first = drainAsyncGenerator(
+    manager.streamAgent(id, "Before replacement", { clientMessageId: "before-replacement" }),
+  );
+  try {
+    await manager.waitForAgentRunStart(id);
+    await manager.switchAgentProvider(id, {
+      provider: "codex",
+      model: "gpt-5.4-mini",
+      deferUntilIdle: true,
+      modelReplacement: true,
+    });
+    expect((await storage.get(id))?.pendingProviderSwitch?.target.modelReplacement).toBe(true);
+    expect(manager.getAgent(id)?.persistence?.sessionId).toBe(original);
+    finish.resolve();
+    await first;
+    await drainAsyncGenerator(
+      manager.streamAgent(id, "After replacement", { clientMessageId: "after-replacement" }),
+    );
+    expect(started).toHaveBeenLastCalledWith(
+      expect.stringMatching(/Before replacement[\s\S]+After replacement/),
+      expect.objectContaining({ provider: "codex", model: "gpt-5.4-mini" }),
+      expect.anything(),
+    );
+    const replacement = manager.getAgent(id)?.persistence?.sessionId;
+    expect(replacement).toBeTruthy();
+    expect(replacement).not.toBe(original);
+    expect(manager.getTimeline(id)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: "user_message", text: "Before replacement" }),
+        expect.objectContaining({ type: "user_message", text: "After replacement" }),
+      ]),
+    );
+
+    const open = client.createSession.bind(client);
+    vi.spyOn(client, "createSession").mockImplementationOnce((config, context) =>
+      open({ ...config, model: "gpt-5.4-mini" }, context),
+    );
+    await expect(
+      manager.switchAgentProvider(id, {
+        provider: "codex",
+        model: "gpt-5.4",
+        deferUntilIdle: true,
+        modelReplacement: true,
+      }),
+    ).rejects.toThrow("did not confirm model");
+    expect(manager.getAgent(id)?.persistence?.sessionId).toBe(replacement);
+    expect((await storage.get(id))?.config?.model).toBe("gpt-5.4-mini");
+  } finally {
+    finish.resolve();
+    await first.catch(() => undefined);
+    await manager.closeAgent(id);
+    await manager.flush();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a deferred provider switch wins the next send and keeps the original agent timeline", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "paseo-deferred-provider-"));
+  const storage = new AgentStorage(join(cwd, "agents"), logger);
+  const source = new SessionRecordingAgentClient("codex");
+  const target = new SessionRecordingAgentClient("claude");
+  const manager = new AgentManager({
+    clients: { codex: source, claude: target },
+    logger,
+    registry: storage,
+  });
+  const { id } = await manager.createAgent({ cwd, provider: "codex" }, undefined, {
+    workspaceId: "workspace",
+  });
+  const first = source.sessions[0];
+  vi.spyOn(first, "startTurn").mockResolvedValue({ turnId: "original-turn" });
+  const fresh = new TestAgentSession({ cwd, provider: "claude" });
+  const startTargetTurn = vi.spyOn(fresh, "startTurn");
+  const opening = vi.spyOn(target, "createSession").mockResolvedValue(fresh);
+  const initial = drainAsyncGenerator(
+    manager.streamAgent(id, "First synthetic question", {
+      clientMessageId: "first-message",
+    }),
+  );
+  try {
+    await manager.waitForAgentRunStart(id);
+    const options = { provider: "claude", deferUntilIdle: true } as const;
+    await expect(manager.switchAgentProvider(id, options)).resolves.toMatchObject({
+      agent: { id, provider: "codex" },
+    });
+    await expect(manager.switchAgentProvider(id, options)).resolves.toMatchObject({
+      agent: { id, provider: "codex" },
+    });
+    await expect(manager.switchAgentProvider(id, { ...options, context: "blank" })).rejects.toThrow(
+      "already pending",
+    );
+    expect((await storage.get(id))?.pendingProviderSwitch?.target).toEqual({ provider: "claude" });
+    expect(opening).not.toHaveBeenCalled();
+    first.pushEvent({
+      type: "turn_completed",
+      provider: "codex",
+      turnId: "original-turn",
+    });
+    await initial;
+    await drainAsyncGenerator(
+      manager.streamAgent(id, "Next synthetic question", {
+        clientMessageId: "next-message",
+      }),
+    );
+    expect(opening).toHaveBeenCalledOnce();
+    expect(startTargetTurn).toHaveBeenCalledOnce();
+    expect(startTargetTurn).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /<paseo-context-handoff[\s\S]+First synthetic question[\s\S]+Next synthetic question/,
+      ),
+      expect.anything(),
+    );
+    expect(manager.getAgent(id)).toMatchObject({ id, provider: "claude" });
+    expect(
+      manager
+        .fetchTimeline(id, { limit: 0 })
+        .rows.filter(({ item }) => item.type === "user_message")
+        .map(({ item }) => item),
+    ).toMatchObject([
+      { text: "First synthetic question", messageId: "first-message" },
+      { text: "Next synthetic question", messageId: "next-message" },
+    ]);
+    expect((await storage.get(id))?.pendingProviderSwitch).toBeUndefined();
+  } finally {
+    await manager.closeAgent(id);
+    await manager.flush();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test.each(["handoff", "blank"] as const)(
+  "a deferred %s switch recovers from persisted history with the source provider unavailable",
+  async (context) => {
+    const cwd = mkdtempSync(join(tmpdir(), "paseo-deferred-provider-restart-"));
+    const directory = join(cwd, "agents");
+    const storage = new AgentStorage(directory, logger);
+    const timeline = new RecordingTimelineStore();
+    const source = new SessionRecordingAgentClient("codex");
+    const target = new SessionRecordingAgentClient("claude");
+    const manager = new AgentManager({
+      clients: { codex: source, claude: target },
+      logger,
+      registry: storage,
+      durableTimelineStore: timeline,
+    });
+    const { id } = await manager.createAgent({ cwd, provider: "codex" }, undefined, {
+      workspaceId: "workspace",
+    });
+    const original = source.sessions[0];
+    vi.spyOn(original, "startTurn").mockResolvedValue({ turnId: "running-before-restart" });
+    const running = drainAsyncGenerator(
+      manager.streamAgent(id, "Synthetic retained history", {
+        clientMessageId: "retained",
+      }),
+    );
+    const reopenedStorage = new AgentStorage(directory, logger);
+    const reopened = new AgentManager({
+      clients: { claude: target },
+      logger,
+      registry: reopenedStorage,
+      durableTimelineStore: timeline,
+    });
+    try {
+      await manager.waitForAgentRunStart(id);
+      await manager.switchAgentProvider(id, {
+        provider: "claude",
+        deferUntilIdle: true,
+        ...(context === "blank" && { context: "blank" }),
+      });
+      manager.prepareForShutdown();
+      original.pushEvent({
+        type: "turn_completed",
+        provider: "codex",
+        turnId: "running-before-restart",
+      });
+      await running;
+      await manager.closeAgent(id);
+      await manager.flush();
+      await reopenedStorage.initialize();
+      expect((await reopenedStorage.get(id))?.pendingProviderSwitch?.target.provider).toBe(
+        "claude",
+      );
+      const fresh = new TestAgentSession({ cwd, provider: "claude" });
+      const send = vi.spyOn(fresh, "startTurn");
+      vi.spyOn(target, "createSession").mockResolvedValue(fresh);
+      const loaded = await ensureAgentLoaded(id, {
+        agentManager: reopened,
+        agentStorage: reopenedStorage,
+        logger,
+      });
+      expect(loaded).toMatchObject({ id, provider: "claude" });
+      await drainAsyncGenerator(
+        reopened.streamAgent(id, "Next synthetic question", {
+          clientMessageId: "after-restart",
+        }),
+      );
+      expect(send).toHaveBeenCalledWith(
+        context === "blank"
+          ? "Next synthetic question"
+          : expect.stringContaining("Synthetic retained history"),
+        expect.anything(),
+      );
+      expect(reopened.getTimeline(id)).toContainEqual(
+        expect.objectContaining({ type: "user_message", text: "Synthetic retained history" }),
+      );
+      expect((await reopenedStorage.get(id))?.pendingProviderSwitch).toBeUndefined();
+    } finally {
+      await manager.closeAgent(id);
+      await reopened.closeAgent(id);
+      await reopened.flush();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  },
+);
+
+test.each([true, false])(
+  "a same-provider model switch without a setter requires confirmed resume (confirmed=%s)",
+  async (confirmed) => {
+    const cwd = mkdtempSync(join(tmpdir(), "paseo-switch-resume-model-"));
+    class ResumableClient extends TestAgentClient {
+      override readonly capabilities = { ...TEST_CAPABILITIES, supportsSessionPersistence: true };
+      override async resumeSession(
+        handle: AgentPersistenceHandle,
+        config?: Partial<AgentSessionConfig>,
+      ) {
+        return new (class extends TestAgentSession {
+          override readonly id = confirmed ? handle.sessionId : randomUUID();
+        })({ cwd, provider: "codex", model: config?.model });
+      }
+    }
+    const storage = new AgentStorage(join(cwd, "agents"), logger);
+    const client = new ResumableClient();
+    const manager = new AgentManager({ clients: { codex: client }, logger, registry: storage });
+    const { id } = await manager.createAgent(
+      { cwd, provider: "codex", model: "gpt-5.4" },
+      undefined,
+      {
+        workspaceId: "workspace",
+      },
+    );
+    const request = { provider: "codex", model: "gpt-5.4-mini", deferUntilIdle: true } as const;
+    try {
+      await expect(manager.setAgentModel(id, request.model)).rejects.toThrow(
+        "does not support changing",
+      );
+      expect(manager.getAgent(id)?.config.model).toBe("gpt-5.4");
+      await manager.closeAgent(id);
+      const original = await storage.get(id);
+      if (confirmed) {
+        const { agent } = await manager.switchAgentProvider(id, request);
+        expect(agent).toMatchObject({
+          id,
+          config: { model: request.model },
+          persistence: { sessionId: original?.persistence?.sessionId },
+        });
+        expect((await storage.timelinePrefixes.load(id))?.pendingContextHandoff).toBeNull();
+      } else {
+        await expect(manager.switchAgentProvider(id, request)).rejects.toThrow(
+          "did not confirm the model on the original conversation",
+        );
+        expect(await storage.get(id)).toEqual(original);
+        expect(manager.getAgent(id)).toBeNull();
+      }
+    } finally {
+      await manager.closeAgent(id);
+      await manager.flush();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  },
+);
+
 test("context compaction completes once and the persisted summary survives another switch", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "paseo-context-compaction-"));
   const dir = join(cwd, "agents");
@@ -8048,9 +8336,18 @@ test("persists live mode, model, and thinking changes without an external snapsh
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-live-persist-"));
   const storagePath = join(workdir, "agents");
   const storage = new AgentStorage(storagePath, logger);
+  class ModelClient extends TestAgentClient {
+    override async createSession(config: AgentSessionConfig) {
+      return new (class extends TestAgentSession {
+        async setModel(model: string | null) {
+          return { model };
+        }
+      })(config);
+    }
+  }
   const manager = new AgentManager({
     clients: {
-      codex: new TestAgentClient(),
+      codex: new ModelClient(),
     },
     registry: storage,
     logger,

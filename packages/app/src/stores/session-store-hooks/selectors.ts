@@ -153,6 +153,7 @@ export function selectWorkspaceStructureProjects(
   state: SessionsSnapshot,
   serverIds: readonly string[],
   workspaceSort?: WorkspaceSort,
+  excludeScheduleWorkspaces = false,
 ): WorkspaceStructureProject[] {
   const sessions: Array<{
     serverId: string;
@@ -169,7 +170,9 @@ export function selectWorkspaceStructureProjects(
     }
     sessions.push({
       serverId,
-      workspaces: workspaces?.values() ?? [],
+      workspaces: excludeScheduleWorkspaces
+        ? [...(workspaces?.values() ?? [])].filter((workspace) => !workspace.scheduleId)
+        : (workspaces?.values() ?? []),
       projects: projects.values(),
     });
   }
@@ -184,6 +187,7 @@ export function selectWorkspaceStructureProjects(
 export function createWorkspaceStructureProjectsSelector(
   serverIds: readonly string[],
   workspaceSort?: WorkspaceSort,
+  excludeScheduleWorkspaces = false,
 ): (state: SessionsSnapshot) => WorkspaceStructureProject[] {
   let previousInputs: Array<{
     workspaces: Map<string, WorkspaceDescriptor> | undefined;
@@ -209,7 +213,12 @@ export function createWorkspaceStructureProjectsSelector(
     }
 
     previousInputs = inputs;
-    const next = selectWorkspaceStructureProjects(state, serverIds, workspaceSort);
+    const next = selectWorkspaceStructureProjects(
+      state,
+      serverIds,
+      workspaceSort,
+      excludeScheduleWorkspaces,
+    );
     const previousByKey = new Map(previousProjects?.map((project) => [project.viewKey, project]));
     previousProjects = next.map((project) => {
       const previous = previousByKey.get(project.viewKey);

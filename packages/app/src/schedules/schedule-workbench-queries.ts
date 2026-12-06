@@ -98,12 +98,24 @@ export function scheduleCompositeKey(serverId: string, scheduleId: string): stri
   return `${encodeURIComponent(serverId)}::${encodeURIComponent(scheduleId)}`;
 }
 
+export type ScheduleWorkbenchRunResultView = "default" | "timeline";
+
 export function scheduleRunCompositeKey(
   serverId: string,
   scheduleId: string,
   runId: string,
 ): string {
   return `${encodeURIComponent(serverId)}::${encodeURIComponent(scheduleId)}::${encodeURIComponent(runId)}`;
+}
+
+export function scheduleRunResultCompositeKey(
+  serverId: string,
+  scheduleId: string,
+  runId: string,
+  view: ScheduleWorkbenchRunResultView = "default",
+): string {
+  const base = scheduleRunCompositeKey(serverId, scheduleId, runId);
+  return view === "timeline" ? `${base}::timeline` : base;
 }
 
 export function extractScheduleRpcErrorMessage(error: unknown): string {
@@ -260,8 +272,9 @@ export function scheduleWorkbenchResultQueryKey(
   serverId: string,
   scheduleId: string,
   runId: string,
+  view: ScheduleWorkbenchRunResultView = "default",
 ) {
-  return [...scheduleWorkbenchResultQueryBaseKey, serverId, scheduleId, runId] as const;
+  return [...scheduleWorkbenchResultQueryBaseKey, serverId, scheduleId, runId, view] as const;
 }
 
 export function deduplicateWorkbenchRuns(

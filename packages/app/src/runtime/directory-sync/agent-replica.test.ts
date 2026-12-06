@@ -10,6 +10,13 @@ import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
 import type { DirectoryReplicaMutation } from "@/runtime/replica-cache";
 import { useDraftStore } from "@/stores/draft-store";
 import { buildDraftStoreKey } from "@/stores/draft-keys";
+import {
+  clearPendingProviderSwitchesForServer,
+  consumeDeferredProviderSwitchFailure,
+  getDeferredProviderSwitchFailure,
+  getPendingProviderSwitch,
+  isProviderSwitchQueuePaused,
+} from "@/composer/handoff-input-lock";
 import { AgentDirectoryReplica } from "./agent-replica";
 
 function payload(title: string): AgentSnapshotPayload {
@@ -440,5 +447,281 @@ describe("AgentDirectoryReplica", () => {
       expect(agent?.projectPlacement).toBe(before?.projectPlacement);
     }
     store.clearSession(serverId);
+  });
+
+  it("suppresses onStoppedRunning and pauses queue when bulk commit detects a cross-CLI switch without ever observing pendingProviderSwitch, while preserving normal drain when unchanged", () => {
+    const serverId = "agent-replica-reconnect-cross-cli";
+    const store = useSessionStore.getState();
+    store.initializeSession(serverId, null as unknown as DaemonClient);
+    const stopped: string[] = [];
+    const replica = new AgentDirectoryReplica(
+      serverId,
+      (agentId) => stopped.push(agentId),
+      () => undefined,
+    );
+
+    try {
+      // Seed two running Codex sessions before disconnect; neither ever observed pendingProviderSwitch.
+      const switchedBefore: AgentSnapshotPayload = {
+        ...payload("switched"),
+        id: "agent-switched",
+        provider: "codex",
+        model: "gpt-5.4",
+        status: "running",
+        activeTurn: { turnId: "t-1", startedAt: "2026-07-17T00:01:00.000Z" },
+      };
+      const unchangedBefore: AgentSnapshotPayload = {
+        ...payload("unchanged"),
+        id: "agent-unchanged",
+        provider: "codex",
+        model: "gpt-5.4",
+        status: "running",
+        activeTurn: { turnId: "t-2", startedAt: "2026-07-17T00:01:00.000Z" },
+      };
+      replica.commitSnapshot([entry(switchedBefore), entry(unchangedBefore)], []);
+
+      // Reconnect bulk commit: agent-switched moved to Claude on another client, agent-unchanged finished normally on Codex.
+      replica.commitSnapshot(
+        [
+          entry({
+            ...switchedBefore,
+            provider: "claude",
+            model: "claude-sonnet-4-5",
+            status: "idle",
+            activeTurn: null,
+            updatedAt: "2026-07-17T00:02:00.000Z",
+          }),
+          entry({
+            ...unchangedBefore,
+            status: "idle",
+            activeTurn: null,
+            updatedAt: "2026-07-17T00:02:00.000Z",
+          }),
+        ],
+        [],
+      );
+
+      expect(stopped).toEqual(["agent-unchanged"]);
+      expect(isProviderSwitchQueuePaused(serverId, "agent-switched")).toBe(true);
+      expect(isProviderSwitchQueuePaused(serverId, "agent-unchanged")).toBe(false);
+      expect(getDeferredProviderSwitchFailure(serverId, "agent-switched")).toBeNull();
+
+      // Once a subsequent turn starts and completes on Claude, normal auto-drain resumes.
+      replica.applyDelta({
+        kind: "upsert",
+        agent: {
+          ...switchedBefore,
+          provider: "claude",
+          model: "claude-sonnet-4-5",
+          status: "running",
+          activeTurn: { turnId: "t-3", startedAt: "2026-07-17T00:03:00.000Z" },
+          updatedAt: "2026-07-17T00:03:00.000Z",
+        },
+        project: entry(switchedBefore).project,
+      });
+      expect(isProviderSwitchQueuePaused(serverId, "agent-switched")).toBe(false);
+      replica.applyDelta({
+        kind: "upsert",
+        agent: {
+          ...switchedBefore,
+          provider: "claude",
+          model: "claude-sonnet-4-5",
+          status: "idle",
+          activeTurn: null,
+          updatedAt: "2026-07-17T00:04:00.000Z",
+        },
+        project: entry(switchedBefore).project,
+      });
+      expect(stopped).toEqual(["agent-unchanged", "agent-switched"]);
+    } finally {
+      clearPendingProviderSwitchesForServer(serverId);
+      store.clearSession(serverId);
+    }
+  });
+
+  it.each(["claude", "codex"])(
+    "keeps the queue paused after reconnecting to an unseen failed %s switch",
+    (targetProvider) => {
+      const serverId = `agent-replica-reconnect-switch-failure-${targetProvider}`;
+      const store = useSessionStore.getState();
+      store.initializeSession(serverId, null as unknown as DaemonClient);
+      const stopped: string[] = [];
+      const replica = new AgentDirectoryReplica(
+        serverId,
+        (agentId) => stopped.push(agentId),
+        () => undefined,
+      );
+      const before: AgentSnapshotPayload = {
+        ...payload("switch-failed-while-disconnected"),
+        provider: "codex",
+        model: "gpt-5.4",
+        status: "running",
+        activeTurn: { turnId: "turn-1", startedAt: "2026-07-17T00:01:00.000Z" },
+      };
+      const targetModel = targetProvider === "codex" ? "gpt-5.4-mini" : "sonnet";
+      const after: AgentSnapshotPayload = {
+        ...before,
+        status: "idle",
+        activeTurn: null,
+        updatedAt: "2026-07-17T00:02:00.000Z",
+        providerSwitchFailure: {
+          id: "switch-1",
+          provider: targetProvider,
+          model: targetModel,
+          error: "Selected target could not be started",
+        },
+      };
+      try {
+        replica.commitSnapshot([entry(before)], []);
+        expect(getPendingProviderSwitch(serverId, before.id)).toBeNull();
+        replica.commitSnapshot([entry(after)], []);
+        expect(stopped).toEqual([]);
+        expect(isProviderSwitchQueuePaused(serverId, before.id)).toBe(true);
+        expect(getDeferredProviderSwitchFailure(serverId, before.id)).toMatchObject({
+          targetProvider,
+          targetModel,
+          retainedProvider: "codex",
+          retainedModel: "gpt-5.4",
+          error: "Selected target could not be started",
+        });
+
+        replica.commitSnapshot(
+          [
+            entry({
+              ...after,
+              status: "running",
+              activeTurn: { turnId: "turn-2", startedAt: "2026-07-17T00:03:00.000Z" },
+              updatedAt: "2026-07-17T00:03:00.000Z",
+            }),
+          ],
+          [],
+        );
+        expect(isProviderSwitchQueuePaused(serverId, before.id)).toBe(false);
+      } finally {
+        clearPendingProviderSwitchesForServer(serverId);
+        store.clearSession(serverId);
+      }
+    },
+  );
+
+  it("clears failed pendingProviderSwitch during bulk reconciliation for both cross-CLI and same-CLI model switches, surfaces failure, and distinguishes same-CLI success", () => {
+    const serverId = "agent-replica-reconcile-failures";
+    const store = useSessionStore.getState();
+    store.initializeSession(serverId, null as unknown as DaemonClient);
+    const stopped: string[] = [];
+    const replica = new AgentDirectoryReplica(
+      serverId,
+      (agentId) => stopped.push(agentId),
+      () => undefined,
+    );
+
+    try {
+      const crossCliPending: AgentSnapshotPayload = {
+        ...payload("cross-fail"),
+        id: "agent-cross-fail",
+        provider: "codex",
+        model: "gpt-5.4",
+        status: "running",
+        activeTurn: { turnId: "t-1", startedAt: "2026-07-17T00:01:00.000Z" },
+        pendingProviderSwitch: { provider: "claude", model: "claude-sonnet-4-5" },
+      };
+      const sameCliFailPending: AgentSnapshotPayload = {
+        ...payload("same-fail"),
+        id: "agent-same-fail",
+        provider: "codex",
+        model: "gpt-5.4",
+        status: "running",
+        activeTurn: { turnId: "t-2", startedAt: "2026-07-17T00:01:00.000Z" },
+        pendingProviderSwitch: { provider: "codex", model: "gpt-5.4-mini" },
+      };
+      const sameCliOkPending: AgentSnapshotPayload = {
+        ...payload("same-ok"),
+        id: "agent-same-ok",
+        provider: "codex",
+        model: "gpt-5.4",
+        status: "running",
+        activeTurn: { turnId: "t-3", startedAt: "2026-07-17T00:01:00.000Z" },
+        pendingProviderSwitch: { provider: "codex", model: "gpt-5.4-mini" },
+      };
+
+      replica.commitSnapshot(
+        [entry(crossCliPending), entry(sameCliFailPending), entry(sameCliOkPending)],
+        [],
+      );
+      expect(getPendingProviderSwitch(serverId, "agent-cross-fail")?.provider).toBe("claude");
+      expect(getPendingProviderSwitch(serverId, "agent-same-fail")?.model).toBe("gpt-5.4-mini");
+      expect(getPendingProviderSwitch(serverId, "agent-same-ok")?.model).toBe("gpt-5.4-mini");
+
+      // Idempotent duplicate snapshot keeps the same pending state and original source baseline.
+      replica.commitSnapshot(
+        [entry(crossCliPending), entry(sameCliFailPending), entry(sameCliOkPending)],
+        [],
+      );
+      expect(getPendingProviderSwitch(serverId, "agent-same-fail")).toMatchObject({
+        provider: "codex",
+        model: "gpt-5.4-mini",
+        sourceProvider: "codex",
+        sourceModel: "gpt-5.4",
+      });
+
+      // Bulk reconcile settles all three: cross-CLI fails, same-CLI #1 fails (model unchanged + lastError), same-CLI #2 succeeds (model updated).
+      replica.commitSnapshot(
+        [
+          entry({
+            ...crossCliPending,
+            pendingProviderSwitch: undefined,
+            status: "idle",
+            activeTurn: null,
+            lastError: "Provider switch failed: Claude CLI unavailable",
+            updatedAt: "2026-07-17T00:02:00.000Z",
+          }),
+          entry({
+            ...sameCliFailPending,
+            pendingProviderSwitch: undefined,
+            model: "gpt-5.4",
+            status: "idle",
+            activeTurn: null,
+            lastError: "Provider switch failed: unknown model gpt-5.4-mini",
+            updatedAt: "2026-07-17T00:02:00.000Z",
+          }),
+          entry({
+            ...sameCliOkPending,
+            pendingProviderSwitch: undefined,
+            model: "gpt-5.4-mini",
+            status: "idle",
+            activeTurn: null,
+            updatedAt: "2026-07-17T00:02:00.000Z",
+          }),
+        ],
+        [],
+      );
+
+      expect(stopped).toEqual([]);
+      expect(getPendingProviderSwitch(serverId, "agent-cross-fail")).toBeNull();
+      expect(getPendingProviderSwitch(serverId, "agent-same-fail")).toBeNull();
+      expect(getPendingProviderSwitch(serverId, "agent-same-ok")).toBeNull();
+      expect(isProviderSwitchQueuePaused(serverId, "agent-cross-fail")).toBe(true);
+      expect(isProviderSwitchQueuePaused(serverId, "agent-same-fail")).toBe(true);
+      expect(isProviderSwitchQueuePaused(serverId, "agent-same-ok")).toBe(true);
+
+      expect(consumeDeferredProviderSwitchFailure(serverId, "agent-cross-fail")).toEqual({
+        targetProvider: "claude",
+        targetModel: "claude-sonnet-4-5",
+        retainedProvider: "codex",
+        retainedModel: "gpt-5.4",
+        error: "Provider switch failed: Claude CLI unavailable",
+      });
+      expect(consumeDeferredProviderSwitchFailure(serverId, "agent-same-fail")).toEqual({
+        targetProvider: "codex",
+        targetModel: "gpt-5.4-mini",
+        retainedProvider: "codex",
+        retainedModel: "gpt-5.4",
+        error: "Provider switch failed: unknown model gpt-5.4-mini",
+      });
+      expect(getDeferredProviderSwitchFailure(serverId, "agent-same-ok")).toBeNull();
+    } finally {
+      clearPendingProviderSwitchesForServer(serverId);
+      store.clearSession(serverId);
+    }
   });
 });

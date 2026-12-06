@@ -1,10 +1,10 @@
 import { formatSystemNotificationPrompt } from "../agent/agent-messages/index.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Logger } from "pino";
 import type { AgentManager } from "../agent/agent-manager.js";
-import type { AgentSessionConfig } from "../agent/agent-sdk-types.js";
+import type { AgentSessionConfig, AgentTimelineItem } from "../agent/agent-sdk-types.js";
 import type { AgentStorage } from "../agent/agent-storage.js";
 import { curateAgentActivity } from "../agent/activity-curator.js";
 import { ensureAgentLoaded } from "../agent/agent-loading.js";
@@ -12,6 +12,7 @@ import { startAgentRun, type AgentRunController } from "../agent/agent-prompt.js
 import { resolveCreateAgentTitles } from "../agent/create-agent-title.js";
 import { type BoundCreateAgentCommand, formatProviderModel } from "../agent/create-agent/create.js";
 import type { PersistedWorkspaceRecord } from "../workspace-registry.js";
+import { generateWorkspaceId } from "../workspace-registry-model.js";
 import type { CreatePaseoWorktreeWorkflowResult } from "../worktree-session.js";
 import {
   ScheduleStore,
@@ -50,13 +51,22 @@ const RUN_RESULT_PAGE_BYTES = 8 * 1024;
 
 function publicSchedule({
   callerAgentId: _callerAgentId,
+  executionSession: _executionSession,
   runs,
   ...schedule
 }: StoredSchedule): PublicSchedule {
   return {
     ...schedule,
     runs: runs.map(
-      ({ finalAssistantText: _text, archiveOnFinish: _policy, archive: _archive, ...run }) => run,
+      ({
+        finalAssistantText: _text,
+        archiveOnFinish: _policy,
+        archive: _archive,
+        sessionGeneration: _generation,
+        providerTurnId: _turn,
+        timelineText: _timeline,
+        ...run
+      }) => run,
     ),
   };
 }
@@ -150,6 +160,51 @@ class MainControlScheduleTargetError extends ScheduleStateConflictError {
   }
 }
 
+class ScheduleSessionUnavailableError extends Error {}
+
+type ReusableScheduleTarget = Extract<ScheduleTarget, { type: "new-agent" }>;
+
+function usesReusableSession(
+  target: ScheduleTarget,
+): target is ReusableScheduleTarget & { config: { executionMode: "reuse-session" } } {
+  return target.type === "new-agent" && target.config.executionMode === "reuse-session";
+}
+
+function validateScheduleExecutionMode(target: ScheduleTarget): void {
+  if (usesReusableSession(target) && target.config.isolation === "worktree") {
+    throw new ScheduleStateConflictError(
+      "Reusing a schedule session requires the project directory",
+    );
+  }
+}
+
+function reusableSessionConfigKey(config: ReusableScheduleTarget["config"]): string {
+  const { title: _title, ...sessionConfig } = buildScheduleAgentConfig(config);
+  return createHash("sha256").update(JSON.stringify(sessionConfig)).digest("hex");
+}
+
+function formatScheduleProcessItem(item: AgentTimelineItem): string | null {
+  switch (item.type) {
+    case "assistant_message":
+      return item.text;
+    case "tool_call":
+      return `Tool: ${item.name} (${item.status})`;
+    case "error":
+    case "notification":
+      return item.message;
+    case "compaction":
+      return `Context compaction: ${item.status}`;
+    default:
+      return null;
+  }
+}
+
+function scheduleProcessItemKey(item: AgentTimelineItem, index: number): string {
+  if (item.type === "tool_call") return `tool:${item.callId}`;
+  if (item.type === "assistant_message" && item.messageId) return `assistant:${item.messageId}`;
+  return `item:${index}`;
+}
+
 function advanceNextRunAtPast(
   cadence: StoredSchedule["cadence"],
   nextRunAt: Date,
@@ -233,6 +288,9 @@ function applyNewAgentConfig(
   }
   if (patch.isolation !== undefined) {
     config.isolation = patch.isolation;
+  }
+  if (patch.executionMode !== undefined) {
+    config.executionMode = patch.executionMode;
   }
   return { ...target, config };
 }
@@ -353,6 +411,7 @@ type ScheduleAgentManager = Pick<
     | "runAgent"
     | "waitForAgentEvent"
     | "waitForAgentClose"
+    | "cancelAgentRun"
     | "setDaemonBackgroundWork"
     | "removeDaemonBackgroundWork"
   >;
@@ -360,6 +419,7 @@ type ScheduleAgentManager = Pick<
 interface ScheduleWorkspaceCreateInput {
   cwd: string;
   firstAgentContext: FirstAgentContext;
+  schedule?: { id: string; workspaceId: string };
 }
 
 interface ScheduleRunOutcome {
@@ -376,6 +436,13 @@ interface ScheduleRunOutcome {
   manual: boolean;
 }
 
+interface ActiveReusableRun {
+  runId: string;
+  agentId?: string;
+  canceled: boolean;
+  terminal: boolean;
+}
+
 export interface ScheduleServiceOptions {
   paseoHome: string;
   logger: Logger;
@@ -389,6 +456,7 @@ export interface ScheduleServiceOptions {
     input: ScheduleWorkspaceCreateInput,
   ) => Promise<CreatePaseoWorktreeWorkflowResult>;
   getWorkspace?: (workspaceId: string) => Promise<PersistedWorkspaceRecord | null>;
+  assertWorkspaceAutomationAllowed?: (workspaceId: string) => Promise<void>;
   archiveWorkspace: (workspaceId: string) => Promise<void>;
   now?: () => Date;
   runner?: (schedule: StoredSchedule, runId: string) => Promise<ScheduleExecutionResult>;
@@ -408,12 +476,14 @@ export class ScheduleService {
   ) => Promise<CreatePaseoWorktreeWorkflowResult>;
   private readonly archiveWorkspace: (workspaceId: string) => Promise<void>;
   private readonly getWorkspace: NonNullable<ScheduleServiceOptions["getWorkspace"]>;
+  private readonly assertWorkspaceAutomationAllowed: ScheduleServiceOptions["assertWorkspaceAutomationAllowed"];
   private readonly now: () => Date;
   private readonly runner: (
     schedule: StoredSchedule,
     runId: string,
   ) => Promise<ScheduleExecutionResult>;
   private readonly runningScheduleIds = new Set<string>();
+  private readonly activeReusableRuns = new Map<string, ActiveReusableRun>();
   private readonly pendingRunOutcomes = new Map<string, ScheduleRunOutcome>();
   private readonly heartbeatStops = new Map<string, () => Promise<void>>();
   private recovering = false;
@@ -433,6 +503,7 @@ export class ScheduleService {
     this.createPaseoWorktreeWorkspace = options.createPaseoWorktreeWorkspace;
     this.archiveWorkspace = options.archiveWorkspace;
     this.getWorkspace = options.getWorkspace ?? (() => Promise.resolve(null));
+    this.assertWorkspaceAutomationAllowed = options.assertWorkspaceAutomationAllowed;
     this.now = options.now ?? (() => new Date());
     this.runner = options.runner ?? ((schedule, runId) => this.executeSchedule(schedule, runId));
   }
@@ -489,6 +560,7 @@ export class ScheduleService {
   }
 
   private async assertScheduleTarget(target: ScheduleTarget): Promise<void> {
+    validateScheduleExecutionMode(target);
     if (target.type !== "agent") return;
     const stored = await this.agentStorage.get(target.agentId);
     const live = this.agentManager.getAgent(target.agentId);
@@ -624,6 +696,7 @@ export class ScheduleService {
     scheduleId: string;
     runId: string;
     offset?: number;
+    view?: "timeline";
   }): Promise<ScheduleRunResult> {
     const schedule = requireWorkbenchSchedule(
       await this.store.get(input.scheduleId),
@@ -631,9 +704,12 @@ export class ScheduleService {
     );
     const run = schedule.runs.find((candidate) => candidate.id === input.runId);
     if (!run) throw new ScheduleRunNotFoundError(input.runId);
-    const { text, source } = readRunResult(run);
+    const timeline = input.view === "timeline";
+    const { text, source } = timeline
+      ? { text: run.timelineText, source: null }
+      : readRunResult(run);
     const offset = input.offset ?? 0;
-    if (run.status === "running" || !text) {
+    if ((!timeline && run.status === "running") || !text) {
       if (offset !== 0) throw new ScheduleResultOffsetError();
       return {
         state: run.status === "running" ? "running" : "empty",
@@ -658,7 +734,7 @@ export class ScheduleService {
   }
 
   private async toWorkbenchPlan(
-    { callerAgentId: _caller, runs, ...plan }: WorkbenchSchedule,
+    { callerAgentId: _caller, executionSession: _session, runs, ...plan }: WorkbenchSchedule,
     toView: ReturnType<ScheduleService["createRunViewReader"]>,
   ): Promise<ScheduleWorkbenchPlan> {
     const ordered = [...runs].sort((left, right) =>
@@ -702,6 +778,7 @@ export class ScheduleService {
         summary: summarizeRunText(readRunResult(run).text),
         error: summarizeRunText(run.error),
         workspace,
+        sessionGeneration: run.sessionGeneration,
         archive:
           run.archive?.state === "failed"
             ? { state: "failed", error: summarizeRunText(run.archive.error) ?? "" }
@@ -854,9 +931,13 @@ export class ScheduleService {
           throw new Error("new-agent config updates are only valid for new-agent target schedules");
         }
         const patchedTarget = applyNewAgentConfig(updated.target, input.newAgentConfig);
+        validateScheduleExecutionMode(patchedTarget);
         updated = {
           ...updated,
           target: patchedTarget,
+          ...(updated.executionSession && !usesReusableSession(patchedTarget)
+            ? { executionSession: { ...updated.executionSession, configKey: "" } }
+            : {}),
         };
       }
 
@@ -989,6 +1070,21 @@ export class ScheduleService {
     return claim.runId;
   }
 
+  async cancelWorkbenchRun(scheduleId: string, runId: string): Promise<void> {
+    const active = this.activeReusableRuns.get(scheduleId);
+    if (!active || active.runId !== runId || active.terminal) {
+      throw new ScheduleStateConflictError("This scheduled run is no longer running");
+    }
+    if (!active.agentId) {
+      active.canceled = true;
+      return;
+    }
+    const cancellation = await this.agentManager.cancelAgentRun(active.agentId);
+    if (cancellation.status !== "settled") {
+      throw new ScheduleStateConflictError("The scheduled run could not be stopped");
+    }
+  }
+
   async tick(): Promise<void> {
     await this.retryPendingRunOutcomes();
     const now = this.now();
@@ -998,6 +1094,12 @@ export class ScheduleService {
         continue;
       }
       if (this.runningScheduleIds.has(schedule.id) || this.pendingRunOutcomes.has(schedule.id)) {
+        if (
+          this.activeReusableRuns.has(schedule.id) &&
+          Date.parse(schedule.nextRunAt) <= now.getTime()
+        ) {
+          await this.skipOccupiedReusableSlot(schedule.id, now);
+        }
         continue;
       }
       if (shouldCompleteSchedule(schedule, now)) {
@@ -1010,6 +1112,28 @@ export class ScheduleService {
       const claim = await this.claimRun(schedule.id, { manual: false, now });
       if (claim) await this.executeClaimedRun(claim);
     }
+  }
+
+  private async skipOccupiedReusableSlot(scheduleId: string, now: Date): Promise<void> {
+    await this.store.update(scheduleId, (schedule) => {
+      if (
+        !this.activeReusableRuns.has(scheduleId) ||
+        schedule.status !== "active" ||
+        !schedule.nextRunAt ||
+        Date.parse(schedule.nextRunAt) > now.getTime()
+      )
+        return schedule;
+      const nextRunAt = advanceNextRunAtPast(
+        schedule.cadence,
+        new Date(schedule.nextRunAt),
+        now,
+      ).toISOString();
+      this.logger.info(
+        { scheduleId, scheduledFor: schedule.nextRunAt },
+        "Skipped scheduled slot while the plan session was occupied",
+      );
+      return { ...schedule, nextRunAt, updatedAt: now.toISOString() };
+    });
   }
 
   private async completeScheduleIfDue(scheduleId: string, now: Date): Promise<void> {
@@ -1045,6 +1169,7 @@ export class ScheduleService {
           if (run.status !== "running") return run;
           const shouldArchive =
             target.type === "new-agent" &&
+            run.sessionGeneration === undefined &&
             run.workspaceId &&
             shouldArchiveScheduleRunWorkspace({
               agentId: run.agentId,
@@ -1164,6 +1289,9 @@ export class ScheduleService {
     runId: string;
     manual: boolean;
   }): Promise<void> {
+    if (usesReusableSession(schedule.target)) {
+      this.activeReusableRuns.set(schedule.id, { runId, canceled: false, terminal: false });
+    }
     try {
       let result: ScheduleExecutionResult;
       try {
@@ -1182,7 +1310,9 @@ export class ScheduleService {
           output: null,
           error: error instanceof Error ? error.message : String(error),
           targetGone: error instanceof ScheduleTargetGoneError,
-          targetBlocked: error instanceof MainControlScheduleTargetError,
+          targetBlocked:
+            error instanceof MainControlScheduleTargetError ||
+            error instanceof ScheduleSessionUnavailableError,
           manual,
         });
         return;
@@ -1201,6 +1331,7 @@ export class ScheduleService {
         manual,
       });
     } finally {
+      this.activeReusableRuns.delete(schedule.id);
       this.runningScheduleIds.delete(schedule.id);
     }
   }
@@ -1249,7 +1380,7 @@ export class ScheduleService {
       agentId: null,
       output: null,
       error: null,
-      ...(schedule.target.type === "new-agent"
+      ...(schedule.target.type === "new-agent" && !usesReusableSession(schedule.target)
         ? {
             finalAssistantText: null,
             archiveOnFinish: schedule.target.config.archiveOnFinish ?? true,
@@ -1313,6 +1444,7 @@ export class ScheduleService {
         const agentId = params.agentId ?? run.agentId;
         const shouldArchive =
           schedule.target.type === "new-agent" &&
+          run.sessionGeneration === undefined &&
           run.workspaceId &&
           shouldArchiveScheduleRunWorkspace({ agentId, archiveOnFinish: run.archiveOnFinish });
         return {
@@ -1475,6 +1607,9 @@ export class ScheduleService {
 
     const { config } = schedule.target;
     await this.assertNewAgentCwdDirectory(config.cwd);
+    if (config.executionMode === "reuse-session") {
+      return this.executeReusableSchedule(schedule, runId, config);
+    }
     const workspace = await this.createScheduleRunWorkspace(config, schedule.prompt);
     await this.recordRunWorkspace({
       scheduleId: schedule.id,
@@ -1534,6 +1669,246 @@ export class ScheduleService {
         finalText: result.finalText,
       }),
     };
+  }
+
+  private async executeReusableSchedule(
+    schedule: StoredSchedule,
+    runId: string,
+    config: ReusableScheduleTarget["config"],
+  ): Promise<ScheduleExecutionResult> {
+    const { id: scheduleId, prompt } = schedule;
+    const active = this.activeReusableRuns.get(scheduleId)!;
+    if (active.canceled) throw new Error("Scheduled run canceled");
+    const session = await this.reserveReusableSession(scheduleId, runId, config, prompt);
+
+    const labels = {
+      "paseo.schedule-id": scheduleId,
+      "paseo.schedule-generation": String(session.generation),
+    };
+    const reservedWorkspaceId = session.workspaceId;
+    let workspace = await this.getWorkspace(reservedWorkspaceId);
+    if (!workspace && !session.agentId) {
+      workspace = await this.createDirectoryWorkspace({
+        cwd: config.cwd,
+        firstAgentContext: { prompt },
+        schedule: { id: scheduleId, workspaceId: reservedWorkspaceId },
+      });
+    }
+    if (
+      !workspace ||
+      workspace.archivedAt ||
+      workspace.metadata?.["paseo.schedule-id"] !== scheduleId
+    ) {
+      throw new ScheduleSessionUnavailableError(
+        "The plan's session workspace is unavailable. Reset the plan's execution mode to start a new session.",
+      );
+    }
+    const { workspaceId } = workspace;
+    await this.assertWorkspaceAutomationAllowed?.(workspaceId);
+
+    const record = await this.findReusableSessionAgent(session.agentId, workspaceId, labels);
+    let agentId: string;
+    if (record) {
+      agentId = record.id;
+      try {
+        await ensureAgentLoaded(agentId, {
+          agentManager: this.agentManager,
+          agentStorage: this.agentStorage,
+          logger: this.logger,
+        });
+      } catch (error) {
+        throw new ScheduleSessionUnavailableError("The plan's session could not be resumed", {
+          cause: error,
+        });
+      }
+    } else {
+      const runConfig = { ...config, cwd: workspace.cwd };
+      const created = await this.createAgent({
+        kind: "mcp",
+        provider: formatScheduleProviderModel(runConfig),
+        config: buildScheduleAgentConfig(runConfig),
+        cwd: workspace.cwd,
+        workspaceId,
+        title: resolveScheduleAgentTitle(config, prompt),
+        labels,
+        mode: config.modeId,
+        thinking: config.thinkingOptionId,
+        unattended: true,
+        promptFailure: "return-error",
+        notifyOnFinish: false,
+      });
+      agentId = created.snapshot.id;
+      if (!created.snapshot.capabilities.supportsSessionPersistence) {
+        throw new ScheduleSessionUnavailableError(
+          "The selected model service cannot resume sessions",
+        );
+      }
+      if (created.initialPromptError) throw created.initialPromptError;
+    }
+    await this.recordReusableSession(scheduleId, runId, { workspaceId, agentId });
+    if (active.canceled) throw new Error("Scheduled run canceled");
+    active.agentId = agentId;
+    return this.streamReusableScheduleRun(scheduleId, active, agentId, prompt);
+  }
+
+  private async findReusableSessionAgent(
+    agentId: string | undefined,
+    workspaceId: string,
+    labels: Record<string, string>,
+  ) {
+    const scheduleId = labels["paseo.schedule-id"];
+    // A crash after agent creation can leave a durable agent before the schedule binding is saved.
+    const record = agentId
+      ? await this.agentStorage.get(agentId)
+      : (await this.agentStorage.listByWorkspace(workspaceId)).find(
+          (agent) =>
+            agent.labels?.["paseo.schedule-id"] === scheduleId &&
+            agent.labels["paseo.schedule-generation"] === labels["paseo.schedule-generation"],
+        );
+    if (!agentId && !record) return null;
+    if (
+      !record ||
+      record.archivedAt ||
+      record.workspaceId !== workspaceId ||
+      record.labels?.["paseo.schedule-id"] !== scheduleId ||
+      record.labels["paseo.schedule-generation"] !== labels["paseo.schedule-generation"] ||
+      !record.persistence
+    ) {
+      throw new ScheduleSessionUnavailableError(
+        "The plan's session is unavailable. Reset the plan's execution mode to start a new session.",
+      );
+    }
+    return record;
+  }
+
+  private async reserveReusableSession(
+    scheduleId: string,
+    runId: string,
+    config: ReusableScheduleTarget["config"],
+    prompt: string,
+  ) {
+    const configKey = reusableSessionConfigKey(config);
+    const reserved = await this.store.update(scheduleId, (current) => {
+      const previous = current.executionSession;
+      const session =
+        previous?.configKey === configKey
+          ? previous
+          : {
+              generation: (previous?.generation ?? 0) + 1,
+              configKey,
+              workspaceId: generateWorkspaceId(),
+            };
+      return {
+        ...current,
+        executionSession: session,
+        runs: current.runs.map((run) =>
+          run.id === runId
+            ? {
+                ...run,
+                sessionGeneration: session.generation,
+                workspaceId: session.workspaceId,
+                agentId: session.agentId ?? null,
+                timelineText: `Prompt: ${prompt}`,
+              }
+            : run,
+        ),
+      };
+    });
+    const session = reserved?.executionSession;
+    if (!session) throw new ScheduleNotFoundError(scheduleId);
+
+    return session;
+  }
+
+  private async recordReusableSession(
+    scheduleId: string,
+    runId: string,
+    binding: { workspaceId: string; agentId?: string },
+  ): Promise<void> {
+    const saved = await this.store.update(scheduleId, (schedule) => ({
+      ...schedule,
+      executionSession: { ...schedule.executionSession!, ...binding },
+      runs: schedule.runs.map((run) =>
+        run.id === runId
+          ? { ...run, workspaceId: binding.workspaceId, agentId: binding.agentId ?? run.agentId }
+          : run,
+      ),
+    }));
+    if (!saved) throw new ScheduleNotFoundError(scheduleId);
+  }
+
+  private async streamReusableScheduleRun(
+    scheduleId: string,
+    active: ActiveReusableRun,
+    agentId: string,
+    prompt: string,
+  ): Promise<ScheduleExecutionResult> {
+    const { runId } = active;
+    const process = new Map([["prompt", `Prompt: ${prompt}`]]);
+    let finalAssistantText: string | null = null;
+    let providerTurnId: string | undefined;
+    let terminal: "completed" | "failed" | "canceled" | undefined;
+    let error: string | undefined;
+    let permissionStop: Promise<unknown> | undefined;
+    const saveProcess = () =>
+      this.store.update(scheduleId, (schedule) => ({
+        ...schedule,
+        runs: schedule.runs.map((run) =>
+          run.id === runId
+            ? { ...run, providerTurnId, timelineText: [...process.values()].join("\n\n") }
+            : run,
+        ),
+      }));
+    try {
+      for await (const event of this.agentManager.streamAgent(agentId, prompt, {
+        clientMessageId: runId,
+        idleOnly: true,
+      })) {
+        if (event.type === "turn_started") {
+          providerTurnId = event.turnId;
+          await saveProcess();
+        } else if (
+          providerTurnId &&
+          "turnId" in event &&
+          event.turnId &&
+          event.turnId !== providerTurnId
+        ) {
+          continue;
+        }
+        if (event.type === "timeline") {
+          const { item } = event;
+          const text = formatScheduleProcessItem(item);
+          if (!text) continue;
+          process.set(scheduleProcessItemKey(item, process.size), text);
+          if (item.type === "assistant_message") finalAssistantText = item.text;
+          await saveProcess();
+        } else if (event.type === "permission_requested") {
+          error = "The scheduled run needs permission";
+          process.set("permission", error);
+          await saveProcess();
+          permissionStop ??= this.agentManager.cancelAgentRun(agentId).catch((cause) => {
+            this.logger.warn(
+              { err: cause, scheduleId, runId },
+              "Could not stop scheduled run awaiting permission",
+            );
+          });
+        } else if (event.type === "turn_completed") {
+          terminal = "completed";
+        } else if (event.type === "turn_failed") {
+          terminal = "failed";
+          error ??= event.error;
+        } else if (event.type === "turn_canceled") {
+          terminal = "canceled";
+          error ??= "Scheduled run canceled";
+        }
+      }
+    } finally {
+      active.terminal = true;
+      await permissionStop;
+    }
+    if (error || terminal !== "completed")
+      throw new Error(error ?? "The scheduled run ended without a terminal event");
+    return { agentId, output: finalAssistantText, finalAssistantText };
   }
 
   private async createScheduleRunWorkspace(

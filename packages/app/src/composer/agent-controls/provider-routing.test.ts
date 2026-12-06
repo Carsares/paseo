@@ -81,6 +81,15 @@ describe("resolveAgentControlsSelectorProviders", () => {
     ).toBe("GPT-5.4");
   });
 
+  it("keeps all enabled providers visible when catalog browsing is decoupled from idle switchability", () => {
+    const providers = resolveAgentControlsSelectorProviders({
+      ...selectorInput,
+      canSwitchProvider: false,
+      canBrowseProviders: true,
+    });
+    expect(providers.map((provider) => provider.id)).toEqual(["claude", "codex", "pi", "opencode"]);
+  });
+
   it("keeps the active provider while the catalog loads", () => {
     expect(
       resolveAgentControlsSelectorProviders({
@@ -101,6 +110,16 @@ describe("resolveAgentControlsProfileProviders", () => {
 
   it("offers profiles for enabled, ready providers without duplicating the active provider", () => {
     expect(resolveAgentControlsProfileProviders(selectorInput)).toEqual(["claude", "codex"]);
+  });
+
+  it("keeps ready profile providers visible when catalog browsing is decoupled from idle switchability", () => {
+    expect(
+      resolveAgentControlsProfileProviders({
+        ...selectorInput,
+        canSwitchProvider: false,
+        canBrowseProviders: true,
+      }),
+    ).toEqual(["claude", "codex"]);
   });
 
   it("keeps the active provider eligible when disabled or missing from the catalog", () => {

@@ -26,9 +26,9 @@ import {
 
 const mocks = vi.hoisted(() => ({
   routerPush: vi.fn(),
+  routerReplace: vi.fn(),
   pathname: "/h/host-a/workspace/ws-other",
-  navigateToWorkspace: vi.fn(),
-  activeWorkspaceSelection: null as { serverId: string; workspaceId: string } | null,
+  searchParams: {} as Record<string, string | string[] | undefined>,
   plans: [] as ScheduleWorkbenchPlanEntry[],
   hookCalls: [] as Array<UseScheduleWorkbenchPlansOptions | undefined>,
   hosts: [{ serverId: "host-a", label: "Mac Studio" }] as Array<{
@@ -46,8 +46,10 @@ const mocks = vi.hoisted(() => ({
 vi.mock("expo-router", () => ({
   router: {
     push: mocks.routerPush,
+    replace: mocks.routerReplace,
   },
   usePathname: () => mocks.pathname,
+  useGlobalSearchParams: () => mocks.searchParams,
 }));
 
 vi.mock("@/hooks/use-schedule-workbench", () => ({
@@ -64,19 +66,18 @@ vi.mock("@/plugins/sidebar-items", () => ({
   PluginSidebarItem: () => null,
 }));
 
-vi.mock("@/runtime/host-runtime", () => ({
-  useHosts: () => mocks.hosts,
-  getHostRuntimeStore: () => ({
-    getClient: () => null,
-    getSnapshot: () => null,
-    subscribeAll: () => () => {},
-  }),
-}));
-
-vi.mock("@/stores/navigation-active-workspace-store", () => ({
-  navigateToWorkspace: mocks.navigateToWorkspace,
-  useActiveWorkspaceSelection: () => mocks.activeWorkspaceSelection,
-}));
+vi.mock("@/runtime/host-runtime", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/runtime/host-runtime")>();
+  return {
+    ...actual,
+    useHosts: () => mocks.hosts,
+    getHostRuntimeStore: () => ({
+      getClient: () => null,
+      getSnapshot: () => null,
+      subscribeAll: () => () => {},
+    }),
+  };
+});
 
 vi.mock("@/sidebar-nav/use-sidebar-nav-items", () => ({
   useSidebarNavItems: () => ({ items: mocks.navItems }),
@@ -164,9 +165,9 @@ beforeEach(async () => {
   vi.stubGlobal("React", React);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   mocks.routerPush.mockReset();
-  mocks.navigateToWorkspace.mockReset();
+  mocks.routerReplace.mockReset();
   mocks.pathname = "/h/host-a/workspace/ws-other";
-  mocks.activeWorkspaceSelection = null;
+  mocks.searchParams = {};
   mocks.plans = [];
   mocks.hookCalls = [];
   mocks.hosts = [{ serverId: "host-a", label: "Mac Studio" }];
@@ -207,7 +208,7 @@ describe("SidebarScheduleTree helpers", () => {
     expect(result.map((item) => item.plan.id)).toEqual(["plan-1"]);
   });
 
-  it("orders running owned workspaces first, then up to 3 recent owned terminal runs, excluding missing/uncreated", () => {
+  it("orders running runs first, then up to 3 most recent terminal runs regardless of workspace state", () => {
     const runs: ScheduleWorkbenchRun[] = [
       createRun({
         runId: "term-oldest",
@@ -251,9 +252,9 @@ describe("SidebarScheduleTree helpers", () => {
 
     expect(selectSidebarPlanRuns(runs).map((run) => run.runId)).toEqual([
       "running-now",
+      "uncreated-run",
+      "missing-run",
       "term-newest",
-      "term-mid",
-      "term-third",
     ]);
 
     expect(
@@ -262,14 +263,24 @@ describe("SidebarScheduleTree helpers", () => {
         scheduleId: "sched-1",
         run: runs[2],
       }),
-    ).toBeNull();
+    ).toEqual({
+      kind: "run",
+      serverId: "host-a",
+      scheduleId: "sched-1",
+      runId: "missing-run",
+    });
     expect(
       resolveSidebarScheduleRunNavigation({
         serverId: "host-a",
         scheduleId: "sched-1",
         run: runs[3],
       }),
-    ).toBeNull();
+    ).toEqual({
+      kind: "run",
+      serverId: "host-a",
+      scheduleId: "sched-1",
+      runId: "uncreated-run",
+    });
   });
 });
 
@@ -394,7 +405,7 @@ describe("SidebarScheduleTree component", () => {
       params: { serverId: "host-b", scheduleId: "same-sched" },
     });
 
-    // Expanding host-b and clicking its archived run routes to host-b archive view.
+    // Expanding host-b and clicking its archived run routes to unified /schedules?serverId&scheduleId&runId.
     act(() => view.getByTestId(`sidebar-schedule-plan-toggle-${keyB}`).click());
     const runKeyB = buildSidebarScheduleRunKey("host-b", "same-sched", "same-run");
     act(() => view.getByTestId(`sidebar-schedule-run-${runKeyB}`).click());
@@ -404,12 +415,11 @@ describe("SidebarScheduleTree component", () => {
         serverId: "host-b",
         scheduleId: "same-sched",
         runId: "same-run",
-        view: "archive",
       },
     });
   });
 
-  it("routes active runs to Agent Tab via navigateToWorkspace, archived runs to archive view, and All runs to plan detail", async () => {
+  it("unifies active, archived, and workspace-less runs on /schedules?serverId&scheduleId&runId and tracks selection by runId", async () => {
     await i18n.changeLanguage("zh-CN");
     const onBeforeNavigate = vi.fn();
     mocks.plans = [
@@ -431,19 +441,15 @@ describe("SidebarScheduleTree component", () => {
               startedAt: "2026-12-04T07:00:00.000Z",
               endedAt: null,
               status: "running",
-              workspace: { workspaceId: "ws-live", agentId: "agent-live", state: "active" },
+              sessionGeneration: 1,
+              workspace: { workspaceId: "ws-shared", agentId: "agent-shared", state: "active" },
             }),
             createRun({
-              runId: "run-active-no-agent",
+              runId: "run-active-reuse",
               startedAt: "2026-12-04T06:00:00.000Z",
               status: "succeeded",
-              workspace: { workspaceId: "ws-plain", agentId: null, state: "active" },
-            }),
-            createRun({
-              runId: "run-missing",
-              startedAt: "2026-12-04T09:00:00.000Z",
-              status: "failed",
-              workspace: { workspaceId: "ws-gone", agentId: "agent-gone", state: "missing" },
+              sessionGeneration: 1,
+              workspace: { workspaceId: "ws-shared", agentId: "agent-shared", state: "active" },
             }),
             createRun({
               runId: "run-uncreated",
@@ -472,55 +478,78 @@ describe("SidebarScheduleTree component", () => {
       runsContainer.querySelectorAll('[data-testid^="sidebar-schedule-run-"]'),
     );
     const liveKey = buildSidebarScheduleRunKey("host-a", "sched-route", "run-running");
+    const uncreatedKey = buildSidebarScheduleRunKey("host-a", "sched-route", "run-uncreated");
     const archivedKey = buildSidebarScheduleRunKey("host-a", "sched-route", "run-archived");
-    const plainKey = buildSidebarScheduleRunKey("host-a", "sched-route", "run-active-no-agent");
+    const reuseKey = buildSidebarScheduleRunKey("host-a", "sched-route", "run-active-reuse");
 
-    // Running workspace comes first, then archived & active terminal runs; missing/uncreated are omitted.
+    // Running run comes first, followed by up to 3 most recent terminal runs.
     expect(runButtons.map((el) => el.getAttribute("data-testid"))).toEqual([
       `sidebar-schedule-run-${liveKey}`,
+      `sidebar-schedule-run-${uncreatedKey}`,
       `sidebar-schedule-run-${archivedKey}`,
-      `sidebar-schedule-run-${plainKey}`,
+      `sidebar-schedule-run-${reuseKey}`,
     ]);
     expect(view.getByText("运行中")).toBeTruthy();
     expect(view.getByText("已归档")).toBeTruthy();
     expect(view.getByText("全部运行")).toBeTruthy();
 
-    // Active run with agentId opens known Agent Tab via navigateToWorkspace.
+    // Active reuse-session run routes into /schedules?serverId&scheduleId&runId.
     act(() => view.getByTestId(`sidebar-schedule-run-${liveKey}`).click());
     expect(onBeforeNavigate).toHaveBeenCalledTimes(1);
-    expect(mocks.navigateToWorkspace).toHaveBeenCalledExactlyOnceWith({
-      serverId: "host-a",
-      workspaceId: "ws-live",
-      target: { kind: "agent", agentId: "agent-live" },
+    expect(mocks.routerPush).toHaveBeenLastCalledWith({
+      pathname: "/schedules",
+      params: {
+        serverId: "host-a",
+        scheduleId: "sched-route",
+        runId: "run-running",
+      },
     });
 
-    // Active run without agentId opens workspace without guessing an agentId.
-    act(() => view.getByTestId(`sidebar-schedule-run-${plainKey}`).click());
-    expect(onBeforeNavigate).toHaveBeenCalledTimes(2);
-    expect(mocks.navigateToWorkspace).toHaveBeenLastCalledWith({
-      serverId: "host-a",
-      workspaceId: "ws-plain",
-    });
-
-    // Archived run opens read-only archive view in /schedules.
+    // Archived run also routes into unified /schedules?serverId&scheduleId&runId.
     act(() => view.getByTestId(`sidebar-schedule-run-${archivedKey}`).click());
-    expect(onBeforeNavigate).toHaveBeenCalledTimes(3);
+    expect(onBeforeNavigate).toHaveBeenCalledTimes(2);
     expect(mocks.routerPush).toHaveBeenLastCalledWith({
       pathname: "/schedules",
       params: {
         serverId: "host-a",
         scheduleId: "sched-route",
         runId: "run-archived",
-        view: "archive",
       },
     });
 
-    // "All runs" opens plan detail without view param.
+    // "All runs" opens plan detail without runId/view params.
     act(() => view.getByTestId(`sidebar-schedule-all-runs-${planKey}`).click());
-    expect(onBeforeNavigate).toHaveBeenCalledTimes(4);
+    expect(onBeforeNavigate).toHaveBeenCalledTimes(3);
     expect(mocks.routerPush).toHaveBeenLastCalledWith({
       pathname: "/schedules",
       params: { serverId: "host-a", scheduleId: "sched-route" },
+    });
+
+    // When already on /schedules, selection follows runId (not shared workspaceId) and clicks use router.replace.
+    mocks.pathname = "/schedules";
+    mocks.searchParams = {
+      serverId: "host-a",
+      scheduleId: "sched-route",
+      runId: "run-active-reuse",
+    };
+    const activeContainer = mount(<SidebarScheduleTree onBeforeNavigate={onBeforeNavigate} />);
+    const activeView = within(activeContainer);
+    act(() => activeView.getByTestId(`sidebar-schedule-plan-toggle-${planKey}`).click());
+    expect(
+      activeView.getByTestId(`sidebar-schedule-run-${reuseKey}`).getAttribute("aria-selected"),
+    ).toBe("true");
+    expect(
+      activeView.getByTestId(`sidebar-schedule-run-${liveKey}`).getAttribute("aria-selected"),
+    ).toBe("false");
+
+    act(() => activeView.getByTestId(`sidebar-schedule-run-${liveKey}`).click());
+    expect(mocks.routerReplace).toHaveBeenLastCalledWith({
+      pathname: "/schedules",
+      params: {
+        serverId: "host-a",
+        scheduleId: "sched-route",
+        runId: "run-running",
+      },
     });
   });
 

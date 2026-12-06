@@ -11,14 +11,18 @@ import {
 import { StyleSheet } from "react-native-unistyles";
 import type { AgentProvider } from "@getpaseo/protocol/agent-types";
 import type { AgentProfilePicker, AgentProfileSeed } from "@/agent-profiles";
-import { AdaptiveModalSheet } from "@/components/adaptive-modal-sheet";
+import { AdaptiveModalSheet, type SheetHeader } from "@/components/adaptive-modal-sheet";
 import type { ContextBridge } from "@/components/ui/isolated-bottom-sheet-modal";
 import { ComboboxTrigger } from "@/components/ui/combobox-trigger";
 import { Button } from "@/components/ui/button";
+import { StatusBadge } from "@/components/ui/status-badge";
 import { TailEllipsisText } from "@/components/ui/tail-ellipsis-text";
 import { useProviderIcon } from "@/components/provider-icons";
 import { ModelBrowser, useModelBrowser } from "@/components/model-browser";
-import { resolveModelBrowserScrolling } from "@/components/model-browser-view";
+import {
+  resolveModelBrowserScrolling,
+  type ModelBrowserPendingSwitch,
+} from "@/components/model-browser-view";
 import { AgentControlTrigger } from "@/composer/agent-controls/control";
 import { ComposerToolbarGlyph } from "@/composer/agent-controls/glyph";
 import { resolveModelTriggerLabels } from "@/composer/agent-controls/layout";
@@ -69,12 +73,17 @@ interface CompactModelSheetProps {
   onClose?: () => void;
   onRetryProvider?: (provider: AgentProvider) => void;
   isRetryingProvider?: boolean;
+  onManageProviders?: () => void;
+  hasUninstalledProviders?: boolean;
+  pendingSwitch?: ModelBrowserPendingSwitch | null;
+  banner?: ReactNode;
   disabled?: boolean;
   serverId?: string | null;
   glyphs: ToolbarGlyphs;
   /** False when the toolbar is too narrow for labels: the trigger shows the provider glyph only. */
   showLabels: boolean;
   canSwitchProvider: boolean;
+  canBrowseProviders?: boolean;
   batchModels?: WorkspaceBatchModelPicker;
   /** Carries the composer's contexts into the sheets, which draw away from it. */
   contextBridge?: ContextBridge | null;
@@ -312,6 +321,213 @@ function useModelSheetTriggerLabels(
   };
 }
 
+function resolvePendingTargetLabel(pendingSwitch: ModelBrowserPendingSwitch | null): string | null {
+  if (!pendingSwitch) return null;
+  return pendingSwitch.modelLabel ?? pendingSwitch.providerLabel ?? pendingSwitch.provider;
+}
+
+function formatMobileModelRowValue(
+  currentProviderLabel: string | null,
+  selectedModelLabel: string,
+): string {
+  return currentProviderLabel
+    ? `${currentProviderLabel} · ${selectedModelLabel}`
+    : selectedModelLabel;
+}
+
+function resolveAvailableModelSheetProviders(
+  providers: ProviderSelectorProvider[],
+  selectedProvider: string,
+  allowsMultiProviderBrowse: boolean,
+): ProviderSelectorProvider[] {
+  if (allowsMultiProviderBrowse) return providers;
+  const fixedProvider =
+    providers.find((entry) => entry.id === selectedProvider) ?? providers[0] ?? null;
+  return fixedProvider ? [fixedProvider] : [];
+}
+
+function ModelSheetPushedBrowser({
+  modelBrowser,
+  isModelBrowserOpen,
+  closeModelBrowser,
+  contextBridge,
+  handleBrowserSelect,
+  onEditProfiles,
+  profileActions,
+  onRetryProvider,
+  isRetryingProvider,
+  onManageProviders,
+  hasUninstalledProviders,
+  pendingSwitch,
+  banner,
+  modelBrowserScrolling,
+  batchControls,
+}: {
+  modelBrowser: ReturnType<typeof useModelBrowser>;
+  isModelBrowserOpen: boolean;
+  closeModelBrowser: () => void;
+  contextBridge?: ContextBridge | null;
+  handleBrowserSelect: (provider: string, modelId: string) => void;
+  onEditProfiles?: () => void;
+  profileActions: ReturnType<typeof resolveModelSheetProfileActions>;
+  onRetryProvider?: (provider: AgentProvider) => void;
+  isRetryingProvider: boolean;
+  onManageProviders?: () => void;
+  hasUninstalledProviders: boolean;
+  pendingSwitch: ModelBrowserPendingSwitch | null;
+  banner?: ReactNode;
+  modelBrowserScrolling: ReturnType<typeof resolveModelBrowserScrolling>;
+  batchControls: ReactNode;
+}) {
+  return (
+    <AdaptiveModalSheet
+      header={modelBrowser.header}
+      visible={isModelBrowserOpen}
+      onClose={closeModelBrowser}
+      snapPoints={SNAP_POINTS}
+      scrollable={false}
+      presentation="push"
+      contentStyle={styles.sheetBody}
+      contextBridge={contextBridge}
+      testID="agent-controls-model-browser-sheet"
+    >
+      <View
+        style={[styles.modelViewport, styles.flexibleModelViewport]}
+        testID="agent-controls-model-browser-viewport"
+      >
+        <ModelBrowser
+          state={modelBrowser}
+          onSelect={handleBrowserSelect}
+          onEditProfiles={onEditProfiles}
+          onCreateProfile={profileActions.create}
+          onEditProfile={profileActions.edit}
+          onRetryProvider={onRetryProvider}
+          isRetryingProvider={isRetryingProvider}
+          onManageProviders={onManageProviders}
+          hasUninstalledProviders={hasUninstalledProviders}
+          pendingSwitch={pendingSwitch}
+          banner={banner}
+          scrolling={modelBrowserScrolling}
+          searchAllOnFocus
+          showProfilesSection={false}
+        />
+      </View>
+      {batchControls}
+    </AdaptiveModalSheet>
+  );
+}
+
+function ModelSheetDesktopControls({ children }: { children: ReactNode }) {
+  return (
+    <>
+      <View style={styles.modelViewportDivider} />
+      <ScrollView
+        style={styles.controlsScroll}
+        contentContainerStyle={styles.controlsContent}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+        testID="agent-controls-settings-list"
+      >
+        {children}
+      </ScrollView>
+    </>
+  );
+}
+
+function ModelSheetRootSheet({
+  rootHeader,
+  isOpen,
+  close,
+  contextBridge,
+  usesBottomSheet,
+  rootBrowser,
+  handleSearchSelect,
+  handleDesktopSelect,
+  isSelectingBatch,
+  handleApplyProfile,
+  editProfilesHandler,
+  profileActions,
+  onRetryProvider,
+  isRetryingProvider,
+  manageProvidersHandler,
+  hasUninstalledProviders,
+  pendingSwitch,
+  banner,
+  modelBrowserScrolling,
+  mobileRootContent,
+  isModelBrowserOpen,
+  batchControls,
+  children,
+}: {
+  rootHeader: SheetHeader;
+  isOpen: boolean;
+  close: () => void;
+  contextBridge?: ContextBridge | null;
+  usesBottomSheet: boolean;
+  rootBrowser: ReturnType<typeof useModelBrowser>;
+  handleSearchSelect: (provider: string, modelId: string) => void;
+  handleDesktopSelect: (provider: string, modelId: string) => void;
+  isSelectingBatch: boolean;
+  handleApplyProfile: (profileId: string) => void;
+  editProfilesHandler?: () => void;
+  profileActions: ReturnType<typeof resolveModelSheetProfileActions>;
+  onRetryProvider?: (provider: AgentProvider) => void;
+  isRetryingProvider: boolean;
+  manageProvidersHandler?: () => void;
+  hasUninstalledProviders: boolean;
+  pendingSwitch: ModelBrowserPendingSwitch | null;
+  banner?: ReactNode;
+  modelBrowserScrolling: ReturnType<typeof resolveModelBrowserScrolling>;
+  mobileRootContent: ReactNode;
+  isModelBrowserOpen: boolean;
+  batchControls: ReactNode;
+  children?: ReactNode;
+}) {
+  return (
+    <AdaptiveModalSheet
+      header={rootHeader}
+      visible={isOpen}
+      onClose={close}
+      snapPoints={SNAP_POINTS}
+      scrollable={false}
+      contentStyle={styles.sheetBody}
+      contextBridge={contextBridge}
+      testID="agent-controls-model-sheet"
+    >
+      <View
+        style={[
+          styles.modelViewport,
+          usesBottomSheet ? styles.flexibleModelViewport : styles.fixedModelViewport,
+        ]}
+        testID="agent-controls-model-viewport"
+      >
+        <ModelBrowser
+          state={rootBrowser}
+          onSelect={usesBottomSheet ? handleSearchSelect : handleDesktopSelect}
+          onApplyProfile={isSelectingBatch ? undefined : handleApplyProfile}
+          onEditProfiles={editProfilesHandler}
+          onCreateProfile={profileActions.create}
+          onEditProfile={profileActions.edit}
+          onRetryProvider={onRetryProvider}
+          isRetryingProvider={isRetryingProvider}
+          onManageProviders={manageProvidersHandler}
+          hasUninstalledProviders={hasUninstalledProviders}
+          pendingSwitch={pendingSwitch}
+          banner={banner}
+          scrolling={modelBrowserScrolling}
+          searchAllOnFocus={usesBottomSheet}
+          rootBrowseContent={usesBottomSheet ? mobileRootContent : undefined}
+          showProfilesSection={!isSelectingBatch}
+        />
+      </View>
+      {!isModelBrowserOpen ? batchControls : null}
+      {!usesBottomSheet && children ? (
+        <ModelSheetDesktopControls>{children}</ModelSheetDesktopControls>
+      ) : null}
+    </AdaptiveModalSheet>
+  );
+}
+
 export function CompactModelSheet({
   providers,
   selectedProvider,
@@ -329,11 +545,16 @@ export function CompactModelSheet({
   onClose,
   onRetryProvider,
   isRetryingProvider = false,
+  onManageProviders,
+  hasUninstalledProviders = false,
+  pendingSwitch = null,
+  banner,
   disabled = false,
   serverId = null,
   glyphs,
   showLabels,
   canSwitchProvider,
+  canBrowseProviders,
   batchModels,
   contextBridge = null,
   children,
@@ -347,12 +568,13 @@ export function CompactModelSheet({
   });
   const [isOpen, setIsOpen] = useState(false);
   const [isModelBrowserOpen, setIsModelBrowserOpen] = useState(false);
-  const availableProviders = useMemo(() => {
-    if (canSwitchProvider) return providers;
-    const fixedProvider =
-      providers.find((entry) => entry.id === selectedProvider) ?? providers[0] ?? null;
-    return fixedProvider ? [fixedProvider] : [];
-  }, [canSwitchProvider, providers, selectedProvider]);
+  const allowsMultiProviderBrowse =
+    canBrowseProviders ?? (canSwitchProvider || providers.length > 1);
+  const availableProviders = useMemo(
+    () =>
+      resolveAvailableModelSheetProviders(providers, selectedProvider, allowsMultiProviderBrowse),
+    [allowsMultiProviderBrowse, providers, selectedProvider],
+  );
   const rootBrowser = useModelBrowser({
     providers: availableProviders,
     selectedProvider,
@@ -386,14 +608,14 @@ export function CompactModelSheet({
       ...rootBrowser.header,
       title: t("modelSelector.selectModel"),
       search:
-        rootBrowser.header.search && !canSwitchProvider
+        rootBrowser.header.search && !allowsMultiProviderBrowse
           ? {
               ...rootBrowser.header.search,
               placeholder: t("modelSelector.searchPlaceholder"),
             }
           : rootBrowser.header.search,
     }),
-    [canSwitchProvider, rootBrowser.header, t],
+    [allowsMultiProviderBrowse, rootBrowser.header, t],
   );
 
   const open = useCallback(() => {
@@ -430,7 +652,7 @@ export function CompactModelSheet({
   const openModelBrowser = useCallback(() => {
     Keyboard.dismiss();
     const destination = resolveModelSheetOpening({
-      canSwitchProvider,
+      canSwitchProvider: allowsMultiProviderBrowse,
       providers: availableProviders,
       selectedProvider,
     });
@@ -440,7 +662,7 @@ export function CompactModelSheet({
       modelBrowser.drillDown(destination.providerId, destination.providerLabel);
     }
     setIsModelBrowserOpen(true);
-  }, [availableProviders, canSwitchProvider, modelBrowser, selectedProvider]);
+  }, [allowsMultiProviderBrowse, availableProviders, modelBrowser, selectedProvider]);
 
   const closeModelBrowser = useCallback(() => {
     setIsModelBrowserOpen(false);
@@ -477,6 +699,25 @@ export function CompactModelSheet({
     close();
     onEditProfiles?.();
   }, [close, onEditProfiles]);
+
+  const handleManageProviders = useCallback(() => {
+    close();
+    onManageProviders?.();
+  }, [close, onManageProviders]);
+
+  const currentProviderLabel = useMemo(
+    () =>
+      availableProviders.find((entry) => entry.id === selectedProvider)?.label ??
+      (selectedProvider || null),
+    [availableProviders, selectedProvider],
+  );
+  const pendingTargetLabel = resolvePendingTargetLabel(pendingSwitch);
+  const editProfilesHandler = onEditProfiles ? handleEditProfiles : undefined;
+  const manageProvidersHandler = onManageProviders ? handleManageProviders : undefined;
+  const mobileRootModelValue = formatMobileModelRowValue(
+    currentProviderLabel,
+    rootBrowser.selectedModelLabel,
+  );
 
   const profileActions = resolveModelSheetProfileActions(onCreateProfile, onEditProfile, close);
   const startBatchSelection = useCallback(() => {
@@ -524,12 +765,16 @@ export function CompactModelSheet({
           <AgentControlTrigger
             icon={ModelIcon}
             surface="sheet"
-            label={t("modelSelector.model")}
-            value={rootBrowser.selectedModelLabel}
-            disabled={disabled}
+            label={
+              allowsMultiProviderBrowse
+                ? t("topicWorkbench.modelSwitch.cliAndModelLabel")
+                : t("modelSelector.model")
+            }
+            value={mobileRootModelValue}
+            disabled={false}
             onPress={openModelBrowser}
             accessibilityLabel={t("modelSelector.selectedModel", {
-              model: rootBrowser.selectedModelLabel,
+              model: mobileRootModelValue,
             })}
             testID="agent-controls-model"
           />
@@ -537,7 +782,7 @@ export function CompactModelSheet({
         </View>
       </View>
     ),
-    [ModelIcon, children, disabled, openModelBrowser, rootBrowser.selectedModelLabel, t],
+    [ModelIcon, allowsMultiProviderBrowse, children, mobileRootModelValue, openModelBrowser, t],
   );
 
   return (
@@ -546,6 +791,7 @@ export function CompactModelSheet({
         ModelIcon={hasSelectedProvider ? ModelIcon : null}
         modelLabel={trigger.modelLabel}
         thinkingLabel={thinkingLabel}
+        pendingTargetLabel={pendingTargetLabel}
         glyphs={glyphs}
         iconOnly={!showLabels && hasSelectedProvider}
         isOpen={isOpen}
@@ -556,86 +802,51 @@ export function CompactModelSheet({
         effortKeys={effortKeys}
       />
 
-      <AdaptiveModalSheet
-        header={rootHeader}
-        visible={isOpen}
-        onClose={close}
-        snapPoints={SNAP_POINTS}
-        scrollable={false}
-        contentStyle={styles.sheetBody}
+      <ModelSheetRootSheet
+        rootHeader={rootHeader}
+        isOpen={isOpen}
+        close={close}
         contextBridge={contextBridge}
-        testID="agent-controls-model-sheet"
+        usesBottomSheet={usesBottomSheet}
+        rootBrowser={rootBrowser}
+        handleSearchSelect={handleSearchSelect}
+        handleDesktopSelect={handleDesktopSelect}
+        isSelectingBatch={isSelectingBatch}
+        handleApplyProfile={handleApplyProfile}
+        editProfilesHandler={editProfilesHandler}
+        profileActions={profileActions}
+        onRetryProvider={onRetryProvider}
+        isRetryingProvider={isRetryingProvider}
+        manageProvidersHandler={manageProvidersHandler}
+        hasUninstalledProviders={hasUninstalledProviders}
+        pendingSwitch={pendingSwitch}
+        banner={banner}
+        modelBrowserScrolling={modelBrowserScrolling}
+        mobileRootContent={mobileRootContent}
+        isModelBrowserOpen={isModelBrowserOpen}
+        batchControls={batchControls}
       >
-        <View
-          style={[
-            styles.modelViewport,
-            usesBottomSheet ? styles.flexibleModelViewport : styles.fixedModelViewport,
-          ]}
-          testID="agent-controls-model-viewport"
-        >
-          <ModelBrowser
-            state={rootBrowser}
-            onSelect={usesBottomSheet ? handleSearchSelect : handleDesktopSelect}
-            onApplyProfile={isSelectingBatch ? undefined : handleApplyProfile}
-            onEditProfiles={onEditProfiles ? handleEditProfiles : undefined}
-            onCreateProfile={profileActions.create}
-            onEditProfile={profileActions.edit}
-            onRetryProvider={onRetryProvider}
-            isRetryingProvider={isRetryingProvider}
-            scrolling={modelBrowserScrolling}
-            searchAllOnFocus={usesBottomSheet}
-            rootBrowseContent={usesBottomSheet ? mobileRootContent : undefined}
-            showProfilesSection={!isSelectingBatch}
-          />
-        </View>
-        {!isModelBrowserOpen ? batchControls : null}
-        {!usesBottomSheet && children ? (
-          <>
-            <View style={styles.modelViewportDivider} />
-            <ScrollView
-              style={styles.controlsScroll}
-              contentContainerStyle={styles.controlsContent}
-              keyboardShouldPersistTaps="handled"
-              showsVerticalScrollIndicator={false}
-              testID="agent-controls-settings-list"
-            >
-              {children}
-            </ScrollView>
-          </>
-        ) : null}
-      </AdaptiveModalSheet>
+        {children}
+      </ModelSheetRootSheet>
 
       {usesBottomSheet ? (
-        <AdaptiveModalSheet
-          header={modelBrowser.header}
-          visible={isModelBrowserOpen}
-          onClose={closeModelBrowser}
-          snapPoints={SNAP_POINTS}
-          scrollable={false}
-          presentation="push"
-          contentStyle={styles.sheetBody}
+        <ModelSheetPushedBrowser
+          modelBrowser={modelBrowser}
+          isModelBrowserOpen={isModelBrowserOpen}
+          closeModelBrowser={closeModelBrowser}
           contextBridge={contextBridge}
-          testID="agent-controls-model-browser-sheet"
-        >
-          <View
-            style={[styles.modelViewport, styles.flexibleModelViewport]}
-            testID="agent-controls-model-browser-viewport"
-          >
-            <ModelBrowser
-              state={modelBrowser}
-              onSelect={handleBrowserSelect}
-              onEditProfiles={onEditProfiles ? handleEditProfiles : undefined}
-              onCreateProfile={profileActions.create}
-              onEditProfile={profileActions.edit}
-              onRetryProvider={onRetryProvider}
-              isRetryingProvider={isRetryingProvider}
-              scrolling={modelBrowserScrolling}
-              searchAllOnFocus
-              showProfilesSection={false}
-            />
-          </View>
-          {batchControls}
-        </AdaptiveModalSheet>
+          handleBrowserSelect={handleBrowserSelect}
+          onEditProfiles={editProfilesHandler}
+          profileActions={profileActions}
+          onRetryProvider={onRetryProvider}
+          isRetryingProvider={isRetryingProvider}
+          onManageProviders={manageProvidersHandler}
+          hasUninstalledProviders={hasUninstalledProviders}
+          pendingSwitch={pendingSwitch}
+          banner={banner}
+          modelBrowserScrolling={modelBrowserScrolling}
+          batchControls={batchControls}
+        />
       ) : null}
     </>
   );
@@ -650,6 +861,7 @@ interface ModelSheetTriggerProps {
   ModelIcon: ReturnType<typeof useProviderIcon> | null;
   modelLabel: string;
   thinkingLabel: string | null;
+  pendingTargetLabel: string | null;
   glyphs: ToolbarGlyphs;
   iconOnly: boolean;
   isOpen: boolean;
@@ -664,6 +876,7 @@ function ModelSheetTrigger({
   ModelIcon,
   modelLabel,
   thinkingLabel,
+  pendingTargetLabel,
   glyphs,
   iconOnly,
   isOpen,
@@ -744,6 +957,17 @@ function ModelSheetTrigger({
               >
                 {thinkingLabel}
               </Text>
+            ) : null}
+            {pendingTargetLabel ? (
+              <View testID="combined-model-selector-pending-switch">
+                <StatusBadge
+                  size="xs"
+                  variant="warning"
+                  label={t("topicWorkbench.modelSwitch.pendingTriggerBadge", {
+                    target: pendingTargetLabel,
+                  })}
+                />
+              </View>
             ) : null}
           </View>
         ) : null}

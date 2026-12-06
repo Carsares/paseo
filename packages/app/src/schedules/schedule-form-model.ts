@@ -54,6 +54,7 @@ export interface ScheduleFormDirtyBaseline {
   selectedMode: string;
   selectedThinkingOptionId: string;
   isolation: "local" | "worktree";
+  executionMode: ScheduleExecutionMode;
   archiveOnFinish: boolean;
 }
 
@@ -79,9 +80,12 @@ export interface ScheduleFormDraftHandoff {
     | "selectedModeDisplay"
     | "selectedThinkingDisplay"
     | "isolation"
+    | "executionMode"
     | "archiveOnFinish"
   >;
 }
+
+type ScheduleExecutionMode = "new-session" | "reuse-session";
 
 export interface ScheduleFormSnapshot {
   mode: "create" | "edit";
@@ -155,6 +159,8 @@ export interface ScheduleFormState {
   archiveOnFinish: boolean;
   isolation: "local" | "worktree";
   effectiveIsolation: "local" | "worktree";
+  executionMode: ScheduleExecutionMode;
+  submitExecutionMode: ScheduleExecutionMode;
   submitArchiveOnFinish: boolean | undefined;
   submitIsolation: "local" | "worktree" | undefined;
   canUseWorktreeIsolation: boolean;
@@ -185,6 +191,7 @@ export interface ScheduleFormModel {
   setExpiresAt: (value: string) => void;
   setCadence: (value: ScheduleCadence) => void;
   setIsolation: (value: "local" | "worktree") => void;
+  setExecutionMode: (value: ScheduleExecutionMode) => void;
   setArchiveOnFinish: (value: boolean) => void;
   setSubmitError: (value: string | null) => void;
   captureDirtyBaseline: () => ScheduleFormDirtyBaseline;
@@ -643,6 +650,7 @@ function captureDirtyBaseline(state: ScheduleFormState): ScheduleFormDirtyBaseli
     selectedMode: state.selectedMode,
     selectedThinkingOptionId: state.selectedThinkingOptionId,
     isolation: state.isolation,
+    executionMode: state.executionMode,
     archiveOnFinish: state.archiveOnFinish,
   };
 }
@@ -661,6 +669,7 @@ function computeIsDirty(state: ScheduleFormState, baseline: ScheduleFormDirtyBas
     state.selectedMode !== baseline.selectedMode ||
     state.selectedThinkingOptionId !== baseline.selectedThinkingOptionId ||
     state.isolation !== baseline.isolation ||
+    state.executionMode !== baseline.executionMode ||
     state.archiveOnFinish !== baseline.archiveOnFinish
   );
 }
@@ -749,6 +758,8 @@ function updateDerivedState(input: {
     availableThinkingOptions,
     canUseWorktreeIsolation,
     effectiveIsolation,
+    submitExecutionMode:
+      effectiveIsolation === "worktree" ? "new-session" : input.state.executionMode,
     submitArchiveOnFinish: canSubmitWorkspaceLifecycleOptions
       ? input.state.archiveOnFinish
       : undefined,
@@ -838,6 +849,8 @@ function buildInitialState(snapshot: ScheduleFormSnapshot): ScheduleFormState {
     modeOptions: [],
     availableThinkingOptions: [],
     archiveOnFinish: resolveInitialArchiveOnFinish(snapshot.mode, config),
+    executionMode: config?.executionMode ?? "new-session",
+    submitExecutionMode: config?.executionMode ?? "new-session",
     isolation: resolveInitialIsolation({ config, preferences: snapshot.defaults.preferences }),
     effectiveIsolation: "local",
     submitArchiveOnFinish: undefined,
@@ -1043,6 +1056,11 @@ function overlayDraftHandoffMeta(
       ? (draft.submitCadence ?? normalizeScheduleFormCadence(draft.cadence, timezone))
       : initialState.submitCadence,
     isolation: diff.isolationChanged ? draft.isolation : initialState.isolation,
+    executionMode: pickChangedField(
+      draft.executionMode,
+      baseline.executionMode,
+      initialState.executionMode,
+    ),
     archiveOnFinish: pickChangedField(
       draft.archiveOnFinish,
       baseline.archiveOnFinish,
@@ -1478,7 +1496,14 @@ export function openScheduleForm(snapshot: ScheduleFormSnapshot): ScheduleFormMo
     },
     setIsolation(value) {
       userModified = { ...userModified, isolation: true };
-      publish({ ...state, isolation: value });
+      publish({
+        ...state,
+        isolation: value,
+        executionMode: value === "worktree" ? "new-session" : state.executionMode,
+      });
+    },
+    setExecutionMode(value) {
+      publish({ ...state, executionMode: value });
     },
     setArchiveOnFinish(value) {
       publish({ ...state, archiveOnFinish: value });

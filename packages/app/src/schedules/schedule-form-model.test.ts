@@ -808,6 +808,22 @@ describe("schedule form model", () => {
     });
   });
 
+  it("keeps a plan's reuse mode in drafts and clears it when worktree isolation is selected", () => {
+    const model = open({
+      mode: "create",
+      defaults: { serverId: "host-a", projectTargets: PROJECT_TARGETS, preferences: {} },
+    });
+    model.applyProviderSnapshot("host-a", providerSnapshot(ALL_MODELS));
+    expect(model.getState().submitExecutionMode).toBe("new-session");
+    model.setExecutionMode("reuse-session");
+    expect(model.getState()).toMatchObject({ submitExecutionMode: "reuse-session", isDirty: true });
+    model.setIsolation("worktree");
+    expect(model.getState()).toMatchObject({
+      executionMode: "new-session",
+      submitExecutionMode: "new-session",
+    });
+  });
+
   it("hydrates late create preferences without overwriting user changes or edited schedules", () => {
     const savedPreferences: FormPreferences = {
       provider: "mock",

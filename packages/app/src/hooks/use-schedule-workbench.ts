@@ -26,7 +26,7 @@ import {
   fetchAggregatedScheduleWorkbenchPlans,
   materializeScheduleWorkbenchHostCapabilities,
   resolveScheduleWorkbenchHostCapabilities,
-  scheduleRunCompositeKey,
+  scheduleRunResultCompositeKey,
   scheduleWorkbenchPlansQueryBaseKey,
   scheduleWorkbenchPlansQueryKey,
   scheduleWorkbenchRunsQueryBaseKey,
@@ -35,6 +35,7 @@ import {
   type ScheduleWorkbenchHostCapability,
   type ScheduleWorkbenchLoadState,
   type ScheduleWorkbenchPlanEntry,
+  type ScheduleWorkbenchRunResultView,
 } from "@/schedules/schedule-workbench-queries";
 import { useSessionStore } from "@/stores/session-store";
 
@@ -52,6 +53,7 @@ const EMPTY_SERVER_ID_SET: ReadonlySet<string> = new Set();
 const EMPTY_CAPABILITY_MAP: ReadonlyMap<string, ScheduleWorkbenchHostCapability> = new Map();
 const EMPTY_RUNS: ScheduleWorkbenchRun[] = [];
 
+const POLL_LIVE_TIMELINE_MS = 2_000;
 const POLL_ACTIVE_RUN_MS = 5_000;
 const POLL_IDLE_MS = 20_000;
 const RUNS_PAGE_LIMIT = 20;
@@ -329,6 +331,7 @@ export interface UseScheduleWorkbenchRunsResult {
   runs: ScheduleWorkbenchRun[];
   hasNextPage: boolean;
   isLoading: boolean;
+  isFetching: boolean;
   isFetchingNextPage: boolean;
   isError: boolean;
   errorMessage: string | null;
@@ -406,6 +409,35 @@ function mergeWorkbenchRuns(
   return olderPages.length === 0 ? headRuns : deduplicateWorkbenchRuns([headRuns, ...olderPages]);
 }
 
+async function fetchRunsHeadPage(input: {
+  runtime: ReturnType<typeof getHostRuntimeStore>;
+  serverId: string | null;
+  scheduleId: string | null;
+}): Promise<ScheduleWorkbenchRunsPage> {
+  if (!input.serverId || !input.scheduleId) {
+    return { runs: EMPTY_RUNS, nextCursor: null };
+  }
+  const client = input.runtime.getClient(input.serverId);
+  if (!client) {
+    throw new Error("Host unavailable");
+  }
+  const response = await client.scheduleWorkbenchListRuns({
+    scheduleId: input.scheduleId,
+    limit: RUNS_PAGE_LIMIT,
+  });
+  return { runs: response.runs, nextCursor: response.nextCursor };
+}
+
+function resolveRunsErrorMessage(
+  queryError: Error | null,
+  olderErrorMessage: string | null,
+): string | null {
+  if (queryError) {
+    return extractScheduleRpcErrorMessage(queryError);
+  }
+  return olderErrorMessage;
+}
+
 export function useScheduleWorkbenchRuns(
   options: UseScheduleWorkbenchRunsOptions,
 ): UseScheduleWorkbenchRunsResult {
@@ -437,20 +469,7 @@ export function useScheduleWorkbenchRuns(
     enabled: canQueryRuns,
     refetchOnMount: true,
     refetchInterval: shouldPoll ? (activeQuery) => runsPollInterval(activeQuery.state.data) : false,
-    queryFn: async (): Promise<ScheduleWorkbenchRunsPage> => {
-      if (!serverId || !scheduleId) {
-        return { runs: EMPTY_RUNS, nextCursor: null };
-      }
-      const client = runtime.getClient(serverId);
-      if (!client) {
-        throw new Error("Host unavailable");
-      }
-      const response = await client.scheduleWorkbenchListRuns({
-        scheduleId,
-        limit: RUNS_PAGE_LIMIT,
-      });
-      return { runs: response.runs, nextCursor: response.nextCursor };
-    },
+    queryFn: () => fetchRunsHeadPage({ runtime, serverId, scheduleId }),
   });
 
   const effectiveOlder = olderState.scopeKey === scopeKey ? olderState : EMPTY_OLDER_STATE;
@@ -485,7 +504,18 @@ export function useScheduleWorkbenchRuns(
         if (scopeKeyRef.current !== capturedScope) {
           return;
         }
-        setOlderState((prev) => appendOlderRunsPage(prev, capturedScope, response));
+        const nextPageCursor = response.nextCursor;
+        const pageDidAdvance =
+          nextPageCursor &&
+          (nextPageCursor.startedAt < nextCursor.startedAt ||
+            (nextPageCursor.startedAt === nextCursor.startedAt &&
+              nextPageCursor.runId < nextCursor.runId));
+        setOlderState((prev) =>
+          appendOlderRunsPage(prev, capturedScope, {
+            ...response,
+            nextCursor: pageDidAdvance ? nextPageCursor : null,
+          }),
+        );
       } catch (error) {
         if (scopeKeyRef.current !== capturedScope) {
           return;
@@ -506,16 +536,15 @@ export function useScheduleWorkbenchRuns(
     }
   }, [canQueryRuns, query]);
 
-  const errorMessage = query.error
-    ? extractScheduleRpcErrorMessage(query.error)
-    : effectiveOlder.errorMessage;
+  const errorMessage = resolveRunsErrorMessage(query.error, effectiveOlder.errorMessage);
 
   return {
     runs,
     hasNextPage: nextCursor !== null,
     isLoading: canQueryRuns && query.isLoading,
+    isFetching: canQueryRuns && query.isFetching,
     isFetchingNextPage,
-    isError: query.isError || effectiveOlder.errorMessage !== null,
+    isError: errorMessage !== null,
     errorMessage,
     fetchNextPage,
     refetch,
@@ -529,6 +558,9 @@ export interface UseScheduleWorkbenchRunResultOptions {
   runStatus?: ScheduleWorkbenchRun["status"] | null;
   hostCapability: ScheduleWorkbenchHostCapability | null;
   enabled?: boolean;
+  view?: ScheduleWorkbenchRunResultView;
+  poll?: boolean;
+  pollIntervalMs?: number;
 }
 
 export interface UseScheduleWorkbenchRunResultState {
@@ -695,6 +727,104 @@ export function applyRunResultPageSuccess(
   };
 }
 
+function buildRunResultRequest(input: {
+  scheduleId: string;
+  runId: string;
+  offset: number;
+  view: ScheduleWorkbenchRunResultView;
+}) {
+  if (input.view === "timeline") {
+    return {
+      scheduleId: input.scheduleId,
+      runId: input.runId,
+      offset: input.offset,
+      view: "timeline" as const,
+    };
+  }
+  return {
+    scheduleId: input.scheduleId,
+    runId: input.runId,
+    offset: input.offset,
+  };
+}
+
+async function fetchMergedResultChunks(input: {
+  client: DaemonClient;
+  scheduleId: string;
+  runId: string;
+  view: ScheduleWorkbenchRunResultView;
+  maxChunks: number;
+  isCurrent: () => boolean;
+}): Promise<{ result: ScheduleRunResult; loadedBytes: number; chunksFetched: number } | null> {
+  let nextOffset: number | null = 0;
+  let combinedText = "";
+  let lastResult: ScheduleRunResult | null = null;
+  let chunksFetched = 0;
+
+  while (nextOffset !== null && chunksFetched < input.maxChunks) {
+    const response = await input.client.scheduleWorkbenchGetRunResult(
+      buildRunResultRequest({
+        scheduleId: input.scheduleId,
+        runId: input.runId,
+        offset: nextOffset,
+        view: input.view,
+      }),
+    );
+    if (!input.isCurrent()) {
+      return null;
+    }
+    chunksFetched += 1;
+    lastResult = response.result;
+    combinedText += response.result.text ?? "";
+    nextOffset = response.result.nextOffset;
+    if (response.result.state !== "available") {
+      break;
+    }
+  }
+
+  if (!lastResult) {
+    return null;
+  }
+  const mergedResult: ScheduleRunResult = {
+    ...lastResult,
+    text: combinedText.length > 0 ? combinedText : lastResult.text,
+    nextOffset,
+  };
+  return {
+    result: mergedResult,
+    loadedBytes: resolveInitialLoadedBytes(mergedResult, combinedText),
+    chunksFetched: Math.max(1, chunksFetched),
+  };
+}
+
+export function applyRunResultPollSuccess(
+  prev: RunResultSnapshot,
+  input: {
+    ownerKey: string;
+    generation: number;
+    result: ScheduleRunResult;
+    loadedBytes?: number;
+  },
+): RunResultSnapshot {
+  if (prev.ownerKey !== input.ownerKey || prev.generation !== input.generation) {
+    return prev;
+  }
+  const chunkText = input.result.text ?? "";
+  return {
+    ownerKey: input.ownerKey,
+    generation: input.generation,
+    state: input.result.state,
+    source: input.result.source,
+    text: chunkText,
+    loadedBytes: input.loadedBytes ?? resolveInitialLoadedBytes(input.result, chunkText),
+    totalBytes: input.result.totalBytes,
+    nextOffset: input.result.nextOffset,
+    isLoading: false,
+    isLoadingMore: false,
+    errorMessage: null,
+  };
+}
+
 export function applyRunResultError(
   prev: RunResultSnapshot,
   input: { ownerKey: string; generation: number; errorMessage: string },
@@ -733,32 +863,47 @@ export function selectBoundRunResult(
 export function useScheduleWorkbenchRunResult(
   options: UseScheduleWorkbenchRunResultOptions,
 ): UseScheduleWorkbenchRunResultState {
-  const { serverId, scheduleId, runId, runStatus = null, hostCapability, enabled = true } = options;
+  const {
+    serverId,
+    scheduleId,
+    runId,
+    runStatus = null,
+    hostCapability,
+    enabled = true,
+    view = "default",
+    poll = false,
+    pollIntervalMs = POLL_LIVE_TIMELINE_MS,
+  } = options;
   const runtime = getHostRuntimeStore();
+  const isAppVisible = useAppVisible();
 
   const targetKey =
     enabled && serverId && scheduleId && runId
-      ? scheduleRunCompositeKey(serverId, scheduleId, runId)
+      ? scheduleRunResultCompositeKey(serverId, scheduleId, runId, view)
       : null;
 
   const [snapshot, setSnapshot] = useState<RunResultSnapshot>(EMPTY_RUN_RESULT_SNAPSHOT);
 
   const activeKeyRef = useRef<string | null>(targetKey);
+  const snapshotRef = useRef<RunResultSnapshot>(snapshot);
   const generationRef = useRef(0);
   const inFlightRef = useRef<BoundResultCursor | null>(null);
   const cursorRef = useRef<BoundResultCursor | null>(null);
+  const loadedChunksRef = useRef(1);
   const pendingInitialTargetKeyRef = useRef<string | null>(null);
   const prevRunStatusRef = useRef<ScheduleWorkbenchRun["status"] | null>(runStatus);
   const prevTargetKeyRef = useRef<string | null>(null);
   const prevCapabilityRef = useRef<ScheduleWorkbenchHostCapability | null>(hostCapability);
 
   activeKeyRef.current = targetKey;
+  snapshotRef.current = snapshot;
 
   useEffect(() => {
     return () => {
       generationRef.current += 1;
       inFlightRef.current = null;
       cursorRef.current = null;
+      loadedChunksRef.current = 1;
       pendingInitialTargetKeyRef.current = null;
       prevTargetKeyRef.current = null;
     };
@@ -772,6 +917,7 @@ export function useScheduleWorkbenchRunResult(
     const generation = generationRef.current + 1;
     generationRef.current = generation;
     cursorRef.current = null;
+    loadedChunksRef.current = 1;
     inFlightRef.current = { ownerKey: capturedKey, generation, offset: 0 };
     pendingInitialTargetKeyRef.current = null;
 
@@ -803,11 +949,9 @@ export function useScheduleWorkbenchRunResult(
     }
 
     try {
-      const response = await client.scheduleWorkbenchGetRunResult({
-        scheduleId,
-        runId,
-        offset: 0,
-      });
+      const response = await client.scheduleWorkbenchGetRunResult(
+        buildRunResultRequest({ scheduleId, runId, offset: 0, view }),
+      );
       if (activeKeyRef.current !== capturedKey || generationRef.current !== generation) {
         return;
       }
@@ -838,7 +982,69 @@ export function useScheduleWorkbenchRunResult(
         inFlightRef.current = null;
       }
     }
-  }, [enabled, hostCapability, runId, runtime, scheduleId, serverId, targetKey]);
+  }, [enabled, hostCapability, runId, runtime, scheduleId, serverId, targetKey, view]);
+
+  const refreshSilent = useCallback(async () => {
+    const canRefresh =
+      Boolean(enabled && serverId && scheduleId && runId && targetKey) &&
+      hostCapability === "supported" &&
+      inFlightRef.current === null;
+    if (!canRefresh || !serverId || !scheduleId || !runId || !targetKey) {
+      return;
+    }
+    const client = runtime.getClient(serverId);
+    if (!client) {
+      return;
+    }
+
+    const capturedKey = targetKey;
+    const capturedGeneration = generationRef.current;
+    const isCurrent = () =>
+      activeKeyRef.current === capturedKey && generationRef.current === capturedGeneration;
+    inFlightRef.current = { ownerKey: capturedKey, generation: capturedGeneration, offset: 0 };
+
+    try {
+      const merged = await fetchMergedResultChunks({
+        client,
+        scheduleId,
+        runId,
+        view,
+        maxChunks: Math.max(1, loadedChunksRef.current),
+        isCurrent,
+      });
+      if (!merged) {
+        return;
+      }
+      loadedChunksRef.current = merged.chunksFetched;
+      cursorRef.current = makeBoundCursor(
+        capturedKey,
+        capturedGeneration,
+        merged.result.nextOffset,
+      );
+      setSnapshot((prev) =>
+        applyRunResultPollSuccess(prev, {
+          ownerKey: capturedKey,
+          generation: capturedGeneration,
+          result: merged.result,
+          loadedBytes: merged.loadedBytes,
+        }),
+      );
+    } catch (error) {
+      if (isCurrent()) {
+        setSnapshot((prev) =>
+          applyRunResultError(prev, {
+            ownerKey: capturedKey,
+            generation: capturedGeneration,
+            errorMessage: extractScheduleRpcErrorMessage(error),
+          }),
+        );
+      }
+    } finally {
+      if (isCurrent()) {
+        inFlightRef.current = null;
+      }
+    }
+  }, [enabled, hostCapability, runId, runtime, scheduleId, serverId, targetKey, view]);
 
   useEffect(() => {
     const targetChanged = prevTargetKeyRef.current !== targetKey;
@@ -858,6 +1064,7 @@ export function useScheduleWorkbenchRunResult(
       generationRef.current += 1;
       inFlightRef.current = null;
       cursorRef.current = null;
+      loadedChunksRef.current = 1;
       pendingInitialTargetKeyRef.current = null;
       setSnapshot(EMPTY_RUN_RESULT_SNAPSHOT);
       return;
@@ -867,6 +1074,7 @@ export function useScheduleWorkbenchRunResult(
       generationRef.current += 1;
       inFlightRef.current = null;
       cursorRef.current = null;
+      loadedChunksRef.current = 1;
       pendingInitialTargetKeyRef.current = targetKey;
       setSnapshot(EMPTY_RUN_RESULT_SNAPSHOT);
     } else if (statusFinished) {
@@ -877,11 +1085,39 @@ export function useScheduleWorkbenchRunResult(
       return;
     }
 
+    if (
+      statusFinished &&
+      view === "timeline" &&
+      hostCapability === "supported" &&
+      snapshotRef.current.ownerKey === targetKey &&
+      snapshotRef.current.text.length > 0
+    ) {
+      pendingInitialTargetKeyRef.current = null;
+      void refreshSilent();
+      return;
+    }
+
     const hasPendingInitial = pendingInitialTargetKeyRef.current === targetKey;
     if (targetChanged || statusFinished || becameSupported || hasPendingInitial) {
       void fetchInitial();
     }
-  }, [fetchInitial, hostCapability, runStatus, targetKey]);
+  }, [fetchInitial, hostCapability, refreshSilent, runStatus, targetKey, view]);
+
+  const shouldPollLive = Boolean(
+    targetKey && poll && isAppVisible && hostCapability === "supported" && runStatus === "running",
+  );
+
+  useEffect(() => {
+    if (!shouldPollLive) {
+      return;
+    }
+    const timer = setInterval(() => {
+      void refreshSilent();
+    }, pollIntervalMs);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [pollIntervalMs, refreshSilent, shouldPollLive]);
 
   const loadMore = useCallback(async () => {
     const cursor = resolveActiveBoundCursor({
@@ -918,14 +1154,13 @@ export function useScheduleWorkbenchRunResult(
     );
 
     try {
-      const response = await client.scheduleWorkbenchGetRunResult({
-        scheduleId,
-        runId,
-        offset: capturedOffset,
-      });
+      const response = await client.scheduleWorkbenchGetRunResult(
+        buildRunResultRequest({ scheduleId, runId, offset: capturedOffset, view }),
+      );
       if (activeKeyRef.current !== capturedKey || generationRef.current !== capturedGeneration) {
         return;
       }
+      loadedChunksRef.current += 1;
       cursorRef.current = makeBoundCursor(
         capturedKey,
         capturedGeneration,
@@ -953,7 +1188,7 @@ export function useScheduleWorkbenchRunResult(
         inFlightRef.current = null;
       }
     }
-  }, [hostCapability, runId, runtime, scheduleId, serverId, targetKey]);
+  }, [hostCapability, runId, runtime, scheduleId, serverId, targetKey, view]);
 
   const bound = selectBoundRunResult(snapshot, targetKey);
   return {

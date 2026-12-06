@@ -2,8 +2,9 @@
  * @vitest-environment jsdom
  */
 import React from "react";
-import { fireEvent, render } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { i18n } from "@/i18n/i18next";
 import { buildCrossProviderSwitchDisclosurePlan } from "./model-sheet-flow";
 import { ProviderSwitchDisclosureModal } from "./provider-switch-disclosure";
 
@@ -18,7 +19,20 @@ vi.mock("@/components/adaptive-modal-sheet", () => ({
 }));
 
 vi.mock("@/components/ui/alert", () => ({
-  Alert: ({ title }: { title: string }) => <div role="alert">{title}</div>,
+  Alert: ({
+    title,
+    children,
+    testID,
+  }: {
+    title: string;
+    children?: React.ReactNode;
+    testID?: string;
+  }) => (
+    <div role="alert" data-testid={testID}>
+      <span>{title}</span>
+      {children}
+    </div>
+  ),
 }));
 
 vi.mock("@/components/ui/button", () => ({
@@ -79,7 +93,11 @@ const planWithFrozenRunning = {
   disclosureChangedReason: "session" as const,
 };
 
-beforeEach(() => vi.stubGlobal("React", React));
+beforeEach(() => {
+  void i18n.language;
+  vi.stubGlobal("React", React);
+});
+afterEach(cleanup);
 
 describe("ProviderSwitchDisclosureModal", () => {
   it("re-enables confirm and clears running alert when live agent status settles without reopening", () => {
@@ -98,10 +116,7 @@ describe("ProviderSwitchDisclosureModal", () => {
 
     const confirmButton = view.getByTestId("provider-switch-confirm") as HTMLButtonElement;
     expect(confirmButton.disabled).toBe(true);
-    expect(
-      view.queryByText("topicWorkbench.modelSwitch.runningWaitNote") ??
-        view.queryByText(/currently running|正在运行/i),
-    ).not.toBeNull();
+    expect(view.queryByTestId("provider-switch-running-legacy-alert")).not.toBeNull();
 
     fireEvent.click(confirmButton);
     expect(onConfirm).not.toHaveBeenCalled();
@@ -118,10 +133,80 @@ describe("ProviderSwitchDisclosureModal", () => {
     );
 
     expect(confirmButton.disabled).toBe(false);
-    expect(view.queryByText("topicWorkbench.modelSwitch.runningWaitNote")).toBeNull();
-    expect(view.queryByText(/currently running|正在运行/i)).toBeNull();
+    expect(view.queryByTestId("provider-switch-running-legacy-alert")).toBeNull();
 
     fireEvent.click(confirmButton);
     expect(onConfirm).toHaveBeenCalledExactlyOnceWith("carry-summary");
+  });
+
+  it("shows explicit after-turn timing, actual data, and paused queue count when deferred switching is supported", () => {
+    const onCancel = vi.fn();
+    const onConfirm = vi.fn();
+    const deferredPlan = buildCrossProviderSwitchDisclosurePlan({
+      sourceProvider: "codex",
+      sourceProviderLabel: "Codex",
+      sourceModelLabel: "GPT-5.4",
+      targetProvider: "claude",
+      targetProviderLabel: "Claude Code",
+      targetModelId: "claude-sonnet",
+      targetModelLabel: "Sonnet",
+      targetProfileName: "Deep Review",
+      targetModel: null,
+      currentThinkingOptionId: null,
+      agentStatus: "running",
+      turnPhase: "open",
+      hasConversationHistory: true,
+      topicMetadataState: { status: "present", hideFromModel: false },
+      hasWorkspaceTaskLedger: true,
+      hasRolePrompt: true,
+      pendingPermissionsCount: 0,
+      queuedMessagesCount: 2,
+      hasUnsentDraft: true,
+      draftAttachmentsCount: 1,
+      supportsAtomicBlankContextSwitch: true,
+      supportsDeferredSwitch: true,
+    });
+
+    const view = render(
+      <ProviderSwitchDisclosureModal
+        plan={deferredPlan}
+        isRunning
+        pending={false}
+        onCancel={onCancel}
+        onConfirm={onConfirm}
+      />,
+    );
+
+    const confirmButton = view.getByTestId("provider-switch-confirm") as HTMLButtonElement;
+    expect(confirmButton.disabled).toBe(false);
+    expect(view.getByTestId("provider-switch-running-defer-alert")).toBeDefined();
+    expect(view.getByTestId("provider-switch-target-summary").textContent).toContain("Codex");
+    expect(view.getByTestId("provider-switch-target-summary").textContent).toContain("Claude Code");
+    expect(view.getByTestId("provider-switch-preset").textContent).toContain("Deep Review");
+    expect(view.getByTestId("provider-switch-timing")).toBeDefined();
+    expect(view.getByTestId("provider-switch-local-state")).toBeDefined();
+    expect(view.getByTestId("provider-switch-queue-state")).toBeDefined();
+
+    fireEvent.click(confirmButton);
+    expect(onConfirm).toHaveBeenCalledExactlyOnceWith("carry-summary");
+  });
+
+  it("exposes an update-host action when running on an older host without deferred switch support", () => {
+    const onOpenHostSettings = vi.fn();
+    const view = render(
+      <ProviderSwitchDisclosureModal
+        plan={planWithFrozenRunning}
+        isRunning
+        pending={false}
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+        onOpenHostSettings={onOpenHostSettings}
+      />,
+    );
+
+    const confirmButton = view.getByTestId("provider-switch-confirm") as HTMLButtonElement;
+    expect(confirmButton.disabled).toBe(true);
+    fireEvent.click(view.getByTestId("provider-switch-update-host"));
+    expect(onOpenHostSettings).toHaveBeenCalledTimes(1);
   });
 });

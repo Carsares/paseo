@@ -1683,6 +1683,110 @@ test("WebSocket rejects a silent-only provider switch after another client compl
   }
 }, 30_000);
 
+test("two WebSocket clients observe a deferred provider switch before the next turn", async () => {
+  const finish = deferred<void>();
+  const targetStart = vi.fn();
+  const daemon = await createTestPaseoDaemon({
+    mcpEnabled: false,
+    agentClients: {
+      codex: createTestAgentClient("codex", { beforeTurnComplete: () => finish.promise }),
+      claude: createTestAgentClient("claude", { onStartTurn: targetStart }),
+    },
+  });
+  const url = `ws://127.0.0.1:${daemon.port}/ws`;
+  const sender = new DaemonClient({ url });
+  const observer = new DaemonClient({ url });
+  try {
+    await Promise.all([sender.connect(), observer.connect()]);
+    expect(sender.getLastServerInfoMessage()?.features?.agentProviderSwitchDeferred).toBe(true);
+    const { mainAgent } = await sender.createWorkspace({
+      source: { kind: "directory", path: daemon.staticDir },
+      mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+    });
+    expect(mainAgent).toBeTruthy();
+    const id = mainAgent!.id;
+    await sender.sendMessage(id, "The original synthetic message", { waitForDispatch: true });
+    await expect(
+      sender.switchAgentProvider(id, { provider: "claude", deferUntilIdle: true }),
+    ).resolves.toMatchObject({
+      pendingProviderSwitch: { provider: "claude" },
+      agent: { id, provider: "codex", pendingProviderSwitch: { provider: "claude" } },
+    });
+    await expect(
+      observer.switchAgentProvider(id, {
+        provider: "claude",
+        context: "blank",
+        deferUntilIdle: true,
+      }),
+    ).rejects.toThrow("already pending");
+    expect(targetStart).not.toHaveBeenCalled();
+    finish.resolve();
+    await expect.poll(() => daemon.daemon.agentManager.getAgent(id)?.provider).toBe("claude");
+    await observer.sendMessage(id, "The next synthetic message", { waitForDispatch: true });
+    expect(targetStart).toHaveBeenCalledOnce();
+    expect(targetStart.mock.calls[0][0]).toContain("The original synthetic message");
+    expect(targetStart.mock.calls[0][0]).toContain("The next synthetic message");
+  } finally {
+    finish.resolve();
+    await Promise.allSettled([sender.close(), observer.close()]);
+    await daemon.close();
+  }
+}, 30_000);
+
+test("a reconnecting client sees a deferred switch failure without observing the reservation", async () => {
+  const finish = deferred<void>();
+  const target = createTestAgentClient("claude");
+  const daemon = await createTestPaseoDaemon({
+    mcpEnabled: false,
+    agentClients: {
+      codex: createTestAgentClient("codex", { beforeTurnComplete: () => finish.promise }),
+      claude: target,
+    },
+  });
+  const url = `ws://127.0.0.1:${daemon.port}/ws`;
+  const sender = new DaemonClient({ url });
+  const reconnecting = new DaemonClient({ url });
+  try {
+    await sender.connect();
+    const { mainAgent } = await sender.createWorkspace({
+      source: { kind: "directory", path: daemon.staticDir },
+      mainAgent: { config: { provider: "codex", cwd: daemon.staticDir } },
+    });
+    if (!mainAgent) throw new Error("Expected a workspace main session");
+    const { id } = mainAgent;
+    await sender.sendMessage(id, "A synthetic running turn", { waitForDispatch: true });
+    await expect(
+      sender.switchAgentProvider(id, { provider: "claude", deferUntilIdle: true }),
+    ).resolves.toMatchObject({ pendingProviderSwitch: { provider: "claude" } });
+    vi.spyOn(target, "createSession").mockRejectedValueOnce(new Error("Synthetic launch failure"));
+    finish.resolve();
+    await expect
+      .poll(async () => (await daemon.daemon.agentStorage.get(id))?.providerSwitchFailure)
+      .toMatchObject({
+        provider: "claude",
+        error: expect.stringContaining("Synthetic launch failure"),
+      });
+
+    await reconnecting.connect();
+    const { entries } = await reconnecting.fetchAgents();
+    const snapshot = entries.find(({ agent }) => agent.id === id)?.agent;
+    expect(snapshot).toMatchObject({
+      id,
+      provider: "codex",
+      providerSwitchFailure: {
+        id: expect.any(String),
+        provider: "claude",
+        error: expect.stringContaining("Synthetic launch failure"),
+      },
+    });
+    expect(snapshot?.pendingProviderSwitch).toBeUndefined();
+  } finally {
+    finish.resolve();
+    await Promise.allSettled([sender.close(), reconnecting.close()]);
+    await daemon.close();
+  }
+}, 30_000);
+
 test.each(["blank", undefined] as const)(
   "a WebSocket switch with context=%s sends the active task ledger and only hands off history by default",
   async (context) => {

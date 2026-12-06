@@ -181,6 +181,7 @@ function PlanListRow({
         highlightStyle={styles.planRowPressed}
         accessibilityRole="button"
         accessibilityState={selected ? SELECTED_A11Y_STATE : UNSELECTED_A11Y_STATE}
+        aria-pressed={selected}
         accessibilityLabel={title}
         testID={`schedule-workbench-plan-${compositeKey}`}
       >
@@ -357,6 +358,7 @@ export function SchedulePlanList({
 
       <ScrollView
         style={styles.scroll}
+        testID="schedule-plan-list-scroll"
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"

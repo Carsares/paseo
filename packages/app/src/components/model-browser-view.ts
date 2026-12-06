@@ -9,6 +9,30 @@ export type ModelBrowserView =
   | { kind: "all" }
   | { kind: "provider"; providerId: string; providerLabel: string };
 
+export interface ModelBrowserPendingSwitch {
+  provider: string;
+  providerLabel?: string;
+  modelLabel?: string | null;
+}
+
+export function shouldShowCliSwitcher(providers: readonly ProviderSelectorProvider[]): boolean {
+  return providers.length > 1;
+}
+
+export function resolveProviderRowStatusKind(input: {
+  providerId: string;
+  selectedProvider: string;
+  pendingSwitch?: ModelBrowserPendingSwitch | null;
+}): "pending-target" | "current" | "none" {
+  if (input.pendingSwitch && input.pendingSwitch.provider === input.providerId) {
+    return "pending-target";
+  }
+  if (input.providerId === input.selectedProvider) {
+    return "current";
+  }
+  return "none";
+}
+
 export function resolveModelBrowserScrolling({
   isNative,
   isCompact,

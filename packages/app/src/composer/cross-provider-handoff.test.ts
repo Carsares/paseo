@@ -5,7 +5,13 @@ import { __setAttachmentStoreForTests } from "@/attachments/store";
 import { garbageCollectAttachments } from "@/attachments/service";
 import type { AttachmentMetadata } from "@/attachments/types";
 import { AfterPaintPublication } from "@/composer/after-paint-publication";
-import { beginComposerWork, isHandoffInputLocked } from "@/composer/handoff-input-lock";
+import {
+  beginComposerWork,
+  clearPendingProviderSwitchForAgent,
+  getPendingProviderSwitch,
+  isHandoffInputLocked,
+  isProviderSwitchQueuePaused,
+} from "@/composer/handoff-input-lock";
 import { buildDraftStoreKey } from "@/stores/draft-keys";
 import { parentAddressLabels } from "@getpaseo/protocol/agent-labels";
 import type { AgentProviderNotice } from "@getpaseo/protocol/agent-types";
@@ -37,6 +43,7 @@ vi.mock("@/utils/confirm-dialog", () => ({ confirmDialog: vi.fn() }));
 afterEach(() => {
   __setAttachmentStoreForTests(null);
   runtimeMocks.acceptAgentSnapshot.mockReset();
+  clearPendingProviderSwitchForAgent("host-1", "agent-1");
 });
 
 type Deps = Parameters<typeof performCrossProviderAgentHandoff>[1];
@@ -114,8 +121,11 @@ function createHandoff(agentOverrides: Partial<NonNullable<ReturnType<Deps["getA
     updateAgent: vi.fn(async () => {}),
     switchAgentProvider: vi.fn(
       async (): Promise<{
-        agent: typeof seamlessSnapshot;
+        agent: typeof seamlessSnapshot & {
+          pendingProviderSwitch?: { provider: string; model?: string | null };
+        };
         notice: AgentProviderNotice | null;
+        pendingProviderSwitch?: { provider: string; model?: string | null };
       }> => ({ agent: seamlessSnapshot, notice: null }),
     ),
   };
@@ -521,6 +531,151 @@ describe("performCrossProviderAgentHandoff", () => {
     ).toBe(false);
     expect(client.switchAgentProvider).not.toHaveBeenCalled();
     expect(deps.archiveAgent).not.toHaveBeenCalled();
+  });
+
+  it("never sends deferUntilIdle to an older host without agentProviderSwitchDeferred", async () => {
+    const { agent, client, deps, paneContext, run, expectSourceUntouched } = createHandoff({
+      status: "running",
+      turn: { phase: "open", turnId: "turn-1", startedAt: null, cancellationRequestId: null },
+    });
+
+    expect(
+      canSwitchAgentProvider({
+        serverId: "host-1",
+        supportsAgentForkContext: true,
+        supportsSeamlessContextSwitch: true,
+        supportsDeferredProviderSwitch: false,
+        client,
+        paneContext,
+        agent,
+      }),
+    ).toBe(false);
+
+    expect(
+      await run(
+        { supportsSeamlessContextSwitch: true, supportsDeferredProviderSwitch: false },
+        { provider: "claude", modelId: "sonnet", deferUntilIdle: true },
+      ),
+    ).toBe(false);
+    expect(client.switchAgentProvider).not.toHaveBeenCalled();
+    expect(deps.toast.error).toHaveBeenCalledWith("topicWorkbench.modelSwitch.deferredUpdateHost");
+    expect(getPendingProviderSwitch("host-1", "agent-1")).toBeNull();
+    expectSourceUntouched();
+  });
+
+  it("schedules a deferred provider switch while running on a capable host, records pending state, pauses queue, and preserves drafts", async () => {
+    const { agent, client, deps, paneContext, run, expectSourceUntouched } = createHandoff({
+      status: "running",
+      turn: { phase: "open", turnId: "turn-1", startedAt: null, cancellationRequestId: null },
+      labels: mainControlLabels,
+    });
+    const persistSelection = vi.fn(async () => {});
+    const pendingSnapshot = {
+      ...seamlessSnapshot,
+      provider: "codex",
+      model: "gpt-5.4",
+      status: "idle" as const,
+      pendingProviderSwitch: { provider: "claude", model: "sonnet" },
+    };
+    client.switchAgentProvider.mockResolvedValueOnce({
+      agent: pendingSnapshot,
+      notice: null,
+      pendingProviderSwitch: { provider: "claude", model: "sonnet" },
+    });
+
+    expect(
+      canSwitchAgentProvider({
+        serverId: "host-1",
+        supportsAgentForkContext: false,
+        supportsSeamlessContextSwitch: true,
+        supportsDeferredProviderSwitch: true,
+        client,
+        paneContext,
+        agent,
+      }),
+    ).toBe(true);
+
+    expect(
+      await run(
+        {
+          supportsSeamlessContextSwitch: true,
+          supportsDeferredProviderSwitch: true,
+          persistSelection,
+        },
+        { provider: "claude", modelId: "sonnet", deferUntilIdle: true },
+      ),
+    ).toBe(true);
+
+    expect(client.switchAgentProvider).toHaveBeenCalledExactlyOnceWith("agent-1", {
+      provider: "claude",
+      model: "sonnet",
+      modeId: null,
+      thinkingOptionId: null,
+      deferUntilIdle: true,
+    });
+    expect(getPendingProviderSwitch("host-1", "agent-1")).toMatchObject({
+      provider: "claude",
+      model: "sonnet",
+      sourceProvider: "codex",
+    });
+    expect(isProviderSwitchQueuePaused("host-1", "agent-1")).toBe(true);
+    expect(persistSelection).not.toHaveBeenCalled();
+    expect(deps.toast.show).toHaveBeenCalledWith(
+      "topicWorkbench.modelSwitch.deferredScheduledToast",
+    );
+    expect(deps.takeQueuedMessages).not.toHaveBeenCalled();
+    expect(deps.archiveAgent).not.toHaveBeenCalled();
+    expectSourceUntouched();
+  });
+
+  it("handles same-intent idempotent deferred registration and keeps existing pending switch when a conflicting target is rejected", async () => {
+    const { client, deps, run } = createHandoff({ status: "running" });
+    const capabilities = {
+      supportsSeamlessContextSwitch: true,
+      supportsDeferredProviderSwitch: true,
+    };
+    const pendingResponse = {
+      agent: {
+        ...seamlessSnapshot,
+        provider: "codex",
+        model: "gpt-5",
+        status: "idle" as const,
+        pendingProviderSwitch: { provider: "claude", model: "sonnet" },
+      },
+      notice: null,
+      pendingProviderSwitch: { provider: "claude", model: "sonnet" },
+    };
+    client.switchAgentProvider
+      .mockResolvedValueOnce(pendingResponse)
+      .mockResolvedValueOnce(pendingResponse)
+      .mockRejectedValueOnce(new Error("A provider switch is already pending for this agent."));
+
+    expect(
+      await run(capabilities, { provider: "claude", modelId: "sonnet", deferUntilIdle: true }),
+    ).toBe(true);
+    // Same-intent idempotent retry succeeds and keeps the same pending switch.
+    expect(
+      await run(capabilities, { provider: "claude", modelId: "sonnet", deferUntilIdle: true }),
+    ).toBe(true);
+    expect(getPendingProviderSwitch("host-1", "agent-1")).toMatchObject({
+      provider: "claude",
+      model: "sonnet",
+      sourceProvider: "codex",
+    });
+
+    // Conflicting intent is rejected by the server and leaves the original pending switch intact.
+    expect(await run(capabilities, { provider: "pi", modelId: "pi-1", deferUntilIdle: true })).toBe(
+      false,
+    );
+    expect(deps.toast.error).toHaveBeenCalledWith(
+      "A provider switch is already pending for this agent.",
+    );
+    expect(getPendingProviderSwitch("host-1", "agent-1")).toMatchObject({
+      provider: "claude",
+      model: "sonnet",
+      sourceProvider: "codex",
+    });
+    expect(isProviderSwitchQueuePaused("host-1", "agent-1")).toBe(true);
   });
 
   it("rejects another model or profile switch on the same agent while a request is pending", async () => {

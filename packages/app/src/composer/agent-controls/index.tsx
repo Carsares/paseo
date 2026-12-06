@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { router } from "expo-router";
 import {
@@ -14,9 +14,20 @@ import { Settings2 } from "lucide-react-native";
 import { readSelectOption, type ComposerOptionControls } from "@/agent-controls/option-controls";
 import { formatThinkingOptionLabel } from "@/agent-controls/labels";
 import { CombinedModelSelector } from "@/components/combined-model-selector";
+import type { ModelBrowserPendingSwitch } from "@/components/model-browser-view";
+import { Alert } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
 import type { ProviderSelectorProvider } from "@/provider-selection/provider-selection";
 import { filterSelectableModels } from "@/provider-selection/model-catalog";
+import { useDraftStore } from "@/stores/draft-store";
+import { buildDraftStoreKey } from "@/stores/draft-keys";
 import { useSessionStore } from "@/stores/session-store";
+import { useHostRuntimeSnapshot } from "@/runtime/host-runtime";
+import {
+  consumeDeferredProviderSwitchFailure,
+  useDeferredProviderSwitchFailure,
+  usePendingProviderSwitch,
+} from "@/composer/handoff-input-lock";
 import { useProvidersSnapshot } from "@/hooks/use-providers-snapshot";
 import { useStableEvent } from "@/hooks/use-stable-event";
 import { mergeProviderPreferences, useFormPreferences } from "@/hooks/use-form-preferences";
@@ -51,6 +62,7 @@ import { readMeasuredWidth } from "@/hooks/use-container-width";
 import { useToast } from "@/contexts/toast-context";
 import { toErrorMessage } from "@/utils/error-messages";
 import { showProviderNoticeToast } from "@/utils/provider-notice-toast";
+import { confirmDialog } from "@/utils/confirm-dialog";
 import {
   useAgentControlCommandCenterActions,
   type AgentControlCommandCenterSource,
@@ -85,10 +97,12 @@ import {
   isAgentTurnRunning,
   precheckModelThinkingCompatibility,
   readLiveTopicMetadataDisclosure,
+  resolveModelSelectorRestriction,
   type CrossProviderContextMode,
   type CrossProviderSwitchDisclosurePlan,
   type CrossProviderSwitchTarget,
   type LiveAgentSwitchSnapshot,
+  type ModelSelectorRestriction,
   type TopicMetadataDisclosureState,
   type WorkspaceBatchModelPicker,
 } from "./model-sheet-flow";
@@ -143,6 +157,12 @@ interface ControlledAgentControlsProps {
   selectedThinkingOptionId?: string;
   onSelectThinkingOption?: (thinkingOptionId: string) => void;
   disabled?: boolean;
+  modelSelectorDisabled?: boolean;
+  modelSelectorBanner?: ReactNode;
+  pendingProviderSwitch?: ModelBrowserPendingSwitch | null;
+  onManageProviders?: () => void;
+  hasUninstalledProviders?: boolean;
+  canBrowseProviders?: boolean;
   isModelLoading?: boolean;
   modelSelectorProviders?: ProviderSelectorProvider[];
   agentProfiles?: AgentProfilePicker | null;
@@ -371,12 +391,14 @@ type AgentControlsSlice = {
   workspaceId: string | null;
   status: string;
   turnPhase: string;
+  archivedAt: Date | null;
   hasConversationHistory: boolean;
   pendingPermissionsCount: number;
   isMainControl: boolean;
   isRoleSeat: boolean;
   runtimeModelId: string | null;
   model: string | null | undefined;
+  modelChangeRequiresNewSession: boolean | undefined;
   options: ProviderOptions | undefined;
   controls: AgentOptionControl[] | undefined;
   runtimeThinkingOptionId: string | null;
@@ -401,12 +423,14 @@ function selectAgentControlsSlice(
     workspaceId: currentAgent.workspaceId ?? null,
     status: currentAgent.status,
     turnPhase: currentAgent.turn.phase,
+    archivedAt: currentAgent.archivedAt ?? null,
     hasConversationHistory: currentAgent.lastUserMessageAt !== null,
     pendingPermissionsCount: currentAgent.pendingPermissions.length,
     isMainControl: isMainControlAgent(currentAgent),
     isRoleSeat: isMainControlAgent(currentAgent) || isResidentAgent(currentAgent),
     runtimeModelId: currentAgent.runtimeInfo?.model ?? null,
     model: currentAgent.model,
+    modelChangeRequiresNewSession: currentAgent.modelChangeRequiresNewSession,
     options: currentAgent.options,
     controls: currentAgent.controls,
     runtimeThinkingOptionId: currentAgent.runtimeInfo?.thinkingOptionId ?? null,
@@ -414,6 +438,143 @@ function selectAgentControlsSlice(
     lastUsage: currentAgent.lastUsage,
     metadata: currentAgent.metadata,
   };
+}
+
+function formatPendingSwitchBannerTarget(
+  pendingSwitch: ModelBrowserPendingSwitch | null,
+): string | null {
+  if (!pendingSwitch) return null;
+  const providerLabel = pendingSwitch.providerLabel ?? pendingSwitch.provider;
+  return pendingSwitch.modelLabel
+    ? `${providerLabel} · ${pendingSwitch.modelLabel}`
+    : providerLabel;
+}
+
+function ModelSelectorStatusBanner({
+  restriction,
+  pendingSwitch,
+  queuedMessagesCount,
+  onOpenHostConnections,
+  onOpenHostSettings,
+}: {
+  restriction: ModelSelectorRestriction | null;
+  pendingSwitch: ModelBrowserPendingSwitch | null;
+  queuedMessagesCount: number;
+  onOpenHostConnections: () => void;
+  onOpenHostSettings: () => void;
+}) {
+  const { t } = useTranslation();
+  const pendingTarget = formatPendingSwitchBannerTarget(pendingSwitch);
+
+  if (!pendingTarget && !restriction) {
+    return null;
+  }
+
+  return (
+    <View style={styles.selectorBannerStack}>
+      {pendingTarget ? (
+        <Alert
+          size="sm"
+          variant="info"
+          title={t("topicWorkbench.modelSwitch.pendingBannerTitle", { target: pendingTarget })}
+          description={
+            queuedMessagesCount > 0
+              ? t("topicWorkbench.modelSwitch.pendingBannerQueuePaused", {
+                  count: queuedMessagesCount,
+                })
+              : t("topicWorkbench.modelSwitch.pendingBannerTiming")
+          }
+          testID="model-selector-pending-banner"
+        />
+      ) : null}
+
+      {restriction?.kind === "offline" ? (
+        <Alert
+          size="sm"
+          variant="warning"
+          title={t("topicWorkbench.modelSwitch.restrictionOfflineTitle")}
+          description={t("topicWorkbench.modelSwitch.restrictionOfflineDescription")}
+          testID="model-selector-restriction-offline"
+        >
+          <Button
+            variant="outline"
+            size="sm"
+            onPress={onOpenHostConnections}
+            testID="model-selector-action-offline"
+          >
+            {t("topicWorkbench.modelSwitch.restrictionOfflineAction")}
+          </Button>
+        </Alert>
+      ) : null}
+
+      {restriction?.kind === "readonly-archived" ? (
+        <Alert
+          size="sm"
+          variant="info"
+          title={t("topicWorkbench.modelSwitch.restrictionReadonlyArchivedTitle")}
+          description={t("topicWorkbench.modelSwitch.restrictionReadonlyArchivedDescription")}
+          testID="model-selector-restriction-readonly-archived"
+        />
+      ) : null}
+
+      {restriction?.kind === "readonly-permissions" ? (
+        <Alert
+          size="sm"
+          variant="warning"
+          title={t("topicWorkbench.modelSwitch.restrictionReadonlyPermissionsTitle")}
+          description={t("topicWorkbench.modelSwitch.restrictionReadonlyPermissionsDescription")}
+          testID="model-selector-restriction-readonly"
+        >
+          <Button
+            variant="outline"
+            size="sm"
+            onPress={onOpenHostConnections}
+            testID="model-selector-action-readonly"
+          >
+            {t("topicWorkbench.modelSwitch.restrictionReadonlyPermissionsAction")}
+          </Button>
+        </Alert>
+      ) : null}
+
+      {restriction?.kind === "legacy-host-no-switch" ? (
+        <Alert
+          size="sm"
+          variant="info"
+          title={t("topicWorkbench.modelSwitch.restrictionLegacyNoSwitchTitle")}
+          description={t("topicWorkbench.modelSwitch.restrictionLegacyNoSwitchDescription")}
+          testID="model-selector-restriction-legacy"
+        >
+          <Button
+            variant="outline"
+            size="sm"
+            onPress={onOpenHostSettings}
+            testID="model-selector-action-legacy-host"
+          >
+            {t("topicWorkbench.modelSwitch.restrictionUpdateHostAction")}
+          </Button>
+        </Alert>
+      ) : null}
+
+      {restriction?.kind === "legacy-host-no-deferred" ? (
+        <Alert
+          size="sm"
+          variant="warning"
+          title={t("topicWorkbench.modelSwitch.restrictionLegacyNoDeferredTitle")}
+          description={t("topicWorkbench.modelSwitch.restrictionLegacyNoDeferredDescription")}
+          testID="model-selector-restriction-legacy-deferred"
+        >
+          <Button
+            variant="outline"
+            size="sm"
+            onPress={onOpenHostSettings}
+            testID="model-selector-action-legacy-host"
+          >
+            {t("topicWorkbench.modelSwitch.restrictionUpdateHostAction")}
+          </Button>
+        </Alert>
+      ) : null}
+    </View>
+  );
 }
 
 function findProviderSnapshotModel(
@@ -438,34 +599,267 @@ function densityFolds(density: ComposerControlDensity): boolean {
   return resolveComposerControlPresentation(density).foldControls;
 }
 
-function ControlledAgentControls({
-  provider,
-  modelOptions,
-  selectedModelId,
-  onSelectModel,
-  onSelectProviderAndModel,
-  thinkingOptions,
-  selectedThinkingOptionId,
-  onSelectThinkingOption,
-  disabled = false,
-  isModelLoading = false,
-  modelSelectorProviders,
-  agentProfiles = null,
-  onApplyAgentProfile,
-  onEditAgentProfiles,
-  onCreateAgentProfile,
-  onEditAgentProfile,
-  optionControls,
-  onDropdownClose,
-  onModelSelectorOpen,
-  onRetryModelProvider,
-  isRetryingModelProvider = false,
-  modeControl,
-  modelSelectorServerId = null,
-  isCompactLayout,
-  workspaceMain,
-  batchModels,
-}: ControlledAgentControlsProps) {
+function buildFeaturePresenceControls(optionControls: ComposerOptionControls | null | undefined) {
+  return (optionControls?.controls ?? []).map((control) => {
+    if (control.type === "toggle") return { type: "toggle" as const };
+    if (control.desktopTrigger === "icon") return { type: "select" as const, label: null };
+    const selected = readSelectOption(control, optionControls?.options ?? {});
+    const choice = control.choices.find((candidate) => candidate.value === selected);
+    return {
+      type: "select" as const,
+      label: choice?.label ?? control.label,
+    };
+  });
+}
+
+function resolveActivePendingSwitchView(input: {
+  trackedPendingSwitch: ReturnType<typeof usePendingProviderSwitch>;
+  agentProvider: AgentProvider | undefined;
+  activeModelId: string | null;
+  snapshotEntries: ReturnType<typeof useProvidersSnapshot>["entries"];
+}): ModelBrowserPendingSwitch | null {
+  const { trackedPendingSwitch, agentProvider, activeModelId, snapshotEntries } = input;
+  if (!trackedPendingSwitch) {
+    return null;
+  }
+  const sameProviderNoModelChange =
+    trackedPendingSwitch.provider === agentProvider &&
+    (!trackedPendingSwitch.model || trackedPendingSwitch.model === activeModelId);
+  if (sameProviderNoModelChange) {
+    return null;
+  }
+  const targetEntry = resolveProviderSnapshotEntry(snapshotEntries, trackedPendingSwitch.provider);
+  const targetModel = trackedPendingSwitch.model
+    ? findProviderSnapshotModel(targetEntry, trackedPendingSwitch.model)
+    : null;
+  return {
+    provider: trackedPendingSwitch.provider,
+    providerLabel: targetEntry?.label ?? targetEntry?.provider ?? trackedPendingSwitch.provider,
+    modelLabel: targetModel?.label ?? trackedPendingSwitch.model,
+  };
+}
+
+function readLiveLocalSwitchState(
+  serverId: string,
+  agentId: string,
+): {
+  hasUnsentDraft: boolean;
+  draftAttachmentsCount: number;
+  queuedMessagesCount: number;
+} {
+  const liveDraft = useDraftStore
+    .getState()
+    .getDraftInput(buildDraftStoreKey({ serverId, agentId }));
+  const queued = useSessionStore.getState().sessions[serverId]?.queuedMessages.get(agentId);
+  return {
+    hasUnsentDraft: Boolean(liveDraft?.text.trim()),
+    draftAttachmentsCount: liveDraft?.attachments.length ?? 0,
+    queuedMessagesCount: queued?.length ?? 0,
+  };
+}
+
+function resolveSnapshotProviderLabel(
+  entry: ReturnType<typeof resolveProviderSnapshotEntry>,
+  fallbackProvider: string,
+): string {
+  return entry?.label ?? entry?.provider ?? fallbackProvider;
+}
+
+function toDisclosurePendingSwitch(
+  pending: ModelBrowserPendingSwitch | null,
+  modelId: string | null,
+): CrossProviderSwitchDisclosurePlan["existingPendingSwitch"] {
+  if (!pending) return null;
+  return {
+    provider: pending.provider,
+    providerLabel: pending.providerLabel ?? pending.provider,
+    modelId,
+    modelLabel: pending.modelLabel ?? null,
+  };
+}
+
+function resolveSavedModelThinkingOption(
+  providerPreferences: ReturnType<typeof useFormPreferences>["preferences"]["providerPreferences"],
+  provider: string,
+  modelId: string,
+): string | null {
+  if (!modelId) return null;
+  return providerPreferences?.[provider]?.thinkingByModel?.[modelId] ?? null;
+}
+
+function buildLiveCrossProviderSwitchPlan(input: {
+  snapshot: LiveAgentSwitchSnapshot;
+  target: CrossProviderSwitchTarget;
+  topicMetadataState: TopicMetadataDisclosureState;
+  snapshotEntries: ReturnType<typeof useProvidersSnapshot>["entries"];
+  providerPreferences: ReturnType<typeof useFormPreferences>["preferences"]["providerPreferences"];
+  sourceModelLabel: string | null;
+  supportsAtomicBlankContextFeature: boolean;
+  supportsTaskLedger: boolean;
+  supportsDeferredSwitch: boolean;
+  activePendingSwitch: ModelBrowserPendingSwitch | null;
+  activePendingModelId: string | null;
+}): CrossProviderSwitchDisclosurePlan {
+  const { snapshot, target, topicMetadataState, snapshotEntries } = input;
+  const sourceEntry = resolveProviderSnapshotEntry(snapshotEntries, snapshot.provider);
+  const targetEntry = resolveProviderSnapshotEntry(snapshotEntries, target.targetProvider);
+  const targetModelId = target.modelId ?? "";
+  const targetModel = targetModelId ? findProviderSnapshotModel(targetEntry, targetModelId) : null;
+  const localState = readLiveLocalSwitchState(snapshot.serverId, snapshot.agentId);
+  const isProfileTarget = target.kind === "profile";
+  return buildCrossProviderSwitchDisclosurePlan({
+    sourceProvider: snapshot.provider,
+    sourceProviderLabel: resolveSnapshotProviderLabel(sourceEntry, snapshot.provider),
+    sourceModelLabel: input.sourceModelLabel,
+    targetProvider: target.targetProvider,
+    targetProviderLabel: resolveSnapshotProviderLabel(targetEntry, target.targetProvider),
+    targetModelId,
+    targetModelLabel: targetModel?.label ?? targetModelId,
+    targetProfileName: isProfileTarget ? (target.profileName ?? null) : null,
+    targetModel,
+    currentThinkingOptionId: snapshot.currentThinkingOptionId,
+    savedThinkingOptionId: resolveSavedModelThinkingOption(
+      input.providerPreferences,
+      target.targetProvider,
+      targetModelId,
+    ),
+    skipThinkingPrecheck: isProfileTarget,
+    agentStatus: snapshot.status,
+    turnPhase: snapshot.turnPhase,
+    hasConversationHistory: snapshot.hasConversationHistory,
+    // Real server prompt assembly (`withWorkspaceTopicPrompt` / `workspaceTaskLedgerPrompt`)
+    // attaches topic metadata and workspace task ledger only to the Main Control seat.
+    topicMetadataState,
+    hasWorkspaceTaskLedger: Boolean(
+      snapshot.isMainControl && input.supportsTaskLedger && snapshot.workspaceId,
+    ),
+    hasRolePrompt: snapshot.isRoleSeat,
+    pendingPermissionsCount: snapshot.pendingPermissionsCount,
+    ...localState,
+    supportsAtomicBlankContextSwitch:
+      input.supportsAtomicBlankContextFeature &&
+      hasBlankContextSwitchPermissions(snapshot.livePermissions),
+    supportsDeferredSwitch: input.supportsDeferredSwitch,
+    existingPendingSwitch: toDisclosurePendingSwitch(
+      input.activePendingSwitch,
+      input.activePendingModelId,
+    ),
+  });
+}
+
+function resolveControlledThinking(input: {
+  canSelectThinking: boolean;
+  onSelectThinkingOption?: (id: string) => void;
+  formattedThinkingOptions: ReturnType<typeof toThinkingControlOptions>;
+  selectedThinkingOptionId?: string;
+  displayThinking: string;
+}) {
+  if (!input.canSelectThinking || !input.onSelectThinkingOption) return null;
+  return {
+    options: input.formattedThinkingOptions,
+    selectedId: input.selectedThinkingOptionId,
+    onSelect: input.onSelectThinkingOption,
+    displayLabel: input.displayThinking,
+  };
+}
+
+function resolveHostConnectionState(
+  hostRuntimeSnapshot: ReturnType<typeof useHostRuntimeSnapshot>,
+  client: { isConnected?: boolean } | null,
+): boolean {
+  if (hostRuntimeSnapshot) {
+    return hostRuntimeSnapshot.connectionStatus === "online";
+  }
+  return Boolean(client && client.isConnected !== false);
+}
+
+function hasAnyUninstalledProviderEntry(
+  snapshotEntries: ReturnType<typeof useProvidersSnapshot>["entries"],
+): boolean {
+  return (snapshotEntries ?? []).some(
+    (entry) => !entry.enabled || entry.status === "unavailable" || entry.status === "error",
+  );
+}
+
+function useLiveAgentHostAccess(serverId: string, agentId: string) {
+  const client = useSessionStore((state) => state.sessions[serverId]?.client ?? null);
+  const hostRuntimeSnapshot = useHostRuntimeSnapshot(serverId);
+  const isConnected = resolveHostConnectionState(hostRuntimeSnapshot, client);
+  const permissions = useSessionStore(
+    (state) => state.sessions[serverId]?.client?.getLastServerInfoMessage?.()?.permissions,
+  );
+  const canWrite = permissions ? permissions.includes("workspace.write") : true;
+  const queuedMessagesCount = useSessionStore(
+    (state) => state.sessions[serverId]?.queuedMessages.get(agentId)?.length ?? 0,
+  );
+  return { client, isConnected, canWrite, queuedMessagesCount };
+}
+
+function isRestrictionBlockingDisclosure(restriction: ModelSelectorRestriction | null): boolean {
+  return Boolean(restriction?.blocksAllMutations || restriction?.kind === "legacy-host-no-switch");
+}
+
+function validateSilentSeatSwitchPermission(input: {
+  plan: CrossProviderSwitchDisclosurePlan;
+  supportsBlankContextFeature: boolean;
+  livePermissions: readonly string[] | undefined;
+}): "update-host" | "unavailable" | null {
+  if (!input.plan.isSilentSeat) return null;
+  if (!input.supportsBlankContextFeature) return "update-host";
+  if (!hasBlankContextSwitchPermissions(input.livePermissions)) return "unavailable";
+  return null;
+}
+
+function normalizeControlledProps(props: ControlledAgentControlsProps) {
+  return {
+    disabled: props.disabled ?? false,
+    modelSelectorDisabled: props.modelSelectorDisabled ?? props.disabled ?? false,
+    pendingProviderSwitch: props.pendingProviderSwitch ?? null,
+    hasUninstalledProviders: props.hasUninstalledProviders ?? false,
+    isModelLoading: props.isModelLoading ?? false,
+    agentProfiles: props.agentProfiles ?? null,
+    isRetryingModelProvider: props.isRetryingModelProvider ?? false,
+    modelSelectorServerId: props.modelSelectorServerId ?? null,
+  };
+}
+
+function ControlledAgentControls(props: ControlledAgentControlsProps) {
+  const {
+    provider,
+    modelOptions,
+    selectedModelId,
+    onSelectModel,
+    onSelectProviderAndModel,
+    thinkingOptions,
+    selectedThinkingOptionId,
+    onSelectThinkingOption,
+    modelSelectorBanner,
+    onManageProviders,
+    canBrowseProviders,
+    modelSelectorProviders,
+    onApplyAgentProfile,
+    onEditAgentProfiles,
+    onCreateAgentProfile,
+    onEditAgentProfile,
+    optionControls,
+    onDropdownClose,
+    onModelSelectorOpen,
+    onRetryModelProvider,
+    modeControl,
+    isCompactLayout,
+    workspaceMain,
+    batchModels,
+  } = props;
+  const {
+    disabled,
+    modelSelectorDisabled: resolvedModelSelectorDisabled,
+    pendingProviderSwitch,
+    hasUninstalledProviders,
+    isModelLoading,
+    agentProfiles,
+    isRetryingModelProvider,
+    modelSelectorServerId,
+  } = normalizeControlledProps(props);
   const { t } = useTranslation();
   const isCompactFormFactor = useIsCompactFormFactor();
   const isCompact = isCompactLayout ?? isCompactFormFactor;
@@ -513,17 +907,7 @@ function ControlledAgentControls({
     hasWorkspaceMain,
   });
   const featureControls = useMemo(
-    () =>
-      (optionControls?.controls ?? []).map((control) => {
-        if (control.type === "toggle") return { type: "toggle" as const };
-        if (control.desktopTrigger === "icon") return { type: "select" as const, label: null };
-        const selected = readSelectOption(control, optionControls?.options ?? {});
-        const choice = control.choices.find((candidate) => candidate.value === selected);
-        return {
-          type: "select" as const,
-          label: choice?.label ?? control.label,
-        };
-      }),
+    () => buildFeaturePresenceControls(optionControls),
     [optionControls],
   );
   const controlPresence = useMemo(
@@ -602,14 +986,13 @@ function ControlledAgentControls({
 
   const thinking = useMemo(
     () =>
-      canSelectThinking && onSelectThinkingOption
-        ? {
-            options: formattedThinkingOptions,
-            selectedId: selectedThinkingOptionId,
-            onSelect: onSelectThinkingOption,
-            displayLabel: displayThinking,
-          }
-        : null,
+      resolveControlledThinking({
+        canSelectThinking,
+        onSelectThinkingOption,
+        formattedThinkingOptions,
+        selectedThinkingOptionId,
+        displayThinking,
+      }),
     [
       canSelectThinking,
       displayThinking,
@@ -661,10 +1044,12 @@ function ControlledAgentControls({
     return null;
   }
 
+  const showDesktopContent = !presentation.foldControls || (!canSelectModel && workspaceMain);
+
   return (
     <ComposerControlLayoutProvider value={layoutContextValue}>
       <View style={styles.container} onLayout={handleLayout} testID="agent-controls-toolbar">
-        {!presentation.foldControls || (!canSelectModel && workspaceMain) ? (
+        {showDesktopContent ? (
           <DesktopAgentControlsContent
             provider={provider}
             selectedModelId={selectedModelId}
@@ -681,6 +1066,12 @@ function ControlledAgentControls({
             isRetryingModelProvider={isRetryingModelProvider}
             agentProfiles={agentProfiles}
             disabled={disabled}
+            modelSelectorDisabled={resolvedModelSelectorDisabled}
+            modelSelectorBanner={modelSelectorBanner}
+            pendingProviderSwitch={pendingProviderSwitch}
+            onManageProviders={onManageProviders}
+            hasUninstalledProviders={hasUninstalledProviders}
+            canBrowseProviders={canBrowseProviders}
             isModelLoading={isModelLoading}
             canSelectModel={canSelectModel}
             modelSelectorProviders={effectiveModelSelectorProviders}
@@ -716,6 +1107,12 @@ function ControlledAgentControls({
             isRetryingModelProvider={isRetryingModelProvider}
             agentProfiles={agentProfiles}
             disabled={disabled}
+            modelSelectorDisabled={resolvedModelSelectorDisabled}
+            modelSelectorBanner={modelSelectorBanner}
+            pendingProviderSwitch={pendingProviderSwitch}
+            onManageProviders={onManageProviders}
+            hasUninstalledProviders={hasUninstalledProviders}
+            canBrowseProviders={canBrowseProviders}
             isModelLoading={isModelLoading}
             canSelectModel={canSelectModel}
             modelSelectorProviders={effectiveModelSelectorProviders}
@@ -806,6 +1203,12 @@ interface AgentControlsContentProps {
   isRetryingModelProvider: boolean;
   agentProfiles: AgentProfilePicker | null;
   disabled: boolean;
+  modelSelectorDisabled: boolean;
+  modelSelectorBanner?: ReactNode;
+  pendingProviderSwitch: ModelBrowserPendingSwitch | null;
+  onManageProviders?: () => void;
+  hasUninstalledProviders: boolean;
+  canBrowseProviders?: boolean;
   isModelLoading: boolean;
   canSelectModel: boolean;
   modelSelectorProviders: ProviderSelectorProvider[];
@@ -847,6 +1250,12 @@ function DesktopAgentControlsContent(props: DesktopAgentControlsContentProps) {
     isRetryingModelProvider,
     agentProfiles,
     disabled,
+    modelSelectorDisabled,
+    modelSelectorBanner,
+    pendingProviderSwitch,
+    onManageProviders,
+    hasUninstalledProviders,
+    canBrowseProviders,
     isModelLoading,
     canSelectModel,
     modelSelectorProviders,
@@ -898,15 +1307,20 @@ function DesktopAgentControlsContent(props: DesktopAgentControlsContentProps) {
           onEditProfile={onEditAgentProfile}
           contextBridge={sheetBridge}
           isLoading={isModelLoading}
-          disabled={disabled}
+          disabled={modelSelectorDisabled}
           onOpen={onModelSelectorOpen}
           onClose={onDropdownClose}
           onRetryProvider={onRetryModelProvider}
           isRetryingProvider={isRetryingModelProvider}
+          onManageProviders={onManageProviders}
+          hasUninstalledProviders={hasUninstalledProviders}
+          pendingSwitch={pendingProviderSwitch}
+          banner={modelSelectorBanner}
           serverId={modelSelectorServerId}
           glyphs={glyphs}
           showLabels
           canSwitchProvider
+          canBrowseProviders={canBrowseProviders}
           batchModels={batchModels}
         />
       ) : null}
@@ -923,12 +1337,16 @@ function DesktopAgentControlsContent(props: DesktopAgentControlsContentProps) {
             onCreateProfile={onCreateAgentProfile}
             onEditProfile={onEditAgentProfile}
             isLoading={isModelLoading}
-            disabled={disabled}
+            disabled={modelSelectorDisabled}
             toggleAction={toggleAction}
             onOpen={onModelSelectorOpen}
             onClose={onDropdownClose}
             onRetryProvider={onRetryModelProvider}
             isRetryingProvider={isRetryingModelProvider}
+            onManageProviders={onManageProviders}
+            hasUninstalledProviders={hasUninstalledProviders}
+            pendingSwitch={pendingProviderSwitch}
+            banner={modelSelectorBanner}
             serverId={modelSelectorServerId}
             desktopPlacement="top-start"
             desktopMinWidth={360}
@@ -1025,6 +1443,12 @@ function SheetAgentControlsContent(props: SheetAgentControlsContentProps) {
     isRetryingModelProvider,
     agentProfiles,
     disabled,
+    modelSelectorDisabled,
+    modelSelectorBanner,
+    pendingProviderSwitch,
+    onManageProviders,
+    hasUninstalledProviders,
+    canBrowseProviders,
     isModelLoading,
     canSelectModel,
     modelSelectorProviders,
@@ -1082,15 +1506,20 @@ function SheetAgentControlsContent(props: SheetAgentControlsContentProps) {
       onEditProfile={onEditAgentProfile}
       contextBridge={sheetBridge}
       isLoading={isModelLoading}
-      disabled={disabled}
+      disabled={modelSelectorDisabled}
       onOpen={onModelSelectorOpen}
       onClose={onDropdownClose}
       onRetryProvider={onRetryModelProvider}
       isRetryingProvider={isRetryingModelProvider}
+      onManageProviders={onManageProviders}
+      hasUninstalledProviders={hasUninstalledProviders}
+      pendingSwitch={pendingProviderSwitch}
+      banner={modelSelectorBanner}
       serverId={modelSelectorServerId}
       glyphs={glyphs}
       showLabels={showLabels}
       canSwitchProvider={canSwitchProvider}
+      canBrowseProviders={canBrowseProviders}
       batchModels={batchModels}
     >
       {sheetControls}
@@ -1121,6 +1550,68 @@ function useAtomicBlankContextSwitch(serverId: string, supportsInPlaceSwitch: bo
     supportsFeature,
     hasPermissions,
     allowed: supportsFeature && hasPermissions,
+  };
+}
+
+function isAgentControlsToolbarDisabled(input: {
+  client: unknown;
+  isConnected: boolean;
+  canWrite: boolean;
+  isArchived: boolean;
+}): boolean {
+  return !input.client || !input.isConnected || !input.canWrite || input.isArchived;
+}
+
+function buildSelectorBannerNode(input: {
+  restriction: ModelSelectorRestriction | null;
+  pendingSwitch: ModelBrowserPendingSwitch | null;
+  queuedMessagesCount: number;
+  onOpenHostConnections: () => void;
+  onOpenHostSettings: () => void;
+}): ReactNode {
+  if (!input.restriction && !input.pendingSwitch) return null;
+  return (
+    <ModelSelectorStatusBanner
+      restriction={input.restriction}
+      pendingSwitch={input.pendingSwitch}
+      queuedMessagesCount={input.queuedMessagesCount}
+      onOpenHostConnections={input.onOpenHostConnections}
+      onOpenHostSettings={input.onOpenHostSettings}
+    />
+  );
+}
+
+function resolveLegacyProviderSwitchAllowed(input: {
+  supportsAgentForkContext: boolean;
+  isMainControl: boolean | undefined;
+  supportsAgentHierarchyControl: boolean;
+}): boolean {
+  return Boolean(
+    input.supportsAgentForkContext && (!input.isMainControl || input.supportsAgentHierarchyControl),
+  );
+}
+
+function resolveAgentControlsDerivedViewState(input: {
+  agent: ReturnType<typeof selectAgentControlsSlice>;
+  snapshotSelectedEntry: ReturnType<typeof resolveProviderSnapshotEntry>;
+  snapshotIsLoading: boolean;
+  thinkingOptions: AgentControlOption[];
+  agentProfiles: AgentProfilePicker | null;
+  handleApplyAgentProfile: (profileId: string) => void;
+  modelSelection: ReturnType<typeof resolveAgentModelSelection>;
+  pendingProviderSwitch: { plan: CrossProviderSwitchDisclosurePlan } | null;
+}) {
+  return {
+    isLiveAgentRunning: input.agent
+      ? isAgentTurnRunning(input.agent.status, input.agent.turnPhase)
+      : false,
+    isModelSelectorLoading:
+      input.snapshotIsLoading || input.snapshotSelectedEntry?.status === "loading",
+    effectiveThinkingOptions: input.thinkingOptions.length > 0 ? input.thinkingOptions : undefined,
+    applyProfileHandler: input.agentProfiles ? input.handleApplyAgentProfile : undefined,
+    selectedModelId: input.modelSelection.activeModelId ?? undefined,
+    selectedThinkingOptionId: input.modelSelection.selectedThinkingId ?? undefined,
+    disclosurePlan: input.pendingProviderSwitch?.plan ?? null,
   };
 }
 
@@ -1157,9 +1648,24 @@ export const AgentControls = memo(function AgentControls({
     useShallow((state) => selectAgentControlsSlice(state, serverId, agentId)),
   );
   const agentProvider = agent?.provider;
-  const client = useSessionStore((state) => state.sessions[serverId]?.client ?? null);
+  const { client, isConnected, canWrite, queuedMessagesCount } = useLiveAgentHostAccess(
+    serverId,
+    agentId,
+  );
+  const isArchived = Boolean(agent?.archivedAt);
+  const trackedPendingSwitch = usePendingProviderSwitch(serverId, agentId);
+  const deferredSwitchFailure = useDeferredProviderSwitchFailure(serverId, agentId);
   const handoff = useCrossProviderAgentHandoff({ serverId, agentId });
   const { handoffToProvider } = handoff;
+  const supportsDeferredSwitch =
+    handoff.supportsSeamlessContextSwitch && handoff.supportsDeferredProviderSwitch;
+  const supportsAgentForkContext = useHostFeature(serverId, "agentForkContext");
+  const supportsAgentHierarchyControl = useHostFeature(serverId, "agentHierarchyControl");
+  const canSwitchProviderLegacy = resolveLegacyProviderSwitchAllowed({
+    supportsAgentForkContext,
+    isMainControl: agent?.isMainControl,
+    supportsAgentHierarchyControl,
+  });
   const blankContextGate = useAtomicBlankContextSwitch(
     serverId,
     handoff.supportsSeamlessContextSwitch,
@@ -1181,9 +1687,21 @@ export const AgentControls = memo(function AgentControls({
     () => resolveProviderSnapshotEntry(snapshotEntries, agentProvider),
     [snapshotEntries, agentProvider],
   );
+  useEffect(() => {
+    if (!deferredSwitchFailure) return;
+    const consumed = consumeDeferredProviderSwitchFailure(serverId, agentId);
+    if (!consumed) return;
+    const retainedLabel = resolveSnapshotProviderLabel(
+      snapshotSelectedEntry,
+      consumed.retainedProvider,
+    );
+    toast.error(
+      consumed.error ??
+        t("topicWorkbench.modelSwitch.deferredSwitchFailed", { provider: retainedLabel }),
+    );
+  }, [agentId, deferredSwitchFailure, serverId, snapshotSelectedEntry, t, toast]);
 
   const models = filterSelectableModels(snapshotSelectedEntry?.models ?? null);
-  const selectedProviderIsLoading = snapshotSelectedEntry?.status === "loading";
 
   const agentModelSelectorProviders = useMemo(() => {
     const fallbackProviders: ProviderSelectorProvider[] = agentProvider
@@ -1191,13 +1709,71 @@ export const AgentControls = memo(function AgentControls({
       : [];
     return resolveAgentControlsSelectorProviders({
       canSwitchProvider: handoff.canSwitchProvider,
+      canBrowseProviders: true,
       agentProvider,
       snapshotEntries,
       snapshotSelectedEntry,
       fallbackProviders,
-      isConnected: Boolean(client),
+      isConnected,
     });
-  }, [agentProvider, client, handoff.canSwitchProvider, snapshotEntries, snapshotSelectedEntry]);
+  }, [
+    agentProvider,
+    handoff.canSwitchProvider,
+    isConnected,
+    snapshotEntries,
+    snapshotSelectedEntry,
+  ]);
+
+  const hasUninstalledProviders = useMemo(
+    () => hasAnyUninstalledProviderEntry(snapshotEntries),
+    [snapshotEntries],
+  );
+
+  const activePendingSwitch = useMemo(
+    () =>
+      resolveActivePendingSwitchView({
+        trackedPendingSwitch,
+        agentProvider,
+        activeModelId: agent?.runtimeModelId ?? agent?.model ?? null,
+        snapshotEntries,
+      }),
+    [agent?.model, agent?.runtimeModelId, agentProvider, snapshotEntries, trackedPendingSwitch],
+  );
+
+  const isLiveAgentRunning = agent ? isAgentTurnRunning(agent.status, agent.turnPhase) : false;
+  const selectorRestriction = useMemo(
+    () =>
+      resolveModelSelectorRestriction({
+        hasClient: Boolean(client),
+        isConnected,
+        isArchived,
+        canWrite,
+        isRunning: isLiveAgentRunning,
+        canSwitchProviderInPlace: handoff.supportsSeamlessContextSwitch,
+        canSwitchProviderLegacy,
+        supportsDeferredProviderSwitch: handoff.supportsDeferredProviderSwitch,
+      }),
+    [
+      canSwitchProviderLegacy,
+      canWrite,
+      client,
+      handoff.supportsDeferredProviderSwitch,
+      handoff.supportsSeamlessContextSwitch,
+      isArchived,
+      isConnected,
+      isLiveAgentRunning,
+    ],
+  );
+
+  const handleOpenHostConnections = useCallback(() => {
+    router.push(buildSettingsHostSectionRoute(serverId, "connections"));
+  }, [serverId]);
+  const handleOpenHostSettings = useCallback(() => {
+    router.push(buildSettingsHostSectionRoute(serverId, "host"));
+  }, [serverId]);
+  const handleManageProviders = useCallback(() => {
+    router.push(buildSettingsHostSectionRoute(serverId, "providers"));
+  }, [serverId]);
 
   const modelSelection = resolveAgentModelSelection({
     models,
@@ -1219,6 +1795,18 @@ export const AgentControls = memo(function AgentControls({
   }, [modelSelection.thinkingOptions]);
 
   const activeModelId = modelSelection.activeModelId;
+
+  const notifyMutationBlocked = useStableEvent((restriction: ModelSelectorRestriction) => {
+    if (restriction.kind === "offline") {
+      toast.error(t("topicWorkbench.modelSwitch.offlineCannotSwitch"));
+      return;
+    }
+    if (restriction.kind === "readonly-archived" || restriction.kind === "readonly-permissions") {
+      toast.error(t("topicWorkbench.modelSwitch.readonlyCannotSwitch"));
+      return;
+    }
+    toast.error(t("topicWorkbench.modelSwitch.legacyHostNoSwitch"));
+  });
 
   const applySameProviderPostModelSwitch = useStableEvent(
     async (input: {
@@ -1259,8 +1847,36 @@ export const AgentControls = memo(function AgentControls({
     },
   );
 
+  const confirmModelReplacement = useStableEvent(
+    async (source: NonNullable<AgentControlsSlice>, modelId: string, modelLabel: string) => {
+      if ((source.runtimeModelId ?? source.model ?? "") === modelId) return;
+      if (!supportsDeferredSwitch) {
+        toast.error(t("topicWorkbench.modelSwitch.deferredUpdateHost"));
+        return;
+      }
+      const confirmed = await confirmDialog({
+        title: t("topicWorkbench.modelSwitch.modelReplacementTitle", { model: modelLabel }),
+        message: t("topicWorkbench.modelSwitch.modelReplacementBody"),
+        confirmLabel: t("topicWorkbench.modelSwitch.modelReplacementConfirm"),
+        cancelLabel: t("common.actions.cancel"),
+      });
+      if (confirmed) {
+        await handoffToProvider({
+          kind: "model-replacement",
+          provider: source.provider,
+          modelId,
+          deferUntilIdle: true,
+        });
+      }
+    },
+  );
+
   const handleSelectModel = useCallback(
     async (modelId: string) => {
+      if (selectorRestriction?.blocksAllMutations) {
+        notifyMutationBlocked(selectorRestriction);
+        return;
+      }
       const currentSlice = selectAgentControlsSlice(useSessionStore.getState(), serverId, agentId);
       const provider = currentSlice?.provider;
       if (!client || !provider) {
@@ -1269,6 +1885,10 @@ export const AgentControls = memo(function AgentControls({
       const targetModel =
         models?.find((model) => model.id === modelId || model.aliases?.includes(modelId)) ?? null;
       const targetModelLabel = targetModel?.label ?? modelId;
+      if (currentSlice.modelChangeRequiresNewSession) {
+        await confirmModelReplacement(currentSlice, modelId, targetModelLabel);
+        return;
+      }
       const thinkingPrecheck = precheckModelThinkingCompatibility({
         targetModel,
         currentThinkingOptionId:
@@ -1309,8 +1929,11 @@ export const AgentControls = memo(function AgentControls({
       agentId,
       applySameProviderPostModelSwitch,
       client,
+      confirmModelReplacement,
       models,
+      notifyMutationBlocked,
       preferences.providerPreferences,
+      selectorRestriction,
       serverId,
       toast,
       updatePreferences,
@@ -1392,86 +2015,87 @@ export const AgentControls = memo(function AgentControls({
       snapshot: LiveAgentSwitchSnapshot;
       target: CrossProviderSwitchTarget;
       topicMetadataState: TopicMetadataDisclosureState;
-    }) => {
-      const { snapshot, target, topicMetadataState } = input;
-      const sourceEntry = resolveProviderSnapshotEntry(snapshotEntries, snapshot.provider);
-      const targetEntry = resolveProviderSnapshotEntry(snapshotEntries, target.targetProvider);
-      const targetModelId = target.modelId ?? "";
-      const targetModel = targetModelId
-        ? findProviderSnapshotModel(targetEntry, targetModelId)
-        : null;
-      const savedThinkingOptionId = targetModelId
-        ? (preferences.providerPreferences?.[target.targetProvider]?.thinkingByModel?.[
-            targetModelId
-          ] ?? null)
-        : null;
-      const supportsAtomicBlankContextSwitch =
-        blankContextGate.supportsFeature &&
-        hasBlankContextSwitchPermissions(snapshot.livePermissions);
-      return buildCrossProviderSwitchDisclosurePlan({
-        sourceProvider: snapshot.provider,
-        sourceProviderLabel: sourceEntry?.provider ?? snapshot.provider,
-        targetProvider: target.targetProvider,
-        targetProviderLabel: targetEntry?.provider ?? target.targetProvider,
-        targetModelId,
-        targetModelLabel: targetModel?.label ?? targetModelId,
-        targetModel,
-        currentThinkingOptionId: snapshot.currentThinkingOptionId,
-        savedThinkingOptionId,
-        skipThinkingPrecheck: target.kind === "profile",
-        agentStatus: snapshot.status,
-        turnPhase: snapshot.turnPhase,
-        hasConversationHistory: snapshot.hasConversationHistory,
-        // Real server prompt assembly (`withWorkspaceTopicPrompt` / `workspaceTaskLedgerPrompt`)
-        // attaches topic metadata and workspace task ledger only to the Main Control seat.
-        topicMetadataState,
-        hasWorkspaceTaskLedger: Boolean(
-          snapshot.isMainControl && supportsTaskLedger && snapshot.workspaceId,
-        ),
-        hasRolePrompt: snapshot.isRoleSeat,
-        pendingPermissionsCount: snapshot.pendingPermissionsCount,
-        supportsAtomicBlankContextSwitch,
-      });
+    }) =>
+      buildLiveCrossProviderSwitchPlan({
+        ...input,
+        snapshotEntries,
+        providerPreferences: preferences.providerPreferences,
+        sourceModelLabel: modelSelection.displayModel || activeModelId,
+        supportsAtomicBlankContextFeature: blankContextGate.supportsFeature,
+        supportsTaskLedger,
+        supportsDeferredSwitch,
+        activePendingSwitch,
+        activePendingModelId: trackedPendingSwitch?.model ?? null,
+      }),
+  );
+  const resolvePostDisclosureSnapshot = useStableEvent(
+    async (
+      beforeSnapshot: LiveAgentSwitchSnapshot,
+      normalizedTargetProvider: string,
+      requestSeq: number,
+    ): Promise<{
+      postSnapshot: LiveAgentSwitchSnapshot;
+      topicMetadataState: TopicMetadataDisclosureState;
+    } | null> => {
+      let topicMetadataState = await readLiveTopicMetadata(beforeSnapshot);
+      if (openDisclosureSeqRef.current !== requestSeq) return null;
+      let postSnapshot = readLiveSwitchSnapshot(serverId, agentId);
+      if (!postSnapshot || postSnapshot.provider === normalizedTargetProvider) return null;
+      const seatChanged =
+        postSnapshot.workspaceId !== beforeSnapshot.workspaceId ||
+        postSnapshot.isMainControl !== beforeSnapshot.isMainControl;
+      if (seatChanged) {
+        topicMetadataState = await readLiveTopicMetadata(postSnapshot);
+        if (openDisclosureSeqRef.current !== requestSeq) return null;
+        postSnapshot = readLiveSwitchSnapshot(serverId, agentId);
+        if (!postSnapshot || postSnapshot.provider === normalizedTargetProvider) return null;
+      }
+      return { postSnapshot, topicMetadataState };
     },
   );
   const openCrossProviderDisclosure = useStableEvent(
     async (target: CrossProviderSwitchTarget): Promise<boolean> => {
+      if (selectorRestriction && isRestrictionBlockingDisclosure(selectorRestriction)) {
+        notifyMutationBlocked(selectorRestriction);
+        return false;
+      }
       const beforeSnapshot = readLiveSwitchSnapshot(serverId, agentId);
-      if (!beforeSnapshot || !handoff.canSwitchProvider) return false;
+      const allowLegacyRunningDisclosure = selectorRestriction?.kind === "legacy-host-no-deferred";
+      if (!beforeSnapshot || (!handoff.canSwitchProvider && !allowLegacyRunningDisclosure)) {
+        return false;
+      }
       const normalizedTargetProvider = target.targetProvider.trim();
       if (!normalizedTargetProvider || normalizedTargetProvider === beforeSnapshot.provider) {
         return false;
       }
       const requestSeq = openDisclosureSeqRef.current + 1;
       openDisclosureSeqRef.current = requestSeq;
-      let topicMetadataState = await readLiveTopicMetadata(beforeSnapshot);
-      if (openDisclosureSeqRef.current !== requestSeq) return false;
-      let postSnapshot = readLiveSwitchSnapshot(serverId, agentId);
-      if (!postSnapshot || postSnapshot.provider === normalizedTargetProvider) return false;
-      if (
-        postSnapshot.workspaceId !== beforeSnapshot.workspaceId ||
-        postSnapshot.isMainControl !== beforeSnapshot.isMainControl
-      ) {
-        topicMetadataState = await readLiveTopicMetadata(postSnapshot);
-        if (openDisclosureSeqRef.current !== requestSeq) return false;
-        postSnapshot = readLiveSwitchSnapshot(serverId, agentId);
-        if (!postSnapshot || postSnapshot.provider === normalizedTargetProvider) return false;
-      }
+      const resolved = await resolvePostDisclosureSnapshot(
+        beforeSnapshot,
+        normalizedTargetProvider,
+        requestSeq,
+      );
+      if (!resolved) return false;
       const normalizedTarget: CrossProviderSwitchTarget = {
         ...target,
         targetProvider: normalizedTargetProvider,
       };
       const plan = createProviderSwitchPlan({
-        snapshot: postSnapshot,
+        snapshot: resolved.postSnapshot,
         target: normalizedTarget,
-        topicMetadataState,
+        topicMetadataState: resolved.topicMetadataState,
       });
-      if (plan.isSilentSeat && !blankContextGate.supportsFeature) {
-        toast.error(t("topicWorkbench.modelSwitch.blankContextUpdateHost"));
-        return false;
-      }
-      if (plan.isSilentSeat && !hasBlankContextSwitchPermissions(postSnapshot.livePermissions)) {
-        toast.error(t("providerSelection.unavailable"));
+      const silentGuardError = validateSilentSeatSwitchPermission({
+        plan,
+        supportsBlankContextFeature: blankContextGate.supportsFeature,
+        livePermissions: resolved.postSnapshot.livePermissions,
+      });
+      if (silentGuardError) {
+        toast.error(
+          silentGuardError === "update-host"
+            ? t("topicWorkbench.modelSwitch.blankContextUpdateHost")
+            : t("providerSelection.unavailable"),
+        );
         return false;
       }
       settlePendingProviderSwitch(false);
@@ -1526,6 +2150,7 @@ export const AgentControls = memo(function AgentControls({
           expectedSeat: pending.expectedSeat,
           canSwitchProvider: handoff.canSwitchProvider,
           supportsBlankFeature: blankContextGate.supportsFeature,
+          supportsDeferredSwitch,
           readLiveSnapshot: () =>
             readLiveSwitchSnapshot(pending.expectedSeat.serverId, pending.expectedSeat.agentId),
           readLiveTopicMetadata,
@@ -1583,6 +2208,7 @@ export const AgentControls = memo(function AgentControls({
     () =>
       resolveAgentControlsProfileProviders({
         canSwitchProvider: handoff.canSwitchProvider,
+        canBrowseProviders: true,
         agentProvider,
         snapshotEntries,
       }),
@@ -1592,16 +2218,21 @@ export const AgentControls = memo(function AgentControls({
     () => resolveSnapshotModeIds(snapshotSelectedEntry),
     [snapshotSelectedEntry],
   );
+  const lastAppliedProfileNameRef = useRef<string | null>(null);
   const handleSwitchProviderProfile = useCallback(
-    (profile: MaterializedAgentProfile) =>
-      openCrossProviderDisclosure({
+    (profile: MaterializedAgentProfile) => {
+      const profileName = lastAppliedProfileNameRef.current;
+      lastAppliedProfileNameRef.current = null;
+      return openCrossProviderDisclosure({
         kind: "profile",
         targetProvider: profile.provider,
         modelId: profile.modelId || null,
         modeId: profile.modeId || null,
         thinkingOptionId: profile.thinkingOptionId || null,
         providerOptions: profile.options,
-      }),
+        profileName,
+      });
+    },
     [openCrossProviderDisclosure],
   );
   const profileTarget = useMemo<AgentProfileApplyTarget>(
@@ -1610,13 +2241,12 @@ export const AgentControls = memo(function AgentControls({
       agentId,
       availableModeIds: profileModeIds,
       currentProvider: agentProvider,
-      onSwitchProvider: handoff.canSwitchProvider ? handleSwitchProviderProfile : undefined,
+      onSwitchProvider: handleSwitchProviderProfile,
       switchesProviderInPlace: handoff.supportsSeamlessContextSwitch,
     }),
     [
       agentId,
       agentProvider,
-      handoff.canSwitchProvider,
       handoff.supportsSeamlessContextSwitch,
       handleSwitchProviderProfile,
       profileModeIds,
@@ -1627,6 +2257,18 @@ export const AgentControls = memo(function AgentControls({
     availableProviders: profileProviders,
     target: profileTarget,
   });
+  const handleApplyAgentProfile = useCallback(
+    (profileId: string) => {
+      if (selectorRestriction?.blocksAllMutations) {
+        notifyMutationBlocked(selectorRestriction);
+        return;
+      }
+      lastAppliedProfileNameRef.current =
+        agentProfiles?.rows.find((row) => row.id === profileId)?.name ?? null;
+      agentProfiles?.applyProfile(profileId);
+    },
+    [agentProfiles, notifyMutationBlocked, selectorRestriction],
+  );
   const handleEditAgentProfiles = useEditAgentProfilesNavigation(serverId, agentProfiles !== null);
   const profileEditor = useAgentProfileEditor(serverId);
   const profileActions = resolveAgentProfileEditorActions(agentProfiles !== null, profileEditor);
@@ -1755,12 +2397,10 @@ export const AgentControls = memo(function AgentControls({
   );
 
   const handleModelSelectorOpen = useCallback(() => {
-    if (handoff.canSwitchProvider) {
+    if (client && isConnected) {
       refetchSnapshotIfStale();
-      return;
     }
-    refetchSnapshotIfStale(agentProvider);
-  }, [agentProvider, handoff.canSwitchProvider, refetchSnapshotIfStale]);
+  }, [client, isConnected, refetchSnapshotIfStale]);
 
   const handleRetryModelProvider = useCallback(
     (provider: AgentProvider) => {
@@ -1769,21 +2409,56 @@ export const AgentControls = memo(function AgentControls({
     [refreshSnapshot],
   );
 
+  const selectorBanner = useMemo(
+    () =>
+      buildSelectorBannerNode({
+        restriction: selectorRestriction,
+        pendingSwitch: activePendingSwitch,
+        queuedMessagesCount,
+        onOpenHostConnections: handleOpenHostConnections,
+        onOpenHostSettings: handleOpenHostSettings,
+      }),
+    [
+      activePendingSwitch,
+      handleOpenHostConnections,
+      handleOpenHostSettings,
+      queuedMessagesCount,
+      selectorRestriction,
+    ],
+  );
+
+  const derivedView = resolveAgentControlsDerivedViewState({
+    agent,
+    snapshotSelectedEntry,
+    snapshotIsLoading,
+    thinkingOptions,
+    agentProfiles,
+    handleApplyAgentProfile,
+    modelSelection,
+    pendingProviderSwitch,
+  });
+
   if (!agent) {
     return null;
   }
 
-  const isLiveAgentRunning = isAgentTurnRunning(agent.status, agent.turnPhase);
+  const toolbarDisabled = isAgentControlsToolbarDisabled({
+    client,
+    isConnected,
+    canWrite,
+    isArchived,
+  });
 
   return (
     <ComposerModelProvider value={composer}>
       {commandCenterRegistration}
       <ProviderSwitchDisclosureModal
-        plan={pendingProviderSwitch?.plan ?? null}
-        isRunning={isLiveAgentRunning}
+        plan={derivedView.disclosurePlan}
+        isRunning={derivedView.isLiveAgentRunning}
         pending={isConfirmingProviderSwitch}
         onCancel={handleCancelProviderSwitch}
         onConfirm={handleConfirmProviderSwitch}
+        onOpenHostSettings={handleOpenHostSettings}
       />
       {showToolbar ? (
         <>
@@ -1792,26 +2467,30 @@ export const AgentControls = memo(function AgentControls({
             provider={agent.provider}
             modelSelectorProviders={agentModelSelectorProviders}
             modelOptions={modelOptions}
-            selectedModelId={modelSelection.activeModelId ?? undefined}
+            selectedModelId={derivedView.selectedModelId}
             onSelectModel={handleSelectModel}
-            onSelectProviderAndModel={
-              handoff.canSwitchProvider ? handleSelectProviderAndModel : undefined
-            }
+            onSelectProviderAndModel={handleSelectProviderAndModel}
             agentProfiles={agentProfiles}
-            onApplyAgentProfile={agentProfiles?.applyProfile}
+            onApplyAgentProfile={derivedView.applyProfileHandler}
             onEditAgentProfiles={handleEditAgentProfiles}
             onCreateAgentProfile={profileActions.create}
             onEditAgentProfile={profileActions.edit}
-            thinkingOptions={thinkingOptions.length > 0 ? thinkingOptions : undefined}
-            selectedThinkingOptionId={modelSelection.selectedThinkingId ?? undefined}
+            thinkingOptions={derivedView.effectiveThinkingOptions}
+            selectedThinkingOptionId={derivedView.selectedThinkingOptionId}
             onSelectThinkingOption={handleSelectThinkingOption}
             optionControls={agentOptionControls}
-            isModelLoading={snapshotIsLoading || selectedProviderIsLoading}
+            isModelLoading={derivedView.isModelSelectorLoading}
             onModelSelectorOpen={handleModelSelectorOpen}
             onRetryModelProvider={handleRetryModelProvider}
             isRetryingModelProvider={snapshotIsRefreshing}
+            onManageProviders={handleManageProviders}
+            hasUninstalledProviders={hasUninstalledProviders}
+            pendingProviderSwitch={activePendingSwitch}
+            modelSelectorBanner={selectorBanner}
+            canBrowseProviders
             onDropdownClose={onDropdownClose}
-            disabled={!client}
+            disabled={toolbarDisabled}
+            modelSelectorDisabled={false}
             modeControl={modeControl}
             modelSelectorServerId={serverId}
             isCompactLayout={isCompactLayout}
@@ -2076,6 +2755,9 @@ const styles = StyleSheet.create((theme) => ({
   },
   combinedSheetControls: {
     gap: theme.spacing[1],
+  },
+  selectorBannerStack: {
+    gap: theme.spacing[2],
   },
   glyph: { color: theme.colors.foreground },
   mutedGlyph: { color: theme.colors.foregroundMuted },

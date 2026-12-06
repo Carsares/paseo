@@ -60,6 +60,9 @@ import {
   groupProfilesByProviderModel,
   resolveInitialModelBrowserView,
   resolveModelBrowserAllView,
+  resolveProviderRowStatusKind,
+  shouldShowCliSwitcher,
+  type ModelBrowserPendingSwitch,
   type ModelBrowserView,
 } from "@/components/model-browser-view";
 
@@ -225,6 +228,10 @@ interface ModelBrowserProps {
   onEditProfile?: (profileId: string) => void;
   onRetryProvider?: (provider: AgentProvider) => void;
   isRetryingProvider?: boolean;
+  onManageProviders?: () => void;
+  hasUninstalledProviders?: boolean;
+  pendingSwitch?: ModelBrowserPendingSwitch | null;
+  banner?: React.ReactNode;
   scrolling?: "sheet" | "independent";
   /** Empty focused search shows all model rows instead of the browse root. */
   searchAllOnFocus?: boolean;
@@ -985,13 +992,32 @@ function AgentProfilesPickerContent({
   );
 }
 
+function resolveProviderStatusBadgeKey(
+  statusKind: ReturnType<typeof resolveProviderRowStatusKind>,
+):
+  | "topicWorkbench.modelSwitch.pendingTargetCliBadge"
+  | "topicWorkbench.modelSwitch.currentCliBadge"
+  | null {
+  if (statusKind === "pending-target") {
+    return "topicWorkbench.modelSwitch.pendingTargetCliBadge";
+  }
+  if (statusKind === "current") {
+    return "topicWorkbench.modelSwitch.currentCliBadge";
+  }
+  return null;
+}
+
 function GroupProviderButton({
   provider,
   serverId,
+  selectedProvider,
+  pendingSwitch,
   onDrillDown,
 }: {
   provider: ProviderSelectorProvider;
   serverId: string | null;
+  selectedProvider: string;
+  pendingSwitch?: ModelBrowserPendingSwitch | null;
   onDrillDown: (providerId: string, providerLabel: string) => void;
 }) {
   const { t } = useTranslation();
@@ -999,6 +1025,13 @@ function GroupProviderButton({
   const handlePress = useCallback(() => {
     onDrillDown(provider.id, provider.label);
   }, [onDrillDown, provider.id, provider.label]);
+  const statusKind = resolveProviderRowStatusKind({
+    providerId: provider.id,
+    selectedProvider,
+    pendingSwitch,
+  });
+  const statusBadgeKey = resolveProviderStatusBadgeKey(statusKind);
+  const description = statusBadgeKey ? t(statusBadgeKey) : undefined;
 
   const stateNode = useMemo(() => {
     if (selection.kind === "models") {
@@ -1045,6 +1078,7 @@ function GroupProviderButton({
   return (
     <ModelBrowserRow
       label={provider.label}
+      description={description}
       leadingSlot={leadingSlot}
       trailingSlot={trailingSlot}
       tone="drillDown"
@@ -1058,10 +1092,14 @@ function GroupProviderButton({
 function GroupedProviderRows({
   providers,
   serverId,
+  selectedProvider,
+  pendingSwitch,
   onDrillDown,
 }: {
   providers: ProviderSelectorProvider[];
   serverId: string | null;
+  selectedProvider: string;
+  pendingSwitch?: ModelBrowserPendingSwitch | null;
   onDrillDown: (providerId: string, providerLabel: string) => void;
 }) {
   const orderedProviders = useMemo(() => orderProviderSelectorRows(providers), [providers]);
@@ -1070,9 +1108,132 @@ function GroupedProviderRows({
       {orderedProviders.map((provider, index) => (
         <View key={provider.id}>
           {index > 0 ? <View style={styles.separator} /> : null}
-          <GroupProviderButton provider={provider} serverId={serverId} onDrillDown={onDrillDown} />
+          <GroupProviderButton
+            provider={provider}
+            serverId={serverId}
+            selectedProvider={selectedProvider}
+            pendingSwitch={pendingSwitch}
+            onDrillDown={onDrillDown}
+          />
         </View>
       ))}
+    </View>
+  );
+}
+
+function CliTabPill({
+  provider,
+  serverId,
+  active,
+  pendingTarget,
+  onSelectProvider,
+}: {
+  provider: ProviderSelectorProvider;
+  serverId: string | null;
+  active: boolean;
+  pendingTarget: boolean;
+  onSelectProvider: (providerId: string, providerLabel: string) => void;
+}) {
+  const handlePress = useCallback(() => {
+    onSelectProvider(provider.id, provider.label);
+  }, [onSelectProvider, provider.id, provider.label]);
+  const pillStyle = useCallback(
+    ({ hovered, pressed }: PressableStateCallbackType & { hovered?: boolean }) => [
+      styles.cliTabPill,
+      active && styles.cliTabPillActive,
+      pendingTarget && !active && styles.cliTabPillPending,
+      Boolean(hovered) && !active && styles.cliTabPillHovered,
+      pressed && styles.cliTabPillPressed,
+    ],
+    [active, pendingTarget],
+  );
+  return (
+    <ModelBrowserPressable
+      onPress={handlePress}
+      style={pillStyle}
+      testID={`model-cli-tab-${provider.id}`}
+    >
+      <ModelProviderGlyph
+        provider={provider.id}
+        serverId={serverId}
+        size={ICON_SIZE.xs}
+        tone={active ? "foreground" : "muted"}
+      />
+      <Text numberOfLines={1} style={active ? styles.cliTabLabelActive : styles.cliTabLabel}>
+        {provider.label}
+      </Text>
+    </ModelBrowserPressable>
+  );
+}
+
+function ProviderCliSwitcherBar({
+  providers,
+  serverId,
+  activeProviderId,
+  pendingSwitch,
+  onSelectProvider,
+}: {
+  providers: ProviderSelectorProvider[];
+  serverId: string | null;
+  activeProviderId: string;
+  pendingSwitch?: ModelBrowserPendingSwitch | null;
+  onSelectProvider: (providerId: string, providerLabel: string) => void;
+}) {
+  const { t } = useTranslation();
+  const orderedProviders = useMemo(() => orderProviderSelectorRows(providers), [providers]);
+  if (!shouldShowCliSwitcher(orderedProviders)) {
+    return null;
+  }
+  return (
+    <View style={styles.cliSwitcherContainer} testID="model-browser-cli-switcher">
+      <Text style={styles.cliSwitcherLabel}>{t("topicWorkbench.modelSwitch.cliSectionLabel")}</Text>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.cliSwitcherTabs}
+        keyboardShouldPersistTaps="handled"
+      >
+        {orderedProviders.map((provider) => (
+          <CliTabPill
+            key={provider.id}
+            provider={provider}
+            serverId={serverId}
+            active={provider.id === activeProviderId}
+            pendingTarget={pendingSwitch?.provider === provider.id}
+            onSelectProvider={onSelectProvider}
+          />
+        ))}
+      </ScrollView>
+    </View>
+  );
+}
+
+function ManageProvidersRow({
+  hasUninstalledProviders,
+  onPress,
+}: {
+  hasUninstalledProviders?: boolean;
+  onPress: () => void;
+}) {
+  const { t } = useTranslation();
+  const leadingSlot = useMemo(
+    () => <Settings size={ICON_SIZE.sm} color={styles.providerIconMuted.color} />,
+    [],
+  );
+  return (
+    <View>
+      <View style={styles.separator} />
+      <ModelBrowserRow
+        label={
+          hasUninstalledProviders
+            ? t("topicWorkbench.modelSwitch.installMoreClis")
+            : t("topicWorkbench.modelSwitch.manageClis")
+        }
+        labelMuted
+        leadingSlot={leadingSlot}
+        onPress={onPress}
+        testID="model-selector-manage-providers"
+      />
     </View>
   );
 }
@@ -1240,28 +1401,59 @@ function ModelRowList({
 
 function ProviderErrorEmptyState({
   providerId,
+  serverId,
   message,
   onRetryProvider,
   isRetryingProvider,
+  onManageProviders,
 }: {
   providerId: string;
+  serverId: string | null;
   message: string;
   onRetryProvider?: (provider: AgentProvider) => void;
   isRetryingProvider: boolean;
+  onManageProviders?: () => void;
 }) {
   const { t } = useTranslation();
+  const overlayParentLayer = useCurrentOverlayLayer();
   const handleRetry = useCallback(() => {
     onRetryProvider?.(providerId);
   }, [onRetryProvider, providerId]);
+  const handleConfigureProvider = useCallback(() => {
+    if (serverId) {
+      useProviderSettingsStore
+        .getState()
+        .open({ serverId, provider: providerId, overlayParentLayer });
+      return;
+    }
+    onManageProviders?.();
+  }, [onManageProviders, overlayParentLayer, providerId, serverId]);
+  const canOpenSettings = Boolean(serverId || onManageProviders);
   return (
-    <View style={styles.emptyState}>
+    <View style={styles.emptyState} testID={`model-provider-error-${providerId}`}>
       <ThemedAlertTriangle size={ICON_SIZE.md} uniProps={foregroundMutedMapping} />
       <Text style={styles.emptyStateText}>{message}</Text>
-      {onRetryProvider ? (
-        <Button variant="default" onPress={handleRetry} disabled={isRetryingProvider}>
-          {isRetryingProvider ? t("modelSelector.retrying") : t("modelSelector.retry")}
-        </Button>
-      ) : null}
+      <View style={styles.emptyStateActions}>
+        {onRetryProvider ? (
+          <Button
+            variant="secondary"
+            onPress={handleRetry}
+            disabled={isRetryingProvider}
+            testID={`model-provider-retry-${providerId}`}
+          >
+            {isRetryingProvider ? t("modelSelector.retrying") : t("modelSelector.retry")}
+          </Button>
+        ) : null}
+        {canOpenSettings ? (
+          <Button
+            variant="outline"
+            onPress={handleConfigureProvider}
+            testID="model-selector-action-uninstalled"
+          >
+            {t("topicWorkbench.modelSwitch.openProviderSettingsAction")}
+          </Button>
+        ) : null}
+      </View>
     </View>
   );
 }
@@ -1279,16 +1471,21 @@ function ModelSearchEmptyState() {
 function ProviderModelBrowserContent({
   serverId,
   view,
+  providers,
   provider,
   profiles,
   selectedProvider,
   selectedModel,
   normalizedQuery,
+  pendingSwitch,
+  banner,
   onSelect,
+  onDrillDown,
   onApplyProfile,
   onEditProfiles,
   onCreateProfile,
   onEditProfile,
+  onManageProviders,
   profiledLookup,
   showProfilesSection = true,
   onRetryProvider,
@@ -1297,16 +1494,21 @@ function ProviderModelBrowserContent({
 }: {
   serverId: string | null;
   view: Extract<ModelBrowserView, { kind: "provider" }>;
+  providers: ProviderSelectorProvider[];
   provider: ProviderSelectorProvider | null;
   profiles: AgentProfilePicker | null;
   selectedProvider: string;
   selectedModel: string;
   normalizedQuery: string;
+  pendingSwitch?: ModelBrowserPendingSwitch | null;
+  banner?: React.ReactNode;
   onSelect: (provider: string, modelId: string) => void;
+  onDrillDown: (providerId: string, providerLabel: string) => void;
   onApplyProfile?: (profileId: string) => void;
   onEditProfiles?: () => void;
   onCreateProfile?: (seed: AgentProfileSeed) => void;
   onEditProfile?: (profileId: string) => void;
+  onManageProviders?: () => void;
   profiledLookup: Map<string, AgentProfilePickerRowModel[]>;
   showProfilesSection?: boolean;
   onRetryProvider?: (provider: AgentProvider) => void;
@@ -1322,45 +1524,109 @@ function ProviderModelBrowserContent({
     () => profiles?.rows.filter((row) => row.provider === view.providerId) ?? [],
     [profiles, view.providerId],
   );
-  const profileHeader = useMemo(
-    () =>
-      normalizedQuery.length === 0 && showProfilesSection && profiles ? (
-        <AgentProfilesPickerContent
-          rows={providerProfileRows}
-          onApplyProfile={onApplyProfile}
-          onEditProfiles={onEditProfiles}
-        />
-      ) : undefined,
-    [
-      normalizedQuery,
-      onApplyProfile,
-      onEditProfiles,
-      profiles,
-      providerProfileRows,
-      showProfilesSection,
-    ],
-  );
+  const showCliSwitcher = shouldShowCliSwitcher(providers);
+  const profileHeader = useMemo(() => {
+    const hasProfileBlock = normalizedQuery.length === 0 && showProfilesSection && profiles;
+    const hasModelsHeading = showCliSwitcher || (hasProfileBlock && providerProfileRows.length > 0);
+    if (!banner && !showCliSwitcher && !hasProfileBlock && !hasModelsHeading) {
+      return undefined;
+    }
+    return (
+      <View>
+        {banner ? <View style={styles.bannerSlot}>{banner}</View> : null}
+        {showCliSwitcher ? (
+          <ProviderCliSwitcherBar
+            providers={providers}
+            serverId={serverId}
+            activeProviderId={view.providerId}
+            pendingSwitch={pendingSwitch}
+            onSelectProvider={onDrillDown}
+          />
+        ) : null}
+        {hasProfileBlock ? (
+          <AgentProfilesPickerContent
+            rows={providerProfileRows}
+            onApplyProfile={onApplyProfile}
+            onEditProfiles={onEditProfiles}
+          />
+        ) : null}
+        {hasModelsHeading ? (
+          <View style={styles.sectionHeading}>
+            <Text style={styles.sectionHeadingText}>
+              {t("topicWorkbench.modelSwitch.modelsSectionLabel")}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+    );
+  }, [
+    banner,
+    normalizedQuery,
+    onApplyProfile,
+    onDrillDown,
+    onEditProfiles,
+    pendingSwitch,
+    profiles,
+    providerProfileRows,
+    providers,
+    serverId,
+    showCliSwitcher,
+    showProfilesSection,
+    t,
+    view.providerId,
+  ]);
 
-  if (!provider) return <ModelSearchEmptyState />;
+  const topChrome =
+    banner || showCliSwitcher ? (
+      <View>
+        {banner ? <View style={styles.bannerSlot}>{banner}</View> : null}
+        {showCliSwitcher ? (
+          <ProviderCliSwitcherBar
+            providers={providers}
+            serverId={serverId}
+            activeProviderId={view.providerId}
+            pendingSwitch={pendingSwitch}
+            onSelectProvider={onDrillDown}
+          />
+        ) : null}
+      </View>
+    ) : null;
+
+  if (!provider) {
+    return (
+      <View>
+        {topChrome}
+        <ModelSearchEmptyState />
+      </View>
+    );
+  }
   const selection = provider.modelSelection;
   if (selection.kind === "loading") {
     return (
-      <View style={styles.emptyState}>
-        <View style={styles.rowSpinner}>
-          <ThemedLoadingSpinner size={ICON_SIZE.sm} uniProps={foregroundMutedMapping} />
+      <View>
+        {topChrome}
+        <View style={styles.emptyState}>
+          <View style={styles.rowSpinner}>
+            <ThemedLoadingSpinner size={ICON_SIZE.sm} uniProps={foregroundMutedMapping} />
+          </View>
+          <Text style={styles.emptyStateText}>{t("modelSelector.loadingShort")}</Text>
         </View>
-        <Text style={styles.emptyStateText}>{t("modelSelector.loadingShort")}</Text>
       </View>
     );
   }
   if (selection.kind === "error") {
     return (
-      <ProviderErrorEmptyState
-        providerId={view.providerId}
-        message={selection.message}
-        onRetryProvider={onRetryProvider}
-        isRetryingProvider={isRetryingProvider}
-      />
+      <View>
+        {topChrome}
+        <ProviderErrorEmptyState
+          providerId={view.providerId}
+          serverId={serverId}
+          message={selection.message}
+          onRetryProvider={onRetryProvider}
+          isRetryingProvider={isRetryingProvider}
+          onManageProviders={onManageProviders}
+        />
+      </View>
     );
   }
   if (visibleRows.length === 0) {
@@ -1383,6 +1649,77 @@ function ProviderModelBrowserContent({
   );
 }
 
+function ModelBrowserRootBrowse({
+  banner,
+  showProfilesSection,
+  profiles,
+  onApplyProfile,
+  onEditProfiles,
+  rootBrowseContent,
+  providers,
+  serverId,
+  selectedProvider,
+  pendingSwitch,
+  onDrillDown,
+  onManageProviders,
+  hasUninstalledProviders,
+  hasResults,
+}: {
+  banner?: React.ReactNode;
+  showProfilesSection: boolean;
+  profiles: AgentProfilePicker | null;
+  onApplyProfile?: (profileId: string) => void;
+  onEditProfiles?: () => void;
+  rootBrowseContent?: React.ReactNode;
+  providers: ProviderSelectorProvider[];
+  serverId: string | null;
+  selectedProvider: string;
+  pendingSwitch?: ModelBrowserPendingSwitch | null;
+  onDrillDown: (providerId: string, providerLabel: string) => void;
+  onManageProviders?: () => void;
+  hasUninstalledProviders: boolean;
+  hasResults: boolean;
+}) {
+  const { t } = useTranslation();
+  const showProvidersHeading = (showProfilesSection && profiles !== null) || providers.length > 1;
+  return (
+    <View>
+      {banner ? <View style={styles.bannerSlot}>{banner}</View> : null}
+      {showProfilesSection && profiles ? (
+        <AgentProfilesPickerContent
+          rows={profiles.rows}
+          onApplyProfile={onApplyProfile}
+          onEditProfiles={onEditProfiles}
+        />
+      ) : null}
+      {rootBrowseContent ??
+        (providers.length > 0 ? (
+          <View>
+            {showProvidersHeading ? (
+              <View style={styles.sectionHeading}>
+                <Text style={styles.sectionHeadingText}>{t("modelSelector.providers")}</Text>
+              </View>
+            ) : null}
+            <GroupedProviderRows
+              providers={providers}
+              serverId={serverId}
+              selectedProvider={selectedProvider}
+              pendingSwitch={pendingSwitch}
+              onDrillDown={onDrillDown}
+            />
+            {onManageProviders ? (
+              <ManageProvidersRow
+                hasUninstalledProviders={hasUninstalledProviders}
+                onPress={onManageProviders}
+              />
+            ) : null}
+          </View>
+        ) : null)}
+      {!hasResults ? <ModelSearchEmptyState /> : null}
+    </View>
+  );
+}
+
 function ModelBrowserContent({
   serverId,
   view,
@@ -1400,6 +1737,10 @@ function ModelBrowserContent({
   onDrillDown,
   onRetryProvider,
   isRetryingProvider = false,
+  onManageProviders,
+  hasUninstalledProviders = false,
+  pendingSwitch,
+  banner,
   scrolling,
   searchAllOnFocus,
   rootBrowseContent,
@@ -1428,22 +1769,31 @@ function ModelBrowserContent({
     [isSearchFocused, normalizedQuery, providers, searchAllOnFocus],
   );
   const hasResults = profiles !== null || providers.length > 0 || rootBrowseContent != null;
+  const searchBannerHeader = useMemo(
+    () => (banner ? <View style={styles.bannerSlot}>{banner}</View> : undefined),
+    [banner],
+  );
 
   if (view.kind === "provider") {
     return (
       <ProviderModelBrowserContent
         serverId={serverId}
         view={view}
+        providers={providers}
         provider={selectedViewProvider}
         profiles={profiles}
         selectedProvider={selectedProvider}
         selectedModel={selectedModel}
         normalizedQuery={normalizedQuery}
+        pendingSwitch={pendingSwitch}
+        banner={banner}
         onSelect={onSelect}
+        onDrillDown={onDrillDown}
         onApplyProfile={onApplyProfile}
         onEditProfiles={onEditProfiles}
         onCreateProfile={onCreateProfile}
         onEditProfile={onEditProfile}
+        onManageProviders={onManageProviders}
         profiledLookup={profiledLookup}
         showProfilesSection={showProfilesSection}
         onRetryProvider={onRetryProvider}
@@ -1472,6 +1822,7 @@ function ModelBrowserContent({
         selectedProvider={selectedProvider}
         selectedModel={selectedModel}
         onSelect={onSelect}
+        header={searchBannerHeader}
         showProviderLabel
         scrolling={scrolling}
         profiledLookup={profiledLookup}
@@ -1483,31 +1834,22 @@ function ModelBrowserContent({
   }
 
   const allProvidersContent = (
-    <View>
-      {showProfilesSection && profiles ? (
-        <AgentProfilesPickerContent
-          rows={profiles.rows}
-          onApplyProfile={onApplyProfile}
-          onEditProfiles={onEditProfiles}
-        />
-      ) : null}
-      {rootBrowseContent ??
-        (providers.length > 0 ? (
-          <View>
-            {showProfilesSection && profiles ? (
-              <View style={styles.sectionHeading}>
-                <Text style={styles.sectionHeadingText}>{t("modelSelector.providers")}</Text>
-              </View>
-            ) : null}
-            <GroupedProviderRows
-              providers={providers}
-              serverId={serverId}
-              onDrillDown={onDrillDown}
-            />
-          </View>
-        ) : null)}
-      {!hasResults ? <ModelSearchEmptyState /> : null}
-    </View>
+    <ModelBrowserRootBrowse
+      banner={banner}
+      showProfilesSection={showProfilesSection}
+      profiles={profiles}
+      onApplyProfile={onApplyProfile}
+      onEditProfiles={onEditProfiles}
+      rootBrowseContent={rootBrowseContent}
+      providers={providers}
+      serverId={serverId}
+      selectedProvider={selectedProvider}
+      pendingSwitch={pendingSwitch}
+      onDrillDown={onDrillDown}
+      onManageProviders={onManageProviders}
+      hasUninstalledProviders={hasUninstalledProviders}
+      hasResults={hasResults}
+    />
   );
 
   return scrolling === "independent" ? (
@@ -1538,6 +1880,10 @@ export function ModelBrowser({
   onEditProfile,
   onRetryProvider,
   isRetryingProvider = false,
+  onManageProviders,
+  hasUninstalledProviders = false,
+  pendingSwitch,
+  banner,
   scrolling = "sheet",
   searchAllOnFocus = false,
   rootBrowseContent,
@@ -1561,6 +1907,10 @@ export function ModelBrowser({
       onDrillDown={state.drillDown}
       onRetryProvider={onRetryProvider}
       isRetryingProvider={isRetryingProvider}
+      onManageProviders={onManageProviders}
+      hasUninstalledProviders={hasUninstalledProviders}
+      pendingSwitch={pendingSwitch}
+      banner={banner}
       scrolling={scrolling}
       searchAllOnFocus={searchAllOnFocus}
       rootBrowseContent={rootBrowseContent}
@@ -1716,9 +2066,72 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     gap: theme.spacing[2],
   },
+  emptyStateActions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "center",
+    gap: theme.spacing[2],
+  },
   emptyStateText: {
     fontSize: theme.fontSize.base,
     color: theme.colors.foregroundMuted,
+  },
+  bannerSlot: {
+    paddingHorizontal: isWeb ? theme.spacing[3] : theme.spacing[6],
+    paddingTop: theme.spacing[2],
+    paddingBottom: theme.spacing[1],
+  },
+  cliSwitcherContainer: {
+    paddingHorizontal: isWeb ? theme.spacing[3] : theme.spacing[6],
+    paddingTop: theme.spacing[2],
+    paddingBottom: theme.spacing[2],
+    gap: theme.spacing[1],
+    borderBottomWidth: 1,
+    borderBottomColor: theme.colors.border,
+  },
+  cliSwitcherLabel: {
+    fontSize: theme.fontSize.sm,
+    fontWeight: theme.fontWeight.normal,
+    color: theme.colors.foregroundMuted,
+  },
+  cliSwitcherTabs: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[1.5],
+  },
+  cliTabPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[1],
+    paddingHorizontal: theme.spacing[2],
+    paddingVertical: theme.spacing[1],
+    borderRadius: theme.borderRadius.full,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    backgroundColor: "transparent",
+  },
+  cliTabPillActive: {
+    backgroundColor: theme.colors.surface3,
+    borderColor: theme.colors.borderAccent,
+  },
+  cliTabPillPending: {
+    borderColor: theme.colors.statusWarning,
+  },
+  cliTabPillHovered: {
+    backgroundColor: theme.colors.surface2,
+  },
+  cliTabPillPressed: {
+    backgroundColor: theme.colors.surface2,
+  },
+  cliTabLabel: {
+    fontSize: theme.fontSize.sm,
+    fontWeight: theme.fontWeight.normal,
+    color: theme.colors.foregroundMuted,
+  },
+  cliTabLabelActive: {
+    fontSize: theme.fontSize.sm,
+    fontWeight: theme.fontWeight.normal,
+    color: theme.colors.foreground,
   },
   tooltipText: {
     fontSize: theme.fontSize.sm,

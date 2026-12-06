@@ -4,7 +4,7 @@ import type { AgentStorage, StoredAgentRecord } from "../agent-storage.js";
 
 type RecoveryCandidate = Pick<
   StoredAgentRecord,
-  "id" | "internal" | "owner" | "workspaceId" | "archivedAt"
+  "id" | "internal" | "owner" | "workspaceId" | "archivedAt" | "labels"
 >;
 
 interface Dependencies {
@@ -33,7 +33,11 @@ export function createRestartRecovery(deps: Dependencies) {
   const automatic = { path: deps.automaticMarkerPath, agentIds: new Set<string>() };
   let markerWrites = Promise.resolve();
   const eligible = async (record: RecoveryCandidate) =>
-    !record.archivedAt && !record.internal && !record.owner && (await deps.eligible(record));
+    !record.archivedAt &&
+    !record.internal &&
+    !record.owner &&
+    !record.labels?.["paseo.schedule-generation"] &&
+    (await deps.eligible(record));
 
   function needsAutomaticRecovery(
     record: StoredAgentRecord,

@@ -22,6 +22,16 @@ import { useSessionStore, type Agent } from "@/stores/session-store";
 import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
 import { isAgentArchiving, setAgentArchiving } from "@/hooks/use-archive-agent";
 import { queueComposerMessage } from "@/composer/actions";
+import {
+  clearPendingProviderSwitchForAgent,
+  clearPendingProviderSwitchesForServer,
+  consumeDeferredProviderSwitchFailure,
+  getDeferredProviderSwitchFailure,
+  getPendingProviderSwitch,
+  isProviderSwitchQueuePaused,
+  setPendingProviderSwitch,
+  setProviderSwitchInFlight,
+} from "@/composer/handoff-input-lock";
 import { createQuoteAttachment } from "@/attachments/quote";
 import { buildCanonicalSubagentReportId } from "@/agent-stream/subagent-reports/model";
 import {
@@ -6999,5 +7009,493 @@ describe("HostRuntimeStore initial connection hint bootstrap", () => {
 
     expect(seenProbes).not.toContainEqual(expect.objectContaining({ endpoint: "metro-host:8081" }));
     expect(store.getHosts()).toHaveLength(0);
+  });
+
+  it("pauses queued message auto-drain while a provider switch is pending or settling, then resumes on subsequent turns", async () => {
+    const fakeClient = new FakeDaemonClient();
+    const host = makeHost({ serverId: "srv_switch_queue" });
+    const store = new HostRuntimeStore({
+      deps: {
+        createClient: () => fakeClient as unknown as DaemonClient,
+        connectToDaemon: async () => ({
+          client: fakeClient as unknown as DaemonClient,
+          serverId: host.serverId,
+          hostname: host.label,
+        }),
+        getClientId: async () => "cid_switch_queue",
+      },
+      storage: createMemoryHostRuntimeStorage(),
+    });
+
+    try {
+      store.syncHosts([host]);
+      await waitForHostOnline(store, host.serverId);
+
+      const runningEntry = makeFetchAgentsEntry({
+        id: "agent-switch-1",
+        cwd: "/workspace/switch",
+        updatedAt: "2026-12-06T00:00:00.000Z",
+      });
+      runningEntry.agent.provider = "codex";
+      runningEntry.agent.status = "running";
+      runningEntry.agent.activeTurn = {
+        turnId: "turn-1",
+        startedAt: "2026-12-06T00:00:00.000Z",
+      };
+      fakeClient.fetchAgentsResponses.push(makeFetchAgentsPayload({ entries: [runningEntry] }));
+      await store.refreshAgentDirectory({
+        serverId: host.serverId,
+        subscribe: {},
+        page: { limit: 50 },
+      });
+      await fakeClient.waitForAgentUpdates();
+
+      queueComposerMessage({
+        agentId: "agent-switch-1",
+        text: "Follow-up meant for review",
+        attachments: [],
+        queue: {
+          read: (id) =>
+            useSessionStore.getState().sessions[host.serverId]?.queuedMessages.get(id) ?? [],
+          write: (update) => useSessionStore.getState().setQueuedMessages(host.serverId, update),
+        },
+      });
+
+      // 1. In-flight switch pauses direct drain.
+      setProviderSwitchInFlight(host.serverId, "agent-switch-1", true);
+      store.drainQueuedAgentMessage(host.serverId, "agent-switch-1");
+      expect(fakeClient.sentAgentMessages).toHaveLength(0);
+      setProviderSwitchInFlight(host.serverId, "agent-switch-1", false);
+
+      // 2. Pending deferred switch pauses auto-drain when the old provider turn ends.
+      setPendingProviderSwitch(host.serverId, "agent-switch-1", {
+        provider: "claude",
+        model: "sonnet",
+        sourceProvider: "codex",
+      });
+      fakeClient.agentUpdate({
+        kind: "upsert",
+        agent: {
+          ...runningEntry.agent,
+          provider: "codex",
+          status: "idle",
+          activeTurn: null,
+          updatedAt: "2026-12-06T00:00:01.000Z",
+          pendingProviderSwitch: { provider: "claude", model: "sonnet" },
+        },
+        project: runningEntry.project,
+      });
+      await Promise.resolve();
+      expect(fakeClient.sentAgentMessages).toHaveLength(0);
+      expect(
+        useSessionStore.getState().sessions[host.serverId]?.queuedMessages.get("agent-switch-1"),
+      ).toHaveLength(1);
+
+      // 3. Even if a running turn transitions straight to idle on the new provider in one update,
+      // auto-drain is suppressed once so queued messages are not auto-sent across a CLI switch.
+      fakeClient.agentUpdate({
+        kind: "upsert",
+        agent: {
+          ...runningEntry.agent,
+          provider: "codex",
+          status: "running",
+          activeTurn: { turnId: "turn-2", startedAt: "2026-12-06T00:00:02.000Z" },
+          updatedAt: "2026-12-06T00:00:02.000Z",
+          pendingProviderSwitch: { provider: "claude", model: "sonnet" },
+        },
+        project: runningEntry.project,
+      });
+      const switchedAgentSnapshot = {
+        ...runningEntry.agent,
+        provider: "claude",
+        model: "sonnet",
+        status: "idle" as const,
+        activeTurn: null,
+        updatedAt: "2026-12-06T00:00:03.000Z",
+      };
+      fakeClient.agentUpdate({
+        kind: "upsert",
+        agent: switchedAgentSnapshot,
+        project: runningEntry.project,
+      });
+      await Promise.resolve();
+      expect(fakeClient.sentAgentMessages).toHaveLength(0);
+      expect(
+        useSessionStore.getState().sessions[host.serverId]?.queuedMessages.get("agent-switch-1"),
+      ).toHaveLength(1);
+
+      // 4. Subsequent normal turns on the new provider resume normal auto-drain.
+      fakeClient.agentUpdate({
+        kind: "upsert",
+        agent: {
+          ...switchedAgentSnapshot,
+          status: "running",
+          activeTurn: { turnId: "turn-3", startedAt: "2026-12-06T00:00:04.000Z" },
+          updatedAt: "2026-12-06T00:00:04.000Z",
+        },
+        project: runningEntry.project,
+      });
+      fakeClient.agentUpdate({
+        kind: "upsert",
+        agent: {
+          ...switchedAgentSnapshot,
+          status: "idle",
+          activeTurn: null,
+          updatedAt: "2026-12-06T00:00:05.000Z",
+        },
+        project: runningEntry.project,
+      });
+      await fakeClient.waitForSentMessages(1);
+      expect(fakeClient.sentAgentMessages).toHaveLength(1);
+    } finally {
+      clearPendingProviderSwitchForAgent(host.serverId, "agent-switch-1");
+      store.syncHosts([]);
+    }
+  });
+
+  it("clears pending switch, surfaces failure feedback, and keeps queued messages paused when a deferred switch fails and retains the original CLI", async () => {
+    const fakeClient = new FakeDaemonClient();
+    const host = makeHost({ serverId: "srv_switch_fail" });
+    const store = new HostRuntimeStore({
+      deps: {
+        createClient: () => fakeClient as unknown as DaemonClient,
+        connectToDaemon: async () => ({
+          client: fakeClient as unknown as DaemonClient,
+          serverId: host.serverId,
+          hostname: host.label,
+        }),
+        getClientId: async () => "cid_switch_fail",
+      },
+      storage: createMemoryHostRuntimeStorage(),
+    });
+    try {
+      store.syncHosts([host]);
+      await waitForHostOnline(store, host.serverId);
+
+      const runningEntry = makeFetchAgentsEntry({
+        id: "agent-switch-fail-1",
+        cwd: "/workspace/switch-fail",
+        updatedAt: "2026-12-06T00:00:00.000Z",
+      });
+      runningEntry.agent.provider = "codex";
+      runningEntry.agent.model = "gpt-5.4";
+      runningEntry.agent.status = "running";
+      runningEntry.agent.activeTurn = {
+        turnId: "turn-1",
+        startedAt: "2026-12-06T00:00:00.000Z",
+      };
+      fakeClient.fetchAgentsResponses.push(makeFetchAgentsPayload({ entries: [runningEntry] }));
+      await store.refreshAgentDirectory({
+        serverId: host.serverId,
+        subscribe: {},
+        page: { limit: 50 },
+      });
+      await fakeClient.waitForAgentUpdates();
+
+      queueComposerMessage({
+        agentId: "agent-switch-fail-1",
+        text: "Follow-up intended for Claude Code",
+        attachments: [],
+        queue: {
+          read: (id) =>
+            useSessionStore.getState().sessions[host.serverId]?.queuedMessages.get(id) ?? [],
+          write: (update) => useSessionStore.getState().setQueuedMessages(host.serverId, update),
+        },
+      });
+
+      setPendingProviderSwitch(host.serverId, "agent-switch-fail-1", {
+        provider: "claude",
+        model: "sonnet",
+        sourceProvider: "codex",
+      });
+
+      // Server fails deferred switch: retains original CLI ("codex"), sets lastError, clears pendingProviderSwitch.
+      const failedSettlementSnapshot = {
+        ...runningEntry.agent,
+        provider: "codex",
+        model: "gpt-5.4",
+        status: "idle" as const,
+        activeTurn: null,
+        lastError: "Provider switch failed: target CLI unavailable",
+        updatedAt: "2026-12-06T00:00:02.000Z",
+      };
+      fakeClient.agentUpdate({
+        kind: "upsert",
+        agent: failedSettlementSnapshot,
+        project: runningEntry.project,
+      });
+      await Promise.resolve();
+
+      expect(getPendingProviderSwitch(host.serverId, "agent-switch-fail-1")).toBeNull();
+      expect(consumeDeferredProviderSwitchFailure(host.serverId, "agent-switch-fail-1")).toEqual({
+        targetProvider: "claude",
+        targetModel: "sonnet",
+        retainedProvider: "codex",
+        retainedModel: "gpt-5.4",
+        error: "Provider switch failed: target CLI unavailable",
+      });
+      // Queued message must NOT auto-drain onto the retained original CLI on the failed turn boundary.
+      expect(fakeClient.sentAgentMessages).toHaveLength(0);
+      expect(
+        useSessionStore
+          .getState()
+          .sessions[host.serverId]?.queuedMessages.get("agent-switch-fail-1"),
+      ).toHaveLength(1);
+    } finally {
+      clearPendingProviderSwitchForAgent(host.serverId, "agent-switch-fail-1");
+      store.syncHosts([]);
+    }
+  });
+
+  it("blocks auto-drain when Client A queues on Codex, disconnects, Client B switches CLI, and Client A reconnects with already-switched snapshot without ever seeing pendingProviderSwitch", async () => {
+    const clientA = new FakeDaemonClient();
+    const host = makeHost({ serverId: "srv_two_client_reconnect" });
+    const store = new HostRuntimeStore({
+      deps: {
+        createClient: () => clientA as unknown as DaemonClient,
+        connectToDaemon: async () => ({
+          client: clientA as unknown as DaemonClient,
+          serverId: host.serverId,
+          hostname: host.label,
+        }),
+        getClientId: async () => "cid_client_a",
+      },
+      storage: createMemoryHostRuntimeStorage(),
+    });
+    const queue = {
+      read: (id: string) =>
+        useSessionStore.getState().sessions[host.serverId]?.queuedMessages.get(id) ?? [],
+      write: (
+        update: Parameters<ReturnType<typeof useSessionStore.getState>["setQueuedMessages"]>[1],
+      ) => useSessionStore.getState().setQueuedMessages(host.serverId, update),
+    };
+
+    try {
+      store.syncHosts([host]);
+      await waitForHostOnline(store, host.serverId);
+
+      // 1. Client A observes two running Codex sessions and queues a message on each before disconnecting.
+      const switchedByB = makeFetchAgentsEntry({
+        id: "agent-two-client-switched",
+        cwd: "/workspace/two-client",
+        updatedAt: "2026-12-06T00:00:00.000Z",
+      });
+      switchedByB.agent.provider = "codex";
+      switchedByB.agent.model = "gpt-5.4";
+      switchedByB.agent.status = "running";
+      switchedByB.agent.activeTurn = { turnId: "turn-a1", startedAt: "2026-12-06T00:00:00.000Z" };
+
+      const unchanged = makeFetchAgentsEntry({
+        id: "agent-two-client-unchanged",
+        cwd: "/workspace/two-client",
+        updatedAt: "2026-12-06T00:00:00.000Z",
+      });
+      unchanged.agent.provider = "codex";
+      unchanged.agent.model = "gpt-5.4";
+      unchanged.agent.status = "running";
+      unchanged.agent.activeTurn = { turnId: "turn-a2", startedAt: "2026-12-06T00:00:00.000Z" };
+
+      clientA.fetchAgentsResponses.push(
+        makeFetchAgentsPayload({ entries: [switchedByB, unchanged] }),
+      );
+      await store.refreshAgentDirectory({
+        serverId: host.serverId,
+        subscribe: {},
+        page: { limit: 50 },
+      });
+      await clientA.waitForAgentUpdates();
+
+      queueComposerMessage({
+        agentId: "agent-two-client-switched",
+        text: "Codex-only queued message",
+        attachments: [],
+        queue,
+      });
+      queueComposerMessage({
+        agentId: "agent-two-client-unchanged",
+        text: "Normal Codex follow-up",
+        attachments: [],
+        queue,
+      });
+      // Client A never receives any pendingProviderSwitch before disconnecting.
+      expect(getPendingProviderSwitch(host.serverId, "agent-two-client-switched")).toBeNull();
+
+      // 2. While Client A is disconnected, Client B switches agent-two-client-switched to Claude (now idle),
+      // while agent-two-client-unchanged simply finishes its Codex turn normally.
+      const switchedAfterReconnect = makeFetchAgentsEntry({
+        id: "agent-two-client-switched",
+        cwd: "/workspace/two-client",
+        updatedAt: "2026-12-06T00:01:00.000Z",
+      });
+      switchedAfterReconnect.agent.provider = "claude";
+      switchedAfterReconnect.agent.model = "claude-sonnet-4-5";
+      switchedAfterReconnect.agent.status = "idle";
+      switchedAfterReconnect.agent.activeTurn = null;
+
+      const unchangedAfterReconnect = makeFetchAgentsEntry({
+        id: "agent-two-client-unchanged",
+        cwd: "/workspace/two-client",
+        updatedAt: "2026-12-06T00:01:00.000Z",
+      });
+      unchangedAfterReconnect.agent.provider = "codex";
+      unchangedAfterReconnect.agent.model = "gpt-5.4";
+      unchangedAfterReconnect.agent.status = "idle";
+      unchangedAfterReconnect.agent.activeTurn = null;
+
+      clientA.fetchAgentsResponses.push(
+        makeFetchAgentsPayload({ entries: [switchedAfterReconnect, unchangedAfterReconnect] }),
+      );
+      await store.refreshAgentDirectory({
+        serverId: host.serverId,
+        subscribe: {},
+        page: { limit: 50 },
+      });
+
+      // Only the unchanged Codex session auto-drains; the switched session's old Codex queue stays held.
+      await clientA.waitForSentMessages(1);
+      expect(clientA.sentAgentMessages.map(([agentId]) => agentId)).toEqual([
+        "agent-two-client-unchanged",
+      ]);
+      expect(isProviderSwitchQueuePaused(host.serverId, "agent-two-client-switched")).toBe(true);
+      expect(queue.read("agent-two-client-switched")).toHaveLength(1);
+
+      // Even a secondary idle drain trigger (such as timeline catch-up) stays suppressed until a new turn starts.
+      store.drainQueuedAgentMessage(host.serverId, "agent-two-client-switched");
+      await Promise.resolve();
+      expect(clientA.sentAgentMessages).toHaveLength(1);
+      expect(
+        getDeferredProviderSwitchFailure(host.serverId, "agent-two-client-switched"),
+      ).toBeNull();
+
+      // 3. Once a genuinely new turn starts and finishes on Claude, auto-drain resumes normally.
+      clientA.agentUpdate({
+        kind: "upsert",
+        agent: {
+          ...switchedAfterReconnect.agent,
+          status: "running",
+          activeTurn: { turnId: "turn-claude-1", startedAt: "2026-12-06T00:02:00.000Z" },
+          updatedAt: "2026-12-06T00:02:00.000Z",
+        },
+        project: switchedAfterReconnect.project,
+      });
+      clientA.agentUpdate({
+        kind: "upsert",
+        agent: {
+          ...switchedAfterReconnect.agent,
+          status: "idle",
+          activeTurn: null,
+          updatedAt: "2026-12-06T00:02:10.000Z",
+        },
+        project: switchedAfterReconnect.project,
+      });
+      await clientA.waitForSentMessages(2);
+      expect(clientA.sentAgentMessages.map(([agentId]) => agentId)).toEqual([
+        "agent-two-client-unchanged",
+        "agent-two-client-switched",
+      ]);
+    } finally {
+      clearPendingProviderSwitchesForServer(host.serverId);
+      store.syncHosts([]);
+    }
+  });
+
+  it("reconciles failed same-CLI deferred model switch on bulk directory refresh without mounted controls, clearing pending, pausing queue, and recording failure", async () => {
+    const client = new FakeDaemonClient();
+    const host = makeHost({ serverId: "srv_same_cli_reconcile" });
+    const store = new HostRuntimeStore({
+      deps: {
+        createClient: () => client as unknown as DaemonClient,
+        connectToDaemon: async () => ({
+          client: client as unknown as DaemonClient,
+          serverId: host.serverId,
+          hostname: host.label,
+        }),
+        getClientId: async () => "cid_same_cli",
+      },
+      storage: createMemoryHostRuntimeStorage(),
+    });
+    const queue = {
+      read: (id: string) =>
+        useSessionStore.getState().sessions[host.serverId]?.queuedMessages.get(id) ?? [],
+      write: (
+        update: Parameters<ReturnType<typeof useSessionStore.getState>["setQueuedMessages"]>[1],
+      ) => useSessionStore.getState().setQueuedMessages(host.serverId, update),
+    };
+
+    try {
+      store.syncHosts([host]);
+      await waitForHostOnline(store, host.serverId);
+
+      const runningPending = makeFetchAgentsEntry({
+        id: "agent-same-cli-reconcile",
+        cwd: "/workspace/same-cli",
+        updatedAt: "2026-12-06T00:00:00.000Z",
+      });
+      runningPending.agent.provider = "codex";
+      runningPending.agent.model = "gpt-5.4";
+      runningPending.agent.status = "running";
+      runningPending.agent.activeTurn = {
+        turnId: "turn-1",
+        startedAt: "2026-12-06T00:00:00.000Z",
+      };
+      runningPending.agent.pendingProviderSwitch = {
+        provider: "codex",
+        model: "gpt-5.4-mini",
+      };
+
+      client.fetchAgentsResponses.push(makeFetchAgentsPayload({ entries: [runningPending] }));
+      await store.refreshAgentDirectory({
+        serverId: host.serverId,
+        subscribe: {},
+        page: { limit: 50 },
+      });
+      expect(getPendingProviderSwitch(host.serverId, "agent-same-cli-reconcile")).toMatchObject({
+        provider: "codex",
+        model: "gpt-5.4-mini",
+      });
+
+      queueComposerMessage({
+        agentId: "agent-same-cli-reconcile",
+        text: "Prompt intended for gpt-5.4-mini",
+        attachments: [],
+        queue,
+      });
+
+      // Bulk directory reconcile after offline gap: deferred model switch failed, retained gpt-5.4 with lastError.
+      const failedAfterRefresh = makeFetchAgentsEntry({
+        id: "agent-same-cli-reconcile",
+        cwd: "/workspace/same-cli",
+        updatedAt: "2026-12-06T00:01:00.000Z",
+      });
+      failedAfterRefresh.agent.provider = "codex";
+      failedAfterRefresh.agent.model = "gpt-5.4";
+      failedAfterRefresh.agent.status = "idle";
+      failedAfterRefresh.agent.activeTurn = null;
+      failedAfterRefresh.agent.lastError = "Provider switch failed: model gpt-5.4-mini rejected";
+
+      client.fetchAgentsResponses.push(makeFetchAgentsPayload({ entries: [failedAfterRefresh] }));
+      await store.refreshAgentDirectory({
+        serverId: host.serverId,
+        subscribe: {},
+        page: { limit: 50 },
+      });
+      await Promise.resolve();
+
+      expect(getPendingProviderSwitch(host.serverId, "agent-same-cli-reconcile")).toBeNull();
+      expect(client.sentAgentMessages).toHaveLength(0);
+      expect(queue.read("agent-same-cli-reconcile")).toHaveLength(1);
+      expect(
+        consumeDeferredProviderSwitchFailure(host.serverId, "agent-same-cli-reconcile"),
+      ).toEqual({
+        targetProvider: "codex",
+        targetModel: "gpt-5.4-mini",
+        retainedProvider: "codex",
+        retainedModel: "gpt-5.4",
+        error: "Provider switch failed: model gpt-5.4-mini rejected",
+      });
+    } finally {
+      clearPendingProviderSwitchesForServer(host.serverId);
+      store.syncHosts([]);
+    }
   });
 });

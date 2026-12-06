@@ -1098,7 +1098,7 @@ test("provider switch rejects a session with read-only workspace permission", as
 });
 
 test.each(["live", "closed", "archived"] as const)(
-  "provider switch keeps the %s agent and restores pending context after restart",
+  "provider switch keeps the %s agent after any required restore and resumes context after restart",
   async (state) => {
     const cwd = mkdtempSync(join(tmpdir(), "paseo-provider-switch-"));
     const logger = pino({ level: "silent" });
@@ -1147,7 +1147,28 @@ test.each(["live", "closed", "archived"] as const)(
       for (const item of CONTEXT_HANDOFF_ITEMS) await manager.appendTimelineItem(agentId, item);
       const original = manager.fetchTimeline(agentId, { limit: 0 });
       if (state === "closed") await manager.closeAgent(agentId);
-      if (state === "archived") await manager.archiveAgent(agentId);
+      if (state === "archived") {
+        await manager.archiveAgent(agentId);
+        await session.handleMessage({
+          type: "agent.provider.switch.request",
+          provider: "claude",
+          model: "sonnet",
+          agentId,
+          requestId: "switch-while-archived",
+        });
+        expect(findByType(messages, "agent.provider.switch.response")?.payload).toMatchObject({
+          requestId: "switch-while-archived",
+          agentId,
+          accepted: false,
+          agent: null,
+        });
+        expect(await storage.get(agentId)).toMatchObject({
+          provider: "codex",
+          archivedAt: expect.any(String),
+        });
+        await expect(manager.unarchiveSnapshot(agentId)).resolves.toBe(true);
+        messages.length = 0;
+      }
       await session.handleMessage({
         type: "agent.provider.switch.request",
         provider: "claude",

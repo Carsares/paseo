@@ -11,6 +11,7 @@ import {
   precheckModelThinkingCompatibility,
   readLiveTopicMetadataDisclosure,
   resolveCrossProviderOutboundItems,
+  resolveModelSelectorRestriction,
   resolveModelSheetOpening,
   toggleWorkspaceBatchModel,
   type CrossProviderSwitchHandoffSelection,
@@ -1061,5 +1062,240 @@ describe("unified cross-provider profile switch flow", () => {
     expect(topicWorkbench.en.modelSwitch.outboundRolePrompt).toContain(
       "resident specialist roster",
     );
+  });
+
+  it("classifies offline, read-only, and legacy-host restrictions explicitly while allowing deferred running switches on capable hosts", () => {
+    const base = {
+      hasClient: true,
+      isConnected: true,
+      isArchived: false,
+      canWrite: true,
+      isRunning: false,
+      canSwitchProviderInPlace: true,
+      canSwitchProviderLegacy: false,
+      supportsDeferredProviderSwitch: true,
+    };
+    expect(resolveModelSelectorRestriction(base)).toBeNull();
+    expect(resolveModelSelectorRestriction({ ...base, isRunning: true })).toBeNull();
+    expect(resolveModelSelectorRestriction({ ...base, isConnected: false })).toEqual({
+      kind: "offline",
+      blocksAllMutations: true,
+      blocksCrossProviderSwitch: true,
+    });
+    expect(resolveModelSelectorRestriction({ ...base, isArchived: true })).toEqual({
+      kind: "readonly-archived",
+      blocksAllMutations: true,
+      blocksCrossProviderSwitch: true,
+    });
+    expect(resolveModelSelectorRestriction({ ...base, canWrite: false })).toEqual({
+      kind: "readonly-permissions",
+      blocksAllMutations: true,
+      blocksCrossProviderSwitch: true,
+    });
+    expect(
+      resolveModelSelectorRestriction({
+        ...base,
+        canSwitchProviderInPlace: false,
+        canSwitchProviderLegacy: false,
+      }),
+    ).toEqual({
+      kind: "legacy-host-no-switch",
+      blocksAllMutations: false,
+      blocksCrossProviderSwitch: true,
+    });
+    expect(
+      resolveModelSelectorRestriction({
+        ...base,
+        isRunning: true,
+        supportsDeferredProviderSwitch: false,
+      }),
+    ).toEqual({
+      kind: "legacy-host-no-deferred",
+      blocksAllMutations: false,
+      blocksCrossProviderSwitch: true,
+    });
+  });
+
+  it("executes deferred switch with deferUntilIdle only on deferred-capable hosts and requires re-confirmation if session starts running", async () => {
+    const runningSnapshot: LiveAgentSwitchSnapshot = {
+      serverId: expectedSeat.serverId,
+      agentId: expectedSeat.agentId,
+      provider: "codex",
+      workspaceId: "ws-1",
+      isMainControl: true,
+      isRoleSeat: true,
+      status: "running",
+      turnPhase: "open",
+      hasConversationHistory: true,
+      pendingPermissionsCount: 0,
+      currentThinkingOptionId: "medium",
+      livePermissions: ["workspace.write", "hub.execute"],
+    };
+    const buildDeferredPlan = (
+      snapshot: LiveAgentSwitchSnapshot,
+      topicMetadataState: TopicMetadataDisclosureState,
+      supportsDeferredSwitch: boolean,
+    ) =>
+      buildCrossProviderSwitchDisclosurePlan({
+        sourceProvider: snapshot.provider,
+        sourceProviderLabel: "Codex",
+        sourceModelLabel: "GPT-5.4",
+        targetProvider: "claude",
+        targetProviderLabel: "Claude Code",
+        targetModelId: "claude-sonnet",
+        targetModelLabel: "Sonnet",
+        targetModel: modelWithThinking,
+        currentThinkingOptionId: snapshot.currentThinkingOptionId,
+        agentStatus: snapshot.status,
+        turnPhase: snapshot.turnPhase,
+        hasConversationHistory: snapshot.hasConversationHistory,
+        topicMetadataState,
+        hasWorkspaceTaskLedger: true,
+        hasRolePrompt: true,
+        pendingPermissionsCount: 0,
+        queuedMessagesCount: 2,
+        hasUnsentDraft: true,
+        draftAttachmentsCount: 1,
+        supportsAtomicBlankContextSwitch: true,
+        supportsDeferredSwitch,
+      });
+
+    const handoffToProvider = vi.fn(
+      async (_selection: CrossProviderSwitchHandoffSelection) => true,
+    );
+    const executeModelCarrySummary = vi.fn(async () => {});
+
+    // 1. Capable host running: confirms deferred switch with deferUntilIdle: true.
+    const deferredPlan = buildDeferredPlan(
+      runningSnapshot,
+      { status: "present", hideFromModel: false },
+      true,
+    );
+    expect(deferredPlan.switchTiming).toBe("after-current-turn");
+    expect(deferredPlan.queuedMessagesCount).toBe(2);
+    expect(deferredPlan.draftAttachmentsCount).toBe(1);
+
+    const deferredResult = await confirmCrossProviderSwitchFlow({
+      plan: deferredPlan,
+      target: { kind: "model", targetProvider: "claude", modelId: "claude-sonnet" },
+      contextMode: "carry-summary",
+      expectedSeat,
+      canSwitchProvider: true,
+      supportsBlankFeature: true,
+      supportsDeferredSwitch: true,
+      readLiveSnapshot: () => runningSnapshot,
+      readLiveTopicMetadata: async () => ({ status: "present", hideFromModel: false }),
+      rebuildPlan: (snapshot, topicState) => buildDeferredPlan(snapshot, topicState, true),
+      handoffToProvider,
+      executeModelCarrySummary,
+    });
+    expect(deferredResult).toEqual({ status: "executed", switched: true });
+    expect(handoffToProvider).toHaveBeenCalledExactlyOnceWith({
+      provider: "claude",
+      modelId: "claude-sonnet",
+      deferUntilIdle: true,
+    });
+    expect(executeModelCarrySummary).not.toHaveBeenCalled();
+
+    // 2. Old host running: never defers even if confirm is invoked.
+    handoffToProvider.mockClear();
+    const legacyPlan = buildDeferredPlan(
+      runningSnapshot,
+      { status: "present", hideFromModel: false },
+      false,
+    );
+    expect(legacyPlan.switchTiming).toBe("blocked-running-legacy");
+
+    const legacyResult = await confirmCrossProviderSwitchFlow({
+      plan: legacyPlan,
+      target: { kind: "model", targetProvider: "claude", modelId: "claude-sonnet" },
+      contextMode: "carry-summary",
+      expectedSeat,
+      canSwitchProvider: true,
+      supportsBlankFeature: true,
+      supportsDeferredSwitch: false,
+      readLiveSnapshot: () => runningSnapshot,
+      readLiveTopicMetadata: async () => ({ status: "present", hideFromModel: false }),
+      rebuildPlan: (snapshot, topicState) => buildDeferredPlan(snapshot, topicState, false),
+      handoffToProvider,
+      executeModelCarrySummary,
+    });
+    expect(legacyResult.status).toBe("disclosure-changed");
+    expect(handoffToProvider).not.toHaveBeenCalled();
+
+    // 3. Idle-to-running race during confirm forces explicit reconfirmation of deferred timing.
+    const idlePlan = buildDeferredPlan(
+      { ...runningSnapshot, status: "idle", turnPhase: "idle" },
+      { status: "present", hideFromModel: false },
+      true,
+    );
+    expect(idlePlan.switchTiming).toBe("immediate");
+
+    const racedResult = await confirmCrossProviderSwitchFlow({
+      plan: idlePlan,
+      target: { kind: "model", targetProvider: "claude", modelId: "claude-sonnet" },
+      contextMode: "carry-summary",
+      expectedSeat,
+      canSwitchProvider: true,
+      supportsBlankFeature: true,
+      supportsDeferredSwitch: true,
+      readLiveSnapshot: () => runningSnapshot,
+      readLiveTopicMetadata: async () => ({ status: "present", hideFromModel: false }),
+      rebuildPlan: (snapshot, topicState) => buildDeferredPlan(snapshot, topicState, true),
+      handoffToProvider,
+      executeModelCarrySummary,
+    });
+    expect(racedResult.status).toBe("disclosure-changed");
+    if (racedResult.status !== "disclosure-changed") {
+      throw new Error("Expected disclosure-changed");
+    }
+    expect(racedResult.updatedPlan.switchTiming).toBe("after-current-turn");
+    expect(handoffToProvider).not.toHaveBeenCalled();
+  });
+
+  it("marks existingPendingSwitch.matchesTarget true for same-intent idempotency and false for conflicting targets", () => {
+    const baseInput = {
+      sourceProvider: "codex",
+      sourceProviderLabel: "Codex",
+      targetProvider: "claude",
+      targetProviderLabel: "Claude Code",
+      targetModelId: "claude-sonnet",
+      targetModelLabel: "Claude Sonnet",
+      targetModel: null,
+      currentThinkingOptionId: null,
+      agentStatus: "running",
+      turnPhase: "running" as const,
+      hasConversationHistory: true,
+      topicMetadataState: { status: "none" as const },
+      hasWorkspaceTaskLedger: false,
+      hasRolePrompt: false,
+      pendingPermissionsCount: 0,
+      supportsAtomicBlankContextSwitch: true,
+      supportsDeferredSwitch: true,
+    };
+
+    const sameTargetPlan = buildCrossProviderSwitchDisclosurePlan({
+      ...baseInput,
+      existingPendingSwitch: {
+        provider: "claude",
+        providerLabel: "Claude Code",
+        modelId: "claude-sonnet",
+        modelLabel: "Claude Sonnet",
+      },
+    });
+    expect(sameTargetPlan.existingPendingSwitch?.matchesTarget).toBe(true);
+
+    const differentTargetPlan = buildCrossProviderSwitchDisclosurePlan({
+      ...baseInput,
+      targetModelId: "claude-opus",
+      targetModelLabel: "Claude Opus",
+      existingPendingSwitch: {
+        provider: "claude",
+        providerLabel: "Claude Code",
+        modelId: "claude-sonnet",
+        modelLabel: "Claude Sonnet",
+      },
+    });
+    expect(differentTargetPlan.existingPendingSwitch?.matchesTarget).toBe(false);
   });
 });

@@ -15,12 +15,23 @@ const PersistedScheduleRunSchema = ScheduleRunSchema.extend({
   finalAssistantText: z.string().nullable().optional(),
   archiveOnFinish: z.boolean().optional(),
   archive: ScheduleRunArchiveSchema.optional(),
+  sessionGeneration: z.number().int().positive().optional(),
+  providerTurnId: z.string().optional(),
+  timelineText: z.string().optional(),
 });
 export type PersistedScheduleRun = z.infer<typeof PersistedScheduleRunSchema>;
 
 const PersistedScheduleSchema = StoredScheduleSchema.extend({
   callerAgentId: z.string().min(1).optional(),
   runs: z.array(PersistedScheduleRunSchema),
+  executionSession: z
+    .object({
+      generation: z.number().int().positive(),
+      configKey: z.string(),
+      workspaceId: z.string(),
+      agentId: z.guid().optional(),
+    })
+    .optional(),
 });
 export type PersistedSchedule = z.infer<typeof PersistedScheduleSchema>;
 type StoredSchedule = PersistedSchedule;

@@ -33,6 +33,7 @@ function createSnapshot(
     lastUserMessageAt: input.lastUserMessageAt ?? null,
     status: input.status ?? "idle",
     activeTurn: input.activeTurn,
+    pendingProviderSwitch: input.pendingProviderSwitch,
     capabilities: input.capabilities ?? {
       supportsStreaming: true,
       supportsSessionPersistence: true,
@@ -98,6 +99,19 @@ describe("normalizeAgentSnapshot", () => {
 
     expect(agent.sessionMetrics).toEqual(sessionMetrics);
     expect(projectAgentSnapshot(agent).sessionMetrics).toEqual(sessionMetrics);
+  });
+
+  it("retains a pending CLI switch from a cold snapshot and clears it when the host settles", () => {
+    const pendingProviderSwitch = { provider: "claude", model: "sonnet" };
+    const pending = normalizeAgentSnapshot(
+      createSnapshot({ status: "running", pendingProviderSwitch }),
+      "server-1",
+    );
+    expect(pending.pendingProviderSwitch).toEqual(pendingProviderSwitch);
+    expect(projectAgentSnapshot(pending).pendingProviderSwitch).toEqual(pendingProviderSwitch);
+
+    const settled = normalizeAgentSnapshot(createSnapshot({ provider: "claude" }), "server-1");
+    expect({ ...pending, ...settled }.pendingProviderSwitch).toBeUndefined();
   });
 
   it("normalizes identified and legacy active turns at the snapshot boundary", () => {

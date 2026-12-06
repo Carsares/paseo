@@ -193,6 +193,59 @@ export function didTopicMetadataDisclosureChange(
   return false;
 }
 
+export type ModelSelectorRestrictionKind =
+  | "offline"
+  | "readonly-archived"
+  | "readonly-permissions"
+  | "legacy-host-no-switch"
+  | "legacy-host-no-deferred";
+
+export interface ModelSelectorRestriction {
+  kind: ModelSelectorRestrictionKind;
+  blocksAllMutations: boolean;
+  blocksCrossProviderSwitch: boolean;
+}
+
+export function resolveModelSelectorRestriction(input: {
+  hasClient: boolean;
+  isConnected: boolean;
+  isArchived: boolean;
+  canWrite: boolean;
+  isRunning: boolean;
+  canSwitchProviderInPlace: boolean;
+  canSwitchProviderLegacy: boolean;
+  supportsDeferredProviderSwitch: boolean;
+}): ModelSelectorRestriction | null {
+  if (!input.hasClient || !input.isConnected) {
+    return { kind: "offline", blocksAllMutations: true, blocksCrossProviderSwitch: true };
+  }
+  if (input.isArchived) {
+    return { kind: "readonly-archived", blocksAllMutations: true, blocksCrossProviderSwitch: true };
+  }
+  if (!input.canWrite) {
+    return {
+      kind: "readonly-permissions",
+      blocksAllMutations: true,
+      blocksCrossProviderSwitch: true,
+    };
+  }
+  if (!input.canSwitchProviderInPlace && !input.canSwitchProviderLegacy) {
+    return {
+      kind: "legacy-host-no-switch",
+      blocksAllMutations: false,
+      blocksCrossProviderSwitch: true,
+    };
+  }
+  if (input.isRunning && input.canSwitchProviderInPlace && !input.supportsDeferredProviderSwitch) {
+    return {
+      kind: "legacy-host-no-deferred",
+      blocksAllMutations: false,
+      blocksCrossProviderSwitch: true,
+    };
+  }
+  return null;
+}
+
 export type CrossProviderOutboundItem =
   | "handoff-summary"
   | "topic-metadata"
@@ -204,13 +257,30 @@ export type CrossProviderOutboundItem =
 
 export type CrossProviderDisclosureChangeReason = "none" | "topic" | "session";
 
+export type CrossProviderSwitchTiming =
+  | "immediate"
+  | "after-current-turn"
+  | "silent-config"
+  | "blocked-running-legacy";
+
+export interface ExistingPendingProviderSwitchSummary {
+  provider: string;
+  providerLabel: string;
+  modelId?: string | null;
+  modelLabel: string | null;
+  matchesTarget?: boolean;
+}
+
 export interface CrossProviderSwitchDisclosurePlan {
   sourceProvider: string;
   sourceProviderLabel: string;
+  sourceModelLabel: string | null;
   targetProvider: string;
   targetProviderLabel: string;
   targetModelId: string;
   targetModelLabel: string;
+  targetProfileName: string | null;
+  targetModeLabel: string | null;
   isSilentSeat: boolean;
   isRunning: boolean;
   hasConversationHistory: boolean;
@@ -219,8 +289,14 @@ export interface CrossProviderSwitchDisclosurePlan {
   hasWorkspaceTaskLedger: boolean;
   hasRolePrompt: boolean;
   pendingPermissionsCount: number;
+  queuedMessagesCount: number;
+  hasUnsentDraft: boolean;
+  draftAttachmentsCount: number;
   thinkingPrecheck: ThinkingPrecheckAction;
   canChooseFreshBlank: boolean;
+  supportsDeferredSwitch: boolean;
+  switchTiming: CrossProviderSwitchTiming;
+  existingPendingSwitch: ExistingPendingProviderSwitchSummary | null;
   defaultContextMode: CrossProviderContextMode;
 }
 
@@ -231,13 +307,28 @@ export function isAgentTurnRunning(
   return status === "running" || status === "initializing" || turnPhase === "open";
 }
 
+function resolveCrossProviderSwitchTiming(input: {
+  isSilentSeat: boolean;
+  isRunning: boolean;
+  supportsDeferredSwitch: boolean;
+}): CrossProviderSwitchTiming {
+  if (input.isSilentSeat) return "silent-config";
+  if (input.isRunning) {
+    return input.supportsDeferredSwitch ? "after-current-turn" : "blocked-running-legacy";
+  }
+  return "immediate";
+}
+
 export function buildCrossProviderSwitchDisclosurePlan(input: {
   sourceProvider: string;
   sourceProviderLabel: string;
+  sourceModelLabel?: string | null;
   targetProvider: string;
   targetProviderLabel: string;
   targetModelId: string;
   targetModelLabel: string;
+  targetProfileName?: string | null;
+  targetModeLabel?: string | null;
   targetModel: AgentModelDefinition | null | undefined;
   currentThinkingOptionId: string | null | undefined;
   savedThinkingOptionId?: string | null | undefined;
@@ -249,11 +340,18 @@ export function buildCrossProviderSwitchDisclosurePlan(input: {
   hasWorkspaceTaskLedger: boolean;
   hasRolePrompt: boolean;
   pendingPermissionsCount: number;
+  queuedMessagesCount?: number;
+  hasUnsentDraft?: boolean;
+  draftAttachmentsCount?: number;
   /** True only when the protocol/host supports an atomic blank-context cross-provider switch. */
   supportsAtomicBlankContextSwitch: boolean;
+  /** True only when the host advertises `agentProviderSwitchDeferred` for running sessions. */
+  supportsDeferredSwitch?: boolean;
+  existingPendingSwitch?: ExistingPendingProviderSwitchSummary | null;
 }): CrossProviderSwitchDisclosurePlan {
   const isSilentSeat = input.agentStatus === "closed" && !input.hasConversationHistory;
   const isRunning = isAgentTurnRunning(input.agentStatus, input.turnPhase);
+  const supportsDeferredSwitch = input.supportsDeferredSwitch === true;
   const thinkingPrecheck: ThinkingPrecheckAction = input.skipThinkingPrecheck
     ? { kind: "none" }
     : precheckModelThinkingCompatibility({
@@ -265,14 +363,33 @@ export function buildCrossProviderSwitchDisclosurePlan(input: {
   const defaultContextMode: CrossProviderContextMode = isSilentSeat
     ? "fresh-blank"
     : "carry-summary";
+  const switchTiming = resolveCrossProviderSwitchTiming({
+    isSilentSeat,
+    isRunning,
+    supportsDeferredSwitch,
+  });
+
+  const existingPendingSwitch: ExistingPendingProviderSwitchSummary | null =
+    input.existingPendingSwitch
+      ? {
+          ...input.existingPendingSwitch,
+          matchesTarget:
+            input.existingPendingSwitch.matchesTarget ??
+            (input.existingPendingSwitch.provider === input.targetProvider &&
+              (input.existingPendingSwitch.modelId ?? null) === (input.targetModelId || null)),
+        }
+      : null;
 
   return {
     sourceProvider: input.sourceProvider,
     sourceProviderLabel: input.sourceProviderLabel,
+    sourceModelLabel: input.sourceModelLabel ?? null,
     targetProvider: input.targetProvider,
     targetProviderLabel: input.targetProviderLabel,
     targetModelId: input.targetModelId,
     targetModelLabel: input.targetModelLabel,
+    targetProfileName: input.targetProfileName ?? null,
+    targetModeLabel: input.targetModeLabel ?? null,
     isSilentSeat,
     isRunning,
     hasConversationHistory: input.hasConversationHistory,
@@ -281,8 +398,14 @@ export function buildCrossProviderSwitchDisclosurePlan(input: {
     hasWorkspaceTaskLedger: input.hasWorkspaceTaskLedger,
     hasRolePrompt: input.hasRolePrompt,
     pendingPermissionsCount: Math.max(0, input.pendingPermissionsCount),
+    queuedMessagesCount: Math.max(0, input.queuedMessagesCount ?? 0),
+    hasUnsentDraft: input.hasUnsentDraft === true,
+    draftAttachmentsCount: Math.max(0, input.draftAttachmentsCount ?? 0),
     thinkingPrecheck,
     canChooseFreshBlank,
+    supportsDeferredSwitch,
+    switchTiming,
+    existingPendingSwitch,
     defaultContextMode,
   };
 }
@@ -295,6 +418,7 @@ export function classifyCrossProviderDisclosureChange(
     previous.sourceProvider !== next.sourceProvider ||
     previous.isSilentSeat !== next.isSilentSeat ||
     (!previous.isRunning && next.isRunning) ||
+    previous.supportsDeferredSwitch !== next.supportsDeferredSwitch ||
     previous.hasConversationHistory !== next.hasConversationHistory ||
     previous.canChooseFreshBlank !== next.canChooseFreshBlank ||
     previous.defaultContextMode !== next.defaultContextMode ||
@@ -354,20 +478,24 @@ export type CrossProviderSwitchTarget =
       modeId: string | null;
       thinkingOptionId: string | null;
       providerOptions: Record<string, unknown>;
+      profileName?: string | null;
     };
 
 export interface CrossProviderSwitchHandoffSelection extends CrossProviderHandoffSelection {
   /** Present and `true` only for silent-seat config switches; omitted on all non-silent switches. */
   onlyIfSilent?: true;
+  /** Present and `true` only when scheduling a switch while running on a deferred-capable host. */
+  deferUntilIdle?: true;
 }
 
 export function buildCrossProviderHandoffSelection(
   target: CrossProviderSwitchTarget,
   contextMode: CrossProviderContextMode,
-  options?: { onlyIfSilent?: boolean },
+  options?: { onlyIfSilent?: boolean; deferUntilIdle?: boolean },
 ): CrossProviderSwitchHandoffSelection {
   const blankContext = contextMode === "fresh-blank" ? { context: "blank" as const } : {};
   const silentGuard = options?.onlyIfSilent ? { onlyIfSilent: true as const } : {};
+  const deferredGuard = options?.deferUntilIdle ? { deferUntilIdle: true as const } : {};
   if (target.kind === "profile") {
     return {
       provider: target.targetProvider,
@@ -378,6 +506,7 @@ export function buildCrossProviderHandoffSelection(
       kind: "profile",
       ...blankContext,
       ...silentGuard,
+      ...deferredGuard,
     };
   }
   return {
@@ -385,6 +514,7 @@ export function buildCrossProviderHandoffSelection(
     modelId: target.modelId,
     ...blankContext,
     ...silentGuard,
+    ...deferredGuard,
   };
 }
 
@@ -491,6 +621,7 @@ export async function confirmCrossProviderSwitchFlow(input: {
   expectedSeat: { serverId: string; agentId: string };
   canSwitchProvider: boolean;
   supportsBlankFeature: boolean;
+  supportsDeferredSwitch?: boolean;
   readLiveSnapshot: () => LiveAgentSwitchSnapshot | null;
   readLiveTopicMetadata: (
     snapshot: LiveAgentSwitchSnapshot,
@@ -521,7 +652,11 @@ export async function confirmCrossProviderSwitchFlow(input: {
       updatedPlan: { ...rebuiltPlan, disclosureChangedReason: changeReason },
     };
   }
-  if (rebuiltPlan.isRunning || (rebuiltPlan.isSilentSeat && input.contextMode !== "fresh-blank")) {
+  const canDeferNow = rebuiltPlan.isRunning && input.supportsDeferredSwitch === true;
+  if (
+    (rebuiltPlan.isRunning && !canDeferNow) ||
+    (rebuiltPlan.isSilentSeat && input.contextMode !== "fresh-blank")
+  ) {
     return {
       status: "disclosure-changed",
       reason: "session",
@@ -540,11 +675,17 @@ export async function confirmCrossProviderSwitchFlow(input: {
       return { status: "blocked", reason: "unavailable" };
     }
     const switched = await input.handoffToProvider(
-      buildCrossProviderHandoffSelection(
-        input.target,
-        "fresh-blank",
-        rebuiltPlan.isSilentSeat ? { onlyIfSilent: true } : undefined,
-      ),
+      buildCrossProviderHandoffSelection(input.target, "fresh-blank", {
+        ...(rebuiltPlan.isSilentSeat ? { onlyIfSilent: true } : {}),
+        ...(canDeferNow ? { deferUntilIdle: true } : {}),
+      }),
+    );
+    return { status: "executed", switched };
+  }
+
+  if (canDeferNow) {
+    const switched = await input.handoffToProvider(
+      buildCrossProviderHandoffSelection(input.target, "carry-summary", { deferUntilIdle: true }),
     );
     return { status: "executed", switched };
   }

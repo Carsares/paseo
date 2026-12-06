@@ -89,6 +89,11 @@ import {
   matchesUncertainQueuedReportReply,
   sendQueuedComposerMessageNow,
 } from "@/composer/actions";
+import {
+  clearPendingProviderSwitchesForServer,
+  isProviderSwitchQueuePaused,
+  rekeyPendingProviderSwitchesForServer,
+} from "@/composer/handoff-input-lock";
 import type { PendingReportReplyIntent } from "@/agent-stream/subagent-reports/store";
 import { createMessageSubmissionWriter } from "@/composer/submission/writer";
 import { resolveComposerAttachmentSubmitFormat } from "@/composer/attachments/submit";
@@ -2190,7 +2195,14 @@ export class HostRuntimeStore {
     const directory = new DirectorySync(
       newServerId,
       {
-        onAgentStoppedRunning: (agentId) => this.drainQueuedAgentMessage(newServerId, agentId),
+        onAgentStoppedRunning: (agentId) => {
+          const session = useSessionStore.getState().sessions[newServerId];
+          const agent = session?.agents.get(agentId) ?? session?.agentDetails.get(agentId);
+          if (isProviderSwitchQueuePaused(newServerId, agentId, agent)) {
+            return;
+          }
+          this.drainQueuedAgentMessage(newServerId, agentId);
+        },
         markAgentLoading: () => controller.markAgentDirectorySyncLoading(),
         markAgentReady: () => controller.markAgentDirectorySyncReady(),
         markAgentError: (error) => controller.markAgentDirectorySyncError(error),
@@ -2208,6 +2220,7 @@ export class HostRuntimeStore {
     );
     controller.adoptReconciledServerId(newServerId);
     const snapshot = controller.getSnapshot();
+    rekeyPendingProviderSwitchesForServer(oldServerId, newServerId);
     this.clearHostReplica(oldServerId);
     this.syncSessionReplica(newServerId, snapshot);
     directory.connectionChanged({
@@ -2726,7 +2739,14 @@ export class HostRuntimeStore {
       const directory = new DirectorySync(
         host.serverId,
         {
-          onAgentStoppedRunning: (agentId) => this.drainQueuedAgentMessage(host.serverId, agentId),
+          onAgentStoppedRunning: (agentId) => {
+            const session = useSessionStore.getState().sessions[host.serverId];
+            const agent = session?.agents.get(agentId) ?? session?.agentDetails.get(agentId);
+            if (isProviderSwitchQueuePaused(host.serverId, agentId, agent)) {
+              return;
+            }
+            this.drainQueuedAgentMessage(host.serverId, agentId);
+          },
           markAgentLoading: () => controller.markAgentDirectorySyncLoading(),
           markAgentReady: () => controller.markAgentDirectorySyncReady(),
           markAgentError: (error) => controller.markAgentDirectorySyncError(error),
@@ -2838,6 +2858,7 @@ export class HostRuntimeStore {
   }
 
   private clearHostReplica(serverId: string): void {
+    clearPendingProviderSwitchesForServer(serverId);
     useSessionStore.getState().clearSession(serverId);
     useWorkspaceSetupStore.getState().clearServer(serverId);
   }
@@ -2912,7 +2933,11 @@ export class HostRuntimeStore {
     }
     const session = useSessionStore.getState().sessions[serverId];
     const agent = session?.agents.get(agentId) ?? session?.agentDetails.get(agentId);
-    if (agent?.turn.phase === "idle" && this.getSnapshot(serverId)?.connectionStatus === "online") {
+    if (
+      agent?.turn.phase === "idle" &&
+      this.getSnapshot(serverId)?.connectionStatus === "online" &&
+      !isProviderSwitchQueuePaused(serverId, agentId, agent)
+    ) {
       this.drainQueuedAgentMessage(serverId, agentId);
     }
   }
@@ -2938,7 +2963,13 @@ export class HostRuntimeStore {
     const session = store.sessions[serverId];
     const queue = session?.queuedMessages.get(agentId);
     const client = session?.client;
-    if (!client || !queue?.length || session.initializingAgents.get(agentId) === true) {
+    const queuedAgent = session?.agents.get(agentId) ?? session?.agentDetails.get(agentId);
+    if (
+      !client ||
+      !queue?.length ||
+      session.initializingAgents.get(agentId) === true ||
+      isProviderSwitchQueuePaused(serverId, agentId, queuedAgent)
+    ) {
       return;
     }
     const next = queue[0];

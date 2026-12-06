@@ -214,6 +214,10 @@ function ScheduleConfigTargetFields({
     (provider: AgentProvider, modelId: string) => model.setModel(provider, modelId),
     [model],
   );
+  const handleReuseSessionChange = useCallback(
+    (checked: boolean) => model.setExecutionMode(checked ? "reuse-session" : "new-session"),
+    [model],
+  );
   const handleSelectMode = useCallback((modeId: string) => model.setSessionMode(modeId), [model]);
   const handleSelectThinking = useCallback(
     (thinkingOptionId: string) => model.setThinking(thinkingOptionId),
@@ -386,7 +390,24 @@ function ScheduleConfigTargetFields({
         </Field>
       ) : null}
 
-      {state.disclosure.showArchiveOnFinishField ? (
+      {state.disclosure.showArchiveOnFinishField && state.effectiveIsolation === "local" ? (
+        <View style={styles.switchCard}>
+          <View style={styles.switchCopy}>
+            <Text style={styles.switchLabel}>
+              {t("scheduleWorkbench.config.reuseSessionLabel")}
+            </Text>
+            <Text style={styles.switchHint}>{t("scheduleWorkbench.config.reuseSessionHint")}</Text>
+          </View>
+          <Switch
+            value={state.executionMode === "reuse-session"}
+            onValueChange={handleReuseSessionChange}
+            accessibilityLabel={t("scheduleWorkbench.config.reuseSessionLabel")}
+            testID="schedule-reuse-session-switch"
+          />
+        </View>
+      ) : null}
+
+      {state.disclosure.showArchiveOnFinishField && state.submitExecutionMode === "new-session" ? (
         <View style={styles.switchCard}>
           <View style={styles.switchCopy}>
             <Text style={styles.switchLabel}>

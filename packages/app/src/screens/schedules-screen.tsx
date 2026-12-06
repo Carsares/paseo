@@ -5,9 +5,19 @@ import type {
   ScheduleWorkbenchPlan,
   ScheduleWorkbenchRun,
 } from "@getpaseo/protocol/schedule/types";
+import { router } from "expo-router";
 import { NavigationContext, useIsFocused } from "expo-router/react-navigation";
 import equal from "fast-deep-equal";
-import { CalendarClock, PanelRight, Pause, Play, Plus, RotateCw } from "lucide-react-native";
+import {
+  CalendarClock,
+  PanelLeft,
+  PanelLeftClose,
+  PanelRight,
+  Pause,
+  Play,
+  Plus,
+  RotateCw,
+} from "lucide-react-native";
 import {
   useCallback,
   useContext,
@@ -45,6 +55,7 @@ import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { ExternalLink } from "@/components/ui/external-link";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
+import { ToolbarButton } from "@/components/ui/pane-content-toolbar";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { useIsCompactFormFactor } from "@/constants/layout";
@@ -96,6 +107,7 @@ import {
   scheduleCompositeKey,
 } from "@/schedules/schedule-workbench-queries";
 import {
+  buildScheduleWorkbenchRouteHref,
   buildScheduleWorkbenchRouteSignature,
   findPlanInHostScope,
   reconcileSelectedRunId,
@@ -110,16 +122,25 @@ import { confirmDialog } from "@/utils/confirm-dialog";
 import { getDeviceTimeZone } from "@/utils/device-timezone";
 import { resolveScheduleTitle } from "@/utils/schedule-format";
 import {
+  consumeIncomingRouteSignature,
+  EMPTY_SELF_ROUTE_SYNC_STATE,
   isPendingCreatedPlanConfirmed,
   isSelectedPlanAuthoritativelyDeleted,
+  recordEmittedRouteSignature,
   resolveActiveWorkbenchPlanEntry,
+  resolveCompactDetailBackTarget,
   resolveCreatedDraftHandoff,
   resolveSchedulesScreenBodyState,
   type CreatedDraftHandoffState,
+  type SelfRouteSyncState,
 } from "./schedules-screen-state";
 
 const ThemedCalendarClock = withUnistyles(CalendarClock);
+const ThemedPanelLeft = withUnistyles(PanelLeft);
+const ThemedPanelLeftClose = withUnistyles(PanelLeftClose);
 const mutedIconProps = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
+
+const PLANS_RAIL_WIDTH = 276;
 
 const EMPTY_SCHEDULES: AggregatedSchedule[] = [];
 const EMPTY_ROUTE_PARAMS: ScheduleWorkbenchRouteParams = {
@@ -275,6 +296,7 @@ function pickDraftHandoffFields(state: ScheduleFormState): ScheduleFormDraftHand
     selectedModeDisplay: state.selectedModeDisplay,
     selectedThinkingDisplay: state.selectedThinkingDisplay,
     isolation: state.isolation,
+    executionMode: state.executionMode,
     archiveOnFinish: state.archiveOnFinish,
   };
 }
@@ -361,14 +383,53 @@ interface WorkbenchFormController {
   onSubmit: () => void;
 }
 
-async function submitScheduleWorkbenchForm(input: {
+interface ScheduleWorkbenchFormSubmit {
   mode: "create" | "edit";
   plan: ScheduleWorkbenchPlan | null;
   targetServerId: string;
   state: ScheduleFormState;
   mutations: UseScheduleWorkbenchMutationsResult;
   updatePreferences: (updater: (current: FormPreferences) => FormPreferences) => Promise<unknown>;
-}): Promise<
+}
+
+async function updateScheduleWorkbenchForm(
+  input: ScheduleWorkbenchFormSubmit,
+  plan: ScheduleWorkbenchPlan,
+  provider: string,
+  cwd: string,
+  maxRuns: ReturnType<typeof parseMaxRuns>,
+  archiveOnFinish: boolean,
+) {
+  const previousExecutionMode = plan.target.config.executionMode ?? "new-session";
+  const result = await input.mutations.updatePlan({
+    serverId: input.targetServerId,
+    scheduleId: plan.id,
+    name: input.state.name.trim() || null,
+    prompt: input.state.prompt.trim(),
+    ...(input.state.submitCadence ? { cadence: input.state.submitCadence } : {}),
+    newAgentConfig: {
+      provider,
+      model: input.state.selectedModel || null,
+      modeId: input.state.selectedMode || null,
+      thinkingOptionId: input.state.selectedThinkingOptionId || null,
+      cwd,
+      archiveOnFinish,
+      ...(input.state.submitExecutionMode !== previousExecutionMode
+        ? { executionMode: input.state.submitExecutionMode }
+        : {}),
+      ...(input.state.submitIsolation !== undefined
+        ? { isolation: input.state.submitIsolation }
+        : {}),
+    },
+    maxRuns,
+    expiresAt: input.state.submitExpiresAt,
+  });
+  return { kind: "updated" as const, serverId: input.targetServerId, plan: result.plan };
+}
+
+async function submitScheduleWorkbenchForm(
+  input: ScheduleWorkbenchFormSubmit,
+): Promise<
   | { kind: "updated"; serverId: string; plan: ScheduleWorkbenchPlan }
   | { kind: "created"; serverId: string; schedule: ScheduleSummary }
   | null
@@ -397,27 +458,7 @@ async function submitScheduleWorkbenchForm(input: {
     if (!input.plan) {
       return null;
     }
-    const result = await input.mutations.updatePlan({
-      serverId: input.targetServerId,
-      scheduleId: input.plan.id,
-      name: input.state.name.trim() || null,
-      prompt: input.state.prompt.trim(),
-      ...(input.state.submitCadence ? { cadence: input.state.submitCadence } : {}),
-      newAgentConfig: {
-        provider,
-        model: input.state.selectedModel || null,
-        modeId: input.state.selectedMode || null,
-        thinkingOptionId: input.state.selectedThinkingOptionId || null,
-        cwd,
-        archiveOnFinish,
-        ...(input.state.submitIsolation !== undefined
-          ? { isolation: input.state.submitIsolation }
-          : {}),
-      },
-      maxRuns,
-      expiresAt: input.state.submitExpiresAt,
-    });
-    return { kind: "updated", serverId: input.targetServerId, plan: result.plan };
+    return updateScheduleWorkbenchForm(input, input.plan, provider, cwd, maxRuns, archiveOnFinish);
   }
 
   const result = await input.mutations.createPlan({
@@ -435,6 +476,9 @@ async function submitScheduleWorkbenchForm(input: {
           modeId: input.state.selectedMode || undefined,
           thinkingOptionId: input.state.selectedThinkingOptionId || undefined,
           archiveOnFinish,
+          ...(input.state.submitExecutionMode === "reuse-session"
+            ? { executionMode: "reuse-session" }
+            : {}),
           ...(input.state.submitIsolation !== undefined
             ? { isolation: input.state.submitIsolation }
             : {}),
@@ -654,8 +698,10 @@ function WideWorkbenchHeader({
   activePlanState,
   activePlanHasRunning,
   canRunActivePlan,
+  isPlansRailCollapsed,
   showRightConfig,
   mutations,
+  onTogglePlansRail,
   onRunNow,
   onTogglePause,
   onToggleConfig,
@@ -665,8 +711,10 @@ function WideWorkbenchHeader({
   activePlanState: ScheduleDerivedState;
   activePlanHasRunning: boolean;
   canRunActivePlan: boolean;
+  isPlansRailCollapsed: boolean;
   showRightConfig: boolean;
   mutations: UseScheduleWorkbenchMutationsResult;
+  onTogglePlansRail: () => void;
   onRunNow: () => void;
   onTogglePause: () => void;
   onToggleConfig: () => void;
@@ -676,10 +724,32 @@ function WideWorkbenchHeader({
   const badgeLabel = activePlanHasRunning
     ? t("scheduleWorkbench.status.running")
     : t(`scheduleWorkbench.status.${activePlanState}`);
+  const plansToggleLabel = isPlansRailCollapsed
+    ? t("scheduleWorkbench.actions.showPlans", { defaultValue: "Show schedules" })
+    : t("scheduleWorkbench.actions.hidePlans", { defaultValue: "Hide schedules" });
 
-  const left = useMemo(
-    () => (
+  const left = useMemo(() => {
+    const webAriaProps = isWeb
+      ? ({
+          "aria-expanded": !isPlansRailCollapsed,
+          "aria-controls": "schedule-plans-rail",
+        } as Record<string, boolean | string>)
+      : null;
+
+    return (
       <View style={styles.headerLeft}>
+        <ToolbarButton
+          {...webAriaProps}
+          label={plansToggleLabel}
+          onPress={onTogglePlansRail}
+          testID="schedule-action-toggle-plans"
+        >
+          {isPlansRailCollapsed ? (
+            <ThemedPanelLeft size={16} uniProps={mutedIconProps} />
+          ) : (
+            <ThemedPanelLeftClose size={16} uniProps={mutedIconProps} />
+          )}
+        </ToolbarButton>
         <HeaderIconBadge>
           <ThemedCalendarClock size={16} uniProps={mutedIconProps} />
         </HeaderIconBadge>
@@ -691,9 +761,17 @@ function WideWorkbenchHeader({
           />
         ) : null}
       </View>
-    ),
-    [activePlanEntry, activePlanHasRunning, activePlanState, activePlanTitle, badgeLabel],
-  );
+    );
+  }, [
+    activePlanEntry,
+    activePlanHasRunning,
+    activePlanState,
+    activePlanTitle,
+    badgeLabel,
+    isPlansRailCollapsed,
+    onTogglePlansRail,
+    plansToggleLabel,
+  ]);
 
   const right = useMemo(() => {
     if (!activePlanEntry) {
@@ -763,6 +841,9 @@ function WideCenterBody({
   runsQuery,
   selectedRunId,
   canCreatePlan,
+  isRunsRailCollapsed,
+  pollLiveResult,
+  onToggleRunsRail,
   onSelectRun,
   onOpenArchive,
   onBackFromArchive,
@@ -776,6 +857,9 @@ function WideCenterBody({
   runsQuery: UseScheduleWorkbenchRunsResult;
   selectedRunId: string | null;
   canCreatePlan: boolean;
+  isRunsRailCollapsed: boolean;
+  pollLiveResult: boolean;
+  onToggleRunsRail: () => void;
   onSelectRun: (runId: string) => void;
   onOpenArchive: (run: ScheduleWorkbenchRun) => void;
   onBackFromArchive: () => void;
@@ -810,6 +894,9 @@ function WideCenterBody({
         selectedRunId={selectedRunId}
         onSelectRun={onSelectRun}
         onOpenArchive={onOpenArchive}
+        isRunsRailCollapsed={isRunsRailCollapsed}
+        onToggleRunsRail={onToggleRunsRail}
+        pollLiveResult={pollLiveResult}
       />
     );
   }
@@ -845,12 +932,13 @@ function CompactWorkbenchLayout({
   runsQuery,
   selectedRunId,
   compactDetailTab,
+  pollLiveResult,
   mutations,
   planListElement,
   configElement,
   onBackFromConfig,
   onBackFromArchive,
-  onBackToList,
+  onBackFromDetail,
   onOpenConfig,
   onRunNow,
   onTogglePause,
@@ -871,12 +959,13 @@ function CompactWorkbenchLayout({
   runsQuery: UseScheduleWorkbenchRunsResult;
   selectedRunId: string | null;
   compactDetailTab: "runs" | "output";
+  pollLiveResult: boolean;
   mutations: UseScheduleWorkbenchMutationsResult;
   planListElement: ReactElement;
   configElement: ReactElement;
   onBackFromConfig: () => void;
   onBackFromArchive: () => void;
-  onBackToList: () => void;
+  onBackFromDetail: () => void;
   onOpenConfig: () => void;
   onRunNow: () => void;
   onTogglePause: () => void;
@@ -972,7 +1061,7 @@ function CompactWorkbenchLayout({
   if (compactView === "detail" && activePlanEntry) {
     return (
       <View style={styles.container} testID="schedule-workbench-compact-detail">
-        <BackHeader title={activePlanTitle} onBack={onBackToList} rightContent={configButton} />
+        <BackHeader title={activePlanTitle} onBack={onBackFromDetail} rightContent={configButton} />
         <ScheduleRunReader
           entry={activePlanEntry}
           hostCapability={activePlanHostCapability}
@@ -990,6 +1079,7 @@ function CompactWorkbenchLayout({
           compactTab={compactDetailTab}
           onCompactTabChange={onCompactTabChange}
           overviewActions={overviewActions}
+          pollLiveResult={pollLiveResult}
         />
       </View>
     );
@@ -1142,6 +1232,9 @@ function SchedulesWorkbenchBody({
   compactView,
   isCreateMode,
   isConfigOpen,
+  isPlansRailCollapsed,
+  isRunsRailCollapsed,
+  pollLiveResult,
   prefersReducedMotion,
   activePlanEntry,
   retainedFormPlan,
@@ -1163,9 +1256,11 @@ function SchedulesWorkbenchBody({
   formProps,
   onBackFromConfig,
   onBackFromArchive,
-  onBackToList,
+  onBackFromDetail,
   onOpenConfig,
   onToggleConfigDesktop,
+  onTogglePlansRail,
+  onToggleRunsRail,
   onRunNow,
   onTogglePause,
   onSelectRun,
@@ -1179,6 +1274,9 @@ function SchedulesWorkbenchBody({
   compactView: CompactView;
   isCreateMode: boolean;
   isConfigOpen: boolean;
+  isPlansRailCollapsed: boolean;
+  isRunsRailCollapsed: boolean;
+  pollLiveResult: boolean;
   prefersReducedMotion: boolean;
   activePlanEntry: ScheduleWorkbenchPlanEntry | null;
   retainedFormPlan: ScheduleWorkbenchPlanEntry | null;
@@ -1200,9 +1298,11 @@ function SchedulesWorkbenchBody({
   formProps: WorkbenchFormController;
   onBackFromConfig: () => void;
   onBackFromArchive: () => void;
-  onBackToList: () => void;
+  onBackFromDetail: () => void;
   onOpenConfig: () => void;
   onToggleConfigDesktop: () => void;
+  onTogglePlansRail: () => void;
+  onToggleRunsRail: () => void;
   onRunNow: () => void;
   onTogglePause: () => void;
   onSelectRun: (runId: string) => void;
@@ -1257,12 +1357,13 @@ function SchedulesWorkbenchBody({
         runsQuery={runsQuery}
         selectedRunId={selectedRunId}
         compactDetailTab={compactDetailTab}
+        pollLiveResult={pollLiveResult}
         mutations={mutations}
         planListElement={planListElement}
         configElement={compactConfig}
         onBackFromConfig={onBackFromConfig}
         onBackFromArchive={onBackFromArchive}
-        onBackToList={onBackToList}
+        onBackFromDetail={onBackFromDetail}
         onOpenConfig={onOpenConfig}
         onRunNow={onRunNow}
         onTogglePause={onTogglePause}
@@ -1278,7 +1379,18 @@ function SchedulesWorkbenchBody({
     activePlanEntry ?? (isConfigOpen && !isCreateMode ? retainedFormPlan : null);
   return (
     <View style={styles.wideRoot} testID="schedule-workbench-wide">
-      <View style={styles.leftRail}>{planListElement}</View>
+      <View
+        nativeID="schedule-plans-rail"
+        style={isPlansRailCollapsed ? styles.leftRailCollapsed : styles.leftRail}
+        accessibilityElementsHidden={isPlansRailCollapsed}
+        importantForAccessibility={isPlansRailCollapsed ? "no-hide-descendants" : "auto"}
+        aria-hidden={isWeb && isPlansRailCollapsed ? true : undefined}
+        testID="schedule-workbench-plans-rail"
+      >
+        <View style={isPlansRailCollapsed ? styles.leftRailInnerCollapsed : styles.leftRailInner}>
+          {planListElement}
+        </View>
+      </View>
       <View style={styles.centerAndRight}>
         <View style={styles.centerPane} testID="schedule-workbench-center">
           <WideWorkbenchHeader
@@ -1291,8 +1403,10 @@ function SchedulesWorkbenchBody({
             activePlanState={activePlanState}
             activePlanHasRunning={activePlanHasRunning}
             canRunActivePlan={canRunActivePlan}
+            isPlansRailCollapsed={isPlansRailCollapsed}
             showRightConfig={showRightConfig}
             mutations={mutations}
+            onTogglePlansRail={onTogglePlansRail}
             onRunNow={onRunNow}
             onTogglePause={onTogglePause}
             onToggleConfig={onToggleConfigDesktop}
@@ -1306,6 +1420,9 @@ function SchedulesWorkbenchBody({
             runsQuery={runsQuery}
             selectedRunId={selectedRunId}
             canCreatePlan={canCreatePlan}
+            isRunsRailCollapsed={isRunsRailCollapsed}
+            pollLiveResult={pollLiveResult}
+            onToggleRunsRail={onToggleRunsRail}
             onSelectRun={onSelectRun}
             onOpenArchive={onOpenArchive}
             onBackFromArchive={onBackFromArchive}
@@ -1370,26 +1487,35 @@ function useRetainSelectedRun(
   loadedRuns: ScheduleWorkbenchRun[],
   selectedRunId: string | null,
 ): ScheduleWorkbenchRun[] {
-  const listedRuns = loadedRuns.length > 0 ? loadedRuns : entry?.plan.recentRuns;
+  const recentRuns = entry?.plan.recentRuns;
+  const listedRuns = loadedRuns.length > 0 ? loadedRuns : recentRuns;
   const scope = entry ? scheduleCompositeKey(entry.serverId, entry.plan.id) : null;
   const [retained, setRetained] = useState<{ scope: string; run: ScheduleWorkbenchRun } | null>(
     null,
   );
   const listedSelection = listedRuns?.find((run) => run.runId === selectedRunId);
+  const recentSelection =
+    !listedSelection && loadedRuns.length > 0
+      ? recentRuns?.find((run) => run.runId === selectedRunId)
+      : undefined;
+  const resolvedSelection = listedSelection ?? recentSelection;
   useEffect(() => {
-    if (scope && listedSelection) setRetained({ scope, run: listedSelection });
-  }, [scope, listedSelection]);
+    if (scope && resolvedSelection) setRetained({ scope, run: resolvedSelection });
+  }, [scope, resolvedSelection]);
   return useMemo(() => {
     const runs = listedRuns ?? [];
+    if (recentSelection) {
+      return [recentSelection, ...runs];
+    }
     // A refreshed first page can push the selected run out of the loaded window.
     if (!listedSelection && retained?.scope === scope && retained.run.runId === selectedRunId) {
       return [...runs, retained.run];
     }
     return runs;
-  }, [listedRuns, listedSelection, retained, scope, selectedRunId]);
+  }, [listedRuns, listedSelection, recentSelection, retained, scope, selectedRunId]);
 }
 
-function useRetainFormPlan(
+function useRetainActivePlan(
   selection: SchedulePlanSelection | null,
   entry: ScheduleWorkbenchPlanEntry | null,
   isAuthoritativelyDeleted: boolean,
@@ -1412,16 +1538,27 @@ function useRetainFormPlan(
 function useReconcileRunSelection(input: {
   activePlanEntry: ScheduleWorkbenchPlanEntry | null;
   activeRuns: readonly ScheduleWorkbenchRun[];
+  isRunsSettling: boolean;
+  isCreateMode: boolean;
   selectedRunId: string | null;
   setSelectedRunId: (runId: string | null) => void;
+  onSyncReconciledRun: (input: { serverId: string; scheduleId: string; runId: string }) => void;
   pendingStartedRunRef: MutableRefObject<{
     serverId: string;
     scheduleId: string;
     runId: string;
   } | null>;
 }): void {
-  const { activePlanEntry, activeRuns, selectedRunId, setSelectedRunId, pendingStartedRunRef } =
-    input;
+  const {
+    activePlanEntry,
+    activeRuns,
+    isRunsSettling,
+    isCreateMode,
+    selectedRunId,
+    setSelectedRunId,
+    onSyncReconciledRun,
+    pendingStartedRunRef,
+  } = input;
   useEffect(() => {
     if (!activePlanEntry) {
       return;
@@ -1440,18 +1577,40 @@ function useReconcileRunSelection(input: {
       }
       return;
     }
-    const reconciled = reconcileSelectedRunId({ currentRunId: selectedRunId, runs: activeRuns });
+    const reconciled = reconcileSelectedRunId({
+      currentRunId: selectedRunId,
+      runs: activeRuns,
+      preserveMissingSelection: isRunsSettling,
+    });
     if (reconciled !== selectedRunId) {
       setSelectedRunId(reconciled);
+      if (reconciled && !isCreateMode) {
+        onSyncReconciledRun({
+          serverId: activePlanEntry.serverId,
+          scheduleId: activePlanEntry.plan.id,
+          runId: reconciled,
+        });
+      }
     }
-  }, [activePlanEntry, activeRuns, pendingStartedRunRef, selectedRunId, setSelectedRunId]);
+  }, [
+    activePlanEntry,
+    activeRuns,
+    isCreateMode,
+    isRunsSettling,
+    onSyncReconciledRun,
+    pendingStartedRunRef,
+    selectedRunId,
+    setSelectedRunId,
+  ]);
 }
 
 function useRouteParamsSync(input: {
   routeParams: ScheduleWorkbenchRouteParams;
+  currentSelectionSigRef: MutableRefObject<string>;
+  selfRouteSyncRef: MutableRefObject<SelfRouteSyncState>;
   onApply: (params: ScheduleWorkbenchRouteParams, isCurrent: () => boolean) => void;
 }): void {
-  const { routeParams, onApply } = input;
+  const { routeParams, currentSelectionSigRef, selfRouteSyncRef, onApply } = input;
   const appliedRef = useRef<string>(buildScheduleWorkbenchRouteSignature(routeParams));
   const routeSig = buildScheduleWorkbenchRouteSignature(routeParams);
   const currentSigRef = useRef(routeSig);
@@ -1465,8 +1624,17 @@ function useRouteParamsSync(input: {
     if (!routeParams.serverId || !routeParams.scheduleId) {
       return;
     }
+    const decision = consumeIncomingRouteSignature({
+      state: selfRouteSyncRef.current,
+      incomingSig: routeSig,
+      currentSelectionSig: currentSelectionSigRef.current,
+    });
+    selfRouteSyncRef.current = decision.nextState;
+    if (decision.action === "ignore") {
+      return;
+    }
     onApply(routeParams, () => currentSigRef.current === routeSig);
-  }, [onApply, routeParams, routeSig]);
+  }, [currentSelectionSigRef, onApply, routeParams, routeSig, selfRouteSyncRef]);
 }
 
 function useAutoSelectFirstPlan(input: {
@@ -1628,6 +1796,112 @@ function resolveLegacySheetProps(form: LegacyFormState): {
   };
 }
 
+function resolvePlanSelectionTarget(
+  activePlanEntry: ScheduleWorkbenchPlanEntry | null,
+  fallbackSelection: SchedulePlanSelection | null,
+): SchedulePlanSelection | null {
+  if (activePlanEntry) {
+    return { serverId: activePlanEntry.serverId, scheduleId: activePlanEntry.plan.id };
+  }
+  return fallbackSelection;
+}
+
+function useWorkbenchRouteController(input: {
+  selectedPlan: SchedulePlanSelection | null;
+  selectedRunId: string | null;
+  archiveRunId: string | null;
+}) {
+  const selfRouteSyncRef = useRef<SelfRouteSyncState>(EMPTY_SELF_ROUTE_SYNC_STATE);
+  const currentSelectionSig = buildScheduleWorkbenchRouteSignature({
+    serverId: input.selectedPlan?.serverId ?? null,
+    scheduleId: input.selectedPlan?.scheduleId ?? null,
+    runId: input.selectedRunId,
+    view: input.archiveRunId && input.selectedRunId ? "archive" : null,
+  });
+  const currentSelectionSigRef = useRef(currentSelectionSig);
+  currentSelectionSigRef.current = currentSelectionSig;
+
+  const syncWorkbenchRoute = useCallback(
+    (next: {
+      serverId: string;
+      scheduleId: string;
+      runId?: string | null;
+      view?: "archive" | null;
+    }) => {
+      const normalizedRunId = next.runId?.trim() || null;
+      const normalizedView = normalizedRunId && next.view === "archive" ? "archive" : null;
+      const sig = buildScheduleWorkbenchRouteSignature({
+        serverId: next.serverId,
+        scheduleId: next.scheduleId,
+        runId: normalizedRunId,
+        view: normalizedView,
+      });
+      selfRouteSyncRef.current = recordEmittedRouteSignature(selfRouteSyncRef.current, sig);
+      router.replace(
+        buildScheduleWorkbenchRouteHref({
+          serverId: next.serverId,
+          scheduleId: next.scheduleId,
+          runId: normalizedRunId,
+          view: normalizedView,
+        }),
+      );
+    },
+    [],
+  );
+
+  return { selfRouteSyncRef, currentSelectionSigRef, syncWorkbenchRoute };
+}
+
+function useLoadSelectedPlanRun(
+  {
+    hasNextPage,
+    fetchNextPage,
+    isFetchingNextPage,
+    isError,
+  }: ReturnType<typeof useScheduleWorkbenchRuns>,
+  activeRuns: ScheduleWorkbenchRun[],
+  selectedRunId: string | null,
+) {
+  const selectedRunBeyondLoadedPages = Boolean(
+    selectedRunId && hasNextPage && !activeRuns.some((run) => run.runId === selectedRunId),
+  );
+  useEffect(() => {
+    if (selectedRunBeyondLoadedPages && !isFetchingNextPage && !isError) fetchNextPage();
+  }, [selectedRunBeyondLoadedPages, fetchNextPage, isError, isFetchingNextPage]);
+  return selectedRunBeyondLoadedPages;
+}
+
+function resolveRunReaderPlan(
+  current: ScheduleWorkbenchPlanEntry | null,
+  retained: ScheduleWorkbenchPlanEntry | null,
+) {
+  if (current) return current;
+  const plan = retained?.plan;
+  if (plan?.target.config.executionMode === "reuse-session") return retained;
+  return plan?.recentRuns.some((run) => run.sessionGeneration !== undefined) ? retained : null;
+}
+
+function useActivePlanRuns(
+  activePlanEntry: ScheduleWorkbenchPlanEntry | null,
+  capabilityByServerId: ReturnType<typeof useScheduleWorkbenchPlans>["capabilityByServerId"],
+  isCreateMode: boolean,
+  isFocused: boolean,
+) {
+  const activePlanHostCapability = activePlanEntry
+    ? (capabilityByServerId.get(activePlanEntry.serverId) ?? null)
+    : null;
+
+  const runsQuery = useScheduleWorkbenchRuns({
+    serverId: activePlanEntry?.serverId ?? null,
+    scheduleId: activePlanEntry?.plan.id ?? null,
+    hostCapability: activePlanHostCapability,
+    enabled: Boolean(activePlanEntry && !isCreateMode),
+    poll: Boolean(isFocused && activePlanEntry && !isCreateMode),
+  });
+
+  return { activePlanHostCapability, runsQuery };
+}
+
 function SchedulesScreenContent({
   routeParams,
   isFocused,
@@ -1661,6 +1935,8 @@ function SchedulesScreenContent({
     initialArchiveRunId(routeParams),
   );
   const [isConfigOpen, setIsConfigOpen] = useState(false);
+  const [isPlansRailCollapsed, setIsPlansRailCollapsed] = useState(false);
+  const [isRunsRailCollapsed, setIsRunsRailCollapsed] = useState(false);
   const [isCreateMode, setIsCreateMode] = useState(false);
   const [formRevision, setFormRevision] = useState(0);
   const [compactView, setCompactView] = useState<CompactView>(() =>
@@ -1691,6 +1967,12 @@ function SchedulesScreenContent({
   formRevisionRef.current = formRevision;
   const currentPlanRef = useRef(selectedPlan);
   currentPlanRef.current = selectedPlan;
+  const { selfRouteSyncRef, currentSelectionSigRef, syncWorkbenchRoute } =
+    useWorkbenchRouteController({
+      selectedPlan,
+      selectedRunId,
+      archiveRunId,
+    });
 
   useUnsavedLeaveGuard({
     isDirtyRef: isFormDirtyRef,
@@ -1747,7 +2029,12 @@ function SchedulesScreenContent({
     [confirmDiscardIfDirty, isCreateMode],
   );
 
-  useRouteParamsSync({ routeParams, onApply: applyRouteParams });
+  useRouteParamsSync({
+    routeParams,
+    currentSelectionSigRef,
+    selfRouteSyncRef,
+    onApply: applyRouteParams,
+  });
 
   const { resolvedPlanRows, visiblePlanRows, visibleHeartbeats } = useResolvedScheduleRows({
     plans: workbench.plans,
@@ -1789,7 +2076,7 @@ function SchedulesScreenContent({
     () => findPlanInHostScope(workbench.plans, selectedPlan),
     [selectedPlan, workbench.plans],
   );
-  const activePlanEntry = resolveActiveWorkbenchPlanEntry({
+  const resolvedActivePlanEntry = resolveActiveWorkbenchPlanEntry({
     selectedPlan,
     fetchedActivePlanEntry,
     pendingCreatedPlan: effectivePendingCreatedPlan,
@@ -1801,6 +2088,12 @@ function SchedulesScreenContent({
     authoritativePlans: workbench.authoritativePlans,
     authoritativeServerIds: workbench.authoritativeServerIds,
   });
+  const retainedFormPlan = useRetainActivePlan(
+    selectedPlan,
+    resolvedActivePlanEntry,
+    selectedPlanDeleted,
+  );
+  const activePlanEntry = resolveRunReaderPlan(resolvedActivePlanEntry, retainedFormPlan);
 
   useEffect(() => {
     if (!selectedPlanDeleted) {
@@ -1815,7 +2108,6 @@ function SchedulesScreenContent({
     }
   }, [isCompact, selectedPlanDeleted]);
 
-  const retainedFormPlan = useRetainFormPlan(selectedPlan, activePlanEntry, selectedPlanDeleted);
   const mutablePlanEntry = resolveMutablePlanEntry(
     activePlanEntry,
     workbench.authoritativeServerIds,
@@ -1846,25 +2138,36 @@ function SchedulesScreenContent({
     );
   }, [activePlanEntry, resolvedPlanRows]);
 
-  const activePlanHostCapability = activePlanEntry
-    ? (workbench.capabilityByServerId.get(activePlanEntry.serverId) ?? null)
-    : null;
-
-  const runsQuery = useScheduleWorkbenchRuns({
-    serverId: activePlanEntry?.serverId ?? null,
-    scheduleId: activePlanEntry?.plan.id ?? null,
-    hostCapability: activePlanHostCapability,
-    enabled: Boolean(activePlanEntry && !isCreateMode),
-    poll: Boolean(isFocused && activePlanEntry && !isCreateMode),
-  });
+  const { activePlanHostCapability, runsQuery } = useActivePlanRuns(
+    activePlanEntry,
+    workbench.capabilityByServerId,
+    isCreateMode,
+    isFocused,
+  );
 
   const activeRuns = useRetainSelectedRun(activePlanEntry, runsQuery.runs, selectedRunId);
+  const selectedRunBeyondLoadedPages = useLoadSelectedPlanRun(runsQuery, activeRuns, selectedRunId);
+
+  const handleSyncReconciledRun = useCallback(
+    (next: { serverId: string; scheduleId: string; runId: string }) => {
+      syncWorkbenchRoute({
+        serverId: next.serverId,
+        scheduleId: next.scheduleId,
+        runId: next.runId,
+        view: archiveRunId === next.runId ? "archive" : null,
+      });
+    },
+    [archiveRunId, syncWorkbenchRoute],
+  );
 
   useReconcileRunSelection({
     activePlanEntry,
     activeRuns,
+    isRunsSettling: runsQuery.isLoading || runsQuery.isFetching || selectedRunBeyondLoadedPages,
+    isCreateMode,
     selectedRunId,
     setSelectedRunId,
+    onSyncReconciledRun: handleSyncReconciledRun,
     pendingStartedRunRef,
   });
 
@@ -1894,21 +2197,59 @@ function SchedulesScreenContent({
           setPendingCreatedPlan(null);
           setCreatedDraftHandoff(null);
         }
+        const nextRunId = samePlan ? selectedRunId : (entry.plan.recentRuns[0]?.runId ?? null);
         setIsCreateMode(false);
         setArchiveRunId(null);
         setSelectedPlan({ serverId: entry.serverId, scheduleId: entry.plan.id });
         if (!samePlan) {
           pendingStartedRunRef.current = null;
-          setSelectedRunId(entry.plan.recentRuns[0]?.runId ?? null);
+          setSelectedRunId(nextRunId);
         }
+        syncWorkbenchRoute({
+          serverId: entry.serverId,
+          scheduleId: entry.plan.id,
+          runId: nextRunId,
+        });
         if (isCompact) {
           setCompactDetailTab("runs");
           setCompactView("detail");
         }
       })();
     },
-    [confirmDiscardIfDirty, isCompact, isCreateMode, selectedPlan],
+    [
+      confirmDiscardIfDirty,
+      isCompact,
+      isCreateMode,
+      selectedPlan,
+      selectedRunId,
+      syncWorkbenchRoute,
+    ],
   );
+
+  const handleSelectRun = useCallback(
+    (runId: string) => {
+      pendingStartedRunRef.current = null;
+      setArchiveRunId(null);
+      setSelectedRunId(runId);
+      const targetPlan = resolvePlanSelectionTarget(activePlanEntry, currentPlanRef.current);
+      if (targetPlan) {
+        syncWorkbenchRoute({
+          serverId: targetPlan.serverId,
+          scheduleId: targetPlan.scheduleId,
+          runId,
+        });
+      }
+    },
+    [activePlanEntry, syncWorkbenchRoute],
+  );
+
+  const handleTogglePlansRail = useCallback(() => {
+    setIsPlansRailCollapsed((collapsed) => !collapsed);
+  }, []);
+
+  const handleToggleRunsRail = useCallback(() => {
+    setIsRunsRailCollapsed((collapsed) => !collapsed);
+  }, []);
 
   const handleOpenCreate = useCallback(() => {
     if (!canCreatePlan) {
@@ -1963,7 +2304,15 @@ function SchedulesScreenContent({
     })();
   }, [activePlanEntry, confirmDiscardIfDirty, isCreateMode]);
 
-  const handleBackToListCompact = useCallback(() => {
+  const handleBackFromDetailCompact = useCallback(() => {
+    const target = resolveCompactDetailBackTarget({
+      compactDetailTab,
+      hasRuns: activeRuns.length > 0,
+    });
+    if (target === "runs") {
+      setCompactDetailTab("runs");
+      return;
+    }
     void (async () => {
       if (!(await confirmDiscardIfDirty())) {
         return;
@@ -1971,26 +2320,43 @@ function SchedulesScreenContent({
       setArchiveRunId(null);
       setCompactView("list");
     })();
-  }, [confirmDiscardIfDirty]);
+  }, [activeRuns.length, compactDetailTab, confirmDiscardIfDirty]);
 
   const handleOpenArchive = useCallback(
     (run: ScheduleWorkbenchRun) => {
       setSelectedRunId(run.runId);
       setArchiveRunId(run.runId);
+      const targetPlan = resolvePlanSelectionTarget(activePlanEntry, currentPlanRef.current);
+      if (targetPlan) {
+        syncWorkbenchRoute({
+          serverId: targetPlan.serverId,
+          scheduleId: targetPlan.scheduleId,
+          runId: run.runId,
+          view: "archive",
+        });
+      }
       if (isCompact) {
         setCompactView("archive");
       }
     },
-    [isCompact],
+    [activePlanEntry, isCompact, syncWorkbenchRoute],
   );
 
   const handleBackFromArchive = useCallback(() => {
     setArchiveRunId(null);
+    const targetPlan = resolvePlanSelectionTarget(activePlanEntry, currentPlanRef.current);
+    if (targetPlan) {
+      syncWorkbenchRoute({
+        serverId: targetPlan.serverId,
+        scheduleId: targetPlan.scheduleId,
+        runId: selectedRunId,
+      });
+    }
     if (isCompact) {
       setCompactView("detail");
       setCompactDetailTab("output");
     }
-  }, [isCompact]);
+  }, [activePlanEntry, isCompact, selectedRunId, syncWorkbenchRoute]);
 
   const handleRunNow = useCallback(() => {
     if (!mutablePlanEntry || mutations.isStartingRun) {
@@ -2008,6 +2374,7 @@ function SchedulesScreenContent({
         pendingStartedRunRef.current = { serverId, scheduleId: plan.id, runId };
         setArchiveRunId(null);
         setSelectedRunId(runId);
+        syncWorkbenchRoute({ serverId, scheduleId: plan.id, runId });
         if (isCompact) {
           setCompactView("detail");
           setCompactDetailTab("output");
@@ -2016,7 +2383,7 @@ function SchedulesScreenContent({
         toast.error(extractScheduleRpcErrorMessage(error));
       }
     })();
-  }, [isCompact, mutablePlanEntry, mutations, toast]);
+  }, [isCompact, mutablePlanEntry, mutations, syncWorkbenchRoute, toast]);
 
   const handleTogglePause = useCallback(() => {
     if (!mutablePlanEntry) {
@@ -2324,6 +2691,9 @@ function SchedulesScreenContent({
           compactView={compactView}
           isCreateMode={isCreateMode}
           isConfigOpen={isConfigOpen}
+          isPlansRailCollapsed={isPlansRailCollapsed}
+          isRunsRailCollapsed={isRunsRailCollapsed}
+          pollLiveResult={isFocused}
           prefersReducedMotion={prefersReducedMotion}
           activePlanEntry={activePlanEntry}
           retainedFormPlan={retainedFormPlan}
@@ -2345,12 +2715,14 @@ function SchedulesScreenContent({
           formProps={formProps}
           onBackFromConfig={handleBackFromConfigCompact}
           onBackFromArchive={handleBackFromArchive}
-          onBackToList={handleBackToListCompact}
+          onBackFromDetail={handleBackFromDetailCompact}
           onOpenConfig={handleOpenConfigCompact}
           onToggleConfigDesktop={handleToggleConfigDesktop}
+          onTogglePlansRail={handleTogglePlansRail}
+          onToggleRunsRail={handleToggleRunsRail}
           onRunNow={handleRunNow}
           onTogglePause={handleTogglePause}
-          onSelectRun={setSelectedRunId}
+          onSelectRun={handleSelectRun}
           onOpenArchive={handleOpenArchive}
           onCompactTabChange={setCompactDetailTab}
           onOpenCreate={handleOpenCreate}
@@ -2375,18 +2747,24 @@ function SchedulesScreenContent({
       compactView,
       handleBackFromArchive,
       handleBackFromConfigCompact,
-      handleBackToListCompact,
+      handleBackFromDetailCompact,
       handleDeleteActivePlan,
       handleDiscardConfig,
       handleOpenArchive,
       handleOpenConfigCompact,
       handleOpenCreate,
       handleRunNow,
+      handleSelectRun,
       handleToggleConfigDesktop,
       handleTogglePause,
+      handleTogglePlansRail,
+      handleToggleRunsRail,
       isCompact,
       isConfigOpen,
       isCreateMode,
+      isFocused,
+      isPlansRailCollapsed,
+      isRunsRailCollapsed,
       mutations,
       planListElement,
       prefersReducedMotion,
@@ -2737,7 +3115,7 @@ const styles = StyleSheet.create((theme) => ({
     backgroundColor: theme.colors.surface0,
   },
   leftRail: {
-    width: 276,
+    width: PLANS_RAIL_WIDTH,
     minWidth: 220,
     maxWidth: 300,
     flexShrink: 1,
@@ -2745,6 +3123,29 @@ const styles = StyleSheet.create((theme) => ({
     backgroundColor: theme.colors.surfaceSidebar,
     borderRightWidth: theme.borderWidth[1],
     borderRightColor: theme.colors.border,
+  },
+  leftRailCollapsed: {
+    width: 0,
+    minWidth: 0,
+    maxWidth: 0,
+    flexBasis: 0,
+    flexGrow: 0,
+    flexShrink: 0,
+    minHeight: 0,
+    borderRightWidth: 0,
+    overflow: "hidden",
+    pointerEvents: "none",
+    ...(isWeb ? { visibility: "hidden" as const } : {}),
+  },
+  leftRailInner: {
+    flex: 1,
+    minHeight: 0,
+    width: "100%",
+  },
+  leftRailInnerCollapsed: {
+    flex: 1,
+    minHeight: 0,
+    width: PLANS_RAIL_WIDTH,
   },
   centerAndRight: {
     flex: 1,

@@ -291,6 +291,13 @@ export class ScheduleSession {
             },
           });
           break;
+        case "schedule.workbench.cancel_run.request":
+          await this.scheduleService.cancelWorkbenchRun(request.scheduleId, request.runId);
+          this.host.emit({
+            type: "schedule.workbench.cancel_run.response",
+            payload: { requestId },
+          });
+          break;
         case "schedule.workbench.update_plan.request": {
           const { type: _type, requestId: _requestId, scheduleId, ...fields } = request;
           this.host.emit({

@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { Pressable, Text, View, type PressableStateCallbackType } from "react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -6,9 +13,13 @@ import type { AgentProvider } from "@getpaseo/protocol/agent-types";
 import type { AgentProfilePicker, AgentProfileSeed } from "@/agent-profiles";
 import { ComboboxTrigger } from "@/components/ui/combobox-trigger";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
+import { StatusBadge } from "@/components/ui/status-badge";
 import { Combobox, type ComboboxOption, type ComboboxProps } from "@/components/ui/combobox";
 import { ModelBrowser, ModelProviderGlyph, useModelBrowser } from "@/components/model-browser";
-import { resolveModelBrowserScrolling } from "@/components/model-browser-view";
+import {
+  resolveModelBrowserScrolling,
+  type ModelBrowserPendingSwitch,
+} from "@/components/model-browser-view";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { isNative, isWeb } from "@/constants/platform";
 import type { ProviderSelectorProvider } from "@/provider-selection/provider-selection";
@@ -55,6 +66,10 @@ interface CombinedModelSelectorProps {
   onClose?: () => void;
   onRetryProvider?: (provider: AgentProvider) => void;
   isRetryingProvider?: boolean;
+  onManageProviders?: () => void;
+  hasUninstalledProviders?: boolean;
+  pendingSwitch?: ModelBrowserPendingSwitch | null;
+  banner?: ReactNode;
   disabled?: boolean;
   serverId?: string | null;
   desktopPlacement?: ComboboxProps["desktopPlacement"];
@@ -75,6 +90,80 @@ interface CombinedModelSelectorProps {
   };
 }
 
+function resolvePendingTargetLabel(pendingSwitch: ModelBrowserPendingSwitch | null): string | null {
+  if (!pendingSwitch) return null;
+  return pendingSwitch.modelLabel ?? pendingSwitch.providerLabel ?? pendingSwitch.provider;
+}
+
+function DefaultModelSelectorTrigger({
+  anchorRef,
+  disabled,
+  onPress,
+  triggerStyle,
+  selectedModelLabel,
+  triggerLabel,
+  selectedProvider,
+  serverId,
+  toolbar,
+  pendingTargetLabel,
+}: {
+  anchorRef: React.RefObject<View | null>;
+  disabled: boolean;
+  onPress: () => void;
+  triggerStyle: ComponentProps<typeof ComboboxTrigger>["style"];
+  selectedModelLabel: string;
+  triggerLabel: string;
+  selectedProvider: string;
+  serverId: string | null;
+  toolbar: CombinedModelSelectorProps["toolbar"];
+  pendingTargetLabel: string | null;
+}) {
+  const { t } = useTranslation();
+  const { showCaret, tooltip } = toolbar ?? DEFAULT_TRIGGER_DECORATION;
+  return (
+    <ComboboxTrigger
+      ref={anchorRef}
+      collapsable={false}
+      disabled={disabled}
+      onPress={onPress}
+      style={triggerStyle}
+      accessibilityRole="button"
+      accessibilityLabel={t("modelSelector.selectedModel", {
+        model: selectedModelLabel,
+      })}
+      testID="combined-model-selector"
+      chevron={showCaret === false ? null : undefined}
+      tooltip={tooltip}
+    >
+      {selectedProvider.trim().length > 0 ? (
+        <View style={toolbar ? styles.toolbarGlyph : styles.glyph}>
+          <ModelProviderGlyph
+            provider={selectedProvider}
+            serverId={serverId}
+            size={toolbar?.glyph.size ?? ICON_SIZE.md}
+            strokeWidth={toolbar?.glyph.strokeWidth}
+            tone={toolbar?.glyph.tone}
+          />
+        </View>
+      ) : null}
+      <Text style={styles.triggerText} numberOfLines={1} ellipsizeMode="tail">
+        {triggerLabel}
+      </Text>
+      {pendingTargetLabel ? (
+        <View testID="combined-model-selector-pending-switch">
+          <StatusBadge
+            size="xs"
+            variant="warning"
+            label={t("topicWorkbench.modelSwitch.pendingTriggerBadge", {
+              target: pendingTargetLabel,
+            })}
+          />
+        </View>
+      ) : null}
+    </ComboboxTrigger>
+  );
+}
+
 export function CombinedModelSelector({
   providers,
   selectedProvider,
@@ -92,6 +181,10 @@ export function CombinedModelSelector({
   onClose,
   onRetryProvider,
   isRetryingProvider = false,
+  onManageProviders,
+  hasUninstalledProviders = false,
+  pendingSwitch = null,
+  banner,
   disabled = false,
   serverId = null,
   desktopPlacement,
@@ -211,6 +304,13 @@ export function CombinedModelSelector({
     [handleOpenChange, onEditProfile],
   );
 
+  const handleManageProviders = useCallback(() => {
+    handleOpenChange(false);
+    onManageProviders?.();
+  }, [handleOpenChange, onManageProviders]);
+
+  const pendingTargetLabel = resolvePendingTargetLabel(pendingSwitch);
+
   const selectorBody = isContentReady ? (
     <ModelBrowser
       state={browser}
@@ -221,6 +321,10 @@ export function CombinedModelSelector({
       onEditProfile={onEditProfile ? handleEditProfile : undefined}
       onRetryProvider={onRetryProvider}
       isRetryingProvider={isRetryingProvider}
+      onManageProviders={onManageProviders ? handleManageProviders : undefined}
+      hasUninstalledProviders={hasUninstalledProviders}
+      pendingSwitch={pendingSwitch}
+      banner={banner}
       scrolling={modelBrowserScrolling}
     />
   ) : (
@@ -229,8 +333,6 @@ export function CombinedModelSelector({
       <Text style={styles.sheetLoadingText}>{t("modelSelector.loadingSelector")}</Text>
     </View>
   );
-
-  const { showCaret, tooltip } = toolbar ?? DEFAULT_TRIGGER_DECORATION;
 
   return (
     <>
@@ -259,35 +361,18 @@ export function CombinedModelSelector({
           }
         </Pressable>
       ) : (
-        <ComboboxTrigger
-          ref={anchorRef}
-          collapsable={false}
+        <DefaultModelSelectorTrigger
+          anchorRef={anchorRef}
           disabled={disabled}
           onPress={handleTriggerPress}
-          style={triggerStyle}
-          accessibilityRole="button"
-          accessibilityLabel={t("modelSelector.selectedModel", {
-            model: browser.selectedModelLabel,
-          })}
-          testID="combined-model-selector"
-          chevron={showCaret === false ? null : undefined}
-          tooltip={tooltip}
-        >
-          {selectedProvider.trim().length > 0 ? (
-            <View style={toolbar ? styles.toolbarGlyph : styles.glyph}>
-              <ModelProviderGlyph
-                provider={selectedProvider}
-                serverId={serverId}
-                size={toolbar?.glyph.size ?? ICON_SIZE.md}
-                strokeWidth={toolbar?.glyph.strokeWidth}
-                tone={toolbar?.glyph.tone}
-              />
-            </View>
-          ) : null}
-          <Text style={styles.triggerText} numberOfLines={1} ellipsizeMode="tail">
-            {browser.triggerLabel}
-          </Text>
-        </ComboboxTrigger>
+          triggerStyle={triggerStyle}
+          selectedModelLabel={browser.selectedModelLabel}
+          triggerLabel={browser.triggerLabel}
+          selectedProvider={selectedProvider}
+          serverId={serverId}
+          toolbar={toolbar}
+          pendingTargetLabel={pendingTargetLabel}
+        />
       )}
       <Combobox
         options={EMPTY_COMBOBOX_OPTIONS}

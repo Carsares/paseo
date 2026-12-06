@@ -107,6 +107,7 @@ import {
   ScheduleWorkbenchListRunsRequestSchema,
   ScheduleWorkbenchGetRunResultRequestSchema,
   ScheduleWorkbenchStartRunRequestSchema,
+  ScheduleWorkbenchCancelRunRequestSchema,
   ScheduleWorkbenchUpdatePlanRequestSchema,
   ScheduleCreateResponseSchema,
   ScheduleListResponseSchema,
@@ -121,6 +122,7 @@ import {
   ScheduleWorkbenchListRunsResponseSchema,
   ScheduleWorkbenchGetRunResultResponseSchema,
   ScheduleWorkbenchStartRunResponseSchema,
+  ScheduleWorkbenchCancelRunResponseSchema,
   ScheduleWorkbenchUpdatePlanResponseSchema,
 } from "./schedule/rpc-schemas.js";
 import {
@@ -1030,6 +1032,16 @@ const conversationLimitFields = {
     .optional(),
 };
 
+export const PendingProviderSwitchSchema = z.object({
+  provider: AgentProviderSchema,
+  model: z.string().nullable().optional(),
+});
+
+export const ProviderSwitchFailureSchema = PendingProviderSwitchSchema.extend({
+  id: z.string(),
+  error: z.string(),
+});
+
 export const AgentSnapshotPayloadSchema = z.object({
   ...conversationLimitFields,
   id: z.string(),
@@ -1037,6 +1049,7 @@ export const AgentSnapshotPayloadSchema = z.object({
   cwd: z.string(),
   workspaceId: z.string().optional(),
   model: z.string().nullable(),
+  modelChangeRequiresNewSession: z.boolean().optional(),
   // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01. Built from controls + options.
   features: z.array(AgentFeatureSchema).optional(),
   /** Effective provider options: `config.json` defaults deep-merged with the agent's own. */
@@ -1055,6 +1068,8 @@ export const AgentSnapshotPayloadSchema = z.object({
   currentModeId: z.string().nullable(),
   availableModes: z.array(AgentModeSchema),
   pendingPermissions: z.array(AgentPermissionRequestPayloadSchema),
+  pendingProviderSwitch: PendingProviderSwitchSchema.optional(),
+  providerSwitchFailure: ProviderSwitchFailureSchema.optional(),
   pendingSubagentInbox: PendingSubagentInboxSchema.optional(),
   persistence: AgentPersistenceHandleSchema.nullable(),
   runtimeInfo: AgentRuntimeInfoSchema.optional(),
@@ -2688,6 +2703,8 @@ export const AgentProviderSwitchRequestMessageSchema = z.object({
   // Omitted switches keep the existing context handoff.
   context: z.literal("blank").optional(),
   onlyIfSilent: z.literal(true).optional(),
+  deferUntilIdle: z.literal(true).optional(),
+  modelReplacement: z.literal(true).optional(),
   requestId: z.string(),
 });
 export type AgentProviderSwitchRequestMessage = z.infer<
@@ -2701,6 +2718,7 @@ export const AgentProviderSwitchResponsePayloadSchema = z.object({
   agent: AgentSnapshotPayloadSchema.nullable(),
   error: z.string().nullable(),
   notice: AgentProviderNoticeSchema.nullable().optional(),
+  pendingProviderSwitch: PendingProviderSwitchSchema.optional(),
 });
 export type AgentProviderSwitchResponsePayload = z.infer<
   typeof AgentProviderSwitchResponsePayloadSchema
@@ -5788,6 +5806,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ScheduleWorkbenchListRunsRequestSchema,
   ScheduleWorkbenchGetRunResultRequestSchema,
   ScheduleWorkbenchStartRunRequestSchema,
+  ScheduleWorkbenchCancelRunRequestSchema,
   ScheduleWorkbenchUpdatePlanRequestSchema,
   LoopRunRequestSchema,
   LoopListRequestSchema,
@@ -6185,6 +6204,7 @@ export const ServerInfoStatusPayloadSchema = z
         agentSeamlessContextSwitch: z.boolean().optional(),
         // COMPAT(agentProviderSwitchBlankContext): added in v0.18.0, remove gate after 2027-06-01.
         agentProviderSwitchBlankContext: z.boolean().optional(),
+        agentProviderSwitchDeferred: z.boolean().optional(),
         // COMPAT(agentIdleArchiveV1): added in v0.18.0, remove gate after 2027-06-01.
         agentIdleArchiveV1: z.boolean().optional(),
         agentSideChat: z.boolean().optional(),
@@ -6205,6 +6225,7 @@ export const ServerInfoStatusPayloadSchema = z
         wholeTurnTimeline: z.boolean().optional(),
         agentTimelineLocate: z.boolean().optional(),
         scheduleWorkbench: z.boolean().optional(),
+        scheduleSessionReuse: z.boolean().optional(),
         // COMPAT(providerSubagentNesting): added in v0.7, remove gate after 2027-03-04.
         providerSubagentNesting: z.boolean().optional(),
         // COMPAT(workspacePinning): added in v0.1.107, remove gate after 2027-01-12.
@@ -10721,6 +10742,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   ScheduleWorkbenchListRunsResponseSchema,
   ScheduleWorkbenchGetRunResultResponseSchema,
   ScheduleWorkbenchStartRunResponseSchema,
+  ScheduleWorkbenchCancelRunResponseSchema,
   ScheduleWorkbenchUpdatePlanResponseSchema,
   LoopRunResponseSchema,
   LoopListResponseSchema,

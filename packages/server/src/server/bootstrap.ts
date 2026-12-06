@@ -1637,10 +1637,18 @@ export async function createPaseoDaemon(
   const createScheduleLocalWorkspaceExternal = async (input: {
     cwd: string;
     firstAgentContext: FirstAgentContext;
+    schedule?: { id: string; workspaceId: string };
   }) => {
     const workspace = await workspaceProvisioning.createWorkspaceForDirectory(
       input.cwd,
       resolveFirstAgentPromptTitle(input.firstAgentContext),
+      undefined,
+      input.schedule
+        ? {
+            workspaceId: input.schedule.workspaceId,
+            metadata: { "paseo.schedule-id": input.schedule.id },
+          }
+        : undefined,
     );
     workspaceAutoName.scheduleForDirectory({
       workspaceId: workspace.workspaceId,
@@ -1713,6 +1721,8 @@ export async function createPaseoDaemon(
     createPaseoWorktreeWorkspace: createSchedulePaseoWorktreeExternal,
     archiveWorkspace: archiveScheduleWorkspaceExternal,
     getWorkspace: (workspaceId) => workspaceRegistry.get(workspaceId),
+    assertWorkspaceAutomationAllowed: (workspaceId) =>
+      assertWorkspaceAutomationAllowedForWorkspace(workspaceRegistry, workspaceId),
   });
   await scheduleService.start();
 

@@ -2,7 +2,14 @@ import type { FetchAgentsEntry } from "@getpaseo/client/internal/daemon-client";
 import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
 import { clearArchiveAgentPending } from "@/hooks/use-archive-agent";
 import { queryClient } from "@/data/query-client";
-import type { Agent } from "@/stores/session-store";
+import { useSessionStore, type Agent } from "@/stores/session-store";
+import {
+  clearPendingProviderSwitchForAgent,
+  clearProviderSwitchAutoDrainPause,
+  hydratePendingProviderSwitchFromCache,
+  isProviderSwitchQueuePaused,
+  reconcileAgentProviderSwitchState,
+} from "@/composer/handoff-input-lock";
 import { normalizeAgentSnapshot, projectAgentSnapshot } from "@/utils/agent-snapshots";
 import { type AgentDirectoryDelta } from "@/utils/agent-directory-sync";
 import { reconcileAgentDirectory } from "@/utils/agent-directory-reconciliation";
@@ -58,8 +65,9 @@ export class AgentDirectoryReplica {
   commitCached(agents: Map<string, Agent>): void {
     const merged = this.storeProjection.commitCached(agents);
     this.members.clear();
-    for (const agentId of merged.keys()) {
+    for (const [agentId, agent] of merged) {
       this.members.add(agentId);
+      hydratePendingProviderSwitchFromCache(this.serverId, agent);
     }
   }
 
@@ -69,6 +77,7 @@ export class AgentDirectoryReplica {
     if (this.members.has(agent.id)) return false;
     this.members.add(agent.id);
     this.storeProjection.accept(agent);
+    hydratePendingProviderSwitchFromCache(this.serverId, agent);
     this.storeProjection.publishActivity(agent);
     return true;
   }
@@ -87,6 +96,7 @@ export class AgentDirectoryReplica {
       projectPlacement: timelineAgent.projectPlacement ?? existing?.projectPlacement,
     };
     const accepted = this.storeProjection.accept(normalized);
+    reconcileAgentProviderSwitchState(this.serverId, existing, accepted);
     this.members.add(accepted.id);
     this.storeProjection.replacePendingPermissions(accepted);
     this.storeProjection.publishActivity(accepted);
@@ -98,16 +108,24 @@ export class AgentDirectoryReplica {
   }
 
   applyDelta(delta: AgentDirectoryDelta): void {
-    const before = this.members.has(delta.kind === "remove" ? delta.agentId : delta.agent.id);
+    const targetId = delta.kind === "remove" ? delta.agentId : delta.agent.id;
+    const before = this.members.has(targetId);
+    const previousAgent = this.storeProjection.get(targetId);
     const result = this.storeProjection.applyDelta(delta);
     if (delta.kind === "remove") {
       this.members.delete(delta.agentId);
       this.advance(delta.agentId);
+      clearPendingProviderSwitchForAgent(this.serverId, delta.agentId);
     } else {
       this.members.add(delta.agent.id);
       if (!before) this.advance(delta.agent.id);
     }
-    if (result.stoppedRunning) this.onStoppedRunning(result.agentId);
+    const transition = result.agent
+      ? reconcileAgentProviderSwitchState(this.serverId, previousAgent, result.agent)
+      : null;
+    if (result.stoppedRunning && !transition?.suppressAutoDrain) {
+      this.onStoppedRunning(result.agentId);
+    }
     this.persist(
       result.agent
         ? [this.agentUpsert(result.agent)]
@@ -116,7 +134,9 @@ export class AgentDirectoryReplica {
   }
 
   accept(agent: Agent): Agent {
+    const previousAgent = this.storeProjection.get(agent.id);
     const accepted = this.storeProjection.accept(agent);
+    reconcileAgentProviderSwitchState(this.serverId, previousAgent, accepted);
     this.members.add(accepted.id);
     this.persist([this.agentUpsert(accepted)]);
     return accepted;
@@ -128,6 +148,8 @@ export class AgentDirectoryReplica {
     persist = true,
   ): Map<string, Agent> {
     const previous = this.storeProjection.snapshot();
+    const previousDetails =
+      useSessionStore.getState().sessions[this.serverId]?.agentDetails ?? new Map<string, Agent>();
     const reconciled = reconcileAgentDirectory({ snapshot: entries, deltas });
     const nextIds = new Set(reconciled.map((entry) => entry.agent.id));
     for (const agentId of this.pendingCacheReads) {
@@ -140,17 +162,21 @@ export class AgentDirectoryReplica {
       if (!this.members.has(agentId)) this.advance(agentId);
     }
     for (const agentId of previous.keys()) {
-      if (!nextIds.has(agentId)) this.storeProjection.removeFromDirectory(agentId);
+      if (!nextIds.has(agentId)) {
+        this.storeProjection.removeFromDirectory(agentId);
+        clearPendingProviderSwitchForAgent(this.serverId, agentId);
+      }
     }
     this.members.clear();
     this.pendingCacheReads.clear();
     for (const agentId of nextIds) this.members.add(agentId);
     const agents = this.storeProjection.replaceFetched(reconciled);
-    for (const [agentId, previousAgent] of previous) {
-      if (previousAgent.turn.phase === "open" && agents.get(agentId)?.turn.phase === "idle") {
-        this.onStoppedRunning(agentId);
-      }
-    }
+    const suppressedAutoDrainIds = this.reconcileCommittedProviderSwitches(
+      previous,
+      previousDetails,
+      agents,
+    );
+    this.notifyStoppedRunningAgents(previous, agents, suppressedAutoDrainIds);
     if (persist) {
       this.persist([
         ...Array.from(previous.keys())
@@ -160,6 +186,36 @@ export class AgentDirectoryReplica {
       ]);
     }
     return agents;
+  }
+
+  private reconcileCommittedProviderSwitches(
+    previous: ReadonlyMap<string, Agent>,
+    previousDetails: ReadonlyMap<string, Agent>,
+    agents: ReadonlyMap<string, Agent>,
+  ): Set<string> {
+    const suppressedAutoDrainIds = new Set<string>();
+    for (const [agentId, nextAgent] of agents) {
+      const previousAgent = previous.get(agentId) ?? previousDetails.get(agentId);
+      const transition = reconcileAgentProviderSwitchState(this.serverId, previousAgent, nextAgent);
+      if (transition.suppressAutoDrain) suppressedAutoDrainIds.add(agentId);
+    }
+    return suppressedAutoDrainIds;
+  }
+
+  private notifyStoppedRunningAgents(
+    previous: ReadonlyMap<string, Agent>,
+    agents: ReadonlyMap<string, Agent>,
+    suppressedAutoDrainIds: ReadonlySet<string>,
+  ): void {
+    for (const [agentId, previousAgent] of previous) {
+      if (
+        previousAgent.turn.phase === "open" &&
+        agents.get(agentId)?.turn.phase === "idle" &&
+        !suppressedAutoDrainIds.has(agentId)
+      ) {
+        this.onStoppedRunning(agentId);
+      }
+    }
   }
 
   commitChanges(
@@ -199,6 +255,7 @@ export class AgentDirectoryReplica {
   archive(agentId: string, archivedAt: string): void {
     this.advance(agentId);
     const archived = this.storeProjection.archive(agentId, archivedAt);
+    clearPendingProviderSwitchForAgent(this.serverId, agentId);
     if (archived) this.persist([this.agentUpsert(archived)]);
     clearArchiveAgentPending({ queryClient, serverId: this.serverId, agentId });
   }
@@ -207,6 +264,7 @@ export class AgentDirectoryReplica {
     this.members.delete(agentId);
     this.advance(agentId);
     this.storeProjection.remove(agentId);
+    clearPendingProviderSwitchForAgent(this.serverId, agentId);
     this.persist([{ kind: "agent", type: "delete", id: agentId }]);
   }
 
@@ -214,11 +272,25 @@ export class AgentDirectoryReplica {
     agentId: string,
     transition: TurnLivenessTransition | readonly TurnLivenessTransition[],
   ): void {
-    const wasRunning = this.storeProjection.get(agentId)?.turn.phase === "open";
+    const previous = this.storeProjection.get(agentId);
+    const wasRunning = previous?.turn.phase === "open";
     const accepted = this.storeProjection.applyTurn(agentId, transition);
     if (!accepted) return;
+    if (
+      previous?.turn.phase === "idle" &&
+      accepted.turn.phase === "open" &&
+      !accepted.pendingProviderSwitch
+    ) {
+      clearProviderSwitchAutoDrainPause(this.serverId, agentId);
+    }
     this.persist([this.agentUpsert(accepted)]);
-    if (wasRunning && accepted.turn.phase === "idle") this.onStoppedRunning(agentId);
+    if (
+      wasRunning &&
+      accepted.turn.phase === "idle" &&
+      !isProviderSwitchQueuePaused(this.serverId, agentId, accepted)
+    ) {
+      this.onStoppedRunning(agentId);
+    }
   }
 
   private agentUpsert(agent: Agent): DirectoryReplicaMutation {

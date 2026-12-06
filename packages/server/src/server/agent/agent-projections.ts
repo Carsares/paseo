@@ -179,6 +179,7 @@ export function toAgentPayload(
     cwd: agent.cwd,
     ...(agent.workspaceId ? { workspaceId: agent.workspaceId } : {}),
     model: agent.config.model ?? null,
+    modelChangeRequiresNewSession: agent.session ? !agent.session.setModel : undefined,
     thinkingOptionId,
     effectiveThinkingOptionId,
     ...(runtimeInfo ? { runtimeInfo } : {}),

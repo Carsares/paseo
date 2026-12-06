@@ -3159,6 +3159,7 @@ export class Session {
     const storedRecord = await this.agentStorage.get(payload.id);
     payload.title = storedRecord?.title ?? null;
     payload.archivedAt = storedRecord?.archivedAt ?? null;
+    this.projectProviderSwitchState(payload, storedRecord);
     if (!payload.internal && !storedRecord?.internal && !payload.archivedAt) {
       payload.backgroundWork = this.agentManager.getAgentBackgroundWorkSummary(payload.id);
     }
@@ -3173,13 +3174,27 @@ export class Session {
     record: StoredAgentRecord,
     registeredProviderIds = new Set(this.providerSnapshotManager.listRegisteredProviderIds()),
   ): AgentSnapshotPayload {
-    return buildStoredAgentPayload(
+    const payload = buildStoredAgentPayload(
       record,
       registeredProviderIds,
       (provider, own) => this.agentManager.effectiveOptionsFor(provider, own),
       this.agentManager.getAgentBackgroundWorkSummary(record.id),
       (provider) => this.agentManager.adapterOf(provider),
     );
+    this.projectProviderSwitchState(payload, record);
+    return payload;
+  }
+
+  private projectProviderSwitchState(
+    payload: AgentSnapshotPayload,
+    record: StoredAgentRecord | null,
+  ): void {
+    if (!record || record.archivedAt) return;
+    if (record.pendingProviderSwitch) {
+      const { provider, model } = record.pendingProviderSwitch.target;
+      payload.pendingProviderSwitch = { provider, model };
+    }
+    payload.providerSwitchFailure = record.providerSwitchFailure;
   }
 
   private isProviderVisibleToClient(provider: string): boolean {
@@ -5956,6 +5971,7 @@ export class Session {
       case "schedule.workbench.list_runs.request":
       case "schedule.workbench.get_run_result.request":
       case "schedule.workbench.start_run.request":
+      case "schedule.workbench.cancel_run.request":
       case "schedule.workbench.update_plan.request":
         return this.scheduleSession.handleScheduleWorkbenchRequest(msg);
       default:
@@ -13621,14 +13637,26 @@ export class Session {
       }
       const workspace =
         msg.context === "blank" ? await this.requireResidentOperationWorkspace(agentId) : null;
-      const input = workspace ? { ...msg, expectedWorkspaceId: workspace.workspaceId } : msg;
+      const { type: _type, agentId: _agentId, requestId: _requestId, ...options } = msg;
+      const input = {
+        ...options,
+        ...(workspace && { expectedWorkspaceId: workspace.workspaceId }),
+      };
       const { agent, notice } = await this.agentManager.switchAgentProvider(agentId, input);
       const payload = await this.buildAgentPayload(agent);
       await this.agentUpdates.forwardLiveAgent(agent);
       this.emitForSource(
         {
           type: "agent.provider.switch.response",
-          payload: { requestId, agentId, accepted: true, agent: payload, error: null, notice },
+          payload: {
+            requestId,
+            agentId,
+            accepted: true,
+            agent: payload,
+            error: null,
+            notice,
+            pendingProviderSwitch: payload.pendingProviderSwitch,
+          },
         },
         source,
       );

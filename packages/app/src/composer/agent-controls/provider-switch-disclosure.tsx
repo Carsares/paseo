@@ -16,11 +16,12 @@ import {
 
 interface ProviderSwitchDisclosureModalProps {
   plan: CrossProviderSwitchDisclosurePlan | null;
-  /** Live subscribed turn-running state so confirm re-enables automatically once a turn settles. */
+  /** Live subscribed turn-running state so confirm and timing stay accurate without reopening. */
   isRunning?: boolean;
   pending: boolean;
   onCancel: () => void;
   onConfirm: (contextMode: CrossProviderContextMode) => void;
+  onOpenHostSettings?: () => void;
 }
 
 function outboundItemKey(item: CrossProviderOutboundItem) {
@@ -42,18 +43,88 @@ function outboundItemKey(item: CrossProviderOutboundItem) {
   }
 }
 
+function formatEndpointLabel(providerLabel: string, modelLabel: string | null): string {
+  return modelLabel ? `${providerLabel} · ${modelLabel}` : providerLabel;
+}
+
+function resolveTimingCopyKey(
+  plan: CrossProviderSwitchDisclosurePlan,
+  isRunning: boolean,
+):
+  | "topicWorkbench.modelSwitch.switchTimingSilentConfig"
+  | "topicWorkbench.modelSwitch.switchTimingAfterTurn"
+  | "topicWorkbench.modelSwitch.switchTimingBlockedLegacy"
+  | "topicWorkbench.modelSwitch.switchTimingImmediate" {
+  if (plan.isSilentSeat) return "topicWorkbench.modelSwitch.switchTimingSilentConfig";
+  if (isRunning) {
+    return plan.supportsDeferredSwitch
+      ? "topicWorkbench.modelSwitch.switchTimingAfterTurn"
+      : "topicWorkbench.modelSwitch.switchTimingBlockedLegacy";
+  }
+  return "topicWorkbench.modelSwitch.switchTimingImmediate";
+}
+
 function DisclosureAlerts({
   plan,
   isRunning,
+  onOpenHostSettings,
 }: {
   plan: CrossProviderSwitchDisclosurePlan;
   isRunning: boolean;
+  onOpenHostSettings?: () => void;
 }) {
   const { t } = useTranslation();
+  const canDeferWhileRunning = isRunning && plan.supportsDeferredSwitch;
+  const blockedOnLegacyRunning = isRunning && !plan.supportsDeferredSwitch;
+  const existingTarget = plan.existingPendingSwitch
+    ? formatEndpointLabel(
+        plan.existingPendingSwitch.providerLabel,
+        plan.existingPendingSwitch.modelLabel,
+      )
+    : null;
+
   return (
     <>
-      {isRunning ? (
-        <Alert variant="warning" title={t("topicWorkbench.modelSwitch.runningWaitNote")} />
+      {canDeferWhileRunning ? (
+        <Alert
+          variant="info"
+          title={t("topicWorkbench.modelSwitch.runningDeferNote")}
+          testID="provider-switch-running-defer-alert"
+        />
+      ) : null}
+
+      {blockedOnLegacyRunning ? (
+        <Alert
+          variant="warning"
+          title={t("topicWorkbench.modelSwitch.runningWaitLegacyHostNote")}
+          testID="provider-switch-running-legacy-alert"
+        >
+          {onOpenHostSettings ? (
+            <Button
+              variant="outline"
+              size="sm"
+              onPress={onOpenHostSettings}
+              testID="provider-switch-update-host"
+            >
+              {t("topicWorkbench.modelSwitch.restrictionUpdateHostAction")}
+            </Button>
+          ) : null}
+        </Alert>
+      ) : null}
+
+      {existingTarget ? (
+        <Alert
+          variant={plan.existingPendingSwitch?.matchesTarget ? "info" : "warning"}
+          title={t(
+            plan.existingPendingSwitch?.matchesTarget
+              ? "topicWorkbench.modelSwitch.existingPendingSameTargetNote"
+              : "topicWorkbench.modelSwitch.existingPendingSwitchNote",
+            {
+              target: existingTarget,
+            },
+          )}
+          testID="provider-switch-existing-pending-alert"
+        />
       ) : null}
 
       {plan.isSilentSeat ? (
@@ -104,12 +175,74 @@ function DisclosureAlerts({
   );
 }
 
+function SwitchDetailsCard({
+  plan,
+  isRunning,
+}: {
+  plan: CrossProviderSwitchDisclosurePlan;
+  isRunning: boolean;
+}) {
+  const { t } = useTranslation();
+  const sourceLabel = formatEndpointLabel(plan.sourceProviderLabel, plan.sourceModelLabel);
+  const targetLabel = formatEndpointLabel(plan.targetProviderLabel, plan.targetModelLabel || null);
+  const draftLine =
+    plan.hasUnsentDraft || plan.draftAttachmentsCount > 0
+      ? t("topicWorkbench.modelSwitch.localStateDraftDetails", {
+          attachments: plan.draftAttachmentsCount,
+        })
+      : t("topicWorkbench.modelSwitch.localStatePreserved");
+  const showQueueLine = plan.queuedMessagesCount > 0 || (isRunning && plan.supportsDeferredSwitch);
+  const queueLine =
+    plan.queuedMessagesCount > 0
+      ? t("topicWorkbench.modelSwitch.localStateQueuePausedCount", {
+          count: plan.queuedMessagesCount,
+        })
+      : t("topicWorkbench.modelSwitch.localStateQueuePaused");
+
+  return (
+    <View style={styles.section} testID="provider-switch-summary-card">
+      <Text style={styles.sectionLabel}>{t("topicWorkbench.modelSwitch.switchDetailsTitle")}</Text>
+      <View style={styles.card}>
+        <View style={styles.outboundRow} testID="provider-switch-target-summary">
+          <Text style={styles.outboundText}>
+            {t("topicWorkbench.modelSwitch.switchTargetRow", {
+              source: sourceLabel,
+              target: targetLabel,
+            })}
+          </Text>
+        </View>
+        {plan.targetProfileName ? (
+          <View style={[styles.outboundRow, styles.rowBorder]} testID="provider-switch-preset">
+            <Text style={styles.outboundText}>
+              {t("topicWorkbench.modelSwitch.switchPresetRow", {
+                preset: plan.targetProfileName,
+              })}
+            </Text>
+          </View>
+        ) : null}
+        <View style={[styles.outboundRow, styles.rowBorder]} testID="provider-switch-timing">
+          <Text style={styles.outboundText}>{t(resolveTimingCopyKey(plan, isRunning))}</Text>
+        </View>
+        <View style={[styles.outboundRow, styles.rowBorder]} testID="provider-switch-local-state">
+          <Text style={styles.outboundText}>{draftLine}</Text>
+        </View>
+        {showQueueLine ? (
+          <View style={[styles.outboundRow, styles.rowBorder]} testID="provider-switch-queue-state">
+            <Text style={styles.outboundText}>{queueLine}</Text>
+          </View>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
 export function ProviderSwitchDisclosureModal({
   plan,
   isRunning,
   pending,
   onCancel,
   onConfirm,
+  onOpenHostSettings,
 }: ProviderSwitchDisclosureModalProps) {
   const { t } = useTranslation();
   const isCompact = useIsCompactFormFactor();
@@ -169,7 +302,8 @@ export function ProviderSwitchDisclosureModal({
   }
 
   const effectiveIsRunning = isRunning ?? plan.isRunning;
-  const confirmDisabled = pending || effectiveIsRunning;
+  const canDeferWhileRunning = effectiveIsRunning && plan.supportsDeferredSwitch;
+  const confirmDisabled = pending || (effectiveIsRunning && !plan.supportsDeferredSwitch);
 
   return (
     <AdaptiveModalSheet
@@ -180,7 +314,13 @@ export function ProviderSwitchDisclosureModal({
       testID="provider-switch-disclosure-sheet"
     >
       <View style={styles.body}>
-        <DisclosureAlerts plan={plan} isRunning={effectiveIsRunning} />
+        <DisclosureAlerts
+          plan={plan}
+          isRunning={effectiveIsRunning}
+          onOpenHostSettings={onOpenHostSettings}
+        />
+
+        <SwitchDetailsCard plan={plan} isRunning={effectiveIsRunning} />
 
         {!plan.isSilentSeat ? (
           <View style={styles.section}>
@@ -267,7 +407,9 @@ export function ProviderSwitchDisclosureModal({
             onPress={handleConfirm}
             testID="provider-switch-confirm"
           >
-            {t("topicWorkbench.modelSwitch.confirmSwitch")}
+            {canDeferWhileRunning
+              ? t("topicWorkbench.modelSwitch.confirmDeferredSwitch")
+              : t("topicWorkbench.modelSwitch.confirmSwitch")}
           </Button>
         </View>
       </View>

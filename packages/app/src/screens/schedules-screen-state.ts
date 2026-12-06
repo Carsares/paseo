@@ -19,6 +19,75 @@ export interface CreatedDraftHandoffState {
   formRevision: number;
 }
 
+export interface SelfRouteSyncState {
+  latestEmittedSig: string | null;
+  inFlightSigs: readonly string[];
+}
+
+export const EMPTY_SELF_ROUTE_SYNC_STATE: SelfRouteSyncState = {
+  latestEmittedSig: null,
+  inFlightSigs: [],
+};
+
+const MAX_IN_FLIGHT_ROUTE_SIGS = 16;
+
+export function recordEmittedRouteSignature(
+  state: SelfRouteSyncState,
+  sig: string,
+): SelfRouteSyncState {
+  const nextSigs = [...state.inFlightSigs.filter((entry) => entry !== sig), sig].slice(
+    -MAX_IN_FLIGHT_ROUTE_SIGS,
+  );
+  return {
+    latestEmittedSig: sig,
+    inFlightSigs: nextSigs,
+  };
+}
+
+export function consumeIncomingRouteSignature(input: {
+  state: SelfRouteSyncState;
+  incomingSig: string;
+  currentSelectionSig: string;
+}): { action: "apply" | "ignore"; nextState: SelfRouteSyncState } {
+  const { state, incomingSig, currentSelectionSig } = input;
+  if (incomingSig === currentSelectionSig) {
+    return {
+      action: "ignore",
+      nextState:
+        incomingSig === state.latestEmittedSig
+          ? EMPTY_SELF_ROUTE_SYNC_STATE
+          : {
+              ...state,
+              inFlightSigs: state.inFlightSigs.filter((entry) => entry !== incomingSig),
+            },
+    };
+  }
+  const matchIndex = state.inFlightSigs.indexOf(incomingSig);
+  if (matchIndex >= 0) {
+    return {
+      action: "ignore",
+      nextState: {
+        ...state,
+        inFlightSigs: state.inFlightSigs.slice(matchIndex + 1),
+      },
+    };
+  }
+  return {
+    action: "apply",
+    nextState: EMPTY_SELF_ROUTE_SYNC_STATE,
+  };
+}
+
+export function resolveCompactDetailBackTarget(input: {
+  compactDetailTab: "runs" | "output";
+  hasRuns: boolean;
+}): "runs" | "list" {
+  if (input.compactDetailTab === "output" && input.hasRuns) {
+    return "runs";
+  }
+  return "list";
+}
+
 export function resolveSchedulesScreenBodyState(input: {
   loadState: AggregateLoadState<AggregatedSchedule>;
   showLoadError: boolean;

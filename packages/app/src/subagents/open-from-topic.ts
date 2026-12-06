@@ -24,6 +24,8 @@ export interface OpenSubagentFromTopicInput {
   promptPreview?: string;
   parentTabId?: string | null;
   location?: "side" | "main";
+  /** Opens directly as a workspace tab instead of a compact preview sheet so composer controls are immediately available. */
+  asTab?: boolean;
 }
 
 export interface TopicDetailTab {
@@ -89,19 +91,24 @@ function resolveTargetWorkspacePlacement(input: {
   destinationServerId: string;
   sourceWorkspaceId: string | null;
   targetAgentId: string;
-}): { targetWorkspaceId: string | null; canOpenInSourceWorkspace: boolean } {
+}): {
+  targetWorkspaceId: string | null;
+  canOpenInSourceWorkspace: boolean;
+  isArchived: boolean;
+} {
   const session = useSessionStore.getState().sessions[input.destinationServerId];
   const agent =
     session?.agents.get(input.targetAgentId) ?? session?.agentDetails.get(input.targetAgentId);
   const targetWorkspaceId = normalizeWorkspaceOpaqueId(agent?.workspaceId);
+  const isArchived = Boolean(agent?.archivedAt);
   if (input.destinationServerId !== input.sourceServerId || !input.sourceWorkspaceId) {
-    return { targetWorkspaceId, canOpenInSourceWorkspace: false };
+    return { targetWorkspaceId, canOpenInSourceWorkspace: false, isArchived };
   }
   const canOpenInSourceWorkspace =
     targetWorkspaceId !== null
       ? targetWorkspaceId === input.sourceWorkspaceId
       : !(session?.hasHydratedAgents && !agent);
-  return { targetWorkspaceId, canOpenInSourceWorkspace };
+  return { targetWorkspaceId, canOpenInSourceWorkspace, isArchived };
 }
 
 /**
@@ -109,14 +116,17 @@ function resolveTargetWorkspacePlacement(input: {
  * restore the user back to the originating topic card on desktop or compact layouts.
  */
 export function openSubagentFromTopic(input: OpenSubagentFromTopicInput): string | null {
+  const targetAgentId = input.targetAgentId.trim();
+  if (!targetAgentId) return null;
   const destinationServerId = input.targetServerId ?? input.serverId;
   const sourceWorkspaceId = normalizeWorkspaceOpaqueId(input.workspaceId);
-  const { targetWorkspaceId, canOpenInSourceWorkspace } = resolveTargetWorkspacePlacement({
-    sourceServerId: input.serverId,
-    destinationServerId,
-    sourceWorkspaceId,
-    targetAgentId: input.targetAgentId,
-  });
+  const { targetWorkspaceId, canOpenInSourceWorkspace, isArchived } =
+    resolveTargetWorkspacePlacement({
+      sourceServerId: input.serverId,
+      destinationServerId,
+      sourceWorkspaceId,
+      targetAgentId,
+    });
   const anchor = buildReturnTopicAnchor(input);
   const store = useTopicStreamViewStore.getState();
 
@@ -126,18 +136,31 @@ export function openSubagentFromTopic(input: OpenSubagentFromTopicInput): string
       workspaceId: sourceWorkspaceId,
     });
     if (workspaceKey) {
-      const tabId = openWorkspaceTargetAtLocation({
-        workspaceKey,
-        target: { kind: "agent", agentId: input.targetAgentId },
-        location: input.location ?? "side",
-        subagentPreview: true,
-        parentTabId: input.parentTabId,
-      });
+      const target = { kind: "agent", agentId: targetAgentId } as const;
+      const openAsFullTab = input.asTab === true || isArchived;
+      const tabId = openAsFullTab
+        ? revealWorkspaceTab(
+            workspaceKey,
+            useWorkspaceLayoutStore.getState().openTab({
+              workspaceKey,
+              target,
+              intent: "reveal",
+              asTab: true,
+              parentTabId: input.parentTabId ?? undefined,
+            }),
+          )
+        : openWorkspaceTargetAtLocation({
+            workspaceKey,
+            target,
+            location: input.location ?? "side",
+            subagentPreview: true,
+            parentTabId: input.parentTabId,
+          });
       if (tabId) {
         const key = topicDetailTabKey(
           useWorkspaceLayoutStore.getState(),
           { serverId: destinationServerId, workspaceId: sourceWorkspaceId, tabId },
-          input.targetAgentId,
+          targetAgentId,
         );
         if (key) store.setReturnTopicAnchor(key, anchor);
       }
@@ -145,10 +168,10 @@ export function openSubagentFromTopic(input: OpenSubagentFromTopicInput): string
     }
   }
 
-  store.setReturnTopicAnchor(buildTopicAgentKey(destinationServerId, input.targetAgentId), anchor);
+  store.setReturnTopicAnchor(buildTopicAgentKey(destinationServerId, targetAgentId), anchor);
   navigateToAgent({
     serverId: destinationServerId,
-    agentId: input.targetAgentId,
+    agentId: targetAgentId,
     workspaceId:
       destinationServerId === input.serverId ? (targetWorkspaceId ?? undefined) : undefined,
     asTab: true,

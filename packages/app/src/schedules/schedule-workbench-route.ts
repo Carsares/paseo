@@ -15,6 +15,36 @@ export interface SchedulePlanSelection {
   scheduleId: string;
 }
 
+export interface ScheduleWorkbenchRouteHref {
+  pathname: "/schedules";
+  params: {
+    serverId: string;
+    scheduleId: string;
+    runId?: string;
+    view?: ScheduleWorkbenchRouteView;
+  };
+}
+
+export function buildScheduleWorkbenchRouteHref(input: {
+  serverId: string;
+  scheduleId: string;
+  runId?: string | null;
+  view?: ScheduleWorkbenchRouteView | null;
+}): ScheduleWorkbenchRouteHref {
+  const runId = input.runId?.trim() || null;
+  const view: ScheduleWorkbenchRouteView | null =
+    runId !== null && input.view === "archive" ? "archive" : null;
+  return {
+    pathname: "/schedules",
+    params: {
+      serverId: input.serverId,
+      scheduleId: input.scheduleId,
+      ...(runId ? { runId } : {}),
+      ...(view ? { view } : {}),
+    },
+  };
+}
+
 function readSingleParam(value: string | string[] | undefined): string | null {
   const raw = Array.isArray(value) ? value[0] : value;
   if (typeof raw !== "string") {
@@ -73,15 +103,20 @@ export function findPlanInHostScope(
 
 /**
  * Preserve reading focus across list refreshes:
+ * - If `preserveMissingSelection` is true and a `currentRunId` is set, keep it pinned while
+ *   background data settles so deep links and newly triggered runs are not clobbered.
  * - If the current selected run still exists in `runs`, keep it pinned.
- * - Otherwise, if an explicit `preferredRunId` exists, pick it.
  * - Otherwise fall back to the first (most recent) run, or `null`.
  */
 export function reconcileSelectedRunId(input: {
   currentRunId: string | null;
   runs: readonly ScheduleWorkbenchRun[];
+  preserveMissingSelection?: boolean;
 }): string | null {
-  const { currentRunId, runs } = input;
+  const { currentRunId, runs, preserveMissingSelection = false } = input;
+  if (currentRunId && preserveMissingSelection) {
+    return currentRunId;
+  }
   if (runs.length === 0) {
     return null;
   }

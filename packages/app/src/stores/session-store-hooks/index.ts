@@ -97,10 +97,13 @@ export function useWorkspaceDirectory(
 export function useWorkspaceStructure(
   serverIds: string[],
   workspaceSort?: WorkspaceSort,
+  options?: { excludeScheduleWorkspaces?: boolean },
 ): WorkspaceStructure {
+  const excludeScheduleWorkspaces = options?.excludeScheduleWorkspaces ?? false;
   const selectProjects = useMemo(
-    () => createWorkspaceStructureProjectsSelector(serverIds, workspaceSort),
-    [serverIds, workspaceSort],
+    () =>
+      createWorkspaceStructureProjectsSelector(serverIds, workspaceSort, excludeScheduleWorkspaces),
+    [excludeScheduleWorkspaces, serverIds, workspaceSort],
   );
   const projects = useStoreWithEqualityFn(
     useSessionStore,

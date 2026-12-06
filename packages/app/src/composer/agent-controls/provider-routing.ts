@@ -6,6 +6,8 @@ import {
 
 interface AgentControlsSelectorProvidersInput {
   canSwitchProvider: boolean;
+  /** Decouples catalog visibility from idle/switchability so CLIs remain browsable while running or restricted. */
+  canBrowseProviders?: boolean;
   agentProvider: string | undefined;
   snapshotEntries: ProviderSnapshotEntry[] | undefined;
   snapshotSelectedEntry: ProviderSnapshotEntry | null;
@@ -20,7 +22,8 @@ export function resolveAgentControlsSelectorProviders(
   const singleProviderList = input.snapshotSelectedEntry
     ? [buildSelectorProvider(input.snapshotSelectedEntry, input.isConnected)]
     : input.fallbackProviders;
-  if (!input.canSwitchProvider) {
+  const allowCatalog = input.canBrowseProviders ?? input.canSwitchProvider;
+  if (!allowCatalog) {
     return singleProviderList;
   }
 
@@ -35,6 +38,8 @@ export function resolveAgentControlsSelectorProviders(
 
 interface AgentControlsProfileProvidersInput {
   canSwitchProvider: boolean;
+  /** Decouples preset catalog visibility from idle/switchability. */
+  canBrowseProviders?: boolean;
   agentProvider: string | undefined;
   snapshotEntries: ProviderSnapshotEntry[] | undefined;
 }
@@ -42,8 +47,9 @@ interface AgentControlsProfileProvidersInput {
 export function resolveAgentControlsProfileProviders(
   input: AgentControlsProfileProvidersInput,
 ): string[] {
-  const { agentProvider, canSwitchProvider, snapshotEntries } = input;
-  if (!canSwitchProvider) {
+  const { agentProvider, canBrowseProviders, canSwitchProvider, snapshotEntries } = input;
+  const allowCatalog = canBrowseProviders ?? canSwitchProvider;
+  if (!allowCatalog) {
     return agentProvider ? [agentProvider] : [];
   }
 

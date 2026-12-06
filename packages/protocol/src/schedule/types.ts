@@ -32,6 +32,7 @@ export const ScheduleTargetSchema = z.discriminatedUnion("type", [
       thinkingOptionId: z.string().trim().min(1).optional(),
       archiveOnFinish: z.boolean().optional(),
       isolation: z.enum(["local", "worktree"]).optional(),
+      executionMode: z.enum(["new-session", "reuse-session"]).optional(),
       title: z.string().trim().min(1).nullable().optional(),
       providerOptions: z.record(z.string(), z.unknown()).optional(),
       // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01. Folded into providerOptions.
@@ -109,6 +110,7 @@ export const ScheduleWorkbenchRunSchema = ScheduleRunSchema.omit({
   summary: z.string().nullable(),
   workspace: ScheduleRunWorkspaceSchema,
   archive: ScheduleRunArchiveSchema.nullable(),
+  sessionGeneration: z.number().int().positive().optional(),
 });
 export type ScheduleWorkbenchRun = z.infer<typeof ScheduleWorkbenchRunSchema>;
 
@@ -146,6 +148,7 @@ export interface UpdateScheduleNewAgentConfig {
   thinkingOptionId?: string | null;
   archiveOnFinish?: boolean;
   isolation?: "local" | "worktree";
+  executionMode?: "new-session" | "reuse-session";
   cwd?: string;
 }
 

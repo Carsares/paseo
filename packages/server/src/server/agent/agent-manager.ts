@@ -1068,8 +1068,10 @@ interface SwitchAgentProviderInput {
   thinkingOptionId?: string | null;
   options?: ProviderOptionsPatch;
   expectedWorkspaceId?: string;
-  context?: "handoff" | "blank";
+  context?: "blank";
   onlyIfSilent?: true;
+  deferUntilIdle?: true;
+  modelReplacement?: true;
 }
 
 interface CreateResidentAgentInput extends ResidentOptions {
@@ -2117,6 +2119,7 @@ export class AgentManager {
   private readonly timelinePrefixes: TimelinePrefixStore;
   private readonly contextHandoffs = new Map<string, PendingContextHandoff>();
   private readonly providerSwitches = new Set<string>();
+  private readonly scheduledProviderSwitches = new Map<string, Promise<void>>();
   private readonly pluginLifecycle: PluginLifecycle | undefined;
   private readonly archivedForkContexts = new Map<
     string,
@@ -5307,6 +5310,9 @@ export class AgentManager {
       cwd: record.cwd,
       workspaceId: record.workspaceId,
       owner: record.owner,
+      launchEnv: record.launchEnv,
+      mainControlSystemPrompt: record.mainControlSystemPrompt,
+      pendingMainControlDowngrade: record.pendingMainControlDowngrade,
       session: null,
       capabilities: STORED_AGENT_CAPABILITIES,
       config: buildStoredAgentConfig(record),
@@ -5351,60 +5357,296 @@ export class AgentManager {
     agentId: string,
     input: SwitchAgentProviderInput,
   ): Promise<{ agent: ManagedAgent; notice: AgentProviderNotice | null }> {
-    const source = this.getAgent(agentId) ?? (await this.registry?.get(agentId));
-    if (source?.internal) throw new AgentNotFoundError(agentId);
-    if (isProjectMainReadOnly(source?.labels)) this.assertProjectMainProvider(input.provider);
-    if (source) this.assertExpectedAgentWorkspace(source, input.expectedWorkspaceId);
-    const stored = await this.trackAgentRegistrationOperation(
+    if (input.modelReplacement && !input.deferUntilIdle) {
+      throw new Error("A model-only replacement must wait until the conversation is idle.");
+    }
+    return this.trackAgentRegistrationOperation(
       this.runLifecycleMutation(agentId, async () => {
-        const record = await this.getSilentSeatForConfig(agentId, input.expectedWorkspaceId);
+        this.assertAcceptingAgentRegistrations();
+        const agent = this.agents.get(agentId);
+        const current = await this.registry?.get(agentId);
+        const source = agent ?? current;
+        if (!source || source.internal || this.isArchivedOrArchiving(agentId, current)) {
+          throw new AgentNotFoundError(agentId);
+        }
+        await this.assertProviderSwitchAllowed(source, input);
+        const { onlyIfSilent, expectedWorkspaceId, deferUntilIdle, ...target } = input;
+        if (current?.pendingProviderSwitch) {
+          if (!deferUntilIdle || !isDeepStrictEqual(current.pendingProviderSwitch.target, target)) {
+            throw new Error("A provider switch is already pending for this agent.");
+          }
+          return { agent: { ...(agent ?? this.buildClosedAgentSnapshot(current)) }, notice: null };
+        }
+        const record = await this.getSilentSeatForConfig(agentId, expectedWorkspaceId);
         // A reset clears provider persistence but keeps the last user message timestamp.
-        if (input.onlyIfSilent && (!record || record.lastUserMessageAt != null)) {
+        if (onlyIfSilent && (!record || record.lastUserMessageAt != null)) {
           throw new Error(
             "Agent is no longer a silent seat. Review the provider switch and try again.",
           );
         }
-        if (!record) return null;
-        this.assertAcceptingAgentRegistrations();
-        const config = this.buildProviderSwitchConfig(buildStoredAgentConfig(record), input);
-        return this.updateSilentSeatConfig(record, config);
-      }),
-    );
-    if (stored) return { agent: stored, notice: null };
-    if (this.registry) {
-      await ensureAgentLoaded(agentId, {
-        agentManager: this,
-        agentStorage: this.registry,
-        logger: this.logger,
-        purpose: "history",
-      });
-    }
-    return this.trackAgentRegistrationOperation(
-      this.runLifecycleMutation(agentId, async () => {
-        this.providerSwitches.add(agentId);
-        try {
-          const agent = this.requireSessionAgent(agentId);
-          this.assertExpectedAgentWorkspace(agent, input.expectedWorkspaceId);
-          await this.drainSessionEvents(agentId);
-          if (this.hasSessionMutationWork(agent)) {
+        if (record) {
+          const config = this.buildProviderSwitchConfig(buildStoredAgentConfig(record), input);
+          return { agent: await this.updateSilentSeatConfig(record, config), notice: null };
+        }
+        await this.drainSessionEvents(agentId);
+        if (agent && this.hasProviderSwitchWork(agent)) {
+          if (!deferUntilIdle) {
             throw new Error(`Agent ${agentId} must be idle before switching providers`);
           }
-          await this.hydrateTimelineFromLegacyProviderHistory(agent);
-          const record = await this.registry?.get(agentId);
-          const config = this.buildProviderSwitchConfig(agent.config, input, record?.title);
-          const result = await this.switchAgentSession(
-            agent,
-            config,
-            input.context === "blank" ? { reset: {} } : {},
-          );
-          if (input.context === "blank") await this.recordTaskSessionReset(agentId);
-          return result;
-        } finally {
-          this.providerSwitches.delete(agentId);
-          this.notifyMainWorkspaceRuntimeChanged(this.agents.get(agentId));
+          await this.deferProviderSwitch(agent, target);
+          return { agent: { ...agent }, notice: null };
         }
+        return this.executeProviderSwitch(
+          agent ?? this.buildClosedAgentSnapshot(current!),
+          input,
+          current,
+        );
       }),
     );
+  }
+
+  private async assertProviderSwitchAllowed(
+    source: ManagedAgent | StoredAgentRecord,
+    input: SwitchAgentProviderInput,
+  ) {
+    if (input.modelReplacement && input.provider !== source.provider) {
+      throw new Error("The session CLI changed. Review the model selection before retrying.");
+    }
+    if (
+      input.modelReplacement &&
+      (input.context ||
+        input.modeId !== undefined ||
+        input.thinkingOptionId !== undefined ||
+        input.options !== undefined ||
+        input.onlyIfSilent)
+    ) {
+      throw new Error("A model-only replacement must keep the current conversation settings.");
+    }
+    this.assertExpectedAgentWorkspace(source, input.expectedWorkspaceId);
+    if (source.workspaceId) await this.requireActiveParentWorkspace(source.workspaceId);
+    if (isProjectMainReadOnly(source.labels)) this.assertProjectMainProvider(input.provider);
+  }
+
+  private async deferProviderSwitch(
+    agent: ActiveManagedAgent,
+    target: NonNullable<StoredAgentRecord["pendingProviderSwitch"]>["target"],
+  ): Promise<void> {
+    const storage = this.requireRegistry();
+    await this.requireDeferredSwitchTarget(target, agent.cwd);
+    const latest = await storage.get(agent.id);
+    if (!latest || this.isArchivedOrArchiving(agent.id, latest)) {
+      throw new AgentNotFoundError(agent.id);
+    }
+    await storage.setPendingProviderSwitch(agent.id, {
+      target,
+      source: this.providerSwitchSource(agent, latest),
+    });
+    this.emitState(agent, { persist: false });
+  }
+
+  private providerSwitchSource(agent: ManagedAgent, record: StoredAgentRecord) {
+    return {
+      provider: agent.provider,
+      ...(agent.config.model !== undefined && { model: agent.config.model }),
+      ...(agent.workspaceId !== undefined && { workspaceId: agent.workspaceId }),
+      ...(agent.resetEpoch !== undefined && { resetEpoch: agent.resetEpoch }),
+      ...(record.timelinePrefixSwitchId !== undefined && {
+        timelinePrefixSwitchId: record.timelinePrefixSwitchId,
+      }),
+    };
+  }
+
+  private hasProviderSwitchWork(agent: ActiveManagedAgent): boolean {
+    return (
+      this.hasSessionMutationWork(agent) ||
+      agent.lifecycle === "initializing" ||
+      agent.pendingPermissions.size > 0
+    );
+  }
+
+  private schedulePendingProviderSwitch(agent: ActiveManagedAgent): void {
+    if (!this.registry?.getPendingProviderSwitch(agent.id) || this.hasProviderSwitchWork(agent))
+      return;
+    this.runPendingProviderSwitch(agent.id);
+  }
+
+  private runPendingProviderSwitch(agentId: string): Promise<void> {
+    const existing = this.scheduledProviderSwitches.get(agentId);
+    if (existing) return existing;
+    const operation = this.runLifecycleMutation(agentId, () =>
+      this.applyPendingProviderSwitch(agentId),
+    );
+    const settled = this.trackAgentRegistrationOperation(operation).finally(() => {
+      this.scheduledProviderSwitches.delete(agentId);
+    });
+    this.scheduledProviderSwitches.set(agentId, settled);
+    this.trackBackgroundTask(
+      settled.catch((err) => {
+        this.logger.error({ err, agentId }, "Failed to settle a pending provider switch");
+      }),
+    );
+    return settled;
+  }
+
+  async settlePendingProviderSwitchBeforeLoad(agentId: string): Promise<void> {
+    const pending = (await this.registry?.get(agentId))?.pendingProviderSwitch;
+    if (pending && !this.agents.has(agentId)) await this.runPendingProviderSwitch(agentId);
+  }
+
+  private async applyPendingProviderSwitch(agentId: string): Promise<void> {
+    if (!this.acceptingAgentRegistrations) return;
+    const storage = this.requireRegistry();
+    const record = await storage.get(agentId);
+    const pending = record?.pendingProviderSwitch;
+    if (!record || !pending || this.isArchivedOrArchiving(agentId, record)) return;
+    const live = this.agents.get(agentId);
+    await this.drainSessionEvents(agentId);
+    if (live && this.hasProviderSwitchWork(live)) return;
+    const agent = live ?? this.buildClosedAgentSnapshot(record);
+    try {
+      if (!isDeepStrictEqual(this.providerSwitchSource(agent, record), pending.source)) {
+        throw new Error("The original session configuration changed before the provider switch.");
+      }
+      await this.assertProviderSwitchAllowed(agent, pending.target);
+      await this.executeProviderSwitch(
+        agent,
+        { ...pending.target, deferUntilIdle: true },
+        record,
+        true,
+      );
+    } catch (error) {
+      const message = `Provider switch failed: ${getErrorMessage(error)}`;
+      const { provider, model } = pending.target;
+      const providerSwitchFailure = { id: randomUUID(), provider, model, error: message };
+      if (live) {
+        live.lastError = message;
+        this.touchUpdatedAt(live);
+        await this.persistSnapshot(live, {
+          clearPendingProviderSwitch: true,
+          providerSwitchFailure,
+        });
+        this.emitState(live, { persist: false });
+      } else {
+        const failed = {
+          ...record,
+          pendingProviderSwitch: undefined,
+          providerSwitchFailure,
+          lastError: message,
+          updatedAt: this.nextStoredUpdatedAt(record),
+        };
+        await storage.upsert(failed);
+        this.dispatchStoredAgentState(failed);
+      }
+    }
+  }
+
+  private async executeProviderSwitch(
+    agent: ManagedAgent,
+    input: SwitchAgentProviderInput,
+    record: StoredAgentRecord | null | undefined,
+    clearPendingProviderSwitch?: true,
+  ): Promise<{ agent: ManagedAgent; notice: AgentProviderNotice | null }> {
+    const { id } = agent;
+    this.providerSwitches.add(id);
+    try {
+      const target = input.deferUntilIdle
+        ? await this.requireDeferredSwitchTarget(input, agent.cwd)
+        : undefined;
+      if (target && this.isProviderModelOnlySwitch(agent, input)) {
+        return await this.switchProviderModel(
+          agent,
+          target.client,
+          target.model,
+          record,
+          clearPendingProviderSwitch,
+          input.modelReplacement,
+        );
+      }
+      const config = this.buildProviderSwitchConfig(
+        agent.config,
+        { ...input, model: target ? target.model : input.model },
+        record?.title,
+      );
+      const result = await this.switchAgentSession(agent, config, {
+        reset: input.context === "blank" ? {} : undefined,
+        closedRecord: agent.session ? undefined : record!,
+        clearPendingProviderSwitch,
+      });
+      if (input.context === "blank") await this.recordTaskSessionReset(id);
+      return result;
+    } finally {
+      this.providerSwitches.delete(id);
+      this.notifyMainWorkspaceRuntimeChanged(this.agents.get(id));
+    }
+  }
+
+  private isProviderModelOnlySwitch(agent: ManagedAgent, input: SwitchAgentProviderInput) {
+    return (
+      input.provider === agent.provider &&
+      input.context !== "blank" &&
+      input.modeId === undefined &&
+      input.thinkingOptionId === undefined &&
+      input.options === undefined
+    );
+  }
+
+  private async switchProviderModel(
+    agent: ManagedAgent,
+    client: AgentClient,
+    model: string | undefined,
+    record: StoredAgentRecord | null | undefined,
+    clearPendingProviderSwitch?: true,
+    modelReplacement?: true,
+  ) {
+    if (agent.session) {
+      if (agent.session.setModel || (agent.config.model ?? null) === (model ?? null)) {
+        await this.changeLiveAgentModel(agent, model ?? null, clearPendingProviderSwitch);
+        return { agent: { ...agent }, notice: null };
+      }
+      if (!modelReplacement) {
+        throw new Error("Confirm opening a new conversation before changing the model.");
+      }
+      const selected = await this.findModelForThinkingOption(agent.config, model ?? null);
+      const thinking = agent.config.thinkingOptionId;
+      const thinkingOptionId = selected?.thinkingOptions?.some(({ id }) => id === thinking)
+        ? thinking
+        : undefined;
+      return this.switchAgentSession(
+        agent,
+        { ...agent.config, model, thinkingOptionId },
+        { clearPendingProviderSwitch, confirmModel: model },
+      );
+    }
+    const resumeModel = agent.persistence ?? undefined;
+    if (resumeModel && !client.capabilities.supportsSessionPersistence) {
+      throw new Error(
+        `Provider '${agent.provider}' cannot resume this conversation with a different model.`,
+      );
+    }
+    return this.switchAgentSession(
+      agent,
+      { ...agent.config, model },
+      {
+        closedRecord: record!,
+        clearPendingProviderSwitch,
+        resumeModel,
+      },
+    );
+  }
+
+  private async requireDeferredSwitchTarget(
+    input: Pick<SwitchAgentProviderInput, "provider" | "model">,
+    cwd: string,
+  ): Promise<{ client: AgentClient; model?: string }> {
+    this.requireEnabledProvider(input.provider);
+    const client = await this.requireAvailableClient(input);
+    const model = input.model?.trim();
+    if (!model || model === "default") return { client };
+    const catalog = await client.fetchCatalog({ scope: "workspace", cwd, force: false });
+    const selection = this.findCatalogModel(catalog, model);
+    if (!selection)
+      throw new Error(`Model '${model}' is unavailable for provider '${input.provider}'.`);
+    return { client, model: selection.id };
   }
 
   async resetAgentSession(agentId: string, options: ResetAgentSessionOptions = {}): Promise<void> {
@@ -5857,14 +6099,22 @@ export class AgentManager {
   }
 
   private async switchAgentSession(
-    agent: ActiveManagedAgent,
+    agent: ManagedAgent,
     config: AgentSessionConfig,
     {
       reset,
       topic,
+      closedRecord,
+      clearPendingProviderSwitch,
+      resumeModel,
+      confirmModel,
     }: {
       reset?: ResetAgentSessionOptions;
       topic?: Awaited<ReturnType<AgentManager["topicHistoryScope"]>>;
+      closedRecord?: StoredAgentRecord;
+      clearPendingProviderSwitch?: true;
+      resumeModel?: AgentPersistenceHandle;
+      confirmModel?: string;
     } = {},
   ) {
     const { id, labels, launchEnv } = agent;
@@ -5872,125 +6122,244 @@ export class AgentManager {
     const { storedConfig, launchConfig, paseoToolPolicy } = prepared;
     this.requireEnabledProvider(storedConfig.provider);
     const client = await this.requireAvailableClient({ provider: storedConfig.provider });
-    const priorTools = this.attachedPluginTools.get(id);
-    const priorGeneration = this.sessionOpenGenerations.get(id);
     const switchId = randomUUID();
-    let opened: AgentSession | undefined;
-    let previousPrefix: PersistedTimelinePrefix | null = null;
-    let restoreHandoff: PersistedTimelinePrefix | null = null;
-    let oldSessionUnsubscribed = false;
-    let loadingCompaction: AgentTimelineRow | undefined;
-    let prefixWritten = false;
+    const rollback: Parameters<AgentManager["rollbackProviderSwitch"]>[1] = {
+      priorTools: this.attachedPluginTools.get(id),
+      priorGeneration: this.sessionOpenGenerations.get(id),
+      previousPrefix: null,
+      restoreHandoff: null,
+      oldSessionUnsubscribed: false,
+      prefixWritten: false,
+    };
     let installed = false;
     try {
       const launchContext = await this.buildLaunchContext(id, client, prepared, launchEnv, {
         ...agent,
-        reason: "create",
+        reason: resumeModel ? "resume" : "create",
         purpose: "interactive",
         title: config.title,
       });
       const providerConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
-      const session = await this.openProviderSession(client, providerConfig, launchContext);
-      opened = session;
+      const session = resumeModel
+        ? await this.resumeProviderSession(client, resumeModel, providerConfig, launchContext, {
+            purpose: "interactive",
+          })
+        : await this.openProviderSession(client, providerConfig, launchContext);
+      rollback.opened = session;
       this.permissionSessionGenerations.set(session, switchId);
       await this.requireExternalMcpSupport(session, providerConfig, launchContext);
       const next = this.buildSwitchedAgent(agent, session, storedConfig, providerConfig, client);
       const notice = await this.initializeSwitchedAgent(next, storedConfig);
-      if (reset) {
-        Object.assign(next, resetAgentTurnState(agent));
-        next.lastTurnCompletion = undefined;
-        next.attention = { requiresAttention: false };
-        next.historyPrimed = true;
-        next.finalizedForegroundTurnIds = new Set();
-        next.pendingMainControlDowngrade = undefined;
-      }
-      this.assertAgentRegistrationActive(agent);
-
-      previousPrefix = await this.timelinePrefixes.load(id);
-      // Let the old provider's already submitted events reach the retained timeline.
-      await this.drainAgentEventsBeforeSessionSwitch(agent);
-      agent.unsubscribeSession?.();
-      agent.unsubscribeSession = null;
-      oldSessionUnsubscribed = true;
-      this.agentStreamCoalescer.flushAndDiscard(id);
-      const durableRows = await this.readResetTimelineRows(id, reset);
-      const cache = this.contextHandoffs.get(id);
-      const liveRows = this.timelineStore.getRows(id);
-      if (topic)
-        await this.preserveLiveTopicHistory(
-          agent,
-          topic,
-          cache?.prefix ?? previousPrefix,
-          durableRows,
-          liveRows,
+      if (resumeModel) this.assertModelResume(next, resumeModel, storedConfig.model);
+      if (confirmModel && next.runtimeInfo?.model !== confirmModel) {
+        throw new Error(
+          `The provider did not confirm model '${confirmModel}' in the new conversation.`,
         );
-      next.updatedAt = new Date();
-      const prefix = reset
-        ? this.buildResetTimelinePrefix(
-            this.mergeResetTimelineRows(durableRows, liveRows),
-            next.updatedAt.toISOString(),
-            reset,
-            Math.max(this.timelineStore.getHead(id).seq, maxTimelineSeq(durableRows)),
-          )
-        : this.buildPendingTimelinePrefix(liveRows, cache);
-      if (reset) loadingCompaction = cache?.compactionRow;
-      this.cancelContextHandoff(id, { replaceTimeline: !reset });
-      // Compaction could have completed while the previous sidecar was being read.
-      previousPrefix = cache?.prefix ?? previousPrefix;
-      restoreHandoff = previousPrefix;
-      await this.timelinePrefixes.stageSwitch(id, switchId, previousPrefix, prefix);
-      prefixWritten = true;
+      }
+      if (reset) this.resetSwitchedAgentState(agent, next);
+      if (agent.session) this.assertAgentRegistrationActive(agent);
+      else this.assertAcceptingAgentRegistrations();
+
+      const { prefix, durableRows } = await this.stageProviderSwitchTimeline(
+        agent,
+        next,
+        { reset, topic, closedRecord, resumeModel },
+        switchId,
+        rollback,
+      );
       await this.commitSwitchedSession(
         agent,
         next,
         switchId,
         reset?.clearVisibleTimeline ? durableRows : undefined,
+        clearPendingProviderSwitch,
       );
-      if (!reset) await this.finalizeSwitchedTimelinePrefix(id, prefix);
       this.paseoToolPolicies.set(id, paseoToolPolicy);
-      if (reset) this.pendingMainControlDowngrade.delete(id);
-      this.pendingHierarchySessionReloads.delete(id);
-      this.runtimeCleanupIdentities.set(session, Object.freeze({ openedAt: Date.now() }));
+      const restoreRows = Boolean(closedRecord) || !agent.historyPrimed;
+      const live = this.installSwitchedAgent(agent, next, reset, resumeModel);
+      installed = true;
+      await this.publishProviderSwitchTimeline(live, prefix, { reset, restoreRows });
+      this.refreshIfMainControlChangedWhileOpening(live, storedConfig);
+      this.subscribeToSession(live);
+      if (!reset) this.installContextHandoff(live, prefix);
+      this.emitState(live, { persist: false });
+      await this.cancelWaitingForLimitRecovery(id);
+      return { agent: { ...live }, notice };
+    } catch (error) {
+      if (!installed) await this.rollbackProviderSwitch(agent, rollback);
+      throw error;
+    }
+  }
+
+  private assertModelResume(
+    next: ActiveManagedAgent,
+    previous: AgentPersistenceHandle,
+    model: string | undefined,
+  ) {
+    if (
+      next.persistence?.sessionId !== previous.sessionId ||
+      (model && next.runtimeInfo?.model !== model)
+    ) {
+      throw new Error("The provider did not confirm the model on the original conversation.");
+    }
+  }
+
+  private resetSwitchedAgentState(agent: ManagedAgent, next: ActiveManagedAgent) {
+    Object.assign(next, resetAgentTurnState(agent));
+    next.lastTurnCompletion = undefined;
+    next.attention = { requiresAttention: false };
+    next.finalizedForegroundTurnIds = new Set();
+    next.pendingMainControlDowngrade = undefined;
+  }
+
+  private async stageProviderSwitchTimeline(
+    agent: ManagedAgent,
+    next: ActiveManagedAgent,
+    {
+      reset,
+      topic,
+      closedRecord,
+      resumeModel,
+    }: NonNullable<Parameters<AgentManager["switchAgentSession"]>[2]>,
+    switchId: string,
+    rollback: Parameters<AgentManager["rollbackProviderSwitch"]>[1],
+  ) {
+    const { id } = agent;
+    rollback.previousPrefix = await this.timelinePrefixes.load(id);
+    if (agent.session) {
+      await this.readLiveProviderSwitchHistory(agent, rollback.previousPrefix, reset !== undefined);
+      await this.drainAgentEventsBeforeSessionSwitch(agent);
+      agent.unsubscribeSession?.();
+      agent.unsubscribeSession = null;
+      rollback.oldSessionUnsubscribed = true;
+    }
+    this.agentStreamCoalescer.flushAndDiscard(id);
+    await this.durableTimelineWriteTails.get(id);
+    const durableRows = await this.readCommittedTimelineRows(id);
+    const cache = this.contextHandoffs.get(id);
+    const retainedPrefix = cache?.prefix ?? rollback.previousPrefix;
+    const liveRows = this.timelineStore.has(id) ? this.timelineStore.getRows(id) : [];
+    const rows = closedRecord
+      ? await this.readClosedProviderSwitchHistory(
+          closedRecord,
+          retainedPrefix,
+          durableRows,
+          reset !== undefined,
+        )
+      : this.mergeResetTimelineRows(durableRows, retainedPrefix?.rows ?? [], liveRows);
+    if (topic)
+      await this.preserveLiveTopicHistory(next, topic, retainedPrefix, durableRows, liveRows);
+    next.updatedAt = new Date();
+    const prefix = this.providerSwitchPrefix(next, rows, retainedPrefix, {
+      reset,
+      resume: Boolean(resumeModel),
+      crossProvider: agent.provider !== next.provider,
+    });
+    if (reset) rollback.loadingCompaction = cache?.compactionRow;
+    this.cancelContextHandoff(id, { replaceTimeline: !reset });
+    rollback.previousPrefix = retainedPrefix;
+    rollback.restoreHandoff = retainedPrefix;
+    await this.timelinePrefixes.stageSwitch(id, switchId, retainedPrefix, prefix);
+    rollback.prefixWritten = true;
+    return { prefix, durableRows };
+  }
+
+  private providerSwitchPrefix(
+    next: ActiveManagedAgent,
+    rows: AgentTimelineRow[],
+    previous: PersistedTimelinePrefix | null,
+    options: { reset?: ResetAgentSessionOptions; resume: boolean; crossProvider: boolean },
+  ): PersistedTimelinePrefix {
+    if (options.reset) {
+      const head = this.timelineStore.has(next.id) ? this.timelineStore.getHead(next.id).seq : 0;
+      return this.buildResetTimelinePrefix(
+        rows,
+        next.updatedAt.toISOString(),
+        options.reset,
+        Math.max(head, maxTimelineSeq(rows)),
+      );
+    }
+    if (options.resume) {
+      return {
+        version: 1,
+        rows: retainTimelinePrefixRows(rows),
+        pendingContextHandoff: previous?.pendingContextHandoff ?? null,
+      };
+    }
+    return this.buildPendingTimelinePrefix(rows, previous, options.crossProvider);
+  }
+
+  private installSwitchedAgent(
+    agent: ManagedAgent,
+    next: ActiveManagedAgent,
+    reset?: ResetAgentSessionOptions,
+    resumeModel?: AgentPersistenceHandle,
+  ): ActiveManagedAgent {
+    const { id, session } = next;
+    if (reset) this.pendingMainControlDowngrade.delete(id);
+    this.pendingHierarchySessionReloads.delete(id);
+    this.runtimeCleanupIdentities.set(session, Object.freeze({ openedAt: Date.now() }));
+    if (resumeModel) this.resumedProviderSessions.add(session);
+    if (agent.session) {
       this.resolvePendingPermissionsForAgent(
         agent,
         agent.provider,
         undefined,
         "Permission request expired when the agent session changed.",
       );
-      Object.assign(agent, next);
-      installed = true;
-      if (reset) await this.publishResetTimeline(id, prefix, reset);
-      this.refreshIfMainControlChangedWhileOpening(agent, storedConfig);
-      this.subscribeToSession(agent);
-      if (!reset) this.installContextHandoff(agent, prefix);
-      this.emitState(agent, { persist: false });
-      await this.cancelWaitingForLimitRecovery(id);
-      return { agent: { ...agent }, notice };
-    } catch (error) {
-      if (!installed) {
-        await this.rollbackProviderSwitch(agent, {
-          opened,
-          prefixWritten,
-          previousPrefix,
-          priorTools,
-          priorGeneration,
-          oldSessionUnsubscribed,
-          restoreHandoff,
-          loadingCompaction,
-        });
-      }
-      throw error;
+      return Object.assign(agent, next);
     }
+    this.agents.set(id, next);
+    return next;
+  }
+
+  private async publishProviderSwitchTimeline(
+    agent: ActiveManagedAgent,
+    prefix: PersistedTimelinePrefix,
+    { reset, restoreRows }: { reset?: ResetAgentSessionOptions; restoreRows: boolean },
+  ): Promise<void> {
+    const { id } = agent;
+    if (reset) {
+      await this.publishResetTimeline(id, prefix, reset);
+      return;
+    }
+    if (restoreRows) {
+      const epoch = this.timelineStore.has(id) ? this.timelineStore.getEpoch(id) : undefined;
+      this.timelineStore.initialize(id, { rows: prefix.rows, epoch });
+      await this.seedDurableTimelinePrefix(id, prefix.rows);
+    }
+    await this.finalizeSwitchedTimelinePrefix(id, prefix);
+  }
+
+  private async readLiveProviderSwitchHistory(
+    agent: ActiveManagedAgent,
+    prefix: PersistedTimelinePrefix | null,
+    blank: boolean,
+  ): Promise<void> {
+    if (agent.historyPrimed) return;
+    const retained = prefix?.rows.length || (await this.readCommittedTimelineRows(agent.id)).length;
+    if (!retained && !blank) await this.hydrateTimelineFromLegacyProviderHistory(agent);
+  }
+
+  private async readClosedProviderSwitchHistory(
+    record: StoredAgentRecord,
+    prefix: PersistedTimelinePrefix | null,
+    durableRows: readonly AgentTimelineRow[],
+    blank: boolean,
+  ): Promise<AgentTimelineRow[]> {
+    const local = this.timelineStore.has(record.id) ? this.timelineStore.getRows(record.id) : [];
+    const rows = this.mergeResetTimelineRows(durableRows, prefix?.rows ?? [], local);
+    if (rows.length || blank || !record.persistence) return rows;
+    const handle = toAgentPersistenceHandle(this.getRegisteredProviderIds(), record.persistence);
+    if (!handle)
+      throw new Error(
+        "The original provider is unavailable and there is no local conversation history.",
+      );
+    return this.readClosedResetTimeline(record, prefix, durableRows);
   }
 
   private async readCommittedTimelineRows(agentId: string): Promise<AgentTimelineRow[]> {
     return (await this.durableTimelineStore?.getCommittedRows(agentId)) ?? [];
-  }
-
-  private async readResetTimelineRows(agentId: string, reset?: ResetAgentSessionOptions) {
-    if (!reset) return [];
-    await this.durableTimelineWriteTails.get(agentId);
-    return this.readCommittedTimelineRows(agentId);
   }
 
   private async finalizeSwitchedTimelinePrefix(id: string, prefix: PersistedTimelinePrefix) {
@@ -6011,7 +6380,7 @@ export class AgentManager {
   }
 
   private buildSwitchedAgent(
-    agent: ActiveManagedAgent,
+    agent: ManagedAgent,
     session: AgentSession,
     config: AgentSessionConfig,
     launchConfig: AgentSessionConfig,
@@ -6031,6 +6400,7 @@ export class AgentManager {
       capabilities: session.capabilities,
       persistence: normalizePersistenceForConfig(session.describePersistence(), openedConfig),
       lifecycle: "idle",
+      historyPrimed: true,
       activeForegroundTurnId: null,
       activeTurnId: null,
       activeTurnStartedAt: null,
@@ -6065,23 +6435,27 @@ export class AgentManager {
   }
 
   private async commitSwitchedSession(
-    agent: ActiveManagedAgent,
+    agent: ManagedAgent,
     replacement: ActiveManagedAgent,
     switchId: string,
     clearDurableRows?: readonly AgentTimelineRow[],
+    clearPendingProviderSwitch?: true,
   ): Promise<void> {
     const previousRecord = await this.registry?.get(agent.id);
     let persisted = false;
     let cleared = false;
     try {
       // The old provider remains available if committing the new record fails.
-      await this.persistSnapshot(replacement, { timelinePrefixSwitchId: switchId });
+      await this.persistSnapshot(replacement, {
+        timelinePrefixSwitchId: switchId,
+        clearPendingProviderSwitch,
+      });
       persisted = true;
       if (clearDurableRows) {
         await this.deleteCommittedTimeline(agent.id);
         cleared = true;
       }
-      await this.closeProviderSession(agent.session);
+      if (agent.session) await this.closeProviderSession(agent.session);
     } catch (error) {
       if (persisted && previousRecord) await this.requireRegistry().upsert(previousRecord);
       const store = this.durableTimelineStore;
@@ -6095,7 +6469,7 @@ export class AgentManager {
   }
 
   private async rollbackProviderSwitch(
-    agent: ActiveManagedAgent,
+    agent: ManagedAgent,
     previous: {
       opened?: AgentSession;
       prefixWritten: boolean;
@@ -6118,8 +6492,8 @@ export class AgentManager {
       if (previous.previousPrefix) await this.timelinePrefixes.save(id, previous.previousPrefix);
       else await this.timelinePrefixes.delete(id);
     } finally {
-      if (previous.oldSessionUnsubscribed) this.subscribeToSession(agent);
-      if (previous.restoreHandoff) {
+      if (agent.session && previous.oldSessionUnsubscribed) this.subscribeToSession(agent);
+      if (agent.session && previous.restoreHandoff) {
         if (previous.loadingCompaction)
           this.replaceContextCompactionRow(id, previous.loadingCompaction);
         this.installContextHandoff(agent, previous.restoreHandoff);
@@ -6218,27 +6592,37 @@ export class AgentManager {
         return;
       }
 
-      return this.withLiveInteractiveSessionUnlocked(agentId, async (agent) => {
-        const previousModelId = agent.config.model ?? null;
-        const selection = await agent.session.setModel?.(normalizedModelId);
-        await this.drainSessionEvents(agentId);
-
-        // A reset clears the preference even when the provider retains its active model.
-        const effectiveModelId =
-          normalizedModelId !== null && selection ? selection.model : normalizedModelId;
-
-        agent.config.model = effectiveModelId ?? undefined;
-        if (agent.runtimeInfo) {
-          agent.runtimeInfo = { ...agent.runtimeInfo, model: effectiveModelId };
-        }
-        if (previousModelId !== effectiveModelId) {
-          await this.clearIncompatibleThinkingForModel(agent, selection?.model ?? effectiveModelId);
-        }
-        this.refreshSessionPersistence(agent);
-        this.touchUpdatedAt(agent);
-        await this.publishChangedLimitConfiguration(agent);
-      });
+      return this.withLiveInteractiveSessionUnlocked(agentId, (agent) =>
+        this.changeLiveAgentModel(agent, normalizedModelId),
+      );
     });
+  }
+
+  private async changeLiveAgentModel(
+    agent: ActiveManagedAgent,
+    modelId: string | null,
+    clearPendingProviderSwitch?: true,
+  ): Promise<void> {
+    const previousModelId = agent.config.model ?? null;
+    if (modelId !== previousModelId) {
+      if (!agent.session.setModel) {
+        throw new Error(
+          `Provider '${agent.provider}' does not support changing the model in this session.`,
+        );
+      }
+      const selection = await agent.session.setModel(modelId);
+      await this.drainSessionEvents(agent.id);
+      const effectiveModelId = modelId !== null && selection ? selection.model : modelId;
+      agent.config.model = effectiveModelId ?? undefined;
+      if (agent.runtimeInfo) agent.runtimeInfo = { ...agent.runtimeInfo, model: effectiveModelId };
+      this.refreshSessionPersistence(agent);
+      this.touchUpdatedAt(agent);
+      await this.clearIncompatibleThinkingForModel(agent, selection?.model ?? effectiveModelId);
+    }
+    if (clearPendingProviderSwitch) {
+      await this.persistSnapshot(agent, { clearPendingProviderSwitch });
+    }
+    await this.publishChangedLimitConfiguration(agent);
   }
 
   private async clearIncompatibleThinkingForModel(
@@ -12952,12 +13336,30 @@ export class AgentManager {
     promptStart?: ForegroundPromptStart,
   ): AsyncGenerator<AgentStreamEvent> {
     await this.waitForAgentClose(agentId);
+    if ((await this.registry?.get(agentId))?.pendingProviderSwitch) {
+      await this.runPendingProviderSwitch(agentId);
+    }
     await ensureAgentLoaded(agentId, {
       agentManager: this,
       agentStorage: this.requireRegistry(),
       logger: this.logger,
     });
     yield* this.streamAgent(agentId, prompt, options, promptStart);
+  }
+
+  private async *streamAfterPendingProviderSwitch(
+    agentId: string,
+    prompt: AgentPromptInput,
+    options?: ForegroundRunMetadata,
+    promptStart?: ForegroundPromptStart,
+  ): AsyncGenerator<AgentStreamEvent> {
+    await this.runPendingProviderSwitch(agentId);
+    if (this.registry?.getPendingProviderSwitch(agentId)) {
+      throw new Error(
+        `Agent ${agentId} is still settling its current work before switching providers`,
+      );
+    }
+    yield* this.reserveAgentRun(agentId, prompt, options, promptStart);
   }
 
   streamAgent(
@@ -12967,6 +13369,14 @@ export class AgentManager {
     promptStart?: ForegroundPromptStart,
   ): AsyncGenerator<AgentStreamEvent> {
     this.assertAcceptingAgentRuns();
+    const live = this.agents.get(agentId);
+    if (
+      this.registry?.getPendingProviderSwitch(agentId) &&
+      (!live || (!this.hasInFlightRun(agentId) && !live.activeTurnId))
+    ) {
+      if (options?.turnAuthorization === "peer-read-only") throw peerRecipientRequiresOpenSession();
+      return this.streamAfterPendingProviderSwitch(agentId, prompt, options, promptStart);
+    }
     return this.reserveAgentRun(agentId, prompt, options, promptStart);
   }
 
@@ -12984,7 +13394,13 @@ export class AgentManager {
       ? this.bindIdleMessageMainControl(agentId, expectedMainControlWorkspaceId, current ?? record)
       : undefined;
     assertIdleMainControl?.();
-    this.assertIdleAgentMessage(agentId, current, record);
+    if (
+      record?.pendingProviderSwitch &&
+      (!current?.session || !this.hasProviderSwitchWork(current))
+    ) {
+      await this.runPendingProviderSwitch(agentId);
+    }
+    this.assertIdleAgentMessage(agentId, this.agents.get(agentId), record);
     try {
       if (!current?.session) {
         await ensureAgentLoaded(agentId, {
@@ -13005,9 +13421,15 @@ export class AgentManager {
       const latest = await this.registry?.get(agentId);
       await this.drainSessionEvents(agentId);
       this.assertAcceptingAgentRuns();
-      const agent = this.agents.get(agentId);
+      let agent = this.agents.get(agentId);
       assertIdleMainControl?.();
       this.assertIdleAgentMessage(agentId, agent, latest);
+      if (latest?.pendingProviderSwitch) {
+        await this.applyPendingProviderSwitch(agentId);
+        agent = this.agents.get(agentId);
+        assertIdleMainControl?.();
+        this.assertIdleAgentMessage(agentId, agent, latest);
+      }
       if (
         !agent?.session ||
         this.needsForegroundRuntimeLoad(agentId) ||
@@ -13667,7 +14089,12 @@ export class AgentManager {
 
   private async runForegroundMutation<T>(agentId: string, operation: () => Promise<T>): Promise<T> {
     this.assertNoGuardedArchive(agentId);
-    return this.runQueuedMutation(this.foregroundMutationTails, agentId, operation);
+    try {
+      return await this.runQueuedMutation(this.foregroundMutationTails, agentId, operation);
+    } finally {
+      const agent = this.agents.get(agentId);
+      if (agent) this.schedulePendingProviderSwitch(agent);
+    }
   }
 
   private async runQueuedMutation<T>(
@@ -14070,6 +14497,7 @@ export class AgentManager {
       responses.delete(requestId);
       requests.delete(requestId);
       buffered.delete(requestId);
+      this.schedulePendingProviderSwitch(agent);
     }
   }
 
@@ -14752,14 +15180,20 @@ export class AgentManager {
 
   private buildPendingTimelinePrefix(
     rows: readonly AgentTimelineRow[],
-    cache?: PendingContextHandoff,
+    previous?: PersistedTimelinePrefix | null,
+    summarizeLocally = false,
   ): PersistedTimelinePrefix {
     const savedRows = retainTimelinePrefixRows(rows);
     const context = splitContextHandoff(savedRows);
-    const olderSummary =
-      context.olderDigest && context.olderDigest === cache?.context.olderDigest
-        ? cache.prefix.pendingContextHandoff?.olderSummary
+    const cachedSummary =
+      previous?.pendingContextHandoff?.olderSummary &&
+      context.olderDigest &&
+      context.olderDigest === splitContextHandoff(previous.rows).olderDigest
+        ? previous.pendingContextHandoff.olderSummary
         : undefined;
+    const olderSummary =
+      cachedSummary ??
+      (summarizeLocally && context.olderDigest ? fallbackContextSummary(context) : undefined);
     return {
       version: 1,
       rows: savedRows,
@@ -18654,6 +19088,7 @@ export class AgentManager {
       "agent.manager.emit_state",
     );
 
+    if (agent.session) this.schedulePendingProviderSwitch(agent);
     this.dispatch({
       type: "agent_state",
       agent: { ...agent },

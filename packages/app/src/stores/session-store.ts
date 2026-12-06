@@ -83,6 +83,8 @@ export interface Agent {
   provider: AgentProvider;
   status: AgentLifecycleStatus;
   backgroundWork?: AgentBackgroundWorkSummary;
+  pendingProviderSwitch?: AgentSnapshotPayload["pendingProviderSwitch"];
+  providerSwitchFailure?: AgentSnapshotPayload["providerSwitchFailure"];
   pendingSubagentInbox?: PendingSubagentInbox;
   turn: TurnLiveness;
   createdAt: Date;
@@ -106,6 +108,7 @@ export interface Agent {
   cwd: string;
   workspaceId?: string;
   model: string | null;
+  modelChangeRequiresNewSession?: boolean;
   options?: ProviderOptions;
   subagentDraftOptions?: ProviderOptions;
   controls?: AgentOptionControl[];
@@ -124,6 +127,7 @@ export interface Agent {
 
 export interface WorkspaceDescriptor {
   parentWorkspaceId?: string;
+  scheduleId?: string;
   createdAt: Date | null;
   lastUserMessageAt: Date | null;
   id: string;
@@ -179,7 +183,9 @@ function normalizeOptionalWorkspaceFlags(
 export function normalizeWorkspaceDescriptor(
   payload: WorkspaceDescriptorPayload,
 ): WorkspaceDescriptor {
+  const scheduleId = payload.metadata?.["paseo.schedule-id"];
   return {
+    ...(typeof scheduleId === "string" ? { scheduleId } : {}),
     // COMPAT(workspaceSortTimes): added in v0.13.0, remove after 2027-04-22.
     createdAt: parseOptionalDate(payload.createdAt),
     lastUserMessageAt: parseOptionalDate(payload.lastUserMessageAt),

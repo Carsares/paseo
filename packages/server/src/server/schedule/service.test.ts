@@ -129,7 +129,7 @@ function createScheduleService(options: TestScheduleServiceOptions): ScheduleSer
     input,
   ) => {
     const timestamp = new Date().toISOString();
-    const workspaceId = `wks_schedule_test_${++workspaceCounter}`;
+    const workspaceId = input.schedule?.workspaceId ?? `wks_schedule_test_${++workspaceCounter}`;
     const workspace: PersistedWorkspaceRecord = {
       workspaceId,
       projectId: "test-project",
@@ -142,6 +142,7 @@ function createScheduleService(options: TestScheduleServiceOptions): ScheduleSer
       createdAt: timestamp,
       updatedAt: timestamp,
       archivedAt: null,
+      ...(input.schedule ? { metadata: { "paseo.schedule-id": input.schedule.id } } : {}),
     };
     workspaces.set(workspaceId, workspace);
     return workspace;
@@ -1580,6 +1581,250 @@ describe("ScheduleService", () => {
       undefined,
       undefined,
     ]);
+  });
+
+  test("converts a plan in place and resumes the same provider session for separate runs", async () => {
+    const logger = createTestLogger();
+    const manager = new AgentManager({
+      logger,
+      clients: createTestAgentClients({ assistantText: (prompt) => `Result for ${prompt}` }),
+      registry: agentStorage,
+    });
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger,
+      agentManager: manager,
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+    });
+    const { id } = await service.create({
+      cadence: { type: "every", everyMs: 60_000 },
+      prompt: "previous independent run",
+      target: { type: "new-agent", config: { provider: "codex", cwd: tempDir } },
+    });
+    const [legacy] = (await service.runOnce(id)).runs;
+    await service.updateWorkbenchPlan({
+      id,
+      prompt: "only first marker",
+      newAgentConfig: { executionMode: "reuse-session" },
+    });
+    const [, first] = (await service.runOnce(id)).runs;
+    expect(first).toMatchObject({ status: "succeeded", error: null });
+    expect(first.agentId).not.toBe(legacy.agentId);
+    const persistence = (await agentStorage.get(first.agentId!))?.persistence;
+    expect(persistence?.sessionId).toBeTruthy();
+    await manager.closeAgent(first.agentId!);
+    await service.updateWorkbenchPlan({ id, prompt: "only second marker" });
+    const [, , second] = (await service.runOnce(id)).runs;
+    expect(second).toMatchObject({
+      status: "succeeded",
+      agentId: first.agentId,
+      workspaceId: first.workspaceId,
+    });
+    expect(second.id).not.toBe(first.id);
+    expect((await agentStorage.get(second.agentId!))?.persistence?.sessionId).toBe(
+      persistence?.sessionId,
+    );
+    const firstProcess = await service.getWorkbenchRunResult({
+      scheduleId: id,
+      runId: first.id,
+      view: "timeline",
+    });
+    const secondProcess = await service.getWorkbenchRunResult({
+      scheduleId: id,
+      runId: second.id,
+      view: "timeline",
+    });
+    expect(firstProcess.text).toContain("only first marker");
+    expect(firstProcess.text).not.toContain("only second marker");
+    expect(secondProcess.text).toContain("only second marker");
+    expect(secondProcess.text).not.toContain("only first marker");
+    expect((await service.listWorkbenchPlans())[0]).toMatchObject({
+      runCount: 3,
+    });
+
+    const store = new ScheduleStore(join(tempDir, "schedules"), logger);
+    await store.update(id, (plan) => {
+      const runs: typeof plan.runs = [];
+      for (const run of plan.runs) {
+        runs.push(run.id === second.id ? { ...run, status: "running", endedAt: null } : run);
+      }
+      return { ...plan, runs };
+    });
+    await manager.closeAgent(second.agentId!);
+    await service.start();
+    try {
+      expect((await service.inspect(id)).runs.at(-1)).toMatchObject({
+        id: second.id,
+        status: "failed",
+        error: "Daemon restarted before the scheduled run completed",
+      });
+      expect(
+        (
+          await service.getWorkbenchRunResult({
+            scheduleId: id,
+            runId: second.id,
+            view: "timeline",
+          })
+        ).text,
+      ).toBe(secondProcess.text);
+      const resumed = (await service.runOnce(id)).runs.at(-1);
+      expect(resumed).toMatchObject({
+        status: "succeeded",
+        agentId: second.agentId,
+        workspaceId: second.workspaceId,
+      });
+      expect((await agentStorage.get(second.agentId!))?.persistence?.sessionId).toBe(
+        persistence?.sessionId,
+      );
+    } finally {
+      await service.stop();
+    }
+  });
+
+  test("publishes a live run, rejects overlap, and cancels only the selected run", async () => {
+    const logger = createTestLogger();
+    const release = Promise.withResolvers<void>();
+    const providerStarted = vi.fn();
+    const manager = new AgentManager({
+      logger,
+      clients: createTestAgentClients({
+        onStartTurn: providerStarted,
+        beforeTurnComplete: () => release.promise,
+      }),
+      registry: agentStorage,
+    });
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger,
+      agentManager: manager,
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+    });
+    const { id } = await service.create({
+      cadence: { type: "every", everyMs: 60_000 },
+      prompt: "Live while active",
+      target: {
+        type: "new-agent",
+        config: { provider: "codex", cwd: tempDir, executionMode: "reuse-session" },
+      },
+      runOnCreate: false,
+    });
+    const runId = await service.startWorkbenchRun(id);
+    try {
+      await vi.waitFor(() => expect(providerStarted).toHaveBeenCalledOnce());
+      expect(
+        await service.getWorkbenchRunResult({ scheduleId: id, runId, view: "timeline" }),
+      ).toMatchObject({ state: "available", text: expect.stringContaining("Live while active") });
+      await expect(service.startWorkbenchRun(id)).rejects.toThrow("already running");
+      await expect(service.cancelWorkbenchRun(id, "old-run")).rejects.toThrow("no longer running");
+      now = new Date(now.getTime() + 60_000);
+      await service.tick();
+      expect((await service.inspect(id)).nextRunAt).toBe(
+        new Date(now.getTime() + 60_000).toISOString(),
+      );
+      await service.cancelWorkbenchRun(id, runId);
+      await vi.waitFor(async () => {
+        expect((await service.inspect(id)).runs).toMatchObject([
+          { id: runId, status: "failed", error: "Scheduled run canceled" },
+        ]);
+      });
+    } finally {
+      release.resolve();
+    }
+  });
+
+  test("executes the next reusable plan run on the selected CLI and retains run history", async () => {
+    const logger = createTestLogger();
+    const firstTurn = Promise.withResolvers<void>();
+    const providerStarted = vi.fn();
+    const manager = new AgentManager({
+      logger,
+      clients: createTestAgentClients({
+        onStartTurn: providerStarted,
+        beforeTurnComplete: (prompt) => {
+          if (prompt === "First plan marker") return firstTurn.promise;
+          return Promise.resolve();
+        },
+      }),
+      registry: agentStorage,
+    });
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger,
+      agentManager: manager,
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+    });
+    const { id } = await service.create({
+      cadence: { type: "every", everyMs: 60_000 },
+      prompt: "First plan marker",
+      target: {
+        type: "new-agent",
+        config: { provider: "codex", cwd: tempDir, executionMode: "reuse-session" },
+      },
+      runOnCreate: false,
+    });
+    const runId = await service.startWorkbenchRun(id);
+    try {
+      await vi.waitFor(() => expect(providerStarted).toHaveBeenCalledOnce());
+      const first = (await service.listWorkbenchRuns({ scheduleId: id, limit: 1 })).runs[0];
+      expect(first).toMatchObject({
+        runId,
+        workspace: {
+          workspaceId: expect.any(String),
+          agentId: expect.any(String),
+          state: "active",
+        },
+      });
+      const { agentId, workspaceId } = first.workspace;
+      if (!agentId || !workspaceId) throw new Error("Expected a bound reusable session");
+      await expect(
+        manager.switchAgentProvider(agentId, { provider: "claude", deferUntilIdle: true }),
+      ).resolves.toMatchObject({ agent: { id: agentId, provider: "codex" } });
+
+      firstTurn.resolve();
+      await vi.waitFor(async () => {
+        expect((await service.inspect(id)).runs[0]).toMatchObject({ status: "succeeded" });
+      });
+      await service.updateWorkbenchPlan({ id, prompt: "Second plan marker" });
+      const second = (await service.runOnce(id)).runs.at(-1);
+      expect(second).toMatchObject({ status: "succeeded", agentId, workspaceId });
+      expect(providerStarted).toHaveBeenCalledTimes(2);
+      expect(providerStarted).toHaveBeenNthCalledWith(
+        1,
+        "First plan marker",
+        expect.objectContaining({ provider: "codex" }),
+        expect.anything(),
+      );
+      expect(providerStarted).toHaveBeenNthCalledWith(
+        2,
+        expect.stringMatching(
+          /<paseo-context-handoff[\s\S]+First plan marker[\s\S]+Second plan marker/,
+        ),
+        expect.objectContaining({ provider: "claude" }),
+        expect.anything(),
+      );
+      const storedPlan = await new ScheduleStore(join(tempDir, "schedules"), logger).get(id);
+      expect(storedPlan?.executionSession).toMatchObject({
+        agentId,
+        workspaceId,
+        generation: 1,
+      });
+      expect((await agentStorage.get(agentId))?.persistence?.provider).toBe("claude");
+      const oldRun = await service.getWorkbenchRunResult({
+        scheduleId: id,
+        runId,
+        view: "timeline",
+      });
+      expect(oldRun.text).toContain("First plan marker");
+      expect(oldRun.text).not.toContain("Second plan marker");
+    } finally {
+      firstTurn.resolve();
+      await service.stop();
+      await manager.flush();
+    }
   });
 
   test("titles scheduled new agents from the schedule prompt", async () => {

@@ -2,7 +2,7 @@ import type {
   ScheduleWorkbenchPlan,
   ScheduleWorkbenchRun,
 } from "@getpaseo/protocol/schedule/types";
-import { router, usePathname } from "expo-router";
+import { router, useGlobalSearchParams, usePathname } from "expo-router";
 import { CalendarClock, ChevronDown, ChevronRight } from "lucide-react-native";
 import { memo, useCallback, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -18,12 +18,12 @@ import {
   type ScheduleWorkbenchPlanEntry,
 } from "@/hooks/use-schedule-workbench";
 import { useHosts } from "@/runtime/host-runtime";
-import { builtinSidebarNavLabelKey } from "@/sidebar-nav/model";
 import {
-  navigateToWorkspace,
-  useActiveWorkspaceSelection,
-  type ActiveWorkspaceSelection,
-} from "@/stores/navigation-active-workspace-store";
+  buildScheduleWorkbenchRouteHref,
+  parseScheduleWorkbenchRouteParams,
+  type ScheduleWorkbenchRouteParams,
+} from "@/schedules/schedule-workbench-route";
+import { builtinSidebarNavLabelKey } from "@/sidebar-nav/model";
 import { density } from "@/styles/density";
 import { buildSchedulesRoute } from "@/utils/host-routes";
 import { resolveScheduleTitle } from "@/utils/schedule-format";
@@ -34,19 +34,12 @@ const SELECTED_STATE = { selected: true } as const;
 const EXPANDED_STATE = { expanded: true } as const;
 const COLLAPSED_STATE = { expanded: false } as const;
 
-export type SidebarScheduleRunNavigationTarget =
-  | {
-      kind: "workspace";
-      serverId: string;
-      workspaceId: string;
-      agentId: string | null;
-    }
-  | {
-      kind: "archive";
-      serverId: string;
-      scheduleId: string;
-      runId: string;
-    };
+export interface SidebarScheduleRunNavigationTarget {
+  kind: "run";
+  serverId: string;
+  scheduleId: string;
+  runId: string;
+}
 
 export interface SidebarScheduleTreeProps {
   onBeforeNavigate?: () => void;
@@ -86,25 +79,21 @@ function compareWorkbenchRunsDesc(left: ScheduleWorkbenchRun, right: ScheduleWor
   return left.runId < right.runId ? 1 : -1;
 }
 
-function hasOwnedRunWorkspace(run: ScheduleWorkbenchRun): boolean {
-  const workspaceId = run.workspace.workspaceId?.trim();
-  if (!workspaceId) {
-    return false;
-  }
-  return run.workspace.state === "active" || run.workspace.state === "archived";
+function hasValidRunId(run: ScheduleWorkbenchRun): boolean {
+  return run.runId.trim().length > 0;
 }
 
 /**
- * Selects sidebar run rows under a plan: running owned workspaces first, then up to 3 most recent
- * terminal owned workspaces. Runs whose workspace is missing or uncreated are omitted so the
- * sidebar never fabricates or guesses navigation targets.
+ * Selects sidebar run rows under a plan: running runs first, then up to 3 most recent
+ * terminal runs. All run rows navigate into `/schedules?serverId&scheduleId&runId`, so
+ * active, archived, reuse-session, and workspace-less runs all have a deterministic target.
  */
 export function selectSidebarPlanRuns(
   runs: readonly ScheduleWorkbenchRun[],
 ): ScheduleWorkbenchRun[] {
-  const owned = runs.filter(hasOwnedRunWorkspace).sort(compareWorkbenchRunsDesc);
-  const running = owned.filter((run) => run.status === "running");
-  const recentTerminal = owned
+  const valid = runs.filter(hasValidRunId).sort(compareWorkbenchRunsDesc);
+  const running = valid.filter((run) => run.status === "running");
+  const recentTerminal = valid
     .filter((run) => run.status !== "running")
     .slice(0, MAX_RECENT_TERMINAL_RUNS);
   return [...running, ...recentTerminal];
@@ -115,31 +104,16 @@ export function resolveSidebarScheduleRunNavigation(input: {
   scheduleId: string;
   run: ScheduleWorkbenchRun;
 }): SidebarScheduleRunNavigationTarget | null {
-  const workspaceId = input.run.workspace.workspaceId?.trim();
-  if (!workspaceId) {
+  const runId = input.run.runId.trim();
+  if (!runId) {
     return null;
   }
-
-  if (input.run.workspace.state === "active") {
-    const agentId = input.run.workspace.agentId?.trim() || null;
-    return {
-      kind: "workspace",
-      serverId: input.serverId,
-      workspaceId,
-      agentId,
-    };
-  }
-
-  if (input.run.workspace.state === "archived") {
-    return {
-      kind: "archive",
-      serverId: input.serverId,
-      scheduleId: input.scheduleId,
-      runId: input.run.runId,
-    };
-  }
-
-  return null;
+  return {
+    kind: "run",
+    serverId: input.serverId,
+    scheduleId: input.scheduleId,
+    runId,
+  };
 }
 
 function pad2(value: number): string {
@@ -203,10 +177,15 @@ export const SidebarScheduleTree = memo(function SidebarScheduleTree({
 }: SidebarScheduleTreeProps) {
   const { t } = useTranslation();
   const pathname = usePathname();
+  const rawSearchParams = useGlobalSearchParams<{
+    serverId?: string | string[];
+    scheduleId?: string | string[];
+    runId?: string | string[];
+    view?: string | string[];
+  }>();
   const hosts = useHosts();
   const isSidebarActive = useRetainedPanelActive();
   const isAppVisible = useAppVisible();
-  const activeWorkspaceSelection = useActiveWorkspaceSelection();
 
   const [sectionExpanded, setSectionExpanded] = useState(true);
   const [expandedPlanKeys, setExpandedPlanKeys] = useState<ReadonlySet<string>>(() => new Set());
@@ -232,10 +211,21 @@ export const SidebarScheduleTree = memo(function SidebarScheduleTree({
     return false;
   }, [hosts.length, plans]);
 
+  const isSchedulesActive = pathname.includes("/schedules");
+  const activeScheduleRoute = useMemo(
+    () => (isSchedulesActive ? parseScheduleWorkbenchRouteParams(rawSearchParams) : null),
+    [isSchedulesActive, rawSearchParams],
+  );
+  const schedulesLabel = t(builtinSidebarNavLabelKey("schedules"));
+
   const handleOpenSchedules = useCallback(() => {
     onBeforeNavigate?.();
+    if (isSchedulesActive) {
+      router.replace(buildSchedulesRoute());
+      return;
+    }
     router.push(buildSchedulesRoute());
-  }, [onBeforeNavigate]);
+  }, [isSchedulesActive, onBeforeNavigate]);
 
   const handleToggleSection = useCallback(() => {
     setSectionExpanded((prev) => !prev);
@@ -252,9 +242,6 @@ export const SidebarScheduleTree = memo(function SidebarScheduleTree({
       return next;
     });
   }, []);
-
-  const isSchedulesActive = pathname.includes("/schedules");
-  const schedulesLabel = t(builtinSidebarNavLabelKey("schedules"));
 
   // Legacy hosts without workbench support and hosts with zero plans keep the original flat entry.
   if (plans.length === 0) {
@@ -300,7 +287,8 @@ export const SidebarScheduleTree = memo(function SidebarScheduleTree({
                 entry={entry}
                 expanded={expandedPlanKeys.has(planKey)}
                 showHostName={showHostName}
-                activeWorkspaceSelection={activeWorkspaceSelection}
+                isSchedulesActive={isSchedulesActive}
+                activeScheduleRoute={activeScheduleRoute}
                 onTogglePlan={handleTogglePlan}
                 onBeforeNavigate={onBeforeNavigate}
               />
@@ -417,7 +405,8 @@ interface SidebarSchedulePlanItemProps {
   entry: ScheduleWorkbenchPlanEntry;
   expanded: boolean;
   showHostName: boolean;
-  activeWorkspaceSelection: ActiveWorkspaceSelection | null;
+  isSchedulesActive: boolean;
+  activeScheduleRoute: ScheduleWorkbenchRouteParams | null;
   onTogglePlan: (planKey: string) => void;
   onBeforeNavigate?: () => void;
 }
@@ -427,7 +416,8 @@ const SidebarSchedulePlanItem = memo(function SidebarSchedulePlanItem({
   entry,
   expanded,
   showHostName,
-  activeWorkspaceSelection,
+  isSchedulesActive,
+  activeScheduleRoute,
   onTogglePlan,
   onBeforeNavigate,
 }: SidebarSchedulePlanItemProps) {
@@ -452,14 +442,16 @@ const SidebarSchedulePlanItem = memo(function SidebarSchedulePlanItem({
 
   const handleOpenPlan = useCallback(() => {
     onBeforeNavigate?.();
-    router.push({
-      pathname: "/schedules",
-      params: {
-        serverId,
-        scheduleId: plan.id,
-      },
+    const href = buildScheduleWorkbenchRouteHref({
+      serverId,
+      scheduleId: plan.id,
     });
-  }, [onBeforeNavigate, plan.id, serverId]);
+    if (isSchedulesActive) {
+      router.replace(href);
+      return;
+    }
+    router.push(href);
+  }, [isSchedulesActive, onBeforeNavigate, plan.id, serverId]);
 
   const toggleLabel = t(
     expanded ? "scheduleWorkbench.sidebar.collapsePlan" : "scheduleWorkbench.sidebar.expandPlan",
@@ -526,10 +518,10 @@ const SidebarSchedulePlanItem = memo(function SidebarSchedulePlanItem({
           {visibleRuns.map((run) => {
             const runKey = buildSidebarScheduleRunKey(serverId, plan.id, run.runId);
             const isSelected = Boolean(
-              run.workspace.state === "active" &&
-              run.workspace.workspaceId &&
-              activeWorkspaceSelection?.serverId === serverId &&
-              activeWorkspaceSelection.workspaceId === run.workspace.workspaceId,
+              activeScheduleRoute &&
+              activeScheduleRoute.serverId === serverId &&
+              activeScheduleRoute.scheduleId === plan.id &&
+              activeScheduleRoute.runId === run.runId,
             );
             return (
               <SidebarScheduleRunRow
@@ -539,6 +531,7 @@ const SidebarSchedulePlanItem = memo(function SidebarSchedulePlanItem({
                 scheduleId={plan.id}
                 run={run}
                 isSelected={isSelected}
+                isSchedulesActive={isSchedulesActive}
                 onBeforeNavigate={onBeforeNavigate}
               />
             );
@@ -556,6 +549,7 @@ interface SidebarScheduleRunRowProps {
   scheduleId: string;
   run: ScheduleWorkbenchRun;
   isSelected: boolean;
+  isSchedulesActive: boolean;
   onBeforeNavigate?: () => void;
 }
 
@@ -565,6 +559,7 @@ const SidebarScheduleRunRow = memo(function SidebarScheduleRunRow({
   scheduleId,
   run,
   isSelected,
+  isSchedulesActive,
   onBeforeNavigate,
 }: SidebarScheduleRunRowProps) {
   const { t } = useTranslation();
@@ -584,31 +579,17 @@ const SidebarScheduleRunRow = memo(function SidebarScheduleRunRow({
       return;
     }
     onBeforeNavigate?.();
-    if (target.kind === "workspace") {
-      navigateToWorkspace(
-        target.agentId
-          ? {
-              serverId: target.serverId,
-              workspaceId: target.workspaceId,
-              target: { kind: "agent", agentId: target.agentId },
-            }
-          : {
-              serverId: target.serverId,
-              workspaceId: target.workspaceId,
-            },
-      );
+    const href = buildScheduleWorkbenchRouteHref({
+      serverId: target.serverId,
+      scheduleId: target.scheduleId,
+      runId: target.runId,
+    });
+    if (isSchedulesActive) {
+      router.replace(href);
       return;
     }
-    router.push({
-      pathname: "/schedules",
-      params: {
-        serverId: target.serverId,
-        scheduleId: target.scheduleId,
-        runId: target.runId,
-        view: "archive",
-      },
-    });
-  }, [onBeforeNavigate, run, scheduleId, serverId]);
+    router.push(href);
+  }, [isSchedulesActive, onBeforeNavigate, run, scheduleId, serverId]);
 
   const rowStyle = useCallback(
     ({ hovered = false, pressed }: PressableStateCallbackType & { hovered?: boolean }) => [

@@ -3,9 +3,13 @@ import { describe, expect, it } from "vitest";
 import type { ScheduleFormDraftHandoff } from "@/schedules/schedule-form-model";
 import type { ScheduleWorkbenchPlanEntry } from "@/schedules/schedule-workbench-queries";
 import {
+  consumeIncomingRouteSignature,
+  EMPTY_SELF_ROUTE_SYNC_STATE,
   isPendingCreatedPlanConfirmed,
   isSelectedPlanAuthoritativelyDeleted,
+  recordEmittedRouteSignature,
   resolveActiveWorkbenchPlanEntry,
+  resolveCompactDetailBackTarget,
   resolveCreatedDraftHandoff,
   resolveSchedulesScreenBodyState,
 } from "./schedules-screen-state";
@@ -159,5 +163,62 @@ describe("created plan receipt and remote deletion state", () => {
         authoritativeServerIds: new Set(["host-a", "host-b"]),
       }),
     ).toBe(false);
+  });
+});
+
+describe("workbench route echo suppression and compact back target", () => {
+  it("ignores stale delayed self-emitted echoes during rapid run switching while applying external navigations", () => {
+    let syncState = EMPTY_SELF_ROUTE_SYNC_STATE;
+    syncState = recordEmittedRouteSignature(syncState, "host-a|sched-1|run-1|");
+    syncState = recordEmittedRouteSignature(syncState, "host-a|sched-1|run-2|");
+    syncState = recordEmittedRouteSignature(syncState, "host-a|sched-1|run-3|");
+
+    // Delayed echo for run-1 arrives while screen is already on run-3 -> ignored, does not snap back.
+    const echo1 = consumeIncomingRouteSignature({
+      state: syncState,
+      incomingSig: "host-a|sched-1|run-1|",
+      currentSelectionSig: "host-a|sched-1|run-3|",
+    });
+    expect(echo1.action).toBe("ignore");
+    syncState = echo1.nextState;
+
+    // Delayed echo for run-2 arrives -> ignored.
+    const echo2 = consumeIncomingRouteSignature({
+      state: syncState,
+      incomingSig: "host-a|sched-1|run-2|",
+      currentSelectionSig: "host-a|sched-1|run-3|",
+    });
+    expect(echo2.action).toBe("ignore");
+    syncState = echo2.nextState;
+
+    // Final settled echo for run-3 arrives -> ignored and clears in-flight state.
+    const echo3 = consumeIncomingRouteSignature({
+      state: syncState,
+      incomingSig: "host-a|sched-1|run-3|",
+      currentSelectionSig: "host-a|sched-1|run-3|",
+    });
+    expect(echo3.action).toBe("ignore");
+    expect(echo3.nextState).toEqual(EMPTY_SELF_ROUTE_SYNC_STATE);
+    syncState = echo3.nextState;
+
+    // Subsequent external sidebar click back to run-1 -> applied immediately.
+    const externalNav = consumeIncomingRouteSignature({
+      state: syncState,
+      incomingSig: "host-a|sched-1|run-1|",
+      currentSelectionSig: "host-a|sched-1|run-3|",
+    });
+    expect(externalNav.action).toBe("apply");
+  });
+
+  it("routes compact Back from run output to run records first, then back to schedules list", () => {
+    expect(resolveCompactDetailBackTarget({ compactDetailTab: "output", hasRuns: true })).toBe(
+      "runs",
+    );
+    expect(resolveCompactDetailBackTarget({ compactDetailTab: "runs", hasRuns: true })).toBe(
+      "list",
+    );
+    expect(resolveCompactDetailBackTarget({ compactDetailTab: "output", hasRuns: false })).toBe(
+      "list",
+    );
   });
 });

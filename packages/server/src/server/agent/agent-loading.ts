@@ -45,7 +45,7 @@ export type AgentLoaderManager = Pick<
   | "hydrateTimelineFromProvider"
   | "resumeAgentFromPersistence"
 > &
-  Partial<Pick<AgentManager, "waitForAgentClose">>;
+  Partial<Pick<AgentManager, "waitForAgentClose" | "settlePendingProviderSwitchBeforeLoad">>;
 
 export interface EnsureAgentLoadedDeps {
   agentManager: AgentLoaderManager;
@@ -94,7 +94,7 @@ export async function ensureAgentLoaded(
   // occupies the lifecycle lane. Record its broadcast need before waiting.
   const observed = pendingAgentInitializations.get(agentId);
   if (observed) observed.state.broadcastTimeline ||= deps.broadcastTimeline === true;
-  await deps.agentManager.waitForAgentClose?.(agentId);
+  await waitForProviderSwitchBeforeLoad(agentId, deps);
   // A failed attempt can close its temporary history reader before the lane
   // releases. Callers already waiting on that attempt share its error.
   if (observed?.state.failed && !(observed.state.blockedForRead && !deps.canLaunchForRead)) {
@@ -126,6 +126,13 @@ export async function ensureAgentLoaded(
   }
 
   return initializeAgent(agentId, deps, existing, pendingAgentInitializations);
+}
+
+async function waitForProviderSwitchBeforeLoad(agentId: string, deps: EnsureAgentLoadedDeps) {
+  await deps.agentManager.waitForAgentClose?.(agentId);
+  if (deps.purpose !== "history" && !deps.canLaunchForRead) {
+    await deps.agentManager.settlePendingProviderSwitchBeforeLoad?.(agentId);
+  }
 }
 
 function canReuseAgentForLoad(agent: ManagedAgent, deps: EnsureAgentLoadedDeps): boolean {

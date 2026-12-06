@@ -649,6 +649,7 @@ export type SwitchAgentProviderInput = Omit<
 export interface SwitchAgentProviderResult {
   agent: AgentSnapshotPayload;
   notice: AgentProviderNotice | null;
+  pendingProviderSwitch?: AgentSnapshotPayload["pendingProviderSwitch"];
 }
 
 export interface CreateWorkspaceRequestOptions {
@@ -1101,6 +1102,7 @@ export interface CreateScheduleOptions {
           thinkingOptionId?: string;
           archiveOnFinish?: boolean;
           isolation?: "local" | "worktree";
+          executionMode?: "new-session" | "reuse-session";
           title?: string | null;
           providerOptions?: AgentSessionConfig["providerOptions"];
           systemPrompt?: string;
@@ -1123,6 +1125,7 @@ export interface UpdateScheduleNewAgentConfig {
   thinkingOptionId?: string | null;
   archiveOnFinish?: boolean;
   isolation?: "local" | "worktree";
+  executionMode?: "new-session" | "reuse-session";
   cwd?: string;
 }
 export interface UpdateScheduleOptions {
@@ -1319,6 +1322,7 @@ type WorkbenchOperation<T = WorkbenchRequest["type"]> = T extends `${infer Opera
   : never;
 type WorkbenchFeature =
   | "scheduleWorkbench"
+  | "scheduleSessionReuse"
   | "topicWorkbenchV1"
   | "workspaceDurableItemsV1"
   | "workspaceBlockerDispositions"
@@ -6202,6 +6206,13 @@ export class DaemonClient {
     if (input.onlyIfSilent && input.context !== "blank") {
       throw new Error("A silent-only provider switch requires blank context.");
     }
+    // COMPAT(agentProviderSwitchDeferred): added in v0.18.0, remove gate after 2027-06-01.
+    if (
+      input.deferUntilIdle &&
+      this.lastServerInfoMessage?.features?.agentProviderSwitchDeferred !== true
+    ) {
+      throw new Error("Update the host to switch providers after the current turn.");
+    }
     // COMPAT(agentProviderSwitchBlankContext): added in v0.18.0, remove gate after 2027-06-01.
     if (
       input.context === "blank" &&
@@ -6223,7 +6234,13 @@ export class DaemonClient {
     if (!payload.accepted || !payload.agent) {
       throw new Error(payload.error || "Failed to switch agent provider");
     }
-    return { agent: payload.agent, notice: payload.notice ?? null };
+    return {
+      agent: payload.agent,
+      notice: payload.notice ?? null,
+      ...(payload.pendingProviderSwitch && {
+        pendingProviderSwitch: payload.pendingProviderSwitch,
+      }),
+    };
   }
 
   async restartServer(
@@ -10007,17 +10024,36 @@ export class DaemonClient {
     return this.sendWorkbenchRequest("schedule.workbench.start_run", "scheduleWorkbench", options);
   }
 
+  async scheduleWorkbenchCancelRun(
+    options: WorkbenchRequestOptions<"schedule.workbench.cancel_run">,
+  ): Promise<WorkbenchResponsePayload<"schedule.workbench.cancel_run">> {
+    return this.sendWorkbenchRequest(
+      "schedule.workbench.cancel_run",
+      "scheduleSessionReuse",
+      options,
+    );
+  }
+
   async scheduleWorkbenchUpdatePlan(
     options: WorkbenchRequestOptions<"schedule.workbench.update_plan">,
   ): Promise<WorkbenchResponsePayload<"schedule.workbench.update_plan">> {
     return this.sendWorkbenchRequest(
       "schedule.workbench.update_plan",
-      "scheduleWorkbench",
+      options.newAgentConfig?.executionMode === "reuse-session"
+        ? "scheduleSessionReuse"
+        : "scheduleWorkbench",
       options,
     );
   }
 
   async scheduleCreate(options: CreateScheduleOptions): Promise<ScheduleCreatePayload> {
+    if (
+      options.target.type === "new-agent" &&
+      options.target.config.executionMode === "reuse-session" &&
+      this.lastServerInfoMessage?.features?.scheduleSessionReuse !== true
+    ) {
+      throw new Error("Update the host to reuse schedule sessions.");
+    }
     return this.sendCorrelatedSessionRequest({
       requestId: options.requestId,
       message: {

@@ -3,6 +3,8 @@ import { daemonWsRoutePattern } from "../support/helpers/daemon-port";
 import { seedWorkspace, type SeededWorkspace } from "../support/helpers/seed-client";
 import { getServerId } from "../support/helpers/server-id";
 import { buildSchedulesRoute } from "../../src/utils/host-routes";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { scheduleRunCompositeKey } from "../../src/schedules/schedule-workbench-queries";
 
 interface ScheduleSeedClient {
   scheduleCreate(input: {
@@ -234,4 +236,129 @@ test.describe("Schedule relative timestamps", () => {
 
     await expectModernPlanRowText(page, serverId, ran.id, "Last 3m ago");
   });
+});
+
+test("a longer-running plan opens the same isolated run from both desktop lists and supports compact return", async ({
+  page,
+}, testInfo) => {
+  const workspace = await seedWorkspace({ repoPrefix: "schedule-reused-session-", git: false });
+  const client = workspace.client as unknown as DaemonClient;
+  const serverId = getServerId();
+  let scheduleId: string | undefined;
+  try {
+    const created = await client.scheduleCreate({
+      name: "Recurring inspection",
+      prompt: "FIRST-INSPECTION-MARKER",
+      cadence: { type: "cron", expression: "0 9 * * *" },
+      target: {
+        type: "new-agent",
+        config: {
+          provider: "mock",
+          model: "ten-second-stream",
+          thinkingOptionId: "low",
+          modeId: "load-test",
+          cwd: workspace.repoPath,
+          isolation: "local",
+        },
+      },
+      runOnCreate: false,
+    });
+    expect(created.error).toBeNull();
+    scheduleId = created.schedule!.id;
+    const selectedSchedule = scheduleId;
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(
+      `${buildSchedulesRoute()}?${new URLSearchParams({ serverId, scheduleId: selectedSchedule })}`,
+    );
+    await expect(page.getByTestId("schedule-workbench-wide")).toBeVisible({ timeout: 30_000 });
+    await page.getByTestId("schedule-action-toggle-config").click();
+    await page.getByTestId("schedule-reuse-session-switch").click();
+    await page.getByTestId("schedule-form-submit").click();
+    await expect
+      .poll(async () => {
+        const { schedule } = await client.scheduleInspect({ id: selectedSchedule });
+        return schedule?.target.type === "new-agent" && schedule.target.config.executionMode;
+      })
+      .toBe("reuse-session");
+    await page.getByTestId("schedule-action-toggle-config").click();
+    const first = await client.scheduleRunOnce({ id: scheduleId });
+    expect(first.error).toBeNull();
+    const firstRun = first.schedule!.runs[0];
+    expect(firstRun.status).toBe("succeeded");
+    expect(firstRun.agentId).toBeTruthy();
+    const patched = await client.scheduleUpdate({
+      id: scheduleId,
+      prompt: "SECOND-INSPECTION-MARKER",
+    });
+    expect(patched.error).toBeNull();
+
+    await page.getByTestId("schedule-action-run-now").click();
+    await expect(page.getByTestId("schedule-run-reader")).toContainText("SECOND-INSPECTION-MARKER");
+    await expect
+      .poll(async () => {
+        const { runs } = await client.scheduleWorkbenchListRuns({ scheduleId: selectedSchedule });
+        return runs[0].status;
+      })
+      .toBe("succeeded");
+    const { runs } = await client.scheduleWorkbenchListRuns({ scheduleId: selectedSchedule });
+    const [secondRun] = runs;
+    expect(secondRun.runId).not.toBe(firstRun.id);
+    expect(secondRun.workspace.agentId).toBe(firstRun.agentId);
+    expect(secondRun.workspace.workspaceId).toBe(firstRun.workspaceId);
+    const reader = page.getByTestId("schedule-run-reader");
+    await expect(reader).not.toContainText("FIRST-INSPECTION-MARKER");
+
+    await page
+      .getByTestId(
+        `schedule-run-row-${scheduleRunCompositeKey(serverId, selectedSchedule, firstRun.id)}`,
+      )
+      .click();
+    await expect(reader).toContainText("FIRST-INSPECTION-MARKER");
+    await expect(reader).not.toContainText("SECOND-INSPECTION-MARKER");
+    const sidebarPlanKey = `${encodeURIComponent(serverId)}:${encodeURIComponent(selectedSchedule)}`;
+    await page.getByTestId(`sidebar-schedule-plan-toggle-${sidebarPlanKey}`).click();
+    await page
+      .getByTestId(`sidebar-schedule-run-${sidebarPlanKey}:${encodeURIComponent(secondRun.runId)}`)
+      .click();
+    await expect(reader).toContainText("SECOND-INSPECTION-MARKER");
+    await expect(
+      page.getByTestId(`sidebar-workspace-row-${serverId}:${firstRun.workspaceId}`),
+    ).toHaveCount(0);
+    await page.screenshot({ path: testInfo.outputPath("schedule-expanded.png") });
+
+    const initialWidth = (await reader.boundingBox())!.width;
+    const plansToggle = page.getByTestId("schedule-action-toggle-plans");
+    const runsToggle = page.getByTestId("schedule-action-toggle-runs");
+    await plansToggle.press("Enter");
+    const afterPlan = (await reader.boundingBox())!.width;
+    expect(afterPlan).toBeGreaterThan(initialWidth);
+    await runsToggle.click();
+    expect((await reader.boundingBox())!.width).toBeGreaterThan(afterPlan);
+    await expect(reader).toContainText("SECOND-INSPECTION-MARKER");
+    await page.screenshot({ path: testInfo.outputPath("schedule-folded.png") });
+    await runsToggle.click();
+    await plansToggle.click();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.getByTestId("schedule-workbench-compact-detail")).toBeVisible();
+    await expect(reader).toContainText("SECOND-INSPECTION-MARKER");
+    await page.screenshot({ path: testInfo.outputPath("schedule-compact.png") });
+    await page.getByTestId("schedule-compact-tab-runs").click();
+    await expect(
+      page.getByTestId(
+        `schedule-run-row-${scheduleRunCompositeKey(serverId, selectedSchedule, secondRun.runId)}`,
+      ),
+    ).toBeVisible();
+    await page.getByTestId("schedule-action-run-now").click();
+    await page.getByTestId("schedule-action-stop-run").click();
+    await expect
+      .poll(async () => {
+        const result = await client.scheduleWorkbenchListRuns({ scheduleId: selectedSchedule });
+        return result.runs[0].error;
+      })
+      .toBe("Scheduled run canceled");
+  } finally {
+    if (scheduleId) await client.scheduleDelete({ id: scheduleId });
+    await workspace.cleanup();
+  }
 });

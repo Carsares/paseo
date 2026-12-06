@@ -91,7 +91,12 @@ import {
 } from "@/agent-stream/view";
 import { AgentDurableItems, useAgentDurableReminders } from "@/durable-items/card";
 import { CHAT_COLUMN_RAIL_DATASET, ChatColumnRailSurface } from "@/chat-rail";
-import { ArchivedAgentCallout } from "@/components/archived-agent-callout";
+import {
+  ArchivedAgentCallout,
+  type ArchivedAgentUnarchiveResult,
+} from "@/components/archived-agent-callout";
+import { getAgentPanelCopy } from "@/i18n/domains/agent-panel";
+import { useKeyboardActionDispatcher } from "@/keyboard/keyboard-action-dispatcher-context";
 import { ComposerDock } from "@/composer/dock";
 import { FileDropZone } from "@/components/file-drop/file-drop-zone";
 import { useRetainedPanelActive } from "@/components/retained-panel";
@@ -178,6 +183,7 @@ import { useContainerWidthBelow } from "@/hooks/use-container-width";
 import { reconcileMissingAgentStateWithPresentAgent } from "@/panels/agent-panel-load-state";
 import { TimelineSyncStatus } from "@/timeline/sync-status";
 import { usePaneContext, usePaneFocus } from "@/panels/pane-context";
+import type { PaneHost } from "@/panels/panel-manifest";
 import { useAgentFactsLine } from "@/panels/agent-facts-line";
 import { PaneSubtitle } from "@/panels/pane-subtitle";
 import { definePanel } from "@/panels/panel-registry";
@@ -1766,6 +1772,144 @@ function resolveChatReadyFlags(input: {
   };
 }
 
+function useSheetPromotionAndModelPickerHandoff(input: {
+  serverId: string;
+  workspaceId: string;
+  tabId: string;
+  agentId: string;
+  paneHost: PaneHost;
+  showsComposer: boolean;
+  isDraft: boolean;
+  isArchiving: boolean;
+  hasAgentComposer: boolean;
+  archivedAt: Date | null;
+  openTab: (target: WorkspaceTabTarget) => void;
+  composerEditingSession: ComposerEditingSession;
+  panelRootRef: React.RefObject<View | null>;
+}) {
+  const {
+    serverId,
+    workspaceId,
+    tabId,
+    agentId,
+    paneHost,
+    showsComposer,
+    isDraft,
+    isArchiving,
+    hasAgentComposer,
+    archivedAt,
+    openTab,
+    composerEditingSession,
+    panelRootRef,
+  } = input;
+  const keyboardActionDispatcher = useKeyboardActionDispatcher();
+  const [pendingOpenModelPickerAgentId, setPendingOpenModelPickerAgentId] = useState<string | null>(
+    null,
+  );
+
+  const promoteCurrentSheetToTab = useCallback(() => {
+    const workspaceKey = buildWorkspaceTabPersistenceKey({ serverId, workspaceId });
+    if (workspaceKey) {
+      const layout = useWorkspaceLayoutStore.getState();
+      const currentSheet = layout.sheetsByWorkspace[workspaceKey]?.find(
+        (entry) => entry.tab.tabId === tabId,
+      );
+      if (currentSheet) {
+        layout.openTabInFront(workspaceKey, currentSheet);
+        return;
+      }
+    }
+    openTab({ kind: "agent", agentId });
+  }, [agentId, openTab, serverId, tabId, workspaceId]);
+
+  const handleAgentUnarchived = useCallback(
+    ({ openModelPicker }: ArchivedAgentUnarchiveResult) => {
+      if (openModelPicker) {
+        setPendingOpenModelPickerAgentId(agentId);
+      }
+      if (paneHost === "sheet") {
+        promoteCurrentSheetToTab();
+      }
+    },
+    [agentId, paneHost, promoteCurrentSheetToTab],
+  );
+
+  useEffect(() => {
+    if (pendingOpenModelPickerAgentId !== agentId || !hasAgentComposer || archivedAt) {
+      return;
+    }
+    setPendingOpenModelPickerAgentId(null);
+    composerEditingSession.focus();
+    const frame = requestAnimationFrame(() => {
+      const dispatched = keyboardActionDispatcher.dispatch({
+        id: "message-input.model-toggle",
+        scope: "message-input",
+      });
+      if (!dispatched && isWeb) {
+        const rootNode = panelRootRef.current as unknown;
+        if (rootNode instanceof HTMLElement) {
+          const trigger = rootNode.querySelector<HTMLElement>(
+            '[data-testid="combined-model-selector"]',
+          );
+          trigger?.click();
+        }
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [
+    agentId,
+    archivedAt,
+    composerEditingSession,
+    hasAgentComposer,
+    keyboardActionDispatcher,
+    panelRootRef,
+    pendingOpenModelPickerAgentId,
+  ]);
+
+  const canPromoteSheet = !showsComposer && !isDraft && !archivedAt && !isArchiving;
+  const onOpenSheetAsTab = canPromoteSheet ? promoteCurrentSheetToTab : undefined;
+
+  return { onOpenSheetAsTab, handleAgentUnarchived };
+}
+
+function SheetFooterCallout({
+  serverId,
+  agentId,
+  parentAgentId,
+  archivedAt,
+  isPaneFocused,
+  onUnarchived,
+}: {
+  serverId: string;
+  agentId: string;
+  parentAgentId: string | null;
+  archivedAt: Date | null;
+  isPaneFocused: boolean;
+  onUnarchived: (result: ArchivedAgentUnarchiveResult) => void;
+}) {
+  if (!archivedAt) {
+    return (
+      <ParentAgentCallout
+        serverId={serverId}
+        parentAgentId={parentAgentId}
+        childAgentId={agentId}
+        paneFocused={isPaneFocused}
+      />
+    );
+  }
+  return (
+    <View>
+      <ArchivedAgentCallout serverId={serverId} agentId={agentId} onUnarchived={onUnarchived} />
+      <ParentAgentCallout
+        serverId={serverId}
+        parentAgentId={parentAgentId}
+        childAgentId={agentId}
+        paneFocused={isPaneFocused}
+      />
+    </View>
+  );
+}
+
 const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   serverId,
   workspaceId,
@@ -1824,9 +1968,10 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   onAttentionPromptSend: () => void;
   onOpenWorkspaceFile?: (request: WorkspaceFileOpenRequest) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   // The workspace sheet is for looking; Open as tab brings the agent back with its composer.
-  const { host: paneHost, tabId } = usePaneContext();
+  const { host: paneHost, tabId, openTab } = usePaneContext();
+  const panelRootRef = useRef<View | null>(null);
   const panelInstanceIdRef = useRef<symbol | null>(null);
   if (panelInstanceIdRef.current === null) {
     panelInstanceIdRef.current = Symbol("agent-panel");
@@ -1965,6 +2110,21 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       reminders.items.length > 0,
     );
   const [composerFocusRequestId, setComposerFocusRequestId] = useState(0);
+  const { onOpenSheetAsTab, handleAgentUnarchived } = useSheetPromotionAndModelPickerHandoff({
+    serverId,
+    workspaceId,
+    tabId,
+    agentId,
+    paneHost,
+    showsComposer,
+    isDraft: Boolean(draft),
+    isArchiving: isArchivingCurrentAgent,
+    hasAgentComposer,
+    archivedAt: agentState.archivedAt,
+    openTab,
+    composerEditingSession,
+    panelRootRef,
+  });
   const agentComposerSection = showsComposer ? (
     <RenderProfile id={`AgentComposerSection:${agentId}`}>
       <AgentLimitRecovery serverId={serverId} workspaceId={workspaceId} agentId={agentId} />
@@ -1986,14 +2146,17 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
         onComposerHeightChange={handleComposerHeightChange}
         onMessageSent={handleMessageSent}
         onErrorToast={toastApi.error}
+        onUnarchived={handleAgentUnarchived}
       />
     </RenderProfile>
   ) : (
-    <ParentAgentCallout
+    <SheetFooterCallout
       serverId={serverId}
+      agentId={agentId}
       parentAgentId={parentAgentId}
-      childAgentId={agentId}
-      paneFocused={isPaneFocused}
+      archivedAt={agentState.archivedAt}
+      isPaneFocused={isPaneFocused}
+      onUnarchived={handleAgentUnarchived}
     />
   );
   const composerSection = draft ? (
@@ -2125,7 +2288,14 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   );
   const streamContent = (
     <View style={animatedStaticStyles.content}>
-      {showsComposer ? null : <SheetAgentFacts serverId={serverId} agentId={agentId} />}
+      {showsComposer ? null : (
+        <SheetAgentFacts
+          serverId={serverId}
+          agentId={agentId}
+          language={i18n.language}
+          onOpenAsTab={onOpenSheetAsTab}
+        />
+      )}
       <RenderProfile id={`AgentStreamSection:${agentId}`}>
         <AgentStreamSection
           isSubagent={isSubagent}
@@ -2222,7 +2392,11 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   );
 
   const chat = (
-    <View style={styles.root} onStartShouldSetResponderCapture={handleAttentionInteraction}>
+    <View
+      ref={panelRootRef}
+      style={styles.root}
+      onStartShouldSetResponderCapture={handleAttentionInteraction}
+    >
       {dock}
 
       {isArchivingCurrentAgent ? (
@@ -2412,11 +2586,48 @@ function TimelineSyncErrorCallout({
 
 /**
  * What the composer's controls and context meter would show, as one line, for an agent shown
- * without its composer.
+ * without its composer, alongside a direct way to promote the sheet to a tab with shared controls.
  */
-function SheetAgentFacts({ serverId, agentId }: { serverId: string; agentId: string }) {
+function SheetAgentFacts({
+  serverId,
+  agentId,
+  language,
+  onOpenAsTab,
+}: {
+  serverId: string;
+  agentId: string;
+  language?: string;
+  onOpenAsTab?: () => void;
+}) {
   const text = useAgentFactsLine(serverId, agentId);
-  return text ? <PaneSubtitle text={text} testID="agent-pane-subtitle" /> : null;
+  const copy = getAgentPanelCopy(language);
+  if (!text && !onOpenAsTab) return null;
+  if (!onOpenAsTab) {
+    return text ? <PaneSubtitle text={text} testID="agent-pane-subtitle" /> : null;
+  }
+  return (
+    <View style={styles.sheetFactsBar} testID="sheet-agent-facts-bar">
+      <View style={styles.sheetFactsTextWrap}>
+        {text ? (
+          <Text style={styles.sheetFactsText} numberOfLines={1} testID="agent-pane-subtitle">
+            {text}
+          </Text>
+        ) : (
+          <Text style={styles.sheetFactsText} numberOfLines={1}>
+            {copy.sheet.switchHint}
+          </Text>
+        )}
+      </View>
+      <Button
+        variant="ghost"
+        size="sm"
+        onPress={onOpenAsTab}
+        testID="sheet-agent-open-as-tab-switch"
+      >
+        {copy.sheet.openAsTabToSwitch}
+      </Button>
+    </View>
+  );
 }
 
 function resolveAgentTrackClearances(
@@ -2964,6 +3175,7 @@ const AgentComposerSection = memo(function AgentComposerSection({
   onComposerHeightChange,
   onMessageSent,
   onErrorToast,
+  onUnarchived,
 }: {
   agentId?: string;
   serverId: string;
@@ -2982,12 +3194,15 @@ const AgentComposerSection = memo(function AgentComposerSection({
   onComposerHeightChange: (height: number) => void;
   onMessageSent: () => void;
   onErrorToast?: (message: string) => void;
+  onUnarchived?: (result: ArchivedAgentUnarchiveResult) => void;
 }) {
   if (!agentId) {
     return null;
   }
   if (archivedAt) {
-    return <ArchivedAgentCallout serverId={serverId} agentId={agentId} />;
+    return (
+      <ArchivedAgentCallout serverId={serverId} agentId={agentId} onUnarchived={onUnarchived} />
+    );
   }
   if (isArchivingCurrentAgent) {
     return null;
@@ -4591,5 +4806,24 @@ const styles = StyleSheet.create((theme) => ({
     color: theme.colors.foregroundMuted,
     fontSize: theme.fontSize.sm,
     fontWeight: theme.fontWeight.medium,
+  },
+  sheetFactsBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: theme.spacing[2],
+    paddingLeft: theme.spacing[3],
+    paddingRight: theme.spacing[2],
+    paddingVertical: theme.spacing[1],
+    borderBottomWidth: theme.borderWidth[1],
+    borderBottomColor: theme.colors.border,
+  },
+  sheetFactsTextWrap: {
+    flex: 1,
+    minWidth: 0,
+  },
+  sheetFactsText: {
+    color: theme.colors.foregroundMuted,
+    fontSize: theme.fontSize.sm,
   },
 }));

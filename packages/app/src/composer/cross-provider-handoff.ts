@@ -30,7 +30,12 @@ import {
 } from "@/attachments/workspace-attachment-utils";
 import type { ToastApi } from "@/components/toast-host";
 import type { QueuedComposerMessage } from "@/composer/actions";
-import { lockHandoffInput } from "@/composer/handoff-input-lock";
+import {
+  clearPendingProviderSwitchForAgent,
+  lockHandoffInput,
+  setPendingProviderSwitch,
+  setProviderSwitchInFlight,
+} from "@/composer/handoff-input-lock";
 import { useComposerInput, type ComposerInput } from "@/composer/session";
 import { useToast } from "@/contexts/toast-api-context";
 import {
@@ -69,13 +74,15 @@ export interface CrossProviderHandoffSelection {
   modeId?: string | null;
   thinkingOptionId?: string | null;
   providerOptions?: Record<string, unknown>;
-  kind?: "model" | "profile";
+  kind?: "model" | "profile" | "model-replacement";
   context?: "blank";
   onlyIfSilent?: true;
+  deferUntilIdle?: true;
 }
 
 export interface CrossProviderAgentHandoff {
   canSwitchProvider: boolean;
+  supportsDeferredProviderSwitch: boolean;
   supportsSeamlessContextSwitch: boolean;
   handoffToProvider: (selection: CrossProviderHandoffSelection) => Promise<boolean>;
 }
@@ -92,7 +99,7 @@ type HandoffAgent = Pick<
   | "status"
   | "workspaceId"
 > &
-  Partial<Pick<Agent, "currentModeId" | "turn">>;
+  Partial<Pick<Agent, "currentModeId" | "lastError" | "model" | "runtimeInfo" | "turn">>;
 type HandoffClient = Pick<DaemonClient, "buildAgentForkContext" | "updateAgent"> &
   Partial<Pick<DaemonClient, "switchAgentProvider">>;
 type MainControlHandoffClient = Pick<
@@ -110,6 +117,7 @@ interface OtherHandoffHost {
 interface CrossProviderHandoffDeps {
   supportsAgentForkContext: boolean;
   supportsSeamlessContextSwitch?: boolean;
+  supportsDeferredProviderSwitch?: boolean;
   providerEntries?: readonly ProviderSnapshotEntry[];
   formPreferences?: FormPreferences;
   persistSelection?: (config: ProviderSwitchConfig) => Promise<void>;
@@ -292,6 +300,96 @@ function resolveProviderSwitchConfig(input: {
   });
 }
 
+function canExecuteInPlaceProviderSwitch(
+  agent: HandoffAgent | null,
+  selection: CrossProviderHandoffSelection,
+  deps: Pick<CrossProviderHandoffDeps, "supportsDeferredProviderSwitch" | "t" | "toast">,
+): agent is HandoffAgent {
+  if (
+    !agent ||
+    (agent.provider === selection.provider) !== (selection.kind === "model-replacement")
+  ) {
+    return false;
+  }
+  const shouldDefer = Boolean(selection.deferUntilIdle);
+  if (shouldDefer && deps.supportsDeferredProviderSwitch !== true) {
+    deps.toast.error(deps.t("topicWorkbench.modelSwitch.deferredUpdateHost"));
+    return false;
+  }
+  return isAgentIdle(agent) || shouldDefer;
+}
+
+function buildInPlaceSwitchOptions(
+  config: ReturnType<typeof resolveProviderSwitchConfig>,
+  selection: CrossProviderHandoffSelection,
+  supportsDeferredProviderSwitch: boolean | undefined,
+): Parameters<NonNullable<HandoffClient["switchAgentProvider"]>>[1] {
+  if (selection.kind === "model-replacement") {
+    return {
+      provider: config.provider,
+      model: config.model,
+      deferUntilIdle: true,
+      modelReplacement: true,
+    };
+  }
+  const deferUntilIdle =
+    Boolean(selection.deferUntilIdle) && supportsDeferredProviderSwitch === true;
+  return {
+    provider: config.provider,
+    model: config.model,
+    modeId: config.modeId,
+    thinkingOptionId: config.thinkingOptionId,
+    ...(selection.context ? { context: selection.context } : {}),
+    ...(selection.onlyIfSilent ? { onlyIfSilent: true } : {}),
+    ...(deferUntilIdle ? { deferUntilIdle: true } : {}),
+    ...(Object.keys(config.options).length > 0 ? { options: config.options } : {}),
+  };
+}
+
+async function applyInPlaceSwitchResult(
+  input: {
+    serverId: string;
+    agentId: string;
+    sourceAgent: HandoffAgent;
+    config: ReturnType<typeof resolveProviderSwitchConfig>;
+    result: Awaited<ReturnType<NonNullable<HandoffClient["switchAgentProvider"]>>>;
+  },
+  deps: Pick<CrossProviderHandoffDeps, "getAgent" | "persistSelection" | "t" | "toast">,
+): Promise<void> {
+  const pending =
+    input.result.pendingProviderSwitch ?? input.result.agent.pendingProviderSwitch ?? null;
+  if (pending) {
+    setPendingProviderSwitch(input.serverId, input.agentId, {
+      provider: pending.provider,
+      model: pending.model ?? null,
+      sourceProvider: input.sourceAgent.provider,
+      sourceModel: input.sourceAgent.runtimeInfo?.model ?? input.sourceAgent.model ?? null,
+      sourceLastError: input.sourceAgent.lastError ?? null,
+    });
+  } else {
+    clearPendingProviderSwitchForAgent(input.serverId, input.agentId);
+  }
+  const snapshot = normalizeAgentSnapshot(input.result.agent, input.serverId);
+  // The switch response omits project placement, which arrives with directory updates.
+  const current = deps.getAgent() ?? input.sourceAgent;
+  getHostRuntimeStore().acceptAgentSnapshot(input.serverId, {
+    ...snapshot,
+    projectPlacement: current.projectPlacement,
+  });
+  if (input.result.notice) {
+    showProviderNoticeToast(deps.toast, input.result.notice);
+  } else if (pending) {
+    deps.toast.show(deps.t("topicWorkbench.modelSwitch.deferredScheduledToast"));
+  }
+  if (pending) return;
+  try {
+    await deps.persistSelection?.(input.config);
+  } catch (error) {
+    // The daemon already switched this agent. A preference write cannot undo it.
+    console.warn("[AgentControls] persist provider switch preference failed", error);
+  }
+}
+
 async function switchAgentProviderInPlace(
   input: { serverId: string; agentId: string; selection: CrossProviderHandoffSelection },
   deps: CrossProviderHandoffDeps,
@@ -302,7 +400,7 @@ async function switchAgentProviderInPlace(
     return false;
   }
   const agent = deps.getAgent();
-  if (!agent || !isAgentIdle(agent) || agent.provider === input.selection.provider) {
+  if (!canExecuteInPlaceProviderSwitch(agent, input.selection, deps)) {
     return false;
   }
 
@@ -312,29 +410,26 @@ async function switchAgentProviderInPlace(
     providerEntries: deps.providerEntries,
     formPreferences: deps.formPreferences,
   });
-  const result = await client.switchAgentProvider(input.agentId, {
-    provider: config.provider,
-    model: config.model,
-    modeId: config.modeId,
-    thinkingOptionId: config.thinkingOptionId,
-    ...(input.selection.context ? { context: input.selection.context } : {}),
-    ...(input.selection.onlyIfSilent ? { onlyIfSilent: true } : {}),
-    ...(Object.keys(config.options).length > 0 ? { options: config.options } : {}),
-  });
-  const snapshot = normalizeAgentSnapshot(result.agent, input.serverId);
-  // The switch response omits project placement, which arrives with directory updates.
-  const current = deps.getAgent() ?? agent;
-  getHostRuntimeStore().acceptAgentSnapshot(input.serverId, {
-    ...snapshot,
-    projectPlacement: current.projectPlacement,
-  });
-  showProviderNoticeToast(toast, result.notice);
+  setProviderSwitchInFlight(input.serverId, input.agentId, true);
+  let result: Awaited<ReturnType<NonNullable<HandoffClient["switchAgentProvider"]>>>;
   try {
-    await deps.persistSelection?.(config);
-  } catch (error) {
-    // The daemon already switched this agent. A preference write cannot undo it.
-    console.warn("[AgentControls] persist provider switch preference failed", error);
+    result = await client.switchAgentProvider(
+      input.agentId,
+      buildInPlaceSwitchOptions(config, input.selection, deps.supportsDeferredProviderSwitch),
+    );
+  } finally {
+    setProviderSwitchInFlight(input.serverId, input.agentId, false);
   }
+  await applyInPlaceSwitchResult(
+    {
+      serverId: input.serverId,
+      agentId: input.agentId,
+      sourceAgent: agent,
+      config,
+      result,
+    },
+    deps,
+  );
   return true;
 }
 
@@ -342,6 +437,7 @@ export function canSwitchAgentProvider(input: {
   serverId: string;
   supportsAgentForkContext: boolean;
   supportsSeamlessContextSwitch?: boolean;
+  supportsDeferredProviderSwitch?: boolean;
   supportsAgentHierarchyControl?: boolean;
   isSwitchingProvider?: boolean;
   client: HandoffClient | null;
@@ -351,7 +447,10 @@ export function canSwitchAgentProvider(input: {
   if (input.isSwitchingProvider) return false;
   // COMPAT(agentSeamlessContextSwitch): added in v0.16.0, remove gate after 2027-05-21.
   if (input.supportsSeamlessContextSwitch === true) {
-    return Boolean(input.client?.switchAgentProvider && input.agent && isAgentIdle(input.agent));
+    const canRunNow = Boolean(
+      input.agent && (isAgentIdle(input.agent) || input.supportsDeferredProviderSwitch === true),
+    );
+    return Boolean(input.client?.switchAgentProvider && canRunNow);
   }
   const parent = getParentAddressFromLabels(input.agent?.labels, input.serverId);
   return Boolean(
@@ -1190,6 +1289,8 @@ export function useCrossProviderAgentHandoff(input: {
   const supportsAgentHierarchyControl = useHostFeature(serverId, "agentHierarchyControl");
   // COMPAT(agentSeamlessContextSwitch): added in v0.16.0, remove gate after 2027-05-21.
   const supportsSeamlessContextSwitch = useHostFeature(serverId, "agentSeamlessContextSwitch");
+  // COMPAT(agentProviderSwitchDeferred): added in v0.18.0, remove gate after 2027-06-01.
+  const supportsDeferredProviderSwitch = useHostFeature(serverId, "agentProviderSwitchDeferred");
   const supportsBackgroundWorkspaces = useHostFeature(serverId, "backgroundWorkspaces");
   const paneContext = useOptionalPaneContext();
   const client = useSessionStore((state) => state.sessions[serverId]?.client ?? null);
@@ -1213,6 +1314,7 @@ export function useCrossProviderAgentHandoff(input: {
     serverId,
     supportsAgentForkContext,
     supportsSeamlessContextSwitch,
+    supportsDeferredProviderSwitch,
     supportsAgentHierarchyControl,
     isSwitchingProvider,
     client,
@@ -1226,6 +1328,7 @@ export function useCrossProviderAgentHandoff(input: {
       {
         supportsAgentForkContext,
         supportsSeamlessContextSwitch,
+        supportsDeferredProviderSwitch,
         providerEntries,
         formPreferences: preferences,
         persistSelection: async (config) => {
@@ -1352,5 +1455,10 @@ export function useCrossProviderAgentHandoff(input: {
     ),
   );
 
-  return { canSwitchProvider, supportsSeamlessContextSwitch, handoffToProvider };
+  return {
+    canSwitchProvider,
+    supportsDeferredProviderSwitch,
+    supportsSeamlessContextSwitch,
+    handoffToProvider,
+  };
 }

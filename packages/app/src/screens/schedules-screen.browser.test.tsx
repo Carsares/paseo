@@ -5,6 +5,7 @@ import type {
 } from "@getpaseo/protocol/schedule/types";
 import { PortalProvider } from "@gorhom/portal";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { router } from "expo-router";
 import { NavigationContext } from "expo-router/react-navigation";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -261,6 +262,10 @@ interface MockHostClient {
   restoreWorkspace: ReturnType<typeof vi.fn>;
 }
 
+function scheduleRunRoute(runId: string): ScheduleWorkbenchRouteParams {
+  return { serverId: "host-a", scheduleId: "sched-1", runId, view: null };
+}
+
 function makeRun(overrides: Partial<ScheduleWorkbenchRun> = {}): ScheduleWorkbenchRun {
   return {
     runId: "run-1",
@@ -320,7 +325,10 @@ function createMockClient(input: {
   runsBySchedule?: Record<string, ScheduleWorkbenchRun[]>;
   resultByRun?: Record<
     string,
-    (offset: number) => {
+    (
+      offset: number,
+      view?: "timeline",
+    ) => {
       state: "running" | "empty" | "available";
       source: "final_assistant" | "legacy_output" | null;
       text: string | null;
@@ -344,14 +352,23 @@ function createMockClient(input: {
       nextCursor: null,
     })),
     scheduleWorkbenchGetRunResult: vi.fn(
-      async ({ runId, offset = 0 }: { scheduleId: string; runId: string; offset?: number }) => ({
+      async ({
+        runId,
+        offset = 0,
+        view,
+      }: {
+        scheduleId: string;
+        runId: string;
+        offset?: number;
+        view?: "timeline";
+      }) => ({
         requestId: "req-result",
         result: resultByRun[runId]
-          ? resultByRun[runId](offset)
+          ? resultByRun[runId](offset, view)
           : {
               state: "available" as const,
-              source: "final_assistant" as const,
-              text: `Output for ${runId}`,
+              source: view === "timeline" ? null : ("final_assistant" as const),
+              text: view === "timeline" ? `Process for ${runId}` : `Output for ${runId}`,
               totalBytes: 20,
               nextOffset: null,
             },
@@ -2938,4 +2955,413 @@ describe("SchedulesScreen workbench browser regression", () => {
       expect(container.querySelector('[data-testid="schedule-action-toggle-pause"]')).toBeNull();
     },
   );
+
+  it("syncs Entry 2 run selection to /schedules?serverId&scheduleId&runId, prevents cross-run flicker on rapid switching, and preserves deep-linked older runs while runs load", async () => {
+    const replaceSpy = vi.spyOn(router, "replace");
+    const runNewest = makeRun({
+      runId: "run-newest",
+      startedAt: "2026-12-04T12:00:00.000Z",
+      summary: "Newest run",
+    });
+    const runMid = makeRun({
+      runId: "run-mid",
+      startedAt: "2026-12-04T11:00:00.000Z",
+      summary: "Mid run",
+    });
+    const runOlder = makeRun({
+      runId: "run-older",
+      startedAt: "2026-12-04T09:00:00.000Z",
+      summary: "Older run",
+      workspace: {
+        workspaceId: "ws-older",
+        agentId: "00000000-0000-4000-8000-000000000009",
+        state: "archived",
+      },
+    });
+
+    const pendingRuns = Promise.withResolvers<{
+      requestId: string;
+      runs: ScheduleWorkbenchRun[];
+      nextCursor: null;
+    }>();
+    const client = createMockClient({
+      plans: [makePlan({ id: "sched-1", recentRuns: [runNewest, runMid] })],
+      resultByRun: {
+        "run-newest": () => ({
+          state: "available",
+          source: "final_assistant",
+          text: "Output newest",
+          totalBytes: 13,
+          nextOffset: null,
+        }),
+        "run-mid": () => ({
+          state: "available",
+          source: "final_assistant",
+          text: "Output mid",
+          totalBytes: 10,
+          nextOffset: null,
+        }),
+        "run-older": () => ({
+          state: "available",
+          source: "final_assistant",
+          text: "Output older",
+          totalBytes: 12,
+          nextOffset: null,
+        }),
+      },
+    });
+    client.scheduleWorkbenchListRuns
+      .mockImplementationOnce(() => pendingRuns.promise)
+      .mockImplementation(async () => ({
+        requestId: "req-runs",
+        runs: [runNewest, runMid, runOlder],
+        nextCursor: null,
+      }));
+
+    installHosts([{ serverId: "host-a", label: "Host A", client }]);
+
+    // Deep-link directly to run-older which is NOT in plan.recentRuns while list_runs is still loading.
+    const deepLinkOlder = scheduleRunRoute("run-older");
+    await renderHarness(<SchedulesScreen routeParams={deepLinkOlder} />);
+    await expect.poll(() => client.scheduleWorkbenchListRuns.mock.calls.length).toBe(1);
+
+    // Resolve list_runs: run-older must stay pinned and never be clobbered by run-newest.
+    await act(async () => {
+      pendingRuns.resolve({
+        requestId: "req-runs-1",
+        runs: [runNewest, runMid, runOlder],
+        nextCursor: null,
+      });
+      await Promise.resolve();
+    });
+    await waitForText("Output older");
+
+    // Rapidly switch run-mid -> run-newest, then deliver a stale delayed Expo Router echo for run-mid.
+    const midRow = await waitForSelector(
+      `[data-testid="schedule-run-row-${scheduleRunCompositeKey("host-a", "sched-1", "run-mid")}"]`,
+    );
+    const newestRow = await waitForSelector(
+      `[data-testid="schedule-run-row-${scheduleRunCompositeKey("host-a", "sched-1", "run-newest")}"]`,
+    );
+    await act(async () => {
+      midRow.click();
+      newestRow.click();
+    });
+    expect(replaceSpy).toHaveBeenCalledWith({
+      pathname: "/schedules",
+      params: { serverId: "host-a", scheduleId: "sched-1", runId: "run-mid" },
+    });
+    expect(replaceSpy).toHaveBeenLastCalledWith({
+      pathname: "/schedules",
+      params: { serverId: "host-a", scheduleId: "sched-1", runId: "run-newest" },
+    });
+
+    // Delayed stale echo of run-mid must be ignored so run-newest remains selected.
+    const staleRoute = scheduleRunRoute("run-mid");
+    await renderHarness(<SchedulesScreen routeParams={staleRoute} />);
+    await waitForText("Output newest");
+    expect(container.textContent).not.toContain("Output mid");
+
+    // Explicit archived session entry still opens archive view and syncs view=archive, then Back restores run route.
+    const olderRow = await waitForSelector(
+      `[data-testid="schedule-run-row-${scheduleRunCompositeKey("host-a", "sched-1", "run-older")}"]`,
+    );
+    await act(async () => {
+      olderRow.click();
+    });
+    await waitForText("Output older");
+    const openArchive = await waitForSelector('[data-testid="schedule-open-archive"]');
+    await act(async () => {
+      openArchive.click();
+    });
+    await waitForSelector('[data-testid="schedule-archived-session-view"]');
+    expect(replaceSpy).toHaveBeenLastCalledWith({
+      pathname: "/schedules",
+      params: { serverId: "host-a", scheduleId: "sched-1", runId: "run-older", view: "archive" },
+    });
+    const backFromArchive = await waitForSelector('[data-testid="schedule-archive-back"]');
+    await act(async () => {
+      backFromArchive.click();
+    });
+    expect(replaceSpy).toHaveBeenLastCalledWith({
+      pathname: "/schedules",
+      params: { serverId: "host-a", scheduleId: "sched-1", runId: "run-older" },
+    });
+  });
+
+  it("independently collapses adjacent plans and runs rails via header buttons, preserving scroll, selection, and a11y", async () => {
+    await page.viewport(1440, 560);
+    const manyRuns = Array.from({ length: 18 }, (_, index) =>
+      makeRun({
+        runId: `run-${index + 1}`,
+        startedAt: `2026-12-04T${String(23 - index).padStart(2, "0")}:00:00.000Z`,
+        summary: `Run summary ${index + 1}`,
+      }),
+    );
+    const manyPlans = Array.from({ length: 18 }, (_, index) =>
+      makePlan({
+        id: `sched-${index + 1}`,
+        name: `Plan Number ${index + 1}`,
+        createdAt: `2026-12-${String(20 - index).padStart(2, "0")}T09:00:00.000Z`,
+        runCount: manyRuns.length,
+        succeededRunCount: manyRuns.length,
+        recentRuns: manyRuns,
+      }),
+    );
+
+    const client = createMockClient({
+      plans: manyPlans,
+      runsBySchedule: Object.fromEntries(manyPlans.map((plan) => [plan.id, manyRuns])),
+    });
+    installHosts([{ serverId: "host-a", label: "Host A", client }]);
+
+    await renderHarness(<SchedulesScreen />);
+    await waitForSelector('[data-testid="schedule-workbench-wide"]');
+
+    let plansToggle = await waitForSelector('[data-testid="schedule-action-toggle-plans"]');
+    let runsToggle = await waitForSelector('[data-testid="schedule-action-toggle-runs"]');
+
+    // Both toggles expose accessible expanded state and controls linkage.
+    expect(plansToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(plansToggle.getAttribute("aria-controls")).toBe("schedule-plans-rail");
+    expect(runsToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(runsToggle.getAttribute("aria-controls")).toBe("schedule-runs-list");
+
+    // Select a non-first plan and non-first run, then scroll both rails.
+    const plan5Row = await waitForSelector(
+      `[data-testid="schedule-workbench-plan-${scheduleCompositeKey("host-a", "sched-5")}"]`,
+    );
+    await act(async () => {
+      plan5Row.click();
+    });
+    const run6Row = await waitForSelector(
+      `[data-testid="schedule-run-row-${scheduleRunCompositeKey("host-a", "sched-5", "run-6")}"]`,
+    );
+    await act(async () => {
+      run6Row.click();
+    });
+    await waitForText("Output for run-6");
+    plansToggle = await waitForSelector('[data-testid="schedule-action-toggle-plans"]');
+    runsToggle = await waitForSelector('[data-testid="schedule-action-toggle-runs"]');
+
+    const plansScroller = await waitForSelector('[data-testid="schedule-plan-list-scroll"]');
+    const runsScroller = await waitForSelector('[data-testid="schedule-runs-list-scroll"]');
+    // The component harness does not mount the app shell that constrains the vertical viewport.
+    plansScroller.style.maxHeight = "300px";
+    runsScroller.style.maxHeight = "300px";
+    expect(plansScroller).toBeTruthy();
+    expect(runsScroller).toBeTruthy();
+    if (plansScroller) {
+      plansScroller.scrollTop = 140;
+      plansScroller.dispatchEvent(new Event("scroll"));
+    }
+    if (runsScroller) {
+      runsScroller.scrollTop = 160;
+      runsScroller.dispatchEvent(new Event("scroll"));
+    }
+
+    // 1. Collapse plans rail: plans rail hides, runs rail stays open.
+    expect(plansToggle.tabIndex).toBe(0);
+    await act(async () => {
+      plansToggle.click();
+    });
+    expect(plansToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(runsToggle.getAttribute("aria-expanded")).toBe("true");
+
+    // 2. Collapse runs rail independently: reader expands while plans rail remains collapsed.
+    runsToggle = await waitForSelector('[data-testid="schedule-action-toggle-runs"]');
+    expect(runsToggle.tabIndex).toBe(0);
+    await act(async () => {
+      runsToggle.click();
+    });
+    expect(runsToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(plansToggle.getAttribute("aria-expanded")).toBe("false");
+
+    // 3. Re-expand plans rail: plans rail restores scroll & selection while runs rail stays collapsed.
+    await act(async () => {
+      plansToggle.click();
+    });
+    expect(plansToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(plansScroller?.scrollTop).toBeGreaterThan(100);
+    const selectedPlanRow = await waitForSelector(
+      `[data-testid="schedule-workbench-plan-${scheduleCompositeKey("host-a", "sched-5")}"][aria-pressed="true"]`,
+    );
+    expect(selectedPlanRow).toBeTruthy();
+    expect(runsToggle.getAttribute("aria-expanded")).toBe("false");
+
+    // 4. Re-expand runs rail: runs rail restores scroll & selected run.
+    await act(async () => {
+      runsToggle.click();
+    });
+    expect(runsToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(runsScroller?.scrollTop).toBeGreaterThan(100);
+    const selectedRunRow = await waitForSelector(
+      `[data-testid="schedule-run-row-${scheduleRunCompositeKey("host-a", "sched-5", "run-6")}"][aria-pressed="true"]`,
+    );
+    expect(selectedRunRow).toBeTruthy();
+    expect(container.textContent).toContain("Output for run-6");
+  });
+
+  it("lets narrow mobile Back step from run output back to run records, then back to schedules list", async () => {
+    mockCompactState.isCompact = true;
+    await page.viewport(390, 760);
+    const run1 = makeRun({ runId: "run-1" });
+    const run2 = makeRun({ runId: "run-2", startedAt: "2026-12-04T09:00:00.000Z" });
+    const client = createMockClient({
+      plans: [makePlan({ id: "sched-1", name: "Mobile Plan", recentRuns: [run1, run2] })],
+      runsBySchedule: { "sched-1": [run1, run2] },
+    });
+    installHosts([{ serverId: "host-a", label: "Host A", client }]);
+
+    // Deep-link directly to run-2 on compact mobile: starts on output view.
+    const compactRoute = scheduleRunRoute("run-2");
+    await renderHarness(<SchedulesScreen routeParams={compactRoute} />);
+    await waitForSelector('[data-testid="schedule-workbench-compact-detail"]');
+    await waitForText("Output for run-2");
+
+    // First Back returns to run records list (within detail).
+    const firstBack = container.querySelector<HTMLElement>('[aria-label="Back"]');
+    expect(firstBack).not.toBeNull();
+    await act(async () => {
+      firstBack?.click();
+    });
+    await waitForSelector('[data-testid="schedule-runs-list"]');
+
+    // Second Back returns to schedules list.
+    const secondBack = container.querySelector<HTMLElement>('[aria-label="Back"]');
+    expect(secondBack).not.toBeNull();
+    await act(async () => {
+      secondBack?.click();
+    });
+    await waitForSelector('[data-testid="schedule-workbench-compact-list"]');
+  });
+
+  it("polls live reuse-session output and keeps offline run selections isolated", async () => {
+    let timelineText = "Prompt: Check cluster\n\nStep 1: scanning nodes";
+    const reuseRunRunning = (): ScheduleWorkbenchRun =>
+      makeRun({
+        runId: "run-reuse-1",
+        startedAt: "2026-12-04T12:00:00.000Z",
+        endedAt: null,
+        status: "running",
+        sessionGeneration: 1,
+        workspace: { workspaceId: "ws-reuse", agentId: "agent-reuse", state: "active" },
+      });
+    const reuseRunOther = makeRun({
+      runId: "run-reuse-2",
+      startedAt: "2026-12-04T11:00:00.000Z",
+      status: "succeeded",
+      sessionGeneration: 1,
+      workspace: { workspaceId: "ws-reuse", agentId: "agent-reuse", state: "active" },
+    });
+    const classicRun = makeRun({
+      runId: "run-classic",
+      startedAt: "2026-12-04T10:00:00.000Z",
+      status: "succeeded",
+      workspace: { workspaceId: "ws-classic", agentId: "agent-classic", state: "active" },
+    });
+
+    const buildPlan = () =>
+      makePlan({
+        id: "sched-reuse",
+        name: "Long-lived Inspector",
+        target: {
+          type: "new-agent",
+          config: {
+            provider: "codex",
+            cwd: "/repo/alpha",
+            isolation: "local",
+            executionMode: "reuse-session",
+          },
+        },
+        recentRuns: [reuseRunRunning(), reuseRunOther, classicRun],
+      });
+
+    const client = createMockClient({
+      plans: [buildPlan()],
+      resultByRun: {
+        "run-reuse-1": (_offset, view) => {
+          if (view === "timeline") {
+            return {
+              state: "available",
+              source: null,
+              text: timelineText,
+              totalBytes: timelineText.length,
+              nextOffset: null,
+            };
+          }
+          return {
+            state: "available",
+            source: "final_assistant",
+            text: "Final concise report for run-reuse-1",
+            totalBytes: 36,
+            nextOffset: null,
+          };
+        },
+        "run-reuse-2": (_offset, view) => ({
+          state: "available",
+          source: view === "timeline" ? null : "final_assistant",
+          text: view === "timeline" ? "Process for run-reuse-2" : "Final report for run-reuse-2",
+          totalBytes: 28,
+          nextOffset: null,
+        }),
+        "run-classic": () => ({
+          state: "available",
+          source: "final_assistant",
+          text: "Classic single output",
+          totalBytes: 21,
+          nextOffset: null,
+        }),
+      },
+    });
+    client.scheduleWorkbenchListPlans.mockImplementation(async () => ({
+      requestId: "req-plans",
+      plans: [buildPlan()],
+    }));
+    client.scheduleWorkbenchListRuns.mockImplementation(async () => ({
+      requestId: "req-runs",
+      runs: [reuseRunRunning(), reuseRunOther, classicRun],
+      nextCursor: null,
+    }));
+
+    installHosts([{ serverId: "host-a", label: "Host A", client }]);
+    await renderHarness(<SchedulesScreen />);
+
+    // 1. Running reuse-session run fetches view="timeline" live (and does not fetch default view yet).
+    await waitForSelector('[data-testid="schedule-run-process-section"]');
+    await waitForText("Step 1: scanning nodes");
+    expect(container.querySelector('[data-testid="schedule-run-final-section"]')).toBeNull();
+    expect(client.scheduleWorkbenchGetRunResult).toHaveBeenCalledWith({
+      scheduleId: "sched-reuse",
+      runId: "run-reuse-1",
+      offset: 0,
+      view: "timeline",
+    });
+
+    // 2. Live polling updates process text without flashing loading state.
+    timelineText = "Prompt: Check cluster\n\nStep 1: scanning nodes\n\nStep 2: all healthy";
+    await waitForText("Step 2: all healthy", 4500);
+
+    // 3. Switching host offline surfaces offline banner while keeping already-loaded process text;
+    // switching to another reuse run while offline shows error without leaking run-reuse-1's text.
+    // Keep the workbench mounted during the transition with an online peer.
+    const peerClient = createMockClient({ plans: [makePlan({ id: "sched-peer", name: "Peer" })] });
+    await act(async () => {
+      installHosts([
+        { serverId: "host-a", label: "Host A", client, connectionStatus: "offline" },
+        { serverId: "host-b", label: "Host B", client: peerClient, connectionStatus: "online" },
+      ]);
+    });
+    await waitForSelector('[data-testid="schedule-result-offline"]');
+    expect(container.textContent).toContain("Step 2: all healthy");
+
+    const reuse2Row = await waitForSelector(
+      `[data-testid="schedule-run-row-${scheduleRunCompositeKey("host-a", "sched-reuse", "run-reuse-2")}"]`,
+    );
+    await act(async () => {
+      reuse2Row.click();
+    });
+    await waitForSelector('[data-testid="schedule-timeline-error"]');
+    expect(container.textContent).not.toContain("Step 2: all healthy");
+  });
 });

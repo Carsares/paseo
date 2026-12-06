@@ -87,6 +87,7 @@ const ScheduleUpdateNewAgentConfigSchema = z.object({
   modeId: z.string().trim().min(1).nullable().optional(),
   thinkingOptionId: z.string().trim().min(1).nullable().optional(),
   archiveOnFinish: z.boolean().optional(),
+  executionMode: z.enum(["new-session", "reuse-session"]).optional(),
   isolation: z.enum(["local", "worktree"]).optional(),
   cwd: z.string().trim().min(1).optional(),
 });
@@ -205,11 +206,18 @@ export const ScheduleWorkbenchGetRunResultRequestSchema = z.object({
   scheduleId: workbenchScheduleId,
   runId: workbenchRunId,
   offset: z.number().int().nonnegative().optional(),
+  view: z.literal("timeline").optional(),
 });
 export const ScheduleWorkbenchStartRunRequestSchema = z.object({
   type: z.literal("schedule.workbench.start_run.request"),
   requestId: workbenchRequestId,
   scheduleId: workbenchScheduleId,
+});
+export const ScheduleWorkbenchCancelRunRequestSchema = z.object({
+  type: z.literal("schedule.workbench.cancel_run.request"),
+  requestId: workbenchRequestId,
+  scheduleId: workbenchScheduleId,
+  runId: workbenchRunId,
 });
 export const ScheduleWorkbenchUpdatePlanRequestSchema = ScheduleUpdateRequestSchema.extend({
   type: z.literal("schedule.workbench.update_plan.request"),
@@ -242,6 +250,10 @@ export const ScheduleWorkbenchGetRunResultResponseSchema = z.object({
 export const ScheduleWorkbenchStartRunResponseSchema = z.object({
   type: z.literal("schedule.workbench.start_run.response"),
   payload: z.object({ requestId: z.string(), runId: z.string() }),
+});
+export const ScheduleWorkbenchCancelRunResponseSchema = z.object({
+  type: z.literal("schedule.workbench.cancel_run.response"),
+  payload: z.object({ requestId: z.string() }),
 });
 export const ScheduleWorkbenchUpdatePlanResponseSchema = z.object({
   type: z.literal("schedule.workbench.update_plan.response"),

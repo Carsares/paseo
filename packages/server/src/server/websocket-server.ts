@@ -3399,6 +3399,7 @@ export class VoiceAssistantWebSocketServer {
         agentSessionReset: true,
         // COMPAT(agentProviderSwitchBlankContext): added in v0.18.0, remove after 2027-06-01.
         agentProviderSwitchBlankContext: true,
+        agentProviderSwitchDeferred: true,
         // COMPAT(agentIdleArchiveV1): added in v0.18.0, remove gate after 2027-06-01.
         agentIdleArchiveV1: true,
         workspaceMainAgentDefault: true,
@@ -3600,6 +3601,7 @@ export class VoiceAssistantWebSocketServer {
         wholeTurnTimeline: true,
         agentTimelineLocate: true,
         scheduleWorkbench: true,
+        scheduleSessionReuse: true,
         // COMPAT(providerSubagentNesting): added in v0.7, remove gate after 2027-03-04.
         providerSubagentNesting: true,
         // COMPAT(workspacePinning): added in v0.1.107, remove gate after 2027-01-12.

@@ -334,6 +334,7 @@ const WorkspaceGitRuntimeSchema = z
 
 const StoredWorkspaceSchema = z.strictObject({
   parentWorkspaceId: z.string().optional(),
+  scheduleId: z.string().optional(),
   // Require both keys: a cursor without these values would preserve the wrong sort on reconnect.
   createdAt: IsoDateSchema.nullable(),
   lastUserMessageAt: IsoDateSchema.nullable(),
@@ -801,12 +802,17 @@ function deserializeAgent(serverId: string, stored: StoredAgent): Agent {
 }
 
 function restoreWorkspace(stored: StoredWorkspace): WorkspaceDescriptor {
-  return normalizeWorkspaceDescriptor({ ...stored, createdAt: stored.createdAt ?? undefined });
+  return normalizeWorkspaceDescriptor({
+    ...stored,
+    createdAt: stored.createdAt ?? undefined,
+    metadata: stored.scheduleId ? { "paseo.schedule-id": stored.scheduleId } : undefined,
+  });
 }
 
 function serializeWorkspace(workspace: WorkspaceDescriptor): StoredWorkspace {
   return {
     parentWorkspaceId: workspace.parentWorkspaceId,
+    scheduleId: workspace.scheduleId,
     createdAt: workspace.createdAt?.toISOString() ?? null,
     lastUserMessageAt: workspace.lastUserMessageAt?.toISOString() ?? null,
     id: workspace.id,
