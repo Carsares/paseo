@@ -30,7 +30,11 @@ import { getHostRuntimeStore, isHostRuntimeConnected } from "@/runtime/host-runt
 import { Button } from "@/components/ui/button";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import { getParentAddressFromLabels, isMainControlAgent } from "@getpaseo/protocol/agent-labels";
+import {
+  getParentAddressFromLabels,
+  isMainControlAgent,
+  WORKSPACE_MAIN_ROLE,
+} from "@getpaseo/protocol/agent-labels";
 import type { TFunction } from "i18next";
 import { SquarePen } from "lucide-react-native";
 import { AgentLimitRecovery } from "./agent-limit-recovery";
@@ -2129,7 +2133,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
           topicControl={topicControl}
           isMainControl={isMainControlStream}
           hideSubagentReportsInStream={isMainControlStream}
-          expandConclusionsByDefault={isMainControlStream}
+          expandConclusionsByDefault={isMainControlStream || isSubagent}
           isPaneFocused={isPaneFocused}
           workspaceId={workspaceId}
           streamViewRef={streamViewRef}
@@ -2861,6 +2865,7 @@ const AgentStreamSection = memo(function AgentStreamSection({
         toast={toast}
         pendingMessageSubmissions={draftTimeline.pendingMessageSubmissions}
         turnPresentation={draftTimeline.turnPresentation}
+        expandConclusionsByDefault={draftTimeline.workspaceRole === WORKSPACE_MAIN_ROLE}
         onOpenWorkspaceFile={onOpenWorkspaceFile}
       />
     );

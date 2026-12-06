@@ -28,6 +28,8 @@ import { getHostRuntimeStore, type HostRuntimeSnapshot } from "@/runtime/host-ru
 import { useSessionStore } from "@/stores/session-store";
 import { useTopicInboxReadStore } from "@/stores/topic-inbox-read-store";
 import { openSubagentFromTopic } from "@/subagents/open-from-topic";
+import { useProviderSubagentStore } from "@/subagents/provider-store";
+import { providerSubagentPanelRegistration } from "@/panels/provider-subagent-panel";
 import { DEFAULT_CONTENT_MAX_WIDTH } from "@/styles/theme";
 import { workspaceTopicEntriesQueryKey } from "@/topic-threads/queries";
 import type { PendingPermission } from "@/types/shared";
@@ -55,7 +57,8 @@ import {
   type SubagentReportEntry,
 } from "./index";
 
-vi.mock("@/subagents/open-from-topic", () => ({
+vi.mock("@/subagents/open-from-topic", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/subagents/open-from-topic")>()),
   openSubagentFromTopic: vi.fn(),
 }));
 
@@ -108,6 +111,17 @@ const pane: PaneContextValue = {
   openImportSheet: () => {},
 };
 
+const CONCLUSION_SUBAGENT_ID = "sub-tab-long";
+const conclusionSubagentPane: PaneContextValue = {
+  ...pane,
+  tabId: CONCLUSION_SUBAGENT_ID,
+  target: {
+    kind: "provider_subagent",
+    parentAgentId: MAIN_AGENT_ID,
+    subagentId: CONCLUSION_SUBAGENT_ID,
+  },
+};
+
 let container: HTMLDivElement;
 let root: Root;
 let queryClient: QueryClient;
@@ -116,6 +130,7 @@ let hasFocusSpy: ReturnType<typeof vi.spyOn>;
 
 function seedSession(options: {
   subagentReportKinds: boolean;
+  projectedSubagentTimeline?: boolean;
   workspaceTopicThreads?: boolean;
   workspaceTopicReadState?: boolean;
   agentTimelinePromptIndex?: boolean;
@@ -136,6 +151,7 @@ function seedSession(options: {
           features: {
             ...current.serverInfo?.features,
             subagentReportKinds: options.subagentReportKinds,
+            ...(options.projectedSubagentTimeline ? { projectedSubagentTimeline: true } : {}),
             ...(options.workspaceTopicThreads ? { workspaceTopicThreads: true } : {}),
             ...(options.workspaceTopicReadState ? { workspaceTopicReadState: true } : {}),
             ...(options.agentTimelinePromptIndex ? { agentTimelinePromptIndex: true } : {}),
@@ -3459,10 +3475,11 @@ describe("subagent-reports browser integration", () => {
     expect(container.textContent).toContain("VISIBLE_IN_NON_MAIN_TAB");
   });
 
-  it("renders long Main Control conclusions expanded in full without Expand full text in both linear and topic views, while keeping non-Main tabs clipped", async () => {
+  it("separates conclusion previews from the character limit when display settings change and in provider subagent tabs", async () => {
     await i18n.changeLanguage("zh-CN");
     seedSession({
       subagentReportKinds: true,
+      projectedSubagentTimeline: true,
       workspaceTopicThreads: true,
       workspaceTopicReadState: true,
     });
@@ -3475,6 +3492,7 @@ describe("subagent-reports browser integration", () => {
         (_, idx) => `${idx + 1}. 批次 ${idx + 1}：已完成校验并确认没有阻塞项。`,
       ),
       "",
+      ...Array.from({ length: 28 }, () => `${"Completed checklist details. ".repeat(45)}\n`),
       "最终尾部验证标记：LONG_CONCLUSION_TAIL_MARKER",
     ].join("\n");
 
@@ -3519,31 +3537,46 @@ describe("subagent-reports browser integration", () => {
     });
     const mainLinearItems: StreamItem[] = [promptItem, hiddenReport, longMainConclusion];
 
-    // 1. Main Control linear timeline renders the entire long conclusion without clipping or "展开全文".
-    await renderHarness(
-      <StreamHost client={queryClient} paneFocus={paneFocus}>
-        <RetainedPanel active>
-          <View style={STREAM_BOX_1280}>
-            <AgentStreamView
-              agentId={MAIN_AGENT_ID}
-              serverId={SERVER_ID}
-              context={AGENT_CONTEXT}
-              streamItems={mainLinearItems}
-              streamHead={EMPTY_STREAM_HEAD}
-              pendingPermissions={NO_PERMISSIONS}
-              turnPresentation={TURN_PRESENTATION}
-              hideSubagentReportsInStream
-              expandConclusionsByDefault
-              subagentReportsConfig={FOCUSED_SUBAGENT_REPORTS_CONFIG}
-            />
-          </View>
-        </RetainedPanel>
-      </StreamHost>,
-    );
+    const renderTimeline = (expandConclusionsByDefault: boolean, isMainControl: boolean) =>
+      renderHarness(
+        <StreamHost client={queryClient} paneFocus={paneFocus}>
+          <RetainedPanel active>
+            <View style={STREAM_BOX_1280}>
+              <AgentStreamView
+                agentId={MAIN_AGENT_ID}
+                serverId={SERVER_ID}
+                context={AGENT_CONTEXT}
+                streamItems={mainLinearItems}
+                streamHead={EMPTY_STREAM_HEAD}
+                pendingPermissions={NO_PERMISSIONS}
+                turnPresentation={TURN_PRESENTATION}
+                hideSubagentReportsInStream
+                expandConclusionsByDefault={expandConclusionsByDefault}
+                isMainControl={isMainControl}
+                subagentReportsConfig={FOCUSED_SUBAGENT_REPORTS_CONFIG}
+              />
+            </View>
+          </RetainedPanel>
+        </StreamHost>,
+      );
 
+    await renderTimeline(false, false);
+    await expect
+      .poll(() => queryByTestId(container, "conclusion-preview-toggle")?.textContent)
+      .toBe("展开全文");
+    expect(queryByTestId(container, "conclusion-preview")!.getBoundingClientRect().height).toBe(
+      CONCLUSION_PREVIEW_HEIGHT,
+    );
+    await renderTimeline(true, false);
+    expect(queryByTestId(container, "conclusion-preview")).toBeNull();
+    expect(queryByTestId(container, "assistant-message-show-more")?.textContent).toBe("展开");
+    expect(container.textContent).not.toContain("LONG_CONCLUSION_TAIL_MARKER");
+
+    await renderTimeline(true, true);
     await expect.poll(() => container.textContent ?? "").toContain("LONG_CONCLUSION_TAIL_MARKER");
     expect(queryByTestId(container, "conclusion-preview")).toBeNull();
     expect(queryByTestId(container, "conclusion-preview-toggle")).toBeNull();
+    expect(queryByTestId(container, "assistant-message-show-more")).toBeNull();
     expect(queryByTestId(container, "timeline-subagent-report-rep-long-hidden")).toBeNull();
     expect(container.textContent).not.toContain("展开全文");
     expect(container.textContent).not.toContain("Expand full text");
@@ -3553,34 +3586,73 @@ describe("subagent-reports browser integration", () => {
     expect(assistantNode!.getBoundingClientRect().height).toBeGreaterThan(
       CONCLUSION_PREVIEW_HEIGHT,
     );
-    await i18n.changeLanguage("en");
 
-    // 2. Non-Main-Control / independent subagent tab keeps default ConclusionPreview clipping + "Expand full text".
-    const nonMainLongItems: StreamItem[] = [longMainConclusion];
-    await renderHarness(
-      <StreamHost client={queryClient} paneFocus={paneFocus}>
-        <RetainedPanel active>
-          <View style={STREAM_BOX_1280}>
-            <AgentStreamView
-              agentId="sub-tab-long"
-              serverId={SERVER_ID}
-              context={AGENT_CONTEXT}
-              streamItems={nonMainLongItems}
-              streamHead={EMPTY_STREAM_HEAD}
-              pendingPermissions={NO_PERMISSIONS}
-              turnPresentation={TURN_PRESENTATION}
-            />
-          </View>
-        </RetainedPanel>
-      </StreamHost>,
-    );
+    const providerStore = useProviderSubagentStore.getState();
+    const timestamp = longMainConclusion.timestamp.toISOString();
+    providerStore.replaceList(SERVER_ID, MAIN_AGENT_ID, [
+      {
+        id: CONCLUSION_SUBAGENT_ID,
+        parentAgentId: MAIN_AGENT_ID,
+        provider: "codex",
+        title: "Completed child",
+        description: null,
+        status: "completed",
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        toolCallId: null,
+      },
+    ]);
+    providerStore.replaceTimeline(SERVER_ID, {
+      projection: "projected",
+      requestId: "child-history",
+      parentAgentId: MAIN_AGENT_ID,
+      subagentId: CONCLUSION_SUBAGENT_ID,
+      provider: "codex",
+      direction: "tail",
+      epoch: "ep-child",
+      reset: false,
+      staleCursor: false,
+      gap: false,
+      window: { minSeq: 1, maxSeq: 1, nextSeq: 2 },
+      hasOlder: false,
+      hasNewer: false,
+      rows: [
+        {
+          seq: 1,
+          timestamp,
+          item: { type: "assistant_message", text: longConclusionText },
+        },
+      ],
+      error: null,
+    });
+    const ProviderSubagentPanel = providerSubagentPanelRegistration.component;
+    try {
+      await renderHarness(
+        <StreamHost client={queryClient} paneFocus={paneFocus} paneValue={conclusionSubagentPane}>
+          <RetainedPanel active>
+            <View style={STREAM_BOX_1280}>
+              <ProviderSubagentPanel />
+            </View>
+          </RetainedPanel>
+        </StreamHost>,
+      );
 
-    await expect
-      .poll(() => queryByTestId(container, "conclusion-preview-toggle")?.textContent ?? "")
-      .toBe("Expand full text");
-    expect(queryByTestId(container, "conclusion-preview")!.getBoundingClientRect().height).toBe(
-      CONCLUSION_PREVIEW_HEIGHT,
-    );
+      const panel = queryByTestId(container, "provider-subagent-panel")!;
+      await expect
+        .poll(() => queryByTestId(panel, "assistant-message-show-more")?.textContent)
+        .toBe("展开");
+      expect(queryByTestId(panel, "conclusion-preview")).toBeNull();
+      expect(queryByTestId(panel, "conclusion-preview-toggle")).toBeNull();
+      expect(panel.textContent).not.toContain("LONG_CONCLUSION_TAIL_MARKER");
+      expect(
+        queryByTestId(panel, "assistant-message")!.getBoundingClientRect().height,
+      ).toBeGreaterThan(CONCLUSION_PREVIEW_HEIGHT);
+      await act(async () => queryByTestId(panel, "assistant-message-show-more")!.click());
+      await expect.poll(() => panel.textContent).toContain("LONG_CONCLUSION_TAIL_MARKER");
+    } finally {
+      await renderHarness(<View />);
+      providerStore.replaceList(SERVER_ID, MAIN_AGENT_ID, []);
+    }
   });
 
   it("places ChatOutlineRail on the right edge with leftward preview and aligns docked left rail, stream, ActivePromptBar, composer, and Topic view across 1120px/1280px/1440px with zero right-edge overflow", async () => {

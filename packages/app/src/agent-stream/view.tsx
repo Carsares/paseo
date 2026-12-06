@@ -701,7 +701,7 @@ export interface AgentStreamViewProps {
   showAgentInteractions?: boolean;
   /** Main Control hides raw subagent report rows from the stream while preserving the directory. */
   hideSubagentReportsInStream?: boolean;
-  /** Main Control renders completed assistant conclusions in full instead of clipping behind ConclusionPreview. */
+  /** Skips the height-limited preview for completed assistant conclusions. */
   expandConclusionsByDefault?: boolean;
   /** True when rendering the workspace's Main Control session timeline. */
   isMainControl?: boolean;
@@ -5164,7 +5164,8 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
                   <AssistantMessage
                     itemId={item.id}
                     renderFullContent={
-                      renderFullContent || (expandConclusions && layoutItem.phase === "complete")
+                      renderFullContent ||
+                      (isMainControl === true && layoutItem.phase === "complete")
                     }
                     conclusionPreview={!expandConclusions && isTimelineConclusionPreview(item)}
                     occurrenceKey={createAssistantImageOccurrenceKey({ agentId, itemId: item.id })}
@@ -5187,6 +5188,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
         client,
         expandConclusions,
         handleInlinePathPress,
+        isMainControl,
         resolvedServerId,
         toast,
         workspaceRoot,
@@ -5932,6 +5934,8 @@ function collectStreamDisplayDiffs(left: AgentStreamViewProps, right: AgentStrea
     reasons.push("showAgentInteractions");
   if (left.hideSubagentReportsInStream !== right.hideSubagentReportsInStream)
     reasons.push("hideSubagentReportsInStream");
+  if (left.expandConclusionsByDefault !== right.expandConclusionsByDefault)
+    reasons.push("expandConclusionsByDefault");
   if (left.timelineSubagentAnchors !== right.timelineSubagentAnchors)
     reasons.push("timelineSubagentAnchors");
   if (left.timelineSubagentTasks !== right.timelineSubagentTasks)

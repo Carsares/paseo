@@ -32,6 +32,7 @@ export interface DraftConversation {
 /** The timeline a draft shows while its first prompt creates the agent. */
 export interface DraftTimeline {
   agent: AgentScreenAgent;
+  workspaceRole: PendingCreateAttempt["workspaceRole"];
   streamItems: StreamItem[];
   pendingMessageSubmissions: readonly PendingMessageSubmission[];
   turnPresentation: TurnPresentation;
@@ -59,6 +60,7 @@ export function resolveDraftTimeline(input: {
     (pending.attachments?.length ?? 0) > 0;
   return {
     agent: { serverId, id: tabId, status: "running", cwd, capabilities: DRAFT_CAPABILITIES },
+    workspaceRole: pending.workspaceRole,
     streamItems: hasContent
       ? [
           createUserMessage({

@@ -76,6 +76,17 @@ describe("resolveDraftTimeline", () => {
     expect(timeline?.streamItems).toHaveLength(1);
   });
 
+  it("retains the Main Control role until the draft tab retargets", () => {
+    const timeline = resolveDraftTimeline({
+      pending: pendingAttempt({ workspaceRole: "main", lifecycle: "sent", agentId: "agent-1" }),
+      serverId: "server-1",
+      tabId: "tab-1",
+      cwd: "/repo",
+    });
+
+    expect(timeline?.workspaceRole).toBe("main");
+  });
+
   it("shows only the working turn for a prompt without content", () => {
     const timeline = resolveDraftTimeline({
       pending: pendingAttempt({ text: "", images: undefined, attachments: undefined }),

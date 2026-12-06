@@ -266,6 +266,7 @@ function ProviderSubagentPanel() {
           readOnly
           historyPagination={historyPagination}
           showAgentInteractions
+          expandConclusionsByDefault
           bottomOverlayTailClearance={childTrackClearance.tail}
           bottomOverlayControlClearance={childTrackClearance.controls}
         />

@@ -34,6 +34,7 @@ import { SafeAreaInsetsContext } from "react-native-safe-area-context";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { CHAT_OUTLINE_GUTTER_INSET } from "@/agent-stream/chat-outline/geometry";
+import { CONCLUSION_PREVIEW_HEIGHT } from "@/agent-stream/conclusion-preview";
 import {
   SubagentReportsMenuItem,
   buildSubagentReportScopeKey,
@@ -440,6 +441,7 @@ function seedConversationWorkspace(
   conversation?: "subagent" | "main",
   workspaceKind?: WorkspaceDescriptor["workspaceKind"],
   legacyWorkspace = false,
+  purpose?: WorkspaceDescriptor["purpose"],
 ) {
   if (conversation === "subagent") {
     store.setAgents(serverId, (agents) => {
@@ -464,6 +466,7 @@ function seedConversationWorkspace(
       workspaceDirectory: "/repo",
       projectKind: workspaceKind && workspaceKind !== "directory" ? "git" : "directory",
       workspaceKind: workspaceKind ?? "directory",
+      purpose,
       name: "Workspace",
       createdAt: null,
       lastUserMessageAt: null,
@@ -731,6 +734,7 @@ async function mountTopicConversation(
     sideChatSourceId?: string;
     rewindRecovery?: "subagent" | "main";
     workspaceKind?: WorkspaceDescriptor["workspaceKind"];
+    workspacePurpose?: WorkspaceDescriptor["purpose"];
     chatOutline?: boolean;
     features?: ServerInfoStatusPayload["features"];
     sameTopicPrompt?: string;
@@ -783,6 +787,7 @@ async function mountTopicConversation(
       options.rewindRecovery,
       options.workspaceKind,
       options.legacyWorkspace,
+      options.workspacePurpose,
     );
   }
   if (options.sideChatSourceId) {
@@ -889,6 +894,47 @@ async function mountTopicConversation(
   await vi.waitFor(() => expect(view.getAllByTestId(streamTestId)).not.toHaveLength(0));
   return settings;
 }
+
+it.each([
+  ["workspace Main Control", {}],
+  ["project Main Control", { workspacePurpose: "project-main" }],
+  ["Paseo subagent", { rewindRecovery: "subagent" }],
+] as const)(
+  "renders completed conclusions without a height preview in %s",
+  async (_label, options) => {
+    const client = new DaemonClient({ url: "ws://unused.test", clientId: serverId });
+    await mountTopicConversation(
+      client,
+      false,
+      1000,
+      false,
+      [
+        {
+          kind: "assistant_message",
+          id: "main-conclusion",
+          text: `${`${"Completed checklist item. ".repeat(45)}\n\n`.repeat(30)}End of conclusion.`,
+          timestamp: new Date("2026-04-20T00:00:05.000Z"),
+        },
+      ],
+      { legacyWorkspace: true, ...options },
+    );
+
+    const conclusionTail = page.getByText("End of conclusion.", { exact: true });
+    const showMore = page.getByTestId("assistant-message-show-more");
+    if ("rewindRecovery" in options) {
+      await expect.element(showMore).toHaveTextContent("Show more");
+      await expect.element(conclusionTail).not.toBeInTheDocument();
+    } else {
+      await expect.element(conclusionTail).toBeVisible();
+      await expect.element(showMore).not.toBeInTheDocument();
+    }
+    expect(view.getByTestId("assistant-message").getBoundingClientRect().height).toBeGreaterThan(
+      CONCLUSION_PREVIEW_HEIGHT,
+    );
+    expect(view.queryByTestId("conclusion-preview-toggle")).toBeNull();
+    expect(view.queryByTestId("conclusion-preview")).toBeNull();
+  },
+);
 
 function registerComposerPill(
   client: DaemonClient,
