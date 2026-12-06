@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 
 import { createTestLogger } from "../../../../test-utils/test-logger.js";
+import { formatAgentMessage } from "../../agent-messages/envelope.js";
 import type { AgentSession, AgentStreamEvent } from "../../agent-sdk-types.js";
 import { CodexAppServerAgentClient } from "../codex-app-server-agent.js";
 import {
@@ -71,6 +72,87 @@ function historyRequests(appServer: FakeCodexAppServer) {
 }
 
 describe("Codex thread history", () => {
+  test.each(["legacy", "paginated"] as const)(
+    "replays completion for formal output and report replies from %s history",
+    async (historyMode) => {
+      const formalOutput = "Ready\n\n<!-- paseo-main-output:finding -->";
+      const prompts = [
+        "Summarize this",
+        formatAgentMessage({
+          id: "structured-report",
+          source: { kind: "agent-message", agentId: "child", reportStatus: "completed" },
+          text: "Delivered",
+        }),
+        formatAgentMessage({
+          id: "kind-report",
+          source: { kind: "agent-message", agentId: "child", reportKind: "finding" },
+          text: "Delivered",
+        }),
+        formatAgentMessage({
+          id: "legacy-report",
+          source: { kind: "agent-notification", agentId: "child", event: "finished" },
+          text: "Agent child finished.",
+        }),
+        "Interrupted",
+        "In progress",
+        "Failed",
+        "Unknown status",
+      ];
+      const statuses = [
+        "completed",
+        "completed",
+        "completed",
+        "completed",
+        "interrupted",
+        "inProgress",
+        "failed",
+        undefined,
+      ] as const;
+      const { appServer, session } = await openCodexThread({
+        historyMode,
+        turns: prompts.map((prompt, index) => ({
+          id: `turn-${index}`,
+          status: statuses[index],
+          items: [userItem(`user-${index}`, prompt), agentItem(`reply-${index}`, formalOutput)],
+        })),
+      });
+      try {
+        const events = await readHistory(session);
+        expect(
+          events.flatMap((event) =>
+            event.type === "timeline" ? [{ turnId: event.turnId, item: event.item }] : [],
+          ),
+        ).toMatchObject(
+          prompts.flatMap((text, index) => {
+            const turnId = index < 4 ? `turn-${index}` : undefined;
+            return [
+              { turnId, item: { type: "user_message", text } },
+              {
+                turnId,
+                item: { type: "assistant_message", messageId: `reply-${index}` },
+              },
+            ];
+          }),
+        );
+        expect(events.filter((event) => event.type === "turn_completed")).toMatchObject([
+          { turnId: "turn-0" },
+          { turnId: "turn-1" },
+          { turnId: "turn-2" },
+          { turnId: "turn-3" },
+        ]);
+        if (historyMode === "paginated") {
+          const methods = historyRequests(appServer).map(({ method }) => method);
+          expect(methods.indexOf("thread/turns/list")).toBeLessThan(
+            methods.indexOf("thread/items/list"),
+          );
+        }
+      } finally {
+        await session.close();
+      }
+      appServer.assertNoErrors();
+    },
+  );
+
   test("loads a paginated thread through pages", async () => {
     const answers = Array.from({ length: 150 }, (_, index) =>
       agentItem(`agent-${index}`, `Answer ${index}`),

@@ -1024,7 +1024,7 @@ export interface TodoListItem {
   activity: TaskActivity;
 }
 
-export type StreamUpdateSource = "live" | "canonical";
+export type StreamUpdateSource = "live" | "canonical" | "projected";
 
 export type StreamUpdateEvent = AgentStreamEventPayload & {
   /** Evidence from the local timeline hydration path. */
@@ -1091,6 +1091,7 @@ function appendAssistantMessage(
 
   const last = state[state.length - 1];
   const shouldAppendToLast =
+    source !== "projected" &&
     last &&
     last.kind === "assistant_message" &&
     (messageId === undefined || last.messageId === messageId);
@@ -2035,8 +2036,13 @@ function getTailAssistantToResume(params: {
   event: AgentStreamEventPayload;
   nextHead: StreamItem[];
   tailAssistant: StreamItem | undefined;
+  source: StreamUpdateSource;
 }): AssistantMessageItem | null {
-  if (params.incomingKind !== "assistant_message" || params.nextHead.length !== 0) {
+  if (
+    params.source === "projected" ||
+    params.incomingKind !== "assistant_message" ||
+    params.nextHead.length !== 0
+  ) {
     return null;
   }
   if (params.tailAssistant?.kind !== "assistant_message") {
@@ -2075,8 +2081,9 @@ function shouldFlushHead(input: {
   head: StreamItem[];
   incomingKind: StreamItem["kind"] | null;
   event: AgentStreamEventPayload;
+  source: StreamUpdateSource;
 }): boolean {
-  const { head, incomingKind, event } = input;
+  const { head, incomingKind, event, source } = input;
   if (head.length === 0) {
     return false;
   }
@@ -2110,6 +2117,9 @@ function shouldFlushHead(input: {
   }
 
   if (incomingKind === "assistant_message" && lastStreamable.kind === "assistant_message") {
+    if (source === "projected") {
+      return true;
+    }
     const incomingMessageId = getIncomingAssistantMessageId(event);
     return incomingMessageId !== undefined && lastStreamable.messageId !== incomingMessageId;
   }
@@ -2303,6 +2313,7 @@ export function applyStreamEvent(params: {
       head: nextHead,
       incomingKind,
       event,
+      source,
     })
   ) {
     flushHead();
@@ -2313,6 +2324,7 @@ export function applyStreamEvent(params: {
     event,
     nextHead,
     tailAssistant: nextTail.at(-1),
+    source,
   });
   if (tailAssistant) {
     nextTail = nextTail.slice(0, -1);

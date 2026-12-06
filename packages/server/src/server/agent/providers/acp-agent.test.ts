@@ -4745,7 +4745,8 @@ describe("ACP session/load invariant — cwd and mcpServers always passed", () =
     });
   });
 
-  test("preserves assistant message IDs from loadSession replay", async () => {
+  test("keeps formal assistant text and IDs without inferring completion from loadSession", async () => {
+    const text = "Partial answer\n\n<!-- paseo-main-output:finding -->";
     let session!: ACPAgentSession;
     const loadSession = async () => {
       await session.sessionUpdate({
@@ -4753,7 +4754,7 @@ describe("ACP session/load invariant — cwd and mcpServers always passed", () =
         update: {
           sessionUpdate: "agent_message_chunk",
           messageId: "assistant-replay-1",
-          content: { type: "text", text: "Welcome back" },
+          content: { type: "text", text },
         } as SessionUpdate,
       });
       return {
@@ -4781,7 +4782,7 @@ describe("ACP session/load invariant — cwd and mcpServers always passed", () =
         provider: "claude-acp",
         item: {
           type: "assistant_message",
-          text: "Welcome back",
+          text,
           messageId: "assistant-replay-1",
         },
       },

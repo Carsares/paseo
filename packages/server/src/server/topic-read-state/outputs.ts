@@ -90,14 +90,15 @@ function timelineOutput(
   if (item.type !== "assistant_message" || !row.completedReply) return;
   const formal = formalOutput(item.text);
   const messageId = item.messageId || row.providerMessageId;
+  const outputId = row.providerMessageId || messageId;
   if (!formal || (!messageId && !turnId)) return;
   let topicKey = row.topicKey;
   if (!topicKey && row.taskId) topicKey = `task:${row.taskId}`;
   if (!topicKey && row.rootMessageId) topicKey = keys.report({ rootMessageId: row.rootMessageId });
   topicKey ??= prompt?.topicKey;
   return {
-    entryId: messageId
-      ? `main-output:message:${messageId}`
+    entryId: outputId
+      ? `main-output:message:${outputId}`
       : `main-output:turn:${JSON.stringify([turnId, prompt?.messageId ?? row.timestamp])}`,
     kind: formal.kind,
     preview: preview(formal.prose),

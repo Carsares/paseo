@@ -23,7 +23,7 @@ export interface CodexHistoryRow {
 interface CodexThreadHistoryRead {
   rows: Iterable<CodexHistoryRow> | AsyncIterable<CodexHistoryRow>;
   status: CodexHistoryStatus | null;
-  readCompletedTurns(turnIds: ReadonlySet<string>): Promise<ReadonlySet<string>>;
+  completedTurns?: ReadonlySet<string>;
 }
 
 /** A history reply over the line cap; the rows before it were already read. */
@@ -140,7 +140,7 @@ function readHistoryStatus(
 export async function readCodexThreadHistory(
   client: CodexThreadHistoryClient,
   threadId: string,
-  options?: { readLatestTurn?: boolean },
+  options?: { readLatestTurn?: boolean; readTurnCompletion?: boolean },
 ): Promise<CodexThreadHistoryRead> {
   const metadata = await readThreadMetadata(client, threadId);
   if (metadata.historyMode === "paginated") {
@@ -149,7 +149,11 @@ export async function readCodexThreadHistory(
       rows: readPaginatedHistory(client, threadId),
       status:
         active ?? (options?.readLatestTurn ? await readLatestTurnStatus(client, threadId) : null),
-      readCompletedTurns: (turnIds) => readPaginatedCompletedTurns(client, threadId, turnIds),
+      // Snapshot terminal states before reading items so a turn that finishes
+      // during item pagination cannot certify a partial copy of its reply.
+      completedTurns: options?.readTurnCompletion
+        ? await readPaginatedCompletedTurns(client, threadId)
+        : undefined,
     };
   }
   const response = await requestHistory(
@@ -165,25 +169,22 @@ export async function readCodexThreadHistory(
   return {
     rows: readLegacyRows(thread.turns),
     status: readHistoryStatus(thread.status, thread.turns.at(-1)?.status),
-    readCompletedTurns: async (turnIds) =>
-      new Set(
-        thread.turns.flatMap(({ id, status }) =>
-          id && status === "completed" && turnIds.has(id) ? [id] : [],
-        ),
-      ),
+    completedTurns: options?.readTurnCompletion
+      ? new Set(
+          thread.turns.flatMap(({ id, status }) => (id && status === "completed" ? [id] : [])),
+        )
+      : undefined,
   };
 }
 
 async function readPaginatedCompletedTurns(
   client: CodexThreadHistoryClient,
   threadId: string,
-  turnIds: ReadonlySet<string>,
 ): Promise<ReadonlySet<string>> {
   const completed = new Set<string>();
-  const outstanding = new Set(turnIds);
   const cursors = new Set<string>();
   let cursor: string | undefined;
-  while (outstanding.size) {
+  for (;;) {
     try {
       const page = CodexTurnStatusPageSchema.parse(
         await client.request("thread/turns/list", {
@@ -195,7 +196,7 @@ async function readPaginatedCompletedTurns(
         }),
       );
       for (const turn of page.data) {
-        if (outstanding.delete(turn.id) && turn.status === "completed") completed.add(turn.id);
+        if (turn.status === "completed") completed.add(turn.id);
       }
       if (!page.nextCursor || cursors.has(page.nextCursor)) break;
       cursor = page.nextCursor;

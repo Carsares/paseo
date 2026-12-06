@@ -1,6 +1,7 @@
 import { renderPromptAttachmentAsText } from "../prompt-attachments.js";
 import { WORKSPACE_TASK_LEDGER_HEADER } from "../task-ledger/index.js";
 import { MAIN_CONTROL_PROMPT_HEADER, WORKSPACE_ROLE_UPDATED_HEADER } from "../hierarchy-policy.js";
+import { DYNAMIC_CONTEXT_HEADER } from "../dynamic-context-tracker.js";
 import { WORKSPACE_CONSTRAINTS_PROMPT_HEADER } from "../reqws-workspace-constraints.js";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -976,6 +977,7 @@ export function prepareAgentMessage(
     const hasReservedPrefix =
       trimmedStart.startsWith(FORK_ATTACHMENT_OPEN) ||
       trimmedStart.startsWith(WORKSPACE_TASK_LEDGER_HEADER) ||
+      trimmedStart.startsWith(DYNAMIC_CONTEXT_HEADER) ||
       trimmedStart.startsWith(WORKSPACE_CONSTRAINTS_PROMPT_HEADER) ||
       trimmedStart.startsWith(MAIN_CONTROL_PROMPT_HEADER) ||
       trimmedStart.startsWith(WORKSPACE_ROLE_UPDATED_HEADER);

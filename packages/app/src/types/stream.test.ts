@@ -2873,4 +2873,68 @@ describe("timeline topic attribution propagation", () => {
       ...attribution,
     });
   });
+
+  it("keeps adjacent projected assistant messages separate even when the second lacks messageId", () => {
+    const state = hydrateStreamState(
+      [
+        {
+          event: assistantTimeline("Turn one reply.", "codex", "msg-turn-1"),
+          timestamp: new Date("2026-06-01T10:00:00Z"),
+          timelineCursor: { epoch: "epoch-1", seq: 10 },
+        },
+        {
+          event: assistantTimeline("Turn two reply.", "codex"),
+          timestamp: new Date("2026-06-01T10:00:05Z"),
+          timelineCursor: { epoch: "epoch-1", seq: 12 },
+        },
+        {
+          event: assistantTimeline("Turn three reply.", "codex"),
+          timestamp: new Date("2026-06-01T10:00:10Z"),
+          timelineCursor: { epoch: "epoch-1", seq: 14 },
+        },
+      ],
+      { source: "projected" },
+    );
+
+    const messages = state.filter((item) => item.kind === "assistant_message");
+    expect(messages).toHaveLength(3);
+    expect(messages.map((item) => item.text)).toEqual([
+      "Turn one reply.",
+      "Turn two reply.",
+      "Turn three reply.",
+    ]);
+    expect(messages.map((item) => item.timelineCursor)).toEqual([
+      { epoch: "epoch-1", seq: 10 },
+      { epoch: "epoch-1", seq: 12 },
+      { epoch: "epoch-1", seq: 14 },
+    ]);
+    expect(new Set(messages.map((item) => item.id)).size).toBe(3);
+  });
+
+  it("still merges live streaming assistant chunks without messageId within the same turn", () => {
+    const first = applyStreamEvent({
+      tail: [],
+      head: [],
+      event: assistantTimeline("Streaming ", "codex"),
+      timestamp: new Date("2026-06-01T10:01:00Z"),
+      source: "live",
+      timelineCursor: { epoch: "epoch-1", seq: 20 },
+    });
+    const second = applyStreamEvent({
+      tail: first.tail,
+      head: first.head,
+      event: assistantTimeline("chunk two.", "codex"),
+      timestamp: new Date("2026-06-01T10:01:01Z"),
+      source: "live",
+      timelineCursor: { epoch: "epoch-1", seq: 21 },
+    });
+
+    expect(second.tail).toEqual([]);
+    expect(second.head).toHaveLength(1);
+    expect(second.head[0]).toMatchObject({
+      kind: "assistant_message",
+      text: "Streaming chunk two.",
+      timelineCursor: { epoch: "epoch-1", seq: 21 },
+    });
+  });
 });

@@ -130,7 +130,6 @@ import {
 } from "./provider-image-output.js";
 import { normalizeProviderReplayTimestamp } from "../provider-history-timestamps.js";
 import { limitAgentTimelineItemContent } from "../agent-timeline-content.js";
-import { projectAgentMessages } from "../agent-messages/envelope.js";
 import {
   formatProviderDiagnostic,
   formatProviderDiagnosticError,
@@ -314,6 +313,7 @@ function formatOutOfBandStatusMessage(text: string): string {
 }
 
 const CODEX_APP_SERVER_CAPABILITIES: AgentCapabilityFlags = {
+  acceptsDeveloperContextUpdates: true,
   defersPromptHandoff: true,
   supportsIdleOnlyPrompt: true,
   supportsPeerReadOnlyTurn: true,
@@ -644,7 +644,7 @@ interface PersistedTimelineEntry {
 interface CodexThreadHistory {
   timeline: PersistedTimelineEntry[];
   providerSubagentEvents: AgentStreamEvent[];
-  completedReportTurns?: ReadonlySet<string>;
+  completedTurns?: ReadonlySet<string>;
 }
 
 interface PersistedSubAgentRoute {
@@ -658,7 +658,7 @@ interface CodexThreadHistoryProjection {
   timeline: PersistedTimelineEntry[];
   subAgentRoutes: PersistedSubAgentRoute[];
   status: CodexHistoryStatus | null;
-  completedReportTurns?: ReadonlySet<string>;
+  completedTurns?: ReadonlySet<string>;
 }
 
 function mergeCodexConfiguredDefaults(
@@ -2585,16 +2585,17 @@ async function loadCodexThreadHistoryTimeline(params: {
   ancestorCanceled?: boolean;
   pendingCollabOutcomes: HistoricalCollabOutcomesByThread;
   readLatestTurn?: boolean;
-  readReportTurns?: boolean;
+  readTurnCompletion?: boolean;
 }): Promise<CodexThreadHistoryProjection> {
   const timeline: PersistedTimelineEntry[] = [];
   const subAgentsByThreadId = new Map<string, HistoricalCodexSubAgent>();
   let status: CodexHistoryStatus | null = null;
-  let completedReportTurns: ReadonlySet<string> | undefined;
+  let completedTurns: ReadonlySet<string> | undefined;
   const closedSubAgentThreadIds = new Set<string>();
   try {
     const history = await readCodexThreadHistory(params.client, params.threadId, {
       readLatestTurn: params.readLatestTurn,
+      readTurnCompletion: params.readTurnCompletion,
     });
     status = history.status;
     await projectCodexThreadHistory(
@@ -2605,20 +2606,7 @@ async function loadCodexThreadHistoryTimeline(params: {
         closedSubAgentThreadIds,
       },
     );
-    if (params.readReportTurns) {
-      const reportTurns = new Set<string>();
-      for (const { item, providerTurnId } of timeline) {
-        if (
-          providerTurnId &&
-          item.type === "user_message" &&
-          projectAgentMessages(item).some(
-            (message) => message.type === "tool_call" && message.agentMessage?.reportStatus,
-          )
-        )
-          reportTurns.add(providerTurnId);
-      }
-      if (reportTurns.size) completedReportTurns = await history.readCompletedTurns(reportTurns);
-    }
+    completedTurns = history.completedTurns;
   } catch (error) {
     if (!(error instanceof CodexThreadHistoryTooLargeError)) throw error;
     // The session stays usable; the row says why the history stops here.
@@ -2641,7 +2629,7 @@ async function loadCodexThreadHistoryTimeline(params: {
       ];
     },
   );
-  return { timeline, subAgentRoutes, status, completedReportTurns };
+  return { timeline, subAgentRoutes, status, completedTurns };
 }
 
 async function projectCodexThreadHistory(
@@ -4823,20 +4811,19 @@ export class CodexAppServerAgentSession implements AgentSession {
   // sub-agent routes. The caller owns the returned history; nothing retains it.
   private async readThreadHistory(
     client: CodexAppServerClientLike | null,
+    readTurnCompletion = true,
   ): Promise<CodexThreadHistory> {
     if (!client || !this.currentThreadId) {
       return { timeline: [], providerSubagentEvents: [] };
     }
     const pendingCollabOutcomes: HistoricalCollabOutcomesByThread = new Map();
-    const { timeline, subAgentRoutes, completedReportTurns } = await loadCodexThreadHistoryTimeline(
-      {
-        client,
-        threadId: this.currentThreadId,
-        cwd: this.config.cwd ?? null,
-        pendingCollabOutcomes,
-        readReportTurns: true,
-      },
-    );
+    const { timeline, subAgentRoutes, completedTurns } = await loadCodexThreadHistoryTimeline({
+      client,
+      threadId: this.currentThreadId,
+      cwd: this.config.cwd ?? null,
+      pendingCollabOutcomes,
+      readTurnCompletion,
+    });
     this.subAgentCallsByCallId.clear();
     this.subAgentCallIdByChildThreadId.clear();
     this.pendingSubAgentNotificationsByThreadId.clear();
@@ -4857,14 +4844,14 @@ export class CodexAppServerAgentSession implements AgentSession {
       }
     }
     this.historyIndexed = true;
-    return { timeline, providerSubagentEvents, completedReportTurns };
+    return { timeline, providerSubagentEvents, completedTurns };
   }
 
   // Turns and rewind route by the thread's earlier turns and sub-agents. A resumed
   // session whose projection Paseo already holds reads them here and drops the rest.
   private async ensureHistoryIndexed(): Promise<void> {
     if (this.historyIndexed) return;
-    await this.readThreadHistory(this.client);
+    await this.readThreadHistory(this.client, false);
   }
 
   private async loadPersistedSubAgentHistories(
@@ -5098,7 +5085,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     prompt: CodexPromptInput,
     options?: AgentRunOptions,
   ): Promise<{
-    params: Record<string, unknown>;
+    params: Record<string, unknown> & { input: CodexAppServerUserInput[] };
     thinkingOptionId?: string;
     approvalPolicy?: string;
     sandboxPolicyType?: string;
@@ -5108,7 +5095,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   }> {
     const input = await this.buildUserInput(prompt);
     const preset = MODE_PRESETS[this.currentMode] ?? MODE_PRESETS[DEFAULT_CODEX_MODE_ID];
-    const params: Record<string, unknown> = {
+    const params: Record<string, unknown> & { input: CodexAppServerUserInput[] } = {
       threadId: this.currentThreadId,
       input,
     };
@@ -5365,9 +5352,34 @@ export class CodexAppServerAgentSession implements AgentSession {
     );
   }
 
+  private async applyDeveloperContextUpdate(
+    client: CodexAppServerClient,
+    params: Record<string, unknown> & { input: CodexAppServerUserInput[] },
+    text: string | undefined,
+  ): Promise<void> {
+    if (!text) return;
+    if (this.supportsInstructionSnapshots) {
+      try {
+        await client.request("thread/inject_items", {
+          threadId: this.currentThreadId,
+          items: [{ type: "message", role: "developer", content: [{ type: "input_text", text }] }],
+        });
+        return;
+      } catch (error) {
+        if (!(error instanceof CodexAppServerRpcError) || error.code !== -32601) throw error;
+        this.logger.debug({ err: error }, "Codex thread does not support context injection");
+      }
+    }
+    const [first, ...rest] = params.input;
+    params.input =
+      first?.type === "text"
+        ? [{ ...first, text: text + first.text }, ...rest]
+        : [toCodexTextInput(text), ...params.input];
+  }
+
   private async submitProviderTurn(
     client: CodexAppServerClient,
-    params: Record<string, unknown>,
+    params: Record<string, unknown> & { input: CodexAppServerUserInput[] },
     options: AgentRunOptions | undefined,
     pendingStart: { cancelRequested: boolean },
     normalPolicy: CodexPeerTurnPolicy | undefined,
@@ -5377,8 +5389,11 @@ export class CodexAppServerAgentSession implements AgentSession {
     await options?.beforeProviderDispatch?.();
     if (peerThreadId) await this.verifyFreshReadOnlyPeerTurn(client, peerThreadId, false);
     this.assertTurnStartAllowed(pendingStart, options);
-    if (!peerThreadId)
+    if (!peerThreadId) {
+      await this.applyDeveloperContextUpdate(client, params, options?.developerContextUpdate);
+      this.assertTurnStartAllowed(pendingStart, options);
       this.applyAutopilotInstructions(params, options?.getMainControlAutopilotInstructions);
+    }
     if (peerThreadId) options?.onPeerPromptSubmitting?.();
     try {
       if (peerThreadId) this.restoreNormalTurnPolicy = true;
@@ -5796,15 +5811,15 @@ export class CodexAppServerAgentSession implements AgentSession {
     for (let index = 0; index < history.timeline.length; index++) {
       const entry = history.timeline[index];
       const turnId = entry.providerTurnId;
-      const completedReportTurn = turnId && history.completedReportTurns?.has(turnId);
+      const completedTurn = turnId && history.completedTurns?.has(turnId);
       yield {
         type: "timeline",
         provider: CODEX_PROVIDER,
         item: entry.item,
         timestamp: entry.timestamp,
-        ...(completedReportTurn ? { turnId } : {}),
+        ...(completedTurn ? { turnId } : {}),
       };
-      if (completedReportTurn && history.timeline[index + 1]?.providerTurnId !== turnId)
+      if (completedTurn && history.timeline[index + 1]?.providerTurnId !== turnId)
         yield { type: "turn_completed", provider: CODEX_PROVIDER, turnId };
     }
   }

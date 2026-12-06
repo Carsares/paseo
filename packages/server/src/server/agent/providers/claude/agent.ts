@@ -108,8 +108,6 @@ import {
   type ClaudeRewindSdk,
 } from "./rewind.js";
 import { normalizeProviderReplayTimestamp } from "../../provider-history-timestamps.js";
-import { projectAgentMessages } from "../../agent-messages/envelope.js";
-import { stripMainControlPromptHeader } from "../../hierarchy-policy.js";
 import { claudeConfigDir, claudeProjectDirSync, claudeTranscriptPath } from "./project-dir.js";
 import {
   compareWithLatestRelease,
@@ -413,7 +411,7 @@ interface PersistedTimelineEntry {
   completesTurn?: true;
 }
 
-interface ClaudeReplayReportTurn {
+interface ClaudeReplayTurn {
   firstRow: number;
   turnId: string;
   tip: string;
@@ -2951,6 +2949,18 @@ class ClaudeAgentSession implements AgentSession {
     return { turnId };
   }
 
+  private async ensureForegroundQuery(refreshSkills: boolean | undefined): Promise<Query> {
+    const query = await this.ensureQuery();
+    if (refreshSkills) {
+      try {
+        await query.reloadSkills();
+      } catch (error) {
+        this.logger.warn({ err: error }, "Claude could not reload skills before the user turn");
+      }
+    }
+    return query;
+  }
+
   private async sendForegroundPrompt(
     sdkMessage: SDKUserMessage,
     sdkUserMessageId: string | null,
@@ -2965,7 +2975,7 @@ class ClaudeAgentSession implements AgentSession {
       clientMessageId,
     } = options ?? {};
     try {
-      const query = await this.ensureQuery();
+      const query = await this.ensureForegroundQuery(options?.refreshSkills);
       await beforeProviderDispatch?.();
       if (isCanceled()) {
         // Stopped while Claude was still starting up: withdrawn by never sending it.
@@ -6282,7 +6292,7 @@ class ClaudeAgentSession implements AgentSession {
     invalidTail: boolean,
   ): Promise<boolean> {
     const timeline: PersistedTimelineEntry[] = [];
-    let reportTurn: ClaudeReplayReportTurn | undefined;
+    let replayTurn: ClaudeReplayTurn | undefined;
     let idle = false;
     for await (const entry of entries) {
       if (entry.type === "assistant" || entry.type === "user") {
@@ -6293,16 +6303,15 @@ class ClaudeAgentSession implements AgentSession {
       }
       const firstRow = timeline.length;
       await this.ingestPersistedHistoryEntry(entry, timeline, replay);
-      reportTurn = observeClaudeReplayReportTurn({
+      replayTurn = observeClaudeReplayTurn({
         entry,
         sessionId,
-        agentId: this.agentId,
         timeline,
         firstRow,
-        reportTurn,
+        replayTurn,
       });
     }
-    if (!invalidTail) completeClaudeReplayReportTurn(timeline, reportTurn, timeline.length);
+    if (!invalidTail) completeClaudeReplayTurn(timeline, replayTurn, timeline.length);
 
     if (timeline.length > 0) {
       this.persistedHistory = [...this.persistedHistory, ...timeline];
@@ -7303,9 +7312,9 @@ interface ClaudeHistoryEntry {
   [key: string]: unknown;
 }
 
-function completeClaudeReplayReportTurn(
+function completeClaudeReplayTurn(
   timeline: PersistedTimelineEntry[],
-  turn: ClaudeReplayReportTurn | undefined,
+  turn: ClaudeReplayTurn | undefined,
   end: number,
 ): void {
   if (!turn?.completed) return;
@@ -7313,19 +7322,18 @@ function completeClaudeReplayReportTurn(
   timeline[end - 1].completesTurn = true;
 }
 
-interface ClaudeReplayReportRecord {
+interface ClaudeReplayRecord {
   entry: ClaudeHistoryEntry;
   sessionId: string;
-  agentId: string | undefined;
   timeline: PersistedTimelineEntry[];
   firstRow: number;
-  reportTurn: ClaudeReplayReportTurn | undefined;
+  replayTurn: ClaudeReplayTurn | undefined;
 }
 
-function beginClaudeReplayReportTurn(
-  { entry, sessionId, agentId, timeline, firstRow, reportTurn }: ClaudeReplayReportRecord,
+function beginClaudeReplayTurn(
+  { entry, sessionId, timeline, firstRow, replayTurn }: ClaudeReplayRecord,
   uuid: string,
-): ClaudeReplayReportTurn | undefined {
+): ClaudeReplayTurn | undefined {
   const prompt = timeline[firstRow]?.item;
   const hasOneRow = timeline.length === firstRow + 1;
   // Restored subagents can own the notification, leaving no row on the parent timeline.
@@ -7333,16 +7341,10 @@ function beginClaudeReplayReportTurn(
     readTaskNotificationOutcomeFromHistoryRecord(entry) !== null ||
     (hasOneRow && prompt?.type === "tool_call" && prompt.name === "task_notification");
   if (!isTaskNotification && (!hasOneRow || prompt?.type !== "user_message")) return;
-  if (reportTurn && entry.parentUuid === reportTurn.tip && uuid !== reportTurn.tip) {
-    completeClaudeReplayReportTurn(timeline, reportTurn, firstRow);
+  if (replayTurn && entry.parentUuid === replayTurn.tip && uuid !== replayTurn.tip) {
+    completeClaudeReplayTurn(timeline, replayTurn, firstRow);
   }
   if (isTaskNotification || prompt?.type !== "user_message") return;
-  const text = agentId ? stripMainControlPromptHeader(prompt.text, agentId) : prompt.text;
-  const sources = projectAgentMessages({ ...prompt, text }).map((item) =>
-    item.type === "tool_call" ? item.agentMessage : undefined,
-  );
-  if (sources.some((source) => !source)) return;
-  if (!sources.some((source) => source?.reportStatus)) return;
   return {
     firstRow,
     turnId: `claude-history:${sessionId}:${uuid}`,
@@ -7351,16 +7353,14 @@ function beginClaudeReplayReportTurn(
   };
 }
 
-function observeClaudeReplayReportTurn(
-  input: ClaudeReplayReportRecord,
-): ClaudeReplayReportTurn | undefined {
-  const { entry, sessionId, timeline, firstRow, reportTurn } = input;
-  if (entry.isSidechain) return reportTurn;
+function observeClaudeReplayTurn(input: ClaudeReplayRecord): ClaudeReplayTurn | undefined {
+  const { entry, sessionId, timeline, firstRow, replayTurn } = input;
+  if (entry.isSidechain) return replayTurn;
   const isConversation = entry.type === "user" || entry.type === "assistant";
   if (!isConversation) {
-    if (timeline.length === firstRow) return reportTurn;
+    if (timeline.length === firstRow) return replayTurn;
     // A visible system record closes the replay segment after the proven reply.
-    if (entry.type === "system") completeClaudeReplayReportTurn(timeline, reportTurn, firstRow);
+    if (entry.type === "system") completeClaudeReplayTurn(timeline, replayTurn, firstRow);
     return;
   }
   const { uuid } = entry;
@@ -7368,17 +7368,17 @@ function observeClaudeReplayReportTurn(
   if (entry.aborted === true || entry.isApiErrorMessage === true) return;
 
   if (entry.type === "user" && !isToolResultUserEntry(entry)) {
-    return beginClaudeReplayReportTurn(input, uuid);
+    return beginClaudeReplayTurn(input, uuid);
   }
 
-  if (!reportTurn || entry.parentUuid !== reportTurn.tip || uuid === reportTurn.tip) return;
+  if (!replayTurn || entry.parentUuid !== replayTurn.tip || uuid === replayTurn.tip) return;
   const rows = timeline.slice(firstRow);
   if (rows.some(({ item }) => item.type === "user_message")) return;
   const completed =
     entry.type === "assistant" &&
     entry.message?.stop_reason === "end_turn" &&
     rows.some(({ item }) => item.type === "assistant_message");
-  return { ...reportTurn, tip: uuid, completed };
+  return { ...replayTurn, tip: uuid, completed };
 }
 
 function claudeHistoryTimelineEntry(

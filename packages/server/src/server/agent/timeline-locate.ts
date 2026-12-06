@@ -102,7 +102,7 @@ export function locateTimelineAnchor(
     ? rows.filter(({ item, turnId, providerMessageId, confirmedPrompt, rootMessageId: root }) => {
         if (messageId && rootMessageId && root && root !== rootMessageId) return false;
         if (item.type === "assistant_message")
-          return messageId === directId && item.messageId === directId;
+          return messageId === directId && [item.messageId, providerMessageId].includes(directId);
         return (
           item.type === "user_message" &&
           (confirmedPrompt || turnId || providerMessageId || !item.clientMessageId) &&

@@ -200,6 +200,7 @@ export interface AgentCreateConfigUnattendedInput {
 export interface AgentCapabilityFlags {
   /** Invoke the prompt guard immediately before the provider's start or steer request. */
   defersPromptHandoff?: boolean;
+  acceptsDeveloperContextUpdates?: boolean;
   /** This session defers handoff only for starts requiring provider confirmation. */
   defersConfirmedPromptHandoff?: boolean;
   /** This session negotiated an explicit provider receipt before a task turn completes. */
@@ -240,6 +241,8 @@ export type AgentPromptContentBlock =
 export type AgentPromptInput = string | AgentPromptContentBlock[];
 
 export interface AgentRunOptions {
+  developerContextUpdate?: string;
+  refreshSkills?: boolean;
   /** Daemon policy for this submission, resolved immediately before provider handoff. */
   getMainControlAutopilotInstructions?: () => string | undefined;
   /** Host-owned image references for recording the submitted user message. */

@@ -31,6 +31,7 @@ import {
   buildLeadPlaybookContract,
   buildMainControlPlaybookGuidance,
 } from "./orchestration-playbooks.js";
+import { DYNAMIC_CONTEXT_END, DYNAMIC_CONTEXT_HEADER } from "./dynamic-context-tracker.js";
 import {
   WORKSPACE_CONSTRAINTS_PROMPT_HEADER,
   workspaceConstraintsPromptEnd,
@@ -138,6 +139,12 @@ export function stripMainControlPromptHeader(text: string, agentId: string): str
   const constraintsDelimiter = workspaceConstraintsPromptEnd(agentId);
   const ledgerSuffix = workspaceTaskLedgerEnd(agentId) + "\n\n";
   while (true) {
+    if (text.startsWith(DYNAMIC_CONTEXT_HEADER + "\n")) {
+      const end = text.indexOf(DYNAMIC_CONTEXT_END);
+      if (end === -1) return text;
+      text = text.slice(end + DYNAMIC_CONTEXT_END.length);
+      continue;
+    }
     if (text.startsWith(WORKSPACE_CONSTRAINTS_PROMPT_HEADER + "\n")) {
       const end = text.indexOf(constraintsDelimiter);
       if (end === -1) return text;

@@ -38,7 +38,7 @@ export function formatWorkspaceConstraintsEnvelope(
   return (
     `${WORKSPACE_CONSTRAINTS_PROMPT_HEADER}\n` +
     `Source: ${constraints.sourcePaths.join(", ")}\n` +
-    `${constraints.content}` +
+    `${truncateUtf8Safe(constraints.content, MAX_WORKSPACE_CONSTRAINTS_BYTES).content}` +
     `${workspaceConstraintsPromptEnd(agentId)}\n\n`
   );
 }
@@ -113,7 +113,7 @@ function extractManagedOrFullContent(raw: string): string {
     const endIdx = raw.indexOf(REQWS_AUTO_END, bodyStart);
     if (endIdx !== -1) {
       const managed = raw.slice(bodyStart, endIdx).trim();
-      if (managed) return managed;
+      return managed;
     }
   }
   return raw.trim();
@@ -171,42 +171,37 @@ function truncateUtf8Safe(text: string, maxBytes: number): { content: string; tr
   };
 }
 
-export async function readReqwsWorkspaceConstraints(
+export async function readReqwsWorkspaceDocuments(
   roots: readonly AncestorReqwsRoot[],
-): Promise<AncestorReqwsConstraints | null> {
-  if (!roots.length) return null;
-
-  const documents: string[] = [];
-  const sourcePaths: string[] = [];
-  let primaryRootDir = "";
-  let primaryAgentsPath = "";
-
-  for (const root of roots) {
-    const agentsPath = join(root.rootDir, WORKSPACE_AGENTS_FILE);
-    let raw: string;
+): Promise<Map<string, string>> {
+  const documents = new Map<string, string>();
+  for (const { rootDir } of roots) {
+    const path = join(rootDir, WORKSPACE_AGENTS_FILE);
     try {
-      raw = await readFile(agentsPath, "utf8");
-    } catch {
-      continue;
+      const content = extractManagedOrFullContent(await readFile(path, "utf8"));
+      if (content) documents.set(path, content);
+    } catch (error) {
+      if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
     }
-    const extracted = extractManagedOrFullContent(raw);
-    if (!extracted) continue;
-    documents.push(extracted);
-    sourcePaths.push(agentsPath);
-    primaryRootDir = root.rootDir;
-    primaryAgentsPath = agentsPath;
   }
+  return documents;
+}
 
-  if (!documents.length) return null;
+export function mergeReqwsWorkspaceDocuments(
+  documents: ReadonlyMap<string, string>,
+): AncestorReqwsConstraints | null {
+  const sourcePaths = [...documents.keys()];
+  const primaryAgentsPath = sourcePaths.at(-1);
+  if (!primaryAgentsPath) return null;
 
-  const merged = mergeDeduplicatedSections(documents);
+  const merged = mergeDeduplicatedSections([...documents.values()]);
   if (!merged) return null;
 
   const { content, truncated } = truncateUtf8Safe(merged, MAX_WORKSPACE_CONSTRAINTS_BYTES);
   const hashInput = `${sourcePaths.join("\n")}\n---\n${content}`;
 
   return {
-    rootDir: primaryRootDir,
+    rootDir: dirname(primaryAgentsPath),
     agentsPath: primaryAgentsPath,
     sourcePaths,
     content,
@@ -215,10 +210,14 @@ export async function readReqwsWorkspaceConstraints(
   };
 }
 
+export async function readReqwsWorkspaceConstraints(
+  roots: readonly AncestorReqwsRoot[],
+): Promise<AncestorReqwsConstraints | null> {
+  return mergeReqwsWorkspaceDocuments(await readReqwsWorkspaceDocuments(roots));
+}
+
 export async function resolveAncestorReqwsConstraints(
   cwd: string,
 ): Promise<AncestorReqwsConstraints | null> {
-  const roots = await resolveAncestorReqwsRoots(cwd);
-  if (!roots.length) return null;
-  return readReqwsWorkspaceConstraints(roots);
+  return readReqwsWorkspaceConstraints(await resolveAncestorReqwsRoots(cwd));
 }

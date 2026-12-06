@@ -575,6 +575,7 @@ function projectPersistenceHandleForWire(
   delete projected.metadata.pluginAppendSystemPrompt;
   delete projected.metadata.daemonAppendSystemPrompt;
   delete projected.metadata.paseoInstructionReceipt;
+  delete projected.metadata.dynamicContext;
   if (Object.keys(projected.metadata).length === 0) {
     delete projected.metadata;
   }
@@ -582,7 +583,9 @@ function projectPersistenceHandleForWire(
 }
 
 function cloneCapabilities(capabilities: AgentCapabilityFlags): AgentCapabilityFlags {
-  return { ...capabilities };
+  const { acceptsDeveloperContextUpdates: _acceptsDeveloperContextUpdates, ...wireCapabilities } =
+    capabilities;
+  return wireCapabilities;
 }
 
 function cloneAvailableModes(modes: AgentMode[]): AgentMode[] {

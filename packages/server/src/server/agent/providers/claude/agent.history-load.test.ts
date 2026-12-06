@@ -109,7 +109,14 @@ describe("ClaudeAgentSession persisted history load", () => {
     rmSync(tempRoot, { recursive: true, force: true });
   });
 
-  test.each(["completed", "unfinished", "failed", "broken link", "invalid tail"] as const)(
+  test.each([
+    "completed",
+    "unfinished",
+    "failed",
+    "aborted",
+    "broken link",
+    "invalid tail",
+  ] as const)(
     "replays a first report after dynamic Main Control instructions (%s)",
     async (outcome) => {
       const report = formatAgentMessage({
@@ -126,6 +133,7 @@ describe("ClaudeAgentSession persisted history load", () => {
           parentUuid: outcome === "broken link" ? "other-prompt" : "prompt",
           sessionId: SESSION_ID,
           isApiErrorMessage: outcome === "failed",
+          aborted: outcome === "aborted",
           message: {
             content: "Main Control's answer",
             stop_reason: outcome === "unfinished" ? "tool_use" : "end_turn",

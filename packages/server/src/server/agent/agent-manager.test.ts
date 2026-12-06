@@ -8773,8 +8773,18 @@ function createRecordingMainControlClient(workdir: string) {
     list.push(prompt);
     receivedByAgent.set(agentId, list);
   };
-  const makeSession = (config: AgentSessionConfig, agentId: string) =>
+  const makeSession = (
+    config: AgentSessionConfig,
+    agentId: string,
+    persisted?: AgentPersistenceHandle,
+  ) =>
     new (class extends TestAgentSession {
+      override describePersistence() {
+        return persisted
+          ? { provider: persisted.provider, sessionId: persisted.sessionId }
+          : super.describePersistence();
+      }
+
       override async startTurn(prompt?: AgentPromptInput) {
         recordPrompt(agentId, prompt);
         return super.startTurn();
@@ -8795,6 +8805,7 @@ function createRecordingMainControlClient(workdir: string) {
       return makeSession(
         { provider: handle.provider, cwd: workdir, ...overrides },
         context?.agentId ?? "unknown",
+        handle,
       );
     }
   })();
@@ -9227,6 +9238,313 @@ test("reqws subrepo cwd auto-injects layer-2 ancestor constraints before layer-4
   await manager.runAgent(plainNormal.id, "At normal repo");
   expect(received.get(rootNormal.id)).toEqual(["At reqws root"]);
   expect(received.get(plainNormal.id)).toEqual(["At normal repo"]);
+});
+
+test("foreground turns persist rule and skill changes for a cold resume", async () => {
+  const root = mkdtempSync(join(tmpdir(), "dynamic-context-cold-"));
+  const cwd = join(root, "workspace", "repo");
+  const workspace = join(cwd, "..");
+  const skillDir = join(cwd, ".agents", "skills", "test-skill");
+  const storagePath = join(root, "agents");
+  mkdirSync(skillDir, { recursive: true });
+  const { client, receivedByAgent } = createRecordingMainControlClient(cwd);
+  const storage = new AgentStorage(storagePath, logger);
+  const first = new AgentManager({ clients: { codex: client }, registry: storage, logger });
+  const nextStorage = new AgentStorage(storagePath, logger);
+  const next = new AgentManager({ clients: { codex: client }, registry: nextStorage, logger });
+  onTestFinished(async () => {
+    for (const manager of [first, next]) {
+      for (const { id } of manager.listAgents()) await manager.closeAgent(id);
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const unchanged = "Keep this private paragraph out of the delta. ".repeat(210);
+  const repoFile = join(cwd, "AGENTS.md");
+  const workspaceFile = join(workspace, "AGENTS.md");
+  const marker = join(workspace, ".req-workspace.json");
+  const skill = join(skillDir, "SKILL.md");
+  writeFileSync(
+    repoFile,
+    `Intro\n## Kept\n${unchanged}\n## Edited\nold value\n## Deleted\nold section`,
+  );
+  writeFileSync(workspaceFile, "Workspace v1");
+  writeFileSync(skill, "---\nname: test-skill\ndescription: v1\n---\nbody one");
+  const config = { provider: "codex", cwd } as const;
+  const agent = await first.createAgent(config, undefined, { env: { HOME: join(root, "home") } });
+  const lastPrompt = () => String(receivedByAgent.get(agent.id)?.at(-1));
+  await first.runAgent(agent.id, "first");
+  expect(lastPrompt()).toBe("first");
+
+  writeFileSync(marker, "{}");
+  writeFileSync(
+    repoFile,
+    `Intro\n## Kept\n${unchanged}\n## Edited\nnew value\n## Added\nnew section`,
+  );
+  writeFileSync(skill, "---\nname: test-skill\ndescription: v1\n---\nbody two");
+  first.setAppendSystemPrompt("Latest appended role");
+  await first.runAgent(agent.id, "hot");
+  const hot = lastPrompt();
+  expect(hot).toContain("Workspace v1");
+  expect(hot).toContain("## Edited\nnew value");
+  expect(hot).toContain("## Added\nnew section");
+  expect(hot).toContain("Withdraw earlier section: ## Deleted");
+  expect(hot).toContain("~updated test-skill");
+  expect(hot).toContain("Latest appended role");
+  expect(hot).not.toContain("Keep this private paragraph");
+  await first.runAgent(agent.id, "unchanged");
+  expect(lastPrompt()).toBe("unchanged");
+  await first.closeAgent(agent.id);
+
+  const saved = await nextStorage.get(agent.id);
+  const handle = saved?.persistence;
+  if (!handle) throw new Error("Missing persisted session");
+  expect(Object.keys(handle.metadata?.dynamicContext ?? {})).toEqual([
+    "global",
+    "workspace",
+    "repository",
+    "role",
+    "skills",
+  ]);
+  expect(JSON.stringify(handle.metadata?.dynamicContext)).not.toContain("new value");
+  rmSync(marker);
+  rmSync(skill);
+  writeFileSync(repoFile, "");
+  const secondSkill = join(skillDir, "SKILL.md");
+  writeFileSync(secondSkill, "---\nname: new-skill\ndescription: v3\n---\nnew body");
+  await next.resumeAgentFromPersistence(handle, config, agent.id);
+  await next.runAgent(agent.id, "cold");
+  expect(lastPrompt()).toContain("Withdraw all earlier instructions");
+  expect(lastPrompt()).toContain(workspaceFile);
+  expect(lastPrompt()).toContain(repoFile);
+  expect(lastPrompt()).toContain(
+    "Withdraw all earlier instructions from Paseo daemon appended prompt",
+  );
+  expect(lastPrompt()).toContain("-removed test-skill");
+  expect(lastPrompt()).toContain("+added new-skill");
+  await next.runAgent(agent.id, "next");
+  expect(lastPrompt()).toBe("next");
+});
+
+function dynamicContextTest() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "dynamic-context-repair-")));
+  const cwd = join(root, "outer", "inner", "repo");
+  const home = join(root, "home");
+  const storagePath = join(root, "agents");
+  mkdirSync(cwd, { recursive: true });
+  const { client, receivedByAgent } = createRecordingMainControlClient(cwd);
+  const managers: AgentManager[] = [];
+  function open() {
+    const storage = new AgentStorage(storagePath, logger);
+    const manager = new AgentManager({ clients: { codex: client }, registry: storage, logger });
+    managers.push(manager);
+    return { manager, storage };
+  }
+  onTestFinished(async () => {
+    for (const manager of managers) {
+      for (const { id } of manager.listAgents()) await manager.closeAgent(id);
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+  const config = { provider: "codex", cwd } as const;
+  const latest = (agentId: string) => String(receivedByAgent.get(agentId)?.at(-1));
+  const create = (manager: AgentManager) =>
+    manager.createAgent(config, undefined, {
+      env: { HOME: home, CODEX_HOME: join(home, ".codex") },
+    });
+  return { root, cwd, home, config, open, create, latest };
+}
+
+test("dynamic context sends both first-turn prefixes when their combined size exceeds 16 KiB", async () => {
+  const { root, config, home, open, latest } = dynamicContextTest();
+  const outer = join(root, "outer");
+  const workspaceRules = "W".repeat(13 * 1024 - 3) + "END";
+  const mainRules = "M".repeat(4 * 1024 - 3) + "END";
+  writeFileSync(join(outer, ".req-workspace.json"), "{}");
+  writeFileSync(join(outer, "AGENTS.md"), workspaceRules);
+
+  const { manager } = open();
+  manager.setMainControlAppendSystemPrompt(mainRules);
+  const agent = await manager.createAgent(config, undefined, {
+    env: { HOME: home, CODEX_HOME: join(home, ".codex") },
+    labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    workspaceId: "first-turn-prefixes",
+  });
+
+  await manager.runAgent(agent.id, "first");
+  const prompt = latest(agent.id);
+  expect(Buffer.byteLength(prompt)).toBeGreaterThan(16 * 1024);
+  expect(prompt).toContain(workspaceRules);
+  expect(prompt).toContain(mainRules);
+  expect(prompt.indexOf(workspaceRules)).toBeLessThan(prompt.indexOf(mainRules));
+
+  await manager.runAgent(agent.id, "next");
+  expect(latest(agent.id)).toBe("next");
+});
+
+test("dynamic context delivers compact changes first and retries deferred sections after a cold resume", async () => {
+  const { cwd, config, open, create, latest } = dynamicContextTest();
+  const { manager } = open();
+  const file = join(cwd, "AGENTS.md");
+  const removed = join(cwd, "CLAUDE.md");
+  const skillDir = join(cwd, ".agents", "skills", "tracked");
+  const skill = join(skillDir, "SKILL.md");
+  mkdirSync(skillDir, { recursive: true });
+  writeFileSync(file, "## Alpha\nold A\n## Bravo\nold B\n## Deleted\nold C");
+  writeFileSync(removed, "withdraw me");
+  writeFileSync(skill, "---\nname: tracked\ndescription: V1\n---\nold");
+  const agent = await create(manager);
+  await manager.runAgent(agent.id, "first");
+
+  writeFileSync(
+    file,
+    [
+      "## Alpha\n" + "新".repeat(3500),
+      "## Bravo\n" + "b".repeat(10000),
+      "## Too large\n" + "c".repeat(17000),
+    ].join("\n"),
+  );
+  rmSync(removed);
+  writeFileSync(skill, "---\nname: tracked\ndescription: V2\n---\nnew");
+  await manager.runAgent(agent.id, "apply");
+  const hot = latest(agent.id);
+  expect(Buffer.byteLength(hot)).toBeLessThan(16 * 1024);
+  expect(hot).toContain("Withdraw all earlier instructions from " + removed);
+  expect(hot).toContain("Withdraw earlier section: ## Deleted");
+  expect(hot).toContain("~updated tracked");
+  expect(hot).toContain("## Alpha");
+  expect(hot).not.toContain("## Bravo");
+  expect(hot).not.toContain("## Too large");
+  expect(hot).toContain("Deferred context updates");
+  expect(hot).toContain(file);
+
+  await manager.closeAgent(agent.id);
+  const { manager: resumed, storage } = open();
+  const handle = (await storage.get(agent.id))?.persistence;
+  if (!handle) throw new Error("Missing persistence handle");
+  expect(JSON.stringify(handle.metadata?.dynamicContext)).not.toContain("## Too large");
+  await resumed.resumeAgentFromPersistence(handle, config, agent.id);
+  await resumed.runAgent(agent.id, "cold");
+  const cold = latest(agent.id);
+  expect(cold).toContain("## Bravo");
+  expect(cold).not.toContain("## Alpha");
+  expect(cold).not.toContain("~updated tracked");
+  expect(cold).not.toContain("Withdraw earlier section");
+  expect(cold).toContain(file);
+
+  writeFileSync(
+    file,
+    [
+      "## Alpha\n" + "新".repeat(3500),
+      "## Bravo\n" + "b".repeat(10000),
+      "## Too large\nnow fits",
+    ].join("\n"),
+  );
+  await resumed.runAgent(agent.id, "fits");
+  expect(latest(agent.id)).toContain("## Too large\nnow fits");
+  expect(latest(agent.id)).not.toContain("## Bravo");
+  await resumed.runAgent(agent.id, "unchanged");
+  expect(latest(agent.id)).toBe("unchanged");
+});
+
+test("dynamic context deduplicates Codex global symlinks and handles clearing and retargeting", async () => {
+  const { home, open, create, latest } = dynamicContextTest();
+  const shared = join(home, ".agents", "rules", "AGENTS.md");
+  const native = join(home, ".codex", "AGENTS.md");
+  const override = join(home, ".codex", "AGENTS.override.md");
+  mkdirSync(join(home, ".agents", "rules"), { recursive: true });
+  mkdirSync(join(home, ".codex"), { recursive: true });
+  writeFileSync(shared, "native shared v1");
+  symlinkSync(shared, native);
+  const { manager } = open();
+  const agent = await create(manager);
+  await manager.runAgent(agent.id, "first");
+
+  writeFileSync(shared, "native shared v2");
+  await manager.runAgent(agent.id, "aliased");
+  expect(latest(agent.id)).toBe("aliased");
+  writeFileSync(shared, "");
+  await manager.runAgent(agent.id, "cleared");
+  expect(latest(agent.id)).toBe("cleared");
+
+  writeFileSync(shared, "shared after override");
+  writeFileSync(override, "native override");
+  await manager.runAgent(agent.id, "override active");
+  expect(latest(agent.id)).toContain("shared after override");
+  expect(latest(agent.id)).not.toContain("native override");
+
+  writeFileSync(override, "");
+  await manager.runAgent(agent.id, "override cleared");
+  expect(latest(agent.id)).toBe("override cleared");
+  rmSync(native);
+  symlinkSync(join(home, ".codex", "native-other.md"), native);
+  writeFileSync(join(home, ".codex", "native-other.md"), "different native file");
+  await manager.runAgent(agent.id, "retargeted");
+  expect(latest(agent.id)).toContain("shared after override");
+  expect(latest(agent.id)).not.toContain("different native file");
+
+  rmSync(native);
+  symlinkSync(shared, native);
+  await manager.runAgent(agent.id, "alias restored");
+  expect(latest(agent.id)).toBe("alias restored");
+  writeFileSync(shared, "");
+  await manager.runAgent(agent.id, "withdraw injected copy");
+  expect(latest(agent.id)).toContain("Withdraw all earlier instructions from " + shared);
+});
+
+test("dynamic context retains independent section baselines when ancestor roots come and go", async () => {
+  const { root, open, create, latest } = dynamicContextTest();
+  const outer = join(root, "outer");
+  const inner = join(outer, "inner");
+  const outerFile = join(outer, "AGENTS.md");
+  const innerFile = join(inner, "AGENTS.md");
+  const innerMarker = join(inner, ".req-workspace.json");
+  const largeSection = "KEEP OUTER A ".repeat(750);
+  writeFileSync(join(outer, ".req-workspace.json"), "{}");
+  writeFileSync(outerFile, "## Existing\n" + largeSection);
+  writeFileSync(innerFile, "new inner B");
+  const { manager } = open();
+  const agent = await create(manager);
+  await manager.runAgent(agent.id, "first");
+  expect(latest(agent.id)).toContain("KEEP OUTER A");
+
+  writeFileSync(innerMarker, "{}");
+  await manager.runAgent(agent.id, "added B");
+  expect(latest(agent.id)).toContain("new inner B");
+  expect(latest(agent.id)).not.toContain("KEEP OUTER A");
+  expect(latest(agent.id)).not.toContain("Withdraw");
+
+  rmSync(innerMarker);
+  await manager.runAgent(agent.id, "removed B");
+  expect(latest(agent.id)).toContain("Withdraw all earlier instructions from " + innerFile);
+  expect(latest(agent.id)).not.toContain(outerFile);
+  expect(latest(agent.id)).not.toContain("KEEP OUTER A");
+});
+
+test("dynamic context skips pure internal batches and delivers pending changes with a human message", async () => {
+  const { cwd, open, create, latest } = dynamicContextTest();
+  const file = join(cwd, "AGENTS.md");
+  writeFileSync(file, "before internal");
+  const { manager } = open();
+  const agent = await create(manager);
+  await manager.runAgent(agent.id, "first");
+  writeFileSync(file, "after internal");
+  const internal = ["one", "two"]
+    .map((id) =>
+      formatAgentMessage({
+        id,
+        source: { kind: "agent-notification", agentId: "worker", event: "finished" },
+        text: "Worker finished",
+      }),
+    )
+    .join("\n\n");
+  await manager.runAgent(agent.id, internal);
+  expect(latest(agent.id)).toBe(internal);
+
+  const human = formatAgentMessage({ id: "human", source: null, text: "Apply pending rules" });
+  await manager.runAgent(agent.id, [internal, human].join("\n\n"));
+  expect(latest(agent.id)).toContain("after internal");
+  expect(latest(agent.id)).toContain(human);
 });
 
 test("task ledger records live L1 and L2 writes on the task bound to each turn", async () => {

@@ -11,7 +11,7 @@ import type { ProviderConnection, ProviderEvent, ProviderInput } from "./provide
 import { afterEach, describe, expect, it } from "vitest";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { AgentTimelineItemPayloadSchema } from "@getpaseo/protocol/messages";
-import { runAcpProvider, type AcpStreamMessage } from "./acp.js";
+import { runAcpProvider, type AcpStreamMessage, type AcpTransformer } from "./acp.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -2557,6 +2557,7 @@ function userChunk(text: string, messageId?: string): SessionUpdate {
 async function openReplaySession(
   replay: SessionUpdate[],
   history: "replay" | "skip",
+  transformers: readonly AcpTransformer[] = [],
 ): Promise<{ connection: ProviderConnection; events: ProviderEvent[] }> {
   const harness = connectorHarness({
     capabilities: { loadSession: true },
@@ -2577,6 +2578,7 @@ async function openReplaySession(
     id: "replay-acp",
     label: "Replay ACP",
     connector: harness.connector,
+    transformers,
   });
   const connection = await registration.connect({
     versions: [1],
@@ -2609,6 +2611,31 @@ function timelineProjection(events: ProviderEvent[]): Array<Record<string, strin
 }
 
 describe("ACP session history replay", () => {
+  it("keeps fallback history text without treating it as a completed turn", async () => {
+    const prompt = {
+      type: "user_message",
+      id: "history:user:0",
+      text: "Inspect the code",
+    } as const;
+    const reply = {
+      type: "assistant_message",
+      id: "history:assistant:1",
+      text: "Partial answer\n\n<!-- paseo-main-output:finding -->",
+    } as const;
+    const { connection, events } = await openReplaySession([], "replay", [
+      { loadHistoryFallback: async () => [{ item: prompt }, { item: reply }] },
+    ]);
+    try {
+      expect(events.filter((event) => event.type === "timeline.item")).toMatchObject([
+        { item: prompt },
+        { item: reply },
+      ]);
+      expect(events.filter((event) => "turnId" in event)).toEqual([]);
+    } finally {
+      await connection.close();
+    }
+  });
+
   it("keeps the default provider's replay message identities", async () => {
     const { connection, events } = await openReplaySession(
       [userChunk("Question"), textChunk("Answer"), userChunk("Next", "native-user")],

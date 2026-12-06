@@ -1571,6 +1571,44 @@ describe("Codex app-server provider", () => {
     await empty.close();
   });
 
+  test.each(["0.165.0", "0.120.0"])(
+    "delivers the dynamic context before the user turn on Codex %s",
+    async (version) => {
+      const appServer = createFakeCodexAppServer({
+        initialize: () => ({ userAgent: `codex/${version}` }),
+        "thread/inject_items": () => ({}),
+      });
+      const session =
+        await createProviderWithFakeAppServer(appServer).createSession(createConfig());
+      try {
+        await session.startTurn("user request", {
+          developerContextUpdate: "Withdraw old rules.\n\n",
+        });
+        const requests = appServer
+          .requests()
+          .filter((request) => ["thread/inject_items", "turn/start"].includes(request.method));
+        if (version === "0.165.0") {
+          expect(requests.map(({ method }) => method)).toEqual([
+            "thread/inject_items",
+            "turn/start",
+          ]);
+          expect(requests[0]?.params).toMatchObject({
+            items: [{ role: "developer", content: [{ text: "Withdraw old rules.\n\n" }] }],
+          });
+          expect(requests[1]?.params).toMatchObject({ input: [{ text: "user request" }] });
+        } else {
+          expect(requests.map(({ method }) => method)).toEqual(["turn/start"]);
+          expect(requests[0]?.params).toMatchObject({
+            input: [{ text: "Withdraw old rules.\n\nuser request" }],
+          });
+        }
+        appServer.assertNoErrors();
+      } finally {
+        await session.close();
+      }
+    },
+  );
+
   test("requires a compatible Codex version before creating a thread with plugin instructions", async () => {
     const appServer = createFakeCodexAppServer({
       initialize: () => ({ userAgent: "codex/0.120.0" }),

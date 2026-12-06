@@ -717,6 +717,7 @@ describe("ClaudeAgentSession features", () => {
       return: queryReturn,
       interrupt: vi.fn(async () => undefined),
       applyFlagSettings: vi.fn(async () => undefined),
+      reloadSkills: vi.fn(async () => undefined),
       setModel: vi.fn(async () => undefined),
       getContextUsage: vi.fn(async () => undefined),
       [Symbol.asyncIterator](): AsyncIterator<SDKMessage, void> {
@@ -1688,6 +1689,33 @@ describe("ClaudeAgentSession features", () => {
 
     await session.close();
   });
+
+  test.each([false, true])(
+    "reloads changed skills before sending a turn (rejects=%s)",
+    async (rejects) => {
+      const { queryFactory, queryMock } = createQueryMock();
+      if (rejects) queryMock.reloadSkills.mockRejectedValueOnce(new Error("unsupported"));
+      const session = await new ClaudeAgentClient({
+        logger,
+        queryFactory,
+        resolveBinary: async () => "/test/claude/bin",
+      }).createSession({ provider: "claude", cwd: process.cwd() });
+      try {
+        await session.startTurn("skill prompt", {
+          refreshSkills: true,
+          beforeProviderDispatch: async () => {
+            expect(queryMock.reloadSkills).toHaveBeenCalledOnce();
+          },
+        });
+        const input = queryFactory.mock.calls[0]?.[0].prompt as AsyncIterable<SDKUserMessage>;
+        expect((await input[Symbol.asyncIterator]().next()).value).toMatchObject({
+          message: { content: [{ type: "text", text: "skill prompt" }] },
+        });
+      } finally {
+        await session.close();
+      }
+    },
+  );
 
   async function captureSdkUserMessage(prompt: AgentPromptInput): Promise<SDKUserMessage> {
     const { queryFactory, queryMock } = createQueryMock();

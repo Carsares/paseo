@@ -4939,18 +4939,125 @@ test("a legacy automatic finish alone still cannot wake stale autopilot settings
   ]);
 });
 
+function claudeReplayTestPrompt(
+  id: string,
+  scenario: string,
+  attribution: { taskId?: string; rootMessageId?: string },
+) {
+  if (scenario.endsWith("formal output")) {
+    return formatAgentMessage({ id, text: "Summarize the result" });
+  }
+  if (scenario === "legacy completion notification") {
+    return formatAgentMessage({
+      id,
+      source: { kind: "agent-notification", agentId: "specialist", event: "finished" },
+      text: "Agent specialist finished.",
+    });
+  }
+  return formatAgentMessage({
+    id,
+    source: {
+      kind: "agent-message",
+      agentId: "specialist",
+      ...(scenario === "scoped report kind only"
+        ? { reportKind: "finding" }
+        : { reportStatus: "completed" }),
+      ...attribution,
+    },
+    text: "Work delivered",
+  });
+}
+
+function claudeReplayTestTranscript(
+  scenario: string,
+  sessionId: string,
+  replyId: string,
+  text: string,
+  body: string,
+  taskNotification: boolean | undefined,
+) {
+  const priorReply =
+    scenario === "unstamped final reply"
+      ? [
+          {
+            type: "assistant",
+            uuid: "partial-reply",
+            parentUuid: "report-prompt",
+            sessionId,
+            message: {
+              id: replyId,
+              stop_reason: "tool_use",
+              content: [{ type: "text", text: "Working" }],
+            },
+          },
+        ]
+      : [];
+  const missingFinalStamp = scenario === "missing reply stamp" || priorReply.length > 0;
+  const transcript = [
+    { type: "user", uuid: "report-prompt", sessionId, message: { content: text } },
+    ...priorReply,
+    {
+      type: "assistant",
+      uuid: "transcript-reply",
+      parentUuid: priorReply[0]?.uuid ?? "report-prompt",
+      sessionId,
+      message: {
+        id: missingFinalStamp ? "unstamped-reply" : replyId,
+        stop_reason: scenario.startsWith("unfinished") ? "tool_use" : "end_turn",
+        content: [{ type: "text", text: body }],
+      },
+    },
+    ...(taskNotification
+      ? [
+          {
+            type: "user",
+            uuid: "notification-delivery",
+            parentUuid: "transcript-reply",
+            sessionId,
+            origin: { kind: "task-notification" },
+            message: {
+              role: "user",
+              content:
+                "<task-notification>\n<task-id>bg-1</task-id>\n<status>completed</status>\n<summary>Background command completed</summary>\n</task-notification>",
+            },
+          },
+        ]
+      : []),
+  ];
+  return { transcript, replyIndex: 1 + priorReply.length };
+}
+
+async function expectClaudeReplayDirectoryOutput(
+  client: DaemonClient,
+  workspaceId: string,
+  mainAgentId: string,
+  seq: number | undefined,
+) {
+  const { snapshot, error } = await client.getWorkspaceTopicReadState({ workspaceId, mainAgentId });
+  expect(error).toBeNull();
+  expect(snapshot?.summary?.entries.filter((entry) => entry.seq !== undefined)).toMatchObject(
+    seq === undefined
+      ? []
+      : [{ kind: "finding", preview: "Ready", messageId: "transcript-reply", seq }],
+  );
+}
+
 test.each([
   ["legacy", true],
+  ["legacy completion notification", true],
   ["legacy with task notification", true, true],
   ["scoped", true],
+  ["scoped report kind only", true],
   ["scoped before session ID", true],
+  ["formal output", true],
+  ["unfinished formal output", false],
   ["unfinished", false, true],
   ["different turn", false],
   ["missing report stamp", false],
   ["missing reply stamp", false],
   ["unstamped final reply", false],
 ] as const)(
-  "locates a Claude report reply after rebuilding the timeline (%s)",
+  "locates a Claude reply after rebuilding the timeline (%s)",
   async (scenario, shouldLocate, taskNotification) => {
     const root = await mkdtemp(join(tmpdir(), "paseo-claude-report-replay-"));
     onTestFinished(() => rm(root, { recursive: true, force: true }));
@@ -4958,19 +5065,10 @@ test.each([
     await mkdir(staticDir);
     const options = { paseoHomeRoot: root, staticDir, cleanup: false };
     const scoped = !scenario.startsWith("legacy");
-    const attribution = scoped ? { taskId: "task-a", rootMessageId: "root-a" } : {};
-    const report = (id: string) =>
-      formatAgentMessage({
-        id,
-        source: {
-          kind: "agent-message",
-          agentId: "specialist",
-          reportStatus: "completed",
-          ...attribution,
-        },
-        text: "Work delivered",
-      });
-    const body = "Ready";
+    const ownOutput = scenario.endsWith("formal output");
+    const attribution = scoped && !ownOutput ? { taskId: "task-a", rootMessageId: "root-a" } : {};
+    const prompt = (id: string) => claudeReplayTestPrompt(id, scenario, attribution);
+    const body = "Ready\n\n<!-- paseo-main-output:finding -->";
     const live = createTestAgentClient("claude", { assistantText: () => body });
     const create = live.createSession.bind(live);
     let replyId = "live-reply";
@@ -4994,6 +5092,7 @@ test.each([
     const first = await createTestPaseoDaemon({ ...options, agentClients: { claude: live } });
     const firstClient = new DaemonClient({ url: `ws://127.0.0.1:${first.port}/ws` });
     let agentId: string;
+    let workspaceId: string;
     let sessionId: string;
     let turnId: string;
     const reportId = scenario === "missing report stamp" ? "unstamped-report" : "delivered-report";
@@ -5008,9 +5107,10 @@ test.each([
       if (!workspace || !mainAgent) throw new Error("Missing Main Control");
       expect(Boolean(workspace.topic)).toBe(scoped);
       agentId = mainAgent.id;
+      workspaceId = workspace.id;
       const manager = first.daemon.agentManager;
       const deliver = async (id: string) => {
-        for await (const _event of manager.streamAgent(agentId, report(id), {
+        for await (const _event of manager.streamAgent(agentId, prompt(id), {
           clientMessageId: id,
         })) {
           // Wait for the submitted report, reply and completion to be committed.
@@ -5039,55 +5139,15 @@ test.each([
     const configDir = join(root, "claude-config");
     const dir = claudeProjectDirSync(staticDir, { configDir });
     await mkdir(dir, { recursive: true });
-    const text = `${MAIN_CONTROL_PROMPT_HEADER}\nFirst-turn guidance${mainControlPromptEnd(agentId)}\n\n${report(reportId)}`;
-    const priorReply =
-      scenario === "unstamped final reply"
-        ? [
-            {
-              type: "assistant",
-              uuid: "partial-reply",
-              parentUuid: "report-prompt",
-              sessionId,
-              message: {
-                id: replyId,
-                stop_reason: "tool_use",
-                content: [{ type: "text", text: "Working" }],
-              },
-            },
-          ]
-        : [];
-    const missingFinalStamp = scenario === "missing reply stamp" || priorReply.length > 0;
-    const transcript = [
-      { type: "user", uuid: "report-prompt", sessionId, message: { content: text } },
-      ...priorReply,
-      {
-        type: "assistant",
-        uuid: "transcript-reply",
-        parentUuid: priorReply[0]?.uuid ?? "report-prompt",
-        sessionId,
-        message: {
-          id: missingFinalStamp ? "unstamped-reply" : replyId,
-          stop_reason: scenario === "unfinished" ? "tool_use" : "end_turn",
-          content: [{ type: "text", text: body }],
-        },
-      },
-      ...(taskNotification
-        ? [
-            {
-              type: "user",
-              uuid: "notification-delivery",
-              parentUuid: "transcript-reply",
-              sessionId,
-              origin: { kind: "task-notification" },
-              message: {
-                role: "user",
-                content:
-                  "<task-notification>\n<task-id>bg-1</task-id>\n<status>completed</status>\n<summary>Background command completed</summary>\n</task-notification>",
-              },
-            },
-          ]
-        : []),
-    ];
+    const text = `${MAIN_CONTROL_PROMPT_HEADER}\nFirst-turn guidance${mainControlPromptEnd(agentId)}\n\n${prompt(reportId)}`;
+    const { transcript, replyIndex } = claudeReplayTestTranscript(
+      scenario,
+      sessionId,
+      replyId,
+      text,
+      body,
+      taskNotification,
+    );
     await writeFile(
       join(dir, `${sessionId}.jsonl`),
       transcript.map((row) => JSON.stringify(row)).join("\n"),
@@ -5116,12 +5176,12 @@ test.each([
       await client.connect();
       const result = await client.locateAgentTimeline({
         agentId,
-        reportId,
-        rootMessageId: attribution.rootMessageId,
+        ...(ownOutput
+          ? { messageId: replyId }
+          : { reportId, rootMessageId: attribution.rootMessageId }),
       });
       const rows = restarted.daemon.agentManager.fetchTimeline(agentId, { limit: 0 }).rows;
       const [reportRow] = rows;
-      const replyIndex = 1 + priorReply.length;
       const reply = rows[replyIndex];
       expect(rows).toHaveLength(transcript.length);
       rows.slice(replyIndex + 1).forEach((row) => {
@@ -5129,10 +5189,11 @@ test.each([
         expect(row.turnId).toBeUndefined();
         expect(row.completedReply).toBeUndefined();
       });
-      expect(reportRow.item).toMatchObject({
-        type: "tool_call",
-        agentMessage: { text: "Work delivered" },
-      });
+      expect(reportRow.item).toMatchObject(
+        ownOutput
+          ? { type: "user_message", text: "Summarize the result" }
+          : { type: "tool_call", agentMessage: { reportKind: "finding" } },
+      );
       expect(reply.item).toMatchObject({
         type: "assistant_message",
         text: body,
@@ -5150,6 +5211,14 @@ test.each([
       } else {
         expect(rows.filter((row) => row.completedReply)).toEqual([]);
         expect(result.anchor).toBeUndefined();
+      }
+      if (scoped) {
+        await expectClaudeReplayDirectoryOutput(
+          client,
+          workspaceId,
+          agentId,
+          shouldLocate ? reply.seqEnd : undefined,
+        );
       }
       expect(queryFactory).not.toHaveBeenCalled();
     } finally {

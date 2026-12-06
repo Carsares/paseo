@@ -223,6 +223,7 @@ export function createFakeCodexAppServer(
       };
     },
     "thread/read": () => ({ thread: { turns: [] } }),
+    "thread/turns/list": () => ({ data: [] }),
     ...handlers,
   };
   const messages: JsonObject[] = [];
@@ -776,6 +777,7 @@ export interface FakeCodexHistoryTurn {
   id: string;
   startedAt?: number;
   completedAt?: number;
+  status?: "completed" | "interrupted" | "failed" | "inProgress";
   items: JsonObject[];
 }
 
@@ -823,6 +825,19 @@ export function fakeCodexThreadHistory(
       }
       if (isOversized(thread.turns.flatMap((turn) => turn.items))) return OVERSIZED_RESPONSE;
       return { thread: { id, turns: thread.turns } };
+    },
+    "thread/turns/list": (params) => {
+      const { thread } = readThread(params);
+      const request = toJsonObject(params);
+      const limit = Math.min(typeof request.limit === "number" ? request.limit : 25, 100);
+      const start =
+        typeof request.cursor === "string" ? Number(request.cursor.slice("cursor-".length)) : 0;
+      const end = Math.min(thread.turns.length, start + limit);
+      const data = thread.turns
+        .slice(thread.turns.length - end, thread.turns.length - start)
+        .toReversed()
+        .map(({ id, status }) => ({ id, status }));
+      return { data, nextCursor: end < thread.turns.length ? `cursor-${end}` : null };
     },
     "thread/items/list": (params) => {
       const { thread } = readThread(params);

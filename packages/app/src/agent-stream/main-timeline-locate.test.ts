@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { processTimelineResponse, type TimelineCursor } from "@/timeline/session-stream-reducers";
 import type { StreamItem } from "@/types/stream";
 import {
   TIMELINE_LOCATE_WINDOW_LIMIT,
@@ -240,6 +241,342 @@ describe("locateAndMergeTimelineAnchor", () => {
       projection: "projected",
       wholeTurns: true,
       mergeWindow: true,
+    });
+  });
+
+  it("hits the first of two consecutive projected assistant replies without messageId after mergeWindow", async () => {
+    let appliedTail: StreamItem[] = [makeUserItem("recent", 120)];
+    let appliedHead: StreamItem[] = [];
+    let appliedCursor: TimelineCursor = { epoch: "epoch-1", startSeq: 120, endSeq: 120 };
+
+    const locateAgentTimeline = vi.fn().mockResolvedValue({
+      requestId: "loc-1",
+      agentId: "main-1",
+      epoch: "epoch-1",
+      anchor: { kind: "assistant_reply", seq: 10 },
+    });
+
+    const fetchAgentTimeline = vi.fn(async (_serverId, _agentId, _request, options) => {
+      const page = {
+        requestId: "fetch-1",
+        agentId: "main-1",
+        direction: "before" as const,
+        projection: "projected" as const,
+        epoch: "epoch-1",
+        entries: [
+          {
+            seqStart: 10,
+            seqEnd: 10,
+            timestamp: "2026-06-01T00:00:00.000Z",
+            provider: "codex" as const,
+            item: {
+              type: "assistant_message" as const,
+              text: "First turn reply without messageId",
+            },
+          },
+          {
+            seqStart: 12,
+            seqEnd: 12,
+            timestamp: "2026-06-01T00:00:05.000Z",
+            provider: "codex" as const,
+            item: {
+              type: "assistant_message" as const,
+              text: "Second turn reply without messageId",
+            },
+          },
+        ],
+        startCursor: { epoch: "epoch-1", seq: 10 },
+        endCursor: { epoch: "epoch-1", seq: 12 },
+        hasOlder: false,
+        hasNewer: true,
+        window: { minSeq: 1, maxSeq: 120, nextSeq: 121 },
+        reset: false,
+        staleCursor: false,
+        mergeWindow: true,
+        error: null,
+      };
+      if (options?.canApply(page as never)) {
+        const reduced = processTimelineResponse({
+          payload: page,
+          currentTail: appliedTail,
+          currentHead: appliedHead,
+          currentCursor: appliedCursor,
+          isInitializing: false,
+          hasActiveInitDeferred: false,
+          initRequestDirection: "tail",
+          sendingClientMessageIds: [],
+        });
+        if (reduced.commit === "apply") {
+          appliedTail = reduced.tail;
+          appliedHead = reduced.head;
+          if (reduced.cursor) appliedCursor = reduced.cursor;
+        }
+      }
+      return page as never;
+    });
+
+    const getPresentation = () => ({
+      sourceTail: appliedTail,
+      sourceHead: appliedHead,
+      tail: appliedTail,
+      head: appliedHead,
+    });
+
+    const result = await locateAndMergeTimelineAnchor({
+      serverId: "host-1",
+      agentId: "main-1",
+      plan: buildSubagentReportLocatePlan({ id: "report:corr-10", reportCorrelationId: "corr-10" }),
+      supportsLocate: true,
+      client: { locateAgentTimeline } as unknown as TimelineLocateClient,
+      runtime: { fetchAgentTimeline } as unknown as TimelineLocateFetch,
+      getPresentation,
+      readAppliedTimeline: () => ({
+        cursor: appliedCursor,
+        tail: appliedTail,
+        head: appliedHead,
+      }),
+      isCurrentRequest: () => true,
+    });
+
+    expect(result).toEqual({
+      status: "ready",
+      located: { epoch: "epoch-1", anchor: { kind: "assistant_reply", seq: 10 } },
+    });
+    const matched = findLoadedAnchorItem(getPresentation(), {
+      epoch: "epoch-1",
+      anchor: { kind: "assistant_reply", seq: 10 },
+    });
+    expect(matched).toMatchObject({
+      kind: "assistant_message",
+      text: "First turn reply without messageId",
+      timelineCursor: { epoch: "epoch-1", seq: 10 },
+    });
+  });
+
+  it("locates an overlapping tail assistant reply updated by mergeWindow without losing or duplicating it", async () => {
+    let appliedTail: StreamItem[] = [
+      makeUserItem("prompt", 18),
+      {
+        kind: "assistant_message",
+        id: "cached-tail-reply",
+        text: "Cached prefix",
+        timestamp: new Date("2026-06-01T00:00:00.000Z"),
+        timelineCursor: { epoch: "epoch-1", seq: 20 },
+      },
+    ];
+    let appliedHead: StreamItem[] = [];
+    let appliedCursor: TimelineCursor = { epoch: "epoch-1", startSeq: 18, endSeq: 20 };
+
+    const locateAgentTimeline = vi.fn().mockResolvedValue({
+      requestId: "loc-overlap",
+      agentId: "main-1",
+      epoch: "epoch-1",
+      anchor: { kind: "assistant_reply", seq: 22 },
+    });
+
+    const fetchAgentTimeline = vi.fn(async (_serverId, _agentId, _request, options) => {
+      const page = {
+        requestId: "fetch-overlap",
+        agentId: "main-1",
+        direction: "before" as const,
+        projection: "projected" as const,
+        epoch: "epoch-1",
+        entries: [
+          {
+            seqStart: 20,
+            seqEnd: 22,
+            sourceSeqRanges: [{ startSeq: 20, endSeq: 22 }],
+            timestamp: "2026-06-01T00:00:02.000Z",
+            provider: "codex" as const,
+            item: { type: "assistant_message" as const, text: "Cached prefix completed" },
+          },
+        ],
+        startCursor: { epoch: "epoch-1", seq: 20 },
+        endCursor: { epoch: "epoch-1", seq: 22 },
+        hasOlder: false,
+        hasNewer: false,
+        window: { minSeq: 1, maxSeq: 22, nextSeq: 23 },
+        reset: false,
+        staleCursor: false,
+        mergeWindow: true,
+        error: null,
+      };
+      if (options?.canApply(page as never)) {
+        const reduced = processTimelineResponse({
+          payload: page,
+          currentTail: appliedTail,
+          currentHead: appliedHead,
+          currentCursor: appliedCursor,
+          isInitializing: false,
+          hasActiveInitDeferred: false,
+          initRequestDirection: "tail",
+          sendingClientMessageIds: [],
+        });
+        if (reduced.commit === "apply") {
+          appliedTail = reduced.tail;
+          appliedHead = reduced.head;
+          if (reduced.cursor) appliedCursor = reduced.cursor;
+        }
+      }
+      return page as never;
+    });
+
+    const getPresentation = () => ({
+      sourceTail: appliedTail,
+      sourceHead: appliedHead,
+      tail: appliedTail,
+      head: appliedHead,
+    });
+
+    const result = await locateAndMergeTimelineAnchor({
+      serverId: "host-1",
+      agentId: "main-1",
+      plan: buildSubagentReportLocatePlan({ id: "report:corr-22", reportCorrelationId: "corr-22" }),
+      supportsLocate: true,
+      client: { locateAgentTimeline } as unknown as TimelineLocateClient,
+      runtime: { fetchAgentTimeline } as unknown as TimelineLocateFetch,
+      getPresentation,
+      readAppliedTimeline: () => ({
+        cursor: appliedCursor,
+        tail: appliedTail,
+        head: appliedHead,
+      }),
+      isCurrentRequest: () => true,
+    });
+
+    expect(result).toEqual({
+      status: "ready",
+      located: { epoch: "epoch-1", anchor: { kind: "assistant_reply", seq: 22 } },
+    });
+    const assistants = appliedTail.filter((item) => item.kind === "assistant_message");
+    expect(assistants).toHaveLength(1);
+    expect(
+      findLoadedAnchorItem(getPresentation(), {
+        epoch: "epoch-1",
+        anchor: { kind: "assistant_reply", seq: 22 },
+      }),
+    ).toMatchObject({
+      id: "cached-tail-reply",
+      kind: "assistant_message",
+      text: "Cached prefix completed",
+      timelineCursor: { epoch: "epoch-1", seq: 22 },
+    });
+  });
+
+  it("still locates seq 22 when a later identical-text projected reply at seq 24 shares the same timestamp and no messageId", async () => {
+    const sharedTimestamp = "2026-06-01T00:00:05.000Z";
+    let appliedTail: StreamItem[] = [
+      makeUserItem("prompt", 18),
+      {
+        kind: "assistant_message",
+        id: "cached-tail-reply",
+        text: "Done",
+        timestamp: new Date(sharedTimestamp),
+        timelineCursor: { epoch: "epoch-1", seq: 20 },
+      },
+    ];
+    let appliedHead: StreamItem[] = [];
+    let appliedCursor: TimelineCursor = { epoch: "epoch-1", startSeq: 18, endSeq: 20 };
+
+    const locateAgentTimeline = vi.fn().mockResolvedValue({
+      requestId: "loc-dup-text",
+      agentId: "main-1",
+      epoch: "epoch-1",
+      anchor: { kind: "assistant_reply", seq: 22 },
+    });
+
+    const fetchAgentTimeline = vi.fn(async (_serverId, _agentId, _request, options) => {
+      const page = {
+        requestId: "fetch-dup-text",
+        agentId: "main-1",
+        direction: "before" as const,
+        projection: "projected" as const,
+        epoch: "epoch-1",
+        entries: [
+          {
+            seqStart: 20,
+            seqEnd: 22,
+            sourceSeqRanges: [{ startSeq: 20, endSeq: 22 }],
+            timestamp: sharedTimestamp,
+            provider: "codex" as const,
+            item: { type: "assistant_message" as const, text: "Done." },
+          },
+          {
+            seqStart: 24,
+            seqEnd: 24,
+            timestamp: sharedTimestamp,
+            provider: "codex" as const,
+            item: { type: "assistant_message" as const, text: "Done." },
+          },
+        ],
+        startCursor: { epoch: "epoch-1", seq: 20 },
+        endCursor: { epoch: "epoch-1", seq: 24 },
+        hasOlder: false,
+        hasNewer: false,
+        window: { minSeq: 1, maxSeq: 24, nextSeq: 25 },
+        reset: false,
+        staleCursor: false,
+        mergeWindow: true,
+        error: null,
+      };
+      if (options?.canApply(page as never)) {
+        const reduced = processTimelineResponse({
+          payload: page,
+          currentTail: appliedTail,
+          currentHead: appliedHead,
+          currentCursor: appliedCursor,
+          isInitializing: false,
+          hasActiveInitDeferred: false,
+          initRequestDirection: "tail",
+          sendingClientMessageIds: [],
+        });
+        if (reduced.commit === "apply") {
+          appliedTail = reduced.tail;
+          appliedHead = reduced.head;
+          if (reduced.cursor) appliedCursor = reduced.cursor;
+        }
+      }
+      return page as never;
+    });
+
+    const getPresentation = () => ({
+      sourceTail: appliedTail,
+      sourceHead: appliedHead,
+      tail: appliedTail,
+      head: appliedHead,
+    });
+
+    const result = await locateAndMergeTimelineAnchor({
+      serverId: "host-1",
+      agentId: "main-1",
+      plan: buildSubagentReportLocatePlan({ id: "report:corr-22", reportCorrelationId: "corr-22" }),
+      supportsLocate: true,
+      client: { locateAgentTimeline } as unknown as TimelineLocateClient,
+      runtime: { fetchAgentTimeline } as unknown as TimelineLocateFetch,
+      getPresentation,
+      readAppliedTimeline: () => ({
+        cursor: appliedCursor,
+        tail: appliedTail,
+        head: appliedHead,
+      }),
+      isCurrentRequest: () => true,
+    });
+
+    expect(result).toEqual({
+      status: "ready",
+      located: { epoch: "epoch-1", anchor: { kind: "assistant_reply", seq: 22 } },
+    });
+    const assistants = appliedTail.filter((item) => item.kind === "assistant_message");
+    expect(assistants.map((item) => item.timelineCursor?.seq)).toEqual([22, 24]);
+    expect(
+      findLoadedAnchorItem(getPresentation(), {
+        epoch: "epoch-1",
+        anchor: { kind: "assistant_reply", seq: 22 },
+      }),
+    ).toMatchObject({
+      id: "cached-tail-reply",
+      text: "Done.",
+      timelineCursor: { epoch: "epoch-1", seq: 22 },
     });
   });
 

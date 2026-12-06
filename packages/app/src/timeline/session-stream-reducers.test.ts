@@ -1594,7 +1594,13 @@ describe("processTimelineResponse", () => {
       },
     });
 
-    expect(getAssistantTexts(result.tail)).toEqual(["new onenew twonew threenew fournew five"]);
+    expect(getAssistantTexts(result.tail)).toEqual([
+      "new one",
+      "new two",
+      "new three",
+      "new four",
+      "new five",
+    ]);
     expect(result.head).toEqual([]);
     expect(result.cursor).toEqual({ epoch: "new-epoch", startSeq: 101, endSeq: 105 });
     expect(result.sideEffects).not.toContainEqual({
@@ -3293,6 +3299,293 @@ describe("processTimelineResponse", () => {
     expect(result.cursorChanged).toBe(false);
   });
 
+  it("preserves adjacent projected assistant rows and cursors when merging a cold history window", () => {
+    const currentTail: StreamItem[] = [
+      {
+        kind: "user_message",
+        id: "recent-user",
+        text: "recent prompt",
+        timestamp: new Date(100_000),
+        timelineCursor: { epoch: "epoch-1", seq: 100 },
+      },
+    ];
+    const currentCursor: TimelineCursor = {
+      epoch: "epoch-1",
+      startSeq: 100,
+      endSeq: 120,
+    };
+
+    const result = processTimelineResponse({
+      ...baseTimelineInput,
+      currentTail,
+      currentCursor,
+      payload: {
+        ...baseTimelineInput.payload,
+        direction: "before",
+        projection: "projected",
+        mergeWindow: true,
+        epoch: "epoch-1",
+        window: { minSeq: 1, maxSeq: 120, nextSeq: 121 },
+        startCursor: { seq: 10 },
+        endCursor: { seq: 12 },
+        hasOlder: true,
+        entries: [
+          makeTimelineEntry(10, "First projected reply", "assistant_message", 10),
+          makeTimelineEntry(12, "Second projected reply", "assistant_message", 12),
+        ],
+      },
+    });
+
+    const assistants = result.tail.filter(
+      (item): item is Extract<StreamItem, { kind: "assistant_message" }> =>
+        item.kind === "assistant_message",
+    );
+    expect(assistants).toHaveLength(2);
+    expect(assistants.map((item) => item.text)).toEqual([
+      "First projected reply",
+      "Second projected reply",
+    ]);
+    expect(assistants.map((item) => item.timelineCursor)).toEqual([
+      { epoch: "epoch-1", seq: 10 },
+      { epoch: "epoch-1", seq: 12 },
+    ]);
+  });
+
+  it("retains an overlapping reconciled tail assistant row once during mergeWindow", () => {
+    const currentTail: StreamItem[] = [
+      {
+        kind: "user_message",
+        id: "prompt-18",
+        text: "Explain the change",
+        timestamp: new Date(18_000),
+        timelineCursor: { epoch: "epoch-1", seq: 18 },
+      },
+      {
+        ...makeAssistantItem("Partial prefix", "cached-reply-a"),
+        timelineCursor: { epoch: "epoch-1", seq: 20 },
+      },
+    ];
+    const currentCursor: TimelineCursor = {
+      epoch: "epoch-1",
+      startSeq: 18,
+      endSeq: 20,
+    };
+
+    const result = processTimelineResponse({
+      ...baseTimelineInput,
+      currentTail,
+      currentHead: [],
+      currentCursor,
+      payload: {
+        ...baseTimelineInput.payload,
+        direction: "before",
+        projection: "projected",
+        mergeWindow: true,
+        epoch: "epoch-1",
+        window: { minSeq: 1, maxSeq: 22, nextSeq: 23 },
+        startCursor: { seq: 18 },
+        endCursor: { seq: 22 },
+        hasOlder: false,
+        entries: [
+          makeTimelineEntry(18, "Explain the change", "user_message", 18),
+          {
+            ...makeTimelineEntry(20, "Partial prefix and final answer", "assistant_message", 22),
+            sourceSeqRanges: [{ startSeq: 20, endSeq: 22 }],
+          },
+        ],
+      },
+    });
+
+    const assistants = result.tail.filter(
+      (item): item is Extract<StreamItem, { kind: "assistant_message" }> =>
+        item.kind === "assistant_message",
+    );
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0]).toMatchObject({
+      id: "cached-reply-a",
+      text: "Partial prefix and final answer",
+      timelineCursor: { epoch: "epoch-1", seq: 22 },
+    });
+    expect(result.head).toEqual([]);
+    expect(result.cursor).toEqual({ epoch: "epoch-1", startSeq: 18, endSeq: 22 });
+  });
+
+  it("keeps a reconciled tail assistant row distinct from a later identical-text projected reply in the same mergeWindow", () => {
+    const sharedTimestamp = "2026-06-01T00:00:05.000Z";
+    const currentTail: StreamItem[] = [
+      {
+        kind: "user_message",
+        id: "prompt-18",
+        text: "Prompt",
+        timestamp: new Date("2026-06-01T00:00:00.000Z"),
+        timelineCursor: { epoch: "epoch-1", seq: 18 },
+      },
+      {
+        ...makeAssistantItem("Done", "cached-reply-a"),
+        timestamp: new Date(sharedTimestamp),
+        timelineCursor: { epoch: "epoch-1", seq: 20 },
+      },
+    ];
+    const currentCursor: TimelineCursor = {
+      epoch: "epoch-1",
+      startSeq: 18,
+      endSeq: 20,
+    };
+
+    const result = processTimelineResponse({
+      ...baseTimelineInput,
+      currentTail,
+      currentHead: [],
+      currentCursor,
+      payload: {
+        ...baseTimelineInput.payload,
+        direction: "before",
+        projection: "projected",
+        mergeWindow: true,
+        epoch: "epoch-1",
+        window: { minSeq: 1, maxSeq: 24, nextSeq: 25 },
+        startCursor: { seq: 18 },
+        endCursor: { seq: 24 },
+        hasOlder: false,
+        entries: [
+          {
+            ...makeTimelineEntry(18, "Prompt", "user_message", 18),
+            timestamp: "2026-06-01T00:00:00.000Z",
+          },
+          {
+            ...makeTimelineEntry(20, "Done.", "assistant_message", 22),
+            sourceSeqRanges: [{ startSeq: 20, endSeq: 22 }],
+            timestamp: sharedTimestamp,
+          },
+          {
+            ...makeTimelineEntry(24, "Done.", "assistant_message", 24),
+            timestamp: sharedTimestamp,
+          },
+        ],
+      },
+    });
+
+    const assistants = result.tail.filter(
+      (item): item is Extract<StreamItem, { kind: "assistant_message" }> =>
+        item.kind === "assistant_message",
+    );
+    expect(assistants).toHaveLength(2);
+    expect(assistants.map((item) => item.timelineCursor)).toEqual([
+      { epoch: "epoch-1", seq: 22 },
+      { epoch: "epoch-1", seq: 24 },
+    ]);
+    expect(assistants.map((item) => item.text)).toEqual(["Done.", "Done."]);
+  });
+
+  it("promotes a reconciled head prefix into sorted tail order when mergeWindow includes later rows", () => {
+    const currentTail: StreamItem[] = [
+      {
+        kind: "user_message",
+        id: "prompt-19",
+        text: "First question",
+        timestamp: new Date(19_000),
+        timelineCursor: { epoch: "epoch-1", seq: 19 },
+      },
+    ];
+    const currentHead: StreamItem[] = [
+      {
+        ...makeAssistantItem("First prefix", "live-head-reply"),
+        timelineCursor: { epoch: "epoch-1", seq: 20 },
+      },
+    ];
+    const currentCursor: TimelineCursor = {
+      epoch: "epoch-1",
+      startSeq: 19,
+      endSeq: 20,
+    };
+
+    const result = processTimelineResponse({
+      ...baseTimelineInput,
+      currentTail,
+      currentHead,
+      currentCursor,
+      payload: {
+        ...baseTimelineInput.payload,
+        direction: "before",
+        projection: "projected",
+        mergeWindow: true,
+        epoch: "epoch-1",
+        window: { minSeq: 1, maxSeq: 24, nextSeq: 25 },
+        startCursor: { seq: 19 },
+        endCursor: { seq: 24 },
+        hasOlder: false,
+        entries: [
+          makeTimelineEntry(19, "First question", "user_message", 19),
+          {
+            ...makeTimelineEntry(20, "First prefix completed", "assistant_message", 22),
+            sourceSeqRanges: [{ startSeq: 20, endSeq: 22 }],
+          },
+          makeTimelineEntry(23, "Second question", "user_message", 23),
+          makeTimelineEntry(24, "Second reply", "assistant_message", 24),
+        ],
+      },
+    });
+
+    const ordered = [...result.tail, ...result.head];
+    expect(ordered.map((item) => item.timelineCursor?.seq)).toEqual([19, 22, 23, 24]);
+    expect(result.head).toEqual([]);
+    expect(
+      ordered.filter((item) => item.kind === "assistant_message").map((item) => item.text),
+    ).toEqual(["First prefix completed", "Second reply"]);
+  });
+
+  it("updates the timelineCursor of an overlapping reconciled reasoning row to the projected end seq", () => {
+    const currentTail: StreamItem[] = [
+      {
+        kind: "thought",
+        id: "cached-thought-20",
+        text: "Thinking step 1",
+        timestamp: new Date(20_000),
+        timelineCursor: { epoch: "epoch-1", seq: 20 },
+        status: "ready",
+      },
+    ];
+    const currentCursor: TimelineCursor = {
+      epoch: "epoch-1",
+      startSeq: 20,
+      endSeq: 20,
+    };
+
+    const result = processTimelineResponse({
+      ...baseTimelineInput,
+      currentTail,
+      currentHead: [],
+      currentCursor,
+      payload: {
+        ...baseTimelineInput.payload,
+        direction: "before",
+        projection: "projected",
+        mergeWindow: true,
+        epoch: "epoch-1",
+        window: { minSeq: 1, maxSeq: 22, nextSeq: 23 },
+        startCursor: { seq: 20 },
+        endCursor: { seq: 22 },
+        hasOlder: false,
+        entries: [
+          {
+            ...makeTimelineEntry(20, "Thinking step 1 and step 2", "reasoning", 22),
+            sourceSeqRanges: [{ startSeq: 20, endSeq: 22 }],
+          },
+        ],
+      },
+    });
+
+    const thoughts = result.tail.filter(
+      (item): item is Extract<StreamItem, { kind: "thought" }> => item.kind === "thought",
+    );
+    expect(thoughts).toHaveLength(1);
+    expect(thoughts[0]).toMatchObject({
+      id: "cached-thought-20",
+      text: "Thinking step 1 and step 2",
+      timelineCursor: { epoch: "epoch-1", seq: 22 },
+    });
+  });
+
   it("does not reconcile an active submitted user message from a before-page response", () => {
     const submitted = makeSubmittedUserMessage("active prompt", "submitted-active");
     const existingCursor: TimelineCursor = {
@@ -3387,6 +3680,7 @@ describe("processTimelineResponse", () => {
       payload: {
         ...baseTimelineInput.payload,
         direction: "before",
+        projection: "canonical",
         epoch: "epoch-1",
         startCursor: { seq: 1 },
         endCursor: { seq: 2 },
@@ -3406,6 +3700,52 @@ describe("processTimelineResponse", () => {
       startSeq: 1,
       endSeq: 5,
     });
+  });
+
+  it("keeps adjacent projected assistant replies separate across the older-page prepend boundary", () => {
+    const currentTail: StreamItem[] = [
+      {
+        ...makeAssistantItem("Reply B", "assistant-b"),
+        turnId: "turn-b",
+        timelineCursor: { epoch: "epoch-1", seq: 21 },
+      },
+    ];
+    const existingCursor: TimelineCursor = {
+      epoch: "epoch-1",
+      startSeq: 21,
+      endSeq: 25,
+    };
+
+    const result = processTimelineResponse({
+      ...baseTimelineInput,
+      currentTail,
+      currentCursor: existingCursor,
+      payload: {
+        ...baseTimelineInput.payload,
+        direction: "before",
+        projection: "projected",
+        epoch: "epoch-1",
+        startCursor: { seq: 19 },
+        endCursor: { seq: 20 },
+        entries: [
+          {
+            ...makeTimelineEntry(20, "Reply A", "assistant_message", 20),
+            turnId: "turn-a",
+          },
+        ],
+      },
+    });
+
+    const assistants = result.tail.filter(
+      (item): item is Extract<StreamItem, { kind: "assistant_message" }> =>
+        item.kind === "assistant_message",
+    );
+    expect(assistants).toHaveLength(2);
+    expect(assistants.map((item) => item.text)).toEqual(["Reply A", "Reply B"]);
+    expect(assistants.map((item) => item.timelineCursor)).toEqual([
+      { epoch: "epoch-1", seq: 20 },
+      { epoch: "epoch-1", seq: 21 },
+    ]);
   });
 
   it("coalesces tool call lifecycle rows across the older-page prepend boundary", () => {
@@ -3662,6 +4002,7 @@ describe("processTimelineResponse", () => {
       payload: {
         ...baseTimelineInput.payload,
         direction: "before",
+        projection: "canonical",
         epoch: "epoch-1",
         startCursor: { seq: 1 },
         endCursor: { seq: 2 },
