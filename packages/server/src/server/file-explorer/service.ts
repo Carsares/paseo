@@ -97,6 +97,8 @@ const TEXT_MIME_TYPES: Record<string, string> = {
 };
 
 const BINARY_MIME_TYPES: Record<string, string> = {
+  ".apk": "application/vnd.android.package-archive",
+  ".dmg": "application/x-apple-diskimage",
   ".pdf": "application/pdf",
   ".zip": "application/zip",
   ".gz": "application/gzip",

@@ -217,6 +217,12 @@ const latestFileOpen = new WeakMap<
   symbol
 >();
 
+export function cancelPendingFileLinkLookup(
+  opener: NonNullable<AssistantFileLinkResolverConfig["onOpenWorkspaceFile"]>,
+): void {
+  latestFileOpen.delete(opener);
+}
+
 function openAssistantFileLink(input: {
   source: AssistantFileLinkSource;
   disposition: OpenFileDisposition;
@@ -233,11 +239,9 @@ function openAssistantFileLink(input: {
 
   const opener = capturedConfig.onOpenWorkspaceFile;
   const fileOpen = Symbol();
-  if (
-    opener &&
-    (capturedResolution.kind === "needsLookup" || capturedResolution.value.kind === "file")
-  ) {
-    latestFileOpen.set(opener, fileOpen);
+  if (capturedResolution.kind === "needsLookup" || capturedResolution.value.kind !== "ignored") {
+    if (opener) latestFileOpen.set(opener, fileOpen);
+    capturedConfig.onStartFileLinkOpen?.();
   }
   if (capturedResolution.kind === "resolved") {
     void dispatchResolvedLink({

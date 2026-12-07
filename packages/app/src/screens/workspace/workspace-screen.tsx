@@ -15,6 +15,7 @@ import {
   type AssistantFileLinkResolverProviderProps,
   type InlinePathTarget,
 } from "@/assistant-file-links";
+import { cancelPendingFileLinkLookup } from "@/assistant-file-links/use-file-link";
 import { useFileExplorerActions } from "@/hooks/use-file-explorer-actions";
 import { useWindowLayout, resolveWorkspaceActionPlacement } from "@/window-layout";
 import { revealWorkspaceTab } from "@/workspace-tabs/navigation";
@@ -97,7 +98,7 @@ import { useWorkspaceScriptActions } from "@/screens/workspace/scripts";
 import { ImportSessionSheet } from "@/components/import-session-sheet";
 import { useNavigateToImportedAgent } from "@/hooks/use-import-session";
 import { useToast } from "@/contexts/toast-context";
-import { useOpenOutsideWorkspaceFolder } from "@/workspace/open-in-file-manager/outside-folder";
+import { useInlinePathFileManager } from "@/workspace/open-in-file-manager/outside-folder";
 import { getOrCreateClientId } from "@/utils/client-id";
 import { selectIsAgentListOpen, usePanelStore } from "@/stores/panel-store";
 import { toggleDesktopSidebarsWithCheckoutIntent } from "@/utils/desktop-sidebar-toggle";
@@ -713,6 +714,7 @@ function WorkspaceShellProviders({
   isWorkspaceFocused,
   workspaceDirectory,
   openMarkdownPath,
+  cancelMarkdownPathOpen,
   toast,
   children,
 }: {
@@ -728,6 +730,7 @@ function WorkspaceShellProviders({
   isWorkspaceFocused: boolean;
   workspaceDirectory: string | null;
   openMarkdownPath: Parameters<typeof WorkspaceMarkdownLinks>[0]["onOpenWorkspaceFile"];
+  cancelMarkdownPathOpen: Parameters<typeof WorkspaceMarkdownLinks>[0]["onStartFileLinkOpen"];
   toast: Parameters<typeof WorkspaceMarkdownLinks>[0]["toast"];
   children: ReactNode;
 }) {
@@ -754,6 +757,7 @@ function WorkspaceShellProviders({
             client={client}
             serverId={serverId}
             workspaceRoot={workspaceDirectory ?? undefined}
+            onStartFileLinkOpen={cancelMarkdownPathOpen}
             onOpenWorkspaceFile={openMarkdownPath}
             toast={toast}
           >
@@ -4685,33 +4689,50 @@ function WorkspaceScreenContent({
       view: "files",
     });
   });
-  const openMarkdownOutsideDirectory = useOpenOutsideWorkspaceFolder(normalizedServerId);
+  const { openOutsideDirectory, unsupportedFileReveal } = useInlinePathFileManager(
+    normalizedServerId,
+    client,
+  );
   const markdownPathOpener = useMemo(
     () =>
       createInlinePathOpener({
         workspaceRoot: workspaceDirectory ?? "",
         client,
+        unsupportedFileReveal,
         openFile: openMarkdownFile,
         openDirectory: openMarkdownDirectory,
-        openOutsideDirectory: openMarkdownOutsideDirectory,
+        openOutsideDirectory,
       }),
     [
       workspaceDirectory,
       client,
+      unsupportedFileReveal,
       openMarkdownFile,
       openMarkdownDirectory,
-      openMarkdownOutsideDirectory,
+      openOutsideDirectory,
     ],
   );
-  useEffect(() => {
-    if (!isRouteFocused) markdownPathOpener.cancel();
-    return () => markdownPathOpener.cancel();
-  }, [markdownPathOpener, isRouteFocused, activeTabId]);
   const openMarkdownPath = useStableEvent(
     (target: InlinePathTarget, disposition: OpenFileDisposition) => {
       if (isRouteFocused) void markdownPathOpener.open(target, disposition);
     },
   );
+  const cancelMarkdownPathOpen = useStableEvent(() => markdownPathOpener.cancel());
+  useLayoutEffect(() => markdownPathOpener.cancel, [markdownPathOpener]);
+  useLayoutEffect(() => {
+    return () => {
+      cancelPendingFileLinkLookup(openMarkdownPath);
+      cancelMarkdownPathOpen();
+    };
+  }, [
+    openMarkdownPath,
+    cancelMarkdownPathOpen,
+    isRouteFocused,
+    workspacePanelKey,
+    workspaceDirectory,
+    client,
+    activeTabId,
+  ]);
 
   const renderedWorkspaceScreen = (
     <RenderProfile id="WorkspaceScreenContent">
@@ -4779,6 +4800,7 @@ function WorkspaceScreenContent({
       isWorkspaceFocused={isRouteFocused}
       workspaceDirectory={workspaceDirectory}
       openMarkdownPath={openMarkdownPath}
+      cancelMarkdownPathOpen={cancelMarkdownPathOpen}
       toast={toast}
     >
       <WorkspaceAutopilotProvider

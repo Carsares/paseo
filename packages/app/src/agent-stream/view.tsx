@@ -148,7 +148,8 @@ import {
   type SelectionSubagentSpawnContext,
 } from "@/assistant-selection-copy/surface";
 import { AssistantFileLinkResolverProvider, createInlinePathOpener } from "@/assistant-file-links";
-import { useOpenOutsideWorkspaceFolder } from "@/workspace/open-in-file-manager/outside-folder";
+import { cancelPendingFileLinkLookup } from "@/assistant-file-links/use-file-link";
+import { useInlinePathFileManager } from "@/workspace/open-in-file-manager/outside-folder";
 import {
   createWorkspaceFileTabTarget,
   type WorkspaceFileLocation,
@@ -4688,31 +4689,61 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
         view: "files",
       });
     });
-    const openInlineOutsideDirectory = useOpenOutsideWorkspaceFolder(resolvedServerId);
+    const { openOutsideDirectory, unsupportedFileReveal } = useInlinePathFileManager(
+      resolvedServerId,
+      client,
+    );
     const inlinePathOpener = useMemo(
       () =>
         createInlinePathOpener({
           workspaceRoot,
           resolveRelativeFiles: true,
           client,
+          unsupportedFileReveal,
           openFile: openInlineFile,
           openDirectory: openInlineDirectory,
-          openOutsideDirectory: openInlineOutsideDirectory,
+          openOutsideDirectory,
         }),
-      [workspaceRoot, client, openInlineFile, openInlineDirectory, openInlineOutsideDirectory],
+      [
+        workspaceRoot,
+        client,
+        unsupportedFileReveal,
+        openInlineFile,
+        openInlineDirectory,
+        openOutsideDirectory,
+      ],
     );
-    useEffect(() => {
-      if (!isActive) inlinePathOpener.cancel();
-      return () => inlinePathOpener.cancel();
-    }, [inlinePathOpener, isActive]);
     const handleInlinePathPress = useStableEvent(
       (target: InlinePathTarget, disposition: OpenFileDisposition) => {
         if (isActive) void inlinePathOpener.open(target, disposition);
       },
     );
 
+    const cancelInlinePathOpen = useStableEvent(() => inlinePathOpener.cancel());
+    useLayoutEffect(() => inlinePathOpener.cancel, [inlinePathOpener]);
+    useLayoutEffect(() => {
+      return () => {
+        cancelPendingFileLinkLookup(handleInlinePathPress);
+        cancelInlinePathOpen();
+      };
+    }, [
+      handleInlinePathPress,
+      cancelInlinePathOpen,
+      isActive,
+      resolvedServerId,
+      context.workspaceId,
+      workspaceRoot,
+      client,
+      agentId,
+    ]);
+
     const handleToolCallOpenFile = useStableEvent((filePath: string) => {
-      handleInlinePathPress({ raw: filePath, path: filePath }, "preferred");
+      if (isActive) {
+        cancelPendingFileLinkLookup(handleInlinePathPress);
+        void inlinePathOpener.open({ raw: filePath, path: filePath }, "preferred", {
+          revealUnsupportedFile: false,
+        });
+      }
     });
 
     const usesSessionTimeline = providedStreamHead === undefined;
@@ -5166,6 +5197,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
               client={client}
               serverId={resolvedServerId}
               workspaceRoot={workspaceRoot}
+              onStartFileLinkOpen={cancelInlinePathOpen}
               onOpenWorkspaceFile={handleInlinePathPress}
               toast={toast}
             >
@@ -5195,6 +5227,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       },
       [
         agentId,
+        cancelInlinePathOpen,
         client,
         expandConclusions,
         handleInlinePathPress,

@@ -140,23 +140,33 @@ describe("file explorer service", () => {
       await writeFile(path.join(root, "notes.md"), "# Notes\n", "utf8");
       await writeFile(path.join(root, "pixel.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
       await writeFile(path.join(root, "report.pdf"), "%PDF-1.4\n", "utf8");
+      await writeFile(path.join(root, "desktop.DMG"), "");
+      await writeFile(path.join(root, "mobile.apk"), "");
       await writeFile(path.join(root, "blob.dat"), Buffer.from([0x00, 0x01, 0x02]));
       // A multi-byte character split by the sample boundary is still text.
       await writeFile(path.join(root, "wide.txt"), `${"a".repeat(8191)}é tail`, "utf8");
 
       const kinds = await Promise.all(
-        ["notes.md", "pixel.png", "report.pdf", "blob.dat", "wide.txt"].map(
-          async (relativePath) => {
-            const version = await getExplorerFileVersion({ root, relativePath });
-            return version.status === "ready" ? [version.kind, version.mimeType] : version.status;
-          },
-        ),
+        [
+          "notes.md",
+          "pixel.png",
+          "report.pdf",
+          "desktop.DMG",
+          "mobile.apk",
+          "blob.dat",
+          "wide.txt",
+        ].map(async (relativePath) => {
+          const version = await getExplorerFileVersion({ root, relativePath });
+          return version.status === "ready" ? [version.kind, version.mimeType] : version.status;
+        }),
       );
 
       expect(kinds).toEqual([
         ["text", "text/plain"],
         ["image", "image/png"],
         ["binary", "application/pdf"],
+        ["binary", "application/x-apple-diskimage"],
+        ["binary", "application/vnd.android.package-archive"],
         ["binary", "application/octet-stream"],
         ["text", "text/plain"],
       ]);

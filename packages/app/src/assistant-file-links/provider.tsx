@@ -28,6 +28,7 @@ export interface AssistantFileLinkResolverConfig {
   serverId?: string;
   workspaceRoot?: string;
   relativePathBase?: string;
+  onStartFileLinkOpen?: () => void;
   onOpenWorkspaceFile?: (target: InlinePathTarget, disposition: OpenFileDisposition) => void;
   toast?: ToastApi | null;
 }
@@ -73,6 +74,7 @@ export function AssistantFileLinkResolverProvider({
   serverId,
   workspaceRoot,
   relativePathBase,
+  onStartFileLinkOpen,
   onOpenWorkspaceFile,
   toast,
   children,
@@ -82,6 +84,7 @@ export function AssistantFileLinkResolverProvider({
     serverId,
     workspaceRoot,
     relativePathBase,
+    onStartFileLinkOpen,
     onOpenWorkspaceFile,
     toast,
   });
@@ -90,6 +93,7 @@ export function AssistantFileLinkResolverProvider({
     serverId,
     workspaceRoot,
     relativePathBase,
+    onStartFileLinkOpen,
     onOpenWorkspaceFile,
     toast,
   };

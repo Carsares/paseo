@@ -1,16 +1,24 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render } from "@testing-library/react";
-import React from "react";
+import React, { useCallback, useLayoutEffect, useMemo, useState } from "react";
+import { SafeAreaInsetsContext } from "react-native-safe-area-context";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import {
   AssistantFileLinkResolverProvider,
+  createInlinePathOpener,
   type AssistantFileLinkResolverProviderProps,
 } from "@/assistant-file-links";
+import type { DirectorySuggestionResult } from "@/assistant-file-links/resolver";
+import { cancelPendingFileLinkLookup } from "@/assistant-file-links/use-file-link";
 import { createAssistantSelectionClipboardContent } from "@/assistant-selection-copy/content.web";
+import { ToastProvider } from "@/contexts/toast-context";
+import type { DesktopHostBridge } from "@/desktop/host";
+import { FileMarkdownPreview } from "@/file-panels/markdown-preview";
 import { ForgeShorthandProvider } from "@/git/forge-shorthand";
 import { i18n } from "@/i18n/i18next";
 import { openExternalUrl } from "@/utils/open-external-url";
+import { useInlinePathFileManager } from "@/workspace/open-in-file-manager/outside-folder";
 import { MarkdownRenderer, type MarkdownRendererProps } from "./renderer";
 
 vi.mock("@/constants/layout", async (importOriginal) => ({
@@ -22,6 +30,8 @@ vi.mock("@/constants/layout", async (importOriginal) => ({
 vi.mock("@/utils/open-external-url", () => ({
   openExternalUrl: vi.fn(async () => {}),
 }));
+
+const insets = { top: 0, right: 0, bottom: 0, left: 0 };
 
 beforeEach(async () => {
   vi.stubGlobal("React", React);
@@ -210,6 +220,187 @@ it("resolves an authored relative file on keyboard focus and opens the displayed
     matchMode: "suffix",
     limit: 2,
   });
+});
+
+function createMarkdownFileClient(release: () => Promise<void>) {
+  return {
+    isConnected: true,
+    listDirectory: async () => {
+      throw new Error("Not a directory");
+    },
+    getDirectorySuggestions: vi.fn(
+      async (): Promise<DirectorySuggestionResult> => ({
+        entries: [],
+        error: null,
+      }),
+    ),
+    observeFile: vi.fn(({ cwd, path }: { cwd: string; path: string; signal?: AbortSignal }) => ({
+      subscriptionId: "file",
+      ready: Promise.resolve({
+        subscriptionId: "file",
+        requestId: "file",
+        initial: {
+          status: "ready" as const,
+          kind: path.endsWith(".ts") ? ("text" as const) : ("binary" as const),
+          cwd,
+          path,
+          modifiedAt: "2026-01-01T00:00:00.000Z",
+          size: 1,
+        },
+      }),
+      subscribe: () => () => {},
+      release,
+    })),
+  };
+}
+
+it("reveals an unsupported local file and displays a desktop bridge error", async () => {
+  const openTarget = vi.fn<NonNullable<NonNullable<DesktopHostBridge["editor"]>["openTarget"]>>();
+  const desktop = {
+    invoke: async () => ({ serverId: "local-daemon", status: "running" }),
+    editor: {
+      listTargets: async () => [
+        {
+          id: "finder",
+          label: "Finder",
+          kind: "file-manager",
+          icon: { kind: "symbol", name: "folder" },
+        },
+      ],
+      openTarget,
+    },
+  } satisfies DesktopHostBridge;
+  vi.stubGlobal("paseoDesktop", desktop);
+  const release = vi.fn(async () => {});
+  const client = createMarkdownFileClient(release);
+  const queryClient = new QueryClient();
+
+  function MarkdownWithFileOpener({ daemonClient }: { daemonClient: typeof client }) {
+    const [fileTab, setFileTab] = useState("");
+    const [previewActive, setPreviewActive] = useState(true);
+    const switchTab = useCallback(() => setPreviewActive(false), []);
+    const { unsupportedFileReveal, openOutsideDirectory } = useInlinePathFileManager(
+      "local-daemon",
+      daemonClient,
+    );
+    const opener = useMemo(
+      () =>
+        createInlinePathOpener({
+          workspaceRoot: "/repo",
+          client: daemonClient,
+          unsupportedFileReveal,
+          openOutsideDirectory,
+          openDirectory: () => {},
+          openFile: ({ path, lineStart }) => setFileTab(lineStart ? `${path}:${lineStart}` : path),
+        }),
+      [daemonClient, unsupportedFileReveal, openOutsideDirectory],
+    );
+    useLayoutEffect(() => {
+      return () => {
+        cancelPendingFileLinkLookup(opener.open);
+        opener.cancel();
+      };
+    }, [opener, previewActive]);
+
+    return (
+      <AssistantFileLinkResolverProvider
+        serverId="local-daemon"
+        workspaceRoot="/repo"
+        client={daemonClient}
+        onStartFileLinkOpen={opener.cancel}
+        onOpenWorkspaceFile={opener.open}
+      >
+        {unsupportedFileReveal && (
+          <MarkdownRenderer
+            text={
+              "[Download](~/Downloads/app.dmg) · [Source](./index.ts#L4) · [Another](./build.apk) · [Slow lookup](./next.ts#L5)"
+            }
+          />
+        )}
+        <button type="button" onClick={switchTab}>
+          Switch tab
+        </button>
+        <div hidden={!previewActive}>
+          <FileMarkdownPreview
+            source="[Preview download](./preview.apk)"
+            filePath="/repo/guide.md"
+          />
+        </div>
+        {fileTab && <div role="tab">{fileTab}</div>}
+      </AssistantFileLinkResolverProvider>
+    );
+  }
+
+  render(
+    <QueryClientProvider client={queryClient}>
+      <SafeAreaInsetsContext.Provider value={insets}>
+        <ToastProvider>
+          <MarkdownWithFileOpener daemonClient={client} />
+        </ToastProvider>
+      </SafeAreaInsetsContext.Provider>
+    </QueryClientProvider>,
+  );
+  await page.getByRole("link", { name: "Download", exact: true }).click();
+  await expect
+    .poll(() => openTarget.mock.calls)
+    .toEqual([[{ editorId: "finder", workspacePath: "~", filePath: "~/Downloads/app.dmg" }]]);
+  await expect.element(page.getByRole("tab")).not.toBeInTheDocument();
+
+  await page.getByRole("link", { name: "Source" }).click();
+  await expect.element(page.getByRole("tab")).toHaveTextContent("index.ts:4");
+  expect(openTarget).toHaveBeenCalledTimes(1);
+
+  openTarget.mockRejectedValueOnce(new Error("Finder could not reveal the file"));
+  await page.getByRole("link", { name: "Another" }).click();
+  await expect.element(page.getByText("Finder could not reveal the file")).toBeVisible();
+  await expect.element(page.getByRole("tab")).toHaveTextContent("index.ts:4");
+  expect(release).toHaveBeenCalledTimes(3);
+
+  // A second click supersedes the first as soon as lookup starts.
+  type Snapshot = Awaited<ReturnType<typeof client.observeFile>["ready"]>;
+  const metadata = Promise.withResolvers<Snapshot>();
+  const pendingRelease = vi.fn(async () => {});
+  client.observeFile.mockReturnValueOnce({
+    subscriptionId: "pending",
+    ready: metadata.promise,
+    subscribe: () => () => {},
+    release: pendingRelease,
+  });
+  const next = Promise.withResolvers<DirectorySuggestionResult>();
+  client.getDirectorySuggestions.mockReturnValueOnce(next.promise);
+  await page.getByRole("link", { name: "Download", exact: true }).click();
+  await expect.poll(() => client.observeFile.mock.lastCall?.[0].path).toBe("~/Downloads/app.dmg");
+  const pendingSignal = client.observeFile.mock.lastCall?.[0].signal;
+  await page.getByRole("link", { name: "Slow lookup" }).click();
+  expect(pendingSignal?.aborted).toBe(true);
+  metadata.resolve({
+    subscriptionId: "pending",
+    requestId: "pending",
+    initial: {
+      status: "ready",
+      kind: "binary",
+      cwd: "~",
+      path: "~/Downloads/app.dmg",
+      modifiedAt: "2026-01-01T00:00:00.000Z",
+      size: 1,
+    },
+  });
+  await expect.poll(() => pendingRelease.mock.calls.length).toBe(1);
+  next.resolve({ entries: [{ path: "next.ts", kind: "file" }], error: null });
+  await expect.element(page.getByRole("tab")).toHaveTextContent("next.ts:5");
+  expect(openTarget).toHaveBeenCalledTimes(2);
+
+  // Leaving the retained Markdown preview supersedes its lookup before it can start observation.
+  const preview = Promise.withResolvers<DirectorySuggestionResult>();
+  client.getDirectorySuggestions.mockReturnValueOnce(preview.promise);
+  await page.getByRole("link", { name: "Preview download" }).click();
+  expect(queryClient.isFetching()).toBeGreaterThan(0);
+  const priorObservations = client.observeFile.mock.calls.length;
+  await page.getByRole("button", { name: "Switch tab" }).click();
+  preview.resolve({ entries: [{ path: "preview.apk", kind: "file" }], error: null });
+  await expect.poll(() => queryClient.isFetching()).toBe(0);
+  expect(client.observeFile).toHaveBeenCalledTimes(priorObservations);
+  expect(openTarget).toHaveBeenCalledTimes(2);
 });
 
 it("uses the same decoded file path and line range for hover and click", async () => {
