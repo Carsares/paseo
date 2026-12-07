@@ -1313,10 +1313,7 @@ export class ScheduleService {
     try {
       let result: ScheduleExecutionResult;
       try {
-        if (!manual) {
-          await this.assertScheduleTarget(schedule.target);
-          await this.assertScheduleCaller(schedule.target, schedule.callerAgentId);
-        }
+        if (!manual) await this.assertScheduleTarget(schedule.target);
         result = await this.runner(schedule, runId);
       } catch (error) {
         await this.saveRunOutcome({

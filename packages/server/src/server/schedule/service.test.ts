@@ -944,7 +944,7 @@ describe("ScheduleService", () => {
     expect(inspected.nextRunAt).toBe("2026-01-01T00:02:00.000Z");
   });
 
-  test("rechecks the persisted schedule caller after a role change and preserves human run-once", async () => {
+  test("checks the current caller for explicit new-agent schedule operations", async () => {
     const callerAgentId = "scheduler";
     const caller = {
       id: callerAgentId,
@@ -956,54 +956,133 @@ describe("ScheduleService", () => {
     };
     await agentStorage.upsert(caller);
     const runner = vi.fn(async () => ({ agentId: null, output: "ran" }));
-    const open = () =>
-      createScheduleService({
-        paseoHome: tempDir,
-        logger: createTestLogger(),
-        agentManager: new AgentManager({ logger: createTestLogger() }),
-        agentStorage,
-        now: () => now,
-        runner,
-      });
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentManager: new AgentManager({ logger: createTestLogger() }),
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+      runner,
+    });
     const input = {
       callerAgentId,
       prompt: "Run a task",
       cadence: { type: "every", everyMs: 60_000 } as const,
       target: { type: "new-agent", config: { provider: "codex", cwd: tempDir } } as const,
     };
-    const created = await open().createOrReplace(input);
+    const created = await service.createOrReplace(input);
     const { id } = created;
     expect(created).not.toHaveProperty("callerAgentId");
     await agentStorage.upsert({ ...caller, archivedAt: now.toISOString() });
-    const restarted = open();
-    await expect(restarted.create(input)).rejects.toThrow("current hierarchy role");
-    await expect(restarted.createOrReplace(input)).rejects.toThrow("current hierarchy role");
-    await expect(restarted.update({ id, prompt: "Override" }, callerAgentId)).rejects.toThrow(
-      "current hierarchy role",
+    const roleError = "current hierarchy role";
+    await expect(service.create(input)).rejects.toThrow(roleError);
+    await expect(service.createOrReplace(input)).rejects.toThrow(roleError);
+    await expect(service.update({ id, prompt: "Override" }, callerAgentId)).rejects.toThrow(
+      roleError,
     );
-    await expect(restarted.runOnce(id, callerAgentId)).rejects.toThrow("current hierarchy role");
-    await restarted.tick();
-    expect(runner).not.toHaveBeenCalled();
-    expect((await restarted.inspect(id)).runs.at(-1)).toMatchObject({ status: "failed" });
+    await expect(service.resume(id, callerAgentId)).rejects.toThrow(roleError);
+    await expect(service.runOnce(id, callerAgentId)).rejects.toThrow(roleError);
     await agentStorage.upsert({
       ...caller,
       id: "lead",
       labels: { [PARENT_AGENT_ID_LABEL]: "main" },
     });
     await agentStorage.upsert({ ...caller, labels: { [PARENT_AGENT_ID_LABEL]: "lead" } });
-    await expect(restarted.create(input)).rejects.toThrow("current hierarchy role");
-    await expect(restarted.update({ id, prompt: "Override" }, callerAgentId)).rejects.toThrow(
-      "current hierarchy role",
+    await expect(service.create(input)).rejects.toThrow(roleError);
+    await expect(service.createOrReplace(input)).rejects.toThrow(roleError);
+    await expect(service.update({ id, prompt: "Override" }, callerAgentId)).rejects.toThrow(
+      roleError,
     );
-    await expect(restarted.resume(id, callerAgentId)).rejects.toThrow("current hierarchy role");
-    await expect(restarted.runOnce(id, callerAgentId)).rejects.toThrow("current hierarchy role");
-    await restarted.update({ id, prompt: "Human override" });
-    await restarted.runOnce(id);
+    await expect(service.resume(id, callerAgentId)).rejects.toThrow(roleError);
+    await expect(service.runOnce(id, callerAgentId)).rejects.toThrow(roleError);
+    await service.update({ id, prompt: "Human override" });
+    await service.runOnce(id);
     expect(runner).toHaveBeenCalledTimes(1);
     expect(runner).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: "Human override" }),
       expect.any(String),
     );
+  });
+
+  test("resumes automatic runs for legacy schedules with an archived creator after restart", async () => {
+    const timestamp = now.toISOString();
+    const callerAgentId = "archived-schedule-creator";
+    await agentStorage.upsert({
+      id: callerAgentId,
+      provider: "codex",
+      cwd: tempDir,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      archivedAt: timestamp,
+      labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    });
+    const previousRun = {
+      id: "00000000-0000-0000-0000-000000000001",
+      scheduledFor: timestamp,
+      startedAt: timestamp,
+      endedAt: timestamp,
+      status: "failed" as const,
+      agentId: null,
+      workspaceId: null,
+      output: null,
+      error: "This agent cannot start new-agent schedules under its current hierarchy role.",
+    };
+    const nextRunAt = "2026-01-01T00:01:00.000Z";
+    const store = new ScheduleStore(join(tempDir, "schedules"), createTestLogger());
+    const legacy = await store.create({
+      callerAgentId,
+      name: "Legacy independent schedule",
+      prompt: "Run a task",
+      cadence: { type: "every", everyMs: 60_000 },
+      target: { type: "new-agent", config: { provider: "codex", cwd: tempDir } },
+      status: "active",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      lastRunAt: timestamp,
+      nextRunAt,
+      pausedAt: null,
+      expiresAt: null,
+      maxRuns: null,
+      runs: [previousRun],
+    });
+    const runner = vi.fn(async () => ({ agentId: null, output: "ran after restart" }));
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentManager: new AgentManager({ logger: createTestLogger() }),
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+      runner,
+    });
+
+    await service.start();
+    try {
+      now = new Date(nextRunAt);
+      await service.tick();
+      expect(await service.inspect(legacy.id)).toMatchObject({
+        status: "active",
+        nextRunAt: "2026-01-01T00:02:00.000Z",
+        runs: [previousRun, { status: "succeeded", output: "ran after restart" }],
+      });
+
+      await service.pause(legacy.id);
+      now = new Date("2026-01-01T00:02:00.000Z");
+      await service.tick();
+      expect(await service.inspect(legacy.id)).toMatchObject({ status: "paused", nextRunAt: null });
+      expect(await service.logs(legacy.id)).toHaveLength(2);
+      expect(runner).toHaveBeenCalledOnce();
+
+      await service.resume(legacy.id);
+      await service.delete(legacy.id);
+      now = new Date("2026-01-01T00:03:00.000Z");
+      await service.tick();
+      expect(await store.get(legacy.id)).toBeNull();
+      expect(runner).toHaveBeenCalledOnce();
+    } finally {
+      await service.stop();
+    }
   });
 
   test("blocks Main Control heartbeat mutations and dispatch while preserving legacy records", async () => {
@@ -1943,15 +2022,16 @@ describe("ScheduleService", () => {
       });
       const callerAgentId = "schedule-creator";
       const callerWorkspaceId = "wks_caller";
-      await agentStorage.upsert({
+      const caller = {
         id: callerAgentId,
-        provider: "codex",
+        provider: "codex" as const,
         cwd: tempDir,
         workspaceId: callerWorkspaceId,
         createdAt: now.toISOString(),
         updatedAt: now.toISOString(),
         labels: role === WORKSPACE_MAIN_ROLE ? { [WORKSPACE_ROLE_LABEL]: role } : {},
-      });
+      };
+      await agentStorage.upsert(caller);
       const service = createScheduleService({
         paseoHome: tempDir,
         logger: createTestLogger(),
@@ -1984,6 +2064,7 @@ describe("ScheduleService", () => {
       });
 
       await service.tick();
+      await agentStorage.upsert({ ...caller, archivedAt: now.toISOString() });
       now = new Date("2026-01-01T00:01:00.000Z");
       await service.tick();
 
