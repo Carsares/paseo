@@ -219,6 +219,12 @@ export const ScheduleWorkbenchCancelRunRequestSchema = z.object({
   scheduleId: workbenchScheduleId,
   runId: workbenchRunId,
 });
+export const ScheduleWorkbenchMarkRunReadRequestSchema = z.object({
+  type: z.literal("schedule.workbench.mark_run_read.request"),
+  requestId: workbenchRequestId,
+  scheduleId: workbenchScheduleId,
+  runId: workbenchRunId,
+});
 export const ScheduleWorkbenchUpdatePlanRequestSchema = ScheduleUpdateRequestSchema.extend({
   type: z.literal("schedule.workbench.update_plan.request"),
   requestId: workbenchRequestId,
@@ -253,6 +259,10 @@ export const ScheduleWorkbenchStartRunResponseSchema = z.object({
 });
 export const ScheduleWorkbenchCancelRunResponseSchema = z.object({
   type: z.literal("schedule.workbench.cancel_run.response"),
+  payload: z.object({ requestId: z.string() }),
+});
+export const ScheduleWorkbenchMarkRunReadResponseSchema = z.object({
+  type: z.literal("schedule.workbench.mark_run_read.response"),
   payload: z.object({ requestId: z.string() }),
 });
 export const ScheduleWorkbenchUpdatePlanResponseSchema = z.object({

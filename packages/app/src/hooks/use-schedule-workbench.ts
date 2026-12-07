@@ -26,6 +26,7 @@ import {
   fetchAggregatedScheduleWorkbenchPlans,
   materializeScheduleWorkbenchHostCapabilities,
   resolveScheduleWorkbenchHostCapabilities,
+  scheduleRunCompositeKey,
   scheduleRunResultCompositeKey,
   scheduleWorkbenchPlansQueryBaseKey,
   scheduleWorkbenchPlansQueryKey,
@@ -37,6 +38,12 @@ import {
   type ScheduleWorkbenchPlanEntry,
   type ScheduleWorkbenchRunResultView,
 } from "@/schedules/schedule-workbench-queries";
+import {
+  applyScheduleWorkbenchRunReadToCaches,
+  isScheduleWorkbenchRunUnread,
+  markRunReadInList,
+  subscribeWorkbenchRunReadPatch,
+} from "@/schedules/schedule-workbench-read-state";
 import { useSessionStore } from "@/stores/session-store";
 
 export type {
@@ -402,6 +409,25 @@ function setOlderRunsError(
   };
 }
 
+function markRunReadInOlderState(
+  prev: OlderRunsState,
+  scopeKey: string,
+  runId: string,
+): OlderRunsState {
+  if (prev.scopeKey !== scopeKey || prev.pages.length === 0) {
+    return prev;
+  }
+  let changed = false;
+  const nextPages = prev.pages.map((page) => {
+    const nextPage = markRunReadInList(page, runId);
+    if (nextPage !== page) {
+      changed = true;
+    }
+    return nextPage;
+  });
+  return changed ? { ...prev, pages: nextPages } : prev;
+}
+
 function mergeWorkbenchRuns(
   headRuns: ScheduleWorkbenchRun[],
   olderPages: ScheduleWorkbenchRun[][],
@@ -460,6 +486,18 @@ export function useScheduleWorkbenchRuns(
     setIsFetchingNextPage(false);
     setOlderState({ ...EMPTY_OLDER_STATE, scopeKey });
   }, [scopeKey]);
+
+  useEffect(() => {
+    if (!serverId || !scheduleId || !scopeKey) {
+      return;
+    }
+    return subscribeWorkbenchRunReadPatch((patch) => {
+      if (patch.serverId !== serverId || patch.scheduleId !== scheduleId) {
+        return;
+      }
+      setOlderState((prev) => markRunReadInOlderState(prev, scopeKey, patch.runId));
+    });
+  }, [scheduleId, scopeKey, serverId]);
 
   const query = useFetchQuery<ScheduleWorkbenchRunsPage>({
     queryKey: scheduleWorkbenchRunsQueryKey(serverId ?? "", scheduleId ?? ""),
@@ -1196,6 +1234,105 @@ export function useScheduleWorkbenchRunResult(
     loadMore,
     reload: fetchInitial,
   };
+}
+
+export interface UseAutoMarkScheduleRunReadOptions {
+  serverId: string;
+  scheduleId: string;
+  run: ScheduleWorkbenchRun | null;
+  hostCapability: ScheduleWorkbenchHostCapability | null;
+  supportsReadState: boolean;
+  isExplicitlyOpened: boolean;
+  isReaderVisible: boolean;
+  isDetailLoaded: boolean;
+  attemptVersion: number;
+}
+
+export function useAutoMarkScheduleRunRead(options: UseAutoMarkScheduleRunReadOptions): void {
+  const {
+    serverId,
+    scheduleId,
+    run,
+    hostCapability,
+    supportsReadState,
+    isExplicitlyOpened,
+    isReaderVisible,
+    isDetailLoaded,
+    attemptVersion,
+  } = options;
+  const queryClient = useQueryClient();
+  const isAppVisible = useAppVisible();
+  const inFlightKeysRef = useRef<Set<string>>(new Set());
+  const attemptedKeyRef = useRef<string | null>(null);
+
+  const runId = run?.runId ?? null;
+  const isUnread = run ? isScheduleWorkbenchRunUnread(run, supportsReadState) : false;
+  const runKey = runId ? scheduleRunCompositeKey(serverId, scheduleId, runId) : null;
+
+  useEffect(() => {
+    if (!runKey) {
+      attemptedKeyRef.current = null;
+      return;
+    }
+    if (attemptedKeyRef.current && !attemptedKeyRef.current.startsWith(`${runKey}::`)) {
+      attemptedKeyRef.current = null;
+    }
+  }, [runKey]);
+
+  useEffect(() => {
+    if (
+      !supportsReadState ||
+      hostCapability !== "supported" ||
+      !isExplicitlyOpened ||
+      !isReaderVisible ||
+      !isAppVisible ||
+      !isDetailLoaded ||
+      !runId ||
+      !runKey ||
+      !isUnread
+    ) {
+      return;
+    }
+    const attemptKey = `${runKey}::${attemptVersion}`;
+    if (inFlightKeysRef.current.has(runKey) || attemptedKeyRef.current === attemptKey) {
+      return;
+    }
+    const client =
+      getHostRuntimeStore().getClient(serverId) ??
+      useSessionStore.getState().sessions[serverId]?.client ??
+      null;
+    if (!client) {
+      return;
+    }
+
+    inFlightKeysRef.current.add(runKey);
+    attemptedKeyRef.current = attemptKey;
+
+    void (async () => {
+      try {
+        await client.markScheduleWorkbenchRunRead({ scheduleId, runId });
+        applyScheduleWorkbenchRunReadToCaches(queryClient, { serverId, scheduleId, runId });
+      } catch {
+        // Keep the run unread when the RPC fails; switching away and back or reloading retries.
+      } finally {
+        inFlightKeysRef.current.delete(runKey);
+      }
+    })();
+  }, [
+    attemptVersion,
+    hostCapability,
+    isAppVisible,
+    isDetailLoaded,
+    isExplicitlyOpened,
+    isReaderVisible,
+    isUnread,
+    queryClient,
+    runId,
+    runKey,
+    scheduleId,
+    serverId,
+    supportsReadState,
+  ]);
 }
 
 export interface UpdateWorkbenchPlanInput {

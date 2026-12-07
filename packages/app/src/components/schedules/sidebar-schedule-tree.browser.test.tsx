@@ -14,6 +14,7 @@ import type {
   UseScheduleWorkbenchPlansOptions,
 } from "@/hooks/use-schedule-workbench";
 import { i18n } from "@/i18n/i18next";
+import { subscribeWorkbenchRunExplicitOpen } from "@/schedules/schedule-workbench-read-state";
 import type { SidebarNavItem } from "@/sidebar-nav/model";
 import {
   buildSidebarSchedulePlanKey,
@@ -35,6 +36,7 @@ const mocks = vi.hoisted(() => ({
     serverId: string;
     label: string;
   }>,
+  featureMap: new Map<string, boolean>(),
   navItems: [
     { kind: "builtin", key: "new-workspace", id: "new-workspace", visible: true },
     { kind: "builtin", key: "history", id: "history", visible: true },
@@ -89,6 +91,7 @@ vi.mock("@/hooks/use-shortcut-keys", () => ({
 
 vi.mock("@/runtime/host-features", () => ({
   useHostFeature: () => true,
+  useHostFeatureMap: () => mocks.featureMap,
 }));
 
 function createRun(
@@ -171,6 +174,7 @@ beforeEach(async () => {
   mocks.plans = [];
   mocks.hookCalls = [];
   mocks.hosts = [{ serverId: "host-a", label: "Mac Studio" }];
+  mocks.featureMap = new Map();
   mocks.navItems = [
     { kind: "builtin", key: "new-workspace", id: "new-workspace", visible: true },
     { kind: "builtin", key: "history", id: "history", visible: true },
@@ -655,5 +659,112 @@ describe("SidebarScheduleTree component", () => {
     const hiddenView = within(hiddenContainer);
     expect(hiddenView.queryByTestId("sidebar-schedules")).toBeNull();
     expect(mocks.hookCalls).toHaveLength(0);
+  });
+
+  it("uses Check for succeeded status, keeps running/failed distinct, and shows green dot only for unread when host supports read state", () => {
+    const plan = createPlan({
+      id: "plan-read-state",
+      name: "Nightly audit",
+      recentRuns: [
+        createRun({
+          runId: "run-running",
+          startedAt: "2026-12-04T11:00:00.000Z",
+          endedAt: null,
+          status: "running",
+          unread: false,
+        }),
+        createRun({
+          runId: "run-ok-unread",
+          startedAt: "2026-12-04T10:00:00.000Z",
+          status: "succeeded",
+          unread: true,
+        }),
+        createRun({
+          runId: "run-ok-read",
+          startedAt: "2026-12-04T09:00:00.000Z",
+          status: "succeeded",
+          unread: false,
+        }),
+        createRun({
+          runId: "run-failed",
+          startedAt: "2026-12-04T08:00:00.000Z",
+          status: "failed",
+          unread: false,
+        }),
+      ],
+    });
+    const planKey = buildSidebarSchedulePlanKey("host-a", plan.id);
+    const unreadRunKey = buildSidebarScheduleRunKey("host-a", plan.id, "run-ok-unread");
+    const readRunKey = buildSidebarScheduleRunKey("host-a", plan.id, "run-ok-read");
+    const runningRunKey = buildSidebarScheduleRunKey("host-a", plan.id, "run-running");
+    const failedRunKey = buildSidebarScheduleRunKey("host-a", plan.id, "run-failed");
+
+    mocks.plans = [{ serverId: "host-a", serverName: "Mac Studio", plan }];
+    mocks.featureMap = new Map([["host-a", true]]);
+
+    const container = mount(<SidebarScheduleTree />);
+    const view = within(container);
+    act(() => view.getByTestId(`sidebar-schedule-plan-toggle-${planKey}`).click());
+
+    // Plan row does not render an aggregate unread dot; unread dots are per-run only.
+    expect(view.queryByTestId(`sidebar-schedule-unread-plan-${planKey}`)).toBeNull();
+
+    // Succeeded runs use the Check icon (no status dot child under the lucide test stub) and no unread dot when read.
+    const okReadStatus = view.getByTestId(`sidebar-schedule-status-succeeded-${readRunKey}`);
+    expect(okReadStatus.childElementCount).toBe(0);
+    expect(view.queryByTestId(`sidebar-schedule-unread-run-${readRunKey}`)).toBeNull();
+
+    const okUnreadStatus = view.getByTestId(`sidebar-schedule-status-succeeded-${unreadRunKey}`);
+    expect(okUnreadStatus.childElementCount).toBe(0);
+    const unreadIndicator = view.getByTestId(`sidebar-schedule-unread-run-${unreadRunKey}`);
+    expect(unreadIndicator.childElementCount).toBe(1);
+
+    // Running and failed runs keep their distinct status dots and no unread dot.
+    const runningStatus = view.getByTestId(`sidebar-schedule-status-running-${runningRunKey}`);
+    expect(runningStatus.childElementCount).toBe(1);
+    expect(view.queryByTestId(`sidebar-schedule-unread-run-${runningRunKey}`)).toBeNull();
+
+    const failedStatus = view.getByTestId(`sidebar-schedule-status-failed-${failedRunKey}`);
+    expect(failedStatus.childElementCount).toBe(1);
+    expect(view.queryByTestId(`sidebar-schedule-unread-run-${failedRunKey}`)).toBeNull();
+
+    const runningColor = getComputedStyle(
+      runningStatus.firstElementChild as HTMLElement,
+    ).backgroundColor;
+    const failedColor = getComputedStyle(
+      failedStatus.firstElementChild as HTMLElement,
+    ).backgroundColor;
+    const unreadColor = getComputedStyle(
+      unreadIndicator.firstElementChild as HTMLElement,
+    ).backgroundColor;
+    expect(runningColor).not.toBe(failedColor);
+    expect(unreadColor).not.toBe(runningColor);
+    expect(unreadColor).not.toBe(failedColor);
+
+    // Clicking a run row emits explicit-open intent for the target run even if the route signature matches.
+    const explicitOpens: Array<{ serverId: string; scheduleId: string; runId: string }> = [];
+    const unsubscribeExplicitOpen = subscribeWorkbenchRunExplicitOpen((target) => {
+      explicitOpens.push(target);
+    });
+    try {
+      act(() => view.getByTestId(`sidebar-schedule-run-${unreadRunKey}`).click());
+    } finally {
+      unsubscribeExplicitOpen();
+    }
+    expect(explicitOpens).toEqual([
+      { serverId: "host-a", scheduleId: plan.id, runId: "run-ok-unread" },
+    ]);
+
+    // Legacy host without scheduleWorkbenchRunReadState hides all unread dots while keeping Check/status indicators.
+    mocks.featureMap = new Map([["host-a", false]]);
+    const legacyContainer = mount(<SidebarScheduleTree />);
+    const legacyView = within(legacyContainer);
+    act(() => legacyView.getByTestId(`sidebar-schedule-plan-toggle-${planKey}`).click());
+
+    expect(legacyView.queryByTestId(`sidebar-schedule-unread-plan-${planKey}`)).toBeNull();
+    expect(legacyView.queryByTestId(`sidebar-schedule-unread-run-${unreadRunKey}`)).toBeNull();
+    expect(
+      legacyView.getByTestId(`sidebar-schedule-status-succeeded-${unreadRunKey}`).childElementCount,
+    ).toBe(0);
   });
 });

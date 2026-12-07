@@ -198,7 +198,7 @@ function buildTimelineResponse(input: {
     turnId?: string;
     item:
       | { type: "user_message"; text: string }
-      | { type: "assistant_message"; text: string }
+      | { type: "assistant_message"; text: string; messageId?: string }
       | {
           type: "tool_call";
           name: string;
@@ -569,6 +569,102 @@ const reportScopeKey = buildSubagentReportScopeKey(REPORT_MENU_SCOPE);
 
 const narrowViewportBoxStyle = { width: 760, height: 900, flex: 1 } as const;
 
+it.each(["wide", "narrow"] as const)(
+  "opens a retained finding summary and marks entries independently in the %s directory",
+  async (layout) => {
+    const entries = [
+      "Finding: Only the saved preview remains.",
+      "Finding: Another unread result.",
+    ].map((preview, index) => ({
+      entryId: `main-output:message:retained-${index}`,
+      messageId: `retained-${index}`,
+      kind: "finding" as const,
+      preview,
+      timestampMs: Date.parse(timestamp) + index,
+    }));
+    const [target, other] = entries;
+    const unreadEntryIds = entries.map((entry) => entry.entryId);
+    const snapshot: WorkspaceTopicReadSnapshot = {
+      workspaceId,
+      mainAgentId: agentId,
+      revision: 1,
+      watermarkEpoch: epoch,
+      watermarkSeq: 0,
+      watermarkTimestampMs: 0,
+      topics: [],
+      summary: { epoch, entries, unreadEntryIds },
+    };
+    const { locateRequests, renderTree, toast } = await setupHarness({
+      topicReadSnapshot: snapshot,
+      handlers: {
+        onLocate(req, deliver) {
+          deliver({
+            type: "agent.timeline.locate.response",
+            payload: { requestId: req.requestId, agentId, epoch, error: null },
+          });
+        },
+      },
+    });
+    let revision = snapshot.revision;
+    let unread = unreadEntryIds;
+    const mark = vi
+      .spyOn(client!, "markWorkspaceTopicReadEntry")
+      .mockImplementation(async (req) => {
+        unread = unread.filter((entryId) => entryId !== req.entryId);
+        return {
+          requestId: "mark-retained-output",
+          snapshot: {
+            ...snapshot,
+            revision: ++revision,
+            summary: { epoch, entries, unreadEntryIds: unread },
+          },
+          applied: true,
+          error: null,
+        };
+      });
+
+    if (layout === "narrow") {
+      host.style.width = "760px";
+      await page.viewport(760, 900);
+      renderTree(noPermissions, { boxStyle: narrowViewportBoxStyle });
+      await expect
+        .poll(
+          () => useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.canDockWideRail,
+        )
+        .toBe(false);
+      useSubagentReportsStore.getState().setDrawerOpen(reportScopeKey, true);
+      await expect.element(page.getByTestId("subagent-reports-drawer")).toBeVisible();
+    } else {
+      await openReportsDrawer();
+    }
+    await userEvent.click(page.getByTestId(`subagent-report-jump-${target.entryId}`));
+    const summary = page.getByTestId("subagent-report-saved-summary");
+    await expect.element(summary.getByText("Saved summary only")).toBeVisible();
+    await expect.element(summary.getByText(target.preview)).toBeVisible();
+    expect(locateRequests).toHaveLength(1);
+    expect(toast.error).not.toHaveBeenCalled();
+
+    await userEvent.keyboard("{Escape}");
+    await expect.element(summary).not.toBeInTheDocument();
+    if (layout === "narrow") {
+      useSubagentReportsStore.getState().setDrawerOpen(reportScopeKey, true);
+      await expect.element(page.getByTestId("subagent-reports-drawer")).toBeVisible();
+    }
+    await expect
+      .element(page.getByTestId(`subagent-report-unread-dot-${target.entryId}`))
+      .not.toBeInTheDocument();
+    await expect
+      .element(page.getByTestId(`subagent-report-unread-dot-${other.entryId}`))
+      .toBeVisible();
+    await userEvent.click(page.getByTestId(`subagent-report-mark-read-${other.entryId}`));
+    await expect
+      .element(page.getByTestId(`subagent-report-unread-dot-${other.entryId}`))
+      .not.toBeInTheDocument();
+    expect(mark.mock.calls.map(([req]) => req.entryId)).toEqual([target.entryId, other.entryId]);
+    expect(locateRequests).toHaveLength(1);
+  },
+);
+
 it("waits for a thread-only reply clicked before the thread loads and marks it read on landing", async () => {
   const tail = makeRecentTail();
   const firstTime = new Date(tail[0].timestamp.getTime() - 1_000);
@@ -675,6 +771,84 @@ it("waits for a thread-only reply clicked before the thread loads and marks it r
     .element(page.getByTestId(`subagent-report-unread-dot-${other.entryId}`))
     .toBeVisible();
   expect(harness.locateRequests).toEqual([]);
+});
+
+it("locates a retained Antigravity output by its report entry after replay changes the message ID", async () => {
+  const preview = "Finding: The original reply survived the replay.";
+  const entryId = "main-output:message:agent_message_chunk:906";
+  const entry = {
+    entryId,
+    kind: "finding" as const,
+    messageId: "agent_message_chunk:906",
+    preview,
+    timestampMs: Date.parse(timestamp),
+  };
+  const replayMessageId = "acp:history:session:agent_message_chunk:1104";
+  const snapshot: WorkspaceTopicReadSnapshot = {
+    workspaceId,
+    mainAgentId: agentId,
+    revision: 1,
+    watermarkEpoch: epoch,
+    watermarkSeq: 0,
+    watermarkTimestampMs: 0,
+    topics: [],
+    summary: { epoch, entries: [entry], unreadEntryIds: [entryId] },
+  };
+  const { locateRequests } = await setupHarness({
+    topicReadSnapshot: snapshot,
+    handlers: {
+      onLocate(req, deliver) {
+        deliver({
+          type: "agent.timeline.locate.response",
+          payload: {
+            requestId: req.requestId,
+            agentId,
+            epoch,
+            anchor: { kind: "assistant_reply", seq: 12, messageId: replayMessageId },
+            error: null,
+          },
+        });
+      },
+      onFetchTimeline(req, deliver) {
+        deliver(
+          buildTimelineResponse({
+            requestId: req.requestId,
+            epoch,
+            entries: [
+              {
+                seq: 12,
+                item: {
+                  type: "assistant_message",
+                  messageId: replayMessageId,
+                  text: preview + "\n<!-- paseo-main-output:finding -->",
+                },
+              },
+            ],
+          }),
+        );
+      },
+    },
+  });
+  const mark = vi.spyOn(client!, "markWorkspaceTopicReadEntry").mockResolvedValue({
+    requestId: "mark-replayed-output",
+    snapshot: { ...snapshot, revision: 2, summary: { ...snapshot.summary!, unreadEntryIds: [] } },
+    applied: true,
+    error: null,
+  });
+  await openReportsDrawer();
+  await userEvent.click(page.getByTestId(`subagent-report-jump-${entryId}`));
+  await expect
+    .poll(() => host.querySelector('[data-subagent-report-highlighted="true"]')?.textContent)
+    .toContain(preview);
+  expect(locateRequests).toHaveLength(1);
+  expect(locateRequests[0]).toMatchObject({ reportId: entryId });
+  expect(mark).toHaveBeenCalledExactlyOnceWith({
+    workspaceId,
+    mainAgentId: agentId,
+    entryId,
+    epoch,
+  });
+  await expect.element(page.getByTestId("subagent-report-saved-summary")).not.toBeInTheDocument();
 });
 
 async function openReportsDrawer() {

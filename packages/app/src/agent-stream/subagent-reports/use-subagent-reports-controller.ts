@@ -118,6 +118,7 @@ export interface UseSubagentReportsControllerInput {
   onJumpToReport: (
     report: SubagentReportEntry,
     onLanded: (landing?: SubagentReportJumpLanding) => void,
+    onUnavailable: () => boolean,
   ) => boolean | "pending" | void;
   /** Invoked ONLY after the latest report jump genuinely lands while actively focused. */
   onReportLanded?: (report: SubagentReportEntry, landing?: SubagentReportJumpLanding) => void;
@@ -156,6 +157,8 @@ export interface SubagentReportsController {
   handleOpenSubagent: (report: SubagentReportEntry) => void;
   handleMarkAllRead: () => Promise<boolean>;
   markReadEntry: (entryId: string, epochOverride?: string | null) => Promise<boolean>;
+  savedSummary: string | null;
+  closeSavedSummary: () => void;
   /** Explicitly acknowledges a confirmation report warning (keeps item in directory). */
   acknowledgeReport: (reportId: string) => void;
   /** Triggers transient highlight after a target row has actually mounted/settled in view. */
@@ -966,6 +969,7 @@ function useSubagentReportSelectionAndSpy(input: {
   onJumpToReport: UseSubagentReportsControllerInput["onJumpToReport"];
   onReportLanded?: UseSubagentReportsControllerInput["onReportLanded"];
   markReadEntry: (entryId: string) => Promise<boolean>;
+  showSavedSummary: (preview: string) => void;
   clearHighlight: () => void;
   triggerLandedHighlight: (target: HighlightedSubagentReportTarget) => void;
 }) {
@@ -986,6 +990,7 @@ function useSubagentReportSelectionAndSpy(input: {
     onJumpToReport,
     onReportLanded,
     markReadEntry,
+    showSavedSummary,
     clearHighlight,
     triggerLandedHighlight,
   } = input;
@@ -1032,33 +1037,40 @@ function useSubagentReportSelectionAndSpy(input: {
       clearHighlight();
       let closeDrawerOnLanding = false;
 
-      // Highlight, drawer close (for pending jumps), confirmation binding, and read/warning
-      // acknowledgement fire ONLY after real landing/mount via `onLanded` for this exact selection;
-      // unreachable, failed, cancelled, or superseded targets leave drawer, warning, unread dot,
-      // and draft intact.
-      const initiated = triggerJump(report, (landing) => {
-        if (
-          jumpSelectionSeqRef.current !== selectionSeq ||
-          !isActivelyFocusedRef.current ||
-          !getIsAppActivelyFocused()
-        ) {
-          return;
-        }
-        if (landing?.markRead !== false) {
-          if (report.readEntryId) {
-            void markReadEntry(report.readEntryId);
-          } else if (report.hasWarning) {
-            storeMarkReportRead(scopeKey, report.id);
+      const isCurrentSelection = () =>
+        jumpSelectionSeqRef.current === selectionSeq &&
+        isActivelyFocusedRef.current &&
+        getIsAppActivelyFocused();
+
+      const initiated = triggerJump(
+        report,
+        (landing) => {
+          if (!isCurrentSelection()) return;
+          if (landing?.markRead !== false) {
+            if (report.readEntryId) {
+              void markReadEntry(report.readEntryId);
+            } else if (report.hasWarning) {
+              storeMarkReportRead(scopeKey, report.id);
+            }
           }
-        }
-        if (closeDrawerOnLanding) {
+          if (closeDrawerOnLanding) storeSetDrawerOpen(scopeKey, false);
+          if (landing?.highlightTarget !== null) {
+            triggerLandedHighlight(
+              landing?.highlightTarget ?? buildHighlightTargetForReport(report),
+            );
+          }
+          notifyReportLanded(report, landing);
+        },
+        () => {
+          if (!report.savedPreview || !report.readEntryId || !isCurrentSelection()) {
+            return false;
+          }
           storeSetDrawerOpen(scopeKey, false);
-        }
-        if (landing?.highlightTarget !== null) {
-          triggerLandedHighlight(landing?.highlightTarget ?? buildHighlightTargetForReport(report));
-        }
-        notifyReportLanded(report, landing);
-      });
+          showSavedSummary(report.savedPreview);
+          void markReadEntry(report.readEntryId);
+          return true;
+        },
+      );
       closeDrawerOnLanding = initiated === "pending";
 
       if (initiated === false) {
@@ -1090,6 +1102,7 @@ function useSubagentReportSelectionAndSpy(input: {
       markReadEntry,
       notifyReportLanded,
       scopeKey,
+      showSavedSummary,
       storeMarkReportRead,
       storeSetActiveReportId,
       storeSetDrawerOpen,
@@ -1392,6 +1405,12 @@ export function useResolvedSubagentReportsController(
   const { highlightedTarget, triggerLandedHighlight, clearHighlight } =
     useSubagentReportHighlight(scopeKey);
 
+  const [savedSummary, setSavedSummary] = useState<string | null>(null);
+  const closeSavedSummary = useCallback(() => setSavedSummary(null), []);
+  useEffect(() => {
+    closeSavedSummary();
+  }, [closeSavedSummary, isActivelyFocused, scopeKey]);
+
   const setSortBy = useCallback(
     (nextSort: SubagentReportSortMode) => {
       storeSetSortBy(scopeKey, nextSort);
@@ -1442,6 +1461,7 @@ export function useResolvedSubagentReportsController(
       onJumpToReport,
       onReportLanded,
       markReadEntry,
+      showSavedSummary: setSavedSummary,
       clearHighlight,
       triggerLandedHighlight,
     });
@@ -1484,6 +1504,8 @@ export function useResolvedSubagentReportsController(
     handleOpenSubagent,
     handleMarkAllRead,
     markReadEntry,
+    savedSummary: isActivelyFocused ? savedSummary : null,
+    closeSavedSummary,
     acknowledgeReport,
     triggerLandedHighlight,
     reportVisibleReportIds,

@@ -22,6 +22,7 @@ import {
   scheduleCompositeKey,
   scheduleRunCompositeKey,
 } from "@/schedules/schedule-workbench-queries";
+import { emitWorkbenchRunExplicitOpen } from "@/schedules/schedule-workbench-read-state";
 import type { ScheduleWorkbenchRouteParams } from "@/schedules/schedule-workbench-route";
 import { SchedulesScreen } from "@/screens/schedules-screen";
 import { navigateToWorkspace } from "@/stores/navigation-active-workspace-store";
@@ -217,6 +218,8 @@ const SECOND_PLAN_PARAMS: ScheduleWorkbenchRouteParams = {
   view: null,
 };
 
+const SECOND_RUN_PARAMS: ScheduleWorkbenchRouteParams = { ...SECOND_PLAN_PARAMS, runId: "run-2" };
+
 const HOST_B_RECONNECT_PARAMS: ScheduleWorkbenchRouteParams = {
   serverId: "host-b",
   scheduleId: "sched-b",
@@ -224,8 +227,44 @@ const HOST_B_RECONNECT_PARAMS: ScheduleWorkbenchRouteParams = {
   view: null,
 };
 
+const READ_STATE_ROUTE_PARAMS: ScheduleWorkbenchRouteParams = {
+  serverId: "host-a",
+  scheduleId: "sched-read",
+  runId: "run-read-1",
+  view: null,
+};
+
+const LEGACY_CAP_ROUTE_PARAMS: ScheduleWorkbenchRouteParams = {
+  serverId: "host-a",
+  scheduleId: "sched-legacy-cap",
+  runId: "run-legacy-1",
+  view: null,
+};
+
+const APP_BG_ROUTE_PARAMS: ScheduleWorkbenchRouteParams = {
+  serverId: "host-a",
+  scheduleId: "sched-app-bg",
+  runId: "run-app-bg-1",
+  view: null,
+};
+
+const NOOP_TEST_HANDLER = () => {};
+
 function makePlanEntry(serverId: string, serverName: string, plan: ScheduleWorkbenchPlan) {
   return { serverId, serverName, plan };
+}
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return;
+    }
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+  }
+  throw new Error("Timed out waiting for condition");
 }
 
 async function waitForOptionByText(label: string, timeoutMs = 4000): Promise<HTMLElement> {
@@ -250,6 +289,7 @@ interface MockHostClient {
   scheduleWorkbenchListRuns: ReturnType<typeof vi.fn>;
   scheduleWorkbenchGetRunResult: ReturnType<typeof vi.fn>;
   scheduleWorkbenchStartRun: ReturnType<typeof vi.fn>;
+  markScheduleWorkbenchRunRead: ReturnType<typeof vi.fn>;
   scheduleWorkbenchUpdatePlan: ReturnType<typeof vi.fn>;
   scheduleList: ReturnType<typeof vi.fn>;
   scheduleCreate: ReturnType<typeof vi.fn>;
@@ -375,6 +415,27 @@ function createMockClient(input: {
       }),
     ),
     scheduleWorkbenchStartRun: vi.fn(async () => ({ requestId: "req-start", runId: "run-new" })),
+    markScheduleWorkbenchRunRead: vi.fn(
+      async ({ scheduleId, runId }: { scheduleId: string; runId: string }) => {
+        for (const plan of plans) {
+          if (plan.id !== scheduleId) continue;
+          for (const run of plan.recentRuns) {
+            if (run.runId === runId) {
+              run.unread = false;
+            }
+          }
+        }
+        const scheduleRuns = runsBySchedule[scheduleId];
+        if (scheduleRuns) {
+          for (const run of scheduleRuns) {
+            if (run.runId === runId) {
+              run.unread = false;
+            }
+          }
+        }
+        return { requestId: "req-mark-read" };
+      },
+    ),
     scheduleWorkbenchUpdatePlan: vi.fn(async ({ scheduleId }: { scheduleId: string }) => ({
       requestId: "req-update",
       plan: plans.find((p) => p.id === scheduleId) ?? makePlan({ id: scheduleId }),
@@ -482,6 +543,7 @@ function installHosts(
     label: string;
     client: MockHostClient;
     supported?: boolean;
+    supportsRunReadState?: boolean;
     connectionStatus?: HostRuntimeSnapshot["connectionStatus"];
   }>,
 ) {
@@ -520,6 +582,9 @@ function installHosts(
         version: "0.17.4",
         features: {
           scheduleWorkbench: h.supported ?? true,
+          ...(h.supportsRunReadState !== undefined
+            ? { scheduleWorkbenchRunReadState: h.supportsRunReadState }
+            : {}),
           workspaceMultiplicity: true,
           workspaceRecovery: true,
         },
@@ -1054,9 +1119,13 @@ describe("SchedulesScreen workbench browser regression", () => {
     mockCompactState.isCompact = true;
     await page.viewport(390, 760);
     const run1 = makeRun({ runId: "run-1" });
+    const run2 = makeRun({ runId: "run-2" });
     const client = createMockClient({
-      plans: [makePlan({ id: "sched-1", name: "Mobile Plan", recentRuns: [run1] })],
-      runsBySchedule: { "sched-1": [run1] },
+      plans: [
+        makePlan({ id: "sched-1", name: "Mobile Plan", recentRuns: [run1] }),
+        makePlan({ id: "sched-2", name: "Other Mobile Plan", recentRuns: [run2] }),
+      ],
+      runsBySchedule: { "sched-1": [run1], "sched-2": [run2] },
       resultByRun: {
         "run-1": () => ({
           state: "available",
@@ -1090,6 +1159,17 @@ describe("SchedulesScreen workbench browser regression", () => {
     // Edit draft in compact config, resize to wide desktop, verify draft survives layout transition!
     const nameInput = await waitForSelector('[data-testid="schedule-name-input"]');
     await page.elementLocator(nameInput).fill("Draft Across Resize");
+    vi.mocked(confirmDialog).mockResolvedValueOnce(false);
+    await act(async () => {
+      emitWorkbenchRunExplicitOpen({ serverId: "host-a", scheduleId: "sched-2", runId: "run-2" });
+    });
+    await renderHarness(<SchedulesScreen routeParams={SECOND_RUN_PARAMS} />);
+    await expect.poll(() => vi.mocked(confirmDialog).mock.calls.length).toBe(1);
+    expect(
+      container.querySelector('[data-testid="schedule-workbench-compact-config"]'),
+    ).not.toBeNull();
+    expect((nameInput as HTMLInputElement).value).toBe("Draft Across Resize");
+
     mockCompactState.isCompact = false;
     await page.viewport(1280, 800);
     await renderHarness(<SchedulesScreen />);
@@ -3363,5 +3443,567 @@ describe("SchedulesScreen workbench browser regression", () => {
     });
     await waitForSelector('[data-testid="schedule-timeline-error"]');
     expect(container.textContent).not.toContain("Step 2: all healthy");
+  });
+
+  it("marks a run read only after detail loads, handles fast switch and detail errors, and syncs older paginated runs", async () => {
+    const run1 = makeRun({
+      runId: "run-read-1",
+      startedAt: "2026-12-04T11:00:00.000Z",
+      status: "succeeded",
+      unread: true,
+    });
+    const run2 = makeRun({
+      runId: "run-read-2",
+      startedAt: "2026-12-04T10:00:00.000Z",
+      status: "succeeded",
+      unread: true,
+    });
+    const runPage2 = makeRun({
+      runId: "run-read-older",
+      startedAt: "2026-12-04T09:00:00.000Z",
+      status: "succeeded",
+      unread: true,
+    });
+    const plan = makePlan({
+      id: "sched-read",
+      name: "Read State Plan",
+      runCount: 3,
+      succeededRunCount: 3,
+      recentRuns: [run1, run2],
+    });
+
+    interface ResultPayload {
+      requestId: string;
+      result: {
+        state: "running" | "empty" | "available";
+        source: "final_assistant" | "legacy_output" | null;
+        text: string | null;
+        totalBytes: number;
+        nextOffset: number | null;
+      };
+    }
+    const deferredByRun = new Map<
+      string,
+      { resolve: (value: ResultPayload) => void; reject: (error: Error) => void }
+    >();
+    let failNextRun1 = false;
+
+    const client = createMockClient({ plans: [plan] });
+    client.scheduleWorkbenchListRuns.mockImplementation(
+      async ({ cursor }: { scheduleId: string; cursor?: { runId: string } }) => {
+        if (!cursor) {
+          return {
+            requestId: "req-runs-p1",
+            runs: [run1, run2],
+            nextCursor: { startedAt: run2.startedAt, runId: run2.runId },
+          };
+        }
+        return {
+          requestId: "req-runs-p2",
+          runs: [runPage2],
+          nextCursor: null,
+        };
+      },
+    );
+    client.scheduleWorkbenchGetRunResult.mockImplementation(
+      ({ runId }: { scheduleId: string; runId: string }) => {
+        if (runId === "run-read-1" && failNextRun1) {
+          failNextRun1 = false;
+          return Promise.reject(new Error("Transient result read error"));
+        }
+        if (runId === "run-read-1" || runId === "run-read-2") {
+          return new Promise<ResultPayload>((resolve, reject) => {
+            deferredByRun.set(runId, { resolve, reject });
+          });
+        }
+        return Promise.resolve({
+          requestId: `req-${runId}`,
+          result: {
+            state: "available",
+            source: "final_assistant",
+            text: `Loaded output for ${runId}`,
+            totalBytes: 30,
+            nextOffset: null,
+          },
+        });
+      },
+    );
+    client.markScheduleWorkbenchRunRead.mockImplementation(
+      async ({ runId }: { scheduleId: string; runId: string }) => {
+        for (const candidate of [run1, run2, runPage2]) {
+          if (candidate.runId === runId) {
+            candidate.unread = false;
+          }
+        }
+        return { requestId: `req-read-${runId}` };
+      },
+    );
+
+    installHosts([
+      {
+        serverId: "host-a",
+        label: "Host A",
+        client,
+        supported: true,
+        supportsRunReadState: true,
+      },
+    ]);
+
+    await renderHarness(<SchedulesScreen routeParams={READ_STATE_ROUTE_PARAMS} />);
+
+    const run1Key = scheduleRunCompositeKey("host-a", "sched-read", "run-read-1");
+    const run2Key = scheduleRunCompositeKey("host-a", "sched-read", "run-read-2");
+    const olderKey = scheduleRunCompositeKey("host-a", "sched-read", "run-read-older");
+
+    // 1. While run-read-1 detail is still loading, it stays unread and markRead is NOT called.
+    await waitForSelector(`[data-testid="schedule-run-unread-${run1Key}"]`);
+    expect(client.markScheduleWorkbenchRunRead).not.toHaveBeenCalled();
+
+    // 2. Fast switch to run-read-2 before run-read-1 resolves.
+    const run2Row = await waitForSelector(`[data-testid="schedule-run-row-${run2Key}"]`);
+    await act(async () => {
+      run2Row.click();
+    });
+    // Resolve stale run-read-1 response: must NOT mark run-read-1 read.
+    await act(async () => {
+      deferredByRun.get("run-read-1")?.resolve({
+        requestId: "req-r1-stale",
+        result: {
+          state: "available",
+          source: "final_assistant",
+          text: "Stale output for run-read-1",
+          totalBytes: 27,
+          nextOffset: null,
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(client.markScheduleWorkbenchRunRead).not.toHaveBeenCalled();
+    expect(container.querySelector(`[data-testid="schedule-run-unread-${run1Key}"]`)).toBeTruthy();
+
+    // Resolve run-read-2: marks ONLY run-read-2 read and clears its dot while run-read-1 stays unread.
+    await act(async () => {
+      deferredByRun.get("run-read-2")?.resolve({
+        requestId: "req-r2",
+        result: {
+          state: "available",
+          source: "final_assistant",
+          text: "Loaded output for run-read-2",
+          totalBytes: 28,
+          nextOffset: null,
+        },
+      });
+      await Promise.resolve();
+    });
+    await waitForText("Loaded output for run-read-2");
+    await waitForCondition(() => client.markScheduleWorkbenchRunRead.mock.calls.length === 1);
+    expect(client.markScheduleWorkbenchRunRead).toHaveBeenCalledWith({
+      scheduleId: "sched-read",
+      runId: "run-read-2",
+    });
+    await waitForCondition(
+      () => container.querySelector(`[data-testid="schedule-run-unread-${run2Key}"]`) === null,
+    );
+    expect(container.querySelector(`[data-testid="schedule-run-unread-${run1Key}"]`)).toBeTruthy();
+
+    // 3. Switching back to run-read-1 when detail load fails does NOT mark it read; retry success does.
+    failNextRun1 = true;
+    const run1Row = await waitForSelector(`[data-testid="schedule-run-row-${run1Key}"]`);
+    await act(async () => {
+      run1Row.click();
+    });
+    await waitForSelector('[data-testid="schedule-result-error"]');
+    expect(client.markScheduleWorkbenchRunRead).toHaveBeenCalledTimes(1);
+    expect(container.querySelector(`[data-testid="schedule-run-unread-${run1Key}"]`)).toBeTruthy();
+
+    const retryButton = container.querySelector(
+      '[data-testid="schedule-result-error"] [role="button"]',
+    ) as HTMLElement;
+    expect(retryButton).toBeTruthy();
+    await act(async () => {
+      retryButton.click();
+    });
+    await waitForCondition(() => deferredByRun.has("run-read-1"));
+    await act(async () => {
+      deferredByRun.get("run-read-1")?.resolve({
+        requestId: "req-r1-retry",
+        result: {
+          state: "available",
+          source: "final_assistant",
+          text: "Recovered output for run-read-1",
+          totalBytes: 31,
+          nextOffset: null,
+        },
+      });
+      await Promise.resolve();
+    });
+    await waitForText("Recovered output for run-read-1");
+    await waitForCondition(() => client.markScheduleWorkbenchRunRead.mock.calls.length === 2);
+    expect(client.markScheduleWorkbenchRunRead).toHaveBeenLastCalledWith({
+      scheduleId: "sched-read",
+      runId: "run-read-1",
+    });
+    await waitForCondition(
+      () => container.querySelector(`[data-testid="schedule-run-unread-${run1Key}"]`) === null,
+    );
+
+    // 4. Older paginated run clears unread dot after its detail loads.
+    const loadMoreBtn = await waitForSelector('[data-testid="schedule-runs-load-more"]');
+    await act(async () => {
+      loadMoreBtn.click();
+    });
+    await waitForSelector(`[data-testid="schedule-run-unread-${olderKey}"]`);
+    const olderRow = await waitForSelector(`[data-testid="schedule-run-row-${olderKey}"]`);
+    await act(async () => {
+      olderRow.click();
+    });
+    await waitForText("Loaded output for run-read-older");
+    await waitForCondition(() => client.markScheduleWorkbenchRunRead.mock.calls.length === 3);
+    expect(client.markScheduleWorkbenchRunRead).toHaveBeenLastCalledWith({
+      scheduleId: "sched-read",
+      runId: "run-read-older",
+    });
+    await waitForCondition(
+      () => container.querySelector(`[data-testid="schedule-run-unread-${olderKey}"]`) === null,
+    );
+  });
+
+  it("does not mark prefetched default selection read on compact runs tab until output is opened", async () => {
+    const runUnread = makeRun({
+      runId: "run-compact-1",
+      startedAt: "2026-12-04T11:00:00.000Z",
+      status: "succeeded",
+      unread: true,
+    });
+    const plan = makePlan({
+      id: "sched-compact",
+      name: "Compact Read Plan",
+      runCount: 1,
+      succeededRunCount: 1,
+      recentRuns: [runUnread],
+    });
+    const client = createMockClient({ plans: [plan] });
+    installHosts([
+      {
+        serverId: "host-a",
+        label: "Host A",
+        client,
+        supported: true,
+        supportsRunReadState: true,
+      },
+    ]);
+
+    // Compact layout: opening a plan lands on the Runs tab; prefetched detail must NOT mark read.
+    mockCompactState.isCompact = true;
+    await renderHarness(<SchedulesScreen />);
+    const planRow = await waitForSelector(
+      `[data-testid="schedule-workbench-plan-${scheduleCompositeKey("host-a", "sched-compact")}"]`,
+    );
+    await act(async () => {
+      planRow.click();
+    });
+    const compactRunKey = scheduleRunCompositeKey("host-a", "sched-compact", "run-compact-1");
+    await waitForSelector(`[data-testid="schedule-run-unread-${compactRunKey}"]`);
+    await waitForCondition(() => client.scheduleWorkbenchGetRunResult.mock.calls.length > 0);
+    expect(client.markScheduleWorkbenchRunRead).not.toHaveBeenCalled();
+
+    // Tapping the run opens the Output tab and marks it read.
+    const compactRunRow = await waitForSelector(
+      `[data-testid="schedule-run-row-${compactRunKey}"]`,
+    );
+    await act(async () => {
+      compactRunRow.click();
+    });
+    await waitForText("Output for run-compact-1");
+    await waitForCondition(() => client.markScheduleWorkbenchRunRead.mock.calls.length === 1);
+    expect(client.markScheduleWorkbenchRunRead).toHaveBeenCalledWith({
+      scheduleId: "sched-compact",
+      runId: "run-compact-1",
+    });
+  });
+
+  it("preserves reading output without unread dots or markRead RPC on legacy hosts without read-state capability", async () => {
+    mockCompactState.isCompact = false;
+    const legacyRun = makeRun({
+      runId: "run-legacy-1",
+      status: "succeeded",
+      unread: true,
+    });
+    const legacyPlan = makePlan({
+      id: "sched-legacy-cap",
+      name: "Legacy Capability Plan",
+      runCount: 1,
+      succeededRunCount: 1,
+      recentRuns: [legacyRun],
+    });
+    const legacyClient = createMockClient({ plans: [legacyPlan] });
+    installHosts([
+      {
+        serverId: "host-a",
+        label: "Host A",
+        client: legacyClient,
+        supported: true,
+        supportsRunReadState: false,
+      },
+    ]);
+    await renderHarness(<SchedulesScreen routeParams={LEGACY_CAP_ROUTE_PARAMS} />);
+    await waitForText("Output for run-legacy-1");
+    expect(
+      container.querySelector(
+        `[data-testid="schedule-run-unread-${scheduleRunCompositeKey("host-a", "sched-legacy-cap", "run-legacy-1")}"]`,
+      ),
+    ).toBeNull();
+    expect(legacyClient.markScheduleWorkbenchRunRead).not.toHaveBeenCalled();
+  });
+
+  it("does not stealth-read auto-selected latest run on wide schedules home or unfocused background reader until explicitly clicked", async () => {
+    const unreadRun = makeRun({
+      runId: "run-auto-1",
+      startedAt: "2026-12-04T11:00:00.000Z",
+      status: "succeeded",
+      unread: true,
+    });
+    const plan = makePlan({
+      id: "sched-auto",
+      name: "Auto Select Plan",
+      createdAt: "2026-12-04T10:00:00.000Z",
+      runCount: 1,
+      succeededRunCount: 1,
+      recentRuns: [unreadRun],
+    });
+    const plan2Run = makeRun({
+      runId: "run-auto-2",
+      startedAt: "2026-12-04T11:15:00.000Z",
+      status: "succeeded",
+      unread: true,
+    });
+    const plan2 = makePlan({
+      id: "sched-auto-2",
+      name: "Auto Select Plan 2",
+      createdAt: "2026-12-04T09:00:00.000Z",
+      runCount: 1,
+      succeededRunCount: 1,
+      recentRuns: [plan2Run],
+    });
+    const client = createMockClient({ plans: [plan, plan2] });
+    installHosts([
+      {
+        serverId: "host-a",
+        label: "Host A",
+        client,
+        supported: true,
+        supportsRunReadState: true,
+      },
+    ]);
+
+    // 1. Wide layout home without runId auto-selects and renders the latest run, but must NOT mark it read.
+    mockCompactState.isCompact = false;
+    await renderHarness(<SchedulesScreen />);
+    await waitForText("Output for run-auto-1");
+    const autoRunKey = scheduleRunCompositeKey("host-a", "sched-auto", "run-auto-1");
+    expect(
+      container.querySelector(`[data-testid="schedule-run-unread-${autoRunKey}"]`),
+    ).toBeTruthy();
+    expect(client.markScheduleWorkbenchRunRead).not.toHaveBeenCalled();
+
+    // 2. Clicking the same already-auto-selected run from the left sidebar (identical route signature)
+    // still records explicit open intent and marks it read immediately.
+    await act(async () => {
+      emitWorkbenchRunExplicitOpen({
+        serverId: "host-a",
+        scheduleId: "sched-auto",
+        runId: "run-auto-1",
+      });
+    });
+    await waitForCondition(() => client.markScheduleWorkbenchRunRead.mock.calls.length === 1);
+    expect(client.markScheduleWorkbenchRunRead).toHaveBeenCalledWith({
+      scheduleId: "sched-auto",
+      runId: "run-auto-1",
+    });
+    await waitForCondition(
+      () => container.querySelector(`[data-testid="schedule-run-unread-${autoRunKey}"]`) === null,
+    );
+
+    // 3. Switching to a second unread plan on wide layout also auto-selects without stealth-reading,
+    // and clicking the run row directly marks it read.
+    const plan2Row = await waitForSelector(
+      `[data-testid="schedule-workbench-plan-${scheduleCompositeKey("host-a", "sched-auto-2")}"]`,
+    );
+    await act(async () => {
+      plan2Row.click();
+    });
+    await waitForText("Output for run-auto-2");
+    const autoRun2Key = scheduleRunCompositeKey("host-a", "sched-auto-2", "run-auto-2");
+    expect(
+      container.querySelector(`[data-testid="schedule-run-unread-${autoRun2Key}"]`),
+    ).toBeTruthy();
+    expect(client.markScheduleWorkbenchRunRead).toHaveBeenCalledTimes(1);
+
+    const autoRun2Row = await waitForSelector(`[data-testid="schedule-run-row-${autoRun2Key}"]`);
+    await act(async () => {
+      autoRun2Row.click();
+    });
+    await waitForCondition(() => client.markScheduleWorkbenchRunRead.mock.calls.length === 2);
+    expect(client.markScheduleWorkbenchRunRead).toHaveBeenLastCalledWith({
+      scheduleId: "sched-auto-2",
+      runId: "run-auto-2",
+    });
+    await waitForCondition(
+      () => container.querySelector(`[data-testid="schedule-run-unread-${autoRun2Key}"]`) === null,
+    );
+
+    // 4. A background/unfocused reader (isVisible=false) must NOT mark read even with isExplicitlyOpened=true.
+    const bgRun = makeRun({
+      runId: "run-bg-1",
+      startedAt: "2026-12-04T11:30:00.000Z",
+      status: "succeeded",
+      unread: true,
+    });
+    const bgPlan = makePlan({
+      id: "sched-bg",
+      name: "Background Plan",
+      runCount: 1,
+      succeededRunCount: 1,
+      recentRuns: [bgRun],
+    });
+    const bgClient = createMockClient({ plans: [bgPlan] });
+    installHosts([
+      {
+        serverId: "host-a",
+        label: "Host A",
+        client: bgClient,
+        supported: true,
+        supportsRunReadState: true,
+      },
+    ]);
+    await renderHarness(
+      <ScheduleRunReader
+        entry={makePlanEntry("host-a", "Host A", bgPlan)}
+        hostCapability="supported"
+        targetLabel="/repo/alpha"
+        runs={[bgRun]}
+        runsLoading={false}
+        runsErrorMessage={null}
+        hasMoreRuns={false}
+        isLoadingMoreRuns={false}
+        onLoadMoreRuns={NOOP_TEST_HANDLER}
+        onRetryRuns={NOOP_TEST_HANDLER}
+        selectedRunId={bgRun.runId}
+        onSelectRun={NOOP_TEST_HANDLER}
+        onOpenArchive={NOOP_TEST_HANDLER}
+        isVisible={false}
+        isExplicitlyOpened={true}
+      />,
+    );
+    await waitForText("Output for run-bg-1");
+    expect(bgClient.markScheduleWorkbenchRunRead).not.toHaveBeenCalled();
+  });
+
+  it("defers marking read when app goes to background before detail resolves, and marks read after returning to foreground", async () => {
+    const unreadRun = makeRun({
+      runId: "run-app-bg-1",
+      startedAt: "2026-12-04T12:00:00.000Z",
+      status: "succeeded",
+      unread: true,
+    });
+    const plan = makePlan({
+      id: "sched-app-bg",
+      name: "App Background Plan",
+      runCount: 1,
+      succeededRunCount: 1,
+      recentRuns: [unreadRun],
+    });
+    interface DeferredResultPayload {
+      requestId: string;
+      result: {
+        state: "available";
+        source: "final_assistant";
+        text: string;
+        totalBytes: number;
+        nextOffset: null;
+      };
+    }
+    let resolveDetail: ((payload: DeferredResultPayload) => void) | null = null;
+
+    const client = createMockClient({ plans: [plan] });
+    client.scheduleWorkbenchGetRunResult.mockImplementation(
+      () =>
+        new Promise<DeferredResultPayload>((resolve) => {
+          resolveDetail = resolve;
+        }),
+    );
+
+    installHosts([
+      {
+        serverId: "host-a",
+        label: "Host A",
+        client,
+        supported: true,
+        supportsRunReadState: true,
+      },
+    ]);
+
+    const originalVisibilityDescriptor = Object.getOwnPropertyDescriptor(
+      document,
+      "visibilityState",
+    );
+    const setDocumentVisibility = (state: "visible" | "hidden") => {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => state,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+
+    try {
+      await renderHarness(<SchedulesScreen routeParams={APP_BG_ROUTE_PARAMS} />);
+      const runKey = scheduleRunCompositeKey("host-a", "sched-app-bg", "run-app-bg-1");
+      await waitForSelector(`[data-testid="schedule-run-unread-${runKey}"]`);
+      await waitForCondition(() => resolveDetail !== null);
+
+      // App transitions to background before the explicitly opened run's detail resolves.
+      await act(async () => {
+        setDocumentVisibility("hidden");
+      });
+      await act(async () => {
+        resolveDetail?.({
+          requestId: "req-bg-detail",
+          result: {
+            state: "available",
+            source: "final_assistant",
+            text: "Delayed detail loaded in background",
+            totalBytes: 35,
+            nextOffset: null,
+          },
+        });
+        await Promise.resolve();
+      });
+      await waitForText("Delayed detail loaded in background");
+      expect(client.markScheduleWorkbenchRunRead).not.toHaveBeenCalled();
+      expect(container.querySelector(`[data-testid="schedule-run-unread-${runKey}"]`)).toBeTruthy();
+
+      // Returning to foreground while the detail is visible marks the run read immediately.
+      await act(async () => {
+        setDocumentVisibility("visible");
+      });
+      await waitForCondition(() => client.markScheduleWorkbenchRunRead.mock.calls.length === 1);
+      expect(client.markScheduleWorkbenchRunRead).toHaveBeenCalledWith({
+        scheduleId: "sched-app-bg",
+        runId: "run-app-bg-1",
+      });
+      await waitForCondition(
+        () => container.querySelector(`[data-testid="schedule-run-unread-${runKey}"]`) === null,
+      );
+    } finally {
+      if (originalVisibilityDescriptor) {
+        Object.defineProperty(document, "visibilityState", originalVisibilityDescriptor);
+      } else {
+        Object.defineProperty(document, "visibilityState", {
+          configurable: true,
+          get: () => "visible",
+        });
+      }
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
   });
 });

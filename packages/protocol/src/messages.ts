@@ -108,6 +108,7 @@ import {
   ScheduleWorkbenchGetRunResultRequestSchema,
   ScheduleWorkbenchStartRunRequestSchema,
   ScheduleWorkbenchCancelRunRequestSchema,
+  ScheduleWorkbenchMarkRunReadRequestSchema,
   ScheduleWorkbenchUpdatePlanRequestSchema,
   ScheduleCreateResponseSchema,
   ScheduleListResponseSchema,
@@ -123,6 +124,7 @@ import {
   ScheduleWorkbenchGetRunResultResponseSchema,
   ScheduleWorkbenchStartRunResponseSchema,
   ScheduleWorkbenchCancelRunResponseSchema,
+  ScheduleWorkbenchMarkRunReadResponseSchema,
   ScheduleWorkbenchUpdatePlanResponseSchema,
 } from "./schedule/rpc-schemas.js";
 import {
@@ -5807,6 +5809,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ScheduleWorkbenchGetRunResultRequestSchema,
   ScheduleWorkbenchStartRunRequestSchema,
   ScheduleWorkbenchCancelRunRequestSchema,
+  ScheduleWorkbenchMarkRunReadRequestSchema,
   ScheduleWorkbenchUpdatePlanRequestSchema,
   LoopRunRequestSchema,
   LoopListRequestSchema,
@@ -6225,6 +6228,7 @@ export const ServerInfoStatusPayloadSchema = z
         wholeTurnTimeline: z.boolean().optional(),
         agentTimelineLocate: z.boolean().optional(),
         scheduleWorkbench: z.boolean().optional(),
+        scheduleWorkbenchRunReadState: z.boolean().optional(),
         scheduleSessionReuse: z.boolean().optional(),
         // COMPAT(providerSubagentNesting): added in v0.7, remove gate after 2027-03-04.
         providerSubagentNesting: z.boolean().optional(),
@@ -10743,6 +10747,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   ScheduleWorkbenchGetRunResultResponseSchema,
   ScheduleWorkbenchStartRunResponseSchema,
   ScheduleWorkbenchCancelRunResponseSchema,
+  ScheduleWorkbenchMarkRunReadResponseSchema,
   ScheduleWorkbenchUpdatePlanResponseSchema,
   LoopRunResponseSchema,
   LoopListResponseSchema,

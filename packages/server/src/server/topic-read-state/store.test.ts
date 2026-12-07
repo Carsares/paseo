@@ -11,6 +11,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DurableItemStore } from "../durable-items/store.js";
 import { WorkspaceTodoStore } from "../todos/store.js";
 import { createPersistedWorkspaceRecord } from "../workspace-registry.js";
+import { InMemoryAgentTimelineStore } from "../agent/agent-timeline-store.js";
+import { locateTimelineAnchor } from "../agent/timeline-locate.js";
+import { locateRetainedMainOutput } from "./outputs.js";
 import { handleTopicReadRequest } from "./requests.js";
 import { TopicReadStateStore } from "./store.js";
 
@@ -30,6 +33,52 @@ afterEach(async () => {
 });
 
 describe("TopicReadStateStore", () => {
+  it.each([
+    "acp:history:session:agent_message_chunk:1104",
+    "history:antigravity:session:assistant:1168",
+  ])("locates an unambiguous retained formal output replayed as %s", (messageId) => {
+    const timeline = new InMemoryAgentTimelineStore();
+    timeline.initialize(scope.mainAgentId);
+    const entry = {
+      entryId: "main-output:message:agent_message_chunk:906",
+      messageId: "agent_message_chunk:906",
+      kind: "finding" as const,
+      preview: "The merge passed verification.",
+      timestampMs: 100,
+      turnId: "acp:delivery-1",
+    };
+    const append = (id: string, prose: string) =>
+      timeline.append(scope.mainAgentId, {
+        type: "assistant_message",
+        messageId: id,
+        text: prose + "\n\n<!-- paseo-main-output:finding -->",
+      });
+    const trigger = (id: string) =>
+      timeline.append(scope.mainAgentId, {
+        type: "tool_call",
+        name: "agent_message",
+        callId: `paseo-agent-message:${id}`,
+        status: "completed",
+        error: null,
+        agentMessage: { event: "message", sender: { id: "helper" }, text: "Report" },
+      });
+    trigger("different-delivery");
+    append(entry.messageId, "A different result reused the temporary ID.");
+    append("acp:history:session:other-turn", entry.preview);
+    const rows = () => timeline.fetch(scope.mainAgentId, { limit: 0 }).rows;
+    expect(locateRetainedMainOutput(rows(), [entry], entry.entryId)).toBeUndefined();
+    trigger("delivery-1");
+    append(messageId, entry.preview);
+    expect(locateTimelineAnchor(rows(), { messageId: entry.messageId })).toBeUndefined();
+    expect(locateRetainedMainOutput(rows(), [entry], entry.entryId)).toEqual({
+      kind: "assistant_reply",
+      seq: 5,
+      messageId,
+    });
+    append("acp:history:session:duplicate", entry.preview);
+    expect(locateRetainedMainOutput(rows(), [entry], entry.entryId)).toBeUndefined();
+  });
+
   it("keeps stable marks after an epoch change and rejects stale all-read", async () => {
     const first = {
       entryId: "main-output:message:first",

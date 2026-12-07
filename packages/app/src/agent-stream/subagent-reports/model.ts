@@ -90,6 +90,7 @@ export interface SubagentReportEntry {
   entrySource?: SubagentReportEntrySource;
   /** Authoritative `summary.entries[].entryId` for formal Main Control outputs; never set on raw subagent reports. */
   readEntryId?: string;
+  savedPreview?: string;
   reportCorrelationId?: string;
   reportKind: AgentReportKind;
   sourceAgentId: string;
@@ -854,8 +855,14 @@ export function resolveMainOutputTimelineAnchor(input: {
   return (
     (epochMismatch ? undefined : matchMainOutputBySeq(candidates, summaryEpoch, output.seq)) ??
     matchMainOutputByThreadEntryId(candidates, output.threadEntryId) ??
-    matchMainOutputByMessageId(candidates, effectiveMessageId)
+    (isAnonymousAcpOutput(output.entryId)
+      ? undefined
+      : matchMainOutputByMessageId(candidates, effectiveMessageId))
   );
+}
+
+function isAnonymousAcpOutput(entryId: string): boolean {
+  return /^main-output:message:agent_message_chunk:\d+$/.test(entryId);
 }
 
 export function mergeThreadOnlyMainOutputs(input: {
@@ -1029,6 +1036,7 @@ function buildMainOutputReportEntry(input: {
     id: output.entryId,
     entrySource: "main_output",
     readEntryId: output.entryId,
+    savedPreview: output.preview,
     reportKind: output.kind,
     sourceAgentId: mainAgentId,
     sourceServerId: serverId,
@@ -1746,6 +1754,7 @@ export type MainOutputJumpPlan =
       resolvedLocalItemId: string | null;
       directAnchor: { epoch: string; anchor: { kind: "assistant_reply"; seq: number } } | null;
       locateMessageId: string | null;
+      locateReportId?: string;
       markReadOnLand: true;
     };
 
@@ -1847,6 +1856,18 @@ export function planMainOutputReportJump(input: {
     };
   }
   const messageId = report.streamMessageId?.trim() || undefined;
+  if (isAnonymousAcpOutput(report.id)) {
+    if (!supportsTimelineLocate) return { status: "update_host" };
+    return {
+      status: "run",
+      needsRemoteLocate: true,
+      resolvedLocalItemId: null,
+      directAnchor: null,
+      locateMessageId: null,
+      locateReportId: report.id,
+      markReadOnLand: true,
+    };
+  }
   if (messageId) {
     if (!supportsTimelineLocate) return { status: "update_host" };
     return {

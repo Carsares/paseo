@@ -1322,6 +1322,7 @@ type WorkbenchOperation<T = WorkbenchRequest["type"]> = T extends `${infer Opera
   : never;
 type WorkbenchFeature =
   | "scheduleWorkbench"
+  | "scheduleWorkbenchRunReadState"
   | "scheduleSessionReuse"
   | "topicWorkbenchV1"
   | "workspaceDurableItemsV1"
@@ -10030,6 +10031,16 @@ export class DaemonClient {
     return this.sendWorkbenchRequest(
       "schedule.workbench.cancel_run",
       "scheduleSessionReuse",
+      options,
+    );
+  }
+
+  async markScheduleWorkbenchRunRead(
+    options: WorkbenchRequestOptions<"schedule.workbench.mark_run_read">,
+  ): Promise<WorkbenchResponsePayload<"schedule.workbench.mark_run_read">> {
+    return this.sendWorkbenchRequest(
+      "schedule.workbench.mark_run_read",
+      "scheduleWorkbenchRunReadState",
       options,
     );
   }

@@ -12,6 +12,7 @@ import { z } from "zod";
 import { writeJsonFileAtomic } from "../atomic-file.js";
 
 const PersistedScheduleRunSchema = ScheduleRunSchema.extend({
+  unread: z.boolean().optional(),
   finalAssistantText: z.string().nullable().optional(),
   archiveOnFinish: z.boolean().optional(),
   archive: ScheduleRunArchiveSchema.optional(),

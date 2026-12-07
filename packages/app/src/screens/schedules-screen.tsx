@@ -103,8 +103,13 @@ import {
   buildScheduleProjectTargets,
 } from "@/schedules/schedule-project-targets";
 import {
+  subscribeWorkbenchRunExplicitOpen,
+  subscribeWorkbenchRunReadPatch,
+} from "@/schedules/schedule-workbench-read-state";
+import {
   extractScheduleRpcErrorMessage,
   scheduleCompositeKey,
+  scheduleRunCompositeKey,
 } from "@/schedules/schedule-workbench-queries";
 import {
   buildScheduleWorkbenchRouteHref,
@@ -840,6 +845,7 @@ function WideCenterBody({
   activeRuns,
   runsQuery,
   selectedRunId,
+  isSelectedRunExplicitlyOpened,
   canCreatePlan,
   isRunsRailCollapsed,
   pollLiveResult,
@@ -856,6 +862,7 @@ function WideCenterBody({
   activeRuns: readonly ScheduleWorkbenchRun[];
   runsQuery: UseScheduleWorkbenchRunsResult;
   selectedRunId: string | null;
+  isSelectedRunExplicitlyOpened: boolean;
   canCreatePlan: boolean;
   isRunsRailCollapsed: boolean;
   pollLiveResult: boolean;
@@ -897,6 +904,8 @@ function WideCenterBody({
         isRunsRailCollapsed={isRunsRailCollapsed}
         onToggleRunsRail={onToggleRunsRail}
         pollLiveResult={pollLiveResult}
+        isVisible={pollLiveResult}
+        isExplicitlyOpened={isSelectedRunExplicitlyOpened}
       />
     );
   }
@@ -931,6 +940,7 @@ function CompactWorkbenchLayout({
   activeRuns,
   runsQuery,
   selectedRunId,
+  isSelectedRunExplicitlyOpened,
   compactDetailTab,
   pollLiveResult,
   mutations,
@@ -958,6 +968,7 @@ function CompactWorkbenchLayout({
   activeRuns: readonly ScheduleWorkbenchRun[];
   runsQuery: UseScheduleWorkbenchRunsResult;
   selectedRunId: string | null;
+  isSelectedRunExplicitlyOpened: boolean;
   compactDetailTab: "runs" | "output";
   pollLiveResult: boolean;
   mutations: UseScheduleWorkbenchMutationsResult;
@@ -1080,6 +1091,8 @@ function CompactWorkbenchLayout({
           onCompactTabChange={onCompactTabChange}
           overviewActions={overviewActions}
           pollLiveResult={pollLiveResult}
+          isVisible={pollLiveResult}
+          isExplicitlyOpened={isSelectedRunExplicitlyOpened}
         />
       </View>
     );
@@ -1250,6 +1263,7 @@ function SchedulesWorkbenchBody({
   activeRuns,
   runsQuery,
   selectedRunId,
+  isSelectedRunExplicitlyOpened,
   compactDetailTab,
   mutations,
   planListElement,
@@ -1292,6 +1306,7 @@ function SchedulesWorkbenchBody({
   activeRuns: readonly ScheduleWorkbenchRun[];
   runsQuery: UseScheduleWorkbenchRunsResult;
   selectedRunId: string | null;
+  isSelectedRunExplicitlyOpened: boolean;
   compactDetailTab: "runs" | "output";
   mutations: UseScheduleWorkbenchMutationsResult;
   planListElement: ReactElement;
@@ -1356,6 +1371,7 @@ function SchedulesWorkbenchBody({
         activeRuns={activeRuns}
         runsQuery={runsQuery}
         selectedRunId={selectedRunId}
+        isSelectedRunExplicitlyOpened={isSelectedRunExplicitlyOpened}
         compactDetailTab={compactDetailTab}
         pollLiveResult={pollLiveResult}
         mutations={mutations}
@@ -1419,6 +1435,7 @@ function SchedulesWorkbenchBody({
             activeRuns={activeRuns}
             runsQuery={runsQuery}
             selectedRunId={selectedRunId}
+            isSelectedRunExplicitlyOpened={isSelectedRunExplicitlyOpened}
             canCreatePlan={canCreatePlan}
             isRunsRailCollapsed={isRunsRailCollapsed}
             pollLiveResult={pollLiveResult}
@@ -1502,6 +1519,23 @@ function useRetainSelectedRun(
   useEffect(() => {
     if (scope && resolvedSelection) setRetained({ scope, run: resolvedSelection });
   }, [scope, resolvedSelection]);
+  useEffect(() => {
+    if (!entry) return;
+    return subscribeWorkbenchRunReadPatch((patch) => {
+      if (patch.serverId !== entry.serverId || patch.scheduleId !== entry.plan.id) return;
+      setRetained((prev) => {
+        if (
+          !prev ||
+          prev.scope !== scope ||
+          prev.run.runId !== patch.runId ||
+          prev.run.unread !== true
+        ) {
+          return prev;
+        }
+        return { ...prev, run: { ...prev.run, unread: false } };
+      });
+    });
+  }, [entry, scope]);
   return useMemo(() => {
     const runs = listedRuns ?? [];
     if (recentSelection) {
@@ -1931,6 +1965,11 @@ function SchedulesScreenContent({
     initialPlanSelection(routeParams),
   );
   const [selectedRunId, setSelectedRunId] = useState<string | null>(routeParams.runId);
+  const [explicitlyOpenedRunKey, setExplicitlyOpenedRunKey] = useState<string | null>(() =>
+    routeParams.serverId && routeParams.scheduleId && routeParams.runId
+      ? scheduleRunCompositeKey(routeParams.serverId, routeParams.scheduleId, routeParams.runId)
+      : null,
+  );
   const [archiveRunId, setArchiveRunId] = useState<string | null>(() =>
     initialArchiveRunId(routeParams),
   );
@@ -2021,6 +2060,9 @@ function SchedulesScreenContent({
         setIsCreateMode(false);
         setSelectedPlan({ serverId, scheduleId });
         setSelectedRunId(runId);
+        setExplicitlyOpenedRunKey(
+          runId ? scheduleRunCompositeKey(serverId, scheduleId, runId) : null,
+        );
         setArchiveRunId(view === "archive" ? runId : null);
         setCompactView(view === "archive" ? "archive" : "detail");
         setCompactDetailTab(runId ? "output" : "runs");
@@ -2035,6 +2077,24 @@ function SchedulesScreenContent({
     selfRouteSyncRef,
     onApply: applyRouteParams,
   });
+
+  useEffect(() => {
+    return subscribeWorkbenchRunExplicitOpen((target) => {
+      if (
+        isCreateMode ||
+        (isCompact && compactView !== "detail") ||
+        currentPlanRef.current?.serverId !== target.serverId ||
+        currentPlanRef.current.scheduleId !== target.scheduleId ||
+        selectedRunId !== target.runId
+      ) {
+        return;
+      }
+      setExplicitlyOpenedRunKey(
+        scheduleRunCompositeKey(target.serverId, target.scheduleId, target.runId),
+      );
+      if (isCompact) setCompactDetailTab("output");
+    });
+  }, [compactView, isCompact, isCreateMode, selectedRunId]);
 
   const { resolvedPlanRows, visiblePlanRows, visibleHeartbeats } = useResolvedScheduleRows({
     plans: workbench.plans,
@@ -2204,6 +2264,7 @@ function SchedulesScreenContent({
         if (!samePlan) {
           pendingStartedRunRef.current = null;
           setSelectedRunId(nextRunId);
+          setExplicitlyOpenedRunKey(null);
         }
         syncWorkbenchRoute({
           serverId: entry.serverId,
@@ -2233,6 +2294,9 @@ function SchedulesScreenContent({
       setSelectedRunId(runId);
       const targetPlan = resolvePlanSelectionTarget(activePlanEntry, currentPlanRef.current);
       if (targetPlan) {
+        setExplicitlyOpenedRunKey(
+          scheduleRunCompositeKey(targetPlan.serverId, targetPlan.scheduleId, runId),
+        );
         syncWorkbenchRoute({
           serverId: targetPlan.serverId,
           scheduleId: targetPlan.scheduleId,
@@ -2709,6 +2773,16 @@ function SchedulesScreenContent({
           activeRuns={activeRuns}
           runsQuery={runsQuery}
           selectedRunId={selectedRunId}
+          isSelectedRunExplicitlyOpened={Boolean(
+            activePlanEntry &&
+            selectedRunId &&
+            explicitlyOpenedRunKey ===
+              scheduleRunCompositeKey(
+                activePlanEntry.serverId,
+                activePlanEntry.plan.id,
+                selectedRunId,
+              ),
+          )}
           compactDetailTab={compactDetailTab}
           mutations={mutations}
           planListElement={planListElement}
@@ -2745,6 +2819,7 @@ function SchedulesScreenContent({
       canRunActivePlan,
       compactDetailTab,
       compactView,
+      explicitlyOpenedRunKey,
       handleBackFromArchive,
       handleBackFromConfigCompact,
       handleBackFromDetailCompact,

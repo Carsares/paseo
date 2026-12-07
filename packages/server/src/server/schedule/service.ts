@@ -65,6 +65,7 @@ function publicSchedule({
         sessionGeneration: _generation,
         providerTurnId: _turn,
         timelineText: _timeline,
+        unread: _unread,
         ...run
       }) => run,
     ),
@@ -692,6 +693,22 @@ export class ScheduleService {
     };
   }
 
+  async markWorkbenchRunRead({ scheduleId, runId }: { scheduleId: string; runId: string }) {
+    const updated = await this.store.update(scheduleId, (schedule) => {
+      requireWorkbenchSchedule(schedule, scheduleId);
+      const run = schedule.runs.find((candidate) => candidate.id === runId);
+      if (!run) throw new ScheduleRunNotFoundError(runId);
+      if (run.unread !== true) return schedule;
+      return {
+        ...schedule,
+        runs: schedule.runs.map((candidate) =>
+          candidate.id === runId ? { ...candidate, unread: false } : candidate,
+        ),
+      };
+    });
+    requireWorkbenchSchedule(updated, scheduleId);
+  }
+
   async getWorkbenchRunResult(input: {
     scheduleId: string;
     runId: string;
@@ -779,6 +796,7 @@ export class ScheduleService {
         error: summarizeRunText(run.error),
         workspace,
         sessionGeneration: run.sessionGeneration,
+        unread: run.unread,
         archive:
           run.archive?.state === "failed"
             ? { state: "failed", error: summarizeRunText(run.archive.error) ?? "" }
@@ -1380,6 +1398,7 @@ export class ScheduleService {
       agentId: null,
       output: null,
       error: null,
+      ...(isWorkbenchSchedule(schedule) ? { unread: true } : {}),
       ...(schedule.target.type === "new-agent" && !usesReusableSession(schedule.target)
         ? {
             finalAssistantText: null,

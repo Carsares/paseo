@@ -294,7 +294,7 @@ import { listWorkspaceTaskSummaries, setWorkspaceTaskStatus } from "./task-ledge
 import { retiredTopicDecision } from "./topic-threads/decide.js";
 import { handleDurableItemRequest } from "./durable-items/requests.js";
 import type { DurableItemStore } from "./durable-items/store.js";
-import { readTopicReadOutputs } from "./topic-read-state/outputs.js";
+import { locateRetainedMainOutput, readTopicReadOutputs } from "./topic-read-state/outputs.js";
 import { handleTopicReadRequest, type TopicReadRequest } from "./topic-read-state/requests.js";
 import type { TopicReadScope, TopicReadStateStore } from "./topic-read-state/store.js";
 import { handleTodoRequest, type TodoRequest } from "./todos/requests.js";
@@ -5972,6 +5972,7 @@ export class Session {
       case "schedule.workbench.get_run_result.request":
       case "schedule.workbench.start_run.request":
       case "schedule.workbench.cancel_run.request":
+      case "schedule.workbench.mark_run_read.request":
       case "schedule.workbench.update_plan.request":
         return this.scheduleSession.handleScheduleWorkbenchRequest(msg);
       default:
@@ -13218,13 +13219,23 @@ export class Session {
         reply({ error: "Agent history is unavailable." });
         return;
       }
-      const { timeline } = await this.readAgentTimeline(agentId, { direction: "tail", limit: 0 });
-      const anchor = locateTimelineAnchor(timeline.rows, {
-        reportId,
-        messageId,
-        reportCorrelationId,
-        rootMessageId,
+      const { agentPayload, timeline } = await this.readAgentTimeline(agentId, {
+        direction: "tail",
+        limit: 0,
       });
+      const anchor = reportId?.startsWith("main-output:")
+        ? await this.locateRetainedMainOutput(
+            agentId,
+            agentPayload.workspaceId,
+            reportId,
+            timeline.rows,
+          )
+        : locateTimelineAnchor(timeline.rows, {
+            reportId,
+            messageId,
+            reportCorrelationId,
+            rootMessageId,
+          });
       if (!(await this.isReportReplyTargetVisible(agentId))) {
         reply({ error: "Agent history is unavailable." });
         return;
@@ -13239,6 +13250,18 @@ export class Session {
       this.sessionLogger.warn({ err: error, agentId }, "Could not locate agent timeline anchor");
       reply({ error: "Could not locate the message in agent history." });
     }
+  }
+
+  private async locateRetainedMainOutput(
+    mainAgentId: string,
+    workspaceId: string | null | undefined,
+    entryId: string,
+    rows: Parameters<typeof locateRetainedMainOutput>[0],
+  ) {
+    if (!this.topicReadState || !workspaceId) return;
+    const { summary } = await this.topicReadState.getState({ workspaceId, mainAgentId });
+    if (!summary) return;
+    return locateRetainedMainOutput(rows, summary.entries, entryId);
   }
 
   private async handleAgentTimelineAppendRequest(

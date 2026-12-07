@@ -111,6 +111,7 @@ export const ScheduleWorkbenchRunSchema = ScheduleRunSchema.omit({
   workspace: ScheduleRunWorkspaceSchema,
   archive: ScheduleRunArchiveSchema.nullable(),
   sessionGeneration: z.number().int().positive().optional(),
+  unread: z.boolean().optional(),
 });
 export type ScheduleWorkbenchRun = z.infer<typeof ScheduleWorkbenchRunSchema>;
 

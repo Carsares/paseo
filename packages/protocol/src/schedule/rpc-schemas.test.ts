@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { SessionInboundMessageSchema } from "../messages.js";
+import { ServerInfoStatusPayloadSchema, SessionInboundMessageSchema } from "../messages.js";
 import { validateWSOutboundMessage } from "../validation/ws-outbound.js";
 import { ScheduleCreateRequestSchema, ScheduleUpdateRequestSchema } from "./rpc-schemas.js";
+import { ScheduleWorkbenchRunSchema } from "./types.js";
 
 describe("schedule RPC schemas", () => {
   it("round-trips new-agent run options on create requests", () => {
@@ -94,6 +95,19 @@ describe("schedule RPC schemas", () => {
       },
     };
     expect(validateWSOutboundMessage(response)).toEqual({ success: true, data: response });
+    const unreadRun = { ...run, unread: true };
+    const unreadResponse = {
+      ...response,
+      message: {
+        ...response.message,
+        payload: { ...response.message.payload, runs: [unreadRun] },
+      },
+    };
+    expect(validateWSOutboundMessage(unreadResponse)).toEqual({
+      success: true,
+      data: unreadResponse,
+    });
+    expect(ScheduleWorkbenchRunSchema.omit({ unread: true }).parse(unreadRun)).toEqual(run);
     const badRun = { ...run, workspace: { ...run.workspace, state: "unknown" } };
     expect(
       validateWSOutboundMessage({
@@ -101,5 +115,39 @@ describe("schedule RPC schemas", () => {
         message: { ...response.message, payload: { ...response.message.payload, runs: [badRun] } },
       }).success,
     ).toBe(false);
+  });
+
+  it("correlates the mark-read request and response", () => {
+    const request = {
+      type: "schedule.workbench.mark_run_read.request",
+      requestId: "read",
+      scheduleId: "abcdef01",
+      runId: "run-1",
+    };
+    expect(SessionInboundMessageSchema.parse(request)).toEqual(request);
+    expect(SessionInboundMessageSchema.safeParse({ ...request, runId: "" }).success).toBe(false);
+
+    const response = {
+      type: "session",
+      message: {
+        type: "schedule.workbench.mark_run_read.response",
+        payload: { requestId: request.requestId },
+      },
+    };
+    expect(validateWSOutboundMessage(response)).toEqual({ success: true, data: response });
+  });
+
+  it("accepts server info with or without the schedule run read capability", () => {
+    const oldInfo = {
+      status: "server_info",
+      serverId: "test-server",
+      features: { scheduleWorkbench: true },
+    };
+    const newInfo = {
+      ...oldInfo,
+      features: { ...oldInfo.features, scheduleWorkbenchRunReadState: true },
+    };
+    expect(ServerInfoStatusPayloadSchema.parse(oldInfo).features).toEqual(oldInfo.features);
+    expect(ServerInfoStatusPayloadSchema.parse(newInfo).features).toEqual(newInfo.features);
   });
 });

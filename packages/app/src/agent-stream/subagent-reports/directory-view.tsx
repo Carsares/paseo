@@ -1,6 +1,7 @@
 import type { AgentReportKind } from "@getpaseo/protocol/agent-message";
 import {
   ArrowUpRight,
+  Check,
   CheckCheck,
   ChevronLeft,
   ChevronRight,
@@ -98,6 +99,31 @@ const ThemedChevronRight = withUnistyles(ChevronRight);
 const ThemedChevronLeft = withUnistyles(ChevronLeft);
 const ThemedArrowUpRight = withUnistyles(ArrowUpRight);
 const ThemedCheckCheck = withUnistyles(CheckCheck);
+const ThemedCheck = withUnistyles(Check);
+
+export function SubagentReportSavedSummary({
+  preview,
+  onClose,
+}: {
+  preview: string;
+  onClose: () => void;
+}) {
+  const { i18n } = useTranslation();
+  const copy = getSubagentReportsCopy(i18n.language);
+  const header = useMemo(() => ({ title: copy.savedSummaryTitle }), [copy.savedSummaryTitle]);
+  return (
+    <AdaptiveModalSheet
+      visible
+      header={header}
+      onClose={onClose}
+      testID="subagent-report-saved-summary"
+    >
+      <Text selectable style={styles.savedSummaryText}>
+        {preview}
+      </Text>
+    </AdaptiveModalSheet>
+  );
+}
 const ThemedSettings2 = withUnistyles(Settings2);
 const ThemedX = withUnistyles(X);
 
@@ -1104,6 +1130,7 @@ export interface SubagentReportDirectoryContentProps {
   onSelectReport: (report: SubagentReportEntry) => void;
   onOpenSubagent: (report: SubagentReportEntry) => void;
   onMarkAllRead?: () => void | Promise<unknown>;
+  onMarkRead?: (entryId: string) => Promise<boolean>;
   trailingAction?: ReactElement;
   scopeKey?: string;
   surface?: SubagentReportDirectorySurface;
@@ -1226,6 +1253,7 @@ export const SubagentReportDirectoryContent = memo(function SubagentReportDirect
   onSelectReport,
   onOpenSubagent,
   onMarkAllRead,
+  onMarkRead,
   trailingAction,
   scopeKey,
   surface,
@@ -1407,6 +1435,7 @@ export const SubagentReportDirectoryContent = memo(function SubagentReportDirect
                     alwaysShowOpenAction={alwaysShowOpenAction}
                     onSelectReport={onSelectReport}
                     onOpenSubagent={onOpenSubagent}
+                    onMarkRead={onMarkRead}
                   />
                 );
                 if (!isWeb && index === 0) {
@@ -1515,6 +1544,7 @@ const SubagentReportRow = memo(function SubagentReportRow({
   alwaysShowOpenAction,
   onSelectReport,
   onOpenSubagent,
+  onMarkRead,
 }: {
   report: SubagentReportEntry;
   copy: SubagentReportsCopy;
@@ -1524,6 +1554,7 @@ const SubagentReportRow = memo(function SubagentReportRow({
   alwaysShowOpenAction: boolean;
   onSelectReport: (report: SubagentReportEntry) => void;
   onOpenSubagent: (report: SubagentReportEntry) => void;
+  onMarkRead?: (entryId: string) => Promise<boolean>;
 }) {
   const [hovered, setHovered] = useState(false);
   const [actionFocused, setActionFocused] = useState(false);
@@ -1545,6 +1576,10 @@ const SubagentReportRow = memo(function SubagentReportRow({
   const metaText = formatRowMetaText(report, sortBy, copy);
   const isProposal = report.reportKind === "proposal";
   const isUnread = report.isUnread === true;
+  const readEntryId = report.readEntryId;
+  const handleMarkRead = useMemo(() => {
+    if (isUnread && readEntryId && onMarkRead) return () => onMarkRead(readEntryId);
+  }, [isUnread, onMarkRead, readEntryId]);
   const accessibilityState = useMemo(() => ({ selected: isActive }), [isActive]);
   const accentDataSet = resolveRowAccentDataSet(report.hasWarning, isActive);
 
@@ -1608,6 +1643,18 @@ const SubagentReportRow = memo(function SubagentReportRow({
         </View>
       </PressHighlight>
 
+      {handleMarkRead ? (
+        <View style={styles.rowOpenSlot}>
+          <ToolbarButton
+            compact={isCompact}
+            label={copy.markReadLabel}
+            onPress={handleMarkRead}
+            testID={`subagent-report-mark-read-${report.id}`}
+          >
+            <ThemedCheck size={openGlyphSize} uniProps={mutedIconColorMapping} />
+          </ToolbarButton>
+        </View>
+      ) : null}
       {canOpenSubagent ? (
         <View
           style={[
@@ -2140,6 +2187,10 @@ const styles = StyleSheet.create((theme) => ({
     flexShrink: 0,
     alignItems: "center",
     justifyContent: "center",
+  },
+  savedSummaryText: {
+    color: theme.colors.foreground,
+    fontSize: theme.fontSize.content,
   },
   rowOpenVisible: {
     opacity: 1,

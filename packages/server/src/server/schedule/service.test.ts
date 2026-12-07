@@ -354,7 +354,7 @@ describe("ScheduleService", () => {
     await rm(tempDir, { recursive: true, force: true });
   });
 
-  test("serves the five workbench operations through the isolated WebSocket daemon", async () => {
+  test("serves workbench operations through the isolated WebSocket daemon", async () => {
     const markdown = "# Report\n\n" + "汉💡\n".repeat(1500);
     const host = await createTestPaseoDaemon({
       paseoHomeRoot: join(tempDir, "daemon"),
@@ -398,6 +398,7 @@ describe("ScheduleService", () => {
         .toMatchObject({
           runId,
           status: "succeeded",
+          unread: true,
           workspace: {
             state: "active",
             agentId: expect.any(String),
@@ -420,9 +421,19 @@ describe("ScheduleService", () => {
       await expect(
         client.scheduleWorkbenchGetRunResult({ scheduleId, runId: "unknown-run" }),
       ).rejects.toMatchObject({ code: "not_found" });
+      expect((await runs()).runs[0].unread).toBe(true);
+      await expect(
+        client.markScheduleWorkbenchRunRead({ scheduleId, runId, requestId: "mark-read" }),
+      ).resolves.toEqual({ requestId: "mark-read" });
+      expect((await runs()).runs[0].unread).toBe(false);
+      expect((await client.scheduleWorkbenchListPlans()).plans[0].recentRuns[0].unread).toBe(false);
+      await expect(
+        client.markScheduleWorkbenchRunRead({ scheduleId, runId: "unknown-run" }),
+      ).rejects.toMatchObject({ code: "not_found" });
       const oldResponse = await client.scheduleInspect({ id: scheduleId });
       expect(oldResponse.schedule?.runs[0]).toMatchObject({ id: runId, status: "succeeded" });
       expect(oldResponse.schedule?.runs[0]).not.toHaveProperty("finalAssistantText");
+      expect(oldResponse.schedule?.runs[0]).not.toHaveProperty("unread");
     } finally {
       try {
         await client.close();
@@ -529,6 +540,15 @@ describe("ScheduleService", () => {
       await expect(service.startWorkbenchRun(scheduleId)).rejects.toThrow("already running");
       await service.tick();
       await service.pause(scheduleId);
+      expect((await service.listWorkbenchRuns({ scheduleId })).runs[0]).toMatchObject({
+        runId,
+        status: "running",
+        unread: true,
+      });
+      await Promise.all([
+        service.markWorkbenchRunRead({ scheduleId, runId }),
+        service.markWorkbenchRunRead({ scheduleId, runId }),
+      ]);
       finishProvider.resolve();
       await archiveStarted.promise;
 
@@ -540,6 +560,7 @@ describe("ScheduleService", () => {
           {
             runId,
             status: "succeeded",
+            unread: false,
             archive: { state: "pending" },
             workspace: { state: "active" },
           },
@@ -571,6 +592,7 @@ describe("ScheduleService", () => {
         const [plan] = await service.listWorkbenchPlans();
         expect(plan.recentRuns[0]).toMatchObject({
           status: "succeeded",
+          unread: false,
           archive: { state: "failed", error: "archive unavailable" },
         });
       });
@@ -704,6 +726,10 @@ describe("ScheduleService", () => {
     }));
     const store = new ScheduleStore(join(tempDir, "schedules"), createTestLogger());
     await store.update(scheduleId, (schedule) => ({ ...schedule, runs }));
+    await service.markWorkbenchRunRead({ scheduleId, runId: "d" });
+    expect((await store.get(scheduleId))?.runs.find((run) => run.id === "d")).not.toHaveProperty(
+      "unread",
+    );
     const first = await service.listWorkbenchRuns({ scheduleId, limit: 2 });
     expect(first).toMatchObject({
       nextCursor: { startedAt: iso, runId: "c" },

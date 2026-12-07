@@ -33,6 +33,7 @@ import { isWeb } from "@/constants/platform";
 import { useToast } from "@/contexts/toast-context";
 import { useHostRuntimeClient } from "@/runtime/host-runtime";
 import {
+  useAutoMarkScheduleRunRead,
   useScheduleWorkbenchRunResult,
   type ScheduleWorkbenchHostCapability,
   type ScheduleWorkbenchPlanEntry,
@@ -46,6 +47,10 @@ import {
   extractScheduleRpcErrorMessage,
 } from "@/schedules/schedule-workbench-queries";
 import {
+  isScheduleWorkbenchRunUnread,
+  useScheduleWorkbenchRunReadStateSupport,
+} from "@/schedules/schedule-workbench-read-state";
+import {
   formatByteCount,
   formatRunDuration,
   formatShortTimestamp,
@@ -54,6 +59,8 @@ import { navigateToWorkspace } from "@/stores/navigation-active-workspace-store"
 import type { Theme } from "@/styles/theme";
 import { copyToClipboard } from "@/utils/copy-to-clipboard";
 import { formatCadence, formatNextRun } from "@/utils/schedule-format";
+import { getStatusDotColor } from "@/utils/status-dot-color";
+import { STATUS_INDICATOR_FILLED_DOT_SIZE } from "@/utils/status-indicator-geometry";
 
 const ThemedPanelLeft = withUnistyles(PanelLeft);
 const ThemedPanelLeftClose = withUnistyles(PanelLeftClose);
@@ -84,6 +91,8 @@ export interface ScheduleRunReaderProps {
   isRunsRailCollapsed?: boolean;
   onToggleRunsRail?: () => void;
   pollLiveResult?: boolean;
+  isVisible?: boolean;
+  isExplicitlyOpened?: boolean;
 }
 
 function runStatusVariant(status: ScheduleWorkbenchRun["status"]): "success" | "warning" | "error" {
@@ -119,12 +128,14 @@ function RunListItem({
   serverId,
   scheduleId,
   run,
+  isUnread,
   selected,
   onSelect,
 }: {
   serverId: string;
   scheduleId: string;
   run: ScheduleWorkbenchRun;
+  isUnread: boolean;
   selected: boolean;
   onSelect: (runId: string) => void;
 }): ReactElement {
@@ -138,6 +149,7 @@ function RunListItem({
   const compositeKey = scheduleRunCompositeKey(serverId, scheduleId, run.runId);
   const statusLabel = t(`scheduleWorkbench.status.${run.status}`);
   const workspaceLabel = t(`scheduleWorkbench.workspaceState.${run.workspace.state}`);
+  const unreadLabel = t("scheduleWorkbench.sidebar.unread", { defaultValue: "Unread" });
 
   return (
     <View
@@ -160,9 +172,21 @@ function RunListItem({
       >
         <View style={styles.runRowTop}>
           <StatusBadge label={statusLabel} variant={runStatusVariant(run.status)} />
-          <Text style={styles.runTime} numberOfLines={1}>
-            {formatShortTimestamp(run.startedAt)}
-          </Text>
+          <View style={styles.runRowTopTrailing}>
+            {isUnread ? (
+              <View
+                style={styles.unreadIndicator}
+                role="status"
+                accessibilityLabel={unreadLabel}
+                testID={`schedule-run-unread-${compositeKey}`}
+              >
+                <View style={styles.unreadDot} />
+              </View>
+            ) : null}
+            <Text style={styles.runTime} numberOfLines={1}>
+              {formatShortTimestamp(run.startedAt)}
+            </Text>
+          </View>
         </View>
         <View style={styles.runRowMeta}>
           <Text style={styles.runMetaText} numberOfLines={1}>
@@ -435,6 +459,7 @@ function RunResultBody({
 function RunsListBody({
   entry,
   runs,
+  supportsRunReadState,
   runsLoading,
   selectedRunId,
   hasMoreRuns,
@@ -444,6 +469,7 @@ function RunsListBody({
 }: {
   entry: ScheduleWorkbenchPlanEntry;
   runs: readonly ScheduleWorkbenchRun[];
+  supportsRunReadState: boolean;
   runsLoading: boolean;
   selectedRunId: string | null;
   hasMoreRuns: boolean;
@@ -479,6 +505,7 @@ function RunsListBody({
           serverId={entry.serverId}
           scheduleId={entry.plan.id}
           run={run}
+          isUnread={isScheduleWorkbenchRunUnread(run, supportsRunReadState)}
           selected={selectedRunId === run.runId}
           onSelect={onSelectRun}
         />
@@ -715,6 +742,7 @@ function ReuseSessionRunResultSections({
 function ScheduleRunsRailColumn({
   entry,
   runs,
+  supportsRunReadState,
   runsLoading,
   runsErrorMessage,
   hasMoreRuns,
@@ -730,6 +758,7 @@ function ScheduleRunsRailColumn({
 }: {
   entry: ScheduleWorkbenchPlanEntry;
   runs: readonly ScheduleWorkbenchRun[];
+  supportsRunReadState: boolean;
   runsLoading: boolean;
   runsErrorMessage: string | null;
   hasMoreRuns: boolean;
@@ -787,6 +816,7 @@ function ScheduleRunsRailColumn({
           <RunsListBody
             entry={entry}
             runs={runs}
+            supportsRunReadState={supportsRunReadState}
             runsLoading={runsLoading}
             selectedRunId={selectedRunId}
             hasMoreRuns={hasMoreRuns}
@@ -1092,6 +1122,10 @@ function useRunsRailCollapseController(input: {
   return { isCollapsed, runsScrollRef, handleToggle, handleScroll };
 }
 
+function isRunResultLoaded(matches: boolean, result: UseScheduleWorkbenchRunResultState): boolean {
+  return matches && !result.isLoading && result.errorMessage === null && result.state !== null;
+}
+
 function useBoundRunResults(input: {
   serverId: string;
   scheduleId: string;
@@ -1165,6 +1199,13 @@ function useBoundRunResults(input: {
   const showOfflineBanner =
     hostCapability === "offline" && Boolean(selectedRun) && (isRunRunning || hasVisibleOutput);
 
+  const isDetailLoaded = Boolean(
+    selectedRun &&
+    (isReuseSessionRun && isRunRunning
+      ? isRunResultLoaded(timelineMatchesSelectedRun, boundTimelineResult)
+      : isRunResultLoaded(defaultMatchesSelectedRun, boundDefaultResult)),
+  );
+
   return {
     isReuseSessionRun,
     isRunRunning,
@@ -1174,6 +1215,7 @@ function useBoundRunResults(input: {
     hasCopyableText,
     copyText,
     showOfflineBanner,
+    isDetailLoaded,
     handleLoadMoreDefault,
     handleReloadDefault,
     handleLoadMoreTimeline,
@@ -1201,11 +1243,16 @@ export function ScheduleRunReader({
   isRunsRailCollapsed: controlledRunsRailCollapsed,
   onToggleRunsRail: controlledOnToggleRunsRail,
   pollLiveResult = true,
+  isVisible = true,
+  isExplicitlyOpened,
 }: ScheduleRunReaderProps): ReactElement {
   const { t } = useTranslation();
   const isCompact = useIsCompactFormFactor();
+  const supportsRunReadState = useScheduleWorkbenchRunReadStateSupport(entry.serverId);
   const [measuredWidth, setMeasuredWidth] = useState<number | null>(null);
   const [internalTab, setInternalTab] = useState<"runs" | "output">("runs");
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [localExplicitRunKey, setLocalExplicitRunKey] = useState<string | null>(null);
 
   const activeTab = compactTab ?? internalTab;
   const setActiveTab = onCompactTabChange ?? setInternalTab;
@@ -1237,6 +1284,7 @@ export function ScheduleRunReader({
     hasCopyableText,
     copyText,
     showOfflineBanner,
+    isDetailLoaded,
     handleLoadMoreDefault,
     handleReloadDefault,
     handleLoadMoreTimeline,
@@ -1256,15 +1304,41 @@ export function ScheduleRunReader({
 
   const useSideBySide =
     !isCompact && (measuredWidth === null || measuredWidth >= SIDE_BY_SIDE_MIN_WIDTH);
+  const isReaderVisible = isVisible && (useSideBySide || activeTab === "output");
+  const isRunExplicitlyOpened =
+    isExplicitlyOpened ?? (selectedRunKey !== null && localExplicitRunKey === selectedRunKey);
+
+  const handleReloadDefaultWithReadRetry = useCallback(() => {
+    setReloadNonce((prev) => prev + 1);
+    handleReloadDefault();
+  }, [handleReloadDefault]);
+
+  const handleReloadTimelineWithReadRetry = useCallback(() => {
+    setReloadNonce((prev) => prev + 1);
+    handleReloadTimeline();
+  }, [handleReloadTimeline]);
+
+  useAutoMarkScheduleRunRead({
+    serverId: entry.serverId,
+    scheduleId: entry.plan.id,
+    run: selectedRun,
+    hostCapability,
+    supportsReadState: supportsRunReadState,
+    isExplicitlyOpened: isRunExplicitlyOpened,
+    isReaderVisible,
+    isDetailLoaded,
+    attemptVersion: reloadNonce,
+  });
 
   const handleSelectRunRow = useCallback(
     (runId: string) => {
+      setLocalExplicitRunKey(scheduleRunCompositeKey(entry.serverId, entry.plan.id, runId));
       onSelectRun(runId);
       if (!useSideBySide) {
         setActiveTab("output");
       }
     },
-    [onSelectRun, setActiveTab, useSideBySide],
+    [entry.plan.id, entry.serverId, onSelectRun, setActiveTab, useSideBySide],
   );
 
   const handleBackToRuns = useCallback(() => {
@@ -1296,6 +1370,7 @@ export function ScheduleRunReader({
     <ScheduleRunsRailColumn
       entry={entry}
       runs={runs}
+      supportsRunReadState={supportsRunReadState}
       runsLoading={runsLoading}
       runsErrorMessage={runsErrorMessage}
       hasMoreRuns={hasMoreRuns}
@@ -1377,9 +1452,9 @@ export function ScheduleRunReader({
       onOpenWorkspace={handleOpenWorkspace}
       onOpenArchive={handleOpenArchivePress}
       onLoadMoreDefault={handleLoadMoreDefault}
-      onReloadDefault={handleReloadDefault}
+      onReloadDefault={handleReloadDefaultWithReadRetry}
       onLoadMoreTimeline={handleLoadMoreTimeline}
-      onReloadTimeline={handleReloadTimeline}
+      onReloadTimeline={handleReloadTimelineWithReadRetry}
     />
   );
 
@@ -1565,6 +1640,24 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     justifyContent: "space-between",
     gap: theme.spacing[2],
+  },
+  runRowTopTrailing: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[1.5],
+    flexShrink: 0,
+  },
+  unreadIndicator: {
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  unreadDot: {
+    width: STATUS_INDICATOR_FILLED_DOT_SIZE,
+    height: STATUS_INDICATOR_FILLED_DOT_SIZE,
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: getStatusDotColor({ theme, bucket: "attention" }) ?? undefined,
+    flexShrink: 0,
   },
   runTime: {
     color: theme.colors.foregroundMuted,

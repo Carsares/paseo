@@ -3,13 +3,14 @@ import type {
   ScheduleWorkbenchRun,
 } from "@getpaseo/protocol/schedule/types";
 import { router, useGlobalSearchParams, usePathname } from "expo-router";
-import { CalendarClock, ChevronDown, ChevronRight } from "lucide-react-native";
+import { CalendarClock, Check, ChevronDown, ChevronRight } from "lucide-react-native";
 import { memo, useCallback, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Text, View, type PressableStateCallbackType } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useRetainedPanelActive } from "@/components/retained-panel";
 import { SidebarHeaderRow } from "@/components/sidebar/sidebar-header-row";
+import { bySizing, iconSizeFor } from "@/components/ui/control-geometry";
 import { DensityIcon } from "@/components/ui/density-icon";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { useAppVisible } from "@/hooks/use-app-visible";
@@ -19,14 +20,20 @@ import {
 } from "@/hooks/use-schedule-workbench";
 import { useHosts } from "@/runtime/host-runtime";
 import {
+  emitWorkbenchRunExplicitOpen,
+  isScheduleWorkbenchRunUnread,
+  useScheduleWorkbenchRunReadStateSupportMap,
+} from "@/schedules/schedule-workbench-read-state";
+import {
   buildScheduleWorkbenchRouteHref,
   parseScheduleWorkbenchRouteParams,
   type ScheduleWorkbenchRouteParams,
 } from "@/schedules/schedule-workbench-route";
 import { builtinSidebarNavLabelKey } from "@/sidebar-nav/model";
-import { density } from "@/styles/density";
+import { density, densityIconBox } from "@/styles/density";
 import { buildSchedulesRoute } from "@/utils/host-routes";
 import { resolveScheduleTitle } from "@/utils/schedule-format";
+import { getStatusDotColor } from "@/utils/status-dot-color";
 import { STATUS_INDICATOR_FILLED_DOT_SIZE } from "@/utils/status-indicator-geometry";
 
 const MAX_RECENT_TERMINAL_RUNS = 3;
@@ -132,7 +139,7 @@ export function formatSidebarRunTimestamp(iso: string, fallback: string): string
   return `${month}-${day} ${hours}:${minutes}`;
 }
 
-type PlanStatusTone = "running" | "danger" | "success" | "muted";
+type PlanStatusTone = "running" | "danger" | "succeeded" | "muted";
 
 function resolvePlanStatusTone(plan: ScheduleWorkbenchPlan): PlanStatusTone {
   if (plan.recentRuns.some((run) => run.status === "running")) {
@@ -145,7 +152,10 @@ function resolvePlanStatusTone(plan: ScheduleWorkbenchPlan): PlanStatusTone {
   if (latestRun?.status === "failed") {
     return "danger";
   }
-  return "success";
+  if (latestRun?.status === "succeeded") {
+    return "succeeded";
+  }
+  return "muted";
 }
 
 function resolveRunStatusTone(run: ScheduleWorkbenchRun): Exclude<PlanStatusTone, "muted"> {
@@ -155,20 +165,39 @@ function resolveRunStatusTone(run: ScheduleWorkbenchRun): Exclude<PlanStatusTone
   if (run.status === "failed") {
     return "danger";
   }
-  return "success";
+  return "succeeded";
 }
 
-function getStatusDotStyle(tone: PlanStatusTone) {
+function getStatusDotStyle(tone: Exclude<PlanStatusTone, "succeeded">) {
   switch (tone) {
     case "running":
       return styles.dotRunning;
     case "danger":
       return styles.dotDanger;
-    case "success":
-      return styles.dotSuccess;
     case "muted":
       return styles.dotMuted;
   }
+}
+
+function SidebarScheduleStatusIndicator({
+  tone,
+  testID,
+}: {
+  tone: PlanStatusTone;
+  testID?: string;
+}) {
+  if (tone === "succeeded") {
+    return (
+      <View style={styles.statusSlot} testID={testID}>
+        <DensityIcon icon={Check} size="xs" color="statusSuccess" />
+      </View>
+    );
+  }
+  return (
+    <View style={styles.statusSlot} testID={testID}>
+      <View style={[styles.statusDot, getStatusDotStyle(tone)]} />
+    </View>
+  );
 }
 
 export const SidebarScheduleTree = memo(function SidebarScheduleTree({
@@ -196,6 +225,16 @@ export const SidebarScheduleTree = memo(function SidebarScheduleTree({
   });
 
   const plans = useMemo(() => selectSidebarSchedulePlans(rawPlans), [rawPlans]);
+
+  const planServerIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const entry of plans) {
+      ids.add(entry.serverId);
+    }
+    return [...ids];
+  }, [plans]);
+
+  const runReadStateSupportByServerId = useScheduleWorkbenchRunReadStateSupportMap(planServerIds);
 
   const showHostName = useMemo(() => {
     if (hosts.length > 1) {
@@ -287,6 +326,7 @@ export const SidebarScheduleTree = memo(function SidebarScheduleTree({
                 entry={entry}
                 expanded={expandedPlanKeys.has(planKey)}
                 showHostName={showHostName}
+                supportsRunReadState={runReadStateSupportByServerId.get(entry.serverId) === true}
                 isSchedulesActive={isSchedulesActive}
                 activeScheduleRoute={activeScheduleRoute}
                 onTogglePlan={handleTogglePlan}
@@ -405,6 +445,7 @@ interface SidebarSchedulePlanItemProps {
   entry: ScheduleWorkbenchPlanEntry;
   expanded: boolean;
   showHostName: boolean;
+  supportsRunReadState: boolean;
   isSchedulesActive: boolean;
   activeScheduleRoute: ScheduleWorkbenchRouteParams | null;
   onTogglePlan: (planKey: string) => void;
@@ -416,6 +457,7 @@ const SidebarSchedulePlanItem = memo(function SidebarSchedulePlanItem({
   entry,
   expanded,
   showHostName,
+  supportsRunReadState,
   isSchedulesActive,
   activeScheduleRoute,
   onTogglePlan,
@@ -493,7 +535,10 @@ const SidebarSchedulePlanItem = memo(function SidebarSchedulePlanItem({
           style={styles.planMainButton}
         >
           <View style={styles.planTitleRow}>
-            <View style={[styles.statusDot, getStatusDotStyle(statusTone)]} />
+            <SidebarScheduleStatusIndicator
+              tone={statusTone}
+              testID={`sidebar-schedule-plan-status-${statusTone}-${planKey}`}
+            />
             <Text
               style={[
                 styles.planName,
@@ -530,6 +575,7 @@ const SidebarSchedulePlanItem = memo(function SidebarSchedulePlanItem({
                 serverId={serverId}
                 scheduleId={plan.id}
                 run={run}
+                supportsRunReadState={supportsRunReadState}
                 isSelected={isSelected}
                 isSchedulesActive={isSchedulesActive}
                 onBeforeNavigate={onBeforeNavigate}
@@ -548,6 +594,7 @@ interface SidebarScheduleRunRowProps {
   serverId: string;
   scheduleId: string;
   run: ScheduleWorkbenchRun;
+  supportsRunReadState: boolean;
   isSelected: boolean;
   isSchedulesActive: boolean;
   onBeforeNavigate?: () => void;
@@ -558,6 +605,7 @@ const SidebarScheduleRunRow = memo(function SidebarScheduleRunRow({
   serverId,
   scheduleId,
   run,
+  supportsRunReadState,
   isSelected,
   isSchedulesActive,
   onBeforeNavigate,
@@ -565,6 +613,8 @@ const SidebarScheduleRunRow = memo(function SidebarScheduleRunRow({
   const { t } = useTranslation();
   const timestamp = formatSidebarRunTimestamp(run.startedAt, run.runId);
   const tone = resolveRunStatusTone(run);
+  const isUnread = isScheduleWorkbenchRunUnread(run, supportsRunReadState);
+  const unreadLabel = t("scheduleWorkbench.sidebar.unread", { defaultValue: "Unread" });
 
   let stateTag: string | null = null;
   if (run.status === "running") {
@@ -578,6 +628,11 @@ const SidebarScheduleRunRow = memo(function SidebarScheduleRunRow({
     if (!target) {
       return;
     }
+    emitWorkbenchRunExplicitOpen({
+      serverId: target.serverId,
+      scheduleId: target.scheduleId,
+      runId: target.runId,
+    });
     onBeforeNavigate?.();
     const href = buildScheduleWorkbenchRouteHref({
       serverId: target.serverId,
@@ -600,7 +655,9 @@ const SidebarScheduleRunRow = memo(function SidebarScheduleRunRow({
     [isSelected],
   );
 
-  const accessibilityLabel = stateTag ? `${timestamp} · ${stateTag}` : timestamp;
+  const accessibilityLabel = [timestamp, stateTag, isUnread ? unreadLabel : null]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
     <PressHighlight
@@ -614,7 +671,10 @@ const SidebarScheduleRunRow = memo(function SidebarScheduleRunRow({
       style={rowStyle}
       highlightStyle={styles.rowPressed}
     >
-      <View style={[styles.statusDot, getStatusDotStyle(tone)]} />
+      <SidebarScheduleStatusIndicator
+        tone={tone}
+        testID={`sidebar-schedule-status-${run.status}-${runKey}`}
+      />
       <Text
         style={[styles.childLabel, isSelected && styles.labelHighlighted]}
         numberOfLines={1}
@@ -629,6 +689,16 @@ const SidebarScheduleRunRow = memo(function SidebarScheduleRunRow({
         >
           {stateTag}
         </Text>
+      ) : null}
+      {isUnread ? (
+        <View
+          style={styles.unreadIndicator}
+          role="status"
+          accessibilityLabel={unreadLabel}
+          testID={`sidebar-schedule-unread-run-${runKey}`}
+        >
+          <View style={styles.unreadDot} />
+        </View>
       ) : null}
     </PressHighlight>
   );
@@ -782,7 +852,10 @@ const styles = StyleSheet.create((theme) => ({
     color: theme.colors.foregroundMuted,
   },
   planHostLabel: {
-    marginLeft: STATUS_INDICATOR_FILLED_DOT_SIZE + theme.spacing[1.5],
+    marginLeft: bySizing({
+      touch: iconSizeFor("xs").touch + theme.spacing[1.5],
+      pointer: iconSizeFor("xs").pointer + theme.spacing[1.5],
+    }),
     fontSize: theme.fontSize.sm,
     fontWeight: theme.fontWeight.normal,
     color: theme.colors.foregroundExtraMuted,
@@ -832,6 +905,13 @@ const styles = StyleSheet.create((theme) => ({
     color: theme.colors.foregroundExtraMuted,
     flexShrink: 0,
   },
+  statusSlot: {
+    width: densityIconBox("xs"),
+    height: densityIconBox("xs"),
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
   statusDot: {
     width: STATUS_INDICATOR_FILLED_DOT_SIZE,
     height: STATUS_INDICATOR_FILLED_DOT_SIZE,
@@ -841,13 +921,22 @@ const styles = StyleSheet.create((theme) => ({
   dotRunning: {
     backgroundColor: theme.colors.statusDotRunning,
   },
-  dotSuccess: {
-    backgroundColor: theme.colors.statusDotSuccess,
-  },
   dotDanger: {
     backgroundColor: theme.colors.statusDotDanger,
   },
   dotMuted: {
     backgroundColor: theme.colors.foregroundExtraMuted,
+  },
+  unreadIndicator: {
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  unreadDot: {
+    width: STATUS_INDICATOR_FILLED_DOT_SIZE,
+    height: STATUS_INDICATOR_FILLED_DOT_SIZE,
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: getStatusDotColor({ theme, bucket: "attention" }) ?? undefined,
+    flexShrink: 0,
   },
 }));

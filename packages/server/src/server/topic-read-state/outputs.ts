@@ -1,5 +1,6 @@
 import { isMainControlAgentLabels } from "@getpaseo/protocol/agent-labels";
 import type { TopicThreadEntry, WorkspaceTopicReadOutput } from "@getpaseo/protocol/messages";
+import { continuesTimelineTurn, isTimelineTurnTrigger } from "@getpaseo/protocol/timeline-turn";
 import type { ProjectedTimelineRow } from "../agent/timeline-projection.js";
 import type { AgentTimelineFetchResult } from "../agent/agent-timeline-store-types.js";
 import type { AgentManager } from "../agent/agent-manager.js";
@@ -24,6 +25,61 @@ function formalOutput(text: string) {
 
 function preview(text: string): string {
   return text.trim().slice(0, 320);
+}
+
+export function locateRetainedMainOutput(
+  rows: readonly ProjectedTimelineRow[],
+  entries: readonly WorkspaceTopicReadOutput[],
+  entryId: string,
+) {
+  const entry = entries.find((candidate) => candidate.entryId === entryId);
+  if (!entry?.turnId) return;
+
+  const matches = retainedTurnRows(rows, entry.turnId).filter(({ item }) => {
+    if (item.type !== "assistant_message") return false;
+    const output = formalOutput(item.text);
+    return output?.kind === entry.kind && preview(output.prose) === entry.preview;
+  });
+  if (matches.length !== 1) return;
+  const [row] = matches;
+  if (row.item.type !== "assistant_message") return;
+  const { messageId } = row.item;
+  if (entry.topicKey && row.topicKey && entry.topicKey !== row.topicKey) return;
+  // Native replay and transcript replay can restore a formal output without a turn-completed event.
+  const isReplayed =
+    messageId?.startsWith("acp:history:") || messageId?.startsWith("history:antigravity:");
+  const isOriginal =
+    row.completedReply &&
+    entry.turnId &&
+    row.turnId === entry.turnId &&
+    messageId === entry.messageId;
+  if (!isReplayed && !isOriginal) return;
+  return { kind: "assistant_reply" as const, seq: row.seqEnd, ...(messageId ? { messageId } : {}) };
+}
+
+function retainedTurnRows(rows: readonly ProjectedTimelineRow[], turnId: string) {
+  if (!turnId.startsWith("acp:")) return rows.filter((row) => row.turnId === turnId);
+  // ACP uses the submitted client message ID as the turn ID. Its replay still
+  // contains the submitted envelope even when the reply's temporary ID changes.
+  const clientMessageId = turnId.slice("acp:".length);
+  const triggerIndexes = rows.flatMap(({ item }, index) => {
+    if (item.type === "user_message" && item.clientMessageId === clientMessageId) return [index];
+    if (
+      item.type === "tool_call" &&
+      item.name === "agent_message" &&
+      item.callId === `paseo-agent-message:${clientMessageId}`
+    )
+      return [index];
+    return [];
+  });
+  if (triggerIndexes.length !== 1) return rows.filter((row) => row.turnId === turnId);
+  const start = triggerIndexes[0] + 1;
+  let end = start;
+  for (; end < rows.length; end++) {
+    const row = rows[end];
+    if (!continuesTimelineTurn(turnId, row.turnId, isTimelineTurnTrigger(row.item))) break;
+  }
+  return rows.slice(start, end);
 }
 
 export async function readTopicReadOutputs(

@@ -217,6 +217,7 @@ import {
   type SubagentReportJumpLanding,
   type SubagentReportsController,
 } from "./subagent-reports";
+import { SubagentReportSavedSummary } from "./subagent-reports/directory-view";
 import {
   extractSubagentReportCorrelationId,
   mergeThreadOnlyMainOutputs,
@@ -1130,8 +1131,6 @@ export function resolveHiddenReportTimelineTarget(input: {
   return fallbackPrompt ? { kind: "user_prompt", item: fallbackPrompt } : null;
 }
 
-export type SubagentReportJumpOutcome = "success" | "no_target" | "failed" | "cancelled";
-
 interface SubagentReportJumpCoords {
   readonly serverId: string;
   readonly workspaceId: string;
@@ -1436,7 +1435,7 @@ interface PendingSubagentReportJump {
   readonly epochState: SubagentReportJumpEpochState;
   readonly report: SubagentReportEntry;
   readonly onLanded: (landing?: SubagentReportJumpLanding) => void;
-  readonly onFinished?: (outcome: SubagentReportJumpOutcome) => void;
+  readonly onUnavailable: () => boolean;
   readonly locatePlan: SubagentReportLocatePlan | null;
   readonly directAnchor: ResolvedTimelineLocateAnchor | null;
   readonly resolvedAnchor: ResolvedTimelineLocateAnchor | null;
@@ -1479,12 +1478,16 @@ function planMainOutputTimelineJumpDecision(input: {
     isFetchingThreadEntries: input.isFetchingThreadEntries,
   });
   if (decision.status !== "run") return decision;
+  const reportIdentity = decision.locateReportId
+    ? { reportId: decision.locateReportId }
+    : { messageId: decision.locateMessageId ?? undefined };
   return {
     status: "run",
     needsRemoteLocate: decision.needsRemoteLocate,
-    locatePlan: decision.locateMessageId
-      ? { reportIdentity: { messageId: decision.locateMessageId }, questionRootMessageId: null }
-      : null,
+    locatePlan:
+      decision.locateReportId || decision.locateMessageId
+        ? { reportIdentity, questionRootMessageId: null }
+        : null,
     directAnchor: decision.directAnchor,
     resolvedLocalItemId: decision.resolvedLocalItemId,
     landAsMainTarget: true,
@@ -1724,7 +1727,7 @@ function useSubagentReportTimelineJump(input: {
   const finishJump = useStableEvent(
     (
       jump: PendingSubagentReportJump,
-      outcome: SubagentReportJumpOutcome,
+      outcome: "success" | "no_target" | "failed" | "cancelled",
       onBeforeFinish?: () => void,
     ) => {
       if (jump.epochState.settled) return;
@@ -1740,8 +1743,8 @@ function useSubagentReportTimelineJump(input: {
         counterRef.current += 1;
       }
       setPendingJump((current) => (current?.requestId === jump.requestId ? null : current));
-      onBeforeFinish?.();
-      jump.onFinished?.(outcome);
+      if (outcome === "cancelled") return;
+      if (outcome === "success" || !jump.onUnavailable()) onBeforeFinish?.();
     },
   );
 
@@ -1758,7 +1761,6 @@ function useSubagentReportTimelineJump(input: {
     if (cancelled && !cancelled.epochState.settled) {
       cancelled.epochState.settled = true;
       cancelled.epochState.pendingOwnedEpoch = null;
-      cancelled.onFinished?.("cancelled");
     }
   });
 
@@ -1766,7 +1768,7 @@ function useSubagentReportTimelineJump(input: {
     (
       report: SubagentReportEntry,
       onLanded: (landing?: SubagentReportJumpLanding) => void,
-      onFinished?: (outcome: SubagentReportJumpOutcome) => void,
+      onUnavailable: () => boolean,
     ): boolean | "pending" => {
       const superseded = pendingJumpRef.current;
       pendingJumpRef.current = null;
@@ -1780,7 +1782,6 @@ function useSubagentReportTimelineJump(input: {
       if (superseded && !superseded.epochState.settled) {
         superseded.epochState.settled = true;
         superseded.epochState.pendingOwnedEpoch = null;
-        superseded.onFinished?.("cancelled");
       }
 
       const decision = planSubagentReportJump({
@@ -1795,14 +1796,12 @@ function useSubagentReportTimelineJump(input: {
       });
       if (decision.status === "reject") {
         if (superseded) setPendingJump(null);
-        handleReportJumpNoTarget();
-        onFinished?.("no_target");
+        if (!onUnavailable()) handleReportJumpNoTarget();
         return false;
       }
       if (decision.status === "update_host") {
         if (superseded) setPendingJump(null);
-        handleUpdateHostForLocate();
-        onFinished?.("failed");
+        if (!onUnavailable()) handleUpdateHostForLocate();
         return false;
       }
       const { locatePlan, directAnchor, resolvedLocalItemId, landAsMainTarget, markReadOnLand } =
@@ -1821,7 +1820,7 @@ function useSubagentReportTimelineJump(input: {
         },
         report,
         onLanded,
-        onFinished,
+        onUnavailable,
         locatePlan,
         directAnchor,
         resolvedAnchor: null,
@@ -1903,7 +1902,6 @@ function useSubagentReportTimelineJump(input: {
       if (cancelled && !cancelled.epochState.settled) {
         cancelled.epochState.settled = true;
         cancelled.epochState.pendingOwnedEpoch = null;
-        cancelled.onFinished?.("cancelled");
       }
     };
   }, []);
@@ -2968,9 +2966,13 @@ function useTimelineSubagentReportsSection(input: {
   });
 
   const handleJumpToSubagentReport = useStableEvent(
-    (report: SubagentReportEntry, onLanded: (landing?: SubagentReportJumpLanding) => void) => {
+    (
+      report: SubagentReportEntry,
+      onLanded: (landing?: SubagentReportJumpLanding) => void,
+      onUnavailable: () => boolean,
+    ) => {
       setProgrammaticJumpSeq((value) => value + 1);
-      return startTimelineReportJump(report, onLanded);
+      return startTimelineReportJump(report, onLanded, onUnavailable);
     },
   );
 
@@ -4272,6 +4274,7 @@ function renderSubagentReportsOverlay(
         onSelectReport={controller.handleSelectReport}
         onOpenSubagent={controller.handleOpenSubagent}
         onMarkAllRead={controller.handleMarkAllRead}
+        onMarkRead={controller.markReadEntry}
       />
       <SubagentReportDrawer
         open={controller.drawerOpen}
@@ -4295,7 +4298,14 @@ function renderSubagentReportsOverlay(
         onSelectReport={controller.handleSelectReport}
         onOpenSubagent={controller.handleOpenSubagent}
         onMarkAllRead={controller.handleMarkAllRead}
+        onMarkRead={controller.markReadEntry}
       />
+      {controller.savedSummary !== null ? (
+        <SubagentReportSavedSummary
+          preview={controller.savedSummary}
+          onClose={controller.closeSavedSummary}
+        />
+      ) : null}
     </>
   );
 }

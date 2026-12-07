@@ -298,6 +298,13 @@ export class ScheduleSession {
             payload: { requestId },
           });
           break;
+        case "schedule.workbench.mark_run_read.request":
+          await this.scheduleService.markWorkbenchRunRead(request);
+          this.host.emit({
+            type: "schedule.workbench.mark_run_read.response",
+            payload: { requestId },
+          });
+          break;
         case "schedule.workbench.update_plan.request": {
           const { type: _type, requestId: _requestId, scheduleId, ...fields } = request;
           this.host.emit({

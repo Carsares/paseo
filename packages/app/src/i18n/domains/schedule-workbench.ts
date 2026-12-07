@@ -8,6 +8,7 @@ export const scheduleWorkbench = {
       allRuns: "All runs",
       running: "Running",
       archived: "Archived",
+      unread: "Unread",
     },
     screenTitle: "Schedules",
     actions: {
@@ -197,6 +198,7 @@ export const scheduleWorkbench = {
       allRuns: "全部运行",
       running: "运行中",
       archived: "已归档",
+      unread: "未读",
     },
     screenTitle: "计划",
     actions: {
