@@ -39,6 +39,8 @@ npm run build:desktop:local
 
 Local macOS builds use ad-hoc signing (`identity=-`) with Hardened Runtime disabled so `dyld` loads the bundled `Electron Framework` without a Developer ID Team ID.
 
+The command copies the installers and archives to `~/Downloads`. If a filename is already taken, the new package gets a numeric suffix such as `-2`. The unpacked app and build metadata stay in a temporary directory, which the command removes when it finishes.
+
 Reuse the dependencies installed from the lockfile and the existing caches. Run desktop builds one at a time because they write to shared `dist` directories. For a temporary installer check, run this from the repo root to give Electron Builder its own absolute output path:
 
 ```bash
@@ -53,7 +55,7 @@ Reuse the dependencies installed from the lockfile and the existing caches. Run 
 )
 ```
 
-Inspect or copy the installer inside the subshell if you need to use it before cleanup. Use the original command for the default Electron Builder output. CI keeps its configured packaging paths.
+An explicit `-c.directories.output` sends all Electron Builder output to that directory. Inspect or copy the installer inside the subshell if you need to use it before cleanup.
 
 This fork defaults **Settings → About → Allow official updates** to off, including
 when upgrading an existing settings file. Official releases replace the custom

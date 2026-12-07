@@ -85,7 +85,7 @@ npm run format:check         # Check formatting without writing
 
 Dev commands use checkout-local state (`PASEO_HOME=.dev/paseo-home`, auto-targeted by `npm run cli`). Packaged desktop and production daemon use `~/.paseo` on port `6767`.
 
-When Mo requests an APK, run `npm run build:apk:arm64` (`artifacts/paseo-dogfood-arm64.apk`, no device needed); `npm run build:apk` builds all four Android ABIs. See [docs/development.md](docs/development.md) for setup and build sync gotchas.
+When Mo requests an APK, run `npm run build:apk:arm64`. It saves the APK to `~/Downloads` without requiring a device. `npm run build:apk` builds all four Android ABIs. See [docs/android.md](docs/android.md) for APK build options.
 
 ## Release branches
 

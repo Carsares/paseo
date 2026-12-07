@@ -98,8 +98,10 @@ npm run dev:android     # Build/install the debug app and start development
 npm run dev:ios         # Build/install the iOS development app
 ```
 
-`build:apk` writes `artifacts/paseo-dogfood-universal.apk`; `build:apk:arm64` writes
-`artifacts/paseo-dogfood-arm64.apk`. Neither command launches or installs on a device. Both enable
+`build:apk` saves `paseo-dogfood-universal.apk` to `~/Downloads`. The ARM64 command saves
+`paseo-dogfood-arm64.apk` there. Existing downloads are preserved by adding a numeric suffix to the
+new file. To choose an output directory, run `npm run build:apk:arm64 -- --output-dir artifacts`.
+These commands produce APKs for manual installation. Both enable
 `PASEO_WATCHDOG_BUILD=1`, the production React profiling renderer, and Android's shell-profileable
 flag. These builds keep the production package ID (`sh.paseo`) and release optimizations. Use this APK for
 personal dogfooding. Android system-trace spans require the separate `PASEO_PROFILE_BUILD=1` flag;
