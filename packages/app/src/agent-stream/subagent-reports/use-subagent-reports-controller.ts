@@ -27,6 +27,7 @@ import { openSubagentFromTopic } from "@/subagents/open-from-topic";
 import {
   markAllWorkspaceTopicReadEntriesOnHost,
   markWorkspaceTopicReadEntryOnHost,
+  resolveWorkspaceTopicConfirmationOnHost,
   useWorkspaceTopicReadState,
 } from "@/topic-read/queries";
 import { useWorkspaceTopicEntries } from "@/topic-threads/queries";
@@ -95,6 +96,8 @@ export interface SubagentReportJumpLanding {
 
 export interface UseSubagentReportsControllerInput {
   enabled: boolean;
+  isMainControl?: boolean;
+  readOnly?: boolean;
   serverId: string;
   workspaceId: string;
   mainAgentId: string;
@@ -156,6 +159,7 @@ export interface SubagentReportsController {
   handleSelectReport: (report: SubagentReportEntry) => void;
   handleOpenSubagent: (report: SubagentReportEntry) => void;
   handleMarkAllRead: () => Promise<boolean>;
+  resolveConfirmation?: (entryId: string) => Promise<boolean>;
   markReadEntry: (entryId: string, epochOverride?: string | null) => Promise<boolean>;
   savedSummary: string | null;
   closeSavedSummary: () => void;
@@ -597,19 +601,6 @@ export function useSubagentReportsDirectoryEnabled(input: SubagentReportsCapabil
   });
 }
 
-function countAuthoritativeUnreadEntries(summary: WorkspaceTopicReadSummary | null): number {
-  if (!summary) return 0;
-  const entryIds = new Set(summary.entries.map((entry) => entry.entryId));
-  let count = 0;
-  const seen = new Set<string>();
-  for (const id of summary.unreadEntryIds) {
-    if (seen.has(id) || !entryIds.has(id)) continue;
-    seen.add(id);
-    count += 1;
-  }
-  return count;
-}
-
 function collectScopedSenderAddresses(input: {
   isActiveFeature: boolean;
   serverId: string;
@@ -634,6 +625,8 @@ function collectScopedSenderAddresses(input: {
 
 function useAuthoritativeTopicReadActions(input: {
   isActiveFeature: boolean;
+  canResolveConfirmation: boolean;
+  unreadCount: number;
   scopeKey: string;
   serverId: string;
   workspaceId: string;
@@ -643,6 +636,8 @@ function useAuthoritativeTopicReadActions(input: {
 }) {
   const {
     isActiveFeature,
+    canResolveConfirmation,
+    unreadCount,
     scopeKey,
     serverId,
     workspaceId,
@@ -686,7 +681,12 @@ function useAuthoritativeTopicReadActions(input: {
   );
 
   const handleMarkAllRead = useCallback(async (): Promise<boolean> => {
-    if (!isActiveFeature || !entriesSupportedRef.current || markAllInFlightRef.current) {
+    if (
+      !isActiveFeature ||
+      !entriesSupportedRef.current ||
+      unreadCount === 0 ||
+      markAllInFlightRef.current
+    ) {
       return false;
     }
     const currentSnapshot = snapshotRef.current;
@@ -711,12 +711,30 @@ function useAuthoritativeTopicReadActions(input: {
       markAllInFlightRef.current = false;
       setIsMarkingAllRead(false);
     }
-  }, [isActiveFeature, mainAgentId, queryClient, serverId, workspaceId]);
+  }, [isActiveFeature, mainAgentId, queryClient, serverId, unreadCount, workspaceId]);
+
+  const resolveConfirmation = useCallback(
+    async (entryId: string): Promise<boolean> => {
+      try {
+        return await resolveWorkspaceTopicConfirmationOnHost({
+          queryClient,
+          serverId,
+          workspaceId,
+          mainAgentId,
+          entryId,
+        });
+      } catch {
+        return false;
+      }
+    },
+    [mainAgentId, queryClient, serverId, workspaceId],
+  );
 
   return {
     isMarkingAllRead,
     markReadEntry,
     handleMarkAllRead,
+    resolveConfirmation: canResolveConfirmation ? resolveConfirmation : undefined,
   };
 }
 
@@ -1165,6 +1183,8 @@ function useSubagentReportSelectionAndSpy(input: {
 
 function useSubagentReportDataModel(input: {
   isActiveFeature: boolean;
+  isMainControl: boolean;
+  readOnly: boolean;
   isRetainedPanelActive: boolean;
   workspaceHasTopic: boolean;
   serverId: string;
@@ -1180,6 +1200,8 @@ function useSubagentReportDataModel(input: {
 }) {
   const {
     isActiveFeature,
+    isMainControl,
+    readOnly,
     isRetainedPanelActive,
     workspaceHasTopic,
     serverId,
@@ -1204,16 +1226,6 @@ function useSubagentReportDataModel(input: {
   const topicReadSummary = topicReadState.entriesSupported
     ? (topicReadState.snapshot?.summary ?? null)
     : null;
-  const { isMarkingAllRead, markReadEntry, handleMarkAllRead } = useAuthoritativeTopicReadActions({
-    isActiveFeature,
-    scopeKey,
-    serverId,
-    workspaceId,
-    mainAgentId,
-    entriesSupported: topicReadState.entriesSupported,
-    snapshot: topicReadState.snapshot,
-  });
-
   const shouldFetchTopicData =
     isActiveFeature && workspaceHasTopic && externalThreadEntries === undefined;
   const fetchedEntries = useWorkspaceTopicEntries(
@@ -1248,8 +1260,8 @@ function useSubagentReportDataModel(input: {
   });
 
   const groups = useMemo(
-    () => (isActiveFeature ? buildSortedReportGroups(reports, sortBy) : []),
-    [isActiveFeature, reports, sortBy],
+    () => (isActiveFeature ? buildSortedReportGroups(reports, sortBy, isMainControl) : []),
+    [isActiveFeature, isMainControl, reports, sortBy],
   );
   const totalCount = useMemo(
     () => groups.reduce((acc, group) => acc + group.items.length, 0),
@@ -1260,9 +1272,23 @@ function useSubagentReportDataModel(input: {
     [groups],
   );
   const unreadCount = useMemo(
-    () => (isActiveFeature ? countAuthoritativeUnreadEntries(topicReadSummary) : 0),
-    [isActiveFeature, topicReadSummary],
+    () => groups.reduce((acc, group) => acc + group.unreadCount, 0),
+    [groups],
   );
+  // COMPAT(workspaceTopicResolveConfirmation): added after v0.18.0, remove gate after 2027-06-08.
+  const supportsResolveConfirmation = useHostFeature(serverId, "workspaceTopicResolveConfirmation");
+  const actions = useAuthoritativeTopicReadActions({
+    isActiveFeature,
+    canResolveConfirmation:
+      isActiveFeature && isMainControl && !readOnly && supportsResolveConfirmation,
+    unreadCount,
+    scopeKey,
+    serverId,
+    workspaceId,
+    mainAgentId,
+    entriesSupported: topicReadState.entriesSupported,
+    snapshot: topicReadState.snapshot,
+  });
 
   return {
     isLoadingThreadEntries: shouldFetchTopicData && fetchedEntries.isLoading,
@@ -1276,9 +1302,7 @@ function useSubagentReportDataModel(input: {
     canMarkAllRead: Boolean(
       isActiveFeature && topicReadState.entriesSupported && topicReadSummary !== null,
     ),
-    isMarkingAllRead,
-    markReadEntry,
-    handleMarkAllRead,
+    ...actions,
   };
 }
 
@@ -1292,6 +1316,8 @@ export function useResolvedSubagentReportsController(
 ): SubagentReportsController {
   const {
     enabled,
+    isMainControl = false,
+    readOnly = false,
     serverId,
     workspaceId,
     mainAgentId,
@@ -1350,8 +1376,11 @@ export function useResolvedSubagentReportsController(
     isMarkingAllRead,
     markReadEntry,
     handleMarkAllRead,
+    resolveConfirmation,
   } = useSubagentReportDataModel({
     isActiveFeature,
+    isMainControl,
+    readOnly,
     isRetainedPanelActive,
     workspaceHasTopic,
     serverId,
@@ -1503,6 +1532,7 @@ export function useResolvedSubagentReportsController(
     handleSelectReport,
     handleOpenSubagent,
     handleMarkAllRead,
+    resolveConfirmation,
     markReadEntry,
     savedSummary: isActivelyFocused ? savedSummary : null,
     closeSavedSummary,

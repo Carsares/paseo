@@ -139,6 +139,7 @@ import type {
   WorkspaceTopicReadGetStateRequest,
   WorkspaceTopicReadMarkRequest,
   WorkspaceTopicReadMarkAllRequest,
+  WorkspaceTopicReadResolveConfirmationRequest,
   MainControlAutopilotAction,
   MainControlAutopilotScope,
   MainControlAutopilotState,
@@ -1330,6 +1331,7 @@ type WorkbenchFeature =
   | "workspaceTopicThreads"
   | "workspaceTopicReadState"
   | "workspaceTopicReadEntries"
+  | "workspaceTopicResolveConfirmation"
   | "workspaceTodos"
   | "mainControlAutopilot"
   | "mainControlAuxiliaryModel"
@@ -7064,6 +7066,17 @@ export class DaemonClient {
     return this.sendNamespacedCorrelatedSessionRequest<"workspace.topic_read.mark_all.response">({
       message: { ...input, type: "workspace.topic_read.mark_all.request" },
     });
+  }
+
+  resolveWorkspaceTopicConfirmation(
+    input: Omit<WorkspaceTopicReadResolveConfirmationRequest, "type" | "requestId">,
+  ) {
+    this.requireWorkbenchFeature("workspaceTopicResolveConfirmation");
+    return this.sendNamespacedCorrelatedSessionRequest<"workspace.topic_read.resolve_confirmation.response">(
+      {
+        message: { ...input, type: "workspace.topic_read.resolve_confirmation.request" },
+      },
+    );
   }
 
   listWorkspaceTodos(input?: Omit<WorkspaceTodoListRequest, "type" | "requestId">) {

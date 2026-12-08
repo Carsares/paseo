@@ -1163,7 +1163,7 @@ describe("subagent-reports browser integration", () => {
     expect(document.body.querySelector('[data-testid="subagent-reports-drawer"]')).toBeNull();
   });
 
-  it("wires real AgentStreamView for legacy Main Control: post-landing highlight, real viewport dwell, unrelated row immunity, and symmetrical 1280/1440 centering", async () => {
+  it("wires the report directory in AgentStreamView: post-landing highlight, real viewport dwell, unrelated row immunity, and symmetrical 1280/1440 centering", async () => {
     seedSession({ subagentReportKinds: true });
     queryClient.setQueryData(APP_SETTINGS_QUERY_KEY, DEFAULT_APP_SETTINGS);
     const paneFocus = createPaneFocusContextValue({
@@ -1207,7 +1207,7 @@ describe("subagent-reports browser integration", () => {
       ...fillerMessages,
     ];
 
-    const renderAtWidth = async (width: 1120 | 1280 | 1440, asMainControl: boolean) => {
+    const renderAtWidth = async (width: 1120 | 1280 | 1440, withDirectory: boolean) => {
       container.style.width = `${width}px`;
       container.style.height = "640px";
       container.style.display = "flex";
@@ -1225,8 +1225,7 @@ describe("subagent-reports browser integration", () => {
                 streamHead={EMPTY_STREAM_HEAD}
                 pendingPermissions={NO_PERMISSIONS}
                 turnPresentation={TURN_PRESENTATION}
-                isMainControl={asMainControl}
-                subagentReportsConfig={asMainControl ? LEGACY_MAIN_REPORTS_CONFIG : undefined}
+                subagentReportsConfig={withDirectory ? LEGACY_MAIN_REPORTS_CONFIG : undefined}
               />
             </View>
           </RetainedPanel>
@@ -3155,7 +3154,7 @@ describe("subagent-reports browser integration", () => {
     ).toBe("false");
   });
 
-  it("hides raw subagent reports in Main Control linear timeline while keeping Main replies, directory jump-to-conclusion/prompt fallback, ↗ open, and search isolation", async () => {
+  it("keeps internal reports out of the Main Session timeline, directory and search", async () => {
     seedSession({ subagentReportKinds: true, workspaceTopicThreads: false });
     const searchTimelineMock = vi.fn(async ({ query }: { query: string }) => ({
       epoch: "ep-hide-tl",
@@ -3279,9 +3278,6 @@ describe("subagent-reports browser integration", () => {
         prompt2,
         report2Pending,
       ];
-      const findingId = streamReportId("rep-hide-1-finding");
-      const confirm1Id = streamReportId("rep-hide-1-confirm");
-      const confirm2Id = streamReportId("rep-hide-2-pending");
       const paneFocus = createPaneFocusContextValue({
         isWorkspaceFocused: true,
         isPaneFocused: true,
@@ -3308,89 +3304,21 @@ describe("subagent-reports browser integration", () => {
         </StreamHost>,
       );
 
-      // Directory starts collapsed with no persistent rail while raw reports are hidden in stream.
       await expect
         .poll(() => useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY]?.totalCount)
-        .toBe(3);
-      expect(queryByTestId(container, "subagent-reports-rail")).toBeNull();
+        .toBe(0);
       await expandWideReportsRail();
-      await expect.poll(() => queryByTestId(container, "subagent-reports-rail")).not.toBeNull();
-
-      // Stream completely hides raw subagent report rows & collapse headers while keeping Main replies.
+      expect(queryByTestId(container, "subagent-reports-rail")).toBeNull();
       expect(container.querySelector('[data-testid^="timeline-subagent-report-"]')).toBeNull();
       expect(queryByTestId(container, "agent-source-original-toggle")).toBeNull();
       expect(queryByTestId(container, "agent-source-original")).toBeNull();
       expect(queryByTestId(container, "turn-summary")).toBeNull();
-      const streamColumnText =
-        container.querySelector('[data-testid="subagent-reports-rail"]')?.parentElement
-          ?.textContent ?? "";
-      expect(streamColumnText).toContain("已分派两位专家并行排查，完成后立即汇总给你。");
-      expect(streamColumnText).toContain("主控最终翻译结论：根因是网关读超时仅 5 秒");
-      expect(streamColumnText).toContain("第二轮问题：请确认数据库迁移窗口");
-      // Only the left rail carries short titles; raw report rows must never appear in the timeline.
-      const railEl = queryByTestId(container, "subagent-reports-rail")!;
-      const timelineOnlyText = streamColumnText.replace(railEl.textContent ?? "", "");
-      expect(timelineOnlyText).not.toContain("HIDDEN_SUBAGENT_TOKEN_ALPHA");
-      expect(timelineOnlyText).not.toContain("HIDDEN_SUBAGENT_TOKEN_BETA");
-      expect(timelineOnlyText).not.toContain("HIDDEN_SUBAGENT_TOKEN_GAMMA");
-      expect(timelineOnlyText).not.toContain("已完成汇报");
-
-      // Docked 2-tab rail projects confirmations on Pending tab and finding on Conclusions tab.
-      expect(queryByTestId(container, `subagent-report-row-${confirm1Id}`)).not.toBeNull();
-      expect(queryByTestId(container, `subagent-report-row-${confirm2Id}`)).not.toBeNull();
-      await clickTestIdElement("subagent-reports-tab-conclusions");
-      expect(queryByTestId(container, `subagent-report-row-${findingId}`)).not.toBeNull();
-      await clickTestIdElement("subagent-reports-tab-confirmations");
-
-      // Without authoritative server agentTimelineLocate, clicking a hidden report explicitly lands
-      // on the confirmed human root prompt (never guessing local completion) WITHOUT revealing
-      // the hidden report or falsely marking confirmation as read.
-      await act(async () => {
-        queryByTestId(container, `subagent-report-jump-${confirm1Id}`)!.click();
-      });
-      await expect
-        .poll(
-          () =>
-            container.querySelector('[data-subagent-report-highlighted="true"]')?.textContent ?? "",
-        )
-        .toContain("请并行分析接口超时原因");
-      expect(container.querySelector('[data-testid^="timeline-subagent-report-"]')).toBeNull();
-      expect(
-        useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[confirm1Id],
-      ).toBeUndefined();
-      expect(
-        queryByTestId(container, `subagent-report-accent-${confirm1Id}`)?.getAttribute(
-          "data-warning",
-        ),
-      ).toBe("true");
-
-      // Clicking the second-turn report also lands on its confirmed human root prompt.
-      await act(async () => {
-        queryByTestId(container, `subagent-report-jump-${confirm2Id}`)!.click();
-      });
-      await expect
-        .poll(
-          () =>
-            container.querySelector('[data-subagent-report-highlighted="true"]')?.textContent ?? "",
-        )
-        .toContain("第二轮问题：请确认数据库迁移窗口");
-      expect(container.querySelector('[data-testid^="timeline-subagent-report-"]')).toBeNull();
-      expect(
-        useSubagentReportsStore.getState().readReportIdsByScope[SCOPE_KEY]?.[confirm2Id],
-      ).toBeUndefined();
-
-      // Clicking ↗ still opens the independent subagent tab via openSubagentFromTopic.
-      await clickTestIdElement("subagent-reports-tab-conclusions");
-      vi.mocked(openSubagentFromTopic).mockClear();
-      await act(async () => {
-        queryByTestId(container, `subagent-report-open-${findingId}`)!.click();
-      });
-      expect(openSubagentFromTopic).toHaveBeenCalledWith(
-        expect.objectContaining({
-          targetAgentId: "sub-1",
-          mainAgentId: MAIN_AGENT_ID,
-        }),
-      );
+      expect(container.textContent).toContain("已分派两位专家并行排查，完成后立即汇总给你。");
+      expect(container.textContent).toContain("主控最终翻译结论：根因是网关读超时仅 5 秒");
+      expect(container.textContent).toContain("第二轮问题：请确认数据库迁移窗口");
+      expect(container.textContent).not.toContain("HIDDEN_SUBAGENT_TOKEN_ALPHA");
+      expect(container.textContent).not.toContain("HIDDEN_SUBAGENT_TOKEN_BETA");
+      expect(container.textContent).not.toContain("HIDDEN_SUBAGENT_TOKEN_GAMMA");
 
       // In-session Find must never resurrect hidden subagent reports even if the host returns its seq.
       const { isMac } = findShortcutPlatform();
@@ -4202,16 +4130,14 @@ describe("subagent-reports browser integration", () => {
       .poll(() => queryByTestId(container, "timeline-subagent-report-legacy-b1-row"))
       .not.toBeNull();
 
-    // 2. Modern host advertising `subagentReportKinds`: the same shared gate enables the
-    // on-demand directory and hides the raw report (both summary header and expanded row) from
-    // the Main Control linear stream.
+    // A capable host hides the internal report from both Main Control surfaces.
     seedSession({ subagentReportKinds: true, workspaceTopicThreads: false });
     await renderMainControlStream([promptItem, modernReportItem]);
     await expect
       .poll(() => useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY])
       .toMatchObject({
-        totalCount: 1,
-        canDockWideRail: true,
+        totalCount: 0,
+        canDockWideRail: false,
         isWideRailDocked: false,
       });
     expect(queryByTestId(container, "turn-summary")).toBeNull();
@@ -4222,9 +4148,6 @@ describe("subagent-reports browser integration", () => {
     await act(async () => {
       useSubagentReportsStore.getState().toggleDirectoryVisibility(SCOPE_KEY);
     });
-    await expect.poll(() => queryByTestId(container, "subagent-reports-rail")).not.toBeNull();
-    expect(
-      queryByTestId(container, `subagent-report-row-${streamReportId("modern-b1-row")}`),
-    ).not.toBeNull();
+    expect(queryByTestId(container, "subagent-reports-rail")).toBeNull();
   });
 });

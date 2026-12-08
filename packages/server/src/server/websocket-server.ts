@@ -307,6 +307,7 @@ export interface ServerFeatureOverrides {
   workspaceTopicThreads?: boolean;
   workspaceTopicReadState?: boolean;
   workspaceTopicReadEntries?: boolean;
+  workspaceTopicResolveConfirmation?: boolean;
   workspaceTodos?: boolean;
   workspaceButlerV1?: boolean;
   workspaceDurableItemsV1?: boolean;
@@ -2213,6 +2214,7 @@ export class VoiceAssistantWebSocketServer {
     workspaceTopicReplyRetry?: true;
     workspaceTopicReadState?: true;
     workspaceTopicReadEntries?: true;
+    workspaceTopicResolveConfirmation?: true;
     workspaceTodos?: true;
     workspaceButlerV1?: true;
     workspaceTopicAnchorEvents?: true;
@@ -2225,6 +2227,7 @@ export class VoiceAssistantWebSocketServer {
       workspaceTopicReplyRetry?: true;
       workspaceTopicReadState?: true;
       workspaceTopicReadEntries?: true;
+      workspaceTopicResolveConfirmation?: true;
       workspaceTodos?: true;
       workspaceButlerV1?: true;
       workspaceTopicAnchorEvents?: true;
@@ -2243,6 +2246,11 @@ export class VoiceAssistantWebSocketServer {
       this.featureOverrides.workspaceTopicReadEntries !== false
     )
       features.workspaceTopicReadEntries = true;
+    if (
+      features.workspaceTopicReadEntries &&
+      this.featureOverrides.workspaceTopicResolveConfirmation !== false
+    )
+      features.workspaceTopicResolveConfirmation = true;
     if (this.featureOverrides.workspaceTodos !== false) features.workspaceTodos = true;
     if (this.featureOverrides.workspaceButlerV1 !== false) features.workspaceButlerV1 = true;
     if (this.topicControl) features.workspaceTopicControlV1 = true;

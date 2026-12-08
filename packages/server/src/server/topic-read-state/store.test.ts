@@ -1,3 +1,4 @@
+import { promises as fs } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,6 +34,45 @@ afterEach(async () => {
 });
 
 describe("TopicReadStateStore", () => {
+  it("leaves the confirmation unread and publishes nothing if access changes during the file write", async () => {
+    const entry = {
+      entryId: "main-output:message:pending",
+      kind: "confirmation" as const,
+      preview: "Confirm the deployment time",
+      timestampMs: now,
+    };
+    const initial = await store.refresh({
+      ...scope,
+      readOutputs: async () => ({ epoch: scope.epoch, entries: [entry] }),
+    });
+    let allowed = true;
+    const write = fs.writeFile;
+    const writeSpy = vi.spyOn(fs, "writeFile").mockImplementationOnce(async (...args) => {
+      await write(...args);
+      allowed = false;
+    });
+    const emitUpdated = vi.fn();
+    try {
+      const response = await handleTopicReadRequest(
+        {
+          type: "workspace.topic_read.resolve_confirmation.request",
+          workspaceId: scope.workspaceId,
+          mainAgentId: scope.mainAgentId,
+          entryId: entry.entryId,
+          requestId: "late-access-change",
+        },
+        { store, resolveScopes: async () => [scope], canContinue: () => allowed, emitUpdated },
+      );
+      expect(writeSpy).toHaveBeenCalledTimes(1);
+      expect(response.payload).toMatchObject({ applied: false, snapshot: initial.snapshot });
+      expect(emitUpdated).not.toHaveBeenCalled();
+      const reloaded = new TopicReadStateStore(join(dir, "topic-read"));
+      expect(await reloaded.getState(scope)).toEqual(initial.snapshot);
+    } finally {
+      writeSpy.mockRestore();
+    }
+  });
+
   it.each([
     "acp:history:session:agent_message_chunk:1104",
     "history:antigravity:session:assistant:1168",

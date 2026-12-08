@@ -1902,6 +1902,15 @@ describe("subagent-reports model", () => {
     expect(tabs.confirmations.unreadCount).toBe(1);
     expect(tabs.conclusions.unreadCount).toBe(1);
 
+    expect(tabs.conclusions.items).toContain(rawEntry);
+    const mainTabs = buildDirectoryTabsFromGroups(
+      buildSortedReportGroups(projected, "lastActive", true),
+      "lastActive",
+    );
+    expect(mainTabs.confirmations).toEqual(tabs.confirmations);
+    expect(mainTabs.conclusions.items).toEqual([findingEntry, proposalEntry]);
+    expect(mainTabs.conclusions.unreadCount).toBe(1);
+
     // Once the confirmation is marked read in the authoritative summary, its green dot clears
     // while it stays in the Pending (confirmations) tab until resolved by user reply.
     const viewedSummary: WorkspaceTopicReadSummary = {

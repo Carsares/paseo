@@ -346,6 +346,7 @@ type QuoteAttachmentHandler = NonNullable<
 
 function LiveStreamHarness({
   toast,
+  isMainControl = true,
   workspaceHasTopic = true,
   isPaneFocused = true,
   onFocusPane,
@@ -355,6 +356,7 @@ function LiveStreamHarness({
   timelineSubagentAnchors,
 }: {
   toast: ToastApi;
+  isMainControl?: boolean;
   workspaceHasTopic?: boolean;
   isPaneFocused?: boolean;
   onFocusPane?: () => void;
@@ -381,7 +383,7 @@ function LiveStreamHarness({
     <TopicMessageJumpProvider store={jumpStore}>
       <TimelineQuoteTargetContext.Provider value={quoteTarget}>
         <AgentStreamView
-          isMainControl
+          isMainControl={isMainControl}
           hideSubagentReportsInStream
           expandConclusionsByDefault
           context={context}
@@ -415,6 +417,8 @@ function createMockToast(): ToastApi {
 }
 
 async function setupHarness(input: {
+  isMainControl?: boolean;
+  supportsResolveConfirmation?: boolean;
   handlers?: TransportHandlers;
   initialTail?: StreamItem[];
   cursor?: { epoch: string; startSeq: number; endSeq: number };
@@ -480,6 +484,7 @@ async function setupHarness(input: {
       workspaceTopicThreads: true,
       subagentReportKinds: true,
       ...(input.topicReadSnapshot ? { workspaceTopicReadEntries: true } : {}),
+      ...(input.supportsResolveConfirmation ? { workspaceTopicResolveConfirmation: true } : {}),
       ...(input.handlers?.supportsLocate !== false ? { agentTimelineLocate: true } : {}),
     },
   });
@@ -541,6 +546,7 @@ async function setupHarness(input: {
             <View style={options?.boxStyle ?? viewportBoxStyle}>
               <LiveStreamHarness
                 toast={toast}
+                isMainControl={input.isMainControl}
                 workspaceHasTopic={input.workspaceHasTopic ?? true}
                 isPaneFocused={currentPaneFocused}
                 onFocusPane={currentOnFocusPane}
@@ -664,6 +670,184 @@ it.each(["wide", "narrow"] as const)(
     expect(locateRequests).toHaveLength(1);
   },
 );
+
+it("uses formal outputs for Main Session counts, paging, all-read and exact confirmation resolution", async () => {
+  const pending = {
+    entryId: "main-output:message:pending",
+    kind: "confirmation" as const,
+    preview: "Confirm the deployment window",
+    timestampMs: Date.parse(timestamp),
+  };
+  const secondPending = {
+    ...pending,
+    entryId: "main-output:message:second-pending",
+    preview: "Confirm the release owner",
+  };
+  const conclusions = Array.from({ length: 23 }, (_, index) => ({
+    entryId: `main-output:message:conclusion-${index}`,
+    kind: index === 22 ? ("proposal" as const) : ("finding" as const),
+    preview: `Formal output ${index}`,
+    timestampMs: Date.parse(timestamp) + index,
+  }));
+  const entries = [pending, secondPending, ...conclusions];
+  const snapshot: WorkspaceTopicReadSnapshot = {
+    workspaceId,
+    mainAgentId: agentId,
+    revision: 1,
+    watermarkEpoch: epoch,
+    watermarkSeq: 0,
+    watermarkTimestampMs: 0,
+    topics: [],
+    summary: { epoch, entries, unreadEntryIds: entries.map((entry) => entry.entryId) },
+  };
+  await setupHarness({
+    supportsResolveConfirmation: true,
+    topicReadSnapshot: snapshot,
+    threadEntries: [
+      {
+        ...makeReportThreadEntry({
+          entryId: "internal-confirmation",
+          correlationId: "internal-confirmation",
+          rootMessageId: "recent-prompt-40",
+          text: "Internal confirmation",
+        }),
+        reportKind: "confirmation",
+      },
+      makeReportThreadEntry({
+        entryId: "internal-finding",
+        correlationId: "internal-finding",
+        rootMessageId: "recent-prompt-40",
+        text: "Internal finding",
+      }),
+    ],
+  });
+  const resolvedSnapshot = {
+    ...snapshot,
+    revision: 2,
+    summary: {
+      epoch,
+      entries: entries.map((entry) =>
+        entry.entryId === pending.entryId ? { ...entry, resolved: true } : entry,
+      ),
+      unreadEntryIds: entries.slice(1).map((entry) => entry.entryId),
+    },
+  };
+  const resolve = vi
+    .spyOn(client!, "resolveWorkspaceTopicConfirmation")
+    .mockResolvedValueOnce({
+      requestId: "resolved",
+      error: null,
+      snapshot: resolvedSnapshot,
+      applied: false,
+    })
+    .mockResolvedValue({
+      requestId: "rejected",
+      error: "Unavailable",
+      snapshot: null,
+      applied: false,
+    });
+  const markAll = vi.spyOn(client!, "markAllWorkspaceTopicsRead").mockResolvedValue({
+    requestId: "all-read",
+    snapshots: [
+      {
+        ...resolvedSnapshot,
+        revision: 3,
+        summary: { ...resolvedSnapshot.summary, unreadEntryIds: [] },
+      },
+    ],
+    applied: true,
+    error: null,
+  });
+
+  await openReportsDrawer();
+  const pendingTab = page.getByTestId("subagent-reports-tab-confirmations");
+  const conclusionsTab = page.getByTestId("subagent-reports-tab-conclusions");
+  await expect.element(pendingTab).toHaveAccessibleName("Pending (2)");
+  await expect.element(conclusionsTab).toHaveAccessibleName("Findings (23)");
+  expect(useSubagentReportsStore.getState().summaryByScope[reportScopeKey]).toMatchObject({
+    totalCount: 25,
+    unreadCount: 25,
+    warningCount: 2,
+  });
+  await expect.element(page.getByText("Internal confirmation")).not.toBeInTheDocument();
+  await expect
+    .element(page.getByTestId(`subagent-report-unread-dot-${pending.entryId}`))
+    .toBeVisible();
+
+  const targetAction = page.getByTestId(`subagent-report-resolve-${pending.entryId}`);
+  const resolveError = page.getByText("Could not mark the confirmation as resolved. Try again.");
+  await expect.element(targetAction).toHaveAccessibleName("Mark as resolved");
+  await userEvent.click(targetAction);
+  await expect.element(pendingTab).toHaveAccessibleName("Pending (1)");
+  expect(document.querySelector('[data-testid="app-toast-message"]')).toBeNull();
+  expect(resolve).toHaveBeenCalledExactlyOnceWith({
+    workspaceId,
+    mainAgentId: agentId,
+    entryId: pending.entryId,
+  });
+  await expect
+    .element(page.getByTestId(`subagent-report-row-${pending.entryId}`))
+    .not.toBeInTheDocument();
+  await expect
+    .element(page.getByTestId(`subagent-report-unread-dot-${secondPending.entryId}`))
+    .toBeVisible();
+  const retryAction = page.getByTestId(`subagent-report-resolve-${secondPending.entryId}`);
+  const markReadAction = page.getByTestId(`subagent-report-mark-read-${secondPending.entryId}`);
+  expect(retryAction.element().getBoundingClientRect().width).toBeLessThanOrEqual(
+    markReadAction.element().getBoundingClientRect().width,
+  );
+  await userEvent.click(retryAction);
+  await expect.element(resolveError).toBeVisible();
+  await expect.element(retryAction).toBeEnabled();
+  await expect.element(pendingTab).toHaveAccessibleName("Pending (1)");
+
+  await userEvent.click(conclusionsTab);
+  const newest = page.getByTestId(`subagent-report-row-${conclusions[22]!.entryId}`);
+  await expect.element(newest).toBeVisible();
+  await userEvent.click(page.getByTestId("subagent-reports-pager-next-conclusions"));
+  await expect.element(newest).not.toBeInTheDocument();
+  await expect.element(page.getByText("Internal finding")).not.toBeInTheDocument();
+  await userEvent.click(page.getByTestId("subagent-reports-mark-all-read"));
+  expect(markAll).toHaveBeenCalledWith({
+    workspaceId,
+    mainAgentId: agentId,
+    epoch,
+    observedRevision: 2,
+  });
+  await expect
+    .poll(() => useSubagentReportsStore.getState().summaryByScope[reportScopeKey]?.unreadCount)
+    .toBe(0);
+  await expect.element(pendingTab).toHaveAccessibleName("Pending (1)");
+});
+
+it("keeps older hosts' formal confirmations readable with no resolve action", async () => {
+  const entry = {
+    entryId: "main-output:message:legacy-pending",
+    kind: "confirmation" as const,
+    preview: "Confirm this on the older host",
+    timestampMs: Date.parse(timestamp),
+  };
+  await setupHarness({
+    topicReadSnapshot: {
+      workspaceId,
+      mainAgentId: agentId,
+      revision: 1,
+      watermarkEpoch: epoch,
+      watermarkSeq: 0,
+      watermarkTimestampMs: 0,
+      topics: [],
+      summary: { epoch, entries: [entry], unreadEntryIds: [entry.entryId] },
+    },
+  });
+  await openReportsDrawer();
+  await expect.element(page.getByTestId(`subagent-report-row-${entry.entryId}`)).toBeVisible();
+  await expect
+    .element(page.getByTestId(`subagent-report-mark-read-${entry.entryId}`))
+    .toBeVisible();
+  await expect
+    .element(page.getByTestId(`subagent-report-resolve-${entry.entryId}`))
+    .not.toBeInTheDocument();
+});
 
 it("waits for a thread-only reply clicked before the thread loads and marks it read on landing", async () => {
   const tail = makeRecentTail();
@@ -913,6 +1097,7 @@ afterEach(async () => {
 
 it("locates an unloaded historical report via agent.timeline.locate + mergeWindow without messageId, highlights Main Control reply, and never revives the hidden raw report", async () => {
   const { locateRequests, fetchRequests, toast } = await setupHarness({
+    isMainControl: false,
     threadEntries: [
       makeReportThreadEntry({
         entryId: "entry-hist-1",
@@ -1036,6 +1221,7 @@ it("discards a staleCursor window and re-locates once before landing and highlig
   let fetchCount = 0;
 
   await setupHarness({
+    isMainControl: false,
     threadEntries: [
       makeReportThreadEntry({
         entryId: "entry-retry",
@@ -1104,6 +1290,7 @@ it("discards a staleCursor window and re-locates once before landing and highlig
 
 it("notifies to update an older host lacking agentTimelineLocate and keeps the directory interactive", async () => {
   const { locateRequests, fetchRequests, toast } = await setupHarness({
+    isMainControl: false,
     threadEntries: [
       makeReportThreadEntry({
         entryId: "entry-old-host",
@@ -1134,6 +1321,7 @@ it("notifies to update an older host lacking agentTimelineLocate and keeps the d
 it("lets the latest click win when two directory reports are clicked rapidly", async () => {
   let resolveSlowLocate: (() => void) | null = null;
   const { fetchRequests } = await setupHarness({
+    isMainControl: false,
     threadEntries: [
       makeReportThreadEntry({
         entryId: "entry-a",
@@ -1271,8 +1459,9 @@ it("resolves pendingScrollTopicByAgentKey (todo/return jump) to an unloaded hist
     .toBeNull();
 });
 
-it("supports legacy Main Control without workspace.topic and lands loaded report jumps cleanly", async () => {
+it("lands loaded report jumps in a session without a topic", async () => {
   const { locateRequests, fetchRequests } = await setupHarness({
+    isMainControl: false,
     workspaceHasTopic: false,
     handlers: {
       supportsLocate: true,
@@ -2014,6 +2203,7 @@ it("routes a subagent permission notification to the owning subagent's exact per
 
 it("follows server completedReply on loaded history and never treats interrupted partial assistant text after refresh as completed", async () => {
   const { locateRequests, fetchRequests } = await setupHarness({
+    isMainControl: false,
     initialTail: [
       {
         kind: "user_message",
@@ -2163,6 +2353,7 @@ it("follows server completedReply on loaded history and never treats interrupted
 
 it("lands explicitly on the human root prompt on old hosts without agentTimelineLocate even when partial assistant text remains with no cancel marker", async () => {
   const { locateRequests, fetchRequests } = await setupHarness({
+    isMainControl: false,
     workspaceHasTopic: false,
     initialTail: [
       {
@@ -2231,6 +2422,7 @@ it("lands explicitly on the human root prompt on old hosts without agentTimeline
 
 it("docks the 2-tab subagent reports rail by default on wide desktop and falls back to the header menu drawer when narrow", async () => {
   const { toast, jumpStore } = await setupHarness({
+    isMainControl: false,
     threadEntries: [
       makeReportThreadEntry({
         entryId: "entry-on-demand",
@@ -2261,6 +2453,7 @@ it("docks the 2-tab subagent reports rail by default on wide desktop and falls b
               </View>
               <LiveStreamHarness
                 toast={toast}
+                isMainControl={false}
                 workspaceHasTopic
                 jumpStore={jumpStore}
                 pendingPermissions={noPermissions}
@@ -2330,6 +2523,7 @@ it("docks the 2-tab subagent reports rail by default on wide desktop and falls b
 it("switches epoch via tail fetch before merging historical anchor across epochs and scrolls it into view", async () => {
   const nextEpoch = "locate-epoch-2";
   const { fetchRequests } = await setupHarness({
+    isMainControl: false,
     threadEntries: [
       makeReportThreadEntry({
         entryId: "entry-cross-epoch",
@@ -2436,6 +2630,7 @@ it("switches epoch via tail fetch before merging historical anchor across epochs
 
 it("fails closed when the timeline reducer rejects or an owner switch discards a mergeWindow", async () => {
   const { toast } = await setupHarness({
+    isMainControl: false,
     threadEntries: [
       makeReportThreadEntry({
         entryId: "entry-rejected",
@@ -2504,6 +2699,7 @@ it("activates an unfocused split pane on docked report click and immediately loc
   });
 
   const { locateRequests, fetchRequests, toast, renderTree } = await setupHarness({
+    isMainControl: false,
     isPaneFocused: false,
     onFocusPane: focusPane,
     threadEntries: [
@@ -2574,6 +2770,7 @@ it("activates an unfocused split pane on docked report click and immediately loc
 it("cancels without error or dormant ghost jump when clicking a docked report on a pane whose focus stays suppressed", async () => {
   const blockedFocusPane = vi.fn();
   const { locateRequests, fetchRequests, toast, renderTree } = await setupHarness({
+    isMainControl: false,
     isPaneFocused: false,
     onFocusPane: blockedFocusPane,
     threadEntries: [
@@ -2607,6 +2804,7 @@ it("cancels without error or dormant ghost jump when clicking a docked report on
 it("cancels an in-flight locate cleanly on pane blur or manual user scroll without false error toasts", async () => {
   const pendingResolvers: Array<() => void> = [];
   const { locateRequests, fetchRequests, toast, renderTree } = await setupHarness({
+    isMainControl: false,
     threadEntries: [
       makeReportThreadEntry({
         entryId: "entry-cancel-blur",
@@ -2667,6 +2865,7 @@ it("cancels an in-flight locate cleanly on pane blur or manual user scroll witho
 it("shows a single clear error toast and keeps the narrow drawer open on no-anchor and scroll failure", async () => {
   const copy = getSubagentReportsCopy("en");
   const { toast, renderTree } = await setupHarness({
+    isMainControl: false,
     threadEntries: [
       makeReportThreadEntry({
         entryId: "entry-no-anchor",
@@ -2715,6 +2914,7 @@ it("shows a single clear error toast and keeps the narrow drawer open on no-anch
 it("shows a single clear scroll-failure toast and keeps the narrow drawer open when target scroll cannot settle", async () => {
   const copy = getSubagentReportsCopy("en");
   const { toast, renderTree } = await setupHarness({
+    isMainControl: false,
     workspaceHasTopic: false,
     initialTail: [
       {
@@ -2802,6 +3002,7 @@ it("silently cancels a held E1 locate response when an external writer switches 
   const externalEpoch = "locate-epoch-2";
 
   const { locateRequests, fetchRequests, toast } = await setupHarness({
+    isMainControl: false,
     addQuoteAttachment,
     threadEntries: [
       {
@@ -2914,6 +3115,7 @@ it("silently cancels an in-flight E1 history fetch when an external writer switc
   const externalEpoch = "locate-epoch-2";
 
   const { locateRequests, fetchRequests, toast } = await setupHarness({
+    isMainControl: false,
     addQuoteAttachment,
     threadEntries: [
       {
@@ -3026,6 +3228,7 @@ it("allows a legitimate jump-owned refresh to an opaque lexicographically smalle
   const freshOpaqueEpoch = "epoch-a-authoritative";
 
   const { fetchRequests, toast } = await setupHarness({
+    isMainControl: false,
     addQuoteAttachment,
     initialTail: makeRecentTail(initialOpaqueEpoch),
     cursor: { epoch: initialOpaqueEpoch, startSeq: 40, endSeq: 63 },

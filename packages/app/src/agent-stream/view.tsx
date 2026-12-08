@@ -2901,6 +2901,8 @@ function usePendingTopicScrollEffect(input: {
 function useTimelineSubagentReportsSection(input: {
   subagentReportsConfig: AgentStreamViewProps["subagentReportsConfig"];
   subagentReportDirectoryEnabled: boolean;
+  isMainControl: boolean | undefined;
+  readOnly: boolean | undefined;
   hideSubagentReportsInStream: boolean;
   isTurnActive: boolean;
   activeTurnId: string | null;
@@ -2979,6 +2981,8 @@ function useTimelineSubagentReportsSection(input: {
 
   const subagentReports = useResolvedSubagentReportsController({
     enabled: input.subagentReportDirectoryEnabled,
+    isMainControl: input.isMainControl,
+    readOnly: input.readOnly,
     serverId: input.resolvedServerId,
     workspaceId,
     mainAgentId: input.agentId,
@@ -4276,6 +4280,7 @@ function renderSubagentReportsOverlay(
         onOpenSubagent={controller.handleOpenSubagent}
         onMarkAllRead={controller.handleMarkAllRead}
         onMarkRead={controller.markReadEntry}
+        onResolveConfirmation={controller.resolveConfirmation}
       />
       <SubagentReportDrawer
         open={controller.drawerOpen}
@@ -4300,6 +4305,7 @@ function renderSubagentReportsOverlay(
         onOpenSubagent={controller.handleOpenSubagent}
         onMarkAllRead={controller.handleMarkAllRead}
         onMarkRead={controller.markReadEntry}
+        onResolveConfirmation={controller.resolveConfirmation}
       />
       {controller.savedSummary !== null ? (
         <SubagentReportSavedSummary
@@ -5678,6 +5684,8 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     } = useTimelineSubagentReportsSection({
       subagentReportsConfig,
       subagentReportDirectoryEnabled,
+      isMainControl,
+      readOnly,
       hideSubagentReportsInStream: hideSubagentReports,
       isTurnActive,
       activeTurnId: effectiveTurnPresentation.turnId,

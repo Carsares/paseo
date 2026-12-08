@@ -41,6 +41,7 @@ import type {
   AgentSnapshotPayload,
   FetchAgentHistoryRequestMessage,
   SessionOutboundMessage,
+  WorkspaceDescriptorPayload,
 } from "@getpaseo/protocol/messages";
 import type { TerminalManager } from "../terminal/terminal-manager.js";
 import { createTerminalManager } from "../terminal/terminal-manager.js";
@@ -73,6 +74,7 @@ import pino from "pino";
 import type { GeneratedWorkspaceName } from "./worktree-branch-name-generator.js";
 import { WorkspaceAutoName } from "./workspace-auto-name.js";
 import type { ForgeService } from "../services/forge-service.js";
+import type { WorkspaceDirectory } from "./workspace-directory.js";
 import { createNoopWorkspaceGitService } from "./test-utils/workspace-git-service-stub.js";
 import { deriveProjectKey } from "./project-key.js";
 import {
@@ -8604,6 +8606,141 @@ test("a main occupancy change buffered during the initial workspace listing reac
     { type: "workspace_update", payload: { kind: "upsert", workspace: afterArchive } },
   ]);
 });
+
+test.each([
+  "live archive",
+  "buffered archive",
+  "buffered restore",
+  "hidden archive",
+  "buffered cancellation",
+] as const)(
+  "incremental workspace reconnect publishes the final state after a %s",
+  async (scenario) => {
+    const emitted: SessionOutboundMessage[] = [];
+    const home = mkdtempSync(path.join(tmpdir(), "paseo-archive-reconnect-"));
+    const registry = new FileBackedWorkspaceRegistry(
+      path.join(home, "workspaces.json"),
+      createTestLogger(),
+    );
+    const archivingAt = "2026-03-02T12:00:00.000Z";
+    const background = scenario === "hidden archive";
+    const cancelling = scenario === "buffered cancellation";
+    const buffered =
+      scenario === "buffered archive" || scenario === "buffered restore" || cancelling;
+    const workspace = createPersistedWorkspaceRecord({
+      workspaceId: "ws-archive-reconnect",
+      projectId: "proj-archive-reconnect",
+      cwd: REPO_CWD,
+      kind: "directory",
+      displayName: "repo",
+      createdAt: "2026-03-01T12:00:00.000Z",
+      updatedAt: "2026-03-01T12:00:00.000Z",
+      background,
+    });
+    const initial: WorkspaceDescriptorPayload = {
+      id: workspace.workspaceId,
+      projectId: workspace.projectId,
+      projectDisplayName: "repo",
+      projectRootPath: REPO_CWD,
+      workspaceDirectory: REPO_CWD,
+      projectKind: "directory",
+      workspaceKind: "directory",
+      name: "repo",
+      status: "done",
+      activityAt: null,
+      diffStat: null,
+      background,
+    };
+    const session = createSessionForWorkspaceTests({
+      paseoHome: home,
+      workspaceRegistry: registry,
+      onMessage: (message) => emitted.push(message),
+    });
+    const internals = asSessionInternals<{
+      workspaceDirectory: WorkspaceDirectory;
+      reconcileWorkspaceGitObservers(): Promise<void>;
+    }>(session);
+    let descriptor = initial;
+    const listDescriptors = async () => ((await registry.listActive()).length ? [descriptor] : []);
+    internals.workspaceDirectory.listDescriptors = listDescriptors;
+    session.buildWorkspaceDescriptorMap = async () =>
+      new Map((await listDescriptors()).map((item) => [item.id, item]));
+    try {
+      await registry.upsert(workspace);
+      await session.handleMessage({ type: "fetch_workspaces_request", requestId: "old", sync: {} });
+      const cursor = findByType(emitted, "fetch_workspaces_response")!.payload.sync!;
+      expect(findByType(emitted, "fetch_workspaces_response")?.payload.entries).toMatchObject(
+        background ? [] : [{ id: workspace.workspaceId, syncSeq: cursor.headSeq }],
+      );
+      emitted.length = 0;
+
+      const reconciling = deferred<void>();
+      const resume = deferred<void>();
+      if (buffered) {
+        internals.reconcileWorkspaceGitObservers = async () => {
+          reconciling.resolve();
+          await resume.promise;
+        };
+      }
+      if (cancelling) descriptor = { ...initial, archivingAt };
+      const reconnect = session.handleMessage({
+        type: "fetch_workspaces_request",
+        requestId: "reconnect",
+        subscribe: { subscriptionId: "reconnect" },
+        sync: { generation: cursor.generation, afterSeq: cursor.headSeq },
+      });
+      try {
+        await (buffered ? reconciling.promise : reconnect);
+        const response = findByType(emitted, "fetch_workspaces_response")!;
+        expect(response.payload).toMatchObject({
+          requestId: "reconnect",
+          entries: cancelling ? [{ id: workspace.workspaceId, archivingAt }] : [],
+          sync: { mode: "changes", headSeq: cursor.headSeq + Number(cancelling), removals: [] },
+        });
+        if (cancelling) {
+          descriptor = initial;
+          await session.emitWorkspaceUpdatesForWorkspaceIds([workspace.workspaceId]);
+        } else if (buffered) {
+          descriptor = { ...initial, archivingAt };
+          await session.emitWorkspaceUpdatesForWorkspaceIds([workspace.workspaceId]);
+        }
+        if (!cancelling) await registry.archive(workspace.workspaceId, archivingAt);
+        if (scenario === "buffered restore") {
+          descriptor = initial;
+          await registry.upsert(workspace);
+        }
+      } finally {
+        resume.resolve();
+        await reconnect;
+      }
+
+      const updates = filterByType(emitted, "workspace_update");
+      if (background) {
+        expect(updates).toEqual([]);
+        return;
+      }
+      expect(updates).toHaveLength(1);
+      const [update] = updates;
+      expect(emitted.indexOf(update)).toBeGreaterThan(
+        emitted.indexOf(findByType(emitted, "fetch_workspaces_response")!),
+      );
+      const expectedSeq =
+        cursor.headSeq + 1 + Number(buffered) + Number(scenario === "buffered restore");
+      expect(update.payload).toMatchObject({
+        generation: cursor.generation,
+        seq: expectedSeq,
+        ...(scenario === "buffered restore" || cancelling
+          ? { kind: "upsert", workspace: initial }
+          : { kind: "remove", id: workspace.workspaceId }),
+      });
+      if (update.payload.kind === "upsert")
+        expect(update.payload.workspace.archivingAt).toBeFalsy();
+    } finally {
+      await asSessionInternals<Session>(session).cleanup();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+);
 
 test("a workspace leaving a filtered subscription after bootstrap emits a removal", async () => {
   const emitted: SessionOutboundMessage[] = [];

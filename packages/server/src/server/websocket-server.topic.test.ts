@@ -1934,7 +1934,7 @@ test(
   TEST_TIMEOUT,
 );
 
-test.for(["agent message", "topic reply"] as const)(
+test.for(["agent message", "topic reply", "manual resolution"] as const)(
   "observes formal topic reads on two owned connections and restores their marks cold via %s",
   async (replyKind, context) => {
     const cancelGate = Promise.withResolvers<void>();
@@ -1981,6 +1981,7 @@ test.for(["agent message", "topic reply"] as const)(
       [CLIENT_CAPS.workspaceTopicReadState]: true,
     });
     expect(info.features?.workspaceTopicReadEntries).toBe(true);
+    expect(info.features?.workspaceTopicResolveConfirmation).toBe(true);
     const { workspace, mainAgent } = await createWorkspace(
       socket,
       directoryWorkspace(daemon, {
@@ -2099,6 +2100,106 @@ test.for(["agent message", "topic reply"] as const)(
       "workspace.topic_read.mark_all.response",
     );
     expect(stale.payload).toMatchObject({ applied: false, snapshots: [second] });
+
+    if (replyKind === "manual resolution") return verifyManualResolution();
+
+    async function verifyManualResolution() {
+      await run("ordinary follow-up");
+      const resolve = (transport: WebSocket, entryId = pending.entryId, target = scope) =>
+        request(
+          transport,
+          { type: "workspace.topic_read.resolve_confirmation.request", ...target, entryId },
+          "workspace.topic_read.resolve_confirmation.response",
+        );
+      for (const permission of ["workspace.read", "workspace.write"] as const) {
+        quietSession.setPermissions(["daemon.read", permission]);
+        await expect(resolve(quiet)).rejects.toThrow("access_denied");
+      }
+
+      const otherDir = join(root, "other-workspace");
+      await mkdir(otherDir);
+      const other = await createWorkspace(
+        socket,
+        directoryWorkspace(daemon, {
+          source: { kind: "directory", path: otherDir },
+          title: "Other resolution scope",
+          topic: {},
+          mainAgent: { config: { provider: "codex", cwd: otherDir } },
+        }),
+      );
+      const otherScope = { workspaceId: other.workspace.id, mainAgentId: other.mainAgent!.id };
+      const store = new TopicReadStateStore(join(daemon.paseoHome, "topic-read-state"));
+      const otherBefore = await store.getState(otherScope);
+      expect((await resolve(socket, pending.entryId, otherScope)).payload).toMatchObject({
+        applied: false,
+        snapshot: otherBefore,
+      });
+      expect(
+        (await resolve(socket, pending.entryId, { ...scope, mainAgentId: otherScope.mainAgentId }))
+          .payload,
+      ).toMatchObject({ applied: false, snapshot: null, error: expect.any(String) });
+      const before = await store.getState(scope);
+      expect(before.summary?.unreadEntryIds).toEqual([firstEntry.entryId, pending.entryId]);
+      for (const entryId of [firstEntry.entryId, "main-output:message:unknown"]) {
+        expect((await resolve(socket, entryId)).payload).toMatchObject({
+          applied: false,
+          snapshot: before,
+        });
+      }
+
+      const broadcast = Promise.all(updates());
+      const concurrent = (await Promise.all([resolve(socket), resolve(sibling)])).map(
+        (response) => response.payload,
+      );
+      const payload = concurrent.find((response) => response.applied)!;
+      expect(payload).toMatchObject({
+        applied: true,
+        error: null,
+        snapshot: {
+          revision: before.revision + 1,
+          summary: {
+            entries: [
+              before.summary!.entries[0],
+              { ...before.summary!.entries[1], resolved: true },
+            ],
+            unreadEntryIds: [firstEntry.entryId],
+          },
+        },
+      });
+      expect(concurrent.filter((response) => !response.applied)).toMatchObject([
+        { applied: false, snapshot: payload.snapshot },
+      ]);
+      expect(await broadcast).toEqual([payload.snapshot, payload.snapshot]);
+      expect((await resolve(sibling)).payload).toMatchObject({
+        applied: false,
+        snapshot: payload.snapshot,
+      });
+      expect(await store.getState(otherScope)).toEqual(otherBefore);
+      expect(unsolicited).toEqual([]);
+
+      await manager.flush();
+      for (const transport of [socket, sibling, quiet]) transport.terminate();
+      await daemon.close();
+      const restarted = await startDaemon(context, {
+        paseoHomeRoot: root,
+        staticDir: daemon.staticDir,
+        resumeOnStartup: false,
+      });
+      const { socket: reconnected } = await restarted.connect(
+        CURRENT_CLIENT,
+        CURRENT_APP_VERSION,
+        caps,
+      );
+      const restored = (await observe(reconnected)).payload.snapshot;
+      expect(restored.summary?.unreadEntryIds).toEqual([firstEntry.entryId]);
+      expect(
+        restored.summary?.entries.find((entry) => entry.entryId === pending.entryId)?.resolved,
+      ).toBe(true);
+      expect((await resolve(reconnected)).payload).toMatchObject({
+        applied: false,
+        snapshot: restored,
+      });
+    }
 
     const markUpdates = Promise.all(updates());
     const mark = await request(

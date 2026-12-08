@@ -3,6 +3,7 @@ import {
   ArrowUpRight,
   Check,
   CheckCheck,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Settings2,
@@ -54,6 +55,7 @@ import { ToolbarButton } from "@/components/ui/pane-content-toolbar";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { isNative, isWeb } from "@/constants/platform";
+import { useOptionalToast } from "@/contexts/toast-context";
 import { usePointerCapabilities } from "@/hooks/pointer-capabilities";
 import { getSubagentReportsCopy, type SubagentReportsCopy } from "@/i18n/domains/subagent-reports";
 import { useOverlayRegistration, type KeyboardInputEvent } from "@/keyboard";
@@ -100,6 +102,7 @@ const ThemedChevronLeft = withUnistyles(ChevronLeft);
 const ThemedArrowUpRight = withUnistyles(ArrowUpRight);
 const ThemedCheckCheck = withUnistyles(CheckCheck);
 const ThemedCheck = withUnistyles(Check);
+const ThemedCheckCircle = withUnistyles(CheckCircle2);
 
 export function SubagentReportSavedSummary({
   preview,
@@ -1131,6 +1134,7 @@ export interface SubagentReportDirectoryContentProps {
   onOpenSubagent: (report: SubagentReportEntry) => void;
   onMarkAllRead?: () => void | Promise<unknown>;
   onMarkRead?: (entryId: string) => Promise<boolean>;
+  onResolveConfirmation?: (entryId: string) => Promise<boolean>;
   trailingAction?: ReactElement;
   scopeKey?: string;
   surface?: SubagentReportDirectorySurface;
@@ -1254,6 +1258,7 @@ export const SubagentReportDirectoryContent = memo(function SubagentReportDirect
   onOpenSubagent,
   onMarkAllRead,
   onMarkRead,
+  onResolveConfirmation,
   trailingAction,
   scopeKey,
   surface,
@@ -1436,6 +1441,7 @@ export const SubagentReportDirectoryContent = memo(function SubagentReportDirect
                     onSelectReport={onSelectReport}
                     onOpenSubagent={onOpenSubagent}
                     onMarkRead={onMarkRead}
+                    onResolveConfirmation={onResolveConfirmation}
                   />
                 );
                 if (!isWeb && index === 0) {
@@ -1535,6 +1541,60 @@ const SubagentReportTabButton = memo(function SubagentReportTabButton({
   );
 });
 
+function ResolveConfirmationAction({
+  report,
+  copy,
+  isCompact,
+  onResolveConfirmation,
+}: {
+  report: SubagentReportEntry;
+  copy: SubagentReportsCopy;
+  isCompact: boolean;
+  onResolveConfirmation: (entryId: string) => Promise<boolean>;
+}) {
+  const [isResolving, setIsResolving] = useState(false);
+  const resolvingRef = useRef(false);
+  const toast = useOptionalToast();
+  const readEntryId = report.readEntryId;
+  const glyphSize = useIconButtonChromeGlyphSize("small", isCompact);
+  const handleResolve = useCallback(async () => {
+    if (!readEntryId || resolvingRef.current) return;
+    resolvingRef.current = true;
+    setIsResolving(true);
+    try {
+      if (!(await onResolveConfirmation(readEntryId))) {
+        toast?.error(copy.resolveConfirmationError);
+      }
+    } finally {
+      resolvingRef.current = false;
+      setIsResolving(false);
+    }
+  }, [copy.resolveConfirmationError, onResolveConfirmation, readEntryId, toast]);
+
+  if (
+    !readEntryId ||
+    report.reportKind !== "confirmation" ||
+    report.entrySource !== "main_output" ||
+    report.isResolved
+  ) {
+    return null;
+  }
+  return (
+    <View style={styles.rowOpenSlot}>
+      <ToolbarButton
+        compact={isCompact}
+        label={copy.resolveConfirmationLabel}
+        aria-busy={isResolving}
+        disabled={isResolving}
+        onPress={handleResolve}
+        testID={`subagent-report-resolve-${report.id}`}
+      >
+        <ThemedCheckCircle size={glyphSize} uniProps={mutedIconColorMapping} />
+      </ToolbarButton>
+    </View>
+  );
+}
+
 const SubagentReportRow = memo(function SubagentReportRow({
   report,
   copy,
@@ -1545,6 +1605,7 @@ const SubagentReportRow = memo(function SubagentReportRow({
   onSelectReport,
   onOpenSubagent,
   onMarkRead,
+  onResolveConfirmation,
 }: {
   report: SubagentReportEntry;
   copy: SubagentReportsCopy;
@@ -1555,6 +1616,7 @@ const SubagentReportRow = memo(function SubagentReportRow({
   onSelectReport: (report: SubagentReportEntry) => void;
   onOpenSubagent: (report: SubagentReportEntry) => void;
   onMarkRead?: (entryId: string) => Promise<boolean>;
+  onResolveConfirmation?: (entryId: string) => Promise<boolean>;
 }) {
   const [hovered, setHovered] = useState(false);
   const [actionFocused, setActionFocused] = useState(false);
@@ -1654,6 +1716,14 @@ const SubagentReportRow = memo(function SubagentReportRow({
             <ThemedCheck size={openGlyphSize} uniProps={mutedIconColorMapping} />
           </ToolbarButton>
         </View>
+      ) : null}
+      {onResolveConfirmation ? (
+        <ResolveConfirmationAction
+          report={report}
+          copy={copy}
+          isCompact={isCompact}
+          onResolveConfirmation={onResolveConfirmation}
+        />
       ) : null}
       {canOpenSubagent ? (
         <View

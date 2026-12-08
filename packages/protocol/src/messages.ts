@@ -3695,6 +3695,29 @@ export const WorkspaceTopicReadMarkResponseSchema = z.object({
 });
 export type WorkspaceTopicReadMarkResponse = z.infer<typeof WorkspaceTopicReadMarkResponseSchema>;
 
+export const WorkspaceTopicReadResolveConfirmationRequestSchema = z.object({
+  type: z.literal("workspace.topic_read.resolve_confirmation.request"),
+  requestId: z.string(),
+  workspaceId: z.string().min(1),
+  mainAgentId: z.string().min(1),
+  entryId: z.string().min(1),
+});
+export type WorkspaceTopicReadResolveConfirmationRequest = z.infer<
+  typeof WorkspaceTopicReadResolveConfirmationRequestSchema
+>;
+export const WorkspaceTopicReadResolveConfirmationResponseSchema = z.object({
+  type: z.literal("workspace.topic_read.resolve_confirmation.response"),
+  payload: z.object({
+    requestId: z.string(),
+    snapshot: WorkspaceTopicReadSnapshotSchema.nullable(),
+    applied: z.boolean(),
+    error: z.string().nullable(),
+  }),
+});
+export type WorkspaceTopicReadResolveConfirmationResponse = z.infer<
+  typeof WorkspaceTopicReadResolveConfirmationResponseSchema
+>;
+
 export const WorkspaceTopicReadMarkAllRequestSchema = z.object({
   type: z.literal("workspace.topic_read.mark_all.request"),
   requestId: z.string(),
@@ -5541,6 +5564,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceTopicReadSubscribeRequestSchema,
   WorkspaceTopicReadGetStateRequestSchema,
   WorkspaceTopicReadMarkRequestSchema,
+  WorkspaceTopicReadResolveConfirmationRequestSchema,
   WorkspaceTopicReadMarkAllRequestSchema,
   MainControlAutopilotSubscribeRequestSchema,
   MainControlGetAutopilotRequestSchema,
@@ -6167,6 +6191,7 @@ export const ServerInfoStatusPayloadSchema = z
         // COMPAT(workspaceTopicReadState): added in v0.18.0, remove gate after 2027-06-01.
         workspaceTopicReadState: z.boolean().optional(),
         workspaceTopicReadEntries: z.boolean().optional(),
+        workspaceTopicResolveConfirmation: z.boolean().optional(),
         // COMPAT(workspaceTodos): added in v0.18.0, remove gate after 2027-06-01.
         workspaceTodos: z.boolean().optional(),
         // COMPAT(workspaceButlerV1): added in v0.18.0, remove gate after 2027-06-01.
@@ -10586,6 +10611,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   WorkspaceTopicReadSubscribeResponseSchema,
   WorkspaceTopicReadGetStateResponseSchema,
   WorkspaceTopicReadMarkResponseSchema,
+  WorkspaceTopicReadResolveConfirmationResponseSchema,
   WorkspaceTopicReadMarkAllResponseSchema,
   WorkspaceTopicReadUpdatedMessageSchema,
   MainControlAutopilotSubscribeResponseSchema,

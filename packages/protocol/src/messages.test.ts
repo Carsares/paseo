@@ -61,6 +61,12 @@ describe("workspace topic, read state and todo requests", () => {
     { type: "workspace.topic_read.get_state.request", requestId, ...context },
     { type: "workspace.topic_read.mark.request", requestId, ...topic, mode: "unread", seq: -1 },
     { type: "workspace.topic_read.mark_all.request", requestId, epoch: null },
+    {
+      type: "workspace.topic_read.resolve_confirmation.request",
+      requestId,
+      ...context,
+      entryId: "main-output:message:output-1",
+    },
     { type: "workspace.todo.list.request", requestId, statusFilter: "pending" },
     { type: "workspace.todo.upsert.request", requestId, ...todo, title: "Review", dueAt: null },
     {

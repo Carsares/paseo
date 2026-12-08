@@ -16,6 +16,7 @@ import { writeJsonFileAtomic } from "../atomic-file.js";
 
 const MAX_TOPIC_ENTRIES = 500;
 const NO_SEQ = -1;
+const ACCESS_CHANGED = Symbol("workspace topic access changed");
 const TopicScopeFileSchema = WorkspaceTopicReadSnapshotSchema.extend({
   workspaceId: WorkspaceTopicReadSnapshotSchema.shape.workspaceId.optional(),
   watermarkEpoch: WorkspaceTopicReadSnapshotSchema.shape.watermarkEpoch.default(null),
@@ -409,7 +410,7 @@ export class TopicReadStateStore {
     return this.mutate(scope, (current) => current, true);
   }
 
-  resolveConfirmation(key: TopicReadKey, entryId: string): Promise<TopicReadMutation> {
+  resolveConfirmation(key: TopicReadScope, entryId: string): Promise<TopicReadMutation> {
     return this.mutate({ ...key, epoch: null }, (current) => resolveOutput(current, entryId));
   }
 
@@ -583,7 +584,21 @@ export class TopicReadStateStore {
       };
       if (index < 0) snapshots.push(stored);
       else snapshots[index] = stored;
-      await writeJsonFileAtomic(filePath, { snapshots });
+      const { canContinue } = key;
+      try {
+        await writeJsonFileAtomic(
+          filePath,
+          { snapshots },
+          undefined,
+          canContinue &&
+            (() => {
+              if (!canContinue()) throw ACCESS_CHANGED;
+            }),
+        );
+      } catch (error) {
+        if (error !== ACCESS_CHANGED) throw error;
+        return { snapshot: publicSnapshot(current), changed: false, applied: false };
+      }
       return { snapshot: publicSnapshot(stored), changed: true, applied };
     });
   }

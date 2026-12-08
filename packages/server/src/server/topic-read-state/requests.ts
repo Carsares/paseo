@@ -5,6 +5,8 @@ import type {
   WorkspaceTopicReadMarkAllResponse,
   WorkspaceTopicReadMarkRequest,
   WorkspaceTopicReadMarkResponse,
+  WorkspaceTopicReadResolveConfirmationRequest,
+  WorkspaceTopicReadResolveConfirmationResponse,
   WorkspaceTopicReadUpdatedMessage,
 } from "@getpaseo/protocol/messages";
 import type { TopicReadKey, TopicReadScope, TopicReadStateStore } from "./store.js";
@@ -12,11 +14,13 @@ import type { TopicReadKey, TopicReadScope, TopicReadStateStore } from "./store.
 export type TopicReadRequest =
   | WorkspaceTopicReadGetStateRequest
   | WorkspaceTopicReadMarkRequest
+  | WorkspaceTopicReadResolveConfirmationRequest
   | WorkspaceTopicReadMarkAllRequest;
 
 type TopicReadResponse =
   | WorkspaceTopicReadGetStateResponse
   | WorkspaceTopicReadMarkResponse
+  | WorkspaceTopicReadResolveConfirmationResponse
   | WorkspaceTopicReadMarkAllResponse;
 
 export interface TopicReadRequestOptions {
@@ -52,12 +56,13 @@ export async function handleTopicReadRequest(
     );
     if (options.canContinue?.() === false)
       return errorResponse(request, "Workspace topic access changed.");
+    const [selectedScope] = scopes;
+    if (!selectedScope && request.type !== "workspace.topic_read.mark_all.request")
+      return errorResponse(request, "Workspace topic scope is unavailable.");
     const guarded = (scope: TopicReadScope) => ({ ...scope, canContinue: options.canContinue });
     switch (request.type) {
       case "workspace.topic_read.get_state.request": {
-        const scope = scopes[0];
-        if (!scope) return errorResponse(request, "Workspace topic scope is unavailable.");
-        const mutation = await options.store.refresh(guarded(scope));
+        const mutation = await options.store.refresh(guarded(selectedScope));
         await publishMutation(options, mutation, false);
         const { snapshot } = mutation;
         return {
@@ -66,9 +71,7 @@ export async function handleTopicReadRequest(
         };
       }
       case "workspace.topic_read.mark.request": {
-        const scope = scopes[0];
-        if (!scope) return errorResponse(request, "Workspace topic scope is unavailable.");
-        const mutation = await options.store.mark(guarded(scope), request);
+        const mutation = await options.store.mark(guarded(selectedScope), request);
         await publishMutation(
           options,
           mutation,
@@ -104,6 +107,28 @@ export async function handleTopicReadRequest(
         return {
           type: "workspace.topic_read.mark_all.response",
           payload: { requestId, snapshots, applied, error: null },
+        };
+      }
+      case "workspace.topic_read.resolve_confirmation.request": {
+        // Resolve only a confirmation already published in this scope's stored summary.
+        const mutation = await options.store.resolveConfirmation(
+          {
+            workspaceId: selectedScope.workspaceId,
+            mainAgentId: selectedScope.mainAgentId,
+            epoch: null,
+            canContinue: options.canContinue,
+          },
+          request.entryId,
+        );
+        await publishMutation(options, mutation, false);
+        return {
+          type: "workspace.topic_read.resolve_confirmation.response",
+          payload: {
+            requestId,
+            snapshot: forClient(mutation.snapshot),
+            applied: mutation.changed,
+            error: null,
+          },
         };
       }
     }
@@ -147,6 +172,11 @@ function errorResponse(request: TopicReadRequest, error: string): TopicReadRespo
       return {
         type: "workspace.topic_read.mark_all.response",
         payload: { requestId, snapshots: [], applied: false, error },
+      };
+    case "workspace.topic_read.resolve_confirmation.request":
+      return {
+        type: "workspace.topic_read.resolve_confirmation.response",
+        payload: { requestId, snapshot: null, applied: false, error },
       };
   }
 }

@@ -366,6 +366,7 @@ describe("workspace topics and todos", () => {
     updatedAt: now,
   };
   const mark = { ...topic, mode: "read", seq: 5 } as const;
+  const confirmation = { ...scope, entryId: "main-output:message:output-1" };
   const upsert = { ...todo, title: "Follow up", dueAt: null };
   const setStatus = { ...todo, expectedRevision: 2, status: "completed" } as const;
 
@@ -382,6 +383,7 @@ describe("workspace topics and todos", () => {
       features: features ?? {
         workspaceTopicThreads: true,
         workspaceTopicReadState: true,
+        workspaceTopicResolveConfirmation: true,
         workspaceTodos: true,
         workspaceButlerV1: true,
       },
@@ -434,6 +436,12 @@ describe("workspace topics and todos", () => {
       send: (client: DaemonClient) => client.markAllWorkspaceTopicsRead(),
       input: {},
       result: { snapshots: [] },
+    },
+    {
+      operation: "workspace.topic_read.resolve_confirmation",
+      send: (client: DaemonClient) => client.resolveWorkspaceTopicConfirmation(confirmation),
+      input: confirmation,
+      result: { snapshot: null, applied: false },
     },
     {
       operation: "workspace.todo.list",
@@ -709,6 +717,17 @@ describe("workspace topics and todos", () => {
     const { client, mock } = await connect({});
     await expect(Promise.resolve().then(() => send(client))).rejects.toThrow(
       `Update the host to use ${feature}.`,
+    );
+    expect(mock.sent).toHaveLength(0);
+  });
+
+  test("gates confirmation resolution on its own host feature", async () => {
+    const { client, mock } = await connect({
+      workspaceTopicReadState: true,
+      workspaceTopicReadEntries: true,
+    });
+    expect(() => client.resolveWorkspaceTopicConfirmation(confirmation)).toThrow(
+      "Update the host to use workspaceTopicResolveConfirmation.",
     );
     expect(mock.sent).toHaveLength(0);
   });

@@ -312,6 +312,9 @@ const INBOUND_PERMISSION = {
   "workspace.topic_read.get_state.request": "workspace.read",
   "workspace.topic_read.subscribe.request": "workspace.read",
   "workspace.topic_read.mark.request": "workspace.write",
+  "workspace.topic_read.resolve_confirmation.request": {
+    all: ["workspace.read", "workspace.write"],
+  },
   "workspace.topic_read.mark_all.request": "workspace.write",
   "workspace.todo.list.request": "workspace.read",
   "workspace.todo.upsert.request": "workspace.write",
@@ -671,6 +674,7 @@ const OUTBOUND_PERMISSION = {
   "workspace.topic_read.get_state.response": "workspace.read",
   "workspace.topic_read.subscribe.response": "workspace.read",
   "workspace.topic_read.mark.response": "workspace.write",
+  "workspace.topic_read.resolve_confirmation.response": "workspace.read",
   "workspace.topic_read.mark_all.response": "workspace.write",
   "workspace.topic_read.updated": "workspace.read",
   "workspace.todo.list.response": "workspace.read",

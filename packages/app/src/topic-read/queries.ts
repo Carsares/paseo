@@ -290,6 +290,31 @@ export async function markWorkspaceTopicReadEntryOnHost(input: {
   return response.applied === true;
 }
 
+export async function resolveWorkspaceTopicConfirmationOnHost(input: {
+  queryClient: QueryClient;
+  serverId: string;
+  workspaceId: string;
+  mainAgentId: string;
+  entryId: string;
+}): Promise<boolean> {
+  const client = getOnlineReadClient(input.serverId);
+  if (!client) return false;
+
+  const response = await client.resolveWorkspaceTopicConfirmation({
+    workspaceId: input.workspaceId,
+    mainAgentId: input.mainAgentId,
+    entryId: input.entryId,
+  });
+  if (response.error) throw new Error(response.error);
+  if (response.snapshot) {
+    applyTopicReadSnapshotToCache(input.queryClient, input.serverId, response.snapshot);
+  }
+  const resolved = response.snapshot?.summary?.entries.some(
+    (entry) => entry.entryId === input.entryId && entry.kind === "confirmation" && entry.resolved,
+  );
+  return response.applied || resolved === true;
+}
+
 export async function markAllWorkspaceTopicReadEntriesOnHost(input: {
   queryClient: QueryClient;
   serverId: string;

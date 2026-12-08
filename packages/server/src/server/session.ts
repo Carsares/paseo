@@ -295,7 +295,7 @@ import { retiredTopicDecision } from "./topic-threads/decide.js";
 import { handleDurableItemRequest } from "./durable-items/requests.js";
 import type { DurableItemStore } from "./durable-items/store.js";
 import { locateRetainedMainOutput, readTopicReadOutputs } from "./topic-read-state/outputs.js";
-import { handleTopicReadRequest, type TopicReadRequest } from "./topic-read-state/requests.js";
+import { handleTopicReadRequest } from "./topic-read-state/requests.js";
 import type { TopicReadScope, TopicReadStateStore } from "./topic-read-state/store.js";
 import { handleTodoRequest, type TodoRequest } from "./todos/requests.js";
 import type { WorkspaceTodoStore } from "./todos/store.js";
@@ -681,6 +681,9 @@ type WorkspaceUpdatePayload = Extract<
   SessionOutboundMessage,
   { type: "workspace_update" }
 >["payload"];
+type WorkspaceBootstrapSnapshot = BootstrapUpdateSnapshot &
+  Pick<FetchWorkspacesResponseEntry, "archivingAt" | "syncSeq">;
+
 interface WorkspaceUpdatesSubscriptionState {
   subscriptionId: string;
   owner: OwnedSubscription;
@@ -1213,6 +1216,15 @@ interface ArchivedRecordSnapshot {
 interface WorkspaceUpdateOptions {
   removedProjectId?: string;
   optimisticStatus?: WorkspaceDescriptorPayload["status"];
+  archivedWorkspace?: PersistedWorkspaceRecord;
+}
+
+interface WorkspaceRemoval {
+  subscription: WorkspaceUpdatesSubscriptionState;
+  workspaceId: string;
+  workspace: WorkspaceDescriptorPayload | undefined;
+  lastUpdate: WorkspaceUpdatePayload | undefined;
+  options: WorkspaceUpdateOptions | undefined;
 }
 
 function resolveDirectorySync(service: DirectorySyncService | undefined): DirectorySyncService {
@@ -2765,10 +2777,11 @@ export class Session {
       if (this.isCleanedUp) {
         return;
       }
-      await this.emitWorkspaceUpdatesForWorkspaceIds(
-        [mutation.workspaceId],
-        mutation.expectsInitialAgent ? { optimisticStatus: "running" } : undefined,
-      );
+      await this.emitWorkspaceUpdatesForWorkspaceIds([mutation.workspaceId], {
+        optimisticStatus: mutation.expectsInitialAgent ? "running" : undefined,
+        archivedWorkspace:
+          mutation.kind === "archive" ? (mutation.workspace ?? undefined) : undefined,
+      });
     } catch (error) {
       this.sessionLogger.warn(
         { err: error, workspaceId: mutation.workspaceId, mutationKind: mutation.kind },
@@ -4638,6 +4651,7 @@ export class Session {
     if (
       msg.type !== "workspace.topic_read.get_state.request" &&
       msg.type !== "workspace.topic_read.mark.request" &&
+      msg.type !== "workspace.topic_read.resolve_confirmation.request" &&
       msg.type !== "workspace.topic_read.mark_all.request"
     )
       return undefined;
@@ -4648,7 +4662,12 @@ export class Session {
         : () => this.workspaceWriteGeneration;
     const acceptedGeneration = generation();
     const readGeneration = this.workspaceReadGeneration;
+    const confirmationSignal =
+      msg.type === "workspace.topic_read.resolve_confirmation.request"
+        ? this.delivery.requestSignal
+        : undefined;
     const canContinue = () =>
+      !confirmationSignal?.aborted &&
       generation() === acceptedGeneration &&
       this.workspaceReadGeneration === readGeneration &&
       this.allowsInbound(msg);
@@ -4661,7 +4680,7 @@ export class Session {
       this.replyTopicAccessChanged(msg);
       return Promise.resolve();
     }
-    return handleTopicReadRequest(msg as TopicReadRequest, {
+    return handleTopicReadRequest(msg, {
       store: this.topicReadState,
       resolveScopes: (selector) => this.resolveTopicReadScopes(selector),
       canContinue,
@@ -10566,7 +10585,7 @@ export class Session {
   private flushBootstrappedWorkspaceUpdates(
     subscription: WorkspaceUpdatesSubscriptionState,
     options?: {
-      snapshotByWorkspaceId?: Map<string, BootstrapUpdateSnapshot>;
+      snapshotByWorkspaceId?: Map<string, WorkspaceBootstrapSnapshot>;
     },
   ): void {
     if (
@@ -10583,26 +10602,33 @@ export class Session {
     for (const payload of pending) {
       if (payload.kind === "upsert") {
         const snapshot = options?.snapshotByWorkspaceId?.get(payload.workspace.id);
-        const updateActivityAtMs = payload.workspace.activityAt
-          ? Date.parse(payload.workspace.activityAt)
-          : null;
-        const shouldEmit = shouldEmitPendingBootstrapUpdate({
-          snapshot: snapshot ?? null,
-          update: {
-            status: payload.workspace.status,
-            hasActiveMainAgent: payload.workspace.hasActiveMainAgent,
-            statusEnteredAt: payload.workspace.statusEnteredAt ?? null,
-            activityAtMs: Number.isNaN(updateActivityAtMs) ? null : updateActivityAtMs,
-          },
-        });
-        if (!shouldEmit) {
-          continue;
-        }
+        if (!this.shouldEmitBootstrappedWorkspaceUpsert(payload, snapshot)) continue;
       }
       const workspaceId = payload.kind === "upsert" ? payload.workspace.id : payload.id;
       subscription.lastEmittedByWorkspaceId.set(workspaceId, payload);
       subscription.owner.emit({ type: "workspace_update", payload });
     }
+  }
+
+  private shouldEmitBootstrappedWorkspaceUpsert(
+    { workspace, seq }: Extract<WorkspaceUpdatePayload, { kind: "upsert" }>,
+    snapshot: WorkspaceBootstrapSnapshot | undefined,
+  ): boolean {
+    if (!snapshot) return true;
+    if ((snapshot.archivingAt ?? null) !== (workspace.archivingAt ?? null)) {
+      return snapshot.syncSeq === undefined || seq === undefined || seq > snapshot.syncSeq;
+    }
+
+    const activityAtMs = workspace.activityAt ? Date.parse(workspace.activityAt) : null;
+    return shouldEmitPendingBootstrapUpdate({
+      snapshot,
+      update: {
+        status: workspace.status,
+        hasActiveMainAgent: workspace.hasActiveMainAgent,
+        statusEnteredAt: workspace.statusEnteredAt ?? null,
+        activityAtMs: Number.isNaN(activityAtMs) ? null : activityAtMs,
+      },
+    });
   }
 
   private async buildProjectDescriptor(
@@ -10863,30 +10889,18 @@ export class Session {
         filteredWorkspace,
         options?.optimisticStatus,
       );
-      const lastEmitted = subscription.lastEmittedByWorkspaceId.get(workspaceId);
+      const lastUpdate =
+        (subscription.syncEnabled && subscription.pendingUpdatesByWorkspaceId.get(workspaceId)) ||
+        subscription.lastEmittedByWorkspaceId.get(workspaceId);
       this.workspaceGitObserver.recordDescriptorState(workspaceId, nextWorkspace);
       if (!nextWorkspace) {
-        if (this.shouldSkipWorkspaceRemoval(lastEmitted, options?.removedProjectId)) {
-          continue;
-        }
-        if (this.workspaceUpdatesSubscriptions.get(subscription.subscriptionId) !== subscription) {
-          return;
-        }
-        subscription.lastEmittedByWorkspaceId.delete(workspaceId);
-        const removePayload = await this.buildWorkspaceRemoveUpdatePayload(
-          workspaceId,
-          options?.removedProjectId,
-        );
-        this.bufferOrEmitWorkspaceUpdate(
+        await this.emitWorkspaceRemoval({
           subscription,
-          this.directorySync.sequenceWorkspaceUpdate(
-            removePayload,
-            workspace ?? null,
-            workspaceId,
-            subscription.syncEnabled === true,
-            subscription.filter?.includeBackground,
-          ),
-        );
+          workspaceId,
+          workspace,
+          lastUpdate,
+          options,
+        });
         continue;
       }
 
@@ -10898,16 +10912,43 @@ export class Session {
         subscription.filter?.includeBackground,
       );
 
-      if (
-        lastEmitted &&
-        lastEmitted.kind === "upsert" &&
-        equal(lastEmitted.workspace, nextWorkspace)
-      ) {
+      if (lastUpdate?.kind === "upsert" && equal(lastUpdate.workspace, nextWorkspace)) {
         continue;
       }
 
       this.bufferOrEmitWorkspaceUpdate(subscription, nextPayload);
     }
+  }
+
+  private async emitWorkspaceRemoval(input: WorkspaceRemoval): Promise<void> {
+    const { subscription, workspaceId, workspace, lastUpdate, options } = input;
+    const { archivedWorkspace, removedProjectId } = options ?? {};
+    const { syncEnabled, filter } = subscription;
+    const skipRemoval = this.shouldSkipWorkspaceRemoval(lastUpdate, removedProjectId);
+    // Incremental bootstrap entries can omit a workspace the client already knows.
+    // In that case the shared directory can sequence a removal for a known ID.
+    const archiveCatchUp =
+      syncEnabled &&
+      !lastUpdate &&
+      !workspace &&
+      archivedWorkspace &&
+      (!archivedWorkspace.background || filter?.includeBackground);
+    if (skipRemoval && !archiveCatchUp) return;
+
+    const removal = await this.buildWorkspaceRemoveUpdatePayload(workspaceId, removedProjectId);
+    if (this.workspaceUpdatesSubscriptions.get(subscription.subscriptionId) !== subscription) {
+      return;
+    }
+    const payload = this.directorySync.sequenceWorkspaceUpdate(
+      removal,
+      workspace ?? null,
+      workspaceId,
+      syncEnabled === true,
+      filter?.includeBackground,
+    );
+    if (skipRemoval && payload.seq === undefined) return;
+    subscription.lastEmittedByWorkspaceId.delete(workspaceId);
+    this.bufferOrEmitWorkspaceUpdate(subscription, payload);
   }
 
   private applyOptimisticWorkspaceStatus(
@@ -11552,13 +11593,15 @@ export class Session {
   }
 
   private buildBootstrapSnapshot(entries: FetchWorkspacesResponseEntry[]): {
-    snapshotByWorkspaceId: Map<string, BootstrapUpdateSnapshot>;
+    snapshotByWorkspaceId: Map<string, WorkspaceBootstrapSnapshot>;
   } {
-    const snapshotByWorkspaceId = new Map<string, BootstrapUpdateSnapshot>();
+    const snapshotByWorkspaceId = new Map<string, WorkspaceBootstrapSnapshot>();
     for (const entry of entries) {
       const parsedActivity = entry.activityAt ? Date.parse(entry.activityAt) : null;
       snapshotByWorkspaceId.set(entry.id, {
         status: entry.status,
+        archivingAt: entry.archivingAt,
+        syncSeq: entry.syncSeq,
         hasActiveMainAgent: entry.hasActiveMainAgent,
         statusEnteredAt: entry.statusEnteredAt ?? null,
         activityAtMs: Number.isNaN(parsedActivity) ? null : parsedActivity,

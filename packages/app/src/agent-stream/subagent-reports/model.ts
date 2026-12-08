@@ -1266,7 +1266,8 @@ export function mapReportKindToDirectoryTab(kind: AgentReportKind): SubagentRepo
 export function buildSortedReportGroups(
   reports: readonly SubagentReportEntry[],
   sortBy: SubagentReportSortMode,
-): SubagentReportGroup[] {
+  isMainControl = false,
+): Required<SubagentReportGroup>[] {
   const buckets: Record<AgentReportKind, SubagentReportEntry[]> = {
     confirmation: [],
     proposal: [],
@@ -1274,11 +1275,12 @@ export function buildSortedReportGroups(
   };
 
   for (const report of reports) {
+    if (isMainControl && report.entrySource !== "main_output") continue;
     if (report.reportKind === "confirmation" && report.isResolved) continue;
     buckets[report.reportKind].push(report);
   }
 
-  const groups: SubagentReportGroup[] = [];
+  const groups: Required<SubagentReportGroup>[] = [];
   for (const kind of SUBAGENT_REPORT_KIND_ORDER) {
     const items = buckets[kind];
     if (items.length === 0) continue;
