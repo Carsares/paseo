@@ -42,6 +42,7 @@ afterEach(() => {
 function buildPermission(
   question: Record<string, unknown>,
   following: Record<string, unknown>[] = [],
+  structured = false,
 ): PendingPermission {
   return {
     key: "perm-1",
@@ -51,12 +52,19 @@ function buildPermission(
       provider: "claude",
       name: "AskUserQuestion",
       kind: "question",
-      input: { questions: [question, ...following] },
+      input: {
+        questions: [question, ...following],
+        ...(structured && { answerFormat: "structured" }),
+      },
     },
   };
 }
 
-function mountCard(question: Record<string, unknown>, following: Record<string, unknown>[] = []) {
+function mountCard(
+  question: Record<string, unknown>,
+  following: Record<string, unknown>[] = [],
+  structured = false,
+) {
   const onRespond = vi.fn<(response: AgentPermissionResponse) => void>();
   const container = document.createElement("div");
   document.body.appendChild(container);
@@ -64,7 +72,7 @@ function mountCard(question: Record<string, unknown>, following: Record<string, 
   act(() =>
     root.render(
       <QuestionFormCard
-        permission={buildPermission(question, following)}
+        permission={buildPermission(question, following, structured)}
         onRespond={onRespond}
         isResponding={false}
         responseError={null}
@@ -117,6 +125,29 @@ const singleSelectQuestion = {
 };
 
 describe("QuestionFormCard other answers", () => {
+  it("submits exact checked options and custom text separately for a structured form", () => {
+    const question = {
+      ...multiSelectQuestion,
+      options: [{ label: "Apple, green" }, { label: "Cherry" }],
+    };
+    const card = mountCard(question, [], true);
+
+    card.check("Apple, green");
+    card.check("Cherry");
+    card.type("Mango, ripe");
+    card.submit();
+
+    expect(card.onRespond).toHaveBeenCalledExactlyOnceWith({
+      behavior: "allow",
+      updatedInput: {
+        answerFormat: "structured",
+        questions: [question],
+        answers: { Fruits: "Apple, green, Cherry, Mango, ripe" },
+        answerSelections: [{ selected: [0, 1], other: "Mango, ripe" }],
+      },
+    });
+  });
+
   it("keeps checked options when the other answer is typed afterwards (multi-select)", () => {
     const card = mountCard(multiSelectQuestion);
 

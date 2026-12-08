@@ -10,6 +10,8 @@ import {
   type Client,
   type AgentCapabilities,
   type ContentBlock,
+  type CreateElicitationRequest,
+  type CreateElicitationResponse,
   type NewSessionResponse,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
@@ -34,6 +36,7 @@ import type {
   RunAcpProviderOptions,
 } from "../acp.js";
 import { standardToolCallDetail } from "./tool-call-detail.js";
+import { parseQuestionForm } from "./elicitation.js";
 import {
   PROVIDER_PROTOCOL_VERSION,
   ProviderEventSchema,
@@ -381,9 +384,9 @@ interface StartRuntimeOptions {
 }
 
 interface PendingPermission {
-  request: RequestPermissionRequest;
   turnId: string | undefined;
-  resolve(response: RequestPermissionResponse): void;
+  respond(response: ProviderPermissionResponse): void;
+  cancel(): void;
 }
 
 type DeferredTurnOutcome =
@@ -526,7 +529,9 @@ class AcpRuntime {
         runtime.call(
           runtime.connection.initialize({
             protocolVersion: PROTOCOL_VERSION,
-            clientCapabilities: {},
+            clientCapabilities: options.options.acpOptions?.questionToolName
+              ? { elicitation: { form: {} } }
+              : {},
             clientInfo: { name: "paseo", version: "1" },
           }),
         ),
@@ -563,6 +568,9 @@ class AcpRuntime {
     this.transformers = options.options.transformers ?? [];
     const client: Client = {
       requestPermission: (request) => this.requestPermission(request),
+      ...(options.options.acpOptions?.questionToolName
+        ? { createElicitation: (request) => this.createElicitation(request) }
+        : {}),
       sessionUpdate: (notification) => {
         const wireSeq = this.sessionUpdateWireSeqs.shift() ?? ++this.incomingWireSeq;
         return this.enqueueNotification(() => this.sessionUpdate(notification, wireSeq));
@@ -1001,34 +1009,21 @@ class AcpRuntime {
     if (!pending) return;
     const active = this.activePrompt;
     if (active?.cancelling && pending.turnId === active.turnId) return;
-    const selected = selectPermissionOption(pending.request.options, response);
-    if (response.selectedActionId !== undefined && !selected) {
-      throw new Error(
-        `ACP permission action '${response.selectedActionId}' does not exist or does not match '${response.behavior}' behavior`,
-      );
-    }
-    this.resolvePermission(permissionId, pending, {
-      outcome: selected
-        ? { outcome: "selected", optionId: selected.optionId }
-        : { outcome: "cancelled" },
-    });
+    pending.respond(response);
+    this.resolvePermission(permissionId);
   }
 
   private finishTurnPermissions(turnId: string): void {
     for (const [permissionId, pending] of this.permissions) {
       if (pending.turnId === turnId) {
-        this.resolvePermission(permissionId, pending, { outcome: { outcome: "cancelled" } });
+        pending.cancel();
+        this.resolvePermission(permissionId);
       }
     }
   }
 
-  private resolvePermission(
-    permissionId: string,
-    pending: PendingPermission,
-    response: RequestPermissionResponse,
-  ): void {
+  private resolvePermission(permissionId: string): void {
     this.permissions.delete(permissionId);
-    pending.resolve(response);
     this.emit({
       type: "session.permission_resolved",
       sessionId: this.options.boundarySessionId,
@@ -1359,7 +1354,12 @@ class AcpRuntime {
     if (this.closing || this.processFailed || this.activePrompt?.cancelling) {
       return { outcome: { outcome: "cancelled" } };
     }
+    const questionToolName = this.options.options.acpOptions?.questionToolName;
+    const toolName =
+      request.toolCall.name ?? this.toolCalls.get(request.toolCall.toolCallId)?.source.name;
+    const isQuestionTool = questionToolName !== undefined && toolName === questionToolName;
     if (
+      !isQuestionTool &&
       this.autoAccept &&
       request.sessionId === this.nativeSessionId &&
       this.nativeModeId() === this.options.options.acpOptions?.autoAcceptMode?.nativeMode
@@ -1376,7 +1376,23 @@ class AcpRuntime {
     const permissionId = `permission:${request.toolCall.toolCallId}`;
     const { presentation } = this.presentToolCall(request.toolCall);
     return new Promise((resolve) => {
-      this.permissions.set(permissionId, { request, resolve, turnId: this.activePrompt?.turnId });
+      this.permissions.set(permissionId, {
+        turnId: this.activePrompt?.turnId,
+        cancel: () => resolve({ outcome: { outcome: "cancelled" } }),
+        respond: (response) => {
+          const selected = selectPermissionOption(request.options, response);
+          if (response.selectedActionId !== undefined && !selected) {
+            throw new Error(
+              `ACP permission action '${response.selectedActionId}' does not exist or does not match '${response.behavior}' behavior`,
+            );
+          }
+          resolve({
+            outcome: selected
+              ? { outcome: "selected", optionId: selected.optionId }
+              : { outcome: "cancelled" },
+          });
+        },
+      });
       if (this.activePrompt?.deferred) this.scheduleDeferredSettle();
       this.emit({
         type: "session.permission",
@@ -1393,6 +1409,61 @@ class AcpRuntime {
             label: option.name,
             behavior: option.kind.startsWith("allow") ? "allow" : "deny",
           })),
+        },
+      });
+    });
+  }
+
+  private async createElicitation(
+    request: CreateElicitationRequest,
+  ): Promise<CreateElicitationResponse> {
+    await this.notificationLane;
+    const active = this.activePrompt;
+    if (this.closing || this.processFailed || active?.cancelling) return { action: "cancel" };
+    if (!active || this.replayWindow || !("sessionId" in request)) return { action: "decline" };
+    if (request.sessionId !== this.nativeSessionId) {
+      return { action: "decline" };
+    }
+    const { toolCallId } = request;
+    const name = this.options.options.acpOptions?.questionToolName;
+    if (typeof toolCallId !== "string" || !name) return { action: "decline" };
+    if (this.toolCalls.get(toolCallId)?.source.name !== name) return { action: "decline" };
+    const form = parseQuestionForm(request);
+    if (!form) return { action: "decline" };
+
+    const permissionId = `question:${toolCallId}`;
+    if (this.permissions.has(permissionId)) return { action: "decline" };
+    return new Promise((resolve) => {
+      this.permissions.set(permissionId, {
+        turnId: active.turnId,
+        cancel: () => resolve({ action: "cancel" }),
+        respond: (response) => {
+          const answer = form.respond(response);
+          if (answer.answers) {
+            const { source, presentation } = this.presentToolCall({
+              toolCallId,
+              rawOutput: { answers: answer.answers },
+            });
+            this.toolCalls.set(toolCallId, { source, presentation });
+            this.emit({
+              type: "timeline.item",
+              sessionId: this.options.boundarySessionId,
+              item: toolTimelineItem(presentation),
+            });
+          }
+          resolve(answer.response);
+        },
+      });
+      if (active.deferred) this.scheduleDeferredSettle();
+      this.emit({
+        type: "session.permission",
+        sessionId: this.options.boundarySessionId,
+        request: {
+          id: permissionId,
+          name,
+          title: request.message,
+          kind: "question",
+          input: { answerFormat: "structured", questions: form.questions },
         },
       });
     });
@@ -1792,7 +1863,7 @@ class AcpRuntime {
 
   private settlePendingWork(failureMessage?: string): void {
     for (const permission of this.permissions.values()) {
-      permission.resolve({ outcome: { outcome: "cancelled" } });
+      permission.cancel();
     }
     this.permissions.clear();
     if (this.activePrompt?.deferred) {

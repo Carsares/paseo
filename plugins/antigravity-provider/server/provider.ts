@@ -151,6 +151,7 @@ export function createAntigravityProvider(): ProviderRegistration {
     icon: "icon.svg",
     command,
     acpOptions: {
+      questionToolName: "ask_question",
       // agy 1.5.14 lists thinking options for the selected model only, and none for Orchestrator.
       perModelThinkingOptions: true,
       waitForInitialCommands: true,

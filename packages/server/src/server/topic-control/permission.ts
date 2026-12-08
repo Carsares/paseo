@@ -1,6 +1,8 @@
 import type { TopicControlPermissionView } from "@getpaseo/protocol";
+import { z } from "zod";
 import type { AgentPermissionRequest, AgentPermissionResponse } from "../agent/agent-sdk-types.js";
 import { isMainControlWritePermissionBlocked } from "../agent/hierarchy-policy.js";
+import { PermissionResponseAdmissionError } from "../agent/permission-response.js";
 
 type Action = Extract<TopicControlPermissionView, { visibility: "actionable" }>["actions"][number];
 
@@ -159,9 +161,73 @@ export function normalizeTopicPermissionResponse(
   }
   if (!action) return;
   if (request.kind !== "question") return { behavior: "allow", selectedActionId };
+  if (request.input?.answerFormat === "structured") {
+    const structured = admitStructuredQuestionResponse(request, response);
+    return { ...structured, selectedActionId };
+  }
   const answers = response.updatedInput?.answers;
   if (!answers || typeof answers !== "object" || Array.isArray(answers)) return;
   return questionResponse(request, selectedActionId, new Map(Object.entries(answers)), "legacy");
+}
+
+const structuredQuestionSchema = z.object({
+  options: z.array(z.unknown()),
+  multiSelect: z.boolean(),
+  allowOther: z.boolean(),
+});
+const structuredAnswerSchema = z.object({
+  selected: z.array(z.int().nonnegative()),
+  other: z
+    .string()
+    .max(4096)
+    .refine((text) => !text.includes("\0")),
+});
+
+export function admitStructuredQuestionResponse(
+  request: AgentPermissionRequest,
+  response: AgentPermissionResponse,
+): AgentPermissionResponse {
+  if (
+    response.behavior !== "allow" ||
+    request.kind !== "question" ||
+    request.input?.answerFormat !== "structured"
+  ) {
+    return response;
+  }
+  const raw = response.updatedInput?.answerSelections;
+  if (raw === undefined) {
+    throw new PermissionResponseAdmissionError(
+      "permission_response_rejected",
+      "Update the Paseo app to answer this question.",
+    );
+  }
+  const fields = z.array(structuredQuestionSchema).parse(request.input.questions);
+  const result = z.array(structuredAnswerSchema).safeParse(raw);
+  const valid =
+    result.success &&
+    result.data.length === fields.length &&
+    result.data.every(({ selected, other }, index) => {
+      const { options, multiSelect, allowOther } = fields[index];
+      const answerCount = selected.length + Number(other.length > 0);
+      return (
+        answerCount > 0 &&
+        (multiSelect || answerCount === 1) &&
+        (allowOther || other.length === 0) &&
+        new Set(selected).size === selected.length &&
+        selected.every((option) => option < options.length)
+      );
+    });
+  if (!valid) {
+    throw new PermissionResponseAdmissionError(
+      "permission_response_rejected",
+      "The selected answers do not match this question.",
+    );
+  }
+  return {
+    behavior: "allow",
+    selectedActionId: response.selectedActionId,
+    updatedInput: { answerSelections: result.data },
+  };
 }
 
 function blocksLegacyCodexFileApproval(request: AgentPermissionRequest): boolean {

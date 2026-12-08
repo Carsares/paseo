@@ -694,6 +694,246 @@ describe("runAcpProvider", () => {
     }
   });
 
+  it("waits for a structured question answer in full access and replays only the conversation", async () => {
+    const tool = {
+      sessionUpdate: "tool_call",
+      toolCallId: "question-tool",
+      name: "ask_question",
+      title: "Run ask_question",
+      status: "in_progress",
+    };
+    const form = {
+      sessionId: "connector-session",
+      toolCallId: tool.toolCallId,
+      mode: "form",
+      message: "The agent has 3 questions.",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: {
+            type: "string",
+            title: "Color?",
+            oneOf: [
+              { const: "1", title: "Blue" },
+              { const: "2", title: "Red" },
+            ],
+          },
+          q2: {
+            type: "array",
+            title: "Directions?",
+            items: {
+              anyOf: [
+                { const: "3", title: "N, NE" },
+                { const: "1", title: "East" },
+              ],
+            },
+          },
+          q2_other: { type: "string", title: "Other" },
+          q3: {
+            type: "string",
+            title: "Custom?",
+            oneOf: [
+              { const: "1", title: "Green" },
+              { const: "2", title: "Yellow" },
+            ],
+          },
+          q3_other: { type: "string", title: "Other" },
+        },
+      },
+    };
+    const results: unknown[] = [];
+    let replayAnswer: Promise<unknown> | undefined;
+    const configOptions = [
+      {
+        id: "mode",
+        name: "Mode",
+        category: "mode",
+        type: "select",
+        currentValue: "default",
+        options: [{ value: "default", name: "Default" }],
+      },
+    ];
+    const harness = connectorHarness({
+      capabilities: { loadSession: true },
+      configOptions,
+      handleRequest(runtime, request) {
+        if (request.method === "session/prompt") {
+          runtime.notify("session/update", { sessionId: form.sessionId, update: tool });
+          void runtime.request("elicitation/create", form).then((result) => {
+            results.push(result);
+            runtime.notify("session/update", {
+              sessionId: form.sessionId,
+              update: { ...tool, sessionUpdate: "tool_call_update", status: "completed" },
+            });
+            runtime.respond(request, { stopReason: "end_turn" });
+            return undefined;
+          });
+          return true;
+        }
+        if (request.method === "session/load") {
+          replayAnswer = runtime.request("elicitation/create", form);
+          runtime.notify("session/update", {
+            sessionId: form.sessionId,
+            update: {
+              ...tool,
+              status: "completed",
+              rawOutput: {
+                answers: {
+                  "Color?": "Blue",
+                  "Directions?": "N, NE, East, S, SW",
+                  "Custom?": "Cerulean",
+                },
+              },
+            },
+          });
+          runtime.respond(request, { configOptions });
+          return true;
+        }
+        return false;
+      },
+    });
+    const connection = await runAcpProvider({
+      id: "question-test",
+      label: "Question Test",
+      connector: harness.connector,
+      acpOptions: {
+        questionToolName: "ask_question",
+        autoAcceptMode: {
+          mode: { id: "full-access", label: "Full access" },
+          nativeMode: "default",
+          default: true,
+        },
+      },
+    }).connect({
+      versions: [1],
+      capabilities: ["prompt.message", "permission", "session.persistence"],
+    });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    try {
+      const open = openInput();
+      await connection.send(open);
+      await waitForEvent(events, (event) => event.type === "session.ready");
+      expect(harness.instances[1]!.requests[0]?.params).toMatchObject({
+        clientCapabilities: { elicitation: { form: {} } },
+      });
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "session.config",
+          config: expect.objectContaining({ mode: "full-access" }),
+        }),
+      );
+      await connection.send({
+        type: "session.prompt",
+        sessionId: open.sessionId,
+        prompt: {
+          clientMessageId: "ask",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "Ask" }] },
+        },
+      });
+      const permission = await waitForEvent(events, (event) => event.type === "session.permission");
+      expect(permission).toMatchObject({
+        request: {
+          id: "question:question-tool",
+          kind: "question",
+          input: {
+            answerFormat: "structured",
+            questions: [
+              {
+                header: "Color?",
+                question: "Color?",
+                options: [{ label: "Blue" }, { label: "Red" }],
+                multiSelect: false,
+                allowOther: false,
+              },
+              {
+                header: "Directions?",
+                options: [{ label: "N, NE" }, { label: "East" }],
+                multiSelect: true,
+                allowOther: true,
+              },
+              { header: "Custom?", multiSelect: false, allowOther: true },
+            ],
+          },
+        },
+      });
+      expect(results).toEqual([]);
+      await connection.send({
+        type: "session.permission",
+        sessionId: open.sessionId,
+        permissionId: "question:question-tool",
+        response: {
+          behavior: "allow",
+          updatedInput: {
+            answerSelections: [
+              { selected: [0], other: "" },
+              { selected: [0, 1], other: "S, SW" },
+              { selected: [], other: "Cerulean" },
+            ],
+          },
+        },
+      });
+      await waitForEvent(
+        events,
+        (event) => event.type === "session.turn" && event.state === "completed",
+      );
+      expect(results).toEqual([
+        {
+          action: "accept",
+          content: { q1: "1", q2: ["3", "1"], q2_other: "S, SW", q3_other: "Cerulean" },
+        },
+      ]);
+      expect(events).toContainEqual({
+        type: "session.permission_resolved",
+        sessionId: open.sessionId,
+        permissionId: "question:question-tool",
+      });
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "timeline.item",
+          item: expect.objectContaining({
+            id: tool.toolCallId,
+            status: "completed",
+            detail: expect.objectContaining({
+              output: {
+                answers: {
+                  "Color?": "Blue",
+                  "Directions?": "N, NE, East, S, SW",
+                  "Custom?": "Cerulean",
+                },
+              },
+            }),
+          }),
+        }),
+      );
+      const opened = events.find((event) => event.type === "session.opened");
+      if (!opened) throw new Error("Expected an opened session");
+      await connection.send({
+        ...open,
+        requestId: "replay",
+        sessionId: "replayed-session",
+        persistence: opened.persistence,
+        history: "replay",
+      });
+      await waitForEvent(
+        events,
+        (event) => event.type === "session.ready" && event.sessionId === "replayed-session",
+      );
+      await expect(replayAnswer).resolves.toEqual({ action: "decline" });
+      expect(events.filter((event) => event.type === "session.permission")).toEqual([permission]);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "timeline.item",
+          sessionId: "replayed-session",
+          item: expect.objectContaining({ id: tool.toolCallId, status: "completed" }),
+        }),
+      );
+    } finally {
+      await connection.close();
+    }
+  });
+
   it("auto-accepts ordinary permissions only in the unattended mode and refuses to switch while busy", async () => {
     const modeConfig = {
       id: "mode",

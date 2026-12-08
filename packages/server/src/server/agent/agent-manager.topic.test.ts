@@ -1426,6 +1426,95 @@ test("a daemon-prepared user timeline row cannot authorize its own turn", async 
   }
 });
 
+test.each([false, true])(
+  "structured question answers are validated and reach the provider (topic workspace: %s)",
+  async (withTopic) => {
+    const antigravity = createTestAgentClient("antigravity");
+    const create = antigravity.createSession.bind(antigravity);
+    const subscriber = Promise.withResolvers<(event: AgentStreamEvent) => void>();
+    const request: AgentPermissionRequest = {
+      id: "structured-question",
+      provider: "antigravity",
+      name: "ask_question",
+      kind: "question",
+      input: {
+        answerFormat: "structured",
+        questions: [
+          {
+            header: "Color",
+            question: "Which color?",
+            options: [{ label: "Light, blue" }, { label: "Red" }],
+            allowOther: true,
+            multiSelect: true,
+          },
+        ],
+      },
+    };
+    const respond = vi.fn<AgentSession["respondToPermission"]>();
+    vi.spyOn(antigravity, "createSession").mockImplementation(async (...args) => {
+      const session = await create(...args);
+      const subscribe = session.subscribe.bind(session);
+      session.subscribe = (callback) => {
+        subscriber.resolve(callback);
+        return subscribe(callback);
+      };
+      session.respondToPermission = respond;
+      return session;
+    });
+    const daemon = await createTestPaseoDaemon({ agentClients: { antigravity } });
+    const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+    try {
+      await client.connect();
+      const { mainAgent } = await client.createWorkspace({
+        source: { kind: "directory", path: daemon.staticDir },
+        title: "Structured question",
+        ...(withTopic && { topic: { hideFromModel: true } }),
+        mainAgent: { config: { provider: "antigravity", cwd: daemon.staticDir } },
+      });
+      if (!mainAgent) throw new Error("Missing Main Control");
+      const manager = daemon.daemon.agentManager;
+      await (
+        await startAgentRun(manager, mainAgent.id, "Open session", createTestLogger())
+      ).started;
+      const publish = await subscriber.promise;
+      publish({ type: "permission_requested", provider: "antigravity", request });
+      await expect
+        .poll(() => manager.getPendingPermissions(mainAgent.id).map(({ id }) => id))
+        .toEqual([request.id]);
+      const answerSelections = [{ selected: [0, 1], other: "Green, dark" }];
+      await expect(
+        client.respondToPermissionAndWait(mainAgent.id, request.id, {
+          behavior: "allow",
+          updatedInput: { answers: { Color: "Light, blue, Red, Green, dark" } },
+        }),
+      ).rejects.toThrow("Update the Paseo app");
+      await expect(
+        client.respondToPermissionAndWait(mainAgent.id, request.id, {
+          behavior: "allow",
+          updatedInput: { answerSelections: [{ selected: [2], other: "" }] },
+        }),
+      ).rejects.toThrow("The selected answers do not match");
+      expect(respond).not.toHaveBeenCalled();
+      expect(manager.getPendingPermissions(mainAgent.id).map(({ id }) => id)).toEqual([request.id]);
+      await client.respondToPermissionAndWait(mainAgent.id, request.id, {
+        behavior: "allow",
+        updatedInput: {
+          answers: { Color: "Light, blue, Red, Green, dark" },
+          answerSelections,
+        },
+      });
+      expect(respond).toHaveBeenCalledExactlyOnceWith(request.id, {
+        behavior: "allow",
+        selectedActionId: undefined,
+        updatedInput: { answerSelections },
+      });
+    } finally {
+      await client.close();
+      await daemon.close();
+    }
+  },
+);
+
 test.each([
   { entry: "top-level send without a human marker", humanInitiated: undefined, expected: false },
   { entry: "Butler dispatch", humanInitiated: false, expected: false },

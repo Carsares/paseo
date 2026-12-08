@@ -261,6 +261,7 @@ import {
 } from "../topic-control/store.js";
 import { PermissionResponseAdmissionError } from "./permission-response.js";
 import {
+  admitStructuredQuestionResponse,
   cardFileChangeSummary,
   isFileChange,
   normalizeTopicPermissionResponse,
@@ -14838,8 +14839,8 @@ export class AgentManager {
   }): Promise<AgentPermissionResponse> {
     const { agent, request, binding, observer, checkPermission, owner } = input;
     const requestId = request.id;
-    let response = input.response;
     checkPermission();
+    let response = input.response;
     const workspace =
       agent.workspaceId && (await this.getWorkspaceForTopicPolicy(agent.workspaceId));
     if (binding || (workspace && workspace.topic)) {
@@ -14850,6 +14851,8 @@ export class AgentManager {
           "This permission exceeds the current topic request.",
         );
       response = scoped;
+    } else {
+      response = admitStructuredQuestionResponse(request, response);
     }
     checkPermission();
     const active = binding && this.getActiveTopicControlTurn(agent.id);

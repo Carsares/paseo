@@ -435,11 +435,20 @@ export function QuestionFormCard({
   const handleSubmit = useCallback(() => {
     if (!questions || !allAnswered || isResponding) return;
     setRespondingAction("submit");
+    const input = permission.request.input;
+    const answerSelections =
+      input?.answerFormat === "structured"
+        ? questions.map((_, index) => ({
+            selected: Array.from(selections[index] ?? []),
+            other: otherTexts[index]?.trim() ?? "",
+          }))
+        : undefined;
     onRespond({
       behavior: "allow",
       updatedInput: {
-        ...permission.request.input,
+        ...input,
         answers: buildQuestionFormAnswers(questions, selections, otherTexts),
+        ...(answerSelections && { answerSelections }),
       },
     });
   }, [
