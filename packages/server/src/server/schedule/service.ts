@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { Logger } from "pino";
 import type { AgentManager } from "../agent/agent-manager.js";
 import type { AgentSessionConfig, AgentTimelineItem } from "../agent/agent-sdk-types.js";
-import type { AgentStorage } from "../agent/agent-storage.js";
+import type { AgentStorage, StoredAgentRecord } from "../agent/agent-storage.js";
 import { curateAgentActivity } from "../agent/activity-curator.js";
 import { ensureAgentLoaded } from "../agent/agent-loading.js";
 import { startAgentRun, type AgentRunController } from "../agent/agent-prompt.js";
@@ -162,6 +162,34 @@ class MainControlScheduleTargetError extends ScheduleStateConflictError {
 }
 
 class ScheduleSessionUnavailableError extends Error {}
+
+function unavailableReusableSession() {
+  return new ScheduleSessionUnavailableError(
+    "The plan's session is unavailable. Reset the plan's execution mode to start a new session.",
+  );
+}
+
+function matchesReusableSessionBinding(
+  record: StoredAgentRecord,
+  workspaceId: string,
+  labels: Record<string, string>,
+): boolean {
+  return (
+    !record.archivedAt &&
+    record.workspaceId === workspaceId &&
+    record.labels?.["paseo.schedule-id"] === labels["paseo.schedule-id"] &&
+    record.labels["paseo.schedule-generation"] === labels["paseo.schedule-generation"]
+  );
+}
+
+function awaitingClaudeFirstPromptSwitchId(record: StoredAgentRecord): string | null {
+  return record.provider === "claude" &&
+    record.awaitingClaudeFirstPrompt === true &&
+    !record.persistence &&
+    record.runtimeInfo?.sessionId === null
+    ? record.timelinePrefixSwitchId || null
+    : null;
+}
 
 type ReusableScheduleTarget = Extract<ScheduleTarget, { type: "new-agent" }>;
 
@@ -442,6 +470,10 @@ interface ActiveReusableRun {
   agentId?: string;
   canceled: boolean;
   terminal: boolean;
+}
+
+interface ReusableSessionAdmission {
+  admitScheduledSession(record: StoredAgentRecord | null): void;
 }
 
 export interface ScheduleServiceOptions {
@@ -1722,10 +1754,10 @@ export class ScheduleService {
     const { workspaceId } = workspace;
     await this.assertWorkspaceAutomationAllowed?.(workspaceId);
 
-    const record = await this.findReusableSessionAgent(session.agentId, workspaceId, labels);
+    const reusableAgent = await this.findReusableSessionAgent(session.agentId, workspaceId, labels);
     let agentId: string;
-    if (record) {
-      agentId = record.id;
+    if (reusableAgent) {
+      agentId = reusableAgent.id;
       try {
         await ensureAgentLoaded(agentId, {
           agentManager: this.agentManager,
@@ -1763,6 +1795,22 @@ export class ScheduleService {
     }
     await this.recordReusableSession(scheduleId, runId, { workspaceId, agentId });
     if (active.canceled) throw new Error("Scheduled run canceled");
+    const firstPromptSwitchId = reusableAgent?.firstPromptSwitchId;
+    if (firstPromptSwitchId) {
+      return this.streamReusableScheduleRun(scheduleId, active, agentId, prompt, {
+        admitScheduledSession(latest) {
+          if (active.canceled) throw new Error("Scheduled run canceled");
+          if (
+            !latest ||
+            !matchesReusableSessionBinding(latest, workspaceId, labels) ||
+            awaitingClaudeFirstPromptSwitchId(latest) !== firstPromptSwitchId
+          ) {
+            throw unavailableReusableSession();
+          }
+          active.agentId = agentId;
+        },
+      });
+    }
     active.agentId = agentId;
     return this.streamReusableScheduleRun(scheduleId, active, agentId, prompt);
   }
@@ -1782,19 +1830,11 @@ export class ScheduleService {
             agent.labels["paseo.schedule-generation"] === labels["paseo.schedule-generation"],
         );
     if (!agentId && !record) return null;
-    if (
-      !record ||
-      record.archivedAt ||
-      record.workspaceId !== workspaceId ||
-      record.labels?.["paseo.schedule-id"] !== scheduleId ||
-      record.labels["paseo.schedule-generation"] !== labels["paseo.schedule-generation"] ||
-      !record.persistence
-    ) {
-      throw new ScheduleSessionUnavailableError(
-        "The plan's session is unavailable. Reset the plan's execution mode to start a new session.",
-      );
+    if (record && matchesReusableSessionBinding(record, workspaceId, labels)) {
+      const firstPromptSwitchId = awaitingClaudeFirstPromptSwitchId(record);
+      if (record.persistence || firstPromptSwitchId) return { id: record.id, firstPromptSwitchId };
     }
-    return record;
+    throw unavailableReusableSession();
   }
 
   private async reserveReusableSession(
@@ -1858,6 +1898,7 @@ export class ScheduleService {
     active: ActiveReusableRun,
     agentId: string,
     prompt: string,
+    admission?: ReusableSessionAdmission,
   ): Promise<ScheduleExecutionResult> {
     const { runId } = active;
     const process = new Map([["prompt", `Prompt: ${prompt}`]]);
@@ -1879,6 +1920,7 @@ export class ScheduleService {
       for await (const event of this.agentManager.streamAgent(agentId, prompt, {
         clientMessageId: runId,
         idleOnly: true,
+        ...admission,
       })) {
         if (event.type === "turn_started") {
           providerTurnId = event.turnId;

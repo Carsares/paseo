@@ -68,6 +68,17 @@ function projectRestartMainControlTopic(agent: ManagedAgent, existing: StoredAge
   return canRetainRestartTopic(agent, existing) ? existing?.restartMainControlTopic : undefined;
 }
 
+function projectAwaitingClaudeFirstPrompt(
+  record: StoredAgentRecord,
+  existing: StoredAgentRecord | null,
+  switchId: string | null | undefined,
+  claudeCliSwitch: boolean,
+): boolean | undefined {
+  if (record.provider !== "claude" || !record.timelinePrefixSwitchId) return undefined;
+  if (record.persistence || typeof record.runtimeInfo?.sessionId === "string") return false;
+  return switchId === undefined ? existing?.awaitingClaudeFirstPrompt : claudeCliSwitch;
+}
+
 const restartMainControlTopicSchema = z.object({
   workspaceId: z.string().min(1),
   topicKey: z.string().min(1),
@@ -184,6 +195,7 @@ const RAW_STORED_AGENT_SCHEMA = z.object({
   persistence: PERSISTENCE_HANDLE_SCHEMA,
   confirmedRewinds: z.array(confirmedRewindSchema).optional(),
   timelinePrefixSwitchId: z.string().nullable().optional(),
+  awaitingClaudeFirstPrompt: z.boolean().optional(),
   pendingProviderSwitch: z
     .object({
       target: AgentProviderSwitchRequestMessageSchema.pick({
@@ -912,6 +924,7 @@ export class AgentStorage {
       internal?: boolean;
       requireWritable?: boolean;
       timelinePrefixSwitchId?: string | null;
+      claudeCliSwitch?: true;
       clearPendingProviderSwitch?: true;
       providerSwitchFailure?: StoredAgentRecord["providerSwitchFailure"];
       confirmedRewind?: ConfirmedRewind;
@@ -927,6 +940,7 @@ export class AgentStorage {
     const hasInternalOverride =
       options !== undefined && Object.prototype.hasOwnProperty.call(options, "internal");
     const switchId = options?.timelinePrefixSwitchId;
+    const claudeCliSwitch = options?.claudeCliSwitch === true;
     const clearPendingProviderSwitch = options?.clearPendingProviderSwitch;
     const providerSwitchFailure = options?.providerSwitchFailure;
     const replaceProviderSwitchFailure = clearPendingProviderSwitch || switchId !== undefined;
@@ -955,6 +969,12 @@ export class AgentStorage {
         record.archivedAt = existing?.archivedAt;
         record.timelinePrefixSwitchId =
           switchId === undefined ? existing?.timelinePrefixSwitchId : switchId;
+        record.awaitingClaudeFirstPrompt = projectAwaitingClaudeFirstPrompt(
+          record,
+          existing,
+          switchId,
+          claudeCliSwitch,
+        );
         record.pendingProviderSwitch = clearPendingProviderSwitch
           ? undefined
           : existing?.pendingProviderSwitch;

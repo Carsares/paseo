@@ -1262,11 +1262,14 @@ export function mapReportKindToDirectoryTab(kind: AgentReportKind): SubagentRepo
  * - Read confirmation reports keep their place in the directory with `hasWarning = false`.
  * - Deterministically replied confirmation reports (`isResolved = true`) are removed from the
  *   directory while preserving the original message in the conversation stream.
+ * - When `mainOutputOnly` is true (modern Main Control hosts advertising
+ *   `workspaceTopicReadEntries`), raw `subagent_report` entries are excluded so the directory
+ *   only shows authoritative `main_output` entries.
  */
 export function buildSortedReportGroups(
   reports: readonly SubagentReportEntry[],
   sortBy: SubagentReportSortMode,
-  isMainControl = false,
+  mainOutputOnly = false,
 ): Required<SubagentReportGroup>[] {
   const buckets: Record<AgentReportKind, SubagentReportEntry[]> = {
     confirmation: [],
@@ -1275,7 +1278,7 @@ export function buildSortedReportGroups(
   };
 
   for (const report of reports) {
-    if (isMainControl && report.entrySource !== "main_output") continue;
+    if (mainOutputOnly && report.entrySource !== "main_output") continue;
     if (report.reportKind === "confirmation" && report.isResolved) continue;
     buckets[report.reportKind].push(report);
   }

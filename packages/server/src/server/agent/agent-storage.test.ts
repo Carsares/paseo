@@ -368,6 +368,39 @@ describe("AgentStorage", () => {
     expect(persisted.config?.providerOptions).toEqual({ allowedTools: ["Read"] });
   });
 
+  test("persists a Claude CLI switch until its provider handle is saved", async () => {
+    const id = "claude-switch";
+    const waiting = createManagedAgent({
+      id,
+      runtimeInfo: { provider: "claude", sessionId: null },
+    });
+    await storage.applySnapshot(createManagedAgent({ id, provider: "codex" }));
+    await storage.applySnapshot(waiting, {
+      timelinePrefixSwitchId: "switch",
+      claudeCliSwitch: true,
+    });
+    await storage.applySnapshot(waiting);
+
+    const reopened = new AgentStorage(storagePath, logger);
+    await expect(reopened.get(id)).resolves.toMatchObject({
+      timelinePrefixSwitchId: "switch",
+      awaitingClaudeFirstPrompt: true,
+      persistence: null,
+    });
+    const handle = { provider: "claude", sessionId: "native-session" };
+    await reopened.applySnapshot(createManagedAgent({ id, persistence: handle }));
+    const persisted = new AgentStorage(storagePath, logger);
+    await expect(persisted.get(id)).resolves.toMatchObject({
+      awaitingClaudeFirstPrompt: false,
+      persistence: handle,
+    });
+    await persisted.applySnapshot(waiting);
+    await expect(persisted.get(id)).resolves.toMatchObject({
+      awaitingClaudeFirstPrompt: false,
+      persistence: null,
+    });
+  });
+
   test("applySnapshot stores and reloads composer values as providerOptions", async () => {
     await storage.applySnapshot(
       createManagedAgent({

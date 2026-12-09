@@ -2069,6 +2069,41 @@ test("a deferred provider switch wins the next send and keeps the original agent
   }
 });
 
+test("rolling back a Claude CLI switch restores the previous agent record", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "paseo-claude-switch-rollback-"));
+  const directory = join(cwd, "agents");
+  const storage = new AgentStorage(directory, logger);
+  const claude = new TestAgentClient("claude");
+  const createClaudeSession = claude.createSession.bind(claude);
+  vi.spyOn(claude, "createSession").mockImplementation(async (config) => {
+    const session = await createClaudeSession(config);
+    vi.spyOn(session, "describePersistence").mockReturnValue(null);
+    vi.spyOn(session, "getRuntimeInfo").mockResolvedValue({ provider: "claude", sessionId: null });
+    return session;
+  });
+  const manager = new AgentManager({
+    clients: { codex: new TestAgentClient(), claude },
+    logger,
+    registry: storage,
+  });
+  const { id, session } = await manager.createAgent({ cwd, provider: "codex" }, undefined, {
+    workspaceId: undefined,
+  });
+  try {
+    const previous = await storage.get(id);
+    vi.spyOn(session!, "close").mockRejectedValueOnce(new Error("Close failed"));
+    await expect(
+      manager.switchAgentProvider(id, { provider: "claude", context: "blank" }),
+    ).rejects.toThrow("Close failed");
+    expect(manager.getAgent(id)?.session).toBe(session);
+    await expect(new AgentStorage(directory, logger).get(id)).resolves.toEqual(previous);
+  } finally {
+    await manager.closeAgent(id);
+    await manager.flush();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test.each(["handoff", "blank"] as const)(
   "a deferred %s switch recovers from persisted history with the source provider unavailable",
   async (context) => {

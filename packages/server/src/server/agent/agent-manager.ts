@@ -576,6 +576,10 @@ type ForegroundRunMetadata = AgentRunOptions & {
   };
 };
 
+type StreamAgentOptions = ForegroundRunMetadata & {
+  admitScheduledSession?: (record: StoredAgentRecord | null) => void;
+};
+
 export function backgroundReportReplacementRunOptions(
   options: AgentRunOptions | undefined,
   turnId: string | undefined,
@@ -5572,6 +5576,8 @@ export class AgentManager {
         reset: input.context === "blank" ? {} : undefined,
         closedRecord: agent.session ? undefined : record!,
         clearPendingProviderSwitch,
+        claudeCliSwitch:
+          input.provider === "claude" && agent.provider !== "claude" ? true : undefined,
       });
       if (input.context === "blank") await this.recordTaskSessionReset(id);
       return result;
@@ -5932,6 +5938,7 @@ export class AgentManager {
       persistence: null,
       runtimeInfo: undefined,
       timelinePrefixSwitchId: switchId,
+      awaitingClaudeFirstPrompt: record.provider === "claude" ? false : undefined,
       lastStatus: "closed",
       resumeOnStartup: undefined,
       lastError: null,
@@ -6109,6 +6116,7 @@ export class AgentManager {
       clearPendingProviderSwitch,
       resumeModel,
       confirmModel,
+      claudeCliSwitch,
     }: {
       reset?: ResetAgentSessionOptions;
       topic?: Awaited<ReturnType<AgentManager["topicHistoryScope"]>>;
@@ -6116,6 +6124,7 @@ export class AgentManager {
       clearPendingProviderSwitch?: true;
       resumeModel?: AgentPersistenceHandle;
       confirmModel?: string;
+      claudeCliSwitch?: true;
     } = {},
   ) {
     const { id, labels, launchEnv } = agent;
@@ -6168,13 +6177,12 @@ export class AgentManager {
         switchId,
         rollback,
       );
-      await this.commitSwitchedSession(
-        agent,
-        next,
-        switchId,
-        reset?.clearVisibleTimeline ? durableRows : undefined,
+      await this.commitSwitchedSession(agent, next, {
+        timelinePrefixSwitchId: switchId,
+        clearDurableRows: reset?.clearVisibleTimeline ? durableRows : undefined,
         clearPendingProviderSwitch,
-      );
+        claudeCliSwitch,
+      });
       this.paseoToolPolicies.set(id, paseoToolPolicy);
       const restoreRows = Boolean(closedRecord) || !agent.historyPrimed;
       const live = this.installSwitchedAgent(agent, next, reset, resumeModel);
@@ -6438,19 +6446,22 @@ export class AgentManager {
   private async commitSwitchedSession(
     agent: ManagedAgent,
     replacement: ActiveManagedAgent,
-    switchId: string,
-    clearDurableRows?: readonly AgentTimelineRow[],
-    clearPendingProviderSwitch?: true,
+    {
+      clearDurableRows,
+      ...snapshotOptions
+    }: {
+      timelinePrefixSwitchId: string;
+      clearDurableRows?: readonly AgentTimelineRow[];
+      clearPendingProviderSwitch?: true;
+      claudeCliSwitch?: true;
+    },
   ): Promise<void> {
     const previousRecord = await this.registry?.get(agent.id);
     let persisted = false;
     let cleared = false;
     try {
       // The old provider remains available if committing the new record fails.
-      await this.persistSnapshot(replacement, {
-        timelinePrefixSwitchId: switchId,
-        clearPendingProviderSwitch,
-      });
+      await this.persistSnapshot(replacement, snapshotOptions);
       persisted = true;
       if (clearDurableRows) {
         await this.deleteCommittedTimeline(agent.id);
@@ -13323,7 +13334,7 @@ export class AgentManager {
   private async *streamAfterHistoryLoad(
     agentId: string,
     prompt: AgentPromptInput,
-    options?: AgentRunOptions,
+    options?: StreamAgentOptions,
     promptStart?: ForegroundPromptStart,
   ): AsyncGenerator<AgentStreamEvent> {
     await this.ensureInteractiveSession(agentId);
@@ -13333,7 +13344,7 @@ export class AgentManager {
   private async *streamAfterRuntimeCollection(
     agentId: string,
     prompt: AgentPromptInput,
-    options?: AgentRunOptions,
+    options?: StreamAgentOptions,
     promptStart?: ForegroundPromptStart,
   ): AsyncGenerator<AgentStreamEvent> {
     await this.waitForAgentClose(agentId);
@@ -13351,7 +13362,7 @@ export class AgentManager {
   private async *streamAfterPendingProviderSwitch(
     agentId: string,
     prompt: AgentPromptInput,
-    options?: ForegroundRunMetadata,
+    options?: StreamAgentOptions,
     promptStart?: ForegroundPromptStart,
   ): AsyncGenerator<AgentStreamEvent> {
     await this.runPendingProviderSwitch(agentId);
@@ -13360,24 +13371,54 @@ export class AgentManager {
         `Agent ${agentId} is still settling its current work before switching providers`,
       );
     }
-    yield* this.reserveAgentRun(agentId, prompt, options, promptStart);
+    yield* this.streamAgent(agentId, prompt, options, promptStart);
+  }
+
+  private shouldApplyPendingProviderSwitch(agentId: string): boolean {
+    const live = this.agents.get(agentId);
+    return (
+      Boolean(this.registry?.getPendingProviderSwitch(agentId)) &&
+      (!live || (!this.hasInFlightRun(agentId) && !live.activeTurnId))
+    );
+  }
+
+  private async *streamWithScheduledSessionAdmission(
+    agentId: string,
+    prompt: AgentPromptInput,
+    options: StreamAgentOptions,
+    admit: NonNullable<StreamAgentOptions["admitScheduledSession"]>,
+    promptStart?: ForegroundPromptStart,
+  ): AsyncGenerator<AgentStreamEvent> {
+    const stream = await this.runLifecycleMutation(agentId, async () => {
+      const latest = await this.requireRegistry().get(agentId);
+      this.assertAcceptingAgentRuns();
+      if (this.shouldApplyPendingProviderSwitch(agentId))
+        return this.streamAfterPendingProviderSwitch(agentId, prompt, options, promptStart);
+      // The pending run makes the session busy for reset and provider switch until dispatch settles.
+      return this.reserveAgentRun(agentId, prompt, options, promptStart, () => admit(latest));
+    });
+    yield* stream;
   }
 
   streamAgent(
     agentId: string,
     prompt: AgentPromptInput,
-    options?: AgentRunOptions,
+    options?: StreamAgentOptions,
     promptStart?: ForegroundPromptStart,
   ): AsyncGenerator<AgentStreamEvent> {
     this.assertAcceptingAgentRuns();
-    const live = this.agents.get(agentId);
-    if (
-      this.registry?.getPendingProviderSwitch(agentId) &&
-      (!live || (!this.hasInFlightRun(agentId) && !live.activeTurnId))
-    ) {
+    if (this.shouldApplyPendingProviderSwitch(agentId)) {
       if (options?.turnAuthorization === "peer-read-only") throw peerRecipientRequiresOpenSession();
       return this.streamAfterPendingProviderSwitch(agentId, prompt, options, promptStart);
     }
+    if (options?.admitScheduledSession)
+      return this.streamWithScheduledSessionAdmission(
+        agentId,
+        prompt,
+        options,
+        options.admitScheduledSession,
+        promptStart,
+      );
     return this.reserveAgentRun(agentId, prompt, options, promptStart);
   }
 
@@ -13591,8 +13632,9 @@ export class AgentManager {
   private reserveAgentRun(
     agentId: string,
     prompt: AgentPromptInput,
-    options?: ForegroundRunMetadata,
+    options?: StreamAgentOptions,
     promptStart?: ForegroundPromptStart,
+    admitScheduledSession?: () => void,
   ): AsyncGenerator<AgentStreamEvent> {
     this.assertNoGuardedArchive(agentId);
     const peerReadOnly = options?.turnAuthorization === "peer-read-only";
@@ -13606,6 +13648,11 @@ export class AgentManager {
     if (this.needsInteractiveSessionForRun(existingAgent)) {
       if (peerReadOnly) throw peerRecipientRequiresOpenSession();
       return this.streamAfterHistoryLoad(agentId, prompt, options, promptStart);
+    }
+    if (admitScheduledSession) {
+      admitScheduledSession();
+      const { admitScheduledSession: _admit, ...runOptions } = options!;
+      options = runOptions;
     }
     this.logger.trace(
       {

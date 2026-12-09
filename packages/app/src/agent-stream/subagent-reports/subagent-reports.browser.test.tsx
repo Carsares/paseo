@@ -1,6 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import type { AgentMessage, AgentReportKind } from "@getpaseo/protocol/agent-message";
-import type { TopicThreadEntry } from "@getpaseo/protocol/messages";
+import type { TopicThreadEntry, WorkspaceTopicReadSnapshot } from "@getpaseo/protocol/messages";
 import { PortalProvider } from "@gorhom/portal";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
@@ -31,6 +31,7 @@ import { openSubagentFromTopic } from "@/subagents/open-from-topic";
 import { useProviderSubagentStore } from "@/subagents/provider-store";
 import { providerSubagentPanelRegistration } from "@/panels/provider-subagent-panel";
 import { DEFAULT_CONTENT_MAX_WIDTH } from "@/styles/theme";
+import { workspaceTopicReadQueryKey } from "@/topic-read/queries";
 import { workspaceTopicEntriesQueryKey } from "@/topic-threads/queries";
 import type { PendingPermission } from "@/types/shared";
 import type { StreamItem, ToolCallItem, UserMessageItem } from "@/types/stream";
@@ -133,6 +134,7 @@ function seedSession(options: {
   projectedSubagentTimeline?: boolean;
   workspaceTopicThreads?: boolean;
   workspaceTopicReadState?: boolean;
+  workspaceTopicReadEntries?: boolean;
   agentTimelinePromptIndex?: boolean;
   agentTimelineLocate?: boolean;
 }) {
@@ -152,8 +154,13 @@ function seedSession(options: {
             ...current.serverInfo?.features,
             subagentReportKinds: options.subagentReportKinds,
             ...(options.projectedSubagentTimeline ? { projectedSubagentTimeline: true } : {}),
-            ...(options.workspaceTopicThreads ? { workspaceTopicThreads: true } : {}),
+            ...(options.workspaceTopicThreads !== undefined
+              ? { workspaceTopicThreads: options.workspaceTopicThreads }
+              : {}),
             ...(options.workspaceTopicReadState ? { workspaceTopicReadState: true } : {}),
+            ...(options.workspaceTopicReadEntries !== undefined
+              ? { workspaceTopicReadEntries: options.workspaceTopicReadEntries }
+              : {}),
             ...(options.agentTimelinePromptIndex ? { agentTimelinePromptIndex: true } : {}),
             ...(options.agentTimelineLocate ? { agentTimelineLocate: true } : {}),
           },
@@ -3155,7 +3162,11 @@ describe("subagent-reports browser integration", () => {
   });
 
   it("keeps internal reports out of the Main Session timeline, directory and search", async () => {
-    seedSession({ subagentReportKinds: true, workspaceTopicThreads: false });
+    seedSession({
+      subagentReportKinds: true,
+      workspaceTopicThreads: false,
+      workspaceTopicReadEntries: true,
+    });
     const searchTimelineMock = vi.fn(async ({ query }: { query: string }) => ({
       epoch: "ep-hide-tl",
       agentInteractionsHidden: true,
@@ -4022,8 +4033,12 @@ describe("subagent-reports browser integration", () => {
     expect(onReportLanded.mock.calls[0]?.[0]?.id).toBe(idB);
   });
 
-  it("B1: keeps legacy reportStatus subagent reports visible in a no-topic Main Control stream when the host lacks subagentReportKinds, and hides them once modern subagentReportKinds enables the directory", async () => {
-    seedSession({ subagentReportKinds: false, workspaceTopicThreads: false });
+  it("B1: preserves raw reports without legacy capability, keeps legacy directory visible and clickable with subagentReportKinds only, and shows only formal main_output on modern hosts", async () => {
+    seedSession({
+      subagentReportKinds: false,
+      workspaceTopicThreads: false,
+      workspaceTopicReadEntries: false,
+    });
     const paneFocus = createPaneFocusContextValue({
       isWorkspaceFocused: true,
       isPaneFocused: true,
@@ -4084,7 +4099,21 @@ describe("subagent-reports browser integration", () => {
     if (modernReportItem.payload.source === "agent" && modernReportItem.payload.data.agentMessage) {
       modernReportItem.payload.data.agentMessage.reportStatus = "completed";
     }
-    const renderMainControlStream = (streamItems: StreamItem[]) =>
+    const mainReplyItem: StreamItem = {
+      kind: "assistant_message",
+      id: "a-legacy-b1-reply",
+      messageId: "m-legacy-b1-reply",
+      turnId: "turn-legacy-b1",
+      text: "Finding: MODERN_B1_FORMAL_MAIN_OUTPUT_BODY",
+      timestamp: new Date("2026-12-04T10:02:00.000Z"),
+      timelineCursor: { epoch: "ep-legacy-b1", seq: 3 },
+    };
+    const legacyDirReportId = streamReportId("modern-b1-row");
+    const formalMainOutputId = "main-output:ep-legacy-b1:seq:3";
+    const renderMainControlStream = (
+      streamItems: StreamItem[],
+      reportsConfig: AgentStreamViewProps["subagentReportsConfig"] = LEGACY_MAIN_REPORTS_CONFIG,
+    ) =>
       renderHarness(
         <StreamHost client={queryClient} paneFocus={paneFocus}>
           <RetainedPanel active>
@@ -4099,7 +4128,7 @@ describe("subagent-reports browser integration", () => {
                 turnPresentation={TURN_PRESENTATION}
                 isMainControl
                 hideSubagentReportsInStream
-                subagentReportsConfig={LEGACY_MAIN_REPORTS_CONFIG}
+                subagentReportsConfig={reportsConfig}
               />
             </View>
           </RetainedPanel>
@@ -4111,9 +4140,9 @@ describe("subagent-reports browser integration", () => {
     container.style.display = "flex";
     container.style.flexDirection = "column";
 
-    // 1. Legacy daemon without `subagentReportKinds`: directory stays disabled AND the raw
-    // `reportStatus` report remains visible in the no-topic Main Control linear stream (first via
-    // its legacy source header preview, and expanding to the full report row on click).
+    // 1. Legacy daemon without `subagentReportKinds` or `workspaceTopicReadEntries`:
+    // directory stays disabled AND the raw `reportStatus` report remains visible and readable in
+    // the no-topic Main Control linear stream.
     await renderMainControlStream([promptItem, legacyReportItem]);
     await expect.poll(() => queryByTestId(container, "turn-summary")).not.toBeNull();
     expect(container.textContent).toContain("LEGACY_B1_VISIBLE_REPORT_BODY");
@@ -4130,24 +4159,102 @@ describe("subagent-reports browser integration", () => {
       .poll(() => queryByTestId(container, "timeline-subagent-report-legacy-b1-row"))
       .not.toBeNull();
 
-    // A capable host hides the internal report from both Main Control surfaces.
-    seedSession({ subagentReportKinds: true, workspaceTopicThreads: false });
-    await renderMainControlStream([promptItem, modernReportItem]);
+    // 2. Legacy daemon with `subagentReportKinds` only (no `workspaceTopicReadEntries`, e.g. 6f3e114c0):
+    // raw report is hidden from the Main Control stream, while the legacy directory stays visible
+    // and clickable so subagent reports remain accessible.
+    seedSession({
+      subagentReportKinds: true,
+      workspaceTopicThreads: false,
+      workspaceTopicReadEntries: false,
+    });
+    await renderMainControlStream([promptItem, modernReportItem, mainReplyItem]);
     await expect
       .poll(() => useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY])
       .toMatchObject({
-        totalCount: 0,
-        canDockWideRail: false,
-        isWideRailDocked: false,
+        totalCount: 1,
+        canDockWideRail: true,
       });
     expect(queryByTestId(container, "turn-summary")).toBeNull();
     expect(queryByTestId(container, "timeline-subagent-report-modern-b1-row")).toBeNull();
-    expect(container.textContent).not.toContain("MODERN_B1_DIRECTORY_ONLY_REPORT_BODY");
-    expect(queryByTestId(container, "subagent-reports-rail")).toBeNull();
+
+    await expandWideReportsRail();
+    await expect
+      .poll(() => queryByTestId(container, `subagent-report-jump-${legacyDirReportId}`))
+      .not.toBeNull();
+    expect(queryByTestId(container, "subagent-reports-rail")).not.toBeNull();
+    expect(queryByTestId(container, "subagent-reports-rail")?.textContent).toContain(
+      "MODERN_B1_DIRECTORY_ONLY_REPORT_BODY",
+    );
 
     await act(async () => {
-      useSubagentReportsStore.getState().toggleDirectoryVisibility(SCOPE_KEY);
+      queryByTestId(container, `subagent-report-jump-${legacyDirReportId}`)!.click();
     });
-    expect(queryByTestId(container, "subagent-reports-rail")).toBeNull();
+    await expect
+      .poll(() => useSubagentReportsStore.getState().scopes[SCOPE_KEY]?.activeReportId)
+      .toBe(legacyDirReportId);
+    await expect
+      .poll(
+        () =>
+          container.querySelector('[data-subagent-report-highlighted="true"]')?.textContent ?? "",
+      )
+      .toContain("Inspect legacy daemon report visibility");
+
+    // 3. Modern host advertising `workspaceTopicReadEntries`:
+    // Main Control directory switches to formal `main_output` entries only and excludes raw
+    // subagent reports from both the stream and the directory.
+    seedSession({
+      subagentReportKinds: true,
+      workspaceTopicThreads: true,
+      workspaceTopicReadEntries: true,
+    });
+    const modernSnapshot: WorkspaceTopicReadSnapshot = {
+      workspaceId: WORKSPACE_ID,
+      mainAgentId: MAIN_AGENT_ID,
+      revision: 1,
+      watermarkEpoch: "ep-legacy-b1",
+      watermarkSeq: 0,
+      watermarkTimestampMs: 0,
+      topics: [],
+      summary: {
+        epoch: "ep-legacy-b1",
+        entries: [
+          {
+            entryId: formalMainOutputId,
+            messageId: "m-legacy-b1-reply",
+            turnId: "turn-legacy-b1",
+            seq: 3,
+            kind: "finding",
+            preview: "Finding: MODERN_B1_FORMAL_MAIN_OUTPUT_BODY",
+            timestampMs: Date.parse("2026-12-04T10:02:00.000Z"),
+          },
+        ],
+        unreadEntryIds: [formalMainOutputId],
+      },
+    };
+    queryClient.setQueryData(
+      workspaceTopicReadQueryKey(SERVER_ID, WORKSPACE_ID, MAIN_AGENT_ID),
+      modernSnapshot,
+    );
+    await renderMainControlStream(
+      [promptItem, modernReportItem, mainReplyItem],
+      TOPIC_MAIN_REPORTS_CONFIG,
+    );
+    await expect
+      .poll(() => useSubagentReportsStore.getState().summaryByScope[SCOPE_KEY])
+      .toMatchObject({
+        totalCount: 1,
+        canDockWideRail: true,
+      });
+    await expect
+      .poll(() => queryByTestId(container, `subagent-report-jump-${formalMainOutputId}`))
+      .not.toBeNull();
+    expect(queryByTestId(container, `subagent-report-jump-${legacyDirReportId}`)).toBeNull();
+    expect(queryByTestId(container, "timeline-subagent-report-modern-b1-row")).toBeNull();
+    expect(queryByTestId(container, "subagent-reports-rail")?.textContent).toContain(
+      "MODERN_B1_FORMAL_MAIN_OUTPUT_BODY",
+    );
+    expect(queryByTestId(container, "subagent-reports-rail")?.textContent).not.toContain(
+      "MODERN_B1_DIRECTORY_ONLY_REPORT_BODY",
+    );
   });
 });

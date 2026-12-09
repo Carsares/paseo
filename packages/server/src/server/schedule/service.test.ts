@@ -258,6 +258,11 @@ async function createRegistryBackedScheduleWorkspaceDeps(rootDir: string): Promi
       return workspaceProvisioning.createWorkspaceForDirectory(
         input.cwd,
         input.firstAgentContext.prompt,
+        undefined,
+        input.schedule && {
+          workspaceId: input.schedule.workspaceId,
+          metadata: { "paseo.schedule-id": input.schedule.id },
+        },
       );
     },
     createArchiveWorkspace:
@@ -1840,28 +1845,93 @@ describe("ScheduleService", () => {
     }
   });
 
-  test("executes the next reusable plan run on the selected CLI and retains run history", async () => {
+  test.each([
+    { scenario: "live Claude", status: "succeeded", claudeOpens: 1 },
+    { scenario: "Claude after restart", status: "succeeded", claudeOpens: 2 },
+    { scenario: "Claude with blank context", status: "succeeded", claudeOpens: 1 },
+    { scenario: "Claude recovered by workspace and labels", status: "succeeded", claudeOpens: 1 },
+    {
+      scenario: "legacy Claude reopened on the same CLI with retained context",
+      status: "failed",
+      claudeOpens: 2,
+    },
+    { scenario: "legacy Claude with blank context", status: "failed", claudeOpens: 1 },
+    { scenario: "live Claude after explicit reset", status: "failed", claudeOpens: 2 },
+    {
+      scenario: "Claude explicitly reset while the plan loads its first session",
+      status: "failed",
+      claudeOpens: 2,
+    },
+    { scenario: "closed Claude after explicit reset", status: "failed", claudeOpens: 1 },
+    { scenario: "Claude reopened on the same CLI", status: "failed", claudeOpens: 2 },
+    { scenario: "wrong generation", status: "failed", claudeOpens: 1 },
+    { scenario: "initialized Claude missing its handle", status: "failed", claudeOpens: 1 },
+  ])("runs the reusable plan with $scenario", async ({ scenario, status, claudeOpens }) => {
     const logger = createTestLogger();
     const firstTurn = Promise.withResolvers<void>();
     const providerStarted = vi.fn();
+    const clients = createTestAgentClients({
+      onStartTurn: providerStarted,
+      beforeTurnComplete: (prompt) => {
+        if (prompt === "First plan marker") return firstTurn.promise;
+        return Promise.resolve();
+      },
+    });
+    const claudeClient = clients.claude!;
+    const createClaudeSession = claudeClient.createSession.bind(claudeClient);
+    const claudeCreate = vi
+      .spyOn(claudeClient, "createSession")
+      .mockImplementation(async (...args) => {
+        const session = await createClaudeSession(...args);
+        const getRuntimeInfo = session.getRuntimeInfo.bind(session);
+        const describePersistence = session.describePersistence.bind(session);
+        const startTurn = session.startTurn.bind(session);
+        let started = false;
+        session.getRuntimeInfo = async () => {
+          const info = await getRuntimeInfo();
+          return started ? info : { ...info, sessionId: null };
+        };
+        session.describePersistence = () => (started ? describePersistence() : null);
+        session.startTurn = (...turnArgs) => {
+          started = true;
+          return startTurn(...turnArgs);
+        };
+        return session;
+      });
+    const claudeResume = vi.spyOn(claudeClient, "resumeSession");
     const manager = new AgentManager({
       logger,
-      clients: createTestAgentClients({
-        onStartTurn: providerStarted,
-        beforeTurnComplete: (prompt) => {
-          if (prompt === "First plan marker") return firstTurn.promise;
-          return Promise.resolve();
-        },
-      }),
+      clients,
       registry: agentStorage,
     });
-    const service = createScheduleService({
+    const { workspaceRegistry, createDirectoryWorkspace } =
+      await createRegistryBackedScheduleWorkspaceDeps(tempDir);
+    const serviceOptions = {
       paseoHome: tempDir,
       logger,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      createDirectoryWorkspace,
+      getWorkspace: (workspaceId: string) => workspaceRegistry.get(workspaceId),
+    };
+    const service = createScheduleService({
+      ...serviceOptions,
       agentManager: manager,
       agentStorage,
-      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
     });
+    let runService = service;
+    let runManager = manager;
+    let runStorage = agentStorage;
+    const blankContext = ["Claude with blank context", "legacy Claude with blank context"].includes(
+      scenario,
+    );
+    const legacySameCliReopen =
+      scenario === "legacy Claude reopened on the same CLI with retained context";
+    const initializeClaude = [
+      "live Claude after explicit reset",
+      "closed Claude after explicit reset",
+      "Claude reopened on the same CLI",
+      "legacy Claude reopened on the same CLI with retained context",
+    ].includes(scenario);
     const { id } = await service.create({
       cadence: { type: "every", everyMs: 60_000 },
       prompt: "First plan marker",
@@ -1886,39 +1956,188 @@ describe("ScheduleService", () => {
       const { agentId, workspaceId } = first.workspace;
       if (!agentId || !workspaceId) throw new Error("Expected a bound reusable session");
       await expect(
-        manager.switchAgentProvider(agentId, { provider: "claude", deferUntilIdle: true }),
+        manager.switchAgentProvider(agentId, {
+          provider: "claude",
+          deferUntilIdle: true,
+          ...(blankContext && { context: "blank" }),
+        }),
       ).resolves.toMatchObject({ agent: { id: agentId, provider: "codex" } });
 
       firstTurn.resolve();
       await vi.waitFor(async () => {
         expect((await service.inspect(id)).runs[0]).toMatchObject({ status: "succeeded" });
       });
-      await service.updateWorkbenchPlan({ id, prompt: "Second plan marker" });
-      const second = (await service.runOnce(id)).runs.at(-1);
-      expect(second).toMatchObject({ status: "succeeded", agentId, workspaceId });
-      expect(providerStarted).toHaveBeenCalledTimes(2);
+      await vi.waitFor(async () => {
+        expect(await agentStorage.get(agentId)).toMatchObject({
+          provider: "claude",
+          persistence: null,
+          runtimeInfo: { provider: "claude", sessionId: null },
+          timelinePrefixSwitchId: expect.any(String),
+          awaitingClaudeFirstPrompt: true,
+        });
+      });
+      await manager.flush();
+      if (scenario === "Claude after restart") {
+        await manager.closeAgent(agentId);
+        await manager.flush();
+        await service.stop();
+        runStorage = new AgentStorage(join(tempDir, "agents"), logger);
+        await runStorage.initialize();
+        runManager = new AgentManager({ logger, clients, registry: runStorage });
+        const reopenedWorkspaces = new FileBackedWorkspaceRegistry(
+          join(tempDir, "projects", "workspaces.json"),
+          logger,
+        );
+        await reopenedWorkspaces.initialize();
+        runService = createScheduleService({
+          ...serviceOptions,
+          getWorkspace: (requestedWorkspaceId) => reopenedWorkspaces.get(requestedWorkspaceId),
+          agentManager: runManager,
+          agentStorage: runStorage,
+        });
+        await runService.start();
+        expect(runManager.getAgent(agentId)).toBeNull();
+        expect(await runStorage.get(agentId)).toMatchObject({ awaitingClaudeFirstPrompt: true });
+      }
+      const resetInitializedClaude = async () => {
+        const previousPrefix = (await runStorage.timelinePrefixes.load(agentId))!;
+        expect(previousPrefix.pendingContextHandoff).toEqual(expect.any(Object));
+        await manager.runAgent(agentId, "Initialize Claude before reset");
+        await manager.flush();
+        expect(await runStorage.get(agentId)).toMatchObject({
+          awaitingClaudeFirstPrompt: false,
+          persistence: { provider: "claude", sessionId: expect.any(String) },
+        });
+        if (scenario === "closed Claude after explicit reset") await manager.closeAgent(agentId);
+        if (scenario === "Claude reopened on the same CLI" || legacySameCliReopen) {
+          await manager.switchAgentProvider(agentId, {
+            provider: "claude",
+            ...(legacySameCliReopen ? {} : { context: "blank" }),
+          });
+        } else {
+          await manager.resetAgentSession(agentId);
+        }
+        expect(await runStorage.get(agentId)).toMatchObject({
+          awaitingClaudeFirstPrompt: false,
+          persistence: null,
+          timelinePrefixSwitchId: expect.any(String),
+        });
+        if (scenario === "live Claude after explicit reset") {
+          expect(await runStorage.get(agentId)).toMatchObject({ runtimeInfo: { sessionId: null } });
+          await runStorage.timelinePrefixes.save(agentId, previousPrefix);
+        }
+      };
+      const saveLegacyRecord = async () => {
+        const record = (await runStorage.get(agentId))!;
+        await runStorage.upsert({ ...record, awaitingClaudeFirstPrompt: undefined });
+        expect(await runStorage.get(agentId)).toMatchObject({
+          awaitingClaudeFirstPrompt: undefined,
+          provider: "claude",
+          persistence: null,
+          runtimeInfo: { sessionId: null },
+          timelinePrefixSwitchId: expect.any(String),
+        });
+        if (legacySameCliReopen) {
+          expect(await runStorage.timelinePrefixes.load(agentId)).toMatchObject({
+            pendingContextHandoff: expect.any(Object),
+          });
+        }
+      };
+      if (initializeClaude) await resetInitializedClaude();
+      if (legacySameCliReopen || scenario === "legacy Claude with blank context")
+        await saveLegacyRecord();
+      if (scenario === "wrong generation" || scenario === "initialized Claude missing its handle") {
+        const record = (await runStorage.get(agentId))!;
+        await runStorage.upsert(
+          scenario === "wrong generation"
+            ? { ...record, labels: { ...record.labels, "paseo.schedule-generation": "2" } }
+            : { ...record, runtimeInfo: { provider: "claude", sessionId: "initialized-claude" } },
+        );
+      }
+
+      const store = new ScheduleStore(join(tempDir, "schedules"), logger);
+      if (scenario === "Claude recovered by workspace and labels") {
+        await store.update(id, (plan) => ({
+          ...plan,
+          executionSession: { ...plan.executionSession!, agentId: undefined },
+        }));
+      }
+      await runService.updateWorkbenchPlan({ id, prompt: "Second plan marker" });
+      const runWithResetDuringLoad = async () => {
+        const loadingSession = Promise.withResolvers<void>();
+        const continueLoad = Promise.withResolvers<void>();
+        const waitForAgentClose = runManager.waitForAgentClose.bind(runManager);
+        vi.spyOn(runManager, "waitForAgentClose").mockImplementationOnce(async (requestedId) => {
+          loadingSession.resolve();
+          await continueLoad.promise;
+          await waitForAgentClose(requestedId);
+        });
+        const secondRun = runService.runOnce(id);
+        try {
+          await loadingSession.promise;
+          const beforeReset = (await runStorage.get(agentId))!;
+          expect(beforeReset.awaitingClaudeFirstPrompt).toBe(true);
+          await runManager.resetAgentSession(agentId);
+          const afterReset = await runStorage.get(agentId);
+          expect(afterReset).toMatchObject({
+            awaitingClaudeFirstPrompt: false,
+            persistence: null,
+            timelinePrefixSwitchId: expect.any(String),
+          });
+          expect(afterReset?.timelinePrefixSwitchId).not.toBe(beforeReset.timelinePrefixSwitchId);
+        } finally {
+          continueLoad.resolve();
+          await secondRun;
+        }
+        return secondRun;
+      };
+      const result =
+        scenario === "Claude explicitly reset while the plan loads its first session"
+          ? await runWithResetDuringLoad()
+          : await runService.runOnce(id);
+      const second = result.runs.at(-1);
+      expect(second).toMatchObject({ status, agentId, workspaceId });
+      expect(claudeCreate).toHaveBeenCalledTimes(claudeOpens);
+      expect(claudeResume).not.toHaveBeenCalled();
       expect(providerStarted).toHaveBeenNthCalledWith(
         1,
         "First plan marker",
         expect.objectContaining({ provider: "codex" }),
         expect.anything(),
       );
-      expect(providerStarted).toHaveBeenNthCalledWith(
-        2,
-        expect.stringMatching(
-          /<paseo-context-handoff[\s\S]+First plan marker[\s\S]+Second plan marker/,
-        ),
-        expect.objectContaining({ provider: "claude" }),
-        expect.anything(),
-      );
+      if (status === "succeeded") {
+        expect(providerStarted).toHaveBeenCalledTimes(2);
+        expect(providerStarted).toHaveBeenNthCalledWith(
+          2,
+          blankContext
+            ? "Second plan marker"
+            : expect.stringMatching(
+                /<paseo-context-handoff[\s\S]+First plan marker[\s\S]+Second plan marker/,
+              ),
+          expect.objectContaining({ provider: "claude" }),
+          expect.anything(),
+        );
+        expect(await runStorage.get(agentId)).toMatchObject({
+          awaitingClaudeFirstPrompt: false,
+          persistence: { provider: "claude", sessionId: expect.any(String) },
+        });
+        expect(runManager.getTimeline(agentId)).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ type: "user_message", text: "First plan marker" }),
+            expect.objectContaining({ type: "user_message", text: "Second plan marker" }),
+          ]),
+        );
+      } else {
+        expect(providerStarted).toHaveBeenCalledTimes(initializeClaude ? 2 : 1);
+        expect(second?.error).toContain("The plan's session is unavailable");
+      }
       const storedPlan = await new ScheduleStore(join(tempDir, "schedules"), logger).get(id);
       expect(storedPlan?.executionSession).toMatchObject({
         agentId,
         workspaceId,
         generation: 1,
       });
-      expect((await agentStorage.get(agentId))?.persistence?.provider).toBe("claude");
-      const oldRun = await service.getWorkbenchRunResult({
+      const oldRun = await runService.getWorkbenchRunResult({
         scheduleId: id,
         runId,
         view: "timeline",
@@ -1927,8 +2146,8 @@ describe("ScheduleService", () => {
       expect(oldRun.text).not.toContain("Second plan marker");
     } finally {
       firstTurn.resolve();
-      await service.stop();
-      await manager.flush();
+      await runService.stop();
+      await runManager.flush();
     }
   });
 

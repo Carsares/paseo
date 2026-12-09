@@ -1259,9 +1259,10 @@ function useSubagentReportDataModel(input: {
     fallbackMainControlTitle,
   });
 
+  const mainOutputOnly = isMainControl && topicReadState.entriesSupported;
   const groups = useMemo(
-    () => (isActiveFeature ? buildSortedReportGroups(reports, sortBy, isMainControl) : []),
-    [isActiveFeature, isMainControl, reports, sortBy],
+    () => (isActiveFeature ? buildSortedReportGroups(reports, sortBy, mainOutputOnly) : []),
+    [isActiveFeature, mainOutputOnly, reports, sortBy],
   );
   const totalCount = useMemo(
     () => groups.reduce((acc, group) => acc + group.items.length, 0),
