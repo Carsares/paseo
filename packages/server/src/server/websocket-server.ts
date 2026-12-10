@@ -1,4 +1,8 @@
 import { TopicControlService } from "./topic-control/service.js";
+import {
+  isAgentInMainControlChainAsync,
+  ProviderFailoverService,
+} from "./agent/failover/failover-service.js";
 import { delegationIdentity, sameBinding } from "./topic-control/store.js";
 import {
   mergeTopicDelegationAnchors,
@@ -330,6 +334,7 @@ interface WebSocketServerConfig extends Pick<
   startPaused?: boolean;
   messageReceipts?: MessageReceipts;
   hostProxy?: HostProxyRuntime;
+  providerFailover?: ProviderFailoverService;
 }
 
 function resolveServerFeatureOverrides(wsConfig: WebSocketServerConfig): ServerFeatureOverrides {
@@ -848,6 +853,34 @@ function isExplicitParentReportBatch(
   );
 }
 
+async function isMainControlDispatchBatch(
+  batch: Parameters<Parameters<typeof createAgentMessageDelivery>[0]["dispatch"]>[0],
+  localServerId: string,
+  readAgent: (id: string) => Promise<{ labels?: Record<string, string> } | null | undefined>,
+): Promise<boolean> {
+  if (batch.turnAuthorization === "peer-read-only") return false;
+  const messages = parseAgentMessages(
+    typeof batch.prompt === "string"
+      ? batch.prompt
+      : batch.prompt.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n"),
+  );
+  if (!messages?.length) return false;
+  for (const { id, source } of messages) {
+    if (
+      !batch.messageIds.includes(id) ||
+      source?.kind !== "agent-message" ||
+      source.reportStatus !== undefined
+    ) {
+      continue;
+    }
+    if (source.serverId && source.serverId !== localServerId) continue;
+    if (await isAgentInMainControlChainAsync(source.agentId, readAgent)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const PARENT_REPORT_CONFIRMATION_TIMEOUT_MS = 5_000;
 class ParentReportConfirmationUnavailableError extends Error {
   constructor(cause?: unknown) {
@@ -1006,6 +1039,8 @@ export class VoiceAssistantWebSocketServer {
   // from any client or background caller coordinate through one boundary.
   private readonly workspaceArchiveOperations: WorkspaceArchiveOperations;
   private readonly providerSnapshotManager: ProviderSnapshotManager;
+  private readonly providerFailover: ProviderFailoverService;
+  private readonly ownsProviderFailover: boolean;
   private onLifecycleIntent!: ((intent: SessionLifecycleIntent) => void) | null;
   private prepareLifecycleIntent!: ((intent: SessionLifecycleIntent) => Promise<void>) | null;
   private onBranchChanged!:
@@ -1168,9 +1203,17 @@ export class VoiceAssistantWebSocketServer {
         const peerHandoff = batch.turnAuthorization
           ? createPeerPromptHandoff(batch.handoff)
           : undefined;
+        const isMainControlDispatch = await isMainControlDispatchBatch(
+          batch,
+          serverId,
+          async (id) => agentManager.getAgent(id) ?? (await agentStorage.get(id)),
+        );
         const runOptions = {
           clientMessageId: batch.messageIds[0],
           turnAuthorization: batch.turnAuthorization,
+          ...(isMainControlDispatch
+            ? { failoverDispatchContext: { isMainControlDispatch: true } }
+            : {}),
           ...(peerHandoff
             ? {
                 waitForProviderPrompt: true,
@@ -1433,6 +1476,9 @@ export class VoiceAssistantWebSocketServer {
       throw new Error("providerSnapshotManager is required");
     }
     this.providerSnapshotManager = providerSnapshotManager;
+    const resolvedFailover = this.resolveProviderFailoverService(wsConfig.providerFailover);
+    this.providerFailover = resolvedFailover.service;
+    this.ownsProviderFailover = resolvedFailover.owned;
     this.serverCapabilities = buildServerCapabilities({
       readiness: this.speech?.getReadiness() ?? null,
     });
@@ -2384,6 +2430,45 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
+  private resolveProviderFailoverService(provided?: ProviderFailoverService): {
+    service: ProviderFailoverService;
+    owned: boolean;
+  } {
+    const existing = provided ?? this.agentManager.getProviderFailover();
+    if (existing) {
+      if (!this.agentManager.getProviderFailover()) {
+        this.agentManager.setProviderFailover(existing);
+      }
+      return { service: existing, owned: false };
+    }
+    const created = new ProviderFailoverService({
+      configStore: this.daemonConfigStore,
+      providerAvailability: {
+        isProviderAvailable: (provider) => {
+          if (!this.agentManager.isProviderRegisteredAndEnabled(provider)) return false;
+          const record = this.providerSnapshotManager
+            .peekSnapshot()
+            ?.records.find((item) => item.entry.provider === provider);
+          return !(
+            record &&
+            (record.entry.enabled === false || record.entry.status === "unavailable")
+          );
+        },
+        supportsSessionPersistence: (provider) =>
+          this.agentManager.supportsSessionPersistence(provider),
+      },
+      logger: this.logger,
+    });
+    this.agentManager.setProviderFailover(created);
+    return { service: created, owned: true };
+  }
+
+  private disposeOwnedProviderFailover(): void {
+    if (this.ownsProviderFailover) {
+      this.providerFailover.dispose();
+    }
+  }
+
   public async close(options?: { waitForAgentMessages?: boolean }): Promise<void> {
     this.prepareForShutdown();
     this.mainControlAuxiliaryModel.close();
@@ -2405,6 +2490,7 @@ export class VoiceAssistantWebSocketServer {
     this.unsubscribeSpeechReadiness = null;
     this.unsubscribeDaemonConfigChange?.();
     this.unsubscribeDaemonConfigChange = null;
+    this.disposeOwnedProviderFailover();
     this.unsubscribeTerminalActivity?.();
     this.unsubscribeTerminalActivity = null;
     if (this.runtimeMetricsInterval) {
@@ -3040,6 +3126,7 @@ export class VoiceAssistantWebSocketServer {
       speechModels: this.speech,
       terminalManager: this.terminalManager,
       providerSnapshotManager: this.providerSnapshotManager,
+      providerFailover: this.providerFailover,
       hubExecutionAgents: options.hubExecutionAgents,
       hubRelationships: options.hubRelationships,
       serviceProxy: this.serviceProxy ?? undefined,
@@ -3485,6 +3572,8 @@ export class VoiceAssistantWebSocketServer {
         providersSnapshot: true,
         // COMPAT(providersSnapshotCwd): added in v0.3.2, remove gate after 2027-02-10.
         providersSnapshotCwd: true,
+        // COMPAT(providerFailover): added in v0.18.0, remove gate after 2027-06-10.
+        providerFailover: true,
         // COMPAT(checkoutForgeSetAutoMerge): added in v0.2.0-beta.1. Remove the
         // feature gate and legacy fallback after 2027-01-17 once the supported
         // daemon floor is >= v0.2.0.

@@ -3,6 +3,11 @@ import type { DaemonServerInfo } from "@/stores/session-store";
 
 export type VoiceReadinessMode = "dictation" | "voice";
 
+export function supportsProviderFailover(serverInfo: DaemonServerInfo | null | undefined): boolean {
+  // COMPAT(providerFailover): added in v0.18.0, remove gate after 2027-06-10.
+  return serverInfo?.features?.providerFailover === true;
+}
+
 export function getServerCapabilities(params: {
   serverInfo: DaemonServerInfo | null | undefined;
 }): DaemonServerInfo["capabilities"] | null {

@@ -8,6 +8,7 @@ import { checkoutDiffQueryKey } from "@/git/query-keys";
 import { buildTerminalsQueryKey } from "@/screens/workspace/terminals/state";
 import { daemonConfigQueryKey } from "@/data/daemon-config";
 import { daemonPairingOfferQueryKey } from "@/data/daemon-pairing";
+import { providerFailoverStatusQueryKey } from "@/data/provider-failover-query-key";
 import { providersSnapshotQuery, providersSnapshotQueryKey } from "@/data/providers-snapshot";
 import { replicaQueryOptions } from "@/data/query";
 import { createProviderSnapshotCache } from "@/data/provider-snapshot-cache";
@@ -968,13 +969,20 @@ describe("server data push router", () => {
     const otherServerId = "server-2";
     const providerKey = providersSnapshotQueryKey(serverId);
     const daemonConfigKey = daemonConfigQueryKey(serverId);
+    const failoverStatusKey = providerFailoverStatusQueryKey(serverId);
     const pairingOfferKey = daemonPairingOfferQueryKey(serverId);
     const diffKey = checkoutDiffQueryKey(serverId, "/repo", "uncommitted", undefined, false);
     const terminalKey = buildTerminalsQueryKey(serverId, "/repo", "workspace-a");
     const otherProviderKey = providersSnapshotQueryKey(otherServerId);
+    const otherFailoverStatusKey = providerFailoverStatusQueryKey(otherServerId);
 
     queryClient.setQueryData(providerKey, { entries: [], generatedAt: "now", requestId: "p" });
     queryClient.setQueryData(daemonConfigKey, daemonConfig);
+    queryClient.setQueryData(failoverStatusKey, {
+      enabled: true,
+      windowMs: 3_600_000,
+      circuits: [],
+    });
     queryClient.setQueryData(pairingOfferKey, { relayEnabled: false, url: "" });
     queryClient.setQueryData(diffKey, { cwd: "/repo", files: [], error: null, requestId: "d" });
     queryClient.setQueryData(terminalKey, { cwd: "/repo", terminals: [], requestId: "t" });
@@ -983,15 +991,22 @@ describe("server data push router", () => {
       generatedAt: "now",
       requestId: "other",
     });
+    queryClient.setQueryData(otherFailoverStatusKey, {
+      enabled: true,
+      windowMs: 3_600_000,
+      circuits: [],
+    });
 
     invalidateServerDataQueriesAfterReconnect({ queryClient, serverId });
 
     expect(queryClient.getQueryState(providerKey)?.isInvalidated).toBe(true);
     expect(queryClient.getQueryState(daemonConfigKey)?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(failoverStatusKey)?.isInvalidated).toBe(true);
     expect(queryClient.getQueryState(pairingOfferKey)?.isInvalidated).toBe(true);
     expect(queryClient.getQueryState(diffKey)?.isInvalidated).toBe(true);
     expect(queryClient.getQueryState(terminalKey)?.isInvalidated).toBe(true);
     expect(queryClient.getQueryState(otherProviderKey)?.isInvalidated).toBe(false);
+    expect(queryClient.getQueryState(otherFailoverStatusKey)?.isInvalidated).toBe(false);
   });
 });
 

@@ -1,5 +1,7 @@
 import { WorkspaceDeferral } from "./workspace-deferral/deferral.js";
 import type { MainControlAuxiliaryModelConfig } from "@getpaseo/protocol/messages";
+import type { ProviderFailoverConfig } from "@getpaseo/protocol/provider-failover";
+import { ProviderFailoverService } from "./agent/failover/failover-service.js";
 import { onLegacyControlRoute } from "./network/host-proxy-dispatch.js";
 import type { HostProxyRuntime } from "./network/proxy-runtime.js";
 import { AgentLimitRecovery } from "./schedule/agent-limit-recovery.js";
@@ -489,6 +491,7 @@ export interface PaseoDaemonConfig {
   mainControlAuxiliaryModel?: MainControlAuxiliaryModelConfig;
   terminalProfiles?: TerminalProfile[];
   agentProfiles?: AgentProfile[];
+  failover?: ProviderFailoverConfig;
   skillSelection?: AgentSkillSelection;
   pluginsEnabled?: boolean;
   plugins?: Record<string, PluginSource>;
@@ -680,6 +683,10 @@ function createInitialMutableDaemonConfig(config: ResolvedDaemonSettings): Mutab
 
   if (config.agentProfiles !== undefined) {
     initialConfig.agentProfiles = config.agentProfiles;
+  }
+
+  if (config.failover !== undefined) {
+    initialConfig.failover = config.failover;
   }
 
   return initialConfig;
@@ -1106,6 +1113,10 @@ export async function createPaseoDaemon(
   mainControlAutopilot.observe(() => wsServer?.refreshAutopilotWakeups());
   const taskLedger = new WorkspaceTaskLedgerStore(config.paseoHome);
   const topicDelegations = new TopicDelegationStore(config.paseoHome);
+  const providerFailover = new ProviderFailoverService({
+    configStore: daemonConfigStore,
+    logger,
+  });
   const agentManager = new AgentManager({
     serverId,
     pluginLifecycle: pluginRuntime,
@@ -1113,6 +1124,7 @@ export async function createPaseoDaemon(
     clients: initialAgentManagerState.clients,
     providerDefinitions: initialAgentManagerState.providerDefinitions,
     registry: agentStorage,
+    providerFailover,
     mainControlAutopilot,
     hasPendingAutopilotReport: (agentId, topicKey) =>
       wsServer?.hasPendingAutopilotReport(agentId, topicKey) ?? false,
@@ -1153,6 +1165,35 @@ export async function createPaseoDaemon(
     resolvePaseoToolPolicy: (provider) =>
       resolvePaseoToolPolicy(provider, daemonConfigStore.get().providers),
     logger,
+  });
+  providerFailover.setProviderAvailability({
+    isProviderAvailable: (provider) => {
+      if (!agentManager.isProviderRegisteredAndEnabled(provider)) return false;
+      const record = providerSnapshotManager
+        .peekSnapshot()
+        ?.records.find((item) => item.entry.provider === provider);
+      if (record && (record.entry.enabled === false || record.entry.status === "unavailable")) {
+        return false;
+      }
+      return true;
+    },
+    supportsSessionPersistence: (provider) => agentManager.supportsSessionPersistence(provider),
+  });
+  agentManager.setFailoverCreateConfigHelpers({
+    resolveCreateConfig: (input) =>
+      providerSnapshotManager.resolveCreateConfig({
+        cwd: input.cwd,
+        provider: input.provider,
+        requestedMode: input.requestedMode,
+        providerOptions: input.providerOptions,
+        unattended: input.unattended,
+        parent: null,
+      }),
+    peekProviderModes: (provider, cwd) => {
+      const snapshot =
+        providerSnapshotManager.peekSnapshot(cwd) ?? providerSnapshotManager.peekSnapshot();
+      return snapshot?.records.find((item) => item.entry.provider === provider)?.entry.modes;
+    },
   });
   const workspaceDeferral = new WorkspaceDeferral(
     workspaceRegistry,
@@ -2272,6 +2313,7 @@ export async function createPaseoDaemon(
                 startPaused: true,
                 messageReceipts,
                 hostProxy: dependencies.hostProxy,
+                providerFailover,
               },
               workspaceAutoName,
               workspaceRuntimeStore,
@@ -2537,6 +2579,7 @@ export async function createPaseoDaemon(
     await relayRuntime?.stop().catch(() => undefined);
     // Message delivery has already been closed above.
     await wsServer?.close({ waitForAgentMessages: false });
+    providerFailover.dispose();
     forgeResolver.dispose();
     await serviceProxy.stopStandalone();
     // Force-drop remaining sockets so httpServer.close() resolves promptly.

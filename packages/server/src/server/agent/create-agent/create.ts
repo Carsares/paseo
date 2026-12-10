@@ -21,7 +21,7 @@ import {
   type ManagedAgent,
 } from "../agent-manager.js";
 import type { AgentPromptInput, AgentRunOptions, AgentSessionConfig } from "../agent-sdk-types.js";
-import type { AgentStorage } from "../agent-storage.js";
+import type { AgentStorage, StoredAgentRecord } from "../agent-storage.js";
 import { ensureAgentLoaded } from "../agent-loading.js";
 import type { AgentOwner } from "../agent-owner.js";
 import type { ProviderSnapshotManager } from "../provider-snapshot-manager.js";
@@ -37,6 +37,7 @@ import {
   resolveCreateAgentIntent,
 } from "./intent.js";
 import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
+import type { AgentProvider } from "../agent-sdk-types.js";
 import { foldFeatureValues, type LegacyFeatureValues } from "../option-controls.js";
 import {
   AGENT_PROFILE_ID_LABEL,
@@ -55,6 +56,18 @@ import {
   type LeadCommitPolicy,
   type LeadPlaybook,
 } from "@getpaseo/protocol/agent-labels";
+import { isProjectMainReadOnly } from "../hierarchy-policy.js";
+import {
+  isAgentInMainControlChainAsync,
+  type FailoverRoutingDecision,
+  type ProviderFailoverService,
+} from "../failover/failover-service.js";
+import {
+  admitFailoverTargetWithPermissions,
+  FAILOVER_CHILD_PERMISSION_OPTIONS,
+  mergeFailoverRoleSystemPrompt,
+  type FailoverPermissionCeiling,
+} from "../failover/failover-permissions.js";
 import {
   readAgentHierarchyPath,
   MAX_SUBAGENT_DEPTH,
@@ -82,11 +95,13 @@ export interface CreateAgentCommandDependencies {
   paseoHome?: string;
   worktreesRoot?: string;
   terminalManager?: TerminalManager | null;
-  providerSnapshotManager: Pick<ProviderSnapshotManager, "resolveCreateConfig">;
+  providerSnapshotManager: Pick<ProviderSnapshotManager, "resolveCreateConfig"> &
+    Partial<Pick<ProviderSnapshotManager, "peekSnapshot">>;
   workspaceRegistry?: Pick<WorkspaceRegistry, "get">;
   createPaseoWorktree?: CreatePaseoWorktreeWorkflowFn;
   // Mints a fresh directory workspace for a cwd and returns its id.
   ensureWorkspaceForCreate?: EnsureWorkspaceForCreate;
+  providerFailover?: ProviderFailoverService;
 }
 
 export type EnsureWorkspaceForCreate = (
@@ -147,6 +162,9 @@ export interface CreateAgentFromMcpInput {
   internal?: boolean;
   background?: boolean;
   detached?: boolean;
+  requireSessionPersistence?: boolean;
+  peerReadOnly?: boolean;
+  preserveProbeForDeferredPrompt?: boolean;
   owner?: AgentOwner;
   env?: Record<string, string>;
   onCreated?: (created: {
@@ -205,6 +223,7 @@ export interface CreateAgentCommandResult {
   initialPromptStarted: boolean;
   initialPromptError: unknown | null;
   createdWorktree?: CreatePaseoWorktreeWorkflowResult;
+  failoverProbeId?: string;
 }
 
 export type BoundCreateAgentCommand = (
@@ -312,6 +331,219 @@ interface ResolvedCreateAgent {
   promptFailure: CreateAgentPromptFailureMode;
   promptLogger?: Logger;
   createdWorktree?: CreatePaseoWorktreeWorkflowResult;
+  failoverSwitch?: Extract<FailoverRoutingDecision, { action: "switch" }>;
+  failoverProbeId?: string;
+}
+
+function getCreateProviderFailover(
+  dependencies: CreateAgentCommandDependencies,
+): ProviderFailoverService | undefined {
+  return dependencies.providerFailover ?? dependencies.agentManager.getProviderFailover?.();
+}
+
+function resolveFailoverAdapter(
+  dependencies: CreateAgentCommandDependencies,
+  provider: AgentProvider,
+): string {
+  return dependencies.agentManager.adapterOf?.(provider) ?? provider;
+}
+
+function peekCachedProviderSnapshotEntry(
+  dependencies: CreateAgentCommandDependencies,
+  provider: AgentProvider,
+  cwd?: string,
+) {
+  try {
+    const snapshot =
+      dependencies.providerSnapshotManager.peekSnapshot?.(cwd) ??
+      dependencies.providerSnapshotManager.peekSnapshot?.();
+    return snapshot?.records.find((record) => record.entry.provider === provider)?.entry;
+  } catch {
+    return undefined;
+  }
+}
+
+function peekTargetAvailableModes(
+  dependencies: CreateAgentCommandDependencies,
+  provider: AgentProvider,
+  cwd?: string,
+) {
+  return peekCachedProviderSnapshotEntry(dependencies, provider, cwd)?.modes;
+}
+
+function peekTargetAvailableModeIds(
+  dependencies: CreateAgentCommandDependencies,
+  provider: AgentProvider,
+  cwd?: string,
+): ReadonlySet<string> {
+  const modes = peekTargetAvailableModes(dependencies, provider, cwd);
+  return new Set((modes ?? []).map((mode) => mode.id));
+}
+
+function resolveNormalizedCreateRouteDescriptor(
+  dependencies: CreateAgentCommandDependencies,
+  params: {
+    provider: AgentProvider;
+    model?: string | null;
+    providerOptions?: ProviderOptions;
+    cwd?: string;
+  },
+) {
+  const effectiveOptions =
+    dependencies.agentManager.effectiveOptionsFor?.(params.provider, params.providerOptions) ??
+    params.providerOptions;
+  const serviceTier =
+    typeof effectiveOptions?.service_tier === "string" ? effectiveOptions.service_tier : null;
+  let normalizedModel = params.model ?? null;
+  if (!normalizedModel) {
+    const entry = peekCachedProviderSnapshotEntry(dependencies, params.provider, params.cwd);
+    const defaultModel = entry?.models?.find((model) => model.isDefault) ?? entry?.models?.[0];
+    normalizedModel = defaultModel?.id ?? null;
+  }
+  return {
+    provider: params.provider,
+    model: normalizedModel,
+    serviceTier,
+  };
+}
+
+async function resolveCreateProjectMainReadOnly(
+  dependencies: CreateAgentCommandDependencies,
+  params: {
+    parentAgent: ManagedAgent | null;
+    parentLabels?: Record<string, string>;
+    workspaceId?: string;
+    labels?: Record<string, string>;
+  },
+): Promise<boolean> {
+  if (isProjectMainReadOnly(params.labels)) return true;
+  if (isProjectMainReadOnly(params.parentAgent?.labels ?? params.parentLabels)) return true;
+  if (params.workspaceId) {
+    const workspace = await dependencies.workspaceRegistry?.get(params.workspaceId);
+    if (workspace?.purpose === "project-main") return true;
+  }
+  return false;
+}
+
+function buildParentFailoverCeiling(
+  dependencies: CreateAgentCommandDependencies,
+  parentAgent: ManagedAgent | null,
+  storedParent?: StoredAgentRecord | null,
+): FailoverPermissionCeiling | null {
+  if (parentAgent) {
+    const options = isMainControlAgentLabels(parentAgent.labels)
+      ? parentAgent.config.providerOptions
+      : (parentAgent.effectiveOptions ?? parentAgent.config.providerOptions);
+    return {
+      provider: parentAgent.provider,
+      adapter: resolveFailoverAdapter(dependencies, parentAgent.provider),
+      modeId: parentAgent.currentModeId ?? parentAgent.config.modeId ?? null,
+      labels: parentAgent.labels,
+      availableModes: parentAgent.availableModes,
+      options,
+    };
+  }
+  if (storedParent) {
+    return {
+      provider: storedParent.provider,
+      adapter: resolveFailoverAdapter(dependencies, storedParent.provider),
+      modeId: storedParent.lastModeId ?? storedParent.config?.modeId ?? null,
+      labels: storedParent.labels,
+      availableModes: peekTargetAvailableModes(
+        dependencies,
+        storedParent.provider,
+        storedParent.cwd,
+      ),
+      options: storedParent.config?.providerOptions ?? undefined,
+    };
+  }
+  return null;
+}
+
+function hasExplicitPermissionOptions(options: ProviderOptions | undefined): boolean {
+  return Object.entries(options ?? {}).some(
+    ([key, value]) => FAILOVER_CHILD_PERMISSION_OPTIONS.has(key) && value !== undefined,
+  );
+}
+
+function buildRequestedSessionFailoverCeiling(
+  dependencies: CreateAgentCommandDependencies,
+  params: {
+    provider: AgentProvider;
+    modeId?: string | null;
+    options?: ProviderOptions;
+    labels?: Record<string, string>;
+    unattended?: boolean;
+    cwd?: string;
+  },
+): FailoverPermissionCeiling {
+  const entry = peekCachedProviderSnapshotEntry(dependencies, params.provider, params.cwd);
+  return {
+    provider: params.provider,
+    adapter: resolveFailoverAdapter(dependencies, params.provider),
+    modeId: params.modeId ?? null,
+    labels: params.labels,
+    availableModes: entry?.modes,
+    options: params.options,
+    unattended: params.unattended,
+  };
+}
+
+async function resolveCreateParentRecords(
+  dependencies: CreateAgentCommandDependencies,
+  parentId: string | undefined,
+  existingLiveParent?: ManagedAgent | null,
+): Promise<{ parentAgent: ManagedAgent | null; storedParent: StoredAgentRecord | null }> {
+  if (existingLiveParent) return { parentAgent: existingLiveParent, storedParent: null };
+  if (!parentId) return { parentAgent: null, storedParent: null };
+  const live = dependencies.agentManager.getAgent(parentId) ?? null;
+  if (live) return { parentAgent: live, storedParent: null };
+  const stored = (await dependencies.agentStorage.get(parentId)) ?? null;
+  return { parentAgent: null, storedParent: stored };
+}
+
+function buildCreateFailoverAdmitTarget(params: {
+  dependencies: CreateAgentCommandDependencies;
+  cwd: string | undefined;
+  projectMainReadOnly: boolean;
+  peerReadOnly?: boolean;
+  hasParentHierarchy: boolean;
+  parentCeiling: FailoverPermissionCeiling | null;
+  sessionCeiling: FailoverPermissionCeiling | null;
+}) {
+  return (candidate: Parameters<typeof admitFailoverTargetWithPermissions>[0]["target"]) =>
+    admitFailoverTargetWithPermissions({
+      target: candidate,
+      targetAdapter: resolveFailoverAdapter(params.dependencies, candidate.provider),
+      targetAvailableModes: peekTargetAvailableModes(
+        params.dependencies,
+        candidate.provider,
+        params.cwd,
+      ),
+      targetAvailableModeIds: peekTargetAvailableModeIds(
+        params.dependencies,
+        candidate.provider,
+        params.cwd,
+      ),
+      projectMainReadOnly: params.projectMainReadOnly,
+      peerReadOnly: params.peerReadOnly,
+      hasParentHierarchy: params.hasParentHierarchy,
+      parentCeiling: params.parentCeiling,
+      sessionCeiling: params.sessionCeiling,
+      allowSameAdapterModeClamp: true,
+    });
+}
+
+async function resolveCreateIsMainControlDispatch(
+  dependencies: CreateAgentCommandDependencies,
+  callerAgentId: string | undefined,
+): Promise<boolean> {
+  if (!callerAgentId) return false;
+  return isAgentInMainControlChainAsync(callerAgentId, async (id) => {
+    const live = dependencies.agentManager.getAgent(id);
+    if (live) return live;
+    return dependencies.agentStorage.get(id);
+  });
 }
 
 export async function createAgentCommand(
@@ -335,13 +567,54 @@ export async function createAgentCommand(
   return createResolvedAgent(dependencies, input, resolved);
 }
 
+function recordCreatedAgentFailoverState(
+  dependencies: CreateAgentCommandDependencies,
+  failover: ProviderFailoverService | undefined,
+  snapshot: ManagedAgent,
+  resolved: ResolvedCreateAgent,
+): void {
+  if (resolved.failoverProbeId) {
+    failover?.bindProbeAgent(resolved.failoverProbeId, snapshot.id);
+  }
+  const switched = resolved.failoverSwitch;
+  if (!switched) return;
+  dependencies.agentManager.appendFailoverNotification(
+    snapshot.id,
+    resolved.config.provider,
+    switched.notificationMessage,
+  );
+  failover?.recordAgentFailoverState(snapshot.id, {
+    trigger: switched.trigger,
+    phase: "switched",
+    switchedAt: new Date().toISOString(),
+    from: switched.from,
+    to: switched.to,
+    ...(switched.ruleId ? { ruleId: switched.ruleId } : {}),
+    ...(switched.circuitKey ? { circuitKey: switched.circuitKey } : {}),
+    ...(switched.manualOverrideScope ? { manualOverrideScope: switched.manualOverrideScope } : {}),
+    reasonCode: switched.reasonCode,
+  });
+}
+
 async function createResolvedAgent(
   dependencies: CreateAgentCommandDependencies,
   input: CreateAgentCommandInput,
   resolved: ResolvedCreateAgent,
   createMain?: CreateReservedWorkspaceMain,
 ): Promise<CreateAgentCommandResult> {
-  const snapshot = await registerResolvedAgent(dependencies, input, resolved, createMain);
+  const failover = getCreateProviderFailover(dependencies);
+  const releaseProbe = () => {
+    if (resolved.failoverProbeId) failover?.releaseProbe(resolved.failoverProbeId);
+  };
+  let snapshot: ManagedAgent;
+  try {
+    snapshot = await registerResolvedAgent(dependencies, input, resolved, createMain);
+  } catch (error) {
+    releaseProbe();
+    throw error;
+  }
+
+  recordCreatedAgentFailoverState(dependencies, failover, snapshot, resolved);
 
   if (input.kind === "session") await input.onAgentReady?.(snapshot);
 
@@ -351,6 +624,10 @@ async function createResolvedAgent(
   if (input.kind === "mcp") {
     input.onCreated?.({ agentId: snapshot.id, createdWorktree: resolved.createdWorktree ?? null });
   }
+  const preserveProbe =
+    resolved.prompt === undefined &&
+    input.kind === "mcp" &&
+    input.preserveProbeForDeferredPrompt === true;
   if (resolved.prompt !== undefined) {
     const notification = await registerInitialPromptFinish(dependencies, input, snapshot);
     const rejectNotification = async () => {
@@ -369,14 +646,20 @@ async function createResolvedAgent(
       !!createMain,
       validateDispatch,
     ).catch(async (error) => {
+      releaseProbe();
       await rejectNotification();
       throw error;
     });
     if (sendResult.started) notification?.accept();
-    else await rejectNotification();
+    else {
+      releaseProbe();
+      await rejectNotification();
+    }
     initialPromptStarted = sendResult.started;
     liveSnapshot = sendResult.liveSnapshot;
     initialPromptError = sendResult.error ?? null;
+  } else if (!preserveProbe) {
+    releaseProbe();
   }
 
   return {
@@ -385,6 +668,9 @@ async function createResolvedAgent(
     initialPromptStarted,
     initialPromptError,
     ...(resolved.createdWorktree ? { createdWorktree: resolved.createdWorktree } : {}),
+    ...(preserveProbe && resolved.failoverProbeId
+      ? { failoverProbeId: resolved.failoverProbeId }
+      : {}),
   };
 }
 
@@ -512,6 +798,124 @@ function registerInitialPromptFinish(
   );
 }
 
+function buildSwitchedSessionCreateConfig(
+  baseConfig: AgentSessionConfig,
+  decision: Extract<FailoverRoutingDecision, { action: "switch" }>,
+  projectMainReadOnly: boolean,
+): AgentSessionConfig {
+  const target = decision.resolvedTarget;
+  const sameProvider = target.provider === baseConfig.provider;
+  const fallbackModel = sameProvider ? baseConfig.model : undefined;
+  const fallbackMode = sameProvider ? baseConfig.modeId : undefined;
+  const fallbackThinking = sameProvider ? baseConfig.thinkingOptionId : undefined;
+  let switchedOptions = target.options;
+  if (sameProvider) {
+    switchedOptions = target.options
+      ? { ...baseConfig.providerOptions, ...target.options }
+      : baseConfig.providerOptions;
+  }
+  return {
+    ...baseConfig,
+    provider: target.provider,
+    model: target.model ?? fallbackModel,
+    modeId: projectMainReadOnly ? baseConfig.modeId : (target.modeId ?? fallbackMode),
+    thinkingOptionId: target.thinkingOptionId ?? fallbackThinking,
+    providerOptions: switchedOptions,
+    systemPrompt: mergeFailoverRoleSystemPrompt(baseConfig.systemPrompt, target.rolePrompt),
+  };
+}
+
+async function applySessionCreateFailover(
+  dependencies: CreateAgentCommandDependencies,
+  input: CreateAgentFromSessionInput,
+  labels: Record<string, string>,
+  baseConfig: AgentSessionConfig,
+): Promise<{
+  config: AgentSessionConfig;
+  failoverSwitch?: Extract<FailoverRoutingDecision, { action: "switch" }>;
+  failoverProbeId?: string;
+}> {
+  const failover = getCreateProviderFailover(dependencies);
+  if (!failover || baseConfig.internal) {
+    return { config: baseConfig };
+  }
+  const parentId = input.callerAgentId ?? getParentAgentIdFromLabels(labels) ?? undefined;
+  const isMainControlDispatch = await resolveCreateIsMainControlDispatch(
+    dependencies,
+    input.callerAgentId,
+  );
+  const { parentAgent, storedParent } = await resolveCreateParentRecords(dependencies, parentId);
+  const projectMainReadOnly = await resolveCreateProjectMainReadOnly(dependencies, {
+    parentAgent,
+    parentLabels: storedParent?.labels,
+    workspaceId: input.workspaceId,
+    labels,
+  });
+  const source = resolveNormalizedCreateRouteDescriptor(dependencies, {
+    provider: baseConfig.provider,
+    model: baseConfig.model,
+    providerOptions: baseConfig.providerOptions,
+    cwd: baseConfig.cwd,
+  });
+  const parentCeiling = buildParentFailoverCeiling(dependencies, parentAgent, storedParent);
+  const hasExplicitSessionConstraint =
+    !parentCeiling ||
+    Boolean(baseConfig.modeId) ||
+    hasExplicitPermissionOptions(baseConfig.providerOptions);
+  const sessionCeiling = hasExplicitSessionConstraint
+    ? buildRequestedSessionFailoverCeiling(dependencies, {
+        provider: baseConfig.provider,
+        modeId: baseConfig.modeId,
+        options: baseConfig.providerOptions,
+        labels,
+        unattended: false,
+        cwd: baseConfig.cwd,
+      })
+    : null;
+  const decision = failover.evaluateRouting(source, {
+    kind: "create",
+    isMainControlDispatch,
+    projectMainReadOnly,
+    allowProbe: true,
+    admitTarget: buildCreateFailoverAdmitTarget({
+      dependencies,
+      cwd: baseConfig.cwd,
+      projectMainReadOnly,
+      hasParentHierarchy: Boolean(parentId),
+      parentCeiling,
+      sessionCeiling,
+    }),
+  });
+  if (decision.action === "probe") {
+    return { config: baseConfig, failoverProbeId: decision.probeId };
+  }
+  if (decision.action !== "switch") {
+    return { config: baseConfig };
+  }
+  return {
+    config: buildSwitchedSessionCreateConfig(baseConfig, decision, projectMainReadOnly),
+    failoverSwitch: decision,
+  };
+}
+
+function buildSessionCreateRunOptions(
+  input: CreateAgentFromSessionInput,
+  hasFailover: boolean,
+  failoverProbeId?: string,
+): AgentRunOptions | undefined {
+  const clientMessageId = normalizeClientMessageId(input.clientMessageId);
+  if (!input.outputSchema && !clientMessageId && !hasFailover && !failoverProbeId) {
+    return undefined;
+  }
+  return {
+    ...(input.outputSchema ? { outputSchema: input.outputSchema } : {}),
+    ...(clientMessageId ? { clientMessageId } : {}),
+    ...(input.imageAttachments?.length ? { imageAttachments: input.imageAttachments } : {}),
+    ...(hasFailover ? { skipFailoverRouting: true } : {}),
+    ...(failoverProbeId ? { failoverProbeId } : {}),
+  };
+}
+
 async function resolveSessionCreateAgent(
   dependencies: CreateAgentCommandDependencies,
   input: CreateAgentFromSessionInput,
@@ -529,7 +933,13 @@ async function resolveSessionCreateAgent(
     delete labels[PARENT_REPORTING_LABEL];
   }
   const trimmedPrompt = input.initialPrompt?.trim();
-  const builtSessionConfig = foldFeatureValues(input.config);
+  const failoverApplied = await applySessionCreateFailover(
+    dependencies,
+    input,
+    labels,
+    foldFeatureValues(input.config),
+  );
+  const builtSessionConfig = failoverApplied.config;
   const resolvedCreateConfig = await dependencies.providerSnapshotManager.resolveCreateConfig({
     cwd: builtSessionConfig.cwd,
     provider: builtSessionConfig.provider,
@@ -544,17 +954,12 @@ async function resolveSessionCreateAgent(
     providerOptions: resolvedCreateConfig.providerOptions,
   };
   const prompt = buildAgentPrompt(trimmedPrompt ?? "", input.images, input.attachments);
-  const hasPromptContent = Array.isArray(prompt) ? prompt.length > 0 : prompt.length > 0;
-  const clientMessageId = normalizeClientMessageId(input.clientMessageId);
-  const runOptions: AgentRunOptions | undefined =
-    input.outputSchema || clientMessageId
-      ? {
-          ...(input.outputSchema ? { outputSchema: input.outputSchema } : {}),
-          ...(clientMessageId ? { clientMessageId } : {}),
-          ...(input.imageAttachments?.length ? { imageAttachments: input.imageAttachments } : {}),
-        }
-      : undefined;
-  const workspaceId = input.workspaceId;
+  const hasPromptContent = prompt.length > 0;
+  const runOptions = buildSessionCreateRunOptions(
+    input,
+    Boolean(getCreateProviderFailover(dependencies)),
+    failoverApplied.failoverProbeId,
+  );
   return {
     config: sessionConfig,
     createOptions: {
@@ -567,7 +972,7 @@ async function resolveSessionCreateAgent(
       // Paseo never persists an internal agent, so nothing could resume its
       // provider session either. Same as the daemon's own ephemeral helpers.
       ...(sessionConfig.internal ? { persistSession: false } : {}),
-      workspaceId: requireResolvedWorkspaceId(workspaceId),
+      workspaceId: requireResolvedWorkspaceId(input.workspaceId),
       ...(options?.inheritParentWorkspace ? { inheritParentWorkspace: true } : {}),
       background,
     },
@@ -579,6 +984,280 @@ async function resolveSessionCreateAgent(
     promptLogger: dependencies.logger.child({
       clientMessageId: resolveClientMessageId(input.clientMessageId),
     }),
+    ...(failoverApplied.failoverSwitch ? { failoverSwitch: failoverApplied.failoverSwitch } : {}),
+    ...(failoverApplied.failoverProbeId
+      ? { failoverProbeId: failoverApplied.failoverProbeId }
+      : {}),
+  };
+}
+
+function resolveSwitchedMcpMode(params: {
+  parentAgent: ManagedAgent | null;
+  projectMainReadOnly: boolean;
+  peerReadOnly: boolean;
+  sameProvider: boolean;
+  requestedMode: string | undefined;
+  targetMode: string | undefined;
+}): string | undefined {
+  if (params.projectMainReadOnly) return params.requestedMode;
+  if (params.peerReadOnly) return params.targetMode;
+  if (params.parentAgent) {
+    return params.sameProvider ? (params.targetMode ?? params.requestedMode) : params.targetMode;
+  }
+  if (params.targetMode !== undefined) return params.targetMode;
+  return params.sameProvider ? params.requestedMode : undefined;
+}
+
+function resolveSwitchedMcpOptions(params: {
+  peerReadOnly: boolean;
+  sameProvider: boolean;
+  mergedOptions: ProviderOptions | undefined;
+  targetOptions: ProviderOptions | undefined;
+}): ProviderOptions | undefined {
+  if (!params.sameProvider || params.peerReadOnly) return params.targetOptions;
+  if (!params.targetOptions) return params.mergedOptions;
+  return { ...params.mergedOptions, ...params.targetOptions };
+}
+
+function buildSwitchedMcpCreateResult(params: {
+  input: CreateAgentFromMcpInput;
+  parentAgent: ManagedAgent | null;
+  projectMainReadOnly: boolean;
+  peerReadOnly: boolean;
+  provider: AgentProvider;
+  resolvedProviderModel: ResolvedProviderModel;
+  mergedOptions: ProviderOptions | undefined;
+  decision: Extract<FailoverRoutingDecision, { action: "switch" }>;
+}): {
+  effectiveInput: CreateAgentFromMcpInput;
+  effectiveProviderModel: ResolvedProviderModel;
+  effectiveProvider: AgentProvider;
+  failoverSwitch: Extract<FailoverRoutingDecision, { action: "switch" }>;
+} {
+  const { input, decision } = params;
+  const target = decision.resolvedTarget;
+  const sameProvider = target.provider === params.provider;
+  const effectiveProvider = target.provider;
+  const effectiveProviderModel: ResolvedProviderModel = {
+    provider: target.provider,
+    model: target.model ?? (sameProvider ? params.resolvedProviderModel.model : undefined),
+  };
+  const nextMode = resolveSwitchedMcpMode({
+    parentAgent: params.parentAgent,
+    projectMainReadOnly: params.projectMainReadOnly,
+    peerReadOnly: params.peerReadOnly,
+    sameProvider,
+    requestedMode: input.mode,
+    targetMode: target.modeId,
+  });
+  const nextProviderOptions = resolveSwitchedMcpOptions({
+    peerReadOnly: params.peerReadOnly,
+    sameProvider,
+    mergedOptions: params.mergedOptions,
+    targetOptions: target.options,
+  });
+  const nextSystemPrompt = mergeFailoverRoleSystemPrompt(
+    input.config?.systemPrompt,
+    target.rolePrompt,
+  );
+  const effectiveInput: CreateAgentFromMcpInput = {
+    ...input,
+    provider: formatProviderModel(effectiveProvider, effectiveProviderModel.model),
+    mode: nextMode,
+    thinking: target.thinkingOptionId ?? (sameProvider ? input.thinking : undefined),
+    providerOptions: nextProviderOptions,
+    config: {
+      ...input.config,
+      provider: effectiveProvider,
+      model: effectiveProviderModel.model,
+      modeId: nextMode,
+      ...(nextSystemPrompt !== undefined ? { systemPrompt: nextSystemPrompt } : {}),
+      providerOptions: nextProviderOptions,
+    },
+  };
+  return {
+    effectiveInput,
+    effectiveProviderModel,
+    effectiveProvider,
+    failoverSwitch: decision,
+  };
+}
+
+async function applyMcpCreateFailover(params: {
+  dependencies: CreateAgentCommandDependencies;
+  input: CreateAgentFromMcpInput;
+  parentAgent: ManagedAgent | null;
+  intentLabels: Record<string, string>;
+  intentWorkspaceId: string;
+  resolvedCwd: string;
+  resolvedProviderModel: ResolvedProviderModel;
+}): Promise<{
+  effectiveInput: CreateAgentFromMcpInput;
+  effectiveProviderModel: ResolvedProviderModel;
+  effectiveProvider: AgentProvider;
+  failoverSwitch?: Extract<FailoverRoutingDecision, { action: "switch" }>;
+  failoverProbeId?: string;
+}> {
+  const {
+    dependencies,
+    input,
+    parentAgent,
+    intentLabels,
+    intentWorkspaceId,
+    resolvedCwd,
+    resolvedProviderModel,
+  } = params;
+  const provider = resolvedProviderModel.provider;
+  const failover = getCreateProviderFailover(dependencies);
+  if (!failover || input.internal) {
+    return {
+      effectiveInput: input,
+      effectiveProviderModel: resolvedProviderModel,
+      effectiveProvider: provider,
+    };
+  }
+  const isMainControlDispatch = await resolveCreateIsMainControlDispatch(
+    dependencies,
+    input.callerAgentId,
+  );
+  const mergedOptions = mergeMcpProviderOptions(input);
+  const projectMainReadOnly = await resolveCreateProjectMainReadOnly(dependencies, {
+    parentAgent,
+    workspaceId: intentWorkspaceId,
+    labels: intentLabels,
+  });
+  const peerReadOnly = input.peerReadOnly === true;
+  const requireSessionPersistence =
+    input.requireSessionPersistence === true || Boolean(intentLabels["paseo.schedule-id"]);
+  const source = resolveNormalizedCreateRouteDescriptor(dependencies, {
+    provider,
+    model: resolvedProviderModel.model ?? input.config?.model,
+    providerOptions: mergedOptions,
+    cwd: resolvedCwd,
+  });
+  const labelParentId = getParentAgentIdFromLabels(intentLabels) ?? undefined;
+  const { storedParent } = await resolveCreateParentRecords(
+    dependencies,
+    labelParentId,
+    parentAgent,
+  );
+  const parentCeiling = buildParentFailoverCeiling(dependencies, parentAgent, storedParent);
+  const requestedMcpMode = input.mode ?? input.config?.modeId;
+  const hasExplicitSessionConstraint =
+    !parentCeiling || Boolean(requestedMcpMode) || hasExplicitPermissionOptions(mergedOptions);
+  const sessionCeiling = hasExplicitSessionConstraint
+    ? buildRequestedSessionFailoverCeiling(dependencies, {
+        provider,
+        modeId: requestedMcpMode,
+        options: mergedOptions,
+        labels: intentLabels,
+        unattended: input.unattended ?? false,
+        cwd: resolvedCwd,
+      })
+    : null;
+  const decision = failover.evaluateRouting(source, {
+    kind: "create",
+    isMainControlDispatch,
+    projectMainReadOnly,
+    requireSessionPersistence,
+    allowProbe: true,
+    admitTarget: buildCreateFailoverAdmitTarget({
+      dependencies,
+      cwd: resolvedCwd,
+      projectMainReadOnly,
+      peerReadOnly,
+      hasParentHierarchy: Boolean(input.callerAgentId || parentAgent || labelParentId),
+      parentCeiling,
+      sessionCeiling,
+    }),
+  });
+  if (decision.action === "probe") {
+    return {
+      effectiveInput: input,
+      effectiveProviderModel: resolvedProviderModel,
+      effectiveProvider: provider,
+      failoverProbeId: decision.probeId,
+    };
+  }
+  if (decision.action !== "switch") {
+    return {
+      effectiveInput: input,
+      effectiveProviderModel: resolvedProviderModel,
+      effectiveProvider: provider,
+    };
+  }
+  return buildSwitchedMcpCreateResult({
+    input,
+    parentAgent,
+    projectMainReadOnly,
+    peerReadOnly,
+    provider,
+    resolvedProviderModel,
+    mergedOptions,
+    decision,
+  });
+}
+
+function buildMcpCreateRunOptions(
+  input: CreateAgentFromMcpInput,
+  hasFailover: boolean,
+  failoverProbeId?: string,
+): AgentRunOptions | undefined {
+  if (!input.initialPromptMessageId && !hasFailover && !failoverProbeId) return undefined;
+  return {
+    ...(input.initialPromptMessageId ? { clientMessageId: input.initialPromptMessageId } : {}),
+    ...(hasFailover ? { skipFailoverRouting: true } : {}),
+    ...(failoverProbeId ? { failoverProbeId } : {}),
+  };
+}
+
+function buildResolvedMcpCreateAgent(params: {
+  input: CreateAgentFromMcpInput;
+  effectiveInput: CreateAgentFromMcpInput;
+  effectiveProviderModel: ResolvedProviderModel;
+  effectiveProvider: AgentProvider;
+  intent: Awaited<ReturnType<typeof resolveMcpAgentIntent>>;
+  resolvedCreateConfig: Awaited<ReturnType<typeof resolveMcpProviderCreateConfig>>;
+  createdWorkspaceId: string | undefined;
+  createdWorktree: ResolvedCreateAgent["createdWorktree"];
+  background: boolean;
+  hasFailover: boolean;
+  failoverSwitch?: Extract<FailoverRoutingDecision, { action: "switch" }>;
+  failoverProbeId?: string;
+}): ResolvedCreateAgent {
+  const { input, effectiveInput, intent } = params;
+  const trimmedPrompt = effectiveInput.initialPrompt?.trim() ?? "";
+  return {
+    config: buildMcpSessionConfig({
+      input: effectiveInput,
+      resolvedProviderModel: params.effectiveProviderModel,
+      provider: params.effectiveProvider,
+      resolvedCwd: intent.cwd,
+      trimmedPrompt,
+      resolvedMode: params.resolvedCreateConfig.modeId,
+      resolvedProviderOptions: params.resolvedCreateConfig.providerOptions,
+    }),
+    createOptions: {
+      ...(Object.keys(intent.labels).length > 0 ? { labels: intent.labels } : {}),
+      workspaceId: intent.workspaceId,
+      inheritParentWorkspace:
+        Boolean(intent.parentAgentId) &&
+        !params.createdWorkspaceId &&
+        input.workspaceId === undefined,
+      owner: input.owner,
+      background: params.background,
+      env: input.env,
+      ...(input.requireTaskPromptConfirmation && { requireTaskPromptConfirmation: true }),
+    },
+    prompt: trimmedPrompt ? trimmedPrompt : undefined,
+    runOptions: buildMcpCreateRunOptions(input, params.hasFailover, params.failoverProbeId),
+    source: input.callerAgentId
+      ? { kind: "agent-message", agentId: input.callerAgentId }
+      : undefined,
+    createdWorktree: params.createdWorktree,
+    promptFailure: input.promptFailure ?? "log",
+    ...(params.failoverSwitch ? { failoverSwitch: params.failoverSwitch } : {}),
+    ...(params.failoverProbeId ? { failoverProbeId: params.failoverProbeId } : {}),
   };
 }
 
@@ -587,7 +1266,6 @@ async function resolveMcpCreateAgent(
   input: CreateAgentFromMcpInput,
 ): Promise<ResolvedCreateAgent> {
   const resolvedProviderModel = resolveProviderModel(input.provider);
-  const provider = resolvedProviderModel.provider;
   const parentAgent = input.callerAgentId
     ? requireParentAgent(dependencies.agentManager, input.callerAgentId)
     : null;
@@ -626,45 +1304,44 @@ async function resolveMcpCreateAgent(
     workspaceIntent,
   });
   if (intent.parentAgentId) applyMcpParentReporting(intent.labels, input, parentAgent?.labels);
-  const resolvedCreateConfig = await resolveMcpProviderCreateConfig({
+  const failover = getCreateProviderFailover(dependencies);
+  const {
+    effectiveInput,
+    effectiveProviderModel,
+    effectiveProvider,
+    failoverSwitch,
+    failoverProbeId,
+  } = await applyMcpCreateFailover({
     dependencies,
     input,
-    provider,
+    parentAgent,
+    intentLabels: intent.labels,
+    intentWorkspaceId: intent.workspaceId,
+    resolvedCwd,
+    resolvedProviderModel,
+  });
+  const resolvedCreateConfig = await resolveMcpProviderCreateConfig({
+    dependencies,
+    input: effectiveInput,
+    provider: effectiveProvider,
     resolvedCwd,
     parentAgent,
   });
 
-  const trimmedPrompt = input.initialPrompt?.trim() ?? "";
-  return {
-    config: buildMcpSessionConfig({
-      input,
-      resolvedProviderModel,
-      provider,
-      resolvedCwd: intent.cwd,
-      trimmedPrompt,
-      resolvedMode: resolvedCreateConfig.modeId,
-      resolvedProviderOptions: resolvedCreateConfig.providerOptions,
-    }),
-    createOptions: {
-      ...(Object.keys(intent.labels).length > 0 ? { labels: intent.labels } : {}),
-      workspaceId: intent.workspaceId,
-      inheritParentWorkspace:
-        Boolean(intent.parentAgentId) && !createdWorkspaceId && input.workspaceId === undefined,
-      owner: input.owner,
-      background,
-      env: input.env,
-      ...(input.requireTaskPromptConfirmation && { requireTaskPromptConfirmation: true }),
-    },
-    prompt: trimmedPrompt ? trimmedPrompt : undefined,
-    runOptions: input.initialPromptMessageId
-      ? { clientMessageId: input.initialPromptMessageId }
-      : undefined,
-    source: input.callerAgentId
-      ? { kind: "agent-message", agentId: input.callerAgentId }
-      : undefined,
+  return buildResolvedMcpCreateAgent({
+    input,
+    effectiveInput,
+    effectiveProviderModel,
+    effectiveProvider,
+    intent,
+    resolvedCreateConfig,
+    createdWorkspaceId,
     createdWorktree,
-    promptFailure: input.promptFailure ?? "log",
-  };
+    background,
+    hasFailover: Boolean(failover),
+    failoverSwitch,
+    failoverProbeId,
+  });
 }
 
 function hasMcpRemoteParent(input: CreateAgentFromMcpInput, serverId?: string): boolean {

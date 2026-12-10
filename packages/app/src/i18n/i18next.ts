@@ -1,5 +1,6 @@
 import { createInstance, type BackendModule } from "i18next";
 import { initReactI18next } from "react-i18next";
+import { providerFailover } from "./domains/provider-failover";
 import { scheduleWorkbench } from "./domains/schedule-workbench";
 import { workspaceBlockers } from "./domains/workspace-blockers";
 import { observeI18nInit } from "./init";
@@ -7,6 +8,7 @@ import { en } from "./resources/en";
 
 const englishTranslation = {
   ...en,
+  providerFailover: providerFailover.en,
   workspaceBlockers: workspaceBlockers.en,
   scheduleWorkbench: scheduleWorkbench.en,
 };
@@ -46,6 +48,7 @@ const bundledTranslations: BackendModule = {
       case "zh-CN":
         callback(null, {
           ...require("./resources/zh-CN").zhCN,
+          providerFailover: providerFailover["zh-CN"],
           workspaceBlockers: workspaceBlockers["zh-CN"],
           scheduleWorkbench: scheduleWorkbench["zh-CN"],
         });

@@ -273,6 +273,16 @@ export interface AgentRunOptions {
   onPeerPromptSubmitting?: () => void;
   /** Explicit acknowledgement of that same submission, even if the sender stopped waiting. */
   onPeerPromptAccepted?: () => void | Promise<void>;
+  /** Internal marker preventing double failover routing on an already-routed initial or switched turn. */
+  skipFailoverRouting?: boolean;
+  /** Claimed HALF_OPEN probe ID bound to this exact turn start and settlement. */
+  failoverProbeId?: string;
+  /** Trusted server dispatch context for failover and manual override scope evaluation. */
+  failoverDispatchContext?: {
+    isMainControlDispatch?: boolean;
+    requireSessionPersistence?: boolean;
+    unattended?: boolean;
+  };
 }
 
 export interface AgentSteerOptions extends AgentRunOptions {
@@ -504,6 +514,26 @@ export interface AgentConversationLimit {
   accountScope?: string;
 }
 
+export type ProviderHealthSignalKind =
+  | "stream_reconnect"
+  | "turn_start_timeout"
+  | "upstream_turn_failed";
+
+export interface ProviderHealthSignal {
+  kind: ProviderHealthSignalKind;
+  provider: AgentProvider;
+  model?: string | null;
+  serviceTier?: string | null;
+  turnId?: string;
+  stepKey?: string;
+  retryCount?: number;
+  retryDurationMs?: number;
+  errorCategory?: string;
+  httpStatusCode?: number | null;
+  eligible: boolean;
+  excludedReason?: string;
+}
+
 export type AgentStreamEvent =
   | { type: "thread_started"; sessionId: string; provider: AgentProvider }
   | {
@@ -605,6 +635,13 @@ export type AgentStreamEvent =
       type: "background_work";
       provider: AgentProvider;
       items: import("./background-work/index.js").AgentBackgroundWorkInput[] | null;
+    }
+  | {
+      /** Internal provider health signal consumed by AgentManager/failover, never sent on wire. */
+      type: "provider_health_signal";
+      provider: AgentProvider;
+      signal: ProviderHealthSignal;
+      turnId?: string;
     };
 
 export function getAgentStreamEventTurnId(event: AgentStreamEvent): string | undefined {

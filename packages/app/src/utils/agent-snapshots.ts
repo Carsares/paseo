@@ -72,6 +72,16 @@ function projectUsageFields(agent: Pick<Agent, "usageScopeKey" | "lastUsage" | "
   };
 }
 
+function projectProviderSwitchFields(
+  agent: Pick<Agent, "pendingProviderSwitch" | "providerSwitchFailure" | "providerFailover">,
+) {
+  return {
+    ...(agent.pendingProviderSwitch ? { pendingProviderSwitch: agent.pendingProviderSwitch } : {}),
+    ...(agent.providerSwitchFailure ? { providerSwitchFailure: agent.providerSwitchFailure } : {}),
+    ...(agent.providerFailover ? { providerFailover: agent.providerFailover } : {}),
+  };
+}
+
 export function projectAgentSnapshot(agent: Agent): AgentSnapshotPayload {
   return {
     id: agent.id,
@@ -89,8 +99,7 @@ export function projectAgentSnapshot(agent: Agent): AgentSnapshotPayload {
     lastUserMessageAt: agent.lastUserMessageAt?.toISOString() ?? null,
     status: agent.status,
     backgroundWork: agent.backgroundWork,
-    ...(agent.pendingProviderSwitch ? { pendingProviderSwitch: agent.pendingProviderSwitch } : {}),
-    ...(agent.providerSwitchFailure ? { providerSwitchFailure: agent.providerSwitchFailure } : {}),
+    ...projectProviderSwitchFields(agent),
     pendingSubagentInbox: agent.pendingSubagentInbox,
     ...projectActiveTurn(agent),
     capabilities: agent.capabilities,
@@ -138,6 +147,7 @@ export function normalizeAgentSnapshot(snapshot: AgentSnapshotPayload, serverId:
     backgroundWork: snapshot.backgroundWork,
     pendingProviderSwitch: snapshot.pendingProviderSwitch ?? undefined,
     providerSwitchFailure: snapshot.providerSwitchFailure,
+    providerFailover: snapshot.providerFailover ?? undefined,
     pendingSubagentInbox: snapshot.pendingSubagentInbox,
     turn,
     createdAt,

@@ -115,6 +115,25 @@
         "mainControlAppendSystemPrompt": {
           "type": "string"
         },
+        "mainControlAuxiliaryModel": {
+          "type": "object",
+          "properties": {
+            "provider": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "model": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "fastRouteEnabled": {
+              "type": "boolean"
+            },
+            "reportSummaryEnabled": {
+              "type": "boolean"
+            }
+          }
+        },
         "terminalProfiles": {
           "type": "array",
           "items": {
@@ -596,6 +615,200 @@
             }
           },
           "additionalProperties": false
+        },
+        "failover": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "applyToIdleSessions": {
+              "type": "boolean"
+            },
+            "inFlightPolicy": {
+              "type": "string",
+              "enum": ["defer_until_idle"]
+            },
+            "windowMs": {
+              "type": "integer",
+              "minimum": 60000,
+              "maximum": 86400000
+            },
+            "tripThreshold": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "providerTripThreshold": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "cooldownMs": {
+              "type": "integer",
+              "minimum": 60000,
+              "maximum": 86400000
+            },
+            "maxCooldownMs": {
+              "type": "integer",
+              "minimum": 60000,
+              "maximum": 86400000
+            },
+            "heavyRetryCount": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "heavyRetryDurationMs": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 3600000
+            },
+            "rules": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "source": {
+                    "type": "object",
+                    "properties": {
+                      "provider": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "model": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "serviceTier": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": ["provider"]
+                  },
+                  "targets": {
+                    "type": "array",
+                    "items": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "type": "string",
+                              "const": "profile"
+                            },
+                            "profileId": {
+                              "type": "string",
+                              "minLength": 1
+                            }
+                          },
+                          "required": ["kind", "profileId"]
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "type": "string",
+                              "const": "model"
+                            },
+                            "provider": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "model": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "thinkingOptionId": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "options": {
+                              "type": "object",
+                              "propertyNames": {
+                                "type": "string"
+                              },
+                              "additionalProperties": {}
+                            }
+                          },
+                          "required": ["kind", "provider"]
+                        }
+                      ]
+                    }
+                  }
+                },
+                "required": ["id", "source", "targets"]
+              }
+            },
+            "manualOverride": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "scope": {
+                  "type": "string",
+                  "enum": ["main_control_dispatches", "all"]
+                },
+                "target": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "const": "profile"
+                        },
+                        "profileId": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      },
+                      "required": ["kind", "profileId"]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "const": "model"
+                        },
+                        "provider": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "model": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "thinkingOptionId": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "options": {
+                          "type": "object",
+                          "propertyNames": {
+                            "type": "string"
+                          },
+                          "additionalProperties": {}
+                        }
+                      },
+                      "required": ["kind", "provider"]
+                    }
+                  ]
+                }
+              },
+              "required": ["enabled"]
+            }
+          }
         },
         "skills": {
           "type": "object",

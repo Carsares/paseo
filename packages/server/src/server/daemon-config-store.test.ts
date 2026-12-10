@@ -2125,3 +2125,96 @@ test("usage policy persists across restart and live reload", async () => {
     rmSync(paseoHome, { recursive: true, force: true });
   }
 });
+
+test("agents.failover persists, validates bounds/targets, and supports manual override preserve/clear", async () => {
+  const paseoHome = mkdtempSync(path.join(tmpdir(), "failover-config-"));
+  try {
+    const initial = {
+      ...reloadableConfig({}),
+      agentProfiles: [
+        {
+          id: "claude-backup",
+          name: "Claude Backup",
+          provider: "claude",
+          model: "claude-sonnet-4-6",
+        },
+      ],
+    };
+    const store = new DaemonConfigStore(paseoHome, initial, undefined, {
+      reloadSource: {
+        resolve: (persisted) => ({
+          mutable: {
+            ...reloadableConfig(persisted),
+            ...(persisted.agents?.failover ? { failover: persisted.agents.failover } : {}),
+            agentProfiles: persisted.agentProfiles,
+          },
+          overrideControlledPaths: [],
+        }),
+      },
+    });
+
+    // Rejects maxCooldownMs < cooldownMs
+    await expect(
+      store.patch({
+        failover: { cooldownMs: 300_000, maxCooldownMs: 120_000 },
+      }),
+    ).rejects.toThrow("maxCooldownMs");
+
+    // Rejects enabled manualOverride without valid target
+    await expect(store.setProviderFailoverManualOverride({ enabled: true })).rejects.toThrow(
+      "Manual override requires a valid target",
+    );
+
+    // Rejects enabled manualOverride pointing to missing profile
+    await expect(
+      store.setProviderFailoverManualOverride({
+        enabled: true,
+        target: { kind: "profile", profileId: "missing-id" },
+      }),
+    ).rejects.toThrow("missing-id");
+
+    // Valid failover config + manual override persists across restart
+    await store.patch({
+      failover: {
+        enabled: true,
+        cooldownMs: 120_000,
+        maxCooldownMs: 600_000,
+        rules: [
+          {
+            id: "codex-rule",
+            enabled: true,
+            source: { provider: "codex" },
+            targets: [{ kind: "profile", profileId: "claude-backup" }],
+          },
+        ],
+      },
+    });
+    await store.setProviderFailoverManualOverride({
+      enabled: true,
+      scope: "main_control_dispatches",
+      target: { kind: "profile", profileId: "claude-backup" },
+    });
+
+    const persisted = loadPersistedConfig(paseoHome);
+    expect(persisted.agents?.failover?.enabled).toBe(true);
+    expect(persisted.agents?.failover?.manualOverride).toEqual({
+      enabled: true,
+      scope: "main_control_dispatches",
+      target: { kind: "profile", profileId: "claude-backup" },
+    });
+
+    // Disabling without target preserves target; target: null clears it
+    await store.setProviderFailoverManualOverride({ enabled: false });
+    expect(store.get().failover?.manualOverride).toEqual({
+      enabled: false,
+      scope: "main_control_dispatches",
+      target: { kind: "profile", profileId: "claude-backup" },
+    });
+
+    await store.setProviderFailoverManualOverride({ enabled: false, target: null });
+    expect(store.get().failover?.manualOverride?.target).toBeUndefined();
+    expect(loadPersistedConfig(paseoHome).agents?.failover?.manualOverride?.target).toBeUndefined();
+  } finally {
+    rmSync(paseoHome, { recursive: true, force: true });
+  }
+});

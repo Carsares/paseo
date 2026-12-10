@@ -22,6 +22,7 @@ import type {
 } from "../agent-sdk-types.js";
 import {
   buildCodexAppServerEnv,
+  classifyCodexErrorForFailover,
   CodexAppServerAgentClient,
   CodexAppServerAgentSession,
   codexMicrosoftStoreBinaryCandidates,
@@ -10135,4 +10136,307 @@ test("passes inherited sandbox and approval limits through a full-access workflo
   expect(thread).not.toHaveProperty("approvalPolicy");
   expect(turn).toMatchObject({ sandboxPolicy: { type: "readOnly" } });
   expect(turn).not.toHaveProperty("approvalPolicy");
+});
+
+describe("Codex failover health signal classification and emission", () => {
+  test("excludes 401/403 auth errors and weekly quota exhaustion while accepting upstream/reconnect errors", () => {
+    expect(
+      classifyCodexErrorForFailover({
+        codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 401 } },
+        message: "Unauthorized",
+        willRetry: false,
+      }),
+    ).toMatchObject({ eligible: false, excludedReason: "auth_error", httpStatusCode: 401 });
+
+    expect(
+      classifyCodexErrorForFailover({
+        codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 403 } },
+        message: "Forbidden",
+        willRetry: true,
+      }),
+    ).toMatchObject({ eligible: false, excludedReason: "auth_error", httpStatusCode: 403 });
+
+    expect(
+      classifyCodexErrorForFailover({
+        codexErrorInfo: "usageLimitExceeded",
+        message: "You hit your weekly usage limit",
+        willRetry: false,
+      }),
+    ).toMatchObject({ eligible: false, excludedReason: "usage_limit_exhausted" });
+
+    expect(
+      classifyCodexErrorForFailover({
+        codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 503 } },
+        message: "Service unavailable",
+        willRetry: false,
+      }),
+    ).toMatchObject({ eligible: true, httpStatusCode: 503 });
+
+    expect(
+      classifyCodexErrorForFailover({
+        codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } },
+        message: "Too many requests",
+        willRetry: false,
+      }),
+    ).toMatchObject({ eligible: true, httpStatusCode: 429 });
+
+    expect(
+      classifyCodexErrorForFailover({
+        codexErrorInfo: "responseStreamDisconnected",
+        message: "Stream disconnected; reconnecting...",
+        willRetry: true,
+      }),
+    ).toMatchObject({ eligible: true, errorCategory: "responseStreamDisconnected" });
+  });
+
+  test("emits stream_reconnect on willRetry=true and single-counts terminal error + turn/completed(failed)", async () => {
+    const session = createSession({ model: "gpt-5.4" });
+    const events: AgentStreamEvent[] = [];
+    const unsubscribe = session.subscribe((event) => events.push(event));
+    try {
+      session.activeForegroundTurnId = "turn-failover-1";
+      session.currentTurnId = "turn-failover-1";
+
+      // Two willRetry=true reconnect notifications share the same retry stepKey with incrementing retryCount
+      await session.handleNotification("error", {
+        willRetry: true,
+        error: {
+          message: "Stream disconnected",
+          codexErrorInfo: "responseStreamDisconnected",
+        },
+      });
+      await session.handleNotification("error", {
+        willRetry: true,
+        error: {
+          message: "Stream disconnected",
+          codexErrorInfo: "responseStreamDisconnected",
+        },
+      });
+
+      // Terminal error(willRetry=false) followed by turn/completed(failed) emits only ONE upstream_turn_failed
+      await session.handleNotification("error", {
+        willRetry: false,
+        error: {
+          message: "Upstream gateway timeout",
+          codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 504 } },
+        },
+      });
+      await session.handleNotification("turn/completed", {
+        turn: {
+          id: "turn-failover-1",
+          status: "failed",
+          error: { message: "Upstream gateway timeout" },
+        },
+      });
+
+      const signals = events.filter(
+        (event): event is Extract<AgentStreamEvent, { type: "provider_health_signal" }> =>
+          event.type === "provider_health_signal",
+      );
+      const reconnects = signals.filter((event) => event.signal.kind === "stream_reconnect");
+      const failures = signals.filter((event) => event.signal.kind === "upstream_turn_failed");
+
+      expect(reconnects).toHaveLength(2);
+      expect(reconnects[0]?.signal.stepKey).toBe(reconnects[1]?.signal.stepKey);
+      expect(reconnects[0]?.signal.retryCount).toBe(1);
+      expect(reconnects[1]?.signal.retryCount).toBe(2);
+
+      // Single-counted despite receiving both error(willRetry=false) and turn/completed(failed)
+      expect(failures).toHaveLength(1);
+      expect(failures[0]?.signal).toMatchObject({
+        kind: "upstream_turn_failed",
+        provider: "codex",
+        model: "gpt-5.4",
+        httpStatusCode: 504,
+        eligible: true,
+      });
+    } finally {
+      unsubscribe();
+      await session.close();
+    }
+  });
+
+  test("emits turn_start_timeout only when turn/start RPC times out, not during normal turn execution", async () => {
+    const session = createSession({ model: "gpt-5.4", thinkingOptionId: "medium" });
+    const events: AgentStreamEvent[] = [];
+    const unsubscribe = session.subscribe((event) => events.push(event));
+    try {
+      session.activeForegroundTurnId = null;
+      session.currentThreadId = null;
+      session.client = {
+        request: vi.fn(async (method: string) => {
+          if (method === "thread/start") {
+            return { thread: { id: "thread-timeout" } };
+          }
+          if (method === "turn/start") {
+            throw new Error("Codex app-server request turn/start timed out after 90000ms");
+          }
+          return {};
+        }),
+        dispose: vi.fn(async () => {}),
+      };
+
+      await expect(session.startTurn("hello")).rejects.toThrow("turn/start timed out");
+
+      const timeouts = events.filter(
+        (event): event is Extract<AgentStreamEvent, { type: "provider_health_signal" }> =>
+          event.type === "provider_health_signal" && event.signal.kind === "turn_start_timeout",
+      );
+      expect(timeouts).toHaveLength(1);
+      expect(timeouts[0]?.signal).toMatchObject({
+        kind: "turn_start_timeout",
+        provider: "codex",
+        model: "gpt-5.4",
+        eligible: true,
+      });
+    } finally {
+      unsubscribe();
+      await session.close();
+    }
+  });
+
+  test("requires HTTP/status context for text status codes and distinguishes transient 429 from hard quota exhaustion", async () => {
+    // Direct classifier assertions for text status code context
+    expect(
+      classifyCodexErrorForFailover({
+        message: "Local script failed after 500ms waiting 429 seconds on 403 items",
+        willRetry: false,
+      }),
+    ).toMatchObject({ eligible: false, httpStatusCode: null });
+
+    expect(
+      classifyCodexErrorForFailover({
+        message: "Upstream request failed with status: 429",
+        willRetry: false,
+      }),
+    ).toMatchObject({ eligible: true, httpStatusCode: 429 });
+
+    expect(
+      classifyCodexErrorForFailover({
+        message: "Proxy status code=502 bad gateway",
+        willRetry: false,
+      }),
+    ).toMatchObject({ eligible: true, httpStatusCode: 502 });
+
+    // Transient rate-limit wording ("You hit your rate limit, retrying...") MUST remain eligible
+    expect(
+      classifyCodexErrorForFailover({
+        message: "You hit your rate limit, retrying...",
+        codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } },
+        willRetry: true,
+      }),
+    ).toMatchObject({ eligible: true, httpStatusCode: 429 });
+
+    expect(
+      classifyCodexErrorForFailover({
+        message: "You hit your rate limit, retrying in 5s",
+        willRetry: false,
+      }),
+    ).toMatchObject({ eligible: true });
+
+    // Explicit hard quota / weekly / billing exhaustion MUST remain excluded
+    expect(
+      classifyCodexErrorForFailover({
+        message: "You hit your weekly usage limit",
+        codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } },
+        willRetry: false,
+      }),
+    ).toMatchObject({ eligible: false, excludedReason: "usage_limit_exhausted" });
+
+    expect(
+      classifyCodexErrorForFailover({
+        message: "You have exceeded your billing quota for this month",
+        willRetry: false,
+      }),
+    ).toMatchObject({ eligible: false, excludedReason: "usage_limit_exhausted" });
+
+    expect(
+      classifyCodexErrorForFailover({
+        codexErrorInfo: "usageLimitExceeded",
+        message: "Quota exhausted",
+        willRetry: false,
+      }),
+    ).toMatchObject({ eligible: false, excludedReason: "usage_limit_exhausted" });
+
+    const session = createSession({ model: "gpt-5.4", thinkingOptionId: "medium" });
+    session.currentThreadId = "thread-1";
+    const events: AgentStreamEvent[] = [];
+    const unsubscribe = session.subscribe((event) => events.push(event));
+    try {
+      const notifyTurnFailure = async (
+        turnId: string,
+        error: { message: string; codexErrorInfo?: unknown },
+      ) => {
+        session.activeForegroundTurnId = turnId;
+        session.currentTurnId = turnId;
+        await session.handleNotification("error", {
+          threadId: "thread-1",
+          turnId,
+          willRetry: false,
+          error,
+        });
+        await session.handleNotification("turn/completed", {
+          turn: {
+            id: turnId,
+            status: "failed",
+            error: { message: error.message },
+          },
+        });
+      };
+
+      // Bare numbers like 500ms / 429 seconds / 403 items must NOT be parsed as HTTP status codes
+      await notifyTurnFailure("turn-bare-500", {
+        message: "Local script failed after 500ms waiting 429 seconds on 403 items",
+      });
+
+      // Explicit HTTP/status context IS parsed
+      await notifyTurnFailure("turn-http-503", {
+        message: "Upstream request failed with HTTP 503 Service Unavailable",
+      });
+
+      // Structured transient 429 (rate limit without weekly/billing hard quota) IS eligible
+      await notifyTurnFailure("turn-transient-429", {
+        message: "Rate limit exceeded, please retry shortly",
+        codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } },
+      });
+
+      // Structured 429 paired with weekly/billing hard quota exhaustion is EXCLUDED
+      await notifyTurnFailure("turn-hard-quota-429", {
+        message: "You have hit your weekly usage limit; billing hard limit reached",
+        codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } },
+      });
+
+      // Structured 401/403 auth error is EXCLUDED
+      await notifyTurnFailure("turn-auth-401", {
+        message: "Unauthorized",
+        codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 401 } },
+      });
+
+      const signals = events.filter(
+        (event): event is Extract<AgentStreamEvent, { type: "provider_health_signal" }> =>
+          event.type === "provider_health_signal",
+      );
+      const byTurn = new Map(signals.map((event) => [event.signal.turnId, event.signal]));
+
+      // Bare numbers -> not classified as upstream failure at all (no eligible signal emitted)
+      expect(byTurn.has("turn-bare-500")).toBe(false);
+
+      expect(byTurn.get("turn-http-503")).toMatchObject({
+        kind: "upstream_turn_failed",
+        httpStatusCode: 503,
+        eligible: true,
+      });
+      expect(byTurn.get("turn-transient-429")).toMatchObject({
+        kind: "upstream_turn_failed",
+        httpStatusCode: 429,
+        eligible: true,
+      });
+      // Hard quota 429 and auth 401 are excluded (not emitted as eligible upstream failures)
+      expect(byTurn.get("turn-hard-quota-429")?.eligible ?? false).toBe(false);
+      expect(byTurn.get("turn-auth-401")?.eligible ?? false).toBe(false);
+    } finally {
+      unsubscribe();
+      await session.close();
+    }
+  });
 });

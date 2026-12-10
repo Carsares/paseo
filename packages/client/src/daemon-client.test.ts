@@ -14148,3 +14148,343 @@ describe("workspace topic control SDK", () => {
     expect(mock.sent).toHaveLength(1);
   });
 });
+
+describe("provider failover SDK", () => {
+  const sampleStatus = {
+    enabled: true,
+    windowMs: 3_600_000,
+    manualOverride: {
+      enabled: false,
+      active: false,
+      scope: "main_control_dispatches" as const,
+      target: { kind: "profile" as const, profileId: "profile-fallback-1" },
+      updatedAt: "2026-12-10T12:00:00.000Z",
+    },
+    circuits: [
+      {
+        key: "route:rule-codex-fast",
+        scope: "route" as const,
+        provider: "codex",
+        model: "gpt-5.4",
+        serviceTier: "fast",
+        ruleId: "rule-codex-fast",
+        state: "OPEN" as const,
+        score: 5,
+        threshold: 5,
+        eventCount: 5,
+        reconnectCount: 3,
+        lastEventAt: "2026-12-10T12:00:00.000Z",
+        openedAt: "2026-12-10T12:00:00.000Z",
+        cooldownUntil: "2026-12-10T12:30:00.000Z",
+        escalationCount: 1,
+        activeTarget: {
+          kind: "model" as const,
+          provider: "claude",
+          model: "claude-sonnet-4-5",
+          thinkingOptionId: "high",
+        },
+      },
+    ],
+    affectedAgents: [
+      {
+        agentId: "agent-1",
+        trigger: "auto_failover" as const,
+        phase: "switched" as const,
+        switchedAt: "2026-12-10T12:00:00.000Z",
+        from: { provider: "codex", model: "gpt-5.4", serviceTier: "fast" },
+        to: { provider: "claude", model: "claude-sonnet-4-5", thinkingOptionId: "high" },
+        ruleId: "rule-codex-fast",
+        circuitKey: "route:rule-codex-fast",
+        reasonCode: "circuit_open",
+      },
+    ],
+    updatedAt: "2026-12-10T12:00:00.000Z",
+  };
+
+  async function connectFailoverClient(features: Record<string, boolean>) {
+    const transport = createMockTransport();
+    const client = new DaemonClient({
+      url: "ws://test",
+      clientId: "provider-failover-test",
+      reconnect: { enabled: false },
+      transportFactory: () => transport.transport,
+    });
+    clients.push(client);
+    const connected = client.connect();
+    transport.triggerOpen({ features });
+    await connected;
+    transport.sent.length = 0;
+    return { client, transport };
+  }
+
+  test("gates failover RPCs and event subscriptions on server_info.features.providerFailover", async () => {
+    const { client, transport } = await connectFailoverClient({ ownedSubscriptions: true });
+    expect(client.supportsProviderFailover()).toBe(false);
+
+    await expect(client.getProviderFailoverStatus()).rejects.toThrow("Update the host");
+    await expect(client.resetProviderFailoverCircuit()).rejects.toThrow("Update the host");
+    await expect(
+      client.setProviderFailoverManualOverride({
+        enabled: true,
+        target: { kind: "profile", profileId: "profile-fallback-1" },
+      }),
+    ).rejects.toThrow("Update the host");
+    await expect(client.clearProviderFailoverManualOverride()).rejects.toThrow("Update the host");
+    expect(() => client.observeProviderFailoverStatus()).toThrow("Update the host");
+
+    const unsubscribe = client.onProviderFailoverStatusChanged(() => {});
+    await Promise.resolve();
+    unsubscribe();
+
+    expect(transport.sent).toHaveLength(0);
+  });
+
+  test("gets failover status, resets circuits with explicit scope/manual-override opt-in, and updates manual override", async () => {
+    const { client, transport } = await connectFailoverClient({
+      providerFailover: true,
+      ownedSubscriptions: true,
+    });
+    expect(client.supportsProviderFailover()).toBe(true);
+
+    const statusPromise = client.getProviderFailoverStatus({ requestId: "pf-get-1" });
+    expect(parseSentFrame(transport.sent.at(-1))).toEqual({
+      type: "provider.failover.get_status.request",
+      requestId: "pf-get-1",
+    });
+    transport.triggerMessage(
+      wrapSessionMessage({
+        type: "provider.failover.get_status.response",
+        payload: { requestId: "pf-get-1", status: sampleStatus, error: null },
+      }),
+    );
+    expect(await statusPromise).toEqual(sampleStatus);
+
+    // Default reset_circuit omits clearManualOverride so it resets circuits independently.
+    const defaultResetPromise = client.resetProviderFailoverCircuit({
+      scope: "route",
+      key: "route:rule-codex-fast",
+      requestId: "pf-reset-1",
+    });
+    const defaultResetWire = parseSentFrame(transport.sent.at(-1));
+    expect(defaultResetWire).toEqual({
+      type: "provider.failover.reset_circuit.request",
+      requestId: "pf-reset-1",
+      scope: "route",
+      key: "route:rule-codex-fast",
+    });
+    expect(defaultResetWire).not.toHaveProperty("clearManualOverride");
+    transport.triggerMessage(
+      wrapSessionMessage({
+        type: "provider.failover.reset_circuit.response",
+        payload: {
+          requestId: "pf-reset-1",
+          resetKeys: ["route:rule-codex-fast"],
+          status: { ...sampleStatus, circuits: [] },
+          error: null,
+        },
+      }),
+    );
+    expect(await defaultResetPromise).toEqual({
+      resetKeys: ["route:rule-codex-fast"],
+      status: { ...sampleStatus, circuits: [] },
+    });
+
+    // Explicit combined opt-in passes clearManualOverride: true.
+    const combinedResetPromise = client.resetProviderFailoverCircuit({
+      scope: "all",
+      clearManualOverride: true,
+      requestId: "pf-reset-2",
+    });
+    expect(parseSentFrame(transport.sent.at(-1))).toEqual({
+      type: "provider.failover.reset_circuit.request",
+      requestId: "pf-reset-2",
+      scope: "all",
+      clearManualOverride: true,
+    });
+    transport.triggerMessage(
+      wrapSessionMessage({
+        type: "provider.failover.reset_circuit.response",
+        payload: {
+          requestId: "pf-reset-2",
+          resetKeys: ["route:rule-codex-fast"],
+          status: { ...sampleStatus, circuits: [] },
+          error: null,
+        },
+      }),
+    );
+    await combinedResetPromise;
+
+    // Set manual override target & enable.
+    const activeManualStatus = {
+      ...sampleStatus,
+      manualOverride: {
+        enabled: true,
+        active: true,
+        scope: "all" as const,
+        target: { kind: "model" as const, provider: "claude", model: "claude-sonnet-4-5" },
+        updatedAt: "2026-12-10T12:05:00.000Z",
+      },
+    };
+    const enablePromise = client.setProviderFailoverManualOverride({
+      enabled: true,
+      scope: "all",
+      target: { kind: "model", provider: "claude", model: "claude-sonnet-4-5" },
+      requestId: "pf-override-1",
+    });
+    expect(parseSentFrame(transport.sent.at(-1))).toEqual({
+      type: "provider.failover.set_manual_override.request",
+      requestId: "pf-override-1",
+      enabled: true,
+      scope: "all",
+      target: { kind: "model", provider: "claude", model: "claude-sonnet-4-5" },
+    });
+    transport.triggerMessage(
+      wrapSessionMessage({
+        type: "provider.failover.set_manual_override.response",
+        payload: {
+          requestId: "pf-override-1",
+          manualOverride: activeManualStatus.manualOverride,
+          status: activeManualStatus,
+          error: null,
+        },
+      }),
+    );
+    expect(await enablePromise).toEqual({
+      manualOverride: activeManualStatus.manualOverride,
+      status: activeManualStatus,
+    });
+
+    // Clear manual override disables it while omitting target so the stored target is preserved.
+    const clearPromise = client.clearProviderFailoverManualOverride({ requestId: "pf-override-2" });
+    const clearWire = parseSentFrame(transport.sent.at(-1));
+    expect(clearWire).toEqual({
+      type: "provider.failover.set_manual_override.request",
+      requestId: "pf-override-2",
+      enabled: false,
+    });
+    expect(clearWire).not.toHaveProperty("target");
+    transport.triggerMessage(
+      wrapSessionMessage({
+        type: "provider.failover.set_manual_override.response",
+        payload: {
+          requestId: "pf-override-2",
+          manualOverride: sampleStatus.manualOverride,
+          status: sampleStatus,
+          error: null,
+        },
+      }),
+    );
+    expect(await clearPromise).toEqual({
+      manualOverride: sampleStatus.manualOverride,
+      status: sampleStatus,
+    });
+
+    // Explicitly clearing target sends target: null.
+    const nullTargetPromise = client.setProviderFailoverManualOverride({
+      enabled: false,
+      target: null,
+      requestId: "pf-override-3",
+    });
+    expect(parseSentFrame(transport.sent.at(-1))).toEqual({
+      type: "provider.failover.set_manual_override.request",
+      requestId: "pf-override-3",
+      enabled: false,
+      target: null,
+    });
+    transport.triggerMessage(
+      wrapSessionMessage({
+        type: "provider.failover.set_manual_override.response",
+        payload: {
+          requestId: "pf-override-3",
+          manualOverride: { ...sampleStatus.manualOverride, target: null },
+          status: {
+            ...sampleStatus,
+            manualOverride: { ...sampleStatus.manualOverride, target: null },
+          },
+          error: null,
+        },
+      }),
+    );
+    expect((await nullTargetPromise).manualOverride.target).toBeNull();
+  });
+
+  test("subscribes to provider.failover.status_changed via explicit event subscription and releases on unsubscribe", async () => {
+    const { client, transport } = await connectFailoverClient({
+      providerFailover: true,
+      ownedSubscriptions: true,
+    });
+
+    const received: unknown[] = [];
+    const unsubscribe = client.onProviderFailoverStatusChanged((status) => {
+      received.push(status);
+    });
+
+    const subRequest = parseSentFrame(transport.sent.at(-1));
+    expect(subRequest).toMatchObject({
+      type: "session.events.set_subscription.request",
+      events: ["provider.failover.status_changed"],
+    });
+
+    transport.triggerMessage(
+      wrapSessionMessage({
+        type: "session.events.set_subscription.response",
+        payload: { requestId: subRequest.requestId, subscriptionId: "sub-failover-1" },
+      }),
+    );
+
+    transport.triggerMessage(
+      wrapSessionMessage({
+        type: "provider.failover.status_changed",
+        payload: { subscriptionId: "sub-failover-1", status: sampleStatus },
+      }),
+    );
+    expect(received).toEqual([sampleStatus]);
+
+    unsubscribe();
+    await vi.waitFor(() => {
+      expect(parseSentFrame(transport.sent.at(-1))).toMatchObject({
+        type: "subscription.release.request",
+        subscriptionId: "sub-failover-1",
+      });
+    });
+  });
+
+  test("preserves getDaemonConfig and patchDaemonConfig for agents.failover updates", async () => {
+    const { client, transport } = await connectFailoverClient({
+      providerFailover: true,
+      ownedSubscriptions: true,
+    });
+
+    const failover = {
+      enabled: true,
+      windowMs: 3_600_000,
+      tripThreshold: 5,
+      manualOverride: {
+        enabled: true,
+        scope: "main_control_dispatches" as const,
+        target: { kind: "profile" as const, profileId: "profile-fallback-1" },
+      },
+    };
+
+    const patchPromise = client.patchDaemonConfig({ failover }, "cfg-failover-1");
+    expect(parseSentFrame(transport.sent.at(-1))).toEqual({
+      type: "set_daemon_config_request",
+      requestId: "cfg-failover-1",
+      config: { failover },
+    });
+    transport.triggerMessage(
+      wrapSessionMessage({
+        type: "set_daemon_config_response",
+        payload: {
+          requestId: "cfg-failover-1",
+          config: {
+            mcp: { injectIntoAgents: true },
+            failover,
+          },
+        },
+      }),
+    );
+    const updated = await patchPromise;
+    expect(updated.config.failover).toEqual(failover);
+  });
+});

@@ -45,6 +45,7 @@ import { CommandCenterProvider } from "@/command-center/provider";
 import { CommandCenterWorkspaceActions } from "@/command-center/workspace-registration";
 import { PluginCommandCenterActions } from "@/plugins/command-center/registration";
 import { AddProjectFlowHost } from "@/components/add-project-flow-host";
+import { ProviderFailoverCalloutSource } from "@/components/provider-failover-callout-source";
 import { WorktreeSetupCalloutSource } from "@/components/worktree-setup-callout-source";
 import { DownloadToast } from "@/components/download-toast";
 import { QuittingOverlay } from "@/components/quitting-overlay";
@@ -125,6 +126,7 @@ import { polyfillCrypto } from "@/polyfills/crypto";
 import {
   getHostRuntimeStore,
   hasConfiguredLocalDaemonOverride,
+  useEarliestOnlineHostServerId,
   useHostRegistryLoaded,
   useHostRuntimeClient,
   useHostRuntimeIsConnected,
@@ -227,25 +229,7 @@ function HostSessionManager() {
   );
 }
 
-export function useEarliestOnlineHostServerId(): string | null {
-  const store = getHostRuntimeStore();
-  const subscribe = useCallback(
-    (listener: () => void) => {
-      const unsubscribeAll = store.subscribeAll(listener);
-      const unsubscribeHostList = store.subscribeHostList(listener);
-      return () => {
-        unsubscribeAll();
-        unsubscribeHostList();
-      };
-    },
-    [store],
-  );
-  return useSyncExternalStore(
-    subscribe,
-    () => store.getEarliestOnlineHostServerId(),
-    () => store.getEarliestOnlineHostServerId(),
-  );
-}
+export { useEarliestOnlineHostServerId };
 
 function useDaemonStartLastError(): string | null {
   const service = getDaemonStartService({ store: getHostRuntimeStore() });
@@ -569,6 +553,7 @@ function AppContainer({ children, chromeEnabled: chromeEnabledOverride }: AppCon
         <RosettaCalloutSource />
         <UpdateCalloutSource />
         <LegacyAgentSkillsMigration />
+        <ProviderFailoverCalloutSource />
         <WorktreeSetupCalloutSource />
         <CommandCenterRootActions />
         <CommandCenterWorkspaceActions />

@@ -5,14 +5,19 @@ import {
   getServerCapabilities,
   getVoiceReadinessState,
   resolveVoiceUnavailableMessage,
+  supportsProviderFailover,
 } from "./server-info-capabilities";
 
-function buildServerInfo(capabilities?: ServerCapabilities): DaemonServerInfo {
+function buildServerInfo(
+  capabilities?: ServerCapabilities,
+  features?: DaemonServerInfo["features"],
+): DaemonServerInfo {
   return {
     serverId: "srv-1",
     hostname: "test-host",
     version: "0.1.0",
     ...(capabilities ? { capabilities } : {}),
+    ...(features ? { features } : {}),
   };
 }
 
@@ -115,5 +120,18 @@ describe("server-info-capabilities", () => {
         mode: "dictation",
       }),
     ).toBeNull();
+  });
+
+  it("gates provider failover solely on server_info.features.providerFailover === true", () => {
+    expect(supportsProviderFailover(null)).toBe(false);
+    expect(supportsProviderFailover(undefined)).toBe(false);
+    expect(supportsProviderFailover(buildServerInfo())).toBe(false);
+    expect(supportsProviderFailover(buildServerInfo(undefined, {}))).toBe(false);
+    expect(supportsProviderFailover(buildServerInfo(undefined, { providerFailover: false }))).toBe(
+      false,
+    );
+    expect(supportsProviderFailover(buildServerInfo(undefined, { providerFailover: true }))).toBe(
+      true,
+    );
   });
 });

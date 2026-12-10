@@ -85,6 +85,7 @@ export interface Agent {
   backgroundWork?: AgentBackgroundWorkSummary;
   pendingProviderSwitch?: AgentSnapshotPayload["pendingProviderSwitch"];
   providerSwitchFailure?: AgentSnapshotPayload["providerSwitchFailure"];
+  providerFailover?: AgentSnapshotPayload["providerFailover"];
   pendingSubagentInbox?: PendingSubagentInbox;
   turn: TurnLiveness;
   createdAt: Date;

@@ -3,6 +3,7 @@ import {
   type TopicControlContentUpdate,
   type TopicControlService,
 } from "./topic-control/service.js";
+import type { ProviderFailoverService } from "./agent/failover/failover-service.js";
 import { listActiveAgentsForRepo } from "./git/active-agent-guard.js";
 import { runRewindDirectoryWriter } from "./agent-rewind-scope.js";
 import { DiffSession } from "./diff/index.js";
@@ -1119,6 +1120,7 @@ export interface SessionOptions {
   speechModels?: SpeechModelsSessionOptions["runtime"];
   terminalManager: TerminalManager | null;
   providerSnapshotManager: ProviderSnapshotManager;
+  providerFailover?: ProviderFailoverService;
   hubExecutionAgents?: HubExecutionAgents;
   hubRelationships?: HubRelationshipManagement;
   serviceProxy?: ServiceProxySubsystem;
@@ -1247,6 +1249,13 @@ function resolveWorkspaceLabelService(
   service: WorkspaceLabelService | undefined,
 ): WorkspaceLabelService | null {
   return service ?? null;
+}
+
+function resolveSessionProviderFailover(
+  provided: ProviderFailoverService | undefined,
+  agentManager: AgentManager,
+): ProviderFailoverService | null {
+  return provided ?? agentManager.getProviderFailover() ?? null;
 }
 
 function hasInitialCreationPrompt(
@@ -1476,6 +1485,7 @@ export class Session {
   private unsubscribeMainWorkspaceChanges: (() => void) | null = null;
   private unsubscribeProjectMutations: (() => void) | null = null;
   private unsubscribePluginChanges: (() => void) | null = null;
+  private unsubscribeProviderFailover: (() => void) | null = null;
   private unsubscribeWorkspaceMutations: (() => void) | null = null;
   private registryMutationQueue: Promise<void> = Promise.resolve();
   private projectUpdateQueue: Promise<void> = Promise.resolve();
@@ -1512,6 +1522,7 @@ export class Session {
   private readonly workspaceUpdateTails = new Map<string, Promise<void>>();
   private readonly terminalManager: TerminalManager | null;
   private readonly providerSnapshotManager: ProviderSnapshotManager;
+  private readonly providerFailover: ProviderFailoverService | null;
   private readonly serviceProxy: ServiceProxySubsystem | null;
   private readonly scriptRuntimeStore: WorkspaceScriptRuntimeStore | null;
   private readonly getDaemonTcpPort: (() => number | null) | null;
@@ -1921,6 +1932,7 @@ export class Session {
           this.unsubscribeWorkspaceMutations,
           this.unsubscribeMainWorkspaceChanges,
           this.unsubscribePluginChanges,
+          this.unsubscribeProviderFailover,
           this.unsubscribeTerminalWorkspaceContributionEvents,
           this.providerCatalogSession.isObserving,
           this.hubExecutionController?.isObserving,
@@ -2048,6 +2060,7 @@ export class Session {
       logger: this.sessionLogger,
     });
     this.providerSnapshotManager = providerSnapshotManager;
+    this.providerFailover = resolveSessionProviderFailover(options.providerFailover, agentManager);
     this.serviceProxy = serviceProxy ?? null;
     this.scriptRuntimeStore = scriptRuntimeStore ?? null;
     this.workspaceSetupObservation = workspaceSetupObservation ?? new WorkspaceSetupObservation();
@@ -2752,6 +2765,17 @@ export class Session {
       this.unsubscribePluginChanges?.();
       this.unsubscribePluginChanges = null;
     }
+    if (this.wantsEvent("provider.failover.status_changed") && this.providerFailover) {
+      this.unsubscribeProviderFailover ??= this.providerFailover.onStatusChanged((status) => {
+        this.emit({
+          type: "provider.failover.status_changed",
+          payload: { status },
+        });
+      });
+    } else {
+      this.unsubscribeProviderFailover?.();
+      this.unsubscribeProviderFailover = null;
+    }
   }
 
   private enqueueRegistryMutation(handleMutation: () => Promise<void>): Promise<void> {
@@ -3202,6 +3226,12 @@ export class Session {
     payload: AgentSnapshotPayload,
     record: StoredAgentRecord | null,
   ): void {
+    if (!payload.archivedAt && !record?.archivedAt) {
+      const failoverState = this.providerFailover?.getAgentFailoverState(payload.id);
+      if (failoverState) {
+        payload.providerFailover = failoverState;
+      }
+    }
     if (!record || record.archivedAt) return;
     if (record.pendingProviderSwitch) {
       const { provider, model } = record.pendingProviderSwitch.target;
@@ -5842,7 +5872,143 @@ export class Session {
       case "usage.list_reports.request":
         return this.usageSession.handleListReports(msg);
       default:
+        return this.dispatchProviderFailoverMessage(msg);
+    }
+  }
+
+  private dispatchProviderFailoverMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+    switch (msg.type) {
+      case "provider.failover.get_status.request":
+        return this.handleProviderFailoverGetStatus(msg);
+      case "provider.failover.reset_circuit.request":
+        return this.handleProviderFailoverResetCircuit(msg);
+      case "provider.failover.set_manual_override.request":
+        return this.handleProviderFailoverSetManualOverride(msg);
+      default:
         return undefined;
+    }
+  }
+
+  private async handleProviderFailoverGetStatus(
+    msg: Extract<SessionInboundMessage, { type: "provider.failover.get_status.request" }>,
+  ): Promise<void> {
+    if (!this.providerFailover) {
+      this.emit({
+        type: "provider.failover.get_status.response",
+        payload: {
+          requestId: msg.requestId,
+          status: null,
+          error: "Provider failover is not available on this host.",
+        },
+      });
+      return;
+    }
+    try {
+      this.emit({
+        type: "provider.failover.get_status.response",
+        payload: {
+          requestId: msg.requestId,
+          status: this.providerFailover.getStatus(),
+          error: null,
+        },
+      });
+    } catch (error) {
+      this.emit({
+        type: "provider.failover.get_status.response",
+        payload: {
+          requestId: msg.requestId,
+          status: null,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
+    }
+  }
+
+  private async handleProviderFailoverResetCircuit(
+    msg: Extract<SessionInboundMessage, { type: "provider.failover.reset_circuit.request" }>,
+  ): Promise<void> {
+    if (!this.providerFailover) {
+      this.emit({
+        type: "provider.failover.reset_circuit.response",
+        payload: {
+          requestId: msg.requestId,
+          resetKeys: [],
+          status: null,
+          error: "Provider failover is not available on this host.",
+        },
+      });
+      return;
+    }
+    try {
+      const result = await this.providerFailover.resetCircuit({
+        scope: msg.scope,
+        key: msg.key,
+        provider: msg.provider,
+        ruleId: msg.ruleId,
+        clearManualOverride: msg.clearManualOverride,
+      });
+      this.emit({
+        type: "provider.failover.reset_circuit.response",
+        payload: {
+          requestId: msg.requestId,
+          resetKeys: result.resetKeys,
+          status: result.status,
+          error: null,
+        },
+      });
+    } catch (error) {
+      this.emit({
+        type: "provider.failover.reset_circuit.response",
+        payload: {
+          requestId: msg.requestId,
+          resetKeys: [],
+          status: null,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
+    }
+  }
+
+  private async handleProviderFailoverSetManualOverride(
+    msg: Extract<SessionInboundMessage, { type: "provider.failover.set_manual_override.request" }>,
+  ): Promise<void> {
+    if (!this.providerFailover) {
+      this.emit({
+        type: "provider.failover.set_manual_override.response",
+        payload: {
+          requestId: msg.requestId,
+          manualOverride: null,
+          status: null,
+          error: "Provider failover is not available on this host.",
+        },
+      });
+      return;
+    }
+    try {
+      const result = await this.providerFailover.setManualOverride({
+        enabled: msg.enabled,
+        scope: msg.scope,
+        target: msg.target,
+      });
+      this.emit({
+        type: "provider.failover.set_manual_override.response",
+        payload: {
+          requestId: msg.requestId,
+          manualOverride: result.manualOverride,
+          status: result.status,
+          error: null,
+        },
+      });
+    } catch (error) {
+      this.emit({
+        type: "provider.failover.set_manual_override.response",
+        payload: {
+          requestId: msg.requestId,
+          manualOverride: null,
+          status: null,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
     }
   }
 
@@ -15159,6 +15325,8 @@ export class Session {
     this.unsubscribeProjectMutations = null;
     this.unsubscribePluginChanges?.();
     this.unsubscribePluginChanges = null;
+    this.unsubscribeProviderFailover?.();
+    this.unsubscribeProviderFailover = null;
     this.unsubscribeWorkspaceMutations?.();
     this.unsubscribeWorkspaceMutations = null;
     this.unsubscribeMainWorkspaceChanges?.();
@@ -15243,6 +15411,7 @@ function sessionEventCategory(message: SessionOutboundMessage): SessionEventSubs
     case "workspace_setup_progress":
     case "agent.provider_subagents.update":
     case "agent.background_work.update":
+    case "provider.failover.status_changed":
     case "terminal_attention_required":
     case "activity_log":
     case "hub.execution.agent.update":
@@ -15286,6 +15455,7 @@ function legacyWantsEvent(
       return capabilities.has(CLIENT_CAPS.providerSubagents);
     // Old apps parse outbound messages strictly and do not know this type.
     case "agent.background_work.update":
+    case "provider.failover.status_changed":
       return false;
     default:
       return true;

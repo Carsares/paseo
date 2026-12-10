@@ -25,4 +25,5 @@ export {
   type WorkspaceTopicDecideRequest,
   type WorkspaceTopicDecideResponse,
 } from "./messages.js";
+export * from "./provider-failover.js";
 export * from "./topic-control.js";

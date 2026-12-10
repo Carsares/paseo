@@ -26,6 +26,15 @@ import {
   INVALID_AUXILIARY_PROVIDER,
   validateAuxiliaryModel,
 } from "./agent/main-control-auxiliary-model.js";
+import type {
+  ProviderFailoverConfig,
+  ProviderFailoverManualOverrideScope,
+  ProviderFailoverTarget,
+} from "@getpaseo/protocol/provider-failover";
+import {
+  FailoverConfigValidationError,
+  validateProviderFailoverConfigBusinessRules,
+} from "./agent/failover/failover-engine.js";
 
 export type { MutableDaemonConfig, MutableDaemonConfigPatch } from "@getpaseo/protocol/messages";
 
@@ -51,6 +60,8 @@ interface SupportedMutableConfigPatch {
   mainControlAuxiliaryModel?: MutableDaemonConfig["mainControlAuxiliaryModel"];
   terminalProfiles?: MutableDaemonConfig["terminalProfiles"];
   agentProfiles?: MutableDaemonConfig["agentProfiles"];
+  failover?: MutableDaemonConfig["failover"];
+  clearManualOverrideTarget?: boolean;
   skills?: MutableDaemonConfig["skills"];
   pluginsEnabled?: boolean;
   plugins?: MutableDaemonConfig["plugins"];
@@ -262,6 +273,7 @@ export function toWireDaemonConfigError(error: unknown, fallback: string): Error
     if (error.message.startsWith("[Config] Invalid config in ")) {
       return new Error("Invalid daemon config");
     }
+    if (error instanceof FailoverConfigValidationError) return new Error(error.message);
     if (PUBLIC_CONFIG_ERRORS.has(error.message)) return new Error(error.message);
   }
   return new Error(fallback);
@@ -417,6 +429,7 @@ const RELOADABLE_PATHS = [
   "agents.providers",
   "agents.catalogRefreshTimeoutMs",
   "agents.metadataGeneration",
+  "agents.failover",
   "agents.skills.selection",
   "pluginsEnabled",
 ] as const;
@@ -447,6 +460,7 @@ const PERSISTED_TO_MUTABLE_PATH = new Map<string, string>([
   ["agents.providers", "providers"],
   ["agents.catalogRefreshTimeoutMs", "catalogRefreshTimeoutMs"],
   ["agents.metadataGeneration", "metadataGeneration"],
+  ["agents.failover", "failover"],
   ["agents.skills.selection", "skills.selection"],
   ["pluginsEnabled", "pluginsEnabled"],
 ]);
@@ -498,16 +512,10 @@ function pickRelayPatch(
   return Object.keys(picked).length > 0 ? { relay: picked } : {};
 }
 
-function pickSupportedPatchFields(patch: MutableDaemonConfigPatch): SupportedMutableConfigPatch {
+function pickSupportedAgentPatchFields(
+  patch: MutableDaemonConfigPatch,
+): Partial<SupportedMutableConfigPatch> {
   return {
-    ...pickRelayPatch(patch.relay),
-    usage: patch.usage,
-    ...(patch.mcp?.injectIntoAgents !== undefined
-      ? { mcp: { injectIntoAgents: patch.mcp.injectIntoAgents } }
-      : {}),
-    ...(patch.browserTools?.enabled !== undefined
-      ? { browserTools: { enabled: patch.browserTools.enabled } }
-      : {}),
     ...(patch.providers !== undefined
       ? {
           providers: Object.fromEntries(
@@ -521,12 +529,6 @@ function pickSupportedPatchFields(patch: MutableDaemonConfigPatch): SupportedMut
     ...(patch.metadataGeneration?.providers !== undefined
       ? { metadataGeneration: { providers: patch.metadataGeneration.providers } }
       : {}),
-    ...(patch.autoArchiveAfterMerge !== undefined
-      ? { autoArchiveAfterMerge: patch.autoArchiveAfterMerge }
-      : {}),
-    ...(patch.enableTerminalAgentHooks !== undefined
-      ? { enableTerminalAgentHooks: patch.enableTerminalAgentHooks }
-      : {}),
     ...(patch.resumeOnStartup !== undefined ? { resumeOnStartup: patch.resumeOnStartup } : {}),
     ...(patch.resumePrompt !== undefined ? { resumePrompt: patch.resumePrompt } : {}),
     ...(patch.idleRuntimeCleanup !== undefined
@@ -539,6 +541,27 @@ function pickSupportedPatchFields(patch: MutableDaemonConfigPatch): SupportedMut
     mainControlAuxiliaryModel: patch.mainControlAuxiliaryModel,
     ...(patch.terminalProfiles !== undefined ? { terminalProfiles: patch.terminalProfiles } : {}),
     ...(patch.agentProfiles !== undefined ? { agentProfiles: patch.agentProfiles } : {}),
+    ...(patch.failover !== undefined ? { failover: patch.failover } : {}),
+  };
+}
+
+function pickSupportedPatchFields(patch: MutableDaemonConfigPatch): SupportedMutableConfigPatch {
+  return {
+    ...pickRelayPatch(patch.relay),
+    usage: patch.usage,
+    ...(patch.mcp?.injectIntoAgents !== undefined
+      ? { mcp: { injectIntoAgents: patch.mcp.injectIntoAgents } }
+      : {}),
+    ...(patch.browserTools?.enabled !== undefined
+      ? { browserTools: { enabled: patch.browserTools.enabled } }
+      : {}),
+    ...(patch.autoArchiveAfterMerge !== undefined
+      ? { autoArchiveAfterMerge: patch.autoArchiveAfterMerge }
+      : {}),
+    ...(patch.enableTerminalAgentHooks !== undefined
+      ? { enableTerminalAgentHooks: patch.enableTerminalAgentHooks }
+      : {}),
+    ...pickSupportedAgentPatchFields(patch),
     ...(patch.pluginsEnabled !== undefined ? { pluginsEnabled: patch.pluginsEnabled } : {}),
     ...(patch.plugins !== undefined ? { plugins: patch.plugins } : {}),
     ...(patch.features !== undefined ? { features: patch.features } : {}),
@@ -751,6 +774,27 @@ export class DaemonConfigStore {
     return this.enqueue(() => this.applySupportedPatch({ skills: { selection } }));
   }
 
+  public setProviderFailoverManualOverride(input: {
+    enabled: boolean;
+    scope?: ProviderFailoverManualOverrideScope;
+    target?: ProviderFailoverTarget | null;
+  }): Promise<MutableDaemonConfig> {
+    return this.enqueue(() =>
+      this.applySupportedPatch({
+        failover: {
+          manualOverride: {
+            enabled: input.enabled,
+            ...(input.scope !== undefined ? { scope: input.scope } : {}),
+            ...(input.target !== undefined && input.target !== null
+              ? { target: input.target }
+              : {}),
+          },
+        },
+        ...(input.target === null ? { clearManualOverrideTarget: true } : {}),
+      }),
+    );
+  }
+
   private foldPatchProfiles<
     T extends { agentProfiles?: AgentProfile[]; providers?: Record<string, ProviderOverride> },
   >(submittedPatch: T): T {
@@ -763,17 +807,21 @@ export class DaemonConfigStore {
     });
   }
 
-  private async applySupportedPatch(
+  private buildNextConfigFromPatch(
     parsedPatch: SupportedMutableConfigPatch,
-  ): Promise<MutableDaemonConfig> {
-    if (parsedPatch.relay?.enabled !== undefined && !this.relayEnabledMutable) {
-      throw new Error(RELAY_OVERRIDE_ERROR);
-    }
-    const { removeProviders = [], ...submittedPatch } = parsedPatch;
-    const patch = this.foldPatchProfiles(submittedPatch);
-    const { features: speechPatch, ...configPatch } = patch;
-    const removedProviders = Array.from(new Set(removeProviders));
+    patch: Omit<SupportedMutableConfigPatch, "removeProviders" | "clearManualOverrideTarget">,
+    removedProviders: readonly string[],
+  ): MutableDaemonConfig {
+    const { features: speechPatch, failover: failoverPatch, ...configPatch } = patch;
+    const clearManualOverrideTarget = parsedPatch.clearManualOverrideTarget === true;
     const merged = deepMerge(this.current, configPatch);
+    if (failoverPatch !== undefined || clearManualOverrideTarget) {
+      merged.failover = mergeFailoverConfig(
+        this.current.failover,
+        failoverPatch,
+        clearManualOverrideTarget,
+      );
+    }
     if (patch.mainControlAuxiliaryModel !== undefined) {
       merged.mainControlAuxiliaryModel = mergeAuxiliaryModel(
         this.current.mainControlAuxiliaryModel,
@@ -791,6 +839,31 @@ export class DaemonConfigStore {
         removedProviders,
       ),
     );
+    if (
+      failoverPatch !== undefined ||
+      clearManualOverrideTarget ||
+      patch.agentProfiles !== undefined
+    ) {
+      const profileMap = new Map((next.agentProfiles ?? []).map((entry) => [entry.id, entry]));
+      validateProviderFailoverConfigBusinessRules(next.failover, {
+        hasAgentProfile: (profileId) => profileMap.has(profileId),
+        getProfileProvider: (profileId) => profileMap.get(profileId)?.provider,
+      });
+    }
+    return next;
+  }
+
+  private async applySupportedPatch(
+    parsedPatch: SupportedMutableConfigPatch,
+  ): Promise<MutableDaemonConfig> {
+    if (parsedPatch.relay?.enabled !== undefined && !this.relayEnabledMutable) {
+      throw new Error(RELAY_OVERRIDE_ERROR);
+    }
+    const { removeProviders = [], clearManualOverrideTarget, ...submittedPatch } = parsedPatch;
+    const patch = this.foldPatchProfiles(submittedPatch);
+    const { features: speechPatch } = patch;
+    const removedProviders = Array.from(new Set(removeProviders));
+    const next = this.buildNextConfigFromPatch(parsedPatch, patch, removedProviders);
 
     const configChanged = !isEqualValue(this.current, next);
     const disablingRecovery =
@@ -801,13 +874,13 @@ export class DaemonConfigStore {
       !configChanged &&
       removedProviders.length === 0 &&
       speechPatch === undefined &&
-      !this.needsDiskUpdate(patch)
+      !this.needsDiskUpdate(parsedPatch)
     ) {
       return this.current;
     }
 
     const { previous: persistedBeforePatch, knownNext } = await this.persistConfig(
-      patch,
+      { ...patch, ...(clearManualOverrideTarget ? { clearManualOverrideTarget: true } : {}) },
       removedProviders,
     );
     const speechChanged = this.speechPersistedChanged(this.lastKnownPersisted, knownNext);
@@ -836,6 +909,12 @@ export class DaemonConfigStore {
       return true;
     }
     // An explicit empty prompt must be saved even when it equals the runtime default.
+    if (
+      patch.clearManualOverrideTarget &&
+      this.lastKnownPersisted.agents?.failover?.manualOverride?.target !== undefined
+    ) {
+      return true;
+    }
     return (
       patch.mainControlAppendSystemPrompt !== undefined &&
       patch.mainControlAppendSystemPrompt !== daemon?.mainControlAppendSystemPrompt
@@ -1108,19 +1187,28 @@ function mergeMutablePatchIntoPersistedConfig(params: {
   } as PersistedConfig;
 }
 
+function hasMutableAgentPatch(
+  patch: Omit<SupportedMutableConfigPatch, "removeProviders">,
+  removeProviders: readonly string[],
+): boolean {
+  return (
+    patch.providers !== undefined ||
+    patch.metadataGeneration !== undefined ||
+    patch.failover !== undefined ||
+    patch.clearManualOverrideTarget === true ||
+    patch.skills !== undefined ||
+    hasRestartRecoveryPatch(patch) ||
+    patch.idleRuntimeCleanup !== undefined ||
+    removeProviders.length > 0
+  );
+}
+
 function mergeMutableAgentPatch(
   persistedAgents: PersistedConfig["agents"],
   patch: Omit<SupportedMutableConfigPatch, "removeProviders">,
   removeProviders: readonly string[],
 ): PersistedConfig["agents"] {
-  if (
-    patch.providers === undefined &&
-    patch.metadataGeneration === undefined &&
-    patch.skills === undefined &&
-    !hasRestartRecoveryPatch(patch) &&
-    patch.idleRuntimeCleanup === undefined &&
-    removeProviders.length === 0
-  ) {
+  if (!hasMutableAgentPatch(patch, removeProviders)) {
     return persistedAgents;
   }
 
@@ -1145,6 +1233,14 @@ function mergeMutableAgentPatch(
         (entry) => !removed.has(entry.provider),
       ),
     };
+  }
+
+  if (patch.failover !== undefined || patch.clearManualOverrideTarget) {
+    next["failover"] = mergeFailoverConfig(
+      persistedAgents?.failover,
+      patch.failover,
+      patch.clearManualOverrideTarget === true,
+    );
   }
 
   if (patch.skills?.selection !== undefined) {
@@ -1217,6 +1313,40 @@ function mergeAuxiliaryModel(
   validateAuxiliaryModel(next);
   return next;
 }
+function mergeFailoverConfig(
+  current: ProviderFailoverConfig | undefined,
+  patch: ProviderFailoverConfig | undefined,
+  clearManualOverrideTarget: boolean,
+): ProviderFailoverConfig {
+  const next: ProviderFailoverConfig = { ...current };
+  if (patch) {
+    const { manualOverride, rules, ...scalars } = patch;
+    for (const [key, value] of Object.entries(scalars)) {
+      if (value !== undefined) {
+        (next as Record<string, unknown>)[key] = value;
+      }
+    }
+    if (rules !== undefined) {
+      next.rules = rules;
+    }
+    if (manualOverride !== undefined) {
+      const mergedOverride = {
+        ...current?.manualOverride,
+        ...manualOverride,
+      };
+      if (clearManualOverrideTarget) {
+        delete mergedOverride.target;
+      }
+      next.manualOverride = mergedOverride;
+    }
+  }
+  if (clearManualOverrideTarget && next.manualOverride) {
+    const { target: _removed, ...rest } = next.manualOverride;
+    next.manualOverride = rest;
+  }
+  return next;
+}
+
 function restartRecoveryPatch(patch: SupportedMutableConfigPatch) {
   return {
     ...(patch.resumeOnStartup !== undefined ? { resumeOnStartup: patch.resumeOnStartup } : {}),

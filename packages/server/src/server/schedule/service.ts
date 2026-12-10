@@ -443,7 +443,8 @@ type ScheduleAgentManager = Pick<
     | "cancelAgentRun"
     | "setDaemonBackgroundWork"
     | "removeDaemonBackgroundWork"
-  >;
+  > &
+  Partial<Pick<AgentManager, "getProviderFailover" | "applyFailoverRoutingForDispatch">>;
 
 interface ScheduleWorkspaceCreateInput {
   cwd: string;
@@ -1719,6 +1720,105 @@ export class ScheduleService {
     };
   }
 
+  private async applyReusableSessionFailover(
+    agentId: string,
+    currentFirstPromptSwitchId: string | null,
+  ): Promise<{ probeId?: string; firstPromptSwitchId: string | null }> {
+    const applyRouting = this.agentManager.applyFailoverRoutingForDispatch;
+    if (!this.agentManager.getProviderFailover?.() || !applyRouting) {
+      return { firstPromptSwitchId: currentFirstPromptSwitchId };
+    }
+    const routing = await applyRouting.call(this.agentManager, agentId, {
+      failoverDispatchContext: { requireSessionPersistence: true, unattended: true },
+    });
+    if (!routing.switched) {
+      return { probeId: routing.probeId, firstPromptSwitchId: currentFirstPromptSwitchId };
+    }
+    const latestAfterSwitch = await this.agentStorage.get(agentId);
+    return {
+      probeId: routing.probeId,
+      firstPromptSwitchId: latestAfterSwitch
+        ? awaitingClaudeFirstPromptSwitchId(latestAfterSwitch)
+        : null,
+    };
+  }
+
+  private async prepareExistingReusableSession(reusableAgent: {
+    id: string;
+    firstPromptSwitchId: string | null;
+  }): Promise<{ agentId: string; firstPromptSwitchId: string | null; failoverProbeId?: string }> {
+    const agentId = reusableAgent.id;
+    const failoverResult = await this.applyReusableSessionFailover(
+      agentId,
+      reusableAgent.firstPromptSwitchId,
+    );
+    try {
+      await ensureAgentLoaded(agentId, {
+        agentManager: this.agentManager,
+        agentStorage: this.agentStorage,
+        logger: this.logger,
+      });
+    } catch (error) {
+      if (failoverResult.probeId) {
+        this.agentManager.getProviderFailover?.()?.releaseProbe(failoverResult.probeId);
+      }
+      throw new ScheduleSessionUnavailableError("The plan's session could not be resumed", {
+        cause: error,
+      });
+    }
+    return {
+      agentId,
+      firstPromptSwitchId: failoverResult.firstPromptSwitchId,
+      failoverProbeId: failoverResult.probeId,
+    };
+  }
+
+  private async createNewReusableSession(params: {
+    config: ReusableScheduleTarget["config"];
+    cwd: string;
+    workspaceId: string;
+    prompt: string;
+    labels: Record<string, string>;
+  }): Promise<{ agentId: string; firstPromptSwitchId: string | null; failoverProbeId?: string }> {
+    const runConfig = { ...params.config, cwd: params.cwd };
+    const created = await this.createAgent({
+      kind: "mcp",
+      provider: formatScheduleProviderModel(runConfig),
+      config: buildScheduleAgentConfig(runConfig),
+      cwd: params.cwd,
+      workspaceId: params.workspaceId,
+      title: resolveScheduleAgentTitle(params.config, params.prompt),
+      labels: params.labels,
+      mode: params.config.modeId,
+      thinking: params.config.thinkingOptionId,
+      unattended: true,
+      requireSessionPersistence: true,
+      preserveProbeForDeferredPrompt: true,
+      promptFailure: "return-error",
+      notifyOnFinish: false,
+    });
+    const releaseIfCreatedProbe = () => {
+      if (created.failoverProbeId) {
+        this.agentManager.getProviderFailover?.()?.releaseProbe(created.failoverProbeId);
+      }
+    };
+    if (!created.snapshot.capabilities.supportsSessionPersistence) {
+      releaseIfCreatedProbe();
+      throw new ScheduleSessionUnavailableError(
+        "The selected model service cannot resume sessions",
+      );
+    }
+    if (created.initialPromptError) {
+      releaseIfCreatedProbe();
+      throw created.initialPromptError;
+    }
+    return {
+      agentId: created.snapshot.id,
+      firstPromptSwitchId: null,
+      failoverProbeId: created.failoverProbeId,
+    };
+  }
+
   private async executeReusableSchedule(
     schedule: StoredSchedule,
     runId: string,
@@ -1755,64 +1855,55 @@ export class ScheduleService {
     await this.assertWorkspaceAutomationAllowed?.(workspaceId);
 
     const reusableAgent = await this.findReusableSessionAgent(session.agentId, workspaceId, labels);
-    let agentId: string;
-    if (reusableAgent) {
-      agentId = reusableAgent.id;
-      try {
-        await ensureAgentLoaded(agentId, {
-          agentManager: this.agentManager,
-          agentStorage: this.agentStorage,
-          logger: this.logger,
+    const prepared = reusableAgent
+      ? await this.prepareExistingReusableSession(reusableAgent)
+      : await this.createNewReusableSession({
+          config,
+          cwd: workspace.cwd,
+          workspaceId,
+          prompt,
+          labels,
         });
-      } catch (error) {
-        throw new ScheduleSessionUnavailableError("The plan's session could not be resumed", {
-          cause: error,
-        });
-      }
-    } else {
-      const runConfig = { ...config, cwd: workspace.cwd };
-      const created = await this.createAgent({
-        kind: "mcp",
-        provider: formatScheduleProviderModel(runConfig),
-        config: buildScheduleAgentConfig(runConfig),
-        cwd: workspace.cwd,
-        workspaceId,
-        title: resolveScheduleAgentTitle(config, prompt),
-        labels,
-        mode: config.modeId,
-        thinking: config.thinkingOptionId,
-        unattended: true,
-        promptFailure: "return-error",
-        notifyOnFinish: false,
-      });
-      agentId = created.snapshot.id;
-      if (!created.snapshot.capabilities.supportsSessionPersistence) {
-        throw new ScheduleSessionUnavailableError(
-          "The selected model service cannot resume sessions",
+    const { agentId, firstPromptSwitchId, failoverProbeId } = prepared;
+    try {
+      await this.recordReusableSession(scheduleId, runId, { workspaceId, agentId });
+      if (active.canceled) throw new Error("Scheduled run canceled");
+      if (firstPromptSwitchId) {
+        return await this.streamReusableScheduleRun(
+          scheduleId,
+          active,
+          agentId,
+          prompt,
+          {
+            admitScheduledSession(latest) {
+              if (active.canceled) throw new Error("Scheduled run canceled");
+              if (
+                !latest ||
+                !matchesReusableSessionBinding(latest, workspaceId, labels) ||
+                awaitingClaudeFirstPromptSwitchId(latest) !== firstPromptSwitchId
+              ) {
+                throw unavailableReusableSession();
+              }
+              active.agentId = agentId;
+            },
+          },
+          failoverProbeId,
         );
       }
-      if (created.initialPromptError) throw created.initialPromptError;
+      active.agentId = agentId;
+      return await this.streamReusableScheduleRun(
+        scheduleId,
+        active,
+        agentId,
+        prompt,
+        undefined,
+        failoverProbeId,
+      );
+    } finally {
+      if (failoverProbeId) {
+        this.agentManager.getProviderFailover?.()?.releaseProbe(failoverProbeId);
+      }
     }
-    await this.recordReusableSession(scheduleId, runId, { workspaceId, agentId });
-    if (active.canceled) throw new Error("Scheduled run canceled");
-    const firstPromptSwitchId = reusableAgent?.firstPromptSwitchId;
-    if (firstPromptSwitchId) {
-      return this.streamReusableScheduleRun(scheduleId, active, agentId, prompt, {
-        admitScheduledSession(latest) {
-          if (active.canceled) throw new Error("Scheduled run canceled");
-          if (
-            !latest ||
-            !matchesReusableSessionBinding(latest, workspaceId, labels) ||
-            awaitingClaudeFirstPromptSwitchId(latest) !== firstPromptSwitchId
-          ) {
-            throw unavailableReusableSession();
-          }
-          active.agentId = agentId;
-        },
-      });
-    }
-    active.agentId = agentId;
-    return this.streamReusableScheduleRun(scheduleId, active, agentId, prompt);
   }
 
   private async findReusableSessionAgent(
@@ -1899,6 +1990,7 @@ export class ScheduleService {
     agentId: string,
     prompt: string,
     admission?: ReusableSessionAdmission,
+    failoverProbeId?: string,
   ): Promise<ScheduleExecutionResult> {
     const { runId } = active;
     const process = new Map([["prompt", `Prompt: ${prompt}`]]);
@@ -1920,6 +2012,8 @@ export class ScheduleService {
       for await (const event of this.agentManager.streamAgent(agentId, prompt, {
         clientMessageId: runId,
         idleOnly: true,
+        skipFailoverRouting: true,
+        failoverProbeId,
         ...admission,
       })) {
         if (event.type === "turn_started") {

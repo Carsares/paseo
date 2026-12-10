@@ -40,6 +40,7 @@ import {
   PanelLeft,
   MessageSquare,
   ChevronRight,
+  ArrowLeftRight,
 } from "lucide-react-native";
 import { DropdownTrigger } from "@/components/ui/dropdown-trigger";
 import { ComboboxTrigger } from "@/components/ui/combobox-trigger";
@@ -117,7 +118,12 @@ import {
   type PluginPageSubject,
 } from "@/plugins/gallery";
 import { MetadataGenerationPage } from "@/screens/settings/metadata-generation-page";
+import { HostProviderFailoverPage } from "@/screens/settings/provider-failover-page";
 import { HostVoicePage } from "@/screens/settings/voice/voice-page";
+import {
+  useHostFailoverPermissions,
+  useHostSupportsProviderFailover,
+} from "@/data/provider-failover";
 import ProjectsScreen from "@/screens/projects-screen";
 import ProjectSettingsScreen from "@/screens/project-settings-screen";
 import { ProviderDetailPage } from "@/provider-settings";
@@ -251,6 +257,7 @@ const HOST_SECTION_ITEMS: HostSectionItem[] = [
   { id: "connections", labelKey: "settings.hostSections.connections", icon: Network },
   { id: "pair-device", labelKey: "openProject.tiles.pairDevice.title", icon: Smartphone },
   { id: "agents", labelKey: "settings.hostSections.agents", icon: Bot },
+  { id: "failover", labelKey: "providerFailover.sectionLabel", icon: ArrowLeftRight },
   { id: "metadata", labelKey: "settings.hostSections.metadata", icon: Sparkles },
   { id: "voice", labelKey: "settings.hostSections.voice", icon: Mic },
   { id: "workspaces", labelKey: "settings.hostSections.workspaces", icon: FolderGit2 },
@@ -273,6 +280,8 @@ function renderHostSettingsContent(
       return <HostPairDevicePage serverId={view.serverId} />;
     case "agents":
       return <HostAgentsPage serverId={view.serverId} />;
+    case "failover":
+      return <HostProviderFailoverPage serverId={view.serverId} />;
     case "metadata":
       return <MetadataGenerationPage serverId={view.serverId} />;
     case "voice":
@@ -1003,6 +1012,15 @@ function SettingsSidebar({
   const localServerId = useLocalDaemonServerId();
   const sortedHosts = useSortedHosts(hosts, localServerId);
   const hasHosts = sortedHosts.length > 0;
+  const activeHostSupportsFailover = useHostSupportsProviderFailover(activeHostServerId);
+  const { canReadDaemon: activeHostCanReadDaemon } = useHostFailoverPermissions(activeHostServerId);
+  const visibleHostSections = useMemo(
+    () =>
+      HOST_SECTION_ITEMS.filter(
+        (item) => item.id !== "failover" || (activeHostSupportsFailover && activeHostCanReadDaemon),
+      ),
+    [activeHostCanReadDaemon, activeHostSupportsFailover],
+  );
   const enableBuiltInDaemonOption = useEnableBuiltInDaemonOption();
   const isDesktopApp = isElectronRuntime();
   const hardwareKeyboardPresent = useHardwareKeyboardPresent();
@@ -1050,7 +1068,7 @@ function SettingsSidebar({
             onAddHost={onAddHost}
             enableBuiltInDaemonOption={enableBuiltInDaemonOption}
           />
-          {HOST_SECTION_ITEMS.map((item) => (
+          {visibleHostSections.map((item) => (
             <SidebarHostSectionButton
               key={item.id}
               itemId={item.id}

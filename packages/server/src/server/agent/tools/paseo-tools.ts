@@ -5541,6 +5541,7 @@ function createToolCatalog(
             {
               kind: "mcp",
               ...effectiveProviderSettings,
+              ...(activePeerTurn ? { peerReadOnly: true } : {}),
               title: parsedArgs.title,
               initialPrompt: activePeerTurn
                 ? `${PEER_INSPECTION_PROMPT_PREFIX}${parsedArgs.initialPrompt}`

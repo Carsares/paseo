@@ -1342,6 +1342,201 @@ interface CodexStreamRetry {
   callId: string;
   message: string;
   details: string | null;
+  startedAtMs: number;
+  retryCount: number;
+}
+
+export interface CodexFailoverErrorClassification {
+  eligible: boolean;
+  errorCategory: string;
+  httpStatusCode: number | null;
+  excludedReason?: string;
+}
+
+const CODEX_AUTH_ERROR_TAGS = new Set([
+  "unauthorized",
+  "forbidden",
+  "autherror",
+  "authenticationfailed",
+  "invalidapikey",
+]);
+
+const CODEX_HARD_QUOTA_TAGS = new Set([
+  "usagelimitexceeded",
+  "usage_limit_exceeded",
+  "quotaexceeded",
+  "insufficientquota",
+  "billinghardlimit",
+]);
+
+const CODEX_LOCAL_EXCLUDED_TAGS = new Set([
+  "contextwindowexceeded",
+  "badrequest",
+  "sandboxerror",
+  "activeturnnotsteerable",
+  "invalidrequest",
+]);
+
+const CODEX_UPSTREAM_TAGS = new Set([
+  "httpconnectionfailed",
+  "responsestreamdisconnected",
+  "responsetoomanyfailedattempts",
+  "internalservererror",
+  "serviceunavailable",
+  "badgateway",
+  "gatewaytimeout",
+  "timeout",
+  "requesttimeout",
+  "ratelimitexceeded",
+  "toomanyrequests",
+  "serveroverloaded",
+  "streamdisconnected",
+  "connectionerror",
+]);
+
+function readStructuredHttpStatusCode(
+  record: Record<string, unknown> | null | undefined,
+): number | null {
+  if (!record) return null;
+  for (const key of ["httpStatusCode", "http_status_code", "statusCode", "status"] as const) {
+    const value = record[key];
+    if (typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599) {
+      return value;
+    }
+  }
+  return null;
+}
+
+function isCodexAuthError(
+  httpStatusCode: number | null,
+  normalizedTag: string,
+  combinedText: string,
+): boolean {
+  return (
+    httpStatusCode === 401 ||
+    httpStatusCode === 403 ||
+    CODEX_AUTH_ERROR_TAGS.has(normalizedTag) ||
+    /\b(?:unauthorized|forbidden|invalid[_\s-]*api[_\s-]*key|authentication failed)\b/i.test(
+      combinedText,
+    )
+  );
+}
+
+function isCodexHardQuotaError(normalizedTag: string, combinedText: string): boolean {
+  return (
+    CODEX_HARD_QUOTA_TAGS.has(normalizedTag) ||
+    /\b(?:usage limit|weekly (?:usage\s+)?(?:limit|quota)|monthly (?:usage\s+)?(?:limit|quota)|billing (?:limit|quota|hard limit)|hard limit|quota exceeded|insufficient[_\s-]*quota|out of credits|credit balance(?: is)? (?:too low|exhausted))\b/i.test(
+      combinedText,
+    )
+  );
+}
+
+function isCodexClientError(httpStatusCode: number | null, normalizedTag: string): boolean {
+  return (
+    CODEX_LOCAL_EXCLUDED_TAGS.has(normalizedTag) ||
+    (httpStatusCode !== null &&
+      httpStatusCode >= 400 &&
+      httpStatusCode < 500 &&
+      httpStatusCode !== 429)
+  );
+}
+
+function isCodexUpstreamFailure(
+  httpStatusCode: number | null,
+  normalizedTag: string,
+  combinedText: string,
+): boolean {
+  return (
+    (httpStatusCode !== null && (httpStatusCode >= 500 || httpStatusCode === 429)) ||
+    CODEX_UPSTREAM_TAGS.has(normalizedTag) ||
+    /\b(?:timeout|timed out|etimedout|econnreset|econnrefused|epipe|socket hang up|stream disconnected|connection (?:closed|reset|failed|refused)|network error|rate limit|too many requests|overloaded|service unavailable|bad gateway|gateway timeout|internal server error)\b/i.test(
+      combinedText,
+    )
+  );
+}
+
+function extractCodexErrorInfoMeta(codexErrorInfo: unknown): {
+  tag: string | null;
+  httpStatusCode: number | null;
+} {
+  if (typeof codexErrorInfo === "string" && codexErrorInfo.trim()) {
+    return { tag: codexErrorInfo.trim(), httpStatusCode: null };
+  }
+  const record = toObjectRecord(codexErrorInfo);
+  if (!record) return { tag: null, httpStatusCode: null };
+  const directStatus = readStructuredHttpStatusCode(record);
+  const directType =
+    typeof record.type === "string" && record.type.trim() ? record.type.trim() : null;
+  if (directType) {
+    return { tag: directType, httpStatusCode: directStatus };
+  }
+  const [firstKey] = Object.keys(record);
+  if (!firstKey) return { tag: null, httpStatusCode: directStatus };
+  const nested = toObjectRecord(record[firstKey]);
+  return {
+    tag: firstKey,
+    httpStatusCode: readStructuredHttpStatusCode(nested) ?? directStatus,
+  };
+}
+
+function extractHttpStatusFromMessage(text: string): number | null {
+  const match =
+    /\b(?:http(?:\/\d(?:\.\d)?)?\s+(?:error\s+|status\s+)?|status(?:\s+code)?\s*[:=]\s*|status\s+)([45]\d{2})\b/i.exec(
+      text,
+    );
+  if (!match) return null;
+  const code = Number(match[1]);
+  return Number.isInteger(code) ? code : null;
+}
+
+export function classifyCodexErrorForFailover(params: {
+  codexErrorInfo?: unknown;
+  message?: string | null;
+  details?: string | null;
+  willRetry?: boolean;
+}): CodexFailoverErrorClassification {
+  const { tag, httpStatusCode: infoStatus } = extractCodexErrorInfoMeta(params.codexErrorInfo);
+  const normalizedTag = tag ? tag.toLowerCase().replace(/[^a-z0-9_]/g, "") : "";
+  const combinedText = `${params.message ?? ""} ${params.details ?? ""}`.trim();
+  const httpStatusCode = infoStatus ?? extractHttpStatusFromMessage(combinedText);
+  const errorCategory = tag ?? (httpStatusCode !== null ? `http_${httpStatusCode}` : "unknown");
+
+  if (isCodexAuthError(httpStatusCode, normalizedTag, combinedText)) {
+    return { eligible: false, errorCategory, httpStatusCode, excludedReason: "auth_error" };
+  }
+  if (isCodexHardQuotaError(normalizedTag, combinedText)) {
+    return {
+      eligible: false,
+      errorCategory,
+      httpStatusCode,
+      excludedReason: "usage_limit_exhausted",
+    };
+  }
+  if (isCodexClientError(httpStatusCode, normalizedTag)) {
+    return { eligible: false, errorCategory, httpStatusCode, excludedReason: "client_error" };
+  }
+  if (params.willRetry) {
+    return {
+      eligible: true,
+      errorCategory:
+        tag ?? (httpStatusCode !== null ? `http_${httpStatusCode}` : "stream_reconnect"),
+      httpStatusCode,
+    };
+  }
+  if (isCodexUpstreamFailure(httpStatusCode, normalizedTag, combinedText)) {
+    return { eligible: true, errorCategory, httpStatusCode };
+  }
+  return {
+    eligible: false,
+    errorCategory,
+    httpStatusCode,
+    excludedReason: "non_upstream_error",
+  };
+}
+
+function isCodexTurnStartTimeoutError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return /timed?\s*out/i.test(error.message);
 }
 
 type CodexStreamRetryOutcome =
@@ -2852,6 +3047,8 @@ const TurnCompletedNotificationSchema = z
         error: z
           .object({
             message: z.string().optional(),
+            additionalDetails: z.string().nullable().optional(),
+            codexErrorInfo: z.unknown().optional(),
           })
           .passthrough()
           .nullable()
@@ -2869,6 +3066,7 @@ const TurnErrorNotificationSchema = z
       .object({
         message: z.string(),
         additionalDetails: z.string().nullable().optional(),
+        codexErrorInfo: z.unknown().optional(),
       })
       .passthrough(),
   })
@@ -3161,12 +3359,15 @@ type ParsedCodexNotification =
       kind: "turn_completed";
       status: string;
       errorMessage: string | null;
+      errorDetails: string | null;
+      codexErrorInfo: unknown;
       threadId: string | null;
     }
   | {
       kind: "turn_error";
       message: string;
       details: string | null;
+      codexErrorInfo: unknown;
       willRetry: boolean;
       threadId: string | null;
     }
@@ -3347,6 +3548,8 @@ const CodexNotificationSchema = z.union([
         kind: "turn_completed",
         status: params.turn.status,
         errorMessage: params.turn.error?.message ?? null,
+        errorDetails: params.turn.error?.additionalDetails ?? null,
+        codexErrorInfo: params.turn.error?.codexErrorInfo,
         threadId: params.threadId ?? null,
       }),
     ),
@@ -3362,6 +3565,7 @@ const CodexNotificationSchema = z.union([
       kind: "turn_error",
       message: params.error.message,
       details: params.error.additionalDetails ?? null,
+      codexErrorInfo: params.error.codexErrorInfo,
       willRetry: params.willRetry,
       threadId: params.threadId ?? null,
     }),
@@ -3801,6 +4005,8 @@ const CodexNotificationSchema = z.union([
         kind: "turn_completed",
         status: "interrupted",
         errorMessage: null,
+        errorDetails: null,
+        codexErrorInfo: undefined,
         threadId: getCodexEventThreadId(params),
       }),
     ),
@@ -3821,6 +4027,8 @@ const CodexNotificationSchema = z.union([
         kind: "turn_completed",
         status: "completed",
         errorMessage: null,
+        errorDetails: null,
+        codexErrorInfo: undefined,
         threadId: getCodexEventThreadId(params),
       }),
     ),
@@ -4198,6 +4406,11 @@ export class CodexAppServerAgentSession implements AgentSession {
   private pendingAssistantMessageBoundary = false;
   // The root turn's model-stream reconnect run that has not yet resumed or ended.
   private activeStreamRetry: CodexStreamRetry | null = null;
+  private lastTerminalErrorInfo: {
+    codexErrorInfo: unknown;
+    message: string;
+    details: string | null;
+  } | null = null;
   private readonly shownWarningMessages = new Set<string>();
   private terminalCommandByProcessId = new Map<string, string>();
   // The root thread's still-running command process ids, keyed by the native turn that
@@ -5377,6 +5590,37 @@ export class CodexAppServerAgentSession implements AgentSession {
         : [toCodexTextInput(text), ...params.input];
   }
 
+  private emitTurnStartTimeoutHealthSignal(error: unknown): void {
+    if (!isCodexTurnStartTimeoutError(error)) return;
+    const turnId = this.activeForegroundTurnId ?? this.currentTurnId ?? undefined;
+    this.logger.warn(
+      {
+        provider: CODEX_PROVIDER,
+        model: this.config.model ?? null,
+        serviceTier: this.serviceTier ?? null,
+        turnId: turnId ?? null,
+        timeoutMs: TURN_START_TIMEOUT_MS,
+        errorCategory: "turn_start_timeout",
+      },
+      "Codex turn/start RPC timed out",
+    );
+    this.emitEvent({
+      type: "provider_health_signal",
+      provider: CODEX_PROVIDER,
+      turnId,
+      signal: {
+        kind: "turn_start_timeout",
+        provider: CODEX_PROVIDER,
+        model: this.config.model ?? null,
+        serviceTier: this.serviceTier ?? null,
+        turnId,
+        errorCategory: "turn_start_timeout",
+        httpStatusCode: null,
+        eligible: true,
+      },
+    });
+  }
+
   private async submitProviderTurn(
     client: CodexAppServerClient,
     params: Record<string, unknown> & { input: CodexAppServerUserInput[] },
@@ -5403,6 +5647,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         this.restoreNormalTurnPolicy = false;
       }
     } catch (error) {
+      this.emitTurnStartTimeoutHealthSignal(error);
       if (options?.beforeProviderDispatch && isCodexRequestRejected(error)) {
         throw new AgentTurnStartRejectedError(error.message, { cause: error });
       }
@@ -7887,6 +8132,49 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.emitEvent({ type: "thread_started", provider: CODEX_PROVIDER, sessionId: current });
   }
 
+  private emitTurnFailedHealthSignal(
+    parsed: Extract<ParsedCodexNotification, { kind: "turn_completed" }>,
+    turnId: string | undefined,
+  ): void {
+    const terminalErrorInfo = this.lastTerminalErrorInfo;
+    this.lastTerminalErrorInfo = null;
+    const classification = classifyCodexErrorForFailover({
+      codexErrorInfo: parsed.codexErrorInfo ?? terminalErrorInfo?.codexErrorInfo,
+      message: parsed.errorMessage ?? terminalErrorInfo?.message,
+      details: parsed.errorDetails ?? terminalErrorInfo?.details,
+      willRetry: false,
+    });
+    this.logger.warn(
+      {
+        provider: CODEX_PROVIDER,
+        model: this.config.model ?? null,
+        serviceTier: this.serviceTier ?? null,
+        turnId: turnId ?? null,
+        errorCategory: classification.errorCategory,
+        httpStatusCode: classification.httpStatusCode,
+        eligible: classification.eligible,
+        excludedReason: classification.excludedReason ?? null,
+      },
+      "Codex turn failed classification",
+    );
+    if (!classification.eligible) return;
+    this.emitEvent({
+      type: "provider_health_signal",
+      provider: CODEX_PROVIDER,
+      turnId,
+      signal: {
+        kind: "upstream_turn_failed",
+        provider: CODEX_PROVIDER,
+        model: this.config.model ?? null,
+        serviceTier: this.serviceTier ?? null,
+        turnId,
+        errorCategory: classification.errorCategory,
+        httpStatusCode: classification.httpStatusCode,
+        eligible: true,
+      },
+    });
+  }
+
   private handleTurnCompletedNotification(
     parsed: Extract<ParsedCodexNotification, { kind: "turn_completed" }>,
   ): void {
@@ -7912,9 +8200,11 @@ export class CodexAppServerAgentSession implements AgentSession {
     if (parsed.status === "failed") {
       this.retractPendingRootAssistantMessages();
       const error = parsed.errorMessage ?? "Codex turn failed";
+      this.emitTurnFailedHealthSignal(parsed, turnId);
       this.settleStreamRetry({ status: "failed", error });
       this.emitEvent({ type: "turn_failed", provider: CODEX_PROVIDER, error, turnId });
     } else if (parsed.status === "interrupted") {
+      this.lastTerminalErrorInfo = null;
       this.settleStreamRetry({ status: "canceled" });
       this.dismissInterruptedAsyncQuestions();
       this.emitEvent({
@@ -7924,6 +8214,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         turnId,
       });
     } else {
+      this.lastTerminalErrorInfo = null;
       this.settleStreamRetry({ status: "completed" });
       if (this.planModeEnabled && this.latestPlanResult?.text) {
         this.emitSyntheticPlanApprovalRequest(this.latestPlanResult.text);
@@ -7944,23 +8235,100 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.resetTurnTrackingState();
   }
 
+  private recordTerminalTurnError(
+    parsed: Extract<ParsedCodexNotification, { kind: "turn_error" }>,
+    turnId: string | undefined,
+    classification: CodexFailoverErrorClassification,
+  ): void {
+    this.lastTerminalErrorInfo = {
+      codexErrorInfo: parsed.codexErrorInfo,
+      message: parsed.message,
+      details: parsed.details,
+    };
+    this.logger.warn(
+      {
+        provider: CODEX_PROVIDER,
+        model: this.config.model ?? null,
+        serviceTier: this.serviceTier ?? null,
+        turnId: turnId ?? null,
+        willRetry: false,
+        errorCategory: classification.errorCategory,
+        httpStatusCode: classification.httpStatusCode,
+        eligible: classification.eligible,
+        excludedReason: classification.excludedReason ?? null,
+      },
+      "Codex terminal error notification",
+    );
+  }
+
   private handleTurnErrorNotification(
     parsed: Extract<ParsedCodexNotification, { kind: "turn_error" }>,
   ): void {
     this.retractPendingRootAssistantMessages();
-    // A final error is followed by `turn/completed`, which reports it as the turn's failure.
-    if (!parsed.willRetry) {
-      return;
-    }
-    this.activeStreamRetry = {
-      callId: this.activeStreamRetry?.callId ?? `codex-retry:${randomUUID()}`,
+    const turnId = this.activeForegroundTurnId ?? this.currentTurnId ?? undefined;
+    const classification = classifyCodexErrorForFailover({
+      codexErrorInfo: parsed.codexErrorInfo,
       message: parsed.message,
       details: parsed.details,
+      willRetry: parsed.willRetry,
+    });
+    // A final error is followed by `turn/completed`, which reports it as the turn's failure.
+    // Cache its structured error info for single-count scoring on `turn/completed(failed)`.
+    if (!parsed.willRetry) {
+      this.recordTerminalTurnError(parsed, turnId, classification);
+      return;
+    }
+    const nowMs = Date.now();
+    const previous = this.activeStreamRetry;
+    const nextRetry: CodexStreamRetry = {
+      callId: previous?.callId ?? `codex-retry:${randomUUID()}`,
+      message: parsed.message,
+      details: parsed.details,
+      startedAtMs: previous?.startedAtMs ?? nowMs,
+      retryCount: (previous?.retryCount ?? 0) + 1,
     };
+    this.activeStreamRetry = nextRetry;
+    const retryDurationMs = Math.max(0, nowMs - nextRetry.startedAtMs);
+    this.logger.warn(
+      {
+        provider: CODEX_PROVIDER,
+        model: this.config.model ?? null,
+        serviceTier: this.serviceTier ?? null,
+        turnId: turnId ?? null,
+        willRetry: true,
+        retryCount: nextRetry.retryCount,
+        retryDurationMs,
+        errorCategory: classification.errorCategory,
+        httpStatusCode: classification.httpStatusCode,
+        eligible: classification.eligible,
+        excludedReason: classification.excludedReason ?? null,
+      },
+      "Codex stream retry notification",
+    );
+    if (classification.eligible) {
+      this.emitEvent({
+        type: "provider_health_signal",
+        provider: CODEX_PROVIDER,
+        turnId,
+        signal: {
+          kind: "stream_reconnect",
+          provider: CODEX_PROVIDER,
+          model: this.config.model ?? null,
+          serviceTier: this.serviceTier ?? null,
+          turnId,
+          stepKey: nextRetry.callId,
+          retryCount: nextRetry.retryCount,
+          retryDurationMs,
+          errorCategory: classification.errorCategory,
+          httpStatusCode: classification.httpStatusCode,
+          eligible: true,
+        },
+      });
+    }
     this.emitEvent({
       type: "timeline",
       provider: CODEX_PROVIDER,
-      item: mapCodexStreamRetryToStatusLine(this.activeStreamRetry, { status: "running" }),
+      item: mapCodexStreamRetryToStatusLine(nextRetry, { status: "running" }),
     });
   }
 
@@ -8004,6 +8372,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private resetTurnTrackingState(): void {
+    this.lastTerminalErrorInfo = null;
     this.latestPlanResult = null;
     this.emittedItemStartedIds.clear();
     this.emittedItemCompletedIds.clear();

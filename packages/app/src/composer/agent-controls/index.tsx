@@ -138,6 +138,12 @@ import {
   type MaterializedAgentProfile,
 } from "@/agent-profiles";
 import { buildSettingsHostSectionRoute } from "@/utils/host-routes";
+import {
+  resolveAgentFailoverState,
+  useHostSupportsProviderFailover,
+} from "@/data/provider-failover";
+import { ComposerProviderFailoverBadge } from "@/composer/agent-controls/provider-failover-badge";
+import type { AgentProviderFailoverState } from "@getpaseo/protocol/provider-failover";
 
 interface AgentControlOption {
   id: string;
@@ -159,6 +165,7 @@ interface ControlledAgentControlsProps {
   disabled?: boolean;
   modelSelectorDisabled?: boolean;
   modelSelectorBanner?: ReactNode;
+  providerFailoverBadge?: ReactNode;
   pendingProviderSwitch?: ModelBrowserPendingSwitch | null;
   onManageProviders?: () => void;
   hasUninstalledProviders?: boolean;
@@ -405,6 +412,7 @@ type AgentControlsSlice = {
   thinkingOptionId: string | null | undefined;
   lastUsage: unknown;
   metadata: Record<string, JsonValue> | undefined;
+  providerFailover: AgentProviderFailoverState | undefined;
 } | null;
 
 function selectAgentControlsSlice(
@@ -437,6 +445,7 @@ function selectAgentControlsSlice(
     thinkingOptionId: currentAgent.thinkingOptionId,
     lastUsage: currentAgent.lastUsage,
     metadata: currentAgent.metadata,
+    providerFailover: currentAgent.providerFailover,
   };
 }
 
@@ -834,6 +843,7 @@ function ControlledAgentControls(props: ControlledAgentControlsProps) {
     selectedThinkingOptionId,
     onSelectThinkingOption,
     modelSelectorBanner,
+    providerFailoverBadge,
     onManageProviders,
     canBrowseProviders,
     modelSelectorProviders,
@@ -1068,6 +1078,7 @@ function ControlledAgentControls(props: ControlledAgentControlsProps) {
             disabled={disabled}
             modelSelectorDisabled={resolvedModelSelectorDisabled}
             modelSelectorBanner={modelSelectorBanner}
+            providerFailoverBadge={providerFailoverBadge}
             pendingProviderSwitch={pendingProviderSwitch}
             onManageProviders={onManageProviders}
             hasUninstalledProviders={hasUninstalledProviders}
@@ -1109,6 +1120,7 @@ function ControlledAgentControls(props: ControlledAgentControlsProps) {
             disabled={disabled}
             modelSelectorDisabled={resolvedModelSelectorDisabled}
             modelSelectorBanner={modelSelectorBanner}
+            providerFailoverBadge={providerFailoverBadge}
             pendingProviderSwitch={pendingProviderSwitch}
             onManageProviders={onManageProviders}
             hasUninstalledProviders={hasUninstalledProviders}
@@ -1205,6 +1217,7 @@ interface AgentControlsContentProps {
   disabled: boolean;
   modelSelectorDisabled: boolean;
   modelSelectorBanner?: ReactNode;
+  providerFailoverBadge?: ReactNode;
   pendingProviderSwitch: ModelBrowserPendingSwitch | null;
   onManageProviders?: () => void;
   hasUninstalledProviders: boolean;
@@ -1252,6 +1265,7 @@ function DesktopAgentControlsContent(props: DesktopAgentControlsContentProps) {
     disabled,
     modelSelectorDisabled,
     modelSelectorBanner,
+    providerFailoverBadge,
     pendingProviderSwitch,
     onManageProviders,
     hasUninstalledProviders,
@@ -1355,6 +1369,8 @@ function DesktopAgentControlsContent(props: DesktopAgentControlsContentProps) {
         </View>
       ) : null}
 
+      {providerFailoverBadge}
+
       <ComposerControls
         items={thinkingItems}
         shortcutKeys={effortKeys}
@@ -1445,6 +1461,7 @@ function SheetAgentControlsContent(props: SheetAgentControlsContentProps) {
     disabled,
     modelSelectorDisabled,
     modelSelectorBanner,
+    providerFailoverBadge,
     pendingProviderSwitch,
     onManageProviders,
     hasUninstalledProviders,
@@ -1491,40 +1508,57 @@ function SheetAgentControlsContent(props: SheetAgentControlsContentProps) {
     </View>
   );
 
-  return canSelectModel ? (
-    <CompactModelSheet
-      providers={modelSelectorProviders}
-      selectedProvider={provider}
-      selectedModel={selectedModelId ?? ""}
-      thinkingLabel={displayThinking}
-      effortKeys={effortKeys}
-      onSelect={handleSheetModelSelect}
-      profiles={agentProfiles}
-      onApplyProfile={onApplyAgentProfile}
-      onEditProfiles={onEditAgentProfiles}
-      onCreateProfile={onCreateAgentProfile}
-      onEditProfile={onEditAgentProfile}
-      contextBridge={sheetBridge}
-      isLoading={isModelLoading}
-      disabled={modelSelectorDisabled}
-      onOpen={onModelSelectorOpen}
-      onClose={onDropdownClose}
-      onRetryProvider={onRetryModelProvider}
-      isRetryingProvider={isRetryingModelProvider}
-      onManageProviders={onManageProviders}
-      hasUninstalledProviders={hasUninstalledProviders}
-      pendingSwitch={pendingProviderSwitch}
-      banner={modelSelectorBanner}
-      serverId={modelSelectorServerId}
-      glyphs={glyphs}
-      showLabels={showLabels}
-      canSwitchProvider={canSwitchProvider}
-      canBrowseProviders={canBrowseProviders}
-      batchModels={batchModels}
-    >
-      {sheetControls}
-    </CompactModelSheet>
-  ) : null;
+  if (!canSelectModel) {
+    return providerFailoverBadge ?? null;
+  }
+
+  return (
+    <>
+      <CompactModelSheet
+        providers={modelSelectorProviders}
+        selectedProvider={provider}
+        selectedModel={selectedModelId ?? ""}
+        thinkingLabel={displayThinking}
+        effortKeys={effortKeys}
+        onSelect={handleSheetModelSelect}
+        profiles={agentProfiles}
+        onApplyProfile={onApplyAgentProfile}
+        onEditProfiles={onEditAgentProfiles}
+        onCreateProfile={onCreateAgentProfile}
+        onEditProfile={onEditAgentProfile}
+        contextBridge={sheetBridge}
+        isLoading={isModelLoading}
+        disabled={modelSelectorDisabled}
+        onOpen={onModelSelectorOpen}
+        onClose={onDropdownClose}
+        onRetryProvider={onRetryModelProvider}
+        isRetryingProvider={isRetryingModelProvider}
+        onManageProviders={onManageProviders}
+        hasUninstalledProviders={hasUninstalledProviders}
+        pendingSwitch={pendingProviderSwitch}
+        banner={modelSelectorBanner}
+        serverId={modelSelectorServerId}
+        glyphs={glyphs}
+        showLabels={showLabels}
+        canSwitchProvider={canSwitchProvider}
+        canBrowseProviders={canBrowseProviders}
+        batchModels={batchModels}
+      >
+        {sheetControls}
+      </CompactModelSheet>
+      {providerFailoverBadge}
+    </>
+  );
+}
+
+function mapFailoverProviderLabels(
+  entries: ReturnType<typeof useProvidersSnapshot>["entries"] | undefined,
+) {
+  return (entries ?? []).map((entry) => ({
+    provider: entry.provider,
+    label: entry.label,
+    models: entry.models?.map((m) => ({ id: m.id, label: m.label })),
+  }));
 }
 
 function useAgentOptionControls(
@@ -2427,6 +2461,31 @@ export const AgentControls = memo(function AgentControls({
     ],
   );
 
+  const hostSupportsFailover = useHostSupportsProviderFailover(serverId);
+  const agentFailoverState = useMemo(
+    () =>
+      resolveAgentFailoverState({
+        supported: hostSupportsFailover,
+        agentProviderFailover: agent?.providerFailover ?? null,
+      }),
+    [agent?.providerFailover, hostSupportsFailover],
+  );
+  const failoverProviderLabels = useMemo(
+    () => mapFailoverProviderLabels(snapshotEntries),
+    [snapshotEntries],
+  );
+  const providerFailoverBadge = useMemo(
+    () =>
+      agentFailoverState ? (
+        <ComposerProviderFailoverBadge
+          failoverState={agentFailoverState}
+          profiles={agentProfiles?.rows ?? null}
+          providers={failoverProviderLabels}
+        />
+      ) : null,
+    [agentFailoverState, agentProfiles?.rows, failoverProviderLabels],
+  );
+
   const derivedView = resolveAgentControlsDerivedViewState({
     agent,
     snapshotSelectedEntry,
@@ -2487,6 +2546,7 @@ export const AgentControls = memo(function AgentControls({
             hasUninstalledProviders={hasUninstalledProviders}
             pendingProviderSwitch={activePendingSwitch}
             modelSelectorBanner={selectorBanner}
+            providerFailoverBadge={providerFailoverBadge}
             canBrowseProviders
             onDropdownClose={onDropdownClose}
             disabled={toolbarDisabled}

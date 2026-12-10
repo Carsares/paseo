@@ -166,6 +166,20 @@ test.each([
       payload: { provider: "codex", requestId: "test", status: "updated" },
     },
   ],
+  [
+    "provider.failover.reset_circuit.request",
+    {
+      type: "provider.failover.reset_circuit.response",
+      payload: { requestId: "test", resetKeys: [], status: null, error: null },
+    },
+  ],
+  [
+    "provider.failover.set_manual_override.request",
+    {
+      type: "provider.failover.set_manual_override.response",
+      payload: { requestId: "test", manualOverride: null, status: null, error: null },
+    },
+  ],
 ] as const satisfies readonly (readonly [string, SessionOutboundMessage])[])(
   "%s requires daemon.manage",
   (type, reply) => {
@@ -177,3 +191,36 @@ test.each([
     expect(manager.allowsOutbound(reply)).toBe(true);
   },
 );
+
+test("provider failover read status and push require daemon.read", () => {
+  const none = new SessionAuthorization([]);
+  const reader = new SessionAuthorization(["daemon.read"]);
+  const statusReply: SessionOutboundMessage = {
+    type: "provider.failover.get_status.response",
+    payload: { requestId: "test", status: null, error: null },
+  };
+  const statusPush: SessionOutboundMessage = {
+    type: "provider.failover.status_changed",
+    payload: {
+      status: {
+        enabled: false,
+        windowMs: 3_600_000,
+        manualOverride: {
+          enabled: false,
+          active: false,
+          scope: "main_control_dispatches",
+          target: null,
+          updatedAt: null,
+        },
+        circuits: [],
+        updatedAt: new Date().toISOString(),
+      },
+    },
+  };
+  expect(none.allowsInbound({ type: "provider.failover.get_status.request" })).toBe(false);
+  expect(none.allowsOutbound(statusReply)).toBe(false);
+  expect(none.allowsOutbound(statusPush)).toBe(false);
+  expect(reader.allowsInbound({ type: "provider.failover.get_status.request" })).toBe(true);
+  expect(reader.allowsOutbound(statusReply)).toBe(true);
+  expect(reader.allowsOutbound(statusPush)).toBe(true);
+});

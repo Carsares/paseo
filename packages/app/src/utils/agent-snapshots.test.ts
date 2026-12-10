@@ -34,6 +34,7 @@ function createSnapshot(
     status: input.status ?? "idle",
     activeTurn: input.activeTurn,
     pendingProviderSwitch: input.pendingProviderSwitch,
+    providerFailover: input.providerFailover,
     capabilities: input.capabilities ?? {
       supportsStreaming: true,
       supportsSessionPersistence: true,
@@ -112,6 +113,26 @@ describe("normalizeAgentSnapshot", () => {
 
     const settled = normalizeAgentSnapshot(createSnapshot({ provider: "claude" }), "server-1");
     expect({ ...pending, ...settled }.pendingProviderSwitch).toBeUndefined();
+  });
+
+  it("round-trips structured providerFailover state and clears it when absent", () => {
+    const providerFailover = {
+      trigger: "manual_override" as const,
+      phase: "switched" as const,
+      switchedAt: "2026-07-31T12:05:00.000Z",
+      from: { provider: "codex", model: "gpt-5.4" },
+      to: { provider: "claude", model: "claude-sonnet-4-5" },
+      manualOverrideScope: "main_control_dispatches" as const,
+    };
+    const affected = normalizeAgentSnapshot(
+      createSnapshot({ status: "idle", providerFailover }),
+      "server-1",
+    );
+    expect(affected.providerFailover).toEqual(providerFailover);
+    expect(projectAgentSnapshot(affected).providerFailover).toEqual(providerFailover);
+
+    const cleared = normalizeAgentSnapshot(createSnapshot({ status: "idle" }), "server-1");
+    expect({ ...affected, ...cleared }.providerFailover).toBeUndefined();
   });
 
   it("normalizes identified and legacy active turns at the snapshot boundary", () => {

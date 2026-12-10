@@ -1,4 +1,10 @@
 import type { MainControlAutopilotScope } from "@getpaseo/protocol/messages";
+import type { ProviderFailoverService } from "./failover/failover-service.js";
+import {
+  admitFailoverTargetWithPermissions,
+  mergeFailoverRoleSystemPrompt,
+  type FailoverPermissionCeiling,
+} from "./failover/failover-permissions.js";
 import {
   AUTOPILOT_CORRECTION_INSTRUCTIONS,
   AUTOPILOT_INSTRUCTIONS,
@@ -1072,11 +1078,13 @@ interface SwitchAgentProviderInput {
   modeId?: string | null;
   thinkingOptionId?: string | null;
   options?: ProviderOptionsPatch;
+  systemPrompt?: string;
   expectedWorkspaceId?: string;
   context?: "blank";
   onlyIfSilent?: true;
   deferUntilIdle?: true;
   modelReplacement?: true;
+  fromFailover?: true;
 }
 
 interface CreateResidentAgentInput extends ResidentOptions {
@@ -1205,6 +1213,7 @@ export interface AgentManagerOptions {
     agentId: string;
     expectedTurnId: string;
   }) => Promise<void>;
+  providerFailover?: ProviderFailoverService;
   logger: Logger;
 }
 
@@ -2424,6 +2433,19 @@ export class AgentManager {
   private runAdmissionPaused = false;
   private rewindDirectories?: AgentRewindDirectories;
   private rewindCheckpoints?: AgentRewindCheckpoints;
+  private providerFailover?: ProviderFailoverService;
+  private providerFailoverUnsubscribers: Array<() => void> = [];
+  private resolveFailoverCreateConfig?: (input: {
+    cwd: string;
+    provider: AgentProvider;
+    requestedMode?: string;
+    providerOptions?: ProviderOptions;
+    unattended: boolean;
+  }) => Promise<{ modeId?: string; providerOptions?: ProviderOptions }>;
+  private peekFailoverProviderModes?: (
+    provider: AgentProvider,
+    cwd?: string,
+  ) => readonly AgentMode[] | undefined;
   private readonly rewindDaemonEpoch = randomUUID();
   private readonly rewindTurns = new Map<
     string,
@@ -2473,6 +2495,9 @@ export class AgentManager {
         options.rescueTimeouts?.interruptSessionMs ?? INTERRUPT_SESSION_TIMEOUT_MS,
     };
     this.beforeSteerUnavailableFallback = options.beforeSteerUnavailableFallback;
+    if (options.providerFailover) {
+      this.setProviderFailover(options.providerFailover);
+    }
     this.agentStreamCoalescer = new AgentStreamCoalescer({
       windowMs: options.agentStreamCoalesceWindowMs ?? AGENT_STREAM_COALESCE_DEFAULT_WINDOW_MS,
       timers: { setTimeout, clearTimeout },
@@ -2536,6 +2561,14 @@ export class AgentManager {
 
   getRegisteredProviderIds(): AgentProvider[] {
     return Array.from(this.clients.keys());
+  }
+
+  isProviderRegisteredAndEnabled(provider: AgentProvider): boolean {
+    return this.clients.has(provider) && this.providerEnabled.get(provider) !== false;
+  }
+
+  supportsSessionPersistence(provider: AgentProvider): boolean {
+    return this.clients.get(provider)?.capabilities.supportsSessionPersistence === true;
   }
 
   setAgentAttentionCallback(callback: AgentAttentionCallback): void {
@@ -5108,6 +5141,7 @@ export class AgentManager {
       workspaceArchive?: boolean;
     },
   ): Promise<{ archivedAt: string }> {
+    this.providerFailover?.onAgentDisposed(agentId);
     const agent = this.requireAgent(agentId);
     if (!options?.workspaceArchive) this.assertNotResidentForArchive(agent.labels);
     const assertInactiveTarget =
@@ -5375,7 +5409,8 @@ export class AgentManager {
           throw new AgentNotFoundError(agentId);
         }
         await this.assertProviderSwitchAllowed(source, input);
-        const { onlyIfSilent, expectedWorkspaceId, deferUntilIdle, ...target } = input;
+        const { onlyIfSilent, expectedWorkspaceId, deferUntilIdle, fromFailover, ...target } =
+          input;
         if (current?.pendingProviderSwitch) {
           if (!deferUntilIdle || !isDeepStrictEqual(current.pendingProviderSwitch.target, target)) {
             throw new Error("A provider switch is already pending for this agent.");
@@ -5391,7 +5426,9 @@ export class AgentManager {
         }
         if (record) {
           const config = this.buildProviderSwitchConfig(buildStoredAgentConfig(record), input);
-          return { agent: await this.updateSilentSeatConfig(record, config), notice: null };
+          const updated = await this.updateSilentSeatConfig(record, config);
+          this.notifyFailoverManualRouteChange(agentId, fromFailover);
+          return { agent: updated, notice: null };
         }
         await this.drainSessionEvents(agentId);
         if (agent && this.hasProviderSwitchWork(agent)) {
@@ -5399,13 +5436,16 @@ export class AgentManager {
             throw new Error(`Agent ${agentId} must be idle before switching providers`);
           }
           await this.deferProviderSwitch(agent, target);
+          this.notifyFailoverManualRouteChange(agentId, fromFailover);
           return { agent: { ...agent }, notice: null };
         }
-        return this.executeProviderSwitch(
+        const switched = await this.executeProviderSwitch(
           agent ?? this.buildClosedAgentSnapshot(current!),
           input,
           current,
         );
+        this.notifyFailoverManualRouteChange(agentId, fromFailover);
+        return switched;
       }),
     );
   }
@@ -5515,7 +5555,10 @@ export class AgentManager {
       await this.assertProviderSwitchAllowed(agent, pending.target);
       await this.executeProviderSwitch(
         agent,
-        { ...pending.target, deferUntilIdle: true },
+        {
+          ...pending.target,
+          deferUntilIdle: true,
+        },
         record,
         true,
       );
@@ -5672,6 +5715,7 @@ export class AgentManager {
             if (!agent) {
               await this.resetClosedAgentSession(record, config, options);
               await this.recordTaskSessionReset(agentId);
+              this.providerFailover?.onAgentDisposed(agentId);
               return;
             }
 
@@ -5692,6 +5736,7 @@ export class AgentManager {
               await this.hydrateTimelineFromLegacyProviderHistory(agent);
             await this.switchAgentSession(agent, config, { reset: options, topic });
             await this.recordTaskSessionReset(agentId);
+            this.providerFailover?.onAgentDisposed(agentId);
           } finally {
             this.providerSwitches.delete(agentId);
             this.notifyMainWorkspaceRuntimeChanged(this.agents.get(agentId));
@@ -6100,7 +6145,7 @@ export class AgentManager {
         options: undefined,
         patch: input.options ?? {},
       }),
-      systemPrompt: previous.systemPrompt,
+      systemPrompt: input.systemPrompt !== undefined ? input.systemPrompt : previous.systemPrompt,
       mcpServers: previous.mcpServers,
       toolPolicy: previous.toolPolicy,
     };
@@ -6591,6 +6636,7 @@ export class AgentManager {
     agentId: string,
     modelId: string | null,
     readCatalog?: ReadPublishedSeatCatalog,
+    options?: { fromFailover?: true },
   ): Promise<void> {
     return this.runLifecycleMutation(agentId, async () => {
       const normalizedModelId = modelId?.trim() || null;
@@ -6601,12 +6647,14 @@ export class AgentManager {
           { modelId: normalizedModelId },
           readCatalog,
         );
+        if (!options?.fromFailover) this.providerFailover?.onAgentManualRouteChanged(agentId);
         return;
       }
 
-      return this.withLiveInteractiveSessionUnlocked(agentId, (agent) =>
+      await this.withLiveInteractiveSessionUnlocked(agentId, (agent) =>
         this.changeLiveAgentModel(agent, normalizedModelId),
       );
+      if (!options?.fromFailover) this.providerFailover?.onAgentManualRouteChanged(agentId);
     });
   }
 
@@ -6723,13 +6771,20 @@ export class AgentManager {
    * where nothing is set. The patch and whatever the provider says it ended up with are stored in
    * one step once the provider accepts. Patches to one agent run one at a time, in arrival order.
    */
-  async setAgentOptions(agentId: string, requested: ProviderOptionsPatch): Promise<void> {
+  async setAgentOptions(
+    agentId: string,
+    requested: ProviderOptionsPatch,
+    options?: { fromFailover?: boolean },
+  ): Promise<void> {
     return this.runLifecycleMutation(agentId, async () => {
       const record = await this.getSilentSeatForConfig(agentId);
       if (isProjectMainReadOnly((record ?? this.getAgent(agentId))?.labels))
         throw new Error(MAIN_CONTROL_WRITE_DENIAL);
       if (record) {
         await this.applySilentSeatConfigUnlocked(record, { options: requested });
+        if (!options?.fromFailover && "service_tier" in requested) {
+          this.providerFailover?.onAgentManualRouteChanged(agentId);
+        }
         return;
       }
       return this.withLiveInteractiveSessionUnlocked(agentId, async (agent) => {
@@ -6768,6 +6823,9 @@ export class AgentManager {
         this.updateEffectiveOptions({ agent, sent, reported: ended });
         this.touchUpdatedAt(agent);
         await this.publishChangedLimitConfiguration(agent);
+        if (!options?.fromFailover && "service_tier" in requested) {
+          this.providerFailover?.onAgentManualRouteChanged(agentId);
+        }
       });
     });
   }
@@ -11839,10 +11897,17 @@ export class AgentManager {
               refreshSkills: context.refreshSkills,
             }
           : params.options;
+      this.bindTurnFailoverProbe(params.options?.failoverProbeId, agentId, agent.provider);
       const result = await this.startAdmittedProviderTurn(
         { ...params, options },
         decoratedPrompt,
         ledger?.valid,
+      );
+      this.bindTurnFailoverProbe(
+        params.options?.failoverProbeId,
+        agentId,
+        agent.provider,
+        result.turnId,
       );
       notify = true;
       if (this.commitTurnPromptState(agent, agentId, session, context, ledger)) {
@@ -13400,6 +13465,540 @@ export class AgentManager {
     yield* stream;
   }
 
+  private notifyFailoverManualRouteChange(agentId: string, fromFailover?: boolean): void {
+    if (!fromFailover) {
+      this.providerFailover?.onAgentManualRouteChanged(agentId);
+    }
+  }
+
+  setProviderFailover(service: ProviderFailoverService | undefined): void {
+    for (const unsubscribe of this.providerFailoverUnsubscribers) unsubscribe();
+    this.providerFailoverUnsubscribers = [];
+    this.providerFailover = service;
+    if (!service) return;
+    this.providerFailoverUnsubscribers.push(
+      service.onAgentStateChanged((agentId) => {
+        const live = this.agents.get(agentId);
+        if (live) {
+          this.emitState(live, { persist: false });
+          return;
+        }
+        void this.registry
+          ?.get(agentId)
+          .then((record) => {
+            if (record && !record.archivedAt) this.dispatchStoredAgentState(record);
+            return undefined;
+          })
+          .catch(() => {});
+      }),
+    );
+  }
+
+  setFailoverCreateConfigHelpers(helpers: {
+    resolveCreateConfig: NonNullable<AgentManager["resolveFailoverCreateConfig"]>;
+    peekProviderModes?: NonNullable<AgentManager["peekFailoverProviderModes"]>;
+  }): void {
+    this.resolveFailoverCreateConfig = helpers.resolveCreateConfig;
+    this.peekFailoverProviderModes = helpers.peekProviderModes;
+  }
+
+  getProviderFailover(): ProviderFailoverService | undefined {
+    return this.providerFailover;
+  }
+
+  appendFailoverNotification(agentId: string, provider: AgentProvider, message: string): void {
+    const trimmed = message.trim();
+    if (!trimmed) return;
+    const item: AgentTimelineItem = {
+      type: "notification",
+      level: "info",
+      message: trimmed,
+    };
+    const row = this.recordTimeline(agentId, item);
+    this.dispatchStream(agentId, {
+      type: "timeline",
+      item,
+      provider,
+      ...(row.turnId ? { turnId: row.turnId } : {}),
+    });
+  }
+
+  private readLiveFailoverAgentSnapshot(live: ActiveManagedAgent) {
+    if (live.internal) return null;
+    const currentOptions = this.effectiveOptionsFor(
+      live.provider,
+      live.effectiveOptions ?? live.config.providerOptions,
+    );
+    const serviceTier =
+      typeof currentOptions?.service_tier === "string" ? currentOptions.service_tier : null;
+    return {
+      provider: live.provider,
+      cwd: live.cwd,
+      workspaceId: live.workspaceId,
+      labels: live.labels,
+      availableModes: live.availableModes,
+      currentOptions,
+      currentModel: live.runtimeInfo?.model ?? live.config.model ?? null,
+      currentThinking: live.runtimeInfo?.thinkingOptionId ?? live.config.thinkingOptionId ?? null,
+      currentMode: live.currentModeId ?? live.config.modeId ?? null,
+      currentSystemPrompt: live.config.systemPrompt,
+      serviceTier,
+    };
+  }
+
+  private readStoredFailoverAgentSnapshot(record: StoredAgentRecord | null | undefined) {
+    if (!record || record.internal) return null;
+    const currentOptions = this.effectiveOptionsFor(
+      record.provider,
+      record.config?.providerOptions ?? undefined,
+    );
+    const serviceTier =
+      typeof currentOptions?.service_tier === "string" ? currentOptions.service_tier : null;
+    return {
+      provider: record.provider,
+      cwd: record.cwd,
+      workspaceId: record.workspaceId,
+      labels: record.labels,
+      availableModes: undefined as AgentMode[] | undefined,
+      currentOptions,
+      currentModel: record.config?.model ?? null,
+      currentThinking: record.config?.thinkingOptionId ?? null,
+      currentMode: record.lastModeId ?? record.config?.modeId ?? null,
+      currentSystemPrompt: record.config?.systemPrompt ?? undefined,
+      serviceTier,
+    };
+  }
+
+  private readFailoverAgentSnapshot(
+    live: ActiveManagedAgent | undefined,
+    record: StoredAgentRecord | null | undefined,
+  ) {
+    return live
+      ? this.readLiveFailoverAgentSnapshot(live)
+      : this.readStoredFailoverAgentSnapshot(record);
+  }
+
+  private async resolveFailoverParentCeiling(labels: Record<string, string> | undefined): Promise<{
+    hasParentHierarchy: boolean;
+    ceiling: FailoverPermissionCeiling | null;
+    parentReadOnlyProjectMain: boolean;
+  }> {
+    const parentId = getParentAgentIdFromLabels(labels);
+    if (!parentId) {
+      return { hasParentHierarchy: false, ceiling: null, parentReadOnlyProjectMain: false };
+    }
+    const liveParent = this.agents.get(parentId);
+    const storedParent = liveParent ? undefined : await this.registry?.get(parentId);
+    const parentLabels = liveParent?.labels ?? storedParent?.labels;
+    const parentReadOnlyProjectMain = isProjectMainReadOnly(parentLabels);
+    if (liveParent) {
+      const options = isMainControlAgentLabels(liveParent.labels)
+        ? liveParent.config.providerOptions
+        : (liveParent.effectiveOptions ?? liveParent.config.providerOptions);
+      return {
+        hasParentHierarchy: true,
+        parentReadOnlyProjectMain,
+        ceiling: {
+          provider: liveParent.provider,
+          adapter: this.adapterOf(liveParent.provider),
+          modeId: liveParent.currentModeId ?? liveParent.config.modeId ?? null,
+          labels: liveParent.labels,
+          availableModes: liveParent.availableModes,
+          options,
+        },
+      };
+    }
+    if (storedParent) {
+      return {
+        hasParentHierarchy: true,
+        parentReadOnlyProjectMain,
+        ceiling: {
+          provider: storedParent.provider,
+          adapter: this.adapterOf(storedParent.provider),
+          modeId: storedParent.lastModeId ?? storedParent.config?.modeId ?? null,
+          labels: storedParent.labels,
+          availableModes: this.peekFailoverProviderModes?.(storedParent.provider, storedParent.cwd),
+          options: storedParent.config?.providerOptions,
+        },
+      };
+    }
+    return { hasParentHierarchy: true, ceiling: null, parentReadOnlyProjectMain };
+  }
+
+  private async resolveFailoverUnattendedConfig(params: {
+    cwd: string;
+    targetProvider: AgentProvider;
+    modeId: string | undefined;
+    options: ProviderOptions | undefined;
+    unattended: boolean;
+  }): Promise<{ modeId?: string; options?: ProviderOptions }> {
+    if (!params.unattended) {
+      return { modeId: params.modeId, options: params.options };
+    }
+    if (this.resolveFailoverCreateConfig) {
+      try {
+        const resolved = await this.resolveFailoverCreateConfig({
+          cwd: params.cwd,
+          provider: params.targetProvider,
+          requestedMode: params.modeId,
+          providerOptions: params.options,
+          unattended: true,
+        });
+        return {
+          modeId: resolved.modeId ?? params.modeId,
+          options: resolved.providerOptions ?? params.options,
+        };
+      } catch (error) {
+        this.logger.warn(
+          { err: error, provider: params.targetProvider },
+          "Could not resolve unattended create config for failover target",
+        );
+      }
+    }
+    const client = this.clients.get(params.targetProvider);
+    const resolved = client?.resolveCreateConfig?.({
+      provider: params.targetProvider,
+      requestedMode: params.modeId,
+      providerOptions: params.options,
+      parent: null,
+      unattended: true,
+      availableModes: [],
+    });
+    let nextModeId = resolved?.modeId ?? params.modeId;
+    if (!nextModeId) {
+      const adapter = this.adapterOf(params.targetProvider);
+      if (adapter === "claude") nextModeId = "bypassPermissions";
+      else if (adapter === "codex") nextModeId = "full-access";
+    }
+    return {
+      modeId: nextModeId,
+      options: resolved?.providerOptions ?? params.options,
+    };
+  }
+
+  private buildFailoverSwitchPayload(params: {
+    decision: Extract<ReturnType<ProviderFailoverService["evaluateRouting"]>, { action: "switch" }>;
+    modeId: string | undefined;
+    options: ProviderOptions | undefined;
+    systemPrompt: string | undefined;
+  }): SwitchAgentProviderInput {
+    const { resolvedTarget } = params.decision;
+    return {
+      provider: resolvedTarget.provider,
+      ...(resolvedTarget.model !== undefined ? { model: resolvedTarget.model } : {}),
+      ...(params.modeId !== undefined ? { modeId: params.modeId } : {}),
+      ...(resolvedTarget.thinkingOptionId !== undefined
+        ? { thinkingOptionId: resolvedTarget.thinkingOptionId }
+        : {}),
+      ...(params.options && Object.keys(params.options).length > 0
+        ? { options: params.options }
+        : {}),
+      ...(params.systemPrompt !== undefined ? { systemPrompt: params.systemPrompt } : {}),
+      fromFailover: true,
+    };
+  }
+
+  private recordFailoverDecisionState(
+    failover: ProviderFailoverService,
+    agentId: string,
+    decision: Extract<ReturnType<ProviderFailoverService["evaluateRouting"]>, { action: "switch" }>,
+    phase: "switched" | "deferred_until_idle",
+  ): void {
+    failover.recordAgentFailoverState(agentId, {
+      trigger: decision.trigger,
+      phase,
+      switchedAt: new Date().toISOString(),
+      from: decision.from,
+      to: decision.to,
+      ...(decision.ruleId ? { ruleId: decision.ruleId } : {}),
+      ...(decision.circuitKey ? { circuitKey: decision.circuitKey } : {}),
+      ...(decision.manualOverrideScope
+        ? { manualOverrideScope: decision.manualOverrideScope }
+        : {}),
+      reasonCode: decision.reasonCode,
+    });
+  }
+
+  private async applySameProviderFailoverMutation(params: {
+    agentId: string;
+    resolvedTarget: Extract<
+      ReturnType<ProviderFailoverService["evaluateRouting"]>,
+      { action: "switch" }
+    >["resolvedTarget"];
+    currentModel: string | null;
+    currentThinking: string | null;
+    currentMode: string | null;
+    currentSystemPrompt: string | undefined;
+    safeModeId: string | undefined;
+    readOnlyProjectMain: boolean;
+  }): Promise<void> {
+    const { agentId, resolvedTarget, readOnlyProjectMain, safeModeId } = params;
+    if (!this.agents.get(agentId)) {
+      await ensureAgentLoaded(agentId, {
+        agentManager: this,
+        agentStorage: this.requireRegistry(),
+        logger: this.logger,
+      });
+    }
+    if (
+      resolvedTarget.model !== undefined &&
+      resolvedTarget.model !== (params.currentModel ?? undefined)
+    ) {
+      await this.setAgentModel(agentId, resolvedTarget.model, undefined, { fromFailover: true });
+    }
+    if (
+      resolvedTarget.thinkingOptionId !== undefined &&
+      resolvedTarget.thinkingOptionId !== (params.currentThinking ?? undefined)
+    ) {
+      await this.setAgentThinkingOption(agentId, resolvedTarget.thinkingOptionId);
+    }
+    if (
+      !readOnlyProjectMain &&
+      resolvedTarget.options &&
+      Object.keys(resolvedTarget.options).length > 0
+    ) {
+      await this.setAgentOptions(agentId, resolvedTarget.options, { fromFailover: true });
+    }
+    if (
+      !readOnlyProjectMain &&
+      safeModeId !== undefined &&
+      safeModeId !== (params.currentMode ?? undefined)
+    ) {
+      await this.setAgentMode(agentId, safeModeId);
+    }
+    if (resolvedTarget.rolePrompt) {
+      const liveAfter = this.agents.get(agentId);
+      const nextSystemPrompt = mergeFailoverRoleSystemPrompt(
+        liveAfter?.config.systemPrompt ?? params.currentSystemPrompt,
+        resolvedTarget.rolePrompt,
+      );
+      if (liveAfter && nextSystemPrompt !== liveAfter.config.systemPrompt) {
+        liveAfter.config = { ...liveAfter.config, systemPrompt: nextSystemPrompt };
+        await this.persistSnapshot(liveAfter);
+      }
+    }
+  }
+
+  private async executeFailoverSwitchDecision(params: {
+    failover: ProviderFailoverService;
+    agentId: string;
+    live: ActiveManagedAgent | undefined;
+    snapshot: NonNullable<ReturnType<AgentManager["readFailoverAgentSnapshot"]>>;
+    readOnlyProjectMain: boolean;
+    unattended: boolean;
+    decision: Extract<ReturnType<ProviderFailoverService["evaluateRouting"]>, { action: "switch" }>;
+  }): Promise<{ deferred?: boolean; switched?: boolean }> {
+    const { failover, agentId, live, snapshot, readOnlyProjectMain, unattended, decision } = params;
+    if (this.hasInFlightRun(agentId) || Boolean(live?.activeTurnId)) {
+      this.recordFailoverDecisionState(failover, agentId, decision, "deferred_until_idle");
+      return { deferred: true };
+    }
+
+    const { resolvedTarget } = decision;
+    if (resolvedTarget.provider === snapshot.provider) {
+      await this.applySameProviderFailoverMutation({
+        agentId,
+        resolvedTarget,
+        currentModel: snapshot.currentModel,
+        currentThinking: snapshot.currentThinking,
+        currentMode: snapshot.currentMode,
+        currentSystemPrompt: snapshot.currentSystemPrompt,
+        safeModeId: readOnlyProjectMain ? undefined : resolvedTarget.modeId,
+        readOnlyProjectMain,
+      });
+    } else {
+      const unattendedConfig = await this.resolveFailoverUnattendedConfig({
+        cwd: snapshot.cwd,
+        targetProvider: resolvedTarget.provider,
+        modeId: resolvedTarget.modeId,
+        options: resolvedTarget.options,
+        unattended,
+      });
+      const nextSystemPrompt = mergeFailoverRoleSystemPrompt(
+        snapshot.currentSystemPrompt,
+        resolvedTarget.rolePrompt,
+      );
+      await this.switchAgentProvider(
+        agentId,
+        this.buildFailoverSwitchPayload({
+          decision,
+          modeId: unattendedConfig.modeId,
+          options: unattendedConfig.options,
+          systemPrompt:
+            nextSystemPrompt !== snapshot.currentSystemPrompt ? nextSystemPrompt : undefined,
+        }),
+      );
+    }
+
+    this.appendFailoverNotification(agentId, resolvedTarget.provider, decision.notificationMessage);
+    this.recordFailoverDecisionState(failover, agentId, decision, "switched");
+    return { switched: true };
+  }
+
+  private shouldRunFailoverRouting(options?: StreamAgentOptions | AgentRunOptions): boolean {
+    const failoverConfig = this.providerFailover?.getConfig();
+    return Boolean(
+      this.providerFailover &&
+      (failoverConfig?.enabled || failoverConfig?.manualOverride.enabled) &&
+      !options?.skipFailoverRouting &&
+      options?.turnAuthorization !== "peer-read-only",
+    );
+  }
+
+  private bindTurnFailoverProbe(
+    probeId: string | undefined,
+    agentId: string,
+    provider: AgentProvider,
+    turnId?: string,
+  ): void {
+    if (!probeId) return;
+    this.providerFailover?.bindProbeTurn(probeId, { agentId, provider, turnId });
+  }
+
+  private clearStaleDeferredFailoverIfIdle(
+    failover: ProviderFailoverService,
+    agentId: string,
+    live: ActiveManagedAgent | undefined,
+  ): void {
+    if (this.hasInFlightRun(agentId) || Boolean(live?.activeTurnId)) return;
+    if (failover.getAgentFailoverState(agentId)?.phase === "deferred_until_idle") {
+      failover.clearAgentFailoverState(agentId);
+    }
+  }
+
+  private async prepareFailoverDispatchContext(
+    snapshot: NonNullable<ReturnType<AgentManager["readFailoverAgentSnapshot"]>>,
+    options?: StreamAgentOptions | AgentRunOptions,
+  ) {
+    const {
+      hasParentHierarchy,
+      ceiling: parentCeiling,
+      parentReadOnlyProjectMain,
+    } = await this.resolveFailoverParentCeiling(snapshot.labels);
+    const workspaceIsProjectMain = snapshot.workspaceId
+      ? (await this.workspaceRegistry?.get(snapshot.workspaceId))?.purpose === "project-main"
+      : false;
+    const readOnlyProjectMain =
+      isProjectMainReadOnly(snapshot.labels) || parentReadOnlyProjectMain || workspaceIsProjectMain;
+    const isScheduleSession = Boolean(snapshot.labels?.["paseo.schedule-id"]);
+    const unattended = options?.failoverDispatchContext?.unattended === true || isScheduleSession;
+    const sessionCeiling: FailoverPermissionCeiling = {
+      provider: snapshot.provider,
+      adapter: this.adapterOf(snapshot.provider),
+      modeId: snapshot.currentMode,
+      labels: snapshot.labels,
+      availableModes:
+        snapshot.availableModes ??
+        this.peekFailoverProviderModes?.(snapshot.provider, snapshot.cwd),
+      options: snapshot.currentOptions,
+      unattended,
+    };
+    return {
+      readOnlyProjectMain,
+      unattended,
+      requireSessionPersistence:
+        options?.failoverDispatchContext?.requireSessionPersistence === true || isScheduleSession,
+      admitTarget: (
+        candidate: Parameters<typeof admitFailoverTargetWithPermissions>[0]["target"],
+      ) =>
+        admitFailoverTargetWithPermissions({
+          target: candidate,
+          targetAdapter: this.adapterOf(candidate.provider),
+          targetAvailableModes: this.peekFailoverProviderModes?.(candidate.provider, snapshot.cwd),
+          projectMainReadOnly: readOnlyProjectMain,
+          hasParentHierarchy,
+          parentCeiling,
+          sessionCeiling,
+          allowSameAdapterModeClamp: true,
+        }),
+    };
+  }
+
+  async applyFailoverRoutingForDispatch(
+    agentId: string,
+    options?: StreamAgentOptions | AgentRunOptions,
+  ): Promise<{ probeId?: string; deferred?: boolean; switched?: boolean }> {
+    const failover = this.providerFailover;
+    if (
+      !failover ||
+      options?.skipFailoverRouting ||
+      options?.turnAuthorization === "peer-read-only"
+    ) {
+      return {};
+    }
+    const live = this.agents.get(agentId);
+    const record = live ? undefined : await this.registry?.get(agentId);
+    if (this.isArchivedOrArchiving(agentId, record)) return {};
+    const snapshot = this.readFailoverAgentSnapshot(live, record);
+    if (!snapshot) return {};
+
+    const dispatchContext = await this.prepareFailoverDispatchContext(snapshot, options);
+    const decision = failover.evaluateRouting(
+      {
+        provider: snapshot.provider,
+        model: snapshot.currentModel,
+        serviceTier: snapshot.serviceTier,
+      },
+      {
+        kind: "dispatch",
+        agentId,
+        isMainControlDispatch: options?.failoverDispatchContext?.isMainControlDispatch === true,
+        projectMainReadOnly: dispatchContext.readOnlyProjectMain,
+        requireSessionPersistence: dispatchContext.requireSessionPersistence,
+        allowProbe: true,
+        currentThinkingOptionId: snapshot.currentThinking,
+        currentModeId: snapshot.currentMode,
+        currentOptions: snapshot.currentOptions,
+        currentSystemPrompt: snapshot.currentSystemPrompt,
+        admitTarget: dispatchContext.admitTarget,
+      },
+    );
+
+    if (decision.action === "none") {
+      this.clearStaleDeferredFailoverIfIdle(failover, agentId, live);
+      return {};
+    }
+    if (decision.action === "probe") {
+      this.clearStaleDeferredFailoverIfIdle(failover, agentId, live);
+      failover.bindProbeAgent(decision.probeId, agentId);
+      return { probeId: decision.probeId };
+    }
+    return this.executeFailoverSwitchDecision({
+      failover,
+      agentId,
+      live,
+      snapshot,
+      readOnlyProjectMain: dispatchContext.readOnlyProjectMain,
+      unattended: dispatchContext.unattended,
+      decision,
+    });
+  }
+
+  private async *streamAfterFailoverRouting(
+    agentId: string,
+    prompt: AgentPromptInput,
+    options?: StreamAgentOptions,
+    promptStart?: ForegroundPromptStart,
+  ): AsyncGenerator<AgentStreamEvent> {
+    const { probeId } = await this.applyFailoverRoutingForDispatch(agentId, options);
+    try {
+      yield* this.streamAgent(
+        agentId,
+        prompt,
+        {
+          ...options,
+          skipFailoverRouting: true,
+          ...(probeId ? { failoverProbeId: probeId } : {}),
+        },
+        promptStart,
+      );
+    } finally {
+      if (probeId) {
+        this.providerFailover?.releaseProbe(probeId);
+      }
+    }
+  }
+
   streamAgent(
     agentId: string,
     prompt: AgentPromptInput,
@@ -13410,6 +14009,9 @@ export class AgentManager {
     if (this.shouldApplyPendingProviderSwitch(agentId)) {
       if (options?.turnAuthorization === "peer-read-only") throw peerRecipientRequiresOpenSession();
       return this.streamAfterPendingProviderSwitch(agentId, prompt, options, promptStart);
+    }
+    if (this.shouldRunFailoverRouting(options) && !options?.admitScheduledSession) {
+      return this.streamAfterFailoverRouting(agentId, prompt, options, promptStart);
     }
     if (options?.admitScheduledSession)
       return this.streamWithScheduledSessionAdmission(
@@ -13422,6 +14024,48 @@ export class AgentManager {
     return this.reserveAgentRun(agentId, prompt, options, promptStart);
   }
 
+  private async *wrapStreamWithFailoverProbeRelease(
+    stream: AsyncGenerator<AgentStreamEvent>,
+    probeId: string,
+  ): AsyncGenerator<AgentStreamEvent> {
+    try {
+      yield* stream;
+    } finally {
+      this.providerFailover?.releaseProbe(probeId);
+    }
+  }
+
+  private async prepareIdleAgentSession(params: {
+    agentId: string;
+    options: AgentRunOptions;
+    assertIdleMainControl?: () => void;
+  }): Promise<string | undefined> {
+    const { agentId, options, assertIdleMainControl } = params;
+    let failoverProbeId: string | undefined;
+    if (this.shouldRunFailoverRouting(options)) {
+      const routing = await this.applyFailoverRoutingForDispatch(agentId, options);
+      failoverProbeId = routing.probeId;
+    }
+    try {
+      if (!this.agents.get(agentId)?.session) {
+        await ensureAgentLoaded(agentId, {
+          agentManager: this,
+          agentStorage: this.requireRegistry(),
+          logger: this.logger,
+        });
+      }
+      await this.ensureInteractiveSession(agentId);
+      await this.reloadStalePluginSession(agentId);
+      return failoverProbeId;
+    } catch (error) {
+      if (failoverProbeId) this.providerFailover?.releaseProbe(failoverProbeId);
+      const latest = await this.registry?.get(agentId);
+      assertIdleMainControl?.();
+      if (this.isArchivedOrArchiving(agentId, latest)) throw new IdleAgentMessageAdmissionError();
+      throw error;
+    }
+  }
+
   async streamIdleAgent(
     agentId: string,
     prompt: AgentPromptInput,
@@ -13430,8 +14074,8 @@ export class AgentManager {
     expectedMainControlWorkspaceId?: string,
   ): Promise<AsyncGenerator<AgentStreamEvent>> {
     this.assertAcceptingAgentRuns();
-    const record = await this.registry?.get(agentId);
-    const current = this.agents.get(agentId);
+    let record = await this.registry?.get(agentId);
+    let current = this.agents.get(agentId);
     const assertIdleMainControl = expectedMainControlWorkspaceId
       ? this.bindIdleMessageMainControl(agentId, expectedMainControlWorkspaceId, current ?? record)
       : undefined;
@@ -13441,52 +14085,57 @@ export class AgentManager {
       (!current?.session || !this.hasProviderSwitchWork(current))
     ) {
       await this.runPendingProviderSwitch(agentId);
+      record = await this.registry?.get(agentId);
+      current = this.agents.get(agentId);
     }
-    this.assertIdleAgentMessage(agentId, this.agents.get(agentId), record);
+    this.assertIdleAgentMessage(agentId, current, record);
+    const failoverProbeId = await this.prepareIdleAgentSession({
+      agentId,
+      options,
+      assertIdleMainControl,
+    });
     try {
-      if (!current?.session) {
-        await ensureAgentLoaded(agentId, {
-          agentManager: this,
-          agentStorage: this.requireRegistry(),
-          logger: this.logger,
-        });
-      }
-      await this.ensureInteractiveSession(agentId);
-      await this.reloadStalePluginSession(agentId);
-    } catch (error) {
-      const latest = await this.registry?.get(agentId);
-      assertIdleMainControl?.();
-      if (this.isArchivedOrArchiving(agentId, latest)) throw new IdleAgentMessageAdmissionError();
-      throw error;
-    }
-    return this.runLifecycleMutation(agentId, async () => {
-      const latest = await this.registry?.get(agentId);
-      await this.drainSessionEvents(agentId);
-      this.assertAcceptingAgentRuns();
-      let agent = this.agents.get(agentId);
-      assertIdleMainControl?.();
-      this.assertIdleAgentMessage(agentId, agent, latest);
-      if (latest?.pendingProviderSwitch) {
-        await this.applyPendingProviderSwitch(agentId);
-        agent = this.agents.get(agentId);
+      const stream = await this.runLifecycleMutation(agentId, async () => {
+        const latest = await this.registry?.get(agentId);
+        await this.drainSessionEvents(agentId);
+        this.assertAcceptingAgentRuns();
+        let agent = this.agents.get(agentId);
         assertIdleMainControl?.();
         this.assertIdleAgentMessage(agentId, agent, latest);
-      }
-      if (
-        !agent?.session ||
-        this.needsForegroundRuntimeLoad(agentId) ||
-        this.historySessions.has(agent.session) ||
-        this.retiredTaskPromptRuntimes.has(agent.session) ||
-        this.needsHierarchySessionReload(agentId) ||
-        this.changingMainControlParent(agent)
-      ) {
-        throw new IdleAgentMessageAdmissionError();
-      }
-      // These checks and pending-run creation share one synchronous step. An iterator
-      // that still needs to load a session would let another request reserve it first.
-      const runOptions = { ...options, idleOnly: true, assertIdleMainControl } as const;
-      return this.reserveAgentRun(agentId, prompt, runOptions, promptStart);
-    });
+        if (latest?.pendingProviderSwitch) {
+          await this.applyPendingProviderSwitch(agentId);
+          agent = this.agents.get(agentId);
+          assertIdleMainControl?.();
+          this.assertIdleAgentMessage(agentId, agent, latest);
+        }
+        if (
+          !agent?.session ||
+          this.needsForegroundRuntimeLoad(agentId) ||
+          this.historySessions.has(agent.session) ||
+          this.retiredTaskPromptRuntimes.has(agent.session) ||
+          this.needsHierarchySessionReload(agentId) ||
+          this.changingMainControlParent(agent)
+        ) {
+          throw new IdleAgentMessageAdmissionError();
+        }
+        // These checks and pending-run creation share one synchronous step. An iterator
+        // that still needs to load a session would let another request reserve it first.
+        const runOptions = {
+          ...options,
+          idleOnly: true,
+          skipFailoverRouting: true,
+          failoverProbeId,
+          assertIdleMainControl,
+        } as const;
+        return this.reserveAgentRun(agentId, prompt, runOptions, promptStart);
+      });
+      return failoverProbeId
+        ? this.wrapStreamWithFailoverProbeRelease(stream, failoverProbeId)
+        : stream;
+    } catch (error) {
+      if (failoverProbeId) this.providerFailover?.releaseProbe(failoverProbeId);
+      throw error;
+    }
   }
 
   private assertIdleAgentMessage(
@@ -13706,6 +14355,9 @@ export class AgentManager {
         promptStart,
       });
       if (turnId === null) {
+        if (options?.failoverProbeId) {
+          this.providerFailover?.releaseProbe(options.failoverProbeId);
+        }
         const canceledEvent: AgentStreamEvent = {
           type: "turn_canceled",
           provider: agent.provider,
@@ -16063,6 +16715,7 @@ export class AgentManager {
   }
 
   async deleteAgentState(agentId: string): Promise<void> {
+    this.providerFailover?.onAgentDisposed(agentId);
     this.pendingMainControlDowngrade.delete(agentId);
     this.discardRetainedAgentState(agentId);
     await this.timelinePrefixes.delete(agentId);
@@ -16895,6 +17548,10 @@ export class AgentManager {
       this.publishBackgroundWork(agent.id, items);
       return;
     }
+    if (event.type === "provider_health_signal") {
+      this.providerFailover?.ingestHealthSignal(event.signal, agent.id);
+      return;
+    }
     if (event.type === "permission_requested") {
       // A legacy permission button has only the normalized request ID. Do not
       // let an ID reused by a rebuilt provider session name its new request.
@@ -17560,6 +18217,14 @@ export class AgentManager {
 
     const flags: StreamEventFlags = { shouldDispatchEvent: true, shouldNotifyWaiters: true };
 
+    this.notifyFailoverStreamEvent(
+      agent.id,
+      agent.provider,
+      event.type,
+      eventTurnId,
+      options?.fromHistory,
+      terminalDisposition,
+    );
     const dispatchPromise = this.dispatchStreamEventByType({
       agent,
       event,
@@ -17867,6 +18532,27 @@ export class AgentManager {
     }
     flags.shouldDispatchEvent = false;
     this.emitState(agent);
+  }
+
+  private notifyFailoverStreamEvent(
+    agentId: string,
+    provider: AgentProvider,
+    eventType: AgentStreamEvent["type"],
+    eventTurnId: string | undefined,
+    fromHistory: boolean | undefined,
+    terminalDisposition: ActiveTurnTerminalDisposition,
+  ): void {
+    const failover = this.providerFailover;
+    if (!failover || fromHistory) return;
+    const match = { turnId: eventTurnId, provider };
+    if (eventType === "timeline") {
+      failover.recordProbeStepActivity(agentId, match);
+      return;
+    }
+    if (terminalDisposition === "stale") return;
+    if (eventType === "turn_completed") failover.onTurnCompleted(agentId, match);
+    else if (eventType === "turn_failed") failover.onTurnFailed(agentId, match);
+    else if (eventType === "turn_canceled") failover.onTurnCanceled(agentId, match);
   }
 
   private dispatchStreamEventByType(params: {

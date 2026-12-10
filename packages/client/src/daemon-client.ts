@@ -5,6 +5,13 @@ import type {
   WorkspaceTopicControlOutbound,
   WorkspaceTopicControlRequest,
 } from "@getpaseo/protocol/topic-control";
+import type {
+  ProviderFailoverManualOverrideScope,
+  ProviderFailoverManualOverrideStatus,
+  ProviderFailoverResetScope,
+  ProviderFailoverStatus,
+  ProviderFailoverTarget,
+} from "@getpaseo/protocol/provider-failover";
 import { isExplicitParentReportingLabels } from "@getpaseo/protocol/agent-labels";
 import {
   DiffStreamRouter,
@@ -774,6 +781,32 @@ type ProviderInstallationUpdatePayload = Extract<
   SessionOutboundMessage,
   { type: "provider.installation.update.response" }
 >["payload"];
+export interface ResetProviderFailoverCircuitOptions {
+  scope?: ProviderFailoverResetScope;
+  key?: string;
+  provider?: AgentProvider;
+  ruleId?: string;
+  /** Defaults to false: resets circuit state only unless explicitly opted in. */
+  clearManualOverride?: boolean;
+  requestId?: string;
+  timeout?: number;
+}
+export interface ProviderFailoverResetCircuitResult {
+  resetKeys: string[];
+  status: ProviderFailoverStatus;
+}
+export interface SetProviderFailoverManualOverrideOptions {
+  enabled: boolean;
+  scope?: ProviderFailoverManualOverrideScope;
+  /** Set a target, omit to preserve the stored target, or pass null to clear it. */
+  target?: ProviderFailoverTarget | null;
+  requestId?: string;
+  timeout?: number;
+}
+export interface ProviderFailoverSetManualOverrideResult {
+  manualOverride: ProviderFailoverManualOverrideStatus;
+  status: ProviderFailoverStatus;
+}
 interface UsageListReportsPayload {
   requestId: string;
   reports: UsageReportEntry[];
@@ -3279,6 +3312,35 @@ export class DaemonClient {
   // Agent RPCs (requestId-correlated)
   // ============================================================================
 
+  private assertObservationQuerySupported(
+    query: { type: SessionInboundMessage["type"] } & Record<string, unknown>,
+  ): void {
+    if (query.type === "main_control.autopilot.subscribe.request")
+      this.requireWorkbenchFeature("mainControlAutopilot");
+    if (query.type === "workspace.setup.subscribe.request") this.requireWorkspaceSetupObservation();
+    if (query.type === "workspace.topic_read.subscribe.request") {
+      this.requireWorkbenchFeature("workspaceTopicReadEntries");
+      if (
+        this.lastServerInfoMessage?.features?.ownedSubscriptions !== true ||
+        this.config.capabilities?.[CLIENT_CAPS.ownedSubscriptions] === false ||
+        this.config.capabilities?.[CLIENT_CAPS.workspaceTopicReadEntries] === false
+      )
+        throw new Error("Update the host to observe workspace topic read state");
+    }
+    if (
+      query.type === "session.events.set_subscription.request" &&
+      query.workspaceBlockers === true
+    )
+      this.requireWorkbenchFeature("workspaceBlockerDispositions");
+    if (
+      query.type === "session.events.set_subscription.request" &&
+      Array.isArray(query.events) &&
+      query.events.includes("provider.failover.status_changed")
+    )
+      this.assertProviderFailoverSupported();
+    if (query.type === "plugin.rpc.subscribe.request") this.requirePluginSubscriptions();
+  }
+
   private observe<T extends CorrelatedResponseType>(
     responseType: T,
     message: { type: SessionInboundMessage["type"] } & Record<string, unknown>,
@@ -3294,25 +3356,7 @@ export class DaemonClient {
       message,
       async (query, accept) => {
         resetSource = false;
-        if (query.type === "main_control.autopilot.subscribe.request")
-          this.requireWorkbenchFeature("mainControlAutopilot");
-        if (query.type === "workspace.setup.subscribe.request")
-          this.requireWorkspaceSetupObservation();
-        if (query.type === "workspace.topic_read.subscribe.request") {
-          this.requireWorkbenchFeature("workspaceTopicReadEntries");
-          if (
-            this.lastServerInfoMessage?.features?.ownedSubscriptions !== true ||
-            this.config.capabilities?.[CLIENT_CAPS.ownedSubscriptions] === false ||
-            this.config.capabilities?.[CLIENT_CAPS.workspaceTopicReadEntries] === false
-          )
-            throw new Error("Update the host to observe workspace topic read state");
-        }
-        if (
-          query.type === "session.events.set_subscription.request" &&
-          query.workspaceBlockers === true
-        )
-          this.requireWorkbenchFeature("workspaceBlockerDispositions");
-        if (query.type === "plugin.rpc.subscribe.request") this.requirePluginSubscriptions();
+        this.assertObservationQuerySupported(query);
         const requestId = this.createRequestId(options?.requestId);
         const request = SessionInboundMessageSchema.parse({ ...query, requestId });
         try {
@@ -8789,6 +8833,127 @@ export class DaemonClient {
       { type: "provider.installation.update.subscribe.request", provider },
       options,
     );
+  }
+
+  supportsProviderFailover(): boolean {
+    return this.lastServerInfoMessage?.features?.providerFailover === true;
+  }
+
+  private assertProviderFailoverSupported(): void {
+    // COMPAT(providerFailover): added in v0.18.0, remove gate after 2027-06-10.
+    if (this.lastServerInfoMessage?.features?.providerFailover !== true) {
+      throw new Error("Update the host to use provider failover.");
+    }
+  }
+
+  async getProviderFailoverStatus(
+    options: { requestId?: string; timeout?: number } = {},
+  ): Promise<ProviderFailoverStatus> {
+    this.assertProviderFailoverSupported();
+    const payload =
+      await this.sendNamespacedCorrelatedSessionRequest<"provider.failover.get_status.response">({
+        requestId: options.requestId,
+        timeout: options.timeout,
+        message: { type: "provider.failover.get_status.request" },
+      });
+    if (payload.error !== null || !payload.status) {
+      throw new Error(payload.error ?? "Missing provider failover status.");
+    }
+    return payload.status;
+  }
+
+  async resetProviderFailoverCircuit(
+    options: ResetProviderFailoverCircuitOptions = {},
+  ): Promise<ProviderFailoverResetCircuitResult> {
+    this.assertProviderFailoverSupported();
+    const payload =
+      await this.sendNamespacedCorrelatedSessionRequest<"provider.failover.reset_circuit.response">(
+        {
+          requestId: options.requestId,
+          timeout: options.timeout,
+          message: {
+            type: "provider.failover.reset_circuit.request",
+            ...(options.scope !== undefined ? { scope: options.scope } : {}),
+            ...(options.key !== undefined ? { key: options.key } : {}),
+            ...(options.provider !== undefined ? { provider: options.provider } : {}),
+            ...(options.ruleId !== undefined ? { ruleId: options.ruleId } : {}),
+            ...(options.clearManualOverride !== undefined
+              ? { clearManualOverride: options.clearManualOverride }
+              : {}),
+          },
+        },
+      );
+    if (payload.error !== null || !payload.status) {
+      throw new Error(payload.error ?? "Failed to reset provider failover circuit.");
+    }
+    return {
+      resetKeys: payload.resetKeys,
+      status: payload.status,
+    };
+  }
+
+  async setProviderFailoverManualOverride(
+    options: SetProviderFailoverManualOverrideOptions,
+  ): Promise<ProviderFailoverSetManualOverrideResult> {
+    this.assertProviderFailoverSupported();
+    const payload =
+      await this.sendNamespacedCorrelatedSessionRequest<"provider.failover.set_manual_override.response">(
+        {
+          requestId: options.requestId,
+          timeout: options.timeout,
+          message: {
+            type: "provider.failover.set_manual_override.request",
+            enabled: options.enabled,
+            ...(options.scope !== undefined ? { scope: options.scope } : {}),
+            ...(options.target !== undefined ? { target: options.target } : {}),
+          },
+        },
+      );
+    if (payload.error !== null || !payload.manualOverride || !payload.status) {
+      throw new Error(payload.error ?? "Failed to update provider failover manual override.");
+    }
+    return {
+      manualOverride: payload.manualOverride,
+      status: payload.status,
+    };
+  }
+
+  async clearProviderFailoverManualOverride(
+    options: { requestId?: string; timeout?: number } = {},
+  ): Promise<ProviderFailoverSetManualOverrideResult> {
+    return this.setProviderFailoverManualOverride({
+      enabled: false,
+      requestId: options.requestId,
+      timeout: options.timeout,
+    });
+  }
+
+  observeProviderFailoverStatus(
+    options: { signal?: AbortSignal } = {},
+  ): OwnedSubscription<CorrelatedResponsePayload<"session.events.set_subscription.response">> {
+    this.assertProviderFailoverSupported();
+    return this.observeEvents(["provider.failover.status_changed"], options);
+  }
+
+  onProviderFailoverStatusChanged(
+    listener: (status: ProviderFailoverStatus) => void,
+    options: { signal?: AbortSignal } = {},
+  ): () => void {
+    if (this.lastServerInfoMessage && !this.supportsProviderFailover()) {
+      return () => {};
+    }
+    const subscription = this.observeEvents(["provider.failover.status_changed"], options);
+    subscription.subscribe({
+      snapshot: () => {},
+      update: (message) => {
+        if (message.type !== "provider.failover.status_changed") return;
+        listener(message.payload.status);
+      },
+    });
+    void subscription.ready.catch(() => {});
+    return () => {
+      void subscription.release().catch(() => {});
+    };
   }
 
   async listProviderUsage(options?: { requestId?: string }): Promise<ProviderUsageListPayload> {
