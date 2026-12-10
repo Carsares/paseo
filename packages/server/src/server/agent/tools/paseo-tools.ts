@@ -2258,11 +2258,9 @@ export function createPaseoAgentToolManifest(
 
 // COMPAT(taskQuestionToolInput): Accept the old input shape and reject retired writes explicitly.
 const taskToolInputSchema = WorkspaceTaskToolInputSchema.extend({
-  status: WorkspaceTaskToolInputSchema.shape.status.describe(
-    'The current task status. "awaiting_decision" is retired for writes.',
-  ),
+  status: WorkspaceTaskToolInputSchema.shape.status.describe("Writes exclude awaiting_decision."),
   blockingQuestion: WorkspaceTaskToolInputSchema.shape.blockingQuestion.describe(
-    "Retired. Ask the user in Main Control instead.",
+    "Retired. Ask in Main Control.",
   ),
 });
 
@@ -3434,7 +3432,7 @@ function createToolCatalog(
           .string()
           .min(1)
           .optional()
-          .describe("Destination server ID from list_hosts; omit for this host."),
+          .describe("Server ID from list_hosts. Defaults to this host."),
       };
       if (scope === "top-level" || (name !== "create_agent" && name !== "create_workspace")) {
         config = {
@@ -4163,27 +4161,21 @@ function createToolCatalog(
     );
   const CreateAgentSettingsInputSchema = z
     .object({
-      modeId: z.string().optional().describe("Session mode to configure before the first run."),
-      thinkingOptionId: z.string().optional().describe("Thinking option ID."),
-      features: z
-        .record(z.string(), z.unknown())
-        .optional()
-        .describe("Provider-specific feature values, for example { fast_mode: true } for Codex."),
+      modeId: z.string().optional(),
+      thinkingOptionId: z.string().optional(),
+      features: z.record(z.string(), z.unknown()).optional(),
     })
     .strict();
   const UpdateAgentSettingsInputSchema = z
     .object({
-      modeId: z.string().optional().describe("Session mode ID."),
-      model: z.string().nullable().optional().describe("Model ID. Pass null to clear."),
+      modeId: z.string().optional(),
+      model: z.string().nullable().optional().describe("Model ID, or null to clear."),
       thinkingOptionId: z
         .string()
         .nullable()
         .optional()
-        .describe("Thinking option ID. Pass null to clear."),
-      features: z
-        .record(z.string(), z.unknown())
-        .optional()
-        .describe("Provider-specific feature values, for example { fast_mode: true } for Codex."),
+        .describe("Thinking option, or null to clear."),
+      features: z.record(z.string(), z.unknown()).optional(),
     })
     .strict();
   const InspectProviderSettingsInputSchema = z
@@ -4247,39 +4239,30 @@ function createToolCatalog(
   const topicReportFields = {
     deliveryIntent: topicReportDeliveryIntentSchema
       .optional()
-      .describe(
-        'Main Control topic delegations only. Omit this field or use "wake_parent". Explicit reports are delivered to the direct parent even if a legacy caller selects "silent".',
-      ),
+      .describe("Main Control topics. Omit or use wake_parent. Explicit reports reach the parent."),
     reportRequired: z
       .boolean()
       .optional()
-      .describe(
-        "Main Control only. Require a final report for this topic delegation. Task dispatches require one by default.",
-      ),
+      .describe("Main Control topics. Defaults true for tasks and replacements."),
     replacesDelegationMessageId: z
       .string()
       .min(1)
       .max(512)
       .optional()
-      .describe(
-        "Main Control only. Replace one required delegation in this topic using its original message ID.",
-      ),
+      .describe("Original ID of required topic delegation. Requires a report."),
   };
   const commonCreateAgentFields = {
     ...topicReportFields,
     taskBinding: taskToolInputSchema
       .optional()
-      .describe(
-        "Main Control only. Upsert a task in your workspace and add the created agent as a participant.",
-      ),
+      .describe("Main Control upserts a task and binds the agent."),
     title: z
       .string()
       .trim()
       .min(1, "Title is required")
-      .max(60, "Title must be 60 characters or fewer")
-      .describe("Short descriptive title (<= 60 chars) summarizing the agent's focus."),
+      .max(60, "Title must be 60 characters or fewer"),
     provider: ProviderModelInputSchema.optional().describe(
-      "Provider/model pair, for example codex/gpt-5.4. Required when profileId is omitted.",
+      "Provider/model pair. Required without profileId.",
     ),
     profileId: z
       .string()
@@ -4287,27 +4270,21 @@ function createToolCatalog(
       .min(1)
       .max(AGENT_PROFILE_ID_MAX_LENGTH)
       .optional()
-      .describe("Preset ID from list_profiles. Applies its provider settings and role defaults."),
+      .describe("Preset ID from list_profiles."),
     resident: z
       .boolean()
       .optional()
-      .describe("Create a lasting specialist in your workspace. Omit to use the profile default."),
+      .describe("Create a lasting specialist. Omit for profile default."),
     residentRole: z
       .string()
       .trim()
       .min(1)
       .max(RESIDENT_ROLE_MAX_LENGTH)
       .optional()
-      .describe("Display role for a resident specialist. Omit to use the profile name."),
-    labels: z.record(z.string(), z.string()).optional().describe("Labels to set on the agent"),
-    settings: CreateAgentSettingsInputSchema.optional().describe(
-      "Initial runtime settings for the new agent.",
-    ),
-    initialPrompt: z
-      .string()
-      .trim()
-      .min(1, "initialPrompt is required")
-      .describe("Required first task to run immediately after creation."),
+      .describe("Resident display role. Omit for profile name."),
+    labels: z.record(z.string(), z.string()).optional(),
+    settings: CreateAgentSettingsInputSchema.optional(),
+    initialPrompt: z.string().trim().min(1, "initialPrompt is required"),
   };
   const backgroundCreateAgentField = z.boolean().optional();
   const legacyCreateAgentPlacementFields = {
@@ -4324,44 +4301,38 @@ function createToolCatalog(
       .string()
       .min(1)
       .optional()
-      .describe(
-        "Existing workspace id. Agent-scoped calls default to the caller workspace; top-level calls create a new local workspace when omitted.",
-      ),
+      .describe("Existing workspace ID. Omit for caller workspace or a new top-level workspace."),
   };
   const agentToAgentInputSchema = {
     ...canonicalCreateAgentFields,
-    workspaceId: canonicalCreateAgentFields.workspaceId.describe(
-      "Your current workspace ID. Omit it to reuse your current workspace.",
-    ),
+    workspaceId: canonicalCreateAgentFields.workspaceId.describe("Defaults to caller workspace."),
     parentReporting: z
       .enum(["auto", "explicit"])
       .optional()
-      .describe("Use explicit for report_to_parent or auto for completion notifications."),
+      .describe("explicit uses report_to_parent. auto sends notices."),
     notifyOnFinish: z
       .boolean()
       .optional()
       .describe(
-        "Notify on first-turn completion, error, or permission request. False defaults Main Control children to explicit reporting.",
+        "First-turn finish/error/permission notices. False defaults Main Control children to explicit.",
       ),
     playbook: LeadPlaybookSchema.optional().describe(
-      "Main Control lead contract. Forces explicit reporting and notifyOnFinish: false.",
+      "Main Control only. Forces explicit reporting, disables notices, excludes residency.",
     ),
     commitPolicy: LeadCommitPolicySchema.optional().describe(
-      "Default none. Use scoped_only for owned files only with explicit user commit authorization.",
+      "Default none. scoped_only permits owned files with user commit authorization.",
     ),
   };
   const canonicalTopLevelInputSchema = {
     ...canonicalCreateAgentFields,
     background: backgroundCreateAgentField.describe(
-      "Set true for a root agent hidden from tabs and default lists. You can still address it by id. Defaults to false.",
+      "Hide a root agent from tabs and default lists. Address it by ID. Defaults false.",
     ),
     notifyOnFinish: z
       .boolean()
       .optional()
       .default(false)
-      .describe(
-        "Agent-scoped only: get notified when the created agent finishes, errors, or needs permission.",
-      ),
+      .describe("Agent-scoped only: notify on finish, error, or permission request."),
   };
   const legacyAgentToAgentInputSchema = {
     ...commonCreateAgentFields,
@@ -4407,37 +4378,33 @@ function createToolCatalog(
     ...topicReportFields,
     taskBinding: taskToolInputSchema
       .optional()
-      .describe(
-        "Main Control only. Wait for the prompt to dispatch, then add the local recipient to a task in your workspace.",
-      ),
+      .describe("Main Control binds a local recipient after dispatch."),
     agentId: z.string(),
     prompt: z.string(),
-    sessionMode: z.string().optional().describe("Optional mode to set before running the prompt."),
+    sessionMode: z.string().optional(),
   };
   const agentToAgentSendAgentPromptInputSchema = {
     ...commonSendAgentPromptInputSchema,
     activeTurnBehavior: AgentActiveTurnBehaviorSchema.optional().describe(
-      'Leave this out unless the message cannot wait. Default "queue": the message waits until the agent\'s running turn ends. "steer": the message joins the running turn; a provider that cannot steer interrupts the turn instead. "interrupt": the running turn stops and a new turn starts with the message. A steer or interrupt carries the messages you queued before it, in order. Topic delegations that request steer wait for their own turn.',
+      'Default "queue" waits for the running turn. "steer" joins it, or interrupts if unsupported. "interrupt" stops it and starts a new turn.',
     ),
     notifyOnFinish: z
       .boolean()
       .optional()
       .describe(
-        "Get notified when the prompted agent finishes, errors, or needs permission. Defaults to true except for explicit-reporting agents, where it defaults to false.",
+        "Notify on finish, error, or permission request. Defaults true, or false for explicit-reporting agents.",
       ),
   };
   const topLevelSendAgentPromptInputSchema = {
     ...commonSendAgentPromptInputSchema,
     activeTurnBehavior: ActiveTurnBehaviorSchema.optional().describe(
-      'Default "interrupt": the running turn stops and a new turn starts with the prompt. "steer": the prompt joins the running turn; a provider that cannot steer interrupts the turn instead.',
+      'Default "interrupt" starts a new turn. "steer" joins the running turn, or interrupts if unsupported.',
     ),
     notifyOnFinish: z
       .boolean()
       .optional()
       .default(false)
-      .describe(
-        "Agent-scoped only: get notified when the prompted agent finishes, errors, or needs permission.",
-      ),
+      .describe("Agent-scoped only: notify on finish, error, or permission request."),
   };
   const sendAgentPromptInputSchema =
     scope === "agent" ? agentToAgentSendAgentPromptInputSchema : topLevelSendAgentPromptInputSchema;
@@ -4720,7 +4687,7 @@ function createToolCatalog(
     {
       title: "Summarize workspace sessions",
       description:
-        "Read active and closed sessions, their latest progress, tasks, and touched files. Archived sessions are omitted by default.",
+        "Read sessions, progress, tasks and touched files. Archived sessions are opt-in.",
       inputSchema: {
         workspaceId: z.string().trim().min(1).optional(),
         includeArchived: z
@@ -4814,13 +4781,16 @@ function createToolCatalog(
           !options.paseoToolPolicy?.allowedTools?.includes("list_workspace_tasks")))
     )
       return;
-    const workspaceIdSchema = z.string().min(1).optional().describe("Your current workspace ID.");
+    const workspaceIdSchema = z
+      .string()
+      .min(1)
+      .optional()
+      .describe("Defaults to current workspace.");
     registerTool(
       "upsert_workspace_task",
       {
         title: "Update workspace task",
-        description:
-          "Create or update a task in your current workspace. Omitted fields are kept. Ask the user directly in Main Control for decisions.",
+        description: "Upsert a local task, retaining omitted fields. Ask the user in Main Control.",
         inputSchema: taskToolInputSchema
           .extend({
             workspaceId: workspaceIdSchema,
@@ -4828,9 +4798,7 @@ function createToolCatalog(
               .string()
               .regex(/^[a-f0-9]{64}$/)
               .optional()
-              .describe(
-                "Exact delivery from list_workspace_tasks verified by this closure.verification result.",
-              ),
+              .describe("Delivery ID from list_workspace_tasks. Requires closure.verification."),
           })
           .strict(),
       },
@@ -4946,7 +4914,7 @@ function createToolCatalog(
       {
         title: "Get workspace situation",
         description:
-          "Read your workspace's topics, active work, human decisions, todos and file conflicts without waking any agents.",
+          "Read topics, work, decisions, todos and file conflicts without waking agents.",
         inputSchema: situationInputSchema,
       },
       async ({
@@ -5001,37 +4969,29 @@ function createToolCatalog(
       sourceMessageIds: z
         .array(z.string().trim().min(1))
         .min(1)
-        .describe("One or more unscoped user message IDs from the main composer to attribute."),
+        .describe("Unscoped main-composer message IDs to attribute."),
       targetTopicKey: z
         .string()
         .trim()
         .min(1)
         .optional()
-        .describe('Target existing topic key (e.g. "task:<taskId>" or "msg:<rootMessageId>").'),
+        .describe('Existing topic key, such as "task:<taskId>" or "msg:<rootMessageId>".'),
       targetTaskId: z
         .string()
         .trim()
         .min(1)
         .optional()
-        .describe("Target task ID (derives task:<targetTaskId>)."),
+        .describe("Task ID, deriving task:<targetTaskId>."),
       targetRootMessageId: z
         .string()
         .trim()
         .min(1)
         .optional()
-        .describe(
-          "Target root message ID (derives msg:<targetRootMessageId> when no task is given).",
-        ),
+        .describe("Root message ID, deriving msg:<targetRootMessageId> without a task."),
       mode: TopicMessageAttributionModeSchema.optional().describe(
-        'Attribution mode: "attach" to file under an existing topic, or "merge" to combine multiple unscoped messages into one new topic.',
+        'Mode: "attach" files under an existing topic. "merge" combines messages into a new topic.',
       ),
-      title: z
-        .string()
-        .trim()
-        .min(1)
-        .max(160)
-        .optional()
-        .describe("Optional short title for a newly merged topic."),
+      title: z.string().trim().min(1).max(160).optional(),
     });
     async function resolveAttributionTargetMetadata(
       workspaceId: string,
@@ -5081,7 +5041,7 @@ function createToolCatalog(
       {
         title: "Assign topic attribution",
         description:
-          "Attribute one or more unscoped main-composer user messages to an existing topic card or merge them into a single new topic, and align the current Main Control turn with that topic.",
+          "Attach or merge unscoped user messages and align the Main Control turn with the resulting topic.",
         inputSchema: assignTopicAttributionInputSchema,
         outputSchema: {
           topicKey: z.string(),
@@ -5498,10 +5458,10 @@ function createToolCatalog(
       title: "Create agent",
       description:
         describeForScope(
-          "Create a subagent in your current workspace on this host. ",
+          "Create a local subagent. ",
           "Create an agent. Omit workspaceId to create a new local workspace on this host. ",
         ) +
-        "Provide profileId from list_profiles or provider/model, and an initial prompt. Reuse an existing resident specialist with send_agent_prompt. For a different provider, use inspect_provider to choose a supported mode. Task binding with an Agent Client Protocol (ACP) provider requires a session that negotiates early prompt confirmation.",
+        "Reuse residents via send_agent_prompt. Check modes via inspect_provider. ACP task binding needs early confirmation.",
       inputSchema: createAgentInputSchema,
       outputSchema: {
         agentId: z.string(),
@@ -6699,7 +6659,7 @@ function createToolCatalog(
       title: "Send agent prompt",
       description:
         scope === "agent"
-          ? "Send a message to another agent. The response returns at once unless taskBinding requests provider confirmation. Its guidance says whether the message waits for the running turn to end, joins it, or interrupts it. Leave activeTurnBehavior out unless the message cannot wait. The recipient reads your messages in the order you sent them. Stop holds messages that have not reached the provider until the next prompt. Completion reports include the target’s last response by default. Paseo supplies caller identity. ACP task binding requires an open session that negotiated early confirmation for a fresh prompt."
+          ? "Message an agent in order. Steer/interrupt carry the queue. Topic steers wait their turn. Stop holds undelivered messages until the next prompt. ACP task binding requires early confirmation. Reports include the last response by default."
           : "Send a prompt to an agent. A running turn is interrupted unless activeTurnBehavior is steer.",
       inputSchema: sendAgentPromptInputSchema,
       outputSchema: {
@@ -6813,34 +6773,26 @@ function createToolCatalog(
         .string()
         .trim()
         .min(1)
-        .describe(
-          "Destination workspace ID from list_workspaces (must differ from your current workspace).",
-        ),
+        .describe("Other workspace ID from list_workspaces."),
       targetAgentId: z
         .string()
         .trim()
         .min(1)
         .optional()
-        .describe(
-          "Optional target top-level root session ID when the destination workspace has no active Main Control agent, or when replying to a root sender.",
-        ),
+        .describe("Root session ID if no Main Control is active or when replying to a root."),
       intent: PeerMessageIntentSchema.describe(
-        '"query" or "align" to initiate a read-only cross-workspace request (Main Control only); "reply" to answer an inbound peer message.',
+        '"query" or "align" starts a read-only cross-workspace request. "reply" answers one.',
       ),
       correlationId: z
         .string()
         .trim()
         .min(1)
         .optional()
-        .describe(
-          'Thread correlation ID. Omit to start a new thread; required when intent is "reply".',
-        ),
+        .describe("Omit for new thread. Required for reply."),
       expectReply: z
         .boolean()
         .optional()
-        .describe(
-          'Whether the recipient should send one reply. Defaults to true for "query"/"align" while a reply hop remains. Omit or set false on the last hop or for "reply".',
-        ),
+        .describe("Default true for query/align with a reply hop. Otherwise omit or use false."),
       maxHops: z
         .number()
         .int()
@@ -6848,27 +6800,11 @@ function createToolCatalog(
         .max(MAX_ALLOWED_PEER_HOPS)
         .optional()
         .describe(
-          `Maximum total hops allowed on a new correlationId thread (default ${DEFAULT_MAX_PEER_HOPS}, max ${MAX_ALLOWED_PEER_HOPS}).`,
+          `Maximum hops on a new thread (default ${DEFAULT_MAX_PEER_HOPS}, max ${MAX_ALLOWED_PEER_HOPS}).`,
         ),
-      subject: z
-        .string()
-        .trim()
-        .min(1)
-        .max(120)
-        .optional()
-        .describe("Concise subject line (<= 120 chars)."),
-      message: z
-        .string()
-        .trim()
-        .min(1)
-        .max(8192)
-        .describe("Read-only inquiry, protocol alignment note, or reply body (<= 8192 chars)."),
-      taskId: z
-        .string()
-        .trim()
-        .min(1)
-        .optional()
-        .describe("Optional task ID in your own workspace task ledger for local reference."),
+      subject: z.string().trim().min(1).max(120).optional(),
+      message: z.string().trim().min(1).max(8192),
+      taskId: z.string().trim().min(1).optional().describe("Task ID in your ledger."),
       sharedWorktreeAlignment: sharedAlignmentSchema.optional(),
     })
     .strict();
@@ -8409,8 +8345,7 @@ function createToolCatalog(
       "send_peer_message",
       {
         title: "Send cross-workspace peer message",
-        description:
-          "Send a read-only cross-workspace query, protocol alignment request, or reply to another workspace's Main Control (or a user-specified top-level root session when that workspace has no Main Control). Peer messages never grant file-edit, git-write, or lifecycle authority in the target workspace.",
+        description: "Read-only peer message to Main Control or an eligible root.",
         inputSchema: sendPeerMessageInputSchema,
         outputSchema: {
           success: z.boolean(),
@@ -8520,8 +8455,7 @@ function createToolCatalog(
     "reset_agent_session",
     {
       title: "Reset agent session",
-      description:
-        "Start a fresh provider conversation for one of your direct subagents. The agent ID and role stay the same.",
+      description: "Reset a direct subagent conversation. Keeps agent ID and role.",
       inputSchema: {
         agentId: z.string().min(1),
         interrupt: z.boolean().optional().describe("Interrupt an active turn before resetting."),
@@ -9065,8 +8999,7 @@ function createToolCatalog(
     "get_agent_status",
     {
       title: "Get agent status",
-      description:
-        "Return the latest snapshot for an agent, including lifecycle state, capabilities, and pending permissions.",
+      description: "Read agent status, capabilities and pending permissions.",
       inputSchema: {
         agentId: z.string(),
         includeArchived: z.boolean().optional().default(false),
@@ -9237,7 +9170,7 @@ function createToolCatalog(
     {
       title: "Archive agent",
       description: describeForScope(
-        "Archive an inactive agent (soft-delete). Running or initializing agents and active turns are protected. Open-tab protection uses the subagent tab markers reported to the server. Clients do not report open root-agent tabs.",
+        "Soft-delete an inactive agent. Active turns, initialization and reported open subagent tabs are protected.",
         "Archive an agent (soft-delete). The agent is interrupted if running and removed from the active list.",
       ),
       inputSchema: {
@@ -9291,13 +9224,11 @@ function createToolCatalog(
       inputSchema: {
         agentId: z.string(),
         name: z.string().optional(),
-        labels: z.record(z.string(), z.string()).optional().describe("Labels to set on the agent"),
+        labels: z.record(z.string(), z.string()).optional(),
         commitPolicy: LeadCommitPolicySchema.optional().describe(
-          "Verified Main Control only. Change a direct implementation lead’s commit policy within the user's explicit authorization.",
+          "Verified Main Control only. Change a direct lead's commit policy with user authorization.",
         ),
-        settings: UpdateAgentSettingsInputSchema.optional().describe(
-          "Runtime settings to apply to the agent.",
-        ),
+        settings: UpdateAgentSettingsInputSchema.optional(),
       },
       outputSchema: {
         success: z.boolean(),
@@ -9696,10 +9627,10 @@ function createToolCatalog(
             .trim()
             .min(1)
             .optional()
-            .describe("IANA time zone for the cron cadence. For example: America/New_York."),
+            .describe("IANA zone, e.g. America/New_York."),
           name: z.string().optional(),
           provider: (scope === "agent" ? AgentProviderEnum.optional() : AgentProviderEnum).describe(
-            "Provider, or provider/model (for example: codex or codex/gpt-5.4). Defaults to the caller's provider in an agent-scoped session.",
+            "Provider or provider/model. Agent calls default to caller provider.",
           ),
           cwd: z.string().optional(),
           isolation: z.enum(["local", "worktree"]).optional(),
@@ -10174,10 +10105,7 @@ function createToolCatalog(
     {
       title: "List agent profiles",
       description:
-        "List the provider settings and role defaults configured by a human. Use `notes` to pick a profile " +
-        "and pass its `id` to create_agent as `profileId`. The role prompt and provider options apply automatically. " +
-        "Use `resident` to override `defaultResident`. Reuse an existing resident with send_agent_prompt. " +
-        "Returns an empty list if none are configured.",
+        "List presets. Pick by notes and pass the ID as profileId to apply its provider settings and role. resident overrides defaultResident.",
       inputSchema: {},
       outputSchema: {
         profiles: z.array(AgentProfileSchema),
