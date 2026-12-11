@@ -126,6 +126,7 @@ import {
   runMessageInputKeyboardAction,
   stopRealtimeVoice,
 } from "./state";
+import { normalizeTextAndMentionAttachments } from "@/composer/entity-mentions";
 
 const DEFAULT_SEND_KEYS: ShortcutKey[][] = [["Enter"]];
 const MOD_ENTER_SEND_KEYS: ShortcutKey[][] = [["mod", "Enter"]];
@@ -1077,10 +1078,13 @@ interface SendMessageContext {
 }
 
 function sendMessageImpl(ctx: SendMessageContext): void {
-  const trimmed = ctx.value.trim();
+  const normalized = normalizeTextAndMentionAttachments({
+    text: ctx.value,
+    attachments: ctx.attachments,
+  });
   if (
-    !trimmed &&
-    ctx.attachments.length === 0 &&
+    !normalized.text &&
+    normalized.attachments.length === 0 &&
     !ctx.hasExternalContent &&
     !ctx.allowEmptySubmit
   ) {
@@ -1088,8 +1092,8 @@ function sendMessageImpl(ctx: SendMessageContext): void {
   }
   ctx.exitFullscreen();
   ctx.onSubmit({
-    text: trimmed,
-    attachments: ctx.attachments,
+    text: normalized.text,
+    attachments: normalized.attachments,
     cwd: ctx.cwd,
     forceSend: ctx.isAgentRunning || undefined,
   });
@@ -1112,9 +1116,16 @@ interface QueueMessageContext {
 
 function queueMessageImpl(ctx: QueueMessageContext): void {
   if (!ctx.onQueue) return;
-  const trimmed = ctx.value.trim();
-  if (!trimmed && ctx.attachments.length === 0) return;
-  if (ctx.onQueue({ text: trimmed, attachments: ctx.attachments, cwd: ctx.cwd }) === false) return;
+  const normalized = normalizeTextAndMentionAttachments({
+    text: ctx.value,
+    attachments: ctx.attachments,
+  });
+  if (!normalized.text && normalized.attachments.length === 0) return;
+  if (
+    ctx.onQueue({ text: normalized.text, attachments: normalized.attachments, cwd: ctx.cwd }) ===
+    false
+  )
+    return;
   ctx.exitFullscreen();
   ctx.replaceText("");
   ctx.onMinimizeHeight();

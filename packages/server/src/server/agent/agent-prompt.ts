@@ -1,3 +1,4 @@
+import type { TopicUploadAccess } from "../topic-threads/uploaded-attachments.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   prepareAgentMessage,
@@ -31,6 +32,16 @@ import {
   type TopicWorkspaceAgent,
   type TopicWorkspaceSnapshot,
 } from "./hierarchy-policy.js";
+
+const frontendMentionIngress = new AsyncLocalStorage<TopicUploadAccess>();
+
+export function withFrontendMentionIngress<T>(uploads: TopicUploadAccess, dispatch: () => T): T {
+  return frontendMentionIngress.run(uploads, dispatch);
+}
+
+export function getFrontendMentionIngress(): TopicUploadAccess | undefined {
+  return frontendMentionIngress.getStore();
+}
 
 const humanPromptStarts = new WeakSet<ForegroundPromptStart>();
 const peerInitialPrompt = new AsyncLocalStorage<{ verifiedAgentId?: string }>();

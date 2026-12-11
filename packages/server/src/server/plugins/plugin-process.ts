@@ -3,7 +3,9 @@ import { PluginHookHandlers } from "./lifecycle/index.js";
 import { evaluateBundle } from "./bundle-evaluator.js";
 import {
   PLUGIN_MANUAL_UPDATE_MAINTENANCE,
+  PluginMentionSourceMetadataSchema,
   PluginProcessRequestSchema,
+  type PluginMentionRequest,
   type PluginProcessMessage,
   type PluginProcessRequest,
 } from "./plugin-process-protocol.js";
@@ -15,6 +17,9 @@ import type {
 } from "@getpaseo/plugin";
 import type {
   PluginHandlerContext,
+  MentionOperator,
+  MentionOperatorContext,
+  MentionSource,
   PluginServerContext,
   PluginServerContribution,
   PluginWorktreeCreateInput,
@@ -22,6 +27,7 @@ import type {
   PluginWorktreeRestoreRequest,
   WorktreeManagerRegistration,
 } from "@getpaseo/plugin/server";
+import { MentionOperatorNameSchema } from "@getpaseo/protocol/entity-mentions";
 import { assertPluginWireValue } from "@getpaseo/protocol/binary-frames/index";
 import {
   PluginSubscriptionHandlers,
@@ -118,6 +124,11 @@ export function createPluginWorker(options: {
   const subscriptions = new PluginSubscriptionHandlers({ send, sendAndWait });
   const providers = new Map<string, ProviderRegistration>();
   const usageSources = new Map<string, UsageSourceRegistration>();
+  let mentionSource: MentionSource | undefined;
+  const mentionOperators = new Map<
+    string,
+    (input: unknown, context: MentionOperatorContext) => Promise<unknown>
+  >();
   let worktreeManager: WorktreeManagerRegistration | null = null;
   const worktreeRequests = new Map<string, AbortController>();
   const providerConnections = new Map<
@@ -239,6 +250,22 @@ export function createPluginWorker(options: {
     }
     if (usageSources.has(id)) throw new Error(`Duplicate usage source: ${id}`);
     usageSources.set(id, { ...source, id });
+  }
+
+  function registerMentionSource(source: MentionSource): void {
+    if (mentionSource) throw new Error("A plugin can register only one mention source");
+    PluginMentionSourceMetadataSchema.parse(source);
+    mentionSource = source;
+  }
+
+  function registerMentionOperator<Schema extends ZodType>(
+    operator: MentionOperator<Schema>,
+  ): void {
+    const name = MentionOperatorNameSchema.parse(operator.name);
+    if (mentionOperators.has(name)) throw new Error(`Duplicate mention operator: ${name}`);
+    mentionOperators.set(name, async (input, context) =>
+      operator.execute(await operator.input.parseAsync(input), context),
+    );
   }
 
   function worktreeManagerCapabilities() {
@@ -468,6 +495,8 @@ export function createPluginWorker(options: {
       handle,
       registerProvider,
       registerUsageSource,
+      registerMentionSource,
+      registerMentionOperator,
       registerWorktreeManager,
       registerSettings,
       addHook: hooks.addHook,
@@ -501,6 +530,10 @@ export function createPluginWorker(options: {
         .sort((left, right) => left.id.localeCompare(right.id))
         .map(providerMetadata),
       usageSources: usageSourceMetadata,
+      ...(mentionSource && {
+        mentionSource: PluginMentionSourceMetadataSchema.parse(mentionSource),
+      }),
+      mentionOperators: [...mentionOperators.keys()].sort(),
     });
   }
 
@@ -550,6 +583,17 @@ export function createPluginWorker(options: {
     );
   }
 
+  async function resolveMentionRequest(message: PluginMentionRequest): Promise<unknown> {
+    if (message.type === "mention.execute") {
+      const execute = mentionOperators.get(message.operator);
+      if (!execute) throw new Error(`Unknown mention operator: ${message.operator}`);
+      return execute(message.input, message.context);
+    }
+    if (!mentionSource) throw new Error("Plugin has no mention source");
+    if (message.type === "mention.search") return mentionSource.search(message.input);
+    return mentionSource.resolve(message.contactId);
+  }
+
   function rejectWhileStopping(message: PluginProcessRequest): void {
     if (
       message.type === "provider.status" ||
@@ -559,6 +603,9 @@ export function createPluginWorker(options: {
       message.type === "provider.catalog_key" ||
       message.type === "usage.fetch" ||
       message.type === "usage.discover" ||
+      message.type === "mention.search" ||
+      message.type === "mention.resolve" ||
+      message.type === "mention.execute" ||
       message.type === "worktree.create" ||
       message.type === "worktree.remove" ||
       message.type === "worktree.restore" ||
@@ -668,6 +715,30 @@ export function createPluginWorker(options: {
     return handleInstallationMessage(message);
   }
 
+  function handleDataRequest(
+    message: PluginProcessRequest,
+  ): message is
+    | PluginMentionRequest
+    | Extract<PluginProcessRequest, { type: "usage.fetch" | "usage.discover" }> {
+    if (message.type === "usage.fetch" || message.type === "usage.discover") {
+      handleUsageRequest(message);
+      return true;
+    }
+    if (
+      message.type === "mention.search" ||
+      message.type === "mention.resolve" ||
+      message.type === "mention.execute"
+    ) {
+      void resolveMentionRequest(message).then(
+        (output) => send({ type: "result", requestId: message.requestId, output }),
+        (error) =>
+          send({ type: "error", requestId: message.requestId, error: describeError(error) }),
+      );
+      return true;
+    }
+    return false;
+  }
+
   function handleMessage(rawMessage: unknown): void {
     const parsed = PluginProcessRequestSchema.safeParse(rawMessage);
     if (!parsed.success) {
@@ -711,10 +782,7 @@ export function createPluginWorker(options: {
     }
     if (handleToolMessage(message)) return;
     if (handleProviderQueryMessage(message)) return;
-    if (message.type === "usage.fetch" || message.type === "usage.discover") {
-      handleUsageRequest(message);
-      return;
-    }
+    if (handleDataRequest(message)) return;
     if (message.type === "provider.connect") {
       void connectProvider(message).catch((error) => {
         if (stopping) return;

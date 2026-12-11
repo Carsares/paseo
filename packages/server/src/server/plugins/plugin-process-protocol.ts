@@ -1,4 +1,9 @@
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import {
+  MentionAttachmentMetadataSchema,
+  MentionOperatorNameSchema,
+  MentionSearchInputSchema,
+} from "@getpaseo/protocol/entity-mentions";
 import type { PluginHookAgent } from "@getpaseo/plugin/server";
 import { UsageScopeSchema, type UsageScope } from "@getpaseo/plugin/server/usage";
 import type {
@@ -18,6 +23,71 @@ import {
   ProviderLaunchSchema,
 } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
+
+export const PluginMentionSourceMetadataSchema = z.object({
+  channel: MentionAttachmentMetadataSchema.shape.channel,
+  prefixes: z.array(z.string().min(1).max(128)),
+});
+export type PluginMentionSourceMetadata = z.infer<typeof PluginMentionSourceMetadataSchema>;
+
+const MentionGrantSchema = MentionAttachmentMetadataSchema.omit({
+  subtitle: true,
+  metadata: true,
+}).extend({
+  grantId: z.string(),
+  workspaceId: z.string(),
+  topicKey: z.string(),
+  expiresAt: z.number(),
+  target: z.record(z.string(), z.string()),
+  targetSummary: z.string(),
+  external: z.boolean(),
+});
+
+const MentionSearchSchema = z
+  .object({
+    type: z.literal("mention.search"),
+    requestId: z.string(),
+    input: MentionSearchInputSchema.pick({ query: true, live: true }),
+  })
+  .strict();
+
+const MentionResolveSchema = z
+  .object({
+    type: z.literal("mention.resolve"),
+    requestId: z.string(),
+    contactId: MentionAttachmentMetadataSchema.shape.contactId,
+  })
+  .strict();
+
+const MentionExecuteSchema = z
+  .object({
+    type: z.literal("mention.execute"),
+    requestId: z.string(),
+    operator: MentionOperatorNameSchema,
+    input: z.unknown(),
+    context: z.object({
+      grant: MentionGrantSchema,
+      options: z.object({ dryRun: z.boolean(), confirm: z.boolean() }),
+    }),
+  })
+  .strict();
+
+export const PluginMentionSourceCandidateSchema = MentionAttachmentMetadataSchema.omit({
+  pluginId: true,
+  channel: true,
+}).extend({ identities: z.array(MentionAttachmentMetadataSchema.shape.identity.unwrap()) });
+
+export const PluginMentionResolvedTargetSchema = z.object({
+  candidate: PluginMentionSourceCandidateSchema,
+  target: MentionGrantSchema.shape.target,
+  targetSummary: MentionGrantSchema.shape.targetSummary,
+  external: z.boolean().optional(),
+});
+
+export type PluginMentionRequest =
+  | z.infer<typeof MentionSearchSchema>
+  | z.infer<typeof MentionResolveSchema>
+  | z.infer<typeof MentionExecuteSchema>;
 
 export interface PluginProviderMetadata {
   requiresConfiguration?: boolean;
@@ -105,6 +175,7 @@ export type PluginProcessRequest =
   | { type: "worktree.cancel"; requestId: string }
   | { type: "usage.fetch"; requestId: string; sourceId: string; input: unknown }
   | { type: "usage.discover"; requestId: string; sourceId: string; scope: UsageScope }
+  | PluginMentionRequest
   | { type: "invoke"; requestId: string; method: string; input: unknown }
   | {
       type: "subscribe";
@@ -144,6 +215,8 @@ export type PluginProcessMessage =
       subscriptions?: string[];
       providers: PluginProviderMetadata[];
       usageSources?: PluginUsageSourceMetadata[];
+      mentionSource?: PluginMentionSourceMetadata;
+      mentionOperators?: string[];
       hooks?: string[];
       worktreeManager?: PluginWorktreeManagerCapabilities | null;
     }
@@ -357,6 +430,9 @@ export const PluginProcessRequestSchema: z.ZodType<PluginProcessRequest> = z.dis
         scope: UsageScopeSchema,
       })
       .strict(),
+    MentionSearchSchema,
+    MentionResolveSchema,
+    MentionExecuteSchema,
     z
       .object({
         type: z.literal("invoke"),
@@ -416,6 +492,8 @@ export const PluginProcessMessageSchema: z.ZodType<PluginProcessMessage> = z.dis
         subscriptions: z.array(z.string()).optional(),
         providers: z.array(providerMetadataSchema),
         usageSources: z.array(usageSourceMetadataSchema).optional(),
+        mentionSource: PluginMentionSourceMetadataSchema.optional(),
+        mentionOperators: z.array(MentionOperatorNameSchema).optional(),
         hooks: hooksSchema.optional(),
         worktreeManager: worktreeManagerCapabilitiesSchema.nullable().optional(),
       })

@@ -1,4 +1,5 @@
-import { describe, expect, test, vi } from "vitest";
+import pino from "pino";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 
 import { createTestLogger } from "../../../../test-utils/test-logger.js";
 import {
@@ -58,16 +59,76 @@ describe("Codex app-server transport", () => {
 
   test("ignores non-JSON stdout lines without dropping pending requests", async () => {
     const child = createCodexAppServerChildProcess();
-    const client = new CodexAppServerClient(child, createTestLogger());
+    const logs: string[] = [];
+    const client = new CodexAppServerClient(
+      child,
+      pino({ level: "trace" }, { write: (line) => logs.push(line) }),
+    );
+    const token = "pmt_" + "A".repeat(39);
 
     const request = client.request("model/list", {});
-    child.stdout.write("Codex ha iniciado en modo localizado\n");
+    child.stdout.write(`Codex ha iniciado en modo localizado --grant ${token}\n`);
     child.stdout.write('{"id":1,"result":{"data":[]}}\n');
 
     await expect(request).resolves.toEqual({ data: [] });
+    expect(logs.join("")).not.toContain(token);
+    expect(logs.map((line) => JSON.parse(line))).toContainEqual(
+      expect.objectContaining({
+        msg: "Ignoring non-JSON Codex app-server stdout line",
+        line: "Codex ha iniciado en modo localizado --grant [redacted]",
+      }),
+    );
     child.stdout.end();
     child.stderr.end();
     child.stdin.end();
+  });
+
+  test("redacts mention grants in request and notification traces", async () => {
+    const codex = createFakeCodexAppServer();
+    const logs: string[] = [];
+    const client = new CodexAppServerClient(
+      codex.child,
+      pino({ level: "trace" }, { write: (line) => logs.push(line) }),
+      () => ({ agentId: "agent-1" }),
+    );
+    onTestFinished(() => client.dispose());
+    const token = "pmt_" + "A".repeat(39);
+    const params = {
+      threadId: "thread-1",
+      turnId: "turn-1",
+      item: { id: "command-1", command: `paseo plugin exec contacts send --grant ${token}` },
+    };
+    const request = { id: 7, method: "item/commandExecution/requestApproval", params };
+    const notification = { method: "item/started", params };
+    const requestHandler = vi.fn(async () => ({ ok: true }));
+    const notificationHandler = vi.fn();
+    client.setRequestHandler(request.method, requestHandler);
+    client.setNotificationHandler(notificationHandler);
+
+    const response = codex.nextResponse();
+    codex.child.stdout.write(`${JSON.stringify(request)}\n${JSON.stringify(notification)}\n`);
+    await expect(response).resolves.toBe('{"id":7,"result":{"ok":true}}\n');
+
+    const safeParams = {
+      ...params,
+      item: { ...params.item, command: "paseo plugin exec contacts send --grant [redacted]" },
+    };
+    const traces = logs.map((line) => JSON.parse(line));
+    expect(traces).toMatchObject(
+      [request, notification].map((event) => ({
+        msg: "provider.codex.raw_event",
+        provider: "codex",
+        agentId: "agent-1",
+        sessionId: "thread-1",
+        turnId: "turn-1",
+        method: event.method,
+        params: safeParams,
+        rawEvent: { ...event, params: safeParams },
+      })),
+    );
+    expect(logs.join("")).not.toContain(token);
+    expect(requestHandler).toHaveBeenCalledWith(params, request.id);
+    expect(notificationHandler).toHaveBeenCalledWith(notification.method, params);
   });
 
   test("keeps a JSON message intact when it contains raw U+2028/U+2029", async () => {

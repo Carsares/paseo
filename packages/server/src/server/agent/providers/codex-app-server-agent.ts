@@ -1,4 +1,5 @@
 import { resolveDefaultAgentCreateConfig } from "../create-agent-mode.js";
+import { redactMentionGrantFields, redactProviderTraceFields } from "../agent-timeline-content.js";
 import { spawnScopedProviderProcess } from "../scoped-provider-process.js";
 import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
 import { applyProviderOptionsPatch } from "../option-controls.js";
@@ -104,11 +105,13 @@ import {
   type CodexServiceTier,
 } from "./codex-feature-definitions.js";
 import {
+  CODEX_LEGACY_COMMAND_OUTPUT_METHOD,
   CODEX_MCP_STARTUP_STATUS_METHOD,
   CodexAppServerClient,
   CodexAppServerRpcError,
   parseCodexThreadForkResponse,
   parseCodexThreadRollbackResponse,
+  redactCodexNotificationParams,
   type CodexThreadForkParams,
   type CodexThreadForkResponse,
   type CodexThreadRollbackParams,
@@ -3832,7 +3835,7 @@ const CodexNotificationSchema = z.union([
   ),
   z
     .object({
-      method: z.literal("codex/event/exec_command_output_delta"),
+      method: z.literal(CODEX_LEGACY_COMMAND_OUTPUT_METHOD),
       params: CodexEventExecCommandOutputDeltaNotificationSchema,
     })
     .transform(
@@ -3846,7 +3849,7 @@ const CodexNotificationSchema = z.union([
     ),
   z
     .object({
-      method: z.literal("codex/event/exec_command_output_delta"),
+      method: z.literal(CODEX_LEGACY_COMMAND_OUTPUT_METHOD),
       params: z.unknown(),
     })
     .transform(
@@ -7284,16 +7287,18 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.startupEvents.push(tagged);
       return;
     }
-    this.logger.trace(
-      {
-        agentId: this.agentId,
-        provider: CODEX_PROVIDER,
-        sessionId: this.currentThreadId,
-        turnId: getAgentStreamEventTurnId(tagged),
-        event: tagged,
-      },
-      "provider.codex.event_emit",
-    );
+    if (this.logger.isLevelEnabled("trace")) {
+      this.logger.trace(
+        redactProviderTraceFields({
+          agentId: this.agentId,
+          provider: CODEX_PROVIDER,
+          sessionId: this.currentThreadId,
+          turnId: getAgentStreamEventTurnId(tagged),
+          event: tagged,
+        }),
+        "provider.codex.event_emit",
+      );
+    }
     for (const callback of this.subscribers) {
       try {
         callback(tagged);
@@ -7577,16 +7582,30 @@ export class CodexAppServerAgentSession implements AgentSession {
     params: unknown,
     parsed: z.infer<typeof CodexNotificationSchema>,
   ): void {
+    if (!this.logger.isLevelEnabled("trace")) return;
+    const safeParams = redactCodexNotificationParams(method, params);
+    let safeParsed = parsed;
+    if (
+      parsed.kind === "agent_message_delta" ||
+      parsed.kind === "reasoning_delta" ||
+      parsed.kind === "file_change_output_delta"
+    ) {
+      safeParsed = { ...parsed, delta: "[redacted]" };
+    } else if (parsed.kind === "exec_command_output_delta") {
+      safeParsed = { ...parsed, chunk: parsed.chunk === null ? null : "[redacted]" };
+    } else if (parsed.kind === "invalid_payload" || parsed.kind === "unknown_method") {
+      safeParsed = { ...parsed, params: safeParams };
+    }
     this.logger.trace(
-      {
+      redactMentionGrantFields({
         agentId: this.agentId,
         provider: CODEX_PROVIDER,
         sessionId: this.currentThreadId,
         turnId: this.activeForegroundTurnId ?? undefined,
         method,
-        params,
-        parsed,
-      },
+        params: safeParams,
+        parsed: safeParsed,
+      }),
       "provider.codex.parsed_event",
     );
   }
@@ -9085,14 +9104,14 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
     this.warnedUnknownNotificationMethods.add(method);
     this.logger.trace(
-      {
+      redactMentionGrantFields({
         agentId: this.agentId,
         provider: CODEX_PROVIDER,
         sessionId: this.currentThreadId,
         turnId: this.activeForegroundTurnId ?? undefined,
         method,
-        params,
-      },
+        params: redactCodexNotificationParams(method, params),
+      }),
       "provider.codex.event_unhandled",
     );
   }
@@ -9103,7 +9122,10 @@ export class CodexAppServerAgentSession implements AgentSession {
       return;
     }
     this.warnedInvalidNotificationPayloads.add(key);
-    this.logger.warn({ method, params }, "Invalid Codex app-server notification payload");
+    this.logger.warn(
+      redactMentionGrantFields({ method, params: redactCodexNotificationParams(method, params) }),
+      "Invalid Codex app-server notification payload",
+    );
   }
 
   private appendOutputDeltaChunk(

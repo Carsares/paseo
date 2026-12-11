@@ -19,6 +19,7 @@ interface AttachmentPillProps {
   removeAccessibilityLabel: string;
   disabled?: boolean;
   testID?: string;
+  removeTestID?: string;
   children: ReactNode;
 }
 
@@ -29,29 +30,29 @@ export function AttachmentPill({
   removeAccessibilityLabel,
   disabled = false,
   testID,
+  removeTestID,
   children,
 }: AttachmentPillProps) {
   const isCompact = useIsCompactFormFactor();
-  const [isBodyHovered, setIsBodyHovered] = useState(false);
-  const [isCloseHovered, setIsCloseHovered] = useState(false);
+  const [isHovered, setIsHovered] = useState(false);
   const alwaysShow = isNative || isCompact;
-  const showRemove = alwaysShow || isBodyHovered || isCloseHovered;
+  const showRemove = alwaysShow || isHovered;
   const closeButtonStyle = useMemo(
     () => [styles.closeButton, !showRemove && styles.closeButtonHidden],
     [showRemove],
   );
-  const handleBodyHoverIn = useCallback(() => setIsBodyHovered(true), []);
-  const handleBodyHoverOut = useCallback(() => setIsBodyHovered(false), []);
-  const handleCloseHoverIn = useCallback(() => setIsCloseHovered(true), []);
-  const handleCloseHoverOut = useCallback(() => setIsCloseHovered(false), []);
+  const handlePointerEnter = useCallback(() => setIsHovered(true), []);
+  const handlePointerLeave = useCallback(() => setIsHovered(false), []);
   return (
-    <View style={styles.wrapper}>
+    <View
+      style={styles.wrapper}
+      onPointerEnter={handlePointerEnter}
+      onPointerLeave={handlePointerLeave}
+    >
       <Pressable
         testID={testID}
         onPress={onOpen}
         disabled={disabled}
-        onHoverIn={handleBodyHoverIn}
-        onHoverOut={handleBodyHoverOut}
         accessibilityRole="button"
         accessibilityLabel={openAccessibilityLabel}
         style={styles.frame}
@@ -59,10 +60,9 @@ export function AttachmentPill({
         {children}
       </Pressable>
       <Pressable
+        testID={removeTestID}
         onPress={onRemove}
         disabled={disabled}
-        onHoverIn={handleCloseHoverIn}
-        onHoverOut={handleCloseHoverOut}
         hitSlop={8}
         accessibilityRole="button"
         accessibilityLabel={removeAccessibilityLabel}
@@ -112,10 +112,11 @@ interface AttachmentLabelProps {
   icon?: ReactNode;
   title: string;
   subtitle: string;
+  trailing?: ReactNode;
 }
 
 /** Two-line labelled pill body: attachment name over its type. */
-export function AttachmentLabel({ icon, title, subtitle }: AttachmentLabelProps) {
+export function AttachmentLabel({ icon, title, subtitle, trailing }: AttachmentLabelProps) {
   return (
     <View style={styles.labelBody}>
       {icon ? <View style={styles.labelIcon}>{icon}</View> : null}
@@ -127,6 +128,7 @@ export function AttachmentLabel({ icon, title, subtitle }: AttachmentLabelProps)
           {subtitle}
         </Text>
       </View>
+      {trailing ? <View style={styles.labelTrailing}>{trailing}</View> : null}
     </View>
   );
 }
@@ -172,6 +174,11 @@ const styles = StyleSheet.create((theme) => ({
   labelTextColumn: {
     minWidth: 0,
     flexShrink: 1,
+  },
+  labelTrailing: {
+    flexShrink: 0,
+    alignItems: "center",
+    justifyContent: "center",
   },
   labelTitle: {
     color: theme.colors.foreground,

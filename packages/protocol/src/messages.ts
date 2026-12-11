@@ -141,6 +141,13 @@ export {
   type AgentSkillSelection,
 } from "./agent-profile.js";
 import { PluginIdSchema, PluginRequirementsSchema, PluginSourceSchema } from "./plugin-config.js";
+import {
+  MentionAttachmentMetadataSchema,
+  MentionOperatorInputSchema,
+  MentionOperatorResultSchema,
+  MentionSearchInputSchema,
+  MentionSearchResultSchema,
+} from "./entity-mentions.js";
 export {
   PluginIdSchema,
   PluginRequirementsSchema,
@@ -1585,6 +1592,7 @@ const TextAttachmentWireSchema = z.object({
   title: z.string().nullable().optional(),
   text: z.string(),
   externalResource: ExternalResourceAttachmentMetadataSchema.optional(),
+  mention: MentionAttachmentMetadataSchema.optional(),
   forkContext: UserMessageForkContextSchema.optional(),
 });
 
@@ -2174,6 +2182,16 @@ export const PluginRpcSubscribeRequestSchema = z.object({
   pluginId: PluginIdSchema,
   method: z.string().min(1),
   input: z.unknown(),
+});
+
+export const PluginMentionSearchRequestSchema = MentionSearchInputSchema.extend({
+  type: z.literal("plugin.mention.search.request"),
+  requestId: z.string(),
+});
+
+export const PluginOperatorExecRequestSchema = MentionOperatorInputSchema.extend({
+  type: z.literal("plugin.operator.exec.request"),
+  requestId: z.string(),
 });
 
 export const AgentTimelineAppendRequestSchema = z.object({
@@ -5708,6 +5726,8 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   PluginRemoveRequestSchema,
   PluginRpcInvokeRequestSchema,
   PluginRpcSubscribeRequestSchema,
+  PluginMentionSearchRequestSchema,
+  PluginOperatorExecRequestSchema,
   AgentTimelineAppendRequestSchema,
   AgentSkillsGetStatusRequestSchema,
   AgentSkillsReconcileRequestSchema,
@@ -6113,6 +6133,7 @@ export const ServerInfoStatusPayloadSchema = z
         // COMPAT(workspaceRequestReceipts): added in v0.8.0; remove gate after 2027-03-07.
         workspaceRequestReceipts: z.boolean().optional(),
         creationLifecycle: z.boolean().optional(),
+        entityMentions: z.boolean().optional(),
         // COMPAT(hubAgentRpc): added in v0.8.0; remove gate after 2027-03-05.
         hubAgentRpc: z.boolean().optional(),
         // COMPAT(internalAgents): added in v0.9.0; remove gate after 2027-03-17.
@@ -10470,6 +10491,16 @@ export const PluginRpcSubscribeResponseSchema = z.object({
   payload: z.object({ requestId: z.string(), subscriptionId: z.string() }),
 });
 
+export const PluginMentionSearchResponseSchema = z.object({
+  type: z.literal("plugin.mention.search.response"),
+  payload: MentionSearchResultSchema.extend({ requestId: z.string() }),
+});
+
+export const PluginOperatorExecResponseSchema = z.object({
+  type: z.literal("plugin.operator.exec.response"),
+  payload: z.object({ requestId: z.string(), result: MentionOperatorResultSchema }),
+});
+
 /** A JSON subscription event. A `Uint8Array` event rides as binary opcode 0x20 instead. */
 export const PluginRpcEventSchema = z.object({
   type: z.literal("plugin.rpc.event"),
@@ -10557,6 +10588,8 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   PluginRemoveResponseSchema,
   PluginRpcInvokeResponseSchema,
   PluginRpcSubscribeResponseSchema,
+  PluginMentionSearchResponseSchema,
+  PluginOperatorExecResponseSchema,
   PluginRpcEventSchema,
   PluginRpcClosedSchema,
   AgentTimelineAppendResponseSchema,

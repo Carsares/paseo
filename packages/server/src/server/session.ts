@@ -1,3 +1,5 @@
+import { searchPluginMentions, type MentionRuntime } from "./plugins/entity-mentions.js";
+import { getFrontendMentionIngress, withFrontendMentionIngress } from "./agent/agent-prompt.js";
 import {
   isTopicControlRequest,
   type TopicControlContentUpdate,
@@ -996,6 +998,7 @@ export interface SessionOptions {
   connectedHosts?: ConnectedHosts;
   sourceId?: string;
   routed?: boolean;
+  isForegroundAppSource?: (source: object) => boolean;
   authenticateAgentNotificationEvent?: (sourceAgentServerId: string) => boolean;
   browserToolsBroker?: BrowserToolsBroker | null;
   clientId: string;
@@ -1056,7 +1059,7 @@ export interface SessionOptions {
   workspaceRuntimeStore: WorkspaceRuntimeStore;
   workspaceAutoName: WorkspaceAutoName;
   daemonConfigStore: DaemonConfigStore;
-  pluginRuntime?: {
+  pluginRuntime?: MentionRuntime & {
     wait: import("./plugins/lifecycle/index.js").PluginLifecycle["wait"];
     before: import("./plugins/lifecycle/index.js").PluginLifecycle["before"];
     emit: import("./plugins/lifecycle/index.js").PluginLifecycle["emit"];
@@ -1479,6 +1482,7 @@ export class Session {
   private readonly persistTopicAnchor: SessionOptions["persistTopicAnchor"];
   private readonly publishTopicReadUpdate: SessionOptions["publishTopicReadUpdate"];
   private readonly publishTodoUpdate: SessionOptions["publishTodoUpdate"];
+  private readonly isForegroundAppSource: SessionOptions["isForegroundAppSource"];
   private readonly pluginRuntime: SessionOptions["pluginRuntime"];
   private readonly orchestrationSkills: SessionOptions["orchestrationSkills"];
   private unsubscribeAgentEvents: (() => void) | null = null;
@@ -1671,6 +1675,7 @@ export class Session {
     this.projectIcons = new ProjectIconReader(paseoHome);
     this.worktreesRoot = worktreesRoot;
     this.pluginRuntime = pluginRuntime;
+    this.isForegroundAppSource = options.isForegroundAppSource;
     this.orchestrationSkills = orchestrationSkills;
     this.sessionLogger = logger.child({
       module: "session",
@@ -4122,6 +4127,19 @@ export class Session {
   }
 
   private async dispatchInboundMessage(msg: SessionInboundMessage, source?: object): Promise<void> {
+    const dispatch = () => this.dispatchInboundMessageForSource(msg, source);
+    if (source && this.supportsEntityMentionIngress(source))
+      return withFrontendMentionIngress(
+        this.workspaceFilesSession.getUploadAccess(this.hostSourceId),
+        dispatch,
+      );
+    return dispatch();
+  }
+
+  private async dispatchInboundMessageForSource(
+    msg: SessionInboundMessage,
+    source?: object,
+  ): Promise<void> {
     const promise =
       this.connectedHostSession?.dispatch(msg) ??
       this.dispatchSubscriptionMessage(msg, source) ??
@@ -4136,9 +4154,7 @@ export class Session {
       this.dispatchWorkspaceFileMessage(msg, source) ??
       this.dispatchProviderMessage(msg) ??
       this.dispatchOrchestrationSkillsMessage(msg) ??
-      this.dispatchPluginDirectoryMessage(msg) ??
-      this.dispatchPluginMessage(msg) ??
-      this.dispatchPluginRpcMessage(msg) ??
+      this.dispatchPluginMessages(msg, source) ??
       this.dispatchHostServiceMessage(msg) ??
       this.dispatchMiscMessage(msg);
     if (promise) await promise;
@@ -4971,6 +4987,54 @@ export class Session {
       default:
         return undefined;
     }
+  }
+
+  private dispatchPluginMessages(msg: SessionInboundMessage, source?: object) {
+    return (
+      this.dispatchPluginDirectoryMessage(msg) ??
+      this.dispatchMentionMessage(msg, source) ??
+      this.dispatchPluginMessage(msg) ??
+      this.dispatchPluginRpcMessage(msg)
+    );
+  }
+
+  private dispatchMentionMessage(
+    msg: SessionInboundMessage,
+    source?: object,
+  ): Promise<void> | undefined {
+    if (msg.type === "plugin.mention.search.request") return this.handleMentionSearch(msg, source);
+    if (msg.type === "plugin.operator.exec.request") return this.handleMentionOperator(msg, source);
+  }
+
+  private async handleMentionSearch(
+    msg: Extract<SessionInboundMessage, { type: "plugin.mention.search.request" }>,
+    source?: object,
+  ) {
+    if (!this.pluginRuntime) throw new Error("Contact search is unavailable");
+    const result = await searchPluginMentions(this.pluginRuntime, msg);
+    this.emitForSource(
+      {
+        type: "plugin.mention.search.response",
+        payload: { requestId: msg.requestId, ...result },
+      },
+      source,
+    );
+  }
+
+  private async handleMentionOperator(
+    msg: Extract<SessionInboundMessage, { type: "plugin.operator.exec.request" }>,
+    source?: object,
+  ) {
+    if (!this.isDirectHumanPromptIngress())
+      throw new SessionRequestError("access_denied", "Contact operator access is denied");
+    const result = await this.agentManager.executeMentionOperator(msg);
+    this.emitForSource(
+      {
+        type: "plugin.operator.exec.response",
+        payload: { requestId: msg.requestId, result },
+      },
+      source,
+    );
   }
 
   private dispatchPluginMessage(msg: SessionInboundMessage): Promise<void> | undefined {
@@ -7993,6 +8057,10 @@ export class Session {
     if (!isSideChatAgentLabels(agent?.labels)) return;
     if (!prompt.length) throw new Error("A side chat prompt cannot be empty.");
     await this.agentStorage.acceptSideChatPrompt(agentId);
+  }
+
+  supportsEntityMentionIngress(source: object): boolean {
+    return this.isForegroundAppSource?.(source) === true && this.isDirectHumanPromptIngress();
   }
 
   private isDirectHumanPromptIngress(): boolean {
@@ -14220,11 +14288,15 @@ export class Session {
     targetAgent: { workspaceId?: string | null; internal?: boolean } | null | undefined,
     isMainControl: boolean,
     images: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>["images"],
+    attachments?: readonly AgentAttachment[],
   ) {
     if (!images?.length || !targetAgent?.workspaceId || targetAgent.internal || !isMainControl) {
       return undefined;
     }
-    if (!(await this.workspaceRegistry.get(targetAgent.workspaceId))?.topic) {
+    const mention =
+      getFrontendMentionIngress() &&
+      attachments?.some((attachment) => attachment.type === "text" && attachment.mention);
+    if (!mention && !(await this.workspaceRegistry.get(targetAgent.workspaceId))?.topic) {
       return undefined;
     }
     return this.persistTopicPromptImages(images);
@@ -14314,6 +14386,7 @@ export class Session {
       targetAgent,
       isMainControl,
       msg.images,
+      msg.attachments,
     );
     const backgroundTurn =
       isMainControl && !isSlashCommandPrompt(prompt)

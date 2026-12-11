@@ -33,6 +33,15 @@ export type {
 
 export { spawnProcess, execCommand, terminateProcess } from "./process.js";
 
+export type {
+  MentionGrant,
+  MentionOperator,
+  MentionOperatorContext,
+  MentionResolvedTarget,
+  MentionSource,
+  MentionSourceCandidate,
+} from "./entity-mentions.js";
+
 export { defineAgentTool } from "./agent-tools.js";
 export type { AgentToolDefinition, AgentToolResult, AgentToolContext } from "./agent-tools.js";
 export type {

@@ -1,7 +1,8 @@
-import { describe, expect, test, vi } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import pino from "pino";
 
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { ProviderSnapshotManager } from "../provider-snapshot-manager.js";
@@ -594,6 +595,40 @@ describe("OpenCodeAgentClient adapter smoke tests", () => {
     ]);
     expect(runtime.acquisitions.every((acquisition) => acquisition.releaseCount === 1)).toBe(true);
     rmSync(cwd, { recursive: true, force: true });
+  });
+
+  test("redacts mention grants in OpenCode event traces", async () => {
+    const cwd = tmpCwd();
+    onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
+    const runtime = new TestOpenCodeHarness();
+    const openCodeClient = new TestOpenCodeClient();
+    const token = "pmt_" + "O".repeat(39);
+    const chunks = ["Preview " + token.slice(0, 15), token.slice(15)];
+    openCodeClient.sessionPromptAsyncEvents = [
+      ...assistantMessageEvents({ text: chunks[0] }),
+      ...assistantTurnEvents({ text: chunks[1] }).slice(1),
+    ];
+    runtime.enqueueClient(openCodeClient);
+    const logs: string[] = [];
+    const traceLogger = pino({ level: "trace" }, { write: (line) => logs.push(line) });
+    const client = new OpenCodeAgentClient(traceLogger, undefined, {
+      serverManager: runtime,
+      createClient: runtime.createClient,
+    });
+    const session = await client.createSession(buildConfig(cwd));
+    try {
+      const turn = await collectTurnEvents(streamSession(session, "Show a preview"));
+      for (const name of ["raw_event", "parsed_event", "event_emit"]) {
+        const traces = logs.filter((line) => JSON.parse(line).msg === `provider.opencode.${name}`);
+        expect(traces.some((line) => line.includes("[redacted]"))).toBe(true);
+      }
+      for (const chunk of chunks) {
+        expect(logs.join("")).not.toContain(chunk);
+        expect(JSON.stringify(turn.assistantMessages)).toContain(chunk);
+      }
+    } finally {
+      await session.close();
+    }
   });
 
   test("single turn completes with streaming deltas", async () => {

@@ -1,3 +1,4 @@
+import { redactProviderTraceFields } from "../../agent-timeline-content.js";
 import { setImmediate } from "node:timers/promises";
 import { ClaudeResultMeter } from "./metrics.js";
 import { ClaudeRuntimeSafety } from "./runtime-safety.js";
@@ -4879,7 +4880,7 @@ class ClaudeAgentSession implements AgentSession {
     let consecutiveInterruptAbortRecoveries = 0;
     const logRawMessage = (message: SDKMessage): void => {
       this.logger.trace(
-        {
+        redactProviderTraceFields({
           agentId: this.agentId,
           provider: "claude",
           sessionId: this.claudeSessionId,
@@ -4888,7 +4889,7 @@ class ClaudeAgentSession implements AgentSession {
           messageSubtype: "subtype" in message ? message.subtype : undefined,
           messageUuid: "uuid" in message ? message.uuid : undefined,
           rawEvent: message,
-        },
+        }),
         "provider.claude.raw_event",
       );
     };
@@ -5071,7 +5072,7 @@ class ClaudeAgentSession implements AgentSession {
     this.rememberTranscriptProgress(message, readTranscriptUuid(message));
 
     this.logger.trace(
-      {
+      redactProviderTraceFields({
         agentId: this.agentId,
         provider: "claude",
         sessionId: this.claudeSessionId,
@@ -5079,7 +5080,7 @@ class ClaudeAgentSession implements AgentSession {
         messageType: message.type,
         identifiers,
         rawEvent: message,
-      },
+      }),
       "provider.claude.parsed_event",
     );
 
@@ -6196,13 +6197,13 @@ class ClaudeAgentSession implements AgentSession {
           this.autonomousTurn?.id);
     const tagged = turnId ? { ...event, turnId } : event;
     this.logger.trace(
-      {
+      redactProviderTraceFields({
         agentId: this.agentId,
         provider: "claude",
         sessionId: this.claudeSessionId,
         turnId: getAgentStreamEventTurnId(tagged),
         event: tagged,
-      },
+      }),
       "provider.claude.event_emit",
     );
     for (const callback of this.subscribers) {

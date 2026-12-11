@@ -1909,6 +1909,12 @@ export async function createPaseoDaemon(
   ) => {
     const context = queuedPromptContext();
     const message = { ...request, messageId: randomUUID() };
+    agentManager.captureQueuedMentionDelegation(
+      request.source.agentId,
+      agentId,
+      message.messageId,
+      request.topicDelegation,
+    );
     let markAdmitted!: () => void;
     const admitted = new Promise<void>((resolve) => {
       markAdmitted = resolve;
@@ -1945,6 +1951,13 @@ export async function createPaseoDaemon(
     queueAgentPrompt,
     async queueAgentPromptAndWaitForDispatch(agentId, request, validateDispatch) {
       const message = { ...request, messageId: randomUUID() };
+      agentManager.captureQueuedMentionDelegation(
+        request.source.agentId,
+        agentId,
+        message.messageId,
+        request.topicDelegation,
+        true,
+      );
       // A deferred retry after restart cannot finish the originating tool call or bind its task.
       let outcomeUnknown = false;
       const receipt = await enqueueRecoverableAgentMessage(
@@ -2052,8 +2065,14 @@ export async function createPaseoDaemon(
     resolveCallerContext: (agentId) => wsServer?.resolveVoiceCallerContext(agentId) ?? null,
     logger,
   });
-  const createAgentToolCatalog = (runtime: PaseoToolRuntimeContext) =>
-    createPaseoToolCatalog(createAgentToolHostDependencies(runtime));
+  const createAgentToolCatalog = (runtime: PaseoToolRuntimeContext) => {
+    const catalog = createPaseoToolCatalog(createAgentToolHostDependencies(runtime));
+    const executeTool: typeof catalog.executeTool = (...args) =>
+      agentManager.withVerifiedMentionDelegator(runtime.verifiedCallerAgentId, () =>
+        catalog.executeTool(...args),
+      );
+    return { ...catalog, executeTool };
+  };
   const setAgentProviderToolsEnabled = (enabled: boolean) => {
     agentProviderRuntime.setPaseoToolCatalog(
       enabled ? createPaseoAgentToolManifest(createAgentToolHostDependencies({})) : null,
@@ -2169,10 +2188,12 @@ export async function createPaseoDaemon(
         const { handler } = await createAgentMcpSession(callerAgentId, verifiedCallerAgentId);
         try {
           // express.json() already consumed the stream, so hand the parsed body over.
-          await toNodeHandler(handler)(
-            req as unknown as IncomingMessage,
-            res as unknown as ServerResponse,
-            req.body,
+          await agentManager.withVerifiedMentionDelegator(verifiedCallerAgentId, () =>
+            toNodeHandler(handler)(
+              req as unknown as IncomingMessage,
+              res as unknown as ServerResponse,
+              req.body,
+            ),
           );
         } finally {
           await handler.close();

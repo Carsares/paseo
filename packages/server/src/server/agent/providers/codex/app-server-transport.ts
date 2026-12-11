@@ -3,17 +3,19 @@ import {
   stopScopedProviderProcess,
 } from "../../scoped-provider-process.js";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import type { Logger } from "pino";
+import { stdSerializers, type Logger } from "pino";
 import { z } from "zod";
 
 import { terminateWithTreeKill } from "../../../../utils/tree-kill.js";
 
+import { redactMentionGrantFields } from "../../agent-timeline-content.js";
 import { ProviderLineReader, ProviderStreamLimitError } from "../jsonl-frame-decoder.js";
 
 // A measured long-thread resume was 19.75 MB; preserve the existing 32 MiB fixture
 // with 4x margin for longer threads. This is provider stdout, not the client protocol.
 export const CODEX_PROVIDER_LINE_BYTES = 128 * 1024 * 1024;
 export const CODEX_MCP_STARTUP_STATUS_METHOD = "mcpServer/startupStatus/updated";
+export const CODEX_LEGACY_COMMAND_OUTPUT_METHOD = "codex/event/exec_command_output_delta";
 
 const DISCOVERY_LINE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 14 * 24 * 60 * 60 * 1000;
@@ -193,6 +195,26 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value != null && typeof value === "object" && !Array.isArray(value);
 }
 
+export function redactCodexNotificationParams(method: string, params: unknown): unknown {
+  // A delta can contain only part of a grant, including in notifications not yet recognized.
+  if (isRecord(params) && "delta" in params) {
+    params = { ...params, delta: "[redacted]" };
+  }
+  if (method === CODEX_LEGACY_COMMAND_OUTPUT_METHOD && isRecord(params) && isRecord(params.msg)) {
+    // A legacy chunk contains opaque (often Base64) bytes. A sensitive value can span chunks.
+    const { chunk, delta, ...metadata } = params.msg;
+    params = {
+      ...params,
+      msg: {
+        ...metadata,
+        ...(chunk === undefined ? {} : { chunk: "[redacted]" }),
+        ...(delta === undefined ? {} : { delta: "[redacted]" }),
+      },
+    };
+  }
+  return redactMentionGrantFields(params);
+}
+
 function isJsonRpcResponse(msg: unknown): msg is JsonRpcResponse {
   if (!isRecord(msg)) return false;
   return typeof msg.id === "number";
@@ -249,10 +271,7 @@ export class CodexAppServerClient {
       this.scoped ? DISCOVERY_LINE_BYTES : CODEX_PROVIDER_LINE_BYTES,
       (line) => {
         void this.handleLine(line).catch((error) => {
-          this.logger.warn(
-            this.scoped ? {} : { error, line },
-            "Failed to handle Codex app-server stdout line",
-          );
+          this.warnStdoutLine("Failed to handle Codex app-server stdout line", line, error);
         });
       },
       (error) => this.handleStreamLimit(error),
@@ -453,15 +472,12 @@ export class CodexAppServerClient {
     try {
       raw = JSON.parse(line);
     } catch (error) {
-      this.logger.warn(
-        this.scoped ? {} : { error, line },
-        "Ignoring non-JSON Codex app-server stdout line",
-      );
+      this.warnStdoutLine("Ignoring non-JSON Codex app-server stdout line", line, error);
       return;
     }
 
     if (!isRecord(raw)) {
-      this.logger.warn(this.scoped ? {} : { line }, "Parsed JSON is not an object");
+      this.warnStdoutLine("Parsed JSON is not an object", line);
       return;
     }
 
@@ -518,18 +534,31 @@ export class CodexAppServerClient {
     }
   }
 
+  private warnStdoutLine(message: string, line: string, error?: unknown): void {
+    if (this.scoped) {
+      this.logger.warn({}, message);
+      return;
+    }
+    const diagnostic = error instanceof Error ? stdSerializers.err(error) : error;
+    this.logger.warn(redactMentionGrantFields({ error: diagnostic, line }), message);
+  }
+
   private traceRawEvent(raw: JsonRpcRequest | JsonRpcNotification): void {
-    if (this.scoped) return;
-    const traceContext = this.getTraceContext();
+    if (this.scoped || !this.logger.isLevelEnabled("trace")) return;
+    const traceContext = redactMentionGrantFields(this.getTraceContext());
+    const rawEvent = redactMentionGrantFields({
+      ...raw,
+      params: redactCodexNotificationParams(raw.method, raw.params),
+    });
     this.logger.trace(
       {
         provider: "codex",
         agentId: traceContext.agentId,
-        sessionId: traceContext.sessionId ?? readProviderSessionId(raw.params),
-        turnId: traceContext.turnId ?? readProviderTurnId(raw.params),
-        method: raw.method,
-        params: raw.params,
-        rawEvent: raw,
+        sessionId: traceContext.sessionId ?? readProviderSessionId(rawEvent.params),
+        turnId: traceContext.turnId ?? readProviderTurnId(rawEvent.params),
+        method: rawEvent.method,
+        params: rawEvent.params,
+        rawEvent,
       },
       "provider.codex.raw_event",
     );

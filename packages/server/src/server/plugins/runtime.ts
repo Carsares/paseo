@@ -1,3 +1,8 @@
+import type { MentionOperatorContext } from "@getpaseo/plugin/server";
+import {
+  MentionOperatorResultSchema,
+  type MentionSearchInput,
+} from "@getpaseo/protocol/entity-mentions";
 import { validateWorktreePath } from "../../utils/worktree-path.js";
 import type { PluginHookPayload } from "@getpaseo/plugin/server";
 import type { PluginWireBeforeRequests, PluginBeforeResults } from "./lifecycle/index.js";
@@ -46,13 +51,18 @@ import type { PluginLogEntry } from "@getpaseo/protocol/messages";
 import { compileDirectoryPlugin } from "./compiler.js";
 import type { PluginRequirements } from "@getpaseo/protocol/messages";
 import type {
+  PluginMentionSourceMetadata,
   PluginProcessMessage,
   PluginProcessRequest,
   PluginProviderMetadata,
   PluginUsageSourceMetadata,
   PluginWorktreeManagerCapabilities,
 } from "./plugin-process-protocol.js";
-import { PluginProcessMessageSchema } from "./plugin-process-protocol.js";
+import {
+  PluginMentionResolvedTargetSchema,
+  PluginMentionSourceCandidateSchema,
+  PluginProcessMessageSchema,
+} from "./plugin-process-protocol.js";
 import {
   BufferedPluginSubscription,
   type PluginRuntimeSubscription,
@@ -141,6 +151,8 @@ interface LoadedPlugin {
   /** Lets a client that already holds this bundle skip downloading it again. */
   clientBundleHash: string;
   methods: ReadonlySet<string>;
+  mentionSource?: PluginMentionSourceMetadata;
+  mentionOperators: ReadonlySet<string>;
   subscriptionMethods: ReadonlySet<string>;
   subscriptions: Map<string, BufferedPluginSubscription>;
   hooks: string[];
@@ -663,6 +675,58 @@ export class PluginRuntime {
     this.logTails.delete(pluginId);
   }
 
+  listMentionSources() {
+    return [...this.plugins.values()].flatMap(({ id, mentionSource }) =>
+      mentionSource ? [{ pluginId: id, ...mentionSource }] : [],
+    );
+  }
+
+  async searchMentionSource(pluginId: string, input: Pick<MentionSearchInput, "query" | "live">) {
+    const plugin = this.plugins.get(pluginId);
+    if (!plugin?.mentionSource) return [];
+    const output = await this.request(plugin, {
+      type: "mention.search",
+      requestId: randomUUID(),
+      input,
+    });
+    return PluginMentionSourceCandidateSchema.array()
+      .parse(output)
+      .filter(({ operator }) => plugin.mentionOperators.has(operator));
+  }
+
+  async resolveMentionTarget(pluginId: string, contactId: string) {
+    const plugin = this.plugins.get(pluginId);
+    if (!plugin?.mentionSource) return null;
+    const output = await this.request(plugin, {
+      type: "mention.resolve",
+      requestId: randomUUID(),
+      contactId,
+    });
+    const resolved = PluginMentionResolvedTargetSchema.nullable().parse(output);
+    if (!resolved || !plugin.mentionOperators.has(resolved.candidate.operator)) return null;
+    return { ...resolved, channel: plugin.mentionSource.channel, instanceId: plugin.instanceId };
+  }
+
+  async executeMentionOperator(
+    pluginId: string,
+    instanceId: string,
+    input: unknown,
+    context: MentionOperatorContext,
+  ) {
+    const plugin = this.plugins.get(pluginId);
+    const { operator } = context.grant;
+    if (plugin?.instanceId !== instanceId || !plugin.mentionOperators.has(operator))
+      throw new Error("The contact provider has changed. Select the contact again.");
+    const output = await this.request(plugin, {
+      type: "mention.execute",
+      requestId: randomUUID(),
+      operator,
+      input,
+      context,
+    });
+    return MentionOperatorResultSchema.parse(output);
+  }
+
   async invoke(pluginId: string, method: string, input: unknown): Promise<unknown> {
     const loaded = this.plugins.get(pluginId);
     if (!loaded) throw new Error(`Plugin is not available: ${pluginId}`);
@@ -1094,6 +1158,7 @@ export class PluginRuntime {
         clientBundleHash: hashClientBundle(clientBundle),
         requirements: manifest.requirements,
         methods: new Set(),
+        mentionOperators: new Set(),
         subscriptionMethods: new Set(),
         subscriptions: new Map(),
         hooks: [],
@@ -1227,6 +1292,8 @@ export class PluginRuntime {
       clientBundleHash: hashClientBundle(clientBundle),
       requirements,
       methods: new Set(ready.methods),
+      mentionSource: ready.mentionSource,
+      mentionOperators: new Set(ready.mentionOperators ?? []),
       subscriptionMethods: new Set(ready.subscriptions ?? []),
       subscriptions: new Map(),
       hooks: ready.hooks ?? [],

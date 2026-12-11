@@ -1,3 +1,4 @@
+import { redactMentionGrantText } from "./mention-grant-store.js";
 import type { AgentTimelineItem } from "./agent-sdk-types.js";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { PluginIdSchema } from "@getpaseo/protocol/plugin-config";
@@ -135,9 +136,65 @@ function cut(value: unknown, depth: number, state: CutState): unknown {
   return value;
 }
 
+export function redactMentionGrantFields<T>(value: T): T {
+  return redactToolGrant(value, 0, false) as T;
+}
+
+export function redactProviderTraceFields<T>(value: T): T {
+  return redactToolGrant(value, 0, true) as T;
+}
+
+// A record-by-record text filter cannot recognize fragments of the same grant across
+// log records. Keep the routing data and omit streaming text at the trace boundary.
+function providerTraceContentKey(value: Record<string, unknown>): string | undefined {
+  switch (value.type) {
+    case "assistant_message":
+    case "reasoning":
+    case "text":
+    case "text_delta":
+      return "text";
+    case "content_block_delta":
+      return "delta";
+    case "thinking":
+    case "thinking_delta":
+      return "thinking";
+    case "input_json_delta":
+      return "partial_json";
+    case "message.part.delta":
+      return "properties";
+  }
+  if (
+    value.sessionUpdate === "agent_message_chunk" ||
+    value.sessionUpdate === "agent_thought_chunk" ||
+    value.sessionUpdate === "user_message_chunk"
+  )
+    return "content";
+}
+
+function redactToolGrant(value: unknown, depth: number, trace: boolean): unknown {
+  if (depth > MAX_DEPTH) return "…[truncated]";
+  if (typeof value === "string") return redactMentionGrantText(value);
+  if (Array.isArray(value)) {
+    const output = value.map((child) => redactToolGrant(child, depth + 1, trace));
+    return output.some((child, index) => child !== value[index]) ? output : value;
+  }
+  if (typeof value !== "object" || value === null) return value;
+  const contentKey = trace ? providerTraceContentKey(value as Record<string, unknown>) : undefined;
+  let changed = false;
+  const entries = Object.entries(value).map(([key, child]) => {
+    const name = redactMentionGrantText(key);
+    const projected = key === contentKey ? "[redacted]" : redactToolGrant(child, depth + 1, trace);
+    changed ||= name !== key || projected !== child;
+    return [name, projected];
+  });
+  return changed ? Object.fromEntries(entries) : value;
+}
+
 /** Returns the item itself when it fits its budget; otherwise a copy with its largest strings cut. */
 export function limitAgentTimelineItemContent(item: AgentTimelineItem): AgentTimelineItem {
   const budget = item.type === "tool_call" ? TOOL_CALL_BUDGET : ITEM_BUDGET;
+  if (item.type === "tool_call" || item.type === "assistant_message" || item.type === "reasoning")
+    item = redactMentionGrantFields(item);
   const size: ItemSize = { nodeCost: 0, stringLengths: [], tooDeep: false };
   measure(item, 0, size);
   let stringTotal = 0;

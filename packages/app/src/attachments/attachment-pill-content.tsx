@@ -7,12 +7,15 @@ import {
   GitPullRequest,
   MessageSquareCode,
   MousePointer2,
+  User,
+  Users,
 } from "lucide-react-native";
 import { withUnistyles } from "react-native-unistyles";
 import type { AgentAttachment } from "@getpaseo/protocol/messages";
 import type { WorkspaceComposerAttachment } from "@/attachments/types";
 import { getFileTypeLabel } from "@/attachments/file-types";
 import { isPullRequestContextAttachment } from "@/attachments/workspace-attachment-utils";
+import { formatMentionTargetSubtitle } from "@/composer/entity-mentions";
 import { getForgePresentation } from "@/git/forge";
 import { ICON_SIZE, type Theme } from "@/styles/theme";
 
@@ -87,6 +90,16 @@ export function getAgentAttachmentPillContent(
         subtitle: `Issue #${attachment.number}`,
       };
     case "text":
+      if (attachment.mention) {
+        return {
+          icon:
+            attachment.mention.targetType === "group"
+              ? attachmentMentionGroupIcon
+              : attachmentMentionPersonIcon,
+          title: `@${attachment.mention.displayName}`,
+          subtitle: formatMentionTargetSubtitle(attachment.mention),
+        };
+      }
       if (attachment.externalResource) {
         return {
           icon: attachmentGithubIssueIcon,
@@ -145,6 +158,8 @@ const ThemedAttachmentGitPullRequest = withUnistyles(GitPullRequest);
 const ThemedAttachmentCircleDot = withUnistyles(CircleDot);
 const ThemedAttachmentMessageSquareCode = withUnistyles(MessageSquareCode);
 const ThemedAttachmentMousePointer = withUnistyles(MousePointer2);
+const ThemedAttachmentUser = withUnistyles(User);
+const ThemedAttachmentUsers = withUnistyles(Users);
 
 const iconForegroundMutedMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 
@@ -162,4 +177,10 @@ const attachmentFileIcon = (
 );
 const attachmentBrowserIcon = (
   <ThemedAttachmentMousePointer size={ICON_SIZE.sm} uniProps={iconForegroundMutedMapping} />
+);
+const attachmentMentionPersonIcon = (
+  <ThemedAttachmentUser size={ICON_SIZE.sm} uniProps={iconForegroundMutedMapping} />
+);
+const attachmentMentionGroupIcon = (
+  <ThemedAttachmentUsers size={ICON_SIZE.sm} uniProps={iconForegroundMutedMapping} />
 );

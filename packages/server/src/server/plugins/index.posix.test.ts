@@ -34,16 +34,29 @@ import { runGitCommand } from "../../utils/run-git-command.js";
 const roots: string[] = [];
 type TestPluginRuntime = NonNullable<ConstructorParameters<typeof PluginService>[3]["runtime"]>;
 
-const emptyUsageRuntime = {
+const emptyPluginRuntime = {
   getUsageSourceRegistrations: () => [],
   fetchUsage: async () => undefined,
   discoverUsage: async () => [],
+  listMentionSources: () => [],
+  searchMentionSource: async () => [],
+  resolveMentionTarget: async () => null,
+  executeMentionOperator: async () => {
+    throw new Error("No mention operators in this test");
+  },
   startSubscription: () => {
     throw new Error("No subscriptions in this test");
   },
 } satisfies Pick<
   TestPluginRuntime,
-  "getUsageSourceRegistrations" | "fetchUsage" | "discoverUsage" | "startSubscription"
+  | "getUsageSourceRegistrations"
+  | "fetchUsage"
+  | "discoverUsage"
+  | "listMentionSources"
+  | "searchMentionSource"
+  | "resolveMentionTarget"
+  | "executeMentionOperator"
+  | "startSubscription"
 >;
 
 async function createPlugin(id: string, source: string): Promise<string> {
@@ -133,7 +146,7 @@ function createPausedRuntime() {
   });
   const running = new Set<string>();
   const runtime: TestPluginRuntime = {
-    ...emptyUsageRuntime,
+    ...emptyPluginRuntime,
     catalog: () => [...running].map((id) => ({ id, clientBundle: "bundle" })),
     invoke: async () => undefined,
     getLogs: () => [],
@@ -166,7 +179,7 @@ function createPluginSelectivePausedRuntime(pausedPluginId: string) {
   const starts: string[] = [];
   const running = new Set<string>();
   const runtime: TestPluginRuntime = {
-    ...emptyUsageRuntime,
+    ...emptyPluginRuntime,
     catalog: () => [...running].map((id) => ({ id, clientBundle: "bundle" })),
     invoke: async () => undefined,
     getLogs: () => [],
@@ -202,7 +215,7 @@ function createGatedRuntime(providers: Record<string, readonly PluginProviderMet
   const begun: string[] = [];
   const running = new Set<string>();
   const runtime: TestPluginRuntime = {
-    ...emptyUsageRuntime,
+    ...emptyPluginRuntime,
     catalog: () => [...running].map((id) => ({ id, clientBundle: "bundle" })),
     invoke: async () => undefined,
     getLogs: () => [],
@@ -624,7 +637,7 @@ describe("PluginService", () => {
     ];
     const cleared: string[] = [];
     const runtime: TestPluginRuntime = {
-      ...emptyUsageRuntime,
+      ...emptyPluginRuntime,
       catalog: () => [],
       invoke: async () => undefined,
       getLogs: () => entries,
@@ -1188,7 +1201,7 @@ export default function contribute(server: PluginServerContext) {
     const events: string[] = [];
     const running = new Set<string>();
     const runtime: TestPluginRuntime = {
-      ...emptyUsageRuntime,
+      ...emptyPluginRuntime,
       catalog: () => [...running].map((id) => ({ id, clientBundle: "bundle" })),
       invoke: async () => undefined,
       getLogs: () => [],
@@ -1272,7 +1285,7 @@ export default function contribute(server: PluginServerContext) {
     const starts: string[] = [];
     let failNextStart = true;
     const runtime: TestPluginRuntime = {
-      ...emptyUsageRuntime,
+      ...emptyPluginRuntime,
       catalog: () => [...running].map((id) => ({ id, clientBundle: "bundle" })),
       invoke: async () => undefined,
       getLogs: () => [],
@@ -1342,7 +1355,7 @@ export default function contribute(server: PluginServerContext) {
         const running = new Set<string>();
         let starts = 0;
         const runtime: TestPluginRuntime = {
-          ...emptyUsageRuntime,
+          ...emptyPluginRuntime,
           catalog: () => {
             const entries = [];
             for (const id of running) entries.push({ id, clientBundle: "bundle" });
@@ -1457,7 +1470,7 @@ export default function contribute(plugin: unknown) {
     });
     const running = new Set<string>();
     const runtime: TestPluginRuntime = {
-      ...emptyUsageRuntime,
+      ...emptyPluginRuntime,
       catalog: () => [...running].map((id) => ({ id, clientBundle: "bundle" })),
       invoke: async (pluginId) => {
         if (!running.has(pluginId)) throw new Error(`Plugin is not available: ${pluginId}`);

@@ -1,3 +1,4 @@
+import { redactProviderTraceFields } from "../agent-timeline-content.js";
 import { ProviderLineReader } from "./jsonl-frame-decoder.js";
 import {
   isScopedProviderProcess,
@@ -3636,12 +3637,12 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   async sessionUpdate(params: SessionNotification): Promise<void> {
     if (this.closed) return;
     this.logger.trace(
-      {
+      redactProviderTraceFields({
         agentId: this.agentId,
         provider: this.provider,
         sessionId: params.sessionId,
         rawEvent: params,
-      },
+      }),
       "provider.acp.raw_event",
     );
     if (!this.sessionId) {
@@ -3654,14 +3655,14 @@ export class ACPAgentSession implements AgentSession, ACPClient {
 
     const events = this.translateSessionUpdate(params.update);
     this.logger.trace(
-      {
+      redactProviderTraceFields({
         agentId: this.agentId,
         provider: this.provider,
         sessionId: this.sessionId,
         turnId: this.activeForegroundTurnId ?? undefined,
         rawEvent: params,
         events,
-      },
+      }),
       "provider.acp.parsed_event",
     );
     this.deliverTranslatedEvents(events);
@@ -4615,13 +4616,13 @@ export class ACPAgentSession implements AgentSession, ACPClient {
 
   private pushEvent(event: AgentStreamEvent): void {
     this.logger.trace(
-      {
+      redactProviderTraceFields({
         agentId: this.agentId,
         provider: this.provider,
         sessionId: this.sessionId,
         turnId: getAgentStreamEventTurnId(event) ?? this.activeForegroundTurnId ?? undefined,
         event,
-      },
+      }),
       "provider.acp.event_emit",
     );
     for (const subscriber of this.subscribers) {

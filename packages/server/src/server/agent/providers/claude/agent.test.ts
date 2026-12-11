@@ -653,15 +653,17 @@ describe("ClaudeAgentClient binary resolution", () => {
 
   test("uses the replace-command override binary when claude is not on PATH", async () => {
     const customClaudePath = "/path/to/custom-claude";
-    vi.spyOn(executableUtils, "findExecutable").mockImplementation(async (name: string) => {
-      if (name === "claude") {
+    vi.spyOn(executableUtils, "findExecutableWithoutProbing").mockImplementation(
+      async (name: string) => {
+        if (name === "claude") {
+          return null;
+        }
+        if (name === customClaudePath) {
+          return customClaudePath;
+        }
         return null;
-      }
-      if (name === customClaudePath) {
-        return customClaudePath;
-      }
-      return null;
-    });
+      },
+    );
 
     const queryReturn = vi.fn();
     queryReturn.mockResolvedValue(undefined);
@@ -3438,9 +3440,10 @@ describe("ClaudeAgentSession context window usage", () => {
   async function createSessionForTurns(
     turns: Array<Array<Record<string, unknown>>>,
     options?: QueryFactoryForTurnsOptions,
+    sessionLogger = logger,
   ): Promise<AgentSession> {
     const client = new ClaudeAgentClient({
-      logger,
+      logger: sessionLogger,
       queryFactory: createQueryFactoryForTurns(turns, options),
       resolveBinary: async () => "/test/claude/bin",
     });
@@ -3450,6 +3453,62 @@ describe("ClaudeAgentSession context window usage", () => {
       model: options?.model,
     });
   }
+
+  test("redacts mention grants in Claude SDK and emission traces", async () => {
+    const logs: string[] = [];
+    const traceLogger = pino({ level: "trace" }, { write: (line) => logs.push(line) });
+    const token = "pmt_" + "D".repeat(39);
+    const command = `echo Preview ${token}`;
+    const fragments = ["Reply " + token.slice(0, 16), token.slice(16)];
+    const session = await createSessionForTurns(
+      [
+        [
+          createInitMessage(),
+          {
+            type: "stream_event",
+            event: {
+              type: "content_block_start",
+              index: 0,
+              content_block: {
+                type: "tool_use",
+                id: "contact-preview",
+                name: "Bash",
+                input: { command },
+              },
+            },
+            session_id: "session-1",
+          },
+          ...fragments.map((text) => ({
+            type: "stream_event",
+            event: {
+              type: "content_block_delta",
+              index: 1,
+              delta: { type: "text_delta", text },
+            },
+            session_id: "session-1",
+          })),
+          createSuccessResult(),
+        ],
+      ],
+      undefined,
+      traceLogger,
+    );
+    try {
+      const events = await collectStreamEvents(session);
+      expect(JSON.stringify(events)).toContain(`Preview ${token}`);
+      for (const name of ["raw_event", "parsed_event", "event_emit"]) {
+        const traces = logs.filter((line) => JSON.parse(line).msg === `provider.claude.${name}`);
+        expect(traces.some((line) => line.includes("Preview [redacted]"))).toBe(true);
+      }
+      expect(logs.join("")).not.toContain(token);
+      for (const fragment of fragments) {
+        expect(logs.join("")).not.toContain(fragment);
+        expect(JSON.stringify(events)).toContain(fragment);
+      }
+    } finally {
+      await session.close();
+    }
+  });
 
   test("emits canonical task snapshots from Claude TaskCreate results", async () => {
     const session = await createSessionForTest();

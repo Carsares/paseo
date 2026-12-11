@@ -82,6 +82,7 @@ import { usePanelStore, type MobilePanelView } from "@/stores/panel-store";
 import { usePointerCapabilities } from "@/hooks/pointer-capabilities";
 import { useShallow } from "zustand/shallow";
 import {
+  ArrowLeftRight,
   ArrowUp,
   Square,
   Pencil,
@@ -92,6 +93,8 @@ import {
   Image as ImageIcon,
   ClipboardPaste,
   Paperclip,
+  User,
+  Users,
 } from "lucide-react-native";
 import * as Clipboard from "expo-clipboard";
 import { FOOTER_HEIGHT } from "@/constants/layout";
@@ -237,14 +240,29 @@ import {
 import { RenderProfile } from "@/utils/render-profiler";
 import { AfterPaintPublication } from "@/composer/after-paint-publication";
 import { isWeb, isNative } from "@/constants/platform";
+import type { MentionCandidate } from "@getpaseo/protocol/entity-mentions";
 import type { ForgeSearchItem } from "@getpaseo/protocol/messages";
 import type { AgentMetric } from "@getpaseo/protocol/agent-types";
 import type {
   AttachmentMetadata,
   ComposerAttachment,
+  MentionTargetComposerAttachment,
+  MentionTokenRange,
   UserComposerAttachment,
   WorkspaceComposerAttachment,
 } from "@/attachments/types";
+import {
+  appendMentionTargetAttachment,
+  cycleMentionTargetIdentity,
+  formatMentionIdentity,
+  formatMentionTargetSubtitle,
+  normalizeTextAndMentionAttachments,
+  reconcileBurstPartMentions,
+  reconcileBurstSegmentsMentions,
+  reconcileMentionAttachmentsWithText,
+  removeMentionTargetChip,
+  syncMentionAttachmentsWithTextEdit,
+} from "./entity-mentions";
 import type { SelectedFile } from "@/attachments/selected-file";
 import {
   buildComposerBurstPayload,
@@ -486,6 +504,7 @@ interface RenderAttachmentTrayArgs {
   isComposerLocked: boolean;
   handleOpenAttachment: (attachment: ComposerAttachment) => void;
   handleRemoveAttachment: (index: number) => void;
+  handleToggleMentionIdentity: (attachmentId: string) => void;
   labels: {
     openImage: string;
     removeImage: string;
@@ -504,6 +523,7 @@ function renderAttachmentTray(args: RenderAttachmentTrayArgs): ReactElement | nu
     isComposerLocked,
     handleOpenAttachment,
     handleRemoveAttachment,
+    handleToggleMentionIdentity,
     labels,
   } = args;
   const quoteEntries: ComposerQuoteCardEntry[] = [];
@@ -548,6 +568,7 @@ function renderAttachmentTray(args: RenderAttachmentTrayArgs): ReactElement | nu
               disabled: isComposerLocked,
               onOpen: handleOpenAttachment,
               onRemove: handleRemoveAttachment,
+              onToggleMentionIdentity: handleToggleMentionIdentity,
               labels,
             }),
           )}
@@ -603,11 +624,12 @@ interface RenderComposerAttachmentPillArgs {
   disabled: boolean;
   onOpen: (attachment: ComposerAttachment) => void;
   onRemove: (index: number) => void;
+  onToggleMentionIdentity: (attachmentId: string) => void;
   labels: RenderAttachmentTrayArgs["labels"];
 }
 
 function renderComposerAttachmentPill(args: RenderComposerAttachmentPillArgs): ReactElement {
-  const { attachment, index, disabled, onOpen, onRemove, labels } = args;
+  const { attachment, index, disabled, onOpen, onRemove, onToggleMentionIdentity, labels } = args;
   if (attachment.kind === "image") {
     return (
       <ImageAttachmentPill
@@ -644,6 +666,18 @@ function renderComposerAttachmentPill(args: RenderComposerAttachmentPillArgs): R
         onRemove={onRemove}
         removeLabel={labels.removeFile}
         icon={filePillIcon}
+      />
+    );
+  }
+  if (attachment.kind === "mention_target") {
+    return (
+      <MentionTargetAttachmentPill
+        key={attachment.id}
+        attachment={attachment}
+        index={index}
+        disabled={disabled}
+        onRemove={onRemove}
+        onToggleIdentity={onToggleMentionIdentity}
       />
     );
   }
@@ -1140,6 +1174,56 @@ function FileAttachmentPill({
         icon={filePillIcon}
         title={fileName}
         subtitle={getFileTypeLabel(fileName) ?? t("message.attachments.file")}
+      />
+    </AttachmentPill>
+  );
+}
+
+interface MentionTargetAttachmentPillProps {
+  attachment: MentionTargetComposerAttachment;
+  index: number;
+  disabled: boolean;
+  onRemove: (index: number) => void;
+  onToggleIdentity: (attachmentId: string) => void;
+}
+
+function MentionTargetAttachmentPill({
+  attachment,
+  index,
+  disabled,
+  onRemove,
+  onToggleIdentity,
+}: MentionTargetAttachmentPillProps) {
+  const canSwitchIdentity = attachment.identities.length > 1;
+  const handleOpen = useCallback(() => {
+    if (canSwitchIdentity) {
+      onToggleIdentity(attachment.id);
+    }
+  }, [attachment.id, canSwitchIdentity, onToggleIdentity]);
+  const handleRemove = useCallback(() => {
+    onRemove(index);
+  }, [index, onRemove]);
+  const { mention } = attachment;
+  const identityLabel = formatMentionIdentity(mention.identity);
+  const openAccessibilityLabel = canSwitchIdentity
+    ? `Switch identity for @${mention.displayName}${identityLabel ? ` (${identityLabel})` : ""}`
+    : `@${mention.displayName}`;
+
+  return (
+    <AttachmentPill
+      testID="composer-mention-target-attachment-pill"
+      removeTestID={`composer-mention-target-remove-${attachment.id}`}
+      onOpen={handleOpen}
+      onRemove={handleRemove}
+      openAccessibilityLabel={openAccessibilityLabel}
+      removeAccessibilityLabel={`Remove @${mention.displayName}`}
+      disabled={disabled}
+    >
+      <AttachmentLabel
+        icon={mention.targetType === "group" ? mentionGroupPillIcon : mentionPersonPillIcon}
+        title={`@${mention.displayName}`}
+        subtitle={formatMentionTargetSubtitle(mention)}
+        trailing={canSwitchIdentity ? mentionIdentitySwitchIcon : undefined}
       />
     </AttachmentPill>
   );
@@ -2210,10 +2294,41 @@ function ComposerContentImpl({
   );
   const routePreviewRef = useRef<ReturnType<typeof useMainControlRoutePreview> | null>(null);
   const replacingSubmittedText = useRef(false);
+  const lastMentionSyncTextRef = useRef(textSource.getSnapshot());
+  const lastSelectionRef = useRef<{ start: number; end: number } | null>(null);
   const setUserInput = useCallback<ComposerContentProps["onChangeText"]>(
     (text) => {
       if (!isHandoffLocked() && !useBurstSubmissionLocks.getState().has(burstLockScope)) {
-        if (!replacingSubmittedText.current) clearChangedInlinedReportBinding(draftOwner, text);
+        const prevText = lastMentionSyncTextRef.current;
+        const prevSelection = lastSelectionRef.current ?? undefined;
+        lastMentionSyncTextRef.current = text;
+        const liveSnapshot = messageInputRef.current?.getInputSnapshot();
+        if (liveSnapshot && liveSnapshot.text === text) {
+          lastSelectionRef.current = liveSnapshot.selection;
+        } else {
+          lastSelectionRef.current = null;
+        }
+        if (!replacingSubmittedText.current) {
+          clearChangedInlinedReportBinding(draftOwner, text);
+          if (attachments.some((attachment) => attachment.kind === "mention_target")) {
+            const cursorIndex =
+              isWeb &&
+              liveSnapshot &&
+              liveSnapshot.text === text &&
+              liveSnapshot.selection.start === liveSnapshot.selection.end
+                ? liveSnapshot.selection.start
+                : undefined;
+            onChangeAttachments((prev) =>
+              syncMentionAttachmentsWithTextEdit({
+                prevText,
+                nextText: text,
+                attachments: prev,
+                cursorIndex,
+                prevSelection,
+              }),
+            );
+          }
+        }
         if (burstEnabled && !text.trim() && attachments.length === 0) {
           forgetBurstTail(burstDraftKey);
         }
@@ -2222,12 +2337,13 @@ function ComposerContentImpl({
       }
     },
     [
-      attachments.length,
+      attachments,
       burstDraftKey,
       burstEnabled,
       burstLockScope,
       draftOwner,
       isHandoffLocked,
+      onChangeAttachments,
       onChangeText,
     ],
   );
@@ -2866,10 +2982,17 @@ function ComposerContentImpl({
 
   const queueMessage = useCallback(
     (queuedMessage: string, queuedAttachments: ComposerAttachment[]) => {
-      if (getSubmitBlockReason?.(queuedMessage) || topicQueue?.canWrite?.() === false) return false;
+      const normalized = normalizeTextAndMentionAttachments({
+        text: queuedMessage,
+        attachments: queuedAttachments,
+      });
+      const normalizedMessage = normalized.text;
+      const normalizedAttachments = normalized.attachments;
+      if (getSubmitBlockReason?.(normalizedMessage) || topicQueue?.canWrite?.() === false)
+        return false;
       if (topicQueue?.target.decisionContext) {
         try {
-          assertTopicDecisionAttachments(queuedAttachments);
+          assertTopicDecisionAttachments(normalizedAttachments);
         } catch (error) {
           setSendError(error instanceof Error ? error.message : String(error));
           return false;
@@ -2881,15 +3004,15 @@ function ComposerContentImpl({
               workspaceId,
               target: topicQueue.target,
               clientMessageId: rememberTopicSubmission(topicQueue.draftKey, topicQueue.target, {
-                text: queuedMessage,
-                attachments: queuedAttachments,
+                text: normalizedMessage,
+                attachments: normalizedAttachments,
                 cwd,
               }),
             }
           : undefined;
       const reportReply = resolveDraftReportReply(draftOwner, {
-        text: queuedMessage,
-        attachments: queuedAttachments,
+        text: normalizedMessage,
+        attachments: normalizedAttachments,
       });
       const reportResolutionScope = resolveEffectiveSubmittedReportScope({
         serverId,
@@ -2899,8 +3022,8 @@ function ComposerContentImpl({
       });
       const result = queueComposerMessage({
         agentId,
-        text: queuedMessage,
-        attachments: queuedAttachments,
+        text: normalizedMessage,
+        attachments: normalizedAttachments,
         topicReply,
         boundReportId: reportReply.boundReportId,
         reportResolutionScope,
@@ -2911,7 +3034,7 @@ function ComposerContentImpl({
       replaceUserInput("");
       setSelectedAttachments([]);
       resetSuppression();
-      clearSentAttachments(queuedAttachments);
+      clearSentAttachments(normalizedAttachments);
       if (topicReply) topicQueue?.onQueued(topicReply.clientMessageId);
       return true;
     },
@@ -2941,11 +3064,17 @@ function ComposerContentImpl({
       if (!finish) return;
       const unlockTopicDraft = topicQueue && beginTopicComposerDraftSubmit(topicQueue.draftKey);
       try {
-        const reportReply = resolveDraftReportReply(draftOwner, {
+        const normalizedOutgoing = normalizeTextAndMentionAttachments({
           text: outgoingMessage,
           attachments: outgoingAttachments,
         });
-        const hostQueues = isHostQueueSubmission(outgoingMessage, outgoingAttachments);
+        const normalizedMessage = normalizedOutgoing.text;
+        const reconciledOutgoingAttachments = normalizedOutgoing.attachments;
+        const reportReply = resolveDraftReportReply(draftOwner, {
+          text: normalizedMessage,
+          attachments: reconciledOutgoingAttachments,
+        });
+        const hostQueues = isHostQueueSubmission(normalizedMessage, reconciledOutgoingAttachments);
         const effectiveSubmitBehavior = hostQueues ? "preserve-and-lock" : submitBehavior;
         const replaceSubmittedUserInput = (text: string) => {
           // The send path temporarily clears the editor and restores it on failure.
@@ -2957,8 +3086,8 @@ function ComposerContentImpl({
           }
         };
         const result = await submitAgentInput({
-          message: outgoingMessage,
-          attachments: outgoingAttachments,
+          message: normalizedMessage,
+          attachments: reconciledOutgoingAttachments,
           hasExternalContent,
           allowEmptySubmit,
           forceSend: forceSend || hostQueues,
@@ -3223,7 +3352,10 @@ function ComposerContentImpl({
         getSubmitBlockReason?.(text)
       )
         return;
-      const outgoingAttachments = buildOutgoingAttachments(attachments);
+      const outgoingAttachments = reconcileMentionAttachmentsWithText(
+        text,
+        buildOutgoingAttachments(attachments),
+      );
       if (handleSubmittedCommand(text, outgoingAttachments)) return;
       if (rejectQuotedSlashCommand(text, outgoingAttachments)) return;
       const input = { text, attachments: outgoingAttachments };
@@ -3342,8 +3474,12 @@ function ComposerContentImpl({
   const handleSubmitBurst = useCallback(
     (tail: BurstInput<ComposerAttachment>) => {
       if (isBurstBlocked()) return;
+      const reconciledSegments = reconcileBurstSegmentsMentions(burstSegments);
+      const reconciledTail = reconcileBurstPartMentions(tail);
       const parts =
-        tail.text.trim() || tail.attachments.length ? [...burstSegments, tail] : burstSegments;
+        reconciledTail.text.trim() || reconciledTail.attachments.length
+          ? [...reconciledSegments, reconciledTail]
+          : reconciledSegments;
       const delivery = resolveBurstGroupDelivery({
         parts,
         destination: burstGroupId ? burstDestination : undefined,
@@ -3354,16 +3490,16 @@ function ComposerContentImpl({
         rejectBurstTarget();
         return;
       }
-      const payload = buildComposerBurstPayload(burstSegments, tail, {
+      const payload = buildComposerBurstPayload(reconciledSegments, reconciledTail, {
         format: resolveComposerAttachmentSubmitFormat({
           supportsForgeAttachments: supportsForgeSearch,
         }),
         profile: delivery?.attachmentProfile,
         quoteFormat: delivery ? "blockquote" : undefined,
       });
-      const reportReply = resolveDraftReportReply(draftOwner, tail, parts, payload);
+      const reportReply = resolveDraftReportReply(draftOwner, reconciledTail, parts, payload);
       return runBurstSubmission({
-        tail,
+        tail: reconciledTail,
         segments: burstSegments,
         group: burstGroupId,
         target: delivery?.scope,
@@ -3408,14 +3544,25 @@ function ComposerContentImpl({
     (id: string, text: string) => {
       if (isBurstBlocked()) return;
       const segment = burstSegments.find((part) => part.id === id);
+      const nextAttachments = segment
+        ? syncMentionAttachmentsWithTextEdit({
+            prevText: segment.text,
+            nextText: text,
+            attachments: segment.attachments,
+          })
+        : undefined;
       if (segment && resolveBurstTopicDelivery && !getSubmitBlockReason?.(text)) {
-        const next = resolveBurstTopicDelivery({ ...segment, text });
+        const next = resolveBurstTopicDelivery({
+          ...segment,
+          text,
+          attachments: nextAttachments ?? segment.attachments,
+        });
         if (next === null || (next?.scope ?? null) !== burstDestination) {
           rejectBurstTarget();
           return;
         }
       }
-      editBurst(id, text);
+      editBurst(id, text, nextAttachments);
     },
     [
       burstDestination,
@@ -3467,16 +3614,20 @@ function ComposerContentImpl({
       queueRequested = false,
     ) => {
       const canWrite = () => delivery.canWrite() && guard();
+      const reconciledSegments = reconcileBurstSegmentsMentions(routeSegments);
+      const reconciledTail = reconcileBurstPartMentions(tail);
       const routeParts =
-        tail.text.trim() || tail.attachments.length ? [...routeSegments, tail] : routeSegments;
-      const payload = buildComposerBurstPayload(routeSegments, tail, {
+        reconciledTail.text.trim() || reconciledTail.attachments.length
+          ? [...reconciledSegments, reconciledTail]
+          : reconciledSegments;
+      const payload = buildComposerBurstPayload(reconciledSegments, reconciledTail, {
         format: resolveComposerAttachmentSubmitFormat({
           supportsForgeAttachments: supportsForgeSearch,
         }),
         profile: delivery.attachmentProfile,
         quoteFormat: delivery.target.kind === "topic" ? "blockquote" : undefined,
       });
-      const reportReply = resolveDraftReportReply(draftOwner, tail, routeParts, payload);
+      const reportReply = resolveDraftReportReply(draftOwner, reconciledTail, routeParts, payload);
       const routeQueuedReportScope = resolveEffectiveSubmittedReportScope({
         serverId,
         workspaceId,
@@ -3484,7 +3635,7 @@ function ComposerContentImpl({
         explicitScope: reportReply.reportResolutionScope,
       });
       void runBurstSubmission({
-        tail,
+        tail: reconciledTail,
         segments: routeSegments,
         group: usesBurstSend ? burstGroupId : null,
         target: delivery.key,
@@ -3567,7 +3718,9 @@ function ComposerContentImpl({
   const tryExplicitRoute = useCallback(
     (tail: BurstInput<ComposerAttachment>, queueRequested = false) => {
       if (!mainControlRoute || explicitRouteTarget || !isActiveComposerRef.current) return false;
-      const parts = [...routeSegments, tail];
+      const reconciledSegments = reconcileBurstSegmentsMentions(routeSegments);
+      const reconciledTail = reconcileBurstPartMentions(tail);
+      const parts = [...reconciledSegments, reconciledTail];
       const route = mainControlRoute.classify(
         parts.map(toRouteDraftPart),
         parts.some((part) => part.attachments.length > 0),
@@ -3578,7 +3731,7 @@ function ComposerContentImpl({
         rejectBurstTarget();
         return true;
       }
-      sendRoutedDraft(delivery, tail, prefsAreCurrent, queueRequested);
+      sendRoutedDraft(delivery, reconciledTail, prefsAreCurrent, queueRequested);
       return true;
     },
     [
@@ -3596,14 +3749,20 @@ function ComposerContentImpl({
       if (explicitRouteTarget || isBurstBlocked() || !canRequestRoute()) return;
       const delivery = mainControlRoute?.resolveTarget(target);
       if (!delivery) return;
-      const text = textSource.getSnapshot();
-      if (isForgePendingForText(text)) return;
-      const outgoingAttachments = buildOutgoingAttachments(attachments);
+      const rawText = messageInputRef.current?.getInputSnapshot().text ?? textSource.getSnapshot();
+      if (isForgePendingForText(rawText)) return;
+      const reconciledSegments = reconcileBurstSegmentsMentions(routeSegments);
+      const normalizedTail = normalizeTextAndMentionAttachments({
+        text: rawText,
+        attachments: buildOutgoingAttachments(attachments),
+      });
+      const text = normalizedTail.text;
+      const outgoingAttachments = normalizedTail.attachments;
       if (getSendBlockReason(text, outgoingAttachments.length > 0)) return;
       if (
         resolveQuotedTopicRoutingTarget({
           attachments: [
-            ...routeSegments.flatMap((part) => part.attachments),
+            ...reconciledSegments.flatMap((part) => part.attachments),
             ...outgoingAttachments,
           ],
         })
@@ -3638,20 +3797,26 @@ function ComposerContentImpl({
       ) {
         return;
       }
-      const outgoingAttachments = buildOutgoingAttachments(attachments);
-      if (getSendBlockReason(payload.text, outgoingAttachments.length > 0)) return;
-      if (handleSubmittedCommand(payload.text, outgoingAttachments)) return;
-      if (rejectQuotedSlashCommand(payload.text, outgoingAttachments)) return;
-      if (tryExplicitRoute({ text: payload.text, attachments: outgoingAttachments })) return;
+      const normalized = normalizeTextAndMentionAttachments({
+        text: payload.text,
+        attachments: buildOutgoingAttachments(
+          composerWorkspaceAttachment.userAttachmentsOnly(payload.attachments),
+        ),
+      });
+      const normalizedText = normalized.text;
+      const outgoingAttachments = normalized.attachments;
+      if (getSendBlockReason(normalizedText, outgoingAttachments.length > 0)) return;
+      if (handleSubmittedCommand(normalizedText, outgoingAttachments)) return;
+      if (rejectQuotedSlashCommand(normalizedText, outgoingAttachments)) return;
+      if (tryExplicitRoute({ text: normalizedText, attachments: outgoingAttachments })) return;
       if (usesBurstSend) {
-        void handleSubmitBurst({ text: payload.text, attachments: outgoingAttachments });
+        void handleSubmitBurst({ text: normalizedText, attachments: outgoingAttachments });
         return;
       }
       if (blurOnSubmit) messageInputRef.current?.blur();
-      void sendMessageWithContent(payload.text, outgoingAttachments, payload.forceSend);
+      void sendMessageWithContent(normalizedText, outgoingAttachments, payload.forceSend);
     },
     [
-      attachments,
       blurOnSubmit,
       buildOutgoingAttachments,
       getSendBlockReason,
@@ -4031,9 +4196,64 @@ function ComposerContentImpl({
     [addImages, beginAttachmentWork, burstAvailable, client, isConnected, t, uploadSelectedFiles],
   );
 
+  const handleToggleMentionIdentity = useCallback(
+    (attachmentId: string) => {
+      setSelectedAttachments((prev) => cycleMentionTargetIdentity(prev, attachmentId));
+    },
+    [setSelectedAttachments],
+  );
+
+  const handleSelectEntityMention = useCallback(
+    ({ candidate, range }: { candidate: MentionCandidate; range: MentionTokenRange }) => {
+      setSelectedAttachments((prev) => appendMentionTargetAttachment(prev, candidate, range));
+    },
+    [setSelectedAttachments],
+  );
+
+  const lastReconciledSignatureRef = useRef<string | null>(null);
+  useEffect(() => {
+    const signature = `${draftOwner}:${textReplacement.key}`;
+    if (lastReconciledSignatureRef.current === signature) {
+      return;
+    }
+    lastReconciledSignatureRef.current = signature;
+    const currentText = textReplacement.text;
+    lastMentionSyncTextRef.current = currentText;
+    lastSelectionRef.current = null;
+    setSelectedAttachments((prev) => {
+      if (!prev.some((attachment) => attachment.kind === "mention_target")) {
+        return prev;
+      }
+      return reconcileMentionAttachmentsWithText(currentText, prev);
+    });
+  }, [draftOwner, setSelectedAttachments, textReplacement.key, textReplacement.text]);
+
   const handleRemoveAttachment = useCallback(
     (index: number) => {
       const attachment = selectedAttachments[index];
+      if (attachment?.kind === "mention_target") {
+        const currentText =
+          messageInputRef.current?.getInputSnapshot().text ?? textSource.getSnapshot();
+        const removed = removeMentionTargetChip({
+          text: currentText,
+          attachments: selectedAttachments,
+          chipId: attachment.id,
+        });
+        setSelectedAttachments(
+          (prev) =>
+            removeMentionTargetChip({
+              text: currentText,
+              attachments: prev,
+              chipId: attachment.id,
+            }).attachments,
+        );
+        if (removed.text !== currentText) {
+          lastMentionSyncTextRef.current = removed.text;
+          lastSelectionRef.current = null;
+          replaceUserInput(removed.text);
+        }
+        return;
+      }
       if (composerWorkspaceAttachment.is(attachment) && !isLiveWorkspaceAttachment(attachment)) {
         removeRecalledWorkspaceAttachments(draftOwner, [attachment]);
         return;
@@ -4050,11 +4270,22 @@ function ComposerContentImpl({
         removeComposerAttachmentAtIndex({ attachments: prev, index, deleteAttachments }),
       );
     },
-    [draftOwner, removeAttachment, selectedAttachments, setSelectedAttachments],
+    [
+      draftOwner,
+      removeAttachment,
+      replaceUserInput,
+      selectedAttachments,
+      setSelectedAttachments,
+      textSource,
+    ],
   );
 
   const handleOpenAttachment = useCallback(
     (attachment: ComposerAttachment) => {
+      if (attachment.kind === "mention_target") {
+        handleToggleMentionIdentity(attachment.id);
+        return;
+      }
       openComposerAttachment({
         attachment,
         setLightboxMetadata,
@@ -4064,7 +4295,7 @@ function ComposerContentImpl({
         },
       });
     },
-    [openAttachment],
+    [handleToggleMentionIdentity, openAttachment],
   );
 
   const cancelConnectionToken = resolveCancellationConnectionToken(client, hostConnectionEpoch);
@@ -4234,7 +4465,13 @@ function ComposerContentImpl({
           const finish = beginComposerWork(serverId, agentId, "submit");
           if (!finish) return false;
           try {
-            const user = composerWorkspaceAttachment.userAttachmentsOnly(item.attachments);
+            const normalizedItem = normalizeTextAndMentionAttachments({
+              text: item.text,
+              attachments: item.attachments,
+            });
+            const user = composerWorkspaceAttachment.userAttachmentsOnly(
+              normalizedItem.attachments,
+            );
             setSelectedAttachments((current) => [...current, ...user]);
             retainRecalledWorkspaceAttachments(draftOwner, workspace);
             if (hasReportOwnership) {
@@ -4248,8 +4485,12 @@ function ComposerContentImpl({
               });
             }
             // Web normally publishes editor text after paint. Save it before removing the item.
-            useDraftStore.getState().editDraftText({ draftKey: burstDraftKey, text: item.text });
-            input.replaceText(item.text);
+            lastMentionSyncTextRef.current = normalizedItem.text;
+            lastSelectionRef.current = null;
+            useDraftStore
+              .getState()
+              .editDraftText({ draftKey: burstDraftKey, text: normalizedItem.text });
+            input.replaceText(normalizedItem.text);
             return true;
           } finally {
             finish();
@@ -4406,16 +4647,22 @@ function ComposerContentImpl({
       routePreviewRef.current?.dismiss();
       if (isHandoffLocked() || hasPendingAttachmentWork()) return false;
       if (mainControlRoute && isBurstBlocked()) return false;
-      const outgoingAttachments = buildOutgoingAttachments(attachments);
-      if (handleSubmittedCommand(payload.text, outgoingAttachments)) return true;
-      if (rejectQuotedSlashCommand(payload.text, outgoingAttachments)) return false;
-      if (tryExplicitRoute({ text: payload.text, attachments: outgoingAttachments }, true)) {
+      const normalized = normalizeTextAndMentionAttachments({
+        text: payload.text,
+        attachments: buildOutgoingAttachments(
+          composerWorkspaceAttachment.userAttachmentsOnly(payload.attachments),
+        ),
+      });
+      const normalizedText = normalized.text;
+      const outgoingAttachments = normalized.attachments;
+      if (handleSubmittedCommand(normalizedText, outgoingAttachments)) return true;
+      if (rejectQuotedSlashCommand(normalizedText, outgoingAttachments)) return false;
+      if (tryExplicitRoute({ text: normalizedText, attachments: outgoingAttachments }, true)) {
         return false;
       }
-      return queueMessage(payload.text, outgoingAttachments);
+      return queueMessage(normalizedText, outgoingAttachments);
     },
     [
-      attachments,
       buildOutgoingAttachments,
       handleSubmittedCommand,
       hasPendingAttachmentWork,
@@ -4711,6 +4958,7 @@ function ComposerContentImpl({
 
   const handleSelectionChange = useCallback(
     (selection: { start: number; end: number }) => {
+      lastSelectionRef.current = selection;
       if (isWeb) {
         cursorPublication.stage(selection.start);
       } else {
@@ -4801,6 +5049,7 @@ function ComposerContentImpl({
         isComposerLocked,
         handleOpenAttachment,
         handleRemoveAttachment,
+        handleToggleMentionIdentity,
         labels: {
           openImage: t("composer.attachments.openImage"),
           removeImage: t("composer.attachments.removeImage"),
@@ -4814,6 +5063,7 @@ function ComposerContentImpl({
     [
       handleOpenAttachment,
       handleRemoveAttachment,
+      handleToggleMentionIdentity,
       isComposerLocked,
       isFullscreen,
       replyContext,
@@ -4844,6 +5094,7 @@ function ComposerContentImpl({
       draft: commandDraft,
       canExecuteClientSlashCommand: buildOutgoingAttachments(attachments).length === 0,
       allowSideChat,
+      onSelectEntityMention: handleSelectEntityMention,
       onClientSlashCommand: runClientSlashCommand,
       pluginClientSlashCommands,
     }),
@@ -4855,6 +5106,7 @@ function ComposerContentImpl({
       commandDraft,
       buildOutgoingAttachments,
       attachments,
+      handleSelectEntityMention,
       runClientSlashCommand,
       pluginClientSlashCommands,
     ],
@@ -5293,6 +5545,9 @@ const ThemedPaperclip = withUnistyles(Paperclip);
 const ThemedImageIcon = withUnistyles(ImageIcon);
 const ThemedClipboardPaste = withUnistyles(ClipboardPaste);
 const ThemedFileText = withUnistyles(FileText);
+const ThemedUser = withUnistyles(User);
+const ThemedUsers = withUnistyles(Users);
+const ThemedArrowLeftRight = withUnistyles(ArrowLeftRight);
 const iconForegroundMapping = (theme: Theme) => ({ color: theme.colors.foreground });
 const iconForegroundMutedMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 const iconAccentForegroundMapping = (theme: Theme) => ({ color: theme.colors.accentForeground });
@@ -5310,6 +5565,15 @@ const githubIssuePillIcon = (
   <ThemedCircleDot size={ICON_SIZE.sm} uniProps={iconForegroundMutedMapping} />
 );
 const filePillIcon = <ThemedFileText size={ICON_SIZE.sm} uniProps={iconForegroundMutedMapping} />;
+const mentionPersonPillIcon = (
+  <ThemedUser size={ICON_SIZE.sm} uniProps={iconForegroundMutedMapping} />
+);
+const mentionGroupPillIcon = (
+  <ThemedUsers size={ICON_SIZE.sm} uniProps={iconForegroundMutedMapping} />
+);
+const mentionIdentitySwitchIcon = (
+  <ThemedArrowLeftRight size={12} uniProps={iconForegroundMutedMapping} />
+);
 
 const pendingFilePillIcon = (
   <ThemedAttachmentSpinner size={18} uniProps={iconForegroundMutedMapping} />

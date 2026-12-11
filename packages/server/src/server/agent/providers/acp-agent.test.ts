@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import pino from "pino";
 import { setTimeout as realDelay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -485,6 +486,34 @@ function prepareConfiguredOverrideSession(
 
   return { internals, setSessionMode, unstableSetSessionModel, setSessionConfigOption };
 }
+
+test("redacts mention grants in ACP session update and emission traces", async () => {
+  const logs: string[] = [];
+  const logger = pino({ level: "trace" }, { write: (line) => logs.push(line) });
+  const session = createSessionWithConfig({}, logger);
+  prepareConfiguredOverrideSession(session);
+  const events: AgentStreamEvent[] = [];
+  session.subscribe((event) => events.push(event));
+  const token = "pmt_" + "C".repeat(39);
+  const chunks = ["Preview " + token.slice(0, 15), token.slice(15)];
+  for (const text of chunks) {
+    await session.sessionUpdate({
+      sessionId: "session-1",
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text },
+      },
+    });
+  }
+  for (const name of ["raw_event", "parsed_event", "event_emit"]) {
+    const trace = logs.find((line) => JSON.parse(line).msg === `provider.acp.${name}`);
+    expect(trace).toContain("[redacted]");
+  }
+  for (const chunk of chunks) {
+    expect(logs.join("")).not.toContain(chunk);
+    expect(JSON.stringify(events)).toContain(chunk);
+  }
+});
 
 test("ACP setModel only uses config-option fallback when the matching select choice contains the model", async () => {
   const logger = createTestLogger();

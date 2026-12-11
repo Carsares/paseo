@@ -1,4 +1,5 @@
-import { describe, expect, test, vi } from "vitest";
+import pino from "pino";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { spawn as spawnTestProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { type Dirent, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -242,6 +243,194 @@ function deferred<T>() {
   });
   return { promise, resolve };
 }
+
+test("redacts malformed and legacy Codex notification logs before handling the original output", async () => {
+  const appServer = createFakeCodexAppServer();
+  const logs: string[] = [];
+  const logger = pino({ level: "trace" }, { write: (line) => logs.push(line) });
+  const session = new CodexAppServerAgentSession(
+    createConfig({ cwd: "/workspace/project" }),
+    null,
+    logger,
+    async () => appServer.child,
+  );
+  onTestFinished(() => session.close());
+  const events: AgentStreamEvent[] = [];
+  session.subscribe((event) => events.push(event));
+  await session.startTurn("first");
+  await appServer.waitForTurnStart();
+  appServer.startsTurn({ threadId: "thread-1", turnId: "native-A" });
+
+  const token = "pmt_" + "L".repeat(39);
+  const encoded = Buffer.from(`preview ${token}`).toString("base64");
+  const outputMethod = "codex/event/exec_command_output_delta";
+  const legacyParams = {
+    conversationId: "thread-1",
+    msg: { type: "exec_command_output_delta", call_id: "legacy", stream: "stdout", chunk: encoded },
+  };
+  for (const [method, params] of [
+    ["item/completed", { item: null, command: `Run ${token}` }],
+    ["future/notification", { command: `Run ${token}` }],
+    [outputMethod, { ...legacyParams, msg: { ...legacyParams.msg, type: "unexpected" } }],
+    [outputMethod, legacyParams],
+  ] as const) {
+    appServer.child.stdout.write(`${JSON.stringify({ method, params })}\n`);
+  }
+  const rawFragments = [token.slice(0, 14), token.slice(14)];
+  const deltaMethods = [
+    "item/agentMessage/delta",
+    "item/commandExecution/outputDelta",
+    "item/reasoning/textDelta",
+  ];
+  for (const method of deltaMethods) {
+    for (const delta of rawFragments) {
+      appServer.child.stdout.write(
+        `${JSON.stringify({
+          method,
+          params: { threadId: "thread-1", itemId: "sample-1", delta },
+        })}\n`,
+      );
+    }
+  }
+  appServer.completesSilentLegacyCommand({
+    threadId: "thread-1",
+    callId: "legacy",
+    command: "echo preview",
+    cwd: "/workspace/project",
+  });
+
+  await vi.waitFor(() => expect(JSON.stringify(events)).toContain(`preview ${token}`));
+  const traces = logs.map((line) => JSON.parse(line));
+  for (const [msg, method, params] of [
+    [
+      "Invalid Codex app-server notification payload",
+      "item/completed",
+      { item: null, command: "Run [redacted]" },
+    ],
+    ["provider.codex.event_unhandled", "future/notification", { command: "Run [redacted]" }],
+    [
+      "Invalid Codex app-server notification payload",
+      outputMethod,
+      { msg: expect.objectContaining({ type: "unexpected", chunk: "[redacted]" }) },
+    ],
+    [
+      "provider.codex.raw_event",
+      outputMethod,
+      {
+        msg: expect.objectContaining({ call_id: "legacy", stream: "stdout", chunk: "[redacted]" }),
+      },
+    ],
+    [
+      "provider.codex.parsed_event",
+      outputMethod,
+      {
+        msg: expect.objectContaining({ call_id: "legacy", stream: "stdout", chunk: "[redacted]" }),
+      },
+    ],
+  ]) {
+    expect(traces).toContainEqual(
+      expect.objectContaining({
+        msg,
+        method,
+        params: expect.objectContaining(params),
+      }),
+    );
+  }
+  expect(logs.join("")).not.toContain(token);
+  expect(logs.join("")).not.toContain(encoded);
+  for (const method of deltaMethods) {
+    for (const msg of ["provider.codex.raw_event", "provider.codex.parsed_event"]) {
+      expect(traces).toContainEqual(
+        expect.objectContaining({
+          method,
+          msg,
+          params: { threadId: "thread-1", itemId: "sample-1", delta: "[redacted]" },
+        }),
+      );
+    }
+  }
+  for (const fragment of rawFragments) {
+    expect(logs.join("")).not.toContain(fragment);
+    expect(JSON.stringify(events)).toContain(fragment);
+  }
+});
+
+test("redacts mention grants in parsed Codex notifications and emitted event traces", async () => {
+  const appServer = createFakeCodexAppServer();
+  const logs: string[] = [];
+  const logger = pino({ level: "trace" }, { write: (line) => logs.push(line) });
+  const session = new CodexAppServerAgentSession(
+    createConfig({ cwd: "/workspace/project" }),
+    null,
+    logger,
+    async () => appServer.child,
+  );
+  const events: AgentStreamEvent[] = [];
+  session.subscribe((event) => events.push(event));
+  try {
+    const { turnId } = await session.startTurn("first");
+    await appServer.waitForTurnStart();
+    appServer.startsTurn({ threadId: "thread-1", turnId: "native-A" });
+    const token = "pmt_" + "Z".repeat(39);
+    const command = `paseo plugin exec contacts send --grant ${token}`;
+    appServer.completesCommand({
+      threadId: "thread-1",
+      callId: "contact-send",
+      command,
+      output: "fixture preview",
+    });
+
+    const tool = await vi.waitFor(() => {
+      const toolEvent = events.find(
+        (event) =>
+          event.type === "timeline" &&
+          event.item.type === "tool_call" &&
+          event.item.callId === "contact-send",
+      );
+      expect(toolEvent).toMatchObject({ turnId, item: { status: "completed" } });
+      return toolEvent;
+    });
+    expect(JSON.stringify(tool)).toContain(token);
+    const traces = logs.map((line) => JSON.parse(line));
+    const safeCommand = "paseo plugin exec contacts send --grant [redacted]";
+    const safeItem = {
+      id: "contact-send",
+      type: "commandExecution",
+      command: safeCommand,
+      aggregatedOutput: "fixture preview",
+      exitCode: 0,
+    };
+    expect(traces).toContainEqual(
+      expect.objectContaining({
+        msg: "provider.codex.parsed_event",
+        provider: "codex",
+        sessionId: "thread-1",
+        turnId,
+        method: "item/completed",
+        params: expect.objectContaining({ item: expect.objectContaining(safeItem) }),
+        parsed: expect.objectContaining({
+          kind: "item_completed",
+          item: expect.objectContaining(safeItem),
+        }),
+      }),
+    );
+    const emittedTrace = traces.find(
+      (line) =>
+        line.msg === "provider.codex.event_emit" && line.event.item?.callId === "contact-send",
+    );
+    expect(emittedTrace).toMatchObject({
+      provider: "codex",
+      sessionId: "thread-1",
+      turnId,
+      event: { type: "timeline", item: { type: "tool_call", status: "completed" } },
+    });
+    expect(JSON.stringify(emittedTrace)).toContain(safeCommand);
+    expect(JSON.stringify(emittedTrace)).toContain("fixture preview");
+    expect(logs.join("")).not.toContain(token);
+  } finally {
+    await session.close();
+  }
+});
 
 describe("Codex file-change approvals", () => {
   test("file-change approval includes the matching patch when notifications are still queued", async () => {

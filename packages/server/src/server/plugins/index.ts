@@ -1,3 +1,4 @@
+import type { MentionRuntime } from "./entity-mentions.js";
 import type { PluginAgentToolsRuntime } from "./agent-tools.js";
 import type { PluginLifecycle } from "./lifecycle/index.js";
 import path from "node:path";
@@ -43,7 +44,7 @@ import type { PluginUsageSourceMetadata } from "./plugin-process-protocol.js";
 
 const BUILTIN_PROVIDER_ID_SET: ReadonlySet<string> = new Set(BUILTIN_PROVIDER_IDS);
 
-interface PluginRuntimePort {
+interface PluginRuntimePort extends MentionRuntime {
   subscribeSessionOpenChanges?: PluginRuntime["subscribeSessionOpenChanges"];
   isToolPluginAvailable?: PluginRuntime["isToolPluginAvailable"];
   callTool?: PluginRuntime["callTool"];
@@ -609,6 +610,22 @@ export class PluginService {
         });
     });
   }
+
+  listMentionSources: MentionRuntime["listMentionSources"] = () =>
+    this.runtime.listMentionSources();
+
+  searchMentionSource: MentionRuntime["searchMentionSource"] = (pluginId, input) =>
+    this.runtime.searchMentionSource(pluginId, input);
+
+  resolveMentionTarget: MentionRuntime["resolveMentionTarget"] = (pluginId, contactId) =>
+    this.runtime.resolveMentionTarget(pluginId, contactId);
+
+  executeMentionOperator: MentionRuntime["executeMentionOperator"] = (
+    pluginId,
+    instanceId,
+    input,
+    context,
+  ) => this.runtime.executeMentionOperator(pluginId, instanceId, input, context);
 
   invokePluginRpc(pluginId: string, method: string, input: unknown): Promise<unknown> {
     return this.runtime.invoke(pluginId, method, input);

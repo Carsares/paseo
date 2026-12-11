@@ -76,13 +76,42 @@ describe("ProviderSubagentStore", () => {
       },
     });
 
-    expect(update.type).toBe("timeline");
+    expect(update).toMatchObject([{ type: "timeline" }]);
     const [row] = subagents.fetchTimeline("parent-a", "child-1").rows;
     expect(row?.item).toMatchObject({
       type: "tool_call",
       detail: { type: "shell", output: expect.stringMatching(/^x+…\[truncated \d+\.\d KB\]$/) },
     });
   });
+
+  test.each(["assistant_message", "reasoning"] as const)(
+    "redacts split grants from %s updates and fetched child history",
+    (type) => {
+      const subagents = new ProviderSubagentStore();
+      const token = "pmt_" + "K".repeat(39);
+      const update = (text: string) =>
+        subagents.apply("parent-a", "codex", {
+          type: "timeline",
+          id: "child-1",
+          item: { type, text },
+        });
+      expect(update("Preview " + token.slice(0, 3))).toMatchObject([
+        { type: "timeline", row: { item: { type, text: "Preview " } } },
+      ]);
+      subagents.apply("parent-a", "codex", {
+        type: "upsert",
+        id: "child-1",
+        status: "running",
+      });
+      expect(update(token.slice(3, 18))).toEqual([]);
+      expect(update(token.slice(18) + ".")).toMatchObject([
+        { type: "timeline", row: { item: { type, text: "[redacted]." } } },
+      ]);
+      expect(subagents.fetchTimeline("parent-a", "child-1").rows).toMatchObject([
+        { item: { type, text: "Preview [redacted]." } },
+      ]);
+    },
+  );
 
   test("pages provider history on projected item boundaries", () => {
     const subagents = new ProviderSubagentStore();

@@ -1,4 +1,5 @@
 import type { AgentProvider, AgentStreamEvent, AgentTimelineItem } from "./agent-sdk-types.js";
+import { redactMentionGrantTextChunk } from "./mention-grant-store.js";
 import { mergeToolCallItems } from "./timeline-projection.js";
 
 export const AGENT_STREAM_COALESCE_DEFAULT_WINDOW_MS = 60;
@@ -59,6 +60,7 @@ type PendingAgentStreamEntry = PendingTextEntry | PendingToolCallEntry;
 interface PendingAgentStreamBuffer {
   agentId: string;
   entries: PendingAgentStreamEntry[];
+  pendingText: PendingTextEntry | null;
   toolCallEntryIndexes: Map<string, number>;
   timer: ReturnType<typeof setTimeout> | null;
   flushing: boolean;
@@ -86,13 +88,18 @@ function isTerminalToolCall(item: CoalescableTimelineItem): boolean {
 }
 
 function isSameTextStream(previous: PendingTextEntry, next: PendingTextEntry): boolean {
-  if (previous.item.type !== next.item.type) {
-    return false;
-  }
-  if (previous.item.type === "assistant_message" && next.item.type === "assistant_message") {
-    return previous.item.messageId === next.item.messageId;
-  }
-  return true;
+  return (
+    previous.item.type === next.item.type &&
+    previous.provider === next.provider &&
+    previous.turnId === next.turnId &&
+    previous.topicKey === next.topicKey &&
+    previous.taskId === next.taskId &&
+    previous.rootMessageId === next.rootMessageId &&
+    (next.item.type !== "assistant_message" ||
+      next.item.messageId === undefined ||
+      (previous.item.type === "assistant_message" &&
+        previous.item.messageId === next.item.messageId))
+  );
 }
 
 export class AgentStreamCoalescer {
@@ -143,18 +150,20 @@ export class AgentStreamCoalescer {
     return true;
   }
 
-  flushFor(agentId: string): void {
+  flushFor(agentId: string, options?: { finishText?: boolean }): void {
+    const buffer = this.buffers.get(agentId);
+    if (buffer && options?.finishText) this.finishText(buffer);
     this.flushBuffer(agentId);
   }
 
-  flushAll(): void {
+  flushAll(options?: { finishText?: boolean }): void {
     for (const agentId of Array.from(this.buffers.keys())) {
-      this.flushBuffer(agentId);
+      this.flushFor(agentId, options);
     }
   }
 
   flushAndDiscard(agentId: string): void {
-    this.flushBuffer(agentId);
+    this.flushFor(agentId, { finishText: true });
     const buffer = this.buffers.get(agentId);
     if (buffer) {
       this.clearTimer(buffer);
@@ -171,6 +180,7 @@ export class AgentStreamCoalescer {
     const buffer: PendingAgentStreamBuffer = {
       agentId,
       entries: [],
+      pendingText: null,
       toolCallEntryIndexes: new Map(),
       timer: null,
       flushing: false,
@@ -187,7 +197,7 @@ export class AgentStreamCoalescer {
       ...(event.rootMessageId !== undefined ? { rootMessageId: event.rootMessageId } : {}),
     };
     if (isTextTimelineItem(event.item)) {
-      buffer.entries.push({
+      this.appendText(buffer, {
         kind: "text",
         item: event.item,
         text: event.item.text,
@@ -230,8 +240,29 @@ export class AgentStreamCoalescer {
       return;
     }
 
+    this.finishText(buffer);
     buffer.toolCallEntryIndexes.set(event.item.callId, buffer.entries.length);
     buffer.entries.push(entry);
+  }
+
+  private appendText(buffer: PendingAgentStreamBuffer, entry: PendingTextEntry): void {
+    const previous = buffer.pendingText;
+    if (previous && isSameTextStream(previous, entry)) {
+      entry = { ...previous, text: previous.text + entry.text };
+    } else {
+      this.finishText(buffer);
+    }
+    // Keep only the possible grant suffix across timed flushes. No part of a split
+    // grant reaches a subscriber or a persisted row while the suffix is ambiguous.
+    const { text, pending } = redactMentionGrantTextChunk(entry.text);
+    buffer.pendingText = pending ? { ...entry, text: pending } : null;
+    if (text) buffer.entries.push({ ...entry, text });
+  }
+
+  private finishText(buffer: PendingAgentStreamBuffer): void {
+    if (!buffer.pendingText) return;
+    buffer.entries.push(buffer.pendingText);
+    buffer.pendingText = null;
   }
 
   private scheduleFlush(buffer: PendingAgentStreamBuffer): void {
@@ -305,12 +336,7 @@ export class AgentStreamCoalescer {
         previous &&
         previous.kind === "text" &&
         entry.kind === "text" &&
-        isSameTextStream(previous, entry) &&
-        previous.provider === entry.provider &&
-        previous.turnId === entry.turnId &&
-        previous.topicKey === entry.topicKey &&
-        previous.taskId === entry.taskId &&
-        previous.rootMessageId === entry.rootMessageId
+        isSameTextStream(previous, entry)
       ) {
         previous.text += entry.text;
         continue;

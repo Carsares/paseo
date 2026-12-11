@@ -1,5 +1,7 @@
 import type { AgentProvider, AgentTimelineItem } from "../agent-sdk-types.js";
 import { limitAgentTimelineItemContent } from "../agent-timeline-content.js";
+import { redactMentionGrantTextChunk } from "../mention-grant-store.js";
+import { continuesAssistantMessage } from "../timeline-projection.js";
 import { InMemoryAgentTimelineStore } from "../agent-timeline-store.js";
 import type {
   AgentTimelineFetchOptions,
@@ -75,43 +77,56 @@ function stickyField<T>(next: T | undefined, previous: T | null | undefined): T 
   return next === undefined ? (previous ?? null) : next;
 }
 
+type TimelineInput = Extract<ProviderSubagentInputEvent, { type: "timeline" }>;
+type TextItem = Extract<AgentTimelineItem, { type: "assistant_message" | "reasoning" }>;
+type PendingText = TimelineInput & { item: TextItem };
+
 export class ProviderSubagentStore {
   private readonly descriptors = new Map<string, ProviderSubagentDescriptor>();
   private readonly timelines = new InMemoryAgentTimelineStore();
+  private readonly pendingText = new Map<string, PendingText>();
 
   apply(
     parentAgentId: string,
     provider: AgentProvider,
     event: ProviderSubagentInputEvent,
-  ): ProviderSubagentStoreEvent {
+  ): ProviderSubagentStoreEvent[] {
     const key = storeKey(parentAgentId, event.id);
     if (event.type === "remove") {
       this.descriptors.delete(key);
       this.timelines.delete(key);
-      return { type: "remove", parentAgentId, subagentId: event.id };
+      this.pendingText.delete(key);
+      return [{ type: "remove", parentAgentId, subagentId: event.id }];
     }
 
-    if (event.type === "timeline") {
-      if (!this.timelines.has(key)) {
-        this.timelines.initialize(key);
-      }
-      const row = this.timelines.append(key, limitAgentTimelineItemContent(event.item), {
-        timestamp: event.timestamp,
+    const updates: ProviderSubagentStoreEvent[] = [];
+    const append = (input: TimelineInput) => {
+      const row = this.timelines.append(key, limitAgentTimelineItemContent(input.item), {
+        timestamp: input.timestamp,
       });
-      return {
+      updates.push({
         type: "timeline",
         parentAgentId,
-        subagentId: event.id,
+        subagentId: input.id,
         provider,
         row,
         epoch: this.timelines.getEpoch(key),
-      };
-    }
-
-    const previous = this.descriptors.get(key);
+      });
+    };
     if (!this.timelines.has(key)) {
       this.timelines.initialize(key);
     }
+    if (event.type === "timeline") {
+      for (const input of this.projectTimelineInput(key, event)) append(input);
+      return updates;
+    }
+    const pending = this.pendingText.get(key);
+    if (pending && event.status && event.status !== "running") {
+      this.pendingText.delete(key);
+      append(pending);
+    }
+
+    const previous = this.descriptors.get(key);
     const timestamp = event.timestamp ?? new Date().toISOString();
     const subagent: ProviderSubagentDescriptor = {
       id: event.id,
@@ -128,7 +143,34 @@ export class ProviderSubagentStore {
       parentSubagentId: stickyField(event.parentSubagentId, previous?.parentSubagentId),
     };
     this.descriptors.set(key, subagent);
-    return { type: "upsert", subagent };
+    updates.push({ type: "upsert", subagent });
+    return updates;
+  }
+
+  private projectTimelineInput(key: string, event: TimelineInput): TimelineInput[] {
+    const pending = this.pendingText.get(key);
+    this.pendingText.delete(key);
+    const { item } = event;
+    if (item.type !== "assistant_message" && item.type !== "reasoning") {
+      return pending ? [pending, event] : [event];
+    }
+
+    const continues =
+      pending &&
+      (continuesAssistantMessage(pending, event) ||
+        (pending.item.type === "reasoning" && item.type === "reasoning"));
+    const { text, pending: tail } = redactMentionGrantTextChunk(
+      (continues ? pending.item.text : "") + item.text,
+    );
+    const descriptor = continues ? pending.item : item;
+    if (tail) {
+      this.pendingText.set(key, {
+        ...(continues ? pending : event),
+        item: { ...descriptor, text: tail },
+      });
+    }
+    const outputs = pending && !continues ? [pending] : [];
+    return text ? [...outputs, { ...event, item: { ...descriptor, text } }] : outputs;
   }
 
   list(parentAgentId: string): ProviderSubagentDescriptor[] {
@@ -159,6 +201,7 @@ export class ProviderSubagentStore {
       const key = storeKey(parentAgentId, subagent.id);
       this.descriptors.delete(key);
       this.timelines.delete(key);
+      this.pendingText.delete(key);
       events.push({ type: "remove", parentAgentId, subagentId: subagent.id });
     }
     return events;

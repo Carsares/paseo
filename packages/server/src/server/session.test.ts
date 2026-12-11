@@ -495,6 +495,7 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
             getStoredWorkspaceMoveSnapshots: () => new Map(),
             listProviderSubagentActivity: vi.fn(() => []),
             getAgentBackgroundWorkSummary: () => undefined,
+            getProviderFailover: () => undefined,
             subscribe: vi.fn(() => () => {}),
             ...options.agentManager,
           }),
@@ -2000,6 +2001,15 @@ test("routes host-scoped agent skills requests through the daemon owner", async 
   });
 });
 
+const emptyMentionRuntime = {
+  listMentionSources: () => [],
+  searchMentionSource: async () => [],
+  resolveMentionTarget: async () => null,
+  executeMentionOperator: async () => {
+    throw new Error("No mention operators in this test");
+  },
+};
+
 test("routes plugin requests and releases its owned catalog subscription on cleanup", async () => {
   const messages: SessionOutboundMessage[] = [];
   const listeners = new Set<(pluginId: string) => void>();
@@ -2013,6 +2023,7 @@ test("routes plugin requests and releases its owned catalog subscription on clea
     status: "running" as const,
   };
   const pluginRuntime: NonNullable<SessionOptions["pluginRuntime"]> = {
+    ...emptyMentionRuntime,
     before: async (_name, request) => {
       return request;
     },
@@ -2160,6 +2171,7 @@ test("losing daemon.manage during a plugin RPC withholds its JSON and binary res
 test("leaves out the client bundles a catalog request already holds", async () => {
   const messages: SessionOutboundMessage[] = [];
   const pluginRuntime: NonNullable<SessionOptions["pluginRuntime"]> = {
+    ...emptyMentionRuntime,
     before: async (_name, request) => request,
     emit: () => {},
     hasWorktreeManager: () => false,

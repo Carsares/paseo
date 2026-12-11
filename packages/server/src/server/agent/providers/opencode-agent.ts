@@ -1,3 +1,4 @@
+import { redactProviderTraceFields } from "../agent-timeline-content.js";
 import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
 import { applyProviderOptionsPatch } from "../option-controls.js";
 import { assertChangesAreLive, validateProviderOptions } from "../provider-options.js";
@@ -4774,7 +4775,10 @@ class OpenCodeAgentSession implements AgentSession {
       rawType: readOpenCodeRecord(rawEvent)?.type,
       directory: readOpenCodeRecord(rawEvent)?.directory,
       rawEvent,
-      properties: event?.properties,
+      properties:
+        event?.type === "message.part.delta"
+          ? { ...event.properties, delta: "[redacted]" }
+          : event?.properties,
     });
     if (!event) {
       return;
@@ -5123,13 +5127,13 @@ class OpenCodeAgentSession implements AgentSession {
 
   private traceOpenCode(msg: OpenCodeTraceMessage, data: OpenCodeTraceData = {}): void {
     this.logger.trace(
-      {
+      redactProviderTraceFields({
         agentId: this.agentId,
         provider: "opencode",
         sessionId: this.sessionId,
         turnId: data.turnId ?? this.activeForegroundTurnId ?? undefined,
         ...data,
-      },
+      }),
       msg,
     );
   }

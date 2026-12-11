@@ -6,10 +6,37 @@ import {
   CreateAgentRequestMessageSchema,
   CreatePaseoWorktreeRequestSchema,
   SendAgentMessageRequestSchema,
+  WSSessionInboundSchema,
 } from "./messages.js";
 import { validateWSOutboundMessage } from "./validation/ws-outbound.js";
 
 describe("shared messages attachments", () => {
+  it("preserves a structured mention on the existing text attachment wire shape", () => {
+    const legacy = { type: "text", mimeType: "text/plain", text: "@Ada" };
+    const mention = {
+      contactId: "ada",
+      displayName: "Ada",
+      channel: "directory",
+      targetType: "person",
+      pluginId: "directory",
+      operator: "send",
+      identity: "user",
+      deliveryPolicy: "always_confirm",
+    };
+    const attachments = [legacy, { ...legacy, mention }];
+    const request = {
+      type: "send_agent_message_request",
+      requestId: "req-mention",
+      agentId: "agent-1",
+      text: "@Ada",
+      attachments,
+    };
+    expect(SendAgentMessageRequestSchema.parse(request).attachments).toEqual(attachments);
+    expect(WSSessionInboundSchema.parse({ type: "session", message: request })).toEqual({
+      type: "session",
+      message: request,
+    });
+  });
   it("preserves an optional timeline cursor on fork-context messages", () => {
     const boundaryCursor = { epoch: "timeline-1", seq: 42 };
     const request = AgentForkContextRequestMessageSchema.parse({

@@ -1,5 +1,11 @@
 import { WorkspaceTopicControlPermissionRespondRequestSchema } from "@getpaseo/protocol/topic-control";
 import type {
+  MentionOperatorInput,
+  MentionOperatorResult,
+  MentionSearchInput,
+  MentionSearchResult,
+} from "@getpaseo/protocol/entity-mentions";
+import type {
   TopicControlAccess,
   TopicControlSnapshot,
   WorkspaceTopicControlOutbound,
@@ -9689,6 +9695,26 @@ export class DaemonClient {
       transmit: () => this.sendBinaryFrame(frame),
     });
     return payload.output;
+  }
+
+  async searchPluginMentions(input: MentionSearchInput): Promise<MentionSearchResult> {
+    const requestId = this.createRequestId();
+    const { candidates, matchedSourcePrefix } = await this.sendCorrelatedSessionRequest({
+      requestId,
+      message: { ...input, type: "plugin.mention.search.request", requestId },
+      responseType: "plugin.mention.search.response",
+    });
+    return { candidates, matchedSourcePrefix };
+  }
+
+  async executePluginOperator(input: MentionOperatorInput): Promise<MentionOperatorResult> {
+    const requestId = this.createRequestId();
+    const { result } = await this.sendCorrelatedSessionRequest({
+      requestId,
+      message: { ...input, type: "plugin.operator.exec.request", requestId },
+      responseType: "plugin.operator.exec.response",
+    });
+    return result;
   }
 
   /** One subscription to a plugin subscription handler; events arrive as updates and binary. */

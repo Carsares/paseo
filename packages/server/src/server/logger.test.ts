@@ -154,6 +154,22 @@ describe("loadConfig logger config", () => {
 });
 
 describe("createRootLogger", () => {
+  it("redacts mention grants in serialized errors, child bindings and formatted messages", async () => {
+    const paseoHome = await mkdtemp(path.join(tmpdir(), "paseo-logger-mention-"));
+    const { stdout } = await runLoggerFixture(`
+      const grant = "pmt_" + "Z".repeat(39);
+      const logger = createRootLogger(undefined, { paseoHome: ${JSON.stringify(paseoHome)} });
+      logger.child({ context: { grant } }).warn({ err: new Error(grant) }, "Grant %s", grant);
+      logger.flush();
+    `);
+    expect(stdout).not.toContain("pmt_" + "Z".repeat(39));
+    expect(JSON.parse(stdout)).toMatchObject({
+      context: { grant: "[redacted]" },
+      err: { message: "[redacted]", stack: expect.stringContaining("[redacted]") },
+      msg: "Grant [redacted]",
+    });
+  });
+
   it("includes the daemon version in child logger entries", async () => {
     const paseoHome = await mkdtemp(path.join(tmpdir(), "paseo-logger-version-"));
 

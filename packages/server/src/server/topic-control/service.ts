@@ -1,3 +1,4 @@
+import { redactMentionGrantFields } from "../agent/agent-timeline-content.js";
 import { randomUUID } from "node:crypto";
 import type {
   TopicControlEvidenceRef,
@@ -1215,8 +1216,8 @@ export class TopicControlService implements TopicControlObserver {
             ...identity,
             visibility: "actionable",
             state: "pending",
-            request: permissionRequestForCard(request),
-            actions,
+            request: redactMentionGrantFields(permissionRequestForCard(request)),
+            actions: redactMentionGrantFields(actions),
           };
       }
     }

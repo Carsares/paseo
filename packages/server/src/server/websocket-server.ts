@@ -1069,6 +1069,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly topicReplyRouter: ReturnType<typeof createTopicReplyRouter>;
   private readonly todoDeadlineScheduler: TodoDeadlineScheduler;
   private readonly directorySync = new DirectorySyncService();
+  private readonly foregroundAppSockets = new WeakSet<object>();
   private readonly pluginRuntime: SessionOptions["pluginRuntime"];
   private readonly orchestrationSkills: SessionOptions["orchestrationSkills"];
 
@@ -1154,7 +1155,7 @@ export class VoiceAssistantWebSocketServer {
     this.daemonRuntimeConfig = daemonRuntimeConfig;
     this.browserToolsBroker = browserToolsBroker ?? null;
     this.hubRelationships = hubRelationships ?? null;
-    this.pluginRuntime = pluginRuntime;
+    this.pluginRuntime = this.bindPluginRuntime(agentManager, pluginRuntime);
     this.orchestrationSkills = orchestrationSkills;
     this.agentManager = agentManager;
     this.agentStorage = agentStorage;
@@ -2627,7 +2628,7 @@ export class VoiceAssistantWebSocketServer {
 
   private sendHelloResponse(ws: WebSocketLike, session: Session, hello: WSHelloMessage): void {
     // The peer learns our support from this ordinary response before receiving chunks.
-    this.sendToClient(ws, this.createServerInfoMessage(session));
+    this.sendToClient(ws, this.createServerInfoMessage(session, ws));
     this.chunkedSocket(ws).enabled = hello.capabilities?.[CLIENT_CAPS.binaryChunkingV1] === true;
   }
 
@@ -2924,6 +2925,11 @@ export class VoiceAssistantWebSocketServer {
     if (initialHello) await this.handleHelloSafely({ ws, message: initialHello, pending });
   }
 
+  private bindPluginRuntime(agentManager: AgentManager, runtime: SessionOptions["pluginRuntime"]) {
+    if (runtime) agentManager.bindMentionRuntime(runtime);
+    return runtime;
+  }
+
   private createSessionConnection(params: {
     ws: WebSocketLike;
     clientId: string;
@@ -3034,6 +3040,7 @@ export class VoiceAssistantWebSocketServer {
         return total;
       },
       sourceId: options.sourceId,
+      isForegroundAppSource: (source) => this.foregroundAppSockets.has(source),
       authenticateAgentNotificationEvent: (sourceAgentServerId) =>
         session.delivery.currentSource instanceof VirtualHostSocket &&
         this.canAcceptAgentNotificationEvent(session, sourceAgentServerId),
@@ -3444,6 +3451,8 @@ export class VoiceAssistantWebSocketServer {
     pluginId?: string,
   ): void {
     if (pluginId) return;
+    if (hello.clientType === "browser" || hello.clientType === "mobile")
+      this.foregroundAppSockets.add(ws);
     const producer = hello.producer;
     const sourceId =
       hello.routed && producer
@@ -3455,7 +3464,11 @@ export class VoiceAssistantWebSocketServer {
     connection.session.setHostSource(sourceId, routedOwner);
   }
 
-  private buildServerInfoStatusPayload(session: Session): ServerInfoStatusPayload {
+  private entityMentionFeatures(session: Session, source: object): { entityMentions?: true } {
+    return session.supportsEntityMentionIngress(source) ? { entityMentions: true } : {};
+  }
+
+  private buildServerInfoStatusPayload(session: Session, source: object): ServerInfoStatusPayload {
     const machineKind = getCachedHostMachineKind();
     return {
       status: "server_info",
@@ -3618,6 +3631,7 @@ export class VoiceAssistantWebSocketServer {
         pluginThemes: true,
         pluginSettings: true,
         pluginTimelineItems: true,
+        ...this.entityMentionFeatures(session, source),
         // COMPAT(pluginSubscriptions): added in v0.15.0, remove gate after 2027-05-02.
         pluginSubscriptions: true,
         // COMPAT(skillManagement): added in v0.4.0, remove gate after 2027-08-16.
@@ -3775,12 +3789,12 @@ export class VoiceAssistantWebSocketServer {
     };
   }
 
-  private createServerInfoMessage(session: Session): WSOutboundMessage {
+  private createServerInfoMessage(session: Session, source: object): WSOutboundMessage {
     return {
       type: "session",
       message: {
         type: "status",
-        payload: this.buildServerInfoStatusPayload(session),
+        payload: this.buildServerInfoStatusPayload(session, source),
       },
     };
   }
@@ -3796,17 +3810,9 @@ export class VoiceAssistantWebSocketServer {
   }
 
   private broadcastCapabilitiesUpdate(): void {
-    for (const connection of new Set(this.sessions.values())) {
-      if (
-        ![...connection.sockets].some((socket) =>
-          connection.session.wantsSourceEvent(socket, "status.server_info"),
-        )
-      )
-        continue;
-      connection.session.publish({
-        type: "status",
-        payload: this.buildServerInfoStatusPayload(connection.session),
-      });
+    for (const [socket, { session }] of this.sessions) {
+      if (session.wantsSourceEvent(socket, "status.server_info"))
+        this.sendToClient(socket, this.createServerInfoMessage(session, socket));
     }
   }
 

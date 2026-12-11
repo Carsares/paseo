@@ -7,6 +7,7 @@ import {
   createAgentMessageDelivery,
 } from "./agent-messages/index.js";
 import { createLifecyclePreparation } from "./restart-recovery/lifecycle-preparation.js";
+import pino from "pino";
 import { describe, expect, test, vi, onTestFinished } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
 import {
@@ -2907,6 +2908,183 @@ test("a cleared session cannot report its previous turn as the latest completion
 
   await drainAsyncGenerator(manager.streamAgent(id, "Respond with exactly: New answer"));
   expect((await readCompletion()).lastMessage).toBe("New answer");
+});
+
+test("mention grants are redacted from committed tool input and output", async () => {
+  const store = new RecordingTimelineStore();
+  const { manager, target } = await checkpointFixture({ durableTimelineStore: store });
+  const token = "pmt_" + "A".repeat(39);
+  const item = {
+    type: "tool_call" as const,
+    callId: "test-mention-send",
+    name: "exec_command",
+    status: "completed" as const,
+    error: null,
+    detail: {
+      type: "unknown" as const,
+      input: {
+        args: ["--grant", token],
+        command: `paseo plugin exec contacts send --grant "${token}"`,
+      },
+      output: { stdout: token },
+    },
+  };
+  await manager.appendTimelineItem(target.agentId, item);
+  await manager.flush();
+  const tool = (await store.getCommittedRows(target.agentId)).find(
+    ({ item: saved }) => saved.type === "tool_call" && saved.callId === "test-mention-send",
+  );
+  expect(tool?.item).toMatchObject({
+    detail: {
+      input: {
+        args: ["--grant", "[redacted]"],
+        command: 'paseo plugin exec contacts send --grant "[redacted]"',
+      },
+      output: { stdout: "[redacted]" },
+    },
+  });
+  expect(item.detail.output.stdout).toBe(token);
+  expect(JSON.stringify(await manager.getTimelineRows(target.agentId)).includes(token)).toBe(false);
+});
+
+test.each(["assistant_message", "reasoning"] as const)(
+  "timeline redaction protects %s across flushes and replay",
+  async (type) => {
+    const store = new RecordingTimelineStore();
+    const client = new TestAgentClient();
+    const config = { provider: client.provider, cwd: process.cwd() };
+    const session = new TestAgentSession(config);
+    vi.spyOn(client, "createSession").mockResolvedValue(session);
+    const manager = new AgentManager({
+      clients: { codex: client },
+      logger,
+      durableTimelineStore: store,
+    });
+    const agent = await manager.createAgent(config, undefined, { workspaceId: undefined });
+    const events: AgentManagerEvent[] = [];
+    manager.subscribe((event) => events.push(event), { agentId: agent.id, replayState: false });
+    onTestFinished(async () => {
+      await manager.closeAgent(agent.id);
+      await manager.flush();
+    });
+    const token = "pmt_" + "X".repeat(39);
+    const turnId = "turn-text-grant";
+    const makeEvent = (text: string): Extract<AgentStreamEvent, { type: "timeline" }> => ({
+      type: "timeline",
+      provider: "codex",
+      turnId,
+      item: { type, text },
+    });
+    const chunks = [
+      makeEvent("Preview " + token.slice(0, 2)),
+      makeEvent(token.slice(2, 19)),
+      makeEvent(token.slice(19) + " and " + token + "."),
+    ];
+    const published = () =>
+      events
+        .flatMap((entry) =>
+          entry.type === "agent_stream" &&
+          entry.event.type === "timeline" &&
+          entry.event.item.type === type
+            ? [entry.event.item.text]
+            : [],
+        )
+        .join("");
+    const persisted = async () =>
+      (await store.getCommittedRows(agent.id))
+        .flatMap(({ item }) => (item.type === type ? [item.text] : []))
+        .join("");
+
+    session.pushEvent(chunks[0]);
+    await vi.waitFor(() => expect(published()).toBe("Preview "));
+    await manager.flush();
+    expect(await persisted()).toBe("Preview ");
+    for (const chunk of chunks.slice(1)) {
+      session.pushEvent(chunk);
+      await manager.flush();
+    }
+    session.pushEvent({ type: "turn_completed", provider: "codex", turnId });
+    await vi.waitFor(() => expect(published()).toBe("Preview [redacted] and [redacted]."));
+    await manager.flush();
+    expect(await persisted()).toBe("Preview [redacted] and [redacted].");
+    vi.spyOn(session, "streamHistory").mockImplementation(async function* () {
+      yield* chunks;
+    });
+    await manager.hydrateTimelineFromProvider(agent.id, { force: true, broadcast: true });
+    await manager.flush();
+    expect(await persisted()).toBe("Preview [redacted] and [redacted].");
+    expect(chunks.map(({ item }) => "text" in item && item.text).join("")).toContain(token);
+  },
+);
+
+test("redacts mention grants from provider tool events in trace logs", async () => {
+  const logs: string[] = [];
+  const traceLogger = pino({ level: "trace" }, { write: (line) => logs.push(line) });
+  const client = new TestAgentClient();
+  const config = { provider: client.provider, cwd: process.cwd() };
+  const session = new TestAgentSession(config);
+  vi.spyOn(client, "createSession").mockResolvedValue(session);
+  const manager = new AgentManager({ clients: { codex: client }, logger: traceLogger });
+  const agent = await manager.createAgent(config, undefined, { workspaceId: undefined });
+  onTestFinished(async () => {
+    await manager.closeAgent(agent.id);
+    await manager.flush();
+  });
+  const token = "pmt_" + "A".repeat(39);
+  const turnId = "turn-mention";
+  const event = {
+    type: "timeline",
+    provider: "codex",
+    turnId,
+    item: {
+      type: "tool_call",
+      callId: "contact-send",
+      name: "exec_command",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "unknown",
+        input: { args: ["--grant", token] },
+        output: { stdout: `Preview for ${token}`, exitCode: 0 },
+      },
+    },
+  } satisfies AgentStreamEvent;
+  session.pushEvent(event);
+  await manager.flush();
+
+  const traces = logs.map((line) => JSON.parse(line));
+  const safeEvent = {
+    ...event,
+    item: {
+      ...event.item,
+      detail: {
+        ...event.item.detail,
+        input: { args: ["--grant", "[redacted]"] },
+        output: { stdout: "Preview for [redacted]", exitCode: 0 },
+      },
+    },
+  };
+  for (const msg of [
+    "agent.manager.enqueue",
+    "agent.manager.dequeue",
+    "agent.manager.dispatch_session_event",
+    "agent.manager.coalescer.buffer",
+    "agent.manager.dispatch_stream",
+    "agent.manager.notify_waiters.coalesced",
+  ]) {
+    expect(traces).toContainEqual(
+      expect.objectContaining({
+        msg,
+        agentId: agent.id,
+        sessionId: session.id,
+        turnId,
+        provider: "codex",
+        event: safeEvent,
+      }),
+    );
+  }
+  expect(logs.join("")).not.toContain(token);
+  expect(event.item.detail.input.args).toEqual(["--grant", token]);
 });
 
 test("session reset keeps the old session and durable rows if closing fails", async () => {
@@ -15832,6 +16010,9 @@ test("permission request notifies once without forcing unread attention state", 
   const storage = new AgentStorage(storagePath, logger);
 
   const releasePermissionResolution = deferred<void>();
+  const mentionToken = "pmt_" + "A".repeat(39);
+  const logged: string[] = [];
+  const traceLogger = pino({ level: "trace" }, { write: (line) => logged.push(line) });
 
   class PermissionSession extends TestAgentSession {
     override async startTurn(): Promise<{ turnId: string }> {
@@ -15846,6 +16027,9 @@ test("permission request notifies once without forcing unread attention state", 
             provider: this.provider,
             kind: "tool",
             name: "Read file",
+            title: `Approve ${mentionToken}`,
+            description: `Run --grant ${mentionToken}`,
+            input: { args: ["--grant", mentionToken] },
           },
           turnId,
         });
@@ -15889,7 +16073,7 @@ test("permission request notifies once without forcing unread attention state", 
       codex: new PermissionClient(),
     },
     registry: storage,
-    logger,
+    logger: traceLogger,
     idFactory: () => "00000000-0000-4000-8000-000000000131",
     onAgentAttention: ({ reason }) => {
       attentionReasons.push(reason);
@@ -15908,7 +16092,28 @@ test("permission request notifies once without forcing unread attention state", 
 
   const stream = manager.streamAgent(agent.id, "permission flow");
   await stream.next(); // turn_started
-  await stream.next(); // permission_requested
+  const permission = await stream.next();
+  expect(permission.value).toMatchObject({
+    type: "permission_requested",
+    request: {
+      title: "Approve [redacted]",
+      description: "Run --grant [redacted]",
+      input: { args: ["--grant", "[redacted]"] },
+    },
+  });
+  expect(manager.getPendingPermissions(agent.id)[0].input).toEqual({
+    args: ["--grant", mentionToken],
+  });
+  expect(logged.map((line) => JSON.parse(line))).toContainEqual(
+    expect.objectContaining({
+      msg: "agent.manager.enqueue",
+      event: expect.objectContaining({
+        type: "permission_requested",
+        request: expect.objectContaining({ input: { args: ["--grant", "[redacted]"] } }),
+      }),
+    }),
+  );
+  expect(logged.join("")).not.toContain(mentionToken);
 
   const withPermissionPending = manager.getAgent(agent.id);
   expect(withPermissionPending?.pendingPermissions.size).toBe(1);

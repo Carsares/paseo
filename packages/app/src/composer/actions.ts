@@ -40,6 +40,7 @@ import {
   splitComposerAttachmentsForSubmit,
   type ComposerAttachmentSubmitFormat,
 } from "@/composer/attachments/submit";
+import { normalizeTextAndMentionAttachments } from "@/composer/entity-mentions";
 import { createUserMessage, generateMessageId, type UserMessageItem } from "@/types/stream";
 import type { MessageSubmissionRejectionOutcome } from "@/composer/submission/model";
 import type { PickedImageAttachmentInput } from "@/hooks/image-attachment-picker";
@@ -554,18 +555,23 @@ export interface QueueComposerMessageResult {
 }
 
 export function queueComposerMessage(input: QueueComposerMessageInput): QueueComposerMessageResult {
-  const trimmed = input.text.trim();
-  if (!trimmed && input.attachments.length === 0) {
+  const normalized = normalizeTextAndMentionAttachments({
+    text: input.text,
+    attachments: input.attachments,
+  });
+  const trimmed = normalized.text;
+  const attachments = normalized.attachments;
+  if (!trimmed && attachments.length === 0) {
     return { queued: null };
   }
   const { boundReportId } = input;
   const hasReportReference =
     boundReportId === undefined
-      ? hasBoundSubagentReportCandidate(input.attachments)
+      ? hasBoundSubagentReportCandidate(attachments)
       : Boolean(
           resolveBoundReplyReportId({
             text: trimmed,
-            attachments: input.attachments,
+            attachments,
             boundReportId,
           }),
         );
@@ -579,7 +585,7 @@ export function queueComposerMessage(input: QueueComposerMessageInput): QueueCom
   const item: QueuedComposerMessage = {
     id: generateMessageId(),
     text: trimmed,
-    attachments: input.attachments,
+    attachments,
     ...(input.topicReply ? { topicReply: input.topicReply } : {}),
     ...(inlinedReportBinding ? { boundReportId: inlinedReportBinding } : {}),
     ...(reportResolutionScope ? { reportResolutionScope } : {}),
@@ -760,7 +766,8 @@ export function openComposerAttachment(input: OpenComposerAttachmentInput): void
   if (
     input.attachment.kind === "file" ||
     input.attachment.kind === "workspace_file" ||
-    input.attachment.kind === "quote"
+    input.attachment.kind === "quote" ||
+    input.attachment.kind === "mention_target"
   ) {
     return;
   }

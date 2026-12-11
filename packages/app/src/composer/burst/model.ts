@@ -264,14 +264,25 @@ function actionsFor<A>(scope: string) {
       if (destination === boxes.selected || !boxes.byDestination.has(destination)) return;
       writeBoxes(scope, { ...boxes, selected: destination });
     },
-    edit(id: string, text: string): void {
+    edit(id: string, text: string, attachments?: A[]): void {
       const previous = current();
       const segment = previous.segments.find((candidate) => candidate.id === id);
-      if (!segment || segment.text === text || !hasContent({ ...segment, text })) return;
+      if (!segment) return;
+      const nextAttachments = attachments ?? segment.attachments;
+      if (segment.text === text && nextAttachments === segment.attachments) return;
+      if (!hasContent({ text, attachments: nextAttachments })) {
+        const segments = previous.segments.filter((candidate) => candidate.id !== id);
+        updateSelected({
+          segments,
+          previous,
+          groupId: segments.length ? previous.groupId : null,
+        });
+        return;
+      }
       updateSelected({
         groupId: previous.groupId,
         segments: previous.segments.map((candidate) =>
-          candidate === segment ? { ...segment, text } : candidate,
+          candidate === segment ? { ...segment, text, attachments: nextAttachments } : candidate,
         ),
         previous,
       });

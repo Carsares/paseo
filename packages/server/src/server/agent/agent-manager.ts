@@ -1,3 +1,18 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { MentionOperatorInput } from "@getpaseo/protocol/entity-mentions";
+import type { MentionRuntime } from "../plugins/entity-mentions.js";
+import {
+  MentionGrantStore,
+  redactMentionGrantText,
+  redactMentionGrantTextChunk,
+} from "./mention-grant-store.js";
+import { stripMentionTargets, withMentionTargets } from "./prompt-attachments.js";
+import { getFrontendMentionIngress } from "./agent-prompt.js";
+import {
+  resolveTopicPromptAttachments,
+  type TopicUploadAccess,
+} from "../topic-threads/uploaded-attachments.js";
+import type { AgentPromptSource } from "./agent-messages/envelope.js";
 import type { MainControlAutopilotScope } from "@getpaseo/protocol/messages";
 import type { ProviderFailoverService } from "./failover/failover-service.js";
 import {
@@ -249,7 +264,11 @@ import {
   AGENT_STREAM_COALESCE_DEFAULT_WINDOW_MS,
   AgentStreamCoalescer,
 } from "./agent-stream-coalescer.js";
-import { limitAgentTimelineItemContent } from "./agent-timeline-content.js";
+import {
+  limitAgentTimelineItemContent,
+  redactMentionGrantFields,
+  redactProviderTraceFields,
+} from "./agent-timeline-content.js";
 import {
   AgentRunState,
   ForegroundPromptStart,
@@ -408,6 +427,10 @@ const STORED_AGENT_CAPABILITIES: AgentCapabilityFlags = {
   supportsRewindBoth: false,
 };
 
+function commitMentionPrompt(commit?: () => void) {
+  commit?.();
+}
+
 type TimeoutResult = "completed" | "timed_out";
 
 function submittedPromptText(prompt: AgentPromptInput): string {
@@ -560,7 +583,10 @@ function attachTurnTopicAttributionToEvent(
   };
 }
 
+const mentionDelegation = Symbol("mentionDelegation");
+
 type ForegroundRunMetadata = AgentRunOptions & {
+  [mentionDelegation]?: MentionTurnContext;
   assertIdleMainControl?: () => void;
   [directHumanPrompt]?: true;
   [verifiedParentReport]?: true;
@@ -1169,6 +1195,31 @@ export type ReadPublishedSeatCatalog = (
   cwd: string,
 ) => ProviderCatalog | undefined;
 
+interface MentionTurnContext {
+  workspaceId: string;
+  topicKey: string;
+  ownerId: string;
+  ownerSession: AgentSession;
+  generation: object;
+  session: AgentSession;
+  tokens: readonly string[];
+  images: readonly string[];
+}
+
+const verifiedMentionDelegator = new AsyncLocalStorage<
+  | undefined
+  | {
+      agentId: string;
+      snapshot?: MentionTurnContext;
+    }
+>();
+
+interface QueuedMentionDelegation {
+  recipientId: string;
+  snapshot: MentionTurnContext;
+  expiresAt: number;
+}
+
 export interface AgentManagerOptions {
   pluginLifecycle?: PluginLifecycle;
   serverId?: string;
@@ -1613,6 +1664,42 @@ interface ReplayedTimelineRow {
   row: AgentTimelineRow;
 }
 
+function redactReplayMentionGrants(rows: Extract<AgentStreamEvent, { type: "timeline" }>[]): void {
+  let previous: (typeof rows)[number] | undefined;
+  let pending = "";
+  const finish = () => {
+    if (pending && previous) {
+      const item = previous.item;
+      if (item.type === "assistant_message" || item.type === "reasoning") {
+        previous.item = { ...item, text: item.text + pending };
+      }
+    }
+    pending = "";
+  };
+
+  for (const row of rows) {
+    const { item } = row;
+    if (
+      !previous ||
+      previous.turnId !== row.turnId ||
+      previous.topicKey !== row.topicKey ||
+      previous.taskId !== row.taskId ||
+      previous.rootMessageId !== row.rootMessageId ||
+      (!continuesAssistantMessage(previous, row) &&
+        !(previous.item.type === "reasoning" && item.type === "reasoning"))
+    )
+      finish();
+
+    if (item.type === "assistant_message" || item.type === "reasoning") {
+      const projection = redactMentionGrantTextChunk(pending + item.text);
+      row.item = { ...item, text: projection.text };
+      pending = projection.pending;
+    }
+    previous = row;
+  }
+  finish();
+}
+
 function providerHistoryEntries(event: AgentStreamEvent): ProviderHistoryEntry[] {
   if (event.type === "timeline") {
     return projectAgentMessages(event.item).map((item) => ({
@@ -1667,11 +1754,18 @@ function attachManagedTurnIdentity(
   }
 }
 
+function projectPermissionEvent(event: AgentStreamEvent): AgentStreamEvent {
+  return event.type === "permission_requested" || event.type === "permission_resolved"
+    ? redactMentionGrantFields(event)
+    : event;
+}
+
 function limitAgentStreamEventContent(event: AgentStreamEvent, agentId: string): AgentStreamEvent {
   if (event.type === "turn_failed" && !event.turnId && "conversationLimit" in event) {
     // A guessed turn ID cannot establish which turn the provider limit applies to.
     return { ...event, conversationLimit: undefined };
   }
+  if (event.type === "turn_failed") return { ...event, error: redactMentionGrantText(event.error) };
   if (event.type !== "timeline") return event;
   const item = event.item;
   const rendered = item.type === "user_message" ? cleanProviderPromptItem(item, agentId) : item;
@@ -1682,7 +1776,7 @@ function cleanProviderPromptItem(
   item: Extract<AgentTimelineItem, { type: "user_message" }>,
   agentId: string,
 ): typeof item {
-  const text = stripMainControlPromptHeader(item.text, agentId);
+  const text = stripMainControlPromptHeader(stripMentionTargets(item.text), agentId);
   const clean = stripContextHandoffEnvelope(text);
   // Keep an envelope-only block recognizable so the projection can drop it.
   return { ...item, text: clean.trim() ? clean : text };
@@ -2134,6 +2228,9 @@ export class AgentManager {
   private readonly contextHandoffs = new Map<string, PendingContextHandoff>();
   private readonly providerSwitches = new Set<string>();
   private readonly scheduledProviderSwitches = new Map<string, Promise<void>>();
+  private mentionGrants?: MentionGrantStore;
+  private readonly mentionTurns = new Map<string, MentionTurnContext>();
+  private readonly queuedMentionDelegations = new Map<string, QueuedMentionDelegation>();
   private readonly pluginLifecycle: PluginLifecycle | undefined;
   private readonly archivedForkContexts = new Map<
     string,
@@ -2459,6 +2556,7 @@ export class AgentManager {
 
   constructor(options: AgentManagerOptions) {
     this.pluginLifecycle = options.pluginLifecycle;
+
     this.serverId = options.serverId;
     this.pluginAgentTools = options.pluginAgentTools;
     this.timelineStore = options.timelineStore ?? new InMemoryAgentTimelineStore();
@@ -3570,6 +3668,7 @@ export class AgentManager {
           events.push({ ...event, item });
         }
       }
+      redactReplayMentionGrants(events);
       await this.restoreReportSummaries(record.id, handle, events);
       return events;
     } finally {
@@ -4358,8 +4457,7 @@ export class AgentManager {
         publishWhenReady: true,
       });
       for (const event of imported.providerSubagentEvents ?? []) {
-        const update = this.providerSubagents.apply(agent.id, event.provider, event.event);
-        this.dispatch({ type: "provider_subagent", event: update });
+        this.dispatchProviderSubagentUpdate(agent.id, event.provider, event.event);
       }
       return agent;
     } finally {
@@ -4829,12 +4927,11 @@ export class AgentManager {
       if (subagent.status !== "running") {
         continue;
       }
-      const event = this.providerSubagents.apply(parentAgentId, subagent.provider, {
+      this.dispatchProviderSubagentUpdate(parentAgentId, subagent.provider, {
         type: "upsert",
         id: subagent.id,
         status: "canceled",
       });
-      this.dispatch({ type: "provider_subagent", event });
     }
   }
 
@@ -11566,6 +11663,348 @@ export class AgentManager {
     });
   }
 
+  bindMentionRuntime(runtime: MentionRuntime) {
+    this.mentionGrants ??= new MentionGrantStore(runtime);
+  }
+
+  withVerifiedMentionDelegator<T>(agentId: string | undefined, operation: () => T): T {
+    const context = agentId ? { agentId, snapshot: this.mentionTurns.get(agentId) } : undefined;
+    return verifiedMentionDelegator.run(context, operation);
+  }
+
+  captureInitialMentionDelegation(ownerId: string): AgentRunOptions | undefined {
+    const snapshot = this.verifiedMentionSnapshot(ownerId);
+    if (snapshot) return this.withMentionDelegation(snapshot);
+  }
+
+  private verifiedMentionSnapshot(ownerId: string) {
+    const verified = verifiedMentionDelegator.getStore();
+    if (verified?.agentId !== ownerId || verified.snapshot?.ownerId !== ownerId) return;
+    return verified.snapshot;
+  }
+
+  captureQueuedMentionDelegation(
+    ownerId: string,
+    recipientId: string,
+    messageId: string,
+    scope?: Pick<MentionTurnContext, "workspaceId"> & {
+      mainAgentId: string;
+      taskId?: string;
+      rootMessageId: string;
+    },
+    requiresExplicitTopic = false,
+  ) {
+    const snapshot = this.verifiedMentionSnapshot(ownerId);
+    if (!snapshot || (requiresExplicitTopic && !scope)) return;
+    if (scope && !this.matchesMentionDelegationScope(scope, snapshot)) return;
+    const now = Date.now();
+    for (const [id, entry] of this.queuedMentionDelegations) {
+      if (entry.expiresAt <= now) this.queuedMentionDelegations.delete(id);
+    }
+    this.queuedMentionDelegations.set(messageId, {
+      recipientId,
+      snapshot,
+      expiresAt: now + 10 * 60_000,
+    });
+  }
+
+  private matchesMentionDelegationScope(
+    scope: { workspaceId: string; mainAgentId: string; taskId?: string; rootMessageId: string },
+    snapshot: MentionTurnContext,
+  ): boolean {
+    return (
+      scope.workspaceId === snapshot.workspaceId &&
+      scope.mainAgentId === snapshot.ownerId &&
+      normalizeTopicAttribution(scope)?.topicKey === snapshot.topicKey
+    );
+  }
+
+  private withMentionDelegation(context?: MentionTurnContext): ForegroundRunMetadata {
+    return { [mentionDelegation]: context };
+  }
+
+  async executeMentionOperator(input: MentionOperatorInput) {
+    const context = this.mentionTurns.get(input.agentId);
+    if (
+      !this.mentionGrants ||
+      !context ||
+      !(await this.isCurrentMentionContext(input.agentId, context))
+    )
+      throw new Error("Contact grant is invalid or expired");
+    const owner = this.mentionTurns.get(context.ownerId);
+    if (owner?.generation !== context.generation || !owner.tokens.includes(input.grantToken))
+      throw new Error("Contact grant is invalid or expired");
+    return this.mentionGrants.execute(input, context, context.tokens);
+  }
+
+  private async isCurrentMentionContext(agentId: string, context: MentionTurnContext) {
+    const workspace = await this.workspaceRegistry?.get(context.workspaceId);
+    const caller = this.agents.get(agentId);
+    const owner = this.agents.get(context.ownerId);
+    const ownerContext = this.mentionTurns.get(context.ownerId);
+    return Boolean(
+      workspace &&
+      !workspace.archivedAt &&
+      caller?.workspaceId === context.workspaceId &&
+      caller.session === context.session &&
+      !caller.background &&
+      !caller.internal &&
+      !this.isArchivedOrArchiving(agentId, undefined) &&
+      owner?.workspaceId === context.workspaceId &&
+      owner.session === context.ownerSession &&
+      !this.isArchivedOrArchiving(context.ownerId, undefined) &&
+      this.mentionTurns.get(agentId) === context &&
+      ownerContext?.generation === context.generation &&
+      ownerContext.topicKey === context.topicKey &&
+      (owner.id === caller.id ||
+        (isMainControlAgentLabels(owner.labels) &&
+          this.localHierarchyParentId(caller.labels) === owner.id)),
+    );
+  }
+
+  private async prepareMentionProviderPrompt(
+    agent: ActiveManagedAgent,
+    prompt: AgentPromptInput,
+    promptStart?: ForegroundPromptStart,
+    options?: ForegroundRunMetadata,
+    topicKey?: string,
+    steering = false,
+    providerPrompt = prompt,
+  ): Promise<{ prompt: AgentPromptInput; commit?: () => void }> {
+    const grants = this.mentionGrants;
+    const { workspaceId, session } = agent;
+    if (!grants || !workspaceId || agent.background || agent.internal)
+      return { prompt: providerPrompt };
+    const messages = parseAgentMessages(submittedPromptText(prompt));
+    const source = messages?.length === 1 ? messages[0].source : undefined;
+    const previous = this.mentionTurns.get(agent.id);
+    const uploads = this.humanMentionUploads(messages, promptStart, options);
+    const context = uploads
+      ? await this.issueMentionContext({
+          grants,
+          agent,
+          prompt,
+          scope: this.humanMentionScope(
+            workspaceId,
+            session,
+            previous,
+            topicKey,
+            steering,
+            options,
+          ),
+          previous,
+          uploads,
+          options,
+        })
+      : await this.inheritMentionContext(
+          agent,
+          workspaceId,
+          source,
+          topicKey,
+          options,
+          options?.clientMessageId ?? messages?.[0]?.id,
+        );
+    if (
+      !context &&
+      !uploads &&
+      this.keepsMentionContextForChildReport(agent, grants, previous, source, topicKey)
+    )
+      return { prompt: providerPrompt };
+    const targets = context ? grants.forScope(context.tokens, context) : [];
+    return {
+      prompt:
+        context && targets.length
+          ? withMentionTargets(providerPrompt, targets, context.images)
+          : providerPrompt,
+      commit: () => {
+        if (this.mentionTurns.get(agent.id) !== previous) return;
+        if (context && targets.length) this.mentionTurns.set(agent.id, context);
+        else this.mentionTurns.delete(agent.id);
+      },
+    };
+  }
+
+  private humanMentionUploads(
+    messages: ReturnType<typeof parseAgentMessages>,
+    promptStart?: ForegroundPromptStart,
+    options?: ForegroundRunMetadata,
+  ): TopicUploadAccess | undefined {
+    if (
+      !isHumanForegroundPrompt(promptStart) ||
+      options?.recoveryIntent ||
+      options?.turnAuthorization ||
+      messages?.some((message) => message.source)
+    )
+      return;
+    return getFrontendMentionIngress();
+  }
+
+  private humanMentionScope(
+    workspaceId: string,
+    session: AgentSession,
+    previous: MentionTurnContext | undefined,
+    topicKey: string | undefined,
+    steering: boolean,
+    options: ForegroundRunMetadata | undefined,
+  ) {
+    const currentTopic = steering && previous?.session === session ? previous.topicKey : undefined;
+    return {
+      workspaceId,
+      topicKey: topicKey ?? currentTopic ?? `msg:${options?.clientMessageId ?? randomUUID()}`,
+    };
+  }
+
+  private async issueMentionContext({
+    grants,
+    agent,
+    prompt,
+    scope,
+    previous,
+    uploads,
+    options,
+  }: {
+    grants: MentionGrantStore;
+    agent: ActiveManagedAgent;
+    prompt: AgentPromptInput;
+    scope: Pick<MentionTurnContext, "workspaceId" | "topicKey">;
+    previous?: MentionTurnContext;
+    uploads: TopicUploadAccess;
+    options?: ForegroundRunMetadata;
+  }): Promise<MentionTurnContext | undefined> {
+    const { session } = agent;
+    const sameTopic =
+      previous?.session === session &&
+      previous.topicKey === scope.topicKey &&
+      previous.workspaceId === scope.workspaceId &&
+      previous.ownerId === agent.id;
+    const blocks = typeof prompt === "string" ? [] : prompt;
+    const mentions = blocks.flatMap((block) =>
+      block.type === "text" && "mention" in block && block.mention ? [block.mention] : [],
+    );
+    const issued = await Promise.all(
+      mentions.map((mention) => grants.issue(scope, mention).catch(() => null)),
+    );
+    const tokens = [
+      ...(sameTopic ? grants.forScope(previous.tokens, scope).map(({ token }) => token) : []),
+      ...issued.filter((token): token is string => token !== null),
+    ];
+    if (!tokens.length) return;
+
+    const images = await this.verifiedMentionImages(
+      blocks,
+      uploads,
+      options?.imageAttachments ?? [],
+      sameTopic ? previous.images : [],
+    );
+    return {
+      ...scope,
+      ownerId: agent.id,
+      ownerSession: session,
+      generation: sameTopic ? previous.generation : {},
+      session,
+      tokens,
+      images,
+    };
+  }
+
+  private async verifiedMentionImages(
+    blocks: Exclude<AgentPromptInput, string>,
+    uploads: TopicUploadAccess,
+    saved: NonNullable<AgentRunOptions["imageAttachments"]>,
+    previous: readonly string[],
+  ): Promise<string[]> {
+    const attachments = blocks.filter((block) => block.type === "uploaded_file");
+    const stored = await Promise.allSettled(saved.map((image) => uploads.lookup(image.id)));
+    const registered = stored.flatMap((result) =>
+      result.status === "fulfilled" && result.value ? [result.value] : [],
+    );
+    const paths = await Promise.allSettled(
+      [...attachments, ...registered].map(async (attachment) => {
+        const verified = await resolveTopicPromptAttachments([attachment], uploads);
+        if (verified.imageAttachments.length) return attachment.path;
+        return undefined;
+      }),
+    );
+    const verifiedPaths = paths.flatMap((result) =>
+      result.status === "fulfilled" && result.value ? [result.value] : [],
+    );
+    return [...new Set([...previous, ...verifiedPaths])];
+  }
+
+  private async inheritMentionContext(
+    agent: ActiveManagedAgent,
+    workspaceId: string,
+    source: AgentPromptSource | null | undefined,
+    topicKey: string | undefined,
+    options: ForegroundRunMetadata | undefined,
+    messageId: string | undefined,
+  ): Promise<MentionTurnContext | undefined> {
+    if (!this.isMentionDelegationSource(source, options)) return;
+    const senderId = source.agentId;
+    if (this.localHierarchyParentId(agent.labels) !== senderId) return;
+    const snapshot =
+      options?.[mentionDelegation] ?? this.queuedMentionSnapshot(agent.id, messageId);
+    if (!snapshot || snapshot.ownerId !== senderId || snapshot.workspaceId !== workspaceId) return;
+    if (!(await this.isMentionDelegationTopicCurrent(agent, snapshot, messageId))) return;
+    if (topicKey !== undefined && topicKey !== snapshot.topicKey) return;
+    const current = this.mentionTurns.get(senderId);
+    if (!current || current.generation !== snapshot.generation) return;
+    if (!(await this.isCurrentMentionContext(senderId, current))) return;
+    if (!isMainControlAgentLabels(this.agents.get(senderId)?.labels)) return;
+    const tokens = snapshot.tokens.filter((token) => current.tokens.includes(token));
+    return { ...snapshot, tokens, session: agent.session };
+  }
+
+  private isMentionDelegationSource(
+    source: AgentPromptSource | null | undefined,
+    options: ForegroundRunMetadata | undefined,
+  ): source is Extract<AgentPromptSource, { kind: "agent-message" }> {
+    return (
+      source?.kind === "agent-message" && !options?.recoveryIntent && !options?.turnAuthorization
+    );
+  }
+
+  private async isMentionDelegationTopicCurrent(
+    agent: ActiveManagedAgent,
+    snapshot: MentionTurnContext,
+    messageId: string | undefined,
+  ): Promise<boolean> {
+    const taskAdmission = currentTaskDispatchAdmission(messageId);
+    if (taskAdmission?.taskId && snapshot.topicKey !== `task:${taskAdmission.taskId}`) return false;
+    if (!messageId || !this.serverId || !this.topicDelegations) return true;
+    const scope = await this.topicDelegations.readDispatch({
+      agentId: agent.id,
+      serverId: this.serverId,
+      workspaceId: snapshot.workspaceId,
+      messageId,
+    });
+    return !scope || this.matchesMentionDelegationScope(scope, snapshot);
+  }
+
+  private queuedMentionSnapshot(recipientId: string, messageId: string | undefined) {
+    if (!messageId) return;
+    const entry = this.queuedMentionDelegations.get(messageId);
+    if (entry?.recipientId === recipientId && entry.expiresAt > Date.now()) return entry.snapshot;
+  }
+
+  private keepsMentionContextForChildReport(
+    agent: ActiveManagedAgent,
+    grants: MentionGrantStore,
+    previous: MentionTurnContext | undefined,
+    source: AgentPromptSource | null | undefined,
+    topicKey: string | undefined,
+  ): boolean {
+    // A completion or report from a child can arrive while a sibling is still using the grant.
+    return Boolean(
+      previous?.ownerId === agent.id &&
+      previous.session === agent.session &&
+      (source?.kind === "agent-message" || source?.kind === "agent-notification") &&
+      (topicKey === undefined || topicKey === previous.topicKey) &&
+      this.localHierarchyParentId(this.agents.get(source.agentId)?.labels) === agent.id &&
+      grants.forScope(previous.tokens, previous).length,
+    );
+  }
+
   private prepareProviderTurnPrompt(
     agent: ActiveManagedAgent,
     prompt: AgentPromptInput,
@@ -11881,14 +12320,26 @@ export class AgentManager {
         params.options,
       );
       const composed = this.prepareProviderTurnPrompt(agent, prompt, context, promptStart);
-      const providerPrompt = composed ? await composed : prompt;
+      const basePrompt = composed ? await composed : prompt;
+      const mentionPrompt = this.mentionGrants
+        ? await this.prepareMentionProviderPrompt(
+            agent,
+            prompt,
+            promptStart,
+            params.options,
+            this.resolveForegroundTurnTopicAttribution(agent, pendingRun, prompt, params.options)
+              ?.topicKey,
+            false,
+            basePrompt,
+          )
+        : { prompt: basePrompt };
       if (isExplicitParentReportingLabels(agent.labels)) {
         notification = await this.registerExceptionalParentFinish?.(agent);
       }
       if (this.topicDelegations && agent.workspaceId) {
         await this.recordPendingReportFollowup(agent, pendingRun, params.options);
       }
-      const decoratedPrompt = this.prepareParentReportPrompt(params, providerPrompt);
+      const decoratedPrompt = this.prepareParentReportPrompt(params, mentionPrompt.prompt);
       const options =
         context.developerUpdates || context.refreshSkills
           ? {
@@ -11903,6 +12354,7 @@ export class AgentManager {
         decoratedPrompt,
         ledger?.valid,
       );
+      commitMentionPrompt(mentionPrompt.commit);
       this.bindTurnFailoverProbe(
         params.options?.failoverProbeId,
         agentId,
@@ -14650,6 +15102,7 @@ export class AgentManager {
                 if (binding) this.topicSteeredTurns.add(binding);
               }
             };
+            let commitMentionSteer: (() => void) | undefined;
             const steer = (beforeProviderDispatch?: () => Promise<void>) => {
               const send = (providerPrompt: AgentPromptInput) => {
                 if (!isDirectHumanPrompt(options, promptStart, prompt))
@@ -14669,10 +15122,22 @@ export class AgentManager {
                 );
               };
               const topicPrompt = this.prepareTopicProviderPrompt(agent, prompt, promptStart);
-              if (!topicPrompt) return send(prompt);
-              return topicPrompt.then((providerPrompt) => {
+              if (!topicPrompt && !this.mentionGrants) return send(prompt);
+              return Promise.resolve(topicPrompt ?? prompt).then(async (base) => {
+                const mentionPrompt = this.mentionGrants
+                  ? await this.prepareMentionProviderPrompt(
+                      agent,
+                      prompt,
+                      promptStart,
+                      options,
+                      this.getTurnTopicAttribution(agentId, expectedTurnId)?.topicKey,
+                      true,
+                      base,
+                    )
+                  : { prompt: base };
                 assertSteerAllowed();
-                return send(providerPrompt);
+                commitMentionSteer = mentionPrompt.commit;
+                return send(mentionPrompt.prompt);
               });
             };
             let admission: SteerResult;
@@ -14699,6 +15164,7 @@ export class AgentManager {
               await onSteerDeclined?.();
             }
             if (admission.status === "accepted") {
+              commitMentionPrompt(commitMentionSteer);
               legacyReport?.accept();
               this.recordTaskDispatch(agent, options?.clientMessageId, expectedTurnId);
               await this.recordAcceptedSteer(
@@ -15842,7 +16308,7 @@ export class AgentManager {
 
   private peekPendingPermission(agent: ManagedAgent): AgentPermissionRequest | null {
     const iterator = agent.pendingPermissions.values().next();
-    return iterator.done ? null : iterator.value;
+    return iterator.done ? null : redactMentionGrantFields(iterator.value);
   }
 
   /**
@@ -16172,6 +16638,7 @@ export class AgentManager {
         if (event.type !== "timeline") continue;
         for (const item of projectAgentMessages(event.item)) history.push({ ...event, item });
       }
+      redactReplayMentionGrants(history);
       await this.restoreReportSummaries(agent.id, agent.persistence, history);
       rows = this.appendResetHistory(
         agent.id,
@@ -17443,6 +17910,14 @@ export class AgentManager {
     agent.unsubscribeSession = unsubscribe;
   }
 
+  private traceStreamEvent(
+    fields: { event: AgentStreamEvent; [key: string]: unknown },
+    message: string,
+  ): void {
+    if (!this.logger.isLevelEnabled("trace")) return;
+    this.logger.trace(redactProviderTraceFields(fields), message);
+  }
+
   private enqueueSessionEvent(agentId: string, event: AgentStreamEvent): void {
     const sourceSession = this.agents.get(agentId)?.session;
     if (
@@ -17452,7 +17927,7 @@ export class AgentManager {
         event.type === "thread_started")
     )
       this.autopilotPermissionActivity.set(sourceSession, {});
-    this.logger.trace(
+    this.traceStreamEvent(
       {
         agentId,
         provider: event.provider,
@@ -17483,7 +17958,7 @@ export class AgentManager {
         if (current.session == null || current.session !== sourceSession) {
           return;
         }
-        this.logger.trace(
+        this.traceStreamEvent(
           {
             agentId,
             provider: event.provider,
@@ -17536,8 +18011,7 @@ export class AgentManager {
     options?: HandleStreamEventOptions,
   ): Promise<void> {
     if (event.type === "provider_subagent") {
-      const update = this.providerSubagents.apply(agent.id, event.provider, event.event);
-      this.dispatch({ type: "provider_subagent", event: update });
+      this.dispatchProviderSubagentUpdate(agent.id, event.provider, event.event);
       return;
     }
     if (event.type === "background_work") {
@@ -17571,7 +18045,7 @@ export class AgentManager {
     }
     const turnId = getAgentStreamEventTurnId(event);
     const matchingWaiters = this.runs.getMatchingWaiters(agent, turnId);
-    this.logger.trace(
+    this.traceStreamEvent(
       {
         agentId: agent.id,
         provider: event.provider,
@@ -17591,10 +18065,10 @@ export class AgentManager {
       return;
     }
 
-    this.runs.notifyWaiters(matchingWaiters, event, {
+    this.runs.notifyWaiters(matchingWaiters, projectPermissionEvent(event), {
       terminal: isTurnTerminalEvent(event),
     });
-    this.logger.trace(
+    this.traceStreamEvent(
       {
         agentId: agent.id,
         provider: event.provider,
@@ -17606,6 +18080,16 @@ export class AgentManager {
       },
       "agent.manager.notify_waiters",
     );
+  }
+
+  private dispatchProviderSubagentUpdate(
+    parentAgentId: string,
+    provider: AgentProvider,
+    event: Parameters<ProviderSubagentStore["apply"]>[2],
+  ): void {
+    for (const update of this.providerSubagents.apply(parentAgentId, provider, event)) {
+      this.dispatch({ type: "provider_subagent", event: update });
+    }
   }
 
   private async resolveInitialPersistedTitle(
@@ -17841,12 +18325,12 @@ export class AgentManager {
     }
 
     await this.restoreReplayTopicStamps(agent, historyEntries);
-    await this.restoreReportSummaries(
-      agent.id,
-      agent.persistence,
-      historyEntries.flatMap((entry) => (entry.type === "row" ? [entry.event] : [])),
+    const replayedRows = historyEntries.flatMap((entry) =>
+      entry.type === "row" ? [entry.event] : [],
     );
-    verifyHistory?.(historyEntries.flatMap((entry) => (entry.type === "row" ? [entry.event] : [])));
+    redactReplayMentionGrants(replayedRows);
+    await this.restoreReportSummaries(agent.id, agent.persistence, replayedRows);
+    verifyHistory?.(replayedRows);
     this.agentStreamCoalescer.flushAndDiscard(agent.id);
     this.cancelContextHandoff(agent.id);
     if (!verifyHistory) await this.deleteCommittedTimeline(agent.id);
@@ -17861,9 +18345,8 @@ export class AgentManager {
       }
     }
     for (const event of providerSubagentEvents) {
-      const update = this.providerSubagents.apply(agent.id, event.provider, event.event);
-      if (broadcast) {
-        this.dispatch({ type: "provider_subagent", event: update });
+      for (const update of this.providerSubagents.apply(agent.id, event.provider, event.event)) {
+        if (broadcast) this.dispatch({ type: "provider_subagent", event: update });
       }
     }
     for (const entry of this.excludeHistoryPrefix(prefix, historyEntries)) {
@@ -17983,23 +18466,24 @@ export class AgentManager {
     // The replay is the timeline, so drop the rows a previous hydration committed.
     // Keeping them would leave getTimelineRows reading one copy per hydration.
     await this.restoreReplayTopicStamps(agent, historyEntries);
-    await this.restoreReportSummaries(
-      agent.id,
-      agent.persistence,
-      historyEntries.flatMap((entry) => (entry.type === "row" ? [entry.event] : [])),
+    const replayedRows = historyEntries.flatMap((entry) =>
+      entry.type === "row" ? [entry.event] : [],
     );
+    redactReplayMentionGrants(replayedRows);
+    await this.restoreReportSummaries(agent.id, agent.persistence, replayedRows);
     await this.deleteCommittedTimeline(agent.id);
     const prefix = await this.seedTimelinePrefix(agent.id);
 
     const timelineEvents: ReplayedTimelineRow[] = [];
     const providerSubagentEvents: AgentManagerEvent[] = [];
     for (const event of historySubagentEvents) {
-      const update = this.providerSubagents.apply(agent.id, event.provider, event.event);
-      const managerEvent: AgentManagerEvent = { type: "provider_subagent", event: update };
-      if (deferredBroadcast) {
-        providerSubagentEvents.push(managerEvent);
-      } else if (broadcast) {
-        this.dispatch(managerEvent);
+      for (const update of this.providerSubagents.apply(agent.id, event.provider, event.event)) {
+        const managerEvent: AgentManagerEvent = { type: "provider_subagent", event: update };
+        if (deferredBroadcast) {
+          providerSubagentEvents.push(managerEvent);
+        } else if (broadcast) {
+          this.dispatch(managerEvent);
+        }
       }
     }
     for (const entry of this.excludeHistoryPrefix(prefix, historyEntries)) {
@@ -18145,7 +18629,7 @@ export class AgentManager {
     }
 
     this.runs.notifyAgentWaiters(agent, event);
-    this.logger.trace(
+    this.traceStreamEvent(
       {
         agentId,
         provider: event.provider,
@@ -18193,7 +18677,9 @@ export class AgentManager {
         this.traceCoalescerBuffered(agent, event, eventTurnId);
         return false;
       }
-      this.agentStreamCoalescer.flushFor(agent.id);
+      this.agentStreamCoalescer.flushFor(agent.id, {
+        finishText: event.type === "timeline" || isTurnTerminalEvent(event),
+      });
     }
 
     if (event.type === "assistant_messages_removed") {
@@ -18451,7 +18937,7 @@ export class AgentManager {
     turnId: string | undefined,
     isForegroundEvent: boolean,
   ): void {
-    this.logger.trace(
+    this.traceStreamEvent(
       {
         agentId: agent.id,
         provider: event.provider,
@@ -18471,7 +18957,7 @@ export class AgentManager {
     event: AgentStreamEvent,
     turnId: string | undefined,
   ): void {
-    this.logger.trace(
+    this.traceStreamEvent(
       {
         agentId: agent.id,
         provider: event.provider,
@@ -18489,7 +18975,7 @@ export class AgentManager {
     turnId: string | undefined,
     flags: StreamEventFlags,
   ): void {
-    this.logger.trace(
+    this.traceStreamEvent(
       {
         agentId: agent.id,
         provider: event.provider,
@@ -20031,7 +20517,7 @@ export class AgentManager {
   }
 
   private async flushTasks(options: { includeAgentRegistrations: boolean }): Promise<void> {
-    this.agentStreamCoalescer.flushAll();
+    this.agentStreamCoalescer.flushAll({ finishText: options.includeAgentRegistrations });
     // Drain tasks, including tasks spawned while awaiting.
     while (
       this.backgroundTasks.size > 0 ||
@@ -20073,6 +20559,7 @@ export class AgentManager {
       timestamp?: string;
     },
   ): void {
+    event = projectPermissionEvent(event);
     if (event.type === "timeline") {
       event = {
         ...event,
@@ -20080,7 +20567,7 @@ export class AgentManager {
       };
     }
     const agent = this.agents.get(agentId);
-    this.logger.trace(
+    this.traceStreamEvent(
       {
         agentId,
         provider: event.provider,

@@ -1,4 +1,8 @@
 import type {
+  MentionAttachmentMetadata,
+  MentionIdentity,
+} from "@getpaseo/protocol/entity-mentions";
+import type {
   AgentAttachment,
   ForgeSearchItem,
   UploadedFileAttachment,
@@ -123,11 +127,26 @@ export interface QuoteComposerAttachment extends QuoteTopicSourceMetadata {
   label?: string;
 }
 
+export interface MentionTokenRange {
+  start: number;
+  end: number;
+}
+
+export interface MentionTargetComposerAttachment {
+  kind: "mention_target";
+  id: string;
+  mention: MentionAttachmentMetadata;
+  identities: readonly MentionIdentity[];
+  /** Exact `@displayName` spans in composer text that were explicitly selected for this target. */
+  ranges: readonly MentionTokenRange[];
+}
+
 export type UserComposerAttachment =
   | { kind: "image"; metadata: AttachmentMetadata }
   | { kind: "file"; attachment: UploadedFileAttachment }
   | WorkspaceFileComposerAttachment
   | QuoteComposerAttachment
+  | MentionTargetComposerAttachment
   | PluginResourceComposerAttachment
   | { kind: "forge_issue"; item: ForgeSearchItem }
   | { kind: "forge_change_request"; item: ForgeSearchItem }

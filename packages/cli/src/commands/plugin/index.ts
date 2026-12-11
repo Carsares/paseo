@@ -1,4 +1,5 @@
 import path from "node:path";
+import { createPluginExecCommand } from "./exec.js";
 import { expandUserPath } from "../../classify.js";
 import { createInterface } from "node:readline/promises";
 import { reviewPluginUpdates, type UpdateOutcome } from "./update.js";
@@ -263,5 +264,6 @@ export function createPluginCommand(): Command {
   addJsonAndDaemonHostOptions(
     plugin.command("remove").description("Remove plugin configuration").argument("<id>"),
   ).action(withOutput(remove));
+  plugin.addCommand(createPluginExecCommand());
   return plugin;
 }

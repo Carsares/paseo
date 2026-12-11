@@ -551,12 +551,18 @@ export async function createAgentCommand(
   input: CreateAgentCommandInput,
   options?: Pick<CreateAgentOptions, "inheritParentWorkspace">,
 ): Promise<CreateAgentCommandResult> {
+  const initialMentionDelegation =
+    input.kind === "mcp" && input.callerAgentId
+      ? dependencies.agentManager.captureInitialMentionDelegation(input.callerAgentId)
+      : undefined;
   if (input.callerAgentId) await validateCreateCaller(dependencies, input.callerAgentId);
   const resolved =
     input.kind === "session"
       ? await resolveSessionCreateAgent(dependencies, input, options)
       : await resolveMcpCreateAgent(dependencies, input);
 
+  if (initialMentionDelegation)
+    resolved.runOptions = { ...resolved.runOptions, ...initialMentionDelegation };
   applyCreateLabelPolicy(resolved.createOptions.labels, input);
   if (input.kind === "session" && input.workspaceRole === "main") {
     return dependencies.agentManager.withWorkspaceMainCreation(

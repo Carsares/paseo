@@ -39,8 +39,14 @@ function fields(value: unknown): Record<string, unknown> {
 function attachmentName(value: unknown): string | undefined {
   const source = fields(value);
   const attachment = fields(source.attachment);
+  const mention = fields(source.mention);
+  const mentionDisplayName =
+    typeof mention.displayName === "string" && mention.displayName.trim()
+      ? `@${mention.displayName.trim()}`
+      : undefined;
   const name = [
     typeof value === "string" ? value : undefined,
+    mentionDisplayName,
     source.label,
     source.title,
     source.fileName,

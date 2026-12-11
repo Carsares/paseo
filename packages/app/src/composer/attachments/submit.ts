@@ -12,6 +12,13 @@ import {
   buildLegacyGitHubAttachmentFromSearchItem,
 } from "@/utils/review-attachments";
 import { workspaceFileAttachmentToAgentAttachment } from "@/attachments/workspace-file";
+import {
+  describeMentionTargetAttachment,
+  mentionTargetAttachmentToAgentAttachment,
+  reconcileBurstPartMentions,
+  reconcileBurstSegmentsMentions,
+  shiftMentionAttachmentRanges,
+} from "@/composer/entity-mentions";
 import { pluginResourceAttachmentToAgentAttachment } from "@/plugins/attachments";
 
 export type ComposerAttachmentSubmitFormat = "forge" | "legacy-github";
@@ -26,6 +33,8 @@ export function describeBurstAttachment(attachment: ComposerAttachment): string 
       return attachment.path;
     case "quote":
       return attachment.label || attachment.text.trim().split("\n", 1)[0].slice(0, 80);
+    case "mention_target":
+      return describeMentionTargetAttachment(attachment);
     case "plugin_resource":
       return attachment.item.title;
     case "browser_element":
@@ -125,12 +134,32 @@ function singleBurstPayload<A>(part: BurstInput<A> | undefined) {
   };
 }
 
+function resolveBurstPartTextShift(input: {
+  partText: string;
+  body: string;
+  partOffset: number;
+  headingLength: number;
+}): number {
+  if (!input.body.trim()) return 0;
+  const bodyStart = input.partOffset + input.headingLength + 1;
+  if (input.body === input.partText) {
+    return bodyStart;
+  }
+  const leadingTrim = input.partText.length - input.partText.trimStart().length;
+  const trimmedBodyOffset = input.body.length - input.partText.trim().length;
+  return bodyStart + trimmedBodyOffset - leadingTrim;
+}
+
 export function buildComposerBurstPayload<A extends ComposerAttachment>(
   segments: readonly BurstSegment<A>[],
   tail: BurstInput<A>,
   options: ComposerBurstPayloadOptions = {},
 ): { text: string; attachments: A[]; count: number } {
-  const parts = [...segments, tail].filter((part) => part.text.trim() || part.attachments.length);
+  const reconciledSegments = reconcileBurstSegmentsMentions(segments);
+  const reconciledTail = reconcileBurstPartMentions(tail);
+  const parts = [...reconciledSegments, reconciledTail].filter(
+    (part) => part.text.trim() || part.attachments.length,
+  );
   if (parts.length <= 1) return singleBurstPayload(parts[0]);
 
   const deliveredParts = parts.flatMap((part) => {
@@ -147,21 +176,38 @@ export function buildComposerBurstPayload<A extends ComposerAttachment>(
   // Positions are one-based within each group, including images decoded from topic thread uploads.
   const positions = { history: 0, image: 0, attachment: 0 };
   const attachments: A[] = [];
-  const text = deliveredParts
-    .map(({ body, delivered }, index) => {
-      const labels = delivered.flatMap(({ attachment, references }) => {
-        attachments.push(attachment);
-        return references.map(({ group, name }) => {
-          const position = ++positions[group];
-          return `${BURST_GROUP_LABELS[group]} #${position}: ${JSON.stringify(name)}`;
-        });
+  const renderedParts: string[] = [];
+  let partOffset = 0;
+
+  for (let index = 0; index < deliveredParts.length; index += 1) {
+    const { part, body, delivered } = deliveredParts[index]!;
+    const heading = `Part ${index + 1}:`;
+    const hasBody = body.trim().length > 0;
+    const textShift = resolveBurstPartTextShift({
+      partText: part.text,
+      body,
+      partOffset,
+      headingLength: heading.length,
+    });
+    const labels = delivered.flatMap(({ attachment, references }) => {
+      const shiftedAttachment =
+        attachment.kind === "mention_target" && hasBody
+          ? shiftMentionAttachmentRanges([attachment], textShift)[0]!
+          : attachment;
+      attachments.push(shiftedAttachment);
+      return references.map(({ group, name }) => {
+        const position = ++positions[group];
+        return `${BURST_GROUP_LABELS[group]} #${position}: ${JSON.stringify(name)}`;
       });
-      const heading = `Part ${index + 1}:`;
-      const blocks = [body.trim() ? `${heading}\n${body}` : heading];
-      if (labels.length) blocks.push(labels.map((label) => `- ${label}`).join("\n"));
-      return blocks.join("\n\n");
-    })
-    .join("\n\n");
+    });
+    const blocks = [hasBody ? `${heading}\n${body}` : heading];
+    if (labels.length) blocks.push(labels.map((label) => `- ${label}`).join("\n"));
+    const rendered = blocks.join("\n\n");
+    renderedParts.push(rendered);
+    partOffset += rendered.length + 2;
+  }
+
+  const text = renderedParts.join("\n\n");
   return { text, attachments, count: deliveredParts.length };
 }
 
@@ -208,6 +254,11 @@ export function splitComposerAttachmentsForSubmit(
 
     if (attachment.kind === "workspace_file") {
       agentAttachments.push(workspaceFileAttachmentToAgentAttachment(attachment));
+      continue;
+    }
+
+    if (attachment.kind === "mention_target") {
+      agentAttachments.push(mentionTargetAttachmentToAgentAttachment(attachment));
       continue;
     }
 

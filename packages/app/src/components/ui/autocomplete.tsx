@@ -20,6 +20,8 @@ import {
   Sparkles,
   SquarePen,
   SquareSlash,
+  User,
+  Users,
 } from "lucide-react-native";
 import type { MatchRange } from "@getpaseo/protocol/search/text-match";
 import { useIsCompactFormFactor } from "@/constants/layout";
@@ -37,7 +39,9 @@ export type AutocompleteOptionIcon =
   | "archive"
   | "new-draft"
   | "file"
-  | "directory";
+  | "directory"
+  | "person"
+  | "group";
 
 export interface AutocompleteOption {
   id: string;
@@ -47,8 +51,10 @@ export interface AutocompleteOption {
   labelMatches?: readonly MatchRange[];
   argumentHint?: string;
   description?: string;
-  /** Where the option comes from, when that is not the provider itself: `Skill`, `Paseo`, a plugin. */
+  /** Where the option comes from, when that is not the provider itself: `Skill`, `Paseo`, a plugin, or a mention channel. */
   tag?: string;
+  /** Secondary metadata badge (e.g. mention delivery confirmation policy). */
+  secondaryTag?: string;
 }
 
 /** What the list shows in place of options. */
@@ -73,6 +79,8 @@ const ROW_ICONS = {
   "new-draft": withUnistyles(SquarePen, mutedIconColorMapping),
   file: withUnistyles(File, mutedIconColorMapping),
   directory: withUnistyles(Folder, mutedIconColorMapping),
+  person: withUnistyles(User, mutedIconColorMapping),
+  group: withUnistyles(Users, mutedIconColorMapping),
 } satisfies Record<AutocompleteOptionIcon, unknown>;
 const ErrorIcon = withUnistyles(CircleAlert, mutedIconColorMapping);
 const ThemedLoadingSpinner = withUnistyles(LoadingSpinner, mutedIconColorMapping);
@@ -143,7 +151,12 @@ const AutocompleteRow = memo(function AutocompleteRow({
       <Text style={styles.itemDescription} numberOfLines={1}>
         {description ?? ""}
       </Text>
-      {option.tag ? <StatusBadge label={option.tag} size="xs" /> : null}
+      {option.tag || option.secondaryTag ? (
+        <View style={styles.itemBadges}>
+          {option.tag ? <StatusBadge label={option.tag} size="xs" /> : null}
+          {option.secondaryTag ? <StatusBadge label={option.secondaryTag} size="xs" /> : null}
+        </View>
+      ) : null}
     </Pressable>
   );
 });
@@ -483,6 +496,12 @@ const styles = StyleSheet.create((theme: Theme) => ({
     minWidth: 0,
     color: theme.colors.foregroundMuted,
     fontSize: theme.fontSize.sm,
+  },
+  itemBadges: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexShrink: 0,
+    gap: theme.spacing[1],
   },
   statusRow: {
     flexDirection: "row",
