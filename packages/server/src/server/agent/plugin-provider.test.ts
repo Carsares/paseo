@@ -15,6 +15,7 @@ import type {
   ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
 import { sendPreparedPromptToAgent } from "./agent-prompt.js";
+import { buildAgentPrompt, withMentionTargets } from "./prompt-attachments.js";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { describe, expect, test } from "vitest";
 import { createTestLogger } from "../../test-utils/test-logger.js";
@@ -3313,6 +3314,102 @@ test.each(["goose", "hermes"])(
     }
   },
 );
+
+test("delivers separated mention text and unchanged images on the ACP wire used by Antigravity", async () => {
+  const received: unknown[] = [];
+  const registration = runAcpProvider({
+    id: "test-acp-prompt-spacing",
+    label: "Test ACP Prompt Spacing",
+    connector() {
+      let controller!: ReadableStreamDefaultController<AcpStreamMessage>;
+      const readable = new ReadableStream<AcpStreamMessage>({
+        start(stream) {
+          controller = stream;
+        },
+      });
+      const writable = new WritableStream<AcpStreamMessage>({
+        write(message) {
+          if (!("method" in message) || !("id" in message)) return;
+          const reply = (result: Record<string, unknown>) =>
+            controller.enqueue({ jsonrpc: "2.0", id: message.id, result });
+          switch (message.method) {
+            case "initialize":
+              reply({
+                protocolVersion: 1,
+                agentCapabilities: { promptCapabilities: { image: true } },
+              });
+              break;
+            case "session/new":
+              reply({ sessionId: "native" });
+              break;
+            case "session/prompt":
+              received.push(message.params);
+              reply({ stopReason: "end_turn" });
+              break;
+            case "session/close":
+              reply({});
+              break;
+          }
+        },
+      });
+      return { readable, writable };
+    },
+  });
+  const registry = new PluginAgentClientRegistry(createTestLogger());
+  registry.replace([registration]);
+  try {
+    const session = await registry.clients()[registration.id]!.createSession({
+      provider: registration.id,
+      cwd: tmpdir(),
+    });
+    const target = {
+      token: "test-grant",
+      displayName: "莫磊",
+      channel: "test-chat",
+      targetSummary: "Test destination",
+      pluginId: "test-messenger",
+      operator: "send_message",
+    };
+    const summary = {
+      type: "text" as const,
+      mimeType: "text/plain" as const,
+      text: "Mention target: @莫磊",
+    };
+    const image = { data: "AA==", mimeType: "image/png" };
+    await session.run(
+      withMentionTargets(buildAgentPrompt("消息发送 @莫磊", [], [summary]), [target], []),
+    );
+    await session.run(
+      withMentionTargets(
+        buildAgentPrompt("消息发送 @莫磊", [image], [{ ...summary, text: summary.text + "\n" }]),
+        [target],
+        [],
+      ),
+    );
+    await session.run("one line\n");
+    expect(received).toEqual([
+      expect.objectContaining({
+        prompt: [
+          { type: "text", text: "消息发送 @莫磊" },
+          { ...summary, text: "\n\nMention target: @莫磊" },
+          { type: "text", text: expect.stringMatching(/^\n\n<paseo-mention-target>\n/) },
+        ],
+      }),
+      expect.objectContaining({
+        prompt: [
+          { type: "text", text: "消息发送 @莫磊" },
+          { type: "image", ...image },
+          { ...summary, text: "Mention target: @莫磊\n" },
+          { type: "text", text: expect.stringMatching(/^<paseo-mention-target>\n/) },
+        ],
+      }),
+      expect.objectContaining({ prompt: [{ type: "text", text: "one line\n" }] }),
+    ]);
+    await session.close();
+  } finally {
+    await registry.shutdown();
+  }
+});
 
 test("preserves a deferred ACP background job on steer and cancels it on explicit Stop through AgentManager", async () => {
   const logger = createTestLogger();

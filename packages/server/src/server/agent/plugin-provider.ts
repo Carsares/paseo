@@ -68,6 +68,7 @@ import type {
   AgentClientDiagnosticContext,
 } from "./agent-sdk-types.js";
 import { AgentTurnStartRejectedError, IdleAgentMessageAdmissionError } from "./agent-sdk-types.js";
+import { separatePromptTextBlocks } from "./prompt-attachments.js";
 import {
   resolveProviderLaunch,
   createProviderEnv,
@@ -2216,7 +2217,10 @@ function mapPromptInput(
 }
 
 function mapPromptContent(prompt: AgentPromptInput): ProviderContent[] {
-  const content = typeof prompt === "string" ? [{ type: "text" as const, text: prompt }] : prompt;
+  const content =
+    typeof prompt === "string"
+      ? [{ type: "text" as const, text: prompt }]
+      : separatePromptTextBlocks(prompt);
   return toJsonValue(content, "prompt content") as ProviderContent[];
 }
 

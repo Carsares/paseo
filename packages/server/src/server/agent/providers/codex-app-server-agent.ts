@@ -66,7 +66,7 @@ import path from "node:path";
 import { hasProviderExecutableEnvOverride } from "../agent-sdk-types.js";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { renderPromptAttachmentAsText } from "../prompt-attachments.js";
+import { renderPromptAttachmentAsText, separatePromptTextBlocks } from "../prompt-attachments.js";
 import { composeAgentSystemPrompt } from "../system-prompt.js";
 import { CodexInstructionSnapshot } from "./codex/instruction-snapshot.js";
 import { CodexAsyncQuestions, codexAsyncQuestionToTimeline } from "./codex/async-questions.js";
@@ -4170,16 +4170,13 @@ export async function codexAppServerTurnInputFromPrompt(
   }
 
   const output: CodexAppServerUserInput[] = [];
-  let previousTextBlock = false;
   for (const block of prompt) {
     if (block.type === "text") {
       output.push(toCodexTextInput(block.text));
-      previousTextBlock = block.text.length > 0;
       continue;
     }
     if (block.type === "skill") {
       output.push(block);
-      previousTextBlock = false;
       continue;
     }
     if (block.type === "image") {
@@ -4198,14 +4195,11 @@ export async function codexAppServerTurnInputFromPrompt(
           ...toCodexTextInput(`User attached image (failed to write temp file): ${message}`),
         });
       }
-      previousTextBlock = false;
       continue;
     }
-    const attachmentText = renderPromptAttachmentAsText(block);
-    output.push(toCodexTextInput(previousTextBlock ? `\n\n${attachmentText}` : attachmentText));
-    previousTextBlock = true;
+    output.push(toCodexTextInput(renderPromptAttachmentAsText(block)));
   }
-  return output;
+  return separatePromptTextBlocks(output);
 }
 
 function toCodexTextInput(text: string): Extract<CodexAppServerUserInput, { type: "text" }> {

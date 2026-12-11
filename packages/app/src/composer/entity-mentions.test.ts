@@ -398,14 +398,76 @@ describe("entity mentions", () => {
         afterPrependAt[0]?.kind === "mention_target" ? afterPrependAt[0].ranges : null,
       ).toEqual([{ start: 1, end: 6 }]);
 
-      // Inserting a word char at cursor 0 shifts [0,5) to [1,6) and invalidates via token boundary
+      // Editing before the selected characters leaves the explicit binding intact.
       const afterPrependWordChar = syncMentionAttachmentsWithTextEdit({
         prevText: "@Alex ",
         nextText: "a@Alex ",
         attachments: initialAttachments,
         cursorIndex: 1,
       });
-      expect(afterPrependWordChar).toEqual([]);
+      expect(afterPrependWordChar).toEqual([
+        { ...initialAttachments[0], ranges: [{ start: 1, end: 6 }] },
+      ]);
+    });
+
+    it.each(["，帮我看下", "测试", "test"])("preserves a selected contact next to %s", (suffix) => {
+      const chip = createMentionTargetAttachment(makeCandidate({ displayName: "莫磊" }), [
+        { start: 0, end: 3 },
+      ]);
+      const nextText = `@莫磊${suffix}`;
+      const afterDeletingSpace = syncMentionAttachmentsWithTextEdit({
+        prevText: `@莫磊 ${suffix}`,
+        nextText,
+        attachments: [chip],
+        cursorIndex: 3,
+        prevSelection: { start: 4, end: 4 },
+      });
+      expect(afterDeletingSpace).toEqual([chip]);
+      expect(
+        normalizeTextAndMentionAttachments({ text: nextText, attachments: afterDeletingSpace }),
+      ).toEqual({
+        text: nextText,
+        attachments: [chip],
+      });
+
+      const shifted = syncMentionAttachmentsWithTextEdit({
+        prevText: nextText,
+        nextText: `hi${nextText}`,
+        attachments: afterDeletingSpace,
+        cursorIndex: 2,
+        prevSelection: { start: 0, end: 0 },
+      });
+      expect(shifted).toEqual([{ ...chip, ranges: [{ start: 2, end: 5 }] }]);
+      expect(
+        syncMentionAttachmentsWithTextEdit({
+          prevText: `hi${nextText}`,
+          nextText: `hi@莫${suffix}`,
+          attachments: shifted,
+          cursorIndex: 4,
+          prevSelection: { start: 5, end: 5 },
+        }),
+      ).toEqual([]);
+    });
+
+    it("removes only a chip's bound text and shifts the other contact and selection", () => {
+      const first = createMentionTargetAttachment(makeCandidate({ displayName: "莫磊" }), [
+        { start: 0, end: 3 },
+      ]);
+      const second = createMentionTargetAttachment(makeCandidate({ contactId: "other" }), [
+        { start: 6, end: 12 },
+      ]);
+      expect(
+        removeMentionTargetChip({
+          text: "@莫磊测试 @AliceHello",
+          attachments: [first, second],
+          chipId: first.id,
+          selection: { start: 4, end: 4 },
+        }),
+      ).toEqual({
+        text: "测试 @AliceHello",
+        attachments: [{ ...second, ranges: [{ start: 3, end: 9 }] }],
+        selection: { start: 1, end: 1 },
+      });
     });
 
     it("invalidates mentions replaced by prefix-equivalent selection replacement and contradictory cursors", () => {
@@ -521,9 +583,10 @@ describe("entity mentions", () => {
       ).toHaveLength(1);
     });
 
-    it("enforces token boundaries and drops stale or unbacked mention ranges on draft restore", () => {
-      expect(hasValidMentionTokenAt("alice@Alice", { start: 5, end: 11 }, "Alice")).toBe(false);
-      expect(hasValidMentionTokenAt("@Alicex", { start: 0, end: 6 }, "Alice")).toBe(false);
+    it("validates exact ranges and drops stale or unbacked mention ranges on draft restore", () => {
+      expect(hasValidMentionTokenAt("alice@Alice", { start: 5, end: 11 }, "Alice")).toBe(true);
+      expect(hasValidMentionTokenAt("@Alicex", { start: 0, end: 6 }, "Alice")).toBe(true);
+      expect(hasValidMentionTokenAt("@Alicex", { start: 0, end: 7 }, "Alice")).toBe(false);
       expect(hasValidMentionTokenAt("Ping @Alice,", { start: 5, end: 11 }, "Alice")).toBe(true);
 
       const validChip = createMentionTargetAttachment(
@@ -542,7 +605,7 @@ describe("entity mentions", () => {
         "wrong",
       );
 
-      const reconciled = reconcileMentionAttachmentsWithText("Ping @Alice please", [
+      const reconciled = reconcileMentionAttachmentsWithText("Ping @Aliceplease", [
         validChip,
         emptyRangeChip,
         wrongOffsetChip,

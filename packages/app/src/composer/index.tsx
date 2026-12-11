@@ -4232,12 +4232,14 @@ function ComposerContentImpl({
     (index: number) => {
       const attachment = selectedAttachments[index];
       if (attachment?.kind === "mention_target") {
-        const currentText =
-          messageInputRef.current?.getInputSnapshot().text ?? textSource.getSnapshot();
+        const editor = messageInputRef.current;
+        const input = editor?.getInputSnapshot();
+        const currentText = input?.text ?? textSource.getSnapshot();
         const removed = removeMentionTargetChip({
           text: currentText,
           attachments: selectedAttachments,
           chipId: attachment.id,
+          selection: input?.selection,
         });
         setSelectedAttachments(
           (prev) =>
@@ -4250,7 +4252,22 @@ function ComposerContentImpl({
         if (removed.text !== currentText) {
           lastMentionSyncTextRef.current = removed.text;
           lastSelectionRef.current = null;
-          replaceUserInput(removed.text);
+          replaceUserInput(removed.text, removed.selection);
+          const { selection } = removed;
+          const element = isWeb ? editor?.getNativeElement?.() : null;
+          if (element && selection) {
+            // Chromium can clear the textarea selection as the remove button loses focus.
+            requestAnimationFrame(() => {
+              const currentEditor = messageInputRef.current;
+              if (
+                currentEditor?.getNativeElement?.() === element &&
+                currentEditor.getInputSnapshot().text === removed.text
+              ) {
+                currentEditor.setSelection(selection);
+                lastSelectionRef.current = selection;
+              }
+            });
+          }
         }
         return;
       }
@@ -4958,7 +4975,13 @@ function ComposerContentImpl({
 
   const handleSelectionChange = useCallback(
     (selection: { start: number; end: number }) => {
-      lastSelectionRef.current = selection;
+      // During composition the DOM caret can advance before the text edit is committed.
+      if (
+        !isWeb ||
+        messageInputRef.current?.getInputSnapshot().text === lastMentionSyncTextRef.current
+      ) {
+        lastSelectionRef.current = selection;
+      }
       if (isWeb) {
         cursorPublication.stage(selection.start);
       } else {

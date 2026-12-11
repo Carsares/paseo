@@ -4,6 +4,24 @@ import type { AgentPromptContentBlock, AgentPromptInput } from "./agent-sdk-type
 
 const REVIEW_LINE_MARKERS = { add: "+", remove: "-", context: " " } as const;
 
+// Providers can concatenate adjacent text blocks. Preserve an existing line break at either edge.
+export function separatePromptTextBlocks<T extends { type: string; text?: string }>(
+  blocks: readonly T[],
+): T[] {
+  let previousText = "";
+  return blocks.map((block) => {
+    if (block.type !== "text") {
+      previousText = "";
+      return block;
+    }
+    const text = block.text;
+    if (!text) return block;
+    const needsSeparator = previousText && !/[\r\n]$/.test(previousText) && !/^[\r\n]/.test(text);
+    previousText = text;
+    return needsSeparator ? { ...block, text: `\n\n${text}` } : block;
+  });
+}
+
 export function buildAgentPrompt(
   text: string,
   images?: Array<{ data: string; mimeType: string }>,

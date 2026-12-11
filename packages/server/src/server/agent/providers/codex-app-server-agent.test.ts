@@ -4565,6 +4565,39 @@ describe("Codex app-server provider", () => {
     ]);
   });
 
+  test("separates Codex body, mention summary, and grant without changing existing newlines", async () => {
+    const input = await codexAppServerTurnInputFromPrompt(
+      [
+        { type: "text", text: "消息发送 @莫磊" },
+        { type: "text", text: "" },
+        { type: "text", text: "Mention target: @莫磊" },
+        { type: "text", text: "<paseo-mention-target>\nexample\n</paseo-mention-target>\n" },
+        { type: "text", text: "After the grant" },
+        { type: "text", text: "\nNext paragraph" },
+        { type: "skill", name: "fix-build", path: "/tmp/skills/fix-build/SKILL.md" },
+        { type: "text", text: "After the skill" },
+      ],
+      logger,
+    );
+    expect(input).toEqual([
+      { type: "text", text: "消息发送 @莫磊", text_elements: [] },
+      { type: "text", text: "", text_elements: [] },
+      { type: "text", text: "\n\nMention target: @莫磊", text_elements: [] },
+      {
+        type: "text",
+        text: "\n\n<paseo-mention-target>\nexample\n</paseo-mention-target>\n",
+        text_elements: [],
+      },
+      { type: "text", text: "After the grant", text_elements: [] },
+      { type: "text", text: "\nNext paragraph", text_elements: [] },
+      { type: "skill", name: "fix-build", path: "/tmp/skills/fix-build/SKILL.md" },
+      { type: "text", text: "After the skill", text_elements: [] },
+    ]);
+    await expect(codexAppServerTurnInputFromPrompt("one line\n", logger)).resolves.toEqual([
+      { type: "text", text: "one line\n", text_elements: [] },
+    ]);
+  });
+
   test("separates Codex text prompts from rendered attachment text", async () => {
     const input = await codexAppServerTurnInputFromPrompt(
       [

@@ -38,7 +38,6 @@ export type MentionQueryRoute =
   | { kind: "combined"; entityQuery: string; fileQuery: string };
 
 const FILE_PREFIX_PATTERN = /^file:/i;
-const MENTION_PRECEDING_WORD_CHAR = /[\w+]/;
 const MENTION_TRAILING_BOUNDARY = /[\s,.;:!?()[\]{}"'<>，。；：！？、（）【】《》「」]/;
 
 let nextMentionAttachmentSeq = 0;
@@ -181,13 +180,7 @@ export function hasValidMentionTokenAt(
   ) {
     return false;
   }
-  if (text.slice(range.start, range.end) !== `@${displayName}`) {
-    return false;
-  }
-  const hasValidStart =
-    range.start === 0 || !MENTION_PRECEDING_WORD_CHAR.test(text[range.start - 1]!);
-  const hasValidEnd = range.end === text.length || MENTION_TRAILING_BOUNDARY.test(text[range.end]!);
-  return hasValidStart && hasValidEnd;
+  return text.slice(range.start, range.end) === `@${displayName}`;
 }
 
 export function createMentionTargetAttachment(
@@ -536,16 +529,18 @@ export function removeMentionTargetChip<T extends ComposerAttachment>(input: {
   text: string;
   attachments: readonly T[];
   chipId: string;
-}): { text: string; attachments: T[] } {
+  selection?: TextSelectionRange;
+}): { text: string; attachments: T[]; selection?: TextSelectionRange } {
   const target = input.attachments.find(
     (attachment): attachment is T & MentionTargetComposerAttachment =>
       attachment.kind === "mention_target" && attachment.id === input.chipId,
   );
   if (!target) {
-    return { text: input.text, attachments: input.attachments as T[] };
+    return { text: input.text, attachments: input.attachments as T[], selection: input.selection };
   }
 
   let nextText = input.text;
+  let selection = input.selection;
   const removals: Array<{ removeStart: number; removeEnd: number }> = [];
   const descendingRanges = [...target.ranges].sort((a, b) => b.start - a.start);
 
@@ -556,6 +551,11 @@ export function removeMentionTargetChip<T extends ComposerAttachment>(input: {
     const stripped = stripRangeFromText(nextText, range);
     nextText = stripped.text;
     removals.push({ removeStart: stripped.removeStart, removeEnd: stripped.removeEnd });
+    if (selection) {
+      const adjust = (position: number) =>
+        position - Math.max(0, Math.min(position, stripped.removeEnd) - stripped.removeStart);
+      selection = { start: adjust(selection.start), end: adjust(selection.end) };
+    }
   }
 
   const nextAttachments: T[] = [];
@@ -584,7 +584,7 @@ export function removeMentionTargetChip<T extends ComposerAttachment>(input: {
     );
   }
 
-  return { text: nextText, attachments: nextAttachments };
+  return { text: nextText, attachments: nextAttachments, selection };
 }
 
 export function syncMentionAttachmentsWithTextEdit<T extends ComposerAttachment>(input: {

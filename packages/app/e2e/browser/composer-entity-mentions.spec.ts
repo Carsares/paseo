@@ -18,6 +18,12 @@ const ALICE_CANDIDATE: MentionCandidate = {
   deliveryPolicy: "always_confirm",
 };
 
+const MOLEI_CANDIDATE: MentionCandidate = {
+  ...ALICE_CANDIDATE,
+  contactId: "contact-molei",
+  displayName: "莫磊",
+};
+
 const ALEX_A_CANDIDATE: MentionCandidate = {
   contactId: "contact-alex-a",
   displayName: "Alex",
@@ -416,6 +422,151 @@ test.describe("Composer entity mentions", () => {
       await agent.cleanup();
     }
   });
+
+  const compositionCases = [
+    {
+      label: "Chinese after the inserted space",
+      prefix: "",
+      choose: "click",
+      spaces: 1,
+      text: "测试消息",
+    },
+    {
+      label: "Chinese after two spaces",
+      prefix: "问一下 ",
+      choose: "enter",
+      spaces: 2,
+      text: "帮我看下",
+    },
+    {
+      label: "Chinese punctuation without a space",
+      prefix: "问一下 ",
+      choose: "click",
+      spaces: 0,
+      text: "，帮我看下",
+    },
+    { label: "Chinese body without a space", prefix: "", choose: "enter", spaces: 0, text: "测试" },
+    {
+      label: "Latin body without a space",
+      prefix: "Forward to ",
+      choose: "enter",
+      spaces: 0,
+      text: "test",
+    },
+  ];
+
+  for (const { label, prefix, choose, spaces, text } of compositionCases) {
+    test(`keeps the selected contact through Chromium composition with ${label}`, async ({
+      page,
+    }) => {
+      const recorder = await installEntityMentionStub(page, {
+        entityMentionsEnabled: true,
+        candidates: [MOLEI_CANDIDATE],
+      });
+      const agent = await openReadyMentionAgent(page);
+
+      try {
+        const input = composerLocator(page);
+        const option = page
+          .getByTestId("composer-autocomplete-popover")
+          .getByText("@莫磊", { exact: true });
+        const chip = page.getByTestId("composer-mention-target-attachment-pill");
+        await input.fill(`${prefix}@莫`);
+        await expect(option).toBeVisible({ timeout: 30_000 });
+        if (choose === "click") {
+          await option.click();
+        } else {
+          await input.press("Enter");
+        }
+        await expect(input).toHaveValue(`${prefix}@莫磊 `);
+        await expect(chip).toBeVisible();
+        if (spaces === 0) await input.press("Backspace");
+        if (spaces === 2) await input.press("Space");
+
+        const base = `${prefix}@莫磊${" ".repeat(spaces)}`;
+        await expect(input).toHaveValue(base);
+        await input.focus();
+        const cdp = await page.context().newCDPSession(page);
+        const composing = text.slice(0, 2);
+        await cdp.send("Input.imeSetComposition", {
+          text: composing,
+          selectionStart: composing.length,
+          selectionEnd: composing.length,
+        });
+        await expect(input).toHaveValue(base + composing);
+        await expect(input).toHaveJSProperty("selectionStart", base.length + composing.length);
+        // Deliver the DOM selection while the composer still holds the pre-composition text.
+        await input.evaluate((element) => {
+          element.ownerDocument.dispatchEvent(new Event("selectionchange"));
+        });
+        await expect(chip).toBeVisible();
+        await cdp.send("Input.insertText", { text });
+        await cdp.detach();
+        await expect(input).toHaveValue(base + text);
+        await expect(chip).toBeVisible();
+
+        await page.getByRole("button", { name: /^Send/i }).click();
+        await expect.poll(() => recorder.sentMessages.length, { timeout: 15_000 }).toBe(1);
+        expect(recorder.sentMessages[0]).toMatchObject({
+          text: base + text,
+          attachments: [
+            expect.objectContaining({
+              type: "text",
+              mention: expect.objectContaining({ contactId: "contact-molei", displayName: "莫磊" }),
+            }),
+          ],
+        });
+      } finally {
+        await agent.cleanup();
+      }
+    });
+  }
+
+  for (const deletion of ["name character", "chip"] as const) {
+    test(`sends the edited body without a grant after deleting the selected ${deletion}`, async ({
+      page,
+    }) => {
+      const recorder = await installEntityMentionStub(page, {
+        entityMentionsEnabled: true,
+        candidates: [MOLEI_CANDIDATE],
+      });
+      const agent = await openReadyMentionAgent(page);
+      try {
+        const input = composerLocator(page);
+        const option = page
+          .getByTestId("composer-autocomplete-popover")
+          .getByText("@莫磊", { exact: true });
+        const chip = page.getByTestId("composer-mention-target-attachment-pill");
+        await input.fill("@莫");
+        await option.click();
+        await input.press("Backspace");
+        await page.keyboard.insertText("测试");
+        await expect(input).toHaveValue("@莫磊测试");
+        await expect(chip).toBeVisible();
+
+        const caret = deletion === "chip" ? 4 : 3;
+        await input.evaluate((element: HTMLTextAreaElement, position) => {
+          element.setSelectionRange(position, position);
+        }, caret);
+        await expect(input).toHaveJSProperty("selectionStart", caret);
+        if (deletion === "chip") {
+          await chip.hover();
+          await page.getByRole("button", { name: "Remove @莫磊" }).click();
+        } else {
+          await input.press("Backspace");
+        }
+        const expectedText = deletion === "chip" ? "测试" : "@莫测试";
+        await expect(input).toHaveValue(expectedText);
+        await expect(chip).toHaveCount(0);
+        if (deletion === "chip") await expect(input).toHaveJSProperty("selectionStart", 1);
+        await page.getByRole("button", { name: /^Send/i }).click();
+        await expect.poll(() => recorder.sentMessages.length, { timeout: 15_000 }).toBe(1);
+        expect(recorder.sentMessages[0]).toMatchObject({ text: expectedText, attachments: [] });
+      } finally {
+        await agent.cleanup();
+      }
+    });
+  }
 
   test("preserves range bindings across draft reload for same-name contacts and removes only the deleted one", async ({
     page,

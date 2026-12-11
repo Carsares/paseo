@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { MentionCandidate } from "@getpaseo/protocol/entity-mentions";
 import { i18n } from "@/i18n/i18next";
+import { findActiveFileMention } from "@/utils/file-mention-autocomplete";
 import {
   applyMentionSelection,
   buildAutocompleteOptions,
@@ -35,6 +36,34 @@ const OPS_GROUP: MentionCandidate = {
 };
 
 describe("useAgentAutocomplete entity mention behavior", () => {
+  it("binds only an explicitly selected name and adds one space before the following text", () => {
+    const candidate = { ...ALICE, displayName: "莫磊" };
+    const text = "发给 @莫测试";
+    const mention = findActiveFileMention({ text, cursorIndex: 5 })!;
+    const selected = {
+      type: "entity_mention" as const,
+      id: "mention:generic-messenger:contact-alice",
+      label: "@莫磊",
+      icon: "person" as const,
+      candidate,
+      mention,
+    };
+    const replacements: unknown[] = [];
+    const bindings: unknown[] = [];
+    applyMentionSelection({
+      selected,
+      current: { text, slashCommand: null, fileMention: mention },
+      activeFileMention: mention,
+      hasLiveSnapshot: true,
+      isMentionQueryFresh: true,
+      setUserInput: (value, selection) => replacements.push([value, selection]),
+      onSelectEntityMention: ({ range }) => bindings.push(range),
+    });
+    expect(replacements).toEqual([["发给 @莫磊 测试", { start: 7, end: 7 }]]);
+    expect(bindings).toEqual([{ start: 3, end: 6 }]);
+    expect(findActiveFileMention({ text: "a@莫磊", cursorIndex: 4 })).toBeNull();
+  });
+
   it("keeps entity mentions prioritized closest to the composer ahead of workspace files", () => {
     const options = buildAutocompleteOptions({
       mode: "file",
