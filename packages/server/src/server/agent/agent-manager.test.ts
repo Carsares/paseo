@@ -9358,6 +9358,12 @@ test("Main Control dynamically reads live host instructions across reload and di
   expect(promptsFor(live.id)[0]).toEqual(
     expect.stringContaining("\nFirst policy\n[/Workspace Main Control Instructions:"),
   );
+  expect(promptsFor(live.id)[0]).toContain(
+    "Proactively delegate all task-relevant read-only inspection, code/config/log/status queries, and cross-workspace read-only alignment end-to-end without asking the user whether to continue.",
+  );
+  expect(promptsFor(live.id)[0]).toContain(
+    "Stop and ask for explicit confirmation only for state-changing actions (local file writes, Git writes, remote writes/deploys/messages), irreversible or high-cost actions, substantive scope or business ambiguities, or explicit safety boundaries (credentials, archived sessions, external browser links).",
+  );
   await manager.runAgent(live.id, "Repeat live turn");
   expect(promptsFor(live.id)[1]).toBe("Repeat live turn");
 

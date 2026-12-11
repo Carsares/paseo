@@ -96,6 +96,12 @@ describe("orchestration playbook contracts", () => {
   test("renders concise Main Control guidance for progress summary and playbooks", () => {
     const guidance = buildMainControlPlaybookGuidance().join("\n");
     expect(guidance).toContain("call get_workspace_situation once");
+    expect(guidance).toContain(
+      "Proactively delegate all task-relevant read-only inspection, code/config/log/status queries, and cross-workspace read-only alignment end-to-end without asking the user whether to continue.",
+    );
+    expect(guidance).toContain(
+      "Stop and ask for explicit confirmation only for state-changing actions (local file writes, Git writes, remote writes/deploys/messages), irreversible or high-cost actions, substantive scope or business ambiguities, or explicit safety boundaries (credentials, archived sessions, external browser links).",
+    );
     expect(guidance).toContain("Only after the user explicitly replies, use send_agent_prompt");
     expect(guidance).toContain("Never approve on the user's behalf.");
     expect(guidance).toContain(

@@ -452,6 +452,12 @@ describe("agent orchestration", () => {
     expect(prompt).toContain("brief one-sentence acknowledgement describing the assignment");
     expect(prompt).not.toContain("up to 30 characters");
     expect(prompt).toContain("call get_workspace_situation once");
+    expect(prompt).toContain(
+      "Proactively delegate all task-relevant read-only inspection, code/config/log/status queries, and cross-workspace read-only alignment end-to-end without asking the user whether to continue.",
+    );
+    expect(prompt).toContain(
+      "Stop and ask for explicit confirmation only for state-changing actions (local file writes, Git writes, remote writes/deploys/messages), irreversible or high-cost actions, substantive scope or business ambiguities, or explicit safety boundaries (credentials, archived sessions, external browser links).",
+    );
     expect(prompt).toContain("Only after the user explicitly replies, use send_agent_prompt");
     expect(prompt).toContain('"batch_implement"');
     expect(prompt).toContain('commitPolicy: "none"');
