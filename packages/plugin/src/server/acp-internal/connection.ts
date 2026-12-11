@@ -1,5 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { spawnProcess, terminateProcess } from "../process.js";
 import { Readable, Writable } from "node:stream";
 import {
@@ -29,6 +30,7 @@ import type {
   AcpConfigAccess,
   AcpConfigChange,
   AcpConfigureContext,
+  AcpReplayUserMedia,
   AcpRequest,
   AcpToolCallSnapshot,
   AcpTransformer,
@@ -58,6 +60,7 @@ import {
   type ProviderPersistence,
   type ProviderSessionConfig,
   type ProviderSetting,
+  type ProviderTimelineImage,
   type ProviderTimelineItem,
   type ProviderUsage,
 } from "../provider.js";
@@ -432,6 +435,9 @@ class AcpRuntime {
   private readonly child: ChildProcessWithoutNullStreams | null;
   private emit: (event: ProviderEvent) => void;
   private readonly messages = new Map<string, string>();
+  private readonly protocolUserImages = new Map<string, ProviderTimelineImage[]>();
+  private readonly mergedUserMedia = new Map<string, readonly ProviderTimelineImage[]>();
+  private readonly replayUserMediaAssigned = new Set<string>();
   private readonly toolCalls = new Map<string, AcpToolCallState>();
   private mcpServerNames: readonly string[] = [];
   private readonly liveOpenToolIds = new Set<string>();
@@ -462,6 +468,8 @@ class AcpRuntime {
    */
   private replayWindow: "replay" | "skip" | null = null;
   private replayMessageScope: string | undefined;
+  private replayUserMedia: readonly AcpReplayUserMedia[] | null = null;
+  private replayUserMediaCursor = 0;
   private sawLoadTimeline = false;
   private lastLoadHistoryAt = 0;
   private lastPartialWireAt = 0;
@@ -650,6 +658,9 @@ class AcpRuntime {
           .update(JSON.stringify([this.options.options.id, nativeSessionId]))
           .digest("base64url");
       }
+      if (this.replayWindow === "replay") {
+        await this.preloadReplayUserMedia(input, nativeSessionId);
+      }
       response = await this.call(
         this.connection.loadSession({
           sessionId: nativeSessionId,
@@ -664,6 +675,7 @@ class AcpRuntime {
         !this.transformers.some((transformer) => transformer.loadHistoryFallback)
       ) {
         this.replayWindow = null;
+        this.clearReplayUserMedia();
       }
     } else {
       const newSession = await this.call(
@@ -719,6 +731,38 @@ class AcpRuntime {
       await this.loadFallbackHistory(input, nativeSessionId, isConnectionClosed);
     }
     if (this.replayWindow) this.replayWindow = "skip";
+    this.clearReplayUserMedia();
+  }
+
+  private async preloadReplayUserMedia(
+    input: Extract<ProviderInput, { type: "session.open" }>,
+    nativeSessionId: string,
+  ): Promise<void> {
+    this.clearReplayUserMedia();
+    for (const transformer of this.transformers) {
+      if (!transformer.loadReplayUserMedia) continue;
+      try {
+        const entries = await transformer.loadReplayUserMedia({
+          nativeSessionId,
+          launch: this.options.launch,
+          config: input.config,
+        });
+        if (entries?.length) {
+          this.replayUserMedia = entries;
+          return;
+        }
+      } catch {
+        // Optional local replay media must never fail session/load.
+      }
+    }
+  }
+
+  private clearReplayUserMedia(): void {
+    this.replayUserMedia = null;
+    this.replayUserMediaCursor = 0;
+    this.replayUserMediaAssigned.clear();
+    this.mergedUserMedia.clear();
+    this.protocolUserImages.clear();
   }
 
   private assertOpenProcessAlive(isConnectionClosed: () => boolean): void {
@@ -1567,21 +1611,60 @@ class AcpRuntime {
   ): void {
     this.fallbackChunkIds.delete("agent_message_chunk");
     this.fallbackChunkIds.delete("agent_thought_chunk");
-    if (update.content.type !== "text") return;
+    if (update.content.type !== "text" && update.content.type !== "image") return;
+    let image: ProviderTimelineImage | null = null;
+    if (update.content.type === "image") {
+      image = extractAcpContentImage(update.content);
+      if (!image) return;
+    }
     const id = this.resolveChunkId("user_message_chunk", update.messageId);
     const messageId = this.timelineMessageId(id, update.messageId);
-    const text = `${this.messages.get(id) ?? ""}${update.content.text}`;
-    this.messages.set(id, text);
+    this.bindReplayUserMedia(
+      id,
+      update.content.type === "text" && update.content.text.trim().length > 0,
+    );
+    if (update.content.type === "text") {
+      const text = `${this.messages.get(id) ?? ""}${update.content.text}`;
+      this.messages.set(id, text);
+    } else if (image) {
+      const existing = this.protocolUserImages.get(id) ?? [];
+      existing.push(image);
+      this.protocolUserImages.set(id, existing);
+    }
+    const protocolImages = this.protocolUserImages.get(id);
+    const images = protocolImages?.length ? protocolImages : this.mergedUserMedia.get(id);
     this.emit({
       type: "timeline.item",
       sessionId: this.options.boundarySessionId,
       item: {
         type: "user_message",
         id,
-        text,
+        text: this.messages.get(id) ?? "",
         ...(messageId ? { messageId } : {}),
+        ...(images?.length ? { images: [...images] } : {}),
       },
     });
+  }
+
+  private bindReplayUserMedia(id: string, hasNonEmptyText: boolean): void {
+    if (this.replayUserMediaAssigned.has(id)) return;
+    this.replayUserMediaAssigned.add(id);
+    const media = this.replayUserMedia;
+    if (!media || this.replayUserMediaCursor >= media.length) return;
+    if (hasNonEmptyText) {
+      while (
+        this.replayUserMediaCursor < media.length &&
+        !media[this.replayUserMediaCursor].hasText
+      ) {
+        this.replayUserMediaCursor += 1;
+      }
+    }
+    const entry = media[this.replayUserMediaCursor];
+    if (!entry) return;
+    this.replayUserMediaCursor += 1;
+    if (entry.images.length > 0) {
+      this.mergedUserMedia.set(id, entry.images);
+    }
   }
 
   private timelineMessageId(id: string, nativeId: string | null | undefined): string | undefined {
@@ -2392,6 +2475,30 @@ function toAcpMcpServers(config: ProviderSessionConfig) {
       headers: Object.entries(server.headers ?? {}).map(([key, value]) => ({ name: key, value })),
     };
   });
+}
+
+function extractAcpContentImage(
+  content: Extract<ContentBlock, { type: "image" }>,
+): ProviderTimelineImage | null {
+  const mimeType = typeof content.mimeType === "string" ? content.mimeType.trim() : "";
+  if (!mimeType) return null;
+  if (typeof content.data === "string" && content.data.length > 0) {
+    return { data: content.data, mimeType };
+  }
+  if (typeof content.uri === "string" && content.uri.length > 0) {
+    const trimmed = content.uri.trim();
+    if (!trimmed || trimmed.includes("\0")) return null;
+    if (trimmed.startsWith("file://")) {
+      try {
+        const decoded = fileURLToPath(trimmed);
+        return decoded && !decoded.includes("\0") ? { path: decoded, mimeType } : null;
+      } catch {
+        return null;
+      }
+    }
+    return { path: trimmed, mimeType };
+  }
+  return null;
 }
 
 function toAcpPrompt(

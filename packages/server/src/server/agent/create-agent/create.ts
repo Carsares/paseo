@@ -63,7 +63,7 @@ import {
   type ProviderFailoverService,
 } from "../failover/failover-service.js";
 import {
-  admitFailoverTargetWithPermissions,
+  evaluateFailoverTargetPermissions,
   FAILOVER_CHILD_PERMISSION_OPTIONS,
   mergeFailoverRoleSystemPrompt,
   type FailoverPermissionCeiling,
@@ -371,15 +371,6 @@ function peekTargetAvailableModes(
   return peekCachedProviderSnapshotEntry(dependencies, provider, cwd)?.modes;
 }
 
-function peekTargetAvailableModeIds(
-  dependencies: CreateAgentCommandDependencies,
-  provider: AgentProvider,
-  cwd?: string,
-): ReadonlySet<string> {
-  const modes = peekTargetAvailableModes(dependencies, provider, cwd);
-  return new Set((modes ?? []).map((mode) => mode.id));
-}
-
 function resolveNormalizedCreateRouteDescriptor(
   dependencies: CreateAgentCommandDependencies,
   params: {
@@ -502,7 +493,7 @@ async function resolveCreateParentRecords(
   return { parentAgent: null, storedParent: stored };
 }
 
-function buildCreateFailoverAdmitTarget(params: {
+function buildCreateFailoverTargetEvaluator(params: {
   dependencies: CreateAgentCommandDependencies;
   cwd: string | undefined;
   projectMainReadOnly: boolean;
@@ -511,20 +502,19 @@ function buildCreateFailoverAdmitTarget(params: {
   parentCeiling: FailoverPermissionCeiling | null;
   sessionCeiling: FailoverPermissionCeiling | null;
 }) {
-  return (candidate: Parameters<typeof admitFailoverTargetWithPermissions>[0]["target"]) =>
-    admitFailoverTargetWithPermissions({
+  return (candidate: Parameters<typeof evaluateFailoverTargetPermissions>[0]["target"]) => {
+    const entry = peekCachedProviderSnapshotEntry(
+      params.dependencies,
+      candidate.provider,
+      params.cwd,
+    );
+    const targetAvailableModes = entry?.modes;
+    return evaluateFailoverTargetPermissions({
       target: candidate,
       targetAdapter: resolveFailoverAdapter(params.dependencies, candidate.provider),
-      targetAvailableModes: peekTargetAvailableModes(
-        params.dependencies,
-        candidate.provider,
-        params.cwd,
-      ),
-      targetAvailableModeIds: peekTargetAvailableModeIds(
-        params.dependencies,
-        candidate.provider,
-        params.cwd,
-      ),
+      targetAvailableModes,
+      targetAvailableModeIds: new Set((targetAvailableModes ?? []).map((mode) => mode.id)),
+      targetDefaultModeId: entry?.defaultModeId ?? null,
       projectMainReadOnly: params.projectMainReadOnly,
       peerReadOnly: params.peerReadOnly,
       hasParentHierarchy: params.hasParentHierarchy,
@@ -532,6 +522,7 @@ function buildCreateFailoverAdmitTarget(params: {
       sessionCeiling: params.sessionCeiling,
       allowSameAdapterModeClamp: true,
     });
+  };
 }
 
 async function resolveCreateIsMainControlDispatch(
@@ -883,7 +874,7 @@ async function applySessionCreateFailover(
     isMainControlDispatch,
     projectMainReadOnly,
     allowProbe: true,
-    admitTarget: buildCreateFailoverAdmitTarget({
+    evaluateTargetAdmission: buildCreateFailoverTargetEvaluator({
       dependencies,
       cwd: baseConfig.cwd,
       projectMainReadOnly,
@@ -1167,7 +1158,7 @@ async function applyMcpCreateFailover(params: {
     projectMainReadOnly,
     requireSessionPersistence,
     allowProbe: true,
-    admitTarget: buildCreateFailoverAdmitTarget({
+    evaluateTargetAdmission: buildCreateFailoverTargetEvaluator({
       dependencies,
       cwd: resolvedCwd,
       projectMainReadOnly,

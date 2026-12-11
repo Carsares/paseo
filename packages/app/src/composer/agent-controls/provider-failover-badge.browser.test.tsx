@@ -1,5 +1,5 @@
 import React from "react";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentProviderFailoverState } from "@getpaseo/protocol/provider-failover";
 import { i18n } from "@/i18n/i18next";
@@ -88,5 +88,21 @@ describe("ComposerProviderFailoverBadge (browser)", () => {
       />,
     );
     expect(screen.queryByTestId("composer-provider-failover-badge-manual")).toBeNull();
+  });
+
+  it("opens failover settings when pressed", () => {
+    const onPress = vi.fn();
+    render(
+      <ComposerProviderFailoverBadge
+        failoverState={MANUAL_DEFERRED_STATE}
+        profiles={PROFILES}
+        providers={PROVIDERS}
+        onPress={onPress}
+      />,
+    );
+
+    const badge = screen.getByTestId("composer-provider-failover-badge-manual");
+    fireEvent.click(badge);
+    expect(onPress).toHaveBeenCalledTimes(1);
   });
 });

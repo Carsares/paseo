@@ -118,20 +118,6 @@ export const providerFailover = {
         MANUAL_OVERRIDE: "Manual override",
       },
     },
-    callout: {
-      manualTitle: "Manual model override active",
-      manualInvalidTitle: "Manual model override target unavailable",
-      manualDescription: "Routing {{scope}} to {{target}}.",
-      manualInvalidDescription:
-        "Manual override is enabled for {{scope}}, but its target is unavailable. Cancel it or choose a new target.",
-      manualCancel: "Cancel override",
-      circuitTitle: "Provider failover active",
-      circuitDescriptionSingle: "{{source}} tripped ({{state}}). Fallback: {{target}}.",
-      circuitDescriptionNoTarget: "{{source}} tripped ({{state}}).",
-      circuitDescriptionMultiple: "{{count}} routes/providers tripped ({{sources}}).",
-      resetCircuits: "Reset circuits",
-      openSettings: "Failover settings",
-    },
     badge: {
       manualSwitched: "Manual override",
       manualDeferred: "Override pending",
@@ -257,20 +243,6 @@ export const providerFailover = {
         OPEN: "已熔断",
         MANUAL_OVERRIDE: "手动强切",
       },
-    },
-    callout: {
-      manualTitle: "手动强切模型生效中",
-      manualInvalidTitle: "手动强切目标已失效",
-      manualDescription: "正在将{{scope}}路由至 {{target}}。",
-      manualInvalidDescription:
-        "已为{{scope}}启用手动强切，但目标已不可用。请取消强切或重新选择目标。",
-      manualCancel: "取消强切",
-      circuitTitle: "提供方自动切换已触发",
-      circuitDescriptionSingle: "{{source}} 已触发熔断（{{state}}），当前备用：{{target}}。",
-      circuitDescriptionNoTarget: "{{source}} 已触发熔断（{{state}}）。",
-      circuitDescriptionMultiple: "{{count}} 个路由/提供方触发熔断（{{sources}}）。",
-      resetCircuits: "恢复熔断",
-      openSettings: "切换设置",
     },
     badge: {
       manualSwitched: "手动强切",

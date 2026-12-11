@@ -1,6 +1,17 @@
-import { mkdtemp, rm, stat, writeFile as writeTestFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  stat,
+  symlink,
+  writeFile as writeTestFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { deflateSync } from "node:zlib";
+import { FileUploadStore } from "../file-upload/index.js";
+import { readMessageImage } from "../topic-threads/uploaded-attachments.js";
 import { AgentStorage } from "./agent-storage.js";
 import { createIdleRuntimeCleanup } from "./idle-runtime-cleanup/index.js";
 import { relative } from "node:path";
@@ -3998,4 +4009,479 @@ test("bounds settings wait when Stop is queued behind an unanswered steer", asyn
     await Promise.all(manager.listAgents().map((item) => manager.closeAgent(item.id)));
     await plugins.shutdown();
   }
+});
+
+function createSolidPng(red: number, green: number, blue: number): Buffer {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buffer: Buffer): number => {
+    let c = 0xffffffff;
+    for (const byte of buffer) c = crcTable[(c ^ byte) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type: string, data: Buffer): Buffer => {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length, 0);
+    const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body), 0);
+    return Buffer.concat([length, body, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(1, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  const idat = deflateSync(Buffer.from([0, red, green, blue]));
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", idat),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+describe("Antigravity replayed history image recovery and path security", () => {
+  test("publishes validated .user_uploaded images on cold resume, separates identical text prompts, preserves pure-image turns, coalesces chunks, and reuses stable upload records", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paseo-agy-replay-img-"));
+    const homeDir = join(root, "home");
+    const paseoHome = join(root, "paseo-home");
+    const conversationId = "4d71cf8d-02f4-48f1-8c47-0a57859cd44b";
+    const uploadedDir = join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      conversationId,
+      ".user_uploaded",
+    );
+    await mkdir(uploadedDir, { recursive: true });
+    const pngRed = createSolidPng(255, 0, 0);
+    const pngGreen = createSolidPng(0, 255, 0);
+    const pngBlue = createSolidPng(0, 0, 255);
+    const imgRedPath = join(uploadedDir, "uploaded_media_1.png");
+    const imgGreenPath = join(uploadedDir, "uploaded_media_2.png");
+    const imgBluePath = join(uploadedDir, "uploaded_media_3.png");
+    await Promise.all([
+      writeTestFile(imgRedPath, pngRed),
+      writeTestFile(imgGreenPath, pngGreen),
+      writeTestFile(imgBluePath, pngBlue),
+    ]);
+
+    const registration: ProviderRegistration = {
+      id: "antigravity",
+      label: "Antigravity",
+      async connect() {
+        const listeners = new Set<(event: ProviderEvent) => void>();
+        const emit = (event: ProviderEvent) => {
+          for (const listener of listeners) listener(event);
+        };
+        return {
+          version: 1,
+          capabilities: ["prompt.message", "session.persistence"],
+          async send(input) {
+            if (input.type === "session.open") {
+              emit({
+                type: "session.opened",
+                requestId: input.requestId,
+                sessionId: input.sessionId,
+                capabilities: ["prompt.message", "session.persistence"],
+                restoration: "core",
+                persistence: { version: 1, data: { sessionId: conversationId } },
+                cwd: input.config.cwd,
+              });
+              // Multi-chunk user message (must coalesce into a single bubble without duplicates).
+              emit({
+                type: "timeline.item",
+                sessionId: input.sessionId,
+                item: {
+                  type: "user_message",
+                  id: "history:user:0",
+                  messageId: "history:user:0",
+                  text: "看看",
+                },
+              });
+              emit({
+                type: "timeline.item",
+                sessionId: input.sessionId,
+                item: {
+                  type: "user_message",
+                  id: "history:user:0",
+                  messageId: "history:user:0",
+                  text: "看看这个",
+                  images: [{ path: imgRedPath, mimeType: "image/png", fileName: "shot1.png" }],
+                },
+              });
+              // Second message with identical text and a different image (must not cross-talk).
+              emit({
+                type: "timeline.item",
+                sessionId: input.sessionId,
+                item: {
+                  type: "user_message",
+                  id: "history:user:11",
+                  messageId: "history:user:11",
+                  text: "看看这个",
+                  images: [{ path: imgGreenPath, mimeType: "image/png", fileName: "shot2.png" }],
+                },
+              });
+              // Pure-image message with empty text.
+              emit({
+                type: "timeline.item",
+                sessionId: input.sessionId,
+                item: {
+                  type: "user_message",
+                  id: "history:user:20",
+                  messageId: "history:user:20",
+                  text: "",
+                  images: [{ path: imgBluePath, mimeType: "image/png", fileName: "pure.png" }],
+                },
+              });
+              // Message without stable messageId must NOT reuse upload ID across restarts.
+              emit({
+                type: "timeline.item",
+                sessionId: input.sessionId,
+                item: {
+                  type: "user_message",
+                  id: "ephemeral-user",
+                  text: "Unstable id",
+                  images: [{ path: imgRedPath, mimeType: "image/png" }],
+                },
+              });
+              emit({
+                type: "session.ready",
+                requestId: input.requestId,
+                sessionId: input.sessionId,
+              });
+            } else if (input.type === "session.close") {
+              emit({ type: "session.closed", sessionId: input.sessionId });
+              emit({ type: "request.completed", requestId: input.requestId });
+            }
+          },
+          onEvent(listener) {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+          async close() {
+            listeners.clear();
+          },
+        };
+      },
+    };
+
+    const registry = new PluginAgentClientRegistry(createTestLogger(), { paseoHome });
+    registry.replace([registration]);
+    const client = registry.clients().antigravity!;
+    const handle = {
+      provider: "antigravity",
+      sessionId: `plugin:${JSON.stringify({ version: 1, data: { sessionId: conversationId } })}`,
+    };
+    const readUserHistory = async () => {
+      const session = await client.resumeSession(
+        handle,
+        { cwd: root },
+        { env: { HOME: homeDir, USERPROFILE: homeDir } },
+      );
+      const users: Extract<
+        Extract<AgentStreamEvent, { type: "timeline" }>["item"],
+        { type: "user_message" }
+      >[] = [];
+      for await (const event of session.streamHistory()) {
+        if (event.type === "timeline" && event.item.type === "user_message") {
+          users.push(event.item);
+        }
+      }
+      await session.close();
+      return users;
+    };
+
+    try {
+      const firstRun = await readUserHistory();
+      expect(firstRun).toHaveLength(4);
+      expect(firstRun[0]).toMatchObject({
+        type: "user_message",
+        text: "看看这个",
+        imageAttachments: [{ fileName: "shot1.png", mimeType: "image/png", size: pngRed.length }],
+      });
+      expect(firstRun[1]).toMatchObject({
+        type: "user_message",
+        text: "看看这个",
+        imageAttachments: [{ fileName: "shot2.png", mimeType: "image/png", size: pngGreen.length }],
+      });
+      expect(firstRun[2]).toMatchObject({
+        type: "user_message",
+        text: "",
+        imageAttachments: [{ fileName: "pure.png", mimeType: "image/png", size: pngBlue.length }],
+      });
+      expect(firstRun[3]?.imageAttachments).toHaveLength(1);
+
+      // Verify controlled attachment reader returns exact bytes for every recovered image.
+      const access = new FileUploadStore({ paseoHome }).getUploadAccess("owner");
+      const [readRed, readGreen, readBlue] = await Promise.all([
+        readMessageImage(access, firstRun[0].imageAttachments![0].id),
+        readMessageImage(access, firstRun[1].imageAttachments![0].id),
+        readMessageImage(access, firstRun[2].imageAttachments![0].id),
+      ]);
+      expect(readRed.bytes.equals(pngRed)).toBe(true);
+      expect(readGreen.bytes.equals(pngGreen)).toBe(true);
+      expect(readBlue.bytes.equals(pngBlue)).toBe(true);
+
+      // Second cold resume: stable messageIds reuse existing upload IDs; unstable messageId allocates a fresh ID.
+      const secondRun = await readUserHistory();
+      expect(secondRun[0].imageAttachments![0].id).toBe(firstRun[0].imageAttachments![0].id);
+      expect(secondRun[1].imageAttachments![0].id).toBe(firstRun[1].imageAttachments![0].id);
+      expect(secondRun[2].imageAttachments![0].id).toBe(firstRun[2].imageAttachments![0].id);
+      expect(secondRun[3].imageAttachments![0].id).not.toBe(firstRun[3].imageAttachments![0].id);
+
+      // Only 5 total upload directories created across 2 full replays (3 reused + 2 unstable).
+      expect(await readdir(join(paseoHome, "uploads"))).toHaveLength(5);
+    } finally {
+      await registry.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects traversal, symlink escape, sibling-session, missing, non-image, and non-antigravity local paths", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paseo-agy-replay-sec-"));
+    const homeDir = join(root, "home");
+    const paseoHome = join(root, "paseo-home");
+    const conversationId = "conv-safe-1";
+    const otherConversationId = "conv-other-2";
+    const uploadedDir = join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      conversationId,
+      ".user_uploaded",
+    );
+    const otherUploadedDir = join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      otherConversationId,
+      ".user_uploaded",
+    );
+    const outsideDir = join(root, "outside");
+    await Promise.all([
+      mkdir(uploadedDir, { recursive: true }),
+      mkdir(otherUploadedDir, { recursive: true }),
+      mkdir(outsideDir, { recursive: true }),
+    ]);
+
+    const validPng = createSolidPng(12, 34, 56);
+    const outsidePng = join(outsideDir, "secret.png");
+    const siblingPng = join(otherUploadedDir, "other.png");
+    const fakePng = join(uploadedDir, "not-an-image.png");
+    const symlinkFile = join(uploadedDir, "escape-file.png");
+    const symlinkDir = join(uploadedDir, "escape-dir");
+    await Promise.all([
+      writeTestFile(outsidePng, validPng),
+      writeTestFile(siblingPng, validPng),
+      writeTestFile(fakePng, "not a real png"),
+      symlink(outsidePng, symlinkFile),
+      symlink(outsideDir, symlinkDir),
+    ]);
+
+    const registration: ProviderRegistration = {
+      id: "antigravity",
+      label: "Antigravity",
+      async connect() {
+        const listeners = new Set<(event: ProviderEvent) => void>();
+        const emit = (event: ProviderEvent) => {
+          for (const listener of listeners) listener(event);
+        };
+        return {
+          version: 1,
+          capabilities: ["prompt.message", "session.persistence"],
+          async send(input) {
+            if (input.type === "session.open") {
+              emit({
+                type: "session.opened",
+                requestId: input.requestId,
+                sessionId: input.sessionId,
+                capabilities: ["prompt.message", "session.persistence"],
+                restoration: "core",
+                persistence: { version: 1, data: { sessionId: conversationId } },
+                cwd: input.config.cwd,
+              });
+              emit({
+                type: "timeline.item",
+                sessionId: input.sessionId,
+                item: {
+                  type: "user_message",
+                  id: "history:user:0",
+                  messageId: "history:user:0",
+                  text: "Keep text even when bad paths are rejected",
+                  images: [
+                    { path: outsidePng, mimeType: "image/png" },
+                    {
+                      path: join(
+                        uploadedDir,
+                        "..",
+                        "..",
+                        otherConversationId,
+                        ".user_uploaded",
+                        "other.png",
+                      ),
+                      mimeType: "image/png",
+                    },
+                    { path: symlinkFile, mimeType: "image/png" },
+                    { path: join(symlinkDir, "secret.png"), mimeType: "image/png" },
+                    { path: join(uploadedDir, "missing.png"), mimeType: "image/png" },
+                    { path: fakePng, mimeType: "image/png" },
+                    { path: "relative/shot.png", mimeType: "image/png" },
+                  ],
+                },
+              });
+              // Pure-image turn with only a rejected path must not produce a ghost empty bubble.
+              emit({
+                type: "timeline.item",
+                sessionId: input.sessionId,
+                item: {
+                  type: "user_message",
+                  id: "history:user:1",
+                  messageId: "history:user:1",
+                  text: "",
+                  images: [{ path: symlinkFile, mimeType: "image/png" }],
+                },
+              });
+              emit({
+                type: "session.ready",
+                requestId: input.requestId,
+                sessionId: input.sessionId,
+              });
+            } else if (input.type === "session.close") {
+              emit({ type: "session.closed", sessionId: input.sessionId });
+              emit({ type: "request.completed", requestId: input.requestId });
+            }
+          },
+          onEvent(listener) {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+          async close() {
+            listeners.clear();
+          },
+        };
+      },
+    };
+
+    const foreignProvider: ProviderRegistration = {
+      id: "other-plugin",
+      label: "Other Plugin",
+      async connect() {
+        const listeners = new Set<(event: ProviderEvent) => void>();
+        const emit = (event: ProviderEvent) => {
+          for (const listener of listeners) listener(event);
+        };
+        return {
+          version: 1,
+          capabilities: ["prompt.message", "session.persistence"],
+          async send(input) {
+            if (input.type === "session.open") {
+              emit({
+                type: "session.opened",
+                requestId: input.requestId,
+                sessionId: input.sessionId,
+                capabilities: ["prompt.message", "session.persistence"],
+                restoration: "core",
+                persistence: { version: 1, data: { sessionId: conversationId } },
+                cwd: input.config.cwd,
+              });
+              emit({
+                type: "timeline.item",
+                sessionId: input.sessionId,
+                item: {
+                  type: "user_message",
+                  id: "u-foreign",
+                  messageId: "u-foreign",
+                  text: "Foreign plugin",
+                  images: [
+                    { path: outsidePng, mimeType: "image/png" },
+                    { data: validPng.toString("base64"), mimeType: "image/png" },
+                  ],
+                },
+              });
+              emit({
+                type: "session.ready",
+                requestId: input.requestId,
+                sessionId: input.sessionId,
+              });
+            } else if (input.type === "session.close") {
+              emit({ type: "session.closed", sessionId: input.sessionId });
+              emit({ type: "request.completed", requestId: input.requestId });
+            }
+          },
+          onEvent(listener) {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+          async close() {
+            listeners.clear();
+          },
+        };
+      },
+    };
+
+    const registry = new PluginAgentClientRegistry(createTestLogger(), { paseoHome });
+    registry.replace([registration, foreignProvider]);
+    try {
+      const agySession = await registry.clients().antigravity!.resumeSession(
+        {
+          provider: "antigravity",
+          sessionId: `plugin:${JSON.stringify({ version: 1, data: { sessionId: conversationId } })}`,
+        },
+        { cwd: root },
+        { env: { HOME: homeDir, USERPROFILE: homeDir } },
+      );
+      const agyUsers: Extract<
+        Extract<AgentStreamEvent, { type: "timeline" }>["item"],
+        { type: "user_message" }
+      >[] = [];
+      for await (const event of agySession.streamHistory()) {
+        if (event.type === "timeline" && event.item.type === "user_message") {
+          agyUsers.push(event.item);
+        }
+      }
+      await agySession.close();
+      expect(agyUsers).toHaveLength(1);
+      expect(agyUsers[0]).toMatchObject({
+        type: "user_message",
+        text: "Keep text even when bad paths are rejected",
+      });
+      expect(agyUsers[0].imageAttachments).toBeUndefined();
+
+      const foreignSession = await registry.clients()["other-plugin"]!.resumeSession(
+        {
+          provider: "other-plugin",
+          sessionId: `plugin:${JSON.stringify({ version: 1, data: { sessionId: conversationId } })}`,
+        },
+        { cwd: root },
+      );
+      const foreignUsers: Extract<
+        Extract<AgentStreamEvent, { type: "timeline" }>["item"],
+        { type: "user_message" }
+      >[] = [];
+      for await (const event of foreignSession.streamHistory()) {
+        if (event.type === "timeline" && event.item.type === "user_message") {
+          foreignUsers.push(event.item);
+        }
+      }
+      await foreignSession.close();
+      expect(foreignUsers).toHaveLength(1);
+      // Local path rejected for non-antigravity plugin; inline base64 PNG accepted.
+      expect(foreignUsers[0].imageAttachments).toHaveLength(1);
+      expect(foreignUsers[0].imageAttachments![0].size).toBe(validPng.length);
+    } finally {
+      await registry.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

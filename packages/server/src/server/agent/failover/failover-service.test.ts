@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pino from "pino";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   PARENT_AGENT_ID_LABEL,
   WORKSPACE_MAIN_ROLE,
@@ -16,6 +16,7 @@ import {
   isAgentInMainControlChain,
   ProviderFailoverService,
 } from "./failover-service.js";
+import { evaluateFailoverTargetPermissions } from "./failover-permissions.js";
 
 const logger = pino({ level: "silent" });
 const tempDirs: string[] = [];
@@ -411,6 +412,152 @@ describe("ProviderFailoverService", () => {
         },
       );
       expect(matchingRole.action).toBe("none");
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("emits structured routing logs for direct switch, clamped-mode switch, and permission-based skip", async () => {
+    const info = vi.fn();
+    const warn = vi.fn();
+    const debug = vi.fn();
+    const spyLogger = { info, warn, debug } as unknown as pino.Logger;
+    const service = new ProviderFailoverService({
+      initialConfig: {
+        enabled: false,
+        manualOverride: {
+          enabled: true,
+          scope: "main_control_dispatches",
+          target: { kind: "profile", profileId: "neon-assistant" },
+        },
+      },
+      getAgentProfiles: () => [
+        {
+          id: "neon-assistant",
+          name: "neon 助手",
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          modeId: "full-access",
+        },
+      ],
+      providerAvailability: {
+        isProviderAvailable: () => true,
+        supportsSessionPersistence: () => true,
+      },
+      logger: spyLogger,
+    });
+
+    try {
+      // 1) Direct switch without clamping
+      const direct = service.evaluateRouting(
+        { provider: "codex", model: "gpt-5.4" },
+        {
+          kind: "create",
+          isMainControlDispatch: true,
+          evaluateTargetAdmission: (candidate) =>
+            evaluateFailoverTargetPermissions({
+              target: candidate,
+              targetAdapter: candidate.provider,
+              targetAvailableModes: [
+                { id: "default", label: "Default" },
+                { id: "plan", label: "Plan" },
+                { id: "full-access", label: "Full access", isUnattended: true },
+              ],
+              sessionCeiling: {
+                provider: "codex",
+                adapter: "codex",
+                modeId: "full-access",
+              },
+            }),
+        },
+      );
+      expect(direct.action).toBe("switch");
+      expect(info).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          trigger: "manual_override",
+          decision: "switch",
+          reason: "admitted",
+          targetModeId: "full-access",
+          profileId: "neon-assistant",
+        }),
+        "Provider failover routing applied",
+      );
+
+      // 2) Clamped switch for read-only subagent
+      const clamped = service.evaluateRouting(
+        { provider: "codex", model: "gpt-5.4" },
+        {
+          kind: "create",
+          isMainControlDispatch: true,
+          evaluateTargetAdmission: (candidate) =>
+            evaluateFailoverTargetPermissions({
+              target: candidate,
+              targetAdapter: candidate.provider,
+              targetAvailableModes: [
+                { id: "default", label: "Default" },
+                { id: "plan", label: "Plan" },
+                { id: "full-access", label: "Full access", isUnattended: true },
+              ],
+              sessionCeiling: {
+                provider: "codex",
+                adapter: "codex",
+                modeId: "read-only",
+              },
+            }),
+        },
+      );
+      expect(clamped.action).toBe("switch");
+      if (clamped.action === "switch") {
+        expect(clamped.resolvedTarget.modeId).toBe("plan");
+      }
+      expect(info).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          trigger: "manual_override",
+          decision: "switch_clamped",
+          reason: "clamped_read_only",
+          ceilingSource: "session",
+          clampedFromMode: "full-access",
+          clampedToMode: "plan",
+          targetModeId: "plan",
+        }),
+        "Provider failover routing applied with clamped mode",
+      );
+
+      // 3) Skipped when target has no safe read-only mode
+      const skipped = service.evaluateRouting(
+        { provider: "codex", model: "gpt-5.4" },
+        {
+          kind: "dispatch",
+          agentId: "sub-ro-1",
+          isMainControlDispatch: true,
+          evaluateTargetAdmission: (candidate) =>
+            evaluateFailoverTargetPermissions({
+              target: candidate,
+              targetAdapter: candidate.provider,
+              targetAvailableModes: [
+                { id: "default", label: "Default" },
+                { id: "full-access", label: "Full access", isUnattended: true },
+              ],
+              sessionCeiling: {
+                provider: "codex",
+                adapter: "codex",
+                modeId: "read-only",
+              },
+            }),
+        },
+      );
+      expect(skipped.action).toBe("none");
+      expect(warn).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          kind: "dispatch",
+          agentId: "sub-ro-1",
+          trigger: "manual_override",
+          decision: "skip",
+          reason: "no_safe_read_only_mode",
+          ceilingSource: "session",
+        }),
+        "Provider failover routing skipped",
+      );
     } finally {
       service.dispose();
     }

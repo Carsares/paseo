@@ -1,10 +1,22 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, realpath, rename, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { PluginSessionHistory } from "./plugin-session-history.js";
 import { findInstallationLaunchPath } from "./provider-installation/installation-target.js";
 import { PLUGIN_MANUAL_UPDATE_MAINTENANCE } from "../plugins/plugin-process-protocol.js";
+import { writeJsonFileAtomic } from "../atomic-file.js";
+import { FileUploadStore } from "../file-upload/index.js";
+import { resolvePaseoHome } from "../paseo-home.js";
+import { decodeMessageImage, readMessageImage } from "../topic-threads/uploaded-attachments.js";
 import type { Logger } from "pino";
-import type { JsonValue, ProviderOptions } from "@getpaseo/protocol/agent-types";
+import type {
+  JsonValue,
+  MessageImageAttachment,
+  ProviderOptions,
+} from "@getpaseo/protocol/agent-types";
 import type { ProviderInstallationInspection } from "@getpaseo/protocol/messages";
 import { z } from "zod";
 import {
@@ -32,6 +44,7 @@ import {
   type ProviderRegistration,
   type ProviderSessionConfig,
   type ProviderContent,
+  type ProviderTimelineImage,
   type ProviderTimelineItem,
 } from "@getpaseo/plugin/server/provider";
 import type {
@@ -974,11 +987,19 @@ interface AdaptedPluginProvider {
   clients: Set<PluginAgentClient>;
 }
 
+export interface PluginAgentClientRegistryOptions {
+  paseoHome?: string;
+  uploadOwner?: string;
+}
+
 /** Owns the complete plugin-provider adaptation behind the existing core provider boundary. */
 export class PluginAgentClientRegistry {
   private readonly providers = new Map<string, AdaptedPluginProvider>();
 
-  constructor(private readonly logger: Logger) {}
+  constructor(
+    private readonly logger: Logger,
+    private readonly options?: PluginAgentClientRegistryOptions,
+  ) {}
 
   replace(registrations: readonly ProviderRegistration[]): void {
     const incoming = new Map<string, ProviderRegistration>();
@@ -999,12 +1020,16 @@ export class PluginAgentClientRegistry {
 
     for (const [id, registration] of incoming) {
       if (this.providers.has(id)) continue;
-      const client = new PluginAgentClient(registration);
+      const client = new PluginAgentClient(registration, undefined, this.options);
       const clients = new Set([client]);
       const definition = createPluginProviderDefinition(
         registration,
         (_logger, runtimeSettings) => {
-          const configuredClient = new PluginAgentClient(registration, runtimeSettings);
+          const configuredClient = new PluginAgentClient(
+            registration,
+            runtimeSettings,
+            this.options,
+          );
           clients.add(configuredClient);
           return configuredClient;
         },
@@ -1069,7 +1094,11 @@ class PluginAgentClient implements AgentClient {
   readonly getCatalogCacheKey?: AgentClient["getCatalogCacheKey"];
   readonly installation?: AgentClientInstallation;
 
-  constructor(registration: ProviderRegistration, runtimeSettings?: ProviderRuntimeSettings) {
+  constructor(
+    registration: ProviderRegistration,
+    runtimeSettings?: ProviderRuntimeSettings,
+    private readonly registryOptions?: PluginAgentClientRegistryOptions,
+  ) {
     this.provider = registration.id;
     this.label = registration.label;
     this.runtime = new ProviderRuntime(registration, runtimeSettings);
@@ -1235,9 +1264,10 @@ class PluginAgentClient implements AgentClient {
     persist: boolean;
   }): Promise<PluginAgentSession> {
     const sessionId = randomUUID();
+    const config = mapSessionConfig(input.config, input.launchContext, input.persist);
     const bridge = await this.runtime.openSession({
       sessionId,
-      config: mapSessionConfig(input.config, input.launchContext, input.persist),
+      config,
       persistence: input.persistence,
       history: input.history,
     });
@@ -1250,10 +1280,33 @@ class PluginAgentClient implements AgentClient {
       this.rootsBySession.set(next.id, session);
       this.attachPendingChildren();
     };
-    const config = mapSessionConfig(input.config, input.launchContext, input.persist);
+    const effectiveLaunch: Pick<ProviderLaunch, "args" | "env"> = this.runtime.connectedLaunch
+      ? {
+          args: this.runtime.connectedLaunch.args,
+          env: { ...this.runtime.connectedLaunch.env, ...config.env },
+        }
+      : {
+          args: [],
+          env: Object.fromEntries(
+            Object.entries({ ...process.env, ...config.env }).filter(
+              (entry): entry is [string, string] => typeof entry[1] === "string",
+            ),
+          ),
+        };
+    const prepareHistory = (targetBridge: ProviderRuntimeSession) =>
+      prepareBridgeHistory({
+        provider: this.provider,
+        bridge: targetBridge,
+        launch: effectiveLaunch,
+        paseoHome: this.registryOptions?.paseoHome,
+        uploadOwner: this.registryOptions?.uploadOwner,
+      });
+    const preparedHistory = await prepareHistory(bridge);
     const session = new PluginAgentSession(
       this.provider,
       bridge,
+      preparedHistory,
+      prepareHistory,
       forget,
       async (persistence, state, options) => {
         forget();
@@ -1319,9 +1372,15 @@ class PluginAgentClient implements AgentClient {
   }
 }
 
+interface PreparedBridgeHistory {
+  events: readonly ProviderEvent[];
+  resolvedImages: Map<ProviderEvent, MessageImageAttachment[]>;
+}
+
 interface TimelineTextSnapshot {
   type: "assistant_message" | "reasoning" | "user_message";
   text: string;
+  imageAttachments?: MessageImageAttachment[];
 }
 
 function isTextSnapshotItem(
@@ -1371,6 +1430,10 @@ class PluginAgentSession implements AgentSession {
   constructor(
     readonly provider: string,
     private bridge: ProviderRuntimeSession,
+    preparedHistory: PreparedBridgeHistory,
+    private readonly prepareHistory: (
+      bridge: ProviderRuntimeSession,
+    ) => Promise<PreparedBridgeHistory>,
     private readonly onClose: () => void,
     private readonly reopen: (
       persistence: ProviderPersistence,
@@ -1386,7 +1449,9 @@ class PluginAgentSession implements AgentSession {
     this.committedOptions = { ...givenOptions };
     this.openOptionsPatch = this.optionDifferences(givenOptions);
     this.commitOptions();
-    for (const event of bridge.history) this.accept(event, false);
+    for (const event of preparedHistory.events) {
+      this.accept(event, false, preparedHistory.resolvedImages.get(event));
+    }
     // Opening notices arrive before the manager subscribes to the session.
     // Commit them on registration and replay the same timestamps from history.
     this.initialTimeline = this.timelineHistory().filter(
@@ -1693,15 +1758,22 @@ class PluginAgentSession implements AgentSession {
     });
   }
 
-  private accept(event: ProviderEvent, live: boolean): void {
-    const translated = this.translate(event);
+  private accept(
+    event: ProviderEvent,
+    live: boolean,
+    imageAttachments?: MessageImageAttachment[],
+  ): void {
+    const translated = this.translate(event, imageAttachments);
     for (const next of translated) {
       this.history.push(next);
       if (live) this.emit(next);
     }
   }
 
-  private translate(event: ProviderEvent): AgentStreamEvent[] {
+  private translate(
+    event: ProviderEvent,
+    imageAttachments?: MessageImageAttachment[],
+  ): AgentStreamEvent[] {
     switch (event.type) {
       case "session.turn":
         return [this.translateTurn(event)];
@@ -1723,7 +1795,7 @@ class PluginAgentSession implements AgentSession {
           },
         ];
       case "timeline.item":
-        return this.translateTimeline(event);
+        return this.translateTimeline(event, imageAttachments);
       case "session.permission":
         return [this.translatePermission(event)];
       case "session.permission_resolved":
@@ -1775,11 +1847,13 @@ class PluginAgentSession implements AgentSession {
 
   private translateTimeline(
     event: Extract<ProviderEvent, { type: "timeline.item" }>,
+    imageAttachments?: MessageImageAttachment[],
   ): AgentStreamEvent[] {
     const item = mapTimelineItem(
       this.scopeTranscriptMessage(event.item),
       this.timelineSnapshots,
       this.revertTokens,
+      imageAttachments,
     );
     return item
       ? [
@@ -1795,27 +1869,11 @@ class PluginAgentSession implements AgentSession {
   }
 
   private scopeTranscriptMessage(item: ProviderTimelineItem): ProviderTimelineItem {
-    if (this.provider !== "antigravity") return item;
-    if (item.type !== "user_message" && item.type !== "assistant_message") return item;
-    if (item.messageId !== item.id) return item;
-    const role = item.type === "user_message" ? "user" : "assistant";
-    const prefix = `history:${role}:`;
-    if (!item.id.startsWith(prefix)) return item;
-    const persistence = this.bridge.persistence?.data;
-    const nativeSessionId =
-      persistence && typeof persistence === "object" && !Array.isArray(persistence)
-        ? persistence.sessionId
-        : undefined;
-    if (typeof nativeSessionId !== "string" || !nativeSessionId) return item;
-
-    // Transcript step IDs are local to a native conversation. Keep the plugin
-    // event shape while carrying the conversation identity into saved rows.
-    // Old unscoped rows remain readable but cannot prove a same-source replay.
-    const source = Buffer.from(nativeSessionId, "utf16le").toString("base64url");
-    return {
-      ...item,
-      messageId: `history:antigravity:${source}:${role}:${item.id.slice(prefix.length)}`,
-    };
+    return scopeTranscriptMessageItem(
+      this.provider,
+      readPersistenceNativeSessionId(this.bridge.persistence),
+      item,
+    );
   }
 
   private translatePermission(
@@ -2069,9 +2127,12 @@ class PluginAgentSession implements AgentSession {
       replay.closed = true;
     }
     const bridge = await this.reopen(replay.persistence, replay.config, this.committedOptions);
+    const preparedHistory = await this.prepareHistory(bridge);
     this.bridge = bridge;
     this.subagentIdsBySession.set(bridge.id, null);
-    for (const event of bridge.history) this.accept(event, false);
+    for (const event of preparedHistory.events) {
+      this.accept(event, false, preparedHistory.resolvedImages.get(event));
+    }
     this.unsubscribe = bridge.onEvent((event) => this.accept(event, true));
     this.onBind(bridge);
     this.replay = null;
@@ -2224,14 +2285,396 @@ function mapPromptContent(prompt: AgentPromptInput): ProviderContent[] {
   return toJsonValue(content, "prompt content") as ProviderContent[];
 }
 
+const MAX_REPLAY_IMAGE_BYTES = 50 * 1024 * 1024;
+const REPLAY_IMAGE_READ_FLAGS =
+  process.platform === "win32"
+    ? constants.O_RDONLY
+    : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+
+function readPersistenceNativeSessionId(
+  persistence: ProviderPersistence | null | undefined,
+): string | undefined {
+  const data = persistence?.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
+  if (typeof data.sessionId === "string" && data.sessionId.length > 0) return data.sessionId;
+  if (typeof data.conversationId === "string" && data.conversationId.length > 0) {
+    return data.conversationId;
+  }
+  return undefined;
+}
+
+function scopeTranscriptMessageItem(
+  provider: string,
+  nativeSessionId: string | undefined,
+  item: ProviderTimelineItem,
+): ProviderTimelineItem {
+  if (provider !== "antigravity") return item;
+  if (item.type !== "user_message" && item.type !== "assistant_message") return item;
+  if (item.messageId !== item.id) return item;
+  const role = item.type === "user_message" ? "user" : "assistant";
+  const prefix = `history:${role}:`;
+  if (!item.id.startsWith(prefix)) return item;
+  if (!nativeSessionId) return item;
+
+  // Transcript step IDs are local to a native conversation. Keep the plugin
+  // event shape while carrying the conversation identity into saved rows.
+  // Old unscoped rows remain readable but cannot prove a same-source replay.
+  const source = Buffer.from(nativeSessionId, "utf16le").toString("base64url");
+  return {
+    ...item,
+    messageId: `history:antigravity:${source}:${role}:${item.id.slice(prefix.length)}`,
+  };
+}
+
+function coalesceHistoryUserMessages(events: readonly ProviderEvent[]): ProviderEvent[] {
+  const output: ProviderEvent[] = [];
+  const userMessageIndexById = new Map<string, number>();
+  for (const event of events) {
+    if (event.type === "timeline.item" && event.item.type === "user_message") {
+      const existingIndex = userMessageIndexById.get(event.item.id);
+      if (existingIndex !== undefined) {
+        output[existingIndex] = event;
+        continue;
+      }
+      userMessageIndexById.set(event.item.id, output.length);
+    }
+    output.push(event);
+  }
+  return output;
+}
+
+async function prepareBridgeHistory(input: {
+  provider: string;
+  bridge: ProviderRuntimeSession;
+  launch: Pick<ProviderLaunch, "args" | "env">;
+  paseoHome?: string;
+  uploadOwner?: string;
+}): Promise<PreparedBridgeHistory> {
+  const events = coalesceHistoryUserMessages(input.bridge.history);
+  const resolvedImages = new Map<ProviderEvent, MessageImageAttachment[]>();
+  const nativeSessionId = readPersistenceNativeSessionId(input.bridge.persistence);
+  let uploadContext:
+    | {
+        paseoHome: string;
+        owner: string;
+        fileUploads: FileUploadStore;
+        allowedAntigravityDir: string | null;
+      }
+    | undefined;
+
+  for (const event of events) {
+    if (event.type !== "timeline.item" || event.item.type !== "user_message") continue;
+    if (!event.item.images?.length) continue;
+
+    if (!uploadContext) {
+      const paseoHome = input.paseoHome ?? resolvePaseoHome();
+      const owner = input.uploadOwner ?? "owner";
+      const allowedAntigravityDir =
+        input.provider === "antigravity" && nativeSessionId
+          ? resolveAntigravityUserUploadedDir(input.launch, nativeSessionId)
+          : null;
+      uploadContext = {
+        paseoHome,
+        owner,
+        fileUploads: new FileUploadStore({ paseoHome }),
+        allowedAntigravityDir,
+      };
+    }
+
+    const scopedItem = scopeTranscriptMessageItem(input.provider, nativeSessionId, event.item);
+    const stableMessageId =
+      scopedItem.type === "user_message" && scopedItem.messageId ? scopedItem.messageId : undefined;
+    const published: MessageImageAttachment[] = [];
+
+    for (let imageIndex = 0; imageIndex < event.item.images.length; imageIndex += 1) {
+      const image = event.item.images[imageIndex];
+      const attachment = await publishReplayTimelineImage({
+        provider: input.provider,
+        nativeSessionId,
+        stableMessageId,
+        imageIndex,
+        image,
+        ...uploadContext,
+      });
+      if (attachment) published.push(attachment);
+    }
+
+    if (published.length > 0) {
+      resolvedImages.set(event, published);
+    }
+  }
+
+  return { events, resolvedImages };
+}
+
+async function publishReplayTimelineImage(input: {
+  provider: string;
+  nativeSessionId: string | undefined;
+  stableMessageId: string | undefined;
+  imageIndex: number;
+  image: ProviderTimelineImage;
+  paseoHome: string;
+  owner: string;
+  fileUploads: FileUploadStore;
+  allowedAntigravityDir: string | null;
+}): Promise<MessageImageAttachment | null> {
+  const decoded = await loadValidatedReplayImage(input.image, input.allowedAntigravityDir);
+  if (!decoded) return null;
+
+  if (!input.stableMessageId) {
+    try {
+      return await input.fileUploads.persistMessageImage({
+        owner: input.owner,
+        bytes: decoded.bytes,
+        mimeType: decoded.mimeType,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  const contentSha256 = createHash("sha256").update(decoded.bytes).digest("hex");
+  const uploadId = deterministicUploadId(
+    JSON.stringify([
+      "plugin-replay-image:v1",
+      input.owner,
+      input.provider,
+      input.nativeSessionId ?? "",
+      input.stableMessageId,
+      input.imageIndex,
+      contentSha256,
+    ]),
+  );
+  const uploadAccess = input.fileUploads.getUploadAccess(input.owner);
+  try {
+    const existing = await uploadAccess.lookup(uploadId);
+    if (
+      existing &&
+      existing.mimeType === decoded.mimeType &&
+      existing.size === decoded.bytes.byteLength
+    ) {
+      await readMessageImage(uploadAccess, uploadId);
+      return {
+        id: existing.id,
+        fileName: existing.fileName,
+        mimeType: existing.mimeType,
+        size: existing.size,
+      };
+    }
+  } catch {
+    // Rewrite below if the existing receipt or image file is missing or invalid.
+  }
+
+  const fileName = resolveReplayImageFileName(input.image.fileName, decoded.mimeType);
+  const directory = path.join(input.paseoHome, "uploads", uploadId);
+  const targetPath = path.join(directory, fileName);
+  const stagingPath = path.join(directory, `.pending-${randomUUID()}`);
+  try {
+    await mkdir(directory, { recursive: true });
+    await writeFile(stagingPath, decoded.bytes, { flag: "wx" });
+    await rename(stagingPath, targetPath);
+    await writeJsonFileAtomic(path.join(input.paseoHome, "upload-receipts", `${uploadId}.json`), {
+      owner: input.owner,
+      file: {
+        type: "uploaded_file",
+        id: uploadId,
+        fileName,
+        mimeType: decoded.mimeType,
+        size: decoded.bytes.byteLength,
+        path: targetPath,
+      },
+    });
+    return {
+      id: uploadId,
+      fileName,
+      mimeType: decoded.mimeType,
+      size: decoded.bytes.byteLength,
+    };
+  } catch {
+    await rm(stagingPath, { force: true }).catch(() => undefined);
+    return null;
+  }
+}
+
+async function loadValidatedReplayImage(
+  image: ProviderTimelineImage,
+  allowedAntigravityDir: string | null,
+): Promise<{ bytes: Buffer; mimeType: string } | null> {
+  if ("data" in image) {
+    return decodeMessageImage({ data: image.data, mimeType: image.mimeType }) ?? null;
+  }
+  if (!allowedAntigravityDir) return null;
+  const bytes = await readValidatedAntigravityUserImage(image.path, allowedAntigravityDir);
+  if (!bytes) return null;
+  return (
+    decodeMessageImage({
+      data: bytes.toString("base64"),
+      mimeType: image.mimeType,
+    }) ?? null
+  );
+}
+
+function isPathStrictlyInsideDir(canonicalDir: string, canonicalTarget: string): boolean {
+  const relativePath = path.relative(canonicalDir, canonicalTarget);
+  return (
+    relativePath.length > 0 &&
+    relativePath !== ".." &&
+    !relativePath.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relativePath)
+  );
+}
+
+async function resolveValidatedAntigravityImageTarget(
+  rawPath: string,
+  allowedDir: string,
+): Promise<{ canonicalTarget: string; entryStat: Awaited<ReturnType<typeof lstat>> } | null> {
+  if (!rawPath || rawPath.includes("\0") || !path.isAbsolute(rawPath)) return null;
+  try {
+    const canonicalAllowedDir = await realpath(allowedDir);
+    if (!(await lstat(canonicalAllowedDir)).isDirectory()) return null;
+    const normalizedCandidate = path.resolve(rawPath);
+    const entryStat = await lstat(normalizedCandidate);
+    if (entryStat.isSymbolicLink() || !entryStat.isFile()) return null;
+    const canonicalTarget = await realpath(normalizedCandidate);
+    if (!isPathStrictlyInsideDir(canonicalAllowedDir, canonicalTarget)) return null;
+    return { canonicalTarget, entryStat };
+  } catch {
+    return null;
+  }
+}
+
+async function readValidatedAntigravityUserImage(
+  rawPath: string,
+  allowedDir: string,
+): Promise<Buffer | null> {
+  const target = await resolveValidatedAntigravityImageTarget(rawPath, allowedDir);
+  if (!target) return null;
+
+  let fileHandle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    fileHandle = await open(target.canonicalTarget, REPLAY_IMAGE_READ_FLAGS);
+    const fdStat = await fileHandle.stat();
+    if (
+      !fdStat.isFile() ||
+      fdStat.dev !== target.entryStat.dev ||
+      fdStat.ino !== target.entryStat.ino ||
+      fdStat.size <= 0 ||
+      fdStat.size > MAX_REPLAY_IMAGE_BYTES
+    ) {
+      return null;
+    }
+    const buffer = Buffer.allocUnsafe(fdStat.size + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await fileHandle.read(buffer, offset, buffer.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    return offset === fdStat.size ? buffer.subarray(0, offset) : null;
+  } catch {
+    return null;
+  } finally {
+    await fileHandle?.close().catch(() => undefined);
+  }
+}
+
+function isSafeNativeConversationId(conversationId: string): boolean {
+  return (
+    conversationId.length > 0 &&
+    !/[\\/:]/.test(conversationId) &&
+    !conversationId.includes("\0") &&
+    conversationId !== "." &&
+    conversationId !== ".."
+  );
+}
+
+function resolveAntigravityUserUploadedDir(
+  launch: Pick<ProviderLaunch, "args" | "env">,
+  conversationId: string,
+): string | null {
+  if (!isSafeNativeConversationId(conversationId)) return null;
+  const env = launch.env;
+  const args = launch.args;
+  const homeDir = env.HOME || env.USERPROFILE || os.homedir();
+  const geminiFlag = readCliFlagValue(args, ["--gemini-dir", "--gemini_dir"]) ?? ".gemini";
+  const geminiDir = path.resolve(homeDir, geminiFlag);
+  const appDataFlag =
+    readCliFlagValue(args, ["--app-data-dir", "--app_data_dir"]) ?? "antigravity-cli";
+  const appDataDir = path.resolve(geminiDir, appDataFlag);
+  return path.join(appDataDir, "brain", conversationId, ".user_uploaded");
+}
+
+function readCliFlagValue(args: readonly string[], names: readonly string[]): string | undefined {
+  let found: string | undefined;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (names.includes(arg) && i + 1 < args.length) {
+      found = args[i + 1];
+      i += 1;
+      continue;
+    }
+    const inline = names.find((name) => arg.startsWith(`${name}=`));
+    if (inline) {
+      found = arg.slice(inline.length + 1);
+    }
+  }
+  return found;
+}
+
+function deterministicUploadId(key: string): string {
+  const hex = createHash("sha256").update(key).digest("hex").slice(0, 32);
+  return `upload_${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+function resolveReplayImageFileName(candidate: string | undefined, mimeType: string): string {
+  const extension = mimeType.split("/")[1] ?? "bin";
+  const fallback = `image.${extension}`;
+  if (!candidate) return fallback;
+  const base = path.basename(candidate).replace(/[^a-zA-Z0-9._-]/g, "");
+  if (!base || base === "." || base === ".." || base.length > 128) return fallback;
+  return base;
+}
+
+function mapUserMessageTimelineItem(
+  item: Extract<ProviderTimelineItem, { type: "user_message" }>,
+  previous: TimelineTextSnapshot | undefined,
+  imageAttachments: MessageImageAttachment[] | undefined,
+): AgentTimelineItem | null {
+  if (
+    previous?.type === "user_message" &&
+    previous.text === item.text &&
+    isDeepStrictEqual(previous.imageAttachments, imageAttachments)
+  ) {
+    return null;
+  }
+  if (item.text.length === 0 && !imageAttachments) {
+    return null;
+  }
+  return {
+    type: "user_message",
+    text: item.text,
+    messageId: item.messageId ?? item.id,
+    clientMessageId: item.clientMessageId,
+    ...(imageAttachments ? { imageAttachments } : {}),
+  };
+}
+
 function mapTimelineItem(
   item: ProviderTimelineItem,
   snapshots: Map<string, TimelineTextSnapshot>,
   revertTokens?: Map<string, ProviderTimelineItem["revertToken"]>,
+  imageAttachments?: MessageImageAttachment[],
 ): AgentTimelineItem | null {
+  const normalizedAttachments = imageAttachments?.length ? imageAttachments : undefined;
   const previous = snapshots.get(item.id);
   if (isTextSnapshotItem(item)) {
-    snapshots.set(item.id, { type: item.type, text: item.text });
+    snapshots.set(item.id, {
+      type: item.type,
+      text: item.text,
+      ...(item.type === "user_message" && normalizedAttachments
+        ? { imageAttachments: normalizedAttachments }
+        : {}),
+    });
   }
   const { id, revertToken: _revertToken, ...withoutIdentity } = item;
   rememberRevertToken(item, revertTokens);
@@ -2250,13 +2693,7 @@ function mapTimelineItem(
       : { type: "reasoning", text };
   }
   if (item.type === "user_message") {
-    if (previous?.type === "user_message" && previous.text === item.text) return null;
-    return {
-      type: "user_message",
-      text: item.text,
-      messageId: item.messageId ?? id,
-      clientMessageId: item.clientMessageId,
-    };
+    return mapUserMessageTimelineItem(item, previous, normalizedAttachments);
   }
   if (item.type === "plugin") {
     return {

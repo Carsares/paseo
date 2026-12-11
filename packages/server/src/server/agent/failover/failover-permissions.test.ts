@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   admitFailoverTargetWithPermissions,
+  evaluateFailoverTargetPermissions,
   isFailoverCeilingStrictReadOnly,
   isFailoverCeilingUnrestricted,
   mergeFailoverRoleSystemPrompt,
@@ -202,10 +203,10 @@ describe("failover-permissions", () => {
     expect(narrowed?.options?.sandbox_mode).toBe("read-only");
   });
 
-  it("blocks cross-adapter switch from restricted non-read-only ceilings, maps strict read-only safely, and allows unrestricted ceilings", () => {
-    // Restricted non-read-only parent cannot cross adapters
+  it("clamps standard interactive and strict read-only cross-adapter ceilings safely, blocks unmappable restrictions, and allows unrestricted ceilings", () => {
+    // Standard interactive parent (auto + workspace-write) clamps cross-adapter Claude safely to "default"
     expect(
-      admitFailoverTargetWithPermissions({
+      evaluateFailoverTargetPermissions({
         target: makeTarget({ provider: "claude", model: "claude-sonnet-4-6" }),
         targetAdapter: "claude",
         parentCeiling: {
@@ -215,11 +216,65 @@ describe("failover-permissions", () => {
           options: { sandbox_mode: "workspace-write" },
         },
       }),
-    ).toBeNull();
+    ).toEqual({
+      admitted: {
+        provider: "claude",
+        model: "claude-sonnet-4-6",
+        modeId: "default",
+      },
+      reason: "clamped_mode",
+      clampedToMode: "default",
+      ceilingSource: "parent",
+    });
 
-    // Strict read-only session maps safely to read-only Claude and rejects bypassPermissions target
+    // Non-standard restricted options (e.g. tool allowlist) still fail closed across adapters
     expect(
-      admitFailoverTargetWithPermissions({
+      evaluateFailoverTargetPermissions({
+        target: makeTarget({ provider: "claude", model: "claude-sonnet-4-6" }),
+        targetAdapter: "claude",
+        parentCeiling: {
+          provider: "codex",
+          adapter: "codex",
+          modeId: "auto",
+          options: { allowedTools: ["Read"] },
+        },
+      }),
+    ).toEqual({
+      admitted: null,
+      reason: "unmappable_restricted_ceiling",
+      ceilingSource: "parent",
+    });
+
+    // Strict read-only session clamps bypassPermissions Claude target down to plan + read-only disallowedTools
+    expect(
+      evaluateFailoverTargetPermissions({
+        target: makeTarget({ provider: "claude", modeId: "bypassPermissions" }),
+        targetAdapter: "claude",
+        targetAvailableModeIds: new Set(["default", "plan", "bypassPermissions"]),
+        sessionCeiling: {
+          provider: "codex",
+          adapter: "codex",
+          modeId: "read-only",
+        },
+      }),
+    ).toEqual({
+      admitted: {
+        provider: "claude",
+        model: "claude-sonnet-4-6",
+        modeId: "plan",
+        options: {
+          disallowedTools: ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"],
+        },
+      },
+      reason: "clamped_read_only",
+      clampedFromMode: "bypassPermissions",
+      clampedToMode: "plan",
+      ceilingSource: "session",
+    });
+
+    // Strict read-only rejects bypassPermissions when clamping is explicitly disabled
+    expect(
+      evaluateFailoverTargetPermissions({
         target: makeTarget({ provider: "claude", modeId: "bypassPermissions" }),
         targetAdapter: "claude",
         sessionCeiling: {
@@ -227,8 +282,13 @@ describe("failover-permissions", () => {
           adapter: "codex",
           modeId: "read-only",
         },
+        allowSameAdapterModeClamp: false,
       }),
-    ).toBeNull();
+    ).toEqual({
+      admitted: null,
+      reason: "mode_clamp_disabled",
+      ceilingSource: "session",
+    });
 
     const mappedReadOnly = admitFailoverTargetWithPermissions({
       target: makeTarget({ provider: "claude", model: "claude-sonnet-4-6" }),
@@ -449,10 +509,14 @@ describe("failover-permissions", () => {
       }),
     ).toBeNull();
 
-    // Child whose parent has modeId: null (default interactive, NOT unrestricted) cannot cross adapters
+    // Child whose parent has modeId: null (default interactive, NOT unrestricted) clamps cross-adapter target to safe "default" without escalating
     expect(
-      admitFailoverTargetWithPermissions({
-        target: makeTarget({ provider: "claude", model: "claude-sonnet-4-6" }),
+      evaluateFailoverTargetPermissions({
+        target: makeTarget({
+          provider: "claude",
+          model: "claude-sonnet-4-6",
+          modeId: "bypassPermissions",
+        }),
         targetAdapter: "claude",
         targetAvailableModes: claudeModes,
         hasParentHierarchy: true,
@@ -469,6 +533,224 @@ describe("failover-permissions", () => {
           availableModes: codexModes,
         },
       }),
-    ).toBeNull();
+    ).toEqual({
+      admitted: {
+        provider: "claude",
+        model: "claude-sonnet-4-6",
+        modeId: "default",
+      },
+      reason: "clamped_mode",
+      clampedFromMode: "bypassPermissions",
+      clampedToMode: "default",
+      ceilingSource: "parent",
+    });
+  });
+
+  it("clamps read-only and restricted subagents switching to Antigravity full-access profiles and skips when no safe mode exists", () => {
+    const antigravityModes = [
+      { id: "default", label: "Default" },
+      { id: "accept-edits", label: "Accept edits" },
+      { id: "plan", label: "Plan" },
+      { id: "full-access", label: "Full access", isUnattended: true },
+    ];
+    const antigravityWithoutPlan = [
+      { id: "default", label: "Default" },
+      { id: "accept-edits", label: "Accept edits" },
+      { id: "full-access", label: "Full access", isUnattended: true },
+    ];
+    const unattendedOnlyModes = [{ id: "full-access", label: "Full access", isUnattended: true }];
+    const codexModes = [
+      { id: "auto", label: "Auto" },
+      { id: "read-only", label: "Read Only" },
+      { id: "full-access", label: "Full Access", isUnattended: true },
+    ];
+
+    // 1) Read-only subagent under unrestricted parent -> Antigravity full-access clamps to "plan"
+    expect(
+      evaluateFailoverTargetPermissions({
+        target: makeTarget({
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          modeId: "full-access",
+          profileId: "neon-assistant",
+        }),
+        targetAdapter: "antigravity",
+        targetAvailableModes: antigravityModes,
+        targetDefaultModeId: "full-access",
+        hasParentHierarchy: true,
+        parentCeiling: {
+          provider: "codex",
+          adapter: "codex",
+          modeId: "full-access",
+          availableModes: codexModes,
+        },
+        sessionCeiling: {
+          provider: "codex",
+          adapter: "codex",
+          modeId: "read-only",
+          availableModes: codexModes,
+          options: { sandbox_mode: "read-only" },
+        },
+      }),
+    ).toEqual({
+      admitted: {
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        modeId: "plan",
+        profileId: "neon-assistant",
+      },
+      reason: "clamped_read_only",
+      clampedFromMode: "full-access",
+      clampedToMode: "plan",
+      ceilingSource: "session",
+    });
+
+    // 2) Auto / workspace-write subagent -> Antigravity full-access clamps to "default" (never full-access)
+    expect(
+      evaluateFailoverTargetPermissions({
+        target: makeTarget({
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          modeId: "full-access",
+        }),
+        targetAdapter: "antigravity",
+        targetAvailableModes: antigravityModes,
+        targetDefaultModeId: "full-access",
+        hasParentHierarchy: true,
+        parentCeiling: {
+          provider: "codex",
+          adapter: "codex",
+          modeId: "auto",
+          availableModes: codexModes,
+          options: { sandbox_mode: "workspace-write" },
+        },
+        sessionCeiling: {
+          provider: "codex",
+          adapter: "codex",
+          modeId: "auto",
+          availableModes: codexModes,
+          options: { sandbox_mode: "workspace-write" },
+        },
+      }),
+    ).toEqual({
+      admitted: {
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        modeId: "default",
+      },
+      reason: "clamped_mode",
+      clampedFromMode: "full-access",
+      clampedToMode: "default",
+      ceilingSource: "parent",
+    });
+
+    // 3) Claude acceptEdits subagent -> Antigravity full-access clamps to "accept-edits"
+    expect(
+      evaluateFailoverTargetPermissions({
+        target: makeTarget({
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          modeId: "full-access",
+        }),
+        targetAdapter: "antigravity",
+        targetAvailableModes: antigravityModes,
+        hasParentHierarchy: true,
+        parentCeiling: {
+          provider: "claude",
+          adapter: "claude",
+          modeId: "bypassPermissions",
+        },
+        sessionCeiling: {
+          provider: "claude",
+          adapter: "claude",
+          modeId: "acceptEdits",
+        },
+      }),
+    ).toEqual({
+      admitted: {
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        modeId: "accept-edits",
+      },
+      reason: "clamped_mode",
+      clampedFromMode: "full-access",
+      clampedToMode: "accept-edits",
+      ceilingSource: "session",
+    });
+
+    // 4) Antigravity model target with omitted modeId (default full-access) MUST still clamp to "default"
+    expect(
+      evaluateFailoverTargetPermissions({
+        target: makeTarget({
+          provider: "antigravity",
+          model: "gemini-4-neon",
+        }),
+        targetAdapter: "antigravity",
+        targetAvailableModes: antigravityModes,
+        targetDefaultModeId: "full-access",
+        sessionCeiling: {
+          provider: "codex",
+          adapter: "codex",
+          modeId: "auto",
+          availableModes: codexModes,
+        },
+      }),
+    ).toEqual({
+      admitted: {
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        modeId: "default",
+      },
+      reason: "clamped_mode",
+      clampedFromMode: "full-access",
+      clampedToMode: "default",
+      ceilingSource: "session",
+    });
+
+    // 5) Read-only subagent skips when Antigravity has no strict read-only ("plan"/"read-only") mode
+    expect(
+      evaluateFailoverTargetPermissions({
+        target: makeTarget({
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          modeId: "full-access",
+        }),
+        targetAdapter: "antigravity",
+        targetAvailableModes: antigravityWithoutPlan,
+        sessionCeiling: {
+          provider: "codex",
+          adapter: "codex",
+          modeId: "read-only",
+          availableModes: codexModes,
+        },
+      }),
+    ).toEqual({
+      admitted: null,
+      reason: "no_safe_read_only_mode",
+      ceilingSource: "session",
+    });
+
+    // 6) Interactive subagent skips when target only exposes unattended modes
+    expect(
+      evaluateFailoverTargetPermissions({
+        target: makeTarget({
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          modeId: "full-access",
+        }),
+        targetAdapter: "antigravity",
+        targetAvailableModes: unattendedOnlyModes,
+        sessionCeiling: {
+          provider: "codex",
+          adapter: "codex",
+          modeId: "auto",
+          availableModes: codexModes,
+        },
+      }),
+    ).toEqual({
+      admitted: null,
+      reason: "no_safe_interactive_mode",
+      ceilingSource: "session",
+    });
   });
 });

@@ -15,6 +15,7 @@ export interface ComposerProviderFailoverBadgeProps {
   failoverState: AgentProviderFailoverState | null | undefined;
   profiles?: readonly Pick<AgentProfile, "id" | "name">[] | null;
   providers?: readonly ProviderLabelLookup[] | null;
+  onPress?: () => void;
 }
 
 function resolveFailoverBadgeLabelKey(isManual: boolean, isDeferred: boolean): string {
@@ -30,6 +31,7 @@ export function ComposerProviderFailoverBadge({
   failoverState,
   profiles,
   providers,
+  onPress,
 }: ComposerProviderFailoverBadgeProps) {
   const { t } = useTranslation();
 
@@ -71,11 +73,27 @@ export function ComposerProviderFailoverBadge({
 
   return (
     <Tooltip>
-      <TooltipTrigger asChild>
-        <View style={styles.container} accessibilityLabel={content.tooltip} testID={content.testID}>
+      {onPress ? (
+        <TooltipTrigger
+          onPress={onPress}
+          accessibilityRole="button"
+          accessibilityLabel={content.tooltip}
+          testID={content.testID}
+          style={styles.container}
+        >
           <StatusBadge label={content.label} variant="warning" size="xs" />
-        </View>
-      </TooltipTrigger>
+        </TooltipTrigger>
+      ) : (
+        <TooltipTrigger asChild>
+          <View
+            style={styles.container}
+            accessibilityLabel={content.tooltip}
+            testID={content.testID}
+          >
+            <StatusBadge label={content.label} variant="warning" size="xs" />
+          </View>
+        </TooltipTrigger>
+      )}
       <TooltipContent side="top" align="center" offset={8}>
         {content.tooltip}
       </TooltipContent>

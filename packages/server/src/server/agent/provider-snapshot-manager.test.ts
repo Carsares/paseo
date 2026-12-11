@@ -1,6 +1,6 @@
 import pino from "pino";
-import { mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, test, vi } from "vitest";
@@ -31,6 +31,8 @@ import {
 import { raceProviderRefreshAbort } from "./provider-refresh-deadline.js";
 import { OpenCodeAgentClient } from "./providers/opencode-agent.js";
 import { getClaudeModels } from "./providers/claude/models.js";
+import { FileUploadStore } from "../file-upload/index.js";
+import { readMessageImage } from "../topic-threads/uploaded-attachments.js";
 
 const TEST_CAPABILITIES = {
   supportsStreaming: false,
@@ -4161,5 +4163,139 @@ test("isProviderActiveForUsage rechecks on forceRefresh and enforces a real time
     copilotProbe.resolve(false);
     await manager.shutdown();
     manager.destroy();
+  }
+});
+
+test("forwards custom paseoHome to PluginAgentClientRegistry so recovered plugin images and receipts stay isolated from default PASEO_HOME", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-psm-paseo-home-"));
+  const homeDir = join(root, "home");
+  const customPaseoHome = join(root, "custom-paseo-home");
+  const fallbackPaseoHome = join(root, "fallback-paseo-home");
+  const conversationId = "8d62a9d0-1b2c-4c3d-9e4f-123456789abc";
+  const uploadedDir = join(
+    homeDir,
+    ".gemini",
+    "antigravity-cli",
+    "brain",
+    conversationId,
+    ".user_uploaded",
+  );
+  await mkdir(uploadedDir, { recursive: true });
+  const pngBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+    "base64",
+  );
+  const imagePath = join(uploadedDir, "shot.png");
+  await writeFile(imagePath, pngBytes);
+
+  const previousPaseoHomeEnv = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = fallbackPaseoHome;
+
+  const registration: ProviderRegistration = {
+    id: "antigravity",
+    label: "Antigravity",
+    async connect() {
+      const listeners = new Set<(event: ProviderEvent) => void>();
+      const emit = (event: ProviderEvent) => {
+        for (const listener of listeners) listener(event);
+      };
+      return {
+        version: 1,
+        capabilities: ["prompt.message", "session.persistence"],
+        async send(input) {
+          if (input.type === "session.open") {
+            emit({
+              type: "session.opened",
+              requestId: input.requestId,
+              sessionId: input.sessionId,
+              capabilities: ["prompt.message", "session.persistence"],
+              restoration: "core",
+              persistence: { version: 1, data: { sessionId: conversationId } },
+              cwd: input.config.cwd,
+            });
+            emit({
+              type: "timeline.item",
+              sessionId: input.sessionId,
+              item: {
+                type: "user_message",
+                id: "history:user:0",
+                messageId: "history:user:0",
+                text: "Recover image into custom home",
+                images: [{ path: imagePath, mimeType: "image/png", fileName: "shot.png" }],
+              },
+            });
+            emit({
+              type: "session.ready",
+              requestId: input.requestId,
+              sessionId: input.sessionId,
+            });
+          } else if (input.type === "session.close") {
+            emit({ type: "session.closed", sessionId: input.sessionId });
+            emit({ type: "request.completed", requestId: input.requestId });
+          }
+        },
+        onEvent(listener) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        async close() {
+          listeners.clear();
+        },
+      };
+    },
+  };
+
+  const manager = new ProviderSnapshotManager({
+    logger: createTestLogger(),
+    paseoHome: customPaseoHome,
+  });
+  try {
+    const { clients } = manager.replacePluginProviders([registration]);
+    const session = await clients.antigravity!.resumeSession(
+      {
+        provider: "antigravity",
+        sessionId: `plugin:${JSON.stringify({ version: 1, data: { sessionId: conversationId } })}`,
+      },
+      { cwd: root },
+      { env: { HOME: homeDir, USERPROFILE: homeDir } },
+    );
+    try {
+      const userMessages = [];
+      for await (const event of session.streamHistory()) {
+        if (event.type === "timeline" && event.item.type === "user_message") {
+          userMessages.push(event.item);
+        }
+      }
+      expect(userMessages).toHaveLength(1);
+      const attachment = userMessages[0]?.imageAttachments?.[0];
+      expect(attachment).toMatchObject({
+        fileName: "shot.png",
+        mimeType: "image/png",
+        size: pngBytes.length,
+      });
+
+      const uploadIds = await readdir(join(customPaseoHome, "uploads"));
+      const receiptFiles = await readdir(join(customPaseoHome, "upload-receipts"));
+      expect(uploadIds).toEqual([attachment!.id]);
+      expect(receiptFiles).toEqual([`${attachment!.id}.json`]);
+
+      const access = new FileUploadStore({ paseoHome: customPaseoHome }).getUploadAccess("owner");
+      const stored = await readMessageImage(access, attachment!.id);
+      expect(stored.bytes.equals(pngBytes)).toBe(true);
+
+      expect(existsSync(join(fallbackPaseoHome, "uploads"))).toBe(false);
+      expect(existsSync(join(fallbackPaseoHome, "upload-receipts"))).toBe(false);
+    } finally {
+      await session.close();
+    }
+  } finally {
+    if (previousPaseoHomeEnv === undefined) {
+      delete process.env.PASEO_HOME;
+    } else {
+      process.env.PASEO_HOME = previousPaseoHomeEnv;
+    }
+    await manager.shutdown();
+    manager.destroy();
+    await rm(root, { recursive: true, force: true });
   }
 });

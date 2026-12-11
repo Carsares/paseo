@@ -29,6 +29,7 @@ import {
   type FailoverTargetValidationContext,
   type ProbeMatchContext,
 } from "./failover-engine.js";
+import type { FailoverPermissionAdmissionResult } from "./failover-permissions.js";
 
 export { FailoverConfigValidationError } from "./failover-engine.js";
 
@@ -89,6 +90,13 @@ export interface FailoverRoutingContext {
    * Returns a clamped/validated target or `null` to skip this candidate target.
    */
   admitTarget?: (candidate: ResolvedFailoverTarget) => ResolvedFailoverTarget | null;
+  /**
+   * Optional structured permission/mode admission hook returning both the clamped target
+   * (or `null` to skip) and the exact decision reason for diagnostic logging.
+   */
+  evaluateTargetAdmission?: (
+    candidate: ResolvedFailoverTarget,
+  ) => FailoverPermissionAdmissionResult;
   nowMs?: number;
 }
 
@@ -540,17 +548,61 @@ export class ProviderFailoverService {
       (override.scope === "main_control_dispatches" && context.isMainControlDispatch === true);
     if (!scopeMatches) return null;
 
-    const resolved = this.resolveTarget(override.target, {
+    const resolution = this.resolveTargetWithReason(override.target, {
       projectMainReadOnly: context.projectMainReadOnly,
       requireSessionPersistence: context.requireSessionPersistence,
     });
-    if (!resolved) return { action: "none" };
-    const resolvedTarget = context.admitTarget ? context.admitTarget(resolved) : resolved;
-    if (!resolvedTarget) return { action: "none" };
+    if (!resolution.resolved) {
+      this.logRoutingSkip({
+        level: "warn",
+        trigger: "manual_override",
+        context,
+        from,
+        target: override.target,
+        reason: resolution.reason,
+        manualOverrideScope: override.scope,
+      });
+      return { action: "none" };
+    }
+    const admission = this.admitCandidate(resolution.resolved, context);
+    if (!admission.admitted) {
+      this.logRoutingSkip({
+        level: "warn",
+        trigger: "manual_override",
+        context,
+        from,
+        target: override.target,
+        candidate: resolution.resolved,
+        reason: admission.reason,
+        ceilingSource: admission.ceilingSource,
+        manualOverrideScope: override.scope,
+      });
+      return { action: "none" };
+    }
+    const resolvedTarget = admission.admitted;
     if (context.kind === "dispatch" && this.alreadyMatchesTarget(source, context, resolvedTarget)) {
+      this.logRoutingSkip({
+        level: "debug",
+        trigger: "manual_override",
+        context,
+        from,
+        target: override.target,
+        candidate: resolvedTarget,
+        reason: "already_matches_target",
+        manualOverrideScope: override.scope,
+      });
       return { action: "none" };
     }
     const to = this.toRouteRef(resolvedTarget);
+    this.logRoutingApplied({
+      trigger: "manual_override",
+      context,
+      from,
+      to,
+      resolvedTarget,
+      admission,
+      manualOverrideScope: override.scope,
+    });
     return {
       action: "switch",
       trigger: "manual_override",
@@ -591,30 +643,104 @@ export class ProviderFailoverService {
         probeCircuitKey: evaluation.probeCircuitKey!,
       };
     }
-    if (!evaluation.matchedRule) return { action: "none" };
+    const circuitKey =
+      evaluation.trippedScope === "provider" ? evaluation.providerKey : evaluation.routeKey;
+    if (!evaluation.matchedRule) {
+      this.logRoutingSkip({
+        level: "info",
+        trigger: "auto_failover",
+        context,
+        from,
+        reason: "no_matching_rule",
+        circuitKey,
+      });
+      return { action: "none" };
+    }
 
     const skipProvider = evaluation.skipSameProvider ? source.provider : undefined;
     for (const candidate of evaluation.matchedRule.targets) {
-      const resolved = this.resolveTarget(candidate, {
+      const resolution = this.resolveTargetWithReason(candidate, {
         projectMainReadOnly: context.projectMainReadOnly,
         requireSessionPersistence: context.requireSessionPersistence,
         skipProvider,
       });
-      if (!resolved) continue;
-      if (!this.engine.isTargetHealthy(candidate, resolved.provider, nowMs)) continue;
-      const resolvedTarget = context.admitTarget ? context.admitTarget(resolved) : resolved;
-      if (!resolvedTarget) continue;
+      if (!resolution.resolved) {
+        this.logRoutingSkip({
+          level: "info",
+          trigger: "auto_failover",
+          context,
+          from,
+          target: candidate,
+          reason: resolution.reason,
+          ruleId: evaluation.matchedRule.id,
+          circuitKey,
+          candidateOnly: true,
+        });
+        continue;
+      }
+      if (!this.engine.isTargetHealthy(candidate, resolution.resolved.provider, nowMs)) {
+        this.logRoutingSkip({
+          level: "info",
+          trigger: "auto_failover",
+          context,
+          from,
+          target: candidate,
+          candidate: resolution.resolved,
+          reason: "target_unhealthy",
+          ruleId: evaluation.matchedRule.id,
+          circuitKey,
+          candidateOnly: true,
+        });
+        continue;
+      }
+      const admission = this.admitCandidate(resolution.resolved, context);
+      if (!admission.admitted) {
+        this.logRoutingSkip({
+          level: "info",
+          trigger: "auto_failover",
+          context,
+          from,
+          target: candidate,
+          candidate: resolution.resolved,
+          reason: admission.reason,
+          ceilingSource: admission.ceilingSource,
+          ruleId: evaluation.matchedRule.id,
+          circuitKey,
+          candidateOnly: true,
+        });
+        continue;
+      }
+      const resolvedTarget = admission.admitted;
       if (
         context.kind === "dispatch" &&
         this.alreadyMatchesTarget(source, context, resolvedTarget)
       ) {
+        this.logRoutingSkip({
+          level: "debug",
+          trigger: "auto_failover",
+          context,
+          from,
+          target: candidate,
+          candidate: resolvedTarget,
+          reason: "already_matches_target",
+          ruleId: evaluation.matchedRule.id,
+          circuitKey,
+        });
         return { action: "none" };
       }
 
-      const circuitKey =
-        evaluation.trippedScope === "provider" ? evaluation.providerKey : evaluation.routeKey;
       this.engine.recordActiveTarget(circuitKey, candidate);
       const to = this.toRouteRef(resolvedTarget);
+      this.logRoutingApplied({
+        trigger: "auto_failover",
+        context,
+        from,
+        to,
+        resolvedTarget,
+        admission,
+        ruleId: evaluation.matchedRule.id,
+        circuitKey,
+      });
       return {
         action: "switch",
         trigger: "auto_failover",
@@ -634,7 +760,130 @@ export class ProviderFailoverService {
       };
     }
 
+    this.logRoutingSkip({
+      level: "warn",
+      trigger: "auto_failover",
+      context,
+      from,
+      reason: "no_admitted_candidate",
+      ruleId: evaluation.matchedRule.id,
+      circuitKey,
+    });
     return { action: "none" };
+  }
+
+  private admitCandidate(
+    candidate: ResolvedFailoverTarget,
+    context: FailoverRoutingContext,
+  ): FailoverPermissionAdmissionResult {
+    if (context.evaluateTargetAdmission) {
+      return context.evaluateTargetAdmission(candidate);
+    }
+    if (context.admitTarget) {
+      const admitted = context.admitTarget(candidate);
+      if (!admitted) {
+        return { admitted: null, reason: "unsupported_target_mode" };
+      }
+      const clamped = admitted.modeId !== candidate.modeId;
+      return {
+        admitted,
+        reason: clamped ? "clamped_mode" : "admitted",
+        ...(clamped ? { clampedFromMode: candidate.modeId, clampedToMode: admitted.modeId } : {}),
+      };
+    }
+    return { admitted: candidate, reason: "admitted" };
+  }
+
+  private logRoutingApplied(params: {
+    trigger: ProviderFailoverTriggerKind;
+    context: FailoverRoutingContext;
+    from: ProviderFailoverRouteRef;
+    to: ProviderFailoverRouteRef;
+    resolvedTarget: ResolvedFailoverTarget;
+    admission: FailoverPermissionAdmissionResult;
+    ruleId?: string;
+    circuitKey?: string;
+    manualOverrideScope?: ProviderFailoverManualOverrideScope;
+  }): void {
+    const clamped =
+      params.admission.reason === "clamped_mode" || params.admission.reason === "clamped_read_only";
+    this.logger?.info(
+      {
+        kind: params.context.kind,
+        agentId: params.context.agentId ?? null,
+        trigger: params.trigger,
+        decision: clamped ? "switch_clamped" : "switch",
+        reason: params.admission.reason,
+        ...(params.admission.ceilingSource
+          ? { ceilingSource: params.admission.ceilingSource }
+          : {}),
+        ...(params.admission.clampedFromMode !== undefined
+          ? { clampedFromMode: params.admission.clampedFromMode }
+          : {}),
+        ...(params.admission.clampedToMode !== undefined
+          ? { clampedToMode: params.admission.clampedToMode }
+          : {}),
+        from: params.from,
+        to: params.to,
+        ...(params.resolvedTarget.modeId ? { targetModeId: params.resolvedTarget.modeId } : {}),
+        ...(params.resolvedTarget.profileId ? { profileId: params.resolvedTarget.profileId } : {}),
+        ...(params.ruleId ? { ruleId: params.ruleId } : {}),
+        ...(params.circuitKey ? { circuitKey: params.circuitKey } : {}),
+        ...(params.manualOverrideScope ? { manualOverrideScope: params.manualOverrideScope } : {}),
+        isMainControlDispatch: Boolean(params.context.isMainControlDispatch),
+      },
+      clamped
+        ? "Provider failover routing applied with clamped mode"
+        : "Provider failover routing applied",
+    );
+  }
+
+  private logRoutingSkip(params: {
+    level: "debug" | "info" | "warn";
+    trigger: ProviderFailoverTriggerKind;
+    context: FailoverRoutingContext;
+    from: ProviderFailoverRouteRef;
+    target?: ProviderFailoverTarget;
+    candidate?: ResolvedFailoverTarget;
+    reason: string;
+    ceilingSource?: string;
+    ruleId?: string;
+    circuitKey?: string;
+    manualOverrideScope?: ProviderFailoverManualOverrideScope;
+    candidateOnly?: boolean;
+  }): void {
+    let targetDetail: Record<string, unknown> = {};
+    if (params.candidate) {
+      targetDetail = {
+        candidate: {
+          provider: params.candidate.provider,
+          ...(params.candidate.model ? { model: params.candidate.model } : {}),
+          ...(params.candidate.modeId ? { modeId: params.candidate.modeId } : {}),
+          ...(params.candidate.profileId ? { profileId: params.candidate.profileId } : {}),
+        },
+      };
+    } else if (params.target) {
+      targetDetail = { target: params.target };
+    }
+    const payload = {
+      kind: params.context.kind,
+      agentId: params.context.agentId ?? null,
+      trigger: params.trigger,
+      decision: "skip" as const,
+      reason: params.reason,
+      ...(params.ceilingSource ? { ceilingSource: params.ceilingSource } : {}),
+      from: params.from,
+      ...targetDetail,
+      ...(params.ruleId ? { ruleId: params.ruleId } : {}),
+      ...(params.circuitKey ? { circuitKey: params.circuitKey } : {}),
+      ...(params.manualOverrideScope ? { manualOverrideScope: params.manualOverrideScope } : {}),
+      isMainControlDispatch: Boolean(params.context.isMainControlDispatch),
+      projectMainReadOnly: Boolean(params.context.projectMainReadOnly),
+    };
+    const msg = params.candidateOnly
+      ? "Provider failover routing skipped candidate"
+      : "Provider failover routing skipped";
+    this.logger?.[params.level](payload, msg);
   }
 
   resolveTarget(
@@ -645,13 +894,29 @@ export class ProviderFailoverService {
       skipProvider?: AgentProvider;
     },
   ): ResolvedFailoverTarget | null {
+    return this.resolveTargetWithReason(target, constraints).resolved;
+  }
+
+  private resolveTargetWithReason(
+    target: ProviderFailoverTarget,
+    constraints: {
+      projectMainReadOnly?: boolean;
+      requireSessionPersistence?: boolean;
+      skipProvider?: AgentProvider;
+    },
+  ): { resolved: ResolvedFailoverTarget | null; reason: string } {
     const resolved =
       target.kind === "profile"
         ? this.resolveProfileTarget(target)
         : this.resolveModelTarget(target);
-    if (!resolved) return null;
-    if (!this.satisfiesTargetConstraints(resolved.provider, constraints)) return null;
-    return resolved;
+    if (!resolved) {
+      return { resolved: null, reason: "profile_not_found" };
+    }
+    const constraintFailure = this.checkTargetConstraints(resolved.provider, constraints);
+    if (constraintFailure) {
+      return { resolved: null, reason: constraintFailure };
+    }
+    return { resolved, reason: "ok" };
   }
 
   private resolveProfileTarget(
@@ -686,25 +951,27 @@ export class ProviderFailoverService {
     };
   }
 
-  private satisfiesTargetConstraints(
+  private checkTargetConstraints(
     provider: AgentProvider,
     constraints: {
       projectMainReadOnly?: boolean;
       requireSessionPersistence?: boolean;
       skipProvider?: AgentProvider;
     },
-  ): boolean {
-    if (constraints.projectMainReadOnly && provider !== "codex") return false;
-    if (constraints.skipProvider && provider === constraints.skipProvider) return false;
-    if (!this.providerAvailability) return true;
-    if (!this.providerAvailability.isProviderAvailable(provider)) return false;
+  ): string | null {
+    if (constraints.projectMainReadOnly && provider !== "codex") return "project_main_codex_only";
+    if (constraints.skipProvider && provider === constraints.skipProvider) {
+      return "skip_same_provider";
+    }
+    if (!this.providerAvailability) return null;
+    if (!this.providerAvailability.isProviderAvailable(provider)) return "provider_unavailable";
     if (
       constraints.requireSessionPersistence &&
       !this.providerAvailability.supportsSessionPersistence(provider)
     ) {
-      return false;
+      return "session_persistence_required";
     }
-    return true;
+    return null;
   }
 
   private alreadyMatchesTarget(

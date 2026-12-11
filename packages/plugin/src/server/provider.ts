@@ -655,12 +655,17 @@ type ProviderToolCallItem = ProviderTimelineIdentity & {
     | { status: "failed"; error: JsonValue }
   );
 
+export type ProviderTimelineImage =
+  | { path: string; mimeType: string; fileName?: string }
+  | { data: string; mimeType: string; fileName?: string };
+
 export type ProviderTimelineItem =
   | (ProviderTimelineIdentity & {
       type: "user_message";
       text: string;
       messageId?: string;
       clientMessageId?: string;
+      images?: ProviderTimelineImage[];
     })
   | (ProviderTimelineIdentity & { type: "assistant_message"; text: string; messageId?: string })
   | (ProviderTimelineIdentity & { type: "reasoning"; text: string })
@@ -1395,6 +1400,22 @@ const toolCallBaseShape = {
   detail: toolCallDetailSchema,
   metadata: jsonObjectSchema.optional(),
 };
+const timelineImageSchema: z.ZodType<ProviderTimelineImage> = z.union([
+  z
+    .object({
+      path: z.string().min(1),
+      mimeType: z.string().min(1),
+      fileName: z.string().min(1).optional(),
+    })
+    .strip(),
+  z
+    .object({
+      data: z.string().min(1),
+      mimeType: z.string().min(1),
+      fileName: z.string().min(1).optional(),
+    })
+    .strip(),
+]);
 const timelineItemSchema: z.ZodType<ProviderTimelineItem> = z.union([
   z
     .object({
@@ -1403,6 +1424,7 @@ const timelineItemSchema: z.ZodType<ProviderTimelineItem> = z.union([
       text: z.string(),
       messageId: z.string().optional(),
       clientMessageId: z.string().optional(),
+      images: z.array(timelineImageSchema).optional(),
     })
     .strip(),
   z

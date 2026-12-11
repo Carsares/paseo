@@ -6,7 +6,7 @@ import {
   type ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
-import { readHistory } from "./internal/history.js";
+import { readHistory, readReplayUserMedia } from "./internal/history.js";
 import { mapToolCall } from "./tool-calls.js";
 
 const legacySession = z.object({
@@ -65,6 +65,9 @@ const antigravity: AcpTransformer = {
   },
   loadHistoryFallback({ nativeSessionId, launch, config }) {
     return readHistory({ conversationId: nativeSessionId, launch, config });
+  },
+  loadReplayUserMedia({ nativeSessionId, launch, config }) {
+    return readReplayUserMedia({ conversationId: nativeSessionId, launch, config });
   },
   async configure(change, { apply, catalog, config }) {
     if (change.target === "thinking") {

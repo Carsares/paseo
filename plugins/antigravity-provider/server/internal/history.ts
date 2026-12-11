@@ -1,10 +1,13 @@
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { AcpReplayUserMedia } from "@getpaseo/plugin/server/acp";
 import type {
   ProviderLaunch,
   ProviderPersistence,
   ProviderSessionConfig,
+  ProviderTimelineImage,
   ProviderTimelineItem,
 } from "@getpaseo/plugin/server/provider";
 import { historyToolItem } from "./timeline.js";
@@ -34,13 +37,14 @@ interface TranscriptStep {
   status?: unknown;
   created_at?: unknown;
   content?: unknown;
+  media?: unknown;
   thinking?: unknown;
   error?: unknown;
   tool_calls?: unknown;
 }
 
 const USER_REQUEST_ENVELOPE =
-  /^<USER_REQUEST>\r?\n([\s\S]*)\r?\n<\/USER_REQUEST>(?:\r?\n<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*)?\s*$/;
+  /^<USER_REQUEST>\r?\n(?:([\s\S]*)\r?\n)?<\/USER_REQUEST>(?:\r?\n<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*)?\s*$/;
 const TEMP_IMAGE_LINE = /^Attached image: .*[\\/]paseo-antigravity-images-[^\\/]+[\\/][^\r\n]+$/;
 const STEP_TIMESTAMP_HEADERS = /^(?:(?:Created|Completed) At: [^\r\n]+\r?\n)+/;
 
@@ -62,9 +66,10 @@ export async function readHistory(options: ReadHistoryOptions): Promise<HistoryE
 
     if (step.source === "USER_EXPLICIT" && step.type === "USER_INPUT") {
       const systemPrompt = firstUserMessage ? options.config.systemPrompt : undefined;
-      if (typeof step.content === "string") {
+      const parsedUser = parseUserInputStep(step, systemPrompt);
+      if (parsedUser) {
         firstUserMessage = false;
-        appendUserEntry(entries, step.content, stepId, timestamp, systemPrompt);
+        appendUserEntry(entries, parsedUser.text, parsedUser.images, stepId, timestamp);
       }
       continue;
     }
@@ -82,6 +87,48 @@ export async function readHistory(options: ReadHistoryOptions): Promise<HistoryE
   }
 
   return entries;
+}
+
+export async function readReplayUserMedia(
+  options: ReadHistoryOptions,
+): Promise<AcpReplayUserMedia[]> {
+  if (!isSafeConversationId(options.conversationId)) return [];
+
+  const logsDir = resolveTranscriptLogsDir(options.launch, options.config, options.conversationId);
+  const loaded = await readTranscriptFile(logsDir);
+  if (!loaded) return [];
+
+  const steps = parseTranscriptSteps(loaded.raw);
+  const mediaEntries: AcpReplayUserMedia[] = [];
+  let firstUserMessage = true;
+
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i];
+    if (step.source !== "USER_EXPLICIT" || step.type !== "USER_INPUT") continue;
+    const systemPrompt = firstUserMessage ? options.config.systemPrompt : undefined;
+    const parsedUser = parseUserInputStep(step, systemPrompt);
+    if (!parsedUser) continue;
+    firstUserMessage = false;
+    if (parsedUser.text.length === 0 && parsedUser.images.length === 0) continue;
+    mediaEntries.push({
+      stepId: resolveStepId(step, i),
+      hasText: parsedUser.text.trim().length > 0,
+      images: parsedUser.images,
+    });
+  }
+
+  return mediaEntries;
+}
+
+function parseUserInputStep(
+  step: TranscriptStep,
+  systemPrompt: string | undefined,
+): { text: string; images: ProviderTimelineImage[] } | null {
+  const images = extractUserMedia(step.media);
+  if (typeof step.content !== "string" && images.length === 0) return null;
+  const rawContent = typeof step.content === "string" ? step.content : "";
+  const text = extractUserMessageText(rawContent, systemPrompt, images.length > 0);
+  return { text, images };
 }
 
 function isSafeConversationId(conversationId: string): boolean {
@@ -102,19 +149,19 @@ function resolveStepId(step: TranscriptStep, fallbackIndex: number): string {
 
 function appendUserEntry(
   entries: HistoryEntry[],
-  content: string,
+  text: string,
+  images: readonly ProviderTimelineImage[],
   stepId: string,
   timestamp: string | undefined,
-  systemPrompt: string | undefined,
 ): void {
-  const text = extractUserMessageText(content, systemPrompt);
-  if (text.length === 0) return;
+  if (text.length === 0 && images.length === 0) return;
   entries.push({
     item: {
       type: "user_message",
       id: `history:user:${stepId}`,
       messageId: `history:user:${stepId}`,
       text,
+      ...(images.length > 0 ? { images: [...images] } : {}),
     },
     timestamp,
   });
@@ -294,11 +341,83 @@ function parseTranscriptSteps(raw: string): TranscriptStep[] {
   return steps;
 }
 
-function extractUserMessageText(rawContent: string, systemPrompt: string | undefined): string {
+function firstStringField(
+  record: Record<string, unknown>,
+  keys: readonly string[],
+): string | undefined {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "string") return value;
+  }
+  return undefined;
+}
+
+function extractUserMedia(rawMedia: unknown): ProviderTimelineImage[] {
+  if (!Array.isArray(rawMedia) || rawMedia.length === 0) return [];
+  const images: ProviderTimelineImage[] = [];
+  for (const entry of rawMedia) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const rawMimeType = firstStringField(record, ["mime_type", "mimeType"]);
+    const mimeType = normalizeImageMimeType(rawMimeType);
+    if (!mimeType) continue;
+    const rawUri = firstStringField(record, ["uri", "path"]);
+    const filePath = rawUri ? decodeMediaPath(rawUri) : null;
+    if (!filePath) continue;
+    const fileName = path.basename(filePath);
+    images.push({
+      path: filePath,
+      mimeType,
+      ...(fileName && fileName !== "." && fileName !== ".." ? { fileName } : {}),
+    });
+  }
+  return images;
+}
+
+function normalizeImageMimeType(value: string | undefined): string | null {
+  if (!value) return null;
+  switch (value.split(";", 1)[0]?.trim().toLowerCase()) {
+    case "image/png":
+      return "image/png";
+    case "image/jpeg":
+    case "image/jpg":
+      return "image/jpeg";
+    case "image/gif":
+      return "image/gif";
+    case "image/webp":
+      return "image/webp";
+    default:
+      return null;
+  }
+}
+
+function decodeMediaPath(rawUri: string): string | null {
+  const trimmed = rawUri.trim();
+  if (!trimmed || trimmed.includes("\0")) return null;
+  if (trimmed.startsWith("file://")) {
+    try {
+      const decoded = fileURLToPath(trimmed);
+      return decoded && !decoded.includes("\0") ? decoded : null;
+    } catch {
+      return null;
+    }
+  }
+  return trimmed;
+}
+
+function extractUserMessageText(
+  rawContent: string,
+  systemPrompt: string | undefined,
+  hasMedia: boolean,
+): string {
   const match = USER_REQUEST_ENVELOPE.exec(rawContent);
-  let text = match ? match[1] : rawContent;
-  if (systemPrompt && text.startsWith(`${systemPrompt}\n\n`)) {
-    text = text.slice(systemPrompt.length + 2);
+  let text = match ? (match[1] ?? "") : rawContent;
+  if (systemPrompt) {
+    if (text.startsWith(`${systemPrompt}\n\n`)) {
+      text = text.slice(systemPrompt.length + 2);
+    } else if (text === systemPrompt || text === `${systemPrompt}\n`) {
+      text = "";
+    }
   }
 
   const lines = text.split(/\r?\n/);
@@ -313,7 +432,8 @@ function extractUserMessageText(rawContent: string, systemPrompt: string | undef
 
   if (!strippedAttachments) return text;
   const joined = keptLines.join("\n");
-  return joined.trim().length > 0 ? joined : "[Attached image]";
+  if (joined.trim().length > 0) return joined;
+  return hasMedia ? "" : "[Attached image]";
 }
 
 function stripStepTimestamps(content: string): string {

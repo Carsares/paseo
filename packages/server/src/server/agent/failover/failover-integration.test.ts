@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { WebSocket } from "ws";
@@ -11,14 +11,21 @@ import {
 } from "@getpaseo/protocol/agent-labels";
 import type { ProviderFailoverStatus } from "@getpaseo/protocol/provider-failover";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
-import { createTestAgentClients } from "../../test-utils/fake-agent-client.js";
+import {
+  createTestAgentClient,
+  createTestAgentClients,
+} from "../../test-utils/fake-agent-client.js";
 import { createTestPaseoDaemon } from "../../test-utils/paseo-daemon.js";
 import { createProviderSnapshotManagerStub } from "../../test-utils/session-stubs.js";
+import { BuiltinPluginLoader } from "../../plugins/builtin/index.js";
 import { ensureAgentLoaded } from "../agent-loading.js";
 import { AgentManager } from "../agent-manager.js";
+import { startAgentRun } from "../agent-prompt.js";
 import { AgentStorage } from "../agent-storage.js";
 import { createAgentCommand } from "../create-agent/create.js";
 import { PROJECT_MAIN_ROLE_LABEL } from "../hierarchy-policy.js";
+import { WorkspaceTaskLedgerStore } from "../task-ledger/index.js";
+import type { PaseoToolCatalog } from "../tools/types.js";
 import { ScheduleService } from "../../schedule/service.js";
 import type { WorkspaceRegistry } from "../../workspace-registry.js";
 import { buildRouteCircuitKey } from "./failover-engine.js";
@@ -28,6 +35,180 @@ const logger = createTestLogger();
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(path.join(tmpdir(), prefix));
+}
+
+function createAntigravityTestPluginRoot(): string {
+  const pluginRoot = makeTempDir("paseo-failover-agy-plugin-");
+  const pluginDir = path.join(pluginRoot, "antigravity-test-provider");
+  mkdirSync(pluginDir, { recursive: true });
+  writeFileSync(
+    path.join(pluginDir, "paseo-plugin.json"),
+    JSON.stringify({ id: "antigravity-test-provider", requirements: { paseo: ">=0.16.2" } }),
+    "utf8",
+  );
+  writeFileSync(
+    path.join(pluginDir, "index.server.ts"),
+    `
+export default function contribute(server) {
+  const modes = [
+    { id: "default", label: "Default" },
+    { id: "accept-edits", label: "Accept edits" },
+    { id: "plan", label: "Plan" },
+    { id: "full-access", label: "Full access", isUnattended: true },
+  ];
+  const models = [{ id: "gemini-4-neon", label: "Gemini 4 Neon" }];
+  const capabilities = ["session.persistence", "session.configure", "prompt.message"];
+  let turnSeq = 0;
+  server.registerProvider({
+    id: "antigravity",
+    label: "Antigravity",
+    async connect() {
+      let listener = null;
+      const sessionModes = new Map();
+      const emit = (event) => listener?.(event);
+      return {
+        version: 1,
+        capabilities: [...capabilities],
+        async send(input) {
+          if (input.type === "catalog") {
+            emit({
+              type: "catalog",
+              requestId: input.requestId,
+              catalog: {
+                models,
+                modes,
+                thinkingOptions: [],
+                defaultModel: "gemini-4-neon",
+                defaultMode: "full-access",
+              },
+            });
+            return;
+          }
+          if (input.type === "session.open") {
+            const mode = input.config.mode ?? "full-access";
+            sessionModes.set(input.sessionId, mode);
+            emit({
+              type: "session.opened",
+              requestId: input.requestId,
+              sessionId: input.sessionId,
+              capabilities: [...capabilities],
+              restoration: "core",
+              persistence: { version: 1, data: { conversationId: "agy-" + input.sessionId } },
+              cwd: input.config.cwd,
+            });
+            emit({
+              type: "session.config",
+              sessionId: input.sessionId,
+              config: {
+                model: input.config.model ?? "gemini-4-neon",
+                mode,
+                models,
+                modes,
+                thinkingOptions: [],
+                settings: [],
+              },
+            });
+            emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
+            return;
+          }
+          if (input.type === "session.configure") {
+            const mode = input.changes.mode ?? sessionModes.get(input.sessionId) ?? "full-access";
+            sessionModes.set(input.sessionId, mode);
+            emit({
+              type: "session.config",
+              sessionId: input.sessionId,
+              config: {
+                model: input.changes.model ?? "gemini-4-neon",
+                mode,
+                models,
+                modes,
+                thinkingOptions: [],
+                settings: [],
+              },
+            });
+            emit({ type: "request.completed", requestId: input.requestId });
+            return;
+          }
+          if (input.type === "session.prompt") {
+            turnSeq += 1;
+            const turnId = "agy-turn-" + turnSeq;
+            emit({
+              type: "session.prompt_result",
+              sessionId: input.sessionId,
+              clientMessageId: input.prompt.clientMessageId,
+              result: { type: "turn", turnId },
+            });
+            emit({ type: "session.turn", sessionId: input.sessionId, turnId, state: "started" });
+            emit({
+              type: "timeline.item",
+              sessionId: input.sessionId,
+              item: { type: "assistant_message", id: "msg-" + turnSeq, text: "Done" },
+            });
+            emit({ type: "session.turn", sessionId: input.sessionId, turnId, state: "completed" });
+            return;
+          }
+          if (input.type === "session.close") {
+            emit({ type: "session.closed", sessionId: input.sessionId });
+          }
+          if ("requestId" in input) {
+            emit({ type: "request.completed", requestId: input.requestId });
+          }
+        },
+        onEvent(next) {
+          listener = next;
+          return () => {
+            if (listener === next) listener = null;
+          };
+        },
+        async close() {},
+      };
+    },
+  });
+  return () => {};
+}
+`,
+    "utf8",
+  );
+  return pluginRoot;
+}
+
+function createCodexToolsCaptureClient(catalogs: Map<string, PaseoToolCatalog>) {
+  const codex = createTestAgentClient("codex");
+  codex.capabilities = { ...codex.capabilities, supportsNativePaseoTools: true };
+  const origFetchCodexCatalog = codex.fetchCatalog.bind(codex);
+  codex.fetchCatalog = async (options, context) => {
+    const catalog = await origFetchCodexCatalog(options, context);
+    return {
+      ...catalog,
+      modes: [...(catalog.modes ?? []), { id: "read-only", label: "Read Only" }],
+    };
+  };
+  const origCreateCodex = codex.createSession.bind(codex);
+  codex.createSession = (config, context, options) => {
+    if (context?.agentId && context.paseoTools) catalogs.set(context.agentId, context.paseoTools);
+    return origCreateCodex(config, context, options);
+  };
+  return codex;
+}
+
+function expectAgentRoute(
+  manager: AgentManager,
+  agentId: string,
+  expected: { provider: string; modeId: string },
+) {
+  const agent = manager.getAgent(agentId);
+  expect(agent).toBeDefined();
+  expect(agent!.provider).toBe(expected.provider);
+  expect(agent!.config.modeId).toBe(expected.modeId);
+}
+
+function expectBoundToolResult(
+  result: { isError?: boolean; content?: unknown; structuredContent?: Record<string, unknown> },
+  expected: Record<string, unknown>,
+) {
+  expect(result.isError, JSON.stringify(result.content)).toBeFalsy();
+  expect(result.structuredContent).toMatchObject(expected);
+  expect(result.structuredContent?.taskBindingError).toBeUndefined();
 }
 
 function makeWorkspaceRegistry(cwd: string): Pick<WorkspaceRegistry, "get"> {
@@ -1130,4 +1311,173 @@ describe("Provider failover server integration", () => {
       rmSync(workdir, { recursive: true, force: true });
     }
   });
+
+  test("manual override to Antigravity full-access profile clamps read-only/auto subagents and supports taskBinding on create_agent and send_agent_prompt", async () => {
+    const catalogs = new Map<string, PaseoToolCatalog>();
+    const codex = createCodexToolsCaptureClient(catalogs);
+    const pluginRoot = createAntigravityTestPluginRoot();
+
+    const instance = await createTestPaseoDaemon({
+      agentClients: { codex },
+      builtinPlugins: new BuiltinPluginLoader(pluginRoot, ["antigravity-test-provider"]),
+      agentProfiles: [
+        {
+          id: "neon-assistant",
+          name: "neon 助手",
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          modeId: "full-access",
+        },
+      ],
+    });
+    const client = createHostClient(`127.0.0.1:${instance.port}`, {
+      clientId: "failover-agy-taskbinding",
+      reconnect: { enabled: false },
+    });
+
+    try {
+      await client.connect();
+      await client.listAvailableProviders({ cwd: instance.staticDir, refresh: true });
+      const { workspace, mainAgent } = await client.createWorkspace({
+        source: { kind: "directory", path: instance.staticDir },
+        title: "Antigravity task failover workspace",
+        mainAgent: {
+          config: { provider: "codex", cwd: instance.staticDir, modeId: "full-access" },
+        },
+      });
+      if (!workspace || !mainAgent) throw new Error("Missing workspace or mainAgent");
+
+      const manager = instance.daemon.agentManager;
+      await (
+        await startAgentRun(manager, mainAgent.id, "Open Main Control", logger)
+      ).started;
+      const mainTools = catalogs.get(mainAgent.id);
+      if (!mainTools) throw new Error("Missing Main Control tools");
+      const ledger = new WorkspaceTaskLedgerStore(instance.paseoHome);
+
+      // Enable manual override targeting neon 助手 (antigravity full-access)
+      await client.setProviderFailoverManualOverride({
+        enabled: true,
+        scope: "main_control_dispatches",
+        target: { kind: "profile", profileId: "neon-assistant" },
+      });
+
+      // 1) create_agent + taskBinding (unrestricted child) -> switches to antigravity full-access & binds task
+      const fullCreate = await mainTools.executeTool("create_agent", {
+        provider: "codex/gpt-5.4",
+        title: "Full Antigravity Task",
+        initialPrompt: "Implement task A",
+        notifyOnFinish: false,
+        taskBinding: { taskId: "agy-task-full", title: "Task Full" },
+      });
+      expectBoundToolResult(fullCreate, {
+        agentId: expect.any(String),
+        taskId: "agy-task-full",
+      });
+      const fullChildId = (fullCreate.structuredContent as { agentId: string }).agentId;
+      expectAgentRoute(manager, fullChildId, { provider: "antigravity", modeId: "full-access" });
+
+      // 2) create_agent + taskBinding (read-only child) -> switches to antigravity in clamped "plan" mode (never full-access)
+      const roCreate = await mainTools.executeTool("create_agent", {
+        provider: "codex/gpt-5.4",
+        title: "Read-only Antigravity Task",
+        settings: { modeId: "read-only" },
+        initialPrompt: "Inspect code read-only",
+        notifyOnFinish: false,
+        taskBinding: { taskId: "agy-task-ro", title: "Task Read-Only" },
+      });
+      expectBoundToolResult(roCreate, {
+        agentId: expect.any(String),
+        taskId: "agy-task-ro",
+      });
+      const roChildId = (roCreate.structuredContent as { agentId: string }).agentId;
+      expectAgentRoute(manager, roChildId, { provider: "antigravity", modeId: "plan" });
+
+      // 3) create_agent + taskBinding (auto child) -> switches to antigravity in clamped "default" mode
+      const autoCreate = await mainTools.executeTool("create_agent", {
+        provider: "codex/gpt-5.4",
+        title: "Auto Antigravity Task",
+        settings: { modeId: "auto" },
+        initialPrompt: "Work in interactive mode",
+        notifyOnFinish: false,
+        taskBinding: { taskId: "agy-task-auto", title: "Task Auto" },
+      });
+      expectBoundToolResult(autoCreate, {
+        agentId: expect.any(String),
+        taskId: "agy-task-auto",
+      });
+      const autoChildId = (autoCreate.structuredContent as { agentId: string }).agentId;
+      expectAgentRoute(manager, autoChildId, { provider: "antigravity", modeId: "default" });
+
+      // 4) Existing idle Codex read-only subagent -> re-enable override -> send_agent_prompt + taskBinding switches to antigravity "plan" & binds task
+      await client.setProviderFailoverManualOverride({ enabled: false });
+      const codexRoCreate = await mainTools.executeTool("create_agent", {
+        provider: "codex/gpt-5.4",
+        title: "Existing Codex RO",
+        settings: { modeId: "read-only" },
+        initialPrompt: "Initial codex check",
+        notifyOnFinish: false,
+      });
+      expect(codexRoCreate.isError, JSON.stringify(codexRoCreate.content)).toBeFalsy();
+      const existingChildId = (codexRoCreate.structuredContent as { agentId: string }).agentId;
+      await vi.waitFor(() => expect(manager.hasInFlightRun(existingChildId)).toBe(false));
+      expectAgentRoute(manager, existingChildId, { provider: "codex", modeId: "read-only" });
+
+      await client.setProviderFailoverManualOverride({
+        enabled: true,
+        scope: "main_control_dispatches",
+        target: { kind: "profile", profileId: "neon-assistant" },
+      });
+
+      const sendSwitched = await mainTools.executeTool("send_agent_prompt", {
+        agentId: existingChildId,
+        prompt: "Follow-up inspection on antigravity",
+        activeTurnBehavior: "queue",
+        notifyOnFinish: false,
+        taskBinding: { taskId: "agy-task-send-switch", title: "Switched Send Task" },
+      });
+      expectBoundToolResult(sendSwitched, {
+        success: true,
+        deliveryStatus: "dispatched",
+        taskId: "agy-task-send-switch",
+      });
+      expectAgentRoute(manager, existingChildId, { provider: "antigravity", modeId: "plan" });
+
+      // 5) Closing and reusing the Antigravity subagent with send_agent_prompt + taskBinding also confirms and dispatches cleanly
+      await vi.waitFor(() => expect(manager.hasInFlightRun(existingChildId)).toBe(false));
+      await manager.closeAgent(existingChildId);
+      expect(manager.getAgent(existingChildId)).toBeNull();
+
+      const sendReopened = await mainTools.executeTool("send_agent_prompt", {
+        agentId: existingChildId,
+        prompt: "Reopen antigravity and inspect again",
+        activeTurnBehavior: "queue",
+        notifyOnFinish: false,
+        taskBinding: { taskId: "agy-task-send-reopen", title: "Reopened Send Task" },
+      });
+      expectBoundToolResult(sendReopened, {
+        success: true,
+        deliveryStatus: "dispatched",
+        taskId: "agy-task-send-reopen",
+      });
+      expectAgentRoute(manager, existingChildId, { provider: "antigravity", modeId: "plan" });
+
+      const tasks = await ledger.list(workspace.id);
+      for (const expectedTaskId of [
+        "agy-task-full",
+        "agy-task-ro",
+        "agy-task-auto",
+        "agy-task-send-switch",
+        "agy-task-send-reopen",
+      ]) {
+        const entry = tasks.find((task) => task.taskId === expectedTaskId);
+        expect(entry, `missing ledger entry for ${expectedTaskId}`).toBeDefined();
+        expect(entry!.events?.some((event) => event.kind === "dispatched")).toBe(true);
+      }
+    } finally {
+      await client.close();
+      await instance.close();
+      rmSync(pluginRoot, { recursive: true, force: true });
+    }
+  }, 25_000);
 });

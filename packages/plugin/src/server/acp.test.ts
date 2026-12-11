@@ -3064,6 +3064,157 @@ describe("ACP session history replay", () => {
       await connection.close();
     }
   });
+
+  it("replays image content blocks on user_message_chunk including pure-image messages", async () => {
+    const { connection, events } = await openReplaySession(
+      [
+        {
+          sessionUpdate: "user_message_chunk",
+          content: { type: "image", data: "Zmlyc3Q=", mimeType: "image/png" },
+        },
+        textChunk("First reply"),
+        userChunk("With caption"),
+        {
+          sessionUpdate: "user_message_chunk",
+          content: { type: "image", data: "c2Vjb25k", mimeType: "image/jpeg" },
+        },
+      ],
+      "replay",
+    );
+    try {
+      const userItems = events.flatMap((event) =>
+        event.type === "timeline.item" && event.item.type === "user_message" ? [event.item] : [],
+      );
+      expect(userItems).toEqual([
+        {
+          type: "user_message",
+          id: "user_message_chunk:1",
+          text: "",
+          images: [{ data: "Zmlyc3Q=", mimeType: "image/png" }],
+        },
+        {
+          type: "user_message",
+          id: "user_message_chunk:3",
+          text: "With caption",
+        },
+        {
+          type: "user_message",
+          id: "user_message_chunk:3",
+          text: "With caption",
+          images: [{ data: "c2Vjb25k", mimeType: "image/jpeg" }],
+        },
+      ]);
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it("merges local step media onto text-only replayed user messages without duplicate bubbles or cross-talk", async () => {
+    const { connection, events } = await openReplaySession(
+      [
+        userChunk("Same prompt"),
+        textChunk("Reply 1"),
+        userChunk("Same prompt"),
+        textChunk("Reply 2"),
+      ],
+      "replay",
+      [
+        {
+          loadReplayUserMedia: async () => [
+            {
+              stepId: "0",
+              hasText: true,
+              images: [{ path: "/brain/s/.user_uploaded/first.jpg", mimeType: "image/jpeg" }],
+            },
+            {
+              stepId: "5",
+              hasText: false,
+              images: [{ path: "/brain/s/.user_uploaded/skipped-pure.png", mimeType: "image/png" }],
+            },
+            {
+              stepId: "11",
+              hasText: true,
+              images: [{ path: "/brain/s/.user_uploaded/second.jpg", mimeType: "image/jpeg" }],
+            },
+          ],
+          loadHistoryFallback: async () => [
+            {
+              item: {
+                type: "user_message",
+                id: "history:user:0",
+                text: "Fallback must not run",
+              },
+            },
+          ],
+        },
+      ],
+    );
+    try {
+      const userItems = events.flatMap((event) =>
+        event.type === "timeline.item" && event.item.type === "user_message" ? [event.item] : [],
+      );
+      expect(userItems).toEqual([
+        {
+          type: "user_message",
+          id: "user_message_chunk:1",
+          text: "Same prompt",
+          images: [{ path: "/brain/s/.user_uploaded/first.jpg", mimeType: "image/jpeg" }],
+        },
+        {
+          type: "user_message",
+          id: "user_message_chunk:3",
+          text: "Same prompt",
+          images: [{ path: "/brain/s/.user_uploaded/second.jpg", mimeType: "image/jpeg" }],
+        },
+      ]);
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it("treats whitespace-only replayed user_message_chunk text as non-text when aligning local media", async () => {
+    const { connection, events } = await openReplaySession(
+      [userChunk("   \n"), textChunk("Reply 1"), userChunk("Caption"), textChunk("Reply 2")],
+      "replay",
+      [
+        {
+          loadReplayUserMedia: async () => [
+            {
+              stepId: "0",
+              hasText: false,
+              images: [{ path: "/brain/s/.user_uploaded/whitespace.png", mimeType: "image/png" }],
+            },
+            {
+              stepId: "5",
+              hasText: true,
+              images: [{ path: "/brain/s/.user_uploaded/caption.jpg", mimeType: "image/jpeg" }],
+            },
+          ],
+        },
+      ],
+    );
+    try {
+      const userItems = events.flatMap((event) =>
+        event.type === "timeline.item" && event.item.type === "user_message" ? [event.item] : [],
+      );
+      expect(userItems).toEqual([
+        {
+          type: "user_message",
+          id: "user_message_chunk:1",
+          text: "   \n",
+          images: [{ path: "/brain/s/.user_uploaded/whitespace.png", mimeType: "image/png" }],
+        },
+        {
+          type: "user_message",
+          id: "user_message_chunk:3",
+          text: "Caption",
+          images: [{ path: "/brain/s/.user_uploaded/caption.jpg", mimeType: "image/jpeg" }],
+        },
+      ]);
+    } finally {
+      await connection.close();
+    }
+  });
 });
 
 it("sends extension requests from discovery and configure and preserves JSON-RPC errors", async () => {

@@ -125,3 +125,52 @@ describe("Provider metrics", () => {
     ).toBe(false);
   });
 });
+
+describe("Provider user_message timeline images", () => {
+  it("preserves optional path and inline image media on replayed user messages", () => {
+    const event: ProviderEvent = {
+      type: "timeline.item",
+      sessionId: "session-1",
+      item: {
+        type: "user_message",
+        id: "history:user:0",
+        messageId: "history:user:0",
+        text: "Check these screenshots",
+        images: [
+          {
+            path: "/tmp/brain/conv-1/.user_uploaded/shot.jpg",
+            mimeType: "image/jpeg",
+            fileName: "shot.jpg",
+          },
+          { data: "AAAA", mimeType: "image/png" },
+        ],
+      },
+    };
+    expect(ProviderEventSchema.parse(event)).toEqual(event);
+  });
+
+  it("remains backward-compatible when user messages omit images and rejects malformed media", () => {
+    const legacyEvent: ProviderEvent = {
+      type: "timeline.item",
+      sessionId: "session-1",
+      item: {
+        type: "user_message",
+        id: "history:user:1",
+        text: "Plain message",
+      },
+    };
+    expect(ProviderEventSchema.parse(legacyEvent)).toEqual(legacyEvent);
+    expect(
+      ProviderEventSchema.safeParse({
+        type: "timeline.item",
+        sessionId: "session-1",
+        item: {
+          type: "user_message",
+          id: "history:user:2",
+          text: "",
+          images: [{ path: "", mimeType: "image/png" }],
+        },
+      }).success,
+    ).toBe(false);
+  });
+});

@@ -16,7 +16,7 @@ import type { AgentPromptSource } from "./agent-messages/envelope.js";
 import type { MainControlAutopilotScope } from "@getpaseo/protocol/messages";
 import type { ProviderFailoverService } from "./failover/failover-service.js";
 import {
-  admitFailoverTargetWithPermissions,
+  evaluateFailoverTargetPermissions,
   mergeFailoverRoleSystemPrompt,
   type FailoverPermissionCeiling,
 } from "./failover/failover-permissions.js";
@@ -2543,6 +2543,10 @@ export class AgentManager {
     provider: AgentProvider,
     cwd?: string,
   ) => readonly AgentMode[] | undefined;
+  private peekFailoverProviderDefaultModeId?: (
+    provider: AgentProvider,
+    cwd?: string,
+  ) => string | null | undefined;
   private readonly rewindDaemonEpoch = randomUUID();
   private readonly rewindTurns = new Map<
     string,
@@ -12567,7 +12571,17 @@ export class AgentManager {
   }
 
   private canConfirmLegacyTaskPrompt(provider: AgentProvider): boolean {
-    return ["codex", "claude", "opencode", "pi", "omp"].includes(this.adapterOf(provider));
+    const adapter = this.adapterOf(provider);
+    if (["codex", "claude", "opencode", "pi", "omp"].includes(adapter)) return true;
+    // Plugin providers (such as Antigravity) confirm prompt start via PluginAgentSession.startTurn
+    // before AgentManager records task dispatch, unlike built-in ACP sessions which require
+    // explicit early-receipt negotiation.
+    return (
+      adapter !== "mock" &&
+      adapter !== "mock-slow" &&
+      this.clients.has(provider) &&
+      !this.isAcpPromptSession(provider)
+    );
   }
 
   private hasTaskPromptReceipt(session?: AgentSession | null): boolean {
@@ -12728,11 +12742,14 @@ export class AgentManager {
       });
     }
     this.assertAcceptingAgentRuns();
-    const validateHandoff = () => {
+    const validateIdlePreHandoff = () => {
       this.assertAcceptingAgentRuns();
       options?.idleOnlyPreflightSignal?.throwIfAborted();
       if (options?.idleOnly) this.assertIdleMessageHandoff(agent, session, pendingRun, options);
       validate();
+    };
+    const validateHandoff = () => {
+      validateIdlePreHandoff();
       if (
         peerReadOnly &&
         (this.agents.get(agentId) !== agent ||
@@ -12772,6 +12789,7 @@ export class AgentManager {
     const providerHandoff = this.providerHandoffOptions(
       promptStart,
       validateHandoff,
+      validateIdlePreHandoff,
       options,
       Boolean(taskAdmission || peerReadOnly),
     );
@@ -12803,13 +12821,14 @@ export class AgentManager {
   private providerHandoffOptions(
     promptStart: ForegroundPromptStart,
     validateHandoff: () => void,
+    validateIdlePreHandoff: () => void,
     options: AgentRunOptions | undefined,
     checkSubmission: boolean,
   ): AgentRunOptions {
     return {
       ...options,
       beforeProviderDispatch: async () => {
-        if (options?.idleOnly) validateHandoff();
+        if (options?.idleOnly) validateIdlePreHandoff();
         await promptStart.handoff(async () => {}, validateHandoff);
       },
       assertProviderDispatchAllowed:
@@ -13949,9 +13968,11 @@ export class AgentManager {
   setFailoverCreateConfigHelpers(helpers: {
     resolveCreateConfig: NonNullable<AgentManager["resolveFailoverCreateConfig"]>;
     peekProviderModes?: NonNullable<AgentManager["peekFailoverProviderModes"]>;
+    peekProviderDefaultModeId?: NonNullable<AgentManager["peekFailoverProviderDefaultModeId"]>;
   }): void {
     this.resolveFailoverCreateConfig = helpers.resolveCreateConfig;
     this.peekFailoverProviderModes = helpers.peekProviderModes;
+    this.peekFailoverProviderDefaultModeId = helpers.peekProviderDefaultModeId;
   }
 
   getProviderFailover(): ProviderFailoverService | undefined {
@@ -14350,13 +14371,15 @@ export class AgentManager {
       unattended,
       requireSessionPersistence:
         options?.failoverDispatchContext?.requireSessionPersistence === true || isScheduleSession,
-      admitTarget: (
-        candidate: Parameters<typeof admitFailoverTargetWithPermissions>[0]["target"],
+      evaluateTargetAdmission: (
+        candidate: Parameters<typeof evaluateFailoverTargetPermissions>[0]["target"],
       ) =>
-        admitFailoverTargetWithPermissions({
+        evaluateFailoverTargetPermissions({
           target: candidate,
           targetAdapter: this.adapterOf(candidate.provider),
           targetAvailableModes: this.peekFailoverProviderModes?.(candidate.provider, snapshot.cwd),
+          targetDefaultModeId:
+            this.peekFailoverProviderDefaultModeId?.(candidate.provider, snapshot.cwd) ?? null,
           projectMainReadOnly: readOnlyProjectMain,
           hasParentHierarchy,
           parentCeiling,
@@ -14402,7 +14425,7 @@ export class AgentManager {
         currentModeId: snapshot.currentMode,
         currentOptions: snapshot.currentOptions,
         currentSystemPrompt: snapshot.currentSystemPrompt,
-        admitTarget: dispatchContext.admitTarget,
+        evaluateTargetAdmission: dispatchContext.evaluateTargetAdmission,
       },
     );
 

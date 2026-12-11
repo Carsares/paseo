@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MutableDaemonConfig, MutableDaemonConfigPatch } from "@getpaseo/protocol/messages";
 import type { ProviderFailoverStatus } from "@getpaseo/protocol/provider-failover";
 import { SidebarCalloutProvider, SidebarCalloutViewport } from "@/contexts/sidebar-callout-context";
-import { ProviderFailoverCalloutSource } from "@/components/provider-failover-callout-source";
 import { KeyboardActionDispatcherProvider } from "@/keyboard/keyboard-action-dispatcher-context";
 import { HostProviderFailoverPage } from "./provider-failover-page";
 
@@ -317,13 +316,12 @@ beforeEach(() => {
 
 afterEach(cleanup);
 
-describe("HostProviderFailoverPage & SidebarCallout (browser)", () => {
+describe("HostProviderFailoverPage (browser)", () => {
   it("hides failover UI on legacy hosts and issues zero failover RPCs", async () => {
     setupHost("srv-old", { supportsFailover: false });
 
     renderWithProviders(
       <>
-        <ProviderFailoverCalloutSource serverId="srv-old" />
         <SidebarCalloutViewport />
         <HostProviderFailoverPage serverId="srv-old" />
       </>,
@@ -331,6 +329,7 @@ describe("HostProviderFailoverPage & SidebarCallout (browser)", () => {
 
     expect(screen.getByTestId("provider-failover-unsupported")).toBeDefined();
     expect(screen.queryByTestId("provider-failover-settings")).toBeNull();
+    expect(screen.queryByTestId("sidebar-callout-provider-failover-manual")).toBeNull();
     expect(screen.queryByTestId("sidebar-callout-provider-failover-circuit")).toBeNull();
     expect(mockGetFailoverStatus).not.toHaveBeenCalled();
     expect(mockOnFailoverStatusChanged).not.toHaveBeenCalled();
@@ -404,7 +403,6 @@ describe("HostProviderFailoverPage & SidebarCallout (browser)", () => {
 
     renderWithProviders(
       <>
-        <ProviderFailoverCalloutSource serverId="srv-new" />
         <SidebarCalloutViewport />
         <HostProviderFailoverPage serverId="srv-new" />
       </>,
@@ -414,8 +412,9 @@ describe("HostProviderFailoverPage & SidebarCallout (browser)", () => {
       expect(screen.getByTestId("provider-failover-manual-summary").textContent).toContain(
         "Claude Rescue",
       );
-      expect(screen.getByTestId("sidebar-callout-provider-failover-manual")).toBeDefined();
     });
+    expect(screen.queryByTestId("sidebar-callout-provider-failover-manual")).toBeNull();
+    expect(screen.queryByTestId("sidebar-callout-provider-failover-circuit")).toBeNull();
 
     // Resetting all circuits passes clearManualOverride: false and keeps manual override independent.
     fireEvent.click(screen.getByTestId("provider-failover-reset-all"));
@@ -436,10 +435,11 @@ describe("HostProviderFailoverPage & SidebarCallout (browser)", () => {
       });
     });
 
-    // Cancel manual override from the one-click cancel button clears both page summary and persistent callout.
+    // Cancel manual override from the one-click cancel button clears the page summary without rendering a sidebar callout.
     fireEvent.click(screen.getByTestId("provider-failover-manual-cancel"));
     await waitFor(() => {
       expect(mockClearManualOverride).toHaveBeenCalledWith("srv-new");
+      expect(screen.queryByTestId("provider-failover-manual-summary")).toBeNull();
       expect(screen.queryByTestId("sidebar-callout-provider-failover-manual")).toBeNull();
     });
   });

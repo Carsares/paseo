@@ -425,6 +425,7 @@ export class ProviderSnapshotManager {
     this.logger = options.logger;
     this.pluginProviders = new PluginAgentClientRegistry(
       options.logger.child({ module: "plugin-providers" }),
+      { paseoHome: options.paseoHome },
     );
     this.workspaceGitService = options.workspaceGitService;
     this.managedProcesses = options.managedProcesses;

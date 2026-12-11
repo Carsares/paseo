@@ -1808,6 +1808,9 @@ export const AgentControls = memo(function AgentControls({
   const handleManageProviders = useCallback(() => {
     router.push(buildSettingsHostSectionRoute(serverId, "providers"));
   }, [serverId]);
+  const handleOpenFailoverSettings = useCallback(() => {
+    router.push(buildSettingsHostSectionRoute(serverId, "failover"));
+  }, [serverId]);
 
   const modelSelection = resolveAgentModelSelection({
     models,
@@ -2481,9 +2484,10 @@ export const AgentControls = memo(function AgentControls({
           failoverState={agentFailoverState}
           profiles={agentProfiles?.rows ?? null}
           providers={failoverProviderLabels}
+          onPress={handleOpenFailoverSettings}
         />
       ) : null,
-    [agentFailoverState, agentProfiles?.rows, failoverProviderLabels],
+    [agentFailoverState, agentProfiles?.rows, failoverProviderLabels, handleOpenFailoverSettings],
   );
 
   const derivedView = resolveAgentControlsDerivedViewState({

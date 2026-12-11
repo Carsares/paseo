@@ -900,6 +900,7 @@ async function createFailoverTestSetup() {
       hasInFlightRun: vi.fn(() => false),
       reloadStalePluginSession: async () => {},
       waitForAgentRunStart: vi.fn(async () => undefined),
+      captureInitialMentionDelegation: () => undefined,
       getAgent: (id: string) =>
         id === "mc-1" ? mainControlAgent : (createdSnapshots.get(id) ?? null),
       getProviderFailover: () => failover,
@@ -1058,16 +1059,28 @@ test.for([
     });
     expect(failover.getAgentFailoverState(switched.snapshot.id)?.trigger).toBe(trigger);
 
-    const restricted = await createChild({
+    const workspaceRestricted = await createChild({
       service_tier: "priority",
       sandbox_mode: "workspace-write",
     });
     expect(createdConfigs[1]?.config).toMatchObject({
+      provider: "claude",
+      model: "claude-sonnet-4-6",
+      modeId: "default",
+      providerOptions: { effort: "high" },
+    });
+    expect(failover.getAgentFailoverState(workspaceRestricted.snapshot.id)?.trigger).toBe(trigger);
+
+    const unmappableRestricted = await createChild({
+      service_tier: "priority",
+      allowedTools: ["Read"],
+    });
+    expect(createdConfigs[2]?.config).toMatchObject({
       provider: "codex",
       model: "gpt-5.4",
-      providerOptions: { service_tier: "priority", sandbox_mode: "workspace-write" },
+      providerOptions: { service_tier: "priority", allowedTools: ["Read"] },
     });
-    expect(failover.getAgentFailoverState(restricted.snapshot.id)).toBeUndefined();
+    expect(failover.getAgentFailoverState(unmappableRestricted.snapshot.id)).toBeUndefined();
   },
 );
 
@@ -1218,6 +1231,7 @@ test("createAgentCommand enforces project-main purpose, parent/peer permission c
         } as unknown as ManagedAgent;
       }),
       adapterOf: (provider: string) => provider,
+      captureInitialMentionDelegation: () => undefined,
       effectiveOptionsFor: (provider: string, own?: Record<string, unknown>) =>
         provider === "codex" ? { service_tier: "priority", ...own } : { ...own },
       getAgent: (id: string) => {
@@ -1295,8 +1309,7 @@ test("createAgentCommand enforces project-main purpose, parent/peer permission c
     }),
   });
 
-  // 3) P0-3: Restricted non-unattended parent (Codex auto) skips cross-adapter Claude target
-  //    and clamps same-adapter Codex backup profile modeId ("full-access" -> "auto")
+  // 3) Restricted non-unattended parent (Codex auto) clamps cross-adapter Claude bypass down to safe "default" without escalating
   await createAgentCommand(dependencies, {
     kind: "mcp",
     provider: "codex",
@@ -1306,13 +1319,9 @@ test("createAgentCommand enforces project-main purpose, parent/peer permission c
     title: "Restricted Child",
   });
   expect(createdConfigs[3]).toMatchObject({
-    provider: "codex",
-    model: "gpt-5.1-codex-mini",
-    modeId: "auto",
-    providerOptions: expect.objectContaining({
-      sandbox_mode: "workspace-write",
-      service_tier: "flex",
-    }),
+    provider: "claude",
+    model: "claude-sonnet-4-6",
+    modeId: "default",
   });
 
   // 4) P0-3: peerReadOnly rejects write-capable claude-bypass profile and enforces read-only plan + disallowedTools
@@ -1567,7 +1576,7 @@ test("createAgentCommand allows top-level interactive bidirectional failover wit
     modeId: "auto",
   });
 
-  // 3) R1-P1-1: Closed stored read-only parent keeps child read-only on same-adapter Codex (never switches to claude-bypass)
+  // 3) Closed stored read-only parent clamps cross-adapter Claude bypass down to strict read-only plan + disallowedTools (never escalates)
   await createAgentCommand(dependencies, {
     kind: "session",
     callerAgentId: "closed-readonly-parent",
@@ -1578,13 +1587,15 @@ test("createAgentCommand allows top-level interactive bidirectional failover wit
     config: { provider: "codex", model: "gpt-5.4", cwd: "/tmp/paseo-create-test" },
   });
   expect(createdConfigs[2]).toMatchObject({
-    provider: "codex",
-    model: "gpt-5.1-codex-mini",
-    modeId: "read-only",
-    providerOptions: expect.objectContaining({ sandbox_mode: "read-only" }),
+    provider: "claude",
+    model: "claude-sonnet-4-6",
+    modeId: "plan",
+    providerOptions: expect.objectContaining({
+      disallowedTools: ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"],
+    }),
   });
 
-  // 4) R1-P1-1: Closed stored restricted auto parent skips cross-adapter Claude and clamps same-adapter Codex to auto
+  // 4) Closed stored restricted auto parent clamps cross-adapter Claude bypass down to safe "default" (never escalates)
   await createAgentCommand(dependencies, {
     kind: "session",
     callerAgentId: "closed-auto-parent",
@@ -1595,10 +1606,182 @@ test("createAgentCommand allows top-level interactive bidirectional failover wit
     config: { provider: "codex", model: "gpt-5.4", cwd: "/tmp/paseo-create-test" },
   });
   expect(createdConfigs[3]).toMatchObject({
+    provider: "claude",
+    model: "claude-sonnet-4-6",
+    modeId: "default",
+  });
+
+  failover.dispose();
+});
+
+test("createAgentCommand clamps read-only and restricted MCP subagents on manual override to Antigravity full-access and skips when no safe read-only mode exists", async () => {
+  const { WORKSPACE_MAIN_ROLE, WORKSPACE_ROLE_LABEL } =
+    await import("@getpaseo/protocol/agent-labels");
+  const { ProviderFailoverService } = await import("../failover/failover-service.js");
+  const failover = new ProviderFailoverService({
+    initialConfig: {
+      enabled: false,
+      manualOverride: {
+        enabled: true,
+        scope: "main_control_dispatches",
+        target: { kind: "profile", profileId: "neon-assistant" },
+      },
+    },
+    getAgentProfiles: () => [
+      {
+        id: "neon-assistant",
+        name: "neon 助手",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        modeId: "full-access",
+      },
+    ],
+    providerAvailability: {
+      isProviderAvailable: () => true,
+      supportsSessionPersistence: () => true,
+    },
+  });
+
+  let antigravityModes = [
+    { id: "default", label: "Default" },
+    { id: "accept-edits", label: "Accept edits" },
+    { id: "plan", label: "Plan" },
+    { id: "full-access", label: "Full access", isUnattended: true },
+  ];
+
+  const createdConfigs: Array<Record<string, unknown>> = [];
+  const mainControlAgent = {
+    id: "mc-parent",
     provider: "codex",
-    model: "gpt-5.1-codex-mini",
-    modeId: "auto",
-    providerOptions: expect.objectContaining({ sandbox_mode: "workspace-write" }),
+    cwd: "/tmp/paseo-create-test",
+    workspaceId: "ws-normal",
+    currentModeId: "full-access",
+    availableModes: [
+      { id: "auto", label: "Auto" },
+      { id: "read-only", label: "Read Only" },
+      { id: "full-access", label: "Full Access", isUnattended: true },
+    ],
+    labels: { [WORKSPACE_ROLE_LABEL]: WORKSPACE_MAIN_ROLE },
+    config: { provider: "codex", cwd: "/tmp/paseo-create-test", modeId: "full-access" },
+  } as unknown as ManagedAgent;
+
+  const snapshotStub = createProviderSnapshotManagerStub();
+  const providerSnapshotManager = {
+    ...snapshotStub.manager,
+    resolveCreateConfig: vi.fn(
+      async (input: { requestedMode?: string; providerOptions?: Record<string, unknown> }) => ({
+        modeId: input.requestedMode,
+        providerOptions: input.providerOptions,
+      }),
+    ),
+    peekSnapshot: () => ({
+      records: [
+        {
+          entry: {
+            provider: "codex",
+            defaultModeId: "auto",
+            models: [{ id: "gpt-5.4", label: "GPT-5.4", isDefault: true }],
+            modes: [
+              { id: "auto", label: "Auto" },
+              { id: "read-only", label: "Read Only" },
+              { id: "full-access", label: "Full Access", isUnattended: true },
+            ],
+          },
+        },
+        {
+          entry: {
+            provider: "antigravity",
+            defaultModeId: "full-access",
+            models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon", isDefault: true }],
+            modes: antigravityModes,
+          },
+        },
+      ],
+    }),
+  };
+
+  const dependencies: Parameters<typeof createAgentCommand>[0] = {
+    agentManager: {
+      createAgent: vi.fn(async (config: Record<string, unknown>) => {
+        createdConfigs.push(config);
+        return {
+          id: `sub-${createdConfigs.length}`,
+          provider: config.provider,
+          cwd: config.cwd,
+          workspaceId: "ws-normal",
+          lifecycle: "idle",
+          runtimeInfo: null,
+          capabilities: { supportsSessionPersistence: true },
+          labels: {},
+        } as unknown as ManagedAgent;
+      }),
+      captureInitialMentionDelegation: () => undefined,
+      adapterOf: (provider: string) => provider,
+      effectiveOptionsFor: (_provider: string, own?: Record<string, unknown>) => ({ ...own }),
+      getAgent: (id: string) => (id === "mc-parent" ? mainControlAgent : null),
+      getProviderFailover: () => failover,
+      appendFailoverNotification: vi.fn(),
+    } as unknown as Parameters<typeof createAgentCommand>[0]["agentManager"],
+    agentStorage: {
+      get: async (id: string) => (id === "mc-parent" ? mainControlAgent : null),
+    } as unknown as Parameters<typeof createAgentCommand>[0]["agentStorage"],
+    workspaceRegistry: createTestWorkspaceRegistry() as unknown as Parameters<
+      typeof createAgentCommand
+    >[0]["workspaceRegistry"],
+    finishSubscriptions: {
+      register: vi.fn(async () => ({ accept: () => {}, reject: async () => {} })),
+    } as unknown as Parameters<typeof createAgentCommand>[0]["finishSubscriptions"],
+    logger: createTestLogger(),
+    providerSnapshotManager: providerSnapshotManager as unknown as Parameters<
+      typeof createAgentCommand
+    >[0]["providerSnapshotManager"],
+  };
+
+  // 1) Read-only MCP subagent switches to Antigravity in clamped "plan" mode (never full-access)
+  await createAgentCommand(dependencies, {
+    kind: "mcp",
+    callerAgentId: "mc-parent",
+    provider: "codex/gpt-5.4",
+    title: "Read-only reviewer",
+    mode: "read-only",
+  });
+  expect(createdConfigs[0]).toMatchObject({
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    modeId: "plan",
+  });
+
+  // 2) Auto / workspace-write MCP subagent switches to Antigravity in clamped "default" mode
+  await createAgentCommand(dependencies, {
+    kind: "mcp",
+    callerAgentId: "mc-parent",
+    provider: "codex/gpt-5.4",
+    title: "Workspace worker",
+    mode: "auto",
+    providerOptions: { sandbox_mode: "workspace-write" },
+  });
+  expect(createdConfigs[1]).toMatchObject({
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    modeId: "default",
+  });
+
+  // 3) Read-only MCP subagent skips override when Antigravity exposes no strict read-only mode
+  antigravityModes = [
+    { id: "default", label: "Default" },
+    { id: "full-access", label: "Full access", isUnattended: true },
+  ];
+  await createAgentCommand(dependencies, {
+    kind: "mcp",
+    callerAgentId: "mc-parent",
+    provider: "codex/gpt-5.4",
+    title: "Read-only without plan",
+    mode: "read-only",
+  });
+  expect(createdConfigs[2]).toMatchObject({
+    provider: "codex",
+    model: "gpt-5.4",
+    modeId: "read-only",
   });
 
   failover.dispose();

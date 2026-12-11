@@ -1194,6 +1194,14 @@ export async function createPaseoDaemon(
         providerSnapshotManager.peekSnapshot(cwd) ?? providerSnapshotManager.peekSnapshot();
       return snapshot?.records.find((item) => item.entry.provider === provider)?.entry.modes;
     },
+    peekProviderDefaultModeId: (provider, cwd) => {
+      const snapshot =
+        providerSnapshotManager.peekSnapshot(cwd) ?? providerSnapshotManager.peekSnapshot();
+      return (
+        snapshot?.records.find((item) => item.entry.provider === provider)?.entry.defaultModeId ??
+        null
+      );
+    },
   });
   const workspaceDeferral = new WorkspaceDeferral(
     workspaceRegistry,

@@ -9,6 +9,7 @@ import type {
   ProviderPersistence,
   ProviderRegistration,
   ProviderSessionConfig,
+  ProviderTimelineImage,
   ProviderTimelineItem,
   ProviderToolCallDetail,
 } from "./provider.js";
@@ -140,6 +141,12 @@ export type AcpVendorUpdate =
   | { type: "timeline"; item: ProviderTimelineItem }
   | { type: "notice"; notice: ProviderNotice };
 
+export interface AcpReplayUserMedia {
+  stepId: string;
+  hasText: boolean;
+  images: readonly ProviderTimelineImage[];
+}
+
 export interface AcpTransformer {
   /** Decode an older saved session and supply extension metadata for session/new or session/load. */
   sessionOpen?(context: {
@@ -154,6 +161,16 @@ export interface AcpTransformer {
     launch?: ProviderLaunch;
     config: ProviderSessionConfig;
   }): Promise<readonly { item: ProviderTimelineItem; timestamp?: string }[]>;
+
+  /**
+   * Read local user-message media entries in native step order for a resumed session.
+   * Merged onto text-only replayed `user_message_chunk` items without duplicating bubbles.
+   */
+  loadReplayUserMedia?(context: {
+    nativeSessionId: string;
+    launch?: ProviderLaunch;
+    config: ProviderSessionConfig;
+  }): Promise<readonly AcpReplayUserMedia[]>;
 
   discover?(
     catalog: ProviderCatalog,

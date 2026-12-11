@@ -1659,3 +1659,228 @@ it("uses delayed protocol history once when the same saved reply is in the local
     ),
   ).toEqual([]);
 });
+
+it("recovers local transcript media for identical prompts and pure-image inputs without text", async () => {
+  const conversationId = "4d71cf8d-02f4-48f1-8c47-0a57859cd44b";
+  const persistence: ProviderPersistence = { version: 1, data: { sessionId: conversationId } };
+  const h = await historyHarness();
+  const logsDir = path.join(
+    h.cwd,
+    ".gemini",
+    "antigravity-cli",
+    "brain",
+    conversationId,
+    ".system_generated",
+    "logs",
+  );
+  const uploadedDir = path.join(
+    h.cwd,
+    ".gemini",
+    "antigravity-cli",
+    "brain",
+    conversationId,
+    ".user_uploaded",
+  );
+  await mkdir(logsDir, { recursive: true });
+  const imgA = path.join(uploadedDir, "uploaded_media_1.jpg");
+  const imgB = path.join(uploadedDir, "uploaded_media_2.jpg");
+  const imgPure = path.join(uploadedDir, "uploaded_media_3.png");
+  const steps = [
+    {
+      step_index: 0,
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: "2026-12-11T07:43:23Z",
+      content: "<USER_REQUEST>\nSYSTEM PREFIX\n\n看看这张图\n</USER_REQUEST>",
+      media: [
+        { mime_type: "image/jpeg", uri: imgA },
+        { mime_type: "application/pdf", uri: path.join(uploadedDir, "ignored.pdf") },
+      ],
+    },
+    {
+      step_index: 1,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-11T07:43:30Z",
+      content: "第一张图已收到。",
+    },
+    {
+      step_index: 11,
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: "2026-12-11T07:45:04Z",
+      content: "<USER_REQUEST>\n看看这张图\n</USER_REQUEST>",
+      media: [{ mime_type: "image/jpeg", uri: `file://${imgB}` }],
+    },
+    {
+      step_index: 12,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-11T07:45:10Z",
+      content: "第二张图已收到。",
+    },
+    {
+      step_index: 20,
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: "2026-12-11T07:46:00Z",
+      content: "<USER_REQUEST>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n</ADDITIONAL_METADATA>",
+      media: [{ mime_type: "image/png", uri: imgPure }],
+    },
+  ];
+  await writeFile(
+    path.join(logsDir, "transcript_full.jsonl"),
+    `${steps.map((step) => JSON.stringify(step)).join("\n")}\n`,
+  );
+
+  await h.open(persistence);
+  const userItems = h.events.flatMap((event) =>
+    event.type === "timeline.item" && event.item.type === "user_message" ? [event.item] : [],
+  );
+  expect(userItems).toEqual([
+    {
+      type: "user_message",
+      id: "history:user:0",
+      messageId: "history:user:0",
+      text: "看看这张图",
+      images: [{ path: imgA, mimeType: "image/jpeg", fileName: "uploaded_media_1.jpg" }],
+    },
+    {
+      type: "user_message",
+      id: "history:user:11",
+      messageId: "history:user:11",
+      text: "看看这张图",
+      images: [{ path: imgB, mimeType: "image/jpeg", fileName: "uploaded_media_2.jpg" }],
+    },
+    {
+      type: "user_message",
+      id: "history:user:20",
+      messageId: "history:user:20",
+      text: "",
+      images: [{ path: imgPure, mimeType: "image/png", fileName: "uploaded_media_3.png" }],
+    },
+  ]);
+});
+
+it("merges local transcript media onto text-only session/load user messages without duplicating bubbles", async () => {
+  const sessionId = "merge-replay-conversation";
+  const { directory: cwd, launch } = await launchAgent(`
+    const { createInterface } = require("node:readline");
+    const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+    createInterface({ input: process.stdin }).on("line", (line) => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === "initialize") {
+        send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+      } else if (method === "session/load") {
+        const update = (data) => send({
+          method: "session/update", params: { sessionId: params.sessionId, update: data },
+        });
+        update({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "看看这张图" } });
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "第一条回复" } });
+        update({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "看看这张图" } });
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "第二条回复" } });
+        send({ id, result: { modes: {
+          currentModeId: "default", availableModes: [{ id: "default", name: "Default" }],
+        } } });
+        update({ sessionUpdate: "available_commands_update", availableCommands: [] });
+      } else if (method === "session/close") {
+        send({ id, result: {} });
+      }
+    });
+  `);
+  const logsDir = path.join(
+    cwd,
+    ".gemini",
+    "antigravity-cli",
+    "brain",
+    sessionId,
+    ".system_generated",
+    "logs",
+  );
+  const uploadedDir = path.join(
+    cwd,
+    ".gemini",
+    "antigravity-cli",
+    "brain",
+    sessionId,
+    ".user_uploaded",
+  );
+  await mkdir(logsDir, { recursive: true });
+  const img1 = path.join(uploadedDir, "uploaded_media_first.jpg");
+  const img2 = path.join(uploadedDir, "uploaded_media_second.jpg");
+  await writeFile(
+    path.join(logsDir, "transcript_full.jsonl"),
+    [
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        content: "<USER_REQUEST>\n看看这张图\n</USER_REQUEST>",
+        media: [{ mime_type: "image/jpeg", uri: img1 }],
+      },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        content: "第一条回复",
+      },
+      {
+        step_index: 11,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        content: "<USER_REQUEST>\n看看这张图\n</USER_REQUEST>",
+        media: [{ mime_type: "image/jpeg", uri: img2 }],
+      },
+      {
+        step_index: 12,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        content: "第二条回复",
+      },
+    ]
+      .map((step) => JSON.stringify(step))
+      .join("\n") + "\n",
+  );
+
+  const connection = await createAntigravityProvider().connect({
+    launch: { ...launch, env: { ...launch.env, HOME: cwd, USERPROFILE: cwd } },
+    versions: [1],
+    capabilities: ["session.persistence"],
+  });
+  historyConnections.push(connection);
+  const events: ProviderEvent[] = [];
+  connection.onEvent((event) => events.push(event));
+  await connection.send({
+    type: "session.open",
+    requestId: "merge-open",
+    sessionId: "merge-session",
+    persistence: { version: 1, data: { sessionId } },
+    history: "replay",
+    config: { cwd, env: {}, mcpServers: {}, settings: {}, persist: true },
+  });
+  await expect
+    .poll(() => events.find((event) => event.type === "session.ready"), { timeout: 3_000 })
+    .toBeDefined();
+
+  const userItems = events.flatMap((event) =>
+    event.type === "timeline.item" && event.item.type === "user_message" ? [event.item] : [],
+  );
+  expect(userItems).toHaveLength(2);
+  expect(userItems[0]).toMatchObject({
+    type: "user_message",
+    id: "user_message_chunk:1",
+    text: "看看这张图",
+    images: [{ path: img1, mimeType: "image/jpeg", fileName: "uploaded_media_first.jpg" }],
+  });
+  expect(userItems[1]).toMatchObject({
+    type: "user_message",
+    id: "user_message_chunk:3",
+    text: "看看这张图",
+    images: [{ path: img2, mimeType: "image/jpeg", fileName: "uploaded_media_second.jpg" }],
+  });
+});
